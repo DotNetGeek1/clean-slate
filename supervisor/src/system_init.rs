@@ -922,7 +922,7 @@ where
             action,
         });
         let _ = self.emit(format_args!(
-            "[INIT] system stop requested action={}; stopping {live} services, last first",
+            "[INIT] system stop requested action={} services={live}",
             action.name()
         ));
         self.advance_system_stop(now);
@@ -2381,7 +2381,7 @@ pub(crate) mod tests {
             );
             assert_eq!(
                 harness.lines_with("[INIT] system stop requested"),
-                ["[INIT] system stop requested action=stay; stopping 8 services, last first"]
+                ["[INIT] system stop requested action=stay services=8"]
             );
             for (step, service) in REVERSE_DESKTOP.iter().enumerate() {
                 // Init waits for each service before it asks the next one.
@@ -2632,7 +2632,7 @@ pub(crate) mod tests {
             );
             assert_eq!(
                 harness.lines_with("[INIT] system stop requested"),
-                ["[INIT] system stop requested action=stay; stopping 2 services, last first"]
+                ["[INIT] system stop requested action=stay services=2"]
             );
             harness.end_with(
                 2 * SECOND,

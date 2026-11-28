@@ -104,7 +104,7 @@ fn check_stopped(segment: &str, power: RailPower, action: &str) -> Result<(), St
     }
     let expected = expected_stop_lines();
     let requested = format!(
-        "[INIT] system stop requested action={action}; stopping {} services, last first",
+        "[INIT] system stop requested action={action} services={}",
         expected.len()
     );
     if !init_lines(segment).any(|line| line == requested) {
@@ -282,7 +282,7 @@ mod tests {
         let mut text = format!(
             "[IPC ] console pid=7: [SHELL] rail power={power}\n\
              [IPC ] console pid=7: [SHELL] stop result=accepted\n\
-             [CON ] pid=1: [INIT] system stop requested action={action}; stopping 10 services, last first\n"
+             [CON ] pid=1: [INIT] system stop requested action={action} services=10\n"
         );
         for line in expected_stop_lines() {
             text.push_str(&format!("[CON ] pid=1: {line}\n"));

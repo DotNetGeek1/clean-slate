@@ -592,10 +592,7 @@ fn the_power_entry_sits_at_the_bottom_of_the_rail_below_the_apps() {
     );
     let short_layout = short.rail_layout();
     let fitting = short_layout.items.iter().filter(|r| !r.is_empty()).count();
-    assert!(
-        fitting < RAIL_APPS && fitting >= 3,
-        "{fitting} app slots fit"
-    );
+    assert!((3..RAIL_APPS).contains(&fitting), "{fitting} app slots fit");
     assert!(!short_layout.power[0].is_empty());
 }
 
