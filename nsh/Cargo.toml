@@ -24,6 +24,7 @@ clean-slate-native-abi = { path = "../native-abi" }
 clean-slate-runtime = { path = "../runtime" }
 
 [dev-dependencies]
+clean-slate-capability = { path = "../capability" }
 clean-slate-runtime = { path = "../runtime", features = ["fake"] }
 
 [lints]

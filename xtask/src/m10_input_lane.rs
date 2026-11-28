@@ -217,7 +217,16 @@ mod tests {
             "4" => 0x21,
             "ctrl" => 0xE0,
             "d" => 0x07,
-            "b" => 0x05,
+            "0" => 0x27,
+            "dot" => 0x37,
+            "slash" => 0x38,
+            "semicolon" => 0x33,
+            letter if letter.len() == 1 && letter.as_bytes()[0].is_ascii_lowercase() => {
+                0x04 + (letter.as_bytes()[0] - b'a')
+            }
+            digit if digit.len() == 1 && digit.as_bytes()[0].is_ascii_digit() => {
+                0x1E + (digit.as_bytes()[0] - b'1')
+            }
             other => panic!("no usage for qcode `{other}`"),
         }
     }

@@ -10,6 +10,8 @@
 //!   running a parsed line against the command table.
 //! - [`builtins`]: `echo`, `help`, `clear`, `exit`, `set`, `unset`, `history`, `true` and
 //!   `false`.
+//! - [`system`]: `date`, `uptime`, `apps`, `start`, `ps`, `mem`, `resolve`, `fetch` and
+//!   `listen` (#391).
 //! - [`session`]: the console session loop: prompt, read a line, run it, until `exit` or the
 //!   end of input.
 //!
@@ -27,8 +29,11 @@ pub mod parse;
 pub mod programs;
 pub mod session;
 pub mod shell;
+pub mod system;
 
-pub use shell::{Command, CommandTable, Context, NoPrograms, Output, Programs, Shell, Status};
+pub use shell::{Command, CommandTable, Context, NoPrograms, Output, Programs, Shell, Status, Sys};
 
+#[cfg(test)]
+mod system_tests;
 #[cfg(test)]
 mod tests;

@@ -36,7 +36,12 @@ macro_rules! qcodes {
 qcodes! {
     A => "a", S => "s", SHIFT => "shift", RET => "ret", RIGHT => "right", ESC => "esc",
     C => "c", E => "e", H => "h", L => "l", O => "o", SPC => "spc", MINUS => "minus", N4 => "4",
-    CTRL => "ctrl", D => "d", B => "b",
+    CTRL => "ctrl", D => "d",
+    // #391: the native shell lane types whole command lines (`type_text`).
+    B => "b", F => "f", G => "g", I => "i", J => "j", K => "k", M => "m", N => "n", P => "p",
+    Q => "q", R => "r", T => "t", U => "u", V => "v", W => "w", X => "x", Y => "y", Z => "z",
+    N0 => "0", N1 => "1", N2 => "2", N3 => "3", N5 => "5", N6 => "6", N7 => "7", N8 => "8",
+    N9 => "9", DOT => "dot", SLASH => "slash", SEMICOLON => "semicolon",
 }
 
 impl QCode {
