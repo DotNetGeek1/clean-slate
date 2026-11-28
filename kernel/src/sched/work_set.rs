@@ -442,8 +442,8 @@ fn handle_wait(frame: &mut SyscallContext, holder: HolderId) -> u64 {
         #[cfg(clean_slate_system_init)]
         crate::service::system_init::observe_init_wait(
             holder.0,
-            args.deadline_ns.is_none() && !args.nonblock,
-            matches!(rax, BlockCheck::Block),
+            args.deadline_ns,
+            !args.nonblock && matches!(rax, BlockCheck::Block),
         );
         rax
     };
