@@ -25,6 +25,7 @@ pub mod resources;
 pub mod service_health;
 pub mod service_ready;
 pub mod service_stop;
+pub mod spawn;
 pub mod status;
 pub mod work_set;
 

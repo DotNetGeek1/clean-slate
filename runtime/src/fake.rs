@@ -5,6 +5,7 @@
 extern crate std;
 
 use std::collections::VecDeque;
+use std::string::String;
 use std::vec;
 use std::vec::Vec;
 
@@ -81,6 +82,7 @@ pub struct FakeKernel {
     console: Vec<Vec<u8>>,
     objects: FakeObjects,
     net: crate::fake_net::FakeNet,
+    spawn: crate::fake_spawn::FakeSpawn,
     resources: FakeResources,
 }
 
@@ -174,6 +176,7 @@ impl FakeKernel {
             console: Vec::new(),
             objects: FakeObjects::default(),
             net: crate::fake_net::FakeNet::default(),
+            spawn: crate::fake_spawn::FakeSpawn::default(),
             resources: FakeResources::default(),
         }
     }
@@ -201,6 +204,33 @@ impl FakeKernel {
         for row in self.resources.rows.iter_mut().filter(|row| row.pid == pid) {
             row.cpu_ns = cpu_ns;
         }
+    }
+
+    /// The grants the fake's caller holds for spawn (#389); none by default, so every start
+    /// is refused until a test gives it [`SpawnGrants::SPAWN`](clean_slate_native_abi::spawn::SpawnGrants::SPAWN).
+    pub fn spawn_hold(&mut self, grants: clean_slate_native_abi::spawn::SpawnGrants) {
+        self.spawn.hold(grants);
+    }
+
+    /// Adds `name` to the fake's program table; `program` says how each child of it ends.
+    pub fn spawn_program(&mut self, name: &str, program: crate::fake_spawn::FakeProgram) {
+        self.spawn.program(name, program);
+    }
+
+    /// `(name, arguments, grants)` of every child started.
+    pub fn spawned(
+        &self,
+    ) -> &[(
+        String,
+        Vec<Vec<u8>>,
+        clean_slate_native_abi::spawn::SpawnGrants,
+    )] {
+        self.spawn.spawned()
+    }
+
+    /// The missing grant bits of every refused start.
+    pub fn spawn_refusals(&self) -> &[clean_slate_native_abi::spawn::SpawnGrants] {
+        self.spawn.refusals()
     }
 
     /// Gives the client the network client capability `handle` (#353); without it every
@@ -704,6 +734,7 @@ impl Syscalls for FakeKernel {
             SYSCALL_NR_NETWORK_CAPABILITY => self.net.capability_call(args),
             SYSCALL_NR_NETWORK_REQUEST => self.net.request_call(args),
             SYSCALL_NR_WORK_SET => 1,
+            clean_slate_native_abi::spawn::SYSCALL_NR_SPAWN => self.spawn.call(args),
             clean_slate_native_abi::resources::SYSCALL_NR_RESOURCES => self.resources.call(args),
             SYSCALL_NR_IPC_SEND => {
                 // SAFETY: the client passes a live slice.

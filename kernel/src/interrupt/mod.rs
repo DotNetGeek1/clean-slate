@@ -364,6 +364,13 @@ extern "C" fn clean_slate_interrupt_dispatch(context: *mut InterruptContext) -> 
         };
     }
 
+    // #389: the spawn lane's processes exit through the native exit trap, as in the system
+    // image, so their parent reads the exit code.
+    #[cfg(clean_slate_userspace_selftest = "m10-spawn")]
+    if context.vector as usize == USER_TEST_VECTOR && selector_rpl(context.cs) == 3 {
+        return handle_faulted_userspace_exception(context);
+    }
+
     #[cfg(feature = "m3-entry-self-test")]
     if context.vector as usize == USER_TEST_VECTOR {
         return match handle_userspace_entry_trap(context) {
@@ -690,6 +697,17 @@ pub(crate) fn handle_faulted_userspace_exception(context: &InterruptContext) -> 
                 vector: context.vector,
                 error_code: context.error_code,
             }
+        },
+    );
+
+    // #389: a native child's parent reads how it ended: the exit trap's code is in `rdi`.
+    #[cfg(clean_slate_native_spawn)]
+    crate::service::native_spawn::on_process_ended(
+        pid,
+        if context.vector as usize == crate::arch::x86_64::USER_TEST_VECTOR {
+            clean_slate_native_abi::spawn::ChildStatus::Exited(context.rdi as u32)
+        } else {
+            clean_slate_native_abi::spawn::ChildStatus::Faulted(context.vector as u8)
         },
     );
 

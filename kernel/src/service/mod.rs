@@ -22,6 +22,8 @@ pub(crate) mod instance_generation;
 pub(crate) mod lifecycle_wait;
 #[cfg(feature = "m8-linux-image")]
 pub(crate) mod linux_launch;
+#[cfg(any(test, clean_slate_native_spawn))]
+pub(crate) mod native_spawn;
 pub(crate) mod net_app;
 pub(crate) mod net_bridge;
 #[cfg(not(any(

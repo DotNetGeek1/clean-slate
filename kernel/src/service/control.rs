@@ -663,6 +663,51 @@ impl ServiceLifecycleController {
             .and_then(|record| record.live.map(|live| live.pid))
     }
 
+    /// The row whose live instance is `pid`, with that row's grants (#389: what a spawn caller
+    /// holds).
+    #[cfg(clean_slate_native_spawn)]
+    pub(crate) fn row_for_live_pid(&self, pid: u64) -> Option<(ServiceId, &'static [Grant])> {
+        self.services.iter().find_map(|entry| {
+            (entry.service.0 != 0 && entry.live.is_some_and(|live| live.pid == pid)).then(|| {
+                (
+                    entry.service,
+                    clean_slate_service_fixtures::manifest::grants_for(
+                        self.manifest,
+                        entry.service,
+                    ),
+                )
+            })
+        })
+    }
+
+    /// #389: the instance grants a spawned child was given, attributed to `app`, the row the
+    /// child counts as (its network client grant falls under that row's per-app policy). The
+    /// caller tears the child down when this fails.
+    #[cfg(clean_slate_native_spawn)]
+    pub(crate) fn apply_child_grants(
+        &mut self,
+        pid: u64,
+        app: u64,
+        grants: &[Grant],
+    ) -> Result<(), &'static str> {
+        let service_id = ServiceId(u32::try_from(app).map_err(|_| "child app row out of range")?);
+        let generation = crate::process::live_instance_generation(pid)
+            .ok_or("spawned child has no instance generation")?;
+        #[cfg(clean_slate_desktop)]
+        let live_graphics_port = self.live_graphics_port();
+        #[cfg(clean_slate_desktop)]
+        let live_console_port = self.live_console_port();
+        let mut authority = KernelInstanceGrants {
+            service_id,
+            #[cfg(clean_slate_desktop)]
+            live_graphics_port,
+            #[cfg(clean_slate_desktop)]
+            live_console_port,
+        };
+        apply_instance_grants(grants, pid, generation, &mut authority)
+            .map_err(|failure| failure.message)
+    }
+
     /// The manifest row whose live instance is `pid` (#379: the resource snapshot's names).
     pub(crate) fn live_row_for_pid(&self, pid: u64) -> Option<&'static ServiceSpec> {
         let record = self
@@ -720,7 +765,7 @@ impl ServiceLifecycleController {
             .find(|entry| entry.service == service && entry.service.0 != 0)
     }
 
-    fn allocate_scheduler_slot(&mut self) -> Result<usize, &'static str> {
+    pub(crate) fn allocate_scheduler_slot(&mut self) -> Result<usize, &'static str> {
         let scheduler = unsafe { crate::sched::scheduler_mut() };
         let slot = scheduler
             .first_empty_slot_from(self.next_scheduler_slot)
@@ -732,7 +777,9 @@ impl ServiceLifecycleController {
     /// Every service thread runs on its own scheduler slot's task stack: dispatch loads
     /// `Thread::kernel_stack_top` into the TSS and SYSCALL stack on each switch, and
     /// `Scheduler::configure_thread` rejects a user thread bound to any other stack.
-    fn resolve_kernel_stack_top(scheduler_slot: usize) -> Result<u64, LifecycleControlError> {
+    pub(crate) fn resolve_kernel_stack_top(
+        scheduler_slot: usize,
+    ) -> Result<u64, LifecycleControlError> {
         use crate::arch::x86_64::context_switch::task_stack_top;
         use crate::sched::task_stacks_mut;
         let stacks = unsafe { task_stacks_mut() };
@@ -1833,6 +1880,7 @@ const fn rollback_failure_message(grant: Grant) -> &'static str {
         Grant::NativeNetworkClient | Grant::NetworkStats => {
             "network client grant rollback teardown failed"
         }
+        Grant::NativeSpawn => "native spawn grant rollback teardown failed",
         Grant::SystemObserver => "system observer grant rollback teardown failed",
     }
 }

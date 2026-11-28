@@ -217,6 +217,7 @@ mod tests {
             "4" => 0x21,
             "ctrl" => 0xE0,
             "d" => 0x07,
+            "b" => 0x05,
             other => panic!("no usage for qcode `{other}`"),
         }
     }

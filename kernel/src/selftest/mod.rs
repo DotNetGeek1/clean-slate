@@ -39,6 +39,8 @@ pub(crate) mod m10_nxe;
 pub(crate) mod m10_port;
 #[cfg(feature = "m10-shared-buffer-self-test")]
 pub(crate) mod m10_shared_buffer;
+#[cfg(clean_slate_userspace_selftest = "m10-spawn")]
+pub(crate) mod m10_spawn;
 #[cfg(clean_slate_userspace_selftest = "m10-storage")]
 pub(crate) mod m10_storage;
 #[cfg(feature = "m10-virtio-gpu-self-test")]

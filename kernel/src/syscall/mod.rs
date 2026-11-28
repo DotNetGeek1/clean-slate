@@ -991,6 +991,10 @@ fn dispatch_native(frame: &mut SyscallContext) {
         clean_slate_native_abi::service_health::SYSCALL_NR_SERVICE_HEALTH => {
             crate::service::service_health::handle_syscall(frame)
         }
+        #[cfg(clean_slate_native_spawn)]
+        clean_slate_native_abi::spawn::SYSCALL_NR_SPAWN => {
+            crate::service::native_spawn::handle_syscall(frame)
+        }
         #[cfg(clean_slate_system_init)]
         clean_slate_native_abi::console::SYSCALL_NR_CONSOLE_DEVICE => {
             crate::service::console_device::handle_syscall(frame)

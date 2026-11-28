@@ -1,0 +1,150 @@
+//! The `m10-spawn` lane's caller (`clean_slate_service_fixtures::spawn_probe`).
+
+use clean_slate_native_abi::spawn::{ChildStatus, SpawnGrants};
+use clean_slate_native_abi::status::STATUS_EACCES;
+use clean_slate_runtime::port::WorkSet;
+use clean_slate_runtime::process::{self, Child};
+use clean_slate_runtime::{Error, Syscalls};
+use clean_slate_service_fixtures::spawn_probe::{
+    SpawnProbeFailure, SpawnProbeStep, SPAWN_PROBE_CHECK_ORPHAN, SPAWN_PROBE_CHECK_REFUSED,
+    SPAWN_PROBE_CHECK_STEP, SPAWN_PROBE_CHILD_GRANTS, SPAWN_PROBE_DENIED_GRANTS,
+    SPAWN_PROBE_EXIT_CODE,
+};
+
+/// The work-set bit the probe waits for its children on.
+pub const CHILD_BIT: u32 = 0;
+
+/// A lane check: `(check, argument) -> answer`.
+pub type LaneCheck<S> = fn(&mut S, u64, u64) -> u64;
+
+fn fail(step: SpawnProbeStep, got: u64) -> SpawnProbeFailure {
+    SpawnProbeFailure { step, got }
+}
+
+fn status_word(error: Error) -> u64 {
+    match error {
+        Error::Failed(status) => status,
+        Error::Gone => clean_slate_native_abi::status::STATUS_ESTALE,
+        Error::TimedOut => clean_slate_native_abi::status::STATUS_ETIMEDOUT,
+        Error::WouldBlock => clean_slate_native_abi::status::STATUS_EAGAIN,
+    }
+}
+
+fn start<S: Syscalls>(
+    sys: &mut S,
+    step: SpawnProbeStep,
+    args: &[&str],
+) -> Result<Child, SpawnProbeFailure> {
+    process::spawn(sys, "hello", args, SPAWN_PROBE_CHILD_GRANTS)
+        .map_err(|error| fail(step, status_word(error)))
+}
+
+fn expect_end<S: Syscalls>(
+    sys: &mut S,
+    work_set: WorkSet,
+    step: SpawnProbeStep,
+    args: &[&str],
+    want: ChildStatus,
+) -> Result<(), SpawnProbeFailure> {
+    let child = start(sys, step, args)?;
+    match child.wait(sys, work_set, CHILD_BIT) {
+        Ok(got) if got == want => Ok(()),
+        Ok(got) => Err(fail(step, got.encode())),
+        Err(error) => Err(fail(step, status_word(error))),
+    }
+}
+
+/// Every step but the last; returns the still-running child the probe exits with. The caller
+/// reports the orphan check and exits.
+pub fn run<S: Syscalls>(sys: &mut S, check: LaneCheck<S>) -> Result<Child, SpawnProbeFailure> {
+    let step = |sys: &mut S, step: SpawnProbeStep| {
+        check(sys, SPAWN_PROBE_CHECK_STEP, step.code());
+    };
+    let work_set = WorkSet::create(sys).map_err(|e| fail(SpawnProbeStep::Exit, status_word(e)))?;
+
+    expect_end(
+        sys,
+        work_set,
+        SpawnProbeStep::Exit,
+        &["one", "two"],
+        ChildStatus::Exited(0),
+    )?;
+    step(sys, SpawnProbeStep::Exit);
+
+    let mut code = [0u8; 10];
+    let code = format_u32(SPAWN_PROBE_EXIT_CODE, &mut code);
+    expect_end(
+        sys,
+        work_set,
+        SpawnProbeStep::ExitCode,
+        &["--exit", code],
+        ChildStatus::Exited(SPAWN_PROBE_EXIT_CODE),
+    )?;
+    step(sys, SpawnProbeStep::ExitCode);
+
+    expect_end(
+        sys,
+        work_set,
+        SpawnProbeStep::Fault,
+        &["--fault"],
+        ChildStatus::Faulted(6),
+    )?;
+    step(sys, SpawnProbeStep::Fault);
+
+    let hung = start(sys, SpawnProbeStep::Stop, &["--hang"])?;
+    match hung.try_wait(sys) {
+        Ok(ChildStatus::Running) => {}
+        Ok(other) => return Err(fail(SpawnProbeStep::Stop, other.encode())),
+        Err(error) => return Err(fail(SpawnProbeStep::Stop, status_word(error))),
+    }
+    hung.stop(sys)
+        .map_err(|error| fail(SpawnProbeStep::Stop, status_word(error)))?;
+    match hung.wait(sys, work_set, CHILD_BIT) {
+        Ok(ChildStatus::Stopped) => {}
+        Ok(other) => return Err(fail(SpawnProbeStep::Stop, other.encode())),
+        Err(error) => return Err(fail(SpawnProbeStep::Stop, status_word(error))),
+    }
+    step(sys, SpawnProbeStep::Stop);
+
+    match process::spawn(sys, "hello", &["denied"], SPAWN_PROBE_DENIED_GRANTS) {
+        Err(Error::Failed(STATUS_EACCES)) => {}
+        Err(error) => return Err(fail(SpawnProbeStep::Refused, status_word(error))),
+        Ok(child) => return Err(fail(SpawnProbeStep::Refused, child.handle().raw())),
+    }
+    check(
+        sys,
+        SPAWN_PROBE_CHECK_REFUSED,
+        SPAWN_PROBE_DENIED_GRANTS.bits(),
+    );
+    step(sys, SpawnProbeStep::Refused);
+
+    match process::spawn(sys, "no-such-program", &[] as &[&str], SpawnGrants::empty()) {
+        Err(error) if process::is_no_such_program(&error) => {}
+        Err(error) => return Err(fail(SpawnProbeStep::Unknown, status_word(error))),
+        Ok(child) => return Err(fail(SpawnProbeStep::Unknown, child.handle().raw())),
+    }
+    step(sys, SpawnProbeStep::Unknown);
+
+    let orphan = start(sys, SpawnProbeStep::Orphan, &["--hang"])?;
+    check(sys, SPAWN_PROBE_CHECK_ORPHAN, orphan.pid());
+    Ok(orphan)
+}
+
+fn format_u32(mut value: u32, out: &mut [u8; 10]) -> &str {
+    let mut start = out.len();
+    loop {
+        start -= 1;
+        out[start] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    core::str::from_utf8(&out[start..]).unwrap_or("0")
+}
+
+#[cfg(test)]
+pub(crate) fn format_for_test(value: u32) -> std::string::String {
+    let mut out = [0u8; 10];
+    format_u32(value, &mut out).into()
+}
