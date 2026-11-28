@@ -69,6 +69,11 @@ pub fn run<S: Syscalls>(
         if let Ok(stream) = ConsoleStream::connect(sys) {
             let _ = stream.write(sys, &text[..len], Deadline::NEVER);
             let _ = stream.write(sys, b"\n", Deadline::NEVER);
+            // Writes are queued on the connection, and an exit tears the connection down with
+            // whatever the service has not read yet. The service answers requests in order, so
+            // the answer to a non-blocking read means both writes were shown.
+            let mut sync = [0u8; 1];
+            let _ = stream.try_read(sys, &mut sync);
         }
     }
     mode(args)
