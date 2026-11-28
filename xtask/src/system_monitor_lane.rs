@@ -9,10 +9,11 @@
 //!    right, graphics and console, nothing else) and reports ready with its first snapshot,
 //!    read from an app apart from init (#379's check repeated): every row, itself among them,
 //!    and the network counters. A second click raises and focuses its window.
-//! 3. **Busy probe**: the serial shell writes a bounded busy loop to a script in `/tmp` and runs
-//!    it; the script first echoes its pid. The monitor reports that pid as the busiest process, and its window keeps
-//!    changing on screen while it is shown (the refresh timer).
-//! 4. **Probe exits**: once the loop ends, the monitor reports its pid gone from the list.
+//! 3. **Busy probe**: the serial shell, the native shell (#392), runs `hello --spin` from the
+//!    kernel's program table, which keeps a CPU busy for a bounded time; the kernel's spawn
+//!    line names its pid. The monitor reports that pid as the busiest process, and its window
+//!    keeps changing on screen while it is shown (the refresh timer).
+//! 4. **Probe exits**: once the spin ends, the monitor reports its pid gone from the list.
 
 use std::time::Duration;
 
@@ -49,26 +50,14 @@ const LISTED: &str = "[SHELL] launcher listed=3";
 const MONITOR_SLOT: usize = 2;
 const MONITOR_NAME: &str = "monitor";
 
-/// Nested loops of the serial shell's busy probe, ten turns each: long enough for a few
-/// refreshes at the top, short enough to end on its own (the Linux personality delivers no
-/// signals, so `kill` cannot end it). This BusyBox has no `$((...))`, so the loop counts by
-/// nesting `for` over a list of ten words. The serial shell waits for it; nothing else
-/// needs that shell meanwhile.
-const PROBE_LEVELS: usize = 6;
-const PROBE_ANSWER: &str = "busy-";
+/// How long the serial shell's busy probe spins: long enough for a few refreshes at the top
+/// under emulation, short enough to end on its own. The serial shell waits for it; nothing
+/// else needs that shell meanwhile.
+const PROBE_SPIN_MS: u32 = 20_000;
+const PROBE_PROGRAM: &str = "hello";
 
 fn probe_command() -> String {
-    // In the foreground: a background job's stdin is `/dev/null`, which this root file system
-    // does not have. The loop goes into a script in `/tmp`, since `echo` is an exec here and
-    // the kernel takes argument strings of under 128 bytes; each loop level is an argument of
-    // its own, and `echo` joins them into one script line. `sh` running the script is a
-    // process of its own, so its `$$` is the probe's pid.
-    let mut args = vec![format!(
-        "'echo {PROBE_ANSWER}$$; d=\"0 1 2 3 4 5 6 7 8 9\";'"
-    )];
-    args.extend((0..PROBE_LEVELS).map(|level| format!("'for v{level} in $d;do'")));
-    args.push(format!("':{}'", ";done".repeat(PROBE_LEVELS)));
-    format!("echo {} >/tmp/busy; sh /tmp/busy\r", args.join(" "))
+    format!("{PROBE_PROGRAM} --spin {PROBE_SPIN_MS} busy\r")
 }
 
 /// The default desktop settled with the monitor idle, and the shell listed it.
@@ -117,15 +106,13 @@ fn check_opened(segment: &str) -> Result<u64, String> {
     Ok(pid)
 }
 
-/// The serial shell's `busy-<pid>` answer: the probe's pid.
+/// The kernel's spawn line for the probe: its pid.
 fn probe_pid(segment: &str) -> Result<u64, String> {
+    let want = format!("[SPWN] start program={PROBE_PROGRAM} pid=");
     lines(segment)
-        .filter_map(|line| line.find("[CON ] pid=").map(|at| &line[at..]))
-        .filter_map(|rest| rest.split_once(": ").map(|(_, text)| text.trim_end()))
-        .filter_map(|text| text.rsplit(' ').next())
-        .filter_map(|word| word.strip_prefix(PROBE_ANSWER))
-        .find_map(|pid| pid.parse().ok())
-        .ok_or_else(|| format!("no {PROBE_ANSWER}<pid> answer from the serial shell"))
+        .filter_map(|line| line.find(&want).map(|at| &line[at..]))
+        .find_map(|line| number(line, "pid").ok())
+        .ok_or_else(|| format!("no {want:?} line for the probe"))
 }
 
 /// The monitor named `probe` the busiest process.
@@ -308,26 +295,11 @@ mod tests {
     }
 
     #[test]
-    fn the_probe_answers_with_its_pid() {
-        let text = "[CON ] pid=9: / # busy-42\n";
+    fn the_probe_is_named_by_its_spawn_line() {
+        let text = "[SPWN] start program=hello pid=42 parent=5 grants=0x4\n";
         assert_eq!(probe_pid(text), Ok(42));
-        assert_eq!(probe_pid("[CON ] pid=9: busy-17\r\n"), Ok(17));
-        assert!(probe_pid("[CON ] pid=9: / # \n").is_err());
-        let command = probe_command();
-        assert!(command.starts_with("echo 'echo busy-$$;"));
-        assert!(command.ends_with("; sh /tmp/busy\r"));
-        assert!(
-            command.len() < 256,
-            "the serial line discipline holds 256 bytes: {command:?}"
-        );
-        let quoted: Vec<&str> = command.split('\'').skip(1).step_by(2).collect();
-        assert!(quoted.len() < 16, "exec takes 16 arguments: {command:?}");
-        for arg in quoted {
-            assert!(
-                arg.len() < 128,
-                "exec takes strings under 128 bytes: {arg:?}"
-            );
-        }
+        assert!(probe_pid("[SPWN] start program=other pid=42 parent=5\n").is_err());
+        assert_eq!(probe_command(), "hello --spin 20000 busy\r");
     }
 
     #[test]

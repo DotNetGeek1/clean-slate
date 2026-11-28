@@ -14,6 +14,9 @@
 //!
 //! - `[NSH ] start pid=N`
 //! - `[NSH ] ready home=on|off`
+//! - `[NSH ] console reconnected`: on the serial line (a plain console client, #392), the
+//!   console service went and the shell connected a stream on its next instance, keeping its
+//!   state. A session's shell (the terminal's) ends instead: its session went with the service.
 //! - `[NSH ] exit reason=exit|end-of-input status=S`, or `reason=console-gone`, or
 //!   `reason=no-console` when no stream could be connected.
 
@@ -27,14 +30,48 @@ use alloc::format;
 use core::alloc::Layout;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use clean_slate_native_abi::desktop::{DesktopLaunchPage, DESKTOP_LAUNCH_ADDRESS, NO_CONSOLE};
+use clean_slate_native_abi::desktop::{
+    DesktopLaunchPage, DESKTOP_LAUNCH_ADDRESS, LAUNCH_FLAG_CONSOLE_SESSION, NO_CONSOLE,
+};
 use clean_slate_nsh::programs::SpawnPrograms;
-use clean_slate_nsh::session::run_session;
+use clean_slate_nsh::session::{run_session, End};
 use clean_slate_nsh::Shell;
-use clean_slate_runtime::console::{Console, ConsoleStream};
+use clean_slate_runtime::console::{Console, ConsoleStream, LiveConsoleStream, Tended};
 use clean_slate_runtime::heap::{exit_out_of_memory, RuntimeHeap};
+use clean_slate_runtime::port::{self, Deadline, WorkSet};
 use clean_slate_runtime::storage::Directory;
 use clean_slate_runtime::{process, Kernel};
+
+/// How long a serial shell waits for the console service to come back before it exits and
+/// leaves the restart to its row's policy.
+const RECONNECT_NS: u64 = 30_000_000_000;
+
+/// A stream on the console service's next instance, once the kernel has reissued the shell's
+/// client record on its port; `None` if none could be connected within [`RECONNECT_NS`].
+fn reconnect() -> Option<ConsoleStream> {
+    let set = WorkSet::create(&mut Kernel).ok()?;
+    let give_up = port::now(&mut Kernel).ok()?.saturating_add(RECONNECT_NS);
+    let mut live = LiveConsoleStream::new();
+    let stream = loop {
+        if live.tend(&mut Kernel) == Tended::Connected {
+            break live.stream();
+        }
+        let Ok(now) = port::now(&mut Kernel) else {
+            break None;
+        };
+        if now >= give_up {
+            break None;
+        }
+        // Bit 0 is bound to nothing: this only waits.
+        let _ = set.sleep_until(
+            &mut Kernel,
+            1,
+            Deadline::after(now, LiveConsoleStream::RETRY_NS),
+        );
+    };
+    let _ = set.destroy(&mut Kernel);
+    stream
+}
 
 #[global_allocator]
 static HEAP: RuntimeHeap = RuntimeHeap::new();
@@ -74,7 +111,24 @@ pub extern "C" fn _start() -> ! {
         .state
         .commands
         .register(clean_slate_nsh::system::SYSTEM);
-    let end = run_session(&mut Kernel, stream, &mut shell);
+    let session = boot.flags & LAUNCH_FLAG_CONSOLE_SESSION != 0;
+    let mut stream = stream;
+    let end = loop {
+        let end = run_session(&mut Kernel, stream, &mut shell);
+        // #392: the serial shell outlives a console service restart, as BusyBox does.
+        if end != End::ConsoleGone || session {
+            break end;
+        }
+        // The service ended the connection; close our end so it leaves nothing behind.
+        let _ = stream.connection().close(&mut Kernel, 0);
+        match reconnect() {
+            Some(next) => {
+                stream = next;
+                log("[NSH ] console reconnected\n");
+            }
+            None => break end,
+        }
+    };
     match end.status() {
         Some(status) => {
             log(&format!(

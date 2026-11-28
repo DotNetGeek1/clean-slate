@@ -54,6 +54,10 @@ pub const NO_HOME: u64 = u64::MAX;
 /// Set only by `system-test-hooks`. Lifecycle lines are printed either way (decision D5, #218).
 /// Bit 0 (the retired self-test fault key) is reserved.
 pub const LAUNCH_FLAG_INPUT_TRACE: u64 = 1 << 1;
+/// The row's console record is a console session's (`Grant::ConsoleSession`, #311): the
+/// process's stream belongs to the session, whose end is a hang-up. Without it a stream is a
+/// plain client's, on the serial line, which outlives console service restarts (#392).
+pub const LAUNCH_FLAG_CONSOLE_SESSION: u64 = 1 << 2;
 /// Opaque Q0: no translucency.
 pub const LAUNCH_TIER_Q0: u64 = 0;
 /// Q1: translucent shell furniture, no blur or animation.

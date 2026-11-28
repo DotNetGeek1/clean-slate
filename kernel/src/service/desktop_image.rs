@@ -12,7 +12,8 @@ use clean_slate_graphics::{
     CLIENT_EVENT_QUEUE_DEPTH, MAX_OUTSTANDING_REQUESTS_PER_CLIENT, SERVER_REQUEST_QUEUE_DEPTH,
 };
 use clean_slate_native_abi::desktop::{
-    DesktopLaunchPage, LAUNCH_FLAG_INPUT_TRACE, LAUNCH_TIER_Q0, LAUNCH_TIER_Q1, NO_CONSOLE, NO_HOME,
+    DesktopLaunchPage, LAUNCH_FLAG_CONSOLE_SESSION, LAUNCH_FLAG_INPUT_TRACE, LAUNCH_TIER_Q0,
+    LAUNCH_TIER_Q1, NO_CONSOLE, NO_HOME,
 };
 use clean_slate_native_abi::directory::HOME_DIRECTORY_ID;
 use clean_slate_native_abi::PortParams;
@@ -139,12 +140,19 @@ pub(crate) fn launch_page_for(
     } else {
         NO_HOME
     };
+    // #392: the native shell keeps a plain client's stream across console restarts and ends
+    // with a session's.
+    let session = if spec.grants(Grant::ConsoleSession) {
+        LAUNCH_FLAG_CONSOLE_SESSION
+    } else {
+        0
+    };
     Ok(page(
         pid,
         console_handle,
         home_handle,
         ROW_TIER.load(Ordering::Relaxed),
-        row_flags(),
+        row_flags() | session,
     ))
 }
 
@@ -204,17 +212,18 @@ mod tests {
         // The terminal's shell row is BusyBox by id; only its row makes it the native shell.
         assert_eq!(DesktopRole::for_service(TERMINAL_SHELL_SERVICE_ID), None);
         use clean_slate_service_fixtures::manifest::{
-            NATIVE_TERMINAL_SHELL_SPEC, TERMINAL_SHELL_SPEC,
+            BUSYBOX_SHELL_SPEC, BUSYBOX_TERMINAL_SHELL_SPEC, SYSTEM_SHELL_SPEC, TERMINAL_SHELL_SPEC,
         };
-        assert_eq!(
-            DesktopRole::for_spec(&NATIVE_TERMINAL_SHELL_SPEC),
-            Some(DesktopRole::NativeShell)
-        );
+        // #392: both shell rows run the native shell unless BusyBox was asked for.
+        for spec in [SYSTEM_SHELL_SPEC, TERMINAL_SHELL_SPEC] {
+            assert_eq!(DesktopRole::for_spec(&spec), Some(DesktopRole::NativeShell));
+        }
+        assert_eq!(DesktopRole::for_spec(&BUSYBOX_SHELL_SPEC), None);
         assert_eq!(
             DesktopRole::NativeShell.service(),
             TERMINAL_SHELL_SERVICE_ID
         );
-        assert_eq!(DesktopRole::for_spec(&TERMINAL_SHELL_SPEC), None);
+        assert_eq!(DesktopRole::for_spec(&BUSYBOX_TERMINAL_SHELL_SPEC), None);
         assert_eq!(COMPOSITOR_SERVICE_ID, ServiceId(0x5300));
         assert_eq!(SHELL_SERVICE_ID, ServiceId(0x5301));
         assert_eq!(PLAYGROUND_SERVICE_ID, ServiceId(0x5302));

@@ -1,4 +1,4 @@
-//! `hello [--exit N | --fault | --hang] [words...]`.
+//! `hello [--exit N | --fault | --hang | --spin MS] [words...]`.
 
 use clean_slate_native_abi::spawn::{Args, SpawnGrants};
 use clean_slate_runtime::console::{Console, ConsoleStream};
@@ -17,6 +17,9 @@ pub enum Hello {
     Fault,
     /// Never end; only the parent's stop or its exit ends it.
     Hang,
+    /// Keep the CPU busy for this many milliseconds, then exit 0 (#392: a busy native
+    /// process for the task monitor's lane).
+    Spin(u64),
 }
 
 /// What the first argument asks for. `--exit` with a missing or bad number is a plain exit.
@@ -26,9 +29,17 @@ pub fn mode(args: Args<'_>) -> Hello {
         Some(b"--exit") => Hello::Exit(args.next().and_then(parse_u32).unwrap_or(0)),
         Some(b"--fault") => Hello::Fault,
         Some(b"--hang") => Hello::Hang,
+        Some(b"--spin") => Hello::Spin(
+            args.next()
+                .and_then(parse_u32)
+                .map_or(0, |ms| u64::from(ms.min(MAX_SPIN_MS))),
+        ),
         _ => Hello::Exit(0),
     }
 }
+
+/// The longest `--spin`, so a typo cannot hold a CPU for hours.
+pub const MAX_SPIN_MS: u32 = 60_000;
 
 fn parse_u32(text: &[u8]) -> Option<u32> {
     core::str::from_utf8(text).ok()?.parse().ok()

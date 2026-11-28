@@ -42,7 +42,9 @@ use crate::system_boot::{
     AUDIT_SERVICE, CONSOLE_SERVICE,
 };
 use crate::system_desktop_faults::Step;
-use crate::system_shell::{console_text, expected_authority as expected_shell_authority, lines};
+use crate::system_shell::{
+    console_text, expected_native_authority as expected_shell_authority, lines,
+};
 use crate::{
     run_driven_vm_acceptance, AcceptanceDriver, MarkerSet, MarkerStep, VmLaunchConfig, XtaskError,
 };
@@ -451,7 +453,8 @@ fn expected_audit(service: u32, pid: u64) -> String {
 /// and holds the presenter and the input consumer; the desktop shell holds its compositor
 /// connection, and the app that and its console stream (#310).
 fn check_bindings(service: u32, ready: &str) -> Result<(), String> {
-    // The terminal's shell is a Linux process, reported ready at its first console read.
+    // The terminal's shell, the native shell (#392), reports ready itself and holds no port
+    // connection the kernel counts on its ready line.
     if service == TERMINAL_SHELL {
         return Ok(());
     }
@@ -791,8 +794,8 @@ pub(crate) const ROW_NAMES: [&str; 5] = [
     "terminal",
     "terminal-shell",
 ];
-/// The tag each native row's console lines carry; the terminal's shell is a Linux process.
-pub(crate) const CLIENT_TAGS: [&str; 5] = ["[COMP]", "[SHELL]", "[APP ]", "[TERM]", ""];
+/// The tag each row's console lines carry; the terminal's shell is the native shell (#392).
+pub(crate) const CLIENT_TAGS: [&str; 5] = ["[COMP]", "[SHELL]", "[APP ]", "[TERM]", "[NSH ]"];
 const RESTART_LABELS: [&str; 5] = [
     "compositor-restart",
     "desktop-shell-restart",
@@ -1053,7 +1056,7 @@ fn in_dependency_chain(index: usize) -> bool {
 fn went_line(index: usize, pid: u64) -> String {
     if index == TERMINAL_SHELL_ROW {
         // The session's front end went, so its shell read the hang-up and exited.
-        format!("[LNX ] exit pid={pid} ")
+        format!("[IPC ] console pid={pid}: [NSH ] exit reason=")
     } else {
         format!(
             "[IPC ] console pid={pid}: {} exit reason=compositor-gone",
@@ -1448,7 +1451,7 @@ mod tests {
                 SHELL,
                 4,
                 "[CONS] authority granted pid=4 port=22016:9 rights=connect\n",
-                "first-console-input-wait",
+                "block-write-requests=0 service-reported detail=0x0",
             ),
             (
                 COMPOSITOR,
@@ -1658,7 +1661,10 @@ mod tests {
         assert_eq!(gone_rows(&desktop(true), 2), [2]);
         assert_eq!(gone_rows(&desktop(true), TERMINAL_ROW), [3, 4]);
         assert!(!in_dependency_chain(TERMINAL_SHELL_ROW));
-        assert_eq!(went_line(TERMINAL_SHELL_ROW, 10), "[LNX ] exit pid=10 ");
+        assert_eq!(
+            went_line(TERMINAL_SHELL_ROW, 10),
+            "[IPC ] console pid=10: [NSH ] exit reason="
+        );
         assert_eq!(
             went_line(TERMINAL_ROW, 11),
             "[IPC ] console pid=11: [TERM] exit reason=compositor-gone"

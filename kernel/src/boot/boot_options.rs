@@ -10,7 +10,7 @@
 
 use crate::diagnostics::log::{kernel_log_fmt, kernel_log_line};
 use clean_slate_service_fixtures::init_bootstrap::{
-    DESKTOP_MODE_FRAMEBUFFER, DESKTOP_MODE_NATIVE_SHELL, DESKTOP_MODE_OFF, DESKTOP_MODE_TERMINAL,
+    DESKTOP_MODE_BUSYBOX, DESKTOP_MODE_FRAMEBUFFER, DESKTOP_MODE_OFF, DESKTOP_MODE_TERMINAL,
     DESKTOP_MODE_VIRTIO_GPU,
 };
 
@@ -87,9 +87,11 @@ pub(crate) struct BootOption {
     /// The desktop also declares the terminal rows (#311): `q0`, `q1` and their `-terminal`
     /// spellings. Only `q0-bare` and `q1-bare` leave them out.
     pub(crate) terminal: bool,
-    /// The terminal's shell is the native shell (#388): `q0-native-shell`, `q1-native-shell`.
-    /// Only with `terminal`.
-    pub(crate) native_shell: bool,
+    /// The shell rows run BusyBox instead of the native shell (#392):
+    /// `opt/clean-slate/shell=busybox`, read apart from the desktop value and in any mode.
+    pub(crate) busybox: bool,
+    /// `opt/clean-slate/shell` held a value other than `busybox` or `native`.
+    shell_not_understood: bool,
     detail: Detail,
 }
 
@@ -98,20 +100,23 @@ impl BootOption {
         Self {
             mode: DesktopMode::Off,
             terminal: false,
-            native_shell: false,
+            busybox: false,
+            shell_not_understood: false,
             detail: Detail::Quiet,
         }
     }
 
     /// The `InitBootstrap.desktop_mode` word the option asks for.
     pub(crate) const fn word(&self) -> u64 {
-        match self.mode {
+        let desktop = match self.mode {
             DesktopMode::Off => DESKTOP_MODE_OFF,
-            DesktopMode::On(_) if self.terminal && self.native_shell => {
-                self.mode.word() | DESKTOP_MODE_TERMINAL | DESKTOP_MODE_NATIVE_SHELL
-            }
             DesktopMode::On(_) if self.terminal => self.mode.word() | DESKTOP_MODE_TERMINAL,
             DesktopMode::On(_) => self.mode.word(),
+        };
+        if self.busybox {
+            desktop | DESKTOP_MODE_BUSYBOX
+        } else {
+            desktop
         }
     }
 }
@@ -145,7 +150,55 @@ fn read_when_hypervisor(hypervisor_present: bool, io: &mut impl FwCfgIo) -> Boot
     if !hypervisor_present {
         return BootOption::off();
     }
-    read_from_io(io)
+    let mut option = read_from_io(io);
+    match read_shell_option(io) {
+        ShellOption::Native => {}
+        ShellOption::BusyBox => option.busybox = true,
+        ShellOption::NotUnderstood => option.shell_not_understood = true,
+    }
+    option
+}
+
+// ---- #392: the shell option ---------------------------------------------------------------------
+
+const SHELL_FILE_NAME: &[u8] = b"opt/clean-slate/shell";
+/// `busybox` is seven bytes; anything past this is not a value.
+const MAX_SHELL_OPTION_BYTES: usize = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShellOption {
+    /// No file, or `native`: the shell rows run the native shell, the default.
+    Native,
+    /// `busybox`: the shell rows run BusyBox `ash` from the Linux personality.
+    BusyBox,
+    /// Any other value, or one too long to read: the native shell, and a line saying so.
+    NotUnderstood,
+}
+
+fn read_shell_option(io: &mut impl FwCfgIo) -> ShellOption {
+    let Some((select, size)) = find_named_file(io, SHELL_FILE_NAME) else {
+        return ShellOption::Native;
+    };
+    let Some(len) = usize::try_from(size)
+        .ok()
+        .filter(|len| *len <= MAX_SHELL_OPTION_BYTES)
+    else {
+        return ShellOption::NotUnderstood;
+    };
+    let mut payload = [0u8; MAX_SHELL_OPTION_BYTES];
+    io.select(select);
+    if read_bounded(io, &mut payload[..len]).is_err() {
+        return ShellOption::NotUnderstood;
+    }
+    parse_shell_value(&payload[..len])
+}
+
+fn parse_shell_value(bytes: &[u8]) -> ShellOption {
+    match bytes {
+        b"busybox" => ShellOption::BusyBox,
+        b"native" => ShellOption::Native,
+        _ => ShellOption::NotUnderstood,
+    }
 }
 
 pub(crate) fn log_boot_option(option: &BootOption) {
@@ -162,11 +215,14 @@ pub(crate) fn log_boot_option(option: &BootOption) {
     kernel_log_line(option.mode.profile_line());
     if option.terminal && option.mode != DesktopMode::Off {
         kernel_log_line("[KERN] boot option terminal=on: the desktop declares the terminal rows");
-        if option.native_shell {
-            kernel_log_line(
-                "[KERN] boot option shell=native: the terminal's shell is the native shell",
-            );
-        }
+    }
+    if option.shell_not_understood {
+        kernel_log_line(
+            "[KERN] boot option opt/clean-slate/shell not understood; the shell rows run the native shell",
+        );
+    }
+    if option.busybox {
+        kernel_log_line("[KERN] boot option shell=busybox: the shell rows run BusyBox");
     }
 }
 
@@ -199,17 +255,15 @@ fn log_not_understood(bytes: &[u8]) {
 /// `q0` or `q1`, optionally with `-terminal` or `-bare`, and nothing else: no whitespace, no
 /// trailing NUL. The terminal is on the default desktop (#311), so plain `q0`/`q1` include it
 /// and `-terminal` is the same profile; `-bare` is the desktop without its rows, which the
-/// lanes that count the desktop's own rows boot. `-native-shell` is the default desktop with
-/// the native shell in the terminal (#388). Returns the backend, the terminal flag and the
-/// native-shell flag.
-fn parse_desktop_value(bytes: &[u8]) -> Option<(DesktopBackend, bool, bool)> {
+/// lanes that count the desktop's own rows boot. `-native-shell` (#388) is another spelling of
+/// the default desktop, whose shells are native since #392. Returns the backend and the
+/// terminal flag. Which shell the rows run is `opt/clean-slate/shell`'s.
+fn parse_desktop_value(bytes: &[u8]) -> Option<(DesktopBackend, bool)> {
     match bytes {
-        b"q0" | b"q0-terminal" => Some((DesktopBackend::Framebuffer, true, false)),
-        b"q1" | b"q1-terminal" => Some((DesktopBackend::VirtioGpu, true, false)),
-        b"q0-bare" => Some((DesktopBackend::Framebuffer, false, false)),
-        b"q1-bare" => Some((DesktopBackend::VirtioGpu, false, false)),
-        b"q0-native-shell" => Some((DesktopBackend::Framebuffer, true, true)),
-        b"q1-native-shell" => Some((DesktopBackend::VirtioGpu, true, true)),
+        b"q0" | b"q0-terminal" | b"q0-native-shell" => Some((DesktopBackend::Framebuffer, true)),
+        b"q1" | b"q1-terminal" | b"q1-native-shell" => Some((DesktopBackend::VirtioGpu, true)),
+        b"q0-bare" => Some((DesktopBackend::Framebuffer, false)),
+        b"q1-bare" => Some((DesktopBackend::VirtioGpu, false)),
         _ => None,
     }
 }
@@ -251,7 +305,8 @@ fn read_from_io(io: &mut impl FwCfgIo) -> BootOption {
         return BootOption {
             mode: DesktopMode::Off,
             terminal: false,
-            native_shell: false,
+            busybox: false,
+            shell_not_understood: false,
             detail: Detail::Overlong { len: size },
         };
     }
@@ -262,16 +317,18 @@ fn read_from_io(io: &mut impl FwCfgIo) -> BootOption {
         return unreadable();
     }
     match parse_desktop_value(&payload[..len]) {
-        Some((backend, terminal, native_shell)) => BootOption {
+        Some((backend, terminal)) => BootOption {
             mode: DesktopMode::On(backend),
             terminal,
-            native_shell,
+            busybox: false,
+            shell_not_understood: false,
             detail: Detail::Quiet,
         },
         None => BootOption {
             mode: DesktopMode::Off,
             terminal: false,
-            native_shell: false,
+            busybox: false,
+            shell_not_understood: false,
             detail: Detail::NotUnderstood {
                 bytes: payload,
                 len,
@@ -284,7 +341,8 @@ fn unreadable() -> BootOption {
     BootOption {
         mode: DesktopMode::Off,
         terminal: false,
-        native_shell: false,
+        busybox: false,
+        shell_not_understood: false,
         detail: Detail::DirectoryUnreadable,
     }
 }
@@ -362,6 +420,16 @@ fn read_display_size(io: &mut impl FwCfgIo) -> Option<(u32, u32)> {
 /// Finds `name` in the file directory and reads it whole into `out`; `None` when the device,
 /// the directory or the file is missing or unreadable, or the file is longer than `out`.
 fn read_named_file(io: &mut impl FwCfgIo, name: &[u8], out: &mut [u8]) -> Option<usize> {
+    let (select, size) = find_named_file(io, name)?;
+    let len = usize::try_from(size).ok().filter(|len| *len <= out.len())?;
+    io.select(select);
+    read_bounded(io, &mut out[..len]).ok()?;
+    Some(len)
+}
+
+/// `name`'s selector and size; `None` when the device, the directory or the file is missing or
+/// the directory is unreadable.
+fn find_named_file(io: &mut impl FwCfgIo, name: &[u8]) -> Option<(u16, u32)> {
     io.select(SIGNATURE_KEY);
     let mut signature = [0u8; 4];
     read_bounded(io, &mut signature).ok()?;
@@ -385,11 +453,7 @@ fn read_named_file(io: &mut impl FwCfgIo, name: &[u8], out: &mut [u8]) -> Option
             found = Some((select, size));
         }
     }
-    let (select, size) = found?;
-    let len = usize::try_from(size).ok().filter(|len| *len <= out.len())?;
-    io.select(select);
-    read_bounded(io, &mut out[..len]).ok()?;
-    Some(len)
+    found
 }
 
 /// `WIDTHxHEIGHT`: one to four decimal digits each, no sign, space or leading zero.
@@ -600,7 +664,8 @@ mod tests {
                 BootOption {
                     mode: DesktopMode::On(backend),
                     terminal: false,
-                    native_shell: false,
+                    busybox: false,
+                    shell_not_understood: false,
                     detail: Detail::Quiet,
                 }
             );
@@ -644,7 +709,7 @@ mod tests {
     }
 
     #[test]
-    fn native_shell_values_set_both_flags() {
+    fn native_shell_values_are_the_default_desktop() {
         for (payload, backend, word) in [
             (
                 b"q0-native-shell".as_slice(),
@@ -662,11 +727,46 @@ mod tests {
             let mut io = device(&[file], &[(0x21, payload)]);
             let option = read_from_io(&mut io);
             assert_eq!(option.mode, DesktopMode::On(backend));
-            assert!(option.terminal && option.native_shell);
-            assert_eq!(
-                option.word(),
-                word | DESKTOP_MODE_TERMINAL | DESKTOP_MODE_NATIVE_SHELL
-            );
+            assert!(option.terminal && !option.busybox);
+            assert_eq!(option.word(), word | DESKTOP_MODE_TERMINAL);
+        }
+    }
+
+    #[test]
+    fn the_shell_option_selects_busybox_in_any_mode() {
+        let shell = entry(7, 0x31, "opt/clean-slate/shell");
+        let desktop = entry(2, 0x32, "opt/clean-slate/desktop");
+        let mut io = device(&[shell], &[(0x31, b"busybox")]);
+        let option = read_when_hypervisor(true, &mut io);
+        assert_eq!(option.mode, DesktopMode::Off);
+        assert!(option.busybox);
+        assert_eq!(option.word(), DESKTOP_MODE_OFF | DESKTOP_MODE_BUSYBOX);
+        let mut io = device(&[desktop, shell], &[(0x31, b"busybox"), (0x32, b"q1")]);
+        let option = read_when_hypervisor(true, &mut io);
+        assert_eq!(
+            option.word(),
+            DESKTOP_MODE_VIRTIO_GPU | DESKTOP_MODE_TERMINAL | DESKTOP_MODE_BUSYBOX
+        );
+        let native = entry(6, 0x31, "opt/clean-slate/shell");
+        let mut io = device(&[native], &[(0x31, b"native")]);
+        let option = read_when_hypervisor(true, &mut io);
+        assert!(!option.busybox && !option.shell_not_understood);
+        let mut io = device(&[desktop], &[(0x32, b"q1")]);
+        let option = read_when_hypervisor(true, &mut io);
+        assert!(!option.busybox && !option.shell_not_understood);
+        for payload in [
+            b"BusyBox".as_slice(),
+            b"ash",
+            b"",
+            b"busybox\n",
+            b"busybox-and-more",
+        ] {
+            let file = entry(payload.len() as u32, 0x31, "opt/clean-slate/shell");
+            let mut io = device(&[file], &[(0x31, payload)]);
+            let option = read_when_hypervisor(true, &mut io);
+            assert!(!option.busybox, "{payload:?}");
+            assert!(option.shell_not_understood, "{payload:?}");
+            assert_eq!(option.word(), DESKTOP_MODE_OFF);
         }
     }
 
@@ -686,6 +786,7 @@ mod tests {
             b"q1-native",
             b"native-shell",
             b"q1-native-shell\0",
+            b"q1-busybox",
         ] {
             let file = entry(payload.len() as u32, 0x22, "opt/clean-slate/desktop");
             let mut io = device(&[file], &[(0x22, payload)]);
@@ -706,7 +807,8 @@ mod tests {
             BootOption {
                 mode: DesktopMode::Off,
                 terminal: false,
-                native_shell: false,
+                busybox: false,
+                shell_not_understood: false,
                 detail: Detail::Overlong { len: 1_000 },
             }
         );

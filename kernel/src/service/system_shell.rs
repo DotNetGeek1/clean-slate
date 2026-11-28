@@ -250,7 +250,9 @@ pub(crate) fn publish_linux_service_exit(pid: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clean_slate_service_fixtures::manifest::{grants_for, SYSTEM_MANIFEST};
+    use clean_slate_service_fixtures::manifest::{
+        grants_for, BUSYBOX_SYSTEM_MANIFEST as SYSTEM_MANIFEST,
+    };
     use clean_slate_service_fixtures::SYSTEM_SHELL_SERVICE_ID;
 
     #[test]

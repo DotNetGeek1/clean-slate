@@ -219,9 +219,9 @@ struct RunOptions {
     framebuffer: bool,
     /// `--bare`: the desktop without the terminal window and its shell (`q0-bare`, `q1-bare`).
     bare: bool,
-    /// `--native-shell`: the terminal runs the native shell (`q0-native-shell`,
-    /// `q1-native-shell`, #388).
-    native_shell: bool,
+    /// `--busybox`: the shell rows run BusyBox `ash` instead of the native shell
+    /// (`opt/clean-slate/shell=busybox`, #392), with or without the desktop.
+    busybox: bool,
 }
 
 /// Which rows the desktop declares beyond its own three.
@@ -229,10 +229,8 @@ struct RunOptions {
 pub(crate) enum DesktopProfile {
     /// No terminal (`q0-bare`, `q1-bare`).
     Bare,
-    /// The terminal window and BusyBox in its shell row (`q0`, `q1`): the default.
+    /// The terminal window and its shell (`q0`, `q1`): the default.
     Terminal,
-    /// The terminal window and the native shell in its shell row (#388).
-    NativeShell,
 }
 
 impl DesktopProfile {
@@ -243,10 +241,17 @@ impl DesktopProfile {
             (false, Self::Terminal) => "q1",
             (true, Self::Bare) => "q0-bare",
             (false, Self::Bare) => "q1-bare",
-            (true, Self::NativeShell) => "q0-native-shell",
-            (false, Self::NativeShell) => "q1-native-shell",
         }
     }
+}
+
+/// #392: the fw_cfg entry that puts BusyBox `ash` in the shell rows instead of the native
+/// shell, in any boot profile.
+pub(crate) fn busybox_qemu_args() -> Vec<String> {
+    vec![
+        "-fw_cfg".to_owned(),
+        "name=opt/clean-slate/shell,string=busybox".to_owned(),
+    ]
 }
 
 /// #313: QEMU ids of the virtio keyboard and tablet that `run --desktop` and
@@ -302,8 +307,6 @@ impl RunOptions {
     const fn profile(self) -> DesktopProfile {
         if self.bare {
             DesktopProfile::Bare
-        } else if self.native_shell {
-            DesktopProfile::NativeShell
         } else {
             DesktopProfile::Terminal
         }
@@ -329,19 +332,17 @@ fn parse_run_options(args: &[OsString]) -> Result<RunOptions, XtaskError> {
             options.bare = true;
             continue;
         }
-        if arg == OsStr::new("--native-shell") {
-            options.native_shell = true;
+        if arg == OsStr::new("--busybox") {
+            options.busybox = true;
             continue;
         }
         return Err(XtaskError::InvalidOption(
             arg.to_string_lossy().into_owned(),
         ));
     }
-    if (options.framebuffer || options.bare || options.native_shell) && !options.desktop
-        || (options.bare && options.native_shell)
-    {
+    if (options.framebuffer || options.bare) && !options.desktop {
         return Err(XtaskError::InvalidCommand(
-            "usage: cargo xtask run [--net] [--desktop] [--framebuffer] [--bare | --native-shell]"
+            "usage: cargo xtask run [--net] [--desktop [--framebuffer] [--bare]] [--busybox]"
                 .to_owned(),
         ));
     }
@@ -365,6 +366,9 @@ fn launch_config(options: RunOptions, disk: PathBuf, fixture_port: Option<u16>) 
         }
         config.extra_args = desktop_qemu_args_for(options.framebuffer, options.profile());
         config.extra_args.extend(virtio_input_qemu_args());
+    }
+    if options.busybox {
+        config.extra_args.extend(busybox_qemu_args());
     }
     config
 }
@@ -399,7 +403,7 @@ fn start_peer(m9_profile: bool) -> Result<M7FixturePeer, XtaskError> {
     .map_err(XtaskError::Io)
 }
 
-/// `cargo xtask run [--net] [--desktop] [--framebuffer] [--bare | --native-shell]`. `run-gdb` and `run-gdb-entry` take
+/// `cargo xtask run [--net] [--desktop [--framebuffer] [--bare]] [--busybox]`. `run-gdb` and `run-gdb-entry` take
 /// `--net` only; `--desktop` is refused there.
 pub(crate) fn run(
     args: &[OsString],
@@ -438,6 +442,14 @@ pub(crate) fn run(
             }
         );
     }
+    println!(
+        "[XTSK] shell rows run {}",
+        if options.busybox {
+            "BusyBox ash (opt/clean-slate/shell=busybox)"
+        } else {
+            "the native shell (pass --busybox for BusyBox ash)"
+        }
+    );
     let result = run_vm_inner_with_config(
         wait_for_gdb,
         debug_entry,
@@ -992,21 +1004,22 @@ pub(crate) fn check_no_desktop_rows(output: &str, launched: &str) -> Result<(), 
     }
 }
 
+/// The native serial shell (#392): exactly its row's authority, the console port's plain
+/// client record granted before its launch audit, its start and `ready home=on` lines, and its
+/// own ready report.
 fn check_shell(
     output: &str,
     pid: u64,
-    generation: u64,
+    _generation: u64,
     audit: &str,
     ready: &str,
 ) -> Result<(), String> {
-    let expected_audit = format!(
-        "[SVC ] authority service={SHELL_SERVICE} pid={pid} lifecycle-control=0 console=1 block-device=0 object-service=0 network=0 net-client=1 net-client-entitlement=1 tmp-objects=5 gfx-serve=0 gfx-shell=0 gfx-client=0 display=0 input=0 audit-read=0 audit-store=0 con-serve=0 con-device=0 con-client=1 launch-serve=0 launch-client=0 power=0 observe=0 other=0 revoked=0 allowance=0 owned-endpoints=0 ports=0 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=0 linux=1 console-input=1 matches-manifest=1"
-    );
-    if audit != expected_audit {
+    use crate::system_shell::{expected_native_authority, NATIVE_READY_SUFFIX};
+    if audit != expected_native_authority(pid) {
         return Err(format!("shell authority {audit:?}"));
     }
-    // The console port's client capability routes the shell's console fds through the console
-    // service (#310): granted to the shell's pid before its launch audit.
+    // The console port's client capability carries the shell's console stream (#310): granted
+    // to the shell's pid before its launch audit.
     let connect = only_line(
         output,
         &format!("[CONS] authority granted pid={pid} port={CONSOLE_SERVICE}:"),
@@ -1022,15 +1035,14 @@ fn check_shell(
             ))
         }
     }
-    let process = only_line(output, "[SVC ] shell process ")?;
-    let expected_process = format!(
-        "[SVC ] shell process pid={pid} gen={generation} argv=/bin/sh,-i env=PATH=/bin stdin=1 stdout=1 tmp=1 net-client=1"
-    );
-    if process != expected_process {
-        return Err(format!("shell process line {process:?}"));
+    for line in [
+        format!("[IPC ] console pid={pid}: [NSH ] start pid={pid}"),
+        format!("[IPC ] console pid={pid}: [NSH ] ready home=on"),
+    ] {
+        only_line(output, &line).map_err(|_| format!("native shell: no {line:?}"))?;
     }
-    if !ready.ends_with(" kernel-observed first-console-input-wait") {
-        return Err(format!("shell ready without blocking on stdin: {ready:?}"));
+    if !ready.ends_with(NATIVE_READY_SUFFIX) {
+        return Err(format!("native shell ready report {ready:?}"));
     }
     Ok(())
 }
@@ -1070,10 +1082,11 @@ mod tests {
              [SVC ] authority service=20992 pid=5 lifecycle-control=0 console=0 block-device=0 object-service=0 network=1 net-client=0 net-client-entitlement=0 tmp-objects=0 gfx-serve=0 gfx-shell=0 gfx-client=0 display=0 input=0 audit-read=0 audit-store=0 con-serve=0 con-device=0 con-client=0 launch-serve=0 launch-client=0 power=0 observe=0 other=0 revoked=0 allowance=0 owned-endpoints=0 ports=0 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=1 linux=0 console-input=0 matches-manifest=1\n\
              [SVC ] launch service=20992 pid=5 gen=1\n\
              [IPC ] console pid=3: [INIT] service=20736,22016 ready; starting service=21504\n\
-             [SVC ] shell process pid=6 gen=1 argv=/bin/sh,-i env=PATH=/bin stdin=1 stdout=1 tmp=1 net-client=1\n\
+             [CAP ] object grant holder=6 object=5046272 rights=read|write|directory\n\
              [CONS] authority granted pid=6 port=22016:8 rights=connect\n\
-             [SVC ] authority service=21504 pid=6 lifecycle-control=0 console=1 block-device=0 object-service=0 network=0 net-client=1 net-client-entitlement=1 tmp-objects=5 gfx-serve=0 gfx-shell=0 gfx-client=0 display=0 input=0 audit-read=0 audit-store=0 con-serve=0 con-device=0 con-client=1 launch-serve=0 launch-client=0 power=0 observe=0 other=0 revoked=0 allowance=0 owned-endpoints=0 ports=0 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=0 linux=1 console-input=1 matches-manifest=1\n\
+             {shell_authority}\n\
              [SVC ] launch service=21504 pid=6 gen=1\n\
+             [IPC ] console pid=6: [NSH ] start pid=6\n\
              [IPC ] console pid=3: [INIT] service=20736 ready; starting service=21760\n\
              {audit_authority}\n\
              [SVC ] launch service=21760 pid=7 gen=1\n\
@@ -1085,11 +1098,9 @@ mod tests {
              [IPC ] console pid=3: [INIT] service=21760 ready gen=1\n\
              [SVC ] ready service=20992 pid=5 gen=1 source=live-instance kernel-observed raw-backend=virtio service-reported link-up=1\n\
              [IPC ] console pid=3: [INIT] service=20992 ready gen=1\n\
-             [CON ] pid=6: \n\
-             [CON ] pid=6: \n\
-             [CON ] pid=6: # BusyBox v1.37.0 (2026-09-23 09:18:28 UTC) built-in shell (ash)\n\
-             [CON ] pid=6: \n\
-             [SVC ] ready service=21504 pid=6 gen=1 source=live-instance kernel-observed first-console-input-wait\n\
+             [SVC ] ready service=21504 pid=6 gen=1 source=live-instance kernel-observed block-write-requests=0 service-reported detail=0x0\n\
+             [IPC ] console pid=6: [NSH ] ready home=on\n\
+             [CON ] pid=6: $ \n\
              [IPC ] console pid=3: [INIT] service=21504 ready gen=1\n\
              [IPC ] console pid=3: [INIT] boot settled running=5 down=0; waiting, no deadline\n\
              [IPC ] console pid=3: [INIT] usage rows=6 init=1 compositor=0 init-cpu-grew=1\n\
@@ -1097,6 +1108,7 @@ mod tests {
              [KERN] idle thread halted 16 times in a row while init pid=3 waited with no deadline\n",
             audit_authority = expected_audit_authority(7),
             console_authority = expected_console_authority(8),
+            shell_authority = crate::system_shell::expected_native_authority(6),
             store_boot = 2 - u64::from(formatted),
             store_records = if formatted == 1 { 0 } else { 31 },
         )
@@ -1210,26 +1222,24 @@ mod tests {
     }
 
     #[test]
-    fn the_shell_holds_exactly_its_row_and_is_ready_on_stdin() {
+    fn the_native_shell_holds_exactly_its_row_and_reports_ready() {
         for (from, to) in [
-            ("tmp-objects=5", "tmp-objects=0"),
-            ("linux=1 console-input=1", "linux=1 console-input=0"),
+            ("pid=6 lifecycle-control=0 console=1 block-device=0 object-service=0 network=0 net-client=1 net-client-entitlement=1 tmp-objects=1", "pid=6 lifecycle-control=0 console=1 block-device=0 object-service=0 network=0 net-client=1 net-client-entitlement=1 tmp-objects=5"),
+            ("launch-client=1 power=0 observe=1 other=0 revoked=0 allowance=0 owned-endpoints=0 ports=0 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=0 linux=0", "launch-client=1 power=0 observe=1 other=0 revoked=0 allowance=0 owned-endpoints=0 ports=0 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=0 linux=1"),
             (
                 "pid=6 lifecycle-control=0 console=1 block-device=0 object-service=0 network=0",
                 "pid=6 lifecycle-control=0 console=1 block-device=0 object-service=0 network=1",
             ),
             (
-                "network=0 net-client=1 net-client-entitlement=1",
-                "network=0 net-client=0 net-client-entitlement=1",
+                "con-client=1 launch-serve=0 launch-client=1 power=0 observe=1",
+                "con-client=1 launch-serve=0 launch-client=1 power=1 observe=1",
             ),
+            ("[NSH ] ready home=on", "[NSH ] ready home=off"),
+            ("[NSH ] start pid=6", "[NSH ] start pid=7"),
             (
-                "net-client=1 net-client-entitlement=1",
-                "net-client=1 net-client-entitlement=0",
+                "pid=6 gen=1 source=live-instance kernel-observed block-write-requests=0 service-reported detail=0x0",
+                "pid=6 gen=1 source=live-instance kernel-observed first-console-input-wait",
             ),
-            ("tmp=1 net-client=1", "tmp=1 net-client=0"),
-            ("stdin=1", "stdin=0"),
-            ("env=PATH=/bin", "env=PATH=/bin:/sbin"),
-            (" first-console-input-wait", " service-reported"),
         ] {
             let text = transcript(1, 9).replace(from, to);
             assert!(validate_boot(&text, Formatted::Yes).is_err(), "{to}");
@@ -1275,7 +1285,7 @@ mod tests {
             "",
         );
         assert!(validate_boot(&text, Formatted::Yes).is_err());
-        let ready = "[SVC ] ready service=21504 pid=6 gen=1 source=live-instance kernel-observed first-console-input-wait\n";
+        let ready = "[SVC ] ready service=21504 pid=6 gen=1 source=live-instance kernel-observed block-write-requests=0 service-reported detail=0x0\n";
         let text = transcript(1, 9).replace(ready, "").replace(
             "[SVC ] launch service=21504 pid=6 gen=1\n",
             &format!("{ready}[SVC ] launch service=21504 pid=6 gen=1\n"),
@@ -1438,7 +1448,7 @@ mod tests {
                 desktop: true,
                 framebuffer: true,
                 bare: false,
-                native_shell: false,
+                busybox: false,
             }
         );
         assert!(parse_run_options(&["--disk".into()]).is_err());
@@ -1504,20 +1514,26 @@ mod tests {
             .iter()
             .any(|arg| arg == "name=opt/clean-slate/desktop,string=q1-bare"));
         assert!(parse_run_options(&["--native-shell".into()]).is_err());
-        assert!(
-            parse_run_options(&["--desktop".into(), "--bare".into(), "--native-shell".into()])
-                .is_err()
-        );
-        let native = launch_config(
-            parse_run_options(&["--desktop".into(), "--native-shell".into()]).unwrap(),
+        // #392: BusyBox with or without the desktop.
+        let busybox = launch_config(
+            parse_run_options(&["--busybox".into()]).unwrap(),
             PathBuf::from("DISK.img"),
             None,
         );
-        assert!(native
+        assert_eq!(busybox.extra_args, busybox_qemu_args());
+        let busybox = launch_config(
+            parse_run_options(&["--desktop".into(), "--busybox".into()]).unwrap(),
+            PathBuf::from("DISK.img"),
+            None,
+        );
+        assert!(busybox
             .extra_args
             .iter()
-            .any(|arg| arg == "name=opt/clean-slate/desktop,string=q1-native-shell"));
-        assert_eq!(DesktopProfile::NativeShell.value(true), "q0-native-shell");
+            .any(|arg| arg == "name=opt/clean-slate/desktop,string=q1"));
+        assert!(busybox
+            .extra_args
+            .iter()
+            .any(|arg| arg == "name=opt/clean-slate/shell,string=busybox"));
     }
 
     #[test]

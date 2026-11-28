@@ -37,6 +37,9 @@ fn hello_writes_its_arguments_and_exits_as_asked() {
         (&["--exit"][..], Hello::Exit(0)),
         (&["--fault"][..], Hello::Fault),
         (&["--hang"][..], Hello::Hang),
+        (&["--spin", "8000"][..], Hello::Spin(8000)),
+        (&["--spin", "999999"][..], Hello::Spin(60_000)),
+        (&["--spin"][..], Hello::Spin(0)),
         (&[][..], Hello::Exit(0)),
     ] {
         assert_eq!(hello::mode(Args::new(&block(args))), want, "{args:?}");
@@ -73,6 +76,7 @@ fn fake_hello(args: &[Vec<u8>]) -> ChildStatus {
         Hello::Exit(code) => ChildStatus::Exited(code),
         Hello::Fault => ChildStatus::Faulted(6),
         Hello::Hang => ChildStatus::Running,
+        Hello::Spin(_) => ChildStatus::Exited(0),
     }
 }
 

@@ -26,7 +26,7 @@ pub struct NativeProgram {
     pub memory_pages: u64,
 }
 
-/// `hello [--exit N | --fault | --hang] [words...]`: writes `hello:` and its arguments to each
+/// `hello [--exit N | --fault | --hang | --spin MS] [words...]`: writes `hello:` and its arguments to each
 /// console it was given, then exits 0, or as its first argument says.
 pub const HELLO_PROGRAM: NativeProgram = NativeProgram {
     name: "hello",
