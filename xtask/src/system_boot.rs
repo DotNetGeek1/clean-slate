@@ -54,7 +54,7 @@ const CONSOLE_PROBE: &str = "[INIT] console probe on a non-console handle";
 /// [`validate_boot`] and the settle count check them.
 /// Kernel lines (`[KERN]`, `[SVC ]`) are printed by the kernel; `[INIT]` lines reach serial
 /// only through init's console capability, as `[IPC ] console pid=N: …`.
-pub(crate) const MARKERS: [MarkerStep<'static>; 19] = [
+pub(crate) const MARKERS: [MarkerStep<'static>; 20] = [
     MarkerStep::Ordered("[KERN] serial console input on vector="),
     MarkerStep::Ordered("[KERN] boot profile=base"),
     MarkerStep::Ordered("[KERN] init launched pid="),
@@ -81,6 +81,7 @@ pub(crate) const MARKERS: [MarkerStep<'static>; 19] = [
         "[INIT] service=20992 ready gen=1",
     ]),
     MarkerStep::Ordered("[INIT] boot settled running=5 down=0; waiting, no deadline"),
+    crate::system_desktop::USAGE_BASE,
     MarkerStep::Ordered("[KERN] idle thread halted 16 times in a row while init pid="),
 ];
 
@@ -218,6 +219,34 @@ struct RunOptions {
     framebuffer: bool,
     /// `--bare`: the desktop without the terminal window and its shell (`q0-bare`, `q1-bare`).
     bare: bool,
+    /// `--native-shell`: the terminal runs the native shell (`q0-native-shell`,
+    /// `q1-native-shell`, #388).
+    native_shell: bool,
+}
+
+/// Which rows the desktop declares beyond its own three.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DesktopProfile {
+    /// No terminal (`q0-bare`, `q1-bare`).
+    Bare,
+    /// The terminal window and BusyBox in its shell row (`q0`, `q1`): the default.
+    Terminal,
+    /// The terminal window and the native shell in its shell row (#388).
+    NativeShell,
+}
+
+impl DesktopProfile {
+    /// The `opt/clean-slate/desktop` value.
+    pub(crate) const fn value(self, framebuffer: bool) -> &'static str {
+        match (framebuffer, self) {
+            (true, Self::Terminal) => "q0",
+            (false, Self::Terminal) => "q1",
+            (true, Self::Bare) => "q0-bare",
+            (false, Self::Bare) => "q1-bare",
+            (true, Self::NativeShell) => "q0-native-shell",
+            (false, Self::NativeShell) => "q1-native-shell",
+        }
+    }
 }
 
 /// #313: QEMU ids of the virtio keyboard and tablet that `run --desktop` and
@@ -246,12 +275,19 @@ pub(crate) fn desktop_qemu_args(framebuffer: bool) -> Vec<String> {
 /// [`desktop_qemu_args`] for the default desktop (`q0`, `q1`) when `terminal`, which also declares
 /// the terminal window and its shell (#311).
 pub(crate) fn desktop_qemu_args_with(framebuffer: bool, terminal: bool) -> Vec<String> {
-    let value = match (framebuffer, terminal) {
-        (true, true) => "q0",
-        (false, true) => "q1",
-        (true, false) => "q0-bare",
-        (false, false) => "q1-bare",
-    };
+    desktop_qemu_args_for(
+        framebuffer,
+        if terminal {
+            DesktopProfile::Terminal
+        } else {
+            DesktopProfile::Bare
+        },
+    )
+}
+
+/// [`desktop_qemu_args`] for any [`DesktopProfile`].
+pub(crate) fn desktop_qemu_args_for(framebuffer: bool, profile: DesktopProfile) -> Vec<String> {
+    let value = profile.value(framebuffer);
     let mut args = vec![
         "-fw_cfg".to_owned(),
         format!("name=opt/clean-slate/desktop,string={value}"),
@@ -260,6 +296,18 @@ pub(crate) fn desktop_qemu_args_with(framebuffer: bool, terminal: bool) -> Vec<S
         args.extend(crate::m10_virtio_gpu::qemu_args());
     }
     args
+}
+
+impl RunOptions {
+    const fn profile(self) -> DesktopProfile {
+        if self.bare {
+            DesktopProfile::Bare
+        } else if self.native_shell {
+            DesktopProfile::NativeShell
+        } else {
+            DesktopProfile::Terminal
+        }
+    }
 }
 
 fn parse_run_options(args: &[OsString]) -> Result<RunOptions, XtaskError> {
@@ -281,13 +329,20 @@ fn parse_run_options(args: &[OsString]) -> Result<RunOptions, XtaskError> {
             options.bare = true;
             continue;
         }
+        if arg == OsStr::new("--native-shell") {
+            options.native_shell = true;
+            continue;
+        }
         return Err(XtaskError::InvalidOption(
             arg.to_string_lossy().into_owned(),
         ));
     }
-    if (options.framebuffer || options.bare) && !options.desktop {
+    if (options.framebuffer || options.bare || options.native_shell) && !options.desktop
+        || (options.bare && options.native_shell)
+    {
         return Err(XtaskError::InvalidCommand(
-            "usage: cargo xtask run [--net] [--desktop] [--framebuffer] [--bare]".to_owned(),
+            "usage: cargo xtask run [--net] [--desktop] [--framebuffer] [--bare | --native-shell]"
+                .to_owned(),
         ));
     }
     Ok(options)
@@ -308,7 +363,7 @@ fn launch_config(options: RunOptions, disk: PathBuf, fixture_port: Option<u16>) 
         if options.framebuffer {
             config.vga = Some("std");
         }
-        config.extra_args = desktop_qemu_args_with(options.framebuffer, !options.bare);
+        config.extra_args = desktop_qemu_args_for(options.framebuffer, options.profile());
         config.extra_args.extend(virtio_input_qemu_args());
     }
     config
@@ -344,7 +399,7 @@ fn start_peer(m9_profile: bool) -> Result<M7FixturePeer, XtaskError> {
     .map_err(XtaskError::Io)
 }
 
-/// `cargo xtask run [--net] [--desktop] [--framebuffer] [--bare]`. `run-gdb` and `run-gdb-entry` take
+/// `cargo xtask run [--net] [--desktop] [--framebuffer] [--bare | --native-shell]`. `run-gdb` and `run-gdb-entry` take
 /// `--net` only; `--desktop` is refused there.
 pub(crate) fn run(
     args: &[OsString],
@@ -375,12 +430,7 @@ pub(crate) fn run(
     if options.desktop {
         println!(
             "[XTSK] desktop boot option opt/clean-slate/desktop={} ({})",
-            match (options.framebuffer, options.bare) {
-                (true, false) => "q0",
-                (false, false) => "q1",
-                (true, true) => "q0-bare",
-                (false, true) => "q1-bare",
-            },
+            options.profile().value(options.framebuffer),
             if options.framebuffer {
                 "-vga std"
             } else {
@@ -613,7 +663,7 @@ fn validate_boot(output: &str, formatted: Formatted) -> Result<BootSummary, Stri
     check_no_desktop_rows(output, launched)?;
     let authority = only_line(output, "[KERN] init authority pid=")?;
     let expected_authority = format!(
-        "[KERN] init authority pid={init_pid} lifecycle-control=1 console=1 block-device=0 object-service=0 network=0 net-client=0 net-client-entitlement=0 tmp-objects=0 gfx-serve=0 gfx-shell=0 gfx-client=0 display=0 input=0 audit-read=0 audit-store=0 con-serve=0 con-device=0 con-client=0 launch-serve=1 launch-client=0 other=0 revoked=0 allowance=0 owned-endpoints=0 ports=1 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=0 linux=0 console-input=0 expected-only-lifecycle-console-launcher=1"
+        "[KERN] init authority pid={init_pid} lifecycle-control=1 console=1 block-device=0 object-service=0 network=0 net-client=0 net-client-entitlement=0 tmp-objects=0 gfx-serve=0 gfx-shell=0 gfx-client=0 display=0 input=0 audit-read=0 audit-store=0 con-serve=0 con-device=0 con-client=0 launch-serve=1 launch-client=0 observe=1 other=0 revoked=0 allowance=0 owned-endpoints=0 ports=1 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=0 linux=0 console-input=0 expected-only-lifecycle-console-launcher=1"
     );
     if authority != expected_authority {
         return Err(format!("init authority line {authority:?}"));
@@ -820,7 +870,7 @@ fn check_console_refusal(output: &str, init_pid: u64) -> Result<(), String> {
 /// The audit service's launch audit: `AUDIT_READ` on the log and its console, nothing else.
 pub(crate) fn expected_audit_authority(pid: u64) -> String {
     format!(
-        "[SVC ] authority service={AUDIT_SERVICE} pid={pid} lifecycle-control=0 console=1 block-device=0 object-service=0 network=0 net-client=0 net-client-entitlement=0 tmp-objects=0 gfx-serve=0 gfx-shell=0 gfx-client=0 display=0 input=0 audit-read=1 audit-store=1 con-serve=0 con-device=0 con-client=0 launch-serve=0 launch-client=0 other=0 revoked=0 allowance=0 owned-endpoints=0 ports=0 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=0 linux=0 console-input=0 matches-manifest=1"
+        "[SVC ] authority service={AUDIT_SERVICE} pid={pid} lifecycle-control=0 console=1 block-device=0 object-service=0 network=0 net-client=0 net-client-entitlement=0 tmp-objects=0 gfx-serve=0 gfx-shell=0 gfx-client=0 display=0 input=0 audit-read=1 audit-store=1 con-serve=0 con-device=0 con-client=0 launch-serve=0 launch-client=0 observe=0 other=0 revoked=0 allowance=0 owned-endpoints=0 ports=0 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=0 linux=0 console-input=0 matches-manifest=1"
     )
 }
 
@@ -881,7 +931,7 @@ pub(crate) fn check_audit_service(
 /// on the port it registered and `READ` and `WRITE` on the serial console device, nothing else.
 pub(crate) fn expected_console_authority(pid: u64) -> String {
     format!(
-        "[SVC ] authority service={CONSOLE_SERVICE} pid={pid} lifecycle-control=0 console=1 block-device=0 object-service=0 network=0 net-client=0 net-client-entitlement=0 tmp-objects=0 gfx-serve=0 gfx-shell=0 gfx-client=0 display=0 input=0 audit-read=0 audit-store=0 con-serve=1 con-device=1 con-client=0 launch-serve=0 launch-client=0 other=0 revoked=0 allowance=0 owned-endpoints=0 ports=1 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=0 linux=0 console-input=0 matches-manifest=1"
+        "[SVC ] authority service={CONSOLE_SERVICE} pid={pid} lifecycle-control=0 console=1 block-device=0 object-service=0 network=0 net-client=0 net-client-entitlement=0 tmp-objects=0 gfx-serve=0 gfx-shell=0 gfx-client=0 display=0 input=0 audit-read=0 audit-store=0 con-serve=1 con-device=1 con-client=0 launch-serve=0 launch-client=0 observe=0 other=0 revoked=0 allowance=0 owned-endpoints=0 ports=1 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=0 linux=0 console-input=0 matches-manifest=1"
     )
 }
 
@@ -950,7 +1000,7 @@ fn check_shell(
     ready: &str,
 ) -> Result<(), String> {
     let expected_audit = format!(
-        "[SVC ] authority service={SHELL_SERVICE} pid={pid} lifecycle-control=0 console=1 block-device=0 object-service=0 network=0 net-client=1 net-client-entitlement=1 tmp-objects=5 gfx-serve=0 gfx-shell=0 gfx-client=0 display=0 input=0 audit-read=0 audit-store=0 con-serve=0 con-device=0 con-client=1 launch-serve=0 launch-client=0 other=0 revoked=0 allowance=0 owned-endpoints=0 ports=0 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=0 linux=1 console-input=1 matches-manifest=1"
+        "[SVC ] authority service={SHELL_SERVICE} pid={pid} lifecycle-control=0 console=1 block-device=0 object-service=0 network=0 net-client=1 net-client-entitlement=1 tmp-objects=5 gfx-serve=0 gfx-shell=0 gfx-client=0 display=0 input=0 audit-read=0 audit-store=0 con-serve=0 con-device=0 con-client=1 launch-serve=0 launch-client=0 observe=0 other=0 revoked=0 allowance=0 owned-endpoints=0 ports=0 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=0 linux=1 console-input=1 matches-manifest=1"
     );
     if audit != expected_audit {
         return Err(format!("shell authority {audit:?}"));
@@ -999,14 +1049,14 @@ mod tests {
              [KERN] serial console input on vector=49\n\
              [KERN] boot profile=base\n\
              [KERN] init launched pid=3 slot=0 declared-services=5\n\
-             [KERN] init authority pid=3 lifecycle-control=1 console=1 block-device=0 object-service=0 network=0 net-client=0 net-client-entitlement=0 tmp-objects=0 gfx-serve=0 gfx-shell=0 gfx-client=0 display=0 input=0 audit-read=0 audit-store=0 con-serve=0 con-device=0 con-client=0 launch-serve=1 launch-client=0 other=0 revoked=0 allowance=0 owned-endpoints=0 ports=1 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=0 linux=0 console-input=0 expected-only-lifecycle-console-launcher=1\n\
+             [KERN] init authority pid=3 lifecycle-control=1 console=1 block-device=0 object-service=0 network=0 net-client=0 net-client-entitlement=0 tmp-objects=0 gfx-serve=0 gfx-shell=0 gfx-client=0 display=0 input=0 audit-read=0 audit-store=0 con-serve=0 con-device=0 con-client=0 launch-serve=1 launch-client=0 observe=1 other=0 revoked=0 allowance=0 owned-endpoints=0 ports=1 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=0 linux=0 console-input=0 expected-only-lifecycle-console-launcher=1\n\
              [IPC ] console pid=3: [INIT] boot profile=base\n\
              [IPC ] console pid=3: [INIT] started pid=3 services=5\n\
              [IPC ] console pid=3: [INIT] SERVICE_READY from init refused: not a service\n\
              [IPC ] console write refused pid=3 handle=0x200000000010000: not the console sink\n\
              [IPC ] console pid=3: [INIT] console write on the lifecycle handle refused: EBADF\n\
              [IPC ] console pid=3: [INIT] starting service=20736\n\
-             [SVC ] authority service=20736 pid=4 lifecycle-control=0 console=0 block-device=1 object-service=1 network=0 net-client=0 net-client-entitlement=0 tmp-objects=0 gfx-serve=0 gfx-shell=0 gfx-client=0 display=0 input=0 audit-read=0 audit-store=0 con-serve=0 con-device=0 con-client=0 launch-serve=0 launch-client=0 other=0 revoked=0 allowance=0 owned-endpoints=0 ports=0 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=0 linux=0 console-input=0 matches-manifest=1\n\
+             [SVC ] authority service=20736 pid=4 lifecycle-control=0 console=0 block-device=1 object-service=1 network=0 net-client=0 net-client-entitlement=0 tmp-objects=0 gfx-serve=0 gfx-shell=0 gfx-client=0 display=0 input=0 audit-read=0 audit-store=0 con-serve=0 con-device=0 con-client=0 launch-serve=0 launch-client=0 observe=0 other=0 revoked=0 allowance=0 owned-endpoints=0 ports=0 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=0 linux=0 console-input=0 matches-manifest=1\n\
              [SVC ] launch service=20736 pid=4 gen=1\n\
              [IPC ] console pid=3: [INIT] starting service=22016\n\
              [CONS] authority granted pid=8 port=22016:8 rights=serve registered=1 device=read|write\n\
@@ -1017,12 +1067,12 @@ mod tests {
              [SVC ] ready service=20736 pid=4 gen=1 source=live-instance kernel-observed block-write-requests={writes} service-reported formatted={formatted} store-generation=1\n\
              [IPC ] console pid=3: [INIT] service=20736 ready gen=1\n\
              [IPC ] console pid=3: [INIT] service=20736 ready; starting service=20992\n\
-             [SVC ] authority service=20992 pid=5 lifecycle-control=0 console=0 block-device=0 object-service=0 network=1 net-client=0 net-client-entitlement=0 tmp-objects=0 gfx-serve=0 gfx-shell=0 gfx-client=0 display=0 input=0 audit-read=0 audit-store=0 con-serve=0 con-device=0 con-client=0 launch-serve=0 launch-client=0 other=0 revoked=0 allowance=0 owned-endpoints=0 ports=0 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=1 linux=0 console-input=0 matches-manifest=1\n\
+             [SVC ] authority service=20992 pid=5 lifecycle-control=0 console=0 block-device=0 object-service=0 network=1 net-client=0 net-client-entitlement=0 tmp-objects=0 gfx-serve=0 gfx-shell=0 gfx-client=0 display=0 input=0 audit-read=0 audit-store=0 con-serve=0 con-device=0 con-client=0 launch-serve=0 launch-client=0 observe=0 other=0 revoked=0 allowance=0 owned-endpoints=0 ports=0 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=1 linux=0 console-input=0 matches-manifest=1\n\
              [SVC ] launch service=20992 pid=5 gen=1\n\
              [IPC ] console pid=3: [INIT] service=20736,22016 ready; starting service=21504\n\
              [SVC ] shell process pid=6 gen=1 argv=/bin/sh,-i env=PATH=/bin stdin=1 stdout=1 tmp=1 net-client=1\n\
              [CONS] authority granted pid=6 port=22016:8 rights=connect\n\
-             [SVC ] authority service=21504 pid=6 lifecycle-control=0 console=1 block-device=0 object-service=0 network=0 net-client=1 net-client-entitlement=1 tmp-objects=5 gfx-serve=0 gfx-shell=0 gfx-client=0 display=0 input=0 audit-read=0 audit-store=0 con-serve=0 con-device=0 con-client=1 launch-serve=0 launch-client=0 other=0 revoked=0 allowance=0 owned-endpoints=0 ports=0 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=0 linux=1 console-input=1 matches-manifest=1\n\
+             [SVC ] authority service=21504 pid=6 lifecycle-control=0 console=1 block-device=0 object-service=0 network=0 net-client=1 net-client-entitlement=1 tmp-objects=5 gfx-serve=0 gfx-shell=0 gfx-client=0 display=0 input=0 audit-read=0 audit-store=0 con-serve=0 con-device=0 con-client=1 launch-serve=0 launch-client=0 observe=0 other=0 revoked=0 allowance=0 owned-endpoints=0 ports=0 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=0 linux=1 console-input=1 matches-manifest=1\n\
              [SVC ] launch service=21504 pid=6 gen=1\n\
              [IPC ] console pid=3: [INIT] service=20736 ready; starting service=21760\n\
              {audit_authority}\n\
@@ -1042,6 +1092,8 @@ mod tests {
              [SVC ] ready service=21504 pid=6 gen=1 source=live-instance kernel-observed first-console-input-wait\n\
              [IPC ] console pid=3: [INIT] service=21504 ready gen=1\n\
              [IPC ] console pid=3: [INIT] boot settled running=5 down=0; waiting, no deadline\n\
+             [IPC ] console pid=3: [INIT] usage rows=6 init=1 compositor=0 init-cpu-grew=1\n\
+             [IPC ] console pid=3: [INIT] usage busy-permille=180 init-cpu-us=2210\n\
              [KERN] idle thread halted 16 times in a row while init pid=3 waited with no deadline\n",
             audit_authority = expected_audit_authority(7),
             console_authority = expected_console_authority(8),
@@ -1386,6 +1438,7 @@ mod tests {
                 desktop: true,
                 framebuffer: true,
                 bare: false,
+                native_shell: false,
             }
         );
         assert!(parse_run_options(&["--disk".into()]).is_err());
@@ -1450,6 +1503,21 @@ mod tests {
             .extra_args
             .iter()
             .any(|arg| arg == "name=opt/clean-slate/desktop,string=q1-bare"));
+        assert!(parse_run_options(&["--native-shell".into()]).is_err());
+        assert!(
+            parse_run_options(&["--desktop".into(), "--bare".into(), "--native-shell".into()])
+                .is_err()
+        );
+        let native = launch_config(
+            parse_run_options(&["--desktop".into(), "--native-shell".into()]).unwrap(),
+            PathBuf::from("DISK.img"),
+            None,
+        );
+        assert!(native
+            .extra_args
+            .iter()
+            .any(|arg| arg == "name=opt/clean-slate/desktop,string=q1-native-shell"));
+        assert_eq!(DesktopProfile::NativeShell.value(true), "q0-native-shell");
     }
 
     #[test]
