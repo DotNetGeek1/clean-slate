@@ -6,7 +6,8 @@
 //! then reports ready. From there it sleeps in
 //! `WORK_SET` `WAIT` until a request or notice arrives or its next health report is due, and
 //! drains the port. Its row declares a liveness period (#376): the loop reports health once a
-//! second, so a loop that stops turning stops reporting and init ends the instance. A startup step that
+//! second, so a loop that stops turning stops reporting and init ends the instance. On the stop
+//! notice (#374) it drains once more, writes out partial lines and exits. A startup step that
 //! fails is a `FAIL` line and `ud2`, which init's restart policy handles like any other fault.
 
 #![no_std]
@@ -35,6 +36,8 @@ const REQUEST_BIT: u32 = 0;
 const NOTICE_BIT: u32 = 1;
 /// Set by the kernel when the serial line's discipline commits input.
 const INPUT_BIT: u32 = 2;
+/// The stop notice (#374).
+const STOP_BIT: u32 = 3;
 const WAKE_MASK: u32 = (1 << REQUEST_BIT) | (1 << NOTICE_BIT) | (1 << INPUT_BIT);
 
 static mut CORE: ConsoleCore = ConsoleCore::new();
@@ -156,6 +159,7 @@ pub extern "C" fn _start() -> ! {
     {
         fail(console, b"[CONS] FAIL serial input BIND_INPUT refused");
     }
+    let stop = process::StopNotice::bind(&mut Kernel, work_set, STOP_BIT);
     let mut input = KernelInput { handle: device };
     let mut device = KernelDevice { handle: device };
     let mut port = KernelPort { server };
@@ -164,6 +168,7 @@ pub extern "C" fn _start() -> ! {
         fail(console, b"[CONS] FAIL SERVICE_READY refused");
     }
     let mut input_reported = false;
+    let mut stopping = false;
     // Without a clock there is nothing to time reports by; init then ends the silent instance
     // after its period, which is the right answer for a kernel that cannot keep time.
     let mut heartbeat = port::now(&mut Kernel).ok().map(Heartbeat::new);
@@ -186,6 +191,12 @@ pub extern "C" fn _start() -> ! {
             let _ = console.send(&mut Kernel, b"[CONS] serial input answered a read");
         }
         core.idle(&mut device);
+        if stopping {
+            // #374: the drain above wrote every line it was handed, and `idle` the partial
+            // ones, so nothing a writer sent is lost.
+            let _ = console.send(&mut Kernel, b"[CONS] stopped");
+            process::exit();
+        }
         // Only from here, once a turn's work is done: a loop stuck above reports nothing.
         let wait = match heartbeat.as_mut() {
             Some(heartbeat) => {
@@ -196,8 +207,9 @@ pub extern "C" fn _start() -> ! {
             }
             None => Wait::FOREVER,
         };
-        match work_set.wait(&mut Kernel, WAKE_MASK, wait) {
-            Ok(_) | Err(Error::TimedOut) => {}
+        match work_set.wait(&mut Kernel, WAKE_MASK | stop.mask(), wait) {
+            Ok(ready) => stopping = stop.asked(ready),
+            Err(Error::TimedOut) => {}
             Err(_) => fail(console, b"[CONS] FAIL WORK_SET WAIT failed"),
         }
     }
