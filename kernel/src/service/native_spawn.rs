@@ -1,0 +1,846 @@
+//! Syscall 30 `SPAWN` (#389): a native process starts a program from the kernel's program table
+//! (`clean_slate_service_fixtures::native_programs`), passing on a subset of its own grants,
+//! then waits for it, binds a wake to its end, or stops it. The register contract is in
+//! `clean_slate_native_abi::spawn`.
+//!
+//! What a caller holds comes from one of two places: a service instance holds its manifest
+//! row's grants ([`row_spawn_grants`]); a child holds exactly the grants its parent passed on,
+//! which this table records. A start that names a grant the caller does not hold, or comes from
+//! a caller without the spawn grant, is refused and audited ([`PolicyRefusal::GrantNotHeld`]),
+//! so a child can never hold more than the process that started it, however deep.
+//!
+//! A child counts as its root row's app: its network client grant is attributed to that row,
+//! so the row's per-app network policy (#221 stage E) is the child's too.
+//!
+//! Lifetimes: a child's end (exit trap, fault, or `STOP`) is recorded for its parent, which
+//! reads it once with `WAIT`. When any process is torn down, every child it started that is
+//! still running is torn down after it, with their children ([`teardown_children_of`]), and
+//! every record it would have read goes.
+
+use clean_slate_capability::{AuditEvent, AuditKind, HolderId, PolicyRefusal, ResourceRef, Rights};
+use clean_slate_native_abi::spawn::{
+    validate_argv, ChildHandle, ChildStatus, SpawnGrants, PROGRAM_NAME_MAX, SPAWN_ARGV_MAX_BYTES,
+};
+use clean_slate_service_fixtures::manifest::Grant;
+
+/// Children alive or awaiting their parent's `WAIT` at once, across the system.
+pub(crate) const MAX_NATIVE_CHILDREN: usize = 6;
+
+/// The spawn grants a manifest row's instance holds.
+pub(crate) fn row_spawn_grants(grants: &[Grant]) -> SpawnGrants {
+    grants
+        .iter()
+        .fold(SpawnGrants::empty(), |held, grant| match grant {
+            Grant::Console => held.union(SpawnGrants::CONSOLE),
+            Grant::ConsoleClient => held.union(SpawnGrants::CONSOLE_CLIENT),
+            Grant::ConsoleSession => held.union(SpawnGrants::CONSOLE_SESSION),
+            Grant::NativeNetworkClient => held.union(SpawnGrants::NETWORK_CLIENT),
+            Grant::NativeSpawn => held.union(SpawnGrants::SPAWN),
+            _ => held,
+        })
+}
+
+/// The instance grants (applied once the child is registered) that `grants` stands for. The
+/// console line capability and the spawn grant are not among them: the first goes into the
+/// launch page, the second is this table's.
+pub(crate) fn instance_grants_for(grants: SpawnGrants) -> ([Grant; 3], usize) {
+    let mut out = [Grant::Console; 3];
+    let mut len = 0;
+    for (bit, grant) in [
+        (SpawnGrants::CONSOLE_CLIENT, Grant::ConsoleClient),
+        (SpawnGrants::CONSOLE_SESSION, Grant::ConsoleSession),
+        (SpawnGrants::NETWORK_CLIENT, Grant::NativeNetworkClient),
+    ] {
+        if grants.contains(bit) {
+            out[len] = grant;
+            len += 1;
+        }
+    }
+    (out, len)
+}
+
+/// Why a start is refused before anything is launched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Delegation {
+    /// The caller holds no spawn grant.
+    NoSpawnGrant,
+    /// These requested grants are not the caller's.
+    NotHeld(SpawnGrants),
+    /// A port console and a session console at once: one console port record per holder, as
+    /// for a row.
+    ConsoleClientAndSession,
+}
+
+/// Whether a caller holding `held` may start a child with `requested`.
+pub(crate) const fn check_delegation(
+    held: SpawnGrants,
+    requested: SpawnGrants,
+) -> Result<(), Delegation> {
+    if !held.contains(SpawnGrants::SPAWN) {
+        return Err(Delegation::NoSpawnGrant);
+    }
+    let missing = requested.missing_from(held);
+    if !missing.is_empty() {
+        return Err(Delegation::NotHeld(missing));
+    }
+    if requested.contains(SpawnGrants::CONSOLE_CLIENT)
+        && requested.contains(SpawnGrants::CONSOLE_SESSION)
+    {
+        return Err(Delegation::ConsoleClientAndSession);
+    }
+    Ok(())
+}
+
+/// The audit record of a refused start: the caller's own process is the resource, and `count`
+/// holds the missing grant bits.
+pub(crate) fn refusal_event(
+    caller: u64,
+    caller_generation: u32,
+    missing: SpawnGrants,
+) -> AuditEvent {
+    AuditEvent::new(
+        AuditKind::Authorize,
+        HolderId(caller),
+        ResourceRef::process(caller, u64::from(caller_generation)),
+        Rights::empty(),
+    )
+    .refused(PolicyRefusal::GrantNotHeld)
+    .with_count(usize::try_from(missing.bits()).unwrap_or(usize::MAX))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ChildRecord<W> {
+    pub(crate) parent: u64,
+    pub(crate) handle: ChildHandle,
+    pub(crate) grants: SpawnGrants,
+    /// The manifest row the child counts as (its root ancestor's).
+    pub(crate) app: u64,
+    pub(crate) status: ChildStatus,
+    pub(crate) wake: Option<(W, u32)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TableError {
+    Full,
+    /// Not a handle of a child this caller started, or already released.
+    NotFound,
+}
+
+pub(crate) struct ChildTable<W> {
+    slots: [Option<ChildRecord<W>>; MAX_NATIVE_CHILDREN],
+    next_serial: u32,
+}
+
+impl<W: Copy> ChildTable<W> {
+    pub(crate) const fn new() -> Self {
+        Self {
+            slots: [None; MAX_NATIVE_CHILDREN],
+            next_serial: 0,
+        }
+    }
+
+    /// The grants and app of `pid` when it is a running child.
+    pub(crate) fn running_child(&self, pid: u64) -> Option<(SpawnGrants, u64)> {
+        self.slots.iter().flatten().find_map(|record| {
+            (record.handle.pid() == pid && record.status == ChildStatus::Running)
+                .then_some((record.grants, record.app))
+        })
+    }
+
+    pub(crate) fn has_room(&self) -> bool {
+        self.slots.iter().any(Option::is_none)
+    }
+
+    pub(crate) fn insert(
+        &mut self,
+        parent: u64,
+        pid: u64,
+        grants: SpawnGrants,
+        app: u64,
+    ) -> Result<ChildHandle, TableError> {
+        let slot = self
+            .slots
+            .iter()
+            .position(Option::is_none)
+            .ok_or(TableError::Full)?;
+        self.next_serial = if self.next_serial >= ChildHandle::MAX_SERIAL {
+            1
+        } else {
+            self.next_serial + 1
+        };
+        let handle = ChildHandle::new(pid, self.next_serial).ok_or(TableError::Full)?;
+        self.slots[slot] = Some(ChildRecord {
+            parent,
+            handle,
+            grants,
+            app,
+            status: ChildStatus::Running,
+            wake: None,
+        });
+        Ok(handle)
+    }
+
+    fn index(&self, parent: u64, raw: u64) -> Result<usize, TableError> {
+        self.slots
+            .iter()
+            .position(|slot| {
+                slot.is_some_and(|record| record.parent == parent && record.handle.raw() == raw)
+            })
+            .ok_or(TableError::NotFound)
+    }
+
+    /// How the child is doing; an ended child's record is released.
+    pub(crate) fn wait(&mut self, parent: u64, raw: u64) -> Result<ChildStatus, TableError> {
+        let index = self.index(parent, raw)?;
+        let status = self.slots[index].map_or(ChildStatus::Running, |record| record.status);
+        if status != ChildStatus::Running {
+            self.slots[index] = None;
+        }
+        Ok(status)
+    }
+
+    /// Binds `wake`; `true` when the child has already ended, so the caller signals at once.
+    pub(crate) fn bind(
+        &mut self,
+        parent: u64,
+        raw: u64,
+        wake: W,
+        bit: u32,
+    ) -> Result<bool, TableError> {
+        let index = self.index(parent, raw)?;
+        let record = self.slots[index].as_mut().ok_or(TableError::NotFound)?;
+        record.wake = Some((wake, bit));
+        Ok(record.status != ChildStatus::Running)
+    }
+
+    /// The pid to tear down for `STOP`, or `None` when the child has already ended.
+    pub(crate) fn stop_target(&self, parent: u64, raw: u64) -> Result<Option<u64>, TableError> {
+        let index = self.index(parent, raw)?;
+        Ok(self.slots[index].and_then(|record| {
+            (record.status == ChildStatus::Running).then_some(record.handle.pid())
+        }))
+    }
+
+    /// Records how the running child `pid` ended; returns its wake, if bound. Nothing for a pid
+    /// that is not a running child.
+    pub(crate) fn record_end(&mut self, pid: u64, status: ChildStatus) -> Option<(W, u32)> {
+        let record =
+            self.slots.iter_mut().flatten().find(|record| {
+                record.handle.pid() == pid && record.status == ChildStatus::Running
+            })?;
+        record.status = status;
+        record.wake
+    }
+
+    /// Removes every record whose parent is `parent` or one of its descendants, and writes the
+    /// pids of those still running into `out` (parents before their children); returns how
+    /// many. Each is torn down by the caller, and finds no record of its own left.
+    pub(crate) fn take_descendants(
+        &mut self,
+        parent: u64,
+        out: &mut [u64; MAX_NATIVE_CHILDREN],
+    ) -> usize {
+        let mut parents = [0u64; MAX_NATIVE_CHILDREN + 1];
+        parents[0] = parent;
+        let mut parent_count = 1;
+        let mut running = 0;
+        let mut next = 0;
+        while next < parent_count {
+            let current = parents[next];
+            next += 1;
+            for slot in &mut self.slots {
+                let Some(record) = *slot else {
+                    continue;
+                };
+                if record.parent != current {
+                    continue;
+                }
+                *slot = None;
+                if record.status == ChildStatus::Running {
+                    out[running] = record.handle.pid();
+                    running += 1;
+                    parents[parent_count] = record.handle.pid();
+                    parent_count += 1;
+                }
+            }
+        }
+        running
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.slots.iter().flatten().count()
+    }
+}
+
+/// A copied-in start request: the program name and argument block.
+pub(crate) struct StartRequest {
+    pub(crate) name: [u8; PROGRAM_NAME_MAX],
+    pub(crate) name_len: usize,
+    pub(crate) argv: [u8; SPAWN_ARGV_MAX_BYTES],
+    pub(crate) argv_len: usize,
+}
+
+impl StartRequest {
+    pub(crate) fn name(&self) -> &[u8] {
+        &self.name[..self.name_len]
+    }
+
+    pub(crate) fn argv(&self) -> &[u8] {
+        &self.argv[..self.argv_len]
+    }
+
+    /// Whether the copied bytes are a valid name and argument block.
+    pub(crate) fn is_well_formed(&self) -> bool {
+        clean_slate_native_abi::spawn::valid_program_name(self.name())
+            && validate_argv(self.argv()).is_ok()
+    }
+}
+
+#[cfg(clean_slate_native_spawn)]
+pub(crate) use kernel::{handle_syscall, on_process_ended, teardown_children_of};
+
+/// The live kernel side: the global table, the syscall, the launch and the teardown hooks.
+#[cfg(clean_slate_native_spawn)]
+mod kernel {
+    use super::*;
+    use crate::arch::x86_64::cpu::without_interrupts;
+    use crate::arch::x86_64::interrupt_context::SyscallContext;
+    use crate::diagnostics::log::kernel_log_fmt;
+    use crate::diagnostics::qemu::fatal_kernel_error;
+    use crate::mm::frame_allocator::PageAllocator;
+    use crate::mm::user_access::copy_from_user;
+    use crate::mm::user_mapping::validate_user_pointer_range;
+    use crate::process::domain::teardown_process_by_id;
+    use crate::process::live_instance_generation;
+    use crate::sched::work_set::{self, WorkSetBinding};
+    use crate::service::service_lifecycle_controller_mut;
+    use crate::sync::global_cell::GlobalCell;
+    use crate::syscall::service_lifecycle_syscall_allocator_mut;
+    use clean_slate_native_abi::spawn::{
+        ProgramLaunchPage, PROGRAM_NO_CONSOLE, SPAWN_OP_BIND_WAKE, SPAWN_OP_START, SPAWN_OP_STOP,
+        SPAWN_OP_WAIT,
+    };
+    use clean_slate_native_abi::status::{
+        STATUS_EACCES, STATUS_EAGAIN, STATUS_EBADF, STATUS_EINVAL, STATUS_ENOENT,
+    };
+    use clean_slate_service_fixtures::native_programs::find_program;
+
+    /// Exit status the kernel's teardown of a stopped or orphaned child records.
+    const CHILD_TEARDOWN_STATUS: u64 = 0;
+
+    static CHILDREN: GlobalCell<ChildTable<WorkSetBinding>> = GlobalCell::new(ChildTable::new());
+
+    fn with_children<R>(f: impl FnOnce(&mut ChildTable<WorkSetBinding>) -> R) -> R {
+        without_interrupts(|| f(unsafe { &mut *CHILDREN.get() }))
+    }
+
+    pub(crate) fn handle_syscall(frame: &mut SyscallContext) {
+        let Ok(caller) = crate::syscall::current_syscall_caller_pid() else {
+            frame.rax = STATUS_EACCES;
+            return;
+        };
+        frame.rax = match frame.rdi {
+            SPAWN_OP_START => start(frame, caller),
+            SPAWN_OP_WAIT => wait(frame, caller),
+            SPAWN_OP_BIND_WAKE => bind_wake(frame, caller),
+            SPAWN_OP_STOP => stop(frame, caller),
+            _ => STATUS_EINVAL,
+        };
+    }
+
+    fn reserved_zero(registers: &[u64]) -> bool {
+        registers.iter().all(|register| *register == 0)
+    }
+
+    /// The spawn grants and app of `pid`: a running child's own, or its live row's.
+    fn held_by(pid: u64) -> Option<(SpawnGrants, u64)> {
+        if let Some(child) = with_children(|children| children.running_child(pid)) {
+            return Some(child);
+        }
+        let controller = unsafe { service_lifecycle_controller_mut() };
+        let (service, grants) = controller.row_for_live_pid(pid)?;
+        Some((row_spawn_grants(grants), u64::from(service.0)))
+    }
+
+    fn copy_request(frame: &SyscallContext) -> Option<StartRequest> {
+        let name_len = usize::try_from(frame.rdx).ok()?;
+        let argv_len = usize::try_from(frame.r8).ok()?;
+        if name_len == 0 || name_len > PROGRAM_NAME_MAX || argv_len > SPAWN_ARGV_MAX_BYTES {
+            return None;
+        }
+        let mut request = StartRequest {
+            name: [0; PROGRAM_NAME_MAX],
+            name_len,
+            argv: [0; SPAWN_ARGV_MAX_BYTES],
+            argv_len,
+        };
+        validate_user_pointer_range(frame.rsi, frame.rdx).ok()?;
+        copy_from_user(&mut request.name[..name_len], frame.rsi).ok()?;
+        if argv_len > 0 {
+            validate_user_pointer_range(frame.r10, frame.r8).ok()?;
+            copy_from_user(&mut request.argv[..argv_len], frame.r10).ok()?;
+        }
+        request.is_well_formed().then_some(request)
+    }
+
+    fn start(frame: &SyscallContext, caller: u64) -> u64 {
+        let Some(requested) = SpawnGrants::from_bits(frame.r9) else {
+            return STATUS_EINVAL;
+        };
+        let Some(request) = copy_request(frame) else {
+            return STATUS_EINVAL;
+        };
+        let held = held_by(caller);
+        let (held_grants, app) = held.unwrap_or((SpawnGrants::empty(), 0));
+        if let Err(refusal) = check_delegation(held_grants, requested) {
+            let missing = match refusal {
+                Delegation::NoSpawnGrant | Delegation::ConsoleClientAndSession => {
+                    SpawnGrants::empty()
+                }
+                Delegation::NotHeld(missing) => missing,
+            };
+            if !matches!(refusal, Delegation::ConsoleClientAndSession) {
+                let generation = live_instance_generation(caller).map_or(0, |g| g.0);
+                crate::capability::audit::record(refusal_event(caller, generation, missing));
+            }
+            kernel_log_fmt(format_args!(
+                "[SPWN] start refused parent={caller} program={} reason={refusal:?}\n",
+                core::str::from_utf8(request.name()).unwrap_or("?")
+            ));
+            return match refusal {
+                Delegation::ConsoleClientAndSession => STATUS_EINVAL,
+                _ => STATUS_EACCES,
+            };
+        }
+        let Some(program) = find_program(request.name()) else {
+            return STATUS_ENOENT;
+        };
+        if !with_children(|children| children.has_room()) {
+            return STATUS_EAGAIN;
+        }
+        let allocator = match service_lifecycle_syscall_allocator_mut().as_mut() {
+            Some(allocator) => allocator,
+            None => return STATUS_EAGAIN,
+        };
+        let pid = match launch(allocator, program, requested, request.argv()) {
+            Ok(pid) => pid,
+            Err(message) => {
+                kernel_log_fmt(format_args!(
+                    "[SPWN] start failed parent={caller} program={} err={message}\n",
+                    program.name
+                ));
+                return STATUS_EAGAIN;
+            }
+        };
+        let (instance_grants, count) = instance_grants_for(requested);
+        let controller = unsafe { service_lifecycle_controller_mut() };
+        let granted = controller.apply_child_grants(pid, app, &instance_grants[..count]);
+        let inserted = granted.and_then(|()| {
+            with_children(|children| children.insert(caller, pid, requested, app))
+                .map_err(|_| "child table full")
+        });
+        match inserted {
+            Ok(handle) => {
+                kernel_log_fmt(format_args!(
+                    "[SPWN] start program={} pid={pid} parent={caller} grants={:#x}\n",
+                    program.name,
+                    requested.bits()
+                ));
+                handle.raw()
+            }
+            Err(message) => {
+                kernel_log_fmt(format_args!(
+                    "[SPWN] start failed parent={caller} program={} pid={pid} err={message}\n",
+                    program.name
+                ));
+                let root = crate::mm::address_space::kernel_root_frame();
+                if teardown_process_by_id(allocator, root, pid, CHILD_TEARDOWN_STATUS, false)
+                    .is_err()
+                {
+                    fatal_kernel_error("[SPWN] rollback of a half-granted child failed");
+                }
+                STATUS_EAGAIN
+            }
+        }
+    }
+
+    /// Maps the program, its stack and its launch page, and registers it Ready on a free
+    /// scheduler slot. The console line capability is granted while the page is written, so
+    /// the child holds it before its first instruction.
+    fn launch(
+        allocator: &mut PageAllocator,
+        program: &'static clean_slate_service_fixtures::native_programs::NativeProgram,
+        grants: SpawnGrants,
+        argv: &[u8],
+    ) -> Result<u64, &'static str> {
+        let controller = unsafe { service_lifecycle_controller_mut() };
+        let slot = controller.allocate_scheduler_slot()?;
+        let kernel_stack_top =
+            crate::service::control::ServiceLifecycleController::resolve_kernel_stack_top(slot)
+                .map_err(|_| "spawn scheduler slot exceeds task stack table")?;
+        let spawned = crate::service::spawn::launch_program(
+            allocator,
+            kernel_stack_top,
+            slot,
+            program,
+            |pid| {
+                let console = if grants.contains(SpawnGrants::CONSOLE) {
+                    unsafe { crate::ipc::endpoint_table_mut() }
+                        .grant_console_capability_for_pid(pid)
+                        .map_err(|_| "child console grant failed")?
+                } else {
+                    PROGRAM_NO_CONSOLE
+                };
+                ProgramLaunchPage::new(pid, console, grants, argv)
+                    .ok_or("child argument block refused")
+            },
+        )?;
+        if program.memory_pages != 0 {
+            let budget = live_instance_generation(spawned.pid)
+                .ok_or("child has no instance generation")
+                .and_then(|generation| {
+                    crate::process::native_mem::set_budget(
+                        spawned.pid,
+                        generation,
+                        program.memory_pages,
+                    )
+                });
+            if let Err(message) = budget {
+                let root = crate::mm::address_space::kernel_root_frame();
+                teardown_process_by_id(allocator, root, spawned.pid, CHILD_TEARDOWN_STATUS, false)?;
+                return Err(message);
+            }
+        }
+        Ok(spawned.pid)
+    }
+
+    fn wait(frame: &SyscallContext, caller: u64) -> u64 {
+        if !reserved_zero(&[frame.rdx, frame.r10, frame.r8, frame.r9]) {
+            return STATUS_EINVAL;
+        }
+        match with_children(|children| children.wait(caller, frame.rsi)) {
+            Ok(status) => status.encode(),
+            Err(_) => STATUS_EBADF,
+        }
+    }
+
+    fn bind_wake(frame: &SyscallContext, caller: u64) -> u64 {
+        if !reserved_zero(&[frame.r8, frame.r9]) {
+            return STATUS_EINVAL;
+        }
+        let Ok(bit) = work_set::bind_bit(frame.r10) else {
+            return STATUS_EINVAL;
+        };
+        let Ok(binding) = work_set::bind(HolderId(caller), frame.rdx) else {
+            return STATUS_EINVAL;
+        };
+        match with_children(|children| children.bind(caller, frame.rsi, binding, bit)) {
+            Ok(true) => {
+                work_set::signal(binding, bit);
+                0
+            }
+            Ok(false) => 0,
+            Err(_) => STATUS_EBADF,
+        }
+    }
+
+    fn stop(frame: &SyscallContext, caller: u64) -> u64 {
+        if !reserved_zero(&[frame.rdx, frame.r10, frame.r8, frame.r9]) {
+            return STATUS_EINVAL;
+        }
+        let pid = match with_children(|children| children.stop_target(caller, frame.rsi)) {
+            Ok(Some(pid)) => pid,
+            Ok(None) => return 0,
+            Err(_) => return STATUS_EBADF,
+        };
+        let Some(allocator) = service_lifecycle_syscall_allocator_mut().as_mut() else {
+            return STATUS_EAGAIN;
+        };
+        let root = crate::mm::address_space::kernel_root_frame();
+        if teardown_process_by_id(allocator, root, pid, CHILD_TEARDOWN_STATUS, false).is_err() {
+            fatal_kernel_error("[SPWN] stop teardown failed");
+        }
+        // The teardown hook recorded the stop and set the parent's wake.
+        kernel_log_fmt(format_args!("[SPWN] stopped pid={pid} parent={caller}\n"));
+        0
+    }
+
+    /// The process `pid` ended through the exit trap or a fault: if it is a running child, its
+    /// parent can now read how, and its bound wake is set.
+    pub(crate) fn on_process_ended(pid: u64, status: ChildStatus) {
+        let Some(wake) = with_children(|children| {
+            let ended = children.running_child(pid).is_some();
+            let wake = children.record_end(pid, status);
+            ended.then_some(wake)
+        }) else {
+            return;
+        };
+        kernel_log_fmt(format_args!("[SPWN] child pid={pid} ended {status:?}\n"));
+        if let Some((binding, bit)) = wake {
+            work_set::signal(binding, bit);
+        }
+    }
+
+    /// Runs from both teardown paths once `parent` can no longer run. If `parent` is itself a
+    /// running child (torn down by `STOP` or by anything else), its parent reads that it
+    /// stopped. Then every running child of `parent`, and theirs, is torn down, and every
+    /// record `parent` would have read goes.
+    pub(crate) fn teardown_children_of(
+        parent: u64,
+        allocator: &mut PageAllocator,
+        kernel_root_frame: u64,
+    ) {
+        if let Some((binding, bit)) =
+            with_children(|children| children.record_end(parent, ChildStatus::Stopped))
+        {
+            work_set::signal(binding, bit);
+        }
+        let mut pids = [0u64; MAX_NATIVE_CHILDREN];
+        let count = with_children(|children| children.take_descendants(parent, &mut pids));
+        for &pid in &pids[..count] {
+            if teardown_process_by_id(
+                allocator,
+                kernel_root_frame,
+                pid,
+                CHILD_TEARDOWN_STATUS,
+                false,
+            )
+            .is_err()
+            {
+                fatal_kernel_error("[SPWN] teardown of an orphaned child failed");
+            }
+            kernel_log_fmt(format_args!(
+                "[SPWN] child pid={pid} torn down with parent={parent}\n"
+            ));
+        }
+        #[cfg(clean_slate_userspace_selftest = "m10-spawn")]
+        if count > 0 {
+            crate::selftest::m10_spawn::on_children_torn_down(parent, &pids[..count]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL: [SpawnGrants; 5] = [
+        SpawnGrants::CONSOLE,
+        SpawnGrants::CONSOLE_CLIENT,
+        SpawnGrants::CONSOLE_SESSION,
+        SpawnGrants::NETWORK_CLIENT,
+        SpawnGrants::SPAWN,
+    ];
+
+    fn every_set() -> impl Iterator<Item = SpawnGrants> {
+        (0u64..32).map(|bits| SpawnGrants::from_bits(bits).unwrap())
+    }
+
+    #[test]
+    fn a_child_never_holds_a_grant_its_parent_lacks() {
+        for held in every_set() {
+            for requested in every_set() {
+                match check_delegation(held, requested) {
+                    Ok(()) => {
+                        assert!(held.contains(SpawnGrants::SPAWN));
+                        assert!(requested.missing_from(held).is_empty());
+                    }
+                    Err(Delegation::NotHeld(missing)) => {
+                        assert_eq!(missing, requested.missing_from(held));
+                        assert!(!missing.is_empty());
+                    }
+                    Err(Delegation::NoSpawnGrant) => assert!(!held.contains(SpawnGrants::SPAWN)),
+                    Err(Delegation::ConsoleClientAndSession) => {
+                        assert!(requested.contains(SpawnGrants::CONSOLE_CLIENT));
+                        assert!(requested.contains(SpawnGrants::CONSOLE_SESSION));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn grants_only_shrink_down_a_chain_of_children() {
+        // A row with the console session and spawn; its child is given spawn and the session,
+        // and that child's child may then be given only those.
+        let row = row_spawn_grants(&[
+            Grant::Console,
+            Grant::ConsoleSession,
+            Grant::NativeSpawn,
+            Grant::TmpObjects,
+        ]);
+        assert_eq!(
+            row,
+            SpawnGrants::CONSOLE
+                .union(SpawnGrants::CONSOLE_SESSION)
+                .union(SpawnGrants::SPAWN)
+        );
+        let child = SpawnGrants::CONSOLE_SESSION.union(SpawnGrants::SPAWN);
+        assert_eq!(check_delegation(row, child), Ok(()));
+        assert_eq!(
+            check_delegation(child, SpawnGrants::CONSOLE),
+            Err(Delegation::NotHeld(SpawnGrants::CONSOLE))
+        );
+        assert_eq!(
+            check_delegation(child, SpawnGrants::NETWORK_CLIENT),
+            Err(Delegation::NotHeld(SpawnGrants::NETWORK_CLIENT))
+        );
+        assert_eq!(
+            check_delegation(child, SpawnGrants::CONSOLE_SESSION),
+            Ok(())
+        );
+        // A grandchild without the spawn grant can start nothing.
+        assert_eq!(
+            check_delegation(SpawnGrants::CONSOLE_SESSION, SpawnGrants::empty()),
+            Err(Delegation::NoSpawnGrant)
+        );
+    }
+
+    #[test]
+    fn rows_without_the_spawn_grant_hold_nothing_to_delegate_with() {
+        let shell = row_spawn_grants(&[
+            Grant::Console,
+            Grant::ConsoleInput,
+            Grant::TmpObjects,
+            Grant::NetworkClient,
+            Grant::ConsoleSession,
+        ]);
+        assert!(!shell.contains(SpawnGrants::SPAWN));
+        // Linux network client authority is not the native client grant.
+        assert!(!shell.contains(SpawnGrants::NETWORK_CLIENT));
+        assert_eq!(
+            check_delegation(shell, SpawnGrants::empty()),
+            Err(Delegation::NoSpawnGrant)
+        );
+    }
+
+    #[test]
+    fn each_delegated_grant_maps_to_the_row_grant_it_stands_for() {
+        for grant in ALL {
+            let (grants, len) = instance_grants_for(grant);
+            let back = row_spawn_grants(&grants[..len]);
+            if grant == SpawnGrants::CONSOLE || grant == SpawnGrants::SPAWN {
+                assert_eq!(len, 0, "{grant:?} is not an instance grant");
+            } else {
+                assert_eq!(back, grant);
+            }
+        }
+        let (grants, len) =
+            instance_grants_for(SpawnGrants::CONSOLE_SESSION.union(SpawnGrants::NETWORK_CLIENT));
+        assert_eq!(
+            &grants[..len],
+            &[Grant::ConsoleSession, Grant::NativeNetworkClient]
+        );
+    }
+
+    #[test]
+    fn a_refusal_is_audited_with_the_missing_grants() {
+        let event = refusal_event(12, 3, SpawnGrants::NETWORK_CLIENT);
+        assert_eq!(event.actor, HolderId(12));
+        assert_eq!(
+            event.class,
+            clean_slate_capability::ResourceClass::ProcessControl
+        );
+        assert_eq!(
+            event.outcome,
+            clean_slate_capability::AuditOutcome::refused(PolicyRefusal::GrantNotHeld)
+        );
+        assert_eq!(u64::from(event.count), SpawnGrants::NETWORK_CLIENT.bits());
+    }
+
+    #[test]
+    fn wait_reports_the_end_once_and_only_to_the_parent() {
+        let mut table = ChildTable::<u8>::new();
+        let handle = table.insert(10, 20, SpawnGrants::CONSOLE, 0x5800).unwrap();
+        assert_eq!(
+            table.running_child(20),
+            Some((SpawnGrants::CONSOLE, 0x5800))
+        );
+        assert_eq!(table.wait(10, handle.raw()), Ok(ChildStatus::Running));
+        assert_eq!(table.wait(11, handle.raw()), Err(TableError::NotFound));
+        assert_eq!(table.bind(10, handle.raw(), 7, 3), Ok(false));
+        assert_eq!(table.record_end(20, ChildStatus::Exited(4)), Some((7, 3)));
+        // Ended: no longer a running child, so it holds nothing to delegate with.
+        assert_eq!(table.running_child(20), None);
+        assert_eq!(table.record_end(20, ChildStatus::Faulted(6)), None);
+        assert_eq!(table.bind(10, handle.raw(), 7, 3), Ok(true));
+        assert_eq!(table.wait(10, handle.raw()), Ok(ChildStatus::Exited(4)));
+        assert_eq!(table.wait(10, handle.raw()), Err(TableError::NotFound));
+        assert_eq!(table.len(), 0);
+    }
+
+    #[test]
+    fn stop_names_only_a_running_child() {
+        let mut table = ChildTable::<u8>::new();
+        let handle = table.insert(10, 20, SpawnGrants::empty(), 0).unwrap();
+        assert_eq!(table.stop_target(10, handle.raw()), Ok(Some(20)));
+        assert_eq!(
+            table.stop_target(11, handle.raw()),
+            Err(TableError::NotFound)
+        );
+        table.record_end(20, ChildStatus::Stopped);
+        assert_eq!(table.stop_target(10, handle.raw()), Ok(None));
+        assert_eq!(table.wait(10, handle.raw()), Ok(ChildStatus::Stopped));
+    }
+
+    #[test]
+    fn a_parent_that_exits_first_takes_its_children_and_theirs_with_it() {
+        let mut table = ChildTable::<u8>::new();
+        table.insert(10, 20, SpawnGrants::SPAWN, 0).unwrap();
+        table.insert(20, 30, SpawnGrants::empty(), 0).unwrap();
+        let ended = table.insert(10, 21, SpawnGrants::empty(), 0).unwrap();
+        table.record_end(21, ChildStatus::Exited(0));
+        // Another parent's child is not touched.
+        let other = table.insert(11, 40, SpawnGrants::empty(), 0).unwrap();
+        let mut pids = [0; MAX_NATIVE_CHILDREN];
+        let count = table.take_descendants(10, &mut pids);
+        assert_eq!(&pids[..count], &[20, 30]);
+        // The ended child's unread record went with its parent.
+        assert_eq!(table.wait(10, ended.raw()), Err(TableError::NotFound));
+        assert_eq!(table.running_child(30), None);
+        assert_eq!(table.len(), 1);
+        assert_eq!(table.wait(11, other.raw()), Ok(ChildStatus::Running));
+        // Each torn-down child then finds nothing of its own.
+        assert_eq!(table.take_descendants(20, &mut pids), 0);
+    }
+
+    #[test]
+    fn the_table_refuses_a_child_past_its_capacity_and_handles_differ() {
+        let mut table = ChildTable::<u8>::new();
+        let mut handles = Vec::new();
+        for pid in 0..MAX_NATIVE_CHILDREN as u64 {
+            handles.push(table.insert(1, 100 + pid, SpawnGrants::empty(), 0).unwrap());
+        }
+        assert!(!table.has_room());
+        assert_eq!(
+            table.insert(1, 200, SpawnGrants::empty(), 0),
+            Err(TableError::Full)
+        );
+        table.record_end(100, ChildStatus::Exited(0));
+        assert_eq!(table.wait(1, handles[0].raw()), Ok(ChildStatus::Exited(0)));
+        // A new child with the old pid gets a new serial, so the old handle stays dead.
+        let again = table.insert(1, 100, SpawnGrants::empty(), 0).unwrap();
+        assert_ne!(again, handles[0]);
+        assert_eq!(table.wait(1, handles[0].raw()), Err(TableError::NotFound));
+    }
+
+    #[test]
+    fn start_requests_need_a_name_and_a_terminated_block() {
+        let mut request = StartRequest {
+            name: [0; PROGRAM_NAME_MAX],
+            name_len: 5,
+            argv: [0; SPAWN_ARGV_MAX_BYTES],
+            argv_len: 4,
+        };
+        request.name[..5].copy_from_slice(b"hello");
+        request.argv[..4].copy_from_slice(b"one\0");
+        assert!(request.is_well_formed());
+        request.argv[3] = b'x';
+        assert!(!request.is_well_formed());
+        request.argv_len = 0;
+        assert!(request.is_well_formed());
+        request.name[0] = b' ';
+        assert!(!request.is_well_formed());
+    }
+}

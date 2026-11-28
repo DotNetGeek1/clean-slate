@@ -662,6 +662,10 @@ pub(crate) fn teardown_current_process(
         process_id,
         crate::service::system_init::ProcessDeath::TornDown("current-process teardown"),
     );
+    // #389: its native children go with it, while it is still the current process, so none of
+    // them can be the next thread to run.
+    #[cfg(clean_slate_native_spawn)]
+    crate::service::native_spawn::teardown_children_of(process_id, allocator, kernel_root_frame);
 
     let next_stack_pointer =
         without_interrupts(|| with_scheduler(|scheduler| scheduler.finish_current_thread()))?;
@@ -801,6 +805,9 @@ pub(crate) fn teardown_process_by_id(
         );
     }
     released_holder.matches(&released_resources)?;
+    // #389: a stopped child's parent reads that it stopped; its own children go with it.
+    #[cfg(clean_slate_native_spawn)]
+    crate::service::native_spawn::teardown_children_of(process_id, allocator, kernel_root_frame);
     Ok(DomainTeardownResult {
         process_id,
         exit_status: status,

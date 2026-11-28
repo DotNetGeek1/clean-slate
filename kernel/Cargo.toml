@@ -40,6 +40,10 @@ m10-net-client-self-test = ["m3-entry-self-test", "clean-slate-network/fixture"]
 # QEMU's user network with the static address from `CLEAN_SLATE_NET_STATIC`, so it is not a
 # fixture-network kernel (see kernel/build.rs).
 m10-net-listen-self-test = ["m10-net-client-self-test"]
+# #389: a native app with the spawn grant starts the `hello` program with arguments, waits for
+# its exit, fault and stop, is refused a grant it does not hold, and exits with a child running,
+# which the kernel tears down with it (`cargo xtask test-m10-spawn`).
+m10-spawn-self-test = ["m3-entry-self-test"]
 m4-crash-service-self-test = []
 m4-service-lifecycle-self-test = ["m3-entry-self-test"]
 m4-supervisor-self-test = ["m3-entry-self-test"]
@@ -143,6 +147,9 @@ m10-input-self-test = ["m3-entry-self-test", "stack-high-water-check", "m10-time
 # #218 S4: COM1 receive and the canonical line discipline, driven by host-sent bytes in boot
 # context (`cargo xtask test-serial-input`).
 serial-input-self-test = []
+# #372: power the machine off, or reset it, at the end of boot.
+power-off-self-test = []
+power-reset-self-test = []
 # #218 S7b: the default system image plus one test hook, Ctrl-\ on COM1 faulting the live
 # network service (`kernel/src/service/system_test_hooks.rs`). Only `cargo xtask test-system`
 # builds it; no other lane, image or feature enables it.

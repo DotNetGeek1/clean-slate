@@ -57,6 +57,8 @@ pub enum ServiceImage {
     Terminal,
     /// `clean-slate-net-probe-userspace`, the native network probe (#353).
     NetProbe,
+    /// `clean-slate-spawn-probe-userspace`, the native spawn probe (#389).
+    SpawnProbe,
     /// `clean-slate-nsh-userspace`, the native shell (#388). It reads a `DesktopLaunchPage`
     /// for its pid and console line, like the desktop images, but draws nothing.
     NativeShell,
@@ -80,6 +82,7 @@ impl ServiceImage {
             | Self::Console
             | Self::Terminal
             | Self::NetProbe
+            | Self::SpawnProbe
             | Self::NativeShell => false,
         }
     }
@@ -103,6 +106,7 @@ impl ServiceImage {
             Self::Console => "console",
             Self::Terminal => "terminal",
             Self::NetProbe => "net-probe",
+            Self::SpawnProbe => "spawn-probe",
             Self::NativeShell => "nsh",
         }
     }
@@ -210,6 +214,10 @@ pub enum Grant {
     /// a listed row by name, and list those rows. Init always serves the port, so the grant
     /// needs no dependency. Desktop-shell rows only.
     LauncherClient,
+    /// The instance may start native programs from the kernel's program table with syscall 30
+    /// (`clean_slate_native_abi::spawn`, #389), passing on only grants its row holds. Native
+    /// images other than the system services.
+    NativeSpawn,
     /// Root `OBSERVE` on `ResourceRef::system_observe()` (#379): the instance may read every
     /// process's row of the resource snapshot (syscall 28 `RESOURCES`, SYSTEM), not only its
     /// own. The kernel finds the capability itself, so no page carries its handle. Native
@@ -317,6 +325,7 @@ impl ServiceSpec {
             ServiceImage::Console => "console",
             ServiceImage::Terminal => "terminal",
             ServiceImage::NetProbe => "net-probe",
+            ServiceImage::SpawnProbe => "spawn-probe",
             ServiceImage::NativeShell if self.id.0 == TERMINAL_SHELL_SERVICE_ID.0 => {
                 "terminal-shell"
             }
@@ -577,6 +586,7 @@ pub const NATIVE_TERMINAL_SHELL_SPEC: ServiceSpec = ServiceSpec {
     grants: &[
         Grant::Console,
         Grant::ConsoleSession,
+        Grant::NativeSpawn,
         Grant::NativeNetworkClient,
         Grant::LauncherClient,
         Grant::SystemObserver,
@@ -950,6 +960,7 @@ const fn grant_supported_by_image(grant: Grant, image: ServiceImage) -> bool {
                 ServiceImage::LinuxShell
                     | ServiceImage::Audit
                     | ServiceImage::Console
+                    | ServiceImage::SpawnProbe
                     | ServiceImage::NativeShell
             ) || image.is_desktop()
         }
@@ -979,6 +990,16 @@ const fn grant_supported_by_image(grant: Grant, image: ServiceImage) -> bool {
         }
         Grant::GraphicsAppRole => {
             matches!(image, ServiceImage::Playground | ServiceImage::Terminal)
+        }
+        Grant::NativeSpawn => {
+            !image.is_linux()
+                && !matches!(
+                    image,
+                    ServiceImage::Storage
+                        | ServiceImage::Network
+                        | ServiceImage::Console
+                        | ServiceImage::Audit
+                )
         }
         // A Linux process cannot make the native call.
         Grant::SystemObserver => !image.is_linux(),
@@ -1617,11 +1638,14 @@ mod tests {
         assert_eq!(shell.image, ServiceImage::NativeShell);
         assert!(!shell.image.is_linux());
         assert!(!shell.image.is_desktop());
+        // #389: the shell's `run` starts programs in its console session; #391: its system
+        // and network commands.
         assert_eq!(
             shell.grants,
             [
                 Grant::Console,
                 Grant::ConsoleSession,
+                Grant::NativeSpawn,
                 Grant::NativeNetworkClient,
                 Grant::LauncherClient,
                 Grant::SystemObserver,

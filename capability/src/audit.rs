@@ -77,6 +77,11 @@ pub enum PolicyRefusal {
     /// destination. The record's class is `Network` and its `resource_id` is a
     /// [`NetDestination`] encoding.
     DestinationDenied = 7,
+    /// A spawn (#389) asked to pass on a grant the caller does not hold, or the caller may not
+    /// spawn at all. The record's class is `ProcessControl`, its resource the caller's own
+    /// process, and its `count` the `SpawnGrants` bits that were missing (0 when the caller
+    /// lacks the spawn grant itself).
+    GrantNotHeld = 8,
 }
 
 impl PolicyRefusal {
@@ -90,6 +95,7 @@ impl PolicyRefusal {
             5 => Some(Self::Unavailable),
             6 => Some(Self::Busy),
             7 => Some(Self::DestinationDenied),
+            8 => Some(Self::GrantNotHeld),
             _ => None,
         }
     }
@@ -104,6 +110,7 @@ impl PolicyRefusal {
             Self::Unavailable => "unavailable",
             Self::Busy => "busy",
             Self::DestinationDenied => "destination-denied",
+            Self::GrantNotHeld => "grant-not-held",
         }
     }
 }

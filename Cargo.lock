@@ -282,6 +282,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "clean-slate-programs"
+version = "0.0.1"
+dependencies = [
+ "clean-slate-capability",
+ "clean-slate-native-abi",
+ "clean-slate-runtime",
+ "clean-slate-service-fixtures",
+]
+
+[[package]]
 name = "clean-slate-raster"
 version = "0.0.1"
 dependencies = [

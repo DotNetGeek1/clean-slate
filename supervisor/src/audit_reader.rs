@@ -400,6 +400,7 @@ const fn refusal_name(refusal: PolicyRefusal) -> &'static str {
         PolicyRefusal::Unavailable => "unavail",
         PolicyRefusal::Busy => "busy",
         PolicyRefusal::DestinationDenied => "dest",
+        PolicyRefusal::GrantNotHeld => "nogrant",
     }
 }
 
@@ -430,6 +431,7 @@ const fn class_name(class: ResourceClass) -> &'static str {
         ResourceClass::Input => "input",
         ResourceClass::Console => "console",
         ResourceClass::Launcher => "launch",
+        ResourceClass::Power => "power",
         ResourceClass::SystemObserve => "observe",
     }
 }

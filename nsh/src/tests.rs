@@ -418,3 +418,76 @@ fn a_session_ends_when_the_console_goes() {
     assert_eq!(end.status(), None);
     assert_eq!(end.reason(), "console-gone");
 }
+
+mod programs {
+    use super::*;
+    use crate::programs::{status_of, SpawnPrograms, CHILD_GRANTS, STATUS_CANNOT_RUN};
+    use clean_slate_native_abi::spawn::{ChildStatus, SpawnGrants};
+
+    fn hello(args: &[Vec<u8>]) -> ChildStatus {
+        match args.first().map(Vec::as_slice) {
+            Some(b"--exit") => ChildStatus::Exited(7),
+            Some(b"--fault") => ChildStatus::Faulted(6),
+            _ => ChildStatus::Exited(0),
+        }
+    }
+
+    fn shell(held: SpawnGrants) -> Shell<SpawnPrograms<FakeKernel>> {
+        let mut sys = FakeKernel::new();
+        sys.spawn_hold(held);
+        sys.spawn_program("hello", hello);
+        Shell::with_programs(PID, SpawnPrograms::new(sys))
+    }
+
+    fn run_in(shell: &mut Shell<SpawnPrograms<FakeKernel>>, line: &str) -> (String, Status) {
+        let mut out = Vec::new();
+        shell.run_line(line, &mut FakeKernel::new(), &mut out);
+        (String::from_utf8(out).unwrap(), shell.state.status)
+    }
+
+    const SHELL_ROW: SpawnGrants = SpawnGrants::SPAWN
+        .union(SpawnGrants::CONSOLE)
+        .union(SpawnGrants::CONSOLE_SESSION);
+
+    #[test]
+    fn a_program_runs_in_the_console_session_with_its_arguments() {
+        let mut shell = shell(SHELL_ROW);
+        assert_eq!(run_in(&mut shell, "hello a 'b c'"), (String::new(), 0));
+        let spawned = shell.programs.sys.spawned();
+        assert_eq!(spawned.len(), 1);
+        assert_eq!(spawned[0].0, "hello");
+        assert_eq!(spawned[0].1, [b"a".to_vec(), b"b c".to_vec()]);
+        assert_eq!(spawned[0].2, CHILD_GRANTS);
+        assert_eq!(run_in(&mut shell, "echo $?").0, "0\n");
+    }
+
+    #[test]
+    fn the_exit_code_and_faults_become_the_status() {
+        let mut shell = shell(SHELL_ROW);
+        assert_eq!(run_in(&mut shell, "hello --exit").1, 7);
+        assert_eq!(run_in(&mut shell, "hello --fault").1, 134);
+        assert_eq!(status_of(ChildStatus::Exited(0x1_01)), 1);
+        assert_eq!(status_of(ChildStatus::Faulted(200)), 255);
+        assert_eq!(status_of(ChildStatus::Stopped), 143);
+    }
+
+    #[test]
+    fn an_unknown_name_is_still_command_not_found() {
+        let mut shell = shell(SHELL_ROW);
+        let (out, status) = run_in(&mut shell, "nope");
+        assert_eq!(out, "nsh: nope: command not found\n");
+        assert_eq!(status, 127);
+    }
+
+    #[test]
+    fn a_shell_without_the_session_grant_is_refused_and_says_so() {
+        let mut shell = shell(SpawnGrants::SPAWN.union(SpawnGrants::CONSOLE));
+        let (out, status) = run_in(&mut shell, "hello");
+        assert_eq!(out, "nsh: hello: permission denied\n");
+        assert_eq!(status, STATUS_CANNOT_RUN);
+        assert_eq!(
+            shell.programs.sys.spawn_refusals(),
+            [SpawnGrants::CONSOLE_SESSION]
+        );
+    }
+}
