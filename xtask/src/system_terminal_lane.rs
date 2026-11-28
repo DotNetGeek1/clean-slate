@@ -48,7 +48,7 @@ use crate::system_desktop_faults::Session;
 use crate::system_shell::lines;
 use crate::{workspace_root, xtask_artifact_root, VmLaunchConfig, XtaskError};
 
-const HOOKS_FEATURE: &str = "system-test-hooks";
+pub(crate) const HOOKS_FEATURE: &str = "system-test-hooks";
 const LANE_TIMEOUT: Duration = Duration::from_secs(600);
 const STEP_TIMEOUT: Duration = Duration::from_secs(60);
 const ARTIFACTS: &str = "system-terminal";
@@ -87,7 +87,7 @@ const LAUNCHES: [(u32, usize); 7] = [
 const TERMINAL_PROFILE: &str = "[INIT] boot profile=desktop tier=Q1 terminal=on";
 
 /// Where a starting compositor puts the pointer: the middle of the output.
-const START: Point = Point {
+pub(crate) const START: Point = Point {
     x: OUTPUT.width as i32 / 2,
     y: OUTPUT.height as i32 / 2,
 };
@@ -215,8 +215,9 @@ fn key_actions(qcode: QCode, shifted: bool) -> Vec<InputAction> {
     actions
 }
 
-/// The shell's listing of init's launchable rows: the playground and the terminal.
-const LISTED: &str = "[SHELL] launcher listed=2";
+/// The shell's listing of init's launchable rows: the playground, the terminal and the task
+/// monitor (#380).
+const LISTED: &str = "[SHELL] launcher listed=3";
 /// Rail slots in the order init lists its rows (manifest order).
 const RAIL: [(usize, &str); 2] = [(0, "playground"), (1, "terminal")];
 
@@ -228,7 +229,7 @@ struct Terminal {
     console_pid: u64,
 }
 
-fn launched_pid(segment: &str, service: u32) -> Result<u64, String> {
+pub(crate) fn launched_pid(segment: &str, service: u32) -> Result<u64, String> {
     let (_, rest) = whole_line(segment, &format!("[SVC ] launch service={service} "))
         .ok_or_else(|| format!("service {service} has not launched"))?;
     number(&format!(" {rest}"), "pid")
@@ -304,7 +305,7 @@ fn check_attached(segment: &str, terminal_pid: u64) -> Result<(), String> {
     Ok(())
 }
 
-fn check_audit(segment: &str, service: u32, pid: u64) -> Result<(), String> {
+pub(crate) fn check_audit(segment: &str, service: u32, pid: u64) -> Result<(), String> {
     let prefix = format!("[SVC ] authority service={service} pid={pid} ");
     let (_, rest) = whole_line(segment, &prefix).ok_or_else(|| format!("no {prefix:?}"))?;
     if !rest.ends_with("matches-manifest=1") {
@@ -627,7 +628,7 @@ fn check_app_console_reopened(segment: &str, app_pid: u64, console_pid: u64) -> 
 }
 
 /// Where the compositor last put a new window's content, from its `[WIN ] created` line.
-fn created_origin(segment: &str) -> Option<Point> {
+pub(crate) fn created_origin(segment: &str) -> Option<Point> {
     let complete = segment.rfind('\n').map_or("", |end| &segment[..=end]);
     lines(complete)
         .filter_map(|line| line.find("[WIN ] created ").map(|at| &line[at..]))
@@ -675,7 +676,7 @@ fn answered(segment: &str, shell_pid: u64) -> Result<(), String> {
 }
 
 /// `answer` on a `[CON ]` line, alone or after the prompt.
-fn answered_with(segment: &str, answer: &str) -> Result<(), String> {
+pub(crate) fn answered_with(segment: &str, answer: &str) -> Result<(), String> {
     let found = lines(segment)
         .filter_map(|line| line.find("[CON ] pid=").map(|at| &line[at..]))
         .filter_map(|rest| rest.split_once(": ").map(|(_, text)| text.trim_end()))
@@ -688,7 +689,7 @@ fn answered_with(segment: &str, answer: &str) -> Result<(), String> {
 }
 
 /// The shell's `[SHELL] rail switch=<name> window=<n>` line, with a nonzero handle.
-fn switched(segment: &str, name: &str) -> Result<(), String> {
+pub(crate) fn switched(segment: &str, name: &str) -> Result<(), String> {
     let prefix = format!("[SHELL] rail switch={name} ");
     let (_, rest) = whole_line(segment, &prefix).ok_or_else(|| format!("no {prefix:?}"))?;
     match number(&format!(" {rest}"), "window") {
@@ -710,16 +711,19 @@ fn last_settled(segment: &str) -> Option<Point> {
         .last()
 }
 
-struct Lane {
-    session: Session,
-    pointer: Point,
+/// A QMP and COM1 driven lane: the session, and where the pointer is.
+pub(crate) struct Lane {
+    pub(crate) session: Session,
+    pub(crate) pointer: Point,
+    /// The directory under the xtask artifacts its screendumps go to.
+    pub(crate) artifacts: &'static str,
 }
 
 impl Lane {
     /// Moves the pointer to `target` in batches, each waited on until the compositor reports
     /// it settled where the batch should have left it. A batch that settles elsewhere is
     /// corrected from where the guest says it is.
-    fn move_to(&mut self, target: Point) -> Result<(), XtaskError> {
+    pub(crate) fn move_to(&mut self, target: Point) -> Result<(), XtaskError> {
         for _ in 0..4 {
             let delta = Point {
                 x: target.x - self.pointer.x,
@@ -774,7 +778,7 @@ impl Lane {
         ))
     }
 
-    fn button(&mut self, down: bool, hit: &str) -> Result<(), XtaskError> {
+    pub(crate) fn button(&mut self, down: bool, hit: &str) -> Result<(), XtaskError> {
         let edge = if down { "down" } else { "up" };
         self.session.mark();
         self.session.input(
@@ -800,7 +804,7 @@ impl Lane {
     }
 
     /// Clicks rail slot `slot` and requires the shell's switch to the `name` window.
-    fn rail_switch(&mut self, slot: usize, name: &str) -> Result<(), XtaskError> {
+    pub(crate) fn rail_switch(&mut self, slot: usize, name: &str) -> Result<(), XtaskError> {
         let Some(item) = rail_item(QualityTier::Q1, slot) else {
             return self.session.fail(format!("the rail has no slot {slot}"));
         };
@@ -818,7 +822,7 @@ impl Lane {
     }
 
     /// Sleeps `wait` on the guest's output without expecting anything.
-    fn pace(&mut self, wait: Duration) -> Result<(), XtaskError> {
+    pub(crate) fn pace(&mut self, wait: Duration) -> Result<(), XtaskError> {
         let _ = self
             .session
             .poll("pace", wait, &mut |_| Err::<(), _>(String::new()))?;
@@ -913,6 +917,10 @@ impl Lane {
         Ok(())
     }
 
+    pub(crate) fn screendump(&mut self, name: &str) -> Result<Screenshot, XtaskError> {
+        self.screendump_into(self.artifacts, name)
+    }
+
     fn screendump_into(&mut self, artifacts: &str, name: &str) -> Result<Screenshot, XtaskError> {
         let dir = xtask_artifact_root().join(artifacts);
         std::fs::create_dir_all(&dir)?;
@@ -940,7 +948,7 @@ fn focus_target(content: Rect) -> Point {
     }
 }
 
-fn config(disk: &std::path::Path, fixture_port: u16) -> VmLaunchConfig {
+pub(crate) fn config(disk: &std::path::Path, fixture_port: u16) -> VmLaunchConfig {
     VmLaunchConfig {
         machine_extra: Some("vmport=off"),
         extra_args: desktop_qemu_args_with(false, true),
@@ -960,6 +968,7 @@ fn run_on(disk: &std::path::Path, fixture_port: u16) -> Result<(), XtaskError> {
     let mut lane = Lane {
         session,
         pointer: START,
+        artifacts: ARTIFACTS,
     };
     println!("[STT ] step: boot");
     let mut rows = lane
@@ -1303,6 +1312,7 @@ fn run_native_on(disk: &std::path::Path, fixture_port: u16) -> Result<(), XtaskE
     let mut lane = Lane {
         session,
         pointer: START,
+        artifacts: NATIVE_ARTIFACTS,
     };
     println!("[STT ] step: boot with the native shell");
     let rows = lane
@@ -1395,8 +1405,8 @@ mod tests {
          [SVC ] launch service=21251 pid=10 gen=1\n\
          [IPC ] console pid=10: [TERM] attached as the console session front end\n\
          [IPC ] console pid=10: [TERM] ready text=on\n\
-         [IPC ] console pid=7: [SHELL] launcher listed=2\n\
-         [IPC ] console pid=1: [INIT] boot settled running=10 down=0; waiting, no deadline\n\
+         [IPC ] console pid=7: [SHELL] launcher listed=3\n\
+         [IPC ] console pid=1: [INIT] boot settled running=10 down=0 idle=1; no deadline\n\
          [RSRC] baseline compositor=4 desktop-shell=7 app=8 terminal=10 terminal-shell=9 procs=11 conns=8\n"
             .to_owned()
     }
@@ -1422,7 +1432,7 @@ mod tests {
         assert!(check_boot(&text).unwrap_err().contains("[TERM] ready"));
         let text = boot().replace("ready text=on", "ready text=off");
         assert!(check_boot(&text).unwrap_err().contains("text=on"));
-        let text = boot().replace("listed=2", "listed=1");
+        let text = boot().replace("listed=3", "listed=1");
         assert!(check_boot(&text).unwrap_err().contains(LISTED));
     }
 

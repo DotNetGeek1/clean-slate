@@ -16,6 +16,7 @@ on:
       - "network/**"
       - "playground/**"
       - "terminal/**"
+      - "monitor/**"
       - "nsh/**"
       - "storage-probe/**"
       - "net-probe/**"
@@ -55,6 +56,7 @@ on:
       - "network/**"
       - "playground/**"
       - "terminal/**"
+      - "monitor/**"
       - "nsh/**"
       - "storage-probe/**"
       - "net-probe/**"
@@ -160,6 +162,8 @@ jobs:
       - name: Clippy (terminal)
         run: cargo clippy -p clean-slate-terminal --all-targets -- -D warnings
 
+      - name: Clippy (monitor)
+        run: cargo clippy -p clean-slate-monitor --all-targets -- -D warnings
       - name: Clippy (nsh)
         run: cargo clippy -p clean-slate-nsh --all-targets -- -D warnings
 
@@ -206,6 +210,7 @@ jobs:
           done
           cargo clippy -p clean-slate-playground --bin clean-slate-playground-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins --release -- -D warnings
           cargo clippy -p clean-slate-terminal --bin clean-slate-terminal-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins --release -- -D warnings
+          cargo clippy -p clean-slate-monitor --bin clean-slate-monitor-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,compiler_builtins --release -- -D warnings
           cargo clippy -p clean-slate-nsh --bin clean-slate-nsh-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins --release -- -D warnings
           cargo clippy -p clean-slate-console --bin clean-slate-console-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,compiler_builtins --release -- -D warnings
           cargo clippy -p clean-slate-storage-probe --bin clean-slate-storage-probe-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,compiler_builtins --release -- -D warnings
@@ -225,6 +230,7 @@ jobs:
           cargo build -p clean-slate-desktop-shell --bin clean-slate-desktop-shell-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins --release
           cargo build -p clean-slate-playground --bin clean-slate-playground-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins --release
           cargo build -p clean-slate-terminal --bin clean-slate-terminal-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins --release
+          cargo build -p clean-slate-monitor --bin clean-slate-monitor-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,compiler_builtins --release
           cargo build -p clean-slate-nsh --bin clean-slate-nsh-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins --release
 
       # Every kernel build embeds the storage and network ELFs (kernel/build.rs), including
@@ -376,6 +382,7 @@ jobs:
           cargo test -p clean-slate-compositor
           cargo test -p clean-slate-playground
           cargo test -p clean-slate-terminal
+          cargo test -p clean-slate-monitor
           cargo test -p clean-slate-nsh
           cargo test -p clean-slate-console
           cargo test -p clean-slate-storage-probe

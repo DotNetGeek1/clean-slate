@@ -386,13 +386,21 @@ mod tests {
         assert_eq!(rig.harness.starts_of(PLAYGROUND_SERVICE_ID), 2);
     }
 
+    /// Init's lines go to the console one 64-byte message each: the settle line with idle
+    /// rows must fit with two-digit counts, or the lanes never see its end.
+    #[test]
+    fn the_idle_settle_line_fits_one_console_message() {
+        let line = "[INIT] boot settled running=99 down=99 idle=99; no deadline";
+        assert!(line.len() <= clean_slate_native_abi::desktop::CONSOLE_LINE_BYTES);
+    }
+
     #[test]
     fn a_fault_also_leaves_the_row_idle_and_boot_settles_with_it_idle() {
         let mut rig = Rig::new(ON_REQUEST);
         rig.report(CONSOLE_SERVICE_ID, LifecycleEventKind::Ready);
         assert_eq!(
             rig.harness
-                .lines_with("[INIT] boot settled running=1 down=0 idle=1; waiting, no deadline")
+                .lines_with("[INIT] boot settled running=1 down=0 idle=1; no deadline")
                 .len(),
             1
         );

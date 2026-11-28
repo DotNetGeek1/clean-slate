@@ -138,3 +138,5 @@ pub const PLAYGROUND_SERVICE_ID: ServiceId = ServiceId(0x0000_5302);
 pub const TERMINAL_SERVICE_ID: ServiceId = ServiceId(0x0000_5303);
 /// The #311 terminal's shell: BusyBox `ash` in the console session.
 pub const TERMINAL_SHELL_SERVICE_ID: ServiceId = ServiceId(0x0000_5401);
+/// The #380 task monitor, launched from the rail.
+pub const MONITOR_SERVICE_ID: ServiceId = ServiceId(0x0000_5304);

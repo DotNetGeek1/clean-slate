@@ -17,7 +17,7 @@ use clean_slate_network::error::DenialReason;
 use clean_slate_network::protocol::TrustedCaller;
 
 use crate::network_service::{NetworkAuthorizer, NetworkOp, NetworkTarget};
-use crate::{SYSTEM_SHELL_SERVICE_ID, TERMINAL_SHELL_SERVICE_ID};
+use crate::{MONITOR_SERVICE_ID, SYSTEM_SHELL_SERVICE_ID, TERMINAL_SHELL_SERVICE_ID};
 
 /// The app of a caller the kernel could not attribute to a manifest row. It has no policy.
 pub const APP_UNATTRIBUTED: u64 = 0;
@@ -150,6 +150,14 @@ pub const NETWORK_POLICIES: &[AppNetworkPolicy] = &[
         // The native shell's `listen` (#391). The BusyBox row on the same id has no
         // `bind`/`listen` (#222), so only the native shell can use it.
         listen_ports: TERMINAL_SHELL_LISTEN_PORTS,
+    },
+    // The task monitor (#380) holds a network client only to read the counters: it may
+    // resolve, reach and listen on nothing.
+    AppNetworkPolicy {
+        app: MONITOR_SERVICE_ID.0 as u64,
+        resolve: false,
+        destinations: &[],
+        listen_ports: &[],
     },
     crate::net_probe::NET_PROBE_POLICY,
     AppNetworkPolicy {
