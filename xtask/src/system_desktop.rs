@@ -545,11 +545,11 @@ fn check_desktop_boot_at(
     }
     let launched = only(output, "[KERN] init launched pid=")?;
     let init_pid = number(launched, "pid")?;
-    if number(launched, "declared-services")? != services.len() as u64 {
-        return Err(format!(
-            "expected {} declared rows: {launched:?}",
-            services.len()
-        ));
+    // The default desktop also declares the task monitor (#380), an on-request row that does
+    // not launch at boot.
+    let declared = services.len() + usize::from(terminal);
+    if number(launched, "declared-services")? != declared as u64 {
+        return Err(format!("expected {declared} declared rows: {launched:?}"));
     }
     let console = format!("[IPC ] console pid={init_pid}: ");
     only(
