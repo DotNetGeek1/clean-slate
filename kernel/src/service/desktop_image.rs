@@ -17,12 +17,13 @@ use clean_slate_native_abi::PortParams;
 use clean_slate_service_fixtures::init_bootstrap::DESKTOP_MODE_FRAMEBUFFER;
 use clean_slate_service_fixtures::manifest::{Grant, ServiceSpec};
 pub(crate) use clean_slate_service_fixtures::{
-    COMPOSITOR_SERVICE_ID, DESKTOP_SHELL_SERVICE_ID as SHELL_SERVICE_ID, PLAYGROUND_SERVICE_ID,
-    TERMINAL_SERVICE_ID,
+    COMPOSITOR_SERVICE_ID, DESKTOP_SHELL_SERVICE_ID as SHELL_SERVICE_ID, MONITOR_SERVICE_ID,
+    PLAYGROUND_SERVICE_ID, TERMINAL_SERVICE_ID,
 };
 use clean_slate_service_lifecycle::ServiceId;
 
-/// The compositor's service port: one connection per holder, the shell plus a few apps.
+/// The compositor's service port: one connection per holder, the shell plus the three apps
+/// (playground, terminal and task monitor).
 pub(crate) const COMPOSITOR_PORT_PARAMS: PortParams = PortParams {
     event_depth: CLIENT_EVENT_QUEUE_DEPTH as u16,
     request_depth: SERVER_REQUEST_QUEUE_DEPTH as u16,
@@ -40,6 +41,8 @@ pub(crate) enum DesktopRole {
     App,
     /// The #311 terminal window: a desktop app too.
     Terminal,
+    /// The #380 task monitor, started from the rail.
+    Monitor,
 }
 
 impl DesktopRole {
@@ -49,6 +52,7 @@ impl DesktopRole {
             Self::Shell => SHELL_SERVICE_ID,
             Self::App => PLAYGROUND_SERVICE_ID,
             Self::Terminal => TERMINAL_SERVICE_ID,
+            Self::Monitor => MONITOR_SERVICE_ID,
         }
     }
 
@@ -58,6 +62,7 @@ impl DesktopRole {
             id if id == SHELL_SERVICE_ID.0 => Some(Self::Shell),
             id if id == PLAYGROUND_SERVICE_ID.0 => Some(Self::App),
             id if id == TERMINAL_SERVICE_ID.0 => Some(Self::Terminal),
+            id if id == MONITOR_SERVICE_ID.0 => Some(Self::Monitor),
             _ => None,
         }
     }
@@ -66,7 +71,7 @@ impl DesktopRole {
     pub(crate) const fn stack_pages(self) -> u64 {
         match self {
             Self::Compositor => 64,
-            Self::Shell | Self::App | Self::Terminal => 32,
+            Self::Shell | Self::App | Self::Terminal | Self::Monitor => 32,
         }
     }
 }
@@ -143,6 +148,7 @@ mod tests {
             DesktopRole::Shell,
             DesktopRole::App,
             DesktopRole::Terminal,
+            DesktopRole::Monitor,
         ] {
             assert_eq!(DesktopRole::for_service(role.service()), Some(role));
         }

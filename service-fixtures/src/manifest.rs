@@ -10,9 +10,9 @@ use crate::init_bootstrap::{
 };
 use crate::{
     AUDIT_SERVICE_ID, COMPOSITOR_SERVICE_ID, CONSOLE_SERVICE_ID, DESKTOP_SHELL_SERVICE_ID,
-    NETWORK_SERVICE_ID, NETWORK_SERVICE_MODE_ACCEPTANCE, PLAYGROUND_SERVICE_ID, STORAGE_SERVICE_ID,
-    STORAGE_SERVICE_MODE_OBJECT_SERVICE, SYSTEM_SHELL_SERVICE_ID, TERMINAL_SERVICE_ID,
-    TERMINAL_SHELL_SERVICE_ID,
+    MONITOR_SERVICE_ID, NETWORK_SERVICE_ID, NETWORK_SERVICE_MODE_ACCEPTANCE, PLAYGROUND_SERVICE_ID,
+    STORAGE_SERVICE_ID, STORAGE_SERVICE_MODE_OBJECT_SERVICE, SYSTEM_SHELL_SERVICE_ID,
+    TERMINAL_SERVICE_ID, TERMINAL_SHELL_SERVICE_ID,
 };
 use clean_slate_capability::{
     HOLDER_SLOT_QUOTA, MAX_SLOTS, MAX_SLOT_ALLOWANCE, MAX_SLOT_ALLOWANCES,
@@ -56,6 +56,8 @@ pub enum ServiceImage {
     Terminal,
     /// `clean-slate-net-probe-userspace`, the native network probe (#353).
     NetProbe,
+    /// `clean-slate-monitor-userspace`, the task monitor (#380).
+    Monitor,
 }
 
 impl ServiceImage {
@@ -75,7 +77,8 @@ impl ServiceImage {
             | Self::Audit
             | Self::Console
             | Self::Terminal
-            | Self::NetProbe => false,
+            | Self::NetProbe
+            | Self::Monitor => false,
         }
     }
 
@@ -98,14 +101,20 @@ impl ServiceImage {
             Self::Console => "console",
             Self::Terminal => "terminal",
             Self::NetProbe => "net-probe",
+            Self::Monitor => "monitor",
         }
     }
 
-    /// The #118 desktop images and the #311 terminal, which read a `DesktopLaunchPage`.
+    /// The #118 desktop images, the #311 terminal and the #380 task monitor, which read a
+    /// `DesktopLaunchPage`.
     pub const fn is_desktop(self) -> bool {
         matches!(
             self,
-            Self::Compositor | Self::DesktopShell | Self::Playground | Self::Terminal
+            Self::Compositor
+                | Self::DesktopShell
+                | Self::Playground
+                | Self::Terminal
+                | Self::Monitor
         )
     }
 }
@@ -171,7 +180,8 @@ pub enum Grant {
     GraphicsShellRole,
     /// Root `GFX_CONNECT` on the live `GraphicsPort` instance's port, as
     /// [`Self::GraphicsShellRole`]. Playground rows only, which must depend on the
-    /// `GraphicsPort` row.
+    /// `GraphicsPort` row. Playground, terminal and task monitor rows only, which must depend
+    /// on the `GraphicsPort` row.
     GraphicsAppRole,
     /// Root `AUDIT_READ` on the capability audit log. Its handle is written into the audit
     /// bootstrap page, so only a [`ServiceImage::Audit`] row may hold it.
@@ -311,6 +321,7 @@ impl ServiceSpec {
             ServiceImage::Console => "console",
             ServiceImage::Terminal => "terminal",
             ServiceImage::NetProbe => "net-probe",
+            ServiceImage::Monitor => "monitor",
         }
     }
 
@@ -576,6 +587,30 @@ pub const TERMINAL_SERVICE_SPEC: ServiceSpec = ServiceSpec {
     start: Start::AtBoot,
 };
 
+/// The task monitor (#380): every process's CPU share and memory from the resource snapshot,
+/// and each app's network use from the network service's counters. It is on the rail but not
+/// started at boot: a rail click asks init for it, and closing it ends it until the next
+/// click. It holds the observer right and the network counters' right, and the network client
+/// those need, whose policy lets it reach nothing.
+pub const MONITOR_SERVICE_SPEC: ServiceSpec = ServiceSpec {
+    id: MONITOR_SERVICE_ID,
+    image: ServiceImage::Monitor,
+    mode: 0,
+    grants: &[
+        Grant::Console,
+        Grant::GraphicsAppRole,
+        Grant::NativeNetworkClient,
+        Grant::NetworkStats,
+        Grant::SystemObserver,
+    ],
+    restart: RestartSpec::Never,
+    depends_on: &[COMPOSITOR_SERVICE_ID, DESKTOP_SHELL_SERVICE_ID],
+    slot_allowance: None,
+    memory_pages: 0,
+    launch_name: Some("monitor"),
+    start: Start::OnRequest,
+};
+
 /// The bare desktop profile (`q0-bare`, `q1-bare`): the five system rows followed by the three
 /// desktop rows.
 pub const SYSTEM_DESKTOP_MANIFEST: &[ServiceSpec] = &[
@@ -592,7 +627,7 @@ pub const SYSTEM_DESKTOP_MANIFEST: &[ServiceSpec] = &[
 const _: () = assert!(validate_manifest(SYSTEM_DESKTOP_MANIFEST).is_ok());
 
 /// The default desktop profile (`q0`, `q1`): the bare desktop's rows, then the terminal's shell
-/// and the terminal (#311).
+/// and the terminal (#311), then the task monitor (#380), which starts only when asked.
 pub const SYSTEM_TERMINAL_DESKTOP_MANIFEST: &[ServiceSpec] = &[
     SYSTEM_MANIFEST[0],
     SYSTEM_MANIFEST[1],
@@ -604,6 +639,7 @@ pub const SYSTEM_TERMINAL_DESKTOP_MANIFEST: &[ServiceSpec] = &[
     PLAYGROUND_SERVICE_SPEC,
     TERMINAL_SHELL_SPEC,
     TERMINAL_SERVICE_SPEC,
+    MONITOR_SERVICE_SPEC,
 ];
 
 const _: () = assert!(validate_manifest(SYSTEM_TERMINAL_DESKTOP_MANIFEST).is_ok());
@@ -909,7 +945,10 @@ const fn grant_supported_by_image(grant: Grant, image: ServiceImage) -> bool {
             matches!(image, ServiceImage::DesktopShell)
         }
         Grant::GraphicsAppRole => {
-            matches!(image, ServiceImage::Playground | ServiceImage::Terminal)
+            matches!(
+                image,
+                ServiceImage::Playground | ServiceImage::Terminal | ServiceImage::Monitor
+            )
         }
         // A Linux process cannot make the native call.
         Grant::SystemObserver => !image.is_linux(),
@@ -1496,8 +1535,9 @@ mod tests {
             .iter()
             .map(|spec| spec.id.0)
             .collect();
-        assert_eq!(ids, [0x5401, 0x5303]);
+        assert_eq!(ids, [0x5401, 0x5303, 0x5304]);
         assert!(find_service(SYSTEM_DESKTOP_MANIFEST, TERMINAL_SERVICE_ID).is_none());
+        assert!(find_service(SYSTEM_DESKTOP_MANIFEST, MONITOR_SERVICE_ID).is_none());
         use crate::init_bootstrap::{DESKTOP_MODE_OFF, DESKTOP_MODE_TERMINAL};
         for tier in [DESKTOP_MODE_FRAMEBUFFER, DESKTOP_MODE_VIRTIO_GPU] {
             assert_eq!(manifest_for(tier), SYSTEM_DESKTOP_MANIFEST);
@@ -1532,6 +1572,39 @@ mod tests {
             ]
         );
         assert_eq!(*terminal.depends_on.last().unwrap(), PLAYGROUND_SERVICE_ID);
+    }
+
+    /// #380: the task monitor is a rail app init starts only when asked, with the observer
+    /// right, the network counters and the network client they need, and nothing else.
+    #[test]
+    fn the_monitor_row_is_an_on_request_rail_app_that_observes() {
+        let monitor = find_service(SYSTEM_TERMINAL_DESKTOP_MANIFEST, MONITOR_SERVICE_ID).unwrap();
+        assert_eq!(monitor.image, ServiceImage::Monitor);
+        assert!(monitor.image.is_desktop());
+        assert!(!monitor.image.is_linux());
+        assert_eq!(monitor.launch_name, Some("monitor"));
+        assert_eq!(monitor.process_name(), "monitor");
+        assert_eq!(monitor.start, Start::OnRequest);
+        assert_eq!(monitor.restart, RestartSpec::Never);
+        assert_eq!(
+            monitor.grants,
+            [
+                Grant::Console,
+                Grant::GraphicsAppRole,
+                Grant::NativeNetworkClient,
+                Grant::NetworkStats,
+                Grant::SystemObserver,
+            ]
+        );
+        assert!(monitor.is_network_client());
+        assert_eq!(monitor.memory_pages, 0, "the monitor has no heap");
+        // It is the only row that is not started at boot.
+        let on_request: Vec<u32> = SYSTEM_TERMINAL_DESKTOP_MANIFEST
+            .iter()
+            .filter(|spec| spec.start == Start::OnRequest)
+            .map(|spec| spec.id.0)
+            .collect();
+        assert_eq!(on_request, [MONITOR_SERVICE_ID.0]);
     }
 
     #[test]

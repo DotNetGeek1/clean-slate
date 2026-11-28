@@ -201,6 +201,17 @@ name = "clean-slate-linux-abi"
 version = "0.0.1"
 
 [[package]]
+name = "clean-slate-monitor"
+version = "0.0.1"
+dependencies = [
+ "clean-slate-graphics",
+ "clean-slate-native-abi",
+ "clean-slate-raster",
+ "clean-slate-runtime",
+ "clean-slate-ui",
+]
+
+[[package]]
 name = "clean-slate-native-abi"
 version = "0.0.1"
 dependencies = [
@@ -1453,6 +1464,7 @@ dependencies = [
  "clean-slate-compositor",
  "clean-slate-desktop-shell",
  "clean-slate-graphics",
+ "clean-slate-monitor",
  "clean-slate-native-abi",
  "clean-slate-network",
  "clean-slate-playground",

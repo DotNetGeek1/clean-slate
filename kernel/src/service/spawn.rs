@@ -1982,6 +1982,7 @@ mod desktop_images {
     ));
     include!(concat!(env!("OUT_DIR"), "/playground_userspace_entry.rs"));
     include!(concat!(env!("OUT_DIR"), "/terminal_userspace_entry.rs"));
+    include!(concat!(env!("OUT_DIR"), "/monitor_userspace_entry.rs"));
 
     pub(super) const COMPOSITOR_USERSPACE_IMAGE: &[u8] =
         include_bytes!(concat!(env!("OUT_DIR"), "/compositor_userspace.bin"));
@@ -1991,6 +1992,8 @@ mod desktop_images {
         include_bytes!(concat!(env!("OUT_DIR"), "/playground_userspace.bin"));
     pub(super) const TERMINAL_USERSPACE_IMAGE: &[u8] =
         include_bytes!(concat!(env!("OUT_DIR"), "/terminal_userspace.bin"));
+    pub(super) const MONITOR_USERSPACE_IMAGE: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/monitor_userspace.bin"));
 }
 
 /// One embedded #118 desktop image and its fixed user layout.
@@ -2047,6 +2050,15 @@ impl DesktopImage {
                 mapped_code_pages: TERMINAL_USERSPACE_MAPPED_CODE_PAGES,
                 stack_pages: role.stack_pages(),
             },
+            DesktopRole::Monitor => Self {
+                bytes: MONITOR_USERSPACE_IMAGE,
+                segments: &MONITOR_USERSPACE_SEGMENTS,
+                image_base: MONITOR_USERSPACE_IMAGE_BASE,
+                relocated_base: MONITOR_USERSPACE_RELOCATED_BASE,
+                entry_offset: MONITOR_USERSPACE_ENTRY_OFFSET,
+                mapped_code_pages: MONITOR_USERSPACE_MAPPED_CODE_PAGES,
+                stack_pages: role.stack_pages(),
+            },
         }
     }
 
@@ -2067,6 +2079,7 @@ const _: () = {
         DesktopRole::Shell,
         DesktopRole::App,
         DesktopRole::Terminal,
+        DesktopRole::Monitor,
     ];
     let mut index = 0;
     while index < roles.len() {

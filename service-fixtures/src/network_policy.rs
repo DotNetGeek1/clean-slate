@@ -17,7 +17,7 @@ use clean_slate_network::error::DenialReason;
 use clean_slate_network::protocol::TrustedCaller;
 
 use crate::network_service::{NetworkAuthorizer, NetworkOp, NetworkTarget};
-use crate::{SYSTEM_SHELL_SERVICE_ID, TERMINAL_SHELL_SERVICE_ID};
+use crate::{MONITOR_SERVICE_ID, SYSTEM_SHELL_SERVICE_ID, TERMINAL_SHELL_SERVICE_ID};
 
 /// The app of a caller the kernel could not attribute to a manifest row. It has no policy.
 pub const APP_UNATTRIBUTED: u64 = 0;
@@ -144,6 +144,14 @@ pub const NETWORK_POLICIES: &[AppNetworkPolicy] = &[
         app: TERMINAL_SHELL_SERVICE_ID.0 as u64,
         resolve: true,
         destinations: SHELL_DESTINATIONS,
+        listen_ports: &[],
+    },
+    // The task monitor (#380) holds a network client only to read the counters: it may
+    // resolve, reach and listen on nothing.
+    AppNetworkPolicy {
+        app: MONITOR_SERVICE_ID.0 as u64,
+        resolve: false,
+        destinations: &[],
         listen_ports: &[],
     },
     crate::net_probe::NET_PROBE_POLICY,

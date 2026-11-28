@@ -491,13 +491,15 @@ where
         let settled = running + down + idle == total && self.next_deadline().is_none();
         if settled && !self.settled_announced {
             // `idle=` appears only with on-request rows, so manifests without any keep the line.
+            // The line with `idle=` drops `waiting,` to stay within one 64-byte console
+            // message with two-digit counts (#380: the default desktop's task monitor).
             let _ = if idle == 0 {
                 self.emit(format_args!(
                     "[INIT] boot settled running={running} down={down}; waiting, no deadline"
                 ))
             } else {
                 self.emit(format_args!(
-                    "[INIT] boot settled running={running} down={down} idle={idle}; waiting, no deadline"
+                    "[INIT] boot settled running={running} down={down} idle={idle}; no deadline"
                 ))
             };
         }

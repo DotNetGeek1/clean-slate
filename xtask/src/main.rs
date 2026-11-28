@@ -43,6 +43,7 @@ mod system_desktop_faults;
 mod system_desktop_lane;
 mod system_display_lane;
 mod system_lane;
+mod system_monitor_lane;
 mod system_shell;
 mod system_tablet_lane;
 mod system_terminal_lane;
@@ -1466,6 +1467,7 @@ fn run(args: impl IntoIterator<Item = OsString>) -> Result<(), XtaskError> {
         ParsedCommand::TestSystem => system_lane::run(),
         ParsedCommand::TestSystemDesktop => system_desktop_lane::run(),
         ParsedCommand::TestSystemTerminal => system_terminal_lane::run(),
+        ParsedCommand::TestSystemMonitor => system_monitor_lane::run(),
         ParsedCommand::TestSystemTablet => system_tablet_lane::run(),
         ParsedCommand::TestSystemDisplay => system_display_lane::run(),
         ParsedCommand::M5DiskCreate => create_m5_data_disk_image(),
@@ -3049,7 +3051,7 @@ fn build_native_userspace_bin(package: &str, bin: &str) -> Result<(), XtaskError
 }
 
 /// The desktop images the system image embeds for its desktop rows.
-const DESKTOP_USERSPACE_BINS: [(&str, &str); 4] = [
+const DESKTOP_USERSPACE_BINS: [(&str, &str); 5] = [
     ("clean-slate-compositor", "clean-slate-compositor-userspace"),
     (
         "clean-slate-desktop-shell",
@@ -3057,6 +3059,7 @@ const DESKTOP_USERSPACE_BINS: [(&str, &str); 4] = [
     ),
     ("clean-slate-playground", "clean-slate-playground-userspace"),
     ("clean-slate-terminal", "clean-slate-terminal-userspace"),
+    ("clean-slate-monitor", "clean-slate-monitor-userspace"),
 ];
 
 fn build_desktop_userspace() -> Result<(), XtaskError> {
@@ -5788,6 +5791,7 @@ fn print_help() {
     println!("  test-m10-desktop M10 #118 desktop lane on the system image (#218 S6f): desktop-shell host tests, then the system-test-hooks build with fw_cfg opt/clean-slate/desktop=q1 on VirtIO-GPU and =q0 on the -vga std framebuffer; each boot must reach init's eight-row settle line, then test-system-desktop's closed-loop driver runs (click, toggle, background click, key, title-bar drag, close, app, desktop shell and compositor faults) with serial, resource-baseline, quiet-stretch and screendump checks; artifacts under target/xtask-artifacts; prints [M10.9] PASS (aliases: m10-desktop, m10.118)");
     println!("  test-m10        M10 milestone gate: every test-m10-* constituent, clean-slate-ui host tests and test-qmp-smoke, then test-m10-desktop; prints [M10 ] PASS (aliases: m10, m10.119)");
     println!("  test-system-terminal #311 system-test-hooks build with fw_cfg opt/clean-slate/desktop=q1 (the default desktop) on a VirtIO-GPU, COM1 and QMP: init settles with ten rows, the terminal shell holds a console session record and the terminal a front-end one, a closed-loop click focuses the terminal, typed echo hello must come back from the terminal's shell through the console session, the window must change, the serial shell still answers, and clicks on the rail's Playground and Terminal slots switch focus through the shell's window list (#237); then (#358) the hooks build faults the terminal (Ctrl-T), its shell (Ctrl-W) and the console service (Ctrl-X): each time the rows that go come back under their restart policies, the others keep their pids, resources return to the baseline, the terminal's shell hangs up rather than reading the serial line, and echo hello-$$ typed into the window must come back from the new session's shell; then a rail click wakes the playground, which must write through the restarted console service from its unchanged pid after the kernel reissued its record on the new port (#368); transcript and screendumps under target/xtask-artifacts/system-terminal; prints [STT ] test-system-terminal PASS (alias: system-terminal)");
+    println!("  test-system-monitor #380 system-test-hooks build with fw_cfg opt/clean-slate/desktop=q1 (the default desktop) on a VirtIO-GPU, COM1 and QMP: init settles with the task monitor idle, a click on the rail's Monitor slot starts it, it passes its launch audit and reports a first snapshot with every row, itself and the network counters; a busy loop the serial shell starts must be the process it names the busiest, its window must change between two captures while shown, and the loop must leave its list once it ends; transcript and screendumps under target/xtask-artifacts/system-monitor; prints [SMN ] test-system-monitor PASS (alias: system-monitor)");
     println!("  test-system-tablet  #313 system-test-hooks build on a VirtIO-GPU at q1 plus virtio-keyboard-pci and virtio-tablet-pci: the kernel gives both input slots to virtio, single absolute QMP moves to the tablet must settle exactly on their targets, clicks must hit the expected window at that position, a virtio key reaches the app, and the tablet corners map to the output edges; prints [STB ] test-system-tablet PASS (alias: system-tablet)");
     println!("  test-system-display  #314 system-test-hooks build with fw_cfg opt/clean-slate/display=1024x768 and a virtio tablet, booted twice: on the -vga std framebuffer (q0-bare) the compositor starts at 1024x768 with the window where the cascade puts it, and a screendump matches the host render at that size; on a VirtIO-GPU (q1-bare) the compositor switches to the configured 1024x768 and a screendump matches, then the kernel hook byte Ctrl-V sets the device's smallest mode (640x480) behind the compositor's back, the compositor reports the output changed, the window's whole frame must be inside the smaller output, and a screendump matches the host render at 640x480; prints [SDP ] test-system-display PASS (alias: system-display)");
     println!("  kernel-host-tests [--shard I/N] Build every embedded userspace ELF, then run the kernel host tests (`cargo test -p clean-slate-kernel --lib`) once per kernel feature set pr.yml lints, less the listed skips; --shard runs every Nth set (#213)");
@@ -5958,6 +5962,7 @@ enum ParsedCommand {
     TestSystem,
     TestSystemDesktop,
     TestSystemTerminal,
+    TestSystemMonitor,
     TestSystemTablet,
     TestSystemDisplay,
     TestM10Desktop,
@@ -6167,6 +6172,9 @@ fn parse_command(command: Option<&std::ffi::OsStr>) -> ParsedCommand {
         }
         Some(cmd) if cmd == "test-system-terminal" || cmd == "system-terminal" => {
             ParsedCommand::TestSystemTerminal
+        }
+        Some(cmd) if cmd == "test-system-monitor" || cmd == "system-monitor" => {
+            ParsedCommand::TestSystemMonitor
         }
         Some(cmd) if cmd == "test-system-tablet" || cmd == "system-tablet" => {
             ParsedCommand::TestSystemTablet
@@ -6922,6 +6930,12 @@ mod tests {
             assert_eq!(
                 parse_command(Some(alias.as_ref())),
                 ParsedCommand::TestSystemTerminal
+            );
+        }
+        for alias in ["test-system-monitor", "system-monitor"] {
+            assert_eq!(
+                parse_command(Some(alias.as_ref())),
+                ParsedCommand::TestSystemMonitor
             );
         }
         for alias in ["test-system-tablet", "system-tablet"] {
