@@ -3,7 +3,8 @@
 //!
 //! The system build's manifest rows (#218 S6c) are the only way they launch: the kernel has no
 //! desktop launch policy of its own (S6f). A row's page carries a console only when the row
-//! holds `Grant::Console`, and the tier of the desktop mode init runs with.
+//! holds `Grant::Console`, a home directory only when it holds `Grant::HomeDirectory` (#390),
+//! and the tier of the desktop mode init runs with.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -11,8 +12,9 @@ use clean_slate_graphics::{
     CLIENT_EVENT_QUEUE_DEPTH, MAX_OUTSTANDING_REQUESTS_PER_CLIENT, SERVER_REQUEST_QUEUE_DEPTH,
 };
 use clean_slate_native_abi::desktop::{
-    DesktopLaunchPage, LAUNCH_FLAG_INPUT_TRACE, LAUNCH_TIER_Q0, LAUNCH_TIER_Q1, NO_CONSOLE,
+    DesktopLaunchPage, LAUNCH_FLAG_INPUT_TRACE, LAUNCH_TIER_Q0, LAUNCH_TIER_Q1, NO_CONSOLE, NO_HOME,
 };
+use clean_slate_native_abi::directory::HOME_DIRECTORY_ID;
 use clean_slate_native_abi::PortParams;
 use clean_slate_service_fixtures::init_bootstrap::DESKTOP_MODE_FRAMEBUFFER;
 use clean_slate_service_fixtures::manifest::{Grant, ServiceSpec};
@@ -127,21 +129,53 @@ pub(crate) fn launch_page_for(
     } else {
         NO_CONSOLE
     };
+    let home_handle = if spec.grants(Grant::HomeDirectory) {
+        grant_home_directory(pid)?
+    } else {
+        NO_HOME
+    };
     Ok(page(
         pid,
         console_handle,
+        home_handle,
         ROW_TIER.load(Ordering::Relaxed),
         row_flags(),
     ))
 }
 
-const fn page(pid: u64, console_handle: u64, tier: u64, flags: u64) -> DesktopLaunchPage {
+/// Root `READ | WRITE | DIRECTORY` on the home directory's table (`Grant::HomeDirectory`):
+/// with `DIRECTORY` it covers every file in it. A failed spawn's teardown revokes it with the
+/// rest of the holder's records.
+fn grant_home_directory(pid: u64) -> Result<u64, &'static str> {
+    use clean_slate_capability::{HolderId, Rights};
+    crate::capability::object::grant_object_capability(
+        HolderId(pid),
+        HOME_DIRECTORY_ID,
+        Rights::READ.union(Rights::WRITE).union(Rights::DIRECTORY),
+    )
+    .map(|handle| handle.encode())
+    .map_err(|_| "desktop row home directory grant failed")
+}
+
+const fn page(
+    pid: u64,
+    console_handle: u64,
+    home_handle: u64,
+    tier: u64,
+    flags: u64,
+) -> DesktopLaunchPage {
     DesktopLaunchPage {
         self_pid: pid,
         graphics_resource_id: COMPOSITOR_SERVICE_ID.0 as u64,
         console_handle,
         flags,
         tier,
+        home_handle,
+        home_directory_id: if home_handle == NO_HOME {
+            NO_HOME
+        } else {
+            HOME_DIRECTORY_ID
+        },
     }
 }
 
@@ -178,6 +212,14 @@ mod tests {
         assert_eq!(COMPOSITOR_SERVICE_ID, ServiceId(0x5300));
         assert_eq!(SHELL_SERVICE_ID, ServiceId(0x5301));
         assert_eq!(PLAYGROUND_SERVICE_ID, ServiceId(0x5302));
+    }
+
+    #[test]
+    fn only_a_home_handle_names_the_home_directory() {
+        let without = page(5, NO_CONSOLE, NO_HOME, LAUNCH_TIER_Q1, 0);
+        assert_eq!(without.home(), None);
+        let with = page(5, NO_CONSOLE, 0x48, LAUNCH_TIER_Q1, 0);
+        assert_eq!(with.home(), Some((0x48, HOME_DIRECTORY_ID)));
     }
 
     #[test]

@@ -5,13 +5,14 @@
 //! the session until `exit`, the end of input or the stream going. Then it logs why on its
 //! console line and exits, and the row's restart policy starts a new shell.
 //!
-//! Authority is exactly what its manifest row grants: the kernel console line and
-//! `Console{CONSOLE_CONNECT}` on the console port, plus its heap budget (#356).
+//! Authority is exactly what its manifest row grants: the kernel console line,
+//! `Console{CONSOLE_CONNECT}` on the console port, its heap budget (#356) and, with
+//! `Grant::HomeDirectory`, the home directory its file commands work in (#390).
 //!
 //! Lines on the kernel console (`[IPC ] console pid=N: ...`):
 //!
 //! - `[NSH ] start pid=N`
-//! - `[NSH ] ready`
+//! - `[NSH ] ready home=on|off`
 //! - `[NSH ] exit reason=exit|end-of-input status=S`, or `reason=console-gone`, or
 //!   `reason=no-console` when no stream could be connected.
 
@@ -30,6 +31,7 @@ use clean_slate_nsh::session::run_session;
 use clean_slate_nsh::Shell;
 use clean_slate_runtime::console::{Console, ConsoleStream};
 use clean_slate_runtime::heap::{exit_out_of_memory, RuntimeHeap};
+use clean_slate_runtime::storage::Directory;
 use clean_slate_runtime::{process, Kernel};
 
 #[global_allocator]
@@ -56,8 +58,14 @@ pub extern "C" fn _start() -> ! {
         process::exit();
     };
     let _ = process::report_ready(&mut Kernel, 0);
-    log("[NSH ] ready\n");
+    let home = boot.home().map(|(handle, id)| Directory::new(handle, id));
+    log(if home.is_some() {
+        "[NSH ] ready home=on\n"
+    } else {
+        "[NSH ] ready home=off\n"
+    });
     let mut shell = Shell::new(boot.self_pid);
+    shell.state.home = home;
     let end = run_session(&mut Kernel, stream, &mut shell);
     match end.status() {
         Some(status) => log(&format!(

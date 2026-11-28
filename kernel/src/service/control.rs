@@ -1743,6 +1743,7 @@ const fn rollback_failure_message(grant: Grant) -> &'static str {
             "network client grant rollback teardown failed"
         }
         Grant::SystemObserver => "system observer grant rollback teardown failed",
+        Grant::HomeDirectory => "home directory grant rollback teardown failed",
     }
 }
 

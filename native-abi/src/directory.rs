@@ -18,6 +18,9 @@
 //! [`DIRECTORY_NAME_MAX`] bytes.
 
 pub const DIRECTORY_MAX_ENTRIES: usize = 15;
+/// The home directory's table object (#304): the Linux shell's `/home`, and the native
+/// shell's home directory (#390). Its files are objects `0x4D0001..=0x4D000F`.
+pub const HOME_DIRECTORY_ID: u64 = 0x004D_0000;
 pub const DIRECTORY_NAME_MAX: usize = 27;
 /// Largest entry a directory takes. The storage service's live-byte budget is under 3 MiB
 /// for the whole store.

@@ -120,6 +120,68 @@ const TYPED: [(QCode, bool); 14] = [
 ];
 const ANSWER: &str = "hello-";
 
+/// The keys that type `text` on a US layout, then Enter: lowercase letters, digits, space,
+/// `-`, `.`, `/`, `:`, `$` and `>` (#391's and #390's command lines).
+fn text_keys(text: &str) -> Vec<(QCode, bool)> {
+    const LETTERS: [QCode; 26] = [
+        QCode::A,
+        QCode::B,
+        QCode::C,
+        QCode::D,
+        QCode::E,
+        QCode::F,
+        QCode::G,
+        QCode::H,
+        QCode::I,
+        QCode::J,
+        QCode::K,
+        QCode::L,
+        QCode::M,
+        QCode::N,
+        QCode::O,
+        QCode::P,
+        QCode::Q,
+        QCode::R,
+        QCode::S,
+        QCode::T,
+        QCode::U,
+        QCode::V,
+        QCode::W,
+        QCode::X,
+        QCode::Y,
+        QCode::Z,
+    ];
+    const DIGITS: [QCode; 10] = [
+        QCode::N0,
+        QCode::N1,
+        QCode::N2,
+        QCode::N3,
+        QCode::N4,
+        QCode::N5,
+        QCode::N6,
+        QCode::N7,
+        QCode::N8,
+        QCode::N9,
+    ];
+    let mut keys: Vec<(QCode, bool)> = text
+        .bytes()
+        .map(|byte| match byte {
+            b'a'..=b'z' => (LETTERS[usize::from(byte - b'a')], false),
+            b'0'..=b'9' => (DIGITS[usize::from(byte - b'0')], false),
+            b' ' => (QCode::SPC, false),
+            b'-' => (QCode::MINUS, false),
+            b'.' => (QCode::DOT, false),
+            b'/' => (QCode::SLASH, false),
+            b':' => (QCode::SEMICOLON, true),
+            b'$' => (QCode::N4, true),
+            b'>' => (QCode::DOT, true),
+            other => panic!("no key for {:?}", char::from(other)),
+        })
+        .collect();
+    keys.push((QCode::RET, false));
+    keys
+}
+
 /// One typed key, with shift held around it when `shifted`.
 fn key_actions(qcode: QCode, shifted: bool) -> Vec<InputAction> {
     let mut actions = Vec::with_capacity(4);
@@ -809,6 +871,40 @@ impl Lane {
         Ok(())
     }
 
+    /// Clicks the terminal's content, so it has the keyboard focus.
+    fn focus_terminal(&mut self, origin: Point) -> Result<(), XtaskError> {
+        self.move_to(focus_target(terminal_content(origin)))?;
+        self.button(true, "content")?;
+        self.button(false, "content")?;
+        self.pace(Duration::from_millis(500))
+    }
+
+    /// Types `text` and Enter into the focused terminal and waits for `answer` on one of its
+    /// shell's console lines.
+    fn type_line(&mut self, name: &str, text: &str, answer: &str) -> Result<(), XtaskError> {
+        self.session.mark();
+        let mark = self.session.offset();
+        for (key, shifted) in text_keys(text) {
+            self.session.input("type", &key_actions(key, shifted))?;
+            self.pace(KEY_PACE)?;
+        }
+        self.session.mark_at(mark);
+        self.session.wait(name, STEP_TIMEOUT, &mut |segment| {
+            answered_with(segment, answer)
+        })?;
+        Ok(())
+    }
+
+    /// Types `text` into the focused terminal for a command that prints nothing, then gives
+    /// it the time a key takes.
+    fn type_silent_line(&mut self, text: &str) -> Result<(), XtaskError> {
+        for (key, shifted) in text_keys(text) {
+            self.session.input("type", &key_actions(key, shifted))?;
+            self.pace(KEY_PACE)?;
+        }
+        self.pace(Duration::from_millis(500))
+    }
+
     /// COM1 reaches the serial shell: `$$` is expanded by the shell that read the line, so the
     /// answer names the serial shell's pid and not a session member's.
     fn serial_shell(&mut self, serial_shell: u64) -> Result<(), XtaskError> {
@@ -1014,11 +1110,30 @@ pub(crate) fn run() -> Result<(), XtaskError> {
 //    reaps it, and init starts a new one under its restart policy while the terminal keeps its
 //    pid and window.
 // 4. **Type again**: the new shell answers `echo hello-$$` with its own pid.
+// 5. **Files** (#390): `echo file-$$ > note`, then `cat note` shows `file-<pid>`; `mv note n2`,
+//    then `ls` lists `n2` with its size.
+// 6. **Reboot** on the same disk: a new shell (it says `home=on`) answers `cat n2` with the
+//    old shell's `file-<pid>`, read back from the store.
 
 const NATIVE_ARTIFACTS: &str = "system-native-shell";
 const NATIVE_SERIAL_LOG: &str = "system-native-shell/serial.log";
+const NATIVE_REBOOT_SERIAL_LOG: &str = "system-native-shell/serial-reboot.log";
 const NATIVE_PROFILE: &str = "[INIT] boot profile=desktop tier=Q1 terminal=on shell=native";
-const NATIVE_READY: &str = "[NSH ] ready";
+/// The shell's row holds the home directory (#390).
+const NATIVE_READY: &str = "[NSH ] ready home=on";
+
+/// The file step's lines, in order, and what the shell must answer after each (`None`: no
+/// output to wait for). `{pid}` is the shell that wrote the file.
+fn file_step(pid: u64) -> [(&'static str, Option<String>); 4] {
+    let content = format!("file-{pid}");
+    let size = content.len() + 1;
+    [
+        ("echo file-$$ > note", None),
+        ("cat note", Some(content)),
+        ("mv note n2", None),
+        ("ls", Some(format!("{size}  n2"))),
+    ]
+}
 /// Ctrl-D: on an empty line the terminal ends the session's input.
 const CTRL_D: [InputAction; 4] = [
     InputAction::Key {
@@ -1203,10 +1318,43 @@ fn run_native_on(disk: &std::path::Path, fixture_port: u16) -> Result<(), XtaskE
     );
     lane.type_in_terminal_into(origin, rows.shell_pid, "after-ctrl-d", NATIVE_ARTIFACTS)?;
 
+    println!("\n[STT ] step: file commands in the home directory");
+    let writer = rows.shell_pid;
+    for (line, answer) in file_step(writer) {
+        match answer {
+            Some(answer) => lane.type_line(line, line, &answer)?,
+            None => lane.type_silent_line(line)?,
+        }
+    }
+
     let transcript = lane.session.transcript();
     if let Err(reason) = check_native_whole(&transcript) {
         return lane.session.fail(format!("whole transcript: {reason}"));
     }
+    lane.session.finish()?;
+
+    println!("\n[STT ] step: reboot on the same disk; `cat n2` reads the file back");
+    let session = Session::start(
+        &[HOOKS_FEATURE],
+        native_config(disk, fixture_port),
+        true,
+        &FORBIDDEN,
+        LANE_TIMEOUT,
+        NATIVE_REBOOT_SERIAL_LOG,
+    )?;
+    let mut lane = Lane {
+        session,
+        pointer: START,
+    };
+    let rows = lane
+        .session
+        .wait("boot", STEP_TIMEOUT * 3, &mut check_native_boot)?;
+    lane.focus_terminal(origin)?;
+    lane.type_line("cat n2", "cat n2", &format!("file-{writer}"))?;
+    println!(
+        "\n[STT ] native shell pid={} read back pid={writer}'s file after the reboot",
+        rows.shell_pid
+    );
     lane.session.finish()?;
     Ok(())
 }
@@ -1248,6 +1396,23 @@ mod tests {
          [IPC ] console pid=1: [INIT] boot settled running=10 down=0; waiting, no deadline\n\
          [RSRC] baseline compositor=4 desktop-shell=7 app=8 terminal=10 terminal-shell=9 procs=11 conns=8\n"
             .to_owned()
+    }
+
+    #[test]
+    fn the_file_step_types_only_keys_the_lane_has() {
+        for (line, _) in file_step(123) {
+            let keys = text_keys(line);
+            assert_eq!(keys.len(), line.len() + 1);
+            assert_eq!(keys.last(), Some(&(QCode::RET, false)));
+        }
+        assert_eq!(text_keys(">")[0], (QCode::DOT, true));
+        let [_, cat, _, ls] = file_step(123);
+        assert_eq!(cat.1.as_deref(), Some("file-123"));
+        assert_eq!(ls.1.as_deref(), Some("9  n2"));
+        // `ls` pads the size; the [CON ] line carries it after the padding.
+        let segment = "[CON ] pid=9: $        9  n2\n";
+        assert!(answered_with(segment, "9  n2").is_ok());
+        assert!(answered_with(segment, "19  n2").is_err());
     }
 
     #[test]
@@ -1422,7 +1587,7 @@ mod tests {
                 "[SVC ] launch service=21505 pid=9 gen=1\n",
                 "[SVC ] launch service=21505 pid=9 gen=1\n\
                  [IPC ] console pid=9: [NSH ] start pid=9\n\
-                 [IPC ] console pid=9: [NSH ] ready\n",
+                 [IPC ] console pid=9: [NSH ] ready home=on\n",
             )
     }
 
@@ -1443,6 +1608,9 @@ mod tests {
         assert!(check_native_boot(&text)
             .unwrap_err()
             .contains("[NSH ] ready"));
+        // A shell without its home directory is not the shell the lane wants.
+        let text = native_boot().replace("ready home=on", "ready home=off");
+        assert!(check_native_boot(&text).unwrap_err().contains("home=on"));
         let text = native_boot().replace("rights=connect|session", "rights=connect");
         assert!(check_native_boot(&text).unwrap_err().contains("pid=9"));
     }
@@ -1459,7 +1627,7 @@ mod tests {
                     [CONS] authority granted pid=14 port=22016:3 rights=connect|session\n\
                     [SVC ] authority service=21505 pid=14 counts matches-manifest=1\n\
                     [SVC ] launch service=21505 pid=14 gen=2\n\
-                    [IPC ] console pid=14: [NSH ] ready\n";
+                    [IPC ] console pid=14: [NSH ] ready home=on\n";
         assert_eq!(
             check_end_of_input(good, before),
             Ok(Terminal {

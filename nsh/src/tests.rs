@@ -14,8 +14,13 @@ const PID: u64 = 42;
 
 /// Runs `line` on `shell` and returns its output.
 fn run(shell: &mut Shell, line: &str) -> String {
+    run_on(shell, &mut FakeKernel::new(), line)
+}
+
+/// [`run`] against `sys`.
+fn run_on(shell: &mut Shell, sys: &mut FakeKernel, line: &str) -> String {
     let mut out = Vec::new();
-    shell.run_line(line, &mut out);
+    shell.run_line(line, sys, &mut out);
     String::from_utf8(out).unwrap()
 }
 
@@ -31,7 +36,7 @@ fn words(line: &str) -> Vec<Vec<Vec<Part>>> {
         .chains
         .into_iter()
         .flat_map(|chain| chain.commands)
-        .map(|command| command.into_iter().map(|word| word.parts).collect())
+        .map(|command| command.words.into_iter().map(|word| word.parts).collect())
         .collect()
 }
 
@@ -103,7 +108,7 @@ fn separators_make_chains() {
 
 #[test]
 fn syntax_errors_name_the_column() {
-    let cases: [(&str, ErrorKind, usize); 12] = [
+    let cases: [(&str, ErrorKind, usize); 13] = [
         ("echo 'abc", ErrorKind::UnterminatedSingleQuote, 6),
         ("echo \"ab'c", ErrorKind::UnterminatedDoubleQuote, 6),
         ("echo abc\\", ErrorKind::TrailingBackslash, 9),
@@ -116,12 +121,12 @@ fn syntax_errors_name_the_column() {
         ("a && ; b", ErrorKind::MissingCommandAfter("&&"), 3),
         ("ls | wc", ErrorKind::Unsupported('|'), 4),
         ("sleep 1 &", ErrorKind::Unsupported('&'), 9),
+        ("cat < f", ErrorKind::Unsupported('<'), 5),
     ];
     for (line, kind, column) in cases {
         assert_eq!(error(line), SyntaxError { kind, column }, "{line:?}");
     }
     assert_eq!(error("echo é '").column, 8, "columns count characters");
-    assert_eq!(error("a > b").kind, ErrorKind::Unsupported('>'));
     assert_eq!(
         one("echo 'abc"),
         (
@@ -309,7 +314,11 @@ impl Programs for Hello {
 fn unknown_names_go_to_programs() {
     let mut shell = Shell::with_programs(PID, Hello);
     let mut out = Vec::new();
-    shell.run_line("hello a 'b c'; echo $?; other", &mut out);
+    shell.run_line(
+        "hello a 'b c'; echo $?; other",
+        &mut FakeKernel::new(),
+        &mut out,
+    );
     assert_eq!(
         String::from_utf8(out).unwrap(),
         "argv=[\"a\", \"b c\"]\n5\nnsh: other: command not found\n"
