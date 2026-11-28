@@ -6,7 +6,8 @@
 //! console line and exits, and the row's restart policy starts a new shell.
 //!
 //! Authority is exactly what its manifest row grants: the kernel console line,
-//! `Console{CONSOLE_CONNECT}` on the console port, its heap budget (#356) and, with
+//! `Console{CONSOLE_CONNECT}` on the console port, its heap budget (#356), the native spawn
+//! grant (#389), with which it starts programs in its console session, and, with
 //! `Grant::HomeDirectory`, the home directory its file commands work in (#390).
 //!
 //! Lines on the kernel console (`[IPC ] console pid=N: ...`):
@@ -27,6 +28,7 @@ use core::alloc::Layout;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use clean_slate_native_abi::desktop::{DesktopLaunchPage, DESKTOP_LAUNCH_ADDRESS, NO_CONSOLE};
+use clean_slate_nsh::programs::SpawnPrograms;
 use clean_slate_nsh::session::run_session;
 use clean_slate_nsh::Shell;
 use clean_slate_runtime::console::{Console, ConsoleStream};
@@ -64,14 +66,19 @@ pub extern "C" fn _start() -> ! {
     } else {
         "[NSH ] ready home=off\n"
     });
-    let mut shell = Shell::new(boot.self_pid);
+    // #389: a name no builtin has is started from the kernel's program table, in the console
+    // session, and waited for.
+    let mut shell = Shell::with_programs(boot.self_pid, SpawnPrograms::new(Kernel));
     shell.state.home = home;
     let end = run_session(&mut Kernel, stream, &mut shell);
     match end.status() {
-        Some(status) => log(&format!(
-            "[NSH ] exit reason={} status={status}\n",
-            end.reason()
-        )),
+        Some(status) => {
+            log(&format!(
+                "[NSH ] exit reason={} status={status}\n",
+                end.reason()
+            ));
+            process::exit_with(u32::from(status));
+        }
         None => log(&format!("[NSH ] exit reason={}\n", end.reason())),
     }
     process::exit();

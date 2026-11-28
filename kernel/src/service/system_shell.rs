@@ -84,6 +84,7 @@ impl LinuxGrants {
                 | Grant::LauncherClient
                 | Grant::NativeNetworkClient
                 | Grant::NetworkStats
+                | Grant::NativeSpawn
                 | Grant::SystemObserver
                 | Grant::HomeDirectory => {
                     return Err("system shell: native grant on a Linux row");

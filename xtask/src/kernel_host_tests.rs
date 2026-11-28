@@ -93,7 +93,8 @@ fn build_embedded_userspace() -> Result<(), XtaskError> {
         "clean-slate-storage-probe",
         "clean-slate-storage-probe-userspace",
     )?;
-    build_native_userspace_bin("clean-slate-net-probe", "clean-slate-net-probe-userspace")
+    build_native_userspace_bin("clean-slate-net-probe", "clean-slate-net-probe-userspace")?;
+    build_native_userspace_bin("clean-slate-programs", "clean-slate-spawn-probe-userspace")
 }
 
 pub(crate) fn run(args: &[OsString]) -> Result<(), XtaskError> {

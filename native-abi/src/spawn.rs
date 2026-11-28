@@ -1,0 +1,482 @@
+//! Syscall 30 `SPAWN` (#389): a native process starts an embedded native program by name,
+//! passes it an explicit subset of its own grants and a bounded argument block, waits for it to
+//! end, and can stop it.
+//!
+//! The kernel keeps a table of the programs a process may start (`clean_slate_service_fixtures::
+//! native_programs`), built into the image like the service images (#245). Only a caller that
+//! holds the spawn grant may call `START`: a manifest row with `Grant::NativeSpawn`, or a child
+//! started with [`SpawnGrants::SPAWN`]. Every grant the call names must be one the caller holds
+//! itself; the kernel refuses the call otherwise and records the refusal in the capability audit
+//! log (`PolicyRefusal::GrantNotHeld`, the missing grant bits in the record's `count`).
+//!
+//! A child lives only as long as its parent: when the parent ends for any reason, the kernel
+//! tears down every child it started that is still running, and their children too.
+//!
+//! ```text
+//! | Register | START (rdi = 0)      | WAIT (rdi = 1) | BIND_WAKE (rdi = 2) | STOP (rdi = 3) |
+//! | rsi      | program name pointer | child handle   | child handle        | child handle   |
+//! | rdx      | program name length  | 0              | work-set id         | 0              |
+//! | r10      | argument block ptr   | 0              | work-set bit 0..=31 | 0              |
+//! | r8       | argument block len   | 0              | 0                   | 0              |
+//! | r9       | `SpawnGrants` bits   | 0              | 0                   | 0              |
+//! ```
+//!
+//! | Result | Meaning |
+//! |--------|---------|
+//! | START: a [`ChildHandle`] | the child is running |
+//! | WAIT: a [`ChildStatus`] word | [`ChildStatus::Running`], or how it ended; an ended child's handle is then released |
+//! | BIND_WAKE, STOP: `0` | done (STOP: the child is ended; WAIT reports [`ChildStatus::Stopped`]) |
+//! | `STATUS_ENOENT` | START: no program by that name |
+//! | `STATUS_EACCES` | START: the caller may not spawn, or lacks a grant it names (audited) |
+//! | `STATUS_EAGAIN` | START: the kernel's child table or scheduler is full |
+//! | `STATUS_EBADF` | WAIT, BIND_WAKE, STOP: not a handle of a child the caller started, or already released |
+//! | `STATUS_EINVAL` | an unknown op or grant bit, a reserved register non-zero, a malformed name or argument block |
+//!
+//! The child reads its pid, its console handle and its arguments from the
+//! [`ProgramLaunchPage`] the kernel maps at [`PROGRAM_LAUNCH_PAGE_ADDRESS`]. It ends with the
+//! native exit trap (`int 0x80`), with its exit code in `rdi`.
+
+use crate::status::is_status;
+
+pub const SYSCALL_NR_SPAWN: u64 = 30;
+
+/// `rdi` op: start a program.
+pub const SPAWN_OP_START: u64 = 0;
+/// `rdi` op: how a child is doing; releases the handle of an ended child.
+pub const SPAWN_OP_WAIT: u64 = 1;
+/// `rdi` op: set a work-set bit when a child ends.
+pub const SPAWN_OP_BIND_WAKE: u64 = 2;
+/// `rdi` op: end a running child.
+pub const SPAWN_OP_STOP: u64 = 3;
+
+/// Longest program name, in bytes: printable ASCII without spaces.
+pub const PROGRAM_NAME_MAX: usize = 32;
+/// Most arguments one child is given.
+pub const SPAWN_ARGS_MAX: usize = 16;
+/// Largest argument block, in bytes, terminators included.
+pub const SPAWN_ARGV_MAX_BYTES: usize = 1024;
+
+/// Grants a caller passes on to a child. Each bit stands for one manifest grant and gives the
+/// child exactly what that grant gives a row; a caller may name only bits it holds itself.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct SpawnGrants(u64);
+
+impl SpawnGrants {
+    /// `Grant::Console`: a kernel console line capability, written into the launch page.
+    pub const CONSOLE: Self = Self(1 << 0);
+    /// `Grant::ConsoleClient`: a console stream framed on serial.
+    pub const CONSOLE_CLIENT: Self = Self(1 << 1);
+    /// `Grant::ConsoleSession`: console streams that belong to the console session, so the
+    /// child's output goes to the session's front end (the terminal) with the caller's.
+    pub const CONSOLE_SESSION: Self = Self(1 << 2);
+    /// `Grant::NativeNetworkClient`: network client authority; the child counts as the
+    /// caller's app for the per-app network policy.
+    pub const NETWORK_CLIENT: Self = Self(1 << 3);
+    /// `Grant::NativeSpawn`: the child may start programs too.
+    pub const SPAWN: Self = Self(1 << 4);
+
+    const ALL: u64 = (1 << 5) - 1;
+
+    pub const fn empty() -> Self {
+        Self(0)
+    }
+
+    pub const fn bits(self) -> u64 {
+        self.0
+    }
+
+    /// `None` when `bits` names a grant this ABI does not define.
+    pub const fn from_bits(bits: u64) -> Option<Self> {
+        if bits & !Self::ALL != 0 {
+            None
+        } else {
+            Some(Self(bits))
+        }
+    }
+
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// The bits of `self` that `held` does not have.
+    pub const fn missing_from(self, held: Self) -> Self {
+        Self(self.0 & !held.0)
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
+/// Names a child for the process that started it: the child's pid in the low 32 bits and the
+/// kernel's serial for the start, never 0, above them. A handle is the caller's alone; another
+/// process gets `STATUS_EBADF` for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ChildHandle(u64);
+
+impl ChildHandle {
+    /// Largest serial; keeps every handle below the status range.
+    pub const MAX_SERIAL: u32 = 0x7fff_ffff;
+
+    /// `None` for a pid above `u32::MAX` or a serial of 0 or above [`Self::MAX_SERIAL`].
+    pub const fn new(pid: u64, serial: u32) -> Option<Self> {
+        if pid > u32::MAX as u64 || serial == 0 || serial > Self::MAX_SERIAL {
+            return None;
+        }
+        Some(Self(((serial as u64) << 32) | pid))
+    }
+
+    /// `None` for a status or a value no [`Self::new`] makes.
+    pub const fn from_raw(raw: u64) -> Option<Self> {
+        if is_status(raw) {
+            return None;
+        }
+        Self::new(raw & 0xffff_ffff, (raw >> 32) as u32)
+    }
+
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+
+    pub const fn pid(self) -> u64 {
+        self.0 & 0xffff_ffff
+    }
+
+    pub const fn serial(self) -> u32 {
+        (self.0 >> 32) as u32
+    }
+}
+
+/// A child's state, as WAIT returns it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChildStatus {
+    /// Still running.
+    Running,
+    /// Ended through the exit trap with this code.
+    Exited(u32),
+    /// Ended by a CPU exception with this vector (6 for `ud2`, 14 for a page fault).
+    Faulted(u8),
+    /// Ended by STOP.
+    Stopped,
+}
+
+const STATUS_TAG_SHIFT: u32 = 40;
+const TAG_RUNNING: u64 = 1;
+const TAG_EXITED: u64 = 2;
+const TAG_FAULTED: u64 = 3;
+const TAG_STOPPED: u64 = 4;
+
+impl ChildStatus {
+    pub const fn encode(self) -> u64 {
+        match self {
+            Self::Running => TAG_RUNNING << STATUS_TAG_SHIFT,
+            Self::Exited(code) => (TAG_EXITED << STATUS_TAG_SHIFT) | code as u64,
+            Self::Faulted(vector) => (TAG_FAULTED << STATUS_TAG_SHIFT) | vector as u64,
+            Self::Stopped => TAG_STOPPED << STATUS_TAG_SHIFT,
+        }
+    }
+
+    /// `None` for a status or any other value.
+    pub const fn decode(raw: u64) -> Option<Self> {
+        if is_status(raw) {
+            return None;
+        }
+        let payload = raw & ((1 << STATUS_TAG_SHIFT) - 1);
+        match raw >> STATUS_TAG_SHIFT {
+            TAG_RUNNING if payload == 0 => Some(Self::Running),
+            TAG_EXITED if payload <= u32::MAX as u64 => Some(Self::Exited(payload as u32)),
+            TAG_FAULTED if payload <= u8::MAX as u64 => Some(Self::Faulted(payload as u8)),
+            TAG_STOPPED if payload == 0 => Some(Self::Stopped),
+            _ => None,
+        }
+    }
+}
+
+/// Where the kernel maps a child's [`ProgramLaunchPage`]: 1 MiB above the code address, as the
+/// service images' bootstrap pages.
+pub const PROGRAM_LAUNCH_PAGE_ADDRESS: u64 = 0x0000_4000_0010_0000;
+/// `console_handle` when the child was not given [`SpawnGrants::CONSOLE`].
+pub const PROGRAM_NO_CONSOLE: u64 = u64::MAX;
+
+/// What a child reads at [`PROGRAM_LAUNCH_PAGE_ADDRESS`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProgramLaunchPage {
+    pub self_pid: u64,
+    /// `IPC_SEND` handle on the kernel console, or [`PROGRAM_NO_CONSOLE`].
+    pub console_handle: u64,
+    /// The grants the child was given.
+    pub grants: u64,
+    /// Arguments in `argv`.
+    pub argc: u64,
+    /// Bytes of `argv` in use.
+    pub argv_len: u64,
+    /// The argument block: each argument followed by one NUL.
+    pub argv: [u8; SPAWN_ARGV_MAX_BYTES],
+}
+
+const _: () = assert!(core::mem::size_of::<ProgramLaunchPage>() <= 4096);
+
+impl ProgramLaunchPage {
+    /// A page for `pid` with `argv`, which [`validate_argv`] has accepted.
+    pub fn new(pid: u64, console_handle: u64, grants: SpawnGrants, argv: &[u8]) -> Option<Self> {
+        let argc = validate_argv(argv).ok()?;
+        let mut page = Self {
+            self_pid: pid,
+            console_handle,
+            grants: grants.bits(),
+            argc: argc as u64,
+            argv_len: argv.len() as u64,
+            argv: [0; SPAWN_ARGV_MAX_BYTES],
+        };
+        page.argv[..argv.len()].copy_from_slice(argv);
+        Some(page)
+    }
+
+    /// The argument block, or an empty one if the page is inconsistent.
+    pub fn argv_block(&self) -> &[u8] {
+        let len = usize::try_from(self.argv_len).unwrap_or(usize::MAX);
+        match self.argv.get(..len) {
+            Some(block) if validate_argv(block).is_ok() => block,
+            _ => &[],
+        }
+    }
+
+    pub fn args(&self) -> Args<'_> {
+        Args::new(self.argv_block())
+    }
+
+    pub const fn console(&self) -> Option<u64> {
+        if self.console_handle == PROGRAM_NO_CONSOLE {
+            None
+        } else {
+            Some(self.console_handle)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArgvError {
+    /// More than [`SPAWN_ARGV_MAX_BYTES`].
+    TooLong,
+    /// More than [`SPAWN_ARGS_MAX`] arguments.
+    TooMany,
+    /// The block does not end with a NUL.
+    Unterminated,
+    /// An argument holds a NUL (when encoding).
+    InteriorNul,
+}
+
+/// The number of arguments in `block`, each followed by one NUL. An empty block has none.
+pub const fn validate_argv(block: &[u8]) -> Result<usize, ArgvError> {
+    if block.len() > SPAWN_ARGV_MAX_BYTES {
+        return Err(ArgvError::TooLong);
+    }
+    if block.is_empty() {
+        return Ok(0);
+    }
+    if block[block.len() - 1] != 0 {
+        return Err(ArgvError::Unterminated);
+    }
+    let mut count = 0;
+    let mut index = 0;
+    while index < block.len() {
+        if block[index] == 0 {
+            count += 1;
+        }
+        index += 1;
+    }
+    if count > SPAWN_ARGS_MAX {
+        return Err(ArgvError::TooMany);
+    }
+    Ok(count)
+}
+
+/// Writes `args` into `out` as an argument block and returns its length.
+pub fn encode_argv<A: AsRef<[u8]>>(args: &[A], out: &mut [u8]) -> Result<usize, ArgvError> {
+    if args.len() > SPAWN_ARGS_MAX {
+        return Err(ArgvError::TooMany);
+    }
+    let mut len = 0;
+    for arg in args {
+        let arg = arg.as_ref();
+        if arg.contains(&0) {
+            return Err(ArgvError::InteriorNul);
+        }
+        let end = len + arg.len() + 1;
+        if end > SPAWN_ARGV_MAX_BYTES || end > out.len() {
+            return Err(ArgvError::TooLong);
+        }
+        out[len..end - 1].copy_from_slice(arg);
+        out[end - 1] = 0;
+        len = end;
+    }
+    Ok(len)
+}
+
+/// The arguments of a validated block, in order.
+#[derive(Clone, Debug)]
+pub struct Args<'a> {
+    rest: &'a [u8],
+}
+
+impl<'a> Args<'a> {
+    pub const fn new(block: &'a [u8]) -> Self {
+        Self { rest: block }
+    }
+}
+
+impl<'a> Iterator for Args<'a> {
+    type Item = &'a [u8];
+
+    fn next(&mut self) -> Option<&'a [u8]> {
+        let end = self.rest.iter().position(|byte| *byte == 0)?;
+        let (arg, rest) = self.rest.split_at(end);
+        self.rest = &rest[1..];
+        Some(arg)
+    }
+}
+
+/// Whether `name` can name a program: 1..=[`PROGRAM_NAME_MAX`] bytes of printable ASCII
+/// without spaces.
+pub const fn valid_program_name(name: &[u8]) -> bool {
+    if name.is_empty() || name.len() > PROGRAM_NAME_MAX {
+        return false;
+    }
+    let mut index = 0;
+    while index < name.len() {
+        if !name[index].is_ascii_graphic() {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::status::{STATUS_EACCES, STATUS_EBADF, STATUS_ENOENT};
+
+    #[test]
+    fn syscall_number_follows_power_stop_resources_and_health() {
+        // 26 power (#372), 27 stop (#373), 28 resources (#379), 29 health (#376).
+        assert_eq!(SYSCALL_NR_SPAWN, 30);
+        assert_ne!(
+            SYSCALL_NR_SPAWN,
+            crate::service_stop::SYSCALL_NR_SERVICE_STOP
+        );
+    }
+
+    #[test]
+    fn grants_reject_unknown_bits_and_report_what_is_missing() {
+        assert_eq!(SpawnGrants::from_bits(1 << 5), None);
+        assert_eq!(SpawnGrants::from_bits(u64::MAX), None);
+        let all = SpawnGrants::CONSOLE
+            .union(SpawnGrants::CONSOLE_CLIENT)
+            .union(SpawnGrants::CONSOLE_SESSION)
+            .union(SpawnGrants::NETWORK_CLIENT)
+            .union(SpawnGrants::SPAWN);
+        assert_eq!(SpawnGrants::from_bits(all.bits()), Some(all));
+        let held = SpawnGrants::CONSOLE_SESSION.union(SpawnGrants::SPAWN);
+        let asked = SpawnGrants::CONSOLE_SESSION.union(SpawnGrants::NETWORK_CLIENT);
+        assert_eq!(asked.missing_from(held), SpawnGrants::NETWORK_CLIENT);
+        assert!(SpawnGrants::CONSOLE_SESSION.missing_from(held).is_empty());
+    }
+
+    #[test]
+    fn handles_round_trip_and_never_look_like_a_status() {
+        let handle = ChildHandle::new(42, 7).unwrap();
+        assert_eq!(handle.pid(), 42);
+        assert_eq!(handle.serial(), 7);
+        assert_eq!(ChildHandle::from_raw(handle.raw()), Some(handle));
+        let top = ChildHandle::new(u64::from(u32::MAX), ChildHandle::MAX_SERIAL).unwrap();
+        assert!(!is_status(top.raw()));
+        assert_eq!(ChildHandle::new(1, 0), None);
+        assert_eq!(ChildHandle::new(1 << 32, 1), None);
+        assert_eq!(ChildHandle::new(1, ChildHandle::MAX_SERIAL + 1), None);
+        for status in [STATUS_EACCES, STATUS_EBADF, STATUS_ENOENT, 0] {
+            assert_eq!(ChildHandle::from_raw(status), None);
+        }
+    }
+
+    #[test]
+    fn child_status_round_trips_and_refuses_other_words() {
+        for status in [
+            ChildStatus::Running,
+            ChildStatus::Exited(0),
+            ChildStatus::Exited(u32::MAX),
+            ChildStatus::Faulted(6),
+            ChildStatus::Stopped,
+        ] {
+            assert_eq!(ChildStatus::decode(status.encode()), Some(status));
+            assert!(!is_status(status.encode()));
+        }
+        assert_eq!(ChildStatus::decode(0), None);
+        assert_eq!(ChildStatus::decode(STATUS_EBADF), None);
+        assert_eq!(ChildStatus::decode((3 << 40) | 256), None);
+        assert_eq!(ChildStatus::decode((9 << 40) | 1), None);
+    }
+
+    #[test]
+    fn argument_blocks_encode_validate_and_iterate() {
+        let mut block = [0u8; SPAWN_ARGV_MAX_BYTES];
+        let len = encode_argv(&["one", "two", ""], &mut block).unwrap();
+        assert_eq!(&block[..len], b"one\0two\0\0");
+        assert_eq!(validate_argv(&block[..len]), Ok(3));
+        let args: Vec<&[u8]> = Args::new(&block[..len]).collect();
+        assert_eq!(args, [&b"one"[..], b"two", b""]);
+        assert_eq!(validate_argv(b""), Ok(0));
+        assert_eq!(validate_argv(b"one"), Err(ArgvError::Unterminated));
+        assert_eq!(
+            encode_argv(&["a\0b"], &mut block),
+            Err(ArgvError::InteriorNul)
+        );
+        let many = ["x"; SPAWN_ARGS_MAX + 1];
+        assert_eq!(encode_argv(&many, &mut block), Err(ArgvError::TooMany));
+        assert_eq!(
+            validate_argv(&[0u8; SPAWN_ARGS_MAX + 1]),
+            Err(ArgvError::TooMany)
+        );
+        let long = [b'a'; SPAWN_ARGV_MAX_BYTES];
+        assert_eq!(
+            encode_argv(&[&long[..]], &mut block),
+            Err(ArgvError::TooLong)
+        );
+        assert_eq!(
+            validate_argv(&[0u8; SPAWN_ARGV_MAX_BYTES + 1]),
+            Err(ArgvError::TooLong)
+        );
+    }
+
+    #[test]
+    fn launch_page_carries_the_arguments_and_console() {
+        let page = ProgramLaunchPage::new(9, 5, SpawnGrants::CONSOLE, b"one\0two\0").unwrap();
+        assert_eq!(page.argc, 2);
+        assert_eq!(page.console(), Some(5));
+        let args: Vec<&[u8]> = page.args().collect();
+        assert_eq!(args, [&b"one"[..], b"two"]);
+        let none =
+            ProgramLaunchPage::new(9, PROGRAM_NO_CONSOLE, SpawnGrants::empty(), b"").unwrap();
+        assert_eq!(none.console(), None);
+        assert_eq!(none.args().count(), 0);
+        assert!(ProgramLaunchPage::new(9, 5, SpawnGrants::empty(), b"open").is_none());
+        let mut broken = page;
+        broken.argv_len = 3;
+        assert_eq!(broken.args().count(), 0);
+    }
+
+    #[test]
+    fn program_names_are_short_printable_words() {
+        assert!(valid_program_name(b"hello"));
+        assert!(!valid_program_name(b""));
+        assert!(!valid_program_name(b"two words"));
+        assert!(!valid_program_name(&[b'a'; PROGRAM_NAME_MAX + 1]));
+        assert!(valid_program_name(&[b'a'; PROGRAM_NAME_MAX]));
+        assert!(!valid_program_name(b"tab\t"));
+    }
+}
