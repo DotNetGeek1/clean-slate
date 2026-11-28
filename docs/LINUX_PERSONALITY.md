@@ -580,7 +580,7 @@ COM1 receive feeds a canonical-mode line discipline (`kernel/src/device/serial_c
 
 ## Serial-console stdin (#218 S5)
 
-In the default image the system manifest's shell row (`SYSTEM_SHELL_SPEC`, service 0x5400, image `LinuxShell`) is BusyBox as `/bin/sh -i` with `PATH=/bin`. Init starts that row once storage is ready. `kernel/src/service/system_shell.rs` builds the process and applies the row's grants before the new thread can run; it does not decide when the shell starts.
+The serial shell row (service 0x5400) runs the native shell by default since #392. With the boot option `opt/clean-slate/shell=busybox` (`cargo xtask run --busybox`), the system manifest's BusyBox row takes its place (`BUSYBOX_SHELL_SPEC`, image `LinuxShell`): BusyBox as `/bin/sh -i` with `PATH=/bin`, and the terminal's shell row (0x5401) becomes `BUSYBOX_TERMINAL_SHELL_SPEC` the same way. Init starts that row once storage is ready. `kernel/src/service/system_shell.rs` builds the process and applies the row's grants before the new thread can run; it does not decide when the shell starts.
 
 **Authority.** The row's grants are `Console`, `ConsoleInput`, `TmpObjects` and `NetworkClient`, and the Linux launcher applies them while it builds the process, before it can run:
 

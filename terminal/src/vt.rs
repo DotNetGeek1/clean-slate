@@ -1,6 +1,7 @@
 //! A VT100/ANSI parser: bytes in, [`Screen`] operations out.
 //!
-//! Enough for BusyBox `ash` and its applets: printable UTF-8, `BS`, `HT`, `LF` (also `VT`, `FF`),
+//! Enough for the native shell (`nsh`, whose `clear` sends `CSI H` and `CSI 2J`) and for BusyBox
+//! `ash` and its applets under `opt/clean-slate/shell=busybox`: printable UTF-8, `BS`, `HT`, `LF` (also `VT`, `FF`),
 //! `CR`, the `ESC 7`/`ESC 8`/`ESC D`/`ESC E`/`ESC M`/`ESC c` escapes, and the CSI sequences
 //! for cursor movement (`A B C D E F G H d f`), erasing (`J K X`), inserting and deleting
 //! (`@ P L M`), cursor save and restore (`s u`), cursor visibility (`?25h`, `?25l`) and SGR
