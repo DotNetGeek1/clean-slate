@@ -1430,6 +1430,7 @@ fn run_native_on(disk: &std::path::Path, fixture_port: u16) -> Result<(), XtaskE
     let mut lane = Lane {
         session,
         pointer: START,
+        artifacts: NATIVE_ARTIFACTS,
     };
     let rows = lane
         .session

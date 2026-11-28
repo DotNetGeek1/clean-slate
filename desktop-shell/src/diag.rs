@@ -2,7 +2,8 @@
 //! host-tested. Each is one console message (at most 64 bytes).
 
 use clean_slate_native_abi::desktop::ConsoleLine;
-use clean_slate_native_abi::launcher::StartResult;
+use clean_slate_native_abi::launcher::{StartResult, StopResult};
+use clean_slate_ui::shell::RailPower;
 use clean_slate_ui::QualityTier;
 
 use crate::apps::Action;
@@ -34,9 +35,13 @@ pub fn ready_line(session: &ShellSession) -> Option<ConsoleLine> {
 
 /// What a rail click did: `[SHELL] rail start=<name>` (asked init to start it),
 /// `[SHELL] rail switch=<name> window=<handle>` (focused its window) or
-/// `[SHELL] rail restore=<name> window=<handle>` (restored and focused its minimised window).
+/// `[SHELL] rail restore=<name> window=<handle>` (restored and focused its minimised window)
+/// or `[SHELL] rail power=shutdown|restart` (asked init to stop the system, #375).
 pub fn action_line(action: Action) -> ConsoleLine {
     match action {
+        Action::Power(power) => {
+            ConsoleLine::format(format_args!("[SHELL] rail power={}", power_name(power)))
+        }
         Action::Start(name) => {
             ConsoleLine::format(format_args!("[SHELL] rail start={}", name.as_str()))
         }
@@ -51,6 +56,19 @@ pub fn action_line(action: Action) -> ConsoleLine {
             window.raw()
         )),
     }
+}
+
+/// The `power=` word for a power item.
+pub const fn power_name(power: RailPower) -> &'static str {
+    match power {
+        RailPower::ShutDown => "shutdown",
+        RailPower::Restart => "restart",
+    }
+}
+
+/// `[SHELL] stop result=<result>`: init's answer to the shell's `SYSTEM_STOP` (#375).
+pub fn stop_result_line(result: StopResult) -> ConsoleLine {
+    ConsoleLine::format(format_args!("[SHELL] stop result={}", result.name()))
 }
 
 /// `[SHELL] launch result=<result>`: init's answer to the shell's `START`.
@@ -132,6 +150,18 @@ mod tests {
         assert_eq!(
             launch_result_line(StartResult::AlreadyRunning).as_str(),
             "[SHELL] launch result=already-running"
+        );
+        assert_eq!(
+            action_line(Action::Power(RailPower::ShutDown)).as_str(),
+            "[SHELL] rail power=shutdown"
+        );
+        assert_eq!(
+            action_line(Action::Power(RailPower::Restart)).as_str(),
+            "[SHELL] rail power=restart"
+        );
+        assert_eq!(
+            stop_result_line(StopResult::Refused).as_str(),
+            "[SHELL] stop result=refused"
         );
     }
 

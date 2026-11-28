@@ -4,7 +4,7 @@
 //! port named on the launch page with its `Graphics{GFX_CONNECT|GFX_SHELL}` capability through
 //! the runtime's compositor client, which allocates and maps the background and rail buffers
 //! once the output size is known. Once the shell is ready it also connects to init's launcher
-//! port (#237). Both connections set bits of one work set; the shell sleeps in `WAIT` and
+//! port (#237), which also carries the rail's Shut down and Restart (#375). Both connections set bits of one work set; the shell sleeps in `WAIT` and
 //! hands each event to the session. It never wakes on its own.
 //!
 //! When the compositor goes away the shell releases everything and exits; the desktop launch
@@ -25,12 +25,13 @@ use clean_slate_desktop_shell::{diag, ExitReason, Outcome, ShellSession};
 use clean_slate_native_abi::desktop::{
     ConsoleLine, DesktopLaunchPage, DESKTOP_LAUNCH_ADDRESS, NO_CONSOLE,
 };
-use clean_slate_native_abi::launcher::LauncherEvent;
+use clean_slate_native_abi::launcher::{LauncherEvent, StopAction};
 use clean_slate_runtime::console::Console;
 use clean_slate_runtime::heap::{exit_out_of_memory, RuntimeHeap};
 use clean_slate_runtime::launcher::Launcher;
 use clean_slate_runtime::port::{Wait, WorkSet};
 use clean_slate_runtime::{process, Error, Kernel};
+use clean_slate_ui::shell::RailPower;
 use clean_slate_ui::QualityTier;
 
 #[global_allocator]
@@ -115,9 +116,10 @@ fn drain_launcher(
                     LauncherEvent::StartResult { result, .. } => {
                         console(boot, &diag::launch_result_line(result));
                     }
-                    LauncherEvent::Entry(_)
-                    | LauncherEvent::Changed(_)
-                    | LauncherEvent::StopResult(_) => {}
+                    LauncherEvent::StopResult(result) => {
+                        console(boot, &diag::stop_result_line(result));
+                    }
+                    LauncherEvent::Entry(_) | LauncherEvent::Changed(_) => {}
                 }
                 *outcome = session.handle_launcher(&event, client);
                 if *outcome != Outcome::Continue {
@@ -205,6 +207,17 @@ fn run(boot: &DesktopLaunchPage, session: &mut ShellSession) {
             let sent = launcher.map(|l| l.request_start(&mut Kernel, name.as_str()));
             if !matches!(sent, Some(Ok(()))) {
                 console(boot, &diag::launcher_unavailable_line("start"));
+            }
+        }
+        // #375: init stops every service, this shell among them, then powers off or resets.
+        if let Some(power) = session.take_power() {
+            let action = match power {
+                RailPower::ShutDown => StopAction::PowerOff,
+                RailPower::Restart => StopAction::Restart,
+            };
+            let sent = launcher.map(|l| l.request_system_stop(&mut Kernel, action));
+            if !matches!(sent, Some(Ok(()))) {
+                console(boot, &diag::launcher_unavailable_line("stop"));
             }
         }
         // With work left over, only collect new bits; otherwise sleep until an event.

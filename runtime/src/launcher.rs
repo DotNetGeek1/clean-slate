@@ -2,7 +2,7 @@
 //! and lists the rows it may start. The wire format is `clean_slate_native_abi::launcher`.
 
 use clean_slate_capability::{ResourceClass, LAUNCHER_PORT_ID};
-use clean_slate_native_abi::launcher::{AppName, LauncherEvent, LauncherRequest};
+use clean_slate_native_abi::launcher::{AppName, LauncherEvent, LauncherRequest, StopAction};
 use clean_slate_native_abi::status::STATUS_EINVAL;
 
 use crate::port::{Connection, Deadline, Wait};
@@ -47,12 +47,17 @@ impl Launcher {
         )
     }
 
-    /// Asks init to stop the whole system (#373); the answer is a
-    /// [`LauncherEvent::StopResult`], `Refused` unless the connection holds `LAUNCH_POWER`.
-    pub fn request_system_stop<S: Syscalls>(self, sys: &mut S) -> Result<(), Error> {
+    /// Asks init to stop the whole system (#373) and then do `action` (#375): stay up, power
+    /// off or restart. The answer is a [`LauncherEvent::StopResult`], `Refused` unless the
+    /// connection holds `LAUNCH_POWER`.
+    pub fn request_system_stop<S: Syscalls>(
+        self,
+        sys: &mut S,
+        action: StopAction,
+    ) -> Result<(), Error> {
         self.connection.send(
             sys,
-            &LauncherRequest::SystemStop.encode(),
+            &LauncherRequest::SystemStop(action).encode(),
             None,
             Deadline::NEVER,
         )

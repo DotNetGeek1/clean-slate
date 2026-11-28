@@ -98,9 +98,9 @@ impl Launcher {
                 }
                 posted.and(port.post(connection, &LauncherEvent::ListEnd { count }.encode()))
             }
-            Ok(LauncherRequest::SystemStop) => {
+            Ok(LauncherRequest::SystemStop(action)) => {
                 let result = if rights & Rights::LAUNCH_POWER.bits() != 0 {
-                    init.request_system_stop(now)
+                    init.request_system_stop(now, action)
                 } else {
                     init.refuse_system_stop();
                     StopResult::Refused
@@ -179,6 +179,7 @@ impl Launcher {
 mod tests {
     use super::*;
     use crate::system_init::tests::Harness;
+    use clean_slate_native_abi::launcher::StopAction;
     use clean_slate_native_abi::launcher::{AppName, AppState, StartResult};
     use clean_slate_service_fixtures::manifest::{
         Liveness, RestartSpec, ServiceSpec, Start, CONSOLE_SERVICE_SPEC, PLAYGROUND_SERVICE_SPEC,
@@ -483,7 +484,7 @@ mod tests {
     #[test]
     fn a_system_stop_needs_launch_power() {
         let mut rig = Rig::new(ON_REQUEST);
-        rig.request(7, LauncherRequest::SystemStop);
+        rig.request(7, LauncherRequest::SystemStop(StopAction::PowerOff));
         assert_eq!(
             rig.port.posted,
             [(7, LauncherEvent::StopResult(StopResult::Refused))]
@@ -506,7 +507,7 @@ mod tests {
                 RecvKind::Request,
                 8,
                 power,
-                &LauncherRequest::SystemStop.encode(),
+                &LauncherRequest::SystemStop(StopAction::PowerOff).encode(),
             );
             assert_eq!(rig.last(), LauncherEvent::StopResult(expected));
         }

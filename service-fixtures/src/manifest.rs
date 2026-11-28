@@ -225,6 +225,11 @@ pub enum Grant {
     /// a listed row by name, and list those rows. Init always serves the port, so the grant
     /// needs no dependency. Desktop-shell rows only.
     LauncherClient,
+    /// #375: the row's `LauncherClient` capability also carries `LAUNCH_POWER`, so the instance
+    /// may ask init for a system stop and a power-off or restart after it (the rail's Shut down
+    /// and Restart, the native shell's `shutdown` and `reboot`). Rides on `LauncherClient`,
+    /// which must come before it. Desktop-shell and native shell rows only.
+    LauncherPower,
     /// The instance may start native programs from the kernel's program table with syscall 30
     /// (`clean_slate_native_abi::spawn`, #389), passing on only grants its row holds. Native
     /// images other than the system services.
@@ -571,7 +576,8 @@ pub const TERMINAL_MEMORY_PAGES: u64 = 768;
 pub const NATIVE_SHELL_MEMORY_PAGES: u64 = 768;
 
 /// The panel and background. Ready is both surfaces committed. It lists and starts the
-/// launchable rows through init's launcher port (#237).
+/// launchable rows through init's launcher port (#237), and its Shut down and Restart ask init
+/// for a system stop with a power action (#375).
 pub const DESKTOP_SHELL_SERVICE_SPEC: ServiceSpec = ServiceSpec {
     id: DESKTOP_SHELL_SERVICE_ID,
     image: ServiceImage::DesktopShell,
@@ -580,6 +586,7 @@ pub const DESKTOP_SHELL_SERVICE_SPEC: ServiceSpec = ServiceSpec {
         Grant::Console,
         Grant::GraphicsShellRole,
         Grant::LauncherClient,
+        Grant::LauncherPower,
     ],
     restart: DESKTOP_RESTART,
     depends_on: &[COMPOSITOR_SERVICE_ID],
@@ -641,7 +648,8 @@ pub const TERMINAL_SHELL_SPEC: ServiceSpec = ServiceSpec {
 /// `/tmp`, no sockets, no serial input. Its file commands (#390) work in the home directory,
 /// the Linux shell's `/home`. Its system and
 /// network commands (#391) use the native network client under the terminal shell's network
-/// policy, the launcher (`apps`, `start`) and the resource snapshot (`ps`, `mem`).
+/// policy, the launcher (`apps`, `start`, and with `LauncherPower` `shutdown` and `reboot`,
+/// #375) and the resource snapshot (`ps`, `mem`).
 pub const NATIVE_TERMINAL_SHELL_SPEC: ServiceSpec = ServiceSpec {
     id: TERMINAL_SHELL_SERVICE_ID,
     image: ServiceImage::NativeShell,
@@ -652,6 +660,7 @@ pub const NATIVE_TERMINAL_SHELL_SPEC: ServiceSpec = ServiceSpec {
         Grant::NativeSpawn,
         Grant::NativeNetworkClient,
         Grant::LauncherClient,
+        Grant::LauncherPower,
         Grant::SystemObserver,
         Grant::HomeDirectory,
     ],
@@ -712,6 +721,7 @@ pub const MONITOR_SERVICE_SPEC: ServiceSpec = ServiceSpec {
     memory_pages: 0,
     launch_name: Some("monitor"),
     start: Start::OnRequest,
+    liveness: Liveness::Off,
 };
 
 /// The bare desktop profile (`q0-bare`, `q1-bare`): the five system rows followed by the three
@@ -833,6 +843,10 @@ pub enum ManifestError {
     },
     /// `Grant::NetworkStats` without `Grant::NativeNetworkClient` before it.
     NetworkStatsWithoutClient {
+        row: usize,
+    },
+    /// `Grant::LauncherPower` without `Grant::LauncherClient` before it (#375).
+    LauncherPowerWithoutClient {
         row: usize,
     },
     /// A second row holds `Grant::GraphicsPort`, `Grant::InputSeat`, `Grant::AuditReader`,
@@ -985,6 +999,11 @@ pub const fn validate_manifest(manifest: &[ServiceSpec]) -> Result<(), ManifestE
             {
                 return Err(ManifestError::NetworkStatsWithoutClient { row });
             }
+            if matches!(spec.grants[grant], Grant::LauncherPower)
+                && !grants_before(spec.grants, grant, Grant::LauncherClient)
+            {
+                return Err(ManifestError::LauncherPowerWithoutClient { row });
+            }
             if matches!(
                 spec.grants[grant],
                 Grant::GraphicsPort
@@ -1097,7 +1116,7 @@ const fn grant_supported_by_image(grant: Grant, image: ServiceImage) -> bool {
         }
         Grant::GraphicsShellRole => matches!(image, ServiceImage::DesktopShell),
         // The rail, and the native shell's `apps` and `start` (#391).
-        Grant::LauncherClient => {
+        Grant::LauncherClient | Grant::LauncherPower => {
             matches!(
                 image,
                 ServiceImage::DesktopShell | ServiceImage::NativeShell
@@ -1548,6 +1567,39 @@ mod tests {
     }
 
     #[test]
+    fn launcher_power_needs_the_launcher_client_before_it() {
+        let alone = [row(7, ServiceImage::NativeShell, &[Grant::LauncherPower])];
+        assert_eq!(
+            validate_manifest(&alone),
+            Err(ManifestError::LauncherPowerWithoutClient { row: 0 })
+        );
+        let reversed = [row(
+            7,
+            ServiceImage::NativeShell,
+            &[Grant::LauncherPower, Grant::LauncherClient],
+        )];
+        assert_eq!(
+            validate_manifest(&reversed),
+            Err(ManifestError::LauncherPowerWithoutClient { row: 0 })
+        );
+        let app = [row(
+            7,
+            ServiceImage::NetProbe,
+            &[Grant::LauncherClient, Grant::LauncherPower],
+        )];
+        assert_eq!(
+            validate_manifest(&app),
+            Err(ManifestError::GrantNotSupportedByImage { row: 0 })
+        );
+        let ordered = [row(
+            7,
+            ServiceImage::NativeShell,
+            &[Grant::LauncherClient, Grant::LauncherPower],
+        )];
+        assert_eq!(validate_manifest(&ordered), Ok(()));
+    }
+
+    #[test]
     fn system_observer_is_native_only() {
         let native = [row(7, ServiceImage::NetProbe, &[Grant::SystemObserver])];
         assert_eq!(validate_manifest(&native), Ok(()));
@@ -1801,6 +1853,7 @@ mod tests {
                 Grant::NativeSpawn,
                 Grant::NativeNetworkClient,
                 Grant::LauncherClient,
+                Grant::LauncherPower,
                 Grant::SystemObserver,
                 Grant::HomeDirectory,
             ]
@@ -1941,7 +1994,8 @@ mod tests {
             [
                 Grant::Console,
                 Grant::GraphicsShellRole,
-                Grant::LauncherClient
+                Grant::LauncherClient,
+                Grant::LauncherPower
             ]
         );
         assert_eq!(shell.depends_on, [COMPOSITOR_SERVICE_ID]);
