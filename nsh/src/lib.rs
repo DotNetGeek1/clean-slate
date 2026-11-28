@@ -24,6 +24,7 @@ extern crate alloc;
 
 pub mod builtins;
 pub mod parse;
+pub mod programs;
 pub mod session;
 pub mod shell;
 

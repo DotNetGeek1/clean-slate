@@ -1,0 +1,37 @@
+[package]
+name = "clean-slate-programs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "#389 native programs a process starts with syscall 30: the hello demo, and the spawn probe of the m10-spawn lane"
+build = "build.rs"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "clean-slate-hello-userspace"
+path = "src/bin/hello.rs"
+required-features = ["userspace"]
+
+[[bin]]
+name = "clean-slate-spawn-probe-userspace"
+path = "src/bin/spawn_probe.rs"
+required-features = ["userspace"]
+
+[features]
+default = []
+userspace = []
+
+[dependencies]
+clean-slate-capability = { path = "../capability" }
+clean-slate-native-abi = { path = "../native-abi" }
+clean-slate-runtime = { path = "../runtime" }
+clean-slate-service-fixtures = { path = "../service-fixtures" }
+
+[dev-dependencies]
+clean-slate-runtime = { path = "../runtime", features = ["fake"] }
+
+[lints]
+workspace = true

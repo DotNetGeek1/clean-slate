@@ -400,6 +400,7 @@ const fn refusal_name(refusal: PolicyRefusal) -> &'static str {
         PolicyRefusal::Unavailable => "unavail",
         PolicyRefusal::Busy => "busy",
         PolicyRefusal::DestinationDenied => "dest",
+        PolicyRefusal::GrantNotHeld => "nogrant",
     }
 }
 
