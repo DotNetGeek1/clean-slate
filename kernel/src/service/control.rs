@@ -17,7 +17,7 @@ use clean_slate_native_abi::service_stop::{
 #[cfg(clean_slate_desktop)]
 use clean_slate_service_fixtures::manifest::graphics_port_row;
 use clean_slate_service_fixtures::manifest::{
-    find_service, grants_for, Grant, ServiceSpec, SYSTEM_DESKTOP_MANIFEST, SYSTEM_MANIFEST,
+    find_service, Grant, ServiceSpec, SYSTEM_DESKTOP_MANIFEST, SYSTEM_MANIFEST,
     SYSTEM_TERMINAL_DESKTOP_MANIFEST,
 };
 use clean_slate_service_fixtures::{
@@ -577,8 +577,15 @@ impl ServiceLifecycleController {
     #[cfg(clean_slate_native_spawn)]
     pub(crate) fn row_for_live_pid(&self, pid: u64) -> Option<(ServiceId, &'static [Grant])> {
         self.services.iter().find_map(|entry| {
-            (entry.service.0 != 0 && entry.live.is_some_and(|live| live.pid == pid))
-                .then(|| (entry.service, grants_for(self.manifest, entry.service)))
+            (entry.service.0 != 0 && entry.live.is_some_and(|live| live.pid == pid)).then(|| {
+                (
+                    entry.service,
+                    clean_slate_service_fixtures::manifest::grants_for(
+                        self.manifest,
+                        entry.service,
+                    ),
+                )
+            })
         })
     }
 
