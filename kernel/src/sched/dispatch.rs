@@ -230,6 +230,7 @@ pub(crate) fn schedule_next_thread(current_stack_pointer: u64) -> Result<u64, &'
     feature = "m10-nxe-self-test",
     feature = "m10-input-self-test",
     feature = "m10-net-client-self-test",
+    feature = "m10-spawn-self-test",
     feature = "m4-service-lifecycle-self-test"
 ))]
 pub(crate) fn start_current_scheduler_thread() -> Result<u64, &'static str> {

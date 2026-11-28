@@ -1,5 +1,5 @@
-//! Ending the process, the service ready report (syscall 22), and the stop notice (syscall 27,
-//! #373).
+//! Ending the process, the service ready report (syscall 22), the stop notice (syscall 27,
+//! #373), and starting native programs and waiting for them (syscall 30, #389).
 //!
 //! A service that has work to finish before it goes (a lease to release, a log to flush) binds
 //! a bit of its work set with [`bind_stop_wake`] once, and on that bit, or whenever it likes,
@@ -12,18 +12,30 @@ use clean_slate_native_abi::service_stop::{
     StopQuery, SERVICE_STOP_OP_BIND_WAKE, SERVICE_STOP_OP_QUERY, SYSCALL_NR_SERVICE_STOP,
 };
 
-use crate::port::WorkSet;
+use clean_slate_native_abi::spawn::{
+    encode_argv, ChildHandle, ChildStatus, SpawnGrants, SPAWN_ARGV_MAX_BYTES, SPAWN_OP_BIND_WAKE,
+    SPAWN_OP_START, SPAWN_OP_STOP, SPAWN_OP_WAIT, SYSCALL_NR_SPAWN,
+};
+use clean_slate_native_abi::status::{STATUS_EINVAL, STATUS_ENOENT};
+
+use crate::port::{Wait, WorkSet};
 use crate::{Error, Syscalls};
 
-/// Ends the process normally (`int 0x80`).
+/// Ends the process normally (`int 0x80`) with exit code 0.
 pub fn exit() -> ! {
+    exit_with(0)
+}
+
+/// Ends the process normally (`int 0x80`) with `code`, which the process that started it reads
+/// from [`Child::wait`] (#389). A service row's code is not reported anywhere.
+pub fn exit_with(code: u32) -> ! {
     #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-    // SAFETY: the kernel's exit gate never returns to this process.
+    // SAFETY: the kernel's exit gate never returns to this process; it reads the code in rdi.
     unsafe {
-        core::arch::asm!("int 0x80", options(noreturn));
+        core::arch::asm!("int 0x80", in("rdi") u64::from(code), options(noreturn));
     }
     #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
-    panic!("process exit");
+    panic!("process exit code={code}");
 }
 
 /// Ends the process with a fault (`ud2`), which the service's restart policy handles like any
@@ -77,11 +89,146 @@ pub fn bind_stop_wake<S: Syscalls>(sys: &mut S, work_set: WorkSet, bit: u32) -> 
     .map(|_| ())
 }
 
+/// How a child ended.
+pub type ExitStatus = ChildStatus;
+
+/// A program this process started with [`spawn`]. Its handle is this process's alone; the
+/// child is torn down when this process ends, if it is still running then.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Child {
+    handle: ChildHandle,
+}
+
+/// Starts the program `name` from the kernel's program table with `args` and `grants`, a subset
+/// of this process's own grants. The child's console output goes where `grants` says: with
+/// [`SpawnGrants::CONSOLE_SESSION`] it joins this process's console session.
+///
+/// Errors: no program by that name is `Error::Failed(STATUS_ENOENT)` (see
+/// [`is_no_such_program`]); a grant this process does not hold, or no spawn grant at all, is
+/// `Error::Failed(STATUS_EACCES)`, and the kernel audits it; a full child table is
+/// [`Error::WouldBlock`]; too many or too long arguments, or one holding a NUL, are
+/// `Error::Failed(STATUS_EINVAL)`.
+pub fn spawn<S: Syscalls, A: AsRef<[u8]>>(
+    sys: &mut S,
+    name: &str,
+    args: &[A],
+    grants: SpawnGrants,
+) -> Result<Child, Error> {
+    let mut block = [0u8; SPAWN_ARGV_MAX_BYTES];
+    let len = encode_argv(args, &mut block).map_err(|_| Error::Failed(STATUS_EINVAL))?;
+    let raw = sys.call(
+        SYSCALL_NR_SPAWN,
+        [
+            SPAWN_OP_START,
+            name.as_ptr() as u64,
+            name.len() as u64,
+            block.as_ptr() as u64,
+            len as u64,
+            grants.bits(),
+        ],
+    )?;
+    ChildHandle::from_raw(raw)
+        .map(|handle| Child { handle })
+        .ok_or(Error::Failed(raw))
+}
+
+/// Whether a [`spawn`] error says there is no program by that name.
+pub const fn is_no_such_program(error: &Error) -> bool {
+    matches!(error, Error::Failed(STATUS_ENOENT))
+}
+
+impl Child {
+    pub const fn handle(self) -> ChildHandle {
+        self.handle
+    }
+
+    /// The child's pid.
+    pub const fn pid(self) -> u64 {
+        self.handle.pid()
+    }
+
+    /// How the child is doing. Once it has ended, the first call that says so releases the
+    /// handle, and later calls fail with `EBADF`.
+    pub fn try_wait<S: Syscalls>(self, sys: &mut S) -> Result<ExitStatus, Error> {
+        let raw = sys.call(
+            SYSCALL_NR_SPAWN,
+            [SPAWN_OP_WAIT, self.handle.raw(), 0, 0, 0, 0],
+        )?;
+        ChildStatus::decode(raw).ok_or(Error::Failed(raw))
+    }
+
+    /// From now on the kernel sets `bit` of `work_set` when the child ends, and at once if it
+    /// already has.
+    pub fn bind_wake<S: Syscalls>(
+        self,
+        sys: &mut S,
+        work_set: WorkSet,
+        bit: u32,
+    ) -> Result<(), Error> {
+        sys.call(
+            SYSCALL_NR_SPAWN,
+            [
+                SPAWN_OP_BIND_WAKE,
+                self.handle.raw(),
+                work_set.raw(),
+                u64::from(bit),
+                0,
+                0,
+            ],
+        )
+        .map(|_| ())
+    }
+
+    /// Blocks until the child ends, on `bit` of `work_set` (this process's own), and returns how
+    /// it ended. The handle is released.
+    pub fn wait<S: Syscalls>(
+        self,
+        sys: &mut S,
+        work_set: WorkSet,
+        bit: u32,
+    ) -> Result<ExitStatus, Error> {
+        self.bind_wake(sys, work_set, bit)?;
+        loop {
+            match self.try_wait(sys)? {
+                ChildStatus::Running => {
+                    work_set.wait(sys, 1 << bit, Wait::FOREVER)?;
+                }
+                ended => return Ok(ended),
+            }
+        }
+    }
+
+    /// Ends the child if it is still running. [`Self::try_wait`] then reports
+    /// [`ChildStatus::Stopped`], or how it ended if it had already.
+    pub fn stop<S: Syscalls>(self, sys: &mut S) -> Result<(), Error> {
+        sys.call(
+            SYSCALL_NR_SPAWN,
+            [SPAWN_OP_STOP, self.handle.raw(), 0, 0, 0, 0],
+        )
+        .map(|_| ())
+    }
+}
+
+/// The launch page the kernel maps for a program this process was started as (#389): its pid,
+/// its console and its arguments. Only a process started by [`spawn`] has one.
+///
+/// # Safety
+/// The caller must be a process the kernel started from its program table; anywhere else the
+/// address is not mapped.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub unsafe fn program_launch_page() -> &'static clean_slate_native_abi::spawn::ProgramLaunchPage {
+    // SAFETY: the kernel maps the page read-only at this address before the first instruction.
+    unsafe {
+        &*(clean_slate_native_abi::spawn::PROGRAM_LAUNCH_PAGE_ADDRESS
+            as *const clean_slate_native_abi::spawn::ProgramLaunchPage)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::fake::FakeKernel;
-    use clean_slate_native_abi::status::{STATUS_EACCES, STATUS_ENOSYS};
+    use clean_slate_native_abi::status::{STATUS_EACCES, STATUS_EBADF, STATUS_ENOSYS};
 
     #[test]
     fn stop_requested_reads_the_deadline() {
@@ -115,5 +262,92 @@ mod tests {
                 [SERVICE_STOP_OP_BIND_WAKE, work_set.raw(), 5, 0, 0, 0]
             ))
         );
+    }
+
+    #[test]
+    fn spawn_sends_the_name_arguments_and_grants() {
+        let mut kernel = FakeKernel::new();
+        kernel.spawn_program("hello", |_| ChildStatus::Exited(0));
+        kernel.spawn_hold(SpawnGrants::CONSOLE.union(SpawnGrants::SPAWN));
+        let child = spawn(&mut kernel, "hello", &["one", "two"], SpawnGrants::CONSOLE).unwrap();
+        let (nr, args) = kernel.last_call();
+        assert_eq!(nr, SYSCALL_NR_SPAWN);
+        assert_eq!(args[0], SPAWN_OP_START);
+        assert_eq!(args[2], 5);
+        assert_eq!(args[4], 8);
+        assert_eq!(args[5], SpawnGrants::CONSOLE.bits());
+        assert_eq!(
+            kernel.spawned(),
+            &[(
+                "hello".to_owned(),
+                vec![b"one".to_vec(), b"two".to_vec()],
+                SpawnGrants::CONSOLE
+            )]
+        );
+        assert_eq!(child.try_wait(&mut kernel), Ok(ChildStatus::Exited(0)));
+        // The handle was released with the status.
+        assert_eq!(
+            child.try_wait(&mut kernel),
+            Err(Error::Failed(STATUS_EBADF))
+        );
+    }
+
+    #[test]
+    fn spawn_errors_name_the_missing_program_and_the_refused_grant() {
+        let mut kernel = FakeKernel::new();
+        kernel.spawn_program("hello", |_| ChildStatus::Exited(0));
+        kernel.spawn_hold(SpawnGrants::CONSOLE.union(SpawnGrants::SPAWN));
+        let missing = spawn(&mut kernel, "nope", &[] as &[&str], SpawnGrants::empty()).unwrap_err();
+        assert!(is_no_such_program(&missing));
+        let refused = spawn(
+            &mut kernel,
+            "hello",
+            &[] as &[&str],
+            SpawnGrants::NETWORK_CLIENT,
+        )
+        .unwrap_err();
+        assert_eq!(refused, Error::Failed(STATUS_EACCES));
+        assert!(!is_no_such_program(&refused));
+        assert_eq!(kernel.spawn_refusals(), &[SpawnGrants::NETWORK_CLIENT]);
+        // An argument the block cannot carry never reaches the kernel.
+        let calls = kernel.calls().len();
+        assert_eq!(
+            spawn(&mut kernel, "hello", &["a\0b"], SpawnGrants::empty()),
+            Err(Error::Failed(STATUS_EINVAL))
+        );
+        assert_eq!(kernel.calls().len(), calls);
+    }
+
+    #[test]
+    fn wait_blocks_until_the_child_ends_and_stop_ends_it() {
+        let mut kernel = FakeKernel::new();
+        kernel.spawn_program("hello", |args| {
+            if args.first().is_some_and(|arg| arg == b"--hang") {
+                ChildStatus::Running
+            } else {
+                ChildStatus::Exited(3)
+            }
+        });
+        kernel.spawn_hold(SpawnGrants::SPAWN);
+        let work_set = WorkSet::create(&mut kernel).unwrap();
+        let child = spawn(&mut kernel, "hello", &["x"], SpawnGrants::empty()).unwrap();
+        assert_eq!(
+            child.wait(&mut kernel, work_set, 2),
+            Ok(ChildStatus::Exited(3))
+        );
+        let hung = spawn(&mut kernel, "hello", &["--hang"], SpawnGrants::empty()).unwrap();
+        assert_eq!(hung.try_wait(&mut kernel), Ok(ChildStatus::Running));
+        assert_eq!(hung.stop(&mut kernel), Ok(()));
+        assert_eq!(
+            hung.wait(&mut kernel, work_set, 2),
+            Ok(ChildStatus::Stopped)
+        );
+        assert!(kernel
+            .calls()
+            .iter()
+            .any(|(nr, args)| *nr == SYSCALL_NR_SPAWN
+                && args[0] == SPAWN_OP_BIND_WAKE
+                && args[2] == work_set.raw()
+                && args[3] == 2));
     }
 }

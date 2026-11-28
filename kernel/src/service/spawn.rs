@@ -50,6 +50,36 @@ const _: () = assert!(
         && NET_PROBE_USERSPACE_MAPPED_CODE_PAGES + (NET_PROBE_STACK_PAGES as usize)
             < crate::mm::address_space::MAX_ADDRESS_SPACE_USER_MAPPINGS
 );
+#[cfg(clean_slate_native_spawn)]
+include!(concat!(env!("OUT_DIR"), "/hello_userspace_entry.rs"));
+#[cfg(clean_slate_native_spawn)]
+const HELLO_USERSPACE_IMAGE: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/hello_userspace.bin"));
+#[cfg(clean_slate_native_spawn)]
+const _: () = assert!(HELLO_USERSPACE_RELOCATED_BASE == SERVICE_USER_CODE_ADDRESS);
+#[cfg(clean_slate_native_spawn)]
+const _: () = assert!(
+    // The launch page sits 1 MiB above the code address.
+    HELLO_USERSPACE_MAPPED_CODE_PAGES < 256
+        && HELLO_USERSPACE_MAPPED_CODE_PAGES
+            + (clean_slate_service_fixtures::native_programs::HELLO_PROGRAM.stack_pages as usize)
+            < crate::mm::address_space::MAX_ADDRESS_SPACE_USER_MAPPINGS
+);
+#[cfg(clean_slate_userspace_selftest = "m10-spawn")]
+include!(concat!(env!("OUT_DIR"), "/spawn_probe_userspace_entry.rs"));
+#[cfg(clean_slate_userspace_selftest = "m10-spawn")]
+const SPAWN_PROBE_USERSPACE_IMAGE: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/spawn_probe_userspace.bin"));
+#[cfg(clean_slate_userspace_selftest = "m10-spawn")]
+const SPAWN_PROBE_STACK_PAGES: u64 = 4;
+#[cfg(clean_slate_userspace_selftest = "m10-spawn")]
+const _: () = assert!(SPAWN_PROBE_USERSPACE_RELOCATED_BASE == SERVICE_USER_CODE_ADDRESS);
+#[cfg(clean_slate_userspace_selftest = "m10-spawn")]
+const _: () = assert!(
+    SPAWN_PROBE_USERSPACE_MAPPED_CODE_PAGES < 256
+        && SPAWN_PROBE_USERSPACE_MAPPED_CODE_PAGES + (SPAWN_PROBE_STACK_PAGES as usize)
+            < crate::mm::address_space::MAX_ADDRESS_SPACE_USER_MAPPINGS
+);
 #[cfg(clean_slate_system_init)]
 include!(concat!(env!("OUT_DIR"), "/console_userspace_entry.rs"));
 #[cfg(clean_slate_system_init)]
@@ -481,6 +511,9 @@ pub(crate) enum BuiltinServiceImage {
     /// #353 native network probe, the `m10-net` lane's app.
     #[cfg(clean_slate_userspace_selftest = "m10-net")]
     NetProbePayload,
+    /// #389 native spawn probe, the `m10-spawn` lane's app.
+    #[cfg(clean_slate_userspace_selftest = "m10-spawn")]
+    SpawnProbePayload,
     /// #118 desktop images: the system build's desktop rows.
     #[cfg(clean_slate_desktop)]
     Desktop(super::desktop_image::DesktopRole),
@@ -555,6 +588,10 @@ impl BuiltinServiceImage {
             #[cfg(clean_slate_userspace_selftest = "m10-net")]
             id if id == clean_slate_service_fixtures::net_probe::NET_PROBE_SERVICE_ID.0 => {
                 Self::NetProbePayload
+            }
+            #[cfg(clean_slate_userspace_selftest = "m10-spawn")]
+            id if id == clean_slate_service_fixtures::spawn_probe::SPAWN_PROBE_SERVICE_ID.0 => {
+                Self::SpawnProbePayload
             }
             _ => Self::ImmediateExit,
         }
@@ -705,6 +742,10 @@ pub(crate) fn launch_builtin_service(
         #[cfg(clean_slate_userspace_selftest = "m10-net")]
         BuiltinServiceImage::NetProbePayload => {
             launch_net_probe(allocator, kernel_stack_top, scheduler_slot)
+        }
+        #[cfg(clean_slate_userspace_selftest = "m10-spawn")]
+        BuiltinServiceImage::SpawnProbePayload => {
+            launch_spawn_probe(allocator, kernel_stack_top, scheduler_slot)
         }
         #[cfg(clean_slate_desktop)]
         BuiltinServiceImage::Desktop(role) => {
@@ -1052,6 +1093,10 @@ fn launch_single_page_service(
             BuiltinServiceImage::NetProbePayload => {
                 return Err("net probe image must use the net probe launch path");
             }
+            #[cfg(clean_slate_userspace_selftest = "m10-spawn")]
+            BuiltinServiceImage::SpawnProbePayload => {
+                return Err("spawn probe image must use the spawn probe launch path");
+            }
             #[cfg(any(
                 feature = "m6-object-self-test",
                 feature = "m6-process-control-self-test",
@@ -1338,6 +1383,7 @@ fn launch_console_userspace_service(
 /// above that page.
 #[cfg(any(
     clean_slate_system_init,
+    clean_slate_native_spawn,
     clean_slate_userspace_selftest = "m10-storage",
     clean_slate_userspace_selftest = "m10-net"
 ))]
@@ -1354,6 +1400,7 @@ struct BootstrapPageImage {
 /// every handle it grants is in the page before the first instruction.
 #[cfg(any(
     clean_slate_system_init,
+    clean_slate_native_spawn,
     clean_slate_userspace_selftest = "m10-storage",
     clean_slate_userspace_selftest = "m10-net"
 ))]
@@ -1501,6 +1548,85 @@ fn launch_net_probe(
             bootstrap_address: NET_PROBE_BOOTSTRAP_ADDRESS,
         },
         Ok::<u64, &'static str>,
+    )
+}
+
+/// #389: launches the spawn probe (`clean-slate-spawn-probe-userspace`) for its manifest row,
+/// with the kernel console handle from its row's `Grant::Console`. Its spawn grant is the row's,
+/// checked by syscall 30.
+#[cfg(clean_slate_userspace_selftest = "m10-spawn")]
+#[inline(never)]
+fn launch_spawn_probe(
+    allocator: &mut PageAllocator,
+    kernel_stack_top: u64,
+    scheduler_slot: usize,
+) -> Result<SpawnedServiceInstance, &'static str> {
+    use clean_slate_service_fixtures::spawn_probe::{
+        SpawnProbeBootstrap, SPAWN_PROBE_BOOTSTRAP_ADDRESS,
+    };
+
+    launch_bootstrap_page_image(
+        allocator,
+        kernel_stack_top,
+        scheduler_slot,
+        &BootstrapPageImage {
+            bytes: SPAWN_PROBE_USERSPACE_IMAGE,
+            segments: &SPAWN_PROBE_USERSPACE_SEGMENTS,
+            entry_offset: SPAWN_PROBE_USERSPACE_ENTRY_OFFSET,
+            stack_pages: SPAWN_PROBE_STACK_PAGES,
+            bootstrap_address: SPAWN_PROBE_BOOTSTRAP_ADDRESS,
+        },
+        |pid| {
+            let console_handle = unsafe { crate::ipc::endpoint_table_mut() }
+                .grant_console_capability_for_pid(pid)
+                .map_err(|_| "spawn probe console grant failed")?;
+            Ok(SpawnProbeBootstrap {
+                self_pid: pid,
+                console_handle,
+            })
+        },
+    )
+}
+
+/// #389: launches a program from the native program table (syscall 30) with its launch page.
+/// `launch_page_for` gets the pid before the process can run, so every handle it grants is in
+/// the page before the first instruction.
+#[cfg(clean_slate_native_spawn)]
+#[inline(never)]
+pub(crate) fn launch_program(
+    allocator: &mut PageAllocator,
+    kernel_stack_top: u64,
+    scheduler_slot: usize,
+    program: &'static clean_slate_service_fixtures::native_programs::NativeProgram,
+    launch_page_for: impl FnOnce(
+        u64,
+    ) -> Result<
+        clean_slate_native_abi::spawn::ProgramLaunchPage,
+        &'static str,
+    >,
+) -> Result<SpawnedServiceInstance, &'static str> {
+    use clean_slate_native_abi::spawn::PROGRAM_LAUNCH_PAGE_ADDRESS;
+    use clean_slate_service_fixtures::native_programs::ProgramImage;
+
+    let (bytes, segments, entry_offset): (&'static [u8], &'static [_], u64) = match program.image {
+        ProgramImage::Hello => (
+            HELLO_USERSPACE_IMAGE,
+            &HELLO_USERSPACE_SEGMENTS,
+            HELLO_USERSPACE_ENTRY_OFFSET,
+        ),
+    };
+    launch_bootstrap_page_image(
+        allocator,
+        kernel_stack_top,
+        scheduler_slot,
+        &BootstrapPageImage {
+            bytes,
+            segments,
+            entry_offset,
+            stack_pages: program.stack_pages,
+            bootstrap_address: PROGRAM_LAUNCH_PAGE_ADDRESS,
+        },
+        launch_page_for,
     )
 }
 

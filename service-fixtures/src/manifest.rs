@@ -56,6 +56,8 @@ pub enum ServiceImage {
     Terminal,
     /// `clean-slate-net-probe-userspace`, the native network probe (#353).
     NetProbe,
+    /// `clean-slate-spawn-probe-userspace`, the native spawn probe (#389).
+    SpawnProbe,
 }
 
 impl ServiceImage {
@@ -75,7 +77,8 @@ impl ServiceImage {
             | Self::Audit
             | Self::Console
             | Self::Terminal
-            | Self::NetProbe => false,
+            | Self::NetProbe
+            | Self::SpawnProbe => false,
         }
     }
 
@@ -182,6 +185,10 @@ pub enum Grant {
     /// a listed row by name, and list those rows. Init always serves the port, so the grant
     /// needs no dependency. Desktop-shell rows only.
     LauncherClient,
+    /// The instance may start native programs from the kernel's program table with syscall 30
+    /// (`clean_slate_native_abi::spawn`, #389), passing on only grants its row holds. Native
+    /// images other than the system services.
+    NativeSpawn,
 }
 
 /// When init starts a row (#237).
@@ -275,6 +282,7 @@ impl ServiceSpec {
             ServiceImage::Console => "console",
             ServiceImage::Terminal => "terminal",
             ServiceImage::NetProbe => "net-probe",
+            ServiceImage::SpawnProbe => "spawn-probe",
         }
     }
 
@@ -852,7 +860,10 @@ const fn grant_supported_by_image(grant: Grant, image: ServiceImage) -> bool {
         Grant::Console => {
             matches!(
                 image,
-                ServiceImage::LinuxShell | ServiceImage::Audit | ServiceImage::Console
+                ServiceImage::LinuxShell
+                    | ServiceImage::Audit
+                    | ServiceImage::Console
+                    | ServiceImage::SpawnProbe
             ) || image.is_desktop()
         }
         Grant::ConsoleService => matches!(image, ServiceImage::Console),
@@ -874,6 +885,16 @@ const fn grant_supported_by_image(grant: Grant, image: ServiceImage) -> bool {
         }
         Grant::GraphicsAppRole => {
             matches!(image, ServiceImage::Playground | ServiceImage::Terminal)
+        }
+        Grant::NativeSpawn => {
+            !image.is_linux()
+                && !matches!(
+                    image,
+                    ServiceImage::Storage
+                        | ServiceImage::Network
+                        | ServiceImage::Console
+                        | ServiceImage::Audit
+                )
         }
     }
 }

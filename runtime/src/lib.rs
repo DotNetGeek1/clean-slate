@@ -14,7 +14,8 @@
 //! - [`launcher`]: ask init to start a manifest row by name (#237).
 //! - [`net`]: resolve names, TCP streams, connected UDP sockets and TLS exchanges through the
 //!   network service (syscalls 14 and 15, #353).
-//! - [`process`]: exit, abort and the service ready report (syscall 22).
+//! - [`process`]: exit, abort, the service ready report (syscall 22), the stop notice (syscall
+//!   27), and starting native programs and waiting for them (syscall 30, #389).
 //! - [`storage`]: offset reads, writes, truncates and commits on a persistent object (syscall 8,
 //!   #312).
 //! - `fake` (feature `fake`): a host stand-in for the kernel, for clients' host tests.
@@ -41,6 +42,8 @@ pub mod sys;
 pub mod fake;
 #[cfg(any(test, feature = "fake"))]
 mod fake_net;
+#[cfg(any(test, feature = "fake"))]
+pub mod fake_spawn;
 
 pub use error::Error;
 pub use sys::{Kernel, Syscalls};

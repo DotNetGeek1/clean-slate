@@ -1,0 +1,193 @@
+//! #389 native spawn lane: one native app (the spawn probe, `clean-slate-spawn-probe-userspace`)
+//! whose row holds the kernel console and `Grant::NativeSpawn`, started through the lifecycle
+//! controller from `SPAWN_PROBE_MANIFEST`.
+//!
+//! The probe starts the `hello` program with syscall 30: with two arguments (it prints them on
+//! the console and exits 0), with an exit code, with a fault, and hung until the probe stops
+//! it, waiting for each through `WAIT` and its work set. It is refused a child with a grant its
+//! row does not hold, and the kernel checks the refusal is in the audit log. It is told a
+//! program that does not exist is not found. Last it starts a child that never ends and exits:
+//! the kernel must tear that child down with it, and the lane passes there.
+
+use crate::arch::x86_64::context_switch::restore_task_context;
+use crate::arch::x86_64::interrupt_context::SyscallContext;
+use crate::capability::audit::with_audit_log;
+use crate::diagnostics::log::kernel_log_fmt;
+use crate::diagnostics::qemu::{fatal_kernel_error, qemu_exit, QEMU_EXIT_SUCCESS};
+use crate::interrupt::timer::initialize_timer;
+use crate::mm::frame_allocator::PageAllocator;
+use crate::mm::paging::current_root_frame_address;
+use crate::process::current_process_id;
+use crate::process::id_allocator::{id_allocator_mut, IdAllocator};
+use crate::process::process_registry_mut;
+use crate::sched::dispatch::start_current_scheduler_thread;
+use crate::sched::{scheduler_mut, Scheduler};
+use crate::service::service_lifecycle_controller_mut;
+use crate::syscall::install_service_lifecycle_syscall_allocator;
+use crate::syscall::service_lifecycle_syscall_allocator_mut;
+use clean_slate_capability::{AuditOutcome, HolderId, PolicyRefusal};
+use clean_slate_native_abi::status::STATUS_EINVAL;
+use clean_slate_service_fixtures::spawn_probe::{
+    SpawnProbeFailure, SpawnProbeStep, SPAWN_PROBE_CHECK_FAILED, SPAWN_PROBE_CHECK_ORPHAN,
+    SPAWN_PROBE_CHECK_REFUSED, SPAWN_PROBE_CHECK_STEP, SPAWN_PROBE_DENIED_GRANTS,
+    SPAWN_PROBE_MANIFEST, SPAWN_PROBE_SERVICE_ID, SPAWN_PROBE_SUBOP_LANE_CHECK,
+};
+use clean_slate_service_lifecycle::{ControlRequest, ControlRequestKind, LifecycleMessage};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+const SUPERVISOR_TEST_PID: u64 = 61;
+
+static PROBE_PID: AtomicU64 = AtomicU64::new(0);
+static ORPHAN_PID: AtomicU64 = AtomicU64::new(0);
+/// Bit `code` for each step the probe reported.
+static STEPS: AtomicU64 = AtomicU64::new(0);
+static REFUSAL_AUDITED: AtomicBool = AtomicBool::new(false);
+
+/// Serves the probe's lane check (`SYSCALL_NR_CAP_GRANT` sub-operation
+/// [`SPAWN_PROBE_SUBOP_LANE_CHECK`]); `false` for any other sub-operation.
+pub(crate) fn handle_harness_subop(frame: &mut SyscallContext) -> bool {
+    if frame.rdi != SPAWN_PROBE_SUBOP_LANE_CHECK {
+        return false;
+    }
+    let pid = current_process_id().unwrap_or(0);
+    frame.rax = lane_check(pid, frame.rsi, frame.rdx);
+    true
+}
+
+fn lane_check(pid: u64, check: u64, arg: u64) -> u64 {
+    if pid == 0 || pid != PROBE_PID.load(Ordering::Relaxed) {
+        return STATUS_EINVAL;
+    }
+    match check {
+        SPAWN_PROBE_CHECK_STEP => {
+            let Some(step) = SpawnProbeStep::from_code(arg) else {
+                return STATUS_EINVAL;
+            };
+            STEPS.fetch_or(1 << step.code(), Ordering::Relaxed);
+            kernel_log_fmt(format_args!("[M10.spawn] step {}\n", step.name()));
+            0
+        }
+        SPAWN_PROBE_CHECK_REFUSED => {
+            if arg != SPAWN_PROBE_DENIED_GRANTS.bits() || !refusal_is_audited(pid, arg) {
+                fatal_kernel_error("[M10.spawn] the refused start has no audit record");
+            }
+            REFUSAL_AUDITED.store(true, Ordering::Relaxed);
+            kernel_log_fmt(format_args!(
+                "[M10.spawn] refusal audited actor={pid} missing={arg:#x}\n"
+            ));
+            0
+        }
+        SPAWN_PROBE_CHECK_ORPHAN => {
+            ORPHAN_PID.store(arg, Ordering::Relaxed);
+            kernel_log_fmt(format_args!("[M10.spawn] exiting with child pid={arg}\n"));
+            0
+        }
+        SPAWN_PROBE_CHECK_FAILED => {
+            match SpawnProbeFailure::decode(arg) {
+                Some(failure) => kernel_log_fmt(format_args!(
+                    "[M10.spawn] FAIL step={} got={:#x}\n",
+                    failure.step.name(),
+                    failure.got
+                )),
+                None => kernel_log_fmt(format_args!("[M10.spawn] FAIL raw={arg:#x}\n")),
+            }
+            fatal_kernel_error("[M10.spawn] probe failed")
+        }
+        _ => STATUS_EINVAL,
+    }
+}
+
+/// Whether the audit log holds the probe's refused start, with the missing grants as its count.
+fn refusal_is_audited(pid: u64, missing: u64) -> bool {
+    with_audit_log(|log| {
+        let (Some(oldest), Some(newest)) = (log.oldest_sequence(), log.newest_sequence()) else {
+            return false;
+        };
+        (oldest..=newest)
+            .filter_map(|sequence| log.get(sequence))
+            .any(|event| {
+                event.actor == HolderId(pid)
+                    && event.outcome == AuditOutcome::refused(PolicyRefusal::GrantNotHeld)
+                    && u64::from(event.count) == missing
+            })
+    })
+}
+
+/// Called by the teardown hook once `parent`'s running children are torn down. The lane
+/// passes when the probe's last child went with it and every step came first.
+pub(crate) fn on_children_torn_down(parent: u64, pids: &[u64]) {
+    let orphan = ORPHAN_PID.load(Ordering::Relaxed);
+    if parent != PROBE_PID.load(Ordering::Relaxed) || orphan == 0 {
+        return;
+    }
+    if !pids.contains(&orphan) {
+        fatal_kernel_error("[M10.spawn] the probe's last child was not torn down with it");
+    }
+    if unsafe { process_registry_mut().get(orphan).is_some() } {
+        fatal_kernel_error("[M10.spawn] the probe's last child is still registered");
+    }
+    let every_step = SpawnProbeStep::ALL
+        .iter()
+        .fold(0u64, |bits, step| bits | 1 << step.code());
+    // The orphan step is the teardown itself.
+    let reported = STEPS.load(Ordering::Relaxed) | 1 << SpawnProbeStep::Orphan.code();
+    if reported != every_step || !REFUSAL_AUDITED.load(Ordering::Relaxed) {
+        fatal_kernel_error("[M10.spawn] probe exited before every step");
+    }
+    kernel_log_fmt(format_args!(
+        "[M10.spawn] orphan pid={orphan} torn down with parent={parent}\n"
+    ));
+    kernel_log_fmt(format_args!("[M10.spawn] PASS pid={parent}\n"));
+    qemu_exit(QEMU_EXIT_SUCCESS)
+}
+
+pub(crate) fn start_m10_spawn_self_test(page_allocator: PageAllocator) -> ! {
+    unsafe {
+        *id_allocator_mut() = IdAllocator::new();
+        process_registry_mut().clear();
+        *scheduler_mut() = Scheduler::new();
+    }
+    let kernel_root = current_root_frame_address();
+    install_service_lifecycle_syscall_allocator(page_allocator);
+    let services = [SPAWN_PROBE_SERVICE_ID];
+    let lifecycle_capability = {
+        let controller = unsafe { service_lifecycle_controller_mut() };
+        controller.clear();
+        controller.use_scenario_manifest(SPAWN_PROBE_MANIFEST);
+        controller.configure_launch_context(kernel_root);
+        for service in services {
+            controller
+                .declare_service(service)
+                .unwrap_or_else(|message| fatal_kernel_error(message));
+        }
+        controller
+            .grant_lifecycle_control_capability(SUPERVISOR_TEST_PID, &services)
+            .unwrap_or_else(|message| fatal_kernel_error(message))
+    };
+    let allocator = service_lifecycle_syscall_allocator_mut()
+        .as_mut()
+        .unwrap_or_else(|| fatal_kernel_error("[M10.spawn] allocator missing"));
+    let controller = unsafe { service_lifecycle_controller_mut() };
+    let probe = controller
+        .handle_control_message(
+            allocator,
+            SUPERVISOR_TEST_PID,
+            lifecycle_capability,
+            &LifecycleMessage::ControlRequest(ControlRequest::new(
+                SPAWN_PROBE_SERVICE_ID,
+                ControlRequestKind::Start,
+            ))
+            .encode(),
+        )
+        .unwrap_or_else(|_| fatal_kernel_error("[M10.spawn] probe launch failed"))
+        .event
+        .map(|event| event.instance.pid.0)
+        .unwrap_or_else(|| fatal_kernel_error("[M10.spawn] probe pid missing"));
+    PROBE_PID.store(probe, Ordering::Relaxed);
+    kernel_log_fmt(format_args!("[M10.spawn] probe started pid={probe}\n"));
+
+    initialize_timer();
+    let frame_pointer =
+        start_current_scheduler_thread().unwrap_or_else(|message| fatal_kernel_error(message));
+    unsafe { restore_task_context(frame_pointer) }
+}

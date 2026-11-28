@@ -22,6 +22,7 @@ pub mod shared_buffer;
 pub mod port;
 pub mod service_ready;
 pub mod service_stop;
+pub mod spawn;
 pub mod status;
 pub mod work_set;
 
