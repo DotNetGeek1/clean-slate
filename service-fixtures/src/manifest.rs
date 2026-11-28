@@ -103,6 +103,7 @@ impl ServiceImage {
             Self::Console => "console",
             Self::Terminal => "terminal",
             Self::NetProbe => "net-probe",
+            Self::NativeShell => "nsh",
         }
     }
 
