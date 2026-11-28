@@ -979,6 +979,9 @@ fn dispatch_native(frame: &mut SyscallContext) {
         clean_slate_native_abi::power::SYSCALL_NR_POWER => {
             crate::power::syscall::handle_syscall(frame)
         }
+        clean_slate_native_abi::resources::SYSCALL_NR_RESOURCES => {
+            crate::process::snapshot::handle_syscall(frame)
+        }
         clean_slate_native_abi::service_ready::SYSCALL_NR_SERVICE_READY => {
             crate::service::service_ready::handle_syscall(frame)
         }

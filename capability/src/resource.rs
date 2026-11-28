@@ -21,6 +21,9 @@ pub enum ResourceClass {
     Launcher = 13,
     /// Powering the machine off and resetting it (#372): one resource, held by init alone.
     Power = 14,
+    /// Reading every process's CPU time and memory (#379): one resource, granted to init and
+    /// to manifest rows with `Grant::SystemObserver`. 14 is taken by #372's power class.
+    SystemObserve = 15,
 }
 
 impl ResourceClass {
@@ -44,6 +47,7 @@ impl ResourceClass {
             12 => Some(Self::Console),
             13 => Some(Self::Launcher),
             14 => Some(Self::Power),
+            15 => Some(Self::SystemObserve),
             _ => None,
         }
     }
@@ -64,6 +68,7 @@ impl ResourceClass {
             Self::Console => "console",
             Self::Launcher => "launcher",
             Self::Power => "power",
+            Self::SystemObserve => "system-observe",
         }
     }
 }
@@ -77,6 +82,8 @@ pub const LAUNCHER_PORT_ID: u64 = 1;
 
 /// `ResourceClass::Power` id of the machine's power control, the only power resource (#372).
 pub const SYSTEM_POWER_ID: u64 = 0;
+/// `ResourceClass::SystemObserve` id of the system-wide usage view, the only one (#379).
+pub const SYSTEM_OBSERVE_ID: u64 = 0;
 
 /// Stable resource key bound by a capability (independent of handle slot/generation).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -209,6 +216,17 @@ impl ResourceRef {
         Self {
             class: ResourceClass::Power,
             id: SYSTEM_POWER_ID,
+            instance_generation: 0,
+        }
+    }
+
+    /// The system-wide usage view (#379): `OBSERVE` on it lets a process read every process's
+    /// row of the resource snapshot (syscall 28), not only its own. The kernel grants it at
+    /// the root, and it is never delegated.
+    pub const fn system_observe() -> Self {
+        Self {
+            class: ResourceClass::SystemObserve,
+            id: SYSTEM_OBSERVE_ID,
             instance_generation: 0,
         }
     }

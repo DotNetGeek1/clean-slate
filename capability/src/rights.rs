@@ -220,6 +220,9 @@ impl Rights {
             // Power control is never delegated: init holds the kernel's root grant and no one
             // else can hold it.
             ResourceClass::Power => Self::POWER_CONTROL,
+            // The existing `OBSERVE` bit, not a new one (#379): the rights word has few bits
+            // left. No `DELEGATE`, so a holder cannot pass the view on.
+            ResourceClass::SystemObserve => Self::OBSERVE,
         }
     }
 
@@ -244,6 +247,8 @@ impl Rights {
             // Asking for a system stop comes only from a manifest row, like serving the port.
             ResourceClass::Launcher => Self(Self::LAUNCH_SERVE.0 | Self::LAUNCH_POWER.0),
             ResourceClass::Power => Self::POWER_CONTROL,
+            // Only a root grant (init, or a `Grant::SystemObserver` row) sees every process.
+            ResourceClass::SystemObserve => Self::OBSERVE,
             _ => Self::empty(),
         }
     }
