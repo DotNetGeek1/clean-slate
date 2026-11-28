@@ -2677,25 +2677,31 @@ mod tests {
     /// a clock, rather than holding the ordered stop for the whole grace period.
     #[test]
     fn a_linux_row_is_stopped_at_once_and_a_native_row_gets_the_notice() {
-        use clean_slate_service_fixtures::manifest::SYSTEM_SHELL_SPEC;
+        use clean_slate_service_fixtures::manifest::{
+            BUSYBOX_SHELL_SPEC, BUSYBOX_SYSTEM_MANIFEST, SYSTEM_SHELL_SPEC,
+        };
         use clean_slate_service_fixtures::STORAGE_SERVICE_ID;
 
-        let mut controller = ServiceLifecycleController::new();
+        // #392: the default shell row is native and hears the notice; BusyBox is the opt-in.
+        let default = ServiceLifecycleController::new();
         assert!(SYSTEM_MANIFEST.contains(&SYSTEM_SHELL_SPEC));
-        assert!(!controller.hears_stop_notice(SYSTEM_SHELL_SPEC.id));
+        assert!(default.hears_stop_notice(SYSTEM_SHELL_SPEC.id));
+        let mut controller = ServiceLifecycleController::new();
+        controller.use_scenario_manifest(BUSYBOX_SYSTEM_MANIFEST);
+        assert!(!controller.hears_stop_notice(BUSYBOX_SHELL_SPEC.id));
         assert!(controller.hears_stop_notice(STORAGE_SERVICE_ID));
         assert!(
             controller.hears_stop_notice(ServiceId(40)),
             "a row outside the manifest hears it"
         );
         // pid 0 cannot be torn down on the host, which shows the terminate was attempted.
-        controller.services[0] = live_record(SYSTEM_SHELL_SPEC.id, 0);
+        controller.services[0] = live_record(BUSYBOX_SHELL_SPEC.id, 0);
         let mut allocator = test_allocator();
         let error = controller
             .handle_control_request_at(
                 &mut allocator,
                 0,
-                ControlRequest::new(SYSTEM_SHELL_SPEC.id, ControlRequestKind::Stop),
+                ControlRequest::new(BUSYBOX_SHELL_SPEC.id, ControlRequestKind::Stop),
                 Some(1_000),
             )
             .unwrap_err();

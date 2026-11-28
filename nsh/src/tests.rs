@@ -426,7 +426,9 @@ fn a_session_ends_when_the_console_goes() {
 
 mod programs {
     use super::*;
-    use crate::programs::{status_of, SpawnPrograms, CHILD_GRANTS, STATUS_CANNOT_RUN};
+    use crate::programs::{
+        status_of, SpawnPrograms, CHILD_GRANTS, SERIAL_CHILD_GRANTS, STATUS_CANNOT_RUN,
+    };
     use clean_slate_native_abi::spawn::{ChildStatus, SpawnGrants};
 
     fn hello(args: &[Vec<u8>]) -> ChildStatus {
@@ -464,6 +466,27 @@ mod programs {
         assert_eq!(spawned[0].1, [b"a".to_vec(), b"b c".to_vec()]);
         assert_eq!(spawned[0].2, CHILD_GRANTS);
         assert_eq!(run_in(&mut shell, "echo $?").0, "0\n");
+    }
+
+    #[test]
+    fn a_serial_shells_program_gets_the_console_line_it_holds() {
+        // The serial shell's row: a console client, no session (#392).
+        let held = SpawnGrants::SPAWN
+            .union(SpawnGrants::CONSOLE)
+            .union(SpawnGrants::CONSOLE_CLIENT);
+        let mut sys = FakeKernel::new();
+        sys.spawn_hold(held);
+        sys.spawn_program("hello", hello);
+        let mut shell =
+            Shell::with_programs(PID, SpawnPrograms::with_grants(sys, SERIAL_CHILD_GRANTS));
+        assert_eq!(run_in(&mut shell, "hello"), (String::new(), 0));
+        assert_eq!(shell.programs.sys.spawned()[0].2, SERIAL_CHILD_GRANTS);
+        // The session grant it does not hold is refused, as the kernel refused it.
+        let mut sys = FakeKernel::new();
+        sys.spawn_hold(held);
+        sys.spawn_program("hello", hello);
+        let mut session = Shell::with_programs(PID, SpawnPrograms::new(sys));
+        assert_eq!(run_in(&mut session, "hello").1, STATUS_CANNOT_RUN);
     }
 
     #[test]

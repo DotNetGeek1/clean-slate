@@ -19,8 +19,12 @@ pub const STATUS_CANNOT_RUN: Status = 126;
 /// `$?` of a stopped program: `128 + 15`, as for a terminated one elsewhere.
 pub const STATUS_STOPPED: Status = 143;
 
-/// What a child gets: the shell's console session, so its output and input are the terminal's.
+/// What a child of a session shell (the terminal's) gets: the shell's console session, so its
+/// output and input are the terminal's.
 pub const CHILD_GRANTS: SpawnGrants = SpawnGrants::CONSOLE_SESSION;
+/// What a child of the serial shell gets (#392): the kernel console line, as the shell's row
+/// holds it. That shell is a console client, not a session, so it has no session to share.
+pub const SERIAL_CHILD_GRANTS: SpawnGrants = SpawnGrants::CONSOLE;
 
 /// `$?` of an ended child: its exit code's low byte, or `128 + vector` (at most 255) for a
 /// fault.
@@ -44,13 +48,21 @@ pub const fn status_of(status: ChildStatus) -> Status {
 pub struct SpawnPrograms<S: Syscalls> {
     pub sys: S,
     work_set: Option<WorkSet>,
+    grants: SpawnGrants,
 }
 
 impl<S: Syscalls> SpawnPrograms<S> {
+    /// Children get [`CHILD_GRANTS`].
     pub const fn new(sys: S) -> Self {
+        Self::with_grants(sys, CHILD_GRANTS)
+    }
+
+    /// Children get `grants`, which must be the shell's own.
+    pub const fn with_grants(sys: S, grants: SpawnGrants) -> Self {
         Self {
             sys,
             work_set: None,
+            grants,
         }
     }
 
@@ -75,7 +87,7 @@ impl<S: Syscalls> Programs for SpawnPrograms<S> {
             Ok(work_set) => work_set,
             Err(_) => return cannot_run(out, name, "cannot wait for programs"),
         };
-        let child = match process::spawn(&mut self.sys, name, args, CHILD_GRANTS) {
+        let child = match process::spawn(&mut self.sys, name, args, self.grants) {
             Ok(child) => child,
             Err(error) if process::is_no_such_program(&error) => return None,
             Err(Error::Failed(STATUS_EACCES)) => return cannot_run(out, name, "permission denied"),

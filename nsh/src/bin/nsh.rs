@@ -33,7 +33,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use clean_slate_native_abi::desktop::{
     DesktopLaunchPage, DESKTOP_LAUNCH_ADDRESS, LAUNCH_FLAG_CONSOLE_SESSION, NO_CONSOLE,
 };
-use clean_slate_nsh::programs::SpawnPrograms;
+use clean_slate_nsh::programs::{SpawnPrograms, CHILD_GRANTS, SERIAL_CHILD_GRANTS};
 use clean_slate_nsh::session::{run_session, End};
 use clean_slate_nsh::Shell;
 use clean_slate_runtime::console::{Console, ConsoleStream, LiveConsoleStream, Tended};
@@ -105,13 +105,21 @@ pub extern "C" fn _start() -> ! {
     });
     // #389: a name no builtin has is started from the kernel's program table, in the console
     // session, and waited for.
-    let mut shell = Shell::with_programs(boot.self_pid, SpawnPrograms::new(Kernel));
+    let session = boot.flags & LAUNCH_FLAG_CONSOLE_SESSION != 0;
+    let child_grants = if session {
+        CHILD_GRANTS
+    } else {
+        SERIAL_CHILD_GRANTS
+    };
+    let mut shell = Shell::with_programs(
+        boot.self_pid,
+        SpawnPrograms::with_grants(Kernel, child_grants),
+    );
     shell.state.home = home;
     shell
         .state
         .commands
         .register(clean_slate_nsh::system::SYSTEM);
-    let session = boot.flags & LAUNCH_FLAG_CONSOLE_SESSION != 0;
     let mut stream = stream;
     let end = loop {
         let end = run_session(&mut Kernel, stream, &mut shell);
