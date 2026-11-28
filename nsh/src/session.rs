@@ -92,10 +92,10 @@ impl LineBuffer {
 }
 
 /// Runs one finished line.
-fn run<P: Programs>(shell: &mut Shell<P>, line: Line, sys: &mut dyn Syscalls, out: &mut Vec<u8>) {
+fn run<S: Syscalls, P: Programs>(sys: &mut S, shell: &mut Shell<P>, line: Line, out: &mut Vec<u8>) {
     match line {
         Line::Text(text) => {
-            shell.run_line(&text, sys, out);
+            shell.run_line(&text, &mut *sys, out);
         }
         Line::TooLong => {
             out.write_str("nsh: line too long (the limit is 4096 bytes)\n");
@@ -130,7 +130,7 @@ pub fn run_session<S: Syscalls, P: Programs>(
                     let Some(line) = lines.push(byte) else {
                         continue;
                     };
-                    run(shell, line, &mut *sys, &mut out);
+                    run(sys, shell, line, &mut out);
                     if let Some(status) = shell.exit_requested() {
                         flush(sys, stream, &mut out);
                         return End::Exit(status);
@@ -140,7 +140,7 @@ pub fn run_session<S: Syscalls, P: Programs>(
             }
             Ok(Input::End) => {
                 if let Some(line) = lines.finish() {
-                    run(shell, line, &mut *sys, &mut out);
+                    run(sys, shell, line, &mut out);
                 }
                 // The front end's cursor is still on the prompt line.
                 out.write_str("\n");

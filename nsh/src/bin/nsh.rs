@@ -70,6 +70,10 @@ pub extern "C" fn _start() -> ! {
     // session, and waited for.
     let mut shell = Shell::with_programs(boot.self_pid, SpawnPrograms::new(Kernel));
     shell.state.home = home;
+    shell
+        .state
+        .commands
+        .register(clean_slate_nsh::system::SYSTEM);
     let end = run_session(&mut Kernel, stream, &mut shell);
     match end.status() {
         Some(status) => {

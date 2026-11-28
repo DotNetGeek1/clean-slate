@@ -40,16 +40,6 @@ impl Output for Vec<u8> {
     }
 }
 
-/// A `&mut dyn Syscalls` as a `Syscalls`, for the runtime's generic calls:
-/// `storage::Directory::open(cx.sys(), ...)`.
-pub struct Sys<'a>(pub &'a mut dyn Syscalls);
-
-impl Syscalls for Sys<'_> {
-    fn syscall(&mut self, nr: u64, args: [u64; 6]) -> u64 {
-        self.0.syscall(nr, args)
-    }
-}
-
 /// What a command runs with: the shell's state, the kernel, its output and where its error
 /// messages go. `err` is the console even when `>` sends `out` to a file; without a
 /// redirection both are the console, in the order they were written.
@@ -60,14 +50,24 @@ pub struct Context<'a> {
     pub err: &'a mut dyn Output,
 }
 
+/// A `&mut dyn Syscalls` as a sized [`Syscalls`], for the runtime's generic calls.
+pub struct Sys<'a>(pub &'a mut dyn Syscalls);
+
+impl Syscalls for Sys<'_> {
+    fn syscall(&mut self, nr: u64, args: [u64; 6]) -> u64 {
+        self.0.syscall(nr, args)
+    }
+}
+
 impl Context<'_> {
+    /// The kernel, for the runtime's calls: `clock::wall(&mut cx.sys())`.
+    pub fn sys(&mut self) -> Sys<'_> {
+        Sys(&mut *self.sys)
+    }
+
     /// `nsh: <name>: <message>` and a newline, on `err`.
     pub fn error(&mut self, name: &str, message: &str) {
         self.err.write_str(&format!("nsh: {name}: {message}\n"));
-    }
-
-    pub fn sys(&mut self) -> Sys<'_> {
-        Sys(&mut *self.sys)
     }
 }
 

@@ -586,7 +586,9 @@ pub const TERMINAL_SHELL_SPEC: ServiceSpec = ServiceSpec {
 /// `q1-native-shell`: the same row id, restart policy and console session as
 /// [`TERMINAL_SHELL_SPEC`], on the native runtime with a heap. It holds no Linux grants: no
 /// `/tmp`, no sockets, no serial input. Its file commands (#390) work in the home directory,
-/// the Linux shell's `/home`.
+/// the Linux shell's `/home`. Its system and
+/// network commands (#391) use the native network client under the terminal shell's network
+/// policy, the launcher (`apps`, `start`) and the resource snapshot (`ps`, `mem`).
 pub const NATIVE_TERMINAL_SHELL_SPEC: ServiceSpec = ServiceSpec {
     id: TERMINAL_SHELL_SERVICE_ID,
     image: ServiceImage::NativeShell,
@@ -595,6 +597,9 @@ pub const NATIVE_TERMINAL_SHELL_SPEC: ServiceSpec = ServiceSpec {
         Grant::Console,
         Grant::ConsoleSession,
         Grant::NativeSpawn,
+        Grant::NativeNetworkClient,
+        Grant::LauncherClient,
+        Grant::SystemObserver,
         Grant::HomeDirectory,
     ],
     restart: SHELL_RESTART,
@@ -996,8 +1001,13 @@ const fn grant_supported_by_image(grant: Grant, image: ServiceImage) -> bool {
         Grant::GraphicsPort | Grant::DisplayPresenter | Grant::InputSeat => {
             matches!(image, ServiceImage::Compositor)
         }
-        Grant::GraphicsShellRole | Grant::LauncherClient => {
-            matches!(image, ServiceImage::DesktopShell)
+        Grant::GraphicsShellRole => matches!(image, ServiceImage::DesktopShell),
+        // The rail, and the native shell's `apps` and `start` (#391).
+        Grant::LauncherClient => {
+            matches!(
+                image,
+                ServiceImage::DesktopShell | ServiceImage::NativeShell
+            )
         }
         Grant::GraphicsAppRole => {
             matches!(image, ServiceImage::Playground | ServiceImage::Terminal)
@@ -1650,14 +1660,18 @@ mod tests {
         assert_eq!(shell.image, ServiceImage::NativeShell);
         assert!(!shell.image.is_linux());
         assert!(!shell.image.is_desktop());
-        // #389: the shell's `run` starts programs in its console session.
+        // #389: the shell's `run` starts programs in its console session; #391: its system
+        // and network commands.
         assert_eq!(
             shell.grants,
             [
                 Grant::Console,
                 Grant::ConsoleSession,
                 Grant::NativeSpawn,
-                Grant::HomeDirectory
+                Grant::NativeNetworkClient,
+                Grant::LauncherClient,
+                Grant::SystemObserver,
+                Grant::HomeDirectory,
             ]
         );
         assert_eq!(shell.restart, TERMINAL_SHELL_SPEC.restart);
@@ -2153,7 +2167,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_desktop_shell_may_hold_the_launcher_client_grant() {
+    fn only_the_desktop_shell_and_the_native_shell_may_hold_the_launcher_client_grant() {
         let mut app = PLAYGROUND_SERVICE_SPEC;
         app.grants = &[
             Grant::Console,

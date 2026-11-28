@@ -182,6 +182,21 @@ fn text_keys(text: &str) -> Vec<(QCode, bool)> {
     keys
 }
 
+/// #391: what the native shell lane types after `echo`, and the line each must print: a
+/// name the fixture's resolver answers, and its HTTP endpoint's known body.
+const NATIVE_COMMANDS: [(&str, &str, &str); 2] = [
+    (
+        "resolve",
+        "resolve m7.fixture.test",
+        "m7.fixture.test 10.77.0.50",
+    ),
+    (
+        "fetch",
+        "fetch http://m7.fixture.test:4001/",
+        "M9-FIXTURE-HTTP",
+    ),
+];
+
 /// One typed key, with shift held around it when `shifted`.
 fn key_actions(qcode: QCode, shifted: bool) -> Vec<InputAction> {
     let mut actions = Vec::with_capacity(4);
@@ -1358,6 +1373,11 @@ fn run_native_on(disk: &std::path::Path, fixture_port: u16) -> Result<(), XtaskE
         })?;
     println!("\n[STT ] the native shell ran hello pid={hello}: `hello: a b`, exit 0");
 
+    for (name, text, answer) in NATIVE_COMMANDS {
+        println!("\n[STT ] step: type `{text}`, expect `{answer}`");
+        lane.type_line(name, text, answer)?;
+    }
+
     println!("\n[STT ] step: Ctrl-D on an empty line");
     let before = rows;
     lane.session.mark();
@@ -1528,6 +1548,36 @@ mod tests {
             answered("[CON ] pid=9: ~ # echo hello-$$\n", 9).is_err(),
             "the echoed command line is not the answer"
         );
+    }
+
+    #[test]
+    fn text_keys_type_the_native_command_lines() {
+        let keys = text_keys("fetch http://a.b:4001/");
+        assert_eq!(keys.len(), 23);
+        assert_eq!(keys[0], (QCode::F, false));
+        assert_eq!(keys[10], (QCode::SEMICOLON, true), "the colon is shifted");
+        assert_eq!(keys[11], (QCode::SLASH, false));
+        assert_eq!(keys[14], (QCode::DOT, false));
+        assert_eq!(keys[17], (QCode::N4, false));
+        assert_eq!(keys[18], (QCode::N0, false));
+        assert_eq!(keys[22], (QCode::RET, false));
+        for (_, text, _) in NATIVE_COMMANDS {
+            assert_eq!(text_keys(text).len(), text.len() + 1);
+        }
+        assert!(answered_with(
+            "[CON ] pid=9: m7.fixture.test 10.77.0.50\n",
+            NATIVE_COMMANDS[0].2
+        )
+        .is_ok());
+        assert!(
+            answered_with(
+                "[CON ] pid=9: $ resolve m7.fixture.test\n",
+                NATIVE_COMMANDS[0].2
+            )
+            .is_err(),
+            "the echoed command line is not the answer"
+        );
+        assert!(answered_with("[CON ] pid=9: M9-FIXTURE-HTTP\n", NATIVE_COMMANDS[1].2).is_ok());
     }
 
     #[test]
