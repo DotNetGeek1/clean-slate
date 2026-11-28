@@ -113,6 +113,7 @@ const USERSPACE_DISPATCH_ARMS: &[(&str, &[&str])] = &[
     // Before `m6-object`: the storage lane enables the object feature for its storage service.
     ("m10-storage", &["m10-storage-self-test"]),
     ("m10-net", &["m10-net-client-self-test"]),
+    ("m10-spawn", &["m10-spawn-self-test"]),
     ("m6-revocation", &["m6-revocation-self-test"]),
     ("m6-capabilities", &["m6-capabilities-self-test"]),
     ("m6-object", &["m6-object-self-test"]),
@@ -183,6 +184,17 @@ const USERSPACE_SPAWN_FEATURES: &[&str] = &[
     "m9-userspace-self-test",
     "m10-input-self-test",
 ];
+
+/// #389 native spawn (syscall 30): the build that launches init, whose rows may hold
+/// `Grant::NativeSpawn`, and the `m10-spawn` lane. Both embed the program table's images.
+fn emit_native_spawn_cfg(system_init: bool) -> bool {
+    println!("cargo::rustc-check-cfg=cfg(clean_slate_native_spawn)");
+    let native_spawn = system_init || any_feature_enabled(&["m10-spawn-self-test"]);
+    if native_spawn {
+        println!("cargo::rustc-cfg=clean_slate_native_spawn");
+    }
+    native_spawn
+}
 
 fn emit_userspace_spawn_cfg() {
     println!("cargo::rustc-check-cfg=cfg(clean_slate_userspace_spawn)");
@@ -695,6 +707,16 @@ fn main() {
     emit_selftest_timer_wait_cfg();
     emit_bump_allocator_cfg();
     emit_userspace_spawn_cfg();
+    if emit_native_spawn_cfg(system_init) {
+        embed_userspace_image("hello_userspace.bin", "clean-slate-hello-userspace", true);
+    }
+    if env::var("CARGO_FEATURE_M10_SPAWN_SELF_TEST").is_ok() {
+        embed_userspace_image(
+            "spawn_probe_userspace.bin",
+            "clean-slate-spawn-probe-userspace",
+            true,
+        );
+    }
     // Init, the audit service and the console service are embedded only in the build that
     // launches them.
     if system_init {
@@ -1014,6 +1036,9 @@ fn userspace_embed_recipe(bin_name: &str) -> (&'static str, &'static str) {
             ("clean-slate-storage-probe", "core,compiler_builtins")
         }
         "clean-slate-net-probe-userspace" => ("clean-slate-net-probe", "core,compiler_builtins"),
+        "clean-slate-hello-userspace" | "clean-slate-spawn-probe-userspace" => {
+            ("clean-slate-programs", "core,compiler_builtins")
+        }
         "clean-slate-storage-userspace" => ("clean-slate-store", "core,alloc,compiler_builtins"),
         "clean-slate-network-userspace" => {
             ("clean-slate-net-service", "core,alloc,compiler_builtins")
@@ -1106,6 +1131,10 @@ fn embed_userspace_image(raw_name: &str, bin_name: &str, record_entry_offset: bo
                 "STORAGE_PROBE_USERSPACE",
             ),
             "net_probe_userspace.bin" => ("net_probe_userspace_entry.rs", "NET_PROBE_USERSPACE"),
+            "hello_userspace.bin" => ("hello_userspace_entry.rs", "HELLO_USERSPACE"),
+            "spawn_probe_userspace.bin" => {
+                ("spawn_probe_userspace_entry.rs", "SPAWN_PROBE_USERSPACE")
+            }
             "m6_fixture_userspace.bin" => ("m6_fixture_userspace_entry.rs", "M6_FIXTURE_USERSPACE"),
             "network_userspace.bin" => ("network_userspace_entry.rs", "NETWORK_USERSPACE"),
             "compositor_userspace.bin" => ("compositor_userspace_entry.rs", "COMPOSITOR_USERSPACE"),

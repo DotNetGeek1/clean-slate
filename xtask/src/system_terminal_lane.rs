@@ -1019,6 +1019,8 @@ pub(crate) fn run() -> Result<(), XtaskError> {
 // 1. **Boot**: init says the profile, settles with its ten rows, the native shell holds a console
 //    session record and passed its launch audit, reports ready, and the terminal attaches.
 // 2. **Type**: `echo hello-$$` comes back from the native shell, which expanded `$$` to its pid.
+//    Then `hello a b` (#389): the shell starts the `hello` program with syscall 30 in its console
+//    session, the program's `hello: a b` is in the terminal, and it exits 0.
 // 3. **Ctrl-D** on an empty line ends the shell's input: it logs `end-of-input`, the kernel
 //    reaps it, and init starts a new one under its restart policy while the terminal keeps its
 //    pid and window.
@@ -1028,6 +1030,45 @@ const NATIVE_ARTIFACTS: &str = "system-native-shell";
 const NATIVE_SERIAL_LOG: &str = "system-native-shell/serial.log";
 const NATIVE_PROFILE: &str = "[INIT] boot profile=desktop tier=Q1 terminal=on shell=native";
 const NATIVE_READY: &str = "[NSH ] ready";
+/// `hello a b`, typed into the native shell (#389).
+const HELLO_TYPED: [QCode; 10] = [
+    QCode::H,
+    QCode::E,
+    QCode::L,
+    QCode::L,
+    QCode::O,
+    QCode::SPC,
+    QCode::A,
+    QCode::SPC,
+    QCode::B,
+    QCode::RET,
+];
+/// The `[SPWN]` start line's tail for a program the native shell starts: only its console
+/// session grant (`SpawnGrants::CONSOLE_SESSION`).
+const HELLO_GRANTS: &str = "grants=0x4";
+
+/// `hello a b` (#389): the native shell `shell_pid` started `hello` with only its console
+/// session, the program wrote `hello: a b` into the session, and it exited 0. Returns its pid.
+fn check_hello(segment: &str, shell_pid: u64) -> Result<u64, String> {
+    let prefix = "[SPWN] start program=hello ";
+    let (_, rest) = whole_line(segment, prefix).ok_or_else(|| format!("no {prefix:?}"))?;
+    let rest = format!(" {rest}");
+    let pid = number(&rest, "pid").map_err(|_| format!("no child pid in {rest:?}"))?;
+    if number(&rest, "parent") != Ok(shell_pid) || !rest.trim_end().ends_with(HELLO_GRANTS) {
+        return Err(format!(
+            "hello was not started by the shell pid={shell_pid} with {HELLO_GRANTS}: {rest:?}"
+        ));
+    }
+    let said = format!("[CON ] pid={pid}: hello: a b");
+    if !lines(segment).any(|line| line.contains(&said)) {
+        return Err(format!("no {said:?}"));
+    }
+    let ended = format!("[SPWN] child pid={pid} ended Exited(0)");
+    if !segment.contains(&ended) {
+        return Err(format!("no {ended:?}"));
+    }
+    Ok(pid)
+}
 /// Ctrl-D: on an empty line the terminal ends the session's input.
 const CTRL_D: [InputAction; 4] = [
     InputAction::Key {
@@ -1197,6 +1238,19 @@ fn run_native_on(disk: &std::path::Path, fixture_port: u16) -> Result<(), XtaskE
         1,
     );
     lane.type_in_terminal_into(origin, rows.shell_pid, "typing", NATIVE_ARTIFACTS)?;
+
+    println!("\n[STT ] step: type `hello a b`");
+    lane.session.mark();
+    for key in HELLO_TYPED {
+        lane.session.input("type", &key_actions(key, false))?;
+        lane.pace(KEY_PACE)?;
+    }
+    let hello = lane
+        .session
+        .wait("hello a b", STEP_TIMEOUT, &mut |segment| {
+            check_hello(segment, rows.shell_pid)
+        })?;
+    println!("\n[STT ] the native shell ran hello pid={hello}: `hello: a b`, exit 0");
 
     println!("\n[STT ] step: Ctrl-D on an empty line");
     let before = rows;
@@ -1434,6 +1488,21 @@ mod tests {
                  [IPC ] console pid=9: [NSH ] start pid=9\n\
                  [IPC ] console pid=9: [NSH ] ready\n",
             )
+    }
+
+    #[test]
+    fn hello_needs_the_shell_as_parent_its_session_output_and_exit_0() {
+        let good = "[SPWN] start program=hello pid=21 parent=9 grants=0x4\n\
+                    [CON ] pid=21: hello: a b\n\
+                    [SPWN] child pid=21 ended Exited(0)\n";
+        assert_eq!(check_hello(good, 9), Ok(21));
+        assert!(check_hello(good, 8).unwrap_err().contains("pid=8"));
+        let wider = good.replace("grants=0x4", "grants=0x5");
+        assert!(check_hello(&wider, 9).is_err());
+        let silent = good.replace("hello: a b", "hello: a");
+        assert!(check_hello(&silent, 9).unwrap_err().contains("hello: a b"));
+        let failed = good.replace("Exited(0)", "Exited(1)");
+        assert!(check_hello(&failed, 9).unwrap_err().contains("Exited(0)"));
     }
 
     #[test]

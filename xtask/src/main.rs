@@ -21,6 +21,7 @@ mod m10_framebuffer_validate;
 mod m10_input_lane;
 mod m10_net;
 mod m10_power;
+mod m10_spawn;
 mod m10_storage;
 mod m10_virtio_gpu;
 mod m5_torn;
@@ -1319,7 +1320,7 @@ const M9_MILESTONE_STEPS: [M9MilestoneStep; 18] = [
 /// boots, display backends, input, compositor and app host suites), then the #118 desktop lane
 /// on both display backends and the system image's desktop (#218 S6e). `[M10 ] PASS` is printed
 /// only after all of them succeed.
-const M10_MILESTONE_STEPS: [M9MilestoneStep; 20] = [
+const M10_MILESTONE_STEPS: [M9MilestoneStep; 21] = [
     ("test-m10-contract", run_m10_contract_acceptance),
     ("clean-slate-ui (host)", run_m10_ui_host_tests),
     ("test-m10-nxe", run_m10_nxe_acceptance),
@@ -1331,6 +1332,7 @@ const M10_MILESTONE_STEPS: [M9MilestoneStep; 20] = [
     ("test-m10-storage", m10_storage::run),
     ("test-m10-net", m10_net::run),
     ("test-m10-net-listen", m10_net::listen::run),
+    ("test-m10-spawn", m10_spawn::run),
     ("test-qmp-smoke", run_qmp_smoke_acceptance),
     ("test-m10-virtio-modern", run_m10_virtio_modern_acceptance),
     ("test-m10-framebuffer", run_m10_framebuffer_acceptance),
@@ -1454,6 +1456,7 @@ fn run(args: impl IntoIterator<Item = OsString>) -> Result<(), XtaskError> {
         ParsedCommand::TestM10Storage => m10_storage::run(),
         ParsedCommand::TestM10Net => m10_net::run(),
         ParsedCommand::TestM10NetListen => m10_net::listen::run(),
+        ParsedCommand::TestM10Spawn => m10_spawn::run(),
         ParsedCommand::TestQmpSmoke => run_qmp_smoke_acceptance(),
         ParsedCommand::TestM10Desktop => m10_desktop_lane::run(),
         ParsedCommand::RunM10Desktop => run_m10_desktop_interactive(&trailing_args),
@@ -4078,6 +4081,8 @@ fn ensure_embedded_service_programs() -> Result<(), XtaskError> {
     build_init_userspace(true)?;
     build_console_userspace(true)?;
     build_desktop_userspace()?;
+    // #389: the native program table's images, embedded with native spawn.
+    build_native_userspace_bin("clean-slate-programs", "clean-slate-hello-userspace")?;
     Ok(())
 }
 
@@ -5773,6 +5778,9 @@ fn print_help() {
         "  test-m10-net  #353 native network client: network client host tests, then one m10-net-client-self-test QEMU boot against the M7 fixture peer: a native app with only the NativeNetworkClient grant resolves a name, fetches a page over TCP and over TLS, makes a UDP round trip, and is refused a destination its policy does not name, with the refusal in the audit log, then checks its own per-app network counters (#378); prints [M10.net] lane PASS (aliases: m10-net, m10.353)"
     );
     println!(
+        "  test-m10-spawn  #389 native spawn: spawn host tests (grant subsetting, teardown with the parent), then one m10-spawn-self-test QEMU boot: a native app with the spawn grant starts hello with two args, sees its output and exit status 0, waits for an exit code, a fault and a stop, is refused a grant it does not hold with the refusal audited, and exits with a child that is torn down with it; prints [M10.spawn] lane PASS (aliases: m10-spawn, m10.389)"
+    );
+    println!(
         "  test-net-acceptance  #355 network acceptance: the M7.8 converged lane on QEMU slirp (restrict=on, DHCP) with a lane-generated CA as the only trust anchor; DNS over TCP and two HTTPS fetches through loopback guestfwd, wall-clock certificate time, no M7 test CA in the image, no network::fixture in the net service; prints [NET ] test-net-acceptance PASS (alias: net-acceptance)"
     );
     println!(
@@ -5959,6 +5967,7 @@ enum ParsedCommand {
     TestM10Storage,
     TestM10Net,
     TestM10NetListen,
+    TestM10Spawn,
     TestQmpSmoke,
     TestM10VirtioModern,
     TestM10VirtioGpu,
@@ -6146,6 +6155,9 @@ fn parse_command(command: Option<&std::ffi::OsStr>) -> ParsedCommand {
             if cmd == "test-m10-net-listen" || cmd == "m10-net-listen" || cmd == "m10.359" =>
         {
             ParsedCommand::TestM10NetListen
+        }
+        Some(cmd) if cmd == "test-m10-spawn" || cmd == "m10-spawn" || cmd == "m10.389" => {
+            ParsedCommand::TestM10Spawn
         }
         Some(cmd) if cmd == "test-qmp-smoke" || cmd == "qmp-smoke" => ParsedCommand::TestQmpSmoke,
         Some(cmd) if cmd == "test-m10-virtio-modern" || cmd == "m10-virtio-modern" => {
@@ -6838,6 +6850,12 @@ mod tests {
             assert_eq!(
                 parse_command(Some(alias.as_ref())),
                 ParsedCommand::TestM10NetListen
+            );
+        }
+        for alias in ["test-m10-spawn", "m10-spawn", "m10.389"] {
+            assert_eq!(
+                parse_command(Some(alias.as_ref())),
+                ParsedCommand::TestM10Spawn
             );
         }
         assert_eq!(
@@ -7874,6 +7892,7 @@ mod tests {
             "test-m10-storage",
             "test-m10-net",
             "test-m10-net-listen",
+            "test-m10-spawn",
             "test-qmp-smoke",
             "test-m10-virtio-modern",
             "test-m10-framebuffer",

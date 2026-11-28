@@ -59,6 +59,8 @@ pub enum ServiceImage {
     NetProbe,
     /// `clean-slate-monitor-userspace`, the task monitor (#380).
     Monitor,
+    /// `clean-slate-spawn-probe-userspace`, the native spawn probe (#389).
+    SpawnProbe,
     /// `clean-slate-nsh-userspace`, the native shell (#388). It reads a `DesktopLaunchPage`
     /// for its pid and console line, like the desktop images, but draws nothing.
     NativeShell,
@@ -83,6 +85,7 @@ impl ServiceImage {
             | Self::Terminal
             | Self::NetProbe
             | Self::Monitor
+            | Self::SpawnProbe
             | Self::NativeShell => false,
         }
     }
@@ -107,6 +110,7 @@ impl ServiceImage {
             Self::Terminal => "terminal",
             Self::NetProbe => "net-probe",
             Self::Monitor => "monitor",
+            Self::SpawnProbe => "spawn-probe",
             Self::NativeShell => "nsh",
         }
     }
@@ -220,6 +224,10 @@ pub enum Grant {
     /// a listed row by name, and list those rows. Init always serves the port, so the grant
     /// needs no dependency. Desktop-shell rows only.
     LauncherClient,
+    /// The instance may start native programs from the kernel's program table with syscall 30
+    /// (`clean_slate_native_abi::spawn`, #389), passing on only grants its row holds. Native
+    /// images other than the system services.
+    NativeSpawn,
     /// Root `OBSERVE` on `ResourceRef::system_observe()` (#379): the instance may read every
     /// process's row of the resource snapshot (syscall 28 `RESOURCES`, SYSTEM), not only its
     /// own. The kernel finds the capability itself, so no page carries its handle. Native
@@ -328,6 +336,7 @@ impl ServiceSpec {
             ServiceImage::Terminal => "terminal",
             ServiceImage::NetProbe => "net-probe",
             ServiceImage::Monitor => "monitor",
+            ServiceImage::SpawnProbe => "spawn-probe",
             ServiceImage::NativeShell if self.id.0 == TERMINAL_SHELL_SERVICE_ID.0 => {
                 "terminal-shell"
             }
@@ -583,7 +592,7 @@ pub const NATIVE_TERMINAL_SHELL_SPEC: ServiceSpec = ServiceSpec {
     id: TERMINAL_SHELL_SERVICE_ID,
     image: ServiceImage::NativeShell,
     mode: 0,
-    grants: &[Grant::Console, Grant::ConsoleSession],
+    grants: &[Grant::Console, Grant::ConsoleSession, Grant::NativeSpawn],
     restart: SHELL_RESTART,
     depends_on: &[STORAGE_SERVICE_ID, CONSOLE_SERVICE_ID],
     slot_allowance: None,
@@ -979,6 +988,7 @@ const fn grant_supported_by_image(grant: Grant, image: ServiceImage) -> bool {
                 ServiceImage::LinuxShell
                     | ServiceImage::Audit
                     | ServiceImage::Console
+                    | ServiceImage::SpawnProbe
                     | ServiceImage::NativeShell
             ) || image.is_desktop()
         }
@@ -1006,6 +1016,16 @@ const fn grant_supported_by_image(grant: Grant, image: ServiceImage) -> bool {
                 image,
                 ServiceImage::Playground | ServiceImage::Terminal | ServiceImage::Monitor
             )
+        }
+        Grant::NativeSpawn => {
+            !image.is_linux()
+                && !matches!(
+                    image,
+                    ServiceImage::Storage
+                        | ServiceImage::Network
+                        | ServiceImage::Console
+                        | ServiceImage::Audit
+                )
         }
         // A Linux process cannot make the native call.
         Grant::SystemObserver => !image.is_linux(),
@@ -1645,7 +1665,11 @@ mod tests {
         assert_eq!(shell.image, ServiceImage::NativeShell);
         assert!(!shell.image.is_linux());
         assert!(!shell.image.is_desktop());
-        assert_eq!(shell.grants, [Grant::Console, Grant::ConsoleSession]);
+        // #389: the shell's `run` starts programs in its console session.
+        assert_eq!(
+            shell.grants,
+            [Grant::Console, Grant::ConsoleSession, Grant::NativeSpawn]
+        );
         assert_eq!(shell.restart, TERMINAL_SHELL_SPEC.restart);
         assert_eq!(shell.name(), "terminal-shell");
         assert!(shell.memory_pages >= 16);

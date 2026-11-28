@@ -1,0 +1,144 @@
+use clean_slate_native_abi::spawn::{encode_argv, Args, ChildStatus, SpawnGrants};
+use clean_slate_runtime::console::Console;
+use clean_slate_runtime::fake::FakeKernel;
+use clean_slate_service_fixtures::spawn_probe::{
+    SpawnProbeStep, SPAWN_PROBE_CHECK_ORPHAN, SPAWN_PROBE_CHECK_REFUSED, SPAWN_PROBE_CHECK_STEP,
+    SPAWN_PROBE_CHILD_GRANTS, SPAWN_PROBE_DENIED_GRANTS, SPAWN_PROBE_EXIT_CODE,
+    SPAWN_PROBE_HELLO_LINE,
+};
+
+use crate::hello::{self, Hello};
+use crate::spawn_probe;
+
+fn block(args: &[&str]) -> Vec<u8> {
+    let mut out = [0u8; 1024];
+    let len = encode_argv(args, &mut out).unwrap();
+    out[..len].to_vec()
+}
+
+#[test]
+fn hello_writes_its_arguments_and_exits_as_asked() {
+    let mut kernel = FakeKernel::new();
+    let args = block(&["one", "two"]);
+    let outcome = hello::run(
+        &mut kernel,
+        Args::new(&args),
+        Some(Console::new(9)),
+        SpawnGrants::CONSOLE,
+    );
+    assert_eq!(outcome, Hello::Exit(0));
+    assert_eq!(
+        kernel.console(),
+        &[SPAWN_PROBE_HELLO_LINE.as_bytes().to_vec()]
+    );
+    for (args, want) in [
+        (&["--exit", "7"][..], Hello::Exit(7)),
+        (&["--exit", "x"][..], Hello::Exit(0)),
+        (&["--exit"][..], Hello::Exit(0)),
+        (&["--fault"][..], Hello::Fault),
+        (&["--hang"][..], Hello::Hang),
+        (&[][..], Hello::Exit(0)),
+    ] {
+        assert_eq!(hello::mode(Args::new(&block(args))), want, "{args:?}");
+    }
+}
+
+#[test]
+fn hello_without_a_console_writes_nothing() {
+    let mut kernel = FakeKernel::new();
+    let args = block(&["quiet"]);
+    hello::run(&mut kernel, Args::new(&args), None, SpawnGrants::empty());
+    assert!(kernel.console().is_empty());
+    assert!(kernel.calls().is_empty());
+}
+
+#[test]
+fn hello_cuts_a_long_line() {
+    let long = "x".repeat(300);
+    let args = block(&[&long]);
+    let mut out = [0u8; hello::HELLO_LINE_MAX];
+    assert_eq!(
+        hello::line(Args::new(&args), &mut out),
+        hello::HELLO_LINE_MAX
+    );
+}
+
+/// The fake's `hello`: ends the way the real one does for the probe's arguments.
+fn fake_hello(args: &[Vec<u8>]) -> ChildStatus {
+    let block: Vec<u8> = args
+        .iter()
+        .flat_map(|arg| arg.iter().copied().chain([0]))
+        .collect();
+    match hello::mode(Args::new(&block)) {
+        Hello::Exit(code) => ChildStatus::Exited(code),
+        Hello::Fault => ChildStatus::Faulted(6),
+        Hello::Hang => ChildStatus::Running,
+    }
+}
+
+thread_local! {
+    static CHECKS: std::cell::RefCell<Vec<(u64, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn record(_: &mut FakeKernel, check: u64, arg: u64) -> u64 {
+    CHECKS.with(|checks| checks.borrow_mut().push((check, arg)));
+    0
+}
+
+#[test]
+fn the_probe_runs_every_step_and_ends_with_a_running_child() {
+    let mut kernel = FakeKernel::new();
+    kernel.spawn_program("hello", fake_hello);
+    kernel.spawn_hold(SpawnGrants::CONSOLE.union(SpawnGrants::SPAWN));
+    CHECKS.with(|checks| checks.borrow_mut().clear());
+    let orphan = spawn_probe::run(&mut kernel, record).unwrap();
+    assert_eq!(orphan.try_wait(&mut kernel), Ok(ChildStatus::Running));
+
+    let code = spawn_probe::format_for_test(SPAWN_PROBE_EXIT_CODE);
+    let started: Vec<(String, Vec<Vec<u8>>, SpawnGrants)> = kernel.spawned().to_vec();
+    let want = |args: &[&str]| {
+        (
+            "hello".to_owned(),
+            args.iter()
+                .map(|a| a.as_bytes().to_vec())
+                .collect::<Vec<_>>(),
+            SPAWN_PROBE_CHILD_GRANTS,
+        )
+    };
+    assert_eq!(
+        started,
+        vec![
+            want(&["one", "two"]),
+            want(&["--exit", &code]),
+            want(&["--fault"]),
+            want(&["--hang"]),
+            want(&["--hang"]),
+        ]
+    );
+    assert_eq!(kernel.spawn_refusals(), &[SPAWN_PROBE_DENIED_GRANTS]);
+
+    let checks = CHECKS.with(|checks| checks.borrow().clone());
+    let mut want = Vec::new();
+    for step in &SpawnProbeStep::ALL[..4] {
+        want.push((SPAWN_PROBE_CHECK_STEP, step.code()));
+    }
+    want.push((SPAWN_PROBE_CHECK_REFUSED, SPAWN_PROBE_DENIED_GRANTS.bits()));
+    want.push((SPAWN_PROBE_CHECK_STEP, SpawnProbeStep::Refused.code()));
+    want.push((SPAWN_PROBE_CHECK_STEP, SpawnProbeStep::Unknown.code()));
+    want.push((SPAWN_PROBE_CHECK_ORPHAN, orphan.pid()));
+    assert_eq!(checks, want);
+}
+
+#[test]
+fn the_probe_fails_the_step_whose_answer_is_wrong() {
+    let mut kernel = FakeKernel::new();
+    // A kernel that lets the denied grant through.
+    kernel.spawn_program("hello", fake_hello);
+    kernel.spawn_hold(
+        SpawnGrants::CONSOLE
+            .union(SpawnGrants::SPAWN)
+            .union(SpawnGrants::NETWORK_CLIENT),
+    );
+    let failure = spawn_probe::run(&mut kernel, record).unwrap_err();
+    assert_eq!(failure.step, SpawnProbeStep::Refused);
+}
