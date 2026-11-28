@@ -3,7 +3,7 @@
 //! ```text
 //! | # | Subop   | rsi | rdx              | r10                    | r8                  | Success |
 //! | 1 | CREATE  | 0   | 0                | 0                      | 0                   | WorkSetId raw (EEXIST if the holder has one, ENOSPC if full) |
-//! | 2 | WAIT    | ws  | mask (u32, != 0) | deadline (abs ns, 0 = none) | flags (bit0 NONBLOCK) | ready & mask, cleared on return; ETIMEDOUT; EAGAIN with NONBLOCK |
+//! | 2 | WAIT    | ws  | mask (u32, != 0) | deadline (abs ns, 0 = none) | flags (bit0 NONBLOCK, bit1 WATCH) | ready & mask, cleared on return; ETIMEDOUT; EAGAIN with NONBLOCK |
 //! | 3 | DESTROY | ws  | 0                | 0                      | 0                   | 0 |
 //! | 4 | NOW     | 0   | 0                | 0                      | 0                   | monotonic ns (EINVAL if uncalibrated) |
 //! ```
@@ -20,6 +20,12 @@ pub const WORK_SET_OP_DESTROY: u64 = 3;
 pub const WORK_SET_OP_NOW: u64 = 4;
 
 pub const WORK_SET_WAIT_NONBLOCK: u64 = 1;
+/// `WAIT` flag (#376): the deadline only watches for something not happening (init's
+/// liveness watch); the holder has no work due before it. The wait behaves exactly as without
+/// the flag. It only lets init's idle evidence count a deadline wait as idle.
+pub const WORK_SET_WAIT_WATCH: u64 = 2;
+/// Every `WAIT` flag the kernel accepts.
+pub const WORK_SET_WAIT_FLAGS: u64 = WORK_SET_WAIT_NONBLOCK | WORK_SET_WAIT_WATCH;
 pub const WORK_SET_BITS: u32 = 32;
 
 #[cfg(test)]

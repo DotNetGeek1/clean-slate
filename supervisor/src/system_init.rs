@@ -270,6 +270,12 @@ where
         self.next_deadline_of(true)
     }
 
+    /// Whether [`Self::next_deadline`] is only a liveness watch's: no start, retry or stop
+    /// deadline is due before it, so a wait until it is an idle wait (#376).
+    pub fn next_deadline_only_watches(&self) -> bool {
+        self.next_deadline_of(false).is_none() && self.next_deadline_of(true).is_some()
+    }
+
     /// [`Self::next_deadline`], with or without the liveness deadlines. Boot has settled when
     /// nothing but liveness is left to wake for: watching a running row is not boot work.
     fn next_deadline_of(&self, liveness: bool) -> Option<MonotonicTicks> {

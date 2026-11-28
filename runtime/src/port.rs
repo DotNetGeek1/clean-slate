@@ -19,7 +19,7 @@ use clean_slate_native_abi::port::{
 use clean_slate_native_abi::status::STATUS_EINVAL;
 use clean_slate_native_abi::work_set::{
     SYSCALL_NR_WORK_SET, WORK_SET_OP_CREATE, WORK_SET_OP_DESTROY, WORK_SET_OP_NOW,
-    WORK_SET_OP_WAIT, WORK_SET_WAIT_NONBLOCK,
+    WORK_SET_OP_WAIT, WORK_SET_WAIT_NONBLOCK, WORK_SET_WAIT_WATCH,
 };
 use clean_slate_native_abi::{
     ConnectionId, EventKind, PortEventRecord, PortRecvRecord, SYSCALL_NR_SERVICE_PORT,
@@ -362,13 +362,34 @@ impl WorkSet {
     /// Waits for any bit in `mask`; returns the ready bits in `mask` and clears them.
     /// `Wait::No` returns [`Error::WouldBlock`] when none is ready.
     pub fn wait<S: Syscalls>(self, sys: &mut S, mask: u32, wait: Wait) -> Result<u32, Error> {
-        if mask == 0 {
-            return Err(Error::Failed(STATUS_EINVAL));
-        }
         let (flags, deadline) = match wait {
             Wait::Until(deadline) => (0, deadline.raw()),
             Wait::No => (WORK_SET_WAIT_NONBLOCK, 0),
         };
+        self.wait_with(sys, mask, deadline, flags)
+    }
+
+    /// As [`Self::wait`] with `Wait::Until(deadline)`, marking the deadline as one that only
+    /// watches for silence (#376, `WORK_SET_WAIT_WATCH`): nothing is due before it.
+    pub fn wait_watching<S: Syscalls>(
+        self,
+        sys: &mut S,
+        mask: u32,
+        deadline: Deadline,
+    ) -> Result<u32, Error> {
+        self.wait_with(sys, mask, deadline.raw(), WORK_SET_WAIT_WATCH)
+    }
+
+    fn wait_with<S: Syscalls>(
+        self,
+        sys: &mut S,
+        mask: u32,
+        deadline: u64,
+        flags: u64,
+    ) -> Result<u32, Error> {
+        if mask == 0 {
+            return Err(Error::Failed(STATUS_EINVAL));
+        }
         let ready = sys.call(
             SYSCALL_NR_WORK_SET,
             [
@@ -517,6 +538,23 @@ mod tests {
         );
         assert_eq!(set.wait(&mut sys, 1, Wait::No), Err(Error::WouldBlock));
         assert_eq!(sys.last_call().1[4], WORK_SET_WAIT_NONBLOCK);
+
+        sys.answer_next(SYSCALL_NR_WORK_SET, 0b10);
+        assert_eq!(
+            set.wait_watching(&mut sys, 0b11, Deadline::at(700)),
+            Ok(0b10)
+        );
+        assert_eq!(
+            sys.last_call().1,
+            [
+                WORK_SET_OP_WAIT,
+                set.raw(),
+                0b11,
+                700,
+                WORK_SET_WAIT_WATCH,
+                0
+            ]
+        );
 
         assert_eq!(
             set.wait(&mut sys, 0, Wait::No),

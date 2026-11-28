@@ -665,56 +665,61 @@ fn init_lifecycle_scope_is(
 #[cfg(clean_slate_system_init)]
 const IDLE_EVIDENCE_HALTS: u64 = 16;
 
-/// The nearest deadline an idle wait may have (#376): init watching a row's liveness waits
-/// until the row's period is due, seconds away, and that wait is as idle as one with no
-/// deadline. A nearer deadline is a timer init is working against.
-#[cfg(clean_slate_system_init)]
-const IDLE_EVIDENCE_MIN_DEADLINE_NS: u64 = 1_000_000_000;
-
 /// Halts counted since init last started an idle wait; `u64::MAX` once reported.
 #[cfg(clean_slate_system_init)]
 static IDLE_HALTS_WHILE_INIT_WAITS: AtomicU64 = AtomicU64::new(0);
 #[cfg(clean_slate_system_init)]
 static INIT_WAITS_WITHOUT_DEADLINE: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
-/// Whether init's current idle wait has a (distant) deadline, for the evidence line.
+/// Whether init's current idle wait has a watch deadline, for the evidence line.
 #[cfg(clean_slate_system_init)]
-static INIT_IDLE_WAIT_HAS_DEADLINE: core::sync::atomic::AtomicBool =
+static INIT_IDLE_WAIT_WATCHES: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
+
+/// A wait that, if it blocks, shows init has nothing to do until a message arrives.
+#[cfg(clean_slate_system_init)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IdleWait {
+    NoDeadline,
+    /// A `WORK_SET_WAIT_WATCH` deadline (#376): init's liveness watch, not work due.
+    WatchDeadline,
+}
+
+#[cfg(clean_slate_system_init)]
+impl IdleWait {
+    pub(crate) const fn of(deadline_ns: Option<u64>, nonblock: bool, watch: bool) -> Option<Self> {
+        match (nonblock, deadline_ns, watch) {
+            (true, _, _) => None,
+            (false, None, _) => Some(Self::NoDeadline),
+            (false, Some(_), true) => Some(Self::WatchDeadline),
+            (false, Some(_), false) => None,
+        }
+    }
+}
 
 /// Called by every `LIFECYCLE_WAIT` readiness check.
 #[cfg(clean_slate_system_init)]
 pub(crate) fn observe_lifecycle_wait(caller_pid: u64, deadline_ns: Option<u64>, blocks: bool) {
-    observe_init_wait(caller_pid, deadline_ns, blocks);
-}
-
-/// Whether a wait until `deadline_ns` (absolute monotonic ns) counts as idle at `now_ns`.
-#[cfg(clean_slate_system_init)]
-const fn wait_is_idle(deadline_ns: Option<u64>, now_ns: u64) -> bool {
-    match deadline_ns {
-        None => true,
-        Some(deadline_ns) => deadline_ns.saturating_sub(now_ns) >= IDLE_EVIDENCE_MIN_DEADLINE_NS,
-    }
+    observe_init_wait(
+        caller_pid,
+        deadline_ns.is_none().then_some(IdleWait::NoDeadline),
+        blocks,
+    );
 }
 
 /// Called by every `LIFECYCLE_WAIT` and `WORK_SET` `WAIT` readiness check (#237: init sleeps
 /// in its work set, which its lifecycle messages and launcher requests both wake). Init
-/// blocking with no deadline, or with only a deadline at least a second away (a liveness
-/// watch, #376), means it has nothing to do until one of them arrives.
+/// blocking with no deadline, or with only its liveness watch's (#376), means it has nothing to
+/// do until one of them arrives.
 #[cfg(clean_slate_system_init)]
-pub(crate) fn observe_init_wait(caller_pid: u64, deadline_ns: Option<u64>, blocks: bool) {
+pub(crate) fn observe_init_wait(caller_pid: u64, idle: Option<IdleWait>, blocks: bool) {
     if init_pid() != Some(caller_pid) {
         return;
     }
-    let waits = blocks
-        && (deadline_ns.is_none()
-            || wait_is_idle(
-                deadline_ns,
-                crate::time::tsc_hz().map_or(0, |_| crate::time::monotonic_ns()),
-            ));
+    let waits = blocks && idle.is_some();
     INIT_WAITS_WITHOUT_DEADLINE.store(waits, Ordering::Relaxed);
     if waits {
-        INIT_IDLE_WAIT_HAS_DEADLINE.store(deadline_ns.is_some(), Ordering::Relaxed);
+        INIT_IDLE_WAIT_WATCHES.store(idle == Some(IdleWait::WatchDeadline), Ordering::Relaxed);
     }
     if !waits && IDLE_HALTS_WHILE_INIT_WAITS.load(Ordering::Relaxed) != u64::MAX {
         IDLE_HALTS_WHILE_INIT_WAITS.store(0, Ordering::Relaxed);
@@ -740,8 +745,8 @@ pub(crate) fn on_idle_halt() {
     kernel_log_fmt(format_args!(
         "[KERN] idle thread halted {halts} times in a row while init pid={} waited with {}\n",
         init_pid().unwrap_or(0),
-        if INIT_IDLE_WAIT_HAS_DEADLINE.load(Ordering::Relaxed) {
-            "a deadline over 1 s away"
+        if INIT_IDLE_WAIT_WATCHES.load(Ordering::Relaxed) {
+            "only a watch deadline"
         } else {
             "no deadline"
         }
@@ -754,12 +759,16 @@ mod tests {
 
     #[cfg(clean_slate_system_init)]
     #[test]
-    fn a_wait_counts_as_idle_with_no_deadline_or_one_a_second_away() {
-        assert!(wait_is_idle(None, 5));
-        assert!(wait_is_idle(Some(11_000_000_000), 1_000_000_000));
-        assert!(wait_is_idle(Some(2_000_000_000), 1_000_000_000));
-        assert!(!wait_is_idle(Some(1_999_999_999), 1_000_000_000));
-        assert!(!wait_is_idle(Some(5), 10));
+    fn only_blocking_waits_without_work_due_are_idle() {
+        assert_eq!(IdleWait::of(None, false, false), Some(IdleWait::NoDeadline));
+        assert_eq!(IdleWait::of(None, false, true), Some(IdleWait::NoDeadline));
+        assert_eq!(
+            IdleWait::of(Some(9), false, true),
+            Some(IdleWait::WatchDeadline)
+        );
+        assert_eq!(IdleWait::of(Some(9), false, false), None);
+        assert_eq!(IdleWait::of(None, true, false), None);
+        assert_eq!(IdleWait::of(Some(9), true, true), None);
     }
 
     mod rule {
