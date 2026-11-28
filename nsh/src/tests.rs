@@ -302,12 +302,53 @@ fn a_registered_group_adds_commands_and_never_shadows_earlier_ones() {
 struct Hello;
 
 impl Programs for Hello {
-    fn run(&mut self, name: &str, args: &[String], out: &mut dyn Output) -> Option<Status> {
+    fn run(
+        &mut self,
+        name: &str,
+        args: &[String],
+        out: Option<&mut dyn Output>,
+        err: &mut dyn Output,
+    ) -> Option<Status> {
         (name == "hello").then(|| {
-            out.write_str(&alloc::format!("argv={args:?}\n"));
+            // What the program writes: to the file under `>`, else (here) beside the shell's.
+            let line = alloc::format!("argv={args:?}\n");
+            match out {
+                Some(out) => out.write_str(&line),
+                None => err.write_str(&line),
+            }
             5
         })
     }
+}
+
+#[test]
+fn a_redirected_program_writes_into_the_file_and_errors_stay_on_the_console() {
+    let mut sys = FakeKernel::new();
+    sys.grant_directory(0x48, 0x004D_0000);
+    let mut shell = Shell::with_programs(PID, Hello);
+    shell.state.home = Some(clean_slate_runtime::storage::Directory::new(
+        0x48,
+        0x004D_0000,
+    ));
+    assert_eq!(
+        run_with(&mut shell, &mut sys, "hello a > h1; echo $?"),
+        "5\n"
+    );
+    assert_eq!(run_with(&mut shell, &mut sys, "hello b >> h1"), "");
+    assert_eq!(
+        run_with(&mut shell, &mut sys, "cat h1"),
+        "argv=[\"a\"]\nargv=[\"b\"]\n"
+    );
+    assert_eq!(
+        run_with(&mut shell, &mut sys, "other > h2"),
+        "nsh: other: command not found\n"
+    );
+}
+
+fn run_with<P: Programs>(shell: &mut Shell<P>, sys: &mut FakeKernel, line: &str) -> String {
+    let mut out = Vec::new();
+    shell.run_line(line, sys, &mut out);
+    String::from_utf8(out).unwrap()
 }
 
 #[test]
@@ -427,6 +468,7 @@ fn a_session_ends_when_the_console_goes() {
 mod programs {
     use super::*;
     use crate::programs::{status_of, SpawnPrograms, CHILD_GRANTS, STATUS_CANNOT_RUN};
+    use clean_slate_native_abi::directory::DIRECTORY_MAX_ENTRY_BYTES;
     use clean_slate_native_abi::spawn::{ChildStatus, SpawnGrants};
 
     fn hello(args: &[Vec<u8>]) -> ChildStatus {
@@ -482,6 +524,152 @@ mod programs {
         let (out, status) = run_in(&mut shell, "nope");
         assert_eq!(out, "nsh: nope: command not found\n");
         assert_eq!(status, 127);
+    }
+
+    // #401: `>` on a program, over the fake kernel, whose console service answers each of
+    // the shell's requests in turn (`None`: a request with no answer, `END_CAPTURE`).
+
+    fn redirecting(
+        answers: &[Option<ConsoleEvent>],
+    ) -> (Shell<SpawnPrograms<FakeKernel>>, FakeKernel) {
+        let mut sys = FakeKernel::new();
+        sys.spawn_hold(SHELL_ROW);
+        sys.spawn_program("hello", hello);
+        let console = stream(&mut sys);
+        let answers: Vec<_> = answers
+            .iter()
+            .map(|answer| answer.map(|event| event.encode()))
+            .collect();
+        sys.server_answer(&answers);
+        let mut shell = Shell::with_programs(PID, SpawnPrograms::new(sys).with_console(console));
+        let mut home = FakeKernel::new();
+        home.grant_directory(0x48, 0x004D_0000);
+        shell.state.home = Some(clean_slate_runtime::storage::Directory::new(
+            0x48,
+            0x004D_0000,
+        ));
+        (shell, home)
+    }
+
+    fn captured(bytes: &[u8]) -> Option<ConsoleEvent> {
+        Some(ConsoleEvent::Captured(ConsoleBytes::new(bytes).unwrap()))
+    }
+
+    const CAPTURING: Option<ConsoleEvent> = Some(ConsoleEvent::Capturing);
+    const END: Option<ConsoleEvent> = Some(ConsoleEvent::CaptureEnd {
+        lost: false,
+        refused: false,
+    });
+    const READ: ConsoleRequest = ConsoleRequest::ReadCaptured { max: 62 };
+
+    /// Every console request the shell sent, in order.
+    fn requests(sys: &mut FakeKernel) -> Vec<ConsoleRequest> {
+        let mut frames = sys.server_answered().to_vec();
+        while let Some(frame) = sys.server_recv_frame() {
+            frames.push(frame);
+        }
+        frames
+            .iter()
+            .map(|frame| ConsoleRequest::decode(frame).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_redirected_program_is_captured_into_the_file_and_committed() {
+        let (mut shell, mut home) =
+            redirecting(&[CAPTURING, captured(b"hello: "), captured(b"a\n"), END]);
+        assert_eq!(run_with(&mut shell, &mut home, "hello a > h1"), "");
+        assert_eq!(shell.state.status, 0);
+        assert_eq!(run_with(&mut shell, &mut home, "cat h1"), "hello: a\n");
+        // One read per answer, and none left over for the session to trip on.
+        assert_eq!(
+            requests(&mut shell.programs.sys),
+            [ConsoleRequest::Capture, READ, READ, READ]
+        );
+        // The child got the console session only, as without `>`.
+        assert_eq!(shell.programs.sys.spawned()[0].2, CHILD_GRANTS);
+    }
+
+    #[test]
+    fn a_faulted_program_keeps_what_it_wrote_and_its_status() {
+        let (mut shell, mut home) = redirecting(&[CAPTURING, captured(b"partial"), END]);
+        assert_eq!(run_with(&mut shell, &mut home, "hello --fault >> f"), "");
+        assert_eq!(shell.state.status, 134);
+        assert_eq!(run_with(&mut shell, &mut home, "cat f"), "partial");
+    }
+
+    #[test]
+    fn lost_output_is_reported_and_the_rest_kept() {
+        let lost = Some(ConsoleEvent::CaptureEnd {
+            lost: true,
+            refused: false,
+        });
+        let (mut shell, mut home) = redirecting(&[CAPTURING, captured(b"x"), lost]);
+        assert_eq!(
+            run_with(&mut shell, &mut home, "hello > f"),
+            "nsh: hello: some of its output was lost\n"
+        );
+        assert_eq!(run_with(&mut shell, &mut home, "cat f"), "x");
+    }
+
+    #[test]
+    fn a_refused_capture_starts_nothing() {
+        let refused = Some(ConsoleEvent::CaptureEnd {
+            lost: false,
+            refused: true,
+        });
+        let (mut shell, mut home) = redirecting(&[refused]);
+        assert_eq!(
+            run_with(&mut shell, &mut home, "hello > f"),
+            "nsh: hello: cannot redirect its output\n"
+        );
+        assert_eq!(shell.state.status, STATUS_CANNOT_RUN);
+        assert!(shell.programs.sys.spawned().is_empty());
+    }
+
+    #[test]
+    fn output_past_the_file_limit_fails_the_redirection() {
+        let chunk = [b'z'; 62];
+        let chunks = DIRECTORY_MAX_ENTRY_BYTES as usize / chunk.len() + 1;
+        let mut answers = alloc::vec![CAPTURING];
+        answers.extend((0..chunks).map(|_| captured(&chunk)));
+        answers.push(END);
+        let (mut shell, mut home) = redirecting(&answers);
+        assert_eq!(
+            run_with(&mut shell, &mut home, "hello > big"),
+            alloc::format!("nsh: big: {}\n", crate::files::TOO_LARGE)
+        );
+        assert_eq!(shell.state.status, 1);
+        assert_eq!(run_with(&mut shell, &mut home, "cat big"), "");
+    }
+
+    #[test]
+    fn a_missing_program_ends_the_capture_and_is_not_found() {
+        let (mut shell, mut home) = redirecting(&[CAPTURING, None, END]);
+        assert_eq!(
+            run_with(&mut shell, &mut home, "nope > f"),
+            "nsh: nope: command not found\n"
+        );
+        assert_eq!(
+            requests(&mut shell.programs.sys),
+            [ConsoleRequest::Capture, ConsoleRequest::EndCapture, READ]
+        );
+    }
+
+    #[test]
+    fn without_a_console_stream_a_redirected_program_is_not_started() {
+        let mut shell = shell(SHELL_ROW);
+        let mut home = FakeKernel::new();
+        home.grant_directory(0x48, 0x004D_0000);
+        shell.state.home = Some(clean_slate_runtime::storage::Directory::new(
+            0x48,
+            0x004D_0000,
+        ));
+        assert_eq!(
+            run_with(&mut shell, &mut home, "hello > f"),
+            "nsh: hello: cannot redirect its output\n"
+        );
+        assert!(shell.programs.sys.spawned().is_empty());
     }
 
     #[test]

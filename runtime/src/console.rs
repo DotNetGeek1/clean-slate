@@ -87,6 +87,15 @@ pub enum Input {
     Empty,
 }
 
+/// What a [`ConsoleStream::receive_captured`] brought (#401).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Captured {
+    /// This many bytes were copied.
+    Bytes(usize),
+    /// The capture is over; `lost` when some output was dropped (or there was no capture).
+    End { lost: bool },
+}
+
 /// One console stream: the client end of a connection to the console service.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConsoleStream {
@@ -172,8 +181,76 @@ impl ConsoleStream {
             }
             ConsoleEvent::EndOfInput => Ok(Input::End),
             ConsoleEvent::NoInput => Ok(Input::Empty),
-            // Session output goes only to a front end.
-            ConsoleEvent::Output(_) => Err(Error::Failed(STATUS_EINVAL)),
+            // Session output goes only to a front end, capture events only to a capture.
+            ConsoleEvent::Output(_)
+            | ConsoleEvent::Capturing
+            | ConsoleEvent::Captured(_)
+            | ConsoleEvent::CaptureEnd { .. } => Err(Error::Failed(STATUS_EINVAL)),
+        }
+    }
+
+    /// Starts taking what the session's other writers write (#401): `Ok(false)` when the
+    /// service refuses (not a session stream, or another capture runs). Waits for the answer,
+    /// so nothing else may be outstanding on the stream.
+    pub fn capture<S: Syscalls>(self, sys: &mut S) -> Result<bool, Error> {
+        self.connection.send(
+            sys,
+            &ConsoleRequest::Capture.encode(),
+            None,
+            Deadline::NEVER,
+        )?;
+        let frame = self.connection.recv_frame(sys, Wait::FOREVER)?;
+        match ConsoleEvent::decode(&frame).map_err(|_| Error::Failed(STATUS_EINVAL))? {
+            ConsoleEvent::Capturing => Ok(true),
+            ConsoleEvent::CaptureEnd { .. } => Ok(false),
+            _ => Err(Error::Failed(STATUS_EINVAL)),
+        }
+    }
+
+    /// Asks for up to `max` captured bytes (at most [`CONSOLE_FRAME_PAYLOAD`]); take the answer
+    /// with [`Self::receive_captured`].
+    pub fn request_captured<S: Syscalls>(self, sys: &mut S, max: usize) -> Result<(), Error> {
+        let max = max.min(CONSOLE_FRAME_PAYLOAD);
+        if max == 0 {
+            return Err(Error::Failed(STATUS_EINVAL));
+        }
+        self.connection.send(
+            sys,
+            &ConsoleRequest::ReadCaptured { max: max as u8 }.encode(),
+            None,
+            Deadline::NEVER,
+        )
+    }
+
+    /// Stops the capture; the reads after it get what is left, then [`Captured::End`].
+    pub fn end_capture<S: Syscalls>(self, sys: &mut S) -> Result<(), Error> {
+        self.connection.send(
+            sys,
+            &ConsoleRequest::EndCapture.encode(),
+            None,
+            Deadline::NEVER,
+        )
+    }
+
+    /// The answer to the last [`Self::request_captured`], copied into `out`.
+    pub fn receive_captured<S: Syscalls>(
+        self,
+        sys: &mut S,
+        out: &mut [u8],
+        wait: Wait,
+    ) -> Result<Captured, Error> {
+        let frame = self.connection.recv_frame(sys, wait)?;
+        match ConsoleEvent::decode(&frame).map_err(|_| Error::Failed(STATUS_EINVAL))? {
+            ConsoleEvent::Captured(bytes) => {
+                let bytes = bytes.as_slice();
+                let count = bytes.len().min(out.len());
+                out[..count].copy_from_slice(&bytes[..count]);
+                Ok(Captured::Bytes(count))
+            }
+            ConsoleEvent::CaptureEnd { lost, refused } => Ok(Captured::End {
+                lost: lost || refused,
+            }),
+            _ => Err(Error::Failed(STATUS_EINVAL)),
         }
     }
 

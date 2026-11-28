@@ -712,6 +712,7 @@ pub const MONITOR_SERVICE_SPEC: ServiceSpec = ServiceSpec {
     memory_pages: 0,
     launch_name: Some("monitor"),
     start: Start::OnRequest,
+    liveness: Liveness::Off,
 };
 
 /// The bare desktop profile (`q0-bare`, `q1-bare`): the five system rows followed by the three

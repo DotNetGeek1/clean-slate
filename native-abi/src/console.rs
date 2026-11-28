@@ -53,6 +53,33 @@
 //! while another front end is attached, or a front-end request before `ATTACH` is refused by
 //! closing the connection.
 //!
+//! # Capturing a program's output (#401)
+//!
+//! A session stream may take the output of the session's other writers for a while, so a shell
+//! can send a program's output to a file (`hello > h1`) instead of the front end:
+//!
+//! | Byte | `CAPTURE` | `READ_CAPTURED` | `END_CAPTURE` |
+//! |------|-----------|-----------------|---------------|
+//! | 0 | [`CONSOLE_REQUEST_CAPTURE`] | [`CONSOLE_REQUEST_READ_CAPTURED`] | [`CONSOLE_REQUEST_END_CAPTURE`] |
+//! | 1 | 0 | 0 | 0 |
+//! | 2.. | zero | byte 2: most bytes wanted | zero |
+//!
+//! `CAPTURE` is answered with [`CONSOLE_EVENT_CAPTURING`], or with [`CONSOLE_EVENT_CAPTURE_END`]
+//! carrying [`CONSOLE_CAPTURE_REFUSED`] when the stream is not a session stream or another
+//! capture is running. From then on, what any other pid writes on a session stream is kept for
+//! the capturing stream, not framed on serial and not shown to the front end; the capturer's own
+//! writes are shown as before. `READ_CAPTURED` is answered with one
+//! [`CONSOLE_EVENT_CAPTURED`] event (same layout as `INPUT`) once there is captured output.
+//! `END_CAPTURE` stops capturing; once what was kept is read, the next `READ_CAPTURED` is
+//! answered with `CAPTURE_END`, whose byte 1 holds [`CONSOLE_CAPTURE_LOST`] if output was
+//! dropped because the service's capture buffer was full. A capture ends with its stream.
+//! The port delivers requests in order across connections, so a `CAPTURE` sent before a
+//! program is started is in force before that program's first write, and an `END_CAPTURE` sent
+//! after it has ended comes after its last.
+//!
+//! Capturing gives no authority: the capturer reads only what the session's members wrote,
+//! which the front end could read anyway, and nothing it writes changes.
+//!
 //! Other request and event bytes are reserved (dead keys and compose and window size come
 //! later); a service refuses an unknown request by closing the stream.
 //!
@@ -127,6 +154,9 @@ pub const CONSOLE_REQUEST_ATTACH: u8 = 3;
 pub const CONSOLE_REQUEST_READ_OUTPUT: u8 = 4;
 pub const CONSOLE_REQUEST_FEED: u8 = 5;
 pub const CONSOLE_REQUEST_FEED_END: u8 = 6;
+pub const CONSOLE_REQUEST_CAPTURE: u8 = 7;
+pub const CONSOLE_REQUEST_READ_CAPTURED: u8 = 8;
+pub const CONSOLE_REQUEST_END_CAPTURE: u8 = 9;
 /// `READ` flag: answer at once, with [`CONSOLE_EVENT_NO_INPUT`] when there is no input.
 pub const CONSOLE_READ_NONBLOCK: u8 = 1;
 
@@ -135,6 +165,16 @@ pub const CONSOLE_EVENT_END_OF_INPUT: u8 = 2;
 pub const CONSOLE_EVENT_NO_INPUT: u8 = 3;
 /// The session's output, for its front end.
 pub const CONSOLE_EVENT_OUTPUT: u8 = 4;
+/// A `CAPTURE` took effect.
+pub const CONSOLE_EVENT_CAPTURING: u8 = 5;
+/// Captured output, answering `READ_CAPTURED`.
+pub const CONSOLE_EVENT_CAPTURED: u8 = 6;
+/// The capture is over (or never started); byte 1 holds `CONSOLE_CAPTURE_*` flags.
+pub const CONSOLE_EVENT_CAPTURE_END: u8 = 7;
+/// `CAPTURE_END` flag: some captured output was dropped.
+pub const CONSOLE_CAPTURE_LOST: u8 = 1;
+/// `CAPTURE_END` flag: the `CAPTURE` was refused.
+pub const CONSOLE_CAPTURE_REFUSED: u8 = 2;
 
 type Frame = [u8; PORT_FRAME_BYTES];
 
@@ -205,6 +245,18 @@ fn zero_after(frame: &Frame, from: usize) -> Result<(), ConsoleFrameError> {
     }
 }
 
+/// Byte 2 of a `READ_OUTPUT` or `READ_CAPTURED`, which has no flags.
+fn read_max(frame: &Frame) -> Result<u8, ConsoleFrameError> {
+    if frame[1] != 0 {
+        return Err(ConsoleFrameError::UnknownFlags);
+    }
+    let max = frame[2];
+    if max == 0 || usize::from(max) > CONSOLE_FRAME_PAYLOAD {
+        return Err(ConsoleFrameError::Length);
+    }
+    zero_after(frame, 3).map(|()| max)
+}
+
 /// A client's request on its stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConsoleRequest {
@@ -223,6 +275,14 @@ pub enum ConsoleRequest {
     Feed(ConsoleBytes),
     /// The front end's end of input.
     FeedEnd,
+    /// Take the session's other writers' output (#401).
+    Capture,
+    /// Up to `max` bytes of captured output.
+    ReadCaptured {
+        max: u8,
+    },
+    /// Stop capturing.
+    EndCapture,
 }
 
 impl ConsoleRequest {
@@ -244,6 +304,13 @@ impl ConsoleRequest {
             }
             Self::Feed(bytes) => bytes.encode_into(CONSOLE_REQUEST_FEED),
             Self::FeedEnd => kind_only(CONSOLE_REQUEST_FEED_END),
+            Self::Capture => kind_only(CONSOLE_REQUEST_CAPTURE),
+            Self::ReadCaptured { max } => {
+                let mut frame = kind_only(CONSOLE_REQUEST_READ_CAPTURED);
+                frame[2] = *max;
+                frame
+            }
+            Self::EndCapture => kind_only(CONSOLE_REQUEST_END_CAPTURE),
         }
     }
 
@@ -268,16 +335,10 @@ impl ConsoleRequest {
                 })
             }
             CONSOLE_REQUEST_ATTACH => zero_after(frame, 1).map(|()| Self::Attach),
-            CONSOLE_REQUEST_READ_OUTPUT => {
-                if frame[1] != 0 {
-                    return Err(ConsoleFrameError::UnknownFlags);
-                }
-                let max = frame[2];
-                if max == 0 || usize::from(max) > CONSOLE_FRAME_PAYLOAD {
-                    return Err(ConsoleFrameError::Length);
-                }
-                zero_after(frame, 3).map(|()| Self::ReadOutput { max })
-            }
+            CONSOLE_REQUEST_READ_OUTPUT => read_max(frame).map(|max| Self::ReadOutput { max }),
+            CONSOLE_REQUEST_CAPTURE => zero_after(frame, 1).map(|()| Self::Capture),
+            CONSOLE_REQUEST_READ_CAPTURED => read_max(frame).map(|max| Self::ReadCaptured { max }),
+            CONSOLE_REQUEST_END_CAPTURE => zero_after(frame, 1).map(|()| Self::EndCapture),
             CONSOLE_REQUEST_FEED => ConsoleBytes::decode_from(frame).map(Self::Feed),
             CONSOLE_REQUEST_FEED_END => zero_after(frame, 1).map(|()| Self::FeedEnd),
             _ => Err(ConsoleFrameError::UnknownKind),
@@ -293,6 +354,15 @@ pub enum ConsoleEvent {
     NoInput,
     /// Session output, answering a front end's `READ_OUTPUT`.
     Output(ConsoleBytes),
+    /// A `CAPTURE` took effect.
+    Capturing,
+    /// Captured output, answering `READ_CAPTURED`.
+    Captured(ConsoleBytes),
+    /// The capture is over, or the `CAPTURE` was refused.
+    CaptureEnd {
+        lost: bool,
+        refused: bool,
+    },
 }
 
 impl ConsoleEvent {
@@ -303,6 +373,13 @@ impl ConsoleEvent {
             Self::EndOfInput => frame[0] = CONSOLE_EVENT_END_OF_INPUT,
             Self::NoInput => frame[0] = CONSOLE_EVENT_NO_INPUT,
             Self::Output(bytes) => return bytes.encode_into(CONSOLE_EVENT_OUTPUT),
+            Self::Capturing => frame[0] = CONSOLE_EVENT_CAPTURING,
+            Self::Captured(bytes) => return bytes.encode_into(CONSOLE_EVENT_CAPTURED),
+            Self::CaptureEnd { lost, refused } => {
+                frame[0] = CONSOLE_EVENT_CAPTURE_END;
+                frame[1] = if *lost { CONSOLE_CAPTURE_LOST } else { 0 }
+                    | if *refused { CONSOLE_CAPTURE_REFUSED } else { 0 };
+            }
         }
         frame
     }
@@ -320,6 +397,18 @@ impl ConsoleEvent {
             CONSOLE_EVENT_END_OF_INPUT => empty(Self::EndOfInput),
             CONSOLE_EVENT_NO_INPUT => empty(Self::NoInput),
             CONSOLE_EVENT_OUTPUT => ConsoleBytes::decode_from(frame).map(Self::Output),
+            CONSOLE_EVENT_CAPTURING => empty(Self::Capturing),
+            CONSOLE_EVENT_CAPTURED => ConsoleBytes::decode_from(frame).map(Self::Captured),
+            CONSOLE_EVENT_CAPTURE_END => {
+                let flags = frame[1];
+                if flags & !(CONSOLE_CAPTURE_LOST | CONSOLE_CAPTURE_REFUSED) != 0 {
+                    return Err(ConsoleFrameError::UnknownFlags);
+                }
+                zero_after(frame, 2).map(|()| Self::CaptureEnd {
+                    lost: flags & CONSOLE_CAPTURE_LOST != 0,
+                    refused: flags & CONSOLE_CAPTURE_REFUSED != 0,
+                })
+            }
             _ => Err(ConsoleFrameError::UnknownKind),
         }
     }
@@ -345,6 +434,9 @@ mod tests {
             ConsoleRequest::ReadOutput { max: 62 },
             ConsoleRequest::Feed(ConsoleBytes::new(b"ls\n").unwrap()),
             ConsoleRequest::FeedEnd,
+            ConsoleRequest::Capture,
+            ConsoleRequest::ReadCaptured { max: 62 },
+            ConsoleRequest::EndCapture,
         ] {
             assert_eq!(ConsoleRequest::decode(&request.encode()), Ok(request));
         }
@@ -385,6 +477,20 @@ mod tests {
             ConsoleEvent::EndOfInput,
             ConsoleEvent::NoInput,
             ConsoleEvent::Output(ConsoleBytes::new(b"\x1b[1m~ # ").unwrap()),
+            ConsoleEvent::Capturing,
+            ConsoleEvent::Captured(ConsoleBytes::new(b"hello: a\n").unwrap()),
+            ConsoleEvent::CaptureEnd {
+                lost: false,
+                refused: false,
+            },
+            ConsoleEvent::CaptureEnd {
+                lost: true,
+                refused: false,
+            },
+            ConsoleEvent::CaptureEnd {
+                lost: false,
+                refused: true,
+            },
         ] {
             assert_eq!(ConsoleEvent::decode(&event.encode()), Ok(event));
         }
@@ -404,6 +510,38 @@ mod tests {
         assert_eq!(
             ConsoleRequest::decode(&frame),
             Err(ConsoleFrameError::Length)
+        );
+    }
+
+    #[test]
+    fn capture_frames_refuse_stray_bytes() {
+        let mut end = ConsoleEvent::CaptureEnd {
+            lost: true,
+            refused: false,
+        }
+        .encode();
+        end[1] = 4;
+        assert_eq!(
+            ConsoleEvent::decode(&end),
+            Err(ConsoleFrameError::UnknownFlags)
+        );
+        end[1] = CONSOLE_CAPTURE_LOST;
+        end[2] = 1;
+        assert_eq!(
+            ConsoleEvent::decode(&end),
+            Err(ConsoleFrameError::ReservedNonZero)
+        );
+        let mut read = ConsoleRequest::ReadCaptured { max: 8 }.encode();
+        read[2] = CONSOLE_FRAME_PAYLOAD as u8 + 1;
+        assert_eq!(
+            ConsoleRequest::decode(&read),
+            Err(ConsoleFrameError::Length)
+        );
+        let mut capture = ConsoleRequest::Capture.encode();
+        capture[5] = 1;
+        assert_eq!(
+            ConsoleRequest::decode(&capture),
+            Err(ConsoleFrameError::ReservedNonZero)
         );
     }
 
@@ -432,7 +570,7 @@ mod tests {
             Err(ConsoleFrameError::Length)
         );
         let mut unknown = [0u8; PORT_FRAME_BYTES];
-        unknown[0] = 9;
+        unknown[0] = 10;
         assert_eq!(
             ConsoleRequest::decode(&unknown),
             Err(ConsoleFrameError::UnknownKind)

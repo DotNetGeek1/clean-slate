@@ -68,7 +68,10 @@ pub extern "C" fn _start() -> ! {
     });
     // #389: a name no builtin has is started from the kernel's program table, in the console
     // session, and waited for.
-    let mut shell = Shell::with_programs(boot.self_pid, SpawnPrograms::new(Kernel));
+    let mut shell = Shell::with_programs(
+        boot.self_pid,
+        SpawnPrograms::new(Kernel).with_console(stream),
+    );
     shell.state.home = home;
     shell
         .state
