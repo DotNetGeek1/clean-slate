@@ -1041,6 +1041,13 @@ where
             service.0
         ));
         if self.supervisor.stop(service).is_err() {
+            // #375: the instance may have ended on its own just before the stop (the terminal's
+            // shell hangs up once the terminal is gone), with its lifecycle message still
+            // queued. Then it is down already, and how it ended is its stop outcome.
+            self.handle_messages(service, now);
+            if !self.stoppable(index) {
+                return;
+            }
             let _ = self.emit(format_args!(
                 "[INIT] stop {} refused service={}; terminating",
                 slot.spec.name(),
