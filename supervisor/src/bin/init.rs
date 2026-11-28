@@ -140,8 +140,15 @@ pub extern "C" fn _start() -> ! {
         } else {
             init.next_deadline().map_or(Deadline::NEVER, Deadline::at)
         };
+        // #376: a liveness watch's deadline is not work, so the kernel may count it as idle.
+        let watching = !more && init.next_deadline_only_watches();
         more = false;
-        let woke = match work_set.wait(&mut Kernel, WAKE_MASK, Wait::Until(deadline)) {
+        let waited = if watching {
+            work_set.wait_watching(&mut Kernel, WAKE_MASK, deadline)
+        } else {
+            work_set.wait(&mut Kernel, WAKE_MASK, Wait::Until(deadline))
+        };
+        let woke = match waited {
             Ok(bits) => bits,
             // After a bounded drain the leftovers' bits were cleared, so look again anyway.
             Err(Error::TimedOut) if deadline == Deadline::at(1) => WAKE_MASK,

@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use crate::guest_reboot::GuestRebootDetector;
 use crate::m7_fixture::{FixtureCounts, M7FixturePeer};
-use crate::marker_spec::{first_guest_failure, first_guest_failure_in_bytes};
+use crate::marker_spec::{first_guest_failure, GuestFailureScan};
 use crate::serial_input_lane::{accept_serial, find, spawn_serial_reader, tail, SerialEvent};
 use crate::system_boot::{
     ensure_data_disk, field, number, start_shell_fixture_peer, system_vm_config,
@@ -51,6 +51,9 @@ const STEP_TIMEOUT: Duration = Duration::from_secs(60);
 const HOOK_BYTES: u64 = 4;
 /// Lines that fail the run wherever they appear, besides any guest failure line. `[HOOK]` lines
 /// come only from the `system-test-hooks` build, which this default-image lane must never be.
+/// The most serial bytes one turn of the drive loop takes before it checks progress.
+const MAX_RECEIVE_BYTES: usize = 64 * 1024;
+
 const FORBIDDEN: [&str; 3] = ["[INIT] gave up", "[INIT] not starting", "[HOOK]"];
 
 /// What a step must produce.
@@ -635,6 +638,9 @@ fn drive(
 
     let mut transcript = Vec::new();
     let mut reboot_detector = GuestRebootDetector::default();
+    let mut failures = GuestFailureScan::default();
+    // How much of the transcript the forbidden-text search has covered.
+    let mut forbidden_scanned: usize = 0;
     let mut boundaries: Vec<Boundary> = Vec::new();
     let mut state: Option<(u64, Shell)> = None;
     let mut step_started = Instant::now();
@@ -646,12 +652,28 @@ fn drive(
         )))
     };
     loop {
-        match rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(SerialEvent::Bytes(bytes)) => {
-                print!("{}", String::from_utf8_lossy(&bytes));
-                let _ = std::io::stdout().flush();
-                transcript.extend_from_slice(&bytes);
+        // Everything the reader has queued is taken in one turn, and the scans below cover only
+        // what is new: per-chunk rescans of the whole transcript fell behind the guest under
+        // load (as in #349), and a guest whose serial output is not read stops taking input.
+        let received_from = transcript.len();
+        let mut event = rx.recv_timeout(Duration::from_millis(50));
+        while let Ok(SerialEvent::Bytes(bytes)) = &event {
+            transcript.extend_from_slice(bytes);
+            if transcript.len() - received_from >= MAX_RECEIVE_BYTES {
+                break;
             }
+            event = match rx.try_recv() {
+                Ok(next) => Ok(next),
+                Err(mpsc::TryRecvError::Empty) => Err(mpsc::RecvTimeoutError::Timeout),
+                Err(mpsc::TryRecvError::Disconnected) => Err(mpsc::RecvTimeoutError::Disconnected),
+            };
+        }
+        if transcript.len() > received_from {
+            print!("{}", String::from_utf8_lossy(&transcript[received_from..]));
+            let _ = std::io::stdout().flush();
+        }
+        match event {
+            Ok(SerialEvent::Bytes(_)) => {}
             Ok(SerialEvent::Closed) => {
                 let qemu = qemu_state(&mut child)?;
                 return fail(
@@ -674,11 +696,14 @@ fn drive(
         if let Some(reboot) = reboot_detector.observe(&transcript) {
             return fail(&transcript, reboot);
         }
-        if let Some(failure) = first_guest_failure_in_bytes(&transcript, false) {
+        if let Some(failure) = failures.next_in(&transcript) {
             return fail(&transcript, format!("{failure:?} printed"));
         }
+        let longest_forbidden = FORBIDDEN.iter().map(|text| text.len()).max().unwrap_or(1);
+        let fresh = &transcript[forbidden_scanned.saturating_sub(longest_forbidden - 1)..];
+        forbidden_scanned = transcript.len();
         for forbidden in FORBIDDEN {
-            if find(&transcript, forbidden.as_bytes()).is_some() {
+            if find(fresh, forbidden.as_bytes()).is_some() {
                 return fail(&transcript, format!("{forbidden:?} printed"));
             }
         }

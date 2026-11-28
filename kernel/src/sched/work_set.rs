@@ -15,7 +15,7 @@ use clean_slate_native_abi::status::{
 };
 use clean_slate_native_abi::work_set::{
     WORK_SET_BITS, WORK_SET_OP_CREATE, WORK_SET_OP_DESTROY, WORK_SET_OP_NOW, WORK_SET_OP_WAIT,
-    WORK_SET_WAIT_NONBLOCK,
+    WORK_SET_WAIT_FLAGS, WORK_SET_WAIT_NONBLOCK, WORK_SET_WAIT_WATCH,
 };
 use clean_slate_native_abi::WorkSetId;
 
@@ -380,6 +380,9 @@ struct WaitArgs {
     mask: u32,
     deadline_ns: Option<u64>,
     nonblock: bool,
+    /// `WORK_SET_WAIT_WATCH`: the deadline only watches (#376).
+    #[cfg_attr(not(clean_slate_system_init), allow(dead_code))]
+    watch: bool,
 }
 
 fn decode_wait(frame: &SyscallContext) -> Result<WaitArgs, WorkSetError> {
@@ -388,7 +391,7 @@ fn decode_wait(frame: &SyscallContext) -> Result<WaitArgs, WorkSetError> {
         .ok()
         .filter(|mask| *mask != 0)
         .ok_or(WorkSetError::Invalid)?;
-    if frame.r8 & !WORK_SET_WAIT_NONBLOCK != 0 {
+    if frame.r8 & !WORK_SET_WAIT_FLAGS != 0 {
         return Err(WorkSetError::Invalid);
     }
     let deadline_ns = (frame.r10 != 0).then_some(frame.r10);
@@ -400,6 +403,7 @@ fn decode_wait(frame: &SyscallContext) -> Result<WaitArgs, WorkSetError> {
         mask,
         deadline_ns,
         nonblock: frame.r8 & WORK_SET_WAIT_NONBLOCK != 0,
+        watch: frame.r8 & WORK_SET_WAIT_WATCH != 0,
     })
 }
 
@@ -442,7 +446,7 @@ fn handle_wait(frame: &mut SyscallContext, holder: HolderId) -> u64 {
         #[cfg(clean_slate_system_init)]
         crate::service::system_init::observe_init_wait(
             holder.0,
-            args.deadline_ns.is_none() && !args.nonblock,
+            crate::service::system_init::IdleWait::of(args.deadline_ns, args.nonblock, args.watch),
             matches!(rax, BlockCheck::Block),
         );
         rax
@@ -686,6 +690,18 @@ mod tests {
             wait_step_rax(Err(WorkSetError::Stale)),
             BlockCheck::Ready(STATUS_ESTALE)
         );
+    }
+
+    #[test]
+    fn wait_accepts_the_watch_flag_and_refuses_unknown_flags() {
+        let id = WorkSetId::new(0, 1).unwrap().encode();
+        let decode = |r8| decode_wait(&now_frame(id, 1, 0, r8));
+        let plain = decode(0).ok().unwrap();
+        assert!(!plain.nonblock && !plain.watch);
+        let watch = decode(WORK_SET_WAIT_WATCH).ok().unwrap();
+        assert!(!watch.nonblock && watch.watch);
+        assert!(decode(WORK_SET_WAIT_FLAGS).ok().unwrap().nonblock);
+        assert!(matches!(decode(4), Err(WorkSetError::Invalid)));
     }
 
     fn now_frame(rsi: u64, rdx: u64, r10: u64, r8: u64) -> SyscallContext {

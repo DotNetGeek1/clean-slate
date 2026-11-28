@@ -669,34 +669,67 @@ fn init_lifecycle_scope_is(
     scope.services().len() == manifest.len() && manifest.iter().all(|spec| scope.covers(spec.id))
 }
 
-/// Idle halts in a row, while init waits with no deadline, before the kernel reports that the
+/// Idle halts in a row, while init waits idle, before the kernel reports that the
 /// idle thread runs once boot has settled.
 #[cfg(clean_slate_system_init)]
 const IDLE_EVIDENCE_HALTS: u64 = 16;
 
-/// Halts counted since init last started a wait with no deadline; `u64::MAX` once reported.
+/// Halts counted since init last started an idle wait; `u64::MAX` once reported.
 #[cfg(clean_slate_system_init)]
 static IDLE_HALTS_WHILE_INIT_WAITS: AtomicU64 = AtomicU64::new(0);
 #[cfg(clean_slate_system_init)]
 static INIT_WAITS_WITHOUT_DEADLINE: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
+/// Whether init's current idle wait has a watch deadline, for the evidence line.
+#[cfg(clean_slate_system_init)]
+static INIT_IDLE_WAIT_WATCHES: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// A wait that, if it blocks, shows init has nothing to do until a message arrives.
+#[cfg(clean_slate_system_init)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IdleWait {
+    NoDeadline,
+    /// A `WORK_SET_WAIT_WATCH` deadline (#376): init's liveness watch, not work due.
+    WatchDeadline,
+}
+
+#[cfg(clean_slate_system_init)]
+impl IdleWait {
+    pub(crate) const fn of(deadline_ns: Option<u64>, nonblock: bool, watch: bool) -> Option<Self> {
+        match (nonblock, deadline_ns, watch) {
+            (true, _, _) => None,
+            (false, None, _) => Some(Self::NoDeadline),
+            (false, Some(_), true) => Some(Self::WatchDeadline),
+            (false, Some(_), false) => None,
+        }
+    }
+}
 
 /// Called by every `LIFECYCLE_WAIT` readiness check.
 #[cfg(clean_slate_system_init)]
 pub(crate) fn observe_lifecycle_wait(caller_pid: u64, deadline_ns: Option<u64>, blocks: bool) {
-    observe_init_wait(caller_pid, deadline_ns.is_none(), blocks);
+    observe_init_wait(
+        caller_pid,
+        deadline_ns.is_none().then_some(IdleWait::NoDeadline),
+        blocks,
+    );
 }
 
 /// Called by every `LIFECYCLE_WAIT` and `WORK_SET` `WAIT` readiness check (#237: init sleeps
 /// in its work set, which its lifecycle messages and launcher requests both wake). Init
-/// blocking with no deadline means it has nothing to do until one of them arrives.
+/// blocking with no deadline, or with only its liveness watch's (#376), means it has nothing to
+/// do until one of them arrives.
 #[cfg(clean_slate_system_init)]
-pub(crate) fn observe_init_wait(caller_pid: u64, no_deadline: bool, blocks: bool) {
+pub(crate) fn observe_init_wait(caller_pid: u64, idle: Option<IdleWait>, blocks: bool) {
     if init_pid() != Some(caller_pid) {
         return;
     }
-    let waits = blocks && no_deadline;
+    let waits = blocks && idle.is_some();
     INIT_WAITS_WITHOUT_DEADLINE.store(waits, Ordering::Relaxed);
+    if waits {
+        INIT_IDLE_WAIT_WATCHES.store(idle == Some(IdleWait::WatchDeadline), Ordering::Relaxed);
+    }
     if !waits && IDLE_HALTS_WHILE_INIT_WAITS.load(Ordering::Relaxed) != u64::MAX {
         IDLE_HALTS_WHILE_INIT_WAITS.store(0, Ordering::Relaxed);
     }
@@ -719,14 +752,33 @@ pub(crate) fn on_idle_halt() {
     }
     IDLE_HALTS_WHILE_INIT_WAITS.store(u64::MAX, Ordering::Relaxed);
     kernel_log_fmt(format_args!(
-        "[KERN] idle thread halted {halts} times in a row while init pid={} waited with no deadline\n",
-        init_pid().unwrap_or(0)
+        "[KERN] idle thread halted {halts} times in a row while init pid={} waited with {}\n",
+        init_pid().unwrap_or(0),
+        if INIT_IDLE_WAIT_WATCHES.load(Ordering::Relaxed) {
+            "only a watch deadline"
+        } else {
+            "no deadline"
+        }
     ));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(clean_slate_system_init)]
+    #[test]
+    fn only_blocking_waits_without_work_due_are_idle() {
+        assert_eq!(IdleWait::of(None, false, false), Some(IdleWait::NoDeadline));
+        assert_eq!(IdleWait::of(None, false, true), Some(IdleWait::NoDeadline));
+        assert_eq!(
+            IdleWait::of(Some(9), false, true),
+            Some(IdleWait::WatchDeadline)
+        );
+        assert_eq!(IdleWait::of(Some(9), false, false), None);
+        assert_eq!(IdleWait::of(None, true, false), None);
+        assert_eq!(IdleWait::of(Some(9), true, true), None);
+    }
 
     mod rule {
         include!(concat!(
@@ -862,6 +914,7 @@ mod tests {
             "on_service_launched",
             "on_service_ready",
             "on_idle",
+            "health_report_muted",
         ];
         for name in exported {
             assert!(entry_points.contains(name), "no gated call to {name}");

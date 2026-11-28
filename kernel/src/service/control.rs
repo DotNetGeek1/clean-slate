@@ -11,6 +11,7 @@ use crate::service::grants::{apply_instance_grants, GraphicsRole, InstanceGrantA
 use crate::service::lifecycle_wait::wake_lifecycle_waiters;
 use crate::service::spawn::{launch_builtin_service, LaunchContext};
 use crate::sync::global_cell::GlobalCell;
+use clean_slate_native_abi::service_health::{encode_event_status, HEALTH_STATUS_UNHEALTHY};
 use clean_slate_native_abi::service_stop::{
     stop_deadline_after, SERVICE_STOP_GRACE_NS, STOP_EXIT_STATUS_DEADLINE,
 };
@@ -132,6 +133,15 @@ pub(crate) enum ServiceReadyRefusal {
     NotStarting,
 }
 
+/// Why a `SERVICE_HEALTH` report was refused. A refusal changes nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ServiceHealthRefusal {
+    /// The caller is not the live instance of a declared service.
+    NotAServiceInstance,
+    /// The caller's instance is not running.
+    NotRunning,
+}
+
 pub(crate) struct ServiceLifecycleController {
     services: [ServiceRecord; SERVICE_REGISTRY_CAPACITY],
     pending: [Option<LifecycleEvent>; SERVICE_PENDING_EVENTS],
@@ -140,6 +150,12 @@ pub(crate) struct ServiceLifecycleController {
     /// `pending` so an accepted report never depends on queue space. A newer instance's
     /// report replaces an older one still unpolled.
     ready_pending: [Option<LifecycleEvent>; SERVICE_REGISTRY_CAPACITY],
+    /// #376: the latest `SERVICE_HEALTH` message per service, indexed like `services` and kept
+    /// out of `pending` like the ready messages. A newer report replaces one still unpolled.
+    /// `status_code` holds the bare status until the poll packs the report's age in.
+    health_pending: [Option<LifecycleEvent>; SERVICE_REGISTRY_CAPACITY],
+    /// When each held health report was made, monotonic ns (0 without a clock).
+    health_reported_ns: [u64; SERVICE_REGISTRY_CAPACITY],
     /// #373 stop notices, indexed like `services`.
     stops: [StopNotice; SERVICE_REGISTRY_CAPACITY],
     next_scheduler_slot: usize,
@@ -157,6 +173,8 @@ impl ServiceLifecycleController {
             pending: [None; SERVICE_PENDING_EVENTS],
             pending_count: 0,
             ready_pending: [None; SERVICE_REGISTRY_CAPACITY],
+            health_pending: [None; SERVICE_REGISTRY_CAPACITY],
+            health_reported_ns: [0; SERVICE_REGISTRY_CAPACITY],
             stops: [StopNotice::NONE; SERVICE_REGISTRY_CAPACITY],
             next_scheduler_slot: 0,
             kernel_root_frame: 0,
@@ -173,6 +191,8 @@ impl ServiceLifecycleController {
         self.pending = [None; SERVICE_PENDING_EVENTS];
         self.pending_count = 0;
         self.ready_pending = [None; SERVICE_REGISTRY_CAPACITY];
+        self.health_pending = [None; SERVICE_REGISTRY_CAPACITY];
+        self.health_reported_ns = [0; SERVICE_REGISTRY_CAPACITY];
         self.stops = [StopNotice::NONE; SERVICE_REGISTRY_CAPACITY];
         self.next_scheduler_slot = 0;
     }
@@ -258,9 +278,10 @@ impl ServiceLifecycleController {
         self.push_pending(event)
     }
 
-    /// The next message for `service`: its queued event or its ready message, whichever names
-    /// the older instance. For the same instance the ready message goes first, since an
-    /// instance reports ready before it can exit or fault.
+    /// The next message for `service`: its queued event, its ready message or its health
+    /// message, whichever names the oldest instance. For the same instance the ready message
+    /// goes first and the health message second: an instance reports ready before it may report
+    /// health (only a running instance may), and both before it can exit or fault.
     pub(crate) fn poll_pending_event(
         &mut self,
         service: ServiceId,
@@ -269,27 +290,39 @@ impl ServiceLifecycleController {
             .pending
             .iter()
             .position(|entry| entry.is_some_and(|event| event.instance.service == service));
-        let ready = self
-            .service_index(service)
-            .filter(|&index| self.ready_pending[index].is_some());
-        let take_ready = match (queued, ready) {
-            (_, None) => false,
-            (None, Some(_)) => true,
-            (Some(queued), Some(ready)) => {
-                let queued_generation = self.pending[queued].map(|event| event.instance.generation);
-                let ready_generation =
-                    self.ready_pending[ready].map(|event| event.instance.generation);
-                ready_generation <= queued_generation
+        let index = self.service_index(service);
+        let generation_of =
+            |entry: Option<LifecycleEvent>| entry.map(|event| event.instance.generation);
+        // Lower sorts first: (generation, rank).
+        let mut candidates = [
+            index
+                .and_then(|index| generation_of(self.ready_pending[index]))
+                .map(|generation| (generation, 0u8)),
+            index
+                .and_then(|index| generation_of(self.health_pending[index]))
+                .map(|generation| (generation, 1u8)),
+            queued
+                .and_then(|queued| generation_of(self.pending[queued]))
+                .map(|generation| (generation, 2u8)),
+        ];
+        candidates.sort_unstable_by(|a, b| match (a, b) {
+            (Some(a), Some(b)) => a.cmp(b),
+            (Some(_), None) => core::cmp::Ordering::Less,
+            (None, Some(_)) => core::cmp::Ordering::Greater,
+            (None, None) => core::cmp::Ordering::Equal,
+        });
+        match (candidates[0].map(|(_, rank)| rank), index, queued) {
+            (Some(0), Some(index), _) => Ok(self.ready_pending[index].take()),
+            (Some(1), Some(index), _) => {
+                let now_ns = crate::time::tsc_hz().map(|_| crate::time::monotonic_ns());
+                Ok(self.take_health_report(index, now_ns))
             }
-        };
-        if take_ready {
-            return Ok(ready.and_then(|index| self.ready_pending[index].take()));
+            (Some(2), _, Some(queued)) => {
+                self.pending_count = self.pending_count.saturating_sub(1);
+                Ok(self.pending[queued].take())
+            }
+            _ => Ok(None),
         }
-        let Some(queued) = queued else {
-            return Ok(None);
-        };
-        self.pending_count = self.pending_count.saturating_sub(1);
-        Ok(self.pending[queued].take())
     }
 
     pub(crate) fn poll_pending_event_authorized(
@@ -322,6 +355,11 @@ impl ServiceLifecycleController {
             .pending
             .iter()
             .chain(self.ready_pending.iter())
+            .copied()
+            .chain(self.health_pending.iter().map(|entry| {
+                // Only an unhealthy report makes init wake; the rest wait for its next wake.
+                entry.filter(|event| u64::from(event.status_code) == HEALTH_STATUS_UNHEALTHY)
+            }))
             .flatten()
             .map(|event| event.instance.service)
             .find(|service| service.0 != 0 && scope.covers(*service)))
@@ -367,6 +405,59 @@ impl ServiceLifecycleController {
             Some(LifecycleEvent::new(instance, LifecycleEventKind::Ready));
         wake_lifecycle_waiters();
         Ok(instance)
+    }
+
+    /// #376 `SERVICE_HEALTH` from `pid`: the live instance it is, when that instance may report.
+    /// Only a running instance may; the check changes nothing.
+    pub(crate) fn health_report_instance(
+        &self,
+        pid: u64,
+    ) -> Result<ServiceInstanceId, ServiceHealthRefusal> {
+        let index = self
+            .live_index_for_pid(pid)
+            .ok_or(ServiceHealthRefusal::NotAServiceInstance)?;
+        let record = self.services[index];
+        let live = record
+            .live
+            .ok_or(ServiceHealthRefusal::NotAServiceInstance)?;
+        if record.state != ServiceLifecycleState::Running {
+            return Err(ServiceHealthRefusal::NotRunning);
+        }
+        Ok(ServiceInstanceId::new(
+            record.service,
+            live.generation,
+            ProcessId(live.pid),
+            DomainId(live.domain_id),
+        ))
+    }
+
+    /// Stores `instance`'s health report, made at `now_ns`, replacing any still unpolled.
+    /// Only an unhealthy report wakes lifecycle waiters (see `native_abi::service_health`).
+    /// `instance` comes from [`Self::health_report_instance`].
+    pub(crate) fn store_health_report(
+        &mut self,
+        instance: ServiceInstanceId,
+        status: u64,
+        now_ns: u64,
+    ) {
+        let Some(index) = self.service_index(instance.service) else {
+            return;
+        };
+        let mut event = LifecycleEvent::new(instance, LifecycleEventKind::HealthReported);
+        event.status_code = status as u32;
+        self.health_pending[index] = Some(event);
+        self.health_reported_ns[index] = now_ns;
+        if status == HEALTH_STATUS_UNHEALTHY {
+            wake_lifecycle_waiters();
+        }
+    }
+
+    /// Takes `services[index]`'s held report with its age at `now_ns` packed in.
+    fn take_health_report(&mut self, index: usize, now_ns: Option<u64>) -> Option<LifecycleEvent> {
+        let mut event = self.health_pending[index].take()?;
+        let age_ns = now_ns.map_or(0, |now| now.saturating_sub(self.health_reported_ns[index]));
+        event.status_code = encode_event_status(u64::from(event.status_code), age_ns / 1_000_000);
+        Some(event)
     }
 
     #[allow(dead_code)]
@@ -1818,7 +1909,9 @@ fn wake_service_calls_for_stop() {
 mod tests {
     use super::*;
     use crate::mm::frame_allocator::PageAllocator;
-    use clean_slate_service_fixtures::{STORAGE_SERVICE_ID, STORAGE_UNAUTHORIZED_SERVICE_ID};
+    use clean_slate_service_fixtures::{
+        CONSOLE_SERVICE_ID, STORAGE_SERVICE_ID, STORAGE_UNAUTHORIZED_SERVICE_ID,
+    };
 
     fn test_allocator() -> PageAllocator {
         use crate::boot::uefi::normalize_memory_map_boxed;
@@ -2161,7 +2254,7 @@ mod tests {
 
     #[test]
     fn launch_grants_come_from_the_active_manifest() {
-        use clean_slate_service_fixtures::manifest::{RestartSpec, ServiceImage, Start};
+        use clean_slate_service_fixtures::manifest::{Liveness, RestartSpec, ServiceImage, Start};
         static SCENARIO: &[ServiceSpec] = &[ServiceSpec {
             id: STORAGE_SERVICE_ID,
             image: ServiceImage::Storage,
@@ -2173,6 +2266,7 @@ mod tests {
             memory_pages: 0,
             launch_name: None,
             start: Start::AtBoot,
+            liveness: Liveness::Off,
         }];
 
         let mut controller = ServiceLifecycleController::new();
@@ -3171,6 +3265,168 @@ mod tests {
             ]
         );
         assert_eq!(controller.pending_count, 0);
+    }
+
+    /// Report `status` as the live instance `pid`, the way the syscall handler does.
+    fn report_health(
+        controller: &mut ServiceLifecycleController,
+        pid: u64,
+        status: u32,
+    ) -> Result<ServiceInstanceId, ServiceHealthRefusal> {
+        let instance = controller.health_report_instance(pid)?;
+        controller.store_health_report(instance, u64::from(status), 0);
+        Ok(instance)
+    }
+
+    #[test]
+    fn health_from_a_running_instance_is_held_once_per_service_and_the_newest_wins() {
+        let mut controller = ServiceLifecycleController::new();
+        controller.services[0] = starting_record(CONSOLE_SERVICE_ID, 70, 1);
+        controller.report_ready_from_pid(70).expect("ready");
+        let full =
+            [Some(event_for(ServiceId(30), 1, LifecycleEventKind::Exited)); SERVICE_PENDING_EVENTS];
+        controller.pending = full;
+        controller.pending_count = SERVICE_PENDING_EVENTS;
+        // Reports wake nobody and are not what a lifecycle wait returns for, unless unhealthy.
+        let capability = controller
+            .grant_lifecycle_control_capability(100, &[CONSOLE_SERVICE_ID])
+            .expect("grant capability");
+        assert_eq!(
+            controller
+                .poll_pending_event(CONSOLE_SERVICE_ID)
+                .unwrap()
+                .map(|e| e.kind),
+            Some(LifecycleEventKind::Ready)
+        );
+        for status in [1, 2, 1] {
+            assert_eq!(
+                wakes_during(|| {
+                    report_health(&mut controller, 70, status).expect("accepted");
+                }),
+                0
+            );
+            assert_eq!(
+                controller.pending_service_authorized(100, capability),
+                Ok(None)
+            );
+        }
+        assert_eq!(controller.pending, full, "the shared queue is not used");
+        assert_eq!(controller.health_pending.iter().flatten().count(), 1);
+        let order: Vec<_> = core::iter::from_fn(|| {
+            controller
+                .poll_pending_event(CONSOLE_SERVICE_ID)
+                .unwrap()
+                .map(|event| (event.kind, event.status_code))
+        })
+        .collect();
+        assert_eq!(order, [(LifecycleEventKind::HealthReported, 1)]);
+        assert_eq!(
+            wakes_during(|| {
+                report_health(&mut controller, 70, 3).expect("accepted");
+            }),
+            1
+        );
+        assert_eq!(
+            controller.pending_service_authorized(100, capability),
+            Ok(Some(CONSOLE_SERVICE_ID))
+        );
+    }
+
+    #[test]
+    fn a_polled_report_carries_its_age() {
+        let mut controller = ServiceLifecycleController::new();
+        controller.services[0] = ServiceRecord {
+            state: ServiceLifecycleState::Running,
+            ..starting_record(CONSOLE_SERVICE_ID, 70, 1)
+        };
+        let instance = controller.health_report_instance(70).expect("running");
+        controller.store_health_report(instance, 2, 5_000_000_000);
+        let event = controller
+            .take_health_report(0, Some(5_750_000_000))
+            .expect("held");
+        assert_eq!(
+            clean_slate_native_abi::service_health::decode_event_status(event.status_code),
+            (2, 750)
+        );
+        controller.store_health_report(instance, 1, 5_000_000_000);
+        let event = controller.take_health_report(0, None).expect("held");
+        assert_eq!(event.status_code, 1, "no clock: no age");
+    }
+
+    #[test]
+    fn health_is_refused_inertly_unless_the_caller_is_a_running_instance() {
+        for state in [
+            ServiceLifecycleState::Starting,
+            ServiceLifecycleState::Stopping,
+        ] {
+            let mut controller = ServiceLifecycleController::new();
+            controller.services[0] = ServiceRecord {
+                state,
+                ..starting_record(CONSOLE_SERVICE_ID, 70, 1)
+            };
+            assert_eq!(
+                controller.health_report_instance(70),
+                Err(ServiceHealthRefusal::NotRunning),
+                "{state:?}"
+            );
+        }
+        let mut controller = ServiceLifecycleController::new();
+        controller.services[0] = ServiceRecord {
+            state: ServiceLifecycleState::Running,
+            ..starting_record(CONSOLE_SERVICE_ID, 70, 1)
+        };
+        controller
+            .grant_lifecycle_control_capability(100, &[CONSOLE_SERVICE_ID])
+            .expect("grant capability");
+        for pid in [100, 0, 9999] {
+            assert_eq!(
+                controller.health_report_instance(pid),
+                Err(ServiceHealthRefusal::NotAServiceInstance),
+                "pid {pid}"
+            );
+        }
+        assert!(controller.health_pending.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn health_goes_after_ready_and_before_the_same_instances_exit() {
+        let mut controller = ServiceLifecycleController::new();
+        let capability = controller
+            .grant_lifecycle_control_capability(100, &[CONSOLE_SERVICE_ID])
+            .expect("grant capability");
+        controller.services[0] = starting_record(CONSOLE_SERVICE_ID, 70, 1);
+        controller.report_ready_from_pid(70).expect("ready");
+        report_health(&mut controller, 70, 3).expect("health");
+        assert_eq!(
+            controller.pending_service_authorized(100, capability),
+            Ok(Some(CONSOLE_SERVICE_ID))
+        );
+        controller
+            .notify_faulted_live_process(70, 3)
+            .expect("fault")
+            .expect("event");
+        // The replacement's report goes after the old instance's fault.
+        controller.services[0] = starting_record(CONSOLE_SERVICE_ID, 80, 2);
+        controller.report_ready_from_pid(80).expect("ready gen 2");
+        let order: Vec<_> = core::iter::from_fn(|| {
+            controller
+                .poll_pending_event(CONSOLE_SERVICE_ID)
+                .unwrap()
+                .map(|event| (event.kind, event.instance.generation.0))
+        })
+        .collect();
+        // Gen 1's ready was replaced by gen 2's before anyone polled it.
+        assert_eq!(
+            order,
+            [
+                (LifecycleEventKind::HealthReported, 1),
+                (LifecycleEventKind::Faulted, 1),
+                (LifecycleEventKind::Ready, 2)
+            ]
+        );
+        report_health(&mut controller, 80, 1).expect("health gen 2");
+        controller.clear();
+        assert!(controller.health_pending.iter().all(Option::is_none));
     }
 
     #[test]

@@ -11,7 +11,7 @@
 use clean_slate_native_abi::spawn::SpawnGrants;
 use clean_slate_service_lifecycle::ServiceId;
 
-use crate::manifest::{Grant, RestartSpec, ServiceImage, ServiceSpec, Start};
+use crate::manifest::{Grant, Liveness, RestartSpec, ServiceImage, ServiceSpec, Start};
 
 pub const SPAWN_PROBE_SERVICE_ID: ServiceId = ServiceId(0x0000_5800);
 
@@ -27,6 +27,7 @@ pub const SPAWN_PROBE_SPEC: ServiceSpec = ServiceSpec {
     memory_pages: 0,
     launch_name: None,
     start: Start::AtBoot,
+    liveness: Liveness::Off,
 };
 
 pub const SPAWN_PROBE_MANIFEST: &[ServiceSpec] = &[SPAWN_PROBE_SPEC];
