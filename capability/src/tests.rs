@@ -507,7 +507,10 @@ fn power_control_is_one_root_only_right_that_cannot_be_delegated() {
     assert!(!Rights::valid_for(ResourceClass::Power).contains(Rights::DELEGATE));
     assert_eq!(ResourceClass::Power.name(), "power");
     assert_eq!(ResourceClass::from_u8(14), Some(ResourceClass::Power));
-    assert_eq!(ResourceClass::from_u8(15), Some(ResourceClass::SystemObserve));
+    assert_eq!(
+        ResourceClass::from_u8(15),
+        Some(ResourceClass::SystemObserve)
+    );
     assert_eq!(
         ResourceRef::system_power(),
         ResourceRef {
