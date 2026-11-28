@@ -274,27 +274,3 @@ fn burst_lines_across_interrupts_all_arrive_in_order() {
         b"one\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix\r\n"
     );
 }
-
-#[test]
-fn the_tick_drains_only_data_that_waited_the_whole_stall_window() {
-    let mut stats = UartStats::default();
-    for _ in 1..RECEIVE_STALL_TICKS {
-        assert!(!receive_stalled(&mut stats, true));
-    }
-    // A tick with nothing waiting starts the count again: the interrupt took the data.
-    assert!(!receive_stalled(&mut stats, false));
-    for _ in 1..RECEIVE_STALL_TICKS {
-        assert!(!receive_stalled(&mut stats, true));
-    }
-    assert!(receive_stalled(&mut stats, true));
-    assert_eq!((stats.polled, stats.waiting_ticks), (1, 0));
-    assert!(!receive_stalled(&mut stats, true));
-}
-
-#[test]
-fn only_a_present_uart_with_data_is_data_ready() {
-    assert!(data_ready(LSR_DATA_READY));
-    assert!(data_ready(LSR_DATA_READY | LSR_OVERRUN));
-    assert!(!data_ready(0x60));
-    assert!(!data_ready(LSR_ABSENT));
-}

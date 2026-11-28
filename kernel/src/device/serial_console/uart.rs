@@ -56,38 +56,6 @@ pub(crate) struct UartStats {
     pub(crate) rearms: u32,
     /// Stale bytes discarded when receive was enabled.
     pub(crate) stale: u32,
-    /// Drains the timer tick ran because received data waited [`RECEIVE_STALL_TICKS`] ticks
-    /// with no receive interrupt.
-    pub(crate) polled: u32,
-    /// Ticks in a row the timer has seen received data waiting.
-    pub(crate) waiting_ticks: u32,
-}
-
-/// Timer ticks received data may wait in the UART before the tick drains it. The receive
-/// interrupt normally takes data within a character time, so data still there this many ticks
-/// later means the interrupt was missed (an edge the I/O APIC never saw), and without a drain
-/// the UART would hold it, and every byte after it, forever.
-pub(super) const RECEIVE_STALL_TICKS: u32 = 20;
-
-/// One timer tick's look at the receiver: whether received data has now waited
-/// [`RECEIVE_STALL_TICKS`] ticks, so the tick should drain it as the interrupt would have.
-pub(super) fn receive_stalled(stats: &mut UartStats, data_ready: bool) -> bool {
-    if !data_ready {
-        stats.waiting_ticks = 0;
-        return false;
-    }
-    stats.waiting_ticks = stats.waiting_ticks.saturating_add(1);
-    if stats.waiting_ticks < RECEIVE_STALL_TICKS {
-        return false;
-    }
-    stats.waiting_ticks = 0;
-    bump(&mut stats.polled);
-    true
-}
-
-/// Whether a line status read reports received data.
-pub(super) const fn data_ready(lsr: u8) -> bool {
-    lsr != LSR_ABSENT && lsr & LSR_DATA_READY != 0
 }
 
 /// What one interrupt did that the caller acts on.

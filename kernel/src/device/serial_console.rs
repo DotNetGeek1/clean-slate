@@ -23,7 +23,7 @@ use crate::sched::wait::{wake_all_registered, WaitKey};
 use crate::sync::global_cell::GlobalCell;
 
 #[cfg(clean_slate_serial_console)]
-pub(crate) use hardware::{enable, note_transmit_line_status, poll_receive_on_tick};
+pub(crate) use hardware::{enable, note_transmit_line_status};
 pub(crate) use line_discipline::LineStats;
 pub(crate) use uart::UartStats;
 
@@ -52,7 +52,7 @@ impl core::fmt::Display for ConsoleStats {
             f,
             "lines={} eofs={} deferred={} edit-overflow={} refused={} eof-dropped={} control-dropped={} \
              irqs={} spurious={} bytes={} max-drained={} overruns={} line-errors={} rearms={} stale={} \
-             wakes={} woken={} committed={} deferred-line={} polled={}",
+             wakes={} woken={} committed={} deferred-line={}",
             line.lines,
             line.eofs,
             line.deferred,
@@ -72,7 +72,6 @@ impl core::fmt::Display for ConsoleStats {
             self.woken,
             self.committed,
             u8::from(self.deferred_line),
-            uart.polled,
         )
     }
 }
@@ -103,8 +102,6 @@ impl ConsoleState {
                 line_errors: 0,
                 rearms: 0,
                 stale: 0,
-                polled: 0,
-                waiting_ticks: 0,
             },
             wakes: 0,
             woken: 0,

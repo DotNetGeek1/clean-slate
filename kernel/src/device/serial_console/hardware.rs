@@ -91,23 +91,6 @@ fn com1_interrupt() {
     crate::service::system_test_hooks::run_pending();
 }
 
-/// Called from the timer interrupt (interrupts masked). Reads the line status, handing back any
-/// error bits the read cleared as the transmit path does, and drains the receiver as the
-/// interrupt would once received data has waited [`uart::RECEIVE_STALL_TICKS`] ticks: a missed
-/// receive interrupt otherwise leaves the UART full and serial input stopped for good (#376,
-/// seen under QEMU as typed lines that were never echoed).
-pub(crate) fn poll_receive_on_tick() {
-    let state = console_mut();
-    if state.vector.is_none() {
-        return;
-    }
-    let lsr = port_in(LSR);
-    note_transmit_line_status(lsr);
-    if uart::receive_stalled(&mut state.uart, uart::data_ready(lsr)) {
-        com1_interrupt();
-    }
-}
-
 /// Turns COM1 receive on: discards stale input, routes ISA IRQ 4 and sets the receive bits of
 /// the interrupt-enable register. Returns the device vector. Idempotent; call with the IDT
 /// and the local APIC up. Nothing is changed when it fails.
