@@ -230,6 +230,8 @@ extern "C" fn clean_slate_interrupt_dispatch(context: *mut InterruptContext) -> 
             #[cfg(feature = "m9-linux-runtime-self-test")]
             crate::selftest::m9_linux_runtime_latency::observe_timer_irq();
             crate::sched::wait::expire_deadlines();
+            #[cfg(clean_slate_serial_console)]
+            crate::device::serial_console::poll_receive_on_tick();
             #[cfg(feature = "system-test-hooks")]
             crate::service::system_test_hooks::run_pending();
             #[cfg(feature = "m9-block-wake-self-test")]
