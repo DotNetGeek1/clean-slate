@@ -6,6 +6,8 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
+use clean_slate_runtime::Syscalls;
+
 use crate::parse::{self, Part, Word};
 
 /// A command's exit status, as `$?` reads it.
@@ -36,13 +38,28 @@ impl Output for Vec<u8> {
     }
 }
 
-/// What a command runs with: the shell's state and the output.
+/// What a command runs with: the shell's state, the kernel and the output.
 pub struct Context<'a> {
     pub state: &'a mut State,
+    pub sys: &'a mut dyn Syscalls,
     pub out: &'a mut dyn Output,
 }
 
+/// A `&mut dyn Syscalls` as a sized [`Syscalls`], for the runtime's generic calls.
+pub struct Sys<'a>(pub &'a mut dyn Syscalls);
+
+impl Syscalls for Sys<'_> {
+    fn syscall(&mut self, nr: u64, args: [u64; 6]) -> u64 {
+        self.0.syscall(nr, args)
+    }
+}
+
 impl Context<'_> {
+    /// The kernel, for the runtime's calls: `clock::wall(&mut cx.sys())`.
+    pub fn sys(&mut self) -> Sys<'_> {
+        Sys(&mut *self.sys)
+    }
+
     /// `nsh: <name>: <message>` and a newline.
     pub fn error(&mut self, name: &str, message: &str) {
         self.out.write_str(&format!("nsh: {name}: {message}\n"));
@@ -208,7 +225,7 @@ impl<P: Programs> Shell<P> {
 
     /// Runs one input line: adds it to the history, parses it and runs its chains. Returns the
     /// last status, which is also `$?` from now on.
-    pub fn run_line(&mut self, line: &str, out: &mut dyn Output) -> Status {
+    pub fn run_line(&mut self, line: &str, sys: &mut dyn Syscalls, out: &mut dyn Output) -> Status {
         let line = line.trim_end_matches(['\r', '\n']);
         if line.trim().is_empty() {
             return self.state.status;
@@ -227,7 +244,7 @@ impl<P: Programs> Shell<P> {
                 if index > 0 && self.state.status != 0 {
                     break;
                 }
-                let status = self.run_command(command, out);
+                let status = self.run_command(command, sys, out);
                 self.state.status = status;
                 if self.state.exit.is_some() {
                     return status;
@@ -237,7 +254,12 @@ impl<P: Programs> Shell<P> {
         self.state.status
     }
 
-    fn run_command(&mut self, words: &[Word], out: &mut dyn Output) -> Status {
+    fn run_command(
+        &mut self,
+        words: &[Word],
+        sys: &mut dyn Syscalls,
+        out: &mut dyn Output,
+    ) -> Status {
         // A command made only of `NAME=value` words sets those variables.
         if words.iter().all(|word| word.assignment_name().is_some()) {
             for word in words {
@@ -262,6 +284,7 @@ impl<P: Programs> Shell<P> {
         if let Some(command) = self.state.commands.find(name) {
             let mut context = Context {
                 state: &mut self.state,
+                sys,
                 out,
             };
             return (command.run)(&mut context, &args);

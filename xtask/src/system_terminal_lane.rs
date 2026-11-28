@@ -120,6 +120,82 @@ const TYPED: [(QCode, bool); 14] = [
 ];
 const ANSWER: &str = "hello-";
 
+/// The keys that type `text` on a US layout, then Enter: lowercase letters, digits, space,
+/// `-`, `.`, `/`, `:` and `$` (#391's command lines).
+fn text_keys(text: &str) -> Vec<(QCode, bool)> {
+    const LETTERS: [QCode; 26] = [
+        QCode::A,
+        QCode::B,
+        QCode::C,
+        QCode::D,
+        QCode::E,
+        QCode::F,
+        QCode::G,
+        QCode::H,
+        QCode::I,
+        QCode::J,
+        QCode::K,
+        QCode::L,
+        QCode::M,
+        QCode::N,
+        QCode::O,
+        QCode::P,
+        QCode::Q,
+        QCode::R,
+        QCode::S,
+        QCode::T,
+        QCode::U,
+        QCode::V,
+        QCode::W,
+        QCode::X,
+        QCode::Y,
+        QCode::Z,
+    ];
+    const DIGITS: [QCode; 10] = [
+        QCode::N0,
+        QCode::N1,
+        QCode::N2,
+        QCode::N3,
+        QCode::N4,
+        QCode::N5,
+        QCode::N6,
+        QCode::N7,
+        QCode::N8,
+        QCode::N9,
+    ];
+    let mut keys: Vec<(QCode, bool)> = text
+        .bytes()
+        .map(|byte| match byte {
+            b'a'..=b'z' => (LETTERS[usize::from(byte - b'a')], false),
+            b'0'..=b'9' => (DIGITS[usize::from(byte - b'0')], false),
+            b' ' => (QCode::SPC, false),
+            b'-' => (QCode::MINUS, false),
+            b'.' => (QCode::DOT, false),
+            b'/' => (QCode::SLASH, false),
+            b':' => (QCode::SEMICOLON, true),
+            b'$' => (QCode::N4, true),
+            other => panic!("no key for {:?}", char::from(other)),
+        })
+        .collect();
+    keys.push((QCode::RET, false));
+    keys
+}
+
+/// #391: what the native shell lane types after `echo`, and the line each must print: a
+/// name the fixture's resolver answers, and its HTTP endpoint's known body.
+const NATIVE_COMMANDS: [(&str, &str, &str); 2] = [
+    (
+        "resolve",
+        "resolve m7.fixture.test",
+        "m7.fixture.test 10.77.0.50",
+    ),
+    (
+        "fetch",
+        "fetch http://m7.fixture.test:4001/",
+        "M9-FIXTURE-HTTP",
+    ),
+];
+
 /// One typed key, with shift held around it when `shifted`.
 fn key_actions(qcode: QCode, shifted: bool) -> Vec<InputAction> {
     let mut actions = Vec::with_capacity(4);
@@ -809,6 +885,22 @@ impl Lane {
         Ok(())
     }
 
+    /// Types `text` and Enter into the focused terminal and waits for `answer` on one of its
+    /// shell's console lines.
+    fn type_line(&mut self, name: &str, text: &str, answer: &str) -> Result<(), XtaskError> {
+        self.session.mark();
+        let mark = self.session.offset();
+        for (key, shifted) in text_keys(text) {
+            self.session.input("type", &key_actions(key, shifted))?;
+            self.pace(KEY_PACE)?;
+        }
+        self.session.mark_at(mark);
+        self.session.wait(name, STEP_TIMEOUT, &mut |segment| {
+            answered_with(segment, answer)
+        })?;
+        Ok(())
+    }
+
     /// COM1 reaches the serial shell: `$$` is expanded by the shell that read the line, so the
     /// answer names the serial shell's pid and not a session member's.
     fn serial_shell(&mut self, serial_shell: u64) -> Result<(), XtaskError> {
@@ -1188,6 +1280,11 @@ fn run_native_on(disk: &std::path::Path, fixture_port: u16) -> Result<(), XtaskE
     );
     lane.type_in_terminal_into(origin, rows.shell_pid, "typing", NATIVE_ARTIFACTS)?;
 
+    for (name, text, answer) in NATIVE_COMMANDS {
+        println!("\n[STT ] step: type `{text}`, expect `{answer}`");
+        lane.type_line(name, text, answer)?;
+    }
+
     println!("\n[STT ] step: Ctrl-D on an empty line");
     let before = rows;
     lane.session.mark();
@@ -1308,6 +1405,36 @@ mod tests {
             answered("[CON ] pid=9: ~ # echo hello-$$\n", 9).is_err(),
             "the echoed command line is not the answer"
         );
+    }
+
+    #[test]
+    fn text_keys_type_the_native_command_lines() {
+        let keys = text_keys("fetch http://a.b:4001/");
+        assert_eq!(keys.len(), 23);
+        assert_eq!(keys[0], (QCode::F, false));
+        assert_eq!(keys[10], (QCode::SEMICOLON, true), "the colon is shifted");
+        assert_eq!(keys[11], (QCode::SLASH, false));
+        assert_eq!(keys[14], (QCode::DOT, false));
+        assert_eq!(keys[17], (QCode::N4, false));
+        assert_eq!(keys[18], (QCode::N0, false));
+        assert_eq!(keys[22], (QCode::RET, false));
+        for (_, text, _) in NATIVE_COMMANDS {
+            assert_eq!(text_keys(text).len(), text.len() + 1);
+        }
+        assert!(answered_with(
+            "[CON ] pid=9: m7.fixture.test 10.77.0.50\n",
+            NATIVE_COMMANDS[0].2
+        )
+        .is_ok());
+        assert!(
+            answered_with(
+                "[CON ] pid=9: $ resolve m7.fixture.test\n",
+                NATIVE_COMMANDS[0].2
+            )
+            .is_err(),
+            "the echoed command line is not the answer"
+        );
+        assert!(answered_with("[CON ] pid=9: M9-FIXTURE-HTTP\n", NATIVE_COMMANDS[1].2).is_ok());
     }
 
     #[test]

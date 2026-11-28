@@ -117,6 +117,9 @@ const SHELL_DESTINATIONS: &[DestinationRule] = &[
     },
 ];
 
+/// Ports the terminal's native shell may `listen` on (#391): unprivileged, and narrow.
+pub const TERMINAL_SHELL_LISTEN_PORTS: &[(u16, u16)] = &[(8000, 8099)];
+
 /// A self-test kernel's own clients probe the lab network as they please.
 const SELF_TEST_DESTINATIONS: &[DestinationRule] = &[
     DestinationRule {
@@ -144,7 +147,9 @@ pub const NETWORK_POLICIES: &[AppNetworkPolicy] = &[
         app: TERMINAL_SHELL_SERVICE_ID.0 as u64,
         resolve: true,
         destinations: SHELL_DESTINATIONS,
-        listen_ports: &[],
+        // The native shell's `listen` (#391). The BusyBox row on the same id has no
+        // `bind`/`listen` (#222), so only the native shell can use it.
+        listen_ports: TERMINAL_SHELL_LISTEN_PORTS,
     },
     crate::net_probe::NET_PROBE_POLICY,
     AppNetworkPolicy {

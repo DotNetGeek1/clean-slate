@@ -103,6 +103,7 @@ impl ServiceImage {
             Self::Console => "console",
             Self::Terminal => "terminal",
             Self::NetProbe => "net-probe",
+            Self::NativeShell => "nsh",
         }
     }
 
@@ -566,12 +567,20 @@ pub const TERMINAL_SHELL_SPEC: ServiceSpec = ServiceSpec {
 /// The terminal's shell as the native shell (#388), for `q0-native-shell` and
 /// `q1-native-shell`: the same row id, restart policy and console session as
 /// [`TERMINAL_SHELL_SPEC`], on the native runtime with a heap. It holds no Linux grants: no
-/// `/tmp`, no sockets, no serial input; its commands so far are builtins.
+/// `/tmp`, no sockets, no serial input. Its system and network commands (#391) use the native
+/// network client under the terminal shell's network policy, the launcher (`apps`, `start`)
+/// and the resource snapshot (`ps`, `mem`).
 pub const NATIVE_TERMINAL_SHELL_SPEC: ServiceSpec = ServiceSpec {
     id: TERMINAL_SHELL_SERVICE_ID,
     image: ServiceImage::NativeShell,
     mode: 0,
-    grants: &[Grant::Console, Grant::ConsoleSession],
+    grants: &[
+        Grant::Console,
+        Grant::ConsoleSession,
+        Grant::NativeNetworkClient,
+        Grant::LauncherClient,
+        Grant::SystemObserver,
+    ],
     restart: SHELL_RESTART,
     depends_on: &[STORAGE_SERVICE_ID, CONSOLE_SERVICE_ID],
     slot_allowance: None,
@@ -960,8 +969,13 @@ const fn grant_supported_by_image(grant: Grant, image: ServiceImage) -> bool {
         Grant::GraphicsPort | Grant::DisplayPresenter | Grant::InputSeat => {
             matches!(image, ServiceImage::Compositor)
         }
-        Grant::GraphicsShellRole | Grant::LauncherClient => {
-            matches!(image, ServiceImage::DesktopShell)
+        Grant::GraphicsShellRole => matches!(image, ServiceImage::DesktopShell),
+        // The rail, and the native shell's `apps` and `start` (#391).
+        Grant::LauncherClient => {
+            matches!(
+                image,
+                ServiceImage::DesktopShell | ServiceImage::NativeShell
+            )
         }
         Grant::GraphicsAppRole => {
             matches!(image, ServiceImage::Playground | ServiceImage::Terminal)
@@ -1603,7 +1617,16 @@ mod tests {
         assert_eq!(shell.image, ServiceImage::NativeShell);
         assert!(!shell.image.is_linux());
         assert!(!shell.image.is_desktop());
-        assert_eq!(shell.grants, [Grant::Console, Grant::ConsoleSession]);
+        assert_eq!(
+            shell.grants,
+            [
+                Grant::Console,
+                Grant::ConsoleSession,
+                Grant::NativeNetworkClient,
+                Grant::LauncherClient,
+                Grant::SystemObserver,
+            ]
+        );
         assert_eq!(shell.restart, TERMINAL_SHELL_SPEC.restart);
         assert_eq!(shell.name(), "terminal-shell");
         assert!(shell.memory_pages >= 16);
@@ -2064,7 +2087,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_desktop_shell_may_hold_the_launcher_client_grant() {
+    fn only_the_desktop_shell_and_the_native_shell_may_hold_the_launcher_client_grant() {
         let mut app = PLAYGROUND_SERVICE_SPEC;
         app.grants = &[
             Grant::Console,

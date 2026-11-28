@@ -58,6 +58,10 @@ pub extern "C" fn _start() -> ! {
     let _ = process::report_ready(&mut Kernel, 0);
     log("[NSH ] ready\n");
     let mut shell = Shell::new(boot.self_pid);
+    shell
+        .state
+        .commands
+        .register(clean_slate_nsh::system::SYSTEM);
     let end = run_session(&mut Kernel, stream, &mut shell);
     match end.status() {
         Some(status) => log(&format!(

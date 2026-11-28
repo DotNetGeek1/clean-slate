@@ -15,7 +15,7 @@ const PID: u64 = 42;
 /// Runs `line` on `shell` and returns its output.
 fn run(shell: &mut Shell, line: &str) -> String {
     let mut out = Vec::new();
-    shell.run_line(line, &mut out);
+    shell.run_line(line, &mut FakeKernel::new(), &mut out);
     String::from_utf8(out).unwrap()
 }
 
@@ -309,7 +309,11 @@ impl Programs for Hello {
 fn unknown_names_go_to_programs() {
     let mut shell = Shell::with_programs(PID, Hello);
     let mut out = Vec::new();
-    shell.run_line("hello a 'b c'; echo $?; other", &mut out);
+    shell.run_line(
+        "hello a 'b c'; echo $?; other",
+        &mut FakeKernel::new(),
+        &mut out,
+    );
     assert_eq!(
         String::from_utf8(out).unwrap(),
         "argv=[\"a\", \"b c\"]\n5\nnsh: other: command not found\n"
