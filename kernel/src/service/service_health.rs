@@ -4,7 +4,8 @@
 //! The caller is identified by its pid alone, as for `SERVICE_READY` (22). The controller
 //! accepts a report only from the live instance of a declared service that is running; a
 //! refusal has no effect. An accepted report is kept as the service's one pending health
-//! message and wakes init. Reports are not logged: a service sends one a second.
+//! message; only an unhealthy one wakes init, which reads the rest when it next wakes. Reports
+//! are not logged: a service sends one a second.
 //!
 //! In the `system-test-hooks` build a hook can mute one instance's reports (#376's hang
 //! fault): the call is still answered as accepted, so the service carries on as if nothing
@@ -34,7 +35,6 @@ pub(crate) fn handle_syscall(frame: &mut SyscallContext) {
         frame.rax = ServiceHealthResult::Malformed.encode();
         return;
     }
-    let status = frame.rdi as u32;
     let Ok(caller_pid) = crate::syscall::current_syscall_caller_pid() else {
         frame.rax = ServiceHealthResult::NotAServiceInstance.encode();
         return;
@@ -47,7 +47,8 @@ pub(crate) fn handle_syscall(frame: &mut SyscallContext) {
                 frame.rax = ServiceHealthResult::Accepted.encode();
                 return;
             }
-            controller.store_health_report(instance, status);
+            let now_ns = crate::time::tsc_hz().map_or(0, |_| crate::time::monotonic_ns());
+            controller.store_health_report(instance, frame.rdi, now_ns);
             ServiceHealthResult::Accepted.encode()
         }
         Err(refusal) => refusal_result(refusal).encode(),

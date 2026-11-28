@@ -20,7 +20,9 @@
 //!
 //! #376 liveness: a row whose manifest declares a liveness period is watched from the wake that
 //! sees its instance running. Each health report (a `HealthReported` lifecycle message, from
-//! syscall 29) restarts the period. An instance that sends none for a whole period, or that
+//! syscall 29) restarts the period from when it was made. Reports do not wake init (only an
+//! unhealthy one does): when a watched row's period is up, init polls that row's messages for
+//! the latest report before it judges it, so it wakes about once a period per row. An instance that sends none for a whole period, or that
 //! reports itself unhealthy, is logged `[INIT] unhealthy <name> reason=timeout|self_reported
 //! gen=<g> quiet-ms=<ms>` (`quiet-ms`: since init last heard from it) and terminated, and its
 //! end goes through the row's restart policy like any exit. A system stop suspends liveness for
@@ -29,6 +31,7 @@
 use core::fmt::{self, Write};
 
 use clean_slate_native_abi::launcher::{AppEntry, AppName, AppState, StartResult, StopResult};
+use clean_slate_native_abi::service_health::decode_event_status;
 use clean_slate_native_abi::service_stop::{SERVICE_STOP_GRACE_NS, STOP_EXIT_STATUS_DEADLINE};
 use clean_slate_service_fixtures::manifest::{RestartSpec, ServiceSpec, Start};
 use clean_slate_service_lifecycle::{
@@ -254,6 +257,7 @@ where
         if let Some(service) = pending {
             self.handle_messages(service, now);
         }
+        self.collect_due_health_reports(now);
         self.reconcile(now);
         self.start_eligible(now);
         self.announce_settled();
@@ -412,24 +416,7 @@ where
     /// #376: begins watching row `index`'s running instance `generation`, once, if the row
     /// declares a liveness period; then ends it if it has been silent for a whole period.
     fn watch_liveness(&mut self, index: usize, generation: u32, now: MonotonicTicks) {
-        let Some(slot) = self.slots[index] else {
-            return;
-        };
-        let Some(period_ns) = slot.spec.liveness.period_ns() else {
-            return;
-        };
-        if self.system_stop.is_some() {
-            return;
-        }
-        if slot.health.active_generation() != Some(InstanceGeneration(generation)) {
-            if let Some(slot) = self.slots[index].as_mut() {
-                slot.health.begin_instance(
-                    InstanceGeneration(generation),
-                    now,
-                    LivenessConfig::new(period_ns),
-                );
-                slot.last_heard = now;
-            }
+        if self.arm_liveness(index, generation, now) {
             return;
         }
         let timed_out = self.slots[index]
@@ -437,6 +424,51 @@ where
             .and_then(|slot| slot.health.poll_timeout(now));
         if let Some(event) = timed_out {
             self.end_unhealthy(index, event.generation, event.reason, now);
+        }
+    }
+
+    /// Begins watching `generation` of row `index` unless it is watched already. Returns
+    /// whether it began now, or whether the row is not watched at all.
+    fn arm_liveness(&mut self, index: usize, generation: u32, now: MonotonicTicks) -> bool {
+        let Some(slot) = self.slots[index] else {
+            return true;
+        };
+        let Some(period_ns) = slot.spec.liveness.period_ns() else {
+            return true;
+        };
+        if self.system_stop.is_some() {
+            return true;
+        }
+        if slot.health.active_generation() == Some(InstanceGeneration(generation)) {
+            return false;
+        }
+        if let Some(slot) = self.slots[index].as_mut() {
+            slot.health.begin_instance(
+                InstanceGeneration(generation),
+                now,
+                LivenessConfig::new(period_ns),
+            );
+            slot.last_heard = now;
+        }
+        true
+    }
+
+    /// Reads the held messages of every watched row whose period is up: the kernel does not
+    /// wake init for a report, so its latest one is read here before the row is judged.
+    fn collect_due_health_reports(&mut self, now: MonotonicTicks) {
+        for index in 0..N {
+            let Some(slot) = self.slots[index] else {
+                continue;
+            };
+            if slot.progress != Progress::Started {
+                continue;
+            }
+            if self
+                .liveness_deadline(&slot)
+                .is_some_and(|deadline| ticks_reached(now, deadline))
+            {
+                self.handle_messages(slot.spec.id, now);
+            }
         }
     }
 
@@ -483,25 +515,28 @@ where
             return;
         }
         // The ready message and the first report can arrive in one wake, before the watch began.
-        self.watch_liveness(index, event.instance.generation.0, now);
-        let Some(status) = u8::try_from(event.status_code)
-            .ok()
-            .and_then(HealthStatus::from_repr)
-        else {
+        self.arm_liveness(index, event.instance.generation.0, now);
+        let (status, age_ms) = decode_event_status(event.status_code);
+        let Some(status) = HealthStatus::from_repr(status) else {
             return;
         };
         let report = HealthReport::new(service, event.instance.generation, status);
         let outcome = self.slots[index].as_mut().map(|slot| {
+            // The period runs from when the report was made, not from when init read it; never
+            // from before init last heard from the instance (or began watching it).
+            let made_at = now
+                .saturating_sub(u64::from(age_ms) * 1_000_000)
+                .max(slot.last_heard);
             let outcome = slot
                 .health
-                .apply_report(report, now, LivenessConfig::new(period_ns));
+                .apply_report(report, made_at, LivenessConfig::new(period_ns));
             if !matches!(
                 outcome,
                 HealthReportOutcome::IgnoredStale { .. }
                     | HealthReportOutcome::IgnoredNoActiveInstance
                     | HealthReportOutcome::IgnoredUnknownService
             ) {
-                slot.last_heard = now;
+                slot.last_heard = made_at;
             }
             outcome
         });
@@ -2463,18 +2498,26 @@ pub(crate) mod tests {
         const PERIOD: u64 = CONSOLE_LIVENESS_PERIOD_NS;
 
         impl Harness {
-            /// The live instance of `service` reports `status` at `now`.
+            /// The live instance of `service` reports `status` at `now`, and init is woken for
+            /// it (as the kernel wakes it for an unhealthy report).
             fn health(&mut self, now: u64, service: ServiceId, status: HealthStatus) {
-                {
-                    let mut model = self.kernel.0.borrow_mut();
-                    let mut event = LifecycleEvent::new(
-                        model.instance(service),
-                        LifecycleEventKind::HealthReported,
-                    );
-                    event.status_code = u32::from(status as u8);
-                    model.fake.push_pending(event).expect("queue event");
-                }
+                self.hold_health(service, status, 0);
                 self.init.on_wake(now, Some(service));
+            }
+
+            /// The kernel holds a report from `service`'s live instance that was `age_ms` old
+            /// when init polls it, and wakes nobody.
+            fn hold_health(&mut self, service: ServiceId, status: HealthStatus, age_ms: u64) {
+                let mut model = self.kernel.0.borrow_mut();
+                let mut event = LifecycleEvent::new(
+                    model.instance(service),
+                    LifecycleEventKind::HealthReported,
+                );
+                event.status_code = clean_slate_native_abi::service_health::encode_event_status(
+                    u64::from(status as u8),
+                    age_ms,
+                );
+                model.fake.push_pending(event).expect("queue event");
             }
 
             /// The base system booted with liveness on and settled at 2 s; the console
@@ -2576,6 +2619,39 @@ pub(crate) mod tests {
                 Some(ready_at + SECOND + PERIOD)
             );
             harness.init.on_wake(ready_at + SECOND + PERIOD - 1, None);
+            assert_eq!(harness.terminates_of(CONSOLE_SERVICE_ID), 1);
+        }
+
+        #[test]
+        fn a_held_report_is_read_when_the_period_is_up_and_counts_from_when_it_was_made() {
+            let mut harness = Harness::boot_watched_settled();
+            // Reported 0.5 s before init's wake at the period's end, which nothing else woke.
+            harness.hold_health(CONSOLE_SERVICE_ID, HealthStatus::Ok, 500);
+            harness.init.on_wake(PERIOD, None);
+            assert_eq!(harness.terminates_of(CONSOLE_SERVICE_ID), 0);
+            assert!(harness.lines_with("[INIT] unhealthy").is_empty());
+            assert_eq!(
+                harness.init.next_deadline(),
+                Some(PERIOD - 500_000_000 + PERIOD)
+            );
+            // The next is read at that deadline, fresh: the period starts again from it.
+            let next = PERIOD - 500_000_000 + PERIOD;
+            harness.hold_health(CONSOLE_SERVICE_ID, HealthStatus::Ok, 0);
+            harness.init.on_wake(next, None);
+            assert_eq!(harness.terminates_of(CONSOLE_SERVICE_ID), 0);
+            // Silent since: ended at the next period's end, timed from that report.
+            harness.init.on_wake(next + PERIOD, None);
+            assert_eq!(
+                harness.lines_with("[INIT] unhealthy"),
+                ["[INIT] unhealthy console reason=timeout gen=1 quiet-ms=10000"]
+            );
+        }
+
+        #[test]
+        fn a_report_older_than_the_period_does_not_save_the_instance() {
+            let mut harness = Harness::boot_watched_settled();
+            harness.hold_health(CONSOLE_SERVICE_ID, HealthStatus::Ok, 2 * PERIOD / 1_000_000);
+            harness.init.on_wake(PERIOD, None);
             assert_eq!(harness.terminates_of(CONSOLE_SERVICE_ID), 1);
         }
 

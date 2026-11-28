@@ -9,19 +9,23 @@
 //!
 //! | Result | Meaning |
 //! |--------|---------|
-//! | `0` | accepted: one health message is pending for the caller's service |
+//! | `0` | accepted: the report is held for init as the caller's service's one health message |
 //! | `STATUS_EINVAL` | an unknown status, or a reserved register is non-zero |
 //! | `STATUS_EACCES` | the caller is not the live instance of a declared service |
 //! | `STATUS_EAGAIN` | the caller's instance is not running (it has not reported ready yet, or it is stopping) |
 //!
 //! There is no handle: as with `SERVICE_READY` (22), the kernel resolves the caller's pid to
-//! the declared service it is the live instance of. A refusal has no effect. An accepted report
-//! wakes `LIFECYCLE_WAIT` (21) callers, and init reads it with `LIFECYCLE_POLL` (5) as a
-//! `HealthReported` lifecycle event whose `status_code` is the status.
+//! the declared service it is the live instance of. A refusal has no effect.
 //!
-//! The kernel keeps at most one pending health message per service, outside the shared
-//! lifecycle event queue: a newer report replaces one init has not read yet, so a service that
-//! reports faster than init reads costs nothing and never crowds out exits and faults.
+//! The kernel keeps at most one health message per service, outside the shared lifecycle event
+//! queue: a newer report replaces one init has not read yet. An `OK` or `DEGRADED` report wakes
+//! nobody and does not make `LIFECYCLE_WAIT` (21) return: init reads the latest one with
+//! `LIFECYCLE_POLL` (5) when it wakes anyway, at the latest when the row's liveness period is
+//! due, so a service reporting every second costs init (and the audit log, which records each
+//! of init's lifecycle-control calls) one wake a period rather than one a second. An
+//! `UNHEALTHY` report wakes init at once. The message is a `HealthReported` lifecycle event
+//! whose `status_code` packs the status and how long ago the report was made
+//! ([`encode_event_status`]), so init times the period from the report, not from its read.
 //!
 //! A service whose manifest row declares a liveness period reports at least every
 //! [`HEALTH_REPORT_INTERVAL_NS`] from its own loop (the runtime's `health::Heartbeat`), so a
@@ -85,6 +89,25 @@ impl ServiceHealthResult {
     }
 }
 
+/// The largest report age [`encode_event_status`] carries; older reports read as this old.
+pub const MAX_REPORT_AGE_MS: u32 = (1 << 24) - 1;
+
+/// Kernel side: a `HealthReported` event's `status_code`: the status in the low 8 bits and the
+/// report's age at the poll, in milliseconds, saturating at [`MAX_REPORT_AGE_MS`], above them.
+pub const fn encode_event_status(status: u64, age_ms: u64) -> u32 {
+    let age = if age_ms > MAX_REPORT_AGE_MS as u64 {
+        MAX_REPORT_AGE_MS
+    } else {
+        age_ms as u32
+    };
+    (age << 8) | (status as u32 & 0xff)
+}
+
+/// Init side: (status, age in milliseconds) from a `HealthReported` event's `status_code`.
+pub const fn decode_event_status(status_code: u32) -> (u8, u32) {
+    ((status_code & 0xff) as u8, status_code >> 8)
+}
+
 /// Whether `raw` is a status a caller may report.
 pub const fn is_reportable_status(raw: u64) -> bool {
     matches!(
@@ -141,6 +164,26 @@ mod tests {
             ServiceHealthResult::decode(STATUS_ENOSYS),
             ServiceHealthResult::Unknown(STATUS_ENOSYS)
         );
+    }
+
+    #[test]
+    fn event_status_carries_the_status_and_a_saturating_age() {
+        for (status, age) in [
+            (HEALTH_STATUS_OK, 0),
+            (HEALTH_STATUS_DEGRADED, 950),
+            (3, 12_345),
+        ] {
+            assert_eq!(
+                decode_event_status(encode_event_status(status, age)),
+                (status as u8, age as u32)
+            );
+        }
+        assert_eq!(
+            decode_event_status(encode_event_status(HEALTH_STATUS_OK, u64::MAX)),
+            (1, MAX_REPORT_AGE_MS)
+        );
+        // The bare status, as a test double sends it, reads as a fresh report.
+        assert_eq!(decode_event_status(2), (2, 0));
     }
 
     #[test]
