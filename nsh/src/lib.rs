@@ -10,13 +10,15 @@
 //!   running a parsed line against the command table.
 //! - [`builtins`]: `echo`, `help`, `clear`, `exit`, `set`, `unset`, `history`, `true` and
 //!   `false`.
+//! - [`files`] (#390): `ls`, `cat`, `touch`, `rm`, `mv`, `cp` and `wc` on the home directory,
+//!   and `>` / `>>` from any command into a file there.
 //! - [`system`]: `date`, `uptime`, `apps`, `start`, `ps`, `mem`, `resolve`, `fetch` and
 //!   `listen` (#391).
 //! - [`session`]: the console session loop: prompt, read a line, run it, until `exit` or the
 //!   end of input.
 //!
-//! Not a POSIX shell: no pipes, redirections, job control, globbing or field splitting (#387
-//! non-goals). A name that is no builtin goes to [`Programs`], which starts native programs once
+//! Not a POSIX shell: no pipes, input redirection, job control, globbing or field splitting
+//! (#387 non-goals). A name that is no builtin goes to [`Programs`], which starts native programs once
 //! #389 lands; until then it is "command not found".
 
 #![cfg_attr(not(test), no_std)]
@@ -25,6 +27,7 @@
 extern crate alloc;
 
 pub mod builtins;
+pub mod files;
 pub mod parse;
 pub mod programs;
 pub mod session;
@@ -37,3 +40,6 @@ pub use shell::{Command, CommandTable, Context, NoPrograms, Output, Programs, Sh
 mod system_tests;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod files_tests;

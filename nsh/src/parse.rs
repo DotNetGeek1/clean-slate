@@ -3,7 +3,8 @@
 //! ```text
 //! script  = chain { ";" chain } [ ";" ]
 //! chain   = command { "&&" command }
-//! command = word { word }
+//! command = { word | redirect }    (at least one of either)
+//! redirect = ( ">" | ">>" ) word
 //! ```
 //!
 //! Words are split on unquoted blanks. Inside a word:
@@ -18,8 +19,9 @@
 //! | `$$` | the shell's pid |
 //!
 //! A `$` before anything else is a literal `$`. An unquoted `#` at the start of a word starts a
-//! comment. `|`, a lone `&`, `<` and `>` are refused, since pipes, background jobs and
-//! redirections are not part of this shell. Columns count characters from 1.
+//! comment. `>` and `>>` send the command's output to the file their word names (#390); a
+//! command takes at most one. `|`, a lone `&` and `<` are refused, since pipes, background jobs
+//! and input redirection are not part of this shell. Columns count characters from 1.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -60,10 +62,33 @@ impl Word {
     }
 }
 
+/// `> word` or `>> word`: where a command's output goes instead of the console.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Redirect {
+    /// `>>`: add to the end of the file instead of replacing it.
+    pub append: bool,
+    pub target: Word,
+    /// The column of the `>`.
+    pub column: usize,
+}
+
+/// One simple command: its words, and where its output goes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Simple {
+    pub words: Vec<Word>,
+    pub redirect: Option<Redirect>,
+}
+
+impl Simple {
+    fn is_empty(&self) -> bool {
+        self.words.is_empty() && self.redirect.is_none()
+    }
+}
+
 /// Simple commands joined by `&&`: each runs only if the one before it succeeded.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Chain {
-    pub commands: Vec<Vec<Word>>,
+    pub commands: Vec<Simple>,
 }
 
 /// Chains separated by `;`, run in order.
@@ -83,6 +108,10 @@ pub enum ErrorKind {
     MissingCommandBefore(&'static str),
     /// `&&` at the end of the line.
     MissingCommandAfter(&'static str),
+    /// `>` or `>>` with no file name after it.
+    MissingRedirectTarget,
+    /// A second redirection on one command.
+    SecondRedirect,
     Unsupported(char),
 }
 
@@ -104,9 +133,11 @@ impl fmt::Display for SyntaxError {
             ErrorKind::BadSubstitution => f.write_str("bad variable name in ${...}"),
             ErrorKind::MissingCommandBefore(op) => write!(f, "expected a command before {op}"),
             ErrorKind::MissingCommandAfter(op) => write!(f, "expected a command after {op}"),
+            ErrorKind::MissingRedirectTarget => f.write_str("expected a file name after >"),
+            ErrorKind::SecondRedirect => f.write_str("only one redirection per command"),
             ErrorKind::Unsupported('|') => f.write_str("pipes (|) are not supported"),
             ErrorKind::Unsupported('&') => f.write_str("background jobs (&) are not supported"),
-            ErrorKind::Unsupported(c) => write!(f, "redirection ({c}) is not supported"),
+            ErrorKind::Unsupported(c) => write!(f, "input redirection ({c}) is not supported"),
         }
     }
 }
@@ -296,8 +327,8 @@ pub fn parse(line: &str) -> Result<Script, SyntaxError> {
         at: 0,
     };
     let mut script = Script::default();
-    let mut chain: Vec<Vec<Word>> = Vec::new();
-    let mut command: Vec<Word> = Vec::new();
+    let mut chain: Vec<Simple> = Vec::new();
+    let mut command = Simple::default();
     // The column of an `&&` still waiting for its right-hand command.
     let mut open_and: Option<usize> = None;
     while let Some(c) = parser.peek(0) {
@@ -328,12 +359,32 @@ pub fn parse(line: &str) -> Result<Script, SyntaxError> {
                 open_and = Some(parser.at);
                 parser.at += 2;
             }
-            '&' | '|' | '<' | '>' => {
+            '>' => {
+                let at = parser.at;
+                if command.redirect.is_some() {
+                    return Err(parser.error(ErrorKind::SecondRedirect, at));
+                }
+                let append = parser.peek(1) == Some('>');
+                parser.at += if append { 2 } else { 1 };
+                while parser.peek(0).is_some_and(is_blank) {
+                    parser.at += 1;
+                }
+                if parser.peek(0).is_none_or(|c| is_operator(c) || c == '#') {
+                    return Err(parser.error(ErrorKind::MissingRedirectTarget, at));
+                }
+                command.redirect = Some(Redirect {
+                    append,
+                    target: parser.word()?,
+                    column: at + 1,
+                });
+                open_and = None;
+            }
+            '&' | '|' | '<' => {
                 return Err(parser.error(ErrorKind::Unsupported(c), parser.at));
             }
             '#' => break,
             _ => {
-                command.push(parser.word()?);
+                command.words.push(parser.word()?);
                 open_and = None;
             }
         }

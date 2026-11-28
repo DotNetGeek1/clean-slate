@@ -234,6 +234,12 @@ pub enum Grant {
     /// own. The kernel finds the capability itself, so no page carries its handle. Native
     /// images only; meant for the task monitor (#380). Init holds it without a row.
     SystemObserver,
+    /// Root `READ | WRITE | DIRECTORY` on the home directory, the directory whose table is
+    /// `clean_slate_native_abi::directory::HOME_DIRECTORY_ID` (#390): the files the Linux
+    /// shell sees as `/home`. Its handle is written into the launch page (`home_handle`).
+    /// Native shell rows only, which must depend on the object-service row (the one holding
+    /// [`Self::ObjectServiceRole`]), which serves its requests.
+    HomeDirectory,
 }
 
 /// When init starts a row (#237).
@@ -558,8 +564,11 @@ pub const PLAYGROUND_MEMORY_PAGES: u64 = 32;
 /// allocation while the last growth copies (~0.75 MiB), plus a chunk, with room to spare.
 pub const TERMINAL_MEMORY_PAGES: u64 = 768;
 /// The native shell (#388): its variables, history (100 lines) and one line's words fit in a
-/// chunk; two leave room for a second.
-pub const NATIVE_SHELL_MEMORY_PAGES: u64 = 32;
+/// chunk. Its file commands (#390) hold a whole file in the heap: `cat` of a 1 MiB file
+/// gathers 1 MiB of output, and `cat big > copy` gathers it for the redirection, each with
+/// the old allocation while the last growth copies (~1.5 MiB at the peak), plus the shell's
+/// own chunk, with room to spare.
+pub const NATIVE_SHELL_MEMORY_PAGES: u64 = 768;
 
 /// The panel and background. Ready is both surfaces committed. It lists and starts the
 /// launchable rows through init's launcher port (#237).
@@ -629,9 +638,10 @@ pub const TERMINAL_SHELL_SPEC: ServiceSpec = ServiceSpec {
 /// The terminal's shell as the native shell (#388), for `q0-native-shell` and
 /// `q1-native-shell`: the same row id, restart policy and console session as
 /// [`TERMINAL_SHELL_SPEC`], on the native runtime with a heap. It holds no Linux grants: no
-/// `/tmp`, no sockets, no serial input. Its system and network commands (#391) use the native
-/// network client under the terminal shell's network policy, the launcher (`apps`, `start`)
-/// and the resource snapshot (`ps`, `mem`).
+/// `/tmp`, no sockets, no serial input. Its file commands (#390) work in the home directory,
+/// the Linux shell's `/home`. Its system and
+/// network commands (#391) use the native network client under the terminal shell's network
+/// policy, the launcher (`apps`, `start`) and the resource snapshot (`ps`, `mem`).
 pub const NATIVE_TERMINAL_SHELL_SPEC: ServiceSpec = ServiceSpec {
     id: TERMINAL_SHELL_SERVICE_ID,
     image: ServiceImage::NativeShell,
@@ -643,6 +653,7 @@ pub const NATIVE_TERMINAL_SHELL_SPEC: ServiceSpec = ServiceSpec {
         Grant::NativeNetworkClient,
         Grant::LauncherClient,
         Grant::SystemObserver,
+        Grant::HomeDirectory,
     ],
     restart: SHELL_RESTART,
     depends_on: &[STORAGE_SERVICE_ID, CONSOLE_SERVICE_ID],
@@ -845,6 +856,11 @@ pub enum ManifestError {
     AuditStoreWithoutStorageDependency {
         row: usize,
     },
+    /// A `Grant::HomeDirectory` holder does not list the `Grant::ObjectServiceRole` row in
+    /// `depends_on` (or no earlier row holds `ObjectServiceRole`).
+    HomeDirectoryWithoutStorageDependency {
+        row: usize,
+    },
     /// A row holds both `Grant::ConsoleClient` and `Grant::ConsoleSession`: one console port
     /// record per holder.
     ConsoleClientAndSession {
@@ -985,6 +1001,11 @@ pub const fn validate_manifest(manifest: &[ServiceSpec]) -> Result<(), ManifestE
             {
                 return Err(ManifestError::AuditStoreWithoutStorageDependency { row });
             }
+            if matches!(spec.grants[grant], Grant::HomeDirectory)
+                && !depends_on_row_granting(manifest, row, Grant::ObjectServiceRole)
+            {
+                return Err(ManifestError::HomeDirectoryWithoutStorageDependency { row });
+            }
             if matches!(
                 spec.grants[grant],
                 Grant::GraphicsShellRole | Grant::GraphicsAppRole
@@ -1100,6 +1121,7 @@ const fn grant_supported_by_image(grant: Grant, image: ServiceImage) -> bool {
         }
         // A Linux process cannot make the native call.
         Grant::SystemObserver => !image.is_linux(),
+        Grant::HomeDirectory => matches!(image, ServiceImage::NativeShell),
     }
 }
 
@@ -1780,6 +1802,7 @@ mod tests {
                 Grant::NativeNetworkClient,
                 Grant::LauncherClient,
                 Grant::SystemObserver,
+                Grant::HomeDirectory,
             ]
         );
         assert_eq!(shell.restart, TERMINAL_SHELL_SPEC.restart);
@@ -2168,6 +2191,39 @@ mod tests {
                 "{image:?}"
             );
         }
+    }
+
+    #[test]
+    fn the_home_directory_is_for_the_native_shell_and_needs_the_object_service() {
+        let console = CONSOLE_SERVICE_SPEC;
+        let mut shell = NATIVE_TERMINAL_SHELL_SPEC;
+        assert_eq!(
+            validate_manifest(&[STORAGE_SERVICE_SPEC, console, shell]),
+            Ok(())
+        );
+        shell.depends_on = &[CONSOLE_SERVICE_ID];
+        assert_eq!(
+            validate_manifest(&[STORAGE_SERVICE_SPEC, console, shell]),
+            Err(ManifestError::HomeDirectoryWithoutStorageDependency { row: 2 })
+        );
+        for image in [
+            ServiceImage::Storage,
+            ServiceImage::LinuxShell,
+            ServiceImage::Audit,
+            ServiceImage::DesktopShell,
+            ServiceImage::Playground,
+            ServiceImage::Terminal,
+            ServiceImage::Console,
+        ] {
+            assert!(
+                !grant_supported_by_image(Grant::HomeDirectory, image),
+                "{image:?}"
+            );
+        }
+        assert!(grant_supported_by_image(
+            Grant::HomeDirectory,
+            ServiceImage::NativeShell
+        ));
     }
 
     #[test]

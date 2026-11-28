@@ -31,17 +31,25 @@ pub struct DesktopLaunchPage {
     pub flags: u64,
     /// Visual quality tier: [`LAUNCH_TIER_Q0`] or [`LAUNCH_TIER_Q1`].
     pub tier: u64,
+    /// `READ | WRITE | DIRECTORY` handle on the home directory (#390), or [`NO_HOME`]. Only a
+    /// row holding `Grant::HomeDirectory` gets one.
+    pub home_handle: u64,
+    /// The home directory's table object ([`crate::directory::HOME_DIRECTORY_ID`]), or
+    /// [`NO_HOME`].
+    pub home_directory_id: u64,
 }
 
 /// Bytes the launch policy writes.
 pub const DESKTOP_LAUNCH_BYTES: usize = core::mem::size_of::<DesktopLaunchPage>();
 
-const _: () = assert!(DESKTOP_LAUNCH_BYTES == 40);
+const _: () = assert!(DESKTOP_LAUNCH_BYTES == 56);
 const _: () = assert!(core::mem::offset_of!(DesktopLaunchPage, graphics_resource_id) == 8);
 const _: () = assert!(core::mem::offset_of!(DesktopLaunchPage, console_handle) == 16);
 
 /// `console_handle` when the launch policy granted no console.
 pub const NO_CONSOLE: u64 = u64::MAX;
+/// `home_handle` and `home_directory_id` when the row holds no home directory.
+pub const NO_HOME: u64 = u64::MAX;
 /// Per-input serial lines (`[APP ] input`, `[APP ] focus`, `[INPT] focus`, `[WIN ] moved`).
 /// Set only by `system-test-hooks`. Lifecycle lines are printed either way (decision D5, #218).
 /// Bit 0 (the retired self-test fault key) is reserved.
@@ -68,6 +76,15 @@ impl DesktopLaunchPage {
             None
         } else {
             Some(self.console_handle)
+        }
+    }
+
+    /// `(handle, table object id)` of the home directory, if one was granted.
+    pub const fn home(&self) -> Option<(u64, u64)> {
+        if self.home_handle == NO_HOME || self.home_directory_id == NO_HOME {
+            None
+        } else {
+            Some((self.home_handle, self.home_directory_id))
         }
     }
 }
@@ -174,10 +191,13 @@ mod tests {
             console_handle: NO_CONSOLE,
             flags: 1 << 0,
             tier: LAUNCH_TIER_Q0,
+            home_handle: NO_HOME,
+            home_directory_id: NO_HOME,
         };
         assert!(!page.input_trace());
         assert!(page.is_opaque_tier());
         assert_eq!(page.console(), None);
+        assert_eq!(page.home(), None);
         let page = DesktopLaunchPage {
             console_handle: 4,
             flags: LAUNCH_FLAG_INPUT_TRACE,
@@ -187,5 +207,11 @@ mod tests {
         assert!(page.input_trace());
         assert!(!page.is_opaque_tier());
         assert_eq!(page.console(), Some(4));
+        let page = DesktopLaunchPage {
+            home_handle: 0x48,
+            home_directory_id: crate::directory::HOME_DIRECTORY_ID,
+            ..page
+        };
+        assert_eq!(page.home(), Some((0x48, 0x004D_0000)));
     }
 }

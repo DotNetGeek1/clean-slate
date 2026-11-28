@@ -97,7 +97,8 @@ pub(crate) struct HeldAuthority {
     pub(crate) network_client: usize,
     /// `NetworkClient` entitlement records, which name the network service and no instance.
     pub(crate) network_client_entitlement: usize,
-    /// `/tmp` backing-object records (Linux `/tmp` write authority).
+    /// File-projection object records: the Linux `/tmp` backing objects and the `/home` table
+    /// (`TmpObjects`), or the native shell's home directory, which is that table (#390).
     pub(crate) tmp_objects: usize,
     /// Graphics-class records with `GFX_SERVE` (the compositor's own port).
     pub(crate) graphics_serve: usize,
@@ -279,7 +280,10 @@ impl HeldAuthority {
             network: held(Grant::NetworkService),
             network_client: network_client * usize::from(network_instance_live),
             network_client_entitlement: network_client,
-            tmp_objects: held(Grant::TmpObjects) * LINUX_FILE_OBJECT_GRANTS,
+            // The native shell's home directory is the `/home` table record a Linux row's
+            // `TmpObjects` also holds (#390); no row holds both.
+            tmp_objects: held(Grant::TmpObjects) * LINUX_FILE_OBJECT_GRANTS
+                + held(Grant::HomeDirectory),
             graphics_serve: held(Grant::GraphicsPort),
             graphics_shell: held(Grant::GraphicsShellRole),
             graphics_client: held(Grant::GraphicsAppRole),

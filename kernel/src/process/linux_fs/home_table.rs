@@ -13,7 +13,7 @@ pub use clean_slate_native_abi::directory::{
 
 /// The `/home` directory: its table object. Holding `READ`/`WRITE` with `DIRECTORY` on it is
 /// holding them on every file in `/home`.
-pub const HOME_TABLE_OBJECT_ID: u64 = 0x004D_0000;
+pub const HOME_TABLE_OBJECT_ID: u64 = clean_slate_native_abi::directory::HOME_DIRECTORY_ID;
 
 pub const fn home_file_object_id(slot: usize) -> u64 {
     directory::entry_object_id(HOME_TABLE_OBJECT_ID, slot)

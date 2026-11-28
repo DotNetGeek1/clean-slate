@@ -6,13 +6,14 @@
 //! console line and exits, and the row's restart policy starts a new shell.
 //!
 //! Authority is exactly what its manifest row grants: the kernel console line,
-//! `Console{CONSOLE_CONNECT}` on the console port, its heap budget (#356), and the native spawn
-//! grant (#389), with which it starts programs in its console session.
+//! `Console{CONSOLE_CONNECT}` on the console port, its heap budget (#356), the native spawn
+//! grant (#389), with which it starts programs in its console session, and, with
+//! `Grant::HomeDirectory`, the home directory its file commands work in (#390).
 //!
 //! Lines on the kernel console (`[IPC ] console pid=N: ...`):
 //!
 //! - `[NSH ] start pid=N`
-//! - `[NSH ] ready`
+//! - `[NSH ] ready home=on|off`
 //! - `[NSH ] exit reason=exit|end-of-input status=S`, or `reason=console-gone`, or
 //!   `reason=no-console` when no stream could be connected.
 
@@ -32,6 +33,7 @@ use clean_slate_nsh::session::run_session;
 use clean_slate_nsh::Shell;
 use clean_slate_runtime::console::{Console, ConsoleStream};
 use clean_slate_runtime::heap::{exit_out_of_memory, RuntimeHeap};
+use clean_slate_runtime::storage::Directory;
 use clean_slate_runtime::{process, Kernel};
 
 #[global_allocator]
@@ -58,10 +60,16 @@ pub extern "C" fn _start() -> ! {
         process::exit();
     };
     let _ = process::report_ready(&mut Kernel, 0);
-    log("[NSH ] ready\n");
+    let home = boot.home().map(|(handle, id)| Directory::new(handle, id));
+    log(if home.is_some() {
+        "[NSH ] ready home=on\n"
+    } else {
+        "[NSH ] ready home=off\n"
+    });
     // #389: a name no builtin has is started from the kernel's program table, in the console
     // session, and waited for.
     let mut shell = Shell::with_programs(boot.self_pid, SpawnPrograms::new(Kernel));
+    shell.state.home = home;
     shell
         .state
         .commands

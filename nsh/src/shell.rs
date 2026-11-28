@@ -5,10 +5,12 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::cell::RefCell;
 
+use clean_slate_runtime::storage::Directory;
 use clean_slate_runtime::Syscalls;
 
-use crate::parse::{self, Part, Word};
+use crate::parse::{self, Part, Simple, Word};
 
 /// A command's exit status, as `$?` reads it.
 pub type Status = u8;
@@ -38,11 +40,14 @@ impl Output for Vec<u8> {
     }
 }
 
-/// What a command runs with: the shell's state, the kernel and the output.
+/// What a command runs with: the shell's state, the kernel, its output and where its error
+/// messages go. `err` is the console even when `>` sends `out` to a file; without a
+/// redirection both are the console, in the order they were written.
 pub struct Context<'a> {
     pub state: &'a mut State,
     pub sys: &'a mut dyn Syscalls,
     pub out: &'a mut dyn Output,
+    pub err: &'a mut dyn Output,
 }
 
 /// A `&mut dyn Syscalls` as a sized [`Syscalls`], for the runtime's generic calls.
@@ -60,9 +65,36 @@ impl Context<'_> {
         Sys(&mut *self.sys)
     }
 
-    /// `nsh: <name>: <message>` and a newline.
+    /// `nsh: <name>: <message>` and a newline, on `err`.
     pub fn error(&mut self, name: &str, message: &str) {
-        self.out.write_str(&format!("nsh: {name}: {message}\n"));
+        self.err.write_str(&format!("nsh: {name}: {message}\n"));
+    }
+}
+
+/// One of two writers sharing one output, so `out` and `err` can both be the console.
+struct Shared<'a, 'b>(&'a RefCell<&'b mut dyn Output>);
+
+impl Output for Shared<'_, '_> {
+    fn write(&mut self, bytes: &[u8]) {
+        self.0.borrow_mut().write(bytes);
+    }
+}
+
+/// A redirected command's output, kept up to `limit` bytes: past it the redirection fails
+/// rather than cut the file short.
+struct Capture {
+    bytes: Vec<u8>,
+    limit: usize,
+    overflowed: bool,
+}
+
+impl Output for Capture {
+    fn write(&mut self, bytes: &[u8]) {
+        if self.overflowed || self.bytes.len() + bytes.len() > self.limit {
+            self.overflowed = true;
+            return;
+        }
+        self.bytes.extend_from_slice(bytes);
     }
 }
 
@@ -148,6 +180,9 @@ pub struct State {
     pub commands: CommandTable,
     /// Set by `exit`: the shell stops after the current command.
     pub exit: Option<Status>,
+    /// The home directory the file commands and `>` work in (#390), when the shell's row
+    /// holds it.
+    pub home: Option<Directory>,
 }
 
 impl State {
@@ -197,6 +232,7 @@ impl<P: Programs> Shell<P> {
     pub fn with_programs(pid: u64, programs: P) -> Self {
         let mut commands = CommandTable::new();
         commands.register(crate::builtins::CORE);
+        commands.register(crate::files::FILES);
         let mut vars = BTreeMap::new();
         vars.insert("PS1".to_string(), DEFAULT_PROMPT.to_string());
         Self {
@@ -208,6 +244,7 @@ impl<P: Programs> Shell<P> {
                 history_count: 0,
                 commands,
                 exit: None,
+                home: None,
             },
             programs,
         }
@@ -256,12 +293,13 @@ impl<P: Programs> Shell<P> {
 
     fn run_command(
         &mut self,
-        words: &[Word],
+        command: &Simple,
         sys: &mut dyn Syscalls,
         out: &mut dyn Output,
     ) -> Status {
+        let words = &command.words;
         // A command made only of `NAME=value` words sets those variables.
-        if words.iter().all(|word| word.assignment_name().is_some()) {
+        if command.redirect.is_none() && words.iter().all(|word| word.assignment_name().is_some()) {
             for word in words {
                 let text = self.state.expand(word);
                 if let Some((name, value)) = text.split_once('=') {
@@ -278,6 +316,49 @@ impl<P: Programs> Shell<P> {
                 (word.quoted || !text.is_empty()).then_some(text)
             })
             .collect();
+        let Some(redirect) = &command.redirect else {
+            let console = RefCell::new(out);
+            return self.run_args(&args, sys, &mut Shared(&console), &mut Shared(&console));
+        };
+        let target = self.state.expand(&redirect.target);
+        let file = match crate::files::RedirectFile::open(
+            self.state.home,
+            sys,
+            &target,
+            redirect.append,
+        ) {
+            Ok(file) => file,
+            Err(message) => {
+                out.write_str(&format!("nsh: {target}: {message}\n"));
+                return 1;
+            }
+        };
+        let mut capture = Capture {
+            bytes: Vec::new(),
+            limit: file.room(),
+            overflowed: false,
+        };
+        let status = self.run_args(&args, sys, &mut capture, out);
+        if capture.overflowed {
+            out.write_str(&format!("nsh: {target}: {}\n", crate::files::TOO_LARGE));
+            return 1;
+        }
+        match file.finish(sys, &capture.bytes) {
+            Ok(()) => status,
+            Err(message) => {
+                out.write_str(&format!("nsh: {target}: {message}\n"));
+                1
+            }
+        }
+    }
+
+    fn run_args(
+        &mut self,
+        args: &[String],
+        sys: &mut dyn Syscalls,
+        out: &mut dyn Output,
+        err: &mut dyn Output,
+    ) -> Status {
         let Some(name) = args.first() else {
             return 0;
         };
@@ -286,13 +367,14 @@ impl<P: Programs> Shell<P> {
                 state: &mut self.state,
                 sys,
                 out,
+                err,
             };
-            return (command.run)(&mut context, &args);
+            return (command.run)(&mut context, args);
         }
         match self.programs.run(name, &args[1..], out) {
             Some(status) => status,
             None => {
-                out.write_str(&format!("nsh: {name}: command not found\n"));
+                err.write_str(&format!("nsh: {name}: command not found\n"));
                 STATUS_NOT_FOUND
             }
         }
