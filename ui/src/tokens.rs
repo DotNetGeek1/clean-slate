@@ -117,8 +117,11 @@ pub struct Palette {
     pub primary_hover: Rgba,
     /// Primary control while pressed.
     pub primary_pressed: Rgba,
-    /// Keyboard focus ring.
+    /// Keyboard focus ring; also the text cursor.
     pub focus_ring: Rgba,
+    /// Selected text background in a focused editor (opaque cyan wash over the sunken
+    /// surface; primary text stays readable on it).
+    pub selection: Rgba,
     /// Positive status.
     pub success: Rgba,
     /// Warning status.
@@ -436,6 +439,7 @@ pub const CLEAN_SLATE_DARK: Theme = Theme {
         primary_hover: Rgba::rgb(0x6F, 0xE2, 0xF6),
         primary_pressed: Rgba::rgb(0x22, 0xB3, 0xCF),
         focus_ring: Rgba::rgb(0x3C, 0xD6, 0xF2),
+        selection: Rgba::rgb(0x16, 0x3A, 0x4A),
         success: Rgba::rgb(0x3D, 0xDC, 0x97),
         warning: Rgba::rgb(0xF2, 0xC1, 0x4E),
         danger: Rgba::rgb(0xF2, 0x66, 0x7E),

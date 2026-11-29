@@ -148,6 +148,7 @@ fn text_tokens_meet_wcag_aa_on_every_surface_they_appear_on() {
         ("surface", p.surface),
         ("surface_raised", p.surface_raised),
         ("surface_sunken", p.surface_sunken),
+        ("selection", p.selection),
         ("card", p.card.opaque),
         ("rail", p.rail.opaque),
         ("rail_hover", p.rail_hover),
@@ -195,6 +196,9 @@ fn text_tokens_meet_wcag_aa_on_every_surface_they_appear_on() {
         assert_contrast("hovered control", p.chrome_active_title, bg, 4.5);
     }
     assert_contrast("accent caption", p.accent_cyan, p.card.opaque, 4.5);
+    // The editor cursor (focus ring colour) must show on its background and on a selection.
+    assert_contrast("text cursor", p.focus_ring, p.surface_sunken, 3.0);
+    assert_contrast("text cursor in selection", p.focus_ring, p.selection, 3.0);
 }
 
 #[test]

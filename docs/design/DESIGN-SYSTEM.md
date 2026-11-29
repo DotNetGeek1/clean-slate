@@ -62,7 +62,8 @@ All colours are sRGB with straight alpha (`Rgba`), premultiplied at paint time. 
 | `text_on_accent` | `#04131A` | text on cyan |
 | `accent_cyan` / `accent_magenta` / `accent_blue` | `#3CD6F2` / `#D06CF2` / `#6283FF` | accents |
 | `primary_hover` / `primary_pressed` | `#6FE2F6` / `#22B3CF` | primary control states |
-| `focus_ring` | `#3CD6F2` | keyboard focus |
+| `focus_ring` | `#3CD6F2` | keyboard focus, text cursor |
+| `selection` | `#163A4A` | selected text in a focused editor |
 | `success` / `warning` / `danger` | `#3DDC97` / `#F2C14E` / `#F2667E` | status only |
 | `chrome_active_bar` / `chrome_inactive_bar` | `#161C29` / `#0E1119` | title bars |
 | `chrome_active_border` / `chrome_inactive_border` | `#2D6676` / `#1E2430` | frame borders |
@@ -183,6 +184,20 @@ These live in `clean_slate_ui::widgets`. Each has `measure(style)` (where meanin
 - `Toggle`: `new(on)` and `labelled(on, label)`; a 44×24 track inside a 2 px focus margin.
 - `RailItem`, `SearchField`, `divider`.
 - Layout helpers (`clean_slate_ui::layout`): `RectExt` (inset, split, centre, contains), `Insets`, and `Flow` (an allocation-free row or column).
+
+### Text editor
+
+`clean_slate_ui::editor` (#413) is the multi-line text editor, in three parts:
+
+- `Editor`: the model. A UTF-8 buffer with a line index, a cursor and selection anchor, edits, moves (char, word, line, page, Home/End, document), Shift-extended selection, select all, and grouped undo/redo (a typed word is one step). It also keeps a dirty flag (clean again after undoing back to the saved text) and a revision counter. Everything lives in one caller-provided arena of `Limits::arena_bytes()` bytes (`Limits::DOCUMENT`: 1 MiB of text, 64 Ki lines, 128 KiB and 512 steps of undo), so the crate stays allocation-free. An edit past a cap is refused and changes nothing.
+- `EditorInput`: compositor `Text`, `Key`, `KeyRepeat` and pointer events to edits. Arrows, Home/End, Page Up/Down (Ctrl for word or document), Backspace/Delete (Ctrl for a word), Enter, Tab, Ctrl-A/Z/Y (Ctrl-Shift-Z redoes); Ctrl-S comes back as `Response::Save`. A click places the cursor, Shift-click and drag select, and the wheel scrolls.
+- `EditorView`: paints `surface_sunken` with an optional line-number gutter, the selection (`selection`, or `surface_raised` when unfocused), body text with tabs on four columns, and a 2 px `focus_ring` cursor when focused. It scrolls to follow the cursor (sideways for long lines; no soft wrap yet, but rows map to lines in one place) and reports `cursor_rect`.
+
+| Cursor | Selection | Scrolled |
+| --- | --- | --- |
+| ![Editor cursor](m10-editor-cursor.png) | ![Editor selection](m10-editor-selection.png) | ![Editor scrolled](m10-editor-scrolled.png) |
+
+`reference::render_editor` and `reference::editor_probes` give app lanes a host render and point checks for the empty, cursor, selection and scrolled states.
 
 Native apps (#117) build their content from these with no compositor special cases. An app renders into its own `Toplevel` surface buffer with `Canvas::new(bytes, layout)`, paints widgets, and commits the resulting `Damage`.
 

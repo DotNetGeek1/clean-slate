@@ -6,6 +6,7 @@
 //!   ([`CLEAN_SLATE_DARK`]).
 //! - [`quality`]: Q0–Q3 tiers, switchable [`Effects`] and the [`Style`] passed to primitives.
 //! - [`widgets`]: text, card, button, toggle, rail item, search field (shell and #117).
+//! - [`editor`]: the multi-line text editor (model, input mapping, view; #413).
 //! - [`chrome`]: [`ChromeStyle`], the look/metrics boundary consumed by the window manager.
 //! - [`cursor`]: the compositor-owned pointer visual.
 //! - [`shell`]: zones, surface plan, wallpaper, rail and rail interaction.
@@ -21,6 +22,7 @@
 
 pub mod chrome;
 pub mod cursor;
+pub mod editor;
 pub mod icon;
 pub mod layout;
 pub mod paint;
@@ -33,6 +35,7 @@ pub mod tokens;
 pub mod widgets;
 
 pub use chrome::{ChromeControl, ChromeState, ChromeStyle, CleanSlateChrome};
+pub use editor::{Editor, EditorInput, EditorView};
 pub use icon::Icon;
 pub use quality::{Effects, QualityTier, Style};
 pub use shell::{RailInput, Shell, ShellConfig, ShellZones};

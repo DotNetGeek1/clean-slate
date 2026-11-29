@@ -1,4 +1,5 @@
-//! Renders the M10 reference desktop at Q0 and Q1 to PNG for design review.
+//! Renders the M10 reference desktop at Q0 and Q1, and the text editor (#413) in each
+//! reference state, to PNG for design review.
 //!
 //! ```text
 //! cargo run -p clean-slate-ui --example render_reference -- [OUTPUT_DIR]
@@ -6,10 +7,11 @@
 //!
 //! The default output directory is `target/ui-reference`; the committed copies live in
 //! `docs/design/`. CI never compares these files: structural checks use
-//! `clean_slate_ui::reference::probes`.
+//! `clean_slate_ui::reference::probes` and `editor_probes`.
 
 use std::path::PathBuf;
 
+use clean_slate_graphics::{BufferLayout, PixelFormat};
 use clean_slate_raster::{Canvas, Crc32};
 use clean_slate_ui::{reference, QualityTier, CLEAN_SLATE_DARK};
 
@@ -34,6 +36,23 @@ fn main() -> std::io::Result<()> {
             layout.stride_bytes(),
         );
         let path = dir.join(name);
+        std::fs::write(&path, encode_png(layout.width(), layout.height(), &rgb))?;
+        println!("wrote {}", path.display());
+    }
+    for state in reference::EditorState::ALL {
+        let size = reference::EDITOR_SIZE;
+        let layout = BufferLayout::packed(size.width, size.height, PixelFormat::Xrgb8888)
+            .expect("editor layout");
+        let mut bytes = vec![0u8; layout.byte_len()];
+        let mut canvas = Canvas::new(&mut bytes, layout).expect("editor layout");
+        reference::render_editor(&mut canvas, &CLEAN_SLATE_DARK, QualityTier::Q0, state);
+        let rgb = bgrx_rows_to_rgb(
+            &bytes,
+            layout.width(),
+            layout.height(),
+            layout.stride_bytes(),
+        );
+        let path = dir.join(format!("m10-editor-{}.png", state.name()));
         std::fs::write(&path, encode_png(layout.width(), layout.height(), &rgb))?;
         println!("wrote {}", path.display());
     }

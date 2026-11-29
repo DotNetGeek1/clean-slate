@@ -5,6 +5,10 @@
 //! controls, the rail above them, and the cursor. It is a host-side preview, not a compositor:
 //! the integrated desktop produces the same pixels from separate surfaces via #112/#115.
 //!
+//! [`render_editor`] paints the text editor (#413) in each [`EditorState`] into an
+//! [`EDITOR_SIZE`] buffer, and [`editor_probes`] lists its point checks, so an app lane can
+//! compare a screendump of its editor against the host render.
+//!
 //! [`probes`] lists point checks with token colours. Visual acceptance compares those points
 //! rather than full-frame hashes, so unrelated rendering changes do not break screenshots.
 
@@ -14,6 +18,7 @@ use clean_slate_raster::Canvas;
 
 use crate::chrome::{ChromeControl, ChromeState, ChromeStyle, CleanSlateChrome};
 use crate::cursor::{paint_cursor, ARROW};
+use crate::editor::{Editor, EditorView, Limits};
 use crate::layout::{Flow, RectExt};
 use crate::paint::fill;
 use crate::quality::{QualityTier, Style};
@@ -244,4 +249,185 @@ pub fn probes(theme: &Theme, tier: QualityTier) -> [Probe; 9] {
             expected: p.cursor_fill,
         },
     ]
+}
+
+// ---- text editor (#413) ----------------------------------------------------------------
+
+/// Size of an editor reference render.
+pub const EDITOR_SIZE: Size = Size {
+    width: 480,
+    height: 200,
+};
+
+/// The editor states with a reference render.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditorState {
+    /// No text; the cursor at the start.
+    Empty,
+    /// A few lines with the cursor inside the second.
+    Cursor,
+    /// A selection from the first line into the second.
+    Selection,
+    /// Forty lines, scrolled so the cursor on line 30 is on screen.
+    Scrolled,
+}
+
+impl EditorState {
+    /// Every state, in review order.
+    pub const ALL: [Self; 4] = [Self::Empty, Self::Cursor, Self::Selection, Self::Scrolled];
+
+    /// Short name for file names and messages.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Empty => "empty",
+            Self::Cursor => "cursor",
+            Self::Selection => "selection",
+            Self::Scrolled => "scrolled",
+        }
+    }
+}
+
+/// Small caps that fit the reference text on the stack.
+const EDITOR_LIMITS: Limits = Limits {
+    text_bytes: 2048,
+    lines: 64,
+    history_bytes: 512,
+    history_steps: 8,
+};
+
+const EDITOR_ARENA: usize = EDITOR_LIMITS.arena_bytes();
+
+const EDITOR_SAMPLE: &str = "Build a calmer desktop\nLeft rail, no dock.\n\tTabs line up on four columns.\nOpaque first, translucent when cheap.\n";
+
+/// Builds the editor and view for `state` over `arena`.
+fn editor_for<'a>(
+    theme: &Theme,
+    state: EditorState,
+    arena: &'a mut [u8; EDITOR_ARENA],
+) -> (Editor<&'a mut [u8]>, EditorView) {
+    let mut editor = Editor::new(&mut arena[..], EDITOR_LIMITS).expect("reference arena");
+    let bounds = Rect {
+        x: 0,
+        y: 0,
+        width: EDITOR_SIZE.width,
+        height: EDITOR_SIZE.height,
+    };
+    let mut view = EditorView::new(theme, bounds).with_gutter(true);
+    match state {
+        EditorState::Empty => {}
+        EditorState::Cursor => {
+            editor.set_text(EDITOR_SAMPLE).expect("sample fits");
+            let at = editor.line_range(1).start + 5;
+            editor.set_cursor(at, false);
+        }
+        EditorState::Selection => {
+            editor.set_text(EDITOR_SAMPLE).expect("sample fits");
+            editor.set_cursor(6, false);
+            let end = editor.line_range(1).start + 4;
+            editor.set_cursor(end, true);
+        }
+        EditorState::Scrolled => {
+            let mut line = *b"Line 00\n";
+            for n in 1..=40u8 {
+                line[5] = b'0' + n / 10;
+                line[6] = b'0' + n % 10;
+                let text = core::str::from_utf8(&line).expect("ascii");
+                let text = if n == 40 { &text[..7] } else { text };
+                editor.insert(text).expect("lines fit");
+            }
+            let at = editor.line_range(29).start + 4;
+            editor.set_cursor(at, false);
+        }
+    }
+    view.follow_cursor(&editor);
+    (editor, view)
+}
+
+/// Paints the focused editor in `state` into an [`EDITOR_SIZE`] canvas.
+pub fn render_editor(
+    canvas: &mut Canvas<'_>,
+    theme: &Theme,
+    tier: QualityTier,
+    state: EditorState,
+) {
+    let mut arena = [0u8; EDITOR_ARENA];
+    let (editor, view) = editor_for(theme, state, &mut arena);
+    view.paint(
+        canvas,
+        Style::new(theme, tier),
+        &editor,
+        WidgetState::FOCUSED,
+    );
+}
+
+/// The view for `state` after it followed the cursor (for scroll and layout checks).
+pub fn editor_view(theme: &Theme, state: EditorState) -> EditorView {
+    let mut arena = [0u8; EDITOR_ARENA];
+    editor_for(theme, state, &mut arena).1
+}
+
+/// Structural probes for [`render_editor`] in `state`.
+pub fn editor_probes(theme: &Theme, state: EditorState) -> [Probe; 4] {
+    let mut arena = [0u8; EDITOR_ARENA];
+    let (editor, view) = editor_for(theme, state, &mut arena);
+    let p = &theme.palette;
+    let layout = view.layout(&editor);
+    let gutter = layout.gutter.expect("reference shows the gutter");
+    let text = layout.text;
+    let cursor = view.cursor_rect(&editor).expect("cursor on screen");
+    let lh = view.line_height() as i32;
+    let cell = theme.font.cell().0 as i32;
+    // Row tops sit above the glyph cell (the line height has leading), so they are ink-free.
+    let row_top = |row: i32| text.y + row * lh + 1;
+    let gutter_probe = Probe {
+        name: "gutter",
+        at: Point {
+            x: gutter.x + 2,
+            y: gutter.y + 2,
+        },
+        expected: p.surface,
+    };
+    let cursor_probe = Probe {
+        name: "cursor bar",
+        at: Point {
+            x: cursor.x,
+            y: cursor.y + 1,
+        },
+        expected: p.focus_ring,
+    };
+    let background = Probe {
+        name: "editor background past the text",
+        at: Point {
+            x: text.right() - 4,
+            y: text.bottom() - 4,
+        },
+        expected: p.surface_sunken,
+    };
+    let fourth = match state {
+        EditorState::Selection => Probe {
+            name: "selection on the first line",
+            at: Point {
+                x: text.x + 10 * cell,
+                y: row_top(0),
+            },
+            expected: p.selection,
+        },
+        EditorState::Scrolled => Probe {
+            name: "cursor line is the last row",
+            at: Point {
+                x: cursor.x,
+                y: text.y + (view.rows(&editor) as i32 - 1) * lh + 1,
+            },
+            expected: p.focus_ring,
+        },
+        EditorState::Empty | EditorState::Cursor => Probe {
+            name: "no selection on the cursor line",
+            at: Point {
+                x: cursor.x + 3 * cell,
+                y: cursor.y + 1,
+            },
+            expected: p.surface_sunken,
+        },
+    };
+    [gutter_probe, cursor_probe, background, fourth]
 }
