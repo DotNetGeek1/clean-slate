@@ -79,6 +79,69 @@ pub const NET_SUBOP_AUDIT_REFUSAL: u64 = 13;
 /// `r9` is a [`NetLeaseReport`] word when the call follows a DHCP lease change (#360), which
 /// the kernel logs on serial, or 0. Returns 0, or `EINVAL` / `EACCES` / `ESTALE`.
 pub const NET_SUBOP_PUBLISH_RESOLVER: u64 = 14;
+/// The live service reports an allowed access of a client's for the privacy ledger (#408):
+/// `rsi` = raw-device handle, `rdx` = a [`NetAccessReport`] ([`NET_ACCESS_REPORT_BYTES`]),
+/// `r10` = the looked-up name for a `Lookup` report (`r8` bytes, which must match the report's
+/// [`clean_slate_capability::NetLookup`] length), else 0 and 0. The kernel writes it to the
+/// audit ring as a `clean_slate_capability::AccessRecord` charged to the client, with the app
+/// the kernel attested for `(pid, generation)` (never one the service names), followed for a
+/// lookup by its `Name` records, all in one step. The client must be a holder the service is
+/// serving (an exit popped but not yet acknowledged still is). Returns 0, or `EINVAL` /
+/// `EACCES` / `ESTALE`.
+pub const NET_SUBOP_AUDIT_ACCESS: u64 = 17;
+
+/// Bytes of a [`NetAccessReport`] on the wire.
+pub const NET_ACCESS_REPORT_BYTES: usize = 40;
+
+/// One allowed access, as the service sends it with [`NET_SUBOP_AUDIT_ACCESS`]: the fields of
+/// a `Network` [`clean_slate_capability::AccessRecord`] the service may choose. `phase` is a
+/// [`clean_slate_capability::NetAccessPhase`] other than `Name`, which only the kernel writes;
+/// `resource` a [`clean_slate_capability::NetDestination`] encoding whose transport fits the
+/// phase; `count` at least 1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NetAccessReport {
+    pub pid: u64,
+    pub generation: u64,
+    pub resource: u64,
+    pub detail: u64,
+    pub count: u32,
+    pub phase: u8,
+}
+
+impl NetAccessReport {
+    pub fn encode(&self) -> [u8; NET_ACCESS_REPORT_BYTES] {
+        let mut out = [0u8; NET_ACCESS_REPORT_BYTES];
+        out[0..8].copy_from_slice(&self.pid.to_le_bytes());
+        out[8..16].copy_from_slice(&self.generation.to_le_bytes());
+        out[16..24].copy_from_slice(&self.resource.to_le_bytes());
+        out[24..32].copy_from_slice(&self.detail.to_le_bytes());
+        out[32..36].copy_from_slice(&self.count.to_le_bytes());
+        out[36] = self.phase;
+        out
+    }
+
+    /// `None` when the reserved bytes are not zero.
+    pub fn decode(raw: &[u8; NET_ACCESS_REPORT_BYTES]) -> Option<Self> {
+        if raw[37..].iter().any(|&byte| byte != 0) {
+            return None;
+        }
+        let word = |at: usize| {
+            let mut le = [0u8; 8];
+            le.copy_from_slice(&raw[at..at + 8]);
+            u64::from_le_bytes(le)
+        };
+        let mut count = [0u8; 4];
+        count.copy_from_slice(&raw[32..36]);
+        Some(Self {
+            pid: word(0),
+            generation: word(8),
+            resource: word(16),
+            detail: word(24),
+            count: u32::from_le_bytes(count),
+            phase: raw[36],
+        })
+    }
+}
 
 /// What happened to the network service's DHCP lease (#360), as `NET_SUBOP_PUBLISH_RESOLVER`
 /// carries it in `r9`: the event in bits 40..48, the prefix length in bits 32..40, and the
@@ -412,6 +475,23 @@ mod native_abi_mirrors_the_service_protocol {
     use clean_slate_network::addr::{BoundedHostname, Ipv4Addr, SocketAddrV4};
 
     #[test]
+    fn an_access_report_round_trips() {
+        let report = super::NetAccessReport {
+            pid: 7,
+            generation: 3,
+            resource: 0x0001_0a00_0202_0050,
+            detail: u64::MAX,
+            count: 10,
+            phase: 2,
+        };
+        let wire = report.encode();
+        assert_eq!(super::NetAccessReport::decode(&wire), Some(report));
+        let mut reserved = wire;
+        reserved[39] = 1;
+        assert_eq!(super::NetAccessReport::decode(&reserved), None);
+    }
+
+    #[test]
     fn every_network_subop_has_its_own_number() {
         let subops = [
             super::NET_SUBOP_SUBMIT,
@@ -430,6 +510,7 @@ mod native_abi_mirrors_the_service_protocol {
             super::NET_SUBOP_PUBLISH_RESOLVER,
             super::NET_SUBOP_WAIT,
             super::NET_SUBOP_DISCARD,
+            super::NET_SUBOP_AUDIT_ACCESS,
         ];
         for (index, subop) in subops.iter().enumerate() {
             assert!(

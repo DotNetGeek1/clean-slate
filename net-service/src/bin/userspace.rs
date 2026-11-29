@@ -43,6 +43,7 @@ use clean_slate_network::tls::{
     TLS_RECORD_BUFFER_BYTES, TLS_SCRATCH_PAGES,
 };
 use clean_slate_runtime::heap::{ArenaPages, Heap};
+use clean_slate_service_fixtures::network_ledger::{LedgerReport, NetLedger};
 use clean_slate_service_fixtures::network_stats::{AppNetStats, NetStatsEvent};
 use clean_slate_service_fixtures::ready_detail::NetworkReadyDetail;
 use clean_slate_service_fixtures::{
@@ -57,8 +58,8 @@ use clean_slate_service_fixtures::{
     NETWORK_SERVICE_MODE_STALE_CLOSE, NETWORK_SERVICE_MODE_UNAUTHORIZED_PROBE,
     NETWORK_SERVICE_NEXT_METADATA_BYTES, NETWORK_SERVICE_NEXT_WIRE_BYTES,
     NETWORK_SERVICE_RESULT_ERROR, NETWORK_SERVICE_RESULT_OK, NETWORK_SERVICE_TRUST_ADDRESS,
-    NETWORK_STATUS_PENDING, NET_SUBOP_ACK_HOLDER_EXIT, NET_SUBOP_AUDIT_REFUSAL,
-    NET_SUBOP_MONOTONIC_TICKS, NET_SUBOP_POLL, NET_SUBOP_POP_HOLDER_EXIT,
+    NETWORK_STATUS_PENDING, NET_SUBOP_ACK_HOLDER_EXIT, NET_SUBOP_AUDIT_ACCESS,
+    NET_SUBOP_AUDIT_REFUSAL, NET_SUBOP_MONOTONIC_TICKS, NET_SUBOP_POLL, NET_SUBOP_POP_HOLDER_EXIT,
     NET_SUBOP_PUBLISH_RESOLVER, NET_SUBOP_RAW_GEOMETRY, NET_SUBOP_RAW_RECEIVE,
     NET_SUBOP_RAW_TRANSMIT, NET_SUBOP_SERVICE_COMPLETE, NET_SUBOP_SERVICE_NEXT, NET_SUBOP_SUBMIT,
     NET_SUBOP_TICK_PERIOD_NS, NET_SUBOP_WAIT_WORK, NET_WAIT_WORK_REQUESTS, NET_WAIT_WORK_RX,
@@ -346,6 +347,11 @@ const STOP_FLUSH_MS: u64 = 300;
 /// DHCP lease, if the address came from one, is given back with DHCPRELEASE and the kernel
 /// logs `[NET ] dhcp released`; then the instance exits, which init logs as a clean stop.
 fn stop_service(ctx: &mut ServiceContext<'_>) -> ! {
+    // #408: connections still open are closed in the ledger, and what it holds is reported.
+    let raw_handle = ctx.raw_handle;
+    ledger().flush_all(ledger_now(), &mut |report| {
+        send_access_report(raw_handle, report)
+    });
     close_every_tcp_session(ctx.service_generation);
     flush_tcp_closes();
     if let Some(dhcp) = dhcp_runtime() {
@@ -920,8 +926,12 @@ enum ParkedWork {
         connection: SessionId,
         deadline: u64,
     },
-    /// Cache-miss resolve; the resolver enforces the query deadline.
-    Resolve { query_id: u32 },
+    /// Cache-miss resolve; the resolver enforces the query deadline. The name is kept for
+    /// the privacy ledger (#408).
+    Resolve {
+        query_id: u32,
+        name: BoundedHostname,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -932,6 +942,21 @@ struct ParkedRequest {
 }
 
 impl ParkedRequest {
+    /// The client request this parked work answers.
+    fn request(&self) -> NetworkRequest {
+        match self.work {
+            ParkedWork::UdpReceive { session, max_len }
+            | ParkedWork::TcpReceive { session, max_len } => {
+                NetworkRequest::Receive { session, max_len }
+            }
+            ParkedWork::TcpAccept { session } => NetworkRequest::Accept { session },
+            ParkedWork::TcpConnect { session, dest, .. } => {
+                NetworkRequest::Connect { session, dest }
+            }
+            ParkedWork::Resolve { name, .. } => NetworkRequest::Resolve { name },
+        }
+    }
+
     fn session(&self) -> Option<SessionId> {
         match self.work {
             ParkedWork::UdpReceive { session, .. }
@@ -1157,6 +1182,8 @@ fn run_service_loop(bootstrap: &mut NetworkServiceBootstrap) -> ! {
     unsafe {
         *core::ptr::addr_of_mut!(REFUSAL_REPORTS) =
             RefusalReports::new(ms_to_irq_ticks(REFUSAL_REPORT_INTERVAL_MS));
+        *core::ptr::addr_of_mut!(LEDGER) =
+            NetLedger::new(ms_to_irq_ticks(LEDGER_REPORT_INTERVAL_MS));
     }
     bootstrap.net_role_handle = raw_handle;
     let generation = SessionGeneration::new(bootstrap.service_generation);
@@ -1280,6 +1307,8 @@ fn run_service_loop(bootstrap: &mut NetworkServiceBootstrap) -> ! {
         let Ok(now) = monotonic_ticks() else {
             finish();
         };
+        let raw_handle = ctx.raw_handle;
+        ledger().pump(now, &mut |report| send_access_report(raw_handle, report));
         let progressed = pump_dhcp(&mut ctx, now)
             | pump_dns_over_tcp(ctx.service_generation, now)
             | pump_parked_requests(&mut ctx, now)
@@ -1313,6 +1342,7 @@ fn run_service_loop(bootstrap: &mut NetworkServiceBootstrap) -> ! {
         {
             if !matches!(request, NetworkRequest::Stats { .. }) {
                 count_response(&caller, &response);
+                record_access(&ctx, caller, &request, &response);
             }
             ctx.complete(request_id, response, out_len);
         }
@@ -1562,6 +1592,7 @@ fn next_service_deadline<F>(ctx: &ServiceContext<'_>, tls: &TlsJob<'_, F>) -> Op
         resolver_deadline,
         tls_deadline,
         dhcp_deadline,
+        ledger().next_deadline(),
     ]
     .into_iter()
     .flatten()
@@ -1974,6 +2005,7 @@ fn pump_parked_requests(ctx: &mut ServiceContext<'_>, now: u64) -> bool {
         };
         ctx.parked.slots[index] = None;
         count_response(&entry.caller, &response);
+        record_access(ctx, entry.caller, &entry.request(), &response);
         ctx.complete(entry.request_id, response, out_len);
         completed = true;
     }
@@ -2037,7 +2069,7 @@ fn poll_parked(
             Ok(None) => None,
             Ok(Some(response)) | Err(response) => Some((response, 0)),
         },
-        ParkedWork::Resolve { query_id } => {
+        ParkedWork::Resolve { query_id, .. } => {
             let result = udp_resolver().ok()?.take_result(query_id, caller)?;
             Some((resolve_response(result), 0))
         }
@@ -2621,6 +2653,110 @@ fn report_refusal(
     ]);
 }
 
+/// #408: the shortest time between two reports of one ledger entry.
+const LEDGER_REPORT_INTERVAL_MS: u64 = 10_000;
+
+/// #408: the privacy-ledger table. Only the service loop touches it.
+static mut LEDGER: NetLedger = NetLedger::new(0);
+
+fn ledger() -> &'static mut NetLedger {
+    unsafe { &mut *core::ptr::addr_of_mut!(LEDGER) }
+}
+
+/// Ledger time; a clock that fails reads as 0, which only delays reports.
+fn ledger_now() -> u64 {
+    monotonic_ticks().unwrap_or(0)
+}
+
+/// Sends one allowed access to the audit ring (`NET_SUBOP_AUDIT_ACCESS`). The kernel names the
+/// app. A failed report changes nothing for the client, whose access went ahead either way.
+fn send_access_report(raw_handle: u64, report: LedgerReport<'_>) {
+    let wire = report.report.encode();
+    let name = if report.name.is_empty() {
+        0
+    } else {
+        report.name.as_ptr() as u64
+    };
+    let _ = net_request([
+        NET_SUBOP_AUDIT_ACCESS,
+        raw_handle,
+        wire.as_ptr() as u64,
+        name,
+        report.name.len() as u64,
+        0,
+    ]);
+}
+
+fn net_destination(transport: NetTransport, dest: SocketAddrV4) -> NetDestination {
+    NetDestination {
+        transport,
+        addr: dest.addr.octets(),
+        port: dest.port,
+    }
+}
+
+/// Tells the ledger what a completed request did for `caller`: a connection opened or
+/// accepted, bytes moved, a session closed, a name looked up. Called beside `count_response`,
+/// so cancelled requests record nothing.
+fn record_access(
+    ctx: &ServiceContext<'_>,
+    caller: clean_slate_network::protocol::TrustedCaller,
+    request: &NetworkRequest,
+    response: &NetworkResponse,
+) {
+    let raw_handle = ctx.raw_handle;
+    let mut report = |report: LedgerReport<'_>| send_access_report(raw_handle, report);
+    let now = ledger_now();
+    match (*request, *response) {
+        (NetworkRequest::Connect { session, dest }, NetworkResponse::Connect) => {
+            let transport = match ctx.service.session_kind(caller, session) {
+                Ok(SocketKind::Udp | SocketKind::LinuxUdp) => NetTransport::Udp,
+                Ok(SocketKind::Tcp | SocketKind::LinuxTcp) => NetTransport::Tcp,
+                Err(_) => return,
+            };
+            let dest = net_destination(transport, dest);
+            ledger().opened(caller, session.index(), dest, now, &mut report);
+        }
+        (NetworkRequest::Accept { .. }, NetworkResponse::Accept { session, peer }) => {
+            let owner = plain_tcp_owner(ctx.service_generation);
+            let local_port = plain_tcp_slot(session)
+                .and_then(|slot| *slot)
+                .and_then(|mapping| {
+                    shared_tcp_transport_mut()
+                        .table()
+                        .get(mapping.connection, owner)
+                        .ok()
+                        .map(|conn| conn.local.port)
+                })
+                .unwrap_or(0);
+            let dest = NetDestination {
+                transport: NetTransport::TcpListen,
+                addr: peer.addr.octets(),
+                port: local_port,
+            };
+            ledger().opened(caller, session.index(), dest, now, &mut report);
+        }
+        (NetworkRequest::Send { session, .. }, NetworkResponse::Send { bytes_sent }) => {
+            ledger().sent(session.index(), bytes_sent);
+        }
+        (NetworkRequest::Receive { session, .. }, NetworkResponse::Receive { payload_len }) => {
+            ledger().received(session.index(), payload_len);
+        }
+        (NetworkRequest::Close { session }, NetworkResponse::Close) => {
+            ledger().closed(session.index(), now, &mut report);
+        }
+        (NetworkRequest::Resolve { name }, NetworkResponse::Resolve { addr, .. }) => {
+            ledger().looked_up(caller, name.as_bytes(), 1, addr.octets(), now, &mut report);
+        }
+        (NetworkRequest::Resolve { name }, NetworkResponse::Error { code })
+            if code == NetworkError::NotFound.code() =>
+        {
+            ledger().looked_up(caller, name.as_bytes(), 0, [0; 4], now, &mut report);
+        }
+        _ => {}
+    }
+}
+
 fn resolve_response(
     result: Result<(Ipv4Addr, u32), clean_slate_network::dns::DnsError>,
 ) -> NetworkResponse {
@@ -2641,6 +2777,7 @@ fn handle_service_resolve(
     name: BoundedHostname,
 ) -> Option<(NetworkResponse, u32)> {
     let error = |err: NetworkError| Some((NetworkResponse::Error { code: err.code() }, 0));
+    let hostname = name;
     let Ok(name) = name.as_str() else {
         return error(NetworkError::InvalidRequest);
     };
@@ -2665,7 +2802,10 @@ fn handle_service_resolve(
     ctx.parked.park(ParkedRequest {
         request_id,
         caller,
-        work: ParkedWork::Resolve { query_id },
+        work: ParkedWork::Resolve {
+            query_id,
+            name: hostname,
+        },
     });
     None
 }
@@ -2772,6 +2912,11 @@ fn pump_tls_job<F: Future<Output = TlsJobOutput>>(
         }) => tls_error(err),
     };
     count_response(&active.caller, &response);
+    let request = NetworkRequest::Send {
+        session: active.session,
+        payload_len: active.bytes_sent,
+    };
+    record_access(ctx, active.caller, &request, &response);
     ctx.complete(active.request_id, response, 0);
     true
 }
@@ -2877,6 +3022,11 @@ fn drain_holder_exits<F>(ctx: &mut ServiceContext<'_>, tls: &mut TlsJob<'_, F>) 
         close_linux_tcp_connections_for_caller(ctx.service_generation, caller);
         refusal_reports().forget(caller);
         app_stats().on_holder_exit(&caller);
+        // Before the exit is acknowledged, while the kernel still counts the caller a client.
+        let raw_handle = ctx.raw_handle;
+        ledger().holder_exit(caller, ledger_now(), &mut |report| {
+            send_access_report(raw_handle, report)
+        });
         let (sessions, pending) = ctx.service.on_holder_exit(caller);
         let ack = net_request([
             NET_SUBOP_ACK_HOLDER_EXIT,

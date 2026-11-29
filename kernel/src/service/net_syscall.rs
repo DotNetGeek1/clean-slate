@@ -1,11 +1,12 @@
 //! Network capability and bridge syscall wiring (M7.3 service path).
 
+use clean_slate_capability::access::{net_name_chunk_words, NET_NAME_CHUNK_BYTES};
 use clean_slate_capability::syscall_abi::{
     SYSCALL_EACCES, SYSCALL_EINVAL, SYSCALL_ENOSPC, SYSCALL_ESTALE,
 };
 use clean_slate_capability::{
-    AuditEvent, AuditKind, CapabilityState, HolderId, NetDestination, PolicyRefusal, ResourceClass,
-    ResourceRef, Rights,
+    AccessRecord, AuditEvent, AuditKind, CapabilityState, HolderId, NetAccessPhase, NetDestination,
+    NetLookup, NetTransport, PolicyRefusal, ResourceClass, ResourceRef, Rights,
 };
 use clean_slate_network::addr::{Ipv4Addr, SocketAddrV4};
 use clean_slate_network::error::DenialReason;
@@ -17,8 +18,8 @@ use clean_slate_service_fixtures::{
     NETWORK_CAPABILITY_VERSION, NETWORK_CLIENT_DEVICE_ID, NETWORK_DEVICE_ID,
     NETWORK_MAX_PAYLOAD_BYTES, NETWORK_SERVICE_NEXT_METADATA_BYTES,
     NETWORK_SERVICE_NEXT_WIRE_BYTES, NETWORK_STATUS_PENDING, NET_SUBOP_ACK_HOLDER_EXIT,
-    NET_SUBOP_AUDIT_REFUSAL, NET_SUBOP_DISCARD, NET_SUBOP_MONOTONIC_TICKS, NET_SUBOP_POLL,
-    NET_SUBOP_POP_HOLDER_EXIT, NET_SUBOP_PUBLISH_RESOLVER, NET_SUBOP_RAW_GEOMETRY,
+    NET_SUBOP_AUDIT_ACCESS, NET_SUBOP_AUDIT_REFUSAL, NET_SUBOP_DISCARD, NET_SUBOP_MONOTONIC_TICKS,
+    NET_SUBOP_POLL, NET_SUBOP_POP_HOLDER_EXIT, NET_SUBOP_PUBLISH_RESOLVER, NET_SUBOP_RAW_GEOMETRY,
     NET_SUBOP_RAW_RECEIVE, NET_SUBOP_RAW_TRANSMIT, NET_SUBOP_SERVICE_COMPLETE,
     NET_SUBOP_SERVICE_NEXT, NET_SUBOP_SUBMIT, NET_SUBOP_TICK_PERIOD_NS, NET_SUBOP_WAIT,
     NET_SUBOP_WAIT_WORK, NET_WAIT_WORK_MASK, NET_WAIT_WORK_REQUESTS, NET_WAIT_WORK_RX,
@@ -52,7 +53,9 @@ const TX_SPACE_TIMEOUT_NS: u64 = 500_000_000;
 use crate::service::service_lifecycle_controller_mut;
 use crate::syscall::current_syscall_caller_pid;
 use crate::time::{irq_period_ns, monotonic_ns, monotonic_period_ticks, tsc_hz};
-use clean_slate_service_fixtures::{NetLeaseReport, NETWORK_SERVICE_ID};
+use clean_slate_service_fixtures::{
+    NetAccessReport, NetLeaseReport, NETWORK_SERVICE_ID, NET_ACCESS_REPORT_BYTES,
+};
 
 fn current_holder() -> Result<HolderId, u64> {
     current_syscall_caller_pid()
@@ -210,6 +213,7 @@ pub(crate) fn handle_syscall_network_request(frame: &mut SyscallContext) {
         NET_SUBOP_POP_HOLDER_EXIT => handle_pop_holder_exit(frame),
         NET_SUBOP_ACK_HOLDER_EXIT => handle_ack_holder_exit(frame),
         NET_SUBOP_AUDIT_REFUSAL => handle_audit_refusal(frame),
+        NET_SUBOP_AUDIT_ACCESS => handle_audit_access(frame),
         NET_SUBOP_PUBLISH_RESOLVER => handle_publish_resolver(frame),
         NET_SUBOP_MONOTONIC_TICKS => handle_monotonic_ticks(frame),
         NET_SUBOP_TICK_PERIOD_NS => handle_tick_period_ns(frame),
@@ -772,6 +776,135 @@ fn handle_audit_refusal(frame: &mut SyscallContext) {
     frame.rax = 0;
 }
 
+/// Longest DNS name a lookup report may carry.
+const LEDGER_NAME_MAX_BYTES: usize = 253;
+
+/// The access records one report becomes: the report's, then a `Name` record for every
+/// [`NET_NAME_CHUNK_BYTES`] of a lookup's name. `None` for a report the service may not send.
+pub(crate) fn access_records(
+    report: &NetAccessReport,
+    app: u64,
+    name: &[u8],
+    mut emit: impl FnMut(AccessRecord),
+) -> Option<()> {
+    let phase = NetAccessPhase::from_u8(report.phase)?;
+    let dest = NetDestination::decode(report.resource)?;
+    let transport_fits = match phase {
+        NetAccessPhase::Connected => {
+            matches!(dest.transport, NetTransport::Tcp | NetTransport::Udp)
+        }
+        NetAccessPhase::Accepted => dest.transport == NetTransport::TcpListen,
+        NetAccessPhase::Closed => dest.transport != NetTransport::Resolve,
+        NetAccessPhase::Lookup => dest.transport == NetTransport::Resolve && dest.port == 0,
+        NetAccessPhase::Name => false,
+    };
+    let lookup = NetLookup::decode(report.detail);
+    let detail_fits = match phase {
+        NetAccessPhase::Connected | NetAccessPhase::Accepted => report.detail == 0,
+        NetAccessPhase::Closed => true,
+        NetAccessPhase::Lookup => {
+            report.detail >> 32 == 0 && usize::from(lookup.name_len) == name.len()
+        }
+        NetAccessPhase::Name => false,
+    };
+    let name_fits = match phase {
+        NetAccessPhase::Lookup => {
+            (1..=LEDGER_NAME_MAX_BYTES).contains(&name.len()) && !name.contains(&0)
+        }
+        _ => name.is_empty(),
+    };
+    if !transport_fits || !detail_fits || !name_fits || report.count == 0 {
+        return None;
+    }
+    let actor = HolderId(report.pid);
+    let rights = phase.rights(dest.transport);
+    emit(
+        AccessRecord::new(
+            actor,
+            app,
+            ResourceClass::Network,
+            report.resource,
+            rights,
+            phase as u8,
+        )
+        .with_detail(report.detail)
+        .with_count(report.count),
+    );
+    for (index, chunk) in name.chunks(NET_NAME_CHUNK_BYTES).enumerate() {
+        let (low, high) = net_name_chunk_words(chunk);
+        emit(
+            AccessRecord::new(
+                actor,
+                app,
+                ResourceClass::Network,
+                low,
+                rights,
+                NetAccessPhase::Name as u8,
+            )
+            .with_detail(high)
+            .with_count((index * NET_NAME_CHUNK_BYTES) as u32),
+        );
+    }
+    Some(())
+}
+
+/// `NET_SUBOP_AUDIT_ACCESS` (#408): the live service reports an allowed access for the
+/// privacy ledger. Charged to the client, as a refusal is, so its own ring budget bounds what
+/// it can make the service report; the app is the kernel's attestation of the client.
+fn handle_audit_access(frame: &mut SyscallContext) {
+    let holder = match current_holder() {
+        Ok(holder) => holder,
+        Err(status) => {
+            frame.rax = status;
+            return;
+        }
+    };
+    if live_network_service_pid() != Some(holder.0) {
+        frame.rax = SYSCALL_EACCES;
+        return;
+    }
+    if let Err(reason) = authorize_network_op(holder, frame.rsi, NetworkOp::RawDevice, None) {
+        frame.rax = denial_status(reason);
+        return;
+    }
+    let mut wire = [0u8; NET_ACCESS_REPORT_BYTES];
+    let mut name = [0u8; LEDGER_NAME_MAX_BYTES];
+    let name_len = match usize::try_from(frame.r8) {
+        Ok(len) if len <= LEDGER_NAME_MAX_BYTES => len,
+        _ => {
+            frame.rax = SYSCALL_EINVAL;
+            return;
+        }
+    };
+    if copy_from_user(&mut wire, frame.rdx).is_err()
+        || (name_len > 0 && copy_from_user(&mut name[..name_len], frame.r10).is_err())
+    {
+        frame.rax = SYSCALL_EINVAL;
+        return;
+    }
+    let Some(report) = NetAccessReport::decode(&wire) else {
+        frame.rax = SYSCALL_EINVAL;
+        return;
+    };
+    if !net_bridge_mut().serves_holder(report.pid, report.generation) {
+        frame.rax = SYSCALL_EINVAL;
+        return;
+    }
+    let app = crate::service::net_app::app_of(report.pid, report.generation);
+    // Checked before anything is written, so a bad report writes nothing.
+    if access_records(&report, app, &name[..name_len], |_| {}).is_none() {
+        frame.rax = SYSCALL_EINVAL;
+        return;
+    }
+    // One step, so a lookup's `Name` records follow it with nothing between.
+    without_interrupts(|| {
+        let _ = access_records(&report, app, &name[..name_len], |record| {
+            crate::capability::audit::record(record.into_event());
+        });
+    });
+    frame.rax = 0;
+}
+
 /// `NET_SUBOP_PUBLISH_RESOLVER` (#354): the live service names the resolver it uses, for
 /// `/etc/resolv.conf`. Kept only while this instance is live.
 fn handle_publish_resolver(frame: &mut SyscallContext) {
@@ -919,4 +1052,96 @@ fn handle_monotonic_ticks(frame: &mut SyscallContext) {
 
 fn handle_tick_period_ns(frame: &mut SyscallContext) {
     frame.rax = irq_period_ns().unwrap_or(0);
+}
+
+#[cfg(test)]
+mod access_tests {
+    use super::*;
+    use std::vec::Vec;
+
+    fn report(phase: NetAccessPhase, dest: NetDestination, detail: u64) -> NetAccessReport {
+        NetAccessReport {
+            pid: 9,
+            generation: 2,
+            resource: dest.encode(),
+            detail,
+            count: 1,
+            phase: phase as u8,
+        }
+    }
+
+    fn records(report: &NetAccessReport, name: &[u8]) -> Option<Vec<AccessRecord>> {
+        let mut out = Vec::new();
+        access_records(report, 0x5304, name, |record| out.push(record))?;
+        Some(out)
+    }
+
+    const TCP: NetDestination = NetDestination {
+        transport: NetTransport::Tcp,
+        addr: [10, 0, 2, 2],
+        port: 80,
+    };
+
+    #[test]
+    fn a_connect_report_becomes_one_record_with_the_kernels_app() {
+        let out = records(&report(NetAccessPhase::Connected, TCP, 0), b"").expect("valid");
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].app, 0x5304);
+        assert_eq!(out[0].actor, HolderId(9));
+        assert_eq!(out[0].requested, Rights::NET_CONNECT);
+        assert_eq!(out[0].net_phase(), Some(NetAccessPhase::Connected));
+    }
+
+    #[test]
+    fn a_lookup_is_followed_by_its_name_in_chunks() {
+        let name = b"downloads.example.org";
+        let detail = NetLookup {
+            name_len: name.len() as u8,
+            record_type: NetLookup::TYPE_A,
+            answers: 1,
+        }
+        .encode();
+        let resolve = NetDestination {
+            addr: [10, 0, 2, 2],
+            ..NetDestination::RESOLVE
+        };
+        let out = records(&report(NetAccessPhase::Lookup, resolve, detail), name).expect("valid");
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[1].net_phase(), Some(NetAccessPhase::Name));
+        assert_eq!((out[1].count, out[2].count), (0, 16));
+        assert!(out.iter().all(|r| r.requested == Rights::NET_RESOLVE));
+        // The name must match the length the report gives.
+        assert!(records(&report(NetAccessPhase::Lookup, resolve, detail), b"short").is_none());
+    }
+
+    #[test]
+    fn reports_the_service_may_not_send_are_refused() {
+        // Only the kernel writes names; a connect has no detail, a name or a resolve target.
+        assert!(records(&report(NetAccessPhase::Name, TCP, 0), b"").is_none());
+        assert!(records(&report(NetAccessPhase::Connected, TCP, 5), b"").is_none());
+        assert!(records(&report(NetAccessPhase::Connected, TCP, 0), b"x").is_none());
+        assert!(records(
+            &report(NetAccessPhase::Connected, NetDestination::RESOLVE, 0),
+            b""
+        )
+        .is_none());
+        assert!(records(&report(NetAccessPhase::Accepted, TCP, 0), b"").is_none());
+        let mut zero = report(NetAccessPhase::Closed, TCP, 0);
+        zero.count = 0;
+        assert!(records(&zero, b"").is_none());
+        let mut phase = report(NetAccessPhase::Closed, TCP, 0);
+        phase.phase = 9;
+        assert!(records(&phase, b"").is_none());
+    }
+
+    #[test]
+    fn a_closed_accepted_connection_names_the_receive_right() {
+        let accepted = NetDestination {
+            transport: NetTransport::TcpListen,
+            addr: [10, 0, 2, 2],
+            port: 7000,
+        };
+        let out = records(&report(NetAccessPhase::Closed, accepted, 1 << 40), b"").expect("ok");
+        assert_eq!(out[0].requested, Rights::NET_RECEIVE);
+    }
 }
