@@ -167,6 +167,7 @@ fn text_keys(text: &str) -> Vec<(QCode, bool)> {
         .bytes()
         .map(|byte| match byte {
             b'a'..=b'z' => (LETTERS[usize::from(byte - b'a')], false),
+            b'A'..=b'Z' => (LETTERS[usize::from(byte - b'A')], true),
             b'0'..=b'9' => (DIGITS[usize::from(byte - b'0')], false),
             b' ' => (QCode::SPC, false),
             b'-' => (QCode::MINUS, false),
@@ -1166,14 +1167,20 @@ const NATIVE_READY: &str = "[NSH ] ready home=on";
 
 /// The file step's lines, in order, and what the shell must answer after each (`None`: no
 /// output to wait for). `{pid}` is the shell that wrote the file.
-fn file_step(pid: u64) -> [(&'static str, Option<String>); 4] {
+fn file_step(pid: u64) -> [(&'static str, Option<String>); 7] {
     let content = format!("file-{pid}");
     let size = content.len() + 1;
+    let document = format!("doc-{pid}");
+    let document_size = document.len() + 1;
     [
         ("echo file-$$ > note", None),
         ("cat note", Some(content)),
         ("mv note n2", None),
         ("ls", Some(format!("{size}  n2"))),
+        // #414: home's Documents folder, a directory of its own.
+        ("echo doc-$$ > Documents/d1", None),
+        ("ls Documents", Some(format!("{document_size}  d1"))),
+        ("cat Documents/d1", Some(document)),
     ]
 }
 
@@ -1533,7 +1540,9 @@ fn run_native_on(disk: &std::path::Path, fixture_port: u16) -> Result<(), XtaskE
     }
     lane.session.finish()?;
 
-    println!("\n[STT ] step: reboot on the same disk; `cat n2` reads the file back");
+    println!(
+        "\n[STT ] step: reboot on the same disk; `cat n2` and `cat Documents/d1` read the files back"
+    );
     let session = Session::start(
         &[HOOKS_FEATURE],
         native_config(disk, fixture_port),
@@ -1552,8 +1561,13 @@ fn run_native_on(disk: &std::path::Path, fixture_port: u16) -> Result<(), XtaskE
         .wait("boot", STEP_TIMEOUT * 3, &mut check_native_boot)?;
     lane.focus_terminal(origin)?;
     lane.type_line("cat n2", "cat n2", &format!("file-{writer}"))?;
+    lane.type_line(
+        "cat Documents/d1",
+        "cat Documents/d1",
+        &format!("doc-{writer}"),
+    )?;
     println!(
-        "\n[STT ] native shell pid={} read back pid={writer}'s file after the reboot",
+        "\n[STT ] native shell pid={} read back pid={writer}'s files after the reboot",
         rows.shell_pid
     );
     lane.session.finish()?;
@@ -1657,9 +1671,12 @@ mod tests {
             assert_eq!(keys.last(), Some(&(QCode::RET, false)));
         }
         assert_eq!(text_keys(">")[0], (QCode::DOT, true));
-        let [_, cat, _, ls] = file_step(123);
+        let [_, cat, _, ls, _, documents, document] = file_step(123);
         assert_eq!(cat.1.as_deref(), Some("file-123"));
         assert_eq!(ls.1.as_deref(), Some("9  n2"));
+        assert_eq!(documents.1.as_deref(), Some("8  d1"));
+        assert_eq!(document.1.as_deref(), Some("doc-123"));
+        assert_eq!(text_keys("D")[0], (QCode::D, true), "capitals are shifted");
         // `ls` pads the size; the [CON ] line carries it after the padding.
         let segment = "[CON ] pid=9: $        9  n2\n";
         assert!(answered_with(segment, "9  n2").is_ok());

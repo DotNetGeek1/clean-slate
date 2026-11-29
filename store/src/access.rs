@@ -18,7 +18,7 @@
 use alloc::vec::Vec;
 use clean_slate_block::BlockDevice;
 use clean_slate_native_abi::directory::{
-    entry_object_id, is_entry_of, is_ledgered, DirectoryTable, DIRECTORY_MAX_ENTRIES,
+    covers, entry_object_id, is_ledgered, is_table_under, DirectoryTable, DIRECTORY_MAX_ENTRIES,
     DIRECTORY_TABLE_BYTES,
 };
 use clean_slate_native_abi::object::FileAccess;
@@ -128,13 +128,13 @@ pub fn accesses_of<D: BlockDevice>(
     if directory == OBJECT_NO_DIRECTORY || !is_ledgered(directory) {
         return out;
     }
-    if object != directory && !is_entry_of(directory, object) {
+    if object != directory && !covers(directory, object) {
         return out;
     }
     let mode = match request.op {
         OBJECT_OP_READ | OBJECT_OP_READ_AT => Some(FileAccess::Read),
         OBJECT_OP_DELETE => Some(FileAccess::Delete),
-        OBJECT_OP_WRITE | OBJECT_OP_WRITE_AT if object == directory => {
+        OBJECT_OP_WRITE | OBJECT_OP_WRITE_AT if is_table_under(directory, object) => {
             match table_change(store, request, payload) {
                 Some(changes) => {
                     out.extend(changes);
@@ -169,7 +169,7 @@ fn table_change<D: BlockDevice>(
     }
     let new = DirectoryTable::decode(payload).ok()?;
     let mut bytes = [0u8; DIRECTORY_TABLE_BYTES];
-    let old = match store.read_object_at(request.directory, 0, &mut bytes) {
+    let old = match store.read_object_at(request.object_id, 0, &mut bytes) {
         Ok(DIRECTORY_TABLE_BYTES) => DirectoryTable::decode(&bytes).ok()?,
         // A directory never written, or one cut short, has no names yet.
         Ok(_) | Err(_) => DirectoryTable::empty(),
@@ -182,7 +182,7 @@ fn table_change<D: BlockDevice>(
             (Some(before), Some(after)) if before.name() != after.name() => FileAccess::Rename,
             _ => continue,
         };
-        changes.push((entry_object_id(request.directory, slot), mode));
+        changes.push((entry_object_id(request.object_id, slot), mode));
     }
     Some(changes)
 }
@@ -360,6 +360,39 @@ mod tests {
             OBJECT_STATUS_OK
         );
         assert_eq!(h.reported, vec![(SHELL, HOME, FileAccess::Read)]);
+    }
+
+    /// #414: the home capability reaches the Documents folder's table and files, and a
+    /// Documents capability reaches them on its own; both are recorded.
+    #[test]
+    fn documents_is_recorded_through_its_own_or_homes_capability() {
+        use clean_slate_native_abi::directory::DOCUMENTS_DIRECTORY_ID as DOCS;
+        let mut h = Harness::new();
+        let mut table = DirectoryTable::empty();
+        table.create_at(0, b"letter.txt").unwrap();
+        let bytes = table.encode();
+        assert_eq!(
+            h.run(SHELL, HOME, OBJECT_OP_WRITE_AT, DOCS, 0, &bytes),
+            OBJECT_STATUS_OK
+        );
+        assert_eq!(
+            h.run(EDITOR, DOCS, OBJECT_OP_WRITE_AT, DOCS + 1, 0, b"Dear"),
+            OBJECT_STATUS_OK
+        );
+        assert_eq!(
+            h.run(SHELL, HOME, OBJECT_OP_READ_AT, DOCS + 1, 0, &[0; 4]),
+            OBJECT_STATUS_OK
+        );
+        assert_eq!(
+            h.reported,
+            vec![
+                (SHELL, DOCS + 1, FileAccess::Create),
+                (EDITOR, DOCS + 1, FileAccess::Write),
+                (SHELL, DOCS + 1, FileAccess::Read)
+            ]
+        );
+        assert_eq!(h.ledger.entries()[0].directory, HOME);
+        assert_eq!(h.ledger.entries()[1].directory, DOCS);
     }
 
     #[test]

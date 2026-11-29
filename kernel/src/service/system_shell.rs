@@ -88,7 +88,8 @@ impl LinuxGrants {
                 | Grant::NetworkStats
                 | Grant::NativeSpawn
                 | Grant::SystemObserver
-                | Grant::HomeDirectory => {
+                | Grant::HomeDirectory
+                | Grant::DocumentsDirectory => {
                     return Err("system shell: native grant on a Linux row");
                 }
             }
@@ -289,6 +290,9 @@ mod tests {
             &[Grant::Console, Grant::BlockDevice] as &[Grant],
             &[Grant::NetworkService],
             &[Grant::ObjectServiceRole],
+            // #414: neither directory grant is a Linux row's.
+            &[Grant::Console, Grant::TmpObjects, Grant::DocumentsDirectory],
+            &[Grant::HomeDirectory],
         ] {
             assert_eq!(
                 LinuxGrants::from_row(grants),

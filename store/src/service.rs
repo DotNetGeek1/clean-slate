@@ -365,6 +365,80 @@ mod tests {
         serve(store, &request, &[], BUDGET)
     }
 
+    /// #414: the documents directory's table, created on first boot the way
+    /// `storage::Directory::ensure` does it (a read that finds nothing, then a table write and
+    /// a commit), is left alone by a second boot and survives a remount with its entries.
+    #[test]
+    fn the_documents_table_is_created_once_and_survives_a_remount() {
+        use clean_slate_native_abi::directory::{
+            entry_object_id, DirectoryTable, DIRECTORY_TABLE_BYTES, DOCUMENTS_DIRECTORY_ID,
+        };
+        let table_id = DOCUMENTS_DIRECTORY_ID;
+        // `ensure`: the table is written only when a read finds none.
+        let ensure = |store: &mut ObjectStore<FakeBlockDevice>| -> bool {
+            match read_at(store, table_id, 0, DIRECTORY_TABLE_BYTES) {
+                (OBJECT_STATUS_NOT_FOUND, _) => {
+                    let empty = DirectoryTable::empty().encode();
+                    assert_eq!(
+                        run(store, OBJECT_OP_WRITE_AT, table_id, 0, 0, &empty).0,
+                        OBJECT_STATUS_OK
+                    );
+                    assert_eq!(
+                        run(store, OBJECT_OP_COMMIT, table_id, 0, 0, &[]).0,
+                        OBJECT_STATUS_OK
+                    );
+                    true
+                }
+                (OBJECT_STATUS_OK, Some(bytes)) => {
+                    assert!(DirectoryTable::decode(&bytes).is_ok());
+                    false
+                }
+                other => panic!("table read: {other:?}"),
+            }
+        };
+        let mut store = store();
+        assert!(ensure(&mut store));
+        let generation = store.committed_generation();
+        assert!(!ensure(&mut store));
+        assert_eq!(store.committed_generation(), generation);
+
+        // A note in it: the entry's bytes, then the table naming it, then the commit.
+        let mut table = DirectoryTable::empty();
+        table.create_at(0, b"note.txt").unwrap();
+        table.entry_mut(0).unwrap().len = 3;
+        let note = entry_object_id(table_id, 0);
+        assert_eq!(
+            run(&mut store, OBJECT_OP_WRITE_AT, note, 0, 0, b"hi\n").0,
+            OBJECT_STATUS_OK
+        );
+        assert_eq!(
+            run(
+                &mut store,
+                OBJECT_OP_WRITE_AT,
+                table_id,
+                0,
+                0,
+                &table.encode()
+            )
+            .0,
+            OBJECT_STATUS_OK
+        );
+        assert_eq!(
+            run(&mut store, OBJECT_OP_COMMIT, table_id, 0, 0, &[]).0,
+            OBJECT_STATUS_OK
+        );
+
+        let mut rebooted = reboot(store);
+        assert!(!ensure(&mut rebooted), "a second boot finds the table");
+        let (status, bytes) = read_at(&mut rebooted, table_id, 0, DIRECTORY_TABLE_BYTES);
+        assert_eq!(status, OBJECT_STATUS_OK);
+        assert_eq!(DirectoryTable::decode(&bytes.unwrap()), Ok(table));
+        assert_eq!(
+            read_at(&mut rebooted, note, 0, 3),
+            (OBJECT_STATUS_OK, Some(b"hi\n".to_vec()))
+        );
+    }
+
     #[test]
     fn offset_writes_stage_until_an_explicit_commit() {
         let mut store = store();

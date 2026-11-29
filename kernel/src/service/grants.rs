@@ -141,8 +141,8 @@ pub(crate) fn apply_bootstrap_grants<A: BootstrapGrantAuthority>(
             | Grant::SystemObserver => {}
             // Checked by syscall 30 (`service::native_spawn`) against the caller's row.
             Grant::NativeSpawn => {}
-            // Written into the desktop launch page (#390).
-            Grant::HomeDirectory => {}
+            // Written into the desktop launch page (#390, #414).
+            Grant::HomeDirectory | Grant::DocumentsDirectory => {}
             // Applied by the Linux launch path while it builds the process.
             Grant::ConsoleInput | Grant::TmpObjects | Grant::NetworkClient => {}
         }
@@ -192,7 +192,8 @@ pub(crate) fn apply_instance_grants<A: InstanceGrantAuthority>(
             | Grant::TmpObjects
             | Grant::NetworkClient
             | Grant::NativeSpawn
-            | Grant::HomeDirectory => Ok(()),
+            | Grant::HomeDirectory
+            | Grant::DocumentsDirectory => Ok(()),
         };
         result.map_err(|message| GrantFailure { grant, message })?;
     }

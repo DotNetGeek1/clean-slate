@@ -3,8 +3,9 @@
 //!
 //! The system build's manifest rows (#218 S6c) are the only way they launch: the kernel has no
 //! desktop launch policy of its own (S6f). A row's page carries a console only when the row
-//! holds `Grant::Console`, a home directory only when it holds `Grant::HomeDirectory` (#390),
-//! and the tier of the desktop mode init runs with.
+//! holds `Grant::Console`, a directory only when it holds a directory grant
+//! (`Grant::HomeDirectory`, #390, or `Grant::DocumentsDirectory`, #414), and the tier of the
+//! desktop mode init runs with.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -15,10 +16,9 @@ use clean_slate_native_abi::desktop::{
     DesktopLaunchPage, LAUNCH_FLAG_CONSOLE_SESSION, LAUNCH_FLAG_INPUT_TRACE, LAUNCH_TIER_Q0,
     LAUNCH_TIER_Q1, NO_CONSOLE, NO_HOME,
 };
-use clean_slate_native_abi::directory::HOME_DIRECTORY_ID;
 use clean_slate_native_abi::PortParams;
 use clean_slate_service_fixtures::init_bootstrap::DESKTOP_MODE_FRAMEBUFFER;
-use clean_slate_service_fixtures::manifest::{Grant, ServiceSpec};
+use clean_slate_service_fixtures::manifest::{Grant, ServiceSpec, DIRECTORY_GRANTS};
 pub(crate) use clean_slate_service_fixtures::{
     COMPOSITOR_SERVICE_ID, DESKTOP_SHELL_SERVICE_ID as SHELL_SERVICE_ID, MONITOR_SERVICE_ID,
     PLAYGROUND_SERVICE_ID, TERMINAL_SERVICE_ID, TERMINAL_SHELL_SERVICE_ID,
@@ -135,10 +135,13 @@ pub(crate) fn launch_page_for(
     } else {
         NO_CONSOLE
     };
-    let home_handle = if spec.grants(Grant::HomeDirectory) {
-        grant_home_directory(pid)?
-    } else {
-        NO_HOME
+    // Manifest validation allows one directory grant per row.
+    let directory = match DIRECTORY_GRANTS
+        .iter()
+        .find(|(grant, _)| spec.grants(*grant))
+    {
+        Some(&(_, id)) => Some((grant_directory(pid, id)?, id)),
+        None => None,
     };
     // #392: the native shell keeps a plain client's stream across console restarts and ends
     // with a session's.
@@ -150,30 +153,31 @@ pub(crate) fn launch_page_for(
     Ok(page(
         pid,
         console_handle,
-        home_handle,
+        directory,
         ROW_TIER.load(Ordering::Relaxed),
         row_flags() | session,
     ))
 }
 
-/// Root `READ | WRITE | DIRECTORY` on the home directory's table (`Grant::HomeDirectory`):
-/// with `DIRECTORY` it covers every file in it. A failed spawn's teardown revokes it with the
-/// rest of the holder's records.
-fn grant_home_directory(pid: u64) -> Result<u64, &'static str> {
+/// Root `READ | WRITE | DIRECTORY` on the table of directory `id`, the one the row's directory
+/// grant names (`DIRECTORY_GRANTS`): with `DIRECTORY` it covers every file in it, and the
+/// named folders inside it (`directory::covers`). A failed spawn's teardown revokes it with
+/// the rest of the holder's records.
+fn grant_directory(pid: u64, id: u64) -> Result<u64, &'static str> {
     use clean_slate_capability::{HolderId, Rights};
     crate::capability::object::grant_object_capability(
         HolderId(pid),
-        HOME_DIRECTORY_ID,
+        id,
         Rights::READ.union(Rights::WRITE).union(Rights::DIRECTORY),
     )
     .map(|handle| handle.encode())
-    .map_err(|_| "desktop row home directory grant failed")
+    .map_err(|_| "desktop row directory grant failed")
 }
 
 const fn page(
     pid: u64,
     console_handle: u64,
-    home_handle: u64,
+    directory: Option<(u64, u64)>,
     tier: u64,
     flags: u64,
 ) -> DesktopLaunchPage {
@@ -183,11 +187,13 @@ const fn page(
         console_handle,
         flags,
         tier,
-        home_handle,
-        home_directory_id: if home_handle == NO_HOME {
-            NO_HOME
-        } else {
-            HOME_DIRECTORY_ID
+        home_handle: match directory {
+            Some((handle, _)) => handle,
+            None => NO_HOME,
+        },
+        home_directory_id: match directory {
+            Some((_, id)) => id,
+            None => NO_HOME,
         },
     }
 }
@@ -230,11 +236,34 @@ mod tests {
     }
 
     #[test]
-    fn only_a_home_handle_names_the_home_directory() {
-        let without = page(5, NO_CONSOLE, NO_HOME, LAUNCH_TIER_Q1, 0);
+    fn only_a_directory_grant_names_a_directory() {
+        use clean_slate_native_abi::directory::{DOCUMENTS_DIRECTORY_ID, HOME_DIRECTORY_ID};
+        let without = page(5, NO_CONSOLE, None, LAUNCH_TIER_Q1, 0);
         assert_eq!(without.home(), None);
-        let with = page(5, NO_CONSOLE, 0x48, LAUNCH_TIER_Q1, 0);
+        let with = page(
+            5,
+            NO_CONSOLE,
+            Some((0x48, HOME_DIRECTORY_ID)),
+            LAUNCH_TIER_Q1,
+            0,
+        );
         assert_eq!(with.home(), Some((0x48, HOME_DIRECTORY_ID)));
+        // #414: the documents grant uses the same fields.
+        let documents = page(
+            5,
+            NO_CONSOLE,
+            Some((0x49, DOCUMENTS_DIRECTORY_ID)),
+            LAUNCH_TIER_Q1,
+            0,
+        );
+        assert_eq!(documents.home(), Some((0x49, DOCUMENTS_DIRECTORY_ID)));
+        assert_eq!(
+            DIRECTORY_GRANTS,
+            [
+                (Grant::HomeDirectory, HOME_DIRECTORY_ID),
+                (Grant::DocumentsDirectory, DOCUMENTS_DIRECTORY_ID)
+            ]
+        );
     }
 
     #[test]

@@ -4,8 +4,14 @@
 //! The home directory is the `/home` the Linux shell sees (#304, #312): one flat directory of
 //! at most [`DIRECTORY_MAX_ENTRIES`] files, names of at most [`DIRECTORY_NAME_MAX`] bytes and
 //! files of at most 1 MiB ([`DIRECTORY_MAX_ENTRY_BYTES`]). A command that would pass a limit
-//! fails with a message naming it and changes nothing; nothing is cut short. File names are
-//! names in that one directory: there are no paths.
+//! fails with a message naming it and changes nothing; nothing is cut short.
+//!
+//! Home also holds its named folders (`directory::NAMED_FOLDERS`, #414), `Documents/` for
+//! now, each a directory of its own with the same limits. A file argument is `name` (in home)
+//! or `Folder/name`; `ls Folder` lists the folder, and `mv` and `cp` take `Folder/` as a
+//! target that keeps the file's name. There is one level: a folder holds files only. A folder's
+//! name is not a file name in home, so a file there of that name (made by the Linux shell) is
+//! out of the native shell's reach.
 //!
 //! Every change is durable when the command ends: each one ends with the directory's commit.
 //! Bytes move in [`CHUNK`]-byte pieces, so `cp` and `wc` need no buffer the size of the file;
@@ -16,8 +22,8 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use clean_slate_native_abi::directory::{
-    validate_name, DirectoryError, DirectoryTable, DIRECTORY_MAX_ENTRIES,
-    DIRECTORY_MAX_ENTRY_BYTES, DIRECTORY_NAME_MAX,
+    named_folder, named_folders, validate_name, DirectoryError, DirectoryTable,
+    DIRECTORY_MAX_ENTRIES, DIRECTORY_MAX_ENTRY_BYTES, DIRECTORY_NAME_MAX, NAMED_FOLDERS,
 };
 use clean_slate_native_abi::status::{
     STATUS_EACCES, STATUS_EFBIG, STATUS_EIO, STATUS_ENAMETOOLONG, STATUS_ENOENT, STATUS_ENOSPC,
@@ -31,7 +37,7 @@ pub static FILES: &[Command] = &[
     Command {
         name: "ls",
         usage: "[file ...]",
-        summary: "list the home directory's files and their sizes in bytes",
+        summary: "list the home directory (or a folder, as `ls Documents`) with sizes in bytes",
         run: ls,
     },
     Command {
@@ -85,8 +91,42 @@ fn name_too_long() -> String {
     format!("name too long (the limit is {DIRECTORY_NAME_MAX} bytes)")
 }
 
-fn directory_full() -> String {
-    format!("the home directory is full (the limit is {DIRECTORY_MAX_ENTRIES} files)")
+/// What the person calls `dir`: the home directory, or one of its folders.
+fn place(dir: Directory) -> String {
+    match NAMED_FOLDERS.iter().find(|folder| folder.id == dir.id()) {
+        Some(folder) => format!("the {} folder", String::from_utf8_lossy(folder.name)),
+        None => "the home directory".to_string(),
+    }
+}
+
+fn directory_full(dir: Directory) -> String {
+    format!(
+        "{} is full (the limit is {DIRECTORY_MAX_ENTRIES} files)",
+        place(dir)
+    )
+}
+
+/// The directory and the name in it that the file argument `path` names: `name` in home, or
+/// `Folder/name` in one of home's named folders. A folder's own name is not a file.
+fn resolve(home: Directory, path: &str) -> Result<(Directory, &str), String> {
+    match path.split_once('/') {
+        None if named_folder(home.id(), path.as_bytes()).is_some() => {
+            Err(format!("{path} is a folder"))
+        }
+        None => Ok((home, path)),
+        Some((folder, name)) => {
+            let dir = home
+                .folder(folder.as_bytes())
+                .map_err(|_| format!("no such folder: {folder}"))?;
+            Ok((dir, name))
+        }
+    }
+}
+
+/// The folder `path` names, as `ls` takes it: `Folder` or `Folder/`.
+fn folder_of(home: Directory, path: &str) -> Option<Directory> {
+    home.folder(path.strip_suffix('/').unwrap_or(path).as_bytes())
+        .ok()
 }
 
 /// What a failed storage call means to the person at the shell.
@@ -120,7 +160,7 @@ fn create<S: Syscalls>(home: Directory, sys: &mut S, name: &str) -> Result<Entry
     check_name(name)?;
     let table = home.table(sys).map_err(describe)?;
     if table.find(name.as_bytes()).is_none() && table.live_count() == DIRECTORY_MAX_ENTRIES {
-        return Err(directory_full());
+        return Err(directory_full(home));
     }
     home.create(sys, name.as_bytes()).map_err(describe)
 }
@@ -152,6 +192,7 @@ impl RedirectFile {
         append: bool,
     ) -> Result<Self, String> {
         let home = home.ok_or_else(|| NO_HOME.to_string())?;
+        let (home, name) = resolve(home, name)?;
         let entry = create(home, &mut Sys(sys), name)?;
         Ok(Self {
             home,
@@ -193,11 +234,12 @@ fn usage(cx: &mut Context<'_>, command: &str, usage: &str) -> Status {
     STATUS_USAGE
 }
 
-/// Runs `each` on every name after the command's; the status is 1 if any failed.
+/// Runs `each` on the directory, name and path of every file argument after the command's;
+/// the status is 1 if any failed.
 fn for_each_name(
     cx: &mut Context<'_>,
     args: &[String],
-    mut each: impl FnMut(&mut Context<'_>, Directory, &str) -> Result<(), String>,
+    mut each: impl FnMut(&mut Context<'_>, Directory, &str, &str) -> Result<(), String>,
 ) -> Status {
     let command = args[0].as_str();
     if args.len() == 1 {
@@ -207,9 +249,10 @@ fn for_each_name(
         return 1;
     };
     let mut status = 0;
-    for name in &args[1..] {
-        if let Err(message) = each(cx, home, name) {
-            cx.error(command, &format!("{name}: {message}"));
+    for path in &args[1..] {
+        let result = resolve(home, path).and_then(|(dir, name)| each(cx, dir, name, path));
+        if let Err(message) = result {
+            cx.error(command, &format!("{path}: {message}"));
             status = 1;
         }
     }
@@ -224,36 +267,57 @@ fn listing_line(name: &[u8], len: u32) -> String {
     format!("{len:>8}  {}\n", String::from_utf8_lossy(name))
 }
 
+/// The listing of `dir`: its files in name order, then, in home, its folders as `name/`.
+fn listing(dir: Directory, table: &DirectoryTable) -> String {
+    let mut entries: Vec<_> = table.live().map(|(_, entry)| entry).collect();
+    entries.sort_by(|a, b| a.name().cmp(b.name()));
+    let mut listing: String = entries
+        .iter()
+        .map(|entry| listing_line(entry.name(), entry.len))
+        .collect();
+    for folder in named_folders(dir.id()) {
+        listing.push_str(&format!(
+            "{:>8}  {}/\n",
+            "-",
+            String::from_utf8_lossy(folder.name)
+        ));
+    }
+    listing
+}
+
 fn ls(cx: &mut Context<'_>, args: &[String]) -> Status {
     let Some(home) = home(cx, "ls") else {
         return 1;
     };
-    let table = match table(cx, home) {
-        Ok(table) => table,
-        Err(message) => {
-            cx.error("ls", &message);
-            return 1;
-        }
-    };
     if args.len() == 1 {
-        let mut entries: Vec<_> = table.live().map(|(_, entry)| entry).collect();
-        entries.sort_by(|a, b| a.name().cmp(b.name()));
-        let listing: String = entries
-            .iter()
-            .map(|entry| listing_line(entry.name(), entry.len))
-            .collect();
-        cx.out.write_str(&listing);
-        return 0;
+        return match table(cx, home) {
+            Ok(table) => {
+                cx.out.write_str(&listing(home, &table));
+                0
+            }
+            Err(message) => {
+                cx.error("ls", &message);
+                1
+            }
+        };
     }
     let mut status = 0;
-    for name in &args[1..] {
-        match table
-            .find(name.as_bytes())
-            .and_then(|slot| table.entry(slot))
-        {
-            Some(entry) => cx.out.write_str(&listing_line(entry.name(), entry.len)),
-            None => {
-                cx.error("ls", &format!("{name}: {NO_SUCH_FILE}"));
+    for path in &args[1..] {
+        let result = match folder_of(home, path) {
+            Some(folder) => table(cx, folder).map(|table| listing(folder, &table)),
+            None => resolve(home, path).and_then(|(dir, name)| {
+                let table = table(cx, dir)?;
+                table
+                    .find(name.as_bytes())
+                    .and_then(|slot| table.entry(slot))
+                    .map(|entry| listing_line(path.as_bytes(), entry.len))
+                    .ok_or_else(|| NO_SUCH_FILE.to_string())
+            }),
+        };
+        match result {
+            Ok(text) => cx.out.write_str(&text),
+            Err(message) => {
+                cx.error("ls", &format!("{path}: {message}"));
                 status = 1;
             }
         }
@@ -291,65 +355,103 @@ fn open(cx: &mut Context<'_>, home: Directory, name: &str) -> Result<Entry, Stri
 }
 
 fn cat(cx: &mut Context<'_>, args: &[String]) -> Status {
-    for_each_name(cx, args, |cx, home, name| {
+    for_each_name(cx, args, |cx, home, name, _| {
         let entry = open(cx, home, name)?;
         read_chunks(cx, &entry, |cx, bytes| cx.out.write(bytes))
     })
 }
 
 fn touch(cx: &mut Context<'_>, args: &[String]) -> Status {
-    for_each_name(cx, args, |cx, home, name| {
+    for_each_name(cx, args, |cx, home, name, _| {
         create(home, &mut cx.sys(), name).map(drop)
     })
 }
 
 fn rm(cx: &mut Context<'_>, args: &[String]) -> Status {
-    for_each_name(cx, args, |cx, home, name| {
+    for_each_name(cx, args, |cx, home, name, _| {
         check_name(name)?;
         home.unlink(&mut cx.sys(), name.as_bytes())
             .map_err(describe)
     })
 }
 
-/// `from` and `to` of `mv` and `cp`, and the home directory.
+/// Where `mv` and `cp` read and write: the source's directory and name, the target's.
+struct Move<'a> {
+    from: (Directory, &'a str),
+    to: (Directory, &'a str),
+}
+
+/// `from` and `to` of `mv` and `cp`, resolved in the home directory. A target `Folder/`
+/// keeps the source's name.
 fn two_names<'a>(
     cx: &mut Context<'_>,
     args: &'a [String],
-) -> Option<(Directory, &'a str, &'a str)> {
+) -> Option<Result<Move<'a>, (&'a str, String)>> {
     let command = args[0].as_str();
     let [_, from, to] = args else {
         usage(cx, command, "from to");
         return None;
     };
     let home = home(cx, command)?;
-    Some((home, from, to))
+    let source = match resolve(home, from) {
+        Ok(source) => source,
+        Err(message) => return Some(Err((from.as_str(), message))),
+    };
+    let target = match folder_of(home, to).filter(|_| to.ends_with('/')) {
+        Some(folder) => Ok((folder, source.1)),
+        None => resolve(home, to),
+    };
+    Some(match target {
+        Ok(target) => Ok(Move {
+            from: source,
+            to: target,
+        }),
+        Err(message) => Err((to.as_str(), message)),
+    })
 }
 
 fn mv(cx: &mut Context<'_>, args: &[String]) -> Status {
-    let Some((home, from, to)) = two_names(cx, args) else {
+    let Some(names) = two_names(cx, args) else {
         return if args.len() == 3 { 1 } else { STATUS_USAGE };
     };
-    let result = check_name(from)
-        .and_then(|()| check_name(to))
-        .and_then(|()| {
-            home.rename(&mut cx.sys(), from.as_bytes(), to.as_bytes())
+    let result = names.and_then(|Move { from, to }| {
+        let fail = |message| (args[1].as_str(), message);
+        check_name(from.1)
+            .and_then(|()| check_name(to.1))
+            .map_err(fail)?;
+        if from.0 == to.0 {
+            return from
+                .0
+                .rename(&mut cx.sys(), from.1.as_bytes(), to.1.as_bytes())
                 .map_err(describe)
-        });
+                .map_err(fail);
+        }
+        // Between folders: a copy, then the source goes.
+        copy(cx, from, to).map_err(fail)?;
+        from.0
+            .unlink(&mut cx.sys(), from.1.as_bytes())
+            .map_err(describe)
+            .map_err(fail)
+    });
     match result {
         Ok(()) => 0,
-        Err(message) => {
-            cx.error("mv", &format!("{from}: {message}"));
+        Err((path, message)) => {
+            cx.error("mv", &format!("{path}: {message}"));
             1
         }
     }
 }
 
-fn copy(cx: &mut Context<'_>, home: Directory, from: &str, to: &str) -> Result<(), String> {
-    let source = open(cx, home, from)?;
-    if from == to {
+fn copy(
+    cx: &mut Context<'_>,
+    (from_dir, from): (Directory, &str),
+    (to_dir, to): (Directory, &str),
+) -> Result<(), String> {
+    let source = open(cx, from_dir, from)?;
+    if from_dir == to_dir && from == to {
         return Err(format!("{to} is the same file"));
     }
-    let target = create(home, &mut cx.sys(), to)?;
+    let target = create(to_dir, &mut cx.sys(), to)?;
     let mut offset = 0u64;
     let mut failed = None;
     read_chunks(cx, &source, |cx, bytes| {
@@ -364,17 +466,20 @@ fn copy(cx: &mut Context<'_>, home: Directory, from: &str, to: &str) -> Result<(
     if let Some(message) = failed {
         return Err(message);
     }
-    finish_entry(home, &mut cx.sys(), &target, offset)
+    finish_entry(to_dir, &mut cx.sys(), &target, offset)
 }
 
 fn cp(cx: &mut Context<'_>, args: &[String]) -> Status {
-    let Some((home, from, to)) = two_names(cx, args) else {
+    let Some(names) = two_names(cx, args) else {
         return if args.len() == 3 { 1 } else { STATUS_USAGE };
     };
-    match copy(cx, home, from, to) {
+    let result = names.and_then(|Move { from, to }| {
+        copy(cx, from, to).map_err(|message| (args[1].as_str(), message))
+    });
+    match result {
         Ok(()) => 0,
-        Err(message) => {
-            cx.error("cp", &format!("{from}: {message}"));
+        Err((path, message)) => {
+            cx.error("cp", &format!("{path}: {message}"));
             1
         }
     }
@@ -398,7 +503,7 @@ impl Counts {
 
 fn wc(cx: &mut Context<'_>, args: &[String]) -> Status {
     let mut total = Counts::default();
-    let status = for_each_name(cx, args, |cx, home, name| {
+    let status = for_each_name(cx, args, |cx, home, name, path| {
         let entry = open(cx, home, name)?;
         let mut counts = Counts::default();
         let mut in_word = false;
@@ -413,7 +518,7 @@ fn wc(cx: &mut Context<'_>, args: &[String]) -> Status {
             }
             counts.bytes += bytes.len() as u64;
         })?;
-        cx.out.write_str(&counts.line(name));
+        cx.out.write_str(&counts.line(path));
         total.lines += counts.lines;
         total.words += counts.words;
         total.bytes += counts.bytes;

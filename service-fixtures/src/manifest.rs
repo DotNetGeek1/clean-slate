@@ -243,8 +243,53 @@ pub enum Grant {
     /// `clean_slate_native_abi::directory::HOME_DIRECTORY_ID` (#390): the files the Linux
     /// shell sees as `/home`. Its handle is written into the launch page (`home_handle`).
     /// Native shell rows only, which must depend on the object-service row (the one holding
-    /// [`Self::ObjectServiceRole`]), which serves its requests.
+    /// [`Self::ObjectServiceRole`]), which serves its requests. The home directory's named
+    /// folders (`Documents/`, #414) are inside it.
     HomeDirectory,
+    /// Root `READ | WRITE | DIRECTORY` on the documents directory alone, the table
+    /// `clean_slate_native_abi::directory::DOCUMENTS_DIRECTORY_ID` (#414): the home
+    /// directory's `Documents/` folder, without the rest of home. Written into the same launch
+    /// page fields as [`Self::HomeDirectory`]. Native graphics app rows only, which must
+    /// depend on the object-service row like a home directory holder.
+    DocumentsDirectory,
+}
+
+/// The directory grants (#414): each is root `READ | WRITE | DIRECTORY` on one directory's
+/// table, whose handle the kernel writes into the launch page (`home_handle`,
+/// `home_directory_id`). A row holds at most one. Another folder grant is one more row here.
+pub const DIRECTORY_GRANTS: [(Grant, u64); 2] = [
+    (
+        Grant::HomeDirectory,
+        clean_slate_native_abi::directory::HOME_DIRECTORY_ID,
+    ),
+    (
+        Grant::DocumentsDirectory,
+        clean_slate_native_abi::directory::DOCUMENTS_DIRECTORY_ID,
+    ),
+];
+
+/// The directory `grant` gives, when it is a directory grant.
+pub const fn directory_grant_id(grant: Grant) -> Option<u64> {
+    let mut index = 0;
+    while index < DIRECTORY_GRANTS.len() {
+        if DIRECTORY_GRANTS[index].0 as u8 == grant as u8 {
+            return Some(DIRECTORY_GRANTS[index].1);
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Whether `object` is the table of a directory grant's directory.
+pub const fn is_directory_grant_table(object: u64) -> bool {
+    let mut index = 0;
+    while index < DIRECTORY_GRANTS.len() {
+        if DIRECTORY_GRANTS[index].1 == object {
+            return true;
+        }
+        index += 1;
+    }
+    false
 }
 
 /// When init starts a row (#237).
@@ -932,9 +977,14 @@ pub enum ManifestError {
     AuditStoreWithoutStorageDependency {
         row: usize,
     },
-    /// A `Grant::HomeDirectory` holder does not list the `Grant::ObjectServiceRole` row in
-    /// `depends_on` (or no earlier row holds `ObjectServiceRole`).
-    HomeDirectoryWithoutStorageDependency {
+    /// A directory grant holder (`Grant::HomeDirectory`, `Grant::DocumentsDirectory`) does not
+    /// list the `Grant::ObjectServiceRole` row in `depends_on` (or no earlier row holds
+    /// `ObjectServiceRole`).
+    DirectoryWithoutStorageDependency {
+        row: usize,
+    },
+    /// A row holds two directory grants ([`DIRECTORY_GRANTS`]): the launch page carries one.
+    TwoDirectoryGrants {
         row: usize,
     },
     /// A row holds both `Grant::ConsoleClient` and `Grant::ConsoleSession`: one console port
@@ -1082,10 +1132,15 @@ pub const fn validate_manifest(manifest: &[ServiceSpec]) -> Result<(), ManifestE
             {
                 return Err(ManifestError::AuditStoreWithoutStorageDependency { row });
             }
-            if matches!(spec.grants[grant], Grant::HomeDirectory)
+            if directory_grant_id(spec.grants[grant]).is_some()
                 && !depends_on_row_granting(manifest, row, Grant::ObjectServiceRole)
             {
-                return Err(ManifestError::HomeDirectoryWithoutStorageDependency { row });
+                return Err(ManifestError::DirectoryWithoutStorageDependency { row });
+            }
+            if directory_grant_id(spec.grants[grant]).is_some()
+                && grants_directory_before(spec.grants, grant)
+            {
+                return Err(ManifestError::TwoDirectoryGrants { row });
             }
             if matches!(
                 spec.grants[grant],
@@ -1206,7 +1261,23 @@ const fn grant_supported_by_image(grant: Grant, image: ServiceImage) -> bool {
         // A Linux process cannot make the native call.
         Grant::SystemObserver => !image.is_linux(),
         Grant::HomeDirectory => matches!(image, ServiceImage::NativeShell),
+        Grant::DocumentsDirectory => matches!(
+            image,
+            ServiceImage::Playground | ServiceImage::Terminal | ServiceImage::Monitor
+        ),
     }
+}
+
+/// Whether a grant before index `index` of `grants` is a directory grant.
+const fn grants_directory_before(grants: &[Grant], index: usize) -> bool {
+    let mut earlier = 0;
+    while earlier < index {
+        if directory_grant_id(grants[earlier]).is_some() {
+            return true;
+        }
+        earlier += 1;
+    }
+    false
 }
 
 const fn earlier_row_grants(manifest: &[ServiceSpec], row: usize, wanted: Grant) -> bool {
@@ -2350,7 +2421,7 @@ mod tests {
         shell.depends_on = &[CONSOLE_SERVICE_ID];
         assert_eq!(
             validate_manifest(&[STORAGE_SERVICE_SPEC, console, shell]),
-            Err(ManifestError::HomeDirectoryWithoutStorageDependency { row: 2 })
+            Err(ManifestError::DirectoryWithoutStorageDependency { row: 2 })
         );
         for image in [
             ServiceImage::Storage,
@@ -2370,6 +2441,96 @@ mod tests {
             Grant::HomeDirectory,
             ServiceImage::NativeShell
         ));
+    }
+
+    #[test]
+    fn the_documents_directory_is_for_graphics_apps_and_needs_the_object_service() {
+        use clean_slate_native_abi::directory::{DOCUMENTS_DIRECTORY_ID, HOME_DIRECTORY_ID};
+        assert_eq!(
+            directory_grant_id(Grant::HomeDirectory),
+            Some(HOME_DIRECTORY_ID)
+        );
+        assert_eq!(
+            directory_grant_id(Grant::DocumentsDirectory),
+            Some(DOCUMENTS_DIRECTORY_ID)
+        );
+        assert_eq!(directory_grant_id(Grant::Console), None);
+        assert!(is_directory_grant_table(DOCUMENTS_DIRECTORY_ID));
+        assert!(!is_directory_grant_table(DOCUMENTS_DIRECTORY_ID + 1));
+        for image in [
+            ServiceImage::Playground,
+            ServiceImage::Terminal,
+            ServiceImage::Monitor,
+        ] {
+            assert!(grant_supported_by_image(Grant::DocumentsDirectory, image));
+        }
+        // Never a Linux row, a service or the shells.
+        for image in [
+            ServiceImage::LinuxShell,
+            ServiceImage::LinuxHello,
+            ServiceImage::Storage,
+            ServiceImage::Audit,
+            ServiceImage::Console,
+            ServiceImage::DesktopShell,
+            ServiceImage::Compositor,
+            ServiceImage::NativeShell,
+        ] {
+            assert!(
+                !grant_supported_by_image(Grant::DocumentsDirectory, image),
+                "{image:?}"
+            );
+        }
+        let mut linux = BUSYBOX_SHELL_SPEC;
+        let mut grants = linux.grants.to_vec();
+        grants.push(Grant::DocumentsDirectory);
+        linux.grants = std::boxed::Box::leak(grants.into_boxed_slice());
+        assert_eq!(
+            validate_manifest(&[STORAGE_SERVICE_SPEC, CONSOLE_SERVICE_SPEC, linux]),
+            Err(ManifestError::GrantNotSupportedByImage { row: 2 })
+        );
+    }
+
+    #[test]
+    fn a_documents_app_row_validates_with_the_object_service_dependency_only() {
+        const GRANTS: &[Grant] = &[
+            Grant::Console,
+            Grant::GraphicsAppRole,
+            Grant::ConsoleClient,
+            Grant::DocumentsDirectory,
+        ];
+        let mut app = PLAYGROUND_SERVICE_SPEC;
+        app.grants = GRANTS;
+        let base = [
+            STORAGE_SERVICE_SPEC,
+            CONSOLE_SERVICE_SPEC,
+            COMPOSITOR_SERVICE_SPEC,
+            DESKTOP_SHELL_SERVICE_SPEC,
+        ];
+        let manifest = |app: ServiceSpec| {
+            let mut rows = base.to_vec();
+            rows.push(app);
+            validate_manifest(&rows)
+        };
+        assert_eq!(
+            manifest(app),
+            Err(ManifestError::DirectoryWithoutStorageDependency { row: 4 })
+        );
+        app.depends_on = &[
+            COMPOSITOR_SERVICE_ID,
+            DESKTOP_SHELL_SERVICE_ID,
+            CONSOLE_SERVICE_ID,
+            STORAGE_SERVICE_ID,
+        ];
+        assert_eq!(manifest(app), Ok(()));
+        // One directory grant per row: the launch page carries one.
+        let two = [
+            Grant::HomeDirectory,
+            Grant::Console,
+            Grant::DocumentsDirectory,
+        ];
+        assert!(grants_directory_before(&two, 2));
+        assert!(!grants_directory_before(&two, 0));
+        assert!(!grants_directory_before(&[Grant::Console], 1));
     }
 
     #[test]
