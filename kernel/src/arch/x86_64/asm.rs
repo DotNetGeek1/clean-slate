@@ -165,6 +165,12 @@ clean_slate_interrupt_\vector:
 
     .global clean_slate_interrupt_common
 clean_slate_interrupt_common:
+    # Gate delivery keeps RFLAGS.DF too (#421). The ABI the Rust handlers are compiled for
+    # needs it clear, and `memcpy`/`memmove` are `rep movs`, so a handler entered with DF set
+    # (user code, or a backward `memmove` it interrupted, ran `std`) copies backwards and
+    # corrupts its own stack. SYSCALL clears it through IA32_FMASK; every gate clears it here.
+    # `iretq` puts the interrupted DF back.
+    cld
     # Gate delivery keeps RFLAGS.AC; clear it so no handler runs with SMAP overridden (the
     # interrupted AC comes back with iretq). `clac` is #UD without SMAP.
     test byte ptr [rip + CLEAN_SLATE_SMAP_ACTIVE], 1
