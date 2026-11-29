@@ -75,6 +75,11 @@ pub struct FakeKernel {
     port: FakePort,
     client_cap: Option<u64>,
     connection: Option<FakeConnection>,
+    /// The server's answers to the client's next requests, one per request (`None`: take the
+    /// request without answering); see [`FakeKernel::server_answer`].
+    answers: VecDeque<Option<[u8; PORT_FRAME_BYTES]>>,
+    /// Requests taken by [`Self::answers`], in order.
+    answered: Vec<[u8; PORT_FRAME_BYTES]>,
     buffers: Vec<Buffer>,
     next_buffer_slot: u16,
     canned: VecDeque<(u64, u64)>,
@@ -169,6 +174,8 @@ impl FakeKernel {
             .expect("port"),
             client_cap: None,
             connection: None,
+            answers: VecDeque::new(),
+            answered: Vec::new(),
             buffers: Vec::new(),
             next_buffer_slot: 1,
             canned: VecDeque::new(),
@@ -578,6 +585,19 @@ impl FakeKernel {
         self.port.server_post(id, frame).expect("post");
     }
 
+    /// A server that answers as the client asks: each of the client's next requests is taken
+    /// off the queue and answered with the next of `answers` (`None`: no answer), so a client
+    /// may make more round trips than the queues hold. The taken requests are
+    /// [`Self::server_answered`], then whatever [`Self::server_recv_frame`] still finds.
+    pub fn server_answer(&mut self, answers: &[Option<[u8; PORT_FRAME_BYTES]>]) {
+        self.answers.extend(answers.iter().copied());
+    }
+
+    /// The requests [`Self::server_answer`] has taken, in order.
+    pub fn server_answered(&self) -> &[[u8; PORT_FRAME_BYTES]] {
+        &self.answered
+    }
+
     pub fn server_disconnect(&mut self, reason: u32) {
         let id = self.connection_id();
         self.port.server_disconnect(id, reason).expect("disconnect");
@@ -615,7 +635,17 @@ impl FakeKernel {
                 // SAFETY: the client passes a pointer to a live 64-byte frame.
                 let frame = unsafe { *(args[3] as *const [u8; PORT_FRAME_BYTES]) };
                 let transfer = (args[4] != 0).then_some(args[4]);
-                status_or_zero(connection.send(&mut self.port, &frame, transfer))
+                let status = status_or_zero(connection.send(&mut self.port, &frame, transfer));
+                if status == 0 {
+                    if let Some(answer) = self.answers.pop_front() {
+                        let record = self.port.server_recv().expect("the request just sent");
+                        self.answered.push(record.frame);
+                        if let Some(answer) = answer {
+                            self.server_post(&answer);
+                        }
+                    }
+                }
+                status
             }
             PORT_OP_RECV_EVENT => {
                 let Some(connection) = self.connection.filter(|c| c.id().encode() == args[2])
