@@ -1149,6 +1149,8 @@ pub(crate) fn run() -> Result<(), XtaskError> {
 // 4. **Type again**: the new shell answers `echo hello-$$` with its own pid.
 // 5. **Files** (#390): `echo file-$$ > note`, then `cat note` shows `file-<pid>`; `mv note n2`,
 //    then `ls` lists `n2` with its size.
+//    The audit service prints the privacy ledger's file records for them (#409): the shell's
+//    row reads the home table, creates, writes, reads and renames `note`'s object.
 // 6. **Redirect a program** (#401): `hello rd > h1` sends hello's output to the file, not the
 //    terminal (no `[CON ]` line of hello's), `cat h1` shows it, and after `hello rd >> h1`,
 //    `wc h1` counts two lines.
@@ -1173,6 +1175,43 @@ fn file_step(pid: u64) -> [(&'static str, Option<String>); 4] {
         ("mv note n2", None),
         ("ls", Some(format!("{size}  n2"))),
     ]
+}
+
+/// The home directory's first entry object: `note`, the first file on a fresh disk (#409).
+const NOTE_OBJECT: u64 = 0x004D_0001;
+
+/// The file records (#409) the file step must leave on the audit service's serial output:
+/// the first create, write, read and rename of `note`'s object by the shell `writer`, and a
+/// read of the home table by the shell's row (an earlier instance of it may have made that
+/// one), every one attributed to the shell's row.
+fn check_file_records(segment: &str, writer: u64) -> Result<(), String> {
+    let app = format!("app={:#x}", TERMINAL_SHELL);
+    let records: Vec<&str> = lines(segment)
+        .filter_map(|line| line.split_once("[ADT ] #").map(|(_, record)| record))
+        .collect();
+    let has = |who: Option<u64>, mode: &str, object: u64| {
+        let tail = format!(" {mode} file {object:#x} {app}");
+        records.iter().any(|record| {
+            let Some((_, rest)) = record.split_once(' ') else {
+                return false;
+            };
+            let Some((actor, rest)) = rest.split_once(' ') else {
+                return false;
+            };
+            format!(" {rest}").trim_end() == tail && who.is_none_or(|pid| actor == pid.to_string())
+        })
+    };
+    if !has(None, "read", NOTE_OBJECT - 1) {
+        return Err(format!("no read of the home table with {app}"));
+    }
+    for mode in ["create", "write", "read", "rename"] {
+        if !has(Some(writer), mode, NOTE_OBJECT) {
+            return Err(format!(
+                "no `{mode} file {NOTE_OBJECT:#x} {app}` record by pid={writer}"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The redirect step's lines (#401), in order, and what the shell must answer after each
@@ -1455,12 +1494,20 @@ fn run_native_on(disk: &std::path::Path, fixture_port: u16) -> Result<(), XtaskE
 
     println!("\n[STT ] step: file commands in the home directory");
     let writer = rows.shell_pid;
+    let files_from = lane.session.offset();
     for (line, answer) in file_step(writer) {
         match answer {
             Some(answer) => lane.type_line(line, line, &answer)?,
             None => lane.type_silent_line(line)?,
         }
     }
+    // The audit service drains once a second; the records follow the commands.
+    lane.session.mark_at(files_from);
+    lane.session
+        .wait("file records", STEP_TIMEOUT, &mut |segment| {
+            check_file_records(segment, writer)
+        })?;
+    println!("\n[STT ] the audit service printed the file records for pid={writer}");
 
     println!("\n[STT ] step: redirect hello's output into a file");
     for (line, answer) in REDIRECT_STEP {
@@ -1529,6 +1576,35 @@ pub(crate) fn run_native_shell() -> Result<(), XtaskError> {
     result?;
     println!("[STT ] test-system-native-shell PASS");
     Ok(())
+}
+
+#[cfg(test)]
+mod file_record_tests {
+    use super::*;
+
+    #[test]
+    fn the_file_step_needs_each_record_by_the_writer_with_the_shells_app() {
+        let audit = |line: &str| format!("[IPC ] console pid=6: [ADT ] {line}\n");
+        let mut text = audit("#40 17 read file 0x4d0000 app=0x5401");
+        for (seq, mode) in [(41, "create"), (42, "write"), (43, "read"), (44, "rename")] {
+            text += &audit(&format!("#{seq} 23 {mode} file 0x4d0001 app=0x5401"));
+        }
+        assert_eq!(check_file_records(&text, 23), Ok(()));
+        assert!(check_file_records(&text, 24)
+            .unwrap_err()
+            .contains("create file 0x4d0001"));
+        let other_app = text.replace(
+            "#44 23 rename file 0x4d0001 app=0x5401",
+            "#44 23 rename file 0x4d0001 app=0x5402",
+        );
+        assert!(check_file_records(&other_app, 23)
+            .unwrap_err()
+            .contains("rename"));
+        let no_table = text.replace("#40 17 read file 0x4d0000", "#40 17 read file 0x4d0002");
+        assert!(check_file_records(&no_table, 23)
+            .unwrap_err()
+            .contains("home table"));
+    }
 }
 
 #[cfg(test)]

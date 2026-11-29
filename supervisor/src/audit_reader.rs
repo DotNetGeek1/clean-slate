@@ -19,6 +19,10 @@
 //!   DEST app=APP` for a first connection, `accept PEER:PORT/tcp-listen app=APP` for a first
 //!   accepted one, `close DEST n=N in=I out=O` for closed connections, and `lookup NAME a=A
 //!   n=N` for name lookups, the name joined from the `Name` records after it;
+//!   For `file` (#409, class `PersistentObject`) `MODE file OBJECT app=APP` for the first
+//!   access per (app, object, mode), where `MODE` is `read`, `write`, `create`, `delete` or
+//!   `rename`, and `OUTCOME file OBJECT app=APP` for an access a directory capability
+//!   refused (an object outside the directory);
 //! - `[ADT ] drained through=S records=R lost=L`, which the service prints after its first
 //!   drain and after any drain that printed one of the above.
 //!
@@ -38,6 +42,7 @@ use clean_slate_capability::{
     AccessRecord, AuditEvent, AuditKind, AuditOutcome, CapabilityError, HolderId, NetAccessPhase,
     NetDestination, PolicyRefusal, ResourceClass, Rights, AUDIT_EVENT_SIZE_BYTES,
 };
+use clean_slate_native_abi::object::FileAccess;
 
 /// The kernel returns at most this many records per read.
 pub const AUDIT_READ_BATCH: usize = 8;
@@ -130,6 +135,24 @@ pub fn decode_access(bytes: &[u8; AUDIT_EVENT_SIZE_BYTES]) -> Option<AccessRecor
         phase: bytes[offset_of!(AuditEvent, depth)],
         count: u32::from_le_bytes(count_le),
     })
+}
+
+/// A file access a directory capability refused (#409): an access record of class
+/// `PersistentObject` the kernel wrote with a denied outcome, for an object outside the
+/// directory. The record's outcome is in `AuditRecord`; this is the rest of it.
+pub fn decode_file_refusal(bytes: &[u8; AUDIT_EVENT_SIZE_BYTES]) -> Option<AccessRecord> {
+    let record = AuditRecord::decode(bytes);
+    let refused_file = record.kind == AuditKind::Access as u8
+        && record.class == ResourceClass::PersistentObject as u8
+        && record.outcome.tag == AuditOutcome::TAG_DENIED;
+    if !refused_file {
+        return None;
+    }
+    let mut allowed = *bytes;
+    let outcome = offset_of!(AuditEvent, outcome);
+    allowed[outcome] = AuditOutcome::TAG_ALLOWED;
+    allowed[outcome + 1] = 0;
+    decode_access(&allowed)
 }
 
 impl AuditRecord {
@@ -288,7 +311,7 @@ impl AuditDrain {
         for raw in &drained[..len] {
             self.take(
                 AuditRecord::decode(raw),
-                decode_access(raw),
+                decode_access(raw).or_else(|| decode_file_refusal(raw)),
                 &mut summary,
                 emit,
             );
@@ -339,7 +362,12 @@ impl AuditDrain {
                 _ if printed => {}
                 AuditOutcome::TAG_DENIED => {
                     summary.denied += 1;
-                    emit_line(emit, format_args!("{}", RecordLine(&record)));
+                    match access {
+                        Some(file) => {
+                            emit_line(emit, format_args!("{}", FileRefusalLine(&record, &file)))
+                        }
+                        None => emit_line(emit, format_args!("{}", RecordLine(&record))),
+                    }
                 }
                 _ => {
                     summary.refused += 1;
@@ -438,12 +466,46 @@ impl fmt::Display for AccessLine<'_> {
                     access.count, bytes.bytes_in, bytes.bytes_out
                 )
             }
+            (None, _) if access.class == ResourceClass::PersistentObject => {
+                match FileAccess::from_u8(access.phase) {
+                    Some(mode) => write!(
+                        f,
+                        " {} file {:#x} app={:#x}",
+                        mode.name(),
+                        access.resource_id,
+                        access.app
+                    ),
+                    None => write!(
+                        f,
+                        " allow {class} app={:#x} res={:#x} p={} n={}",
+                        access.app, access.resource_id, access.phase, access.count
+                    ),
+                }
+            }
             _ => write!(
                 f,
                 " allow {class} app={:#x} res={:#x} p={} n={}",
                 access.app, access.resource_id, access.phase, access.count
             ),
         }
+    }
+}
+
+/// A refused file access (#409): `OUTCOME file OBJECT app=APP`. The mode stays in the stored
+/// record: the widest line has no room for it.
+struct FileRefusalLine<'a>(&'a AuditRecord, &'a AccessRecord);
+
+impl fmt::Display for FileRefusalLine<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (record, access) = (self.0, self.1);
+        write_who(f, access)?;
+        write!(
+            f,
+            " {} file {:#x} app={:#x}",
+            Outcome(record.outcome),
+            access.resource_id,
+            access.app
+        )
     }
 }
 
@@ -1265,6 +1327,73 @@ mod tests {
         );
         assert_eq!((summary.accesses, summary.records), (2, 3));
         assert!(summary.printed_anything());
+    }
+
+    fn file_access(sequence: u64, object: u64, mode: FileAccess) -> AuditEvent {
+        let mut record = AccessRecord::new(
+            HolderId(12),
+            0x15,
+            ResourceClass::PersistentObject,
+            object,
+            Rights::READ,
+            mode.as_u8(),
+        )
+        .with_detail(0x004D_0000);
+        record.sequence = sequence;
+        record.into_event()
+    }
+
+    #[test]
+    fn file_access_records_print_their_mode_object_and_app() {
+        let mut refused = file_access(4, 0x004D_0040, FileAccess::Write);
+        refused.outcome = AuditOutcome::denied(CapabilityError::WrongResource);
+        let mut reader = AuditDrain::new();
+        let mut script = Script::new(vec![vec![
+            file_access(1, 0x004D_0001, FileAccess::Create),
+            allowed(2, 4),
+            file_access(3, 0x004D_0001, FileAccess::Rename),
+            refused,
+        ]]);
+        let (summary, lines) = drain(&mut reader, &mut script);
+        assert_eq!(
+            lines,
+            [
+                "[ADT ] #1 12 create file 0x4d0001 app=0x15",
+                "[ADT ] #3 12 rename file 0x4d0001 app=0x15",
+                "[ADT ] #4 12 wrongres file 0x4d0040 app=0x15",
+            ]
+        );
+        assert_eq!((summary.accesses, summary.denied), (2, 1));
+        // The widest file line fits one message.
+        let widest = format!(
+            "{}",
+            FileRefusalLine(
+                &AuditRecord {
+                    sequence: RECORD_LINE_MAX_NUMBER,
+                    actor: RECORD_LINE_MAX_NUMBER,
+                    subject: 0,
+                    resource_id: 0x004D_000F,
+                    class: ResourceClass::PersistentObject as u8,
+                    kind: AuditKind::Access as u8,
+                    outcome: AuditOutcome::denied(CapabilityError::WrongResource),
+                },
+                &AccessRecord {
+                    sequence: RECORD_LINE_MAX_NUMBER,
+                    actor: HolderId(RECORD_LINE_MAX_NUMBER),
+                    app: 0xffff,
+                    ..AccessRecord::from_event(&file_access(1, 0x004D_000F, FileAccess::Delete))
+                        .unwrap()
+                }
+            )
+        );
+        assert!(widest.len() <= AUDIT_LINE_MAX_BYTES, "{widest}");
+        let mut widest_access =
+            AccessRecord::from_event(&file_access(1, 0x004D_000F, FileAccess::Create)).unwrap();
+        widest_access.sequence = RECORD_LINE_MAX_NUMBER;
+        widest_access.actor = HolderId(RECORD_LINE_MAX_NUMBER);
+        widest_access.app = 0xffff;
+        let widest = format!("{}", AccessLine(&widest_access));
+        assert!(widest.len() <= AUDIT_LINE_MAX_BYTES, "{widest}");
     }
 
     #[test]

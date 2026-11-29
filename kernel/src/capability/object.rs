@@ -3,22 +3,24 @@
 use clean_slate_capability::syscall_abi::{
     SYSCALL_EACCES, SYSCALL_EINVAL, SYSCALL_ENOSPC, SYSCALL_ENOSYS, SYSCALL_NR_CAP_OBJECT,
 };
+
 use clean_slate_capability::{
-    CapabilityError, CapabilityHandle, CapabilityState, HolderId, ResourceClass, ResourceRef,
-    Rights,
+    AccessRecord, AuditEvent, CapabilityError, CapabilityHandle, CapabilityState, HolderId,
+    ResourceClass, ResourceRef, Rights,
 };
 use clean_slate_native_abi::directory;
+use clean_slate_native_abi::object::FileAccess;
 use clean_slate_native_abi::status::STATUS_ETIMEDOUT;
 use clean_slate_native_abi::SharedBufferId;
 use clean_slate_service_fixtures::{
     object_status_to_native, ObjectServiceRequest, ObjectSubmitAt, OBJECT_MAX_BUFFER_PAYLOAD_BYTES,
-    OBJECT_MAX_PAYLOAD_BYTES, OBJECT_OP_COMMIT, OBJECT_OP_DELETE, OBJECT_OP_READ,
-    OBJECT_OP_READ_AT, OBJECT_OP_TRUNCATE, OBJECT_OP_WRITE, OBJECT_OP_WRITE_AT,
+    OBJECT_MAX_PAYLOAD_BYTES, OBJECT_NO_DIRECTORY, OBJECT_OP_COMMIT, OBJECT_OP_DELETE,
+    OBJECT_OP_READ, OBJECT_OP_READ_AT, OBJECT_OP_TRUNCATE, OBJECT_OP_WRITE, OBJECT_OP_WRITE_AT,
     OBJECT_POLL_NO_DEADLINE, OBJECT_REQUEST_SLOTS, OBJECT_REQUEST_STAGED,
     OBJECT_SERVICE_REQUEST_BYTES, OBJECT_SERVICE_ROLE_ID, OBJECT_STATUS_PENDING,
     OBJECT_SUBMIT_AT_BYTES, OBJECT_SUBOP_CLAIM_BOOTSTRAP_GRANT, OBJECT_SUBOP_POLL,
-    OBJECT_SUBOP_SERVICE_COMPLETE, OBJECT_SUBOP_SERVICE_NEXT, OBJECT_SUBOP_SUBMIT,
-    OBJECT_SUBOP_SUBMIT_AT,
+    OBJECT_SUBOP_RECORD_ACCESS, OBJECT_SUBOP_SERVICE_COMPLETE, OBJECT_SUBOP_SERVICE_NEXT,
+    OBJECT_SUBOP_SUBMIT, OBJECT_SUBOP_SUBMIT_AT,
 };
 
 use crate::arch::x86_64::interrupt_context::SyscallContext;
@@ -69,6 +71,18 @@ struct ObjectRequestSlot {
     /// The client's pinned shared buffer and the offset in it, until completion or reclaim
     /// releases the pin.
     buffer: Option<(SharedBufferId, u64)>,
+    /// The client's app, attested at submit (#409).
+    app: u64,
+    /// The directory whose capability authorised the request, or [`OBJECT_NO_DIRECTORY`].
+    directory: u64,
+}
+
+/// What the kernel knows about an in-service request a file access record names (#409).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AccessFacts {
+    pub client: HolderId,
+    pub app: u64,
+    pub directory: u64,
 }
 
 /// What the storage service's next request needs from the client's shared buffer: a staged
@@ -96,6 +110,8 @@ impl ObjectRequestSlot {
             native_statuses: false,
             staged: false,
             buffer: None,
+            app: 0,
+            directory: OBJECT_NO_DIRECTORY,
         }
     }
 }
@@ -214,6 +230,54 @@ impl ObjectRequestQueue {
         Ok(request_id)
     }
 
+    /// Records who asked for `request_id` (#409): the client's attested `app`, and the
+    /// directory whose capability authorised it ([`OBJECT_NO_DIRECTORY`] for none). The
+    /// storage service sees both in the request frame.
+    pub fn set_origin(&mut self, request_id: u64, app: u64, directory: u64) {
+        if let Some(slot) = self
+            .slots
+            .iter_mut()
+            .find(|slot| slot.request_id == request_id)
+        {
+            slot.app = app;
+            slot.directory = directory;
+        }
+    }
+
+    /// Whether the storage service may record a `mode` access of `object` for the in-service
+    /// request `request_id` (`OBJECT_SUBOP_RECORD_ACCESS`), and the facts the record carries.
+    /// Only requests through a ledgered directory's capability are recorded. The object is
+    /// the request's own, in any mode; or, for a write of the directory's table, one of its
+    /// entries, created, deleted or renamed by that table write.
+    pub fn access_facts(
+        &self,
+        request_id: u64,
+        object: u64,
+        mode: FileAccess,
+    ) -> Option<AccessFacts> {
+        let slot = self
+            .slots
+            .iter()
+            .find(|slot| slot.request_id == request_id && slot.state == SlotState::InService)?;
+        if slot.directory == OBJECT_NO_DIRECTORY || !directory::is_ledgered(slot.directory) {
+            return None;
+        }
+        let own = object == slot.object_id
+            && (object == slot.directory || directory::is_entry_of(slot.directory, object));
+        let by_table = slot.object_id == slot.directory
+            && matches!(slot.op, OBJECT_OP_WRITE | OBJECT_OP_WRITE_AT)
+            && directory::is_entry_of(slot.directory, object)
+            && matches!(
+                mode,
+                FileAccess::Create | FileAccess::Delete | FileAccess::Rename
+            );
+        (own || by_table).then_some(AccessFacts {
+            client: slot.client,
+            app: slot.app,
+            directory: slot.directory,
+        })
+    }
+
     pub fn poll(
         &mut self,
         client: HolderId,
@@ -280,6 +344,8 @@ impl ObjectRequestQueue {
             ObjectServiceRequest::new(slot.request_id, slot.op, slot.object_id, slot.len as u64);
         request.epoch = slot.epoch;
         request.offset = slot.offset;
+        request.app = slot.app;
+        request.directory = slot.directory;
         let staged = slot.buffer.map(|(buffer, buffer_offset)| StagedBytes {
             buffer,
             buffer_offset,
@@ -477,13 +543,15 @@ pub(crate) fn object_queue_submit(
 ) -> Result<u64, SyscallQueueError> {
     authorize_holder_object_op(client, object_id, op)?;
     // Holder grants to `/tmp` objects name the object id only, not an epoch.
-    queue_mut().submit(
+    let request_id = queue_mut().submit(
         client,
         op,
         object_id,
         clean_slate_service_fixtures::OBJECT_EPOCH_UNBOUND,
         payload,
-    )
+    )?;
+    set_request_origin(request_id, client, OBJECT_NO_DIRECTORY);
+    Ok(request_id)
 }
 
 /// Kernel-internal check of a holder's directory capability: `op` on the directory
@@ -525,14 +593,17 @@ pub(crate) fn object_queue_submit_under(
     payload: &[u8],
 ) -> Result<u64, SyscallQueueError> {
     authorize_holder_directory_op(client, authority_id, op, object_id)?;
-    queue_mut().submit_at(
+    let request_id = queue_mut().submit_at(
         client,
         op,
         object_id,
         clean_slate_service_fixtures::OBJECT_EPOCH_UNBOUND,
         offset,
         payload,
-    )
+    )?;
+    // #409: the Linux `/home` table is the home directory's, so its files are recorded too.
+    set_request_origin(request_id, client, authority_id);
+    Ok(request_id)
 }
 
 /// Object request slots not yet released by their client.
@@ -761,13 +832,78 @@ pub(crate) fn register_pending_bootstrap_grant(
 /// A directory capability (`Rights::DIRECTORY` on a directory's table object, #312) also
 /// authorises the op on the directory's entry objects; an entry is not bound to the table's
 /// epoch, so the request is unbound.
-fn authorize_object_op(raw_handle: u64, object_id: u64, op: u64) -> Result<u64, CapabilityError> {
+///
+/// Also returns the directory the request goes through (#409): the capability's resource when
+/// it carries `DIRECTORY`, else [`OBJECT_NO_DIRECTORY`]. An object outside a directory
+/// capability's range is refused with `WrongResource`; a ledgered directory's refusal is also
+/// an access record with the caller's app, so the ledger sees what was blocked.
+fn authorize_object_op(
+    raw_handle: u64,
+    object_id: u64,
+    op: u64,
+) -> Result<(u64, u64), CapabilityError> {
     let holder = current_holder().map_err(|_| CapabilityError::UnauthorizedHolder)?;
     let required = required_rights(op).ok_or(CapabilityError::InvalidHandle)?;
     let record = authorize_current_class(raw_handle, ResourceClass::PersistentObject, required)?;
-    let epoch = object_epoch(record.resource, record.rights, object_id)?;
+    let directory = if record.rights.contains(Rights::DIRECTORY) {
+        record.resource.id
+    } else {
+        OBJECT_NO_DIRECTORY
+    };
+    let epoch = match object_epoch(record.resource, record.rights, object_id) {
+        Ok(epoch) => epoch,
+        Err(error) => {
+            if directory != OBJECT_NO_DIRECTORY && directory::is_ledgered(directory) {
+                let facts = AccessFacts {
+                    client: holder,
+                    app: crate::service::net_app::app_of_live(holder.0),
+                    directory,
+                };
+                super::audit::record(
+                    file_access_event(facts, object_id, op_access(op)).with_result(Err(error)),
+                );
+            }
+            return Err(error);
+        }
+    };
     log_allowed(holder, object_id, op);
-    Ok(epoch)
+    Ok((epoch, directory))
+}
+
+/// The mode an op's refused access is recorded with.
+fn op_access(op: u64) -> FileAccess {
+    match op {
+        OBJECT_OP_READ | OBJECT_OP_READ_AT => FileAccess::Read,
+        OBJECT_OP_DELETE => FileAccess::Delete,
+        _ => FileAccess::Write,
+    }
+}
+
+/// The audit record of a file access (#409): an `Access` record of class `PersistentObject`,
+/// charged to the client, with the attested app and the directory (see
+/// `clean_slate_capability::AccessRecord`).
+fn file_access_event(facts: AccessFacts, object: u64, mode: FileAccess) -> AuditEvent {
+    let rights = if mode == FileAccess::Read {
+        Rights::READ
+    } else {
+        Rights::WRITE
+    };
+    AccessRecord::new(
+        facts.client,
+        facts.app,
+        ResourceClass::PersistentObject,
+        object,
+        rights,
+        mode.as_u8(),
+    )
+    .with_detail(facts.directory)
+    .into_event()
+}
+
+/// Attests a submitted request's origin: the caller's app and the directory.
+fn set_request_origin(request_id: u64, holder: HolderId, directory: u64) {
+    let app = crate::service::net_app::app_of_live(holder.0);
+    queue_mut().set_origin(request_id, app, directory);
 }
 
 /// The epoch a request on `object_id` carries under a capability on `resource` with
@@ -805,6 +941,7 @@ pub(crate) fn handle_syscall(frame: &mut SyscallContext) {
         OBJECT_SUBOP_SERVICE_NEXT => handle_service_next(frame),
         OBJECT_SUBOP_SERVICE_COMPLETE => handle_service_complete(frame),
         OBJECT_SUBOP_CLAIM_BOOTSTRAP_GRANT => handle_claim_bootstrap_grant(frame),
+        OBJECT_SUBOP_RECORD_ACCESS => handle_record_access(frame),
         _ => frame.rax = SYSCALL_ENOSYS,
     }
 }
@@ -849,8 +986,8 @@ fn handle_submit(frame: &mut SyscallContext) {
             return;
         }
     };
-    let epoch = match authorize_object_op(raw_handle, object_id, op) {
-        Ok(epoch) => epoch,
+    let (epoch, directory) = match authorize_object_op(raw_handle, object_id, op) {
+        Ok(authorized) => authorized,
         Err(error) => {
             log_deny(holder, object_id, op, error);
             frame.rax = error.syscall_status();
@@ -863,7 +1000,10 @@ fn handle_submit(frame: &mut SyscallContext) {
         return;
     }
     match queue_mut().submit(holder, op, object_id, epoch, &payload[..len]) {
-        Ok(request_id) => frame.rax = request_id,
+        Ok(request_id) => {
+            set_request_origin(request_id, holder, directory);
+            frame.rax = request_id;
+        }
         Err(error) => frame.rax = error.syscall_status(),
     }
 }
@@ -900,8 +1040,8 @@ fn handle_submit_at(frame: &mut SyscallContext) {
             return;
         }
     };
-    let epoch = match authorize_object_op(raw_handle, submit.object_id, submit.op) {
-        Ok(epoch) => epoch,
+    let (epoch, directory) = match authorize_object_op(raw_handle, submit.object_id, submit.op) {
+        Ok(authorized) => authorized,
         Err(error) => {
             log_deny(holder, submit.object_id, submit.op, error);
             frame.rax = error.syscall_status();
@@ -910,6 +1050,9 @@ fn handle_submit_at(frame: &mut SyscallContext) {
     };
     if submit.buffer != 0 {
         frame.rax = submit_staged(holder, &submit, epoch);
+        if !clean_slate_native_abi::status::is_status(frame.rax) {
+            set_request_origin(frame.rax, holder, directory);
+        }
         return;
     }
     let mut payload = [0u8; OBJECT_MAX_PAYLOAD_BYTES];
@@ -925,7 +1068,10 @@ fn handle_submit_at(frame: &mut SyscallContext) {
         submit.offset,
         &payload[..queued_len(&submit)],
     ) {
-        Ok(request_id) => frame.rax = request_id,
+        Ok(request_id) => {
+            set_request_origin(request_id, holder, directory);
+            frame.rax = request_id;
+        }
         Err(error) => frame.rax = error.syscall_status(),
     }
 }
@@ -1244,6 +1390,35 @@ fn handle_service_complete(frame: &mut SyscallContext) {
     }
 }
 
+/// `OBJECT_SUBOP_RECORD_ACCESS` (#409): the storage service reports the first access per
+/// (app, object, mode) of the request it is serving. The kernel checks the access fits the
+/// request ([`ObjectRequestQueue::access_facts`]) and records it with the app it attested at
+/// submit, charged to the client, so the client's ring budget bounds what the service can
+/// make the log hold about it.
+fn handle_record_access(frame: &mut SyscallContext) {
+    let holder = match current_holder() {
+        Ok(holder) => holder,
+        Err(_) => {
+            frame.rax = SYSCALL_EACCES;
+            return;
+        }
+    };
+    if let Err(error) = authorize_service_role(frame.rsi) {
+        log_deny(holder, OBJECT_SERVICE_ROLE_ID, 0, error);
+        frame.rax = error.syscall_status();
+        return;
+    }
+    let (request_id, object) = (frame.rdx, frame.r10);
+    let mode = u8::try_from(frame.r8).ok().and_then(FileAccess::from_u8);
+    let facts = mode.and_then(|mode| queue_mut().access_facts(request_id, object, mode));
+    let (Some(mode), Some(facts)) = (mode, facts) else {
+        frame.rax = SYSCALL_EINVAL;
+        return;
+    };
+    super::audit::record(file_access_event(facts, object, mode));
+    frame.rax = 0;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1306,6 +1481,104 @@ mod tests {
         assert!(authorize_submit(&table, client, read_write, 8, OBJECT_OP_DELETE).is_ok());
         assert_eq!(required_rights(OBJECT_OP_DELETE), Some(Rights::WRITE));
         assert_eq!(required_rights(99), None);
+    }
+
+    /// #409: the service sees the attested app and directory, and may record an access only
+    /// of what the request touches, through a ledgered directory.
+    #[test]
+    fn access_records_fit_the_request_in_service() {
+        let home = directory::HOME_DIRECTORY_ID;
+        let entry = directory::entry_object_id(home, 0);
+        let mut queue = ObjectRequestQueue::new();
+        let client = HolderId(3);
+        let read = queue.submit(client, OBJECT_OP_READ, entry, 0, &[]).unwrap();
+        queue.set_origin(read, 0x21, home);
+        let table = queue
+            .submit_at(client, OBJECT_OP_WRITE_AT, home, 0, 0, &[0; 4])
+            .unwrap();
+        queue.set_origin(table, 0x21, home);
+        let audit = 0x004F_0000;
+        let unledgered = queue
+            .submit(client, OBJECT_OP_READ, audit + 1, 0, &[])
+            .unwrap();
+        queue.set_origin(unledgered, 0x30, audit);
+
+        // Pending, not yet in service: nothing to record.
+        assert_eq!(queue.access_facts(read, entry, FileAccess::Read), None);
+        let first = queue.service_next().unwrap();
+        assert_eq!((first.app, first.directory), (0x21, home));
+        let facts = AccessFacts {
+            client,
+            app: 0x21,
+            directory: home,
+        };
+        assert_eq!(
+            queue.access_facts(read, entry, FileAccess::Read),
+            Some(facts)
+        );
+        // Another object, even in the same directory, is not this read's.
+        assert_eq!(queue.access_facts(read, entry + 1, FileAccess::Read), None);
+        assert_eq!(
+            queue.access_facts(read, entry, FileAccess::Create),
+            Some(facts)
+        );
+
+        queue.service_next().unwrap();
+        // A table write creates, deletes and renames entries, and writes its own table.
+        for mode in [FileAccess::Create, FileAccess::Delete, FileAccess::Rename] {
+            assert_eq!(queue.access_facts(table, entry + 4, mode), Some(facts));
+        }
+        assert_eq!(queue.access_facts(table, entry, FileAccess::Read), None);
+        assert_eq!(
+            queue.access_facts(table, home, FileAccess::Write),
+            Some(facts)
+        );
+        assert_eq!(
+            queue.access_facts(table, home + 0x100, FileAccess::Create),
+            None
+        );
+
+        // A service's own store is never recorded.
+        let third = queue.service_next().unwrap();
+        assert_eq!((third.app, third.directory), (0x30, audit));
+        assert_eq!(
+            queue.access_facts(unledgered, audit + 1, FileAccess::Read),
+            None
+        );
+
+        // A request without a directory capability carries none.
+        let plain = queue.submit(client, OBJECT_OP_READ, 9, 0, &[]).unwrap();
+        queue.service_complete(read, 0, &[]).unwrap();
+        let plain_request = queue.service_next().unwrap();
+        assert_eq!(plain_request.request_id, plain);
+        assert_eq!(plain_request.directory, OBJECT_NO_DIRECTORY);
+        assert_eq!(queue.access_facts(plain, 9, FileAccess::Read), None);
+    }
+
+    #[test]
+    fn a_file_access_event_is_an_access_record_charged_to_the_client() {
+        let facts = AccessFacts {
+            client: HolderId(12),
+            app: 0x21,
+            directory: directory::HOME_DIRECTORY_ID,
+        };
+        let entry = directory::HOME_DIRECTORY_ID + 2;
+        let event = file_access_event(facts, entry, FileAccess::Rename);
+        assert_eq!(event.charged_holder(), HolderId(12));
+        let record = AccessRecord::from_event(&event).unwrap();
+        assert_eq!(
+            (record.app, record.class, record.resource_id, record.detail),
+            (
+                0x21,
+                ResourceClass::PersistentObject,
+                entry,
+                directory::HOME_DIRECTORY_ID
+            )
+        );
+        assert_eq!(record.phase, FileAccess::Rename.as_u8());
+        assert_eq!(record.requested, Rights::WRITE);
+        let read = file_access_event(facts, entry, FileAccess::Read);
+        assert_eq!(read.requested, Rights::READ);
     }
 
     #[test]

@@ -23,17 +23,19 @@ use clean_slate_service_fixtures::{
     BLOCK_TRANSPORT_REQUEST_BYTES, BLOCK_TRANSPORT_RESPONSE_BYTES, BLOCK_TRANSPORT_VERSION,
     OBJECT_MAX_BUFFER_PAYLOAD_BYTES, OBJECT_MAX_PAYLOAD_BYTES, OBJECT_OP_READ_AT,
     OBJECT_REQUEST_STAGED, OBJECT_SERVICE_REQUEST_BYTES, OBJECT_STATUS_TOO_LARGE,
-    OBJECT_SUBOP_SERVICE_COMPLETE, OBJECT_SUBOP_SERVICE_NEXT, STORAGE_BLOCK_DEVICE_ID,
-    STORAGE_SERVICE_BOOTSTRAP_ADDRESS as BOOTSTRAP_ADDRESS, STORAGE_SERVICE_LIVE_BYTES_BUDGET,
-    STORAGE_SERVICE_MODE_CRASH_ARM_EARLY, STORAGE_SERVICE_MODE_CRASH_ARM_LATE,
-    STORAGE_SERVICE_MODE_CRASH_RECOVERY, STORAGE_SERVICE_MODE_INTEGRATION_INITIAL,
-    STORAGE_SERVICE_MODE_INTEGRATION_RESTART, STORAGE_SERVICE_MODE_OBJECT_CHURN,
-    STORAGE_SERVICE_MODE_OBJECT_SERVICE, STORAGE_SERVICE_MODE_PERSISTENCE,
-    STORAGE_SERVICE_MODE_UNAUTHORIZED_PROBE, STORAGE_SERVICE_RESULT_ERROR,
-    STORAGE_SERVICE_RESULT_OK, STORAGE_SERVICE_RESULT_UNAUTHORIZED_DENIED,
+    OBJECT_SUBOP_RECORD_ACCESS, OBJECT_SUBOP_SERVICE_COMPLETE, OBJECT_SUBOP_SERVICE_NEXT,
+    STORAGE_BLOCK_DEVICE_ID, STORAGE_SERVICE_BOOTSTRAP_ADDRESS as BOOTSTRAP_ADDRESS,
+    STORAGE_SERVICE_LIVE_BYTES_BUDGET, STORAGE_SERVICE_MODE_CRASH_ARM_EARLY,
+    STORAGE_SERVICE_MODE_CRASH_ARM_LATE, STORAGE_SERVICE_MODE_CRASH_RECOVERY,
+    STORAGE_SERVICE_MODE_INTEGRATION_INITIAL, STORAGE_SERVICE_MODE_INTEGRATION_RESTART,
+    STORAGE_SERVICE_MODE_OBJECT_CHURN, STORAGE_SERVICE_MODE_OBJECT_SERVICE,
+    STORAGE_SERVICE_MODE_PERSISTENCE, STORAGE_SERVICE_MODE_UNAUTHORIZED_PROBE,
+    STORAGE_SERVICE_RESULT_ERROR, STORAGE_SERVICE_RESULT_OK,
+    STORAGE_SERVICE_RESULT_UNAUTHORIZED_DENIED,
 };
+use clean_slate_store::access::AccessLedger;
 use clean_slate_store::heap::FreeListHeap;
-use clean_slate_store::service::{flush_on_stop, serve, StopFlush};
+use clean_slate_store::service::{flush_on_stop, serve_recorded, StopFlush};
 use clean_slate_store::{ObjectStore, OpenError, Opened, StoreError};
 use core::alloc::{GlobalAlloc, Layout};
 use core::ptr;
@@ -212,6 +214,8 @@ fn run_object_service(bootstrap: &mut StorageServiceBootstrap) -> Result<u64, u6
     // Where the kernel copies a staged `WRITE_AT`'s bytes from the client's shared buffer
     // (#312).
     let mut staging = vec![0u8; OBJECT_MAX_BUFFER_PAYLOAD_BYTES];
+    // The boot's file accesses per app (#409); a restarted instance starts empty.
+    let mut ledger = AccessLedger::new();
     loop {
         // Blocks in the kernel until a request is pending. With the queue empty it returns 0
         // only once init has asked this instance to stop (#374): commit what is staged and
@@ -248,15 +252,39 @@ fn run_object_service(bootstrap: &mut StorageServiceBootstrap) -> Result<u64, u6
             (true, _) => &staging[..len],
             (false, _) => &request.payload[..len],
         };
-        let (status, read) = serve(
+        let (status, read) = serve_recorded(
             &mut store,
+            &mut ledger,
             &request,
             payload,
             STORAGE_SERVICE_LIVE_BYTES_BUDGET,
+            |object, mode| record_access(role_handle, request.request_id, object, mode),
         );
         let payload = read.as_deref().unwrap_or(&[]);
         object_service_complete_or_abandon(role_handle, request.request_id, status, payload)?;
     }
+}
+
+/// Reports a first file access to the kernel (`OBJECT_SUBOP_RECORD_ACCESS`), before the
+/// request completes. The kernel adds the app it attested; a refused or failed report
+/// changes nothing for the client, whose request is served either way.
+fn record_access(
+    role_handle: u64,
+    request_id: u64,
+    object: u64,
+    mode: clean_slate_native_abi::object::FileAccess,
+) {
+    let _ = raw_syscall(
+        SYSCALL_NR_CAP_OBJECT,
+        [
+            OBJECT_SUBOP_RECORD_ACCESS,
+            role_handle,
+            request_id,
+            object,
+            u64::from(mode.as_u8()),
+            0,
+        ],
+    );
 }
 
 fn object_service_next(

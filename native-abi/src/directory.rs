@@ -43,6 +43,13 @@ pub const fn is_entry_of(directory: u64, object: u64) -> bool {
     object > directory && object - directory <= DIRECTORY_MAX_ENTRIES as u64
 }
 
+/// Whether the storage service records per-app access to `directory`'s table and entries
+/// for the privacy ledger (#409). Only the directories apps keep a user's files in: never a
+/// service's own store (the audit store would record its own writes, each write a record).
+pub const fn is_ledgered(directory: u64) -> bool {
+    directory == HOME_DIRECTORY_ID
+}
+
 /// Why a directory operation was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DirectoryError {
