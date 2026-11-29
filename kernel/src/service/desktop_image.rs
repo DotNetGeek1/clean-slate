@@ -20,17 +20,17 @@ use clean_slate_native_abi::PortParams;
 use clean_slate_service_fixtures::init_bootstrap::DESKTOP_MODE_FRAMEBUFFER;
 use clean_slate_service_fixtures::manifest::{Grant, ServiceSpec, DIRECTORY_GRANTS};
 pub(crate) use clean_slate_service_fixtures::{
-    COMPOSITOR_SERVICE_ID, DESKTOP_SHELL_SERVICE_ID as SHELL_SERVICE_ID, MONITOR_SERVICE_ID,
-    PLAYGROUND_SERVICE_ID, TERMINAL_SERVICE_ID, TERMINAL_SHELL_SERVICE_ID,
+    COMPOSITOR_SERVICE_ID, DESKTOP_SHELL_SERVICE_ID as SHELL_SERVICE_ID, DOCUMENTS_SERVICE_ID,
+    MONITOR_SERVICE_ID, PLAYGROUND_SERVICE_ID, TERMINAL_SERVICE_ID, TERMINAL_SHELL_SERVICE_ID,
 };
 use clean_slate_service_lifecycle::ServiceId;
 
-/// The compositor's service port: one connection per holder, the shell plus the three apps
-/// (playground, terminal and task monitor).
+/// The compositor's service port: one connection per holder, the shell plus the four apps
+/// (playground, terminal, task monitor and Documents).
 pub(crate) const COMPOSITOR_PORT_PARAMS: PortParams = PortParams {
     event_depth: CLIENT_EVENT_QUEUE_DEPTH as u16,
     request_depth: SERVER_REQUEST_QUEUE_DEPTH as u16,
-    max_connections: 4,
+    max_connections: 5,
     max_outstanding: MAX_OUTSTANDING_REQUESTS_PER_CLIENT as u16,
     max_connections_per_holder: 1,
 };
@@ -46,6 +46,8 @@ pub(crate) enum DesktopRole {
     Terminal,
     /// The #380 task monitor, started from the rail.
     Monitor,
+    /// The #415 Documents app, started from the rail.
+    Documents,
     /// The #388 native shell. It reads the same launch page but draws nothing. Its row is the
     /// terminal's shell row, which runs BusyBox unless the row says
     /// `ServiceImage::NativeShell`, so [`Self::for_spec`] picks it from the row, not the id.
@@ -60,6 +62,7 @@ impl DesktopRole {
             Self::App => PLAYGROUND_SERVICE_ID,
             Self::Terminal => TERMINAL_SERVICE_ID,
             Self::Monitor => MONITOR_SERVICE_ID,
+            Self::Documents => DOCUMENTS_SERVICE_ID,
             Self::NativeShell => TERMINAL_SHELL_SERVICE_ID,
         }
     }
@@ -80,6 +83,7 @@ impl DesktopRole {
             id if id == PLAYGROUND_SERVICE_ID.0 => Some(Self::App),
             id if id == TERMINAL_SERVICE_ID.0 => Some(Self::Terminal),
             id if id == MONITOR_SERVICE_ID.0 => Some(Self::Monitor),
+            id if id == DOCUMENTS_SERVICE_ID.0 => Some(Self::Documents),
             _ => None,
         }
     }
@@ -88,7 +92,12 @@ impl DesktopRole {
     pub(crate) const fn stack_pages(self) -> u64 {
         match self {
             Self::Compositor => 64,
-            Self::Shell | Self::App | Self::Terminal | Self::Monitor | Self::NativeShell => 32,
+            Self::Shell
+            | Self::App
+            | Self::Terminal
+            | Self::Monitor
+            | Self::Documents
+            | Self::NativeShell => 32,
         }
     }
 }
@@ -211,6 +220,7 @@ mod tests {
             DesktopRole::App,
             DesktopRole::Terminal,
             DesktopRole::Monitor,
+            DesktopRole::Documents,
         ] {
             assert_eq!(DesktopRole::for_service(role.service()), Some(role));
         }

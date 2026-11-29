@@ -2123,6 +2123,7 @@ mod desktop_images {
     include!(concat!(env!("OUT_DIR"), "/playground_userspace_entry.rs"));
     include!(concat!(env!("OUT_DIR"), "/terminal_userspace_entry.rs"));
     include!(concat!(env!("OUT_DIR"), "/monitor_userspace_entry.rs"));
+    include!(concat!(env!("OUT_DIR"), "/documents_userspace_entry.rs"));
     include!(concat!(env!("OUT_DIR"), "/nsh_userspace_entry.rs"));
 
     pub(super) const COMPOSITOR_USERSPACE_IMAGE: &[u8] =
@@ -2135,6 +2136,8 @@ mod desktop_images {
         include_bytes!(concat!(env!("OUT_DIR"), "/terminal_userspace.bin"));
     pub(super) const MONITOR_USERSPACE_IMAGE: &[u8] =
         include_bytes!(concat!(env!("OUT_DIR"), "/monitor_userspace.bin"));
+    pub(super) const DOCUMENTS_USERSPACE_IMAGE: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/documents_userspace.bin"));
     pub(super) const NSH_USERSPACE_IMAGE: &[u8] =
         include_bytes!(concat!(env!("OUT_DIR"), "/nsh_userspace.bin"));
 }
@@ -2202,6 +2205,15 @@ impl DesktopImage {
                 mapped_code_pages: MONITOR_USERSPACE_MAPPED_CODE_PAGES,
                 stack_pages: role.stack_pages(),
             },
+            DesktopRole::Documents => Self {
+                bytes: DOCUMENTS_USERSPACE_IMAGE,
+                segments: &DOCUMENTS_USERSPACE_SEGMENTS,
+                image_base: DOCUMENTS_USERSPACE_IMAGE_BASE,
+                relocated_base: DOCUMENTS_USERSPACE_RELOCATED_BASE,
+                entry_offset: DOCUMENTS_USERSPACE_ENTRY_OFFSET,
+                mapped_code_pages: DOCUMENTS_USERSPACE_MAPPED_CODE_PAGES,
+                stack_pages: role.stack_pages(),
+            },
             DesktopRole::NativeShell => Self {
                 bytes: NSH_USERSPACE_IMAGE,
                 segments: &NSH_USERSPACE_SEGMENTS,
@@ -2232,6 +2244,7 @@ const _: () = {
         DesktopRole::App,
         DesktopRole::Terminal,
         DesktopRole::Monitor,
+        DesktopRole::Documents,
         DesktopRole::NativeShell,
     ];
     let mut index = 0;

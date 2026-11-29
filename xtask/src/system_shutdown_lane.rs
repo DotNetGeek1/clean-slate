@@ -44,8 +44,9 @@ const FORBIDDEN: [&str; 5] = [
     "[SHELL] stop result=refused",
 ];
 
-/// The shell's listing of init's launchable rows: the playground, the terminal and the monitor.
-const LISTED: &str = "[SHELL] launcher listed=3";
+/// The shell's listing of init's launchable rows: the playground, the terminal, the monitor
+/// and Documents.
+const LISTED: &str = "[SHELL] launcher listed=4";
 /// The kernel's grant line for a `Grant::LauncherPower` row.
 const POWER_GRANT: &str = "[KERN] launcher authority granted pid=";
 const POWER_RIGHTS: &str = " rights=connect|launch_power";
@@ -378,7 +379,7 @@ mod tests {
         let twice =
             format!("{boot}[KERN] launcher authority granted pid=9 rights=connect|launch_power\n");
         assert!(check_boot(&twice).is_err());
-        assert!(check_boot(&boot.replace("listed=3", "listed=2")).is_err());
+        assert!(check_boot(&boot.replace("listed=4", "listed=3")).is_err());
     }
 
     #[test]

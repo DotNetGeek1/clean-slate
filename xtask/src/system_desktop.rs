@@ -129,9 +129,10 @@ const NO_DISPLAY: &str =
     "[KERN] boot profile=desktop has no display output; booting base, desktop rows not declared";
 pub(crate) const SETTLED_DESKTOP: &str =
     "[INIT] boot settled running=8 down=0; waiting, no deadline";
-/// The default desktop: ten rows running and the task monitor (#380) idle until the rail asks.
+/// The default desktop: ten rows running and the task monitor (#380) and Documents (#415)
+/// idle until the rail asks.
 pub(crate) const SETTLED_TERMINAL_DESKTOP: &str =
-    "[INIT] boot settled running=10 down=0 idle=1; no deadline";
+    "[INIT] boot settled running=10 down=0 idle=2; no deadline";
 const SETTLED_BASE: &str = "[INIT] boot settled running=5 down=0; waiting, no deadline";
 /// What the app writes through its console stream once it starts (#310).
 const APP_CONSOLE_GREETING: &str = "playground: console stream open";
@@ -196,7 +197,7 @@ const TERMINAL_DESKTOP_MARKERS: [MarkerStep<'static>; 17] = [
     },
     MarkerStep::Line {
         prefix: "[KERN] init launched pid=",
-        fields: &[("declared-services=", "11")],
+        fields: &[("declared-services=", "12")],
     },
     MarkerStep::Line {
         prefix: "[INIT] boot profile=",
@@ -548,9 +549,9 @@ fn check_desktop_boot_at(
     }
     let launched = only(output, "[KERN] init launched pid=")?;
     let init_pid = number(launched, "pid")?;
-    // The default desktop also declares the task monitor (#380), an on-request row that does
-    // not launch at boot.
-    let declared = services.len() + usize::from(terminal);
+    // The default desktop also declares the task monitor (#380) and Documents (#415),
+    // on-request rows that do not launch at boot.
+    let declared = services.len() + 2 * usize::from(terminal);
     if number(launched, "declared-services")? != declared as u64 {
         return Err(format!("expected {declared} declared rows: {launched:?}"));
     }
@@ -733,10 +734,11 @@ fn check_desktop_boot_at(
         }
     }
     let mut ready_lines = vec![
-        // #237: init's launcher port lists the launchable rows: the app, and the terminal.
+        // #237: init's launcher port lists the launchable rows: the app, and on the default
+        // desktop the terminal, the task monitor and Documents.
         (
             shell,
-            format!("[SHELL] launcher listed={}", if terminal { 3 } else { 1 }),
+            format!("[SHELL] launcher listed={}", if terminal { 4 } else { 1 }),
         ),
         (app, "[APP ] ready".to_owned()),
     ];
