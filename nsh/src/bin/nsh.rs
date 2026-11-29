@@ -33,7 +33,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use clean_slate_native_abi::desktop::{
     DesktopLaunchPage, DESKTOP_LAUNCH_ADDRESS, LAUNCH_FLAG_CONSOLE_SESSION, NO_CONSOLE,
 };
-use clean_slate_nsh::programs::{SpawnPrograms, CHILD_GRANTS, SERIAL_CHILD_GRANTS};
+use clean_slate_nsh::programs::{SpawnPrograms, SERIAL_CHILD_GRANTS};
 use clean_slate_nsh::session::{run_session, End};
 use clean_slate_nsh::Shell;
 use clean_slate_runtime::console::{Console, ConsoleStream, LiveConsoleStream, Tended};
@@ -106,15 +106,14 @@ pub extern "C" fn _start() -> ! {
     // #389: a name no builtin has is started from the kernel's program table, in the console
     // session, and waited for.
     let session = boot.flags & LAUNCH_FLAG_CONSOLE_SESSION != 0;
-    let child_grants = if session {
-        CHILD_GRANTS
+    // #392: the serial shell's programs get the console line it holds; only a session shell
+    // can capture a program's output for `>` (#401), so only it gets the stream.
+    let programs = if session {
+        SpawnPrograms::new(Kernel).with_console(stream)
     } else {
-        SERIAL_CHILD_GRANTS
+        SpawnPrograms::new(Kernel).with_grants(SERIAL_CHILD_GRANTS)
     };
-    let mut shell = Shell::with_programs(
-        boot.self_pid,
-        SpawnPrograms::with_grants(Kernel, child_grants),
-    );
+    let mut shell = Shell::with_programs(boot.self_pid, programs);
     shell.state.home = home;
     shell
         .state

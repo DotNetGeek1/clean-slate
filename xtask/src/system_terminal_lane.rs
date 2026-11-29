@@ -1149,7 +1149,10 @@ pub(crate) fn run() -> Result<(), XtaskError> {
 // 4. **Type again**: the new shell answers `echo hello-$$` with its own pid.
 // 5. **Files** (#390): `echo file-$$ > note`, then `cat note` shows `file-<pid>`; `mv note n2`,
 //    then `ls` lists `n2` with its size.
-// 6. **Reboot** on the same disk: a new shell (it says `home=on`) answers `cat n2` with the
+// 6. **Redirect a program** (#401): `hello rd > h1` sends hello's output to the file, not the
+//    terminal (no `[CON ]` line of hello's), `cat h1` shows it, and after `hello rd >> h1`,
+//    `wc h1` counts two lines.
+// 7. **Reboot** on the same disk: a new shell (it says `home=on`) answers `cat n2` with the
 //    old shell's `file-<pid>`, read back from the store.
 
 const NATIVE_ARTIFACTS: &str = "system-native-shell";
@@ -1170,6 +1173,42 @@ fn file_step(pid: u64) -> [(&'static str, Option<String>); 4] {
         ("mv note n2", None),
         ("ls", Some(format!("{size}  n2"))),
     ]
+}
+
+/// The redirect step's lines (#401), in order, and what the shell must answer after each
+/// (`None`: a redirected `hello`, checked with [`check_redirected_hello`]).
+const REDIRECT_STEP: [(&str, Option<&str>); 4] = [
+    ("hello rd > h1", None),
+    ("cat h1", Some("hello: rd")),
+    ("hello rd >> h1", None),
+    // Two `hello: rd` lines: 2 lines, 4 words, 20 bytes.
+    ("wc h1", Some("2       4      20 h1")),
+];
+
+/// A redirected `hello rd` (#401): the shell `shell_pid` started it with only its console
+/// session, it exited 0, and none of what it wrote reached the session's serial frames (it went
+/// to the file). Returns its pid.
+fn check_redirected_hello(segment: &str, shell_pid: u64) -> Result<u64, String> {
+    let prefix = "[SPWN] start program=hello ";
+    let (_, rest) = whole_line(segment, prefix).ok_or_else(|| format!("no {prefix:?}"))?;
+    let rest = format!(" {rest}");
+    let pid = number(&rest, "pid").map_err(|_| format!("no child pid in {rest:?}"))?;
+    if number(&rest, "parent") != Ok(shell_pid) || !rest.trim_end().ends_with(HELLO_GRANTS) {
+        return Err(format!(
+            "hello was not started by the shell pid={shell_pid} with {HELLO_GRANTS}: {rest:?}"
+        ));
+    }
+    let ended = format!("[SPWN] child pid={pid} ended Exited(0)");
+    if !segment.contains(&ended) {
+        return Err(format!("no {ended:?}"));
+    }
+    let shown = format!("[CON ] pid={pid}: ");
+    if let Some(line) = lines(segment).find(|line| line.contains(&shown)) {
+        return Err(format!(
+            "the redirected hello wrote to the terminal: {line:?}"
+        ));
+    }
+    Ok(pid)
 }
 
 /// `hello a b`, typed into the native shell (#389).
@@ -1423,6 +1462,24 @@ fn run_native_on(disk: &std::path::Path, fixture_port: u16) -> Result<(), XtaskE
         }
     }
 
+    println!("\n[STT ] step: redirect hello's output into a file");
+    for (line, answer) in REDIRECT_STEP {
+        match answer {
+            Some(answer) => lane.type_line(line, line, answer)?,
+            None => {
+                lane.session.mark();
+                for (key, shifted) in text_keys(line) {
+                    lane.session.input("type", &key_actions(key, shifted))?;
+                    lane.pace(KEY_PACE)?;
+                }
+                let hello = lane.session.wait(line, STEP_TIMEOUT, &mut |segment| {
+                    check_redirected_hello(segment, writer)
+                })?;
+                println!("\n[STT ] `{line}`: hello pid={hello} exited 0, nothing on the terminal");
+            }
+        }
+    }
+
     let transcript = lane.session.transcript();
     if let Err(reason) = check_native_whole(&transcript) {
         return lane.session.fail(format!("whole transcript: {reason}"));
@@ -1493,6 +1550,27 @@ mod tests {
          [IPC ] console pid=1: [INIT] boot settled running=10 down=0 idle=1; no deadline\n\
          [RSRC] baseline compositor=4 desktop-shell=7 app=8 terminal=10 terminal-shell=9 procs=11 conns=8\n"
             .to_owned()
+    }
+
+    #[test]
+    fn the_redirect_step_types_only_keys_the_lane_has_and_checks_the_terminal() {
+        for (line, _) in REDIRECT_STEP {
+            assert_eq!(text_keys(line).len(), line.len() + 1);
+        }
+        let wc = "[CON ] pid=9: $       2       4      20 h1\n";
+        assert!(answered_with(wc, REDIRECT_STEP[3].1.unwrap()).is_ok());
+        let quiet = "[SPWN] start program=hello pid=12 parent=9 grants=0x4\n\
+                     [SPWN] child pid=12 ended Exited(0)\n\
+                     [CON ] pid=9: $ \n";
+        assert_eq!(check_redirected_hello(quiet, 9), Ok(12));
+        let shown = "[SPWN] start program=hello pid=12 parent=9 grants=0x4\n\
+                     [CON ] pid=12: hello: rd\n\
+                     [SPWN] child pid=12 ended Exited(0)\n";
+        assert!(check_redirected_hello(shown, 9)
+            .unwrap_err()
+            .contains("wrote to the terminal"));
+        let running = "[SPWN] start program=hello pid=12 parent=9 grants=0x4\n";
+        assert!(check_redirected_hello(running, 9).is_err());
     }
 
     #[test]

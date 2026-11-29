@@ -2,7 +2,7 @@
 
 use clean_slate_graphics::limits::{MAX_BUFFERS_PER_CLIENT, MAX_REGISTERED_BUFFERS};
 use clean_slate_graphics::role::{validate_role, RoleGrant, GFX_CONNECT_BIT, GFX_SHELL_BIT};
-use clean_slate_graphics::{BufferLayout, Layer, PixelFormat, Point, Rect};
+use clean_slate_graphics::{BufferLayout, Layer, PixelFormat, Point, Rect, Size};
 use clean_slate_raster::{pixel_at, visible_crc32, Canvas};
 
 use crate::chrome::{ChromeControl, ChromeState, ChromeStyle, CleanSlateChrome};
@@ -12,7 +12,8 @@ use crate::layout::RectExt;
 use crate::quality::{Effects, QualityTier, Style};
 use crate::reference;
 use crate::shell::{
-    wallpaper_color, RailApp, RailApps, RailInput, Shell, ShellConfig, ShellZones, RAIL_APPS,
+    wallpaper_color, RailApp, RailApps, RailInput, RailPower, Shell, ShellConfig, ShellZones,
+    RAIL_APPS, RAIL_SLOTS,
 };
 use crate::surface::{repaint, Damage};
 use crate::tokens::{Rgba, CLEAN_SLATE_DARK};
@@ -510,18 +511,89 @@ fn rail_input_damages_only_changed_items_within_budget() {
 #[test]
 fn rail_keyboard_focus_wraps_over_the_apps_and_activates() {
     let mut shell = shell_with(QualityTier::Q0, 3);
-    shell.handle_rail_input(RailInput::FocusPrevious);
-    assert_eq!(shell.rail_state().focused, Some(2));
-    shell.handle_rail_input(RailInput::FocusNext);
-    assert_eq!(shell.rail_state().focused, Some(0));
-    shell.handle_rail_input(RailInput::FocusNext);
+    let shut_down = RailPower::ShutDown.slot();
+    let restart = RailPower::Restart.slot();
+    // The apps, then the power entry (#375).
+    for expected in [restart, shut_down, 2] {
+        shell.handle_rail_input(RailInput::FocusPrevious);
+        assert_eq!(shell.rail_state().focused, Some(expected));
+    }
+    for expected in [shut_down, restart, 0, 1] {
+        shell.handle_rail_input(RailInput::FocusNext);
+        assert_eq!(shell.rail_state().focused, Some(expected));
+    }
     let u = shell.handle_rail_input(RailInput::Activate);
     assert_eq!(u.activated, Some(1));
 
     let mut empty = Shell::new(THEME, QualityTier::Q0, reference::SIZE, ShellConfig::M10);
     empty.handle_rail_input(RailInput::FocusNext);
-    assert_eq!(empty.rail_state().focused, None);
-    assert_eq!(empty.handle_rail_input(RailInput::Activate).activated, None);
+    assert_eq!(empty.rail_state().focused, Some(shut_down));
+    assert_eq!(
+        empty.handle_rail_input(RailInput::Activate).activated,
+        Some(shut_down)
+    );
+}
+
+#[test]
+fn the_power_entry_sits_at_the_bottom_of_the_rail_below_the_apps() {
+    let mut shell = shell_with(QualityTier::Q1, RAIL_APPS);
+    let layout = *shell.rail_layout();
+    let m = THEME.shell;
+    let restart = layout.item(RailPower::Restart.slot()).unwrap();
+    let shut_down = layout.item(RailPower::ShutDown.slot()).unwrap();
+    assert_eq!(
+        restart.bottom(),
+        layout.bounds.bottom() - m.rail_item_gap as i32
+    );
+    assert_eq!(shut_down.bottom() + m.rail_item_gap as i32, restart.y);
+    assert_eq!(restart.height, m.rail_item_height);
+    for slot in layout.items.iter().filter(|r| !r.is_empty()) {
+        assert!(
+            slot.bottom() <= shut_down.y,
+            "{slot:?} overlaps the power entry"
+        );
+        assert_eq!(slot.height, m.rail_item_height);
+    }
+    assert_eq!(
+        RailPower::at(RailPower::ShutDown.slot()),
+        Some(RailPower::ShutDown)
+    );
+    assert_eq!(
+        RailPower::at(RailPower::Restart.slot()),
+        Some(RailPower::Restart)
+    );
+    assert_eq!(RailPower::at(RAIL_APPS - 1), None);
+    assert_eq!(RailPower::at(RAIL_SLOTS), None);
+
+    // A click on Restart activates its slot, with no apps in the way.
+    let centre = Point {
+        x: restart.x + restart.width as i32 / 2,
+        y: restart.y + restart.height as i32 / 2,
+    };
+    assert_eq!(layout.hit(centre, 0), Some(RailPower::Restart.slot()));
+    let u = shell.handle_rail_input(RailInput::PointerMotion(centre));
+    assert_eq!(u.damage.rects(), &[restart]);
+    shell.handle_rail_input(RailInput::PointerButton { pressed: true });
+    let u = shell.handle_rail_input(RailInput::PointerButton { pressed: false });
+    assert_eq!(u.activated, Some(RailPower::Restart.slot()));
+    // Losing every app leaves the hovered power item hovered.
+    shell.set_apps(RailApps::default());
+    assert_eq!(shell.rail_state().hovered, Some(RailPower::Restart.slot()));
+
+    // A short rail drops the app slots that no longer fit whole.
+    let short = Shell::new(
+        THEME,
+        QualityTier::Q1,
+        Size {
+            width: 640,
+            height: 480,
+        },
+        ShellConfig::M10,
+    );
+    let short_layout = short.rail_layout();
+    let fitting = short_layout.items.iter().filter(|r| !r.is_empty()).count();
+    assert!((3..RAIL_APPS).contains(&fitting), "{fitting} app slots fit");
+    assert!(!short_layout.power[0].is_empty());
 }
 
 #[test]
@@ -545,7 +617,9 @@ fn set_apps_damages_only_the_slots_that_changed() {
         "App1 started"
     );
 
-    shell.handle_rail_input(RailInput::FocusPrevious);
+    for _ in 0..3 {
+        shell.handle_rail_input(RailInput::FocusNext);
+    }
     assert_eq!(shell.rail_state().focused, Some(2));
     let u = shell.set_apps(apps(2, None));
     assert_eq!(
@@ -1062,8 +1136,8 @@ const GOLDENS: &[(&str, u32)] = &[
     ("cursor.arrow", 0xE40C4E42),
     ("icons", 0x1B10B562),
     ("search.field", 0xAD241DA3),
-    ("rail.surface.q0", 0x1A936BA9),
-    ("rail.surface.q1", 0xF7CDBC14),
+    ("rail.surface.q0", 0x4306D594),
+    ("rail.surface.q1", 0xD3DBA21E),
 ];
 
 #[test]

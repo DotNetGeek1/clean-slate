@@ -6,7 +6,8 @@ use alloc::vec::Vec;
 use clean_slate_capability::ResourceClass;
 use clean_slate_native_abi::clock::SYSCALL_NR_CLOCK;
 use clean_slate_native_abi::launcher::{
-    AppEntry, AppName, AppState, LauncherEvent, LauncherRequest, StartResult,
+    AppEntry, AppName, AppState, LauncherEvent, LauncherRequest, StartResult, StopAction,
+    StopResult,
 };
 use clean_slate_native_abi::resources::{Personality, ProcessName, ProcessRow, ProcessRunState};
 use clean_slate_native_abi::status::{STATUS_ENODATA, STATUS_ENOSYS};
@@ -17,8 +18,8 @@ use clean_slate_runtime::port::{Connection, Deadline};
 
 use crate::shell::{Shell, Status};
 use crate::system::{
-    format_apps, http_request, list_apps, parse_ip, parse_response, parse_url, start_app, HttpUrl,
-    SYSTEM,
+    format_apps, http_request, list_apps, parse_ip, parse_response, parse_url, start_app,
+    stop_answer, stop_system, HttpUrl, SYSTEM,
 };
 
 const PID: u64 = 42;
@@ -50,12 +51,11 @@ fn every_command_is_in_help() {
     let (out, status) = run(&mut sys, "help");
     assert_eq!(status, 0);
     for name in [
-        "date", "uptime", "apps", "start", "ps", "mem", "resolve", "fetch", "listen",
+        "date", "uptime", "apps", "start", "shutdown", "reboot", "ps", "mem", "resolve", "fetch",
+        "listen",
     ] {
         assert!(out.contains(&alloc::format!("  {name} ")), "{name}: {out}");
     }
-    // The power commands wait for #375.
-    assert!(!out.contains("shutdown"));
 }
 
 #[test]
@@ -398,4 +398,56 @@ fn without_the_launcher_grant_apps_and_start_are_refused_cleanly() {
     }
     assert_eq!(run(&mut sys, "start").1, 2);
     assert_eq!(run(&mut sys, "start a b").1, 2);
+}
+
+#[test]
+fn stop_system_sends_the_action_and_waits_for_init_s_answer() {
+    for action in [StopAction::PowerOff, StopAction::Restart] {
+        let mut sys = FakeKernel::new();
+        let launcher = launcher(&mut sys);
+        sys.server_post(&LauncherEvent::Changed(entry("terminal", AppState::Running, 9)).encode());
+        sys.server_post(&LauncherEvent::StopResult(StopResult::Accepted).encode());
+        assert_eq!(
+            stop_system(&mut sys, launcher, action, Deadline::NEVER),
+            Ok(StopResult::Accepted)
+        );
+        assert_eq!(
+            LauncherRequest::decode(&sys.server_recv_frame().unwrap()),
+            Ok(LauncherRequest::SystemStop(action))
+        );
+    }
+}
+
+#[test]
+fn shutdown_and_reboot_say_what_init_answered() {
+    assert_eq!(
+        stop_answer(StopAction::PowerOff, StopResult::Accepted),
+        Ok("stopping every service, then powering off\n")
+    );
+    assert_eq!(
+        stop_answer(StopAction::Restart, StopResult::Accepted),
+        Ok("stopping every service, then restarting\n")
+    );
+    for action in [StopAction::PowerOff, StopAction::Restart] {
+        assert_eq!(
+            stop_answer(action, StopResult::AlreadyStopping),
+            Ok("the system is already stopping\n")
+        );
+        assert!(stop_answer(action, StopResult::Refused)
+            .unwrap_err()
+            .contains("no power grant"));
+    }
+    let mut sys = FakeKernel::new();
+    assert_eq!(run(&mut sys, "shutdown now").1, 2);
+    assert_eq!(run(&mut sys, "reboot now").1, 2);
+}
+
+#[test]
+fn without_the_launcher_grant_shutdown_and_reboot_are_refused_cleanly() {
+    let mut sys = FakeKernel::without_client_capability();
+    for line in ["shutdown", "reboot"] {
+        let (out, status) = run(&mut sys, line);
+        assert_eq!(status, 1, "{line}");
+        assert!(out.contains("no launcher grant"), "{line}: {out}");
+    }
 }

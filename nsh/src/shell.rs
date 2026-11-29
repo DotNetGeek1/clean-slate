@@ -153,8 +153,18 @@ impl CommandTable {
 
 /// Native programs the shell can start by name (#389). The shell asks for a name no builtin
 /// has; `None` means there is no such program.
+///
+/// `out` is where the program's output goes when the command redirects it (`hello > f`,
+/// #401); `None` leaves it on the terminal. `err` takes the shell's own messages about the
+/// program, which stay on the terminal.
 pub trait Programs {
-    fn run(&mut self, name: &str, args: &[String], out: &mut dyn Output) -> Option<Status>;
+    fn run(
+        &mut self,
+        name: &str,
+        args: &[String],
+        out: Option<&mut dyn Output>,
+        err: &mut dyn Output,
+    ) -> Option<Status>;
 }
 
 /// No programs: every unknown name is "command not found".
@@ -162,7 +172,13 @@ pub trait Programs {
 pub struct NoPrograms;
 
 impl Programs for NoPrograms {
-    fn run(&mut self, _: &str, _: &[String], _: &mut dyn Output) -> Option<Status> {
+    fn run(
+        &mut self,
+        _: &str,
+        _: &[String],
+        _: Option<&mut dyn Output>,
+        _: &mut dyn Output,
+    ) -> Option<Status> {
         None
     }
 }
@@ -318,7 +334,13 @@ impl<P: Programs> Shell<P> {
             .collect();
         let Some(redirect) = &command.redirect else {
             let console = RefCell::new(out);
-            return self.run_args(&args, sys, &mut Shared(&console), &mut Shared(&console));
+            return self.run_args(
+                &args,
+                sys,
+                &mut Shared(&console),
+                &mut Shared(&console),
+                false,
+            );
         };
         let target = self.state.expand(&redirect.target);
         let file = match crate::files::RedirectFile::open(
@@ -338,7 +360,7 @@ impl<P: Programs> Shell<P> {
             limit: file.room(),
             overflowed: false,
         };
-        let status = self.run_args(&args, sys, &mut capture, out);
+        let status = self.run_args(&args, sys, &mut capture, out, true);
         if capture.overflowed {
             out.write_str(&format!("nsh: {target}: {}\n", crate::files::TOO_LARGE));
             return 1;
@@ -358,6 +380,7 @@ impl<P: Programs> Shell<P> {
         sys: &mut dyn Syscalls,
         out: &mut dyn Output,
         err: &mut dyn Output,
+        redirected: bool,
     ) -> Status {
         let Some(name) = args.first() else {
             return 0;
@@ -371,7 +394,9 @@ impl<P: Programs> Shell<P> {
             };
             return (command.run)(&mut context, args);
         }
-        match self.programs.run(name, &args[1..], out) {
+        // A program writes to the terminal itself unless its output is redirected.
+        let program_out = redirected.then_some(out);
+        match self.programs.run(name, &args[1..], program_out, err) {
             Some(status) => status,
             None => {
                 err.write_str(&format!("nsh: {name}: command not found\n"));

@@ -651,3 +651,145 @@ fn a_stream_cannot_become_the_front_end() {
     assert_eq!(h.core.open_streams(), 0);
     assert_eq!(h.device.text(), ["pid=30: hi\n"]);
 }
+
+// #401: a session stream captures what the session's other writers write.
+
+fn session(slot: u16, pid: u64, request: ConsoleRequest) -> PortRecvRecord {
+    with_rights(
+        record(RecvKind::Request, slot, pid, request.encode()),
+        SESSION,
+    )
+}
+
+fn captured(bytes: &[u8]) -> ConsoleEvent {
+    ConsoleEvent::Captured(ConsoleBytes::new(bytes).unwrap())
+}
+
+const CAPTURE_END: ConsoleEvent = ConsoleEvent::CaptureEnd {
+    lost: false,
+    refused: false,
+};
+const REFUSED: ConsoleEvent = ConsoleEvent::CaptureEnd {
+    lost: false,
+    refused: true,
+};
+
+#[test]
+fn a_capture_takes_other_writers_output_from_serial_and_the_front_end() {
+    let mut h = attached();
+    h.handle(session(1, 40, ConsoleRequest::Capture));
+    assert_eq!(events(&h.port), [(1, ConsoleEvent::Capturing)]);
+    assert_eq!(h.core.capturer(), Some(connection(1)));
+    // The program (pid 41) writes before the shell asks; the shell's own writes still show.
+    h.handle(session_write(2, 41, b"hello: a\n"));
+    h.handle(session_write(1, 40, b"shell\n"));
+    h.handle(session(1, 40, ConsoleRequest::ReadCaptured { max: 62 }));
+    assert_eq!(events(&h.port)[1], (1, captured(b"hello: a\n")));
+    // A waiting read is answered by the next write, at most `max` bytes at a time.
+    h.handle(session(1, 40, ConsoleRequest::ReadCaptured { max: 3 }));
+    h.handle(session_write(2, 41, b"more\n"));
+    assert_eq!(events(&h.port)[2], (1, captured(b"mor")));
+    h.handle(session(1, 40, ConsoleRequest::EndCapture));
+    h.handle(session(1, 40, ConsoleRequest::ReadCaptured { max: 62 }));
+    assert_eq!(events(&h.port)[3], (1, captured(b"e\n")));
+    h.handle(session(1, 40, ConsoleRequest::ReadCaptured { max: 62 }));
+    assert_eq!(events(&h.port)[4], (1, CAPTURE_END));
+    assert_eq!(h.core.capturer(), None);
+    assert_eq!(h.device.text(), ["pid=40: shell\n"]);
+    h.handle(read_output());
+    assert_eq!(events(&h.port)[5], (FRONT_SLOT, output(b"shell\n")));
+    let stats = h.core.stats();
+    assert_eq!((stats.captures, stats.captured_bytes), (1, 14));
+    // After the end, the program's output is the session's again.
+    h.handle(session_write(2, 41, b"after\n"));
+    assert_eq!(h.device.text()[1], "pid=41: after\n");
+}
+
+#[test]
+fn an_end_with_a_read_waiting_and_nothing_kept_answers_at_once() {
+    let mut h = Harness::new();
+    h.handle(session(1, 40, ConsoleRequest::Capture));
+    h.handle(session(1, 40, ConsoleRequest::ReadCaptured { max: 62 }));
+    assert_eq!(events(&h.port).len(), 1);
+    h.handle(session(1, 40, ConsoleRequest::EndCapture));
+    assert_eq!(events(&h.port)[1], (1, CAPTURE_END));
+}
+
+#[test]
+fn captures_are_refused_off_the_session_and_one_at_a_time() {
+    let mut h = Harness::new();
+    h.handle(record(
+        RecvKind::Request,
+        1,
+        40,
+        ConsoleRequest::Capture.encode(),
+    ));
+    assert_eq!(events(&h.port), [(1, REFUSED)]);
+    h.handle(session(2, 41, ConsoleRequest::Capture));
+    h.handle(session(3, 42, ConsoleRequest::Capture));
+    assert_eq!(
+        events(&h.port)[1..],
+        [(2, ConsoleEvent::Capturing), (3, REFUSED)]
+    );
+    // Only the capturer reads or ends the capture.
+    h.handle(session(3, 42, ConsoleRequest::ReadCaptured { max: 62 }));
+    h.handle(session(3, 42, ConsoleRequest::EndCapture));
+    assert_eq!(events(&h.port)[3], (3, REFUSED));
+    assert_eq!(h.core.capturer(), Some(connection(2)));
+    assert_eq!(h.core.stats().captures_refused, 2);
+    // A non-session writer is never captured.
+    h.handle(write(4, 43, b"serial\n"));
+    assert_eq!(h.device.text(), ["pid=43: serial\n"]);
+    // The front end cannot capture.
+    let mut h = attached();
+    h.handle(front(ConsoleRequest::Capture));
+    assert_eq!(
+        h.port.disconnected,
+        [(connection(FRONT_SLOT), DISCONNECT_PROTOCOL)]
+    );
+}
+
+#[test]
+fn a_full_capture_drops_new_output_and_says_so_at_the_end() {
+    let mut h = Harness::new();
+    h.handle(session(1, 40, ConsoleRequest::Capture));
+    for _ in 0..CAPTURE_BYTES / 50 {
+        h.handle(session_write(2, 41, &[b'a'; 50]));
+    }
+    h.handle(session_write(2, 41, &[b'b'; 50]));
+    let dropped = 50 - (CAPTURE_BYTES % 50) as u64;
+    assert_eq!(h.core.stats().captured_dropped, dropped);
+    h.handle(session(1, 40, ConsoleRequest::EndCapture));
+    let mut read = 0;
+    loop {
+        h.handle(session(1, 40, ConsoleRequest::ReadCaptured { max: 62 }));
+        match events(&h.port).last().unwrap().1 {
+            ConsoleEvent::Captured(bytes) => read += bytes.as_slice().len(),
+            ConsoleEvent::CaptureEnd { lost, refused } => {
+                assert!(lost && !refused);
+                break;
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert_eq!(read, CAPTURE_BYTES);
+}
+
+#[test]
+fn a_capture_ends_with_its_stream() {
+    let mut h = Harness::new();
+    h.handle(session(1, 40, ConsoleRequest::Capture));
+    h.handle(record(RecvKind::ClientExited, 1, 40, [0; PORT_FRAME_BYTES]));
+    assert_eq!(h.core.capturer(), None);
+    h.handle(session_write(2, 41, b"shown\n"));
+    assert_eq!(h.device.text(), ["pid=41: shown\n"]);
+    // A full queue keeps the read waiting; the next request answers it.
+    h.handle(session(3, 42, ConsoleRequest::Capture));
+    h.port.full = true;
+    h.handle(session(3, 42, ConsoleRequest::ReadCaptured { max: 62 }));
+    h.handle(session_write(2, 41, b"x"));
+    h.port.full = false;
+    h.handle(session(3, 42, ConsoleRequest::EndCapture));
+    let tail = &events(&h.port)[events(&h.port).len() - 1..];
+    assert_eq!(tail, [(3, captured(b"x"))]);
+}

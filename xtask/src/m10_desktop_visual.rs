@@ -18,7 +18,7 @@ use clean_slate_playground::{PanelLayout, PANEL_SIZE, WINDOW_TITLE};
 use clean_slate_raster::{BlitMode, Canvas};
 use clean_slate_ui::cursor::{cursor_rect, paint_cursor, ARROW};
 use clean_slate_ui::layout::RectExt;
-use clean_slate_ui::shell::RailApps;
+use clean_slate_ui::shell::{RailApps, RailPower};
 use clean_slate_ui::{
     ChromeState, ChromeStyle, CleanSlateChrome, QualityTier, Shell, ShellConfig, Style,
     CLEAN_SLATE_DARK,
@@ -489,6 +489,40 @@ fn check_focused_chrome(
     Ok(())
 }
 
+/// The power entry's item `power` (#375) in output coordinates.
+pub(crate) fn power_item(tier: QualityTier, power: RailPower) -> Option<Rect> {
+    rail_item(tier, power.slot())
+}
+
+/// #375: the rail shows the power entry, each item exactly as the host renders it with the
+/// pointer at `pointer` (which must not be over them: the host render has no hover).
+pub(crate) fn check_power_entry(
+    shot: &Screenshot,
+    tier: QualityTier,
+    pointer: Point,
+) -> Result<(), String> {
+    let scene = Scene {
+        tier,
+        window: None,
+        minimized: false,
+        pointer,
+        output: OUTPUT,
+    };
+    let expected = render(&scene, Layers::Desktop { focused: true });
+    for power in RailPower::ALL {
+        let item = power_item(tier, power)
+            .ok_or_else(|| format!("the rail has no room for {}", power.label()))?;
+        if item.contains(pointer) {
+            return Err(format!("the pointer is over {}", power.label()));
+        }
+        let d = diff(shot, &expected, item, &[cursor(pointer)]);
+        if d.compared == 0 || d.mismatched != 0 {
+            return Err(d.describe(&format!("the rail's {} item", power.label())));
+        }
+    }
+    Ok(())
+}
+
 /// `true` when `region` (global) differs between two captures outside `exclude`.
 pub(crate) fn region_changed(
     a: &Screenshot,
@@ -650,6 +684,28 @@ mod tests {
             ..scene
         };
         assert!(check_scene(&passing_shot(&moved), &scene).is_err());
+    }
+
+    #[test]
+    fn the_power_entry_must_be_on_the_rail() {
+        let pointer = Point { x: 600, y: 400 };
+        let scene = Scene {
+            tier: QualityTier::Q1,
+            window: None,
+            minimized: false,
+            pointer,
+            output: OUTPUT,
+        };
+        let shot = shot_of(&render(&scene, Layers::Desktop { focused: true }));
+        assert_eq!(check_power_entry(&shot, QualityTier::Q1, pointer), Ok(()));
+        // Only the background: no rail, no power entry.
+        let bare = shot_of(&render(&scene, Layers::Background));
+        let error = check_power_entry(&bare, QualityTier::Q1, pointer).unwrap_err();
+        assert!(error.contains("Shutdown"), "{error}");
+        let over = center(power_item(QualityTier::Q1, RailPower::Restart).unwrap());
+        assert!(check_power_entry(&shot, QualityTier::Q1, over)
+            .unwrap_err()
+            .contains("pointer is over Restart"));
     }
 
     #[test]

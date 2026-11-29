@@ -29,6 +29,12 @@
 //! waiting `READ` among the session's streams gets it, and serial input never reaches them.
 //! When the front end goes, the session's open streams read an end of input, so the shell
 //! exits and its restart starts a fresh one for the next front end.
+//!
+//! **Capture (#401).** A session stream that sends `CAPTURE` takes what every other pid writes
+//! on a session stream, up to [`CAPTURE_BYTES`] not yet read, until it sends `END_CAPTURE` or
+//! closes: the shell's `hello > h1`. Captured output is neither framed on serial nor kept for
+//! the front end; past the bound it is dropped and the capture's end says so. One capture runs
+//! at a time.
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
@@ -54,6 +60,9 @@ pub const INPUT_BYTES: usize = 256;
 
 /// Session output kept for the front end; past it the oldest is dropped.
 pub const SESSION_OUTPUT_BYTES: usize = 4096;
+
+/// Captured output kept for the capturing stream; past it new output is dropped.
+pub const CAPTURE_BYTES: usize = 4096;
 
 /// `pid=` plus 20 digits plus `: `.
 const LABEL_BYTES: usize = 26;
@@ -145,6 +154,14 @@ pub struct ConsoleStats {
     pub session_output_dropped: u64,
     /// Front-end input bytes handed to session streams.
     pub session_input_bytes: u64,
+    /// Captures started (#401).
+    pub captures: u64,
+    /// `CAPTURE`s refused: not a session stream, or another capture was running.
+    pub captures_refused: u64,
+    /// Captured bytes the capturer has read.
+    pub captured_bytes: u64,
+    /// Captured bytes dropped because [`CAPTURE_BYTES`] were waiting.
+    pub captured_dropped: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -181,15 +198,74 @@ impl Stream {
     }
 }
 
+/// Bytes waiting to be read, oldest first, at most `N`.
+#[derive(Clone, Copy)]
+struct Ring<const N: usize> {
+    bytes: [u8; N],
+    head: usize,
+    len: usize,
+}
+
+impl<const N: usize> Ring<N> {
+    const fn new() -> Self {
+        Self {
+            bytes: [0; N],
+            head: 0,
+            len: 0,
+        }
+    }
+
+    /// Keeps `byte`; returns false, keeping nothing, when full.
+    fn push(&mut self, byte: u8) -> bool {
+        if self.len == N {
+            return false;
+        }
+        self.bytes[(self.head + self.len) % N] = byte;
+        self.len += 1;
+        true
+    }
+
+    fn drop_oldest(&mut self) {
+        self.take(1);
+    }
+
+    /// Copies up to `out.len()` of the oldest bytes without taking them.
+    fn peek(&self, out: &mut [u8]) -> usize {
+        let count = out.len().min(self.len);
+        for (i, byte) in out[..count].iter_mut().enumerate() {
+            *byte = self.bytes[(self.head + i) % N];
+        }
+        count
+    }
+
+    fn take(&mut self, count: usize) {
+        let count = count.min(self.len);
+        self.head = (self.head + count) % N;
+        self.len -= count;
+    }
+}
+
+/// A running capture (#401): the capturing stream and what it has not read yet.
+#[derive(Clone, Copy)]
+struct Capture {
+    owner: ConnectionId,
+    owner_pid: u64,
+    kept: Ring<CAPTURE_BYTES>,
+    /// The most bytes the owner's waiting `READ_CAPTURED` wants.
+    read: Option<u8>,
+    /// `END_CAPTURE` came: nothing more is captured, and once `kept` is read the next read
+    /// gets the end.
+    ending: bool,
+    lost: bool,
+}
+
 /// The session's front end and what passes between it and the session's streams.
 #[derive(Clone, Copy)]
 struct Session {
     front: Option<ConnectionId>,
     /// The most bytes the front end's waiting `READ_OUTPUT` wants.
     output_read: Option<u8>,
-    output: [u8; SESSION_OUTPUT_BYTES],
-    output_head: usize,
-    output_len: usize,
+    output: Ring<SESSION_OUTPUT_BYTES>,
     /// Typed input no session stream has taken yet.
     input: [u8; INPUT_BYTES],
     input_len: usize,
@@ -201,9 +277,7 @@ impl Session {
         Self {
             front: None,
             output_read: None,
-            output: [0; SESSION_OUTPUT_BYTES],
-            output_head: 0,
-            output_len: 0,
+            output: Ring::new(),
             input: [0; INPUT_BYTES],
             input_len: 0,
             end_of_input: false,
@@ -214,37 +288,20 @@ impl Session {
     fn keep_output(&mut self, bytes: &[u8]) -> u64 {
         let mut dropped = 0;
         for &byte in bytes {
-            if self.output_len == SESSION_OUTPUT_BYTES {
-                self.output_head = (self.output_head + 1) % SESSION_OUTPUT_BYTES;
-                self.output_len -= 1;
+            if !self.output.push(byte) {
+                self.output.drop_oldest();
+                self.output.push(byte);
                 dropped += 1;
             }
-            let at = (self.output_head + self.output_len) % SESSION_OUTPUT_BYTES;
-            self.output[at] = byte;
-            self.output_len += 1;
         }
         dropped
-    }
-
-    /// Copies up to `out.len()` of the oldest kept output without taking it.
-    fn peek_output(&self, out: &mut [u8]) -> usize {
-        let count = out.len().min(self.output_len);
-        for (i, byte) in out[..count].iter_mut().enumerate() {
-            *byte = self.output[(self.output_head + i) % SESSION_OUTPUT_BYTES];
-        }
-        count
-    }
-
-    fn take_output(&mut self, count: usize) {
-        let count = count.min(self.output_len);
-        self.output_head = (self.output_head + count) % SESSION_OUTPUT_BYTES;
-        self.output_len -= count;
     }
 }
 
 pub struct ConsoleCore {
     streams: [Option<Stream>; MAX_STREAMS],
     session: Session,
+    capture: Option<Capture>,
     stats: ConsoleStats,
     next_read_seq: u64,
 }
@@ -260,6 +317,7 @@ impl ConsoleCore {
         Self {
             streams: [None; MAX_STREAMS],
             session: Session::new(),
+            capture: None,
             stats: ConsoleStats {
                 streams_opened: 0,
                 streams_closed: 0,
@@ -274,6 +332,10 @@ impl ConsoleCore {
                 session_output_bytes: 0,
                 session_output_dropped: 0,
                 session_input_bytes: 0,
+                captures: 0,
+                captures_refused: 0,
+                captured_bytes: 0,
+                captured_dropped: 0,
             },
             next_read_seq: 0,
         }
@@ -294,7 +356,12 @@ impl ConsoleCore {
 
     /// Session output kept and not yet taken by a front end.
     pub const fn kept_output(&self) -> usize {
-        self.session.output_len
+        self.session.output.len
+    }
+
+    /// The capturing stream's connection, while a capture runs.
+    pub fn capturer(&self) -> Option<ConnectionId> {
+        self.capture.as_ref().map(|capture| capture.owner)
     }
 
     /// Handles one record from the port's `RECV`, with no serial input.
@@ -320,6 +387,9 @@ impl ConsoleCore {
         match record.kind {
             RecvKind::Request => self.request(connection, record, device, port, source),
             RecvKind::ClientClosed | RecvKind::ClientExited | RecvKind::ClientRevoked => {
+                if self.capturer() == Some(connection) {
+                    self.capture = None;
+                }
                 if self.session.front == Some(connection) {
                     self.detach(port);
                 } else if let Some(index) = self.find(connection) {
@@ -363,6 +433,10 @@ impl ConsoleCore {
             return;
         };
         match request {
+            ConsoleRequest::Write(bytes) if session && self.captures(record.envelope.pid) => {
+                self.keep_captured(bytes.as_slice());
+                self.answer_captured_read(port);
+            }
             ConsoleRequest::Write(bytes) => {
                 self.write(index, bytes.as_slice(), device);
                 if session {
@@ -384,10 +458,115 @@ impl ConsoleCore {
                     let _ = port.post(connection, &ConsoleEvent::NoInput.encode());
                 }
             }
+            ConsoleRequest::Capture => self.start_capture(connection, record, session, port),
+            ConsoleRequest::ReadCaptured { max } => {
+                match self.capture.as_mut() {
+                    Some(capture) if capture.owner == connection => {
+                        capture.read = Some(max);
+                        self.answer_captured_read(port);
+                    }
+                    // No capture of this stream's: it is over, as far as this stream knows.
+                    _ => {
+                        let _ = port.post(
+                            connection,
+                            &ConsoleEvent::CaptureEnd {
+                                lost: false,
+                                refused: true,
+                            }
+                            .encode(),
+                        );
+                    }
+                }
+            }
+            ConsoleRequest::EndCapture => {
+                if let Some(capture) = self.capture.as_mut().filter(|c| c.owner == connection) {
+                    capture.ending = true;
+                    self.answer_captured_read(port);
+                }
+            }
             ConsoleRequest::Attach
             | ConsoleRequest::ReadOutput { .. }
             | ConsoleRequest::Feed(_)
             | ConsoleRequest::FeedEnd => {}
+        }
+    }
+
+    /// Whether a session write by `pid` goes to the running capture.
+    fn captures(&self, pid: u64) -> bool {
+        self.capture
+            .as_ref()
+            .is_some_and(|capture| !capture.ending && capture.owner_pid != pid)
+    }
+
+    fn start_capture(
+        &mut self,
+        connection: ConnectionId,
+        record: &PortRecvRecord,
+        session: bool,
+        port: &mut impl StreamPort,
+    ) {
+        let event = if session && self.capture.is_none() {
+            self.capture = Some(Capture {
+                owner: connection,
+                owner_pid: record.envelope.pid,
+                kept: Ring::new(),
+                read: None,
+                ending: false,
+                lost: false,
+            });
+            self.stats.captures += 1;
+            ConsoleEvent::Capturing
+        } else {
+            self.stats.captures_refused += 1;
+            ConsoleEvent::CaptureEnd {
+                lost: false,
+                refused: true,
+            }
+        };
+        let _ = port.post(connection, &event.encode());
+    }
+
+    fn keep_captured(&mut self, bytes: &[u8]) {
+        let Some(capture) = self.capture.as_mut() else {
+            return;
+        };
+        for (at, &byte) in bytes.iter().enumerate() {
+            if !capture.kept.push(byte) {
+                capture.lost = true;
+                self.stats.captured_dropped += (bytes.len() - at) as u64;
+                return;
+            }
+        }
+    }
+
+    /// Answers the capturer's waiting `READ_CAPTURED` with kept output, or with the end once
+    /// the capture is ending and everything was read.
+    fn answer_captured_read(&mut self, port: &mut impl StreamPort) {
+        let Some(capture) = self.capture.as_mut() else {
+            return;
+        };
+        let Some(max) = capture.read else {
+            return;
+        };
+        let mut bytes = [0u8; CONSOLE_FRAME_PAYLOAD];
+        let want = usize::from(max).min(CONSOLE_FRAME_PAYLOAD);
+        let count = capture.kept.peek(&mut bytes[..want]);
+        let event = match ConsoleBytes::new(&bytes[..count]) {
+            Some(captured) => ConsoleEvent::Captured(captured),
+            None if capture.ending => ConsoleEvent::CaptureEnd {
+                lost: capture.lost,
+                refused: false,
+            },
+            None => return,
+        };
+        // Full: the read stays waiting; the next write or request tries again.
+        if port.post(capture.owner, &event.encode()).is_ok() {
+            capture.read = None;
+            capture.kept.take(count);
+            self.stats.captured_bytes += count as u64;
+            if count == 0 {
+                self.capture = None;
+            }
         }
     }
 
@@ -439,8 +618,12 @@ impl ConsoleCore {
                 self.session.end_of_input = true;
                 self.pump_session(port);
             }
-            // The front end writes and reads as no stream.
-            ConsoleRequest::Write(_) | ConsoleRequest::Read { .. } => {
+            // The front end writes, reads and captures as no stream.
+            ConsoleRequest::Write(_)
+            | ConsoleRequest::Read { .. }
+            | ConsoleRequest::Capture
+            | ConsoleRequest::ReadCaptured { .. }
+            | ConsoleRequest::EndCapture => {
                 self.refuse(port, connection, DISCONNECT_PROTOCOL);
             }
             ConsoleRequest::ReadOutput { .. }
@@ -463,7 +646,7 @@ impl ConsoleCore {
         };
         let mut bytes = [0u8; CONSOLE_FRAME_PAYLOAD];
         let want = usize::from(max).min(CONSOLE_FRAME_PAYLOAD);
-        let count = self.session.peek_output(&mut bytes[..want]);
+        let count = self.session.output.peek(&mut bytes[..want]);
         let Some(output) = ConsoleBytes::new(&bytes[..count]) else {
             return;
         };
@@ -472,7 +655,7 @@ impl ConsoleCore {
             .post(front, &ConsoleEvent::Output(output).encode())
             .is_ok()
         {
-            self.session.take_output(count);
+            self.session.output.take(count);
             self.session.output_read = None;
             self.stats.session_output_bytes += count as u64;
         }

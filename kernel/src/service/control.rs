@@ -1776,20 +1776,27 @@ impl InstanceGrantAuthority for KernelInstanceGrants {
     /// Init serves the launcher port from boot on and never restarts, so there is no live
     /// instance to look up.
     #[cfg(clean_slate_desktop)]
-    fn grant_launcher_client(&mut self, pid: u64) -> Result<(), &'static str> {
-        use crate::capability::launcher::{grant_launcher_port, LAUNCHER_CLIENT_RIGHTS};
+    fn grant_launcher_client(&mut self, pid: u64, power: bool) -> Result<(), &'static str> {
+        use crate::capability::launcher::{
+            grant_launcher_port, LAUNCHER_CLIENT_RIGHTS, LAUNCHER_POWER_CLIENT_RIGHTS,
+        };
         use clean_slate_capability::HolderId;
 
-        grant_launcher_port(HolderId(pid), LAUNCHER_CLIENT_RIGHTS)
+        let (rights, label) = if power {
+            (LAUNCHER_POWER_CLIENT_RIGHTS, "connect|launch_power")
+        } else {
+            (LAUNCHER_CLIENT_RIGHTS, "connect")
+        };
+        grant_launcher_port(HolderId(pid), rights)
             .map_err(|_| self.grant_failed(pid, "launcher client", "capability refused"))?;
         kernel_log_fmt(format_args!(
-            "[KERN] launcher authority granted pid={pid} rights=connect\n"
+            "[KERN] launcher authority granted pid={pid} rights={label}\n"
         ));
         Ok(())
     }
 
     #[cfg(not(clean_slate_desktop))]
-    fn grant_launcher_client(&mut self, pid: u64) -> Result<(), &'static str> {
+    fn grant_launcher_client(&mut self, pid: u64, _power: bool) -> Result<(), &'static str> {
         Err(self.grant_failed(pid, "launcher client", DESKTOP_NOT_COMPILED))
     }
 
@@ -1876,7 +1883,7 @@ const fn rollback_failure_message(grant: Grant) -> &'static str {
         | Grant::ConsoleClient
         | Grant::ConsoleSession
         | Grant::ConsoleFrontEnd => "console grant rollback teardown failed",
-        Grant::LauncherClient => "launcher grant rollback teardown failed",
+        Grant::LauncherClient | Grant::LauncherPower => "launcher grant rollback teardown failed",
         Grant::NativeNetworkClient | Grant::NetworkStats => {
             "network client grant rollback teardown failed"
         }

@@ -14,7 +14,10 @@
 //! - `resolve`, `fetch`, `listen`: the network service (#353, #359), with
 //!   `Grant::NativeNetworkClient` and what the row's network policy allows.
 //!
-//! `shutdown` and `reboot` wait for the power controls (#375).
+//! - `shutdown`, `reboot`: init's system stop (#373) and then power off or reset (#375), over
+//!   the launcher port, with `Grant::LauncherPower` on top of `Grant::LauncherClient`. Init
+//!   stops this shell along with every other service, so its answer is the last thing it
+//!   prints.
 //!
 //! Output is gathered while a line runs (see [`crate::session`]), so `listen` prints its
 //! "listening" line together with what arrived, once the connection ends.
@@ -23,7 +26,9 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use clean_slate_native_abi::launcher::{AppEntry, AppState, LauncherEvent, StartResult};
+use clean_slate_native_abi::launcher::{
+    AppEntry, AppState, LauncherEvent, StartResult, StopAction, StopResult,
+};
 use clean_slate_native_abi::resources::{Personality, ProcessRow, ProcessRunState};
 use clean_slate_native_abi::status::{
     STATUS_EACCES, STATUS_EADDRINUSE, STATUS_ECONNREFUSED, STATUS_ECONNRESET, STATUS_EHOSTUNREACH,
@@ -71,6 +76,18 @@ pub static SYSTEM: &[Command] = &[
         usage: "APP",
         summary: "ask init to start an app",
         run: start,
+    },
+    Command {
+        name: "shutdown",
+        usage: "",
+        summary: "stop every service, then power the machine off",
+        run: shutdown,
+    },
+    Command {
+        name: "reboot",
+        usage: "",
+        summary: "stop every service, then restart the machine",
+        run: reboot,
     },
     Command {
         name: "ps",
@@ -260,6 +277,24 @@ pub fn start_app<S: Syscalls>(
     }
 }
 
+/// Asks init over `launcher` to stop the system and then do `action`, and waits for its
+/// answer (#375).
+pub fn stop_system<S: Syscalls>(
+    sys: &mut S,
+    launcher: Launcher,
+    action: StopAction,
+    deadline: Deadline,
+) -> Result<StopResult, Error> {
+    launcher.request_system_stop(sys, action)?;
+    loop {
+        if let LauncherEvent::StopResult(result) =
+            launcher.next_event(sys, Wait::Until(deadline))?
+        {
+            return Ok(result);
+        }
+    }
+}
+
 pub fn format_apps(entries: &[AppEntry]) -> String {
     let mut text = format!("{:<16} {:<10} {:>5} {:>4}\n", "APP", "STATE", "PID", "GEN");
     for entry in entries {
@@ -340,6 +375,51 @@ fn start(cx: &mut Context<'_>, args: &[String]) -> Status {
             usage(cx, "start", &format!("not an app name: {name}"))
         }
         Err(error) => fail(cx, "start", &launcher_error(error)),
+    }
+}
+
+fn shutdown(cx: &mut Context<'_>, args: &[String]) -> Status {
+    power(cx, args, "shutdown", StopAction::PowerOff)
+}
+
+fn reboot(cx: &mut Context<'_>, args: &[String]) -> Status {
+    power(cx, args, "reboot", StopAction::Restart)
+}
+
+fn power(cx: &mut Context<'_>, args: &[String], name: &str, action: StopAction) -> Status {
+    if operands(cx, args, 0, 0).is_none() {
+        return STATUS_USAGE;
+    }
+    match with_launcher(cx, |sys, launcher, deadline| {
+        stop_system(sys, launcher, action, deadline)
+    }) {
+        Ok(result) => match stop_answer(action, result) {
+            Ok(line) => {
+                cx.out.write_str(line);
+                0
+            }
+            Err(message) => fail(cx, name, message),
+        },
+        Err(error) => fail(cx, name, &launcher_error(error)),
+    }
+}
+
+/// What `shutdown` or `reboot` says for init's answer: `Ok` the line it prints, `Err` why it
+/// failed.
+pub const fn stop_answer(
+    action: StopAction,
+    result: StopResult,
+) -> Result<&'static str, &'static str> {
+    match (result, action) {
+        (StopResult::Accepted, StopAction::Restart) => {
+            Ok("stopping every service, then restarting\n")
+        }
+        (StopResult::Accepted, StopAction::PowerOff) => {
+            Ok("stopping every service, then powering off\n")
+        }
+        (StopResult::Accepted, StopAction::Stay) => Ok("stopping every service\n"),
+        (StopResult::AlreadyStopping, _) => Ok("the system is already stopping\n"),
+        (StopResult::Refused, _) => Err("not permitted (this shell has no power grant)"),
     }
 }
 

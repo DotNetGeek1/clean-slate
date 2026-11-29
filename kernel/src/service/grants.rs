@@ -53,8 +53,9 @@ pub(crate) trait InstanceGrantAuthority {
         pid: u64,
         role: ConsoleClientRole,
     ) -> Result<(), &'static str>;
-    /// `LAUNCH_CONNECT` on init's launcher port (#237).
-    fn grant_launcher_client(&mut self, pid: u64) -> Result<(), &'static str>;
+    /// `LAUNCH_CONNECT` on init's launcher port (#237), with `LAUNCH_POWER` when `power` (the
+    /// row also holds `Grant::LauncherPower`, #375).
+    fn grant_launcher_client(&mut self, pid: u64, power: bool) -> Result<(), &'static str>;
     /// The network client entitlement and, when a network instance is live, a client
     /// capability bound to it; the instance is attributed to its row for the per-app network
     /// policy (#353). With `stats` (the row also holds `Grant::NetworkStats`, #378) both carry
@@ -134,6 +135,7 @@ pub(crate) fn apply_bootstrap_grants<A: BootstrapGrantAuthority>(
             | Grant::ConsoleSession
             | Grant::ConsoleFrontEnd
             | Grant::LauncherClient
+            | Grant::LauncherPower
             | Grant::NativeNetworkClient
             | Grant::NetworkStats
             | Grant::SystemObserver => {}
@@ -171,7 +173,11 @@ pub(crate) fn apply_instance_grants<A: InstanceGrantAuthority>(
             Grant::ConsoleFrontEnd => {
                 authority.grant_console_client(pid, ConsoleClientRole::FrontEnd)
             }
-            Grant::LauncherClient => authority.grant_launcher_client(pid),
+            Grant::LauncherClient => {
+                authority.grant_launcher_client(pid, grants.contains(&Grant::LauncherPower))
+            }
+            // Carried by the `LauncherClient` grant, which manifest validation puts first.
+            Grant::LauncherPower => Ok(()),
             Grant::NativeNetworkClient => {
                 authority.grant_native_network_client(pid, grants.contains(&Grant::NetworkStats))
             }
@@ -218,7 +224,7 @@ mod tests {
         GraphicsRole(u64, GraphicsRole),
         ConsoleService(u64),
         ConsoleClient(u64, ConsoleClientRole),
-        LauncherClient(u64),
+        LauncherClient(u64, bool),
         NativeNetworkClient(u64, bool),
         SystemObserver(u64),
     }
@@ -317,8 +323,8 @@ mod tests {
             self.outcome(role.grant())
         }
 
-        fn grant_launcher_client(&mut self, pid: u64) -> Result<(), &'static str> {
-            self.calls.push(Call::LauncherClient(pid));
+        fn grant_launcher_client(&mut self, pid: u64, power: bool) -> Result<(), &'static str> {
+            self.calls.push(Call::LauncherClient(pid, power));
             self.outcome(Grant::LauncherClient)
         }
 
@@ -501,7 +507,7 @@ mod tests {
             calls(DESKTOP_SHELL_SERVICE_ID),
             [
                 Call::GraphicsRole(7, GraphicsRole::Shell),
-                Call::LauncherClient(7)
+                Call::LauncherClient(7, true)
             ]
         );
         assert_eq!(
@@ -592,6 +598,20 @@ mod tests {
             &mut recorder,
         );
         assert_eq!(recorder.calls, [Call::NativeNetworkClient(7, true)]);
+    }
+
+    /// #375: `LauncherPower` adds no call of its own; it rides on the launcher client grant.
+    #[test]
+    fn launcher_power_rides_on_the_launcher_client_grant() {
+        let mut recorder = Recorder::default();
+        apply_both(&[Grant::LauncherClient], &mut recorder);
+        assert_eq!(recorder.calls, [Call::LauncherClient(7, false)]);
+        let mut recorder = Recorder::default();
+        apply_both(
+            &[Grant::LauncherClient, Grant::LauncherPower],
+            &mut recorder,
+        );
+        assert_eq!(recorder.calls, [Call::LauncherClient(7, true)]);
     }
 
     /// #379: the system observer grant is one instance grant call, after launch.
