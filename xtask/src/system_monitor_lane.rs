@@ -2,8 +2,8 @@
 //! desktop, driven over QMP and COM1 on the hooks build (for its pointer lines), with
 //! `opt/clean-slate/desktop=q1` on a modern-only VirtIO-GPU.
 //!
-//! 1. **Boot**: init settles with ten rows running and the monitor idle; the shell lists three
-//!    launchable rows.
+//! 1. **Boot**: init settles with ten rows running and the monitor and Documents idle; the
+//!    shell lists four launchable rows.
 //! 2. **Open from the rail**: a click on the rail's Monitor slot asks init to start it. The
 //!    monitor passes its launch audit (observer right, network client with the counters'
 //!    right, graphics and console, nothing else) and reports ready with its first snapshot,
@@ -14,6 +14,10 @@
 //!    line names its pid. The monitor reports that pid as the busiest process, and its window
 //!    keeps changing on screen while it is shown (the refresh timer).
 //! 4. **Probe exits**: once the spin ends, the monitor reports its pid gone from the list.
+//! 5. **Documents from the rail** (#415): a click on the rail's Documents slot starts the
+//!    Documents app, which passes its launch audit (graphics, console and the Documents folder
+//!    alone, no network) and reports `[DOC ] ready files=N` once its window is mapped. The
+//!    full Documents flow (type, save, reboot, reopen) is `test-system-documents` (#416).
 
 use std::time::Duration;
 
@@ -36,19 +40,25 @@ const STEP_TIMEOUT: Duration = Duration::from_secs(60);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(240);
 const ARTIFACTS: &str = "system-monitor";
 const SERIAL_LOG: &str = "system-monitor/serial.log";
-const FORBIDDEN: [&str; 4] = [
+const FORBIDDEN: [&str; 5] = [
     GIVE_UP_LINES[0],
     GIVE_UP_LINES[1],
     "[SHELL] launcher unavailable",
     "[MON ] snapshot refused",
+    "[DOC ] exit reason=",
 ];
 
 const MONITOR: u32 = 0x5304;
-/// The shell's listing of init's launchable rows: the playground, the terminal and the monitor.
-const LISTED: &str = "[SHELL] launcher listed=3";
+/// The shell's listing of init's launchable rows: the playground, the terminal, the monitor and
+/// Documents.
+const LISTED: &str = "[SHELL] launcher listed=4";
 /// The monitor's rail slot: init lists its rows in manifest order.
 const MONITOR_SLOT: usize = 2;
 const MONITOR_NAME: &str = "monitor";
+/// The Documents app (#415), the slot after the monitor's.
+const DOCUMENTS: u32 = 0x5305;
+const DOCUMENTS_SLOT: usize = 3;
+const DOCUMENTS_NAME: &str = "documents";
 
 /// How long the serial shell's busy probe spins: long enough for a few refreshes at the top
 /// under emulation, short enough to end on its own. The serial shell waits for it; nothing
@@ -70,8 +80,10 @@ fn check_boot(segment: &str) -> Result<(), String> {
     if !segment.contains(LISTED) {
         return Err(format!("no {LISTED:?}"));
     }
-    if whole_line(segment, &format!("[SVC ] launch service={MONITOR} ")).is_some() {
-        return Err("the monitor launched at boot; it is an on-request row".to_owned());
+    for (service, name) in [(MONITOR, "the monitor"), (DOCUMENTS, "Documents")] {
+        if whole_line(segment, &format!("[SVC ] launch service={service} ")).is_some() {
+            return Err(format!("{name} launched at boot; it is an on-request row"));
+        }
     }
     Ok(())
 }
@@ -103,6 +115,27 @@ fn check_opened(segment: &str) -> Result<u64, String> {
             "the monitor's first snapshot: {ready:?}, expected rows>=12 self=1 net=on"
         ));
     }
+    Ok(pid)
+}
+
+/// The rail click started Documents: its launch passed the audit and it reported ready with
+/// the Documents folder's file count. Returns its pid.
+fn check_documents(segment: &str) -> Result<u64, String> {
+    if !segment.contains(&format!("[SHELL] rail start={DOCUMENTS_NAME}")) {
+        return Err(format!("no \"[SHELL] rail start={DOCUMENTS_NAME}\""));
+    }
+    let pid = launched_pid(segment, DOCUMENTS)?;
+    check_audit(segment, DOCUMENTS, pid)?;
+    let want = format!("[IPC ] console pid={pid}: [DOC ] ready files=");
+    let ready = lines(segment)
+        .find_map(|line| {
+            line.find(&want)
+                .map(|at| line[at + want.len()..].trim_end())
+        })
+        .ok_or_else(|| format!("Documents pid={pid} has not reported ready"))?;
+    ready
+        .parse::<u64>()
+        .map_err(|_| format!("Documents ready line: files={ready:?}"))?;
     Ok(pid)
 }
 
@@ -230,6 +263,11 @@ fn run_on(disk: &std::path::Path, fixture_port: u16) -> Result<(), XtaskError> {
         })?;
     println!("\n[SMN ] the probe pid={probe} left the monitor's list");
     let _ = lane.screendump("after")?;
+
+    println!("\n[SMN ] step: open Documents from the rail");
+    let documents = lane.rail_click(DOCUMENTS_SLOT, "documents start", &mut check_documents)?;
+    println!("\n[SMN ] Documents pid={documents} ready");
+    let _ = lane.screendump("documents")?;
     lane.session.finish()?;
     Ok(())
 }
@@ -291,7 +329,30 @@ mod tests {
         assert_eq!(check_boot(&boot), Ok(()));
         let launched = format!("{boot}[SVC ] launch service={MONITOR} pid=31 gen=1\n");
         assert!(check_boot(&launched).is_err());
-        assert!(check_boot(&boot.replace("listed=3", "listed=2")).is_err());
+        assert!(check_boot(&boot.replace("listed=4", "listed=3")).is_err());
+        let documents = format!("{boot}[SVC ] launch service={DOCUMENTS} pid=32 gen=1\n");
+        assert!(check_boot(&documents).is_err());
+    }
+
+    #[test]
+    fn documents_opens_from_the_rail_and_reports_ready() {
+        let opened = format!(
+            "[IPC ] console pid=7: [SHELL] rail start=documents\n\
+             [SVC ] launch service={DOCUMENTS} pid=33 gen=1\n\
+             [SVC ] authority service={DOCUMENTS} pid=33 console=1 graphics-client=1 matches-manifest=1\n\
+             [IPC ] console pid=33: [DOC ] start\n\
+             [IPC ] console pid=33: [DOC ] ready files=0\n"
+        );
+        assert_eq!(check_documents(&opened), Ok(33));
+        assert!(
+            check_documents(&opened.replace("matches-manifest=1", "matches-manifest=0")).is_err()
+        );
+        assert!(check_documents(&opened.replace("[DOC ] ready files=0", "[DOC ] start")).is_err());
+        assert!(check_documents(&opened.replace("start=documents", "start=monitor")).is_err());
+        assert!(
+            check_documents(&opened.replace("pid=33: [DOC ] ready", "pid=34: [DOC ] ready"))
+                .is_err()
+        );
     }
 
     #[test]
