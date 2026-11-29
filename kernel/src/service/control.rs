@@ -164,6 +164,10 @@ pub(crate) struct ServiceLifecycleController {
     manifest: &'static [ServiceSpec],
     /// Handle a restarted scenario instance resumes from; init will own this state (#218 S3).
     scenario_previous_handle: u64,
+    /// #406: whether init has begun a system stop. Set by init's first `Stop` request: init
+    /// sends `Stop` only in a system stop (anything else it ends with `Terminate`), and a system
+    /// stop is for good (#373), so nothing clears it before the next boot.
+    system_stopping: bool,
 }
 
 impl ServiceLifecycleController {
@@ -180,6 +184,7 @@ impl ServiceLifecycleController {
             kernel_root_frame: 0,
             manifest: SYSTEM_MANIFEST,
             scenario_previous_handle: 0,
+            system_stopping: false,
         }
     }
 
@@ -195,6 +200,7 @@ impl ServiceLifecycleController {
         self.health_reported_ns = [0; SERVICE_REGISTRY_CAPACITY];
         self.stops = [StopNotice::NONE; SERVICE_REGISTRY_CAPACITY];
         self.next_scheduler_slot = 0;
+        self.system_stopping = false;
     }
 
     /// First scheduler slot a later service launch may take. Recovery occupies
@@ -1240,6 +1246,9 @@ impl ServiceLifecycleController {
     ) -> Result<LifecycleControlResult, LifecycleControlError> {
         let service_id = request.service;
         let kind = request.kind;
+        if kind == ControlRequestKind::Stop {
+            self.system_stopping = true;
+        }
         let service_index = self
             .service_index(service_id)
             .ok_or(LifecycleControlError::UnknownService)?;
@@ -1442,8 +1451,11 @@ impl ServiceLifecycleController {
     }
 
     /// The live instance `pid` took the native exit trap. An instance that is stopping has
-    /// answered its stop notice, so it is reported `Exited`; at any other time the exit trap
-    /// is a failure like a fault, as before #373, so restart policies count it.
+    /// answered its stop notice, so it is reported `Exited`. Once a system stop has begun, so is
+    /// any other live instance's exit (#406): an app that ends because a service it uses stopped
+    /// ahead of it (the terminal's shell, when the terminal goes) is ending with the system, not
+    /// failing. At any other time the exit trap is a failure like a fault, as before #373, so
+    /// restart policies count it. A fault is a fault at all times.
     pub(crate) fn notify_exit_trap_live_process(
         &mut self,
         pid: u64,
@@ -1457,7 +1469,8 @@ impl ServiceLifecycleController {
             return Ok(None);
         };
         let record = self.services[service_index];
-        if record.state != ServiceLifecycleState::Stopping {
+        let asked = record.state == ServiceLifecycleState::Stopping;
+        if !asked && !self.system_stopping {
             return self.notify_faulted_live_process(pid, status_code);
         }
         let live = record.live.ok_or(LifecycleControlError::ServiceNotLive)?;
@@ -1479,8 +1492,10 @@ impl ServiceLifecycleController {
         self.services[service_index].state = next_state;
         self.services[service_index].live = None;
         kernel_log_fmt(format_args!(
-            "[SVC ] stopped service={} pid={} on its own\n",
-            record.service.0, live.pid
+            "[SVC ] stopped service={} pid={} on its own{}\n",
+            record.service.0,
+            live.pid,
+            if asked { "" } else { " in system stop" }
         ));
         Ok(Some(event))
     }
@@ -2820,6 +2835,49 @@ mod tests {
             .expect("published")
             .expect("event");
         assert_eq!(crashed.kind, LifecycleEventKind::Faulted);
+    }
+
+    /// #406: once init has begun a system stop, a row that exits before its own `Stop` (the
+    /// terminal's shell, hung up when the terminal stops first) has stopped cleanly; a fault in
+    /// a system stop is still a fault.
+    #[test]
+    fn an_exit_during_a_system_stop_is_a_clean_stop_and_a_fault_is_not() {
+        let mut controller = ServiceLifecycleController::new();
+        controller.services[0] = live_record(ServiceId(48), 148);
+        controller.services[1] = live_record(ServiceId(49), 149);
+        controller.services[2] = live_record(ServiceId(50), 150);
+        assert!(!controller.system_stopping);
+        // Init's first `Stop` begins the system stop; row 48 gets its notice.
+        let mut allocator = test_allocator();
+        controller
+            .handle_control_request_at(
+                &mut allocator,
+                1,
+                ControlRequest::new(ServiceId(48), ControlRequestKind::Stop),
+                Some(1_000),
+            )
+            .expect("stop");
+        assert!(controller.system_stopping);
+        let hung_up = controller
+            .notify_exit_trap_live_process(149, 0)
+            .expect("published")
+            .expect("event");
+        assert_eq!(hung_up.kind, LifecycleEventKind::Exited);
+        assert_eq!(hung_up.status_code, 0);
+        assert_eq!(
+            controller
+                .find_service(ServiceId(49))
+                .expect("record")
+                .state,
+            ServiceLifecycleState::Exited
+        );
+        let crashed = controller
+            .notify_faulted_live_process(150, 14)
+            .expect("published")
+            .expect("event");
+        assert_eq!(crashed.kind, LifecycleEventKind::Faulted);
+        controller.clear();
+        assert!(!controller.system_stopping);
     }
 
     fn live_record(service: ServiceId, pid: u64) -> ServiceRecord {

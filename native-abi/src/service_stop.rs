@@ -8,6 +8,12 @@
 //! is terminated by the kernel, and its `Exited` carries [`STOP_EXIT_STATUS_DEADLINE`]. A fault
 //! while stopping is reported as `Faulted`, as at any other time. `Terminate` stays immediate.
 //!
+//! #406: init sends `Stop` only in a system stop, so the kernel takes its first `Stop` as the
+//! start of one. From then on a native exit of any live instance, asked to stop or not, is
+//! reported `Exited` with status 0: an app that ends because a service it uses stopped ahead of
+//! it (the terminal's shell, when the terminal goes) has stopped with the system. Before that,
+//! a native exit outside a stop is a failure, reported `Faulted`.
+//!
 //! The deadline is enforced the first time init's lifecycle-control holder calls
 //! `LIFECYCLE_WAIT` (21) at or after it; init wakes for each stop deadline it is waiting on, so
 //! that is at most one wake late.
