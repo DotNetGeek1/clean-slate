@@ -226,7 +226,7 @@ fn a_service_restart_makes_open_sockets_gone() {
 }
 
 #[test]
-fn a_read_whose_instance_goes_away_is_gone() {
+fn a_read_whose_instance_goes_away_is_gone_and_holds_nothing() {
     let mut sys = kernel();
     sys.net_tcp_peer(WEB, usize::MAX, b"", false);
     let mut stream = TcpStream::connect(&mut sys, WEB, SOON).unwrap();
@@ -238,17 +238,50 @@ fn a_read_whose_instance_goes_away_is_gone() {
         "the capability revoked under the wait is the instance going, not a refusal"
     );
     assert_eq!(
+        sys.net_outstanding_requests(),
+        0,
+        "the reset receive is discarded at once, with the revoked capability (#419)"
+    );
+    assert_eq!(
         TcpStream::connect(&mut sys, WEB, SOON).err(),
         Some(Error::Failed(STATUS_EACCES)),
         "until an instance registers there is no capability to connect with"
     );
-    sys.net_grant(HANDLE + 1);
+    // Closed before any instance registers, as the shell's `fetch` does.
+    stream.close(&mut sys);
+    assert_eq!(sys.net_outstanding_requests(), 0);
+}
+
+#[test]
+fn a_receive_left_by_a_timeout_is_freed_by_a_close_while_no_instance_is_up() {
+    let mut sys = kernel();
+    sys.net_tcp_peer(WEB, usize::MAX, b"", false);
+    let mut stream = TcpStream::connect(&mut sys, WEB, SOON).unwrap();
+    let mut out = [0u8; 4];
+    assert_eq!(stream.read(&mut sys, &mut out, SOON), Err(Error::TimedOut));
+    assert_eq!(sys.net_outstanding_requests(), 1);
+    sys.net_lose_instance();
     assert_eq!(
         stream.read(&mut sys, &mut out, SOON),
-        Err(Error::Failed(STATUS_ECONNRESET)),
-        "the failed receive is still there for the reissued capability"
+        Err(Error::Failed(STATUS_EACCES)),
+        "no capability to read with"
     );
     stream.close(&mut sys);
+    assert_eq!(
+        sys.net_outstanding_requests(),
+        0,
+        "the close discards with the capability that submitted the receive (#419)"
+    );
+}
+
+#[test]
+fn an_accept_whose_instance_goes_away_is_gone_and_holds_nothing() {
+    let mut sys = kernel();
+    let mut listener = TcpListener::bind(&mut sys, LISTEN_PORT).unwrap();
+    sys.net_lose_instance_during_next_wait();
+    assert_eq!(listener.accept(&mut sys, SOON).err(), Some(Error::Gone));
+    assert_eq!(sys.net_outstanding_requests(), 0);
+    listener.close(&mut sys);
     assert_eq!(sys.net_outstanding_requests(), 0);
 }
 

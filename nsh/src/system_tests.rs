@@ -248,6 +248,8 @@ fn a_fetch_whose_network_service_goes_away_says_so() {
         run(&mut sys, "fetch http://10.0.0.8:4003/"),
         ("nsh: fetch: the network service went away\n".into(), 1)
     );
+    // Nothing is left held for the instance that went away (#419).
+    assert_eq!(sys.net_outstanding_requests(), 0);
 }
 
 #[test]

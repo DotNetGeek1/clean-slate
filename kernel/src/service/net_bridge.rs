@@ -1288,6 +1288,30 @@ mod tests {
         assert_eq!(bridge.fail_requests_of_revoked_client(20), 0);
     }
 
+    /// #419: a reset request the client never polls is freed by its discard, which only its own
+    /// pid and generation can make.
+    #[test]
+    fn a_reset_request_is_freed_by_its_clients_discard_alone() {
+        let mut bridge = NetBridge::new();
+        bridge.register_service_instance(10, 1, 3);
+        let id = bridge.submit(20, 20, 1, &open_wire(), &[]).unwrap();
+        bridge.service_next().unwrap();
+        bridge.requeue_in_service();
+        bridge.unbind_service_pid();
+        assert_eq!(bridge.fail_requests_of_revoked_client(20), 1);
+        assert!(bridge.discard_result(21, 21, 1, id).is_err(), "another pid");
+        assert!(
+            bridge.discard_result(20, 20, 2, id).is_err(),
+            "a later process"
+        );
+        assert_eq!(bridge.request_done(20, 20, 1, id), Ok(true));
+        bridge.discard_result(20, 20, 1, id).unwrap();
+        assert!(
+            bridge.request_done(20, 20, 1, id).is_err(),
+            "the slot is free"
+        );
+    }
+
     fn drain_exits(bridge: &mut NetBridge, service_pid: u64) -> Vec<TrustedCaller> {
         let mut exits = Vec::new();
         while let Some(caller) = bridge.pop_holder_exit() {

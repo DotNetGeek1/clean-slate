@@ -206,6 +206,12 @@ impl FakeNet {
         })
     }
 
+    /// The service instance goes away while nothing waits (#419): as
+    /// [`Self::lose_instance_during_next_wait`], at once.
+    pub(crate) fn lose_instance_now(&mut self) {
+        self.lose_instance();
+    }
+
     fn lose_instance(&mut self) {
         self.generation += 1;
         self.handle = None;
@@ -251,7 +257,9 @@ impl FakeNet {
     }
 
     pub(crate) fn request_call(&mut self, args: [u64; 6]) -> u64 {
-        if Some(args[1]) != self.handle {
+        // As in the kernel, a discard frees only the caller's own request and needs no live
+        // capability (#419).
+        if args[0] != NET_SUBOP_DISCARD && Some(args[1]) != self.handle {
             return STATUS_EACCES;
         }
         match args[0] {

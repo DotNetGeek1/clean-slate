@@ -26,7 +26,7 @@
 //! | [`NET_SUBOP_SUBMIT`] | request frame | payload | payload length | 0 | request id |
 //! | [`NET_SUBOP_WAIT`] | request id | absolute deadline, monotonic ns (0 = none) | 0 | 0 | 0 once the request has completed, `ETIMEDOUT` |
 //! | [`NET_SUBOP_POLL`] | request id | response frame (out) | payload buffer (out) | its length | 0; blocks until the request completes |
-//! | [`NET_SUBOP_DISCARD`] | request id | 0 | 0 | 0 | 0; the response, now or when it completes, is dropped |
+//! | [`NET_SUBOP_DISCARD`] | request id | 0 | 0 | 0 | 0; the response, now or when it completes, is dropped; needs no live capability, only the caller's own request (#419) |
 //!
 //! A request id is the caller's own: another process's ids are refused. `POLL` consumes the
 //! completed request and needs a payload buffer at least as long as the response payload (a
