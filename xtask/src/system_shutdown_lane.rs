@@ -17,7 +17,6 @@
 use std::time::Duration;
 
 use clean_slate_service_fixtures::manifest::{Start, SYSTEM_TERMINAL_DESKTOP_MANIFEST};
-use clean_slate_service_fixtures::TERMINAL_SHELL_SERVICE_ID;
 use clean_slate_ui::shell::RailPower;
 use clean_slate_ui::QualityTier;
 
@@ -57,7 +56,10 @@ const OFF_LINE: &str = "[PWR ] off slp_typ=";
 const RESET_LINE: &str = "[PWR ] reset method=";
 
 /// The `[INIT] stop` lines a system stop of the default desktop must log, in order: every
-/// row init starts at boot, last first. The monitor is an on-request row nobody started.
+/// row init starts at boot, last first, each `ok`. The monitor is an on-request row nobody
+/// started. The terminal's shell (native since #392) hangs up when the terminal stops just
+/// before it, and may exit ahead of its own `Stop`; since #406 the kernel reports an exit once a
+/// system stop has begun as a clean stop, so that row must be `ok` too.
 fn expected_stop_lines() -> Vec<String> {
     SYSTEM_TERMINAL_DESKTOP_MANIFEST
         .iter()
@@ -65,22 +67,6 @@ fn expected_stop_lines() -> Vec<String> {
         .filter(|spec| spec.start == Start::AtBoot)
         .map(|spec| format!("[INIT] stop {} ok service={}", spec.name(), spec.id.0))
         .collect()
-}
-
-/// Whether `got` is init's stop line `want`. Every row must stop `ok` but the terminal's
-/// shell, the native shell since #392: the terminal stops just before it, its session ends,
-/// and it exits by itself. If that exit lands before init's `Stop`, the kernel reports a
-/// native exit outside a stop as a failure (#373) and init logs `fault`; if the `Stop` comes
-/// first, the shell is ended at once and init logs `ok`. Which one wins is timing.
-fn stop_line_matches(got: &str, want: &str) -> bool {
-    if got == want {
-        return true;
-    }
-    let shell_ok = format!(
-        "[INIT] stop terminal-shell ok service={}",
-        TERMINAL_SHELL_SERVICE_ID.0
-    );
-    want == shell_ok && got == shell_ok.replace(" ok ", " fault ")
 }
 
 /// The default desktop settled, the shell listed its apps, and (once a boot) the kernel gave
@@ -140,14 +126,9 @@ fn check_stopped(segment: &str, power: RailPower, action: &str) -> Result<(), St
     let got: Vec<&str> = init_lines(segment)
         .filter(|line| line.starts_with("[INIT] stop "))
         .collect();
-    if got.len() != expected.len()
-        || !got
-            .iter()
-            .zip(&expected)
-            .all(|(got, want)| stop_line_matches(got, want))
-    {
+    if got != expected {
         return Err(format!(
-            "init's stop lines {got:?}, expected {expected:?} (every row ok, the terminal's shell ok or fault, last first)"
+            "init's stop lines {got:?}, expected {expected:?} (every row ok, last first)"
         ));
     }
     Ok(())
@@ -328,17 +309,17 @@ mod tests {
     }
 
     #[test]
-    fn only_the_terminal_shell_may_stop_as_a_fault() {
+    fn no_row_may_stop_as_a_fault_or_timeout() {
         let text = stopped("power-off", "shutdown");
-        let shell = text.replace("stop terminal-shell ok", "stop terminal-shell fault");
-        assert_eq!(
-            check_stopped(&shell, RailPower::ShutDown, "power-off"),
-            Ok(())
-        );
-        let serial = text.replace("stop shell ok", "stop shell fault");
-        assert!(check_stopped(&serial, RailPower::ShutDown, "power-off").is_err());
-        let timeout = text.replace("stop terminal-shell ok", "stop terminal-shell timeout");
-        assert!(check_stopped(&timeout, RailPower::ShutDown, "power-off").is_err());
+        for (from, to) in [
+            ("stop terminal-shell ok", "stop terminal-shell fault"),
+            ("stop terminal-shell ok", "stop terminal-shell timeout"),
+            ("stop shell ok", "stop shell fault"),
+        ] {
+            let bad = text.replace(from, to);
+            assert_ne!(bad, text);
+            assert!(check_stopped(&bad, RailPower::ShutDown, "power-off").is_err());
+        }
     }
 
     #[test]
