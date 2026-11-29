@@ -13,6 +13,7 @@ use super::grant_root;
 
 /// The ledger port's limits. A request is answered at once with at most a page of rows and
 /// its end, and each connection's event queue holds a whole answer.
+#[cfg_attr(not(clean_slate_system_init), allow(dead_code))]
 pub(crate) const LEDGER_PORT_PARAMS: PortParams = PortParams {
     event_depth: 16,
     request_depth: 8,
@@ -26,7 +27,10 @@ const _: () = assert!(
     LEDGER_PORT_PARAMS.event_depth as usize > clean_slate_native_abi::ledger::LEDGER_PAGE_ROWS
 );
 
+/// Only the system-init boot grants these (host tests build the module for every feature set).
+#[cfg_attr(not(clean_slate_system_init), allow(dead_code))]
 pub(crate) const LEDGER_SERVE_RIGHTS: Rights = Rights::AUDIT_READ;
+#[cfg_attr(not(clean_slate_system_init), allow(dead_code))]
 pub(crate) const LEDGER_READER_RIGHTS: Rights = Rights::LEDGER_READ;
 
 /// Root `rights` on the ledger port; returns the handle. Host tests build this module for every
