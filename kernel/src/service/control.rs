@@ -1910,6 +1910,7 @@ const fn rollback_failure_message(grant: Grant) -> &'static str {
         Grant::NativeSpawn => "native spawn grant rollback teardown failed",
         Grant::SystemObserver => "system observer grant rollback teardown failed",
         Grant::HomeDirectory => "home directory grant rollback teardown failed",
+        Grant::DocumentsDirectory => "documents directory grant rollback teardown failed",
     }
 }
 

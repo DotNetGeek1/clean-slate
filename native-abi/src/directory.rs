@@ -21,6 +21,11 @@ pub const DIRECTORY_MAX_ENTRIES: usize = 15;
 /// The home directory's table object (#304): the Linux shell's `/home`, and the native
 /// shell's home directory (#390). Its files are objects `0x4D0001..=0x4D000F`.
 pub const HOME_DIRECTORY_ID: u64 = 0x004D_0000;
+/// The documents directory's table object (#414): the home directory's `Documents/` folder.
+/// Its files are objects `0x4D0101..=0x4D010F`, clear of home's own entries.
+pub const DOCUMENTS_DIRECTORY_ID: u64 = 0x004D_0100;
+/// The name the documents directory has in the home directory.
+pub const DOCUMENTS_FOLDER_NAME: &[u8] = b"Documents";
 pub const DIRECTORY_NAME_MAX: usize = 27;
 /// Largest entry a directory takes. The storage service's live-byte budget is under 3 MiB
 /// for the whole store.
@@ -41,6 +46,57 @@ pub const fn entry_object_id(directory: u64, slot: usize) -> u64 {
 /// Whether `object` is one of directory `directory`'s entry objects.
 pub const fn is_entry_of(directory: u64, object: u64) -> bool {
     object > directory && object - directory <= DIRECTORY_MAX_ENTRIES as u64
+}
+
+/// A named folder (#414): a directory nested one level in another, listed in it as
+/// `name/`. Its table is not one of the parent's entries: the folders are this fixed table,
+/// so a parent's name table keeps its format and the Linux `/home` never sees them. A
+/// `DIRECTORY` capability on the parent covers the folder's table and entries
+/// ([`covers`]); one on the folder covers the folder alone. A new folder (Pictures, ...) is
+/// one more row here and needs no kernel code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NamedFolder {
+    pub parent: u64,
+    pub name: &'static [u8],
+    pub id: u64,
+}
+
+pub const NAMED_FOLDERS: &[NamedFolder] = &[NamedFolder {
+    parent: HOME_DIRECTORY_ID,
+    name: DOCUMENTS_FOLDER_NAME,
+    id: DOCUMENTS_DIRECTORY_ID,
+}];
+
+/// The folder `name` in directory `parent`.
+pub fn named_folder(parent: u64, name: &[u8]) -> Option<&'static NamedFolder> {
+    NAMED_FOLDERS
+        .iter()
+        .find(|folder| folder.parent == parent && folder.name == name)
+}
+
+/// The folders in directory `parent`, in table order.
+pub fn named_folders(parent: u64) -> impl Iterator<Item = &'static NamedFolder> {
+    NAMED_FOLDERS
+        .iter()
+        .filter(move |folder| folder.parent == parent)
+}
+
+/// Whether a `DIRECTORY` capability on directory `directory`'s table reaches `object`
+/// besides the table itself: one of its entries, or the table or an entry of one of its
+/// named folders.
+pub const fn covers(directory: u64, object: u64) -> bool {
+    if is_entry_of(directory, object) {
+        return true;
+    }
+    let mut index = 0;
+    while index < NAMED_FOLDERS.len() {
+        let folder = &NAMED_FOLDERS[index];
+        if folder.parent == directory && (object == folder.id || is_entry_of(folder.id, object)) {
+            return true;
+        }
+        index += 1;
+    }
+    false
 }
 
 /// Why a directory operation was refused.
@@ -355,6 +411,54 @@ mod tests {
             DirectoryTable::decode(&bad),
             Err(DirectoryTableError::BadEntry)
         );
+    }
+
+    #[test]
+    fn home_covers_its_documents_folder_and_documents_covers_only_itself() {
+        let documents = DOCUMENTS_DIRECTORY_ID;
+        let last = |directory| entry_object_id(directory, DIRECTORY_MAX_ENTRIES - 1);
+        for object in [
+            entry_object_id(HOME_DIRECTORY_ID, 0),
+            last(HOME_DIRECTORY_ID),
+            documents,
+            entry_object_id(documents, 0),
+            last(documents),
+        ] {
+            assert!(covers(HOME_DIRECTORY_ID, object), "{object:#x}");
+        }
+        assert!(!covers(HOME_DIRECTORY_ID, HOME_DIRECTORY_ID));
+        assert!(!covers(HOME_DIRECTORY_ID, last(documents) + 1));
+        assert!(!covers(HOME_DIRECTORY_ID, last(HOME_DIRECTORY_ID) + 1));
+        // The folder reaches its own entries and nothing of home's.
+        assert!(covers(documents, entry_object_id(documents, 0)));
+        assert!(covers(documents, last(documents)));
+        for object in [
+            HOME_DIRECTORY_ID,
+            entry_object_id(HOME_DIRECTORY_ID, 0),
+            last(HOME_DIRECTORY_ID),
+            documents,
+            last(documents) + 1,
+        ] {
+            assert!(!covers(documents, object), "{object:#x}");
+        }
+        // Home's entries end before the folder's table.
+        assert!(last(HOME_DIRECTORY_ID) < documents);
+    }
+
+    #[test]
+    fn named_folders_are_found_by_parent_and_name() {
+        let documents = named_folder(HOME_DIRECTORY_ID, b"Documents").unwrap();
+        assert_eq!(documents.id, DOCUMENTS_DIRECTORY_ID);
+        assert_eq!(named_folder(HOME_DIRECTORY_ID, b"documents"), None);
+        assert_eq!(named_folder(DOCUMENTS_DIRECTORY_ID, b"Documents"), None);
+        assert_eq!(named_folders(HOME_DIRECTORY_ID).count(), 1);
+        assert_eq!(named_folders(DOCUMENTS_DIRECTORY_ID).count(), 0);
+        for folder in NAMED_FOLDERS {
+            assert_eq!(validate_name(folder.name), Ok(()));
+            // No folder nests further, so a folder's capability never reaches past its own
+            // entries.
+            assert_eq!(named_folders(folder.id).count(), 0);
+        }
     }
 
     #[test]

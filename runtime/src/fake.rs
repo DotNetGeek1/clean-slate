@@ -11,7 +11,7 @@ use std::vec::Vec;
 
 use clean_slate_capability::{HolderId, Rights};
 use clean_slate_native_abi::desktop::SYSCALL_NR_IPC_SEND;
-use clean_slate_native_abi::directory::is_entry_of;
+use clean_slate_native_abi::directory::covers;
 use clean_slate_native_abi::net::{
     NetAddr, SYSCALL_NR_NETWORK_CAPABILITY, SYSCALL_NR_NETWORK_REQUEST,
 };
@@ -346,8 +346,8 @@ impl FakeKernel {
         self.objects.grants.push((handle, id, write));
     }
 
-    /// Gives the client `handle` with `READ | WRITE | DIRECTORY` on directory `id`: the table
-    /// and every entry object.
+    /// Gives the client `handle` with `READ | WRITE | DIRECTORY` on directory `id`: the table,
+    /// every entry object, and its named folders' tables and entries (#414).
     pub fn grant_directory(&mut self, handle: u64, id: u64) {
         self.objects.grants.retain(|grant| grant.0 != handle);
         self.objects.directories.push((handle, id));
@@ -415,7 +415,7 @@ impl FakeKernel {
                     .map(|&(_, directory)| directory);
                 let id = submit.object_id;
                 if let Some(directory) = directory {
-                    if id != directory && !is_entry_of(directory, id) {
+                    if id != directory && !covers(directory, id) {
                         return STATUS_EACCES;
                     }
                 } else {

@@ -14,6 +14,10 @@
 //!
 //! - `[NSH ] start pid=N`
 //! - `[NSH ] ready home=on|off`
+//! - `[NSH ] folder Documents created`: with a home directory, the shell writes an empty
+//!   table for each of home's named folders that has none yet (#414), so `Documents/` exists
+//!   from the first boot. A later start leaves it alone. `[NSH ] folder Documents failed: ...`
+//!   when it could not.
 //! - `[NSH ] console reconnected`: on the serial line (a plain console client, #392), the
 //!   console service went and the shell connected a stream on its next instance, keeping its
 //!   state. A session's shell (the terminal's) ends instead: its session went with the service.
@@ -73,6 +77,25 @@ fn reconnect() -> Option<ConsoleStream> {
     stream
 }
 
+/// Creates each of `home`'s named folders that has no table yet (#414).
+fn ensure_folders(home: Directory) {
+    use clean_slate_native_abi::directory::named_folders;
+    for folder in named_folders(home.id()) {
+        let name = core::str::from_utf8(folder.name).unwrap_or("?");
+        match home
+            .folder(folder.name)
+            .and_then(|dir| dir.ensure(&mut Kernel))
+        {
+            Ok(true) => log(&format!("[NSH ] folder {name} created\n")),
+            Ok(false) => {}
+            Err(error) => log(&format!(
+                "[NSH ] folder {name} failed: {}\n",
+                clean_slate_nsh::files::describe(error)
+            )),
+        }
+    }
+}
+
 #[global_allocator]
 static HEAP: RuntimeHeap = RuntimeHeap::new();
 
@@ -103,6 +126,9 @@ pub extern "C" fn _start() -> ! {
     } else {
         "[NSH ] ready home=off\n"
     });
+    if let Some(home) = home {
+        ensure_folders(home);
+    }
     // #389: a name no builtin has is started from the kernel's program table, in the console
     // session, and waited for.
     let session = boot.flags & LAUNCH_FLAG_CONSOLE_SESSION != 0;

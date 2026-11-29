@@ -281,9 +281,11 @@ impl HeldAuthority {
             network_client: network_client * usize::from(network_instance_live),
             network_client_entitlement: network_client,
             // The native shell's home directory is the `/home` table record a Linux row's
-            // `TmpObjects` also holds (#390); no row holds both.
+            // `TmpObjects` also holds (#390); no row holds both. A documents app's directory
+            // record counts here too (#414): a row holds at most one directory grant.
             tmp_objects: held(Grant::TmpObjects) * LINUX_FILE_OBJECT_GRANTS
-                + held(Grant::HomeDirectory),
+                + held(Grant::HomeDirectory)
+                + held(Grant::DocumentsDirectory),
             graphics_serve: held(Grant::GraphicsPort),
             graphics_shell: held(Grant::GraphicsShellRole),
             graphics_client: held(Grant::GraphicsAppRole),
@@ -350,7 +352,10 @@ impl HeldAuthority {
                         &mut held.audit_store
                     }
                     ResourceClass::PersistentObject
-                        if crate::process::linux_fs::object_backend::is_tmp_object(resource.id) =>
+                        if crate::process::linux_fs::object_backend::is_tmp_object(resource.id)
+                            || clean_slate_service_fixtures::manifest::is_directory_grant_table(
+                                resource.id,
+                            ) =>
                     {
                         &mut held.tmp_objects
                     }

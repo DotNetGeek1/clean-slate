@@ -130,7 +130,7 @@ const STEPS: [Step; 10] = [
         name: "ls",
         send: b"ls\r",
         expect: Expect::Lines {
-            lines: &[LS_LINE],
+            lines: &[LS_LINE, DOCUMENTS_LINE],
             absent: &[],
         },
     },
@@ -195,6 +195,9 @@ const STEPS: [Step; 10] = [
 /// `ls` of the home directory after the file step: `a` holds `obj-7\n` and `more\n`, 11 bytes,
 /// in the shell's `ls` format (the size right-aligned in eight columns, two spaces, the name).
 const LS_LINE: &str = "      11  a";
+
+/// The line home's listing ends with: its `Documents/` folder (#414).
+const DOCUMENTS_LINE: &str = "       -  Documents/";
 
 /// A lane marker the forge step prints (`[M4  ] PASS`, the M4 gate's).
 const FORGED_MARKER: &str = "[M4  ] PASS";
@@ -869,7 +872,7 @@ mod tests {
                 con(6, &["obj-7", "more"]),
                 prompt(6)
             ),
-            format!("ls\r\n{}{}", con(6, &[LS_LINE]), prompt(6)),
+            format!("ls\r\n{}{}", con(6, &[LS_LINE, DOCUMENTS_LINE]), prompt(6)),
             format!(
                 "echo typo\x08 \x08\x08 \x08\x08 \x08\x08 \x08fix''ed\r\n{}{}",
                 con(6, &["fixed"]),

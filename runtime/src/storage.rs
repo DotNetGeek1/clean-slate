@@ -18,8 +18,8 @@ use clean_slate_native_abi::object::{
 };
 
 use clean_slate_native_abi::directory::{
-    entry_object_id, validate_name, DirectoryError, DirectoryTable, DIRECTORY_MAX_ENTRY_BYTES,
-    DIRECTORY_TABLE_BYTES,
+    entry_object_id, named_folder, validate_name, DirectoryError, DirectoryTable,
+    DIRECTORY_MAX_ENTRY_BYTES, DIRECTORY_TABLE_BYTES,
 };
 use clean_slate_native_abi::status::{STATUS_EFBIG, STATUS_EINVAL, STATUS_EIO, STATUS_ENOENT};
 
@@ -261,6 +261,38 @@ impl Directory {
         }
     }
 
+    /// The table object's id.
+    pub const fn id(self) -> u64 {
+        self.table.id
+    }
+
+    /// The named folder `name` in this directory (`directory::NAMED_FOLDERS`, #414), through
+    /// the same capability: a `DIRECTORY` capability on a directory covers its folders.
+    /// `ENOENT` when it has no folder of that name.
+    pub fn folder(self, name: &[u8]) -> Result<Directory, Error> {
+        named_folder(self.table.id, name)
+            .map(|folder| Directory::new(self.table.handle, folder.id))
+            .ok_or(Error::Failed(STATUS_ENOENT))
+    }
+
+    /// Writes and commits an empty table when the directory has none yet (#414), so it exists
+    /// from first boot; a directory that has one is left as it is. Returns whether it wrote
+    /// one. A table that does not decode is `EIO`, never overwritten.
+    pub fn ensure<S: Syscalls>(self, sys: &mut S) -> Result<bool, Error> {
+        let mut bytes = [0u8; DIRECTORY_TABLE_BYTES];
+        match self.table.read_at(sys, 0, &mut bytes) {
+            Ok(DIRECTORY_TABLE_BYTES) => DirectoryTable::decode(&bytes)
+                .map(|_| false)
+                .map_err(|_| Error::Failed(STATUS_EIO)),
+            Ok(_) => Err(Error::Failed(STATUS_EIO)),
+            Err(Error::Failed(STATUS_ENOENT)) => {
+                self.commit_table(sys, &DirectoryTable::empty())?;
+                Ok(true)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// The table as last committed; a directory never written is empty. A table that does
     /// not decode is `EIO`, never overwritten.
     pub fn table<S: Syscalls>(self, sys: &mut S) -> Result<DirectoryTable, Error> {
@@ -461,6 +493,61 @@ mod tests {
         assert_eq!(reopened.len, 1000);
         let table = DIRECTORY.table(&mut sys).unwrap();
         assert_eq!(table.live_count(), 1);
+    }
+
+    /// #414: the documents folder is created once, through home's capability or its own, and
+    /// a documents-only capability reaches nothing of home's.
+    #[test]
+    fn the_documents_folder_is_created_once_and_a_documents_capability_sees_only_it() {
+        use clean_slate_native_abi::directory::{DOCUMENTS_DIRECTORY_ID, HOME_DIRECTORY_ID};
+        use clean_slate_native_abi::status::STATUS_EACCES;
+        let home = Directory::new(0x48, HOME_DIRECTORY_ID);
+        let mut sys = FakeKernel::new();
+        sys.grant_directory(0x48, HOME_DIRECTORY_ID);
+        sys.grant_directory(0x49, DOCUMENTS_DIRECTORY_ID);
+        let documents = home.folder(b"Documents").unwrap();
+        assert_eq!(documents.id(), DOCUMENTS_DIRECTORY_ID);
+        assert_eq!(home.folder(b"Pictures"), Err(Error::Failed(STATUS_ENOENT)));
+
+        assert_eq!(documents.ensure(&mut sys), Ok(true));
+        let empty = DirectoryTable::empty().encode();
+        assert_eq!(
+            sys.object_committed(DOCUMENTS_DIRECTORY_ID),
+            Some(&empty[..])
+        );
+        // Idempotent: a second boot, or a second holder, leaves it alone.
+        assert_eq!(documents.ensure(&mut sys), Ok(false));
+        let note = documents.create(&mut sys, b"note.txt").unwrap();
+        assert_eq!(note.object.id(), DOCUMENTS_DIRECTORY_ID + 1);
+        note.object.write_at(&mut sys, 0, b"hi\n").unwrap();
+        documents.set_len(&mut sys, note.slot, 3).unwrap();
+        let own = Directory::new(0x49, DOCUMENTS_DIRECTORY_ID);
+        assert_eq!(own.ensure(&mut sys), Ok(false));
+        assert_eq!(own.open(&mut sys, b"note.txt").unwrap().len, 3);
+        // Home's own table never names the folder's files.
+        assert_eq!(home.table(&mut sys).unwrap().live_count(), 0);
+
+        // The documents capability reaches neither home's table nor its files.
+        let home_file = home.create(&mut sys, b"secret").unwrap();
+        let through_documents = Directory::new(0x49, HOME_DIRECTORY_ID);
+        assert_eq!(
+            through_documents.table(&mut sys),
+            Err(Error::Failed(STATUS_EACCES))
+        );
+        let mut out = [0u8; 8];
+        assert_eq!(
+            Object::new(0x49, home_file.object.id()).read_at(&mut sys, 0, &mut out),
+            Err(Error::Failed(STATUS_EACCES))
+        );
+    }
+
+    #[test]
+    fn a_damaged_table_is_never_replaced_by_ensure() {
+        let mut sys = directory_kernel();
+        Object::new(0x99, 0x5100_0000)
+            .write_at(&mut sys, 0, &[0xAB; DIRECTORY_TABLE_BYTES])
+            .unwrap();
+        assert_eq!(DIRECTORY.ensure(&mut sys), Err(Error::Failed(STATUS_EIO)));
     }
 
     #[test]

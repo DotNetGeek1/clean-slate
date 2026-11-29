@@ -14,6 +14,8 @@ use crate::parse::{parse, ErrorKind, SyntaxError};
 use crate::shell::Shell;
 
 const HOME: Directory = Directory::new(0x48, 0x004D_0000);
+/// The line `ls` ends home's listing with: its Documents folder (#414).
+const DOCS: &str = "       -  Documents/\n";
 
 struct Home {
     shell: Shell,
@@ -85,20 +87,22 @@ fn the_lane_steps_survive_a_reboot() {
     assert_eq!(home.run("echo hi > note"), ok(""));
     assert_eq!(home.run("cat note"), ok("hi\n"));
     assert_eq!(home.run("mv note n2"), ok(""));
-    assert_eq!(home.run("ls"), ok("       3  n2\n"));
+    assert_eq!(home.run("ls"), ok(&alloc::format!("       3  n2\n{DOCS}")));
     home.reboot();
     assert_eq!(home.run("cat n2"), ok("hi\n"));
-    assert_eq!(home.run("ls"), ok("       3  n2\n"));
+    assert_eq!(home.run("ls"), ok(&alloc::format!("       3  n2\n{DOCS}")));
 }
 
 #[test]
 fn ls_lists_names_in_order_with_sizes() {
     let mut home = Home::new();
-    assert_eq!(home.run("ls"), ok(""));
+    assert_eq!(home.run("ls"), ok(DOCS));
     home.out("echo hello > b; touch a; echo -n xy > c");
     assert_eq!(
         home.run("ls"),
-        ok("       0  a\n       6  b\n       2  c\n")
+        ok(&alloc::format!(
+            "       0  a\n       6  b\n       2  c\n{DOCS}"
+        ))
     );
     assert_eq!(
         home.run("ls c nope"),
@@ -161,9 +165,12 @@ fn rm_mv_and_cp() {
     home.out("echo longer-old-bytes > c; cp a c");
     assert_eq!(home.run("cat c"), ok("data\n"));
     home.out("mv c a");
-    assert_eq!(home.run("ls"), ok("       5  a\n       5  b\n"));
+    assert_eq!(
+        home.run("ls"),
+        ok(&alloc::format!("       5  a\n       5  b\n{DOCS}"))
+    );
     assert_eq!(home.run("rm a b"), ok(""));
-    assert_eq!(home.run("ls"), ok(""));
+    assert_eq!(home.run("ls"), ok(DOCS));
     assert_eq!(
         home.run("rm a"),
         ("nsh: rm: a: no such file\n".to_string(), 1)
@@ -286,7 +293,7 @@ fn output_past_a_mebibyte_fails_and_leaves_the_file_as_it_was() {
     assert_eq!(
         home.run("ls"),
         ok(&alloc::format!(
-            "{DIRECTORY_MAX_ENTRY_BYTES:>8}  f\n       0  g\n"
+            "{DIRECTORY_MAX_ENTRY_BYTES:>8}  f\n       0  g\n{DOCS}"
         ))
     );
 }
@@ -320,4 +327,93 @@ fn without_a_home_directory_the_commands_say_so() {
         "nsh: ls: no home directory (the shell was started without one)\n\
          nsh: f: no home directory (the shell was started without one)\n"
     );
+}
+
+/// #414: `Documents/` is a folder of its own under home, reached through home's capability.
+#[test]
+fn documents_is_a_folder_the_commands_reach_by_path() {
+    use clean_slate_native_abi::directory::DOCUMENTS_DIRECTORY_ID;
+    let mut home = Home::new();
+    assert_eq!(home.run("ls Documents"), ok(""));
+    assert_eq!(home.run("echo doc > Documents/note.txt"), ok(""));
+    assert_eq!(home.run("cat Documents/note.txt"), ok("doc\n"));
+    assert_eq!(home.run("ls Documents"), ok("       4  note.txt\n"));
+    assert_eq!(home.run("ls Documents/"), ok("       4  note.txt\n"));
+    assert_eq!(
+        home.run("ls Documents/note.txt"),
+        ok("       4  Documents/note.txt\n")
+    );
+    // Home's own listing names the folder, not its files.
+    assert_eq!(home.run("ls"), ok(DOCS));
+    assert_eq!(
+        home.run("wc Documents/note.txt"),
+        ok("      1       1       4 Documents/note.txt\n")
+    );
+    // The file is the folder's first entry object.
+    assert_eq!(
+        home.sys.object_committed(DOCUMENTS_DIRECTORY_ID + 1),
+        Some(&b"doc\n"[..])
+    );
+
+    // Between home and the folder: cp copies, mv moves, `Documents/` keeps the name.
+    home.out("echo top > t; cp t Documents/");
+    assert_eq!(home.run("cat Documents/t"), ok("top\n"));
+    home.out("mv Documents/note.txt n");
+    assert_eq!(home.run("cat n"), ok("doc\n"));
+    assert_eq!(home.run("ls Documents"), ok("       4  t\n"));
+    home.out("mv n Documents/; rm t");
+    assert_eq!(home.run("ls"), ok(DOCS));
+    assert_eq!(home.run("ls Documents"), ok("       4  n\n       4  t\n"));
+    home.out("mv Documents/n Documents/m");
+    assert_eq!(home.run("cat Documents/m"), ok("doc\n"));
+
+    home.reboot();
+    assert_eq!(home.run("ls Documents"), ok("       4  m\n       4  t\n"));
+}
+
+#[test]
+fn folder_paths_that_name_no_file_are_refused() {
+    let mut home = Home::new();
+    assert_eq!(
+        home.run("cat Documents"),
+        (
+            "nsh: cat: Documents: Documents is a folder\n".to_string(),
+            1
+        )
+    );
+    assert_eq!(
+        home.run("touch Pictures/a"),
+        (
+            "nsh: touch: Pictures/a: no such folder: Pictures\n".to_string(),
+            1
+        )
+    );
+    assert_eq!(
+        home.run("touch Documents/a/b"),
+        (
+            "nsh: touch: Documents/a/b: not a file name: \"a/b\"\n".to_string(),
+            1
+        )
+    );
+    assert_eq!(
+        home.run("echo x > Documents"),
+        ("nsh: Documents: Documents is a folder\n".to_string(), 1)
+    );
+    assert_eq!(
+        home.run("ls Documents/nope"),
+        ("nsh: ls: Documents/nope: no such file\n".to_string(), 1)
+    );
+    for index in 0..15 {
+        home.out(&alloc::format!("touch Documents/f{index}"));
+    }
+    assert_eq!(
+        home.run("touch Documents/one-more"),
+        (
+            "nsh: touch: Documents/one-more: the Documents folder is full (the limit is 15 files)\n"
+                .to_string(),
+            1
+        )
+    );
+    // Home still has room.
+    assert_eq!(home.run("touch one-more"), ok(""));
 }
