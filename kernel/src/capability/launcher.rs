@@ -2,7 +2,8 @@
 //!
 //! The kernel registers the one launcher port for init when it launches init and grants init
 //! `LAUNCH_SERVE` on it; a row with `Grant::LauncherClient` gets `LAUNCH_CONNECT` and nothing
-//! else. Init's death is fatal, so the port is never served by anyone else and has no
+//! else, or (#375) `LAUNCH_CONNECT | LAUNCH_POWER` when the row also holds
+//! `Grant::LauncherPower`. Init's death is fatal, so the port is never served by anyone else and has no
 //! instance generation. Every grant is a root record for exactly one holder, so process
 //! teardown (`revoke_for_holder`) removes it.
 
@@ -26,6 +27,9 @@ const _: () = assert!(LAUNCHER_PORT_PARAMS.validate().is_ok());
 
 pub(crate) const LAUNCHER_SERVE_RIGHTS: Rights = Rights::LAUNCH_SERVE;
 pub(crate) const LAUNCHER_CLIENT_RIGHTS: Rights = Rights::LAUNCH_CONNECT;
+/// A `Grant::LauncherPower` row's client right (#375): it may also ask for a system stop.
+pub(crate) const LAUNCHER_POWER_CLIENT_RIGHTS: Rights =
+    Rights::LAUNCH_CONNECT.union(Rights::LAUNCH_POWER);
 
 /// Root `rights` on the launcher port; returns the handle. Host tests build this module for
 /// every feature set, but only the system-init boot calls it.
@@ -49,6 +53,8 @@ mod tests {
         assert_eq!(LAUNCHER_SERVE_RIGHTS, rights.serve);
         assert_eq!(LAUNCHER_CLIENT_RIGHTS, rights.connect);
         assert!(!LAUNCHER_CLIENT_RIGHTS.intersects(Rights::root_only_for(ResourceClass::Launcher)));
+        assert!(rights.connect.union(Rights::LAUNCH_POWER) == LAUNCHER_POWER_CLIENT_RIGHTS);
+        assert!(!LAUNCHER_POWER_CLIENT_RIGHTS.contains(Rights::LAUNCH_SERVE));
     }
 
     #[test]

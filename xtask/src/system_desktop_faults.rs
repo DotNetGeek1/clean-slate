@@ -6,7 +6,7 @@
 use std::io::Write;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -76,12 +76,38 @@ impl Session {
         lane_timeout: Duration,
         transcript_path: &'static str,
     ) -> Result<Self, XtaskError> {
+        Self::start_with(
+            features,
+            config,
+            qmp,
+            forbidden,
+            lane_timeout,
+            transcript_path,
+            false,
+        )
+    }
+
+    /// [`Self::start`]; with `rebooting`, QEMU runs without `-no-reboot`, so a guest reset
+    /// boots again in the same session (#375), once the lane has said so with
+    /// [`Self::expect_reboot`].
+    pub(crate) fn start_with(
+        features: &[&str],
+        config: VmLaunchConfig,
+        qmp: bool,
+        forbidden: &'static [&'static str],
+        lane_timeout: Duration,
+        transcript_path: &'static str,
+        rebooting: bool,
+    ) -> Result<Self, XtaskError> {
         let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
         let config = VmLaunchConfig {
             serial_tcp_port: Some(listener.local_addr()?.port()),
             ..config
         };
         let mut vm = prepare_vm(false, false, features, config)?;
+        if rebooting {
+            vm.qemu = crate::m10_power::without_no_reboot(&vm.qemu);
+        }
         announce_qemu_version(&vm.qemu);
         vm.qemu.stdin(Stdio::null());
         let endpoint = if qmp {
@@ -243,6 +269,12 @@ impl Session {
             return Ok(());
         }
         self.flush_output(scanned);
+        self.check_new(scanned, waiting)
+    }
+
+    /// Checks the output from `scanned` on for a reboot, a guest failure line or a forbidden
+    /// line.
+    fn check_new(&mut self, scanned: usize, waiting: &str) -> Result<(), XtaskError> {
         if let Some(reboot) = self.reboot.observe(&self.transcript) {
             return self.fail(reboot);
         }
@@ -317,6 +349,68 @@ impl Session {
                     }
                     other => other,
                 });
+            }
+        }
+    }
+
+    /// The lane is about to make the guest reset (#375): output from here on is a new boot.
+    pub(crate) fn expect_reboot(&mut self) {
+        self.reboot.rearm(self.transcript.len());
+    }
+
+    /// Waits for QEMU to exit on its own (#375: the guest powered off) and returns its status,
+    /// taking in the serial output until then and checking it as [`Self::wait`] does. QEMU
+    /// closing the serial port is expected here.
+    pub(crate) fn wait_for_exit(
+        &mut self,
+        waiting: &str,
+        timeout: Duration,
+    ) -> Result<ExitStatus, XtaskError> {
+        let started = Instant::now();
+        let mut serial_open = true;
+        loop {
+            let scanned = self.transcript.len();
+            if serial_open {
+                loop {
+                    match self.rx.recv_timeout(Duration::from_millis(50)) {
+                        Ok(SerialEvent::Bytes(bytes)) => {
+                            self.transcript.extend_from_slice(&bytes);
+                            if self.transcript.len() - scanned >= MAX_RECEIVE_BYTES {
+                                break;
+                            }
+                        }
+                        Ok(SerialEvent::Closed | SerialEvent::Failed(_))
+                        | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            serial_open = false;
+                            break;
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => break,
+                    }
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if self.transcript.len() > scanned {
+                self.flush_output(scanned);
+                self.check_new(scanned, waiting)?;
+            }
+            if let Some(status) = self.child.try_wait()? {
+                // What the reader still holds was written before QEMU went.
+                let scanned = self.transcript.len();
+                while let Ok(SerialEvent::Bytes(bytes)) = self.rx.try_recv() {
+                    self.transcript.extend_from_slice(&bytes);
+                }
+                if self.transcript.len() > scanned {
+                    self.flush_output(scanned);
+                    self.check_new(scanned, waiting)?;
+                }
+                return Ok(status);
+            }
+            if Instant::now() >= self.deadline {
+                return self.fail(format!("lane deadline passed in {waiting:?}"));
+            }
+            if started.elapsed() >= timeout {
+                return self.fail(format!("timed out in {waiting:?}: QEMU is still running"));
             }
         }
     }

@@ -12,7 +12,7 @@
 //! | Byte | `LIST` | `START` | `SYSTEM_STOP` |
 //! |------|--------|---------|---------------|
 //! | 0 | [`LAUNCHER_REQUEST_LIST`] | [`LAUNCHER_REQUEST_START`] | [`LAUNCHER_REQUEST_SYSTEM_STOP`] |
-//! | 1 | 0 | name length, 1..=[`LAUNCHER_NAME_MAX`] | 0 |
+//! | 1 | 0 | name length, 1..=[`LAUNCHER_NAME_MAX`] | [`StopAction`] (#375) |
 //! | 2.. | zero | name | zero |
 //!
 //! `LIST` is answered with one [`LAUNCHER_EVENT_ENTRY`] per listed row, in manifest order, and
@@ -20,7 +20,9 @@
 //! [`LAUNCHER_EVENT_START_RESULT`]. `SYSTEM_STOP` (#373) is answered with one
 //! [`LAUNCHER_EVENT_STOP_RESULT`]; init accepts it only from a connection whose capability
 //! holds `LAUNCH_POWER`, which the kernel's trusted envelope reports, and refuses it otherwise
-//! without closing the connection. Each connection also gets a [`LAUNCHER_EVENT_CHANGED`],
+//! without closing the connection. Its [`StopAction`] says what init does once every service
+//! is down: stay up (the #373 behaviour), or call the kernel's `POWER` (#372) to power the
+//! machine off or reset it. Each connection also gets a [`LAUNCHER_EVENT_CHANGED`],
 //! laid out as an entry, whenever a listed row's state or instance changes, so a client that
 //! listed once stays current. An unknown or malformed request closes the connection.
 //!
@@ -204,6 +206,37 @@ impl StartResult {
     }
 }
 
+/// What init does once a system stop has stopped every service (#375).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopAction {
+    /// Stay up with nothing running, and wait (#373).
+    Stay = 0,
+    /// Power the machine off: `POWER` op `OFF`.
+    PowerOff = 1,
+    /// Reset the machine: `POWER` op `RESET`.
+    Restart = 2,
+}
+
+impl StopAction {
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Stay),
+            1 => Some(Self::PowerOff),
+            2 => Some(Self::Restart),
+            _ => None,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Stay => "stay",
+            Self::PowerOff => "power-off",
+            Self::Restart => "restart",
+        }
+    }
+}
+
 /// Init's answer to a `SYSTEM_STOP` (#373).
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -239,8 +272,8 @@ impl StopResult {
 pub enum LauncherRequest {
     List,
     Start(AppName),
-    /// Stop the whole system (#373); needs `LAUNCH_POWER`.
-    SystemStop,
+    /// Stop the whole system (#373), then do the [`StopAction`] (#375); needs `LAUNCH_POWER`.
+    SystemStop(StopAction),
 }
 
 impl LauncherRequest {
@@ -248,7 +281,10 @@ impl LauncherRequest {
         let mut frame = [0u8; PORT_FRAME_BYTES];
         match self {
             Self::List => frame[0] = LAUNCHER_REQUEST_LIST,
-            Self::SystemStop => frame[0] = LAUNCHER_REQUEST_SYSTEM_STOP,
+            Self::SystemStop(action) => {
+                frame[0] = LAUNCHER_REQUEST_SYSTEM_STOP;
+                frame[1] = *action as u8;
+            }
             Self::Start(name) => {
                 frame[0] = LAUNCHER_REQUEST_START;
                 frame[1] = name.len;
@@ -266,8 +302,10 @@ impl LauncherRequest {
             }
             LAUNCHER_REQUEST_START => AppName::decode(frame[1], &frame[2..]).map(Self::Start),
             LAUNCHER_REQUEST_SYSTEM_STOP => {
-                zero_after(frame, 1)?;
-                Ok(Self::SystemStop)
+                let action =
+                    StopAction::from_u8(frame[1]).ok_or(LauncherFrameError::UnknownValue)?;
+                zero_after(frame, 2)?;
+                Ok(Self::SystemStop(action))
             }
             _ => Err(LauncherFrameError::UnknownKind),
         }
@@ -428,7 +466,9 @@ mod tests {
     fn requests_round_trip() {
         for request in [
             LauncherRequest::List,
-            LauncherRequest::SystemStop,
+            LauncherRequest::SystemStop(StopAction::Stay),
+            LauncherRequest::SystemStop(StopAction::PowerOff),
+            LauncherRequest::SystemStop(StopAction::Restart),
             LauncherRequest::Start(name("terminal")),
             LauncherRequest::Start(AppName::new(&[b'z'; LAUNCHER_NAME_MAX]).unwrap()),
         ] {
@@ -468,11 +508,18 @@ mod tests {
             LauncherRequest::decode(&frame),
             Err(LauncherFrameError::Name)
         );
-        let mut frame = LauncherRequest::SystemStop.encode();
-        frame[1] = 1;
+        let mut frame = LauncherRequest::SystemStop(StopAction::PowerOff).encode();
+        assert_eq!(frame[1], 1);
+        frame[2] = 1;
         assert_eq!(
             LauncherRequest::decode(&frame),
             Err(LauncherFrameError::ReservedNonZero)
+        );
+        let mut frame = LauncherRequest::SystemStop(StopAction::Stay).encode();
+        frame[1] = 3;
+        assert_eq!(
+            LauncherRequest::decode(&frame),
+            Err(LauncherFrameError::UnknownValue)
         );
         let mut frame = [0u8; PORT_FRAME_BYTES];
         frame[0] = 9;

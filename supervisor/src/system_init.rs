@@ -16,7 +16,10 @@
 //! `[INIT] stop <name> ok|timeout|fault service=<id>`: `ok` when it exited by itself,
 //! `timeout` when the kernel (or, as a fallback, init) terminated it at the deadline, `fault`
 //! when it crashed. A crash of any service during the stop is not restarted. After the last row
-//! init logs `[INIT] system stopped` and waits with no deadline; powering off is #372's.
+//! init logs `[INIT] system stopped`. #375: the request carries a [`StopAction`]. With
+//! `Stay` init then waits with no deadline; with `PowerOff` or `Restart` the line names the
+//! action and [`SystemInit::power_action`] tells `bin/init.rs` to call the kernel's `POWER`
+//! (#372). Should that call return, init logs why and waits as for `Stay`.
 //!
 //! #376 liveness: a row whose manifest declares a liveness period is watched from the wake that
 //! sees its instance running. Each health report (a `HealthReported` lifecycle message, from
@@ -30,7 +33,9 @@
 
 use core::fmt::{self, Write};
 
-use clean_slate_native_abi::launcher::{AppEntry, AppName, AppState, StartResult, StopResult};
+use clean_slate_native_abi::launcher::{
+    AppEntry, AppName, AppState, StartResult, StopAction, StopResult,
+};
 use clean_slate_native_abi::service_health::decode_event_status;
 use clean_slate_native_abi::service_stop::{SERVICE_STOP_GRACE_NS, STOP_EXIT_STATUS_DEADLINE};
 use clean_slate_service_fixtures::manifest::{RestartSpec, ServiceSpec, Start};
@@ -158,6 +163,8 @@ struct SystemStop {
     below: usize,
     stopped: usize,
     finished: bool,
+    /// What to do once every row is down (#375).
+    action: StopAction,
 }
 
 pub struct SystemInit<C, D, const N: usize> {
@@ -871,9 +878,31 @@ where
         self.system_stop.is_some_and(|stop| stop.finished)
     }
 
+    /// #375: what init is to do now that a system stop has finished: `Some` only once every
+    /// row is down, and never for [`StopAction::Stay`].
+    pub fn power_action(&self) -> Option<StopAction> {
+        self.system_stop
+            .filter(|stop| stop.finished)
+            .map(|stop| stop.action)
+            .filter(|action| *action != StopAction::Stay)
+    }
+
+    /// #375: the kernel's `POWER` returned, so the machine is still up; init stays, as after a
+    /// `Stay` stop.
+    pub fn power_failed(&mut self, action: StopAction, status: i64) {
+        if let Some(stop) = self.system_stop.as_mut() {
+            stop.action = StopAction::Stay;
+        }
+        let _ = self.emit(format_args!(
+            "[INIT] {} failed status={status}; waiting, no deadline",
+            action.name()
+        ));
+    }
+
     /// #373: stops the system, once. From here on no restart policy fires and no row starts;
-    /// the running rows are stopped in reverse manifest order, one at a time.
-    pub fn request_system_stop(&mut self, now: MonotonicTicks) -> StopResult {
+    /// the running rows are stopped in reverse manifest order, one at a time. Once they are
+    /// all down init does `action` (#375).
+    pub fn request_system_stop(&mut self, now: MonotonicTicks, action: StopAction) -> StopResult {
         if self.system_stop.is_some() {
             let _ = self.emit(format_args!(
                 "[INIT] system stop requested again; already stopping"
@@ -890,9 +919,11 @@ where
             below: N,
             stopped: 0,
             finished: false,
+            action,
         });
         let _ = self.emit(format_args!(
-            "[INIT] system stop requested; stopping {live} services, last first"
+            "[INIT] system stop requested action={} services={live}",
+            action.name()
         ));
         self.advance_system_stop(now);
         StopResult::Accepted
@@ -970,10 +1001,17 @@ where
                     stop.finished = true;
                     stop.below = 0;
                 }
-                let _ = self.emit(format_args!(
-                    "[INIT] system stopped services={}; waiting, no deadline",
-                    stop.stopped
-                ));
+                let _ = match stop.action {
+                    StopAction::Stay => self.emit(format_args!(
+                        "[INIT] system stopped services={}; waiting, no deadline",
+                        stop.stopped
+                    )),
+                    action => self.emit(format_args!(
+                        "[INIT] system stopped services={}; {}",
+                        stop.stopped,
+                        action.name()
+                    )),
+                };
                 return;
             };
             self.begin_stopping(index, now);
@@ -1003,6 +1041,13 @@ where
             service.0
         ));
         if self.supervisor.stop(service).is_err() {
+            // #375: the instance may have ended on its own just before the stop (the terminal's
+            // shell hangs up once the terminal is gone), with its lifecycle message still
+            // queued. Then it is down already, and how it ended is its stop outcome.
+            self.handle_messages(service, now);
+            if !self.stoppable(index) {
+                return;
+            }
             let _ = self.emit(format_args!(
                 "[INIT] stop {} refused service={}; terminating",
                 slot.spec.name(),
@@ -2338,12 +2383,12 @@ pub(crate) mod tests {
             let mut harness = Harness::boot_desktop_settled();
             let from = harness.requests().len();
             assert_eq!(
-                harness.init.request_system_stop(STOP_AT),
+                harness.init.request_system_stop(STOP_AT, StopAction::Stay),
                 StopResult::Accepted
             );
             assert_eq!(
                 harness.lines_with("[INIT] system stop requested"),
-                ["[INIT] system stop requested; stopping 8 services, last first"]
+                ["[INIT] system stop requested action=stay services=8"]
             );
             for (step, service) in REVERSE_DESKTOP.iter().enumerate() {
                 // Init waits for each service before it asks the next one.
@@ -2403,9 +2448,67 @@ pub(crate) mod tests {
         }
 
         #[test]
+        fn a_power_stop_hands_init_its_action_once_every_service_is_down() {
+            for (action, line) in [
+                (
+                    StopAction::PowerOff,
+                    "[INIT] system stopped services=8; power-off",
+                ),
+                (
+                    StopAction::Restart,
+                    "[INIT] system stopped services=8; restart",
+                ),
+            ] {
+                let mut harness = Harness::boot_desktop_settled();
+                assert_eq!(
+                    harness.init.request_system_stop(STOP_AT, action),
+                    StopResult::Accepted
+                );
+                for (step, service) in REVERSE_DESKTOP.iter().enumerate() {
+                    assert_eq!(harness.init.power_action(), None, "step {step}");
+                    harness.end_with(
+                        STOP_AT + (step as u64 + 1) * SECOND,
+                        *service,
+                        LifecycleEventKind::Exited,
+                        0,
+                    );
+                }
+                assert_eq!(harness.lines_with("[INIT] system stopped"), [line]);
+                assert_eq!(harness.init.power_action(), Some(action));
+                // The kernel's `POWER` came back: init stays up.
+                harness.init.power_failed(action, -5);
+                assert_eq!(harness.init.power_action(), None);
+                assert_eq!(
+                    harness.lines_with("failed status=-5"),
+                    [std::format!(
+                        "[INIT] {} failed status=-5; waiting, no deadline",
+                        action.name()
+                    )]
+                );
+                assert_eq!(harness.init.next_deadline(), None);
+            }
+        }
+
+        #[test]
+        fn a_stay_stop_has_no_power_action() {
+            let mut harness = Harness::boot_desktop_settled();
+            harness.init.request_system_stop(STOP_AT, StopAction::Stay);
+            for (step, service) in REVERSE_DESKTOP.iter().enumerate() {
+                harness.end_with(
+                    STOP_AT + (step as u64 + 1) * SECOND,
+                    *service,
+                    LifecycleEventKind::Exited,
+                    0,
+                );
+            }
+            assert!(harness.init.system_stopped());
+            assert_eq!(harness.init.power_action(), None);
+        }
+
+        #[test]
         fn a_service_that_ignores_the_notice_is_logged_as_a_timeout() {
             let mut harness = Harness::boot_desktop_settled();
-            harness.init.request_system_stop(STOP_AT);
+            harness.init.request_system_stop(STOP_AT, StopAction::Stay);
             // The kernel ended the playground at its deadline.
             let deadline = harness.init.next_deadline().expect("a stop deadline");
             harness.end_with(
@@ -2451,7 +2554,7 @@ pub(crate) mod tests {
         fn a_crash_during_the_system_stop_is_not_restarted() {
             let mut harness = Harness::boot_desktop_settled();
             let from = harness.requests().len();
-            harness.init.request_system_stop(STOP_AT);
+            harness.init.request_system_stop(STOP_AT, StopAction::Stay);
             // The playground crashes while it finishes; storage crashes before its turn.
             harness.end_with(
                 STOP_AT + 1,
@@ -2495,11 +2598,13 @@ pub(crate) mod tests {
         fn a_second_request_and_launches_during_the_stop_are_refused() {
             let mut harness = Harness::boot_desktop_settled();
             assert_eq!(
-                harness.init.request_system_stop(STOP_AT),
+                harness.init.request_system_stop(STOP_AT, StopAction::Stay),
                 StopResult::Accepted
             );
             assert_eq!(
-                harness.init.request_system_stop(STOP_AT + 1),
+                harness
+                    .init
+                    .request_system_stop(STOP_AT + 1, StopAction::Stay),
                 StopResult::AlreadyStopping
             );
             harness.end_with(
@@ -2529,12 +2634,12 @@ pub(crate) mod tests {
             harness.report(0, CONSOLE_SERVICE_ID, LifecycleEventKind::Ready);
             let from = harness.requests().len();
             assert_eq!(
-                harness.init.request_system_stop(SECOND),
+                harness.init.request_system_stop(SECOND, StopAction::Stay),
                 StopResult::Accepted
             );
             assert_eq!(
                 harness.lines_with("[INIT] system stop requested"),
-                ["[INIT] system stop requested; stopping 2 services, last first"]
+                ["[INIT] system stop requested action=stay services=2"]
             );
             harness.end_with(
                 2 * SECOND,
@@ -2819,7 +2924,7 @@ pub(crate) mod tests {
             harness.health(3 * SECOND, CONSOLE_SERVICE_ID, HealthStatus::Ok);
             let stop_at = 4 * SECOND;
             assert_eq!(
-                harness.init.request_system_stop(stop_at),
+                harness.init.request_system_stop(stop_at, StopAction::Stay),
                 StopResult::Accepted
             );
             // The audit service, stopped first, takes its whole grace; the console's period

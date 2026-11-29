@@ -14,7 +14,7 @@ use clean_slate_graphics::protocol::Event;
 use clean_slate_graphics::window::WindowHandle;
 use clean_slate_native_abi::launcher::{AppEntry, AppName, AppState, LauncherEvent};
 use clean_slate_ui::icon::Icon;
-use clean_slate_ui::shell::{RailApp, RailApps, RAIL_APPS, RAIL_LABEL_BYTES};
+use clean_slate_ui::shell::{RailApp, RailApps, RailPower, RAIL_APPS, RAIL_LABEL_BYTES};
 
 /// What a rail click asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,6 +28,9 @@ pub enum Action {
     },
     /// Ask init to start the row (`START`).
     Start(AppName),
+    /// The power entry (#375): ask init to stop the system, then power off or restart
+    /// (`SYSTEM_STOP`).
+    Power(RailPower),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,8 +155,11 @@ impl Apps {
     /// What a click on rail slot `slot` asks for: restore and focus the app's minimised
     /// window if it has one, else focus its window if it has one, else start it when init would
     /// (`Idle` or `Down`). A row that is starting or restarting with no window yet asks for
-    /// nothing.
+    /// nothing. A click on a power item (#375) asks for its [`Action::Power`].
     pub fn action(&self, slot: usize) -> Option<Action> {
+        if let Some(power) = RailPower::at(slot) {
+            return Some(Action::Power(power));
+        }
         let row = self.row(slot)?;
         if let Some(window) = self.windows_of(row).find(|w| w.minimized) {
             return Some(Action::Activate {
@@ -310,6 +316,21 @@ mod tests {
             window: Some(window)
         }));
         assert_eq!(apps.rail().selected, Some(0));
+    }
+
+    #[test]
+    fn the_power_items_ask_for_a_system_stop_with_or_without_apps() {
+        for apps in [Apps::new(), listed()] {
+            assert_eq!(
+                apps.action(RailPower::ShutDown.slot()),
+                Some(Action::Power(RailPower::ShutDown))
+            );
+            assert_eq!(
+                apps.action(RailPower::Restart.slot()),
+                Some(Action::Power(RailPower::Restart))
+            );
+        }
+        assert_eq!(Apps::new().action(RAIL_APPS - 1), None);
     }
 
     #[test]

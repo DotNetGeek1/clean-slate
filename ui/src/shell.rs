@@ -150,6 +150,56 @@ pub struct ShellSurface {
 
 /// App slots on the rail: one per launchable manifest row the shell is told about (#237).
 pub const RAIL_APPS: usize = 8;
+/// The power entry at the bottom of the rail (#375): Shut down, then Restart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RailPower {
+    /// Stop every service, then power the machine off.
+    ShutDown,
+    /// Stop every service, then reset the machine.
+    Restart,
+}
+
+impl RailPower {
+    /// Top to bottom.
+    pub const ALL: [Self; RAIL_POWER_ITEMS] = [Self::ShutDown, Self::Restart];
+
+    /// Caption. "Shut down" is one cell wider than a rail caption can be, so the item says
+    /// "Shutdown".
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ShutDown => "Shutdown",
+            Self::Restart => "Restart",
+        }
+    }
+
+    /// Icon.
+    pub const fn icon(self) -> Icon {
+        match self {
+            Self::ShutDown => Icon::Power,
+            Self::Restart => Icon::Restart,
+        }
+    }
+
+    /// Its rail slot: the power items follow the [`RAIL_APPS`] app slots.
+    pub const fn slot(self) -> usize {
+        RAIL_APPS + self as usize
+    }
+
+    /// The power item in rail slot `slot`, if it is one.
+    pub const fn at(slot: usize) -> Option<Self> {
+        match slot.checked_sub(RAIL_APPS) {
+            Some(0) => Some(Self::ShutDown),
+            Some(1) => Some(Self::Restart),
+            _ => None,
+        }
+    }
+}
+
+/// Items of the power entry.
+pub const RAIL_POWER_ITEMS: usize = 2;
+/// Rail slots: the app slots, then the power items.
+pub const RAIL_SLOTS: usize = RAIL_APPS + RAIL_POWER_ITEMS;
+
 /// Longest rail caption, in bytes (a launcher name is at most 32).
 pub const RAIL_LABEL_BYTES: usize = 32;
 
@@ -231,42 +281,71 @@ pub struct RailLayout {
     pub brand: Rect,
     /// App slots, top to bottom.
     pub items: [Rect; RAIL_APPS],
+    /// The power entry's items (#375), in [`RailPower::ALL`] order, at the bottom of the rail.
+    /// App slots stop above them; one that does not fit is empty.
+    pub power: [Rect; RAIL_POWER_ITEMS],
 }
 
 impl RailLayout {
     /// Layout for a rail of `bounds`.
     pub fn compute(theme: &Theme, bounds: Rect) -> Self {
         let m = theme.shell;
-        let (brand, rest) = bounds.split_top(m.rail_brand_height);
-        let mut items = [Rect {
+        let empty = Rect {
             x: 0,
             y: 0,
             width: 0,
             height: 0,
-        }; RAIL_APPS];
-        let mut column = Flow::column(rest, m.rail_item_gap);
+        };
+        let (brand, rest) = bounds.split_top(m.rail_brand_height);
+        // The power items sit on the rail's bottom edge, one gap apart, with a gap below.
+        let power_height = (m.rail_item_height + m.rail_item_gap) * RAIL_POWER_ITEMS as u32;
+        let power_height = power_height.min(rest.height);
+        let (apps_area, power_area) = rest.split_top(rest.height - power_height);
+        let mut power = [empty; RAIL_POWER_ITEMS];
+        let mut column = Flow::column(power_area, m.rail_item_gap);
+        for slot in &mut power {
+            *slot = column.next(m.rail_item_height);
+        }
+        let mut items = [empty; RAIL_APPS];
+        let mut column = Flow::column(apps_area, m.rail_item_gap);
         for slot in &mut items {
             *slot = column.next(m.rail_item_height);
+            // A clipped slot would be a sliver of a button: leave it out.
+            if slot.height < m.rail_item_height {
+                *slot = empty;
+            }
         }
         Self {
             bounds,
             brand,
             items,
+            power,
         }
     }
 
-    /// Slot under `p`, among the first `count`.
+    /// Slot under `p`: one of the first `count` app slots, or a power item
+    /// ([`RailPower::slot`]).
     pub fn hit(&self, p: Point, count: usize) -> Option<usize> {
+        let hit = |r: &Rect| !r.is_empty() && r.contains(p);
         self.items
             .iter()
             .take(count)
-            .position(|r| !r.is_empty() && r.contains(p))
+            .position(hit)
+            .or_else(|| self.power.iter().position(hit).map(|i| RAIL_APPS + i))
     }
 
-    /// Rect of slot `index`.
+    /// Rect of slot `index`: an app slot below [`RAIL_APPS`], a power item from there on.
     pub fn item(&self, index: usize) -> Option<Rect> {
-        self.items.get(index).copied()
+        match RailPower::at(index) {
+            Some(power) => Some(self.power[power as usize]),
+            None => self.items.get(index).copied(),
+        }
     }
+}
+
+/// Keyboard focus order over `count` apps: the apps, then the power items.
+fn focus_order(count: usize) -> impl Iterator<Item = usize> + Clone {
+    (0..count.min(RAIL_APPS)).chain(RAIL_APPS..RAIL_SLOTS)
 }
 
 /// Rail input in rail-surface-local coordinates, as the compositor delivers it.
@@ -342,17 +421,28 @@ impl RailState {
                 }
                 self.pressed = None;
             }
-            RailInput::FocusNext if count > 0 => {
-                self.focused = Some(self.focused.map_or(0, |i| (i + 1) % count));
+            RailInput::FocusNext | RailInput::FocusPrevious => {
+                let order = focus_order(count);
+                let len = order.clone().count();
+                let at = self
+                    .focused
+                    .and_then(|focused| order.clone().position(|i| i == focused));
+                let next = match (input, at) {
+                    (RailInput::FocusNext, Some(at)) => (at + 1) % len,
+                    (RailInput::FocusNext, None) => 0,
+                    (_, Some(at)) => (at + len - 1) % len,
+                    (_, None) => len - 1,
+                };
+                self.focused = order.clone().nth(next);
             }
-            RailInput::FocusPrevious if count > 0 => {
-                self.focused = Some(self.focused.map_or(count - 1, |i| (i + count - 1) % count));
+            RailInput::Activate => {
+                activated = self
+                    .focused
+                    .filter(|&i| i < count || RailPower::at(i).is_some());
             }
-            RailInput::FocusNext | RailInput::FocusPrevious => {}
-            RailInput::Activate => activated = self.focused.filter(|&i| i < count),
         }
         let mut damage = Damage::new();
-        for index in 0..RAIL_APPS {
+        for index in 0..RAIL_SLOTS {
             if before.widget_state(index) != self.widget_state(index) {
                 if let Some(r) = layout.item(index) {
                     damage.add(r);
@@ -362,10 +452,10 @@ impl RailState {
         RailUpdate { damage, activated }
     }
 
-    /// Drops references to slots at or past `count` (apps went away).
+    /// Drops references to app slots at or past `count` (apps went away); the power items stay.
     fn clamp(&mut self, count: usize) {
         for slot in [&mut self.hovered, &mut self.pressed, &mut self.focused] {
-            if slot.is_some_and(|i| i >= count) {
+            if slot.is_some_and(|i| i >= count && i < RAIL_APPS) {
                 *slot = None;
             }
         }
@@ -590,6 +680,18 @@ impl<'t> Shell<'t> {
                 minimized: app.minimized,
             }
             .paint(canvas, style, slot, self.state.widget_state(index));
+        }
+        for power in RailPower::ALL {
+            let slot = self.rail.power[power as usize];
+            if slot.is_empty() {
+                continue;
+            }
+            RailItem::new(power.icon(), power.label()).paint(
+                canvas,
+                style,
+                slot,
+                self.state.widget_state(power.slot()),
+            );
         }
     }
 }

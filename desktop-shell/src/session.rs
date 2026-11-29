@@ -12,6 +12,7 @@
 //!                     and committed with exactly those Damage rects
 //! any phase        -> WindowAdded/Removed/Focused and launcher events -> the rail's apps
 //! rail click       -> ActivateWindow (app has a window) or a launcher START (it is not running)
+//! power click      -> a launcher SYSTEM_STOP with power-off or restart (#375)
 //! OutputChanged    -> (once running and nothing is retiring) Shell::new(new size), allocate
 //!                     the other buffer set, RegisterBuffer each in turn, then repaint, Attach
 //!                     and Commit both surfaces at once; each old buffer is unregistered once
@@ -36,7 +37,9 @@ use clean_slate_graphics::role::SurfaceRole;
 use clean_slate_graphics::{Fixed24_8, Point};
 use clean_slate_native_abi::launcher::{AppName, LauncherEvent};
 use clean_slate_raster::Canvas;
-use clean_slate_ui::shell::{RailInput, Shell, ShellConfig, ShellSurface, ShellSurfaceKind};
+use clean_slate_ui::shell::{
+    RailInput, RailPower, Shell, ShellConfig, ShellSurface, ShellSurfaceKind,
+};
 
 use crate::apps::{Action, Apps};
 use clean_slate_ui::surface::{self, Damage};
@@ -198,6 +201,8 @@ pub struct ShellSession {
     acted: Option<Action>,
     /// A start the binary still has to send to init's launcher.
     launch: Option<AppName>,
+    /// A power request (#375) the binary still has to send to init's launcher.
+    power: Option<RailPower>,
     stats: SessionStats,
 }
 
@@ -257,6 +262,7 @@ impl ShellSession {
             apps: Apps::new(),
             acted: None,
             launch: None,
+            power: None,
             stats: SessionStats {
                 events: 0,
                 commits: 0,
@@ -333,6 +339,12 @@ impl ShellSession {
     /// The app a rail click asked init to start; the binary sends the launcher's `START`.
     pub fn take_launch(&mut self) -> Option<AppName> {
         self.launch.take()
+    }
+
+    /// The power item a rail click chose (#375); the binary sends the launcher's
+    /// `SYSTEM_STOP` with its action.
+    pub fn take_power(&mut self) -> Option<RailPower> {
+        self.power.take()
     }
 
     /// Sends `Hello`, asking for the window list (#237), which the compositor grants because
@@ -675,6 +687,10 @@ impl ShellSession {
             }
             Action::Start(name) => {
                 self.launch = Some(name);
+                Outcome::Continue
+            }
+            Action::Power(power) => {
+                self.power = Some(power);
                 Outcome::Continue
             }
         }

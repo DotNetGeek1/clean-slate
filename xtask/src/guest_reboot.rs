@@ -72,6 +72,13 @@ impl GuestRebootDetector {
     /// Fails unless an earlier [`observe`](Self::observe) saw the kernel boot banner. Lanes call it
     /// before reporting a pass, so a kernel that no longer prints the banner cannot blind the
     /// detector without failing every lane.
+    /// A reset the lane asked for (#375): the transcript from `from` on is a new boot, so its
+    /// kernel banner is the one later output is checked against.
+    pub(crate) fn rearm(&mut self, from: usize) {
+        self.scanned = from;
+        self.kernel_banner_end = None;
+    }
+
     pub(crate) fn require_kernel_banner(&self) -> Result<(), String> {
         if self.kernel_banner_end.is_some() {
             return Ok(());
@@ -117,6 +124,19 @@ mod tests {
         }
         assert_eq!(whole, per_byte, "whole and per-byte observation disagree");
         whole
+    }
+
+    #[test]
+    fn a_rearmed_detector_takes_the_next_boot_as_the_first() {
+        let first = format!("{FIRMWARE}{KERNEL}[SYS ] ready\n");
+        let mut detector = GuestRebootDetector::default();
+        assert_eq!(detector.observe(first.as_bytes()), None);
+        detector.rearm(first.len());
+        let both = format!("{first}{FIRMWARE}{KERNEL}[SYS ] ready again\n");
+        assert_eq!(detector.observe(both.as_bytes()), None);
+        assert_eq!(detector.require_kernel_banner(), Ok(()));
+        let third = format!("{both}{KERNEL}");
+        assert!(detector.observe(third.as_bytes()).is_some());
     }
 
     #[test]

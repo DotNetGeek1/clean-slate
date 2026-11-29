@@ -55,9 +55,18 @@ pub(crate) fn run() -> Result<(), XtaskError> {
 }
 
 /// `qemu` without `-no-reboot`, so a guest reset boots again in the same QEMU session.
-fn without_no_reboot(qemu: &Command) -> Command {
+pub(crate) fn without_no_reboot(qemu: &Command) -> Command {
     let mut rebooting = Command::new(qemu.get_program());
     rebooting.args(qemu.get_args().filter(|arg| *arg != "-no-reboot"));
+    for (key, value) in qemu.get_envs() {
+        match value {
+            Some(value) => rebooting.env(key, value),
+            None => rebooting.env_remove(key),
+        };
+    }
+    if let Some(dir) = qemu.get_current_dir() {
+        rebooting.current_dir(dir);
+    }
     rebooting
 }
 

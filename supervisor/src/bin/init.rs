@@ -6,17 +6,20 @@
 //! message and the port's wake binding two more for launcher requests and notices, so it wakes
 //! only for one of those or for the next ready deadline or retry, never on a polling timer.
 //! After a wake it drains pending lifecycle messages with non-blocking `LIFECYCLE_WAIT`s, then
-//! the port. The kernel treats init's death as fatal, so any failure of the wait or the clock
+//! the port. Once a system stop with a power action has stopped every service, init calls the
+//! kernel's `POWER` (#375). The kernel treats init's death as fatal, so any failure of the wait or the clock
 //! ends in `ud2`.
 
 #![no_std]
 #![no_main]
 
+use clean_slate_native_abi::launcher::StopAction;
 use clean_slate_native_abi::lifecycle::{
     decode_wait_result, LifecycleWait, LIFECYCLE_WAIT_OP_BIND_WAKE, LIFECYCLE_WAIT_OP_WAIT,
     SYSCALL_NR_LIFECYCLE_WAIT,
 };
 use clean_slate_native_abi::port::PORT_FRAME_BYTES;
+use clean_slate_native_abi::power::{POWER_OP_OFF, POWER_OP_RESET, SYSCALL_NR_POWER};
 use clean_slate_native_abi::service_ready::ServiceReadyResult;
 use clean_slate_native_abi::status::STATUS_EBADF;
 use clean_slate_native_abi::ConnectionId;
@@ -199,7 +202,25 @@ pub extern "C" fn _start() -> ! {
         }
         report_usage_once_settled(&mut init, &mut first_snapshot, bootstrap.self_pid);
         launcher.publish_changes(&init, &mut server);
+        if let Some(action) = init.power_action() {
+            power(&mut init, action, bootstrap.power_capability);
+        }
     }
+}
+
+/// #375: every service is down after a system stop that asked for `action`; the kernel's
+/// `POWER` (#372) does not return when it works. When it does return, init says why and stays.
+fn power<C, D, const N: usize>(init: &mut SystemInit<C, D, N>, action: StopAction, capability: u64)
+where
+    C: clean_slate_supervisor::LifecycleControl,
+    D: DiagnosticSink,
+{
+    let op = match action {
+        StopAction::Restart => POWER_OP_RESET,
+        StopAction::PowerOff | StopAction::Stay => POWER_OP_OFF,
+    };
+    let raw = Kernel.syscall(SYSCALL_NR_POWER, [op, capability, 0, 0, 0, 0]);
+    init.power_failed(action, raw as i64);
 }
 
 /// The first time boot has settled: a second snapshot and the summary of both (#379).
