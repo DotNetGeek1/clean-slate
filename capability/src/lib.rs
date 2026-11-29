@@ -5,6 +5,8 @@
 
 #![cfg_attr(not(test), no_std)]
 
+/// Privacy-ledger access records (#407).
+pub mod access;
 mod audit;
 /// M6.7 bounded audit ring (lane-owned).
 pub mod audit_log;
@@ -23,6 +25,7 @@ mod rights;
 mod state;
 mod table;
 
+pub use access::{AccessRecord, NetAccessPhase, NetCloseBytes, NetLookup};
 pub use audit::{
     authorize_audited, event_for, format_audit_line, AuditEvent, AuditKind, AuditOutcome,
     AuditSink, NetDestination, NetTransport, NullAuditSink, PolicyRefusal, AUDIT_EVENT_SIZE_BYTES,

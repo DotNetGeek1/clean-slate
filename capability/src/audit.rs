@@ -27,6 +27,10 @@ pub enum AuditKind {
     /// Synthetic, produced only by a read: sequences `sequence ..` are gone and
     /// `resource_id` says how many. Never stored in the ring.
     Lost = 6,
+    /// An allowed access a serving service reported for the privacy ledger (#407): a network
+    /// connection or lookup (#408), a file access (#409). Its fields are laid out by
+    /// [`crate::AccessRecord`]. Never merged by the ring.
+    Access = 7,
 }
 
 impl AuditKind {
@@ -39,6 +43,7 @@ impl AuditKind {
             4 => Some(Self::Drop),
             5 => Some(Self::Inherit),
             6 => Some(Self::Lost),
+            7 => Some(Self::Access),
             _ => None,
         }
     }
@@ -52,6 +57,7 @@ impl AuditKind {
             Self::Drop => "drop",
             Self::Inherit => "inherit",
             Self::Lost => "lost",
+            Self::Access => "access",
         }
     }
 }
@@ -446,6 +452,9 @@ pub fn format_audit_line(event: &AuditEvent, f: &mut impl core::fmt::Write) -> c
         f.write_str(" missing=")?;
         return write_u64(event.resource_id, f);
     }
+    if let Some(access) = crate::AccessRecord::from_event(event) {
+        return access.write_to(f);
+    }
     f.write_str(" actor=")?;
     write_u64(event.actor.0, f)?;
     f.write_str(" class=")?;
@@ -482,7 +491,7 @@ pub fn format_audit_line(event: &AuditEvent, f: &mut impl core::fmt::Write) -> c
     write_u64(event.timestamp_ns, f)
 }
 
-fn write_u64(value: u64, f: &mut impl core::fmt::Write) -> core::fmt::Result {
+pub(crate) fn write_u64(value: u64, f: &mut impl core::fmt::Write) -> core::fmt::Result {
     let mut buf = [0u8; 20];
     let mut index = buf.len();
     let mut remaining = value;
