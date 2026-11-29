@@ -726,14 +726,20 @@ pub(crate) fn on_network_instance_registered(generation: u64) {
     });
 }
 
-/// The network instance went away: revoke every entitlement holder's client capability.
-pub(crate) fn on_network_instance_gone() {
-    let revoked = revoke_entitled_client_capabilities_in(unsafe { capability_space_mut() });
+/// The network instance went away: revoke every entitlement holder's client capability, then
+/// call `revoked` with each entitlement holder, whose client capability is now gone.
+pub(crate) fn on_network_instance_gone(mut revoked_holder: impl FnMut(HolderId)) {
+    let table = unsafe { capability_space_mut() };
+    let (holders, count) = entitlement_holders(table);
+    let revoked = revoke_entitled_client_capabilities_in(table);
     if revoked > 0 {
         kernel_log_fmt(format_args!(
             "[CAP ] net client revoked count={} reason=instance-gone\n",
             revoked
         ));
+    }
+    for &holder in &holders[..count] {
+        revoked_holder(holder);
     }
 }
 

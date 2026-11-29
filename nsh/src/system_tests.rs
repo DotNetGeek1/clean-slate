@@ -150,7 +150,8 @@ fn urls_split_into_host_port_and_path() {
     );
     assert!(parse_url("https://example.test/").is_err());
     assert!(parse_url("http://:80/").is_err());
-    assert!(parse_url("http://host:0/").is_err());
+    assert_eq!(parse_url("http://host:0/").map(|url| url.port), Ok(0));
+    assert!(parse_url("http://host:65536/").is_err());
     assert!(parse_url("http://host:99999/").is_err());
     assert!(parse_url("http://ho st/").is_err());
     assert_eq!(parse_ip("10.0.2.2"), Some([10, 0, 2, 2]));
@@ -229,6 +230,24 @@ fn fetch_reports_bad_urls_statuses_and_unreachable_hosts() {
     let (out, status) = run(&mut sys, "fetch http://10.0.0.7/");
     assert_eq!(status, 1);
     assert!(out.starts_with("nsh: fetch: not permitted"), "{out}");
+    // Port 0 is the policy's to refuse (`test-system`, #405), not the parser's.
+    sys.net_deny(NetAddr::new([10, 0, 0, 7], 0));
+    let (out, status) = run(&mut sys, "fetch http://10.0.0.7:0/");
+    assert_eq!(status, 1);
+    assert!(out.starts_with("nsh: fetch: not permitted"), "{out}");
+}
+
+#[test]
+fn a_fetch_whose_network_service_goes_away_says_so() {
+    let mut sys = networked();
+    // A peer that takes the request and never answers, as `test-system`'s hold port does.
+    let peer = NetAddr::new([10, 0, 0, 8], 4003);
+    sys.net_tcp_peer(peer, usize::MAX, b"", false);
+    sys.net_lose_instance_during_next_wait();
+    assert_eq!(
+        run(&mut sys, "fetch http://10.0.0.8:4003/"),
+        ("nsh: fetch: the network service went away\n".into(), 1)
+    );
 }
 
 #[test]

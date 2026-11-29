@@ -756,6 +756,38 @@ impl NetBridge {
         }
     }
 
+    /// #405: `pid`'s client capability was revoked with the instance that went away, and no
+    /// later instance knows the sessions its requests name. Fails each request still waiting
+    /// for service with `NetworkError::Reset`, as [`Self::shutdown_service`] does, and wakes its
+    /// waiter: the wait then fails its capability check at once, instead of waiting for the next
+    /// instance to answer for a session it never had. The failed request stays for the client
+    /// to poll or discard with its reissued capability. Returns the number failed.
+    pub fn fail_requests_of_revoked_client(&mut self, pid: u64) -> usize {
+        let mut failed = 0usize;
+        for slot in &mut self.slots {
+            if slot.client.pid != pid
+                || !matches!(
+                    slot.state,
+                    ClientSlotState::Pending | ClientSlotState::InService
+                )
+            {
+                continue;
+            }
+            if slot.discard_result {
+                slot.release();
+                continue;
+            }
+            slot.response = NetworkResponse::Error {
+                code: clean_slate_network::error::NetworkError::Reset.code(),
+            };
+            slot.response_payload_len = 0;
+            slot.state = ClientSlotState::Done;
+            crate::service::net_request_wake::notify_net_request_complete(slot.request_id);
+            failed += 1;
+        }
+        failed
+    }
+
     pub fn service_next(&mut self) -> Option<(u64, NetworkRequest, u32, TrustedCaller)> {
         let index = self
             .slots
@@ -1027,7 +1059,15 @@ pub(crate) fn recover_net_queue_for_service_holder_exit(service_pid: u64) {
 /// failed or requeued the instance's requests, so a lost socket's requests can be freed.
 fn on_service_instance_gone() {
     crate::process::linux_socket::on_network_instance_gone();
-    crate::capability::network::on_network_instance_gone();
+    let mut failed = 0usize;
+    crate::capability::network::on_network_instance_gone(|holder| {
+        failed += net_bridge_mut().fail_requests_of_revoked_client(holder.0);
+    });
+    if failed > 0 {
+        kernel_log_fmt(format_args!(
+            "[NET ] client requests reset count={failed} reason=instance-gone\n"
+        ));
+    }
 }
 
 pub(crate) fn reclaim_net_requests_for_holder(pid: u64) -> usize {
@@ -1212,6 +1252,40 @@ mod tests {
             consume_pending_wake_for_tests(WaitKey(0x55 << 56)),
             "the net service's WAIT_WORK wake was dropped"
         );
+    }
+
+    /// #405: a revoked client's requests fail with a reset when its instance goes, whether queued
+    /// or requeued from service, and stay for it to poll; other clients' requests and results
+    /// the client already discarded are not reported to it.
+    #[test]
+    fn a_revoked_clients_requests_fail_with_a_reset_and_wait_for_its_poll() {
+        let mut bridge = NetBridge::new();
+        bridge.register_service_instance(10, 1, 3);
+        let served = bridge.submit(20, 20, 1, &open_wire(), &[]).unwrap();
+        let (taken, ..) = bridge.service_next().unwrap();
+        assert_eq!(taken, served);
+        let queued = bridge.submit(20, 20, 1, &open_wire(), &[]).unwrap();
+        let discarded = bridge.submit(20, 20, 1, &open_wire(), &[]).unwrap();
+        bridge.discard_result(20, 20, 1, discarded).unwrap();
+        let other = bridge.submit(21, 21, 1, &open_wire(), &[]).unwrap();
+        // The instance faults: what it had in service goes back to the queue first.
+        assert_eq!(bridge.requeue_in_service(), 1);
+        bridge.unbind_service_pid();
+
+        assert_eq!(bridge.fail_requests_of_revoked_client(20), 2);
+        let mut payload = [0u8; 64];
+        for id in [served, queued] {
+            assert_eq!(bridge.request_done(20, 20, 1, id), Ok(true));
+            assert_eq!(
+                bridge.poll(20, 20, 1, id, &mut payload),
+                Ok(NetworkResponse::Error {
+                    code: clean_slate_network::error::NetworkError::Reset.code()
+                })
+            );
+        }
+        assert!(bridge.request_done(20, 20, 1, discarded).is_err());
+        assert_eq!(bridge.request_done(21, 21, 1, other), Ok(false));
+        assert_eq!(bridge.fail_requests_of_revoked_client(20), 0);
     }
 
     fn drain_exits(bridge: &mut NetBridge, service_pid: u64) -> Vec<TrustedCaller> {

@@ -25,7 +25,7 @@ use clean_slate_native_abi::net::{
     NET_SUBOP_DISCARD, NET_SUBOP_POLL, NET_SUBOP_SUBMIT, NET_SUBOP_WAIT,
     SYSCALL_NR_NETWORK_CAPABILITY, SYSCALL_NR_NETWORK_REQUEST,
 };
-use clean_slate_native_abi::status::STATUS_EINVAL;
+use clean_slate_native_abi::status::{STATUS_EACCES, STATUS_EINVAL};
 
 pub use clean_slate_native_abi::net::{NetAddr, NetAppStats, NET_MAX_HOSTNAME_BYTES};
 
@@ -80,6 +80,19 @@ impl Client {
             [NET_SUBOP_WAIT, self.0, id, deadline.raw(), 0, 0],
         )
         .map(|_| ())
+        .map_err(|error| self.revoked_as_gone(sys, error))
+    }
+
+    /// `error` from waiting on or polling a request this capability submitted. The capability
+    /// passed the kernel's check at submit, so a refusal now means the kernel revoked it, which
+    /// it does when the network service instance goes away, failing what the instance had
+    /// (#405): that is [`Error::Gone`], as for any socket of a gone instance. A refusal while
+    /// this is still the current capability stays what it is.
+    fn revoked_as_gone<S: Syscalls>(self, sys: &mut S, error: Error) -> Error {
+        match error {
+            Error::Failed(STATUS_EACCES) if Self::get(sys) != Ok(self) => Error::Gone,
+            other => other,
+        }
     }
 
     /// Takes the completed `id`'s response, its payload copied into `out`.
@@ -95,7 +108,8 @@ impl Client {
                 out.as_mut_ptr() as u64,
                 out.len() as u64,
             ],
-        )?;
+        )
+        .map_err(|error| self.revoked_as_gone(sys, error))?;
         match NetResponse::decode(&frame) {
             Ok(NetResponse::Error { code }) => Err(Error::from_status(net_error_status(code))),
             Ok(response) => Ok(response),

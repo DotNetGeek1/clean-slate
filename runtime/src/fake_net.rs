@@ -96,6 +96,8 @@ pub(crate) struct FakeNet {
     closed_sent: Vec<(NetAddr, Vec<u8>)>,
     /// `STATS` rows and untracked count; `None` while the capability has no `NET_STATS`.
     stats: Option<(Vec<NetAppStats>, u32)>,
+    /// The next `WAIT` loses the instance under it.
+    lose_on_wait: bool,
 }
 
 fn session_of(frame: &[u8; NET_FRAME_BYTES]) -> u64 {
@@ -190,6 +192,30 @@ impl FakeNet {
         }
     }
 
+    /// The service instance goes away while the client waits on a receive or accept, as the kernel
+    /// handles it (#405): the client capability is revoked, and the client's outstanding
+    /// requests fail with a reset, waking the wait, which then fails its capability check.
+    pub(crate) fn lose_instance_during_next_wait(&mut self) {
+        self.lose_on_wait = true;
+    }
+
+    /// Whether a wait on `id` would block: an unanswered receive or accept.
+    fn would_block(&self, id: u64) -> bool {
+        self.requests.iter().any(|(at, request)| {
+            *at == id && matches!(request, Request::Receive { .. } | Request::Accept { .. })
+        })
+    }
+
+    fn lose_instance(&mut self) {
+        self.generation += 1;
+        self.handle = None;
+        for (_, request) in &mut self.requests {
+            if let Request::Receive { .. } | Request::Accept { .. } = request {
+                *request = error(NET_ERROR_RESET);
+            }
+        }
+    }
+
     /// Everything sent to `addr`, on closed sessions first.
     pub(crate) fn sent_to(&self, addr: NetAddr) -> Vec<u8> {
         let closed = self
@@ -250,6 +276,11 @@ impl FakeNet {
                 self.next_request += 1;
                 self.requests.push((self.next_request, request));
                 self.next_request
+            }
+            NET_SUBOP_WAIT if self.lose_on_wait && self.would_block(args[2]) => {
+                self.lose_on_wait = false;
+                self.lose_instance();
+                STATUS_EACCES
             }
             NET_SUBOP_WAIT => {
                 self.advance();

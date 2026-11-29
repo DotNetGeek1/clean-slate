@@ -225,6 +225,33 @@ fn a_service_restart_makes_open_sockets_gone() {
     assert!(again.is_ok(), "a new stream uses the new capability");
 }
 
+#[test]
+fn a_read_whose_instance_goes_away_is_gone() {
+    let mut sys = kernel();
+    sys.net_tcp_peer(WEB, usize::MAX, b"", false);
+    let mut stream = TcpStream::connect(&mut sys, WEB, SOON).unwrap();
+    let mut out = [0u8; 4];
+    sys.net_lose_instance_during_next_wait();
+    assert_eq!(
+        stream.read(&mut sys, &mut out, SOON),
+        Err(Error::Gone),
+        "the capability revoked under the wait is the instance going, not a refusal"
+    );
+    assert_eq!(
+        TcpStream::connect(&mut sys, WEB, SOON).err(),
+        Some(Error::Failed(STATUS_EACCES)),
+        "until an instance registers there is no capability to connect with"
+    );
+    sys.net_grant(HANDLE + 1);
+    assert_eq!(
+        stream.read(&mut sys, &mut out, SOON),
+        Err(Error::Failed(STATUS_ECONNRESET)),
+        "the failed receive is still there for the reissued capability"
+    );
+    stream.close(&mut sys);
+    assert_eq!(sys.net_outstanding_requests(), 0);
+}
+
 const LISTEN_PORT: u16 = 7000;
 const VISITOR: NetAddr = NetAddr::new([10, 0, 2, 2], 51_000);
 
