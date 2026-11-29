@@ -1,0 +1,338 @@
+//! #410: keeps the ledger index ([`crate::ledger`]) on disk, in step with the hash chain.
+//!
+//! The index lives in the audit store's entry [`LEDGER_INDEX_NAME`]. Its header names the chain
+//! position it summarises: a segment, how many of that segment's records it has read, and the
+//! chain hash of the last of them. At open:
+//!
+//! - an index whose position is the chain's head is used as it is;
+//! - one whose position is a record the store still keeps (in `audit.old` or `audit.log`) is
+//!   caught up by reading the records after it, as after a crash between a drain and the
+//!   index write that would have followed it;
+//! - anything else (no index, one that does not decode, one behind both kept segments or not
+//!   on the chain at all) is rebuilt from every record the store keeps.
+//!
+//! The service then adds each drain's kept records as it persists them, and writes the slots
+//! that changed, with the header, at most once per [`LEDGER_WRITE_PERIOD_DRAINS`] drains and
+//! when it stops. A crash in between costs nothing but the catch-up at the next open.
+//!
+//! An index rebuilt from the chain holds only what the chain still keeps: the store keeps the
+//! newest two segments (4094 records), and the index keeps what it summarised before that.
+
+use clean_slate_native_abi::status::STATUS_ENOENT;
+use clean_slate_runtime::storage::{Directory, Entry, Object};
+use clean_slate_runtime::{Error, Syscalls};
+
+use crate::audit_store::{
+    ChainHash, SegmentHeader, AUDIT_LOG_NAME, AUDIT_OLD_NAME, AUDIT_STORE_BLOCK_BYTES,
+};
+use crate::ledger::{
+    AppSummary, LedgerHeader, LedgerIndex, LEDGER_APP_BLOCK_BYTES, LEDGER_HEADER_BYTES,
+    LEDGER_INDEX_BYTES, LEDGER_INDEX_NAME, LEDGER_MAX_APPS,
+};
+
+/// Drains between index writes while records keep coming (the drain period is one second).
+pub const LEDGER_WRITE_PERIOD_DRAINS: u32 = 10;
+
+/// Blocks read per storage request while replaying the chain.
+const REPLAY_BLOCKS: usize = 4;
+
+/// How [`LedgerStore::open`] got its index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LedgerSource {
+    /// The index on disk was at the chain's head.
+    Index,
+    /// The index on disk was behind; this many records were added to it.
+    CaughtUp(u64),
+    /// The index was missing or did not match the chain; it was rebuilt from this many records.
+    Rebuilt(u64),
+}
+
+/// Where in the chain the index has read through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChainPosition {
+    pub segment: u64,
+    pub records: u64,
+    pub head: ChainHash,
+}
+
+impl ChainPosition {
+    pub const fn of(header: &SegmentHeader) -> Self {
+        Self {
+            segment: header.segment,
+            records: header.records,
+            head: header.head,
+        }
+    }
+}
+
+/// The index's entry, open for writing.
+#[derive(Debug)]
+pub struct LedgerStore {
+    directory: Directory,
+    slot: usize,
+    object: Object,
+    written: Option<ChainPosition>,
+    drains: u32,
+}
+
+impl LedgerStore {
+    /// Opens the index in `directory`, loading it into `index` and bringing it to the chain's
+    /// head `chain` (the current segment's header, as `AuditStore::open` left it), then writes
+    /// it if anything changed. Fails only when storage does.
+    pub fn open<S: Syscalls>(
+        sys: &mut S,
+        directory: Directory,
+        chain: &SegmentHeader,
+        index: &mut LedgerIndex,
+    ) -> Result<(Self, LedgerSource), Error> {
+        let entry = directory.create(sys, LEDGER_INDEX_NAME)?;
+        let mut store = Self {
+            directory,
+            slot: entry.slot,
+            object: entry.object,
+            written: None,
+            drains: 0,
+        };
+        let loaded = load(sys, &entry, index)?;
+        let head = ChainPosition::of(chain);
+        if loaded == Some(head) {
+            store.written = loaded;
+            return Ok((store, LedgerSource::Index));
+        }
+        let segments = kept_segments(sys, directory)?;
+        let start = loaded.and_then(|position| find(sys, &segments, position).transpose());
+        let source = match start {
+            Some(Ok(start)) => LedgerSource::CaughtUp(replay(sys, &segments, start, index)?),
+            Some(Err(error)) => return Err(error),
+            None => {
+                index.clear();
+                LedgerSource::Rebuilt(replay(sys, &segments, (0, 0), index)?)
+            }
+        };
+        index.finish();
+        store.write(sys, index, head)?;
+        Ok((store, source))
+    }
+
+    /// After a drain persisted records up to `chain`: writes the index when
+    /// [`LEDGER_WRITE_PERIOD_DRAINS`] drains have passed since it last changed on disk, or at
+    /// once when `now`.
+    pub fn after_drain<S: Syscalls>(
+        &mut self,
+        sys: &mut S,
+        index: &mut LedgerIndex,
+        chain: &SegmentHeader,
+        now: bool,
+    ) -> Result<bool, Error> {
+        let head = ChainPosition::of(chain);
+        if self.written == Some(head) {
+            self.drains = 0;
+            return Ok(false);
+        }
+        self.drains += 1;
+        if !now && self.drains < LEDGER_WRITE_PERIOD_DRAINS {
+            return Ok(false);
+        }
+        self.write(sys, index, head)?;
+        Ok(true)
+    }
+
+    /// Writes every changed slot and the header naming `head`, and commits them together.
+    fn write<S: Syscalls>(
+        &mut self,
+        sys: &mut S,
+        index: &mut LedgerIndex,
+        head: ChainPosition,
+    ) -> Result<(), Error> {
+        // A first write fills every slot, so the entry has its whole length.
+        let dirty = if self.written.is_none() {
+            index.take_dirty();
+            u32::MAX
+        } else {
+            index.take_dirty()
+        };
+        let mut block = [0u8; LEDGER_APP_BLOCK_BYTES];
+        for slot in 0..LEDGER_MAX_APPS {
+            if dirty & (1 << slot) == 0 {
+                continue;
+            }
+            index.slot(slot).encode(&mut block);
+            self.object.write_at(sys, block_offset(slot), &block)?;
+        }
+        let header = LedgerHeader {
+            segment: head.segment,
+            records: head.records,
+            apps_rolled: index.apps_rolled,
+            app_count: index.apps().len() as u64,
+            head: head.head,
+        };
+        self.object.write_at(sys, 0, &header.encode())?;
+        self.directory
+            .set_len(sys, self.slot, LEDGER_INDEX_BYTES as u64)?;
+        self.written = Some(head);
+        self.drains = 0;
+        Ok(())
+    }
+}
+
+const fn block_offset(slot: usize) -> u64 {
+    (LEDGER_HEADER_BYTES + slot * LEDGER_APP_BLOCK_BYTES) as u64
+}
+
+/// Loads the index in `entry` into `index` and returns the position it names, or `None` (and
+/// an empty `index`) when there is no whole index that decodes.
+fn load<S: Syscalls>(
+    sys: &mut S,
+    entry: &Entry,
+    index: &mut LedgerIndex,
+) -> Result<Option<ChainPosition>, Error> {
+    *index = LedgerIndex::new();
+    if entry.len != LEDGER_INDEX_BYTES as u64 {
+        return Ok(None);
+    }
+    let mut header = [0u8; LEDGER_HEADER_BYTES];
+    if entry.object.read_at(sys, 0, &mut header)? != LEDGER_HEADER_BYTES {
+        return Ok(None);
+    }
+    let Some(header) = LedgerHeader::decode(&header) else {
+        return Ok(None);
+    };
+    let mut block = [0u8; LEDGER_APP_BLOCK_BYTES];
+    for slot in 0..LEDGER_MAX_APPS {
+        if entry.object.read_at(sys, block_offset(slot), &mut block)? != LEDGER_APP_BLOCK_BYTES {
+            *index = LedgerIndex::new();
+            return Ok(None);
+        }
+        let Some(summary) = AppSummary::decode(&block) else {
+            *index = LedgerIndex::new();
+            return Ok(None);
+        };
+        index.load_slot(slot, summary);
+    }
+    if !index.is_compact() || index.apps().len() as u64 != header.app_count {
+        *index = LedgerIndex::new();
+        return Ok(None);
+    }
+    index.apps_rolled = header.apps_rolled;
+    // Loading marked nothing to write.
+    index.take_dirty();
+    Ok(Some(ChainPosition {
+        segment: header.segment,
+        records: header.records,
+        head: header.head,
+    }))
+}
+
+/// A kept segment: its entry and header.
+#[derive(Clone, Copy, Debug)]
+struct Segment {
+    entry: Entry,
+    header: SegmentHeader,
+}
+
+/// `audit.old` (when there is one) and `audit.log`, oldest first. `AuditStore::open` has
+/// verified both, and set aside any that did not verify.
+fn kept_segments<S: Syscalls>(
+    sys: &mut S,
+    directory: Directory,
+) -> Result<[Option<Segment>; 2], Error> {
+    let mut out = [None, None];
+    for (slot, name) in [AUDIT_OLD_NAME, AUDIT_LOG_NAME].into_iter().enumerate() {
+        let entry = match directory.open(sys, name) {
+            Ok(entry) if entry.len >= AUDIT_STORE_BLOCK_BYTES as u64 => entry,
+            Ok(_) | Err(Error::Failed(STATUS_ENOENT)) => continue,
+            Err(error) => return Err(error),
+        };
+        let mut bytes = [0u8; AUDIT_STORE_BLOCK_BYTES];
+        if entry.object.read_at(sys, 0, &mut bytes)? != AUDIT_STORE_BLOCK_BYTES {
+            continue;
+        }
+        if let Some(header) = SegmentHeader::decode(&bytes) {
+            out[slot] = Some(Segment { entry, header });
+        }
+    }
+    // An old segment the log does not follow on from is not part of this chain.
+    if let [Some(old), Some(log)] = &out {
+        if old.header.head != log.header.anchor || old.header.segment + 1 != log.header.segment {
+            out[0] = None;
+        }
+    }
+    Ok(out)
+}
+
+/// Where to start replaying for an index at `position`: (segment slot, record), or `None`
+/// when `position` is not a record the kept segments hold.
+fn find<S: Syscalls>(
+    sys: &mut S,
+    segments: &[Option<Segment>; 2],
+    position: ChainPosition,
+) -> Result<Option<(usize, u64)>, Error> {
+    for (slot, segment) in segments.iter().enumerate() {
+        let Some(segment) = segment else { continue };
+        if segment.header.segment != position.segment || position.records > segment.header.records {
+            continue;
+        }
+        let hash = if position.records == 0 {
+            segment.header.anchor
+        } else {
+            let mut block = [0u8; AUDIT_STORE_BLOCK_BYTES];
+            let offset = position.records * AUDIT_STORE_BLOCK_BYTES as u64;
+            if segment.entry.object.read_at(sys, offset, &mut block)? != AUDIT_STORE_BLOCK_BYTES {
+                return Ok(None);
+            }
+            let mut hash = [0u8; 32];
+            hash.copy_from_slice(&block[96..]);
+            hash
+        };
+        return Ok((hash == position.head).then_some((slot, position.records)));
+    }
+    Ok(None)
+}
+
+/// Adds every record from `start` (segment slot, record) on to `index`; returns how many.
+fn replay<S: Syscalls>(
+    sys: &mut S,
+    segments: &[Option<Segment>; 2],
+    start: (usize, u64),
+    index: &mut LedgerIndex,
+) -> Result<u64, Error> {
+    let mut added = 0;
+    let mut blocks = [0u8; REPLAY_BLOCKS * AUDIT_STORE_BLOCK_BYTES];
+    for (slot, segment) in segments.iter().enumerate().skip(start.0) {
+        let Some(segment) = segment else { continue };
+        let mut record = if slot == start.0 { start.1 } else { 0 };
+        while record < segment.header.records {
+            let count = (segment.header.records - record).min(REPLAY_BLOCKS as u64) as usize;
+            let want = count * AUDIT_STORE_BLOCK_BYTES;
+            let offset = (record + 1) * AUDIT_STORE_BLOCK_BYTES as u64;
+            if segment
+                .entry
+                .object
+                .read_at(sys, offset, &mut blocks[..want])?
+                != want
+            {
+                return Ok(added);
+            }
+            for block in blocks[..want].chunks_exact(AUDIT_STORE_BLOCK_BYTES) {
+                apply_block(index, block);
+                added += 1;
+            }
+            record += count as u64;
+        }
+    }
+    Ok(added)
+}
+
+/// Adds one stored record block (the 64-byte event, its wall time, its boot) to `index`.
+pub fn apply_block(index: &mut LedgerIndex, block: &[u8]) {
+    let mut event = [0u8; 64];
+    event.copy_from_slice(&block[..64]);
+    let mut wall = [0u8; 8];
+    wall.copy_from_slice(&block[64..72]);
+    let mut boot = [0u8; 8];
+    boot.copy_from_slice(&block[72..80]);
+    index.apply(&event, u64::from_le_bytes(wall), u64::from_le_bytes(boot));
+}
+
+#[cfg(test)]
+mod tests;

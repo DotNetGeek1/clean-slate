@@ -184,6 +184,11 @@ pub const fn port_rights_for(class: ResourceClass) -> Option<PortRights> {
             connect: Rights::LAUNCH_CONNECT,
             serve: Rights::LAUNCH_SERVE,
         }),
+        // #410: the audit service serves the ledger with the `AUDIT_READ` it already holds.
+        ResourceClass::Ledger => Some(PortRights {
+            connect: Rights::LEDGER_READ,
+            serve: Rights::AUDIT_READ,
+        }),
         _ => None,
     }
 }
@@ -730,12 +735,15 @@ mod tests {
 
     #[test]
     fn port_rights_for_all_classes() {
-        for raw in 1u8..=15 {
+        for raw in 1u8..=16 {
             let class = ResourceClass::from_u8(raw).unwrap();
             let rights = port_rights_for(class);
             if matches!(
                 class,
-                ResourceClass::Graphics | ResourceClass::Console | ResourceClass::Launcher
+                ResourceClass::Graphics
+                    | ResourceClass::Console
+                    | ResourceClass::Launcher
+                    | ResourceClass::Ledger
             ) {
                 let pr = rights.unwrap();
                 assert!(pr.serve.is_subset_of(Rights::root_only_for(class)));

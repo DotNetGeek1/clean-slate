@@ -1846,6 +1846,64 @@ impl InstanceGrantAuthority for KernelInstanceGrants {
         Ok(())
     }
 
+    /// #410: registers the privacy-ledger port with the audit instance as its server, and
+    /// grants it the port's serve right. The port has no instance generation: each instance
+    /// registers the same port once the last one's teardown unregistered it, so a reader's
+    /// capability works against every instance.
+    #[cfg(clean_slate_desktop)]
+    fn grant_ledger_service(&mut self, pid: u64) -> Result<(), &'static str> {
+        use crate::capability::ledger::{
+            grant_ledger_port, LEDGER_PORT_PARAMS, LEDGER_SERVE_RIGHTS,
+        };
+        use clean_slate_capability::{HolderId, ResourceRef};
+
+        let Some(generation) = crate::process::live_instance_generation(pid) else {
+            return Err(self.grant_failed(pid, "ledger port", "instance has no generation"));
+        };
+        if crate::service::port::register_port(
+            ResourceRef::ledger_port(),
+            HolderId(pid),
+            generation,
+            LEDGER_PORT_PARAMS,
+        )
+        .is_err()
+        {
+            return Err(self.grant_failed(pid, "ledger port", "port registration refused"));
+        }
+        // From here a failure leaves the port registered; the caller's rollback teardown
+        // unregisters it with the process.
+        grant_ledger_port(HolderId(pid), LEDGER_SERVE_RIGHTS)
+            .map_err(|_| self.grant_failed(pid, "ledger port", "serve capability refused"))?;
+        kernel_log_fmt(format_args!(
+            "[KERN] ledger port registered pid={pid} rights=serve\n"
+        ));
+        Ok(())
+    }
+
+    /// #410: `LEDGER_READ` on the ledger port, whether or not an audit instance serves it now.
+    #[cfg(clean_slate_desktop)]
+    fn grant_ledger_reader(&mut self, pid: u64) -> Result<(), &'static str> {
+        use crate::capability::ledger::{grant_ledger_port, LEDGER_READER_RIGHTS};
+        use clean_slate_capability::HolderId;
+
+        grant_ledger_port(HolderId(pid), LEDGER_READER_RIGHTS)
+            .map_err(|_| self.grant_failed(pid, "ledger reader", "capability refused"))?;
+        kernel_log_fmt(format_args!(
+            "[KERN] ledger reader granted pid={pid} rights=ledger_read\n"
+        ));
+        Ok(())
+    }
+
+    #[cfg(not(clean_slate_desktop))]
+    fn grant_ledger_service(&mut self, pid: u64) -> Result<(), &'static str> {
+        Err(self.grant_failed(pid, "ledger port", DESKTOP_NOT_COMPILED))
+    }
+
+    #[cfg(not(clean_slate_desktop))]
+    fn grant_ledger_reader(&mut self, pid: u64) -> Result<(), &'static str> {
+        Err(self.grant_failed(pid, "ledger reader", DESKTOP_NOT_COMPILED))
+    }
+
     #[cfg(not(clean_slate_desktop))]
     fn grant_console_service(&mut self, pid: u64) -> Result<(), &'static str> {
         Err(self.grant_failed(pid, "console port", DESKTOP_NOT_COMPILED))
@@ -1911,6 +1969,8 @@ const fn rollback_failure_message(grant: Grant) -> &'static str {
         Grant::SystemObserver => "system observer grant rollback teardown failed",
         Grant::HomeDirectory => "home directory grant rollback teardown failed",
         Grant::DocumentsDirectory => "documents directory grant rollback teardown failed",
+        Grant::LedgerService => "ledger port rollback teardown failed",
+        Grant::LedgerReader => "ledger reader grant rollback teardown failed",
     }
 }
 

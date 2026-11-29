@@ -139,23 +139,27 @@ pub fn serve<D: BlockDevice>(
 }
 
 /// [`serve`], and the file accesses it made (#409): each access of a request that completed
-/// `OBJECT_STATUS_OK` is counted in `ledger`, and `first` is called for every (app, object,
-/// mode) the ledger had not seen, which the service reports to the kernel. A refused or
-/// failed request touched nothing, so it records nothing.
+/// `OBJECT_STATUS_OK` is counted in `ledger` at monotonic time `now_ms`, and `report` is
+/// called with the count to report for every (app, object, mode) the ledger had not seen (1)
+/// and (#410) for one whose repeats are due ([`Noted::Report`]); the service reports them to
+/// the kernel. A refused or failed request touched nothing, so it records nothing.
 pub fn serve_recorded<D: BlockDevice>(
     store: &mut ObjectStore<D>,
     ledger: &mut AccessLedger,
     request: &ObjectServiceRequest,
     payload: &[u8],
     budget: u64,
-    mut first: impl FnMut(u64, FileAccess),
+    now_ms: u64,
+    mut report: impl FnMut(u64, FileAccess, u64),
 ) -> (u64, Option<Vec<u8>>) {
     let accesses = accesses_of(store, request, payload);
     let served = serve(store, request, payload, budget);
     if served.0 == OBJECT_STATUS_OK {
         for (object, mode) in accesses {
-            if ledger.note(request.app, object, request.directory, mode) == Noted::First {
-                first(object, mode);
+            match ledger.note(request.app, object, request.directory, mode, now_ms) {
+                Noted::First => report(object, mode, 1),
+                Noted::Report(count) => report(object, mode, count),
+                Noted::Repeat(_) | Noted::Lost => {}
             }
         }
     }

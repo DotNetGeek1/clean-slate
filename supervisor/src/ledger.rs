@@ -1,0 +1,937 @@
+//! #410: the privacy ledger's index, kept by the audit service next to its hash chain.
+//!
+//! The chain (`audit_store`) stays the record of truth. The index summarises the privacy
+//! ledger's records in it per app, keyed by the kernel-attested app (the manifest row id), so a
+//! summary outlives pids and reboots:
+//!
+//! - files: object, the modes it was accessed in, first and last seen, count (#409);
+//! - destinations: destination, transport, first and last seen, first connections, closed
+//!   connections and the bytes they moved, and names looked up with their lookup count (#408);
+//! - refusals: class, outcome, target, first and last seen, count. Those are the refusals the
+//!   kernel attributes to an app: a directory capability refusing a file (#409) and the network
+//!   policy refusing a destination (#221 stage E). Other capability denials name only a pid
+//!   and stay in the chain alone.
+//!
+//! Each app has [`LEDGER_FILES_PER_APP`] files, [`LEDGER_DESTINATIONS_PER_APP`] destinations
+//! and [`LEDGER_REFUSALS_PER_APP`] refusals at most; a new entry in a full list replaces the
+//! entry seen longest ago, and the list counts what it rolled off. The index holds
+//! [`LEDGER_MAX_APPS`] apps; a new app replaces the one seen longest ago, counted in
+//! [`LedgerIndex::apps_rolled`].
+//!
+//! On disk ([`LEDGER_INDEX_NAME`] in the audit store) the index is a
+//! [`LEDGER_HEADER_BYTES`]-byte header naming the chain position it summarises (segment,
+//! records, head hash), then one [`LEDGER_APP_BLOCK_BYTES`]-byte block per app slot. See
+//! `ledger_store` for how it is kept in step with the chain.
+
+use core::mem::offset_of;
+
+use clean_slate_capability::access::{net_name_chunk_bytes, NetCloseBytes, NetLookup};
+use clean_slate_capability::{
+    AccessRecord, AuditEvent, AuditKind, AuditOutcome, NetAccessPhase, NetDestination,
+    NetTransport, PolicyRefusal, ResourceClass, AUDIT_EVENT_SIZE_BYTES,
+};
+use clean_slate_native_abi::ledger::{
+    AppRow, DestinationRow, FileRow, RefusalRow, Seen, LEDGER_LOOKUP_NAME_BYTES,
+};
+use clean_slate_native_abi::object::FileAccess;
+
+use crate::audit_reader::{decode_access, decode_file_refusal, AuditRecord};
+use crate::audit_store::{ChainHash, StoredRecord};
+
+/// Apps the index holds.
+pub const LEDGER_MAX_APPS: usize = 16;
+/// Files one app's summary holds.
+pub const LEDGER_FILES_PER_APP: usize = 16;
+/// Destinations and looked-up names one app's summary holds.
+pub const LEDGER_DESTINATIONS_PER_APP: usize = 16;
+/// Refusals one app's summary holds.
+pub const LEDGER_REFUSALS_PER_APP: usize = 8;
+
+/// The index's entry in the audit store.
+pub const LEDGER_INDEX_NAME: &[u8] = b"ledger.idx";
+/// The first eight bytes of the index.
+pub const LEDGER_INDEX_MAGIC: [u8; 8] = *b"CSLEDGR1";
+pub const LEDGER_INDEX_VERSION: u64 = 1;
+pub const LEDGER_HEADER_BYTES: usize = 128;
+pub const LEDGER_APP_BLOCK_BYTES: usize = 4096;
+/// The index's length on disk.
+pub const LEDGER_INDEX_BYTES: usize =
+    LEDGER_HEADER_BYTES + LEDGER_MAX_APPS * LEDGER_APP_BLOCK_BYTES;
+
+const APP_HEAD_BYTES: usize = 128;
+const FILE_BYTES: usize = 80;
+const DESTINATION_BYTES: usize = 128;
+const REFUSAL_BYTES: usize = 80;
+const FILES_AT: usize = APP_HEAD_BYTES;
+const DESTINATIONS_AT: usize = FILES_AT + LEDGER_FILES_PER_APP * FILE_BYTES;
+const REFUSALS_AT: usize = DESTINATIONS_AT + LEDGER_DESTINATIONS_PER_APP * DESTINATION_BYTES;
+const _: () =
+    assert!(REFUSALS_AT + LEDGER_REFUSALS_PER_APP * REFUSAL_BYTES == LEDGER_APP_BLOCK_BYTES);
+
+/// When a record was read: the store's boot, the kernel's monotonic time, and the wall-clock
+/// time when the boot had one (0 otherwise).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stamp {
+    pub boot: u64,
+    pub mono_ns: u64,
+    pub wall_ns: u64,
+}
+
+impl Stamp {
+    pub const ZERO: Self = Self {
+        boot: 0,
+        mono_ns: 0,
+        wall_ns: 0,
+    };
+
+    /// Order of reading: by boot, then by monotonic time in it.
+    const fn key(&self) -> (u64, u64) {
+        (self.boot, self.mono_ns)
+    }
+
+    /// The stamp as the query port shows it.
+    pub fn seen(&self) -> Seen {
+        let wall = self.wall_ns != 0;
+        Seen {
+            boot: u16::try_from(self.boot).unwrap_or(u16::MAX),
+            ns: if wall { self.wall_ns } else { self.mono_ns },
+            wall,
+        }
+    }
+
+    fn encode(&self, out: &mut [u8]) {
+        put(out, 0, self.boot);
+        put(out, 8, self.mono_ns);
+        put(out, 16, self.wall_ns);
+    }
+
+    fn decode(bytes: &[u8]) -> Self {
+        Self {
+            boot: get(bytes, 0),
+            mono_ns: get(bytes, 8),
+            wall_ns: get(bytes, 16),
+        }
+    }
+}
+
+trait LastSeen {
+    fn last(&self) -> Stamp;
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FileEntry {
+    pub object: u64,
+    /// The directory the object was reached through, as of its latest record.
+    pub directory: u64,
+    /// Bit `m` for each `FileAccess` mode `m` recorded.
+    pub modes: u8,
+    pub count: u64,
+    pub first: Stamp,
+    pub last: Stamp,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DestinationEntry {
+    /// `NetDestination` encoding. For a looked-up name, a `Resolve` destination holding the
+    /// latest first answer's address; the name is the key.
+    pub destination: u64,
+    /// `Connected` and `Accepted` records: first connections.
+    pub opens: u64,
+    /// Connections closed (`Closed` counts), or for a name its lookups.
+    pub count: u64,
+    pub bytes_in: u64,
+    pub bytes_out: u64,
+    pub name: [u8; LEDGER_LOOKUP_NAME_BYTES],
+    pub name_len: u8,
+    pub name_cut: bool,
+    pub first: Stamp,
+    pub last: Stamp,
+}
+
+impl DestinationEntry {
+    pub const fn is_lookup(&self) -> bool {
+        (self.destination >> 48) as u8 == NetTransport::Resolve as u8
+    }
+
+    pub fn name(&self) -> &[u8] {
+        &self.name[..usize::from(self.name_len).min(LEDGER_LOOKUP_NAME_BYTES)]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RefusalEntry {
+    pub class: u8,
+    pub outcome: AuditOutcome,
+    pub target: u64,
+    pub rights: u32,
+    pub mode: u8,
+    pub count: u64,
+    pub first: Stamp,
+    pub last: Stamp,
+}
+
+impl LastSeen for FileEntry {
+    fn last(&self) -> Stamp {
+        self.last
+    }
+}
+impl LastSeen for DestinationEntry {
+    fn last(&self) -> Stamp {
+        self.last
+    }
+}
+impl LastSeen for RefusalEntry {
+    fn last(&self) -> Stamp {
+        self.last
+    }
+}
+
+/// One app's summary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AppSummary {
+    /// The app (manifest row id); 0 for an empty slot.
+    pub app: u64,
+    pub first: Stamp,
+    pub last: Stamp,
+    files: [FileEntry; LEDGER_FILES_PER_APP],
+    file_count: usize,
+    destinations: [DestinationEntry; LEDGER_DESTINATIONS_PER_APP],
+    destination_count: usize,
+    refusals: [RefusalEntry; LEDGER_REFUSALS_PER_APP],
+    refusal_count: usize,
+    pub files_rolled: u64,
+    pub destinations_rolled: u64,
+    pub refusals_rolled: u64,
+}
+
+const EMPTY_FILE: FileEntry = FileEntry {
+    object: 0,
+    directory: 0,
+    modes: 0,
+    count: 0,
+    first: Stamp::ZERO,
+    last: Stamp::ZERO,
+};
+const EMPTY_DESTINATION: DestinationEntry = DestinationEntry {
+    destination: 0,
+    opens: 0,
+    count: 0,
+    bytes_in: 0,
+    bytes_out: 0,
+    name: [0; LEDGER_LOOKUP_NAME_BYTES],
+    name_len: 0,
+    name_cut: false,
+    first: Stamp::ZERO,
+    last: Stamp::ZERO,
+};
+const EMPTY_REFUSAL: RefusalEntry = RefusalEntry {
+    class: 0,
+    outcome: AuditOutcome {
+        tag: AuditOutcome::TAG_ALLOWED,
+        error_code: 0,
+    },
+    target: 0,
+    rights: 0,
+    mode: 0,
+    count: 0,
+    first: Stamp::ZERO,
+    last: Stamp::ZERO,
+};
+
+impl Default for RefusalEntry {
+    fn default() -> Self {
+        EMPTY_REFUSAL
+    }
+}
+
+impl AppSummary {
+    pub const EMPTY: Self = Self {
+        app: 0,
+        first: Stamp::ZERO,
+        last: Stamp::ZERO,
+        files: [EMPTY_FILE; LEDGER_FILES_PER_APP],
+        file_count: 0,
+        destinations: [EMPTY_DESTINATION; LEDGER_DESTINATIONS_PER_APP],
+        destination_count: 0,
+        refusals: [EMPTY_REFUSAL; LEDGER_REFUSALS_PER_APP],
+        refusal_count: 0,
+        files_rolled: 0,
+        destinations_rolled: 0,
+        refusals_rolled: 0,
+    };
+
+    pub fn files(&self) -> &[FileEntry] {
+        &self.files[..self.file_count]
+    }
+
+    pub fn destinations(&self) -> &[DestinationEntry] {
+        &self.destinations[..self.destination_count]
+    }
+
+    pub fn refusals(&self) -> &[RefusalEntry] {
+        &self.refusals[..self.refusal_count]
+    }
+
+    pub fn row(&self) -> AppRow {
+        AppRow {
+            app: self.app,
+            first: self.first.seen(),
+            last: self.last.seen(),
+            files: self.file_count as u16,
+            destinations: self.destination_count as u16,
+            refusals: self.refusal_count as u16,
+            files_rolled: self.files_rolled,
+            destinations_rolled: self.destinations_rolled,
+            refusals_rolled: self.refusals_rolled,
+        }
+    }
+
+    fn touch(&mut self, at: Stamp) {
+        if self.first == Stamp::ZERO {
+            self.first = at;
+        }
+        if at.key() >= self.last.key() {
+            self.last = at;
+        }
+    }
+
+    /// The block this summary takes on disk.
+    pub fn encode(&self, out: &mut [u8; LEDGER_APP_BLOCK_BYTES]) {
+        out.fill(0);
+        put(out, 0, self.app);
+        self.first.encode(&mut out[8..32]);
+        self.last.encode(&mut out[32..56]);
+        out[56] = self.file_count as u8;
+        out[57] = self.destination_count as u8;
+        out[58] = self.refusal_count as u8;
+        put(out, 64, self.files_rolled);
+        put(out, 72, self.destinations_rolled);
+        put(out, 80, self.refusals_rolled);
+        for (index, file) in self.files().iter().enumerate() {
+            let at = &mut out[FILES_AT + index * FILE_BYTES..][..FILE_BYTES];
+            put(at, 0, file.object);
+            put(at, 8, file.directory);
+            put(at, 16, file.count);
+            at[24] = file.modes;
+            file.first.encode(&mut at[32..56]);
+            file.last.encode(&mut at[56..80]);
+        }
+        for (index, dest) in self.destinations().iter().enumerate() {
+            let at = &mut out[DESTINATIONS_AT + index * DESTINATION_BYTES..][..DESTINATION_BYTES];
+            put(at, 0, dest.destination);
+            put(at, 8, dest.opens);
+            put(at, 16, dest.count);
+            put(at, 24, dest.bytes_in);
+            put(at, 32, dest.bytes_out);
+            at[40..64].copy_from_slice(&dest.name);
+            at[64] = dest.name_len;
+            at[65] = u8::from(dest.name_cut);
+            dest.first.encode(&mut at[72..96]);
+            dest.last.encode(&mut at[96..120]);
+        }
+        for (index, refusal) in self.refusals().iter().enumerate() {
+            let at = &mut out[REFUSALS_AT + index * REFUSAL_BYTES..][..REFUSAL_BYTES];
+            at[0] = refusal.class;
+            at[1] = refusal.outcome.tag;
+            at[2] = refusal.outcome.error_code;
+            at[3] = refusal.mode;
+            at[4..8].copy_from_slice(&refusal.rights.to_le_bytes());
+            put(at, 8, refusal.target);
+            put(at, 16, refusal.count);
+            refusal.first.encode(&mut at[32..56]);
+            refusal.last.encode(&mut at[56..80]);
+        }
+    }
+
+    /// The summary a block holds, or `None` for a block no summary encodes to.
+    pub fn decode(bytes: &[u8; LEDGER_APP_BLOCK_BYTES]) -> Option<Self> {
+        let mut summary = Self::EMPTY;
+        summary.app = get(bytes, 0);
+        summary.first = Stamp::decode(&bytes[8..32]);
+        summary.last = Stamp::decode(&bytes[32..56]);
+        summary.file_count = usize::from(bytes[56]);
+        summary.destination_count = usize::from(bytes[57]);
+        summary.refusal_count = usize::from(bytes[58]);
+        if summary.file_count > LEDGER_FILES_PER_APP
+            || summary.destination_count > LEDGER_DESTINATIONS_PER_APP
+            || summary.refusal_count > LEDGER_REFUSALS_PER_APP
+            || (summary.app == 0
+                && (summary.file_count + summary.destination_count + summary.refusal_count) > 0)
+        {
+            return None;
+        }
+        summary.files_rolled = get(bytes, 64);
+        summary.destinations_rolled = get(bytes, 72);
+        summary.refusals_rolled = get(bytes, 80);
+        for index in 0..summary.file_count {
+            let at = &bytes[FILES_AT + index * FILE_BYTES..][..FILE_BYTES];
+            summary.files[index] = FileEntry {
+                object: get(at, 0),
+                directory: get(at, 8),
+                count: get(at, 16),
+                modes: at[24],
+                first: Stamp::decode(&at[32..56]),
+                last: Stamp::decode(&at[56..80]),
+            };
+        }
+        for index in 0..summary.destination_count {
+            let at = &bytes[DESTINATIONS_AT + index * DESTINATION_BYTES..][..DESTINATION_BYTES];
+            let mut name = [0u8; LEDGER_LOOKUP_NAME_BYTES];
+            name.copy_from_slice(&at[40..64]);
+            summary.destinations[index] = DestinationEntry {
+                destination: get(at, 0),
+                opens: get(at, 8),
+                count: get(at, 16),
+                bytes_in: get(at, 24),
+                bytes_out: get(at, 32),
+                name,
+                name_len: at[64].min(LEDGER_LOOKUP_NAME_BYTES as u8),
+                name_cut: at[65] != 0,
+                first: Stamp::decode(&at[72..96]),
+                last: Stamp::decode(&at[96..120]),
+            };
+        }
+        for index in 0..summary.refusal_count {
+            let at = &bytes[REFUSALS_AT + index * REFUSAL_BYTES..][..REFUSAL_BYTES];
+            let mut rights = [0u8; 4];
+            rights.copy_from_slice(&at[4..8]);
+            summary.refusals[index] = RefusalEntry {
+                class: at[0],
+                outcome: AuditOutcome {
+                    tag: at[1],
+                    error_code: at[2],
+                },
+                mode: at[3],
+                rights: u32::from_le_bytes(rights),
+                target: get(at, 8),
+                count: get(at, 16),
+                first: Stamp::decode(&at[32..56]),
+                last: Stamp::decode(&at[56..80]),
+            };
+        }
+        Some(summary)
+    }
+}
+
+/// The entry of `entries[..*len]` that `matches`, or a new one made by `make`: appended while
+/// there is room, otherwise in place of the entry seen longest ago, which `rolled` counts.
+fn upsert<'a, T: LastSeen + Copy>(
+    entries: &'a mut [T],
+    len: &mut usize,
+    rolled: &mut u64,
+    matches: impl Fn(&T) -> bool,
+    make: impl FnOnce() -> T,
+) -> &'a mut T {
+    if let Some(index) = entries[..*len].iter().position(matches) {
+        return &mut entries[index];
+    }
+    let index = if *len < entries.len() {
+        *len += 1;
+        *len - 1
+    } else {
+        *rolled = rolled.saturating_add(1);
+        oldest(&entries[..*len])
+    };
+    entries[index] = make();
+    &mut entries[index]
+}
+
+fn oldest<T: LastSeen>(entries: &[T]) -> usize {
+    let mut index = 0;
+    for (at, entry) in entries.iter().enumerate() {
+        if entry.last().key() < entries[index].last().key() {
+            index = at;
+        }
+    }
+    index
+}
+
+impl LastSeen for AppSummary {
+    fn last(&self) -> Stamp {
+        self.last
+    }
+}
+
+/// A `Lookup` record whose `Name` records are still arriving.
+#[derive(Clone, Copy, Debug)]
+struct PendingLookup {
+    actor: u64,
+    app: u64,
+    destination: u64,
+    count: u64,
+    name_len: usize,
+    name: [u8; LEDGER_LOOKUP_NAME_BYTES],
+    received: usize,
+    at: Stamp,
+}
+
+/// Every app's summary.
+#[derive(Clone, Debug)]
+pub struct LedgerIndex {
+    apps: [AppSummary; LEDGER_MAX_APPS],
+    app_count: usize,
+    /// Apps replaced by newer ones since the index began.
+    pub apps_rolled: u64,
+    /// Slots changed since [`Self::take_dirty`] last ran.
+    dirty: u32,
+    pending: Option<PendingLookup>,
+}
+
+const _: () = assert!(LEDGER_MAX_APPS <= 32);
+
+impl Default for LedgerIndex {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LedgerIndex {
+    pub const fn new() -> Self {
+        Self {
+            apps: [AppSummary::EMPTY; LEDGER_MAX_APPS],
+            app_count: 0,
+            apps_rolled: 0,
+            dirty: 0,
+            pending: None,
+        }
+    }
+
+    /// Forgets everything, before a rebuild. Every slot is dirty, so the next write replaces
+    /// the whole index.
+    pub fn clear(&mut self) {
+        *self = Self::new();
+        self.dirty = (1u64 << LEDGER_MAX_APPS).wrapping_sub(1) as u32;
+    }
+
+    pub fn apps(&self) -> &[AppSummary] {
+        &self.apps[..self.app_count]
+    }
+
+    pub fn app(&self, app: u64) -> Option<&AppSummary> {
+        self.apps().iter().find(|summary| summary.app == app)
+    }
+
+    /// The slots changed since the last call, as a bit mask, and marks them clean.
+    pub fn take_dirty(&mut self) -> u32 {
+        core::mem::take(&mut self.dirty)
+    }
+
+    /// Slot `slot`'s summary, an empty one past the last app.
+    pub fn slot(&self, slot: usize) -> &AppSummary {
+        &self.apps[slot]
+    }
+
+    /// Loads slot `slot` from disk.
+    pub fn load_slot(&mut self, slot: usize, summary: AppSummary) {
+        self.apps[slot] = summary;
+        if summary.app != 0 {
+            self.app_count = self.app_count.max(slot + 1);
+        }
+    }
+
+    /// Whether the slots `0..app_count` all hold apps and the rest none: what a loaded index
+    /// must look like.
+    pub fn is_compact(&self) -> bool {
+        self.apps
+            .iter()
+            .enumerate()
+            .all(|(slot, summary)| (slot < self.app_count) == (summary.app != 0))
+    }
+
+    fn summary_for(&mut self, app: u64) -> &mut AppSummary {
+        let slot = match self.apps().iter().position(|summary| summary.app == app) {
+            Some(slot) => slot,
+            None => {
+                let slot = if self.app_count < LEDGER_MAX_APPS {
+                    self.app_count += 1;
+                    self.app_count - 1
+                } else {
+                    self.apps_rolled = self.apps_rolled.saturating_add(1);
+                    oldest(&self.apps[..self.app_count])
+                };
+                self.apps[slot] = AppSummary {
+                    app,
+                    ..AppSummary::EMPTY
+                };
+                slot
+            }
+        };
+        self.dirty |= 1 << slot;
+        &mut self.apps[slot]
+    }
+
+    /// Adds one stored record: `event` as the kernel wrote it, read in boot `boot`, with its
+    /// wall-clock time `wall_ns` (0 without one). Records that are not the ledger's change
+    /// nothing, except that they end a lookup whose name was still arriving.
+    pub fn apply(&mut self, event: &[u8; AUDIT_EVENT_SIZE_BYTES], wall_ns: u64, boot: u64) {
+        let mono_ns = word(event, offset_of!(AuditEvent, timestamp_ns));
+        let at = Stamp {
+            boot,
+            mono_ns,
+            wall_ns,
+        };
+        if let Some(access) = decode_access(event) {
+            if access.net_phase() == Some(NetAccessPhase::Name) {
+                self.add_name(&access);
+                return;
+            }
+            self.finish();
+            self.add_access(&access, at);
+            return;
+        }
+        self.finish();
+        if let Some(refused) = decode_file_refusal(event) {
+            let record = AuditRecord::decode(event);
+            if refused.app != 0 {
+                self.add_refusal(
+                    refused.app,
+                    RefusalEntry {
+                        class: ResourceClass::PersistentObject as u8,
+                        outcome: record.outcome,
+                        target: refused.resource_id,
+                        rights: refused.requested.bits(),
+                        mode: refused.phase,
+                        ..RefusalEntry::default()
+                    },
+                    u64::from(refused.count.max(1)),
+                    at,
+                );
+            }
+            return;
+        }
+        if let Some((app, refusal)) = net_policy_refusal(event) {
+            self.add_refusal(app, refusal, 1, at);
+        }
+    }
+
+    /// Adds the `records` of one drain that `keep` kept, as the store appended them in boot
+    /// `boot` with wall-clock times from `boot_epoch_ns`.
+    pub fn apply_kept(
+        &mut self,
+        records: &[[u8; AUDIT_EVENT_SIZE_BYTES]],
+        keep: impl Fn(&[u8; AUDIT_EVENT_SIZE_BYTES]) -> bool,
+        boot_epoch_ns: Option<u64>,
+        boot: u64,
+    ) {
+        for event in records.iter().filter(|event| keep(event)) {
+            self.apply(event, StoredRecord::wall_ns_of(event, boot_epoch_ns), boot);
+        }
+    }
+
+    /// Ends a lookup still waiting for its name, keeping what arrived of it.
+    pub fn finish(&mut self) {
+        let Some(pending) = self.pending.take() else {
+            return;
+        };
+        let shown = pending
+            .received
+            .min(pending.name_len)
+            .min(LEDGER_LOOKUP_NAME_BYTES);
+        let mut name = [0u8; LEDGER_LOOKUP_NAME_BYTES];
+        name[..shown].copy_from_slice(&pending.name[..shown]);
+        let cut = pending.name_len > shown;
+        let summary = self.summary_for(pending.app);
+        summary.touch(pending.at);
+        let entry = upsert(
+            &mut summary.destinations,
+            &mut summary.destination_count,
+            &mut summary.destinations_rolled,
+            |entry| entry.is_lookup() && entry.name() == &name[..shown] && entry.name_cut == cut,
+            || DestinationEntry {
+                name,
+                name_len: shown as u8,
+                name_cut: cut,
+                first: pending.at,
+                ..EMPTY_DESTINATION
+            },
+        );
+        entry.destination = pending.destination;
+        entry.count = entry.count.saturating_add(pending.count);
+        entry.last = pending.at;
+    }
+
+    fn add_access(&mut self, access: &AccessRecord, at: Stamp) {
+        if access.app == 0 {
+            return;
+        }
+        let count = u64::from(access.count.max(1));
+        match access.class {
+            ResourceClass::PersistentObject => {
+                let Some(mode) = FileAccess::from_u8(access.phase) else {
+                    return;
+                };
+                let summary = self.summary_for(access.app);
+                summary.touch(at);
+                let object = access.resource_id;
+                let entry = upsert(
+                    &mut summary.files,
+                    &mut summary.file_count,
+                    &mut summary.files_rolled,
+                    |entry| entry.object == object,
+                    || FileEntry {
+                        object,
+                        first: at,
+                        ..EMPTY_FILE
+                    },
+                );
+                entry.directory = access.detail;
+                entry.modes |= 1 << mode.as_u8();
+                entry.count = entry.count.saturating_add(count);
+                entry.last = at;
+            }
+            ResourceClass::Network => {
+                let Some(phase) = access.net_phase() else {
+                    return;
+                };
+                if phase == NetAccessPhase::Lookup {
+                    let lookup = NetLookup::decode(access.detail);
+                    self.pending = Some(PendingLookup {
+                        actor: access.actor.0,
+                        app: access.app,
+                        destination: access.resource_id,
+                        count,
+                        name_len: usize::from(lookup.name_len),
+                        name: [0; LEDGER_LOOKUP_NAME_BYTES],
+                        received: 0,
+                        at,
+                    });
+                    if lookup.name_len == 0 {
+                        self.finish();
+                    }
+                    return;
+                }
+                let destination = access.resource_id;
+                if NetDestination::decode(destination)
+                    .is_none_or(|dest| dest.transport == NetTransport::Resolve)
+                {
+                    return;
+                }
+                let summary = self.summary_for(access.app);
+                summary.touch(at);
+                let entry = upsert(
+                    &mut summary.destinations,
+                    &mut summary.destination_count,
+                    &mut summary.destinations_rolled,
+                    |entry| entry.destination == destination,
+                    || DestinationEntry {
+                        destination,
+                        first: at,
+                        ..EMPTY_DESTINATION
+                    },
+                );
+                match phase {
+                    NetAccessPhase::Closed => {
+                        let bytes = NetCloseBytes::decode(access.detail);
+                        entry.count = entry.count.saturating_add(count);
+                        entry.bytes_in = entry.bytes_in.saturating_add(u64::from(bytes.bytes_in));
+                        entry.bytes_out =
+                            entry.bytes_out.saturating_add(u64::from(bytes.bytes_out));
+                    }
+                    _ => entry.opens = entry.opens.saturating_add(count),
+                }
+                entry.last = at;
+            }
+            _ => {}
+        }
+    }
+
+    fn add_name(&mut self, access: &AccessRecord) {
+        let Some(pending) = self.pending.as_mut() else {
+            return;
+        };
+        let offset = access.count as usize;
+        if pending.actor != access.actor.0 || offset != pending.received {
+            // Not the lookup's next chunk: keep what arrived.
+            self.finish();
+            return;
+        }
+        let chunk = net_name_chunk_bytes(access.resource_id, access.detail);
+        for (index, &byte) in chunk.iter().enumerate() {
+            let at = offset + index;
+            if at >= pending.name_len {
+                break;
+            }
+            if at < LEDGER_LOOKUP_NAME_BYTES {
+                pending.name[at] = byte;
+            }
+        }
+        pending.received = (offset + chunk.len()).min(pending.name_len);
+        if pending.received >= pending.name_len {
+            self.finish();
+        }
+    }
+
+    fn add_refusal(&mut self, app: u64, refusal: RefusalEntry, count: u64, at: Stamp) {
+        let summary = self.summary_for(app);
+        summary.touch(at);
+        let entry = upsert(
+            &mut summary.refusals,
+            &mut summary.refusal_count,
+            &mut summary.refusals_rolled,
+            |entry| {
+                entry.class == refusal.class
+                    && entry.target == refusal.target
+                    && entry.outcome == refusal.outcome
+                    && entry.mode == refusal.mode
+            },
+            || RefusalEntry {
+                first: at,
+                ..refusal
+            },
+        );
+        entry.rights |= refusal.rights;
+        entry.count = entry.count.saturating_add(count);
+        entry.last = at;
+    }
+}
+
+/// A network policy refusal (#221 stage E) and the app it was for, which the kernel writes into
+/// the record's `handle` (#410); `None` for any other record, or one without an app.
+fn net_policy_refusal(event: &[u8; AUDIT_EVENT_SIZE_BYTES]) -> Option<(u64, RefusalEntry)> {
+    let record = AuditRecord::decode(event);
+    let refusal = AuditOutcome::refused(PolicyRefusal::DestinationDenied);
+    let is_refusal = record.kind == AuditKind::Authorize as u8
+        && record.class == ResourceClass::Network as u8
+        && record.outcome == refusal
+        && record.actor == record.subject;
+    let app = word(event, offset_of!(AuditEvent, handle));
+    if !is_refusal || app == 0 {
+        return None;
+    }
+    let requested = offset_of!(AuditEvent, requested);
+    let mut rights = [0u8; 4];
+    rights.copy_from_slice(&event[requested..requested + 4]);
+    Some((
+        app,
+        RefusalEntry {
+            class: ResourceClass::Network as u8,
+            outcome: record.outcome,
+            target: record.resource_id,
+            rights: u32::from_le_bytes(rights),
+            ..RefusalEntry::default()
+        },
+    ))
+}
+
+/// The index's header on disk.
+///
+/// | Offset | Field |
+/// | --- | --- |
+/// | 0 | magic, [`LEDGER_INDEX_MAGIC`] |
+/// | 8 | version, [`LEDGER_INDEX_VERSION`] |
+/// | 16 | `segment`: the chain segment the index has read through |
+/// | 24 | `records`: records of that segment it has read |
+/// | 32 | `apps_rolled` |
+/// | 40 | `app_count` |
+/// | 48 | zero |
+/// | 64 | `head`: the chain hash of the last record read |
+/// | 96 | zero |
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LedgerHeader {
+    pub segment: u64,
+    pub records: u64,
+    pub apps_rolled: u64,
+    pub app_count: u64,
+    pub head: ChainHash,
+}
+
+impl LedgerHeader {
+    pub fn encode(&self) -> [u8; LEDGER_HEADER_BYTES] {
+        let mut bytes = [0u8; LEDGER_HEADER_BYTES];
+        bytes[..8].copy_from_slice(&LEDGER_INDEX_MAGIC);
+        put(&mut bytes, 8, LEDGER_INDEX_VERSION);
+        put(&mut bytes, 16, self.segment);
+        put(&mut bytes, 24, self.records);
+        put(&mut bytes, 32, self.apps_rolled);
+        put(&mut bytes, 40, self.app_count);
+        bytes[64..96].copy_from_slice(&self.head);
+        bytes
+    }
+
+    pub fn decode(bytes: &[u8; LEDGER_HEADER_BYTES]) -> Option<Self> {
+        if bytes[..8] != LEDGER_INDEX_MAGIC
+            || get(bytes, 8) != LEDGER_INDEX_VERSION
+            || bytes[48..64].iter().any(|&b| b != 0)
+            || bytes[96..].iter().any(|&b| b != 0)
+        {
+            return None;
+        }
+        let app_count = get(bytes, 40);
+        if app_count > LEDGER_MAX_APPS as u64 {
+            return None;
+        }
+        let mut head = [0u8; 32];
+        head.copy_from_slice(&bytes[64..96]);
+        Some(Self {
+            segment: get(bytes, 16),
+            records: get(bytes, 24),
+            apps_rolled: get(bytes, 32),
+            app_count,
+            head,
+        })
+    }
+}
+
+impl FileEntry {
+    /// The row for this file, before its name is looked up.
+    pub fn row(&self) -> FileRow {
+        FileRow {
+            object: self.object,
+            modes: self.modes,
+            count: u32::try_from(self.count).unwrap_or(u32::MAX),
+            first: self.first.seen(),
+            last: self.last.seen(),
+            ..FileRow::default()
+        }
+    }
+}
+
+impl DestinationEntry {
+    pub fn row(&self) -> DestinationRow {
+        DestinationRow {
+            destination: self.destination,
+            connections: u32::try_from(self.count).unwrap_or(u32::MAX),
+            opens: u32::try_from(self.opens).unwrap_or(u32::MAX),
+            bytes_in: self.bytes_in,
+            bytes_out: self.bytes_out,
+            first: self.first.seen(),
+            last: self.last.seen(),
+            name: self.name,
+            name_len: self.name_len,
+            name_cut: self.name_cut,
+        }
+    }
+}
+
+impl RefusalEntry {
+    pub fn row(&self) -> RefusalRow {
+        RefusalRow {
+            class: self.class,
+            outcome_tag: self.outcome.tag,
+            error_code: self.outcome.error_code,
+            target: self.target,
+            rights: self.rights,
+            mode: self.mode,
+            count: u32::try_from(self.count).unwrap_or(u32::MAX),
+            first: self.first.seen(),
+            last: self.last.seen(),
+        }
+    }
+}
+
+fn word(bytes: &[u8], offset: usize) -> u64 {
+    get(bytes, offset)
+}
+
+fn get(bytes: &[u8], offset: usize) -> u64 {
+    let mut le = [0u8; 8];
+    le.copy_from_slice(&bytes[offset..offset + 8]);
+    u64::from_le_bytes(le)
+}
+
+fn put(bytes: &mut [u8], offset: usize, value: u64) {
+    bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

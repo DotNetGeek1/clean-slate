@@ -12,6 +12,7 @@ pub mod console;
 pub mod desktop;
 pub mod directory;
 pub mod launcher;
+pub mod ledger;
 pub mod lifecycle;
 pub mod memory;
 pub mod net;

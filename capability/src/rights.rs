@@ -71,6 +71,10 @@ impl Rights {
     pub const LAUNCH_POWER: Self = Self(1 << 28);
     /// On `ResourceClass::Power`: power the machine off or reset it (#372, syscall 26 `POWER`).
     pub const POWER_CONTROL: Self = Self(1 << 29);
+    /// On the privacy-ledger port (`ResourceClass::Ledger`, #410): ask the audit service for
+    /// per-app summaries of file and network access and refusals, and nothing else. No raw
+    /// audit stream comes with it. Only a manifest row's `Grant::LedgerReader` grants it.
+    pub const LEDGER_READ: Self = Self(1 << 30);
 
     const ALL_KNOWN: u32 = (1 << 0)
         | (1 << 1)
@@ -101,7 +105,8 @@ impl Rights {
         | (1 << 26)
         | (1 << 27)
         | (1 << 28)
-        | (1 << 29);
+        | (1 << 29)
+        | (1 << 30);
 
     pub const fn empty() -> Self {
         Self(0)
@@ -223,6 +228,11 @@ impl Rights {
             // The existing `OBSERVE` bit, not a new one (#379): the rights word has few bits
             // left. No `DELEGATE`, so a holder cannot pass the view on.
             ResourceClass::SystemObserve => Self::OBSERVE,
+            // #410: readers ask with `LEDGER_READ`; the port is served with the existing
+            // `AUDIT_READ` bit (the audit service, which holds the raw log, is its only
+            // server), so the ledger costs one new bit. No `DELEGATE`: a reader cannot pass
+            // the ledger on.
+            ResourceClass::Ledger => Self(Self::LEDGER_READ.0 | Self::AUDIT_READ.0),
         }
     }
 
@@ -249,13 +259,15 @@ impl Rights {
             ResourceClass::Power => Self::POWER_CONTROL,
             // Only a root grant (init, or a `Grant::SystemObserver` row) sees every process.
             ResourceClass::SystemObserve => Self::OBSERVE,
+            // Serving the ledger is the audit service's alone (#410).
+            ResourceClass::Ledger => Self::AUDIT_READ,
             _ => Self::empty(),
         }
     }
 
     /// Lowercase, pipe-separated names in deterministic bit order.
     pub fn write_names(&self, f: &mut impl fmt::Write) -> fmt::Result {
-        const NAMES: [(&str, u32); 30] = [
+        const NAMES: [(&str, u32); 31] = [
             ("read", 1 << 0),
             ("write", 1 << 1),
             ("inspect", 1 << 2),
@@ -286,6 +298,7 @@ impl Rights {
             ("net_stats", 1 << 27),
             ("launch_power", 1 << 28),
             ("power_control", 1 << 29),
+            ("ledger_read", 1 << 30),
         ];
         let mut first = true;
         for (name, bit) in NAMES {

@@ -863,7 +863,7 @@ fn authorize_object_op(
                     directory,
                 };
                 super::audit::record(
-                    file_access_event(facts, object_id, op_access(op)).with_result(Err(error)),
+                    file_access_event(facts, object_id, op_access(op), 1).with_result(Err(error)),
                 );
             }
             return Err(error);
@@ -885,7 +885,7 @@ fn op_access(op: u64) -> FileAccess {
 /// The audit record of a file access (#409): an `Access` record of class `PersistentObject`,
 /// charged to the client, with the attested app and the directory (see
 /// `clean_slate_capability::AccessRecord`).
-fn file_access_event(facts: AccessFacts, object: u64, mode: FileAccess) -> AuditEvent {
+fn file_access_event(facts: AccessFacts, object: u64, mode: FileAccess, count: u32) -> AuditEvent {
     let rights = if mode == FileAccess::Read {
         Rights::READ
     } else {
@@ -900,6 +900,7 @@ fn file_access_event(facts: AccessFacts, object: u64, mode: FileAccess) -> Audit
         mode.as_u8(),
     )
     .with_detail(facts.directory)
+    .with_count(count)
     .into_event()
 }
 
@@ -1394,7 +1395,10 @@ fn handle_service_complete(frame: &mut SyscallContext) {
 }
 
 /// `OBJECT_SUBOP_RECORD_ACCESS` (#409): the storage service reports the first access per
-/// (app, object, mode) of the request it is serving. The kernel checks the access fits the
+/// (app, object, mode) of the request it is serving, and (#410) with `r9` the accesses of that
+/// (app, object, mode) since its last report, this one included (0 is read as 1). A repeat
+/// report must come with a request of the same (app, object, mode), so the service cannot
+/// report accesses no request made. The kernel checks the access fits the
 /// request ([`ObjectRequestQueue::access_facts`]) and records it with the app it attested at
 /// submit, charged to the client, so the client's ring budget bounds what the service can
 /// make the log hold about it.
@@ -1418,7 +1422,8 @@ fn handle_record_access(frame: &mut SyscallContext) {
         frame.rax = SYSCALL_EINVAL;
         return;
     };
-    super::audit::record(file_access_event(facts, object, mode));
+    let count = u32::try_from(frame.r9.max(1)).unwrap_or(u32::MAX);
+    super::audit::record(file_access_event(facts, object, mode, count));
     frame.rax = 0;
 }
 
@@ -1574,7 +1579,7 @@ mod tests {
             directory: directory::HOME_DIRECTORY_ID,
         };
         let entry = directory::HOME_DIRECTORY_ID + 2;
-        let event = file_access_event(facts, entry, FileAccess::Rename);
+        let event = file_access_event(facts, entry, FileAccess::Rename, 1);
         assert_eq!(event.charged_holder(), HolderId(12));
         let record = AccessRecord::from_event(&event).unwrap();
         assert_eq!(
@@ -1588,8 +1593,11 @@ mod tests {
         );
         assert_eq!(record.phase, FileAccess::Rename.as_u8());
         assert_eq!(record.requested, Rights::WRITE);
-        let read = file_access_event(facts, entry, FileAccess::Read);
+        let read = file_access_event(facts, entry, FileAccess::Read, 1);
         assert_eq!(read.requested, Rights::READ);
+        // #410: a repeat report carries the accesses since the last one.
+        let repeat = file_access_event(facts, entry, FileAccess::Read, 7);
+        assert_eq!(AccessRecord::from_event(&repeat).unwrap().count, 7);
     }
 
     #[test]

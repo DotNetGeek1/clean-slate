@@ -19,6 +19,7 @@ pub(crate) mod handle_family;
 pub(crate) mod input;
 #[cfg(any(test, clean_slate_system_init))]
 pub(crate) mod launcher;
+pub(crate) mod ledger;
 pub(crate) mod network;
 pub(crate) mod object;
 pub(crate) mod process_control;

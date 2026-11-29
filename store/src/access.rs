@@ -5,7 +5,12 @@
 //! requests through a ledgered directory ([`is_ledgered`]), the storage service works out
 //! what each request does to which object ([`accesses_of`]) and keeps one [`AccessEntry`] per
 //! (app, object, mode) in an [`AccessLedger`]: the first access is reported to the kernel,
-//! which writes it into the audit log; later ones only add to the entry's count.
+//! which writes it into the audit log; later ones add to the entry's count, and (#410) an
+//! entry reports the accesses since its last report at most once per
+//! [`REPEAT_REPORT_INTERVAL_MS`], on a request of that (app, object, mode), so a polling app
+//! costs a record per entry per interval and the ledger's counts trail by that interval at
+//! most. Repeats the service has not reported when it stops or the app stops accessing the
+//! entry stay uncounted in the ledger.
 //!
 //! Names stay out of it. An app writes the directory's name table itself, so a name it gives
 //! is not evidence; the service records the object id, and the ledger (#410) resolves it to a
@@ -29,6 +34,10 @@ use clean_slate_service_fixtures::{
 
 use crate::ObjectStore;
 
+/// How often an entry reports its repeat accesses at most (#410), as the network ledger
+/// reports closes (#408).
+pub const REPEAT_REPORT_INTERVAL_MS: u64 = 10_000;
+
 /// Most (app, object, mode) entries one boot's ledger holds. A home directory has 16
 /// objects and five modes, so this is room for three apps using every mode on every file.
 pub const ACCESS_LEDGER_CAPACITY: usize = 256;
@@ -43,6 +52,10 @@ pub struct AccessEntry {
     pub mode: FileAccess,
     /// Accesses so far, the first included.
     pub count: u64,
+    /// Accesses reported to the kernel so far.
+    pub reported: u64,
+    /// Monotonic ms of the last report.
+    pub reported_at_ms: u64,
 }
 
 /// What [`AccessLedger::note`] did with an access.
@@ -50,8 +63,10 @@ pub struct AccessEntry {
 pub enum Noted {
     /// A new entry: report it.
     First,
-    /// The entry's count is now this.
+    /// The entry's count is now this; nothing to report yet.
     Repeat(u64),
+    /// Report this many accesses: the ones since the entry's last report, this one included.
+    Report(u64),
     /// The ledger is full: the access is only counted in [`AccessLedger::lost`].
     Lost,
 }
@@ -72,14 +87,28 @@ impl AccessLedger {
         }
     }
 
-    /// Counts one access of `object` by `app` in `mode`, reached through `directory`.
-    pub fn note(&mut self, app: u64, object: u64, directory: u64, mode: FileAccess) -> Noted {
+    /// Counts one access of `object` by `app` in `mode`, reached through `directory`, at
+    /// monotonic time `now_ms`.
+    pub fn note(
+        &mut self,
+        app: u64,
+        object: u64,
+        directory: u64,
+        mode: FileAccess,
+        now_ms: u64,
+    ) -> Noted {
         if let Some(entry) = self
             .entries
             .iter_mut()
             .find(|entry| entry.app == app && entry.object == object && entry.mode == mode)
         {
             entry.count = entry.count.saturating_add(1);
+            if now_ms.saturating_sub(entry.reported_at_ms) >= REPEAT_REPORT_INTERVAL_MS {
+                let since = entry.count - entry.reported;
+                entry.reported = entry.count;
+                entry.reported_at_ms = now_ms;
+                return Noted::Report(since);
+            }
             return Noted::Repeat(entry.count);
         }
         if self.entries.len() >= ACCESS_LEDGER_CAPACITY {
@@ -92,6 +121,8 @@ impl AccessLedger {
             directory,
             mode,
             count: 1,
+            reported: 1,
+            reported_at_ms: now_ms,
         });
         Noted::First
     }
@@ -209,6 +240,8 @@ mod tests {
         store: ObjectStore<FakeBlockDevice>,
         ledger: AccessLedger,
         reported: Vec<(u64, u64, FileAccess)>,
+        counts: Vec<u64>,
+        now_ms: u64,
     }
 
     impl Harness {
@@ -218,6 +251,8 @@ mod tests {
                 store: ObjectStore::format(FakeBlockDevice::new(geometry).unwrap()).unwrap(),
                 ledger: AccessLedger::new(),
                 reported: Vec::new(),
+                counts: Vec::new(),
+                now_ms: 0,
             }
         }
 
@@ -242,13 +277,18 @@ mod tests {
                 payload
             };
             let reported = &mut self.reported;
+            let counts = &mut self.counts;
             serve_recorded(
                 &mut self.store,
                 &mut self.ledger,
                 &request,
                 body,
                 BUDGET,
-                |object, mode| reported.push((app, object, mode)),
+                self.now_ms,
+                |object, mode, count| {
+                    reported.push((app, object, mode));
+                    counts.push(count);
+                },
             )
             .0
         }
@@ -290,6 +330,42 @@ mod tests {
         assert_eq!(h.ledger.count_of(SHELL, FILE, FileAccess::Read), 5);
         let entry = h.ledger.entries()[1];
         assert_eq!((entry.directory, entry.count), (HOME, 5));
+    }
+
+    /// #410: repeats are reported, as a count since the last report, at most once per
+    /// interval, on a request of the same (app, object, mode).
+    #[test]
+    fn repeats_are_reported_once_an_interval_has_passed() {
+        let mut h = Harness::new();
+        assert_eq!(
+            h.home(SHELL, OBJECT_OP_WRITE, FILE, b"hello"),
+            OBJECT_STATUS_OK
+        );
+        h.reported.clear();
+        h.counts.clear();
+        let read = |h: &mut Harness| {
+            assert_eq!(
+                h.run(SHELL, HOME, OBJECT_OP_READ_AT, FILE, 0, &[0; 5]),
+                OBJECT_STATUS_OK
+            )
+        };
+        h.now_ms = 1_000;
+        read(&mut h);
+        for _ in 0..3 {
+            h.now_ms += 1_000;
+            read(&mut h);
+        }
+        assert_eq!(h.counts, [1], "the first read only");
+        h.now_ms = 1_000 + REPEAT_REPORT_INTERVAL_MS;
+        read(&mut h);
+        assert_eq!(h.counts, [1, 4]);
+        h.now_ms += REPEAT_REPORT_INTERVAL_MS - 1;
+        read(&mut h);
+        h.now_ms += 1;
+        read(&mut h);
+        assert_eq!(h.counts, [1, 4, 2]);
+        assert_eq!(h.reported, vec![(SHELL, FILE, FileAccess::Read); 3]);
+        assert_eq!(h.ledger.count_of(SHELL, FILE, FileAccess::Read), 7);
     }
 
     #[test]
@@ -461,11 +537,17 @@ mod tests {
     fn a_full_ledger_counts_what_it_cannot_keep() {
         let mut ledger = AccessLedger::new();
         for app in 0..ACCESS_LEDGER_CAPACITY as u64 {
-            assert_eq!(ledger.note(app, FILE, HOME, FileAccess::Read), Noted::First);
+            assert_eq!(
+                ledger.note(app, FILE, HOME, FileAccess::Read, 0),
+                Noted::First
+            );
         }
-        assert_eq!(ledger.note(9999, FILE, HOME, FileAccess::Read), Noted::Lost);
         assert_eq!(
-            ledger.note(0, FILE, HOME, FileAccess::Read),
+            ledger.note(9999, FILE, HOME, FileAccess::Read, 0),
+            Noted::Lost
+        );
+        assert_eq!(
+            ledger.note(0, FILE, HOME, FileAccess::Read, 0),
             Noted::Repeat(2)
         );
         assert_eq!(ledger.lost(), 1);

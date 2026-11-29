@@ -13,17 +13,30 @@
 //! more, so what the log holds is in the store with its cursor, and exits. A refused read, a failed store request or
 //! a failed clock or wait is a `FAIL` line and `ud2`, which init's restart policy handles like
 //! any other service fault.
+//!
+//! #410: it also keeps the privacy ledger. After the chain is open it loads the ledger index
+//! (`clean_slate_supervisor::ledger_store`), catching it up with the chain or rebuilding it,
+//! adds each drain's kept records to it, and writes it every few drains and when it stops. It
+//! serves the ledger port (`Grant::LedgerService`) between drains, answering each request at
+//! once from the index and looking file names up in the home and `Documents/` name tables. An
+//! index that cannot be opened is a `FAIL` line, and the port then answers `Unavailable`; the
+//! chain is kept either way.
 
 #![no_std]
 #![no_main]
 
+use core::cell::UnsafeCell;
+
 use clean_slate_capability::syscall_abi::SYSCALL_NR_CAP_AUDIT_READ;
-use clean_slate_capability::AUDIT_EVENT_SIZE_BYTES;
+use clean_slate_capability::{ResourceClass, AUDIT_EVENT_SIZE_BYTES, LEDGER_PORT_ID};
+use clean_slate_native_abi::directory::{DOCUMENTS_DIRECTORY_ID, HOME_DIRECTORY_ID};
+use clean_slate_native_abi::ledger::LEDGER_DISCONNECT_OVERRUN;
 use clean_slate_native_abi::service_ready::ServiceReadyResult;
 use clean_slate_native_abi::status::is_status;
+use clean_slate_native_abi::RecvKind;
 use clean_slate_runtime::clock;
 use clean_slate_runtime::console::Console;
-use clean_slate_runtime::port::{now, Deadline, WorkSet};
+use clean_slate_runtime::port::{now, Deadline, Server, WorkSet};
 use clean_slate_runtime::storage::Directory;
 use clean_slate_runtime::{process, Error, Kernel, Syscalls};
 use clean_slate_service_fixtures::audit_service::{
@@ -34,11 +47,31 @@ use clean_slate_supervisor::audit_reader::{
     DrainError, AUDIT_READ_BATCH,
 };
 use clean_slate_supervisor::audit_store::{worth_keeping, AuditStore, Damage, OpenReport};
+use clean_slate_supervisor::ledger::LedgerIndex;
+use clean_slate_supervisor::ledger_query::{answer, TableNames};
+use clean_slate_supervisor::ledger_store::{LedgerSource, LedgerStore};
 
 /// Nothing ever sets this bit, so a wait on it ends only at its deadline.
 const WAIT_MASK: u32 = 1;
 /// The stop notice's bit (#374).
 const STOP_BIT: u32 = 1;
+/// The ledger port's request and notice bits (#410).
+const LEDGER_REQUEST_BIT: u32 = 2;
+const LEDGER_NOTICE_BIT: u32 = 3;
+
+/// The ledger index: 64 KiB, so it lives in the image's zeroed data rather than on the stack.
+struct IndexCell(UnsafeCell<LedgerIndex>);
+
+// SAFETY: the service is one thread, and `index` is its only accessor.
+unsafe impl Sync for IndexCell {}
+
+static INDEX: IndexCell = IndexCell(UnsafeCell::new(LedgerIndex::new()));
+
+/// The ledger index. Called once, at start; the one reference is passed on from there.
+fn index() -> &'static mut LedgerIndex {
+    // SAFETY: one thread, and `_start` calls this once.
+    unsafe { &mut *INDEX.0.get() }
+}
 
 struct KernelAuditLog {
     capability: u64,
@@ -64,12 +97,16 @@ impl AuditLogSource for KernelAuditLog {
     }
 }
 
-/// Keeps every record worth keeping in the store, with its wall-clock time.
+/// Keeps every record worth keeping in the store, with its wall-clock time, and adds them to
+/// the ledger index (#410).
 struct StoreSink {
     store: AuditStore,
     boot_epoch_ns: Option<u64>,
     reader: u64,
     store_id: u64,
+    index: &'static mut LedgerIndex,
+    /// `None` when the index could not be opened.
+    ledger: Option<LedgerStore>,
 }
 
 impl AuditSink for StoreSink {
@@ -79,13 +116,78 @@ impl AuditSink for StoreSink {
         next_since: u64,
     ) -> Result<(), Error> {
         let (reader, store) = (self.reader, self.store_id);
-        self.store.append(
-            &mut Kernel,
-            batch,
-            |event| worth_keeping(event, reader, store),
-            self.boot_epoch_ns,
-            next_since,
-        )
+        let keep = |event: &[u8; AUDIT_EVENT_SIZE_BYTES]| worth_keeping(event, reader, store);
+        self.store
+            .append(&mut Kernel, batch, keep, self.boot_epoch_ns, next_since)?;
+        let Some(ledger) = self.ledger.as_mut() else {
+            return Ok(());
+        };
+        let boot = self.store.header().boot;
+        self.index.apply_kept(batch, keep, self.boot_epoch_ns, boot);
+        ledger
+            .after_drain(&mut Kernel, self.index, self.store.header(), false)
+            .map(drop)
+    }
+}
+
+impl StoreSink {
+    /// Writes the index if it is behind the chain (at stop).
+    fn flush_ledger(&mut self) -> Result<(), Error> {
+        match self.ledger.as_mut() {
+            Some(ledger) => ledger
+                .after_drain(&mut Kernel, self.index, self.store.header(), true)
+                .map(drop),
+            None => Ok(()),
+        }
+    }
+}
+
+/// The ledger port (#410): its serve capability and the name tables' handles.
+struct LedgerPort {
+    server: Server,
+    home_names: u64,
+    documents_names: u64,
+}
+
+impl LedgerPort {
+    /// Answers every queued request; a client whose queue is full is disconnected.
+    fn serve(&self, sink: &StoreSink) {
+        let index = sink.ledger.as_ref().map(|_| &*sink.index);
+        while let Ok(Some(record)) = self.server.recv(&mut Kernel) {
+            if record.kind != RecvKind::Request {
+                continue;
+            }
+            let (home, documents) = (self.home_names, self.documents_names);
+            let mut names = TableNames::new(|table| {
+                let handle = if table == HOME_DIRECTORY_ID {
+                    home
+                } else if table == DOCUMENTS_DIRECTORY_ID {
+                    documents
+                } else {
+                    0
+                };
+                (handle != 0)
+                    .then(|| Directory::new(handle, table).table(&mut Kernel).ok())
+                    .flatten()
+            });
+            let connection = record.envelope.connection;
+            let mut overrun = false;
+            answer(index, &record.frame, &mut names, |frame| {
+                match self.server.post(&mut Kernel, connection, frame) {
+                    Ok(()) => true,
+                    Err(Error::WouldBlock) => {
+                        overrun = true;
+                        false
+                    }
+                    Err(_) => false,
+                }
+            });
+            if overrun {
+                let _ = self
+                    .server
+                    .disconnect(&mut Kernel, connection, LEDGER_DISCONNECT_OVERRUN);
+            }
+        }
     }
 }
 
@@ -171,11 +273,57 @@ pub extern "C" fn _start() -> ! {
             ),
         );
     }
+    let index = index();
+    let ledger = match LedgerStore::open(&mut Kernel, directory, store.header(), index) {
+        Ok((ledger, source)) => {
+            let (how, records) = match source {
+                LedgerSource::Index => ("index", 0),
+                LedgerSource::CaughtUp(records) => ("caught-up", records),
+                LedgerSource::Rebuilt(records) => ("rebuilt", records),
+            };
+            emit_line(
+                &mut emit,
+                format_args!(
+                    "[ADT ] ledger apps={} source={how} records={records}",
+                    index.apps().len()
+                ),
+            );
+            Some(ledger)
+        }
+        Err(error) => {
+            emit_line(
+                &mut emit,
+                format_args!("[ADT ] FAIL ledger open status={:#x}", status(error)),
+            );
+            None
+        }
+    };
     let mut sink = StoreSink {
         store,
         boot_epoch_ns,
         reader: bootstrap.self_pid,
         store_id: bootstrap.store_directory_id,
+        index,
+        ledger,
+    };
+    // The port is there when the row holds `Grant::LedgerService`; without it the service
+    // keeps the index and answers no one.
+    let port = Server::find(&mut Kernel, ResourceClass::Ledger, LEDGER_PORT_ID)
+        .ok()
+        .filter(|server| {
+            server
+                .bind_wake(&mut Kernel, work_set, LEDGER_REQUEST_BIT, LEDGER_NOTICE_BIT)
+                .is_ok()
+        })
+        .map(|server| LedgerPort {
+            server,
+            home_names: bootstrap.home_names_capability,
+            documents_names: bootstrap.documents_names_capability,
+        });
+    let port_mask = if port.is_some() {
+        (1 << LEDGER_REQUEST_BIT) | (1 << LEDGER_NOTICE_BIT)
+    } else {
+        0
     };
 
     let mut drain = drain;
@@ -205,7 +353,14 @@ pub extern "C" fn _start() -> ! {
         if stopping {
             // #374: that drain was the last. Every record it read is in the store, and the
             // store's cursor with them, so the next boot's instance verifies a chain with no
-            // gap and does not read the same records again.
+            // gap and does not read the same records again. The ledger index follows it, so
+            // the next boot uses it as it is.
+            if let Err(error) = sink.flush_ledger() {
+                emit_line(
+                    &mut emit,
+                    format_args!("[ADT ] FAIL ledger write status={:#x}", status(error)),
+                );
+            }
             let header = *sink.store.header();
             emit_line(
                 &mut emit,
@@ -216,13 +371,26 @@ pub extern "C" fn _start() -> ! {
             );
             process::exit();
         }
-        let Ok(now) = now(&mut Kernel) else {
+        let Ok(start) = now(&mut Kernel) else {
             fail(console, b"[ADT ] FAIL WORK_SET NOW failed");
         };
-        let deadline = Deadline::after(now, AUDIT_DRAIN_PERIOD_NS);
-        match work_set.sleep_until(&mut Kernel, WAIT_MASK | stop.mask(), deadline) {
-            Ok(ready) => stopping = stop.asked(ready),
-            Err(_) => fail(console, b"[ADT ] FAIL WORK_SET WAIT failed"),
+        let deadline = Deadline::after(start, AUDIT_DRAIN_PERIOD_NS);
+        // Until the next drain is due: answer the ledger port as requests come.
+        loop {
+            let mask = WAIT_MASK | stop.mask() | port_mask;
+            match work_set.sleep_until(&mut Kernel, mask, deadline) {
+                Ok(ready) => stopping = stop.asked(ready),
+                Err(_) => fail(console, b"[ADT ] FAIL WORK_SET WAIT failed"),
+            }
+            if let Some(port) = port.as_ref() {
+                port.serve(&sink);
+            }
+            let Ok(at) = now(&mut Kernel) else {
+                fail(console, b"[ADT ] FAIL WORK_SET NOW failed");
+            };
+            if stopping || at >= deadline.raw() {
+                break;
+            }
         }
     }
 }

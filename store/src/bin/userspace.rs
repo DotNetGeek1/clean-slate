@@ -258,21 +258,26 @@ fn run_object_service(bootstrap: &mut StorageServiceBootstrap) -> Result<u64, u6
             &request,
             payload,
             STORAGE_SERVICE_LIVE_BYTES_BUDGET,
-            |object, mode| record_access(role_handle, request.request_id, object, mode),
+            monotonic_ms(),
+            |object, mode, count| {
+                record_access(role_handle, request.request_id, object, mode, count)
+            },
         );
         let payload = read.as_deref().unwrap_or(&[]);
         object_service_complete_or_abandon(role_handle, request.request_id, status, payload)?;
     }
 }
 
-/// Reports a first file access to the kernel (`OBJECT_SUBOP_RECORD_ACCESS`), before the
-/// request completes. The kernel adds the app it attested; a refused or failed report
-/// changes nothing for the client, whose request is served either way.
+/// Reports file accesses to the kernel (`OBJECT_SUBOP_RECORD_ACCESS`), before the request
+/// completes: a first access (`count` 1), or (#410) the repeats since the entry's last report.
+/// The kernel adds the app it attested; a refused or failed report changes nothing for the
+/// client, whose request is served either way.
 fn record_access(
     role_handle: u64,
     request_id: u64,
     object: u64,
     mode: clean_slate_native_abi::object::FileAccess,
+    count: u64,
 ) {
     let _ = raw_syscall(
         SYSCALL_NR_CAP_OBJECT,
@@ -282,9 +287,21 @@ fn record_access(
             request_id,
             object,
             u64::from(mode.as_u8()),
-            0,
+            count,
         ],
     );
+}
+
+/// Monotonic milliseconds (syscall 24 `CLOCK`), for the file ledger's repeat reports; 0 before
+/// the kernel's clock is calibrated, which only holds repeats back.
+fn monotonic_ms() -> u64 {
+    use clean_slate_native_abi::clock::{CLOCK_SUBOP_MONOTONIC, SYSCALL_NR_CLOCK};
+    let ns = raw_syscall(SYSCALL_NR_CLOCK, [CLOCK_SUBOP_MONOTONIC, 0, 0, 0, 0, 0]);
+    if clean_slate_native_abi::status::is_status(ns) {
+        0
+    } else {
+        ns / 1_000_000
+    }
 }
 
 fn object_service_next(

@@ -760,19 +760,22 @@ fn handle_audit_refusal(frame: &mut SyscallContext) {
         frame.rax = SYSCALL_EINVAL;
         return;
     }
-    crate::capability::audit::record(
-        AuditEvent::new(
-            AuditKind::Authorize,
-            HolderId(caller_pid),
-            ResourceRef {
-                class: ResourceClass::Network,
-                id: destination.encode(),
-                instance_generation: 0,
-            },
-            requested,
-        )
-        .refused(PolicyRefusal::DestinationDenied),
-    );
+    let mut event = AuditEvent::new(
+        AuditKind::Authorize,
+        HolderId(caller_pid),
+        ResourceRef {
+            class: ResourceClass::Network,
+            id: destination.encode(),
+            instance_generation: 0,
+        },
+        requested,
+    )
+    .refused(PolicyRefusal::DestinationDenied);
+    // #410: the app the policy refused, as the kernel attested it, so the privacy ledger can
+    // list the refusal per app. The record names no capability handle (the kernel writes it),
+    // so the field is free.
+    event.handle = crate::service::net_app::app_of(caller_pid, caller_generation);
+    crate::capability::audit::record(event);
     frame.rax = 0;
 }
 

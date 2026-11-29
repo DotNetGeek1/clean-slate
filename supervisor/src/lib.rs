@@ -15,6 +15,12 @@ mod convergence;
 mod diagnostics;
 /// #237 init's launcher port.
 pub mod launcher;
+/// #410 privacy ledger: per-app summaries of the hash chain's ledger records.
+pub mod ledger;
+/// #410 ledger port: the answers to the ledger's queries.
+pub mod ledger_query;
+/// #410 privacy ledger on disk, kept in step with the hash chain.
+pub mod ledger_store;
 mod registry;
 mod restart_policy;
 mod runtime;

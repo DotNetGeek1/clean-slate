@@ -24,6 +24,9 @@ pub enum ResourceClass {
     /// Reading every process's CPU time and memory (#379): one resource, granted to init and
     /// to manifest rows with `Grant::SystemObserver`. 14 is taken by #372's power class.
     SystemObserve = 15,
+    /// The privacy-ledger port the audit service serves (#410): per-app summaries of file
+    /// and network access and of refusals, kept on disk across reboots.
+    Ledger = 16,
 }
 
 impl ResourceClass {
@@ -48,6 +51,7 @@ impl ResourceClass {
             13 => Some(Self::Launcher),
             14 => Some(Self::Power),
             15 => Some(Self::SystemObserve),
+            16 => Some(Self::Ledger),
             _ => None,
         }
     }
@@ -69,6 +73,7 @@ impl ResourceClass {
             Self::Launcher => "launcher",
             Self::Power => "power",
             Self::SystemObserve => "system-observe",
+            Self::Ledger => "ledger",
         }
     }
 }
@@ -79,6 +84,10 @@ pub const SERIAL_CONSOLE_DEVICE_ID: u64 = 0;
 
 /// `ResourceClass::Launcher` id of the one launcher port, served by init (#237).
 pub const LAUNCHER_PORT_ID: u64 = 1;
+
+/// `ResourceClass::Ledger` id of the one privacy-ledger port, served by the audit service
+/// (#410).
+pub const LEDGER_PORT_ID: u64 = 1;
 
 /// `ResourceClass::Power` id of the machine's power control, the only power resource (#372).
 pub const SYSTEM_POWER_ID: u64 = 0;
@@ -206,6 +215,17 @@ impl ResourceRef {
         Self {
             class: ResourceClass::Launcher,
             id: LAUNCHER_PORT_ID,
+            instance_generation: 0,
+        }
+    }
+
+    /// The privacy-ledger port (#410): `id` is [`LEDGER_PORT_ID`]. Each audit service instance
+    /// registers it again, and it has no instance generation, so a reader's capability keeps
+    /// working across an audit service restart.
+    pub const fn ledger_port() -> Self {
+        Self {
+            class: ResourceClass::Ledger,
+            id: LEDGER_PORT_ID,
             instance_generation: 0,
         }
     }

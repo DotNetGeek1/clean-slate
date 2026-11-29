@@ -1267,6 +1267,20 @@ impl crate::service::grants::BootstrapGrantAuthority for KernelBootstrapGrants {
     fn grant_console(&mut self, pid: u64) -> Result<u64, &'static str> {
         unsafe { crate::ipc::endpoint_table_mut() }.grant_console_capability_for_pid(pid)
     }
+
+    /// #410: `READ` on the two name tables alone. Without `DIRECTORY` the capability reaches
+    /// neither table's entries, and the storage service sees no directory for its requests, so
+    /// the ledger's own name lookups are not ledgered.
+    fn grant_ledger_names(&mut self, pid: u64) -> Result<(u64, u64), &'static str> {
+        use clean_slate_capability::{HolderId, Rights};
+        use clean_slate_native_abi::directory::{DOCUMENTS_DIRECTORY_ID, HOME_DIRECTORY_ID};
+        let grant = |table| {
+            crate::capability::object::grant_object_capability(HolderId(pid), table, Rights::READ)
+                .map(|handle| handle.encode())
+                .map_err(|_| "ledger name table grant failed")
+        };
+        Ok((grant(HOME_DIRECTORY_ID)?, grant(DOCUMENTS_DIRECTORY_ID)?))
+    }
 }
 
 /// Launches userspace init (`clean-slate-supervisor-init`, #218 S3b) directly on
@@ -1347,6 +1361,8 @@ fn launch_audit_userspace_service(
                     .ok_or("audit service row grants no audit store")?,
                 store_directory_id: AUDIT_STORE_DIRECTORY_ID,
                 log_read_through,
+                home_names_capability: handles.ledger_names.map_or(0, |names| names.0),
+                documents_names_capability: handles.ledger_names.map_or(0, |names| names.1),
             })
         },
     )

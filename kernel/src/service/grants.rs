@@ -18,6 +18,9 @@ pub(crate) trait BootstrapGrantAuthority {
     fn grant_audit_store(&mut self, pid: u64) -> Result<u64, &'static str>;
     /// Returns the console IPC send handle.
     fn grant_console(&mut self, pid: u64) -> Result<u64, &'static str>;
+    /// #410: returns the `READ` handles on the home directory's and the `Documents/` folder's
+    /// name tables, for the ledger's file names.
+    fn grant_ledger_names(&mut self, pid: u64) -> Result<(u64, u64), &'static str>;
 }
 
 /// Which client role a graphics role grant gives on the live compositor's port.
@@ -63,6 +66,11 @@ pub(crate) trait InstanceGrantAuthority {
     fn grant_native_network_client(&mut self, pid: u64, stats: bool) -> Result<(), &'static str>;
     /// `OBSERVE` on the system usage view (#379): every row of the resource snapshot.
     fn grant_system_observer(&mut self, pid: u64) -> Result<(), &'static str>;
+    /// #410: registers the privacy-ledger port for the instance and grants it `AUDIT_READ`
+    /// there, the port's serve right.
+    fn grant_ledger_service(&mut self, pid: u64) -> Result<(), &'static str>;
+    /// #410: `LEDGER_READ` on the privacy-ledger port.
+    fn grant_ledger_reader(&mut self, pid: u64) -> Result<(), &'static str>;
 }
 
 /// Which console port client a row is (#310, #311).
@@ -93,6 +101,8 @@ pub(crate) struct BootstrapGrantHandles {
     pub(crate) audit_reader: Option<u64>,
     pub(crate) audit_store: Option<u64>,
     pub(crate) console: Option<u64>,
+    /// The home and `Documents/` name-table handles (#410).
+    pub(crate) ledger_names: Option<(u64, u64)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,6 +133,11 @@ pub(crate) fn apply_bootstrap_grants<A: BootstrapGrantAuthority>(
             Grant::Console => {
                 handles.console = Some(authority.grant_console(pid)?);
             }
+            // The port is an instance grant; the name tables' handles go in the page.
+            Grant::LedgerService => {
+                handles.ledger_names = Some(authority.grant_ledger_names(pid)?);
+            }
+            Grant::LedgerReader => {}
             Grant::BlockDevice
             | Grant::NetworkService
             | Grant::GraphicsPort
@@ -184,6 +199,8 @@ pub(crate) fn apply_instance_grants<A: InstanceGrantAuthority>(
             // Carried by the `NativeNetworkClient` grant, which manifest validation puts first.
             Grant::NetworkStats => Ok(()),
             Grant::SystemObserver => authority.grant_system_observer(pid),
+            Grant::LedgerService => authority.grant_ledger_service(pid),
+            Grant::LedgerReader => authority.grant_ledger_reader(pid),
             Grant::ObjectServiceRole
             | Grant::AuditReader
             | Grant::AuditStore
@@ -228,6 +245,9 @@ mod tests {
         LauncherClient(u64, bool),
         NativeNetworkClient(u64, bool),
         SystemObserver(u64),
+        LedgerNames(u64),
+        LedgerService(u64),
+        LedgerReader(u64),
     }
 
     #[derive(Default)]
@@ -265,6 +285,12 @@ mod tests {
         fn grant_console(&mut self, pid: u64) -> Result<u64, &'static str> {
             self.calls.push(Call::Console(pid));
             self.outcome(Grant::Console).map(|()| 0xc0e5)
+        }
+
+        fn grant_ledger_names(&mut self, pid: u64) -> Result<(u64, u64), &'static str> {
+            self.calls.push(Call::LedgerNames(pid));
+            self.outcome(Grant::LedgerService)
+                .map(|()| (0x1e01, 0x1e02))
         }
     }
 
@@ -341,6 +367,16 @@ mod tests {
         fn grant_system_observer(&mut self, pid: u64) -> Result<(), &'static str> {
             self.calls.push(Call::SystemObserver(pid));
             self.outcome(Grant::SystemObserver)
+        }
+
+        fn grant_ledger_service(&mut self, pid: u64) -> Result<(), &'static str> {
+            self.calls.push(Call::LedgerService(pid));
+            self.outcome(Grant::LedgerService)
+        }
+
+        fn grant_ledger_reader(&mut self, pid: u64) -> Result<(), &'static str> {
+            self.calls.push(Call::LedgerReader(pid));
+            self.outcome(Grant::LedgerReader)
         }
     }
 
@@ -440,9 +476,17 @@ mod tests {
         use clean_slate_service_fixtures::AUDIT_SERVICE_ID;
         let mut recorder = Recorder::default();
         let handles = apply_both(grants_for(SYSTEM_MANIFEST, AUDIT_SERVICE_ID), &mut recorder);
+        // #410: the name tables at bootstrap, the ledger port once the instance has a
+        // generation.
         assert_eq!(
             recorder.calls,
-            [Call::AuditReader(7), Call::Console(7), Call::AuditStore(7)]
+            [
+                Call::AuditReader(7),
+                Call::Console(7),
+                Call::AuditStore(7),
+                Call::LedgerNames(7),
+                Call::LedgerService(7),
+            ]
         );
         assert_eq!(
             handles,
@@ -451,8 +495,17 @@ mod tests {
                 audit_reader: Some(0xad17),
                 audit_store: Some(0xad57),
                 console: Some(0xc0e5),
+                ledger_names: Some((0x1e01, 0x1e02)),
             }
         );
+    }
+
+    #[test]
+    fn a_ledger_reader_gets_its_right_once_it_is_spawned_and_nothing_at_bootstrap() {
+        let mut recorder = Recorder::default();
+        let handles = apply_both(&[Grant::LedgerReader], &mut recorder);
+        assert_eq!(recorder.calls, [Call::LedgerReader(7)]);
+        assert_eq!(handles, BootstrapGrantHandles::default());
     }
 
     #[test]
