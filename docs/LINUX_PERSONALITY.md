@@ -397,6 +397,8 @@ peer with `FixtureOptions.m9_profile` (DNS A → `10.77.0.50`, HTTP on
 answers the probe's `GET /` only after receiving the whole request, and the lane requires
 exactly one answered request and no refused connection (#255).
 
+Privacy ledger (#408): Linux sockets go through the same network service, so their allowed connections and the service lookups they make are recorded per app like a native app's, attributed to the app the kernel attests (a `fork` child counts as its parent's app). A program that resolves names itself (BusyBox reads `/etc/resolv.conf` and sends its own query) shows up as a UDP connection to the resolver rather than as a lookup with a name. See [NETWORK.md, Privacy ledger records](NETWORK.md#privacy-ledger-records-408).
+
 ## M8.2 — ELF loader and process image (#92)
 
 `kernel/src/process/linux_image.rs` turns the frozen fixture bytes into a

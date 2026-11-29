@@ -92,6 +92,8 @@ use crate::{
 const HOOKS_FEATURE: &str = "system-test-hooks";
 const NETWORK_SERVICE: u32 = 0x5200;
 const CONSOLE_SERVICE: u32 = 0x5600;
+/// The serial shell's manifest row, the app its network use is attributed to (#408).
+const SERIAL_SHELL_ROW: u32 = 0x5400;
 /// The console row's liveness period (#376), `CONSOLE_LIVENESS_PERIOD_NS`, stated here rather
 /// than taken from the code under test.
 const CONSOLE_LIVENESS_PERIOD_MS: u64 = 10_000;
@@ -139,11 +141,14 @@ const AUDIT_FLOOD_SEND: [u8; AUDIT_FLOOD_DENIALS as usize + 1] = {
 enum Expect {
     /// These whole lines, in order and adjacent, then a prompt, with the fixture peer having
     /// sent at least `fixture_a_answers` A records meanwhile, and answered exactly
-    /// `http_responses` received HTTP requests and refused none.
+    /// `http_responses` received HTTP requests and refused none. With `allowed`, the audit
+    /// service also printed the privacy-ledger record of a first connection to that
+    /// destination, attributed to the serial shell's row (#408).
     Network {
         lines: &'static [&'static str],
         fixture_a_answers: u32,
         http_responses: u32,
+        allowed: Option<&'static str>,
     },
     /// The fixture peer holds the reader's connection unanswered, has received its request,
     /// and the shell has printed no prompt.
@@ -183,6 +188,7 @@ const RESOLVE: Step = Step {
         lines: &["m7.fixture.test 10.77.0.50"],
         fixture_a_answers: 1,
         http_responses: 0,
+        allowed: None,
     },
 };
 /// `fetch` prints only the body. Its lookup may be answered from the network service's cache,
@@ -194,8 +200,12 @@ const FETCH: Step = Step {
         lines: &["M9-FIXTURE-HTTP"],
         fixture_a_answers: 0,
         http_responses: 1,
+        allowed: Some(ALLOWED_DESTINATION),
     },
 };
+/// Where `fetch` and `wget` connect. Each network instance records an app's first connection
+/// to a destination, so the fetch after the restart is recorded again (#408).
+const ALLOWED_DESTINATION: &str = "10.77.0.50:4001/tcp";
 const WGET: Step = Step {
     name: "wget",
     send: b"wget -q -O - http://m7.fixture.test:4001/\r",
@@ -203,6 +213,7 @@ const WGET: Step = Step {
         lines: &["M9-FIXTURE-HTTP"],
         fixture_a_answers: 1,
         http_responses: 1,
+        allowed: Some(ALLOWED_DESTINATION),
     },
 };
 
@@ -995,8 +1006,12 @@ fn check_step(
             lines: want,
             fixture_a_answers,
             http_responses,
+            allowed,
         } => {
             check_lines(segment, want)?;
+            if let Some(destination) = allowed {
+                check_allowed(segment, destination, state)?;
+            }
             let answers = now
                 .fixture_a_answers
                 .saturating_sub(before.fixture_a_answers);
@@ -1031,6 +1046,32 @@ fn check_step(
         Expect::ConsoleHang => check_console_hang(segment, state),
         Expect::ConsoleInput(want) => check_console_input(segment, want, state),
         Expect::Refused { destination } => check_refused(segment, destination, before, now, state),
+    }
+}
+
+/// The ledger record of an allowed connection (#408), printed by the audit service: the
+/// serial shell's row as the app, and as the client the shell itself (native) or a process
+/// other than the shell (BusyBox's `wget` child, of the same app through `fork`).
+fn check_allowed(segment: &str, destination: &str, state: State) -> Result<(), String> {
+    let prefix = format!("[IPC ] console pid={}: [ADT ] #", state.audit_pid);
+    let suffix = format!(" allow net {destination} app={SERIAL_SHELL_ROW:#x}");
+    let record = kernel_lines(segment, &prefix)
+        .find(|line| line.ends_with(&suffix))
+        .ok_or_else(|| format!("waiting for the audit service to print {suffix:?}"))?;
+    let holder = record[prefix.len()..]
+        .split(' ')
+        .nth(1)
+        .and_then(|holder| holder.parse::<u64>().ok())
+        .ok_or_else(|| format!("no holder in {record:?}"))?;
+    match state.kind {
+        ShellKind::Native if holder != state.shell.pid => Err(format!(
+            "the allowed connection names pid={holder}, not the shell pid={}: {record:?}",
+            state.shell.pid
+        )),
+        ShellKind::BusyBox if holder == state.shell.pid => Err(format!(
+            "the allowed connection names the shell itself: {record:?}"
+        )),
+        _ => Ok(()),
     }
 }
 
@@ -1897,8 +1938,22 @@ mod tests {
         );
         assert!(check_step(&RESOLVE, resolve, counts(0, 0, 0), counts(1, 1, 0), state).is_err());
         let fetch = &format!(
-            "fetch http://m7.fixture.test:4001/\r\n[CON ] pid={SHELL}: M9-FIXTURE-HTTP\n{}",
+            "fetch http://m7.fixture.test:4001/\r\n[CON ] pid={SHELL}: M9-FIXTURE-HTTP\n{}\
+             [IPC ] console pid={AUDIT}: [ADT ] #40 {SHELL} allow net 10.77.0.50:4001/tcp app=0x5400\n",
             prompt_line()
+        );
+        // The ledger record must be there, under the shell and its row.
+        let unrecorded = fetch.replace(" allow net", " close net");
+        assert!(
+            check_step(&FETCH, &unrecorded, counts(1, 0, 0), counts(1, 1, 0), state)
+                .unwrap_err()
+                .contains("allow net")
+        );
+        let elsewhere = fetch.replace(&format!("#40 {SHELL} "), "#40 12 ");
+        assert!(
+            check_step(&FETCH, &elsewhere, counts(1, 0, 0), counts(1, 1, 0), state)
+                .unwrap_err()
+                .contains("not the shell")
         );
         // The lookup may come from the network service's cache.
         assert!(check_step(&FETCH, fetch, counts(1, 0, 0), counts(1, 1, 0), state).is_ok());
@@ -1914,7 +1969,14 @@ mod tests {
 
         let state = busybox_booted();
         let wget = &format!(
-            "wget -q -O - http://m7.fixture.test:4001/\r\n[CON ] pid=7: M9-FIXTURE-HTTP\n[CON ] pid={SHELL}: # \n"
+            "wget -q -O - http://m7.fixture.test:4001/\r\n[CON ] pid=7: M9-FIXTURE-HTTP\n[CON ] pid={SHELL}: # \n\
+             [IPC ] console pid={AUDIT}: [ADT ] #41 7 allow net 10.77.0.50:4001/tcp app=0x5400\n"
+        );
+        let by_shell = wget.replace("#41 7 ", &format!("#41 {SHELL} "));
+        assert!(
+            check_step(&WGET, &by_shell, counts(1, 0, 0), counts(2, 1, 0), state)
+                .unwrap_err()
+                .contains("the shell itself")
         );
         assert!(check_step(&WGET, wget, counts(1, 0, 0), counts(2, 1, 0), state).is_ok());
         assert!(check_step(&WGET, wget, counts(1, 0, 0), counts(1, 1, 0), state).is_err());

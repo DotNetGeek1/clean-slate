@@ -22,9 +22,11 @@ pub mod manifest;
 pub mod native_programs;
 /// #353 native network probe row, policy and lane checks.
 pub mod net_probe;
+/// #378 per-app network counters the network service keeps.
+/// #408 per-app connection and lookup ledger the network service reports to the audit ring.
+pub mod network_ledger;
 pub mod network_policy;
 mod network_service;
-/// #378 per-app network counters the network service keeps.
 pub mod network_stats;
 mod network_transport;
 /// M6.3 object-capability protocol (lane-owned).
@@ -79,14 +81,16 @@ pub use network_transport::{
     NETWORK_SERVICE_RESULT_ERROR, NETWORK_SERVICE_RESULT_OK, NETWORK_SERVICE_RESULT_PENDING,
     NETWORK_SERVICE_TRUST_ADDRESS, NETWORK_SERVICE_TRUST_PAGES, NETWORK_STATUS_PENDING,
     NETWORK_UNAUTHORIZED_PROBE_SERVICE_ID_VALUE, NET_SERVICE_ROLE_ID, NET_SUBOP_ACK_HOLDER_EXIT,
-    NET_SUBOP_AUDIT_REFUSAL, NET_SUBOP_DISCARD, NET_SUBOP_MONOTONIC_TICKS, NET_SUBOP_POLL,
-    NET_SUBOP_POP_HOLDER_EXIT, NET_SUBOP_PUBLISH_RESOLVER, NET_SUBOP_RAW_GEOMETRY,
+    NET_SUBOP_AUDIT_ACCESS, NET_SUBOP_AUDIT_REFUSAL, NET_SUBOP_DISCARD, NET_SUBOP_MONOTONIC_TICKS,
+    NET_SUBOP_POLL, NET_SUBOP_POP_HOLDER_EXIT, NET_SUBOP_PUBLISH_RESOLVER, NET_SUBOP_RAW_GEOMETRY,
     NET_SUBOP_RAW_RECEIVE, NET_SUBOP_RAW_TRANSMIT, NET_SUBOP_SERVICE_COMPLETE,
     NET_SUBOP_SERVICE_NEXT, NET_SUBOP_SUBMIT, NET_SUBOP_TICK_PERIOD_NS, NET_SUBOP_WAIT,
     NET_SUBOP_WAIT_WORK, NET_WAIT_WORK_MASK, NET_WAIT_WORK_REQUESTS, NET_WAIT_WORK_RX,
     NET_WAIT_WORK_STOP,
 };
-pub use network_transport::{NetLeaseEvent, NetLeaseReport};
+pub use network_transport::{
+    NetAccessReport, NetLeaseEvent, NetLeaseReport, NET_ACCESS_REPORT_BYTES,
+};
 pub use object_capability::{
     object_status_to_native, ObjectServiceDecodeError, ObjectServiceRequest, ObjectSubmitAt,
     ObjectSubmitAtError, OBJECT_EPOCH_UNBOUND, OBJECT_MAX_BUFFER_PAYLOAD_BYTES,
