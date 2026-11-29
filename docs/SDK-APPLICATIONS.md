@@ -92,12 +92,22 @@ The budget is a hard page count the kernel sets when it starts the row; the app 
 - **Add the overlap from growing.** Growing a large `Vec` or `VecDeque` maps the new block before it frees the old one, so the last growth needs both at once. Growing towards a known limit (`try_reserve_exact` up to the cap) keeps that overlap small.
 - **Round up with room to spare.** Pages are cheap until the address space limit (`NATIVE_MEMORY_MAX_BUDGET_PAGES`, 64 MiB). Running out is the thing to avoid.
 
-The shipped rows give the desktop shell and the playground 32 pages, two chunks for a window list and little else. The terminal gets 768 pages (3 MiB) for 1,000 rows of scrollback: about 1 MiB of rows, plus 0.75 MiB while the last growth copies, plus a chunk. The native shell (#388) also gets 768 pages: its file commands (#390) hold a whole file of up to 1 MiB, as `cat` output or a `>` redirection's capture, about 1.5 MiB at the peak while the last growth copies.
+The shipped rows give the desktop shell and the playground 32 pages, two chunks for a window list and little else. The terminal gets 768 pages (3 MiB) for 1,000 rows of scrollback: about 1 MiB of rows, plus 0.75 MiB while the last growth copies, plus a chunk. The native shell (#388) also gets 768 pages: its file commands (#390) hold a whole file of up to 1 MiB, as `cat` output or a `>` redirection's capture, about 1.5 MiB at the peak while the last growth copies. The Documents app (#415) gets 1,024 pages (4 MiB): the text editor's arena for a 1 MiB document (about 1.4 MiB, `ui::editor::Limits::DOCUMENT`), the file being opened (up to 1 MiB) and, for a file that is not UTF-8, its lossy copy while the read buffer is still held.
 
 When the heap refuses an allocation, what happens depends on how the app asked:
 
 - A fallible request (`try_reserve`, `try_reserve_exact`) gets an error and the app decides. The terminal reuses its oldest scrollback row instead of growing, so a full budget costs history, not the window.
 - Anything else ends in the app's `#[alloc_error_handler]`. Call `clean_slate_runtime::heap::exit_out_of_memory` there. It writes one console line, `<tag> exit reason=out-of-memory bytes=N pages=USED/BUDGET`, and exits normally, so the row's restart policy starts a fresh instance. The binary is built with `-Z build-std=core,alloc,compiler_builtins`.
+
+### Reference app: Documents
+
+`documents/` (#415, epic #412) is the reference native GUI app. Read it for the whole shape of one:
+
+- **Manifest row** (`DOCUMENTS_SERVICE_SPEC`): `Console`, `GraphicsAppRole` and `DocumentsDirectory`, nothing else. The directory grant (#414) puts a `READ | WRITE | DIRECTORY` handle on the Documents folder alone into the launch page (`DesktopLaunchPage::home`), so the app cannot list or open the rest of home. It holds no network grant, and its launch audit says so (`matches-manifest=1`). It is `Start::OnRequest`: the rail starts it.
+- **Library and binary**: everything but the syscalls is a `no_std` library with host tests (`app`, `store`, `document`, `render`, `session`); `src/bin/documents.rs` only reads the launch page, waits on its work set and passes events in. Storage goes through a `Store` trait, so tests run it against an in-memory store (`mem`) and the runtime's fake object store.
+- **UI**: the `ui` crate's tokens, widgets and the text editor (#413). Reference renders (`reference.rs`, `examples/render_reference.rs`, `docs/design/m10-documents-*.png`) and point probes check the layout.
+- **Not losing work**: a failed save (`ENOSPC`, `EIO`) keeps the buffer dirty; switching files, New and the window's close control ask to save, discard or cancel; the stop notice (#374) saves a dirty buffer to `<name>.unsaved` instead of blocking the system stop.
+- **Console lines** in the `[DOC ]` tag (`ready files=N`, `open`, `saved`, `error op=… status=…`, `stop saved=N`), each within one 64-byte console message, are what lanes read.
 
 ## Typed capabilities
 
