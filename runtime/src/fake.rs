@@ -303,6 +303,12 @@ impl FakeKernel {
         self.net.restart(new_handle);
     }
 
+    /// The network service instance goes away during the next network wait that blocks (on a
+    /// receive or accept), and none has replaced it yet (#405).
+    pub fn net_lose_instance_during_next_wait(&mut self) {
+        self.net.lose_instance_during_next_wait();
+    }
+
     /// #378: the client capability carries `NET_STATS`, and `STATS` answers `rows` with
     /// `untracked` requests from apps the table had no room for.
     pub fn net_stats(&mut self, rows: &[clean_slate_native_abi::net::NetAppStats], untracked: u32) {

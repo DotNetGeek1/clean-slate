@@ -638,11 +638,14 @@ Issuing revokes and releases the holder's earlier instance-bound client records 
 
 Host tests in `capability/network.rs` and `process/linux_socket/mod.rs` cover re-issue, 1000 restarts without accumulation, a launch with and without a live instance, a child forked before a restart, and the wake of a blocked reader and a poll waiter.
 
-**Proven in QEMU (#218 S7b).** `cargo xtask test-system` ([DEVELOPMENT.md](DEVELOPMENT.md)) boots the `system-test-hooks` build, the default image plus a kernel hook that faults a service with a real user-mode page fault when its control byte arrives on COM1: Ctrl-\ the network service, and Ctrl-], Ctrl-^ and Ctrl-_ the compositor, desktop shell and app (used by `test-system`'s desktop boot and by `test-system-desktop`). For the network service, under a live shell it shows:
+**Proven in QEMU (#218 S7b).** `cargo xtask test-system` ([DEVELOPMENT.md](DEVELOPMENT.md)) boots the `system-test-hooks` build, the default image plus a kernel hook that faults a service with a real user-mode page fault when its control byte arrives on COM1: Ctrl-\ the network service, and Ctrl-], Ctrl-^ and Ctrl-_ the compositor, desktop shell and app (used by `test-system`'s desktop boot and by `test-system-desktop`). Since #405 its main shell boot runs the native shell, and the Linux socket checks below are kept in a second, shorter boot of the same build with `opt/clean-slate/shell=busybox` (the **BusyBox boot**: `wget` through generation 1, the held `wget`, Ctrl-\, `wget` through generation 2, and the refused `wget`). For the network service, under a live BusyBox shell it shows:
 - the lost-socket path, which until then had host tests only: a BusyBox `wget` blocked in a TCP read of a peer that never answers is woken and fails with `ECONNRESET` (`wget: error getting response: Connection reset by peer`) after `[NET ] linux sockets lost`, and the shell survives and prompts again;
 - the revoke on the instance going away (`[CAP ] net client revoked`);
 - init's restart policy restarting the network service once (`[SUP ] restart service=20992 attempt=1`), the new instance registering as generation 2 with a launch audit that matches its manifest row, and the re-issue to the shell (`[CAP ] net client reissued holder=<shell pid> generation=2`);
-- `nslookup` and `wget` working again from the same shell through generation 2.
+- `wget` working again from the same shell through generation 2;
+- the per-app network policy (#221 stage E) refusing `wget` to port 0, the audit record naming the `wget` child, which `fork` attributed to the shell's row.
+
+The audit and console service faults, and `nslookup`'s old checks, moved to the native shell boot (`resolve`, `fetch`), which also shows the native client's side of the same fault: the kernel fails the native shell's outstanding receive (`[NET ] client requests reset count=<n> reason=instance-gone`) and wakes its wait, which finds the revoked capability, and `fetch` prints `nsh: fetch: the network service went away`.
 
 Each `wget` is a full exchange: the fixture answers only a request it has received, and the lane requires one answered request per `wget` step and no connection refused for lack of one. The blocked reader's request reaches the fixture's hold port too, which reports it and never answers. A child forked before the restart is covered by host tests only.
 

@@ -1,7 +1,7 @@
 //! `test-system-shell` (#218 S5; native since #392): the default image ends at an interactive
 //! shell on the serial console, the native shell (`nsh/`), and the host types into it.
-//! `test-system` keeps the BusyBox shell (`opt/clean-slate/shell=busybox`) under test; its
-//! checks of that shell's instances are here too ([`check_busybox_boot`]).
+//! `test-system` boots both shells: the native one ([`check_native_boot`]) and, for the Linux
+//! socket checks, BusyBox (`opt/clean-slate/shell=busybox`, [`check_busybox_boot`], #405).
 //!
 //! COM1 is a loopback socket, as in `test-serial-input` (QEMU's Windows stdio backend drops
 //! `\r` from piped stdin); the boot is otherwise `cargo xtask run`'s: the default image on a
@@ -318,7 +318,7 @@ pub(crate) fn expected_authority(pid: u64) -> String {
 pub(crate) enum ShellKind {
     /// The native shell, the default (#392).
     Native,
-    /// BusyBox `ash` (`opt/clean-slate/shell=busybox`), which `test-system` boots.
+    /// BusyBox `ash` (`opt/clean-slate/shell=busybox`), which `test-system`'s BusyBox boot runs.
     BusyBox,
 }
 
@@ -406,6 +406,11 @@ fn check_boot(segment: &str) -> Result<(u64, Shell), String> {
 
 /// [`check_boot`] for the BusyBox serial shell (`opt/clean-slate/shell=busybox`): the kernel
 /// and init each say so once.
+/// [`check_boot`], for `test-system`'s native shell boot (#405).
+pub(crate) fn check_native_boot(segment: &str) -> Result<(u64, Shell), String> {
+    check_boot(segment)
+}
+
 pub(crate) fn check_busybox_boot(segment: &str) -> Result<(u64, Shell), String> {
     let (init_pid, shell) = check_boot_of(segment, ShellKind::BusyBox)?;
     only_kernel_line(segment, "[KERN] boot option shell=busybox")?;

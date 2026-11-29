@@ -550,6 +550,8 @@ fn net_error(error: Error) -> String {
         Error::Failed(STATUS_EACCES) => {
             "not permitted (no network grant, or this shell's policy refuses it)".into()
         }
+        // The network service instance went away mid-call (#405); init restarts it.
+        Error::Gone => "the network service went away".into(),
         other => describe(other),
     }
 }
@@ -604,10 +606,8 @@ pub fn parse_url(url: &str) -> Result<HttpUrl, &'static str> {
     let (host, port) = match authority.rsplit_once(':') {
         Some((host, port)) => (
             host,
-            port.parse::<u16>()
-                .ok()
-                .filter(|port| *port != 0)
-                .ok_or("bad port")?,
+            // Port 0 parses: the shell's network policy refuses it, and audits that (#405).
+            port.parse::<u16>().ok().ok_or("bad port")?,
         ),
         None => (authority, 80),
     };

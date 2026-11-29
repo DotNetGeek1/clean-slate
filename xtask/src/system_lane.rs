@@ -7,47 +7,63 @@
 //! own code: the fault report, the Linux socket loss, the client capability revoke, init's
 //! restart policy, the new instance's launch audit and the capability re-issue.
 //!
-//! Before that boot, three short headless boots of the same kernel pass
+//! Before the shell boots, three short headless boots of the same kernel pass
 //! `-fw_cfg name=opt/clean-slate/desktop,string=q1-bare` ([`crate::system_desktop`]): one with a
 //! VirtIO-GPU, where init launches the compositor, desktop shell and app rows next to the base
 //! rows; one with no display, which boots base; and one with only the `-vga std` framebuffer,
 //! which runs the desktop at Q0; their serial shell is the native shell, the default (#392).
-//! The shell boot passes no desktop entry and requires `profile=base` and no desktop row.
+//! The shell boots pass no desktop entry and require `profile=base` and no desktop row.
 //!
-//! The shell boot is the one lane that keeps BusyBox `ash`, the Linux personality's shell,
-//! under test (#392): it passes `opt/clean-slate/shell=busybox`, and the kernel and init must
-//! each say so. Otherwise it is `test-system-shell`'s boot: a fresh lane-owned data disk, the
-//! network fixture peer and COM1 on a loopback socket. Each [`Step`] is typed once the step before it is complete:
+//! Then come two shell boots, each on a fresh lane-owned data disk with the network fixture peer
+//! and COM1 on a loopback socket, as `test-system-shell` boots. Each [`Step`] is typed once the
+//! step before it is complete.
+//!
+//! The **native shell boot** ([`NATIVE_BOOT`], #405) runs the default image's serial shell, `nsh`,
+//! with no fw_cfg entry:
 //!
 //! 1. The audit flood (#219): [`AUDIT_FLOOD_DENIALS`] Ctrl-A then Ctrl-B, and the audit service
 //!    must print what the ring's per-holder budget kept and exactly how much it lost
 //!    ([`check_audit_flood`]).
-//! 2. `nslookup` and `wget` from the shell reach the fixture through network generation 1.
-//! 3. A foreground `wget` to the fixture's hold port, which accepts and never answers, leaves
-//!    the shell's child blocked in a TCP read.
-//! 4. Ctrl-\ faults the network service. The blocked read must fail with the reset error and
-//!    the shell must still prompt; init restarts the service once; generation 2 passes its
-//!    launch audit, the shell's client capability is re-issued for it, and init settles again.
-//! 5. `nslookup` and `wget` from the same shell work again, through generation 2.
-//! 6. Ctrl-X faults the console service (#310); init restarts it, and the shell's console
-//!    client capability is re-issued for generation 2's port ([`check_console_fault`]).
-//! 7. A typed `echo` reaches the same shell through console generation 2, which says so.
-//! 8. Ctrl-N mutes console generation 2's health reports (#376): it keeps running, init ends it
+//! 2. Ctrl-Y faults the audit service, which resumes from its persisted cursor
+//!    ([`check_audit_fault`]).
+//! 3. `resolve` and `fetch` from the shell reach the fixture through network generation 1.
+//! 4. A `fetch` from the fixture's hold port, which accepts and never answers, leaves the shell
+//!    blocked in its read.
+//! 5. Ctrl-\ faults the network service. The shell's net client capability is revoked and the
+//!    kernel fails its outstanding receive; the blocked `fetch` must fail with
+//!    [`NATIVE_RESET_ERROR`] and the shell must still prompt;
+//!    init restarts the service once; generation 2 passes its launch audit, the shell's client
+//!    capability is re-issued for it, and init settles again ([`check_fault`]).
+//! 6. `resolve` and `fetch` from the same shell work again, through generation 2.
+//! 7. Ctrl-X faults the console service (#310); init restarts it, the shell's console client
+//!    capability is re-issued for generation 2's port, and the shell says it reconnected
+//!    ([`check_console_fault`]).
+//! 8. A typed `echo` reaches the same shell through console generation 2, which says so.
+//! 9. Ctrl-N mutes console generation 2's health reports (#376): it keeps running, init ends it
 //!    one liveness period after its last report (`[INIT] unhealthy console reason=timeout`),
 //!    and restarts it as generation 3 as for a fault ([`check_console_hang`]); a typed `echo`
 //!    then reaches the same shell through generation 3.
-//! 9. A `wget` to port 0, which the shell's network policy (#221 stage E) does not cover, is
-//!    refused: nothing reaches the fixture, the shell prompts again, and the audit service
-//!    prints the refusal with its destination ([`check_refused`]).
+//! 10. A `fetch` from port 0, which the shell's network policy (#221 stage E) does not cover, is
+//!     refused: nothing reaches the fixture, the shell prompts again, and the audit service
+//!     prints the refusal with its destination, naming the shell itself, which connects
+//!     directly ([`check_refused`]).
 //!
-//! Each `wget` step proves a full exchange both ways: the fixture answers port 4001 only after
+//! The **BusyBox boot** ([`BUSYBOX_BOOT`]) keeps what only the Linux personality has under test
+//! (#392, #405): it passes `opt/clean-slate/shell=busybox`, and the kernel and init must each say
+//! so. A `wget` through generation 1; a `wget` blocked on the hold port; Ctrl-\, after which the
+//! kernel must report the Linux socket lost and the blocked read must fail with `ECONNRESET`;
+//! a `wget` through generation 2; and the port-0 `wget`, whose refusal the audit must attribute
+//! to the `wget` child, a holder other than the shell, through `fork`.
+//!
+//! Each HTTP step proves a full exchange both ways: the fixture answers port 4001 only after
 //! receiving the complete request, and the step requires it to have answered exactly one
 //! request while the step ran and to have refused none (#255). The hold port reads the blocked
 //! reader's request and reports its arrival, but never answers; the held step requires both
 //! the held connection and that request. A connection the fixture refuses for lack of a
 //! complete request fails the lane at once.
 //!
-//! TLS is not exercised here: this BusyBox has no TLS, and TLS stays covered by the M7 lanes.
+//! TLS is not exercised here: `fetch` and this BusyBox have none, and TLS stays covered by the
+//! M7 lanes.
 
 use std::io::Write;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
@@ -64,8 +80,8 @@ use crate::system_boot::{
     SYSTEM_DATA_DISK_FILENAME,
 };
 use crate::system_shell::{
-    check_busybox_boot as check_boot, check_lines, kernel_lines, lines, only_kernel_line,
-    prompt_after, qemu_state, whole_lines_at, Shell, SHELL_SERVICE,
+    check_busybox_boot, check_lines, check_native_boot, kernel_lines, lines, only_kernel_line,
+    prompt_after, qemu_state, whole_lines_at, Shell, ShellKind, SHELL_SERVICE,
 };
 use crate::{
     announce_qemu_version, prepare_vm, workspace_root, xtask_artifact_root, ReapOnDrop,
@@ -94,7 +110,15 @@ const HOLD_SETTLE: Duration = Duration::from_secs(1);
 /// one-second polls of an idle log, which must leave the log holding one record of its reads.
 const READER_POLLS_SETTLE: Duration = Duration::from_secs(3);
 /// BusyBox `wget` when the response read fails with `ECONNRESET`.
-const RESET_ERROR: &str = "wget: error getting response: Connection reset by peer";
+const BUSYBOX_RESET_ERROR: &str = "wget: error getting response: Connection reset by peer";
+/// The native shell's `fetch` when the network service goes away under its read: the kernel
+/// fails the receive and wakes the wait, which then finds its client capability revoked, and
+/// the runtime reports that as `Error::Gone` (#405).
+const NATIVE_RESET_ERROR: &str = "nsh: fetch: the network service went away";
+/// The kernel's report of the native clients' requests it failed with the instance (#405).
+const CLIENT_REQUESTS_RESET: &str = "[NET ] client requests reset ";
+/// The serial native shell's line when it has reconnected to a restarted console service (#392).
+const NSH_RECONNECTED: &str = "[NSH ] console reconnected";
 const HOOKS_BANNER: &str =
     "[HOOK] system-test-hooks build: Ctrl-\\ on COM1 faults the network service";
 const SETTLED: &str = "[INIT] boot settled running=5 down=0; waiting, no deadline";
@@ -152,13 +176,24 @@ struct Step {
     expect: Expect,
 }
 
-const NSLOOKUP: Step = Step {
-    name: "nslookup",
-    send: b"nslookup m7.fixture.test\r",
+const RESOLVE: Step = Step {
+    name: "resolve",
+    send: b"resolve m7.fixture.test\r",
     expect: Expect::Network {
-        lines: &["Name:      m7.fixture.test", "Address 1: 10.77.0.50"],
+        lines: &["m7.fixture.test 10.77.0.50"],
         fixture_a_answers: 1,
         http_responses: 0,
+    },
+};
+/// `fetch` prints only the body. Its lookup may be answered from the network service's cache,
+/// which `resolve` just filled, so it needs no A answer.
+const FETCH: Step = Step {
+    name: "fetch",
+    send: b"fetch http://m7.fixture.test:4001/\r",
+    expect: Expect::Network {
+        lines: &["M9-FIXTURE-HTTP"],
+        fixture_a_answers: 0,
+        http_responses: 1,
     },
 };
 const WGET: Step = Step {
@@ -172,17 +207,28 @@ const WGET: Step = Step {
 };
 
 /// The shells' TCP rule covers ports 1 to 65535, so a connect to port 0 is refused before it
-/// leaves. (This BusyBox `nslookup` names a server given on its command line but still asks the
-/// one in `/etc/resolv.conf`, so it cannot show the datagram rule.)
-const REFUSED_CONNECT: Step = Step {
+/// leaves.
+const REFUSED_DESTINATION: &str = "10.77.0.50:0/tcp";
+const REFUSED_FETCH: Step = Step {
     name: "connect outside the policy",
-    send: b"wget -q -O - http://10.77.0.50:0/\r",
+    send: b"fetch http://10.77.0.50:0/\r",
     expect: Expect::Refused {
-        destination: "10.77.0.50:0/tcp",
+        destination: REFUSED_DESTINATION,
     },
 };
+/// (This BusyBox `nslookup` names a server given on its command line but still asks the one in
+/// `/etc/resolv.conf`, so it cannot show the datagram rule.)
+const REFUSED_WGET: Step = Step {
+    send: b"wget -q -O - http://10.77.0.50:0/\r",
+    ..REFUSED_FETCH
+};
+const FAULT: Step = Step {
+    name: "fault",
+    send: b"\x1c",
+    expect: Expect::Fault,
+};
 
-const STEPS: [Step; 13] = [
+const NATIVE_STEPS: [Step; 13] = [
     Step {
         name: "audit flood",
         send: &AUDIT_FLOOD_SEND,
@@ -193,25 +239,21 @@ const STEPS: [Step; 13] = [
         send: b"\x19",
         expect: Expect::AuditFault,
     },
-    NSLOOKUP,
-    WGET,
+    RESOLVE,
+    FETCH,
     Step {
         name: "blocked reader",
-        send: b"wget -q -O - http://m7.fixture.test:4003/\r",
+        send: b"fetch http://m7.fixture.test:4003/\r",
         expect: Expect::Held,
     },
+    FAULT,
     Step {
-        name: "fault",
-        send: b"\x1c",
-        expect: Expect::Fault,
+        name: "resolve after restart",
+        ..RESOLVE
     },
     Step {
-        name: "nslookup after restart",
-        ..NSLOOKUP
-    },
-    Step {
-        name: "wget after restart",
-        ..WGET
+        name: "fetch after restart",
+        ..FETCH
     },
     Step {
         name: "console fault",
@@ -233,8 +275,49 @@ const STEPS: [Step; 13] = [
         send: b"echo hel''lo-thrice\r",
         expect: Expect::ConsoleInput(&["hello-thrice"]),
     },
-    REFUSED_CONNECT,
+    REFUSED_FETCH,
 ];
+
+/// The Linux personality's share (#405): socket loss under a blocked `wget`, and a refusal
+/// attributed to a forked child.
+const BUSYBOX_STEPS: [Step; 5] = [
+    WGET,
+    Step {
+        name: "blocked reader",
+        send: b"wget -q -O - http://m7.fixture.test:4003/\r",
+        expect: Expect::Held,
+    },
+    FAULT,
+    Step {
+        name: "wget after restart",
+        ..WGET
+    },
+    REFUSED_WGET,
+];
+
+/// One shell boot of the lane.
+#[derive(Clone, Copy, Debug)]
+struct Boot {
+    /// What failures and the PASS line call it.
+    name: &'static str,
+    kind: ShellKind,
+    steps: &'static [Step],
+    /// Under `target/xtask-artifacts/system/`.
+    transcript: &'static str,
+}
+
+const NATIVE_BOOT: Boot = Boot {
+    name: "native shell boot",
+    kind: ShellKind::Native,
+    steps: &NATIVE_STEPS,
+    transcript: "serial.log",
+};
+const BUSYBOX_BOOT: Boot = Boot {
+    name: "BusyBox boot",
+    kind: ShellKind::BusyBox,
+    steps: &BUSYBOX_STEPS,
+    transcript: "serial-busybox.log",
+};
 
 /// The live network service instance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -246,6 +329,8 @@ struct Network {
 /// What the lane knows between steps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct State {
+    /// Which shell the serial row runs in this boot.
+    kind: ShellKind,
     init_pid: u64,
     shell: Shell,
     network: Network,
@@ -306,19 +391,23 @@ fn check_network_instance(
     Ok((Network { pid, generation }, announced_at + announced.len()))
 }
 
-/// The boot: the hooks build's banner, network generation 1, the first shell, the audit service
-/// and init settled with all five services running.
-fn check_boot_segment(segment: &str) -> Result<State, String> {
+/// The boot: the hooks build's banner, network generation 1, the first shell (of `kind`), the
+/// audit service and init settled with all five services running.
+fn check_boot_segment(segment: &str, kind: ShellKind) -> Result<State, String> {
     if !lines(segment).any(|line| line.contains(HOOKS_BANNER)) {
         return Err(format!("no {HOOKS_BANNER:?}: this is not the hooks build"));
     }
-    let (init_pid, shell) = check_boot(segment)?;
+    let (init_pid, shell) = match kind {
+        ShellKind::Native => check_native_boot(segment)?,
+        ShellKind::BusyBox => check_busybox_boot(segment)?,
+    };
     let (network, _) = check_network_instance(segment, 1, init_pid)?;
     let audit = only_kernel_line(segment, &format!("[SVC ] launch service={AUDIT_SERVICE} "))?;
     if !lines(segment).any(|line| line.contains(SETTLED)) {
         return Err(format!("init has not printed {SETTLED:?}"));
     }
     Ok(State {
+        kind,
         init_pid,
         shell,
         network,
@@ -444,6 +533,22 @@ fn check_loss_report(segment: &str, prefix: &str) -> Result<usize, String> {
     line_at(segment, line)
 }
 
+/// The shell `shell` neither exited, as a Linux process or as the native shell, nor was
+/// replaced.
+fn check_same_shell(segment: &str, shell: Shell) -> Result<(), String> {
+    let exits = [
+        format!("[LNX ] exit pid={} ", shell.pid),
+        format!("[IPC ] console pid={}: [NSH ] exit ", shell.pid),
+    ];
+    if lines(segment).any(|line| exits.iter().any(|exit| line.contains(exit.as_str()))) {
+        return Err(format!("the shell pid={} exited", shell.pid));
+    }
+    if kernel_lines(segment, &format!("[SVC ] launch service={SHELL_SERVICE} ")).count() != 0 {
+        return Err("a new shell was launched".to_owned());
+    }
+    Ok(())
+}
+
 /// Everything Ctrl-\ must cause, in `segment` (the output since it was typed), checked in the
 /// order it happens so the first missing piece is what a failure names.
 fn check_fault(segment: &str, state: State) -> Result<State, String> {
@@ -465,26 +570,39 @@ fn check_fault(segment: &str, state: State) -> Result<State, String> {
     let fault_prefix = format!("[PROC] fault pid={} vector=14 ", network.pid);
     let faulted_at = line_at(segment, &fault_prefix)
         .map_err(|_| format!("the network service did not fault: no {fault_prefix:?}"))?;
-    let lost_at = check_loss_report(segment, "[NET ] linux sockets lost ")?;
-    check_loss_report(segment, "[CAP ] net client revoked ")?;
-    if lost_at < faulted_at {
-        return Err("linux sockets were reported lost before the fault".to_owned());
+    // The kernel revokes every net client capability once the instance is gone; a BusyBox
+    // shell's sockets are lost with it, and the native shell has none (#405).
+    let revoked_at = check_loss_report(segment, "[CAP ] net client revoked ")?;
+    let (lost_at, reset_error) = match state.kind {
+        ShellKind::BusyBox => (
+            check_loss_report(segment, "[NET ] linux sockets lost ")?,
+            BUSYBOX_RESET_ERROR,
+        ),
+        ShellKind::Native => {
+            if let Some(line) = kernel_lines(segment, "[NET ] linux sockets lost ").next() {
+                return Err(format!(
+                    "the native shell boot lost Linux sockets: {line:?}"
+                ));
+            }
+            (
+                check_loss_report(segment, CLIENT_REQUESTS_RESET)?,
+                NATIVE_RESET_ERROR,
+            )
+        }
+    };
+    if lost_at < faulted_at || revoked_at < faulted_at {
+        return Err("net clients were reported lost before the fault".to_owned());
     }
 
-    let reset_end = whole_lines_at(segment, &[RESET_ERROR]).ok_or_else(|| {
-        format!("the blocked reader was not woken with the reset error {RESET_ERROR:?}")
+    let reset_end = whole_lines_at(segment, &[reset_error]).ok_or_else(|| {
+        format!("the blocked reader was not woken with the reset error {reset_error:?}")
     })?;
     if reset_end < lost_at {
-        return Err("the reset error came before the sockets were lost".to_owned());
+        return Err("the reset error came before the loss was reported".to_owned());
     }
     prompt_after(segment, reset_end)
         .ok_or_else(|| "the shell printed no prompt after the reset error".to_owned())?;
-    if lines(segment).any(|line| line.contains(&format!("[LNX ] exit pid={} ", shell.pid))) {
-        return Err(format!("the shell pid={} exited", shell.pid));
-    }
-    if kernel_lines(segment, &format!("[SVC ] launch service={SHELL_SERVICE} ")).count() != 0 {
-        return Err("a new shell was launched".to_owned());
-    }
+    check_same_shell(segment, shell)?;
 
     let after_fault = &segment[faulted_at..];
     let restart = format!(
@@ -833,12 +951,16 @@ fn check_console_restart(
             "init has not printed {SETTLED:?} since console generation {generation} became ready"
         ));
     }
-    if lines(segment).any(|line| line.contains(&format!("[LNX ] exit pid={} ", shell.pid))) {
-        return Err(format!("the shell pid={} exited", shell.pid));
+    // The native serial shell is a plain console client: it reconnects itself (#392).
+    if state.kind == ShellKind::Native {
+        let reconnected = format!("[IPC ] console pid={}: {NSH_RECONNECTED}", shell.pid);
+        let reconnected_at =
+            line_at(after_end, &reconnected).map_err(|_| format!("no {reconnected:?}"))?;
+        if reconnected_at < reissued_at {
+            return Err("the shell reconnected before its console client was reissued".to_owned());
+        }
     }
-    if kernel_lines(segment, &format!("[SVC ] launch service={SHELL_SERVICE} ")).count() != 0 {
-        return Err("a new shell was launched".to_owned());
-    }
+    check_same_shell(segment, shell)?;
     Ok(State {
         console: Some(Network { pid, generation }),
         ..state
@@ -912,9 +1034,10 @@ fn check_step(
     }
 }
 
-/// The refusal record, printed by the audit service, for a holder other than the shell itself
-/// (its `wget` child, which inherited the shell's app); then a prompt, with nothing having
-/// reached the fixture.
+/// The refusal record, printed by the audit service: for the native shell, the shell itself,
+/// which connects directly; for BusyBox, a holder other than the shell (its `wget` child, which
+/// inherited the shell's app through `fork`). Then a prompt, with nothing having reached the
+/// fixture.
 fn check_refused(
     segment: &str,
     destination: &str,
@@ -932,8 +1055,17 @@ fn check_refused(
         .nth(1)
         .and_then(|holder| holder.parse::<u64>().ok())
         .ok_or_else(|| format!("no holder in {record:?}"))?;
-    if holder == state.shell.pid {
-        return Err(format!("the refusal names the shell itself: {record:?}"));
+    match state.kind {
+        ShellKind::Native if holder != state.shell.pid => {
+            return Err(format!(
+                "the refusal names pid={holder}, not the shell pid={}: {record:?}",
+                state.shell.pid
+            ));
+        }
+        ShellKind::BusyBox if holder == state.shell.pid => {
+            return Err(format!("the refusal names the shell itself: {record:?}"));
+        }
+        _ => {}
     }
     if prompt_after(segment, 0).is_none() {
         return Err("no prompt after the refused connect".to_owned());
@@ -950,8 +1082,47 @@ fn check_refused(
     Ok(state)
 }
 
-/// Whole-run checks once every step has passed.
-fn check_whole(transcript: &str) -> Result<(), String> {
+/// How many lines each prefix must have over a whole boot of `kind`: one shell launch, two
+/// network launches and one armed network fault in both; the native boot also faults and
+/// restarts the audit and console services and hangs the console, and has no Linux process at
+/// all; the BusyBox boot loses its Linux socket once.
+fn whole_run_counts(kind: ShellKind) -> Vec<(String, usize)> {
+    let native = kind == ShellKind::Native;
+    let both = |native_count: usize, busybox_count: usize| {
+        if native {
+            native_count
+        } else {
+            busybox_count
+        }
+    };
+    vec![
+        (format!("[SVC ] launch service={SHELL_SERVICE} "), 1),
+        (format!("[SVC ] launch service={NETWORK_SERVICE} "), 2),
+        (
+            format!("[SVC ] launch service={AUDIT_SERVICE} "),
+            both(2, 1),
+        ),
+        (
+            format!("[SVC ] launch service={CONSOLE_SERVICE} "),
+            both(3, 1),
+        ),
+        ("[SUP ] restart service=".to_owned(), both(4, 1)),
+        ("[PROC] fault pid=".to_owned(), both(3, 1)),
+        ("[HOOK] network fault armed ".to_owned(), 1),
+        ("[HOOK] console fault armed ".to_owned(), both(1, 0)),
+        ("[HOOK] audit fault armed ".to_owned(), both(1, 0)),
+        (SERIAL_INPUT_SERVED.to_owned(), both(3, 1)),
+        ("[HOOK] console health muted ".to_owned(), both(1, 0)),
+        ("[INIT] unhealthy ".to_owned(), both(1, 0)),
+        ("[HOOK] audit flood ".to_owned(), both(1, 0)),
+        ("[NET ] linux sockets lost ".to_owned(), both(0, 1)),
+        (CLIENT_REQUESTS_RESET.to_owned(), both(1, 0)),
+        (NSH_RECONNECTED.to_owned(), both(2, 0)),
+    ]
+}
+
+/// Whole-run checks once every step of a boot of `kind` has passed.
+fn check_whole(transcript: &str, kind: ShellKind) -> Result<(), String> {
     if let Some(failure) = first_guest_failure(transcript, true) {
         return Err(format!("guest failure {failure:?}"));
     }
@@ -960,22 +1131,15 @@ fn check_whole(transcript: &str) -> Result<(), String> {
             return Err(format!("{forbidden:?} in {line:?}"));
         }
     }
-    for (prefix, want) in [
-        (format!("[SVC ] launch service={SHELL_SERVICE} "), 1),
-        (format!("[SVC ] launch service={NETWORK_SERVICE} "), 2),
-        (format!("[SVC ] launch service={AUDIT_SERVICE} "), 2),
-        (format!("[SVC ] launch service={CONSOLE_SERVICE} "), 3),
-        ("[SUP ] restart service=".to_owned(), 4),
-        ("[PROC] fault pid=".to_owned(), 3),
-        ("[HOOK] network fault armed ".to_owned(), 1),
-        ("[HOOK] console fault armed ".to_owned(), 1),
-        ("[HOOK] audit fault armed ".to_owned(), 1),
-        (SERIAL_INPUT_SERVED.to_owned(), 3),
-        ("[HOOK] console health muted ".to_owned(), 1),
-        ("[INIT] unhealthy ".to_owned(), 1),
-        ("[HOOK] audit flood ".to_owned(), 1),
-        ("[NET ] linux sockets lost ".to_owned(), 1),
-    ] {
+    // #405: the native boot runs nothing on the Linux personality.
+    if kind == ShellKind::Native {
+        if let Some(line) = lines(transcript).find(|line| line.contains("[LNX ] ")) {
+            return Err(format!(
+                "a Linux process ran in the native shell boot: {line:?}"
+            ));
+        }
+    }
+    for (prefix, want) in whole_run_counts(kind) {
         let got = kernel_lines(transcript, &prefix).count();
         if got != want {
             return Err(format!("{got} lines {prefix:?}, expected {want}"));
@@ -984,21 +1148,17 @@ fn check_whole(transcript: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn save_transcript(transcript: &[u8]) -> Result<(), XtaskError> {
+fn save_transcript(boot: &Boot, transcript: &[u8]) -> Result<(), XtaskError> {
     let dir = xtask_artifact_root().join("system");
     std::fs::create_dir_all(&dir)?;
-    let path = dir.join("serial.log");
+    let path = dir.join(boot.transcript);
     std::fs::write(&path, transcript)?;
-    println!("[STM ] serial transcript: {}", path.display());
+    println!("[STM ] {} serial transcript: {}", boot.name, path.display());
     Ok(())
 }
 
-/// `test-system`: the three desktop boots, then one boot of the hooks build
-/// on a fresh lane-owned disk; the host types [`STEPS`] into the shell over a loopback COM1.
-pub(crate) fn run() -> Result<(), XtaskError> {
-    println!(
-        "[STM ] test-system boots the {HOOKS_FEATURE} build: the default image plus test hooks (COM1 fault bytes for the network service, compositor, desktop shell, app, console service and audit service; desktop resource, quiet and stale-generation evidence; per-input trace lines)"
-    );
+/// The data disk the shell boots use, recreated before each.
+fn fresh_disk() -> Result<std::path::PathBuf, XtaskError> {
     let disk = workspace_root()
         .join("target")
         .join("system")
@@ -1007,38 +1167,66 @@ pub(crate) fn run() -> Result<(), XtaskError> {
         std::fs::remove_file(&disk)?;
     }
     ensure_data_disk(&disk)?;
-    crate::system_desktop::run(&[HOOKS_FEATURE], &disk)?;
-    if disk.is_file() {
-        std::fs::remove_file(&disk)?;
-    }
-    ensure_data_disk(&disk)?;
+    Ok(disk)
+}
+
+/// One shell boot of the hooks build on a fresh lane-owned disk, the host typing `boot`'s steps
+/// into the shell over a loopback COM1. Returns the [`State`] after the boot and after each step.
+fn run_boot(boot: &Boot) -> Result<Vec<State>, XtaskError> {
+    println!("\n[STM ] {}", boot.name);
+    let disk = fresh_disk()?;
     let peer = start_shell_fixture_peer()?;
     let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
-    // #392: this boot keeps the BusyBox shell under test, Linux sockets and all.
+    let extra_args = match boot.kind {
+        ShellKind::Native => Vec::new(),
+        ShellKind::BusyBox => crate::system_boot::busybox_qemu_args(),
+    };
     let config = VmLaunchConfig {
         serial_tcp_port: Some(listener.local_addr()?.port()),
-        extra_args: crate::system_boot::busybox_qemu_args(),
+        extra_args,
         ..system_vm_config(disk, Some(peer.port()))
     };
-    let result = drive(&listener, config, &peer);
+    let result = drive(&listener, config, &peer, boot);
     let counts = peer.shutdown();
     let (transcript, states) = result?;
-    check_whole(&String::from_utf8_lossy(&transcript))
+    check_whole(&String::from_utf8_lossy(&transcript), boot.kind)
         .and_then(|()| check_fixture_totals(counts))
-        .map_err(|reason| XtaskError::Validation(format!("system: {reason}")))?;
-    let before = states[0];
-    let after = states[states.len() - 1];
+        .map_err(|reason| XtaskError::Validation(format!("system {}: {reason}", boot.name)))?;
+    Ok(states)
+}
+
+/// `test-system`: the three desktop boots, then the native shell boot and the BusyBox boot.
+pub(crate) fn run() -> Result<(), XtaskError> {
     println!(
-        "\n[STM ] PASS ({HOOKS_FEATURE} build) after {AUDIT_FLOOD_DENIALS} audit denials of the shell, the audit service pid={} printed the witness, the {AUDIT_HOLDER_BUDGET} denials the budget kept and exactly {} lost; shell pid={} resolved through the fixture and fetched from it through network pid={} gen={}, the fixture answering the request it received; the next wget's request reached the fixture's hold port, which held it unanswered; Ctrl-\\ faulted the network service, the blocked wget read failed with ECONNRESET and the shell prompted again, init restarted the service as pid={} gen={}, its launch audit matched, the shell's client capability was re-issued for it, init settled, and from the same shell nslookup resolved through the fixture again and wget's request reached the fixture and was answered again; Ctrl-Y faulted the audit service and init restarted it as pid={}, which resumed from its persisted cursor without printing the flood again; Ctrl-X faulted the console service, init restarted it, the shell's console client was re-issued for it, and a typed echo reached the same shell through it; Ctrl-N muted its health reports, init found it silent one liveness period later, terminated it and restarted it as pid={}, and a typed echo reached the same shell through that",
-        before.audit_pid, AUDIT_FLOOD_DENIALS - AUDIT_HOLDER_BUDGET, before.shell.pid, before.network.pid, before.network.generation, after.network.pid, after.network.generation, after.audit_pid, after.console.map_or(0, |console| console.pid)
+        "[STM ] test-system boots the {HOOKS_FEATURE} build: the default image plus test hooks (COM1 fault bytes for the network service, compositor, desktop shell, app, console service and audit service; desktop resource, quiet and stale-generation evidence; per-input trace lines)"
+    );
+    let disk = fresh_disk()?;
+    crate::system_desktop::run(&[HOOKS_FEATURE], &disk)?;
+    let native = run_boot(&NATIVE_BOOT)?;
+    let busybox = run_boot(&BUSYBOX_BOOT)?;
+    let (before, after) = (native[0], native[native.len() - 1]);
+    let (linux_before, linux_after) = (busybox[0], busybox[busybox.len() - 1]);
+    println!(
+        "\n[STM ] PASS ({HOOKS_FEATURE} build). Native shell boot: after {AUDIT_FLOOD_DENIALS} audit denials of the shell, the audit service pid={} printed the witness, the {AUDIT_HOLDER_BUDGET} denials the budget kept and exactly {} lost; Ctrl-Y faulted it and init restarted it as pid={}, which resumed from its persisted cursor without printing the flood again; nsh pid={} resolved and fetched through network pid={} gen={}; a fetch held on the fixture's hold port failed with a reset when Ctrl-\\ faulted the network service, init restarted it as pid={} gen={}, the shell's client capability was re-issued for it, and from the same shell resolve and fetch worked again; Ctrl-X faulted the console service and Ctrl-N silenced its successor, init restarted it each time (last as pid={}), the shell reconnected and a typed echo reached it; a fetch to port 0 was refused by its network policy and audited under the shell's own pid. BusyBox boot: a wget blocked in a TCP read through network pid={} woke with ECONNRESET when its Linux socket was lost, wget worked again through pid={}, and the refused wget was audited under its forked child",
+        before.audit_pid,
+        AUDIT_FLOOD_DENIALS - AUDIT_HOLDER_BUDGET,
+        after.audit_pid,
+        before.shell.pid,
+        before.network.pid,
+        before.network.generation,
+        after.network.pid,
+        after.network.generation,
+        after.console.map_or(0, |console| console.pid),
+        linux_before.network.pid,
+        linux_after.network.pid,
     );
     Ok(())
 }
 
-/// The two `wget` steps' requests, one per network generation.
+/// The two network-generation HTTP steps' requests, one per network generation, in each boot.
 const SYSTEM_HTTP_REQUESTS: u32 = 2;
 
-/// What the fixture peer served over the whole run: each `wget` step's request answered, no
+/// What the fixture peer served over one boot: each HTTP step's request answered, no
 /// connection refused, and the one held connection's request received and never answered.
 fn check_fixture_totals(counts: FixtureCounts) -> Result<(), String> {
     counts.require_http_requests("test-system", SYSTEM_HTTP_REQUESTS)?;
@@ -1057,7 +1245,9 @@ fn drive(
     listener: &TcpListener,
     config: VmLaunchConfig,
     peer: &M7FixturePeer,
+    boot: &Boot,
 ) -> Result<(Vec<u8>, Vec<State>), XtaskError> {
+    let steps = boot.steps;
     let mut vm = prepare_vm(false, false, &[HOOKS_FEATURE], config)?;
     announce_qemu_version(&vm.qemu);
     vm.qemu.stdin(Stdio::null());
@@ -1078,9 +1268,10 @@ fn drive(
     // When the current step's check first passed, for steps that must stay passing.
     let mut passing_since: Option<Instant> = None;
     let fail = |transcript: &[u8], message: String| {
-        let _ = save_transcript(transcript);
+        let _ = save_transcript(boot, transcript);
         Err(XtaskError::Validation(format!(
-            "system: {message}; tail {:?}",
+            "system {}: {message}; tail {:?}",
+            boot.name,
             tail(transcript)
         )))
     };
@@ -1116,12 +1307,12 @@ fn drive(
         let segment = String::from_utf8_lossy(&transcript[typed_at..]);
         let waiting = match states.len() {
             0 => "boot",
-            done => STEPS[done - 1].name,
+            done => steps[done - 1].name,
         };
         let progress = match states.last() {
-            None => check_boot_segment(&segment),
+            None => check_boot_segment(&segment, boot.kind),
             Some(state) => check_step(
-                &STEPS[states.len() - 1],
+                &steps[states.len() - 1],
                 &segment,
                 counts_then,
                 peer.counts(),
@@ -1160,7 +1351,7 @@ fn drive(
             Ok(next) => {
                 let settle = match states.len().checked_sub(1) {
                     None => READER_POLLS_SETTLE,
-                    Some(index) if STEPS[index].expect == Expect::Held => HOLD_SETTLE,
+                    Some(index) if steps[index].expect == Expect::Held => HOLD_SETTLE,
                     Some(_) => Duration::ZERO,
                 };
                 let since = *passing_since.get_or_insert(now);
@@ -1169,14 +1360,14 @@ fn drive(
                 }
                 passing_since = None;
                 states.push(next);
-                if states.len() == STEPS.len() + 1 {
+                if states.len() == steps.len() + 1 {
                     if let Err(missing) = reboot_detector.require_kernel_banner() {
                         return fail(&transcript, missing);
                     }
-                    save_transcript(&transcript)?;
+                    save_transcript(boot, &transcript)?;
                     return Ok((transcript, states));
                 }
-                let step = &STEPS[states.len() - 1];
+                let step = &steps[states.len() - 1];
                 println!("\n[STM ] step {:?}", step.name);
                 typed_at = transcript.len();
                 counts_then = peer.counts();
@@ -1203,7 +1394,7 @@ fn drive(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::system_shell::expected_authority;
+    use crate::system_shell::{expected_authority, expected_native_authority, NATIVE_READY_SUFFIX};
 
     const INIT: u64 = 1;
     const SHELL: u64 = 4;
@@ -1314,6 +1505,7 @@ mod tests {
              [SVC ] launch service=22016 pid={CONS2} gen=2\n\
              [CONS] authority granted pid={CONS2} port=22016:13 rights=serve registered=1 device=read|write\n\
              [CONS] client reissued holder={SHELL} port=22016:13\n\
+             [IPC ] console pid={SHELL}: {NSH_RECONNECTED}\n\
              [SVC ] ready service=22016 pid={CONS2} gen=2 source=live-instance kernel-observed ports=1\n\
              [IPC ] console pid={INIT}: [INIT] service=22016 ready gen=2\n\
              [IPC ] console pid={INIT}: {SETTLED}\n"
@@ -1325,7 +1517,7 @@ mod tests {
             "echo hel''lo-again\r\n\
              [IPC ] console pid={CONS2}: {SERIAL_INPUT_SERVED}\n\
              [CON ] pid={SHELL}: hello-again\n\
-             [CON ] pid={SHELL}: # "
+             [CON ] pid={SHELL}: $ "
         )
     }
 
@@ -1352,13 +1544,12 @@ mod tests {
     }
 
     #[test]
-    fn a_console_fault_needs_the_reissue_the_restart_and_the_same_shell() {
+    fn a_console_fault_needs_the_reissue_the_restart_the_reconnect_and_the_same_shell() {
         let booted = booted();
+        let reconnected = format!("[IPC ] console pid={SHELL}: {NSH_RECONNECTED}\n");
+        let reissued = format!("[CONS] client reissued holder={SHELL} port=22016:13\n");
         for (from, to) in [
-            (
-                format!("[CONS] client reissued holder={SHELL} port=22016:13\n"),
-                String::new(),
-            ),
+            (reissued.clone(), String::new()),
             (
                 format!("holder={SHELL} port=22016:13"),
                 format!("holder={SHELL} port=22016:12"),
@@ -1373,12 +1564,32 @@ mod tests {
                 format!("[IPC ] console pid={INIT}: {SETTLED}\n"),
                 String::new(),
             ),
+            (reconnected.clone(), String::new()),
+            // Reconnected before there was a client capability to reconnect with.
+            (
+                format!("{reissued}{reconnected}"),
+                format!("{reconnected}{reissued}"),
+            ),
         ] {
             let segment = console_fault().replace(&from, &to);
+            assert_ne!(segment, console_fault(), "{from:?}");
             assert!(check_console_fault(&segment, booted).is_err(), "{from:?}");
         }
-        let exited = format!("{}[LNX ] exit pid={SHELL} status=0\n", console_fault());
-        assert!(check_console_fault(&exited, booted).is_err());
+        for exit in [
+            format!("[IPC ] console pid={SHELL}: [NSH ] exit reason=console-gone status=1\n"),
+            format!("[LNX ] exit pid={SHELL} status=0\n"),
+            "[SVC ] launch service=21504 pid=11 gen=2\n".to_owned(),
+        ] {
+            let exited = format!("{}{exit}", console_fault());
+            assert!(check_console_fault(&exited, booted).is_err(), "{exit}");
+        }
+        // A BusyBox shell keeps its console without saying so.
+        let busybox = State {
+            kind: ShellKind::BusyBox,
+            ..booted
+        };
+        let quiet = console_fault().replace(&reconnected, "");
+        assert!(check_console_fault(&quiet, busybox).is_ok());
     }
 
     fn network_instance(pid: u64, generation: u64) -> String {
@@ -1391,7 +1602,32 @@ mod tests {
         )
     }
 
+    /// The native shell boot: no fw_cfg entry, `nsh` on the serial row.
     fn boot() -> String {
+        format!(
+            "{HOOKS_BANNER}\n\
+             [KERN] serial console input on vector=0x31\n\
+             [KERN] boot profile=base\n\
+             [KERN] init launched pid={INIT} slot=0 declared-services=5\n\
+             [IPC ] console pid={INIT}: [INIT] boot profile=base\n\
+             [SVC ] launch service=21760 pid={AUDIT} gen=1\n\
+             [SVC ] launch service=22016 pid={CONS1} gen=1\n\
+             {}\
+             {}\n\
+             [SVC ] launch service=21504 pid={SHELL} gen=1\n\
+             [IPC ] console pid={SHELL}: [NSH ] start pid={SHELL}\n\
+             [IPC ] console pid={SHELL}: [NSH ] ready home=on\n\
+             [SVC ] ready service=21504 pid={SHELL} gen=1 source=live-instance{NATIVE_READY_SUFFIX}\n\
+             [IPC ] console pid={INIT}: [INIT] service=21504 ready gen=1\n\
+             [CON ] pid={SHELL}: $ \n\
+             [IPC ] console pid={INIT}: {SETTLED}\n",
+            network_instance(NET1, 1),
+            expected_native_authority(SHELL)
+        )
+    }
+
+    /// The BusyBox boot: `opt/clean-slate/shell=busybox`.
+    fn busybox_boot() -> String {
         format!(
             "{HOOKS_BANNER}\n\
              [KERN] serial console input on vector=0x31\n\
@@ -1417,14 +1653,36 @@ mod tests {
         )
     }
 
+    /// Ctrl-\ under the native shell's held `fetch`: no Linux socket to lose, and `fetch` itself
+    /// reports the reset.
     fn fault() -> String {
+        format!(
+            "[HOOK] network fault armed pid={NET1} gen=1 user_rip=0x0 parked-in=native\n\
+             [PROC] fault pid={NET1} vector=14 err=0x14\n\
+             [PROC] fault rip=0x0000000000000000 cr2=0x0000000000000000 instruction_fetch=1\n\
+             [NET ] requeued in-service=1 service_pid={NET1}\n\
+             [CAP ] net client revoked count=1 reason=instance-gone\n\
+             [NET ] client requests reset count=1 reason=instance-gone\n\
+             [CON ] pid={SHELL}: {NATIVE_RESET_ERROR}\n\
+             [SVC ] reaped service=20992 pid={NET1} residue=0\n\
+             [CON ] pid={SHELL}: $ \n\
+             [IPC ] console pid={INIT}: [SUP ] restart service=20992 attempt=1\n\
+             [CAP ] net client reissued holder={SHELL} generation=2\n\
+             {}\
+             [IPC ] console pid={INIT}: {SETTLED}\n",
+            network_instance(NET2, 2)
+        )
+    }
+
+    /// Ctrl-\ under BusyBox's held `wget` child (pid 7).
+    fn busybox_fault() -> String {
         format!(
             "[HOOK] network fault armed pid={NET1} gen=1 user_rip=0x0 parked-in=native\n\
              [PROC] fault pid={NET1} vector=14 err=0x14\n\
              [PROC] fault rip=0x0000000000000000 cr2=0x0000000000000000 instruction_fetch=1\n\
              [NET ] linux sockets lost count=1 reason=instance-gone\n\
              [CAP ] net client revoked count=2 reason=instance-gone\n\
-             [CON ] pid=7: {RESET_ERROR}\n\
+             [CON ] pid=7: {BUSYBOX_RESET_ERROR}\n\
              [LNX ] exit pid=7 status=1\n\
              [SVC ] reaped service=20992 pid={NET1} residue=0\n\
              [CON ] pid={SHELL}: # \n\
@@ -1436,14 +1694,18 @@ mod tests {
         )
     }
 
-    /// The shell's prompt, shown open by the console service and ended by the kernel line
-    /// that follows it.
+    /// The native shell's prompt, shown open by the console service and ended by the kernel
+    /// line that follows it.
     fn prompt_line() -> String {
-        format!("[CON ] pid={SHELL}: # \n")
+        format!("[CON ] pid={SHELL}: $ \n")
     }
 
     fn booted() -> State {
-        check_boot_segment(&boot()).expect("boot")
+        check_boot_segment(&boot(), ShellKind::Native).expect("boot")
+    }
+
+    fn busybox_booted() -> State {
+        check_boot_segment(&busybox_boot(), ShellKind::BusyBox).expect("BusyBox boot")
     }
 
     /// Counts with every held connection's request received and nothing refused.
@@ -1462,74 +1724,127 @@ mod tests {
         check_fault(segment, booted()).unwrap_err()
     }
 
+    fn busybox_fault_error(segment: &str) -> String {
+        check_fault(segment, busybox_booted()).unwrap_err()
+    }
+
     #[test]
     fn a_correct_boot_and_fault_reach_generation_2_under_the_same_shell() {
-        let state = booted();
-        assert_eq!(
-            state,
-            State {
-                init_pid: INIT,
-                shell: Shell {
-                    pid: SHELL,
-                    generation: 1
-                },
-                network: Network {
-                    pid: NET1,
-                    generation: 1
-                },
-                audit_pid: AUDIT,
-                flood_last: 0,
-                console: None,
-            }
-        );
-        let after = check_fault(&fault(), state).expect("fault");
-        assert_eq!(
-            after.network,
-            Network {
-                pid: NET2,
-                generation: 2
-            }
-        );
-        assert_eq!(after.shell, state.shell);
+        for (kind, state, fault) in [
+            (ShellKind::Native, booted(), fault()),
+            (ShellKind::BusyBox, busybox_booted(), busybox_fault()),
+        ] {
+            assert_eq!(
+                state,
+                State {
+                    kind,
+                    init_pid: INIT,
+                    shell: Shell {
+                        pid: SHELL,
+                        generation: 1
+                    },
+                    network: Network {
+                        pid: NET1,
+                        generation: 1
+                    },
+                    audit_pid: AUDIT,
+                    flood_last: 0,
+                    console: None,
+                }
+            );
+            let after = check_fault(&fault, state).expect("fault");
+            assert_eq!(
+                after.network,
+                Network {
+                    pid: NET2,
+                    generation: 2
+                }
+            );
+            assert_eq!(after.shell, state.shell);
+        }
+    }
+
+    #[test]
+    fn each_boot_must_run_its_own_shell() {
+        assert!(check_boot_segment(&boot(), ShellKind::BusyBox).is_err());
+        assert!(check_boot_segment(&busybox_boot(), ShellKind::Native).is_err());
+        let error = check_boot_segment(
+            &busybox_boot().replace("[KERN] boot option shell=busybox", "[KERN] boot"),
+            ShellKind::BusyBox,
+        )
+        .unwrap_err();
+        assert!(error.contains("shell=busybox"), "{error}");
     }
 
     #[test]
     fn the_boot_must_be_the_hooks_build_and_settled() {
-        let error = check_boot_segment(&boot().replace(HOOKS_BANNER, "")).unwrap_err();
+        let check = |text: String| check_boot_segment(&text, ShellKind::Native);
+        let error = check(boot().replace(HOOKS_BANNER, "")).unwrap_err();
         assert!(error.contains("not the hooks build"), "{error}");
-        assert!(check_boot_segment(&boot().replace("running=5", "running=4")).is_err());
-        assert!(check_boot_segment(&boot().replace("service=21760", "service=21761")).is_err());
+        assert!(check(boot().replace("running=5", "running=4")).is_err());
+        assert!(check(boot().replace("service=21760", "service=21761")).is_err());
         let wrong_audit = boot().replace("raw-net-link=1", "raw-net-link=0");
-        assert!(check_boot_segment(&wrong_audit)
-            .unwrap_err()
-            .contains("launch audit"));
+        assert!(check(wrong_audit).unwrap_err().contains("launch audit"));
     }
 
     #[test]
     fn the_blocked_reader_must_wake_with_the_reset_error_and_a_prompt() {
-        let error = fault_error(&fault().replace(RESET_ERROR, ""));
+        let error = fault_error(&fault().replace(NATIVE_RESET_ERROR, "nsh: fetch: timed out"));
         assert!(error.contains("blocked reader was not woken"), "{error}");
         let error = fault_error(&fault().replace(&prompt_line(), ""));
         assert!(error.contains("no prompt"), "{error}");
-        let error = fault_error(&format!("{}[LNX ] exit pid={SHELL} status=0\n", fault()));
+        for exit in [
+            format!("[IPC ] console pid={SHELL}: [NSH ] exit reason=exit status=0\n"),
+            "[SVC ] launch service=21504 pid=11 gen=2\n".to_owned(),
+        ] {
+            let error = fault_error(&format!("{}{exit}", fault()));
+            assert!(error.contains("shell"), "{error}");
+        }
+        // BusyBox's wget names the errno.
+        let error = busybox_fault_error(&busybox_fault().replace(BUSYBOX_RESET_ERROR, ""));
+        assert!(error.contains("blocked reader was not woken"), "{error}");
+        let error = busybox_fault_error(&format!(
+            "{}[LNX ] exit pid={SHELL} status=0\n",
+            busybox_fault()
+        ));
         assert!(error.contains("shell"), "{error}");
+        // Each shell's error is its own.
+        assert!(check_fault(&busybox_fault(), booted()).is_err());
     }
 
     #[test]
-    fn the_fault_must_be_real_and_lose_the_sockets() {
+    fn the_fault_must_be_real_and_revoke_the_client() {
         assert!(fault_error(&fault().replace("vector=14", "vector=13")).contains("did not fault"));
         assert!(
             fault_error(&fault().replace("gen=1 user_rip", "gen=2 user_rip")).contains("armed")
         );
-        assert!(
-            fault_error(&fault().replace("[NET ] linux sockets lost count=1", ""))
-                .contains("sockets lost")
-        );
-        assert!(
-            fault_error(&fault().replace("sockets lost count=1", "sockets lost count=0"))
-                .contains("unexpected")
-        );
         assert!(fault_error(&fault().replace("[CAP ] net client revoked", "")).contains("revoked"));
+        assert!(fault_error(&fault().replace(CLIENT_REQUESTS_RESET, "[NET ] ")).contains("reset"));
+        let error =
+            fault_error(&fault().replace("requests reset count=1", "requests reset count=0"));
+        assert!(error.contains("unexpected"), "{error}");
+        // The native shell boot has no Linux socket to lose.
+        let lost = fault().replace(
+            "[CAP ] net client revoked",
+            "[NET ] linux sockets lost count=1 reason=instance-gone\n[CAP ] net client revoked",
+        );
+        assert!(fault_error(&lost).contains("lost Linux sockets"));
+    }
+
+    #[test]
+    fn the_busybox_fault_must_lose_the_linux_socket() {
+        assert!(busybox_fault_error(
+            &busybox_fault().replace("[NET ] linux sockets lost count=1", "")
+        )
+        .contains("sockets lost"));
+        assert!(busybox_fault_error(
+            &busybox_fault().replace("sockets lost count=1", "sockets lost count=0")
+        )
+        .contains("unexpected"));
+        assert!(
+            busybox_fault_error(&busybox_fault().replace("[CAP ] net client revoked", ""))
+                .contains("revoked")
+        );
     }
 
     #[test]
@@ -1570,30 +1885,41 @@ mod tests {
     #[test]
     fn steps_need_the_fixture_to_have_served_them() {
         let state = booted();
-        let nslookup = &format!(
-            "nslookup m7.fixture.test\r\n[CON ] pid=7: Name:      m7.fixture.test\n[CON ] pid=7: Address 1: 10.77.0.50\n{}",
+        let resolve = &format!(
+            "resolve m7.fixture.test\r\n[CON ] pid={SHELL}: m7.fixture.test 10.77.0.50\n{}",
             prompt_line()
         );
-        assert!(check_step(&NSLOOKUP, nslookup, counts(0, 0, 0), counts(1, 0, 0), state).is_ok());
+        assert!(check_step(&RESOLVE, resolve, counts(0, 0, 0), counts(1, 0, 0), state).is_ok());
         assert!(
-            check_step(&NSLOOKUP, nslookup, counts(1, 0, 0), counts(1, 0, 0), state)
+            check_step(&RESOLVE, resolve, counts(1, 0, 0), counts(1, 0, 0), state)
                 .unwrap_err()
                 .contains("fixture peer")
         );
-        let wget = &format!(
-            "wget -q -O - http://m7.fixture.test:4001/\r\n[CON ] pid=7: M9-FIXTURE-HTTP\n{}",
+        assert!(check_step(&RESOLVE, resolve, counts(0, 0, 0), counts(1, 1, 0), state).is_err());
+        let fetch = &format!(
+            "fetch http://m7.fixture.test:4001/\r\n[CON ] pid={SHELL}: M9-FIXTURE-HTTP\n{}",
             prompt_line()
         );
-        assert!(check_step(&WGET, wget, counts(1, 0, 0), counts(2, 1, 0), state).is_ok());
-        assert!(check_step(&WGET, wget, counts(1, 0, 0), counts(2, 0, 0), state).is_err());
-        assert!(check_step(&WGET, wget, counts(1, 0, 0), counts(2, 2, 0), state).is_err());
+        // The lookup may come from the network service's cache.
+        assert!(check_step(&FETCH, fetch, counts(1, 0, 0), counts(1, 1, 0), state).is_ok());
+        assert!(check_step(&FETCH, fetch, counts(1, 0, 0), counts(2, 1, 0), state).is_ok());
+        assert!(check_step(&FETCH, fetch, counts(1, 0, 0), counts(1, 0, 0), state).is_err());
+        assert!(check_step(&FETCH, fetch, counts(1, 0, 0), counts(1, 2, 0), state).is_err());
         let refused = FixtureCounts {
             http_refused: 1,
-            ..counts(2, 1, 0)
+            ..counts(1, 1, 0)
         };
-        let error = check_step(&WGET, wget, counts(1, 0, 0), refused, state).unwrap_err();
+        let error = check_step(&FETCH, fetch, counts(1, 0, 0), refused, state).unwrap_err();
         assert!(error.contains("refused 1"), "{error}");
-        assert!(check_step(&NSLOOKUP, nslookup, counts(0, 0, 0), counts(1, 1, 0), state).is_err());
+
+        let state = busybox_booted();
+        let wget = &format!(
+            "wget -q -O - http://m7.fixture.test:4001/\r\n[CON ] pid=7: M9-FIXTURE-HTTP\n[CON ] pid={SHELL}: # \n"
+        );
+        assert!(check_step(&WGET, wget, counts(1, 0, 0), counts(2, 1, 0), state).is_ok());
+        assert!(check_step(&WGET, wget, counts(1, 0, 0), counts(1, 1, 0), state).is_err());
+        assert!(check_step(&WGET, wget, counts(1, 0, 0), counts(2, 0, 0), state).is_err());
+        assert!(check_step(&WGET, wget, counts(1, 0, 0), counts(2, 2, 0), state).is_err());
     }
 
     #[test]
@@ -1617,30 +1943,33 @@ mod tests {
 
     #[test]
     fn the_reader_must_be_held_and_unprompted() {
-        let held = &STEPS[4];
+        let held = &NATIVE_STEPS[4];
         assert_eq!(held.expect, Expect::Held);
         let state = booted();
-        let typed =
-            "wget -q -O - http://m7.fixture.test:4003/\r\n[LNX ] personality=x86_64 pid=7\n";
-        assert!(check_step(held, typed, counts(2, 1, 0), counts(3, 1, 1), state).is_ok());
+        let typed = "fetch http://m7.fixture.test:4003/\r\n";
+        assert!(check_step(held, typed, counts(2, 1, 0), counts(2, 1, 1), state).is_ok());
         assert!(
-            check_step(held, typed, counts(2, 1, 0), counts(3, 1, 0), state)
+            check_step(held, typed, counts(2, 1, 0), counts(2, 1, 0), state)
                 .unwrap_err()
                 .contains("holds no connection")
         );
         let unheard = FixtureCounts {
             held_requests: 0,
-            ..counts(3, 1, 1)
+            ..counts(2, 1, 1)
         };
         assert!(check_step(held, typed, counts(2, 1, 0), unheard, state)
             .unwrap_err()
             .contains("has not received"));
-        let prompted = format!("{typed}[CON ] pid=7: wget: bad address\n{}", prompt_line());
+        let prompted = format!(
+            "{typed}[CON ] pid={SHELL}: nsh: fetch: connection refused\n{}",
+            prompt_line()
+        );
         assert!(
-            check_step(held, &prompted, counts(2, 1, 0), counts(3, 1, 1), state)
+            check_step(held, &prompted, counts(2, 1, 0), counts(2, 1, 1), state)
                 .unwrap_err()
                 .contains("not blocked")
         );
+        assert_eq!(BUSYBOX_STEPS[1].expect, Expect::Held);
     }
 
     /// Init's denial at seq 200, the shell's 100 at 201..=300, of which it keeps 285..=300; the
@@ -1750,17 +2079,28 @@ mod tests {
 
     #[test]
     fn the_flood_is_typed_first_as_one_queue_byte_per_denial_then_one_commit() {
-        assert_eq!(STEPS[0].expect, Expect::AuditFlood);
-        let (commit, queued) = STEPS[0].send.split_last().unwrap();
+        assert_eq!(NATIVE_STEPS[0].expect, Expect::AuditFlood);
+        let (commit, queued) = NATIVE_STEPS[0].send.split_last().unwrap();
         assert_eq!(*commit, 0x02);
         assert_eq!(queued.len() as u64, AUDIT_FLOOD_DENIALS);
         assert!(queued.iter().all(|byte| *byte == 0x01));
-        for step in &STEPS[1..] {
+        for step in NATIVE_STEPS[1..].iter().chain(&BUSYBOX_STEPS) {
             assert!(!step.send.iter().any(|byte| [0x01, 0x02].contains(byte)));
         }
     }
 
+    /// The native shell's refused `fetch`: the shell itself is the holder.
     fn refused() -> String {
+        format!(
+            "fetch http://10.77.0.50:0/\r\n\
+             [CON ] pid={SHELL}: nsh: fetch: not permitted (no network grant, or this shell's policy refuses it)\n\
+             [IPC ] console pid={AUDIT2}: [ADT ] #77 {SHELL} dest net 10.77.0.50:0/tcp\n\
+             [CON ] pid={SHELL}: $ "
+        )
+    }
+
+    /// BusyBox's refused `wget`: its child pid 12 is the holder.
+    fn busybox_refused() -> String {
         format!(
             "wget -q -O - http://10.77.0.50:0/\r\n\
              [CON ] pid=12: wget: can't connect to remote host (10.77.0.50): Permission denied\n\
@@ -1777,7 +2117,7 @@ mod tests {
             ..booted()
         };
         let quiet = counts(3, 0, 0);
-        let check = |segment: &str, now| check_step(&REFUSED_CONNECT, segment, quiet, now, state);
+        let check = |segment: &str, now| check_step(&REFUSED_FETCH, segment, quiet, now, state);
         assert!(check(&refused(), quiet).is_ok());
         let answered = counts(4, 0, 0);
         assert!(check(&refused(), answered)
@@ -1785,14 +2125,27 @@ mod tests {
             .contains("1 A answers"));
         let unaudited = refused().replace("dest net", "noright net");
         assert!(check(&unaudited, quiet).unwrap_err().contains("waiting"));
-        let by_the_shell = refused().replace("#77 12 ", &format!("#77 {SHELL} "));
-        assert!(check(&by_the_shell, quiet)
+        let by_another = refused().replace(&format!("#77 {SHELL} "), "#77 12 ");
+        assert!(check(&by_another, quiet)
             .unwrap_err()
-            .contains("shell itself"));
-        let no_prompt = refused().replace(&format!("[CON ] pid={SHELL}: # "), "");
+            .contains("not the shell"));
+        let no_prompt = refused().replace(&format!("[CON ] pid={SHELL}: $ "), "");
         assert!(check(&no_prompt, quiet).unwrap_err().contains("no prompt"));
         let old_reader = refused().replace(&format!("pid={AUDIT2}:"), &format!("pid={AUDIT}:"));
         assert!(check(&old_reader, quiet).is_err());
+    }
+
+    #[test]
+    fn a_refused_wget_is_audited_under_its_forked_child() {
+        let state = State {
+            audit_pid: AUDIT2,
+            ..busybox_booted()
+        };
+        let quiet = counts(3, 0, 0);
+        let check = |segment: &str| check_step(&REFUSED_WGET, segment, quiet, quiet, state);
+        assert!(check(&busybox_refused()).is_ok());
+        let by_the_shell = busybox_refused().replace("#77 12 ", &format!("#77 {SHELL} "));
+        assert!(check(&by_the_shell).unwrap_err().contains("shell itself"));
     }
 
     fn console_hang() -> String {
@@ -1805,6 +2158,7 @@ mod tests {
              [SVC ] launch service=22016 pid={CONS3} gen=3\n\
              [CONS] authority granted pid={CONS3} port=22016:14 rights=serve registered=1 device=read|write\n\
              [CONS] client reissued holder={SHELL} port=22016:14\n\
+             [IPC ] console pid={SHELL}: {NSH_RECONNECTED}\n\
              [SVC ] ready service=22016 pid={CONS3} gen=3 source=live-instance kernel-observed ports=1\n\
              [IPC ] console pid={INIT}: [INIT] service=22016 ready gen=3\n\
              [IPC ] console pid={INIT}: {SETTLED}\n"
@@ -1816,7 +2170,7 @@ mod tests {
             "echo hel''lo-thrice\r\n\
              [IPC ] console pid={CONS3}: {SERIAL_INPUT_SERVED}\n\
              [CON ] pid={SHELL}: hello-thrice\n\
-             [CON ] pid={SHELL}: # "
+             [CON ] pid={SHELL}: $ "
         )
     }
 
@@ -1865,6 +2219,10 @@ mod tests {
                 String::new(),
             ),
             (
+                format!("[IPC ] console pid={SHELL}: {NSH_RECONNECTED}\n"),
+                String::new(),
+            ),
+            (
                 format!("[IPC ] console pid={INIT}: {SETTLED}\n"),
                 String::new(),
             ),
@@ -1886,7 +2244,7 @@ mod tests {
     }
 
     #[test]
-    fn the_whole_run_allows_one_fault_one_restart_and_no_failure() {
+    fn the_native_run_allows_its_faults_and_restarts_and_nothing_of_linux() {
         let whole = format!(
             "{}[IPC ] console pid={CONS1}: {SERIAL_INPUT_SERVED}\n{}{}{}{}{}{}{}",
             boot(),
@@ -1898,7 +2256,7 @@ mod tests {
             console_hang(),
             echo_thrice()
         );
-        assert_eq!(check_whole(&whole), Ok(()));
+        assert_eq!(check_whole(&whole, ShellKind::Native), Ok(()));
         for extra in [
             "[FAIL] something\n",
             "[NET ] FAIL something\n",
@@ -1907,28 +2265,70 @@ mod tests {
             "[IPC ] console pid=1: [SUP ] restart service=20992 attempt=2\n",
             "[SVC ] launch service=21504 pid=9 gen=2\n",
             "[NET ] linux sockets lost count=1 reason=instance-gone\n",
+            "[LNX ] exit pid=12 status=1\n",
             "[SVC ] launch service=22016 pid=11 gen=4\n",
             "[IPC ] console pid=1: [INIT] unhealthy console reason=timeout gen=3 quiet-ms=10000\n",
             "[SVC ] launch service=21760 pid=11 gen=3\n",
             "[HOOK] audit fault armed pid=9 gen=2 user_rip=0x0 parked-in=native at-ms=9\n",
             "[IPC ] console pid=10: [CONS] serial input answered a read\n",
+            "[IPC ] console pid=4: [NSH ] console reconnected\n",
         ] {
-            assert!(check_whole(&format!("{whole}{extra}")).is_err(), "{extra}");
+            assert!(
+                check_whole(&format!("{whole}{extra}"), ShellKind::Native).is_err(),
+                "{extra}"
+            );
         }
     }
 
     #[test]
-    fn the_script_faults_only_once_and_after_the_reader_is_held() {
-        let faults: Vec<usize> = STEPS
-            .iter()
-            .enumerate()
-            .filter(|(_, step)| step.send.contains(&0x1c))
-            .map(|(index, _)| index)
-            .collect();
-        assert_eq!(faults.len(), 1);
-        assert_eq!(STEPS[faults[0]].expect, Expect::Fault);
-        assert_eq!(STEPS[faults[0] - 1].expect, Expect::Held);
-        assert_eq!(STEPS[faults[0] + 1].send, NSLOOKUP.send);
-        assert_eq!(STEPS[faults[0] + 2].send, WGET.send);
+    fn the_busybox_run_loses_one_socket_and_restarts_only_the_network() {
+        let whole = format!(
+            "{}[IPC ] console pid={CONS1}: {SERIAL_INPUT_SERVED}\n{}",
+            busybox_boot(),
+            busybox_fault(),
+        );
+        assert_eq!(check_whole(&whole, ShellKind::BusyBox), Ok(()));
+        assert!(check_whole(&whole, ShellKind::Native).is_err());
+        for extra in [
+            "[FAIL] something\n",
+            "[NET ] linux sockets lost count=1 reason=instance-gone\n",
+            "[IPC ] console pid=1: [SUP ] restart service=22016 attempt=1\n",
+            "[HOOK] console fault armed pid=5 gen=1 user_rip=0x0 parked-in=native at-ms=9\n",
+            "[SVC ] launch service=21504 pid=9 gen=2\n",
+        ] {
+            assert!(
+                check_whole(&format!("{whole}{extra}"), ShellKind::BusyBox).is_err(),
+                "{extra}"
+            );
+        }
+    }
+
+    #[test]
+    fn each_script_faults_the_network_once_and_after_the_reader_is_held() {
+        for (steps, after) in [
+            (&NATIVE_STEPS[..], [RESOLVE.send, FETCH.send]),
+            (&BUSYBOX_STEPS[..], [WGET.send, WGET.send]),
+        ] {
+            let faults: Vec<usize> = steps
+                .iter()
+                .enumerate()
+                .filter(|(_, step)| step.send.contains(&0x1c))
+                .map(|(index, _)| index)
+                .collect();
+            assert_eq!(faults.len(), 1);
+            assert_eq!(steps[faults[0]].expect, Expect::Fault);
+            assert_eq!(steps[faults[0] - 1].expect, Expect::Held);
+            assert_eq!(steps[faults[0] + 1].send, after[0]);
+            if after[0] != after[1] {
+                assert_eq!(steps[faults[0] + 2].send, after[1]);
+            }
+        }
+        // The BusyBox boot types only what needs Linux: no audit or console faults.
+        for step in &BUSYBOX_STEPS {
+            assert!(!step
+                .send
+                .iter()
+                .any(|byte| [0x18, 0x19, 0x0e].contains(byte)));
+        }
     }
 }

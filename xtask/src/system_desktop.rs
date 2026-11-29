@@ -283,7 +283,7 @@ impl AcceptanceDriver for DesktopWatch {
     }
 }
 
-/// Both boots, on `disk`; the shell boot that follows gets a fresh disk.
+/// Both boots, on `disk`; each shell boot that follows gets a fresh disk.
 pub(crate) fn run(features: &[&str], disk: &Path) -> Result<(), XtaskError> {
     println!(
         "[STM ] desktop boot: fw_cfg opt/clean-slate/desktop=q1 (the default desktop, with the terminal) with virtio-gpu-pci, COM1 driven"
