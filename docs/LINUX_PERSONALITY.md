@@ -289,6 +289,15 @@ authority line reads `tmp-objects=5`.
 that exits without closing a written file leaves the change staged until the next commit.
 No subdirectories, locking, permissions or timestamps.
 
+**Privacy ledger (#409).** `/home` is the home directory's table, which is ledgered, so the
+storage service records the Linux shell's file access there too (see
+[ARCHITECTURE.md](ARCHITECTURE.md#m5-storage-layering), file access records): the broker submits
+each request under the table (`object_queue_submit_under`), and the kernel attests the
+caller's app. Attribution is in scope only as far as the kernel can attest it: a process that
+is a manifest row's instance, or a fork child of a network client row, counts as that row; a
+fork child of any other row is unattributed (app 0). `/tmp` objects are not ledgered. The
+`test-system-ledger` lane (#411) covers native apps only.
+
 QEMU acceptance: `cargo xtask test-m9-linux-fs` boots twice on one disk. The first boot runs
 `fixtures/linux-home-probe/` on an empty `/home`: one 184320-byte `write` of a save, read
 back, a config written, `fsync`ed and `ftruncate`d, and a write-then-rename-then-unlink. The

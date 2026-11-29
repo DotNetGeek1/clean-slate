@@ -13,7 +13,9 @@ use clean_slate_service_fixtures::{
     OBJECT_STATUS_STALE, OBJECT_STATUS_STORE_ERROR, OBJECT_STATUS_TOO_LARGE,
 };
 
+use crate::access::{accesses_of, AccessLedger, Noted};
 use crate::{ObjectStore, StoreError};
+use clean_slate_native_abi::object::FileAccess;
 
 /// `OBJECT_STATUS_STALE` when the request's capability is bound to an object epoch and the
 /// object it names is gone, or now has another epoch: a capability to a deleted object never
@@ -134,6 +136,30 @@ pub fn serve<D: BlockDevice>(
         Err(_) => OBJECT_STATUS_STORE_ERROR,
     };
     (status, None)
+}
+
+/// [`serve`], and the file accesses it made (#409): each access of a request that completed
+/// `OBJECT_STATUS_OK` is counted in `ledger`, and `first` is called for every (app, object,
+/// mode) the ledger had not seen, which the service reports to the kernel. A refused or
+/// failed request touched nothing, so it records nothing.
+pub fn serve_recorded<D: BlockDevice>(
+    store: &mut ObjectStore<D>,
+    ledger: &mut AccessLedger,
+    request: &ObjectServiceRequest,
+    payload: &[u8],
+    budget: u64,
+    mut first: impl FnMut(u64, FileAccess),
+) -> (u64, Option<Vec<u8>>) {
+    let accesses = accesses_of(store, request, payload);
+    let served = serve(store, request, payload, budget);
+    if served.0 == OBJECT_STATUS_OK {
+        for (object, mode) in accesses {
+            if ledger.note(request.app, object, request.directory, mode) == Noted::First {
+                first(object, mode);
+            }
+        }
+    }
+    served
 }
 
 /// What stopping did to the store (#374).

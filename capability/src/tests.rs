@@ -281,7 +281,8 @@ fn audit_kind_and_resource_class_bytes_round_trip() {
         }
     }
     assert_eq!(AuditKind::from_u8(6), Some(AuditKind::Lost));
-    assert_eq!(AuditKind::from_u8(7), None);
+    assert_eq!(AuditKind::from_u8(7), Some(AuditKind::Access));
+    assert_eq!(AuditKind::from_u8(8), None);
     assert_eq!(ResourceClass::Audit.name(), "audit");
 }
 

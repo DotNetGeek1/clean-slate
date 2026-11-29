@@ -48,6 +48,14 @@ pub const fn is_entry_of(directory: u64, object: u64) -> bool {
     object > directory && object - directory <= DIRECTORY_MAX_ENTRIES as u64
 }
 
+/// Whether the storage service records per-app access to `directory`'s table and entries
+/// for the privacy ledger (#409). Only the directories apps keep a user's files in (the home
+/// directory and its named folders): never a service's own store (the audit store would
+/// record its own writes, each write a record).
+pub const fn is_ledgered(directory: u64) -> bool {
+    directory == HOME_DIRECTORY_ID || directory == DOCUMENTS_DIRECTORY_ID
+}
+
 /// A named folder (#414): a directory nested one level in another, listed in it as
 /// `name/`. Its table is not one of the parent's entries: the folders are this fixed table,
 /// so a parent's name table keeps its format and the Linux `/home` never sees them. A
@@ -92,6 +100,24 @@ pub const fn covers(directory: u64, object: u64) -> bool {
     while index < NAMED_FOLDERS.len() {
         let folder = &NAMED_FOLDERS[index];
         if folder.parent == directory && (object == folder.id || is_entry_of(folder.id, object)) {
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
+
+/// Whether `object` is a name table a `DIRECTORY` capability on `directory` reaches: its own,
+/// or one of its named folders' (#414). A write of one is compared with the table it replaces
+/// for the privacy ledger (#409).
+pub const fn is_table_under(directory: u64, object: u64) -> bool {
+    if object == directory {
+        return true;
+    }
+    let mut index = 0;
+    while index < NAMED_FOLDERS.len() {
+        let folder = &NAMED_FOLDERS[index];
+        if folder.parent == directory && folder.id == object {
             return true;
         }
         index += 1;

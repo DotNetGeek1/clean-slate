@@ -143,6 +143,24 @@ pub(crate) fn app_of(pid: u64, instance_generation: u64) -> u64 {
         .unwrap_or(unattributed())
 }
 
+/// The app the live process `pid` counts as for the file ledger (#409), asked at submit: the
+/// app the network table attributes it to (a network client row, or a Linux fork child of
+/// one), else the row a spawned native child counts as (#389), else the manifest row whose
+/// instance it is, else unattributed.
+pub(crate) fn app_of_live(pid: u64) -> u64 {
+    if let Some(app) = live_generation(pid).and_then(|generation| apps().get(pid, generation)) {
+        return app;
+    }
+    #[cfg(clean_slate_native_spawn)]
+    if let Some(app) = crate::service::native_spawn::child_app(pid) {
+        return app;
+    }
+    let controller = unsafe { crate::service::service_lifecycle_controller_mut() };
+    controller
+        .live_row_for_pid(pid)
+        .map_or(unattributed(), |row| u64::from(row.id.0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

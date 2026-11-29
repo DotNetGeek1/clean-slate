@@ -58,6 +58,7 @@
 
 extern crate alloc;
 
+pub mod access;
 mod crc32c;
 pub mod heap;
 pub mod service;

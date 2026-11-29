@@ -92,10 +92,13 @@ impl<const N: usize> BoundedAuditLog<N> {
     pub fn record_event(&mut self, mut event: AuditEvent) -> Recorded {
         let holder = event.charged_holder();
         let log_read = is_log_read(&event) && event.kind == AuditKind::Authorize;
-        let newest_of_holder = self
-            .held()
-            .iter()
-            .rposition(|held| held.charged_holder() == holder && (!log_read || is_log_read(held)));
+        // Access records (#407) are never merged into, and an authorization looks past them,
+        // so a service's report between two identical uses does not split their record.
+        let newest_of_holder = self.held().iter().rposition(|held| {
+            held.charged_holder() == holder
+                && held.kind != AuditKind::Access
+                && (!log_read || is_log_read(held))
+        });
         if let Some(index) = newest_of_holder {
             if self.is_repeat(&self.events[index], &event) {
                 let merged = &mut self.events[index];
@@ -762,5 +765,59 @@ mod tests {
         assert_eq!(line, "[AUD ] seq=4 kind=lost missing=60");
         assert_eq!(AUDIT_EVENT_SIZE_BYTES, 64);
         assert_eq!(core::mem::size_of::<AuditEvent>(), 64);
+    }
+
+    fn net_access(actor: u64, port: u16) -> AuditEvent {
+        let dest = crate::NetDestination {
+            transport: crate::NetTransport::Tcp,
+            addr: [10, 0, 2, 2],
+            port,
+        };
+        crate::AccessRecord::new(
+            HolderId(actor),
+            0x5304,
+            ResourceClass::Network,
+            dest.encode(),
+            Rights::NET_CONNECT,
+            crate::NetAccessPhase::Connected as u8,
+        )
+        .into_event()
+    }
+
+    #[test]
+    fn identical_access_records_are_never_merged() {
+        let mut log = BoundedAuditLog::<8>::new();
+        log.record(net_access(1, 80));
+        log.record(net_access(1, 80));
+        assert_eq!(log.len(), 2);
+    }
+
+    #[test]
+    fn an_authorization_merges_past_the_holders_access_records() {
+        let mut log = BoundedAuditLog::<8>::new();
+        log.record(allowed_use(1, 2));
+        log.record(net_access(1, 80));
+        assert_eq!(log.record_event(allowed_use(1, 2)), Recorded::Merged(1));
+        assert_eq!(log.get(1).unwrap().count, 2);
+        assert_eq!(log.len(), 2);
+    }
+
+    /// #408: one app opening 100 destinations displaces only its own records.
+    #[test]
+    fn a_client_reporting_many_destinations_displaces_only_its_own_records() {
+        let mut log = BoundedAuditLog::<64>::new();
+        for actor in 2..6 {
+            log.record(use_event(actor));
+            log.record(net_access(actor, 443));
+        }
+        for port in 0..100 {
+            log.record(net_access(1, 1000 + port));
+        }
+        assert_eq!(log.held_by(HolderId(1)), AUDIT_HOLDER_BUDGET);
+        for actor in 2..6 {
+            assert_eq!(log.held_by(HolderId(actor)), 2);
+        }
+        assert_eq!(log.aged_out(), 0);
+        assert_eq!(log.dropped(), 100 - AUDIT_HOLDER_BUDGET as u64);
     }
 }

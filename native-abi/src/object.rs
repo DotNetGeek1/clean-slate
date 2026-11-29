@@ -25,6 +25,68 @@ pub const OBJECT_SUBOP_CLAIM_BOOTSTRAP_GRANT: u64 = 5;
 /// [`OBJECT_SUBOP_SUBMIT`]'s. [`OBJECT_SUBOP_SUBMIT`] keeps the whole-object ops: it has no
 /// register left for an offset.
 pub const OBJECT_SUBOP_SUBMIT_AT: u64 = 6;
+/// The storage service records a file access of the request it is serving (#409). `rsi` =
+/// service role handle, `rdx` = request id (in service: taken by `SERVICE_NEXT`, not yet
+/// completed), `r10` = the object accessed, `r8` = the [`FileAccess`] mode. The object is the
+/// request's own, or an entry of the directory whose table the request writes (a create,
+/// delete or rename the table write makes). The kernel writes the record into the audit log
+/// with the app it attested when the request was submitted; the service names neither the
+/// app nor the directory.
+pub const OBJECT_SUBOP_RECORD_ACCESS: u64 = 7;
+
+/// How an app touched a file, for the privacy ledger (#407, #409): the `phase` byte of a
+/// `PersistentObject` access record. The storage service records the first access per (app,
+/// object, mode) per boot.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FileAccess {
+    /// Read the object's bytes (`READ`, `READ_AT`), or for a directory's table, its names.
+    Read = 0,
+    /// Changed the object's bytes (`WRITE`, `WRITE_AT`, a `TRUNCATE` that changes its
+    /// length).
+    Write = 1,
+    /// A table write gave the entry a name it did not have.
+    Create = 2,
+    /// A table write dropped the entry's name, or the object was deleted (`DELETE`).
+    Delete = 3,
+    /// A table write gave the entry another name.
+    Rename = 4,
+}
+
+impl FileAccess {
+    pub const ALL: [Self; 5] = [
+        Self::Read,
+        Self::Write,
+        Self::Create,
+        Self::Delete,
+        Self::Rename,
+    ];
+
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Read),
+            1 => Some(Self::Write),
+            2 => Some(Self::Create),
+            3 => Some(Self::Delete),
+            4 => Some(Self::Rename),
+            _ => None,
+        }
+    }
+
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Write => "write",
+            Self::Create => "create",
+            Self::Delete => "delete",
+            Self::Rename => "rename",
+        }
+    }
+}
 
 pub const OBJECT_OP_READ: u64 = 1;
 pub const OBJECT_OP_WRITE: u64 = 2;

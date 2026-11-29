@@ -298,7 +298,7 @@ impl StartRequest {
 }
 
 #[cfg(clean_slate_native_spawn)]
-pub(crate) use kernel::{handle_syscall, on_process_ended, teardown_children_of};
+pub(crate) use kernel::{child_app, handle_syscall, on_process_ended, teardown_children_of};
 
 /// The live kernel side: the global table, the syscall, the launch and the teardown hooks.
 #[cfg(clean_slate_native_spawn)]
@@ -333,6 +333,11 @@ mod kernel {
 
     fn with_children<R>(f: impl FnOnce(&mut ChildTable<WorkSetBinding>) -> R) -> R {
         without_interrupts(|| f(unsafe { &mut *CHILDREN.get() }))
+    }
+
+    /// The row a running spawned child counts as (#409: its file accesses are that app's).
+    pub(crate) fn child_app(pid: u64) -> Option<u64> {
+        with_children(|children| children.running_child(pid)).map(|(_, app)| app)
     }
 
     pub(crate) fn handle_syscall(frame: &mut SyscallContext) {

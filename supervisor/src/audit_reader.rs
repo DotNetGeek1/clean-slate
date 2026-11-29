@@ -14,6 +14,15 @@
 //!   when it is not an authorization; and the outcome, kind and class are fixed short names
 //!   (`noright`, `mismatch`, `deleg`, `process`, ...; see docs/ARCHITECTURE.md), so a record
 //!   fits one message while its numbers stay within [`RECORD_LINE_MAX_NUMBER`];
+//! - `[ADT ] #S WHO VERB CLASS ...` for each privacy-ledger access record (#407,
+//!   [`AccessRecord`]), whose verb and fields depend on the class: for `net` (#408) `allow
+//!   DEST app=APP` for a first connection, `accept PEER:PORT/tcp-listen app=APP` for a first
+//!   accepted one, `close DEST n=N in=I out=O` for closed connections, and `lookup NAME a=A
+//!   n=N` for name lookups, the name joined from the `Name` records after it;
+//!   For `file` (#409, class `PersistentObject`) `MODE file OBJECT app=APP` for the first
+//!   access per (app, object, mode), where `MODE` is `read`, `write`, `create`, `delete` or
+//!   `rename`, and `OUTCOME file OBJECT app=APP` for an access a directory capability
+//!   refused (an object outside the directory);
 //! - `[ADT ] drained through=S records=R lost=L`, which the service prints after its first
 //!   drain and after any drain that printed one of the above.
 //!
@@ -26,10 +35,14 @@
 use core::fmt::{self, Write};
 use core::mem::offset_of;
 
-use clean_slate_capability::{
-    AuditEvent, AuditKind, AuditOutcome, CapabilityError, HolderId, NetDestination, PolicyRefusal,
-    ResourceClass, AUDIT_EVENT_SIZE_BYTES,
+use clean_slate_capability::access::{
+    net_name_chunk_bytes, NetCloseBytes, NetLookup, NET_NAME_CHUNK_BYTES,
 };
+use clean_slate_capability::{
+    AccessRecord, AuditEvent, AuditKind, AuditOutcome, CapabilityError, HolderId, NetAccessPhase,
+    NetDestination, PolicyRefusal, ResourceClass, Rights, AUDIT_EVENT_SIZE_BYTES,
+};
+use clean_slate_native_abi::object::FileAccess;
 
 /// The kernel returns at most this many records per read.
 pub const AUDIT_READ_BATCH: usize = 8;
@@ -93,6 +106,55 @@ pub struct AuditRecord {
     pub outcome: AuditOutcome,
 }
 
+/// The access record `bytes` holds (#407), if it is one of a known class.
+pub fn decode_access(bytes: &[u8; AUDIT_EVENT_SIZE_BYTES]) -> Option<AccessRecord> {
+    let record = AuditRecord::decode(bytes);
+    if !record.is_access() {
+        return None;
+    }
+    let word = |offset: usize| {
+        let mut le = [0u8; 8];
+        le.copy_from_slice(&bytes[offset..offset + 8]);
+        u64::from_le_bytes(le)
+    };
+    let requested = offset_of!(AuditEvent, requested);
+    let mut rights = [0u8; 4];
+    rights.copy_from_slice(&bytes[requested..requested + 4]);
+    let count = offset_of!(AuditEvent, count);
+    let mut count_le = [0u8; 4];
+    count_le.copy_from_slice(&bytes[count..count + 4]);
+    Some(AccessRecord {
+        sequence: record.sequence,
+        timestamp_ns: word(offset_of!(AuditEvent, timestamp_ns)),
+        actor: HolderId(record.actor),
+        app: word(offset_of!(AuditEvent, handle)),
+        class: ResourceClass::from_u8(record.class)?,
+        resource_id: record.resource_id,
+        detail: record.subject,
+        requested: Rights::from_bits(u32::from_le_bytes(rights))?,
+        phase: bytes[offset_of!(AuditEvent, depth)],
+        count: u32::from_le_bytes(count_le),
+    })
+}
+
+/// A file access a directory capability refused (#409): an access record of class
+/// `PersistentObject` the kernel wrote with a denied outcome, for an object outside the
+/// directory. The record's outcome is in `AuditRecord`; this is the rest of it.
+pub fn decode_file_refusal(bytes: &[u8; AUDIT_EVENT_SIZE_BYTES]) -> Option<AccessRecord> {
+    let record = AuditRecord::decode(bytes);
+    let refused_file = record.kind == AuditKind::Access as u8
+        && record.class == ResourceClass::PersistentObject as u8
+        && record.outcome.tag == AuditOutcome::TAG_DENIED;
+    if !refused_file {
+        return None;
+    }
+    let mut allowed = *bytes;
+    let outcome = offset_of!(AuditEvent, outcome);
+    allowed[outcome] = AuditOutcome::TAG_ALLOWED;
+    allowed[outcome + 1] = 0;
+    decode_access(&allowed)
+}
+
 impl AuditRecord {
     pub fn decode(bytes: &[u8; AUDIT_EVENT_SIZE_BYTES]) -> Self {
         let word = |offset: usize| {
@@ -119,6 +181,10 @@ impl AuditRecord {
         self.kind == AuditKind::Lost as u8
     }
 
+    fn is_access(&self) -> bool {
+        self.kind == AuditKind::Access as u8 && self.outcome == AuditOutcome::allowed()
+    }
+
     /// The first sequence after this record, or after the run it reports lost.
     fn after(&self) -> u64 {
         if self.is_lost() {
@@ -143,12 +209,18 @@ pub struct DrainSummary {
     pub lost: u64,
     /// Sequence jumps the kernel did not report as lost.
     pub unreported_gaps: u64,
+    /// Access records printed (#407).
+    pub accesses: u64,
 }
 
 impl DrainSummary {
     /// Whether the drain printed a line for a record, a lost run or a gap.
     pub fn printed_anything(&self) -> bool {
-        self.denied > 0 || self.refused > 0 || self.lost > 0 || self.unreported_gaps > 0
+        self.denied > 0
+            || self.refused > 0
+            || self.lost > 0
+            || self.unreported_gaps > 0
+            || self.accesses > 0
     }
 }
 
@@ -156,6 +228,26 @@ pub struct AuditDrain {
     next_since: u64,
     /// Records and lost runs at or below this sequence were printed by an earlier instance.
     printed_through: u64,
+    /// A network lookup whose name is still being joined from its `Name` records.
+    lookup: Option<PendingLookup>,
+}
+
+/// A `Lookup` record and the part of its name read so far.
+#[derive(Clone, Copy)]
+struct PendingLookup {
+    record: AccessRecord,
+    name: [u8; 255],
+    len: usize,
+}
+
+impl PendingLookup {
+    fn name_len(&self) -> usize {
+        usize::from(NetLookup::decode(self.record.detail).name_len)
+    }
+
+    fn complete(&self) -> bool {
+        self.len >= self.name_len()
+    }
 }
 
 impl Default for AuditDrain {
@@ -175,6 +267,7 @@ impl AuditDrain {
         Self {
             next_since: if next_since == 0 { 1 } else { next_since },
             printed_through,
+            lookup: None,
         }
     }
 
@@ -216,8 +309,14 @@ impl AuditDrain {
                 .map_err(DrainError::Persist)?;
         }
         for raw in &drained[..len] {
-            self.take(AuditRecord::decode(raw), &mut summary, emit);
+            self.take(
+                AuditRecord::decode(raw),
+                decode_access(raw).or_else(|| decode_file_refusal(raw)),
+                &mut summary,
+                emit,
+            );
         }
+        self.flush_lookup(&mut summary, emit);
         summary.through = self.next_since - 1;
         Ok(summary)
     }
@@ -225,6 +324,7 @@ impl AuditDrain {
     fn take(
         &mut self,
         record: AuditRecord,
+        access: Option<AccessRecord>,
         summary: &mut DrainSummary,
         emit: &mut impl FnMut(&str),
     ) {
@@ -254,11 +354,20 @@ impl AuditDrain {
         } else {
             summary.records = summary.records.saturating_add(1);
             match record.outcome.tag {
-                AuditOutcome::TAG_ALLOWED => {}
+                AuditOutcome::TAG_ALLOWED => {
+                    if let Some(access) = access.filter(|_| !printed) {
+                        self.take_access(access, summary, emit);
+                    }
+                }
                 _ if printed => {}
                 AuditOutcome::TAG_DENIED => {
                     summary.denied += 1;
-                    emit_line(emit, format_args!("{}", RecordLine(&record)));
+                    match access {
+                        Some(file) => {
+                            emit_line(emit, format_args!("{}", FileRefusalLine(&record, &file)))
+                        }
+                        None => emit_line(emit, format_args!("{}", RecordLine(&record))),
+                    }
                 }
                 _ => {
                     summary.refused += 1;
@@ -268,6 +377,155 @@ impl AuditDrain {
         }
         // Never back: a sequence below the cursor is already reported as a gap.
         self.next_since = self.next_since.max(after);
+    }
+}
+
+impl AuditDrain {
+    /// Prints an access record, joining a network lookup's name from the `Name` records that
+    /// follow it for the same client before printing the lookup.
+    fn take_access(
+        &mut self,
+        access: AccessRecord,
+        summary: &mut DrainSummary,
+        emit: &mut impl FnMut(&str),
+    ) {
+        let phase = access.net_phase();
+        if phase == Some(NetAccessPhase::Name) {
+            if let Some(pending) = self.lookup.as_mut().filter(|pending| {
+                pending.record.actor == access.actor && pending.len == access.count as usize
+            }) {
+                let chunk = net_name_chunk_bytes(access.resource_id, access.detail);
+                let take = NET_NAME_CHUNK_BYTES.min(pending.name_len() - pending.len);
+                pending.name[pending.len..pending.len + take].copy_from_slice(&chunk[..take]);
+                pending.len += take;
+                if pending.complete() {
+                    self.flush_lookup(summary, emit);
+                }
+            }
+            return;
+        }
+        self.flush_lookup(summary, emit);
+        if phase == Some(NetAccessPhase::Lookup) {
+            let pending = PendingLookup {
+                record: access,
+                name: [0; 255],
+                len: 0,
+            };
+            if pending.complete() {
+                summary.accesses += 1;
+                emit_line(emit, format_args!("{}", LookupLine(&pending)));
+            } else {
+                self.lookup = Some(pending);
+            }
+            return;
+        }
+        summary.accesses += 1;
+        emit_line(emit, format_args!("{}", AccessLine(&access)));
+    }
+
+    /// Prints the pending lookup, with as much of its name as arrived (cut names end in `~`).
+    fn flush_lookup(&mut self, summary: &mut DrainSummary, emit: &mut impl FnMut(&str)) {
+        if let Some(pending) = self.lookup.take() {
+            summary.accesses += 1;
+            emit_line(emit, format_args!("{}", LookupLine(&pending)));
+        }
+    }
+}
+
+fn write_who(f: &mut fmt::Formatter<'_>, access: &AccessRecord) -> fmt::Result {
+    write!(f, "[ADT ] #{} {}", access.sequence, access.actor.0)
+}
+
+/// One access record other than a network lookup.
+struct AccessLine<'a>(&'a AccessRecord);
+
+impl fmt::Display for AccessLine<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let access = self.0;
+        write_who(f, access)?;
+        let class = Class(access.class as u8);
+        let dest = NetDestination::decode(access.resource_id);
+        match (access.net_phase(), dest) {
+            (Some(NetAccessPhase::Connected), Some(dest)) => {
+                write!(f, " allow {class} ")?;
+                dest.write_to(f)?;
+                write!(f, " app={:#x}", access.app)
+            }
+            (Some(NetAccessPhase::Accepted), Some(dest)) => {
+                write!(f, " accept {class} ")?;
+                dest.write_to(f)?;
+                write!(f, " app={:#x}", access.app)
+            }
+            (Some(NetAccessPhase::Closed), Some(dest)) => {
+                let bytes = NetCloseBytes::decode(access.detail);
+                write!(f, " close {class} ")?;
+                dest.write_to(f)?;
+                write!(
+                    f,
+                    " n={} in={} out={}",
+                    access.count, bytes.bytes_in, bytes.bytes_out
+                )
+            }
+            (None, _) if access.class == ResourceClass::PersistentObject => {
+                match FileAccess::from_u8(access.phase) {
+                    Some(mode) => write!(
+                        f,
+                        " {} file {:#x} app={:#x}",
+                        mode.name(),
+                        access.resource_id,
+                        access.app
+                    ),
+                    None => write!(
+                        f,
+                        " allow {class} app={:#x} res={:#x} p={} n={}",
+                        access.app, access.resource_id, access.phase, access.count
+                    ),
+                }
+            }
+            _ => write!(
+                f,
+                " allow {class} app={:#x} res={:#x} p={} n={}",
+                access.app, access.resource_id, access.phase, access.count
+            ),
+        }
+    }
+}
+
+/// A refused file access (#409): `OUTCOME file OBJECT app=APP`. The mode stays in the stored
+/// record: the widest line has no room for it.
+struct FileRefusalLine<'a>(&'a AuditRecord, &'a AccessRecord);
+
+impl fmt::Display for FileRefusalLine<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (record, access) = (self.0, self.1);
+        write_who(f, access)?;
+        write!(
+            f,
+            " {} file {:#x} app={:#x}",
+            Outcome(record.outcome),
+            access.resource_id,
+            access.app
+        )
+    }
+}
+
+/// A network lookup: `lookup net NAME a=ANSWERS n=COUNT`.
+struct LookupLine<'a>(&'a PendingLookup);
+
+impl fmt::Display for LookupLine<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let pending = self.0;
+        write_who(f, &pending.record)?;
+        f.write_str(" lookup net ")?;
+        for &byte in &pending.name[..pending.len] {
+            let shown = if byte.is_ascii_graphic() { byte } else { b'?' };
+            write!(f, "{}", char::from(shown))?;
+        }
+        if !pending.complete() {
+            f.write_str("~")?;
+        }
+        let lookup = NetLookup::decode(pending.record.detail);
+        write!(f, " a={} n={}", lookup.answers, pending.record.count)
     }
 }
 
@@ -413,6 +671,7 @@ const fn kind_name(kind: AuditKind) -> &'static str {
         AuditKind::Drop => "drop",
         AuditKind::Inherit => "fork",
         AuditKind::Lost => "lost",
+        AuditKind::Access => "access",
     }
 }
 
@@ -711,6 +970,7 @@ mod tests {
                 refused: 1,
                 lost: 86,
                 unreported_gaps: 0,
+                accesses: 0,
             }
         );
         let mut summary_lines = Vec::new();
@@ -997,6 +1257,7 @@ mod tests {
                 refused: 0,
                 lost: 5,
                 unreported_gaps: 0,
+                accesses: 0,
             }
         );
         assert_eq!(AuditDrain::resume(0, 0).next_since(), 1);
@@ -1015,5 +1276,157 @@ mod tests {
             reader.drain(&mut Refuses, &mut NoSink, &mut |_: &str| {}),
             Err(DrainError::Read(0xdead))
         );
+    }
+
+    fn net_access(
+        sequence: u64,
+        phase: NetAccessPhase,
+        resource_id: u64,
+        detail: u64,
+        count: u32,
+    ) -> AuditEvent {
+        let mut record = AccessRecord::new(
+            HolderId(12),
+            0x5304,
+            ResourceClass::Network,
+            resource_id,
+            Rights::NET_CONNECT,
+            phase as u8,
+        )
+        .with_detail(detail)
+        .with_count(count);
+        record.sequence = sequence;
+        record.into_event()
+    }
+
+    #[test]
+    fn network_access_records_print_their_destination_and_app() {
+        use clean_slate_capability::NetTransport;
+        let dest = NetDestination {
+            transport: NetTransport::Tcp,
+            addr: [10, 0, 2, 2],
+            port: 8080,
+        };
+        let bytes = NetCloseBytes {
+            bytes_in: 512,
+            bytes_out: 77,
+        };
+        let mut reader = AuditDrain::new();
+        let mut script = Script::new(vec![vec![
+            net_access(1, NetAccessPhase::Connected, dest.encode(), 0, 1),
+            allowed(2, 4),
+            net_access(3, NetAccessPhase::Closed, dest.encode(), bytes.encode(), 10),
+        ]]);
+        let (summary, lines) = drain(&mut reader, &mut script);
+        assert_eq!(
+            lines,
+            [
+                "[ADT ] #1 12 allow net 10.0.2.2:8080/tcp app=0x5304",
+                "[ADT ] #3 12 close net 10.0.2.2:8080/tcp n=10 in=512 out=77",
+            ]
+        );
+        assert_eq!((summary.accesses, summary.records), (2, 3));
+        assert!(summary.printed_anything());
+    }
+
+    fn file_access(sequence: u64, object: u64, mode: FileAccess) -> AuditEvent {
+        let mut record = AccessRecord::new(
+            HolderId(12),
+            0x15,
+            ResourceClass::PersistentObject,
+            object,
+            Rights::READ,
+            mode.as_u8(),
+        )
+        .with_detail(0x004D_0000);
+        record.sequence = sequence;
+        record.into_event()
+    }
+
+    #[test]
+    fn file_access_records_print_their_mode_object_and_app() {
+        let mut refused = file_access(4, 0x004D_0040, FileAccess::Write);
+        refused.outcome = AuditOutcome::denied(CapabilityError::WrongResource);
+        let mut reader = AuditDrain::new();
+        let mut script = Script::new(vec![vec![
+            file_access(1, 0x004D_0001, FileAccess::Create),
+            allowed(2, 4),
+            file_access(3, 0x004D_0001, FileAccess::Rename),
+            refused,
+        ]]);
+        let (summary, lines) = drain(&mut reader, &mut script);
+        assert_eq!(
+            lines,
+            [
+                "[ADT ] #1 12 create file 0x4d0001 app=0x15",
+                "[ADT ] #3 12 rename file 0x4d0001 app=0x15",
+                "[ADT ] #4 12 wrongres file 0x4d0040 app=0x15",
+            ]
+        );
+        assert_eq!((summary.accesses, summary.denied), (2, 1));
+        // The widest file line fits one message.
+        let widest = format!(
+            "{}",
+            FileRefusalLine(
+                &AuditRecord {
+                    sequence: RECORD_LINE_MAX_NUMBER,
+                    actor: RECORD_LINE_MAX_NUMBER,
+                    subject: 0,
+                    resource_id: 0x004D_000F,
+                    class: ResourceClass::PersistentObject as u8,
+                    kind: AuditKind::Access as u8,
+                    outcome: AuditOutcome::denied(CapabilityError::WrongResource),
+                },
+                &AccessRecord {
+                    sequence: RECORD_LINE_MAX_NUMBER,
+                    actor: HolderId(RECORD_LINE_MAX_NUMBER),
+                    app: 0xffff,
+                    ..AccessRecord::from_event(&file_access(1, 0x004D_000F, FileAccess::Delete))
+                        .unwrap()
+                }
+            )
+        );
+        assert!(widest.len() <= AUDIT_LINE_MAX_BYTES, "{widest}");
+        let mut widest_access =
+            AccessRecord::from_event(&file_access(1, 0x004D_000F, FileAccess::Create)).unwrap();
+        widest_access.sequence = RECORD_LINE_MAX_NUMBER;
+        widest_access.actor = HolderId(RECORD_LINE_MAX_NUMBER);
+        widest_access.app = 0xffff;
+        let widest = format!("{}", AccessLine(&widest_access));
+        assert!(widest.len() <= AUDIT_LINE_MAX_BYTES, "{widest}");
+    }
+
+    #[test]
+    fn a_lookup_prints_once_its_name_has_arrived() {
+        use clean_slate_capability::access::net_name_chunk_words;
+        let name = b"downloads.example.org";
+        let lookup = NetLookup {
+            name_len: name.len() as u8,
+            record_type: NetLookup::TYPE_A,
+            answers: 1,
+        };
+        let (a0, a1) = net_name_chunk_words(&name[..16]);
+        let (b0, b1) = net_name_chunk_words(&name[16..]);
+        let mut reader = AuditDrain::new();
+        let mut script = Script::new(vec![vec![
+            net_access(1, NetAccessPhase::Lookup, 0, lookup.encode(), 2),
+            net_access(2, NetAccessPhase::Name, a0, a1, 0),
+            allowed(3, 4),
+            net_access(4, NetAccessPhase::Name, b0, b1, 16),
+        ]]);
+        let (_, lines) = drain(&mut reader, &mut script);
+        assert_eq!(
+            lines,
+            ["[ADT ] #1 12 lookup net downloads.example.org a=1 n=2"]
+        );
+
+        // A name cut off by the end of the drain is printed with what arrived, marked.
+        let mut reader = AuditDrain::new();
+        let mut script = Script::new(vec![vec![
+            net_access(1, NetAccessPhase::Lookup, 0, lookup.encode(), 1),
+            net_access(2, NetAccessPhase::Name, a0, a1, 0),
+        ]]);
+        let (_, lines) = drain(&mut reader, &mut script);
+        assert_eq!(lines, ["[ADT ] #1 12 lookup net downloads.exampl~ a=1 n=1"]);
     }
 }

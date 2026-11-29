@@ -134,6 +134,25 @@ M5 introduces a Clean-Slate-native block contract between hardware-specific bloc
 - Host crash tests inject deterministic power loss or I/O failure only at counted block write/flush boundaries via `clean_slate_block::fault::FaultInjectingBlockDevice`, covering every boundary between the first object-data write and the commit flush. Recovery must validate superblock magic/version/checksum, geometry, generation, and object extents/lengths before selecting a committed state, and a corrupted newer superblock must fall back to the older valid one.
 - Buffer ownership remains synchronous and call-scoped: backends may inspect caller slices only for the duration of `read_blocks`/`write_blocks` and must not retain raw userspace pointers after the call returns. The kernel backend keeps this across its blocking wait: the block syscall does not return until the request completes or fails, write data is copied into the DMA bounce buffer at submission, and read data is copied out of it only by the resumed syscall of the caller that submitted the request. An abandoned or drained completion never touches another caller's buffer.
 
+- **File access records (#409, privacy ledger #407).** The storage service records which app touched which file of a ledgered directory (`clean_slate_native_abi::directory::is_ledgered`: the home directory `0x4D_0000` and its Documents folder `0x4D_0100`, #414; a home capability reaches Documents through `directory::covers`, and such an access is recorded with home as its directory). The kernel attests two fields of every request at submit and passes them in the service's request frame (`ObjectServiceRequest`, now a 72-byte header): `app`, the client's app (`service::net_app::app_of_live`: its network attribution, else the row a spawned native child counts as, else the manifest row whose instance it is, else unattributed), and `directory`, the table id of the `DIRECTORY` capability that authorised the request (`OBJECT_NO_DIRECTORY` = `u64::MAX` for none). The client sets neither. The service (`clean_slate_store::access`) works out each request's accesses before serving it: `READ`/`READ_AT` is `read`, `WRITE`/`WRITE_AT` is `write`, a `TRUNCATE` that changes the length is `write`, `DELETE` is `delete`, and a write of a whole 512-byte name table the capability reaches (`directory::is_table_under`) is compared with the table it replaces, so a slot that gains a name is a `create` of its entry object, one that loses it a `delete`, and one whose name changes a `rename` (a table write that changes only lengths records nothing; a table that does not decode is a `write` of the table object). A read of the table is a `read` of the directory object. Only a request that completes `OK` counts. The service keeps one entry per (app, object, mode) for the instance's life (256 entries; a full ledger counts `lost`) and reports the first access of each to the kernel with `OBJECT_SUBOP_RECORD_ACCESS` (7) before completing the request; later accesses add to the entry's count, which stays in the service for the ledger (#410). The kernel accepts a report only for an in-service request through a ledgered directory, naming the request's own object or, for a table write, a create, delete or rename of one of its entries, and writes the record itself, so the service never names the app or the directory. The audit service's store (`0x4F_0000`) and the store's other objects are never ledgered, so recording never writes a record. Names are not recorded: an app writes the name table, so a name it gives is not evidence; the ledger resolves the object id to a name by reading the table at query time, and the id keeps a renamed or deleted file attributable.
+
+  The record is an `AuditKind::Access` record in the audit ring (`clean_slate_capability::AccessRecord`, shared with the network records of #408, see [NETWORK.md](NETWORK.md)):
+
+  | `AuditEvent` field | file access record |
+  |--------------------|--------------------|
+  | `kind` | `Access` (7) |
+  | `class` | `PersistentObject` (1) |
+  | `actor` | the client pid; its ring budget is charged |
+  | `handle` | `app`, the kernel-attested app (the manifest row id) |
+  | `resource_id` | the object id (`0x4D_0000` is the home table, `0x4D_0001 + slot` its files) |
+  | `subject` | `detail`: the directory the object was reached through |
+  | `depth` | `phase`: the mode, `FileAccess` (0 read, 1 write, 2 create, 3 delete, 4 rename) |
+  | `requested` | `READ` for a read, `WRITE` otherwise |
+  | `count` | 1 |
+  | `outcome` | allowed; denied (`WrongResource`) for an object outside the directory capability's range, which the kernel records at submit with the same fields so the ledger sees what was blocked |
+
+  The audit service keeps every one in its store and prints `[ADT ] #S PID MODE file OBJECT app=APP` for an allowed record and `[ADT ] #S PID wrongres file OBJECT app=APP` for a refused one. A restarted storage service starts an empty table, so it reports first accesses again; the counts are per instance.
+
 ## M8 ELF load-plan and Linux personality layering
 
 M8 keeps Linux as a compatibility personality above the native kernel. Before the
