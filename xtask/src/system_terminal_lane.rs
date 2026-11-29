@@ -375,7 +375,10 @@ fn check_back_to_baseline(segment: &str, label: &str) -> Result<(), String> {
 /// back under their restart policies with a fresh session; nothing else restarts.
 fn check_terminal_fault(segment: &str, before: Terminal) -> Result<Terminal, String> {
     check_faulted(segment, "terminal", TERMINAL, before.terminal_pid)?;
-    let hung_up = format!("[LNX ] exit pid={} ", before.shell_pid);
+    let hung_up = format!(
+        "[IPC ] console pid={}: [NSH ] exit reason=",
+        before.shell_pid
+    );
     if !segment.contains(&hung_up) {
         return Err(format!(
             "the terminal's shell pid={} did not exit when its front end went: no {hung_up:?}",
@@ -449,12 +452,15 @@ fn counts_after_pids(rest: &str) -> Result<String, String> {
 }
 
 /// The snapshot after the console service's restart is the baseline less the streams that
-/// ended with the old service and are not connected again yet: the serial shell's, which the
-/// kernel connects again only at the shell's next write (the lane's serial step then makes
-/// one), and the playground's (`app_pid`) unless its `reopened` line came before the snapshot
+/// ended with the old service and are not connected again yet: the serial shell's unless its
+/// `console reconnected` line came before the snapshot (#392: the native serial shell connects
+/// again on its own, retrying until the new service takes it), and the playground's (`app_pid`) unless its `reopened` line came before the snapshot
 /// (#368: the kernel's reissue revoked the record its dead connection was made with, which
 /// ends that connection, and the playground connects again only when an event wakes it).
 /// Every other count must match.
+/// The native serial shell's line once its stream is on the restarted console service.
+const SERIAL_SHELL_RECONNECTED: &str = "[NSH ] console reconnected";
+
 fn check_console_residue(
     segment: &str,
     rows: Terminal,
@@ -477,7 +483,8 @@ fn check_console_residue(
         .ok_or_else(|| format!("residue: no snapshot with{wanted_pids}"))?;
     let reopened = format!("[CON ] pid={app_pid}: {APP_CONSOLE_REOPENED}");
     let app_back = complete[..snapshot_at].contains(&reopened);
-    let ended: u64 = if app_back { 1 } else { 2 };
+    let shell_back = complete[..snapshot_at].contains(SERIAL_SHELL_RECONNECTED);
+    let ended = u64::from(!app_back) + u64::from(!shell_back);
     let counts = counts_after_pids(rest)?;
     let fields = |text: &str| -> Vec<(String, String)> {
         text.split_whitespace()
@@ -503,9 +510,10 @@ fn check_console_residue(
         };
         if key != base_key || Some(value) != want.as_ref() {
             return Err(format!(
-                "residue after the console restart: {key}={value}, expected {base_key}={} (baseline {baseline:?}, less {ended} stream(s) not yet connected again: the serial shell's{})",
+                "residue after the console restart: {key}={value}, expected {base_key}={} (baseline {baseline:?}, less {ended} stream(s) not yet connected again{}{})",
                 want.unwrap_or_default(),
-                if app_back { "" } else { " and the playground's" }
+                if shell_back { "" } else { ": the serial shell's" },
+                if app_back { "" } else { ", the playground's" }
             ));
         }
     }
@@ -538,7 +546,10 @@ fn check_console_fault(
     if !segment.contains(&reaped) {
         return Err(format!("no {reaped:?}"));
     }
-    let hung_up = format!("[LNX ] exit pid={} ", before.shell_pid);
+    let hung_up = format!(
+        "[IPC ] console pid={}: [NSH ] exit reason=",
+        before.shell_pid
+    );
     if !segment.contains(&hung_up) {
         return Err(format!(
             "the terminal's shell pid={} did not hang up when the console service went: no {hung_up:?}",
@@ -1124,8 +1135,8 @@ pub(crate) fn run() -> Result<(), XtaskError> {
     Ok(())
 }
 
-// `cargo xtask test-system-native-shell` (#388): the same terminal on the same desktop, with the
-// native shell in the terminal's shell row (`opt/clean-slate/desktop=q1-native-shell`).
+// `cargo xtask test-system-native-shell` (#388): the same terminal on the same default desktop
+// (`opt/clean-slate/desktop=q1`), whose shell rows run the native shell since #392.
 //
 // 1. **Boot**: init says the profile, settles with its ten rows, the native shell holds a console
 //    session record and passed its launch audit, reports ready, and the terminal attaches.
@@ -1147,7 +1158,7 @@ pub(crate) fn run() -> Result<(), XtaskError> {
 const NATIVE_ARTIFACTS: &str = "system-native-shell";
 const NATIVE_SERIAL_LOG: &str = "system-native-shell/serial.log";
 const NATIVE_REBOOT_SERIAL_LOG: &str = "system-native-shell/serial-reboot.log";
-const NATIVE_PROFILE: &str = "[INIT] boot profile=desktop tier=Q1 terminal=on shell=native";
+const NATIVE_PROFILE: &str = TERMINAL_PROFILE;
 /// The shell's row holds the home directory (#390).
 const NATIVE_READY: &str = "[NSH ] ready home=on";
 
@@ -1285,8 +1296,8 @@ fn check_native_boot(segment: &str) -> Result<Terminal, String> {
     if !segment.contains(NATIVE_PROFILE) {
         return Err(format!("no {NATIVE_PROFILE:?}"));
     }
-    if !segment.contains("[KERN] boot option shell=native") {
-        return Err("the kernel did not read shell=native from the boot option".to_owned());
+    if segment.contains("[KERN] boot option shell=busybox") {
+        return Err("the boot asked for BusyBox in the shell rows".to_owned());
     }
     if !segment.contains(SETTLED_TERMINAL_DESKTOP) {
         return Err(format!(
@@ -1373,7 +1384,7 @@ fn check_native_whole(transcript: &str) -> Result<(), String> {
 fn native_config(disk: &std::path::Path, fixture_port: u16) -> VmLaunchConfig {
     VmLaunchConfig {
         machine_extra: Some("vmport=off"),
-        extra_args: desktop_qemu_args_for(false, DesktopProfile::NativeShell),
+        extra_args: desktop_qemu_args_for(false, DesktopProfile::Terminal),
         ..system_vm_config(disk.to_path_buf(), Some(fixture_port))
     }
 }
@@ -1709,6 +1720,29 @@ mod tests {
         // A reopened line after the snapshot does not count.
         let late = format!("{}{reopened}", snapshot("procs=11 caps=55 conns=7 qreq=0"));
         assert!(check(&late).is_err());
+        // The serial shell reconnected on its own (#392), before or after the playground.
+        let shell = "[IPC ] console pid=6: [NSH ] console reconnected\n";
+        assert_eq!(
+            check(&format!(
+                "{shell}{}",
+                snapshot("procs=11 caps=55 conns=7 qreq=0")
+            )),
+            Ok(())
+        );
+        assert_eq!(
+            check(&format!(
+                "{shell}{}",
+                back("procs=11 caps=55 conns=8 qreq=0")
+            )),
+            Ok(())
+        );
+        assert!(check(&format!(
+            "{shell}{}",
+            back("procs=11 caps=55 conns=7 qreq=0")
+        ))
+        .is_err());
+        let late_shell = format!("{}{shell}", snapshot("procs=11 caps=55 conns=7 qreq=0"));
+        assert!(check(&late_shell).is_err());
         let other_app = back("procs=11 caps=55 conns=7 qreq=0").replace("pid=10:", "pid=11:");
         assert!(check(&other_app).is_err());
         assert!(check(&snapshot("procs=11 caps=56 conns=6 qreq=0"))
@@ -1772,17 +1806,12 @@ mod tests {
     }
 
     fn native_boot() -> String {
-        boot()
-            .replace(
-                "terminal=on\n",
-                "terminal=on shell=native\n[KERN] boot option shell=native: the terminal's shell is the native shell\n",
-            )
-            .replace(
-                "[SVC ] launch service=21505 pid=9 gen=1\n",
-                "[SVC ] launch service=21505 pid=9 gen=1\n\
+        boot().replace(
+            "[SVC ] launch service=21505 pid=9 gen=1\n",
+            "[SVC ] launch service=21505 pid=9 gen=1\n\
                  [IPC ] console pid=9: [NSH ] start pid=9\n\
                  [IPC ] console pid=9: [NSH ] ready home=on\n",
-            )
+        )
     }
 
     #[test]
@@ -1810,9 +1839,11 @@ mod tests {
                 console_pid: 3,
             })
         );
-        assert!(check_native_boot(&boot())
-            .unwrap_err()
-            .contains("shell=native"));
+        let busybox = native_boot().replace(
+            "terminal=on\n",
+            "terminal=on\n[KERN] boot option shell=busybox: the shell rows run BusyBox\n",
+        );
+        assert!(check_native_boot(&busybox).unwrap_err().contains("BusyBox"));
         let text = native_boot().replace("[NSH ] ready", "[NSH ] waiting");
         assert!(check_native_boot(&text)
             .unwrap_err()

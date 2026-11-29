@@ -2,7 +2,7 @@
 //! table with syscall 30, in the shell's console session, and the shell waits for it.
 //!
 //! **Redirection (#401).** A child writes to its own console stream; the shell never hands it
-//! anything but [`CHILD_GRANTS`]. For `hello > h1` the shell asks the console service to
+//! anything but [`CHILD_GRANTS`] (or, from the serial shell, [`SERIAL_CHILD_GRANTS`]). For `hello > h1` the shell asks the console service to
 //! capture the session's other writers before it starts the child (`CAPTURE` on its own
 //! stream), reads what the child writes while waiting for it to end, then ends the capture and
 //! reads the rest. The port keeps requests in order across connections, so nothing the child
@@ -30,8 +30,13 @@ pub const STATUS_CANNOT_RUN: Status = 126;
 /// `$?` of a stopped program: `128 + 15`, as for a terminated one elsewhere.
 pub const STATUS_STOPPED: Status = 143;
 
-/// What a child gets: the shell's console session, so its output and input are the terminal's.
+/// What a child of a session shell (the terminal's) gets: the shell's console session, so its
+/// output and input are the terminal's.
 pub const CHILD_GRANTS: SpawnGrants = SpawnGrants::CONSOLE_SESSION;
+/// What a child of the serial shell gets (#392): the kernel console line, as the shell's row
+/// holds it. That shell is a console client, not a session, so it has no session to share, and
+/// it has no console stream to capture a child's output through: `name > file` is refused there.
+pub const SERIAL_CHILD_GRANTS: SpawnGrants = SpawnGrants::CONSOLE;
 
 /// `$?` of an ended child: its exit code's low byte, or `128 + vector` (at most 255) for a
 /// fault.
@@ -59,6 +64,7 @@ pub struct SpawnPrograms<S: Syscalls> {
     console: Option<ConsoleStream>,
     /// The console stream's events are bound to [`CONSOLE_BIT`].
     console_bound: bool,
+    grants: SpawnGrants,
 }
 
 impl<S: Syscalls> SpawnPrograms<S> {
@@ -68,7 +74,14 @@ impl<S: Syscalls> SpawnPrograms<S> {
             work_set: None,
             console: None,
             console_bound: false,
+            grants: CHILD_GRANTS,
         }
+    }
+
+    /// Children get `grants` instead of [`CHILD_GRANTS`]; they must be the shell's own.
+    pub const fn with_grants(mut self, grants: SpawnGrants) -> Self {
+        self.grants = grants;
+        self
     }
 
     /// The shell's console stream, through which `>` captures a program's output.
@@ -124,7 +137,7 @@ impl<S: Syscalls> SpawnPrograms<S> {
         args: &[String],
         err: &mut dyn Output,
     ) -> Option<Status> {
-        let child = match process::spawn(&mut self.sys, name, args, CHILD_GRANTS) {
+        let child = match process::spawn(&mut self.sys, name, args, self.grants) {
             Ok(child) => child,
             Err(error) => return cannot_run(err, name, spawn_refused(&error)?),
         };
@@ -161,7 +174,7 @@ impl<S: Syscalls> SpawnPrograms<S> {
             Ok(true) => {}
             Ok(false) | Err(_) => return cannot_run(err, name, CANNOT_REDIRECT),
         }
-        let child = match process::spawn(&mut self.sys, name, args, CHILD_GRANTS) {
+        let child = match process::spawn(&mut self.sys, name, args, self.grants) {
             Ok(child) => child,
             Err(error) => {
                 self.end_capture(console, out, Capture::Idle);

@@ -27,7 +27,10 @@ use crate::sched::wait::{
 use crate::sync::global_cell::GlobalCell;
 use crate::time::{monotonic_ns, tsc_hz};
 
-pub(crate) const WORK_SET_CAPACITY: usize = 8;
+/// Work sets in the whole system, one per process at most. The default desktop holds seven once
+/// it settles and eight with the task monitor open; since #392 a native shell takes one more for
+/// each program it waits for, so eight would leave the serial shell unable to run `hello`.
+pub(crate) const WORK_SET_CAPACITY: usize = 16;
 
 const WORK_SET_WAIT_KEY_TAG: u64 = 0x5A << 56;
 

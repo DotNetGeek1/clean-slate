@@ -202,7 +202,9 @@ pub(crate) fn apply_instance_grants<A: InstanceGrantAuthority>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clean_slate_service_fixtures::manifest::{grants_for, SYSTEM_MANIFEST};
+    use clean_slate_service_fixtures::manifest::{
+        grants_for, BUSYBOX_SYSTEM_MANIFEST, SYSTEM_MANIFEST,
+    };
     use clean_slate_service_fixtures::{
         NETWORK_SERVICE_ID, STORAGE_SERVICE_ID, STORAGE_UNAUTHORIZED_SERVICE_ID,
         SYSTEM_SHELL_SERVICE_ID,
@@ -420,7 +422,7 @@ mod tests {
     fn linux_process_grants_reach_only_the_console_client_grant_call() {
         let mut recorder = Recorder::default();
         apply_instance_grants(
-            grants_for(SYSTEM_MANIFEST, SYSTEM_SHELL_SERVICE_ID),
+            grants_for(BUSYBOX_SYSTEM_MANIFEST, SYSTEM_SHELL_SERVICE_ID),
             7,
             InstanceGeneration(3),
             &mut recorder,

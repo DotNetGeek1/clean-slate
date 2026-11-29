@@ -11,11 +11,13 @@
 //! `-fw_cfg name=opt/clean-slate/desktop,string=q1-bare` ([`crate::system_desktop`]): one with a
 //! VirtIO-GPU, where init launches the compositor, desktop shell and app rows next to the base
 //! rows; one with no display, which boots base; and one with only the `-vga std` framebuffer,
-//! which runs the desktop at Q0. The shell boot passes no entry and requires `profile=base` and
-//! no desktop row.
+//! which runs the desktop at Q0; their serial shell is the native shell, the default (#392).
+//! The shell boot passes no desktop entry and requires `profile=base` and no desktop row.
 //!
-//! The shell boot is `test-system-shell`'s: a fresh lane-owned data disk, the network fixture
-//! peer and COM1 on a loopback socket. Each [`Step`] is typed once the step before it is complete:
+//! The shell boot is the one lane that keeps BusyBox `ash`, the Linux personality's shell,
+//! under test (#392): it passes `opt/clean-slate/shell=busybox`, and the kernel and init must
+//! each say so. Otherwise it is `test-system-shell`'s boot: a fresh lane-owned data disk, the
+//! network fixture peer and COM1 on a loopback socket. Each [`Step`] is typed once the step before it is complete:
 //!
 //! 1. The audit flood (#219): [`AUDIT_FLOOD_DENIALS`] Ctrl-A then Ctrl-B, and the audit service
 //!    must print what the ring's per-holder budget kept and exactly how much it lost
@@ -62,8 +64,8 @@ use crate::system_boot::{
     SYSTEM_DATA_DISK_FILENAME,
 };
 use crate::system_shell::{
-    check_boot, check_lines, kernel_lines, lines, only_kernel_line, prompt_after, qemu_state,
-    whole_lines_at, Shell, SHELL_SERVICE,
+    check_busybox_boot as check_boot, check_lines, kernel_lines, lines, only_kernel_line,
+    prompt_after, qemu_state, whole_lines_at, Shell, SHELL_SERVICE,
 };
 use crate::{
     announce_qemu_version, prepare_vm, workspace_root, xtask_artifact_root, ReapOnDrop,
@@ -1012,8 +1014,10 @@ pub(crate) fn run() -> Result<(), XtaskError> {
     ensure_data_disk(&disk)?;
     let peer = start_shell_fixture_peer()?;
     let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
+    // #392: this boot keeps the BusyBox shell under test, Linux sockets and all.
     let config = VmLaunchConfig {
         serial_tcp_port: Some(listener.local_addr()?.port()),
+        extra_args: crate::system_boot::busybox_qemu_args(),
         ..system_vm_config(disk, Some(peer.port()))
     };
     let result = drive(&listener, config, &peer);
@@ -1392,8 +1396,10 @@ mod tests {
             "{HOOKS_BANNER}\n\
              [KERN] serial console input on vector=0x31\n\
              [KERN] boot profile=base\n\
+             [KERN] boot option shell=busybox: the shell rows run BusyBox\n\
              [KERN] init launched pid={INIT} slot=0 declared-services=5\n\
              [IPC ] console pid={INIT}: [INIT] boot profile=base\n\
+             [IPC ] console pid={INIT}: [INIT] boot shell=busybox\n\
              [SVC ] launch service=21760 pid={AUDIT} gen=1\n\
              [SVC ] launch service=22016 pid={CONS1} gen=1\n\
              {}\

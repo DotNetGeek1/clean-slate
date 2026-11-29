@@ -1,8 +1,10 @@
 //! The terminal's line editor: canonical-mode input, as the kernel's serial line discipline does
 //! it for the serial console.
 //!
-//! The Linux personality has no termios and no signals yet (`TCGETS` is `ENOTTY`), so `ash`
-//! reads plain lines and never echoes. The terminal edits a line locally, echoes it onto its own
+//! The terminal's shell reads plain lines and never echoes: the native shell (`nsh`, the default
+//! since #392) reads whole lines from its console stream, and BusyBox `ash` (behind
+//! `opt/clean-slate/shell=busybox`) sees no termios on the Linux personality (`TCGETS` is
+//! `ENOTTY`). Neither has signals. The terminal edits a line locally, echoes it onto its own
 //! screen, and sends it to the console stream when it is finished:
 //!
 //! | Key | Effect |

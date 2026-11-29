@@ -17,6 +17,7 @@
 use std::time::Duration;
 
 use clean_slate_service_fixtures::manifest::{Start, SYSTEM_TERMINAL_DESKTOP_MANIFEST};
+use clean_slate_service_fixtures::TERMINAL_SHELL_SERVICE_ID;
 use clean_slate_ui::shell::RailPower;
 use clean_slate_ui::QualityTier;
 
@@ -49,6 +50,8 @@ const LISTED: &str = "[SHELL] launcher listed=3";
 /// The kernel's grant line for a `Grant::LauncherPower` row.
 const POWER_GRANT: &str = "[KERN] launcher authority granted pid=";
 const POWER_RIGHTS: &str = " rights=connect|launch_power";
+/// The rows whose launcher grant carries the power right (#375, #392).
+const POWERED_ROWS: usize = 2;
 /// The kernel's ACPI S5 and reset lines (`kernel/src/power`).
 const OFF_LINE: &str = "[PWR ] off slp_typ=";
 const RESET_LINE: &str = "[PWR ] reset method=";
@@ -62,6 +65,22 @@ fn expected_stop_lines() -> Vec<String> {
         .filter(|spec| spec.start == Start::AtBoot)
         .map(|spec| format!("[INIT] stop {} ok service={}", spec.name(), spec.id.0))
         .collect()
+}
+
+/// Whether `got` is init's stop line `want`. Every row must stop `ok` but the terminal's
+/// shell, the native shell since #392: the terminal stops just before it, its session ends,
+/// and it exits by itself. If that exit lands before init's `Stop`, the kernel reports a
+/// native exit outside a stop as a failure (#373) and init logs `fault`; if the `Stop` comes
+/// first, the shell is ended at once and init logs `ok`. Which one wins is timing.
+fn stop_line_matches(got: &str, want: &str) -> bool {
+    if got == want {
+        return true;
+    }
+    let shell_ok = format!(
+        "[INIT] stop terminal-shell ok service={}",
+        TERMINAL_SHELL_SERVICE_ID.0
+    );
+    want == shell_ok && got == shell_ok.replace(" ok ", " fault ")
 }
 
 /// The default desktop settled, the shell listed its apps, and (once a boot) the kernel gave
@@ -79,10 +98,11 @@ fn check_boot(segment: &str) -> Result<(), String> {
         .filter(|line| line.contains(POWER_GRANT))
         .filter(|line| line.trim_end().ends_with(POWER_RIGHTS))
         .count();
-    // The desktop shell, and nothing else: the terminal's shell here is BusyBox.
-    if powered != 1 {
+    // The desktop shell and the terminal's shell, the native shell since #392, and nothing
+    // else: the serial shell's row holds no power grant.
+    if powered != POWERED_ROWS {
         return Err(format!(
-            "{powered} launcher grants carry launch_power, expected the desktop shell's one"
+            "{powered} launcher grants carry launch_power, expected {POWERED_ROWS}: the desktop shell's and the terminal shell's"
         ));
     }
     Ok(())
@@ -120,9 +140,14 @@ fn check_stopped(segment: &str, power: RailPower, action: &str) -> Result<(), St
     let got: Vec<&str> = init_lines(segment)
         .filter(|line| line.starts_with("[INIT] stop "))
         .collect();
-    if got != expected {
+    if got.len() != expected.len()
+        || !got
+            .iter()
+            .zip(&expected)
+            .all(|(got, want)| stop_line_matches(got, want))
+    {
         return Err(format!(
-            "init's stop lines {got:?}, expected {expected:?} (every row ok, last first)"
+            "init's stop lines {got:?}, expected {expected:?} (every row ok, the terminal's shell ok or fault, last first)"
         ));
     }
     Ok(())
@@ -303,6 +328,20 @@ mod tests {
     }
 
     #[test]
+    fn only_the_terminal_shell_may_stop_as_a_fault() {
+        let text = stopped("power-off", "shutdown");
+        let shell = text.replace("stop terminal-shell ok", "stop terminal-shell fault");
+        assert_eq!(
+            check_stopped(&shell, RailPower::ShutDown, "power-off"),
+            Ok(())
+        );
+        let serial = text.replace("stop shell ok", "stop shell fault");
+        assert!(check_stopped(&serial, RailPower::ShutDown, "power-off").is_err());
+        let timeout = text.replace("stop terminal-shell ok", "stop terminal-shell timeout");
+        assert!(check_stopped(&timeout, RailPower::ShutDown, "power-off").is_err());
+    }
+
+    #[test]
     fn a_stop_must_be_complete_in_order_and_name_the_action() {
         let text = stopped("power-off", "shutdown");
         assert_eq!(
@@ -341,12 +380,20 @@ mod tests {
     fn the_boot_needs_the_shell_s_power_right_and_listing() {
         let boot = format!(
             "[KERN] launcher authority granted pid=7 rights=connect|launch_power\n\
+             [KERN] launcher authority granted pid=8 rights=connect|launch_power\n\
+             [KERN] launcher authority granted pid=6 rights=connect\n\
              [IPC ] console pid=7: {LISTED}\n\
              [CON ] pid=1: {SETTLED_TERMINAL_DESKTOP}\n"
         );
         assert_eq!(check_boot(&boot), Ok(()));
         let plain = boot.replace("rights=connect|launch_power", "rights=connect");
         assert!(check_boot(&plain).unwrap_err().contains("launch_power"));
+        let one = boot.replacen(
+            "pid=8 rights=connect|launch_power",
+            "pid=8 rights=connect",
+            1,
+        );
+        assert!(check_boot(&one).is_err());
         let twice =
             format!("{boot}[KERN] launcher authority granted pid=9 rights=connect|launch_power\n");
         assert!(check_boot(&twice).is_err());

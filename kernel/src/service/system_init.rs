@@ -502,19 +502,21 @@ impl InstalledDisplay {
 #[cfg(clean_slate_system_init)]
 fn effective_desktop_mode(requested: u64, display: InstalledDisplay) -> u64 {
     use clean_slate_service_fixtures::init_bootstrap::{
-        desktop_tier, DESKTOP_MODE_FRAMEBUFFER, DESKTOP_MODE_NATIVE_SHELL, DESKTOP_MODE_OFF,
+        desktop_tier, DESKTOP_MODE_BUSYBOX, DESKTOP_MODE_FRAMEBUFFER, DESKTOP_MODE_OFF,
         DESKTOP_MODE_TERMINAL, DESKTOP_MODE_VIRTIO_GPU,
     };
 
+    // Which shell the shell rows run (#392) survives every fallback, the desktop going too.
+    let shell = requested & DESKTOP_MODE_BUSYBOX;
     if desktop_tier(requested) == DESKTOP_MODE_OFF {
-        return DESKTOP_MODE_OFF;
+        return DESKTOP_MODE_OFF | shell;
     }
-    // The terminal rows, and which shell they run (#388), survive the tier fallback.
-    let terminal = requested & (DESKTOP_MODE_TERMINAL | DESKTOP_MODE_NATIVE_SHELL);
+    // The terminal rows survive the tier fallback.
+    let terminal = requested & (DESKTOP_MODE_TERMINAL | DESKTOP_MODE_BUSYBOX);
     match display {
         InstalledDisplay::None => {
             kernel_log_fmt(format_args!("{NO_DISPLAY_LINE}\n"));
-            DESKTOP_MODE_OFF
+            DESKTOP_MODE_OFF | shell
         }
         InstalledDisplay::Framebuffer if desktop_tier(requested) == DESKTOP_MODE_VIRTIO_GPU => {
             kernel_log_fmt(format_args!("{FRAMEBUFFER_TIER_LINE}\n"));
@@ -1019,10 +1021,10 @@ mod tests {
     #[cfg(clean_slate_system_init)]
     #[test]
     fn the_shell_must_hold_console_stdin_tmp_network_client_console_client_and_linux_only() {
-        use clean_slate_service_fixtures::manifest::{find_service, SYSTEM_MANIFEST};
+        use clean_slate_service_fixtures::manifest::{find_service, BUSYBOX_SYSTEM_MANIFEST};
         use clean_slate_service_fixtures::SYSTEM_SHELL_SERVICE_ID;
 
-        let spec = find_service(SYSTEM_MANIFEST, SYSTEM_SHELL_SERVICE_ID);
+        let spec = find_service(BUSYBOX_SYSTEM_MANIFEST, SYSTEM_SHELL_SERVICE_ID);
         let without_network = HeldAuthority {
             console: 1,
             console_records: 1,
@@ -1219,15 +1221,20 @@ mod tests {
             effective_desktop_mode(DESKTOP_MODE_TERMINAL, InstalledDisplay::VirtioGpu),
             DESKTOP_MODE_OFF
         );
-        use clean_slate_service_fixtures::init_bootstrap::DESKTOP_MODE_NATIVE_SHELL;
-        let native = q1 | DESKTOP_MODE_NATIVE_SHELL;
+        use clean_slate_service_fixtures::init_bootstrap::DESKTOP_MODE_BUSYBOX;
+        let busybox = q1 | DESKTOP_MODE_BUSYBOX;
         assert_eq!(
-            effective_desktop_mode(native, InstalledDisplay::Framebuffer),
-            DESKTOP_MODE_FRAMEBUFFER | DESKTOP_MODE_TERMINAL | DESKTOP_MODE_NATIVE_SHELL
+            effective_desktop_mode(busybox, InstalledDisplay::Framebuffer),
+            DESKTOP_MODE_FRAMEBUFFER | DESKTOP_MODE_TERMINAL | DESKTOP_MODE_BUSYBOX
+        );
+        // #392: the shell choice outlives the desktop.
+        assert_eq!(
+            effective_desktop_mode(busybox, InstalledDisplay::None),
+            DESKTOP_MODE_OFF | DESKTOP_MODE_BUSYBOX
         );
         assert_eq!(
-            effective_desktop_mode(native, InstalledDisplay::None),
-            DESKTOP_MODE_OFF
+            effective_desktop_mode(DESKTOP_MODE_BUSYBOX, InstalledDisplay::VirtioGpu),
+            DESKTOP_MODE_OFF | DESKTOP_MODE_BUSYBOX
         );
     }
 

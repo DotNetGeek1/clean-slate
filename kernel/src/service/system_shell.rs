@@ -1,6 +1,7 @@
-//! #218 S5: the interactive BusyBox shell on the serial console.
+//! #218 S5: the interactive BusyBox shell on the serial console, behind the boot option
+//! `opt/clean-slate/shell=busybox` since #392 (the default shell rows run the native shell).
 //!
-//! The manifest row [`SYSTEM_SHELL_SPEC`](clean_slate_service_fixtures::manifest::SYSTEM_SHELL_SPEC)
+//! The manifest row [`BUSYBOX_SHELL_SPEC`](clean_slate_service_fixtures::manifest::BUSYBOX_SHELL_SPEC)
 //! names the image and its grants; init decides when it runs. This module builds the process:
 //! BusyBox from the embedded rootfs, run as `/bin/sh -i` with `PATH=/bin`, with the row's Linux
 //! grants applied before the new thread can be dispatched (syscalls run with interrupts masked,
@@ -251,7 +252,9 @@ pub(crate) fn publish_linux_service_exit(pid: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clean_slate_service_fixtures::manifest::{grants_for, SYSTEM_MANIFEST};
+    use clean_slate_service_fixtures::manifest::{
+        grants_for, BUSYBOX_SYSTEM_MANIFEST as SYSTEM_MANIFEST,
+    };
     use clean_slate_service_fixtures::SYSTEM_SHELL_SERVICE_ID;
 
     #[test]

@@ -6,7 +6,7 @@
 //! own scenario manifest in place of [`SYSTEM_MANIFEST`]; it never adds launch code of its own.
 
 use crate::init_bootstrap::{
-    desktop_native_shell, desktop_terminal, desktop_tier, DESKTOP_MODE_FRAMEBUFFER,
+    desktop_busybox, desktop_terminal, desktop_tier, DESKTOP_MODE_FRAMEBUFFER,
     DESKTOP_MODE_VIRTIO_GPU,
 };
 use crate::{
@@ -377,6 +377,7 @@ impl ServiceSpec {
             ServiceImage::NativeShell if self.id.0 == TERMINAL_SHELL_SERVICE_ID.0 => {
                 "terminal-shell"
             }
+            ServiceImage::NativeShell if self.id.0 == SYSTEM_SHELL_SERVICE_ID.0 => "shell",
             ServiceImage::NativeShell => "nsh",
         }
     }
@@ -442,10 +443,39 @@ const SHELL_RESTART: RestartSpec = RestartSpec::OnExitUntilUnready {
     initial_delay_ns: NANOS_PER_SECOND / 2,
 };
 
-/// The interactive BusyBox shell on the serial console. Its `/tmp` is backed by storage objects,
-/// so init starts it only once storage is ready; it does not wait for the network, and its
-/// network client authority follows whichever network instance is live.
+/// The interactive shell on the serial console (#392): the native shell, reading the serial
+/// line's input through the console service as a plain console client. Its file commands work
+/// in the home directory, which storage serves, so init starts it only once storage is ready;
+/// it does not wait for the network. Its system and network commands use the native network
+/// client under the serial shell's network policy, the launcher (`apps`, `start`) and the
+/// resource snapshot (`ps`, `mem`), and it starts programs from the kernel's table (#389).
 pub const SYSTEM_SHELL_SPEC: ServiceSpec = ServiceSpec {
+    id: SYSTEM_SHELL_SERVICE_ID,
+    image: ServiceImage::NativeShell,
+    mode: 0,
+    grants: &[
+        Grant::Console,
+        Grant::ConsoleClient,
+        Grant::NativeSpawn,
+        Grant::NativeNetworkClient,
+        Grant::LauncherClient,
+        Grant::SystemObserver,
+        Grant::HomeDirectory,
+    ],
+    restart: SHELL_RESTART,
+    depends_on: &[STORAGE_SERVICE_ID, CONSOLE_SERVICE_ID],
+    slot_allowance: None,
+    memory_pages: NATIVE_SHELL_MEMORY_PAGES,
+    launch_name: None,
+    start: Start::AtBoot,
+    liveness: Liveness::Off,
+};
+
+/// The serial shell as BusyBox `ash` (`opt/clean-slate/shell=busybox`, `run --busybox`, #392),
+/// for Linux work. Its `/tmp` is backed by storage objects, so init starts it only once storage
+/// is ready; it does not wait for the network, and its network client authority follows
+/// whichever network instance is live.
+pub const BUSYBOX_SHELL_SPEC: ServiceSpec = ServiceSpec {
     id: SYSTEM_SHELL_SERVICE_ID,
     image: ServiceImage::LinuxShell,
     mode: 0,
@@ -517,6 +547,17 @@ pub const SYSTEM_MANIFEST: &[ServiceSpec] = &[
 ];
 
 const _: () = assert!(validate_manifest(SYSTEM_MANIFEST).is_ok());
+
+/// [`SYSTEM_MANIFEST`] with BusyBox on the serial console (`opt/clean-slate/shell=busybox`).
+pub const BUSYBOX_SYSTEM_MANIFEST: &[ServiceSpec] = &[
+    STORAGE_SERVICE_SPEC,
+    NETWORK_SERVICE_SPEC,
+    CONSOLE_SERVICE_SPEC,
+    BUSYBOX_SHELL_SPEC,
+    AUDIT_SERVICE_SPEC,
+];
+
+const _: () = assert!(validate_manifest(BUSYBOX_SYSTEM_MANIFEST).is_ok());
 
 /// Provisional (#218 S6): the serial shell's values. A desktop row that exits is started again
 /// 0.5 s later; three consecutive instances that exit before reporting ready stop the loop.
@@ -618,11 +659,11 @@ pub const PLAYGROUND_SERVICE_SPEC: ServiceSpec = ServiceSpec {
     liveness: Liveness::Off,
 };
 
-/// The terminal's shell (#311): the serial shell's image and authority, but its console
-/// streams belong to the console session, so its output goes to the terminal window and its
-/// input comes only from there. The terminal going away ends its input, so it exits and is
-/// started again for the next terminal.
-pub const TERMINAL_SHELL_SPEC: ServiceSpec = ServiceSpec {
+/// The terminal's shell as BusyBox (#311; `opt/clean-slate/shell=busybox` since #392): the
+/// BusyBox serial shell's image and authority, but its console streams belong to the console
+/// session, so its output goes to the terminal window and its input comes only from there. The
+/// terminal going away ends its input, so it exits and is started again for the next terminal.
+pub const BUSYBOX_TERMINAL_SHELL_SPEC: ServiceSpec = ServiceSpec {
     id: TERMINAL_SHELL_SERVICE_ID,
     image: ServiceImage::LinuxShell,
     mode: 0,
@@ -642,15 +683,15 @@ pub const TERMINAL_SHELL_SPEC: ServiceSpec = ServiceSpec {
     liveness: Liveness::Off,
 };
 
-/// The terminal's shell as the native shell (#388), for `q0-native-shell` and
-/// `q1-native-shell`: the same row id, restart policy and console session as
-/// [`TERMINAL_SHELL_SPEC`], on the native runtime with a heap. It holds no Linux grants: no
-/// `/tmp`, no sockets, no serial input. Its file commands (#390) work in the home directory,
-/// the Linux shell's `/home`. Its system and
-/// network commands (#391) use the native network client under the terminal shell's network
-/// policy, the launcher (`apps`, `start`, and with `LauncherPower` `shutdown` and `reboot`,
-/// #375) and the resource snapshot (`ps`, `mem`).
-pub const NATIVE_TERMINAL_SHELL_SPEC: ServiceSpec = ServiceSpec {
+/// The terminal's shell (#311), the native shell (#388, the default since #392): the serial
+/// shell's image and authority, but its console stream belongs to the console session, so its
+/// output goes to the terminal window and its input comes only from there. The terminal going
+/// away ends its input, so it exits and is started again for the next terminal. It holds no
+/// Linux grants: no `/tmp`, no sockets, no serial input. Its file commands (#390) work in the
+/// home directory, the Linux shell's `/home`. Its system and network commands (#391) use the
+/// native network client under the terminal shell's network policy, the launcher (`apps`,
+/// `start`, and with `LauncherPower` `shutdown` and `reboot`, #375) and the resource snapshot (`ps`, `mem`).
+pub const TERMINAL_SHELL_SPEC: ServiceSpec = ServiceSpec {
     id: TERMINAL_SHELL_SERVICE_ID,
     image: ServiceImage::NativeShell,
     mode: 0,
@@ -739,6 +780,20 @@ pub const SYSTEM_DESKTOP_MANIFEST: &[ServiceSpec] = &[
 
 const _: () = assert!(validate_manifest(SYSTEM_DESKTOP_MANIFEST).is_ok());
 
+/// [`SYSTEM_DESKTOP_MANIFEST`] with BusyBox on the serial console.
+pub const BUSYBOX_DESKTOP_MANIFEST: &[ServiceSpec] = &[
+    STORAGE_SERVICE_SPEC,
+    NETWORK_SERVICE_SPEC,
+    CONSOLE_SERVICE_SPEC,
+    BUSYBOX_SHELL_SPEC,
+    AUDIT_SERVICE_SPEC,
+    COMPOSITOR_SERVICE_SPEC,
+    DESKTOP_SHELL_SERVICE_SPEC,
+    PLAYGROUND_SERVICE_SPEC,
+];
+
+const _: () = assert!(validate_manifest(BUSYBOX_DESKTOP_MANIFEST).is_ok());
+
 /// The default desktop profile (`q0`, `q1`): the bare desktop's rows, then the terminal's shell
 /// and the terminal (#311), then the task monitor (#380), which starts only when asked.
 pub const SYSTEM_TERMINAL_DESKTOP_MANIFEST: &[ServiceSpec] = &[
@@ -757,38 +812,45 @@ pub const SYSTEM_TERMINAL_DESKTOP_MANIFEST: &[ServiceSpec] = &[
 
 const _: () = assert!(validate_manifest(SYSTEM_TERMINAL_DESKTOP_MANIFEST).is_ok());
 
-/// The native-shell desktop profile (`q0-native-shell`, `q1-native-shell`, #388): the default
-/// desktop's rows with the native shell in the terminal's shell row. BusyBox stays the default
-/// until #392.
-pub const SYSTEM_NATIVE_SHELL_DESKTOP_MANIFEST: &[ServiceSpec] = &[
-    SYSTEM_MANIFEST[0],
-    SYSTEM_MANIFEST[1],
-    SYSTEM_MANIFEST[2],
-    SYSTEM_MANIFEST[3],
-    SYSTEM_MANIFEST[4],
+/// The default desktop with BusyBox in both shell rows (`opt/clean-slate/shell=busybox`, #392).
+pub const BUSYBOX_TERMINAL_DESKTOP_MANIFEST: &[ServiceSpec] = &[
+    BUSYBOX_SYSTEM_MANIFEST[0],
+    BUSYBOX_SYSTEM_MANIFEST[1],
+    BUSYBOX_SYSTEM_MANIFEST[2],
+    BUSYBOX_SYSTEM_MANIFEST[3],
+    BUSYBOX_SYSTEM_MANIFEST[4],
     COMPOSITOR_SERVICE_SPEC,
     DESKTOP_SHELL_SERVICE_SPEC,
     PLAYGROUND_SERVICE_SPEC,
-    NATIVE_TERMINAL_SHELL_SPEC,
+    BUSYBOX_TERMINAL_SHELL_SPEC,
     TERMINAL_SERVICE_SPEC,
     MONITOR_SERVICE_SPEC,
 ];
 
-const _: () = assert!(validate_manifest(SYSTEM_NATIVE_SHELL_DESKTOP_MANIFEST).is_ok());
+const _: () = assert!(validate_manifest(BUSYBOX_TERMINAL_DESKTOP_MANIFEST).is_ok());
 
 /// The manifest for an `InitBootstrap.desktop_mode` word: [`SYSTEM_DESKTOP_MANIFEST`] for
-/// `q0-bare` or `q1-bare`, [`SYSTEM_NATIVE_SHELL_DESKTOP_MANIFEST`] for `q0-native-shell` or
-/// `q1-native-shell`, [`SYSTEM_TERMINAL_DESKTOP_MANIFEST`] for the default desktop, else
-/// [`SYSTEM_MANIFEST`] (off, or a word init does not understand). The kernel and init both
-/// select with this, so they cannot disagree about the rows.
+/// `q0-bare` or `q1-bare`, [`SYSTEM_TERMINAL_DESKTOP_MANIFEST`] for the default desktop, else
+/// [`SYSTEM_MANIFEST`] (off, or a word init does not understand), each with the native shell;
+/// with [`crate::init_bootstrap::DESKTOP_MODE_BUSYBOX`], the same profile's BusyBox manifest.
+/// The kernel and init both select with this, so they cannot disagree about the rows.
 pub const fn manifest_for(desktop_mode: u64) -> &'static [ServiceSpec] {
     let tier = desktop_tier(desktop_mode);
+    let busybox = desktop_busybox(desktop_mode);
     if tier != DESKTOP_MODE_FRAMEBUFFER && tier != DESKTOP_MODE_VIRTIO_GPU {
-        SYSTEM_MANIFEST
-    } else if desktop_native_shell(desktop_mode) {
-        SYSTEM_NATIVE_SHELL_DESKTOP_MANIFEST
+        if busybox {
+            BUSYBOX_SYSTEM_MANIFEST
+        } else {
+            SYSTEM_MANIFEST
+        }
     } else if desktop_terminal(desktop_mode) {
-        SYSTEM_TERMINAL_DESKTOP_MANIFEST
+        if busybox {
+            BUSYBOX_TERMINAL_DESKTOP_MANIFEST
+        } else {
+            SYSTEM_TERMINAL_DESKTOP_MANIFEST
+        }
+    } else if busybox {
+        BUSYBOX_DESKTOP_MANIFEST
     } else {
         SYSTEM_DESKTOP_MANIFEST
     }
@@ -1099,7 +1161,10 @@ const fn grant_supported_by_image(grant: Grant, image: ServiceImage) -> bool {
             ) || image.is_desktop()
         }
         Grant::ConsoleService => matches!(image, ServiceImage::Console),
-        Grant::ConsoleClient => image.is_desktop() || matches!(image, ServiceImage::LinuxShell),
+        Grant::ConsoleClient => {
+            image.is_desktop()
+                || matches!(image, ServiceImage::LinuxShell | ServiceImage::NativeShell)
+        }
         Grant::ConsoleSession => {
             matches!(image, ServiceImage::LinuxShell | ServiceImage::NativeShell)
         }
@@ -1309,6 +1374,8 @@ mod tests {
                 DESKTOP_SHELL_SERVICE_ID,
                 PLAYGROUND_SERVICE_ID,
                 TERMINAL_SERVICE_ID,
+                SYSTEM_SHELL_SERVICE_ID,
+                TERMINAL_SHELL_SERVICE_ID,
             ]
             .contains(&spec.id);
             if app {
@@ -1446,7 +1513,7 @@ mod tests {
     #[test]
     fn shell_row_holds_console_stdin_tmp_network_and_console_client_and_waits_for_storage_and_console(
     ) {
-        let shell = find_service(SYSTEM_MANIFEST, SYSTEM_SHELL_SERVICE_ID).unwrap();
+        let shell = find_service(BUSYBOX_SYSTEM_MANIFEST, SYSTEM_SHELL_SERVICE_ID).unwrap();
         assert_eq!(shell.image, ServiceImage::LinuxShell);
         assert_eq!(shell.mode, 0);
         assert_eq!(
@@ -1614,7 +1681,8 @@ mod tests {
     fn process_names_prefer_the_launch_name() {
         assert_eq!(TERMINAL_SERVICE_SPEC.process_name(), "terminal");
         assert_eq!(COMPOSITOR_SERVICE_SPEC.process_name(), "compositor");
-        assert_eq!(TERMINAL_SHELL_SPEC.process_name(), "shell");
+        assert_eq!(BUSYBOX_TERMINAL_SHELL_SPEC.process_name(), "shell");
+        assert_eq!(TERMINAL_SHELL_SPEC.process_name(), "nsh");
         for spec in SYSTEM_TERMINAL_DESKTOP_MANIFEST {
             let name = spec.process_name();
             assert!(
@@ -1808,59 +1876,80 @@ mod tests {
     }
 
     #[test]
-    fn the_native_shell_profile_swaps_only_the_terminal_shell_row() {
-        use crate::init_bootstrap::{DESKTOP_MODE_NATIVE_SHELL, DESKTOP_MODE_TERMINAL};
+    fn the_busybox_option_swaps_only_the_shell_rows() {
+        use crate::init_bootstrap::{
+            DESKTOP_MODE_BUSYBOX, DESKTOP_MODE_OFF, DESKTOP_MODE_TERMINAL,
+        };
+        assert_eq!(manifest_for(DESKTOP_MODE_OFF), SYSTEM_MANIFEST);
+        assert_eq!(manifest_for(DESKTOP_MODE_BUSYBOX), BUSYBOX_SYSTEM_MANIFEST);
         for tier in [DESKTOP_MODE_FRAMEBUFFER, DESKTOP_MODE_VIRTIO_GPU] {
             assert_eq!(
-                manifest_for(tier | DESKTOP_MODE_TERMINAL | DESKTOP_MODE_NATIVE_SHELL),
-                SYSTEM_NATIVE_SHELL_DESKTOP_MANIFEST
-            );
-            // The native-shell bit means nothing without the terminal rows.
-            assert_eq!(
-                manifest_for(tier | DESKTOP_MODE_NATIVE_SHELL),
-                SYSTEM_DESKTOP_MANIFEST
+                manifest_for(tier | DESKTOP_MODE_TERMINAL | DESKTOP_MODE_BUSYBOX),
+                BUSYBOX_TERMINAL_DESKTOP_MANIFEST
             );
             assert_eq!(
-                manifest_for(tier | DESKTOP_MODE_TERMINAL),
-                SYSTEM_TERMINAL_DESKTOP_MANIFEST
+                manifest_for(tier | DESKTOP_MODE_BUSYBOX),
+                BUSYBOX_DESKTOP_MANIFEST
             );
         }
-        assert_eq!(
-            SYSTEM_NATIVE_SHELL_DESKTOP_MANIFEST.len(),
-            SYSTEM_TERMINAL_DESKTOP_MANIFEST.len()
-        );
-        for (native, busybox) in SYSTEM_NATIVE_SHELL_DESKTOP_MANIFEST
-            .iter()
-            .zip(SYSTEM_TERMINAL_DESKTOP_MANIFEST)
-        {
-            if native.id == TERMINAL_SHELL_SERVICE_ID {
-                assert_eq!(native, &NATIVE_TERMINAL_SHELL_SPEC);
-            } else {
-                assert_eq!(native, busybox);
+        for (native, busybox) in [
+            (SYSTEM_MANIFEST, BUSYBOX_SYSTEM_MANIFEST),
+            (SYSTEM_DESKTOP_MANIFEST, BUSYBOX_DESKTOP_MANIFEST),
+            (
+                SYSTEM_TERMINAL_DESKTOP_MANIFEST,
+                BUSYBOX_TERMINAL_DESKTOP_MANIFEST,
+            ),
+        ] {
+            assert_eq!(validate_manifest(busybox), Ok(()));
+            assert_eq!(native.len(), busybox.len());
+            for (native, busybox) in native.iter().zip(busybox) {
+                if native.id == SYSTEM_SHELL_SERVICE_ID {
+                    assert_eq!(native, &SYSTEM_SHELL_SPEC);
+                    assert_eq!(busybox, &BUSYBOX_SHELL_SPEC);
+                } else if native.id == TERMINAL_SHELL_SERVICE_ID {
+                    assert_eq!(native, &TERMINAL_SHELL_SPEC);
+                    assert_eq!(busybox, &BUSYBOX_TERMINAL_SHELL_SPEC);
+                } else {
+                    assert_eq!(native, busybox);
+                }
             }
         }
-        let shell = NATIVE_TERMINAL_SHELL_SPEC;
-        assert_eq!(shell.image, ServiceImage::NativeShell);
-        assert!(!shell.image.is_linux());
-        assert!(!shell.image.is_desktop());
-        // #389: the shell's `run` starts programs in its console session; #391: its system
-        // and network commands.
-        assert_eq!(
-            shell.grants,
-            [
-                Grant::Console,
+    }
+
+    #[test]
+    fn the_shell_rows_run_the_native_shell_by_default() {
+        for (shell, console, power, name) in [
+            (SYSTEM_SHELL_SPEC, Grant::ConsoleClient, false, "shell"),
+            (
+                TERMINAL_SHELL_SPEC,
                 Grant::ConsoleSession,
+                true,
+                "terminal-shell",
+            ),
+        ] {
+            assert_eq!(shell.image, ServiceImage::NativeShell);
+            assert!(!shell.image.is_linux());
+            assert!(!shell.image.is_desktop());
+            // #389: the shell starts programs in its console; #391: its system and network
+            // commands; #390: its file commands in the home directory; #375: only the
+            // terminal's shell may shut down or restart.
+            let mut want = vec![
+                Grant::Console,
+                console,
                 Grant::NativeSpawn,
                 Grant::NativeNetworkClient,
                 Grant::LauncherClient,
-                Grant::LauncherPower,
-                Grant::SystemObserver,
-                Grant::HomeDirectory,
-            ]
-        );
-        assert_eq!(shell.restart, TERMINAL_SHELL_SPEC.restart);
-        assert_eq!(shell.name(), "terminal-shell");
-        assert!(shell.memory_pages >= 16);
+            ];
+            if power {
+                want.push(Grant::LauncherPower);
+            }
+            want.extend([Grant::SystemObserver, Grant::HomeDirectory]);
+            assert_eq!(shell.grants, want.as_slice());
+            assert_eq!(shell.restart, BUSYBOX_SHELL_SPEC.restart);
+            assert_eq!(shell.depends_on, BUSYBOX_SHELL_SPEC.depends_on);
+            assert_eq!(shell.name(), name);
+            assert!(shell.memory_pages >= 16);
+        }
         // The Linux grants stay on Linux rows.
         for grant in [Grant::ConsoleInput, Grant::TmpObjects, Grant::NetworkClient] {
             assert!(!grant_supported_by_image(grant, ServiceImage::NativeShell));
@@ -1869,19 +1958,22 @@ mod tests {
             Grant::ConsoleFrontEnd,
             ServiceImage::NativeShell
         ));
-        assert_eq!(
-            validate_manifest(SYSTEM_NATIVE_SHELL_DESKTOP_MANIFEST),
-            Ok(())
-        );
     }
 
     #[test]
     fn terminal_rows_hold_the_session_grants() {
+        for manifest in [
+            SYSTEM_TERMINAL_DESKTOP_MANIFEST,
+            BUSYBOX_TERMINAL_DESKTOP_MANIFEST,
+        ] {
+            let shell = find_service(manifest, TERMINAL_SHELL_SERVICE_ID).unwrap();
+            assert!(shell.grants(Grant::ConsoleSession));
+            assert!(!shell.grants(Grant::ConsoleClient));
+            assert_eq!(shell.depends_on, [STORAGE_SERVICE_ID, CONSOLE_SERVICE_ID]);
+        }
         let shell =
             find_service(SYSTEM_TERMINAL_DESKTOP_MANIFEST, TERMINAL_SHELL_SERVICE_ID).unwrap();
-        assert_eq!(shell.image, ServiceImage::LinuxShell);
-        assert!(shell.grants(Grant::ConsoleSession));
-        assert!(!shell.grants(Grant::ConsoleClient));
+        assert_eq!(shell.image, ServiceImage::NativeShell);
         assert_eq!(shell.depends_on, [STORAGE_SERVICE_ID, CONSOLE_SERVICE_ID]);
         let terminal = find_service(SYSTEM_TERMINAL_DESKTOP_MANIFEST, TERMINAL_SERVICE_ID).unwrap();
         assert_eq!(terminal.image, ServiceImage::Terminal);
@@ -2250,7 +2342,7 @@ mod tests {
     #[test]
     fn the_home_directory_is_for_the_native_shell_and_needs_the_object_service() {
         let console = CONSOLE_SERVICE_SPEC;
-        let mut shell = NATIVE_TERMINAL_SHELL_SPEC;
+        let mut shell = TERMINAL_SHELL_SPEC;
         assert_eq!(
             validate_manifest(&[STORAGE_SERVICE_SPEC, console, shell]),
             Ok(())
@@ -2370,7 +2462,7 @@ mod tests {
         rows[7] = app;
         assert_eq!(validate_manifest(&rows), Ok(()));
         assert!(app.is_network_client());
-        let mut shell = SYSTEM_SHELL_SPEC;
+        let mut shell = BUSYBOX_SHELL_SPEC;
         shell.grants = &[Grant::Console, Grant::NativeNetworkClient];
         assert_eq!(
             validate_manifest(&[STORAGE_SERVICE_SPEC, CONSOLE_SERVICE_SPEC, shell]),

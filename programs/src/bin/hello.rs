@@ -8,7 +8,7 @@
 use clean_slate_native_abi::spawn::SpawnGrants;
 use clean_slate_programs::hello::{self, Hello};
 use clean_slate_runtime::console::Console;
-use clean_slate_runtime::port::{Wait, WorkSet};
+use clean_slate_runtime::port::{self, Wait, WorkSet};
 use clean_slate_runtime::{process, Kernel};
 
 #[no_mangle]
@@ -25,6 +25,16 @@ pub extern "C" fn _start() -> ! {
     ) {
         Hello::Exit(code) => process::exit_with(code),
         Hello::Fault => process::abort(),
+        Hello::Spin(ms) => {
+            let end = port::now(&mut sys)
+                .map_or(0, |now| now.saturating_add(ms.saturating_mul(1_000_000)));
+            while port::now(&mut sys).is_ok_and(|now| now < end) {
+                for _ in 0..10_000 {
+                    core::hint::spin_loop();
+                }
+            }
+            process::exit_with(0)
+        }
         Hello::Hang => {
             if let Ok(work_set) = WorkSet::create(&mut sys) {
                 loop {
