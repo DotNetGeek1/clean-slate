@@ -215,7 +215,9 @@ struct Inbox {
     bytes: [u8; NET_MAX_PAYLOAD_BYTES],
     start: usize,
     end: usize,
-    pending: Option<u64>,
+    /// The receive the service holds, with the capability that submitted it, which can still
+    /// discard it once revoked (#419).
+    pending: Option<(u64, Client)>,
 }
 
 impl Inbox {
@@ -245,20 +247,31 @@ impl Inbox {
         deadline: Deadline,
     ) -> Result<usize, Error> {
         let id = match self.pending {
-            Some(id) => id,
+            Some((id, _)) => id,
             None => {
                 let request = NetRequest::Receive {
                     session,
                     max_len: NET_MAX_PAYLOAD_BYTES as u32,
                 };
                 let id = client.submit(sys, request, &[])?;
-                self.pending = Some(id);
+                self.pending = Some((id, client));
                 id
             }
         };
-        client.wait(sys, id, deadline)?;
+        if let Err(error) = client.wait(sys, id, deadline) {
+            // A gone instance's receive can never be served: free it now (#419). One that
+            // timed out stays for the next read.
+            if error == Error::Gone {
+                self.abandon(sys);
+            }
+            return Err(error);
+        }
+        let polled = client.poll(sys, id, &mut self.bytes);
+        if polled == Err(Error::Gone) {
+            self.abandon(sys);
+        }
         self.pending = None;
-        match client.poll(sys, id, &mut self.bytes)? {
+        match polled? {
             NetResponse::Receive { len } => {
                 let len = (len as usize).min(self.bytes.len());
                 self.start = 0;
@@ -269,10 +282,13 @@ impl Inbox {
         }
     }
 
-    /// Drops the outstanding receive, if any; the session's close cancels it in the service.
-    fn abandon<S: Syscalls>(&mut self, sys: &mut S, client: Client) {
-        if let Some(id) = self.pending.take() {
-            client.discard(sys, id);
+    /// Drops the outstanding receive, if any, with the capability that submitted it: the kernel
+    /// takes a discard of the caller's own request even once that capability is revoked, so a
+    /// close while no instance is up still frees it (#419). The session's close cancels it in
+    /// the service.
+    fn abandon<S: Syscalls>(&mut self, sys: &mut S) {
+        if let Some((id, submitter)) = self.pending.take() {
+            submitter.discard(sys, id);
         }
     }
 }
@@ -375,8 +391,8 @@ impl TcpStream {
 
     /// Closes the connection.
     pub fn close<S: Syscalls>(mut self, sys: &mut S) {
+        self.inbox.abandon(sys);
         if let Ok(client) = Client::get(sys) {
-            self.inbox.abandon(sys, client);
             client.close(sys, self.session);
         }
     }
@@ -387,8 +403,9 @@ impl TcpStream {
 pub struct TcpListener {
     session: u64,
     port: u16,
-    /// An accept the service holds, left by one that reached its deadline.
-    pending: Option<u64>,
+    /// An accept the service holds, left by one that reached its deadline, with the capability
+    /// that submitted it (#419).
+    pending: Option<(u64, Client)>,
 }
 
 impl TcpListener {
@@ -436,19 +453,28 @@ impl TcpListener {
     ) -> Result<(TcpStream, NetAddr), Error> {
         let client = Client::get(sys)?;
         let id = match self.pending {
-            Some(id) => id,
+            Some((id, _)) => id,
             None => {
                 let request = NetRequest::Accept {
                     session: self.session,
                 };
                 let id = client.submit(sys, request, &[])?;
-                self.pending = Some(id);
+                self.pending = Some((id, client));
                 id
             }
         };
-        client.wait(sys, id, deadline)?;
+        if let Err(error) = client.wait(sys, id, deadline) {
+            if error == Error::Gone {
+                self.abandon(sys);
+            }
+            return Err(error);
+        }
+        let polled = client.poll(sys, id, &mut []);
+        if polled == Err(Error::Gone) {
+            self.abandon(sys);
+        }
         self.pending = None;
-        match client.poll(sys, id, &mut [])? {
+        match polled? {
             NetResponse::Accept { session, peer } => Ok((
                 TcpStream {
                     session,
@@ -461,12 +487,17 @@ impl TcpListener {
         }
     }
 
+    /// The outstanding accept, if any, discarded with the capability that submitted it.
+    fn abandon<S: Syscalls>(&mut self, sys: &mut S) {
+        if let Some((id, submitter)) = self.pending.take() {
+            submitter.discard(sys, id);
+        }
+    }
+
     /// Stops listening. Peers in the backlog are reset; streams already accepted stay open.
     pub fn close<S: Syscalls>(mut self, sys: &mut S) {
+        self.abandon(sys);
         if let Ok(client) = Client::get(sys) {
-            if let Some(id) = self.pending.take() {
-                client.discard(sys, id);
-            }
             client.close(sys, self.session);
         }
     }
@@ -520,8 +551,8 @@ impl UdpSocket {
     }
 
     pub fn close<S: Syscalls>(mut self, sys: &mut S) {
+        self.inbox.abandon(sys);
         if let Ok(client) = Client::get(sys) {
-            self.inbox.abandon(sys, client);
             client.close(sys, self.session);
         }
     }
@@ -565,7 +596,7 @@ fn tls_send_and_receive<S: Syscalls>(
     client.exchange(sys, send, request, &mut [], deadline)?;
     let mut answer = Inbox::new();
     let filled = answer.fill(sys, client, session, deadline);
-    answer.abandon(sys, client);
+    answer.abandon(sys);
     let len = filled?;
     answer.take(response);
     Ok(len)

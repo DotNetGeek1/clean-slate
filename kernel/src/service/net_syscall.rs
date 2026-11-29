@@ -410,9 +410,14 @@ fn handle_wait(frame: &mut SyscallContext) {
 }
 
 /// `NET_SUBOP_DISCARD` (#353): `rdx` = request id. A completed request is freed now; one still
-/// outstanding is still served and freed when it completes.
+/// outstanding is still served and freed when it completes. It needs no live client capability
+/// (#419): the bridge matches the request to the caller's own pid and process generation, so
+/// it can only free what the caller submitted, and a client whose capability was revoked with
+/// the instance must still be able to free what that instance left it.
 fn handle_discard(frame: &mut SyscallContext) {
-    frame.rax = match client_request_caller(frame) {
+    let caller =
+        current_holder().and_then(|holder| Ok((holder, caller_instance_generation(holder)?)));
+    frame.rax = match caller {
         Ok((holder, generation)) => {
             match net_bridge_mut().discard_result(holder.0, holder.0, generation, frame.rdx) {
                 Ok(()) => 0,
