@@ -54,9 +54,15 @@ pub const LEDGER_INDEX_MAGIC: [u8; 8] = *b"CSLEDGR1";
 pub const LEDGER_INDEX_VERSION: u64 = 1;
 pub const LEDGER_HEADER_BYTES: usize = 128;
 pub const LEDGER_APP_BLOCK_BYTES: usize = 4096;
-/// The index's length on disk.
-pub const LEDGER_INDEX_BYTES: usize =
-    LEDGER_HEADER_BYTES + LEDGER_MAX_APPS * LEDGER_APP_BLOCK_BYTES;
+/// The index's largest length on disk: a full ledger.
+pub const LEDGER_INDEX_BYTES: usize = ledger_index_bytes(LEDGER_MAX_APPS);
+
+/// The index's length on disk with `apps` apps: the header and one block per app. The audit
+/// store rewrites every object on each commit, so an index only as long as its apps keeps the
+/// cost of each chain append small while few apps are in it.
+pub const fn ledger_index_bytes(apps: usize) -> usize {
+    LEDGER_HEADER_BYTES + apps * LEDGER_APP_BLOCK_BYTES
+}
 
 const APP_HEAD_BYTES: usize = 128;
 const FILE_BYTES: usize = 80;
@@ -499,7 +505,13 @@ impl LedgerIndex {
     /// Forgets everything, before a rebuild. Every slot is dirty, so the next write replaces
     /// the whole index.
     pub fn clear(&mut self) {
-        *self = Self::new();
+        // Field by field: the audit service's stack cannot hold a whole index (it is static).
+        for summary in &mut self.apps {
+            *summary = AppSummary::EMPTY;
+        }
+        self.app_count = 0;
+        self.apps_rolled = 0;
+        self.pending = None;
         self.dirty = (1u64 << LEDGER_MAX_APPS).wrapping_sub(1) as u32;
     }
 

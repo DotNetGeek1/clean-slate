@@ -26,8 +26,8 @@ use crate::audit_store::{
     ChainHash, SegmentHeader, AUDIT_LOG_NAME, AUDIT_OLD_NAME, AUDIT_STORE_BLOCK_BYTES,
 };
 use crate::ledger::{
-    AppSummary, LedgerHeader, LedgerIndex, LEDGER_APP_BLOCK_BYTES, LEDGER_HEADER_BYTES,
-    LEDGER_INDEX_BYTES, LEDGER_INDEX_NAME, LEDGER_MAX_APPS,
+    ledger_index_bytes, AppSummary, LedgerHeader, LedgerIndex, LEDGER_APP_BLOCK_BYTES,
+    LEDGER_HEADER_BYTES, LEDGER_INDEX_BYTES, LEDGER_INDEX_NAME, LEDGER_MAX_APPS,
 };
 
 /// Drains between index writes while records keep coming (the drain period is one second).
@@ -151,8 +151,10 @@ impl LedgerStore {
         } else {
             index.take_dirty()
         };
+        // Only the slots that hold apps are on disk; the entry's length says how many.
+        let apps = index.apps().len();
         let mut block = [0u8; LEDGER_APP_BLOCK_BYTES];
-        for slot in 0..LEDGER_MAX_APPS {
+        for slot in 0..apps {
             if dirty & (1 << slot) == 0 {
                 continue;
             }
@@ -167,8 +169,10 @@ impl LedgerStore {
             head: head.head,
         };
         self.object.write_at(sys, 0, &header.encode())?;
+        // A rebuild can leave fewer apps than were written: drop the blocks past them.
+        self.object.truncate(sys, ledger_index_bytes(apps) as u64)?;
         self.directory
-            .set_len(sys, self.slot, LEDGER_INDEX_BYTES as u64)?;
+            .set_len(sys, self.slot, ledger_index_bytes(apps) as u64)?;
         self.written = Some(head);
         self.drains = 0;
         Ok(())
@@ -186,8 +190,8 @@ fn load<S: Syscalls>(
     entry: &Entry,
     index: &mut LedgerIndex,
 ) -> Result<Option<ChainPosition>, Error> {
-    *index = LedgerIndex::new();
-    if entry.len != LEDGER_INDEX_BYTES as u64 {
+    index.clear();
+    if entry.len < LEDGER_HEADER_BYTES as u64 || entry.len > LEDGER_INDEX_BYTES as u64 {
         return Ok(None);
     }
     let mut header = [0u8; LEDGER_HEADER_BYTES];
@@ -197,20 +201,24 @@ fn load<S: Syscalls>(
     let Some(header) = LedgerHeader::decode(&header) else {
         return Ok(None);
     };
+    let apps = header.app_count as usize;
+    if apps > LEDGER_MAX_APPS || entry.len != ledger_index_bytes(apps) as u64 {
+        return Ok(None);
+    }
     let mut block = [0u8; LEDGER_APP_BLOCK_BYTES];
-    for slot in 0..LEDGER_MAX_APPS {
+    for slot in 0..apps {
         if entry.object.read_at(sys, block_offset(slot), &mut block)? != LEDGER_APP_BLOCK_BYTES {
-            *index = LedgerIndex::new();
+            index.clear();
             return Ok(None);
         }
         let Some(summary) = AppSummary::decode(&block) else {
-            *index = LedgerIndex::new();
+            index.clear();
             return Ok(None);
         };
         index.load_slot(slot, summary);
     }
     if !index.is_compact() || index.apps().len() as u64 != header.app_count {
-        *index = LedgerIndex::new();
+        index.clear();
         return Ok(None);
     }
     index.apps_rolled = header.apps_rolled;

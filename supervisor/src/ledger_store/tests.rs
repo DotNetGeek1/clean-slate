@@ -80,6 +80,9 @@ fn summaries_merge_across_reboots_and_the_index_is_used_as_written() {
         &[file(SHELL, HOME_FILE, FileAccess::Read, 3, 5)],
         true,
     );
+    // The entry holds the header and a block per app, not a full ledger.
+    let entry = DIRECTORY.open(&mut sys, LEDGER_INDEX_NAME).unwrap();
+    assert_eq!(entry.len, ledger_index_bytes(2) as u64);
     let shell = boot2.index.app(SHELL).expect("shell");
     let [entry] = shell.files() else { panic!() };
     assert_eq!(entry.count, 5);
