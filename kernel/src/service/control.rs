@@ -1304,10 +1304,15 @@ impl ServiceLifecycleController {
 
     /// Whether an instance of `service_id` can hear the stop notice (#374). A Linux-personality
     /// image has no call for it (BusyBox has no signals here), so its `Stop` ends it at once, as
-    /// without a clock, instead of holding the ordered stop for the whole grace period. A row
-    /// outside the active manifest (a self-test's) is assumed to hear it.
+    /// without a clock, instead of holding the ordered stop for the whole grace period. The
+    /// native shell (#392) is ended the same way: it waits for input in a blocking console read
+    /// and keeps nothing to save (each file command commits before it returns). A row outside
+    /// the active manifest (a self-test's) is assumed to hear it.
     fn hears_stop_notice(&self, service_id: ServiceId) -> bool {
-        find_service(self.manifest, service_id).is_none_or(|spec| !spec.image.is_linux())
+        find_service(self.manifest, service_id).is_none_or(|spec| {
+            !spec.image.is_linux()
+                && spec.image != clean_slate_service_fixtures::manifest::ServiceImage::NativeShell
+        })
     }
 
     /// #373 graceful stop: records the deadline and sets the instance's bound bit. The
@@ -2689,10 +2694,11 @@ mod tests {
         };
         use clean_slate_service_fixtures::STORAGE_SERVICE_ID;
 
-        // #392: the default shell row is native and hears the notice; BusyBox is the opt-in.
+        // #392: the default shell row is native, and is ended at once as BusyBox is.
         let default = ServiceLifecycleController::new();
         assert!(SYSTEM_MANIFEST.contains(&SYSTEM_SHELL_SPEC));
-        assert!(default.hears_stop_notice(SYSTEM_SHELL_SPEC.id));
+        assert!(!default.hears_stop_notice(SYSTEM_SHELL_SPEC.id));
+        assert!(default.hears_stop_notice(STORAGE_SERVICE_ID));
         let mut controller = ServiceLifecycleController::new();
         controller.use_scenario_manifest(BUSYBOX_SYSTEM_MANIFEST);
         assert!(!controller.hears_stop_notice(BUSYBOX_SHELL_SPEC.id));

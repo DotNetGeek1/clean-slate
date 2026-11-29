@@ -17,6 +17,7 @@
 use std::time::Duration;
 
 use clean_slate_service_fixtures::manifest::{Start, SYSTEM_TERMINAL_DESKTOP_MANIFEST};
+use clean_slate_service_fixtures::TERMINAL_SHELL_SERVICE_ID;
 use clean_slate_ui::shell::RailPower;
 use clean_slate_ui::QualityTier;
 
@@ -57,12 +58,28 @@ const RESET_LINE: &str = "[PWR ] reset method=";
 
 /// The `[INIT] stop` lines a system stop of the default desktop must log, in order: every
 /// row init starts at boot, last first. The monitor is an on-request row nobody started.
+///
+/// Every row stops `ok` but the terminal's shell. It is the native shell since #392: the
+/// terminal stops just before it, the shell's session ends, and it exits by itself before its
+/// own turn. The kernel reports a native exit outside a stop as a failure (#373), so init logs
+/// `fault` for it. (BusyBox's Linux exit was reported as an exit.)
 fn expected_stop_lines() -> Vec<String> {
     SYSTEM_TERMINAL_DESKTOP_MANIFEST
         .iter()
         .rev()
         .filter(|spec| spec.start == Start::AtBoot)
-        .map(|spec| format!("[INIT] stop {} ok service={}", spec.name(), spec.id.0))
+        .map(|spec| {
+            let outcome = if spec.id == TERMINAL_SHELL_SERVICE_ID {
+                "fault"
+            } else {
+                "ok"
+            };
+            format!(
+                "[INIT] stop {} {outcome} service={}",
+                spec.name(),
+                spec.id.0
+            )
+        })
         .collect()
 }
 
@@ -125,7 +142,7 @@ fn check_stopped(segment: &str, power: RailPower, action: &str) -> Result<(), St
         .collect();
     if got != expected {
         return Err(format!(
-            "init's stop lines {got:?}, expected {expected:?} (every row ok, last first)"
+            "init's stop lines {got:?}, expected {expected:?} (every row ok but the hung-up terminal shell, last first)"
         ));
     }
     Ok(())
