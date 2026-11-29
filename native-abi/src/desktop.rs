@@ -31,11 +31,12 @@ pub struct DesktopLaunchPage {
     pub flags: u64,
     /// Visual quality tier: [`LAUNCH_TIER_Q0`] or [`LAUNCH_TIER_Q1`].
     pub tier: u64,
-    /// `READ | WRITE | DIRECTORY` handle on the home directory (#390), or [`NO_HOME`]. Only a
-    /// row holding `Grant::HomeDirectory` gets one.
+    /// `READ | WRITE | DIRECTORY` handle on the row's directory, or [`NO_HOME`]: the home
+    /// directory for `Grant::HomeDirectory` (#390), the documents directory for
+    /// `Grant::DocumentsDirectory` (#414). A row holds at most one directory grant.
     pub home_handle: u64,
-    /// The home directory's table object ([`crate::directory::HOME_DIRECTORY_ID`]), or
-    /// [`NO_HOME`].
+    /// That directory's table object ([`crate::directory::HOME_DIRECTORY_ID`] or
+    /// [`crate::directory::DOCUMENTS_DIRECTORY_ID`]), or [`NO_HOME`].
     pub home_directory_id: u64,
 }
 
@@ -48,7 +49,7 @@ const _: () = assert!(core::mem::offset_of!(DesktopLaunchPage, console_handle) =
 
 /// `console_handle` when the launch policy granted no console.
 pub const NO_CONSOLE: u64 = u64::MAX;
-/// `home_handle` and `home_directory_id` when the row holds no home directory.
+/// `home_handle` and `home_directory_id` when the row holds no directory grant.
 pub const NO_HOME: u64 = u64::MAX;
 /// Per-input serial lines (`[APP ] input`, `[APP ] focus`, `[INPT] focus`, `[WIN ] moved`).
 /// Set only by `system-test-hooks`. Lifecycle lines are printed either way (decision D5, #218).
@@ -83,7 +84,8 @@ impl DesktopLaunchPage {
         }
     }
 
-    /// `(handle, table object id)` of the home directory, if one was granted.
+    /// `(handle, table object id)` of the row's directory (home or documents), if one was
+    /// granted.
     pub const fn home(&self) -> Option<(u64, u64)> {
         if self.home_handle == NO_HOME || self.home_directory_id == NO_HOME {
             None

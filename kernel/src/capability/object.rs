@@ -487,7 +487,8 @@ pub(crate) fn object_queue_submit(
 }
 
 /// Kernel-internal check of a holder's directory capability: `op` on the directory
-/// `directory`'s table, or with `Rights::DIRECTORY` on one of its entry objects (#312). The
+/// `directory`'s table, or with `Rights::DIRECTORY` on one of its entry objects (#312) or a
+/// named folder's table or entries (`directory::covers`, #414). The
 /// same rule as a native holder's `SUBMIT_AT` through a directory capability.
 #[cfg(clean_slate_linux_rootfs)]
 pub(crate) fn authorize_holder_directory_op(
@@ -498,7 +499,7 @@ pub(crate) fn authorize_holder_directory_op(
 ) -> Result<(), SyscallQueueError> {
     let mut required = required_rights(op).ok_or(SyscallQueueError::InvalidRequest)?;
     if object_id != directory {
-        if !directory::is_entry_of(directory, object_id) {
+        if !directory::covers(directory, object_id) {
             return Err(SyscallQueueError::UnauthorizedHolder);
         }
         required = required.union(Rights::DIRECTORY);
@@ -759,8 +760,9 @@ pub(crate) fn register_pending_bootstrap_grant(
 /// (its resource's `instance_generation`; 0 for an unbound capability).
 ///
 /// A directory capability (`Rights::DIRECTORY` on a directory's table object, #312) also
-/// authorises the op on the directory's entry objects; an entry is not bound to the table's
-/// epoch, so the request is unbound.
+/// authorises the op on the directory's entry objects, and on its named folders' tables and
+/// entries (`directory::covers`, #414); none of them is bound to the table's epoch, so the
+/// request is unbound.
 fn authorize_object_op(raw_handle: u64, object_id: u64, op: u64) -> Result<u64, CapabilityError> {
     let holder = current_holder().map_err(|_| CapabilityError::UnauthorizedHolder)?;
     let required = required_rights(op).ok_or(CapabilityError::InvalidHandle)?;
@@ -772,7 +774,7 @@ fn authorize_object_op(raw_handle: u64, object_id: u64, op: u64) -> Result<u64, 
 
 /// The epoch a request on `object_id` carries under a capability on `resource` with
 /// `rights` that passed the op's rights check: the capability's own epoch for its object,
-/// unbound for an entry of the directory it names with `DIRECTORY`, and `WrongResource`
+/// unbound for an object the directory it names with `DIRECTORY` covers, and `WrongResource`
 /// for anything else.
 fn object_epoch(
     resource: ResourceRef,
@@ -781,7 +783,7 @@ fn object_epoch(
 ) -> Result<u64, CapabilityError> {
     if resource.id == object_id {
         Ok(resource.instance_generation)
-    } else if rights.contains(Rights::DIRECTORY) && directory::is_entry_of(resource.id, object_id) {
+    } else if rights.contains(Rights::DIRECTORY) && directory::covers(resource.id, object_id) {
         Ok(clean_slate_service_fixtures::OBJECT_EPOCH_UNBOUND)
     } else {
         Err(CapabilityError::WrongResource)
@@ -1473,6 +1475,60 @@ mod tests {
                 Err(CapabilityError::WrongResource)
             );
         }
+    }
+
+    /// #414: the documents grant's capability (root `READ | WRITE | DIRECTORY` on the
+    /// documents table) reaches the documents table and its entries and nothing else; home's
+    /// reaches its own entries and the documents folder inside it.
+    #[test]
+    fn the_documents_capability_covers_the_documents_range_only() {
+        use directory::{entry_object_id, DOCUMENTS_DIRECTORY_ID, HOME_DIRECTORY_ID};
+        let rights = Rights::READ.union(Rights::WRITE).union(Rights::DIRECTORY);
+        let documents = ResourceRef::object(DOCUMENTS_DIRECTORY_ID);
+        let unbound = Ok(clean_slate_service_fixtures::OBJECT_EPOCH_UNBOUND);
+        assert_eq!(
+            object_epoch(documents, rights, DOCUMENTS_DIRECTORY_ID),
+            Ok(documents.instance_generation)
+        );
+        for slot in [0, directory::DIRECTORY_MAX_ENTRIES - 1] {
+            assert_eq!(
+                object_epoch(
+                    documents,
+                    rights,
+                    entry_object_id(DOCUMENTS_DIRECTORY_ID, slot)
+                ),
+                unbound
+            );
+        }
+        // Home's table and files are refused, and so is the object after the last entry.
+        for refused in [
+            HOME_DIRECTORY_ID,
+            entry_object_id(HOME_DIRECTORY_ID, 0),
+            entry_object_id(HOME_DIRECTORY_ID, directory::DIRECTORY_MAX_ENTRIES - 1),
+            entry_object_id(DOCUMENTS_DIRECTORY_ID, directory::DIRECTORY_MAX_ENTRIES),
+            DOCUMENTS_DIRECTORY_ID - 1,
+        ] {
+            assert_eq!(
+                object_epoch(documents, rights, refused),
+                Err(CapabilityError::WrongResource),
+                "{refused:#x}"
+            );
+        }
+        // The home capability reaches into its Documents folder.
+        let home = ResourceRef::object(HOME_DIRECTORY_ID);
+        assert_eq!(object_epoch(home, rights, DOCUMENTS_DIRECTORY_ID), unbound);
+        assert_eq!(
+            object_epoch(home, rights, entry_object_id(DOCUMENTS_DIRECTORY_ID, 3)),
+            unbound
+        );
+        assert_eq!(
+            object_epoch(
+                home,
+                Rights::READ.union(Rights::WRITE),
+                DOCUMENTS_DIRECTORY_ID
+            ),
+            Err(CapabilityError::WrongResource)
+        );
     }
 
     fn buffer_id(slot: u16) -> SharedBufferId {
