@@ -1,0 +1,33 @@
+[package]
+name = "clean-slate-documents"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Native Documents app (#415): list, open, edit and save text files in the Documents folder"
+build = "build.rs"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "clean-slate-documents-userspace"
+path = "src/bin/documents.rs"
+required-features = ["userspace"]
+
+[features]
+default = []
+userspace = []
+
+[dependencies]
+clean-slate-native-abi = { path = "../native-abi" }
+clean-slate-graphics = { path = "../graphics" }
+clean-slate-raster = { path = "../raster" }
+clean-slate-runtime = { path = "../runtime" }
+clean-slate-ui = { path = "../ui" }
+
+[dev-dependencies]
+clean-slate-runtime = { path = "../runtime", features = ["fake"] }
+
+[lints]
+workspace = true

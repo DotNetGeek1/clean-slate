@@ -167,6 +167,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "clean-slate-documents"
+version = "0.0.1"
+dependencies = [
+ "clean-slate-graphics",
+ "clean-slate-native-abi",
+ "clean-slate-raster",
+ "clean-slate-runtime",
+ "clean-slate-ui",
+]
+
+[[package]]
 name = "clean-slate-elf"
 version = "0.0.1"
 

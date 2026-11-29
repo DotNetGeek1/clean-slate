@@ -1,0 +1,189 @@
+//! CPL3 Documents app (#415).
+//!
+//! Reads the Documents folder through the directory capability on its launch page (#414),
+//! connects to the compositor port named there and maps its window, then waits on the
+//! connection and the stop notice through one work set. It never wakes on its own. Closing
+//! the window asks about unsaved changes first; the stop notice (#374) saves a dirty buffer to
+//! `<name>.unsaved` and ends it.
+//!
+//! Authority is exactly what its manifest row grants: `Graphics{GFX_CONNECT}`, the console
+//! its lines go to, and `READ | WRITE | DIRECTORY` on the Documents folder alone, plus the
+//! buffers this process allocates. It has no network grant.
+//!
+//! The editor's arena (1.4 MiB) and the file being opened are on the runtime heap (#356),
+//! within the row's `memory_pages`. An allocation the app cannot do without that the heap
+//! refuses logs `[DOC ] exit reason=out-of-memory` and exits.
+
+#![no_std]
+#![no_main]
+#![feature(alloc_error_handler)]
+
+extern crate alloc;
+
+use alloc::boxed::Box;
+use core::alloc::Layout;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use clean_slate_documents::host::{allocate_buffers, exit_reason, Client};
+use clean_slate_documents::report::ready_line;
+use clean_slate_documents::{DocStore, ExitReason, Outcome, Session};
+use clean_slate_native_abi::desktop::{DesktopLaunchPage, DESKTOP_LAUNCH_ADDRESS, NO_CONSOLE};
+use clean_slate_runtime::console::Console;
+use clean_slate_runtime::heap::{exit_out_of_memory, RuntimeHeap};
+use clean_slate_runtime::port::{Wait, WorkSet};
+use clean_slate_runtime::storage::Directory;
+use clean_slate_runtime::{process, Error, Kernel};
+use clean_slate_ui::editor::Limits;
+
+/// Work-set bits: the compositor connection, and the stop notice (#374).
+const COMPOSITOR_BIT: u32 = 0;
+const STOP_BIT: u32 = 1;
+
+#[global_allocator]
+static HEAP: RuntimeHeap = RuntimeHeap::new();
+
+/// The console handle the out-of-memory line goes to, once the launch page is read.
+static LOG_HANDLE: AtomicU64 = AtomicU64::new(NO_CONSOLE);
+
+struct Log(u64);
+
+impl Log {
+    fn line(&self, text: &str) {
+        if self.0 != NO_CONSOLE {
+            Console::new(self.0).write_str(&mut Kernel, text);
+        }
+    }
+
+    /// The lines the app logged since the last call.
+    fn drain(&self, session: &mut Session) {
+        for line in session.app_mut().take_lines() {
+            self.line(&line);
+        }
+    }
+}
+
+/// Why the loop ended, beyond the session's own outcome.
+#[derive(Clone, Copy)]
+enum End {
+    Session(Outcome),
+    NoFolder,
+    WaitFailed,
+    /// Init asked the app to stop (#374); a dirty buffer was saved aside.
+    Stopped,
+}
+
+fn run(log: &Log, boot: &DesktopLaunchPage, session: &mut Session) -> End {
+    let Some((handle, id)) = boot.home() else {
+        return End::NoFolder;
+    };
+    let mut store = DocStore::new(Kernel, Directory::new(handle, id));
+    if let Ok(true) = store.ensure() {
+        log.line("[DOC ] folder created\n");
+    }
+    session.app_mut().refresh(&mut store);
+    let Ok(mut client) = Client::connect(Kernel, boot.graphics_resource_id) else {
+        log.line("[DOC ] exit reason=connect\n");
+        return End::Session(Outcome::Continue);
+    };
+    let end = attached(log, &mut client, &mut store, session);
+    client.shut_down();
+    end
+}
+
+fn attached(
+    log: &Log,
+    client: &mut Client<Kernel>,
+    store: &mut DocStore<Kernel>,
+    session: &mut Session,
+) -> End {
+    if allocate_buffers(client).is_err() {
+        return End::Session(Outcome::Exit(ExitReason::NoPixels));
+    }
+    let Ok(work) = WorkSet::create(&mut Kernel) else {
+        return End::WaitFailed;
+    };
+    if client
+        .connection()
+        .bind_events(&mut Kernel, work, COMPOSITOR_BIT)
+        .is_err()
+    {
+        return End::WaitFailed;
+    }
+    let stop = process::StopNotice::bind(&mut Kernel, work, STOP_BIT);
+    let mut outcome = session.start(client);
+    let mut announced = false;
+    while outcome == Outcome::Continue {
+        let ready = match work.wait(
+            &mut Kernel,
+            (1 << COMPOSITOR_BIT) | stop.mask(),
+            Wait::FOREVER,
+        ) {
+            Ok(ready) if stop.asked(ready) => {
+                session.app_mut().stop(store);
+                log.drain(session);
+                return End::Stopped;
+            }
+            Ok(ready) => ready,
+            Err(_) => return End::WaitFailed,
+        };
+        if ready & (1 << COMPOSITOR_BIT) != 0 {
+            loop {
+                match client.next_event(Wait::No) {
+                    Ok(event) => {
+                        outcome = session.handle(&event, client, store);
+                        log.drain(session);
+                        if outcome != Outcome::Continue {
+                            break;
+                        }
+                    }
+                    Err(Error::WouldBlock) => break,
+                    Err(error) => {
+                        outcome = Outcome::Exit(ExitReason::HostFailed(error));
+                        break;
+                    }
+                }
+            }
+        }
+        // Ready once the window is mapped.
+        if !announced && session.is_running() {
+            announced = true;
+            log.line(ready_line(session.app().files().len()).as_str());
+            let _ = process::report_ready(&mut Kernel, 0);
+        }
+    }
+    End::Session(outcome)
+}
+
+#[no_mangle]
+pub extern "C" fn _start() -> ! {
+    // SAFETY: the launch policy maps and fills the launch page before entry.
+    let boot = unsafe { *(DESKTOP_LAUNCH_ADDRESS as *const DesktopLaunchPage) };
+    let log = Log(boot.console_handle);
+    LOG_HANDLE.store(boot.console_handle, Ordering::Relaxed);
+    log.line("[DOC ] start\n");
+    let mut session = Box::new(Session::new(Limits::DOCUMENT));
+    let end = run(&log, &boot, &mut session);
+    log.drain(&mut session);
+    match end {
+        End::Session(outcome) => log.line(match exit_reason(outcome) {
+            "closed" => "[DOC ] exit reason=closed\n",
+            "compositor-gone" => "[DOC ] exit reason=compositor-gone\n",
+            _ => "[DOC ] exit reason=failed\n",
+        }),
+        End::NoFolder => log.line("[DOC ] exit reason=no-folder\n"),
+        End::WaitFailed => log.line("[DOC ] exit reason=wait-failed\n"),
+        End::Stopped => log.line("[DOC ] exit reason=stopped\n"),
+    }
+    process::exit();
+}
+
+#[alloc_error_handler]
+fn out_of_memory(layout: Layout) -> ! {
+    let handle = LOG_HANDLE.load(Ordering::Relaxed);
+    exit_out_of_memory((handle != NO_CONSOLE).then_some(handle), "[DOC ]", layout)
+}
+
+#[panic_handler]
+fn panic(_info: &core::panic::PanicInfo) -> ! {
+    process::exit();
+}
