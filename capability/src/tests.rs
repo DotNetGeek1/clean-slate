@@ -68,6 +68,7 @@ fn rights_subset_and_names() {
     assert_eq!(Rights::from_bits(1 << 26), Some(Rights::DIRECTORY));
     assert_eq!(Rights::from_bits(1 << 27), Some(Rights::NET_STATS));
     assert_eq!(Rights::from_bits(1 << 29), Some(Rights::POWER_CONTROL));
+    assert_eq!(Rights::from_bits(1 << 30), Some(Rights::LEDGER_READ));
     let mut buf = alloc::string::String::new();
     full.write_names(&mut buf).unwrap();
     assert_eq!(buf, "read|write|delegate");
@@ -416,11 +417,11 @@ fn shared_buffer_id_raw(slot: u16, generation: u32) -> u64 {
 
 #[test]
 fn resource_class_from_u8_includes_m10_classes() {
-    for raw in 1u8..=15 {
+    for raw in 1u8..=16 {
         assert_eq!(ResourceClass::from_u8(raw).map(|c| c.as_u8()), Some(raw));
     }
     assert_eq!(ResourceClass::from_u8(0), None);
-    assert_eq!(ResourceClass::from_u8(16), None);
+    assert_eq!(ResourceClass::from_u8(17), None);
 }
 
 #[test]
@@ -925,6 +926,32 @@ fn system_observe_is_observe_only_and_stays_at_the_root() {
         ResourceRef {
             class: ResourceClass::SystemObserve,
             id: crate::SYSTEM_OBSERVE_ID,
+            instance_generation: 0,
+        }
+    );
+}
+
+#[test]
+fn the_ledger_is_read_with_its_own_right_and_served_with_audit_read() {
+    assert_eq!(
+        Rights::valid_for(ResourceClass::Ledger),
+        Rights::LEDGER_READ.union(Rights::AUDIT_READ)
+    );
+    assert_eq!(
+        Rights::root_only_for(ResourceClass::Ledger),
+        Rights::AUDIT_READ
+    );
+    assert!(!Rights::valid_for(ResourceClass::Ledger).contains(Rights::DELEGATE));
+    assert_eq!(ResourceClass::Ledger.name(), "ledger");
+    assert_eq!(ResourceClass::from_u8(16), Some(ResourceClass::Ledger));
+    let mut names = alloc::string::String::new();
+    Rights::LEDGER_READ.write_names(&mut names).unwrap();
+    assert_eq!(names, "ledger_read");
+    assert_eq!(
+        ResourceRef::ledger_port(),
+        ResourceRef {
+            class: ResourceClass::Ledger,
+            id: crate::LEDGER_PORT_ID,
             instance_generation: 0,
         }
     );

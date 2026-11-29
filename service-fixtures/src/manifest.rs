@@ -257,6 +257,19 @@ pub enum Grant {
     /// page fields as [`Self::HomeDirectory`]. Native graphics app rows only, which must
     /// depend on the object-service row like a home directory holder.
     DocumentsDirectory,
+    /// #410: the privacy-ledger port. Registers `ResourceRef::ledger_port()` for the instance
+    /// being started, with a root `AUDIT_READ` serve capability on it (teardown unregisters
+    /// the port and readers see `ServerGone`), and root `READ` on the home directory's and
+    /// the `Documents/` folder's name tables alone (no `DIRECTORY`, so no file's bytes), whose
+    /// handles are written into the audit bootstrap page, so file names are looked up at
+    /// query time. Audit rows only; at most one row of a manifest.
+    LedgerService,
+    /// #410: root `LEDGER_READ` on the privacy-ledger port: the instance may ask the audit
+    /// service for per-app summaries of file and network access and refusals, and nothing
+    /// else; it never holds the raw audit stream. The port has no instance generation, so
+    /// the capability outlives an audit service restart, and the grant needs no dependency.
+    /// Native images other than the system services.
+    LedgerReader,
 }
 
 /// The directory grants (#414): each is root `READ | WRITE | DIRECTORY` on one directory's
@@ -555,7 +568,12 @@ pub const AUDIT_SERVICE_SPEC: ServiceSpec = ServiceSpec {
     id: AUDIT_SERVICE_ID,
     image: ServiceImage::Audit,
     mode: 0,
-    grants: &[Grant::AuditReader, Grant::Console, Grant::AuditStore],
+    grants: &[
+        Grant::AuditReader,
+        Grant::Console,
+        Grant::AuditStore,
+        Grant::LedgerService,
+    ],
     restart: SYSTEM_RESTART,
     depends_on: &[STORAGE_SERVICE_ID],
     slot_allowance: None,
@@ -1162,6 +1180,7 @@ pub const fn validate_manifest(manifest: &[ServiceSpec]) -> Result<(), ManifestE
                     | Grant::AuditReader
                     | Grant::AuditStore
                     | Grant::ConsoleService
+                    | Grant::LedgerService
             ) && earlier_row_grants(manifest, row, spec.grants[grant])
             {
                 return Err(ManifestError::DuplicateExclusiveGrant { row });
@@ -1263,7 +1282,19 @@ const fn grant_supported_by_image(grant: Grant, image: ServiceImage) -> bool {
             matches!(image, ServiceImage::LinuxShell | ServiceImage::NativeShell)
         }
         Grant::ConsoleFrontEnd => matches!(image, ServiceImage::Terminal),
-        Grant::AuditReader | Grant::AuditStore => matches!(image, ServiceImage::Audit),
+        Grant::AuditReader | Grant::AuditStore | Grant::LedgerService => {
+            matches!(image, ServiceImage::Audit)
+        }
+        Grant::LedgerReader => {
+            !image.is_linux()
+                && !matches!(
+                    image,
+                    ServiceImage::Storage
+                        | ServiceImage::Network
+                        | ServiceImage::Console
+                        | ServiceImage::Audit
+                )
+        }
         Grant::ConsoleInput | Grant::TmpObjects | Grant::NetworkClient => {
             matches!(image, ServiceImage::LinuxShell)
         }
@@ -1568,7 +1599,12 @@ mod tests {
         assert_eq!(audit.image, ServiceImage::Audit);
         assert_eq!(
             audit.grants,
-            [Grant::AuditReader, Grant::Console, Grant::AuditStore]
+            [
+                Grant::AuditReader,
+                Grant::Console,
+                Grant::AuditStore,
+                Grant::LedgerService
+            ]
         );
         assert_eq!(audit.depends_on, [STORAGE_SERVICE_ID]);
         assert_eq!(audit.restart, STORAGE_SERVICE_SPEC.restart);
@@ -1579,6 +1615,51 @@ mod tests {
             .iter()
             .filter(|spec| spec.id != AUDIT_SERVICE_ID)
             .all(|spec| !spec.grants(Grant::AuditReader)));
+    }
+
+    /// #410: only the audit image serves the ledger, once per manifest, and only native
+    /// apps (not the system services, not Linux rows) may read it.
+    #[test]
+    fn the_ledger_is_served_by_the_audit_row_and_read_by_native_apps() {
+        assert!(SYSTEM_MANIFEST
+            .iter()
+            .chain(SYSTEM_DESKTOP_MANIFEST)
+            .filter(|spec| spec.grants(Grant::LedgerService))
+            .all(|spec| spec.image == ServiceImage::Audit));
+        for image in [
+            ServiceImage::Monitor,
+            ServiceImage::NativeShell,
+            ServiceImage::Playground,
+        ] {
+            assert!(
+                grant_supported_by_image(Grant::LedgerReader, image),
+                "{image:?}"
+            );
+            assert!(
+                !grant_supported_by_image(Grant::LedgerService, image),
+                "{image:?}"
+            );
+        }
+        for image in [
+            ServiceImage::Audit,
+            ServiceImage::Storage,
+            ServiceImage::Network,
+            ServiceImage::Console,
+            ServiceImage::LinuxShell,
+        ] {
+            assert!(
+                !grant_supported_by_image(Grant::LedgerReader, image),
+                "{image:?}"
+            );
+        }
+        let mut second = AUDIT_SERVICE_SPEC;
+        second.id = ServiceId(0x5501);
+        second.grants = &[Grant::Console, Grant::LedgerService];
+        let rows = [STORAGE_SERVICE_SPEC, AUDIT_SERVICE_SPEC, second];
+        assert_eq!(
+            validate_manifest(&rows),
+            Err(ManifestError::DuplicateExclusiveGrant { row: 2 })
+        );
     }
 
     #[test]
@@ -2387,6 +2468,7 @@ mod tests {
             (Grant::GraphicsShellRole, ServiceImage::DesktopShell),
             (Grant::GraphicsAppRole, ServiceImage::Playground),
             (Grant::AuditReader, ServiceImage::Audit),
+            (Grant::LedgerService, ServiceImage::Audit),
         ];
         for (grant, owner) in owners {
             for image in images {

@@ -2,10 +2,11 @@
 //!
 //! The audit service is the system's reader of the kernel capability audit log: it drains the
 //! log through `CAP_AUDIT_READ` (12), reports what it was handed on its console, and persists
-//! every record in its audit store (stage D). The three handles come from its manifest row
-//! (`Grant::AuditReader`, `Grant::Console`, `Grant::AuditStore`).
+//! every record in its audit store (stage D). The handles come from its manifest row
+//! (`Grant::AuditReader`, `Grant::Console`, `Grant::AuditStore`, and `Grant::LedgerService`
+//! for the two name-table handles, #410).
 //!
-//! Layout, little-endian, no padding (`repr(C)` of six `u64`s):
+//! Layout, little-endian, no padding (`repr(C)` of eight `u64`s):
 //!
 //! | Offset | Field | Meaning |
 //! | --- | --- | --- |
@@ -15,6 +16,8 @@
 //! | 24 | `store_capability` | `READ \| WRITE \| DIRECTORY` handle on the audit store |
 //! | 32 | `store_directory_id` | the store's table object, [`AUDIT_STORE_DIRECTORY_ID`] |
 //! | 40 | `log_read_through` | the highest sequence the log had handed a reader this boot when the instance was launched; 0 for the boot's first instance |
+//! | 48 | `home_names_capability` | `READ` handle on the home directory's name table alone (#410), 0 without `Grant::LedgerService` |
+//! | 56 | `documents_names_capability` | `READ` handle on the `Documents/` folder's name table alone (#410), 0 without it |
 
 use crate::ServiceId;
 
@@ -49,8 +52,13 @@ pub struct AuditServiceBootstrap {
     /// a record this boot, so the instance is the boot's first, and otherwise how far an
     /// earlier instance of this boot read (and so printed).
     pub log_read_through: u64,
+    /// `READ` on the home directory's name table (#410), for the ledger's file names.
+    pub home_names_capability: u64,
+    /// `READ` on the `Documents/` folder's name table (#410).
+    pub documents_names_capability: u64,
 }
 
-const _: () = assert!(core::mem::size_of::<AuditServiceBootstrap>() == 48);
+const _: () = assert!(core::mem::size_of::<AuditServiceBootstrap>() == 64);
+const _: () = assert!(core::mem::offset_of!(AuditServiceBootstrap, home_names_capability) == 48);
 const _: () = assert!(core::mem::offset_of!(AuditServiceBootstrap, console_capability) == 16);
 const _: () = assert!(core::mem::offset_of!(AuditServiceBootstrap, log_read_through) == 40);

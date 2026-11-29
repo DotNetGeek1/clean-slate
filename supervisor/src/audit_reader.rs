@@ -692,6 +692,7 @@ const fn class_name(class: ResourceClass) -> &'static str {
         ResourceClass::Launcher => "launch",
         ResourceClass::Power => "power",
         ResourceClass::SystemObserve => "observe",
+        ResourceClass::Ledger => "ledger",
     }
 }
 

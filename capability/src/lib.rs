@@ -43,7 +43,8 @@ pub use holder::HolderId;
 pub use provenance::Provenance;
 pub use record::CapabilityRecord;
 pub use resource::{
-    ResourceClass, ResourceRef, LAUNCHER_PORT_ID, SYSTEM_OBSERVE_ID, SYSTEM_POWER_ID,
+    ResourceClass, ResourceRef, LAUNCHER_PORT_ID, LEDGER_PORT_ID, SYSTEM_OBSERVE_ID,
+    SYSTEM_POWER_ID,
 };
 pub use revocation::{
     authorize_revoke, drop_own, has_live_child, release_revoked, revoke_holder_tree,

@@ -330,14 +330,25 @@ fn port_rights_table_keeps_serve_root_only_and_disjoint_from_connect() {
                     id: 1,
                     instance_generation: 1,
                 },
-                rights.serve.union(Rights::DELEGATE),
+                // A class with no `DELEGATE` at all (the ledger, #410) is granted without it.
+                if Rights::valid_for(class).contains(Rights::DELEGATE) {
+                    rights.serve.union(Rights::DELEGATE)
+                } else {
+                    rights.serve
+                },
                 Provenance::root(SERVER.holder),
             )
             .unwrap();
         let record = table.record(handle).unwrap();
+        // Without `DELEGATE` the serve right cannot be passed on either.
+        let refused = if Rights::valid_for(class).contains(Rights::DELEGATE) {
+            CapabilityError::NotDelegable
+        } else {
+            CapabilityError::MissingRight
+        };
         assert_eq!(
             validate_delegation(&record, handle, SERVER.holder, rights.serve),
-            Err(CapabilityError::NotDelegable)
+            Err(refused)
         );
     }
 }
@@ -1862,4 +1873,41 @@ fn assert_no_untracked_children(
             "seed {seed} step {step}: child in slot {slot} leaked"
         );
     }
+}
+
+#[test]
+fn the_ledger_port_is_read_with_ledger_read_only() {
+    // #410: the audit service serves the ledger port with AUDIT_READ; a reader connects with
+    // LEDGER_READ. The serve right does not connect, and no other right does either.
+    let mut core = Box::new(Core::new());
+    let mut table: CapabilityTable<CAPS> = CapabilityTable::new();
+    let port = ResourceRef::ledger_port();
+    core.register(
+        port,
+        SERVER.holder,
+        SERVER.generation,
+        PortParams {
+            event_depth: 4,
+            request_depth: 4,
+            max_connections: 2,
+            max_outstanding: 2,
+            max_connections_per_holder: 1,
+        },
+    )
+    .expect("register");
+    let class = ResourceClass::Ledger as u64;
+    let id = clean_slate_capability::LEDGER_PORT_ID;
+    let mut grant = |holder: HolderId, rights: Rights| {
+        table
+            .grant(holder, port, rights, Provenance::root(holder))
+            .expect("grant")
+            .encode()
+    };
+    let serve_only = grant(A.holder, Rights::AUDIT_READ);
+    let reader = grant(B.holder, Rights::LEDGER_READ);
+    assert_eq!(
+        core.connect(&table, A, serve_only, class, id),
+        Err(PortError::Denied)
+    );
+    assert!(core.connect(&table, B, reader, class, id).is_ok());
 }

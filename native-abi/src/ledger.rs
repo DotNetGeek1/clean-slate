@@ -1,0 +1,594 @@
+//! The privacy-ledger query port (#410): what the audit service answers about which app
+//! touched which files and network destinations, and what was refused.
+//!
+//! The audit service registers the one port `ResourceRef::ledger_port()`
+//! (`ResourceClass::Ledger`, id `LEDGER_PORT_ID`) for each of its instances and serves it
+//! with `AUDIT_READ`. A row with `Grant::LedgerReader` holds a root `LEDGER_READ` capability
+//! on it, which lets it ask the requests below and nothing else; it never sees the raw
+//! audit stream. The port has no network grant, and nothing in the ledger leaves the machine.
+//!
+//! A client sends one [`LedgerRequest`] frame and reads the answer before sending the next:
+//! up to [`LEDGER_PAGE_ROWS`] row frames, then one [`PageEnd`]. A page that does not hold
+//! every row ends with a nonzero [`PageEnd::next`], the cursor to ask with for the rest.
+//! A client that sends while an answer is still queued may find it cut short: the service
+//! disconnects a connection whose event queue is full (reason [`LEDGER_DISCONNECT_OVERRUN`]).
+//!
+//! Every row frame starts with its tag byte. Times are [`Seen`] stamps: the boot the
+//! record was read in, and the Unix time in nanoseconds when that boot had a wall clock,
+//! otherwise the monotonic time since that boot began (#308, fail-closed). A `since` filter
+//! compares Unix times; a row last seen without a wall clock is always listed, since its age
+//! is unknown.
+//!
+//! | Row | Tag | Layout (byte offsets) |
+//! |-----|-----|-----------------------|
+//! | [`AppRow`] | 1 | 2 flags, 4 first boot (u16), 6 last boot, 8 app, 16 first ns, 24 last ns, 32 files (u16), 34 destinations, 36 refusals, 40 files rolled off (u64), 48 destinations rolled off, 56 refusals rolled off |
+//! | [`FileRow`] | 2 | 1 modes, 2 flags, 3 name length, 4 first boot, 6 last boot, 8 count (u32), 12 object, 20 first ns, 28 last ns, 36 name (28 bytes) |
+//! | [`DestinationRow`] | 3 | 1 transport, 2 flags, 3 name length, 4 first boot, 6 last boot, 8 connections closed (lookups for a name), 12 first connections, 16 destination, 24 first ns, 32 last ns, 40 bytes in (u64) and 48 bytes out, or for a name 40 the name (24 bytes) |
+//! | [`RefusalRow`] | 4 | 1 class, 2 flags, 3 outcome tag, 4 first boot, 6 last boot, 8 count (u32), 12 target, 20 first ns, 28 last ns, 36 error code, 37 file mode, 40 rights (u32) |
+//! | [`PageEnd`] | 0x7f | 1 status, 4 next cursor (u32, 0 = no more), 8 rows matching (u32), 16 rows rolled off (u64) |
+//!
+//! Flags: bit 0 the first stamp is wall-clock time, bit 1 the last one is, bit 2 the name
+//! was cut, bit 3 the file is gone (its slot has no name now), bit 4 the file is in the
+//! `Documents/` folder, bit 5 the name could not be read.
+
+use crate::port::PORT_FRAME_BYTES;
+
+type Frame = [u8; PORT_FRAME_BYTES];
+
+/// The first four bytes of a request.
+pub const LEDGER_REQUEST_MAGIC: [u8; 4] = *b"LDG1";
+/// Rows one page holds at most.
+pub const LEDGER_PAGE_ROWS: usize = 8;
+/// The reason a server disconnect gives when the client's event queue was full.
+pub const LEDGER_DISCONNECT_OVERRUN: u32 = 1;
+/// Name bytes a [`FileRow`] carries: a whole directory name.
+pub const LEDGER_FILE_NAME_BYTES: usize = 28;
+/// Name bytes a [`DestinationRow`] for a looked-up name carries; a longer name is cut.
+pub const LEDGER_LOOKUP_NAME_BYTES: usize = 24;
+
+pub const LEDGER_FLAG_FIRST_WALL: u8 = 1 << 0;
+pub const LEDGER_FLAG_LAST_WALL: u8 = 1 << 1;
+pub const LEDGER_FLAG_NAME_CUT: u8 = 1 << 2;
+pub const LEDGER_FLAG_GONE: u8 = 1 << 3;
+pub const LEDGER_FLAG_DOCUMENTS: u8 = 1 << 4;
+pub const LEDGER_FLAG_NAME_UNREAD: u8 = 1 << 5;
+
+const TAG_APP: u8 = 1;
+const TAG_FILE: u8 = 2;
+const TAG_DESTINATION: u8 = 3;
+const TAG_REFUSAL: u8 = 4;
+const TAG_END: u8 = 0x7f;
+
+/// What a request lists.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LedgerQuery {
+    /// Every app with activity in the ledger, as [`AppRow`]s.
+    Apps = 1,
+    /// One app's files, as [`FileRow`]s.
+    Files = 2,
+    /// One app's network destinations and looked-up names, as [`DestinationRow`]s.
+    Destinations = 3,
+    /// One app's refusals, as [`RefusalRow`]s.
+    Refusals = 4,
+}
+
+impl LedgerQuery {
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            1 => Some(Self::Apps),
+            2 => Some(Self::Files),
+            3 => Some(Self::Destinations),
+            4 => Some(Self::Refusals),
+            _ => None,
+        }
+    }
+}
+
+/// One request: 0 magic, 4 query, 8 cursor (u32), 16 app (ignored for [`LedgerQuery::Apps`]),
+/// 24 since (Unix ns, 0 for everything); the rest zero.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LedgerRequest {
+    pub query: LedgerQuery,
+    /// Rows to skip: 0 for the first page, then the last page's [`PageEnd::next`].
+    pub cursor: u32,
+    /// The app (manifest row id) whose rows to list.
+    pub app: u64,
+    /// List only rows last seen at or after this Unix time (ns); 0 lists all.
+    pub since_unix_ns: u64,
+}
+
+impl LedgerRequest {
+    pub const fn new(query: LedgerQuery, app: u64) -> Self {
+        Self {
+            query,
+            cursor: 0,
+            app,
+            since_unix_ns: 0,
+        }
+    }
+
+    pub fn encode(&self) -> Frame {
+        let mut frame = [0u8; PORT_FRAME_BYTES];
+        frame[..4].copy_from_slice(&LEDGER_REQUEST_MAGIC);
+        frame[4] = self.query as u8;
+        frame[8..12].copy_from_slice(&self.cursor.to_le_bytes());
+        frame[16..24].copy_from_slice(&self.app.to_le_bytes());
+        frame[24..32].copy_from_slice(&self.since_unix_ns.to_le_bytes());
+        frame
+    }
+
+    /// `None` for a frame that is not a well-formed request.
+    pub fn decode(frame: &Frame) -> Option<Self> {
+        if frame[..4] != LEDGER_REQUEST_MAGIC
+            || frame[5..8].iter().any(|&b| b != 0)
+            || frame[12..16].iter().any(|&b| b != 0)
+            || frame[32..].iter().any(|&b| b != 0)
+        {
+            return None;
+        }
+        Some(Self {
+            query: LedgerQuery::from_u8(frame[4])?,
+            cursor: u32_at(frame, 8),
+            app: u64_at(frame, 16),
+            since_unix_ns: u64_at(frame, 24),
+        })
+    }
+}
+
+/// When a row's first or last record was read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Seen {
+    /// The audit store's boot number (1 for the first boot it kept).
+    pub boot: u16,
+    /// Unix ns when `wall`, otherwise monotonic ns since that boot began.
+    pub ns: u64,
+    pub wall: bool,
+}
+
+impl Seen {
+    /// Whether a row last seen at `self` is listed by a request with `since_unix_ns`.
+    pub const fn listed_since(&self, since_unix_ns: u64) -> bool {
+        since_unix_ns == 0 || !self.wall || self.ns >= since_unix_ns
+    }
+}
+
+fn put_seen(frame: &mut Frame, flags: &mut u8, first: Seen, last: Seen, boots: usize, ns: usize) {
+    frame[boots..boots + 2].copy_from_slice(&first.boot.to_le_bytes());
+    frame[boots + 2..boots + 4].copy_from_slice(&last.boot.to_le_bytes());
+    frame[ns..ns + 8].copy_from_slice(&first.ns.to_le_bytes());
+    frame[ns + 8..ns + 16].copy_from_slice(&last.ns.to_le_bytes());
+    if first.wall {
+        *flags |= LEDGER_FLAG_FIRST_WALL;
+    }
+    if last.wall {
+        *flags |= LEDGER_FLAG_LAST_WALL;
+    }
+}
+
+fn get_seen(frame: &Frame, flags: u8, boots: usize, ns: usize) -> (Seen, Seen) {
+    (
+        Seen {
+            boot: u16_at(frame, boots),
+            ns: u64_at(frame, ns),
+            wall: flags & LEDGER_FLAG_FIRST_WALL != 0,
+        },
+        Seen {
+            boot: u16_at(frame, boots + 2),
+            ns: u64_at(frame, ns + 8),
+            wall: flags & LEDGER_FLAG_LAST_WALL != 0,
+        },
+    )
+}
+
+/// One app with activity.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AppRow {
+    /// The app's manifest row id, the kernel-attested identity its records carry.
+    pub app: u64,
+    pub first: Seen,
+    pub last: Seen,
+    pub files: u16,
+    pub destinations: u16,
+    pub refusals: u16,
+    pub files_rolled: u64,
+    pub destinations_rolled: u64,
+    pub refusals_rolled: u64,
+}
+
+/// One file an app touched.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FileRow {
+    pub object: u64,
+    /// Bit `m` is set when the app accessed it in `FileAccess` mode `m` (0 read .. 4 rename).
+    pub modes: u8,
+    /// Accesses recorded (saturating).
+    pub count: u32,
+    pub first: Seen,
+    pub last: Seen,
+    /// [`LEDGER_FLAG_GONE`], [`LEDGER_FLAG_DOCUMENTS`], [`LEDGER_FLAG_NAME_UNREAD`].
+    pub name_flags: u8,
+    pub name: [u8; LEDGER_FILE_NAME_BYTES],
+    pub name_len: u8,
+}
+
+impl FileRow {
+    pub fn name(&self) -> &[u8] {
+        &self.name[..usize::from(self.name_len).min(LEDGER_FILE_NAME_BYTES)]
+    }
+}
+
+/// One network destination an app connected to or accepted from, or one name it looked up.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DestinationRow {
+    /// `NetDestination` encoding; for a looked-up name a `Resolve` destination holding the
+    /// latest first answer's address.
+    pub destination: u64,
+    /// Connections closed (for a name: lookups), summed over the records.
+    pub connections: u32,
+    /// First connections: one per service instance that saw the app reach it.
+    pub opens: u32,
+    pub bytes_in: u64,
+    pub bytes_out: u64,
+    pub first: Seen,
+    pub last: Seen,
+    pub name: [u8; LEDGER_LOOKUP_NAME_BYTES],
+    pub name_len: u8,
+    pub name_cut: bool,
+}
+
+impl DestinationRow {
+    /// Whether the row is a looked-up name rather than a connection's destination.
+    pub const fn is_lookup(&self) -> bool {
+        (self.destination >> 48) as u8 == 0
+    }
+
+    pub fn name(&self) -> &[u8] {
+        &self.name[..usize::from(self.name_len).min(LEDGER_LOOKUP_NAME_BYTES)]
+    }
+}
+
+/// One kind of refusal of one app, for one target.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RefusalRow {
+    /// `ResourceClass` of what was refused: `Network` or `PersistentObject`.
+    pub class: u8,
+    /// The record's `AuditOutcome` tag and error code.
+    pub outcome_tag: u8,
+    pub error_code: u8,
+    /// The destination (`NetDestination` encoding) or object.
+    pub target: u64,
+    pub rights: u32,
+    /// For a file, the `FileAccess` mode asked for.
+    pub mode: u8,
+    pub count: u32,
+    pub first: Seen,
+    pub last: Seen,
+}
+
+/// The end of one page.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PageEnd {
+    pub status: LedgerStatus,
+    /// The cursor for the next page, or 0 when this page held the last row.
+    pub next: u32,
+    /// Rows the request matches in all.
+    pub matching: u32,
+    /// Rows the list has rolled off over its life (apps for [`LedgerQuery::Apps`]).
+    pub rolled: u64,
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LedgerStatus {
+    #[default]
+    Ok = 0,
+    /// The ledger has no such app.
+    NoSuchApp = 1,
+    /// The frame was not a well-formed request.
+    BadRequest = 2,
+    /// The ledger is not loaded (the store failed); nothing can be listed.
+    Unavailable = 3,
+}
+
+impl LedgerStatus {
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Ok),
+            1 => Some(Self::NoSuchApp),
+            2 => Some(Self::BadRequest),
+            3 => Some(Self::Unavailable),
+            _ => None,
+        }
+    }
+}
+
+/// One frame of an answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LedgerRow {
+    App(AppRow),
+    File(FileRow),
+    Destination(DestinationRow),
+    Refusal(RefusalRow),
+    End(PageEnd),
+}
+
+impl LedgerRow {
+    pub fn encode(&self) -> Frame {
+        let mut f = [0u8; PORT_FRAME_BYTES];
+        let mut flags = 0u8;
+        match self {
+            Self::App(row) => {
+                f[0] = TAG_APP;
+                put_seen(&mut f, &mut flags, row.first, row.last, 4, 16);
+                f[8..16].copy_from_slice(&row.app.to_le_bytes());
+                f[32..34].copy_from_slice(&row.files.to_le_bytes());
+                f[34..36].copy_from_slice(&row.destinations.to_le_bytes());
+                f[36..38].copy_from_slice(&row.refusals.to_le_bytes());
+                f[40..48].copy_from_slice(&row.files_rolled.to_le_bytes());
+                f[48..56].copy_from_slice(&row.destinations_rolled.to_le_bytes());
+                f[56..64].copy_from_slice(&row.refusals_rolled.to_le_bytes());
+            }
+            Self::File(row) => {
+                f[0] = TAG_FILE;
+                f[1] = row.modes;
+                flags = row.name_flags
+                    & (LEDGER_FLAG_GONE | LEDGER_FLAG_DOCUMENTS | LEDGER_FLAG_NAME_UNREAD);
+                let len = usize::from(row.name_len).min(LEDGER_FILE_NAME_BYTES);
+                f[3] = len as u8;
+                put_seen(&mut f, &mut flags, row.first, row.last, 4, 20);
+                f[8..12].copy_from_slice(&row.count.to_le_bytes());
+                f[12..20].copy_from_slice(&row.object.to_le_bytes());
+                f[36..36 + len].copy_from_slice(&row.name[..len]);
+            }
+            Self::Destination(row) => {
+                f[0] = TAG_DESTINATION;
+                f[1] = (row.destination >> 48) as u8;
+                put_seen(&mut f, &mut flags, row.first, row.last, 4, 24);
+                f[8..12].copy_from_slice(&row.connections.to_le_bytes());
+                f[12..16].copy_from_slice(&row.opens.to_le_bytes());
+                f[16..24].copy_from_slice(&row.destination.to_le_bytes());
+                if row.is_lookup() {
+                    let len = usize::from(row.name_len).min(LEDGER_LOOKUP_NAME_BYTES);
+                    f[3] = len as u8;
+                    f[40..40 + len].copy_from_slice(&row.name[..len]);
+                    if row.name_cut {
+                        flags |= LEDGER_FLAG_NAME_CUT;
+                    }
+                } else {
+                    f[40..48].copy_from_slice(&row.bytes_in.to_le_bytes());
+                    f[48..56].copy_from_slice(&row.bytes_out.to_le_bytes());
+                }
+            }
+            Self::Refusal(row) => {
+                f[0] = TAG_REFUSAL;
+                f[1] = row.class;
+                f[3] = row.outcome_tag;
+                put_seen(&mut f, &mut flags, row.first, row.last, 4, 20);
+                f[8..12].copy_from_slice(&row.count.to_le_bytes());
+                f[12..20].copy_from_slice(&row.target.to_le_bytes());
+                f[36] = row.error_code;
+                f[37] = row.mode;
+                f[40..44].copy_from_slice(&row.rights.to_le_bytes());
+            }
+            Self::End(end) => {
+                f[0] = TAG_END;
+                f[1] = end.status as u8;
+                f[4..8].copy_from_slice(&end.next.to_le_bytes());
+                f[8..12].copy_from_slice(&end.matching.to_le_bytes());
+                f[16..24].copy_from_slice(&end.rolled.to_le_bytes());
+            }
+        }
+        f[2] = flags;
+        f
+    }
+
+    /// `None` for a frame no server writes.
+    pub fn decode(f: &Frame) -> Option<Self> {
+        let flags = f[2];
+        Some(match f[0] {
+            TAG_APP => {
+                let (first, last) = get_seen(f, flags, 4, 16);
+                Self::App(AppRow {
+                    app: u64_at(f, 8),
+                    first,
+                    last,
+                    files: u16_at(f, 32),
+                    destinations: u16_at(f, 34),
+                    refusals: u16_at(f, 36),
+                    files_rolled: u64_at(f, 40),
+                    destinations_rolled: u64_at(f, 48),
+                    refusals_rolled: u64_at(f, 56),
+                })
+            }
+            TAG_FILE => {
+                let (first, last) = get_seen(f, flags, 4, 20);
+                let len = usize::from(f[3]);
+                if len > LEDGER_FILE_NAME_BYTES {
+                    return None;
+                }
+                let mut name = [0u8; LEDGER_FILE_NAME_BYTES];
+                name[..len].copy_from_slice(&f[36..36 + len]);
+                Self::File(FileRow {
+                    object: u64_at(f, 12),
+                    modes: f[1],
+                    count: u32_at(f, 8),
+                    first,
+                    last,
+                    name_flags: flags
+                        & (LEDGER_FLAG_GONE | LEDGER_FLAG_DOCUMENTS | LEDGER_FLAG_NAME_UNREAD),
+                    name,
+                    name_len: len as u8,
+                })
+            }
+            TAG_DESTINATION => {
+                let (first, last) = get_seen(f, flags, 4, 24);
+                let mut row = DestinationRow {
+                    destination: u64_at(f, 16),
+                    connections: u32_at(f, 8),
+                    opens: u32_at(f, 12),
+                    first,
+                    last,
+                    ..DestinationRow::default()
+                };
+                if row.is_lookup() {
+                    let len = usize::from(f[3]);
+                    if len > LEDGER_LOOKUP_NAME_BYTES {
+                        return None;
+                    }
+                    row.name[..len].copy_from_slice(&f[40..40 + len]);
+                    row.name_len = len as u8;
+                    row.name_cut = flags & LEDGER_FLAG_NAME_CUT != 0;
+                } else {
+                    row.bytes_in = u64_at(f, 40);
+                    row.bytes_out = u64_at(f, 48);
+                }
+                Self::Destination(row)
+            }
+            TAG_REFUSAL => {
+                let (first, last) = get_seen(f, flags, 4, 20);
+                Self::Refusal(RefusalRow {
+                    class: f[1],
+                    outcome_tag: f[3],
+                    error_code: f[36],
+                    target: u64_at(f, 12),
+                    rights: u32_at(f, 40),
+                    mode: f[37],
+                    count: u32_at(f, 8),
+                    first,
+                    last,
+                })
+            }
+            TAG_END => Self::End(PageEnd {
+                status: LedgerStatus::from_u8(f[1])?,
+                next: u32_at(f, 4),
+                matching: u32_at(f, 8),
+                rolled: u64_at(f, 16),
+            }),
+            _ => return None,
+        })
+    }
+}
+
+fn u16_at(f: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes([f[at], f[at + 1]])
+}
+
+fn u32_at(f: &[u8], at: usize) -> u32 {
+    let mut le = [0u8; 4];
+    le.copy_from_slice(&f[at..at + 4]);
+    u32::from_le_bytes(le)
+}
+
+fn u64_at(f: &[u8], at: usize) -> u64 {
+    let mut le = [0u8; 8];
+    le.copy_from_slice(&f[at..at + 8]);
+    u64::from_le_bytes(le)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seen(boot: u16, ns: u64, wall: bool) -> Seen {
+        Seen { boot, ns, wall }
+    }
+
+    #[test]
+    fn requests_round_trip_and_junk_is_refused() {
+        let mut request = LedgerRequest::new(LedgerQuery::Files, 0x5400);
+        request.cursor = 8;
+        request.since_unix_ns = 1_700_000_000_000_000_000;
+        let frame = request.encode();
+        assert_eq!(LedgerRequest::decode(&frame), Some(request));
+        let mut bad = frame;
+        bad[4] = 9;
+        assert_eq!(LedgerRequest::decode(&bad), None);
+        let mut bad = frame;
+        bad[40] = 1;
+        assert_eq!(LedgerRequest::decode(&bad), None);
+        let mut bad = frame;
+        bad[0] = b'X';
+        assert_eq!(LedgerRequest::decode(&bad), None);
+    }
+
+    #[test]
+    fn every_row_round_trips() {
+        let mut name = [0u8; LEDGER_FILE_NAME_BYTES];
+        name[..27].copy_from_slice(&[b'n'; 27]);
+        let mut lookup = [0u8; LEDGER_LOOKUP_NAME_BYTES];
+        lookup[..11].copy_from_slice(b"example.com");
+        let rows = [
+            LedgerRow::App(AppRow {
+                app: 0x5400,
+                first: seen(1, 5, false),
+                last: seen(2, 1_700_000_000_000_000_000, true),
+                files: 3,
+                destinations: 2,
+                refusals: 1,
+                files_rolled: 7,
+                destinations_rolled: 8,
+                refusals_rolled: 9,
+            }),
+            LedgerRow::File(FileRow {
+                object: 0x4D0101,
+                modes: 0b11,
+                count: 42,
+                first: seen(1, 10, true),
+                last: seen(3, 20, true),
+                name_flags: LEDGER_FLAG_DOCUMENTS,
+                name,
+                name_len: 27,
+            }),
+            LedgerRow::Destination(DestinationRow {
+                destination: (1u64 << 48) | (0x0a00_0202u64 << 16) | 80,
+                connections: 4,
+                opens: 1,
+                bytes_in: u64::from(u32::MAX) + 5,
+                bytes_out: 9,
+                first: seen(1, 1, false),
+                last: seen(1, 2, false),
+                ..DestinationRow::default()
+            }),
+            LedgerRow::Destination(DestinationRow {
+                destination: 0x0a00_0202u64 << 16,
+                connections: 2,
+                first: seen(1, 1, false),
+                last: seen(1, 2, false),
+                name: lookup,
+                name_len: 11,
+                name_cut: true,
+                ..DestinationRow::default()
+            }),
+            LedgerRow::Refusal(RefusalRow {
+                class: 7,
+                outcome_tag: 2,
+                error_code: 5,
+                target: 99,
+                rights: 1 << 10,
+                mode: 0,
+                count: 3,
+                first: seen(1, 1, true),
+                last: seen(1, 2, false),
+            }),
+            LedgerRow::End(PageEnd {
+                status: LedgerStatus::NoSuchApp,
+                next: 16,
+                matching: 20,
+                rolled: 2,
+            }),
+        ];
+        for row in rows {
+            assert_eq!(LedgerRow::decode(&row.encode()), Some(row), "{row:?}");
+        }
+        assert_eq!(LedgerRow::decode(&[0u8; PORT_FRAME_BYTES]), None);
+    }
+
+    #[test]
+    fn since_lists_rows_without_a_clock() {
+        assert!(seen(1, 5, false).listed_since(100));
+        assert!(!seen(1, 5, true).listed_since(100));
+        assert!(seen(1, 100, true).listed_since(100));
+        assert!(seen(1, 0, true).listed_since(0));
+    }
+}
