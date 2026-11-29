@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use crate::guest_reboot::GuestRebootDetector;
 use crate::marker_spec::GuestFailureScan;
 use crate::qmp::image::Screenshot;
+use crate::qmp::json::JsonValue;
 use crate::qmp::{InputAction, QmpClient, QmpEndpoint, QmpError, QmpTimeouts};
 use crate::serial_input_lane::{accept_serial, find, spawn_serial_reader, tail, SerialEvent};
 use crate::system_boot::{
@@ -42,6 +43,29 @@ pub(crate) type Check<'a, S> = dyn FnMut(usize, &str, Option<&S>) -> Result<S, S
 /// Output one [`Session::receive`] takes in before it checks it, so a guest that prints
 /// without pause still gets its failure lines checked.
 const MAX_RECEIVE_BYTES: usize = 64 * 1024;
+
+/// #421: how many pages below and above RSP's page a hung guest's `cpu-state.txt` holds: the
+/// double-fault stack is 16 KiB, so a handler anywhere on it has all of it.
+const CPU_STATE_STACK_PAGES: u64 = 4;
+const CPU_STATE_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The `info registers` lines worth printing in the lane's own output: where the CPU is
+/// (`RIP=`), its stack pointer (`RSI=… RSP=`) and the last fault address (`CR0=… CR2=`).
+fn cpu_state_summary_line(line: &str) -> bool {
+    let line = line.trim_start();
+    ["RIP=", "RSI=", "CR0="]
+        .iter()
+        .any(|prefix| line.starts_with(prefix))
+}
+
+/// The value of register `name` in `info registers` output (`RSP=000000001d213238`).
+fn register_value(registers: &str, name: &str) -> Option<u64> {
+    let want = format!("{name}=");
+    registers
+        .split_whitespace()
+        .find_map(|field| field.strip_prefix(want.as_str()))
+        .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+}
 
 pub(crate) struct Session {
     child: ReapOnDrop,
@@ -208,12 +232,73 @@ impl Session {
     }
 
     /// Saves the transcript and fails with `message`.
-    pub(crate) fn fail<T>(&self, message: String) -> Result<T, XtaskError> {
+    pub(crate) fn fail<T>(&mut self, message: String) -> Result<T, XtaskError> {
+        self.save_cpu_state();
         let _ = self.save();
         Err(XtaskError::Validation(format!(
             "desktop boot: {message}; tail {:?}",
             tail(&self.transcript)
         )))
+    }
+
+    /// Writes QEMU's view of the guest CPU (`info registers`, the stack and the code at RIP) to
+    /// `cpu-state.txt` beside the transcript and prints its RIP line. Best effort: without QMP,
+    /// with QEMU gone or a monitor command failing, it says so and carries on.
+    fn save_cpu_state(&mut self) {
+        let running = self.child.0.try_wait().is_ok_and(|status| status.is_none());
+        let Some(qmp) = self.qmp.as_mut().filter(|_| running) else {
+            return;
+        };
+        let mut text = String::new();
+        let mut run = |command: &str, text: &mut String| -> bool {
+            let arguments = JsonValue::object([("command-line", JsonValue::str(command))]);
+            text.push_str(&format!("(qemu) {command}\n"));
+            let done = match qmp.execute(
+                "human-monitor-command",
+                Some(arguments),
+                CPU_STATE_COMMAND_TIMEOUT,
+            ) {
+                Ok(reply) => {
+                    text.push_str(reply.as_str().unwrap_or_default());
+                    true
+                }
+                Err(error) => {
+                    text.push_str(&format!("failed: {error}\n"));
+                    false
+                }
+            };
+            text.push('\n');
+            done
+        };
+        if run("info registers", &mut text) {
+            // HMP's `x` takes an address, not a register name. Dump the pages around RSP one
+            // at a time, so a guard page fails alone: a handler that re-entered at the top of
+            // its stack leaves the earlier frames above and below where it now runs.
+            if let Some(rsp) = register_value(&text, "RSP") {
+                let page = rsp & !0xfff;
+                for index in 0..CPU_STATE_STACK_PAGES * 2 + 1 {
+                    let Some(start) =
+                        (page + index * 0x1000).checked_sub(CPU_STATE_STACK_PAGES * 0x1000)
+                    else {
+                        continue;
+                    };
+                    run(&format!("x/512gx {start:#x}"), &mut text);
+                }
+            }
+        }
+        let path = xtask_artifact_root()
+            .join(self.transcript_path)
+            .with_file_name("cpu-state.txt");
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        match std::fs::write(&path, &text) {
+            Ok(()) => println!("[STM ] guest CPU state: {}", path.display()),
+            Err(error) => println!("[STM ] guest CPU state not saved: {error}"),
+        }
+        for line in text.lines().filter(|line| cpu_state_summary_line(line)) {
+            println!("[STM ] cpu {}", line.trim());
+        }
     }
 
     fn save(&self) -> Result<(), XtaskError> {
@@ -416,7 +501,7 @@ impl Session {
     }
 
     /// Requires the kernel banner and saves the transcript.
-    pub(crate) fn finish(self) -> Result<Vec<u8>, XtaskError> {
+    pub(crate) fn finish(mut self) -> Result<Vec<u8>, XtaskError> {
         if let Err(missing) = self.reboot.require_kernel_banner() {
             return self.fail(missing);
         }
@@ -504,7 +589,7 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-    use super::Session;
+    use super::{cpu_state_summary_line, register_value, Session};
     use crate::guest_reboot::GuestRebootDetector;
     use crate::marker_spec::GuestFailureScan;
     use crate::ovmf_vars::RuntimeVarsCopy;
@@ -579,5 +664,27 @@ mod tests {
             "the vars copy is deleted only when the session drops"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #421: the lane prints where a hung guest's CPU is, its stack pointer and CR2.
+    #[test]
+    fn a_hung_guest_s_summary_is_rip_rsp_and_cr2() {
+        let registers = "RAX=0000000000000000 RBX=0000000000000001 RCX=0 RDX=0
+RSI=0000000000000000 RDI=0000000000000000 RBP=0000000000000000 RSP=000000001db38690
+R8 =0000000000000000 R9 =0000000000000000 R10=0 R11=0
+RIP=000000001d638597 RFL=00000006 [-----P-] CPL=0 II=0 A20=1 SMM=0 HLT=0
+CS =0008 0000000000000000 ffffffff 00af9a00 DPL=0 CS64 [-R-]
+CR0=80010033 CR2=0000000000000000 CR3=000000001fc01000 CR4=00000668";
+        let summary: Vec<&str> = registers
+            .lines()
+            .filter(|line| cpu_state_summary_line(line))
+            .collect();
+        assert_eq!(summary.len(), 3, "{summary:?}");
+        assert!(summary[0].contains("RSP=000000001db38690"));
+        assert!(summary[1].starts_with("RIP=000000001d638597"));
+        assert!(summary[2].contains("CR2="));
+        assert_eq!(register_value(registers, "RSP"), Some(0x1db3_8690));
+        assert_eq!(register_value(registers, "RIP"), Some(0x1d63_8597));
+        assert_eq!(register_value(registers, "R16"), None);
     }
 }

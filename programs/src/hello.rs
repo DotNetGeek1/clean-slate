@@ -18,7 +18,8 @@ pub enum Hello {
     /// Never end; only the parent's stop or its exit ends it.
     Hang,
     /// Keep the CPU busy for this many milliseconds, then exit 0 (#392: a busy native
-    /// process for the task monitor's lane).
+    /// process for the task monitor's lane). The busy loop runs with RFLAGS.DF set (#421), so
+    /// the kernel's interrupt entry must clear it.
     Spin(u64),
 }
 

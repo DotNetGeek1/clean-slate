@@ -842,7 +842,7 @@ impl Lane {
     }
 
     /// Where the compositor put the window created since the step's byte was typed.
-    fn created_origin(&self, step: &str) -> Result<Point, XtaskError> {
+    fn created_origin(&mut self, step: &str) -> Result<Point, XtaskError> {
         match created_origin(&self.session.segment()) {
             Some(origin) => Ok(origin),
             None => self

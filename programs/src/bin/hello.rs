@@ -29,9 +29,15 @@ pub extern "C" fn _start() -> ! {
             let end = port::now(&mut sys)
                 .map_or(0, |now| now.saturating_add(ms.saturating_mul(1_000_000)));
             while port::now(&mut sys).is_ok_and(|now| now < end) {
+                // #421: spin with RFLAGS.DF set, so the timer interrupts that land here enter
+                // the kernel with it set, as they do in a backward `memmove`. The kernel's
+                // handlers must not run with it: test-system-monitor's probe is this spin.
+                // SAFETY: nothing between `std` and `cld` copies memory or calls a function.
+                unsafe { core::arch::asm!("std", options(nomem, nostack)) };
                 for _ in 0..10_000 {
                     core::hint::spin_loop();
                 }
+                unsafe { core::arch::asm!("cld", options(nomem, nostack)) };
             }
             process::exit_with(0)
         }

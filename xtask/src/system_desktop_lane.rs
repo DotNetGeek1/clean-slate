@@ -211,7 +211,7 @@ fn pointer_report(transcript: &str) -> String {
 }
 
 impl Lane {
-    fn fail<T>(&self, message: String) -> Result<T, XtaskError> {
+    fn fail<T>(&mut self, message: String) -> Result<T, XtaskError> {
         self.session.fail(message)
     }
 
