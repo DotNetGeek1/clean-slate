@@ -46,6 +46,44 @@ fn hello_writes_its_arguments_and_exits_as_asked() {
     }
 }
 
+/// A clock that moves on 1 ms each time it is read, or refuses every read.
+struct Clock {
+    now_ns: Option<u64>,
+    reads: u64,
+}
+
+impl clean_slate_runtime::Syscalls for Clock {
+    fn syscall(&mut self, nr: u64, _args: [u64; 6]) -> u64 {
+        assert_eq!(nr, clean_slate_native_abi::SYSCALL_NR_WORK_SET);
+        self.reads += 1;
+        match &mut self.now_ns {
+            Some(now) => {
+                *now += 1_000_000;
+                *now
+            }
+            None => clean_slate_native_abi::status::STATUS_ENOSYS,
+        }
+    }
+}
+
+#[test]
+fn hello_spins_until_the_clock_has_moved_on() {
+    let mut clock = Clock {
+        now_ns: Some(0),
+        reads: 0,
+    };
+    hello::spin(&mut clock, 5);
+    // The first read (1 ms) sets the end at 6 ms; the loop spins at 2..=5 ms and 6 ms ends it.
+    assert_eq!(clock.now_ns, Some(6_000_000));
+    assert_eq!(clock.reads, 6);
+    let mut broken = Clock {
+        now_ns: None,
+        reads: 0,
+    };
+    hello::spin(&mut broken, 5);
+    assert_eq!(broken.reads, 2);
+}
+
 #[test]
 fn hello_without_a_console_writes_nothing() {
     let mut kernel = FakeKernel::new();

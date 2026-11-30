@@ -199,6 +199,7 @@ dependencies = [
  "clean-slate-port",
  "clean-slate-raster",
  "clean-slate-rootfs",
+ "clean-slate-sdk-build",
  "clean-slate-service-fixtures",
  "clean-slate-service-lifecycle",
  "clean-slate-store",
@@ -301,6 +302,7 @@ dependencies = [
  "clean-slate-port",
  "clean-slate-raster",
  "clean-slate-runtime",
+ "clean-slate-sdk-build",
  "clean-slate-ui",
 ]
 
@@ -319,6 +321,7 @@ dependencies = [
  "clean-slate-capability",
  "clean-slate-native-abi",
  "clean-slate-runtime",
+ "clean-slate-sdk-build",
  "clean-slate-service-fixtures",
 ]
 
@@ -341,6 +344,14 @@ dependencies = [
  "clean-slate-graphics",
  "clean-slate-native-abi",
  "clean-slate-port",
+]
+
+[[package]]
+name = "clean-slate-sdk-build"
+version = "0.0.1"
+dependencies = [
+ "clean-slate-elf",
+ "clean-slate-native-abi",
 ]
 
 [[package]]
@@ -1514,6 +1525,7 @@ dependencies = [
  "clean-slate-playground",
  "clean-slate-raster",
  "clean-slate-rootfs",
+ "clean-slate-sdk-build",
  "clean-slate-service-fixtures",
  "clean-slate-store",
  "clean-slate-terminal",

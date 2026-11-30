@@ -27,6 +27,7 @@ on:
       - "port/**"
       - "runtime/**"
       - "raster/**"
+      - "sdk-build/**"
       - "rootfs/**"
       - "service-fixtures/**"
       - "service-lifecycle/**"
@@ -69,6 +70,7 @@ on:
       - "port/**"
       - "runtime/**"
       - "raster/**"
+      - "sdk-build/**"
       - "rootfs/**"
       - "service-fixtures/**"
       - "service-lifecycle/**"
@@ -115,6 +117,9 @@ jobs:
 
       - name: Format
         run: cargo fmt --all --check
+
+      - name: Personality boundary (#439)
+        run: cargo xtask check-personality-boundary
 
       - name: Clippy (xtask)
         run: cargo clippy -p xtask --all-targets -- -D warnings
@@ -198,6 +203,9 @@ jobs:
           cargo clippy -p clean-slate-package --all-targets -- -D warnings
           cargo clippy -p clean-slate-package --all-targets --features alloc -- -D warnings
           cargo clippy -p clean-slate-package --target x86_64-unknown-uefi -- -D warnings
+
+      - name: Clippy (sdk-build)
+        run: cargo clippy -p clean-slate-sdk-build --all-targets -- -D warnings
 
       - name: Clippy (store)
         run: cargo clippy -p clean-slate-store --all-targets -- -D warnings
@@ -407,6 +415,7 @@ jobs:
           cargo test -p clean-slate-linux-abi
           cargo test -p clean-slate-elf
           cargo test -p clean-slate-package
+          cargo test -p clean-slate-sdk-build
           # verify-m9-fixture, clean-slate-rootfs --features std and the M9-gated kernel
           # host tests run once, as steps of `cargo xtask test-m9` in the acceptance job.
           cargo test -p clean-slate-rootfs

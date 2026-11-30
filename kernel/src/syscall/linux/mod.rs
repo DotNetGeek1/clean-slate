@@ -7,6 +7,8 @@
 pub(crate) mod block;
 #[cfg(clean_slate_serial_console)]
 pub(crate) mod console_input;
+#[cfg(clean_slate_system_init)]
+pub(crate) mod console_stream;
 pub(crate) mod decode;
 #[cfg(feature = "m9-linux-exec-self-test")]
 pub(crate) mod execve;
@@ -231,6 +233,83 @@ pub(crate) fn complete_timed_out_linux_wait(pid: u64, nr: u64) {
         crate::process::linux_mem::set_pending_poll_deadline(pid, generation, None);
         poll::clear_poll_interest_for_pid(pid);
     }
+}
+
+/// A time the kernel clock cannot hold is a bad argument to Linux (#439: shared time code
+/// answers kernel types).
+impl From<crate::time::TimeOutOfRange> for clean_slate_linux_abi::LinuxErrno {
+    fn from(_: crate::time::TimeOutOfRange) -> Self {
+        clean_slate_linux_abi::EINVAL
+    }
+}
+
+/// The Linux personality's answers to the kernel's personality hooks (#439).
+#[cfg(not(any(
+    feature = "m1-self-test",
+    feature = "m2-double-fault-self-test",
+    feature = "m2-timer-self-test"
+)))]
+static LINUX_PERSONALITY_HOOKS: crate::process::personality::PersonalityHooks =
+    crate::process::personality::PersonalityHooks {
+        user_dispatch: crate::process::linux_mem::apply_fs_base_for_process,
+        restartable_wait_resumed: linux_restartable_wait_resumed,
+        stream_event: linux_stream_event,
+    };
+
+/// Registers the Linux personality with the kernel. Boot calls it before any process runs.
+#[cfg(not(any(
+    feature = "m1-self-test",
+    feature = "m2-double-fault-self-test",
+    feature = "m2-timer-self-test"
+)))]
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn register_personality() {
+    crate::process::personality::register_personality_hooks(&LINUX_PERSONALITY_HOOKS);
+}
+
+/// A restartable wait is over: trace it (`m9-linux-trace`) and, after a timeout, drop the
+/// restart state the handler left behind ([`complete_timed_out_linux_wait`]).
+#[cfg(not(any(
+    feature = "m1-self-test",
+    feature = "m2-double-fault-self-test",
+    feature = "m2-timer-self-test"
+)))]
+fn linux_restartable_wait_resumed(pid: u64, nr: u64, outcome: crate::sched::wait::WaitOutcome) {
+    use crate::sched::wait::WaitOutcome;
+    #[cfg(feature = "m9-linux-trace")]
+    {
+        use crate::process::personality::{execution_personality_for_pid, ExecutionPersonality};
+        if matches!(
+            execution_personality_for_pid(pid),
+            Ok(ExecutionPersonality::LinuxX86_64)
+        ) {
+            if let Some(generation) = crate::process::live_instance_generation(pid) {
+                let reason = match outcome {
+                    WaitOutcome::Woken => trace::LinuxTraceReason::Woke,
+                    WaitOutcome::TimedOut => trace::LinuxTraceReason::Timeout,
+                    WaitOutcome::Cancelled => trace::LinuxTraceReason::OtherErrno,
+                };
+                trace::record_wait_event(pid, generation, nr, reason);
+            }
+        }
+    }
+    if outcome == WaitOutcome::TimedOut {
+        complete_timed_out_linux_wait(pid, nr);
+        #[cfg(feature = "m9-linux-runtime-self-test")]
+        crate::selftest::m9_linux_runtime_latency::observe_timed_wait_resumed(pid, nr);
+    }
+}
+
+/// A console stream event (#310) can make a Linux process's fd 0 readable: wake every `poll`
+/// on console input, which checks again.
+#[cfg(not(any(
+    feature = "m1-self-test",
+    feature = "m2-double-fault-self-test",
+    feature = "m2-timer-self-test"
+)))]
+fn linux_stream_event() {
+    #[cfg(clean_slate_system_init)]
+    poll::wake_console_input_pollers();
 }
 
 /// Fail closed when a Linux-tagged caller has no live instance generation.

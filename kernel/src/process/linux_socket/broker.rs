@@ -193,7 +193,7 @@ pub(crate) fn broker_sync(
                             monotonic_ns(),
                             super::LINUX_TCP_CONNECT_TIMEOUT_MS,
                         )
-                        .map_err(Err)?,
+                        .map_err(|range| Err(range.into()))?,
                     )),
                     None => None,
                 };

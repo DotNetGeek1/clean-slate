@@ -53,7 +53,7 @@ pub(crate) fn read(
     // A process whose console goes through the service reads what the service answers (#310);
     // the line discipline is read here only while the service cannot be reached.
     #[cfg(clean_slate_system_init)]
-    if let Some(result) = crate::service::console_stream::read_input(request, ctx, nonblock, out) {
+    if let Some(result) = super::console_stream::read_input(request, ctx, nonblock, out) {
         return result;
     }
     let copied = serial_console::read(out);

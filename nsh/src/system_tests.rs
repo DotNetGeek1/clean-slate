@@ -10,15 +10,16 @@ use clean_slate_native_abi::launcher::{
     StopResult,
 };
 use clean_slate_native_abi::resources::{Personality, ProcessName, ProcessRow, ProcessRunState};
-use clean_slate_native_abi::status::{STATUS_ENODATA, STATUS_ENOSYS};
+use clean_slate_native_abi::status::{Status as NativeStatus, STATUS_ENODATA, STATUS_ENOSYS};
 use clean_slate_runtime::fake::FakeKernel;
 use clean_slate_runtime::launcher::Launcher;
 use clean_slate_runtime::net::NetAddr;
 use clean_slate_runtime::port::{Connection, Deadline};
+use clean_slate_runtime::Error;
 
 use crate::shell::{Shell, Status};
 use crate::system::{
-    format_apps, http_request, list_apps, parse_ip, parse_response, parse_url, start_app,
+    describe, format_apps, http_request, list_apps, parse_ip, parse_response, parse_url, start_app,
     stop_answer, stop_system, HttpUrl, SYSTEM,
 };
 
@@ -471,4 +472,43 @@ fn without_the_launcher_grant_shutdown_and_reboot_are_refused_cleanly() {
         assert_eq!(status, 1, "{line}");
         assert!(out.contains("no launcher grant"), "{line}: {out}");
     }
+}
+
+/// True when `text` holds an errno-style word: `E` and at least two more capitals.
+fn has_errno_name(text: &str) -> bool {
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| {
+            word.len() >= 3 && word.starts_with('E') && word.bytes().all(|b| b.is_ascii_uppercase())
+        })
+}
+
+#[test]
+fn errors_are_described_in_native_words() {
+    assert!(has_errno_name("failed: EPROTO"));
+    assert!(!has_errno_name("protocol error"));
+    let mut errors: Vec<Error> = NativeStatus::ALL
+        .iter()
+        .map(|status| Error::from_status(status.raw()))
+        .collect();
+    errors.extend([Error::Gone, Error::Failed(u64::MAX - 4000)]);
+    for error in errors {
+        for text in [describe(error), crate::files::describe(error)] {
+            assert!(!text.is_empty(), "{error:?}");
+            assert!(!has_errno_name(&text), "{error:?}: {text}");
+        }
+    }
+    assert_eq!(
+        describe(Error::Failed(NativeStatus::ProtocolError.raw())),
+        "protocol error"
+    );
+    assert_eq!(
+        crate::files::describe(Error::Failed(NativeStatus::NotSupported.raw())),
+        "storage error: not supported"
+    );
+
+    // A refusal the shell has no special wording for still reaches the person natively.
+    let mut sys = FakeKernel::new();
+    sys.answer_next(SYSCALL_NR_CLOCK, NativeStatus::ProtocolError.raw());
+    let (out, _) = run(&mut sys, "date");
+    assert!(!has_errno_name(&out), "{out}");
 }

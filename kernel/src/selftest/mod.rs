@@ -171,6 +171,10 @@ pub(crate) mod m9_linux_proc;
 pub(crate) mod m9_linux_runtime;
 #[cfg(feature = "m9-linux-runtime-self-test")]
 pub(crate) mod m9_linux_runtime_latency;
+/// The runtime lane's wait-latency probes under the name the scheduler calls them by: the
+/// scheduler does not name a personality (#439).
+#[cfg(feature = "m9-linux-runtime-self-test")]
+pub(crate) use m9_linux_runtime_latency as wait_latency;
 #[cfg(feature = "m9-linux-socket-self-test")]
 pub(crate) mod m9_linux_socket;
 #[cfg(feature = "m9-linux-trace-self-test")]
