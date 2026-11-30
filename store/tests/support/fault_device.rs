@@ -126,9 +126,14 @@ impl FaultDevice {
 
     /// A device whose live and durable images both start as `image`.
     pub fn from_image(geometry: BlockGeometry, image: &[u8]) -> Self {
+        Self::from_image_with(geometry, image, FaultConfig::default())
+    }
+
+    /// As [`from_image`](Self::from_image), with `config`'s faults armed.
+    pub fn from_image_with(geometry: BlockGeometry, image: &[u8], config: FaultConfig) -> Self {
         let live =
             FakeBlockDevice::from_durable_bytes(geometry, image).expect("image matches geometry");
-        let device = Self::new(geometry, FaultConfig::default());
+        let device = Self::new(geometry, config);
         {
             let mut state = device.state.borrow_mut();
             state.live = live;
