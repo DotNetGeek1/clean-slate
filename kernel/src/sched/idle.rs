@@ -43,7 +43,7 @@ fn idle_thread_one_wait() {
     #[cfg(feature = "m9-syscall-fail-closed-self-test")]
     crate::selftest::m9_syscall_fail_closed::on_idle_loop_wake();
     #[cfg(feature = "m9-linux-runtime-self-test")]
-    crate::selftest::m9_linux_runtime_latency::observe_idle_halt();
+    crate::selftest::wait_latency::observe_idle_halt();
     #[cfg(feature = "system-test-hooks")]
     without_interrupts(crate::service::system_test_hooks::on_idle);
     enable_interrupts_and_halt();
@@ -58,7 +58,7 @@ fn idle_thread_one_wait() {
     #[cfg(clean_slate_system_init)]
     crate::service::system_init::on_idle_halt();
     #[cfg(feature = "m9-linux-runtime-self-test")]
-    crate::selftest::m9_linux_runtime_latency::observe_idle_resumed();
+    crate::selftest::wait_latency::observe_idle_resumed();
     let next_stack = {
         let _ = wait::expire_deadlines();
         unsafe { scheduler_mut().wake_from_idle_loop() }

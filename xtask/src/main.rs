@@ -36,6 +36,7 @@ mod m9_userspace_validate;
 mod marker_spec;
 mod net_acceptance;
 mod ovmf_vars;
+mod personality_boundary;
 mod qmp;
 mod raster_font;
 mod serial_input_lane;
@@ -1471,6 +1472,7 @@ fn run(args: impl IntoIterator<Item = OsString>) -> Result<(), XtaskError> {
         ParsedCommand::TestM10InputSmoke => run_m10_input_smoke_acceptance(),
         ParsedCommand::TestSerialInput => serial_input_lane::run(),
         ParsedCommand::KernelHostTests => kernel_host_tests::run(&trailing_args),
+        ParsedCommand::CheckPersonalityBoundary => personality_boundary::run(),
         ParsedCommand::TestSystemBoot => system_boot::run_lane(),
         ParsedCommand::TestSystemShell => system_shell::run(),
         ParsedCommand::TestSystem => system_lane::run(),
@@ -5823,6 +5825,7 @@ fn print_help() {
     println!("  test-system-tablet  #313 system-test-hooks build on a VirtIO-GPU at q1 plus virtio-keyboard-pci and virtio-tablet-pci: the kernel gives both input slots to virtio, single absolute QMP moves to the tablet must settle exactly on their targets, clicks must hit the expected window at that position, a virtio key reaches the app, and the tablet corners map to the output edges; prints [STB ] test-system-tablet PASS (alias: system-tablet)");
     println!("  test-system-display  #314 system-test-hooks build with fw_cfg opt/clean-slate/display=1024x768 and a virtio tablet, booted twice: on the -vga std framebuffer (q0-bare) the compositor starts at 1024x768 with the window where the cascade puts it, and a screendump matches the host render at that size; on a VirtIO-GPU (q1-bare) the compositor switches to the configured 1024x768 and a screendump matches, then the kernel hook byte Ctrl-V sets the device's smallest mode (640x480) behind the compositor's back, the compositor reports the output changed, the window's whole frame must be inside the smaller output, and a screendump matches the host render at 640x480; prints [SDP ] test-system-display PASS (alias: system-display)");
     println!("  kernel-host-tests [--shard I/N] Build every embedded userspace ELF, then run the kernel host tests (`cargo test -p clean-slate-kernel --lib`) once per kernel feature set pr.yml lints, less the listed skips; --shard runs every Nth set (#213)");
+    println!("  check-personality-boundary Fail when kernel/src/sched, the port engine, the console stream or kernel/src/time names the Linux personality in code (comments and string literals aside); they reach it through the personality hooks (#439)");
     println!("  test-serial-input #218 S4 serial receive lane: COM1 on a private loopback socket; the host types a script (plain line, backspace/delete, Ctrl-U, an overlong line, a burst, a full committed buffer, Ctrl-D on a non-empty and an empty line) and checks the echo and every committed read byte for byte; prints [TTY ] PASS (aliases: serial-input)");
     println!("  test-system-boot #218 S3b default image: boots it twice on a fresh lane-owned data disk with the network fixture peer; init starts storage then network, the kernel checks every launched pid holds exactly its manifest grants and reports ready from that pid, boot 1 formats and boot 2 mounts, and the idle thread halts while init waits; prints [SYS ] PASS (aliases: system-boot)");
     println!("  test-system-shell #218 S5 default image to its serial-console shell: COM1 on a private loopback socket, a fresh lane-owned data disk and the network fixture peer; the host types echo, ls /bin, a pipeline, a /tmp write and read and a backspace edit and checks output only execution produces, then exit and Ctrl-D, each followed by a new shell one generation on with a new prompt; prints [SHL ] PASS (aliases: system-shell)");
@@ -5987,6 +5990,7 @@ enum ParsedCommand {
     TestM10InputSmoke,
     TestSerialInput,
     KernelHostTests,
+    CheckPersonalityBoundary,
     TestSystemBoot,
     TestSystemShell,
     TestSystem,
@@ -6200,6 +6204,7 @@ fn parse_command(command: Option<&std::ffi::OsStr>) -> ParsedCommand {
             ParsedCommand::TestSerialInput
         }
         Some(cmd) if cmd == "kernel-host-tests" => ParsedCommand::KernelHostTests,
+        Some(cmd) if cmd == "check-personality-boundary" => ParsedCommand::CheckPersonalityBoundary,
         Some(cmd) if cmd == "test-system-boot" || cmd == "system-boot" => {
             ParsedCommand::TestSystemBoot
         }

@@ -175,14 +175,14 @@ pub(crate) fn with_ports_for_test<R>(
 }
 
 fn apply(effects: &Effects<WorkSetBinding>) {
-    // An event on a console stream (#310) can make a Linux process's fd 0 readable: wake every
-    // `poll` on console input, which checks again. Over-waking is harmless.
+    // An event on a console stream (#310) can make a stream ready for a process of another
+    // personality: let it check again (#439). Over-waking is harmless.
     #[cfg(clean_slate_system_init)]
     if effects
         .iter()
         .any(|effect| matches!(effect, Effect::WakeConnection(_)))
     {
-        crate::syscall::linux::poll::wake_console_input_pollers();
+        crate::process::personality::on_stream_event();
     }
     for effect in effects.iter() {
         match effect {

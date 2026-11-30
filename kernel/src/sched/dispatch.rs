@@ -152,10 +152,7 @@ fn prepare_thread_dispatch(thread: Thread) -> Result<(), &'static str> {
         )))]
         if let Some(generation) = crate::process::live_instance_generation(thread.owner_process_id)
         {
-            crate::process::linux_mem::apply_fs_base_for_process(
-                thread.owner_process_id,
-                generation,
-            );
+            crate::process::personality::on_user_dispatch(thread.owner_process_id, generation);
         }
     }
     Ok(())
