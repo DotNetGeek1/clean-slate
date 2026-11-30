@@ -51,9 +51,44 @@ pub const fn is_entry_of(directory: u64, object: u64) -> bool {
 /// Whether the storage service records per-app access to `directory`'s table and entries
 /// for the privacy ledger (#409). Only the directories apps keep a user's files in (the home
 /// directory and its named folders): never a service's own store (the audit store would
-/// record its own writes, each write a record).
+/// record its own writes, each write a record), and never an app's own state directory
+/// (#464), which holds no user file.
 pub const fn is_ledgered(directory: u64) -> bool {
     directory == HOME_DIRECTORY_ID || directory == DOCUMENTS_DIRECTORY_ID
+}
+
+/// The first per-app state directory's table (#464). App `app` (its manifest row id, the
+/// app's identity until apps install from disk) has the directory whose table is
+/// [`app_state_directory_id`]`(app)`: one 16-object block (the table and its 15 entries) per
+/// possible row id, so no two apps' blocks overlap, and the whole range is above every other
+/// fixed object id (the Linux `/tmp` objects at `0x4C_0000`, home and its folders at
+/// `0x4D_0000`, the storage probe's directory at `0x4E_0000`, the audit store at `0x4F_0000`).
+pub const APP_STATE_DIRECTORY_BASE: u64 = 0x0100_0000_0000;
+/// Objects in one app's state block: its table and its entries.
+const APP_STATE_BLOCK: u64 = 1 + DIRECTORY_MAX_ENTRIES as u64;
+/// One past the last object of the per-app state range: a block for every `u32` row id.
+pub const APP_STATE_DIRECTORY_END: u64 =
+    APP_STATE_DIRECTORY_BASE + (u32::MAX as u64 + 1) * APP_STATE_BLOCK;
+/// Most bytes an app's state directory holds (#464): its table and every entry, counted by
+/// the storage service, which refuses a write or truncate that would grow the directory past
+/// it. A small fixed limit: app state is settings and caches, not a user's files.
+pub const APP_STATE_MAX_BYTES: u64 = 64 * 1024;
+
+const _: () = assert!(APP_STATE_BLOCK == 16);
+const _: () = assert!(DIRECTORY_TABLE_BYTES as u64 <= APP_STATE_MAX_BYTES);
+
+/// The table of app `app`'s state directory (#464).
+pub const fn app_state_directory_id(app: u32) -> u64 {
+    APP_STATE_DIRECTORY_BASE + app as u64 * APP_STATE_BLOCK
+}
+
+/// The state directory whose table or entry `object` is, if it is one.
+pub const fn app_state_directory_of(object: u64) -> Option<u64> {
+    if object < APP_STATE_DIRECTORY_BASE || object >= APP_STATE_DIRECTORY_END {
+        return None;
+    }
+    let offset = object - APP_STATE_DIRECTORY_BASE;
+    Some(object - offset % APP_STATE_BLOCK)
 }
 
 /// A named folder (#414): a directory nested one level in another, listed in it as
@@ -469,6 +504,62 @@ mod tests {
         }
         // Home's entries end before the folder's table.
         assert!(last(HOME_DIRECTORY_ID) < documents);
+    }
+
+    /// #464: each app's state directory is its own 16-object block, clear of every fixed
+    /// directory and of every other app's, and no app's capability reaches another's.
+    #[test]
+    fn app_state_directories_are_disjoint_and_cover_only_themselves() {
+        let terminal = app_state_directory_id(0x5303);
+        let monitor = app_state_directory_id(0x5304);
+        assert_eq!(app_state_directory_id(0), APP_STATE_DIRECTORY_BASE);
+        assert_eq!(monitor - terminal, 16);
+        let last = |directory| entry_object_id(directory, DIRECTORY_MAX_ENTRIES - 1);
+        // The terminal's last entry ends right before the monitor's table.
+        assert_eq!(last(terminal) + 1, monitor);
+        assert!(covers(terminal, entry_object_id(terminal, 0)));
+        assert!(covers(terminal, last(terminal)));
+        for object in [
+            terminal,
+            monitor,
+            entry_object_id(monitor, 0),
+            last(monitor),
+            terminal - 1,
+            HOME_DIRECTORY_ID,
+            DOCUMENTS_DIRECTORY_ID,
+        ] {
+            assert!(!covers(terminal, object), "{object:#x}");
+        }
+        // Neither home nor Documents reaches an app's state.
+        for directory in [HOME_DIRECTORY_ID, DOCUMENTS_DIRECTORY_ID] {
+            assert!(!covers(directory, terminal));
+            assert!(!covers(directory, entry_object_id(terminal, 0)));
+        }
+        // Every object of a block maps back to its table, and nothing else is app state.
+        for slot in 0..DIRECTORY_MAX_ENTRIES {
+            assert_eq!(
+                app_state_directory_of(entry_object_id(terminal, slot)),
+                Some(terminal)
+            );
+        }
+        assert_eq!(app_state_directory_of(terminal), Some(terminal));
+        assert_eq!(app_state_directory_of(monitor), Some(monitor));
+        let highest = app_state_directory_id(u32::MAX);
+        assert_eq!(app_state_directory_of(last(highest)), Some(highest));
+        assert_eq!(last(highest) + 1, APP_STATE_DIRECTORY_END);
+        for object in [
+            APP_STATE_DIRECTORY_BASE - 1,
+            APP_STATE_DIRECTORY_END,
+            HOME_DIRECTORY_ID,
+            entry_object_id(DOCUMENTS_DIRECTORY_ID, 3),
+            0x004F_0000,
+        ] {
+            assert_eq!(app_state_directory_of(object), None, "{object:#x}");
+        }
+        // An app's state is never ledgered as a user's file.
+        assert!(!is_ledgered(terminal));
+        assert!(is_ledgered(HOME_DIRECTORY_ID) && is_ledgered(DOCUMENTS_DIRECTORY_ID));
+        assert!(named_folders(terminal).next().is_none());
     }
 
     #[test]

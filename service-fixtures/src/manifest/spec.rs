@@ -250,11 +250,35 @@ pub enum Grant {
     /// the capability outlives an audit service restart, and the grant needs no dependency.
     /// Native images other than the system services.
     LedgerReader,
+    /// #464: root `READ | WRITE | DIRECTORY` on the row's own state directory, the table
+    /// `clean_slate_native_abi::directory::app_state_directory_id(row id)`: a directory no
+    /// other row's grant names, so no other app can reach it. Its handle is written into the
+    /// launch page's own fields (`state_handle`, `state_directory_id`), so a row may hold it
+    /// beside a directory grant. Its accesses are not ledgered as user-file access, and the
+    /// storage service holds it to `APP_STATE_MAX_BYTES`. Native graphics app rows only, which
+    /// must depend on the object-service row like a directory grant holder.
+    AppState,
+}
+
+impl ServiceSpec {
+    /// The table of the row's own state directory (#464), when it holds `Grant::AppState`:
+    /// keyed by the row id, so the kernel mints the capability for this row's directory only.
+    pub const fn app_state_directory(&self) -> Option<u64> {
+        if self.grants(Grant::AppState) {
+            Some(clean_slate_native_abi::directory::app_state_directory_id(
+                self.id.0,
+            ))
+        } else {
+            None
+        }
+    }
 }
 
 /// The directory grants (#414): each is root `READ | WRITE | DIRECTORY` on one directory's
 /// table, whose handle the kernel writes into the launch page (`home_handle`,
 /// `home_directory_id`). A row holds at most one. Another folder grant is one more row here.
+/// `Grant::AppState` is not one: its directory depends on the row, and it has page fields of
+/// its own.
 pub const DIRECTORY_GRANTS: [(Grant, u64); 2] = [
     (
         Grant::HomeDirectory,

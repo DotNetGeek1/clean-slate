@@ -12,6 +12,7 @@
 //! - [`render`]: paints the view's rows.
 //! - [`session`]: the compositor protocol client, sans IO.
 //! - [`host`]: the runtime compositor client as the session's host.
+//! - [`settings`]: the terminal's settings, kept in its own state directory (#464).
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
@@ -25,6 +26,7 @@ pub mod line;
 pub mod render;
 pub mod screen;
 pub mod session;
+pub mod settings;
 pub mod vt;
 
 pub use app::Terminal;

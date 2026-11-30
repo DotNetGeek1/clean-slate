@@ -7,8 +7,9 @@
 //! shell. It never wakes on its own. The stop notice (#374) ends it.
 //!
 //! Authority is exactly what its manifest row grants: `Graphics{GFX_CONNECT}`, and
-//! `Console{CONSOLE_CONNECT | CONSOLE_ATTACH}` on the console port, plus the buffers this
-//! process allocates.
+//! `Console{CONSOLE_CONNECT | CONSOLE_ATTACH}` on the console port, `READ | WRITE | DIRECTORY`
+//! on its own state directory (#464), where it keeps its scrollback setting, plus the buffers
+//! this process allocates.
 //!
 //! The screen's rows and scrollback are on the runtime heap (#356), within the row's
 //! `memory_pages`. An allocation the terminal cannot do without that the heap refuses logs
@@ -25,13 +26,17 @@ use core::ptr::addr_of_mut;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use clean_slate_native_abi::console::CONSOLE_FRAME_PAYLOAD;
-use clean_slate_native_abi::desktop::{DesktopLaunchPage, DESKTOP_LAUNCH_ADDRESS, NO_CONSOLE};
+use clean_slate_native_abi::desktop::{
+    ConsoleLine, DesktopLaunchPage, DESKTOP_LAUNCH_ADDRESS, NO_CONSOLE,
+};
 use clean_slate_runtime::console::{Console, ConsoleFrontEnd};
 use clean_slate_runtime::heap::{exit_out_of_memory, RuntimeHeap};
 use clean_slate_runtime::port::{Deadline, Wait, WorkSet};
-use clean_slate_runtime::{process, Error, Kernel};
+use clean_slate_runtime::{process, storage, Error, Kernel};
 use clean_slate_terminal::app::INPUT_CAPACITY;
 use clean_slate_terminal::host::{allocate_buffers, exit_reason, Client};
+use clean_slate_terminal::screen::Screen;
+use clean_slate_terminal::settings::{self, Settings};
 use clean_slate_terminal::{ExitReason, Outcome, Session};
 
 /// Work-set bits: one per connection, and the stop notice (#374).
@@ -201,6 +206,26 @@ pub extern "C" fn _start() -> ! {
     // SAFETY: single-threaded process; this is the only reference to `SESSION`.
     let session = unsafe { &mut *addr_of_mut!(SESSION) };
     log.line("[TERM] start\n");
+    // #464: the scrollback setting from the terminal's own state directory, before the
+    // screen allocates a row. Without it the terminal runs on the default.
+    let settings = match storage::app_state(&boot).map(|state| settings::load(&mut Kernel, state)) {
+        Some(Ok((settings, source))) => {
+            log.line(
+                ConsoleLine::format(format_args!(
+                    "[TERM] settings scrollback={} source={}\n",
+                    settings.scrollback,
+                    source.name()
+                ))
+                .as_str(),
+            );
+            settings
+        }
+        Some(Err(_)) | None => {
+            log.line("[TERM] settings source=default\n");
+            Settings::DEFAULT
+        }
+    };
+    *session.terminal_mut().screen_mut() = Screen::with_scrollback(settings.scrollback);
     match run(&log, &boot, session) {
         End::Session(outcome) => log.line(match exit_reason(outcome) {
             "closed" => "[TERM] exit reason=closed\n",

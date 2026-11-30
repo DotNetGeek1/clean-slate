@@ -4,6 +4,9 @@
 //!
 //! 1. **Boot**: init settles with its ten rows, the terminal's shell holds a console session
 //!    record and the terminal a front-end one, and the terminal attaches and reports ready.
+//!    On the fresh disk the terminal writes its scrollback setting into its own state
+//!    directory (#464, `source=created`); the restart at the terminal fault reads it back
+//!    (`source=restored`), and so does the reboot that ends the lane.
 //! 2. **Focus**: the terminal opens behind the playground, which keeps focus, so a click on
 //!    the part of its content the playground does not cover raises and focuses it, closed loop on the compositor's
 //!    `[INPT] pointer settled` and `[INPT] button` lines as in `test-system-desktop`.
@@ -53,6 +56,7 @@ const LANE_TIMEOUT: Duration = Duration::from_secs(600);
 const STEP_TIMEOUT: Duration = Duration::from_secs(60);
 const ARTIFACTS: &str = "system-terminal";
 const SERIAL_LOG: &str = "system-terminal/serial.log";
+const REBOOT_SERIAL_LOG: &str = "system-terminal/serial-reboot.log";
 /// A terminal exit is expected only at the console fault, so it is checked per step.
 const FORBIDDEN: [&str; 3] = [
     GIVE_UP_LINES[0],
@@ -252,6 +256,7 @@ fn check_boot(segment: &str) -> Result<Terminal, String> {
     let shell_pid = launched_pid(segment, TERMINAL_SHELL)?;
     let console_pid = launched_pid(segment, CONSOLE)?;
     check_session_grants(segment, shell_pid, terminal_pid, None)?;
+    check_settings(segment, terminal_pid, "created")?;
     check_attached(segment, terminal_pid)?;
     if !segment.contains(LISTED) {
         return Err(format!("no {LISTED:?}"));
@@ -293,6 +298,18 @@ fn check_session_grants(
                 ));
             }
         }
+    }
+    Ok(())
+}
+
+/// #464: the terminal's scrollback setting, from its own state directory: written on a fresh
+/// disk's first launch (`created`), read back after a restart or a reboot (`restored`).
+fn check_settings(segment: &str, terminal_pid: u64, source: &str) -> Result<(), String> {
+    let want = format!(
+        "[IPC ] console pid={terminal_pid}: [TERM] settings scrollback=1000 source={source}"
+    );
+    if !lines(segment).any(|l| l.starts_with(&want)) {
+        return Err(format!("no {want:?}"));
     }
     Ok(())
 }
@@ -389,6 +406,7 @@ fn check_terminal_fault(segment: &str, before: Terminal) -> Result<Terminal, Str
     let terminal_pid = check_relaunched(segment, TERMINAL, before.terminal_pid)?;
     let shell_pid = check_relaunched(segment, TERMINAL_SHELL, before.shell_pid)?;
     check_session_grants(segment, shell_pid, terminal_pid, None)?;
+    check_settings(segment, terminal_pid, "restored")?;
     check_attached(segment, terminal_pid)?;
     check_kept(
         segment,
@@ -1115,7 +1133,35 @@ fn run_on(disk: &std::path::Path, fixture_port: u16) -> Result<(), XtaskError> {
         return lane.session.fail(format!("whole transcript: {reason}"));
     }
     lane.session.finish()?;
+
+    println!("\n[STT ] step: reboot on the same disk; the terminal restores its setting");
+    let mut session = Session::start(
+        &[HOOKS_FEATURE],
+        config(disk, fixture_port),
+        true,
+        &FORBIDDEN,
+        LANE_TIMEOUT,
+        REBOOT_SERIAL_LOG,
+    )?;
+    let terminal_pid = session.wait("reboot", STEP_TIMEOUT * 3, &mut check_rebooted)?;
+    println!("\n[STT ] terminal pid={terminal_pid} restored its setting after the reboot");
+    session.finish()?;
     Ok(())
+}
+
+/// #464: after the reboot the terminal reads back the setting its first launch wrote, and
+/// attaches as before.
+fn check_rebooted(segment: &str) -> Result<u64, String> {
+    if !segment.contains(SETTLED_TERMINAL_DESKTOP) {
+        return Err(format!(
+            "init has not settled: no {SETTLED_TERMINAL_DESKTOP:?}"
+        ));
+    }
+    let terminal_pid = launched_pid(segment, TERMINAL)?;
+    check_settings(segment, terminal_pid, "restored")?;
+    check_attached(segment, terminal_pid)?;
+    check_audit(segment, TERMINAL, terminal_pid)?;
+    Ok(terminal_pid)
 }
 
 /// `cargo xtask test-system-terminal`, on a fresh lane-owned disk.

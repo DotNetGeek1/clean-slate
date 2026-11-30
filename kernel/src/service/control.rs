@@ -1969,6 +1969,7 @@ const fn rollback_failure_message(grant: Grant) -> &'static str {
         Grant::SystemObserver => "system observer grant rollback teardown failed",
         Grant::HomeDirectory => "home directory grant rollback teardown failed",
         Grant::DocumentsDirectory => "documents directory grant rollback teardown failed",
+        Grant::AppState => "app state grant rollback teardown failed",
         Grant::LedgerService => "ledger port rollback teardown failed",
         Grant::LedgerReader => "ledger reader grant rollback teardown failed",
     }

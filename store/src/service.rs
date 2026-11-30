@@ -15,6 +15,9 @@ use clean_slate_service_fixtures::{
 
 use crate::access::{accesses_of, AccessLedger, Noted};
 use crate::{ObjectStore, StoreError};
+use clean_slate_native_abi::directory::{
+    app_state_directory_of, APP_STATE_MAX_BYTES, DIRECTORY_MAX_ENTRIES,
+};
 use clean_slate_native_abi::object::FileAccess;
 
 /// `OBJECT_STATUS_STALE` when the request's capability is bound to an object epoch and the
@@ -33,6 +36,22 @@ fn stale_status<D: BlockDevice>(
     }
 }
 
+/// The bytes staging `request` would add to its object: 0 for a request that does not grow it.
+fn growth<D: BlockDevice>(
+    store: &ObjectStore<D>,
+    request: &ObjectServiceRequest,
+    len: usize,
+) -> u64 {
+    let current = store.object_len(request.object_id).unwrap_or(0) as u64;
+    let new_len = match request.op {
+        OBJECT_OP_WRITE => len as u64,
+        OBJECT_OP_WRITE_AT => current.max(request.offset.saturating_add(len as u64)),
+        OBJECT_OP_TRUNCATE => request.offset,
+        _ => return 0,
+    };
+    new_len.saturating_sub(current)
+}
+
 /// Whether staging `request` would take the store's live bytes past `budget`: the heap must
 /// still hold a commit's second copy of every payload, so a full store refuses the write
 /// rather than running out of heap.
@@ -42,18 +61,31 @@ fn over_budget<D: BlockDevice>(
     len: usize,
     budget: u64,
 ) -> bool {
-    let current = store.object_len(request.object_id).unwrap_or(0) as u64;
-    let new_len = match request.op {
-        OBJECT_OP_WRITE => len as u64,
-        OBJECT_OP_WRITE_AT => current.max(request.offset.saturating_add(len as u64)),
-        OBJECT_OP_TRUNCATE => request.offset,
-        _ => return false,
-    };
-    if new_len <= current {
+    let grown = growth(store, request, len);
+    grown != 0 && (store.live_bytes() as u64).saturating_add(grown) > budget
+}
+
+/// Whether staging `request` would take an app's state directory (#464) past
+/// `APP_STATE_MAX_BYTES`: its table and every entry, as staged. The limit is on the object,
+/// whichever capability the request came through, so no path grows a state directory past it.
+fn over_app_state_limit<D: BlockDevice>(
+    store: &ObjectStore<D>,
+    request: &ObjectServiceRequest,
+    len: usize,
+) -> bool {
+    let Some(directory) = app_state_directory_of(request.object_id) else {
         return false;
-    }
-    let live = store.live_bytes() as u64;
-    live.saturating_add(new_len - current) > budget
+    };
+    let grown = growth(store, request, len);
+    grown != 0 && app_state_bytes(store, directory).saturating_add(grown) > APP_STATE_MAX_BYTES
+}
+
+/// The bytes app state directory `directory` holds, staged changes included: its table and
+/// its entries.
+fn app_state_bytes<D: BlockDevice>(store: &ObjectStore<D>, directory: u64) -> u64 {
+    (0..=DIRECTORY_MAX_ENTRIES as u64)
+        .map(|offset| store.object_len(directory + offset).unwrap_or(0) as u64)
+        .sum()
 }
 
 /// Serves one request: its completion status and, for a read, the bytes. `payload` is a
@@ -61,8 +93,9 @@ fn over_budget<D: BlockDevice>(
 /// area. A read asks for `request.len` bytes. A write, delete or commit is committed before it completes, so `OBJECT_STATUS_OK`
 /// means it is durable, and the commit takes every staged offset write and truncate with it.
 /// `WRITE_AT` and `TRUNCATE` only stage: many requests build an object, and one commit makes
-/// it durable. A write that would take the store's live bytes past `budget` is refused with
-/// `OBJECT_STATUS_NO_SPACE` and stages nothing.
+/// it durable. A write that would take the store's live bytes past `budget`, or an app's state
+/// directory past `APP_STATE_MAX_BYTES` (#464), is refused with `OBJECT_STATUS_NO_SPACE` and
+/// stages nothing.
 ///
 /// A block error during a commit, such as the reset-required a kernel virtio-blk reset
 /// reports (#199), fails that request with `OBJECT_STATUS_STORE_ERROR` and leaves the
@@ -79,7 +112,9 @@ pub fn serve<D: BlockDevice>(
     if let Some(status) = stale_status(store, request) {
         return (status, None);
     }
-    if over_budget(store, request, payload.len(), budget) {
+    if over_budget(store, request, payload.len(), budget)
+        || over_app_state_limit(store, request, payload.len())
+    {
         return (OBJECT_STATUS_NO_SPACE, None);
     }
     let staged = match request.op {
@@ -613,6 +648,118 @@ mod tests {
         assert_eq!(
             read_at(&mut store, 9, 0, 2),
             (OBJECT_STATUS_OK, Some(b"v2".to_vec()))
+        );
+    }
+}
+
+#[cfg(test)]
+mod app_state_tests {
+    use super::*;
+    use clean_slate_block::fake::FakeBlockDevice;
+    use clean_slate_block::{BlockDeviceId, BlockGeometry};
+    use clean_slate_native_abi::directory::{
+        app_state_directory_id, entry_object_id, DIRECTORY_TABLE_BYTES,
+    };
+
+    /// Room for every app's limit and more, so only the per-app limit refuses.
+    const BUDGET: u64 = 1024 * 1024;
+
+    fn store() -> ObjectStore<FakeBlockDevice> {
+        let geometry = BlockGeometry::new(BlockDeviceId::new(22), 512, 4096, 8, false).unwrap();
+        ObjectStore::format(FakeBlockDevice::new(geometry).unwrap()).unwrap()
+    }
+
+    fn run(
+        store: &mut ObjectStore<FakeBlockDevice>,
+        op: u64,
+        object_id: u64,
+        offset: u64,
+        payload: &[u8],
+    ) -> u64 {
+        let mut request = ObjectServiceRequest::new(1, op, object_id, payload.len() as u64);
+        request.offset = offset;
+        request.payload[..payload.len()].copy_from_slice(payload);
+        serve(store, &request, payload, BUDGET).0
+    }
+
+    /// #464: an app's state directory, its table and entries together, holds at most
+    /// `APP_STATE_MAX_BYTES`; growing it past that is refused and stages nothing, shrinking
+    /// it is not, and another app's directory and every other object keep their own limits.
+    #[test]
+    fn an_app_state_directory_is_held_to_its_limit() {
+        let mut store = store();
+        let terminal = app_state_directory_id(0x5303);
+        let monitor = app_state_directory_id(0x5304);
+        let table = DIRECTORY_TABLE_BYTES as u64;
+        let first = entry_object_id(terminal, 0);
+        let last = entry_object_id(terminal, DIRECTORY_MAX_ENTRIES - 1);
+        assert_eq!(
+            run(&mut store, OBJECT_OP_TRUNCATE, terminal, table, &[]),
+            OBJECT_STATUS_OK
+        );
+        assert_eq!(
+            run(
+                &mut store,
+                OBJECT_OP_TRUNCATE,
+                first,
+                APP_STATE_MAX_BYTES - table - 1,
+                &[]
+            ),
+            OBJECT_STATUS_OK
+        );
+        // One byte left, in any entry.
+        assert_eq!(
+            run(&mut store, OBJECT_OP_WRITE_AT, last, 0, b"x"),
+            OBJECT_STATUS_OK
+        );
+        assert_eq!(app_state_bytes(&store, terminal), APP_STATE_MAX_BYTES);
+        for (op, object, offset, payload) in [
+            (OBJECT_OP_WRITE_AT, last, 1, &b"y"[..]),
+            (OBJECT_OP_WRITE, entry_object_id(terminal, 3), 0, b"y"),
+            (OBJECT_OP_TRUNCATE, first, APP_STATE_MAX_BYTES, &[]),
+            (OBJECT_OP_TRUNCATE, terminal, table + 1, &[]),
+        ] {
+            assert_eq!(
+                run(&mut store, op, object, offset, payload),
+                OBJECT_STATUS_NO_SPACE,
+                "{object:#x}"
+            );
+        }
+        assert_eq!(app_state_bytes(&store, terminal), APP_STATE_MAX_BYTES);
+        // Rewriting bytes in place grows nothing; shrinking frees room.
+        assert_eq!(
+            run(&mut store, OBJECT_OP_WRITE_AT, last, 0, b"z"),
+            OBJECT_STATUS_OK
+        );
+        assert_eq!(
+            run(&mut store, OBJECT_OP_TRUNCATE, first, 0, &[]),
+            OBJECT_STATUS_OK
+        );
+        assert_eq!(
+            run(&mut store, OBJECT_OP_WRITE_AT, last, 1, b"y"),
+            OBJECT_STATUS_OK
+        );
+        // Another app's directory has a limit of its own, and other objects have none.
+        assert_eq!(app_state_bytes(&store, monitor), 0);
+        assert_eq!(
+            run(
+                &mut store,
+                OBJECT_OP_TRUNCATE,
+                monitor,
+                APP_STATE_MAX_BYTES,
+                &[]
+            ),
+            OBJECT_STATUS_OK
+        );
+        assert_eq!(
+            run(
+                &mut store,
+                OBJECT_OP_TRUNCATE,
+                9,
+                2 * APP_STATE_MAX_BYTES,
+                &[]
+            ),
+            OBJECT_STATUS_OK
         );
     }
 }

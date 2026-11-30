@@ -6,8 +6,8 @@ use super::spec::{
 };
 use super::system_shell::NATIVE_SHELL_MEMORY_PAGES;
 use crate::{
-    COMPOSITOR_SERVICE_ID, CONSOLE_SERVICE_ID, DESKTOP_SHELL_SERVICE_ID, PLAYGROUND_SERVICE_ID,
-    STORAGE_SERVICE_ID, TERMINAL_SERVICE_ID, TERMINAL_SHELL_SERVICE_ID,
+    COMPOSITOR_SERVICE_ID, CONSOLE_SERVICE_ID, PLAYGROUND_SERVICE_ID, STORAGE_SERVICE_ID,
+    TERMINAL_SERVICE_ID, TERMINAL_SHELL_SERVICE_ID,
 };
 
 /// The terminal's rows: 1025 rows of 960 bytes at full scrollback (~1 MiB), plus the old
@@ -50,6 +50,10 @@ pub const TERMINAL_SHELL_SPEC: ServiceSpec = ServiceSpec {
 /// The terminal window (#311), the console session's front end. It starts after the
 /// playground's window is mapped, so the cascade puts it second and the playground keeps the
 /// first window's focus. Closing it exits it, and the restart opens a new one on a new shell.
+/// Its settings (#464) are in its own state directory (`Grant::AppState`), which the object
+/// service serves. Init's registry takes four dependencies per row
+/// (`MAX_INLINE_DEPENDENCIES`), so the desktop shell is reached through the playground, which
+/// depends on it, rather than listed.
 pub const TERMINAL_SERVICE_SPEC: ServiceSpec = ServiceSpec {
     id: TERMINAL_SERVICE_ID,
     image: ServiceImage::Terminal,
@@ -58,11 +62,12 @@ pub const TERMINAL_SERVICE_SPEC: ServiceSpec = ServiceSpec {
         Grant::Console,
         Grant::GraphicsAppRole,
         Grant::ConsoleFrontEnd,
+        Grant::AppState,
     ],
     restart: DESKTOP_RESTART,
     depends_on: &[
+        STORAGE_SERVICE_ID,
         COMPOSITOR_SERVICE_ID,
-        DESKTOP_SHELL_SERVICE_ID,
         CONSOLE_SERVICE_ID,
         PLAYGROUND_SERVICE_ID,
     ],

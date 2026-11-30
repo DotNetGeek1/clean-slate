@@ -16,6 +16,19 @@ explicit capabilities
 
 The executable package must not gain ambient access to the user's machine simply because it was launched.
 
+### Private mutable state (#464)
+
+An app keeps its settings and caches in a state directory of its own, apart from the user's files. Its manifest row asks for it with `Grant::AppState`, which the graphics app images may hold (playground, terminal, task monitor, Documents) and which needs the object-service row in `depends_on`:
+
+- **Its own.** The directory is keyed by the app's identity: the manifest row id today, the package name once apps install from disk. Each row has a 16-object block (a name table and 15 entries, the #312 directory format) in a range of its own, `directory::app_state_directory_id(row id)` (`0x0100_0000_0000 + 16 × id`), clear of home, Documents, the audit store and every other row's block. The kernel mints `READ | WRITE | DIRECTORY` on it for that row's instances only, and `directory::covers` keeps one app's capability from reaching another's table or entries, so no other app can open it, whatever id it names.
+- **In the launch page.** The kernel writes the handle and the table id into `DesktopLaunchPage::state_handle` and `state_directory_id` (the page grew from 56 to 72 bytes; fields are only appended, so every earlier offset stays where it was). A row may hold the grant beside a directory grant such as `DocumentsDirectory`: each has fields of its own.
+- **Typed handle.** `clean_slate_runtime::storage::app_state(&page)` gives a `storage::Directory`, or `None` without the grant. Call `ensure` once at start: the directory exists from the app's first launch, like Documents. Then `create`, `open`, `set_len` and the rest work as on any directory.
+- **Limit.** The directory holds at most `APP_STATE_MAX_BYTES` (64 KiB), its table and every entry together. The storage service refuses a write or truncate that would grow it past that with `ENOSPC`, and stages nothing. The limit is not in the resource snapshot (#379): the kernel does not know an object's size and the snapshot row has no spare field, so reporting it would change the snapshot's layout.
+- **Not ledgered.** An app's reads and writes of its own state are not user-file access, so the privacy ledger does not record them (`directory::is_ledgered`).
+- **Durable.** It survives a restart of the app and a reboot, as any committed directory does.
+
+The terminal is the first user: it keeps its scrollback setting (`scrollback=1000`) in a `settings` file there (`terminal/src/settings.rs`), writes it on its first launch and reads it back on every later one, and says which on serial (`[TERM] settings scrollback=1000 source=created|restored`). `cargo xtask test-system-terminal` checks both, the second after a restart of the terminal and again after a reboot.
+
 ## Rust target
 
 A future Rust target could look like:

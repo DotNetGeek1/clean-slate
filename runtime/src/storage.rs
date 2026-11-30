@@ -17,9 +17,10 @@ use clean_slate_native_abi::object::{
     OBJECT_SUBMIT_AT_BYTES, OBJECT_SUBOP_POLL, OBJECT_SUBOP_SUBMIT_AT, SYSCALL_NR_CAP_OBJECT,
 };
 
+use clean_slate_native_abi::desktop::DesktopLaunchPage;
 use clean_slate_native_abi::directory::{
-    entry_object_id, named_folder, validate_name, DirectoryError, DirectoryTable,
-    DIRECTORY_MAX_ENTRY_BYTES, DIRECTORY_TABLE_BYTES,
+    app_state_directory_of, entry_object_id, named_folder, validate_name, DirectoryError,
+    DirectoryTable, DIRECTORY_MAX_ENTRY_BYTES, DIRECTORY_TABLE_BYTES,
 };
 use clean_slate_native_abi::status::{STATUS_EFBIG, STATUS_EINVAL, STATUS_EIO, STATUS_ENOENT};
 
@@ -384,6 +385,17 @@ impl Directory {
     }
 }
 
+/// The app's own state directory (#464), from its launch page: the [`Directory`] its row's
+/// `Grant::AppState` put there, `None` when the row does not hold the grant. No other app's
+/// capability reaches it, and its accesses are not in the privacy ledger. It holds at most
+/// [`APP_STATE_MAX_BYTES`](clean_slate_native_abi::directory::APP_STATE_MAX_BYTES), its table
+/// included; a write past that fails with `STATUS_ENOSPC`. Call [`Directory::ensure`] once at
+/// start so it exists from the app's first launch.
+pub fn app_state(page: &DesktopLaunchPage) -> Option<Directory> {
+    let (handle, id) = page.app_state()?;
+    (app_state_directory_of(id) == Some(id)).then_some(Directory::new(handle, id))
+}
+
 /// The status a refused directory change fails with.
 fn refusal(error: DirectoryError) -> Error {
     use clean_slate_native_abi::status::{STATUS_ENAMETOOLONG, STATUS_ENOSPC};
@@ -537,6 +549,64 @@ mod tests {
         let mut out = [0u8; 8];
         assert_eq!(
             Object::new(0x49, home_file.object.id()).read_at(&mut sys, 0, &mut out),
+            Err(Error::Failed(STATUS_EACCES))
+        );
+    }
+
+    /// #464: the launch page's state directory is a typed handle only when it names an app
+    /// state directory; it is created once, and another app's directory is out of its
+    /// capability's reach.
+    #[test]
+    fn the_app_state_directory_comes_from_the_launch_page_and_is_the_apps_alone() {
+        use clean_slate_native_abi::desktop::{NO_APP_STATE, NO_CONSOLE, NO_HOME};
+        use clean_slate_native_abi::directory::{app_state_directory_id, HOME_DIRECTORY_ID};
+        use clean_slate_native_abi::status::STATUS_EACCES;
+        let own = app_state_directory_id(0x5303);
+        let other = app_state_directory_id(0x5304);
+        let page = DesktopLaunchPage {
+            self_pid: 9,
+            graphics_resource_id: 0x5300,
+            console_handle: NO_CONSOLE,
+            flags: 0,
+            tier: 0,
+            home_handle: NO_HOME,
+            home_directory_id: NO_HOME,
+            state_handle: NO_APP_STATE,
+            state_directory_id: NO_APP_STATE,
+        };
+        assert_eq!(app_state(&page), None);
+        // A page naming anything but an app state directory gives no handle.
+        let home = DesktopLaunchPage {
+            state_handle: 0x4A,
+            state_directory_id: HOME_DIRECTORY_ID,
+            ..page
+        };
+        assert_eq!(app_state(&home), None);
+        let page = DesktopLaunchPage {
+            state_handle: 0x4A,
+            state_directory_id: own,
+            ..page
+        };
+        let state = app_state(&page).unwrap();
+        assert_eq!(state, Directory::new(0x4A, own));
+
+        let mut sys = FakeKernel::new();
+        sys.grant_directory(0x4A, own);
+        assert_eq!(state.ensure(&mut sys), Ok(true));
+        assert_eq!(state.ensure(&mut sys), Ok(false));
+        let settings = state.create(&mut sys, b"settings").unwrap();
+        settings
+            .object
+            .write_at(&mut sys, 0, b"scrollback=1000\n")
+            .unwrap();
+        state.set_len(&mut sys, settings.slot, 16).unwrap();
+        assert_eq!(state.open(&mut sys, b"settings").unwrap().len, 16);
+
+        // The same capability names another app's directory in vain.
+        let theirs = Directory::new(0x4A, other);
+        assert_eq!(theirs.table(&mut sys), Err(Error::Failed(STATUS_EACCES)));
+        assert_eq!(
+            theirs.create(&mut sys, b"settings"),
             Err(Error::Failed(STATUS_EACCES))
         );
     }
