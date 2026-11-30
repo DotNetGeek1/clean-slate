@@ -1495,6 +1495,7 @@ dependencies = [
  "clean-slate-capability",
  "clean-slate-compositor",
  "clean-slate-desktop-shell",
+ "clean-slate-documents",
  "clean-slate-graphics",
  "clean-slate-monitor",
  "clean-slate-native-abi",

@@ -108,6 +108,7 @@ When the heap refuses an allocation, what happens depends on how the app asked:
 - **UI**: the `ui` crate's tokens, widgets and the text editor (#413). Reference renders (`reference.rs`, `examples/render_reference.rs`, `docs/design/m10-documents-*.png`) and point probes check the layout.
 - **Not losing work**: a failed save (`ENOSPC`, `EIO`) keeps the buffer dirty; switching files, New and the window's close control ask to save, discard or cancel; the stop notice (#374) saves a dirty buffer to `<name>.unsaved` instead of blocking the system stop.
 - **Console lines** in the `[DOC ]` tag (`ready files=N`, `open`, `saved`, `error op=… status=…`, `stop saved=N`), each within one 64-byte console message, are what lanes read.
+- **End to end**: `cargo xtask test-system-documents` (#416) drives it from the rail like a person would: New, typed text, Ctrl-S, a reboot, reopening, a draft left unsaved at Shutdown and found again as `<name>.unsaved`. It also checks that the app lists only its folder while the shell has a file elsewhere in home, and compares the window with the host render of the same steps ([DEVELOPMENT.md](DEVELOPMENT.md)).
 
 ## Typed capabilities
 

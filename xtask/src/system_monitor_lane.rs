@@ -56,9 +56,9 @@ const LISTED: &str = "[SHELL] launcher listed=4";
 pub(crate) const MONITOR_SLOT: usize = 2;
 pub(crate) const MONITOR_NAME: &str = "monitor";
 /// The Documents app (#415), the slot after the monitor's.
-const DOCUMENTS: u32 = 0x5305;
-const DOCUMENTS_SLOT: usize = 3;
-const DOCUMENTS_NAME: &str = "documents";
+pub(crate) const DOCUMENTS: u32 = 0x5305;
+pub(crate) const DOCUMENTS_SLOT: usize = 3;
+pub(crate) const DOCUMENTS_NAME: &str = "documents";
 
 /// How long the serial shell's busy probe spins: long enough for a few refreshes at the top
 /// under emulation, short enough to end on its own. The serial shell waits for it; nothing
@@ -120,7 +120,7 @@ pub(crate) fn check_opened(segment: &str) -> Result<u64, String> {
 
 /// The rail click started Documents: its launch passed the audit and it reported ready with
 /// the Documents folder's file count. Returns its pid.
-fn check_documents(segment: &str) -> Result<u64, String> {
+pub(crate) fn check_documents(segment: &str) -> Result<u64, String> {
     if !segment.contains(&format!("[SHELL] rail start={DOCUMENTS_NAME}")) {
         return Err(format!("no \"[SHELL] rail start={DOCUMENTS_NAME}\""));
     }
