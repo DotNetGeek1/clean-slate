@@ -1,0 +1,82 @@
+# Temporary #433 soak: 10 runs of `cargo xtask test-system` (native shell boot, then the short
+# BusyBox boot) on PR checks. Not for merge: this commit is reverted before the PR merges.
+name: Soak test-system (#433)
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/soak-system.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: soak-system-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  soak:
+    name: soak shard ${{ matrix.shard }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5]
+    env:
+      RUNS_PER_SHARD: 2
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.89.0
+        with:
+          components: rust-src
+          targets: x86_64-unknown-uefi
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install QEMU and OVMF
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 ovmf
+          qemu-system-x86_64 --version
+          echo "nproc=$(nproc)"; ls -l /dev/kvm || echo "no /dev/kvm"
+
+      - name: Runs
+        run: |
+          set -u
+          mkdir -p soak
+          pass=0; fail=0
+          for i in $(seq 1 "$RUNS_PER_SHARD"); do
+            run="s${{ matrix.shard }}r$i"
+            start=$(date +%s)
+            rm -rf target/xtask-artifacts/system
+            if cargo xtask test-system > "soak/$run.log" 2>&1; then
+              result=PASS; pass=$((pass + 1))
+            else
+              result=FAIL; fail=$((fail + 1))
+            fi
+            secs=$(( $(date +%s) - start ))
+            mkdir -p "soak/$run"
+            cp target/xtask-artifacts/system/serial*.log "soak/$run/" 2>/dev/null || true
+            echo "$run $result ${secs}s" | tee -a soak/summary.txt
+            if [ "$result" = FAIL ]; then
+              echo "::group::$run failure (last 40 lines)"
+              tail -n 40 "soak/$run.log"
+              echo "::endgroup::"
+              grep -a "^error:" "soak/$run.log" | cut -c1-400 | sed "s/^/  $run: /" >> soak/summary.txt || true
+            fi
+          done
+          echo "shard ${{ matrix.shard }}: pass=$pass fail=$fail" | tee -a soak/summary.txt
+          echo "### shard ${{ matrix.shard }}: $pass/$RUNS_PER_SHARD passed" >> "$GITHUB_STEP_SUMMARY"
+          sed 's/^/    /' soak/summary.txt >> "$GITHUB_STEP_SUMMARY"
+          [ "$fail" -eq 0 ]
+
+      - name: Upload soak logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: soak-system-shard-${{ matrix.shard }}
+          path: soak
+          if-no-files-found: ignore
