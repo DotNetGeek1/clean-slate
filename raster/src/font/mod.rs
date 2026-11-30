@@ -1,6 +1,13 @@
-//! Embedded Spleen 8×16 glyph atlas.
+//! Embedded Spleen 8×16 glyph atlas and the proportional Noto Sans strikes.
 
+mod noto_sans;
+mod proportional;
 mod spleen_8x16;
+
+pub use noto_sans::{NOTO_SANS_13, NOTO_SANS_26, NOTO_SANS_39};
+#[cfg(test)]
+pub(crate) use proportional::GlyphEntry;
+pub use proportional::{CoverageGlyph, FontStrike, LineMetrics};
 
 use spleen_8x16::{ASCENT, GLYPHS, REPLACEMENT};
 
@@ -57,3 +64,7 @@ impl GlyphAtlas for Spleen8x16 {
 
 /// Default atlas instance.
 pub static SPLEEN_8X16: Spleen8x16 = Spleen8x16;
+
+/// The proportional strikes, smallest first: 13, 26 and 39 px on 16, 32 and 48 px lines
+/// (the design system's 1x, 2x and 3x text cells).
+pub static NOTO_SANS_STRIKES: [&FontStrike; 3] = [&NOTO_SANS_13, &NOTO_SANS_26, &NOTO_SANS_39];

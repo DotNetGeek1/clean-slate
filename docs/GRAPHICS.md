@@ -9,7 +9,7 @@ The code is authoritative. Offsets, constants and error codes live in three crat
 | `clean-slate-graphics` | `graphics/` | geometry, pixels, reference mode, ids, limits, 64-byte protocol codecs, display/input ABI wire types, raw input records, and the reference state machines (roles, surfaces, buffers, windows, input trackers, object tables, connection admission, `FakeDisplay`) |
 | `clean-slate-native-abi` | `native-abi/` | `SharedBufferId`, `SharedBufferAccess`, #195 memory limits and syscall-16 wire types; port and work-set ABI (`port.rs`, `work_set.rs`, `status.rs`, #200) |
 | `clean-slate-capability` | `capability/` | `ResourceClass`, `Rights`, `ResourceRef` constructors, delegation checks, syscall numbers and status sentinels |
-| `clean-slate-raster` | `raster/` | CPU rasterizer and bootstrap text over `clean-slate-graphics` buffer layouts; Spleen 8x16 vendored under BSD-2-Clause. The kernel depends on it (GOP RGBX conversion, framebuffer lane), so it must stay `no_std`, `forbid(unsafe_code)` and allocation-free, with `clean-slate-graphics` as its only dependency |
+| `clean-slate-raster` | `raster/` | CPU rasterizer and text over `clean-slate-graphics` buffer layouts: fixed-cell Spleen 8x16 (BSD-2-Clause, kept for the terminal) and proportional Noto Sans strikes (SIL OFL 1.1, #469; see [Proportional text](#proportional-text-469)). The kernel depends on it (GOP RGBX conversion, framebuffer lane), so it must stay `no_std`, `forbid(unsafe_code)` and allocation-free, with `clean-slate-graphics` as its only dependency |
 
 Items marked **(planned)** are fixed in shape but not implemented; their owning lane implements them without changing this contract. Everything else is landed and host-tested (`cargo xtask test-m10-contract`).
 
@@ -969,6 +969,17 @@ Visual target (#109, #116; north star `docs/Desktop-design.png`; tokens and rule
 - understated, monochrome server-side window chrome; **no macOS-style red, yellow and green traffic-light controls**;
 - restrained cyan, magenta and blue accents;
 - quality tier **Q0** is fully opaque (`Xrgb8888` everywhere) and must look intentional with effects disabled; **Q1** adds restrained translucency through `Argb8888Premultiplied` surfaces and `over`, with no blur.
+
+## Proportional text (#469)
+
+`clean-slate-raster` has two text paths. The fixed-cell `GlyphAtlas` path (`SPLEEN_8X16`, `Canvas::draw_text`, `measure_text`) is unchanged and stays for the terminal. The proportional path draws Noto Sans Regular from pre-rasterised strikes:
+
+- **Strikes.** `NOTO_SANS_13`, `NOTO_SANS_26` and `NOTO_SANS_39` (`NOTO_SANS_STRIKES`) are 13, 26 and 39 px faces on 16, 32 and 48 px lines (ascent 12/24/36, descent 4/8/12): the design system's 1x, 2x and 3x text cells, with the same 12 px baseline as Spleen at 1x.
+- **Coverage.** U+0020–U+007E and U+00A0–U+017F (Latin-1 and Latin Extended-A) have their own glyphs; C0 and C1 controls and every other character draw the font's U+FFFD. `FontStrike::has_glyph` tells them apart. Each glyph has an advance, a left bearing, a top offset from the baseline and a 4-bit coverage bitmap cropped to its ink. There is no kerning or shaping.
+- **API.** `FontStrike::line_metrics` (ascent, descent, line height), `advance`, `glyph` (a `CoverageGlyph`), `measure` (sum of advances, saturating, by the line height; `\n` skipped) and `Canvas::draw_text_strike(strike, origin, text, colour)` with `origin` at the line top-left. Drawing clips like every other raster op and blends coverage times the premultiplied colour with `over` in encoded sRGB (`write_coverage`), forcing byte 3 on `Xrgb8888`.
+- **No run-time rasteriser, no cache.** The strikes are static data generated offline by `cargo run -p clean-slate-raster --example gen_ui_font` from `raster/fonts/NotoSans-Regular.ttf` (integer-only, 16x16-sample non-zero coverage, no hinting). Drawing never allocates, so the glyph cache is zero-sized and app heap budgets are unaffected. `raster/tests/ui_font_regen.rs` regenerates the data and requires it to equal the committed files.
+- **Size.** Coverage is 12,489, 43,658 and 92,971 bytes for the three strikes, and each strike's metrics table is 320 entries of 12 bytes (3,840 bytes); about 161 KB for all three. Only strikes an image references are linked.
+- **Speed.** A 1280x800 screen of 13 px text (50 lines, 17,200 characters) draws in 3 to 8 ms in a host release build on the development machine (`full_screen_of_text_within_frame_budget`, which requires under one 60 Hz frame in release builds).
 
 ## Tests and gate
 

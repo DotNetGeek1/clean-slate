@@ -1,3 +1,8 @@
 # gen-raster-font embeds the BDF's SHA-256; keep the vendored bytes exact on every checkout.
 fonts/spleen-8x16.bdf -text
 fonts/LICENSE.spleen text eol=lf
+# gen_ui_font embeds the TTF's SHA-256 and regenerates the strikes byte for byte.
+fonts/NotoSans-Regular.ttf -text
+fonts/OFL.noto-sans.txt text eol=lf
+src/font/*.cov -text
+src/font/noto_sans.rs text eol=lf
