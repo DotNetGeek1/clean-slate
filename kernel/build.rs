@@ -709,6 +709,11 @@ fn main() {
     emit_userspace_spawn_cfg();
     if emit_native_spawn_cfg(system_init) {
         embed_userspace_image("hello_userspace.bin", "clean-slate-hello-userspace", true);
+        embed_userspace_image(
+            "hostile_userspace.bin",
+            "clean-slate-hostile-userspace",
+            true,
+        );
     }
     if env::var("CARGO_FEATURE_M10_SPAWN_SELF_TEST").is_ok() {
         embed_userspace_image(
@@ -1040,6 +1045,7 @@ fn userspace_embed_recipe(bin_name: &str) -> (&'static str, &'static str) {
         "clean-slate-hello-userspace" | "clean-slate-spawn-probe-userspace" => {
             ("clean-slate-programs", "core,compiler_builtins")
         }
+        "clean-slate-hostile-userspace" => ("clean-slate-hostile", "core,compiler_builtins"),
         "clean-slate-storage-userspace" => ("clean-slate-store", "core,alloc,compiler_builtins"),
         "clean-slate-network-userspace" => {
             ("clean-slate-net-service", "core,alloc,compiler_builtins")
@@ -1136,6 +1142,7 @@ fn embed_userspace_image(raw_name: &str, bin_name: &str, record_entry_offset: bo
             ),
             "net_probe_userspace.bin" => ("net_probe_userspace_entry.rs", "NET_PROBE_USERSPACE"),
             "hello_userspace.bin" => ("hello_userspace_entry.rs", "HELLO_USERSPACE"),
+            "hostile_userspace.bin" => ("hostile_userspace_entry.rs", "HOSTILE_USERSPACE"),
             "spawn_probe_userspace.bin" => {
                 ("spawn_probe_userspace_entry.rs", "SPAWN_PROBE_USERSPACE")
             }

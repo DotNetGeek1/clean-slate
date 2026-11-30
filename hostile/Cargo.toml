@@ -1,0 +1,28 @@
+[package]
+name = "clean-slate-hostile"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "#477 hostile fixture program: tries the network, a port, the home directory, kernel and peer memory and stray handles, and reports what it got"
+build = "build.rs"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "clean-slate-hostile-userspace"
+path = "src/bin/hostile.rs"
+required-features = ["userspace"]
+
+[features]
+default = []
+userspace = []
+
+[dependencies]
+clean-slate-capability = { path = "../capability" }
+clean-slate-native-abi = { path = "../native-abi" }
+clean-slate-runtime = { path = "../runtime" }
+
+[lints]
+workspace = true

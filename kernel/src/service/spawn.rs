@@ -65,6 +65,21 @@ const _: () = assert!(
             + (clean_slate_service_fixtures::native_programs::HELLO_PROGRAM.stack_pages as usize)
             < crate::mm::address_space::MAX_ADDRESS_SPACE_USER_MAPPINGS
 );
+#[cfg(clean_slate_native_spawn)]
+include!(concat!(env!("OUT_DIR"), "/hostile_userspace_entry.rs"));
+#[cfg(clean_slate_native_spawn)]
+const HOSTILE_USERSPACE_IMAGE: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/hostile_userspace.bin"));
+#[cfg(clean_slate_native_spawn)]
+const _: () = assert!(HOSTILE_USERSPACE_RELOCATED_BASE == SERVICE_USER_CODE_ADDRESS);
+#[cfg(clean_slate_native_spawn)]
+const _: () = assert!(
+    // The launch page sits 1 MiB above the code address.
+    HOSTILE_USERSPACE_MAPPED_CODE_PAGES < 256
+        && HOSTILE_USERSPACE_MAPPED_CODE_PAGES
+            + (clean_slate_service_fixtures::native_programs::HOSTILE_PROGRAM.stack_pages as usize)
+            < crate::mm::address_space::MAX_ADDRESS_SPACE_USER_MAPPINGS
+);
 #[cfg(clean_slate_userspace_selftest = "m10-spawn")]
 include!(concat!(env!("OUT_DIR"), "/spawn_probe_userspace_entry.rs"));
 #[cfg(clean_slate_userspace_selftest = "m10-spawn")]
@@ -1643,6 +1658,11 @@ pub(crate) fn launch_program(
             HELLO_USERSPACE_IMAGE,
             &HELLO_USERSPACE_SEGMENTS,
             HELLO_USERSPACE_ENTRY_OFFSET,
+        ),
+        ProgramImage::Hostile => (
+            HOSTILE_USERSPACE_IMAGE,
+            &HOSTILE_USERSPACE_SEGMENTS,
+            HOSTILE_USERSPACE_ENTRY_OFFSET,
         ),
     };
     launch_bootstrap_page_image(
