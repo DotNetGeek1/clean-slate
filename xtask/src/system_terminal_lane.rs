@@ -122,7 +122,7 @@ const ANSWER: &str = "hello-";
 
 /// The keys that type `text` on a US layout, then Enter: lowercase letters, digits, space,
 /// `-`, `.`, `/`, `:`, `$` and `>` (#391's and #390's command lines).
-fn text_keys(text: &str) -> Vec<(QCode, bool)> {
+pub(crate) fn text_keys(text: &str) -> Vec<(QCode, bool)> {
     const LETTERS: [QCode; 26] = [
         QCode::A,
         QCode::B,
@@ -199,7 +199,7 @@ const NATIVE_COMMANDS: [(&str, &str, &str); 2] = [
 ];
 
 /// One typed key, with shift held around it when `shifted`.
-fn key_actions(qcode: QCode, shifted: bool) -> Vec<InputAction> {
+pub(crate) fn key_actions(qcode: QCode, shifted: bool) -> Vec<InputAction> {
     let mut actions = Vec::with_capacity(4);
     if shifted {
         actions.push(InputAction::Key {

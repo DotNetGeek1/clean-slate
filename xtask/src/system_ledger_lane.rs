@@ -75,12 +75,12 @@ const REFUSED_DESTINATION: &str = "10.77.0.50:0/tcp";
 const NOTE: &str = "note.txt";
 
 /// `text` on one of `pid`'s console lines: `[CON ] pid=N: text`, after the prompt or not.
-fn said(segment: &str, pid: u64, text: &str) -> bool {
+pub(crate) fn said(segment: &str, pid: u64, text: &str) -> bool {
     console_lines(segment, pid).any(|line| line == text || line.ends_with(&format!(" {text}")))
 }
 
 /// What `pid` wrote, one line each, trimmed on the right.
-fn console_lines(segment: &str, pid: u64) -> impl Iterator<Item = &str> {
+pub(crate) fn console_lines(segment: &str, pid: u64) -> impl Iterator<Item = &str> {
     let prefix = format!("[CON ] pid={pid}: ");
     lines(segment)
         .filter_map(move |line| {
