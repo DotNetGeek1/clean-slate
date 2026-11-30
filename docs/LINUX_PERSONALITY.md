@@ -133,6 +133,10 @@ Authoritative fixture binary:
 
 Linux fd numbers must never be confused with capability handles.
 
+### Personality hooks (#439)
+
+Generic kernel code does not name the Linux personality. The scheduler, the dispatcher and the port engine call the hooks in `kernel/src/process/personality.rs` (`on_user_dispatch`, `on_restartable_wait_resumed`, `on_stream_event`), and `syscall::linux::register_personality` installs the Linux answers at the start of boot: the FS base on dispatch, the trace record and the timed-out wait cleanup on a restartable resume, and the console-input `poll` wake on a stream event. With nothing registered each hook does nothing. The native console stream (`service/console_stream.rs`) answers native statuses and wait keys; `syscall/linux/console_stream.rs` turns them into errnos and blocks. `cargo xtask check-personality-boundary` fails when code under `kernel/src/sched/`, `kernel/src/time/`, `service/port.rs` or `service/console_stream.rs` names `linux`.
+
 ## M9 extension points (explicit non-goals for M8)
 
 - Broader syscall coverage (BusyBox-class), filesystem/path projection, sockets
@@ -834,8 +838,10 @@ aggregate boot path inside `test-m8` itself.
 **Time:** APIC timer rate is calibrated once at boot against PIT channel 2 with
 interrupts masked (`[TIME] apic tick calibrated: ticks/s=N ref=pit`). Linux
 `nanosleep` / `poll` timeouts are exact `Deadline::MonotonicNs` values
-(`monotonic_deadline_from_timespec` / `monotonic_deadline_from_millis`:
-TSC `now + request`, no tick rounding). The periodic tick adds under one
+(`monotonic_deadline_from_span` / `monotonic_deadline_from_millis`:
+TSC `now + request`, no tick rounding). Shared time code takes and returns kernel
+types (`time::SecondsNanos`, `time::TimeOutOfRange`); `runtime.rs` converts them to
+and from `Timespec` and `EINVAL` (#439). The periodic tick adds under one
 period before the expiring check; see `M9.md`, "Timed wait latency".
 
 **Memory:** per-process brk/mmap bookkeeping in `linux_mem` (bounded tables;

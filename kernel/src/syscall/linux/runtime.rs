@@ -16,17 +16,31 @@ use crate::process::linux_mem;
 use crate::process::linux_signal;
 use crate::sched::wait::Deadline;
 use crate::time::{
-    monotonic_deadline_from_millis, monotonic_deadline_from_timespec, monotonic_ns,
-    timespec_from_monotonic_ns, timespec_from_remaining_ns,
+    monotonic_deadline_from_millis, monotonic_deadline_from_span, monotonic_ns, span_from_ns,
+    span_from_remaining_ns, SecondsNanos,
 };
 use clean_slate_linux_abi::{
     decode_pollfd, decode_sigaction, decode_timespec, encode_pollfd, encode_sigaction, LinuxErrno,
-    LinuxSyscallRequest, LinuxSyscallResult, PollFd, Sigaction, CLOCK_MONOTONIC, EFAULT, EINVAL,
-    ENOTTY, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, SYS_ARCH_PRCTL, SYS_BRK,
+    LinuxSyscallRequest, LinuxSyscallResult, PollFd, Sigaction, Timespec, CLOCK_MONOTONIC, EFAULT,
+    EINVAL, ENOTTY, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, SYS_ARCH_PRCTL, SYS_BRK,
     SYS_CLOCK_GETTIME, SYS_GETEUID, SYS_GETPID, SYS_IOCTL, SYS_MMAP, SYS_MUNMAP, SYS_NANOSLEEP,
     SYS_POLL, SYS_RT_SIGACTION, SYS_RT_SIGPROCMASK, SYS_SET_TID_ADDRESS, SYS_UNAME, TCGETS,
     TIOCGWINSZ,
 };
+
+const fn span_from_timespec(ts: Timespec) -> SecondsNanos {
+    SecondsNanos {
+        secs: ts.tv_sec,
+        nanos: ts.tv_nsec,
+    }
+}
+
+const fn timespec_from_span(span: SecondsNanos) -> Timespec {
+    Timespec {
+        tv_sec: span.secs,
+        tv_nsec: span.nanos,
+    }
+}
 
 /// Single-user M9 fixture personality: effective uid is 0 (matches auxv `AT_EUID`).
 const LINUX_FIXTURE_UID: u64 = 0;
@@ -95,7 +109,7 @@ fn handle_sys_clock_gettime(
     if request.args[0] != CLOCK_MONOTONIC {
         return Err(EINVAL);
     }
-    let ts = timespec_from_monotonic_ns(monotonic_ns());
+    let ts = timespec_from_span(span_from_ns(monotonic_ns()));
     let mut bytes = [0u8; 16];
     bytes[0..8].copy_from_slice(&ts.tv_sec.to_le_bytes());
     bytes[8..16].copy_from_slice(&ts.tv_nsec.to_le_bytes());
@@ -243,7 +257,7 @@ fn handle_sys_nanosleep(
         Some(existing) => existing,
         None => {
             let now = monotonic_ns();
-            let abs = monotonic_deadline_from_timespec(now, ts)?;
+            let abs = monotonic_deadline_from_span(now, span_from_timespec(ts))?;
             let d = Deadline::MonotonicNs(abs);
             linux_mem::set_pending_sleep_deadline(ctx.pid, ctx.instance_generation, Some(d));
             #[cfg(feature = "m9-linux-runtime-self-test")]
@@ -488,7 +502,7 @@ fn deadline_due(deadline: Deadline) -> bool {
 
 fn write_remaining_timespec(ptr: u64, deadline: Deadline) -> Result<(), LinuxErrno> {
     let Deadline::MonotonicNs(deadline_ns) = deadline;
-    let ts = timespec_from_remaining_ns(deadline_ns, monotonic_ns())?;
+    let ts = timespec_from_span(span_from_remaining_ns(deadline_ns, monotonic_ns()));
     let mut bytes = [0u8; 16];
     bytes[0..8].copy_from_slice(&ts.tv_sec.to_le_bytes());
     bytes[8..16].copy_from_slice(&ts.tv_nsec.to_le_bytes());

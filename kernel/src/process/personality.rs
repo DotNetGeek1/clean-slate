@@ -9,8 +9,13 @@
 //! [`current_execution_personality`] so overlapping native/Linux syscall
 //! numbers (e.g. native `READ_U64 = 1` vs Linux `write = 1`) stay unambiguous.
 
+use core::sync::atomic::{AtomicPtr, Ordering};
+
+use clean_slate_service_lifecycle::InstanceGeneration;
+
 use super::current_process_id;
 use super::process_registry_mut;
+use crate::sched::wait::WaitOutcome;
 
 /// Trusted ABI personality for a userspace process.
 ///
@@ -89,6 +94,86 @@ pub(crate) fn execution_personality_for_pid(
 pub(crate) fn current_execution_personality() -> Result<ExecutionPersonality, &'static str> {
     let pid = current_process_id()?;
     execution_personality_for_pid(pid)
+}
+
+/// What generic kernel code asks of a syscall personality (#439). The scheduler, the port
+/// engine and the dispatcher call the `on_*` functions below and never name a personality;
+/// a personality registers one table at boot with [`register_personality_hooks`].
+///
+/// With no table registered each call does nothing: then no process of another personality
+/// exists, so there is no per-process state to restore, no restartable wait of its own to
+/// complete and no waiter to wake.
+pub(crate) struct PersonalityHooks {
+    /// A user thread of `pid` (live instance `generation`) is about to run: make its
+    /// per-process CPU state live. Called on every user dispatch, native ones included.
+    pub(crate) user_dispatch: fn(pid: u64, generation: InstanceGeneration),
+    /// A thread of `pid` blocked in syscall `nr` with a restart resume is leaving its wait with
+    /// `outcome`. Called for every such resume, native ones included.
+    pub(crate) restartable_wait_resumed: fn(pid: u64, nr: u64, outcome: WaitOutcome),
+    /// A port connection got an event, so a stream may have become ready: waiters that watch
+    /// stream readiness check again. Over-waking is harmless.
+    pub(crate) stream_event: fn(),
+}
+
+/// The registered table; null until [`register_personality_hooks`].
+static PERSONALITY_HOOKS: AtomicPtr<PersonalityHooks> = AtomicPtr::new(core::ptr::null_mut());
+
+/// Installs `hooks` for the rest of the boot. Called once, before any process runs.
+#[cfg_attr(
+    any(
+        test,
+        feature = "m1-self-test",
+        feature = "m2-double-fault-self-test",
+        feature = "m2-timer-self-test"
+    ),
+    allow(dead_code)
+)]
+pub(crate) fn register_personality_hooks(hooks: &'static PersonalityHooks) {
+    PERSONALITY_HOOKS.store(core::ptr::from_ref(hooks).cast_mut(), Ordering::Release);
+}
+
+fn personality_hooks() -> Option<&'static PersonalityHooks> {
+    // SAFETY: the pointer is null or came from a `&'static PersonalityHooks`, never written
+    // through.
+    unsafe { PERSONALITY_HOOKS.load(Ordering::Acquire).as_ref() }
+}
+
+/// See [`PersonalityHooks::user_dispatch`].
+#[cfg_attr(
+    any(
+        feature = "m1-self-test",
+        feature = "m2-double-fault-self-test",
+        feature = "m2-timer-self-test"
+    ),
+    allow(dead_code)
+)]
+pub(crate) fn on_user_dispatch(pid: u64, generation: InstanceGeneration) {
+    if let Some(hooks) = personality_hooks() {
+        (hooks.user_dispatch)(pid, generation);
+    }
+}
+
+/// See [`PersonalityHooks::restartable_wait_resumed`].
+#[cfg_attr(
+    any(
+        feature = "m1-self-test",
+        feature = "m2-double-fault-self-test",
+        feature = "m2-timer-self-test"
+    ),
+    allow(dead_code)
+)]
+pub(crate) fn on_restartable_wait_resumed(pid: u64, nr: u64, outcome: WaitOutcome) {
+    if let Some(hooks) = personality_hooks() {
+        (hooks.restartable_wait_resumed)(pid, nr, outcome);
+    }
+}
+
+/// See [`PersonalityHooks::stream_event`].
+#[cfg_attr(not(clean_slate_system_init), allow(dead_code))]
+pub(crate) fn on_stream_event() {
+    if let Some(hooks) = personality_hooks() {
+        (hooks.stream_event)();
+    }
 }
 
 #[cfg(test)]

@@ -336,6 +336,14 @@ fn report_kernel_write_xor_execute(installed: &KernelRootInstall) -> Result<(), 
 
 #[allow(unreachable_code)]
 fn run_inner() -> Result<(), &'static str> {
+    // Before any process runs: the scheduler and the port engine reach the Linux personality
+    // only through these hooks (#439).
+    #[cfg(not(any(
+        feature = "m1-self-test",
+        feature = "m2-double-fault-self-test",
+        feature = "m2-timer-self-test"
+    )))]
+    crate::syscall::linux::register_personality();
     let mut reserved_ranges = collect_reserved_ranges_from_firmware()?;
     crate::interrupt::acpi::capture_acpi_from_firmware();
     let boot_framebuffer = gop::capture_boot_framebuffer();
