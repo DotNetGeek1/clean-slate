@@ -3,9 +3,17 @@
 use crate::audit::{AuditEvent, AuditKind, AuditSink};
 use crate::{HolderId, ResourceClass, Rights};
 
-/// Most records one holder ([`AuditEvent::charged_holder`]) may have in the ring at once
-/// (#219). The kernel's own records, granted to or revoking the kernel, share one budget.
+/// Most ordinary records one holder ([`AuditEvent::charged_holder`]) may have in the ring at
+/// once (#219). The kernel's own records, granted to or revoking the kernel, share one budget.
+/// Privacy-ledger records are counted apart, against [`AUDIT_LEDGER_BUDGET`].
 pub const AUDIT_HOLDER_BUDGET: usize = 16;
+
+/// Most privacy-ledger records ([`AuditEvent::is_ledger_record`]) one holder may have in the
+/// ring at once (#432). A separate budget, so a busy app's own object uses between two drains
+/// of the audit service displace only its older ordinary records, never its ledger records;
+/// and still a bound, so an app (or a service reporting on its behalf) cannot flood the ring
+/// with them. One holder holds at most `AUDIT_HOLDER_BUDGET + AUDIT_LEDGER_BUDGET` records.
+pub const AUDIT_LEDGER_BUDGET: usize = 8;
 
 /// Where [`BoundedAuditLog::record_event`] put an event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,10 +27,14 @@ pub enum Recorded {
 /// Fixed-capacity log of [`AuditEvent`] records with contiguous kernel-assigned sequences,
 /// held in sequence order.
 ///
-/// A new record always goes in. To make room, a holder that already has
-/// [`AUDIT_HOLDER_BUDGET`] records loses its own oldest; otherwise, when the log is full,
-/// the oldest record overall goes. So a holder flooding the log only ever displaces its
-/// own records once it is at its budget, and cannot push out another holder's.
+/// Records come in two lanes: privacy-ledger records ([`AuditEvent::is_ledger_record`]) and
+/// ordinary ones. Each holder has a budget in each lane ([`AUDIT_LEDGER_BUDGET`],
+/// [`AUDIT_HOLDER_BUDGET`]). A new record always goes in. To make room, a holder that
+/// already has its budget of records in the new record's lane loses its own oldest record in
+/// that lane; otherwise, when the log is full, the oldest ordinary record overall goes (the
+/// oldest record when all are ledger records). So a holder flooding the log only ever
+/// displaces its own records once it is at its budget, cannot push out another holder's,
+/// and cannot push out its own ledger records with ordinary uses (#432).
 ///
 /// An allowed use identical to the same holder's newest record, which no reader has been
 /// handed yet ([`Self::mark_read`]), is merged into it: the record's `count` becomes the
@@ -44,6 +56,7 @@ pub struct BoundedAuditLog<const N: usize> {
     /// Of [Self::dropped], the records a full log aged out (rather than a holder's own oldest).
     aged_out: u64,
     holder_budget: usize,
+    ledger_budget: usize,
     /// Highest sequence handed to a reader; records at or below it are merged into only by a
     /// repeat of a read of this log (see `is_log_read`).
     read_through: u64,
@@ -55,6 +68,11 @@ impl<const N: usize> BoundedAuditLog<N> {
     }
 
     pub const fn with_holder_budget(holder_budget: usize) -> Self {
+        Self::with_budgets(holder_budget, AUDIT_LEDGER_BUDGET)
+    }
+
+    /// A log with `holder_budget` ordinary and `ledger_budget` ledger records per holder.
+    pub const fn with_budgets(holder_budget: usize, ledger_budget: usize) -> Self {
         Self {
             events: [AuditEvent::EMPTY; N],
             len: 0,
@@ -62,6 +80,7 @@ impl<const N: usize> BoundedAuditLog<N> {
             dropped: 0,
             aged_out: 0,
             holder_budget,
+            ledger_budget,
             read_through: 0,
         }
     }
@@ -70,11 +89,26 @@ impl<const N: usize> BoundedAuditLog<N> {
         self.holder_budget
     }
 
-    /// Records in the log charged to `holder`.
+    pub const fn ledger_budget(&self) -> usize {
+        self.ledger_budget
+    }
+
+    /// Ordinary records in the log charged to `holder`: the ones [`AUDIT_HOLDER_BUDGET`]
+    /// bounds. Its ledger records are [`Self::ledger_held_by`].
     pub fn held_by(&self, holder: HolderId) -> usize {
+        self.held_in_lane(holder, false)
+    }
+
+    /// Privacy-ledger records in the log charged to `holder` (bounded by
+    /// [`AUDIT_LEDGER_BUDGET`]).
+    pub fn ledger_held_by(&self, holder: HolderId) -> usize {
+        self.held_in_lane(holder, true)
+    }
+
+    fn held_in_lane(&self, holder: HolderId, ledger: bool) -> usize {
         self.held()
             .iter()
-            .filter(|event| event.charged_holder() == holder)
+            .filter(|event| event.charged_holder() == holder && event.is_ledger_record() == ledger)
             .count()
     }
 
@@ -108,16 +142,29 @@ impl<const N: usize> BoundedAuditLog<N> {
         }
         event.sequence = self.next_sequence;
         self.next_sequence += 1;
-        if self.held_by(holder) >= self.holder_budget {
+        let ledger = event.is_ledger_record();
+        let budget = if ledger {
+            self.ledger_budget
+        } else {
+            self.holder_budget
+        };
+        if self.held_in_lane(holder, ledger) >= budget {
             let oldest_of_holder = self
                 .held()
                 .iter()
-                .position(|held| held.charged_holder() == holder)
+                .position(|held| {
+                    held.charged_holder() == holder && held.is_ledger_record() == ledger
+                })
                 .expect("a holder at its budget has a record");
             self.evict(oldest_of_holder);
         } else if self.len == N {
+            let oldest_ordinary = self
+                .held()
+                .iter()
+                .position(|held| !held.is_ledger_record())
+                .unwrap_or(0);
             self.aged_out += 1;
-            self.evict(0);
+            self.evict(oldest_ordinary);
         }
         self.events[self.len] = event;
         self.len += 1;
@@ -813,11 +860,121 @@ mod tests {
         for port in 0..100 {
             log.record(net_access(1, 1000 + port));
         }
-        assert_eq!(log.held_by(HolderId(1)), AUDIT_HOLDER_BUDGET);
+        assert_eq!(log.ledger_held_by(HolderId(1)), AUDIT_LEDGER_BUDGET);
+        assert_eq!(log.held_by(HolderId(1)), 0);
         for actor in 2..6 {
-            assert_eq!(log.held_by(HolderId(actor)), 2);
+            assert_eq!(log.held_by(HolderId(actor)), 1);
+            assert_eq!(log.ledger_held_by(HolderId(actor)), 1);
         }
         assert_eq!(log.aged_out(), 0);
+        assert_eq!(log.dropped(), 100 - AUDIT_LEDGER_BUDGET as u64);
+    }
+
+    fn file_access(actor: u64, object: u64) -> AuditEvent {
+        crate::AccessRecord::new(
+            HolderId(actor),
+            0x5400,
+            ResourceClass::PersistentObject,
+            object,
+            Rights::WRITE,
+            1,
+        )
+        .into_event()
+    }
+
+    fn net_refusal(actor: u64) -> AuditEvent {
+        AuditEvent::new(
+            AuditKind::Authorize,
+            HolderId(actor),
+            ResourceRef {
+                class: ResourceClass::Network,
+                id: 0x50_0a4d_0032,
+                instance_generation: 0,
+            },
+            Rights::NET_CONNECT,
+        )
+        .refused(crate::audit::PolicyRefusal::DestinationDenied)
+    }
+
+    #[test]
+    fn ledger_records_are_access_records_and_destination_refusals() {
+        assert!(net_access(1, 80).is_ledger_record());
+        assert!(file_access(1, 0x4D_0001).is_ledger_record());
+        let refused_file = file_access(1, 0x99).with_result(Err(CapabilityError::WrongResource));
+        assert!(refused_file.is_ledger_record());
+        assert!(net_refusal(1).is_ledger_record());
+        assert!(!use_event(1).is_ledger_record());
+        assert!(!allowed_use(1, 0).is_ledger_record());
+        let other_refusal = net_refusal(1).refused(crate::audit::PolicyRefusal::StaleTarget);
+        assert!(!other_refusal.is_ledger_record());
+    }
+
+    /// #432: an app at its object-record budget keeps its access records when its own
+    /// object uses keep coming between two drains.
+    #[test]
+    fn a_busy_app_keeps_its_newest_access_records() {
+        let mut log = BoundedAuditLog::<64>::new();
+        let app = HolderId(7);
+        log.record(net_access(7, 443));
+        log.record(net_refusal(7));
+        for object in 0..3 {
+            log.record(file_access(7, 0x4D_0001 + object));
+        }
+        // A burst of object writes, each a distinct (unmerged) use.
+        for _ in 0..100 {
+            log.record(use_event(7));
+        }
+        assert_eq!(log.held_by(app), AUDIT_HOLDER_BUDGET);
+        assert_eq!(log.ledger_held_by(app), 5, "every ledger record kept");
+        assert_eq!(log.aged_out(), 0);
         assert_eq!(log.dropped(), 100 - AUDIT_HOLDER_BUDGET as u64);
+        let mut buf = [AuditEvent::EMPTY; 32];
+        let (count, _) = log.read_from(1, &mut buf);
+        let kept: alloc::vec::Vec<u64> = buf[..count]
+            .iter()
+            .filter(|event| event.is_ledger_record())
+            .map(|event| event.sequence)
+            .collect();
+        assert_eq!(kept, [1, 2, 3, 4, 5]);
+        // The ordinary records it lost are still reported, as one gap.
+        assert_eq!(
+            buf[5],
+            AuditEvent::lost(6, 100 - AUDIT_HOLDER_BUDGET as u64)
+        );
+    }
+
+    /// The ledger lane is bounded too: past its budget an app loses its own oldest ledger
+    /// records (reported lost), never its ordinary ones or anyone else's.
+    #[test]
+    fn ledger_records_past_their_budget_displace_only_older_ledger_records() {
+        let mut log = BoundedAuditLog::<64>::with_budgets(4, 2);
+        log.record(use_event(1));
+        log.record(use_event(2));
+        for object in 0..5 {
+            log.record(file_access(2, object));
+        }
+        assert_eq!(log.held_by(HolderId(2)), 1);
+        assert_eq!(log.ledger_held_by(HolderId(2)), 2);
+        assert_eq!(log.dropped(), 3);
+        assert_eq!(sequences(&log), [1, 2, u64::MAX - 3, 6, 7]);
+    }
+
+    /// A full log ages out the oldest ordinary record before any ledger record.
+    #[test]
+    fn a_full_log_ages_out_ordinary_records_before_ledger_records() {
+        let mut log = BoundedAuditLog::<4>::with_budgets(4, 4);
+        log.record(file_access(1, 0));
+        log.record(use_event(2));
+        log.record(file_access(3, 0));
+        log.record(use_event(4));
+        log.record(use_event(5));
+        assert_eq!(log.aged_out(), 1);
+        assert_eq!(sequences(&log), [1, u64::MAX - 1, 3, 4, 5]);
+        // All ledger records: the oldest goes, still reported.
+        let mut log = BoundedAuditLog::<2>::with_budgets(4, 4);
+        for actor in 1..=3 {
+            log.record(file_access(actor, 0));
+        }
+        assert_eq!(sequences(&log), [u64::MAX - 1, 2, 3]);
     }
 }

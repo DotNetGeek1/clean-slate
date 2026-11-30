@@ -103,9 +103,9 @@ fn check_refused(segment: &str, shell: u64) -> Result<(), String> {
 }
 
 /// The audit service drained a record of the shell's that `what` describes: its line
-/// `[ADT ] #<seq> <shell> <what…>` is in `segment`. The kernel's ring keeps at most 16
-/// records per process between the service's once-a-second drains, so the lane waits for each
-/// record it later reads back before the shell makes more.
+/// `[ADT ] #<seq> <shell> <what…>` is in `segment`. The lane checks each record it later reads
+/// back reached the audit service. (Ledger records have their own per-process ring budget
+/// since #432, so the shell's object uses no longer push them out before a drain.)
 fn drained(segment: &str, shell: u64, what: &[&str]) -> Result<(), String> {
     let actor = format!(" {shell} ");
     let found = segment.lines().any(|line| {
