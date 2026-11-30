@@ -179,7 +179,7 @@ macro_rules! entry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clean_slate_native_abi::desktop::CONSOLE_LINE_BYTES;
+    use clean_slate_native_abi::desktop::{CONSOLE_LINE_BYTES, NO_APP_STATE};
     use clean_slate_native_abi::spawn::SpawnGrants;
     use std::boxed::Box;
     use std::sync::Mutex;
@@ -217,6 +217,8 @@ mod tests {
             tier: 0,
             home_handle: u64::MAX,
             home_directory_id: u64::MAX,
+            state_handle: NO_APP_STATE,
+            state_directory_id: NO_APP_STATE,
         }));
         run(page, |launch: &DesktopLaunchPage| {
             assert_eq!(launch.graphics_resource_id, 5);

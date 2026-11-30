@@ -799,14 +799,21 @@ fn terminal_rows_hold_the_session_grants() {
 #[test]
 fn every_row_fits_inits_dependency_list() {
     use clean_slate_service_lifecycle::MAX_INLINE_DEPENDENCIES;
-    for manifest in [
+    let native = [
         SYSTEM_MANIFEST,
-        BUSYBOX_SYSTEM_MANIFEST,
         SYSTEM_DESKTOP_MANIFEST,
-        BUSYBOX_DESKTOP_MANIFEST,
         SYSTEM_TERMINAL_DESKTOP_MANIFEST,
+    ];
+    // The BusyBox tables exist only with the Linux personality (#441).
+    #[cfg(feature = "linux-personality")]
+    let linux = [
+        BUSYBOX_SYSTEM_MANIFEST,
+        BUSYBOX_DESKTOP_MANIFEST,
         BUSYBOX_TERMINAL_DESKTOP_MANIFEST,
-    ] {
+    ];
+    #[cfg(not(feature = "linux-personality"))]
+    let linux: [&[ServiceSpec]; 0] = [];
+    for manifest in native.into_iter().chain(linux) {
         for row in manifest {
             assert!(
                 row.depends_on.len() <= MAX_INLINE_DEPENDENCIES,
