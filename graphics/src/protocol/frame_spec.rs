@@ -155,6 +155,16 @@ pub static REQUEST_SPECS: &[OpcodeSpec] = &[
         object: ObjectRule::MustBeZero,
         pads: &[(14, 64)],
     },
+    OpcodeSpec {
+        opcode: super::OP_CLIPBOARD_OFFER,
+        object: ObjectRule::MustBeZero,
+        pads: &[(20, 64)],
+    },
+    OpcodeSpec {
+        opcode: super::OP_CLIPBOARD_OFFER_DATA,
+        object: ObjectRule::MustBeZero,
+        pads: &[(21, 24)],
+    },
 ];
 
 /// Event opcode layout (§3.3).
@@ -293,6 +303,21 @@ pub static EVENT_SPECS: &[OpcodeSpec] = &[
         opcode: super::OP_OUTPUT_CHANGED,
         object: ObjectRule::MustBeZero,
         pads: &[(12, 24), (41, 42), (56, 64)],
+    },
+    OpcodeSpec {
+        opcode: super::OP_CLIPBOARD_REQUEST,
+        object: ObjectRule::MustBeZero,
+        pads: &[(17, 64)],
+    },
+    OpcodeSpec {
+        opcode: super::OP_CLIPBOARD_PASTE,
+        object: ObjectRule::MustBeZero,
+        pads: &[(20, 64)],
+    },
+    OpcodeSpec {
+        opcode: super::OP_CLIPBOARD_DATA,
+        object: ObjectRule::MustBeZero,
+        pads: &[(21, 24)],
     },
 ];
 

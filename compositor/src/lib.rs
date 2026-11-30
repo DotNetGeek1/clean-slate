@@ -27,6 +27,7 @@
 
 pub mod backend;
 pub mod client;
+pub mod clipboard;
 pub mod compose;
 pub mod compositor;
 pub mod diag;

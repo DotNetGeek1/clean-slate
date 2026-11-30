@@ -270,6 +270,7 @@ impl<P: WindowPolicy> Compositor<P> {
         }
         self.wm.focus = new;
         self.repeater.stop();
+        self.clipboard.focus_changed(new.map(|key| key.connection));
         if let Some(old) = old {
             self.post_event(old.connection, Event::KeyboardFocus { surface: None });
             self.send_activation(old, false);
@@ -667,6 +668,9 @@ impl<P: WindowPolicy> Compositor<P> {
                 );
                 if text_input && state == KeyState::Pressed {
                     self.post_text(focus.connection, serial, time_ns, usage, modifiers);
+                }
+                if state == KeyState::Pressed {
+                    self.clipboard_key(focus.connection, serial, usage, modifiers);
                 }
             }
             SeatEvent::ModifiersChanged { modifiers } => {

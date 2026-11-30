@@ -6,6 +6,9 @@
 //!   model edits, and reports Ctrl-S to the caller.
 //! - [`EditorView`] paints the visible lines with the design tokens, keeps the cursor on
 //!   screen, maps pointer positions to text positions and reports the cursor's rect.
+//! - [`Editor::copy`], [`Editor::cut`] and [`Editor::paste`] are the clipboard operations
+//!   (#457). The editor never talks to the compositor: the app answers the compositor's
+//!   `ClipboardRequest` with `copy` (or `cut`) and feeds a completed paste to `paste`.
 //!
 //! The crate stays allocation-free: the caller hands the editor one byte arena of
 //! [`Limits::arena_bytes`] bytes (a `Vec<u8>` or `Box<[u8]>` in an app with a heap, an array
@@ -343,6 +346,35 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Editor<S> {
         }
         let end = self.word_right(self.cursor);
         self.delete_range(self.cursor..end)
+    }
+
+    // ---- clipboard (#457) ------------------------------------------------------------------
+
+    /// The selected text, for a copy; empty when nothing is selected. Changes nothing.
+    pub fn copy(&self) -> &str {
+        self.selected_text()
+    }
+
+    /// Cut: hands the selected text to `take` (to offer it to the clipboard), then deletes it
+    /// as one undo step. With nothing selected, `take` is not called and nothing changes;
+    /// returns whether anything was cut.
+    pub fn cut(&mut self, take: impl FnOnce(&str)) -> bool {
+        let Some(range) = self.selection() else {
+            return false;
+        };
+        take(self.selected_text());
+        self.delete_range(range)
+    }
+
+    /// Paste: inserts `text` at the cursor, replacing the selection, as one undo step (like
+    /// [`Editor::insert`]). A paste that would pass [`Limits::text_bytes`] or
+    /// [`Limits::lines`] is refused whole with [`EditError`] and changes nothing; it is never
+    /// cut short. Pasting nothing changes nothing, so an empty paste keeps the selection.
+    pub fn paste(&mut self, text: &str) -> Result<(), EditError> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        self.insert(text)
     }
 
     fn replace_selection(&mut self, text: &str, typing: bool) -> Result<(), EditError> {

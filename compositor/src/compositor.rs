@@ -36,6 +36,7 @@ use crate::backend::{
     WAKE_REQUESTS,
 };
 use crate::client::{BufferEntry, ClientIdentity, ClientSlot, SurfaceEntry, WindowEntry};
+use crate::clipboard::Clipboard;
 use crate::compose::{self, Decor, Footprint, OpaqueCover, Visual};
 use crate::input::{Hit, Seat};
 use crate::present::{DisplayHealth, PresentTracker};
@@ -47,6 +48,7 @@ use crate::wm::{GrabKind, PlaceRequest, Target, WindowPolicy, Wm, WmHit};
 use clean_slate_graphics::window::WindowTitle;
 use clean_slate_ui::chrome::ChromeState;
 
+mod clipboard;
 mod output;
 mod routing;
 
@@ -177,7 +179,8 @@ const EMPTY_RECT: Rect = Rect {
     height: 0,
 };
 
-/// The compositor. Large (about 220 KB): keep it in static or heap storage.
+/// The compositor. Large (about 270 KB with the clipboard's three 16 KiB buffers): keep it in
+/// static or heap storage.
 pub struct Compositor<P: WindowPolicy> {
     clients: [ClientSlot; MAX_CLIENTS],
     budget: GlobalBudget,
@@ -193,6 +196,9 @@ pub struct Compositor<P: WindowPolicy> {
     trace: InputTrace,
     wm: Wm,
     window_list: WindowList,
+    /// The clipboard (#457): one text item, its owner, the pending offer and the paste being
+    /// delivered.
+    clipboard: Clipboard,
     policy: P,
     config: Config,
     stats: Stats,
@@ -214,6 +220,7 @@ impl<P: WindowPolicy> Compositor<P> {
             trace: InputTrace::new(),
             wm: Wm::new(),
             window_list: WindowList::new(),
+            clipboard: Clipboard::new(),
             policy,
             config,
             stats: Stats {
@@ -447,6 +454,7 @@ impl<P: WindowPolicy> Compositor<P> {
             .clients
             .iter()
             .any(|c| c.is_live() && !c.outbox.is_empty())
+            || self.clipboard.delivery().target().is_some()
         {
             let retry = now_ns.saturating_add(self.config.stall_retry_ns);
             deadline = Some(deadline.map_or(retry, |d| d.min(retry)));
@@ -693,6 +701,16 @@ impl<P: WindowPolicy> Compositor<P> {
                 self.restore(key);
                 self.activate(key);
                 return Ok(());
+            }
+            Request::ClipboardOffer { serial, total } => {
+                return self.clipboard_offer(slot, serial, total);
+            }
+            Request::ClipboardOfferData {
+                serial,
+                offset,
+                chunk,
+            } => {
+                return self.clipboard_offer_data(slot, serial, offset, &chunk);
             }
             Request::SetKeyboardLayout { layout } => {
                 if !self.clients[slot]
@@ -961,7 +979,9 @@ impl<P: WindowPolicy> Compositor<P> {
             Request::BeginMove { .. }
             | Request::BeginResize { .. }
             | Request::ActivateWindow { .. }
-            | Request::SetKeyboardLayout { .. } => Ok(()),
+            | Request::SetKeyboardLayout { .. }
+            | Request::ClipboardOffer { .. }
+            | Request::ClipboardOfferData { .. } => Ok(()),
             Request::AckConfigure { window, serial } => {
                 client.objects.window_mut(window)?.configure.ack(serial)?;
                 resend_wanted(client, window);
@@ -1034,12 +1054,15 @@ impl<P: WindowPolicy> Compositor<P> {
             damage,
             needs_composite,
             stats,
+            clipboard,
             ..
         } = self;
         let client = &mut clients[slot];
         let Some(identity) = client.identity else {
             return;
         };
+        // The clipboard is cleared when the connection that set it goes (#457).
+        clipboard.connection_closed(identity.connection);
         for id in client.registered.iter().flatten() {
             if let Ok(entry) = client.objects.buffer(*id) {
                 io.buffers.unmap(entry.mapping);
@@ -1080,6 +1103,12 @@ impl<P: WindowPolicy> Compositor<P> {
                         break;
                     }
                 }
+            }
+            if !gone && !stalled {
+                gone = matches!(
+                    self.stream_paste(identity.connection, io),
+                    clipboard::Streamed::Gone
+                );
             }
             if gone {
                 self.teardown(slot, None, io);
