@@ -1,0 +1,1459 @@
+//! The manifest's host tests.
+
+use super::table::{grant_supported_by_image, grants_directory_before};
+use super::*;
+use crate::init_bootstrap::{DESKTOP_MODE_FRAMEBUFFER, DESKTOP_MODE_VIRTIO_GPU};
+use crate::STORAGE_SERVICE_MODE_PERSISTENCE;
+use crate::{
+    AUDIT_SERVICE_ID, COMPOSITOR_SERVICE_ID, CONSOLE_SERVICE_ID, DESKTOP_SHELL_SERVICE_ID,
+    DOCUMENTS_SERVICE_ID, MONITOR_SERVICE_ID, NETWORK_SERVICE_ID, NETWORK_SERVICE_MODE_ACCEPTANCE,
+    PLAYGROUND_SERVICE_ID, STORAGE_SERVICE_ID, STORAGE_SERVICE_MODE_OBJECT_SERVICE,
+    SYSTEM_SHELL_SERVICE_ID, TERMINAL_SERVICE_ID, TERMINAL_SHELL_SERVICE_ID,
+};
+use clean_slate_capability::{HOLDER_SLOT_QUOTA, MAX_SLOT_ALLOWANCE};
+use clean_slate_graphics::limits::MAX_REGISTERED_BUFFERS;
+use clean_slate_native_abi::memory::NATIVE_MEMORY_MAX_BUDGET_PAGES;
+use clean_slate_service_lifecycle::ServiceId;
+
+const fn row(id: u32, image: ServiceImage, grants: &'static [Grant]) -> ServiceSpec {
+    ServiceSpec {
+        id: ServiceId(id),
+        image,
+        mode: 0,
+        grants,
+        restart: RestartSpec::Never,
+        depends_on: &[],
+        slot_allowance: None,
+        memory_pages: 0,
+        launch_name: None,
+        start: Start::AtBoot,
+        liveness: Liveness::Off,
+    }
+}
+
+#[test]
+fn only_the_console_row_declares_a_liveness_period() {
+    for spec in SYSTEM_TERMINAL_DESKTOP_MANIFEST {
+        let expected = (spec.id == CONSOLE_SERVICE_ID).then_some(CONSOLE_LIVENESS_PERIOD_NS);
+        assert_eq!(spec.liveness.period_ns(), expected, "{:?}", spec.id);
+    }
+}
+
+#[test]
+fn a_liveness_period_must_be_long_enough_and_on_a_native_row() {
+    let mut spec = row(7, ServiceImage::Console, &[]);
+    spec.liveness = Liveness::Period {
+        period_ns: MIN_LIVENESS_PERIOD_NS,
+    };
+    assert_eq!(validate_manifest(&[spec]), Ok(()));
+    spec.liveness = Liveness::Period {
+        period_ns: MIN_LIVENESS_PERIOD_NS - 1,
+    };
+    assert_eq!(
+        validate_manifest(&[spec]),
+        Err(ManifestError::LivenessOutOfRange { row: 0 })
+    );
+    let mut linux = row(7, ServiceImage::LinuxShell, &[]);
+    linux.liveness = Liveness::Period {
+        period_ns: CONSOLE_LIVENESS_PERIOD_NS,
+    };
+    assert_eq!(
+        validate_manifest(&[linux]),
+        Err(ManifestError::LivenessOutOfRange { row: 0 })
+    );
+}
+
+#[test]
+fn only_the_compositor_row_carries_a_slot_allowance() {
+    for spec in SYSTEM_TERMINAL_DESKTOP_MANIFEST {
+        let expected = (spec.id == COMPOSITOR_SERVICE_ID).then_some(24);
+        assert_eq!(spec.slot_allowance, expected, "{:?}", spec.id);
+    }
+    assert_eq!(
+        COMPOSITOR_SLOT_ALLOWANCE,
+        COMPOSITOR_SERVICE_SPEC.grants.len() + MAX_REGISTERED_BUFFERS + 4
+    );
+}
+
+#[test]
+fn the_native_apps_have_a_heap_and_nothing_else_does() {
+    // One heap chunk (`clean_slate_runtime::heap::CHUNK_PAGES`).
+    const CHUNK_PAGES: u64 = 16;
+    for spec in SYSTEM_TERMINAL_DESKTOP_MANIFEST {
+        let app = [
+            DESKTOP_SHELL_SERVICE_ID,
+            PLAYGROUND_SERVICE_ID,
+            TERMINAL_SERVICE_ID,
+            SYSTEM_SHELL_SERVICE_ID,
+            TERMINAL_SHELL_SERVICE_ID,
+            DOCUMENTS_SERVICE_ID,
+        ]
+        .contains(&spec.id);
+        if app {
+            assert!(spec.memory_pages >= CHUNK_PAGES, "{:?}", spec.id);
+        } else {
+            assert_eq!(spec.memory_pages, 0, "{:?}", spec.id);
+        }
+    }
+    assert_eq!(validate_manifest(SYSTEM_TERMINAL_DESKTOP_MANIFEST), Ok(()));
+}
+
+#[test]
+fn validation_bounds_each_memory_budget() {
+    let mut spec = row(7, ServiceImage::Playground, &[]);
+    spec.memory_pages = NATIVE_MEMORY_MAX_BUDGET_PAGES;
+    assert_eq!(validate_manifest(&[spec]), Ok(()));
+    spec.memory_pages = NATIVE_MEMORY_MAX_BUDGET_PAGES + 1;
+    assert_eq!(
+        validate_manifest(&[spec]),
+        Err(ManifestError::MemoryBudgetOutOfRange { row: 0 })
+    );
+    let mut linux = row(7, ServiceImage::LinuxShell, &[]);
+    linux.memory_pages = 1;
+    assert_eq!(
+        validate_manifest(&[linux]),
+        Err(ManifestError::MemoryBudgetOutOfRange { row: 0 })
+    );
+}
+
+#[test]
+fn validation_bounds_each_slot_allowance() {
+    for refused in [0, HOLDER_SLOT_QUOTA, MAX_SLOT_ALLOWANCE + 1] {
+        let mut spec = row(7, ServiceImage::ImmediateExit, &[]);
+        spec.slot_allowance = Some(refused);
+        assert_eq!(
+            validate_manifest(&[spec]),
+            Err(ManifestError::SlotAllowanceOutOfRange { row: 0 }),
+            "{refused}"
+        );
+    }
+    let mut spec = row(7, ServiceImage::ImmediateExit, &[]);
+    spec.slot_allowance = Some(MAX_SLOT_ALLOWANCE);
+    assert_eq!(validate_manifest(&[spec]), Ok(()));
+}
+
+#[test]
+fn validation_bounds_the_allowances_together() {
+    let rows: Vec<ServiceSpec> = (1..=5)
+        .map(|id| {
+            let mut spec = row(id, ServiceImage::ImmediateExit, &[]);
+            spec.slot_allowance = Some(MAX_SLOT_ALLOWANCE);
+            spec
+        })
+        .collect();
+    assert_eq!(validate_manifest(&rows[..4]), Ok(()));
+    assert_eq!(
+        validate_manifest(&rows),
+        Err(ManifestError::SlotAllowancesExceedTable { row: 4 }),
+        "five rows of 32 exceed the 128-slot table"
+    );
+}
+
+#[test]
+fn system_manifest_declares_storage_network_console_shell_then_audit() {
+    let ids: Vec<u32> = SYSTEM_MANIFEST.iter().map(|spec| spec.id.0).collect();
+    assert_eq!(ids, [0x5100, 0x5200, 0x5600, 0x5400, 0x5500]);
+    assert_eq!(validate_manifest(SYSTEM_MANIFEST), Ok(()));
+}
+
+#[test]
+fn the_audit_row_reads_the_log_prints_and_persists_and_depends_on_storage() {
+    let audit = find_service(SYSTEM_MANIFEST, AUDIT_SERVICE_ID).unwrap();
+    assert_eq!(audit.image, ServiceImage::Audit);
+    assert_eq!(
+        audit.grants,
+        [
+            Grant::AuditReader,
+            Grant::Console,
+            Grant::AuditStore,
+            Grant::LedgerService
+        ]
+    );
+    assert_eq!(audit.depends_on, [STORAGE_SERVICE_ID]);
+    assert_eq!(audit.restart, STORAGE_SERVICE_SPEC.restart);
+    assert_eq!(audit.slot_allowance, None);
+    assert!(!ServiceImage::Audit.is_linux());
+    assert!(!ServiceImage::Audit.is_desktop());
+    assert!(SYSTEM_MANIFEST
+        .iter()
+        .filter(|spec| spec.id != AUDIT_SERVICE_ID)
+        .all(|spec| !spec.grants(Grant::AuditReader)));
+}
+
+/// #410: only the audit image serves the ledger, once per manifest, and only native
+/// apps (not the system services, not Linux rows) may read it.
+#[test]
+fn the_ledger_is_served_by_the_audit_row_and_read_by_native_apps() {
+    assert!(SYSTEM_MANIFEST
+        .iter()
+        .chain(SYSTEM_DESKTOP_MANIFEST)
+        .filter(|spec| spec.grants(Grant::LedgerService))
+        .all(|spec| spec.image == ServiceImage::Audit));
+    for image in [
+        ServiceImage::Monitor,
+        ServiceImage::NativeShell,
+        ServiceImage::Playground,
+    ] {
+        assert!(
+            grant_supported_by_image(Grant::LedgerReader, image),
+            "{image:?}"
+        );
+        assert!(
+            !grant_supported_by_image(Grant::LedgerService, image),
+            "{image:?}"
+        );
+    }
+    for image in [
+        ServiceImage::Audit,
+        ServiceImage::Storage,
+        ServiceImage::Network,
+        ServiceImage::Console,
+        ServiceImage::LinuxShell,
+    ] {
+        assert!(
+            !grant_supported_by_image(Grant::LedgerReader, image),
+            "{image:?}"
+        );
+    }
+    let mut second = AUDIT_SERVICE_SPEC;
+    second.id = ServiceId(0x5501);
+    second.grants = &[Grant::Console, Grant::LedgerService];
+    let rows = [STORAGE_SERVICE_SPEC, AUDIT_SERVICE_SPEC, second];
+    assert_eq!(
+        validate_manifest(&rows),
+        Err(ManifestError::DuplicateExclusiveGrant { row: 2 })
+    );
+}
+
+#[test]
+fn only_the_audit_image_may_read_the_log_and_it_holds_nothing_else_native() {
+    for image in [
+        ServiceImage::Storage,
+        ServiceImage::Network,
+        ServiceImage::LinuxShell,
+        ServiceImage::Compositor,
+        ServiceImage::DesktopShell,
+        ServiceImage::Playground,
+        ServiceImage::M6Fixture,
+    ] {
+        let rows = [row(7, image, &[Grant::AuditReader])];
+        assert_eq!(
+            validate_manifest(&rows),
+            Err(ManifestError::GrantNotSupportedByImage { row: 0 }),
+            "{image:?}"
+        );
+    }
+    for grant in [
+        Grant::BlockDevice,
+        Grant::NetworkService,
+        Grant::ObjectServiceRole,
+        Grant::ConsoleInput,
+        Grant::TmpObjects,
+        Grant::NetworkClient,
+        Grant::GraphicsPort,
+        Grant::DisplayPresenter,
+        Grant::InputSeat,
+        Grant::GraphicsShellRole,
+        Grant::GraphicsAppRole,
+    ] {
+        assert!(
+            !grant_supported_by_image(grant, ServiceImage::Audit),
+            "{grant:?}"
+        );
+    }
+    assert!(grant_supported_by_image(
+        Grant::Console,
+        ServiceImage::Audit
+    ));
+    assert!(grant_supported_by_image(
+        Grant::AuditReader,
+        ServiceImage::Audit
+    ));
+}
+
+#[test]
+fn shell_row_holds_console_stdin_tmp_network_and_console_client_and_waits_for_storage_and_console()
+{
+    let shell = find_service(BUSYBOX_SYSTEM_MANIFEST, SYSTEM_SHELL_SERVICE_ID).unwrap();
+    assert_eq!(shell.image, ServiceImage::LinuxShell);
+    assert_eq!(shell.mode, 0);
+    assert_eq!(
+        shell.grants,
+        [
+            Grant::Console,
+            Grant::ConsoleInput,
+            Grant::TmpObjects,
+            Grant::NetworkClient,
+            Grant::ConsoleClient
+        ]
+    );
+    assert_eq!(shell.depends_on, [STORAGE_SERVICE_ID, CONSOLE_SERVICE_ID]);
+    assert_eq!(
+        shell.restart,
+        RestartSpec::OnExitUntilUnready {
+            max_attempts: 3,
+            backoff_base_ns: 1_000_000_000,
+            initial_delay_ns: 500_000_000,
+        }
+    );
+}
+
+#[test]
+fn validation_rejects_linux_grants_outside_linux_rows() {
+    for grants in [
+        &[Grant::Console] as &'static [Grant],
+        &[Grant::TmpObjects],
+        &[Grant::NetworkClient],
+    ] {
+        let rows = [row(7, ServiceImage::Network, grants)];
+        assert_eq!(
+            validate_manifest(&rows),
+            Err(ManifestError::GrantNotSupportedByImage { row: 0 })
+        );
+    }
+    let stdin = [row(
+        7,
+        ServiceImage::Storage,
+        &[Grant::Console, Grant::ConsoleInput],
+    )];
+    assert_eq!(
+        validate_manifest(&stdin),
+        Err(ManifestError::GrantNotSupportedByImage { row: 0 })
+    );
+}
+
+#[test]
+fn validation_rejects_native_grants_on_linux_rows() {
+    for grants in [
+        &[Grant::BlockDevice] as &'static [Grant],
+        &[Grant::NetworkService],
+        &[Grant::ObjectServiceRole],
+    ] {
+        let rows = [row(7, ServiceImage::LinuxShell, grants)];
+        assert_eq!(
+            validate_manifest(&rows),
+            Err(ManifestError::GrantNotSupportedByImage { row: 0 })
+        );
+    }
+}
+
+#[test]
+fn validation_requires_console_before_console_input() {
+    let missing = [row(7, ServiceImage::LinuxShell, &[Grant::ConsoleInput])];
+    assert_eq!(
+        validate_manifest(&missing),
+        Err(ManifestError::ConsoleInputWithoutConsole { row: 0 })
+    );
+    let reversed = [row(
+        7,
+        ServiceImage::LinuxShell,
+        &[Grant::ConsoleInput, Grant::Console],
+    )];
+    assert_eq!(
+        validate_manifest(&reversed),
+        Err(ManifestError::ConsoleInputWithoutConsole { row: 0 })
+    );
+    let ordered = [row(
+        7,
+        ServiceImage::LinuxShell,
+        &[Grant::Console, Grant::ConsoleInput],
+    )];
+    assert_eq!(validate_manifest(&ordered), Ok(()));
+}
+
+#[test]
+fn network_stats_needs_the_native_client_before_it() {
+    let alone = [row(7, ServiceImage::NetProbe, &[Grant::NetworkStats])];
+    assert_eq!(
+        validate_manifest(&alone),
+        Err(ManifestError::NetworkStatsWithoutClient { row: 0 })
+    );
+    let reversed = [row(
+        7,
+        ServiceImage::NetProbe,
+        &[Grant::NetworkStats, Grant::NativeNetworkClient],
+    )];
+    assert_eq!(
+        validate_manifest(&reversed),
+        Err(ManifestError::NetworkStatsWithoutClient { row: 0 })
+    );
+    let linux = [row(
+        7,
+        ServiceImage::LinuxShell,
+        &[Grant::NetworkClient, Grant::NetworkStats],
+    )];
+    assert_eq!(
+        validate_manifest(&linux),
+        Err(ManifestError::GrantNotSupportedByImage { row: 0 })
+    );
+    let ordered = [row(
+        7,
+        ServiceImage::NetProbe,
+        &[Grant::NativeNetworkClient, Grant::NetworkStats],
+    )];
+    assert_eq!(validate_manifest(&ordered), Ok(()));
+}
+
+#[test]
+fn launcher_power_needs_the_launcher_client_before_it() {
+    let alone = [row(7, ServiceImage::NativeShell, &[Grant::LauncherPower])];
+    assert_eq!(
+        validate_manifest(&alone),
+        Err(ManifestError::LauncherPowerWithoutClient { row: 0 })
+    );
+    let reversed = [row(
+        7,
+        ServiceImage::NativeShell,
+        &[Grant::LauncherPower, Grant::LauncherClient],
+    )];
+    assert_eq!(
+        validate_manifest(&reversed),
+        Err(ManifestError::LauncherPowerWithoutClient { row: 0 })
+    );
+    let app = [row(
+        7,
+        ServiceImage::NetProbe,
+        &[Grant::LauncherClient, Grant::LauncherPower],
+    )];
+    assert_eq!(
+        validate_manifest(&app),
+        Err(ManifestError::GrantNotSupportedByImage { row: 0 })
+    );
+    let ordered = [row(
+        7,
+        ServiceImage::NativeShell,
+        &[Grant::LauncherClient, Grant::LauncherPower],
+    )];
+    assert_eq!(validate_manifest(&ordered), Ok(()));
+}
+
+#[test]
+fn system_observer_is_native_only() {
+    let native = [row(7, ServiceImage::NetProbe, &[Grant::SystemObserver])];
+    assert_eq!(validate_manifest(&native), Ok(()));
+    let linux = [row(7, ServiceImage::LinuxShell, &[Grant::SystemObserver])];
+    assert_eq!(
+        validate_manifest(&linux),
+        Err(ManifestError::GrantNotSupportedByImage { row: 0 })
+    );
+}
+
+#[test]
+fn process_names_prefer_the_launch_name() {
+    assert_eq!(TERMINAL_SERVICE_SPEC.process_name(), "terminal");
+    assert_eq!(COMPOSITOR_SERVICE_SPEC.process_name(), "compositor");
+    assert_eq!(BUSYBOX_TERMINAL_SHELL_SPEC.process_name(), "shell");
+    assert_eq!(TERMINAL_SHELL_SPEC.process_name(), "nsh");
+    for spec in SYSTEM_TERMINAL_DESKTOP_MANIFEST {
+        let name = spec.process_name();
+        assert!(
+            !name.is_empty() && name.len() <= clean_slate_native_abi::resources::PROCESS_NAME_MAX
+        );
+    }
+}
+
+#[test]
+fn only_the_linux_images_are_linux() {
+    assert!(ServiceImage::LinuxShell.is_linux());
+    assert!(ServiceImage::LinuxHello.is_linux());
+    assert!(!ServiceImage::Storage.is_linux());
+    assert!(!ServiceImage::Network.is_linux());
+}
+
+#[test]
+fn system_rows_carry_the_modes_and_grants_lanes_use_today() {
+    let storage = find_service(SYSTEM_MANIFEST, STORAGE_SERVICE_ID).unwrap();
+    assert_eq!(storage.image, ServiceImage::Storage);
+    assert_eq!(storage.mode, STORAGE_SERVICE_MODE_OBJECT_SERVICE);
+    assert_eq!(
+        storage.grants,
+        [Grant::BlockDevice, Grant::ObjectServiceRole]
+    );
+
+    let network = find_service(SYSTEM_MANIFEST, NETWORK_SERVICE_ID).unwrap();
+    assert_eq!(network.image, ServiceImage::Network);
+    assert_eq!(network.mode, NETWORK_SERVICE_MODE_ACCEPTANCE);
+    assert_eq!(network.grants, [Grant::NetworkService]);
+    assert_eq!(network.depends_on, [STORAGE_SERVICE_ID]);
+    assert!(storage.depends_on.is_empty());
+}
+
+#[test]
+fn native_system_rows_restart_three_times_two_seconds_apart() {
+    for spec in [STORAGE_SERVICE_SPEC, NETWORK_SERVICE_SPEC] {
+        assert_eq!(
+            spec.restart,
+            RestartSpec::OnFailure {
+                max_attempts: 3,
+                backoff_base_ns: 2_000_000_000,
+                initial_delay_ns: 2_000_000_000,
+            }
+        );
+    }
+}
+
+#[test]
+fn unknown_service_has_no_row_and_no_grants() {
+    assert_eq!(find_service(SYSTEM_MANIFEST, ServiceId(0x5101)), None);
+    assert!(grants_for(SYSTEM_MANIFEST, ServiceId(0x5101)).is_empty());
+}
+
+#[test]
+fn grants_query_matches_the_row() {
+    assert!(STORAGE_SERVICE_SPEC.grants(Grant::BlockDevice));
+    assert!(STORAGE_SERVICE_SPEC.grants(Grant::ObjectServiceRole));
+    assert!(!STORAGE_SERVICE_SPEC.grants(Grant::NetworkService));
+    assert!(NETWORK_SERVICE_SPEC.grants(Grant::NetworkService));
+    assert!(!NETWORK_SERVICE_SPEC.grants(Grant::BlockDevice));
+}
+
+#[test]
+fn validation_rejects_zero_and_duplicate_ids() {
+    let zero = [row(0, ServiceImage::ImmediateExit, &[])];
+    assert_eq!(
+        validate_manifest(&zero),
+        Err(ManifestError::ZeroServiceId { row: 0 })
+    );
+    let duplicate = [
+        row(7, ServiceImage::ImmediateExit, &[]),
+        row(7, ServiceImage::ImmediateExit, &[]),
+    ];
+    assert_eq!(
+        validate_manifest(&duplicate),
+        Err(ManifestError::DuplicateServiceId { row: 1 })
+    );
+}
+
+#[test]
+fn validation_rejects_duplicate_grant() {
+    let rows = [row(
+        7,
+        ServiceImage::Storage,
+        &[Grant::BlockDevice, Grant::BlockDevice],
+    )];
+    assert_eq!(
+        validate_manifest(&rows),
+        Err(ManifestError::DuplicateGrant { row: 0 })
+    );
+}
+
+#[test]
+fn validation_rejects_object_role_outside_storage_image() {
+    let rows = [row(7, ServiceImage::Network, &[Grant::ObjectServiceRole])];
+    assert_eq!(
+        validate_manifest(&rows),
+        Err(ManifestError::GrantNotSupportedByImage { row: 0 })
+    );
+}
+
+#[test]
+fn validation_rejects_object_role_without_object_service_mode() {
+    let mut role_only = row(7, ServiceImage::Storage, &[Grant::ObjectServiceRole]);
+    role_only.mode = STORAGE_SERVICE_MODE_PERSISTENCE;
+    assert_eq!(
+        validate_manifest(&[role_only]),
+        Err(ManifestError::ObjectServiceRoleModeMismatch { row: 0 })
+    );
+}
+
+#[test]
+fn validation_rejects_object_service_mode_without_object_role() {
+    let mut mode_only = row(7, ServiceImage::Storage, &[Grant::BlockDevice]);
+    mode_only.mode = STORAGE_SERVICE_MODE_OBJECT_SERVICE;
+    assert_eq!(
+        validate_manifest(&[mode_only]),
+        Err(ManifestError::ObjectServiceRoleModeMismatch { row: 0 })
+    );
+    mode_only.grants = &[Grant::BlockDevice, Grant::ObjectServiceRole];
+    assert_eq!(validate_manifest(&[mode_only]), Ok(()));
+}
+
+#[test]
+fn validation_requires_dependencies_to_come_first() {
+    let mut later = row(8, ServiceImage::ImmediateExit, &[]);
+    later.depends_on = &[ServiceId(7)];
+    let ordered = [row(7, ServiceImage::ImmediateExit, &[]), later];
+    assert_eq!(validate_manifest(&ordered), Ok(()));
+    let reversed = [later, row(7, ServiceImage::ImmediateExit, &[])];
+    assert_eq!(
+        validate_manifest(&reversed),
+        Err(ManifestError::DependencyNotEarlier { row: 0 })
+    );
+    let mut itself = row(9, ServiceImage::ImmediateExit, &[]);
+    itself.depends_on = &[ServiceId(9)];
+    assert_eq!(
+        validate_manifest(&[itself]),
+        Err(ManifestError::DependencyNotEarlier { row: 0 })
+    );
+}
+
+#[test]
+fn row_without_grants_is_valid() {
+    let rows = [row(7, ServiceImage::Storage, &[])];
+    assert_eq!(validate_manifest(&rows), Ok(()));
+    assert!(grants_for(&rows, ServiceId(7)).is_empty());
+}
+
+#[test]
+fn desktop_manifest_is_the_system_rows_then_compositor_shell_app() {
+    let ids: Vec<u32> = SYSTEM_DESKTOP_MANIFEST
+        .iter()
+        .map(|spec| spec.id.0)
+        .collect();
+    assert_eq!(
+        ids,
+        [0x5100, 0x5200, 0x5600, 0x5400, 0x5500, 0x5300, 0x5301, 0x5302]
+    );
+    assert_eq!(SYSTEM_DESKTOP_MANIFEST[..5], *SYSTEM_MANIFEST);
+    assert_eq!(validate_manifest(SYSTEM_DESKTOP_MANIFEST), Ok(()));
+}
+
+#[test]
+fn the_terminal_desktop_is_the_desktop_then_the_terminal_shell_and_terminal() {
+    assert_eq!(
+        SYSTEM_TERMINAL_DESKTOP_MANIFEST[..SYSTEM_DESKTOP_MANIFEST.len()],
+        *SYSTEM_DESKTOP_MANIFEST
+    );
+    let ids: Vec<u32> = SYSTEM_TERMINAL_DESKTOP_MANIFEST[SYSTEM_DESKTOP_MANIFEST.len()..]
+        .iter()
+        .map(|spec| spec.id.0)
+        .collect();
+    assert_eq!(ids, [0x5401, 0x5303, 0x5304, 0x5305]);
+    assert!(find_service(SYSTEM_DESKTOP_MANIFEST, TERMINAL_SERVICE_ID).is_none());
+    assert!(find_service(SYSTEM_DESKTOP_MANIFEST, MONITOR_SERVICE_ID).is_none());
+    assert!(find_service(SYSTEM_DESKTOP_MANIFEST, DOCUMENTS_SERVICE_ID).is_none());
+    use crate::init_bootstrap::{DESKTOP_MODE_OFF, DESKTOP_MODE_TERMINAL};
+    for tier in [DESKTOP_MODE_FRAMEBUFFER, DESKTOP_MODE_VIRTIO_GPU] {
+        assert_eq!(manifest_for(tier), SYSTEM_DESKTOP_MANIFEST);
+        assert_eq!(
+            manifest_for(tier | DESKTOP_MODE_TERMINAL),
+            SYSTEM_TERMINAL_DESKTOP_MANIFEST
+        );
+    }
+    assert_eq!(
+        manifest_for(DESKTOP_MODE_OFF | DESKTOP_MODE_TERMINAL),
+        SYSTEM_MANIFEST
+    );
+}
+
+#[test]
+fn the_busybox_option_swaps_only_the_shell_rows() {
+    use crate::init_bootstrap::{DESKTOP_MODE_BUSYBOX, DESKTOP_MODE_OFF, DESKTOP_MODE_TERMINAL};
+    assert_eq!(manifest_for(DESKTOP_MODE_OFF), SYSTEM_MANIFEST);
+    assert_eq!(manifest_for(DESKTOP_MODE_BUSYBOX), BUSYBOX_SYSTEM_MANIFEST);
+    for tier in [DESKTOP_MODE_FRAMEBUFFER, DESKTOP_MODE_VIRTIO_GPU] {
+        assert_eq!(
+            manifest_for(tier | DESKTOP_MODE_TERMINAL | DESKTOP_MODE_BUSYBOX),
+            BUSYBOX_TERMINAL_DESKTOP_MANIFEST
+        );
+        assert_eq!(
+            manifest_for(tier | DESKTOP_MODE_BUSYBOX),
+            BUSYBOX_DESKTOP_MANIFEST
+        );
+    }
+    for (native, busybox) in [
+        (SYSTEM_MANIFEST, BUSYBOX_SYSTEM_MANIFEST),
+        (SYSTEM_DESKTOP_MANIFEST, BUSYBOX_DESKTOP_MANIFEST),
+        (
+            SYSTEM_TERMINAL_DESKTOP_MANIFEST,
+            BUSYBOX_TERMINAL_DESKTOP_MANIFEST,
+        ),
+    ] {
+        assert_eq!(validate_manifest(busybox), Ok(()));
+        assert_eq!(native.len(), busybox.len());
+        for (native, busybox) in native.iter().zip(busybox) {
+            if native.id == SYSTEM_SHELL_SERVICE_ID {
+                assert_eq!(native, &SYSTEM_SHELL_SPEC);
+                assert_eq!(busybox, &BUSYBOX_SHELL_SPEC);
+            } else if native.id == TERMINAL_SHELL_SERVICE_ID {
+                assert_eq!(native, &TERMINAL_SHELL_SPEC);
+                assert_eq!(busybox, &BUSYBOX_TERMINAL_SHELL_SPEC);
+            } else {
+                assert_eq!(native, busybox);
+            }
+        }
+    }
+}
+
+#[test]
+fn the_shell_rows_run_the_native_shell_by_default() {
+    for (shell, console, power, name) in [
+        (SYSTEM_SHELL_SPEC, Grant::ConsoleClient, false, "shell"),
+        (
+            TERMINAL_SHELL_SPEC,
+            Grant::ConsoleSession,
+            true,
+            "terminal-shell",
+        ),
+    ] {
+        assert_eq!(shell.image, ServiceImage::NativeShell);
+        assert!(!shell.image.is_linux());
+        assert!(!shell.image.is_desktop());
+        // #389: the shell starts programs in its console; #391: its system and network
+        // commands; #390: its file commands in the home directory; #375: only the
+        // terminal's shell may shut down or restart; #411: `ledger` reads the privacy ledger.
+        let mut want = vec![
+            Grant::Console,
+            console,
+            Grant::NativeSpawn,
+            Grant::NativeNetworkClient,
+            Grant::LauncherClient,
+        ];
+        if power {
+            want.push(Grant::LauncherPower);
+        }
+        want.extend([
+            Grant::SystemObserver,
+            Grant::HomeDirectory,
+            Grant::LedgerReader,
+        ]);
+        assert_eq!(shell.grants, want.as_slice());
+        assert_eq!(shell.restart, BUSYBOX_SHELL_SPEC.restart);
+        assert_eq!(shell.depends_on, BUSYBOX_SHELL_SPEC.depends_on);
+        assert_eq!(shell.name(), name);
+        assert!(shell.memory_pages >= 16);
+    }
+    // The Linux grants stay on Linux rows.
+    for grant in [Grant::ConsoleInput, Grant::TmpObjects, Grant::NetworkClient] {
+        assert!(!grant_supported_by_image(grant, ServiceImage::NativeShell));
+    }
+    assert!(!grant_supported_by_image(
+        Grant::ConsoleFrontEnd,
+        ServiceImage::NativeShell
+    ));
+}
+
+#[test]
+fn terminal_rows_hold_the_session_grants() {
+    for manifest in [
+        SYSTEM_TERMINAL_DESKTOP_MANIFEST,
+        BUSYBOX_TERMINAL_DESKTOP_MANIFEST,
+    ] {
+        let shell = find_service(manifest, TERMINAL_SHELL_SERVICE_ID).unwrap();
+        assert!(shell.grants(Grant::ConsoleSession));
+        assert!(!shell.grants(Grant::ConsoleClient));
+        assert_eq!(shell.depends_on, [STORAGE_SERVICE_ID, CONSOLE_SERVICE_ID]);
+    }
+    let shell = find_service(SYSTEM_TERMINAL_DESKTOP_MANIFEST, TERMINAL_SHELL_SERVICE_ID).unwrap();
+    assert_eq!(shell.image, ServiceImage::NativeShell);
+    assert_eq!(shell.depends_on, [STORAGE_SERVICE_ID, CONSOLE_SERVICE_ID]);
+    let terminal = find_service(SYSTEM_TERMINAL_DESKTOP_MANIFEST, TERMINAL_SERVICE_ID).unwrap();
+    assert_eq!(terminal.image, ServiceImage::Terminal);
+    assert!(terminal.image.is_desktop());
+    assert_eq!(
+        terminal.grants,
+        [
+            Grant::Console,
+            Grant::GraphicsAppRole,
+            Grant::ConsoleFrontEnd
+        ]
+    );
+    assert_eq!(*terminal.depends_on.last().unwrap(), PLAYGROUND_SERVICE_ID);
+}
+
+/// #380: the task monitor is a rail app init starts only when asked, with the observer
+/// right, the network counters and the network client they need, the ledger reader for its
+/// Access view (#411), and nothing else.
+#[test]
+fn the_monitor_row_is_an_on_request_rail_app_that_observes() {
+    let monitor = find_service(SYSTEM_TERMINAL_DESKTOP_MANIFEST, MONITOR_SERVICE_ID).unwrap();
+    assert_eq!(monitor.image, ServiceImage::Monitor);
+    assert!(monitor.image.is_desktop());
+    assert!(!monitor.image.is_linux());
+    assert_eq!(monitor.launch_name, Some("monitor"));
+    assert_eq!(monitor.process_name(), "monitor");
+    assert_eq!(monitor.start, Start::OnRequest);
+    assert_eq!(monitor.restart, RestartSpec::Never);
+    assert_eq!(
+        monitor.grants,
+        [
+            Grant::Console,
+            Grant::GraphicsAppRole,
+            Grant::NativeNetworkClient,
+            Grant::NetworkStats,
+            Grant::SystemObserver,
+            Grant::LedgerReader,
+        ]
+    );
+    assert!(monitor.is_network_client());
+    assert_eq!(monitor.memory_pages, 0, "the monitor has no heap");
+    // It and the Documents app are the rows not started at boot.
+    let on_request: Vec<u32> = SYSTEM_TERMINAL_DESKTOP_MANIFEST
+        .iter()
+        .filter(|spec| spec.start == Start::OnRequest)
+        .map(|spec| spec.id.0)
+        .collect();
+    assert_eq!(on_request, [MONITOR_SERVICE_ID.0, DOCUMENTS_SERVICE_ID.0]);
+}
+
+/// #415: the Documents app is a rail app init starts only when asked, holding the
+/// Documents folder and nothing else of storage, and no network grant.
+#[test]
+fn the_documents_row_is_an_on_request_rail_app_with_only_its_folder() {
+    for manifest in [
+        SYSTEM_TERMINAL_DESKTOP_MANIFEST,
+        BUSYBOX_TERMINAL_DESKTOP_MANIFEST,
+    ] {
+        let documents = find_service(manifest, DOCUMENTS_SERVICE_ID).unwrap();
+        assert_eq!(*documents, DOCUMENTS_SERVICE_SPEC);
+    }
+    let documents = DOCUMENTS_SERVICE_SPEC;
+    assert_eq!(documents.image, ServiceImage::Documents);
+    assert!(documents.image.is_desktop());
+    assert!(!documents.image.is_linux());
+    assert_eq!(documents.launch_name, Some("documents"));
+    assert_eq!(documents.process_name(), "documents");
+    assert_eq!(documents.start, Start::OnRequest);
+    assert_eq!(documents.restart, RestartSpec::Never);
+    assert_eq!(
+        documents.grants,
+        [
+            Grant::Console,
+            Grant::GraphicsAppRole,
+            Grant::DocumentsDirectory,
+        ]
+    );
+    assert!(!documents.grants(Grant::HomeDirectory));
+    assert!(!documents.is_network_client());
+    assert_eq!(
+        directory_grant_id(Grant::DocumentsDirectory),
+        Some(clean_slate_native_abi::directory::DOCUMENTS_DIRECTORY_ID)
+    );
+    assert!(documents.depends_on.contains(&STORAGE_SERVICE_ID));
+    assert_eq!(documents.memory_pages, DOCUMENTS_MEMORY_PAGES);
+    assert!(grant_supported_by_image(
+        Grant::DocumentsDirectory,
+        ServiceImage::Documents
+    ));
+    assert!(!grant_supported_by_image(
+        Grant::HomeDirectory,
+        ServiceImage::Documents
+    ));
+}
+
+#[test]
+fn console_session_and_front_end_are_image_bound_and_need_the_service() {
+    assert!(grant_supported_by_image(
+        Grant::ConsoleSession,
+        ServiceImage::LinuxShell
+    ));
+    assert!(!grant_supported_by_image(
+        Grant::ConsoleSession,
+        ServiceImage::Playground
+    ));
+    assert!(grant_supported_by_image(
+        Grant::ConsoleFrontEnd,
+        ServiceImage::Terminal
+    ));
+    assert!(!grant_supported_by_image(
+        Grant::ConsoleFrontEnd,
+        ServiceImage::LinuxShell
+    ));
+    let mut shell = TERMINAL_SHELL_SPEC;
+    shell.depends_on = &[STORAGE_SERVICE_ID];
+    let rows = [
+        SYSTEM_MANIFEST[0],
+        SYSTEM_MANIFEST[1],
+        SYSTEM_MANIFEST[2],
+        shell,
+    ];
+    assert_eq!(
+        validate_manifest(&rows),
+        Err(ManifestError::ConsoleClientWithoutServiceDependency { row: 3 })
+    );
+    let mut both = TERMINAL_SHELL_SPEC;
+    both.grants = &[Grant::ConsoleClient, Grant::ConsoleSession];
+    let rows = [
+        SYSTEM_MANIFEST[0],
+        SYSTEM_MANIFEST[1],
+        SYSTEM_MANIFEST[2],
+        both,
+    ];
+    assert_eq!(
+        validate_manifest(&rows),
+        Err(ManifestError::ConsoleClientAndSession { row: 3 })
+    );
+}
+
+#[test]
+fn desktop_rows_hold_the_designed_grants_and_order() {
+    let compositor = find_service(SYSTEM_DESKTOP_MANIFEST, COMPOSITOR_SERVICE_ID).unwrap();
+    assert_eq!(compositor.image, ServiceImage::Compositor);
+    assert_eq!(
+        compositor.grants,
+        [
+            Grant::Console,
+            Grant::GraphicsPort,
+            Grant::DisplayPresenter,
+            Grant::InputSeat
+        ]
+    );
+    assert!(compositor.depends_on.is_empty());
+    let shell = find_service(SYSTEM_DESKTOP_MANIFEST, DESKTOP_SHELL_SERVICE_ID).unwrap();
+    assert_eq!(
+        shell.grants,
+        [
+            Grant::Console,
+            Grant::GraphicsShellRole,
+            Grant::LauncherClient,
+            Grant::LauncherPower
+        ]
+    );
+    assert_eq!(shell.depends_on, [COMPOSITOR_SERVICE_ID]);
+    let app = find_service(SYSTEM_DESKTOP_MANIFEST, PLAYGROUND_SERVICE_ID).unwrap();
+    assert_eq!(
+        app.grants,
+        [Grant::Console, Grant::GraphicsAppRole, Grant::ConsoleClient]
+    );
+    assert_eq!(
+        app.depends_on,
+        [
+            COMPOSITOR_SERVICE_ID,
+            DESKTOP_SHELL_SERVICE_ID,
+            CONSOLE_SERVICE_ID
+        ]
+    );
+    for spec in [compositor, shell, app] {
+        assert_eq!(spec.restart, SYSTEM_SHELL_SPEC.restart);
+    }
+    assert_eq!(
+        graphics_port_row(SYSTEM_DESKTOP_MANIFEST).map(|spec| spec.id),
+        Some(COMPOSITOR_SERVICE_ID)
+    );
+    assert_eq!(graphics_port_row(SYSTEM_MANIFEST), None);
+}
+
+#[test]
+fn the_console_row_serves_streams_and_depends_on_nothing() {
+    let console = find_service(SYSTEM_MANIFEST, CONSOLE_SERVICE_ID).unwrap();
+    assert_eq!(console.image, ServiceImage::Console);
+    assert_eq!(console.grants, [Grant::ConsoleService, Grant::Console]);
+    assert!(console.depends_on.is_empty());
+    assert_eq!(console.restart, STORAGE_SERVICE_SPEC.restart);
+    assert!(!ServiceImage::Console.is_linux());
+    assert!(!ServiceImage::Console.is_desktop());
+    assert_eq!(
+        console_service_row(SYSTEM_DESKTOP_MANIFEST).map(|spec| spec.id),
+        Some(CONSOLE_SERVICE_ID)
+    );
+}
+
+#[test]
+fn console_service_is_exclusive_and_on_the_console_image_only() {
+    let twice = [
+        row(7, ServiceImage::Console, &[Grant::ConsoleService]),
+        row(8, ServiceImage::Console, &[Grant::ConsoleService]),
+    ];
+    assert_eq!(
+        validate_manifest(&twice),
+        Err(ManifestError::DuplicateExclusiveGrant { row: 1 })
+    );
+    for image in [
+        ServiceImage::Storage,
+        ServiceImage::LinuxShell,
+        ServiceImage::Compositor,
+        ServiceImage::Playground,
+        ServiceImage::Audit,
+    ] {
+        assert_eq!(
+            validate_manifest(&[row(7, image, &[Grant::ConsoleService])]),
+            Err(ManifestError::GrantNotSupportedByImage { row: 0 }),
+            "{image:?}"
+        );
+    }
+    let foreign: [&'static [Grant]; 3] = [
+        &[Grant::BlockDevice],
+        &[Grant::NetworkService],
+        &[Grant::ConsoleClient],
+    ];
+    for grant in foreign {
+        assert_eq!(
+            validate_manifest(&[row(7, ServiceImage::Console, grant)]),
+            Err(ManifestError::GrantNotSupportedByImage { row: 0 }),
+            "{grant:?}"
+        );
+    }
+}
+
+#[test]
+fn a_console_client_must_depend_on_the_console_service_row() {
+    let service = row(7, ServiceImage::Console, &[Grant::ConsoleService]);
+    let mut client = row(8, ServiceImage::Playground, &[Grant::ConsoleClient]);
+    assert_eq!(
+        validate_manifest(&[service, client]),
+        Err(ManifestError::ConsoleClientWithoutServiceDependency { row: 1 })
+    );
+    client.depends_on = &[ServiceId(7)];
+    assert_eq!(validate_manifest(&[service, client]), Ok(()));
+    let unrelated = row(7, ServiceImage::Audit, &[]);
+    assert_eq!(
+        validate_manifest(&[unrelated, client]),
+        Err(ManifestError::ConsoleClientWithoutServiceDependency { row: 1 })
+    );
+    assert_eq!(
+        validate_manifest(&[row(8, ServiceImage::Audit, &[Grant::ConsoleClient])]),
+        Err(ManifestError::GrantNotSupportedByImage { row: 0 })
+    );
+    assert_eq!(
+        validate_manifest(&[row(8, ServiceImage::LinuxShell, &[Grant::ConsoleClient])]),
+        Err(ManifestError::ConsoleClientWithoutServiceDependency { row: 0 })
+    );
+}
+
+#[test]
+fn manifest_for_selects_the_desktop_only_for_q0_and_q1() {
+    use crate::init_bootstrap::DESKTOP_MODE_OFF;
+    assert_eq!(manifest_for(DESKTOP_MODE_OFF), SYSTEM_MANIFEST);
+    assert_eq!(manifest_for(3), SYSTEM_MANIFEST);
+    assert_eq!(
+        manifest_for(DESKTOP_MODE_FRAMEBUFFER),
+        SYSTEM_DESKTOP_MANIFEST
+    );
+    assert_eq!(
+        manifest_for(DESKTOP_MODE_VIRTIO_GPU),
+        SYSTEM_DESKTOP_MANIFEST
+    );
+}
+
+#[test]
+fn validation_keeps_each_desktop_grant_on_its_image() {
+    let images = [
+        ServiceImage::Storage,
+        ServiceImage::Network,
+        ServiceImage::LinuxShell,
+        ServiceImage::Compositor,
+        ServiceImage::DesktopShell,
+        ServiceImage::Playground,
+        ServiceImage::Audit,
+    ];
+    let owners = [
+        (Grant::GraphicsPort, ServiceImage::Compositor),
+        (Grant::DisplayPresenter, ServiceImage::Compositor),
+        (Grant::InputSeat, ServiceImage::Compositor),
+        (Grant::GraphicsShellRole, ServiceImage::DesktopShell),
+        (Grant::GraphicsAppRole, ServiceImage::Playground),
+        (Grant::AuditReader, ServiceImage::Audit),
+        (Grant::LedgerService, ServiceImage::Audit),
+    ];
+    for (grant, owner) in owners {
+        for image in images {
+            assert_eq!(
+                grant_supported_by_image(grant, image),
+                image == owner,
+                "{grant:?} on {image:?}"
+            );
+        }
+    }
+    for image in [
+        ServiceImage::Compositor,
+        ServiceImage::DesktopShell,
+        ServiceImage::Playground,
+    ] {
+        assert!(grant_supported_by_image(Grant::Console, image));
+        for grant in [
+            Grant::ConsoleInput,
+            Grant::TmpObjects,
+            Grant::NetworkClient,
+            Grant::BlockDevice,
+            Grant::NetworkService,
+            Grant::ObjectServiceRole,
+        ] {
+            assert!(!grant_supported_by_image(grant, image), "{grant:?}");
+        }
+    }
+}
+
+#[test]
+fn validation_rejects_an_app_holding_seat_or_port_authority() {
+    let mut app = PLAYGROUND_SERVICE_SPEC;
+    app.grants = &[Grant::Console, Grant::GraphicsAppRole, Grant::InputSeat];
+    let rows = [COMPOSITOR_SERVICE_SPEC, DESKTOP_SHELL_SERVICE_SPEC, app];
+    assert_eq!(
+        validate_manifest(&rows),
+        Err(ManifestError::GrantNotSupportedByImage { row: 2 })
+    );
+}
+
+#[test]
+fn validation_allows_one_graphics_port_and_one_input_seat() {
+    let mut second = COMPOSITOR_SERVICE_SPEC;
+    second.id = ServiceId(0x5310);
+    second.grants = &[Grant::GraphicsPort];
+    assert_eq!(
+        validate_manifest(&[COMPOSITOR_SERVICE_SPEC, second]),
+        Err(ManifestError::DuplicateExclusiveGrant { row: 1 })
+    );
+    second.grants = &[Grant::InputSeat];
+    assert_eq!(
+        validate_manifest(&[COMPOSITOR_SERVICE_SPEC, second]),
+        Err(ManifestError::DuplicateExclusiveGrant { row: 1 })
+    );
+    second.grants = &[Grant::DisplayPresenter];
+    assert_eq!(
+        validate_manifest(&[COMPOSITOR_SERVICE_SPEC, second]),
+        Ok(())
+    );
+}
+
+#[test]
+fn validation_allows_one_audit_reader_and_one_audit_store() {
+    let storage = STORAGE_SERVICE_SPEC;
+    let mut second = AUDIT_SERVICE_SPEC;
+    second.id = ServiceId(0x5510);
+    assert_eq!(
+        validate_manifest(&[storage, AUDIT_SERVICE_SPEC, second]),
+        Err(ManifestError::DuplicateExclusiveGrant { row: 2 })
+    );
+    second.grants = &[Grant::Console, Grant::AuditStore];
+    assert_eq!(
+        validate_manifest(&[storage, AUDIT_SERVICE_SPEC, second]),
+        Err(ManifestError::DuplicateExclusiveGrant { row: 2 })
+    );
+    second.grants = &[Grant::Console];
+    assert_eq!(
+        validate_manifest(&[storage, AUDIT_SERVICE_SPEC, second]),
+        Ok(())
+    );
+}
+
+#[test]
+fn the_audit_store_needs_the_object_service_row_as_a_dependency() {
+    let mut audit = AUDIT_SERVICE_SPEC;
+    assert_eq!(validate_manifest(&[STORAGE_SERVICE_SPEC, audit]), Ok(()));
+    audit.depends_on = &[];
+    assert_eq!(
+        validate_manifest(&[STORAGE_SERVICE_SPEC, audit]),
+        Err(ManifestError::AuditStoreWithoutStorageDependency { row: 1 })
+    );
+    // A row with that id that does not serve objects is no dependency.
+    let mut not_objects = row(STORAGE_SERVICE_ID.0, ServiceImage::Network, &[]);
+    not_objects.grants = &[];
+    audit.depends_on = &[STORAGE_SERVICE_ID];
+    assert_eq!(
+        validate_manifest(&[not_objects, audit]),
+        Err(ManifestError::AuditStoreWithoutStorageDependency { row: 1 })
+    );
+    for image in [
+        ServiceImage::Storage,
+        ServiceImage::Network,
+        ServiceImage::LinuxShell,
+        ServiceImage::Compositor,
+        ServiceImage::DesktopShell,
+        ServiceImage::Playground,
+        ServiceImage::Console,
+    ] {
+        assert!(
+            !grant_supported_by_image(Grant::AuditStore, image),
+            "{image:?}"
+        );
+    }
+}
+
+#[test]
+fn the_home_directory_is_for_the_native_shell_and_needs_the_object_service() {
+    let console = CONSOLE_SERVICE_SPEC;
+    let mut shell = TERMINAL_SHELL_SPEC;
+    assert_eq!(
+        validate_manifest(&[STORAGE_SERVICE_SPEC, console, shell]),
+        Ok(())
+    );
+    shell.depends_on = &[CONSOLE_SERVICE_ID];
+    assert_eq!(
+        validate_manifest(&[STORAGE_SERVICE_SPEC, console, shell]),
+        Err(ManifestError::DirectoryWithoutStorageDependency { row: 2 })
+    );
+    for image in [
+        ServiceImage::Storage,
+        ServiceImage::LinuxShell,
+        ServiceImage::Audit,
+        ServiceImage::DesktopShell,
+        ServiceImage::Playground,
+        ServiceImage::Terminal,
+        ServiceImage::Console,
+    ] {
+        assert!(
+            !grant_supported_by_image(Grant::HomeDirectory, image),
+            "{image:?}"
+        );
+    }
+    assert!(grant_supported_by_image(
+        Grant::HomeDirectory,
+        ServiceImage::NativeShell
+    ));
+}
+
+#[test]
+fn the_documents_directory_is_for_graphics_apps_and_needs_the_object_service() {
+    use clean_slate_native_abi::directory::{DOCUMENTS_DIRECTORY_ID, HOME_DIRECTORY_ID};
+    assert_eq!(
+        directory_grant_id(Grant::HomeDirectory),
+        Some(HOME_DIRECTORY_ID)
+    );
+    assert_eq!(
+        directory_grant_id(Grant::DocumentsDirectory),
+        Some(DOCUMENTS_DIRECTORY_ID)
+    );
+    assert_eq!(directory_grant_id(Grant::Console), None);
+    assert!(is_directory_grant_table(DOCUMENTS_DIRECTORY_ID));
+    assert!(!is_directory_grant_table(DOCUMENTS_DIRECTORY_ID + 1));
+    for image in [
+        ServiceImage::Playground,
+        ServiceImage::Terminal,
+        ServiceImage::Monitor,
+    ] {
+        assert!(grant_supported_by_image(Grant::DocumentsDirectory, image));
+    }
+    // Never a Linux row, a service or the shells.
+    for image in [
+        ServiceImage::LinuxShell,
+        ServiceImage::LinuxHello,
+        ServiceImage::Storage,
+        ServiceImage::Audit,
+        ServiceImage::Console,
+        ServiceImage::DesktopShell,
+        ServiceImage::Compositor,
+        ServiceImage::NativeShell,
+    ] {
+        assert!(
+            !grant_supported_by_image(Grant::DocumentsDirectory, image),
+            "{image:?}"
+        );
+    }
+    let mut linux = BUSYBOX_SHELL_SPEC;
+    let mut grants = linux.grants.to_vec();
+    grants.push(Grant::DocumentsDirectory);
+    linux.grants = std::boxed::Box::leak(grants.into_boxed_slice());
+    assert_eq!(
+        validate_manifest(&[STORAGE_SERVICE_SPEC, CONSOLE_SERVICE_SPEC, linux]),
+        Err(ManifestError::GrantNotSupportedByImage { row: 2 })
+    );
+}
+
+#[test]
+fn a_documents_app_row_validates_with_the_object_service_dependency_only() {
+    const GRANTS: &[Grant] = &[
+        Grant::Console,
+        Grant::GraphicsAppRole,
+        Grant::ConsoleClient,
+        Grant::DocumentsDirectory,
+    ];
+    let mut app = PLAYGROUND_SERVICE_SPEC;
+    app.grants = GRANTS;
+    let base = [
+        STORAGE_SERVICE_SPEC,
+        CONSOLE_SERVICE_SPEC,
+        COMPOSITOR_SERVICE_SPEC,
+        DESKTOP_SHELL_SERVICE_SPEC,
+    ];
+    let manifest = |app: ServiceSpec| {
+        let mut rows = base.to_vec();
+        rows.push(app);
+        validate_manifest(&rows)
+    };
+    assert_eq!(
+        manifest(app),
+        Err(ManifestError::DirectoryWithoutStorageDependency { row: 4 })
+    );
+    app.depends_on = &[
+        COMPOSITOR_SERVICE_ID,
+        DESKTOP_SHELL_SERVICE_ID,
+        CONSOLE_SERVICE_ID,
+        STORAGE_SERVICE_ID,
+    ];
+    assert_eq!(manifest(app), Ok(()));
+    // One directory grant per row: the launch page carries one.
+    let two = [
+        Grant::HomeDirectory,
+        Grant::Console,
+        Grant::DocumentsDirectory,
+    ];
+    assert!(grants_directory_before(&two, 2));
+    assert!(!grants_directory_before(&two, 0));
+    assert!(!grants_directory_before(&[Grant::Console], 1));
+}
+
+#[test]
+fn validation_requires_role_holders_to_depend_on_the_port_row() {
+    let mut shell = DESKTOP_SHELL_SERVICE_SPEC;
+    shell.depends_on = &[];
+    assert_eq!(
+        validate_manifest(&[COMPOSITOR_SERVICE_SPEC, shell]),
+        Err(ManifestError::GraphicsRoleWithoutPortDependency { row: 1 })
+    );
+    let mut compositor_without_port = COMPOSITOR_SERVICE_SPEC;
+    compositor_without_port.grants = &[Grant::Console];
+    assert_eq!(
+        validate_manifest(&[compositor_without_port, DESKTOP_SHELL_SERVICE_SPEC]),
+        Err(ManifestError::GraphicsRoleWithoutPortDependency { row: 1 })
+    );
+    let mut app = PLAYGROUND_SERVICE_SPEC;
+    app.depends_on = &[DESKTOP_SHELL_SERVICE_ID];
+    assert_eq!(
+        validate_manifest(&[COMPOSITOR_SERVICE_SPEC, DESKTOP_SHELL_SERVICE_SPEC, app]),
+        Err(ManifestError::GraphicsRoleWithoutPortDependency { row: 2 })
+    );
+}
+
+#[test]
+fn launch_names_are_valid_unique_and_found() {
+    assert_eq!(
+        find_launchable(SYSTEM_TERMINAL_DESKTOP_MANIFEST, b"terminal").map(|spec| spec.id),
+        Some(TERMINAL_SERVICE_ID)
+    );
+    assert_eq!(
+        find_launchable(SYSTEM_DESKTOP_MANIFEST, b"playground").map(|spec| spec.id),
+        Some(PLAYGROUND_SERVICE_ID)
+    );
+    assert!(find_launchable(SYSTEM_DESKTOP_MANIFEST, b"terminal").is_none());
+    assert!(find_launchable(SYSTEM_DESKTOP_MANIFEST, b"desktop-shell").is_none());
+    let mut bad = PLAYGROUND_SERVICE_SPEC;
+    bad.launch_name = Some("two words");
+    let manifest = [COMPOSITOR_SERVICE_SPEC, DESKTOP_SHELL_SERVICE_SPEC, bad];
+    let mut with_console = [CONSOLE_SERVICE_SPEC; 4];
+    with_console[1..].copy_from_slice(&manifest);
+    assert_eq!(
+        validate_manifest(&with_console),
+        Err(ManifestError::InvalidLaunchName { row: 3 })
+    );
+    let mut twin = TERMINAL_SERVICE_SPEC;
+    twin.launch_name = Some("playground");
+    let mut rows = SYSTEM_TERMINAL_DESKTOP_MANIFEST.to_vec();
+    rows[9] = twin;
+    assert_eq!(
+        validate_manifest(&rows),
+        Err(ManifestError::DuplicateLaunchName { row: 9 })
+    );
+}
+
+#[test]
+fn on_request_rows_are_named_never_restart_and_are_no_dependency() {
+    let mut rows = SYSTEM_TERMINAL_DESKTOP_MANIFEST.to_vec();
+    rows[9].start = Start::OnRequest;
+    assert_eq!(
+        validate_manifest(&rows),
+        Err(ManifestError::OnRequestRowMisdeclared { row: 9 })
+    );
+    rows[9].restart = RestartSpec::Never;
+    assert_eq!(validate_manifest(&rows), Ok(()));
+    rows[9].launch_name = None;
+    assert_eq!(
+        validate_manifest(&rows),
+        Err(ManifestError::OnRequestRowMisdeclared { row: 9 })
+    );
+    let mut rows = SYSTEM_TERMINAL_DESKTOP_MANIFEST.to_vec();
+    rows[7].start = Start::OnRequest;
+    rows[7].restart = RestartSpec::Never;
+    assert_eq!(
+        validate_manifest(&rows),
+        Err(ManifestError::DependsOnRequestRow { row: 9 }),
+        "the terminal depends on the playground"
+    );
+}
+
+#[test]
+fn the_native_network_client_grant_is_for_native_apps_only() {
+    let mut app = PLAYGROUND_SERVICE_SPEC;
+    app.grants = &[
+        Grant::Console,
+        Grant::GraphicsAppRole,
+        Grant::NativeNetworkClient,
+    ];
+    let mut rows = SYSTEM_DESKTOP_MANIFEST.to_vec();
+    rows[7] = app;
+    assert_eq!(validate_manifest(&rows), Ok(()));
+    assert!(app.is_network_client());
+    let mut shell = BUSYBOX_SHELL_SPEC;
+    shell.grants = &[Grant::Console, Grant::NativeNetworkClient];
+    assert_eq!(
+        validate_manifest(&[STORAGE_SERVICE_SPEC, CONSOLE_SERVICE_SPEC, shell]),
+        Err(ManifestError::GrantNotSupportedByImage { row: 2 })
+    );
+    let mut network = NETWORK_SERVICE_SPEC;
+    network.grants = &[Grant::NetworkService, Grant::NativeNetworkClient];
+    assert_eq!(
+        validate_manifest(&[STORAGE_SERVICE_SPEC, network]),
+        Err(ManifestError::GrantNotSupportedByImage { row: 1 })
+    );
+}
+
+#[test]
+fn only_the_desktop_shell_and_the_native_shell_may_hold_the_launcher_client_grant() {
+    let mut app = PLAYGROUND_SERVICE_SPEC;
+    app.grants = &[
+        Grant::Console,
+        Grant::GraphicsAppRole,
+        Grant::LauncherClient,
+    ];
+    assert_eq!(
+        validate_manifest(&[COMPOSITOR_SERVICE_SPEC, DESKTOP_SHELL_SERVICE_SPEC, app]),
+        Err(ManifestError::GrantNotSupportedByImage { row: 2 })
+    );
+}
+
+#[test]
+fn row_names_tell_every_row_of_a_shipped_manifest_apart() {
+    for manifest in [
+        SYSTEM_MANIFEST,
+        SYSTEM_DESKTOP_MANIFEST,
+        SYSTEM_TERMINAL_DESKTOP_MANIFEST,
+    ] {
+        for (index, row) in manifest.iter().enumerate() {
+            for other in &manifest[index + 1..] {
+                assert_ne!(row.name(), other.name(), "{:?} {:?}", row.id, other.id);
+            }
+        }
+    }
+    assert_eq!(SYSTEM_SHELL_SPEC.name(), "shell");
+    assert_eq!(TERMINAL_SHELL_SPEC.name(), "terminal-shell");
+    assert_eq!(PLAYGROUND_SERVICE_SPEC.name(), "playground");
+}
+
+/// #430: every row of `manifest` taken by [`next_to_stop`] until none is left.
+fn stop_order(manifest: &[ServiceSpec]) -> Vec<&'static str> {
+    let rows: Vec<Option<&ServiceSpec>> = manifest.iter().map(Some).collect();
+    let mut done = vec![false; manifest.len()];
+    let mut order = Vec::new();
+    while let Some(index) = next_to_stop(&rows, |index| !done[index]) {
+        done[index] = true;
+        order.push(manifest[index].name());
+    }
+    order
+}
+
+#[test]
+fn the_audit_reader_stops_after_every_row_but_the_storage_it_needs() {
+    assert!(stops_late(&AUDIT_SERVICE_SPEC));
+    assert!(!stops_late(&NETWORK_SERVICE_SPEC));
+    assert_eq!(
+        stop_order(SYSTEM_MANIFEST),
+        ["shell", "console", "network", "audit", "storage"]
+    );
+    let desktop = stop_order(SYSTEM_TERMINAL_DESKTOP_MANIFEST);
+    assert_eq!(desktop.len(), SYSTEM_TERMINAL_DESKTOP_MANIFEST.len());
+    assert_eq!(desktop[0], "documents");
+    assert_eq!(&desktop[desktop.len() - 2..], ["audit", "storage"]);
+}
+
+#[test]
+fn a_row_never_stops_while_a_row_left_needs_it() {
+    let rows: Vec<Option<&ServiceSpec>> = SYSTEM_MANIFEST.iter().map(Some).collect();
+    let audit = rows
+        .iter()
+        .position(|row| row.is_some_and(|row| row.id == AUDIT_SERVICE_ID))
+        .unwrap();
+    let storage = rows
+        .iter()
+        .position(|row| row.is_some_and(|row| row.id == STORAGE_SERVICE_ID))
+        .unwrap();
+    assert!(needs(&rows, audit, STORAGE_SERVICE_ID));
+    assert!(!needs(&rows, storage, AUDIT_SERVICE_ID));
+    // Only audit and storage left: audit goes first, storage waits for it.
+    let left = |index: usize| index == audit || index == storage;
+    assert_eq!(next_to_stop(&rows, left), Some(audit));
+    // Audit alone, or a manifest without it: plain last-first.
+    assert_eq!(next_to_stop(&rows, |index| index == audit), Some(audit));
+    assert_eq!(next_to_stop(&rows, |_| false), None);
+    let mut without = rows.clone();
+    without[audit] = None;
+    assert_eq!(next_to_stop(&without, |_| true), Some(rows.len() - 2));
+}
