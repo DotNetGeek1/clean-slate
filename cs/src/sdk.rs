@@ -12,11 +12,14 @@ use crate::toml::{self, Value};
 pub const SDK_ENV: &str = "CLEAN_SLATE_SDK";
 
 /// What makes a directory an SDK checkout.
-pub const SDK_FILES: [&str; 4] = [
+pub const SDK_FILES: [&str; 7] = [
     "rust-toolchain.toml",
     "runtime/Cargo.toml",
     "native-abi/Cargo.toml",
     "sdk-build/Cargo.toml",
+    "graphics/Cargo.toml",
+    "raster/Cargo.toml",
+    "ui/Cargo.toml",
 ];
 
 /// The SDK's `rust-toolchain.toml` as `cs` was built, for apps on git dependencies.

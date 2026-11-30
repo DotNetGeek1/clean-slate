@@ -1,5 +1,5 @@
 //! An app's `Cargo.toml`: the crate name, and the `[package.metadata.clean-slate]` section `cs`
-//! reads (name, version, grants, heap pages).
+//! reads (name, version, grants, heap pages, and whether it is a windowed app).
 
 use clean_slate_native_abi::memory::NATIVE_MEMORY_MAX_BUDGET_PAGES;
 use clean_slate_native_abi::spawn::{valid_program_name, PROGRAM_NAME_MAX};
@@ -9,8 +9,8 @@ use crate::toml::{self, Document, Value};
 /// Where an app's manifest lives in its `Cargo.toml`.
 pub const METADATA_TABLE: &str = "package.metadata.clean-slate";
 
-/// The keys of [`METADATA_TABLE`].
-pub const METADATA_KEYS: [&str; 4] = ["name", "version", "grants", "heap-pages"];
+/// The keys of [`METADATA_TABLE`]. Every key but `window` (default `false`) is required.
+pub const METADATA_KEYS: [&str; 5] = ["name", "version", "grants", "heap-pages", "window"];
 
 /// Grant names, in on-disk id order (1..=11). The same names as the package format's grant
 /// vocabulary on the "native apps from disk" branch; that crate is not a dependency yet.
@@ -28,10 +28,14 @@ pub const GRANTS: [&str; 11] = [
     "LedgerReader",
 ];
 
-/// The SDK crates a generated app depends on, and the dependency table each is in.
-pub const SDK_DEPENDENCIES: [(&str, &str); 3] = [
+/// The SDK crates a generated app may depend on, and the dependency table each is in. A
+/// windowed app also has the graphics, raster and ui crates.
+pub const SDK_DEPENDENCIES: [(&str, &str); 6] = [
+    ("dependencies", "clean-slate-graphics"),
     ("dependencies", "clean-slate-native-abi"),
+    ("dependencies", "clean-slate-raster"),
     ("dependencies", "clean-slate-runtime"),
+    ("dependencies", "clean-slate-ui"),
     ("build-dependencies", "clean-slate-sdk-build"),
 ];
 
@@ -43,6 +47,8 @@ pub struct AppManifest {
     pub version: String,
     pub grants: Vec<String>,
     pub heap_pages: u64,
+    /// A windowed app: linked at `DESKTOP_IMAGE_BASE` and started with a `DesktopLaunchPage`.
+    pub window: bool,
 }
 
 /// Checks a name for `cs new`: a crate name that is also a native program name.
@@ -243,12 +249,19 @@ pub fn app_manifest(doc: &Document, file: &str) -> Result<AppManifest, String> {
         ));
     }
 
+    let window = match doc.get(METADATA_TABLE, "window") {
+        None => false,
+        Some(Value::Boolean(window)) => *window,
+        Some(other) => return Err(wrong("window", other, "true or false")),
+    };
+
     Ok(AppManifest {
         package,
         name,
         version,
         grants,
         heap_pages,
+        window,
     })
 }
 
@@ -306,7 +319,43 @@ clean-slate-sdk-build = { git = "https://example.test/sdk" }
                 version: "0.1.0".into(),
                 grants: vec!["Console".into(), "Spawn".into()],
                 heap_pages: 16,
+                window: false,
             }
+        );
+    }
+
+    #[test]
+    fn window_is_optional_and_a_boolean() {
+        let base = "name = \"demo\"
+version = \"1\"
+grants = []
+heap-pages = 0
+";
+        let read = |extra: &str| parse_app_manifest(&with_metadata(&format!("{base}{extra}")), "C");
+        assert!(!read("").unwrap().window);
+        assert!(
+            !read(
+                "window = false
+"
+            )
+            .unwrap()
+            .window
+        );
+        assert!(
+            read(
+                "window = true
+"
+            )
+            .unwrap()
+            .window
+        );
+        assert_eq!(
+            read(
+                "window = 1
+"
+            )
+            .unwrap_err(),
+            "C: [package.metadata.clean-slate] window is an integer, expected true or false"
         );
     }
 
@@ -351,7 +400,7 @@ clean-slate-sdk-build = { git = "https://example.test/sdk" }
 
     #[test]
     fn missing_fields_are_named() {
-        for key in METADATA_KEYS {
+        for key in METADATA_KEYS.into_iter().filter(|key| *key != "window") {
             let body: String = [
                 ("name", "name = \"demo\"\n"),
                 ("version", "version = \"1\"\n"),
@@ -420,7 +469,7 @@ clean-slate-sdk-build = { git = "https://example.test/sdk" }
         .unwrap_err();
         assert_eq!(
             err,
-            "C: unknown key `memory` in [package.metadata.clean-slate]; expected name, version, grants, heap-pages"
+            "C: unknown key `memory` in [package.metadata.clean-slate]; expected name, version, grants, heap-pages, window"
         );
         let err = parse_app_manifest(
             &with_metadata("name = \"my app\"\nversion = \"1\"\ngrants = []\nheap-pages = 0\n"),

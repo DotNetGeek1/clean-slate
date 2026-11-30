@@ -1,5 +1,9 @@
 //! `cs build`: an app directory to an image, through the shared recipe (`NativeBuild`,
 //! `materialize_elf_image`), and the report of its size against the native ABI's limits.
+//!
+//! A console app (a program) is linked at `Layout::Program` and must fit below its launch page.
+//! A windowed app (`window = true`) is linked at `Layout::Desktop`; neither the native ABI nor
+//! `sdk-build` exports a limit on a desktop image's pages, so its size is reported without one.
 
 use std::env;
 use std::fs;
@@ -64,13 +68,22 @@ pub struct Measure {
     pub span_pages: u64,
 }
 
-/// The ELF-to-image step for a program, and its pages.
-pub fn measure(elf: &[u8], name: &str) -> Result<Measure, String> {
-    let base = Layout::Program.base();
+/// Where an app is linked: `Desktop` for a windowed app, else `Program`.
+pub const fn layout(manifest: &AppManifest) -> Layout {
+    if manifest.window {
+        Layout::Desktop
+    } else {
+        Layout::Program
+    }
+}
+
+/// The ELF-to-image step for an app linked at `layout`, and its pages.
+pub fn measure(elf: &[u8], name: &str, layout: Layout) -> Result<Measure, String> {
+    let base = layout.base();
     let (image, plan, link_base) = materialize_elf_image(elf, base, name)?;
     if link_base != base {
         return Err(format!(
-            "{name} is linked at {link_base:#x}, not at the program address {base:#x}; its build.rs must call clean_slate_sdk_build::Layout::Program.emit_linker_script()"
+            "{name} is linked at {link_base:#x}, not at {base:#x}; its build.rs must call clean_slate_sdk_build::Layout::{layout:?}.emit_linker_script()"
         ));
     }
     let mapped_pages = plan
@@ -82,7 +95,7 @@ pub fn measure(elf: &[u8], name: &str) -> Result<Measure, String> {
         .max()
         .unwrap_or(base);
     let span_pages = (end - base).div_ceil(MEMORY_PAGE_BYTES);
-    if span_pages > program_window_pages() {
+    if layout == Layout::Program && span_pages > program_window_pages() {
         return Err(format!(
             "{name} spans {span_pages} pages, over the {} pages below its launch page (PROGRAM_LAUNCH_PAGE_ADDRESS)",
             program_window_pages()
@@ -107,16 +120,26 @@ pub fn render_report(
     } else {
         manifest.grants.join(", ")
     };
+    let span = if manifest.window {
+        format!(
+            "spanning {} (windowed: no exported limit)",
+            measure.span_pages
+        )
+    } else {
+        format!(
+            "spanning {} of {} (PROGRAM_LAUNCH_PAGE_ADDRESS)",
+            measure.span_pages,
+            program_window_pages()
+        )
+    };
     format!(
-        "built {name} {version} ({profile})\n  image   {path}\n  size    {bytes} bytes\n  mapped  {mapped} pages, spanning {span} of {window} (PROGRAM_LAUNCH_PAGE_ADDRESS)\n  heap    {heap} of {heap_max} pages (NATIVE_MEMORY_MAX_BUDGET_PAGES)\n  grants  {grants}\n",
+        "built {name} {version} ({profile})\n  image   {path}\n  size    {bytes} bytes\n  mapped  {mapped} pages, {span}\n  heap    {heap} of {heap_max} pages (NATIVE_MEMORY_MAX_BUDGET_PAGES)\n  grants  {grants}\n",
         name = manifest.name,
         version = manifest.version,
         profile = if release { "release" } else { "debug" },
         path = image.display(),
         bytes = measure.image.len(),
         mapped = measure.mapped_pages,
-        span = measure.span_pages,
-        window = program_window_pages(),
         heap = manifest.heap_pages,
         heap_max = NATIVE_MEMORY_MAX_BUDGET_PAGES,
     )
@@ -192,7 +215,7 @@ pub fn build(dir: &Path, release: bool, host: &dyn Host) -> Result<String, Strin
             elf_path.display()
         )
     })?;
-    let measure = measure(&elf, &manifest.package)
+    let measure = measure(&elf, &manifest.package, layout(&manifest))
         .map_err(|err| format!("step 2 of 2 (ELF to image) failed: {err}"))?;
     let image_path = elf_path.with_file_name(format!("{}.bin", manifest.package));
     fs::write(&image_path, &measure.image)
@@ -212,6 +235,7 @@ mod tests {
             version: "0.1.0".into(),
             grants: grants.iter().map(|g| (*g).to_owned()).collect(),
             heap_pages,
+            window: false,
         }
     }
 
@@ -238,6 +262,22 @@ mod tests {
             render_report(&manifest(0, &[]), false, Path::new("x"), &measure)
                 .ends_with("  grants  none\n")
         );
+        let windowed = AppManifest {
+            window: true,
+            ..manifest(16, &["Console", "GraphicsAppRole"])
+        };
+        assert_eq!(
+            render_report(&windowed, true, Path::new("t/demo.bin"), &measure),
+            "built demo 0.1.0 (release)\n  image   t/demo.bin\n  size    5000 bytes\n  mapped  3 pages, spanning 4 (windowed: no exported limit)\n  heap    16 of 16384 pages (NATIVE_MEMORY_MAX_BUDGET_PAGES)\n  grants  Console, GraphicsAppRole\n"
+        );
+    }
+
+    #[test]
+    fn a_windowed_app_is_linked_as_a_desktop_app() {
+        let mut app = manifest(16, &[]);
+        assert_eq!(layout(&app), Layout::Program);
+        app.window = true;
+        assert_eq!(layout(&app), Layout::Desktop);
     }
 
     #[test]
@@ -316,7 +356,7 @@ mod tests {
 
     #[test]
     fn measure_rejects_what_is_not_an_elf() {
-        let err = measure(b"not an elf", "demo").unwrap_err();
+        let err = measure(b"not an elf", "demo", Layout::Program).unwrap_err();
         assert!(err.starts_with("load-plan validation"), "{err}");
     }
 }

@@ -1,7 +1,8 @@
 //! `cs` (#453): the native app tool.
 //!
 //! - `cs new <name>` writes an app crate into `./<name>` ([`template`]), outside any workspace,
-//!   with its manifest under `[package.metadata.clean-slate]` ([`manifest`]).
+//!   with its manifest under `[package.metadata.clean-slate]` ([`manifest`]); `--window` writes
+//!   a windowed app.
 //! - `cs build` builds it with the shared recipe from `sdk-build` and reports the image against
 //!   the native ABI's limits ([`app`]).
 //! - `cs doctor` checks the toolchain the build needs ([`doctor`]).
@@ -25,9 +26,10 @@ pub const USAGE: &str = "\
 usage: cs <command> [options]
 
 commands:
-  new <name> [--sdk <path> | --git <url>]
-      Write a native app crate into ./<name>. Its SDK dependencies are paths into the SDK
-      checkout (--sdk, else CLEAN_SLATE_SDK, else the checkout cs was built from), or git
+  new <name> [--window] [--sdk <path> [--relative] | --git <url>]
+      Write a native app crate into ./<name>: a console app, or with --window a windowed app.
+      Its SDK dependencies are paths into the SDK checkout (--sdk, else CLEAN_SLATE_SDK, else
+      the checkout cs was built from), relative to the app with --relative, or git
       dependencies on <url> with --git.
   build [--path <dir>] [--debug]
       Build the app in <dir> (default: the current directory) and write its image next to
@@ -44,6 +46,8 @@ pub enum Command {
         name: String,
         sdk: Option<PathBuf>,
         git: Option<String>,
+        window: bool,
+        relative: bool,
     },
     Build {
         path: Option<PathBuf>,
@@ -77,6 +81,8 @@ where
             let mut name = None;
             let mut sdk = None;
             let mut git = None;
+            let mut window = false;
+            let mut relative = false;
             while let Some(arg) = rest.next() {
                 match arg.as_str() {
                     "--sdk" if sdk.is_none() => {
@@ -84,6 +90,8 @@ where
                     }
                     "--git" if git.is_none() => git = Some(value("--git", &mut rest)?),
                     "--sdk" | "--git" => return Err(format!("{arg} given twice")),
+                    "--window" => window = true,
+                    "--relative" => relative = true,
                     flag if flag.starts_with('-') => {
                         return Err(format!("cs new: unknown option {flag}"))
                     }
@@ -94,8 +102,17 @@ where
             if sdk.is_some() && git.is_some() {
                 return Err("cs new: --sdk and --git cannot be used together".to_owned());
             }
+            if relative && git.is_some() {
+                return Err("cs new: --relative is for SDK paths, not --git".to_owned());
+            }
             let name = name.ok_or("cs new: missing <name>")?;
-            Ok(Command::New { name, sdk, git })
+            Ok(Command::New {
+                name,
+                sdk,
+                git,
+                window,
+                relative,
+            })
         }
         "build" => {
             let mut path = None;
@@ -132,15 +149,19 @@ where
     }
 }
 
-/// `cs new`: writes the app into `cwd/<name>` and returns its directory.
+/// `cs new`: writes the app into `cwd/<name>` (a windowed app with `window`) and returns its
+/// directory. With `relative`, SDK paths are written relative to that directory.
 pub fn new_app(
     name: &str,
     sdk_flag: Option<&Path>,
     sdk_env: Option<&OsStr>,
     git: Option<&str>,
+    window: bool,
+    relative: bool,
     cwd: &Path,
 ) -> Result<PathBuf, String> {
     manifest::validate_app_name(name)?;
+    let dir = cwd.join(name);
     let (sdk, channel) = match git {
         Some(url) => {
             if url.is_empty() {
@@ -155,17 +176,39 @@ pub fn new_app(
             let root = resolve_sdk(sdk_flag, sdk_env, &sdk::built_in_sdk());
             let path = check_sdk(&root)?;
             let channel = sdk::read_toolchain_channel(&path)?;
-            (Sdk::Path(path), channel)
+            if relative {
+                (Sdk::Path(relative_sdk(&dir, &path)?), channel)
+            } else {
+                (Sdk::Path(path), channel)
+            }
         }
     };
-    let dir = cwd.join(name);
     NewApp {
         name: name.to_owned(),
         sdk,
         channel,
+        window,
     }
     .write(&dir)?;
     Ok(dir)
+}
+
+/// The SDK checkout `sdk` relative to the app directory `app` (which need not exist yet), with
+/// both resolved through links first.
+fn relative_sdk(app: &Path, sdk: &Path) -> Result<PathBuf, String> {
+    let canonical = |path: &Path| {
+        std::fs::canonicalize(path)
+            .map_err(|err| format!("cannot resolve {}: {err}", path.display()))
+    };
+    let parent = app.parent().unwrap_or(app);
+    let from = canonical(parent)?.join(app.file_name().unwrap_or_default());
+    template::relative_path(&from, &canonical(sdk)?).ok_or_else(|| {
+        format!(
+            "cs new: --relative: {} and the SDK {} have no path between them (another drive?)",
+            from.display(),
+            sdk.display()
+        )
+    })
 }
 
 #[cfg(test)]
@@ -180,7 +223,9 @@ mod tests {
             Ok(Command::New {
                 name: "demo".into(),
                 sdk: None,
-                git: None
+                git: None,
+                window: false,
+                relative: false
             })
         );
         assert_eq!(
@@ -188,7 +233,9 @@ mod tests {
             Ok(Command::New {
                 name: "demo".into(),
                 sdk: Some("C:/a b".into()),
-                git: None
+                git: None,
+                window: false,
+                relative: false
             })
         );
         assert_eq!(
@@ -196,7 +243,19 @@ mod tests {
             Ok(Command::New {
                 name: "demo".into(),
                 sdk: None,
-                git: Some("https://x.test/r.git".into())
+                git: Some("https://x.test/r.git".into()),
+                window: false,
+                relative: false
+            })
+        );
+        assert_eq!(
+            parse_args(["new", "--window", "win", "--sdk", "s", "--relative"]),
+            Ok(Command::New {
+                name: "win".into(),
+                sdk: Some("s".into()),
+                git: None,
+                window: true,
+                relative: true
             })
         );
         assert_eq!(
@@ -247,6 +306,10 @@ mod tests {
             Err("cs new: --sdk and --git cannot be used together".into())
         );
         assert_eq!(
+            parse_args(["new", "a", "--git", "u", "--relative"]),
+            Err("cs new: --relative is for SDK paths, not --git".into())
+        );
+        assert_eq!(
             parse_args(["new", "a", "--force"]),
             Err("cs new: unknown option --force".into())
         );
@@ -275,7 +338,16 @@ mod tests {
     fn new_app_uses_the_resolved_sdk() {
         let cwd = scratch("new");
         let sdk = sdk::built_in_sdk();
-        let dir = new_app("demo", None, Some(sdk.as_os_str()), None, &cwd).unwrap();
+        let dir = new_app(
+            "demo",
+            None,
+            Some(sdk.as_os_str()),
+            None,
+            false,
+            false,
+            &cwd,
+        )
+        .unwrap();
         assert_eq!(dir, cwd.join("demo"));
         let cargo = fs::read_to_string(dir.join("Cargo.toml")).unwrap();
         let runtime = template::toml_path(&std::path::absolute(&sdk).unwrap().join("runtime"));
@@ -289,13 +361,32 @@ mod tests {
                 name: "demo".into(),
                 sdk: Sdk::Git(String::new()),
                 channel: sdk::read_toolchain_channel(&sdk).unwrap(),
+                window: false,
             }
             .rust_toolchain()
         );
-        let err = new_app("demo", None, Some(sdk.as_os_str()), None, &cwd).unwrap_err();
+        let err = new_app(
+            "demo",
+            None,
+            Some(sdk.as_os_str()),
+            None,
+            false,
+            false,
+            &cwd,
+        )
+        .unwrap_err();
         assert!(err.contains("already exists and is not empty"), "{err}");
 
-        let err = new_app("other", Some(&cwd), Some(sdk.as_os_str()), None, &cwd).unwrap_err();
+        let err = new_app(
+            "other",
+            Some(&cwd),
+            Some(sdk.as_os_str()),
+            None,
+            false,
+            false,
+            &cwd,
+        )
+        .unwrap_err();
         assert!(err.starts_with("SDK path not found: "), "{err}");
         assert!(
             err.contains("(from --sdk) has no rust-toolchain.toml"),
@@ -308,6 +399,8 @@ mod tests {
             Some(&cwd),
             None,
             Some("https://x.test/r.git"),
+            false,
+            false,
             &cwd,
         )
         .unwrap();
@@ -317,8 +410,30 @@ mod tests {
             "{cargo}"
         );
 
-        let err = new_app("bad name", None, None, None, &cwd).unwrap_err();
+        let err = new_app("bad name", None, None, None, false, false, &cwd).unwrap_err();
         assert!(err.contains("is not a program name"), "{err}");
+        fs::remove_dir_all(&cwd).unwrap();
+    }
+
+    #[test]
+    fn new_window_app_with_relative_sdk_paths() {
+        let cwd = scratch("new relative");
+        let sdk = sdk::built_in_sdk();
+        let dir = new_app("win", Some(&sdk), None, None, true, true, &cwd).unwrap();
+        let text = fs::read_to_string(dir.join("Cargo.toml")).unwrap();
+        let doc = toml::parse(&text).unwrap();
+        let app = manifest::app_manifest(&doc, "Cargo.toml").unwrap();
+        assert!(app.window);
+        assert!(dir.join("src").join("lib.rs").is_file());
+        let paths = manifest::sdk_dependency_paths(&doc);
+        assert_eq!(paths.len(), 6, "{text}");
+        for (crate_name, path) in paths {
+            assert!(
+                path.starts_with("../") && !path.contains('\\'),
+                "{crate_name} = {path}"
+            );
+        }
+        assert_eq!(app::check_sdk_paths(&dir, &doc), Ok(()));
         fs::remove_dir_all(&cwd).unwrap();
     }
 }

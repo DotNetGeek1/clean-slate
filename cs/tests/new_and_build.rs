@@ -1,6 +1,6 @@
 //! #453 acceptance: `cs new` then `cs build` in an empty directory outside the repository,
-//! whose path has a space, produce a non-empty image. A second app inside the repository's tree
-//! must still be a workspace of its own.
+//! whose path has a space, produce a non-empty image; so does `cs new --window` (#455). A second
+//! app inside the repository's tree must still be a workspace of its own.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -92,6 +92,38 @@ fn new_then_build_outside_the_repository() {
         report.contains(&format!("  size    {bytes} bytes\n")),
         "{report}"
     );
+}
+
+#[test]
+fn new_window_then_build_outside_the_repository() {
+    let scratch = Scratch::new(&std::env::temp_dir(), "new window");
+    cs(&scratch.0, &["new", "win", "--window"]);
+    let app = scratch.0.join("win");
+    assert!(app.join("src").join("lib.rs").is_file());
+
+    let report = String::from_utf8(cs(&app, &["build"]).stdout).unwrap();
+    assert!(
+        report.starts_with("built win 0.1.0 (release)\n"),
+        "{report}"
+    );
+    assert!(
+        report.contains(" (windowed: no exported limit)\n"),
+        "{report}"
+    );
+    assert!(
+        report.contains("  heap    16 of 16384 pages (NATIVE_MEMORY_MAX_BUDGET_PAGES)\n"),
+        "{report}"
+    );
+    assert!(
+        report.ends_with("  grants  Console, GraphicsAppRole\n"),
+        "{report}"
+    );
+    let image = app
+        .join("target")
+        .join("x86_64-unknown-none")
+        .join("release")
+        .join("win.bin");
+    assert!(fs::metadata(&image).unwrap().len() > 0);
 }
 
 #[test]
