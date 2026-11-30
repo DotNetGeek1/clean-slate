@@ -1,6 +1,15 @@
 //! M5 persistent object store: a boot/config and `/tmp` store, not a filesystem.
 //!
-//! Version 3 uses a fixed, host-testable on-disk layout encoded explicitly in
+//! Since version 4 (#463) objects form a tree of folders: every object is a file or a
+//! folder, and lives in exactly one folder, the implicit root ([`ROOT_FOLDER_ID`]) or a
+//! folder object. A folder holds no bytes; it is the set of objects that name it as their
+//! parent, and names are unique within it. There is no global path: a child is found by
+//! [`ObjectStore::lookup`] relative to a folder, a name is never `.` or `..`, and nothing
+//! maps an object to its parent, so a holder of one folder reaches only its subtree
+//! ([`ObjectStore::is_within`]). The bounds are [`MAX_OBJECT_NAME_BYTES`] per name and
+//! [`MAX_FOLDER_DEPTH`] folders below the root. The folder operations are in [`folders`].
+//!
+//! Version 4 uses a fixed, host-testable on-disk layout encoded explicitly in
 //! little-endian bytes:
 //!
 //! - LBA 0: superblock slot A
@@ -12,7 +21,7 @@
 //! Each superblock occupies exactly one logical block and contains:
 //!
 //! - magic (`CSO1`);
-//! - format version (`3`);
+//! - format version (`4`);
 //! - CRC-32C over the full superblock block with the checksum field zeroed;
 //! - expected logical block size and device block count;
 //! - generation number for slot selection;
@@ -21,14 +30,25 @@
 //! - the next object epoch, so a re-created object never reuses an epoch;
 //! - the extent of the object table and its CRC-32C.
 //!
-//! The object table holds one entry per live object: object id, epoch, UTF-8
-//! name, exact byte length, data extent, and a payload CRC-32C. The table CRC
+//! The object table holds one [`TABLE_ENTRY_BYTES`] entry per live object: object id,
+//! epoch, data extent, exact byte length, payload CRC-32C, name length, kind (file or
+//! folder), the id of the folder it lives in, and its UTF-8 name. The table CRC
 //! covers the committing generation and the table's location as well as its
 //! bytes. Each payload CRC covers the object's id, epoch, start LBA and length
 //! as well as its bytes, so a payload that is intact but sits at another
 //! object's place (two objects can hold the same bytes) is rejected rather
 //! than read as the object the table names.
 //!
+//! Because each commit writes the whole object table, and an object's folder is a field
+//! of its one entry, a folder change is as atomic as any other commit: a create, remove,
+//! rename or move is in the generation the commit point selects or not at all, and no
+//! crash can leave a child in two folders or in none.
+//!
+//! Version 3 ([`LEGACY_STORE_VERSION`]) is version 4 without folders: the same superblock,
+//! and 72-byte table entries with no kind or parent. It is migrated on mount: its objects
+//! become files in the root folder, unchanged in id, epoch, name and bytes, and the mount
+//! commits them at once as a version 4 generation. That commit is an ordinary one, so a
+//! crash during it leaves the version 3 generation to migrate again on the next mount.
 //! Versions 1 (an additive byte sum) and 2 (CRC-32C, with the object table
 //! inside the superblock and a fixed limit of seven objects) are not migrated:
 //! an older image is refused with [`IncompatibleFormatError::UnsupportedVersion`]
@@ -60,6 +80,7 @@ extern crate alloc;
 
 pub mod access;
 mod crc32c;
+pub mod folders;
 pub mod heap;
 pub mod service;
 
@@ -70,17 +91,34 @@ use clean_slate_block::{BlockDevice, BlockGeometry, BlockIoError};
 use core::cmp::Ordering;
 use crc32c::Crc32c;
 
+pub use folders::Child;
+
 pub const STORE_MAGIC: u32 = 0x4353_4F31; // "CSO1"
-pub const STORE_VERSION: u16 = 3;
+pub const STORE_VERSION: u16 = 4;
+/// The format before folders (#463), migrated to [`STORE_VERSION`] on mount.
+pub const LEGACY_STORE_VERSION: u16 = 3;
+/// Ids from here up are the store's: folders and files made by the folder operations get
+/// `TREE_ID_BASE + epoch`, so such an id is never reused, and an object outside them is never
+/// created there. [`ROOT_FOLDER_ID`] is the first.
+pub const TREE_ID_BASE: u64 = 1 << 63;
+/// The root folder. It is implicit: it has no table entry and cannot be renamed or removed.
+/// Every object created by id ([`ObjectStore::write_object`] and the offset writes) lives in it.
+pub const ROOT_FOLDER_ID: u64 = TREE_ID_BASE;
+/// Most folders on the way from the root to any folder, that folder included: a folder in
+/// the root is at depth 1. A file may sit in a folder at this depth.
+pub const MAX_FOLDER_DEPTH: usize = 16;
 pub const SUPERBLOCK_SLOTS: u64 = 2;
 pub const DATA_START_LBA: u64 = SUPERBLOCK_SLOTS;
 /// The fewest live objects any supported geometry allows; see [`object_limit`].
 pub const MIN_OBJECT_LIMIT: usize = 128;
 /// The most live objects any geometry allows; see [`object_limit`].
 pub const MAX_OBJECT_LIMIT: usize = 65_536;
+/// Longest name, in bytes, of any object, file or folder.
 pub const MAX_OBJECT_NAME_BYTES: usize = 32;
 /// Bytes of one object-table entry on disk.
-pub const TABLE_ENTRY_BYTES: usize = 72;
+pub const TABLE_ENTRY_BYTES: usize = 80;
+/// Bytes of one version 3 object-table entry.
+const LEGACY_TABLE_ENTRY_BYTES: usize = 72;
 /// The epoch of the first object a fresh store creates. Epoch 0 is never assigned, so a
 /// caller can use it to mean "not bound to an epoch".
 pub const FIRST_OBJECT_EPOCH: u64 = 1;
@@ -179,7 +217,7 @@ fn classify<D: BlockDevice>(
     } else if let Some(version) = slots
         .iter()
         .filter_map(|bytes| checksummed_format_version(bytes))
-        .find(|&version| version != 0 && version != STORE_VERSION)
+        .find(|&version| version != 0 && table_entry_bytes(version).is_none())
     {
         Refusal::UnsupportedVersion(version)
     } else if holds_interrupted_first_format(geometry, &slots)? {
@@ -195,21 +233,43 @@ fn classify<D: BlockDevice>(
     Ok(Classified::Refused(refusal))
 }
 
-/// Each slot is blank or the superblock [`ObjectStore::format`] writes on this geometry, cut
-/// after some byte and zero-filled. Called only on an unmountable, non-blank device, so at least
-/// one slot is a strict prefix: a whole copy would have mounted.
+/// Each slot is blank or the superblock [`ObjectStore::format`] writes on this geometry (this
+/// build's, or a version 3 build's), cut after some byte and zero-filled. Called only on an
+/// unmountable, non-blank device, so at least one slot is a strict prefix: a whole copy would
+/// have mounted.
 fn holds_interrupted_first_format(
     geometry: BlockGeometry,
     slots: &[Vec<u8>],
 ) -> Result<bool, StoreError> {
-    let fresh = encode_superblock(geometry, &Superblock::fresh())?;
-    Ok(slots.iter().all(|slot| {
-        let written = slot
-            .iter()
-            .rposition(|&byte| byte != 0)
-            .map_or(0, |last| last + 1);
-        slot[..written] == fresh[..written]
-    }))
+    for version in [STORE_VERSION, LEGACY_STORE_VERSION] {
+        let fresh = encode_superblock(
+            geometry,
+            &Superblock {
+                version,
+                ..Superblock::fresh()
+            },
+        )?;
+        if slots.iter().all(|slot| {
+            let written = slot
+                .iter()
+                .rposition(|&byte| byte != 0)
+                .map_or(0, |last| last + 1);
+            slot[..written] == fresh[..written]
+        }) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Bytes of one object-table entry in format `version`, or `None` for a version this build
+/// neither writes nor migrates.
+fn table_entry_bytes(version: u16) -> Option<usize> {
+    match version {
+        STORE_VERSION => Some(TABLE_ENTRY_BYTES),
+        LEGACY_STORE_VERSION => Some(LEGACY_TABLE_ENTRY_BYTES),
+        _ => None,
+    }
 }
 
 /// Format version of a superblock block carrying the store magic and a checksum that holds under
@@ -246,10 +306,37 @@ impl From<StoreError> for OpenError {
     }
 }
 
+/// Whether an object holds bytes or other objects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObjectKind {
+    File,
+    Folder,
+}
+
+impl ObjectKind {
+    fn encode(self) -> u8 {
+        match self {
+            Self::File => 0,
+            Self::Folder => 1,
+        }
+    }
+
+    fn decode(byte: u8) -> Option<Self> {
+        match byte {
+            0 => Some(Self::File),
+            1 => Some(Self::Folder),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredObject {
     id: u64,
     epoch: u64,
+    /// The folder it lives in: [`ROOT_FOLDER_ID`] or a folder object's id.
+    parent: u64,
+    kind: ObjectKind,
     name: String,
     data: Vec<u8>,
 }
@@ -257,6 +344,10 @@ pub struct StoredObject {
 impl StoredObject {
     pub fn id(&self) -> u64 {
         self.id
+    }
+
+    pub fn kind(&self) -> ObjectKind {
+        self.kind
     }
 
     /// Assigned when the object was created and kept across rewrites. A later object
@@ -307,6 +398,22 @@ pub enum StoreError {
     EpochExhausted,
     Incompatible(IncompatibleFormatError),
     Corrupt(CorruptFormatError),
+    /// An object created by id may not take an id from [`TREE_ID_BASE`] up.
+    InvalidObjectId,
+    /// The object named as a folder is a file.
+    NotAFolder,
+    /// The object named as a file is a folder.
+    NotAFile,
+    /// The folder already has a child of that name (and it cannot be replaced).
+    NameTaken,
+    /// Only an empty folder is removed.
+    FolderNotEmpty,
+    /// The folder would sit deeper than [`MAX_FOLDER_DEPTH`].
+    FolderTooDeep {
+        max: usize,
+    },
+    /// A folder cannot move into itself or one of its own folders.
+    MoveIntoOwnSubtree,
 }
 
 impl From<BlockIoError> for StoreError {
@@ -325,7 +432,9 @@ pub enum IncompatibleFormatError {
 pub enum CorruptFormatError {
     ChecksumMismatch,
     InvalidHeader,
-    InvalidObjectCount { count: u32 },
+    InvalidObjectCount {
+        count: u32,
+    },
     InvalidNameEncoding,
     DuplicateObjectId(u64),
     DuplicateObjectName,
@@ -336,6 +445,13 @@ pub enum CorruptFormatError {
     InvalidObjectEpoch,
     InvalidTableExtent,
     TableChecksumMismatch,
+    /// A kind byte that is neither file nor folder, or a folder with bytes or outside the
+    /// store's ids.
+    InvalidObjectKind,
+    /// An object whose folder is not the root or a live folder.
+    InvalidParent,
+    /// A chain of folders deeper than [`MAX_FOLDER_DEPTH`], or one that never reaches the root.
+    FolderTooDeep,
 }
 
 #[derive(Debug)]
@@ -348,6 +464,8 @@ pub struct ObjectStore<D> {
     objects: Vec<StoredObject>,
     /// A write, truncate or delete has been staged since the last commit that completed.
     uncommitted: bool,
+    /// The format version this store was migrated from when it was mounted, if any.
+    migrated_from: Option<u16>,
 }
 
 impl<D: BlockDevice> ObjectStore<D> {
@@ -367,22 +485,26 @@ impl<D: BlockDevice> ObjectStore<D> {
             next_epoch: superblock.next_epoch,
             objects: Vec::new(),
             uncommitted: false,
+            migrated_from: None,
         })
     }
 
+    /// Mounts the newest intact generation. A [`LEGACY_STORE_VERSION`] generation is
+    /// migrated: committed again, at once, in this build's format.
     pub fn mount(mut device: D) -> Result<Self, StoreError> {
         let geometry = validate_geometry(device.geometry())?;
         let state = select_committed_state(&mut device, geometry)?;
-        Ok(Self::with_committed_state(device, geometry, state))
+        Self::with_committed_state(device, geometry, state)
     }
 
-    /// Mounts the store on `device`, formatting it only when [`probe`] finds it blank.
+    /// Mounts the store on `device`, formatting it only when [`probe`] finds it blank. Only
+    /// a format, or the migration of an older generation ([`mount`](Self::mount)), writes.
     pub fn open(mut device: D) -> Result<(Self, Opened), OpenError> {
         let geometry = validate_geometry(device.geometry())?;
         match classify(&mut device, geometry)? {
             Classified::Blank => Ok((Self::format(device)?, Opened::Formatted)),
             Classified::Mountable(state) => Ok((
-                Self::with_committed_state(device, geometry, state),
+                Self::with_committed_state(device, geometry, state)?,
                 Opened::Mounted,
             )),
             Classified::Refused(refusal) => Err(OpenError::Refused(refusal)),
@@ -393,8 +515,8 @@ impl<D: BlockDevice> ObjectStore<D> {
         device: D,
         geometry: BlockGeometry,
         (active_slot, superblock, objects): CommittedState,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, StoreError> {
+        let mut store = Self {
             device,
             geometry,
             generation: superblock.generation,
@@ -402,7 +524,21 @@ impl<D: BlockDevice> ObjectStore<D> {
             next_epoch: superblock.next_epoch,
             objects,
             uncommitted: false,
+            migrated_from: None,
+        };
+        if superblock.version != STORE_VERSION {
+            // Nothing is staged, so this commit is exactly the mounted generation in this
+            // build's format. If it fails, the older generation is still the newest on disk.
+            store.commit()?;
+            store.migrated_from = Some(superblock.version);
         }
+        Ok(store)
+    }
+
+    /// The format version the mount migrated this store from, or `None` when it was already
+    /// in this build's format (or was formatted).
+    pub fn migrated_from(&self) -> Option<u16> {
+        self.migrated_from
     }
 
     pub fn geometry(&self) -> BlockGeometry {
@@ -441,6 +577,13 @@ impl<D: BlockDevice> ObjectStore<D> {
         self.uncommitted
     }
 
+    /// Stages object `id` holding `data`. `name` is its name in the root folder: an object
+    /// missing so far is created there, a root object takes the name, and writing a name
+    /// another root object has, under a new id, replaces that object. A file that lives in
+    /// another folder keeps its name and folder and only takes the bytes. A folder is never
+    /// written ([`StoreError::NotAFile`]), a new object never gets an id from
+    /// [`TREE_ID_BASE`] up, and a name the folder operations gave never moves to a new id
+    /// ([`StoreError::IdentityConflict`]).
     pub fn write_object(&mut self, id: u64, name: &str, data: &[u8]) -> Result<(), StoreError> {
         validate_object_name(name)?;
         if data.len() > u32::MAX as usize {
@@ -451,7 +594,30 @@ impl<D: BlockDevice> ObjectStore<D> {
         }
 
         let id_index = self.objects.iter().position(|object| object.id == id);
-        let name_index = self.objects.iter().position(|object| object.name == name);
+        if let Some(index) = id_index {
+            let object = &mut self.objects[index];
+            if object.kind == ObjectKind::Folder {
+                return Err(StoreError::NotAFile);
+            }
+            if object.parent != ROOT_FOLDER_ID {
+                object.data = data.to_vec();
+                self.uncommitted = true;
+                return Ok(());
+            }
+        }
+        let name_index = self
+            .objects
+            .iter()
+            .position(|object| object.parent == ROOT_FOLDER_ID && object.name == name);
+        if let Some(index) = name_index {
+            let object = &self.objects[index];
+            if object.kind == ObjectKind::Folder {
+                return Err(StoreError::NotAFile);
+            }
+            if object.id != id && object.id >= TREE_ID_BASE {
+                return Err(StoreError::IdentityConflict);
+            }
+        }
 
         let target_index = match (id_index, name_index) {
             (Some(left), Some(right)) if left == right => Some(left),
@@ -459,6 +625,9 @@ impl<D: BlockDevice> ObjectStore<D> {
             (Some(index), None) | (None, Some(index)) => Some(index),
             (None, None) => None,
         };
+        if id_index.is_none() && id >= TREE_ID_BASE {
+            return Err(StoreError::InvalidObjectId);
+        }
 
         match target_index {
             Some(index) => {
@@ -472,6 +641,8 @@ impl<D: BlockDevice> ObjectStore<D> {
                 self.objects[index] = StoredObject {
                     id,
                     epoch,
+                    parent: ROOT_FOLDER_ID,
+                    kind: ObjectKind::File,
                     name: String::from(name),
                     data: data.to_vec(),
                 };
@@ -485,6 +656,8 @@ impl<D: BlockDevice> ObjectStore<D> {
                 self.objects.push(StoredObject {
                     id,
                     epoch,
+                    parent: ROOT_FOLDER_ID,
+                    kind: ObjectKind::File,
                     name: String::from(name),
                     data: data.to_vec(),
                 });
@@ -511,12 +684,18 @@ impl<D: BlockDevice> ObjectStore<D> {
     ///
     /// The id and name are free again at once: a later staged write may create a different
     /// object under either, and the commit applies the delete and that write together.
+    /// A folder is removed only when it is empty ([`StoreError::FolderNotEmpty`]).
     pub fn delete_object(&mut self, id: u64) -> Result<(), StoreError> {
         let index = self
             .objects
             .iter()
             .position(|object| object.id == id)
             .ok_or(StoreError::NotFound)?;
+        if self.objects[index].kind == ObjectKind::Folder
+            && self.objects.iter().any(|object| object.parent == id)
+        {
+            return Err(StoreError::FolderNotEmpty);
+        }
         self.objects.remove(index);
         self.uncommitted = true;
         Ok(())
@@ -607,9 +786,13 @@ impl<D: BlockDevice> ObjectStore<D> {
         Ok(())
     }
 
-    /// Index of object `id`, staging an empty object under `name` when there is none.
+    /// Index of file `id`, staging an empty object under `name` in the root folder when there
+    /// is none.
     fn index_or_create(&mut self, id: u64, name: &str) -> Result<usize, StoreError> {
         if let Some(index) = self.objects.iter().position(|object| object.id == id) {
+            if self.objects[index].kind == ObjectKind::Folder {
+                return Err(StoreError::NotAFile);
+            }
             return Ok(index);
         }
         self.write_object(id, name, &[])?;
@@ -627,12 +810,17 @@ impl<D: BlockDevice> ObjectStore<D> {
             .ok_or(StoreError::NotFound)
     }
 
+    /// The bytes of the file `name` in the root folder.
     pub fn read_object_by_name(&self, name: &str) -> Result<Vec<u8>, StoreError> {
-        self.objects
+        let object = self
+            .objects
             .iter()
-            .find(|object| object.name == name)
-            .map(|object| object.data.clone())
-            .ok_or(StoreError::NotFound)
+            .find(|object| object.parent == ROOT_FOLDER_ID && object.name == name)
+            .ok_or(StoreError::NotFound)?;
+        if object.kind == ObjectKind::Folder {
+            return Err(StoreError::NotAFile);
+        }
+        Ok(object.data.clone())
     }
 
     pub fn commit(&mut self) -> Result<(), StoreError> {
@@ -655,6 +843,7 @@ impl<D: BlockDevice> ObjectStore<D> {
         self.device.flush()?;
 
         let superblock = Superblock {
+            version: STORE_VERSION,
             generation: next_generation,
             object_count: u32::try_from(object_layout.len())
                 .expect("object layout count fits within u32"),
@@ -676,6 +865,8 @@ impl<D: BlockDevice> ObjectStore<D> {
 struct ObjectLayout {
     id: u64,
     epoch: u64,
+    parent: u64,
+    kind: ObjectKind,
     name: String,
     data: Vec<u8>,
     data_len: u32,
@@ -686,6 +877,8 @@ struct ObjectLayout {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Superblock {
+    /// [`STORE_VERSION`], or [`LEGACY_STORE_VERSION`] for a generation read to migrate.
+    version: u16,
     generation: u64,
     object_count: u32,
     next_epoch: u64,
@@ -707,13 +900,14 @@ impl Superblock {
     /// What [`ObjectStore::format`] writes to both slots.
     fn fresh() -> Self {
         Self {
+            version: STORE_VERSION,
             generation: 0,
             object_count: 0,
             next_epoch: FIRST_OBJECT_EPOCH,
             table: TableExtent {
                 start_lba: 0,
                 block_count: 0,
-                checksum: table_checksum(0, 0, &[]),
+                checksum: table_checksum(0, 0, TABLE_ENTRY_BYTES, &[]),
             },
             objects: Vec::new(),
         }
@@ -851,11 +1045,11 @@ fn decode_superblock(
     }
 
     let version = read_u16(bytes, 4);
-    if version != STORE_VERSION {
+    let Some(entry_bytes) = table_entry_bytes(version) else {
         return Err(SlotDecodeError::Incompatible(
             IncompatibleFormatError::UnsupportedVersion(version),
         ));
-    }
+    };
 
     if superblock_checksum(bytes) != read_u32(bytes, CHECKSUM_RANGE.start) {
         return Err(SlotDecodeError::Corrupt(
@@ -898,9 +1092,11 @@ fn decode_superblock(
             CorruptFormatError::InvalidObjectEpoch,
         ));
     }
-    validate_table_extent(geometry, slot, object_count, table).map_err(SlotDecodeError::Corrupt)?;
+    validate_table_extent(geometry, slot, entry_bytes, object_count, table)
+        .map_err(SlotDecodeError::Corrupt)?;
 
     Ok(Superblock {
+        version,
         generation,
         object_count,
         next_epoch,
@@ -909,20 +1105,21 @@ fn decode_superblock(
     })
 }
 
-/// Blocks an object table of `count` entries occupies.
-fn table_blocks(geometry: BlockGeometry, count: usize) -> u64 {
-    let bytes = u64::try_from(count * TABLE_ENTRY_BYTES).expect("table size fits in u64");
+/// Blocks an object table of `count` entries of `entry_bytes` each occupies.
+fn table_blocks(geometry: BlockGeometry, entry_bytes: usize, count: usize) -> u64 {
+    let bytes = u64::try_from(count * entry_bytes).expect("table size fits in u64");
     bytes.div_ceil(u64::from(geometry.logical_block_size()))
 }
 
 fn validate_table_extent(
     geometry: BlockGeometry,
     slot: u64,
+    entry_bytes: usize,
     object_count: u32,
     table: TableExtent,
 ) -> Result<(), CorruptFormatError> {
     let count = usize::try_from(object_count).expect("object count fits in usize");
-    if u64::from(table.block_count) != table_blocks(geometry, count) {
+    if u64::from(table.block_count) != table_blocks(geometry, entry_bytes, count) {
         return Err(CorruptFormatError::InvalidTableExtent);
     }
     if table.block_count == 0 {
@@ -965,31 +1162,53 @@ fn read_table<D: BlockDevice>(
             &mut bytes,
         )?;
     }
-    let entries = &bytes[..count * TABLE_ENTRY_BYTES];
+    let entry_bytes = table_entry_bytes(superblock.version).expect("decoded version is supported");
+    let entries = &bytes[..count * entry_bytes];
     if bytes[entries.len()..].iter().any(|&byte| byte != 0)
-        || table_checksum(superblock.generation, superblock.table.start_lba, entries)
-            != superblock.table.checksum
+        || table_checksum(
+            superblock.generation,
+            superblock.table.start_lba,
+            entry_bytes,
+            entries,
+        ) != superblock.table.checksum
     {
         return Err(StoreError::Corrupt(
             CorruptFormatError::TableChecksumMismatch,
         ));
     }
-    let layouts = decode_table(entries).map_err(StoreError::Corrupt)?;
+    let layouts = decode_table(superblock.version, entries).map_err(StoreError::Corrupt)?;
     validate_layouts(geometry, slot, superblock, &layouts).map_err(StoreError::Corrupt)?;
     Ok(layouts)
 }
 
-fn decode_table(entries: &[u8]) -> Result<Vec<ObjectLayout>, CorruptFormatError> {
-    let mut layouts = Vec::with_capacity(entries.len() / TABLE_ENTRY_BYTES);
-    for entry in entries.chunks_exact(TABLE_ENTRY_BYTES) {
+/// Decodes the entries of a `version` object table. Both versions share the first 38 bytes:
+/// id, epoch, start LBA, data length, block count, payload CRC and name length. Version 4
+/// then has the kind byte, a reserved zero byte, the parent folder's id and the name at 48;
+/// version 3 has two reserved zero bytes and the name at 40, and every object is a file in
+/// the root folder.
+fn decode_table(version: u16, entries: &[u8]) -> Result<Vec<ObjectLayout>, CorruptFormatError> {
+    let entry_bytes = table_entry_bytes(version).expect("decoded version is supported");
+    let legacy = version == LEGACY_STORE_VERSION;
+    let mut layouts = Vec::with_capacity(entries.len() / entry_bytes);
+    for entry in entries.chunks_exact(entry_bytes) {
         let name_len = usize::from(read_u16(entry, 36));
-        if read_u16(entry, 38) != 0 {
-            return Err(CorruptFormatError::InvalidHeader);
-        }
+        let (kind, parent, name_at) = if legacy {
+            if read_u16(entry, 38) != 0 {
+                return Err(CorruptFormatError::InvalidHeader);
+            }
+            (ObjectKind::File, ROOT_FOLDER_ID, 40)
+        } else {
+            if entry[39] != 0 {
+                return Err(CorruptFormatError::InvalidHeader);
+            }
+            let kind =
+                ObjectKind::decode(entry[38]).ok_or(CorruptFormatError::InvalidObjectKind)?;
+            (kind, read_u64(entry, 40), 48)
+        };
         if name_len == 0 || name_len > MAX_OBJECT_NAME_BYTES {
             return Err(CorruptFormatError::InvalidNameEncoding);
         }
-        let name_bytes = &entry[40..40 + MAX_OBJECT_NAME_BYTES];
+        let name_bytes = &entry[name_at..name_at + MAX_OBJECT_NAME_BYTES];
         if name_bytes[name_len..].iter().any(|byte| *byte != 0) {
             return Err(CorruptFormatError::InvalidNameEncoding);
         }
@@ -998,6 +1217,8 @@ fn decode_table(entries: &[u8]) -> Result<Vec<ObjectLayout>, CorruptFormatError>
         layouts.push(ObjectLayout {
             id: read_u64(entry, 0),
             epoch: read_u64(entry, 8),
+            parent,
+            kind,
             name: String::from(name),
             data: Vec::new(),
             start_lba: read_u64(entry, 16),
@@ -1023,8 +1244,10 @@ fn encode_table(layouts: &[ObjectLayout]) -> Vec<u8> {
             36,
             u16::try_from(object.name.len()).expect("validated name length fits in u16"),
         );
+        entry[38] = object.kind.encode();
+        write_u64(entry, 40, object.parent);
         let name_bytes = object.name.as_bytes();
-        entry[40..40 + name_bytes.len()].copy_from_slice(name_bytes);
+        entry[48..48 + name_bytes.len()].copy_from_slice(name_bytes);
     }
     bytes
 }
@@ -1055,14 +1278,14 @@ fn write_table<D: BlockDevice>(
     Ok(())
 }
 
-/// CRC-32C of an object table, bound to the generation that wrote it and where it was
-/// written as well as to its bytes.
-fn table_checksum(generation: u64, start_lba: u64, entries: &[u8]) -> u32 {
+/// CRC-32C of an object table of `entry_bytes` entries, bound to the generation that wrote it
+/// and where it was written as well as to its bytes.
+fn table_checksum(generation: u64, start_lba: u64, entry_bytes: usize, entries: &[u8]) -> u32 {
     let mut crc = Crc32c::new();
     crc.update(&generation.to_le_bytes());
     crc.update(&start_lba.to_le_bytes());
     crc.update(
-        &u32::try_from(entries.len() / TABLE_ENTRY_BYTES)
+        &u32::try_from(entries.len() / entry_bytes)
             .expect("entry count fits in u32")
             .to_le_bytes(),
     );
@@ -1099,12 +1322,6 @@ fn validate_layouts(
             .any(|other| other.id == left.id)
         {
             return Err(CorruptFormatError::DuplicateObjectId(left.id));
-        }
-        if objects[..left_index]
-            .iter()
-            .any(|other| other.name == left.name)
-        {
-            return Err(CorruptFormatError::DuplicateObjectName);
         }
         if left.epoch < FIRST_OBJECT_EPOCH
             || left.epoch >= superblock.next_epoch
@@ -1164,6 +1381,55 @@ fn validate_layouts(
         }
     }
 
+    validate_tree(objects)
+}
+
+/// The folder structure of a table: every object is in the root or in a folder of the
+/// table, names are unique in each folder (and valid there), folders hold no bytes and have
+/// the store's ids, and every chain of folders reaches the root within [`MAX_FOLDER_DEPTH`].
+fn validate_tree(objects: &[ObjectLayout]) -> Result<(), CorruptFormatError> {
+    // Linear scans, like the duplicate checks above, rather than maps or sorts: the storage
+    // service's image has a fixed code budget in the kernel (`STORAGE_SERVICE_MAX_CODE_PAGES`).
+    let parent_of = |folder: u64| {
+        objects
+            .iter()
+            .find(|object| object.id == folder && object.kind == ObjectKind::Folder)
+            .map(|object| object.parent)
+    };
+    for (index, object) in objects.iter().enumerate() {
+        if objects[..index]
+            .iter()
+            .any(|other| other.parent == object.parent && other.name == object.name)
+        {
+            return Err(CorruptFormatError::DuplicateObjectName);
+        }
+    }
+    for object in objects {
+        if object.id == ROOT_FOLDER_ID {
+            return Err(CorruptFormatError::InvalidParent);
+        }
+        if object.kind == ObjectKind::Folder
+            && (object.id < TREE_ID_BASE || object.data_len != 0 || object.block_count != 0)
+        {
+            return Err(CorruptFormatError::InvalidObjectKind);
+        }
+        if object.parent != ROOT_FOLDER_ID && parent_of(object.parent).is_none() {
+            return Err(CorruptFormatError::InvalidParent);
+        }
+        if object.parent != ROOT_FOLDER_ID && folders::validate_child_name(&object.name).is_err() {
+            return Err(CorruptFormatError::InvalidNameEncoding);
+        }
+        // Folders above the object, its own folder included; a folder counts itself.
+        let mut depth = usize::from(object.kind == ObjectKind::Folder);
+        let mut folder = object.parent;
+        while folder != ROOT_FOLDER_ID {
+            depth += 1;
+            if depth > MAX_FOLDER_DEPTH {
+                return Err(CorruptFormatError::FolderTooDeep);
+            }
+            folder = parent_of(folder).ok_or(CorruptFormatError::InvalidParent)?;
+        }
+    }
     Ok(())
 }
 
@@ -1178,6 +1444,8 @@ fn load_objects<D: BlockDevice>(
         objects.push(StoredObject {
             id: layout.id,
             epoch: layout.epoch,
+            parent: layout.parent,
+            kind: layout.kind,
             name: layout.name.clone(),
             data,
         });
@@ -1225,6 +1493,8 @@ fn build_object_layout(
         layouts.push(ObjectLayout {
             id: object.id,
             epoch: object.epoch,
+            parent: object.parent,
+            kind: object.kind,
             name: object.name.clone(),
             data: object.data.clone(),
             data_len: data_len_u32,
@@ -1240,7 +1510,7 @@ fn build_object_layout(
     }
 
     // The table follows the payloads it describes.
-    let table_block_count = table_blocks(geometry, layouts.len());
+    let table_block_count = table_blocks(geometry, TABLE_ENTRY_BYTES, layouts.len());
     let table_start = if table_block_count == 0 { 0 } else { next_lba };
     next_lba = next_lba.saturating_add(table_block_count);
 
@@ -1256,7 +1526,12 @@ fn build_object_layout(
     let table = TableExtent {
         start_lba: table_start,
         block_count: u32::try_from(table_block_count).expect("table fits within the arena"),
-        checksum: table_checksum(generation, table_start, &encode_table(&layouts)),
+        checksum: table_checksum(
+            generation,
+            table_start,
+            TABLE_ENTRY_BYTES,
+            &encode_table(&layouts),
+        ),
     };
     Ok((layouts, table))
 }
@@ -1278,7 +1553,7 @@ fn encode_superblock(
 ) -> Result<Vec<u8>, StoreError> {
     let mut bytes = vec![0; block_size_bytes(geometry)];
     write_u32(&mut bytes, 0, STORE_MAGIC);
-    write_u16(&mut bytes, 4, STORE_VERSION);
+    write_u16(&mut bytes, 4, superblock.version);
     write_u64(&mut bytes, 12, superblock.generation);
     write_u32(&mut bytes, 20, geometry.logical_block_size());
     write_u64(&mut bytes, 24, geometry.block_count());
@@ -1503,22 +1778,28 @@ mod tests {
         for slot in 0..SUPERBLOCK_SLOTS {
             let layouts = layouts_for(slot);
             let layouts = layouts.as_slice();
-            let table_start = slot_data_arena(geometry, slot).end - 1;
+            let blocks = table_blocks(geometry, TABLE_ENTRY_BYTES, layouts.len());
+            let table_start = slot_data_arena(geometry, slot).end - blocks;
             let entries = encode_table(layouts);
             let superblock = Superblock {
+                version: STORE_VERSION,
                 generation: 1,
                 object_count: u32::try_from(layouts.len()).unwrap(),
                 next_epoch: 100,
                 table: TableExtent {
                     start_lba: table_start,
-                    block_count: 1,
-                    checksum: table_checksum(1, table_start, &entries),
+                    block_count: u32::try_from(blocks).unwrap(),
+                    checksum: table_checksum(1, table_start, TABLE_ENTRY_BYTES, &entries),
                 },
                 objects: Vec::new(),
             };
-            let mut block = vec![0; 512];
-            block[..entries.len()].copy_from_slice(&entries);
-            device.write_blocks(table_start, 1, &block).unwrap();
+            let mut table = vec![0; usize::try_from(blocks).unwrap() * 512];
+            table[..entries.len()].copy_from_slice(&entries);
+            for (index, block) in table.chunks_exact(512).enumerate() {
+                device
+                    .write_blocks(table_start + index as u64, 1, block)
+                    .unwrap();
+            }
             write_superblock(device, geometry, slot, &superblock).unwrap();
         }
         device.flush().unwrap();
@@ -1528,6 +1809,8 @@ mod tests {
         ObjectLayout {
             id: 7,
             epoch: 1,
+            parent: ROOT_FOLDER_ID,
+            kind: ObjectKind::File,
             name: String::from("alpha"),
             data: Vec::new(),
             data_len,
@@ -1902,7 +2185,7 @@ mod tests {
         device
             .write_blocks(superblock.table.start_lba, 1, &block)
             .unwrap();
-        let checksum = table_checksum(1, superblock.table.start_lba, &entries);
+        let checksum = table_checksum(1, superblock.table.start_lba, TABLE_ENTRY_BYTES, &entries);
         slot[68..72].copy_from_slice(&checksum.to_le_bytes());
         let sum = superblock_checksum(&slot);
         slot[CHECKSUM_RANGE].copy_from_slice(&sum.to_le_bytes());
@@ -2200,6 +2483,22 @@ mod tests {
         );
     }
 
+    /// A first format a version 3 build was interrupted in is still named as one.
+    #[test]
+    fn a_torn_version_three_first_format_is_refused_as_interrupted() {
+        let blank = vec![0; 512];
+        let mut slot = encode_superblock(
+            geometry(),
+            &Superblock {
+                version: LEGACY_STORE_VERSION,
+                ..Superblock::fresh()
+            },
+        )
+        .unwrap();
+        slot[40..].fill(0);
+        assert_open_refuses(device_with_slots(&slot, &blank), Refusal::InterruptedFormat);
+    }
+
     #[test]
     fn a_slot_that_departs_from_the_fresh_superblock_is_not_an_interrupted_format() {
         let blank = vec![0; 512];
@@ -2223,13 +2522,13 @@ mod tests {
     fn a_damaged_version_field_is_corruption_not_another_format() {
         let mut device = device_holding_one_object();
         let mut slot_a = durable_slot(&mut device, 0);
-        slot_a[4] ^= 0x04;
+        slot_a[4] ^= 0x02;
         let mut slot_b = durable_slot(&mut device, 1);
         slot_b[GENERATION_BYTE] ^= 0x01;
         device.write_blocks(0, 1, &slot_a).unwrap();
         device.write_blocks(1, 1, &slot_b).unwrap();
         device.flush().unwrap();
-        assert_eq!(superblock_format_version(&slot_a), Some(7));
+        assert_eq!(superblock_format_version(&slot_a), Some(6));
 
         assert_open_refuses(device, Refusal::SuperblocksInvalid);
     }
@@ -2383,6 +2682,188 @@ mod tests {
         assert_eq!(
             ObjectStore::mount(device).unwrap_err(),
             StoreError::Corrupt(CorruptFormatError::InvalidObjectEpoch)
+        );
+    }
+
+    /// An empty object of `kind` named `name` in `parent`, placed at the start of each slot's
+    /// arena when forged.
+    fn node(id: u64, epoch: u64, parent: u64, kind: ObjectKind, name: &str) -> ObjectLayout {
+        ObjectLayout {
+            id,
+            epoch,
+            parent,
+            kind,
+            name: String::from(name),
+            data: Vec::new(),
+            data_len: 0,
+            start_lba: 0,
+            block_count: 0,
+            data_checksum: 0,
+        }
+    }
+
+    /// Mounts a device whose both slots commit `nodes`.
+    fn mount_forged_tree(nodes: &[ObjectLayout]) -> Result<Vec<StoredObject>, StoreError> {
+        let mut device = FakeBlockDevice::new(geometry()).unwrap();
+        forge_committed_tables(&mut device, |slot| {
+            let start = slot_data_arena(geometry(), slot).start;
+            nodes
+                .iter()
+                .cloned()
+                .map(|mut node| {
+                    node.start_lba = start;
+                    node
+                })
+                .collect()
+        });
+        ObjectStore::mount(device).map(|store| store.objects().to_vec())
+    }
+
+    #[test]
+    fn a_well_formed_tree_mounts() {
+        let a = TREE_ID_BASE + 1;
+        let b = TREE_ID_BASE + 2;
+        let objects = mount_forged_tree(&[
+            node(a, 1, ROOT_FOLDER_ID, ObjectKind::Folder, "a"),
+            node(b, 2, a, ObjectKind::Folder, "b"),
+            // The same name in two folders, and a file created by id moved into one.
+            node(7, 3, a, ObjectKind::File, "x"),
+            node(TREE_ID_BASE + 4, 4, b, ObjectKind::File, "x"),
+            node(9, 5, ROOT_FOLDER_ID, ObjectKind::File, "x"),
+        ])
+        .unwrap();
+        assert_eq!(objects.len(), 5);
+        assert_eq!(objects[1].parent, a);
+        assert_eq!(objects[1].kind, ObjectKind::Folder);
+    }
+
+    #[test]
+    fn a_damaged_tree_is_rejected() {
+        let corrupt = |error| Err(StoreError::Corrupt(error));
+        let folder = TREE_ID_BASE + 1;
+        // A folder outside the store's ids, or holding bytes.
+        assert_eq!(
+            mount_forged_tree(&[node(5, 1, ROOT_FOLDER_ID, ObjectKind::Folder, "f")]),
+            corrupt(CorruptFormatError::InvalidObjectKind)
+        );
+        let mut with_bytes = node(folder, 1, ROOT_FOLDER_ID, ObjectKind::Folder, "f");
+        with_bytes.data_len = 1;
+        with_bytes.block_count = 1;
+        assert_eq!(
+            mount_forged_tree(&[with_bytes]),
+            corrupt(CorruptFormatError::InvalidObjectKind)
+        );
+        // A parent that is missing, a file, or the root's own id taken by an object.
+        assert_eq!(
+            mount_forged_tree(&[node(7, 1, folder, ObjectKind::File, "x")]),
+            corrupt(CorruptFormatError::InvalidParent)
+        );
+        assert_eq!(
+            mount_forged_tree(&[
+                node(folder, 1, ROOT_FOLDER_ID, ObjectKind::File, "f"),
+                node(7, 2, folder, ObjectKind::File, "x"),
+            ]),
+            corrupt(CorruptFormatError::InvalidParent)
+        );
+        assert_eq!(
+            mount_forged_tree(&[node(
+                ROOT_FOLDER_ID,
+                1,
+                ROOT_FOLDER_ID,
+                ObjectKind::File,
+                "r"
+            )]),
+            corrupt(CorruptFormatError::InvalidParent)
+        );
+        // Two children of one folder with one name; a name no folder child may have.
+        assert_eq!(
+            mount_forged_tree(&[
+                node(folder, 1, ROOT_FOLDER_ID, ObjectKind::Folder, "f"),
+                node(7, 2, folder, ObjectKind::File, "x"),
+                node(8, 3, folder, ObjectKind::File, "x"),
+            ]),
+            corrupt(CorruptFormatError::DuplicateObjectName)
+        );
+        assert_eq!(
+            mount_forged_tree(&[
+                node(folder, 1, ROOT_FOLDER_ID, ObjectKind::Folder, "f"),
+                node(7, 2, folder, ObjectKind::File, ".."),
+            ]),
+            corrupt(CorruptFormatError::InvalidNameEncoding)
+        );
+        // A cycle never reaches the root.
+        assert_eq!(
+            mount_forged_tree(&[
+                node(folder, 1, folder + 1, ObjectKind::Folder, "f"),
+                node(folder + 1, 2, folder, ObjectKind::Folder, "g"),
+            ]),
+            corrupt(CorruptFormatError::FolderTooDeep)
+        );
+    }
+
+    #[test]
+    fn a_tree_deeper_than_the_bound_is_rejected() {
+        let chain = |depth: usize| -> Vec<ObjectLayout> {
+            (1..=depth as u64)
+                .map(|level| {
+                    let parent = if level == 1 {
+                        ROOT_FOLDER_ID
+                    } else {
+                        TREE_ID_BASE + level - 1
+                    };
+                    node(TREE_ID_BASE + level, level, parent, ObjectKind::Folder, "d")
+                })
+                .collect()
+        };
+        assert_eq!(
+            mount_forged_tree(&chain(MAX_FOLDER_DEPTH)).unwrap().len(),
+            MAX_FOLDER_DEPTH
+        );
+        assert_eq!(
+            mount_forged_tree(&chain(MAX_FOLDER_DEPTH + 1)),
+            Err(StoreError::Corrupt(CorruptFormatError::FolderTooDeep))
+        );
+    }
+
+    #[test]
+    fn a_kind_byte_or_reserved_byte_out_of_range_is_rejected() {
+        let entries = encode_table(&[node(7, 1, ROOT_FOLDER_ID, ObjectKind::File, "x")]);
+        assert!(decode_table(STORE_VERSION, &entries).is_ok());
+        let mut bad = entries.clone();
+        bad[38] = 2;
+        assert_eq!(
+            decode_table(STORE_VERSION, &bad),
+            Err(CorruptFormatError::InvalidObjectKind)
+        );
+        let mut bad = entries;
+        bad[39] = 1;
+        assert_eq!(
+            decode_table(STORE_VERSION, &bad),
+            Err(CorruptFormatError::InvalidHeader)
+        );
+    }
+
+    #[test]
+    fn a_version_three_table_is_read_as_files_in_the_root() {
+        let mut entry = vec![0u8; LEGACY_TABLE_ENTRY_BYTES];
+        entry[..8].copy_from_slice(&7u64.to_le_bytes());
+        entry[8..16].copy_from_slice(&1u64.to_le_bytes());
+        entry[36..38].copy_from_slice(&5u16.to_le_bytes());
+        entry[40..45].copy_from_slice(b"alpha");
+        let layouts = decode_table(LEGACY_STORE_VERSION, &entry).unwrap();
+        assert_eq!(
+            (
+                layouts[0].id,
+                layouts[0].parent,
+                layouts[0].kind,
+                layouts[0].name.as_str()
+            ),
+            (7, ROOT_FOLDER_ID, ObjectKind::File, "alpha")
+        );
+        entry[38] = 1;
+        assert_eq!(
+            decode_table(LEGACY_STORE_VERSION, &entry),
+            Err(CorruptFormatError::InvalidHeader)
         );
     }
 

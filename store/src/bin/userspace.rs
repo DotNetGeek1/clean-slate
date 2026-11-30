@@ -999,6 +999,13 @@ fn store_error_code(error: StoreError) -> u64 {
         StoreError::Incompatible(_) => 19,
         StoreError::Corrupt(_) => 20,
         StoreError::EpochExhausted => 22,
+        StoreError::InvalidObjectId => 23,
+        StoreError::NotAFolder => 24,
+        StoreError::NotAFile => 25,
+        StoreError::NameTaken => 26,
+        StoreError::FolderNotEmpty => 27,
+        StoreError::FolderTooDeep { .. } => 28,
+        StoreError::MoveIntoOwnSubtree => 29,
     }
 }
 

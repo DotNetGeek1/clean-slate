@@ -107,8 +107,8 @@ const TEAR_OFFSETS: &[usize] = &[
     BLOCK + 48,
 ];
 const RANDOM_TEAR_OFFSETS: usize = 3;
-/// Fixed bit flips in each superblock slot: the magic, the version field (3
-/// becomes 2, 1 and 259), the checksum and the generation.
+/// Fixed bit flips in each superblock slot: the magic, the version field (4
+/// becomes 5, 6 and 260), the checksum and the generation.
 const FLIP_BITS: &[usize] = &[0, 32, 33, 40, 64, 96];
 /// Pending-write counts up to this enumerate every subset; above it, sample.
 const EXHAUSTIVE_SUBSET_LIMIT: usize = 6;
