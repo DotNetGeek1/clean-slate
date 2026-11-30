@@ -19,6 +19,7 @@ clean-slate-network = { path = "../network", features = ["fixture"] }
 clean-slate-block = { path = "../block", features = ["alloc"] }
 clean-slate-store = { path = "../store" }
 clean-slate-native-abi = { path = "../native-abi" }
+clean-slate-capability = { path = "../capability" }
 # The probe constants the native network lanes share with the guest (#359).
 clean-slate-service-fixtures = { path = "../service-fixtures" }
 rcgen = { version = "=0.13.2", default-features = false, features = ["pem", "crypto", "ring"] }
@@ -32,6 +33,9 @@ smoltcp = { version = "0.12.0", default-features = false, features = [
     "socket-tcp",
     "socket-icmp",
 ] }
+
+[dev-dependencies]
+clean-slate-nsh = { path = "../nsh" }
 
 [lints]
 workspace = true

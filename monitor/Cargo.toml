@@ -20,6 +20,7 @@ default = []
 userspace = []
 
 [dependencies]
+clean-slate-capability = { path = "../capability" }
 clean-slate-native-abi = { path = "../native-abi" }
 clean-slate-graphics = { path = "../graphics" }
 clean-slate-raster = { path = "../raster" }

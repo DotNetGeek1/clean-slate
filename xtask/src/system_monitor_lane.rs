@@ -48,13 +48,13 @@ const FORBIDDEN: [&str; 5] = [
     "[DOC ] exit reason=",
 ];
 
-const MONITOR: u32 = 0x5304;
+pub(crate) const MONITOR: u32 = 0x5304;
 /// The shell's listing of init's launchable rows: the playground, the terminal, the monitor and
 /// Documents.
 const LISTED: &str = "[SHELL] launcher listed=4";
 /// The monitor's rail slot: init lists its rows in manifest order.
-const MONITOR_SLOT: usize = 2;
-const MONITOR_NAME: &str = "monitor";
+pub(crate) const MONITOR_SLOT: usize = 2;
+pub(crate) const MONITOR_NAME: &str = "monitor";
 /// The Documents app (#415), the slot after the monitor's.
 const DOCUMENTS: u32 = 0x5305;
 const DOCUMENTS_SLOT: usize = 3;
@@ -71,7 +71,7 @@ fn probe_command() -> String {
 }
 
 /// The default desktop settled with the monitor idle, and the shell listed it.
-fn check_boot(segment: &str) -> Result<(), String> {
+pub(crate) fn check_boot(segment: &str) -> Result<(), String> {
     if !segment.contains(SETTLED_TERMINAL_DESKTOP) {
         return Err(format!(
             "init has not settled: no {SETTLED_TERMINAL_DESKTOP:?}"
@@ -90,7 +90,7 @@ fn check_boot(segment: &str) -> Result<(), String> {
 
 /// The monitor's `[MON ]` line starting with `prefix`, from its console stream, as the text
 /// after the prefix.
-fn monitor_line(segment: &str, pid: u64, prefix: &str) -> Option<String> {
+pub(crate) fn monitor_line(segment: &str, pid: u64, prefix: &str) -> Option<String> {
     let want = format!("[IPC ] console pid={pid}: [MON ] {prefix}");
     lines(segment)
         .filter_map(|line| line.find(&want).map(|at| &line[at + want.len()..]))
@@ -100,7 +100,7 @@ fn monitor_line(segment: &str, pid: u64, prefix: &str) -> Option<String> {
 
 /// The rail click started the monitor: its launch passed the audit, and it reported ready
 /// with a snapshot of every row, itself among them, and the network counters. Returns its pid.
-fn check_opened(segment: &str) -> Result<u64, String> {
+pub(crate) fn check_opened(segment: &str) -> Result<u64, String> {
     if !segment.contains(&format!("[SHELL] rail start={MONITOR_NAME}")) {
         return Err(format!("no \"[SHELL] rail start={MONITOR_NAME}\""));
     }
@@ -169,7 +169,7 @@ fn check_gone(segment: &str, monitor: u64, probe: u64) -> Result<(), String> {
 }
 
 /// The monitor window's content rectangle at `origin`.
-fn monitor_content(origin: Point) -> Rect {
+pub(crate) fn monitor_content(origin: Point) -> Rect {
     let Size { width, height } = clean_slate_monitor::render::WINDOW_SIZE;
     Rect {
         x: origin.x,
@@ -181,7 +181,7 @@ fn monitor_content(origin: Point) -> Rect {
 
 impl Lane {
     /// Clicks rail slot `slot` and waits for `check` on the output since the click.
-    fn rail_click<T>(
+    pub(crate) fn rail_click<T>(
         &mut self,
         slot: usize,
         what: &str,

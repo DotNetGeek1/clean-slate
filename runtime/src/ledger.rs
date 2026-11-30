@@ -2,9 +2,13 @@
 //! touched which files and network destinations, and what was refused. The wire format is
 //! `clean_slate_native_abi::ledger`. Connecting needs `LEDGER_READ` (`Grant::LedgerReader`).
 
-use clean_slate_capability::{ResourceClass, LEDGER_PORT_ID};
+use core::fmt::{self, Write};
+
+use clean_slate_capability::{NetDestination, ResourceClass, LEDGER_PORT_ID};
+use clean_slate_native_abi::directory::HOME_DIRECTORY_ID;
 use clean_slate_native_abi::ledger::{
-    LedgerQuery, LedgerRequest, LedgerRow, LedgerStatus, PageEnd,
+    DestinationRow, FileRow, LedgerQuery, LedgerRequest, LedgerRow, LedgerStatus, PageEnd,
+    RefusalRow, Seen, LEDGER_FLAG_DOCUMENTS, LEDGER_FLAG_GONE, LEDGER_FLAG_NAME_UNREAD,
 };
 use clean_slate_native_abi::status::{STATUS_EINVAL, STATUS_EIO, STATUS_ENOENT};
 
@@ -87,6 +91,123 @@ impl Ledger {
     }
 }
 
+// --- text -------------------------------------------------------------------------------
+//
+// The shell's `ledger` command and the task monitor's Access view (#411) say the same things
+// the same way.
+
+/// `FileAccess` mode names, by bit: a [`clean_slate_native_abi::ledger::FileRow`]'s `modes`
+/// has bit `m` set for mode `m`.
+pub const MODE_NAMES: [&str; 5] = ["read", "write", "create", "delete", "rename"];
+/// One letter per mode, in [`MODE_NAMES`] order: `rwcdn`.
+pub const MODE_LETTERS: [u8; 5] = *b"rwcdn";
+
+/// The modes in `modes` as words: `write,create`, or `-` for none.
+pub fn write_modes(modes: u8, f: &mut impl Write) -> fmt::Result {
+    let mut first = true;
+    for (bit, name) in MODE_NAMES.iter().enumerate() {
+        if modes & (1 << bit) != 0 {
+            if !first {
+                f.write_char(',')?;
+            }
+            f.write_str(name)?;
+            first = false;
+        }
+    }
+    if first {
+        f.write_char('-')?;
+    }
+    Ok(())
+}
+
+/// The modes in `modes` as five letters, `-` for a mode not used: `-wc--` for write and
+/// create.
+pub fn mode_letters(modes: u8) -> [u8; 5] {
+    let mut out = *b"-----";
+    for (bit, letter) in MODE_LETTERS.iter().enumerate() {
+        if modes & (1 << bit) != 0 {
+            out[bit] = *letter;
+        }
+    }
+    out
+}
+
+/// A file row's name: `note.txt`, `Documents/plan.txt`, `(home)` for the home folder's own
+/// table (its listing, read when an app lists or looks up names), or the object id when the
+/// ledger has no name for it (`0x4d0003 (gone)`, or just the id when the name could not be read).
+pub fn write_file_name(row: &FileRow, f: &mut impl Write) -> fmt::Result {
+    if row.object == HOME_DIRECTORY_ID {
+        return f.write_str("(home)");
+    }
+    if row.name_flags & LEDGER_FLAG_DOCUMENTS != 0 {
+        f.write_str("Documents/")?;
+    }
+    let name = core::str::from_utf8(row.name()).unwrap_or("");
+    if row.name_flags & LEDGER_FLAG_GONE != 0 {
+        write!(f, "{:#x} (gone)", row.object)
+    } else if row.name_flags & LEDGER_FLAG_NAME_UNREAD != 0 || name.is_empty() {
+        write!(f, "{:#x}", row.object)
+    } else {
+        f.write_str(name)
+    }
+}
+
+/// A `NetDestination` encoding as `a.b.c.d:port/tcp`, or its raw value when it is not one.
+pub fn write_destination(destination: u64, f: &mut impl Write) -> fmt::Result {
+    match NetDestination::decode(destination) {
+        Some(dest) => dest.write_to(f),
+        None => write!(f, "{destination:#x}"),
+    }
+}
+
+/// What a destination row names: the destination, or for a lookup the name looked up (`...`
+/// after a name the ledger had to cut).
+pub fn write_destination_row(row: &DestinationRow, f: &mut impl Write) -> fmt::Result {
+    if !row.is_lookup() {
+        return write_destination(row.destination, f);
+    }
+    match core::str::from_utf8(row.name()) {
+        Ok(name) if !name.is_empty() => f.write_str(name)?,
+        _ => f.write_str("(name)")?,
+    }
+    if row.name_cut {
+        f.write_str("...")?;
+    }
+    Ok(())
+}
+
+/// For a lookup row, the first answer's address (`a.b.c.d`), if it had one.
+pub fn lookup_answer(row: &DestinationRow) -> Option<[u8; 4]> {
+    let address = NetDestination::decode(row.destination)?.addr;
+    (row.is_lookup() && address != [0; 4]).then_some(address)
+}
+
+/// Whether a refusal was of the network policy (else of a directory, for a file).
+pub const fn is_net_refusal(row: &RefusalRow) -> bool {
+    row.class == ResourceClass::Network as u8
+}
+
+/// What was refused: the destination, or `file 0x4d0003` for a file (the ledger keeps a refused
+/// file's object id only).
+pub fn write_refusal_target(row: &RefusalRow, f: &mut impl Write) -> fmt::Result {
+    if is_net_refusal(row) {
+        write_destination(row.target, f)
+    } else {
+        write!(f, "file {:#x}", row.target)
+    }
+}
+
+/// The order of last-seen stamps: by boot, then wall-clock stamps after monotonic ones (a
+/// boot's clock comes after its first records), then by time.
+pub const fn seen_key(seen: Seen) -> (u16, bool, u64) {
+    (seen.boot, seen.wall, seen.ns)
+}
+
+/// Sorts `rows` newest first by `last`: the ledger answers in slot order.
+pub fn newest_first<T>(rows: &mut [T], last: impl Fn(&T) -> Seen) {
+    rows.sort_unstable_by_key(|row| core::cmp::Reverse(seen_key(last(row))));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -155,6 +276,107 @@ mod tests {
         );
         assert_eq!(second.cursor, 2);
         assert_eq!(sys.server_recv_frame(), None);
+    }
+
+    #[test]
+    fn texts_name_modes_destinations_and_refusals() {
+        use clean_slate_capability::NetTransport;
+        use std::string::String;
+        let mut modes = String::new();
+        write_modes(0b0110, &mut modes).unwrap();
+        assert_eq!(modes, "write,create");
+        let mut none = String::new();
+        write_modes(0, &mut none).unwrap();
+        assert_eq!(none, "-");
+        assert_eq!(&mode_letters(0b0110), b"-wc--");
+        assert_eq!(&mode_letters(0b11111), b"rwcdn");
+        let mut home = String::new();
+        write_file_name(
+            &FileRow {
+                object: HOME_DIRECTORY_ID,
+                ..FileRow::default()
+            },
+            &mut home,
+        )
+        .unwrap();
+        assert_eq!(home, "(home)");
+
+        let fixture = NetDestination {
+            transport: NetTransport::Tcp,
+            addr: [10, 77, 0, 50],
+            port: 4001,
+        }
+        .encode();
+        let mut text = String::new();
+        write_destination_row(
+            &DestinationRow {
+                destination: fixture,
+                ..DestinationRow::default()
+            },
+            &mut text,
+        )
+        .unwrap();
+        assert_eq!(text, "10.77.0.50:4001/tcp");
+        let mut name = [0u8; 24];
+        name[..15].copy_from_slice(b"m7.fixture.test");
+        let lookup = DestinationRow {
+            destination: NetDestination {
+                transport: NetTransport::Resolve,
+                addr: [10, 77, 0, 50],
+                port: 0,
+            }
+            .encode(),
+            name,
+            name_len: 15,
+            name_cut: true,
+            ..DestinationRow::default()
+        };
+        let mut text = String::new();
+        write_destination_row(&lookup, &mut text).unwrap();
+        assert_eq!(text, "m7.fixture.test...");
+        assert_eq!(lookup_answer(&lookup), Some([10, 77, 0, 50]));
+
+        let refused = RefusalRow {
+            class: ResourceClass::Network as u8,
+            target: NetDestination {
+                port: 0,
+                ..NetDestination::decode(fixture).unwrap()
+            }
+            .encode(),
+            ..RefusalRow::default()
+        };
+        let mut text = String::new();
+        write_refusal_target(&refused, &mut text).unwrap();
+        assert_eq!(text, "10.77.0.50:0/tcp");
+        let file = RefusalRow {
+            class: ResourceClass::PersistentObject as u8,
+            target: 0x4d_0003,
+            ..RefusalRow::default()
+        };
+        let mut text = String::new();
+        write_refusal_target(&file, &mut text).unwrap();
+        assert_eq!(text, "file 0x4d0003");
+    }
+
+    #[test]
+    fn rows_sort_newest_first() {
+        let seen = |boot, ns, wall| Seen { boot, ns, wall };
+        let mut rows = [
+            seen(1, 50, true),
+            seen(2, 5, false),
+            seen(2, 1_000, true),
+            seen(1, 70, true),
+        ];
+        newest_first(&mut rows, |row| *row);
+        assert_eq!(
+            rows,
+            [
+                seen(2, 1_000, true),
+                seen(2, 5, false),
+                seen(1, 70, true),
+                seen(1, 50, true),
+            ]
+        );
     }
 
     #[test]

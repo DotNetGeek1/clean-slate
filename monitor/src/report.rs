@@ -2,9 +2,10 @@
 
 use core::fmt::Write;
 
+use crate::access::{Access, AccessState};
 use crate::render::{cpu_text, name_text};
 use crate::sample::Sample;
-use crate::table::Process;
+use crate::table::{Column, Process, Table};
 use crate::text::Text;
 
 pub type Line = Text<128>;
@@ -45,5 +46,56 @@ pub fn gone_line(process: &Process) -> Line {
         process.pid,
         name_text(process)
     );
+    out
+}
+
+/// `[MON ] order by=pid pids=1,2,5,7`: the table's rows after a heading click, top to bottom,
+/// so a lane can find a row to click.
+pub fn order_line(table: &Table) -> Line {
+    let mut out = Line::new();
+    let sort = table.sort();
+    let column = match sort.column {
+        Column::Name => "name",
+        Column::Pid => "pid",
+        Column::Kind => "kind",
+        Column::Cpu => "cpu",
+        Column::Private => "private",
+        Column::Shared => "shared",
+        Column::NetIn => "net-in",
+        Column::NetOut => "net-out",
+    };
+    let _ = write!(
+        out,
+        "[MON ] order by={column}{} pids=",
+        if sort.descending { "-" } else { "" }
+    );
+    for (index, process) in table.rows().enumerate() {
+        let _ = write!(out, "{}{}", if index > 0 { "," } else { "" }, process.pid);
+    }
+    let _ = out.write_str("\n");
+    out
+}
+
+/// `[MON ] access pid=7 app=0x5400 files=1 net=2 refused=1`: the Access view's answer, when it
+/// differs from the last one reported; `state=...` instead of counts when it has none.
+pub fn access_line(access: &Access) -> Line {
+    let mut out = Line::new();
+    let subject = access.subject();
+    let _ = write!(
+        out,
+        "[MON ] access pid={} app={:#x}",
+        subject.pid, subject.app
+    );
+    let _ = match access.state() {
+        AccessState::Shown => {
+            let (files, net, refused) = access.counts();
+            writeln!(out, " files={files} net={net} refused={refused}")
+        }
+        AccessState::Loading => writeln!(out, " state=loading"),
+        AccessState::NothingRecorded => writeln!(out, " state=nothing-recorded"),
+        AccessState::NoApp => writeln!(out, " state=no-app"),
+        AccessState::NotPermitted => writeln!(out, " state=not-permitted"),
+        AccessState::Unavailable => writeln!(out, " state=unavailable"),
+    };
     out
 }
