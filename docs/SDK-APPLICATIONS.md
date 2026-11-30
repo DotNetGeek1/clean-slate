@@ -172,19 +172,65 @@ During M3 bring-up, the kernel may expose a deliberately tiny versioned native s
 
 ## Application packages
 
-A future package format may use a `.csapp` container.
+A native app on disk is one `.csapp` file (#445, epic #443). The `package/` crate (`clean-slate-package`) defines it: `Package::parse` checks a whole file and returns a view that borrows it, and `encode` (feature `alloc`) writes one. `cargo xtask package <app> [--out <path>]` builds the app's ELF as the embedded rows are built, turns it into the image the kernel loads, writes `target/packages/<app>.csapp` and parses it back. Today `hello` (`programs/`) is the one app it knows; another app is a row in `xtask/src/package.rs`. Nothing installs or starts a package yet: that is #446 and #447.
 
-Conceptually:
+The file is a fixed header and three sections, back to back in this order. Integers are little-endian.
 
-```text
-MyApp.csapp/
-  manifest
-  resources/
-  x86_64/app
-  aarch64/app     # possible future target
-```
+| Bytes | Header field |
+|---|---|
+| 0..8 | magic `CSAPPKG\0` |
+| 8..10 | format version, `1` |
+| 10..12 | header size, `80` |
+| 12..16 | total length of the file |
+| 16..24 | manifest offset and length (`u32` each) |
+| 24..32 | load table offset and length |
+| 32..40 | image offset and length |
+| 40..48 | reserved, zero |
+| 48..80 | SHA-256 of every other byte of the file: bytes 0..48, then 80 to the end |
 
-Multi-architecture packages should be possible without changing the application-facing SDK.
+The **manifest** is 16 fixed bytes, then the name, then the grant ids: version (major, minor, patch, `u16` each), flags (`u8`, bit 0 = the app has a window), name length (`u8`), heap pages (`u32`, the native memory budget), grant count (`u8`), three reserved zero bytes. The name is what starts the app, so it follows the program name rule of syscall 30: 1 to 32 bytes of printable ASCII without spaces. Grant ids are one byte each, strictly ascending, each at most once.
+
+| Id | Grant (system manifest `Grant`) |
+|---|---|
+| 1 | `Console` |
+| 2 | `ConsoleClient` |
+| 3 | `ConsoleSession` |
+| 4 | `NativeNetworkClient` |
+| 5 | `NetworkStats` |
+| 6 | `GraphicsAppRole` |
+| 7 | `HomeDirectory` |
+| 8 | `DocumentsDirectory` |
+| 9 | `NativeSpawn` |
+| 10 | `SystemObserver` |
+| 11 | `LedgerReader` |
+
+The ids are the format's own and never change; a new grant takes the next id. The grants of one system service or of Linux rows have no id, so a package cannot ask for them. A package only asks: which grants an app gets is decided when it is installed and launched (#446), not by this crate, and the rules between grants (at most one directory grant, `NetworkStats` after `NativeNetworkClient`) are checked there.
+
+The **load table** is what `kernel/build.rs` generates for an embedded row: load base (`u64`, page aligned; the image's relocations were applied for it, so the kernel maps it there), entry offset from the load base (`u64`), stack pages (`u32`), segment count (`u16`), two reserved zero bytes, then one 32-byte record per `PT_LOAD` segment: offset from the load base (`u64`), offset of its bytes in the image (`u64`), file size and memory size (`u32` each), flags (`u8`, ELF `PF_R` 4, `PF_W` 2, `PF_X` 1) and seven reserved zero bytes.
+
+The **image** is the file-backed bytes of the segments from the image base, with `R_X86_64_RELATIVE` fixups applied and no zero fill: the bytes the kernel embeds as `*_userspace.bin` for a row today.
+
+`Package::parse` refuses, as an error value and never a panic:
+
+- a file shorter or longer than its header's total length, or longer than the largest package;
+- another magic, format version or header size, or a reserved byte that is not zero;
+- a section that ends past the file, overlaps the one before it, or leaves a gap, so sections are exactly header, manifest, load table, image;
+- a hash that does not match;
+- an empty, over-long or non-printable name, unknown manifest flags, an unknown, unsorted or repeated grant id;
+- a load base that is zero, not page aligned, or puts the image outside the user half (below `1 << 47`);
+- segments with no flags, unknown flags or both `W` and `X`; with no memory or more file bytes than memory; whose bytes are not inside the image; out of address order or overlapping; or an entry point outside the file bytes of an executable segment.
+
+| Limit | Value |
+|---|---|
+| Name | 32 bytes (`PROGRAM_NAME_MAX`) |
+| Grants | 11, each once |
+| Heap pages | 16,384 (`NATIVE_MEMORY_MAX_BUDGET_PAGES`, 64 MiB) |
+| Stack pages | 1 to 64 |
+| Segments | 1 to 16 (`MAX_LOAD_SEGMENTS`) |
+| Image section | 16 MiB |
+| Image span, zero fill included | 64 MiB from the load base |
+
+The hash finds damage, not tampering: a package is not signed, and anyone can write one with any grants. Signed packages and a publisher trust policy come later (epic #443). A package holds one x86-64 image and no resources.
 
 ## Development-time sandbox tooling
 

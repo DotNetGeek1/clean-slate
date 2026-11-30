@@ -1,0 +1,24 @@
+[package]
+name = "clean-slate-package"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "#445 the on-disk native app package: a bounded, hash-checked header, the app's manifest and its program image"
+
+[lib]
+path = "src/lib.rs"
+
+[features]
+default = []
+# The encoder (`encode`), for host tools such as `cargo xtask package`.
+alloc = []
+
+[dependencies]
+clean-slate-native-abi = { path = "../native-abi" }
+# The package hash; the same pinned, software-only build the audit store and the network
+# service use.
+sha2 = { version = "=0.10.9", default-features = false, features = ["force-soft"] }
+
+[lints]
+workspace = true

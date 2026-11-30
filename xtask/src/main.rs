@@ -36,6 +36,7 @@ mod m9_userspace_validate;
 mod marker_spec;
 mod net_acceptance;
 mod ovmf_vars;
+mod package;
 mod qmp;
 mod raster_font;
 mod serial_input_lane;
@@ -1420,6 +1421,7 @@ fn run(args: impl IntoIterator<Item = OsString>) -> Result<(), XtaskError> {
             Ok(())
         }
         ParsedCommand::GenRasterFont => run_gen_raster_font(&trailing_args),
+        ParsedCommand::Package => package::run(&trailing_args),
         ParsedCommand::VerifyM8Fixture => run_m8_verify_fixture_verbose(),
         ParsedCommand::VerifyM9Fixture => run_m9_verify_fixture_verbose(),
         ParsedCommand::TestM7Dns => run_m7_dns_acceptance(),
@@ -5845,6 +5847,7 @@ fn print_help() {
     println!(
         "  gen-raster-font       Regenerate raster/src/font/spleen_8x16.rs from the vendored BDF"
     );
+    println!("  package <app> [--out <path>] Build a native app package (#445; apps: hello), default target/packages/<app>.csapp, and parse it back");
     println!("  verify-m8-fixture Verify committed Linux hello ELF hash and pinned metadata");
     println!(
         "  verify-m9-fixture Verify BusyBox hash, ELF metadata, and deterministic rootfs image"
@@ -5935,6 +5938,7 @@ enum ParsedCommand {
     TestM7Tls,
     GenM7FixtureCerts,
     GenRasterFont,
+    Package,
     VerifyM8Fixture,
     VerifyM9Fixture,
     TestM7Dns,
@@ -6092,6 +6096,7 @@ fn parse_command(command: Option<&std::ffi::OsStr>) -> ParsedCommand {
         }
         Some(cmd) if cmd == "gen-m7-fixture-certs" => ParsedCommand::GenM7FixtureCerts,
         Some(cmd) if cmd == "gen-raster-font" => ParsedCommand::GenRasterFont,
+        Some(cmd) if cmd == "package" => ParsedCommand::Package,
         Some(cmd) if cmd == "verify-m8-fixture" => ParsedCommand::VerifyM8Fixture,
         Some(cmd) if cmd == "verify-m9-fixture" => ParsedCommand::VerifyM9Fixture,
         Some(cmd) if cmd == "test-m7-dns" || cmd == "m7-dns" || cmd == "m7.5" => {
@@ -7144,6 +7149,10 @@ mod tests {
         assert_eq!(
             parse_command(Some("gen-raster-font".as_ref())),
             ParsedCommand::GenRasterFont
+        );
+        assert_eq!(
+            parse_command(Some("package".as_ref())),
+            ParsedCommand::Package
         );
     }
 

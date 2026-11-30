@@ -14,6 +14,7 @@ on:
       - "native-abi/**"
       - "net-service/**"
       - "network/**"
+      - "package/**"
       - "playground/**"
       - "terminal/**"
       - "monitor/**"
@@ -55,6 +56,7 @@ on:
       - "native-abi/**"
       - "net-service/**"
       - "network/**"
+      - "package/**"
       - "playground/**"
       - "terminal/**"
       - "monitor/**"
@@ -190,6 +192,12 @@ jobs:
 
       - name: Clippy (elf)
         run: cargo clippy -p clean-slate-elf --all-targets -- -D warnings
+
+      - name: Clippy (package)
+        run: |
+          cargo clippy -p clean-slate-package --all-targets -- -D warnings
+          cargo clippy -p clean-slate-package --all-targets --features alloc -- -D warnings
+          cargo clippy -p clean-slate-package --target x86_64-unknown-uefi -- -D warnings
 
       - name: Clippy (store)
         run: cargo clippy -p clean-slate-store --all-targets -- -D warnings
@@ -398,6 +406,7 @@ jobs:
           cargo test -p clean-slate-desktop-shell
           cargo test -p clean-slate-linux-abi
           cargo test -p clean-slate-elf
+          cargo test -p clean-slate-package
           # verify-m9-fixture, clean-slate-rootfs --features std and the M9-gated kernel
           # host tests run once, as steps of `cargo xtask test-m9` in the acceptance job.
           cargo test -p clean-slate-rootfs
