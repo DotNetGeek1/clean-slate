@@ -73,7 +73,7 @@ use std::time::{Duration, Instant};
 
 use crate::guest_reboot::GuestRebootDetector;
 use crate::m7_fixture::{FixtureCounts, M7FixturePeer};
-use crate::marker_spec::{first_guest_failure, first_guest_failure_in_bytes};
+use crate::marker_spec::{first_guest_failure, GuestFailureScan};
 use crate::serial_input_lane::{accept_serial, find, spawn_serial_reader, tail, SerialEvent};
 use crate::system_boot::{
     ensure_data_disk, field, number, start_shell_fixture_peer, system_vm_config, AUDIT_SERVICE,
@@ -123,6 +123,8 @@ const CLIENT_REQUESTS_RESET: &str = "[NET ] client requests reset ";
 const NSH_RECONNECTED: &str = "[NSH ] console reconnected";
 const HOOKS_BANNER: &str =
     "[HOOK] system-test-hooks build: Ctrl-\\ on COM1 faults the network service";
+/// Init giving up on a row fails the lane whatever step it comes in.
+const GAVE_UP: &[u8] = b"[INIT] gave up";
 const SETTLED: &str = "[INIT] boot settled running=5 down=0; waiting, no deadline";
 /// How many denials the flood step asks for: well past the budget, so most are lost.
 const AUDIT_FLOOD_DENIALS: u64 = 100;
@@ -1280,6 +1282,55 @@ fn check_fixture_totals(counts: FixtureCounts) -> Result<(), String> {
     Ok(())
 }
 
+/// Most serial bytes one pass of [`drive`] takes before checking them, so a guest that never
+/// stops printing still gets its output checked.
+const MAX_RECEIVE_BYTES: usize = 64 * 1024;
+
+/// How [`receive_queued`] ended.
+#[derive(Debug)]
+enum Received {
+    /// The serial port is still open; the transcript holds whatever arrived.
+    Open,
+    Closed,
+    Failed(std::io::Error),
+    ReaderStopped,
+}
+
+/// Waits up to `wait` for serial output, then takes every chunk already queued behind it, up to
+/// [`MAX_RECEIVE_BYTES`], into `transcript`.
+///
+/// The serial reader hands over whatever one socket read returned, often a byte or two. Taking
+/// one chunk per pass and checking the transcript after each made the lane's reading slower as
+/// the transcript grew, while the audit service's steady store writes kept the guest printing
+/// kernel lines: by the later steps the lane read the guest's lines a minute after they were
+/// printed, and a step timed out although the guest had answered it (#433, as #349 was for the
+/// desktop lane).
+fn receive_queued(
+    rx: &mpsc::Receiver<SerialEvent>,
+    wait: Duration,
+    transcript: &mut Vec<u8>,
+) -> Received {
+    let start = transcript.len();
+    let mut event = rx.recv_timeout(wait);
+    loop {
+        match event {
+            Ok(SerialEvent::Bytes(bytes)) => transcript.extend_from_slice(&bytes),
+            Ok(SerialEvent::Closed) => return Received::Closed,
+            Ok(SerialEvent::Failed(error)) => return Received::Failed(error),
+            Err(mpsc::RecvTimeoutError::Timeout) => return Received::Open,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Received::ReaderStopped,
+        }
+        if transcript.len() - start >= MAX_RECEIVE_BYTES {
+            return Received::Open;
+        }
+        event = match rx.try_recv() {
+            Ok(next) => Ok(next),
+            Err(mpsc::TryRecvError::Empty) => return Received::Open,
+            Err(mpsc::TryRecvError::Disconnected) => Err(mpsc::RecvTimeoutError::Disconnected),
+        };
+    }
+}
+
 /// Boots QEMU and types the script. Returns the transcript and the [`State`] after the boot
 /// and after each step.
 fn drive(
@@ -1316,29 +1367,31 @@ fn drive(
             tail(transcript)
         )))
     };
+    let mut failures = GuestFailureScan::default();
     loop {
-        match rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(SerialEvent::Bytes(bytes)) => {
-                print!("{}", String::from_utf8_lossy(&bytes));
-                let _ = std::io::stdout().flush();
-                transcript.extend_from_slice(&bytes);
-            }
-            Ok(SerialEvent::Closed) => {
+        let scanned = transcript.len();
+        let received = receive_queued(&rx, Duration::from_millis(50), &mut transcript);
+        if transcript.len() > scanned {
+            print!("{}", String::from_utf8_lossy(&transcript[scanned..]));
+            let _ = std::io::stdout().flush();
+        }
+        match received {
+            Received::Open => {}
+            Received::Closed => {
                 let qemu = qemu_state(&mut child)?;
                 return fail(
                     &transcript,
                     format!("QEMU closed the serial port; QEMU {qemu}"),
                 );
             }
-            Ok(SerialEvent::Failed(error)) => {
+            Received::Failed(error) => {
                 let qemu = qemu_state(&mut child)?;
                 return fail(
                     &transcript,
                     format!("reading the serial port failed ({error}); QEMU {qemu}"),
                 );
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Received::ReaderStopped => {
                 return fail(&transcript, "serial reader stopped".to_owned())
             }
         }
@@ -1369,23 +1422,23 @@ fn drive(
                 ),
             );
         }
-        if let Some(failure) = first_guest_failure_in_bytes(&transcript, false) {
+        if let Some(failure) = failures.next_in(&transcript) {
             let reason = progress.as_ref().err().cloned().unwrap_or_default();
             return fail(
                 &transcript,
                 format!("{failure:?} printed in {waiting:?} ({reason})"),
             );
         }
-        for forbidden in [&b"[INIT] gave up"[..]] {
-            if let Some(at) = find(&transcript, forbidden) {
-                let line = String::from_utf8_lossy(&transcript[at..]);
-                let line = line.lines().next().unwrap_or_default();
-                let reason = progress.as_ref().err().cloned().unwrap_or_default();
-                return fail(
-                    &transcript,
-                    format!("{line:?} printed in {waiting:?} ({reason})"),
-                );
-            }
+        // Only what arrived in this pass, and the end of the pass before, can hold a new one.
+        let from = scanned.saturating_sub(GAVE_UP.len() - 1);
+        if let Some(at) = find(&transcript[from..], GAVE_UP).map(|at| from + at) {
+            let line = String::from_utf8_lossy(&transcript[at..]);
+            let line = line.lines().next().unwrap_or_default();
+            let reason = progress.as_ref().err().cloned().unwrap_or_default();
+            return fail(
+                &transcript,
+                format!("{line:?} printed in {waiting:?} ({reason})"),
+            );
         }
         let now = Instant::now();
         match progress {
@@ -1436,6 +1489,49 @@ fn drive(
 mod tests {
     use super::*;
     use crate::system_shell::{expected_authority, expected_native_authority, NATIVE_READY_SUFFIX};
+
+    #[test]
+    fn one_receive_takes_every_queued_chunk_so_reading_keeps_up_with_the_guest() {
+        let (tx, rx) = mpsc::channel();
+        for _ in 0..10_000 {
+            tx.send(SerialEvent::Bytes(b"ab".to_vec())).unwrap();
+        }
+        let mut transcript = Vec::new();
+        let received = receive_queued(&rx, Duration::ZERO, &mut transcript);
+        assert!(matches!(received, Received::Open), "{received:?}");
+        assert_eq!(transcript.len(), 20_000);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_receive_stops_at_its_byte_bound_and_the_next_takes_the_rest() {
+        let (tx, rx) = mpsc::channel();
+        let chunk = vec![b'x'; 4096];
+        let chunks = MAX_RECEIVE_BYTES / chunk.len() + 3;
+        for _ in 0..chunks {
+            tx.send(SerialEvent::Bytes(chunk.clone())).unwrap();
+        }
+        let mut transcript = Vec::new();
+        receive_queued(&rx, Duration::ZERO, &mut transcript);
+        assert_eq!(transcript.len(), MAX_RECEIVE_BYTES);
+        receive_queued(&rx, Duration::ZERO, &mut transcript);
+        assert_eq!(transcript.len(), chunks * chunk.len());
+    }
+
+    #[test]
+    fn a_receive_keeps_the_bytes_queued_before_the_port_closed() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(SerialEvent::Bytes(b"last line\n".to_vec()))
+            .unwrap();
+        tx.send(SerialEvent::Closed).unwrap();
+        let mut transcript = Vec::new();
+        let received = receive_queued(&rx, Duration::ZERO, &mut transcript);
+        assert!(matches!(received, Received::Closed), "{received:?}");
+        assert_eq!(transcript, b"last line\n");
+        drop(tx);
+        let received = receive_queued(&rx, Duration::ZERO, &mut transcript);
+        assert!(matches!(received, Received::ReaderStopped), "{received:?}");
+    }
 
     const INIT: u64 = 1;
     const SHELL: u64 = 4;
