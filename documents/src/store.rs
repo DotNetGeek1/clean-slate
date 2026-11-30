@@ -236,20 +236,11 @@ pub fn describe(error: Error) -> &'static str {
     }
 }
 
-/// The status's short name for the console line.
+/// The status's native name for the console line (`out-of-space`, `not-found`).
 pub fn status_name(error: Error) -> &'static str {
-    match error {
-        Error::Failed(STATUS_ENOSPC) => "ENOSPC",
-        Error::Failed(STATUS_EIO) => "EIO",
-        Error::Failed(STATUS_ENOENT) => "ENOENT",
-        Error::Failed(STATUS_EFBIG) => "EFBIG",
-        Error::Failed(STATUS_EEXIST) => "EEXIST",
-        Error::Failed(STATUS_ENAMETOOLONG) => "ENAMETOOLONG",
-        Error::Failed(STATUS_EINVAL) => "EINVAL",
-        Error::Failed(STATUS_EACCES) => "EACCES",
-        Error::Gone => "gone",
-        Error::TimedOut => "ETIMEDOUT",
-        Error::WouldBlock => "EAGAIN",
-        Error::Failed(_) => "failed",
+    match (error, error.status()) {
+        (Error::Gone, _) => "gone",
+        (_, Some(status)) => status.name(),
+        (_, None) => "failed",
     }
 }
