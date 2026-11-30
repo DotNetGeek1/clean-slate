@@ -7,6 +7,7 @@ use crate::pixel::{BufferLayout, ColorSpace, PixelFormat};
 use crate::role::SurfaceRole;
 use crate::window::{ResizeEdges, WindowHandle, WindowTitle};
 
+use super::clipboard::{self, ClipboardChunk};
 use super::*;
 
 /// Maximum damage rects per frame (§2.2).
@@ -104,6 +105,17 @@ pub enum Request {
     /// `SetKeyboardLayout` (0x0100, `TEXT_INPUT`, #470): make `layout` the active keyboard
     /// layout from the next key on. Needs `GFX_SHELL` in the envelope's rights.
     SetKeyboardLayout { layout: LayoutId },
+    /// `ClipboardOffer` (0x0900, `CLIPBOARD`, #457): answers the `ClipboardRequest` with
+    /// `serial`. `total` bytes of text follow in `ClipboardOfferData`; 0 declines (nothing
+    /// selected) and leaves the clipboard as it was.
+    ClipboardOffer { serial: Serial, total: u32 },
+    /// `ClipboardOfferData` (0x0901, `CLIPBOARD`, #457): the chunk of offer `serial` that
+    /// starts at byte `offset`.
+    ClipboardOfferData {
+        serial: Serial,
+        offset: u32,
+        chunk: ClipboardChunk,
+    },
 }
 
 impl Request {
@@ -131,6 +143,8 @@ impl Request {
             Self::AckConfigure { .. } => OP_ACK_CONFIGURE,
             Self::ActivateWindow { .. } => OP_ACTIVATE_WINDOW,
             Self::SetKeyboardLayout { .. } => OP_SET_KEYBOARD_LAYOUT,
+            Self::ClipboardOffer { .. } => OP_CLIPBOARD_OFFER,
+            Self::ClipboardOfferData { .. } => OP_CLIPBOARD_OFFER_DATA,
         }
     }
 
@@ -259,6 +273,21 @@ impl Request {
                 }
                 write_u16_le(&mut out, 12, layout.0);
             }
+            Self::ClipboardOffer { serial, total } => {
+                serial_required_request(serial.0)?;
+                clipboard::check_total(total, true, true)?;
+                write_u32_le(&mut out, 12, serial.0);
+                write_u32_le(&mut out, 16, total);
+            }
+            Self::ClipboardOfferData {
+                serial,
+                offset,
+                chunk,
+            } => {
+                serial_required_request(serial.0)?;
+                write_u32_le(&mut out, 12, serial.0);
+                clipboard::encode_data(&mut out, offset, &chunk, true)?;
+            }
         }
         Ok(out)
     }
@@ -366,9 +395,30 @@ impl Request {
                     layout: LayoutId(id),
                 },
             },
+            OP_CLIPBOARD_OFFER => {
+                Self::decode_clipboard_offer_body(bytes).map_err(|c| decode_error(c, bytes))?
+            }
+            OP_CLIPBOARD_OFFER_DATA => {
+                let serial = serial_required_request(read_u32_le(bytes, 12))
+                    .map_err(|c| decode_error(c, bytes))?;
+                let (offset, chunk) =
+                    clipboard::decode_data(bytes, true).map_err(|c| decode_error(c, bytes))?;
+                Self::ClipboardOfferData {
+                    serial,
+                    offset,
+                    chunk,
+                }
+            }
             _ => return Err(decode_error(ProtocolError::UnknownOpcode, bytes)),
         };
         Ok(Tagged { tag, message })
+    }
+
+    fn decode_clipboard_offer_body(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        let serial = serial_required_request(read_u32_le(bytes, 12))?;
+        let total = read_u32_le(bytes, 16);
+        clipboard::check_total(total, true, true)?;
+        Ok(Self::ClipboardOffer { serial, total })
     }
 
     fn encode_hello_body(

@@ -54,11 +54,11 @@ const _: () = assert!(HEADER_BYTES + BODY_BYTES == FRAME_BYTES);
 const _: () = assert!(16 + DAMAGE_RECTS_PER_FRAME * 8 <= 64);
 const _: () = assert!(16 + REGION_RECTS_PER_FRAME * 16 == 64);
 const _: () = assert!(13 + MAX_TITLE_BYTES <= 64);
-const _: () = assert!(Features::KNOWN == 0xFF);
+const _: () = assert!(Features::KNOWN == 0x1FF);
 
 #[test]
 fn feature_bits_are_distinct_powers_of_two_and_or_to_known() {
-    const BITS: [u64; 8] = [
+    const BITS: [u64; 9] = [
         Features::TEXT_INPUT,
         Features::PRESENTATION_DETAIL,
         Features::RELATIVE_POINTER,
@@ -67,6 +67,7 @@ fn feature_bits_are_distinct_powers_of_two_and_or_to_known() {
         Features::SUBSURFACES,
         Features::WINDOW_LIST,
         Features::OUTPUT_EVENTS,
+        Features::CLIPBOARD,
     ];
     for bit in BITS {
         assert_ne!(bit, 0);
@@ -245,6 +246,19 @@ fn all_requests_round_trip() {
     round_trip_request(Request::SetKeyboardLayout {
         layout: crate::keymap::LayoutId(u16::MAX),
     });
+    round_trip_request(Request::ClipboardOffer {
+        serial: Serial(u32::MAX),
+        total: 0,
+    });
+    round_trip_request(Request::ClipboardOffer {
+        serial: Serial(1),
+        total: clipboard::MAX_CLIPBOARD_BYTES as u32,
+    });
+    round_trip_request(Request::ClipboardOfferData {
+        serial: Serial(7),
+        offset: 40,
+        chunk: clipboard::ClipboardChunk::new(&[0xC3; clipboard::CLIPBOARD_CHUNK_BYTES]).unwrap(),
+    });
 }
 
 #[test]
@@ -263,6 +277,23 @@ fn all_events_round_trip() {
         output,
     });
     round_trip_event(Event::OutputChanged { output });
+    round_trip_event(Event::ClipboardRequest {
+        serial: Serial(5),
+        kind: clipboard::ClipboardKind::Copy,
+    });
+    round_trip_event(Event::ClipboardRequest {
+        serial: Serial(u32::MAX),
+        kind: clipboard::ClipboardKind::Cut,
+    });
+    round_trip_event(Event::ClipboardPaste {
+        serial: Serial(6),
+        total: clipboard::MAX_CLIPBOARD_BYTES as u32,
+    });
+    round_trip_event(Event::ClipboardData {
+        serial: Serial(6),
+        offset: 0,
+        chunk: clipboard::ClipboardChunk::new(b"x").unwrap(),
+    });
     round_trip_event(Event::Error {
         object: 0xFFFF_FFFF,
         request_opcode: 0x7ABC,
@@ -640,12 +671,13 @@ fn protocol_error_and_disconnect() {
         ProtocolError::SerialMismatch,
         ProtocolError::UnsupportedFeature,
         ProtocolError::NotPermitted,
+        ProtocolError::ClipboardRejected,
     ];
-    assert_eq!(codes.len(), 24);
+    assert_eq!(codes.len(), 25);
     for e in codes {
         assert_eq!(ProtocolError::from_u16(e.code()), Some(e));
     }
-    for bad in [0u16, 5, 9, 14, 23, 29, 37, 44, 52, u16::MAX] {
+    for bad in [0u16, 5, 9, 14, 23, 29, 37, 44, 52, 59, 61, u16::MAX] {
         assert!(ProtocolError::from_u16(bad).is_none());
     }
     for e in [
@@ -756,7 +788,7 @@ fn negotiate_matrix() {
         .unwrap()
         .1
         .bits(),
-        0xFF
+        Features::KNOWN
     );
     assert!(negotiate(ProtocolVersion { major: 0, minor: 0 }, z, s, z).is_err());
     assert!(negotiate(ProtocolVersion { major: 2, minor: 0 }, z, s, z).is_err());
@@ -985,6 +1017,16 @@ fn canonical_request_for_opcode(op: u16) -> [u8; FRAME_BYTES] {
         OP_SET_KEYBOARD_LAYOUT => Request::SetKeyboardLayout {
             layout: crate::keymap::LayoutId::DE,
         },
+        OP_CLIPBOARD_OFFER => Request::ClipboardOffer {
+            serial: Serial(1),
+            total: 1,
+        },
+        // One byte of text: the pad matrix then covers 25..64 through the `len` check.
+        OP_CLIPBOARD_OFFER_DATA => Request::ClipboardOfferData {
+            serial: Serial(1),
+            offset: 0,
+            chunk: clipboard::ClipboardChunk::new(b"a").unwrap(),
+        },
         _ => panic!("opcode"),
     };
     req.encode(TAG).unwrap()
@@ -1109,6 +1151,19 @@ fn canonical_event_for_opcode(op: u16) -> [u8; FRAME_BYTES] {
                     height: 800,
                 },
             },
+        },
+        OP_CLIPBOARD_REQUEST => Event::ClipboardRequest {
+            serial: Serial(1),
+            kind: clipboard::ClipboardKind::Copy,
+        },
+        OP_CLIPBOARD_PASTE => Event::ClipboardPaste {
+            serial: Serial(1),
+            total: 1,
+        },
+        OP_CLIPBOARD_DATA => Event::ClipboardData {
+            serial: Serial(1),
+            offset: 0,
+            chunk: clipboard::ClipboardChunk::new(b"a").unwrap(),
         },
         _ => panic!("opcode"),
     };

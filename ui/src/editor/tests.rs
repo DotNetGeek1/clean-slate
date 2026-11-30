@@ -876,3 +876,141 @@ fn unfocused_selection_uses_the_raised_surface() {
     v.paint(&mut frame.canvas(), style, &e, WidgetState::FOCUSED);
     assert_eq!(frame.rgb(at), THEME.palette.selection);
 }
+
+// ---- clipboard (#457) -------------------------------------------------------------------
+
+#[test]
+fn copy_returns_the_selection_and_changes_nothing() {
+    let mut e = editor("one\ntwo\nthree");
+    assert_eq!(e.copy(), "", "nothing selected");
+    let revision = e.revision();
+    // A multi-line selection made backwards (cursor before anchor).
+    e.set_cursor(9, false);
+    e.set_cursor(2, true);
+    assert_eq!(e.copy(), "e\ntwo\nt");
+    assert_eq!(e.revision(), revision);
+    assert_eq!(sel(&e), Some((2, 9)));
+    assert!(!e.is_dirty());
+}
+
+#[test]
+fn cut_takes_the_selection_and_deletes_it_as_one_step() {
+    let mut e = editor("alpha\r\nbeta\ngamma");
+    e.set_cursor(3, false);
+    e.set_cursor(13, true);
+    let mut taken = String::new();
+    assert!(e.cut(|text| taken.push_str(text)));
+    assert_eq!(taken, "ha\r\nbeta\ng");
+    assert_eq!(e.text(), "alpamma");
+    assert_eq!((e.cursor(), e.selection()), (3, None));
+    check_index(&e);
+    assert!(e.is_dirty());
+    assert!(e.undo());
+    assert_eq!(e.text(), "alpha\r\nbeta\ngamma");
+    check_index(&e);
+    assert!(!e.is_dirty());
+}
+
+#[test]
+fn cut_with_nothing_selected_does_nothing() {
+    let mut e = editor("abc");
+    e.set_cursor(1, false);
+    let mut called = false;
+    assert!(!e.cut(|_| called = true));
+    assert!(!called);
+    assert_eq!(e.text(), "abc");
+    assert!(!e.can_undo());
+}
+
+#[test]
+fn paste_replaces_the_selection_as_one_undo_step() {
+    let mut e = editor("hello world");
+    e.set_cursor(6, false);
+    e.set_cursor(11, true);
+    e.paste("there\nand\r\nhere").unwrap();
+    assert_eq!(e.text(), "hello there\nand\r\nhere");
+    assert_eq!(e.cursor(), e.len());
+    assert_eq!(e.line_count(), 3);
+    check_index(&e);
+    assert!(e.undo());
+    assert_eq!(e.text(), "hello world");
+    check_index(&e);
+    assert!(e.redo());
+    assert_eq!(e.text(), "hello there\nand\r\nhere");
+    // Pasting nothing keeps the text and the selection.
+    e.select_all();
+    let revision = e.revision();
+    e.paste("").unwrap();
+    assert_eq!(e.revision(), revision);
+    assert_eq!(sel(&e), Some((0, e.len())));
+}
+
+#[test]
+fn copy_cut_and_paste_move_text_between_editors() {
+    let mut from = editor("first line\nsecond line\nthird");
+    let mut to = editor("[]");
+    from.set_cursor(6, false);
+    from.set_cursor(17, true);
+    let mut clip = String::new();
+    clip.push_str(from.copy());
+    to.set_cursor(1, false);
+    to.paste(&clip).unwrap();
+    assert_eq!(to.text(), "[line\nsecond]");
+    let mut cut = String::new();
+    assert!(from.cut(|t| cut.push_str(t)));
+    assert_eq!(cut, clip);
+    assert_eq!(from.text(), "first  line\nthird");
+    check_index(&to);
+    check_index(&from);
+}
+
+#[test]
+fn paste_at_the_byte_limit_is_exact_and_past_it_refused_whole() {
+    let limits = Limits {
+        text_bytes: 16,
+        lines: 4,
+        history_bytes: 64,
+        history_steps: 8,
+    };
+    let mut e = editor_with(limits, "0123456789");
+    e.set_cursor(10, false);
+    // Seven bytes would make 17: refused, nothing inserted, not trimmed.
+    assert_eq!(e.paste("abcdefg"), Err(EditError::TooLarge));
+    assert_eq!(e.text(), "0123456789");
+    assert!(!e.can_undo());
+    // Six bytes make exactly 16.
+    e.paste("abcdef").unwrap();
+    assert_eq!(e.len(), 16);
+    assert_eq!(e.paste("x"), Err(EditError::TooLarge));
+    // Replacing a selection counts what it removes.
+    e.set_cursor(0, false);
+    e.set_cursor(4, true);
+    e.paste("WXYZ").unwrap();
+    assert_eq!(e.text(), "WXYZ456789abcdef");
+    // A multi-byte character that would straddle the limit is refused too.
+    e.set_cursor(16, false);
+    assert_eq!(e.paste("\u{e9}"), Err(EditError::TooLarge));
+}
+
+#[test]
+fn paste_past_the_line_limit_is_refused_whole() {
+    let limits = Limits {
+        text_bytes: 256,
+        lines: 3,
+        history_bytes: 256,
+        history_steps: 8,
+    };
+    let mut e = editor_with(limits, "a\nb");
+    assert_eq!(e.paste("\n\n"), Err(EditError::TooManyLines));
+    assert_eq!(e.text(), "a\nb");
+    e.set_cursor(3, false);
+    e.paste("\nc").unwrap();
+    assert_eq!(e.text(), "a\nb\nc");
+    assert_eq!(e.line_count(), 3);
+    // Replacing a selection that holds a newline frees its line.
+    e.set_cursor(1, false);
+    e.set_cursor(2, true);
+    e.paste("\n").unwrap();
+    assert_eq!(e.line_count(), 3);
+    check_index(&e);
+}

@@ -65,6 +65,12 @@ fn request_body_layout_tiles_with_spec_fields() {
         (super::OP_ACK_CONFIGURE, &[(12, 16)]),
         (super::OP_ACTIVATE_WINDOW, &[(12, 16)]),
         (super::OP_SET_KEYBOARD_LAYOUT, &[(12, 14)]),
+        (super::OP_CLIPBOARD_OFFER, &[(12, 16), (16, 20)]),
+        // Offer data: serial, offset, len; the text 24..64 is checked against `len` at decode.
+        (
+            super::OP_CLIPBOARD_OFFER_DATA,
+            &[(12, 16), (16, 20), (20, 21), (24, 64)],
+        ),
     ];
     for (op, fields) in cases {
         assert_tiles_12_64(fields, &spec_pads(*op, REQUEST_SPECS));
@@ -149,6 +155,12 @@ fn event_body_layout_tiles_with_spec_fields() {
                 (48, 52),
                 (52, 56),
             ],
+        ),
+        (super::OP_CLIPBOARD_REQUEST, &[(12, 16), (16, 17)]),
+        (super::OP_CLIPBOARD_PASTE, &[(12, 16), (16, 20)]),
+        (
+            super::OP_CLIPBOARD_DATA,
+            &[(12, 16), (16, 20), (20, 21), (24, 64)],
         ),
     ];
     for (op, fields) in cases {

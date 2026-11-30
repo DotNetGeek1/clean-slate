@@ -120,6 +120,24 @@
 //! | 12 | 2 | `layout` `LayoutId` u16, nonzero (0 → `MalformedFrame`) |
 //! | 14..64 | — | static padding |
 //!
+//! ## `ClipboardOffer` (`0x0900`, `CLIPBOARD`, object must be 0, #457)
+//!
+//! | Off | W | Field |
+//! |---|---|---|
+//! | 12 | 4 | `serial` u32, the `ClipboardRequest`'s (0 → `SerialMismatch`) |
+//! | 16 | 4 | `total` u32: 0 declines; above `MAX_CLIPBOARD_BYTES` → `LimitExceeded` |
+//! | 20..64 | — | static padding |
+//!
+//! ## `ClipboardOfferData` (`0x0901`, `CLIPBOARD`, object must be 0, #457)
+//!
+//! | Off | W | Field |
+//! |---|---|---|
+//! | 12 | 4 | `serial` u32 (0 → `SerialMismatch`) |
+//! | 16 | 4 | `offset` u32; `offset + len` above `MAX_CLIPBOARD_BYTES` → `LimitExceeded` |
+//! | 20 | 1 | `len` u8, 1..=40 (else `MalformedFrame`) |
+//! | 21..24 | — | static padding |
+//! | 24..64 | — | `len` bytes of text, the rest zero (`ReservedBitsSet`) |
+//!
 //! # Events
 //!
 //! ## `Welcome` (`0x8001`, object must be 0)
@@ -297,6 +315,27 @@
 //! | 12..24 | — | static padding |
 //! | 24..56 | — | `output`, laid out as in `Welcome` |
 //! | 56..64 | — | static padding |
+//!
+//! ## `ClipboardRequest` (`0x8900`, `CLIPBOARD`, object must be 0, #457)
+//!
+//! | Off | W | Field |
+//! |---|---|---|
+//! | 12 | 4 | `serial` u32, the chord's `Key` serial (nonzero) |
+//! | 16 | 1 | `kind` u8: 1 copy, 2 cut; anything else is `MalformedFrame` |
+//! | 17..64 | — | static padding |
+//!
+//! ## `ClipboardPaste` (`0x8901`, `CLIPBOARD`, object must be 0, #457)
+//!
+//! | Off | W | Field |
+//! |---|---|---|
+//! | 12 | 4 | `serial` u32, the chord's `Key` serial (nonzero) |
+//! | 16 | 4 | `total` u32, 1..=`MAX_CLIPBOARD_BYTES` (else `MalformedFrame`) |
+//! | 20..64 | — | static padding |
+//!
+//! ## `ClipboardData` (`0x8902`, `CLIPBOARD`, object must be 0, #457)
+//!
+//! Laid out as `ClipboardOfferData`; a range past `MAX_CLIPBOARD_BYTES` or serial 0 is
+//! `MalformedFrame`.
 //!
 //! Empty-body events (`BufferRegistered`, `BufferReleased`, `BufferUnregistered`, `SurfaceCreated`,
 //! `WindowCreated`, `CloseRequested`, `KeyboardFocus`, `InputReset`): 12..64 static padding; see §3.1 for object rules.

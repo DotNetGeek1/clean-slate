@@ -64,6 +64,7 @@ Items marked **(planned)** are fixed in shape but not implemented; their owning 
 - **Window management (#115).** Policy lives in `compositor::wm` (state, pure geometry) and `compositor/src/compositor/routing.rs` (transitions). `WindowPolicy` supplies placement, the `ChromeStyle` and the cursor; `DefaultPolicy` uses `clean-slate-ui` (`CLEAN_SLATE_DARK`, `ARROW`, `ShellZones::window_area`). Rules:
   - *Focus.* Click-to-focus with raise. A newly shown toplevel takes focus only when nothing is focused or the focused window belongs to the same connection; otherwise the focused window stays on top (no focus stealing). When the focused window is hidden, destroyed or its client exits, focus moves to the topmost visible toplevel. Focus changes send `KeyboardFocus`, `ModifiersChanged` and a `Configure` toggling `ACTIVATED`, and damage only the chrome strips. There is no client focus request; the shell's `ActivateWindow` (below) is the one way to move focus without a click.
   - *Text input and key repeat (#309).* For a focused client that negotiated `TEXT_INPUT`, a key press is followed by `Text` when the active layout types something (`Config::layout` at start, then whatever the shell's `SetKeyboardLayout` chose, #470), and the newest held key that repeats is re-sent as `KeyRepeat` (plus its `Text`) after `Config::repeat.delay_ns`, then every `interval_ns` (defaults 500 ms and 30 per second; interval 0 turns repeat off). The repeat deadline joins the loop's wait deadline only while a key is held, so an idle desktop still blocks with none. A late wake sends one repeat, not a burst. Release, another key press, a focus change and `InputReset` stop it.
+  - *Clipboard (#457).* The compositor holds one text item. A copy, cut or paste chord pressed while a `CLIPBOARD` client's surface has keyboard focus becomes `ClipboardRequest` or `ClipboardPaste` for that client only, after the chord's `Key`; see [Clipboard](#clipboard-457). Clients that did not ask get keys exactly as before.
   - *Window list (#237).* After every loop turn `compositor::window_list` compares the shown toplevels and the focus with what it last reported, and tells every `WINDOW_LIST` connection what changed: `WindowRemoved`, then `WindowAdded` plus `WindowTitle` for a new window, `WindowTitle` on a retitle, `WindowMinimized` when the window is minimised or restored, then `WindowFocused`. A connection that has just negotiated the feature gets the whole list and the focus first. No show, hide, destroy or focus path reports anything itself, so none can forget to. `ActivateWindow` from the shell raises and focuses a listed window exactly as a click on it would, restoring it first if it is minimised; a handle no longer listed is `InvalidObject`, and any other connection gets `UnsupportedFeature`.
   - *Seat routing.* Keys go only to the focused client. Pointer events go to the surface under the pointer (input region aware), or to the capturing surface while a button pressed on it is held. `Overflow` ends every gesture and sends `InputReset` then `ModifiersChanged` to the focused client.
   - *Decorations.* Server-side for toplevels: title-bar press starts a move grab, border or resize-margin press starts a resize grab, Close press-and-release posts `CloseRequested`, and Minimise press-and-release minimises the window (#357). A minimised window is not composited and takes no input, but stays mapped and listed; focus moves to the topmost remaining window. `ActivateWindow` restores it where it was, raised and focused, and a client `Hide` clears the state. There is no Maximise control (#115).
@@ -631,6 +632,7 @@ Protocol version `1.0` (`PROTOCOL_MAJOR`, `PROTOCOL_MINOR`); `M10_SERVER_FEATURE
 | text input (`TEXT_INPUT`) | `SetKeyboardLayout` 0x0100 (`GFX_SHELL` only) | `Text` 0x8100, `KeyRepeat` 0x8101 (0x8102 reserved for preedit) |
 | window list (`WINDOW_LIST`, shell only) | `ActivateWindow` 0x0700 | `WindowAdded` 0x8700, `WindowTitle` 0x8701, `WindowRemoved` 0x8702, `WindowFocused` 0x8703, `WindowMinimized` 0x8704 |
 | output events (`OUTPUT_EVENTS`) | — | `OutputChanged` 0x8800 |
+| clipboard (`CLIPBOARD`) | `ClipboardOffer` 0x0900, `ClipboardOfferData` 0x0901 | `ClipboardRequest` 0x8900, `ClipboardPaste` 0x8901, `ClipboardData` 0x8902 |
 
 Per-frame limits: `Damage` carries at most `DAMAGE_RECTS_PER_FRAME` (5) `BufferRect`s and the region requests at most `REGION_RECTS_PER_FRAME` (3) `Rect`s; larger sets use several requests before one `Commit`. `SetTitle` carries a `WindowTitle` of at most `MAX_TITLE_BYTES` (40) bytes of UTF-8, truncated on a character boundary by the encoder. `Commit` carries `request_frame`, `color_space` and an optional configure `ack`.
 
@@ -659,6 +661,30 @@ Per-frame limits: `Damage` carries at most `DAMAGE_RECTS_PER_FRAME` (5) `BufferR
 **Output events (#314).** A client whose surfaces are sized to the output sets `Features::OUTPUT_EVENTS` in `Hello`; the compositor offers it to everyone (`M10_SERVER_FEATURES`), and the desktop shell asks for it. Toplevels need no event: a mode change reaches them as a `Configure` ([Display modes](#display-modes-314)).
 
 - `OutputChanged` (0x8800): object 0, 12..24 zero, the new `OutputInfo` @24..56 laid out as in `Welcome`, 56..64 zero. Sent once per change, after the new mode took effect.
+
+### Clipboard (#457)
+
+Authoritative: `graphics::protocol::clipboard` (bounds, `ClipboardChunk`, `ClipboardAssembler`), `compositor::clipboard` (state and rules), `compositor/src/compositor/clipboard.rs` (routing). Client helpers: `clean_slate_runtime::compositor::{CompositorClient::offer_clipboard, PasteReceiver}`; editor operations: `clean_slate_ui::editor::Editor::{copy, cut, paste}`.
+
+The compositor holds the clipboard: one UTF-8 text item of at most `MAX_CLIPBOARD_BYTES` (16 KiB), tagged with the connection (and so the pid and domain) that set it. The compositor has no heap (its manifest row has `memory_pages: 0`), so the clipboard, one offer being reassembled and one paste being delivered are three static buffers of that size, 48 KiB in all; the compositor image stays well inside the loader's 512-page limit.
+
+**Security rule.** There is no request that reads the clipboard. Text reaches a client only as a `ClipboardPaste` the compositor sends after it saw the paste chord while that client's surface had keyboard focus, and only that client gets it. A client sets the clipboard only by answering a `ClipboardRequest`, which the compositor sends only after it saw the copy or cut chord while that client's surface had keyboard focus, quoting that request's serial. A background client cannot set or read the clipboard, and nothing a client sends can name another client's text.
+
+**Chords.** Ctrl+C (copy), Ctrl+X (cut) and Ctrl+V (paste), with or without Shift, and with neither Alt, AltGr nor Super held, judged by the character the active layout types on the key without modifiers (`compositor::clipboard::chord`), so they follow the letters on AZERTY and QWERTZ. A key repeat is never a chord. Only a connection that negotiated `CLIPBOARD` has chords: for any other client every key, Ctrl+C included, is delivered exactly as before, and nothing is intercepted. A `CLIPBOARD` client still gets every raw `Key` of the chord, byte for byte; the clipboard event follows the press and quotes its serial, and no extra serial is minted. That is how the terminal keeps Ctrl+C as an interrupt (#460): it negotiates the feature, sends the interrupt on the `Key` and declines the `ClipboardRequest` that follows (or offers only on Ctrl+Shift+C, which it can tell from the `Key`'s modifiers).
+
+**Copy and cut.** The chord makes the press's serial the one pending offer. The client answers with `ClipboardOffer { serial, total }` then `total` bytes in `ClipboardOfferData` chunks; `total` 0 declines and changes nothing. The compositor accepts an offer only from the connection the request went to, quoting that serial, once; anything else is `SerialMismatch`. The pending offer and an offer in progress are cancelled by the next chord anywhere, by keyboard focus leaving that connection, and by its connection closing. Chunks must arrive in order (`offset` = bytes received so far, else `ClipboardRejected`), may not pass `total` (`LimitExceeded`), and the whole text must be UTF-8 (`ClipboardRejected`); a chunk naming no offer this connection has in progress, such as one interleaved by another connection, is `SerialMismatch` and leaves the offer alone. Every other failure abandons the offer. The text replaces the clipboard only when its last byte arrives, so a refused or abandoned offer leaves the old text in place. For a cut, the client deletes the selection itself.
+
+**Paste.** The chord copies the text into the delivery buffer and the compositor sends `ClipboardPaste { serial, total }` then `ClipboardData` chunks to the focused client. Nothing is sent when the clipboard is empty, and a paste chord while a paste is still being delivered is ignored. Chunks are posted straight to the client's event ring once its outbox is empty, as fast as it reads them, so a paste is not bound by `CLIENT_EVENT_QUEUE_DEPTH`; other events may arrive between chunks. A flush that can post no chunk counts towards `MAX_DELIVERY_STALLS` (8) and the paste is abandoned after that many in a row; abandoning a paste never disconnects the client. While a paste is in flight the loop waits with the stall-retry deadline, as it does for a full outbox.
+
+**Clearing.** The clipboard is emptied when the connection that set it closes for any reason (exit, close, revoke, protocol disconnect, overflow). Nothing is persisted: a compositor restart (the end of the desktop session) starts empty. So no text outlives the app it came from; keeping text after its app quits would need an explicit holder, such as a clipboard manager, and is not provided.
+
+**Ledger record.** Each paste the compositor starts is a `PasteRecord { source, destination, bytes }`: the kernel-stamped pid and domain of the connection that set the text and of the one receiving it, and the byte count, never the text. The compositor keeps up to `PASTE_LOG_CAPACITY` (8) undrained records (`PasteLog`, overflow counted); the adapter drains them every iteration through the `PasteSink` trait and prints `[COMP] paste source=<pid> destination=<pid> bytes=<n>`. The compositor holds no capability that reaches the audit ring: the network and storage services report through their own kernel subops (`NET_SUBOP_AUDIT_ACCESS`, the file ledger's report path), and nothing comparable exists for `Graphics`. Persisting these records in the privacy ledger needs a kernel report path for the compositor, for example a `GFX_SERVE`-authorised syscall that checks the reporter is the live compositor and both pids are its clients, attests each pid's app (`net_app::app_of`) and writes an `AuditKind::Access` record of class `Graphics` charged to the destination; a `PasteSink` that calls it plugs in where the console line is printed.
+
+- `ClipboardRequest` (0x8900): `serial` u32 @12 (the chord's `Key` serial), `kind` u8 @16 (1 copy, 2 cut; else `MalformedFrame`), 17..64 zero.
+- `ClipboardPaste` (0x8901): `serial` @12, `total` u32 @16 (1..=`MAX_CLIPBOARD_BYTES`, else `MalformedFrame`), 20..64 zero.
+- `ClipboardData` (0x8902) and `ClipboardOfferData` (0x0901): `serial` @12, `offset` u32 @16, `len` u8 @20 (1..=`CLIPBOARD_CHUNK_BYTES` = 40, else `MalformedFrame`), 21..24 zero, `len` bytes @24 and the rest zero. `offset + len` above `MAX_CLIPBOARD_BYTES` is `LimitExceeded` in a request and `MalformedFrame` in an event. A chunk may end inside a character; only a whole transfer is UTF-8.
+- `ClipboardOffer` (0x0900): `serial` @12, `total` u32 @16 (0 declines; above `MAX_CLIPBOARD_BYTES` is `LimitExceeded`), 20..64 zero.
+- Request serials of 0 are `SerialMismatch`, as for every request. Every clipboard frame has object 0. A request from a connection that did not negotiate `CLIPBOARD` is `UnsupportedFeature`.
 
 **Negotiation.** `Hello { version, features }` must be the first request; `Welcome` replies with the negotiated version and features and the output (`OutputInfo`: id, mode, logical size). `negotiate`:
 
@@ -784,6 +810,9 @@ Every table and queue is fixed-size. Protocol bounds live in `graphics::limits`;
 | `MAX_STRIDE_BYTES` | 16384 | `MAX_SURFACE_EXTENT × 4` |
 | `MAX_BUFFER_BYTES` | 8 MiB | attested client buffer length (covers 1920×1080×4) |
 | `MAX_TITLE_BYTES` | 40 | UTF-8 bytes in `SetTitle` |
+| `MAX_CLIPBOARD_BYTES` | 16384 | clipboard text (#457; `graphics::protocol::clipboard`) |
+| `CLIPBOARD_CHUNK_BYTES` | 40 | text bytes per `ClipboardOfferData` / `ClipboardData` frame |
+| `MAX_DELIVERY_STALLS` / `PASTE_LOG_CAPACITY` | 8 / 8 | flushes without progress before a paste is abandoned / undrained paste records (`compositor::clipboard`) |
 | `MAX_OUTSTANDING_CONFIGURES` | 4 | unacknowledged configures per window |
 | `CLIENT_EVENT_QUEUE_DEPTH` | 64 | per-connection event ring (#200) |
 | `SERVER_REQUEST_QUEUE_DEPTH` | 64 | port-wide request ring (#200) |
@@ -821,7 +850,7 @@ Every table and queue is fixed-size. Protocol bounds live in `graphics::limits`;
 | 10 | `InvalidObject` | no | object 0 when required; generation-0 id; never-issued slot |
 | 11 | `StaleObject` | no | stale generation; retired slot |
 | 12 | `WrongObjectKind` | no | live id of another kind |
-| 13 | `LimitExceeded` | no | per-connection or compositor-wide cap; outstanding configures (compositor-internal) |
+| 13 | `LimitExceeded` | no | per-connection or compositor-wide cap; outstanding configures (compositor-internal); clipboard offer above `MAX_CLIPBOARD_BYTES` or past its declared total (#457) |
 | 20 | `RoleForbidden` | no | `validate_role` |
 | 21 | `RoleAlreadyAssigned` | no | second `AssignRole`; second `CreateWindow` on a surface |
 | 22 | `InvalidParent` | no | `validate_parent` |
@@ -835,9 +864,10 @@ Every table and queue is fixed-size. Protocol bounds live in `graphics::limits`;
 | 40 | `InvalidDamage` | no | more than 5 rects in one `Damage` |
 | 41 | `InvalidRegion` | no | more than 3 rects; `Rect::validate` failure; input-region overflow |
 | 42 | `NotConfigured` | no | window commit before the first ack |
-| 43 | `SerialMismatch` | no | required request serial 0; unknown, consumed or superseded serial; ack on a window-less surface |
+| 43 | `SerialMismatch` | no | required request serial 0; unknown, consumed or superseded serial; ack on a window-less surface; a clipboard offer or chunk that answers no pending request of this connection (#457) |
 | 50 | `UnsupportedFeature` | no | `Cursor` or `Subsurface` roles; non-M10 configure vocabulary; non-negotiated features |
 | 51 | `NotPermitted` | no | `CreateWindow` on a role-less or non-`Toplevel` surface; `SetKeyboardLayout` without `GFX_SHELL` (#470); other state violations (#112) |
+| 60 | `ClipboardRejected` | no | clipboard offer chunk out of order, or offered text that is not UTF-8 (#457) |
 
 ### Other enums
 
@@ -868,8 +898,8 @@ None collides with `NETWORK_STATUS_PENDING` (`u64::MAX - 15`). Capability failur
 ## Versioning and extension points
 
 - **Version.** `ProtocolVersion { major, minor }`, 1.0 in M10. A major bump is incompatible and rejected at `Hello`. A minor bump may only add opcodes inside the reserved ranges below, and the server may use them only when the negotiated minor allows it.
-- **Opcodes.** In 1.0 every reserved or unassigned opcode decodes to `UnknownOpcode` (recoverable). Core growth: requests `0x0002..=0x000F` and unused holes in `0x0010..=0x00FF`; events `0x8003..=0x800F` (`0x8003` is earmarked for output hotplug when `MAX_OUTPUTS > 1`; a mode change of the one output is `OutputChanged` 0x8800, #314) and unused holes in `0x8010..=0x80FF`. Unassigned: `0x0900..=0x7FFF` and `0x8900..=0xFFFF`.
-- **Features.** `Features(u64)`; `Features::KNOWN` = `0xFF` (the OR of `Features::TEXT_INPUT` … `Features::OUTPUT_EVENTS`). The compositor offers `TEXT_INPUT` (#309) and `OUTPUT_EVENTS` (#314) to everyone and `WINDOW_LIST` (#237) to `GFX_SHELL` holders, so every other feature below is negotiated off. Opcodes of a feature not negotiated are never sent. The bit assignments and opcode ranges are frozen in `graphics::protocol`.
+- **Opcodes.** In 1.0 every reserved or unassigned opcode decodes to `UnknownOpcode` (recoverable). Core growth: requests `0x0002..=0x000F` and unused holes in `0x0010..=0x00FF`; events `0x8003..=0x800F` (`0x8003` is earmarked for output hotplug when `MAX_OUTPUTS > 1`; a mode change of the one output is `OutputChanged` 0x8800, #314) and unused holes in `0x8010..=0x80FF`. Unassigned: `0x0A00..=0x7FFF` and `0x8A00..=0xFFFF`.
+- **Features.** `Features(u64)`; `Features::KNOWN` = `0x1FF` (the OR of `Features::TEXT_INPUT` … `Features::CLIPBOARD`). The compositor offers `TEXT_INPUT` (#309), `OUTPUT_EVENTS` (#314) and `CLIPBOARD` (#457) to everyone and `WINDOW_LIST` (#237) to `GFX_SHELL` holders, so every other feature below is negotiated off. Opcodes of a feature not negotiated are never sent. The bit assignments and opcode ranges are frozen in `graphics::protocol`.
 
 | Bit | Feature | Opcodes (request / event) | Future content |
 |---|---|---|---|
@@ -881,6 +911,7 @@ None collides with `NETWORK_STATUS_PENDING` (`u64::MAX - 15`). Capability failur
 | `1 << 5` | subsurfaces | `0x0600..=0x06FF` / `0x8600..=0x86FF` | `SurfaceRole::Subsurface`, position and stacking |
 | `1 << 6` | window list | `0x0700..=0x07FF` / `0x8700..=0x87FF` | `ActivateWindow`; `WindowAdded`, `WindowTitle`, `WindowRemoved`, `WindowFocused` (#237; `GFX_SHELL` only) |
 | `1 << 7` | output events | `0x0800..=0x08FF` / `0x8800..=0x88FF` | `OutputChanged` 0x8800 (#314) |
+| `1 << 8` | clipboard | `0x0900..=0x09FF` / `0x8900..=0x89FF` | `ClipboardOffer`, `ClipboardOfferData`; `ClipboardRequest`, `ClipboardPaste`, `ClipboardData` (#457); later non-text content |
 
 Other reserved vocabulary: `SurfaceRole::Cursor` (client cursors), `Layer::Cursor`, `WindowStates` bits other than `ACTIVATED`, `ColorSpace` values other than `Srgb`, display subops 9 and above (`RELEASE_PRESENTER`), output hotplug.
 

@@ -4,8 +4,17 @@
 //! Sessions (the playground's, the desktop shell's) decide what to say; this client says it.
 //! It tags requests, sends a buffer's capability along with the request that registers it,
 //! decodes events, and reports the compositor ending as [`Error::Gone`].
+//!
+//! **Clipboard (#457).** A client that sets `Features::CLIPBOARD` in `Hello` answers each
+//! `ClipboardRequest` with [`CompositorClient::offer_clipboard`] (the selection, or `""` to
+//! decline) and feeds every event to a [`PasteReceiver`], which hands back the text of each
+//! complete `ClipboardPaste`. The compositor decides when either happens: only on a chord it
+//! saw while the client's surface had keyboard focus. A client that leaves the feature off
+//! keeps its raw `Key` events, including Ctrl+C, exactly as before.
 
 use clean_slate_capability::ResourceClass;
+use clean_slate_graphics::ids::Serial;
+use clean_slate_graphics::protocol::clipboard::{self, ClipboardAssembler, MAX_CLIPBOARD_BYTES};
 use clean_slate_graphics::protocol::{Event, Request};
 use clean_slate_native_abi::status::STATUS_EINVAL;
 
@@ -87,6 +96,34 @@ impl<S: Syscalls, const N: usize> CompositorClient<S, N> {
             .send(&mut self.sys, &frame, transfer, Deadline::NEVER)
     }
 
+    /// Answers the `ClipboardRequest` with `serial`: `text` (the selection) becomes the
+    /// clipboard once the compositor has it all. Empty `text` declines and leaves the
+    /// clipboard as it was. Text longer than [`MAX_CLIPBOARD_BYTES`] is refused here with
+    /// `EINVAL` and nothing is sent; the caller may offer a shorter prefix instead.
+    pub fn offer_clipboard(&mut self, serial: Serial, text: &str) -> Result<(), Error> {
+        if text.len() > MAX_CLIPBOARD_BYTES {
+            return Err(Error::Failed(STATUS_EINVAL));
+        }
+        self.send(
+            &Request::ClipboardOffer {
+                serial,
+                total: text.len() as u32,
+            },
+            None,
+        )?;
+        for (offset, chunk) in clipboard::chunks(text.as_bytes()) {
+            self.send(
+                &Request::ClipboardOfferData {
+                    serial,
+                    offset,
+                    chunk,
+                },
+                None,
+            )?;
+        }
+        Ok(())
+    }
+
     /// The mapped bytes of buffer `slot`.
     pub fn pixels(&mut self, slot: usize) -> Option<&mut [u8]> {
         self.buffers
@@ -114,6 +151,45 @@ impl<S: Syscalls, const N: usize> CompositorClient<S, N> {
                 let _ = buffer.release(&mut self.sys);
             }
         }
+    }
+}
+
+/// Reassembles pasted text from `ClipboardPaste` and `ClipboardData` events. About
+/// [`MAX_CLIPBOARD_BYTES`] large: keep it in the heap or a static.
+#[derive(Clone, Debug, Default)]
+pub struct PasteReceiver {
+    assembler: ClipboardAssembler,
+}
+
+impl PasteReceiver {
+    pub const fn new() -> Self {
+        Self {
+            assembler: ClipboardAssembler::new(),
+        }
+    }
+
+    /// Feeds one event. Returns the pasted text when `event` completes a paste; every other
+    /// event (including the other events that may arrive between chunks) returns `None`. A
+    /// new `ClipboardPaste` drops a paste that never completed, and a chunk that does not fit
+    /// the paste in progress ends it.
+    pub fn event(&mut self, event: &Event) -> Option<&str> {
+        match *event {
+            Event::ClipboardPaste { serial, total } => {
+                let _ = self.assembler.begin(serial, total);
+                None
+            }
+            Event::ClipboardData {
+                serial,
+                offset,
+                chunk,
+            } => self.assembler.push(serial, offset, &chunk).ok().flatten(),
+            _ => None,
+        }
+    }
+
+    /// The serial of the paste being received, if one is.
+    pub const fn receiving(&self) -> Option<Serial> {
+        self.assembler.in_progress()
     }
 }
 
@@ -214,6 +290,130 @@ mod tests {
         let mut client = connect();
         client.sys().server_disconnect(7);
         assert_eq!(client.next_event(Wait::FOREVER), Err(Error::Gone));
+    }
+
+    fn sent_requests(client: &mut Client) -> Vec<Request> {
+        let mut requests = Vec::new();
+        while let Some(frame) = client.sys().server_recv_frame() {
+            requests.push(Request::decode(&frame).expect("decode").message);
+        }
+        requests
+    }
+
+    #[test]
+    fn an_offer_is_a_header_then_ordered_chunks() {
+        let mut client = connect();
+        let text = "\u{e9}".repeat(50); // 100 bytes: three chunks, one split inside a character
+        client.offer_clipboard(Serial(7), &text).expect("offer");
+        let requests = sent_requests(&mut client);
+        assert_eq!(
+            requests[0],
+            Request::ClipboardOffer {
+                serial: Serial(7),
+                total: 100
+            }
+        );
+        let mut rebuilt = Vec::new();
+        for (i, request) in requests[1..].iter().enumerate() {
+            match *request {
+                Request::ClipboardOfferData {
+                    serial,
+                    offset,
+                    chunk,
+                } => {
+                    assert_eq!(serial, Serial(7));
+                    assert_eq!(offset as usize, i * 40);
+                    rebuilt.extend_from_slice(chunk.as_bytes());
+                }
+                ref other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(requests.len(), 4);
+        assert_eq!(rebuilt, text.as_bytes());
+    }
+
+    #[test]
+    fn an_empty_offer_declines_and_an_oversize_one_sends_nothing() {
+        let mut client = connect();
+        client.offer_clipboard(Serial(2), "").expect("decline");
+        assert_eq!(
+            sent_requests(&mut client),
+            [Request::ClipboardOffer {
+                serial: Serial(2),
+                total: 0
+            }]
+        );
+        let big = "b".repeat(MAX_CLIPBOARD_BYTES + 1);
+        assert_eq!(
+            client.offer_clipboard(Serial(3), &big),
+            Err(Error::Failed(STATUS_EINVAL))
+        );
+        assert!(sent_requests(&mut client).is_empty());
+    }
+
+    #[test]
+    fn a_paste_receiver_rebuilds_the_text_across_other_events() {
+        let mut receiver = Box::new(PasteReceiver::new());
+        let text = "paste \u{2192} here";
+        assert_eq!(
+            receiver.event(&Event::ClipboardPaste {
+                serial: Serial(4),
+                total: text.len() as u32
+            }),
+            None
+        );
+        assert_eq!(receiver.receiving(), Some(Serial(4)));
+        let parts: Vec<_> = clipboard::chunks(text.as_bytes()).collect();
+        assert_eq!(parts.len(), 1);
+        assert_eq!(receiver.event(&Event::InputReset), None);
+        let (offset, chunk) = parts[0];
+        let data = Event::ClipboardData {
+            serial: Serial(4),
+            offset,
+            chunk,
+        };
+        assert_eq!(receiver.event(&data), Some(text));
+        assert_eq!(receiver.receiving(), None);
+        // A chunk from no paste in progress is ignored.
+        assert_eq!(receiver.event(&data), None);
+    }
+
+    #[test]
+    fn a_paste_receiver_drops_a_broken_paste() {
+        let mut receiver = Box::new(PasteReceiver::new());
+        receiver.event(&Event::ClipboardPaste {
+            serial: Serial(1),
+            total: 80,
+        });
+        let chunk = clipboard::ClipboardChunk::new(&[b'a'; 40]).expect("chunk");
+        // Out of order: the paste ends with nothing delivered.
+        let skipped = Event::ClipboardData {
+            serial: Serial(1),
+            offset: 40,
+            chunk,
+        };
+        assert_eq!(receiver.event(&skipped), None);
+        assert_eq!(receiver.receiving(), None);
+        // A new paste replaces one that never completed.
+        receiver.event(&Event::ClipboardPaste {
+            serial: Serial(2),
+            total: 80,
+        });
+        receiver.event(&Event::ClipboardData {
+            serial: Serial(2),
+            offset: 0,
+            chunk,
+        });
+        receiver.event(&Event::ClipboardPaste {
+            serial: Serial(3),
+            total: 40,
+        });
+        let done = Event::ClipboardData {
+            serial: Serial(3),
+            offset: 0,
+            chunk,
+        };
+        assert_eq!(receiver.event(&done), Some("a".repeat(40).as_str()));
     }
 
     #[test]

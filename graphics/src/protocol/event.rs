@@ -10,6 +10,7 @@ use crate::mode::{DisplayMode, OutputInfo};
 use crate::pixel::PixelFormat;
 use crate::window::{DecorationMode, WindowHandle, WindowStates, WindowTitle};
 
+use super::clipboard::{self, ClipboardChunk, ClipboardKind};
 use super::*;
 
 /// Compositor event (§3.2).
@@ -139,6 +140,21 @@ pub enum Event {
     /// after the mode change took effect; toplevels get a `Configure` with the new bounds as
     /// well, so only surfaces sized to the output (the shell's) need this event.
     OutputChanged { output: OutputInfo },
+    /// `ClipboardRequest` (0x8900, `CLIPBOARD`, #457): the user pressed the copy or cut chord
+    /// while this client's surface had keyboard focus. Follows that chord's `Key` press and
+    /// carries its serial; answer with `ClipboardOffer` quoting it.
+    ClipboardRequest { serial: Serial, kind: ClipboardKind },
+    /// `ClipboardPaste` (0x8901, `CLIPBOARD`, #457): the user pressed the paste chord while
+    /// this client's surface had keyboard focus. Follows that chord's `Key` press and carries
+    /// its serial; `total` bytes of UTF-8 text follow in `ClipboardData`.
+    ClipboardPaste { serial: Serial, total: u32 },
+    /// `ClipboardData` (0x8902, `CLIPBOARD`, #457): the chunk of paste `serial` that starts at
+    /// byte `offset`. Other events may arrive between chunks.
+    ClipboardData {
+        serial: Serial,
+        offset: u32,
+        chunk: ClipboardChunk,
+    },
 }
 
 impl Event {
@@ -171,6 +187,9 @@ impl Event {
             Self::WindowFocused { .. } => OP_WINDOW_FOCUSED,
             Self::WindowMinimized { .. } => OP_WINDOW_MINIMIZED,
             Self::OutputChanged { .. } => OP_OUTPUT_CHANGED,
+            Self::ClipboardRequest { .. } => OP_CLIPBOARD_REQUEST,
+            Self::ClipboardPaste { .. } => OP_CLIPBOARD_PASTE,
+            Self::ClipboardData { .. } => OP_CLIPBOARD_DATA,
         }
     }
 
@@ -332,6 +351,26 @@ impl Event {
                 write_u32_le(&mut out, 12, window.raw());
                 out[16] = u8::from(minimized);
             }
+            Self::ClipboardRequest { serial, kind } => {
+                serial_required_event(serial.0)?;
+                write_u32_le(&mut out, 12, serial.0);
+                out[16] = kind.as_u8();
+            }
+            Self::ClipboardPaste { serial, total } => {
+                serial_required_event(serial.0)?;
+                clipboard::check_total(total, false, false)?;
+                write_u32_le(&mut out, 12, serial.0);
+                write_u32_le(&mut out, 16, total);
+            }
+            Self::ClipboardData {
+                serial,
+                offset,
+                chunk,
+            } => {
+                serial_required_event(serial.0)?;
+                write_u32_le(&mut out, 12, serial.0);
+                clipboard::encode_data(&mut out, offset, &chunk, false)?;
+            }
         }
         Ok(out)
     }
@@ -456,6 +495,9 @@ impl Event {
             OP_OUTPUT_CHANGED => Self::OutputChanged {
                 output: Self::decode_output(bytes).map_err(|c| decode_error(c, bytes))?,
             },
+            OP_CLIPBOARD_REQUEST | OP_CLIPBOARD_PASTE | OP_CLIPBOARD_DATA => {
+                Self::decode_clipboard_body(opcode, bytes).map_err(|c| decode_error(c, bytes))?
+            }
             _ => return Err(decode_error(ProtocolError::UnknownOpcode, bytes)),
         };
         Ok(Tagged { tag, message })
@@ -717,6 +759,29 @@ impl Event {
 }
 
 impl Event {
+    fn decode_clipboard_body(opcode: u16, bytes: &[u8]) -> Result<Self, ProtocolError> {
+        let serial = serial_required_event(read_u32_le(bytes, 12))?;
+        Ok(match opcode {
+            OP_CLIPBOARD_REQUEST => Self::ClipboardRequest {
+                serial,
+                kind: ClipboardKind::from_u8(bytes[16]).ok_or(ProtocolError::MalformedFrame)?,
+            },
+            OP_CLIPBOARD_PASTE => {
+                let total = read_u32_le(bytes, 16);
+                clipboard::check_total(total, false, false)?;
+                Self::ClipboardPaste { serial, total }
+            }
+            _ => {
+                let (offset, chunk) = clipboard::decode_data(bytes, false)?;
+                Self::ClipboardData {
+                    serial,
+                    offset,
+                    chunk,
+                }
+            }
+        })
+    }
+
     fn decode_window_title_body(bytes: &[u8]) -> Result<Self, ProtocolError> {
         let window = required_handle(bytes)?;
         let mut title = [0u8; MAX_TITLE_BYTES];
