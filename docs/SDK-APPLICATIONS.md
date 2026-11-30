@@ -53,32 +53,41 @@ This keeps the kernel free to evolve while maintaining a durable application con
 
 ## CLI/SDK experience
 
-The intended developer experience is deliberately simple:
+The `cs` tool is the host crate `cs/` (#453). Build it from a checkout with `cargo build -p clean-slate-cs`, or install it with `cargo install --path cs`. Three commands exist today:
 
 ```bash
+cs doctor
 cs new myapp
 cd myapp
-cs run
+cs build
 ```
 
-Expected SDK commands include:
+- `cs new <name>` writes an app crate into `./<name>` and refuses a directory that exists and is not empty. The name must be a crate name and a program name (1 to 32 printable ASCII bytes, no spaces). The crate is a workspace of its own (`[workspace]` in its `Cargo.toml`), so it builds anywhere, also inside another workspace's tree. Its files:
+  - `Cargo.toml`: depends on `clean-slate-runtime` and `clean-slate-native-abi`, and on `clean-slate-sdk-build` as a build dependency. They are paths into the SDK checkout: `--sdk <path>`, else the `CLEAN_SLATE_SDK` environment variable, else the checkout `cs` was built from. `--git <url>` writes git dependencies on that repository instead. Paths are written with forward slashes on every host.
+  - `[package.metadata.clean-slate]` in the same file is the app's manifest: `name`, `version`, `grants` (`["Console"]` by default) and `heap-pages` (`0`, no heap). Grant names are the package format's grant vocabulary: `Console`, `ConsoleClient`, `ConsoleSession`, `NetworkClient`, `NetworkStats`, `GraphicsAppRole`, `HomeDirectory`, `DocumentsDirectory`, `Spawn`, `SystemObserver`, `LedgerReader`.
+  - `build.rs`: `Layout::Program.emit_linker_script()`.
+  - `src/main.rs`: a `#![forbid(unsafe_code)]` `main` on `entry!` that writes one console line.
+  - `rust-toolchain.toml`: the SDK's channel with `rust-src`, and `.gitignore`.
+- `cs build` (in the app, or `--path <dir>`) reads the manifest and checks it: unknown keys, unknown grant names, and `heap-pages` over `NATIVE_MEMORY_MAX_BUDGET_PAGES` are errors. It checks that each SDK path dependency exists and that the app's toolchain is installed with `rust-src`. Then it runs the shared recipe (`NativeBuild`: `core`, or `core` and `alloc` when `heap-pages` is not 0), converts the ELF with `materialize_elf_image` and writes `<name>.bin` next to it, in `target/x86_64-unknown-none/release` (`--debug`: `debug`). It reports the image's size in bytes, the pages it maps, the pages it spans against the 256 below its launch page (`PROGRAM_LAUNCH_PAGE_ADDRESS`), the declared heap against `NATIVE_MEMORY_MAX_BUDGET_PAGES`, and the grants. When cargo fails, its output is shown and then one line naming the step that failed.
+- `cs doctor` checks rustup, cargo, the SDK checkout, the SDK's pinned toolchain, its `rust-src` component (`-Z build-std` compiles `core` from it) and its `rust-lld` (which links `x86_64-unknown-none`). Each line is `ok` or `missing`, with the command that fixes a missing piece. It never installs anything itself.
+
+An app is a program linked at `SERVICE_USER_CODE_ADDRESS`, the layout the kernel's program table starts. The grants and heap pages are declared and checked, not yet applied: nothing installs an app into a guest yet.
+
+Not available yet, and planned:
 
 ```text
-cs new
-cs build
-cs run
+cs run            # #454: build, package, boot a guest with the app, stream its console lines
 cs test
 cs package
 cs install
 cs deploy
 cs debug
-cs doctor
 cs audit
 cs capabilities
 cs trace
 ```
 
-During early development, `cs run` can build the application, launch a QEMU Clean-Slate instance, copy/install the application into the guest, launch it, and stream logs back to the developer.
+`cs run` is meant to build the application, launch a QEMU Clean-Slate instance, install the application into the guest, launch it, and stream logs back to the developer.
 
 ## Application manifest
 

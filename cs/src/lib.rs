@@ -1,0 +1,324 @@
+//! `cs` (#453): the native app tool.
+//!
+//! - `cs new <name>` writes an app crate into `./<name>` ([`template`]), outside any workspace,
+//!   with its manifest under `[package.metadata.clean-slate]` ([`manifest`]).
+//! - `cs build` builds it with the shared recipe from `sdk-build` and reports the image against
+//!   the native ABI's limits ([`app`]).
+//! - `cs doctor` checks the toolchain the build needs ([`doctor`]).
+//!
+//! `main.rs` only reads the process arguments and environment and prints.
+
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+
+pub mod app;
+pub mod doctor;
+pub mod manifest;
+pub mod sdk;
+pub mod template;
+pub mod toml;
+
+use sdk::{check_sdk, resolve_sdk, toolchain_channel, BUILT_IN_TOOLCHAIN};
+use template::{NewApp, Sdk};
+
+pub const USAGE: &str = "\
+usage: cs <command> [options]
+
+commands:
+  new <name> [--sdk <path> | --git <url>]
+      Write a native app crate into ./<name>. Its SDK dependencies are paths into the SDK
+      checkout (--sdk, else CLEAN_SLATE_SDK, else the checkout cs was built from), or git
+      dependencies on <url> with --git.
+  build [--path <dir>] [--debug]
+      Build the app in <dir> (default: the current directory) and write its image next to
+      the ELF. --debug builds without --release.
+  doctor [--sdk <path>]
+      Check rustup, cargo, the SDK, its toolchain, rust-src and rust-lld.
+  help
+      Print this text.
+";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Command {
+    New {
+        name: String,
+        sdk: Option<PathBuf>,
+        git: Option<String>,
+    },
+    Build {
+        path: Option<PathBuf>,
+        debug: bool,
+    },
+    Doctor {
+        sdk: Option<PathBuf>,
+    },
+    Help,
+}
+
+/// Parses the arguments after the program name.
+pub fn parse_args<I, S>(args: I) -> Result<Command, String>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    let mut args = args.into_iter().map(Into::into);
+    let Some(command) = args.next() else {
+        return Err("no command given".to_owned());
+    };
+    let rest: Vec<String> = args.collect();
+    let mut rest = rest.into_iter();
+    let value = |flag: &str, rest: &mut std::vec::IntoIter<String>| {
+        rest.next()
+            .filter(|v| !v.starts_with("--"))
+            .ok_or_else(|| format!("{flag} needs a value"))
+    };
+    match command.as_str() {
+        "new" => {
+            let mut name = None;
+            let mut sdk = None;
+            let mut git = None;
+            while let Some(arg) = rest.next() {
+                match arg.as_str() {
+                    "--sdk" if sdk.is_none() => {
+                        sdk = Some(PathBuf::from(value("--sdk", &mut rest)?))
+                    }
+                    "--git" if git.is_none() => git = Some(value("--git", &mut rest)?),
+                    "--sdk" | "--git" => return Err(format!("{arg} given twice")),
+                    flag if flag.starts_with('-') => {
+                        return Err(format!("cs new: unknown option {flag}"))
+                    }
+                    _ if name.is_none() => name = Some(arg),
+                    _ => return Err(format!("cs new: unexpected argument {arg}")),
+                }
+            }
+            if sdk.is_some() && git.is_some() {
+                return Err("cs new: --sdk and --git cannot be used together".to_owned());
+            }
+            let name = name.ok_or("cs new: missing <name>")?;
+            Ok(Command::New { name, sdk, git })
+        }
+        "build" => {
+            let mut path = None;
+            let mut debug = false;
+            while let Some(arg) = rest.next() {
+                match arg.as_str() {
+                    "--path" if path.is_none() => {
+                        path = Some(PathBuf::from(value("--path", &mut rest)?))
+                    }
+                    "--path" => return Err("--path given twice".to_owned()),
+                    "--debug" => debug = true,
+                    _ => return Err(format!("cs build: unexpected argument {arg}")),
+                }
+            }
+            Ok(Command::Build { path, debug })
+        }
+        "doctor" => {
+            let mut sdk = None;
+            while let Some(arg) = rest.next() {
+                match arg.as_str() {
+                    "--sdk" if sdk.is_none() => {
+                        sdk = Some(PathBuf::from(value("--sdk", &mut rest)?))
+                    }
+                    _ => return Err(format!("cs doctor: unexpected argument {arg}")),
+                }
+            }
+            Ok(Command::Doctor { sdk })
+        }
+        "help" | "--help" | "-h" => match rest.next() {
+            None => Ok(Command::Help),
+            Some(arg) => Err(format!("cs help: unexpected argument {arg}")),
+        },
+        other => Err(format!("unknown command `{other}`")),
+    }
+}
+
+/// `cs new`: writes the app into `cwd/<name>` and returns its directory.
+pub fn new_app(
+    name: &str,
+    sdk_flag: Option<&Path>,
+    sdk_env: Option<&OsStr>,
+    git: Option<&str>,
+    cwd: &Path,
+) -> Result<PathBuf, String> {
+    manifest::validate_app_name(name)?;
+    let (sdk, channel) = match git {
+        Some(url) => {
+            if url.is_empty() {
+                return Err("cs new: --git needs a URL".to_owned());
+            }
+            (
+                Sdk::Git(url.to_owned()),
+                toolchain_channel(BUILT_IN_TOOLCHAIN, "the built-in rust-toolchain.toml")?,
+            )
+        }
+        None => {
+            let root = resolve_sdk(sdk_flag, sdk_env, &sdk::built_in_sdk());
+            let path = check_sdk(&root)?;
+            let channel = sdk::read_toolchain_channel(&path)?;
+            (Sdk::Path(path), channel)
+        }
+    };
+    let dir = cwd.join(name);
+    NewApp {
+        name: name.to_owned(),
+        sdk,
+        channel,
+    }
+    .write(&dir)?;
+    Ok(dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn commands() {
+        assert_eq!(
+            parse_args(["new", "demo"]),
+            Ok(Command::New {
+                name: "demo".into(),
+                sdk: None,
+                git: None
+            })
+        );
+        assert_eq!(
+            parse_args(["new", "--sdk", "C:/a b", "demo"]),
+            Ok(Command::New {
+                name: "demo".into(),
+                sdk: Some("C:/a b".into()),
+                git: None
+            })
+        );
+        assert_eq!(
+            parse_args(["new", "demo", "--git", "https://x.test/r.git"]),
+            Ok(Command::New {
+                name: "demo".into(),
+                sdk: None,
+                git: Some("https://x.test/r.git".into())
+            })
+        );
+        assert_eq!(
+            parse_args(["build"]),
+            Ok(Command::Build {
+                path: None,
+                debug: false
+            })
+        );
+        assert_eq!(
+            parse_args(["build", "--debug", "--path", "app"]),
+            Ok(Command::Build {
+                path: Some("app".into()),
+                debug: true
+            })
+        );
+        assert_eq!(
+            parse_args(["doctor", "--sdk", "sdk"]),
+            Ok(Command::Doctor {
+                sdk: Some("sdk".into())
+            })
+        );
+        assert_eq!(parse_args(["doctor"]), Ok(Command::Doctor { sdk: None }));
+        assert_eq!(parse_args(["--help"]), Ok(Command::Help));
+        assert_eq!(parse_args(["help"]), Ok(Command::Help));
+    }
+
+    #[test]
+    fn bad_arguments() {
+        let none: [&str; 0] = [];
+        assert_eq!(parse_args(none), Err("no command given".into()));
+        assert_eq!(parse_args(["run"]), Err("unknown command `run`".into()));
+        assert_eq!(parse_args(["new"]), Err("cs new: missing <name>".into()));
+        assert_eq!(
+            parse_args(["new", "a", "b"]),
+            Err("cs new: unexpected argument b".into())
+        );
+        assert_eq!(
+            parse_args(["new", "a", "--sdk"]),
+            Err("--sdk needs a value".into())
+        );
+        assert_eq!(
+            parse_args(["new", "a", "--sdk", "--git", "u"]),
+            Err("--sdk needs a value".into())
+        );
+        assert_eq!(
+            parse_args(["new", "a", "--sdk", "s", "--git", "u"]),
+            Err("cs new: --sdk and --git cannot be used together".into())
+        );
+        assert_eq!(
+            parse_args(["new", "a", "--force"]),
+            Err("cs new: unknown option --force".into())
+        );
+        assert_eq!(
+            parse_args(["build", "--release"]),
+            Err("cs build: unexpected argument --release".into())
+        );
+        assert_eq!(
+            parse_args(["build", "--path"]),
+            Err("--path needs a value".into())
+        );
+        assert_eq!(
+            parse_args(["doctor", "x"]),
+            Err("cs doctor: unexpected argument x".into())
+        );
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("cs-unit {tag} {}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn new_app_uses_the_resolved_sdk() {
+        let cwd = scratch("new");
+        let sdk = sdk::built_in_sdk();
+        let dir = new_app("demo", None, Some(sdk.as_os_str()), None, &cwd).unwrap();
+        assert_eq!(dir, cwd.join("demo"));
+        let cargo = fs::read_to_string(dir.join("Cargo.toml")).unwrap();
+        let runtime = template::toml_path(&std::path::absolute(&sdk).unwrap().join("runtime"));
+        assert!(
+            cargo.contains(&format!("clean-slate-runtime = {{ path = {runtime} }}")),
+            "{cargo}"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("rust-toolchain.toml")).unwrap(),
+            NewApp {
+                name: "demo".into(),
+                sdk: Sdk::Git(String::new()),
+                channel: sdk::read_toolchain_channel(&sdk).unwrap(),
+            }
+            .rust_toolchain()
+        );
+        let err = new_app("demo", None, Some(sdk.as_os_str()), None, &cwd).unwrap_err();
+        assert!(err.contains("already exists and is not empty"), "{err}");
+
+        let err = new_app("other", Some(&cwd), Some(sdk.as_os_str()), None, &cwd).unwrap_err();
+        assert!(err.starts_with("SDK path not found: "), "{err}");
+        assert!(
+            err.contains("(from --sdk) has no rust-toolchain.toml"),
+            "{err}"
+        );
+        assert!(!cwd.join("other").exists());
+
+        let dir = new_app(
+            "viagit",
+            Some(&cwd),
+            None,
+            Some("https://x.test/r.git"),
+            &cwd,
+        )
+        .unwrap();
+        let cargo = fs::read_to_string(dir.join("Cargo.toml")).unwrap();
+        assert!(
+            cargo.contains("{ git = \"https://x.test/r.git\" }"),
+            "{cargo}"
+        );
+
+        let err = new_app("bad name", None, None, None, &cwd).unwrap_err();
+        assert!(err.contains("is not a program name"), "{err}");
+        fs::remove_dir_all(&cwd).unwrap();
+    }
+}
