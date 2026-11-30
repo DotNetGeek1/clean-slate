@@ -120,6 +120,13 @@
 //! | 12 | 2 | `layout` `LayoutId` u16, nonzero (0 → `MalformedFrame`) |
 //! | 14..64 | — | static padding |
 //!
+//! ## `SetComposition` (`0x0101`, `TEXT_INPUT`, object = `SurfaceId`, #472)
+//!
+//! | Off | W | Field |
+//! |---|---|---|
+//! | 12 | 1 | `mode` u8: 0 `Plain`, 1 `Preedit`, 2 `Off`; anything else is `MalformedFrame` |
+//! | 13..64 | — | static padding |
+//!
 //! ## `ClipboardOffer` (`0x0900`, `CLIPBOARD`, object must be 0, #457)
 //!
 //! | Off | W | Field |
@@ -274,6 +281,19 @@
 //! | 26..28 | — | static padding |
 //! | 28 | 2 | `modifiers` u16 |
 //! | 30..64 | — | static padding |
+//!
+//! ## `Preedit` (`0x8102`, `TEXT_INPUT`, object must be 0, #472)
+//!
+//! Laid out as `Text`, except that `len` is `0..=36`: 0 clears the preedit.
+//!
+//! | Off | W | Field |
+//! |---|---|---|
+//! | 12 | 4 | `serial` u32 (the `Key` that changed it, or a fresh one on a cancel) |
+//! | 16 | 8 | `time_ns` u64 |
+//! | 24 | 1 | `len` u8, `0..=36` |
+//! | 25..28 | — | static padding |
+//! | 28 | `len` | UTF-8, no control characters |
+//! | 28+`len`..64 | — | padding, checked against `len` |
 //!
 //! ## `WindowAdded` (`0x8700`, `WINDOW_LIST`, object must be 0)
 //!

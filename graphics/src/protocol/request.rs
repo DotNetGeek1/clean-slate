@@ -2,7 +2,7 @@
 
 use crate::geometry::{BufferRect, Rect, Scale120, Size};
 use crate::ids::{ClientBufferId, ObjectId, Serial, SurfaceId, WindowId};
-use crate::keymap::LayoutId;
+use crate::keymap::{ComposeMode, LayoutId};
 use crate::pixel::{BufferLayout, ColorSpace, PixelFormat};
 use crate::role::SurfaceRole;
 use crate::window::{ResizeEdges, WindowHandle, WindowTitle};
@@ -105,6 +105,13 @@ pub enum Request {
     /// `SetKeyboardLayout` (0x0100, `TEXT_INPUT`, #470): make `layout` the active keyboard
     /// layout from the next key on. Needs `GFX_SHELL` in the envelope's rights.
     SetKeyboardLayout { layout: LayoutId },
+    /// `SetComposition` (0x0101, `TEXT_INPUT`, #472): how dead keys compose while `surface`
+    /// has keyboard focus. Every surface starts in [`ComposeMode::Plain`]; `Preedit` asks for
+    /// `Preedit` events (composition enabled), `Off` for raw dead keys (composition disabled).
+    SetComposition {
+        surface: SurfaceId,
+        mode: ComposeMode,
+    },
     /// `ClipboardOffer` (0x0900, `CLIPBOARD`, #457): answers the `ClipboardRequest` with
     /// `serial`. `total` bytes of text follow in `ClipboardOfferData`; 0 declines (nothing
     /// selected) and leaves the clipboard as it was.
@@ -143,6 +150,7 @@ impl Request {
             Self::AckConfigure { .. } => OP_ACK_CONFIGURE,
             Self::ActivateWindow { .. } => OP_ACTIVATE_WINDOW,
             Self::SetKeyboardLayout { .. } => OP_SET_KEYBOARD_LAYOUT,
+            Self::SetComposition { .. } => OP_SET_COMPOSITION,
             Self::ClipboardOffer { .. } => OP_CLIPBOARD_OFFER,
             Self::ClipboardOfferData { .. } => OP_CLIPBOARD_OFFER_DATA,
         }
@@ -273,6 +281,10 @@ impl Request {
                 }
                 write_u16_le(&mut out, 12, layout.0);
             }
+            Self::SetComposition { surface, mode } => {
+                write_u32_le(&mut out, 8, surface.0.encode());
+                out[12] = mode.as_u8();
+            }
             Self::ClipboardOffer { serial, total } => {
                 serial_required_request(serial.0)?;
                 clipboard::check_total(total, true, true)?;
@@ -394,6 +406,12 @@ impl Request {
                 id => Self::SetKeyboardLayout {
                     layout: LayoutId(id),
                 },
+            },
+            OP_SET_COMPOSITION => Self::SetComposition {
+                surface: SurfaceId(required_id(object).map_err(|c| decode_error(c, bytes))?),
+                mode: ComposeMode::from_u8(bytes[12])
+                    .ok_or(ProtocolError::MalformedFrame)
+                    .map_err(|c| decode_error(c, bytes))?,
             },
             OP_CLIPBOARD_OFFER => {
                 Self::decode_clipboard_offer_body(bytes).map_err(|c| decode_error(c, bytes))?

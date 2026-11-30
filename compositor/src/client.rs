@@ -3,6 +3,7 @@
 use clean_slate_graphics::connection::ConnectionPhase;
 use clean_slate_graphics::geometry::Size;
 use clean_slate_graphics::ids::{ClientBufferId, Serial, SurfaceId, WindowId};
+use clean_slate_graphics::keymap::ComposeMode;
 use clean_slate_graphics::limits::{CLIENT_EVENT_QUEUE_DEPTH, MAX_BUFFERS_PER_CLIENT};
 use clean_slate_graphics::objects::{GlobalBudget, ObjectTable};
 use clean_slate_graphics::pixel::BufferLayout;
@@ -21,6 +22,8 @@ pub struct SurfaceEntry {
     pub window: Option<WindowId>,
     /// Popup parent, resolved in the same connection's table at `AssignRole`.
     pub parent: Option<SurfaceId>,
+    /// How dead keys compose while this surface has keyboard focus (`SetComposition`, #472).
+    pub compose: ComposeMode,
 }
 
 impl SurfaceEntry {
@@ -29,6 +32,7 @@ impl SurfaceEntry {
             state: SurfaceState::new(),
             window: None,
             parent: None,
+            compose: ComposeMode::Plain,
         }
     }
 }

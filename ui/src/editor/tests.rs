@@ -1014,3 +1014,234 @@ fn paste_past_the_line_limit_is_refused_whole() {
     assert_eq!(e.line_count(), 3);
     check_index(&e);
 }
+
+// ---- preedit (#472) -------------------------------------------------------------------------
+
+fn preedit_event(text: Option<&str>) -> Event {
+    Event::Preedit {
+        serial: Serial(1),
+        time_ns: 0,
+        text: text.map(|t| clean_slate_graphics::input::TextRun::new(t).unwrap()),
+    }
+}
+
+#[test]
+fn preedit_is_not_text_history_or_revision() {
+    let mut e = editor("abc");
+    e.set_cursor(1, false);
+    let revision = e.revision();
+    assert!(e.set_preedit("^"));
+    assert_eq!(e.preedit(), "^");
+    assert_eq!(e.text(), "abc");
+    assert_eq!(e.revision(), revision);
+    assert!(!e.can_undo());
+    assert!(!e.is_dirty());
+    assert_eq!(e.cursor(), 1);
+    // A new preedit replaces the old one.
+    assert!(e.set_preedit("\u{a8}"));
+    assert_eq!(e.preedit(), "\u{a8}");
+    e.clear_preedit();
+    assert_eq!(e.preedit(), "");
+    assert!(e.set_preedit("x"));
+    assert!(e.set_preedit(""), "empty clears");
+    assert_eq!(e.preedit(), "");
+    assert_eq!(e.revision(), revision);
+}
+
+#[test]
+fn preedit_bounds_and_control_characters_are_refused() {
+    let mut e = editor("");
+    let full = "\u{fc}".repeat(PREEDIT_MAX_BYTES / 2);
+    assert!(e.set_preedit(&full));
+    assert_eq!(e.preedit(), full);
+    assert!(!e.set_preedit(&"x".repeat(PREEDIT_MAX_BYTES + 1)));
+    assert_eq!(e.preedit(), full, "a refused preedit changes nothing");
+    for bad in ["\n", "a\tb", "\u{1b}"] {
+        assert!(!e.set_preedit(bad), "{bad:?}");
+    }
+    // Opening a file drops the preedit.
+    e.set_text("new").unwrap();
+    assert_eq!(e.preedit(), "");
+}
+
+#[test]
+fn preedit_then_commit_inserts_at_the_cursor_as_typing() {
+    let mut e = editor("ab\ncd");
+    let mut v = view(200);
+    let mut input = EditorInput::new(true);
+    e.set_cursor(4, false); // between c and d
+    let mut send = |e: &mut Editor<Vec<u8>>, ev: Event| input.event(e, &mut v, &ev);
+    assert_eq!(send(&mut e, preedit_event(Some("^"))), Response::Moved);
+    assert_eq!(e.preedit(), "^");
+    assert_eq!(e.text(), "ab\ncd");
+    assert_eq!(send(&mut e, preedit_event(None)), Response::Moved);
+    assert_eq!(send(&mut e, typed("\u{ea}")), Response::Edited);
+    assert_eq!(e.text(), "ab\nc\u{ea}d");
+    assert_eq!(e.preedit(), "");
+    assert_eq!(e.cursor(), 4 + "\u{ea}".len());
+    // The commit and the typing after it are one undo step, as plain typing is.
+    assert_eq!(send(&mut e, typed("x")), Response::Edited);
+    assert!(e.undo());
+    assert_eq!(e.text(), "ab\ncd");
+    assert!(!e.can_undo(), "the preedit left nothing in the history");
+}
+
+#[test]
+fn a_commit_replaces_the_selection_present_when_the_preedit_started() {
+    let mut e = editor("one two\nthree");
+    let mut v = view(200);
+    let mut input = EditorInput::new(true);
+    e.set_cursor(4, false);
+    e.set_cursor(11, true); // "two\nthr"
+    let mut send = |e: &mut Editor<Vec<u8>>, ev: Event| input.event(e, &mut v, &ev);
+    send(&mut e, preedit_event(Some("\u{b4}")));
+    assert_eq!(
+        e.selected_text(),
+        "two\nthr",
+        "the selection stays while composing"
+    );
+    send(&mut e, preedit_event(None));
+    send(&mut e, typed("\u{e9}"));
+    assert_eq!(e.text(), "one \u{e9}ee");
+    assert_eq!(e.line_count(), 1);
+    assert_eq!(e.selection(), None);
+    assert!(e.undo());
+    assert_eq!(e.text(), "one two\nthree");
+    check_index(&e);
+}
+
+#[test]
+fn a_text_without_a_clear_still_removes_the_preedit() {
+    let mut e = editor("");
+    let mut v = view(200);
+    let mut input = EditorInput::new(true);
+    input.event(&mut e, &mut v, &preedit_event(Some("~")));
+    input.event(&mut e, &mut v, &typed("\u{f1}"));
+    assert_eq!(e.text(), "\u{f1}");
+    assert_eq!(e.preedit(), "");
+}
+
+#[test]
+fn backspace_and_escape_with_a_preedit_only_cancel() {
+    let mut e = editor("abc");
+    let mut v = view(200);
+    let mut input = EditorInput::new(true);
+    e.set_cursor(3, false);
+    let mut send = |e: &mut Editor<Vec<u8>>, ev: Event| input.event(e, &mut v, &ev);
+    for usage in [0x2A, 0x29] {
+        send(&mut e, preedit_event(Some("^")));
+        assert_eq!(send(&mut e, press(usage, 0)), Response::Moved);
+        assert_eq!(e.text(), "abc", "{usage:#x} deleted nothing");
+        send(&mut e, preedit_event(None));
+    }
+    // Without a preedit Backspace deletes as before.
+    assert_eq!(send(&mut e, press(0x2A, 0)), Response::Edited);
+    assert_eq!(e.text(), "ab");
+}
+
+#[test]
+fn focus_loss_and_input_reset_drop_the_preedit() {
+    let mut e = editor("");
+    let mut v = view(200);
+    let mut input = EditorInput::new(true);
+    for reset in [Event::InputReset, Event::KeyboardFocus { surface: None }] {
+        input.event(&mut e, &mut v, &preedit_event(Some("^")));
+        input.event(&mut e, &mut v, &reset);
+        assert_eq!(e.preedit(), "");
+    }
+}
+
+fn paint_focused(e: &Editor<Vec<u8>>, v: &EditorView) -> Frame {
+    let mut frame = Frame::new(420, 140);
+    v.paint(
+        &mut frame.canvas(),
+        Style::new(THEME, QualityTier::Q0),
+        e,
+        WidgetState::FOCUSED,
+    );
+    frame
+}
+
+#[test]
+fn the_view_draws_the_preedit_marked_at_the_cursor_and_moves_the_rest() {
+    let mut e = editor("ab\ncd");
+    e.set_cursor(4, false); // between c and d
+    let v = view(120);
+    let before = v.cursor_rect(&e).unwrap();
+    let plain = paint_focused(&e, &v);
+    e.set_preedit("^");
+    let marked = paint_focused(&e, &v);
+    let cell = THEME.font.cell().0 as i32;
+    let caret = v.cursor_rect(&e).unwrap();
+    assert_eq!(
+        caret.x,
+        before.x + cell,
+        "the cursor bar sits after the preedit"
+    );
+    assert_eq!(caret.y, before.y);
+    let p = &THEME.palette;
+    // The underline is under the preedit column, not under the text before it.
+    let underline_y = caret.y + caret.height as i32 - 1;
+    let at = |x: i32| Point { x, y: underline_y };
+    assert_eq!(marked.rgb(at(before.x + 1)), p.accent_magenta);
+    assert_eq!(marked.rgb(at(before.x - cell + 1)), p.surface_sunken);
+    assert_ne!(p.accent_magenta, p.selection, "distinct from the selection");
+    assert_ne!(p.accent_magenta, p.focus_ring, "distinct from the cursor");
+    // The 'd' after the cursor moved one cell right: its old cell now holds '^'.
+    let cell_pixels = |f: &Frame, x0: i32| -> Vec<Rgba> {
+        let mut out = Vec::new();
+        for dx in 0..cell {
+            for dy in 2..caret.height as i32 - 3 {
+                out.push(f.rgb(Point {
+                    x: x0 + dx,
+                    y: caret.y + dy,
+                }));
+            }
+        }
+        out
+    };
+    let d_plain = cell_pixels(&plain, before.x);
+    assert_eq!(
+        cell_pixels(&marked, caret.x),
+        d_plain,
+        "d is drawn one cell right"
+    );
+    assert_ne!(
+        cell_pixels(&marked, before.x),
+        d_plain,
+        "the preedit sits where d was"
+    );
+    // Clearing restores the plain render.
+    e.clear_preedit();
+    assert_eq!(paint_focused(&e, &v).crc(), plain.crc());
+}
+
+#[test]
+fn a_preedit_with_a_selection_keeps_the_selection_on_its_side() {
+    let mut e = editor("abcdef");
+    e.set_cursor(1, false);
+    e.set_cursor(3, true); // "bc", the cursor at its end
+    let v = view(120);
+    e.set_preedit("~");
+    let frame = paint_focused(&e, &v);
+    let caret = v.cursor_rect(&e).unwrap();
+    let cell = THEME.font.cell().0 as i32;
+    let p = &THEME.palette;
+    // Row tops are ink-free: the selection wash over c, none over the preedit cell.
+    let top = caret.y + 1;
+    let preedit_x = caret.x - cell + 1;
+    assert_eq!(
+        frame.rgb(Point {
+            x: preedit_x - cell,
+            y: top
+        }),
+        p.selection
+    );
+    assert_eq!(
+        frame.rgb(Point {
+            x: preedit_x,
+            y: top
+        }),
+        p.surface_sunken
+    );
+}

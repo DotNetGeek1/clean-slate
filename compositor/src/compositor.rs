@@ -7,7 +7,7 @@ use clean_slate_graphics::abi::input::READ_BATCH_MAX_RECORDS;
 use clean_slate_graphics::connection::{Admission, RequestError};
 use clean_slate_graphics::geometry::{BufferRect, Point, Rect, RectSet, Size};
 use clean_slate_graphics::ids::{ClientBufferId, Serial, SurfaceId, WindowId};
-use clean_slate_graphics::keymap::{self, Layout};
+use clean_slate_graphics::keymap::{self, Composer, Layout};
 use clean_slate_graphics::limits::{
     MAX_BUFFERS_PER_CLIENT, MAX_CLIENTS, MAX_CLIENT_STALL_ITERATIONS, MAX_PRESENT_DAMAGE_RECTS,
     MAX_REGISTERED_BUFFERS, MAX_SURFACES, MAX_SURFACES_PER_CLIENT, MAX_SURFACE_EXTENT, MAX_WINDOWS,
@@ -49,6 +49,7 @@ use clean_slate_graphics::window::WindowTitle;
 use clean_slate_ui::chrome::ChromeState;
 
 mod clipboard;
+mod composition;
 mod output;
 mod routing;
 
@@ -191,6 +192,10 @@ pub struct Compositor<P: WindowPolicy> {
     backlog: bool,
     seat: Seat,
     repeater: KeyRepeater,
+    /// The dead key waiting for its next character (#472); one per seat.
+    composer: Composer,
+    /// The connection last sent a non-empty `Preedit` that was not yet cleared (#472).
+    preedit: Option<ConnectionId>,
     /// `now_ns` read before the current input drain; repeat timing starts from it.
     input_clock_ns: u64,
     trace: InputTrace,
@@ -216,6 +221,8 @@ impl<P: WindowPolicy> Compositor<P> {
             backlog: false,
             seat: Seat::new(),
             repeater: KeyRepeater::new(),
+            composer: Composer::new(),
+            preedit: None,
             input_clock_ns: 0,
             trace: InputTrace::new(),
             wm: Wm::new(),
@@ -723,10 +730,15 @@ impl<P: WindowPolicy> Compositor<P> {
                 if !RoleGrant::from_rights_bits(envelope.rights).has_shell() {
                     return Err(ProtocolError::NotPermitted);
                 }
-                // The next key looks the new table up; nothing already sent changes.
+                // The next key looks the new table up; nothing already sent changes, but a
+                // pending dead key from the old table is dropped (#472).
                 self.config.layout =
                     keymap::by_id(layout).ok_or(ProtocolError::UnsupportedFeature)?;
+                self.cancel_composition();
                 return Ok(());
+            }
+            Request::SetComposition { surface, mode } => {
+                return self.set_composition(slot, envelope.connection, surface, mode);
             }
             _ => {}
         }
@@ -980,6 +992,7 @@ impl<P: WindowPolicy> Compositor<P> {
             | Request::BeginResize { .. }
             | Request::ActivateWindow { .. }
             | Request::SetKeyboardLayout { .. }
+            | Request::SetComposition { .. }
             | Request::ClipboardOffer { .. }
             | Request::ClipboardOfferData { .. } => Ok(()),
             Request::AckConfigure { window, serial } => {
@@ -1055,6 +1068,7 @@ impl<P: WindowPolicy> Compositor<P> {
             needs_composite,
             stats,
             clipboard,
+            preedit,
             ..
         } = self;
         let client = &mut clients[slot];
@@ -1063,6 +1077,11 @@ impl<P: WindowPolicy> Compositor<P> {
         };
         // The clipboard is cleared when the connection that set it goes (#457).
         clipboard.connection_closed(identity.connection);
+        // Nobody is left to clear a preedit for; the focus change that follows cancels the
+        // composition itself (#472).
+        if *preedit == Some(identity.connection) {
+            *preedit = None;
+        }
         for id in client.registered.iter().flatten() {
             if let Ok(entry) = client.objects.buffer(*id) {
                 io.buffers.unmap(entry.mapping);

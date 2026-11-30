@@ -26,15 +26,18 @@
 //!   `0x31`), so the UK, German and French tables give both usages the same row. US keeps
 //!   `0x31` as backslash and has no `0x32`.
 //! - **Dead keys** are [`Symbol::Dead`]: the lookup names the accent, and the key types no
-//!   text by itself. Composing it with the next key is #472.
+//!   text by itself. [`compose`] (#472) holds the table that combines it with the next
+//!   character and the [`Composer`] state machine the compositor runs.
 
 use crate::input::{KeyUsage, Modifiers};
 
+pub mod compose;
 mod layouts;
 
+pub use compose::{ComposeMode, Composed, Composer, PreeditChange};
 pub use layouts::{DE, FR, LAYOUTS, UK, US};
 
-/// The accent a dead key carries (#470). Composition with the next key is #472.
+/// The accent a dead key carries (#470). [`compose`] combines it with the next key (#472).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeadKey {
     /// `` ` ``
@@ -56,7 +59,7 @@ pub enum Symbol {
     None,
     /// One printable character.
     Char(char),
-    /// A dead key: no text now; it modifies the next character (#472).
+    /// A dead key: no text now; it modifies the next character ([`compose`], #472).
     Dead(DeadKey),
 }
 

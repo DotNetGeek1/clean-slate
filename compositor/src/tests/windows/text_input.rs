@@ -427,12 +427,13 @@ fn altgr_and_dead_keys_reach_the_client_as_the_layout_says() {
         "AltGr+Q types @; left Alt+Q types nothing"
     );
 
-    // A dead key: the raw key arrives, no text yet (composition is #472).
+    // A dead key: the raw key arrives with no text; the next letter composes (#472; the
+    // rules are in `composition`).
     tap(&mut h, KEY_CARET);
     tap(&mut h, KEY_A);
     assert_eq!(
         typed(&h.drain(&a)),
-        ["K+35", "K-35", "K+04", "T\"a\"", "K-04"]
+        ["K+35", "K-35", "K+04", "T\"â\"", "K-04"]
     );
 }
 

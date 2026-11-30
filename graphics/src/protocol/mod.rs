@@ -79,7 +79,9 @@ pub const SERVER_VERSION: ProtocolVersion = ProtocolVersion {
 pub struct Features(pub u64);
 
 impl Features {
-    /// Text input (IME): requests `0x0100..=0x01FF`, events `0x8100..=0x81FF`.
+    /// Text input: requests `0x0100..=0x01FF`, events `0x8100..=0x81FF`. `Text` and
+    /// `KeyRepeat` (#309), `SetKeyboardLayout` (#470), and dead-key composition with
+    /// `SetComposition` and `Preedit` (#472).
     pub const TEXT_INPUT: u64 = 1 << 0;
     /// Presentation detail feedback: requests `0x0200..=0x02FF`, events `0x8200..=0x82FF`.
     pub const PRESENTATION_DETAIL: u64 = 1 << 1;
@@ -158,6 +160,8 @@ pub const OP_ACK_CONFIGURE: u16 = 0x0038;
 // Text input feature requests (`Features::TEXT_INPUT`, #470).
 /// `SetKeyboardLayout` (`0x0100`): change the active keyboard layout (`GFX_SHELL` only).
 pub const OP_SET_KEYBOARD_LAYOUT: u16 = 0x0100;
+/// `SetComposition` (`0x0101`, #472): how dead keys compose for one of the client's surfaces.
+pub const OP_SET_COMPOSITION: u16 = 0x0101;
 // Window list feature requests (`Features::WINDOW_LIST`, #237).
 /// `ActivateWindow` (`0x0700`): raise and focus a listed window.
 pub const OP_ACTIVATE_WINDOW: u16 = 0x0700;
@@ -193,8 +197,9 @@ pub const OP_INPUT_RESET: u16 = 0x8060;
 pub const OP_TEXT: u16 = 0x8100;
 /// `KeyRepeat` (`0x8101`): compositor key repeat of a held key.
 pub const OP_KEY_REPEAT: u16 = 0x8101;
-/// Reserved for preedit (dead keys, compose); not sent yet.
-pub const OP_TEXT_PREEDIT_RESERVED: u16 = 0x8102;
+/// `Preedit` (`0x8102`, #472): the composition in progress, or empty to clear it. Sent only
+/// for a focused surface in `ComposeMode::Preedit`.
+pub const OP_PREEDIT: u16 = 0x8102;
 // Window list feature events (`Features::WINDOW_LIST`, #237). Sent only on connections that
 // negotiated the feature.
 /// `WindowAdded` (`0x8700`): a toplevel is shown and listed.

@@ -1,12 +1,12 @@
-//! `Text` and `KeyRepeat` (text input feature, #309) and `SetKeyboardLayout` (#470) wire
-//! tests.
+//! `Text` and `KeyRepeat` (text input feature, #309), `SetKeyboardLayout` (#470), and
+//! `SetComposition` and `Preedit` (#472) wire tests.
 
 use super::event::Event;
 use super::request::Request;
 use super::*;
-use crate::ids::Serial;
+use crate::ids::{ObjectId, Serial, SurfaceId};
 use crate::input::{KeyUsage, Modifiers, TextRun, TEXT_RUN_MAX_BYTES};
-use crate::keymap::LayoutId;
+use crate::keymap::{ComposeMode, LayoutId};
 
 fn text(s: &str) -> [u8; FRAME_BYTES] {
     Event::Text {
@@ -157,9 +157,155 @@ fn set_keyboard_layout_carries_a_nonzero_id() {
     );
 }
 
+fn preedit(s: Option<&str>) -> [u8; FRAME_BYTES] {
+    Event::Preedit {
+        serial: Serial(3),
+        time_ns: 0x0102_0304_0506_0708,
+        text: s.map(|s| TextRun::new(s).unwrap()),
+    }
+    .encode(9)
+    .unwrap()
+}
+
 #[test]
-fn preedit_opcode_is_reserved_not_decoded() {
-    let mut f = text("a");
-    write_u16_le(&mut f, 0, OP_TEXT_PREEDIT_RESERVED);
-    assert_eq!(code(&f), ProtocolError::UnknownOpcode);
+fn preedit_is_laid_out_as_text() {
+    let f = preedit(Some("´"));
+    let t = text("´");
+    assert_eq!(read_u16_le(&f, 0), OP_PREEDIT);
+    assert_eq!(f[2..], t[2..], "only the opcode differs from Text");
+    assert_eq!(
+        Event::decode(&f).unwrap().message,
+        Event::Preedit {
+            serial: Serial(3),
+            time_ns: 0x0102_0304_0506_0708,
+            text: TextRun::new("´"),
+        }
+    );
+}
+
+#[test]
+fn an_empty_preedit_clears_and_is_all_zero_past_the_time() {
+    let f = preedit(None);
+    assert_eq!(read_u16_le(&f, 0), OP_PREEDIT);
+    assert_eq!(read_u32_le(&f, 8), 0, "object is 0");
+    assert_eq!(read_u32_le(&f, 12), 3);
+    assert_eq!(read_u64_le(&f, 16), 0x0102_0304_0506_0708);
+    assert!(f[24..].iter().all(|&b| b == 0), "len 0, no text");
+    match Event::decode(&f).unwrap().message {
+        Event::Preedit { text, .. } => assert_eq!(text, None),
+        other => panic!("{other:?}"),
+    }
+    // Text never has a zero length; Preedit does.
+    let mut empty_text = f;
+    write_u16_le(&mut empty_text, 0, OP_TEXT);
+    assert_eq!(code(&empty_text), ProtocolError::MalformedFrame);
+}
+
+#[test]
+fn preedit_length_bounds_padding_and_utf8() {
+    let full = preedit(Some(&"ü".repeat(TEXT_RUN_MAX_BYTES / 2)));
+    match Event::decode(&full).unwrap().message {
+        Event::Preedit { text: Some(t), .. } => assert_eq!(t.len(), TEXT_RUN_MAX_BYTES),
+        other => panic!("{other:?}"),
+    }
+    let mut long = preedit(Some("a"));
+    long[24] = (TEXT_RUN_MAX_BYTES + 1) as u8;
+    assert_eq!(code(&long), ProtocolError::MalformedFrame, "past 36 bytes");
+    long[24] = 0xFF;
+    assert_eq!(code(&long), ProtocolError::MalformedFrame);
+
+    let mut past = preedit(Some("a"));
+    past[29] = b'b';
+    assert_eq!(code(&past), ProtocolError::ReservedBitsSet, "byte past len");
+    let mut stray = preedit(None);
+    stray[28] = b'x';
+    assert_eq!(
+        code(&stray),
+        ProtocolError::ReservedBitsSet,
+        "text under a clear"
+    );
+    let mut pad = preedit(Some("a"));
+    pad[25] = 1;
+    assert_eq!(code(&pad), ProtocolError::ReservedBitsSet, "static pad");
+
+    let mut bad = preedit(Some("ab"));
+    bad[28] = 0xC3;
+    bad[29] = 0x28;
+    assert_eq!(code(&bad), ProtocolError::MalformedFrame, "invalid UTF-8");
+    let mut control = preedit(Some("ab"));
+    control[29] = 0x1B;
+    assert_eq!(code(&control), ProtocolError::MalformedFrame, "control");
+
+    let mut serial = preedit(None);
+    write_u32_le(&mut serial, 12, 0);
+    assert_eq!(code(&serial), ProtocolError::MalformedFrame, "serial 0");
+    assert_eq!(
+        Event::Preedit {
+            serial: Serial(0),
+            time_ns: 0,
+            text: None,
+        }
+        .encode(1)
+        .unwrap_err(),
+        ProtocolError::MalformedFrame
+    );
+    let mut object = preedit(None);
+    write_u32_le(&mut object, 8, 1);
+    assert_eq!(
+        code(&object),
+        ProtocolError::ReservedBitsSet,
+        "object must be 0"
+    );
+}
+
+fn surface() -> SurfaceId {
+    SurfaceId(ObjectId::new(1, 1).unwrap())
+}
+
+#[test]
+fn set_composition_names_a_surface_and_a_mode() {
+    let req_code = |frame: &[u8; FRAME_BYTES]| Request::decode(frame).unwrap_err().code;
+    for (mode, raw) in [
+        (ComposeMode::Plain, 0u8),
+        (ComposeMode::Preedit, 1),
+        (ComposeMode::Off, 2),
+    ] {
+        let f = Request::SetComposition {
+            surface: surface(),
+            mode,
+        }
+        .encode(6)
+        .unwrap();
+        assert_eq!(read_u16_le(&f, 0), OP_SET_COMPOSITION);
+        assert_eq!(read_u32_le(&f, 4), 6);
+        assert_eq!(read_u32_le(&f, 8), surface().0.encode());
+        assert_eq!(f[12], raw);
+        assert!(f[13..].iter().all(|&b| b == 0));
+        assert_eq!(
+            Request::decode(&f).unwrap().message,
+            Request::SetComposition {
+                surface: surface(),
+                mode
+            }
+        );
+    }
+    let f = Request::SetComposition {
+        surface: surface(),
+        mode: ComposeMode::Off,
+    }
+    .encode(6)
+    .unwrap();
+    let mut unknown = f;
+    unknown[12] = 3;
+    assert_eq!(req_code(&unknown), ProtocolError::MalformedFrame);
+    let mut pad = f;
+    pad[13] = 1;
+    assert_eq!(req_code(&pad), ProtocolError::ReservedBitsSet);
+    let mut none = f;
+    write_u32_le(&mut none, 8, 0);
+    assert_eq!(
+        req_code(&none),
+        ProtocolError::InvalidObject,
+        "a surface is required"
+    );
 }

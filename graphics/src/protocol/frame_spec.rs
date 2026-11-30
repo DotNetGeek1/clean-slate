@@ -156,6 +156,11 @@ pub static REQUEST_SPECS: &[OpcodeSpec] = &[
         pads: &[(14, 64)],
     },
     OpcodeSpec {
+        opcode: super::OP_SET_COMPOSITION,
+        object: ObjectRule::Required,
+        pads: &[(13, 64)],
+    },
+    OpcodeSpec {
         opcode: super::OP_CLIPBOARD_OFFER,
         object: ObjectRule::MustBeZero,
         pads: &[(20, 64)],
@@ -273,6 +278,11 @@ pub static EVENT_SPECS: &[OpcodeSpec] = &[
         opcode: super::OP_KEY_REPEAT,
         object: ObjectRule::MustBeZero,
         pads: &[(26, 28), (30, 64)],
+    },
+    OpcodeSpec {
+        opcode: super::OP_PREEDIT,
+        object: ObjectRule::MustBeZero,
+        pads: &[(25, 28)],
     },
     OpcodeSpec {
         opcode: super::OP_WINDOW_ADDED,

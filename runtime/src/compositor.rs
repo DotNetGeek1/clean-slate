@@ -11,9 +11,17 @@
 //! complete `ClipboardPaste`. The compositor decides when either happens: only on a chord it
 //! saw while the client's surface had keyboard focus. A client that leaves the feature off
 //! keeps its raw `Key` events, including Ctrl+C, exactly as before.
+//!
+//! **Composed input (#472).** A `TEXT_INPUT` client types composed characters (`é` from `´`
+//! then `e`) as ordinary `Text` with no extra work: every surface starts in
+//! [`ComposeMode::Plain`]. [`CompositorClient::set_composition`] asks for `Preedit` events
+//! on a surface ([`ComposeMode::Preedit`]) or turns composition off ([`ComposeMode::Off`],
+//! raw dead keys, for a terminal). [`text_input`] sorts the events an editor feeds on: a
+//! preedit to show (empty clears it) or committed text.
 
 use clean_slate_capability::ResourceClass;
-use clean_slate_graphics::ids::Serial;
+use clean_slate_graphics::ids::{Serial, SurfaceId};
+use clean_slate_graphics::keymap::ComposeMode;
 use clean_slate_graphics::protocol::clipboard::{self, ClipboardAssembler, MAX_CLIPBOARD_BYTES};
 use clean_slate_graphics::protocol::{Event, Request};
 use clean_slate_native_abi::status::STATUS_EINVAL;
@@ -124,6 +132,13 @@ impl<S: Syscalls, const N: usize> CompositorClient<S, N> {
         Ok(())
     }
 
+    /// Sets how dead keys compose while `surface` has keyboard focus (`SetComposition`).
+    /// The compositor refuses it with `UnsupportedFeature` unless `Hello` asked for
+    /// `TEXT_INPUT`.
+    pub fn set_composition(&mut self, surface: SurfaceId, mode: ComposeMode) -> Result<(), Error> {
+        self.send(&Request::SetComposition { surface, mode }, None)
+    }
+
     /// The mapped bytes of buffer `slot`.
     pub fn pixels(&mut self, slot: usize) -> Option<&mut [u8]> {
         self.buffers
@@ -151,6 +166,26 @@ impl<S: Syscalls, const N: usize> CompositorClient<S, N> {
                 let _ = buffer.release(&mut self.sys);
             }
         }
+    }
+}
+
+/// A text-input event, as an editor uses it (#472).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextInput<'a> {
+    /// Show this composition at the cursor in place of any earlier one; `""` clears it.
+    Preedit(&'a str),
+    /// Insert this text (typed, or a composition committed), replacing the selection.
+    Commit(&'a str),
+}
+
+/// `Preedit` and `Text` events as [`TextInput`]; `None` for every other event.
+pub fn text_input(event: &Event) -> Option<TextInput<'_>> {
+    match event {
+        Event::Preedit { text, .. } => Some(TextInput::Preedit(
+            text.as_ref().map_or("", |text| text.as_str()),
+        )),
+        Event::Text { text, .. } => Some(TextInput::Commit(text.as_str())),
+        _ => None,
     }
 }
 
@@ -414,6 +449,49 @@ mod tests {
             chunk,
         };
         assert_eq!(receiver.event(&done), Some("a".repeat(40).as_str()));
+    }
+
+    #[test]
+    fn set_composition_sends_the_surface_and_mode() {
+        let mut client = connect();
+        let surface = SurfaceId(clean_slate_graphics::ids::ObjectId::new(1, 1).expect("id"));
+        for mode in [ComposeMode::Preedit, ComposeMode::Off, ComposeMode::Plain] {
+            client.set_composition(surface, mode).expect("send");
+        }
+        assert_eq!(
+            sent_requests(&mut client),
+            [ComposeMode::Preedit, ComposeMode::Off, ComposeMode::Plain]
+                .map(|mode| Request::SetComposition { surface, mode })
+        );
+    }
+
+    #[test]
+    fn text_input_sorts_preedit_clear_and_commit() {
+        use clean_slate_graphics::input::TextRun;
+        let preedit = |text: Option<&str>| Event::Preedit {
+            serial: Serial(1),
+            time_ns: 0,
+            text: text.map(|t| TextRun::new(t).expect("run")),
+        };
+        assert_eq!(
+            text_input(&preedit(Some("^"))),
+            Some(TextInput::Preedit("^"))
+        );
+        assert_eq!(text_input(&preedit(None)), Some(TextInput::Preedit("")));
+        let commit = Event::Text {
+            serial: Serial(2),
+            time_ns: 0,
+            text: TextRun::new("\u{ea}").expect("run"),
+        };
+        assert_eq!(text_input(&commit), Some(TextInput::Commit("\u{ea}")));
+        // Decoded from the wire, as a client receives them.
+        let mut client = connect();
+        client
+            .sys()
+            .server_post(&preedit(None).encode(0).expect("encode"));
+        let event = client.next_event(Wait::FOREVER).expect("event");
+        assert_eq!(text_input(&event), Some(TextInput::Preedit("")));
+        assert_eq!(text_input(&Event::InputReset), None);
     }
 
     #[test]

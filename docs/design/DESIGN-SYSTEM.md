@@ -192,12 +192,13 @@ These live in `clean_slate_ui::widgets`. Each has `measure(style)` (where meanin
 - `Editor`: the model. A UTF-8 buffer with a line index, a cursor and selection anchor, edits, moves (char, word, line, page, Home/End, document), Shift-extended selection, select all, and grouped undo/redo (a typed word is one step). It also keeps a dirty flag (clean again after undoing back to the saved text) and a revision counter. Everything lives in one caller-provided arena of `Limits::arena_bytes()` bytes (`Limits::DOCUMENT`: 1 MiB of text, 64 Ki lines, 128 KiB and 512 steps of undo), so the crate stays allocation-free. An edit past a cap is refused and changes nothing.
 - `EditorInput`: compositor `Text`, `Key`, `KeyRepeat` and pointer events to edits. Arrows, Home/End, Page Up/Down (Ctrl for word or document), Backspace/Delete (Ctrl for a word), Enter, Tab, Ctrl-A/Z/Y (Ctrl-Shift-Z redoes); Ctrl-S comes back as `Response::Save`. A click places the cursor, Shift-click and drag select, and the wheel scrolls.
 - `EditorView`: paints `surface_sunken` with an optional line-number gutter, the selection (`selection`, or `surface_raised` when unfocused), body text with tabs on four columns, and a 2 px `focus_ring` cursor when focused. It scrolls to follow the cursor (sideways for long lines; no soft wrap yet, but rows map to lines in one place) and reports `cursor_rect`.
+- Composed input (#472): `Editor::set_preedit` and `clear_preedit` hold the composition in progress (a dead key's accent), which is not part of the text, the undo history or the revision. The view draws it inline at the cursor in primary text on a 2 px `accent_magenta` underline (a sparing highlight, distinct from the cyan selection wash and cursor bar), moves the rest of the line right to make room and puts the cursor bar after it. `EditorInput` applies `Preedit` events, commits on `Text` (replacing the selection, as typing does) and, while a preedit is shown, takes Backspace and Escape as cancelling it only.
 
-| Cursor | Selection | Scrolled |
-| --- | --- | --- |
-| ![Editor cursor](m10-editor-cursor.png) | ![Editor selection](m10-editor-selection.png) | ![Editor scrolled](m10-editor-scrolled.png) |
+| Cursor | Selection | Scrolled | Preedit |
+| --- | --- | --- | --- |
+| ![Editor cursor](m10-editor-cursor.png) | ![Editor selection](m10-editor-selection.png) | ![Editor scrolled](m10-editor-scrolled.png) | ![Editor preedit](m10-editor-preedit.png) |
 
-`reference::render_editor` and `reference::editor_probes` give app lanes a host render and point checks for the empty, cursor, selection and scrolled states.
+`reference::render_editor` and `reference::editor_probes` give app lanes a host render and point checks for the empty, cursor, selection, scrolled and preedit states.
 
 Native apps (#117) build their content from these with no compositor special cases. An app renders into its own `Toplevel` surface buffer with `Canvas::new(bytes, layout)`, paints widgets, and commits the resulting `Damage`.
 

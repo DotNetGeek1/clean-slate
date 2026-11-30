@@ -105,6 +105,16 @@ pub enum Event {
         time_ns: u64,
         text: TextRun,
     },
+    /// `Preedit` (0x8102, `TEXT_INPUT`, #472): the composition in progress for the focused
+    /// surface, shown marked at the cursor and replacing any earlier preedit; `None` clears
+    /// it. Follows the `Key` that changed it and carries its serial (a fresh serial when focus
+    /// or the layout cancelled it). The committed text arrives as an ordinary `Text` right
+    /// after the clear. Sent only to a surface in `ComposeMode::Preedit`.
+    Preedit {
+        serial: Serial,
+        time_ns: u64,
+        text: Option<TextRun>,
+    },
     /// `KeyRepeat` (0x8101, `TEXT_INPUT`): the compositor repeated a held key. The key is
     /// still pressed; a `Key` release ends it.
     KeyRepeat {
@@ -181,6 +191,7 @@ impl Event {
             Self::InputReset => OP_INPUT_RESET,
             Self::Text { .. } => OP_TEXT,
             Self::KeyRepeat { .. } => OP_KEY_REPEAT,
+            Self::Preedit { .. } => OP_PREEDIT,
             Self::WindowAdded { .. } => OP_WINDOW_ADDED,
             Self::WindowTitle { .. } => OP_WINDOW_TITLE,
             Self::WindowRemoved { .. } => OP_WINDOW_REMOVED,
@@ -332,6 +343,11 @@ impl Event {
                 usage,
                 modifiers,
             } => Self::encode_key_repeat_body(&mut out, serial, time_ns, usage, modifiers)?,
+            Self::Preedit {
+                serial,
+                time_ns,
+                text,
+            } => Self::encode_preedit_body(&mut out, serial, time_ns, text.as_ref())?,
             Self::WindowAdded { window, pid } => {
                 write_u32_le(&mut out, 12, window.raw());
                 write_u64_le(&mut out, 16, pid);
@@ -471,6 +487,7 @@ impl Event {
             OP_KEY_REPEAT => {
                 Self::decode_key_repeat_body(bytes).map_err(|c| decode_error(c, bytes))?
             }
+            OP_PREEDIT => Self::decode_preedit_body(bytes).map_err(|c| decode_error(c, bytes))?,
             OP_WINDOW_ADDED => Self::WindowAdded {
                 window: required_handle(bytes).map_err(|c| decode_error(c, bytes))?,
                 pid: read_u64_le(bytes, 16),
@@ -708,18 +725,57 @@ impl Event {
 
     fn decode_text_body(bytes: &[u8]) -> Result<Self, ProtocolError> {
         let serial = serial_required_event(read_u32_le(bytes, 12))?;
-        let len = usize::from(bytes[24]);
-        if len == 0 || len > TEXT_RUN_MAX_BYTES {
+        if bytes[24] == 0 {
             return Err(ProtocolError::MalformedFrame);
         }
-        check_range_zero(bytes, TEXT_OFFSET + len, FRAME_BYTES)?;
-        let text = TextRun::from_utf8(&bytes[TEXT_OFFSET..TEXT_OFFSET + len])
-            .ok_or(ProtocolError::MalformedFrame)?;
+        let text = Self::decode_run(bytes)?.ok_or(ProtocolError::MalformedFrame)?;
         Ok(Self::Text {
             serial,
             time_ns: read_u64_le(bytes, 16),
             text,
         })
+    }
+
+    /// `Preedit` shares the `Text` layout; `len` 0 (no text) clears.
+    fn encode_preedit_body(
+        out: &mut [u8; FRAME_BYTES],
+        serial: Serial,
+        time_ns: u64,
+        text: Option<&TextRun>,
+    ) -> Result<(), ProtocolError> {
+        match text {
+            Some(text) => Self::encode_text_body(out, serial, time_ns, text),
+            None => {
+                serial_required_event(serial.0)?;
+                write_u32_le(out, 12, serial.0);
+                write_u64_le(out, 16, time_ns);
+                Ok(())
+            }
+        }
+    }
+
+    fn decode_preedit_body(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        let serial = serial_required_event(read_u32_le(bytes, 12))?;
+        Ok(Self::Preedit {
+            serial,
+            time_ns: read_u64_le(bytes, 16),
+            text: Self::decode_run(bytes)?,
+        })
+    }
+
+    /// The text run at `TEXT_OFFSET` of a `Text` or `Preedit` body; `None` for `len` 0.
+    fn decode_run(bytes: &[u8]) -> Result<Option<TextRun>, ProtocolError> {
+        let len = usize::from(bytes[24]);
+        if len > TEXT_RUN_MAX_BYTES {
+            return Err(ProtocolError::MalformedFrame);
+        }
+        check_range_zero(bytes, TEXT_OFFSET + len, FRAME_BYTES)?;
+        if len == 0 {
+            return Ok(None);
+        }
+        TextRun::from_utf8(&bytes[TEXT_OFFSET..TEXT_OFFSET + len])
+            .map(Some)
+            .ok_or(ProtocolError::MalformedFrame)
     }
 
     fn encode_key_repeat_body(
@@ -793,7 +849,7 @@ impl Event {
     }
 }
 
-/// First UTF-8 byte of a `Text` body.
+/// First UTF-8 byte of a `Text` or `Preedit` body.
 const TEXT_OFFSET: usize = 28;
 /// First UTF-8 byte of a `WindowTitle` body (`MAX_TITLE_BYTES` to the end of the frame).
 const WINDOW_TITLE_OFFSET: usize = 24;

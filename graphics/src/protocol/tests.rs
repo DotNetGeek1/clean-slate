@@ -8,6 +8,7 @@ use super::*;
 use crate::geometry::{BufferRect, Fixed24_8, Rect, Scale120, Size};
 use crate::ids::{ClientBufferId, ObjectId, OutputId, Serial, SurfaceId, WindowId};
 use crate::input::{AxisValue120, KeyState, KeyUsage, Modifiers, PointerButton, TextRun, KEY_A};
+use crate::keymap::ComposeMode;
 use crate::limits::MAX_TITLE_BYTES;
 use crate::mode::{OutputInfo, REFERENCE_MODE};
 use crate::pixel::{BufferLayout, ColorSpace, PixelFormat};
@@ -246,6 +247,12 @@ fn all_requests_round_trip() {
     round_trip_request(Request::SetKeyboardLayout {
         layout: crate::keymap::LayoutId(u16::MAX),
     });
+    for mode in [ComposeMode::Plain, ComposeMode::Preedit, ComposeMode::Off] {
+        round_trip_request(Request::SetComposition {
+            surface: surf(3),
+            mode,
+        });
+    }
     round_trip_request(Request::ClipboardOffer {
         serial: Serial(u32::MAX),
         total: 0,
@@ -370,6 +377,16 @@ fn all_events_round_trip() {
         serial: Serial(13),
         time_ns: 14,
         text: TextRun::new("é").unwrap(),
+    });
+    round_trip_event(Event::Preedit {
+        serial: Serial(13),
+        time_ns: 14,
+        text: TextRun::new("´"),
+    });
+    round_trip_event(Event::Preedit {
+        serial: Serial(u32::MAX),
+        time_ns: u64::MAX,
+        text: None,
     });
     round_trip_event(Event::KeyRepeat {
         serial: Serial(15),
@@ -834,7 +851,7 @@ fn malformed_length_and_header() {
 #[test]
 fn unknown_opcodes() {
     let mut f = [0u8; 64];
-    for op in [0x0000u16, 0x0002, 0x0101, 0x7FFF, 0x8001] {
+    for op in [0x0000u16, 0x0002, 0x0102, 0x01FF, 0x7FFF, 0x8001] {
         write_u16_le(&mut f, 0, op);
         assert_eq!(
             Request::decode(&f).unwrap_err().code,
@@ -1017,6 +1034,10 @@ fn canonical_request_for_opcode(op: u16) -> [u8; FRAME_BYTES] {
         OP_SET_KEYBOARD_LAYOUT => Request::SetKeyboardLayout {
             layout: crate::keymap::LayoutId::DE,
         },
+        OP_SET_COMPOSITION => Request::SetComposition {
+            surface: surf(1),
+            mode: ComposeMode::Preedit,
+        },
         OP_CLIPBOARD_OFFER => Request::ClipboardOffer {
             serial: Serial(1),
             total: 1,
@@ -1119,6 +1140,12 @@ fn canonical_event_for_opcode(op: u16) -> [u8; FRAME_BYTES] {
             serial: Serial(1),
             time_ns: 0,
             text: TextRun::new("a").unwrap(),
+        },
+        // One byte of text: the pad matrix then covers 29..64 through the `len` check.
+        OP_PREEDIT => Event::Preedit {
+            serial: Serial(1),
+            time_ns: 0,
+            text: TextRun::new("^"),
         },
         OP_KEY_REPEAT => Event::KeyRepeat {
             serial: Serial(1),

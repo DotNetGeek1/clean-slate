@@ -3,6 +3,10 @@
 //! The view maps visual rows to text. In this first cut every row is one line (no soft
 //! wrap): [`EditorView::row_line`] is the one place that mapping lives, so wrapping can later
 //! give a line several rows without changing callers. Long lines scroll sideways instead.
+//!
+//! A preedit (#472) is drawn inline at the cursor: the rest of the cursor's line moves right
+//! to make room, the preedit glyphs sit on a 2 px `accent_magenta` underline (distinct from
+//! the cyan selection wash and cursor bar), and the cursor bar sits after it.
 
 use clean_slate_graphics::{Point, Rect};
 use clean_slate_raster::Canvas;
@@ -18,6 +22,9 @@ use crate::widgets::WidgetState;
 
 /// Width of the text cursor bar.
 const CURSOR_WIDTH: u32 = 2;
+
+/// Height of the preedit underline.
+const PREEDIT_UNDERLINE: u32 = 2;
 
 /// Digits the line-number gutter always has room for.
 const GUTTER_MIN_DIGITS: u32 = 3;
@@ -137,7 +144,7 @@ impl EditorView {
         let before = (self.top, self.left);
         let rows = self.rows(editor) as usize;
         let cols = self.columns(editor);
-        let (line, col) = editor.cursor_line_col();
+        let (line, col) = caret(editor);
         self.top = self.top.min(editor.line_count().saturating_sub(rows));
         if line < self.top {
             self.top = line;
@@ -171,7 +178,7 @@ impl EditorView {
     /// app scrolls its window to keep this visible.
     pub fn cursor_rect<S: AsRef<[u8]> + AsMut<[u8]>>(&self, editor: &Editor<S>) -> Option<Rect> {
         let text = self.layout(editor).text;
-        let (line, col) = editor.cursor_line_col();
+        let (line, col) = caret(editor);
         if line < self.top || line >= self.top + self.rows(editor) as usize || col < self.left {
             return None;
         }
@@ -220,7 +227,8 @@ impl EditorView {
         fill(&mut canvas, self.bounds, p.surface_sunken);
         let layout = self.layout(editor);
         let text_rect = layout.text;
-        let cursor_line = editor.cursor_line_col().0;
+        let (cursor_line, cursor_col) = editor.cursor_line_col();
+        let preedit_cols = preedit_columns(editor);
         let selection = editor.selection();
         let selection_color = if state.focused {
             p.selection
@@ -272,12 +280,16 @@ impl EditorView {
 
             let mut area = canvas.with_clip(text_rect);
             let range = editor.line_range(line);
+            // On the cursor's line, text at or after the cursor moves right past the preedit.
+            let shift = if line == cursor_line { preedit_cols } else { 0 };
             if let Some(sel) = selection.clone() {
                 if sel.end > range.start && sel.start <= range.end {
                     let a = sel.start.max(range.start);
                     let b = sel.end.min(range.end);
-                    let c0 = editor.column_of(line, a);
-                    let mut c1 = editor.column_of(line, b);
+                    // The cursor is at one end, so the selection is all on one side of it.
+                    let moved = if a >= editor.cursor() { shift } else { 0 };
+                    let c0 = editor.column_of(line, a) + moved;
+                    let mut c1 = editor.column_of(line, b) + moved;
                     if sel.end > range.end {
                         c1 += 1; // the line break is selected too
                     }
@@ -300,10 +312,15 @@ impl EditorView {
 
             let mut col = 0u32;
             let mut buf = [0u8; 4];
-            for c in editor.line(line).chars() {
+            for (i, c) in editor.line(line).char_indices() {
                 let next = advance(col, c);
-                if col >= self.left && c != '\t' {
-                    let x = self.column_x(text_rect, col);
+                let shown = if range.start + i >= editor.cursor() {
+                    col + shift
+                } else {
+                    col
+                };
+                if shown >= self.left && c != '\t' {
+                    let x = self.column_x(text_rect, shown);
                     if x >= text_rect.right() {
                         break;
                     }
@@ -315,6 +332,37 @@ impl EditorView {
                     );
                 }
                 col = next;
+            }
+
+            if shift > 0 {
+                let x0 = self.column_x(text_rect, cursor_col.max(self.left));
+                let x1 = self.column_x(text_rect, cursor_col + shift);
+                fill(
+                    &mut area,
+                    Rect {
+                        x: x0,
+                        y: offset(y, self.line_height.saturating_sub(PREEDIT_UNDERLINE)),
+                        width: (x1 - x0).max(0) as u32,
+                        height: PREEDIT_UNDERLINE,
+                    },
+                    p.accent_magenta,
+                );
+                let mut col = cursor_col;
+                for c in editor.preedit().chars() {
+                    if col >= self.left {
+                        let x = self.column_x(text_rect, col);
+                        if x >= text_rect.right() {
+                            break;
+                        }
+                        area.draw_text(
+                            t.font,
+                            (x, offset(y, glyph_dy)),
+                            c.encode_utf8(&mut buf),
+                            text_color.premultiplied(),
+                        );
+                    }
+                    col = advance(col, c);
+                }
             }
         }
 
@@ -331,6 +379,17 @@ impl EditorView {
         (i64::from(text.x) + rel * i64::from(self.cell_width))
             .clamp(i32::MIN.into(), i32::MAX.into()) as i32
     }
+}
+
+/// Columns the preedit takes (it holds no tabs, so one per character).
+fn preedit_columns<S: AsRef<[u8]> + AsMut<[u8]>>(editor: &Editor<S>) -> u32 {
+    editor.preedit().chars().count() as u32
+}
+
+/// Where the cursor bar is drawn: the cursor's line and column, after any preedit.
+fn caret<S: AsRef<[u8]> + AsMut<[u8]>>(editor: &Editor<S>) -> (usize, u32) {
+    let (line, col) = editor.cursor_line_col();
+    (line, col + preedit_columns(editor))
 }
 
 fn digits(mut n: usize) -> u32 {
