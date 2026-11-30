@@ -340,23 +340,49 @@ fn emit_system_init_cfg() -> bool {
     system_init
 }
 
+/// #441: the kernel feature that compiles the Linux personality. Every M8 and M9 feature implies
+/// it (`kernel/Cargo.toml`); the default image leaves it off.
+const LINUX_PERSONALITY_FEATURE: &str = "linux-personality";
+
+fn linux_personality() -> bool {
+    any_feature_enabled(&[LINUX_PERSONALITY_FEATURE])
+}
+
+/// `clean_slate_linux` compiles the Linux personality: `syscall::linux`, `process::linux_*`, the
+/// Linux ELF load path and the personality hooks it registers at boot. It is set exactly when
+/// [`LINUX_PERSONALITY_FEATURE`] is on, and every Linux cfg below implies it.
+///
 /// The Linux process substrate (`fork`, `execve`, `wait4`, `exit_group`, exit publication) and
-/// the embedded BusyBox root filesystem. `m8-linux-image` and `m9-rootfs` compile them for the
-/// self-test builds; the build that launches init compiles both for its shell row.
-/// `clean_slate_linux_proc` and `clean_slate_linux_rootfs` say "compiled", so code gated on
-/// them never names the self-test features.
+/// the embedded BusyBox root filesystem: `m8-linux-image` and `m9-rootfs` compile them for the
+/// self-test builds; the build that launches init compiles both for its BusyBox shell rows when
+/// it has the Linux personality. `clean_slate_linux_proc` and `clean_slate_linux_rootfs` say
+/// "compiled", so code gated on them never names the self-test features.
+///
+/// `clean_slate_fork` is set with `clean_slate_linux_proc`, and `clean_slate_exec` with
+/// `clean_slate_linux`: they compile the personality-neutral pieces fork and exec need from
+/// generic code (the scheduler's FPU copy and reset), so that code names no personality
+/// (`cargo xtask check-personality-boundary`).
 ///
 /// `clean_slate_linux_socket` compiles the Linux socket fd paths and the launch-time
-/// network grant: `m9-linux-socket` for the self-test builds, and the build that launches
-/// init so its shell row's `NetworkClient` grant can be honoured.
+/// network grant: `m9-linux-socket` for the self-test builds, and the Linux build that launches
+/// init so its BusyBox shell row's `NetworkClient` grant can be honoured.
 fn emit_linux_cfgs(system_init: bool) {
+    println!("cargo::rustc-check-cfg=cfg(clean_slate_linux)");
     println!("cargo::rustc-check-cfg=cfg(clean_slate_linux_proc)");
+    println!("cargo::rustc-check-cfg=cfg(clean_slate_fork)");
+    println!("cargo::rustc-check-cfg=cfg(clean_slate_exec)");
     println!("cargo::rustc-check-cfg=cfg(clean_slate_linux_rootfs)");
     println!("cargo::rustc-check-cfg=cfg(clean_slate_linux_socket)");
-    if system_init || any_feature_enabled(&["m8-linux-image"]) {
-        println!("cargo::rustc-cfg=clean_slate_linux_proc");
+    let linux = linux_personality();
+    if linux {
+        println!("cargo::rustc-cfg=clean_slate_linux");
+        println!("cargo::rustc-cfg=clean_slate_exec");
     }
-    if system_init || any_feature_enabled(&["m9-linux-socket"]) {
+    if linux && (system_init || any_feature_enabled(&["m8-linux-image"])) {
+        println!("cargo::rustc-cfg=clean_slate_linux_proc");
+        println!("cargo::rustc-cfg=clean_slate_fork");
+    }
+    if linux && (system_init || any_feature_enabled(&["m9-linux-socket"])) {
         println!("cargo::rustc-cfg=clean_slate_linux_socket");
     }
     if linux_rootfs_compiled(system_init) {
@@ -365,7 +391,7 @@ fn emit_linux_cfgs(system_init: bool) {
 }
 
 fn linux_rootfs_compiled(system_init: bool) -> bool {
-    system_init || any_feature_enabled(&["m9-rootfs"])
+    linux_personality() && (system_init || any_feature_enabled(&["m9-rootfs"]))
 }
 
 /// `clean_slate_desktop` compiles the three desktop images, their launch path, the graphics
@@ -717,7 +743,13 @@ fn main() {
     // Init, the audit service and the console service are embedded only in the build that
     // launches them.
     if system_init {
-        embed_userspace_image("init_userspace.bin", "clean-slate-supervisor-init", true);
+        // #441: a kernel with the Linux personality embeds the init that knows the BusyBox rows.
+        let init = if linux_personality() {
+            "clean-slate-supervisor-init-linux"
+        } else {
+            "clean-slate-supervisor-init"
+        };
+        embed_userspace_image("init_userspace.bin", init, true);
         embed_userspace_image("audit_userspace.bin", "clean-slate-audit-userspace", true);
         embed_userspace_image(
             "console_userspace.bin",
@@ -1025,6 +1057,7 @@ fn userspace_embed_recipe(bin_name: &str) -> (&'static str, &'static str) {
         "clean-slate-supervisor-userspace"
         | "clean-slate-supervisor-recovery-userspace"
         | "clean-slate-supervisor-init"
+        | "clean-slate-supervisor-init-linux"
         | "clean-slate-audit-userspace"
         | "clean-slate-m6-fixture-userspace" => {
             ("clean-slate-supervisor", "core,compiler_builtins")
@@ -1070,12 +1103,17 @@ fn embed_userspace_image(raw_name: &str, bin_name: &str, record_entry_offset: bo
 
     if !elf.is_file() {
         let (package, build_std) = userspace_embed_recipe(bin_name);
+        let features = if bin_name == "clean-slate-supervisor-init-linux" {
+            "userspace,linux-personality"
+        } else {
+            "userspace"
+        };
         // When neither copy exists `userspace_elf` returns the release path, which is
         // what the cargo line below builds.
         panic!(
             "missing userspace ELF at {}; run `cargo xtask build`, or:\n  \
              RUSTC_BOOTSTRAP=1 cargo build -p {package} \
-             --bin {bin_name} --features userspace \
+             --bin {bin_name} --features {features} \
              --target x86_64-unknown-none -Z build-std={build_std} --release",
             elf.display(),
         );

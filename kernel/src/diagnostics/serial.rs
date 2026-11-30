@@ -41,7 +41,7 @@ pub fn serial_write_fmt(arguments: fmt::Arguments<'_>) {
 
 /// Write raw bytes to COM1 without UTF-8 interpretation or formatting, as one record like
 /// [`serial_write_fmt`], so serial console echo can never land inside it.
-#[cfg_attr(test, allow(dead_code))]
+#[cfg_attr(any(test, not(clean_slate_linux)), allow(dead_code))]
 pub(crate) fn serial_write_bytes(bytes: &[u8]) {
     #[cfg(not(test))]
     x86_64::instructions::interrupts::without_interrupts(|| {

@@ -547,8 +547,12 @@ fn handle_service_complete(frame: &mut SyscallContext) {
     let request_id = frame.rdx;
     match net_bridge_mut().service_complete(request_id, response, &payload[..payload_len]) {
         Ok(()) => {
-            // #105: wake blocked Linux socket syscalls waiting on this request.
+            // Wake the waiters on this request; with the Linux personality also deliver a Linux
+            // socket's prefetched receive and wake its blocked syscalls (#105).
+            #[cfg(clean_slate_linux)]
             let _woken = crate::process::linux_socket::deliver_prefetch_receive(request_id);
+            #[cfg(not(clean_slate_linux))]
+            let _woken = crate::service::net_request_wake::notify_net_request_complete(request_id);
             frame.rax = 0;
         }
         Err(error) => frame.rax = bridge_error_status(error),

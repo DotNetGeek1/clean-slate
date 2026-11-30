@@ -31,6 +31,10 @@ pub(crate) use uart::UartStats;
 pub(crate) const CONSOLE_INPUT_KEY: WaitKey = WaitKey(0x43 << 56);
 
 /// Line discipline, UART and wake counters.
+#[cfg_attr(
+    not(any(clean_slate_linux, feature = "serial-input-self-test")),
+    allow(dead_code)
+)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ConsoleStats {
     pub(crate) line: LineStats,
@@ -154,6 +158,7 @@ pub(crate) fn read(out: &mut [u8]) -> usize {
 }
 
 /// Whether [`read`] would return 0 and [`take_eof`] false.
+#[cfg_attr(not(clean_slate_linux), allow(dead_code))]
 pub(crate) fn would_block() -> bool {
     without_interrupts(|| console_mut().discipline.would_block())
 }
@@ -173,10 +178,18 @@ pub(crate) fn bind_input(binding: crate::sched::work_set::WorkSetBinding, bit: u
 
 /// Runs `notifier` after each wake of [`CONSOLE_INPUT_KEY`], in interrupt context or in the
 /// reader's syscall. It must not block.
+#[cfg_attr(
+    not(any(clean_slate_linux, feature = "serial-input-self-test")),
+    allow(dead_code)
+)]
 pub(crate) fn set_input_notifier(notifier: Option<fn()>) {
     without_interrupts(|| console_mut().notifier = notifier);
 }
 
+#[cfg_attr(
+    not(any(clean_slate_linux, feature = "serial-input-self-test")),
+    allow(dead_code)
+)]
 pub(crate) fn stats() -> ConsoleStats {
     without_interrupts(|| {
         let state = console_mut();

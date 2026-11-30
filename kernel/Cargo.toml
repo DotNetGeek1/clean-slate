@@ -10,6 +10,16 @@ authors.workspace = true
 # exec and boot stack peaks. Debug/self-test only (scans stack on every syscall).
 stack-high-water-check = []
 gdb-entry = []
+# #441: the Linux personality (`syscall::linux`, `process::linux_*`, the Linux ELF load path)
+# and, in the build that launches init, the BusyBox root filesystem and the
+# `opt/clean-slate/shell=busybox` rows. Off by default: the default image is native only. Every
+# M8 and M9 feature implies it; `cargo xtask run --busybox` and the BusyBox boot of
+# `test-system` add it to the system image.
+linux-personality = [
+    "dep:clean-slate-linux-abi",
+    "dep:clean-slate-rootfs",
+    "clean-slate-service-fixtures/linux-personality",
+]
 m1-self-test = []
 m2-double-fault-self-test = []
 m2-identity-guard-self-test = []
@@ -21,11 +31,11 @@ m3-entry-self-test = []
 m3-resources-self-test = []
 m3-syscall-self-test = ["m3-entry-self-test"]
 m3-ipc-self-test = ["m3-entry-self-test"]
-m8-linux-dispatch-self-test = ["m3-entry-self-test"]
-m9-syscall-fail-closed-self-test = ["m3-entry-self-test", "stack-high-water-check"]
-m9-block-wake-self-test = ["m3-entry-self-test", "stack-high-water-check"]
-m9-stack-guard-self-test = ["stack-high-water-check"]
-m9-fd-core-self-test = ["m3-entry-self-test", "stack-high-water-check"]
+m8-linux-dispatch-self-test = ["linux-personality", "m3-entry-self-test"]
+m9-syscall-fail-closed-self-test = ["linux-personality", "m3-entry-self-test", "stack-high-water-check"]
+m9-block-wake-self-test = ["linux-personality", "m3-entry-self-test", "stack-high-water-check"]
+m9-stack-guard-self-test = ["linux-personality", "stack-high-water-check"]
+m9-fd-core-self-test = ["linux-personality", "m3-entry-self-test", "stack-high-water-check"]
 m10-port-self-test = ["m3-entry-self-test", "stack-high-water-check"]
 m10-native-memory-self-test = ["m3-entry-self-test"]
 m10-clock-self-test = ["m3-entry-self-test"]
@@ -93,7 +103,7 @@ m10-timeout-introspection = []
 # M8.2 (#92): embeds the frozen Linux fixture bytes (`LINUX_M8_FIXTURE`).
 # Production builds without it carry no fixture bytes; the loader logic itself
 # is always compiled.
-m8-linux-image = []
+m8-linux-image = ["linux-personality"]
 m8-linux-image-self-test = ["m8-linux-image", "m3-entry-self-test"]
 # M8.7 (#97): production Linux hello boot path (embeds fixture via m8-linux-image).
 m8-linux-hello = ["m8-linux-image"]
@@ -101,7 +111,7 @@ m8-linux-hello-self-test = ["m8-linux-hello", "m3-entry-self-test"]
 m9-low-va-self-test = ["m8-linux-image", "m3-entry-self-test", "stack-high-water-check"]
 m9-linux-exec-self-test = ["m8-linux-image", "m3-entry-self-test", "stack-high-water-check"]
 m9-linux-runtime-self-test = ["m8-linux-image", "m3-entry-self-test", "stack-high-water-check"]
-m9-linux-socket = []
+m9-linux-socket = ["linux-personality"]
 m9-linux-socket-self-test = [
     "m9-linux-socket",
     "m8-linux-image",
@@ -110,9 +120,8 @@ m9-linux-socket-self-test = [
     "stack-high-water-check",
 ]
 m9-linux-proc-self-test = ["m8-linux-image", "m3-entry-self-test", "stack-high-water-check"]
-# The default image also compiles the rootfs (its shell row runs BusyBox), so the crate is not
-# optional; this feature turns the rootfs on in the self-test builds.
-m9-rootfs = []
+# The rootfs in the self-test builds; the system build with `linux-personality` compiles it too.
+m9-rootfs = ["linux-personality"]
 m9-rootfs-self-test = ["m9-rootfs", "m3-entry-self-test", "stack-high-water-check"]
 m9-linux-fs-self-test = [
     "m9-rootfs",
@@ -131,7 +140,7 @@ m9-userspace-self-test = [
     "dep:clean-slate-store",
     "stack-high-water-check",
 ]
-m9-linux-trace = []
+m9-linux-trace = ["linux-personality"]
 m9-linux-trace-self-test = [
     "m9-linux-trace",
     "m8-linux-image",
@@ -169,11 +178,11 @@ clean-slate-elf = { path = "../elf" }
 clean-slate-network = { path = "../network" }
 clean-slate-capability = { path = "../capability" }
 clean-slate-graphics = { path = "../graphics" }
-clean-slate-linux-abi = { path = "../linux-abi" }
+clean-slate-linux-abi = { path = "../linux-abi", optional = true }
 clean-slate-native-abi = { path = "../native-abi" }
 clean-slate-port = { path = "../port" }
 clean-slate-raster = { path = "../raster" }
-clean-slate-rootfs = { path = "../rootfs" }
+clean-slate-rootfs = { path = "../rootfs", optional = true }
 clean-slate-service-fixtures = { path = "../service-fixtures" }
 clean-slate-service-lifecycle = { path = "../service-lifecycle" }
 clean-slate-store = { path = "../store", optional = true }

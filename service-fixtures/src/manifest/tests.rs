@@ -15,6 +15,21 @@ use clean_slate_graphics::limits::MAX_REGISTERED_BUFFERS;
 use clean_slate_native_abi::memory::NATIVE_MEMORY_MAX_BUDGET_PAGES;
 use clean_slate_service_lifecycle::ServiceId;
 
+/// The BusyBox serial shell row's image and authority, built here so the checks that need a
+/// Linux row run without the `linux-personality` feature too.
+const LINUX_SHELL_ROW: ServiceSpec = ServiceSpec {
+    image: ServiceImage::LinuxShell,
+    grants: &[
+        Grant::Console,
+        Grant::ConsoleInput,
+        Grant::TmpObjects,
+        Grant::NetworkClient,
+        Grant::ConsoleClient,
+    ],
+    memory_pages: 0,
+    ..SYSTEM_SHELL_SPEC
+};
+
 const fn row(id: u32, image: ServiceImage, grants: &'static [Grant]) -> ServiceSpec {
     ServiceSpec {
         id: ServiceId(id),
@@ -271,9 +286,11 @@ fn only_the_audit_image_may_read_the_log_and_it_holds_nothing_else_native() {
     ));
 }
 
+#[cfg(feature = "linux-personality")]
 #[test]
 fn shell_row_holds_console_stdin_tmp_network_and_console_client_and_waits_for_storage_and_console()
 {
+    assert_eq!(LINUX_SHELL_ROW, BUSYBOX_SHELL_SPEC);
     let shell = find_service(BUSYBOX_SYSTEM_MANIFEST, SYSTEM_SHELL_SERVICE_ID).unwrap();
     assert_eq!(shell.image, ServiceImage::LinuxShell);
     assert_eq!(shell.mode, 0);
@@ -442,6 +459,7 @@ fn system_observer_is_native_only() {
 fn process_names_prefer_the_launch_name() {
     assert_eq!(TERMINAL_SERVICE_SPEC.process_name(), "terminal");
     assert_eq!(COMPOSITOR_SERVICE_SPEC.process_name(), "compositor");
+    #[cfg(feature = "linux-personality")]
     assert_eq!(BUSYBOX_TERMINAL_SHELL_SPEC.process_name(), "shell");
     assert_eq!(TERMINAL_SHELL_SPEC.process_name(), "nsh");
     for spec in SYSTEM_TERMINAL_DESKTOP_MANIFEST {
@@ -636,6 +654,29 @@ fn the_terminal_desktop_is_the_desktop_then_the_terminal_shell_and_terminal() {
     );
 }
 
+/// #441: without the Linux personality there are no BusyBox rows, so the BusyBox bit selects
+/// the same profile's native manifest.
+#[cfg(not(feature = "linux-personality"))]
+#[test]
+fn without_the_linux_personality_the_busybox_bit_is_ignored() {
+    use crate::init_bootstrap::{DESKTOP_MODE_BUSYBOX, DESKTOP_MODE_OFF, DESKTOP_MODE_TERMINAL};
+    assert_eq!(
+        manifest_for(DESKTOP_MODE_OFF | DESKTOP_MODE_BUSYBOX),
+        SYSTEM_MANIFEST
+    );
+    for tier in [DESKTOP_MODE_FRAMEBUFFER, DESKTOP_MODE_VIRTIO_GPU] {
+        assert_eq!(
+            manifest_for(tier | DESKTOP_MODE_TERMINAL | DESKTOP_MODE_BUSYBOX),
+            SYSTEM_TERMINAL_DESKTOP_MANIFEST
+        );
+        assert_eq!(
+            manifest_for(tier | DESKTOP_MODE_BUSYBOX),
+            SYSTEM_DESKTOP_MANIFEST
+        );
+    }
+}
+
+#[cfg(feature = "linux-personality")]
 #[test]
 fn the_busybox_option_swaps_only_the_shell_rows() {
     use crate::init_bootstrap::{DESKTOP_MODE_BUSYBOX, DESKTOP_MODE_OFF, DESKTOP_MODE_TERMINAL};
@@ -708,8 +749,8 @@ fn the_shell_rows_run_the_native_shell_by_default() {
             Grant::LedgerReader,
         ]);
         assert_eq!(shell.grants, want.as_slice());
-        assert_eq!(shell.restart, BUSYBOX_SHELL_SPEC.restart);
-        assert_eq!(shell.depends_on, BUSYBOX_SHELL_SPEC.depends_on);
+        assert_eq!(shell.restart, LINUX_SHELL_ROW.restart);
+        assert_eq!(shell.depends_on, LINUX_SHELL_ROW.depends_on);
         assert_eq!(shell.name(), name);
         assert!(shell.memory_pages >= 16);
     }
@@ -725,10 +766,12 @@ fn the_shell_rows_run_the_native_shell_by_default() {
 
 #[test]
 fn terminal_rows_hold_the_session_grants() {
-    for manifest in [
+    let manifests: &[&[ServiceSpec]] = &[
         SYSTEM_TERMINAL_DESKTOP_MANIFEST,
+        #[cfg(feature = "linux-personality")]
         BUSYBOX_TERMINAL_DESKTOP_MANIFEST,
-    ] {
+    ];
+    for manifest in manifests {
         let shell = find_service(manifest, TERMINAL_SHELL_SERVICE_ID).unwrap();
         assert!(shell.grants(Grant::ConsoleSession));
         assert!(!shell.grants(Grant::ConsoleClient));
@@ -790,10 +833,12 @@ fn the_monitor_row_is_an_on_request_rail_app_that_observes() {
 /// Documents folder and nothing else of storage, and no network grant.
 #[test]
 fn the_documents_row_is_an_on_request_rail_app_with_only_its_folder() {
-    for manifest in [
+    let manifests: &[&[ServiceSpec]] = &[
         SYSTEM_TERMINAL_DESKTOP_MANIFEST,
+        #[cfg(feature = "linux-personality")]
         BUSYBOX_TERMINAL_DESKTOP_MANIFEST,
-    ] {
+    ];
+    for manifest in manifests {
         let documents = find_service(manifest, DOCUMENTS_SERVICE_ID).unwrap();
         assert_eq!(*documents, DOCUMENTS_SERVICE_SPEC);
     }
@@ -1219,7 +1264,7 @@ fn the_documents_directory_is_for_graphics_apps_and_needs_the_object_service() {
             "{image:?}"
         );
     }
-    let mut linux = BUSYBOX_SHELL_SPEC;
+    let mut linux = LINUX_SHELL_ROW;
     let mut grants = linux.grants.to_vec();
     grants.push(Grant::DocumentsDirectory);
     linux.grants = std::boxed::Box::leak(grants.into_boxed_slice());
@@ -1362,7 +1407,7 @@ fn the_native_network_client_grant_is_for_native_apps_only() {
     rows[7] = app;
     assert_eq!(validate_manifest(&rows), Ok(()));
     assert!(app.is_network_client());
-    let mut shell = BUSYBOX_SHELL_SPEC;
+    let mut shell = LINUX_SHELL_ROW;
     shell.grants = &[Grant::Console, Grant::NativeNetworkClient];
     assert_eq!(
         validate_manifest(&[STORAGE_SERVICE_SPEC, CONSOLE_SERVICE_SPEC, shell]),

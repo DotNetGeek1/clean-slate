@@ -13,6 +13,8 @@
 //! runs it. Everything is re-exported here, so callers name `manifest::X` as before.
 
 mod audit;
+// #441: the BusyBox rows exist only with the `linux-personality` feature.
+#[cfg(feature = "linux-personality")]
 mod busybox;
 mod compositor;
 mod console;
@@ -28,6 +30,7 @@ mod table;
 mod terminal;
 
 pub use audit::*;
+#[cfg(feature = "linux-personality")]
 pub use busybox::*;
 pub use compositor::*;
 pub use console::*;

@@ -2765,9 +2765,7 @@ mod tests {
     /// a clock, rather than holding the ordered stop for the whole grace period.
     #[test]
     fn a_linux_row_is_stopped_at_once_and_a_native_row_gets_the_notice() {
-        use clean_slate_service_fixtures::manifest::{
-            BUSYBOX_SHELL_SPEC, BUSYBOX_SYSTEM_MANIFEST, SYSTEM_SHELL_SPEC,
-        };
+        use clean_slate_service_fixtures::manifest::SYSTEM_SHELL_SPEC;
         use clean_slate_service_fixtures::STORAGE_SERVICE_ID;
 
         // #392: the default shell row is native, and is ended at once as BusyBox is.
@@ -2775,6 +2773,16 @@ mod tests {
         assert!(SYSTEM_MANIFEST.contains(&SYSTEM_SHELL_SPEC));
         assert!(!default.hears_stop_notice(SYSTEM_SHELL_SPEC.id));
         assert!(default.hears_stop_notice(STORAGE_SERVICE_ID));
+        // The BusyBox rows exist only with the Linux personality (#441).
+        #[cfg(clean_slate_linux)]
+        a_busybox_row_is_stopped_at_once();
+    }
+
+    #[cfg(clean_slate_linux)]
+    fn a_busybox_row_is_stopped_at_once() {
+        use clean_slate_service_fixtures::manifest::{BUSYBOX_SHELL_SPEC, BUSYBOX_SYSTEM_MANIFEST};
+        use clean_slate_service_fixtures::STORAGE_SERVICE_ID;
+
         let mut controller = ServiceLifecycleController::new();
         controller.use_scenario_manifest(BUSYBOX_SYSTEM_MANIFEST);
         assert!(!controller.hears_stop_notice(BUSYBOX_SHELL_SPEC.id));

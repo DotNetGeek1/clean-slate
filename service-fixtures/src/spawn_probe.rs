@@ -192,11 +192,13 @@ mod tests {
 
     #[test]
     fn native_spawn_is_refused_on_linux_rows_and_system_services() {
-        use crate::manifest::{validate_manifest, BUSYBOX_SHELL_SPEC};
+        use crate::manifest::{validate_manifest, SYSTEM_SHELL_SPEC};
         let linux = [ServiceSpec {
+            image: ServiceImage::LinuxShell,
             grants: &[Grant::NativeSpawn],
             depends_on: &[],
-            ..BUSYBOX_SHELL_SPEC
+            memory_pages: 0,
+            ..SYSTEM_SHELL_SPEC
         }];
         assert_eq!(
             validate_manifest(&linux),

@@ -3366,6 +3366,8 @@ fn build_network_userspace(release: bool) -> Result<(), XtaskError> {
 }
 
 /// Init and the audit service: the supervisor-package images only the default image embeds.
+/// Also init for a kernel with the Linux personality, which knows the BusyBox rows (#441); a
+/// separate build, so the default init is built without them.
 fn build_init_userspace(release: bool) -> Result<(), XtaskError> {
     build_native(
         clean_slate_sdk_build::NativeBuild::userspace(
@@ -3374,7 +3376,16 @@ fn build_init_userspace(release: bool) -> Result<(), XtaskError> {
             clean_slate_sdk_build::BuildStd::Core,
         )
         .release(release),
-    )
+    )?;
+    build_native(clean_slate_sdk_build::NativeBuild {
+        features: &["userspace", "linux-personality"],
+        ..clean_slate_sdk_build::NativeBuild::userspace(
+            "clean-slate-supervisor",
+            &["clean-slate-supervisor-init-linux"],
+            clean_slate_sdk_build::BuildStd::Core,
+        )
+        .release(release)
+    })
 }
 
 /// The console service (#310), which only the default image embeds, beside init.
@@ -5660,7 +5671,7 @@ fn drain_output_events(receiver: &mpsc::Receiver<OutputEvent>, output: &mut Stri
 
 fn print_help() {
     println!("Usage: cargo xtask <command>");
-    println!("  run [--net] [--desktop] [--framebuffer] [--bare] [--busybox]  Build the default image (init starts storage, then network) and boot it in QEMU with the persistent data disk target/system-data.img (created if missing); --net also starts the network fixture peer; --desktop passes fw_cfg opt/clean-slate/desktop=q1 (the desktop with the terminal window and its shell), a VirtIO-GPU, a virtio keyboard and tablet (#313) and a window (QEMU_DISPLAY, default gtk), --desktop --framebuffer passes q0 with -vga std, --bare leaves the terminal out (q1-bare or q0-bare), and --busybox passes fw_cfg opt/clean-slate/shell=busybox so the serial and terminal shell rows run BusyBox instead of the native shell (#392)");
+    println!("  run [--net] [--desktop] [--framebuffer] [--bare] [--busybox]  Build the default image (init starts storage, then network) and boot it in QEMU with the persistent data disk target/system-data.img (created if missing); --net also starts the network fixture peer; --desktop passes fw_cfg opt/clean-slate/desktop=q1 (the desktop with the terminal window and its shell), a VirtIO-GPU, a virtio keyboard and tablet (#313) and a window (QEMU_DISPLAY, default gtk), --desktop --framebuffer passes q0 with -vga std, --bare leaves the terminal out (q1-bare or q0-bare), and --busybox builds the kernel with the linux-personality feature (#441) and passes fw_cfg opt/clean-slate/shell=busybox so the serial and terminal shell rows run BusyBox instead of the native shell (#392)");
     println!("  test-m1      Build the M1 self-test kernel, run QEMU, and validate PASS markers");
     println!("  test-m2      Build the M2 self-test kernel, run QEMU, and validate PASS markers");
     println!("  test-m3      M3 milestone gate: run every M3 acceptance boot in order (test-m3-address-space and test-m3-lifecycle as one merged boot), print [M3  ] PASS only if all pass");

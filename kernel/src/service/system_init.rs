@@ -192,7 +192,11 @@ impl OutsideCapabilitySpace {
             linux_personality: usize::from(
                 execution_personality_for_pid(pid) != Ok(ExecutionPersonality::Native),
             ),
+            // Only the Linux personality opens console input fds (#441).
+            #[cfg(clean_slate_linux)]
             console_input: crate::process::linux_fd::console_input_fd_count(pid),
+            #[cfg(not(clean_slate_linux))]
+            console_input: 0,
         }
     }
 }
@@ -277,7 +281,11 @@ impl HeldAuthority {
         grants: &[Grant],
         network_instance_live: bool,
     ) -> Self {
+        #[cfg(clean_slate_linux_rootfs)]
         use crate::process::linux_fs::object_backend::LINUX_FILE_OBJECT_GRANTS;
+        // #441: without the Linux personality no row can hold `Grant::TmpObjects`'s records.
+        #[cfg(not(clean_slate_linux_rootfs))]
+        const LINUX_FILE_OBJECT_GRANTS: usize = 0;
 
         let held = |grant: Grant| usize::from(grants.contains(&grant));
         let network_client = held(Grant::NetworkClient) + held(Grant::NativeNetworkClient);
@@ -338,9 +346,14 @@ impl HeldAuthority {
         use crate::capability::network::{
             is_instance_bound_network_client, is_network_client_entitlement,
         };
+        #[cfg(clean_slate_linux_rootfs)]
+        use crate::process::linux_fs::object_backend::is_tmp_object;
         use clean_slate_capability::{list_holder, HolderId, ResourceClass, Rights};
         use clean_slate_service_fixtures::audit_service::AUDIT_STORE_DIRECTORY_ID;
         use clean_slate_service_fixtures::object_capability::OBJECT_SERVICE_ROLE_ID;
+        // #441: without the Linux personality there is no `/tmp`.
+        #[cfg(not(clean_slate_linux_rootfs))]
+        let is_tmp_object = |_| false;
 
         let (lifecycle_control, block_device) =
             unsafe { super::capability::lifecycle_capabilities_mut() }.held_by(pid);
@@ -375,7 +388,7 @@ impl HeldAuthority {
                         &mut held.ledger_names
                     }
                     ResourceClass::PersistentObject
-                        if crate::process::linux_fs::object_backend::is_tmp_object(resource.id)
+                        if is_tmp_object(resource.id)
                             || clean_slate_service_fixtures::manifest::is_directory_grant_table(
                                 resource.id,
                             ) =>
@@ -861,12 +874,12 @@ mod tests {
     }
 
     #[test]
-    fn every_kernel_feature_except_gdb_entry_and_the_test_hooks_keeps_init_out() {
+    fn every_kernel_feature_except_gdb_entry_the_test_hooks_and_linux_keeps_init_out() {
         let declared = declared_features();
         assert!(declared.len() > 1, "parsed {declared:?}");
         assert_eq!(
             rule::SYSTEM_INIT_ALLOWED_FEATURES,
-            ["gdb-entry", "system-test-hooks"]
+            ["gdb-entry", "system-test-hooks", "linux-personality"]
         );
         for allowed in rule::SYSTEM_INIT_ALLOWED_FEATURES {
             assert!(
@@ -879,14 +892,18 @@ mod tests {
             assert!(!feature.contains('_'), "{feature} would not round-trip");
             assert_eq!(
                 rule::launches_system_init([*feature]),
-                matches!(*feature, "gdb-entry" | "system-test-hooks"),
+                matches!(
+                    *feature,
+                    "gdb-entry" | "system-test-hooks" | "linux-personality"
+                ),
                 "{feature}"
             );
         }
         assert!(rule::launches_system_init([]));
         assert!(rule::launches_system_init([
             "gdb-entry",
-            "system-test-hooks"
+            "system-test-hooks",
+            "linux-personality"
         ]));
         for feature in features_of_this_build() {
             assert!(declared.contains(&feature), "{feature} is not declared");
@@ -1059,7 +1076,7 @@ mod tests {
     /// The shell's console capability, its stdin fd, the four `/tmp` object records, the
     /// network client entitlement and the Linux personality, plus a client capability for the
     /// network instance when one is live, and nothing else.
-    #[cfg(clean_slate_system_init)]
+    #[cfg(all(clean_slate_system_init, clean_slate_linux))]
     #[test]
     fn the_shell_must_hold_console_stdin_tmp_network_client_console_client_and_linux_only() {
         use clean_slate_service_fixtures::manifest::{find_service, BUSYBOX_SYSTEM_MANIFEST};

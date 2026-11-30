@@ -35,6 +35,14 @@ name = "clean-slate-supervisor-init"
 path = "src/bin/init.rs"
 required-features = ["userspace"]
 
+# #441: init for a kernel with the Linux personality, whose BusyBox rows it must know to agree
+# with the kernel about `opt/clean-slate/shell=busybox`. The kernel embeds this one instead of
+# `clean-slate-supervisor-init` when its `linux-personality` feature is on.
+[[bin]]
+name = "clean-slate-supervisor-init-linux"
+path = "src/bin/init_linux.rs"
+required-features = ["userspace", "linux-personality"]
+
 [[bin]]
 name = "clean-slate-audit-userspace"
 path = "src/bin/audit.rs"
@@ -43,6 +51,8 @@ required-features = ["userspace"]
 [features]
 default = []
 userspace = []
+# #441: the BusyBox manifests in `manifest_for`, for `clean-slate-supervisor-init-linux`.
+linux-personality = ["clean-slate-service-fixtures/linux-personality"]
 
 [dependencies]
 clean-slate-capability = { path = "../capability" }

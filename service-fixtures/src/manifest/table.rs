@@ -2,6 +2,7 @@
 //! every manifest passes. A new row is one more entry in the tables that run it.
 
 use super::audit::AUDIT_SERVICE_SPEC;
+#[cfg(feature = "linux-personality")]
 use super::busybox::{BUSYBOX_SHELL_SPEC, BUSYBOX_TERMINAL_SHELL_SPEC};
 use super::compositor::COMPOSITOR_SERVICE_SPEC;
 use super::console::CONSOLE_SERVICE_SPEC;
@@ -14,9 +15,10 @@ use super::spec::{directory_grant_id, Grant, RestartSpec, ServiceImage, ServiceS
 use super::storage::STORAGE_SERVICE_SPEC;
 use super::system_shell::SYSTEM_SHELL_SPEC;
 use super::terminal::{TERMINAL_SERVICE_SPEC, TERMINAL_SHELL_SPEC};
+#[cfg(feature = "linux-personality")]
+use crate::init_bootstrap::desktop_busybox;
 use crate::init_bootstrap::{
-    desktop_busybox, desktop_terminal, desktop_tier, DESKTOP_MODE_FRAMEBUFFER,
-    DESKTOP_MODE_VIRTIO_GPU,
+    desktop_terminal, desktop_tier, DESKTOP_MODE_FRAMEBUFFER, DESKTOP_MODE_VIRTIO_GPU,
 };
 use crate::STORAGE_SERVICE_MODE_OBJECT_SERVICE;
 use clean_slate_capability::{
@@ -38,6 +40,7 @@ pub const SYSTEM_MANIFEST: &[ServiceSpec] = &[
 const _: () = assert!(validate_manifest(SYSTEM_MANIFEST).is_ok());
 
 /// [`SYSTEM_MANIFEST`] with BusyBox on the serial console (`opt/clean-slate/shell=busybox`).
+#[cfg(feature = "linux-personality")]
 pub const BUSYBOX_SYSTEM_MANIFEST: &[ServiceSpec] = &[
     STORAGE_SERVICE_SPEC,
     NETWORK_SERVICE_SPEC,
@@ -46,6 +49,7 @@ pub const BUSYBOX_SYSTEM_MANIFEST: &[ServiceSpec] = &[
     AUDIT_SERVICE_SPEC,
 ];
 
+#[cfg(feature = "linux-personality")]
 const _: () = assert!(validate_manifest(BUSYBOX_SYSTEM_MANIFEST).is_ok());
 
 /// The bare desktop profile (`q0-bare`, `q1-bare`): the five system rows followed by the three
@@ -64,6 +68,7 @@ pub const SYSTEM_DESKTOP_MANIFEST: &[ServiceSpec] = &[
 const _: () = assert!(validate_manifest(SYSTEM_DESKTOP_MANIFEST).is_ok());
 
 /// [`SYSTEM_DESKTOP_MANIFEST`] with BusyBox on the serial console.
+#[cfg(feature = "linux-personality")]
 pub const BUSYBOX_DESKTOP_MANIFEST: &[ServiceSpec] = &[
     STORAGE_SERVICE_SPEC,
     NETWORK_SERVICE_SPEC,
@@ -75,6 +80,7 @@ pub const BUSYBOX_DESKTOP_MANIFEST: &[ServiceSpec] = &[
     PLAYGROUND_SERVICE_SPEC,
 ];
 
+#[cfg(feature = "linux-personality")]
 const _: () = assert!(validate_manifest(BUSYBOX_DESKTOP_MANIFEST).is_ok());
 
 /// The default desktop profile (`q0`, `q1`): the bare desktop's rows, then the terminal's shell
@@ -98,6 +104,7 @@ pub const SYSTEM_TERMINAL_DESKTOP_MANIFEST: &[ServiceSpec] = &[
 const _: () = assert!(validate_manifest(SYSTEM_TERMINAL_DESKTOP_MANIFEST).is_ok());
 
 /// The default desktop with BusyBox in both shell rows (`opt/clean-slate/shell=busybox`, #392).
+#[cfg(feature = "linux-personality")]
 pub const BUSYBOX_TERMINAL_DESKTOP_MANIFEST: &[ServiceSpec] = &[
     BUSYBOX_SYSTEM_MANIFEST[0],
     BUSYBOX_SYSTEM_MANIFEST[1],
@@ -113,6 +120,7 @@ pub const BUSYBOX_TERMINAL_DESKTOP_MANIFEST: &[ServiceSpec] = &[
     DOCUMENTS_SERVICE_SPEC,
 ];
 
+#[cfg(feature = "linux-personality")]
 const _: () = assert!(validate_manifest(BUSYBOX_TERMINAL_DESKTOP_MANIFEST).is_ok());
 
 /// The manifest for an `InitBootstrap.desktop_mode` word: [`SYSTEM_DESKTOP_MANIFEST`] for
@@ -120,25 +128,34 @@ const _: () = assert!(validate_manifest(BUSYBOX_TERMINAL_DESKTOP_MANIFEST).is_ok
 /// [`SYSTEM_MANIFEST`] (off, or a word init does not understand), each with the native shell;
 /// with [`crate::init_bootstrap::DESKTOP_MODE_BUSYBOX`], the same profile's BusyBox manifest.
 /// The kernel and init both select with this, so they cannot disagree about the rows.
+///
+/// The BusyBox manifests exist only with the `linux-personality` feature (#441); without it the
+/// BusyBox bit is ignored, and a kernel without the Linux personality never sets it.
 pub const fn manifest_for(desktop_mode: u64) -> &'static [ServiceSpec] {
+    #[cfg(feature = "linux-personality")]
+    if desktop_busybox(desktop_mode) {
+        return busybox_manifest_for(desktop_mode);
+    }
     let tier = desktop_tier(desktop_mode);
-    let busybox = desktop_busybox(desktop_mode);
     if tier != DESKTOP_MODE_FRAMEBUFFER && tier != DESKTOP_MODE_VIRTIO_GPU {
-        if busybox {
-            BUSYBOX_SYSTEM_MANIFEST
-        } else {
-            SYSTEM_MANIFEST
-        }
+        SYSTEM_MANIFEST
     } else if desktop_terminal(desktop_mode) {
-        if busybox {
-            BUSYBOX_TERMINAL_DESKTOP_MANIFEST
-        } else {
-            SYSTEM_TERMINAL_DESKTOP_MANIFEST
-        }
-    } else if busybox {
-        BUSYBOX_DESKTOP_MANIFEST
+        SYSTEM_TERMINAL_DESKTOP_MANIFEST
     } else {
         SYSTEM_DESKTOP_MANIFEST
+    }
+}
+
+/// [`manifest_for`] for a word with the BusyBox bit: the profile's BusyBox manifest.
+#[cfg(feature = "linux-personality")]
+const fn busybox_manifest_for(desktop_mode: u64) -> &'static [ServiceSpec] {
+    let tier = desktop_tier(desktop_mode);
+    if tier != DESKTOP_MODE_FRAMEBUFFER && tier != DESKTOP_MODE_VIRTIO_GPU {
+        BUSYBOX_SYSTEM_MANIFEST
+    } else if desktop_terminal(desktop_mode) {
+        BUSYBOX_TERMINAL_DESKTOP_MANIFEST
+    } else {
+        BUSYBOX_DESKTOP_MANIFEST
     }
 }
 

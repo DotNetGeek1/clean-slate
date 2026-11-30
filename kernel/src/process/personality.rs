@@ -119,15 +119,7 @@ pub(crate) struct PersonalityHooks {
 static PERSONALITY_HOOKS: AtomicPtr<PersonalityHooks> = AtomicPtr::new(core::ptr::null_mut());
 
 /// Installs `hooks` for the rest of the boot. Called once, before any process runs.
-#[cfg_attr(
-    any(
-        test,
-        feature = "m1-self-test",
-        feature = "m2-double-fault-self-test",
-        feature = "m2-timer-self-test"
-    ),
-    allow(dead_code)
-)]
+#[cfg_attr(any(test, not(clean_slate_linux)), allow(dead_code))]
 pub(crate) fn register_personality_hooks(hooks: &'static PersonalityHooks) {
     PERSONALITY_HOOKS.store(core::ptr::from_ref(hooks).cast_mut(), Ordering::Release);
 }
@@ -185,6 +177,7 @@ mod tests {
 
     #[test]
     fn overlapping_syscall_number_one_is_routed_by_personality_only() {
+        #[cfg(clean_slate_linux)]
         assert_eq!(NATIVE_NR_READ_U64, clean_slate_linux_abi::SYS_WRITE);
 
         let native_target = dispatch_target_for(ExecutionPersonality::Native);
@@ -200,7 +193,9 @@ mod tests {
             (SyscallDispatchTarget::Native, 1) => {}
             _ => panic!("native personality must own native nr 1"),
         }
-        match (linux_target, clean_slate_linux_abi::SYS_WRITE) {
+        // Linux `write` is 1 (`clean_slate_linux_abi::SYS_WRITE`, checked above when the
+        // personality is built).
+        match (linux_target, 1) {
             (SyscallDispatchTarget::LinuxX86_64, 1) => {}
             _ => panic!("linux personality must own linux nr 1"),
         }

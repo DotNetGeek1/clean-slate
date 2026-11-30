@@ -733,7 +733,8 @@ impl NetBridge {
 
     /// Frees `request_id` of a socket whose network instance is gone, so no replacement
     /// instance serves it. A request still in service (none is once the instance's death was
-    /// handled) only has its result discarded.
+    /// handled) only has its result discarded. Only Linux sockets have such requests (#441).
+    #[cfg(clean_slate_linux)]
     pub fn drop_request_for_lost_instance(
         &mut self,
         pid: u64,
@@ -1058,6 +1059,7 @@ pub(crate) fn recover_net_queue_for_service_holder_exit(service_pid: u64) {
 /// entitlement are revoked until the next instance registers. Runs after the bridge has
 /// failed or requeued the instance's requests, so a lost socket's requests can be freed.
 fn on_service_instance_gone() {
+    #[cfg(clean_slate_linux)]
     crate::process::linux_socket::on_network_instance_gone();
     let mut failed = 0usize;
     crate::capability::network::on_network_instance_gone(|holder| {
@@ -1229,7 +1231,10 @@ mod tests {
             bridge
                 .service_complete(taken, NetworkResponse::Connect, &[])
                 .unwrap();
+            #[cfg(clean_slate_linux)]
             crate::process::linux_socket::deliver_prefetch_receive(taken);
+            #[cfg(not(clean_slate_linux))]
+            crate::service::net_request_wake::notify_net_request_complete(taken);
             bridge.poll(20, 20, 1, id, &mut payload).unwrap();
         }
         for _ in 0..2 * MAX_WAITERS {

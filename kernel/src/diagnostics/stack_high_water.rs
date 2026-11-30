@@ -20,21 +20,17 @@
 pub(crate) fn check_task_stack_high_water_on_syscall_return() {}
 
 #[cfg(not(feature = "stack-high-water-check"))]
-#[cfg_attr(
-    any(
-        feature = "m1-self-test",
-        feature = "m2-double-fault-self-test",
-        feature = "m2-timer-self-test"
-    ),
-    allow(dead_code)
-)]
+// Only the Linux exec path measures a call (#441).
+#[cfg_attr(not(clean_slate_linux), allow(dead_code))]
 #[inline(always)]
 pub(crate) fn measure_stack_peak<R>(_label: &'static str, call: impl FnOnce() -> R) -> R {
     call()
 }
 
 #[cfg(feature = "stack-high-water-check")]
-pub(crate) use checked::{check_task_stack_high_water_on_syscall_return, measure_stack_peak};
+pub(crate) use checked::check_task_stack_high_water_on_syscall_return;
+#[cfg(all(feature = "stack-high-water-check", clean_slate_linux))]
+pub(crate) use checked::measure_stack_peak;
 
 #[cfg(feature = "stack-high-water-check")]
 mod checked {
@@ -204,6 +200,7 @@ mod checked {
     /// drove the current kernel stack. Fails closed like the syscall-return
     /// check if the task stack is already over the limit, since clearing the
     /// dead bytes would erase that evidence.
+    #[cfg_attr(not(clean_slate_linux), allow(dead_code))]
     pub(crate) fn measure_stack_peak<R>(label: &'static str, call: impl FnOnce() -> R) -> R {
         let entry_rsp = current_rsp();
         let Some(span) = stack_span(entry_rsp) else {
