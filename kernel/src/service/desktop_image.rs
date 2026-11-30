@@ -305,23 +305,23 @@ mod tests {
             DOCUMENTS_SERVICE_SPEC, MONITOR_SERVICE_SPEC, PLAYGROUND_SERVICE_SPEC,
             TERMINAL_SERVICE_SPEC,
         };
-        let terminal = TERMINAL_SERVICE_SPEC.app_state_directory();
+        let documents = DOCUMENTS_SERVICE_SPEC.app_state_directory();
         assert_eq!(
-            terminal,
-            Some(app_state_directory_id(TERMINAL_SERVICE_ID.0))
+            documents,
+            Some(app_state_directory_id(DOCUMENTS_SERVICE_ID.0))
         );
         for spec in [
             PLAYGROUND_SERVICE_SPEC,
             MONITOR_SERVICE_SPEC,
-            DOCUMENTS_SERVICE_SPEC,
+            TERMINAL_SERVICE_SPEC,
         ] {
             assert_eq!(spec.app_state_directory(), None, "{:#x}", spec.id.0);
         }
-        // Another row holding the grant gets its own directory, never the terminal's.
+        // Another row holding the grant gets its own directory, never Documents'.
         let mut monitor = MONITOR_SERVICE_SPEC;
         monitor.grants = &[Grant::Console, Grant::GraphicsAppRole, Grant::AppState];
         let other = monitor.app_state_directory().unwrap();
-        assert_ne!(Some(other), terminal);
+        assert_ne!(Some(other), documents);
         assert_eq!(other, app_state_directory_id(MONITOR_SERVICE_ID.0));
         let both = page(
             5,

@@ -745,23 +745,14 @@ fn terminal_rows_hold_the_session_grants() {
         [
             Grant::Console,
             Grant::GraphicsAppRole,
-            Grant::ConsoleFrontEnd,
-            Grant::AppState
+            Grant::ConsoleFrontEnd
         ]
     );
     assert_eq!(*terminal.depends_on.last().unwrap(), PLAYGROUND_SERVICE_ID);
-    // #464: its settings are in its own state directory, which the object service serves.
-    assert!(terminal.depends_on.contains(&STORAGE_SERVICE_ID));
-    assert_eq!(
-        terminal.app_state_directory(),
-        Some(clean_slate_native_abi::directory::app_state_directory_id(
-            TERMINAL_SERVICE_ID.0
-        ))
-    );
 }
 
 /// Init registers each row's `depends_on` in a fixed-size edge list; a row listing more fails
-/// the whole manifest's registration at boot (#464 met it on the terminal row).
+/// the whole manifest's registration at boot.
 #[test]
 fn every_row_fits_inits_dependency_list() {
     use clean_slate_service_lifecycle::MAX_INLINE_DEPENDENCIES;
@@ -871,7 +862,7 @@ fn the_app_state_grant_is_the_rows_own_and_needs_the_object_service() {
     );
     assert_ne!(
         app.app_state_directory(),
-        TERMINAL_SERVICE_SPEC.app_state_directory()
+        DOCUMENTS_SERVICE_SPEC.app_state_directory()
     );
     assert_ne!(app.app_state_directory(), Some(DOCUMENTS_DIRECTORY_ID));
 }
@@ -912,7 +903,8 @@ fn the_monitor_row_is_an_on_request_rail_app_that_observes() {
 }
 
 /// #415: the Documents app is a rail app init starts only when asked, holding the
-/// Documents folder and nothing else of storage, and no network grant.
+/// Documents folder and (#464) its own state directory, nothing else of storage, and no
+/// network grant.
 #[test]
 fn the_documents_row_is_an_on_request_rail_app_with_only_its_folder() {
     for manifest in [
@@ -936,7 +928,14 @@ fn the_documents_row_is_an_on_request_rail_app_with_only_its_folder() {
             Grant::Console,
             Grant::GraphicsAppRole,
             Grant::DocumentsDirectory,
+            Grant::AppState,
         ]
+    );
+    assert_eq!(
+        documents.app_state_directory(),
+        Some(clean_slate_native_abi::directory::app_state_directory_id(
+            DOCUMENTS_SERVICE_ID.0
+        ))
     );
     assert!(!documents.grants(Grant::HomeDirectory));
     assert!(!documents.is_network_client());

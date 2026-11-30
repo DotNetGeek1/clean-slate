@@ -12,8 +12,9 @@ pub const DOCUMENTS_MEMORY_PAGES: u64 = 1024;
 
 /// The Documents app (#415): the files in the home directory's Documents folder (#414), in
 /// the text editor (#413). It is on the rail but not started at boot, like the task monitor.
-/// Its only storage authority is the Documents folder, never the rest of home, and it holds
-/// no network grant.
+/// Its storage authority is the Documents folder, never the rest of home, and (#464) its own
+/// state directory, where it keeps the name of the last open document; it holds no network
+/// grant.
 pub const DOCUMENTS_SERVICE_SPEC: ServiceSpec = ServiceSpec {
     id: DOCUMENTS_SERVICE_ID,
     image: ServiceImage::Documents,
@@ -22,6 +23,7 @@ pub const DOCUMENTS_SERVICE_SPEC: ServiceSpec = ServiceSpec {
         Grant::Console,
         Grant::GraphicsAppRole,
         Grant::DocumentsDirectory,
+        Grant::AppState,
     ],
     restart: RestartSpec::Never,
     depends_on: &[

@@ -1,7 +1,7 @@
 //! Native Documents app (#415): a compositor toplevel that lists the files in the Documents
 //! folder and opens one at a time in the `ui` text editor (#413), to edit, save, make, rename
-//! and delete. Its only storage authority is the Documents folder (#414): it never sees the
-//! rest of home.
+//! and delete. Its storage authority is the Documents folder (#414), never the rest of home,
+//! and its own state directory (#464), where it keeps the name of the last open document.
 //!
 //! Everything but the syscalls is here and host-testable:
 //!
@@ -13,6 +13,7 @@
 //! - [`session`]: the compositor protocol client, sans IO.
 //! - [`reference`]: the reference states and their probes.
 //! - [`host`]: the runtime compositor client as the session's host.
+//! - [`state`]: the last open document, kept in the app's own state directory (#464).
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
@@ -27,6 +28,7 @@ pub mod reference;
 pub mod render;
 pub mod report;
 pub mod session;
+pub mod state;
 pub mod store;
 pub mod text;
 

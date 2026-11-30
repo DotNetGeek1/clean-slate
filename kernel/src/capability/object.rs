@@ -1851,18 +1851,18 @@ mod tests {
     #[test]
     fn two_apps_state_directories_cannot_reach_each_other() {
         use clean_slate_service_fixtures::manifest::{
-            Grant, MONITOR_SERVICE_SPEC, TERMINAL_SERVICE_SPEC,
+            Grant, DOCUMENTS_SERVICE_SPEC, MONITOR_SERVICE_SPEC,
         };
         use directory::{entry_object_id, DIRECTORY_MAX_ENTRIES};
         let rights = Rights::READ.union(Rights::WRITE).union(Rights::DIRECTORY);
         let mut monitor_row = MONITOR_SERVICE_SPEC;
         monitor_row.grants = &[Grant::Console, Grant::GraphicsAppRole, Grant::AppState];
-        let terminal_dir = TERMINAL_SERVICE_SPEC.app_state_directory().unwrap();
+        let documents_dir = DOCUMENTS_SERVICE_SPEC.app_state_directory().unwrap();
         let monitor_dir = monitor_row.app_state_directory().unwrap();
-        assert_ne!(terminal_dir, monitor_dir);
+        assert_ne!(documents_dir, monitor_dir);
 
         let mut table = CapabilityTable::<8>::new();
-        let (terminal, monitor) = (HolderId(9), HolderId(10));
+        let (documents, monitor) = (HolderId(9), HolderId(10));
         let grant = |table: &mut CapabilityTable<8>, holder, id| {
             table
                 .grant(
@@ -1874,12 +1874,12 @@ mod tests {
                 .unwrap()
                 .encode()
         };
-        let terminal_handle = grant(&mut table, terminal, terminal_dir);
+        let documents_handle = grant(&mut table, documents, documents_dir);
         let monitor_handle = grant(&mut table, monitor, monitor_dir);
         let unbound = Ok(clean_slate_service_fixtures::OBJECT_EPOCH_UNBOUND);
         for (holder, handle, own, other) in [
-            (terminal, terminal_handle, terminal_dir, monitor_dir),
-            (monitor, monitor_handle, monitor_dir, terminal_dir),
+            (documents, documents_handle, documents_dir, monitor_dir),
+            (monitor, monitor_handle, monitor_dir, documents_dir),
         ] {
             let record = table
                 .authorize_class(
@@ -1917,7 +1917,7 @@ mod tests {
             assert!(directory::app_state_directory_of(other) != Some(own));
         }
         // The other app's handle is not a capability of this holder.
-        for (holder, foreign) in [(terminal, monitor_handle), (monitor, terminal_handle)] {
+        for (holder, foreign) in [(documents, monitor_handle), (monitor, documents_handle)] {
             assert!(table
                 .authorize_class(
                     holder,
@@ -1929,7 +1929,7 @@ mod tests {
         }
         // Nor does a holder without the grant reach either directory.
         let stranger = HolderId(11);
-        for handle in [terminal_handle, monitor_handle] {
+        for handle in [documents_handle, monitor_handle] {
             assert!(table
                 .authorize_class(
                     stranger,

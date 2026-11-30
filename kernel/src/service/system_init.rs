@@ -1178,9 +1178,8 @@ mod tests {
         });
     }
 
-    /// The terminal holds what the playground does, its console record being the front end's,
-    /// and its own state directory (#464) counted with the directory records; the terminal's
-    /// shell holds what the serial shell does, its record being a session one.
+    /// The terminal holds what the playground does, its console record being the front end's;
+    /// the terminal's shell holds what the serial shell does, its record being a session one.
     #[cfg(clean_slate_system_init)]
     #[test]
     fn terminal_rows_hold_what_the_app_and_the_serial_shell_hold() {
@@ -1194,13 +1193,7 @@ mod tests {
 
         let row =
             |id| HeldAuthority::for_row(find_service(SYSTEM_TERMINAL_DESKTOP_MANIFEST, id), true);
-        assert_eq!(
-            row(TERMINAL_SERVICE_ID),
-            HeldAuthority {
-                tmp_objects: 1,
-                ..row(PLAYGROUND_SERVICE_ID)
-            }
-        );
+        assert_eq!(row(TERMINAL_SERVICE_ID), row(PLAYGROUND_SERVICE_ID));
         assert_eq!(row(TERMINAL_SHELL_SERVICE_ID), row(SYSTEM_SHELL_SERVICE_ID));
         assert_eq!(row(TERMINAL_SHELL_SERVICE_ID).console_client, 1);
     }

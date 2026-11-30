@@ -1043,3 +1043,185 @@ fn hovering_a_button_repaints_and_with_both_buffers_busy_the_commit_waits() {
     release_all(&mut session, &mut host, &mut store);
     assert_eq!(commits(&host.take()), 1, "the deferred change commits");
 }
+
+// ---- the last open document (#464) --------------------------------------------------------
+
+mod last_open {
+    use super::*;
+    use crate::state::{LastOpen, LAST_OPEN};
+
+    fn docs() -> MemStore {
+        MemStore::with(&[("a.txt", b"alpha\n"), ("b.txt", b"beta\n")])
+    }
+
+    fn launch(state: MemStore, docs: &mut MemStore) -> (App, LastOpen<MemStore>, String) {
+        let mut app = App::new(SMALL);
+        app.refresh(docs);
+        let mut last = LastOpen::new(Some(state));
+        let line = String::from(last.restore(&mut app, docs).as_str());
+        app.take_lines();
+        (app, last, line)
+    }
+
+    fn state_of(last: LastOpen<MemStore>) -> Option<Vec<u8>> {
+        last.into_store()
+            .and_then(|store| store.get("last-open").map(<[u8]>::to_vec))
+    }
+
+    #[test]
+    fn the_document_open_at_the_end_is_opened_at_the_next_launch() {
+        let mut docs = docs();
+        let (mut app, mut last, line) = launch(MemStore::new(), &mut docs);
+        assert_eq!(line, "[DOC ] state last=- source=none\n");
+        assert_eq!(open_name(&app), None);
+        // Nothing open: nothing to record.
+        last.note(&app);
+        app.open(name("b.txt"), &mut docs);
+        last.note(&app);
+        last.note(&app);
+        app.open(name("a.txt"), &mut docs);
+        last.note(&app);
+        let state = state_of(last).unwrap();
+        assert_eq!(state, b"a.txt");
+
+        let mut stored = MemStore::new();
+        stored.write(LAST_OPEN, &state).unwrap();
+        let (app, mut last, line) = launch(stored, &mut docs);
+        assert_eq!(line, "[DOC ] state last=a.txt source=restored\n");
+        assert_eq!(open_name(&app).as_deref(), Some("a.txt"));
+        assert_eq!(app.editor().bytes(), b"alpha\n");
+        // Restoring is not a change: no write.
+        last.note(&app);
+        assert_eq!(last.into_store().unwrap().writes, 1);
+    }
+
+    #[test]
+    fn a_name_the_folder_no_longer_has_is_ignored() {
+        let mut docs = docs();
+        let mut stored = MemStore::new();
+        stored.write(LAST_OPEN, b"gone.txt").unwrap();
+        let (app, last, line) = launch(stored, &mut docs);
+        assert_eq!(line, "[DOC ] state last=gone.txt source=none\n");
+        assert_eq!(open_name(&app), None);
+        assert!(app.notice().is_none());
+        assert_eq!(state_of(last).unwrap(), b"gone.txt");
+    }
+
+    #[test]
+    fn bytes_that_are_not_a_name_are_cleared() {
+        let long = [b'x'; 28];
+        for bad in [&b"a/b"[..], b"..", b"a\0b", &long[..], &[b'y'; 200][..]] {
+            let mut docs = docs();
+            let mut stored = MemStore::new();
+            stored.write(LAST_OPEN, bad).unwrap();
+            let (app, last, line) = launch(stored, &mut docs);
+            assert_eq!(line, "[DOC ] state last=- source=none\n", "{bad:?}");
+            assert_eq!(open_name(&app), None);
+            assert_eq!(state_of(last).unwrap(), b"", "{bad:?}");
+        }
+        // An empty file is no last document, left as it is.
+        let mut docs = docs();
+        let mut stored = MemStore::new();
+        stored.write(LAST_OPEN, b"").unwrap();
+        let (_, last, line) = launch(stored, &mut docs);
+        assert_eq!(line, "[DOC ] state last=- source=none\n");
+        assert_eq!(last.into_store().unwrap().writes, 1);
+    }
+
+    #[test]
+    fn a_storage_failure_turns_the_feature_off_quietly() {
+        let mut docs = docs();
+        let mut failing = MemStore::new();
+        failing.fail_next(Op::Read, Error::Failed(STATUS_EIO));
+        let (mut app, mut last, line) = launch(failing, &mut docs);
+        assert_eq!(line, "[DOC ] state last=- source=off\n");
+        assert!(!last.is_on());
+        app.open(name("a.txt"), &mut docs);
+        last.note(&app);
+        assert!(app.take_lines().iter().all(|l| !l.contains("error")));
+        assert!(app.notice().is_none());
+
+        // A failed write turns it off too, and nothing is retried.
+        let mut full = MemStore::new();
+        full.fail_next(Op::Write, Error::Failed(STATUS_ENOSPC));
+        let (mut app, mut last, _) = launch(full, &mut docs);
+        app.open(name("b.txt"), &mut docs);
+        last.note(&app);
+        assert!(!last.is_on());
+        app.open(name("a.txt"), &mut docs);
+        last.note(&app);
+        assert!(last.into_store().is_none());
+
+        // Without the grant there is no store at all.
+        let mut app = App::new(SMALL);
+        app.refresh(&mut docs);
+        let mut off: LastOpen<MemStore> = LastOpen::new(None);
+        assert_eq!(
+            off.restore(&mut app, &mut docs).as_str(),
+            "[DOC ] state last=- source=off\n"
+        );
+    }
+
+    #[test]
+    fn the_state_line_fits_one_console_message() {
+        let longest = "n".repeat(clean_slate_native_abi::directory::DIRECTORY_NAME_MAX);
+        let mut docs = MemStore::with(&[(longest.as_str(), b"x")]);
+        let mut stored = MemStore::new();
+        stored.write(LAST_OPEN, longest.as_bytes()).unwrap();
+        let (_, _, line) = launch(stored, &mut docs);
+        assert!(line.ends_with(" source=restored\n"), "{line}");
+        assert!(line.len() <= CONSOLE_LINE_BYTES, "{}", line.len());
+    }
+
+    /// Over the runtime's object store: the state directory from the launch page, created on
+    /// the first launch, and read back by the next.
+    #[test]
+    fn the_state_directory_from_the_launch_page_keeps_it_across_launches() {
+        use clean_slate_native_abi::desktop::{
+            DesktopLaunchPage, NO_APP_STATE, NO_CONSOLE, NO_HOME,
+        };
+        use clean_slate_native_abi::directory::app_state_directory_id;
+        let state_id = app_state_directory_id(0x5305);
+        let page = DesktopLaunchPage {
+            self_pid: 9,
+            graphics_resource_id: 0x5300,
+            console_handle: NO_CONSOLE,
+            flags: 0,
+            tier: 0,
+            home_handle: NO_HOME,
+            home_directory_id: NO_HOME,
+            state_handle: 0x4A,
+            state_directory_id: state_id,
+        };
+        let dir = clean_slate_runtime::storage::app_state(&page).unwrap();
+        let mut sys = FakeKernel::new();
+        sys.grant_directory(0x4A, state_id);
+        let mut store = DocStore::new(sys, dir);
+        assert_eq!(store.ensure(), Ok(true));
+        let mut docs = docs();
+        let mut app = App::new(SMALL);
+        app.refresh(&mut docs);
+        let mut last = LastOpen::new(Some(store));
+        last.restore(&mut app, &mut docs);
+        app.open(name("b.txt"), &mut docs);
+        last.note(&app);
+        let mut store = last.into_store().unwrap();
+        assert_eq!(store.ensure(), Ok(false));
+
+        let mut app = App::new(SMALL);
+        app.refresh(&mut docs);
+        let mut last = LastOpen::new(Some(store));
+        assert_eq!(
+            last.restore(&mut app, &mut docs).as_str(),
+            "[DOC ] state last=b.txt source=restored\n"
+        );
+        assert_eq!(open_name(&app).as_deref(), Some("b.txt"));
+        // Without a grant the launch page gives no state directory.
+        let none = DesktopLaunchPage {
+            state_handle: NO_APP_STATE,
+            state_directory_id: NO_APP_STATE,
+            ..page
+        };
+        assert_eq!(clean_slate_runtime::storage::app_state(&none), None);
+    }
+}

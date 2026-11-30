@@ -4,18 +4,22 @@
 //! Three boots on one lane-owned disk:
 //!
 //! 1. **Write**: a click on the rail's Documents slot starts the app. It passes its launch
-//!    audit (console, graphics and the Documents folder, no network) and lists no files. A
+//!    audit (console, graphics, the Documents folder and its own state directory, no network),
+//!    has no last open document (`[DOC ] state last=- source=none`) and lists no files. A
 //!    click on New makes `Untitled`; two lines typed on the keyboard and Ctrl-S save it, and a
 //!    screendump of the window matches the host render of the same state. The serial shell
 //!    (the native shell) then writes `private.txt` in home, outside Documents, and
 //!    `cat Documents/Untitled` prints both lines.
 //! 2. **Reopen**: on the same disk, `ls` in the serial shell still lists `private.txt`, but
-//!    Documents lists one file: its directory capability does not reach the rest of home. A
-//!    click opens the file and the window matches the host render. A line typed and not saved
-//!    leaves the buffer dirty, and a click on the rail's Shutdown makes the app save it aside
-//!    (`[DOC ] stop saved=1`) before the guest powers off.
-//! 3. **Recovery**: Documents lists `Untitled` and `Untitled.unsaved` as the host renders them,
-//!    and the recovery file opens with the unsaved text's byte count.
+//!    Documents lists one file: its directory capability does not reach the rest of home. The
+//!    app opens `Untitled` again by itself, the last document open before the reboot, read
+//!    from its state directory (#464, `[DOC ] state last=Untitled source=restored`); a click
+//!    on its row changes nothing, and the window matches the host render. A line typed and
+//!    not saved leaves the buffer dirty, and a click on the rail's Shutdown makes the app save
+//!    it aside (`[DOC ] stop saved=1`) before the guest powers off.
+//! 3. **Recovery**: Documents lists `Untitled` and `Untitled.unsaved`, with `Untitled` open
+//!    again, as the host renders them, and the recovery file opens with the unsaved text's
+//!    byte count.
 
 use std::path::Path;
 use std::time::Duration;
@@ -117,12 +121,18 @@ fn ready_files(segment: &str, pid: u64) -> Result<u64, String> {
 }
 
 /// The launch audit's line for Documents names exactly the authority #412 gives it: its
-/// console, the graphics client role and the Documents folder (a directory grant counts under
-/// `tmp-objects`), and nothing on the network.
+/// console, the graphics client role, the Documents folder and (#464) its own state
+/// directory (two directory records, counted under `tmp-objects`), and nothing on the network.
 fn check_authority(segment: &str, pid: u64) -> Result<(), String> {
     let prefix = format!("[SVC ] authority service={DOCUMENTS} pid={pid} ");
     let (_, rest) = whole_line(segment, &prefix).ok_or_else(|| format!("no {prefix:?}"))?;
     let rest = format!(" {rest}");
+    let directories = number(&rest, "tmp-objects")?;
+    if directories != 2 {
+        return Err(format!(
+            "Documents' launch audit: tmp-objects={directories}, expected 2 (its folder and its state): {rest:?}"
+        ));
+    }
     for (key, want) in [
         ("console", true),
         ("gfx-client", true),
@@ -194,6 +204,18 @@ fn check_stop(segment: &str, pid: u64, draft: bool) -> Result<(), String> {
     }
 }
 
+/// #464: what Documents `pid` restored from its state directory at launch:
+/// `[DOC ] state {want}`.
+fn check_state(segment: &str, pid: u64, want: &str) -> Result<(), String> {
+    match doc_line(segment, pid, "state ").as_deref() {
+        Some(got) if got == want => Ok(()),
+        Some(other) => Err(format!(
+            "Documents pid={pid} state {other:?}, expected {want:?}"
+        )),
+        None => Err(format!("no \"[DOC ] state\" from Documents pid={pid}")),
+    }
+}
+
 /// A file named `name` in the serial shell's `ls`: a line ending in ` name`.
 fn listed_by_shell(segment: &str, shell: u64, name: &str) -> Result<(), String> {
     let prefix = format!("[CON ] pid={shell}: ");
@@ -224,9 +246,9 @@ fn motion(at: Point) -> Event {
 enum Shown {
     /// Boot 1: New, the two lines typed and saved, the pointer on New.
     Saved,
-    /// Boot 2: the saved file opened from the list, the pointer on its row.
+    /// Boot 2: the saved file open again (#464), the pointer on its row.
     Reopened,
-    /// Boot 3: both files listed, nothing open, the pointer outside the window.
+    /// Boot 3: both files listed, the saved file open again, the pointer outside the window.
     Recovered,
 }
 
@@ -253,10 +275,10 @@ fn host_app(shown: Shown) -> App {
             assert!(app.save(&mut store), "the host save");
         }
         Shown::Reopened => {
-            app.event(&motion(center(row_rect(0))), &mut store);
             app.open(Name::new(NAME.as_bytes()), &mut store);
+            app.event(&motion(center(row_rect(0))), &mut store);
         }
-        Shown::Recovered => {}
+        Shown::Recovered => app.open(Name::new(NAME.as_bytes()), &mut store),
     }
     app.take_lines();
     app
@@ -481,6 +503,9 @@ fn write(disk: &Path, fixture_port: u16) -> Result<(), XtaskError> {
 
     println!("\n[SDC ] step: open Documents from the rail");
     let (documents, origin) = lane.open_documents(0)?;
+    if let Err(error) = check_state(&lane.session.transcript(), documents, "last=- source=none") {
+        return lane.session.fail(error);
+    }
 
     println!("\n[SDC ] step: New");
     lane.session.mark();
@@ -545,15 +570,22 @@ fn reopen(disk: &Path, fixture_port: u16) -> Result<(), XtaskError> {
     println!("\n[SDC ] step: Documents lists only its own folder");
     let (documents, origin) = lane.open_documents(1)?;
 
-    println!("\n[SDC ] step: open {NAME}");
-    lane.session.mark();
-    let mark = lane.session.offset();
-    lane.click_documents(origin, center(row_rect(0)))?;
-    lane.session.mark_at(mark);
+    println!("\n[SDC ] step: {NAME}, the last document open before the reboot, is open again");
     let bytes = saved_text().len();
-    lane.session.wait("open", STEP_TIMEOUT, &mut |segment| {
-        check_named(segment, documents, "open", NAME, bytes)
-    })?;
+    let transcript = lane.session.transcript();
+    if let Err(error) = check_state(
+        &transcript,
+        documents,
+        &format!("last={NAME} source=restored"),
+    )
+    .and_then(|()| check_named(&transcript, documents, "open", NAME, bytes))
+    {
+        return lane.session.fail(error);
+    }
+    println!("\n[SDC ] Documents pid={documents} restored {NAME} from its state directory");
+    // The open file's row: a click there changes nothing, and puts the pointer where the host
+    // render has it.
+    lane.click_documents(origin, center(row_rect(0)))?;
     lane.compare("reopened", origin, Shown::Reopened)?;
 
     println!("\n[SDC ] step: a line typed and not saved");
@@ -621,7 +653,7 @@ mod tests {
         format!(
             "[IPC ] console pid=7: [SHELL] rail start=documents\n\
              [SVC ] launch service={DOCUMENTS} pid={DOC} gen=1\n\
-             [SVC ] authority service={DOCUMENTS} pid={DOC} lifecycle-control=0 console=1 block-device=0 object-service=0 network=0 net-client=0 net-client-entitlement=0 tmp-objects=1 gfx-serve=0 gfx-shell=0 gfx-client=1 display=0 input=0 audit-read=0 audit-store=0 con-serve=0 con-device=0 con-client=1 launch-serve=0 launch-client=0 power=0 observe=0 ledger-serve=0 ledger-read=0 ledger-names=0 other=0 revoked=0 allowance=0 outside=0 matches-manifest=1\n\
+             [SVC ] authority service={DOCUMENTS} pid={DOC} lifecycle-control=0 console=1 block-device=0 object-service=0 network=0 net-client=0 net-client-entitlement=0 tmp-objects=2 gfx-serve=0 gfx-shell=0 gfx-client=1 display=0 input=0 audit-read=0 audit-store=0 con-serve=0 con-device=0 con-client=1 launch-serve=0 launch-client=0 power=0 observe=0 ledger-serve=0 ledger-read=0 ledger-names=0 other=0 revoked=0 allowance=0 outside=0 matches-manifest=1\n\
              [IPC ] console pid={DOC}: [DOC ] start\n\
              [IPC ] console pid={DOC}: [DOC ] ready files={files}\n"
         )
@@ -638,7 +670,11 @@ mod tests {
         assert!(check_started(&networked, 0)
             .unwrap_err()
             .contains("net-client=1"));
-        let no_folder = started(0).replace("tmp-objects=1", "tmp-objects=0");
+        let no_state = started(0).replace("tmp-objects=2", "tmp-objects=1");
+        assert!(check_started(&no_state, 0)
+            .unwrap_err()
+            .contains("tmp-objects=1"));
+        let no_folder = started(0).replace("tmp-objects=2", "tmp-objects=0");
         assert!(check_started(&no_folder, 0).is_err());
         let audit = started(0).replace("matches-manifest=1", "matches-manifest=0");
         assert!(check_started(&audit, 0).is_err());
@@ -653,6 +689,19 @@ mod tests {
         assert!(check_named(&saved, DOC + 1, "saved", NAME, 35).is_err());
         assert!(check_named(&saved, DOC, "saved", RECOVERY, 35).is_err());
         assert!(check_named(&saved, DOC, "open", NAME, 35).is_err());
+    }
+
+    /// #464: the state line names what was restored, from this Documents only.
+    #[test]
+    fn the_state_line_must_say_what_was_restored() {
+        let restored =
+            format!("[IPC ] console pid={DOC}: [DOC ] state last={NAME} source=restored\n");
+        let want = format!("last={NAME} source=restored");
+        assert_eq!(check_state(&restored, DOC, &want), Ok(()));
+        assert!(check_state(&restored, DOC + 1, &want).is_err());
+        assert!(check_state(&restored, DOC, "last=- source=none").is_err());
+        let none = format!("[IPC ] console pid={DOC}: [DOC ] state last={NAME} source=none\n");
+        assert!(check_state(&none, DOC, &want).is_err());
     }
 
     #[test]
@@ -710,7 +759,10 @@ mod tests {
         assert!(reopened.notice().is_none());
         let recovered = host_app(Shown::Recovered);
         assert_eq!(recovered.files().len(), 2);
-        assert!(recovered.open_file().is_none());
+        assert_eq!(
+            recovered.open_file().map(|f| f.name.display().to_owned()),
+            Some(NAME.to_owned())
+        );
         for shown in [Shown::Saved, Shown::Reopened, Shown::Recovered] {
             assert!(host_render(shown).iter().any(|&byte| byte != 0));
         }

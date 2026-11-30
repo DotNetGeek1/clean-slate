@@ -417,8 +417,7 @@ fn expected_audit(service: u32, pid: u64) -> String {
         return expected_shell_authority(pid);
     }
     // The terminal's shell holds what the serial shell does and the terminal what the app
-    // does, each with its console record in the session's role (#311); the terminal also
-    // holds its own state directory (#464), counted with the directory records.
+    // does, each with its console record in the session's role (#311).
     if service == TERMINAL_SHELL {
         return expected_shell_authority(pid).replacen(
             &format!("service={SHELL} "),
@@ -427,13 +426,11 @@ fn expected_audit(service: u32, pid: u64) -> String {
         );
     }
     if service == TERMINAL {
-        return expected_audit(APP, pid)
-            .replacen(
-                &format!("service={APP} "),
-                &format!("service={TERMINAL} "),
-                1,
-            )
-            .replacen(" tmp-objects=0 ", " tmp-objects=1 ", 1);
+        return expected_audit(APP, pid).replacen(
+            &format!("service={APP} "),
+            &format!("service={TERMINAL} "),
+            1,
+        );
     }
     if service == AUDIT {
         return expected_audit_authority(pid);
@@ -1689,9 +1686,7 @@ mod tests {
     fn the_terminal_rows_hold_what_the_app_and_the_serial_shell_hold() {
         assert_eq!(
             expected_audit(TERMINAL, 11),
-            expected_audit(APP, 11)
-                .replace("service=21250 ", "service=21251 ")
-                .replace(" tmp-objects=0 ", " tmp-objects=1 ")
+            expected_audit(APP, 11).replace("service=21250 ", "service=21251 ")
         );
         assert_eq!(
             expected_audit(TERMINAL_SHELL, 10),
