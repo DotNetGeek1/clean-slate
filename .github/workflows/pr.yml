@@ -23,6 +23,7 @@ on:
       - "storage-probe/**"
       - "net-probe/**"
       - "programs/**"
+      - "hostile/**"
       - "console/**"
       - "port/**"
       - "runtime/**"
@@ -68,6 +69,7 @@ on:
       - "storage-probe/**"
       - "net-probe/**"
       - "programs/**"
+      - "hostile/**"
       - "console/**"
       - "port/**"
       - "runtime/**"
@@ -204,6 +206,8 @@ jobs:
         run: cargo clippy -p clean-slate-net-probe --all-targets -- -D warnings
       - name: Clippy (programs)
         run: cargo clippy -p clean-slate-programs --all-targets -- -D warnings
+      - name: Clippy (hostile)
+        run: cargo clippy -p clean-slate-hostile --all-targets -- -D warnings
 
       - name: Clippy (desktop-shell)
         run: cargo clippy -p clean-slate-desktop-shell --all-targets -- -D warnings
@@ -277,6 +281,7 @@ jobs:
           cargo clippy -p clean-slate-storage-probe --bin clean-slate-storage-probe-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,compiler_builtins --release -- -D warnings
           cargo clippy -p clean-slate-net-probe --bin clean-slate-net-probe-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,compiler_builtins --release -- -D warnings
           cargo clippy -p clean-slate-programs --bin clean-slate-hello-userspace --bin clean-slate-spawn-probe-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,compiler_builtins --release -- -D warnings
+          cargo clippy -p clean-slate-hostile --bin clean-slate-hostile-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,compiler_builtins --release -- -D warnings
           cargo clippy -p clean-slate-desktop-shell --bin clean-slate-desktop-shell-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins --release -- -D warnings
           cargo clippy -p clean-slate-store --bin clean-slate-storage-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins --release -- -D warnings
           cargo clippy -p clean-slate-net-service --bin clean-slate-network-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins --release -- -D warnings
@@ -315,6 +320,7 @@ jobs:
           cargo build -p clean-slate-storage-probe --bin clean-slate-storage-probe-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,compiler_builtins --release
           cargo build -p clean-slate-net-probe --bin clean-slate-net-probe-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,compiler_builtins --release
           cargo build -p clean-slate-programs --bin clean-slate-hello-userspace --bin clean-slate-spawn-probe-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,compiler_builtins --release
+          cargo build -p clean-slate-hostile --bin clean-slate-hostile-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,compiler_builtins --release
 
       # Every kernel feature set xtask builds needs a line here: `cargo test -p xtask` fails
       # (ci_coverage) when one is missing.
@@ -457,6 +463,7 @@ jobs:
           cargo test -p clean-slate-storage-probe
           cargo test -p clean-slate-net-probe
           cargo test -p clean-slate-programs
+          cargo test -p clean-slate-hostile
           cargo test -p clean-slate-desktop-shell
           cargo test -p clean-slate-linux-abi
           cargo test -p clean-slate-elf

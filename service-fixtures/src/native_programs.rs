@@ -12,6 +12,8 @@ use clean_slate_native_abi::spawn::valid_program_name;
 pub enum ProgramImage {
     /// `clean-slate-hello-userspace`: prints its arguments, then exits (#389 demo).
     Hello,
+    /// `clean-slate-hostile-userspace`: the #477 hostile fixture.
+    Hostile,
 }
 
 /// One program the kernel may start for a caller.
@@ -35,7 +37,21 @@ pub const HELLO_PROGRAM: NativeProgram = NativeProgram {
     memory_pages: 0,
 };
 
-pub const NATIVE_PROGRAMS: &[NativeProgram] = &[HELLO_PROGRAM];
+/// `hostile <attempt>` (#477): a program that behaves like a compromised app. It reaches for
+/// the network, other services' ports, the home directory, kernel and peer memory and
+/// handles it was never given, and says on its console what each attempt got
+/// (`clean_slate_hostile`). It is never started at boot: only a caller with the spawn grant
+/// starts it, and the native shell passes on its console alone. No memory budget, so
+/// nothing of its own is mapped in the native memory window its `memory-peer` attempt reads.
+/// Its stack holds the runtime's TCP receive buffer (4 KiB).
+pub const HOSTILE_PROGRAM: NativeProgram = NativeProgram {
+    name: "hostile",
+    image: ProgramImage::Hostile,
+    stack_pages: 8,
+    memory_pages: 0,
+};
+
+pub const NATIVE_PROGRAMS: &[NativeProgram] = &[HELLO_PROGRAM, HOSTILE_PROGRAM];
 
 const _: () = assert!(validate_programs(NATIVE_PROGRAMS));
 
@@ -90,6 +106,13 @@ mod tests {
         assert_eq!(find_program(b"Hello"), None);
         assert_eq!(find_program(b"hell"), None);
         assert_eq!(find_program(b""), None);
+    }
+
+    #[test]
+    fn hostile_is_in_the_table_with_no_memory_budget() {
+        assert_eq!(find_program(b"hostile"), Some(&HOSTILE_PROGRAM));
+        assert_eq!(HOSTILE_PROGRAM.image, ProgramImage::Hostile);
+        assert_eq!(HOSTILE_PROGRAM.memory_pages, 0);
     }
 
     #[test]

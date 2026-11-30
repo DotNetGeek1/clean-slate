@@ -4017,6 +4017,7 @@ fn ensure_embedded_service_programs() -> Result<(), XtaskError> {
     build_desktop_userspace()?;
     // #389: the native program table's images, embedded with native spawn.
     build_native_userspace_bin("clean-slate-programs", "clean-slate-hello-userspace")?;
+    build_native_userspace_bin("clean-slate-hostile", "clean-slate-hostile-userspace")?;
     Ok(())
 }
 
