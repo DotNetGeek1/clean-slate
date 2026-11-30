@@ -438,6 +438,41 @@ mod tests {
         assert_eq!(h.reported, vec![(SHELL, HOME, FileAccess::Read)]);
     }
 
+    /// #464: an app's own state directory holds no user file, so nothing an app does in it,
+    /// creating, writing, reading or deleting, is recorded, while the same app's home access
+    /// still is.
+    #[test]
+    fn an_apps_own_state_is_never_recorded() {
+        use clean_slate_native_abi::directory::app_state_directory_id;
+        let state = app_state_directory_id(0x5303);
+        let mut h = Harness::new();
+        let mut table = DirectoryTable::empty();
+        table.create_at(0, b"settings").unwrap();
+        let bytes = table.encode();
+        for (op, object, payload) in [
+            (OBJECT_OP_WRITE_AT, state, &bytes[..]),
+            (OBJECT_OP_WRITE_AT, state + 1, b"scrollback=1000\n"),
+            (OBJECT_OP_COMMIT, state, &[]),
+            (OBJECT_OP_READ_AT, state, &[0; 512]),
+            (OBJECT_OP_READ_AT, state + 1, &[0; 16]),
+            (OBJECT_OP_TRUNCATE, state + 1, &[]),
+            (OBJECT_OP_DELETE, state + 1, &[]),
+        ] {
+            assert_eq!(
+                h.run(EDITOR, state, op, object, 0, payload),
+                OBJECT_STATUS_OK,
+                "op {op}"
+            );
+        }
+        assert!(h.reported.is_empty(), "{:?}", h.reported);
+        assert!(h.ledger.entries().is_empty());
+        assert_eq!(
+            h.home(EDITOR, OBJECT_OP_WRITE, FILE, b"hello"),
+            OBJECT_STATUS_OK
+        );
+        assert_eq!(h.reported, vec![(EDITOR, FILE, FileAccess::Write)]);
+    }
+
     /// #414: the home capability reaches the Documents folder's table and files, and a
     /// Documents capability reaches them on its own; both are recorded.
     #[test]

@@ -1571,6 +1571,29 @@ mod tests {
         assert_eq!(queue.access_facts(plain, 9, FileAccess::Read), None);
     }
 
+    /// #464: an app's access to its own state directory is never a user-file access: the
+    /// storage service may record nothing for it, a table write included.
+    #[test]
+    fn app_state_requests_are_not_ledgered() {
+        let state = directory::app_state_directory_id(0x5303);
+        let entry = directory::entry_object_id(state, 0);
+        let mut queue = ObjectRequestQueue::new();
+        let client = HolderId(3);
+        let read = queue.submit(client, OBJECT_OP_READ, entry, 0, &[]).unwrap();
+        queue.set_origin(read, 0x5303, state);
+        let table = queue
+            .submit_at(client, OBJECT_OP_WRITE_AT, state, 0, 0, &[0; 4])
+            .unwrap();
+        queue.set_origin(table, 0x5303, state);
+        assert_eq!(queue.service_next().unwrap().directory, state);
+        assert_eq!(queue.access_facts(read, entry, FileAccess::Read), None);
+        queue.service_next().unwrap();
+        for mode in [FileAccess::Write, FileAccess::Create, FileAccess::Rename] {
+            assert_eq!(queue.access_facts(table, state, mode), None);
+            assert_eq!(queue.access_facts(table, entry, mode), None);
+        }
+    }
+
     #[test]
     fn a_file_access_event_is_an_access_record_charged_to_the_client() {
         let facts = AccessFacts {
@@ -1819,6 +1842,103 @@ mod tests {
             ),
             Err(CapabilityError::WrongResource)
         );
+    }
+
+    /// #464: two rows holding `Grant::AppState` each get root `READ | WRITE | DIRECTORY` on
+    /// their own state directory, the one their row id keys. Neither reaches the other's
+    /// table or entries through its own capability, and neither can use the other's handle:
+    /// the capability is the holder's, so naming the other's directory id gets nowhere.
+    #[test]
+    fn two_apps_state_directories_cannot_reach_each_other() {
+        use clean_slate_service_fixtures::manifest::{
+            Grant, DOCUMENTS_SERVICE_SPEC, MONITOR_SERVICE_SPEC,
+        };
+        use directory::{entry_object_id, DIRECTORY_MAX_ENTRIES};
+        let rights = Rights::READ.union(Rights::WRITE).union(Rights::DIRECTORY);
+        let mut monitor_row = MONITOR_SERVICE_SPEC;
+        monitor_row.grants = &[Grant::Console, Grant::GraphicsAppRole, Grant::AppState];
+        let documents_dir = DOCUMENTS_SERVICE_SPEC.app_state_directory().unwrap();
+        let monitor_dir = monitor_row.app_state_directory().unwrap();
+        assert_ne!(documents_dir, monitor_dir);
+
+        let mut table = CapabilityTable::<8>::new();
+        let (documents, monitor) = (HolderId(9), HolderId(10));
+        let grant = |table: &mut CapabilityTable<8>, holder, id| {
+            table
+                .grant(
+                    holder,
+                    ResourceRef::object(id),
+                    rights,
+                    Provenance::root(holder),
+                )
+                .unwrap()
+                .encode()
+        };
+        let documents_handle = grant(&mut table, documents, documents_dir);
+        let monitor_handle = grant(&mut table, monitor, monitor_dir);
+        let unbound = Ok(clean_slate_service_fixtures::OBJECT_EPOCH_UNBOUND);
+        for (holder, handle, own, other) in [
+            (documents, documents_handle, documents_dir, monitor_dir),
+            (monitor, monitor_handle, monitor_dir, documents_dir),
+        ] {
+            let record = table
+                .authorize_class(
+                    holder,
+                    CapabilityHandle::decode(handle).unwrap(),
+                    ResourceClass::PersistentObject,
+                    Rights::READ,
+                )
+                .unwrap();
+            // Its own table and every entry.
+            assert_eq!(
+                object_epoch(record.resource, record.rights, own),
+                Ok(record.resource.instance_generation)
+            );
+            for slot in 0..DIRECTORY_MAX_ENTRIES {
+                assert_eq!(
+                    object_epoch(record.resource, record.rights, entry_object_id(own, slot)),
+                    unbound
+                );
+            }
+            // Nothing of the other app's, nor of home or Documents.
+            for refused in [
+                other,
+                entry_object_id(other, 0),
+                entry_object_id(other, DIRECTORY_MAX_ENTRIES - 1),
+                directory::HOME_DIRECTORY_ID,
+                directory::DOCUMENTS_DIRECTORY_ID + 1,
+            ] {
+                assert_eq!(
+                    object_epoch(record.resource, record.rights, refused),
+                    Err(CapabilityError::WrongResource),
+                    "{refused:#x}"
+                );
+            }
+            assert!(directory::app_state_directory_of(other) != Some(own));
+        }
+        // The other app's handle is not a capability of this holder.
+        for (holder, foreign) in [(documents, monitor_handle), (monitor, documents_handle)] {
+            assert!(table
+                .authorize_class(
+                    holder,
+                    CapabilityHandle::decode(foreign).unwrap(),
+                    ResourceClass::PersistentObject,
+                    Rights::READ,
+                )
+                .is_err());
+        }
+        // Nor does a holder without the grant reach either directory.
+        let stranger = HolderId(11);
+        for handle in [documents_handle, monitor_handle] {
+            assert!(table
+                .authorize_class(
+                    stranger,
+                    CapabilityHandle::decode(handle).unwrap(),
+                    ResourceClass::PersistentObject,
+                    Rights::READ,
+                )
+                .is_err());
+        }
     }
 
     fn buffer_id(slot: u16) -> SharedBufferId {

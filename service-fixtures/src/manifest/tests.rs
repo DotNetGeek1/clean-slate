@@ -794,6 +794,122 @@ fn terminal_rows_hold_the_session_grants() {
     assert_eq!(*terminal.depends_on.last().unwrap(), PLAYGROUND_SERVICE_ID);
 }
 
+/// Init registers each row's `depends_on` in a fixed-size edge list; a row listing more fails
+/// the whole manifest's registration at boot.
+#[test]
+fn every_row_fits_inits_dependency_list() {
+    use clean_slate_service_lifecycle::MAX_INLINE_DEPENDENCIES;
+    for manifest in [
+        SYSTEM_MANIFEST,
+        BUSYBOX_SYSTEM_MANIFEST,
+        SYSTEM_DESKTOP_MANIFEST,
+        BUSYBOX_DESKTOP_MANIFEST,
+        SYSTEM_TERMINAL_DESKTOP_MANIFEST,
+        BUSYBOX_TERMINAL_DESKTOP_MANIFEST,
+    ] {
+        for row in manifest {
+            assert!(
+                row.depends_on.len() <= MAX_INLINE_DEPENDENCIES,
+                "{:#x}",
+                row.id.0
+            );
+        }
+    }
+}
+
+/// #464: `Grant::AppState` is for the graphics apps, needs the object service, may sit beside
+/// a directory grant, and names a directory keyed by the row's id, so two rows holding it
+/// never share one.
+#[test]
+fn the_app_state_grant_is_the_rows_own_and_needs_the_object_service() {
+    use clean_slate_native_abi::directory::{
+        app_state_directory_id, app_state_directory_of, DOCUMENTS_DIRECTORY_ID, HOME_DIRECTORY_ID,
+    };
+    for image in [
+        ServiceImage::Playground,
+        ServiceImage::Terminal,
+        ServiceImage::Monitor,
+        ServiceImage::Documents,
+    ] {
+        assert!(
+            grant_supported_by_image(Grant::AppState, image),
+            "{image:?}"
+        );
+    }
+    for image in [
+        ServiceImage::LinuxShell,
+        ServiceImage::Storage,
+        ServiceImage::Audit,
+        ServiceImage::Console,
+        ServiceImage::DesktopShell,
+        ServiceImage::Compositor,
+        ServiceImage::NativeShell,
+    ] {
+        assert!(
+            !grant_supported_by_image(Grant::AppState, image),
+            "{image:?}"
+        );
+    }
+    // Not a directory grant: no fixed table, and no clash with one.
+    assert_eq!(directory_grant_id(Grant::AppState), None);
+    for row in SYSTEM_TERMINAL_DESKTOP_MANIFEST {
+        if let Some(state) = row.app_state_directory() {
+            assert!(!is_directory_grant_table(state));
+            assert_eq!(app_state_directory_of(state), Some(state));
+            assert_ne!(state, HOME_DIRECTORY_ID);
+        }
+    }
+
+    const GRANTS: &[Grant] = &[
+        Grant::Console,
+        Grant::GraphicsAppRole,
+        Grant::ConsoleClient,
+        Grant::DocumentsDirectory,
+        Grant::AppState,
+    ];
+    let mut app = PLAYGROUND_SERVICE_SPEC;
+    app.grants = GRANTS;
+    app.depends_on = &[
+        COMPOSITOR_SERVICE_ID,
+        DESKTOP_SHELL_SERVICE_ID,
+        CONSOLE_SERVICE_ID,
+    ];
+    let base = [
+        STORAGE_SERVICE_SPEC,
+        CONSOLE_SERVICE_SPEC,
+        COMPOSITOR_SERVICE_SPEC,
+        DESKTOP_SHELL_SERVICE_SPEC,
+    ];
+    let manifest = |app: ServiceSpec| {
+        let mut rows = base.to_vec();
+        rows.push(app);
+        validate_manifest(&rows)
+    };
+    let mut state_only = app;
+    state_only.grants = &[Grant::Console, Grant::GraphicsAppRole, Grant::AppState];
+    assert_eq!(
+        manifest(state_only),
+        Err(ManifestError::DirectoryWithoutStorageDependency { row: 4 })
+    );
+    app.depends_on = &[
+        COMPOSITOR_SERVICE_ID,
+        DESKTOP_SHELL_SERVICE_ID,
+        CONSOLE_SERVICE_ID,
+        STORAGE_SERVICE_ID,
+    ];
+    // Beside the Documents grant: the launch page has fields for each.
+    assert_eq!(manifest(app), Ok(()));
+    assert_eq!(
+        app.app_state_directory(),
+        Some(app_state_directory_id(PLAYGROUND_SERVICE_ID.0))
+    );
+    assert_ne!(
+        app.app_state_directory(),
+        DOCUMENTS_SERVICE_SPEC.app_state_directory()
+    );
+    assert_ne!(app.app_state_directory(), Some(DOCUMENTS_DIRECTORY_ID));
+}
+
 /// #380: the task monitor is a rail app init starts only when asked, with the observer
 /// right, the network counters and the network client they need, the ledger reader for its
 /// Access view (#411), and nothing else.
@@ -830,7 +946,8 @@ fn the_monitor_row_is_an_on_request_rail_app_that_observes() {
 }
 
 /// #415: the Documents app is a rail app init starts only when asked, holding the
-/// Documents folder and nothing else of storage, and no network grant.
+/// Documents folder and (#464) its own state directory, nothing else of storage, and no
+/// network grant.
 #[test]
 fn the_documents_row_is_an_on_request_rail_app_with_only_its_folder() {
     let manifests: &[&[ServiceSpec]] = &[
@@ -856,7 +973,14 @@ fn the_documents_row_is_an_on_request_rail_app_with_only_its_folder() {
             Grant::Console,
             Grant::GraphicsAppRole,
             Grant::DocumentsDirectory,
+            Grant::AppState,
         ]
+    );
+    assert_eq!(
+        documents.app_state_directory(),
+        Some(clean_slate_native_abi::directory::app_state_directory_id(
+            DOCUMENTS_SERVICE_ID.0
+        ))
     );
     assert!(!documents.grants(Grant::HomeDirectory));
     assert!(!documents.is_network_client());

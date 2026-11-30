@@ -16,6 +16,20 @@ explicit capabilities
 
 The executable package must not gain ambient access to the user's machine simply because it was launched.
 
+### Private mutable state (#464)
+
+An app keeps its settings and caches in a state directory of its own, apart from the user's files. Its manifest row asks for it with `Grant::AppState`, which the graphics app images may hold (playground, terminal, task monitor, Documents) and which needs the object-service row in `depends_on`:
+
+- **Its own.** The directory is keyed by the app's identity: the manifest row id today, the package name once apps install from disk. Each row has a 16-object block (a name table and 15 entries, the #312 directory format) in a range of its own, `directory::app_state_directory_id(row id)` (`0x0100_0000_0000 + 16 × id`), clear of home, Documents, the audit store and every other row's block. The kernel mints `READ | WRITE | DIRECTORY` on it for that row's instances only, and `directory::covers` keeps one app's capability from reaching another's table or entries, so no other app can open it, whatever id it names.
+- **In the launch page.** The kernel writes the handle and the table id into `DesktopLaunchPage::state_handle` and `state_directory_id` (the page grew from 56 to 72 bytes; fields are only appended, so every earlier offset stays where it was). A row may hold the grant beside a directory grant such as `DocumentsDirectory`: each has fields of its own.
+- **Typed handle.** `clean_slate_runtime::storage::app_state(&page)` gives a `storage::Directory`, or `None` without the grant. Call `ensure` once at start: the directory exists from the app's first launch, like Documents. Then `create`, `open`, `set_len` and the rest work as on any directory.
+- **Limit.** The directory holds at most `APP_STATE_MAX_BYTES` (64 KiB), its table and every entry together. The storage service refuses a write or truncate that would grow it past that with `ENOSPC`, and stages nothing. The limit is not in the resource snapshot (#379): the kernel does not know an object's size and the snapshot row has no spare field, so reporting it would change the snapshot's layout.
+- **Not ledgered.** An app's reads and writes of its own state are not user-file access, so the privacy ledger does not record them (`directory::is_ledgered`).
+- **Durable.** It survives a restart of the app and a reboot, as any committed directory does.
+- **Needs storage.** A row with `AppState` must depend on the storage service, so init starts it only once storage is ready and blocks or gives it up when storage is down or has given up. Give the grant only to apps that are already useless without storage, never to one that should keep working without a disk (the terminal, the desktop shell).
+
+Documents is the first user (`documents/src/state.rs`): it keeps the name of the last open document in a `last-open` file there, written whenever the open document changes, and on its next launch opens that document again if the Documents folder still has it. It says what it found on serial (`[DOC ] state last=<name> source=restored`, or `last=- source=none`). The state never gets in the way: a read is bounded, bytes that are not a valid name are cleared, a name the folder no longer has is ignored, and a storage failure turns the feature off (`source=off`) with no notice or error line. `cargo xtask test-system-documents` checks that the document open before a reboot is open again after it.
+
 ## Rust target
 
 Today a native app is a `no_std` Rust crate built for `x86_64-unknown-none` with `-Z build-std`. The recipe lives in one host crate, `sdk-build/` (#451), which `xtask`, `kernel/build.rs` and app build scripts all call:
@@ -153,7 +167,7 @@ When the heap refuses an allocation, what happens depends on how the app asked:
 
 `documents/` (#415, epic #412) is the reference native GUI app. Read it for the whole shape of one:
 
-- **Manifest row** (`DOCUMENTS_SERVICE_SPEC`): `Console`, `GraphicsAppRole` and `DocumentsDirectory`, nothing else. The directory grant (#414) puts a `READ | WRITE | DIRECTORY` handle on the Documents folder alone into the launch page (`DesktopLaunchPage::home`), so the app cannot list or open the rest of home. It holds no network grant, and its launch audit says so (`matches-manifest=1`). It is `Start::OnRequest`: the rail starts it.
+- **Manifest row** (`DOCUMENTS_SERVICE_SPEC`): `Console`, `GraphicsAppRole`, `DocumentsDirectory` and `AppState`, nothing else. The directory grant (#414) puts a `READ | WRITE | DIRECTORY` handle on the Documents folder alone into the launch page (`DesktopLaunchPage::home`), so the app cannot list or open the rest of home; `AppState` (#464) adds its own state directory (`DesktopLaunchPage::app_state`), where it keeps the last open document's name. It holds no network grant, and its launch audit says so (`matches-manifest=1`). It is `Start::OnRequest`: the rail starts it.
 - **Library and binary**: everything but the syscalls is a `no_std` library with host tests (`app`, `store`, `document`, `render`, `session`); `src/bin/documents.rs` only reads the launch page, waits on its work set and passes events in. Storage goes through a `Store` trait, so tests run it against an in-memory store (`mem`) and the runtime's fake object store.
 - **UI**: the `ui` crate's tokens, widgets and the text editor (#413). Reference renders (`reference.rs`, `examples/render_reference.rs`, `docs/design/m10-documents-*.png`) and point probes check the layout.
 - **Not losing work**: a failed save (`ENOSPC`, `EIO`) keeps the buffer dirty; switching files, New and the window's close control ask to save, discard or cancel; the stop notice (#374) saves a dirty buffer to `<name>.unsaved` instead of blocking the system stop.

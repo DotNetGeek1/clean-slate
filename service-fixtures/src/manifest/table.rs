@@ -292,9 +292,9 @@ pub enum ManifestError {
     AuditStoreWithoutStorageDependency {
         row: usize,
     },
-    /// A directory grant holder (`Grant::HomeDirectory`, `Grant::DocumentsDirectory`) does not
-    /// list the `Grant::ObjectServiceRole` row in `depends_on` (or no earlier row holds
-    /// `ObjectServiceRole`).
+    /// A directory grant holder (`Grant::HomeDirectory`, `Grant::DocumentsDirectory`) or a
+    /// `Grant::AppState` holder (#464) does not list the `Grant::ObjectServiceRole` row in
+    /// `depends_on` (or no earlier row holds `ObjectServiceRole`).
     DirectoryWithoutStorageDependency {
         row: usize,
     },
@@ -448,7 +448,8 @@ pub const fn validate_manifest(manifest: &[ServiceSpec]) -> Result<(), ManifestE
             {
                 return Err(ManifestError::AuditStoreWithoutStorageDependency { row });
             }
-            if directory_grant_id(spec.grants[grant]).is_some()
+            if (directory_grant_id(spec.grants[grant]).is_some()
+                || matches!(spec.grants[grant], Grant::AppState))
                 && !depends_on_row_granting(manifest, row, Grant::ObjectServiceRole)
             {
                 return Err(ManifestError::DirectoryWithoutStorageDependency { row });
@@ -592,7 +593,8 @@ pub(super) const fn grant_supported_by_image(grant: Grant, image: ServiceImage) 
         // A Linux process cannot make the native call.
         Grant::SystemObserver => !image.is_linux(),
         Grant::HomeDirectory => matches!(image, ServiceImage::NativeShell),
-        Grant::DocumentsDirectory => matches!(
+        // #464: the graphics apps, whose launch page carries the state directory.
+        Grant::DocumentsDirectory | Grant::AppState => matches!(
             image,
             ServiceImage::Playground
                 | ServiceImage::Terminal

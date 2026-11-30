@@ -7,7 +7,8 @@
 //! `<name>.unsaved` and ends it.
 //!
 //! Authority is exactly what its manifest row grants: `Graphics{GFX_CONNECT}`, the console
-//! its lines go to, and `READ | WRITE | DIRECTORY` on the Documents folder alone, plus the
+//! its lines go to, `READ | WRITE | DIRECTORY` on the Documents folder alone, and the same on
+//! its own state directory (#464), where it keeps the last open document's name, plus the
 //! buffers this process allocates. It has no network grant.
 //!
 //! The editor's arena (1.4 MiB) and the file being opened are on the runtime heap (#356),
@@ -26,12 +27,13 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use clean_slate_documents::host::{allocate_buffers, exit_reason, Client};
 use clean_slate_documents::report::ready_line;
+use clean_slate_documents::state::LastOpen;
 use clean_slate_documents::{DocStore, ExitReason, Outcome, Session};
 use clean_slate_native_abi::desktop::{DesktopLaunchPage, DESKTOP_LAUNCH_ADDRESS, NO_CONSOLE};
 use clean_slate_runtime::console::Console;
 use clean_slate_runtime::heap::{exit_out_of_memory, RuntimeHeap};
 use clean_slate_runtime::port::{Wait, WorkSet};
-use clean_slate_runtime::storage::Directory;
+use clean_slate_runtime::storage::{self, Directory};
 use clean_slate_runtime::{process, Error, Kernel};
 use clean_slate_ui::editor::Limits;
 
@@ -81,11 +83,20 @@ fn run(log: &Log, boot: &DesktopLaunchPage, session: &mut Session) -> End {
         log.line("[DOC ] folder created\n");
     }
     session.app_mut().refresh(&mut store);
+    // #464: the last open document, from the app's own state directory; off without it.
+    let state = storage::app_state(boot).and_then(|dir| {
+        let mut state = DocStore::new(Kernel, dir);
+        state.ensure().is_ok().then_some(state)
+    });
+    let mut last = LastOpen::new(state);
+    let line = last.restore(session.app_mut(), &mut store);
+    log.drain(session);
+    log.line(line.as_str());
     let Ok(mut client) = Client::connect(Kernel, boot.graphics_resource_id) else {
         log.line("[DOC ] exit reason=connect\n");
         return End::Session(Outcome::Continue);
     };
-    let end = attached(log, &mut client, &mut store, session);
+    let end = attached(log, &mut client, &mut store, &mut last, session);
     client.shut_down();
     end
 }
@@ -94,6 +105,7 @@ fn attached(
     log: &Log,
     client: &mut Client<Kernel>,
     store: &mut DocStore<Kernel>,
+    last: &mut LastOpen<DocStore<Kernel>>,
     session: &mut Session,
 ) -> End {
     if allocate_buffers(client).is_err() {
@@ -132,6 +144,7 @@ fn attached(
                     Ok(event) => {
                         outcome = session.handle(&event, client, store);
                         log.drain(session);
+                        last.note(session.app());
                         if outcome != Outcome::Continue {
                             break;
                         }

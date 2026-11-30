@@ -38,19 +38,32 @@ pub struct DesktopLaunchPage {
     /// That directory's table object ([`crate::directory::HOME_DIRECTORY_ID`] or
     /// [`crate::directory::DOCUMENTS_DIRECTORY_ID`]), or [`NO_HOME`].
     pub home_directory_id: u64,
+    /// `READ | WRITE | DIRECTORY` handle on the app's own state directory
+    /// (`Grant::AppState`, #464), or [`NO_APP_STATE`]. A row may hold it beside a directory
+    /// grant, so it has fields of its own, appended after the #414 layout.
+    pub state_handle: u64,
+    /// That directory's table object ([`crate::directory::app_state_directory_id`] of the
+    /// row's id), or [`NO_APP_STATE`].
+    pub state_directory_id: u64,
 }
 
 /// Bytes the launch policy writes.
 pub const DESKTOP_LAUNCH_BYTES: usize = core::mem::size_of::<DesktopLaunchPage>();
 
-const _: () = assert!(DESKTOP_LAUNCH_BYTES == 56);
+const _: () = assert!(DESKTOP_LAUNCH_BYTES == 72);
 const _: () = assert!(core::mem::offset_of!(DesktopLaunchPage, graphics_resource_id) == 8);
 const _: () = assert!(core::mem::offset_of!(DesktopLaunchPage, console_handle) == 16);
+// Fields are only appended (#464): every earlier field keeps its offset.
+const _: () = assert!(core::mem::offset_of!(DesktopLaunchPage, home_directory_id) == 48);
+const _: () = assert!(core::mem::offset_of!(DesktopLaunchPage, state_handle) == 56);
+const _: () = assert!(core::mem::offset_of!(DesktopLaunchPage, state_directory_id) == 64);
 
 /// `console_handle` when the launch policy granted no console.
 pub const NO_CONSOLE: u64 = u64::MAX;
 /// `home_handle` and `home_directory_id` when the row holds no directory grant.
 pub const NO_HOME: u64 = u64::MAX;
+/// `state_handle` and `state_directory_id` when the row does not hold `Grant::AppState`.
+pub const NO_APP_STATE: u64 = u64::MAX;
 /// Per-input serial lines (`[APP ] input`, `[APP ] focus`, `[INPT] focus`, `[WIN ] moved`).
 /// Set only by `system-test-hooks`. Lifecycle lines are printed either way (decision D5, #218).
 /// Bit 0 (the retired self-test fault key) is reserved.
@@ -91,6 +104,16 @@ impl DesktopLaunchPage {
             None
         } else {
             Some((self.home_handle, self.home_directory_id))
+        }
+    }
+
+    /// `(handle, table object id)` of the app's own state directory (#464), if the row holds
+    /// `Grant::AppState`.
+    pub const fn app_state(&self) -> Option<(u64, u64)> {
+        if self.state_handle == NO_APP_STATE || self.state_directory_id == NO_APP_STATE {
+            None
+        } else {
+            Some((self.state_handle, self.state_directory_id))
         }
     }
 }
@@ -199,6 +222,8 @@ mod tests {
             tier: LAUNCH_TIER_Q0,
             home_handle: NO_HOME,
             home_directory_id: NO_HOME,
+            state_handle: NO_APP_STATE,
+            state_directory_id: NO_APP_STATE,
         };
         assert!(!page.input_trace());
         assert!(page.is_opaque_tier());
@@ -218,6 +243,16 @@ mod tests {
             home_directory_id: crate::directory::HOME_DIRECTORY_ID,
             ..page
         };
+        assert_eq!(page.home(), Some((0x48, 0x004D_0000)));
+        assert_eq!(page.app_state(), None);
+        // #464: the state directory has fields of its own, beside the directory grant's.
+        let state = crate::directory::app_state_directory_id(0x5303);
+        let page = DesktopLaunchPage {
+            state_handle: 0x4A,
+            state_directory_id: state,
+            ..page
+        };
+        assert_eq!(page.app_state(), Some((0x4A, state)));
         assert_eq!(page.home(), Some((0x48, 0x004D_0000)));
     }
 }
