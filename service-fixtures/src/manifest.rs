@@ -976,6 +976,63 @@ pub const fn find_service(manifest: &[ServiceSpec], id: ServiceId) -> Option<&Se
     None
 }
 
+/// #430: whether a system stop keeps this row until every running row that does not need it
+/// has stopped. The row draining the audit log (`Grant::AuditReader`) is one: the services
+/// that stop after it would otherwise report into a log nobody reads again (the network
+/// service's privacy-ledger close reports, #408, are sent at stop).
+pub fn stops_late(spec: &ServiceSpec) -> bool {
+    spec.grants
+        .iter()
+        .any(|grant| matches!(grant, Grant::AuditReader))
+}
+
+/// Whether row `row` of `rows` needs the row `id`, directly or through the rows it depends on.
+/// `None` entries are rows that are not there.
+pub fn needs(rows: &[Option<&ServiceSpec>], row: usize, id: ServiceId) -> bool {
+    needs_within(rows, row, id, rows.len())
+}
+
+fn needs_within(rows: &[Option<&ServiceSpec>], row: usize, id: ServiceId, depth: usize) -> bool {
+    let Some(spec) = rows.get(row).copied().flatten() else {
+        return false;
+    };
+    spec.depends_on.iter().any(|dependency| {
+        *dependency == id
+            || (depth > 0
+                && rows
+                    .iter()
+                    .position(|other| other.is_some_and(|other| other.id == *dependency))
+                    .is_some_and(|other| needs_within(rows, other, id, depth - 1)))
+    })
+}
+
+/// #373, #430: the row a system stop ends next, among those `left` says are still to stop.
+/// Rows go last first (every row comes after the rows it depends on), except that a row never
+/// stops while a row still left needs it, and a [`stops_late`] row waits until every other row
+/// still left is one it needs. `None` once nothing is left.
+pub fn next_to_stop(rows: &[Option<&ServiceSpec>], left: impl Fn(usize) -> bool) -> Option<usize> {
+    let still = |index: usize| rows[index].is_some() && left(index);
+    let ready = |index: usize| {
+        let Some(spec) = rows[index] else {
+            return false;
+        };
+        let needed = (0..rows.len())
+            .any(|other| other != index && still(other) && needs(rows, other, spec.id));
+        let waiting = stops_late(spec)
+            && (0..rows.len()).any(|other| {
+                other != index
+                    && still(other)
+                    && rows[other].is_some_and(|other| !needs(rows, index, other.id))
+            });
+        !needed && !waiting
+    };
+    (0..rows.len())
+        .rev()
+        .filter(|index| still(*index))
+        .find(|index| ready(*index))
+        .or_else(|| (0..rows.len()).rev().find(|index| still(*index)))
+}
+
 /// Launch grants for `id`. A service the manifest does not declare gets none.
 pub const fn grants_for(manifest: &[ServiceSpec], id: ServiceId) -> &'static [Grant] {
     match find_service(manifest, id) {
@@ -2853,5 +2910,55 @@ mod tests {
         assert_eq!(SYSTEM_SHELL_SPEC.name(), "shell");
         assert_eq!(TERMINAL_SHELL_SPEC.name(), "terminal-shell");
         assert_eq!(PLAYGROUND_SERVICE_SPEC.name(), "playground");
+    }
+
+    /// #430: every row of `manifest` taken by [`next_to_stop`] until none is left.
+    fn stop_order(manifest: &[ServiceSpec]) -> Vec<&'static str> {
+        let rows: Vec<Option<&ServiceSpec>> = manifest.iter().map(Some).collect();
+        let mut done = vec![false; manifest.len()];
+        let mut order = Vec::new();
+        while let Some(index) = next_to_stop(&rows, |index| !done[index]) {
+            done[index] = true;
+            order.push(manifest[index].name());
+        }
+        order
+    }
+
+    #[test]
+    fn the_audit_reader_stops_after_every_row_but_the_storage_it_needs() {
+        assert!(stops_late(&AUDIT_SERVICE_SPEC));
+        assert!(!stops_late(&NETWORK_SERVICE_SPEC));
+        assert_eq!(
+            stop_order(SYSTEM_MANIFEST),
+            ["shell", "console", "network", "audit", "storage"]
+        );
+        let desktop = stop_order(SYSTEM_TERMINAL_DESKTOP_MANIFEST);
+        assert_eq!(desktop.len(), SYSTEM_TERMINAL_DESKTOP_MANIFEST.len());
+        assert_eq!(desktop[0], "documents");
+        assert_eq!(&desktop[desktop.len() - 2..], ["audit", "storage"]);
+    }
+
+    #[test]
+    fn a_row_never_stops_while_a_row_left_needs_it() {
+        let rows: Vec<Option<&ServiceSpec>> = SYSTEM_MANIFEST.iter().map(Some).collect();
+        let audit = rows
+            .iter()
+            .position(|row| row.is_some_and(|row| row.id == AUDIT_SERVICE_ID))
+            .unwrap();
+        let storage = rows
+            .iter()
+            .position(|row| row.is_some_and(|row| row.id == STORAGE_SERVICE_ID))
+            .unwrap();
+        assert!(needs(&rows, audit, STORAGE_SERVICE_ID));
+        assert!(!needs(&rows, storage, AUDIT_SERVICE_ID));
+        // Only audit and storage left: audit goes first, storage waits for it.
+        let left = |index: usize| index == audit || index == storage;
+        assert_eq!(next_to_stop(&rows, left), Some(audit));
+        // Audit alone, or a manifest without it: plain last-first.
+        assert_eq!(next_to_stop(&rows, |index| index == audit), Some(audit));
+        assert_eq!(next_to_stop(&rows, |_| false), None);
+        let mut without = rows.clone();
+        without[audit] = None;
+        assert_eq!(next_to_stop(&without, |_| true), Some(rows.len() - 2));
     }
 }

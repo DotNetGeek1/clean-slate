@@ -5,17 +5,18 @@
 //!
 //! 1. **Activity**: from the serial shell (the native shell), `fetch` the fixture's page,
 //!    `fetch http://10.77.0.50:0/` (outside the shell's policy, so refused), and
-//!    `echo hi > note.txt`. Once the network service has had time to report the fetch's closed
-//!    connection (at most every 10 s), a click on the rail's Shutdown stops every row, so the
-//!    audit service writes its ledger index at stop, and the guest powers QEMU off.
+//!    `echo hi > note.txt`. Then, at once, a click on the rail's Shutdown stops every row: the
+//!    network service reports the fetch's closed connection at its stop, the audit service
+//!    stops after it (#430) and writes its ledger index, and the guest powers QEMU off.
 //! 2. **Read back**: on the same disk, the audit service loads its ledger, and `ledger nsh` in
-//!    the serial shell must list the fixture's destination with one connection, the refused
+//!    the serial shell must list the fixture's destination with one connection and the bytes
+//!    it read, the refused
 //!    destination and `note.txt` written and created. Then the task monitor, opened from the
 //!    rail, sorted by PID, and clicked on the serial shell's row, shows its Access view: the
 //!    monitor reports the same counts, and a screendump shows each section title and the rows
 //!    above exactly as the host renders them (their ages and byte counts aside).
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use clean_slate_capability::{NetDestination, NetTransport, ResourceClass};
 use clean_slate_graphics::{Point, Rect};
@@ -50,8 +51,6 @@ const LANE_TIMEOUT: Duration = Duration::from_secs(600);
 const STEP_TIMEOUT: Duration = Duration::from_secs(60);
 /// Every row gets a stop notice and up to two seconds; they all answer at once in practice.
 const STOP_TIMEOUT: Duration = Duration::from_secs(120);
-/// The network service's per-destination report interval (10 s, #408), a drain, and margin.
-const CLOSE_REPORT_WAIT: Duration = Duration::from_secs(15);
 const ARTIFACTS: &str = "system-ledger";
 const FIRST_LOG: &str = "system-ledger/serial-1.log";
 const SECOND_LOG: &str = "system-ledger/serial-2.log";
@@ -99,6 +98,26 @@ fn check_refused(segment: &str, shell: u64) -> Result<(), String> {
     } else {
         Err(format!(
             "the serial shell pid={shell} has not refused fetch {REFUSED_URL}"
+        ))
+    }
+}
+
+/// The audit service drained a record of the shell's that `what` describes: its line
+/// `[ADT ] #<seq> <shell> <what…>` is in `segment`. The kernel's ring keeps at most 16
+/// records per process between the service's once-a-second drains, so the lane waits for each
+/// record it later reads back before the shell makes more.
+fn drained(segment: &str, shell: u64, what: &[&str]) -> Result<(), String> {
+    let actor = format!(" {shell} ");
+    let found = segment.lines().any(|line| {
+        line.split_once("[ADT ] #").is_some_and(|(_, rest)| {
+            rest.contains(&actor) && what.iter().all(|part| rest.contains(part))
+        })
+    });
+    if found {
+        Ok(())
+    } else {
+        Err(format!(
+            "the audit service has not drained the shell's {what:?} record"
         ))
     }
 }
@@ -160,6 +179,12 @@ fn check_listing(segment: &str, shell: u64) -> Result<(), String> {
     if words.get(1..3) != Some(&["1", "conn"][..]) {
         return Err(format!(
             "ledger nsh: {FIXTURE_DESTINATION} should show one connection: {fixture:?}"
+        ));
+    }
+    // #430: the close reaches the ledger even when it is only reported at stop.
+    if words.get(3) != Some(&"in") || words.get(4).is_none_or(|bytes| *bytes == "0B") {
+        return Err(format!(
+            "ledger nsh: {FIXTURE_DESTINATION} should show the bytes it read: {fixture:?}"
         ));
     }
     if !found
@@ -247,6 +272,8 @@ fn known_rows() -> (FileRow, DestinationRow, RefusalRow) {
         }
         .encode(),
         connections: 1,
+        bytes_in: 120,
+        bytes_out: 80,
         ..DestinationRow::default()
     };
     let refused = RefusalRow {
@@ -263,7 +290,9 @@ fn known_rows() -> (FileRow, DestinationRow, RefusalRow) {
 }
 
 /// The host render of the Access view for the shell's row, and the line index of each section
-/// title: files at 0, then each section after the rows the monitor reported.
+/// title: files at 0, then each section after the rows the monitor reported. Each section holds
+/// as many copies of the known row as the monitor reported rows, so every host line is where
+/// the capture's is (rows are shaded by line parity).
 fn host_access(shell: u64, counts: (usize, usize, usize)) -> (Vec<u8>, [usize; 3]) {
     let (note, fixture, refused) = known_rows();
     let mut access = Access::new(Subject {
@@ -272,9 +301,15 @@ fn host_access(shell: u64, counts: (usize, usize, usize)) -> (Vec<u8>, [usize; 3
         app: u64::from(SHELL_ROW),
     });
     access.begin(None);
-    access.push(LedgerRow::File(note));
-    access.push(LedgerRow::Destination(fixture));
-    access.push(LedgerRow::Refusal(refused));
+    for _ in 0..counts.0 {
+        access.push(LedgerRow::File(note));
+    }
+    for _ in 0..counts.1 {
+        access.push(LedgerRow::Destination(fixture));
+    }
+    for _ in 0..counts.2 {
+        access.push(LedgerRow::Refusal(refused));
+    }
     access.finish();
     let layout = buffer_layout().expect("the monitor's layout");
     let mut pixels = vec![0u8; layout.byte_len() as usize];
@@ -344,17 +379,8 @@ fn check_access_capture(
         if title >= clean_slate_monitor::table::MAX_ROWS {
             continue;
         }
-        // The host render has its titles at 0, 2 and 4 (one row each).
-        let host_title = section * 2;
         let cell = access_cell(title, AccessColumn::What);
-        let (compared, mismatched) = cell_diff(
-            shot,
-            origin,
-            &pixels,
-            access_cell(host_title, AccessColumn::What),
-            cell,
-            &exclude,
-        );
+        let (compared, mismatched) = cell_diff(shot, origin, &pixels, cell, cell, &exclude);
         if compared == 0 || mismatched != 0 {
             return Err(format!(
                 "the {} title on line {title}: {mismatched} of {compared} pixels differ from the host render",
@@ -368,14 +394,8 @@ fn check_access_capture(
         for index in rows {
             let mut total = (0, 0);
             for column in [AccessColumn::What, AccessColumn::Kind] {
-                let (c, m) = cell_diff(
-                    shot,
-                    origin,
-                    &pixels,
-                    access_cell(host_title + 1, column),
-                    access_cell(index, column),
-                    &exclude,
-                );
+                let cell = access_cell(index, column);
+                let (c, m) = cell_diff(shot, origin, &pixels, cell, cell, &exclude);
                 total = (total.0 + c, total.1 + m);
             }
             if total.0 > 0 && total.1 == 0 {
@@ -453,7 +473,6 @@ fn activity(disk: &std::path::Path, fixture_port: u16) -> Result<(), XtaskError>
             Err(format!("no {FIXTURE_BODY:?} from the shell"))
         }
     })?;
-    let fetched = Instant::now();
 
     println!("\n[SLG ] step: a connect outside the shell's policy");
     lane.session.mark();
@@ -461,7 +480,8 @@ fn activity(disk: &std::path::Path, fixture_port: u16) -> Result<(), XtaskError>
         .type_serial(format!("fetch {REFUSED_URL}\r").as_bytes())?;
     lane.session
         .wait("refused fetch", STEP_TIMEOUT, &mut |segment| {
-            check_refused(segment, shell)
+            check_refused(segment, shell)?;
+            drained(segment, shell, &[" dest net ", REFUSED_DESTINATION])
         })?;
 
     println!("\n[SLG ] step: write {NOTE}");
@@ -469,22 +489,14 @@ fn activity(disk: &std::path::Path, fixture_port: u16) -> Result<(), XtaskError>
     lane.session
         .type_serial(format!("echo hi > {NOTE} && echo wrote-note\r").as_bytes())?;
     lane.session.wait("note", STEP_TIMEOUT, &mut |segment| {
-        if said(segment, shell, "wrote-note") {
-            Ok(())
-        } else {
-            Err(format!("the shell has not written {NOTE}"))
+        if !said(segment, shell, "wrote-note") {
+            return Err(format!("the shell has not written {NOTE}"));
         }
+        drained(segment, shell, &[" create file ", "app=0x5400"])
     })?;
 
-    // The network service reports a destination's closed connections at most once per 10 s
-    // (#408); its report at stop comes after the audit service has stopped (init stops the
-    // rows last first), so the close must be reported, and drained, before the shutdown.
-    let waited = fetched.elapsed();
-    if waited < CLOSE_REPORT_WAIT {
-        println!("\n[SLG ] step: wait for the close to reach the ledger");
-        lane.pace(CLOSE_REPORT_WAIT - waited)?;
-    }
-
+    // No wait for the network service's periodic close report (at most once per 10 s, #408):
+    // it reports the rest at stop, and init stops the audit service after it (#430).
     println!("\n[SLG ] step: shut down from the rail");
     lane.power_click(RailPower::ShutDown)?;
     let status = lane.session.wait_for_exit("power-off", STOP_TIMEOUT)?;
@@ -619,6 +631,11 @@ mod tests {
         assert!(check_listing(&twice, SHELL)
             .unwrap_err()
             .contains("one connection"));
+        // #430: a close only reported at stop still has its bytes.
+        let unreported = listed().replace("in   120B", "in     0B");
+        assert!(check_listing(&unreported, SHELL)
+            .unwrap_err()
+            .contains("bytes it read"));
         let read_only = listed().replace("write,create", "read");
         assert!(check_listing(&read_only, SHELL).is_err());
         let with_read = listed().replace("write,create", "read,write,create");
@@ -656,6 +673,22 @@ mod tests {
             .map(|line| format!("[CON ] pid={SHELL}: {line}\n"))
             .collect();
         assert_eq!(check_listing(&transcript, SHELL), Ok(()), "{text}");
+    }
+
+    #[test]
+    fn the_lane_waits_for_the_audit_service_to_drain_each_record() {
+        let refusal = "[IPC ] console pid=6: [ADT ] #232 7 dest net 10.77.0.50:0/tcp\n";
+        let create = "[IPC ] console pid=6: [ADT ] #239 7 create file 0x4d0001 app=0x5400\n";
+        let refused = [" dest net ", REFUSED_DESTINATION];
+        let created = [" create file ", "app=0x5400"];
+        assert_eq!(drained(refusal, 7, &refused), Ok(()));
+        assert_eq!(drained(create, 7, &created), Ok(()));
+        assert!(drained(create, 7, &refused).is_err());
+        assert!(
+            drained(refusal, 8, &refused).is_err(),
+            "another process's record"
+        );
+        assert!(drained("[CON ] pid=7: dest net 10.77.0.50:0/tcp\n", 7, &refused).is_err());
     }
 
     #[test]

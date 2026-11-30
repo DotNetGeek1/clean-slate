@@ -11,7 +11,10 @@
 //! #373 system stop: [`SystemInit::request_system_stop`] (a launcher client holding
 //! `LAUNCH_POWER` asks for it) turns restart policies off for good and stops the running rows
 //! one at a time in reverse manifest order. Every row comes after the rows it depends on, so
-//! each service stops before anything it needs. Init sends `Stop`, which gives the instance a
+//! each service stops before anything it needs. #430: the row draining the audit log waits
+//! until every other running row it does not need has stopped (just before storage on the
+//! default manifests), so reports services send while stopping still reach the audit store
+//! ([`next_to_stop`]). Init sends `Stop`, which gives the instance a
 //! stop notice and [`SERVICE_STOP_GRACE_NS`]; it waits for the instance's end and logs
 //! `[INIT] stop <name> ok|timeout|fault service=<id>`: `ok` when it exited by itself,
 //! `timeout` when the kernel (or, as a fallback, init) terminated it at the deadline, `fault`
@@ -38,7 +41,7 @@ use clean_slate_native_abi::launcher::{
 };
 use clean_slate_native_abi::service_health::decode_event_status;
 use clean_slate_native_abi::service_stop::{SERVICE_STOP_GRACE_NS, STOP_EXIT_STATUS_DEADLINE};
-use clean_slate_service_fixtures::manifest::{RestartSpec, ServiceSpec, Start};
+use clean_slate_service_fixtures::manifest::{next_to_stop, RestartSpec, ServiceSpec, Start};
 use clean_slate_service_lifecycle::{
     ticks_add, ticks_reached, DependencyEdge, DependencyMetadata, HealthFailureReason,
     HealthReport, HealthReportOutcome, HealthStatus, InstanceGeneration, LifecycleEvent,
@@ -157,10 +160,10 @@ struct Stopping {
 
 /// #373: a system stop under way.
 #[derive(Clone, Copy, Debug)]
-struct SystemStop {
+struct SystemStop<const N: usize> {
     current: Option<Stopping>,
-    /// Rows at this index and above have been dealt with; the next is looked for below it.
-    below: usize,
+    /// Rows already asked to stop; each is stopped once.
+    begun: [bool; N],
     stopped: usize,
     finished: bool,
     /// What to do once every row is down (#375).
@@ -172,7 +175,7 @@ pub struct SystemInit<C, D, const N: usize> {
     slots: [Option<ServiceSlot>; N],
     ready_timeout_ns: u64,
     settled_announced: bool,
-    system_stop: Option<SystemStop>,
+    system_stop: Option<SystemStop<N>>,
 }
 
 impl<C, D, const N: usize> SystemInit<C, D, N>
@@ -900,8 +903,9 @@ where
     }
 
     /// #373: stops the system, once. From here on no restart policy fires and no row starts;
-    /// the running rows are stopped in reverse manifest order, one at a time. Once they are
-    /// all down init does `action` (#375).
+    /// the running rows are stopped in reverse manifest order, one at a time, the audit reader
+    /// after every row it does not need (#430). Once they are all down init does `action`
+    /// (#375).
     pub fn request_system_stop(&mut self, now: MonotonicTicks, action: StopAction) -> StopResult {
         if self.system_stop.is_some() {
             let _ = self.emit(format_args!(
@@ -916,7 +920,7 @@ where
         let live = (0..N).filter(|index| self.stoppable(*index)).count();
         self.system_stop = Some(SystemStop {
             current: None,
-            below: N,
+            begun: [false; N],
             stopped: 0,
             finished: false,
             action,
@@ -980,7 +984,8 @@ where
     }
 
     /// Moves the system stop on as far as it can without waiting: logs the end of the row being
-    /// stopped, then stops the next running row below it, until one is left to wait for.
+    /// stopped, then stops the next running row ([`next_to_stop`]), until one is left to wait
+    /// for.
     fn advance_system_stop(&mut self, now: MonotonicTicks) {
         for _ in 0..=N {
             let Some(stop) = self.system_stop else {
@@ -995,11 +1000,11 @@ where
                 }
                 continue;
             }
-            let next = (0..stop.below).rev().find(|index| self.stoppable(*index));
+            let rows = self.slots.map(|slot| slot.map(|slot| slot.spec));
+            let next = next_to_stop(&rows, |index| !stop.begun[index] && self.stoppable(index));
             let Some(index) = next else {
                 if let Some(stop) = self.system_stop.as_mut() {
                     stop.finished = true;
-                    stop.below = 0;
                 }
                 let _ = match stop.action {
                     StopAction::Stay => self.emit(format_args!(
@@ -1023,7 +1028,7 @@ where
             return;
         };
         if let Some(stop) = self.system_stop.as_mut() {
-            stop.below = index;
+            stop.begun[index] = true;
             stop.current = Some(Stopping {
                 index,
                 deadline: ticks_add(
@@ -2332,15 +2337,16 @@ pub(crate) mod tests {
             COMPOSITOR_SERVICE_ID, DESKTOP_SHELL_SERVICE_ID, PLAYGROUND_SERVICE_ID,
         };
 
-        /// The desktop rows, last first.
+        /// The desktop rows in the order a system stop ends them: last first, except the audit
+        /// reader, which waits for every row but storage (#430).
         const REVERSE_DESKTOP: [ServiceId; 8] = [
             PLAYGROUND_SERVICE_ID,
             DESKTOP_SHELL_SERVICE_ID,
             COMPOSITOR_SERVICE_ID,
-            AUDIT_SERVICE_ID,
             SYSTEM_SHELL_SERVICE_ID,
             CONSOLE_SERVICE_ID,
             NETWORK_SERVICE_ID,
+            AUDIT_SERVICE_ID,
             STORAGE_SERVICE_ID,
         ];
 
@@ -2927,13 +2933,15 @@ pub(crate) mod tests {
                 harness.init.request_system_stop(stop_at, StopAction::Stay),
                 StopResult::Accepted
             );
-            // The audit service, stopped first, takes its whole grace; the console's period
+            // The serial shell, stopped first, takes its whole grace; the console's period
             // passes meanwhile, and the stop deadline is the only one init waits for.
             let stop_deadline = stop_at + SERVICE_STOP_GRACE_NS + INIT_STOP_SLACK_NS;
             assert_eq!(harness.init.next_deadline(), Some(stop_deadline));
             harness.health(5 * SECOND, CONSOLE_SERVICE_ID, HealthStatus::Unhealthy);
+            // The shell is terminated at 13 s and the console asked to stop; a second later
+            // its period is long past, but it is still within its own stop grace.
             harness.init.on_wake(3 * SECOND + PERIOD, None);
-            harness.init.on_wake(3 * SECOND + 3 * PERIOD, None);
+            harness.init.on_wake(3 * SECOND + PERIOD + SECOND, None);
             assert!(harness.lines_with("[INIT] unhealthy").is_empty());
             assert_eq!(harness.terminates_of(CONSOLE_SERVICE_ID), 0);
         }

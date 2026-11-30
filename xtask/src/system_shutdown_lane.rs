@@ -8,7 +8,7 @@
 //!    bottom of the rail exactly as the host renders it. A click on Shutdown makes the shell
 //!    ask init for a system stop with power-off. Init stops every running row once, in reverse
 //!    manifest order (every row after the rows it depends on, so each service stops before
-//!    anything it needs), each with `[INIT] stop <name> ok`, then logs `system stopped` with
+//!    anything it needs) except the audit reader, which goes just before storage (#430), each with `[INIT] stop <name> ok`, then logs `system stopped` with
 //!    the action, the kernel logs the ACPI S5 write, and QEMU exits by itself with status 0.
 //! 2. **Restart**: QEMU runs without `-no-reboot`. A click on Restart stops every row the same
 //!    way, the kernel resets the machine, and the guest boots a second time in the same QEMU
@@ -16,7 +16,9 @@
 
 use std::time::Duration;
 
-use clean_slate_service_fixtures::manifest::{Start, SYSTEM_TERMINAL_DESKTOP_MANIFEST};
+use clean_slate_service_fixtures::manifest::{
+    next_to_stop, ServiceSpec, Start, SYSTEM_TERMINAL_DESKTOP_MANIFEST,
+};
 use clean_slate_ui::shell::RailPower;
 use clean_slate_ui::QualityTier;
 
@@ -57,17 +59,28 @@ pub(crate) const OFF_LINE: &str = "[PWR ] off slp_typ=";
 const RESET_LINE: &str = "[PWR ] reset method=";
 
 /// The `[INIT] stop` lines a system stop of the default desktop must log, in order: every
-/// row init starts at boot, last first, each `ok`. The monitor is an on-request row nobody
+/// row init starts at boot, last first except the audit reader, which stops after every row
+/// but storage (#430; init's own `next_to_stop`), each `ok`. The monitor is an on-request row nobody
 /// started. The terminal's shell (native since #392) hangs up when the terminal stops just
 /// before it, and may exit ahead of its own `Stop`; since #406 the kernel reports an exit once a
 /// system stop has begun as a clean stop, so that row must be `ok` too.
 fn expected_stop_lines() -> Vec<String> {
-    SYSTEM_TERMINAL_DESKTOP_MANIFEST
-        .iter()
-        .rev()
-        .filter(|spec| spec.start == Start::AtBoot)
-        .map(|spec| format!("[INIT] stop {} ok service={}", spec.name(), spec.id.0))
-        .collect()
+    let manifest = SYSTEM_TERMINAL_DESKTOP_MANIFEST;
+    let rows: Vec<Option<&ServiceSpec>> = manifest.iter().map(Some).collect();
+    let mut done = vec![false; manifest.len()];
+    let mut lines = Vec::new();
+    while let Some(index) = next_to_stop(&rows, |index| {
+        !done[index] && manifest[index].start == Start::AtBoot
+    }) {
+        done[index] = true;
+        let spec = &manifest[index];
+        lines.push(format!(
+            "[INIT] stop {} ok service={}",
+            spec.name(),
+            spec.id.0
+        ));
+    }
+    lines
 }
 
 /// The default desktop settled, the shell listed its apps, and (once a boot) the kernel gave
@@ -301,11 +314,12 @@ mod tests {
     }
 
     #[test]
-    fn the_default_desktop_stops_its_ten_boot_rows_last_first() {
+    fn the_default_desktop_stops_its_ten_boot_rows_last_first_and_audit_before_storage() {
         let lines = expected_stop_lines();
         assert_eq!(lines.len(), 10);
         assert!(lines[0].starts_with("[INIT] stop terminal ok"), "{lines:?}");
         assert!(lines.iter().all(|line| !line.contains("monitor")));
+        assert!(lines[8].starts_with("[INIT] stop audit ok"), "{lines:?}");
         assert!(lines[9].starts_with("[INIT] stop storage ok"), "{lines:?}");
     }
 
