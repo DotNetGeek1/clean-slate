@@ -379,6 +379,17 @@ impl AuditEvent {
         self.outcome.tag == AuditOutcome::TAG_ALLOWED
     }
 
+    /// A record the privacy ledger (#407) keeps: an [`AuditKind::Access`] record (#408 net,
+    /// #409 file, allowed or refused), or a network policy refusal of a destination
+    /// (#221 stage E). The ring gives these their own per-holder budget (#432), so a holder's
+    /// ordinary capability uses cannot push them out.
+    pub fn is_ledger_record(&self) -> bool {
+        self.kind == AuditKind::Access
+            || (self.kind == AuditKind::Authorize
+                && self.class == ResourceClass::Network
+                && self.outcome == AuditOutcome::refused(PolicyRefusal::DestinationDenied))
+    }
+
     /// The holder whose ring budget the record counts against: the actor, or the subject
     /// when the kernel acted (a grant to that holder, a revocation of it).
     pub fn charged_holder(&self) -> HolderId {
