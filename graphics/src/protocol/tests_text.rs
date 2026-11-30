@@ -1,9 +1,12 @@
-//! `Text` and `KeyRepeat` (text input feature, #309) wire tests.
+//! `Text` and `KeyRepeat` (text input feature, #309) and `SetKeyboardLayout` (#470) wire
+//! tests.
 
 use super::event::Event;
+use super::request::Request;
 use super::*;
 use crate::ids::Serial;
 use crate::input::{KeyUsage, Modifiers, TextRun, TEXT_RUN_MAX_BYTES};
+use crate::keymap::LayoutId;
 
 fn text(s: &str) -> [u8; FRAME_BYTES] {
     Event::Text {
@@ -104,6 +107,54 @@ fn key_repeat_shares_key_offsets() {
     let mut bad = f;
     bad[26] = 1;
     assert_eq!(code(&bad), ProtocolError::ReservedBitsSet);
+}
+
+#[test]
+fn set_keyboard_layout_carries_a_nonzero_id() {
+    let f = Request::SetKeyboardLayout {
+        layout: LayoutId::FR,
+    }
+    .encode(5)
+    .unwrap();
+    assert_eq!(read_u16_le(&f, 0), OP_SET_KEYBOARD_LAYOUT);
+    assert_eq!(read_u32_le(&f, 4), 5);
+    assert_eq!(read_u32_le(&f, 8), 0, "object is 0");
+    assert_eq!(read_u16_le(&f, 12), 4);
+    assert!(f[14..].iter().all(|&b| b == 0));
+    assert_eq!(
+        Request::decode(&f).unwrap().message,
+        Request::SetKeyboardLayout {
+            layout: LayoutId::FR
+        }
+    );
+
+    let req_code = |frame: &[u8; FRAME_BYTES]| Request::decode(frame).unwrap_err().code;
+    let mut zero = f;
+    write_u16_le(&mut zero, 12, 0);
+    assert_eq!(req_code(&zero), ProtocolError::MalformedFrame);
+    assert_eq!(
+        Request::SetKeyboardLayout {
+            layout: LayoutId(0)
+        }
+        .encode(1)
+        .unwrap_err(),
+        ProtocolError::MalformedFrame
+    );
+    let mut pad = f;
+    pad[14] = 1;
+    assert_eq!(req_code(&pad), ProtocolError::ReservedBitsSet);
+    let mut object = f;
+    write_u32_le(&mut object, 8, 1);
+    assert_eq!(req_code(&object), ProtocolError::ReservedBitsSet);
+    // An id this side does not know still decodes: the compositor refuses it recoverably.
+    let mut unknown = f;
+    write_u16_le(&mut unknown, 12, 0x7777);
+    assert_eq!(
+        Request::decode(&unknown).unwrap().message,
+        Request::SetKeyboardLayout {
+            layout: LayoutId(0x7777)
+        }
+    );
 }
 
 #[test]

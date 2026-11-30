@@ -150,6 +150,11 @@ pub static REQUEST_SPECS: &[OpcodeSpec] = &[
         object: ObjectRule::MustBeZero,
         pads: &[(16, 64)],
     },
+    OpcodeSpec {
+        opcode: super::OP_SET_KEYBOARD_LAYOUT,
+        object: ObjectRule::MustBeZero,
+        pads: &[(14, 64)],
+    },
 ];
 
 /// Event opcode layout (§3.3).

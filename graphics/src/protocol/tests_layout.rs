@@ -64,6 +64,7 @@ fn request_body_layout_tiles_with_spec_fields() {
         (super::OP_BEGIN_RESIZE, &[(12, 17)]),
         (super::OP_ACK_CONFIGURE, &[(12, 16)]),
         (super::OP_ACTIVATE_WINDOW, &[(12, 16)]),
+        (super::OP_SET_KEYBOARD_LAYOUT, &[(12, 14)]),
     ];
     for (op, fields) in cases {
         assert_tiles_12_64(fields, &spec_pads(*op, REQUEST_SPECS));

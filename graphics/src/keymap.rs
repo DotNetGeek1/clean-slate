@@ -1,4 +1,4 @@
-//! Keyboard layouts: HID page-0x07 usage plus modifier state to typed text (#309).
+//! Keyboard layouts: HID page-0x07 usage plus modifier state to typed text (#309, #470).
 //!
 //! The compositor owns the layout so every client gets the same text for the same keys and an
 //! app that wants raw keys (a game) still has [`Event::Key`](crate::protocol::Event::Key).
@@ -7,129 +7,162 @@
 //! **What is text.** Only printable characters. Enter, Tab, Backspace, Escape, Delete, the
 //! arrow, navigation and function keys produce none, and nothing is typed while Ctrl, Alt or
 //! Super is held: clients map those from the raw key themselves, so no key reaches a client
-//! twice. Caps Lock changes letters only; the keypad types digits only with Num Lock on.
+//! twice. The keypad types digits only with Num Lock on.
 //!
-//! Dead keys and compose are later work; they will arrive as preedit events beside `Text`.
+//! **Tables (#470).** A [`Layout`] is data: one [`KeyEntry`] per key, holding the [`Symbol`]
+//! at four levels (plain, Shift, AltGr, Shift+AltGr) and whether Caps Lock acts on the key.
+//! Space and the keypad are the same on every layout and are not in the tables (the keypad
+//! decimal key is per layout). [`LAYOUTS`] lists US, UK, German (QWERTZ) and French (AZERTY),
+//! written from the Windows definitions of those layouts (`kbdus`, `kbduk`, `kbdgr`, `kbdfr`).
+//!
+//! - **AltGr** is the right Alt key, on a layout that has an AltGr level. There the right Alt
+//!   selects that level instead of suppressing text; Ctrl and Super still suppress it, and so
+//!   does the left Alt. On US the right Alt is a plain Alt. Ctrl+Alt standing in for AltGr
+//!   (as Windows allows) is not modelled.
+//! - **Caps Lock** acts as Shift on the keys a table marks (Shift with Caps Lock cancels it),
+//!   at the plain and Shift levels only: letters on every layout, plus ä, ö and ü on German
+//!   and the digit row on French (Caps Lock there types the digits, as on Windows).
+//! - **ISO key left of Enter.** Keyboards report it as `0x32` or `0x31` (PS/2 and evdev send
+//!   `0x31`), so the UK, German and French tables give both usages the same row. US keeps
+//!   `0x31` as backslash and has no `0x32`.
+//! - **Dead keys** are [`Symbol::Dead`]: the lookup names the accent, and the key types no
+//!   text by itself. Composing it with the next key is #472.
 
 use crate::input::{KeyUsage, Modifiers};
 
-/// A layout table: one plain and one shifted character per usage.
+mod layouts;
+
+pub use layouts::{DE, FR, LAYOUTS, UK, US};
+
+/// The accent a dead key carries (#470). Composition with the next key is #472.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Layout {
-    /// Short name, such as `us`.
-    pub name: &'static str,
-    /// Usages `0x04..=0x1D` (A–Z): plain, shifted.
-    letters: [(char, char); 26],
-    /// Usages `0x1E..=0x27` (1–9, 0): plain, shifted.
-    digits: [(char, char); 10],
-    /// Usages `0x2C..=0x38`: plain, shifted; `'\0'` for no text.
-    punctuation: [(char, char); 13],
-    /// Usage `0x64` (the key beside left Shift on ISO boards): plain, shifted; `'\0'` for none.
-    non_us_backslash: (char, char),
+pub enum DeadKey {
+    /// `` ` ``
+    Grave,
+    /// `´`
+    Acute,
+    /// `^`
+    Circumflex,
+    /// `~`
+    Tilde,
+    /// `¨`
+    Diaeresis,
 }
 
-const NONE: char = '\0';
+/// What one key types at one level.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Symbol {
+    /// No text.
+    None,
+    /// One printable character.
+    Char(char),
+    /// A dead key: no text now; it modifies the next character (#472).
+    Dead(DeadKey),
+}
 
-/// US layout.
-pub const US: Layout = Layout {
-    name: "us",
-    letters: [
-        ('a', 'A'),
-        ('b', 'B'),
-        ('c', 'C'),
-        ('d', 'D'),
-        ('e', 'E'),
-        ('f', 'F'),
-        ('g', 'G'),
-        ('h', 'H'),
-        ('i', 'I'),
-        ('j', 'J'),
-        ('k', 'K'),
-        ('l', 'L'),
-        ('m', 'M'),
-        ('n', 'N'),
-        ('o', 'O'),
-        ('p', 'P'),
-        ('q', 'Q'),
-        ('r', 'R'),
-        ('s', 'S'),
-        ('t', 'T'),
-        ('u', 'U'),
-        ('v', 'V'),
-        ('w', 'W'),
-        ('x', 'X'),
-        ('y', 'Y'),
-        ('z', 'Z'),
-    ],
-    digits: [
-        ('1', '!'),
-        ('2', '@'),
-        ('3', '#'),
-        ('4', '$'),
-        ('5', '%'),
-        ('6', '^'),
-        ('7', '&'),
-        ('8', '*'),
-        ('9', '('),
-        ('0', ')'),
-    ],
-    punctuation: [
-        (' ', ' '),
-        ('-', '_'),
-        ('=', '+'),
-        ('[', '{'),
-        (']', '}'),
-        ('\\', '|'),
-        (NONE, NONE),
-        (';', ':'),
-        ('\'', '"'),
-        ('`', '~'),
-        (',', '<'),
-        ('.', '>'),
-        ('/', '?'),
-    ],
-    non_us_backslash: ('\\', '|'),
-};
+/// Number of levels per key: plain, Shift, AltGr, Shift+AltGr.
+pub const LEVELS: usize = 4;
 
-/// Keypad usages `0x59..=0x63` with Num Lock on: 1–9, 0, `.`.
-const KEYPAD_DIGITS: [char; 11] = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '.'];
+/// One key of a layout table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyEntry {
+    /// HID page-0x07 usage.
+    pub usage: u16,
+    /// Caps Lock acts as Shift on this key (plain and Shift levels only).
+    pub caps: bool,
+    /// Plain, Shift, AltGr, Shift+AltGr.
+    pub levels: [Symbol; LEVELS],
+}
+
+/// Wire identifier of a layout (`SetKeyboardLayout`, #470). Zero is never a layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LayoutId(pub u16);
+
+impl LayoutId {
+    pub const US: Self = Self(1);
+    pub const UK: Self = Self(2);
+    pub const DE: Self = Self(3);
+    pub const FR: Self = Self(4);
+}
+
+/// A layout table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Layout {
+    /// Wire identifier.
+    pub id: LayoutId,
+    /// Short name, such as `us`: the launch-option spelling.
+    pub name: &'static str,
+    /// Whether the right Alt key is AltGr on this layout.
+    altgr: bool,
+    /// What keypad `.`/Del (`0x63`) types with Num Lock on.
+    keypad_decimal: char,
+    keys: &'static [KeyEntry],
+}
+
+/// Keypad usages `0x59..=0x62` with Num Lock on: 1–9, 0.
+const KEYPAD_DIGITS: [char; 10] = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '0'];
 
 impl Layout {
-    /// The character `usage` types with `modifiers` held, or `None` for a key that types no
-    /// text (see the module docs).
-    pub fn text(&self, usage: KeyUsage, modifiers: Modifiers) -> Option<char> {
+    /// The symbol `usage` produces with `modifiers` held; `altgr` is true while the right
+    /// Alt key is held and the left one is not (see the module docs).
+    pub fn lookup(&self, usage: KeyUsage, modifiers: Modifiers, altgr: bool) -> Symbol {
+        let altgr = altgr && self.altgr;
         if modifiers.contains(Modifiers::CTRL)
-            || modifiers.contains(Modifiers::ALT)
             || modifiers.contains(Modifiers::SUPER)
+            || (modifiers.contains(Modifiers::ALT) && !altgr)
         {
-            return None;
+            return Symbol::None;
         }
         let shift = modifiers.contains(Modifiers::SHIFT);
-        let pick = |(plain, shifted): (char, char), shift: bool| {
-            let c = if shift { shifted } else { plain };
-            (c != NONE).then_some(c)
-        };
         let u = usage.0;
         match u {
-            0x04..=0x1D => {
-                let upper = shift != modifiers.contains(Modifiers::CAPS_LOCK);
-                pick(self.letters[usize::from(u - 0x04)], upper)
-            }
-            0x1E..=0x27 => pick(self.digits[usize::from(u - 0x1E)], shift),
-            0x2C..=0x38 => pick(self.punctuation[usize::from(u - 0x2C)], shift),
-            0x64 => pick(self.non_us_backslash, shift),
-            0x54 => Some('/'),
-            0x55 => Some('*'),
-            0x56 => Some('-'),
-            0x57 => Some('+'),
+            0x2C => Symbol::Char(' '),
+            0x54 => Symbol::Char('/'),
+            0x55 => Symbol::Char('*'),
+            0x56 => Symbol::Char('-'),
+            0x57 => Symbol::Char('+'),
             0x59..=0x63 => {
                 // Shift inverts Num Lock on the keypad, as on PC keyboards.
-                let digits = modifiers.contains(Modifiers::NUM_LOCK) != shift;
-                digits.then(|| KEYPAD_DIGITS[usize::from(u - 0x59)])
+                if modifiers.contains(Modifiers::NUM_LOCK) == shift {
+                    return Symbol::None;
+                }
+                Symbol::Char(match u {
+                    0x63 => self.keypad_decimal,
+                    _ => KEYPAD_DIGITS[usize::from(u - 0x59)],
+                })
             }
-            _ => None,
+            _ => {
+                let Some(key) = self.keys.iter().find(|k| k.usage == u) else {
+                    return Symbol::None;
+                };
+                let shifted = if key.caps && !altgr {
+                    shift != modifiers.contains(Modifiers::CAPS_LOCK)
+                } else {
+                    shift
+                };
+                key.levels[usize::from(shifted) + 2 * usize::from(altgr)]
+            }
         }
     }
+
+    /// The character `usage` types with AltGr not held, or `None` for a key that types no
+    /// text (including a dead key; [`Layout::lookup`] tells those apart and takes AltGr).
+    pub fn text(&self, usage: KeyUsage, modifiers: Modifiers) -> Option<char> {
+        match self.lookup(usage, modifiers, false) {
+            Symbol::Char(c) => Some(c),
+            Symbol::None | Symbol::Dead(_) => None,
+        }
+    }
+}
+
+/// The layout with wire id `id`.
+pub fn by_id(id: LayoutId) -> Option<&'static Layout> {
+    LAYOUTS.iter().copied().find(|l| l.id == id)
+}
+
+/// The layout a launch option names: exactly `us`, `uk`, `de` or `fr`.
+pub fn by_name(name: &[u8]) -> Option<&'static Layout> {
+    LAYOUTS.iter().copied().find(|l| l.name.as_bytes() == name)
 }
 
 /// True for keys the compositor repeats while held: everything except the modifiers
@@ -139,114 +172,4 @@ pub const fn repeats(usage: KeyUsage) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn m(bits: u16) -> Modifiers {
-        Modifiers::from_bits(bits).unwrap()
-    }
-
-    fn text(usage: u16, bits: u16) -> Option<char> {
-        US.text(KeyUsage(usage), m(bits))
-    }
-
-    #[test]
-    fn letters_follow_shift_and_caps_lock() {
-        assert_eq!(text(0x04, 0), Some('a'));
-        assert_eq!(text(0x1D, 0), Some('z'));
-        assert_eq!(text(0x04, Modifiers::SHIFT), Some('A'));
-        assert_eq!(text(0x04, Modifiers::CAPS_LOCK), Some('A'));
-        assert_eq!(
-            text(0x04, Modifiers::CAPS_LOCK | Modifiers::SHIFT),
-            Some('a')
-        );
-    }
-
-    #[test]
-    fn caps_lock_leaves_digits_and_punctuation_alone() {
-        assert_eq!(text(0x1E, Modifiers::CAPS_LOCK), Some('1'));
-        assert_eq!(text(0x2D, Modifiers::CAPS_LOCK), Some('-'));
-        assert_eq!(
-            text(0x1E, Modifiers::CAPS_LOCK | Modifiers::SHIFT),
-            Some('!')
-        );
-    }
-
-    #[test]
-    fn digit_row_and_punctuation() {
-        let plain: [char; 10] = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '0'];
-        let shifted = "!@#$%^&*()";
-        for (i, (p, s)) in plain.iter().zip(shifted.chars()).enumerate() {
-            let usage = 0x1E + i as u16;
-            assert_eq!(text(usage, 0), Some(*p));
-            assert_eq!(text(usage, Modifiers::SHIFT), Some(s));
-        }
-        let row = [
-            (0x2C, ' ', ' '),
-            (0x2D, '-', '_'),
-            (0x2E, '=', '+'),
-            (0x2F, '[', '{'),
-            (0x30, ']', '}'),
-            (0x31, '\\', '|'),
-            (0x33, ';', ':'),
-            (0x34, '\'', '"'),
-            (0x35, '`', '~'),
-            (0x36, ',', '<'),
-            (0x37, '.', '>'),
-            (0x38, '/', '?'),
-            (0x64, '\\', '|'),
-        ];
-        for (usage, p, s) in row {
-            assert_eq!(text(usage, 0), Some(p), "usage {usage:#x}");
-            assert_eq!(text(usage, Modifiers::SHIFT), Some(s), "usage {usage:#x}");
-        }
-        assert_eq!(text(0x32, 0), None, "non-US # is not on a US board");
-    }
-
-    #[test]
-    fn control_keys_type_nothing() {
-        // Enter, Escape, Backspace, Tab, Caps Lock, F1, F12, PrtSc..Up, Num Lock, keypad Enter.
-        let control = [0x28, 0x29, 0x2A, 0x2B, 0x39, 0x3A, 0x45];
-        for usage in control.into_iter().chain(0x46..=0x53).chain([0x58, 0x65]) {
-            assert_eq!(text(usage, 0), None, "usage {usage:#x}");
-            assert_eq!(text(usage, Modifiers::SHIFT), None, "usage {usage:#x}");
-        }
-        for usage in 0xE0..=0xE7 {
-            assert_eq!(text(usage, 0), None);
-        }
-    }
-
-    #[test]
-    fn ctrl_alt_and_super_suppress_text() {
-        for held in [Modifiers::CTRL, Modifiers::ALT, Modifiers::SUPER] {
-            assert_eq!(text(0x06, held), None);
-            assert_eq!(text(0x06, held | Modifiers::SHIFT), None);
-            assert_eq!(text(0x2C, held), None);
-        }
-    }
-
-    #[test]
-    fn keypad_digits_need_num_lock() {
-        assert_eq!(text(0x59, 0), None, "keypad 1 is End without Num Lock");
-        assert_eq!(text(0x59, Modifiers::NUM_LOCK), Some('1'));
-        assert_eq!(text(0x61, Modifiers::NUM_LOCK), Some('9'));
-        assert_eq!(text(0x62, Modifiers::NUM_LOCK), Some('0'));
-        assert_eq!(text(0x63, Modifiers::NUM_LOCK), Some('.'));
-        assert_eq!(text(0x59, Modifiers::NUM_LOCK | Modifiers::SHIFT), None);
-        assert_eq!(text(0x59, Modifiers::SHIFT), Some('1'));
-        for (usage, c) in [(0x54, '/'), (0x55, '*'), (0x56, '-'), (0x57, '+')] {
-            assert_eq!(text(usage, 0), Some(c));
-            assert_eq!(text(usage, Modifiers::NUM_LOCK), Some(c));
-        }
-    }
-
-    #[test]
-    fn modifiers_and_locks_do_not_repeat() {
-        assert!(repeats(KeyUsage(0x04)));
-        assert!(repeats(KeyUsage(0x2A)), "Backspace repeats");
-        assert!(repeats(KeyUsage(0x52)), "Up repeats");
-        for usage in [0x39, 0x47, 0x53, 0xE0, 0xE1, 0xE7] {
-            assert!(!repeats(KeyUsage(usage)), "usage {usage:#x}");
-        }
-    }
-}
+mod tests;

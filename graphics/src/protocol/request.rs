@@ -2,6 +2,7 @@
 
 use crate::geometry::{BufferRect, Rect, Scale120, Size};
 use crate::ids::{ClientBufferId, ObjectId, Serial, SurfaceId, WindowId};
+use crate::keymap::LayoutId;
 use crate::pixel::{BufferLayout, ColorSpace, PixelFormat};
 use crate::role::SurfaceRole;
 use crate::window::{ResizeEdges, WindowHandle, WindowTitle};
@@ -100,6 +101,9 @@ pub enum Request {
     /// `ActivateWindow` (0x0700, `WINDOW_LIST`): raise and focus a listed window. Only the
     /// shell negotiates the feature, so only the shell can send it.
     ActivateWindow { window: WindowHandle },
+    /// `SetKeyboardLayout` (0x0100, `TEXT_INPUT`, #470): make `layout` the active keyboard
+    /// layout from the next key on. Needs `GFX_SHELL` in the envelope's rights.
+    SetKeyboardLayout { layout: LayoutId },
 }
 
 impl Request {
@@ -126,6 +130,7 @@ impl Request {
             Self::BeginResize { .. } => OP_BEGIN_RESIZE,
             Self::AckConfigure { .. } => OP_ACK_CONFIGURE,
             Self::ActivateWindow { .. } => OP_ACTIVATE_WINDOW,
+            Self::SetKeyboardLayout { .. } => OP_SET_KEYBOARD_LAYOUT,
         }
     }
 
@@ -248,6 +253,12 @@ impl Request {
                 }
                 write_u32_le(&mut out, 12, window.raw());
             }
+            Self::SetKeyboardLayout { layout } => {
+                if layout.0 == 0 {
+                    return Err(ProtocolError::MalformedFrame);
+                }
+                write_u16_le(&mut out, 12, layout.0);
+            }
         }
         Ok(out)
     }
@@ -348,6 +359,12 @@ impl Request {
                 window: WindowHandle::new(read_u32_le(bytes, 12))
                     .ok_or(ProtocolError::InvalidObject)
                     .map_err(|c| decode_error(c, bytes))?,
+            },
+            OP_SET_KEYBOARD_LAYOUT => match read_u16_le(bytes, 12) {
+                0 => return Err(decode_error(ProtocolError::MalformedFrame, bytes)),
+                id => Self::SetKeyboardLayout {
+                    layout: LayoutId(id),
+                },
             },
             _ => return Err(decode_error(ProtocolError::UnknownOpcode, bytes)),
         };

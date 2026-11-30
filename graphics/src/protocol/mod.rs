@@ -146,6 +146,9 @@ pub const OP_HIDE: u16 = 0x0035;
 pub const OP_BEGIN_MOVE: u16 = 0x0036;
 pub const OP_BEGIN_RESIZE: u16 = 0x0037;
 pub const OP_ACK_CONFIGURE: u16 = 0x0038;
+// Text input feature requests (`Features::TEXT_INPUT`, #470).
+/// `SetKeyboardLayout` (`0x0100`): change the active keyboard layout (`GFX_SHELL` only).
+pub const OP_SET_KEYBOARD_LAYOUT: u16 = 0x0100;
 // Window list feature requests (`Features::WINDOW_LIST`, #237).
 /// `ActivateWindow` (`0x0700`): raise and focus a listed window.
 pub const OP_ACTIVATE_WINDOW: u16 = 0x0700;

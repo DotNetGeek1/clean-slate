@@ -113,6 +113,13 @@
 //! | 12 | 4 | `window` `WindowHandle` u32, nonzero |
 //! | 16..64 | — | static padding |
 //!
+//! ## `SetKeyboardLayout` (`0x0100`, `TEXT_INPUT`, object must be 0, #470)
+//!
+//! | Off | W | Field |
+//! |---|---|---|
+//! | 12 | 2 | `layout` `LayoutId` u16, nonzero (0 → `MalformedFrame`) |
+//! | 14..64 | — | static padding |
+//!
 //! # Events
 //!
 //! ## `Welcome` (`0x8001`, object must be 0)

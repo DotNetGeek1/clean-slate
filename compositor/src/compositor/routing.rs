@@ -5,6 +5,7 @@
 use clean_slate_graphics::geometry::{Fixed24_8, Point, Rect, Size};
 use clean_slate_graphics::ids::{Serial, WindowId};
 use clean_slate_graphics::input::{KeyState, KeyUsage, Modifiers, PointerButton, TextRun};
+use clean_slate_graphics::keymap::Symbol;
 use clean_slate_graphics::limits::{MAX_SURFACES, MAX_SURFACES_PER_CLIENT};
 use clean_slate_graphics::protocol::{Event, Features, ProtocolError};
 use clean_slate_graphics::role::SurfaceRole;
@@ -456,7 +457,8 @@ impl<P: WindowPolicy> Compositor<P> {
         })
     }
 
-    /// `Text` for a press or repeat of `usage`, if the layout types anything for it.
+    /// `Text` for a press or repeat of `usage`, if the active layout types anything for it. A
+    /// dead key types nothing here (#470); composing it is #472.
     fn post_text(
         &mut self,
         connection: ConnectionId,
@@ -465,12 +467,14 @@ impl<P: WindowPolicy> Compositor<P> {
         usage: KeyUsage,
         modifiers: Modifiers,
     ) {
-        let Some(text) = self
+        let Symbol::Char(c) = self
             .config
             .layout
-            .text(usage, modifiers)
-            .and_then(TextRun::from_char)
+            .lookup(usage, modifiers, self.seat.altgr())
         else {
+            return;
+        };
+        let Some(text) = TextRun::from_char(c) else {
             return;
         };
         self.post_event(

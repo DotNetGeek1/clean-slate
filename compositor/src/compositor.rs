@@ -69,7 +69,9 @@ pub struct Config {
     /// Retry interval for a client whose event ring is full; after
     /// [`MAX_CLIENT_STALL_ITERATIONS`] retries it is disconnected with `QueueOverflow`.
     pub stall_retry_ns: u64,
-    /// Layout for `Text` events (#309).
+    /// Layout for `Text` events (#309): the initial one, from the launch option
+    /// (`keymap::by_name`) when one is passed, and the active one after the shell's
+    /// `SetKeyboardLayout` (#470).
     pub layout: &'static Layout,
     /// Key repeat for clients that negotiated `TEXT_INPUT` (#309).
     pub repeat: RepeatConfig,
@@ -692,6 +694,22 @@ impl<P: WindowPolicy> Compositor<P> {
                 self.activate(key);
                 return Ok(());
             }
+            Request::SetKeyboardLayout { layout } => {
+                if !self.clients[slot]
+                    .features()
+                    .contains(Features(Features::TEXT_INPUT))
+                {
+                    return Err(ProtocolError::UnsupportedFeature);
+                }
+                // Authority comes only from the envelope's rights: the shell's `GFX_SHELL`.
+                if !RoleGrant::from_rights_bits(envelope.rights).has_shell() {
+                    return Err(ProtocolError::NotPermitted);
+                }
+                // The next key looks the new table up; nothing already sent changes.
+                self.config.layout =
+                    keymap::by_id(layout).ok_or(ProtocolError::UnsupportedFeature)?;
+                return Ok(());
+            }
             _ => {}
         }
         let in_flight = self.present.and_then(|p| p.in_flight()).map(|f| f.seq);
@@ -942,7 +960,8 @@ impl<P: WindowPolicy> Compositor<P> {
             }
             Request::BeginMove { .. }
             | Request::BeginResize { .. }
-            | Request::ActivateWindow { .. } => Ok(()),
+            | Request::ActivateWindow { .. }
+            | Request::SetKeyboardLayout { .. } => Ok(()),
             Request::AckConfigure { window, serial } => {
                 client.objects.window_mut(window)?.configure.ack(serial)?;
                 resend_wanted(client, window);

@@ -242,6 +242,9 @@ fn all_requests_round_trip() {
     round_trip_request(Request::ActivateWindow {
         window: WindowHandle(u32::MAX),
     });
+    round_trip_request(Request::SetKeyboardLayout {
+        layout: crate::keymap::LayoutId(u16::MAX),
+    });
 }
 
 #[test]
@@ -799,7 +802,7 @@ fn malformed_length_and_header() {
 #[test]
 fn unknown_opcodes() {
     let mut f = [0u8; 64];
-    for op in [0x0000u16, 0x0002, 0x0100, 0x7FFF, 0x8001] {
+    for op in [0x0000u16, 0x0002, 0x0101, 0x7FFF, 0x8001] {
         write_u16_le(&mut f, 0, op);
         assert_eq!(
             Request::decode(&f).unwrap_err().code,
@@ -978,6 +981,9 @@ fn canonical_request_for_opcode(op: u16) -> [u8; FRAME_BYTES] {
         },
         OP_ACTIVATE_WINDOW => Request::ActivateWindow {
             window: WindowHandle(1),
+        },
+        OP_SET_KEYBOARD_LAYOUT => Request::SetKeyboardLayout {
+            layout: crate::keymap::LayoutId::DE,
         },
         _ => panic!("opcode"),
     };
