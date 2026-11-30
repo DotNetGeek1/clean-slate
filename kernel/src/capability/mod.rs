@@ -249,6 +249,7 @@ pub(crate) fn set_slot_allowance(
 }
 
 /// Returns whether `holder` holds any live capability for `resource` with `required` rights.
+#[cfg_attr(not(clean_slate_linux), allow(dead_code))]
 pub(crate) fn holder_has_resource_rights(
     holder: HolderId,
     resource: ResourceRef,

@@ -445,15 +445,21 @@ pub(crate) fn run(
     println!(
         "[XTSK] shell rows run {}",
         if options.busybox {
-            "BusyBox ash (opt/clean-slate/shell=busybox)"
+            "BusyBox ash (opt/clean-slate/shell=busybox, on the linux-personality build)"
         } else {
             "the native shell (pass --busybox for BusyBox ash)"
         }
     );
+    // #441: BusyBox runs on the Linux personality, which the default image leaves out.
+    let features: &[&str] = if options.busybox {
+        &["linux-personality"]
+    } else {
+        &[]
+    };
     let result = run_vm_inner_with_config(
         wait_for_gdb,
         debug_entry,
-        &[],
+        features,
         None,
         launch_config(options, disk, peer.as_ref().map(M7FixturePeer::port)),
     );

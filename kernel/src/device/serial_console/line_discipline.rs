@@ -172,6 +172,7 @@ impl LineDiscipline {
 
     /// Whether a reader has nothing to take: no committed bytes ahead of an end-of-file, and no
     /// end-of-file next.
+    #[cfg_attr(not(clean_slate_linux), allow(dead_code))]
     pub(crate) fn would_block(&self) -> bool {
         self.eof_after.unwrap_or(self.len) == 0 && self.eof_after != Some(0)
     }
@@ -190,16 +191,28 @@ impl LineDiscipline {
         core::mem::take(&mut self.wake)
     }
 
+    #[cfg_attr(
+        not(any(clean_slate_linux, feature = "serial-input-self-test")),
+        allow(dead_code)
+    )]
     pub(crate) const fn stats(&self) -> LineStats {
         self.stats
     }
 
     /// Committed bytes waiting for a reader.
+    #[cfg_attr(
+        not(any(clean_slate_linux, feature = "serial-input-self-test")),
+        allow(dead_code)
+    )]
     pub(crate) const fn committed_len(&self) -> usize {
         self.len
     }
 
     /// Whether a finished line is waiting for committed space.
+    #[cfg_attr(
+        not(any(clean_slate_linux, feature = "serial-input-self-test")),
+        allow(dead_code)
+    )]
     pub(crate) const fn has_deferred_line(&self) -> bool {
         self.deferred.is_some()
     }

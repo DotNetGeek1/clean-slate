@@ -43,7 +43,7 @@ pub(crate) mod service_stop;
 pub(crate) mod spawn;
 pub(crate) mod storage_refusal;
 pub(crate) mod system_init;
-#[cfg(clean_slate_system_init)]
+#[cfg(all(clean_slate_system_init, clean_slate_linux))]
 pub(crate) mod system_shell;
 #[cfg(feature = "system-test-hooks")]
 pub(crate) mod system_test_hooks;

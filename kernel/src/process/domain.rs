@@ -1,5 +1,6 @@
 use super::begin_thread_exit;
 use super::finalize_process_exit;
+#[cfg(clean_slate_linux)]
 use super::linux_fd;
 use super::process_registry_mut;
 use super::reap_process_record;
@@ -672,30 +673,25 @@ pub(crate) fn teardown_current_process(
     let released_resources = resource_snapshot(process_id)?;
     activate_address_space_root(kernel_root_frame);
     // Drop Linux fd projections before IPC capability teardown so a replacement
-    // process (same pid, new generation) cannot observe a stale table (#95).
-    linux_fd::release_for_process(process_id, instance_generation);
-    #[cfg(feature = "m9-linux-trace")]
-    crate::syscall::linux::trace::release_process(process_id, instance_generation);
-    #[cfg(not(any(
-        feature = "m1-self-test",
-        feature = "m2-double-fault-self-test",
-        feature = "m2-timer-self-test"
-    )))]
+    // process (same pid, new generation) cannot observe a stale table (#95). Only a build with
+    // the Linux personality has any (#441).
+    #[cfg(clean_slate_linux)]
     {
+        linux_fd::release_for_process(process_id, instance_generation);
+        #[cfg(feature = "m9-linux-trace")]
+        crate::syscall::linux::trace::release_process(process_id, instance_generation);
         crate::process::linux_mem::release_for_process(process_id, instance_generation, allocator);
         crate::process::linux_signal::release_for_process(process_id, instance_generation);
+        crate::syscall::linux::poll::clear_poll_interest_for_pid(process_id);
+        linux_fd::release_for_process_by_pid(process_id);
+        let registry_live =
+            |check_pid: u64| unsafe { process_registry_mut().get(check_pid).is_some() };
+        linux_fd::release_stale_registry_slots(&registry_live);
+        #[cfg(clean_slate_linux_proc)]
+        crate::process::linux_proc::table::table_mut().retire_stale_live_slots(&registry_live);
     }
-    #[cfg(not(any(
-        feature = "m1-self-test",
-        feature = "m2-double-fault-self-test",
-        feature = "m2-timer-self-test"
-    )))]
-    crate::syscall::linux::poll::clear_poll_interest_for_pid(process_id);
-    linux_fd::release_for_process_by_pid(process_id);
-    let registry_live = |check_pid: u64| unsafe { process_registry_mut().get(check_pid).is_some() };
-    linux_fd::release_stale_registry_slots(&registry_live);
-    #[cfg(clean_slate_linux_proc)]
-    crate::process::linux_proc::table::table_mut().retire_stale_live_slots(&registry_live);
+    #[cfg(not(clean_slate_linux))]
+    let _ = instance_generation;
     let mut ctx = TeardownContext::for_registered(process_id, allocator)
         .ok_or(CURRENT_TEARDOWN.record_missing)?;
     let (released_ipc, reaped_threads, released_holder) =
@@ -787,6 +783,7 @@ pub(crate) fn teardown_process_by_id(
     let mut ctx = TeardownContext::for_registered(process_id, allocator)
         .ok_or(EXTERNAL_TEARDOWN.record_missing)?;
     activate_address_space_root(kernel_root_frame);
+    #[cfg(clean_slate_linux)]
     linux_fd::release_for_process(process_id, ctx.instance_generation);
     let teardown_result = run_exit_teardown_hooks(&mut ctx, &EXTERNAL_TEARDOWN);
     activate_address_space_root(caller_root);

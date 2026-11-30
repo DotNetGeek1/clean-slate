@@ -9,6 +9,11 @@ description = "M4.7 deterministic supervised crash/fault-injection service fixtu
 [lib]
 path = "src/lib.rs"
 
+[features]
+# #441: the BusyBox shell rows (`opt/clean-slate/shell=busybox`) and the manifests that hold
+# them. The kernel's and init's `linux-personality` features enable it.
+linux-personality = []
+
 [dependencies]
 clean-slate-block = { path = "../block" }
 clean-slate-capability = { path = "../capability" }

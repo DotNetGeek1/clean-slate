@@ -117,6 +117,18 @@ jobs:
       - name: Personality boundary (#439)
         run: cargo xtask check-personality-boundary
 
+      # #441: the default kernel leaves the Linux personality out; with the feature it is in.
+      - name: Default kernel has no Linux personality (#441)
+        run: |
+          set -euo pipefail
+          default_tree="$(cargo tree -p clean-slate-kernel --target x86_64-unknown-uefi --prefix none)"
+          if grep -q '^clean-slate-linux-abi ' <<<"$default_tree"; then
+            echo "the default kernel depends on clean-slate-linux-abi"
+            exit 1
+          fi
+          linux_tree="$(cargo tree -p clean-slate-kernel --target x86_64-unknown-uefi --features linux-personality --prefix none)"
+          grep -q '^clean-slate-linux-abi ' <<<"$linux_tree"
+
       - name: Clippy (xtask)
         run: cargo clippy -p xtask --all-targets -- -D warnings
 
@@ -200,8 +212,10 @@ jobs:
       - name: Clippy (service libraries)
         run: |
           cargo clippy -p clean-slate-service-fixtures --all-targets -- -D warnings
+          cargo clippy -p clean-slate-service-fixtures --all-targets --features linux-personality -- -D warnings
           cargo clippy -p clean-slate-service-lifecycle --all-targets -- -D warnings
           cargo clippy -p clean-slate-supervisor --all-targets -- -D warnings
+          cargo clippy -p clean-slate-supervisor --all-targets --features linux-personality -- -D warnings
           cargo clippy -p clean-slate-rootfs --all-targets -- -D warnings
 
       # Same target, features and build-std set as the xtask builds that embed these ELFs.
@@ -212,6 +226,7 @@ jobs:
           for bin in clean-slate-supervisor-userspace clean-slate-supervisor-restart-policy-userspace clean-slate-supervisor-recovery-userspace clean-slate-m6-fixture-userspace clean-slate-supervisor-init clean-slate-audit-userspace; do
             cargo clippy -p clean-slate-supervisor --bin "$bin" --features userspace --target x86_64-unknown-none -Z build-std=core,compiler_builtins --release -- -D warnings
           done
+          cargo clippy -p clean-slate-supervisor --bin clean-slate-supervisor-init-linux --features userspace,linux-personality --target x86_64-unknown-none -Z build-std=core,compiler_builtins --release -- -D warnings
           for bin in clean-slate-compositor-userspace clean-slate-compositor-client-userspace; do
             cargo clippy -p clean-slate-compositor --bin "$bin" --features userspace --target x86_64-unknown-none -Z build-std=core,compiler_builtins --release -- -D warnings
           done
@@ -244,7 +259,8 @@ jobs:
 
       # Every kernel build embeds the storage and network ELFs (kernel/build.rs), including
       # clippy, the bare kernel build, and host tests below; the featureless build (the default
-      # image, also the host tests) embeds init, the audit service and the console service as well. The M4 supervisor
+      # image, also the host tests) embeds init, the audit service and the console service as well,
+      # and the linux-personality system build the Linux init (#441) in place of init. The M4 supervisor
       # and recovery self-tests embed their supervisor ELFs, and the M6 fixture self-tests (with
       # m7-net-caps, m9-linux-fs, m9-userspace, m10-port and m10-shared-buffer) the M6 fixture.
       - name: Build embedded userspace images
@@ -256,6 +272,7 @@ jobs:
           for bin in clean-slate-supervisor-init clean-slate-audit-userspace clean-slate-supervisor-userspace clean-slate-supervisor-recovery-userspace clean-slate-m6-fixture-userspace; do
             cargo build -p clean-slate-supervisor --bin "$bin" --features userspace --target x86_64-unknown-none -Z build-std=core,compiler_builtins --release
           done
+          cargo build -p clean-slate-supervisor --bin clean-slate-supervisor-init-linux --features userspace,linux-personality --target x86_64-unknown-none -Z build-std=core,compiler_builtins --release
           cargo build -p clean-slate-console --bin clean-slate-console-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,compiler_builtins --release
           cargo build -p clean-slate-storage-probe --bin clean-slate-storage-probe-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,compiler_builtins --release
           cargo build -p clean-slate-net-probe --bin clean-slate-net-probe-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,compiler_builtins --release
@@ -344,6 +361,8 @@ jobs:
           cargo clippy -p clean-slate-kernel --target x86_64-unknown-uefi --features m10-input-self-test -- -D warnings
           cargo clippy -p clean-slate-kernel --target x86_64-unknown-uefi --features serial-input-self-test -- -D warnings
           cargo clippy -p clean-slate-kernel --target x86_64-unknown-uefi --features system-test-hooks -- -D warnings
+          cargo clippy -p clean-slate-kernel --target x86_64-unknown-uefi --features linux-personality -- -D warnings
+          cargo clippy -p clean-slate-kernel --target x86_64-unknown-uefi --features system-test-hooks,linux-personality -- -D warnings
 
       - name: Clippy (kernel host tests)
         run: |
@@ -352,6 +371,7 @@ jobs:
           cargo clippy -p clean-slate-kernel --lib --tests --features m4-recovery-self-test -- -D warnings
           cargo clippy -p clean-slate-kernel --lib --tests --features m9-rootfs,m9-linux-socket,m9-linux-trace -- -D warnings
           cargo clippy -p clean-slate-kernel --lib --tests --features system-test-hooks -- -D warnings
+          cargo clippy -p clean-slate-kernel --lib --tests --features linux-personality -- -D warnings
 
       - name: Build
         run: |
@@ -382,6 +402,7 @@ jobs:
           cargo test -p clean-slate-graphics
           cargo test -p clean-slate-graphics --features fake
           cargo test -p clean-slate-service-fixtures
+          cargo test -p clean-slate-service-fixtures --features linux-personality
           cargo test -p clean-slate-service-lifecycle
           cargo test -p clean-slate-supervisor
           cargo test -p clean-slate-net-service

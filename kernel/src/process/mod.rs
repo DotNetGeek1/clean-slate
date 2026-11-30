@@ -4,32 +4,25 @@
 
 pub(crate) mod domain;
 pub(crate) mod id_allocator;
-#[cfg(not(any(
-    feature = "m1-self-test",
-    feature = "m2-double-fault-self-test",
-    feature = "m2-timer-self-test"
-)))]
+#[cfg(clean_slate_linux)]
 pub(crate) mod linux_exec;
+#[cfg(clean_slate_linux)]
 pub(crate) mod linux_fd;
 #[cfg(clean_slate_linux_rootfs)]
 pub(crate) mod linux_fs;
+#[cfg(clean_slate_linux)]
 pub(crate) mod linux_image;
-#[cfg(not(any(
-    feature = "m1-self-test",
-    feature = "m2-double-fault-self-test",
-    feature = "m2-timer-self-test"
-)))]
+#[cfg(clean_slate_linux)]
 pub(crate) mod linux_mem;
+#[cfg(clean_slate_linux)]
 pub(crate) mod linux_proc;
 #[cfg(clean_slate_linux_rootfs)]
 pub(crate) mod linux_rootfs;
-#[cfg(not(any(
-    feature = "m1-self-test",
-    feature = "m2-double-fault-self-test",
-    feature = "m2-timer-self-test"
-)))]
+#[cfg(clean_slate_linux)]
 pub(crate) mod linux_signal;
+#[cfg(clean_slate_linux)]
 pub(crate) mod linux_socket;
+#[cfg(clean_slate_linux)]
 pub(crate) mod linux_stdio_m9_payload;
 pub(crate) mod native_mem;
 pub(crate) mod personality;
