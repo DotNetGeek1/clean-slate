@@ -2,6 +2,7 @@
 //!
 //! Per-opcode body offset tables live in [`reference`]; [`frame_spec`] drives decode steps 4–6.
 
+pub mod clipboard;
 pub mod error;
 pub mod event;
 pub mod frame_spec;
@@ -27,8 +28,10 @@ pub const PROTOCOL_MAJOR: u16 = 1;
 /// Negotiated minor version (§1.1).
 pub const PROTOCOL_MINOR: u16 = 0;
 
-/// Server feature set (§1.1): text input since #309, output events since #314.
-pub const M10_SERVER_FEATURES: Features = Features(Features::TEXT_INPUT | Features::OUTPUT_EVENTS);
+/// Server feature set (§1.1): text input since #309, output events since #314, the clipboard
+/// since #457.
+pub const M10_SERVER_FEATURES: Features =
+    Features(Features::TEXT_INPUT | Features::OUTPUT_EVENTS | Features::CLIPBOARD);
 /// What the compositor offers a connection holding `GFX_SHELL`: the M10 set plus the window
 /// list (#237).
 pub const SHELL_SERVER_FEATURES: Features = Features(M10_SERVER_FEATURES.0 | Features::WINDOW_LIST);
@@ -76,7 +79,9 @@ pub const SERVER_VERSION: ProtocolVersion = ProtocolVersion {
 pub struct Features(pub u64);
 
 impl Features {
-    /// Text input (IME): requests `0x0100..=0x01FF`, events `0x8100..=0x81FF`.
+    /// Text input: requests `0x0100..=0x01FF`, events `0x8100..=0x81FF`. `Text` and
+    /// `KeyRepeat` (#309), `SetKeyboardLayout` (#470), and dead-key composition with
+    /// `SetComposition` and `Preedit` (#472).
     pub const TEXT_INPUT: u64 = 1 << 0;
     /// Presentation detail feedback: requests `0x0200..=0x02FF`, events `0x8200..=0x82FF`.
     pub const PRESENTATION_DETAIL: u64 = 1 << 1;
@@ -95,6 +100,11 @@ impl Features {
     /// Output changes (#314): events `0x8800..=0x88FF`. A connection that asks for it learns a
     /// new output mode from `OutputChanged`; any client may ask.
     pub const OUTPUT_EVENTS: u64 = 1 << 7;
+    /// Clipboard (#457): requests `0x0900..=0x09FF`, events `0x8900..=0x89FF`. A connection
+    /// that asks for it gets `ClipboardRequest` after a copy or cut chord and `ClipboardPaste`
+    /// after a paste chord pressed while its surface has keyboard focus; any client may ask.
+    /// Without it, key delivery is unchanged and the clipboard is out of reach.
+    pub const CLIPBOARD: u64 = 1 << 8;
 
     /// Bits assigned in protocol 1.x (§5.2).
     pub const KNOWN: u64 = Self::TEXT_INPUT
@@ -104,7 +114,8 @@ impl Features {
         | Self::CLIENT_DECORATIONS
         | Self::SUBSURFACES
         | Self::WINDOW_LIST
-        | Self::OUTPUT_EVENTS;
+        | Self::OUTPUT_EVENTS
+        | Self::CLIPBOARD;
 
     pub const fn bits(self) -> u64 {
         self.0
@@ -146,9 +157,19 @@ pub const OP_HIDE: u16 = 0x0035;
 pub const OP_BEGIN_MOVE: u16 = 0x0036;
 pub const OP_BEGIN_RESIZE: u16 = 0x0037;
 pub const OP_ACK_CONFIGURE: u16 = 0x0038;
+// Text input feature requests (`Features::TEXT_INPUT`, #470).
+/// `SetKeyboardLayout` (`0x0100`): change the active keyboard layout (`GFX_SHELL` only).
+pub const OP_SET_KEYBOARD_LAYOUT: u16 = 0x0100;
+/// `SetComposition` (`0x0101`, #472): how dead keys compose for one of the client's surfaces.
+pub const OP_SET_COMPOSITION: u16 = 0x0101;
 // Window list feature requests (`Features::WINDOW_LIST`, #237).
 /// `ActivateWindow` (`0x0700`): raise and focus a listed window.
 pub const OP_ACTIVATE_WINDOW: u16 = 0x0700;
+// Clipboard feature requests (`Features::CLIPBOARD`, #457).
+/// `ClipboardOffer` (`0x0900`): answers a `ClipboardRequest`; names the text's total length.
+pub const OP_CLIPBOARD_OFFER: u16 = 0x0900;
+/// `ClipboardOfferData` (`0x0901`): one chunk of the offered text.
+pub const OP_CLIPBOARD_OFFER_DATA: u16 = 0x0901;
 
 // Event opcodes (§3.1)
 pub const OP_WELCOME: u16 = 0x8001;
@@ -176,8 +197,9 @@ pub const OP_INPUT_RESET: u16 = 0x8060;
 pub const OP_TEXT: u16 = 0x8100;
 /// `KeyRepeat` (`0x8101`): compositor key repeat of a held key.
 pub const OP_KEY_REPEAT: u16 = 0x8101;
-/// Reserved for preedit (dead keys, compose); not sent yet.
-pub const OP_TEXT_PREEDIT_RESERVED: u16 = 0x8102;
+/// `Preedit` (`0x8102`, #472): the composition in progress, or empty to clear it. Sent only
+/// for a focused surface in `ComposeMode::Preedit`.
+pub const OP_PREEDIT: u16 = 0x8102;
 // Window list feature events (`Features::WINDOW_LIST`, #237). Sent only on connections that
 // negotiated the feature.
 /// `WindowAdded` (`0x8700`): a toplevel is shown and listed.
@@ -194,6 +216,14 @@ pub const OP_WINDOW_MINIMIZED: u16 = 0x8704;
 // negotiated the feature.
 /// `OutputChanged` (`0x8800`): the output's mode changed.
 pub const OP_OUTPUT_CHANGED: u16 = 0x8800;
+// Clipboard feature events (`Features::CLIPBOARD`, #457). Sent only on connections that
+// negotiated the feature, and only to the connection whose surface has keyboard focus.
+/// `ClipboardRequest` (`0x8900`): a copy or cut chord; offer the selection.
+pub const OP_CLIPBOARD_REQUEST: u16 = 0x8900;
+/// `ClipboardPaste` (`0x8901`): a paste chord; the text follows in `ClipboardData`.
+pub const OP_CLIPBOARD_PASTE: u16 = 0x8901;
+/// `ClipboardData` (`0x8902`): one chunk of pasted text.
+pub const OP_CLIPBOARD_DATA: u16 = 0x8902;
 
 /// Version and feature negotiation (§4).
 pub fn negotiate(
@@ -368,6 +398,8 @@ pub(crate) use frame_spec::{run_decode_prelude, EVENT_SPECS, REQUEST_SPECS};
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_clipboard;
 #[cfg(test)]
 mod tests_layout;
 #[cfg(test)]

@@ -4,7 +4,7 @@
 
 use clean_slate_graphics::geometry::{Fixed24_8, Point, Rect, Size};
 use clean_slate_graphics::ids::{Serial, WindowId};
-use clean_slate_graphics::input::{KeyState, KeyUsage, Modifiers, PointerButton, TextRun};
+use clean_slate_graphics::input::{KeyState, Modifiers, PointerButton};
 use clean_slate_graphics::limits::{MAX_SURFACES, MAX_SURFACES_PER_CLIENT};
 use clean_slate_graphics::protocol::{Event, Features, ProtocolError};
 use clean_slate_graphics::role::SurfaceRole;
@@ -269,6 +269,10 @@ impl<P: WindowPolicy> Compositor<P> {
         }
         self.wm.focus = new;
         self.repeater.stop();
+        // A pending dead key does not follow focus; the old client's preedit is cleared
+        // before it hears it lost focus (#472).
+        self.cancel_composition();
+        self.clipboard.focus_changed(new.map(|key| key.connection));
         if let Some(old) = old {
             self.post_event(old.connection, Event::KeyboardFocus { surface: None });
             self.send_activation(old, false);
@@ -448,39 +452,12 @@ impl<P: WindowPolicy> Compositor<P> {
     // ---- seat routing ----------------------------------------------------------------------
 
     /// True when `connection` negotiated `TEXT_INPUT` (#309): it gets `Text` and `KeyRepeat`.
-    fn wants_text(&self, connection: ConnectionId) -> bool {
+    pub(super) fn wants_text(&self, connection: ConnectionId) -> bool {
         self.slot_of(connection).is_some_and(|slot| {
             self.clients[slot]
                 .features()
                 .contains(Features(Features::TEXT_INPUT))
         })
-    }
-
-    /// `Text` for a press or repeat of `usage`, if the layout types anything for it.
-    fn post_text(
-        &mut self,
-        connection: ConnectionId,
-        serial: Serial,
-        time_ns: u64,
-        usage: KeyUsage,
-        modifiers: Modifiers,
-    ) {
-        let Some(text) = self
-            .config
-            .layout
-            .text(usage, modifiers)
-            .and_then(TextRun::from_char)
-        else {
-            return;
-        };
-        self.post_event(
-            connection,
-            Event::Text {
-                serial,
-                time_ns,
-                text,
-            },
-        );
     }
 
     /// Sends the held key's repeat to the focused client when it is due at `now_ns`: a
@@ -507,10 +484,10 @@ impl<P: WindowPolicy> Compositor<P> {
                 modifiers,
             },
         );
-        self.post_text(focus.connection, serial, tick, usage, modifiers);
+        self.post_text(focus, serial, tick, usage, modifiers, true);
     }
 
-    fn mint(&mut self, connection: ConnectionId) -> Option<Serial> {
+    pub(super) fn mint(&mut self, connection: ConnectionId) -> Option<Serial> {
         let slot = self.slot_of(connection)?;
         Some(self.clients[slot].minter.mint())
     }
@@ -662,7 +639,10 @@ impl<P: WindowPolicy> Compositor<P> {
                     },
                 );
                 if text_input && state == KeyState::Pressed {
-                    self.post_text(focus.connection, serial, time_ns, usage, modifiers);
+                    self.post_text(focus, serial, time_ns, usage, modifiers, false);
+                }
+                if state == KeyState::Pressed {
+                    self.clipboard_key(focus.connection, serial, usage, modifiers);
                 }
             }
             SeatEvent::ModifiersChanged { modifiers } => {
@@ -825,6 +805,7 @@ impl<P: WindowPolicy> Compositor<P> {
     /// `InputReset`.
     fn reset_input(&mut self, modifiers: Modifiers) {
         self.repeater.stop();
+        self.cancel_composition();
         self.wm.grab = None;
         self.wm.control_press = None;
         if let Some(capture) = self.wm.capture.take() {

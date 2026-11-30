@@ -270,11 +270,19 @@ pub enum EditorState {
     Selection,
     /// Forty lines, scrolled so the cursor on line 30 is on screen.
     Scrolled,
+    /// The cursor state with a dead key pending: a `^` preedit at the cursor (#472).
+    Preedit,
 }
 
 impl EditorState {
     /// Every state, in review order.
-    pub const ALL: [Self; 4] = [Self::Empty, Self::Cursor, Self::Selection, Self::Scrolled];
+    pub const ALL: [Self; 5] = [
+        Self::Empty,
+        Self::Cursor,
+        Self::Selection,
+        Self::Scrolled,
+        Self::Preedit,
+    ];
 
     /// Short name for file names and messages.
     pub const fn name(self) -> &'static str {
@@ -283,6 +291,7 @@ impl EditorState {
             Self::Cursor => "cursor",
             Self::Selection => "selection",
             Self::Scrolled => "scrolled",
+            Self::Preedit => "preedit",
         }
     }
 }
@@ -315,10 +324,13 @@ fn editor_for<'a>(
     let mut view = EditorView::new(theme, bounds).with_gutter(true);
     match state {
         EditorState::Empty => {}
-        EditorState::Cursor => {
+        EditorState::Cursor | EditorState::Preedit => {
             editor.set_text(EDITOR_SAMPLE).expect("sample fits");
             let at = editor.line_range(1).start + 5;
             editor.set_cursor(at, false);
+            if state == EditorState::Preedit {
+                editor.set_preedit("^");
+            }
         }
         EditorState::Selection => {
             editor.set_text(EDITOR_SAMPLE).expect("sample fits");
@@ -419,6 +431,14 @@ pub fn editor_probes(theme: &Theme, state: EditorState) -> [Probe; 4] {
                 y: text.y + (view.rows(&editor) as i32 - 1) * lh + 1,
             },
             expected: p.focus_ring,
+        },
+        EditorState::Preedit => Probe {
+            name: "preedit underline before the cursor bar",
+            at: Point {
+                x: cursor.x - cell + 1,
+                y: cursor.y + cursor.height as i32 - 1,
+            },
+            expected: p.accent_magenta,
         },
         EditorState::Empty | EditorState::Cursor => Probe {
             name: "no selection on the cursor line",

@@ -369,14 +369,14 @@ fn pre_hello_fatal_decode_error_keeps_its_own_code() {
 fn established_recoverable_decode_error_is_rejected_and_connection_stays_open() {
     let mut phase = established();
     let mut bytes = [0u8; FRAME_BYTES];
-    bytes[0..2].copy_from_slice(&0x0100u16.to_le_bytes());
+    bytes[0..2].copy_from_slice(&0x01FFu16.to_le_bytes());
     bytes[4..8].copy_from_slice(&21u32.to_le_bytes());
     assert_eq!(
         phase.admit(&bytes),
         Admission::Reject(RequestError {
             tag: 21,
             object: 0,
-            opcode: 0x0100,
+            opcode: 0x01FF,
             code: ProtocolError::UnknownOpcode,
         })
     );

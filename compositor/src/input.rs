@@ -85,6 +85,11 @@ impl Seat {
         self.modifiers.modifiers()
     }
 
+    /// Right Alt held without left Alt: AltGr on layouts that have it (#470).
+    pub fn altgr(&self) -> bool {
+        self.modifiers.altgr()
+    }
+
     pub fn any_button_pressed(&self) -> bool {
         self.buttons.any_pressed()
     }

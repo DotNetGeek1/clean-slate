@@ -113,6 +113,38 @@
 //! | 12 | 4 | `window` `WindowHandle` u32, nonzero |
 //! | 16..64 | — | static padding |
 //!
+//! ## `SetKeyboardLayout` (`0x0100`, `TEXT_INPUT`, object must be 0, #470)
+//!
+//! | Off | W | Field |
+//! |---|---|---|
+//! | 12 | 2 | `layout` `LayoutId` u16, nonzero (0 → `MalformedFrame`) |
+//! | 14..64 | — | static padding |
+//!
+//! ## `SetComposition` (`0x0101`, `TEXT_INPUT`, object = `SurfaceId`, #472)
+//!
+//! | Off | W | Field |
+//! |---|---|---|
+//! | 12 | 1 | `mode` u8: 0 `Plain`, 1 `Preedit`, 2 `Off`; anything else is `MalformedFrame` |
+//! | 13..64 | — | static padding |
+//!
+//! ## `ClipboardOffer` (`0x0900`, `CLIPBOARD`, object must be 0, #457)
+//!
+//! | Off | W | Field |
+//! |---|---|---|
+//! | 12 | 4 | `serial` u32, the `ClipboardRequest`'s (0 → `SerialMismatch`) |
+//! | 16 | 4 | `total` u32: 0 declines; above `MAX_CLIPBOARD_BYTES` → `LimitExceeded` |
+//! | 20..64 | — | static padding |
+//!
+//! ## `ClipboardOfferData` (`0x0901`, `CLIPBOARD`, object must be 0, #457)
+//!
+//! | Off | W | Field |
+//! |---|---|---|
+//! | 12 | 4 | `serial` u32 (0 → `SerialMismatch`) |
+//! | 16 | 4 | `offset` u32; `offset + len` above `MAX_CLIPBOARD_BYTES` → `LimitExceeded` |
+//! | 20 | 1 | `len` u8, 1..=40 (else `MalformedFrame`) |
+//! | 21..24 | — | static padding |
+//! | 24..64 | — | `len` bytes of text, the rest zero (`ReservedBitsSet`) |
+//!
 //! # Events
 //!
 //! ## `Welcome` (`0x8001`, object must be 0)
@@ -250,6 +282,19 @@
 //! | 28 | 2 | `modifiers` u16 |
 //! | 30..64 | — | static padding |
 //!
+//! ## `Preedit` (`0x8102`, `TEXT_INPUT`, object must be 0, #472)
+//!
+//! Laid out as `Text`, except that `len` is `0..=36`: 0 clears the preedit.
+//!
+//! | Off | W | Field |
+//! |---|---|---|
+//! | 12 | 4 | `serial` u32 (the `Key` that changed it, or a fresh one on a cancel) |
+//! | 16 | 8 | `time_ns` u64 |
+//! | 24 | 1 | `len` u8, `0..=36` |
+//! | 25..28 | — | static padding |
+//! | 28 | `len` | UTF-8, no control characters |
+//! | 28+`len`..64 | — | padding, checked against `len` |
+//!
 //! ## `WindowAdded` (`0x8700`, `WINDOW_LIST`, object must be 0)
 //!
 //! | Off | W | Field |
@@ -290,6 +335,27 @@
 //! | 12..24 | — | static padding |
 //! | 24..56 | — | `output`, laid out as in `Welcome` |
 //! | 56..64 | — | static padding |
+//!
+//! ## `ClipboardRequest` (`0x8900`, `CLIPBOARD`, object must be 0, #457)
+//!
+//! | Off | W | Field |
+//! |---|---|---|
+//! | 12 | 4 | `serial` u32, the chord's `Key` serial (nonzero) |
+//! | 16 | 1 | `kind` u8: 1 copy, 2 cut; anything else is `MalformedFrame` |
+//! | 17..64 | — | static padding |
+//!
+//! ## `ClipboardPaste` (`0x8901`, `CLIPBOARD`, object must be 0, #457)
+//!
+//! | Off | W | Field |
+//! |---|---|---|
+//! | 12 | 4 | `serial` u32, the chord's `Key` serial (nonzero) |
+//! | 16 | 4 | `total` u32, 1..=`MAX_CLIPBOARD_BYTES` (else `MalformedFrame`) |
+//! | 20..64 | — | static padding |
+//!
+//! ## `ClipboardData` (`0x8902`, `CLIPBOARD`, object must be 0, #457)
+//!
+//! Laid out as `ClipboardOfferData`; a range past `MAX_CLIPBOARD_BYTES` or serial 0 is
+//! `MalformedFrame`.
 //!
 //! Empty-body events (`BufferRegistered`, `BufferReleased`, `BufferUnregistered`, `SurfaceCreated`,
 //! `WindowCreated`, `CloseRequested`, `KeyboardFocus`, `InputReset`): 12..64 static padding; see §3.1 for object rules.

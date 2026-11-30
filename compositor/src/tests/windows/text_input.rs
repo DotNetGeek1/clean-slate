@@ -1,8 +1,11 @@
 //! #309 text input: `Text` after key presses, compositor key repeat against the fake clock,
-//! and no repeat after focus moves.
+//! and no repeat after focus moves. #470 layout switching, AltGr and dead keys.
 
 use super::*;
-use clean_slate_graphics::input::{KEY_ENTER, KEY_ESCAPE, KEY_LEFT_CTRL};
+use clean_slate_graphics::input::{
+    KEY_ENTER, KEY_ESCAPE, KEY_LEFT_ALT, KEY_LEFT_CTRL, KEY_RIGHT_ALT,
+};
+use clean_slate_graphics::keymap::{self, LayoutId};
 use clean_slate_graphics::protocol::Features;
 
 const MS: u64 = 1_000_000;
@@ -80,7 +83,7 @@ fn welcome_offers_text_input_when_asked() {
         matches!(
             inbox.events.as_slice(),
             [(_, Event::Welcome { features, .. })]
-                if *features == Features(TEXT.0 | Features::OUTPUT_EVENTS)
+                if *features == Features(TEXT.0 | Features::OUTPUT_EVENTS | Features::CLIPBOARD)
         ),
         "{inbox:?}"
     );
@@ -276,4 +279,175 @@ fn input_reset_stops_the_repeat() {
         count(&h.drain(&a), |e| matches!(e, Event::KeyRepeat { .. })),
         0
     );
+}
+
+// ---- #470: layout switching -----------------------------------------------------------------
+
+const KEY_Q: KeyUsage = KeyUsage(0x14);
+const KEY_Y: KeyUsage = KeyUsage(0x1C);
+const KEY_Z: KeyUsage = KeyUsage(0x1D);
+const KEY_CARET: KeyUsage = KeyUsage(0x35);
+const SHELL_RIGHTS: u32 = GFX_CONNECT_BIT | GFX_SHELL_BIT;
+
+/// A connection that sent `Hello` asking for `features`, stamped with `rights`.
+fn stamped(h: &mut Harness, holder: u64, features: Features, rights: u32) -> Client {
+    let c = h.connect(holder);
+    h.inject(&forged(
+        &c,
+        Request::Hello {
+            version: ProtocolVersion {
+                major: PROTOCOL_MAJOR,
+                minor: PROTOCOL_MINOR,
+            },
+            features,
+        },
+        rights,
+        None,
+    ));
+    h.pump();
+    h.drain(&c);
+    c
+}
+
+/// Sends `SetKeyboardLayout` from `c` with `rights` and returns the errors `c` got.
+fn set_layout(h: &mut Harness, c: &Client, layout: LayoutId, rights: u32) -> Vec<ProtocolError> {
+    h.inject(&forged(
+        c,
+        Request::SetKeyboardLayout { layout },
+        rights,
+        None,
+    ));
+    h.pump();
+    h.drain(c).errors()
+}
+
+fn tap(h: &mut Harness, usage: KeyUsage) {
+    key(h, usage, KeyState::Pressed);
+    key(h, usage, KeyState::Released);
+}
+
+#[test]
+fn an_app_without_gfx_shell_cannot_change_the_layout() {
+    let Pair { mut h, mut a, .. } = typing_pair(TEXT);
+    // The focused app itself, as the kernel stamps it: `GFX_CONNECT` only.
+    assert_eq!(
+        set_layout(&mut h, &a, LayoutId::DE, GFX_CONNECT_BIT),
+        [ProtocolError::NotPermitted]
+    );
+    // The same through the harness's ordinary send path.
+    let inbox = h.roundtrip(
+        &mut a,
+        Request::SetKeyboardLayout {
+            layout: LayoutId::DE,
+        },
+    );
+    assert_eq!(inbox.errors(), [ProtocolError::NotPermitted]);
+    assert_eq!(h.comp.config().layout, &keymap::US);
+    tap(&mut h, KEY_Y);
+    assert_eq!(typed(&h.drain(&a)), ["K+1c", "T\"y\"", "K-1c"]);
+}
+
+#[test]
+fn the_shell_switches_the_layout_for_the_next_key() {
+    let Pair { mut h, a, .. } = typing_pair(TEXT);
+    let shell = stamped(&mut h, 4, TEXT, SHELL_RIGHTS);
+    tap(&mut h, KEY_Y);
+    assert_eq!(typed(&h.drain(&a)), ["K+1c", "T\"y\"", "K-1c"]);
+
+    assert_eq!(set_layout(&mut h, &shell, LayoutId::DE, SHELL_RIGHTS), []);
+    assert_eq!(h.comp.config().layout, &keymap::DE);
+    assert!(
+        h.drain(&a).events.is_empty(),
+        "nothing already typed is re-sent"
+    );
+    tap(&mut h, KEY_Y);
+    assert_eq!(typed(&h.drain(&a)), ["K+1c", "T\"z\"", "K-1c"]);
+
+    assert_eq!(set_layout(&mut h, &shell, LayoutId::FR, SHELL_RIGHTS), []);
+    tap(&mut h, KEY_Q);
+    assert_eq!(typed(&h.drain(&a)), ["K+14", "T\"a\"", "K-14"]);
+    assert_eq!(set_layout(&mut h, &shell, LayoutId::US, SHELL_RIGHTS), []);
+    tap(&mut h, KEY_Q);
+    assert_eq!(typed(&h.drain(&a)), ["K+14", "T\"q\"", "K-14"]);
+}
+
+#[test]
+fn a_switch_while_a_key_is_held_changes_only_keys_after_it() {
+    let Pair { mut h, a, .. } = typing_pair(TEXT);
+    let shell = stamped(&mut h, 4, TEXT, SHELL_RIGHTS);
+    key(&mut h, KEY_Y, KeyState::Pressed);
+    assert_eq!(set_layout(&mut h, &shell, LayoutId::DE, SHELL_RIGHTS), []);
+    // US Z is German Y.
+    key(&mut h, KEY_Z, KeyState::Pressed);
+    key(&mut h, KEY_Y, KeyState::Released);
+    key(&mut h, KEY_Z, KeyState::Released);
+    assert_eq!(
+        typed(&h.drain(&a)),
+        ["K+1c", "T\"y\"", "K+1d", "T\"y\"", "K-1c", "K-1d"]
+    );
+}
+
+#[test]
+fn set_keyboard_layout_needs_text_input_and_a_known_layout() {
+    let Pair { mut h, .. } = typing_pair(TEXT);
+    let plain_shell = stamped(&mut h, 4, Features(0), SHELL_RIGHTS);
+    assert_eq!(
+        set_layout(&mut h, &plain_shell, LayoutId::DE, SHELL_RIGHTS),
+        [ProtocolError::UnsupportedFeature]
+    );
+    let shell = stamped(&mut h, 5, TEXT, SHELL_RIGHTS);
+    assert_eq!(
+        set_layout(&mut h, &shell, LayoutId(99), SHELL_RIGHTS),
+        [ProtocolError::UnsupportedFeature]
+    );
+    assert_eq!(
+        h.comp.config().layout,
+        &keymap::US,
+        "refusals change nothing"
+    );
+    assert_eq!(set_layout(&mut h, &shell, LayoutId::UK, SHELL_RIGHTS), []);
+    assert_eq!(h.comp.config().layout, &keymap::UK);
+}
+
+#[test]
+fn altgr_and_dead_keys_reach_the_client_as_the_layout_says() {
+    let Pair { mut h, a, .. } = typing_pair(TEXT);
+    let shell = stamped(&mut h, 4, TEXT, SHELL_RIGHTS);
+    assert_eq!(set_layout(&mut h, &shell, LayoutId::DE, SHELL_RIGHTS), []);
+
+    key(&mut h, KEY_RIGHT_ALT, KeyState::Pressed);
+    tap(&mut h, KEY_Q);
+    key(&mut h, KEY_RIGHT_ALT, KeyState::Released);
+    key(&mut h, KEY_LEFT_ALT, KeyState::Pressed);
+    tap(&mut h, KEY_Q);
+    key(&mut h, KEY_LEFT_ALT, KeyState::Released);
+    assert_eq!(
+        typed(&h.drain(&a)),
+        ["K+e6", "K+14", "T\"@\"", "K-14", "K-e6", "K+e2", "K+14", "K-14", "K-e2"],
+        "AltGr+Q types @; left Alt+Q types nothing"
+    );
+
+    // A dead key: the raw key arrives with no text; the next letter composes (#472; the
+    // rules are in `composition`).
+    tap(&mut h, KEY_CARET);
+    tap(&mut h, KEY_A);
+    assert_eq!(
+        typed(&h.drain(&a)),
+        ["K+35", "K-35", "K+04", "T\"â\"", "K-04"]
+    );
+}
+
+#[test]
+fn the_initial_layout_comes_from_config() {
+    let mut h = Harness::decorated();
+    h.comp.set_config(Config {
+        layout: keymap::by_name(b"fr").unwrap(),
+        ..*h.comp.config()
+    });
+    let mut a = typing_client(&mut h, 2, TEXT);
+    let ba = h.buffer(&mut a, SIDE, SIDE, RED);
+    map(&mut h, &mut a, ba, A_AT);
+    h.drain(&a);
+    tap(&mut h, KEY_Q);
+    assert_eq!(typed(&h.drain(&a)), ["K+14", "T\"a\"", "K-14"]);
 }

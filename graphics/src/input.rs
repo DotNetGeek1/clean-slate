@@ -215,6 +215,12 @@ impl ModifierTracker {
         Modifiers(bits)
     }
 
+    /// True while the right Alt key is held and the left one is not: AltGr on a layout that
+    /// has it (#470). Not on the wire; `Modifiers` reports either Alt as `ALT`.
+    pub const fn altgr(&self) -> bool {
+        self.held & (1 << 6) != 0 && self.held & (1 << 2) == 0
+    }
+
     /// Applies one key transition; `Some(new)` only if the modifier value changed.
     pub fn fold(&mut self, usage: KeyUsage, state: KeyState) -> Option<Modifiers> {
         let before = self.modifiers();

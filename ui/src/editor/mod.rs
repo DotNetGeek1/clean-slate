@@ -6,6 +6,13 @@
 //!   model edits, and reports Ctrl-S to the caller.
 //! - [`EditorView`] paints the visible lines with the design tokens, keeps the cursor on
 //!   screen, maps pointer positions to text positions and reports the cursor's rect.
+//! - [`Editor::copy`], [`Editor::cut`] and [`Editor::paste`] are the clipboard operations
+//!   (#457). The editor never talks to the compositor: the app answers the compositor's
+//!   `ClipboardRequest` with `copy` (or `cut`) and feeds a completed paste to `paste`.
+//! - [`Editor::set_preedit`] and [`Editor::clear_preedit`] hold the composition in progress
+//!   (#472): text the view draws marked at the cursor that is not part of the document, its
+//!   undo history or its revision. The compositor's `Text` commits it like typing, replacing
+//!   the selection.
 //!
 //! The crate stays allocation-free: the caller hands the editor one byte arena of
 //! [`Limits::arena_bytes`] bytes (a `Vec<u8>` or `Box<[u8]>` in an app with a heap, an array
@@ -30,11 +37,16 @@ pub use view::EditorView;
 
 use core::ops::Range;
 
+use clean_slate_graphics::input::TEXT_RUN_MAX_BYTES;
+
 /// Columns a tab advances to (the next multiple of this).
 pub const TAB_COLUMNS: u32 = 4;
 
 /// Bytes one undo step record takes in the arena.
 const STEP_BYTES: usize = 32;
+
+/// Most bytes of preedit text: what one compositor `Preedit` event carries.
+pub const PREEDIT_MAX_BYTES: usize = TEXT_RUN_MAX_BYTES;
 
 /// Fixed caps for one editor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,6 +152,9 @@ pub struct Editor<S> {
     saved: u32,
     coalesce: Option<Coalesce>,
     history: History,
+    /// The composition in progress (#472), shown at the cursor; not part of the text.
+    preedit: [u8; PREEDIT_MAX_BYTES],
+    preedit_len: u8,
 }
 
 impl<S: AsRef<[u8]> + AsMut<[u8]>> Editor<S> {
@@ -165,6 +180,8 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Editor<S> {
                 next_serial: 1,
                 ..History::default()
             },
+            preedit: [0; PREEDIT_MAX_BYTES],
+            preedit_len: 0,
         };
         editor.set_start(0, 0);
         Ok(editor)
@@ -183,6 +200,7 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Editor<S> {
         self.raw_delete(0..self.len);
         self.raw_insert(0, Source::Bytes(text.as_bytes()));
         self.clear_history();
+        self.clear_preedit();
         self.cursor = 0;
         self.anchor = 0;
         self.goal = None;
@@ -343,6 +361,60 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Editor<S> {
         }
         let end = self.word_right(self.cursor);
         self.delete_range(self.cursor..end)
+    }
+
+    // ---- clipboard (#457) ------------------------------------------------------------------
+
+    /// The selected text, for a copy; empty when nothing is selected. Changes nothing.
+    pub fn copy(&self) -> &str {
+        self.selected_text()
+    }
+
+    /// Cut: hands the selected text to `take` (to offer it to the clipboard), then deletes it
+    /// as one undo step. With nothing selected, `take` is not called and nothing changes;
+    /// returns whether anything was cut.
+    pub fn cut(&mut self, take: impl FnOnce(&str)) -> bool {
+        let Some(range) = self.selection() else {
+            return false;
+        };
+        take(self.selected_text());
+        self.delete_range(range)
+    }
+
+    /// Paste: inserts `text` at the cursor, replacing the selection, as one undo step (like
+    /// [`Editor::insert`]). A paste that would pass [`Limits::text_bytes`] or
+    /// [`Limits::lines`] is refused whole with [`EditError`] and changes nothing; it is never
+    /// cut short. Pasting nothing changes nothing, so an empty paste keeps the selection.
+    pub fn paste(&mut self, text: &str) -> Result<(), EditError> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        self.insert(text)
+    }
+
+    // ---- composition (#472) ------------------------------------------------------------------
+
+    /// Shows `text` as the composition in progress at the cursor, replacing any earlier
+    /// preedit; empty clears it. The text, selection, undo history and revision do not change.
+    /// Refused (returns false, nothing changes) for more than [`PREEDIT_MAX_BYTES`] bytes or a
+    /// control character, which a compositor `Preedit` never carries.
+    pub fn set_preedit(&mut self, text: &str) -> bool {
+        if text.len() > PREEDIT_MAX_BYTES || text.chars().any(char::is_control) {
+            return false;
+        }
+        self.preedit[..text.len()].copy_from_slice(text.as_bytes());
+        self.preedit_len = text.len() as u8;
+        true
+    }
+
+    /// Removes the preedit (the composition was committed or cancelled).
+    pub fn clear_preedit(&mut self) {
+        self.preedit_len = 0;
+    }
+
+    /// The composition in progress; empty when there is none.
+    pub fn preedit(&self) -> &str {
+        core::str::from_utf8(&self.preedit[..usize::from(self.preedit_len)]).unwrap_or("")
     }
 
     fn replace_selection(&mut self, text: &str, typing: bool) -> Result<(), EditError> {

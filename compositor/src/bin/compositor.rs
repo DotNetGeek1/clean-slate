@@ -31,6 +31,7 @@ use clean_slate_compositor::backend::{
     NoInput, PortFailure, PortServer, SharedBufferMapper, WaitFailure, WaitRequest, WorkWaiter,
     WAKE_ALL, WAKE_DISPLAY, WAKE_INPUT, WAKE_NOTICES, WAKE_REQUESTS,
 };
+use clean_slate_compositor::clipboard::{self, PasteRecord};
 use clean_slate_compositor::diag::{self, DiagTracker};
 use clean_slate_compositor::{Compositor, Config, DefaultPolicy, Io};
 use clean_slate_graphics::abi::display::{
@@ -622,6 +623,11 @@ pub extern "C" fn _start() -> ! {
         tracker.observe(compositor, &mut |line| console(&boot, &line));
         diag::input_trace_lines(&compositor.take_input_trace(), &mut |line| {
             console(&boot, &line)
+        });
+        // Each paste for the privacy ledger (#457): source, destination and size, never the
+        // text. The compositor has no ledger report path yet, so the console carries it.
+        compositor.drain_pastes(&mut |record: &PasteRecord| {
+            console(&boot, &clipboard::paste_line(record))
         });
         // The kernel registered the graphics port before this process ran. The first
         // submitted present is the display presenting, which is after `[COMP] started`.

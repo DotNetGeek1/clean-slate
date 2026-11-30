@@ -2,10 +2,12 @@
 
 use crate::geometry::{BufferRect, Rect, Scale120, Size};
 use crate::ids::{ClientBufferId, ObjectId, Serial, SurfaceId, WindowId};
+use crate::keymap::{ComposeMode, LayoutId};
 use crate::pixel::{BufferLayout, ColorSpace, PixelFormat};
 use crate::role::SurfaceRole;
 use crate::window::{ResizeEdges, WindowHandle, WindowTitle};
 
+use super::clipboard::{self, ClipboardChunk};
 use super::*;
 
 /// Maximum damage rects per frame (§2.2).
@@ -100,6 +102,27 @@ pub enum Request {
     /// `ActivateWindow` (0x0700, `WINDOW_LIST`): raise and focus a listed window. Only the
     /// shell negotiates the feature, so only the shell can send it.
     ActivateWindow { window: WindowHandle },
+    /// `SetKeyboardLayout` (0x0100, `TEXT_INPUT`, #470): make `layout` the active keyboard
+    /// layout from the next key on. Needs `GFX_SHELL` in the envelope's rights.
+    SetKeyboardLayout { layout: LayoutId },
+    /// `SetComposition` (0x0101, `TEXT_INPUT`, #472): how dead keys compose while `surface`
+    /// has keyboard focus. Every surface starts in [`ComposeMode::Plain`]; `Preedit` asks for
+    /// `Preedit` events (composition enabled), `Off` for raw dead keys (composition disabled).
+    SetComposition {
+        surface: SurfaceId,
+        mode: ComposeMode,
+    },
+    /// `ClipboardOffer` (0x0900, `CLIPBOARD`, #457): answers the `ClipboardRequest` with
+    /// `serial`. `total` bytes of text follow in `ClipboardOfferData`; 0 declines (nothing
+    /// selected) and leaves the clipboard as it was.
+    ClipboardOffer { serial: Serial, total: u32 },
+    /// `ClipboardOfferData` (0x0901, `CLIPBOARD`, #457): the chunk of offer `serial` that
+    /// starts at byte `offset`.
+    ClipboardOfferData {
+        serial: Serial,
+        offset: u32,
+        chunk: ClipboardChunk,
+    },
 }
 
 impl Request {
@@ -126,6 +149,10 @@ impl Request {
             Self::BeginResize { .. } => OP_BEGIN_RESIZE,
             Self::AckConfigure { .. } => OP_ACK_CONFIGURE,
             Self::ActivateWindow { .. } => OP_ACTIVATE_WINDOW,
+            Self::SetKeyboardLayout { .. } => OP_SET_KEYBOARD_LAYOUT,
+            Self::SetComposition { .. } => OP_SET_COMPOSITION,
+            Self::ClipboardOffer { .. } => OP_CLIPBOARD_OFFER,
+            Self::ClipboardOfferData { .. } => OP_CLIPBOARD_OFFER_DATA,
         }
     }
 
@@ -248,6 +275,31 @@ impl Request {
                 }
                 write_u32_le(&mut out, 12, window.raw());
             }
+            Self::SetKeyboardLayout { layout } => {
+                if layout.0 == 0 {
+                    return Err(ProtocolError::MalformedFrame);
+                }
+                write_u16_le(&mut out, 12, layout.0);
+            }
+            Self::SetComposition { surface, mode } => {
+                write_u32_le(&mut out, 8, surface.0.encode());
+                out[12] = mode.as_u8();
+            }
+            Self::ClipboardOffer { serial, total } => {
+                serial_required_request(serial.0)?;
+                clipboard::check_total(total, true, true)?;
+                write_u32_le(&mut out, 12, serial.0);
+                write_u32_le(&mut out, 16, total);
+            }
+            Self::ClipboardOfferData {
+                serial,
+                offset,
+                chunk,
+            } => {
+                serial_required_request(serial.0)?;
+                write_u32_le(&mut out, 12, serial.0);
+                clipboard::encode_data(&mut out, offset, &chunk, true)?;
+            }
         }
         Ok(out)
     }
@@ -349,9 +401,42 @@ impl Request {
                     .ok_or(ProtocolError::InvalidObject)
                     .map_err(|c| decode_error(c, bytes))?,
             },
+            OP_SET_KEYBOARD_LAYOUT => match read_u16_le(bytes, 12) {
+                0 => return Err(decode_error(ProtocolError::MalformedFrame, bytes)),
+                id => Self::SetKeyboardLayout {
+                    layout: LayoutId(id),
+                },
+            },
+            OP_SET_COMPOSITION => Self::SetComposition {
+                surface: SurfaceId(required_id(object).map_err(|c| decode_error(c, bytes))?),
+                mode: ComposeMode::from_u8(bytes[12])
+                    .ok_or(ProtocolError::MalformedFrame)
+                    .map_err(|c| decode_error(c, bytes))?,
+            },
+            OP_CLIPBOARD_OFFER => {
+                Self::decode_clipboard_offer_body(bytes).map_err(|c| decode_error(c, bytes))?
+            }
+            OP_CLIPBOARD_OFFER_DATA => {
+                let serial = serial_required_request(read_u32_le(bytes, 12))
+                    .map_err(|c| decode_error(c, bytes))?;
+                let (offset, chunk) =
+                    clipboard::decode_data(bytes, true).map_err(|c| decode_error(c, bytes))?;
+                Self::ClipboardOfferData {
+                    serial,
+                    offset,
+                    chunk,
+                }
+            }
             _ => return Err(decode_error(ProtocolError::UnknownOpcode, bytes)),
         };
         Ok(Tagged { tag, message })
+    }
+
+    fn decode_clipboard_offer_body(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        let serial = serial_required_request(read_u32_le(bytes, 12))?;
+        let total = read_u32_le(bytes, 16);
+        clipboard::check_total(total, true, true)?;
+        Ok(Self::ClipboardOffer { serial, total })
     }
 
     fn encode_hello_body(

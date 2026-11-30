@@ -4,6 +4,10 @@
 //! without it, printable keys map through [`keymap::US`]. Control keys always come from
 //! `Key` presses and `KeyRepeat` (0x8101). A left-button press places the cursor (Shift
 //! extends the selection) and a drag selects. Ctrl-S is reported, never handled.
+//!
+//! A `Preedit` (0x8102, #472) replaces the editor's preedit; the `Text` after its clear
+//! commits. While a preedit is shown, Backspace and Escape only cancel the composition (the
+//! compositor clears the preedit right after the key), so they delete nothing.
 
 use clean_slate_graphics::input::{KeyState, KeyUsage, Modifiers, PointerButton};
 use clean_slate_graphics::{keymap, Event, Fixed24_8, Point};
@@ -12,6 +16,7 @@ use super::{EditError, Editor, EditorView, Motion};
 use crate::layout::RectExt;
 
 const USAGE_ENTER: u16 = 0x28;
+const USAGE_ESCAPE: u16 = 0x29;
 const USAGE_BACKSPACE: u16 = 0x2A;
 const USAGE_TAB: u16 = 0x2B;
 const USAGE_HOME: u16 = 0x4A;
@@ -104,6 +109,11 @@ impl EditorInput {
                 Response::Ignored
             }
             Event::Text { text, .. } => self.text(editor, view, text.as_str()),
+            Event::Preedit { text, .. } => {
+                editor.set_preedit(text.as_ref().map_or("", |t| t.as_str()));
+                view.follow_cursor(editor);
+                Response::Moved
+            }
             Event::PointerEnter { x, y, .. } | Event::PointerMotion { x, y, .. } => {
                 self.motion(editor, view, point(x, y))
             }
@@ -127,6 +137,7 @@ impl EditorInput {
             Event::InputReset | Event::KeyboardFocus { .. } => {
                 self.shift = false;
                 self.dragging = false;
+                editor.clear_preedit();
                 editor.break_undo_group();
                 Response::Ignored
             }
@@ -134,13 +145,14 @@ impl EditorInput {
         }
     }
 
-    /// Typed text (a `Text` event).
+    /// Typed text (a `Text` event). It commits any composition: the preedit goes.
     pub fn text<S: AsRef<[u8]> + AsMut<[u8]>>(
         &mut self,
         editor: &mut Editor<S>,
         view: &mut EditorView,
         text: &str,
     ) -> Response {
+        editor.clear_preedit();
         let response = match editor.type_text(text) {
             Ok(()) => Response::Edited,
             Err(e) => Response::Refused(e),
@@ -161,6 +173,9 @@ impl EditorInput {
         let shift = modifiers.contains(Modifiers::SHIFT);
         let ctrl = modifiers.contains(Modifiers::CTRL);
         let alt = modifiers.contains(Modifiers::ALT) || modifiers.contains(Modifiers::SUPER);
+        if !editor.preedit().is_empty() && matches!(usage.0, USAGE_BACKSPACE | USAGE_ESCAPE) {
+            return Response::Moved;
+        }
         let page = view.rows(editor).saturating_sub(1).max(1);
         let motion = match usage.0 {
             USAGE_LEFT if ctrl => Some(Motion::WordLeft),

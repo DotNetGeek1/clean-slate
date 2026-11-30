@@ -28,6 +28,8 @@ pub enum ProtocolError {
     SerialMismatch = 43,
     UnsupportedFeature = 50,
     NotPermitted = 51,
+    /// A clipboard offer whose chunks are out of order or whose text is not UTF-8 (#457).
+    ClipboardRejected = 60,
 }
 
 impl ProtocolError {
@@ -61,6 +63,7 @@ impl ProtocolError {
             43 => Some(Self::SerialMismatch),
             50 => Some(Self::UnsupportedFeature),
             51 => Some(Self::NotPermitted),
+            60 => Some(Self::ClipboardRejected),
             _ => None,
         }
     }

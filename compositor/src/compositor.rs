@@ -7,7 +7,7 @@ use clean_slate_graphics::abi::input::READ_BATCH_MAX_RECORDS;
 use clean_slate_graphics::connection::{Admission, RequestError};
 use clean_slate_graphics::geometry::{BufferRect, Point, Rect, RectSet, Size};
 use clean_slate_graphics::ids::{ClientBufferId, Serial, SurfaceId, WindowId};
-use clean_slate_graphics::keymap::{self, Layout};
+use clean_slate_graphics::keymap::{self, Composer, Layout};
 use clean_slate_graphics::limits::{
     MAX_BUFFERS_PER_CLIENT, MAX_CLIENTS, MAX_CLIENT_STALL_ITERATIONS, MAX_PRESENT_DAMAGE_RECTS,
     MAX_REGISTERED_BUFFERS, MAX_SURFACES, MAX_SURFACES_PER_CLIENT, MAX_SURFACE_EXTENT, MAX_WINDOWS,
@@ -36,6 +36,7 @@ use crate::backend::{
     WAKE_REQUESTS,
 };
 use crate::client::{BufferEntry, ClientIdentity, ClientSlot, SurfaceEntry, WindowEntry};
+use crate::clipboard::Clipboard;
 use crate::compose::{self, Decor, Footprint, OpaqueCover, Visual};
 use crate::input::{Hit, Seat};
 use crate::present::{DisplayHealth, PresentTracker};
@@ -47,6 +48,8 @@ use crate::wm::{GrabKind, PlaceRequest, Target, WindowPolicy, Wm, WmHit};
 use clean_slate_graphics::window::WindowTitle;
 use clean_slate_ui::chrome::ChromeState;
 
+mod clipboard;
+mod composition;
 mod output;
 mod routing;
 
@@ -69,7 +72,9 @@ pub struct Config {
     /// Retry interval for a client whose event ring is full; after
     /// [`MAX_CLIENT_STALL_ITERATIONS`] retries it is disconnected with `QueueOverflow`.
     pub stall_retry_ns: u64,
-    /// Layout for `Text` events (#309).
+    /// Layout for `Text` events (#309): the initial one, from the launch option
+    /// (`keymap::by_name`) when one is passed, and the active one after the shell's
+    /// `SetKeyboardLayout` (#470).
     pub layout: &'static Layout,
     /// Key repeat for clients that negotiated `TEXT_INPUT` (#309).
     pub repeat: RepeatConfig,
@@ -175,7 +180,8 @@ const EMPTY_RECT: Rect = Rect {
     height: 0,
 };
 
-/// The compositor. Large (about 220 KB): keep it in static or heap storage.
+/// The compositor. Large (about 270 KB with the clipboard's three 16 KiB buffers): keep it in
+/// static or heap storage.
 pub struct Compositor<P: WindowPolicy> {
     clients: [ClientSlot; MAX_CLIENTS],
     budget: GlobalBudget,
@@ -186,11 +192,18 @@ pub struct Compositor<P: WindowPolicy> {
     backlog: bool,
     seat: Seat,
     repeater: KeyRepeater,
+    /// The dead key waiting for its next character (#472); one per seat.
+    composer: Composer,
+    /// The connection last sent a non-empty `Preedit` that was not yet cleared (#472).
+    preedit: Option<ConnectionId>,
     /// `now_ns` read before the current input drain; repeat timing starts from it.
     input_clock_ns: u64,
     trace: InputTrace,
     wm: Wm,
     window_list: WindowList,
+    /// The clipboard (#457): one text item, its owner, the pending offer and the paste being
+    /// delivered.
+    clipboard: Clipboard,
     policy: P,
     config: Config,
     stats: Stats,
@@ -208,10 +221,13 @@ impl<P: WindowPolicy> Compositor<P> {
             backlog: false,
             seat: Seat::new(),
             repeater: KeyRepeater::new(),
+            composer: Composer::new(),
+            preedit: None,
             input_clock_ns: 0,
             trace: InputTrace::new(),
             wm: Wm::new(),
             window_list: WindowList::new(),
+            clipboard: Clipboard::new(),
             policy,
             config,
             stats: Stats {
@@ -445,6 +461,7 @@ impl<P: WindowPolicy> Compositor<P> {
             .clients
             .iter()
             .any(|c| c.is_live() && !c.outbox.is_empty())
+            || self.clipboard.delivery().target().is_some()
         {
             let retry = now_ns.saturating_add(self.config.stall_retry_ns);
             deadline = Some(deadline.map_or(retry, |d| d.min(retry)));
@@ -691,6 +708,37 @@ impl<P: WindowPolicy> Compositor<P> {
                 self.restore(key);
                 self.activate(key);
                 return Ok(());
+            }
+            Request::ClipboardOffer { serial, total } => {
+                return self.clipboard_offer(slot, serial, total);
+            }
+            Request::ClipboardOfferData {
+                serial,
+                offset,
+                chunk,
+            } => {
+                return self.clipboard_offer_data(slot, serial, offset, &chunk);
+            }
+            Request::SetKeyboardLayout { layout } => {
+                if !self.clients[slot]
+                    .features()
+                    .contains(Features(Features::TEXT_INPUT))
+                {
+                    return Err(ProtocolError::UnsupportedFeature);
+                }
+                // Authority comes only from the envelope's rights: the shell's `GFX_SHELL`.
+                if !RoleGrant::from_rights_bits(envelope.rights).has_shell() {
+                    return Err(ProtocolError::NotPermitted);
+                }
+                // The next key looks the new table up; nothing already sent changes, but a
+                // pending dead key from the old table is dropped (#472).
+                self.config.layout =
+                    keymap::by_id(layout).ok_or(ProtocolError::UnsupportedFeature)?;
+                self.cancel_composition();
+                return Ok(());
+            }
+            Request::SetComposition { surface, mode } => {
+                return self.set_composition(slot, envelope.connection, surface, mode);
             }
             _ => {}
         }
@@ -942,7 +990,11 @@ impl<P: WindowPolicy> Compositor<P> {
             }
             Request::BeginMove { .. }
             | Request::BeginResize { .. }
-            | Request::ActivateWindow { .. } => Ok(()),
+            | Request::ActivateWindow { .. }
+            | Request::SetKeyboardLayout { .. }
+            | Request::SetComposition { .. }
+            | Request::ClipboardOffer { .. }
+            | Request::ClipboardOfferData { .. } => Ok(()),
             Request::AckConfigure { window, serial } => {
                 client.objects.window_mut(window)?.configure.ack(serial)?;
                 resend_wanted(client, window);
@@ -1015,12 +1067,21 @@ impl<P: WindowPolicy> Compositor<P> {
             damage,
             needs_composite,
             stats,
+            clipboard,
+            preedit,
             ..
         } = self;
         let client = &mut clients[slot];
         let Some(identity) = client.identity else {
             return;
         };
+        // The clipboard is cleared when the connection that set it goes (#457).
+        clipboard.connection_closed(identity.connection);
+        // Nobody is left to clear a preedit for; the focus change that follows cancels the
+        // composition itself (#472).
+        if *preedit == Some(identity.connection) {
+            *preedit = None;
+        }
         for id in client.registered.iter().flatten() {
             if let Ok(entry) = client.objects.buffer(*id) {
                 io.buffers.unmap(entry.mapping);
@@ -1061,6 +1122,12 @@ impl<P: WindowPolicy> Compositor<P> {
                         break;
                     }
                 }
+            }
+            if !gone && !stalled {
+                gone = matches!(
+                    self.stream_paste(identity.connection, io),
+                    clipboard::Streamed::Gone
+                );
             }
             if gone {
                 self.teardown(slot, None, io);
