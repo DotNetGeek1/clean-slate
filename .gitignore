@@ -1,1 +1,3 @@
 /target/
+# The examples' lock files: their dependencies are this checkout's crates, by path.
+/examples/*/Cargo.lock

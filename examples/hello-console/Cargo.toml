@@ -1,0 +1,32 @@
+[package]
+name = "hello-console"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Read by `cs build`. Grant names: Console, ConsoleClient, ConsoleSession, NetworkClient,
+# NetworkStats, GraphicsAppRole, HomeDirectory, DocumentsDirectory, Spawn, SystemObserver,
+# LedgerReader. heap-pages is the heap budget in 4 KiB pages; 0 is no heap. window = true is a
+# windowed app: linked as a desktop app and started with a DesktopLaunchPage.
+[package.metadata.clean-slate]
+name = "hello-console"
+version = "0.1.0"
+grants = ["Console"]
+heap-pages = 0
+window = false
+
+[dependencies]
+clean-slate-native-abi = { path = "../../native-abi" }
+clean-slate-runtime = { path = "../../runtime" }
+
+[build-dependencies]
+clean-slate-sdk-build = { path = "../../sdk-build" }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+
+# The app is a workspace of its own, also when it sits inside another workspace's tree.
+[workspace]

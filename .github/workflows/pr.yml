@@ -28,6 +28,7 @@ on:
       - "raster/**"
       - "sdk-build/**"
       - "cs/**"
+      - "examples/**"
       - "rootfs/**"
       - "service-fixtures/**"
       - "service-lifecycle/**"
@@ -71,6 +72,7 @@ on:
       - "raster/**"
       - "sdk-build/**"
       - "cs/**"
+      - "examples/**"
       - "rootfs/**"
       - "service-fixtures/**"
       - "service-lifecycle/**"
@@ -200,6 +202,24 @@ jobs:
 
       - name: Clippy (cs)
         run: cargo clippy -p clean-slate-cs --all-targets -- -D warnings
+
+      # #455: the sample apps are not workspace members (`cargo fmt --all` and the lines above
+      # do not reach them). They build with `cs build`, the way a third party's app does, so a
+      # runtime change that breaks an item they use fails here.
+      - name: Examples (cs build)
+        env:
+          RUSTUP_AUTO_INSTALL: "0"
+        run: |
+          cargo build -p clean-slate-cs
+          for example in hello-console hello-window; do
+            (cd "examples/$example" && cargo fmt --check)
+            target/debug/cs build --path "examples/$example"
+          done
+          (cd examples/hello-console && RUSTC_BOOTSTRAP=1 cargo clippy --target x86_64-unknown-none -Z build-std=core,compiler_builtins --release -- -D warnings)
+          cd examples/hello-window
+          cargo test
+          cargo clippy --tests -- -D warnings
+          RUSTC_BOOTSTRAP=1 cargo clippy --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins --release -- -D warnings
 
       - name: Clippy (store)
         run: cargo clippy -p clean-slate-store --all-targets -- -D warnings
@@ -409,8 +429,9 @@ jobs:
           cargo test -p clean-slate-linux-abi
           cargo test -p clean-slate-elf
           cargo test -p clean-slate-sdk-build
-          # Includes cs/tests/new_and_build.rs: cs new, then cs build of the app with -Z build-std
-          # in an empty directory outside the checkout.
+          # Includes cs/tests/new_and_build.rs: cs new (console and --window), then cs build of
+          # the app with -Z build-std in an empty directory outside the checkout; and
+          # cs/tests/examples.rs: examples/ is exactly what cs new --relative writes.
           cargo test -p clean-slate-cs
           # verify-m9-fixture, clean-slate-rootfs --features std and the M9-gated kernel
           # host tests run once, as steps of `cargo xtask test-m9` in the acceptance job.

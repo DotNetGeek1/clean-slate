@@ -32,13 +32,21 @@ fn main() -> ExitCode {
             print!("{USAGE}");
             ExitCode::SUCCESS
         }
-        Command::New { name, sdk, git } => {
+        Command::New {
+            name,
+            sdk,
+            git,
+            window,
+            relative,
+        } => {
             let sdk_env = env::var_os(SDK_ENV);
             match new_app(
                 &name,
                 sdk.as_deref(),
                 sdk_env.as_deref(),
                 git.as_deref(),
+                window,
+                relative,
                 &cwd,
             ) {
                 Ok(dir) => {
