@@ -5,17 +5,18 @@
 //!
 //! 1. **Activity**: from the serial shell (the native shell), `fetch` the fixture's page,
 //!    `fetch http://10.77.0.50:0/` (outside the shell's policy, so refused), and
-//!    `echo hi > note.txt`. Once the network service has had time to report the fetch's closed
-//!    connection (at most every 10 s), a click on the rail's Shutdown stops every row, so the
-//!    audit service writes its ledger index at stop, and the guest powers QEMU off.
+//!    `echo hi > note.txt`. Then, at once, a click on the rail's Shutdown stops every row: the
+//!    network service reports the fetch's closed connection at its stop, the audit service
+//!    stops after it (#430) and writes its ledger index, and the guest powers QEMU off.
 //! 2. **Read back**: on the same disk, the audit service loads its ledger, and `ledger nsh` in
-//!    the serial shell must list the fixture's destination with one connection, the refused
+//!    the serial shell must list the fixture's destination with one connection and the bytes
+//!    it read, the refused
 //!    destination and `note.txt` written and created. Then the task monitor, opened from the
 //!    rail, sorted by PID, and clicked on the serial shell's row, shows its Access view: the
 //!    monitor reports the same counts, and a screendump shows each section title and the rows
 //!    above exactly as the host renders them (their ages and byte counts aside).
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use clean_slate_capability::{NetDestination, NetTransport, ResourceClass};
 use clean_slate_graphics::{Point, Rect};
@@ -50,8 +51,6 @@ const LANE_TIMEOUT: Duration = Duration::from_secs(600);
 const STEP_TIMEOUT: Duration = Duration::from_secs(60);
 /// Every row gets a stop notice and up to two seconds; they all answer at once in practice.
 const STOP_TIMEOUT: Duration = Duration::from_secs(120);
-/// The network service's per-destination report interval (10 s, #408), a drain, and margin.
-const CLOSE_REPORT_WAIT: Duration = Duration::from_secs(15);
 const ARTIFACTS: &str = "system-ledger";
 const FIRST_LOG: &str = "system-ledger/serial-1.log";
 const SECOND_LOG: &str = "system-ledger/serial-2.log";
@@ -162,6 +161,12 @@ fn check_listing(segment: &str, shell: u64) -> Result<(), String> {
             "ledger nsh: {FIXTURE_DESTINATION} should show one connection: {fixture:?}"
         ));
     }
+    // #430: the close reaches the ledger even when it is only reported at stop.
+    if words.get(3) != Some(&"in") || words.get(4).is_none_or(|bytes| *bytes == "0B") {
+        return Err(format!(
+            "ledger nsh: {FIXTURE_DESTINATION} should show the bytes it read: {fixture:?}"
+        ));
+    }
     if !found
         .refused
         .iter()
@@ -247,6 +252,8 @@ fn known_rows() -> (FileRow, DestinationRow, RefusalRow) {
         }
         .encode(),
         connections: 1,
+        bytes_in: 120,
+        bytes_out: 80,
         ..DestinationRow::default()
     };
     let refused = RefusalRow {
@@ -453,7 +460,6 @@ fn activity(disk: &std::path::Path, fixture_port: u16) -> Result<(), XtaskError>
             Err(format!("no {FIXTURE_BODY:?} from the shell"))
         }
     })?;
-    let fetched = Instant::now();
 
     println!("\n[SLG ] step: a connect outside the shell's policy");
     lane.session.mark();
@@ -476,15 +482,8 @@ fn activity(disk: &std::path::Path, fixture_port: u16) -> Result<(), XtaskError>
         }
     })?;
 
-    // The network service reports a destination's closed connections at most once per 10 s
-    // (#408); its report at stop comes after the audit service has stopped (init stops the
-    // rows last first), so the close must be reported, and drained, before the shutdown.
-    let waited = fetched.elapsed();
-    if waited < CLOSE_REPORT_WAIT {
-        println!("\n[SLG ] step: wait for the close to reach the ledger");
-        lane.pace(CLOSE_REPORT_WAIT - waited)?;
-    }
-
+    // No wait for the network service's periodic close report (at most once per 10 s, #408):
+    // it reports the rest at stop, and init stops the audit service after it (#430).
     println!("\n[SLG ] step: shut down from the rail");
     lane.power_click(RailPower::ShutDown)?;
     let status = lane.session.wait_for_exit("power-off", STOP_TIMEOUT)?;
@@ -619,6 +618,11 @@ mod tests {
         assert!(check_listing(&twice, SHELL)
             .unwrap_err()
             .contains("one connection"));
+        // #430: a close only reported at stop still has its bytes.
+        let unreported = listed().replace("in   120B", "in     0B");
+        assert!(check_listing(&unreported, SHELL)
+            .unwrap_err()
+            .contains("bytes it read"));
         let read_only = listed().replace("write,create", "read");
         assert!(check_listing(&read_only, SHELL).is_err());
         let with_read = listed().replace("write,create", "read,write,create");
