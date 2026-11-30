@@ -146,11 +146,7 @@ pub(crate) fn task_stack_margin_bytes(rsp: u64) -> Option<u64> {
     })
 }
 
-#[cfg(not(any(
-    feature = "m1-self-test",
-    feature = "m2-double-fault-self-test",
-    feature = "m2-timer-self-test"
-)))]
+#[cfg(clean_slate_linux)]
 pub(crate) const TASK_STACK_MIN_MARGIN_BYTES: u64 = 16 * 1024;
 
 pub(crate) unsafe fn restore_task_context(stack_pointer: u64) -> ! {

@@ -741,9 +741,18 @@ pub(crate) fn launch_builtin_service(
                 scheduler_slot: launched.scheduler_slot,
             })
         }
-        #[cfg(clean_slate_system_init)]
+        #[cfg(all(clean_slate_system_init, clean_slate_linux))]
         BuiltinServiceImage::LinuxShell => {
             super::system_shell::launch(allocator, kernel_stack_top, scheduler_slot, context)
+        }
+        // #441: a kernel without the Linux personality refuses a Linux image at load.
+        #[cfg(all(clean_slate_system_init, not(clean_slate_linux)))]
+        BuiltinServiceImage::LinuxShell => {
+            crate::diagnostics::log::kernel_log_fmt(format_args!(
+                "[LNX ] load refused service={}: this kernel has no Linux personality (build with --features linux-personality)\n",
+                service.0
+            ));
+            Err("linux image refused: the linux personality is not in this build")
         }
         #[cfg(clean_slate_system_init)]
         BuiltinServiceImage::AuditUserspacePayload => {

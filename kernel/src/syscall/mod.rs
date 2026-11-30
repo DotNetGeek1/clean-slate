@@ -1,6 +1,7 @@
 //! SYSCALL ABI: numbers, error codes, MSR setup and the Rust-side dispatcher
 //! entered from `clean_slate_syscall_entry` in `arch/x86_64/asm.rs`.
 
+#[cfg(clean_slate_linux)]
 pub(crate) mod linux;
 pub(crate) mod validation;
 use crate::arch::x86_64::asm::clean_slate_syscall_entry;
@@ -717,13 +718,21 @@ extern "C" fn clean_slate_syscall_dispatch(context: *mut SyscallContext) -> u64 
             let _ = pid;
             dispatch_native(frame);
         }
+        #[cfg(clean_slate_linux)]
         SyscallRoute::Linux { pid, generation } => {
             linux::dispatch(frame, pid, generation);
             #[cfg(feature = "m8-linux-dispatch-self-test")]
             crate::selftest::m8_linux_dispatch::maybe_complete_m8_linux_dispatch();
         }
+        #[cfg(clean_slate_linux)]
         SyscallRoute::LinuxRejectMissingGeneration { pid } => {
             linux::reject_missing_generation(frame, pid);
+        }
+        // #441: a build without the Linux personality loads no Linux process, so a caller
+        // tagged with it is a kernel bookkeeping fault: fail it closed like an unresolved one.
+        #[cfg(not(clean_slate_linux))]
+        SyscallRoute::Linux { .. } | SyscallRoute::LinuxRejectMissingGeneration { .. } => {
+            fail_closed_unresolved_syscall_caller("linux personality is not in this build")
         }
         SyscallRoute::FailClosed { reason } => fail_closed_unresolved_syscall_caller(reason),
     }
@@ -743,10 +752,13 @@ pub(crate) enum SyscallRoute {
     Native {
         pid: u64,
     },
+    // Without the Linux personality these routes fail closed and read nothing (#441).
+    #[cfg_attr(not(clean_slate_linux), allow(dead_code))]
     Linux {
         pid: u64,
         generation: InstanceGeneration,
     },
+    #[cfg_attr(not(clean_slate_linux), allow(dead_code))]
     LinuxRejectMissingGeneration {
         pid: u64,
     },

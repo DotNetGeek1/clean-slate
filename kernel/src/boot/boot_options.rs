@@ -87,13 +87,22 @@ pub(crate) struct BootOption {
     /// The desktop also declares the terminal rows (#311): `q0`, `q1` and their `-terminal`
     /// spellings. Only `q0-bare` and `q1-bare` leave them out.
     pub(crate) terminal: bool,
-    /// The shell rows run BusyBox instead of the native shell (#392):
-    /// `opt/clean-slate/shell=busybox`, read apart from the desktop value and in any mode.
+    /// The option asks for BusyBox in the shell rows instead of the native shell (#392):
+    /// `opt/clean-slate/shell=busybox`, read apart from the desktop value and in any mode. Only a
+    /// kernel with the Linux personality grants it (#441, [`BUSYBOX_WORD`]).
     pub(crate) busybox: bool,
     /// `opt/clean-slate/shell` held a value other than `busybox` or `native`.
     shell_not_understood: bool,
     detail: Detail,
 }
+
+/// The `desktop_mode` bit `shell=busybox` sets: BusyBox runs on the Linux personality, so a
+/// kernel without it sets none and the shell rows run the native shell (#441).
+const BUSYBOX_WORD: u64 = if cfg!(clean_slate_linux) {
+    DESKTOP_MODE_BUSYBOX
+} else {
+    0
+};
 
 impl BootOption {
     const fn off() -> Self {
@@ -114,7 +123,7 @@ impl BootOption {
             DesktopMode::On(_) => self.mode.word(),
         };
         if self.busybox {
-            desktop | DESKTOP_MODE_BUSYBOX
+            desktop | BUSYBOX_WORD
         } else {
             desktop
         }
@@ -221,8 +230,12 @@ pub(crate) fn log_boot_option(option: &BootOption) {
             "[KERN] boot option opt/clean-slate/shell not understood; the shell rows run the native shell",
         );
     }
-    if option.busybox {
+    if option.busybox && BUSYBOX_WORD != 0 {
         kernel_log_line("[KERN] boot option shell=busybox: the shell rows run BusyBox");
+    } else if option.busybox {
+        kernel_log_line(
+            "[KERN] boot option shell=busybox unavailable: this kernel has no Linux personality; the shell rows run the native shell",
+        );
     }
 }
 
@@ -732,6 +745,13 @@ mod tests {
         }
     }
 
+    /// #441: `shell=busybox` sets the BusyBox bit only in a kernel with the Linux personality.
+    #[test]
+    fn only_a_kernel_with_the_linux_personality_grants_busybox() {
+        assert_eq!(BUSYBOX_WORD != 0, cfg!(clean_slate_linux));
+        assert_eq!(BUSYBOX_WORD & !DESKTOP_MODE_BUSYBOX, 0);
+    }
+
     #[test]
     fn the_shell_option_selects_busybox_in_any_mode() {
         let shell = entry(7, 0x31, "opt/clean-slate/shell");
@@ -740,12 +760,12 @@ mod tests {
         let option = read_when_hypervisor(true, &mut io);
         assert_eq!(option.mode, DesktopMode::Off);
         assert!(option.busybox);
-        assert_eq!(option.word(), DESKTOP_MODE_OFF | DESKTOP_MODE_BUSYBOX);
+        assert_eq!(option.word(), DESKTOP_MODE_OFF | BUSYBOX_WORD);
         let mut io = device(&[desktop, shell], &[(0x31, b"busybox"), (0x32, b"q1")]);
         let option = read_when_hypervisor(true, &mut io);
         assert_eq!(
             option.word(),
-            DESKTOP_MODE_VIRTIO_GPU | DESKTOP_MODE_TERMINAL | DESKTOP_MODE_BUSYBOX
+            DESKTOP_MODE_VIRTIO_GPU | DESKTOP_MODE_TERMINAL | BUSYBOX_WORD
         );
         let native = entry(6, 0x31, "opt/clean-slate/shell");
         let mut io = device(&[native], &[(0x31, b"native")]);

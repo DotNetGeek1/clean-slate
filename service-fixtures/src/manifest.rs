@@ -5,9 +5,10 @@
 //! reads row order, `restart` and `depends_on`. A self-test that needs different rows installs its
 //! own scenario manifest in place of [`SYSTEM_MANIFEST`]; it never adds launch code of its own.
 
+#[cfg(feature = "linux-personality")]
+use crate::init_bootstrap::desktop_busybox;
 use crate::init_bootstrap::{
-    desktop_busybox, desktop_terminal, desktop_tier, DESKTOP_MODE_FRAMEBUFFER,
-    DESKTOP_MODE_VIRTIO_GPU,
+    desktop_terminal, desktop_tier, DESKTOP_MODE_FRAMEBUFFER, DESKTOP_MODE_VIRTIO_GPU,
 };
 use crate::{
     AUDIT_SERVICE_ID, COMPOSITOR_SERVICE_ID, CONSOLE_SERVICE_ID, DESKTOP_SHELL_SERVICE_ID,
@@ -541,6 +542,7 @@ pub const SYSTEM_SHELL_SPEC: ServiceSpec = ServiceSpec {
 /// for Linux work. Its `/tmp` is backed by storage objects, so init starts it only once storage
 /// is ready; it does not wait for the network, and its network client authority follows
 /// whichever network instance is live.
+#[cfg(feature = "linux-personality")]
 pub const BUSYBOX_SHELL_SPEC: ServiceSpec = ServiceSpec {
     id: SYSTEM_SHELL_SERVICE_ID,
     image: ServiceImage::LinuxShell,
@@ -620,6 +622,7 @@ pub const SYSTEM_MANIFEST: &[ServiceSpec] = &[
 const _: () = assert!(validate_manifest(SYSTEM_MANIFEST).is_ok());
 
 /// [`SYSTEM_MANIFEST`] with BusyBox on the serial console (`opt/clean-slate/shell=busybox`).
+#[cfg(feature = "linux-personality")]
 pub const BUSYBOX_SYSTEM_MANIFEST: &[ServiceSpec] = &[
     STORAGE_SERVICE_SPEC,
     NETWORK_SERVICE_SPEC,
@@ -628,6 +631,7 @@ pub const BUSYBOX_SYSTEM_MANIFEST: &[ServiceSpec] = &[
     AUDIT_SERVICE_SPEC,
 ];
 
+#[cfg(feature = "linux-personality")]
 const _: () = assert!(validate_manifest(BUSYBOX_SYSTEM_MANIFEST).is_ok());
 
 /// Provisional (#218 S6): the serial shell's values. A desktop row that exits is started again
@@ -738,6 +742,7 @@ pub const PLAYGROUND_SERVICE_SPEC: ServiceSpec = ServiceSpec {
 /// BusyBox serial shell's image and authority, but its console streams belong to the console
 /// session, so its output goes to the terminal window and its input comes only from there. The
 /// terminal going away ends its input, so it exits and is started again for the next terminal.
+#[cfg(feature = "linux-personality")]
 pub const BUSYBOX_TERMINAL_SHELL_SPEC: ServiceSpec = ServiceSpec {
     id: TERMINAL_SHELL_SERVICE_ID,
     image: ServiceImage::LinuxShell,
@@ -886,6 +891,7 @@ pub const SYSTEM_DESKTOP_MANIFEST: &[ServiceSpec] = &[
 const _: () = assert!(validate_manifest(SYSTEM_DESKTOP_MANIFEST).is_ok());
 
 /// [`SYSTEM_DESKTOP_MANIFEST`] with BusyBox on the serial console.
+#[cfg(feature = "linux-personality")]
 pub const BUSYBOX_DESKTOP_MANIFEST: &[ServiceSpec] = &[
     STORAGE_SERVICE_SPEC,
     NETWORK_SERVICE_SPEC,
@@ -897,6 +903,7 @@ pub const BUSYBOX_DESKTOP_MANIFEST: &[ServiceSpec] = &[
     PLAYGROUND_SERVICE_SPEC,
 ];
 
+#[cfg(feature = "linux-personality")]
 const _: () = assert!(validate_manifest(BUSYBOX_DESKTOP_MANIFEST).is_ok());
 
 /// The default desktop profile (`q0`, `q1`): the bare desktop's rows, then the terminal's shell
@@ -920,6 +927,7 @@ pub const SYSTEM_TERMINAL_DESKTOP_MANIFEST: &[ServiceSpec] = &[
 const _: () = assert!(validate_manifest(SYSTEM_TERMINAL_DESKTOP_MANIFEST).is_ok());
 
 /// The default desktop with BusyBox in both shell rows (`opt/clean-slate/shell=busybox`, #392).
+#[cfg(feature = "linux-personality")]
 pub const BUSYBOX_TERMINAL_DESKTOP_MANIFEST: &[ServiceSpec] = &[
     BUSYBOX_SYSTEM_MANIFEST[0],
     BUSYBOX_SYSTEM_MANIFEST[1],
@@ -935,6 +943,7 @@ pub const BUSYBOX_TERMINAL_DESKTOP_MANIFEST: &[ServiceSpec] = &[
     DOCUMENTS_SERVICE_SPEC,
 ];
 
+#[cfg(feature = "linux-personality")]
 const _: () = assert!(validate_manifest(BUSYBOX_TERMINAL_DESKTOP_MANIFEST).is_ok());
 
 /// The manifest for an `InitBootstrap.desktop_mode` word: [`SYSTEM_DESKTOP_MANIFEST`] for
@@ -942,25 +951,34 @@ const _: () = assert!(validate_manifest(BUSYBOX_TERMINAL_DESKTOP_MANIFEST).is_ok
 /// [`SYSTEM_MANIFEST`] (off, or a word init does not understand), each with the native shell;
 /// with [`crate::init_bootstrap::DESKTOP_MODE_BUSYBOX`], the same profile's BusyBox manifest.
 /// The kernel and init both select with this, so they cannot disagree about the rows.
+///
+/// The BusyBox manifests exist only with the `linux-personality` feature (#441); without it the
+/// BusyBox bit is ignored, and a kernel without the Linux personality never sets it.
 pub const fn manifest_for(desktop_mode: u64) -> &'static [ServiceSpec] {
+    #[cfg(feature = "linux-personality")]
+    if desktop_busybox(desktop_mode) {
+        return busybox_manifest_for(desktop_mode);
+    }
     let tier = desktop_tier(desktop_mode);
-    let busybox = desktop_busybox(desktop_mode);
     if tier != DESKTOP_MODE_FRAMEBUFFER && tier != DESKTOP_MODE_VIRTIO_GPU {
-        if busybox {
-            BUSYBOX_SYSTEM_MANIFEST
-        } else {
-            SYSTEM_MANIFEST
-        }
+        SYSTEM_MANIFEST
     } else if desktop_terminal(desktop_mode) {
-        if busybox {
-            BUSYBOX_TERMINAL_DESKTOP_MANIFEST
-        } else {
-            SYSTEM_TERMINAL_DESKTOP_MANIFEST
-        }
-    } else if busybox {
-        BUSYBOX_DESKTOP_MANIFEST
+        SYSTEM_TERMINAL_DESKTOP_MANIFEST
     } else {
         SYSTEM_DESKTOP_MANIFEST
+    }
+}
+
+/// [`manifest_for`] for a word with the BusyBox bit: the profile's BusyBox manifest.
+#[cfg(feature = "linux-personality")]
+const fn busybox_manifest_for(desktop_mode: u64) -> &'static [ServiceSpec] {
+    let tier = desktop_tier(desktop_mode);
+    if tier != DESKTOP_MODE_FRAMEBUFFER && tier != DESKTOP_MODE_VIRTIO_GPU {
+        BUSYBOX_SYSTEM_MANIFEST
+    } else if desktop_terminal(desktop_mode) {
+        BUSYBOX_TERMINAL_DESKTOP_MANIFEST
+    } else {
+        BUSYBOX_DESKTOP_MANIFEST
     }
 }
 
@@ -1515,6 +1533,21 @@ mod tests {
     use super::*;
     use crate::STORAGE_SERVICE_MODE_PERSISTENCE;
 
+    /// The BusyBox serial shell row's image and authority, built here so the checks that need a
+    /// Linux row run without the `linux-personality` feature too.
+    const LINUX_SHELL_ROW: ServiceSpec = ServiceSpec {
+        image: ServiceImage::LinuxShell,
+        grants: &[
+            Grant::Console,
+            Grant::ConsoleInput,
+            Grant::TmpObjects,
+            Grant::NetworkClient,
+            Grant::ConsoleClient,
+        ],
+        memory_pages: 0,
+        ..SYSTEM_SHELL_SPEC
+    };
+
     const fn row(id: u32, image: ServiceImage, grants: &'static [Grant]) -> ServiceSpec {
         ServiceSpec {
             id: ServiceId(id),
@@ -1771,9 +1804,11 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "linux-personality")]
     #[test]
     fn shell_row_holds_console_stdin_tmp_network_and_console_client_and_waits_for_storage_and_console(
     ) {
+        assert_eq!(LINUX_SHELL_ROW, BUSYBOX_SHELL_SPEC);
         let shell = find_service(BUSYBOX_SYSTEM_MANIFEST, SYSTEM_SHELL_SERVICE_ID).unwrap();
         assert_eq!(shell.image, ServiceImage::LinuxShell);
         assert_eq!(shell.mode, 0);
@@ -1942,6 +1977,7 @@ mod tests {
     fn process_names_prefer_the_launch_name() {
         assert_eq!(TERMINAL_SERVICE_SPEC.process_name(), "terminal");
         assert_eq!(COMPOSITOR_SERVICE_SPEC.process_name(), "compositor");
+        #[cfg(feature = "linux-personality")]
         assert_eq!(BUSYBOX_TERMINAL_SHELL_SPEC.process_name(), "shell");
         assert_eq!(TERMINAL_SHELL_SPEC.process_name(), "nsh");
         for spec in SYSTEM_TERMINAL_DESKTOP_MANIFEST {
@@ -2137,6 +2173,31 @@ mod tests {
         );
     }
 
+    /// #441: without the Linux personality there are no BusyBox rows, so the BusyBox bit selects
+    /// the same profile's native manifest.
+    #[cfg(not(feature = "linux-personality"))]
+    #[test]
+    fn without_the_linux_personality_the_busybox_bit_is_ignored() {
+        use crate::init_bootstrap::{
+            DESKTOP_MODE_BUSYBOX, DESKTOP_MODE_OFF, DESKTOP_MODE_TERMINAL,
+        };
+        assert_eq!(
+            manifest_for(DESKTOP_MODE_OFF | DESKTOP_MODE_BUSYBOX),
+            SYSTEM_MANIFEST
+        );
+        for tier in [DESKTOP_MODE_FRAMEBUFFER, DESKTOP_MODE_VIRTIO_GPU] {
+            assert_eq!(
+                manifest_for(tier | DESKTOP_MODE_TERMINAL | DESKTOP_MODE_BUSYBOX),
+                SYSTEM_TERMINAL_DESKTOP_MANIFEST
+            );
+            assert_eq!(
+                manifest_for(tier | DESKTOP_MODE_BUSYBOX),
+                SYSTEM_DESKTOP_MANIFEST
+            );
+        }
+    }
+
+    #[cfg(feature = "linux-personality")]
     #[test]
     fn the_busybox_option_swaps_only_the_shell_rows() {
         use crate::init_bootstrap::{
@@ -2211,8 +2272,8 @@ mod tests {
                 Grant::LedgerReader,
             ]);
             assert_eq!(shell.grants, want.as_slice());
-            assert_eq!(shell.restart, BUSYBOX_SHELL_SPEC.restart);
-            assert_eq!(shell.depends_on, BUSYBOX_SHELL_SPEC.depends_on);
+            assert_eq!(shell.restart, LINUX_SHELL_ROW.restart);
+            assert_eq!(shell.depends_on, LINUX_SHELL_ROW.depends_on);
             assert_eq!(shell.name(), name);
             assert!(shell.memory_pages >= 16);
         }
@@ -2228,10 +2289,12 @@ mod tests {
 
     #[test]
     fn terminal_rows_hold_the_session_grants() {
-        for manifest in [
+        let manifests: &[&[ServiceSpec]] = &[
             SYSTEM_TERMINAL_DESKTOP_MANIFEST,
+            #[cfg(feature = "linux-personality")]
             BUSYBOX_TERMINAL_DESKTOP_MANIFEST,
-        ] {
+        ];
+        for manifest in manifests {
             let shell = find_service(manifest, TERMINAL_SHELL_SERVICE_ID).unwrap();
             assert!(shell.grants(Grant::ConsoleSession));
             assert!(!shell.grants(Grant::ConsoleClient));
@@ -2294,10 +2357,12 @@ mod tests {
     /// Documents folder and nothing else of storage, and no network grant.
     #[test]
     fn the_documents_row_is_an_on_request_rail_app_with_only_its_folder() {
-        for manifest in [
+        let manifests: &[&[ServiceSpec]] = &[
             SYSTEM_TERMINAL_DESKTOP_MANIFEST,
+            #[cfg(feature = "linux-personality")]
             BUSYBOX_TERMINAL_DESKTOP_MANIFEST,
-        ] {
+        ];
+        for manifest in manifests {
             let documents = find_service(manifest, DOCUMENTS_SERVICE_ID).unwrap();
             assert_eq!(*documents, DOCUMENTS_SERVICE_SPEC);
         }
@@ -2723,7 +2788,7 @@ mod tests {
                 "{image:?}"
             );
         }
-        let mut linux = BUSYBOX_SHELL_SPEC;
+        let mut linux = LINUX_SHELL_ROW;
         let mut grants = linux.grants.to_vec();
         grants.push(Grant::DocumentsDirectory);
         linux.grants = std::boxed::Box::leak(grants.into_boxed_slice());
@@ -2866,7 +2931,7 @@ mod tests {
         rows[7] = app;
         assert_eq!(validate_manifest(&rows), Ok(()));
         assert!(app.is_network_client());
-        let mut shell = BUSYBOX_SHELL_SPEC;
+        let mut shell = LINUX_SHELL_ROW;
         shell.grants = &[Grant::Console, Grant::NativeNetworkClient];
         assert_eq!(
             validate_manifest(&[STORAGE_SERVICE_SPEC, CONSOLE_SERVICE_SPEC, shell]),

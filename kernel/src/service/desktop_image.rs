@@ -227,19 +227,24 @@ mod tests {
         assert_eq!(DesktopRole::for_service(ServiceId(0x5400)), None);
         // The terminal's shell row is BusyBox by id; only its row makes it the native shell.
         assert_eq!(DesktopRole::for_service(TERMINAL_SHELL_SERVICE_ID), None);
-        use clean_slate_service_fixtures::manifest::{
-            BUSYBOX_SHELL_SPEC, BUSYBOX_TERMINAL_SHELL_SPEC, SYSTEM_SHELL_SPEC, TERMINAL_SHELL_SPEC,
-        };
+        use clean_slate_service_fixtures::manifest::{SYSTEM_SHELL_SPEC, TERMINAL_SHELL_SPEC};
         // #392: both shell rows run the native shell unless BusyBox was asked for.
         for spec in [SYSTEM_SHELL_SPEC, TERMINAL_SHELL_SPEC] {
             assert_eq!(DesktopRole::for_spec(&spec), Some(DesktopRole::NativeShell));
         }
-        assert_eq!(DesktopRole::for_spec(&BUSYBOX_SHELL_SPEC), None);
+        // The BusyBox rows exist only with the Linux personality (#441).
+        #[cfg(clean_slate_linux)]
+        {
+            use clean_slate_service_fixtures::manifest::{
+                BUSYBOX_SHELL_SPEC, BUSYBOX_TERMINAL_SHELL_SPEC,
+            };
+            assert_eq!(DesktopRole::for_spec(&BUSYBOX_SHELL_SPEC), None);
+            assert_eq!(DesktopRole::for_spec(&BUSYBOX_TERMINAL_SHELL_SPEC), None);
+        }
         assert_eq!(
             DesktopRole::NativeShell.service(),
             TERMINAL_SHELL_SERVICE_ID
         );
-        assert_eq!(DesktopRole::for_spec(&BUSYBOX_TERMINAL_SHELL_SPEC), None);
         assert_eq!(COMPOSITOR_SERVICE_ID, ServiceId(0x5300));
         assert_eq!(SHELL_SERVICE_ID, ServiceId(0x5301));
         assert_eq!(PLAYGROUND_SERVICE_ID, ServiceId(0x5302));

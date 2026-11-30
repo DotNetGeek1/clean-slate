@@ -98,8 +98,8 @@ pub(super) fn activate_user_slot(slot: usize) {
 }
 
 /// `fork(2)`: the child resumes with the parent's register state at the syscall. Only a
-/// personality that forks calls it, so a build without one leaves it unused (#439).
-#[allow(dead_code)]
+/// personality that forks calls it, so only a build with one compiles it (#439, #441).
+#[cfg(clean_slate_fork)]
 pub(crate) fn inherit_for_fork(parent_slot: usize, child_slot: usize) {
     let fpu = state();
     if fpu.owner == Some(parent_slot) {
@@ -109,12 +109,9 @@ pub(crate) fn inherit_for_fork(parent_slot: usize, child_slot: usize) {
     }
 }
 
-/// `execve(2)`: the new image starts from the architectural reset state.
-#[cfg(not(any(
-    feature = "m1-self-test",
-    feature = "m2-double-fault-self-test",
-    feature = "m2-timer-self-test"
-)))]
+/// `execve(2)`: the new image starts from the architectural reset state. Only a build with a
+/// personality that execs compiles it (#441).
+#[cfg(clean_slate_exec)]
 pub(crate) fn reset_for_exec(slot: usize) {
     let fpu = state();
     fpu.areas[slot] = DEFAULT_AREA;

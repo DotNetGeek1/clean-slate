@@ -189,6 +189,16 @@ impl IpcEndpointTable {
     /// Holder teardown via [`Self::teardown_resources_for_pid`] retires the
     /// capability only — the shared endpoint stays so replacement processes do
     /// not permanently consume `IPC_ENDPOINT_CAPACITY` slots (#95).
+    // The M1/M2 self-test kernels launch no process that holds a console (#441: they no longer
+    // compile the Linux fd table either).
+    #[cfg_attr(
+        any(
+            feature = "m1-self-test",
+            feature = "m2-double-fault-self-test",
+            feature = "m2-timer-self-test"
+        ),
+        allow(dead_code)
+    )]
     pub(crate) fn grant_console_capability_for_pid(
         &mut self,
         holder_pid: u64,
@@ -205,6 +215,7 @@ impl IpcEndpointTable {
     }
 
     /// Stable identity of the shared kernel console sink endpoint.
+    #[cfg_attr(not(clean_slate_linux), allow(dead_code))]
     pub(crate) fn kernel_console_sink_identity(&self) -> Result<(u16, u16), &'static str> {
         let slot = self
             .shared_kernel_console_sink_slot()
@@ -373,6 +384,7 @@ impl IpcEndpointTable {
 
     /// Delivers a Linux console write after the caller has authorized against the M6
     /// `IpcEndpoint` resource.
+    #[cfg_attr(not(clean_slate_linux), allow(dead_code))]
     pub(crate) fn send_console_message_to_endpoint(
         &mut self,
         endpoint_slot: usize,

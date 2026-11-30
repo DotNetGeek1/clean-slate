@@ -220,12 +220,13 @@ pub(crate) fn apply_instance_grants<A: InstanceGrantAuthority>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clean_slate_service_fixtures::manifest::{
-        grants_for, BUSYBOX_SYSTEM_MANIFEST, SYSTEM_MANIFEST,
-    };
+    #[cfg(clean_slate_linux)]
+    use clean_slate_service_fixtures::manifest::BUSYBOX_SYSTEM_MANIFEST;
+    use clean_slate_service_fixtures::manifest::{grants_for, SYSTEM_MANIFEST};
+    #[cfg(clean_slate_linux)]
+    use clean_slate_service_fixtures::SYSTEM_SHELL_SERVICE_ID;
     use clean_slate_service_fixtures::{
         NETWORK_SERVICE_ID, STORAGE_SERVICE_ID, STORAGE_UNAUTHORIZED_SERVICE_ID,
-        SYSTEM_SHELL_SERVICE_ID,
     };
 
     #[derive(Debug, PartialEq, Eq)]
@@ -455,6 +456,7 @@ mod tests {
     /// The Linux launch path applies its own grants and never builds a native bootstrap page.
     /// The one post-spawn grant the shell row takes is the console port's client capability,
     /// which routes its console fds through the console service (#310).
+    #[cfg(clean_slate_linux)]
     #[test]
     fn linux_process_grants_reach_only_the_console_client_grant_call() {
         let mut recorder = Recorder::default();

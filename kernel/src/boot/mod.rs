@@ -337,12 +337,8 @@ fn report_kernel_write_xor_execute(installed: &KernelRootInstall) -> Result<(), 
 #[allow(unreachable_code)]
 fn run_inner() -> Result<(), &'static str> {
     // Before any process runs: the scheduler and the port engine reach the Linux personality
-    // only through these hooks (#439).
-    #[cfg(not(any(
-        feature = "m1-self-test",
-        feature = "m2-double-fault-self-test",
-        feature = "m2-timer-self-test"
-    )))]
+    // only through these hooks (#439), and only a build with it registers them (#441).
+    #[cfg(clean_slate_linux)]
     crate::syscall::linux::register_personality();
     let mut reserved_ranges = collect_reserved_ranges_from_firmware()?;
     crate::interrupt::acpi::capture_acpi_from_firmware();
@@ -823,6 +819,8 @@ fn run_inner() -> Result<(), &'static str> {
         #[cfg(clean_slate_system_init)]
         {
             // The shell row reads the serial console; receive is on before any service runs.
+            // BusyBox polls it through the Linux personality (#441: only a build with it).
+            #[cfg(clean_slate_linux)]
             crate::device::serial_console::set_input_notifier(Some(
                 crate::syscall::linux::poll::wake_console_input_pollers,
             ));

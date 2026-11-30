@@ -88,7 +88,8 @@ use crate::{
     VmLaunchConfig, XtaskError,
 };
 
-/// The kernel feature this lane builds; nothing else enables it.
+/// The kernel feature this lane builds; nothing else enables it. The BusyBox boot adds
+/// `linux-personality` ([`BUSYBOX_BOOT`]).
 const HOOKS_FEATURE: &str = "system-test-hooks";
 const NETWORK_SERVICE: u32 = 0x5200;
 const CONSOLE_SERVICE: u32 = 0x5600;
@@ -317,6 +318,9 @@ struct Boot {
     steps: &'static [Step],
     /// Under `target/xtask-artifacts/system/`.
     transcript: &'static str,
+    /// The kernel features of the boot's image: the hooks build, and for BusyBox the Linux
+    /// personality as well (#441), which the native boots leave out.
+    features: &'static [&'static str],
 }
 
 const NATIVE_BOOT: Boot = Boot {
@@ -324,12 +328,14 @@ const NATIVE_BOOT: Boot = Boot {
     kind: ShellKind::Native,
     steps: &NATIVE_STEPS,
     transcript: "serial.log",
+    features: &[HOOKS_FEATURE],
 };
 const BUSYBOX_BOOT: Boot = Boot {
     name: "BusyBox boot",
     kind: ShellKind::BusyBox,
     steps: &BUSYBOX_STEPS,
     transcript: "serial-busybox.log",
+    features: &["system-test-hooks", "linux-personality"],
 };
 
 /// The live network service instance.
@@ -1340,7 +1346,7 @@ fn drive(
     boot: &Boot,
 ) -> Result<(Vec<u8>, Vec<State>), XtaskError> {
     let steps = boot.steps;
-    let mut vm = prepare_vm(false, false, &[HOOKS_FEATURE], config)?;
+    let mut vm = prepare_vm(false, false, boot.features, config)?;
     announce_qemu_version(&vm.qemu);
     vm.qemu.stdin(Stdio::null());
     let deadline = Instant::now() + LANE_TIMEOUT;
