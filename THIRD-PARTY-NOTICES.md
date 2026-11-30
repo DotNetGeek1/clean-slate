@@ -80,3 +80,22 @@ The licence text in the repository is `raster/fonts/LICENSE.spleen`.
 `b2b05484ba4380c9c6854cc57637235a9fb039c65b5ba38a65289540f8fab7dc`,
 which is the hash recorded in the generated file. No upstream release URL is
 recorded in the BDF beyond https://www.cambus.net/.
+
+## Noto Sans Regular 2.015
+
+`raster/fonts/NotoSans-Regular.ttf` identifies itself (`name` table) as Noto Sans
+Regular, version 2.015 (`2.015;GOOG;NotoSans-Regular`), copyright 2022 The Noto
+Project Authors (https://github.com/notofonts/latin-greek-cyrillic), licensed under
+the SIL Open Font License, Version 1.1. It declares no Reserved Font Name. The licence
+text in the repository is `raster/fonts/OFL.noto-sans.txt`, which is `OFL.txt` from
+https://github.com/notofonts/latin-greek-cyrillic, committed unchanged. The TTF is the
+unhinted build from
+https://github.com/notofonts/notofonts.github.io/blob/main/fonts/NotoSans/unhinted/ttf/NotoSans-Regular.ttf,
+committed unchanged; its SHA-256 is
+`f3961a9cde016d41a4879aecda1474d3a36d6bf54fa0e4643de029cc2248b0e8`, which is the hash
+recorded in the generated file. `raster/src/font/noto_sans.rs` and
+`raster/src/font/noto_sans_13.cov`, `noto_sans_26.cov` and `noto_sans_39.cov` are
+bitmap strikes rasterised from that TTF (`cargo run -p clean-slate-raster --example
+gen_ui_font`). They are a Modified Version of the Font Software under the OFL and
+remain under the OFL, not the repository's `MIT OR Apache-2.0` licence. Noto is a
+trademark of Google LLC.
