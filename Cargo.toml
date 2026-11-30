@@ -19,6 +19,7 @@ members = [ "block",
     "runtime",
     "raster",
     "sdk-build",
+    "cs",
     "service-fixtures",
     "service-lifecycle",
     "store",
@@ -32,6 +33,8 @@ members = [ "block",
     "xtask",
 ]
 default-members = ["xtask"]
+# Sample apps built the way a third party's are (`cs build`), each a workspace of its own.
+exclude = ["examples"]
 resolver = "2"
 
 [workspace.package]

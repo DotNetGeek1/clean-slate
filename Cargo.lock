@@ -152,6 +152,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "clean-slate-cs"
+version = "0.0.1"
+dependencies = [
+ "clean-slate-native-abi",
+ "clean-slate-sdk-build",
+]
+
+[[package]]
 name = "clean-slate-desktop-shell"
 version = "0.0.1"
 dependencies = [
