@@ -30,6 +30,9 @@ clean-slate-native-abi = { path = "../native-abi" }
 clean-slate-runtime = { path = "../runtime" }
 clean-slate-service-fixtures = { path = "../service-fixtures" }
 
+[build-dependencies]
+clean-slate-sdk-build = { path = "../sdk-build" }
+
 [dev-dependencies]
 clean-slate-runtime = { path = "../runtime", features = ["fake"] }
 

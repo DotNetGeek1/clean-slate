@@ -21,6 +21,8 @@ clean-slate-block = { path = "../block", features = ["alloc"] }
 clean-slate-store = { path = "../store" }
 clean-slate-native-abi = { path = "../native-abi" }
 clean-slate-capability = { path = "../capability" }
+# The native build recipe every userspace image goes through (#451).
+clean-slate-sdk-build = { path = "../sdk-build" }
 # The probe constants the native network lanes share with the guest (#359).
 clean-slate-service-fixtures = { path = "../service-fixtures" }
 rcgen = { version = "=0.13.2", default-features = false, features = ["pem", "crypto", "ring"] }

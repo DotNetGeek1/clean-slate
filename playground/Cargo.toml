@@ -27,6 +27,9 @@ clean-slate-raster = { path = "../raster" }
 clean-slate-runtime = { path = "../runtime" }
 clean-slate-ui = { path = "../ui" }
 
+[build-dependencies]
+clean-slate-sdk-build = { path = "../sdk-build" }
+
 [dev-dependencies]
 clean-slate-runtime = { path = "../runtime", features = ["fake"] }
 clean-slate-compositor = { path = "../compositor", features = ["fake"] }

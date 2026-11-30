@@ -18,6 +18,29 @@ The executable package must not gain ambient access to the user's machine simply
 
 ## Rust target
 
+Today a native app is a `no_std` Rust crate built for `x86_64-unknown-none` with `-Z build-std`. The recipe lives in one host crate, `sdk-build/` (#451), which `xtask`, `kernel/build.rs` and app build scripts all call:
+
+- `NativeBuild`: the cargo line (target, `build-std=core,compiler_builtins`, or `core,alloc,compiler_builtins` for an app on the runtime heap, `RUSTC_BOOTSTRAP=1`).
+- `Layout`: the linker script, `Program` (linked at `SERVICE_USER_CODE_ADDRESS`, started from the kernel's program table) or `Desktop` (linked at `DESKTOP_IMAGE_BASE`). An app's `build.rs` is one line: `clean_slate_sdk_build::Layout::Program.emit_linker_script();`.
+- `image::materialize_elf_image`: the ELF-to-image step, the bytes the kernel embeds and maps.
+
+The runtime supplies start-up. `clean_slate_runtime::entry!(main)` defines `_start` and the panic handler; `main` takes the launch page (`&ProgramLaunchPage` or `&DesktopLaunchPage`) and returns `()` or a `u32` exit code. A panic writes one console line, `panic: <message> at <file>:<line>`, and exits with code 101. `programs/src/bin/hello.rs` is the whole of a minimal app, with `#![forbid(unsafe_code)]`:
+
+```rust
+#![no_std]
+#![no_main]
+#![forbid(unsafe_code)]
+
+use clean_slate_native_abi::spawn::ProgramLaunchPage;
+
+clean_slate_runtime::entry!(main);
+
+fn main(page: &ProgramLaunchPage) -> u32 {
+    // ...
+    0
+}
+```
+
 A future Rust target could look like:
 
 ```text
@@ -97,7 +120,7 @@ The shipped rows give the desktop shell and the playground 32 pages, two chunks 
 When the heap refuses an allocation, what happens depends on how the app asked:
 
 - A fallible request (`try_reserve`, `try_reserve_exact`) gets an error and the app decides. The terminal reuses its oldest scrollback row instead of growing, so a full budget costs history, not the window.
-- Anything else ends in the app's `#[alloc_error_handler]`. Call `clean_slate_runtime::heap::exit_out_of_memory` there. It writes one console line, `<tag> exit reason=out-of-memory bytes=N pages=USED/BUDGET`, and exits normally, so the row's restart policy starts a fresh instance. The binary is built with `-Z build-std=core,alloc,compiler_builtins`.
+- Anything else ends in the app's `#[alloc_error_handler]`. Call `clean_slate_runtime::heap::exit_out_of_memory` there. It writes one console line, `<tag> exit reason=out-of-memory bytes=N pages=USED/BUDGET`, and exits normally, so the row's restart policy starts a fresh instance. An app on `entry!` passes the launch page's console with `clean_slate_runtime::start::console()`, as the playground does. The binary is built with `-Z build-std=core,alloc,compiler_builtins`.
 
 ### Reference app: Documents
 

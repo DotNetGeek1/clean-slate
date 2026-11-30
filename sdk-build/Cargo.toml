@@ -1,0 +1,17 @@
+[package]
+name = "clean-slate-sdk-build"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "#451 the one native build recipe: target, build-std set, linker layout and the ELF-to-image step, for xtask, kernel/build.rs, app build scripts and the future cs tool"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+clean-slate-elf = { path = "../elf" }
+clean-slate-native-abi = { path = "../native-abi" }
+
+[lints]
+workspace = true

@@ -2,7 +2,7 @@
 
 use clean_slate_native_abi::spawn::{Args, SpawnGrants};
 use clean_slate_runtime::console::{Console, ConsoleStream};
-use clean_slate_runtime::port::Deadline;
+use clean_slate_runtime::port::{self, Deadline};
 use clean_slate_runtime::Syscalls;
 
 /// The longest line `hello` writes; the rest of its arguments are cut.
@@ -41,6 +41,35 @@ pub fn mode(args: Args<'_>) -> Hello {
 
 /// The longest `--spin`, so a typo cannot hold a CPU for hours.
 pub const MAX_SPIN_MS: u32 = 60_000;
+
+/// [`Hello::Spin`]: busy until the monotonic clock is `ms` milliseconds on, or at once if the
+/// clock cannot be read.
+pub fn spin<S: Syscalls>(sys: &mut S, ms: u64) {
+    let end = port::now(sys).map_or(0, |now| now.saturating_add(ms.saturating_mul(1_000_000)));
+    while port::now(sys).is_ok_and(|now| now < end) {
+        busy_with_direction_flag_set();
+    }
+}
+
+/// #421: spins with RFLAGS.DF set, so the timer interrupts that land here enter the kernel with
+/// it set, as they do in a backward `memmove`. The kernel's handlers must not run with it:
+/// test-system-monitor's probe is this spin.
+#[inline(always)]
+fn busy_with_direction_flag_set() {
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    // SAFETY: nothing between `std` and `cld` copies memory or calls a function.
+    unsafe {
+        core::arch::asm!("std", options(nomem, nostack))
+    };
+    for _ in 0..10_000 {
+        core::hint::spin_loop();
+    }
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    // SAFETY: clears the flag set above.
+    unsafe {
+        core::arch::asm!("cld", options(nomem, nostack))
+    };
+}
 
 fn parse_u32(text: &[u8]) -> Option<u32> {
     core::str::from_utf8(text).ok()?.parse().ok()
