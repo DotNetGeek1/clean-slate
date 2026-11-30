@@ -6,9 +6,13 @@
 //! once a second; while it is minimised or covered no `FrameDone` comes and it only waits for
 //! events. The stop notice (#374) ends it, and so does closing the window.
 //!
+//! A click on a row shows its app's Access view (#411): what the privacy ledger says it
+//! touched. The ledger is asked when the view opens and with each refresh while it is shown.
+//!
 //! Authority is exactly what its manifest row grants: `Graphics{GFX_CONNECT}`, the system
-//! observer right (#379), the native network client with `NET_STATS` (#378), and the console
-//! its lines go to, plus the buffers this process allocates. It has no heap.
+//! observer right (#379), the native network client with `NET_STATS` (#378), the ledger
+//! reader's `LEDGER_READ` (#410), and the console its lines go to, plus the buffers this
+//! process allocates. It has no heap.
 
 #![no_std]
 #![no_main]
@@ -16,8 +20,8 @@
 use core::ptr::addr_of_mut;
 
 use clean_slate_monitor::host::{allocate_buffers, exit_reason, Client};
-use clean_slate_monitor::report::{gone_line, ready_line, top_line};
-use clean_slate_monitor::sample::{refresh, Sample};
+use clean_slate_monitor::report::{access_line, gone_line, order_line, ready_line, top_line, Line};
+use clean_slate_monitor::sample::{refresh, refresh_access, Sample};
 use clean_slate_monitor::{ExitReason, Outcome, Session};
 use clean_slate_native_abi::desktop::{DesktopLaunchPage, DESKTOP_LAUNCH_ADDRESS, NO_CONSOLE};
 use clean_slate_runtime::console::Console;
@@ -69,6 +73,19 @@ fn sample(log: &Log, session: &mut Session, self_pid: u64) -> Option<Sample> {
     }
 }
 
+/// Asks the ledger for the Access view's app, and reports the answer when it changed.
+fn sample_access(log: &Log, session: &mut Session, reported: &mut Line) {
+    let Some(access) = session.access_mut() else {
+        return;
+    };
+    refresh_access(&mut Kernel, access);
+    let line = access_line(access);
+    if line.as_str() != reported.as_str() {
+        log.line(line.as_str());
+        *reported = line;
+    }
+}
+
 fn run(log: &Log, boot: &DesktopLaunchPage, session: &mut Session) -> End {
     let Ok(mut client) = Client::connect(Kernel, boot.graphics_resource_id) else {
         log.line("[MON ] exit reason=connect\n");
@@ -102,6 +119,7 @@ fn attached(log: &Log, self_pid: u64, client: &mut Client<Kernel>, session: &mut
     let mut next_refresh = port::now(&mut Kernel).unwrap_or(0) + REFRESH_NS;
     let mut outcome = session.start(client);
     let mut announced = false;
+    let mut reported = Line::new();
     while outcome == Outcome::Continue {
         let deadline = if session.may_refresh() {
             Deadline::at(next_refresh)
@@ -133,12 +151,28 @@ fn attached(log: &Log, self_pid: u64, client: &mut Client<Kernel>, session: &mut
             if outcome != Outcome::Continue {
                 break;
             }
+            let notes = session.take_notes();
+            if notes.sorted {
+                log.line(order_line(session.table()).as_str());
+            }
+            if notes.closed {
+                reported = Line::new();
+            }
+            if notes.opened {
+                reported = Line::new();
+                sample_access(log, session, &mut reported);
+                outcome = session.present(client);
+                if outcome != Outcome::Continue {
+                    break;
+                }
+            }
         }
         let now = port::now(&mut Kernel).unwrap_or(next_refresh);
         if session.may_refresh() && now >= next_refresh {
             if let Some(latest) = sample(log, session, self_pid) {
                 first = first.or(Some(latest));
             }
+            sample_access(log, session, &mut reported);
             next_refresh = now + REFRESH_NS;
             outcome = session.present(client);
         }

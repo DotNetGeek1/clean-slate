@@ -32,6 +32,7 @@ use clean_slate_graphics::window::WindowTitle;
 use clean_slate_raster::Canvas;
 use clean_slate_ui::surface::Damage;
 
+use crate::access::{Access, Subject};
 use crate::render::{self, WINDOW_SIZE};
 use crate::table::Table;
 
@@ -102,8 +103,22 @@ pub struct SessionStats {
     pub protocol_errors: u32,
 }
 
+/// What happened in the window that the binary acts on or reports, since it last asked.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Notes {
+    /// A heading click sorted the table.
+    pub sorted: bool,
+    /// A row click opened the Access view: the ledger should be asked now.
+    pub opened: bool,
+    /// The back button closed the Access view.
+    pub closed: bool,
+}
+
 pub struct Session {
     table: Table,
+    /// The Access view (#411), while it is shown instead of the table.
+    access: Option<Access>,
+    notes: Notes,
     phase: Phase,
     slots: [Slot; BUFFER_COUNT],
     surface: Option<SurfaceId>,
@@ -148,6 +163,12 @@ impl Session {
     pub const fn new() -> Self {
         Self {
             table: Table::new(),
+            access: None,
+            notes: Notes {
+                sorted: false,
+                opened: false,
+                closed: false,
+            },
             phase: Phase::New,
             slots: [Slot {
                 id: None,
@@ -177,6 +198,37 @@ impl Session {
     pub fn table_mut(&mut self) -> &mut Table {
         self.dirty = true;
         &mut self.table
+    }
+
+    /// The Access view, while it is shown.
+    pub const fn access(&self) -> Option<&Access> {
+        self.access.as_ref()
+    }
+
+    /// The Access view, to fold the ledger's answer in; the next [`Self::present`] shows it.
+    pub fn access_mut(&mut self) -> Option<&mut Access> {
+        self.dirty |= self.access.is_some();
+        self.access.as_mut()
+    }
+
+    /// What happened since the last call.
+    pub fn take_notes(&mut self) -> Notes {
+        core::mem::take(&mut self.notes)
+    }
+
+    /// Shows the Access view for `subject`, as a click on its row does.
+    pub fn open_access(&mut self, subject: Subject) {
+        self.access = Some(Access::new(subject));
+        self.notes.opened = true;
+        self.dirty = true;
+    }
+
+    /// Back to the process table.
+    pub fn close_access(&mut self) {
+        if self.access.take().is_some() {
+            self.notes.closed = true;
+            self.dirty = true;
+        }
     }
 
     pub const fn stats(&self) -> SessionStats {
@@ -372,18 +424,40 @@ impl Session {
                 button: PointerButton::Left,
                 state: KeyState::Pressed,
                 ..
-            } => {
-                if let Some(column) = self.pointer.and_then(render::heading_at) {
-                    self.table.click_heading(column);
-                    self.stats.sorts += 1;
-                    self.dirty = true;
-                }
-            }
+            } => self.click(),
             Event::InputReset => self.pointer = None,
             Event::Error { .. } => self.stats.protocol_errors += 1,
             _ => {}
         }
         self.present(host)
+    }
+
+    /// A left click where the pointer is: in the table, a heading sorts and a row opens its
+    /// Access view; in the Access view, the back button returns to the table.
+    fn click(&mut self) {
+        let Some(point) = self.pointer else {
+            return;
+        };
+        if self.access.is_some() {
+            if render::back_at(point) {
+                self.close_access();
+            }
+            return;
+        }
+        if let Some(column) = render::heading_at(point) {
+            self.table.click_heading(column);
+            self.stats.sorts += 1;
+            self.notes.sorted = true;
+            self.dirty = true;
+        } else if let Some(process) = render::row_at(point).and_then(|index| self.table.row(index))
+        {
+            let subject = Subject {
+                pid: process.pid,
+                name: process.name,
+                app: u64::from(process.service_id),
+            };
+            self.open_access(subject);
+        }
     }
 
     /// Commits the table into a free buffer when it changed; waits for a release when none is
@@ -455,7 +529,7 @@ impl Session {
         let Ok(mut canvas) = Canvas::new(bytes, layout) else {
             return false;
         };
-        render::paint(&mut canvas, &self.table);
+        render::paint(&mut canvas, &self.table, self.access.as_ref());
         true
     }
 

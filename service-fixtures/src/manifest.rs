@@ -513,6 +513,7 @@ const SHELL_RESTART: RestartSpec = RestartSpec::OnExitUntilUnready {
 /// it does not wait for the network. Its system and network commands use the native network
 /// client under the serial shell's network policy, the launcher (`apps`, `start`) and the
 /// resource snapshot (`ps`, `mem`), and it starts programs from the kernel's table (#389).
+/// `ledger` reads the privacy ledger (#411) with `Grant::LedgerReader`.
 pub const SYSTEM_SHELL_SPEC: ServiceSpec = ServiceSpec {
     id: SYSTEM_SHELL_SERVICE_ID,
     image: ServiceImage::NativeShell,
@@ -525,6 +526,7 @@ pub const SYSTEM_SHELL_SPEC: ServiceSpec = ServiceSpec {
         Grant::LauncherClient,
         Grant::SystemObserver,
         Grant::HomeDirectory,
+        Grant::LedgerReader,
     ],
     restart: SHELL_RESTART,
     depends_on: &[STORAGE_SERVICE_ID, CONSOLE_SERVICE_ID],
@@ -764,6 +766,7 @@ pub const BUSYBOX_TERMINAL_SHELL_SPEC: ServiceSpec = ServiceSpec {
 /// home directory, the Linux shell's `/home`. Its system and network commands (#391) use the
 /// native network client under the terminal shell's network policy, the launcher (`apps`,
 /// `start`, and with `LauncherPower` `shutdown` and `reboot`, #375) and the resource snapshot (`ps`, `mem`).
+/// `ledger` reads the privacy ledger (#411) with `Grant::LedgerReader`.
 pub const TERMINAL_SHELL_SPEC: ServiceSpec = ServiceSpec {
     id: TERMINAL_SHELL_SERVICE_ID,
     image: ServiceImage::NativeShell,
@@ -777,6 +780,7 @@ pub const TERMINAL_SHELL_SPEC: ServiceSpec = ServiceSpec {
         Grant::LauncherPower,
         Grant::SystemObserver,
         Grant::HomeDirectory,
+        Grant::LedgerReader,
     ],
     restart: SHELL_RESTART,
     depends_on: &[STORAGE_SERVICE_ID, CONSOLE_SERVICE_ID],
@@ -814,9 +818,10 @@ pub const TERMINAL_SERVICE_SPEC: ServiceSpec = ServiceSpec {
 };
 
 /// The task monitor (#380): every process's CPU share and memory from the resource snapshot,
-/// and each app's network use from the network service's counters. It is on the rail but not
-/// started at boot: a rail click asks init for it, and closing it ends it until the next
-/// click. It holds the observer right and the network counters' right, and the network client
+/// and each app's network use from the network service's counters; a row's Access view shows
+/// what the privacy ledger says its app touched (#411), through `Grant::LedgerReader`. It is
+/// on the rail but not started at boot: a rail click asks init for it, and closing it ends it
+/// until the next click. It holds the observer right and the network counters' right, and the network client
 /// those need, whose policy lets it reach nothing.
 pub const MONITOR_SERVICE_SPEC: ServiceSpec = ServiceSpec {
     id: MONITOR_SERVICE_ID,
@@ -828,6 +833,7 @@ pub const MONITOR_SERVICE_SPEC: ServiceSpec = ServiceSpec {
         Grant::NativeNetworkClient,
         Grant::NetworkStats,
         Grant::SystemObserver,
+        Grant::LedgerReader,
     ],
     restart: RestartSpec::Never,
     depends_on: &[COMPOSITOR_SERVICE_ID, DESKTOP_SHELL_SERVICE_ID],
@@ -2131,7 +2137,7 @@ mod tests {
             assert!(!shell.image.is_desktop());
             // #389: the shell starts programs in its console; #391: its system and network
             // commands; #390: its file commands in the home directory; #375: only the
-            // terminal's shell may shut down or restart.
+            // terminal's shell may shut down or restart; #411: `ledger` reads the privacy ledger.
             let mut want = vec![
                 Grant::Console,
                 console,
@@ -2142,7 +2148,11 @@ mod tests {
             if power {
                 want.push(Grant::LauncherPower);
             }
-            want.extend([Grant::SystemObserver, Grant::HomeDirectory]);
+            want.extend([
+                Grant::SystemObserver,
+                Grant::HomeDirectory,
+                Grant::LedgerReader,
+            ]);
             assert_eq!(shell.grants, want.as_slice());
             assert_eq!(shell.restart, BUSYBOX_SHELL_SPEC.restart);
             assert_eq!(shell.depends_on, BUSYBOX_SHELL_SPEC.depends_on);
@@ -2189,7 +2199,8 @@ mod tests {
     }
 
     /// #380: the task monitor is a rail app init starts only when asked, with the observer
-    /// right, the network counters and the network client they need, and nothing else.
+    /// right, the network counters and the network client they need, the ledger reader for its
+    /// Access view (#411), and nothing else.
     #[test]
     fn the_monitor_row_is_an_on_request_rail_app_that_observes() {
         let monitor = find_service(SYSTEM_TERMINAL_DESKTOP_MANIFEST, MONITOR_SERVICE_ID).unwrap();
@@ -2208,6 +2219,7 @@ mod tests {
                 Grant::NativeNetworkClient,
                 Grant::NetworkStats,
                 Grant::SystemObserver,
+                Grant::LedgerReader,
             ]
         );
         assert!(monitor.is_network_client());

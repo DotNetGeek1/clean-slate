@@ -28,7 +28,7 @@ use crate::table::{Column, Sort, Table, MAX_ROWS, TOP_REPORT_PERMILLE};
 
 const MS: u64 = 1_000_000;
 
-fn row(pid: u64, cpu_ns: u64, name: &str) -> ProcessRow {
+pub(crate) fn row(pid: u64, cpu_ns: u64, name: &str) -> ProcessRow {
     ProcessRow {
         pid,
         generation: 1,
@@ -376,7 +376,7 @@ fn console_lines_say_what_the_lane_reads() {
 
 // ---- session --------------------------------------------------------------------------------
 
-struct FakeHost {
+pub(crate) struct FakeHost {
     sent: Vec<Request>,
     buffers: [Vec<u8>; 2],
     fail: bool,
@@ -395,7 +395,7 @@ impl FakeHost {
         }
     }
 
-    fn take(&mut self) -> Vec<Request> {
+    pub(crate) fn take(&mut self) -> Vec<Request> {
         core::mem::take(&mut self.sent)
     }
 }
@@ -424,7 +424,7 @@ fn buffer(slot: u32) -> ClientBufferId {
     ClientBufferId(object(slot))
 }
 
-fn surface() -> SurfaceId {
+pub(crate) fn surface() -> SurfaceId {
     SurfaceId(object(5))
 }
 
@@ -459,7 +459,7 @@ fn configure(serial: u32) -> Event {
     }
 }
 
-fn frame_done(surface: SurfaceId) -> Event {
+pub(crate) fn frame_done(surface: SurfaceId) -> Event {
     Event::FrameDone {
         surface,
         presented_ns: 0,
@@ -467,7 +467,7 @@ fn frame_done(surface: SurfaceId) -> Event {
     }
 }
 
-fn running() -> (Box<Session>, FakeHost) {
+pub(crate) fn running() -> (Box<Session>, FakeHost) {
     let mut session = Box::new(Session::new());
     *session.table_mut() = sampled();
     let mut host = FakeHost::new();
@@ -486,7 +486,7 @@ fn running() -> (Box<Session>, FakeHost) {
     (session, host)
 }
 
-fn commits(sent: &[Request]) -> Vec<bool> {
+pub(crate) fn commits(sent: &[Request]) -> Vec<bool> {
     sent.iter()
         .filter_map(|r| match *r {
             Request::Commit { request_frame, .. } => Some(request_frame),
@@ -499,7 +499,7 @@ fn fixed(v: i32) -> Fixed24_8 {
     Fixed24_8(v << 8)
 }
 
-fn click(session: &mut Session, host: &mut FakeHost, at: Point) {
+pub(crate) fn click(session: &mut Session, host: &mut FakeHost, at: Point) {
     let enter = Event::PointerEnter {
         serial: Serial(2),
         surface: surface(),
@@ -587,7 +587,14 @@ fn a_heading_click_sorts_and_repaints() {
     assert_eq!(session.table().sort().column, Column::Pid);
     assert_eq!(session.stats().sorts, 1);
     assert_eq!(commits(&host.take()), [true]);
-    // A click on a row sorts nothing.
+    assert_eq!(
+        session.take_notes(),
+        crate::session::Notes {
+            sorted: true,
+            ..Default::default()
+        }
+    );
+    // A click on a row sorts nothing: it opens that row's Access view (#411).
     click(
         &mut session,
         &mut host,
@@ -597,7 +604,7 @@ fn a_heading_click_sorts_and_repaints() {
         },
     );
     assert_eq!(session.stats().sorts, 1);
-    assert!(commits(&host.take()).is_empty());
+    assert_eq!(session.access().map(|a| a.subject().pid), Some(4));
 }
 
 #[test]

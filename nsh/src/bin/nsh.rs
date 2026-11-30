@@ -145,6 +145,10 @@ pub extern "C" fn _start() -> ! {
         .state
         .commands
         .register(clean_slate_nsh::system::SYSTEM);
+    shell
+        .state
+        .commands
+        .register(clean_slate_nsh::ledger::LEDGER);
     let mut stream = stream;
     let end = loop {
         let end = run_session(&mut Kernel, stream, &mut shell);

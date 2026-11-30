@@ -14,6 +14,7 @@
 //!   and `>` / `>>` from any command into a file there.
 //! - [`system`]: `date`, `uptime`, `apps`, `start`, `ps`, `mem`, `resolve`, `fetch` and
 //!   `listen` (#391).
+//! - [`ledger`] (#411): `ledger`, what the privacy ledger says each app touched.
 //! - [`session`]: the console session loop: prompt, read a line, run it, until `exit` or the
 //!   end of input.
 //!
@@ -28,6 +29,7 @@ extern crate alloc;
 
 pub mod builtins;
 pub mod files;
+pub mod ledger;
 pub mod parse;
 pub mod programs;
 pub mod session;
@@ -43,3 +45,5 @@ mod tests;
 
 #[cfg(test)]
 mod files_tests;
+#[cfg(test)]
+mod ledger_tests;

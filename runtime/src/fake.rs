@@ -77,7 +77,7 @@ pub struct FakeKernel {
     connection: Option<FakeConnection>,
     /// The server's answers to the client's next requests, one per request (`None`: take the
     /// request without answering); see [`FakeKernel::server_answer`].
-    answers: VecDeque<Option<[u8; PORT_FRAME_BYTES]>>,
+    answers: VecDeque<Vec<[u8; PORT_FRAME_BYTES]>>,
     /// Requests taken by [`Self::answers`], in order.
     answered: Vec<[u8; PORT_FRAME_BYTES]>,
     buffers: Vec<Buffer>,
@@ -601,7 +601,18 @@ impl FakeKernel {
     /// may make more round trips than the queues hold. The taken requests are
     /// [`Self::server_answered`], then whatever [`Self::server_recv_frame`] still finds.
     pub fn server_answer(&mut self, answers: &[Option<[u8; PORT_FRAME_BYTES]>]) {
-        self.answers.extend(answers.iter().copied());
+        self.answers.extend(
+            answers
+                .iter()
+                .map(|answer| answer.iter().copied().collect()),
+        );
+    }
+
+    /// [`Self::server_answer`] with several frames for each request: a reply that comes in
+    /// rows and an end, as the ledger port's do (#411).
+    pub fn server_answer_frames(&mut self, answers: &[&[[u8; PORT_FRAME_BYTES]]]) {
+        self.answers
+            .extend(answers.iter().map(|frames| frames.to_vec()));
     }
 
     /// The requests [`Self::server_answer`] has taken, in order.
@@ -651,8 +662,8 @@ impl FakeKernel {
                     if let Some(answer) = self.answers.pop_front() {
                         let record = self.port.server_recv().expect("the request just sent");
                         self.answered.push(record.frame);
-                        if let Some(answer) = answer {
-                            self.server_post(&answer);
+                        for frame in &answer {
+                            self.server_post(frame);
                         }
                     }
                 }

@@ -53,7 +53,7 @@ const POWER_RIGHTS: &str = " rights=connect|launch_power";
 /// The rows whose launcher grant carries the power right (#375, #392).
 const POWERED_ROWS: usize = 2;
 /// The kernel's ACPI S5 and reset lines (`kernel/src/power`).
-const OFF_LINE: &str = "[PWR ] off slp_typ=";
+pub(crate) const OFF_LINE: &str = "[PWR ] off slp_typ=";
 const RESET_LINE: &str = "[PWR ] reset method=";
 
 /// The `[INIT] stop` lines a system stop of the default desktop must log, in order: every
@@ -162,7 +162,7 @@ fn check_second_boot(segment: &str) -> Result<(), String> {
 
 impl Lane {
     /// Clicks the power entry's `power` item.
-    fn power_click(&mut self, power: RailPower) -> Result<(), XtaskError> {
+    pub(crate) fn power_click(&mut self, power: RailPower) -> Result<(), XtaskError> {
         let Some(item) = power_item(QualityTier::Q1, power) else {
             return self
                 .session

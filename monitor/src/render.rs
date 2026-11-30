@@ -11,8 +11,12 @@ use clean_slate_native_abi::resources::Personality;
 use clean_slate_raster::{Canvas, Color as Rgb, GlyphAtlas, SPLEEN_8X16};
 use clean_slate_ui::{Rgba, CLEAN_SLATE_DARK};
 
+use crate::access::{Access, AccessState, Line};
 use crate::table::{Column, Process, Table, MAX_ROWS};
 use crate::text::Text;
+use clean_slate_runtime::ledger::{
+    is_net_refusal, mode_letters, write_destination_row, write_file_name, write_refusal_target,
+};
 
 pub const CELL_WIDTH: u32 = 8;
 pub const CELL_HEIGHT: u32 = 16;
@@ -298,8 +302,8 @@ pub fn footer_text(table: &Table) -> Text<96> {
     out
 }
 
-/// Paints the whole window.
-pub fn paint(canvas: &mut Canvas<'_>, table: &Table) {
+/// Paints the whole window: the process table, or with `access` the Access view.
+pub fn paint(canvas: &mut Canvas<'_>, table: &Table, access: Option<&Access>) {
     canvas.fill_rect(
         Rect {
             x: 0,
@@ -309,6 +313,10 @@ pub fn paint(canvas: &mut Canvas<'_>, table: &Table) {
         },
         BACKGROUND,
     );
+    if let Some(access) = access {
+        paint_access(canvas, access);
+        return;
+    }
     paint_headings(canvas, table);
     for (index, process) in table.rows().enumerate() {
         paint_row(canvas, index, process, table.net_available());
@@ -325,4 +333,314 @@ pub fn paint(canvas: &mut Canvas<'_>, table: &Table) {
 /// The cell size [`SPLEEN_8X16`] draws, which the layout here assumes.
 pub fn font_cell() -> (u32, u32) {
     SPLEEN_8X16.cell()
+}
+
+/// The process row under `point`, in surface coordinates: its index in display order.
+pub fn row_at(point: Point) -> Option<usize> {
+    let top = row_rect(0).y;
+    if point.y < top || point.x < 0 || point.x >= WINDOW_SIZE.width as i32 {
+        return None;
+    }
+    let index = ((point.y - top) as u32 / ROW_HEIGHT) as usize;
+    (index < MAX_ROWS).then_some(index)
+}
+
+// ---- the Access view (#411) -----------------------------------------------------------------
+
+/// The way back to the process table, at the heading band's left.
+pub const BACK_LABEL: &str = "< Processes";
+
+/// The back button: the heading band's left, as wide as its label and a gap.
+pub const fn back_rect() -> Rect {
+    Rect {
+        x: PADDING as i32,
+        y: HEADING_Y as i32,
+        width: (BACK_LABEL.len() as u32 + 2) * CELL_WIDTH,
+        height: ROW_HEIGHT,
+    }
+}
+
+/// Whether `point` is on the back button.
+pub fn back_at(point: Point) -> bool {
+    let back = back_rect();
+    point.x >= back.x
+        && point.x < back.x + back.width as i32
+        && point.y >= back.y
+        && point.y < back.y + back.height as i32
+}
+
+/// A column of the Access view, in display order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccessColumn {
+    /// The file, destination, name looked up, or what was refused.
+    What,
+    /// File modes (`rwcdn`), the transport, `lookup`, or what kind of refusal.
+    Kind,
+    Count,
+    /// Bytes in and out of a destination.
+    Bytes,
+    /// When it was last seen.
+    Last,
+}
+
+impl AccessColumn {
+    pub const ALL: [Self; 5] = [Self::What, Self::Kind, Self::Count, Self::Bytes, Self::Last];
+
+    /// Width in characters, a space for the gap included; together as wide as the table.
+    pub const fn chars(self) -> u32 {
+        match self {
+            Self::What => 30,
+            Self::Kind => 8,
+            Self::Count => 10,
+            Self::Bytes => 14,
+            Self::Last => 10,
+        }
+    }
+
+    const fn right_aligned(self) -> bool {
+        matches!(self, Self::Count | Self::Bytes | Self::Last)
+    }
+}
+
+const _: () = {
+    let mut total = 0;
+    let mut index = 0;
+    while index < AccessColumn::ALL.len() {
+        total += AccessColumn::ALL[index].chars();
+        index += 1;
+    }
+    assert!(total == table_chars());
+};
+
+/// The cell of `column` on line `index` of the Access view.
+pub fn access_cell(index: usize, column: AccessColumn) -> Rect {
+    let mut x = PADDING;
+    for c in AccessColumn::ALL {
+        if c == column {
+            break;
+        }
+        x += c.chars() * CELL_WIDTH;
+    }
+    let row = row_rect(index);
+    Rect {
+        x: x as i32,
+        y: row.y,
+        width: column.chars() * CELL_WIDTH,
+        height: row.height,
+    }
+}
+
+pub type Cell = Text<32>;
+
+/// How long ago `seen` was: `5s ago`, `3m ago`, `2h ago`, `4d ago`; `boot 2` for a stamp
+/// without a wall clock, or when the monitor has none now.
+pub fn age_text(seen: clean_slate_native_abi::ledger::Seen, now_unix_ns: Option<u64>) -> Text<12> {
+    let mut out = Text::new();
+    match now_unix_ns.filter(|_| seen.wall) {
+        Some(now) => {
+            let seconds = now.saturating_sub(seen.ns) / 1_000_000_000;
+            let _ = match seconds {
+                0..=59 => write!(out, "{seconds}s ago"),
+                60..=3599 => write!(out, "{}m ago", seconds / 60),
+                3600..=86_399 => write!(out, "{}h ago", seconds / 3600),
+                _ => write!(out, "{}d ago", seconds / 86_400),
+            };
+        }
+        None => {
+            let _ = write!(out, "boot {}", seen.boot);
+        }
+    }
+    out
+}
+
+/// A file row's name: `note.txt`, `Documents/plan.txt`, or its id when the ledger has none.
+pub fn file_text(row: &clean_slate_native_abi::ledger::FileRow) -> Cell {
+    let mut out = Cell::new();
+    let _ = write_file_name(row, &mut out);
+    out
+}
+
+/// The texts of one line's cells, by [`AccessColumn::ALL`].
+pub fn access_cells(line: Line<'_>, now_unix_ns: Option<u64>) -> [Cell; 5] {
+    let mut cells = [Cell::new(); 5];
+    let [what, kind, count, bytes, last] = &mut cells;
+    match line {
+        Line::Title(section) => {
+            let _ = what.write_str(section.title());
+        }
+        Line::Empty => {
+            let _ = what.write_str("  (none)");
+        }
+        Line::File(row) => {
+            let _ = write!(what, "  {}", file_text(row).as_str());
+            let letters = mode_letters(row.modes);
+            let _ = kind.write_str(core::str::from_utf8(&letters).unwrap_or("-----"));
+            let _ = write!(count, "{}x", row.count);
+            let _ = last.write_str(age_text(row.last, now_unix_ns).as_str());
+        }
+        Line::Destination(row) => {
+            let _ = what.write_str("  ");
+            let _ = write_destination_row(row, what);
+            if row.is_lookup() {
+                let _ = kind.write_str("lookup");
+                let _ = write!(count, "{}x", row.connections);
+            } else {
+                let transport =
+                    match clean_slate_capability::NetDestination::decode(row.destination) {
+                        Some(dest) => dest.transport.name(),
+                        None => "?",
+                    };
+                let _ = kind.write_str(transport);
+                let _ = write!(
+                    count,
+                    "{} {}",
+                    row.connections,
+                    if row.connections == 1 {
+                        "conn"
+                    } else {
+                        "conns"
+                    }
+                );
+                let _ = write!(
+                    bytes,
+                    "{}/{}",
+                    bytes_text(row.bytes_in).as_str(),
+                    bytes_text(row.bytes_out).as_str()
+                );
+            }
+            let _ = last.write_str(age_text(row.last, now_unix_ns).as_str());
+        }
+        Line::Refusal(row) => {
+            let _ = what.write_str("  ");
+            let _ = write_refusal_target(row, what);
+            if is_net_refusal(row) {
+                let _ = kind.write_str("net");
+            } else {
+                let letters = mode_letters(1 << row.mode.min(7));
+                let _ = kind.write_str(core::str::from_utf8(&letters).unwrap_or("-----"));
+            }
+            let _ = write!(count, "{}x", row.count);
+            let _ = last.write_str(age_text(row.last, now_unix_ns).as_str());
+        }
+    }
+    cells
+}
+
+/// What the heading band says about the view's process: `nsh  pid 7  app 0x5400`.
+pub fn subject_text(access: &Access) -> Text<64> {
+    let subject = access.subject();
+    let mut out = Text::new();
+    let name = if subject.name.is_empty() {
+        "-"
+    } else {
+        subject.name.as_str()
+    };
+    let _ = write!(out, "{name}  pid {}", subject.pid);
+    if subject.app != 0 {
+        let _ = write!(out, "  app {:#x}", subject.app);
+    }
+    out
+}
+
+/// The line the rows area shows instead of rows while there are none to show.
+pub const fn state_text(state: AccessState) -> Option<&'static str> {
+    match state {
+        AccessState::Shown => None,
+        AccessState::Loading => Some("Asking the ledger..."),
+        AccessState::NothingRecorded => Some("Nothing recorded for this app."),
+        AccessState::NoApp => Some("Not an app: a started program has no manifest row."),
+        AccessState::NotPermitted => Some("The monitor may not read the ledger."),
+        AccessState::Unavailable => Some("The ledger is not available."),
+    }
+}
+
+/// The Access view's footer: each list's size and what rolled off.
+pub fn access_footer_text(access: &Access) -> Text<96> {
+    let mut out = Text::new();
+    let (files, destinations, refusals) = access.counts();
+    let _ = write!(
+        out,
+        "{files} files  {destinations} network  {refusals} refused"
+    );
+    let rolled: u64 = crate::access::Section::ALL
+        .iter()
+        .map(|&section| access.totals(section).1)
+        .sum();
+    if rolled > 0 {
+        let _ = write!(out, "  (+{rolled} rolled off)");
+    }
+    let lines = access.lines().count();
+    if lines > MAX_ROWS {
+        let _ = write!(out, "  (+{} not shown)", lines - MAX_ROWS);
+    }
+    out
+}
+
+fn paint_access(canvas: &mut Canvas<'_>, access: &Access) {
+    canvas.fill_rect(heading_rect(), HEADING_BG);
+    let y = heading_rect().y + 1;
+    canvas.draw_text(&SPLEEN_8X16, (PADDING as i32, y), BACK_LABEL, ACCENT);
+    let subject = subject_text(access);
+    let x = WINDOW_SIZE.width as i32 - PADDING as i32 - (subject.len() as u32 * CELL_WIDTH) as i32;
+    canvas.draw_text(&SPLEEN_8X16, (x, y), subject.as_str(), TEXT);
+    canvas.fill_rect(
+        Rect {
+            x: PADDING as i32,
+            y: (HEADING_Y + ROW_HEIGHT) as i32,
+            width: WINDOW_SIZE.width - 2 * PADDING,
+            height: RULE,
+        },
+        RULE_COLOR,
+    );
+    match state_text(access.state()) {
+        Some(text) => {
+            let row = row_rect(0);
+            canvas.draw_text(&SPLEEN_8X16, (PADDING as i32, row.y + 1), text, MUTED);
+        }
+        None => {
+            for (index, line) in access.lines().take(MAX_ROWS).enumerate() {
+                paint_access_line(canvas, index, line, access.now_unix_ns());
+            }
+        }
+    }
+    let footer = footer_rect();
+    canvas.draw_text(
+        &SPLEEN_8X16,
+        (PADDING as i32, footer.y + 1),
+        access_footer_text(access).as_str(),
+        MUTED,
+    );
+}
+
+fn paint_access_line(canvas: &mut Canvas<'_>, index: usize, line: Line<'_>, now: Option<u64>) {
+    if index % 2 == 1 && !matches!(line, Line::Title(_)) {
+        canvas.fill_rect(row_rect(index), STRIPE);
+    }
+    let (color, muted) = match line {
+        Line::Title(_) => (ACCENT, ACCENT),
+        Line::Empty => (MUTED, MUTED),
+        _ => (TEXT, MUTED),
+    };
+    let cells = access_cells(line, now);
+    for (column, cell) in AccessColumn::ALL.into_iter().zip(cells.iter()) {
+        let rect = access_cell(index, column);
+        let chars = (rect.width / CELL_WIDTH).saturating_sub(1) as usize;
+        let text = cell.as_str();
+        let mut end = text.len().min(chars);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let text = &text[..end];
+        let x = if column.right_aligned() {
+            rect.x + ((chars - text.len()) as u32 * CELL_WIDTH) as i32
+        } else {
+            rect.x
+        };
+        let color = if column == AccessColumn::What {
+            color
+        } else {
+            muted
+        };
+        canvas.draw_text(&SPLEEN_8X16, (x, rect.y + 1), text, color);
+    }
 }
