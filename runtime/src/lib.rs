@@ -20,6 +20,8 @@
 //!   27), and starting native programs and waiting for them (syscall 30, #389).
 //! - [`resources`]: per-process CPU time and memory, the whole system's with the observer grant
 //!   (syscall 28, #379).
+//! - [`start`]: start-up (#451): [`entry!`] defines `_start` and the panic handler around the
+//!   app's `main`, which gets its launch page.
 //! - [`storage`]: offset reads, writes, truncates and commits on a persistent object (syscall 8,
 //!   #312).
 //! - `fake` (feature `fake`): a host stand-in for the kernel, for clients' host tests.
@@ -42,6 +44,7 @@ pub mod net;
 pub mod port;
 pub mod process;
 pub mod resources;
+pub mod start;
 pub mod storage;
 pub mod sys;
 
