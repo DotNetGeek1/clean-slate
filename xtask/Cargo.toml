@@ -21,6 +21,9 @@ clean-slate-block = { path = "../block", features = ["alloc"] }
 clean-slate-store = { path = "../store" }
 clean-slate-native-abi = { path = "../native-abi" }
 clean-slate-capability = { path = "../capability" }
+clean-slate-elf = { path = "../elf" }
+# `cargo xtask package` (#445).
+clean-slate-package = { path = "../package", features = ["alloc"] }
 # The native build recipe every userspace image goes through (#451).
 clean-slate-sdk-build = { path = "../sdk-build" }
 # The probe constants the native network lanes share with the guest (#359).

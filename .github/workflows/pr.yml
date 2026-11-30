@@ -14,6 +14,7 @@ on:
       - "native-abi/**"
       - "net-service/**"
       - "network/**"
+      - "package/**"
       - "playground/**"
       - "terminal/**"
       - "monitor/**"
@@ -58,6 +59,7 @@ on:
       - "native-abi/**"
       - "net-service/**"
       - "network/**"
+      - "package/**"
       - "playground/**"
       - "terminal/**"
       - "monitor/**"
@@ -211,6 +213,12 @@ jobs:
 
       - name: Clippy (elf)
         run: cargo clippy -p clean-slate-elf --all-targets -- -D warnings
+
+      - name: Clippy (package)
+        run: |
+          cargo clippy -p clean-slate-package --all-targets -- -D warnings
+          cargo clippy -p clean-slate-package --all-targets --features alloc -- -D warnings
+          cargo clippy -p clean-slate-package --target x86_64-unknown-uefi -- -D warnings
 
       - name: Clippy (sdk-build)
         run: cargo clippy -p clean-slate-sdk-build --all-targets -- -D warnings
@@ -452,6 +460,7 @@ jobs:
           cargo test -p clean-slate-desktop-shell
           cargo test -p clean-slate-linux-abi
           cargo test -p clean-slate-elf
+          cargo test -p clean-slate-package
           cargo test -p clean-slate-sdk-build
           # Includes cs/tests/new_and_build.rs: cs new (console and --window), then cs build of
           # the app with -Z build-std in an empty directory outside the checkout; and

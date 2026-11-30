@@ -292,6 +292,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "clean-slate-package"
+version = "0.0.1"
+dependencies = [
+ "clean-slate-native-abi",
+ "sha2",
+]
+
+[[package]]
 name = "clean-slate-playground"
 version = "0.0.1"
 dependencies = [
@@ -1515,11 +1523,13 @@ dependencies = [
  "clean-slate-compositor",
  "clean-slate-desktop-shell",
  "clean-slate-documents",
+ "clean-slate-elf",
  "clean-slate-graphics",
  "clean-slate-monitor",
  "clean-slate-native-abi",
  "clean-slate-network",
  "clean-slate-nsh",
+ "clean-slate-package",
  "clean-slate-playground",
  "clean-slate-raster",
  "clean-slate-rootfs",
