@@ -31,8 +31,9 @@ use clean_slate_native_abi::launcher::{
 };
 use clean_slate_native_abi::resources::{Personality, ProcessRow, ProcessRunState};
 use clean_slate_native_abi::status::{
-    STATUS_EACCES, STATUS_EADDRINUSE, STATUS_ECONNREFUSED, STATUS_ECONNRESET, STATUS_EHOSTUNREACH,
-    STATUS_EINVAL, STATUS_ENODATA, STATUS_ENOENT, STATUS_ENOSYS,
+    Status as NativeStatus, STATUS_EACCES, STATUS_EADDRINUSE, STATUS_ECONNREFUSED,
+    STATUS_ECONNRESET, STATUS_EHOSTUNREACH, STATUS_EINVAL, STATUS_ENODATA, STATUS_ENOENT,
+    STATUS_ENOSYS,
 };
 use clean_slate_runtime::launcher::Launcher;
 use clean_slate_runtime::net::{self, NetAddr, TcpListener, TcpStream, NET_MAX_HOSTNAME_BYTES};
@@ -136,7 +137,10 @@ pub fn describe(error: Error) -> String {
         Error::Failed(STATUS_EHOSTUNREACH) => "host unreachable".into(),
         Error::Failed(STATUS_EADDRINUSE) => "port in use".into(),
         Error::Failed(STATUS_ENODATA) => "no data".into(),
-        Error::Failed(status) => format!("failed (status {:#x})", status),
+        Error::Failed(status) => match NativeStatus::from_raw(status) {
+            Some(status) => status.message().into(),
+            None => format!("failed (status {:#x})", status),
+        },
     }
 }
 

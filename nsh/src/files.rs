@@ -26,7 +26,8 @@ use clean_slate_native_abi::directory::{
     DIRECTORY_MAX_ENTRIES, DIRECTORY_MAX_ENTRY_BYTES, DIRECTORY_NAME_MAX, NAMED_FOLDERS,
 };
 use clean_slate_native_abi::status::{
-    STATUS_EACCES, STATUS_EFBIG, STATUS_EIO, STATUS_ENAMETOOLONG, STATUS_ENOENT, STATUS_ENOSPC,
+    Status as NativeStatus, STATUS_EACCES, STATUS_EFBIG, STATUS_EIO, STATUS_ENAMETOOLONG,
+    STATUS_ENOENT, STATUS_ENOSPC,
 };
 use clean_slate_runtime::storage::{Directory, Entry};
 use clean_slate_runtime::{Error, Syscalls};
@@ -141,7 +142,10 @@ pub fn describe(error: Error) -> String {
         Error::Gone => "the storage service is gone".to_string(),
         Error::TimedOut => "storage timed out".to_string(),
         Error::WouldBlock => "storage is busy".to_string(),
-        Error::Failed(status) => format!("storage error {}", status as i64),
+        Error::Failed(status) => match NativeStatus::from_raw(status) {
+            Some(status) => format!("storage error: {}", status.message()),
+            None => format!("storage error {}", status as i64),
+        },
     }
 }
 
