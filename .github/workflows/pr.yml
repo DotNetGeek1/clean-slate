@@ -26,6 +26,7 @@ on:
       - "port/**"
       - "runtime/**"
       - "raster/**"
+      - "sdk-build/**"
       - "rootfs/**"
       - "service-fixtures/**"
       - "service-lifecycle/**"
@@ -67,6 +68,7 @@ on:
       - "port/**"
       - "runtime/**"
       - "raster/**"
+      - "sdk-build/**"
       - "rootfs/**"
       - "service-fixtures/**"
       - "service-lifecycle/**"
@@ -205,6 +207,9 @@ jobs:
 
       - name: Clippy (elf)
         run: cargo clippy -p clean-slate-elf --all-targets -- -D warnings
+
+      - name: Clippy (sdk-build)
+        run: cargo clippy -p clean-slate-sdk-build --all-targets -- -D warnings
 
       - name: Clippy (store)
         run: cargo clippy -p clean-slate-store --all-targets -- -D warnings
@@ -422,6 +427,7 @@ jobs:
           cargo test -p clean-slate-desktop-shell
           cargo test -p clean-slate-linux-abi
           cargo test -p clean-slate-elf
+          cargo test -p clean-slate-sdk-build
           # verify-m9-fixture, clean-slate-rootfs --features std and the M9-gated kernel
           # host tests run once, as steps of `cargo xtask test-m9` in the acceptance job.
           cargo test -p clean-slate-rootfs

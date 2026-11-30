@@ -2785,24 +2785,14 @@ fn run_m4_service_lifecycle_acceptance() -> Result<(), XtaskError> {
 }
 
 fn build_supervisor_userspace(release: bool) -> Result<(), XtaskError> {
-    let mut cmd = Command::new("cargo");
-    cmd.arg("build")
-        .arg("-p")
-        .arg("clean-slate-supervisor")
-        .arg("--bin")
-        .arg("clean-slate-supervisor-userspace")
-        .arg("--features")
-        .arg("userspace")
-        .arg("--target")
-        .arg("x86_64-unknown-none")
-        .arg("-Z")
-        .arg("build-std=core,compiler_builtins");
-    if release {
-        cmd.arg("--release");
-    }
-    cmd.env("RUSTC_BOOTSTRAP", "1");
-    run_build_command(&mut cmd)?;
-    Ok(())
+    build_native(
+        clean_slate_sdk_build::NativeBuild::userspace(
+            "clean-slate-supervisor",
+            &["clean-slate-supervisor-userspace"],
+            clean_slate_sdk_build::BuildStd::Core,
+        )
+        .release(release),
+    )
 }
 
 fn run_m4_supervisor_acceptance() -> Result<(), XtaskError> {
@@ -2819,24 +2809,14 @@ fn run_m4_supervisor_acceptance() -> Result<(), XtaskError> {
 }
 
 fn build_recovery_userspace(release: bool) -> Result<(), XtaskError> {
-    let mut cmd = Command::new("cargo");
-    cmd.arg("build")
-        .arg("-p")
-        .arg("clean-slate-supervisor")
-        .arg("--bin")
-        .arg("clean-slate-supervisor-recovery-userspace")
-        .arg("--features")
-        .arg("userspace")
-        .arg("--target")
-        .arg("x86_64-unknown-none")
-        .arg("-Z")
-        .arg("build-std=core,compiler_builtins");
-    if release {
-        cmd.arg("--release");
-    }
-    cmd.env("RUSTC_BOOTSTRAP", "1");
-    run_build_command(&mut cmd)?;
-    Ok(())
+    build_native(
+        clean_slate_sdk_build::NativeBuild::userspace(
+            "clean-slate-supervisor",
+            &["clean-slate-supervisor-recovery-userspace"],
+            clean_slate_sdk_build::BuildStd::Core,
+        )
+        .release(release),
+    )
 }
 
 fn run_m4_recovery_acceptance() -> Result<(), XtaskError> {
@@ -3036,35 +3016,28 @@ fn run_m10_compositor_acceptance() -> Result<(), XtaskError> {
 
 /// The `-Z build-std` set for a native package: `alloc` for the apps on the runtime heap
 /// (#356), as `kernel/build.rs` `userspace_embed_recipe` and the workflow build them.
-fn native_build_std(package: &str) -> &'static str {
+fn native_build_std(package: &str) -> clean_slate_sdk_build::BuildStd {
     match package {
         "clean-slate-desktop-shell"
         | "clean-slate-playground"
         | "clean-slate-terminal"
         | "clean-slate-documents"
-        | "clean-slate-nsh" => "build-std=core,alloc,compiler_builtins",
-        _ => "build-std=core,compiler_builtins",
+        | "clean-slate-nsh" => clean_slate_sdk_build::BuildStd::CoreAlloc,
+        _ => clean_slate_sdk_build::BuildStd::Core,
     }
 }
 
 /// Release CPL3 build of one `userspace`-feature binary (what `kernel/build.rs` embeds).
 fn build_native_userspace_bin(package: &str, bin: &str) -> Result<(), XtaskError> {
-    let mut cmd = Command::new("cargo");
-    cmd.current_dir(workspace_root())
-        .arg("build")
-        .arg("-p")
-        .arg(package)
-        .arg("--bin")
-        .arg(bin)
-        .arg("--features")
-        .arg("userspace")
-        .arg("--target")
-        .arg("x86_64-unknown-none")
-        .arg("-Z")
-        .arg(native_build_std(package))
-        .arg("--release")
-        .env("RUSTC_BOOTSTRAP", "1");
-    run_build_command(&mut cmd)
+    let bins = [bin];
+    let build =
+        clean_slate_sdk_build::NativeBuild::userspace(package, &bins, native_build_std(package));
+    run_build_command(build.command("cargo").current_dir(workspace_root()))
+}
+
+/// One native build through the shared recipe (#451), in the current directory.
+fn build_native(build: clean_slate_sdk_build::NativeBuild<'_>) -> Result<(), XtaskError> {
+    run_build_command(&mut build.command("cargo"))
 }
 
 /// The desktop images the system image embeds for its desktop rows.
@@ -3382,80 +3355,49 @@ fn run_m7_network_boot(impaired: bool) -> Result<GuestValues, XtaskError> {
 }
 
 fn build_network_userspace(release: bool) -> Result<(), XtaskError> {
-    let mut cmd = Command::new("cargo");
-    cmd.arg("build")
-        .arg("-p")
-        .arg("clean-slate-net-service")
-        .arg("--bin")
-        .arg("clean-slate-network-userspace")
-        .arg("--features")
-        .arg("userspace")
-        .arg("--target")
-        .arg("x86_64-unknown-none")
-        .arg("-Z")
-        .arg("build-std=core,alloc,compiler_builtins");
-    if release {
-        cmd.arg("--release");
-    }
-    cmd.env("RUSTC_BOOTSTRAP", "1");
-    run_build_command(&mut cmd)?;
-    Ok(())
+    build_native(
+        clean_slate_sdk_build::NativeBuild::userspace(
+            "clean-slate-net-service",
+            &["clean-slate-network-userspace"],
+            clean_slate_sdk_build::BuildStd::CoreAlloc,
+        )
+        .release(release),
+    )
 }
 
 /// Init and the audit service: the supervisor-package images only the default image embeds.
 /// Also init for a kernel with the Linux personality, which knows the BusyBox rows (#441); a
 /// separate build, so the default init is built without them.
 fn build_init_userspace(release: bool) -> Result<(), XtaskError> {
-    for (bins, features) in [
-        (
-            &["clean-slate-supervisor-init", "clean-slate-audit-userspace"][..],
-            "userspace",
-        ),
-        (
-            &["clean-slate-supervisor-init-linux"][..],
-            "userspace,linux-personality",
-        ),
-    ] {
-        let mut cmd = Command::new("cargo");
-        cmd.arg("build").arg("-p").arg("clean-slate-supervisor");
-        for bin in bins {
-            cmd.arg("--bin").arg(bin);
-        }
-        cmd.arg("--features")
-            .arg(features)
-            .arg("--target")
-            .arg("x86_64-unknown-none")
-            .arg("-Z")
-            .arg("build-std=core,compiler_builtins");
-        if release {
-            cmd.arg("--release");
-        }
-        cmd.env("RUSTC_BOOTSTRAP", "1");
-        run_build_command(&mut cmd)?;
-    }
-    Ok(())
+    build_native(
+        clean_slate_sdk_build::NativeBuild::userspace(
+            "clean-slate-supervisor",
+            &["clean-slate-supervisor-init", "clean-slate-audit-userspace"],
+            clean_slate_sdk_build::BuildStd::Core,
+        )
+        .release(release),
+    )?;
+    build_native(clean_slate_sdk_build::NativeBuild {
+        features: &["userspace", "linux-personality"],
+        ..clean_slate_sdk_build::NativeBuild::userspace(
+            "clean-slate-supervisor",
+            &["clean-slate-supervisor-init-linux"],
+            clean_slate_sdk_build::BuildStd::Core,
+        )
+        .release(release)
+    })
 }
 
 /// The console service (#310), which only the default image embeds, beside init.
 fn build_console_userspace(release: bool) -> Result<(), XtaskError> {
-    let mut cmd = Command::new("cargo");
-    cmd.arg("build")
-        .arg("-p")
-        .arg("clean-slate-console")
-        .arg("--bin")
-        .arg("clean-slate-console-userspace")
-        .arg("--features")
-        .arg("userspace")
-        .arg("--target")
-        .arg("x86_64-unknown-none")
-        .arg("-Z")
-        .arg("build-std=core,compiler_builtins");
-    if release {
-        cmd.arg("--release");
-    }
-    cmd.env("RUSTC_BOOTSTRAP", "1");
-    run_build_command(&mut cmd)?;
-    Ok(())
+    build_native(
+        clean_slate_sdk_build::NativeBuild::userspace(
+            "clean-slate-console",
+            &["clean-slate-console-userspace"],
+            clean_slate_sdk_build::BuildStd::Core,
+        )
+        .release(release),
+    )
 }
 
 fn run_m6_process_control_acceptance() -> Result<(), XtaskError> {
@@ -3524,24 +3466,14 @@ fn run_m6_constituent(
 }
 
 fn build_m6_fixture_userspace(release: bool) -> Result<(), XtaskError> {
-    let mut cmd = Command::new("cargo");
-    cmd.arg("build")
-        .arg("-p")
-        .arg("clean-slate-supervisor")
-        .arg("--bin")
-        .arg("clean-slate-m6-fixture-userspace")
-        .arg("--features")
-        .arg("userspace")
-        .arg("--target")
-        .arg("x86_64-unknown-none")
-        .arg("-Z")
-        .arg("build-std=core,compiler_builtins");
-    if release {
-        cmd.arg("--release");
-    }
-    cmd.env("RUSTC_BOOTSTRAP", "1");
-    run_build_command(&mut cmd)?;
-    Ok(())
+    build_native(
+        clean_slate_sdk_build::NativeBuild::userspace(
+            "clean-slate-supervisor",
+            &["clean-slate-m6-fixture-userspace"],
+            clean_slate_sdk_build::BuildStd::Core,
+        )
+        .release(release),
+    )
 }
 
 fn run_m5_acceptance() -> Result<(), XtaskError> {
@@ -3618,45 +3550,25 @@ fn run_m4_restart_policy_acceptance() -> Result<(), XtaskError> {
 }
 
 fn build_restart_policy_userspace(release: bool) -> Result<(), XtaskError> {
-    let mut cmd = Command::new("cargo");
-    cmd.arg("build")
-        .arg("-p")
-        .arg("clean-slate-supervisor")
-        .arg("--bin")
-        .arg("clean-slate-supervisor-restart-policy-userspace")
-        .arg("--features")
-        .arg("userspace")
-        .arg("--target")
-        .arg("x86_64-unknown-none")
-        .arg("-Z")
-        .arg("build-std=core,compiler_builtins");
-    if release {
-        cmd.arg("--release");
-    }
-    cmd.env("RUSTC_BOOTSTRAP", "1");
-    run_build_command(&mut cmd)?;
-    Ok(())
+    build_native(
+        clean_slate_sdk_build::NativeBuild::userspace(
+            "clean-slate-supervisor",
+            &["clean-slate-supervisor-restart-policy-userspace"],
+            clean_slate_sdk_build::BuildStd::Core,
+        )
+        .release(release),
+    )
 }
 
 fn build_storage_userspace(release: bool) -> Result<(), XtaskError> {
-    let mut cmd = Command::new("cargo");
-    cmd.arg("build")
-        .arg("-p")
-        .arg("clean-slate-store")
-        .arg("--bin")
-        .arg("clean-slate-storage-userspace")
-        .arg("--features")
-        .arg("userspace")
-        .arg("--target")
-        .arg("x86_64-unknown-none")
-        .arg("-Z")
-        .arg("build-std=core,alloc,compiler_builtins");
-    if release {
-        cmd.arg("--release");
-    }
-    cmd.env("RUSTC_BOOTSTRAP", "1");
-    run_build_command(&mut cmd)?;
-    Ok(())
+    build_native(
+        clean_slate_sdk_build::NativeBuild::userspace(
+            "clean-slate-store",
+            &["clean-slate-storage-userspace"],
+            clean_slate_sdk_build::BuildStd::CoreAlloc,
+        )
+        .release(release),
+    )
 }
 
 fn run_m3_address_space_lifecycle_acceptance() -> Result<(), XtaskError> {
