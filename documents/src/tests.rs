@@ -19,7 +19,7 @@ use clean_slate_native_abi::desktop::CONSOLE_LINE_BYTES;
 use clean_slate_native_abi::directory::{
     DirectoryTable, DIRECTORY_MAX_ENTRIES, DOCUMENTS_DIRECTORY_ID, HOME_DIRECTORY_ID,
 };
-use clean_slate_native_abi::status::{STATUS_EACCES, STATUS_EIO, STATUS_ENOSPC};
+use clean_slate_native_abi::status::{Status, STATUS_EACCES, STATUS_EIO, STATUS_ENOSPC};
 use clean_slate_raster::{pixel_at, visible_crc32, Canvas};
 use clean_slate_runtime::fake::FakeKernel;
 use clean_slate_runtime::storage::Directory;
@@ -35,7 +35,7 @@ use crate::reference::{self, State};
 use crate::render::{self, button_rect, editor_rect, row_rect, target_at, WINDOW_SIZE};
 use crate::report::ready_line;
 use crate::session::{buffer_layout, BufferSlot, ExitReason, Host, HostError, Outcome, Session};
-use crate::store::{list, sort_files, DocStore, FileInfo, Name, Store};
+use crate::store::{describe, list, sort_files, status_name, DocStore, FileInfo, Name, Store};
 
 /// Small editor caps for tests that build many apps.
 pub const SMALL: Limits = Limits {
@@ -201,7 +201,7 @@ fn open_and_save_round_trip_in_memory() {
 
 #[test]
 fn a_failed_save_keeps_the_buffer_and_stays_dirty() {
-    // The object store's budget is full: ENOSPC.
+    // The object store's budget is full: out of space.
     let mut store = fake_store();
     let mut app = app_with(&mut store);
     app.new_file(&mut store);
@@ -213,7 +213,7 @@ fn a_failed_save_keeps_the_buffer_and_stays_dirty() {
     assert_eq!(app.editor().text(), "draft that must survive\n");
     let out = lines(&mut app);
     assert!(
-        has_line(&out, "[DOC ] error op=save status=ENOSPC\n"),
+        has_line(&out, "[DOC ] error op=save status=out-of-space\n"),
         "{out:?}"
     );
     let notice = app.notice().expect("notice");
@@ -232,11 +232,46 @@ fn a_failed_save_keeps_the_buffer_and_stays_dirty() {
     assert_eq!(mem.get("notes"), Some(&b"old"[..]));
     assert!(has_line(
         &lines(&mut app),
-        "[DOC ] error op=save status=EIO\n"
+        "[DOC ] error op=save status=io-failed\n"
     ));
     // The next save goes through.
     assert!(app.save(&mut mem));
     assert_eq!(mem.get("notes"), Some(&b"old new"[..]));
+}
+
+/// True when `text` holds an errno-style word: `E` and at least two more capitals.
+fn has_errno_name(text: &str) -> bool {
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| {
+            word.len() >= 3 && word.starts_with('E') && word.bytes().all(|b| b.is_ascii_uppercase())
+        })
+}
+
+#[test]
+fn errors_are_reported_in_native_words() {
+    assert!(has_errno_name("status=ENOSPC"));
+    assert!(!has_errno_name("status=out-of-space"));
+    let mut errors: Vec<Error> = Status::ALL
+        .iter()
+        .map(|status| Error::from_status(status.raw()))
+        .collect();
+    errors.extend([Error::Gone, Error::Failed(u64::MAX - 4000)]);
+    for error in errors {
+        let line = format!("[DOC ] error op=recover status={}\n", status_name(error));
+        assert!(!has_errno_name(&line), "{line:?}");
+        assert!(line.len() <= CONSOLE_LINE_BYTES, "{line:?}");
+        assert!(!has_errno_name(describe(error)), "{error:?}");
+    }
+
+    // The app's own lines and notice, for a failed open.
+    let mut mem = MemStore::with(&[("notes", b"old")]);
+    let mut app = app_with(&mut mem);
+    mem.fail_next(Op::Read, Error::Failed(STATUS_ENOSPC));
+    app.open(name("notes"), &mut mem);
+    let out = lines(&mut app);
+    assert!(out.iter().all(|line| !has_errno_name(line)), "{out:?}");
+    let notice = app.notice().expect("notice");
+    assert!(!has_errno_name(&notice.text), "{}", notice.text);
 }
 
 // ---- prompts ------------------------------------------------------------------------------
@@ -452,7 +487,7 @@ fn a_stop_notice_saves_a_dirty_buffer_to_a_recovery_name() {
     assert_eq!(
         lines(&mut app),
         [
-            "[DOC ] error op=recover status=ENOSPC\n",
+            "[DOC ] error op=recover status=out-of-space\n",
             "[DOC ] stop saved=0\n"
         ]
     );
@@ -535,7 +570,7 @@ fn a_file_gone_since_the_listing_is_an_error_not_an_open() {
     assert!(app.files().is_empty(), "the listing is read again");
     assert!(has_line(
         &lines(&mut app),
-        "[DOC ] error op=open status=ENOENT\n"
+        "[DOC ] error op=open status=not-found\n"
     ));
 }
 

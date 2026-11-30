@@ -58,7 +58,7 @@ pub(crate) fn handle_sys_exit(
     ctx: &mut LinuxSyscallContext<'_>,
 ) -> LinuxSyscallResult {
     #[cfg(clean_slate_system_init)]
-    if let Some(blocked) = crate::service::console_stream::drain_before_exit(request, ctx) {
+    if let Some(blocked) = super::console_stream::drain_before_exit(request, ctx) {
         return blocked;
     }
     let status = exit_status_from_linux(request.args[0]);

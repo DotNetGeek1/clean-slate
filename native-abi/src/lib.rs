@@ -45,7 +45,7 @@ pub use shared_buffer::{
     SHARED_WINDOW_BASE, SHARED_WINDOW_BYTES, SHARED_WINDOW_SLOT_STRIDE, SYSCALL_NR_SHARED_BUFFER,
 };
 pub use status::{
-    is_status, NETWORK_STATUS_PENDING, STATUS_EACCES, STATUS_EAGAIN, STATUS_EBADF,
+    is_status, Status, NETWORK_STATUS_PENDING, STATUS_EACCES, STATUS_EAGAIN, STATUS_EBADF,
     STATUS_ECONNREFUSED, STATUS_EEXIST, STATUS_EINVAL, STATUS_ENODATA, STATUS_ENOMEM,
     STATUS_ENOSPC, STATUS_ENOSYS, STATUS_EPIPE, STATUS_ESTALE, STATUS_ETIMEDOUT,
     STATUS_RANGE_START,
@@ -169,10 +169,10 @@ mod graphics_status_mirrors_capability_syscall_abi {
         }
 
         for (i, (name_i, value_i)) in entries.iter().enumerate() {
-            let errno_i = name_i.split('.').nth(1).unwrap();
+            let kind_i = name_i.split('.').nth(1).unwrap();
             for (name_j, value_j) in entries.iter().skip(i + 1) {
-                let errno_j = name_j.split('.').nth(1).unwrap();
-                if errno_i == errno_j {
+                let kind_j = name_j.split('.').nth(1).unwrap();
+                if kind_i == kind_j {
                     assert_eq!(value_i, value_j, "{name_i} and {name_j}");
                 } else {
                     assert_ne!(value_i, value_j, "{name_i} vs {name_j}");

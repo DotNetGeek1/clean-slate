@@ -1,33 +1,34 @@
-//! The console streams of Linux processes (#310): the kernel as the console port's client.
+//! The console streams of processes whose console fds the kernel serves (#310): the kernel as
+//! the console port's client.
 //!
-//! A Linux process that holds a `Console{CONSOLE_CONNECT}` capability (the system shell, from
-//! its row's `ConsoleClient` grant, and every process it forks, which inherits the record)
-//! writes its console fds through the console service, not straight to serial. The first write
+//! A process that holds a `Console{CONSOLE_CONNECT}` capability (the system shell, from its
+//! row's `ConsoleClient` grant, and every process it forks, which inherits the record) writes
+//! its console fds through the console service, not straight to serial. The first write
 //! connects the process's own stream, as the process: the port engine stamps its pid on every
 //! request, so the service labels the text `pid=N: ` and no process can write as another.
 //!
 //! [`write`] sends what fits in the stream's queue without waiting. A write that finds the
-//! queue full with nothing sent leaves the send-space key in [`full_key`], and the syscall layer
-//! blocks on it and restarts ([`block_if_full`]); `exit` waits the same way until the service
-//! has received all of it ([`drain_before_exit`]). While the service is not there (not started,
-//! restarting, or refusing the process), the text is written by the kernel itself, labeled and
-//! tagged the same way, so output is never lost and never untagged.
+//! queue full with nothing sent answers `STATUS_EAGAIN` and leaves the send-space key in
+//! [`full_key`]; the caller's syscall layer blocks on it and restarts. `exit` waits the same way
+//! on the key [`drain_before_exit`] returns until the service has received all of it. While the
+//! service is not there (not started, restarting, or refusing the process), the text is written
+//! by the kernel itself, labeled and tagged the same way, so output is never lost and never
+//! untagged. This module never blocks: it answers native statuses and wait keys, and the
+//! personality's syscall layer turns them into its own results (#439).
 
 use clean_slate_capability::{
     CapabilityHandle, CapabilityState, HolderId, ResourceClass, ResourceRef, Rights,
 };
-use clean_slate_linux_abi::{LinuxErrno, LinuxSyscallRequest, LinuxSyscallResult, EAGAIN};
 use clean_slate_native_abi::console::{
     ConsoleBytes, ConsoleEvent, ConsoleRequest, CONSOLE_FRAME_PAYLOAD, CONSOLE_PORT_RESOURCE_ID,
 };
+use clean_slate_native_abi::status::STATUS_EAGAIN;
 use clean_slate_native_abi::{ConnectionId, EventKind};
 use clean_slate_port::PortError;
 
 use crate::capability::with_capability_space;
 use crate::sched::wait::WaitKey;
 use crate::sync::global_cell::GlobalCell;
-use crate::syscall::linux::block::{block_linux_syscall, LinuxTimeoutResult};
-use crate::syscall::linux::table::LinuxSyscallContext;
 
 /// Streams open at once: the console port's connection limit.
 const STREAM_SLOTS: usize = clean_slate_native_abi::port::PORT_MAX_CONNECTIONS;
@@ -71,7 +72,7 @@ static STREAMS: GlobalCell<Streams> = GlobalCell::new(Streams {
 });
 
 fn streams() -> &'static mut Streams {
-    // SAFETY: single CPU; reached only from Linux syscalls, which run with interrupts masked,
+    // SAFETY: single CPU; reached only from syscalls, which run with interrupts masked,
     // and never re-entered.
     unsafe { &mut *STREAMS.get() }
 }
@@ -164,9 +165,9 @@ fn forget(pid: u64) {
     }
 }
 
-/// Writes as much of `bytes` as the stream takes now. `Err(EAGAIN)` when its queue is full and
-/// nothing was sent: [`block_if_full`] then waits for room.
-pub(crate) fn write(pid: u64, bytes: &[u8]) -> Result<usize, LinuxErrno> {
+/// Writes as much of `bytes` as the stream takes now. `Err(STATUS_EAGAIN)` when its queue is
+/// full and nothing was sent: the caller then waits on [`full_key`] for room.
+pub(crate) fn write(pid: u64, bytes: &[u8]) -> Result<usize, u64> {
     if bytes.is_empty() {
         return Ok(0);
     }
@@ -191,7 +192,7 @@ pub(crate) fn write(pid: u64, bytes: &[u8]) -> Result<usize, LinuxErrno> {
                     if let Ok(key) = crate::service::port::connection_port_key(connection) {
                         state.full = Some((pid, crate::service::port::send_space_wait_key(key)));
                     }
-                    return Err(EAGAIN);
+                    return Err(STATUS_EAGAIN);
                 }
                 Err(_) => {
                     gone = true;
@@ -213,27 +214,22 @@ pub(crate) fn write(pid: u64, bytes: &[u8]) -> Result<usize, LinuxErrno> {
     Ok(bytes.len())
 }
 
-/// The key a write by `pid` that just returned `EAGAIN` waits on.
+/// The key a write by `pid` that just returned `STATUS_EAGAIN` waits on.
 pub(crate) fn full_key(pid: u64) -> Option<WaitKey> {
     streams()
         .full
         .and_then(|(writer, key)| (writer == pid).then_some(key))
 }
 
-/// Turns `write(2)`'s `EAGAIN` from a full stream into a wait for room and a restart. Any other
-/// result is returned as it is.
-pub(crate) fn block_if_full(
-    request: &LinuxSyscallRequest,
-    ctx: &mut LinuxSyscallContext<'_>,
-    result: LinuxSyscallResult,
-) -> LinuxSyscallResult {
-    if result != Err(EAGAIN) {
-        return result;
-    }
-    match full_key(ctx.pid) {
-        Some(key) => block_linux_syscall(request, ctx, key, None, LinuxTimeoutResult::Zero),
-        None => result,
-    }
+/// What a read of console input found on a routed process's stream ([`read_input`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StreamRead {
+    /// This many bytes were copied.
+    Bytes(usize),
+    /// End of input (or a session member's hang-up): the read returns 0.
+    End,
+    /// Nothing yet: a blocking read waits on this key and restarts.
+    Wait(WaitKey),
 }
 
 /// What `pid`'s stream had for a read of fd 0.
@@ -335,37 +331,21 @@ fn take_input(pid: u64, out: &mut [u8]) -> Taken {
     Taken::Waiting(crate::service::port::connection_wait_key(connection))
 }
 
-/// `read(2)` on console input (fd 0) for a process whose console fds go through the service:
-/// the input the service answered its `READ` with. `None` when the service cannot be reached;
-/// the caller then reads the kernel's line discipline, as before the service existed. A
-/// session member reads an end of input instead ([`session_member`]).
-pub(crate) fn read_input(
-    request: &LinuxSyscallRequest,
-    ctx: &mut LinuxSyscallContext<'_>,
-    nonblock: bool,
-    out: &mut [u8],
-) -> Option<LinuxSyscallResult> {
-    let pid = ctx.pid;
+/// A read of console input (fd 0) for a process whose console fds go through the service: the
+/// input the service answered its `READ` with. `None` when the service cannot be reached; the
+/// caller then reads the kernel's line discipline, as before the service existed. A session
+/// member reads an end of input instead ([`session_member`]).
+pub(crate) fn read_input(pid: u64, out: &mut [u8]) -> Option<StreamRead> {
     if !routes(pid) {
         return None;
     }
     match take_input(pid, out) {
-        Taken::Bytes(count) => Some(Ok(count as u64)),
-        Taken::End => Some(Ok(0)),
-        Taken::Waiting(_) if nonblock => Some(Err(EAGAIN)),
-        Taken::Waiting(key) => {
-            crate::service::system_shell::on_console_input_wait(pid);
-            Some(block_linux_syscall(
-                request,
-                ctx,
-                key,
-                None,
-                LinuxTimeoutResult::Zero,
-            ))
-        }
+        Taken::Bytes(count) => Some(StreamRead::Bytes(count)),
+        Taken::End => Some(StreamRead::End),
+        Taken::Waiting(key) => Some(StreamRead::Wait(key)),
         Taken::Gone => {
             forget(pid);
-            session_member(pid).then_some(Ok(0))
+            session_member(pid).then_some(StreamRead::End)
         }
     }
 }
@@ -396,16 +376,12 @@ pub(crate) fn input_readable(pid: u64) -> Option<bool> {
     }
 }
 
-/// Holds `exit(2)` and `exit_group(2)` until the service has received everything `pid` wrote:
-/// the port drops a connection's undelivered requests when its client exits, so a command's
-/// last output would otherwise be lost (as a terminal drains its output before close). Returns
-/// the blocked result to hand back, or `None` when the exit can go ahead. A process killed some
+/// Holds a process exit until the service has received everything `pid` wrote: the port drops
+/// a connection's undelivered requests when its client exits, so a command's last output would
+/// otherwise be lost (as a terminal drains its output before close). Returns the key the exit
+/// waits on before it restarts, or `None` when the exit can go ahead. A process killed some
 /// other way loses what the service had not received yet.
-pub(crate) fn drain_before_exit(
-    request: &LinuxSyscallRequest,
-    ctx: &mut LinuxSyscallContext<'_>,
-) -> Option<LinuxSyscallResult> {
-    let pid = ctx.pid;
+pub(crate) fn drain_before_exit(pid: u64) -> Option<WaitKey> {
     let stream = streams()
         .slots
         .iter()
@@ -418,13 +394,7 @@ pub(crate) fn drain_before_exit(
         return None;
     }
     let key = crate::service::port::connection_port_key(stream.connection).ok()?;
-    Some(block_linux_syscall(
-        request,
-        ctx,
-        crate::service::port::send_space_wait_key(key),
-        None,
-        LinuxTimeoutResult::Zero,
-    ))
+    Some(crate::service::port::send_space_wait_key(key))
 }
 
 /// Text written while the service cannot take it: labeled `pid=N: ` at the start of each line,

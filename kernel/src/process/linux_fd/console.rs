@@ -85,7 +85,7 @@ pub(crate) fn write_console(
     if personality == ExecutionPersonality::LinuxX86_64
         && crate::service::console_stream::routes(pid)
     {
-        return crate::service::console_stream::write(pid, bytes);
+        return crate::syscall::linux::console_stream::write(pid, bytes);
     }
     let send_len = core::cmp::min(bytes.len(), IPC_MAX_MESSAGE_BYTES);
     let payload = &bytes[..send_len];

@@ -84,13 +84,23 @@ impl CapabilityError {
 }
 
 /// Syscall ABI constants shared with the kernel (M6 lanes).
+///
+/// The five status values below are native statuses. `clean-slate-native-abi` allocates every
+/// native status in its `status::Status` type and pins these values against it; the `SYSCALL_E*`
+/// spellings are legacy names kept for existing callers. A compatibility personality that
+/// reports failures in another numbering translates on its own side.
 pub mod syscall_abi {
     use super::CapabilityError;
 
+    /// Native `AccessDenied`: the holder lacks the right the call needs.
     pub const SYSCALL_EACCES: u64 = u64::MAX - 12;
+    /// Native `InvalidArgument`: a handle or rights word is malformed.
     pub const SYSCALL_EINVAL: u64 = u64::MAX - 21;
+    /// Native `OutOfSpace`: a capability table, quota or generation counter is exhausted.
     pub const SYSCALL_ENOSPC: u64 = u64::MAX - 28;
+    /// Native `Stale`: the handle refers to a revoked or replaced capability.
     pub const SYSCALL_ESTALE: u64 = u64::MAX - 116;
+    /// Native `NotSupported`: the syscall number is reserved but not implemented.
     pub const SYSCALL_ENOSYS: u64 = u64::MAX - 37;
 
     /// Reserved M6 syscall numbers (implementations live in later milestones).

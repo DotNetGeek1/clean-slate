@@ -120,6 +120,9 @@ jobs:
       - name: Format
         run: cargo fmt --all --check
 
+      - name: Personality boundary (#439)
+        run: cargo xtask check-personality-boundary
+
       - name: Clippy (xtask)
         run: cargo clippy -p xtask --all-targets -- -D warnings
 
