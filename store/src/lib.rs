@@ -84,7 +84,6 @@ pub mod folders;
 pub mod heap;
 pub mod service;
 
-use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -1389,12 +1388,22 @@ fn validate_layouts(
 /// table, names are unique in each folder (and valid there), folders hold no bytes and have
 /// the store's ids, and every chain of folders reaches the root within [`MAX_FOLDER_DEPTH`].
 fn validate_tree(objects: &[ObjectLayout]) -> Result<(), CorruptFormatError> {
-    let parents: BTreeMap<u64, u64> = objects
-        .iter()
-        .filter(|object| object.kind == ObjectKind::Folder)
-        .map(|object| (object.id, object.parent))
-        .collect();
-    let mut names = BTreeSet::new();
+    // Linear scans, like the duplicate checks above, rather than maps or sorts: the storage
+    // service's image has a fixed code budget in the kernel (`STORAGE_SERVICE_MAX_CODE_PAGES`).
+    let parent_of = |folder: u64| {
+        objects
+            .iter()
+            .find(|object| object.id == folder && object.kind == ObjectKind::Folder)
+            .map(|object| object.parent)
+    };
+    for (index, object) in objects.iter().enumerate() {
+        if objects[..index]
+            .iter()
+            .any(|other| other.parent == object.parent && other.name == object.name)
+        {
+            return Err(CorruptFormatError::DuplicateObjectName);
+        }
+    }
     for object in objects {
         if object.id == ROOT_FOLDER_ID {
             return Err(CorruptFormatError::InvalidParent);
@@ -1404,14 +1413,11 @@ fn validate_tree(objects: &[ObjectLayout]) -> Result<(), CorruptFormatError> {
         {
             return Err(CorruptFormatError::InvalidObjectKind);
         }
-        if object.parent != ROOT_FOLDER_ID && !parents.contains_key(&object.parent) {
+        if object.parent != ROOT_FOLDER_ID && parent_of(object.parent).is_none() {
             return Err(CorruptFormatError::InvalidParent);
         }
         if object.parent != ROOT_FOLDER_ID && folders::validate_child_name(&object.name).is_err() {
             return Err(CorruptFormatError::InvalidNameEncoding);
-        }
-        if !names.insert((object.parent, object.name.as_str())) {
-            return Err(CorruptFormatError::DuplicateObjectName);
         }
         // Folders above the object, its own folder included; a folder counts itself.
         let mut depth = usize::from(object.kind == ObjectKind::Folder);
@@ -1421,9 +1427,7 @@ fn validate_tree(objects: &[ObjectLayout]) -> Result<(), CorruptFormatError> {
             if depth > MAX_FOLDER_DEPTH {
                 return Err(CorruptFormatError::FolderTooDeep);
             }
-            folder = *parents
-                .get(&folder)
-                .ok_or(CorruptFormatError::InvalidParent)?;
+            folder = parent_of(folder).ok_or(CorruptFormatError::InvalidParent)?;
         }
     }
     Ok(())
