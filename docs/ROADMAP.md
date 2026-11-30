@@ -164,6 +164,35 @@ Acceptance: native graphical test application opens, renders, receives input, an
 
 The frozen graphics, surface, input and window contract (#110), including the wave plan and module ownership, is in [GRAPHICS.md](GRAPHICS.md).
 
+## Native platform (before M11)
+
+**Goal:** Make Clean-Slate a system people can use and write software for natively, before more compatibility work. Linux and Windows software are personalities above this platform; they must not become the way new software reaches the system.
+
+This milestone has no number so the compatibility milestones keep theirs. It comes after M10 and before M11, and is tracked under the GitHub milestone "Native foundations".
+
+Epics, designed to run side by side:
+
+- Linux out of the native core ([#437](https://github.com/DotNetGeek1/clean-slate/issues/437)): the default image contains no Linux code or data, and the Linux personality is a feature that plugs in through one hook.
+- Native apps from disk ([#443](https://github.com/DotNetGeek1/clean-slate/issues/443)): package, install and launch an app without rebuilding the kernel.
+- Native SDK ([#450](https://github.com/DotNetGeek1/clean-slate/issues/450)): build an app outside this repository with `cs new`, `cs build` and `cs run`.
+- Sharing between native apps ([#456](https://github.com/DotNetGeek1/clean-slate/issues/456)): clipboard, a system-owned file picker and open-with, each a recorded capability decision.
+- Native storage tree ([#462](https://github.com/DotNetGeek1/clean-slate/issues/462)): folders, per-app private state and large files.
+- Text and input ([#468](https://github.com/DotNetGeek1/clean-slate/issues/468)): proportional fonts, keyboard layouts, composed input and a Settings app.
+
+Still to be planned under this milestone:
+
+- drivers out of the kernel (device capabilities for MMIO, IRQ and DMA, with virtio-blk moved first), so that native drivers, not Linux driver domains, are the default path to M17;
+- multi-core scheduling and more than one thread per native process.
+
+Acceptance:
+
+- the default image builds without `linux-abi` or the BusyBox fixture, and a PR check keeps it that way;
+- an app that is not in the kernel image is built with `cs`, installed, launched from the desktop rail and removed;
+- a user copies text between two native apps, opens a file through the picker, organises files in folders and types in their own keyboard layout;
+- every one of these is covered by a `test-system-*` lane on PR checks.
+
+M11 onwards resume once this acceptance is met. The remaining Linux personality gaps stay parked in [#222](https://github.com/DotNetGeek1/clean-slate/issues/222) until then.
+
 ## M11 — Can it run Doom? (Linux)
 
 **Goal:** Run a real Linux Doom port/binary through generic Linux compatibility infrastructure.
