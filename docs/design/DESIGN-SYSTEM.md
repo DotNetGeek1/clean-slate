@@ -35,7 +35,7 @@ These images are host previews painted into one buffer (`clean_slate_ui::referen
 2. **Restrained accents.** Cyan is the single interactive accent: selection, primary action, focus, and the focused-window underline. Magenta and blue are reserved for sparing highlights. Status colours carry status only.
 3. **Persistent left rail, no dock.** Navigation lives in the left rail. Nothing is anchored to the bottom edge.
 4. **Understated monochrome chrome.** Window controls are thin neutral glyphs, never red/yellow/green. Titles are left-aligned.
-5. **Generous spacing, crisp hierarchy.** A 4 px grid. Hierarchy comes from scale, weight and tone, because M10 has a single bitmap face.
+5. **Generous spacing, crisp hierarchy.** A 4 px grid. Hierarchy comes from size, weight and tone in one proportional face.
 6. **Depth is optional.** Every surface must look intentional at Q0, with no translucency or shadows. Effects only add to it.
 7. **Distinctively Clean-Slate.** No imitation of macOS or Windows chrome: square controls on the right, a cyan underline for focus, a top-rounded frame and a square bottom.
 
@@ -90,18 +90,21 @@ Corners are rasterised at pixel centres without anti-aliasing, so they are crisp
 
 ### Typography
 
-M10 maps the type scale onto the #111 Spleen 8×16 bitmap path (`Theme::font`) using integer scale, faux-bold (the run drawn twice, offset by 1 px) and tone. A future font stack replaces `Theme::font` and these rows. No widget changes. `raster` now has proportional Noto Sans Regular and Bold strikes for the three cells (13, 26 and 39 px on 16, 32 and 48 px lines, #469; the 13 px strikes are grid-fitted and a real bold replaces faux-bold, #471; see `docs/GRAPHICS.md`); the `ui` adoption (#471) switches these rows to them.
+Every role but `Code` draws in proportional Noto Sans (#469): Regular and Bold anti-aliased strikes at 13, 26 and 39 px, on the 16, 32 and 48 px lines of the old fixed cell with the same baseline (the 13 px strikes are grid-fitted for crisp stems; see `docs/GRAPHICS.md`). `TextStyle::face` is `Face::Sans` for them; `strong` picks the Bold strike (#471; no faux-bold). Layout measures: every width in `clean_slate_ui::text` (`measure`, `fit`, `draw_fitted`) is the sum of the glyph advances, so labels, buttons, rail captions, the search field, cards, lists, window titles, status lines and the editor place text by its real width. There is no kerning. `Code` keeps the #111 Spleen 8×16 face (`Theme::font`, `Face::Mono`), for text that must line up in columns; the terminal's grid draws Spleen directly.
 
-| Role | Scale | Cell | Weight | Default tone | Use |
+| Role | Face | Size / line | Weight | Default tone | Use |
 |---|---|---|---|---|---|
-| `Display` | 3× | 24×48 | regular | primary | hero text |
-| `Title` | 2× | 16×32 | regular | primary | app and section titles |
-| `Heading` | 1× | 8×16 | strong | primary | card headings, focused window title |
-| `Body` | 1× | 8×16 | regular | secondary | running text |
-| `Label` | 1× | 8×16 | regular | primary | control labels |
-| `Caption` | 1× | 8×16 | regular | muted | captions, metadata |
+| `Display` | Sans | 39 / 48 px | regular | primary | hero text |
+| `Title` | Sans | 26 / 32 px | regular | primary | app and section titles |
+| `Heading` | Sans | 13 / 16 px | bold | primary | card headings, focused window title |
+| `Body` | Sans | 13 / 16 px | regular | secondary | running text |
+| `Label` | Sans | 13 / 16 px | regular | primary | control labels |
+| `Caption` | Sans | 13 / 16 px | regular | muted | captions, metadata |
+| `Code` | Mono (Spleen) | 8×16 cell | regular | primary | code, columns of figures, terminal-like text |
 
-Text that does not fit is truncated on a character boundary and ends with `...`.
+The strikes cover U+0020–007E, U+00A0–017F (Latin-1 and Latin Extended-A), the dashes U+2010–2014, curly quotes U+2018–201D, the bullet U+2022, the ellipsis U+2026 and the euro sign U+20AC. Anything else draws (and measures as) a replacement box.
+
+Text that does not fit is truncated on a character boundary by measured width and ends with the ellipsis `…` (U+2026, one glyph that reads as part of the word rather than three full stops); `Code` text ends with `...`, as Spleen has no `…`. When not even the ellipsis fits, the part that fits is shown without one.
 
 ## Shell zones
 
@@ -191,14 +194,17 @@ These live in `clean_slate_ui::widgets`. Each has `measure(style)` (where meanin
 
 - `Editor`: the model. A UTF-8 buffer with a line index, a cursor and selection anchor, edits, moves (char, word, line, page, Home/End, document), Shift-extended selection, select all, and grouped undo/redo (a typed word is one step). It also keeps a dirty flag (clean again after undoing back to the saved text) and a revision counter. Everything lives in one caller-provided arena of `Limits::arena_bytes()` bytes (`Limits::DOCUMENT`: 1 MiB of text, 64 Ki lines, 128 KiB and 512 steps of undo), so the crate stays allocation-free. An edit past a cap is refused and changes nothing.
 - `EditorInput`: compositor `Text`, `Key`, `KeyRepeat` and pointer events to edits. Arrows, Home/End, Page Up/Down (Ctrl for word or document), Backspace/Delete (Ctrl for a word), Enter, Tab, Ctrl-A/Z/Y (Ctrl-Shift-Z redoes); Ctrl-S comes back as `Response::Save`. A click places the cursor, Shift-click and drag select, and the wheel scrolls.
-- `EditorView`: paints `surface_sunken` with an optional line-number gutter, the selection (`selection`, or `surface_raised` when unfocused), body text with tabs on four columns, and a 2 px `focus_ring` cursor when focused. It scrolls to follow the cursor (sideways for long lines; no soft wrap yet, but rows map to lines in one place) and reports `cursor_rect`.
-- Composed input (#472): `Editor::set_preedit` and `clear_preedit` hold the composition in progress (a dead key's accent), which is not part of the text, the undo history or the revision. The view draws it inline at the cursor in primary text on a 2 px `accent_magenta` underline (a sparing highlight, distinct from the cyan selection wash and cursor bar), moves the rest of the line right to make room and puts the cursor bar after it. `EditorInput` applies `Preedit` events, commits on `Text` (replacing the selection, as typing does) and, while a preedit is shown, takes Backspace and Escape as cancelling it only.
+- `EditorView`: lays the text out in the `Body` face (#471) and paints `surface_sunken` with an optional line-number gutter, the selection (`selection`, or `surface_raised` when unfocused), the text, and a 2 px `focus_ring` cursor when focused. Every x is measured: the cursor sits at the width of the text before it, a click lands on the nearest character boundary, and the selection wash spans the measured runs. Tabs go to the next multiple of four space widths.
+  - **Soft wrap.** Lines wrap at the text area's width: a row breaks after the last space or tab that fits (trailing spaces hang past the edge), and a word wider than the row breaks at a character boundary. Nothing scrolls sideways. The gutter numbers only the first row of each line; the status line's `Ln, Col` stays the logical line and character column.
+  - **Moves.** Up and Down (and Page Up/Down, a page of rows) move by visual row and keep the x where the run of vertical moves started. Home and End go to the start and end of the visual row (End on a wrapped row stops before the space it broke at, so the cursor stays on that row); pressed again, they go to the start and end of the logical line.
+  - **Cost.** The view scrolls by row and wraps only the lines on screen; the rows each line takes live in a wrap cache in the editor's arena (2 bytes a line) that edits clear line by line and a resize clears whole. It reports `cursor_rect`.
+- Composed input (#472): `Editor::set_preedit` and `clear_preedit` hold the composition in progress (a dead key's accent), which is not part of the text, the undo history or the revision. The view draws it inline at the cursor in primary text on a 2 px `accent_magenta` underline (a sparing highlight, distinct from the cyan selection wash and cursor bar), moves the rest of the cursor's row right by the preedit's measured width (without re-wrapping) and puts the cursor bar after it. `EditorInput` applies `Preedit` events, commits on `Text` (replacing the selection, as typing does) and, while a preedit is shown, takes Backspace and Escape as cancelling it only.
 
-| Cursor | Selection | Scrolled | Preedit |
-| --- | --- | --- | --- |
-| ![Editor cursor](m10-editor-cursor.png) | ![Editor selection](m10-editor-selection.png) | ![Editor scrolled](m10-editor-scrolled.png) | ![Editor preedit](m10-editor-preedit.png) |
+| Cursor | Selection | Scrolled | Preedit | Wrapped |
+| --- | --- | --- | --- | --- |
+| ![Editor cursor](m10-editor-cursor.png) | ![Editor selection](m10-editor-selection.png) | ![Editor scrolled](m10-editor-scrolled.png) | ![Editor preedit](m10-editor-preedit.png) | ![Editor wrapped](m10-editor-wrapped.png) |
 
-`reference::render_editor` and `reference::editor_probes` give app lanes a host render and point checks for the empty, cursor, selection, scrolled and preedit states.
+`reference::render_editor` and `reference::editor_probes` give app lanes a host render and point checks for the empty, cursor, selection, scrolled, preedit and wrapped states.
 
 Native apps (#117) build their content from these with no compositor special cases. An app renders into its own `Toplevel` surface buffer with `Canvas::new(bytes, layout)`, paints widgets, and commits the resulting `Damage`.
 

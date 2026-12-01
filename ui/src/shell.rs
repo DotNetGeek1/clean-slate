@@ -163,8 +163,8 @@ impl RailPower {
     /// Top to bottom.
     pub const ALL: [Self; RAIL_POWER_ITEMS] = [Self::ShutDown, Self::Restart];
 
-    /// Caption. "Shut down" is one cell wider than a rail caption can be, so the item says
-    /// "Shutdown".
+    /// Caption. The item says "Shutdown": in the fixed-width face "Shut down" was one cell
+    /// wider than a rail caption could be, and the label stays one word since lanes name it.
     pub const fn label(self) -> &'static str {
         match self {
             Self::ShutDown => "Shutdown",

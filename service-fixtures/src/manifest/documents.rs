@@ -5,10 +5,11 @@ use crate::{
     COMPOSITOR_SERVICE_ID, DESKTOP_SHELL_SERVICE_ID, DOCUMENTS_SERVICE_ID, STORAGE_SERVICE_ID,
 };
 
-/// The Documents app (#415): the editor's arena for a 1 MiB document (~1.4 MiB), the file
-/// being opened (up to 1 MiB) and, for text that is not UTF-8, its lossy copy (up to 1 MiB)
-/// while the read buffer is still held, plus a chunk, with room to spare.
-pub const DOCUMENTS_MEMORY_PAGES: u64 = 1024;
+/// The Documents app (#415): the editor's arena for a 1 MiB document (~1.52 MiB with the
+/// #471 wrap cache), the file being opened (up to 1 MiB) and, for text that is not UTF-8, its
+/// lossy copy (up to 1 MiB, plus the 0.5 MiB it held while its last growth copied) while the
+/// read buffer is still held: about 4.02 MiB, plus a chunk, with room to spare.
+pub const DOCUMENTS_MEMORY_PAGES: u64 = 1152;
 
 /// The Documents app (#415): the files in the home directory's Documents folder (#414), in
 /// the text editor (#413). It is on the rail but not started at boot, like the task monitor.

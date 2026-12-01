@@ -236,27 +236,43 @@ pub struct Stroke {
     pub indicator: u32,
 }
 
-/// One step of the type scale mapped onto the #111 fixed-cell bitmap font.
+/// Which face a [`TextStyle`] draws with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Face {
+    /// Proportional Noto Sans (#469): the 13, 26 and 39 px strikes at scale 1, 2 and 3, on the
+    /// 16, 32 and 48 px lines of the fixed cell. Laid out with measured advances.
+    Sans,
+    /// The fixed-width [`Theme::font`] (Spleen 8×16, #111), scaled by whole pixels: code and
+    /// terminal grids, where columns must line up.
+    Mono,
+}
+
+/// One step of the type scale: a face, a size on the 16 px line grid, a weight and leading.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TextStyle {
-    /// Integer glyph scale (1 = 8×16 cell).
+    /// Size step: 1, 2 or 3 picks the 13, 26 or 39 px strike on a 16, 32 or 48 px line
+    /// ([`Face::Sans`], clamped to 1..=3), or the integer glyph scale of the 8×16 cell
+    /// ([`Face::Mono`]).
     pub scale: u32,
-    /// Faux-bold: the run is drawn twice, offset by 1 px.
+    /// Bold: the bold strike ([`Face::Sans`]), or the run drawn twice 1 px apart
+    /// ([`Face::Mono`], which has no bold face).
     pub strong: bool,
-    /// Extra pixels below the cell for line advance.
+    /// Extra pixels below the line for line advance.
     pub leading: u32,
     /// Default colour role.
     pub tone: TextTone,
+    /// Proportional or fixed-width.
+    pub face: Face,
 }
 
 /// Typography roles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextRole {
-    /// Hero text (3× cell).
+    /// Hero text (39 px on a 48 px line).
     Display,
-    /// Section titles (2× cell).
+    /// Section titles (26 px on a 32 px line).
     Title,
-    /// Card and window headings (1×, strong).
+    /// Card and window headings (13 px bold).
     Heading,
     /// Running text.
     Body,
@@ -264,9 +280,12 @@ pub enum TextRole {
     Label,
     /// Captions and metadata.
     Caption,
+    /// Fixed-width text: code, paths and anything that lines up in columns.
+    Code,
 }
 
-/// Type scale. M10 has one bitmap face, so hierarchy comes from scale, weight and tone.
+/// Type scale: hierarchy comes from size, weight and tone in one proportional face, with a
+/// fixed-width role for code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TypeScale {
     /// [`TextRole::Display`].
@@ -281,6 +300,8 @@ pub struct TypeScale {
     pub label: TextStyle,
     /// [`TextRole::Caption`].
     pub caption: TextStyle,
+    /// [`TextRole::Code`].
+    pub code: TextStyle,
 }
 
 impl TypeScale {
@@ -293,6 +314,7 @@ impl TypeScale {
             TextRole::Body => self.body,
             TextRole::Label => self.label,
             TextRole::Caption => self.caption,
+            TextRole::Code => self.code,
         }
     }
 }
@@ -390,7 +412,8 @@ pub struct Theme {
     pub stroke: Stroke,
     /// Type scale.
     pub type_scale: TypeScale,
-    /// Glyph source for every text role (the #111 bitmap font in M10).
+    /// The fixed-width glyph source for [`Face::Mono`] styles (the #111 Spleen 8×16 font);
+    /// [`Face::Sans`] styles draw with the Noto Sans strikes in `raster`.
     pub font: &'static dyn GlyphAtlas,
     /// Shell zone metrics.
     pub shell: ShellMetrics,
@@ -486,36 +509,49 @@ pub const CLEAN_SLATE_DARK: Theme = Theme {
             strong: false,
             leading: 8,
             tone: TextTone::Primary,
+            face: Face::Sans,
         },
         title: TextStyle {
             scale: 2,
             strong: false,
             leading: 6,
             tone: TextTone::Primary,
+            face: Face::Sans,
         },
         heading: TextStyle {
             scale: 1,
             strong: true,
             leading: 6,
             tone: TextTone::Primary,
+            face: Face::Sans,
         },
         body: TextStyle {
             scale: 1,
             strong: false,
             leading: 6,
             tone: TextTone::Secondary,
+            face: Face::Sans,
         },
         label: TextStyle {
             scale: 1,
             strong: false,
             leading: 4,
             tone: TextTone::Primary,
+            face: Face::Sans,
         },
         caption: TextStyle {
             scale: 1,
             strong: false,
             leading: 4,
             tone: TextTone::Muted,
+            face: Face::Sans,
+        },
+        code: TextStyle {
+            scale: 1,
+            strong: false,
+            leading: 6,
+            tone: TextTone::Primary,
+            face: Face::Mono,
         },
     },
     font: &Spleen8x16,
