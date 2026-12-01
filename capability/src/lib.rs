@@ -29,6 +29,7 @@ pub use access::{AccessRecord, NetAccessPhase, NetCloseBytes, NetLookup};
 pub use audit::{
     authorize_audited, event_for, format_audit_line, AuditEvent, AuditKind, AuditOutcome,
     AuditSink, NetDestination, NetTransport, NullAuditSink, PolicyRefusal, AUDIT_EVENT_SIZE_BYTES,
+    AUDIT_FLAG_FOLDED, AUDIT_FLAG_REPEATS,
 };
 pub use audit_log::{BoundedAuditLog, Recorded, AUDIT_HOLDER_BUDGET, AUDIT_LEDGER_BUDGET};
 pub use authorize::{authorize, fork_inheritable, validate_delegation};

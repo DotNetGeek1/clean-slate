@@ -41,8 +41,10 @@ use clean_slate_capability::access::{
 use clean_slate_capability::{
     AccessRecord, AuditEvent, AuditKind, AuditOutcome, CapabilityError, HolderId, NetAccessPhase,
     NetDestination, PolicyRefusal, ResourceClass, Rights, AUDIT_EVENT_SIZE_BYTES,
+    AUDIT_FLAG_FOLDED, AUDIT_FLAG_REPEATS,
 };
 use clean_slate_native_abi::object::FileAccess;
+use clean_slate_service_fixtures::native_programs::program_by_id;
 
 /// The kernel returns at most this many records per read.
 pub const AUDIT_READ_BATCH: usize = 8;
@@ -104,6 +106,11 @@ pub struct AuditRecord {
     pub class: u8,
     pub kind: u8,
     pub outcome: AuditOutcome,
+    /// [`AUDIT_FLAG_REPEATS`], [`AUDIT_FLAG_FOLDED`] (#504).
+    pub flags: u8,
+    /// The spawned program the charged holder is (#478), 0 for none.
+    pub program: u16,
+    pub count: u32,
 }
 
 /// The access record `bytes` holds (#407), if it is one of a known class.
@@ -163,6 +170,10 @@ impl AuditRecord {
             u64::from_le_bytes(le)
         };
         let outcome = offset_of!(AuditEvent, outcome);
+        let program = offset_of!(AuditEvent, program);
+        let count = offset_of!(AuditEvent, count);
+        let mut count_le = [0u8; 4];
+        count_le.copy_from_slice(&bytes[count..count + 4]);
         Self {
             sequence: word(offset_of!(AuditEvent, sequence)),
             actor: word(offset_of!(AuditEvent, actor)),
@@ -174,6 +185,24 @@ impl AuditRecord {
                 tag: bytes[outcome + offset_of!(AuditOutcome, tag)],
                 error_code: bytes[outcome + offset_of!(AuditOutcome, error_code)],
             },
+            flags: bytes[offset_of!(AuditEvent, flags)],
+            program: u16::from_le_bytes([bytes[program], bytes[program + 1]]),
+            count: u32::from_le_bytes(count_le),
+        }
+    }
+
+    /// Whether the ring summarised more than one refusal into this record (#504).
+    pub fn is_summary(&self) -> bool {
+        self.flags & (AUDIT_FLAG_REPEATS | AUDIT_FLAG_FOLDED) != 0
+    }
+
+    /// How many refusals a denied or refused record stands for: its count when the ring
+    /// summarised it, else one.
+    pub fn refusals(&self) -> u64 {
+        if self.is_summary() {
+            u64::from(self.count.max(1))
+        } else {
+            1
         }
     }
 
@@ -211,6 +240,8 @@ pub struct DrainSummary {
     pub unreported_gaps: u64,
     /// Access records printed (#407).
     pub accesses: u64,
+    /// Refusals the printed summarised records stand for (#504).
+    pub summarised: u64,
 }
 
 impl DrainSummary {
@@ -343,13 +374,7 @@ impl AuditDrain {
         if record.is_lost() {
             summary.lost = summary.lost.saturating_add(record.resource_id);
             if !printed {
-                emit_line(
-                    emit,
-                    format_args!(
-                        "[ADT ] lost first={} missing={}",
-                        record.sequence, record.resource_id
-                    ),
-                );
+                emit_line(emit, format_args!("{}", LostLine(&record)));
             }
         } else {
             summary.records = summary.records.saturating_add(1);
@@ -368,10 +393,12 @@ impl AuditDrain {
                         }
                         None => emit_line(emit, format_args!("{}", RecordLine(&record))),
                     }
+                    take_summary(&record, summary, emit);
                 }
                 _ => {
                     summary.refused += 1;
                     emit_line(emit, format_args!("{}", RecordLine(&record)));
+                    take_summary(&record, summary, emit);
                 }
             }
         }
@@ -429,6 +456,66 @@ impl AuditDrain {
             summary.accesses += 1;
             emit_line(emit, format_args!("{}", LookupLine(&pending)));
         }
+    }
+}
+
+/// After a printed denial or refusal that the ring summarised (#504) or that a spawned program
+/// made (#478), its second line: `[ADT ] #S n=COUNT[ folded][ prog=NAME]`, counted in
+/// [`DrainSummary::summarised`] when summarised.
+fn take_summary(record: &AuditRecord, summary: &mut DrainSummary, emit: &mut impl FnMut(&str)) {
+    if record.is_summary() {
+        summary.summarised = summary.summarised.saturating_add(record.refusals());
+    }
+    if record.is_summary() || record.program != 0 {
+        emit_line(emit, format_args!("{}", SummaryLine(record)));
+    }
+}
+
+/// `[ADT ] #S n=COUNT[ folded][ prog=NAME]`: how many refusals the record stands for, whether
+/// it also counts others the holder made past its budget, and the program the holder is.
+struct SummaryLine<'a>(&'a AuditRecord);
+
+impl fmt::Display for SummaryLine<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let record = self.0;
+        write!(f, "[ADT ] #{}", record.sequence)?;
+        if record.is_summary() {
+            write!(f, " n={}", record.refusals())?;
+            if record.flags & AUDIT_FLAG_FOLDED != 0 {
+                f.write_str(" folded")?;
+            }
+        }
+        write_program(f, record.program)
+    }
+}
+
+/// ` prog=NAME` for a spawned program (#478), its number when the table has no name for it;
+/// nothing for 0.
+fn write_program(f: &mut fmt::Formatter<'_>, program: u16) -> fmt::Result {
+    match (program, program_by_id(program)) {
+        (0, _) => Ok(()),
+        (_, Some(entry)) => write!(f, " prog={}", entry.name),
+        (number, None) => write!(f, " prog={number}"),
+    }
+}
+
+/// `[ADT ] lost first=S missing=N[ holder=H[ prog=NAME]]`: a run of sequences the log no longer
+/// had, with the holder whose records they all were when the kernel could say (#504).
+struct LostLine<'a>(&'a AuditRecord);
+
+impl fmt::Display for LostLine<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let record = self.0;
+        write!(
+            f,
+            "[ADT ] lost first={} missing={}",
+            record.sequence, record.resource_id
+        )?;
+        if record.subject != HolderId::KERNEL.0 {
+            write!(f, " holder={}", record.subject)?;
+            write_program(f, record.program)?;
+        }
+        Ok(())
     }
 }
 
@@ -821,6 +908,9 @@ mod tests {
             .refused(PolicyRefusal::TargetNotLive);
         event.sequence = 0x0102_0304_0506_0708;
         event.resource_id = 77;
+        event.flags = AUDIT_FLAG_FOLDED;
+        event.program = 0x0203;
+        event.count = 0x0405_0607;
         assert_eq!(
             AuditRecord::decode(&bytes_of(&event)),
             AuditRecord {
@@ -831,6 +921,9 @@ mod tests {
                 class: ResourceClass::Audit as u8,
                 kind: AuditKind::Delegate as u8,
                 outcome: AuditOutcome::refused(PolicyRefusal::TargetNotLive),
+                flags: AUDIT_FLAG_FOLDED,
+                program: 0x0203,
+                count: 0x0405_0607,
             }
         );
     }
@@ -972,6 +1065,7 @@ mod tests {
                 lost: 86,
                 unreported_gaps: 0,
                 accesses: 0,
+                summarised: 0,
             }
         );
         let mut summary_lines = Vec::new();
@@ -982,6 +1076,63 @@ mod tests {
             summary_lines,
             ["[ADT ] drained through=90 records=4 lost=86"]
         );
+    }
+
+    /// #504 and #478: a summarised record says how many refusals it stands for, a spawned
+    /// program's records and lost runs name the program, and a lost run all one holder's
+    /// names the holder.
+    #[test]
+    fn summaries_programs_and_lost_holders_are_printed() {
+        let mut reader = AuditDrain::new();
+        let mut repeated = denied(1, 9).with_program(2).with_count(1270);
+        repeated.flags = AUDIT_FLAG_REPEATS;
+        let mut folded = denied(2, 9).with_count(40);
+        folded.flags = AUDIT_FLAG_REPEATS | AUDIT_FLAG_FOLDED;
+        let mut script = Script::new(vec![vec![
+            repeated,
+            folded,
+            denied(3, 9).with_program(2),
+            AuditEvent::lost_by(4, 7, HolderId(9), 2),
+            AuditEvent::lost_by(11, 1, HolderId(6), 0),
+            AuditEvent::lost_by(12, 1, HolderId(6), 0x7000),
+            denied(13, 6),
+        ]]);
+        let (summary, lines) = drain(&mut reader, &mut script);
+        assert_eq!(
+            lines,
+            [
+                "[ADT ] #1 9 noright audit",
+                "[ADT ] #1 n=1270 prog=hostile",
+                "[ADT ] #2 9 noright audit",
+                "[ADT ] #2 n=40 folded",
+                "[ADT ] #3 9 noright audit",
+                "[ADT ] #3 prog=hostile",
+                "[ADT ] lost first=4 missing=7 holder=9 prog=hostile",
+                "[ADT ] lost first=11 missing=1 holder=6",
+                "[ADT ] lost first=12 missing=1 holder=6 prog=28672",
+                "[ADT ] #13 6 noright audit",
+            ]
+        );
+        assert_eq!(summary.summarised, 1310);
+        assert_eq!(summary.denied, 4);
+        // The widest summary line still fits one message.
+        let mut widest = denied(9_999_999_999, 9).with_count(u32::MAX as usize);
+        widest.flags = AUDIT_FLAG_REPEATS | AUDIT_FLAG_FOLDED;
+        widest.program = 2;
+        let line = record_line_of(&SummaryLine(&AuditRecord::decode(&bytes_of(&widest))));
+        assert!(
+            line.len() <= AUDIT_LINE_MAX_BYTES && !line.ends_with('~'),
+            "{line}"
+        );
+    }
+
+    fn record_line_of(display: &impl fmt::Display) -> String {
+        let mut out = String::new();
+        emit_line(
+            &mut |line: &str| out.push_str(line),
+            format_args!("{display}"),
+        );
+        out
     }
 
     #[test]
@@ -1115,6 +1266,9 @@ mod tests {
                             class,
                             kind,
                             outcome,
+                            flags: 0,
+                            program: 0,
+                            count: 0,
                         });
                         assert!(!line.ends_with('~'), "{line}");
                         if line.len() > longest.len() {
@@ -1259,6 +1413,7 @@ mod tests {
                 lost: 5,
                 unreported_gaps: 0,
                 accesses: 0,
+                summarised: 0,
             }
         );
         assert_eq!(AuditDrain::resume(0, 0).next_since(), 1);
@@ -1377,6 +1532,9 @@ mod tests {
                     class: ResourceClass::PersistentObject as u8,
                     kind: AuditKind::Access as u8,
                     outcome: AuditOutcome::denied(CapabilityError::WrongResource),
+                    flags: 0,
+                    program: 0,
+                    count: 0,
                 },
                 &AccessRecord {
                     sequence: RECORD_LINE_MAX_NUMBER,

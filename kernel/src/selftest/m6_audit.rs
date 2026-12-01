@@ -27,7 +27,7 @@ use clean_slate_capability::syscall_abi::{
 };
 use clean_slate_capability::{
     AuditEvent, AuditKind, AuditOutcome, HolderId, ResourceClass, AUDIT_EVENT_SIZE_BYTES,
-    AUDIT_HOLDER_BUDGET,
+    AUDIT_FLAG_REPEATS, AUDIT_HOLDER_BUDGET,
 };
 use clean_slate_service_fixtures::m6_fixture::{
     M6FixtureBootstrap, M6FixtureStep, ARG_DATA_PTR, ARG_RESULT_OF, FIXTURE_STATUS_MISMATCH,
@@ -48,9 +48,11 @@ const PREDICTED_INTRUDER_PID: u64 = 2;
 /// merges them all into one record.
 const AUDITOR_POLLS: u64 = 5;
 const POLL_SINCE: u64 = 1 << 40;
-/// More denials than the ring holds: without the per-holder budget they would push out
-/// every earlier record.
-const INTRUDER_DENIALS: u64 = AUDIT_RING_CAPACITY as u64 + 36;
+/// More denials than the ring holds, all the same: stored one by one they would push out every
+/// earlier record (#219) or, within the intruder's budget, all but its newest; summarised
+/// (#504) they are one record that counts them.
+const INTRUDER_DENIALS: u64 = 300;
+const _: () = assert!(INTRUDER_DENIALS > AUDIT_RING_CAPACITY as u64);
 
 /// The auditor's records, made before the intruder runs: the kernel's grant to it, its
 /// denied read, and its polls. The late read's own use merges into the polls' record.
@@ -58,9 +60,10 @@ const GRANT_SEQUENCE: u64 = 1;
 const DENIAL_SEQUENCE: u64 = 2;
 const MERGED_SEQUENCE: u64 = 3;
 const MERGED_USES: u32 = AUDITOR_POLLS as u32 + 1;
-/// The intruder keeps its newest `AUDIT_HOLDER_BUDGET` denials; the rest are lost.
-const FIRST_LOST: u64 = MERGED_SEQUENCE + 1;
-const EXPECTED_MISSING: u64 = INTRUDER_DENIALS - AUDIT_HOLDER_BUDGET as u64;
+/// The intruder's denials, one summarised record after the auditor's.
+const FLOOD_SEQUENCE: u64 = MERGED_SEQUENCE + 1;
+/// What the auditor's late read returns: its three records and the flood's one.
+const LATE_RECORDS: u64 = 4;
 
 struct AuditSelfTestState {
     auditor_pid: u64,
@@ -126,7 +129,7 @@ fn build_auditor_program() -> M6FixtureBootstrap {
         .push(wait_exit_step(PREDICTED_INTRUDER_PID))
         .unwrap();
     program
-        .push(read_step(handle, AUDIT_DATA_BYTES).expect_eq(AUDIT_READ_EVENTS))
+        .push(read_step(handle, AUDIT_DATA_BYTES).expect_eq(LATE_RECORDS))
         .unwrap();
     program.push(M6FixtureStep::report()).unwrap();
     program
@@ -186,9 +189,9 @@ fn validate_auditor_report(report: &M6FixtureBootstrap) -> Result<(), &'static s
     if !populated_events(report.data_at(0, AUDIT_DATA_BYTES)?)?.is_empty() {
         return Err("auditor's polls past the end of the log returned records");
     }
-    let late = parse_events(report.data_at(AUDIT_DATA_BYTES, AUDIT_DATA_BYTES)?)?;
-    let [grant, denial, merged, lost, retained, ..] = late else {
-        return Err("auditor's late read returned too few records");
+    let late = populated_events(report.data_at(AUDIT_DATA_BYTES, AUDIT_DATA_BYTES)?)?;
+    let [grant, denial, merged, flood] = late else {
+        return Err("auditor's late read did not return exactly its records and the flood's");
     };
     let auditor = HolderId(state_mut().auditor_pid);
     // What the CPL3 reader received, for the lane to compare with the record-time echo.
@@ -197,10 +200,11 @@ fn validate_auditor_report(report: &M6FixtureBootstrap) -> Result<(), &'static s
         grant.sequence, denial.sequence, merged.sequence, merged.count
     ));
     kernel_log_fmt(format_args!(
-        "[M6.7] reader told lost first={} missing={} next={} records={}\n",
-        lost.sequence,
-        lost.resource_id,
-        retained.sequence,
+        "[M6.7] reader told flood seq={} actor={} count={} flags={} records={}\n",
+        flood.sequence,
+        flood.actor.0,
+        flood.count,
+        flood.flags,
         late.len()
     ));
     if grant.sequence != GRANT_SEQUENCE
@@ -219,13 +223,14 @@ fn validate_auditor_report(report: &M6FixtureBootstrap) -> Result<(), &'static s
     {
         return Err("auditor's repeated reads were not merged into one exact record");
     }
-    if lost.kind != AuditKind::Lost
-        || lost.sequence != FIRST_LOST
-        || lost.resource_id != EXPECTED_MISSING
-        || retained.sequence != FIRST_LOST + EXPECTED_MISSING
-        || retained.actor != HolderId(PREDICTED_INTRUDER_PID)
+    if flood.kind != AuditKind::Authorize
+        || flood.sequence != FLOOD_SEQUENCE
+        || flood.actor != HolderId(PREDICTED_INTRUDER_PID)
+        || flood.is_allowed()
+        || u64::from(flood.count) != INTRUDER_DENIALS
+        || flood.flags != AUDIT_FLAG_REPEATS
     {
-        return Err("auditor's lost record does not match the intruder's displaced records");
+        return Err("auditor's flood record does not count every one of the intruder's denials");
     }
     if !sequences_monotonic(late) {
         return Err("auditor's late read sequences not monotonic");
@@ -233,15 +238,20 @@ fn validate_auditor_report(report: &M6FixtureBootstrap) -> Result<(), &'static s
     Ok(())
 }
 
-/// Every retained record and the loss record ahead of them.
-fn read_whole_log(buf: &mut [AuditEvent; AUDIT_RING_CAPACITY + 1]) -> usize {
-    with_audit_log(|log| log.read_from(1, buf).0)
+/// Whether a record the log still holds matches `wanted`. Looked up one by one: a copy of the
+/// whole ring would not fit the kernel stack.
+fn log_holds(wanted: impl Fn(&AuditEvent) -> bool) -> bool {
+    with_audit_log(|log| {
+        log.oldest_sequence().is_some_and(|oldest| {
+            (oldest..log.next_sequence())
+                .filter_map(|sequence| log.get(sequence))
+                .any(|event| wanted(&event))
+        })
+    })
 }
 
 fn log_contains_allowed_auditor(auditor_pid: u64) -> bool {
-    let mut buf = [AuditEvent::EMPTY; AUDIT_RING_CAPACITY + 1];
-    let count = read_whole_log(&mut buf);
-    buf[..count].iter().any(|event| {
+    log_holds(|event| {
         event.outcome.tag == AuditOutcome::TAG_ALLOWED
             && event.actor == HolderId(auditor_pid)
             && event.class == ResourceClass::Audit
@@ -249,9 +259,7 @@ fn log_contains_allowed_auditor(auditor_pid: u64) -> bool {
 }
 
 fn log_contains_denied_intruder(intruder_pid: u64) -> bool {
-    let mut buf = [AuditEvent::EMPTY; AUDIT_RING_CAPACITY + 1];
-    let count = read_whole_log(&mut buf);
-    buf[..count].iter().any(|event| {
+    log_holds(|event| {
         event.outcome.tag == AuditOutcome::TAG_DENIED && event.actor == HolderId(intruder_pid)
     })
 }
@@ -279,13 +287,21 @@ fn audit_report_handler(pid: u64, report: &M6FixtureBootstrap) -> FixtureReportA
         if !log_contains_denied_intruder(state.intruder_pid) {
             return FixtureReportAction::Fail("missing denied audit event for intruder");
         }
-        let intruder_held = with_audit_log(|log| log.held_by(HolderId(state.intruder_pid)));
+        let (intruder_held, next, dropped) = with_audit_log(|log| {
+            (
+                log.held_by(HolderId(state.intruder_pid)),
+                log.next_sequence(),
+                log.dropped(),
+            )
+        });
         kernel_log_fmt(format_args!(
-            "[M6.7] budget holder={} held={intruder_held} budget={AUDIT_HOLDER_BUDGET} ring={AUDIT_RING_CAPACITY} denials={INTRUDER_DENIALS}\n",
+            "[M6.7] summary holder={} held={intruder_held} budget={AUDIT_HOLDER_BUDGET} ring={AUDIT_RING_CAPACITY} denials={INTRUDER_DENIALS} next={next} dropped={dropped}\n",
             state.intruder_pid
         ));
-        if intruder_held != AUDIT_HOLDER_BUDGET {
-            return FixtureReportAction::Fail("intruder holds more of the ring than its budget");
+        if intruder_held != 1 || next != FLOOD_SEQUENCE + 1 || dropped != 0 {
+            return FixtureReportAction::Fail(
+                "the intruder's denials took more than one record, or something was lost",
+            );
         }
         return FixtureReportAction::PassAndExit(PASS_MARKER);
     }

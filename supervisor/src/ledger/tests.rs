@@ -466,13 +466,19 @@ fn a_programs_capability_refusals_are_filed_under_its_launch_records_app() {
     assert_eq!(refusals[0].count, 3);
     assert_eq!(refusals[0].class, ResourceClass::Console as u8);
     assert_eq!(index.apps().len(), 1);
+    // #504: a summarised record counts every refusal it stands for.
+    let mut summarised = denied_use(9, 2, ResourceClass::Console, CapabilityError::InvalidHandle);
+    summarised[offset_of!(AuditEvent, flags)] = clean_slate_capability::AUDIT_FLAG_REPEATS;
+    summarised[offset_of!(AuditEvent, count)..][..4].copy_from_slice(&250u32.to_le_bytes());
+    index.apply(&summarised, 0, 1);
+    assert_eq!(index.app(hostile).unwrap().refusals()[0].count, 253);
     // The next boot's pid 9 is another process.
     index.apply(
         &denied_use(9, 2, ResourceClass::Console, CapabilityError::InvalidHandle),
         0,
         2,
     );
-    assert_eq!(index.app(hostile).unwrap().refusals()[0].count, 3);
+    assert_eq!(index.app(hostile).unwrap().refusals()[0].count, 253);
     let mut block = [0u8; LEDGER_APP_BLOCK_BYTES];
     summary.encode(&mut block);
     assert_eq!(AppSummary::decode(&block), Some(summary));

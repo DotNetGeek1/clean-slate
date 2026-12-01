@@ -16,7 +16,10 @@ use clean_slate_capability::{
 
 use super::{authorize_current, grant_root};
 
-pub(crate) const AUDIT_RING_CAPACITY: usize = 64;
+/// Records the ring holds (#504): enough for everything the default boot records before the
+/// audit service's first read (about 90 on the default image; 64 lost the earliest), with room
+/// for a desktop boot's rows and for several holders at their budget at once.
+pub(crate) const AUDIT_RING_CAPACITY: usize = 256;
 const MAX_AUDIT_READ_EVENTS: usize = 8;
 
 static AUDIT_LOG: GlobalCell<BoundedAuditLog<AUDIT_RING_CAPACITY>> =
@@ -305,8 +308,10 @@ mod tests {
         assert_eq!((merged.actor, merged.count), (holder, 3));
     }
 
+    /// #504: a holder repeating one refusal faster than any reader drains holds one record
+    /// that counts them, and takes one sequence.
     #[test]
-    fn a_flooding_holder_keeps_its_budget_and_a_late_reader_is_told_the_rest() {
+    fn a_flooding_holder_is_one_summarised_record_and_loses_nothing() {
         let first = next_sequence();
         let total = AUDIT_RING_CAPACITY as u64 + 37;
         for _ in 0..total {
@@ -320,19 +325,78 @@ mod tests {
             );
         }
 
+        assert_eq!(next_sequence(), first + 1);
         let mut out = [AuditEvent::EMPTY; 2];
         let (count, _) = with_audit_log(|log| log.read_from(first, &mut out));
-        assert_eq!(count, 2);
-        assert_eq!(out[0].kind, AuditKind::Lost);
-        assert_eq!(out[0].sequence, first);
-        let missing = total - AUDIT_HOLDER_BUDGET as u64;
-        assert_eq!(out[0].resource_id, missing);
-        assert_eq!(out[1].sequence, first + missing);
-        assert_eq!(out[1].kind, AuditKind::Authorize);
-        assert_eq!(
-            with_audit_log(|log| log.held_by(HolderId(47))),
-            AUDIT_HOLDER_BUDGET
+        assert_eq!(count, 1);
+        assert_eq!(out[0].kind, AuditKind::Authorize);
+        assert_eq!((out[0].sequence, u64::from(out[0].count)), (first, total));
+        assert_eq!(out[0].flags, clean_slate_capability::AUDIT_FLAG_REPEATS);
+        assert_eq!(with_audit_log(|log| log.held_by(HolderId(47))), 1);
+    }
+
+    /// #504: a holder refusing more kinds of operation than its budget, between two reads,
+    /// cannot push out another holder's records, and every refusal it made is counted.
+    #[test]
+    fn a_holder_refused_many_ways_keeps_its_budget_and_another_holders_records() {
+        let other = HolderId(50);
+        let witness = next_sequence();
+        record_decision(
+            other,
+            AUDIT_RESOURCE,
+            Rights::AUDIT_READ,
+            CapabilityHandle::INVALID,
+            0,
+            Err(CapabilityError::InvalidHandle),
         );
-        assert!(with_audit_log(|log| log.dropped()) >= missing);
+        let first = next_sequence();
+        let walker = HolderId(51);
+        let classes: Vec<ResourceClass> =
+            (0..=u8::MAX).filter_map(ResourceClass::from_u8).collect();
+        let errors = [
+            CapabilityError::InvalidHandle,
+            CapabilityError::StaleHandle,
+            CapabilityError::WrongResource,
+            CapabilityError::MissingRight,
+            CapabilityError::Revoked,
+            CapabilityError::UnauthorizedHolder,
+        ];
+        // More kinds of refusal than the budget holds, so the walk also folds.
+        assert!(classes.len() * errors.len() > AUDIT_HOLDER_BUDGET);
+        let mut refused = 0u64;
+        for &class in &classes {
+            for error in errors {
+                for id in 0..10 {
+                    let resource = ResourceRef {
+                        class,
+                        id,
+                        instance_generation: 0,
+                    };
+                    record_decision(
+                        walker,
+                        resource,
+                        Rights::READ,
+                        CapabilityHandle::INVALID,
+                        0,
+                        Err(error),
+                    );
+                    refused += 1;
+                }
+            }
+        }
+        let next = next_sequence();
+        assert_eq!(next - first, AUDIT_HOLDER_BUDGET as u64);
+        let witnessed = with_audit_log(|log| log.get(witness)).expect("the other holder's record");
+        assert_eq!(witnessed.actor, other);
+        let mut out = [AuditEvent::EMPTY; AUDIT_RING_CAPACITY];
+        let (count, _) = with_audit_log(|log| log.read_from(first, &mut out));
+        let records = &out[..count];
+        assert!(records.iter().all(|event| event.kind != AuditKind::Lost));
+        let counted: u64 = records
+            .iter()
+            .filter(|event| event.actor == walker)
+            .map(|event| u64::from(event.count.max(1)))
+            .sum();
+        assert_eq!(counted, refused);
     }
 }

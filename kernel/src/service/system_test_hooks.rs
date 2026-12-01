@@ -32,10 +32,10 @@
 //! **Audit flood.** Ctrl-A (`0x01`) queues one denial and Ctrl-B (`0x02`) commits the queue. In
 //! one interrupt-context call the kernel denies init one audit-log read (the witness), then
 //! denies the shell's holder one read per queued byte, through the production rights check that
-//! records each refusal. Nothing else records in between, so which records survive is decided
-//! by the ring's per-holder budget alone: the witness and the shell's newest
-//! `AUDIT_HOLDER_BUDGET`. The hook logs the sequences it used and how many records the shell's
-//! holder keeps; the audit service must report exactly that, from its own reads. Before the
+//! records each refusal. Nothing else records in between, so what the ring keeps is decided by
+//! its rules alone: the witness, and the shell's identical denials summarised (#504) into one
+//! record that counts them. The hook logs the sequences it used and how many records the
+//! shell's holder keeps; the audit service must report exactly that, from its own reads. Before the
 //! flood it also logs how many records of the audit service's own reads the log holds, which
 //! polling must neither grow nor lose, and how many records a full log has aged out (the only
 //! way the reader's one record can go).

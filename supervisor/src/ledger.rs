@@ -964,7 +964,8 @@ fn capability_refusal(event: &[u8; AUDIT_EVENT_SIZE_BYTES]) -> Option<(u64, Refu
             capability: true,
             ..RefusalEntry::default()
         },
-        1,
+        // #504: a record the ring summarised counts every refusal it stands for.
+        record.refusals(),
     ))
 }
 
