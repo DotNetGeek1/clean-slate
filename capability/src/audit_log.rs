@@ -570,7 +570,7 @@ impl<const N: usize> BoundedAuditLog<N> {
 
     /// The record a full log pushes out for a record that its principal's share has room for
     /// (#504). A record a reader already has goes first, which loses nothing. Otherwise, from
-    /// the ordinary records only (ledger and launch records are never taken here):
+    /// the ordinary records (launch records are never taken here):
     ///
     /// - when the principal recording holds at least its fair share (the ring's capacity over
     ///   the principals holding records), its own, as [`Self::room_in_principal`] picks;
@@ -582,6 +582,11 @@ impl<const N: usize> BoundedAuditLog<N> {
     /// it, and one recording past its fair share pays for its own records (the framing case: a
     /// principal one below another cannot make the other the victim). The choice costs a pass
     /// over the principals, not over the records.
+    ///
+    /// Only when no ordinary record may be taken (the ring holds ledger and launch records,
+    /// and none of the recorder's own): a descendant loses its new record (`None`), so it never
+    /// takes its instance's, a sibling's or another row's ledger record; any other recorder
+    /// takes the oldest ledger record, a loss the reader is told of.
     fn full_victim(&self, event: &AuditEvent, charge: Charge) -> Option<usize> {
         if self.events[0].sequence <= self.read_through {
             return Some(0);
@@ -625,10 +630,13 @@ impl<const N: usize> BoundedAuditLog<N> {
         });
         match victim {
             Some(victim) => self.oldest_ordinary_of(victim.principal),
-            // No ordinary record to take: the oldest ledger record goes, still reported.
-            None => self
-                .own_oldest(event, charge)
-                .or_else(|| (0..self.len).find(|&index| lane_of(&self.events[index]) == LEDGER)),
+            // No ordinary record to take. A descendant gives up its new record (H-2); anyone
+            // else pushes out the oldest ledger record, still reported.
+            None => self.own_oldest(event, charge).or_else(|| {
+                (!charge.descendant)
+                    .then(|| (0..self.len).find(|&index| lane_of(&self.events[index]) == LEDGER))
+                    .flatten()
+            }),
         }
     }
 
@@ -651,9 +659,10 @@ impl<const N: usize> BoundedAuditLog<N> {
 
     /// Counts a repeat of the refusal at `index` (#504). A run of refusals that named no
     /// resource at all also keeps the last handle tried, in `resource_id`
-    /// ([`AUDIT_FLAG_HANDLE_RANGE`]), so the run's range is on the record.
+    /// ([`AUDIT_FLAG_HANDLE_RANGE`]), so the run's range is on the record. [`same_refusal`]
+    /// matches a walk only with a walk, so this never overwrites a named resource.
     fn summarise_repeat(&mut self, index: usize, event: &AuditEvent) -> Recorded {
-        if !names_its_resource(event) {
+        if is_walk(event) {
             let summary = &mut self.events[index];
             summary.flags |= AUDIT_FLAG_HANDLE_RANGE;
             summary.resource_id = event.handle;
@@ -947,10 +956,18 @@ fn lane_of(event: &AuditEvent) -> usize {
     }
 }
 
+/// Whether a refusal record is a handle walk's (#504): one naming no resource, or a summary of
+/// such refusals, whose `resource_id` is the last handle tried ([`AUDIT_FLAG_HANDLE_RANGE`]),
+/// not a resource.
+fn is_walk(event: &AuditEvent) -> bool {
+    event.flags & AUDIT_FLAG_HANDLE_RANGE != 0 || !names_its_resource(event)
+}
+
 /// The same holder refused the same operation for the same reason (#504): kind, actor,
-/// subject, class, rights, outcome, depth and program agree, and so does the resource for a
-/// refusal that resolved one ([`names_its_resource`]). Refusals of handles that named nothing
-/// (a handle walk) collapse per operation and reason, keeping their handle range.
+/// subject, class, rights, outcome, depth and program agree, and both are handle walks
+/// ([`is_walk`]), which collapse per operation and reason keeping their handle range, or
+/// neither is and both name the same resource. A walk is never merged into a record naming a
+/// target, nor a refusal naming a target into a walk's range.
 fn same_refusal(held: &AuditEvent, event: &AuditEvent) -> bool {
     held.kind == event.kind
         && held.actor == event.actor
@@ -960,7 +977,11 @@ fn same_refusal(held: &AuditEvent, event: &AuditEvent) -> bool {
         && held.outcome == event.outcome
         && held.depth == event.depth
         && held.program == event.program
-        && (!names_its_resource(event) || held.resource_id == event.resource_id)
+        && match (is_walk(held), is_walk(event)) {
+            (true, true) => true,
+            (false, false) => held.resource_id == event.resource_id,
+            _ => false,
+        }
 }
 
 impl<const N: usize> AuditSink for BoundedAuditLog<N> {
@@ -1882,6 +1903,65 @@ mod tests {
         assert_eq!(run.flags, AUDIT_FLAG_REPEATS | AUDIT_FLAG_HANDLE_RANGE);
         assert_eq!(run.handle, CapabilityHandle::new(3, 1).encode());
         assert_eq!(run.resource_id, CapabilityHandle::new(102, 1).encode());
+    }
+
+    /// A refusal naming a target and a handle walk's refusal of the same operation and reason
+    /// stay two records, in either order: a walk never overwrites the named target with its
+    /// handle range, and a target equal to a walk's last handle is not counted into the walk.
+    #[test]
+    fn a_named_refusal_and_a_handle_walk_never_merge() {
+        let invalid = CapabilityError::InvalidHandle;
+        let target = 0x4D_0001;
+        // Named, then a walk.
+        let mut log = BoundedAuditLog::<64>::new();
+        let named = refusal(2, ResourceClass::ProcessControl, target, invalid);
+        assert_eq!(log.record_event(named), Recorded::Stored(1));
+        let walk = walk_probe(2, ResourceClass::ProcessControl, 9, invalid);
+        assert_eq!(log.record_event(walk), Recorded::Stored(2));
+        let kept = log.get(1).unwrap();
+        assert_eq!((kept.resource_id, kept.count, kept.flags), (target, 0, 0));
+        // Two walks still collapse, away from the named record.
+        let walk_end = walk_probe(2, ResourceClass::ProcessControl, 10, invalid);
+        assert_eq!(log.record_event(walk_end), Recorded::Merged(2));
+        assert_eq!(log.get(1).unwrap().resource_id, target);
+
+        // A walk, then a refusal naming the very id the walk's range ends on.
+        let mut log = BoundedAuditLog::<64>::new();
+        for slot in [3u64, 4] {
+            log.record(walk_probe(2, ResourceClass::ProcessControl, slot, invalid));
+        }
+        let run = log.get(1).unwrap();
+        assert_eq!(run.flags & AUDIT_FLAG_HANDLE_RANGE, AUDIT_FLAG_HANDLE_RANGE);
+        let aimed = refusal(2, ResourceClass::ProcessControl, run.resource_id, invalid);
+        assert_eq!(log.record_event(aimed), Recorded::Stored(2));
+        assert_eq!(log.get(1).unwrap().count, 2);
+        assert_eq!(log.get(2).unwrap().resource_id, run.resource_id);
+    }
+
+    /// #504 L-2: a descendant recording into a full ring that holds no ordinary record it may
+    /// take loses its own new record; it never takes a ledger record of its instance.
+    #[test]
+    fn a_descendant_never_takes_a_ledger_record_to_make_room() {
+        const ROW: u64 = 1 << 63 | 0x5400;
+        let mut log = BoundedAuditLog::<8>::with_budgets(8, 8);
+        for port in 0..8 {
+            assert!(matches!(
+                log.record_event_as(net_access(1, 1000 + port), row_charge(ROW, false)),
+                Recorded::Stored(_)
+            ));
+        }
+        let lost = log.record_event_as(use_event(2), row_charge(ROW, true));
+        assert_eq!(lost, Recorded::Lost(9));
+        assert!(
+            (1..=8).all(|sequence| log.get(sequence).is_some()),
+            "every ledger record is kept"
+        );
+        // Anyone else, with no ordinary record to take, still takes the oldest ledger record.
+        assert_eq!(
+            log.record_event_as(use_event(3), Charge::holder(HolderId(3))),
+            Recorded::Stored(10)
+        );
+        assert!(log.get(1).is_none());
     }
 
     /// #504 H-2: inside one row, a spawned program's activity never pushes out an unread record
