@@ -1,36 +1,92 @@
-//! Typography over the #111 fixed-cell bitmap path: integer scale, faux-bold and ellipsis.
+//! Typography: measured single-line text in the proportional Noto Sans strikes (#469, #471),
+//! with truncation to a width behind an ellipsis, and the fixed-width Spleen face for code.
+//!
+//! A [`TextStyle`] with [`Face::Sans`] draws with the 13, 26 or 39 px strike (scale 1, 2 or 3)
+//! and its bold twin for `strong`; every width is the sum of the glyph advances, so layout
+//! measures instead of counting characters. The strikes sit on the same 16, 32 and 48 px lines
+//! as the 8×16 cell with the same baseline, so heights and vertical placement match the fixed
+//! face. [`Face::Mono`] keeps the 8×16 cell scaled by whole pixels (faux-bold for `strong`).
+//!
+//! Truncation ends in the real ellipsis `…` (U+2026) in the proportional face and `...` in the
+//! fixed one (Spleen has no `…`).
 
 use clean_slate_graphics::{Point, Rect, Size};
-use clean_slate_raster::{Canvas, GlyphAtlas};
+use clean_slate_raster::{
+    Canvas, FontStrike, GlyphAtlas, NOTO_SANS_BOLD_STRIKES, NOTO_SANS_STRIKES,
+};
 
 use crate::layout::offset;
 use crate::paint::fill;
-use crate::tokens::{Rgba, TextStyle, Theme};
+use crate::tokens::{Face, Rgba, TextStyle, Theme};
 
-const ELLIPSIS: &str = "...";
-
-/// Single-line extent of `text` in `style` (newlines are ignored, as in the raster path).
-pub fn measure(theme: &Theme, style: TextStyle, text: &str) -> Size {
-    let (cell_w, cell_h) = theme.font.cell();
-    let count = visible_chars(text);
-    let mut width = cell_w.saturating_mul(style.scale).saturating_mul(count);
-    if style.strong && width > 0 {
-        width = width.saturating_add(1);
-    }
-    Size {
-        width,
-        height: cell_h.saturating_mul(style.scale),
+/// The proportional strike `style` draws with, or `None` for [`Face::Mono`].
+pub fn strike(style: TextStyle) -> Option<&'static FontStrike> {
+    match style.face {
+        Face::Mono => None,
+        Face::Sans => {
+            let index = (style.scale.clamp(1, 3) - 1) as usize;
+            Some(if style.strong {
+                NOTO_SANS_BOLD_STRIKES[index]
+            } else {
+                NOTO_SANS_STRIKES[index]
+            })
+        }
     }
 }
 
-/// Line advance: cell height × scale + leading.
+/// The ellipsis a truncated run in `style` ends with.
+pub const fn ellipsis(style: TextStyle) -> &'static str {
+    match style.face {
+        Face::Sans => "\u{2026}",
+        Face::Mono => "...",
+    }
+}
+
+/// Pen advance of `ch` in `style` (0 for `\n`, which text runs skip).
+pub fn advance(theme: &Theme, style: TextStyle, ch: char) -> u32 {
+    if ch == '\n' {
+        return 0;
+    }
+    match strike(style) {
+        Some(strike) => strike.advance(ch),
+        None => mono_advance(theme, style),
+    }
+}
+
+fn mono_advance(theme: &Theme, style: TextStyle) -> u32 {
+    theme.font.cell().0.saturating_mul(style.scale)
+}
+
+/// Extra width of a whole run: the faux-bold offset of a strong [`Face::Mono`] run.
+fn run_extra(style: TextStyle) -> u32 {
+    u32::from(style.strong && style.face == Face::Mono)
+}
+
+/// Height of the line a glyph run fills (16, 32 or 48 px at scale 1, 2 and 3), no leading.
+pub fn glyph_height(theme: &Theme, style: TextStyle) -> u32 {
+    match strike(style) {
+        Some(strike) => strike.line_metrics().line_height,
+        None => theme.font.cell().1.saturating_mul(style.scale),
+    }
+}
+
+/// Single-line extent of `text` in `style` (newlines are ignored, as in the raster path).
+pub fn measure(theme: &Theme, style: TextStyle, text: &str) -> Size {
+    let mut width = text
+        .chars()
+        .fold(0u32, |w, c| w.saturating_add(advance(theme, style, c)));
+    if width > 0 {
+        width = width.saturating_add(run_extra(style));
+    }
+    Size {
+        width,
+        height: glyph_height(theme, style),
+    }
+}
+
+/// Line advance: the glyph line plus leading.
 pub fn line_height(theme: &Theme, style: TextStyle) -> u32 {
-    theme
-        .font
-        .cell()
-        .1
-        .saturating_mul(style.scale)
-        .saturating_add(style.leading)
+    glyph_height(theme, style).saturating_add(style.leading)
 }
 
 /// Prefix of `text` that fits `max_width`, with whether an ellipsis must follow it.
@@ -38,13 +94,14 @@ pub fn line_height(theme: &Theme, style: TextStyle) -> u32 {
 pub struct Fit<'s> {
     /// Visible prefix (a char-boundary slice of the input).
     pub visible: &'s str,
-    /// True when the text was truncated and `...` is appended.
+    /// True when the text was truncated and [`ellipsis`] is appended.
     pub ellipsis: bool,
     /// Rendered width including the ellipsis.
     pub width: u32,
 }
 
-/// Truncates `text` to `max_width`, appending `...` when anything is cut.
+/// Truncates `text` to `max_width` by measured advances, appending [`ellipsis`] when anything
+/// is cut. When even the ellipsis does not fit, the prefix that fits is shown without it.
 pub fn fit<'s>(theme: &Theme, style: TextStyle, text: &'s str, max_width: u32) -> Fit<'s> {
     let full = measure(theme, style, text);
     if full.width <= max_width {
@@ -54,42 +111,40 @@ pub fn fit<'s>(theme: &Theme, style: TextStyle, text: &'s str, max_width: u32) -
             width: full.width,
         };
     }
-    let advance = theme.font.cell().0.saturating_mul(style.scale).max(1);
-    let bold = u32::from(style.strong);
-    let ellipsis_w = advance.saturating_mul(3);
-    let ellipsis = max_width >= ellipsis_w + bold;
-    let budget = if ellipsis {
-        max_width - ellipsis_w - bold
+    let extra = run_extra(style);
+    let ellipsis_w = measure(theme, style, ellipsis(style)).width;
+    let show = max_width >= ellipsis_w;
+    let budget = if show {
+        max_width - ellipsis_w
     } else {
-        max_width.saturating_sub(bold)
+        max_width.saturating_sub(extra)
     };
-    let (visible, kept) = prefix_chars(text, budget / advance);
-    let tail = if ellipsis { 3 } else { 0 };
-    Fit {
-        visible,
-        ellipsis,
-        width: advance * (kept + tail) + if kept + tail > 0 { bold } else { 0 },
-    }
-}
-
-/// The first `keep` non-newline chars of `text` and how many were kept.
-fn prefix_chars(text: &str, keep: u32) -> (&str, u32) {
     let mut end = 0;
     let mut kept = 0u32;
     for (index, ch) in text.char_indices() {
-        if ch == '\n' {
-            continue;
-        }
-        if kept == keep {
+        let next = kept.saturating_add(advance(theme, style, ch));
+        if next > budget {
             break;
         }
-        kept += 1;
+        kept = next;
         end = index + ch.len_utf8();
     }
-    (&text[..end], kept)
+    let width = if show {
+        // The ellipsis already carries the run's faux-bold pixel.
+        kept + ellipsis_w
+    } else if kept > 0 {
+        kept + extra
+    } else {
+        0
+    };
+    Fit {
+        visible: &text[..end],
+        ellipsis: show,
+        width,
+    }
 }
 
-/// Draws `text` with its cell top-left at `origin`; returns the drawn extent.
+/// Draws `text` with its line top-left at `origin`; returns the drawn extent.
 pub fn draw(
     canvas: &mut Canvas<'_>,
     theme: &Theme,
@@ -98,19 +153,20 @@ pub fn draw(
     style: TextStyle,
     color: Rgba,
 ) -> Size {
-    draw_run(canvas, theme.font, origin, text, style, color);
-    if style.strong {
-        draw_run(
-            canvas,
-            theme.font,
-            Point {
-                x: offset(origin.x, 1),
-                y: origin.y,
-            },
-            text,
-            style,
-            color,
-        );
+    match strike(style) {
+        Some(strike) => {
+            canvas.draw_text_strike(strike, (origin.x, origin.y), text, color.premultiplied());
+        }
+        None => {
+            draw_mono(canvas, theme.font, origin, text, style, color);
+            if style.strong {
+                let bold = Point {
+                    x: offset(origin.x, 1),
+                    y: origin.y,
+                };
+                draw_mono(canvas, theme.font, bold, text, style, color);
+            }
+        }
     }
     measure(theme, style, text)
 }
@@ -126,28 +182,26 @@ pub fn draw_fitted(
     max_width: u32,
 ) -> Size {
     let f = fit(theme, style, text, max_width);
-    let first = draw(canvas, theme, origin, f.visible, style, color);
+    draw(canvas, theme, origin, f.visible, style, color);
     if f.ellipsis {
-        let advance = theme.font.cell().0.saturating_mul(style.scale);
+        // The pen position after the prefix: its advances, without a faux-bold pixel.
+        let shown = f
+            .visible
+            .chars()
+            .fold(0u32, |w, c| w.saturating_add(advance(theme, style, c)));
         let at = Point {
-            x: offset(origin.x, advance.saturating_mul(visible_chars(f.visible))),
+            x: offset(origin.x, shown),
             y: origin.y,
         };
-        draw(canvas, theme, at, ELLIPSIS, style, color);
+        draw(canvas, theme, at, ellipsis(style), style, color);
     }
     Size {
         width: f.width,
-        height: first.height.max(measure(theme, style, ELLIPSIS).height),
+        height: glyph_height(theme, style),
     }
 }
 
-fn visible_chars(text: &str) -> u32 {
-    text.chars()
-        .filter(|&c| c != '\n')
-        .fold(0u32, |n, _| n.saturating_add(1))
-}
-
-fn draw_run(
+fn draw_mono(
     canvas: &mut Canvas<'_>,
     font: &dyn GlyphAtlas,
     origin: Point,
@@ -211,54 +265,126 @@ fn draw_run(
 mod tests {
     use super::*;
     use crate::tokens::{TextRole, CLEAN_SLATE_DARK};
+    use clean_slate_raster::{NOTO_SANS_13, NOTO_SANS_26, NOTO_SANS_39, NOTO_SANS_BOLD_13};
 
     #[test]
-    fn type_scale_maps_onto_the_8x16_cell() {
+    fn roles_pick_the_strike_on_the_line_of_their_scale() {
         let t = &CLEAN_SLATE_DARK;
-        let m = |role| measure(t, t.type_scale.style(role), "Ab");
-        assert_eq!(
-            m(TextRole::Body),
-            Size {
-                width: 16,
-                height: 16
-            }
-        );
-        assert_eq!(
-            m(TextRole::Heading),
-            Size {
-                width: 17,
-                height: 16
-            }
-        );
-        assert_eq!(
-            m(TextRole::Title),
-            Size {
-                width: 32,
-                height: 32
-            }
-        );
-        assert_eq!(
-            m(TextRole::Display),
-            Size {
-                width: 48,
-                height: 48
-            }
-        );
+        let s = |role| strike(t.type_scale.style(role)).map(|s| s.size_px());
+        assert_eq!(s(TextRole::Body), Some(13));
+        assert_eq!(s(TextRole::Label), Some(13));
+        assert_eq!(s(TextRole::Caption), Some(13));
+        assert_eq!(s(TextRole::Heading), Some(13));
+        assert_eq!(s(TextRole::Title), Some(26));
+        assert_eq!(s(TextRole::Display), Some(39));
+        assert_eq!(s(TextRole::Code), None);
+        let heading = strike(t.type_scale.heading).unwrap();
+        assert!(core::ptr::eq(heading, &NOTO_SANS_BOLD_13));
+        let h = |role| measure(t, t.type_scale.style(role), "Ab").height;
+        assert_eq!(h(TextRole::Body), 16);
+        assert_eq!(h(TextRole::Title), 32);
+        assert_eq!(h(TextRole::Display), 48);
+        assert_eq!(h(TextRole::Code), 16);
     }
 
     #[test]
-    fn fit_truncates_on_char_boundaries_with_ellipsis() {
+    fn widths_are_measured_advances() {
         let t = &CLEAN_SLATE_DARK;
         let body = t.type_scale.body;
-        assert_eq!(fit(t, body, "Settings", 64).visible, "Settings");
-        let cut = fit(t, body, "Settings", 56);
-        assert_eq!((cut.visible, cut.ellipsis, cut.width), ("Sett", true, 56));
-        let wide = fit(t, body, "héllo wörld", 48);
-        assert_eq!((wide.visible, wide.ellipsis), ("hél", true));
-        let narrow = fit(t, body, "Settings", 20);
+        let sum = |s: &FontStrike, text: &str| text.chars().map(|c| s.advance(c)).sum::<u32>();
+        assert_eq!(measure(t, body, "Ab").width, sum(&NOTO_SANS_13, "Ab"));
+        // Proportional: "i" is narrower than "M", so equal counts measure differently.
+        assert!(measure(t, body, "iiii").width < measure(t, body, "MMMM").width);
         assert_eq!(
-            (narrow.visible, narrow.ellipsis, narrow.width),
-            ("Se", false, 16)
+            measure(t, t.type_scale.title, "Ab").width,
+            sum(&NOTO_SANS_26, "Ab")
         );
+        assert_eq!(
+            measure(t, t.type_scale.display, "Ab").width,
+            sum(&NOTO_SANS_39, "Ab")
+        );
+        // Bold is its own strike, not the regular run plus a pixel.
+        assert_eq!(
+            measure(t, t.type_scale.heading, "Settings").width,
+            sum(&NOTO_SANS_BOLD_13, "Settings")
+        );
+        // The fixed face keeps the 8x16 cell and its faux-bold pixel.
+        let code = t.type_scale.code;
+        assert_eq!(measure(t, code, "Ab").width, 16);
+        let strong = TextStyle {
+            strong: true,
+            ..code
+        };
+        assert_eq!(measure(t, strong, "Ab").width, 17);
+        assert_eq!(measure(t, body, "").width, 0);
+        assert_eq!(measure(t, body, "a\nb").width, measure(t, body, "ab").width);
+    }
+
+    #[test]
+    fn fit_truncates_by_measured_width_with_the_ellipsis_glyph() {
+        let t = &CLEAN_SLATE_DARK;
+        let body = t.type_scale.body;
+        let w = |s: &str| measure(t, body, s).width;
+        let ell = w("\u{2026}");
+        assert_eq!(fit(t, body, "Settings", w("Settings")).visible, "Settings");
+        let cut = fit(t, body, "Settings", w("Sett") + ell);
+        assert_eq!(
+            (cut.visible, cut.ellipsis, cut.width),
+            ("Sett", true, w("Sett") + ell)
+        );
+        // One pixel short of "Sett" plus the ellipsis keeps "Set".
+        let cut = fit(t, body, "Settings", w("Sett") + ell - 1);
+        assert_eq!((cut.visible, cut.ellipsis), ("Set", true));
+        // Accented letters measure by their own advances and cut on char boundaries.
+        let wide = fit(t, body, "héllo wörld", w("hél") + ell);
+        assert_eq!((wide.visible, wide.ellipsis), ("hél", true));
+        // Narrower than the ellipsis: whatever fits, no ellipsis.
+        let narrow = fit(t, body, "Settings", ell - 1);
+        assert!(!narrow.ellipsis);
+        assert!(narrow.width < ell);
+        assert!("Settings".starts_with(narrow.visible));
+        // Narrow glyphs fit more characters into the same width than wide ones.
+        let room = w("MMMM") + ell;
+        let thin = fit(t, body, "iiiiiiiiiiiiiiii", room);
+        assert!(thin.visible.len() > 4);
+        // The fixed face still counts cells and ends in three dots.
+        let code = t.type_scale.code;
+        let cut = fit(t, code, "Settings", 56);
+        assert_eq!((cut.visible, cut.ellipsis, cut.width), ("Sett", true, 56));
+    }
+
+    #[test]
+    fn draw_fitted_reports_the_fitted_width() {
+        let t = &CLEAN_SLATE_DARK;
+        let body = t.type_scale.body;
+        let layout = clean_slate_graphics::BufferLayout::packed(
+            120,
+            16,
+            clean_slate_graphics::PixelFormat::Xrgb8888,
+        )
+        .unwrap();
+        let mut bytes = vec![0u8; layout.byte_len()];
+        let mut canvas = Canvas::new(&mut bytes, layout).unwrap();
+        let drawn = draw_fitted(
+            &mut canvas,
+            t,
+            Point { x: 0, y: 0 },
+            "A long file name that does not fit",
+            body,
+            t.palette.text_primary,
+            100,
+        );
+        let f = fit(t, body, "A long file name that does not fit", 100);
+        assert_eq!(drawn.width, f.width);
+        assert!(drawn.width <= 100);
+        // Ink reaches the ellipsis, right of the visible prefix.
+        let prefix = measure(t, body, f.visible).width;
+        let inked = (prefix..drawn.width).any(|x| {
+            (0..16).any(|y| {
+                clean_slate_raster::pixel_at(&bytes, layout, x, y)
+                    .is_some_and(|p| p[..3] != [0, 0, 0])
+            })
+        });
+        assert!(inked, "the ellipsis is drawn after the prefix");
     }
 }
