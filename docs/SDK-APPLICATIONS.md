@@ -82,7 +82,7 @@ cs build
   - `build.rs`: `Layout::Program.emit_linker_script()`.
   - `src/main.rs`: a `#![forbid(unsafe_code)]` `main` on `entry!` that writes one console line.
   - `rust-toolchain.toml`: the SDK's channel with `rust-src`, and `.gitignore`.
-- `cs new <name> --window` writes a windowed app instead: `window = true`, grants `["Console", "GraphicsAppRole"]`, `heap-pages = 16`, dependencies on `clean-slate-graphics`, `clean-slate-raster` and `clean-slate-ui` as well, the runtime with its `fake` feature as a dev-dependency, `Layout::Desktop` in `build.rs`, and two sources: `src/main.rs` (start-up) and `src/lib.rs` (the window, with host tests; `cargo test` in the app runs them). [The windowed example](#the-windowed-example) walks through them.
+- `cs new <name> --window` writes a windowed app instead: `window = true`, grants `["Console", "GraphicsAppRole"]`, `heap-pages = 16`, dependencies on `clean-slate-graphics`, `clean-slate-raster` and `clean-slate-ui` (with the 13 px text strikes only, see [Text and image size](#text-and-image-size)) as well, the runtime with its `fake` feature as a dev-dependency, `Layout::Desktop` in `build.rs`, and two sources: `src/main.rs` (start-up) and `src/lib.rs` (the window, with host tests; `cargo test` in the app runs them). [The windowed example](#the-windowed-example) walks through them.
 - `cs build` (in the app, or `--path <dir>`) reads the manifest and checks it: unknown keys, unknown grant names, and `heap-pages` over `NATIVE_MEMORY_MAX_BUDGET_PAGES` are errors. It checks that each SDK path dependency exists and that the app's toolchain is installed with `rust-src`. Then it runs the shared recipe (`NativeBuild`: `core`, or `core` and `alloc` when `heap-pages` is not 0), converts the ELF with `materialize_elf_image` at the app's layout (`Program`, or `Desktop` for `window = true`) and writes `<name>.bin` next to it, in `target/x86_64-unknown-none/release` (`--debug`: `debug`). It reports the image's size in bytes, the pages it maps, the pages it spans, the declared heap against `NATIVE_MEMORY_MAX_BUDGET_PAGES`, and the grants. A console app's span is checked against the 256 pages below its launch page (`PROGRAM_LAUNCH_PAGE_ADDRESS`). A windowed app's is reported without a limit: the kernel's loader has one (`MAX_IMAGE_MAP_PAGES`, inside the kernel), but neither `native-abi` nor `sdk-build` exports it, so `cs` does not guess. When cargo fails, its output is shown and then one line naming the step that failed.
 - `cs doctor` checks rustup, cargo, the SDK checkout, the SDK's pinned toolchain, its `rust-src` component (`-Z build-std` compiles `core` from it) and its `rust-lld` (which links `x86_64-unknown-none`). Each line is `ok` or `missing`, with the command that fixes a missing piece. It never installs anything itself.
 
@@ -163,6 +163,20 @@ When the heap refuses an allocation, what happens depends on how the app asked:
 - A fallible request (`try_reserve`, `try_reserve_exact`) gets an error and the app decides. The terminal reuses its oldest scrollback row instead of growing, so a full budget costs history, not the window.
 - Anything else ends in the app's `#[alloc_error_handler]`. Call `clean_slate_runtime::heap::exit_out_of_memory` there. It writes one console line, `<tag> exit reason=out-of-memory bytes=N pages=USED/BUDGET`, and exits normally, so the row's restart policy starts a fresh instance. An app on `entry!` passes the launch page's console with `clean_slate_runtime::start::console()`, as the playground does. The binary is built with `-Z build-std=core,alloc,compiler_builtins`.
 
+### Text and image size
+
+The `ui` crate's proportional text draws from six pre-rasterised Noto Sans strikes (13, 26 and 39 px, regular and bold; [GRAPHICS.md](GRAPHICS.md#linked-strikes-515)) that are read-only data in the image, about 337 KB together. Which ones an image links is a build-time choice (#515): `ui` has a Cargo feature per strike, and an app turns the default (all six) off and names the ones it draws:
+
+```toml
+clean-slate-ui = { path = "../ui", default-features = false, features = ["font-13", "font-13-bold"] }
+```
+
+- Name the sizes your roles use: `font-13` for body, label and caption text, `font-13-bold` for headings (and widgets' titles), `font-26` for `Title`, `font-39` for `Display`, and `-bold` for a strong style at 26 or 39 px. The 13 px pair is about 31 KB; 26 px adds 48 to 52 KB a weight and 39 px 98 to 108 KB.
+- Text the app only ever writes in ASCII (a fixed headline, a number) can take the strike's ASCII subset instead, `font-<px>[-bold]-ascii`: printable ASCII and `…`, identical pixels for those characters, 4 to 27 KB. Any other character in it draws as the replacement glyph, so do not use a subset for text a user or another app supplies.
+- A size the app draws but did not name fails a debug assertion in host tests, and a release image draws it in the fixed-width face at that size: visibly wrong, never misplaced. Add the feature.
+- `cs new --window` names the 13 px pair. In-tree images name theirs in their own `Cargo.toml`, each with a comment saying why; `cargo xtask build` and the PR checks build each image with `-p`, so an image gets exactly its own features (a workspace-wide build or a host test that pulls in other crates can link more, which changes size, not pixels).
+- The image-size cost of each strike is the same in every app: images do not share it yet.
+
 ### Reference app: Documents
 
 `documents/` (#415, epic #412) is the reference native GUI app. Read it for the whole shape of one:
@@ -191,21 +205,17 @@ The Rust SDK should use types to make accidental privilege expansion difficult.
 
 ## First-party crates
 
-Potential native SDK crates/modules include:
+An app is written against these crates. The template `cs new` writes depends on the first three; `--window` adds `graphics`, `raster` and `ui`.
 
-```text
-cs-core
-cs-ui
-cs-files
-cs-net
-cs-audio
-cs-storage
-cs-ipc
-cs-process
-cs-security
-```
+- **`clean-slate-runtime`** (`runtime/`): the application API. Start-up (`entry!`), the one error type, the console, the heap, ports and work sets, the compositor client, the clocks, storage, the network client and processes. Each module says in its documentation whether it is stable or unstable (#452), and the crate documentation has the whole table; `cargo doc -p clean-slate-runtime --no-deps --open` shows it. Its feature `fake` is a host stand-in for the kernel, for an app's host tests.
+- **`clean-slate-native-abi`** (`native-abi/`): the wire types the runtime's calls carry: launch pages (`ProgramLaunchPage`, `DesktopLaunchPage`), spawn grants, console and directory limits, statuses (`Status::name()`). An app reads its launch page from here; it does not issue the calls this crate numbers.
+- **`clean-slate-sdk-build`** (`sdk-build/`, #451), a build dependency: the build recipe (`NativeBuild`), the linker layout an app's `build.rs` emits (`Layout::Program` or `Layout::Desktop`) and the ELF-to-image step (`image::materialize_elf_image`).
+- **`clean-slate-graphics`** (`graphics/`): the compositor protocol's requests and events, geometry, pixel formats and buffer layouts, which `runtime::compositor::CompositorClient` sends and decodes.
+- **`clean-slate-raster`** (`raster/`): the software rasterizer and text, drawing into a buffer a `graphics` layout describes.
+- **`clean-slate-ui`** (`ui/`): the design system: tokens (`CLEAN_SLATE_DARK`), quality tiers, widgets, the text editor and window chrome, drawn with `raster`. `no_std` and allocation-free.
+- **`cs`** (`cs/`, #453): the host tool, not a dependency. `cs new` writes an app, `cs build` builds it with `sdk-build`, `cs doctor` checks the toolchain ([CLI/SDK experience](#clisdk-experience)).
 
-Names are provisional; the important point is API separation by system responsibility.
+There is no separate files, network or IPC crate: those clients are modules of `runtime` (`storage`, `net`, `port`).
 
 ## UI toolkit
 
@@ -226,17 +236,21 @@ Electron and similar stacks can remain supported through compatibility runtimes,
 
 ## Stable ABI boundary
 
-The native public application contract should be expressed through stable userspace service protocols/ABIs.
+The contract an app is written against is the Rust API of `runtime` and the types it takes from `native-abi` and `graphics`, not the syscalls underneath. Syscall numbers, argument layouts and kernel object layouts are the kernel's and change with it; `runtime` absorbs that.
 
-Normal applications should not care about the current internal implementation of the scheduler, filesystem service, compositor, or kernel object layout.
+`runtime` marks every module stable or unstable (#452):
 
-A language-neutral ABI underneath the Rust bindings avoids coupling Clean-Slate's ecosystem permanently to one implementation language.
+- **Stable**, what an app may rely on: `entry!` and `start`, `Error`, `Kernel` and the `Syscalls` trait (as the value passed to clients and the trait a test fake implements), `console::Console` and `ConsoleStream`, `heap::RuntimeHeap` and `exit_out_of_memory`, `port` (`Connection`, `Wait`, `Deadline`, `WorkSet`, `now`), `compositor`, `clock`, `storage` (`Directory`, `Entry`, `Object`, `app_state`), `net` (`resolve`, `TcpStream`, `TcpListener`, `UdpSocket`, `tls_exchange`) and `process`.
+- **Unstable but public**, used by first-party programs and documented as unstable: calling `Syscalls::syscall` with a number, `buffer`, `resources`, `ledger`, `net::app_stats`, the heap's parts, the console capture calls and `LiveConsoleStream`, storage's shared-buffer transfers, and the `fake` feature's test helpers.
+- **Behind the `unstable` feature**, for first-party services only: `sys::raw_syscall`, `port::Server` (the serving end of a port), `console::ConsoleFrontEnd` (the terminal's end of the console session), `health` (the service health report) and `launcher` (asking init to start a row or stop the system). The supervisor, the console service, the terminal, the desktop shell and the native shell enable it. The sample apps, the `cs` templates, `programs/` and Documents build without it.
 
-During M3 bring-up, the kernel may expose a deliberately tiny versioned native syscall ABI strictly for boundary testing. That low-level ABI is intentionally narrow and may evolve; SDK-facing service protocols remain the durable application contract.
+`cargo doc -p clean-slate-runtime --no-deps` builds with `RUSTDOCFLAGS="-D warnings"` on PR checks, and the crate warns on a public item without documentation.
+
+A language-neutral ABI under the Rust bindings, so the ecosystem is not tied to one language, is later work (bindings for C or other languages are outside epic #450).
 
 ## Application packages
 
-A native app on disk is one `.csapp` file (#445, epic #443). The `package/` crate (`clean-slate-package`) defines it: `Package::parse` checks a whole file and returns a view that borrows it, and `encode` (feature `alloc`) writes one. `cargo xtask package <app> [--out <path>]` builds the app's ELF as the embedded rows are built, turns it into the image the kernel loads, writes `target/packages/<app>.csapp` and parses it back. Today `hello` (`programs/`) is the one app it knows; another app is a row in `xtask/src/package.rs`. Nothing installs or starts a package yet: that is #446 and #447.
+A native app on disk is one `.csapp` file (#445, epic #443). The `package/` crate (`clean-slate-package`) defines it: `Package::parse` checks a whole file and returns a view that borrows it, and `encode` (feature `alloc`) writes one. `cargo xtask package <app> [--out <path>]` builds the app's ELF as the embedded rows are built, turns it into the image the kernel loads with the same `sdk-build` step the kernel and `cs build` use (`image::materialize_elf_image`), writes `target/packages/<app>.csapp` and parses it back. Today `hello` (`programs/`) is the one app it knows; another app is a row in `xtask/src/package.rs`. Nothing installs or starts a package yet: that is #446 and #447.
 
 The file is a fixed header and three sections, back to back in this order. Integers are little-endian.
 

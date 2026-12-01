@@ -2,8 +2,9 @@
 //!
 //! - `ledger` lists the apps with activity: their files, network destinations and refusals,
 //!   and when each was last seen.
-//! - `ledger APP` shows one app's files, destinations and refusals, newest first.
-//! - `ledger APP files|net|refused` shows one of those.
+//! - `ledger APP` shows one app's files, destinations and refusals, newest first, and the
+//!   clipboard pastes it received when there are any (#507).
+//! - `ledger APP files|net|refused|pastes` shows one of those.
 //!
 //! `APP` is a name or an app id: a manifest row id (`0x5400`), or a row id and program number
 //! (`0x5400:2`) for a program a row's process spawned (#478), which the ledger keeps as an app
@@ -19,6 +20,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write;
 
+use clean_slate_native_abi::ledger::PasteRow;
 use clean_slate_native_abi::ledger::{
     AppRow, DestinationRow, FileRow, LedgerQuery, LedgerRow, PageEnd, ProgramRow, RefusalRow, Seen,
 };
@@ -42,8 +44,8 @@ pub const LEDGER_TIMEOUT_NS: u64 = 5_000_000_000;
 
 pub static LEDGER: &[Command] = &[Command {
     name: "ledger",
-    usage: "[APP [files|net|refused]]",
-    summary: "show what apps touched: files, network, refusals",
+    usage: "[APP [files|net|refused|pastes]]",
+    summary: "show what apps touched: files, network, refusals, pastes",
     run: ledger,
 }];
 
@@ -53,16 +55,19 @@ pub enum Section {
     Files,
     Net,
     Refused,
+    /// The clipboard pastes the app received (#507).
+    Pastes,
 }
 
 impl Section {
-    pub const ALL: [Self; 3] = [Self::Files, Self::Net, Self::Refused];
+    pub const ALL: [Self; 4] = [Self::Files, Self::Net, Self::Refused, Self::Pastes];
 
     pub fn parse(word: &str) -> Option<Self> {
         match word {
             "files" => Some(Self::Files),
             "net" => Some(Self::Net),
             "refused" => Some(Self::Refused),
+            "pastes" => Some(Self::Pastes),
             _ => None,
         }
     }
@@ -72,6 +77,7 @@ impl Section {
             Self::Files => "files",
             Self::Net => "net",
             Self::Refused => "refused",
+            Self::Pastes => "pastes",
         }
     }
 
@@ -80,6 +86,7 @@ impl Section {
             Self::Files => LedgerQuery::Files,
             Self::Net => LedgerQuery::Destinations,
             Self::Refused => LedgerQuery::Refusals,
+            Self::Pastes => LedgerQuery::Pastes,
         }
     }
 }
@@ -340,6 +347,48 @@ pub fn format_refusal(row: &RefusalRow) -> String {
     )
 }
 
+/// One paste row (#507): `  from documents (0x5305)  3 pastes  42B  <last seen>`, the app
+/// that set the text named as `ps` or `apps` would.
+pub fn format_paste(row: &PasteRow, names: &Names) -> String {
+    let from = if row.source == 0 {
+        String::from("from (no app)")
+    } else {
+        format!("from {}", names.label(row.source))
+    };
+    let pastes = if row.count == 1 { "paste" } else { "pastes" };
+    format!(
+        "  {:<28} {:>4} {pastes:<6} {:>7}  {}\n",
+        from,
+        row.count,
+        format_bytes(row.bytes),
+        format_seen(row.last)
+    )
+}
+
+/// The `pastes` section of `ledger APP` (#507): what the app received, by the app it came
+/// from, newest first.
+pub fn format_pastes(rows: &[LedgerRow], end: &PageEnd, names: &Names) -> String {
+    let mut text = format!("{} ({})\n", Section::Pastes.name(), end.matching);
+    let mut pastes: Vec<PasteRow> = rows
+        .iter()
+        .filter_map(|row| match row {
+            LedgerRow::Paste(row) => Some(*row),
+            _ => None,
+        })
+        .collect();
+    newest_first(&mut pastes, |row| row.last);
+    if pastes.is_empty() {
+        text.push_str("  (none)\n");
+    }
+    for row in &pastes {
+        text.push_str(&format_paste(row, names));
+    }
+    if end.rolled > 0 {
+        let _ = writeln!(text, "  (+{} older rolled off)", end.rolled);
+    }
+    text
+}
+
 /// One section of `ledger APP`: its heading with the row count, the rows newest first, and a
 /// note for rows the ledger rolled off.
 pub fn format_section(section: Section, rows: &[LedgerRow], end: &PageEnd) -> String {
@@ -352,7 +401,8 @@ pub fn format_section(section: Section, rows: &[LedgerRow], end: &PageEnd) -> St
             LedgerRow::File(row) => files.push(*row),
             LedgerRow::Destination(row) => destinations.push(*row),
             LedgerRow::Refusal(row) => refusals.push(*row),
-            LedgerRow::App(_) | LedgerRow::Program(_) | LedgerRow::End(_) => {}
+            LedgerRow::App(_) | LedgerRow::Program(_) | LedgerRow::End(_) | LedgerRow::Paste(_) => {
+            }
         }
     }
     newest_first(&mut files, |row| row.last);
@@ -362,6 +412,7 @@ pub fn format_section(section: Section, rows: &[LedgerRow], end: &PageEnd) -> St
         Section::Files => files.iter().map(format_file).collect(),
         Section::Net => destinations.iter().map(format_destination).collect(),
         Section::Refused => refusals.iter().map(format_refusal).collect(),
+        Section::Pastes => Vec::new(),
     };
     if lines.is_empty() {
         text.push_str("  (none)\n");
@@ -457,12 +508,15 @@ fn ledger(cx: &mut Context<'_>, args: &[String]) -> Status {
         [app, section] => match Section::parse(section) {
             Some(section) => show(cx, app, &[section]),
             None => {
-                cx.error("ledger", &format!("not files, net or refused: {section}"));
+                cx.error(
+                    "ledger",
+                    &format!("not files, net, refused or pastes: {section}"),
+                );
                 STATUS_USAGE
             }
         },
         _ => {
-            cx.error("ledger", "usage: ledger [APP [files|net|refused]]");
+            cx.error("ledger", "usage: ledger [APP [files|net|refused|pastes]]");
             STATUS_USAGE
         }
     }
@@ -498,7 +552,7 @@ fn list(cx: &mut Context<'_>) -> Status {
     0
 }
 
-/// The spawned programs' names an apps listing carries.
+/// The spawned programs' names an apps listing, or a pastes answer, carries.
 fn add_programs(names: &mut Names, listed: &[LedgerRow]) {
     for row in listed {
         if let LedgerRow::Program(program) = row {
@@ -553,9 +607,19 @@ fn show(cx: &mut Context<'_>, word: &str, sections: &[Section]) -> Status {
             1
         }
         Ok(Ok(answers)) => {
+            // #478: a pastes answer names each spawned program a paste came from.
+            for (_, (rows, _)) in &answers {
+                add_programs(&mut names, rows);
+            }
             let mut text = format!("{}\n", names.label(app));
+            let whole = sections.len() > 1;
             for (section, (rows, end)) in answers {
-                text.push_str(&format_section(section, &rows, &end));
+                match section {
+                    // The whole view lists pastes only when the app received some.
+                    Section::Pastes if whole && end.matching == 0 => {}
+                    Section::Pastes => text.push_str(&format_pastes(&rows, &end, &names)),
+                    _ => text.push_str(&format_section(section, &rows, &end)),
+                }
             }
             cx.out.write_str(&text);
             0

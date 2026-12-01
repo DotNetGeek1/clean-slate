@@ -161,6 +161,20 @@ pub(crate) fn app_of_live(pid: u64) -> u64 {
         .map_or(unattributed(), |row| u64::from(row.id.0))
 }
 
+/// The app of process instance `(pid, generation)` while that instance is live, as
+/// [`app_of_live`] answers; unattributed once it is gone, so a pid reused by a later process
+/// is never charged with what the earlier one did (#507).
+pub(crate) fn app_of_instance(pid: u64, generation: u64) -> u64 {
+    let live = u32::try_from(generation)
+        .ok()
+        .is_some_and(|generation| live_generation(pid) == Some(generation));
+    if live {
+        app_of_live(pid)
+    } else {
+        unattributed()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

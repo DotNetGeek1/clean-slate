@@ -320,6 +320,121 @@ impl NetLookup {
     }
 }
 
+/// What a `Graphics` access record says (#507), in its `phase`.
+///
+/// - `Paste`: the actor's app received a clipboard paste. `app` is the destination (the
+///   actor, charged), `resource_id` the app that set the text (0 when it has none), `detail` a
+///   [`PasteDetail`]; `count` 1; rights `GFX_CONNECT`. Never the text. The kernel writes it
+///   when the live compositor reports a paste between two of its clients.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GraphicsAccessPhase {
+    Paste = 1,
+}
+
+impl GraphicsAccessPhase {
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            1 => Some(Self::Paste),
+            _ => None,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Paste => "paste",
+        }
+    }
+}
+
+/// The `detail` of a `Paste` record: the bytes pasted (low 32 bits) and the pid of the process
+/// that set the text (high 32 bits).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PasteDetail {
+    pub bytes: u32,
+    pub source_pid: u32,
+}
+
+impl PasteDetail {
+    pub const fn encode(self) -> u64 {
+        (self.bytes as u64) | ((self.source_pid as u64) << 32)
+    }
+
+    pub const fn decode(raw: u64) -> Self {
+        Self {
+            bytes: raw as u32,
+            source_pid: (raw >> 32) as u32,
+        }
+    }
+}
+
+impl AccessRecord {
+    /// The record of a paste of `bytes` from `source_pid` (app `source_app`) into
+    /// `destination` (app `destination_app`), charged to the destination (#507).
+    pub fn paste(
+        destination: HolderId,
+        destination_app: u64,
+        source_pid: u32,
+        source_app: u64,
+        bytes: u32,
+    ) -> Self {
+        Self::new(
+            destination,
+            destination_app,
+            ResourceClass::Graphics,
+            source_app,
+            Rights::GFX_CONNECT,
+            GraphicsAccessPhase::Paste as u8,
+        )
+        .with_detail(PasteDetail { bytes, source_pid }.encode())
+    }
+
+    /// The paste this record holds, if it is one: the source app and the detail.
+    pub fn as_paste(&self) -> Option<(u64, PasteDetail)> {
+        (self.class == ResourceClass::Graphics
+            && GraphicsAccessPhase::from_u8(self.phase) == Some(GraphicsAccessPhase::Paste))
+        .then(|| (self.resource_id, PasteDetail::decode(self.detail)))
+    }
+}
+
+#[cfg(test)]
+mod paste_tests {
+    use super::*;
+
+    #[test]
+    fn a_paste_record_round_trips_through_the_event_and_names_no_text() {
+        let record = AccessRecord::paste(HolderId(9), 0x5305, 7, 0x5304, 16_384);
+        let event = record.into_event();
+        assert!(event.is_ledger_record(), "it uses the ledger budget");
+        assert_eq!(event.charged_holder(), HolderId(9));
+        let back = AccessRecord::from_event(&event).unwrap();
+        assert_eq!(back, record);
+        assert_eq!(
+            back.as_paste(),
+            Some((
+                0x5304,
+                PasteDetail {
+                    bytes: 16_384,
+                    source_pid: 7
+                }
+            ))
+        );
+        assert_eq!(back.app, 0x5305);
+        assert_eq!(back.count, 1);
+        let network = AccessRecord::new(
+            HolderId(9),
+            1,
+            ResourceClass::Network,
+            0,
+            Rights::NET_CONNECT,
+            GraphicsAccessPhase::Paste as u8,
+        );
+        assert_eq!(network.as_paste(), None);
+        assert_eq!(GraphicsAccessPhase::from_u8(0), None);
+        assert_eq!(GraphicsAccessPhase::Paste.name(), "paste");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

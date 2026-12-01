@@ -5,6 +5,7 @@ use alloc::vec::Vec;
 
 use clean_slate_capability::{NetDestination, NetTransport, ResourceClass};
 use clean_slate_native_abi::launcher::{AppEntry, AppName, AppState, LauncherEvent};
+use clean_slate_native_abi::ledger::PasteRow;
 use clean_slate_native_abi::ledger::{
     AppRow, DestinationRow, FileRow, LedgerQuery, LedgerRequest, LedgerRow, LedgerStatus, PageEnd,
     RefusalRow, Seen, LEDGER_FLAG_DOCUMENTS, LEDGER_FLAG_GONE,
@@ -175,7 +176,9 @@ fn answers(sys: &mut FakeKernel) {
         end(2),
     ];
     let refusals = [LedgerRow::Refusal(refused()).encode(), end(1)];
-    sys.server_answer_frames(&[&files, &destinations, &refusals]);
+    // No pastes: the whole view leaves the section out.
+    let pastes = [end(0)];
+    sys.server_answer_frames(&[&files, &destinations, &refusals, &pastes]);
 }
 
 fn requests(sys: &FakeKernel) -> Vec<LedgerRequest> {
@@ -191,7 +194,7 @@ fn ledger_is_in_help() {
     let (out, status) = run(&mut sys, "help ledger");
     assert_eq!(status, 0);
     assert!(
-        out.starts_with("  ledger [APP [files|net|refused]]"),
+        out.starts_with("  ledger [APP [files|net|refused|pastes]]"),
         "{out}"
     );
 }
@@ -230,7 +233,89 @@ fn ledger_app_lists_files_destinations_and_refusals_newest_first() {
             (LedgerQuery::Files, SHELL, 0),
             (LedgerQuery::Destinations, SHELL, 0),
             (LedgerQuery::Refusals, SHELL, 0),
+            (LedgerQuery::Pastes, SHELL, 0),
         ]
+    );
+}
+
+/// #507: the pastes an app received, by the app they came from.
+#[test]
+fn ledger_app_shows_the_pastes_it_received() {
+    let mut sys = desktop();
+    let from_monitor = PasteRow {
+        source: 0x5304,
+        count: 2,
+        bytes: 42,
+        first: wall(WALL_NS),
+        last: wall(WALL_NS + 1_000_000_000),
+    };
+    let from_nowhere = PasteRow {
+        source: 0,
+        count: 1,
+        bytes: 16_384,
+        first: wall(WALL_NS),
+        last: wall(WALL_NS),
+    };
+    let pastes = [
+        LedgerRow::Paste(from_nowhere).encode(),
+        LedgerRow::Paste(from_monitor).encode(),
+        end(2),
+    ];
+    let none = [end(0)];
+    sys.server_answer_frames(&[&none, &none, &none, &pastes]);
+    let (out, status) = run(&mut sys, "ledger nsh");
+    assert_eq!(status, 0, "{out}");
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[7], "pastes (2)", "{out}");
+    assert!(
+        lines[8].starts_with("  from monitor (0x5304) "),
+        "newest first: {out}"
+    );
+    assert!(
+        lines[8].contains("    2 pastes     42B  2026-11-30 09:41:03 UTC"),
+        "{out}"
+    );
+    assert!(lines[9].starts_with("  from (no app) "), "{out}");
+    assert!(lines[9].contains("    1 paste    16.0K"), "{out}");
+    assert_eq!(lines.len(), 10, "{out}");
+
+    // Asked for alone, an empty list still says so.
+    let mut sys = desktop();
+    sys.server_answer_frames(&[&none]);
+    let (out, status) = run(&mut sys, "ledger nsh pastes");
+    assert_eq!(status, 0, "{out}");
+    assert_eq!(out, "nsh (0x5400)\npastes (0)\n  (none)\n");
+    assert_eq!(requests(&sys)[0].query, LedgerQuery::Pastes);
+}
+
+/// #478: a paste from a spawned program names it as every other row does, `nsh > hostile`,
+/// from the name the pastes answer carries right before it.
+#[test]
+fn a_paste_from_a_spawned_program_names_its_row_and_program() {
+    use clean_slate_native_abi::ledger::ProgramRow;
+    use clean_slate_native_abi::spawn::app_with_program;
+    let hostile = app_with_program(SHELL, 2);
+    let mut sys = desktop();
+    let row = PasteRow {
+        source: hostile,
+        count: 1,
+        bytes: 5,
+        first: wall(WALL_NS),
+        last: wall(WALL_NS),
+    };
+    let pastes = [
+        LedgerRow::Program(ProgramRow::new(hostile, b"hostile")).encode(),
+        LedgerRow::Paste(row).encode(),
+        end(1),
+    ];
+    sys.server_answer_frames(&[&pastes]);
+    let (out, status) = run(&mut sys, "ledger 0x5401 pastes");
+    assert_eq!(status, 0, "{out}");
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[1], "pastes (1)", "{out}");
+    assert!(
+        lines[2].starts_with("  from nsh > hostile (0x5400:2) "),
+        "{out}"
     );
 }
 
@@ -255,7 +340,10 @@ fn a_section_word_narrows_the_listing() {
 
     let (out, status) = run(&mut sys, "ledger nsh everything");
     assert_eq!(status, 2);
-    assert_eq!(out, "nsh: ledger: not files, net or refused: everything\n");
+    assert_eq!(
+        out,
+        "nsh: ledger: not files, net, refused or pastes: everything\n"
+    );
     assert_eq!(run(&mut sys, "ledger a b c").1, 2);
 }
 

@@ -1532,7 +1532,6 @@ dependencies = [
  "clean-slate-compositor",
  "clean-slate-desktop-shell",
  "clean-slate-documents",
- "clean-slate-elf",
  "clean-slate-graphics",
  "clean-slate-monitor",
  "clean-slate-native-abi",

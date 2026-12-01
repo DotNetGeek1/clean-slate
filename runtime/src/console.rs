@@ -1,12 +1,18 @@
-//! Two consoles:
+//! The consoles a native program writes to and reads from.
+//!
+//! **Stable:** [`Console`], and [`ConsoleStream`]'s connect, write, read and wait for input
+//! ([`Input`]). **Unstable:** [`LiveConsoleStream`] and [`Tended`] (the reconnect policy may
+//! move into [`ConsoleStream`]), the capture calls and [`Captured`] (the native shell's
+//! pipelines, #401), and, behind the `unstable` feature, `ConsoleFrontEnd` (the terminal's
+//! end of the console session, which needs `CONSOLE_ATTACH`).
 //!
 //! - [`Console`]: diagnostic lines through the kernel console capability (syscall 3
 //!   `IPC_SEND`), which the kernel prints as `[IPC ] console pid=N: …`. Services use it for
 //!   their own reports.
 //! - [`ConsoleStream`]: a console stream on the console service (#310), with write, read and a
 //!   wait for input. The service frames the stream's output per writer on the serial line.
-//! - [`ConsoleFrontEnd`]: the console session's front end (#311), reading the session's
-//!   output and typing its input.
+//! - `ConsoleFrontEnd` (feature `unstable`): the console session's front end (#311), reading
+//!   the session's output and typing its input.
 //! - [`LiveConsoleStream`]: a [`ConsoleStream`] that connects again after the console service
 //!   restarts (#368).
 //!
@@ -32,10 +38,12 @@ pub struct Console {
 }
 
 impl Console {
+    /// The console behind `handle`, such as the one on the launch page.
     pub const fn new(handle: u64) -> Self {
         Self { handle }
     }
 
+    /// The capability handle.
     pub const fn handle(self) -> u64 {
         self.handle
     }
@@ -71,6 +79,7 @@ impl Console {
         }
     }
 
+    /// [`Self::write`] for text.
     pub fn write_str<S: Syscalls>(self, sys: &mut S, text: &str) {
         self.write(sys, text.as_bytes());
     }
@@ -93,7 +102,10 @@ pub enum Captured {
     /// This many bytes were copied.
     Bytes(usize),
     /// The capture is over; `lost` when some output was dropped (or there was no capture).
-    End { lost: bool },
+    End {
+        /// Whether some output was dropped, or there was no capture.
+        lost: bool,
+    },
 }
 
 /// One console stream: the client end of a connection to the console service.
@@ -109,10 +121,12 @@ impl ConsoleStream {
             .map(Self::from_connection)
     }
 
+    /// A stream over a connection to the console port the caller already holds.
     pub const fn from_connection(connection: Connection) -> Self {
         Self { connection }
     }
 
+    /// The connection, to bind its events to a work set.
     pub const fn connection(self) -> Connection {
         self.connection
     }
@@ -133,6 +147,7 @@ impl ConsoleStream {
         Ok(())
     }
 
+    /// [`Self::write`] for text.
     pub fn write_str<S: Syscalls>(
         self,
         sys: &mut S,
@@ -300,6 +315,7 @@ impl LiveConsoleStream {
     /// The least time between two connects while the stream is down.
     pub const RETRY_NS: u64 = 250_000_000;
 
+    /// No stream yet; the first [`Self::tend`] connects one.
     pub const fn new() -> Self {
         Self {
             stream: None,
@@ -373,11 +389,14 @@ fn is_gone<S: Syscalls>(sys: &mut S, connection: Connection) -> bool {
 
 /// The console session's front end (#311): a connection that, once attached, reads the
 /// session's output and types its input. Attaching needs `CONSOLE_ATTACH` on the console port.
+/// Feature `unstable`.
+#[cfg(any(test, feature = "unstable"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConsoleFrontEnd {
     connection: Connection,
 }
 
+#[cfg(any(test, feature = "unstable"))]
 impl ConsoleFrontEnd {
     /// Connects with the caller's console port capability and sends `ATTACH`. A refusal (no
     /// `CONSOLE_ATTACH`, or another front end attached) arrives as the service closing the
@@ -392,10 +411,12 @@ impl ConsoleFrontEnd {
         Ok(front)
     }
 
+    /// A front end over a connection the caller already attached.
     pub const fn from_connection(connection: Connection) -> Self {
         Self { connection }
     }
 
+    /// The connection, to bind its events to a work set.
     pub const fn connection(self) -> Connection {
         self.connection
     }

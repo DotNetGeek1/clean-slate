@@ -1,5 +1,6 @@
 //! #477 `hostile <attempt>`: the hostile fixture of the kernel's program table. It reads its
-//! argument and console from the launch page, makes the attempt
+//! argument and console from the launch page ([`entry!`](clean_slate_runtime::entry) supplies the
+//! start-up, #451), makes the attempt
 //! ([`clean_slate_hostile::run`]) and exits 0 when everything was refused, 1 when something
 //! worked, 2 when the argument names no attempt. Its only authority is what its parent passed
 //! on: from the native shell, the console alone.
@@ -8,11 +9,12 @@
 #![no_main]
 
 use clean_slate_hostile::{usage_line, Attempt, Hostile, USAGE_EXIT_CODE};
-use clean_slate_native_abi::spawn::SpawnGrants;
+use clean_slate_native_abi::spawn::{ProgramLaunchPage, SpawnGrants};
 use clean_slate_runtime::console::{Console, ConsoleStream};
 use clean_slate_runtime::port::Deadline;
-use clean_slate_runtime::sys::raw_syscall;
-use clean_slate_runtime::{process, Kernel, Syscalls};
+use clean_slate_runtime::{Kernel, Syscalls};
+
+clean_slate_runtime::entry!(main);
 
 /// The running kernel, and the consoles the parent passed on.
 struct Real {
@@ -22,7 +24,7 @@ struct Real {
 
 impl Syscalls for Real {
     fn syscall(&mut self, nr: u64, args: [u64; 6]) -> u64 {
-        raw_syscall(nr, args)
+        Kernel.syscall(nr, args)
     }
 }
 
@@ -60,11 +62,8 @@ impl Hostile for Real {
     }
 }
 
-#[no_mangle]
-pub extern "C" fn _start() -> ! {
+fn main(page: &ProgramLaunchPage) -> u32 {
     let mut sys = Kernel;
-    // SAFETY: this image is only ever started from the kernel's program table.
-    let page = unsafe { process::program_launch_page() };
     let grants = SpawnGrants::from_bits(page.grants).unwrap_or_default();
     let console = page.console().map(Console::new);
     let stream = if grants.contains(SpawnGrants::CONSOLE_SESSION)
@@ -80,17 +79,11 @@ pub extern "C" fn _start() -> ! {
         console.map_or(0, Console::handle),
         stream.map_or(0, |stream| stream.connection().raw()),
     ];
-    let code = match Attempt::parse(page.args()) {
+    match Attempt::parse(page.args()) {
         Some(attempt) => clean_slate_hostile::run(&mut host, attempt, &own).exit_code(),
         None => {
             host.say(usage_line().as_bytes());
             USAGE_EXIT_CODE
         }
-    };
-    process::exit_with(code)
-}
-
-#[panic_handler]
-fn panic(_info: &core::panic::PanicInfo) -> ! {
-    process::abort();
+    }
 }

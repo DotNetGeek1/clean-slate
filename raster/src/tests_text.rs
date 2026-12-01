@@ -1,4 +1,5 @@
-//! Host tests for the proportional Noto Sans strikes (#469, #471).
+//! Host tests for the proportional Noto Sans strikes (#469, #471) and their ASCII subsets
+//! (#515).
 
 use clean_slate_graphics::pixel::PixelFormat;
 use clean_slate_graphics::{BufferLayout, Rect};
@@ -77,6 +78,59 @@ fn strike_data_sizes() {
     assert_eq!(cov, [11_404, 44_137, 93_911, 11_690, 48_133, 104_098]);
     for s in all_strikes() {
         assert_eq!(s.glyphs.len(), 334);
+    }
+    // The printable-ASCII subsets (#515): 95 glyphs, the ellipsis and the replacement.
+    let cov = ascii_strikes().map(|(a, _)| a.coverage.len());
+    assert_eq!(cov, [2_780, 11_091, 23_615, 2_845, 12_020, 25_700]);
+    for (a, _) in ascii_strikes() {
+        assert_eq!(a.glyphs.len(), 97);
+    }
+}
+
+/// Each printable-ASCII subset (#515) with the strike it was cut from.
+fn ascii_strikes() -> [(&'static FontStrike, &'static FontStrike); 6] {
+    use crate::font::{
+        NOTO_SANS_13_ASCII, NOTO_SANS_26_ASCII, NOTO_SANS_39_ASCII, NOTO_SANS_BOLD_13_ASCII,
+        NOTO_SANS_BOLD_26_ASCII, NOTO_SANS_BOLD_39_ASCII,
+    };
+    [
+        (&NOTO_SANS_13_ASCII, &NOTO_SANS_13),
+        (&NOTO_SANS_26_ASCII, &NOTO_SANS_26),
+        (&NOTO_SANS_39_ASCII, &NOTO_SANS_39),
+        (&NOTO_SANS_BOLD_13_ASCII, &NOTO_SANS_BOLD_13),
+        (&NOTO_SANS_BOLD_26_ASCII, &NOTO_SANS_BOLD_26),
+        (&NOTO_SANS_BOLD_39_ASCII, &NOTO_SANS_BOLD_39),
+    ]
+}
+
+#[test]
+fn ascii_subsets_draw_ascii_exactly_like_their_strike() {
+    let layout = BufferLayout::packed(400, 48, PixelFormat::Xrgb8888).unwrap();
+    let ascii: String = (0x20u8..=0x7E).map(char::from).chain(['…']).collect();
+    for (a, full) in ascii_strikes() {
+        assert_eq!(a.size_px(), full.size_px());
+        assert_eq!(a.line_metrics(), full.line_metrics());
+        assert_eq!(a.min_left, full.min_left);
+        for code in swept() {
+            let ch = char::from_u32(code).unwrap();
+            if (0x20..=0x7E).contains(&code) || ch == '…' {
+                assert!(a.has_glyph(ch), "U+{code:04X}");
+                assert_eq!(a.glyph(ch), full.glyph(ch), "U+{code:04X}");
+            } else {
+                // Outside ASCII, even a character the full strike has is the replacement.
+                assert!(!a.has_glyph(ch), "U+{code:04X}");
+                assert_eq!(a.glyph(ch), replacement(full), "U+{code:04X}");
+            }
+        }
+        // Same pixels for an ASCII run, drawn through the canvas.
+        let draw = |s: &FontStrike| {
+            let mut bytes = vec![0u8; layout.byte_len()];
+            let mut canvas = Canvas::new(&mut bytes, layout).unwrap();
+            canvas.draw_text_strike(s, (-3, 0), &ascii, WHITE);
+            bytes
+        };
+        assert!(draw(a) == draw(full), "{} px", full.size_px());
+        assert_eq!(a.measure(&ascii), full.measure(&ascii));
     }
 }
 

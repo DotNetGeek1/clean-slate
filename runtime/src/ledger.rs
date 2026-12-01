@@ -1,6 +1,9 @@
 //! A privacy-ledger client (#410): asks the audit service, over the ledger port, which apps
 //! touched which files and network destinations, and what was refused. The wire format is
 //! `clean_slate_native_abi::ledger`. Connecting needs `LEDGER_READ` (`Grant::LedgerReader`).
+//!
+//! **Unstable:** the ledger and its rows belong to the audit service and grow with it; the task
+//! monitor and the native shell are its readers.
 
 use core::fmt::{self, Write};
 
@@ -29,10 +32,12 @@ impl Ledger {
         Connection::connect(sys, ResourceClass::Ledger, LEDGER_PORT_ID).map(Self::from_connection)
     }
 
+    /// A ledger client over a connection the caller already holds.
     pub const fn from_connection(connection: Connection) -> Self {
         Self { connection }
     }
 
+    /// The connection, to bind its events to a work set.
     pub const fn connection(self) -> Connection {
         self.connection
     }

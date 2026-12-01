@@ -9,7 +9,7 @@ use clean_slate_capability::{CapabilityHandle, HolderId, ResourceClass};
 use clean_slate_native_abi::port::{
     PORT_FRAME_BYTES, PORT_OP_BIND_EVENTS, PORT_OP_BIND_WAKE, PORT_OP_CLOSE, PORT_OP_CONNECT,
     PORT_OP_DISCONNECT, PORT_OP_FIND_HANDLE, PORT_OP_POST, PORT_OP_RECV, PORT_OP_RECV_EVENT,
-    PORT_OP_SEND, PORT_RECV_NONBLOCK, PORT_SEND_WAIT,
+    PORT_OP_REPORT_PASTE, PORT_OP_SEND, PORT_RECV_NONBLOCK, PORT_SEND_WAIT,
 };
 use clean_slate_native_abi::status::{STATUS_EACCES, STATUS_ETIMEDOUT};
 use clean_slate_native_abi::{ConnectionId, PortEventRecord, PortRecvRecord};
@@ -46,6 +46,7 @@ pub(crate) fn handle_syscall(frame: &mut SyscallContext) {
         PORT_OP_DISCONNECT => status(disconnect(frame, holder)),
         PORT_OP_BIND_WAKE => status(bind_wake(frame, holder)),
         PORT_OP_BIND_EVENTS => status(bind_events(frame, holder)),
+        PORT_OP_REPORT_PASTE => status(crate::service::paste_ledger::report(frame, holder)),
         _ => PortError::Invalid.status(),
     };
 }

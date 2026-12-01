@@ -21,8 +21,8 @@ use crate::access::{Access, AccessState, Line};
 use crate::table::{Column, Process, Table, MAX_ROWS};
 use crate::text::Text;
 use clean_slate_runtime::ledger::{
-    is_net_refusal, mode_letters, write_destination_row, write_file_name, write_program_label,
-    write_refusal_target,
+    is_net_refusal, mode_letters, write_app_id, write_destination_row, write_file_name,
+    write_program_label, write_refusal_target,
 };
 
 /// The column grid's unit: column widths and the window are whole units.
@@ -595,6 +595,19 @@ pub fn access_cells(line: Line<'_>, now_unix_ns: Option<u64>) -> [Cell; 5] {
             let _ = write!(bytes, "{}f {}n", row.files, row.destinations);
             let _ = last.write_str(age_text(row.last, now_unix_ns).as_str());
         }
+        Line::Paste(row) => {
+            if row.source == 0 {
+                let _ = what.write_str("  from (no app)");
+            } else {
+                // `0x5305`, or `0x5400:2` for a spawned program (#478).
+                let _ = what.write_str("  from app ");
+                let _ = write_app_id(row.source, what);
+            }
+            let _ = kind.write_str("paste");
+            let _ = write!(count, "{}x", row.count);
+            let _ = bytes.write_str(bytes_text(row.bytes).as_str());
+            let _ = last.write_str(age_text(row.last, now_unix_ns).as_str());
+        }
     }
     cells
 }
@@ -638,6 +651,10 @@ pub fn access_footer_text(access: &Access) -> Text<96> {
         out,
         "{files} files  {destinations} network  {refusals} refused"
     );
+    let pastes = access.pastes().len();
+    if pastes > 0 {
+        let _ = write!(out, "  {pastes} pastes");
+    }
     let rolled: u64 = crate::access::Section::ALL
         .iter()
         .map(|&section| access.totals(section).1)

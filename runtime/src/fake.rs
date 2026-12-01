@@ -1,6 +1,9 @@
 //! A host stand-in for the kernel, for host tests of runtime clients: syscall 17 runs on the
 //! real port engine through `clean-slate-port`'s `fake` feature, syscall 16 keeps buffers in
 //! host memory, console messages are recorded, and any call can be given a canned answer.
+//!
+//! **Unstable**, feature `fake`: what it records and how a test drives the server end follow the
+//! clients' tests. The sample apps' host tests use [`FakeKernel::new`] and its port.
 
 extern crate std;
 
@@ -71,6 +74,8 @@ struct FakeObjects {
     requests: Vec<(u64, u64, u64, u64)>,
 }
 
+/// A host stand-in for the kernel: a fake port with one connection and its server end, plus the
+/// calls every client here makes, recorded for tests to check.
 pub struct FakeKernel {
     port: FakePort,
     client_cap: Option<u64>,
@@ -156,12 +161,14 @@ impl FakeResources {
 }
 
 impl FakeKernel {
+    /// A fake kernel that holds the client capability on its port.
     pub fn new() -> Self {
         let mut kernel = Self::without_client_capability();
         kernel.client_cap = Some(kernel.port.add_client(CLIENT).expect("client capability"));
         kernel
     }
 
+    /// A fake kernel whose port finds no client capability, so a connect is refused.
     pub fn without_client_capability() -> Self {
         Self {
             port: FakePort::new(PortParams {
@@ -561,6 +568,7 @@ impl FakeKernel {
         }
     }
 
+    /// The fake port's resource id, to connect to.
     pub fn resource_id(&self) -> u64 {
         FAKE_RESOURCE.id
     }
@@ -570,14 +578,17 @@ impl FakeKernel {
         self.canned.push_back((nr, value));
     }
 
+    /// The last syscall made: its number and arguments.
     pub fn last_call(&self) -> (u64, [u64; 6]) {
         *self.calls.last().expect("a call")
     }
 
+    /// Every syscall made, in order.
     pub fn calls(&self) -> &[(u64, [u64; 6])] {
         &self.calls
     }
 
+    /// The console lines written, in order.
     pub fn console(&self) -> &[Vec<u8>] {
         &self.console
     }
@@ -591,6 +602,7 @@ impl FakeKernel {
         self.port.server_recv().ok().map(|record| record.frame)
     }
 
+    /// The server posts `frame` to the client.
     pub fn server_post(&mut self, frame: &[u8; PORT_FRAME_BYTES]) {
         let id = self.connection_id();
         self.port.server_post(id, frame).expect("post");
@@ -620,6 +632,7 @@ impl FakeKernel {
         &self.answered
     }
 
+    /// The server closes the connection with `reason`.
     pub fn server_disconnect(&mut self, reason: u32) {
         let id = self.connection_id();
         self.port.server_disconnect(id, reason).expect("disconnect");
@@ -635,6 +648,7 @@ impl FakeKernel {
         self.buffers.len()
     }
 
+    /// Buffers mapped and not yet unmapped.
     pub fn mapped_buffers(&self) -> usize {
         self.buffers.iter().filter(|buffer| buffer.mapped).count()
     }

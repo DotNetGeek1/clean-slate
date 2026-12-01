@@ -348,10 +348,7 @@ fn a_header_round_trips_and_junk_is_refused() {
     let mut junk = bytes;
     junk[40] = LEDGER_MAX_APPS as u8 + 1;
     assert_eq!(LedgerHeader::decode(&junk), None);
-    // Version 1, before program names, still opens; a version from the future does not.
-    let mut old = bytes;
-    old[8] = 1;
-    assert_eq!(LedgerHeader::decode(&old), Some(header));
+    // Earlier versions are checked below; a version from the future does not open.
     for version in [0, LEDGER_INDEX_VERSION + 1] {
         let mut other = bytes;
         other[8..16].copy_from_slice(&version.to_le_bytes());
@@ -545,4 +542,139 @@ fn a_programs_capability_refusals_are_filed_under_its_launch_records_app() {
     let mut block = [0u8; LEDGER_APP_BLOCK_BYTES];
     summary.encode(&mut block);
     assert_eq!(AppSummary::decode(&block), Some(summary));
+}
+
+// ---- pastes (#507) ----
+
+pub(crate) const DOCUMENTS: u64 = 0x5305;
+pub(crate) const TERMINAL: u64 = 0x5306;
+
+/// A paste of `bytes` from `source` (pid 7) into `destination` (pid 9), as the kernel writes it.
+pub(crate) fn paste(source: u64, destination: u64, bytes: u32, t: u64) -> [u8; 64] {
+    let mut event = AccessRecord::paste(HolderId(9), destination, 7, source, bytes).into_event();
+    event.timestamp_ns = t;
+    bytes_of(&event)
+}
+
+#[test]
+fn pastes_are_summed_per_source_app_under_the_destination() {
+    let mut index = LedgerIndex::new();
+    index.apply(&paste(DOCUMENTS, TERMINAL, 12, 10), 0, 1);
+    index.apply(&paste(DOCUMENTS, TERMINAL, 30, 11), 5_000, 2);
+    index.apply(&paste(SHELL, TERMINAL, 4, 12), 0, 2);
+    index.apply(&paste(TERMINAL, DOCUMENTS, 8, 13), 0, 2);
+    let terminal = index.app(TERMINAL).expect("the destination's summary");
+    assert!(terminal.files().is_empty() && terminal.destinations().is_empty());
+    let [from_documents, from_shell] = terminal.pastes() else {
+        panic!("{:?}", terminal.pastes())
+    };
+    assert_eq!(from_documents.source, DOCUMENTS);
+    assert_eq!((from_documents.count, from_documents.bytes), (2, 42));
+    assert_eq!(
+        (from_documents.first.boot, from_documents.last.boot),
+        (1, 2)
+    );
+    assert_eq!(from_documents.last.wall_ns, 5_000);
+    assert_eq!((from_shell.source, from_shell.count), (SHELL, 1));
+    let row = from_documents.row();
+    assert_eq!((row.source, row.count, row.bytes), (DOCUMENTS, 2, 42));
+    // The source's own summary only holds what it received.
+    assert_eq!(index.app(DOCUMENTS).unwrap().pastes()[0].source, TERMINAL);
+}
+
+#[test]
+fn a_paste_without_an_app_or_another_graphics_record_changes_nothing() {
+    let mut index = LedgerIndex::new();
+    index.apply(&paste(DOCUMENTS, 0, 12, 10), 0, 1);
+    let mut other = AccessRecord::paste(HolderId(9), TERMINAL, 7, DOCUMENTS, 3);
+    other.phase = 2;
+    index.apply(&bytes_of(&other.into_event()), 0, 1);
+    assert!(index.apps().is_empty());
+    // A paste from an app with none is kept, under source 0.
+    index.apply(&paste(0, TERMINAL, 5, 11), 0, 1);
+    assert_eq!(index.app(TERMINAL).unwrap().pastes()[0].source, 0);
+}
+
+#[test]
+fn pastes_roll_off_the_source_seen_longest_ago() {
+    let mut index = LedgerIndex::new();
+    for source in 0..LEDGER_PASTES_PER_APP as u64 + 2 {
+        index.apply(&paste(0x6000 + source, TERMINAL, 1, 10 + source), 0, 1);
+    }
+    let terminal = index.app(TERMINAL).unwrap();
+    assert_eq!(terminal.pastes().len(), LEDGER_PASTES_PER_APP);
+    assert_eq!(terminal.pastes_rolled, 2);
+    assert!(terminal.pastes().iter().all(|p| p.source >= 0x6002));
+}
+
+#[test]
+fn a_paste_block_round_trips_and_junk_is_refused() {
+    let mut index = LedgerIndex::new();
+    index.apply(&paste(DOCUMENTS, TERMINAL, 12, 10), 7, 1);
+    index.apply(&paste(SHELL, TERMINAL, 16_384, 11), 0, 1);
+    index.apply(&file(TERMINAL, HOME_FILE, FileAccess::Read, 1, 12), 0, 1);
+    let summary = *index.app(TERMINAL).unwrap();
+    let mut block = [0u8; LEDGER_APP_BLOCK_BYTES];
+    summary.encode(&mut block);
+    let mut pastes = [0u8; LEDGER_PASTE_BLOCK_BYTES];
+    summary.encode_pastes(&mut pastes);
+    // The app block is the version 1 block: pastes live only in their own block.
+    let mut back = AppSummary::decode(&block).unwrap();
+    assert!(back.pastes().is_empty());
+    assert!(back.decode_pastes(&pastes));
+    assert_eq!(back, summary);
+    let mut junk = pastes;
+    junk[0] = LEDGER_PASTES_PER_APP as u8 + 1;
+    assert!(!back.decode_pastes(&junk));
+    // An empty slot holds no pastes.
+    let mut empty = AppSummary::EMPTY;
+    assert!(!empty.decode_pastes(&pastes));
+}
+
+/// #478: a version 3 header holds the unfiled count at 48; a version 1 or 2 header (#507)
+/// must leave 48..64 zero, as those versions did, and still decodes with none.
+#[test]
+fn version_1_2_and_3_headers_decode_and_others_do_not() {
+    let header = LedgerHeader {
+        segment: 1,
+        records: 3,
+        apps_rolled: 0,
+        app_count: 1,
+        unfiled: 5,
+        head: [1; 32],
+    };
+    let mut bytes = header.encode();
+    assert_eq!(LedgerHeader::version(&bytes), Some(LEDGER_INDEX_VERSION));
+    assert_eq!(LEDGER_INDEX_VERSION, 3);
+    assert_eq!(LedgerHeader::decode(&bytes), Some(header));
+    bytes[56] = 1;
+    assert_eq!(LedgerHeader::decode(&bytes), None, "56..64 stay zero");
+    bytes[56] = 0;
+    // An earlier version with a count where it had zero is not one that version wrote.
+    for version in [LEDGER_INDEX_VERSION_1, LEDGER_INDEX_VERSION_2] {
+        bytes[8] = version as u8;
+        assert_eq!(LedgerHeader::version(&bytes), Some(version));
+        assert_eq!(LedgerHeader::decode(&bytes), None, "version {version}");
+    }
+    bytes[48..56].fill(0);
+    let old = LedgerHeader {
+        unfiled: 0,
+        ..header
+    };
+    for version in [LEDGER_INDEX_VERSION_1, LEDGER_INDEX_VERSION_2] {
+        bytes[8] = version as u8;
+        assert_eq!(LedgerHeader::decode(&bytes), Some(old), "version {version}");
+    }
+    for version in [0, 4] {
+        bytes[8] = version;
+        assert_eq!(LedgerHeader::version(&bytes), None);
+        assert_eq!(LedgerHeader::decode(&bytes), None);
+    }
+    assert_eq!(ledger_slot_bytes(1), LEDGER_APP_BLOCK_BYTES);
+    for version in [2, 3] {
+        assert_eq!(
+            ledger_slot_bytes(version),
+            LEDGER_APP_BLOCK_BYTES + LEDGER_PASTE_BLOCK_BYTES
+        );
+    }
 }

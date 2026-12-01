@@ -13,6 +13,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use clean_slate_graphics::input::{KeyState, KeyUsage, Modifiers, PointerButton};
+use clean_slate_graphics::protocol::clipboard::{
+    is_hidden_in_a_line, ClipboardKind, MAX_CLIPBOARD_BYTES,
+};
 use clean_slate_graphics::{keymap, Event, Fixed24_8, Point};
 use clean_slate_native_abi::directory::{DIRECTORY_MAX_ENTRIES, DIRECTORY_NAME_MAX};
 use clean_slate_runtime::Error;
@@ -743,6 +746,89 @@ impl App {
         }
     }
 
+    // ---- clipboard (#460) -----------------------------------------------------------------
+
+    /// What a copy or cut chord offers: the editor's selection, or `None` to decline, which
+    /// leaves the clipboard as it was. Nothing is offered while a prompt or the name field is
+    /// up, with nothing selected, for a cut of a read-only file, or for a selection over
+    /// [`MAX_CLIPBOARD_BYTES`]; the last two say why on the status line.
+    pub fn clipboard_text(&mut self, kind: ClipboardKind) -> Option<String> {
+        if self.prompt.is_some() || self.rename.is_some() {
+            return None;
+        }
+        let open = self.open?;
+        let selected = self.editor.copy();
+        if selected.is_empty() {
+            return None;
+        }
+        if kind == ClipboardKind::Cut && open.read_only.is_some() {
+            self.set_notice(Tone::Warning, "This file is read-only".to_string());
+            return None;
+        }
+        if selected.len() > MAX_CLIPBOARD_BYTES {
+            self.set_notice(
+                Tone::Warning,
+                format!("Not copied: {} KiB at most", MAX_CLIPBOARD_BYTES / 1024),
+            );
+            return None;
+        }
+        Some(selected.to_string())
+    }
+
+    /// The compositor was sent the `bytes` of selection [`Self::clipboard_text`] gave for
+    /// `kind`: a cut now deletes it, as one undo step.
+    pub fn offered(&mut self, kind: ClipboardKind, bytes: usize) {
+        let word = match kind {
+            ClipboardKind::Copy => "copy",
+            ClipboardKind::Cut => {
+                if self.editor.cut(|_| {}) {
+                    self.view.follow_cursor(&mut self.editor);
+                    self.changed = true;
+                }
+                "cut"
+            }
+        };
+        self.log(format!("[DOC ] {word} bytes={bytes}\n"));
+    }
+
+    /// Pasted text: inserted at the cursor in place of the selection, as one undo step, or
+    /// typed into the name field while it is up. A paste the editor cannot hold is refused
+    /// whole and the status line says so; one that has nowhere to go says that.
+    pub fn paste(&mut self, text: &str) {
+        if self.prompt.is_some() {
+            return;
+        }
+        if self.rename.is_some() {
+            for c in text.chars() {
+                self.type_name(c);
+            }
+            self.log(format!("[DOC ] paste bytes={} into=name\n", text.len()));
+            return;
+        }
+        let Some(open) = self.open else {
+            self.set_notice(Tone::Warning, "Open a file to paste into".to_string());
+            return;
+        };
+        if open.read_only.is_some() {
+            self.set_notice(Tone::Warning, "This file is read-only".to_string());
+            return;
+        }
+        match self.editor.paste(text) {
+            Ok(()) => {
+                self.view.follow_cursor(&mut self.editor);
+                self.changed = true;
+                self.log(format!("[DOC ] paste bytes={}\n", text.len()));
+            }
+            Err(_) => {
+                self.log(format!("[DOC ] paste refused bytes={}\n", text.len()));
+                self.set_notice(
+                    Tone::Warning,
+                    "Not pasted: the file would pass 1 MiB or 65536 lines".to_string(),
+                );
+            }
+        }
+    }
+
     fn text(&mut self, event: &Event, text: &str) {
         if self.prompt.is_some() {
             return;
@@ -756,12 +842,13 @@ impl App {
         self.pass_to_editor(event);
     }
 
-    /// Adds `c` to the name field when the name stays valid and fits.
+    /// Adds `c` to the name field when the name stays valid and fits. Control characters and
+    /// the invisible format characters ([`is_hidden_in_a_line`], #460) never go into a name.
     fn type_name(&mut self, c: char) {
         let Some(field) = self.rename.as_mut() else {
             return;
         };
-        if c.is_control() || c == '/' || field.len() + c.len_utf8() > DIRECTORY_NAME_MAX {
+        if is_hidden_in_a_line(c) || c == '/' || field.len() + c.len_utf8() > DIRECTORY_NAME_MAX {
             return;
         }
         field.push(c);

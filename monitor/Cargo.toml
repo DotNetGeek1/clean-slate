@@ -25,7 +25,9 @@ clean-slate-native-abi = { path = "../native-abi" }
 clean-slate-graphics = { path = "../graphics" }
 clean-slate-raster = { path = "../raster" }
 clean-slate-runtime = { path = "../runtime" }
-clean-slate-ui = { path = "../ui" }
+# Every row is body text: the whole 13 px regular strike. See docs/SDK-APPLICATIONS.md,
+# Text and image size (#515).
+clean-slate-ui = { path = "../ui", default-features = false, features = ["font-13"] }
 
 [dev-dependencies]
 clean-slate-runtime = { path = "../runtime", features = ["fake"] }

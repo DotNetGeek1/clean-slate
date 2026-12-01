@@ -667,10 +667,18 @@ pub(crate) fn handle_faulted_userspace_exception(context: &InterruptContext) -> 
     #[cfg(feature = "m4-recovery-self-test")]
     observe_recovery_fault_before_containment(context, pid)
         .unwrap_or_else(|message| fatal_kernel_error(message));
-    kernel_log_fmt(format_args!(
-        "[PROC] fault pid={} vector={} err={:#x}\n",
-        pid, context.vector, context.error_code
-    ));
+    // #506: the native exit trap (`int 0x80`) shares this teardown path but is an exit, not a
+    // fault. No code is logged: only the runtime's exit sets `rdi`, and a spawned child's code
+    // is on its parent's `[SPWN]` line.
+    let exit_trap = context.vector as usize == crate::arch::x86_64::USER_TEST_VECTOR;
+    if exit_trap {
+        kernel_log_fmt(format_args!("[PROC] exit pid={pid}\n"));
+    } else {
+        kernel_log_fmt(format_args!(
+            "[PROC] fault pid={} vector={} err={:#x}\n",
+            pid, context.vector, context.error_code
+        ));
+    }
     if context.vector as usize == PAGE_FAULT_VECTOR {
         let fault_address = Cr2::read()
             .expect("CR2 must contain a canonical fault address")
@@ -682,13 +690,13 @@ pub(crate) fn handle_faulted_userspace_exception(context: &InterruptContext) -> 
             bit(context.error_code, 4)
         ));
     }
-    if context.vector as usize == crate::arch::x86_64::USER_TEST_VECTOR {
+    if exit_trap {
         crate::service::net_bridge::on_exit_trap(pid);
         crate::service::storage_refusal::log_storage_service_exit(pid);
     }
     crate::service::system_init::on_process_death(
         pid,
-        if context.vector as usize == crate::arch::x86_64::USER_TEST_VECTOR {
+        if exit_trap {
             ProcessDeath::ExitTrap
         } else {
             ProcessDeath::Fault {
@@ -702,7 +710,7 @@ pub(crate) fn handle_faulted_userspace_exception(context: &InterruptContext) -> 
     #[cfg(clean_slate_native_spawn)]
     crate::service::native_spawn::on_process_ended(
         pid,
-        if context.vector as usize == crate::arch::x86_64::USER_TEST_VECTOR {
+        if exit_trap {
             clean_slate_native_abi::spawn::ChildStatus::Exited(context.rdi as u32)
         } else {
             clean_slate_native_abi::spawn::ChildStatus::Faulted(context.vector as u8)
@@ -711,7 +719,7 @@ pub(crate) fn handle_faulted_userspace_exception(context: &InterruptContext) -> 
 
     let controller = unsafe { service_lifecycle_controller_mut() };
     // #373: the exit trap of an instance that was asked to stop is its answer, not a failure.
-    let published = if context.vector as usize == crate::arch::x86_64::USER_TEST_VECTOR {
+    let published = if exit_trap {
         controller.notify_exit_trap_live_process(pid, context.error_code as u32)
     } else {
         controller.notify_faulted_live_process(pid, context.error_code as u32)
@@ -726,7 +734,7 @@ pub(crate) fn handle_faulted_userspace_exception(context: &InterruptContext) -> 
             fatal_kernel_error("failed to publish supervised fault event")
         }
     };
-    if maybe_fault_event.is_none() {
+    if maybe_fault_event.is_none() && !exit_trap {
         kernel_log_fmt(format_args!(
             "[PROC] unsupervised fault pid={} proceeding with teardown\n",
             pid

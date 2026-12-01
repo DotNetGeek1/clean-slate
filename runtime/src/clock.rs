@@ -1,5 +1,7 @@
 //! The clocks (syscall 24 `CLOCK`, #308).
 //!
+//! **Stable.**
+//!
 //! [`monotonic`] is the clock every [`Deadline`] is measured on: nanoseconds since boot, never
 //! going backwards. [`wall`] is Unix time when the kernel has a wall clock, and `None` when it
 //! does not. The kernel fails closed: a firmware clock it cannot trust gives no wall clock for
@@ -26,14 +28,17 @@ pub fn monotonic<S: Syscalls>(sys: &mut S) -> Result<u64, Error> {
 pub struct WallTime(u64);
 
 impl WallTime {
+    /// The reading `unix_ns` nanoseconds after the Unix epoch.
     pub const fn from_unix_ns(unix_ns: u64) -> Self {
         Self(unix_ns)
     }
 
+    /// Nanoseconds since the Unix epoch.
     pub const fn unix_ns(self) -> u64 {
         self.0
     }
 
+    /// Whole seconds since the Unix epoch.
     pub const fn unix_seconds(self) -> u64 {
         self.0 / NANOS_PER_SECOND
     }

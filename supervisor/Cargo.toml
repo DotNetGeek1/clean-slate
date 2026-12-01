@@ -57,7 +57,8 @@ linux-personality = ["clean-slate-service-fixtures/linux-personality"]
 [dependencies]
 clean-slate-capability = { path = "../capability" }
 clean-slate-native-abi = { path = "../native-abi" }
-clean-slate-runtime = { path = "../runtime" }
+# First-party service: uses runtime items behind `unstable` (#452).
+clean-slate-runtime = { path = "../runtime", features = ["unstable"] }
 clean-slate-service-fixtures = { path = "../service-fixtures" }
 clean-slate-service-lifecycle = { path = "../service-lifecycle" }
 # The audit store's hash chain (#219 stage D); the same pinned, software-only build the network

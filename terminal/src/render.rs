@@ -9,6 +9,7 @@ use clean_slate_raster::{Canvas, Color as Rgb, GlyphAtlas, SPLEEN_8X16};
 use clean_slate_ui::{Rgba, CLEAN_SLATE_DARK};
 
 use crate::screen::{Attr, Cell, Color, Screen, COLS, ROWS};
+use crate::select::Selection;
 
 pub const CELL_WIDTH: u32 = 8;
 pub const CELL_HEIGHT: u32 = 16;
@@ -111,12 +112,25 @@ fn paint_cell(canvas: &mut Canvas<'_>, rect: Rect, cell: Cell, fg: Rgb, bg: Rgb)
 
 /// Paints view row `row`. With `focused`, the cursor is a solid block; without, an outline.
 pub fn paint_row(canvas: &mut Canvas<'_>, screen: &Screen, row: usize, focused: bool) {
+    paint_row_selected(canvas, screen, row, focused, None);
+}
+
+/// [`paint_row`], with the cells of `selection` (#460) drawn in reverse video.
+pub fn paint_row_selected(
+    canvas: &mut Canvas<'_>,
+    screen: &Screen,
+    row: usize,
+    focused: bool,
+    selection: Option<&Selection>,
+) {
     canvas.fill_rect(row_rect(row), DEFAULT_BG);
     let cursor = screen.view_cursor();
     for (col, &cell) in screen.view_row(row).iter().enumerate() {
         let rect = cell_rect(row, col);
         let (fg, bg) = colors(cell.attr);
-        if cursor == Some((row, col)) {
+        if selection.is_some_and(|selection| selection.contains(row, col)) {
+            paint_cell(canvas, rect, cell, bg, fg);
+        } else if cursor == Some((row, col)) {
             if focused {
                 paint_cell(canvas, rect, cell, DEFAULT_BG, CURSOR);
             } else {
@@ -131,11 +145,29 @@ pub fn paint_row(canvas: &mut Canvas<'_>, screen: &Screen, row: usize, focused: 
 
 /// Paints every view row whose bit is set in `rows`.
 pub fn paint_rows(canvas: &mut Canvas<'_>, screen: &Screen, rows: u32, focused: bool) {
+    paint_rows_selected(canvas, screen, rows, focused, None);
+}
+
+/// [`paint_rows`] with `selection` shown.
+pub fn paint_rows_selected(
+    canvas: &mut Canvas<'_>,
+    screen: &Screen,
+    rows: u32,
+    focused: bool,
+    selection: Option<&Selection>,
+) {
     for row in 0..ROWS {
         if rows & (1 << row) != 0 {
-            paint_row(canvas, screen, row, focused);
+            paint_row_selected(canvas, screen, row, focused, selection);
         }
     }
+}
+
+/// The view cell under the window point (`x`, `y`), clamped to the grid.
+pub fn cell_at(x: i32, y: i32) -> (usize, usize) {
+    let col = (x - PADDING as i32).max(0) / CELL_WIDTH as i32;
+    let row = (y - PADDING as i32).max(0) / CELL_HEIGHT as i32;
+    ((row as usize).min(ROWS - 1), (col as usize).min(COLS - 1))
 }
 
 /// The cell size [`SPLEEN_8X16`] draws, which the layout here assumes.

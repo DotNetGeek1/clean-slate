@@ -25,13 +25,16 @@
 //! | [`FileRow`] | 2 | 1 modes, 2 flags, 3 name length, 4 first boot, 6 last boot, 8 count (u32), 12 object, 20 first ns, 28 last ns, 36 name (28 bytes) |
 //! | [`DestinationRow`] | 3 | 1 transport, 2 flags, 3 name length, 4 first boot, 6 last boot, 8 connections closed (lookups for a name), 12 first connections, 16 destination, 24 first ns, 32 last ns, 40 bytes in (u64) and 48 bytes out, or for a name 40 the name (24 bytes) |
 //! | [`RefusalRow`] | 4 | 1 class, 2 flags, 3 outcome tag, 4 first boot, 6 last boot, 8 count (u32), 12 target, 20 first ns, 28 last ns, 36 error code, 37 file mode, 40 rights (u32) |
-//! | [`ProgramRow`] | 5 | 1 name length, 8 app, 16 name (32 bytes) |
+//! | [`PasteRow`] | 5 | 2 flags, 4 first boot, 6 last boot, 8 pastes (u32), 12 source app, 20 first ns, 28 last ns, 36 bytes (u64) |
+//! | [`ProgramRow`] | 6 | 1 name length, 8 app, 16 name (32 bytes) |
 //! | [`PageEnd`] | 0x7f | 1 status, 4 next cursor (u32, 0 = no more), 8 rows matching (u32), 16 rows rolled off (u64) |
 //!
 //! An app is the kernel-attested app word (#478, `crate::spawn`): a manifest row id, or for a
 //! spawned program its root row's id and its program number. An [`LedgerQuery::Apps`] answer
 //! names each program it lists: a [`ProgramRow`] comes right before that program's [`AppRow`].
-//! Only `AppRow`s count towards a page and its cursor.
+//! A [`LedgerQuery::Pastes`] answer names each spawned program a paste came from the same way,
+//! right before the [`PasteRow`], when the ledger knows its name. Only `AppRow`s and
+//! `PasteRow`s count towards a page and its cursor.
 //!
 //! Flags: bit 0 the first stamp is wall-clock time, bit 1 the last one is, bit 2 the name
 //! was cut, bit 3 the file is gone (its slot has no name now), bit 4 the file is in the
@@ -69,7 +72,8 @@ const TAG_APP: u8 = 1;
 const TAG_FILE: u8 = 2;
 const TAG_DESTINATION: u8 = 3;
 const TAG_REFUSAL: u8 = 4;
-const TAG_PROGRAM: u8 = 5;
+const TAG_PASTE: u8 = 5;
+const TAG_PROGRAM: u8 = 6;
 const TAG_END: u8 = 0x7f;
 
 /// What a request lists.
@@ -84,6 +88,9 @@ pub enum LedgerQuery {
     Destinations = 3,
     /// One app's refusals, as [`RefusalRow`]s.
     Refusals = 4,
+    /// The clipboard pastes one app received, by the app they came from, as [`PasteRow`]s
+    /// (#507).
+    Pastes = 5,
 }
 
 impl LedgerQuery {
@@ -93,6 +100,7 @@ impl LedgerQuery {
             2 => Some(Self::Files),
             3 => Some(Self::Destinations),
             4 => Some(Self::Refusals),
+            5 => Some(Self::Pastes),
             _ => None,
         }
     }
@@ -309,6 +317,21 @@ pub struct RefusalRow {
     pub capability: bool,
 }
 
+/// Clipboard text one app received from another (#507): how many pastes and how many bytes,
+/// never the text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PasteRow {
+    /// The app that set the text: its app word, a manifest row id with the program number for
+    /// a spawned program (#478); 0 when it had none.
+    pub source: u64,
+    /// Pastes recorded (saturating).
+    pub count: u32,
+    /// Bytes pasted, summed.
+    pub bytes: u64,
+    pub first: Seen,
+    pub last: Seen,
+}
+
 /// The end of one page.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PageEnd {
@@ -355,6 +378,7 @@ pub enum LedgerRow {
     Destination(DestinationRow),
     Refusal(RefusalRow),
     End(PageEnd),
+    Paste(PasteRow),
 }
 
 impl LedgerRow {
@@ -424,6 +448,13 @@ impl LedgerRow {
                 f[36] = row.error_code;
                 f[37] = row.mode;
                 f[40..44].copy_from_slice(&row.rights.to_le_bytes());
+            }
+            Self::Paste(row) => {
+                f[0] = TAG_PASTE;
+                put_seen(&mut f, &mut flags, row.first, row.last, 4, 20);
+                f[8..12].copy_from_slice(&row.count.to_le_bytes());
+                f[12..20].copy_from_slice(&row.source.to_le_bytes());
+                f[36..44].copy_from_slice(&row.bytes.to_le_bytes());
             }
             Self::End(end) => {
                 f[0] = TAG_END;
@@ -521,6 +552,16 @@ impl LedgerRow {
                     capability: flags & LEDGER_FLAG_CAPABILITY != 0,
                 })
             }
+            TAG_PASTE => {
+                let (first, last) = get_seen(f, flags, 4, 20);
+                Self::Paste(PasteRow {
+                    source: u64_at(f, 12),
+                    count: u32_at(f, 8),
+                    bytes: u64_at(f, 36),
+                    first,
+                    last,
+                })
+            }
             TAG_END => Self::End(PageEnd {
                 status: LedgerStatus::from_u8(f[1])?,
                 next: u32_at(f, 4),
@@ -563,6 +604,9 @@ mod tests {
         request.since_unix_ns = 1_700_000_000_000_000_000;
         let frame = request.encode();
         assert_eq!(LedgerRequest::decode(&frame), Some(request));
+        let mut pastes = LedgerRequest::new(LedgerQuery::Pastes, 0x5306);
+        pastes.cursor = 8;
+        assert_eq!(LedgerRequest::decode(&pastes.encode()), Some(pastes));
         let mut bad = frame;
         bad[4] = 9;
         assert_eq!(LedgerRequest::decode(&bad), None);
@@ -645,6 +689,13 @@ mod tests {
                 last: seen(1, 2, true),
                 capability: true,
                 ..RefusalRow::default()
+            }),
+            LedgerRow::Paste(PasteRow {
+                source: 0x5305,
+                count: 3,
+                bytes: 16_384 * 3,
+                first: seen(1, 1, true),
+                last: seen(2, 9, false),
             }),
             LedgerRow::End(PageEnd {
                 status: LedgerStatus::NoSuchApp,

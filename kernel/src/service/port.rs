@@ -461,6 +461,18 @@ pub(crate) fn serve_port_key(holder: HolderId, serve: u64) -> Result<PortKey, Po
     record_port_decision(serve_event(holder, serve), false, result)
 }
 
+/// Runs `check` against the port core and the capability table as the live process `holder`
+/// presenting `serve`; a refusal is recorded like any other serve refusal (#507).
+pub(crate) fn serve_check<R>(
+    holder: HolderId,
+    serve: u64,
+    check: impl FnOnce(&KernelPortCore, &CapabilityTable<MAX_SLOTS>, Caller) -> Result<R, PortError>,
+) -> Result<R, PortError> {
+    let result = caller_for(holder)
+        .and_then(|caller| with_ports(|core, table, _| check(core, table, caller)));
+    record_port_decision(serve_event(holder, serve), false, result)
+}
+
 pub(crate) fn server_recv(holder: HolderId, serve: u64) -> Result<PortRecvRecord, PortError> {
     let result = caller_for(holder).and_then(|caller| {
         with_ports(|core, table, effects| core.recv(table, caller, serve, effects))

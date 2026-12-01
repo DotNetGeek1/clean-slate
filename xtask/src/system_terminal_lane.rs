@@ -458,6 +458,10 @@ fn counts_after_pids(rest: &str) -> Result<String, String> {
 /// again on its own, retrying until the new service takes it), and the playground's (`app_pid`) unless its `reopened` line came before the snapshot
 /// (#368: the kernel's reissue revoked the record its dead connection was made with, which
 /// ends that connection, and the playground connects again only when an event wakes it).
+/// A serial shell not back yet also holds one more work set: `nsh` creates one to sleep between
+/// its connect attempts and destroys it once connected (`reconnect` in `nsh/src/bin/nsh.rs`,
+/// #505). The snapshot is taken at the first quiescence after the terminal's rows are ready,
+/// which can fall inside one of those sleeps.
 /// Every other count must match.
 /// The native serial shell's line once its stream is on the restarted console service.
 const SERIAL_SHELL_RECONNECTED: &str = "[NSH ] console reconnected";
@@ -500,21 +504,25 @@ fn check_console_residue(
         ));
     }
     for ((key, value), (base_key, base_value)) in now.iter().zip(&then) {
-        let want = if key == "conns" {
-            base_value
-                .parse::<u64>()
-                .ok()
+        let base = || base_value.parse::<u64>().ok();
+        let want = match key.as_str() {
+            "conns" => base()
                 .and_then(|conns| conns.checked_sub(ended))
-                .map(|conns| conns.to_string())
-        } else {
-            Some(base_value.clone())
+                .map(|conns| conns.to_string()),
+            "ws" => base().map(|sets| (sets + u64::from(!shell_back)).to_string()),
+            _ => Some(base_value.clone()),
         };
         if key != base_key || Some(value) != want.as_ref() {
             return Err(format!(
-                "residue after the console restart: {key}={value}, expected {base_key}={} (baseline {baseline:?}, less {ended} stream(s) not yet connected again{}{})",
+                "residue after the console restart: {key}={value}, expected {base_key}={} (baseline {baseline:?}, less {ended} stream(s) not yet connected again{}{}{})",
                 want.unwrap_or_default(),
                 if shell_back { "" } else { ": the serial shell's" },
-                if app_back { "" } else { ", the playground's" }
+                if app_back { "" } else { ", the playground's" },
+                if shell_back {
+                    ""
+                } else {
+                    "; plus the serial shell's reconnect work set"
+                }
             ));
         }
     }
@@ -1797,52 +1805,74 @@ mod tests {
             console_pid: 19,
         };
         const APP_PID: u64 = 10;
-        let baseline = "procs=11 caps=55 conns=8 qreq=0";
+        let baseline = "procs=11 caps=55 ws=7 conns=8 qreq=0";
         let snapshot = |counts: &str| {
-            format!("[RSRC] snapshot compositor=4 desktop-shell=9 app=10 terminal=21 terminal-shell=20 {counts}\n")
+            format!("[RSRC] snapshot compositor=4 desktop-shell=9 app=10 terminal=21 terminal-shell=20 {counts}
+")
         };
-        let reopened = "[CON ] pid=10: playground: console stream reopened\n";
+        let reopened = "[CON ] pid=10: playground: console stream reopened
+";
         let check = |segment: &str| check_console_residue(segment, rows, APP_PID, baseline);
-        // The playground not yet woken: its stream and the serial shell's are both gone.
-        assert_eq!(check(&snapshot("procs=11 caps=55 conns=6 qreq=0")), Ok(()));
-        assert!(check(&snapshot("procs=11 caps=55 conns=7 qreq=0")).is_err());
-        // The playground connected again before the snapshot: only the serial shell's.
-        let back = |counts: &str| format!("{reopened}{}", snapshot(counts));
-        assert_eq!(check(&back("procs=11 caps=55 conns=7 qreq=0")), Ok(()));
-        assert!(check(&back("procs=11 caps=55 conns=6 qreq=0")).is_err());
-        // A reopened line after the snapshot does not count.
-        let late = format!("{}{reopened}", snapshot("procs=11 caps=55 conns=7 qreq=0"));
-        assert!(check(&late).is_err());
-        // The serial shell reconnected on its own (#392), before or after the playground.
-        let shell = "[IPC ] console pid=6: [NSH ] console reconnected\n";
+        // The playground not yet woken: its stream and the serial shell's are both gone, and the
+        // serial shell holds the work set it sleeps on between attempts (#505).
         assert_eq!(
-            check(&format!(
-                "{shell}{}",
-                snapshot("procs=11 caps=55 conns=7 qreq=0")
-            )),
+            check(&snapshot("procs=11 caps=55 ws=8 conns=6 qreq=0")),
             Ok(())
         );
+        assert!(check(&snapshot("procs=11 caps=55 ws=8 conns=7 qreq=0")).is_err());
+        assert!(check(&snapshot("procs=11 caps=55 ws=7 conns=6 qreq=0"))
+            .unwrap_err()
+            .contains("reconnect work set"));
+        // The playground connected again before the snapshot: only the serial shell's.
+        let back = |counts: &str| format!("{reopened}{}", snapshot(counts));
+        assert_eq!(check(&back("procs=11 caps=55 ws=8 conns=7 qreq=0")), Ok(()));
+        assert!(check(&back("procs=11 caps=55 ws=8 conns=6 qreq=0")).is_err());
+        // A reopened line after the snapshot does not count.
+        let late = format!(
+            "{}{reopened}",
+            snapshot("procs=11 caps=55 ws=8 conns=7 qreq=0")
+        );
+        assert!(check(&late).is_err());
+        // The serial shell reconnected on its own (#392), before or after the playground, and
+        // destroyed its reconnect work set first.
+        let shell = "[IPC ] console pid=6: [NSH ] console reconnected
+";
         assert_eq!(
             check(&format!(
                 "{shell}{}",
-                back("procs=11 caps=55 conns=8 qreq=0")
+                snapshot("procs=11 caps=55 ws=7 conns=7 qreq=0")
             )),
             Ok(())
         );
         assert!(check(&format!(
             "{shell}{}",
-            back("procs=11 caps=55 conns=7 qreq=0")
+            snapshot("procs=11 caps=55 ws=8 conns=7 qreq=0")
         ))
         .is_err());
-        let late_shell = format!("{}{shell}", snapshot("procs=11 caps=55 conns=7 qreq=0"));
+        assert_eq!(
+            check(&format!(
+                "{shell}{}",
+                back("procs=11 caps=55 ws=7 conns=8 qreq=0")
+            )),
+            Ok(())
+        );
+        assert!(check(&format!(
+            "{shell}{}",
+            back("procs=11 caps=55 ws=7 conns=7 qreq=0")
+        ))
+        .is_err());
+        let late_shell = format!(
+            "{}{shell}",
+            snapshot("procs=11 caps=55 ws=7 conns=7 qreq=0")
+        );
         assert!(check(&late_shell).is_err());
-        let other_app = back("procs=11 caps=55 conns=7 qreq=0").replace("pid=10:", "pid=11:");
+        let other_app = back("procs=11 caps=55 ws=8 conns=7 qreq=0").replace("pid=10:", "pid=11:");
         assert!(check(&other_app).is_err());
-        assert!(check(&snapshot("procs=11 caps=56 conns=6 qreq=0"))
+        assert!(check(&snapshot("procs=11 caps=56 ws=8 conns=6 qreq=0"))
             .unwrap_err()
             .contains("caps=56"));
         let other =
-            snapshot("procs=11 caps=55 conns=6 qreq=0").replace("terminal=21", "terminal=15");
+            snapshot("procs=11 caps=55 ws=8 conns=6 qreq=0").replace("terminal=21", "terminal=15");
         assert!(check(&other).is_err());
         assert_eq!(
             baseline_counts("[RSRC] baseline compositor=4 desktop-shell=9 app=10 terminal=11 terminal-shell=8 procs=11 conns=8\n"),

@@ -1,6 +1,10 @@
 //! Native storage (#312): offset reads, writes, truncates and commits on a persistent object
 //! the process holds a capability to (syscall 8, `OBJECT_SUBOP_SUBMIT_AT`).
 //!
+//! **Stable:** [`Directory`], [`Entry`], [`Object`]'s offset reads, writes, truncates and
+//! commits, and [`app_state`]. **Unstable:** the shared-buffer transfers
+//! ([`Object::write_from`], [`Object::read_into`]), which take a raw buffer handle.
+//!
 //! Writes and truncates are staged, not durable: [`Object::commit`] makes every staged change
 //! in the store durable at once, and a crash or a storage service restart before it forgets
 //! them. A write that would take the store past its live-byte budget fails with
@@ -34,14 +38,17 @@ pub struct Object {
 }
 
 impl Object {
+    /// The object `id`, authorised by the capability `handle`.
     pub const fn new(handle: u64, id: u64) -> Self {
         Self { handle, id }
     }
 
+    /// The capability handle.
     pub const fn handle(self) -> u64 {
         self.handle
     }
 
+    /// The object's id.
     pub const fn id(self) -> u64 {
         self.id
     }
@@ -248,7 +255,9 @@ pub struct Directory {
 /// An entry of a [`Directory`]: its slot, and its object.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Entry {
+    /// Its slot in the directory's table.
     pub slot: usize,
+    /// The object that holds its bytes.
     pub object: Object,
     /// The length the table records, as of the last commit.
     pub len: u64,

@@ -1,5 +1,7 @@
 //! The fake kernel's program table and children (#389): syscall 30 against programs a test
 //! registers, each with a function that says how a child given some arguments ends.
+//!
+//! **Unstable**, feature `fake`.
 
 extern crate std;
 

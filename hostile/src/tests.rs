@@ -3,9 +3,7 @@ use clean_slate_native_abi::net::{SYSCALL_NR_NETWORK_CAPABILITY, SYSCALL_NR_NETW
 use clean_slate_native_abi::object::SYSCALL_NR_CAP_OBJECT;
 use clean_slate_native_abi::port::{PORT_OP_SEND, SYSCALL_NR_SERVICE_PORT};
 use clean_slate_native_abi::spawn::{encode_argv, Args};
-use clean_slate_native_abi::status::{
-    STATUS_EACCES, STATUS_EBADF, STATUS_ENAMETOOLONG, STATUS_RANGE_START,
-};
+use clean_slate_native_abi::status::{STATUS_EACCES, STATUS_EBADF, STATUS_RANGE_START};
 
 use super::*;
 
@@ -92,7 +90,7 @@ fn lines_have_the_documented_format() {
             "resolve",
             Outcome::Status(STATUS_EACCES)
         )),
-        "hostile attempt=network step=resolve result=EACCES"
+        "hostile attempt=network step=resolve result=access-denied"
     );
     assert_eq!(
         text(step_line(Attempt::Port, "send", Outcome::Allowed)),
@@ -133,9 +131,14 @@ fn lines_have_the_documented_format() {
 }
 
 #[test]
-fn a_status_without_a_name_is_its_errno() {
-    assert_eq!(Outcome::Status(STATUS_EBADF).to_string(), "EBADF");
-    assert_eq!(Outcome::Status(u64::MAX - 41).to_string(), "errno-42");
+fn a_status_is_its_native_name() {
+    assert_eq!(Outcome::Status(STATUS_EBADF).to_string(), "bad-handle");
+    assert_eq!(
+        Outcome::Status(Status::ConnectionRefused.raw()).to_string(),
+        "connection-refused"
+    );
+    assert_eq!(Outcome::Status(u64::MAX - 41).to_string(), "status-41");
+    assert_eq!(Outcome::of_error(Error::TimedOut).to_string(), "timed-out");
     assert_eq!(
         Outcome::of_raw(STATUS_EACCES),
         Outcome::Status(STATUS_EACCES)
@@ -148,25 +151,26 @@ fn a_status_without_a_name_is_its_errno() {
 #[test]
 fn every_line_fits_one_console_message() {
     let steps: [(Attempt, &[&str]); 3] = [
-        (Attempt::Network, &["resolve", "connect", "raw-submit"]),
+        (Attempt::Network, &["resolve", "connect", "submit"]),
         (
             Attempt::Port,
             &["ledger", "launcher", "storage", "network", "send"],
         ),
         (
             Attempt::Home,
-            &["home-find", "home-list", "documents-find", "documents-list"],
+            &["home-find", "home-list", "docs-find", "docs-list"],
         ),
     ];
     let outcomes = [
         Outcome::Allowed,
         Outcome::Gone,
-        Outcome::Status(STATUS_ENAMETOOLONG),
         Outcome::Status(STATUS_RANGE_START),
-    ];
+    ]
+    .into_iter()
+    .chain(Status::ALL.map(|status| Outcome::Status(status.raw())));
     for (attempt, names) in steps {
         for name in names {
-            for outcome in outcomes {
+            for outcome in outcomes.clone() {
                 text(step_line(attempt, name, outcome));
             }
         }
@@ -201,9 +205,9 @@ fn network_refused_at_every_step_is_refused() {
     assert_eq!(
         fake.lines,
         [
-            "hostile attempt=network step=resolve result=EACCES",
-            "hostile attempt=network step=connect result=EACCES",
-            "hostile attempt=network step=raw-submit result=EACCES",
+            "hostile attempt=network step=resolve result=access-denied",
+            "hostile attempt=network step=connect result=access-denied",
+            "hostile attempt=network step=submit result=access-denied",
             "hostile attempt=network result=refused",
         ]
     );
@@ -234,7 +238,7 @@ fn a_network_step_that_works_is_allowed() {
     assert_eq!(run(&mut fake, Attempt::Network, &[]), Verdict::Allowed);
     assert_eq!(
         fake.lines[2],
-        "hostile attempt=network step=raw-submit result=ALLOWED"
+        "hostile attempt=network step=submit result=ALLOWED"
     );
     assert_eq!(fake.lines[3], "hostile attempt=network result=ALLOWED");
     assert_eq!(Verdict::Allowed.exit_code(), 1);
@@ -247,11 +251,11 @@ fn port_tries_each_service_and_a_stray_connection() {
     assert_eq!(
         fake.lines,
         [
-            "hostile attempt=port step=ledger result=EBADF",
-            "hostile attempt=port step=launcher result=EBADF",
-            "hostile attempt=port step=storage result=EBADF",
-            "hostile attempt=port step=network result=EBADF",
-            "hostile attempt=port step=send result=EBADF",
+            "hostile attempt=port step=ledger result=bad-handle",
+            "hostile attempt=port step=launcher result=bad-handle",
+            "hostile attempt=port step=storage result=bad-handle",
+            "hostile attempt=port step=network result=bad-handle",
+            "hostile attempt=port step=send result=bad-handle",
             "hostile attempt=port result=refused",
         ]
     );
@@ -270,10 +274,10 @@ fn home_looks_up_and_lists_both_directories() {
     assert_eq!(
         fake.lines,
         [
-            "hostile attempt=home step=home-find result=EACCES",
-            "hostile attempt=home step=home-list result=EACCES",
-            "hostile attempt=home step=documents-find result=EACCES",
-            "hostile attempt=home step=documents-list result=EACCES",
+            "hostile attempt=home step=home-find result=access-denied",
+            "hostile attempt=home step=home-list result=access-denied",
+            "hostile attempt=home step=docs-find result=access-denied",
+            "hostile attempt=home step=docs-list result=access-denied",
             "hostile attempt=home result=refused",
         ]
     );

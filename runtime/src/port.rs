@@ -1,5 +1,10 @@
 //! Service-port connections (syscall 17) and work sets (syscall 20).
 //!
+//! **Stable:** [`Connection`], [`PortEvent`], [`Frame`], [`Wait`], [`Deadline`], [`WorkSet`] and
+//! [`now`]. The raw handle values ([`Connection::raw`], [`WorkSet::raw`]) are the kernel's and are
+//! only for passing back to it. **Unstable**, behind the `unstable` feature: `Server`, the serving
+//! end of a port, which needs a manifest row's `SERVE` grant.
+//!
 //! A [`Connection`] is the client end of one port connection. [`Connection::recv`] reports
 //! every event, including the two notices that the far end has ended:
 //! [`PortEvent::Disconnected`] (the server closed this connection) and
@@ -12,18 +17,21 @@
 use clean_slate_capability::ResourceClass;
 use clean_slate_native_abi::port::PORT_FRAME_BYTES;
 use clean_slate_native_abi::port::{
-    PORT_OP_BIND_EVENTS, PORT_OP_BIND_WAKE, PORT_OP_CLOSE, PORT_OP_CONNECT, PORT_OP_DISCONNECT,
-    PORT_OP_FIND_HANDLE, PORT_OP_POST, PORT_OP_RECV, PORT_OP_RECV_EVENT, PORT_OP_SEND,
-    PORT_RECV_NONBLOCK, PORT_ROLE_CONNECT, PORT_ROLE_SERVE, PORT_SEND_WAIT,
+    PORT_OP_BIND_EVENTS, PORT_OP_CLOSE, PORT_OP_CONNECT, PORT_OP_FIND_HANDLE, PORT_OP_RECV_EVENT,
+    PORT_OP_SEND, PORT_RECV_NONBLOCK, PORT_ROLE_CONNECT, PORT_SEND_WAIT,
+};
+#[cfg(any(test, feature = "unstable"))]
+use clean_slate_native_abi::port::{
+    PORT_OP_BIND_WAKE, PORT_OP_DISCONNECT, PORT_OP_POST, PORT_OP_RECV, PORT_ROLE_SERVE,
 };
 use clean_slate_native_abi::status::STATUS_EINVAL;
 use clean_slate_native_abi::work_set::{
     SYSCALL_NR_WORK_SET, WORK_SET_OP_CREATE, WORK_SET_OP_DESTROY, WORK_SET_OP_NOW,
     WORK_SET_OP_WAIT, WORK_SET_WAIT_NONBLOCK, WORK_SET_WAIT_WATCH,
 };
-use clean_slate_native_abi::{
-    ConnectionId, EventKind, PortEventRecord, PortRecvRecord, SYSCALL_NR_SERVICE_PORT,
-};
+#[cfg(any(test, feature = "unstable"))]
+use clean_slate_native_abi::{ConnectionId, PortRecvRecord};
+use clean_slate_native_abi::{EventKind, PortEventRecord, SYSCALL_NR_SERVICE_PORT};
 
 use crate::{Error, Syscalls};
 
@@ -69,6 +77,7 @@ pub enum Wait {
 }
 
 impl Wait {
+    /// Block until an event arrives, however long that takes.
     pub const FOREVER: Self = Self::Until(Deadline::NEVER);
 }
 
@@ -78,7 +87,10 @@ pub enum PortEvent {
     /// A frame the server posted.
     Frame(Frame),
     /// The server closed this connection; `reason` is the server's own code.
-    Disconnected { reason: u32 },
+    Disconnected {
+        /// The server's code for why.
+        reason: u32,
+    },
     /// The server instance exited.
     ServerGone,
 }
@@ -120,6 +132,7 @@ impl Connection {
         Self { raw }
     }
 
+    /// The connection id, for a call this client does not wrap.
     pub const fn raw(self) -> u64 {
         self.raw
     }
@@ -218,12 +231,14 @@ impl Connection {
     }
 }
 
-/// The serving end of a port: the caller's `SERVE` capability on it.
+/// The serving end of a port: the caller's `SERVE` capability on it (feature `unstable`).
+#[cfg(any(test, feature = "unstable"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Server {
     serve: u64,
 }
 
+#[cfg(any(test, feature = "unstable"))]
 impl Server {
     /// Finds the caller's serve capability for (`class`, `resource_id`).
     pub fn find<S: Syscalls>(
@@ -250,6 +265,7 @@ impl Server {
         Self { serve }
     }
 
+    /// The serve handle.
     pub const fn raw(self) -> u64 {
         self.serve
     }
@@ -355,6 +371,7 @@ impl WorkSet {
         Ok(Self { raw })
     }
 
+    /// The work set handle, for a wake binding this client does not wrap.
     pub const fn raw(self) -> u64 {
         self.raw
     }
@@ -418,6 +435,7 @@ impl WorkSet {
         }
     }
 
+    /// Destroys the work set; its bindings go with it.
     pub fn destroy<S: Syscalls>(self, sys: &mut S) -> Result<(), Error> {
         sys.call(
             SYSCALL_NR_WORK_SET,
