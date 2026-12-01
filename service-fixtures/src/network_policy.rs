@@ -168,15 +168,18 @@ pub const NETWORK_POLICIES: &[AppNetworkPolicy] = &[
     },
 ];
 
-/// The policy for `app` in `policies`, if it has one. [`APP_UNATTRIBUTED`] never has one.
+/// The policy for `app` in `policies`, if it has one. [`APP_UNATTRIBUTED`] never has one. A
+/// program a row's instance spawned (#478) has its own app, whose policy is its row's: the
+/// policy is per row, the identity per program.
 pub fn policy_for(
     policies: &'static [AppNetworkPolicy],
     app: u64,
 ) -> Option<&'static AppNetworkPolicy> {
-    if app == APP_UNATTRIBUTED {
+    let row = clean_slate_native_abi::spawn::app_row(app);
+    if row == APP_UNATTRIBUTED {
         return None;
     }
-    policies.iter().find(|policy| policy.app == app)
+    policies.iter().find(|policy| policy.app == row)
 }
 
 /// The production authorizer: each caller's app policy, against the launch resolver.
@@ -520,6 +523,28 @@ mod tests {
             );
         }
         assert!(policy_for(NETWORK_POLICIES, APP_UNATTRIBUTED).is_none());
+    }
+
+    /// #478: a program a row spawned is its own app, under its row's policy.
+    #[test]
+    fn a_spawned_programs_app_has_its_rows_policy() {
+        use clean_slate_native_abi::spawn::app_with_program;
+        for policy in NETWORK_POLICIES {
+            if policy.app == APP_SELF_TEST {
+                continue;
+            }
+            let program = app_with_program(policy.app, 2);
+            assert_ne!(program, policy.app);
+            assert_eq!(
+                policy_for(NETWORK_POLICIES, program).map(|found| found.app),
+                Some(policy.app)
+            );
+        }
+        assert!(policy_for(NETWORK_POLICIES, app_with_program(APP_UNATTRIBUTED, 2)).is_none());
+        assert_eq!(
+            policy_for(NETWORK_POLICIES, APP_SELF_TEST).map(|policy| policy.app),
+            Some(APP_SELF_TEST)
+        );
     }
 
     #[test]

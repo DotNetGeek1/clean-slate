@@ -9,8 +9,10 @@
 //!   connections and the bytes they moved, and names looked up with their lookup count (#408);
 //! - refusals: class, outcome, target, first and last seen, count. Those are the refusals the
 //!   kernel attributes to an app: a directory capability refusing a file (#409) and the network
-//!   policy refusing a destination (#221 stage E). Other capability denials name only a pid
-//!   and stay in the chain alone.
+//!   policy refusing a destination (#221 stage E); and a spawned program's capability refusals
+//!   (#478), which name only the program's pid and its program number, filed under the app
+//!   the kernel's launch record of that pid gave it, one entry per class and outcome. A row's
+//!   own capability denials name only a pid and stay in the chain alone.
 //!
 //! Each app has [`LEDGER_FILES_PER_APP`] files, [`LEDGER_DESTINATIONS_PER_APP`] destinations
 //! and [`LEDGER_REFUSALS_PER_APP`] refusals at most; a new entry in a full list replaces the
@@ -18,10 +20,17 @@
 //! [`LEDGER_MAX_APPS`] apps; a new app replaces the one seen longest ago, counted in
 //! [`LedgerIndex::apps_rolled`].
 //!
+//! A spawned program (#478) is an app of its own: its records carry the app word of its root
+//! row and its program number (`clean_slate_native_abi::spawn`), so it gets its own summary,
+//! which keeps the program's name next to the number ([`AppSummary::program_name`]): the
+//! program-table entry's name when the summary began. A row's own summary has no program.
+//!
 //! On disk ([`LEDGER_INDEX_NAME`] in the audit store) the index is a
 //! [`LEDGER_HEADER_BYTES`]-byte header naming the chain position it summarises (segment,
 //! records, head hash), then one [`LEDGER_APP_BLOCK_BYTES`]-byte block per app slot. See
-//! `ledger_store` for how it is kept in step with the chain.
+//! `ledger_store` for how it is kept in step with the chain. Version 2 (#478) added the program
+//! name to the block's head, in bytes that version 1 left zero; a version 1 index opens as it
+//! is, every block in it a row's, and is written back as version 2.
 
 use core::mem::offset_of;
 
@@ -34,6 +43,8 @@ use clean_slate_native_abi::ledger::{
     AppRow, DestinationRow, FileRow, RefusalRow, Seen, LEDGER_LOOKUP_NAME_BYTES,
 };
 use clean_slate_native_abi::object::FileAccess;
+use clean_slate_native_abi::spawn::{app_program, PROGRAM_NAME_MAX};
+use clean_slate_service_fixtures::native_programs::program_by_id;
 
 use crate::audit_reader::{decode_access, decode_file_refusal, AuditRecord};
 use crate::audit_store::{ChainHash, StoredRecord};
@@ -51,7 +62,10 @@ pub const LEDGER_REFUSALS_PER_APP: usize = 8;
 pub const LEDGER_INDEX_NAME: &[u8] = b"ledger.idx";
 /// The first eight bytes of the index.
 pub const LEDGER_INDEX_MAGIC: [u8; 8] = *b"CSLEDGR1";
-pub const LEDGER_INDEX_VERSION: u64 = 1;
+/// The version written. 2 (#478): program names in the block heads.
+pub const LEDGER_INDEX_VERSION: u64 = 2;
+/// The oldest version that still opens: 1, before program names.
+pub const LEDGER_INDEX_OLDEST_VERSION: u64 = 1;
 pub const LEDGER_HEADER_BYTES: usize = 128;
 pub const LEDGER_APP_BLOCK_BYTES: usize = 4096;
 /// The index's largest length on disk: a full ledger.
@@ -65,6 +79,10 @@ pub const fn ledger_index_bytes(apps: usize) -> usize {
 }
 
 const APP_HEAD_BYTES: usize = 128;
+/// In the block head: the program name's length, then the name.
+const PROGRAM_NAME_LEN_AT: usize = 88;
+const PROGRAM_NAME_AT: usize = 96;
+const _: () = assert!(PROGRAM_NAME_AT + PROGRAM_NAME_MAX == APP_HEAD_BYTES);
 const FILE_BYTES: usize = 80;
 const DESTINATION_BYTES: usize = 128;
 const REFUSAL_BYTES: usize = 80;
@@ -174,6 +192,9 @@ pub struct RefusalEntry {
     pub count: u64,
     pub first: Stamp,
     pub last: Stamp,
+    /// A spawned program's capability refusal (#478): `target` is 0, the entry counts every
+    /// refusal of `class` for `outcome`.
+    pub capability: bool,
 }
 
 impl LastSeen for FileEntry {
@@ -195,8 +216,12 @@ impl LastSeen for RefusalEntry {
 /// One app's summary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AppSummary {
-    /// The app (manifest row id); 0 for an empty slot.
+    /// The app word: the manifest row id, with the program number for a spawned program
+    /// (#478); 0 for an empty slot.
     pub app: u64,
+    /// The program's name, for a spawned program whose number named one when the summary began.
+    program_name: [u8; PROGRAM_NAME_MAX],
+    program_name_len: u8,
     pub first: Stamp,
     pub last: Stamp,
     files: [FileEntry; LEDGER_FILES_PER_APP],
@@ -242,6 +267,7 @@ const EMPTY_REFUSAL: RefusalEntry = RefusalEntry {
     count: 0,
     first: Stamp::ZERO,
     last: Stamp::ZERO,
+    capability: false,
 };
 
 impl Default for RefusalEntry {
@@ -253,6 +279,8 @@ impl Default for RefusalEntry {
 impl AppSummary {
     pub const EMPTY: Self = Self {
         app: 0,
+        program_name: [0; PROGRAM_NAME_MAX],
+        program_name_len: 0,
         first: Stamp::ZERO,
         last: Stamp::ZERO,
         files: [EMPTY_FILE; LEDGER_FILES_PER_APP],
@@ -265,6 +293,26 @@ impl AppSummary {
         destinations_rolled: 0,
         refusals_rolled: 0,
     };
+
+    /// A new summary for `app`. A spawned program's is named from the program table (#478);
+    /// a number the table does not have (a later image's program, or an installed package's
+    /// once #446 gives them numbers) leaves the name empty.
+    pub fn for_app(app: u64) -> Self {
+        let mut summary = Self { app, ..Self::EMPTY };
+        let program = app_program(app);
+        if let Some(entry) = (program != 0).then(|| program_by_id(program)).flatten() {
+            let name = entry.name.as_bytes();
+            let len = name.len().min(PROGRAM_NAME_MAX);
+            summary.program_name[..len].copy_from_slice(&name[..len]);
+            summary.program_name_len = len as u8;
+        }
+        summary
+    }
+
+    /// The spawned program's name (#478); empty for a row's own summary.
+    pub fn program_name(&self) -> &[u8] {
+        &self.program_name[..usize::from(self.program_name_len).min(PROGRAM_NAME_MAX)]
+    }
 
     pub fn files(&self) -> &[FileEntry] {
         &self.files[..self.file_count]
@@ -313,6 +361,9 @@ impl AppSummary {
         put(out, 64, self.files_rolled);
         put(out, 72, self.destinations_rolled);
         put(out, 80, self.refusals_rolled);
+        let name = self.program_name();
+        out[PROGRAM_NAME_LEN_AT] = name.len() as u8;
+        out[PROGRAM_NAME_AT..PROGRAM_NAME_AT + name.len()].copy_from_slice(name);
         for (index, file) in self.files().iter().enumerate() {
             let at = &mut out[FILES_AT + index * FILE_BYTES..][..FILE_BYTES];
             put(at, 0, file.object);
@@ -344,6 +395,7 @@ impl AppSummary {
             at[4..8].copy_from_slice(&refusal.rights.to_le_bytes());
             put(at, 8, refusal.target);
             put(at, 16, refusal.count);
+            at[24] = u8::from(refusal.capability);
             refusal.first.encode(&mut at[32..56]);
             refusal.last.encode(&mut at[56..80]);
         }
@@ -358,14 +410,20 @@ impl AppSummary {
         summary.file_count = usize::from(bytes[56]);
         summary.destination_count = usize::from(bytes[57]);
         summary.refusal_count = usize::from(bytes[58]);
+        let name_len = usize::from(bytes[PROGRAM_NAME_LEN_AT]);
         if summary.file_count > LEDGER_FILES_PER_APP
             || summary.destination_count > LEDGER_DESTINATIONS_PER_APP
             || summary.refusal_count > LEDGER_REFUSALS_PER_APP
             || (summary.app == 0
                 && (summary.file_count + summary.destination_count + summary.refusal_count) > 0)
+            || name_len > PROGRAM_NAME_MAX
+            || (name_len > 0 && app_program(summary.app) == 0)
         {
             return None;
         }
+        summary.program_name[..name_len]
+            .copy_from_slice(&bytes[PROGRAM_NAME_AT..PROGRAM_NAME_AT + name_len]);
+        summary.program_name_len = name_len as u8;
         summary.files_rolled = get(bytes, 64);
         summary.destinations_rolled = get(bytes, 72);
         summary.refusals_rolled = get(bytes, 80);
@@ -413,6 +471,7 @@ impl AppSummary {
                 count: get(at, 16),
                 first: Stamp::decode(&at[32..56]),
                 last: Stamp::decode(&at[56..80]),
+                capability: at[24] != 0,
             };
         }
         Some(summary)
@@ -471,6 +530,9 @@ struct PendingLookup {
     at: Stamp,
 }
 
+/// Spawned programs whose pid the index maps to their app at once (#478).
+pub const LEDGER_PROGRAM_PIDS: usize = 16;
+
 /// Every app's summary.
 #[derive(Clone, Debug)]
 pub struct LedgerIndex {
@@ -481,6 +543,12 @@ pub struct LedgerIndex {
     /// Slots changed since [`Self::take_dirty`] last ran.
     dirty: u32,
     pending: Option<PendingLookup>,
+    /// The spawned programs of boot `programs_boot` the kernel's launch records named, as
+    /// (pid, app word), oldest replaced first: a program's capability refusals name only its
+    /// pid. Pids are not reused within a boot; the map starts again with each boot's records.
+    programs: [(u64, u64); LEDGER_PROGRAM_PIDS],
+    next_program: usize,
+    programs_boot: u64,
 }
 
 const _: () = assert!(LEDGER_MAX_APPS <= 32);
@@ -499,6 +567,9 @@ impl LedgerIndex {
             apps_rolled: 0,
             dirty: 0,
             pending: None,
+            programs: [(0, 0); LEDGER_PROGRAM_PIDS],
+            next_program: 0,
+            programs_boot: 0,
         }
     }
 
@@ -512,6 +583,9 @@ impl LedgerIndex {
         self.app_count = 0;
         self.apps_rolled = 0;
         self.pending = None;
+        self.programs = [(0, 0); LEDGER_PROGRAM_PIDS];
+        self.next_program = 0;
+        self.programs_boot = 0;
         self.dirty = (1u64 << LEDGER_MAX_APPS).wrapping_sub(1) as u32;
     }
 
@@ -561,10 +635,7 @@ impl LedgerIndex {
                     self.apps_rolled = self.apps_rolled.saturating_add(1);
                     oldest(&self.apps[..self.app_count])
                 };
-                self.apps[slot] = AppSummary {
-                    app,
-                    ..AppSummary::EMPTY
-                };
+                self.apps[slot] = AppSummary::for_app(app);
                 slot
             }
         };
@@ -613,6 +684,27 @@ impl LedgerIndex {
         }
         if let Some((app, refusal)) = net_policy_refusal(event) {
             self.add_refusal(app, refusal, 1, at);
+            return;
+        }
+        if boot != self.programs_boot {
+            self.programs = [(0, 0); LEDGER_PROGRAM_PIDS];
+            self.next_program = 0;
+            self.programs_boot = boot;
+        }
+        if let Some((pid, app)) = program_launch(event) {
+            self.programs[self.next_program] = (pid, app);
+            self.next_program = (self.next_program + 1) % LEDGER_PROGRAM_PIDS;
+            return;
+        }
+        if let Some((pid, refusal, count)) = capability_refusal(event) {
+            let app = self
+                .programs
+                .iter()
+                .find(|(known, app)| *known == pid && *app != 0)
+                .map(|(_, app)| *app);
+            if let Some(app) = app {
+                self.add_refusal(app, refusal, count, at);
+            }
         }
     }
 
@@ -785,6 +877,7 @@ impl LedgerIndex {
                     && entry.target == refusal.target
                     && entry.outcome == refusal.outcome
                     && entry.mode == refusal.mode
+                    && entry.capability == refusal.capability
             },
             || RefusalEntry {
                 first: at,
@@ -825,6 +918,56 @@ fn net_policy_refusal(event: &[u8; AUDIT_EVENT_SIZE_BYTES]) -> Option<(u64, Refu
     ))
 }
 
+/// The program a record stamps (#478), 0 for none.
+fn program_of(event: &[u8; AUDIT_EVENT_SIZE_BYTES]) -> u16 {
+    let at = offset_of!(AuditEvent, program);
+    u16::from_le_bytes([event[at], event[at + 1]])
+}
+
+/// The kernel's launch record of a spawned program (#478): a grant by the kernel naming the
+/// child process, stamped with the child's program, its app word in `handle`. `(pid, app)`.
+fn program_launch(event: &[u8; AUDIT_EVENT_SIZE_BYTES]) -> Option<(u64, u64)> {
+    let record = AuditRecord::decode(event);
+    let program = program_of(event);
+    let app = word(event, offset_of!(AuditEvent, handle));
+    let launch = record.kind == AuditKind::Grant as u8
+        && record.actor == 0
+        && record.class == ResourceClass::ProcessControl as u8
+        && record.outcome == AuditOutcome::allowed()
+        && record.subject == record.resource_id
+        && program != 0
+        && app_program(app) == program;
+    launch.then_some((record.subject, app))
+}
+
+/// A denied or refused use by a spawned program (#478), other than the privacy ledger's own
+/// file and destination refusals: `(pid, entry, count)`. The entry keeps its class and outcome,
+/// not the handle or resource it named.
+fn capability_refusal(event: &[u8; AUDIT_EVENT_SIZE_BYTES]) -> Option<(u64, RefusalEntry, u64)> {
+    let record = AuditRecord::decode(event);
+    let refusal = record.kind == AuditKind::Authorize as u8
+        && record.outcome.tag != AuditOutcome::TAG_ALLOWED
+        && record.actor != 0
+        && program_of(event) != 0;
+    if !refusal {
+        return None;
+    }
+    let requested = offset_of!(AuditEvent, requested);
+    let mut rights = [0u8; 4];
+    rights.copy_from_slice(&event[requested..requested + 4]);
+    Some((
+        record.actor,
+        RefusalEntry {
+            class: record.class,
+            outcome: record.outcome,
+            rights: u32::from_le_bytes(rights),
+            capability: true,
+            ..RefusalEntry::default()
+        },
+        1,
+    ))
+}
+
 /// The index's header on disk.
 ///
 /// | Offset | Field |
@@ -861,8 +1004,9 @@ impl LedgerHeader {
     }
 
     pub fn decode(bytes: &[u8; LEDGER_HEADER_BYTES]) -> Option<Self> {
+        let version = get(bytes, 8);
         if bytes[..8] != LEDGER_INDEX_MAGIC
-            || get(bytes, 8) != LEDGER_INDEX_VERSION
+            || !(LEDGER_INDEX_OLDEST_VERSION..=LEDGER_INDEX_VERSION).contains(&version)
             || bytes[48..64].iter().any(|&b| b != 0)
             || bytes[96..].iter().any(|&b| b != 0)
         {
@@ -927,6 +1071,7 @@ impl RefusalEntry {
             count: u32::try_from(self.count).unwrap_or(u32::MAX),
             first: self.first.seen(),
             last: self.last.seen(),
+            capability: self.capability,
         }
     }
 }

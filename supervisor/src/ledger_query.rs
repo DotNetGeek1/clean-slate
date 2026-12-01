@@ -11,12 +11,13 @@ use clean_slate_native_abi::directory::{
     HOME_DIRECTORY_ID,
 };
 use clean_slate_native_abi::ledger::{
-    LedgerQuery, LedgerRequest, LedgerRow, LedgerStatus, PageEnd, Seen, LEDGER_FILE_NAME_BYTES,
-    LEDGER_FLAG_DOCUMENTS, LEDGER_FLAG_GONE, LEDGER_FLAG_NAME_UNREAD, LEDGER_PAGE_ROWS,
+    LedgerQuery, LedgerRequest, LedgerRow, LedgerStatus, PageEnd, ProgramRow, Seen,
+    LEDGER_FILE_NAME_BYTES, LEDGER_FLAG_DOCUMENTS, LEDGER_FLAG_GONE, LEDGER_FLAG_NAME_UNREAD,
+    LEDGER_PAGE_ROWS,
 };
 use clean_slate_native_abi::port::PORT_FRAME_BYTES;
 
-use crate::ledger::LedgerIndex;
+use crate::ledger::{AppSummary, LedgerIndex};
 
 type Frame = [u8; PORT_FRAME_BYTES];
 
@@ -133,9 +134,19 @@ pub fn answer(
             .apps()
             .iter()
             .filter(|app| listed(app.last.seen(), since));
-        return page(rows, request.cursor, index.apps_rolled, &mut post, |app| {
-            LedgerRow::App(app.row())
-        });
+        // #478: a spawned program's row comes after its name.
+        let named = |app: &AppSummary| {
+            (!app.program_name().is_empty())
+                .then(|| LedgerRow::Program(ProgramRow::new(app.app, app.program_name())))
+        };
+        return page_with(
+            rows,
+            request.cursor,
+            index.apps_rolled,
+            &mut post,
+            named,
+            |app| LedgerRow::App(app.row()),
+        );
     }
     let Some(app) = index.app(request.app) else {
         return post(&end(LedgerStatus::NoSuchApp, 0, 0, 0));
@@ -208,12 +219,30 @@ fn page<'a, T: 'a>(
     cursor: u32,
     rolled: u64,
     post: &mut impl FnMut(&Frame) -> bool,
+    row: impl FnMut(&T) -> LedgerRow,
+) -> bool {
+    page_with(rows, cursor, rolled, post, |_| None, row)
+}
+
+/// [`page`], posting the frame `before` gives (if any) ahead of each row. Those frames do not
+/// count towards the page.
+fn page_with<'a, T: 'a>(
+    rows: impl Iterator<Item = &'a T> + Clone,
+    cursor: u32,
+    rolled: u64,
+    post: &mut impl FnMut(&Frame) -> bool,
+    mut before: impl FnMut(&T) -> Option<LedgerRow>,
     mut row: impl FnMut(&T) -> LedgerRow,
 ) -> bool {
     let matching = rows.clone().count() as u32;
     let start = cursor.min(matching);
     let mut sent = 0;
     for entry in rows.skip(start as usize).take(LEDGER_PAGE_ROWS) {
+        if let Some(first) = before(entry) {
+            if !post(&first.encode()) {
+                return false;
+            }
+        }
         if !post(&row(entry).encode()) {
             return false;
         }
@@ -301,6 +330,45 @@ mod tests {
         };
         assert_eq!(row.object, HOME_FILE + 8);
         assert_eq!(row.name_flags, LEDGER_FLAG_NAME_UNREAD);
+    }
+
+    /// #478: a spawned program is listed as its own app, named, under its row.
+    #[test]
+    fn a_spawned_program_is_listed_after_its_name() {
+        use clean_slate_native_abi::spawn::app_with_program;
+        let hostile = app_with_program(SHELL, 2);
+        let mut index = LedgerIndex::new();
+        index.apply(&file(SHELL, HOME_FILE, FileAccess::Write, 1, 1), 0, 1);
+        index.apply(&net_refusal(hostile, tcp(1, 1), 2), 0, 1);
+        let apps = ask(
+            Some(&index),
+            LedgerRequest::new(LedgerQuery::Apps, 0),
+            &mut NoNames,
+        );
+        assert_eq!(apps.len(), 4);
+        assert!(matches!(apps[0], LedgerRow::App(row) if row.app == SHELL));
+        let LedgerRow::Program(program) = apps[1] else {
+            panic!("{:?}", apps[1])
+        };
+        assert_eq!((program.app, program.name()), (hostile, &b"hostile"[..]));
+        assert!(matches!(apps[2], LedgerRow::App(row) if row.app == hostile && row.refusals == 1));
+        assert_eq!(end_of(&apps).matching, 2, "names do not count as rows");
+        let refusals = ask(
+            Some(&index),
+            LedgerRequest::new(LedgerQuery::Refusals, hostile),
+            &mut NoNames,
+        );
+        assert_eq!(end_of(&refusals).matching, 1);
+        let shell = ask(
+            Some(&index),
+            LedgerRequest::new(LedgerQuery::Refusals, SHELL),
+            &mut NoNames,
+        );
+        assert_eq!(
+            end_of(&shell).matching,
+            0,
+            "the row's own lists stay its own"
+        );
     }
 
     #[test]

@@ -6,11 +6,12 @@ use std::vec::Vec;
 use clean_slate_capability::{NetDestination, NetTransport, ResourceClass};
 use clean_slate_graphics::geometry::Point;
 use clean_slate_native_abi::ledger::{
-    DestinationRow, FileRow, LedgerQuery, LedgerRequest, LedgerRow, LedgerStatus, PageEnd,
-    RefusalRow, Seen, LEDGER_FLAG_DOCUMENTS, LEDGER_FLAG_GONE,
+    AppRow, DestinationRow, FileRow, LedgerQuery, LedgerRequest, LedgerRow, LedgerStatus, PageEnd,
+    ProgramRow, RefusalRow, Seen, LEDGER_FLAG_DOCUMENTS, LEDGER_FLAG_GONE,
 };
 use clean_slate_native_abi::port::PORT_FRAME_BYTES;
 use clean_slate_native_abi::resources::ProcessName;
+use clean_slate_native_abi::spawn::app_with_program;
 use clean_slate_raster::{pixel_at, Canvas};
 use clean_slate_runtime::fake::FakeKernel;
 
@@ -471,13 +472,45 @@ fn the_ledger_is_asked_for_the_three_lists_of_the_rows_app() {
         end(2),
     ];
     let refusals = [LedgerRow::Refusal(refused(NOW)).encode(), end(1)];
-    sys.server_answer_frames(&[&files, &destinations, &refusals]);
+    // #478: then the apps listing, for the programs the row's processes spawned.
+    let hostile = app_with_program(SHELL, 2);
+    let apps = [
+        LedgerRow::App(AppRow {
+            app: SHELL,
+            ..AppRow::default()
+        })
+        .encode(),
+        LedgerRow::Program(ProgramRow::new(hostile, b"hostile")).encode(),
+        LedgerRow::App(AppRow {
+            app: hostile,
+            refusals: 3,
+            ..AppRow::default()
+        })
+        .encode(),
+        LedgerRow::App(AppRow {
+            app: app_with_program(0x5304, 1),
+            ..AppRow::default()
+        })
+        .encode(),
+        end(3),
+    ];
+    sys.server_answer_frames(&[&files, &destinations, &refusals, &apps]);
     let mut access = Access::new(subject());
     refresh_access(&mut sys, &mut access);
     assert_eq!(access.state(), AccessState::Shown);
     assert_eq!(access.counts(), (1, 2, 1));
     assert_eq!(access.totals(Section::Network), (2, 0));
     assert_eq!(access.destinations()[0].destination, tcp(4001));
+    let [(program, name)] = access.programs() else {
+        panic!("{:?}", access.programs())
+    };
+    assert_eq!((program.app, program.refusals), (hostile, 3));
+    assert_eq!(name.name(), b"hostile");
+    let lines: Vec<Line<'_>> = access.lines().collect();
+    assert_eq!(lines[lines.len() - 2], Line::ProgramsTitle);
+    let cells = access_cells(lines[lines.len() - 1], Some(NOW));
+    assert_eq!(cells[0].as_str(), "  nsh > hostile");
+    assert_eq!(cells[2].as_str(), "3x rf");
     let asked: Vec<(LedgerQuery, u64)> = sys
         .server_answered()
         .iter()
@@ -492,6 +525,7 @@ fn the_ledger_is_asked_for_the_three_lists_of_the_rows_app() {
             (LedgerQuery::Files, SHELL),
             (LedgerQuery::Destinations, SHELL),
             (LedgerQuery::Refusals, SHELL),
+            (LedgerQuery::Apps, 0),
         ]
     );
 }

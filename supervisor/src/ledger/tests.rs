@@ -347,4 +347,133 @@ fn a_header_round_trips_and_junk_is_refused() {
     let mut junk = bytes;
     junk[40] = LEDGER_MAX_APPS as u8 + 1;
     assert_eq!(LedgerHeader::decode(&junk), None);
+    // Version 1, before program names, still opens; a version from the future does not.
+    let mut old = bytes;
+    old[8] = 1;
+    assert_eq!(LedgerHeader::decode(&old), Some(header));
+    for version in [0, LEDGER_INDEX_VERSION + 1] {
+        let mut other = bytes;
+        other[8..16].copy_from_slice(&version.to_le_bytes());
+        assert_eq!(LedgerHeader::decode(&other), None, "version {version}");
+    }
+}
+
+/// #478: a spawned program's records make a summary of its own, named, which round-trips
+/// through its block; the row's own summary is untouched.
+#[test]
+fn a_spawned_program_has_its_own_named_summary() {
+    use clean_slate_native_abi::spawn::app_with_program;
+    let hostile = app_with_program(SHELL, 2);
+    let mut index = LedgerIndex::new();
+    index.apply(&file(SHELL, HOME_FILE, FileAccess::Write, 1, 10), 0, 1);
+    index.apply(&file_refusal(hostile, 0x4E0001, 11), 0, 1);
+    index.apply(&file_refusal(hostile, 0x4E0001, 12), 0, 1);
+    let shell = index.app(SHELL).unwrap();
+    assert!(shell.program_name().is_empty());
+    assert!(shell.refusals().is_empty());
+    let program = *index.app(hostile).unwrap();
+    assert_eq!(program.program_name(), b"hostile");
+    let [refusal] = program.refusals() else {
+        panic!("{:?}", program.refusals())
+    };
+    assert_eq!(refusal.count, 2);
+    let mut block = [0u8; LEDGER_APP_BLOCK_BYTES];
+    program.encode(&mut block);
+    assert_eq!(AppSummary::decode(&block), Some(program));
+    // A name on a row's block, or one too long, is not a block the index writes.
+    let mut named_row = [0u8; LEDGER_APP_BLOCK_BYTES];
+    shell.encode(&mut named_row);
+    named_row[PROGRAM_NAME_LEN_AT] = 1;
+    assert_eq!(AppSummary::decode(&named_row), None);
+    block[PROGRAM_NAME_LEN_AT] = PROGRAM_NAME_MAX as u8 + 1;
+    assert_eq!(AppSummary::decode(&block), None);
+    // A number the program table does not have is kept, unnamed.
+    let unknown = AppSummary::for_app(app_with_program(SHELL, 0x7000));
+    assert!(unknown.program_name().is_empty());
+}
+
+/// The kernel's launch record of a program (as `native_spawn::launch_event` writes it).
+fn launch(pid: u64, app: u64) -> [u8; 64] {
+    let mut event = AuditEvent::new(
+        AuditKind::Grant,
+        HolderId::KERNEL,
+        ResourceRef::process(pid, 0),
+        Rights::empty(),
+    )
+    .with_subject(HolderId(pid))
+    .with_program(clean_slate_native_abi::spawn::app_program(app));
+    event.handle = app;
+    bytes_of(&event)
+}
+
+fn denied_use(pid: u64, program: u16, class: ResourceClass, error: CapabilityError) -> [u8; 64] {
+    bytes_of(
+        &AuditEvent::new(
+            AuditKind::Authorize,
+            HolderId(pid),
+            ResourceRef {
+                class,
+                id: 0x10007,
+                instance_generation: 0,
+            },
+            Rights::READ,
+        )
+        .with_result(Err(error))
+        .with_program(program),
+    )
+}
+
+/// #478: a spawned program's capability refusals are filed under the app its launch record
+/// named, one entry per class and outcome; a row's own denials stay out of the ledger.
+#[test]
+fn a_programs_capability_refusals_are_filed_under_its_launch_records_app() {
+    use clean_slate_native_abi::spawn::app_with_program;
+    let hostile = app_with_program(SHELL, 2);
+    let mut index = LedgerIndex::new();
+    // Before its launch record, a pid is nobody's.
+    index.apply(
+        &denied_use(9, 2, ResourceClass::Console, CapabilityError::InvalidHandle),
+        0,
+        1,
+    );
+    assert!(index.apps().is_empty());
+    index.apply(&launch(9, hostile), 0, 1);
+    for _ in 0..3 {
+        index.apply(
+            &denied_use(9, 2, ResourceClass::Console, CapabilityError::InvalidHandle),
+            0,
+            1,
+        );
+    }
+    index.apply(
+        &denied_use(9, 2, ResourceClass::Ledger, CapabilityError::InvalidHandle),
+        0,
+        1,
+    );
+    // A row's process (no program) is not filed.
+    index.apply(
+        &denied_use(6, 0, ResourceClass::Console, CapabilityError::InvalidHandle),
+        0,
+        1,
+    );
+    let summary = *index.app(hostile).expect("the program's summary");
+    assert_eq!(summary.program_name(), b"hostile");
+    let refusals = summary.refusals();
+    assert_eq!(refusals.len(), 2);
+    assert!(refusals
+        .iter()
+        .all(|refusal| refusal.capability && refusal.target == 0));
+    assert_eq!(refusals[0].count, 3);
+    assert_eq!(refusals[0].class, ResourceClass::Console as u8);
+    assert_eq!(index.apps().len(), 1);
+    // The next boot's pid 9 is another process.
+    index.apply(
+        &denied_use(9, 2, ResourceClass::Console, CapabilityError::InvalidHandle),
+        0,
+        2,
+    );
+    assert_eq!(index.app(hostile).unwrap().refusals()[0].count, 3);
+    let mut block = [0u8; LEDGER_APP_BLOCK_BYTES];
+    summary.encode(&mut block);
+    assert_eq!(AppSummary::decode(&block), Some(summary));
 }

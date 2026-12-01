@@ -191,3 +191,62 @@ fn the_index_is_written_every_few_drains_while_records_come() {
         .after_drain(&mut sys, &mut boot1.index, boot1.chain.header(), true)
         .unwrap());
 }
+
+/// #478: a store written before program identity (a version 1 index, records with zero bytes
+/// where the program number now is), as the audit service of that time left it after one drain
+/// of [`boot_one_records`]. Both files are that service's bytes, kept in `fixtures/`.
+const PRE_IDENTITY_LOG: &[u8] = include_bytes!("fixtures/pre-identity-audit.log");
+const PRE_IDENTITY_INDEX: &[u8] = include_bytes!("fixtures/pre-identity-ledger.idx");
+
+#[test]
+fn a_store_from_before_program_identity_opens_as_it_is_and_takes_programs() {
+    let mut sys = store_kernel();
+    for (name, bytes) in [
+        (AUDIT_LOG_NAME, PRE_IDENTITY_LOG),
+        (LEDGER_INDEX_NAME, PRE_IDENTITY_INDEX),
+    ] {
+        let entry = DIRECTORY.create(&mut sys, name).unwrap();
+        entry.object.write_at(&mut sys, 0, bytes).unwrap();
+        DIRECTORY
+            .set_len(&mut sys, entry.slot, bytes.len() as u64)
+            .unwrap();
+        entry.object.commit(&mut sys).unwrap();
+    }
+    assert_eq!(
+        u64::from_le_bytes(PRE_IDENTITY_INDEX[8..16].try_into().unwrap()),
+        1
+    );
+    let (chain, report) = AuditStore::open(&mut sys, DIRECTORY).expect("chain");
+    assert_eq!((report.verified, report.log_damage), (4, None));
+    let mut index = LedgerIndex::new();
+    let (_, source) = LedgerStore::open(&mut sys, DIRECTORY, chain.header(), &mut index).unwrap();
+    assert_eq!(
+        source,
+        LedgerSource::Index,
+        "the old index is used, not rebuilt"
+    );
+    let mut expected = LedgerIndex::new();
+    expected.apply_kept(&boot_one_records(), |_| true, Some(1_000_000), 1);
+    assert_eq!(index.apps(), expected.apps());
+    assert!(index.apps().iter().all(|app| app.program_name().is_empty()));
+
+    // The next boot appends a program's records to the old chain and index.
+    let mut boot2 = Service::boot(&mut sys);
+    assert_eq!(boot2.source, LedgerSource::Index);
+    let hostile = clean_slate_native_abi::spawn::app_with_program(SHELL, 2);
+    boot2.drain(&mut sys, &[net_refusal(hostile, tcp(9, 1), 5)], true);
+    let mut again = LedgerIndex::new();
+    let (chain, _) = AuditStore::open(&mut sys, DIRECTORY).expect("chain");
+    let (_, source) = LedgerStore::open(&mut sys, DIRECTORY, chain.header(), &mut again).unwrap();
+    assert_eq!(source, LedgerSource::Index);
+    assert_eq!(again.app(hostile).unwrap().program_name(), b"hostile");
+    assert_eq!(again.app(SHELL), expected.app(SHELL));
+    let entry = DIRECTORY.open(&mut sys, LEDGER_INDEX_NAME).unwrap();
+    let mut header = [0u8; LEDGER_HEADER_BYTES];
+    entry.object.read_at(&mut sys, 0, &mut header).unwrap();
+    assert_eq!(
+        u64::from_le_bytes(header[8..16].try_into().unwrap()),
+        crate::ledger::LEDGER_INDEX_VERSION,
+        "written back as the current version"
+    );
+}

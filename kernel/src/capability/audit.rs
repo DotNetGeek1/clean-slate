@@ -77,6 +77,12 @@ fn audit_timestamp_ns() -> u64 {
 /// (or [`record_decision`]); `audit_coverage` tests hold that.
 pub(crate) fn record(mut event: AuditEvent) {
     event.timestamp_ns = audit_timestamp_ns();
+    // #478: a record charged to a spawned program names the program, from the kernel's spawn
+    // record alone.
+    #[cfg(clean_slate_native_spawn)]
+    {
+        event.program = crate::service::native_spawn::child_program(event.charged_holder().0);
+    }
     let class = event.class;
     let log = unsafe { audit_log_mut() };
     let (Recorded::Stored(sequence) | Recorded::Merged(sequence)) = log.record_event(event);

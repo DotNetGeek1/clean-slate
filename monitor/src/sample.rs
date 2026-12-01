@@ -94,6 +94,10 @@ pub fn refresh_access<S: Syscalls>(sys: &mut S, access: &mut Access) {
             let end = ledger.each(sys, query, app, 0, deadline, |row| access.push(row))?;
             access.end(section, end);
         }
+        // #478: the programs the row's processes spawned, which are apps of their own.
+        ledger.each(sys, LedgerQuery::Apps, 0, 0, deadline, |row| {
+            access.push_listed(row)
+        })?;
         Ok(())
     });
     let _ = ledger.connection().close(sys, 0);

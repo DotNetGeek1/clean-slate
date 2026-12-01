@@ -221,6 +221,11 @@ impl NetDestination {
 /// into this record (see [`crate::BoundedAuditLog`]); on a service launch record (a grant
 /// naming the launched process) it is the slot allowance the manifest row gave the instance,
 /// 0 for the default quota; otherwise 0.
+///
+/// `program` (#478) is the spawned native program the charged holder is, as the kernel's spawn
+/// record names it (the program number of `clean_slate_native_abi::spawn`), or 0 for a manifest
+/// row's instance, a Linux process or the kernel. Records written before it existed have 0
+/// there (the bytes were padding, always zero), so an old record reads as "no program".
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AuditEvent {
@@ -235,7 +240,8 @@ pub struct AuditEvent {
     pub kind: AuditKind,
     pub depth: u8,
     pub outcome: AuditOutcome,
-    pub _pad: [u8; 3],
+    pub _pad: u8,
+    pub program: u16,
     pub count: u32,
 }
 
@@ -322,7 +328,8 @@ impl AuditEvent {
             kind,
             depth: 0,
             outcome: AuditOutcome::allowed(),
-            _pad: [0; 3],
+            _pad: 0,
+            program: 0,
             count: 0,
         }
     }
@@ -356,6 +363,13 @@ impl AuditEvent {
 
     pub fn with_depth(mut self, depth: u8) -> Self {
         self.depth = depth;
+        self
+    }
+
+    /// Names the spawned program the charged holder is (#478). Only the kernel sets it, from
+    /// its own spawn record.
+    pub fn with_program(mut self, program: u16) -> Self {
+        self.program = program;
         self
     }
 
@@ -497,6 +511,10 @@ pub fn format_audit_line(event: &AuditEvent, f: &mut impl core::fmt::Write) -> c
     if event.count != 0 {
         f.write_str(" count=")?;
         write_u64(u64::from(event.count), f)?;
+    }
+    if event.program != 0 {
+        f.write_str(" program=")?;
+        write_u64(u64::from(event.program), f)?;
     }
     f.write_str(" t=")?;
     write_u64(event.timestamp_ns, f)

@@ -9,8 +9,14 @@
 //! a caller without the spawn grant, is refused and audited ([`PolicyRefusal::GrantNotHeld`]),
 //! so a child can never hold more than the process that started it, however deep.
 //!
-//! A child counts as its root row's app: its network client grant is attributed to that row,
-//! so the row's per-app network policy (#221 stage E) is the child's too.
+//! A child counts as its root row's app for policy: its network client grant falls under that
+//! row's per-app network policy (#221 stage E). Its identity is its own (#478): the kernel
+//! attributes it to the app word of its root row and its program number
+//! (`clean_slate_native_abi::spawn::app_with_program`), whatever grants it holds, so the network
+//! service's per-app tables, the file and network ledger records and every audit record charged
+//! to it ([`child_program`]) name the program as well as the row. Only this table says which
+//! program a process is: the number comes from the program-table entry the kernel launched,
+//! never from the caller or the child.
 //!
 //! Lifetimes: a child's end (exit trap, fault, or `STOP`) is recorded for its parent, which
 //! reads it once with `WAIT`. When any process is torn down, every child it started that is
@@ -19,7 +25,8 @@
 
 use clean_slate_capability::{AuditEvent, AuditKind, HolderId, PolicyRefusal, ResourceRef, Rights};
 use clean_slate_native_abi::spawn::{
-    validate_argv, ChildHandle, ChildStatus, SpawnGrants, PROGRAM_NAME_MAX, SPAWN_ARGV_MAX_BYTES,
+    app_row, app_with_program, validate_argv, ChildHandle, ChildStatus, SpawnGrants,
+    PROGRAM_NAME_MAX, SPAWN_ARGV_MAX_BYTES,
 };
 use clean_slate_service_fixtures::manifest::Grant;
 
@@ -108,12 +115,29 @@ pub(crate) fn refusal_event(
     .with_count(usize::try_from(missing.bits()).unwrap_or(usize::MAX))
 }
 
+/// The audit record of a started program (#478), like a service's launch record: the kernel
+/// granting the child process its launch, with the child's app word (its row and program) in
+/// `handle`, which a launch names no capability with. The audit service maps the child's pid to
+/// that app with it, so the ledger can file the program's capability refusals under it.
+pub(crate) fn launch_event(pid: u64, app: u64) -> AuditEvent {
+    let mut event = AuditEvent::new(
+        AuditKind::Grant,
+        HolderId::KERNEL,
+        ResourceRef::process(pid, 0),
+        Rights::empty(),
+    )
+    .with_subject(HolderId(pid));
+    event.handle = app;
+    event
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ChildRecord<W> {
     pub(crate) parent: u64,
     pub(crate) handle: ChildHandle,
     pub(crate) grants: SpawnGrants,
-    /// The manifest row the child counts as (its root ancestor's).
+    /// The child's app word: the manifest row it counts as (its root ancestor's) and its own
+    /// program number (#478).
     pub(crate) app: u64,
     pub(crate) status: ChildStatus,
     pub(crate) wake: Option<(W, u32)>,
@@ -297,8 +321,17 @@ impl StartRequest {
     }
 }
 
+/// The app word a child started by a caller of app `parent_app` runs as (#478): the caller's
+/// row, and the started program's own number. A program a spawned program starts is the new
+/// program under the same row, not a program of a program.
+pub(crate) const fn child_app_for(parent_app: u64, program: u16) -> u64 {
+    app_with_program(app_row(parent_app), program)
+}
+
 #[cfg(clean_slate_native_spawn)]
-pub(crate) use kernel::{child_app, handle_syscall, on_process_ended, teardown_children_of};
+pub(crate) use kernel::{
+    child_app, child_program, handle_syscall, on_process_ended, teardown_children_of,
+};
 
 /// The live kernel side: the global table, the syscall, the launch and the teardown hooks.
 #[cfg(clean_slate_native_spawn)]
@@ -335,9 +368,16 @@ mod kernel {
         without_interrupts(|| f(unsafe { &mut *CHILDREN.get() }))
     }
 
-    /// The row a running spawned child counts as (#409: its file accesses are that app's).
+    /// The app word of a running spawned child: its row and its program (#409: its file
+    /// accesses are that app's; #478).
     pub(crate) fn child_app(pid: u64) -> Option<u64> {
         with_children(|children| children.running_child(pid)).map(|(_, app)| app)
+    }
+
+    /// The program number of `holder` when it is a running spawned child, else 0: what the
+    /// audit log stamps on every record charged to it (#478).
+    pub(crate) fn child_program(holder: u64) -> u16 {
+        child_app(holder).map_or(0, clean_slate_native_abi::spawn::app_program)
     }
 
     pub(crate) fn handle_syscall(frame: &mut SyscallContext) {
@@ -440,13 +480,20 @@ mod kernel {
         };
         let (instance_grants, count) = instance_grants_for(requested);
         let controller = unsafe { service_lifecycle_controller_mut() };
-        let granted = controller.apply_child_grants(pid, app, &instance_grants[..count]);
+        let child = child_app_for(app, program.id);
+        // Grants under the row (its policy); then the child's own app word, which replaces the
+        // row the network client grant attributed, for a child with or without that grant.
+        let granted = controller
+            .apply_child_grants(pid, app_row(app), &instance_grants[..count])
+            .and_then(|()| crate::service::net_app::attribute(pid, child));
         let inserted = granted.and_then(|()| {
-            with_children(|children| children.insert(caller, pid, requested, app))
+            with_children(|children| children.insert(caller, pid, requested, child))
                 .map_err(|_| "child table full")
         });
         match inserted {
             Ok(handle) => {
+                // Recorded once the table knows the child, so the record names its program.
+                crate::capability::audit::record(launch_event(pid, child));
                 kernel_log_fmt(format_args!(
                     "[SPWN] start program={} pid={pid} parent={caller} grants={:#x}\n",
                     program.name,
@@ -752,6 +799,31 @@ mod tests {
             clean_slate_capability::AuditOutcome::refused(PolicyRefusal::GrantNotHeld)
         );
         assert_eq!(u64::from(event.count), SpawnGrants::NETWORK_CLIENT.bits());
+    }
+
+    /// #478: a child is its row and its own program; a program another program started is
+    /// that program under the same row.
+    #[test]
+    fn a_childs_app_is_its_root_row_and_its_own_program() {
+        use clean_slate_native_abi::spawn::app_program;
+        let hostile = child_app_for(0x5400, 2);
+        assert_eq!((app_row(hostile), app_program(hostile)), (0x5400, 2));
+        let grandchild = child_app_for(hostile, 1);
+        assert_eq!((app_row(grandchild), app_program(grandchild)), (0x5400, 1));
+        let launch = launch_event(20, hostile);
+        assert_eq!(
+            (launch.kind, launch.actor),
+            (AuditKind::Grant, HolderId::KERNEL)
+        );
+        assert_eq!((launch.subject, launch.resource_id), (HolderId(20), 20));
+        assert_eq!(launch.handle, hostile);
+        assert!(launch.is_allowed());
+        let mut table = ChildTable::<u8>::new();
+        table.insert(10, 20, SpawnGrants::CONSOLE, hostile).unwrap();
+        assert_eq!(
+            table.running_child(20),
+            Some((SpawnGrants::CONSOLE, hostile))
+        );
     }
 
     #[test]
