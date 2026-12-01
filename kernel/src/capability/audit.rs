@@ -78,8 +78,13 @@ fn audit_timestamp_ns() -> u64 {
 /// Marks a budget principal that is an app row, not a holder (pids stay far below it).
 const ROW_PRINCIPAL: u64 = 1 << 63;
 
-/// Row instances by row: `(pid, row)`, one per row, replaced when the row restarts.
+/// Row instances by row: `(pid, row)`, one per row, replaced when the row restarts and freed
+/// when the registry releases the instance.
 const ROW_INSTANCES: usize = 32;
+// Every row the controller can hold, and every process the registry can hold, has a slot, so
+// the instance table is never full (#504).
+const _: () = assert!(crate::limits::SERVICE_REGISTRY_CAPACITY <= ROW_INSTANCES);
+const _: () = assert!(crate::limits::PROCESS_REGISTRY_CAPACITY <= ROW_INSTANCES);
 /// Processes forked from a row's process tree: `(pid, row)`. One slot per process the registry
 /// can hold, and a slot is held from the fork until the registry releases the process
 /// ([`forget_member`]), so every live fork has one and none is ever pushed out (#504 M-1).
@@ -103,14 +108,17 @@ impl RowMembers {
         }
     }
 
-    fn add_instance(&mut self, pid: u64, row: u64) {
+    /// `pid` is `row`'s instance. Fails, changing nothing, only when every slot is held, which
+    /// the assertions on [`ROW_INSTANCES`] rule out.
+    fn add_instance(&mut self, pid: u64, row: u64) -> Result<(), ()> {
         let slot = self
             .instances
             .iter()
             .position(|(_, known)| *known == row)
             .or_else(|| self.instances.iter().position(|(known, _)| *known == 0))
-            .unwrap_or(0);
+            .ok_or(())?;
         self.instances[slot] = (pid, row);
+        Ok(())
     }
 
     /// `child` counts against `row` as a descendant. Fails only when every slot is held.
@@ -160,7 +168,12 @@ fn with_row_members<R>(f: impl FnOnce(&mut RowMembers) -> R) -> R {
 /// count against the row's budget, as its instance's.
 #[cfg_attr(not(clean_slate_system_init), allow(dead_code))]
 pub(crate) fn register_row_instance(pid: u64, row: u64) {
-    with_row_members(|members| members.add_instance(pid, row));
+    if with_row_members(|members| members.add_instance(pid, row)).is_err() {
+        // Never overwrite another row's instance: this one counts against its own budget.
+        kernel_log_fmt(format_args!(
+            "[AUD ] FAIL row table full: pid={pid} row={row:#x} charged to itself\n"
+        ));
+    }
 }
 
 /// A Linux `fork` of `parent` made `child` (#504): when the parent belongs to a row, the child
@@ -176,9 +189,17 @@ pub(crate) fn register_fork(parent: u64, child: u64) -> Result<(), ()> {
 }
 
 /// The process registry released `pid` (#504 M-1): it is no member of any row now. Called
-/// after its teardown, so the records its teardown wrote still counted against its row.
+/// after its teardown, so the records its teardown wrote still counted against its row. A
+/// record written about `pid` after this (a late paste or access report naming a client that
+/// has closed) is charged to `pid` itself, under its own budget, not its row's.
 pub(crate) fn forget_member(pid: u64) {
     with_row_members(|members| members.forget(pid));
+}
+
+/// The process registry was emptied (a self-test or boot reset, which also restarts pid and
+/// generation numbering): no process is a member of any row (#504).
+pub(crate) fn forget_all_members() {
+    with_row_members(|members| *members = RowMembers::new());
 }
 
 /// The row `pid` belongs to, and whether it is a descendant of the row's instance.

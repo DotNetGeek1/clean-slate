@@ -960,6 +960,10 @@ fn lane_of(event: &AuditEvent) -> usize {
 /// Whether a refusal record is a handle walk's (#504): one naming no resource, or a summary of
 /// such refusals, whose `resource_id` is the last handle tried ([`AUDIT_FLAG_HANDLE_RANGE`]),
 /// not a resource.
+///
+/// An invalid- or stale-handle refusal whose resource really is id 0 (the audit capability,
+/// `Audit` class id 0) cannot be told from one naming nothing: it is taken as a walk and may
+/// be summarised as a handle range of its operation and reason.
 fn is_walk(event: &AuditEvent) -> bool {
     event.flags & AUDIT_FLAG_HANDLE_RANGE != 0 || !names_its_resource(event)
 }
