@@ -32,6 +32,9 @@ pub(crate) const IA32_EFER_MSR: u32 = 0xc000_0080;
 pub(crate) const IA32_STAR_MSR: u32 = 0xc000_0081;
 pub(crate) const IA32_LSTAR_MSR: u32 = 0xc000_0082;
 pub(crate) const IA32_FMASK_MSR: u32 = 0xc000_0084;
+/// The FS segment base. The kernel uses no FS-relative addressing; see
+/// `process::personality` for who may change it (#508).
+pub(crate) const IA32_FS_BASE_MSR: u32 = 0xc000_0100;
 pub(crate) const IA32_EFER_SCE: u64 = 1;
 /// Without it bit 63 of every paging entry is reserved, so any `NO_EXECUTE`
 /// entry takes a reserved-bit #PF instead of enforcing no-execute.
@@ -54,6 +57,9 @@ const CPUID_STRUCTURED_EBX_SMEP: u32 = 1 << 7;
 const CPUID_STRUCTURED_EBX_SMAP: u32 = 1 << 20;
 const CPUID_STRUCTURED_ECX_UMIP: u32 = 1 << 2;
 pub(crate) const CR4_UMIP: u64 = 1 << 11;
+/// Lets CPL3 run `rdfsbase`/`wrfsbase`/`rdgsbase`/`wrgsbase`; the kernel keeps it clear so
+/// only the kernel writes the FS base (#508).
+pub(crate) const CR4_FSGSBASE: u64 = 1 << 16;
 pub(crate) const CR4_SMEP: u64 = 1 << 20;
 pub(crate) const CR4_SMAP: u64 = 1 << 21;
 pub(crate) const RFLAGS_TRAP_FLAG_BIT: u64 = 8;
@@ -136,10 +142,11 @@ pub(crate) const fn guard_support_from_cpuid(
     }
 }
 
-/// CR4 with SMEP, SMAP and UMIP set where `support` allows. SMAP relies on every kernel access
-/// to user memory going through `mm::user_access`.
+/// CR4 with SMEP, SMAP and UMIP set where `support` allows, and FSGSBASE clear whatever
+/// firmware left. SMAP relies on every kernel access to user memory going through
+/// `mm::user_access`.
 pub(crate) const fn cr4_with_guards(cr4: u64, support: GuardSupport) -> u64 {
-    let mut value = cr4;
+    let mut value = cr4 & !CR4_FSGSBASE;
     if support.smep {
         value |= CR4_SMEP;
     }
@@ -246,6 +253,28 @@ mod tests {
             umip: false,
         };
         assert_eq!(cr4_with_guards(base, none), base);
+    }
+
+    #[test]
+    fn cr4_guards_clear_fsgsbase_so_user_code_cannot_write_the_fs_base() {
+        assert_eq!(CR4_FSGSBASE, 0x1_0000);
+        let all = GuardSupport {
+            smep: true,
+            smap: true,
+            umip: true,
+        };
+        let none = GuardSupport {
+            smep: false,
+            smap: false,
+            umip: false,
+        };
+        let base = 0x620;
+        assert_eq!(cr4_with_guards(base | CR4_FSGSBASE, none), base);
+        assert_eq!(
+            cr4_with_guards(base | CR4_FSGSBASE, all),
+            base | CR4_SMEP | CR4_SMAP | CR4_UMIP
+        );
+        assert_eq!(IA32_FS_BASE_MSR, 0xc000_0100);
     }
 
     #[test]

@@ -9,7 +9,7 @@
 //! [`current_execution_personality`] so overlapping native/Linux syscall
 //! numbers (e.g. native `READ_U64 = 1` vs Linux `write = 1`) stay unambiguous.
 
-use core::sync::atomic::{AtomicPtr, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 use clean_slate_service_lifecycle::InstanceGeneration;
 
@@ -103,6 +103,14 @@ pub(crate) fn current_execution_personality() -> Result<ExecutionPersonality, &'
 /// With no table registered each call does nothing: then no process of another personality
 /// exists, so there is no per-process state to restore, no restartable wait of its own to
 /// complete and no waiter to wake.
+///
+/// **FS base (#508).** Every user thread runs with the FS base its process should have: 0 for
+/// a native process, never a value left by another thread. Boot clears `IA32_FS_BASE` on each
+/// CPU and keeps CR4.FSGSBASE clear (`arch::x86_64::cpu::enable_kernel_guards`), so user code
+/// cannot write it, and no generic kernel code writes it. Only a registered personality may:
+/// its `user_dispatch` must then load the dispatched process's own base on every user
+/// dispatch, 0 for a native one (the Linux personality's `apply_fs_base_for_process` does).
+/// Without a table the base stays 0, which [`on_user_dispatch`] checks once.
 pub(crate) struct PersonalityHooks {
     /// A user thread of `pid` (live instance `generation`) is about to run: make its
     /// per-process CPU state live. Called on every user dispatch, native ones included.
@@ -142,7 +150,27 @@ fn personality_hooks() -> Option<&'static PersonalityHooks> {
 pub(crate) fn on_user_dispatch(pid: u64, generation: InstanceGeneration) {
     if let Some(hooks) = personality_hooks() {
         (hooks.user_dispatch)(pid, generation);
+    } else if !FS_BASE_CHECKED.swap(true, Ordering::Relaxed) {
+        check_native_fs_base(pid);
     }
+}
+
+/// Set once the first hook-less user dispatch has checked the FS base.
+static FS_BASE_CHECKED: AtomicBool = AtomicBool::new(false);
+
+/// The FS base rule above, checked at the first user dispatch of a kernel without a
+/// personality table: a nonzero base means something wrote it, and the kernel stops.
+fn check_native_fs_base(pid: u64) {
+    let fs_base = crate::arch::x86_64::msr::read_msr(crate::arch::x86_64::IA32_FS_BASE_MSR);
+    if fs_base != 0 {
+        crate::diagnostics::log::kernel_log_fmt(format_args!(
+            "[FAIL] native user dispatch pid={pid} fs-base={fs_base:#x}, expected 0\n"
+        ));
+        crate::diagnostics::qemu::fatal_kernel_error("FS base was not 0 at a native dispatch");
+    }
+    crate::diagnostics::log::kernel_log_fmt(format_args!(
+        "[KERN] first user dispatch pid={pid} fs-base=0x0 personality-hooks=none\n"
+    ));
 }
 
 /// See [`PersonalityHooks::restartable_wait_resumed`].
