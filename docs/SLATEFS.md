@@ -1,6 +1,6 @@
-# SlateFS — native, temporal, capability-scoped filesystem
+# SlateFS — vision, principles and later capabilities
 
-**Status:** Proposed architectural specification; not an implemented filesystem  
+**Status:** Long-term vision and rationale; not the FS1–FS3 implementation contract. See [SlateFS core](SLATEFS-CORE.md) for the selected design, concrete format, ordering and build gates.  
 **Date:** 2026-12-01  
 **Working name:** SlateFS  
 **Scope:** Clean-Slate native persistent storage
@@ -13,18 +13,18 @@ The central idea is that a file is an independently identifiable object; its nam
 
 Separate five concerns: physical storage (where bytes reside), logical identity (which object), organisation (folders and collections), discovery (finding authorised information) and authority (who may see, change, version, restore or erase it).
 
-**Core invariants:**
+**Product invariants (core and later stages):**
 
-- Persistent system-owned files MUST have mandatory bounded history.
-- User-owned data MUST have independently configurable history and privacy controls, including history purge and permanent deletion.
-- Atomic transactions and crash recovery MUST work even when retained history is disabled.
-- Current revocations, privacy restrictions and permanent deletions MUST survive data rollback.
+- Persistent system-owned files have mandatory bounded history.
+- User-owned data should have independently configurable history and privacy controls, including history purge and permanent deletion.
+- Atomic transactions and crash recovery should work even when retained history is disabled.
+- Current revocations, privacy restrictions and permanent deletions must survive **software** data rollback (restore, repair, branch switch); protection against replaying the whole disk requires an independent trusted anchor.
 - No ambient global namespace, global search, or raw-block authority for ordinary apps.
 - Native storage is handle-relative, outside the kernel, local-first, event-driven and bounded.
 - Identity, content hashes, search results and saved queries do not grant authority.
-- Every supported guarantee MUST have measurable acceptance evidence; do not claim unimplemented erasure, integrity, performance or recovery properties.
+- Every supported guarantee should have measurable acceptance evidence; do not claim unimplemented erasure, integrity, performance or recovery properties.
 
-**MUST**, **MUST NOT** and **SHOULD** specify target behaviour. Engine selection, on-disk encodings, numeric retention defaults and wire identifiers remain subject to FS0 review. This proposal synthesises prior art with Clean-Slate's architecture; it is not a claim that versioned, semantic or capability-oriented storage is individually novel.
+This vision describes target behaviour after the relevant stages; [the core spec](SLATEFS-CORE.md) makes the FS1–FS3 implementation decisions. Do not expand the first stage to meet future features. This proposal synthesises prior art with Clean-Slate's architecture; it is not a claim that versioned, semantic or capability-oriented storage is individually novel.
 
 ## 2. Current foundation and migration pressure
 
@@ -52,32 +52,21 @@ Keep [#462](https://github.com/DotNetGeek1/clean-slate/issues/462) and [#463](ht
 ## 3. Service boundaries
 
 ```text
-Native apps           Linux personality       Windows personality
-       |               scoped path view        scoped path view
-       +------------------------+----------------------+
-                                |
-                     Capability-bearing IPC
-                                |
-                    SlateFS userspace service
-                +---------------------------------+
-                | Object / namespace API          |
-                | Transactions / named roots      |
-                | Retention and policy            |
-                | Metadata indexes / change feed  |
-                | Allocation, extent I/O, CoW     |
-                +---------------------------------+
-                        |                   |
-                 Block contract       Authorised event feed
-                        |                   |
-                Driver domain         Search, repair, audit
-                VirtIO / NVMe          (isolated services)
+Native apps                      scoped personality paths (later)
+       |                              |
+       +--------------+---------------+
+                      |
+          Capability-bearing IPC
+                      |
+          SlateFS userspace service
+          Object / namespace / transaction engine
+                      |
+          Block contract / isolated driver
+                      |
+             VirtIO / NVMe
 ```
 
-The kernel provides capabilities, IPC/shared buffers, scheduling, device isolation and bounded I/O primitives. It MUST NOT own filesystem naming, allocation, indexing, parsing, merging, versioning or retention policy. Only the designated storage/driver service receives raw block authority. The service consumes attested caller identity and scope, not claims supplied by the app. Trust boundaries and restart semantics must be explicit.
-
-Transport-independent engine code must be host-testable through the existing block contract. Real hardware and QEMU traverse the same persistence path. Use interrupt-driven completion, cancellable blocking waits and bounded queues; no busy-spin or continuous polling to detect storage completion or changes. Budget CPU, buffers, cache, transactions and subscriptions, with back-pressure.
-
-Complex extractors, full-text/AI search, merge helpers, replication and repair policies are isolated services with narrow grants. Their failure must not corrupt the filesystem or prevent ordinary storage. No mandatory network, cloud account or telemetry.
+The kernel provides capabilities, attested caller context, IPC/shared buffers, scheduling and device isolation. Storage policy remains a userspace responsibility. The core begins with the existing synchronous block interface for host tests, with queued completions and shared-buffer ownership a distinct block-layer workstream before FS3 convergence. No polling or busy-spin. Later discovery, full-text extraction, repair, merge and replication run in separate budgeted services receiving scoped events and handles. No mandatory cloud account, remote search or telemetry.
 
 ## 4. Object identity, namespace and metadata
 
@@ -89,11 +78,11 @@ Three kinds of identity are intentionally separate.
 | Revision identity | Immutable version of an object's record and content mapping |
 | Content identity | Cryptographic digest of canonical bytes or chunks; not a grant or object owner |
 
-Identical bytes can belong to separate objects with different histories, ownership and permissions. Copy normally creates a new object ID; rename/move preserves it. Replacement of a destination must never redirect a stale destination grant to the replacement object. IDs/epochs MUST NOT be reused across delete/recreate, restart, rollback, migration or branches within the identity domain. Use durable non-rollback allocation or an equivalent uniqueness scheme. References bind to an authorised view as well as object incarnation. Guessing IDs or hashes must not expose existence or content.
+Identical bytes can belong to separate objects with different histories, ownership and permissions. Copy normally creates a new object ID; rename/move preserves it. Replacement of a destination must never redirect a stale destination grant to the replacement object. IDs/epochs should not be reused across delete/recreate, restart, rollback, migration or branches within the identity domain. The volume-wide object/extent ID high-water resides in the current security tree and is published atomically with data; every dataset and future branch allocates from it. References bind to an authorised view as well as object incarnation. Guessing IDs or hashes must not expose existence or content.
 
 An object record conceptually includes identity, kind, name/parent edge, current revision, logical length, extent root, creation/modification information, trusted storage class, effective policy and typed attributes. A durable commit sequence orders events even without valid wall-clock time. Mark unknown wall time rather than inventing precise dates.
 
-Native folders remain real, acyclic, handle-relative trees with unique names in one parent. No parent escape or global path lookup. Logical collections can reference one object from multiple views without creating duplicate payloads or additional grants. Specify Unicode validation, normalisation/collation, case handling, maximum name/depth and personality mapping before format freeze. Candidate native name limit: 255 UTF-8 bytes, case-preserving rather than silent lossy conversion. Legacy names and collisions need predictable handling.
+Native folders remain real, acyclic, handle-relative trees with unique names in one parent. No parent escape or global path lookup. Logical collections can reference one object from multiple views without creating duplicate payloads or additional grants. Core chooses NFC UTF-8, case-preserving and case-sensitive native names up to 255 bytes after normalisation, with legacy name conversion conflicts reported rather than silently replacing names. Legacy names and collisions need predictable handling.
 
 ## 5. Commit graph: Git principles, filesystem semantics
 
@@ -107,8 +96,8 @@ Native folders remain real, acyclic, handle-relative trees with unique names in 
 | Branch | Independently writable authorised dataset view |
 | Diff | Changes to identities, directory edges, properties/content |
 | Revert | New transaction restoring selected permitted state |
-| Merge | Explicit integration with conflict detection |
-| Push/pull | Future authorised incremental replication |
+| Merge (future) | Explicit integration with conflict detection |
+| Push/pull (future) | Authorised incremental replication |
 
 Distinct concepts:
 
@@ -129,54 +118,17 @@ Consider a 1 GiB file whose 4 KiB region changes. The new revision references un
 
 ### 5.1 Durability and isolation
 
-Start with a serialized commit coordinator and concurrent consistent reads; expand concurrency after measuring contention. For each transaction:
+The core uses a single transaction coordinator and two alternating selectors. Each selector carries the data, security, free-space and deferred-free roots at one generation. Write new data and metadata, flush, publish the inactive selector, flush, then acknowledge. Mount selects a coherent pair, never mixing roots across crash selectors. A logical restore is a new commit under today's security root and allocator, not a selector rewind. See [core sections 3–6](SLATEFS-CORE.md#3-disk-geometry-and-format-v1) for format, validation, recovery, failed-I/O reconciliation and deferred reuse.
 
-1. Validate scope, handles, policy, revisions, quotas and reserved space.
-2. Allocate changed extents/nodes without overwriting blocks reachable from current/recovery roots, retained snapshots or live branches.
-3. Write immutable data, updated metadata/index/allocation roots and the commit descriptor with integrity checks.
-4. Flush data and metadata according to the block contract.
-5. Publish the next independently checksummed root selector/generation using the documented device atomicity model; flush publication.
-6. Acknowledge durable success and publish committed change notifications only after durability is established.
+## 6. Scalable storage and sharing
 
-Readers observe one consistent generation, not mixed index/metadata or half a rename. Distinguish accepted/staged writes from committed/durable writes. Specify visibility, close, flush/fsync and transaction abort semantics before encoding the ABI; compatibility personalities must not claim stronger durability than the underlying contract. A timeout or lost service reply may mean that a commit succeeded: reconcile ambiguous outcomes using idempotent operation IDs and durable outcome lookup, not blind repetition of non-idempotent creates, moves or purges.
+The core decision is a paged extent-based CoW B+ tree. Objects, child names, logical extent mappings and security records use typed ordered keys. A free-extent tree and one-generation deferred-free list handle allocation without reference counting in FS1–FS3. Nodes are 4 KiB, self-describing, context-bound and protected by both in-block CRC and parent pointer checksum/generation; selectors are one logical sector. The actual layouts and limits live in the [core spec](SLATEFS-CORE.md).
 
-Mount selects a coherent verified root under the supported crash model. An acknowledged transaction must survive the specified crash/reboot tests. Distinguish older-root recovery from silent data loss caused by subsequent corruption; report explicitly. Unsupported and corrupt formats fail closed, never auto-format. Document block sizes, torn-sector assumptions and flush/FUA behaviour. A dishonest device can violate durability; do not claim a guarantee outside the tested device contract.
+Demand-loaded pages, range I/O, indexed known-name lookup and bounded memory eliminate v4's whole-store rewrites. Future retained roots share unchanged immutable extents. Sharing is scoped: no unrestricted global dedup across owners, privacy boundaries or encryption domains. Retention pruning separates live roots from ancestry so historical metadata never forces all prior payloads to persist. Quotas and protected checkpoint budgets become functional with history support.
 
-## 6. Scalable storage engine
+Compression, coalesced extents, recloning and concurrent multi-writer transactions are later measurement-driven optimisations. Checksums detect corruption; repair needs a trustworthy alternate copy.
 
-Preferred FS0 candidate: a paged, extent-based CoW engine using reusable balanced B+ trees. Compare with radix, log-structured and hash-index designs under representative workloads rather than freezing an unmeasured implementation. Avoid whole-file blob/delta packing as typical Git workloads differ from desktop databases, VMs and large media.
-
-| Logical structure | Purpose |
-|---|---|
-| Object ID/epoch -> record | Metadata lookup |
-| Parent ID + name -> child ID | Indexed directory lookup/list |
-| Revision + logical offset -> extent | Range reads/writes, sparse files |
-| Attribute + typed value + scope -> object IDs | Efficient authorised metadata discovery |
-| Free/allocated extent -> state | Safe allocation and reclaim/accounting |
-| Branch/checkpoint -> root | Named states |
-| Commit sequence -> changes | Incremental indexing, history, repair |
-
-Requirements:
-
-- 64-bit logical offsets and file sizes with checked arithmetic. Stream files larger than available RAM, sparse holes and bounded range I/O, without requiring whole-file buffers.
-- Demand-loaded metadata/data pages, bounded cache and dirty buffers; mount must not read all payloads.
-- Incremental CoW updates to changed extents and affected tree paths, not rewriting unrelated objects or the full namespace. Measure fragmentation, locality and write amplification.
-- Indexed known-name lookup and paginated directory/query enumeration; cost must not scale by scanning unrelated objects. Subtree authorisation/quota checks must likewise avoid whole-volume scans.
-- Versioned, typed, endian-explicit metadata with well-defined bounds and feature compatibility. Candidate page size 4 KiB; evaluate logical sectors and physical alignment.
-- Integrity checks for context/type/identity/location and data as appropriate. CRC detects accidental corruption; cryptographic hashes or authentication can protect stronger integrity models. Detection alone is not repair; recovering corrupted data requires a healthy trustworthy copy.
-- Concurrent readers, explicit writer isolation, revision/head conflict detection, atomic rename and replacement, defined append, truncate, unlink and open-handle semantics. No silent lost writes.
-- Reserve space for metadata, recovery and mandatory checkpoints. Refuse mutations before capacity exhaustion violates invariants. Never silently delete a protected recovery checkpoint.
-- Provide a read-only volume inspector, verifier, scrub/recovery utility and deterministic diagnostics. Normal mount reads roots/required metadata; full scrub is a separate operation.
-
-### 6.1 Reclamation, quotas and sharing
-
-Free extents only when no eligible retained root, current/recovery root, active branch or transaction can reference them. Use checked crash-consistent reference accounting or bounded reachability collection; prove no premature reuse, double-free or permanent leaks when collection restarts.
-
-Separate retained live roots from ancestry descriptors. Pruned or redacted revisions may leave an opaque gap or compacted non-sensitive lineage boundary; APIs must report unavailable history. An immutable commit graph must not prevent targeted forgetting, and a digest of sensitive predictable plaintext can itself be disclosive.
-
-Track live bytes, history bytes, branch pins, pending allocations and reclaimable space separately. Quota each dataset/app and bound GC work. Honour pin/expiry policy and recovery reserve before admitting new writes. Compression and recloning can be evaluated later. No unrestricted cross-user, cross-privacy or cross-encryption-domain deduplication: shared extents must not create existence/timing/quota side channels or defeat selective erasure.
-
-## 7. History policy: mandatory system history, user choice
+## 7. History policy: mandatory system history, user choice (later implementation)
 
 **History is a policy, not an obligation for user-owned data. History on persistent system-owned files is mandatory.**
 
@@ -197,21 +149,21 @@ These are composable policy axes, not fixed binary flags. A time-and-count polic
 
 ### 7.2 System-owned files — protected mandatory history
 
-All persistent system-owned recoverable state (system packages, drivers, OS/service configuration, platform-owned settings and update/repair state) MUST be history-tracked. Each committed mutation has lineage, including creation, replacement, rename and deletion.
+All persistent system-owned recoverable state (system packages, drivers, OS/service configuration, platform-owned settings and update/repair state) is subject to mandatory history. Each committed mutation has lineage, including creation, replacement, rename and deletion.
 
-- Ordinary user settings, native apps and legacy apps MUST NOT disable or purge this history.
+- Ordinary user settings, native apps and legacy apps should not disable or purge this history.
 - Mandatory does not mean infinite: a trusted, bounded system retention policy may expire ordinary revisions. Preserve current, last-known-good and explicitly protected recovery checkpoints, reserving capacity before updates/repair candidates are accepted.
 - If a required checkpoint cannot be retained, fail the dependent operation with explicit diagnostics; don't quietly drop it.
 - Package retirement, maintenance and administrative lifecycle operations may reclaim obsolete system-owned payload under a narrow, recorded policy. The system must retain relevant recovery history according to its floor.
-- Separate system, user and app-owned data into independently scoped datasets. A system rollback MUST NOT revert unrelated personal data or user consent.
+- Separate system, user and app-owned data into independently scoped datasets. A system rollback should not revert unrelated personal data or user consent.
 - Disposable scratch, caches and nonpersistent buffers are explicitly classified outside recoverable system state. Do not allow moving a required configuration into such a class to circumvent its history.
 - Security secrets and forward-only security records (section 9) require mandatory attributable lifecycle transitions, but revoked/expired secret material must not survive as recoverable historical plaintext. They are not ordinary versioned system files.
 
-Define trusted classification authority, immutable mandatory floors and bounded system retention during FS0. The distinction prevents either a loophole for turning off OS history or a loophole for secretly archiving private user documents as system files.
+The core encodes dataset class now; enforce mandatory revision retention after package/install-from-disk ownership exists. The production system-storage cutover depends on that gate. The audit/security dataset is distinct: bounded audit retention with no recoverable file revision history. This avoids secretly archiving private user documents as system-owned files.
 
 ### 7.3 User controls
 
-The UI and API MUST allow authorised users to:
+The UI and API should allow authorised users to:
 
 1. Disable future recording without changing existing permitted history.
 2. Purge existing historical revisions while keeping current contents, independently of future recording.
@@ -239,69 +191,35 @@ System/                     mandatory history (protected)
   Recovery/
 ```
 
-A Git worktree illustrates avoiding duplicate history and overhead. Detecting a repository may present an option, but MUST NOT silently switch it off: Git does not protect all ignored, untracked or uncommitted files. Apps can request policies for their own state; only authorised user policy can enable broader retention, indexing or backup. Repeat operations and build outputs should not accumulate needless retained data.
+A Git worktree illustrates avoiding duplicate history and overhead. Detecting a repository may present an option, but should not silently switch it off: Git does not protect all ignored, untracked or uncommitted files. Apps can request policies for their own state; only authorised user policy can enable broader retention, indexing or backup. Repeat operations and build outputs should not accumulate needless retained data.
 
 ### 7.4 No-history storage is still transactional
 
-Temporary CoW blocks and fallback roots remain necessary for crash consistency when history is disabled. They must not become retained, searchable or recoverable user-facing revisions and are reclaimed when safe. A branch, saved query or checkpoint MUST NOT covertly pin a restricted historical revision. Explicitly define checkpoint coverage: exclude restricted data and report it, or fail if complete coverage is required. History-off data must not reappear merely because another object's historical root was retained.
+Temporary CoW blocks and fallback roots remain necessary for crash consistency when history is disabled. They must not become retained, searchable or recoverable user-facing revisions and are reclaimed when safe. A branch, saved query or checkpoint should not covertly pin a restricted historical revision. Explicitly define checkpoint coverage: exclude restricted data and report it, or fail if complete coverage is required. History-off data must not reappear merely because another object's historical root was retained.
 
 History, content search, metadata discovery, backup, replication and security audit are independent policy axes. The private preset combines restrictions, but never misrepresents the security guarantees or the existence of external copies.
 
-## 8. Permanent deletion and cryptographic erasure
+## 8. Permanent deletion and cryptographic erasure (later)
 
-Three distinct operations:
+Distinguish ordinary namespace removal, logical purge (inaccessible and cannot be restored through the managed system), verified cryptographic erasure (keys sanitised under a validated encryption model) and physical reclamation. The latter is not proof that every flash cell was erased. TRIM or overwriting logical blocks cannot justify a secure-delete claim.
 
-| Action | Result |
-|---|---|
-| Delete | Remove the current object/name; recovery only where policy permits |
-| Purge history | Make selected previous revisions unrecoverable within managed scope, keep current content |
-| Permanent delete | Remove current object and all selected managed historical occurrences; revoke affected access |
+**Decision:** extent, not revision, is the unit of encryption. Each immutable extent has one random key, wrapped by the dataset key. The keys belong to the **current security tree**, not the historical data tree. A purged revision loses access; destroy keys only for extents no longer reachable by any permitted live or retained root. Unchanged extents still legitimately shared with a live file remain readable there. A purge cannot erase another authorised live file merely because bytes are identical.
 
-Do not describe unlink, retention expiry or TRIM as secure erase. A user deleting medical records may require that they cannot be discovered or restored anywhere in Clean-Slate's managed storage, not simply removed from a folder.
+The key table is logically current-only; it is physically CoW for atomic root publication. Old recovery copies of wrapped keys and other metadata can survive on media, so removing a key record alone is logical revocation, not verified cryptographic sanitisation. Strong erasure requires verified destruction of relevant recoverable key copies/wrapping material, encrypted-before-persistence storage, protected entropy and a reviewed key lifecycle. Core provides the extent-key layout and encrypted test path, not a production privacy guarantee.
 
-### 8.1 Explicit guarantees
+Permanent removal later covers managed snapshots/branches, indexes, extracted content, thumbnails, caches and sensitive provenance. Show explicitly scoped references and seek destructive confirmation before purge. Persist the fence in the security tree alongside the relevant data mutation; after acknowledgement, current or historical queries and restore tools deny access. Resume interrupted cleanup idempotently, with eventual extent reclaim. Independent copies, external backup and plaintext from before migration remain outside the promise; disclose these limits. Minimum necessary audit events can survive without recoverable confidential content.
 
-Report separate levels:
-
-- **Namespace removal:** no longer in current namespace.
-- **Logical purge complete:** current/retained access denied, managed references and derivatives invalidated, recovery cannot resurrect data.
-- **Cryptographic erasure verified:** under a documented encryption and key-management model, required keys and recoverable copies have been sanitised so target plaintext recovery is infeasible.
-- **Physical reclamation:** obsolete extents may be reused. Discard/TRIM is not proof of physical erasure.
-
-SSD wear levelling, mapping and overprovisioning mean logical overwriting alone is unreliable for targeted physical erasure. Design encryption from FS0 for a stronger selective-erasure guarantee: encrypt target data **before persistence**, use reviewed authenticated encryption and randomness, and separate key/erasure domains (file/revision/dataset) under a reviewed hierarchy. A single surviving full-volume key is not enough to erase one revision. Key destruction must account for wrapped copies, backups, derivation/recovery keys, swap, crash dumps, buffer lifecycle and controller trust. Never promise erasure for data that escaped the encrypted boundary or was previously written in plaintext.
-
-If eligible live/historical revisions share extents, erasing one must not make unrelated authorised data unreadable. Restrict sharing across erasure boundaries or securely migrate/re-encrypt remaining live data under a reviewed protocol. No global dedup by default.
-
-History purge must consider managed snapshots, branches, indexes, extracted text, embeddings, thumbnails, cached copies, names, attributes, content hashes and provenance. Minimised security events may remain if required, but must not retain the filename or sensitive content/metadata. An independent copy legitimately made by an application, external disk or remote backup can be outside local authority; disclose limitations and propagate erasure only to authorised managed replicas with confirmation. Do not claim to delete external or unknown data.
-
-### 8.2 Crash-safe purge
-
-Illustrative state machine:
-
-1. Authorise exact scope, preview affected history and references, confirm irreversible action, reserve resources and allocate durable operation ID.
-2. Fence further reads, writes, restores, branch pins, export, and subscriptions for targets; invalidate in-flight derived access.
-3. Record a durable monotonic purge intent in the security plane. Recovery must enforce it before any access to older data roots.
-4. Remove/redact affected live and historical references, invalidate derived data and capabilities. For cryptographic erasure, complete reviewed key sanitisation and validation.
-5. Record durable completion and report actual guarantee level, residual external limits and pending physical reclaim; collect obsolete extents safely.
-
-Crash at any phase must not make a completed purge reversible. Before completion, resume idempotently and fail closed for affected objects. Revalidate stale handles, cursors and subscriptions. Every mount, branch, query, restore and recovery/inspection tool must respect purge fences. Offline raw-media resistance is a separate cryptographic threat model.
+The [core key decision](SLATEFS-CORE.md#5-key-choice-and-threat-model) resolves CoW sharing now without prematurely claiming secure erasure.
 
 ## 9. Non-rollback security plane
 
-Data roots cannot be the sole source of authority. Maintain independently recoverable forward-only security state, or a mechanism with equivalent semantics:
+Keep **one commit point**, not independently published security and data planes. Both roots, along with allocator state, are published in one alternating superblock. The security tree holds the current identities/high-water, dataset classes, revocations/purge fences, wrapped extent keys and forward-only events. It is never included in a retained checkpoint or branch.
 
-- durable grants/revocations, policy and identity allocation;
-- permanent deletion/redaction records and key revocations;
-- security generation/trusted activation information;
-- minimal attributable security transitions.
+Crash recovery selects one complete committed pair of roots. A later logical restore creates a new generation using eligible older data with current security; no security root rewind, no stale capability revived, no deleted identity reused, no revoked key restored. New branches allocate from the same volume-wide high-water. If the latest authoritative security state is unavailable, fail closed.
 
-Current security dominates historical content. An older generation or cloned view cannot re-grant a revoked capability, re-enable erased history, reuse a deleted identity or expose a destroyed key. Restore permitted content as a new transaction, with fresh authorisation. For example, if a user purges medical records today and tomorrow rolls back a faulty system update, the records MUST NOT return.
+This defends against **software rollback** and supported crash recovery, not arbitrary raw-media replay. A separately stored root or log on the very same disk does not defend against replay of the entire device; that requires an independently trusted anchor. See [core publication](SLATEFS-CORE.md#6-allocation-and-single-publication) and [#487](https://github.com/DotNetGeek1/clean-slate/issues/487).
 
-Specify publication ordering and failure recovery between security and data planes. If security state cannot be recovered, affected reads/restore fail closed rather than using permissive historical policy. [#487](https://github.com/DotNetGeek1/clean-slate/issues/487) is a dependency for persistent grants and rollback-safe retention.
-
-A separate ledger on the same disk alone does **not** defeat an attacker rolling back the entire raw disk image. Resistance to full-media replay requires an independently trusted anchor (e.g. appropriate hardware-backed monotonic/authenticated state); define and test the threat model. Early implementation can promise logical purge under supported service/crash recovery only, not cryptographic or offline physical erasure until proven.
-
-## 10. Capability-native discovery
+## 10. Capability-native discovery (later)
 
 The filesystem must be designed for discovery, not just lookup of known paths. Separate metadata query, historical query, content search, folder listing and content read rights. A scope can bind an explicit object set, subtree or dataset/view; it does not include the caller's whole machine. Query results reference authorised objects; only an explicit broker/file picker capability decision can grant additional access.
 
@@ -313,7 +231,7 @@ Maintain authoritative exact/prefix/range/tag indexes transactionally with objec
 
 A query cannot reveal inaccessible names, metadata, counts, comparisons, autocomplete, ranking, content excerpts, hashes, thumbnails, history or changes. Use scoped index partition/traversal plus per-result validation. Avoid obvious cross-domain timing/resource leaks and document residual side channels. Recheck scope on move, revoke, policy and branch changes.
 
-### 10.2 Smart collections and live queries
+### 10.2 Smart collections and live queries (later)
 
 Logical collections are saved predicates, not duplicated files or authority grants. Folders remain available; a file can appear in many views according to policy. Example conceptual syntax (not an ABI):
 
@@ -338,11 +256,13 @@ Record facts the storage service can attest: app/domain identity, commit sequenc
 
 Separate recoverable version history, scoped change/provenance data and independently governed security/audit events. Do not turn the privacy ledger into a hidden archive of private filenames, content or metadata. Bound retention and resources, represent audit gaps honestly, and restrict historical queries/relationships using current grants. A required purge audit record can retain minimal operation/outcome/sequence and opaque identifiers as needed, not recoverable sensitive information.
 
+FS3 derives committed mutation attribution from one ordered commit-summary feed with kernel-attested app identity; existing attested read accounting remains separate. Retire the table-diff paths during migration, use resumable cursors/gap indicators, and classify audit storage explicitly as bounded, non-versioned security/audit state.
+
 M18 can correlate recent permitted system changes with dependency and behavioural evidence. Version history makes diagnosis and restoration possible; a change preceding a failure does not alone prove causation.
 
-## 12. Checkpoints, branches, updates and repair
+## 12. Checkpoints, branches, updates and repair (later)
 
-Use independently versionable datasets (system, per-app, user data, explicitly disposable workspaces) instead of mandatory whole-volume rollback.
+Use independently versionable datasets (system, per-app, user data, explicitly disposable workspaces) instead of mandatory whole-volume rollback. Historical authority follows current placement plus the history right, not the old pathname. For deletions, use a deleted-children record on the deletion parent under current grant and history right; purged records expose no historical contents. Restore requires fresh current write/create authority at its destination, source history authority, and a new transaction.
 
 System update workflow:
 
@@ -357,117 +277,43 @@ Filesystem branching alone is not process/VM sandboxing. Do not allow a branch w
 
 Other uses: safe private app migrations, development experiments, non-destructive edits, individual file recovery and future opt-in sync. Initial promotion may support only fast-forward or expected-base activation. Later merge uses an authorised merge base, compares identities and directory/metadata/extent changes, detects concurrent edits/name conflicts and demands explicit resolution. Arbitrary binary files and databases need application-specific merge policy. No silent last-writer-wins. Repair engine must not roll back current user policy/revocations or access private user data without scope.
 
-## 13. Native API, desktop and compatibility
+## 13. Native UX and compatibility (later)
 
-Illustrative call shapes, not frozen wire signatures:
+FS3 defines the core native service ABI in [SlateFS core](SLATEFS-CORE.md#7-native-service-and-abi-convergence). Longer-term desktop and SDK features include smart collections, timeline/preview/diff/restore, policy controls showing inherited settings, protected mandatory system-history indicator, recovery checkpoint health and explicit destructive confirmation/erasure status. No query grants broader authority than the selected resource.
 
-```text
-open_folder(grant, child_name)
-open_file(grant, child_name_or_authorised_id)
-read_at(handle, offset, buffer)
-begin_transaction(scope, expected_head)
-write_at(tx, handle, offset, data)
-commit(tx, operation_id) -> durable_sequence | error
-query(scope, predicate, cursor) -> page
-subscribe(scope, predicate, after_sequence)
-get_effective_policy(handle)
-set_policy(scope, policy, expected_revision)
-list_revisions(history_grant, object, cursor)
-pin_checkpoint(scope, name)
-create_branch(scope, checkpoint)
-compare(scope, first_revision, second_revision)
-restore(scope, revision, expected_head)
-preview_purge(scope, selection)
-purge(scope, confirmed_preview, operation_id)
-```
+Personalities project scoped path views; core FS3 converges only existing adapters and native APIs. New Linux breadth, Windows compatibility, broad external filesystem adapters and arbitrary legacy file mapping are outside the initial scope. A projected path never confers ambient native authority.
 
-Version, bound and validate native messages at service/client boundaries, with no raw pointers; use quota-accounted shared buffers. Define distinct error results for stale identity, wrong view, permission denied, policy conflict, insufficient capacity, revision unavailable, purge pending, I/O failure and unsupported features.
+## 14. Format and migration
 
-Desktop/shell: traditional folder tree and optional smart collections, file Properties panel with effective/inherited history and independent indexing/backup controls, timeline with available/pruned/redacted revisions and scope, preview/diff/restore, destructive purge confirmation and actual achieved erasure status, mandatory-system-history indicator and protected checkpoint health/space. System picker/open-with grants only authorised selected resources.
+See [core format and migration](SLATEFS-CORE.md#8-fs3-migration-ownership-and-one-ledger). The v4 source stays intact until offline copy/verify/cutover succeeds. Preserve object bytes, identities, names, permissions, app-private state and audit separation; do not invent earlier history. Fixed-id name tables are retired at FS3; map legacy fixed launch grants explicitly to actual native folders/datasets and remove kernel id-range authorisation after conversion. Existing app state becomes app-owned folders, audit storage a separate non-versioned security/audit dataset. Unknown or corrupt media is never auto-formatted.
 
-Linux/Windows personalities expose ordinary scoped paths through the same native engine. Support necessary ordinary file/seek/read/write/list/rename/locking/sync semantics, eventually links and mmap where compatibility demands, without turning the native platform into a global POSIX tree. Reject unsupported flags explicitly; legacy access cannot bypass retention or security. Handle semantics on move/unlink/branch switch must be defined.
+## 15. Implementation milestones
 
-Use isolated adapters for external FAT/exFAT/NTFS/ext-family interoperability when needed, with advertised limitations; these volumes must not be presented as having SlateFS guarantees. The standard EFI boot partition remains separate.
+The near-term goal is deliberately small and buildable. [SlateFS core](SLATEFS-CORE.md) is the reviewable FS1–FS3 contract; it contains the frozen-candidate choices, format, ABI and concrete lanes. FS0 is a short design review of that contract, not an open-ended research milestone.
 
-## 14. Format and migration requirements
-
-Before committing a byte layout, review magic/version/geometry and optional/required features, volume identity, independent redundant root selectors, immutable node/extent encodings and checksums, coherent allocation/commit metadata, scoped indexes, history/branch registry, security-plane integration and crash ordering. Explicit little-endian or documented canonical encoding, checked bounds and no Rust struct layout serialisation. Refuse unknown required features/invalid extents/namespace cycles; read-only inspector/recovery with no policy bypass.
-
-Migration from v4 MUST preserve bytes, IDs/epochs where representable, directory topology/names, reserved system identities, app/private state and audit-policy separation. Version initial existing state as baseline; no fictitious pre-migration history. Classify trusted system/user ownership and apply policy. Do not discard or invent data.
-
-Preflight space, geometry, source version and integrity. Prefer a copy/verify/publish or export/import path if in-place migration cannot safely retain the original. Fault-inject every conversion boundary: outcome is readable old store or fully verified new store, never destructive partial conversion. Never format unrecognised or corrupt media. Document older-reader refusal and prevent obsolete software as a rollback path that bypasses security state.
-
-## 15. Phased implementation and milestones
-
-Proposed sequence, not a newly assigned GitHub milestone or change to existing M11 numbering. Land shared contract before parallel implementation; keep unrelated native work functioning.
-
-| Phase | Exit criteria |
+| Stage | Scope |
 |---|---|
-| FS0 — Research and contract | Workload benchmarks, threat/fault models, history/purge/identity semantics, engine prototypes, reviewed format/ABI plan |
-| FS1 — Transaction engine | Host-testable allocator, CoW trees, root publication, checksums and crash matrix; no full-volume rewrite |
-| FS2 — Scalable objects | Indexed directories, stable IDs, large/sparse files, bounded cache, quotas and basic metadata indexes |
-| FS3 — Native convergence | Storage/SDK, v4 migration, folder/picker support, compatible existing projections, production reboot/crash tests |
-| FS4 — Retention/security | Mandatory system history, user policies and GC, scoped history, persistent revocation and logical purge proven across restart/rollback |
-| FS5 — Discovery/UX | Capability-aware queries, live/saved collections, incremental feed plus policy/timeline UI; historical queries require FS4 |
-| FS6 — Branches/repair | Scoped checkpoints/branches, test/promotion/restore for M18, non-rollback security verification |
-| FS7 — Hardening | Verified encryption/erasure, hardware and anti-rollback validation, GC/performance at scale, opt-in backup/sync; optional merge/content enrichment |
+| FS1 | Stronger sector-level fault harness first, then codec/tree, allocator/commit protocol and block-queue prerequisite |
+| FS2 | Native objects, sparse streaming extents, extent-key and current-security layout, ID allocation |
+| FS3 | Native service convergence, explicit v4 migration/name-table retirement, ledger feed, production-path host/QEMU gates |
+| Later history/security | Retained revisions and user retention controls, history authority, durable purge, package/install ownership and mandatory system history before production cutover |
+| Later discovery | Scoped attribute indexes, saved/live collections, desktop timeline and optional content search |
+| Later recovery | Retained checkpoints, branches, candidate updates, explicit restore/merge, M18 integration |
+| Later hardening | Real key provider, verified sanitisation, metadata confidentiality, physical-device and anti-replay validation, opt-in replication |
 
-Encryption/erasure and security-plane architecture are FS0 concerns, not retrofits at FS7. FS7 validates stronger guarantees. Until then clearly label logical purge and do not advertise secure cryptographic deletion. Mandatory system history is an architectural requirement from FS0 and must be implemented before representing the new engine as satisfying this spec; don't expose user history until policy/purge safety is proved.
+The core test volume is not the sole production home of persistent system or private user data until the relevant mandatory-history/security gates are met. Existing Native Foundations/M11 numbering and unrelated milestones remain unchanged.
 
-Coordinate with #465 before choosing whole-buffer changes; keep #466 and #467 progressing through stable public APIs. Align M18 rollback and M19 security with #487. Advanced AI search, distributed replication or branching should not block all native application progress.
+## 16. Verification
 
-## 16. Verification and testable acceptance
+The [core gates](SLATEFS-CORE.md#9-work-packages-and-acceptance-lanes) are concrete host crash-matrix and QEMU reboot/crash paths, run first against the existing v4 store as well as the new format. Preserve acknowledged durability and actual capability scope; use seeded faults and negative controls, bounded RAM and a small user-visible 100 MiB file replacement scenario. Million-object host scale is a proposed structural target; measure latency, CPU, IPC, write amplification, cache high-water, fragmentation and reclaim cost under equivalent flush semantics.
 
-Use deterministic generated workloads, independent logical model, captured v4 fixtures, fault-injection backend, real QEMU service paths, and hardware validation where supported. Finite deadlines, replayable seeds and negative controls. Proposed gate names, not claims of existing commands.
+Later acceptance adds retention policy/purge, scoped historical and live queries, branch isolation and promotion, repair without resurrecting grants or data, verified cryptographic/key sanitisation, and real-device evidence. Do not gate FS1–FS3 on these optional features or call them implemented.
 
-| Gate | Required evidence |
-|---|---|
-| Engine correctness | Random model comparison, namespace/identity/extent/allocator invariants, malformed blocks and overflow rejection, no premature reuse |
-| Atomic durability | Crash/failure at every counted write/flush/publication boundary, supported torn/reordered writes, near-full and reclaim crashes; coherent old-or-new outcome; acknowledged commits survive; ambiguous replies reconcile |
-| Production integration | Real default service, create/read/move/write/reboot/restart same volume; existing M5/M6/native/optional compatibility lanes remain green |
-| Scale | At least 1 million generated host-test objects, file larger than service memory, bounded RAM, paginated lookup/list/query, mount without payload pass, incremental writes |
-| System retention | System create/write/rename/delete lineage retained; attempted opt-out/purge rejected; protected checkpoint under pressure; scratch/user classification cannot evade system policy |
-| User policy | Inheritance and restrictive override, Git worktree history off, private data never retained or content-indexed, re-enable only affects future revisions, move policy enforced |
-| Purge | Retain current while purging history, recursively include historical deleted descendants, revoke handles, stale roots/branches/query cursors denied, crash at each purge phase, derived indexes invalidated |
-| Security & erasure | Reboot before/after revoke/purge; rollback cannot resurrect grants/data; when cryptographic erasure is claimed, recover old ciphertext/root without key and prove target inaccessible, live shared data intact, key recovery copies sanitised; validate claimed anchor/hardware scope |
-| Discovery isolation | Hostile app cannot enumerate unauthorised names, tags, counts, content, historical metadata; move/revoke/branch changes invalidate pages/events; overflow/re-sync, index validation |
-| Branch & repair | Failed isolated update discarded, successful expected-head candidate promoted atomically, concurrent conflict refused, known-good and unrelated user data preserved |
-| Compatibility & migration | Native/legacy share engine; path/flag boundaries fail closed; captured v4 crash migration leaves original or valid new state; damaged/unknown images never reformatted |
-| Tooling | Read-only inspector, diagnostic corruption/recovery reporting, scrub and no policy bypass |
+## 17. Non-goals
 
-Suggested aggregate: cargo xtask test-slatefs, with independent default-image history/query/crash acceptance lanes. Implement through the real service path, not self-test-only shortcuts. Negative tests intentionally break commit ordering, scope checks, mandatory history or purge fences and prove detection. Follow existing exact integrated-main CI practice.
+Not literal Git on disk, limitless history, global dedup, all-purpose database queries in the kernel, mandatory cloud/AI search, global POSIX namespace, or speculative RAID/distributed consensus. Do not promise physical sanitisation from TRIM, integrity repair without a good copy or whole-media anti-rollback without an independent anchor. No Windows personality, branch/merge, live query or semantic search work in FS1–FS3.
 
-### 16.1 Benchmarks
-
-Measure baseline v4 where supported and candidate engines under equivalent workloads/durability settings (compare mature filesystems as reference), recording disk occupancy/geometry, RAM/cache, backend and cold/warm state.
-
-- 1k, 10k, 100k and 1m objects: create/delete/rename, random lookup, paginated large directory.
-- Large sequential files and random 4 KiB updates: throughput, p50/p95/p99 durable commit latency, CPU, IPC, I/O count and bytes written per logical byte.
-- Mount/recovery cost, cache high-water and dirty buffer bounds.
-- History enabled versus disabled/checkpoint-only: Git checkout/build, document autosave, system package update.
-- Incremental metadata search and subscription lag, index maintenance cost.
-- GC, fragmentation, pinned-state pressure, near-full writes and reclamation.
-- Branch creation, promotion, scoped diff/revert and repair latency.
-
-Set numeric throughput/latency targets after measurements on representative hardware; million-object scale is a proposed acceptance target, not achieved performance. A benchmark omitting flushes is not a durable-write benchmark. Structural goals: no unrelated full-volume rewrite, indexed lookup without global scan, bounded memory and background work, no idle polling.
-
-## 17. Non-goals and open design decisions
-
-Not literal Git on disk, indefinite default history, mandatory user commit messages, whole-file delta packing, unrestricted global dedup, arbitrary SQL or privileged parsers, native global POSIX namespace, mandatory AI/cloud search, or immediate full RAID/distributed consensus/sync. No physical sanitisation promises from overwrite/TRIM, or all-media anti-rollback without independent anchor. Integrity detection is not self-healing without redundancy.
-
-Before format freeze settle:
-
-1. Engine tree/extent layout, allocation/reference/GC strategy, geometry, feature/version encoding and measured trade-offs.
-2. Transaction visibility/durability, explicit concurrency conflicts, idempotent recovery, view and handle semantics.
-3. Identity allocation and monotonic security plane, fence ordering, boot/recovery trust and offline replay model.
-4. Trusted system classification, mandatory retention floor, quotas/expiry and protected checkpoint lifecycle.
-5. User default retention/indexing/backup settings, inheritance/recursive historical membership and destructive consent UX.
-6. Encryption/key hierarchy, shared extent erasure, derivative redaction, retention gaps and backup/key management.
-7. Metadata schema, scoped-index authority, side-channel threat model and cursor freshness.
-8. Unicode/case/filename semantics, compatibility and v4 migration space/recovery.
-9. Supported hardware durability/fault models and quantitative benchmark thresholds.
-
-Principal risks include CoW fragmentation/write amplification, retention space, index overhead, GC correctness, privacy side channels, immutable history versus erasure and multi-plane crash recovery. Bound and instrument each. Reuse proven storage techniques rather than inventing fragile alternatives for novelty's sake.
+The implementation choices needed to start are in [SlateFS core](SLATEFS-CORE.md). Later product retention defaults, full historical coverage/GC, cryptographic sanitisation, metadata privacy, branch merge, hardware-backed keys and external backup semantics remain explicitly later design work.
 
 ## 18. Research and prior art
 
@@ -479,6 +325,8 @@ Primary sources for FS0. This specification proposes their integration into Clea
 | Mashtizadeh et al., [Replication, History, and Grafting in the Ori File System](https://www.scs.stanford.edu/~dm/home/papers/mashtizadeh%3Aori.pdf), SOSP 2013 | Git-like content-addressing, snapshots, three-way merging and retention |
 | Pfaff et al., [Ventana](https://static.usenix.org/events/nsdi06/tech/full_papers/pfaff/pfaff_html/index.html), NSDI 2006 | Branching and version access controls |
 | [OpenZFS CoW](https://openzfs.github.io/openzfs-docs/Basic%20Concepts/Copy-on-write.html), [snapshots/clones](https://openzfs.github.io/openzfs-docs/Basic%20Concepts/Datasets/Snapshots%20and%20Clones.html), [scrub/resilver](https://openzfs.github.io/openzfs-docs/Basic%20Concepts/Operations/Scrub%20and%20Resilver.html) | Root publication, structural sharing, integrity/repair limits |
+| [LMDB design](https://www.openldap.org/pub/hyc/20111010LDAPCon-MDB.html) | Small two-meta-page CoW B+tree and free-list design |
+| [Apple File System Reference](https://developer.apple.com/support/downloads/Apple-File-System-Reference.pdf) | Object maps, snapshot structures and feature flags |
 | [Btrfs design](https://btrfs.readthedocs.io/en/stable/dev/dev-btrfs-design.html) | Extents, CoW metadata and checksums |
 | [ext4 directory indexing](https://docs.kernel.org/filesystems/ext4/directory.html), [ext4 design](https://docs.kernel.org/filesystems/ext4/overview.html), [F2FS](https://docs.kernel.org/filesystems/f2fs.html) | Efficient directory/extent allocation and flash storage |
 | [NTFS change journals](https://learn.microsoft.com/en-us/windows/win32/fileio/change-journals), [Windows Search indexing](https://learn.microsoft.com/en-us/windows/win32/search/-search-indexing-process-overview), [exFAT specification](https://learn.microsoft.com/en-us/windows/win32/fileio/exfat-specification) | Incremental indexing/recovery and interchange |

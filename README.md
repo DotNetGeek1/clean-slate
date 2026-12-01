@@ -82,7 +82,8 @@ The kernel is expected to be primarily Rust (`#![no_std]`) with narrowly contain
 
 - [Vision](docs/VISION.md)
 - [Architecture](docs/ARCHITECTURE.md)
-- [SlateFS — Native Filesystem Specification](docs/SLATEFS.md)
+- [SlateFS — Core implementation specification (FS1–FS3)](docs/SLATEFS-CORE.md)
+- [SlateFS — Vision and later capabilities](docs/SLATEFS.md)
 - [Security & Privacy](docs/SECURITY-PRIVACY.md)
 - [Compatibility Strategy](docs/COMPATIBILITY.md)
 - [Native SDK & Applications](docs/SDK-APPLICATIONS.md)
