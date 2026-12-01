@@ -204,7 +204,7 @@ fn validate_auditor_report(report: &M6FixtureBootstrap) -> Result<(), &'static s
         flood.sequence,
         flood.actor.0,
         flood.count,
-        flood.flags,
+        u8::from(flood.flags & AUDIT_FLAG_REPEATS != 0),
         late.len()
     ));
     if grant.sequence != GRANT_SEQUENCE
