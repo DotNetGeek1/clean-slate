@@ -33,7 +33,7 @@ Block-layer work is a distinct FS1 lane: add a bounded queued interface above th
 
 ## 3. Disk geometry and format v1
 
-All integers little-endian except ordered numeric tree-key components (big-endian for bytewise ordering). Everything is encoded field-by-field, not by Rust struct layout. Sector size is 512 or 4096; page size is exactly 4096. Volume length is an integral number of pages, at least 256 pages. Page 0 and page 1 are selector slots, reserved in the allocator forever. Page number p maps to LBA p * (4096 / sector_size), with checked arithmetic. No volume sectors outside this geometry are touched.
+All integers little-endian except ordered numeric tree-key components (big-endian for bytewise ordering). Everything is encoded field-by-field, not by Rust struct layout. Sector size is 512 or 4096; page size is exactly 4096. Volume length is an integral number of pages, at least 256 pages. Page 0 and page 1 are selector slots, reserved in the allocator forever. Page number p maps to LBA p * (4096 / sector_size), with checked arithmetic. No volume sectors outside this geometry are touched. Segment page I/O into sector-aligned requests no larger than BlockGeometry::max_transfer_blocks (including devices allowing fewer than 8 sectors/request).
 
 ### Selector (one logical sector)
 
@@ -61,7 +61,7 @@ Write the selector in the first logical sector of each reserved page; remaining 
 | 184 | 4 | selector CRC-32C |
 | 188 | 4 | zero |
 
-PageRef = page number u64, birth generation u64, expected CRC-32C u32, zero u32. Null is all zero and allowed only for an empty deferred-free list (trees have real empty root leaves). No reference to slot pages. A valid newer selector with an unknown incompatible flag refuses mount rather than falling back to something older; unknown read-only-compatible flags permit read-only mount, compatible flags can be ignored. No auto-format at mount; explicit format checks authorised target and volume geometry, rejects a nonblank target unless separately authorised.
+PageRef = page number u64, birth generation u64, expected CRC-32C u32, zero u32. Null is all zero and allowed only for an empty deferred-free list (trees have real empty root leaves). No reference to slot pages. A valid newer selector with an unknown incompatible flag refuses mount rather than falling back to something older; unknown read-only-compatible flags permit read-only mount, compatible flags can be ignored. No auto-format at mount; explicit format checks authorised target and volume geometry, rejects a nonblank target unless separately authorised. Genesis reserves pages 0–4: the initial empty data root at page 2, security root containing the volume record with zero high-waters/cursors at page 3, free root containing range [5, page_count) at page 4, empty retirement list. Write roots and flush before publishing slot 0, flush, then slot 1 and flush. A single valid genesis slot is sufficient after interruption; a torn first format with no valid slot is refused, not automatically reinitialised. Dataset/root creation is a normal subsequent transaction.
 
 ### Metadata pages
 
@@ -93,7 +93,7 @@ Insert/update copies the touched path; split into two nonempty nodes at the byte
 
 ## 4. Roots and record schemas
 
-Three global B+ trees use a one-byte tag, followed by exact typed key components. Numeric key parts are unsigned big-endian for sorting, numeric values little-endian. Values include a u8 schema version (1), followed by these fields; reserved bytes zero. Fixed numeric widths below are u64 unless explicitly stated.
+Three global B+ trees use a one-byte tag, followed by exact typed key components. Numeric key parts are unsigned big-endian for sorting, numeric values little-endian. Leaf values in the data/security/free trees include a u8 schema version (1), followed by these fields (internal PageRefs and retirement-list records are not version-prefixed); reserved bytes zero. Fixed numeric widths below are u64 unless explicitly stated.
 
 | Tree / tag | Key body | Value body |
 |---|---|---|
