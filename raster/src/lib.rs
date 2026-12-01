@@ -35,7 +35,8 @@ pub use text::{measure_text, TextExtent};
 pub use convert::{bgrx_to_rgbx, rgbx_to_bgrx};
 pub use font::{
     CoverageGlyph, FontStrike, Glyph, GlyphAtlas, LineMetrics, Spleen8x16, NOTO_SANS_13,
-    NOTO_SANS_26, NOTO_SANS_39, NOTO_SANS_STRIKES, SPLEEN_8X16,
+    NOTO_SANS_26, NOTO_SANS_39, NOTO_SANS_BOLD_13, NOTO_SANS_BOLD_26, NOTO_SANS_BOLD_39,
+    NOTO_SANS_BOLD_STRIKES, NOTO_SANS_STRIKES, SPLEEN_8X16,
 };
 pub use pattern::{
     draw_reference_a, draw_reference_b, draw_reference_decoy, pixel_at, reference_layout,

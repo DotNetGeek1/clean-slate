@@ -1,18 +1,52 @@
-//! Host tests for the proportional Noto Sans strikes (#469).
+//! Host tests for the proportional Noto Sans strikes (#469, #471).
 
 use clean_slate_graphics::pixel::PixelFormat;
 use clean_slate_graphics::{BufferLayout, Rect};
 
-use crate::font::{FontStrike, NOTO_SANS_13, NOTO_SANS_26, NOTO_SANS_39, NOTO_SANS_STRIKES};
+use crate::font::{
+    FontStrike, NOTO_SANS_13, NOTO_SANS_26, NOTO_SANS_39, NOTO_SANS_BOLD_13, NOTO_SANS_BOLD_26,
+    NOTO_SANS_BOLD_39, NOTO_SANS_BOLD_STRIKES, NOTO_SANS_STRIKES,
+};
 use crate::pattern::visible_crc32;
 use crate::text::TextExtent;
 use crate::{Canvas, Color};
 
 const WHITE: Color = Color::opaque(255, 255, 255);
 const SAMPLE: &str = "Clean-Slate 0123 Ĉeĥa Œuvre Łódź Ångström ÿ ß";
+/// The General Punctuation and currency glyphs (#471).
+const PUNCTUATION: [char; 14] = [
+    '\u{2010}', '\u{2011}', '\u{2012}', '–', '—', '‘', '’', '‚', '‛', '“', '”', '•', '…', '€',
+];
+
+/// Regular then bold, smallest first.
+fn all_strikes() -> [&'static FontStrike; 6] {
+    [
+        &NOTO_SANS_13,
+        &NOTO_SANS_26,
+        &NOTO_SANS_39,
+        &NOTO_SANS_BOLD_13,
+        &NOTO_SANS_BOLD_26,
+        &NOTO_SANS_BOLD_39,
+    ]
+}
 
 fn is_mapped(code: u32) -> bool {
-    (0x20..=0x7E).contains(&code) || (0xA0..=0x17F).contains(&code)
+    [
+        (0x20, 0x7E),
+        (0xA0, 0x17F),
+        (0x2010, 0x2014),
+        (0x2018, 0x201D),
+        (0x2022, 0x2022),
+        (0x2026, 0x2026),
+        (0x20AC, 0x20AC),
+    ]
+    .iter()
+    .any(|&(a, b)| (a..=b).contains(&code))
+}
+
+/// Every codepoint the tests sweep: the Latin blocks and General Punctuation to currency.
+fn swept() -> impl Iterator<Item = u32> {
+    (0..=0x17Fu32).chain(0x2000..=0x20CF)
 }
 
 fn replacement(s: &FontStrike) -> crate::font::CoverageGlyph<'_> {
@@ -22,14 +56,16 @@ fn replacement(s: &FontStrike) -> crate::font::CoverageGlyph<'_> {
 #[test]
 fn line_metrics_match_design_cells() {
     let expected = [(13, 12, 4, 16), (26, 24, 8, 32), (39, 36, 12, 48)];
-    for (s, (px, ascent, descent, line)) in NOTO_SANS_STRIKES.iter().zip(expected) {
-        assert_eq!(s.size_px(), px);
-        let m = s.line_metrics();
-        assert_eq!(
-            (m.ascent, m.descent, m.line_height),
-            (ascent, descent, line)
-        );
-        assert_eq!(m.ascent + m.descent, m.line_height);
+    for set in [NOTO_SANS_STRIKES, NOTO_SANS_BOLD_STRIKES] {
+        for (s, (px, ascent, descent, line)) in set.iter().zip(expected) {
+            assert_eq!(s.size_px(), px);
+            let m = s.line_metrics();
+            assert_eq!(
+                (m.ascent, m.descent, m.line_height),
+                (ascent, descent, line)
+            );
+            assert_eq!(m.ascent + m.descent, m.line_height);
+        }
     }
 }
 
@@ -37,23 +73,19 @@ fn line_metrics_match_design_cells() {
 #[test]
 fn strike_data_sizes() {
     assert_eq!(core::mem::size_of::<crate::font::GlyphEntry>(), 12);
-    let cov: [usize; 3] = [
-        NOTO_SANS_13.coverage.len(),
-        NOTO_SANS_26.coverage.len(),
-        NOTO_SANS_39.coverage.len(),
-    ];
-    assert_eq!(cov, [12_489, 43_658, 92_971]);
-    for s in NOTO_SANS_STRIKES {
-        assert_eq!(s.glyphs.len(), 320);
+    let cov = all_strikes().map(|s| s.coverage.len());
+    assert_eq!(cov, [11_404, 44_137, 93_911, 11_690, 48_133, 104_098]);
+    for s in all_strikes() {
+        assert_eq!(s.glyphs.len(), 334);
     }
 }
 
 #[test]
 fn every_codepoint_resolves_to_glyph_or_replacement() {
-    for s in NOTO_SANS_STRIKES {
+    for s in all_strikes() {
         let rep = replacement(s);
         assert!(rep.width > 0 && rep.height > 0 && rep.advance > 0);
-        for code in 0..=0x17Fu32 {
+        for code in swept() {
             let ch = char::from_u32(code).unwrap();
             let g = s.glyph(ch);
             assert_eq!(g.coverage.len(), (g.width.div_ceil(2) * g.height) as usize);
@@ -72,7 +104,7 @@ fn every_codepoint_resolves_to_glyph_or_replacement() {
                 assert_eq!(g, rep, "U+{code:04X} must be the replacement");
             }
         }
-        for ch in ['\u{180}', '€', '中', '\u{10FFFF}'] {
+        for ch in ['\u{180}', '\u{2015}', '\u{2027}', '中', '\u{10FFFF}'] {
             assert!(!s.has_glyph(ch));
             assert_eq!(s.glyph(ch), rep);
         }
@@ -80,10 +112,91 @@ fn every_codepoint_resolves_to_glyph_or_replacement() {
 }
 
 #[test]
+fn punctuation_glyphs_have_their_shapes() {
+    for s in all_strikes() {
+        for ch in PUNCTUATION {
+            assert!(s.has_glyph(ch), "{ch}");
+        }
+        // Hyphen <= en dash < em dash; the ellipsis is wider than one full stop.
+        assert!(s.advance('\u{2010}') <= s.advance('–'));
+        assert!(s.advance('–') < s.advance('—'));
+        assert!(s.advance('…') > s.advance('.'));
+        // The non-breaking hyphen looks like the hyphen.
+        assert_eq!(s.glyph('\u{2011}').width, s.glyph('\u{2010}').width);
+        // Opening and closing quotes differ.
+        assert_ne!(s.glyph('“'), s.glyph('”'));
+        assert_ne!(s.glyph('‘'), s.glyph('’'));
+    }
+}
+
+/// Total coverage of `text` in `s`, a proxy for ink weight.
+fn ink(s: &FontStrike, text: &str) -> u32 {
+    text.chars()
+        .map(|c| {
+            let g = s.glyph(c);
+            let mut sum = 0u32;
+            for y in 0..g.height {
+                for x in 0..g.width {
+                    sum += u32::from(g.coverage_at(x, y));
+                }
+            }
+            sum
+        })
+        .sum()
+}
+
+#[test]
+fn bold_strikes_are_heavier_than_regular() {
+    for (r, b) in NOTO_SANS_STRIKES.iter().zip(NOTO_SANS_BOLD_STRIKES) {
+        assert_eq!(r.line_metrics(), b.line_metrics());
+        let text = "Hamburgefonstiv";
+        assert!(ink(b, text) > ink(r, text) * 5 / 4, "{} px", r.size_px());
+        assert!(b.measure(text).width >= r.measure(text).width);
+    }
+}
+
+/// The 13 px strikes are grid-fitted: straight stems have a full-coverage column and flat
+/// tops and bottoms a full-coverage row.
+#[test]
+fn thirteen_px_stems_and_zones_are_crisp() {
+    let full_column = |s: &FontStrike, ch: char| {
+        let g = s.glyph(ch);
+        (0..g.width).any(|x| (0..g.height).all(|y| g.coverage_at(x, y) == 255))
+    };
+    let full_row = |s: &FontStrike, ch: char, row: u32| {
+        let g = s.glyph(ch);
+        (0..g.width)
+            .filter(|&x| g.coverage_at(x, row) == 255)
+            .count() as u32
+    };
+    for s in [&NOTO_SANS_13, &NOTO_SANS_BOLD_13] {
+        for ch in ['l', 'I', '|'] {
+            assert!(full_column(s, ch), "{ch} at {} px", s.size_px());
+        }
+        // x-height and baseline bars of z, cap bars of E and T: mostly full rows.
+        for (ch, from_bottom) in [('z', false), ('z', true), ('E', false), ('T', false)] {
+            let g = s.glyph(ch);
+            let row = if from_bottom { g.height - 1 } else { 0 };
+            assert!(full_row(s, ch, row) * 2 >= g.width, "{ch} row {row}");
+        }
+        // Flat x-height tops sit on the x-height row.
+        assert_eq!(s.glyph('x').top, s.glyph('z').top);
+        assert_eq!(s.glyph('x').top, s.glyph('u').top);
+        assert_eq!(s.glyph('H').top, s.glyph('E').top);
+    }
+    // Both stems of `n` are whole columns below the shoulder.
+    let n = NOTO_SANS_13.glyph('n');
+    let full_cols = (0..n.width)
+        .filter(|&x| (2..n.height).all(|y| n.coverage_at(x, y) == 255))
+        .count();
+    assert_eq!(full_cols, 2, "both stems of n are whole columns");
+}
+
+#[test]
 fn glyph_boxes_stay_near_the_line() {
-    for s in NOTO_SANS_STRIKES {
+    for s in all_strikes() {
         let m = s.line_metrics();
-        for code in (0x20..=0x17Fu32).filter(|&c| is_mapped(c)) {
+        for code in swept().filter(|&c| is_mapped(c)) {
             let g = s.glyph(char::from_u32(code).unwrap());
             if g.width == 0 {
                 continue;
@@ -104,7 +217,7 @@ fn glyph_boxes_stay_near_the_line() {
 
 #[test]
 fn measurement_known_strings() {
-    for s in NOTO_SANS_STRIKES {
+    for s in all_strikes() {
         let h = s.line_metrics().line_height;
         assert_eq!(
             s.measure(""),
@@ -124,18 +237,25 @@ fn measurement_known_strings() {
         assert!(s.advance('i') < s.advance('M'));
         assert_eq!(s.advance('\t'), replacement(s).advance);
     }
-    let widths: [u32; 3] = [
-        NOTO_SANS_13.measure("Hello, world").width,
-        NOTO_SANS_26.measure("Hello, world").width,
-        NOTO_SANS_39.measure("Hello, world").width,
-    ];
-    assert_eq!(widths, [71, 148, 220]);
-    let widths: [u32; 3] = [
-        NOTO_SANS_13.measure(SAMPLE).width,
-        NOTO_SANS_26.measure(SAMPLE).width,
-        NOTO_SANS_39.measure(SAMPLE).width,
-    ];
-    assert_eq!(widths, [288, 595, 887]);
+    // 13 px: 71 px before fitting; fitted stems and side bearings round per glyph, and the
+    // fitted space is 4 px.
+    let widths = all_strikes().map(|s| s.measure("Hello, world").width);
+    assert_eq!(widths, [77, 148, 220, 81, 156, 233]);
+    let widths = all_strikes().map(|s| s.measure(SAMPLE).width);
+    assert_eq!(widths, [316, 595, 887, 323, 628, 927]);
+}
+
+/// The fitted 13 px space is 4 px in both weights (3.38 px unfitted, widened with the
+/// fitted letters); unfitted sizes keep the font's space. A no-break space always
+/// matches a space.
+#[test]
+fn space_advances() {
+    let expected = [4, 7, 10, 4, 7, 10];
+    for (s, want) in all_strikes().into_iter().zip(expected) {
+        assert_eq!(s.advance(' '), want, "{} px", s.size_px());
+        assert_eq!(s.advance('\u{A0}'), s.advance(' '), "{} px", s.size_px());
+        assert_eq!(s.glyph('\u{A0}').width, 0);
+    }
 }
 
 fn render(s: &FontStrike, w: u32, h: u32, origin: (i32, i32), clip: Option<Rect>) -> Vec<u8> {
@@ -159,9 +279,17 @@ fn render(s: &FontStrike, w: u32, h: u32, origin: (i32, i32), clip: Option<Rect>
 /// Reference renders: one CRC per strike of `SAMPLE` on a fixed canvas.
 #[test]
 fn reference_render_golden_crc32() {
-    const GOLDEN: [u32; 3] = [0xA8F3_278D, 0x8B64_ED47, 0x808C_921E];
-    let mut got = [0u32; 3];
-    for (i, s) in NOTO_SANS_STRIKES.iter().enumerate() {
+    // Regular 26 and 39 px are unfitted and unchanged since #469.
+    const GOLDEN: [u32; 6] = [
+        0xA15F_17BE,
+        0x8B64_ED47,
+        0x808C_921E,
+        0x7CEF_D48F,
+        0xA03A_F7E7,
+        0x61BB_E98C,
+    ];
+    let mut got = [0u32; 6];
+    for (i, s) in all_strikes().into_iter().enumerate() {
         let w = s.measure(SAMPLE).width + 8;
         let h = s.line_metrics().line_height + 8;
         let bytes = render(s, w, h, (4, 4), None);
@@ -199,7 +327,7 @@ fn coverage_is_anti_aliased_and_premultiplied() {
 /// they are untouched.
 #[test]
 fn clipping_at_all_four_edges() {
-    for s in NOTO_SANS_STRIKES {
+    for s in all_strikes() {
         let w = s.measure(SAMPLE).width + 8;
         let h = s.line_metrics().line_height + 8;
         let full = render(s, w, h, (4, 4), None);
@@ -297,10 +425,15 @@ fn drawing_never_writes_outside_destination() {
         i32::MAX,
     ];
     for iter in 0..600 {
-        let s = NOTO_SANS_STRIKES[iter % 3];
+        let s = all_strikes()[iter % 6];
         let mut text = String::new();
         for _ in 0..rng.next() % 12 {
-            let code = rng.next() % 0x1A0;
+            let r = rng.next();
+            let code = if r % 5 == 0 {
+                0x2000 + r / 5 % 0xD0
+            } else {
+                r % 0x1A0
+            };
             text.push(char::from_u32(code).unwrap_or('?'));
         }
         let pick = |r: u32| -> i32 {

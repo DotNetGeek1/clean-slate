@@ -99,3 +99,19 @@ bitmap strikes rasterised from that TTF (`cargo run -p clean-slate-raster --exam
 gen_ui_font`). They are a Modified Version of the Font Software under the OFL and
 remain under the OFL, not the repository's `MIT OR Apache-2.0` licence. Noto is a
 trademark of Google LLC.
+
+## Noto Sans Bold 2.015
+
+`raster/fonts/NotoSans-Bold.ttf` identifies itself (`name` table) as Noto Sans Bold,
+version 2.015 (`2.015;GOOG;NotoSans-Bold`), copyright 2022 The Noto Project Authors
+(https://github.com/notofonts/latin-greek-cyrillic), licensed under the SIL Open Font
+License, Version 1.1, with the same licence text, `raster/fonts/OFL.noto-sans.txt`. It
+declares no Reserved Font Name. The TTF is the unhinted build from
+https://github.com/notofonts/notofonts.github.io/blob/main/fonts/NotoSans/unhinted/ttf/NotoSans-Bold.ttf,
+committed unchanged; its SHA-256 is
+`87cb2d84472a7d66da659ee47b6cdb9552326e8c128245231f191b6ac72529d9`, which is the hash
+recorded in the generated file. The bold statics in `raster/src/font/noto_sans.rs` and
+`raster/src/font/noto_sans_bold_13.cov`, `noto_sans_bold_26.cov` and
+`noto_sans_bold_39.cov` are bitmap strikes rasterised from that TTF by the same
+generator. They are a Modified Version of the Font Software under the OFL and remain
+under the OFL, not the repository's `MIT OR Apache-2.0` licence.
