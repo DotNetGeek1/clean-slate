@@ -11,34 +11,70 @@
 //! fixed one (Spleen has no `…`).
 
 use clean_slate_graphics::{Point, Rect, Size};
-use clean_slate_raster::{
-    Canvas, FontStrike, GlyphAtlas, NOTO_SANS_BOLD_STRIKES, NOTO_SANS_STRIKES,
-};
+use clean_slate_raster::{Canvas, FontStrike, GlyphAtlas};
 
 use crate::layout::offset;
 use crate::paint::fill;
 use crate::tokens::{Face, Rgba, TextStyle, Theme};
 
-/// The proportional strike `style` draws with, or `None` for [`Face::Mono`].
+/// One strike slot, chosen by Cargo features (#515): the whole strike, else its ASCII
+/// subset, else none. Only what a slot names is referenced, so only that is linked.
+macro_rules! slot {
+    ($name:ident: $whole:literal | $ascii:literal => $strike:ident | $subset:ident) => {
+        #[cfg(feature = $whole)]
+        const $name: Option<&FontStrike> = Some(&clean_slate_raster::$strike);
+        #[cfg(all(not(feature = $whole), feature = $ascii))]
+        const $name: Option<&FontStrike> = Some(&clean_slate_raster::$subset);
+        #[cfg(not(any(feature = $whole, feature = $ascii)))]
+        const $name: Option<&FontStrike> = None;
+    };
+}
+
+slot!(R13: "font-13" | "font-13-ascii" => NOTO_SANS_13 | NOTO_SANS_13_ASCII);
+slot!(R26: "font-26" | "font-26-ascii" => NOTO_SANS_26 | NOTO_SANS_26_ASCII);
+slot!(R39: "font-39" | "font-39-ascii" => NOTO_SANS_39 | NOTO_SANS_39_ASCII);
+slot!(B13: "font-13-bold" | "font-13-bold-ascii" => NOTO_SANS_BOLD_13 | NOTO_SANS_BOLD_13_ASCII);
+slot!(B26: "font-26-bold" | "font-26-bold-ascii" => NOTO_SANS_BOLD_26 | NOTO_SANS_BOLD_26_ASCII);
+slot!(B39: "font-39-bold" | "font-39-bold-ascii" => NOTO_SANS_BOLD_39 | NOTO_SANS_BOLD_39_ASCII);
+
+/// The linked regular and bold strikes at scale 1, 2 and 3.
+const REGULAR: [Option<&FontStrike>; 3] = [R13, R26, R39];
+const BOLD: [Option<&FontStrike>; 3] = [B13, B26, B39];
+
+/// The proportional strike `style` draws with, or `None` when it draws in the fixed-width
+/// [`Theme::font`].
+///
+/// A [`Face::Sans`] style picks the 13, 26 or 39 px strike (scale 1, 2, 3; bold for `strong`)
+/// that the image links (#515): the whole strike, or its printable-ASCII subset when the app
+/// enabled only `font-<px>[-bold]-ascii`, where any other character draws as the replacement
+/// glyph, as unmapped characters always do. A style whose strike is not linked at all is a
+/// build mistake: it trips a debug assertion and, in a release image, draws exactly as
+/// [`Face::Mono`] would at the same scale. That keeps the line height and every measurement
+/// consistent with what is drawn, and the bitmap face makes the mistake plain to see instead
+/// of substituting another size.
 pub fn strike(style: TextStyle) -> Option<&'static FontStrike> {
     match style.face {
         Face::Mono => None,
         Face::Sans => {
             let index = (style.scale.clamp(1, 3) - 1) as usize;
-            Some(if style.strong {
-                NOTO_SANS_BOLD_STRIKES[index]
-            } else {
-                NOTO_SANS_STRIKES[index]
-            })
+            let linked = if style.strong { BOLD } else { REGULAR }[index];
+            debug_assert!(
+                linked.is_some(),
+                "Noto Sans {} px{} is not linked: enable its clean-slate-ui font feature",
+                13 * (index + 1),
+                if style.strong { " bold" } else { "" },
+            );
+            linked
         }
     }
 }
 
-/// The ellipsis a truncated run in `style` ends with.
-pub const fn ellipsis(style: TextStyle) -> &'static str {
-    match style.face {
-        Face::Sans => "\u{2026}",
-        Face::Mono => "...",
+/// The ellipsis a truncated run in `style` ends with: `…` in a proportional strike (the ASCII
+/// subsets keep it), `...` in the fixed-width face, which has no `…`.
+pub fn ellipsis(style: TextStyle) -> &'static str {
+    match strike(style) {
+        Some(s) if s.has_glyph('\u{2026}') => "\u{2026}",
+        _ => "...",
     }
 }
 
@@ -57,9 +93,9 @@ fn mono_advance(theme: &Theme, style: TextStyle) -> u32 {
     theme.font.cell().0.saturating_mul(style.scale)
 }
 
-/// Extra width of a whole run: the faux-bold offset of a strong [`Face::Mono`] run.
+/// Extra width of a whole run: the faux-bold offset of a strong run in the fixed-width face.
 fn run_extra(style: TextStyle) -> u32 {
-    u32::from(style.strong && style.face == Face::Mono)
+    u32::from(style.strong && strike(style).is_none())
 }
 
 /// Height of the line a glyph run fills (16, 32 or 48 px at scale 1, 2 and 3), no leading.
@@ -258,6 +294,53 @@ fn draw_mono(
             }
         }
         pen += i64::from(cell_w * scale);
+    }
+}
+
+/// The feature-selected strikes (#515). Needs a whole 13 px strike, the 26 px ASCII subset and
+/// no 39 px strike, so it runs as
+/// `cargo test -p clean-slate-ui --no-default-features --features font-13,font-26-ascii --lib text::slots`.
+#[cfg(all(
+    test,
+    feature = "font-13",
+    feature = "font-26-ascii",
+    not(any(feature = "font-26", feature = "font-39", feature = "font-39-ascii"))
+))]
+mod slots {
+    use super::*;
+    use crate::tokens::CLEAN_SLATE_DARK;
+    use clean_slate_raster::{NOTO_SANS_13, NOTO_SANS_26, NOTO_SANS_26_ASCII};
+
+    #[test]
+    fn each_slot_holds_what_its_feature_names() {
+        let t = &CLEAN_SLATE_DARK;
+        assert!(core::ptr::eq(
+            strike(t.type_scale.body).unwrap(),
+            &NOTO_SANS_13
+        ));
+        let title = strike(t.type_scale.title).unwrap();
+        assert!(core::ptr::eq(title, &NOTO_SANS_26_ASCII));
+        // ASCII and the ellipsis measure as the whole strike; anything else is the replacement.
+        let ascii = "System Playground 0123456789";
+        assert_eq!(measure(t, t.type_scale.title, ascii), {
+            let e = NOTO_SANS_26.measure(ascii);
+            Size {
+                width: e.width,
+                height: e.height,
+            }
+        });
+        assert_eq!(ellipsis(t.type_scale.title), "\u{2026}");
+        assert_eq!(
+            advance(t, t.type_scale.title, 'é'),
+            NOTO_SANS_26.advance('\u{FFFD}')
+        );
+        assert_ne!(NOTO_SANS_26.advance('é'), NOTO_SANS_26.advance('\u{FFFD}'));
+    }
+
+    #[test]
+    #[should_panic(expected = "Noto Sans 39 px is not linked")]
+    fn an_unlinked_size_is_a_debug_assertion() {
+        strike(CLEAN_SLATE_DARK.type_scale.display);
     }
 }
 

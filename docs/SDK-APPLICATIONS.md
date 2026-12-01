@@ -82,7 +82,7 @@ cs build
   - `build.rs`: `Layout::Program.emit_linker_script()`.
   - `src/main.rs`: a `#![forbid(unsafe_code)]` `main` on `entry!` that writes one console line.
   - `rust-toolchain.toml`: the SDK's channel with `rust-src`, and `.gitignore`.
-- `cs new <name> --window` writes a windowed app instead: `window = true`, grants `["Console", "GraphicsAppRole"]`, `heap-pages = 16`, dependencies on `clean-slate-graphics`, `clean-slate-raster` and `clean-slate-ui` as well, the runtime with its `fake` feature as a dev-dependency, `Layout::Desktop` in `build.rs`, and two sources: `src/main.rs` (start-up) and `src/lib.rs` (the window, with host tests; `cargo test` in the app runs them). [The windowed example](#the-windowed-example) walks through them.
+- `cs new <name> --window` writes a windowed app instead: `window = true`, grants `["Console", "GraphicsAppRole"]`, `heap-pages = 16`, dependencies on `clean-slate-graphics`, `clean-slate-raster` and `clean-slate-ui` (with the 13 px text strikes only, see [Text and image size](#text-and-image-size)) as well, the runtime with its `fake` feature as a dev-dependency, `Layout::Desktop` in `build.rs`, and two sources: `src/main.rs` (start-up) and `src/lib.rs` (the window, with host tests; `cargo test` in the app runs them). [The windowed example](#the-windowed-example) walks through them.
 - `cs build` (in the app, or `--path <dir>`) reads the manifest and checks it: unknown keys, unknown grant names, and `heap-pages` over `NATIVE_MEMORY_MAX_BUDGET_PAGES` are errors. It checks that each SDK path dependency exists and that the app's toolchain is installed with `rust-src`. Then it runs the shared recipe (`NativeBuild`: `core`, or `core` and `alloc` when `heap-pages` is not 0), converts the ELF with `materialize_elf_image` at the app's layout (`Program`, or `Desktop` for `window = true`) and writes `<name>.bin` next to it, in `target/x86_64-unknown-none/release` (`--debug`: `debug`). It reports the image's size in bytes, the pages it maps, the pages it spans, the declared heap against `NATIVE_MEMORY_MAX_BUDGET_PAGES`, and the grants. A console app's span is checked against the 256 pages below its launch page (`PROGRAM_LAUNCH_PAGE_ADDRESS`). A windowed app's is reported without a limit: the kernel's loader has one (`MAX_IMAGE_MAP_PAGES`, inside the kernel), but neither `native-abi` nor `sdk-build` exports it, so `cs` does not guess. When cargo fails, its output is shown and then one line naming the step that failed.
 - `cs doctor` checks rustup, cargo, the SDK checkout, the SDK's pinned toolchain, its `rust-src` component (`-Z build-std` compiles `core` from it) and its `rust-lld` (which links `x86_64-unknown-none`). Each line is `ok` or `missing`, with the command that fixes a missing piece. It never installs anything itself.
 
@@ -162,6 +162,20 @@ When the heap refuses an allocation, what happens depends on how the app asked:
 
 - A fallible request (`try_reserve`, `try_reserve_exact`) gets an error and the app decides. The terminal reuses its oldest scrollback row instead of growing, so a full budget costs history, not the window.
 - Anything else ends in the app's `#[alloc_error_handler]`. Call `clean_slate_runtime::heap::exit_out_of_memory` there. It writes one console line, `<tag> exit reason=out-of-memory bytes=N pages=USED/BUDGET`, and exits normally, so the row's restart policy starts a fresh instance. An app on `entry!` passes the launch page's console with `clean_slate_runtime::start::console()`, as the playground does. The binary is built with `-Z build-std=core,alloc,compiler_builtins`.
+
+### Text and image size
+
+The `ui` crate's proportional text draws from six pre-rasterised Noto Sans strikes (13, 26 and 39 px, regular and bold; [GRAPHICS.md](GRAPHICS.md#linked-strikes-515)) that are read-only data in the image, about 337 KB together. Which ones an image links is a build-time choice (#515): `ui` has a Cargo feature per strike, and an app turns the default (all six) off and names the ones it draws:
+
+```toml
+clean-slate-ui = { path = "../ui", default-features = false, features = ["font-13", "font-13-bold"] }
+```
+
+- Name the sizes your roles use: `font-13` for body, label and caption text, `font-13-bold` for headings (and widgets' titles), `font-26` for `Title`, `font-39` for `Display`, and `-bold` for a strong style at 26 or 39 px. The 13 px pair is about 31 KB; 26 px adds 48 to 52 KB a weight and 39 px 98 to 108 KB.
+- Text the app only ever writes in ASCII (a fixed headline, a number) can take the strike's ASCII subset instead, `font-<px>[-bold]-ascii`: printable ASCII and `…`, identical pixels for those characters, 4 to 27 KB. Any other character in it draws as the replacement glyph, so do not use a subset for text a user or another app supplies.
+- A size the app draws but did not name fails a debug assertion in host tests, and a release image draws it in the fixed-width face at that size: visibly wrong, never misplaced. Add the feature.
+- `cs new --window` names the 13 px pair. In-tree images name theirs in their own `Cargo.toml`, each with a comment saying why; `cargo xtask build` and the PR checks build each image with `-p`, so an image gets exactly its own features (a workspace-wide build or a host test that pulls in other crates can link more, which changes size, not pixels).
+- The image-size cost of each strike is the same in every app: images do not share it yet.
 
 ### Reference app: Documents
 
