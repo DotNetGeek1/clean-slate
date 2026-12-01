@@ -528,9 +528,9 @@ fn check_whole(transcript: &str, first_app: u64, created: &[Point]) -> Result<()
             ));
         }
     }
-    // Vector 128 is a native process's `int 0x80` exit; the hooks fault with a page fault.
+    // The hooks fault with a page fault; a native `int 0x80` exit is `[PROC] exit` (#506).
     let faults: Vec<&str> = lines(transcript)
-        .filter(|line| line.contains("[PROC] fault pid=") && !line.contains(" vector=128 "))
+        .filter(|line| line.contains("[PROC] fault pid="))
         .collect();
     if faults.len() != FAULTS.len() || faults.iter().any(|line| !line.contains(" vector=14 ")) {
         return Err(format!(

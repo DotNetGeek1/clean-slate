@@ -1100,10 +1100,8 @@ pub(crate) fn check_row_gone(
             );
             let at = position(segment, &exit)
                 .map_err(|reason| format!("{name} did not exit closed: {reason}"))?;
-            // A native process exits through `int 0x80`, which the kernel logs as vector 128.
-            if let Some(line) = lines(segment)
-                .find(|line| line.contains("[PROC] fault") && !line.contains(" vector=128 "))
-            {
+            // A native `int 0x80` exit is logged as `[PROC] exit`, not as a fault (#506).
+            if let Some(line) = lines(segment).find(|line| line.contains("[PROC] fault")) {
                 return Err(format!("a closed {name} faulted: {line:?}"));
             }
             at

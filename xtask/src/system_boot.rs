@@ -568,10 +568,10 @@ fn validate_refused_boot(output: &str) -> Result<usize, String> {
         ));
     }
     for launch in &launches {
-        let exit = format!("[PROC] fault pid={} vector=128 ", number(launch, "pid")?);
+        let exit = format!("[PROC] exit pid={}", number(launch, "pid")?);
         let at = lines
             .iter()
-            .position(|line| line.starts_with(&exit))
+            .position(|line| *line == exit)
             .ok_or_else(|| format!("no exit line {exit:?}"))?;
         if lines.get(at + 1) != Some(&REFUSAL_LINE) {
             return Err(format!(
@@ -1647,7 +1647,7 @@ mod tests {
         let mut text = String::new();
         for pid in pids {
             text += &format!("[SVC ] launch service=20736 pid={pid} gen=1\n");
-            text += &format!("[PROC] fault pid={pid} vector=128 err=0x0\n{REFUSAL_LINE}\n");
+            text += &format!("[PROC] exit pid={pid}\n{REFUSAL_LINE}\n");
         }
         text
     }
