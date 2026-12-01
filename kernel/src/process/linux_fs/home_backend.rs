@@ -712,21 +712,6 @@ pub(crate) fn write(
     Ok(Flow::Done(count))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use clean_slate_native_abi::object::OBJECT_STATUS_STORE_ERROR;
-
-    /// #509 review L2: a rename onto a name the view hides is refused, so it never deletes a
-    /// file `/home` cannot see; one onto a free name goes on.
-    #[test]
-    fn a_rename_never_replaces_a_hidden_file() {
-        assert_eq!(hidden_target(Ok(())), Err(EEXIST));
-        assert_eq!(hidden_target(Err(OBJECT_STATUS_NOT_FOUND)), Ok(()));
-        assert_eq!(hidden_target(Err(OBJECT_STATUS_STORE_ERROR)), Err(EIO));
-    }
-}
-
 /// `/home` state is rebuilt from the store after every boot; host tests start clean.
 #[cfg(test)]
 pub(crate) fn reset_home_for_host_tests() {
@@ -743,4 +728,19 @@ pub(crate) fn load_home_for_host_tests(table: HomeTable) {
         state.ids[slot] = clean_slate_native_abi::directory::FOLDER_ID_BASE + 1 + slot as u64;
     }
     state.loaded = true;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clean_slate_native_abi::object::OBJECT_STATUS_STORE_ERROR;
+
+    /// #509 review L2: a rename onto a name the view hides is refused, so it never deletes a
+    /// file `/home` cannot see; one onto a free name goes on.
+    #[test]
+    fn a_rename_never_replaces_a_hidden_file() {
+        assert_eq!(hidden_target(Ok(())), Err(EEXIST));
+        assert_eq!(hidden_target(Err(OBJECT_STATUS_NOT_FOUND)), Ok(()));
+        assert_eq!(hidden_target(Err(OBJECT_STATUS_STORE_ERROR)), Err(EIO));
+    }
 }
