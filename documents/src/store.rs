@@ -1,19 +1,27 @@
 //! The Documents folder: a [`Store`] the app reads and writes files through, and its listing.
 //!
-//! [`DocStore`] is the store over the runtime's directory capability (#312, #414): the launch
-//! page's directory handle, which covers the Documents folder and nothing else of home. Host
-//! tests run it over the runtime's fake kernel, an in-memory object store.
+//! [`DocStore`] is the store over a directory capability from the launch page: the Documents
+//! folder's (#414, #509), a store folder reached with the folder operations
+//! (`storage::Folder`), which covers Documents and nothing else of home; or the app's own
+//! state directory (#464), a name table (`storage::Directory`). Host tests run it over the
+//! runtime's fake kernel, an in-memory object store.
+//!
+//! The app shows a folder as the name table it was before #509: [`Store::table`] lists the
+//! folder's files whose names a table holds (27 bytes at most), the first 15 of them, and the
+//! app keeps to those limits for what it makes. Folders in Documents are not shown (#466).
 
 use alloc::vec::Vec;
 
+use clean_slate_native_abi::directory::is_folder_directory;
 use clean_slate_native_abi::directory::{
     validate_name, DirectoryError, DirectoryTable, DIRECTORY_MAX_ENTRY_BYTES, DIRECTORY_NAME_MAX,
 };
+use clean_slate_native_abi::object::FolderRecord;
 use clean_slate_native_abi::status::{
     STATUS_EACCES, STATUS_EEXIST, STATUS_EFBIG, STATUS_EINVAL, STATUS_EIO, STATUS_ENAMETOOLONG,
     STATUS_ENOENT, STATUS_ENOSPC,
 };
-use clean_slate_runtime::storage::Directory;
+use clean_slate_runtime::storage::{Directory, Folder};
 use clean_slate_runtime::{Error, Syscalls};
 
 /// What the app needs from its folder. Every call reads the folder afresh: the native shell
@@ -34,15 +42,18 @@ pub trait Store {
     fn delete(&mut self, name: &[u8]) -> Result<(), Error>;
 }
 
-/// The store over a directory capability.
+/// The store over a directory capability: a folder directory's, or a name table's.
 pub struct DocStore<S: Syscalls> {
     sys: S,
     dir: Directory,
+    /// The folder `dir`'s capability names, when it is a folder directory (#509).
+    folder: Option<Folder>,
 }
 
 impl<S: Syscalls> DocStore<S> {
-    pub const fn new(sys: S, dir: Directory) -> Self {
-        Self { sys, dir }
+    pub fn new(sys: S, dir: Directory) -> Self {
+        let folder = is_folder_directory(dir.id()).then(|| Folder::new(dir.handle(), dir.id()));
+        Self { sys, dir, folder }
     }
 
     pub fn sys(&self) -> &S {
@@ -57,19 +68,61 @@ impl<S: Syscalls> DocStore<S> {
         self.dir
     }
 
-    /// Writes an empty table when the folder has none yet (first boot). Returns whether it
-    /// wrote one.
+    /// Writes an empty table when a table directory has none yet (first boot). Returns whether
+    /// it wrote one. A folder is the storage service's to make: never.
     pub fn ensure(&mut self) -> Result<bool, Error> {
-        self.dir.ensure(&mut self.sys)
+        match self.folder {
+            Some(_) => Ok(false),
+            None => self.dir.ensure(&mut self.sys),
+        }
+    }
+
+    /// The file `name` of the folder, `ENOENT` for none or for a folder.
+    fn file(&mut self, folder: Folder, name: &[u8]) -> Result<FolderRecord, Error> {
+        match folder.lookup(&mut self.sys, name)? {
+            record if record.is_folder() => Err(Error::Failed(STATUS_ENOENT)),
+            record => Ok(record),
+        }
+    }
+
+    /// Whether the folder has a child `name`.
+    fn has(&mut self, folder: Folder, name: &[u8]) -> Result<bool, Error> {
+        match folder.lookup(&mut self.sys, name) {
+            Ok(_) => Ok(true),
+            Err(Error::Failed(STATUS_ENOENT)) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 }
 
 impl<S: Syscalls> Store for DocStore<S> {
     fn table(&mut self) -> Result<DirectoryTable, Error> {
-        self.dir.table(&mut self.sys)
+        let Some(folder) = self.folder else {
+            return self.dir.table(&mut self.sys);
+        };
+        let mut table = DirectoryTable::empty();
+        let mut entries = folder.entries();
+        while let Some(entry) = entries.next(&mut self.sys) {
+            let entry = entry?;
+            if entry.is_folder() || validate_name(entry.name()).is_err() {
+                continue;
+            }
+            let Ok(slot) = table.free_slot() else {
+                break;
+            };
+            table.create_at(slot, entry.name()).map_err(name_error)?;
+            if let Some(row) = table.entry_mut(slot) {
+                row.len = entry.len.min(DIRECTORY_MAX_ENTRY_BYTES) as u32;
+            }
+        }
+        Ok(table)
     }
 
     fn read(&mut self, name: &[u8], out: &mut [u8]) -> Result<usize, Error> {
+        if let Some(folder) = self.folder {
+            let file = self.file(folder, name)?;
+            return folder.file(&file).read_at(&mut self.sys, 0, out);
+        }
         let entry = self.dir.open(&mut self.sys, name)?;
         match entry.object.read_at(&mut self.sys, 0, out) {
             // An entry never written has no object yet.
@@ -81,6 +134,17 @@ impl<S: Syscalls> Store for DocStore<S> {
     fn write(&mut self, name: &[u8], data: &[u8]) -> Result<(), Error> {
         if data.len() as u64 > DIRECTORY_MAX_ENTRY_BYTES {
             return Err(Error::Failed(STATUS_EFBIG));
+        }
+        if let Some(folder) = self.folder {
+            let file = match self.file(folder, name) {
+                Ok(file) => file,
+                Err(Error::Failed(STATUS_ENOENT)) => folder.create_file(&mut self.sys, name)?,
+                Err(error) => return Err(error),
+            };
+            let object = folder.file(&file);
+            object.write_at(&mut self.sys, 0, data)?;
+            object.truncate(&mut self.sys, data.len() as u64)?;
+            return folder.commit(&mut self.sys);
         }
         let entry = match self.dir.open(&mut self.sys, name) {
             Ok(entry) => entry,
@@ -95,6 +159,9 @@ impl<S: Syscalls> Store for DocStore<S> {
 
     fn create(&mut self, name: &[u8]) -> Result<(), Error> {
         validate_name(name).map_err(name_error)?;
+        if let Some(folder) = self.folder {
+            return folder.create_file(&mut self.sys, name).map(drop);
+        }
         if self.table()?.find(name).is_some() {
             return Err(Error::Failed(STATUS_EEXIST));
         }
@@ -103,6 +170,13 @@ impl<S: Syscalls> Store for DocStore<S> {
 
     fn rename(&mut self, from: &[u8], to: &[u8]) -> Result<(), Error> {
         validate_name(to).map_err(name_error)?;
+        if let Some(folder) = self.folder {
+            if from != to && self.has(folder, to)? {
+                return Err(Error::Failed(STATUS_EEXIST));
+            }
+            self.file(folder, from)?;
+            return folder.rename(&mut self.sys, from, folder, to);
+        }
         if from != to && self.table()?.find(to).is_some() {
             return Err(Error::Failed(STATUS_EEXIST));
         }
@@ -110,6 +184,10 @@ impl<S: Syscalls> Store for DocStore<S> {
     }
 
     fn delete(&mut self, name: &[u8]) -> Result<(), Error> {
+        if let Some(folder) = self.folder {
+            self.file(folder, name)?;
+            return folder.remove(&mut self.sys, name);
+        }
         self.dir.unlink(&mut self.sys, name)
     }
 }

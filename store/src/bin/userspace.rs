@@ -35,6 +35,7 @@ use clean_slate_service_fixtures::{
 };
 use clean_slate_store::access::AccessLedger;
 use clean_slate_store::heap::FreeListHeap;
+use clean_slate_store::home_migration::migrate_home_tables;
 use clean_slate_store::service::{
     ensure_folder_directories, flush_on_stop, serve_recorded, StopFlush,
 };
@@ -195,6 +196,12 @@ fn run_object_service(bootstrap: &mut StorageServiceBootstrap) -> Result<u64, u6
     let (mut store, opened) = open_store(bootstrap)?;
     let formatted = opened == Opened::Formatted;
     bootstrap.mounted_generation = store.committed_generation();
+    // #509: a store from before folders has home and Documents as name tables; they move
+    // into their folders once, in one commit. A failed move leaves the old layout on disk:
+    // mounting again drops what it staged, and the next start tries again.
+    if migrate_home_tables(&mut store).is_err() {
+        store = ObjectStore::mount(store.into_inner()).map_err(store_error_code)?;
+    }
     // The fixed-id folders exist before the first request names one (#509).
     ensure_folder_directories(&mut store).map_err(store_error_code)?;
     // Ready once the store is mounted or formatted. A refusal (no supervised instance, or

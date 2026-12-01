@@ -82,6 +82,8 @@ struct ObjectRequestSlot {
     /// An `OPEN_FOLDER` request's parent capability and the rights asked for (#509): the
     /// poll that finds it done gives the caller a handle on the folder.
     open: Option<OpenFolder>,
+    /// Through a names-only capability (#509, [`names_only`]): never a ledger record.
+    unledgered: bool,
 }
 
 /// What an `OPEN_FOLDER` request mints from (#509): the caller's capability it came through
@@ -136,6 +138,7 @@ impl ObjectRequestSlot {
             app: 0,
             directory: OBJECT_NO_DIRECTORY,
             open: None,
+            unledgered: false,
         }
     }
 }
@@ -268,6 +271,18 @@ impl ObjectRequestQueue {
         }
     }
 
+    /// Marks `request_id` as one the storage service may record nothing of (#509): a names-only
+    /// capability's listing or lookup.
+    pub fn set_unledgered(&mut self, request_id: u64) {
+        if let Some(slot) = self
+            .slots
+            .iter_mut()
+            .find(|slot| slot.request_id == request_id)
+        {
+            slot.unledgered = true;
+        }
+    }
+
     /// Marks `request_id` as an `OPEN_FOLDER` through `open`'s capability (#509).
     pub fn set_open(&mut self, request_id: u64, open: OpenFolder) {
         if let Some(slot) = self
@@ -301,10 +316,10 @@ impl ObjectRequestQueue {
 
     /// Whether the storage service may record a `mode` access of `object` for the in-service
     /// request `request_id` (`OBJECT_SUBOP_RECORD_ACCESS`), and the facts the record carries.
-    /// Only requests through a ledgered directory's capability are recorded. The object is
-    /// the request's own, in any mode; or, for a write of a name table the capability reaches
-    /// (its own or a named folder's, #414), one of that table's entries, created, deleted or
-    /// renamed by the write.
+    /// Only requests through a folder directory's capability are recorded (#509: home, its
+    /// Documents and the folders in them are the user's; the service knows which folders those
+    /// are). The object is a store id, in the mode the request's op has: a folder op's child or
+    /// folder, or a byte op's own file.
     pub fn access_facts(
         &self,
         request_id: u64,
@@ -315,7 +330,7 @@ impl ObjectRequestQueue {
             .slots
             .iter()
             .find(|slot| slot.request_id == request_id && slot.state == SlotState::InService)?;
-        if slot.directory == OBJECT_NO_DIRECTORY {
+        if slot.directory == OBJECT_NO_DIRECTORY || slot.unledgered {
             return None;
         }
         let facts = AccessFacts {
@@ -323,24 +338,9 @@ impl ObjectRequestQueue {
             app: slot.app,
             directory: slot.directory,
         };
-        if directory::is_folder_directory(slot.directory) {
-            // #509: the storage service knows which folders are a user's and which child a
-            // folder op touched; it may name a store id only, in the mode the op has.
-            return folder_access_fits(slot.op, slot.object_id, object, mode).then_some(facts);
-        }
-        if !directory::is_ledgered(slot.directory) {
-            return None;
-        }
-        let own = object == slot.object_id
-            && (object == slot.directory || directory::covers(slot.directory, object));
-        let by_table = directory::is_table_under(slot.directory, slot.object_id)
-            && matches!(slot.op, OBJECT_OP_WRITE | OBJECT_OP_WRITE_AT)
-            && directory::is_entry_of(slot.object_id, object)
-            && matches!(
-                mode,
-                FileAccess::Create | FileAccess::Delete | FileAccess::Rename
-            );
-        (own || by_table).then_some(facts)
+        (directory::is_folder_directory(slot.directory)
+            && folder_access_fits(slot.op, slot.object_id, slot.directory, object, mode))
+        .then_some(facts)
     }
 
     pub fn poll(
@@ -571,18 +571,39 @@ fn required_rights(op: u64) -> Option<Rights> {
     }
 }
 
-/// Whether a record the storage service makes for a request through a folder directory fits
-/// it (#509): a store id, in the mode the op has; a byte op's record names its own object.
-fn folder_access_fits(op: u64, request_object: u64, object: u64, mode: FileAccess) -> bool {
-    if !directory::is_tree_id(object) {
-        return false;
+/// Whether `op` under a capability with `rights` is a names-only use (#509): a listing or a
+/// lookup through a capability with `INSPECT | DIRECTORY` and no `READ`, which sees names and
+/// lengths but reads no file. The ledger's own name lookups use one, and are not ledgered.
+/// `None` when the capability may not do `op` that way.
+fn names_only(op: u64, rights: Rights) -> Option<bool> {
+    if !matches!(op, OBJECT_OP_LIST | OBJECT_OP_LOOKUP) || rights.contains(Rights::READ) {
+        return Some(false);
     }
+    rights
+        .contains(Rights::INSPECT.union(Rights::DIRECTORY))
+        .then_some(true)
+}
+
+/// Whether a record the storage service makes for a request through folder directory
+/// `directory` fits it (#509): a store id, or the directory's own id when the request names
+/// it, in the mode the op has; a byte op's record names its own object.
+fn folder_access_fits(
+    op: u64,
+    request_object: u64,
+    directory: u64,
+    object: u64,
+    mode: FileAccess,
+) -> bool {
+    let store_id = directory::is_tree_id(object);
+    let own = object == directory && request_object == directory;
     match op {
-        OBJECT_OP_CREATE_FOLDER | OBJECT_OP_CREATE_FILE => mode == FileAccess::Create,
-        OBJECT_OP_REMOVE => mode == FileAccess::Delete,
-        OBJECT_OP_RENAME => mode == FileAccess::Rename,
-        OBJECT_OP_LIST | OBJECT_OP_LOOKUP | OBJECT_OP_OPEN_FOLDER => mode == FileAccess::Read,
-        _ => object == request_object,
+        OBJECT_OP_CREATE_FOLDER | OBJECT_OP_CREATE_FILE => store_id && mode == FileAccess::Create,
+        OBJECT_OP_REMOVE => store_id && mode == FileAccess::Delete,
+        OBJECT_OP_RENAME => store_id && mode == FileAccess::Rename,
+        OBJECT_OP_LIST | OBJECT_OP_LOOKUP | OBJECT_OP_OPEN_FOLDER => {
+            (store_id || own) && mode == FileAccess::Read
+        }
+        _ => store_id && object == request_object,
     }
 }
 
@@ -718,20 +739,27 @@ pub(crate) fn object_queue_submit(
     Ok(request_id)
 }
 
-/// Kernel-internal check of a holder's directory capability: `op` on the directory
-/// `directory`'s table, or with `Rights::DIRECTORY` on one of its entry objects (#312) or a
-/// named folder's table or entries (`directory::covers`, #414). The
-/// same rule as a native holder's `SUBMIT_AT` through a directory capability.
+/// Kernel-internal check of a holder's directory capability: `op` on `directory` itself, or
+/// with `Rights::DIRECTORY` on what it reaches: a table directory's entry objects (#312,
+/// `directory::covers`), a folder directory's store ids (#509, which the storage service
+/// checks are within it), and a folder op only under a folder directory. The same rule as a
+/// native holder's `SUBMIT_AT` through a directory capability ([`object_epoch`],
+/// [`folder_op_target`]).
 #[cfg(clean_slate_linux_rootfs)]
 pub(crate) fn authorize_holder_directory_op(
     holder: HolderId,
     directory: u64,
     op: u64,
     object_id: u64,
+    offset: u64,
 ) -> Result<(), SyscallQueueError> {
     let mut required = required_rights(op).ok_or(SyscallQueueError::InvalidRequest)?;
+    let resource = ResourceRef::object(directory);
+    if folder_op_target(resource, op, offset).is_err() {
+        return Err(SyscallQueueError::UnauthorizedHolder);
+    }
     if object_id != directory {
-        if !directory::covers(directory, object_id) {
+        if object_epoch(resource, Rights::DIRECTORY, object_id).is_err() {
             return Err(SyscallQueueError::UnauthorizedHolder);
         }
         required = required.union(Rights::DIRECTORY);
@@ -757,7 +785,7 @@ pub(crate) fn object_queue_submit_under(
     offset: u64,
     payload: &[u8],
 ) -> Result<u64, SyscallQueueError> {
-    authorize_holder_directory_op(client, authority_id, op, object_id)?;
+    authorize_holder_directory_op(client, authority_id, op, object_id, offset)?;
     let request_id = queue_mut().submit_at(
         client,
         op,
@@ -1004,10 +1032,15 @@ fn authorize_object_op(
     object_id: u64,
     op: u64,
     offset: u64,
-) -> Result<(u64, u64), CapabilityError> {
+) -> Result<(u64, u64, bool), CapabilityError> {
     let holder = current_holder().map_err(|_| CapabilityError::UnauthorizedHolder)?;
-    let required = required_rights(op).ok_or(CapabilityError::InvalidHandle)?;
+    let mut required = required_rights(op).ok_or(CapabilityError::InvalidHandle)?;
+    if matches!(op, OBJECT_OP_LIST | OBJECT_OP_LOOKUP) {
+        // `READ` or, names only, `INSPECT`: checked below.
+        required = Rights::DIRECTORY;
+    }
     let record = authorize_current_class(raw_handle, ResourceClass::PersistentObject, required)?;
+    let unledgered = names_only(op, record.rights).ok_or(CapabilityError::MissingRight)?;
     let directory = if record.rights.contains(Rights::DIRECTORY) {
         record.resource.id
     } else {
@@ -1032,7 +1065,7 @@ fn authorize_object_op(
         }
     };
     log_allowed(holder, object_id, op);
-    Ok((epoch, directory))
+    Ok((epoch, directory, unledgered))
 }
 
 /// The mode an op's refused access is recorded with.
@@ -1178,7 +1211,7 @@ fn handle_submit(frame: &mut SyscallContext) {
             return;
         }
     };
-    let (epoch, directory) = match authorize_object_op(raw_handle, object_id, op, 0) {
+    let (epoch, directory, _) = match authorize_object_op(raw_handle, object_id, op, 0) {
         Ok(authorized) => authorized,
         Err(error) => {
             log_deny(holder, object_id, op, error);
@@ -1247,7 +1280,7 @@ fn handle_submit_at(frame: &mut SyscallContext) {
     } else {
         None
     };
-    let (epoch, directory) =
+    let (epoch, directory, unledgered) =
         match authorize_object_op(raw_handle, submit.object_id, submit.op, submit.offset) {
             Ok(authorized) => authorized,
             Err(error) => {
@@ -1278,6 +1311,9 @@ fn handle_submit_at(frame: &mut SyscallContext) {
     ) {
         Ok(request_id) => {
             set_request_origin(request_id, holder, directory);
+            if unledgered {
+                queue_mut().set_unledgered(request_id);
+            }
             if let Some(requested) = open {
                 queue_mut().set_open(
                     request_id,
@@ -1710,20 +1746,20 @@ mod tests {
         assert_eq!(required_rights(99), None);
     }
 
-    /// #409: the service sees the attested app and directory, and may record an access only
-    /// of what the request touches, through a ledgered directory.
+    /// #409, #509: the service sees the attested app and directory, and may record an access
+    /// only of what the request touches, through a folder directory, by store id.
     #[test]
     fn access_records_fit_the_request_in_service() {
         let home = directory::HOME_DIRECTORY_ID;
-        let entry = directory::entry_object_id(home, 0);
+        let file = directory::FOLDER_ID_BASE + 12;
         let mut queue = ObjectRequestQueue::new();
         let client = HolderId(3);
-        let read = queue.submit(client, OBJECT_OP_READ, entry, 0, &[]).unwrap();
+        let read = queue.submit(client, OBJECT_OP_READ, file, 0, &[]).unwrap();
         queue.set_origin(read, 0x21, home);
-        let table = queue
-            .submit_at(client, OBJECT_OP_WRITE_AT, home, 0, 0, &[0; 4])
+        let create = queue
+            .submit_native_at(client, OBJECT_OP_CREATE_FILE, home, 0, 0, b"note")
             .unwrap();
-        queue.set_origin(table, 0x21, home);
+        queue.set_origin(create, 0x21, home);
         let audit = 0x004F_0000;
         let unledgered = queue
             .submit(client, OBJECT_OP_READ, audit + 1, 0, &[])
@@ -1731,7 +1767,7 @@ mod tests {
         queue.set_origin(unledgered, 0x30, audit);
 
         // Pending, not yet in service: nothing to record.
-        assert_eq!(queue.access_facts(read, entry, FileAccess::Read), None);
+        assert_eq!(queue.access_facts(read, file, FileAccess::Read), None);
         let first = queue.service_next().unwrap();
         assert_eq!((first.app, first.directory), (0x21, home));
         let facts = AccessFacts {
@@ -1740,36 +1776,28 @@ mod tests {
             directory: home,
         };
         assert_eq!(
-            queue.access_facts(read, entry, FileAccess::Read),
+            queue.access_facts(read, file, FileAccess::Read),
             Some(facts)
         );
-        // Another object, even in the same directory, is not this read's.
-        assert_eq!(queue.access_facts(read, entry + 1, FileAccess::Read), None);
-        assert_eq!(
-            queue.access_facts(read, entry, FileAccess::Create),
-            Some(facts)
-        );
+        // Another object, even in the same folder, is not this read's.
+        assert_eq!(queue.access_facts(read, file + 1, FileAccess::Read), None);
 
         queue.service_next().unwrap();
-        // A table write creates, deletes and renames entries, and writes its own table.
-        for mode in [FileAccess::Create, FileAccess::Delete, FileAccess::Rename] {
-            assert_eq!(queue.access_facts(table, entry + 4, mode), Some(facts));
-        }
-        assert_eq!(queue.access_facts(table, entry, FileAccess::Read), None);
+        // A create names the new child, a store id, as a create and nothing else.
         assert_eq!(
-            queue.access_facts(table, home, FileAccess::Write),
+            queue.access_facts(create, file + 4, FileAccess::Create),
             Some(facts)
         );
+        for mode in [FileAccess::Delete, FileAccess::Rename, FileAccess::Write] {
+            assert_eq!(queue.access_facts(create, file + 4, mode), None);
+        }
+        // Never a fixed id: home's old table entries are nothing the service may name.
         assert_eq!(
-            queue.access_facts(table, home + 0x100, FileAccess::Create),
-            None
-        );
-
-        // #414: a home table write may name Documents' entries only through its table.
-        let docs = directory::DOCUMENTS_DIRECTORY_ID;
-        assert!(directory::is_table_under(home, docs));
-        assert_eq!(
-            queue.access_facts(table, docs + 1, FileAccess::Create),
+            queue.access_facts(
+                create,
+                directory::entry_object_id(home, 0),
+                FileAccess::Create
+            ),
             None
         );
 
@@ -2009,58 +2037,33 @@ mod tests {
         }
     }
 
-    /// #414: the documents grant's capability (root `READ | WRITE | DIRECTORY` on the
-    /// documents table) reaches the documents table and its entries and nothing else; home's
-    /// reaches its own entries and the documents folder inside it.
+    /// #414, #509: the home and Documents grants' capabilities (root `READ | WRITE |
+    /// DIRECTORY` on the folder's fixed id) are folder directories: each reaches its own id and
+    /// store ids, which the storage service checks are within it, and no fixed id, its old
+    /// table entries and the other's fixed id included.
     #[test]
-    fn the_documents_capability_covers_the_documents_range_only() {
+    fn the_home_and_documents_capabilities_reach_store_ids_only() {
         use directory::{entry_object_id, DOCUMENTS_DIRECTORY_ID, HOME_DIRECTORY_ID};
         let rights = Rights::READ.union(Rights::WRITE).union(Rights::DIRECTORY);
-        let documents = ResourceRef::object(DOCUMENTS_DIRECTORY_ID);
         let unbound = Ok(clean_slate_service_fixtures::OBJECT_EPOCH_UNBOUND);
-        assert_eq!(
-            object_epoch(documents, rights, DOCUMENTS_DIRECTORY_ID),
-            Ok(documents.instance_generation)
-        );
-        for slot in [0, directory::DIRECTORY_MAX_ENTRIES - 1] {
-            assert_eq!(
-                object_epoch(
-                    documents,
-                    rights,
-                    entry_object_id(DOCUMENTS_DIRECTORY_ID, slot)
-                ),
-                unbound
-            );
+        for id in [HOME_DIRECTORY_ID, DOCUMENTS_DIRECTORY_ID] {
+            let resource = ResourceRef::object(id);
+            assert_eq!(object_epoch(resource, rights, id), Ok(0));
+            assert_eq!(object_epoch(resource, rights, FOLDER_A), unbound);
+            for refused in [
+                entry_object_id(HOME_DIRECTORY_ID, 0),
+                entry_object_id(DOCUMENTS_DIRECTORY_ID, 3),
+                HOME_DIRECTORY_ID ^ DOCUMENTS_DIRECTORY_ID ^ id,
+                directory::app_state_directory_id(0x5303),
+            ] {
+                assert_eq!(
+                    object_epoch(resource, rights, refused),
+                    Err(CapabilityError::WrongResource),
+                    "{refused:#x}"
+                );
+            }
+            assert_eq!(folder_op_target(resource, OBJECT_OP_LIST, 0), Ok(()));
         }
-        // Home's table and files are refused, and so is the object after the last entry.
-        for refused in [
-            HOME_DIRECTORY_ID,
-            entry_object_id(HOME_DIRECTORY_ID, 0),
-            entry_object_id(HOME_DIRECTORY_ID, directory::DIRECTORY_MAX_ENTRIES - 1),
-            entry_object_id(DOCUMENTS_DIRECTORY_ID, directory::DIRECTORY_MAX_ENTRIES),
-            DOCUMENTS_DIRECTORY_ID - 1,
-        ] {
-            assert_eq!(
-                object_epoch(documents, rights, refused),
-                Err(CapabilityError::WrongResource),
-                "{refused:#x}"
-            );
-        }
-        // The home capability reaches into its Documents folder.
-        let home = ResourceRef::object(HOME_DIRECTORY_ID);
-        assert_eq!(object_epoch(home, rights, DOCUMENTS_DIRECTORY_ID), unbound);
-        assert_eq!(
-            object_epoch(home, rights, entry_object_id(DOCUMENTS_DIRECTORY_ID, 3)),
-            unbound
-        );
-        assert_eq!(
-            object_epoch(
-                home,
-                Rights::READ.union(Rights::WRITE),
-                DOCUMENTS_DIRECTORY_ID
-            ),
-            Err(CapabilityError::WrongResource)
-        );
     }
 
     /// #464: two rows holding `Grant::AppState` each get root `READ | WRITE | DIRECTORY` on
@@ -2547,6 +2550,41 @@ mod tests {
         assert_eq!(store.read_object_by_id(in_b), Ok(std::vec::Vec::new()));
     }
 
+    /// #509: a capability with `INSPECT | DIRECTORY` and no `READ` lists and looks up names,
+    /// reads nothing, and is never ledgered: the ledger's own name lookups.
+    #[test]
+    fn a_names_only_capability_lists_and_is_never_ledgered() {
+        let names = Rights::INSPECT.union(Rights::DIRECTORY);
+        assert_eq!(names_only(OBJECT_OP_LIST, names), Some(true));
+        assert_eq!(names_only(OBJECT_OP_LOOKUP, names), Some(true));
+        assert_eq!(names_only(OBJECT_OP_LIST, Rights::DIRECTORY), None);
+        let read = Rights::READ.union(Rights::DIRECTORY);
+        assert_eq!(names_only(OBJECT_OP_LIST, read), Some(false));
+        assert_eq!(names_only(OBJECT_OP_READ_AT, names), Some(false));
+        // A read through it still needs `READ`, which it lacks.
+        assert!(!names.contains(required_rights(OBJECT_OP_READ_AT).unwrap()));
+        assert!(!names.contains(required_rights(OBJECT_OP_OPEN_FOLDER).unwrap()));
+
+        let mut queue = ObjectRequestQueue::new();
+        let client = HolderId(3);
+        let list = queue
+            .submit_native_at(
+                client,
+                OBJECT_OP_LIST,
+                directory::HOME_DIRECTORY_ID,
+                0,
+                0,
+                &[],
+            )
+            .unwrap();
+        queue.set_origin(list, 0x40, directory::HOME_DIRECTORY_ID);
+        queue.set_unledgered(list);
+        queue.service_next().unwrap();
+        for object in [directory::HOME_DIRECTORY_ID, FOLDER_A] {
+            assert_eq!(queue.access_facts(list, object, FileAccess::Read), None);
+        }
+    }
+
     /// #509: through a folder directory the storage service may record a store id only, in
     /// the mode its op has.
     #[test]
@@ -2554,11 +2592,13 @@ mod tests {
         assert!(folder_access_fits(
             OBJECT_OP_CREATE_FILE,
             PROBE_FOLDER,
+            PROBE_FOLDER,
             FOLDER_A,
             FileAccess::Create
         ));
         assert!(!folder_access_fits(
             OBJECT_OP_CREATE_FILE,
+            PROBE_FOLDER,
             PROBE_FOLDER,
             FOLDER_A,
             FileAccess::Delete
@@ -2566,11 +2606,13 @@ mod tests {
         assert!(folder_access_fits(
             OBJECT_OP_REMOVE,
             PROBE_FOLDER,
+            PROBE_FOLDER,
             FOLDER_A,
             FileAccess::Delete
         ));
         assert!(folder_access_fits(
             OBJECT_OP_RENAME,
+            PROBE_FOLDER,
             PROBE_FOLDER,
             FOLDER_A,
             FileAccess::Rename
@@ -2578,18 +2620,21 @@ mod tests {
         assert!(folder_access_fits(
             OBJECT_OP_LIST,
             PROBE_FOLDER,
+            PROBE_FOLDER,
             FOLDER_A,
             FileAccess::Read
         ));
         assert!(folder_access_fits(
             OBJECT_OP_WRITE_AT,
             FOLDER_A,
+            PROBE_FOLDER,
             FOLDER_A,
             FileAccess::Write
         ));
         assert!(!folder_access_fits(
             OBJECT_OP_WRITE_AT,
             FOLDER_A,
+            PROBE_FOLDER,
             FOLDER_A + 1,
             FileAccess::Write
         ));
@@ -2597,13 +2642,30 @@ mod tests {
             OBJECT_OP_READ_AT,
             PROBE_FOLDER,
             PROBE_FOLDER,
+            PROBE_FOLDER,
             FileAccess::Read
         ));
         assert!(!folder_access_fits(
             OBJECT_OP_LIST,
             PROBE_FOLDER,
+            PROBE_FOLDER,
             0x004D_0001,
             FileAccess::Read
+        ));
+        // Listing its own folder by the capability's id is recorded on that id.
+        assert!(folder_access_fits(
+            OBJECT_OP_LIST,
+            PROBE_FOLDER,
+            PROBE_FOLDER,
+            PROBE_FOLDER,
+            FileAccess::Read
+        ));
+        assert!(!folder_access_fits(
+            OBJECT_OP_CREATE_FILE,
+            PROBE_FOLDER,
+            PROBE_FOLDER,
+            PROBE_FOLDER,
+            FileAccess::Create
         ));
 
         let mut queue = ObjectRequestQueue::new();

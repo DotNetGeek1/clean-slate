@@ -1,19 +1,25 @@
-//! Persistent writable `/home` backed by storage-service objects (#304).
+//! Persistent writable `/home`: the Linux projection of the native home folder (#304, #509,
+//! #440).
 //!
-//! `/home` is a flat directory of up to [`clean_slate_native_abi::directory::DIRECTORY_MAX_ENTRIES`] files that survives reboots: the
-//! files a Linux Doom port writes (save games, its config, screenshots). It is not a
-//! filesystem. Each file is one object, and the name table ([`HomeTable`]) is one more.
+//! Home is defined natively (`clean_slate_native_abi::directory::HOME_DIRECTORY_ID`, a store
+//! folder the storage service creates); `/home` shows its files, the native shell's and the
+//! Documents app's folder's neighbours, as a flat directory of up to
+//! [`clean_slate_native_abi::directory::DIRECTORY_MAX_ENTRIES`] files: the files a Linux Doom
+//! port writes (save games, its config, screenshots). It is not a filesystem. The kernel keeps
+//! the view as a slot table ([`HomeTable`]) with each file's store id beside it; a folder in
+//! home (Documents) and a file whose name `/home` cannot hold (over 27 bytes) are not shown,
+//! and nothing past the first 15 files is.
 //!
-//! - **Durability.** File writes and truncates go to the storage service as `WRITE_AT` and
-//!   `TRUNCATE` requests, which it stages without committing. Writing the name table, with
-//!   every file's current length, is a whole-object write, which commits, so the table and
-//!   all staged file bytes become durable together. The table is written when a file is
-//!   created, renamed or unlinked, and by `close` of a writable fd, `fsync` and `fdatasync`
-//!   when anything changed since the last commit. A crash loses what was written since then,
-//!   never the agreement between the table's lengths and the bytes.
-//! - **Authority.** One capability, `READ`/`WRITE` on [`HOME_TABLE_OBJECT_ID`], authorises
-//!   every file in `/home`: the per-holder capability quota cannot hold one per file. Bound
-//!   per-file capabilities are a later stage.
+//! - **Durability.** Creates, renames and unlinks are the storage service's folder operations
+//!   on the home folder, each committed before it completes. File writes and truncates go to
+//!   the file's store id as `WRITE_AT` and `TRUNCATE`, which the service stages without
+//!   committing; `close` of a writable fd, `fsync` and `fdatasync` commit them when anything
+//!   changed since the last commit. A crash loses what was written since then.
+//! - **Authority.** One capability, `READ`/`WRITE`/`DIRECTORY` on the home folder
+//!   ([`HOME_TABLE_OBJECT_ID`]), authorises every file in it: the kernel forwards the home
+//!   folder's store ids with home attested, and the storage service checks they are within
+//!   it, as for a native app's folder capability. The per-holder capability quota cannot hold
+//!   one capability per file.
 //! - **Blocking.** Every request blocks the calling thread and restarts the syscall when the
 //!   service completes it. A syscall that needs several requests (a long `write`, or a
 //!   create that truncates the slot's object then commits) records its progress in a
@@ -27,17 +33,23 @@
 
 use clean_slate_capability::HolderId;
 use clean_slate_linux_abi::{
-    LinuxErrno, LinuxSyscallRequest, EACCES, EFAULT, EFBIG, EIO, ENOENT, ENOSPC,
+    LinuxErrno, LinuxSyscallRequest, EACCES, EEXIST, EFAULT, EFBIG, EIO, EISDIR, ENAMETOOLONG,
+    ENOENT, ENOSPC, ENOTDIR,
+};
+use clean_slate_native_abi::directory::DIRECTORY_MAX_ENTRIES;
+use clean_slate_native_abi::object::{
+    encode_rename, FolderRecord, FOLDER_LIST_RECORDS, FOLDER_RECORD_BYTES, OBJECT_OP_CREATE_FILE,
+    OBJECT_OP_LIST, OBJECT_OP_REMOVE, OBJECT_OP_RENAME, OBJECT_STATUS_IS_A_FOLDER,
+    OBJECT_STATUS_NAME_TAKEN, OBJECT_STATUS_NAME_TOO_LONG, OBJECT_STATUS_NOT_A_FOLDER,
 };
 use clean_slate_service_fixtures::{
-    OBJECT_MAX_PAYLOAD_BYTES, OBJECT_OP_READ, OBJECT_OP_READ_AT, OBJECT_OP_TRUNCATE,
-    OBJECT_OP_WRITE, OBJECT_OP_WRITE_AT, OBJECT_STATUS_NOT_FOUND, OBJECT_STATUS_NO_SPACE,
-    OBJECT_STATUS_PENDING, OBJECT_STATUS_TOO_LARGE,
+    OBJECT_MAX_PAYLOAD_BYTES, OBJECT_OP_COMMIT, OBJECT_OP_READ, OBJECT_OP_READ_AT,
+    OBJECT_OP_TRUNCATE, OBJECT_OP_WRITE, OBJECT_OP_WRITE_AT, OBJECT_STATUS_NOT_FOUND,
+    OBJECT_STATUS_NO_SPACE, OBJECT_STATUS_PENDING, OBJECT_STATUS_TOO_LARGE,
 };
 
 pub(crate) use super::home_table::{
-    errno, home_file_object_id, validate_name, HomeTable, HOME_MAX_FILE_BYTES, HOME_TABLE_BYTES,
-    HOME_TABLE_OBJECT_ID,
+    errno, validate_name, HomeTable, HOME_MAX_FILE_BYTES, HOME_TABLE_OBJECT_ID,
 };
 use crate::capability::object::{
     authorize_holder_object_op, object_queue_poll, object_queue_submit_under,
@@ -74,9 +86,11 @@ struct PendingOp {
 
 struct HomeState {
     loaded: bool,
-    /// The stored table did not decode: `/home` fails with `EIO` rather than overwrite it.
-    refused: bool,
+    /// Children of the home folder listed so far by a load in progress.
+    load_cursor: u64,
     table: HomeTable,
+    /// Each slot's file: its store id in the home folder (#509).
+    ids: [u64; DIRECTORY_MAX_ENTRIES],
     /// Count of changes to file bytes or lengths, and the count the last commit covered.
     changes: u64,
     committed: u64,
@@ -87,8 +101,9 @@ impl HomeState {
     const fn new() -> Self {
         Self {
             loaded: false,
-            refused: false,
+            load_cursor: 0,
             table: HomeTable::empty(),
+            ids: [0; DIRECTORY_MAX_ENTRIES],
             changes: 0,
             committed: 0,
             ops: [None; PENDING_OPS],
@@ -193,6 +208,10 @@ fn status_errno(status: u64) -> LinuxErrno {
         OBJECT_STATUS_NO_SPACE => ENOSPC,
         OBJECT_STATUS_TOO_LARGE => EFBIG,
         OBJECT_STATUS_NOT_FOUND => ENOENT,
+        OBJECT_STATUS_NAME_TAKEN => EEXIST,
+        OBJECT_STATUS_IS_A_FOLDER => EISDIR,
+        OBJECT_STATUS_NOT_A_FOLDER => ENOTDIR,
+        OBJECT_STATUS_NAME_TOO_LONG => ENAMETOOLONG,
         _ => EIO,
     }
 }
@@ -213,9 +232,9 @@ fn block_on(
 }
 
 /// Sends one object request for the calling syscall, or collects its completion when the
-/// syscall was restarted for it. `payload` is the bytes of a write; for a `READ_AT` its
-/// length is the bytes asked for. Every submission is authorised by the caller's right on
-/// the `/home` table object.
+/// syscall was restarted for it. `payload` is the bytes of a write or a folder op's names;
+/// for a `READ_AT` its length is the bytes asked for. Every submission is authorised by the
+/// caller's directory capability on the home folder.
 fn object_request(
     request: &LinuxSyscallRequest,
     ctx: &mut LinuxSyscallContext<'_>,
@@ -324,8 +343,9 @@ pub(crate) fn home_file_name(path: &[u8]) -> Option<&[u8]> {
     (!name.is_empty()).then_some(name)
 }
 
-/// Loads the name table on first use after boot, after checking the caller may use
-/// `/home` at all (`READ`, or `WRITE` when `write`).
+/// Loads the view of the home folder on first use after boot, after checking the caller may
+/// use `/home` at all (`READ`, or `WRITE` when `write`): its files, a page of the folder's
+/// listing per request.
 pub(crate) fn ensure_loaded(
     request: &LinuxSyscallRequest,
     ctx: &mut LinuxSyscallContext<'_>,
@@ -333,50 +353,62 @@ pub(crate) fn ensure_loaded(
 ) -> Result<Flow<()>, LinuxErrno> {
     authorize(ctx.pid, write)?;
     let state = home();
-    if state.refused {
-        return Err(EIO);
-    }
-    if state.loaded {
-        return Ok(Flow::Done(()));
-    }
-    let completion = step!(object_request(
-        request,
-        ctx,
-        OBJECT_OP_READ_AT,
-        HOME_TABLE_OBJECT_ID,
-        0,
-        &[0; HOME_TABLE_BYTES],
-        0
-    )?);
-    if state.loaded {
-        return Ok(Flow::Done(()));
-    }
-    match completion.status {
-        Ok(()) => match HomeTable::decode(&completion.payload[..completion.len]) {
-            Ok(table) => {
-                state.table = table;
-                state.loaded = true;
+    while !state.loaded {
+        let cursor = state.load_cursor;
+        let completion = step!(object_request(
+            request,
+            ctx,
+            OBJECT_OP_LIST,
+            HOME_TABLE_OBJECT_ID,
+            cursor,
+            &[],
+            0
+        )?);
+        // Another process's load may have got here first.
+        if state.loaded || state.load_cursor != cursor {
+            continue;
+        }
+        completion.status.map_err(status_errno)?;
+        let page = &completion.payload[..completion.len.min(OBJECT_MAX_PAYLOAD_BYTES)];
+        let records = page.chunks_exact(FOLDER_RECORD_BYTES);
+        let count = records.len();
+        for record in records.filter_map(FolderRecord::decode) {
+            show(state, &record);
+        }
+        state.load_cursor = cursor + count as u64;
+        if count < FOLDER_LIST_RECORDS {
+            state.loaded = true;
+            if state.table.live_count() == 0 {
+                // A home with no file yet: a new store's.
+                crate::diagnostics::log::kernel_log_line("[HOME] loaded files=0 bytes=0 (new)");
+            } else {
                 crate::diagnostics::log::kernel_log_fmt(format_args!(
                     "[HOME] loaded files={} bytes={}\n",
-                    table.live_count(),
-                    table.total_bytes()
+                    state.table.live_count(),
+                    state.table.total_bytes()
                 ));
             }
-            Err(_) => {
-                state.refused = true;
-                crate::diagnostics::log::kernel_log_line("[HOME] table refused: not a /home table");
-                return Err(EIO);
-            }
-        },
-        // A store that never had `/home`: it starts empty.
-        Err(OBJECT_STATUS_NOT_FOUND) => {
-            state.table = HomeTable::empty();
-            state.loaded = true;
-            crate::diagnostics::log::kernel_log_line("[HOME] loaded files=0 bytes=0 (new)");
         }
-        Err(status) => return Err(status_errno(status)),
     }
     Ok(Flow::Done(()))
+}
+
+/// Adds a child of the home folder to the view: a file whose name `/home` holds, while a slot
+/// is free.
+fn show(state: &mut HomeState, record: &FolderRecord) {
+    if record.is_folder() || state.table.find(record.name()).is_some() {
+        return;
+    }
+    let Ok(slot) = state.table.free_slot() else {
+        return;
+    };
+    if state.table.create_at(slot, record.name()).is_err() {
+        return;
+    }
+    if let Some(entry) = state.table.entry_mut(slot) {
+        entry.len = record.len.min(HOME_MAX_FILE_BYTES) as u32;
+    }
+    state.ids[slot] = record.id;
 }
 
 /// The loaded table. Callers have run [`ensure_loaded`] in this syscall.
@@ -400,39 +432,17 @@ fn note_change() {
     state.changes = state.changes.wrapping_add(1);
 }
 
-/// Writes the table, committing it and every staged file change. `apply` runs on the
-/// table once the commit is durable; the table sent is the current one with `apply` run
-/// on a copy, so a restart that recomputes it sends the same bytes.
-fn commit_with(
-    request: &LinuxSyscallRequest,
-    ctx: &mut LinuxSyscallContext<'_>,
-    apply: impl Fn(&mut HomeTable) -> Result<(), LinuxErrno>,
-) -> Result<Flow<()>, LinuxErrno> {
-    let state = home();
-    let mut next = state.table;
-    apply(&mut next)?;
-    let changes = state.changes;
-    let completion = step!(object_request(
-        request,
-        ctx,
-        OBJECT_OP_WRITE,
-        HOME_TABLE_OBJECT_ID,
-        0,
-        &next.encode(),
-        changes
-    )?);
-    completion.status.map_err(status_errno)?;
-    apply(&mut state.table)?;
-    state.committed = completion.tag;
+/// Logs a committed change of `/home`.
+fn log_commit(state: &HomeState) {
     crate::diagnostics::log::kernel_log_fmt(format_args!(
         "[HOME] commit files={} bytes={}\n",
         state.table.live_count(),
         state.table.total_bytes()
     ));
-    Ok(Flow::Done(()))
 }
 
-/// Commits when anything changed since the last commit (`close`, `fsync`, `fdatasync`).
+/// Commits every staged file change when anything changed since the last commit (`close`,
+/// `fsync`, `fdatasync`).
 pub(crate) fn sync(
     request: &LinuxSyscallRequest,
     ctx: &mut LinuxSyscallContext<'_>,
@@ -441,32 +451,33 @@ pub(crate) fn sync(
     if !state.loaded || state.changes == state.committed {
         return Ok(Flow::Done(()));
     }
-    commit_with(request, ctx, |_| Ok(()))
-}
-
-/// Stages `slot`'s object cut or extended to `len`.
-fn truncate_object(
-    request: &LinuxSyscallRequest,
-    ctx: &mut LinuxSyscallContext<'_>,
-    slot: usize,
-    len: u64,
-) -> Result<Flow<()>, LinuxErrno> {
+    let changes = state.changes;
     let completion = step!(object_request(
         request,
         ctx,
-        OBJECT_OP_TRUNCATE,
-        home_file_object_id(slot),
-        len,
+        OBJECT_OP_COMMIT,
+        HOME_TABLE_OBJECT_ID,
+        0,
         &[],
-        0
+        changes
     )?);
     completion.status.map_err(status_errno)?;
+    state.committed = completion.tag;
+    log_commit(state);
     Ok(Flow::Done(()))
 }
 
-/// Creates `name` in `/home`, returning its slot; an existing file is returned as is.
-/// The slot's object is emptied first (a crash or earlier file may have left bytes in it),
-/// then the table commit makes the new name durable.
+/// The store id of `slot`'s file, `ENOENT` when the slot is free.
+fn file_id(slot: usize) -> Result<u64, LinuxErrno> {
+    let state = home();
+    match (state.table.entry(slot), state.ids.get(slot)) {
+        (Some(_), Some(&id)) if id != 0 => Ok(id),
+        _ => Err(ENOENT),
+    }
+}
+
+/// Creates `name` in `/home`, returning its slot; an existing file is returned as is. The
+/// storage service creates it in the home folder and commits.
 pub(crate) fn create(
     request: &LinuxSyscallRequest,
     ctx: &mut LinuxSyscallContext<'_>,
@@ -474,19 +485,28 @@ pub(crate) fn create(
 ) -> Result<Flow<usize>, LinuxErrno> {
     validate_name(name)?;
     let state = home();
-    // The name appears in the table only when this syscall's commit lands, so an existing
-    // name here is a file that was there already.
     if let Some(slot) = state.table.find(name) {
         return Ok(Flow::Done(slot));
     }
     let slot = state.table.free_slot().map_err(errno)?;
-    if progress(ctx.pid, request) == 0 {
-        step!(truncate_object(request, ctx, slot, 0)?);
-        set_progress(ctx.pid, request, 1);
-    }
-    step!(commit_with(request, ctx, |table| table
-        .create_at(slot, name)
-        .map_err(errno))?);
+    let completion = step!(object_request(
+        request,
+        ctx,
+        OBJECT_OP_CREATE_FILE,
+        HOME_TABLE_OBJECT_ID,
+        0,
+        name,
+        0
+    )?);
+    completion.status.map_err(status_errno)?;
+    let record = completion
+        .payload
+        .get(..FOLDER_RECORD_BYTES)
+        .and_then(FolderRecord::decode)
+        .ok_or(EIO)?;
+    state.table.create_at(slot, name).map_err(errno)?;
+    state.ids[slot] = record.id;
+    log_commit(state);
     Ok(Flow::Done(slot))
 }
 
@@ -500,10 +520,17 @@ pub(crate) fn truncate(
     if len > HOME_MAX_FILE_BYTES {
         return Err(EFBIG);
     }
-    if home().table.entry(slot).is_none() {
-        return Err(ENOENT);
-    }
-    step!(truncate_object(request, ctx, slot, len)?);
+    let id = file_id(slot)?;
+    let completion = step!(object_request(
+        request,
+        ctx,
+        OBJECT_OP_TRUNCATE,
+        id,
+        len,
+        &[],
+        0
+    )?);
+    completion.status.map_err(status_errno)?;
     if let Some(entry) = home().table.entry_mut(slot) {
         entry.len = len as u32;
     }
@@ -511,26 +538,32 @@ pub(crate) fn truncate(
     Ok(Flow::Done(()))
 }
 
-/// Removes `name`: its object is emptied, then the table commit drops the name.
+/// Removes `name`: the storage service removes it from the home folder and commits.
 pub(crate) fn unlink(
     request: &LinuxSyscallRequest,
     ctx: &mut LinuxSyscallContext<'_>,
     name: &[u8],
 ) -> Result<Flow<usize>, LinuxErrno> {
-    let slot = home().table.find(name).ok_or(ENOENT)?;
-    if progress(ctx.pid, request) == 0 {
-        step!(truncate_object(request, ctx, slot, 0)?);
-        set_progress(ctx.pid, request, 1);
-    }
-    step!(commit_with(request, ctx, |table| {
-        table.remove(slot);
-        Ok(())
-    })?);
+    let state = home();
+    let slot = state.table.find(name).ok_or(ENOENT)?;
+    let completion = step!(object_request(
+        request,
+        ctx,
+        OBJECT_OP_REMOVE,
+        HOME_TABLE_OBJECT_ID,
+        0,
+        name,
+        0
+    )?);
+    completion.status.map_err(status_errno)?;
+    state.table.remove(slot);
+    state.ids[slot] = 0;
+    log_commit(state);
     Ok(Flow::Done(slot))
 }
 
-/// Renames `from` to `to`, replacing `to` if it exists. Returns `from`'s slot and the slot
-/// of the file it replaced. The replaced file's object is emptied before the commit.
+/// Renames `from` to `to`, replacing `to` if it exists, in the home folder, committed.
+/// Returns `from`'s slot and the slot of the file it replaced.
 pub(crate) fn rename(
     request: &LinuxSyscallRequest,
     ctx: &mut LinuxSyscallContext<'_>,
@@ -538,22 +571,28 @@ pub(crate) fn rename(
     to: &[u8],
 ) -> Result<Flow<(usize, Option<usize>)>, LinuxErrno> {
     validate_name(to)?;
-    let table = home().table;
-    let slot = table.find(from).ok_or(ENOENT)?;
-    let victim = table.find(to).filter(|victim| *victim != slot);
+    let state = home();
+    let slot = state.table.find(from).ok_or(ENOENT)?;
+    let victim = state.table.find(to).filter(|victim| *victim != slot);
     if from == to {
         return Ok(Flow::Done((slot, None)));
     }
+    let (payload, len) = encode_rename(from, to).map_err(|_| EIO)?;
+    let completion = step!(object_request(
+        request,
+        ctx,
+        OBJECT_OP_RENAME,
+        HOME_TABLE_OBJECT_ID,
+        HOME_TABLE_OBJECT_ID,
+        &payload[..len],
+        0
+    )?);
+    completion.status.map_err(status_errno)?;
+    state.table.rename(slot, to).map_err(errno)?;
     if let Some(victim) = victim {
-        if progress(ctx.pid, request) == 0 {
-            step!(truncate_object(request, ctx, victim, 0)?);
-            set_progress(ctx.pid, request, 1);
-        }
+        state.ids[victim] = 0;
     }
-    step!(commit_with(request, ctx, |table| table
-        .rename(slot, to)
-        .map(|_| ())
-        .map_err(errno))?);
+    log_commit(state);
     Ok(Flow::Done((slot, victim)))
 }
 
@@ -574,11 +613,12 @@ pub(crate) fn read(
     let want = ((len - offset) as usize)
         .min(out.len())
         .min(OBJECT_MAX_PAYLOAD_BYTES);
+    let id = file_id(slot)?;
     let completion = step!(object_request(
         request,
         ctx,
         OBJECT_OP_READ_AT,
-        home_file_object_id(slot),
+        id,
         offset,
         &[0; OBJECT_MAX_PAYLOAD_BYTES][..want],
         0
@@ -601,9 +641,7 @@ pub(crate) fn write(
     count: usize,
 ) -> Result<Flow<usize>, LinuxErrno> {
     authorize(ctx.pid, true)?;
-    if home().table.entry(slot).is_none() {
-        return Err(ENOENT);
-    }
+    let id = file_id(slot)?;
     let end = offset.checked_add(count as u64).ok_or(EFBIG)?;
     if end > HOME_MAX_FILE_BYTES {
         return Err(EFBIG);
@@ -619,7 +657,7 @@ pub(crate) fn write(
             request,
             ctx,
             OBJECT_OP_WRITE_AT,
-            home_file_object_id(slot),
+            id,
             at,
             &payload[..chunk],
             chunk as u64,
@@ -652,10 +690,14 @@ pub(crate) fn reset_home_for_host_tests() {
     *home() = HomeState::new();
 }
 
-/// Loads `table` as if read from the store (host tests of the namespace).
+/// Loads `table` as if listed from the home folder (host tests of the namespace); each file
+/// gets a made-up store id.
 #[cfg(test)]
 pub(crate) fn load_home_for_host_tests(table: HomeTable) {
     let state = home();
     state.table = table;
+    for (slot, _) in table.live() {
+        state.ids[slot] = clean_slate_native_abi::directory::FOLDER_ID_BASE + 1 + slot as u64;
+    }
     state.loaded = true;
 }

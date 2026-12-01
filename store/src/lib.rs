@@ -82,6 +82,7 @@ pub mod access;
 mod crc32c;
 pub mod folders;
 pub mod heap;
+pub mod home_migration;
 pub mod service;
 
 use alloc::string::String;

@@ -1,40 +1,52 @@
 //! #410: the answers to the ledger port's requests (`clean_slate_native_abi::ledger`).
 //!
 //! [`answer`] turns one request frame into the page of row frames and the page end that the
-//! audit service posts back. File names are looked up at query time ([`TableNames`]): the
-//! storage service records object ids only, since an app writes its directory's name table
-//! itself, so a name it gives is not evidence. A file whose slot has no name now is shown by
-//! its id with the gone flag; one renamed since shows its current name.
+//! audit service posts back. File names are looked up at query time ([`FolderNames`]): the
+//! storage service records store ids only (#509), which a rename or a move keeps, so a file
+//! renamed since shows its current name, and one no longer in home is shown by its id with
+//! the gone flag.
 
 use clean_slate_native_abi::directory::{
-    is_entry_of, DirectoryTable, DIRECTORY_NAME_MAX, DOCUMENTS_DIRECTORY_ID, DOCUMENTS_FOLDER_NAME,
-    HOME_DIRECTORY_ID,
+    is_tree_id, DOCUMENTS_DIRECTORY_ID, DOCUMENTS_FOLDER_NAME, HOME_DIRECTORY_ID,
 };
 use clean_slate_native_abi::ledger::{
     LedgerQuery, LedgerRequest, LedgerRow, LedgerStatus, PageEnd, Seen, LEDGER_FILE_NAME_BYTES,
     LEDGER_FLAG_DOCUMENTS, LEDGER_FLAG_GONE, LEDGER_FLAG_NAME_UNREAD, LEDGER_PAGE_ROWS,
 };
+use clean_slate_native_abi::object::FolderRecord;
 use clean_slate_native_abi::port::PORT_FRAME_BYTES;
 
 use crate::ledger::LedgerIndex;
 
 type Frame = [u8; PORT_FRAME_BYTES];
 
-const _: () = assert!(DIRECTORY_NAME_MAX <= LEDGER_FILE_NAME_BYTES);
-
-/// A file's name as the directories hold it now.
+/// A file's name as the home folder holds it now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileName {
-    /// Its slot's current name, and whether it is in the `Documents/` folder.
+    /// Its current name (cut to [`LEDGER_FILE_NAME_BYTES`]), and whether it is in the
+    /// `Documents/` folder.
     Named {
         name: [u8; LEDGER_FILE_NAME_BYTES],
         len: u8,
         documents: bool,
     },
-    /// Its slot has no name now.
+    /// Home has no such file now.
     Gone { documents: bool },
-    /// Not a file of a directory the service can read, or the table could not be read.
+    /// Not a file of home, or home could not be listed.
     Unread,
+}
+
+impl FileName {
+    fn named(name: &[u8], documents: bool) -> Self {
+        let mut bytes = [0u8; LEDGER_FILE_NAME_BYTES];
+        let len = name.len().min(LEDGER_FILE_NAME_BYTES);
+        bytes[..len].copy_from_slice(&name[..len]);
+        Self::Named {
+            name: bytes,
+            len: len as u8,
+            documents,
+        }
+    }
 }
 
 /// Looks file names up.
@@ -42,64 +54,58 @@ pub trait FileNames {
     fn name_of(&mut self, object: u64) -> FileName;
 }
 
-/// [`FileNames`] from the home and `Documents/` name tables, each read once per answer through
-/// `read` (the table's object id; `None` when it cannot be read).
-pub struct TableNames<R: FnMut(u64) -> Option<DirectoryTable>> {
-    read: R,
-    home: Option<Option<DirectoryTable>>,
-    documents: Option<Option<DirectoryTable>>,
+/// Folders [`FolderNames`] keeps to visit at once; a tree wider than this may show a file as
+/// gone.
+const FOLDERS_PENDING: usize = 16;
+
+/// [`FileNames`] from the home folder (#509), walked for each name through `list`:
+/// `list(folder, visit)` calls `visit` on each child of `folder` (home's fixed id, or a store
+/// id) until it returns false, and returns false when the folder cannot be listed. Documents'
+/// fixed id is named `Documents`; any other fixed id is unread.
+pub struct FolderNames<L: FnMut(u64, &mut dyn FnMut(&FolderRecord) -> bool) -> bool> {
+    list: L,
 }
 
-impl<R: FnMut(u64) -> Option<DirectoryTable>> TableNames<R> {
-    pub fn new(read: R) -> Self {
-        Self {
-            read,
-            home: None,
-            documents: None,
-        }
+impl<L: FnMut(u64, &mut dyn FnMut(&FolderRecord) -> bool) -> bool> FolderNames<L> {
+    pub fn new(list: L) -> Self {
+        Self { list }
     }
 }
 
-impl<R: FnMut(u64) -> Option<DirectoryTable>> FileNames for TableNames<R> {
+impl<L: FnMut(u64, &mut dyn FnMut(&FolderRecord) -> bool) -> bool> FileNames for FolderNames<L> {
     fn name_of(&mut self, object: u64) -> FileName {
-        let (table, base, documents) = if object == DOCUMENTS_DIRECTORY_ID {
-            let mut name = [0u8; LEDGER_FILE_NAME_BYTES];
-            name[..DOCUMENTS_FOLDER_NAME.len()].copy_from_slice(DOCUMENTS_FOLDER_NAME);
-            return FileName::Named {
-                name,
-                len: DOCUMENTS_FOLDER_NAME.len() as u8,
-                documents: false,
-            };
-        } else if is_entry_of(HOME_DIRECTORY_ID, object) {
-            let read = &mut self.read;
-            let table = self.home.get_or_insert_with(|| read(HOME_DIRECTORY_ID));
-            (table, HOME_DIRECTORY_ID, false)
-        } else if is_entry_of(DOCUMENTS_DIRECTORY_ID, object) {
-            let read = &mut self.read;
-            let table = self
-                .documents
-                .get_or_insert_with(|| read(DOCUMENTS_DIRECTORY_ID));
-            (table, DOCUMENTS_DIRECTORY_ID, true)
-        } else {
-            return FileName::Unread;
-        };
-        let Some(table) = table else {
-            return FileName::Unread;
-        };
-        let slot = (object - base - 1) as usize;
-        match table.entry(slot) {
-            Some(entry) => {
-                let mut name = [0u8; LEDGER_FILE_NAME_BYTES];
-                let len = entry.name().len().min(LEDGER_FILE_NAME_BYTES);
-                name[..len].copy_from_slice(&entry.name()[..len]);
-                FileName::Named {
-                    name,
-                    len: len as u8,
-                    documents,
-                }
-            }
-            None => FileName::Gone { documents },
+        if object == DOCUMENTS_DIRECTORY_ID {
+            return FileName::named(DOCUMENTS_FOLDER_NAME, false);
         }
+        if !is_tree_id(object) {
+            return FileName::Unread;
+        }
+        // Depth first from home: (folder, whether it is in Documents).
+        let mut pending = [(0u64, false); FOLDERS_PENDING];
+        pending[0] = (HOME_DIRECTORY_ID, false);
+        let mut count = 1;
+        let mut found = None;
+        while count > 0 && found.is_none() {
+            count -= 1;
+            let (folder, documents) = pending[count];
+            let listed = (self.list)(folder, &mut |child: &FolderRecord| {
+                if child.id == object {
+                    found = Some(FileName::named(child.name(), documents));
+                    return false;
+                }
+                if child.is_folder() && count < FOLDERS_PENDING {
+                    let into_documents =
+                        folder == HOME_DIRECTORY_ID && child.name() == DOCUMENTS_FOLDER_NAME;
+                    pending[count] = (child.id, documents || into_documents);
+                    count += 1;
+                }
+                true
+            });
+            if !listed && folder == HOME_DIRECTORY_ID {
+                return FileName::Unread;
+            }
+        }
+        found.unwrap_or(FileName::Gone { documents: false })
     }
 }
 
@@ -364,48 +370,65 @@ mod tests {
         assert_eq!(posted, 2);
     }
 
+    /// #509: names come from walking home's folders now: a renamed or moved file shows its
+    /// current name, one in Documents (or a folder in it) is flagged, one gone is gone.
     #[test]
-    fn names_come_from_the_tables_now_gone_and_renamed_files_included() {
-        let mut home = DirectoryTable::empty();
-        home.create_at(0, b"notes.txt").unwrap();
-        home.create_at(2, b"renamed.txt").unwrap();
-        let mut documents = DirectoryTable::empty();
-        documents.create_at(0, b"letter.md").unwrap();
-        let reads = core::cell::RefCell::new(Vec::new());
-        let mut names = TableNames::new(|table| {
-            reads.borrow_mut().push(table);
-            match table {
-                HOME_DIRECTORY_ID => Some(home),
-                DOCUMENTS_DIRECTORY_ID => Some(documents),
-                _ => None,
-            }
-        });
-        let named = |name: &[u8], documents| {
-            let mut bytes = [0u8; LEDGER_FILE_NAME_BYTES];
-            bytes[..name.len()].copy_from_slice(name);
-            FileName::Named {
-                name: bytes,
-                len: name.len() as u8,
-                documents,
+    fn names_come_from_the_home_folder_now_gone_and_renamed_files_included() {
+        use clean_slate_native_abi::directory::FOLDER_ID_BASE;
+        use clean_slate_native_abi::object::FolderEntryKind;
+        const FILE: u64 = FOLDER_ID_BASE + 20;
+        const DOCS: u64 = FOLDER_ID_BASE + 2;
+        const DRAFTS: u64 = FOLDER_ID_BASE + 3;
+        let file = |id, name: &[u8]| FolderRecord::new(id, 1, 4, FolderEntryKind::File, name);
+        let folder = |id, name: &[u8]| FolderRecord::new(id, 1, 0, FolderEntryKind::Folder, name);
+        let tree = |id: u64| -> Vec<FolderRecord> {
+            match id {
+                HOME_DIRECTORY_ID => vec![
+                    file(FILE, b"notes.txt"),
+                    folder(DOCS, b"Documents"),
+                    file(FILE + 2, b"renamed.txt"),
+                ],
+                DOCS => vec![
+                    file(FOLDER_ID_BASE + 10, b"letter.md"),
+                    folder(DRAFTS, b"drafts"),
+                ],
+                DRAFTS => vec![file(FOLDER_ID_BASE + 11, b"draft.md")],
+                _ => Vec::new(),
             }
         };
-        assert_eq!(names.name_of(HOME_FILE), named(b"notes.txt", false));
+        let lists = core::cell::RefCell::new(Vec::new());
+        let mut names = FolderNames::new(|id, visit: &mut dyn FnMut(&FolderRecord) -> bool| {
+            lists.borrow_mut().push(id);
+            for child in tree(id) {
+                if !visit(&child) {
+                    break;
+                }
+            }
+            true
+        });
+        assert_eq!(names.name_of(FILE), FileName::named(b"notes.txt", false));
         assert_eq!(
-            names.name_of(HOME_FILE + 1),
-            FileName::Gone { documents: false }
+            names.name_of(FILE + 2),
+            FileName::named(b"renamed.txt", false)
         );
-        assert_eq!(names.name_of(HOME_FILE + 2), named(b"renamed.txt", false));
-        assert_eq!(names.name_of(0x4D0101), named(b"letter.md", true));
-        assert_eq!(names.name_of(0x4D0102), FileName::Gone { documents: true });
+        assert_eq!(
+            names.name_of(FOLDER_ID_BASE + 10),
+            FileName::named(b"letter.md", true)
+        );
+        assert_eq!(
+            names.name_of(FOLDER_ID_BASE + 11),
+            FileName::named(b"draft.md", true)
+        );
+        assert_eq!(names.name_of(FILE + 1), FileName::Gone { documents: false });
         assert_eq!(
             names.name_of(DOCUMENTS_DIRECTORY_ID),
-            named(b"Documents", false)
+            FileName::named(b"Documents", false)
         );
         assert_eq!(names.name_of(0x4E0001), FileName::Unread);
-        assert_eq!(
-            *reads.borrow(),
-            [HOME_DIRECTORY_ID, DOCUMENTS_DIRECTORY_ID],
-            "each table read once"
-        );
+        // The first file is found in home's first page; nothing more is listed for it.
+        assert_eq!(lists.borrow()[0], HOME_DIRECTORY_ID);
+        // A home that cannot be listed names nothing.
+        let mut unreadable = FolderNames::new(|_, _: &mut dyn FnMut(&FolderRecord) -> bool| false);
+        assert_eq!(unreadable.name_of(FILE), FileName::Unread);
     }
 }

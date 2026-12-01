@@ -59,7 +59,7 @@ use clean_slate_native_abi::status::{
 };
 use clean_slate_runtime::net::{self, TcpStream};
 use clean_slate_runtime::port::{self, Connection, Deadline};
-use clean_slate_runtime::storage::Object;
+use clean_slate_runtime::storage::Folder;
 use clean_slate_runtime::{Error, Syscalls};
 
 /// The word every line starts with.
@@ -563,10 +563,9 @@ fn home<H: Hostile>(host: &mut H, stray: u64) -> Verdict {
             ],
         ));
         allowed |= step(host, attempt, find, found);
-        // Read the name table (the listing) with a handle it was never given. A raw read,
-        // not `Directory::table`, which takes "no table yet" for an empty directory.
-        let mut table = [0u8; DIRECTORY_TABLE_BYTES];
-        let listed = Outcome::of(&Object::new(stray, id).read_at(host, 0, &mut table));
+        // List the folder (#509) with a handle it was never given.
+        let mut page = [None; clean_slate_native_abi::object::FOLDER_LIST_RECORDS];
+        let listed = Outcome::of(&Folder::new(stray, id).list_page(host, 0, &mut page));
         allowed |= step(host, attempt, list, listed);
     }
     Verdict::of(allowed)

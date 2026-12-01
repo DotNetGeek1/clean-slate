@@ -416,19 +416,29 @@ impl FakeKernel {
     /// The store id of the folder fixed-id folder directory `fixed` names (#509), made empty
     /// the first time it is asked for, as the storage service makes it when it starts.
     pub fn fixed_folder(&mut self, fixed: u64) -> u64 {
+        // The storage service makes every fixed-id folder when it starts.
+        if self.objects.fixed_folders.is_empty() {
+            for folder in clean_slate_native_abi::directory::FOLDER_DIRECTORIES {
+                self.make_fixed_folder(folder.id);
+            }
+        }
+        self.make_fixed_folder(fixed)
+    }
+
+    fn make_fixed_folder(&mut self, fixed: u64) -> u64 {
         if let Some(&(_, id)) = self.objects.fixed_folders.iter().find(|f| f.0 == fixed) {
             return id;
         }
         let parent = folder_directory(fixed)
             .and_then(|folder| folder.parent)
-            .map_or(FOLDER_ID_BASE, |parent| self.fixed_folder(parent));
+            .map_or(FOLDER_ID_BASE, |parent| self.make_fixed_folder(parent));
         let name = folder_directory(fixed).map_or(&b"folder"[..], |f| f.name.as_bytes());
         let id = self.tree_insert(parent, FolderEntryKind::Folder, name);
         self.objects.fixed_folders.push((fixed, id));
         id
     }
 
-    /// The children of store folder `folder`, as `(name, record)`, in creation order.
+    /// The children of store folder `folder`, in creation order.
     pub fn folder_children(&self, folder: u64) -> Vec<FolderRecord> {
         self.objects
             .objects

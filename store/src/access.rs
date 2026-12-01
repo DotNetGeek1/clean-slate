@@ -2,38 +2,31 @@
 //!
 //! The kernel attests every object request's app and the directory capability that
 //! authorised it ([`ObjectServiceRequest::app`], [`ObjectServiceRequest::directory`]). For
-//! requests through a ledgered directory ([`is_ledgered`]), the storage service works out
-//! what each request does to which object ([`accesses_of`]) and keeps one [`AccessEntry`] per
-//! (app, object, mode) in an [`AccessLedger`]: the first access is reported to the kernel,
-//! which writes it into the audit log; later ones add to the entry's count, and (#410) an
-//! entry reports the accesses since its last report at most once per
-//! [`REPEAT_REPORT_INTERVAL_MS`], on a request of that (app, object, mode), so a polling app
-//! costs a record per entry per interval and the ledger's counts trail by that interval at
-//! most. Repeats the service has not reported when it stops or the app stops accessing the
-//! entry stay uncounted in the ledger.
+//! requests through a folder directory whose folder is a user's (home, its Documents, or a
+//! folder within them: [`folder_is_ledgered`]), the storage service works out what each
+//! request does to which object ([`accesses_of`]) and keeps one [`AccessEntry`] per (app,
+//! object, mode) in an [`AccessLedger`]: the first access is reported to the kernel, which
+//! writes it into the audit log; later ones add to the entry's count, and (#410) an entry
+//! reports the accesses since its last report at most once per [`REPEAT_REPORT_INTERVAL_MS`],
+//! on a request of that (app, object, mode), so a polling app costs a record per entry per
+//! interval and the ledger's counts trail by that interval at most. Repeats the service has
+//! not reported when it stops or the app stops accessing the entry stay uncounted in the
+//! ledger.
 //!
-//! Names stay out of it. An app writes the directory's name table itself, so a name it gives
-//! is not evidence; the service records the object id, and the ledger (#410) resolves it to a
-//! name by reading the table at query time. What a table write does is read from the table
-//! itself: the service decodes the table it holds and the one being written, and a slot that
-//! gains a name is a [`FileAccess::Create`] of its entry, one that loses its name a
-//! [`FileAccess::Delete`], and one whose name changes a [`FileAccess::Rename`]. A table write
-//! that changes only lengths records nothing: the entry writes it follows were recorded.
-//!
-//! Folders (#509): through a folder directory whose folder is in a ledgered fixed-id folder's
-//! subtree ([`folder_is_ledgered`]), a folder op is recorded on the child it changes, named by
-//! its store id: a create ([`created_access`], once the store has given the id), a remove
-//! ([`FileAccess::Delete`]) and a rename or move ([`FileAccess::Rename`]); a list, lookup or
-//! open is a [`FileAccess::Read`] of the folder, and the byte ops are recorded on the file as
-//! they are on a table directory's entry. The folder directories are ledgered by the service,
-//! which knows the tree; the kernel takes such a record for any store id.
+//! What is recorded (#509): a folder op on the child it changes, named by its store id: a
+//! create ([`FileAccess::Create`], once the store has given the id: [`created_access`]), a
+//! remove ([`FileAccess::Delete`]) and a rename or move ([`FileAccess::Rename`]); a list,
+//! lookup or open is a [`FileAccess::Read`] of the folder; `READ`/`READ_AT` of a file is a
+//! read, `WRITE`/`WRITE_AT` and a `TRUNCATE` that changes its length a write, `DELETE` a
+//! delete. A request that names its capability's own folder by the capability's id (listing
+//! home through home's capability) is recorded on that id, so the ledger shows it as home or
+//! Documents. Names stay out of it: the service records the store id, which a rename or a move
+//! keeps, and the ledger (#410) resolves it to a name at query time. The kernel takes such a
+//! record for any store id, in the mode of the request's op; which folders are a user's is the
+//! service's to know.
 
 use alloc::vec::Vec;
 use clean_slate_block::BlockDevice;
-use clean_slate_native_abi::directory::{
-    covers, entry_object_id, is_ledgered, is_table_under, DirectoryTable, DIRECTORY_MAX_ENTRIES,
-    DIRECTORY_TABLE_BYTES,
-};
 use clean_slate_native_abi::directory::{is_folder_directory, is_tree_id, FOLDER_DIRECTORIES};
 use clean_slate_native_abi::object::{
     decode_rename, FileAccess, FolderRecord, FOLDER_RECORD_BYTES, OBJECT_OP_CREATE_FILE,
@@ -159,49 +152,19 @@ impl AccessLedger {
     }
 }
 
-/// What `request` would do, and to which objects, worked out before it is served (a table
-/// write is compared with the table it replaces). Empty for a request no ledgered
-/// directory's capability authorised, and for a commit.
+/// What `request` would do, and to which objects, worked out before it is served. Empty for
+/// a request no folder directory's capability authorised, through a folder that is not a
+/// user's, and for a commit.
 pub fn accesses_of<D: BlockDevice>(
     store: &ObjectStore<D>,
     request: &ObjectServiceRequest,
     payload: &[u8],
 ) -> Vec<(u64, FileAccess)> {
     let directory = request.directory;
-    let object = request.object_id;
-    let mut out = Vec::new();
-    if directory != OBJECT_NO_DIRECTORY && is_folder_directory(directory) {
-        return folder_accesses(store, request, payload);
+    if directory == OBJECT_NO_DIRECTORY || !is_folder_directory(directory) {
+        return Vec::new();
     }
-    if directory == OBJECT_NO_DIRECTORY || !is_ledgered(directory) {
-        return out;
-    }
-    if object != directory && !covers(directory, object) {
-        return out;
-    }
-    let mode = match request.op {
-        OBJECT_OP_READ | OBJECT_OP_READ_AT => Some(FileAccess::Read),
-        OBJECT_OP_DELETE => Some(FileAccess::Delete),
-        OBJECT_OP_WRITE | OBJECT_OP_WRITE_AT if is_table_under(directory, object) => {
-            match table_change(store, request, payload) {
-                Some(changes) => {
-                    out.extend(changes);
-                    None
-                }
-                None => Some(FileAccess::Write),
-            }
-        }
-        OBJECT_OP_WRITE | OBJECT_OP_WRITE_AT => Some(FileAccess::Write),
-        OBJECT_OP_TRUNCATE => {
-            let current = store.object_len(object).unwrap_or(0) as u64;
-            (current != request.offset).then_some(FileAccess::Write)
-        }
-        _ => None,
-    };
-    if let Some(mode) = mode {
-        out.push((object, mode));
-    }
-    out
+    folder_accesses(store, request, payload)
 }
 
 /// Whether `folder` is a ledgered fixed-id folder or in one's subtree (#509): a user's files.
@@ -240,6 +203,12 @@ fn folder_accesses<D: BlockDevice>(
     let Some(target) = ledgered_target(store, request) else {
         return out;
     };
+    // The capability's own folder, named by its id, is recorded by that id.
+    let named = if request.object_id == request.directory {
+        request.directory
+    } else {
+        target
+    };
     let child = |name: &[u8]| {
         core::str::from_utf8(name)
             .ok()
@@ -251,13 +220,13 @@ fn folder_accesses<D: BlockDevice>(
         | OBJECT_OP_READ_AT
         | OBJECT_OP_LIST
         | OBJECT_OP_LOOKUP
-        | OBJECT_OP_OPEN_FOLDER => Some((target, FileAccess::Read)),
-        OBJECT_OP_WRITE | OBJECT_OP_WRITE_AT => Some((target, FileAccess::Write)),
+        | OBJECT_OP_OPEN_FOLDER => Some((named, FileAccess::Read)),
+        OBJECT_OP_WRITE | OBJECT_OP_WRITE_AT => Some((named, FileAccess::Write)),
         OBJECT_OP_TRUNCATE => {
             let current = store.object_len(target).unwrap_or(0) as u64;
-            (current != request.offset).then_some((target, FileAccess::Write))
+            (current != request.offset).then_some((named, FileAccess::Write))
         }
-        OBJECT_OP_DELETE => Some((target, FileAccess::Delete)),
+        OBJECT_OP_DELETE => Some((named, FileAccess::Delete)),
         OBJECT_OP_REMOVE => child(payload).map(|id| (id, FileAccess::Delete)),
         OBJECT_OP_RENAME => decode_rename(payload)
             .ok()
@@ -287,45 +256,17 @@ pub fn created_access<D: BlockDevice>(
     Some((record.id, FileAccess::Create))
 }
 
-/// The creates, deletes and renames a whole-table write makes, or `None` when the write is
-/// not a whole table that decodes (it is then a plain write of the table object).
-fn table_change<D: BlockDevice>(
-    store: &ObjectStore<D>,
-    request: &ObjectServiceRequest,
-    payload: &[u8],
-) -> Option<Vec<(u64, FileAccess)>> {
-    let whole = request.offset == 0 && payload.len() == DIRECTORY_TABLE_BYTES;
-    if !whole {
-        return None;
-    }
-    let new = DirectoryTable::decode(payload).ok()?;
-    let mut bytes = [0u8; DIRECTORY_TABLE_BYTES];
-    let old = match store.read_object_at(request.object_id, 0, &mut bytes) {
-        Ok(DIRECTORY_TABLE_BYTES) => DirectoryTable::decode(&bytes).ok()?,
-        // A directory never written, or one cut short, has no names yet.
-        Ok(_) | Err(_) => DirectoryTable::empty(),
-    };
-    let mut changes = Vec::new();
-    for slot in 0..DIRECTORY_MAX_ENTRIES {
-        let mode = match (old.entry(slot), new.entry(slot)) {
-            (None, Some(_)) => FileAccess::Create,
-            (Some(_), None) => FileAccess::Delete,
-            (Some(before), Some(after)) if before.name() != after.name() => FileAccess::Rename,
-            _ => continue,
-        };
-        changes.push((entry_object_id(request.object_id, slot), mode));
-    }
-    Some(changes)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::service::serve_recorded;
+    use crate::service::{ensure_folder_directories, serve_recorded};
     use alloc::vec;
     use clean_slate_block::fake::FakeBlockDevice;
     use clean_slate_block::{BlockDeviceId, BlockGeometry};
-    use clean_slate_native_abi::directory::HOME_DIRECTORY_ID;
+    use clean_slate_native_abi::directory::{
+        app_state_directory_id, DOCUMENTS_DIRECTORY_ID, HOME_DIRECTORY_ID, STORAGE_PROBE_FOLDER_ID,
+    };
+    use clean_slate_native_abi::object::encode_rename;
     use clean_slate_service_fixtures::{
         OBJECT_OP_COMMIT, OBJECT_STATUS_NOT_FOUND, OBJECT_STATUS_OK,
     };
@@ -334,7 +275,7 @@ mod tests {
     const SHELL: u64 = 7;
     const EDITOR: u64 = 9;
     const HOME: u64 = HOME_DIRECTORY_ID;
-    const FILE: u64 = HOME + 1;
+    const DOCS: u64 = DOCUMENTS_DIRECTORY_ID;
 
     struct Harness {
         store: ObjectStore<FakeBlockDevice>,
@@ -347,8 +288,10 @@ mod tests {
     impl Harness {
         fn new() -> Self {
             let geometry = BlockGeometry::new(BlockDeviceId::new(40), 512, 512, 8, false).unwrap();
+            let mut store = ObjectStore::format(FakeBlockDevice::new(geometry).unwrap()).unwrap();
+            ensure_folder_directories(&mut store).unwrap();
             Self {
-                store: ObjectStore::format(FakeBlockDevice::new(geometry).unwrap()).unwrap(),
+                store,
                 ledger: AccessLedger::new(),
                 reported: Vec::new(),
                 counts: Vec::new(),
@@ -365,7 +308,7 @@ mod tests {
             object: u64,
             offset: u64,
             payload: &[u8],
-        ) -> u64 {
+        ) -> (u64, Option<Vec<u8>>) {
             let mut request = ObjectServiceRequest::new(1, op, object, payload.len() as u64);
             request.offset = offset;
             request.app = app;
@@ -390,45 +333,50 @@ mod tests {
                     counts.push(count);
                 },
             )
-            .0
         }
 
-        fn home(&mut self, app: u64, op: u64, object: u64, payload: &[u8]) -> u64 {
-            self.run(app, HOME, op, object, 0, payload)
+        fn status(&mut self, app: u64, op: u64, object: u64, payload: &[u8]) -> u64 {
+            self.run(app, HOME, op, object, 0, payload).0
         }
 
-        fn write_table(&mut self, app: u64, table: &DirectoryTable) {
-            let bytes = table.encode();
-            assert_eq!(
-                self.run(app, HOME, OBJECT_OP_WRITE_AT, HOME, 0, &bytes),
-                OBJECT_STATUS_OK
-            );
-            assert_eq!(
-                self.home(app, OBJECT_OP_COMMIT, HOME, &[]),
-                OBJECT_STATUS_OK
-            );
+        /// Creates file `name` in folder `folder` through `directory`; its id.
+        fn create(&mut self, app: u64, directory: u64, folder: u64, name: &[u8]) -> u64 {
+            let (status, bytes) = self.run(app, directory, OBJECT_OP_CREATE_FILE, folder, 0, name);
+            assert_eq!(status, OBJECT_STATUS_OK);
+            FolderRecord::decode(&bytes.unwrap()).unwrap().id
+        }
+
+        fn home_folder(&self) -> u64 {
+            resolve_folder_directory(&self.store, HOME).unwrap()
         }
     }
 
     #[test]
     fn one_read_is_one_record_and_five_reads_count_five() {
         let mut h = Harness::new();
+        let file = h.create(SHELL, HOME, HOME, b"notes.txt");
         assert_eq!(
-            h.home(SHELL, OBJECT_OP_WRITE, FILE, b"hello"),
+            h.status(SHELL, OBJECT_OP_WRITE, file, b"hello"),
             OBJECT_STATUS_OK
         );
         h.reported.clear();
-        assert_eq!(h.home(SHELL, OBJECT_OP_READ, FILE, &[]), OBJECT_STATUS_OK);
-        assert_eq!(h.reported, vec![(SHELL, FILE, FileAccess::Read)]);
+        assert_eq!(h.status(SHELL, OBJECT_OP_READ, file, &[]), OBJECT_STATUS_OK);
+        assert_eq!(h.reported, vec![(SHELL, file, FileAccess::Read)]);
         for _ in 0..4 {
             assert_eq!(
-                h.run(SHELL, HOME, OBJECT_OP_READ_AT, FILE, 0, &[0; 5]),
+                h.run(SHELL, HOME, OBJECT_OP_READ_AT, file, 0, &[0; 5]).0,
                 OBJECT_STATUS_OK
             );
         }
         assert_eq!(h.reported.len(), 1, "later reads only count");
-        assert_eq!(h.ledger.count_of(SHELL, FILE, FileAccess::Read), 5);
-        let entry = h.ledger.entries()[1];
+        assert_eq!(h.ledger.count_of(SHELL, file, FileAccess::Read), 5);
+        let entry = h
+            .ledger
+            .entries()
+            .iter()
+            .find(|entry| entry.mode == FileAccess::Read)
+            .copied()
+            .unwrap();
         assert_eq!((entry.directory, entry.count), (HOME, 5));
     }
 
@@ -437,15 +385,16 @@ mod tests {
     #[test]
     fn repeats_are_reported_once_an_interval_has_passed() {
         let mut h = Harness::new();
+        let file = h.create(SHELL, HOME, HOME, b"notes.txt");
         assert_eq!(
-            h.home(SHELL, OBJECT_OP_WRITE, FILE, b"hello"),
+            h.status(SHELL, OBJECT_OP_WRITE, file, b"hello"),
             OBJECT_STATUS_OK
         );
         h.reported.clear();
         h.counts.clear();
         let read = |h: &mut Harness| {
             assert_eq!(
-                h.run(SHELL, HOME, OBJECT_OP_READ_AT, FILE, 0, &[0; 5]),
+                h.run(SHELL, HOME, OBJECT_OP_READ_AT, file, 0, &[0; 5]).0,
                 OBJECT_STATUS_OK
             )
         };
@@ -464,142 +413,160 @@ mod tests {
         h.now_ms += 1;
         read(&mut h);
         assert_eq!(h.counts, [1, 4, 2]);
-        assert_eq!(h.reported, vec![(SHELL, FILE, FileAccess::Read); 3]);
-        assert_eq!(h.ledger.count_of(SHELL, FILE, FileAccess::Read), 7);
+        assert_eq!(h.reported, vec![(SHELL, file, FileAccess::Read); 3]);
+        assert_eq!(h.ledger.count_of(SHELL, file, FileAccess::Read), 7);
     }
 
+    /// #509: a folder op is recorded on the child it changes, by store id, which a rename and
+    /// a move keep; listing and looking up are reads of the folder.
     #[test]
-    fn a_write_then_a_delete_is_two_records() {
+    fn folder_ops_are_creates_renames_moves_and_deletes_of_their_children() {
         let mut h = Harness::new();
-        assert_eq!(h.home(SHELL, OBJECT_OP_WRITE, FILE, b"x"), OBJECT_STATUS_OK);
-        assert_eq!(h.home(SHELL, OBJECT_OP_DELETE, FILE, &[]), OBJECT_STATUS_OK);
+        let home = h.home_folder();
+        let docs = resolve_folder_directory(&h.store, DOCS).unwrap();
+        let file = h.create(SHELL, HOME, HOME, b"draft.txt");
+        assert_eq!(h.reported, vec![(SHELL, file, FileAccess::Create)]);
+        h.reported.clear();
+        let (rename, len) = encode_rename(b"draft.txt", b"final.txt").unwrap();
+        assert_eq!(
+            h.run(SHELL, HOME, OBJECT_OP_RENAME, HOME, HOME, &rename[..len])
+                .0,
+            OBJECT_STATUS_OK
+        );
+        let (moving, len) = encode_rename(b"final.txt", b"final.txt").unwrap();
+        assert_eq!(
+            h.run(SHELL, HOME, OBJECT_OP_RENAME, HOME, docs, &moving[..len])
+                .0,
+            OBJECT_STATUS_OK
+        );
+        // The second rename is a repeat of the same (app, object, mode): counted only.
+        assert_eq!(h.reported, vec![(SHELL, file, FileAccess::Rename)]);
+        assert_eq!(h.ledger.count_of(SHELL, file, FileAccess::Rename), 2);
+        h.reported.clear();
+        assert_eq!(
+            h.run(SHELL, HOME, OBJECT_OP_LIST, HOME, 0, &[]).0,
+            OBJECT_STATUS_OK
+        );
+        assert_eq!(
+            h.run(EDITOR, DOCS, OBJECT_OP_LOOKUP, DOCS, 0, b"final.txt")
+                .0,
+            OBJECT_STATUS_OK
+        );
+        assert_eq!(
+            h.run(EDITOR, DOCS, OBJECT_OP_REMOVE, DOCS, 0, b"final.txt")
+                .0,
+            OBJECT_STATUS_OK
+        );
+        let (status, bytes) = h.run(SHELL, HOME, OBJECT_OP_CREATE_FOLDER, HOME, 0, b"Pictures");
+        assert_eq!(status, OBJECT_STATUS_OK);
+        let pictures = FolderRecord::decode(&bytes.unwrap()).unwrap().id;
+        // Listing home through home's capability is a read of home, by its fixed id, and so
+        // for Documents through its own.
         assert_eq!(
             h.reported,
             vec![
-                (SHELL, FILE, FileAccess::Write),
-                (SHELL, FILE, FileAccess::Delete)
+                (SHELL, HOME, FileAccess::Read),
+                (EDITOR, DOCS, FileAccess::Read),
+                (EDITOR, file, FileAccess::Delete),
+                (SHELL, pictures, FileAccess::Create),
             ]
         );
+        assert_eq!(
+            h.run(SHELL, HOME, OBJECT_OP_LIST, docs, 0, &[]).0,
+            OBJECT_STATUS_OK
+        );
+        assert_eq!(h.reported.last(), Some(&(SHELL, docs, FileAccess::Read)));
+        assert_ne!(home, docs);
+    }
+
+    /// #509: a handle on a folder within home is ledgered like home; a folder outside it is
+    /// not, and neither is an app's own state directory (#464).
+    #[test]
+    fn only_folders_within_home_are_recorded() {
+        let mut h = Harness::new();
+        let (status, bytes) = h.run(SHELL, HOME, OBJECT_OP_CREATE_FOLDER, HOME, 0, b"Pictures");
+        assert_eq!(status, OBJECT_STATUS_OK);
+        let pictures = FolderRecord::decode(&bytes.unwrap()).unwrap().id;
+        h.reported.clear();
+        let photo = h.create(EDITOR, pictures, pictures, b"cat.png");
+        assert_eq!(h.reported, vec![(EDITOR, photo, FileAccess::Create)]);
+        assert_eq!(h.ledger.entries()[1].directory, pictures);
+        h.reported.clear();
+        // The storage probe's folder is not a user's.
+        let probe = STORAGE_PROBE_FOLDER_ID;
+        let file = h.create(EDITOR, probe, probe, b"x");
+        assert_eq!(
+            h.run(EDITOR, probe, OBJECT_OP_WRITE_AT, file, 0, b"bytes")
+                .0,
+            OBJECT_STATUS_OK
+        );
+        // Nor is an app's state directory, a table directory.
+        let state = app_state_directory_id(0x5303);
+        for (op, object, payload) in [
+            (OBJECT_OP_WRITE_AT, state + 1, &b"scrollback=1000\n"[..]),
+            (OBJECT_OP_COMMIT, state, &[]),
+            (OBJECT_OP_READ_AT, state + 1, &[0; 16]),
+            (OBJECT_OP_DELETE, state + 1, &[]),
+        ] {
+            assert_eq!(
+                h.run(EDITOR, state, op, object, 0, payload).0,
+                OBJECT_STATUS_OK
+            );
+        }
+        assert!(h.reported.is_empty(), "{:?}", h.reported);
     }
 
     #[test]
     fn two_apps_reading_one_object_are_two_records() {
         let mut h = Harness::new();
-        assert_eq!(h.home(SHELL, OBJECT_OP_WRITE, FILE, b"x"), OBJECT_STATUS_OK);
-        h.reported.clear();
-        assert_eq!(h.home(SHELL, OBJECT_OP_READ, FILE, &[]), OBJECT_STATUS_OK);
-        assert_eq!(h.home(EDITOR, OBJECT_OP_READ, FILE, &[]), OBJECT_STATUS_OK);
-        assert_eq!(h.home(EDITOR, OBJECT_OP_READ, FILE, &[]), OBJECT_STATUS_OK);
+        let file = h.create(SHELL, HOME, HOME, b"shared");
         assert_eq!(
-            h.reported,
-            vec![
-                (SHELL, FILE, FileAccess::Read),
-                (EDITOR, FILE, FileAccess::Read)
-            ]
-        );
-        assert_eq!(h.ledger.count_of(EDITOR, FILE, FileAccess::Read), 2);
-    }
-
-    #[test]
-    fn table_writes_are_creates_renames_and_deletes_of_their_entries() {
-        let mut h = Harness::new();
-        let mut table = DirectoryTable::empty();
-        table.create_at(0, b"notes.txt").unwrap();
-        table.create_at(1, b"todo").unwrap();
-        h.write_table(SHELL, &table);
-        assert_eq!(
-            h.reported,
-            vec![
-                (SHELL, HOME + 1, FileAccess::Create),
-                (SHELL, HOME + 2, FileAccess::Create)
-            ]
-        );
-        h.reported.clear();
-        // A length change alone records nothing: the entry write it follows was recorded.
-        table.entry_mut(0).unwrap().len = 4;
-        h.write_table(SHELL, &table);
-        assert!(h.reported.is_empty());
-        table.rename(0, b"done.txt").unwrap();
-        table.remove(1);
-        h.write_table(SHELL, &table);
-        assert_eq!(
-            h.reported,
-            vec![
-                (SHELL, HOME + 1, FileAccess::Rename),
-                (SHELL, HOME + 2, FileAccess::Delete)
-            ]
-        );
-        // Listing the directory is a read of its table.
-        h.reported.clear();
-        assert_eq!(
-            h.run(SHELL, HOME, OBJECT_OP_READ_AT, HOME, 0, &[0; 512]),
+            h.status(SHELL, OBJECT_OP_WRITE, file, b"x"),
             OBJECT_STATUS_OK
         );
-        assert_eq!(h.reported, vec![(SHELL, HOME, FileAccess::Read)]);
-    }
-
-    /// #464: an app's own state directory holds no user file, so nothing an app does in it,
-    /// creating, writing, reading or deleting, is recorded, while the same app's home access
-    /// still is.
-    #[test]
-    fn an_apps_own_state_is_never_recorded() {
-        use clean_slate_native_abi::directory::app_state_directory_id;
-        let state = app_state_directory_id(0x5303);
-        let mut h = Harness::new();
-        let mut table = DirectoryTable::empty();
-        table.create_at(0, b"settings").unwrap();
-        let bytes = table.encode();
-        for (op, object, payload) in [
-            (OBJECT_OP_WRITE_AT, state, &bytes[..]),
-            (OBJECT_OP_WRITE_AT, state + 1, b"scrollback=1000\n"),
-            (OBJECT_OP_COMMIT, state, &[]),
-            (OBJECT_OP_READ_AT, state, &[0; 512]),
-            (OBJECT_OP_READ_AT, state + 1, &[0; 16]),
-            (OBJECT_OP_TRUNCATE, state + 1, &[]),
-            (OBJECT_OP_DELETE, state + 1, &[]),
-        ] {
-            assert_eq!(
-                h.run(EDITOR, state, op, object, 0, payload),
-                OBJECT_STATUS_OK,
-                "op {op}"
-            );
-        }
-        assert!(h.reported.is_empty(), "{:?}", h.reported);
-        assert!(h.ledger.entries().is_empty());
+        h.reported.clear();
+        assert_eq!(h.status(SHELL, OBJECT_OP_READ, file, &[]), OBJECT_STATUS_OK);
         assert_eq!(
-            h.home(EDITOR, OBJECT_OP_WRITE, FILE, b"hello"),
+            h.status(EDITOR, OBJECT_OP_READ, file, &[]),
             OBJECT_STATUS_OK
         );
-        assert_eq!(h.reported, vec![(EDITOR, FILE, FileAccess::Write)]);
+        assert_eq!(
+            h.status(EDITOR, OBJECT_OP_READ, file, &[]),
+            OBJECT_STATUS_OK
+        );
+        assert_eq!(
+            h.reported,
+            vec![
+                (SHELL, file, FileAccess::Read),
+                (EDITOR, file, FileAccess::Read)
+            ]
+        );
+        assert_eq!(h.ledger.count_of(EDITOR, file, FileAccess::Read), 2);
     }
 
-    /// #414: the home capability reaches the Documents folder's table and files, and a
-    /// Documents capability reaches them on its own; both are recorded.
+    /// #414: a home capability reaches Documents' files, and a Documents capability reaches
+    /// them on its own; both are recorded, each with its own directory.
     #[test]
     fn documents_is_recorded_through_its_own_or_homes_capability() {
-        use clean_slate_native_abi::directory::DOCUMENTS_DIRECTORY_ID as DOCS;
         let mut h = Harness::new();
-        let mut table = DirectoryTable::empty();
-        table.create_at(0, b"letter.txt").unwrap();
-        let bytes = table.encode();
+        // Through home, Documents is named by its store id, as a lookup finds it.
+        let docs = resolve_folder_directory(&h.store, DOCS).unwrap();
+        let letter = h.create(SHELL, HOME, docs, b"letter.txt");
         assert_eq!(
-            h.run(SHELL, HOME, OBJECT_OP_WRITE_AT, DOCS, 0, &bytes),
+            h.run(EDITOR, DOCS, OBJECT_OP_WRITE_AT, letter, 0, b"Dear")
+                .0,
             OBJECT_STATUS_OK
         );
         assert_eq!(
-            h.run(EDITOR, DOCS, OBJECT_OP_WRITE_AT, DOCS + 1, 0, b"Dear"),
-            OBJECT_STATUS_OK
-        );
-        assert_eq!(
-            h.run(SHELL, HOME, OBJECT_OP_READ_AT, DOCS + 1, 0, &[0; 4]),
+            h.run(SHELL, HOME, OBJECT_OP_READ_AT, letter, 0, &[0; 4]).0,
             OBJECT_STATUS_OK
         );
         assert_eq!(
             h.reported,
             vec![
-                (SHELL, DOCS + 1, FileAccess::Create),
-                (EDITOR, DOCS + 1, FileAccess::Write),
-                (SHELL, DOCS + 1, FileAccess::Read)
+                (SHELL, letter, FileAccess::Create),
+                (EDITOR, letter, FileAccess::Write),
+                (SHELL, letter, FileAccess::Read)
             ]
         );
         assert_eq!(h.ledger.entries()[0].directory, HOME);
@@ -607,34 +574,25 @@ mod tests {
     }
 
     #[test]
-    fn a_table_write_that_does_not_decode_is_a_write_of_the_table() {
-        let mut h = Harness::new();
-        assert_eq!(
-            h.run(SHELL, HOME, OBJECT_OP_WRITE_AT, HOME, 0, &[0xAA; 512]),
-            OBJECT_STATUS_OK
-        );
-        assert_eq!(h.reported, vec![(SHELL, HOME, FileAccess::Write)]);
-    }
-
-    #[test]
     fn a_truncate_counts_only_when_it_changes_the_length() {
         let mut h = Harness::new();
-        // `Directory::create` empties a slot's object before naming it: nothing to record.
+        let file = h.create(SHELL, HOME, HOME, b"f");
+        h.reported.clear();
         assert_eq!(
-            h.run(SHELL, HOME, OBJECT_OP_TRUNCATE, FILE, 0, &[]),
+            h.run(SHELL, HOME, OBJECT_OP_TRUNCATE, file, 0, &[]).0,
             OBJECT_STATUS_OK
         );
         assert!(h.reported.is_empty());
         assert_eq!(
-            h.run(SHELL, HOME, OBJECT_OP_WRITE_AT, FILE, 0, b"abc"),
+            h.run(SHELL, HOME, OBJECT_OP_WRITE_AT, file, 0, b"abc").0,
             OBJECT_STATUS_OK
         );
         assert_eq!(
-            h.run(SHELL, HOME, OBJECT_OP_TRUNCATE, FILE, 0, &[]),
+            h.run(SHELL, HOME, OBJECT_OP_TRUNCATE, file, 0, &[]).0,
             OBJECT_STATUS_OK
         );
-        assert_eq!(h.reported, vec![(SHELL, FILE, FileAccess::Write)]);
-        assert_eq!(h.ledger.count_of(SHELL, FILE, FileAccess::Write), 2);
+        assert_eq!(h.reported, vec![(SHELL, file, FileAccess::Write)]);
+        assert_eq!(h.ledger.count_of(SHELL, file, FileAccess::Write), 2);
     }
 
     #[test]
@@ -651,38 +609,44 @@ mod tests {
                 audit_store + 1,
                 0,
                 b"x"
-            ),
+            )
+            .0,
             OBJECT_STATUS_OK
         );
         assert_eq!(
-            h.run(SHELL, OBJECT_NO_DIRECTORY, OBJECT_OP_WRITE, 0x10, 0, b"x"),
+            h.run(SHELL, OBJECT_NO_DIRECTORY, OBJECT_OP_WRITE, 0x10, 0, b"x")
+                .0,
             OBJECT_STATUS_OK
         );
-        // A read of a missing file touched nothing; a commit is no access.
+        // A lookup of a missing file touched nothing; a commit is no access.
         assert_eq!(
-            h.home(SHELL, OBJECT_OP_READ, FILE + 3, &[]),
+            h.run(SHELL, HOME, OBJECT_OP_LOOKUP, HOME, 0, b"missing").0,
             OBJECT_STATUS_NOT_FOUND
         );
-        assert_eq!(h.home(SHELL, OBJECT_OP_COMMIT, HOME, &[]), OBJECT_STATUS_OK);
+        assert_eq!(
+            h.status(SHELL, OBJECT_OP_COMMIT, HOME, &[]),
+            OBJECT_STATUS_OK
+        );
         assert!(h.reported.is_empty());
         assert!(h.ledger.entries().is_empty());
     }
 
     #[test]
     fn a_full_ledger_counts_what_it_cannot_keep() {
+        let file = 0x8000_0000_0000_0009;
         let mut ledger = AccessLedger::new();
         for app in 0..ACCESS_LEDGER_CAPACITY as u64 {
             assert_eq!(
-                ledger.note(app, FILE, HOME, FileAccess::Read, 0),
+                ledger.note(app, file, HOME, FileAccess::Read, 0),
                 Noted::First
             );
         }
         assert_eq!(
-            ledger.note(9999, FILE, HOME, FileAccess::Read, 0),
+            ledger.note(9999, file, HOME, FileAccess::Read, 0),
             Noted::Lost
         );
         assert_eq!(
-            ledger.note(0, FILE, HOME, FileAccess::Read, 0),
+            ledger.note(0, file, HOME, FileAccess::Read, 0),
             Noted::Repeat(2)
         );
         assert_eq!(ledger.lost(), 1);

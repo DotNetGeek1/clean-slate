@@ -28,8 +28,8 @@ use clean_slate_native_abi::object::{
 
 use clean_slate_native_abi::desktop::DesktopLaunchPage;
 use clean_slate_native_abi::directory::{
-    app_state_directory_of, entry_object_id, named_folder, validate_name, DirectoryError,
-    DirectoryTable, DIRECTORY_MAX_ENTRY_BYTES, DIRECTORY_TABLE_BYTES,
+    app_state_directory_of, entry_object_id, validate_name, DirectoryError, DirectoryTable,
+    DIRECTORY_MAX_ENTRY_BYTES, DIRECTORY_TABLE_BYTES,
 };
 use clean_slate_native_abi::status::{
     STATUS_EFBIG, STATUS_EINVAL, STATUS_EIO, STATUS_ENAMETOOLONG, STATUS_ENOENT, STATUS_ENOTDIR,
@@ -278,13 +278,9 @@ impl Directory {
         self.table.id
     }
 
-    /// The named folder `name` in this directory (`directory::NAMED_FOLDERS`, #414), through
-    /// the same capability: a `DIRECTORY` capability on a directory covers its folders.
-    /// `ENOENT` when it has no folder of that name.
-    pub fn folder(self, name: &[u8]) -> Result<Directory, Error> {
-        named_folder(self.table.id, name)
-            .map(|folder| Directory::new(self.table.handle, folder.id))
-            .ok_or(Error::Failed(STATUS_ENOENT))
+    /// The capability handle that authorises the directory.
+    pub const fn handle(self) -> u64 {
+        self.table.handle
     }
 
     /// Writes and commits an empty table when the directory has none yet (#414), so it exists
@@ -746,49 +742,44 @@ mod tests {
         assert_eq!(table.live_count(), 1);
     }
 
-    /// #414: the documents folder is created once, through home's capability or its own, and
-    /// a documents-only capability reaches nothing of home's.
+    /// #414, #509: home and Documents are folders: home's capability finds Documents in home
+    /// and reaches its files; Documents' own capability reaches nothing of home's.
     #[test]
-    fn the_documents_folder_is_created_once_and_a_documents_capability_sees_only_it() {
+    fn home_reaches_documents_and_documents_reaches_nothing_of_home() {
         use clean_slate_native_abi::directory::{DOCUMENTS_DIRECTORY_ID, HOME_DIRECTORY_ID};
-        use clean_slate_native_abi::status::STATUS_EACCES;
-        let home = Directory::new(0x48, HOME_DIRECTORY_ID);
+        let home = Folder::new(0x48, HOME_DIRECTORY_ID);
+        let documents = Folder::new(0x49, DOCUMENTS_DIRECTORY_ID);
         let mut sys = FakeKernel::new();
         sys.grant_directory(0x48, HOME_DIRECTORY_ID);
         sys.grant_directory(0x49, DOCUMENTS_DIRECTORY_ID);
-        let documents = home.folder(b"Documents").unwrap();
-        assert_eq!(documents.id(), DOCUMENTS_DIRECTORY_ID);
-        assert_eq!(home.folder(b"Pictures"), Err(Error::Failed(STATUS_ENOENT)));
-
-        assert_eq!(documents.ensure(&mut sys), Ok(true));
-        let empty = DirectoryTable::empty().encode();
-        assert_eq!(
-            sys.object_committed(DOCUMENTS_DIRECTORY_ID),
-            Some(&empty[..])
-        );
-        // Idempotent: a second boot, or a second holder, leaves it alone.
-        assert_eq!(documents.ensure(&mut sys), Ok(false));
-        let note = documents.create(&mut sys, b"note.txt").unwrap();
-        assert_eq!(note.object.id(), DOCUMENTS_DIRECTORY_ID + 1);
-        note.object.write_at(&mut sys, 0, b"hi\n").unwrap();
-        documents.set_len(&mut sys, note.slot, 3).unwrap();
-        let own = Directory::new(0x49, DOCUMENTS_DIRECTORY_ID);
-        assert_eq!(own.ensure(&mut sys), Ok(false));
-        assert_eq!(own.open(&mut sys, b"note.txt").unwrap().len, 3);
-        // Home's own table never names the folder's files.
-        assert_eq!(home.table(&mut sys).unwrap().live_count(), 0);
-
-        // The documents capability reaches neither home's table nor its files.
-        let home_file = home.create(&mut sys, b"secret").unwrap();
-        let through_documents = Directory::new(0x49, HOME_DIRECTORY_ID);
-        assert_eq!(
-            through_documents.table(&mut sys),
-            Err(Error::Failed(STATUS_EACCES))
-        );
+        let note = documents.create_file(&mut sys, b"note.txt").unwrap();
+        documents
+            .file(&note)
+            .write_at(&mut sys, 0, b"hi\n")
+            .unwrap();
+        documents.commit(&mut sys).unwrap();
+        // Through home: Documents by name, then its file by name.
+        let found = home.lookup(&mut sys, b"Documents").unwrap();
+        assert!(found.is_folder());
+        let in_home = home.folder(&found).unwrap();
+        let seen = in_home.lookup(&mut sys, b"note.txt").unwrap();
+        assert_eq!((seen.id, seen.len), (note.id, 3));
         let mut out = [0u8; 8];
+        assert_eq!(in_home.file(&seen).read_at(&mut sys, 0, &mut out), Ok(3));
+
+        // Documents' capability reaches neither home nor a file of home's.
+        let secret = home.create_file(&mut sys, b"secret").unwrap();
         assert_eq!(
-            Object::new(0x49, home_file.object.id()).read_at(&mut sys, 0, &mut out),
+            Folder::new(0x49, HOME_DIRECTORY_ID).lookup(&mut sys, b"secret"),
             Err(Error::Failed(STATUS_EACCES))
+        );
+        assert_eq!(
+            Object::new(0x49, secret.id).read_at(&mut sys, 0, &mut out),
+            Err(Error::Failed(STATUS_ENOENT))
+        );
+        assert_eq!(
+            Folder::new(0x49, sys.fixed_folder(HOME_DIRECTORY_ID)).lookup(&mut sys, b"secret"),
+            Err(Error::Failed(STATUS_ENOENT))
         );
     }
 

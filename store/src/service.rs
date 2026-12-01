@@ -58,6 +58,17 @@ pub fn resolve_folder_directory<D: BlockDevice>(store: &ObjectStore<D>, id: u64)
 pub fn ensure_folder_directories<D: BlockDevice>(
     store: &mut ObjectStore<D>,
 ) -> Result<usize, StoreError> {
+    let created = stage_folder_directories(store)?;
+    if created > 0 {
+        store.commit()?;
+    }
+    Ok(created)
+}
+
+/// [`ensure_folder_directories`] without the commit: the missing fixed-id folders, staged.
+pub fn stage_folder_directories<D: BlockDevice>(
+    store: &mut ObjectStore<D>,
+) -> Result<usize, StoreError> {
     let mut created = 0;
     for fixed in FOLDER_DIRECTORIES {
         if resolve_folder_directory(store, fixed.id).is_some() {
@@ -69,9 +80,6 @@ pub fn ensure_folder_directories<D: BlockDevice>(
         };
         store.create_folder(parent, fixed.name)?;
         created += 1;
-    }
-    if created > 0 {
-        store.commit()?;
     }
     Ok(created)
 }
@@ -649,15 +657,15 @@ mod tests {
         serve(store, &request, &[], BUDGET)
     }
 
-    /// #414: the documents directory's table, created on first boot the way
+    /// #464: an app's state table, created on first launch the way
     /// `storage::Directory::ensure` does it (a read that finds nothing, then a table write and
-    /// a commit), is left alone by a second boot and survives a remount with its entries.
+    /// a commit), is left alone by a second launch and survives a remount with its entries.
     #[test]
-    fn the_documents_table_is_created_once_and_survives_a_remount() {
+    fn a_state_table_is_created_once_and_survives_a_remount() {
         use clean_slate_native_abi::directory::{
-            entry_object_id, DirectoryTable, DIRECTORY_TABLE_BYTES, DOCUMENTS_DIRECTORY_ID,
+            app_state_directory_id, entry_object_id, DirectoryTable, DIRECTORY_TABLE_BYTES,
         };
-        let table_id = DOCUMENTS_DIRECTORY_ID;
+        let table_id = app_state_directory_id(0x5303);
         // `ensure`: the table is written only when a read finds none.
         let ensure = |store: &mut ObjectStore<FakeBlockDevice>| -> bool {
             match read_at(store, table_id, 0, DIRECTORY_TABLE_BYTES) {
@@ -1426,7 +1434,8 @@ mod folder_tests {
             0,
             b"f",
         ));
-        for directory in [OBJECT_NO_DIRECTORY, 0x004E_0000, 0x004D_0000] {
+        let state = clean_slate_native_abi::directory::app_state_directory_id(0x5303);
+        for directory in [OBJECT_NO_DIRECTORY, 0x004E_0000, state] {
             assert_eq!(
                 run(&mut store, directory, OBJECT_OP_WRITE_AT, file.id, 0, b"x").0,
                 OBJECT_STATUS_NOT_FOUND

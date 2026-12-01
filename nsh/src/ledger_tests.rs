@@ -302,10 +302,7 @@ fn ledger_output_redirects_into_a_file() {
     sys.grant_directory(0x48, 0x004D_0000);
     answers(&mut sys);
     let mut shell = shell();
-    shell.state.home = Some(clean_slate_runtime::storage::Directory::new(
-        0x48,
-        0x004D_0000,
-    ));
+    shell.state.home = Some(clean_slate_runtime::storage::Folder::new(0x48, 0x004D_0000));
     let mut out = Vec::new();
     let status = shell.run_line("ledger nsh > ledger.txt", &mut sys, &mut out);
     assert_eq!((status, out.as_slice()), (0, &b""[..]));

@@ -173,6 +173,38 @@ impl<D: BlockDevice> ObjectStore<D> {
         false
     }
 
+    /// Stages the object `id`, kept by id in the root, becoming the new file `name` in `folder`
+    /// with its first `len` bytes (fewer when it has fewer): the bytes move, they are not
+    /// copied, and the file gets a store id of its own. `id` is gone after it. For the
+    /// migration of the name tables (#509).
+    pub(crate) fn adopt_as_file(
+        &mut self,
+        folder: u64,
+        name: &str,
+        id: u64,
+        len: usize,
+    ) -> Result<u64, StoreError> {
+        let found = |objects: &[StoredObject]| {
+            objects
+                .iter()
+                .position(|object| object.id == id && object.parent == ROOT_FOLDER_ID)
+        };
+        let index = found(&self.objects).ok_or(StoreError::NotFound)?;
+        if self.objects[index].kind != ObjectKind::File {
+            return Err(StoreError::NotAFile);
+        }
+        // The file first, so a refusal leaves the object as it was.
+        let file = self.create_child(folder, name, ObjectKind::File)?;
+        let index = found(&self.objects).ok_or(StoreError::NotFound)?;
+        let mut data = core::mem::take(&mut self.objects[index].data);
+        data.truncate(len);
+        self.objects.remove(index);
+        if let Some(object) = self.objects.iter_mut().find(|object| object.id == file) {
+            object.data = data;
+        }
+        Ok(file)
+    }
+
     fn create_child(
         &mut self,
         parent: u64,
