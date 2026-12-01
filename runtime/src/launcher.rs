@@ -1,5 +1,8 @@
 //! A launcher client (#237): asks init, over its launcher port, to start a manifest row by name
 //! and lists the rows it may start. The wire format is `clean_slate_native_abi::launcher`.
+//!
+//! **Unstable**, behind the `unstable` feature: the launcher port and the rows it starts are the
+//! system manifest's, and only the desktop shell and the native shell hold `LAUNCH_CONNECT`.
 
 use clean_slate_capability::{ResourceClass, LAUNCHER_PORT_ID};
 use clean_slate_native_abi::launcher::{AppName, LauncherEvent, LauncherRequest, StopAction};
@@ -21,10 +24,12 @@ impl Launcher {
             .map(Self::from_connection)
     }
 
+    /// A launcher client over a connection the caller already holds.
     pub const fn from_connection(connection: Connection) -> Self {
         Self { connection }
     }
 
+    /// The connection, to bind its events to a work set.
     pub const fn connection(self) -> Connection {
         self.connection
     }

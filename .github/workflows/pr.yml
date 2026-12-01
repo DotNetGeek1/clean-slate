@@ -221,6 +221,19 @@ jobs:
       - name: Clippy (cs)
         run: cargo clippy -p clean-slate-cs --all-targets -- -D warnings
 
+      # #452: runtime is the documented application API. Its `unstable` feature (first-party
+      # services only) builds, lints and passes its tests, and its docs build without warnings
+      # (the crate warns on an undocumented public item).
+      - name: Runtime API (#452)
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: |
+          cargo clippy -p clean-slate-runtime --all-targets --features unstable -- -D warnings
+          cargo clippy -p clean-slate-runtime --all-targets --features fake,unstable -- -D warnings
+          cargo test -p clean-slate-runtime --features fake,unstable
+          cargo doc -p clean-slate-runtime --no-deps
+          cargo doc -p clean-slate-runtime --no-deps --features fake,unstable
+
       # #455: the sample apps are not workspace members (`cargo fmt --all` and the lines above
       # do not reach them). They build with `cs build`, the way a third party's app does, so a
       # runtime change that breaks an item they use fails here.

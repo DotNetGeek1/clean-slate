@@ -11,6 +11,11 @@ path = "src/lib.rs"
 
 [features]
 default = []
+# #452: what only first-party services call: the raw syscall instruction (`sys::raw_syscall`), the
+# serving end of a port (`port::Server`), the console session's front end
+# (`console::ConsoleFrontEnd`), the service health report (`health`) and the launcher client
+# (`launcher`). No compatibility promise; apps do not enable it.
+unstable = []
 # `fake::FakeKernel`: a host stand-in for the kernel, for clients' host tests.
 fake = ["dep:clean-slate-port", "clean-slate-port/fake"]
 

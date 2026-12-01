@@ -24,7 +24,8 @@ clean-slate-capability = { path = "../capability" }
 clean-slate-graphics = { path = "../graphics" }
 clean-slate-native-abi = { path = "../native-abi" }
 clean-slate-raster = { path = "../raster" }
-clean-slate-runtime = { path = "../runtime" }
+# First-party service: uses runtime items behind `unstable` (#452).
+clean-slate-runtime = { path = "../runtime", features = ["unstable"] }
 clean-slate-ui = { path = "../ui" }
 
 [dev-dependencies]

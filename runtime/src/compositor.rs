@@ -1,6 +1,8 @@
 //! A compositor client: one port connection to the compositor, `N` shared pixel buffers, and
 //! the request and event frames of the #110 surface protocol.
 //!
+//! **Stable.** The frames themselves are `clean_slate_graphics::protocol`'s.
+//!
 //! Sessions (the playground's, the desktop shell's) decide what to say; this client says it.
 //! It tags requests, sends a buffer's capability along with the request that registers it,
 //! decodes events, and reports the compositor ending as [`Error::Gone`].
@@ -33,6 +35,7 @@ use crate::{Error, Syscalls};
 /// Close reason sent when the client ends the connection itself.
 pub const CLOSE_REASON_DONE: u32 = 0;
 
+/// A connection to the compositor and up to `N` shared pixel buffers, by slot.
 pub struct CompositorClient<S: Syscalls, const N: usize> {
     sys: S,
     connection: Connection,
@@ -57,6 +60,7 @@ impl<S: Syscalls, const N: usize> CompositorClient<S, N> {
         &mut self.sys
     }
 
+    /// The connection, to bind its events to a work set.
     pub const fn connection(&self) -> Connection {
         self.connection
     }
@@ -197,6 +201,7 @@ pub struct PasteReceiver {
 }
 
 impl PasteReceiver {
+    /// A receiver with no paste in progress.
     pub const fn new() -> Self {
         Self {
             assembler: ClipboardAssembler::new(),

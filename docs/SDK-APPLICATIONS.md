@@ -191,21 +191,17 @@ The Rust SDK should use types to make accidental privilege expansion difficult.
 
 ## First-party crates
 
-Potential native SDK crates/modules include:
+An app is written against these crates. The template `cs new` writes depends on the first three; `--window` adds `graphics`, `raster` and `ui`.
 
-```text
-cs-core
-cs-ui
-cs-files
-cs-net
-cs-audio
-cs-storage
-cs-ipc
-cs-process
-cs-security
-```
+- **`clean-slate-runtime`** (`runtime/`): the application API. Start-up (`entry!`), the one error type, the console, the heap, ports and work sets, the compositor client, the clocks, storage, the network client and processes. Each module says in its documentation whether it is stable or unstable (#452), and the crate documentation has the whole table; `cargo doc -p clean-slate-runtime --no-deps --open` shows it. Its feature `fake` is a host stand-in for the kernel, for an app's host tests.
+- **`clean-slate-native-abi`** (`native-abi/`): the wire types the runtime's calls carry: launch pages (`ProgramLaunchPage`, `DesktopLaunchPage`), spawn grants, console and directory limits, statuses (`Status::name()`). An app reads its launch page from here; it does not issue the calls this crate numbers.
+- **`clean-slate-sdk-build`** (`sdk-build/`, #451), a build dependency: the build recipe (`NativeBuild`), the linker layout an app's `build.rs` emits (`Layout::Program` or `Layout::Desktop`) and the ELF-to-image step (`image::materialize_elf_image`).
+- **`clean-slate-graphics`** (`graphics/`): the compositor protocol's requests and events, geometry, pixel formats and buffer layouts, which `runtime::compositor::CompositorClient` sends and decodes.
+- **`clean-slate-raster`** (`raster/`): the software rasterizer and text, drawing into a buffer a `graphics` layout describes.
+- **`clean-slate-ui`** (`ui/`): the design system: tokens (`CLEAN_SLATE_DARK`), quality tiers, widgets, the text editor and window chrome, drawn with `raster`. `no_std` and allocation-free.
+- **`cs`** (`cs/`, #453): the host tool, not a dependency. `cs new` writes an app, `cs build` builds it with `sdk-build`, `cs doctor` checks the toolchain ([CLI/SDK experience](#clisdk-experience)).
 
-Names are provisional; the important point is API separation by system responsibility.
+There is no separate files, network or IPC crate: those clients are modules of `runtime` (`storage`, `net`, `port`).
 
 ## UI toolkit
 
@@ -226,13 +222,17 @@ Electron and similar stacks can remain supported through compatibility runtimes,
 
 ## Stable ABI boundary
 
-The native public application contract should be expressed through stable userspace service protocols/ABIs.
+The contract an app is written against is the Rust API of `runtime` and the types it takes from `native-abi` and `graphics`, not the syscalls underneath. Syscall numbers, argument layouts and kernel object layouts are the kernel's and change with it; `runtime` absorbs that.
 
-Normal applications should not care about the current internal implementation of the scheduler, filesystem service, compositor, or kernel object layout.
+`runtime` marks every module stable or unstable (#452):
 
-A language-neutral ABI underneath the Rust bindings avoids coupling Clean-Slate's ecosystem permanently to one implementation language.
+- **Stable**, what an app may rely on: `entry!` and `start`, `Error`, `Kernel` and the `Syscalls` trait (as the value passed to clients and the trait a test fake implements), `console::Console` and `ConsoleStream`, `heap::RuntimeHeap` and `exit_out_of_memory`, `port` (`Connection`, `Wait`, `Deadline`, `WorkSet`, `now`), `compositor`, `clock`, `storage` (`Directory`, `Entry`, `Object`, `app_state`), `net` (`resolve`, `TcpStream`, `TcpListener`, `UdpSocket`, `tls_exchange`) and `process`.
+- **Unstable but public**, used by first-party programs and documented as unstable: calling `Syscalls::syscall` with a number, `buffer`, `resources`, `ledger`, `net::app_stats`, the heap's parts, the console capture calls and `LiveConsoleStream`, storage's shared-buffer transfers, and the `fake` feature's test helpers.
+- **Behind the `unstable` feature**, for first-party services only: `sys::raw_syscall`, `port::Server` (the serving end of a port), `console::ConsoleFrontEnd` (the terminal's end of the console session), `health` (the service health report) and `launcher` (asking init to start a row or stop the system). The supervisor, the console service, the terminal, the desktop shell and the native shell enable it. The sample apps, the `cs` templates, `programs/` and Documents build without it.
 
-During M3 bring-up, the kernel may expose a deliberately tiny versioned native syscall ABI strictly for boundary testing. That low-level ABI is intentionally narrow and may evolve; SDK-facing service protocols remain the durable application contract.
+`cargo doc -p clean-slate-runtime --no-deps` builds with `RUSTDOCFLAGS="-D warnings"` on PR checks, and the crate warns on a public item without documentation.
+
+A language-neutral ABI under the Rust bindings, so the ecosystem is not tied to one language, is later work (bindings for C or other languages are outside epic #450).
 
 ## Application packages
 

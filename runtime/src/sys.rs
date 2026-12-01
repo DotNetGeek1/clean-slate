@@ -1,10 +1,19 @@
 //! The `syscall` instruction, and the trait every client calls it through.
+//!
+//! **Stable:** [`Kernel`] and the [`Syscalls`] trait, as the value an app passes to the clients
+//! in this crate and the trait a host test's fake implements. **Unstable:** the syscall numbers
+//! and argument layouts themselves. An app calls the clients, not [`Syscalls::syscall`] with a
+//! number of its own. `raw_syscall`, the instruction without the trait, is behind the
+//! `unstable` feature.
 
 use crate::Error;
 
 /// Issues native syscalls. [`Kernel`] is the real one; host tests pass a fake.
 pub trait Syscalls {
     /// Syscall `nr` with `args` in `rdi`, `rsi`, `rdx`, `r10`, `r8`, `r9`; returns `rax`.
+    ///
+    /// Unstable when called directly: the numbers and layouts are the kernel's, and change with
+    /// it. Implement it for a fake; call the clients in this crate instead.
     fn syscall(&mut self, nr: u64, args: [u64; 6]) -> u64;
 
     /// [`Self::syscall`], with a status turned into an [`Error`].
@@ -19,14 +28,21 @@ pub struct Kernel;
 
 impl Syscalls for Kernel {
     fn syscall(&mut self, nr: u64, args: [u64; 6]) -> u64 {
-        raw_syscall(nr, args)
+        instruction(nr, args)
     }
 }
 
-/// One native syscall. Only a Clean-Slate target (`target_os = "none"`) issues it; anywhere else
-/// it answers `ENOSYS`, so host builds link and a stray call cannot reach the host kernel.
+/// One native syscall, without the [`Syscalls`] trait (feature `unstable`). Only a Clean-Slate
+/// target (`target_os = "none"`) issues it; anywhere else it answers `ENOSYS`, so host builds
+/// link and a stray call cannot reach the host kernel.
+#[cfg(feature = "unstable")]
 #[inline]
 pub fn raw_syscall(nr: u64, args: [u64; 6]) -> u64 {
+    instruction(nr, args)
+}
+
+#[inline]
+fn instruction(nr: u64, args: [u64; 6]) -> u64 {
     #[cfg(all(target_arch = "x86_64", target_os = "none"))]
     {
         let result: u64;
