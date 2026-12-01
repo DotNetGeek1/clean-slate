@@ -2,6 +2,10 @@
 //! sockets and TLS exchanges through the network service, over syscalls 14 and 15
 //! (`clean_slate_native_abi::net`).
 //!
+//! **Stable:** [`resolve`], [`TcpStream`], [`TcpListener`], [`UdpSocket`], [`tls_exchange`] and
+//! [`NetAddr`]. **Unstable:** [`app_stats`] and [`NetStats`], the per-app counters the task
+//! monitor reads with `Grant::NetworkStats`.
+//!
 //! A program needs `Grant::NativeNetworkClient` on its manifest row, and what it may reach is
 //! its row's network policy: a destination, or a port to listen on, that the policy refuses
 //! fails with [`Error::Failed`]`(STATUS_EACCES)`, and the refusal is in the audit log. When the network
@@ -439,6 +443,7 @@ impl TcpListener {
         }
     }
 
+    /// The port it listens on.
     pub fn port(&self) -> u16 {
         self.port
     }
@@ -550,6 +555,7 @@ impl UdpSocket {
         Ok(len)
     }
 
+    /// Closes the socket; a datagram still queued is dropped.
     pub fn close<S: Syscalls>(mut self, sys: &mut S) {
         self.inbox.abandon(sys);
         if let Ok(client) = Client::get(sys) {

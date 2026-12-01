@@ -984,9 +984,38 @@ Visual target (#109, #116; north star `docs/Desktop-design.png`; tokens and rule
 - **Coverage.** U+0020–U+007E and U+00A0–U+017F (Latin-1 and Latin Extended-A) have their own glyphs, and so do the hyphens and dashes U+2010–U+2014, the curly quotes U+2018–U+201D, the bullet U+2022, the ellipsis U+2026 and the euro sign U+20AC; C0 and C1 controls and every other character draw the font's U+FFFD. `FontStrike::has_glyph` tells them apart. Each glyph has an advance, a left bearing, a top offset from the baseline and a 4-bit coverage bitmap cropped to its ink. There is no kerning or shaping.
 - **API.** `FontStrike::line_metrics` (ascent, descent, line height), `advance`, `glyph` (a `CoverageGlyph`), `measure` (sum of advances, saturating, by the line height; `\n` skipped) and `Canvas::draw_text_strike(strike, origin, text, colour)` with `origin` at the line top-left. Drawing clips like every other raster op and blends coverage times the premultiplied colour with `over` in encoded sRGB (`write_coverage`), forcing byte 3 on `Xrgb8888`.
 - **No run-time rasteriser, no cache.** The strikes are static data generated offline by `cargo run -p clean-slate-raster --example gen_ui_font` from `raster/fonts/NotoSans-Regular.ttf` and `NotoSans-Bold.ttf` (integer-only, 16x16-sample non-zero coverage, the 13 px fitting above, no TrueType hinting instructions). Drawing never allocates, so the glyph cache is zero-sized and app heap budgets are unaffected. `raster/tests/ui_font_regen.rs` regenerates the data and requires it to equal the committed files.
-- **Size.** Coverage is 11,404, 44,137 and 93,911 bytes for the regular strikes and 11,690, 48,133 and 104,098 bytes for the bold ones, and each strike's metrics table is 334 entries of 12 bytes (4,008 bytes); about 161 KB for the three regular strikes and 176 KB for the three bold ones. Only strikes an image references are linked; `ui::text` picks a strike by size and weight at run time, so an image that draws `ui` text links all six (about 337 KB of read-only data).
+- **Size.** Coverage is 11,404, 44,137 and 93,911 bytes for the regular strikes and 11,690, 48,133 and 104,098 bytes for the bold ones, and each strike's metrics table is 334 entries of 12 bytes (4,008 bytes); about 161 KB for the three regular strikes and 176 KB for the three bold ones. Only strikes an image references are linked, and `ui::text` picks a strike by size and weight at run time, so which strikes an image links is a build-time choice (#515, below).
 - **Speed.** A 1280x800 screen of 13 px text (50 lines, 17,200 characters) draws in 3 to 8 ms in a host release build on the development machine (`full_screen_of_text_within_frame_budget`, which requires under one 60 Hz frame in release builds).
 - **In `ui` (#471).** `TextStyle::face` is `Face::Sans` for the type scale's roles and `Face::Mono` for `Code`. `ui::text::strike(style)` maps scale 1, 2 and 3 to the 13, 26 and 39 px strike and `strong` to the bold one; `measure`, `fit` and `draw_fitted` sum advances, and truncation ends in the `…` glyph (U+2026). Widgets, the window chrome's titles (drawn by the compositor), the shell's rail and search field, Documents and the task monitor all lay out by measured width. The `ui` editor measures too: cursor x, hit testing, selection spans and soft wrap at word boundaries ([Text editor](design/DESIGN-SYSTEM.md#text-editor)). The strikes are static read-only data, so no app's heap grows for text; the editor's wrap cache is part of its caller-provided arena.
+
+### Linked strikes (#515)
+
+`ui` has one Cargo feature per strike slot, and `ui::text::strike` references only the strikes its features name, so the linker drops the rest. `font-13`, `font-13-bold`, `font-26`, `font-26-bold`, `font-39` and `font-39-bold` link the whole strike. `font-<px>[-bold]-ascii` links its printable-ASCII subset instead: U+0020–U+007E and the ellipsis `…`, with the replacement glyph, copied unchanged from the generated data at compile time (`NOTO_SANS_13_ASCII` and its five siblings in `raster`; 2,780 to 25,700 bytes of coverage and a 97-entry table). An ASCII character draws byte-for-byte as the whole strike draws it; any other character draws as the replacement, as an unmapped one always does. When both are on, the whole strike wins. The default is all six whole strikes, which host tests, `xtask` and the reference renders use.
+
+A style whose slot has neither feature is a build mistake. It trips a debug assertion naming the strike and feature, and a release image draws that text exactly as `Face::Mono` would at the same scale: the Spleen cell on the same 16, 32 or 48 px line, three-dot truncation and faux-bold, with measurement matching what is drawn. Nothing is misplaced and no other size is substituted, and the fixed-width face makes the mistake plain on screen.
+
+Each image's manifest names what it draws (`default-features = false`):
+
+| Image | Strikes | Why |
+|---|---|---|
+| compositor | 13, 13 bold | Window titles: inactive in body, active in heading; any app's text. |
+| desktop shell | 13, 13 bold, 26 bold, 39, all ASCII | Rail labels and initials are launcher names (printable ASCII by the launcher ABI); the tagline, power labels, the 26 px bold brand initial and the 39 px wordmark are fixed ASCII. |
+| documents | 13, 13 bold | File names and text are the user's. |
+| monitor | 13 | Every row is body text. |
+| playground | 13, 13 bold, 26 ASCII | The 26 px title and click counter are ASCII. |
+| terminal | none drawn | Its grid is Spleen; it reads only palette constants from `ui`. |
+
+Image sizes (`cargo xtask build`, bytes of the `.bin` and pages mapped):
+
+| Image | Before #471 | After #471 | #515 | Pages after #471 → #515 |
+|---|---|---|---|---|
+| compositor | 488,520 | 828,928 | 521,504 | 205 → 130 |
+| desktop shell | 91,664 | 436,168 | 141,144 | 109 → 37 |
+| documents | 172,760 | 521,552 | 218,224 | 130 → 56 |
+| monitor | 90,392 | 443,552 | 119,664 | 111 → 32 |
+| playground | 94,960 | 435,368 | 140,288 | 109 → 37 |
+
+Every image still carries its own copy; one read-only copy mapped into each graphics app (option 2 of #515) would remove the rest.
 
 ## Tests and gate
 

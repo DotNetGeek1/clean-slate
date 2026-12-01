@@ -6,6 +6,8 @@
 //! asks [`stop_requested`]. When a stop has been asked for it finishes and calls [`exit`]; the
 //! kernel terminates it at the deadline otherwise. A service that does neither is simply
 //! terminated at the deadline.
+//!
+//! **Stable.** A program's own launch page comes from [`entry!`](crate::entry)'s `main`.
 
 use clean_slate_native_abi::service_ready::{ServiceReadyResult, SYSCALL_NR_SERVICE_READY};
 use clean_slate_native_abi::service_stop::{
@@ -138,6 +140,7 @@ pub const fn is_no_such_program(error: &Error) -> bool {
 }
 
 impl Child {
+    /// The kernel's handle on the child.
     pub const fn handle(self) -> ChildHandle {
         self.handle
     }
@@ -206,21 +209,6 @@ impl Child {
             [SPAWN_OP_STOP, self.handle.raw(), 0, 0, 0, 0],
         )
         .map(|_| ())
-    }
-}
-
-/// The launch page the kernel maps for a program this process was started as (#389): its pid,
-/// its console and its arguments. Only a process started by [`spawn`] has one.
-///
-/// # Safety
-/// The caller must be a process the kernel started from its program table; anywhere else the
-/// address is not mapped.
-#[cfg(all(target_arch = "x86_64", target_os = "none"))]
-pub unsafe fn program_launch_page() -> &'static clean_slate_native_abi::spawn::ProgramLaunchPage {
-    // SAFETY: the kernel maps the page read-only at this address before the first instruction.
-    unsafe {
-        &*(clean_slate_native_abi::spawn::PROGRAM_LAUNCH_PAGE_ADDRESS
-            as *const clean_slate_native_abi::spawn::ProgramLaunchPage)
     }
 }
 

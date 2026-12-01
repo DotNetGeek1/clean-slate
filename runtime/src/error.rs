@@ -1,4 +1,8 @@
 //! The one error mapping every native client shares.
+//!
+//! **Stable:** [`Error`] and its variants. The raw value inside [`Error::Failed`] is a native
+//! status (`clean_slate_native_abi::status`); name it with [`Error::status`] rather than compare
+//! numbers.
 
 use clean_slate_native_abi::status::{is_status, Status};
 
@@ -50,6 +54,7 @@ impl Error {
         }
     }
 
+    /// Whether the peer or server has ended ([`Error::Gone`]).
     pub const fn is_gone(self) -> bool {
         matches!(self, Self::Gone)
     }

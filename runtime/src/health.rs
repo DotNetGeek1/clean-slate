@@ -1,6 +1,9 @@
 //! The service health report (syscall 29, #376) and a heartbeat that sends it from the
 //! service's own loop.
 //!
+//! **Unstable**, behind the `unstable` feature: only a service instance init declared in the
+//! system manifest can report, so only first-party services call it.
+//!
 //! A row whose manifest declares a liveness period must report at least every
 //! `HEALTH_REPORT_INTERVAL_NS`, or init ends the instance as hung. Report from the loop that
 //! does the service's work, never from a thread or timer of its own: the point is that a loop
@@ -30,6 +33,7 @@ use crate::Syscalls;
 /// What a service says about itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Health {
+    /// Serving normally.
     Ok,
     /// Serving, with something the service counts as wrong. Init treats it as a report.
     Degraded,
