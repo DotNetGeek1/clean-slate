@@ -318,3 +318,35 @@ fn the_lane_disk_migrates_to_the_same_files() {
     assert_eq!(folder_files(&store), expected());
     assert_eq!(table_objects_left(&store), 0);
 }
+
+/// #509 review: a move that fails at start (here a full object table) leaves the old layout,
+/// serves it, and reports the reason at every start until room is made, when the next start
+/// moves the files.
+#[test]
+fn a_failing_move_is_reported_at_each_start_until_room_is_made() {
+    use clean_slate_store::home_migration::{start, StartReport};
+    let mut store = mount(FIXTURE);
+    let mut id = 0x1000;
+    while store.objects().len() < store.max_objects() {
+        store.write_object(id, &format!("o{id:x}"), b"").unwrap();
+        id += 1;
+    }
+    store.commit().unwrap();
+    let image = store.into_inner().durable_bytes().to_vec();
+    for _ in 0..2 {
+        let (store, report) = start(mount(&image)).unwrap();
+        assert_eq!(report, StartReport { home_pending: 1 });
+        assert_eq!(resolve_folder_directory(&store, HOME_DIRECTORY_ID), None);
+        assert!(table_objects_left(&store) > 0);
+        assert_eq!(others(&store), others(&mount(FIXTURE)));
+    }
+    // Room made (what the person does by deleting files): the next start moves the files.
+    let mut store = mount(&image);
+    for dummy in 0x1000..id {
+        store.delete_object(dummy).unwrap();
+    }
+    store.commit().unwrap();
+    let (store, report) = start(store).unwrap();
+    assert_eq!(report, StartReport::default());
+    assert_eq!(folder_files(&store), expected());
+}

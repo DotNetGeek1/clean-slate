@@ -181,8 +181,8 @@ fn over_folder_limits<D: BlockDevice>(
             return false;
         }
         let (held_objects, held_bytes) = store.subtree_usage(root);
-        (objects > 0 && held_objects + objects > max_objects)
-            || (bytes > 0 && held_bytes + bytes > max_bytes)
+        (objects > 0 && held_objects.saturating_add(objects) > max_objects)
+            || (bytes > 0 && held_bytes.saturating_add(bytes) > max_bytes)
     })
 }
 
@@ -2048,6 +2048,23 @@ mod guard_tests {
             run(&mut store, HOME, OBJECT_OP_REMOVE, HOME, 0, b"old0").0,
             OBJECT_STATUS_OK
         );
+    }
+
+    /// #509 review: growth near `u64::MAX` (a write-at at a huge offset) never wraps past
+    /// the limit check.
+    #[test]
+    fn huge_growth_is_over_the_limit_not_wrapped() {
+        let mut store = store();
+        let file = id(run(&mut store, HOME, OBJECT_OP_CREATE_FILE, HOME, 0, b"f"));
+        assert_eq!(
+            run(&mut store, HOME, OBJECT_OP_WRITE_AT, file, 0, &[1; 64]).0,
+            OBJECT_STATUS_OK
+        );
+        for bytes in [u64::MAX, u64::MAX - 1, u64::MAX - 64] {
+            assert!(over_folder_limits(&store, file, 0, bytes, None));
+        }
+        assert!(over_folder_limits(&store, file, usize::MAX, 0, None));
+        assert!(!over_folder_limits(&store, file, 0, 1, None));
     }
 
     /// L3: a fixed folder's id is never served as a plain object, so no capability without

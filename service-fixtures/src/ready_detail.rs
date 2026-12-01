@@ -4,6 +4,10 @@
 
 /// Object service, bit 0: this run formatted a blank store instead of mounting one.
 pub const STORAGE_READY_FORMATTED: u64 = 1 << 0;
+/// Object service, bits 1..8: why the move of home and Documents from name tables into
+/// folders (#509) failed this start and is still pending, 0 when none is. The service
+/// reports it on every start until a start's move succeeds.
+pub const STORAGE_READY_HOME_PENDING_SHIFT: u32 = 1;
 /// Object service, bits 8..64: the store generation it mounted (or formatted), truncated.
 pub const STORAGE_READY_GENERATION_SHIFT: u32 = 8;
 
@@ -19,15 +23,19 @@ pub const NETWORK_READY_LEASED_ADDRESS_SHIFT: u32 = 32;
 pub struct StorageReadyDetail {
     pub formatted: bool,
     pub generation: u64,
+    /// #509: the reason a pending home migration failed this start (1 to 127; the codes are
+    /// `clean_slate_store::home_migration::pending_reason`'s), 0 for none.
+    pub home_pending: u8,
 }
 
 impl StorageReadyDetail {
     pub const fn encode(self) -> u64 {
         let generation = self.generation << STORAGE_READY_GENERATION_SHIFT;
+        let pending = ((self.home_pending & 0x7F) as u64) << STORAGE_READY_HOME_PENDING_SHIFT;
         if self.formatted {
-            generation | STORAGE_READY_FORMATTED
+            generation | pending | STORAGE_READY_FORMATTED
         } else {
-            generation
+            generation | pending
         }
     }
 
@@ -35,6 +43,7 @@ impl StorageReadyDetail {
         Self {
             formatted: detail & STORAGE_READY_FORMATTED != 0,
             generation: detail >> STORAGE_READY_GENERATION_SHIFT,
+            home_pending: ((detail >> STORAGE_READY_HOME_PENDING_SHIFT) & 0x7F) as u8,
         }
     }
 }
@@ -100,20 +109,33 @@ mod tests {
     fn storage_detail_round_trips() {
         for formatted in [false, true] {
             for generation in [0, 1, 7, (1 << 56) - 1] {
-                let detail = StorageReadyDetail {
-                    formatted,
-                    generation,
-                };
-                assert_eq!(StorageReadyDetail::decode(detail.encode()), detail);
+                for home_pending in [0, 1, 4, 127] {
+                    let detail = StorageReadyDetail {
+                        formatted,
+                        generation,
+                        home_pending,
+                    };
+                    assert_eq!(StorageReadyDetail::decode(detail.encode()), detail);
+                }
             }
         }
         assert_eq!(
             StorageReadyDetail {
                 formatted: true,
-                generation: 2
+                generation: 2,
+                home_pending: 0
             }
             .encode(),
             0x201
+        );
+        assert_eq!(
+            StorageReadyDetail {
+                formatted: false,
+                generation: 2,
+                home_pending: 1
+            }
+            .encode(),
+            0x202
         );
     }
 }

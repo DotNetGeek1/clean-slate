@@ -175,19 +175,44 @@ impl<D: BlockDevice> ObjectStore<D> {
 
     /// The objects in `folder`'s subtree (`folder` itself not counted) and the bytes they
     /// hold, staged changes included: what a limit on a folder counts (#509).
+    ///
+    /// Two passes over the object table whatever the tree's shape: one collects every
+    /// folder's parent into an index sorted by id, the other walks each object's parent chain
+    /// through that index, at most [`MAX_FOLDER_DEPTH`] steps, to see whether it reaches
+    /// `folder`. So a request's cost grows with the table, not with the number of folders.
     pub fn subtree_usage(&self, folder: u64) -> (usize, u64) {
-        let mut folders = alloc::vec![folder];
-        let (mut objects, mut bytes) = (0usize, 0u64);
-        let mut next = 0;
-        while next < folders.len() {
-            let parent = folders[next];
-            next += 1;
-            for object in self.objects.iter().filter(|object| object.parent == parent) {
-                objects += 1;
-                bytes += object.data.len() as u64;
-                if object.kind == ObjectKind::Folder {
-                    folders.push(object.id);
+        let mut parents: Vec<(u64, u64)> = self
+            .objects
+            .iter()
+            .inspect(|_| count_visit())
+            .filter(|object| object.kind == ObjectKind::Folder)
+            .map(|object| (object.id, object.parent))
+            .collect();
+        parents.sort_unstable();
+        let parent_of = |id: u64| {
+            parents
+                .binary_search_by_key(&id, |entry| entry.0)
+                .ok()
+                .map(|index| parents[index].1)
+        };
+        let within = |mut id: u64| {
+            for _ in 0..=MAX_FOLDER_DEPTH {
+                if id == folder {
+                    return true;
                 }
+                match parent_of(id) {
+                    Some(parent) => id = parent,
+                    None => return false,
+                }
+            }
+            false
+        };
+        let (mut objects, mut bytes) = (0usize, 0u64);
+        for object in &self.objects {
+            count_visit();
+            if object.id != folder && within(object.parent) {
+                objects += 1;
+                bytes = bytes.saturating_add(object.data.len() as u64);
             }
         }
         (objects, bytes)
@@ -314,5 +339,139 @@ impl<D: BlockDevice> ObjectStore<D> {
             .map(|object| self.depth(object.id) - base)
             .max()
             .unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// Object table entries [`ObjectStore::subtree_usage`] visited on this thread.
+    static VISITS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn count_visit() {
+    VISITS.with(|visits| visits.set(visits.get() + 1));
+}
+
+#[cfg(not(test))]
+fn count_visit() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clean_slate_block::fake::FakeBlockDevice;
+    use clean_slate_block::{BlockDeviceId, BlockGeometry};
+
+    /// The definition the limit was first written with: a walk down from `folder`.
+    fn reference<D: BlockDevice>(store: &ObjectStore<D>, folder: u64) -> (usize, u64) {
+        let mut folders = alloc::vec![folder];
+        let (mut objects, mut bytes) = (0usize, 0u64);
+        let mut next = 0;
+        while next < folders.len() {
+            let parent = folders[next];
+            next += 1;
+            for object in store
+                .objects
+                .iter()
+                .filter(|object| object.parent == parent)
+            {
+                objects += 1;
+                bytes += object.data.len() as u64;
+                if object.kind == ObjectKind::Folder {
+                    folders.push(object.id);
+                }
+            }
+        }
+        (objects, bytes)
+    }
+
+    fn store(blocks: u64) -> ObjectStore<FakeBlockDevice> {
+        let geometry = BlockGeometry::new(BlockDeviceId::new(26), 512, blocks, 8, false).unwrap();
+        ObjectStore::format(FakeBlockDevice::new(geometry).unwrap()).unwrap()
+    }
+
+    fn visits_of(run: impl FnOnce()) -> usize {
+        VISITS.with(|visits| visits.set(0));
+        run();
+        VISITS.with(|visits| visits.get())
+    }
+
+    /// #509: the usage is the walk's, after every kind of change.
+    #[test]
+    fn the_usage_is_the_walks_after_every_change() {
+        let mut store = store(2048);
+        let home = store.create_folder(ROOT_FOLDER_ID, "home").unwrap();
+        let docs = store.create_folder(home, "Documents").unwrap();
+        let outside = store.create_folder(ROOT_FOLDER_ID, "outside").unwrap();
+        let check = |store: &ObjectStore<FakeBlockDevice>| {
+            for folder in [home, docs, outside, ROOT_FOLDER_ID] {
+                assert_eq!(store.subtree_usage(folder), reference(store, folder));
+            }
+        };
+        check(&store);
+        let a = store.create_file(home, "a").unwrap();
+        check(&store);
+        store.write_object_at(a, "-", 0, &[1; 700]).unwrap();
+        check(&store);
+        store.truncate_object(a, "-", 100).unwrap();
+        check(&store);
+        let deep = store.create_folder(docs, "deep").unwrap();
+        let b = store.create_file(deep, "b").unwrap();
+        store.write_object_at(b, "-", 0, &[2; 50]).unwrap();
+        check(&store);
+        store.rename(home, "a", home, "renamed").unwrap();
+        check(&store);
+        let c = store.create_file(home, "c").unwrap();
+        store.write_object_at(c, "-", 0, &[3; 9]).unwrap();
+        // A rename over a file deletes it.
+        store.rename(home, "c", home, "renamed").unwrap();
+        check(&store);
+        // A move out of home and back in, a folder with its subtree.
+        store.rename(docs, "deep", outside, "deep").unwrap();
+        check(&store);
+        store.rename(outside, "deep", home, "deep").unwrap();
+        check(&store);
+        store.remove(deep, "b").unwrap();
+        store.remove(home, "deep").unwrap();
+        check(&store);
+        assert_eq!(store.subtree_usage(home), (2, 9));
+    }
+
+    /// #509 review: the worst tree home's limit allows (a quarter of the object table, all
+    /// folders, nested as deep as allowed and as wide as the rest) costs a request two passes
+    /// over the object table.
+    #[test]
+    fn the_usage_costs_two_passes_over_the_table() {
+        let mut store = store(131_072);
+        let limit = store.max_objects() / 4;
+        assert!(limit >= 1000, "{limit}");
+        let home = store.create_folder(ROOT_FOLDER_ID, "home").unwrap();
+        let mut parent = home;
+        for depth in 0..MAX_FOLDER_DEPTH - 2 {
+            parent = store
+                .create_folder(parent, &alloc::format!("d{depth}"))
+                .unwrap();
+        }
+        let mut made = MAX_FOLDER_DEPTH - 2;
+        while made < limit {
+            store
+                .create_folder(parent, &alloc::format!("w{made}"))
+                .unwrap();
+            made += 1;
+        }
+        // Fill the rest of the table outside home.
+        let mut id = 0x1000;
+        while store.objects.len() < store.max_objects() {
+            store
+                .write_object(id, &alloc::format!("o{id:x}"), b"")
+                .unwrap();
+            id += 1;
+        }
+        let table = store.objects.len();
+        let mut usage = (0, 0);
+        let visits = visits_of(|| usage = store.subtree_usage(home));
+        assert_eq!(usage, (limit, 0));
+        assert_eq!(usage, reference(&store, home));
+        assert_eq!(visits, 2 * table, "{visits} visits for {table} entries");
     }
 }

@@ -32,7 +32,7 @@ use alloc::string::String;
 use clean_slate_block::BlockDevice;
 use clean_slate_native_abi::directory::{
     entry_object_id, DirectoryTable, DIRECTORY_MAX_ENTRIES, DIRECTORY_TABLE_BYTES,
-    DOCUMENTS_DIRECTORY_ID, HOME_DIRECTORY_ID,
+    DOCUMENTS_DIRECTORY_ID, DOCUMENTS_FOLDER_NAME, HOME_DIRECTORY_ID, HOME_FOLDER_NAME,
 };
 
 use crate::folders::validate_child_name;
@@ -87,14 +87,25 @@ pub fn migrate_home_tables<D: BlockDevice>(
     }
     // The folders first: the home folder, then Documents in it.
     stage_folder_directories(store)?;
-    let home = resolve_folder_directory(store, HOME_DIRECTORY_ID).ok_or(StoreError::NotFound)?;
+    // A folder that could not be made is made again here, so its failure is the move's.
+    let home = match resolve_folder_directory(store, HOME_DIRECTORY_ID) {
+        Some(home) => home,
+        None => store.create_folder(crate::ROOT_FOLDER_ID, HOME_FOLDER_NAME)?,
+    };
     for (id, table) in tables {
         let Some(table) = table else {
             recover(store, home, id)?;
             done.recovered += 1;
             continue;
         };
-        let folder = resolve_folder_directory(store, id).ok_or(StoreError::NotFound)?;
+        let folder = match resolve_folder_directory(store, id) {
+            Some(folder) => folder,
+            None if id == DOCUMENTS_DIRECTORY_ID => {
+                let name = core::str::from_utf8(DOCUMENTS_FOLDER_NAME).unwrap_or("Documents");
+                store.create_folder(home, name)?
+            }
+            None => home,
+        };
         for (slot, entry) in table.live() {
             let object = entry_object_id(id, slot);
             let name = free_name(store, folder, entry.name());
@@ -175,5 +186,52 @@ fn free_name<D: BlockDevice>(store: &ObjectStore<D>, folder: u64, raw: &[u8]) ->
             return name;
         }
         suffix += 1;
+    }
+}
+
+/// Why a home migration failed this start ([`StartReport::home_pending`]): 1 the object
+/// table is full, 2 the disk is full, 3 the disk failed, 4 anything else.
+pub const fn pending_reason(error: StoreError) -> u8 {
+    match error {
+        StoreError::ObjectTableFull { .. } => 1,
+        StoreError::StorageFull { .. } => 2,
+        StoreError::Block(_) => 3,
+        _ => 4,
+    }
+}
+
+/// What [`start`] found.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StartReport {
+    /// The move of home and Documents failed this start and is pending
+    /// ([`pending_reason`]); 0 when there was nothing to move or it was done.
+    pub home_pending: u8,
+}
+
+/// The storage service's start (#509): moves home and Documents from name tables into
+/// folders, then makes the fixed-id folders that are missing. A move that fails is dropped by
+/// mounting the device again, the old layout is served (home absent: its capabilities reach
+/// nothing) and the reason is reported, at every start, until a start's move succeeds;
+/// freeing room in the store (deleting files through the other capabilities, which an
+/// object table or disk full needs) is what clears it. The folders are not made meanwhile,
+/// since a home folder marks the move done.
+pub fn start<D: BlockDevice>(
+    mut store: ObjectStore<D>,
+) -> Result<(ObjectStore<D>, StartReport), StoreError> {
+    match migrate_home_tables(&mut store) {
+        Ok(_) => {
+            // A fixed folder that cannot be made is served absent; never fatal.
+            let _ = crate::service::ensure_folder_directories(&mut store);
+            Ok((store, StartReport::default()))
+        }
+        Err(error) => {
+            let store = ObjectStore::mount(store.into_inner())?;
+            Ok((
+                store,
+                StartReport {
+                    home_pending: pending_reason(error),
+                },
+            ))
+        }
     }
 }

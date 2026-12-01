@@ -35,10 +35,8 @@ use clean_slate_service_fixtures::{
 };
 use clean_slate_store::access::AccessLedger;
 use clean_slate_store::heap::FreeListHeap;
-use clean_slate_store::home_migration::migrate_home_tables;
-use clean_slate_store::service::{
-    ensure_folder_directories, flush_on_stop, serve_recorded, StopFlush,
-};
+use clean_slate_store::home_migration::start;
+use clean_slate_store::service::{flush_on_stop, serve_recorded, StopFlush};
 use clean_slate_store::{ObjectStore, OpenError, Opened, StoreError};
 use core::alloc::{GlobalAlloc, Layout};
 use core::ptr;
@@ -193,21 +191,14 @@ fn run_object_service(bootstrap: &mut StorageServiceBootstrap) -> Result<u64, u6
     if role_handle == 0 {
         return Err(0);
     }
-    let (mut store, opened) = open_store(bootstrap)?;
+    let (store, opened) = open_store(bootstrap)?;
     let formatted = opened == Opened::Formatted;
     bootstrap.mounted_generation = store.committed_generation();
     // #509: a store from before folders has home and Documents as name tables; they move
-    // into their folders once, in one commit. A failed move leaves the old layout on disk:
-    // mounting again drops what it staged, and the next start tries again; the fixed folders
-    // are not made meanwhile, since a home folder marks the move done.
-    if migrate_home_tables(&mut store).is_err() {
-        store = ObjectStore::mount(store.into_inner()).map_err(store_error_code)?;
-    } else {
-        // The fixed-id folders exist before the first request names one (#509). One that
-        // cannot be made is served absent and tried again at the next start: the service
-        // never fails to start for it.
-        let _ = ensure_folder_directories(&mut store);
-    }
+    // into their folders once, in one commit, and the fixed folders are made. A move that
+    // fails leaves the old layout, is tried again at the next start, and is reported in the
+    // ready detail until then.
+    let (mut store, report) = start(store).map_err(store_error_code)?;
     // Ready once the store is mounted or formatted. A refusal (no supervised instance, or
     // already reported) changes nothing in the kernel, so the service serves either way.
     raw_syscall(
@@ -216,6 +207,7 @@ fn run_object_service(bootstrap: &mut StorageServiceBootstrap) -> Result<u64, u6
             StorageReadyDetail {
                 formatted,
                 generation: bootstrap.mounted_generation,
+                home_pending: report.home_pending,
             }
             .encode(),
             0,

@@ -66,6 +66,13 @@ fn log_ready(instance: ServiceInstanceId, block_write_requests: u64, detail: u64
             u8::from(claim.formatted),
             claim.generation
         ));
+        // #509: a move of home and Documents into folders that keeps failing.
+        if claim.home_pending != 0 {
+            kernel_log_fmt(format_args!(
+                "[SVC ] storage home migration pending reason={}\n",
+                claim.home_pending
+            ));
+        }
     } else if instance.service == NETWORK_SERVICE_ID {
         let claim = NetworkReadyDetail::decode(detail);
         let raw_backend = crate::service::net_bridge::net_bridge_mut().raw_backend_name();
