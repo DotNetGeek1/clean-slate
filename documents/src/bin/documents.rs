@@ -11,7 +11,7 @@
 //! its own state directory (#464), where it keeps the last open document's name, plus the
 //! buffers this process allocates. It has no network grant.
 //!
-//! The editor's arena (1.4 MiB) and the file being opened are on the runtime heap (#356),
+//! The editor's arena (1.5 MiB) and the file being opened are on the runtime heap (#356),
 //! within the row's `memory_pages`. An allocation the app cannot do without that the heap
 //! refuses logs `[DOC ] exit reason=out-of-memory` and exits.
 

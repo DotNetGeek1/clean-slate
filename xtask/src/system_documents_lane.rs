@@ -352,7 +352,7 @@ fn check_capture(
 
 /// The window's dirty dot for the open `name` shows in the capture: the accent colour.
 fn check_dirty(shot: &Screenshot, origin: Point, name: &str) -> Result<(), String> {
-    let dot = dirty_dot_rect(name.len());
+    let dot = dirty_dot_rect(name);
     let at = center(dot);
     let want = clean_slate_documents::app::THEME.palette.accent_cyan;
     let got = shot.pixel((origin.x + at.x) as u32, (origin.y + at.y) as u32);

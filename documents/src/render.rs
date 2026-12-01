@@ -51,8 +51,6 @@ const PROMPT_SIZE: Size = Size {
     height: 136,
 };
 const PROMPT_BUTTON_WIDTH: u32 = 88;
-/// Characters the size column takes in a list row.
-const SIZE_CHARS: u32 = 6;
 
 const MAIN_X: i32 = SIDEBAR_WIDTH as i32 + 1;
 const MAIN_WIDTH: u32 = WINDOW_SIZE.width - SIDEBAR_WIDTH - 1;
@@ -164,11 +162,17 @@ pub const fn prompt_rect() -> Rect {
     }
 }
 
-/// The dirty dot right of a title of `title_chars` characters.
-pub fn dirty_dot_rect(title_chars: usize) -> Rect {
-    let cell = THEME.font.cell().0;
+/// Room the open file's name has in the title bar, the dirty dot after it.
+fn title_room() -> u32 {
+    name_field_rect().width - 3 * PAD - DOT
+}
+
+/// The dirty dot right of the open file's `title`, as the title bar draws it (measured, and
+/// truncated to [`title_room`]).
+pub fn dirty_dot_rect(title: &str) -> Rect {
+    let drawn = text::fit(THEME, THEME.type_scale.heading, title, title_room()).width;
     Rect {
-        x: MAIN_X + (2 * PAD + title_chars as u32 * cell + PAD) as i32,
+        x: MAIN_X + (2 * PAD + drawn + PAD) as i32,
         y: ((BAR_HEIGHT - DOT) / 2) as i32,
         width: DOT,
         height: DOT,
@@ -261,7 +265,7 @@ fn paint_sidebar(canvas: &mut Canvas<'_>, app: &App) {
     let p = &t.palette;
     fill(canvas, sidebar_rect(), p.surface);
     let heading = t.type_scale.heading;
-    let glyph = t.font.cell().1;
+    let glyph = text::glyph_height(t, heading);
     let header_y = ((HEADER_HEIGHT - glyph) / 2) as i32;
     text::draw(
         canvas,
@@ -290,7 +294,6 @@ fn paint_sidebar(canvas: &mut Canvas<'_>, app: &App) {
     );
 
     let open = app.open_file().map(|open| open.name);
-    let cell = t.font.cell().0;
     let body = t.type_scale.body;
     for (index, file) in app.files().iter().enumerate() {
         let row = row_rect(index);
@@ -302,7 +305,10 @@ fn paint_sidebar(canvas: &mut Canvas<'_>, app: &App) {
             fill(canvas, row, p.control_hover);
         }
         let y = row.y + ((ROW_HEIGHT - glyph) / 2) as i32;
-        let name_width = SIDEBAR_WIDTH - 4 * PAD - SIZE_CHARS * cell;
+        let size = size_text(file.len);
+        let size_width = text::measure(t, t.type_scale.caption, size.as_str()).width;
+        // The name has the row up to a gap before its size, which is right-aligned.
+        let name_width = (SIDEBAR_WIDTH - 4 * PAD).saturating_sub(size_width);
         text::draw_fitted(
             canvas,
             t,
@@ -323,7 +329,7 @@ fn paint_sidebar(canvas: &mut Canvas<'_>, app: &App) {
             canvas,
             SIDEBAR_WIDTH - 2 * PAD,
             y,
-            size_text(file.len).as_str(),
+            size.as_str(),
             p.text_muted,
         );
     }
@@ -373,7 +379,7 @@ fn paint_bar(canvas: &mut Canvas<'_>, app: &App) {
         },
         p.border_subtle,
     );
-    let glyph = t.font.cell().1;
+    let glyph = text::glyph_height(t, t.type_scale.heading);
     let y = ((BAR_HEIGHT - glyph) / 2) as i32;
     let x = MAIN_X + (2 * PAD) as i32;
     if let Some(field) = app.rename_text() {
@@ -401,7 +407,6 @@ fn paint_bar(canvas: &mut Canvas<'_>, app: &App) {
         );
     } else if let Some(open) = app.open_file() {
         let name = open.name.display();
-        let room = name_field_rect().width - 3 * PAD - DOT;
         let drawn = text::draw_fitted(
             canvas,
             t,
@@ -409,14 +414,12 @@ fn paint_bar(canvas: &mut Canvas<'_>, app: &App) {
             name,
             t.type_scale.heading,
             p.text_primary,
-            room,
+            title_room(),
         );
-        let cell = t.font.cell().0;
         if app.is_dirty() {
-            let chars = (drawn.width / cell.max(1)) as usize;
             fill_rounded(
                 canvas,
-                dirty_dot_rect(chars),
+                dirty_dot_rect(name),
                 DOT / 2,
                 Corners::ALL,
                 p.accent_cyan,
@@ -490,7 +493,7 @@ fn paint_status(canvas: &mut Canvas<'_>, app: &App) {
     let bar = status_rect();
     fill(canvas, bar, p.surface);
     fill(canvas, Rect { height: 1, ..bar }, p.border_subtle);
-    let glyph = t.font.cell().1;
+    let glyph = text::glyph_height(t, t.type_scale.caption);
     let y = bar.y + ((STATUS_HEIGHT - glyph) / 2) as i32;
     let x = bar.x + (2 * PAD) as i32;
     let mut position = Text::<32>::new();

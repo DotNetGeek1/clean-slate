@@ -28,10 +28,19 @@ pub enum State {
     Dirty,
     /// The dirty `notes`, asking before `todo` opens.
     Prompt,
+    /// `plan` open: a paragraph soft-wrapped over several rows (#471), with a selection from
+    /// its first row into its second.
+    Selection,
 }
 
 impl State {
-    pub const ALL: [Self; 4] = [Self::Empty, Self::Open, Self::Dirty, Self::Prompt];
+    pub const ALL: [Self; 5] = [
+        Self::Empty,
+        Self::Open,
+        Self::Dirty,
+        Self::Prompt,
+        Self::Selection,
+    ];
 
     pub const fn name(self) -> &'static str {
         match self {
@@ -39,6 +48,7 @@ impl State {
             Self::Open => "open",
             Self::Dirty => "dirty",
             Self::Prompt => "prompt",
+            Self::Selection => "selection",
         }
     }
 }
@@ -54,17 +64,36 @@ pub const LIMITS: Limits = Limits {
 const NOTES: &[u8] =
     b"Documents\n\nOne file at a time, saved with Ctrl-S.\n\tTabs line up on four columns.\n";
 const TODO: &[u8] = b"milk\nbread\n";
+const PLAN: &str = "Plan\nThe editor lays text out in the proportional face and wraps long lines at spaces, so a paragraph reads as one: Ln and Col in the status line still count logical lines and characters.\nNext: the Settings app.\n";
+
+/// Where the [`State::Selection`] selection starts and ends in [`PLAN`].
+fn plan_selection() -> (usize, usize) {
+    let start = PLAN.find("proportional").unwrap_or(0);
+    let end = PLAN.find("paragraph").unwrap_or(start);
+    (start, end)
+}
 
 /// The app in `state`, with its console lines taken.
 pub fn app_for(state: State) -> App {
     let mut store = match state {
         State::Empty => MemStore::new(),
+        State::Selection => {
+            MemStore::with(&[("todo", TODO), ("notes", NOTES), ("plan", PLAN.as_bytes())])
+        }
         _ => MemStore::with(&[("todo", TODO), ("notes", NOTES)]),
     };
     let mut app = App::new(LIMITS);
     app.refresh(&mut store);
-    if state != State::Empty {
-        app.open(Name::new(b"notes"), &mut store);
+    match state {
+        State::Empty => {}
+        State::Selection => {
+            app.open(Name::new(b"plan"), &mut store);
+            let (start, end) = plan_selection();
+            let editor = app.editor_mut();
+            editor.set_cursor(start, false);
+            editor.set_cursor(end, true);
+        }
+        _ => app.open(Name::new(b"notes"), &mut store),
     }
     if matches!(state, State::Dirty | State::Prompt) {
         let editor = app.editor_mut();
@@ -159,6 +188,47 @@ pub fn probes(state: State) -> Vec<Probe> {
                 },
             ]);
         }
+        State::Selection => {
+            let app = app_for(state);
+            let view = app.view();
+            let editor = app.editor();
+            let layout = view.layout(editor);
+            let (text, gutter) = (
+                layout.text,
+                layout.gutter.expect("Documents shows the gutter"),
+            );
+            let lh = view.line_height() as i32;
+            // The paragraph is line 1, from row 1; the selection ends on its second row.
+            let (_, end) = plan_selection();
+            let wrapped_row = 1 + view.cursor_row(editor).1 as i32;
+            assert!(end > editor.line_range(1).start);
+            probes.extend([
+                Probe {
+                    name: "selection from the wrapped row's start",
+                    at: Point {
+                        x: text.x + 1,
+                        y: text.y + wrapped_row * lh + 1,
+                    },
+                    expected: p.selection,
+                },
+                Probe {
+                    name: "no line number on the wrapped row",
+                    at: Point {
+                        x: gutter.right() - 1 - THEME.spacing.sm as i32 - 3,
+                        y: text.y + wrapped_row * lh + lh / 2,
+                    },
+                    expected: p.surface,
+                },
+                Probe {
+                    name: "no selection on the paragraph's last row",
+                    at: Point {
+                        x: text.x + 1,
+                        y: text.y + (wrapped_row + 1) * lh + 1,
+                    },
+                    expected: p.surface_sunken,
+                },
+            ]);
+        }
         State::Open | State::Dirty => {
             let row = row_rect(0);
             probes.extend([
@@ -196,7 +266,7 @@ pub fn probes(state: State) -> Vec<Probe> {
                 },
             ]);
             if state == State::Dirty {
-                let dot = dirty_dot_rect("notes".len());
+                let dot = dirty_dot_rect("notes");
                 probes.extend([
                     Probe {
                         name: "dirty dot",
@@ -213,7 +283,7 @@ pub fn probes(state: State) -> Vec<Probe> {
                     },
                 ]);
             } else {
-                let dot = dirty_dot_rect("notes".len());
+                let dot = dirty_dot_rect("notes");
                 probes.extend([
                     Probe {
                         name: "no dirty dot",

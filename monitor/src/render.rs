@@ -1,5 +1,9 @@
 //! The window's layout and painting: a heading row, one row per process and a footer, in the
-//! Spleen 8x16 font on the dark theme.
+//! `ui` body face (proportional Noto Sans 13 px on a 16 px line, #471) on the dark theme.
+//!
+//! Columns keep a fixed grid of [`CELL_WIDTH`]-pixel units, so the window's size and every
+//! click target stay put; text inside a column is measured, truncated with an ellipsis to the
+//! column less a one-unit gap, and right-aligned by its measured width where numbers go.
 //!
 //! Painting is a pure function of the [`Table`], so the window is repainted whole on each
 //! refresh; it is small, and a refresh changes most rows' CPU column anyway.
@@ -8,7 +12,9 @@ use core::fmt::Write;
 
 use clean_slate_graphics::{Point, Rect, Size};
 use clean_slate_native_abi::resources::Personality;
-use clean_slate_raster::{Canvas, Color as Rgb, GlyphAtlas, SPLEEN_8X16};
+use clean_slate_raster::{Canvas, Color as Rgb};
+use clean_slate_ui::text;
+use clean_slate_ui::tokens::TextStyle;
 use clean_slate_ui::{Rgba, CLEAN_SLATE_DARK};
 
 use crate::access::{Access, AccessState, Line};
@@ -18,7 +24,9 @@ use clean_slate_runtime::ledger::{
     is_net_refusal, mode_letters, write_destination_row, write_file_name, write_refusal_target,
 };
 
+/// The column grid's unit: column widths and the window are whole units.
 pub const CELL_WIDTH: u32 = 8;
+/// The text line: the body face's glyph line.
 pub const CELL_HEIGHT: u32 = 16;
 /// Border between the content and the window edge.
 pub const PADDING: u32 = 8;
@@ -69,11 +77,13 @@ const fn rgb(c: Rgba) -> Rgb {
 }
 
 const PALETTE: clean_slate_ui::tokens::Palette = CLEAN_SLATE_DARK.palette;
+
+/// Every line of the window is body text.
+const STYLE: TextStyle = CLEAN_SLATE_DARK.type_scale.body;
 pub const BACKGROUND: Rgb = rgb(PALETTE.surface_sunken);
 pub const HEADING_BG: Rgb = rgb(PALETTE.surface_raised);
 pub const STRIPE: Rgb = rgb(PALETTE.surface);
-pub const TEXT: Rgb = rgb(PALETTE.text_primary);
-pub const MUTED: Rgb = rgb(PALETTE.text_muted);
+/// Section titles, the sorted heading and the back button.
 pub const ACCENT: Rgb = rgb(PALETTE.accent_cyan);
 pub const RULE_COLOR: Rgb = rgb(PALETTE.border_subtle);
 
@@ -135,16 +145,44 @@ const fn right_aligned(column: Column) -> bool {
     !matches!(column, Column::Name | Column::Kind)
 }
 
-fn draw(canvas: &mut Canvas<'_>, column: Column, y: i32, text: &str, color: Rgb) {
-    let (x, width) = column_span(column);
-    let chars = (width / CELL_WIDTH).saturating_sub(1) as usize;
-    let text = &text[..text.len().min(chars)];
-    let x = if right_aligned(column) {
-        x + ((chars - text.len()) as u32 * CELL_WIDTH) as i32
+/// Draws `label` with its line top at `y`, from `x`, in `color`.
+fn draw_text(canvas: &mut Canvas<'_>, x: i32, y: i32, label: &str, color: Rgba) {
+    let at = Point { x, y };
+    text::draw(canvas, &CLEAN_SLATE_DARK, at, label, STYLE, color);
+}
+
+/// Draws `label` in the cell `x..x + width` of a row whose top is `y`: truncated to the cell
+/// less a one-unit gap, and right-aligned by its measured width when `right` is set.
+fn draw_cell(
+    canvas: &mut Canvas<'_>,
+    x: i32,
+    width: u32,
+    y: i32,
+    label: &str,
+    right: bool,
+    color: Rgba,
+) {
+    let room = width.saturating_sub(CELL_WIDTH);
+    let fit = text::fit(&CLEAN_SLATE_DARK, STYLE, label, room);
+    let x = if right {
+        x + (room - fit.width) as i32
     } else {
         x
     };
-    canvas.draw_text(&SPLEEN_8X16, (x, y + 1), text, color);
+    text::draw_fitted(
+        canvas,
+        &CLEAN_SLATE_DARK,
+        Point { x, y: y + 1 },
+        label,
+        STYLE,
+        color,
+        room,
+    );
+}
+
+fn draw(canvas: &mut Canvas<'_>, column: Column, y: i32, label: &str, color: Rgba) {
+    let (x, width) = column_span(column);
+    draw_cell(canvas, x, width, y, label, right_aligned(column), color);
 }
 
 /// `permille` as a percentage with one decimal, `-` for none.
@@ -206,9 +244,9 @@ fn paint_headings(canvas: &mut Canvas<'_>, table: &Table) {
         let _ = label.write_str(column.heading());
         let color = if sort.column == column {
             let _ = label.write_str(if sort.descending { "v" } else { "^" });
-            ACCENT
+            PALETTE.accent_cyan
         } else {
-            MUTED
+            PALETTE.text_muted
         };
         draw(canvas, column, y, label.as_str(), color);
     }
@@ -229,30 +267,48 @@ fn paint_row(canvas: &mut Canvas<'_>, index: usize, process: &Process, net: bool
         canvas.fill_rect(rect, STRIPE);
     }
     let y = rect.y;
-    draw(canvas, Column::Name, y, name_text(process), TEXT);
+    draw(
+        canvas,
+        Column::Name,
+        y,
+        name_text(process),
+        PALETTE.text_primary,
+    );
     let mut pid: Text<20> = Text::new();
     let _ = write!(pid, "{}", process.pid);
-    draw(canvas, Column::Pid, y, pid.as_str(), TEXT);
+    draw(canvas, Column::Pid, y, pid.as_str(), PALETTE.text_primary);
     draw(
         canvas,
         Column::Kind,
         y,
         kind_text(process.personality),
-        MUTED,
+        PALETTE.text_muted,
     );
     draw(
         canvas,
         Column::Cpu,
         y,
         cpu_text(process.cpu_permille).as_str(),
-        TEXT,
+        PALETTE.text_primary,
     );
     let mut private: Text<20> = Text::new();
     let _ = write!(private, "{}", process.private_kib);
-    draw(canvas, Column::Private, y, private.as_str(), TEXT);
+    draw(
+        canvas,
+        Column::Private,
+        y,
+        private.as_str(),
+        PALETTE.text_primary,
+    );
     let mut shared: Text<20> = Text::new();
     let _ = write!(shared, "{}", process.shared_kib);
-    draw(canvas, Column::Shared, y, shared.as_str(), TEXT);
+    draw(
+        canvas,
+        Column::Shared,
+        y,
+        shared.as_str(),
+        PALETTE.text_primary,
+    );
     // Blank without the counters; `-` for a process whose app the service has no row for.
     if net {
         match process.net {
@@ -262,19 +318,19 @@ fn paint_row(canvas: &mut Canvas<'_>, index: usize, process: &Process, net: bool
                     Column::NetIn,
                     y,
                     bytes_text(bytes.received).as_str(),
-                    TEXT,
+                    PALETTE.text_primary,
                 );
                 draw(
                     canvas,
                     Column::NetOut,
                     y,
                     bytes_text(bytes.sent).as_str(),
-                    TEXT,
+                    PALETTE.text_primary,
                 );
             }
             None => {
-                draw(canvas, Column::NetIn, y, "-", MUTED);
-                draw(canvas, Column::NetOut, y, "-", MUTED);
+                draw(canvas, Column::NetIn, y, "-", PALETTE.text_muted);
+                draw(canvas, Column::NetOut, y, "-", PALETTE.text_muted);
             }
         }
     }
@@ -322,17 +378,18 @@ pub fn paint(canvas: &mut Canvas<'_>, table: &Table, access: Option<&Access>) {
         paint_row(canvas, index, process, table.net_available());
     }
     let footer = footer_rect();
-    canvas.draw_text(
-        &SPLEEN_8X16,
-        (PADDING as i32, footer.y + 1),
+    draw_text(
+        canvas,
+        PADDING as i32,
+        footer.y + 1,
         footer_text(table).as_str(),
-        MUTED,
+        PALETTE.text_muted,
     );
 }
 
-/// The cell size [`SPLEEN_8X16`] draws, which the layout here assumes.
-pub fn font_cell() -> (u32, u32) {
-    SPLEEN_8X16.cell()
+/// Height of the text line the body face draws, which [`ROW_HEIGHT`] assumes.
+pub fn text_line_height() -> u32 {
+    text::glyph_height(&CLEAN_SLATE_DARK, STYLE)
 }
 
 /// The process row under `point`, in surface coordinates: its index in display order.
@@ -579,10 +636,11 @@ pub fn access_footer_text(access: &Access) -> Text<96> {
 fn paint_access(canvas: &mut Canvas<'_>, access: &Access) {
     canvas.fill_rect(heading_rect(), HEADING_BG);
     let y = heading_rect().y + 1;
-    canvas.draw_text(&SPLEEN_8X16, (PADDING as i32, y), BACK_LABEL, ACCENT);
+    draw_text(canvas, PADDING as i32, y, BACK_LABEL, PALETTE.accent_cyan);
     let subject = subject_text(access);
-    let x = WINDOW_SIZE.width as i32 - PADDING as i32 - (subject.len() as u32 * CELL_WIDTH) as i32;
-    canvas.draw_text(&SPLEEN_8X16, (x, y), subject.as_str(), TEXT);
+    let subject_w = text::measure(&CLEAN_SLATE_DARK, STYLE, subject.as_str()).width;
+    let x = WINDOW_SIZE.width as i32 - PADDING as i32 - subject_w as i32;
+    draw_text(canvas, x, y, subject.as_str(), PALETTE.text_primary);
     canvas.fill_rect(
         Rect {
             x: PADDING as i32,
@@ -595,7 +653,7 @@ fn paint_access(canvas: &mut Canvas<'_>, access: &Access) {
     match state_text(access.state()) {
         Some(text) => {
             let row = row_rect(0);
-            canvas.draw_text(&SPLEEN_8X16, (PADDING as i32, row.y + 1), text, MUTED);
+            draw_text(canvas, PADDING as i32, row.y + 1, text, PALETTE.text_muted);
         }
         None => {
             for (index, line) in access.lines().take(MAX_ROWS).enumerate() {
@@ -604,11 +662,12 @@ fn paint_access(canvas: &mut Canvas<'_>, access: &Access) {
         }
     }
     let footer = footer_rect();
-    canvas.draw_text(
-        &SPLEEN_8X16,
-        (PADDING as i32, footer.y + 1),
+    draw_text(
+        canvas,
+        PADDING as i32,
+        footer.y + 1,
         access_footer_text(access).as_str(),
-        MUTED,
+        PALETTE.text_muted,
     );
 }
 
@@ -617,30 +676,26 @@ fn paint_access_line(canvas: &mut Canvas<'_>, index: usize, line: Line<'_>, now:
         canvas.fill_rect(row_rect(index), STRIPE);
     }
     let (color, muted) = match line {
-        Line::Title(_) => (ACCENT, ACCENT),
-        Line::Empty => (MUTED, MUTED),
-        _ => (TEXT, MUTED),
+        Line::Title(_) => (PALETTE.accent_cyan, PALETTE.accent_cyan),
+        Line::Empty => (PALETTE.text_muted, PALETTE.text_muted),
+        _ => (PALETTE.text_primary, PALETTE.text_muted),
     };
     let cells = access_cells(line, now);
     for (column, cell) in AccessColumn::ALL.into_iter().zip(cells.iter()) {
         let rect = access_cell(index, column);
-        let chars = (rect.width / CELL_WIDTH).saturating_sub(1) as usize;
-        let text = cell.as_str();
-        let mut end = text.len().min(chars);
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        let text = &text[..end];
-        let x = if column.right_aligned() {
-            rect.x + ((chars - text.len()) as u32 * CELL_WIDTH) as i32
-        } else {
-            rect.x
-        };
         let color = if column == AccessColumn::What {
             color
         } else {
             muted
         };
-        canvas.draw_text(&SPLEEN_8X16, (x, rect.y + 1), text, color);
+        draw_cell(
+            canvas,
+            rect.x,
+            rect.width,
+            rect.y,
+            cell.as_str(),
+            column.right_aligned(),
+            color,
+        );
     }
 }
