@@ -320,6 +320,10 @@ const COVERAGE: &[(&str, &str, Coverage)] = &[
     ("service/port.rs", "kernel_client_send", Records),
     ("service/port.rs", "kernel_client_try_recv_event", Records),
     ("service/port.rs", "kernel_client_close", Records),
+    // #507: both steps of a paste report (authorisation before its arguments, then its
+    // clients) run here; a refusal is recorded like any refused serve operation, while a
+    // client the port no longer holds (`PeerClosed`) is no decision and is not.
+    ("service/port.rs", "serve_check", Records),
     (
         "service/port.rs",
         "connection_port_key",

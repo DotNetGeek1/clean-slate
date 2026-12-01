@@ -90,6 +90,7 @@ pub fn refresh_access<S: Syscalls>(sys: &mut S, access: &mut Access) {
             (Section::Files, LedgerQuery::Files),
             (Section::Network, LedgerQuery::Destinations),
             (Section::Refused, LedgerQuery::Refusals),
+            (Section::Pastes, LedgerQuery::Pastes),
         ] {
             let end = ledger.each(sys, query, app, 0, deadline, |row| access.push(row))?;
             access.end(section, end);

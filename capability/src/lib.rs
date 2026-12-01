@@ -26,6 +26,7 @@ mod state;
 mod table;
 
 pub use access::{AccessRecord, NetAccessPhase, NetCloseBytes, NetLookup};
+pub use access::{GraphicsAccessPhase, PasteDetail};
 pub use audit::{
     authorize_audited, event_for, format_audit_line, AuditEvent, AuditKind, AuditOutcome,
     AuditSink, NetDestination, NetTransport, NullAuditSink, PolicyRefusal, AUDIT_EVENT_SIZE_BYTES,

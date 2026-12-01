@@ -54,7 +54,7 @@ use clean_slate_native_abi::desktop::{
 };
 use clean_slate_native_abi::port::{
     PORT_OP_BIND_WAKE, PORT_OP_DISCONNECT, PORT_OP_FIND_HANDLE, PORT_OP_POST, PORT_OP_RECV,
-    PORT_RECV_NONBLOCK, PORT_ROLE_SERVE,
+    PORT_OP_REPORT_PASTE, PORT_RECV_NONBLOCK, PORT_ROLE_SERVE,
 };
 use clean_slate_native_abi::service_ready::SYSCALL_NR_SERVICE_READY;
 use clean_slate_native_abi::service_stop::{SERVICE_STOP_OP_BIND_WAKE, SYSCALL_NR_SERVICE_STOP};
@@ -624,10 +624,22 @@ pub extern "C" fn _start() -> ! {
         diag::input_trace_lines(&compositor.take_input_trace(), &mut |line| {
             console(&boot, &line)
         });
-        // Each paste for the privacy ledger (#457): source, destination and size, never the
-        // text. The compositor has no ledger report path yet, so the console carries it.
+        // Each paste for the privacy ledger (#457, #507): source, destination and size, never
+        // the text. The kernel checks both pids are this port's clients, attests their apps
+        // and writes the ledger record; the console line stays for lanes.
         compositor.drain_pastes(&mut |record: &PasteRecord| {
-            console(&boot, &clipboard::paste_line(record))
+            console(&boot, &clipboard::paste_line(record));
+            let status = syscall(
+                SYSCALL_NR_SERVICE_PORT,
+                PORT_OP_REPORT_PASTE,
+                serve,
+                record.source.pid,
+                record.destination.pid,
+                u64::from(record.bytes),
+            );
+            if is_status(status) {
+                console(&boot, &clipboard::report_failed_line(status));
+            }
         });
         // The kernel registered the graphics port before this process ran. The first
         // submitted present is the display presenting, which is after `[COMP] started`.

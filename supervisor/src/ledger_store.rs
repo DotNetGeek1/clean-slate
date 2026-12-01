@@ -17,6 +17,10 @@
 //!
 //! An index rebuilt from the chain holds only what the chain still keeps: the store keeps the
 //! newest two segments (4094 records), and the index keeps what it summarised before that.
+//!
+//! An index of an earlier version (1, before the paste blocks of #507) is loaded as it is,
+//! with no pastes, and written whole in the current version at once, so the slots are never
+//! a mix of two layouts.
 
 use clean_slate_native_abi::status::STATUS_ENOENT;
 use clean_slate_runtime::storage::{Directory, Entry, Object};
@@ -26,8 +30,9 @@ use crate::audit_store::{
     ChainHash, SegmentHeader, AUDIT_LOG_NAME, AUDIT_OLD_NAME, AUDIT_STORE_BLOCK_BYTES,
 };
 use crate::ledger::{
-    ledger_index_bytes, AppSummary, LedgerHeader, LedgerIndex, LEDGER_APP_BLOCK_BYTES,
-    LEDGER_HEADER_BYTES, LEDGER_INDEX_BYTES, LEDGER_INDEX_NAME, LEDGER_MAX_APPS,
+    ledger_index_bytes, ledger_slot_bytes, AppSummary, LedgerHeader, LedgerIndex,
+    LEDGER_APP_BLOCK_BYTES, LEDGER_HEADER_BYTES, LEDGER_INDEX_BYTES, LEDGER_INDEX_NAME,
+    LEDGER_INDEX_VERSION, LEDGER_MAX_APPS, LEDGER_PASTE_BLOCK_BYTES,
 };
 
 /// Drains between index writes while records keep coming (the drain period is one second).
@@ -93,9 +98,16 @@ impl LedgerStore {
             written: None,
             drains: 0,
         };
-        let loaded = load(sys, &entry, index)?;
+        let (loaded, version) = match load(sys, &entry, index)? {
+            Some((position, version)) => (Some(position), version),
+            None => (None, LEDGER_INDEX_VERSION),
+        };
         let head = ChainPosition::of(chain);
         if loaded == Some(head) {
+            if version != LEDGER_INDEX_VERSION {
+                // An earlier layout: written whole now (`written` is still `None`).
+                store.write(sys, index, head)?;
+            }
             store.written = loaded;
             return Ok((store, LedgerSource::Index));
         }
@@ -154,12 +166,18 @@ impl LedgerStore {
         // Only the slots that hold apps are on disk; the entry's length says how many.
         let apps = index.apps().len();
         let mut block = [0u8; LEDGER_APP_BLOCK_BYTES];
+        let mut pastes = [0u8; LEDGER_PASTE_BLOCK_BYTES];
         for slot in 0..apps {
             if dirty & (1 << slot) == 0 {
                 continue;
             }
-            index.slot(slot).encode(&mut block);
-            self.object.write_at(sys, block_offset(slot), &block)?;
+            let summary = index.slot(slot);
+            summary.encode(&mut block);
+            let at = block_offset(slot, LEDGER_INDEX_VERSION);
+            self.object.write_at(sys, at, &block)?;
+            summary.encode_pastes(&mut pastes);
+            self.object
+                .write_at(sys, at + LEDGER_APP_BLOCK_BYTES as u64, &pastes)?;
         }
         let header = LedgerHeader {
             segment: head.segment,
@@ -179,17 +197,18 @@ impl LedgerStore {
     }
 }
 
-const fn block_offset(slot: usize) -> u64 {
-    (LEDGER_HEADER_BYTES + slot * LEDGER_APP_BLOCK_BYTES) as u64
+/// Where slot `slot` starts in an index of `version`.
+const fn block_offset(slot: usize, version: u64) -> u64 {
+    (LEDGER_HEADER_BYTES + slot * ledger_slot_bytes(version)) as u64
 }
 
-/// Loads the index in `entry` into `index` and returns the position it names, or `None` (and
-/// an empty `index`) when there is no whole index that decodes.
+/// Loads the index in `entry` into `index` and returns the position it names and its
+/// version, or `None` (and an empty `index`) when there is no whole index that decodes.
 fn load<S: Syscalls>(
     sys: &mut S,
     entry: &Entry,
     index: &mut LedgerIndex,
-) -> Result<Option<ChainPosition>, Error> {
+) -> Result<Option<(ChainPosition, u64)>, Error> {
     index.clear();
     if entry.len < LEDGER_HEADER_BYTES as u64 || entry.len > LEDGER_INDEX_BYTES as u64 {
         return Ok(None);
@@ -198,23 +217,38 @@ fn load<S: Syscalls>(
     if entry.object.read_at(sys, 0, &mut header)? != LEDGER_HEADER_BYTES {
         return Ok(None);
     }
-    let Some(header) = LedgerHeader::decode(&header) else {
+    let (Some(version), Some(header)) = (
+        LedgerHeader::version(&header),
+        LedgerHeader::decode(&header),
+    ) else {
         return Ok(None);
     };
     let apps = header.app_count as usize;
-    if apps > LEDGER_MAX_APPS || entry.len != ledger_index_bytes(apps) as u64 {
+    let expected = LEDGER_HEADER_BYTES + apps * ledger_slot_bytes(version);
+    if apps > LEDGER_MAX_APPS || entry.len != expected as u64 {
         return Ok(None);
     }
     let mut block = [0u8; LEDGER_APP_BLOCK_BYTES];
+    let mut pastes = [0u8; LEDGER_PASTE_BLOCK_BYTES];
     for slot in 0..apps {
-        if entry.object.read_at(sys, block_offset(slot), &mut block)? != LEDGER_APP_BLOCK_BYTES {
+        let at = block_offset(slot, version);
+        if entry.object.read_at(sys, at, &mut block)? != LEDGER_APP_BLOCK_BYTES {
             index.clear();
             return Ok(None);
         }
-        let Some(summary) = AppSummary::decode(&block) else {
+        let Some(mut summary) = AppSummary::decode(&block) else {
             index.clear();
             return Ok(None);
         };
+        if version == LEDGER_INDEX_VERSION {
+            let at = at + LEDGER_APP_BLOCK_BYTES as u64;
+            if entry.object.read_at(sys, at, &mut pastes)? != LEDGER_PASTE_BLOCK_BYTES
+                || !summary.decode_pastes(&pastes)
+            {
+                index.clear();
+                return Ok(None);
+            }
+        }
         index.load_slot(slot, summary);
     }
     if !index.is_compact() || index.apps().len() as u64 != header.app_count {
@@ -224,11 +258,14 @@ fn load<S: Syscalls>(
     index.apps_rolled = header.apps_rolled;
     // Loading marked nothing to write.
     index.take_dirty();
-    Ok(Some(ChainPosition {
-        segment: header.segment,
-        records: header.records,
-        head: header.head,
-    }))
+    Ok(Some((
+        ChainPosition {
+            segment: header.segment,
+            records: header.records,
+            head: header.head,
+        },
+        version,
+    )))
 }
 
 /// A kept segment: its entry and header.

@@ -11,6 +11,8 @@
 //!   kernel attributes to an app: a directory capability refusing a file (#409) and the network
 //!   policy refusing a destination (#221 stage E). Other capability denials name only a pid
 //!   and stay in the chain alone.
+//! - pastes (#507): the apps it received clipboard text from, with how many pastes and how
+//!   many bytes, first and last seen. Never the text.
 //!
 //! Each app has [`LEDGER_FILES_PER_APP`] files, [`LEDGER_DESTINATIONS_PER_APP`] destinations
 //! and [`LEDGER_REFUSALS_PER_APP`] refusals at most; a new entry in a full list replaces the
@@ -20,7 +22,10 @@
 //!
 //! On disk ([`LEDGER_INDEX_NAME`] in the audit store) the index is a
 //! [`LEDGER_HEADER_BYTES`]-byte header naming the chain position it summarises (segment,
-//! records, head hash), then one [`LEDGER_APP_BLOCK_BYTES`]-byte block per app slot. See
+//! records, head hash), then one [`LEDGER_SLOT_BYTES`]-byte slot per app: its
+//! [`LEDGER_APP_BLOCK_BYTES`]-byte block, then (since version 2, #507) its
+//! [`LEDGER_PASTE_BLOCK_BYTES`]-byte paste block. A version 1 index has the app blocks alone
+//! and still opens, with no pastes; the next write rewrites it as version 2. See
 //! `ledger_store` for how it is kept in step with the chain.
 
 use core::mem::offset_of;
@@ -30,6 +35,7 @@ use clean_slate_capability::{
     AccessRecord, AuditEvent, AuditKind, AuditOutcome, NetAccessPhase, NetDestination,
     NetTransport, PolicyRefusal, ResourceClass, AUDIT_EVENT_SIZE_BYTES,
 };
+use clean_slate_native_abi::ledger::PasteRow;
 use clean_slate_native_abi::ledger::{
     AppRow, DestinationRow, FileRow, RefusalRow, Seen, LEDGER_LOOKUP_NAME_BYTES,
 };
@@ -46,23 +52,45 @@ pub const LEDGER_FILES_PER_APP: usize = 16;
 pub const LEDGER_DESTINATIONS_PER_APP: usize = 16;
 /// Refusals one app's summary holds.
 pub const LEDGER_REFUSALS_PER_APP: usize = 8;
+/// Apps one app's summary holds pastes from (#507).
+pub const LEDGER_PASTES_PER_APP: usize = 8;
 
 /// The index's entry in the audit store.
 pub const LEDGER_INDEX_NAME: &[u8] = b"ledger.idx";
 /// The first eight bytes of the index.
 pub const LEDGER_INDEX_MAGIC: [u8; 8] = *b"CSLEDGR1";
-pub const LEDGER_INDEX_VERSION: u64 = 1;
+/// The version this index writes: 2 since the paste blocks (#507). Version 1 (no paste
+/// blocks) is read.
+pub const LEDGER_INDEX_VERSION: u64 = 2;
+/// The first version, without paste blocks.
+pub const LEDGER_INDEX_VERSION_1: u64 = 1;
 pub const LEDGER_HEADER_BYTES: usize = 128;
 pub const LEDGER_APP_BLOCK_BYTES: usize = 4096;
+/// One app's pastes (#507), right after its app block.
+pub const LEDGER_PASTE_BLOCK_BYTES: usize = PASTES_AT + LEDGER_PASTES_PER_APP * PASTE_BYTES;
+/// One app's slot on disk in the current version: its app block, then its paste block.
+pub const LEDGER_SLOT_BYTES: usize = LEDGER_APP_BLOCK_BYTES + LEDGER_PASTE_BLOCK_BYTES;
 /// The index's largest length on disk: a full ledger.
 pub const LEDGER_INDEX_BYTES: usize = ledger_index_bytes(LEDGER_MAX_APPS);
 
-/// The index's length on disk with `apps` apps: the header and one block per app. The audit
+/// The index's length on disk with `apps` apps: the header and one slot per app. The audit
 /// store rewrites every object on each commit, so an index only as long as its apps keeps the
 /// cost of each chain append small while few apps are in it.
 pub const fn ledger_index_bytes(apps: usize) -> usize {
-    LEDGER_HEADER_BYTES + apps * LEDGER_APP_BLOCK_BYTES
+    LEDGER_HEADER_BYTES + apps * LEDGER_SLOT_BYTES
 }
+
+/// What a slot takes on disk in index `version` (1 or 2).
+pub const fn ledger_slot_bytes(version: u64) -> usize {
+    if version == LEDGER_INDEX_VERSION_1 {
+        LEDGER_APP_BLOCK_BYTES
+    } else {
+        LEDGER_SLOT_BYTES
+    }
+}
+
+const PASTE_BYTES: usize = 80;
+const PASTES_AT: usize = 32;
 
 const APP_HEAD_BYTES: usize = 128;
 const FILE_BYTES: usize = 80;
@@ -164,6 +192,45 @@ impl DestinationEntry {
     }
 }
 
+/// Clipboard text the app received from one other app (#507).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PasteEntry {
+    /// The app that set the text (manifest row id); 0 when it had none.
+    pub source: u64,
+    /// Pastes recorded.
+    pub count: u64,
+    /// Bytes pasted, summed.
+    pub bytes: u64,
+    pub first: Stamp,
+    pub last: Stamp,
+}
+
+impl LastSeen for PasteEntry {
+    fn last(&self) -> Stamp {
+        self.last
+    }
+}
+
+const EMPTY_PASTE: PasteEntry = PasteEntry {
+    source: 0,
+    count: 0,
+    bytes: 0,
+    first: Stamp::ZERO,
+    last: Stamp::ZERO,
+};
+
+impl PasteEntry {
+    pub fn row(&self) -> PasteRow {
+        PasteRow {
+            source: self.source,
+            count: u32::try_from(self.count).unwrap_or(u32::MAX),
+            bytes: self.bytes,
+            first: self.first.seen(),
+            last: self.last.seen(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RefusalEntry {
     pub class: u8,
@@ -208,6 +275,9 @@ pub struct AppSummary {
     pub files_rolled: u64,
     pub destinations_rolled: u64,
     pub refusals_rolled: u64,
+    pastes: [PasteEntry; LEDGER_PASTES_PER_APP],
+    paste_count: usize,
+    pub pastes_rolled: u64,
 }
 
 const EMPTY_FILE: FileEntry = FileEntry {
@@ -264,7 +334,58 @@ impl AppSummary {
         files_rolled: 0,
         destinations_rolled: 0,
         refusals_rolled: 0,
+        pastes: [EMPTY_PASTE; LEDGER_PASTES_PER_APP],
+        paste_count: 0,
+        pastes_rolled: 0,
     };
+
+    /// The apps this app received pastes from (#507).
+    pub fn pastes(&self) -> &[PasteEntry] {
+        &self.pastes[..self.paste_count]
+    }
+
+    /// The paste block this summary takes on disk (#507), after its app block.
+    ///
+    /// | Offset | Field |
+    /// | --- | --- |
+    /// | 0 | entries (u8) |
+    /// | 8 | `pastes_rolled` |
+    /// | 32 | entries of 80 bytes: 0 source app, 8 count, 16 bytes, 32 first, 56 last |
+    pub fn encode_pastes(&self, out: &mut [u8; LEDGER_PASTE_BLOCK_BYTES]) {
+        out.fill(0);
+        out[0] = self.paste_count as u8;
+        put(out, 8, self.pastes_rolled);
+        for (index, paste) in self.pastes().iter().enumerate() {
+            let at = &mut out[PASTES_AT + index * PASTE_BYTES..][..PASTE_BYTES];
+            put(at, 0, paste.source);
+            put(at, 8, paste.count);
+            put(at, 16, paste.bytes);
+            paste.first.encode(&mut at[32..56]);
+            paste.last.encode(&mut at[56..80]);
+        }
+    }
+
+    /// Loads the pastes `bytes` holds; false (nothing changed) for a block no summary encodes
+    /// to.
+    pub fn decode_pastes(&mut self, bytes: &[u8; LEDGER_PASTE_BLOCK_BYTES]) -> bool {
+        let count = usize::from(bytes[0]);
+        if count > LEDGER_PASTES_PER_APP || (self.app == 0 && count > 0) {
+            return false;
+        }
+        for index in 0..count {
+            let at = &bytes[PASTES_AT + index * PASTE_BYTES..][..PASTE_BYTES];
+            self.pastes[index] = PasteEntry {
+                source: get(at, 0),
+                count: get(at, 8),
+                bytes: get(at, 16),
+                first: Stamp::decode(&at[32..56]),
+                last: Stamp::decode(&at[56..80]),
+            };
+        }
+        self.paste_count = count;
+        self.pastes_rolled = get(bytes, 8);
+        true
+    }
 
     pub fn files(&self) -> &[FileEntry] {
         &self.files[..self.file_count]
@@ -691,6 +812,7 @@ impl LedgerIndex {
                 entry.count = entry.count.saturating_add(count);
                 entry.last = at;
             }
+            ResourceClass::Graphics => self.add_paste(access, at),
             ResourceClass::Network => {
                 let Some(phase) = access.net_phase() else {
                     return;
@@ -771,6 +893,29 @@ impl LedgerIndex {
         if pending.received >= pending.name_len {
             self.finish();
         }
+    }
+
+    /// A paste the destination app (`access.app`) received (#507).
+    fn add_paste(&mut self, access: &AccessRecord, at: Stamp) {
+        let Some((source, detail)) = access.as_paste() else {
+            return;
+        };
+        let summary = self.summary_for(access.app);
+        summary.touch(at);
+        let entry = upsert(
+            &mut summary.pastes,
+            &mut summary.paste_count,
+            &mut summary.pastes_rolled,
+            |entry| entry.source == source,
+            || PasteEntry {
+                source,
+                first: at,
+                ..EMPTY_PASTE
+            },
+        );
+        entry.count = entry.count.saturating_add(u64::from(access.count.max(1)));
+        entry.bytes = entry.bytes.saturating_add(u64::from(detail.bytes));
+        entry.last = at;
     }
 
     fn add_refusal(&mut self, app: u64, refusal: RefusalEntry, count: u64, at: Stamp) {
@@ -860,9 +1005,15 @@ impl LedgerHeader {
         bytes
     }
 
+    /// The version of the index whose header is `bytes`: 1 or 2 (#507), `None` for any other.
+    pub fn version(bytes: &[u8; LEDGER_HEADER_BYTES]) -> Option<u64> {
+        let version = get(bytes, 8);
+        (version == LEDGER_INDEX_VERSION || version == LEDGER_INDEX_VERSION_1).then_some(version)
+    }
+
     pub fn decode(bytes: &[u8; LEDGER_HEADER_BYTES]) -> Option<Self> {
         if bytes[..8] != LEDGER_INDEX_MAGIC
-            || get(bytes, 8) != LEDGER_INDEX_VERSION
+            || Self::version(bytes).is_none()
             || bytes[48..64].iter().any(|&b| b != 0)
             || bytes[96..].iter().any(|&b| b != 0)
         {

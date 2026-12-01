@@ -1260,3 +1260,5 @@ mod last_open {
         assert_eq!(clean_slate_runtime::storage::app_state(&none), None);
     }
 }
+
+mod clipboard;
