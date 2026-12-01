@@ -650,20 +650,33 @@ fn a_server_learns_only_whether_its_own_clients_are_connected() {
         .serves_clients(&w.table, SERVER, w.serve, [A.holder, B.holder, C.holder])
         .expect("the server");
     assert_eq!(resource, RESOURCE);
-    assert_eq!(open, [true, true, false]);
+    assert_eq!(open, [Some(A.generation), Some(B.generation), None]);
     // The kernel and the server itself are no clients.
     let (_, open) = w
         .core
         .serves_clients(&w.table, SERVER, w.serve, [HolderId::KERNEL, SERVER.holder])
         .unwrap();
-    assert_eq!(open, [false, false]);
-    // A client that closed is not one any more, even before the server took the notice.
+    assert_eq!(open, [None, None]);
+    // A client that closed is still named until the server takes its notice, then not.
     w.close(A, a, 0).unwrap();
     let (_, open) = w
         .core
         .serves_clients(&w.table, SERVER, w.serve, [A.holder, B.holder])
         .unwrap();
-    assert_eq!(open, [false, true]);
+    assert_eq!(open, [Some(A.generation), Some(B.generation)]);
+    w.recv().expect("the close notice");
+    let (_, open) = w
+        .core
+        .serves_clients(&w.table, SERVER, w.serve, [A.holder, B.holder])
+        .unwrap();
+    assert_eq!(open, [None, Some(B.generation)]);
+    // An exit is a close.
+    w.exit(B);
+    let (_, open) = w
+        .core
+        .serves_clients(&w.table, SERVER, w.serve, [B.holder])
+        .unwrap();
+    assert_eq!(open, [Some(B.generation)]);
     // A client asks about itself: refused like any other serve operation.
     let cap = w.client_cap(B);
     assert_eq!(

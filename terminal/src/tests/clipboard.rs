@@ -304,10 +304,26 @@ fn pasted_line_breaks_never_run_a_command() {
     let pasted = terminal.paste("echo one\r\necho two\rthree\n\tfour\x07\n\r\n");
     assert_eq!(line_of(&terminal), "echo one echo two three  four");
     assert!(terminal.pending_input().is_empty());
-    assert_eq!(pasted.dropped, 0);
+    // The bell was dropped and counted.
+    assert_eq!(pasted.dropped, 1);
     // Enter sends it, as one line.
     terminal.key(KeyUsage(0x28), mods(0));
     assert_eq!(terminal.pending_input(), b"echo one echo two three  four\n");
+}
+
+#[test]
+fn pasted_format_characters_are_dropped_and_separators_are_line_breaks() {
+    let mut terminal = Box::new(Terminal::new());
+    // U+202E would reverse what follows on screen, U+200B hides a break, the tag character
+    // is invisible; U+2028 is a line break, dropped at the end.
+    let pasted = terminal.paste("rm\u{202E} -rf\u{200B}\u{2028}x\u{E0041}y\u{2029}\u{2028}");
+    assert_eq!(line_of(&terminal), "rm -rf xy");
+    assert_eq!(pasted.dropped, 3);
+    assert!(terminal.pending_input().is_empty());
+    assert_eq!(
+        ClipboardNote::Paste(pasted).line(),
+        format!("[TERM] paste bytes={} dropped=3\n", pasted.bytes)
+    );
 }
 
 #[test]

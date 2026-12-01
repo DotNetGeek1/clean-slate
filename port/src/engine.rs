@@ -608,24 +608,40 @@ impl<const PORTS: usize, const CONNS: usize, B: Copy + PartialEq> PortCore<PORTS
     }
 
     /// The resource of the port `serve` lets the caller serve (authorised as for `RECV`), and
-    /// for each of `clients` whether it holds an open connection to that port: what a server
-    /// may say about its own clients (#507), and nothing about anyone else's.
+    /// for each of `clients` the instance generation it connected with, while the port still
+    /// holds its connection: open, or closed by the client (or its exit) with the notice not
+    /// yet taken by the server. `None` once the server took that notice, and for any holder
+    /// that never connected. What a server may say about its own clients (#507), and nothing
+    /// about anyone else's.
     pub fn serves_clients<const N: usize, const K: usize>(
         &self,
         table: &CapabilityTable<N>,
         caller: Caller,
         serve: u64,
         clients: [HolderId; K],
-    ) -> Result<(ResourceRef, [bool; K]), PortError> {
+    ) -> Result<(ResourceRef, [Option<u64>; K]), PortError> {
         let index = self.authorize_serve(table, caller, serve)?;
         let key = self.key(index);
-        let open = clients.map(|client| {
-            client != HolderId::KERNEL
-                && self.connections.iter().any(|conn| {
-                    conn.port == key && conn.state == ConnState::Open && conn.client == client
+        let held = |client: HolderId, open: bool| {
+            self.connections
+                .iter()
+                .find(|conn| {
+                    conn.port == key
+                        && conn.client == client
+                        && if open {
+                            conn.state == ConnState::Open
+                        } else {
+                            matches!(conn.state, ConnState::ClosePending { .. })
+                        }
                 })
+                .map(|conn| conn.client_generation)
+        };
+        let generations = clients.map(|client| {
+            (client != HolderId::KERNEL)
+                .then(|| held(client, true).or_else(|| held(client, false)))
+                .flatten()
         });
-        Ok((self.ports[index].resource, open))
+        Ok((self.ports[index].resource, generations))
     }
 
     /// The oldest notice wins over requests; otherwise the lowest-`seq` request (FIFO across

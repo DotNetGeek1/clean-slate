@@ -3,22 +3,32 @@
 //! The compositor holds the clipboard (#457) and sees every paste, but holds no capability
 //! that reaches the audit ring, and only knows its clients by the pids the kernel stamped on
 //! their connections. So it reports each paste here (`PORT_OP_REPORT_PASTE`, syscall 17) with
-//! the serve handle of its graphics port, and the kernel decides what the report may say:
+//! the serve handle of its graphics port, and the kernel decides what the report may say, in
+//! this order:
 //!
-//! - the reporter is the registered, live server of a `Graphics` port (only launch policy
-//!   registers one, for the manifest row with `Grant::GraphicsPort`: the compositor), checked
-//!   as for every serve operation, `GFX_SERVE` right and instance generation included;
-//! - both pids hold an open connection to that port: the compositor can name only its own
-//!   current clients, never another process;
-//! - the byte count is one a paste can have (1..=`MAX_CLIPBOARD_BYTES`).
+//! 1. **Authorisation**, before any argument is looked at: the reporter is the registered,
+//!    live server of a `Graphics` port (only launch policy registers one, for the manifest
+//!    row with `Grant::GraphicsPort`: the compositor), checked as for every serve operation,
+//!    `GFX_SERVE` right and instance generation included. Anyone else is refused with
+//!    `EACCES` and audited the same way whatever the arguments.
+//! 2. **Arguments**: two nonzero pids and a byte count a paste can have
+//!    (1..=`MAX_CLIPBOARD_BYTES`), `r9` zero; else `EINVAL`.
+//! 3. **Clients**: each pid must be one the port still holds a connection from: open, or
+//!    closed (by the client or its exit) with the close notice not yet taken by the
+//!    compositor. So a client that left between its paste and the compositor's report, as
+//!    happens within one compositor iteration, is still named, but a pid that never connected,
+//!    or whose close the compositor already took, is not: that is `EPIPE`, not audited, and
+//!    writes nothing. The compositor is not the offender there and the kernel charges no
+//!    record to a pid it cannot tie to this port.
 //!
-//! The kernel then attests each pid's app itself ([`net_app::app_of_live`], as for the file
-//! ledger) and writes one `AuditKind::Access` record of class `Graphics`
-//! ([`AccessRecord::paste`]) charged to the destination, so it counts against the
-//! destination's ledger budget (`AUDIT_LEDGER_BUDGET`, #432) and no ordinary audit traffic can
-//! displace it. The text never reaches the kernel.
+//! The kernel then attests each pid's app itself ([`net_app::app_of_instance`]: the app of
+//! the very instance that connected, as the file ledger attests one, or unattributed once that
+//! instance is gone, so a reused pid is never charged) and writes one `AuditKind::Access`
+//! record of class `Graphics` ([`AccessRecord::paste`]) charged to the destination, so it
+//! counts against the destination's ledger budget (`AUDIT_LEDGER_BUDGET`, #432) and no
+//! ordinary audit traffic can displace it. The text never reaches the kernel.
 //!
-//! [`net_app::app_of_live`]: crate::service::net_app::app_of_live
+//! [`net_app::app_of_instance`]: crate::service::net_app::app_of_instance
 
 use clean_slate_capability::{AccessRecord, CapabilityTable, HolderId, ResourceClass, ResourceRef};
 use clean_slate_graphics::protocol::clipboard::MAX_CLIPBOARD_BYTES;
@@ -71,38 +81,59 @@ impl PasteReport {
     }
 }
 
-/// Whether `caller`, presenting `serve`, may report `report`: the registered server of a live
-/// `Graphics` port, both of whose pids are its open clients. A refusal is `Denied` (or the
-/// serve check's own error).
-pub(crate) fn check<const P: usize, const C: usize, B: Copy + PartialEq, const N: usize>(
+/// Step 1: whether `caller`, presenting `serve`, is the registered server of a live
+/// `Graphics` port. A refusal is `Denied` (or the serve check's own error).
+pub(crate) fn authorize<const P: usize, const C: usize, B: Copy + PartialEq, const N: usize>(
+    core: &PortCore<P, C, B>,
+    table: &CapabilityTable<N>,
+    caller: Caller,
+    serve: u64,
+) -> Result<(), PortError> {
+    let (resource, []) = core.serves_clients(table, caller, serve, [])?;
+    graphics(resource)
+}
+
+/// Step 3: the instance generations both pids of `report` connected to the caller's port
+/// with. Refused as in [`authorize`]; `PeerClosed` when the port holds no connection from one
+/// of them (never connected, or its close notice already taken).
+pub(crate) fn clients<const P: usize, const C: usize, B: Copy + PartialEq, const N: usize>(
     core: &PortCore<P, C, B>,
     table: &CapabilityTable<N>,
     caller: Caller,
     serve: u64,
     report: &PasteReport,
-) -> Result<(), PortError> {
-    let (resource, open) =
+) -> Result<[u64; 2], PortError> {
+    let (resource, [source, destination]) =
         core.serves_clients(table, caller, serve, [report.source, report.destination])?;
-    judge(resource, open)
+    graphics(resource)?;
+    Ok([
+        source.ok_or(PortError::PeerClosed)?,
+        destination.ok_or(PortError::PeerClosed)?,
+    ])
 }
 
-fn judge(resource: ResourceRef, open: [bool; 2]) -> Result<(), PortError> {
-    if resource.class != ResourceClass::Graphics || open.contains(&false) {
+fn graphics(resource: ResourceRef) -> Result<(), PortError> {
+    if resource.class != ResourceClass::Graphics {
         return Err(PortError::Denied);
     }
     Ok(())
 }
 
-/// `PORT_OP_REPORT_PASTE`: checks the report and writes its ledger record.
+/// `PORT_OP_REPORT_PASTE`: authorises the caller, checks the report, writes its ledger record.
 pub(crate) fn report(frame: &SyscallContext, holder: HolderId) -> Result<u64, PortError> {
-    let report = PasteReport::decode(frame.rdx, frame.r10, frame.r8, frame.r9)?;
-    crate::service::port::serve_check(holder, frame.rsi, |core, table, caller| {
-        check(core, table, caller, frame.rsi, &report)
+    use crate::service::port::serve_check;
+    serve_check(holder, frame.rsi, |core, table, caller| {
+        authorize(core, table, caller, frame.rsi)
     })?;
-    // One step, so the apps are attested for the processes the check saw.
+    let report = PasteReport::decode(frame.rdx, frame.r10, frame.r8, frame.r9)?;
+    let [source_generation, destination_generation] =
+        serve_check(holder, frame.rsi, |core, table, caller| {
+            clients(core, table, caller, frame.rsi, &report)
+        })?;
     crate::arch::x86_64::cpu::without_interrupts(|| {
-        let source_app = crate::service::net_app::app_of_live(report.source.0);
-        let destination_app = crate::service::net_app::app_of_live(report.destination.0);
+        use crate::service::net_app::app_of_instance;
+        let source_app = app_of_instance(report.source.0, source_generation);
+        let destination_app = app_of_instance(report.destination.0, destination_generation);
         crate::capability::audit::record(report.record(source_app, destination_app).into_event());
     });
     Ok(0)
@@ -112,7 +143,9 @@ pub(crate) fn report(frame: &SyscallContext, holder: HolderId) -> Result<u64, Po
 mod tests {
     use super::*;
     use clean_slate_capability::{Provenance, Rights};
+    use clean_slate_native_abi::ConnectionId;
     use clean_slate_native_abi::PortParams;
+    use clean_slate_port::Effects;
 
     const COMPOSITOR: Caller = caller(1, 11);
     const DOCUMENTS: Caller = caller(2, 22);
@@ -140,8 +173,10 @@ mod tests {
     struct World {
         core: PortCore<2, 8, u32>,
         table: CapabilityTable<32>,
+        effects: Effects<u32>,
         serve: u64,
         console_serve: u64,
+        documents: Option<ConnectionId>,
     }
 
     impl World {
@@ -159,37 +194,30 @@ mod tests {
             let mut world = Self {
                 core,
                 table: CapabilityTable::new(),
+                effects: Effects::new(),
                 serve: 0,
                 console_serve: 0,
+                documents: None,
             };
             world.serve = world.grant(COMPOSITOR, GRAPHICS, Rights::GFX_SERVE);
             world.console_serve = world.grant(OTHER_SERVER, CONSOLE, Rights::CONSOLE_SERVE);
-            for client in [DOCUMENTS, TERMINAL] {
-                let cap = world.grant(client, GRAPHICS, Rights::GFX_CONNECT);
-                world
-                    .core
-                    .connect(
-                        &world.table,
-                        client,
-                        cap,
-                        ResourceClass::Graphics as u64,
-                        GRAPHICS.id,
-                    )
-                    .unwrap();
-            }
+            world.documents = Some(world.connect(DOCUMENTS, GRAPHICS));
+            world.connect(TERMINAL, GRAPHICS);
             // The bystander is a client of the console port only.
-            let cap = world.grant(BYSTANDER, CONSOLE, Rights::CONSOLE_CONNECT);
+            world.connect(BYSTANDER, CONSOLE);
             world
-                .core
-                .connect(
-                    &world.table,
-                    BYSTANDER,
-                    cap,
-                    ResourceClass::Console as u64,
-                    CONSOLE.id,
-                )
-                .unwrap();
-            world
+        }
+
+        fn connect(&mut self, who: Caller, port: ResourceRef) -> ConnectionId {
+            let rights = if port == GRAPHICS {
+                Rights::GFX_CONNECT
+            } else {
+                Rights::CONSOLE_CONNECT
+            };
+            let cap = self.grant(who, port, rights);
+            self.core
+                .connect(&self.table, who, cap, port.class as u64, port.id)
+                .unwrap()
         }
 
         fn grant(&mut self, who: Caller, resource: ResourceRef, rights: Rights) -> u64 {
@@ -199,19 +227,26 @@ mod tests {
                 .encode()
         }
 
-        fn check(
+        /// The syscall's steps, in its order, on raw registers: what the reporter gets back.
+        fn report(
             &self,
             who: Caller,
             serve: u64,
-            source: Caller,
-            destination: Caller,
-        ) -> Result<(), PortError> {
-            let report = PasteReport {
-                source: source.holder,
-                destination: destination.holder,
-                bytes: 12,
-            };
-            check(&self.core, &self.table, who, serve, &report)
+            (source, destination, bytes, reserved): (u64, u64, u64, u64),
+        ) -> Result<[u64; 2], PortError> {
+            authorize(&self.core, &self.table, who, serve)?;
+            let report = PasteReport::decode(source, destination, bytes, reserved)?;
+            clients(&self.core, &self.table, who, serve, &report)
+        }
+
+        fn paste(
+            &self,
+            who: Caller,
+            serve: u64,
+            from: Caller,
+            to: Caller,
+        ) -> Result<[u64; 2], PortError> {
+            self.report(who, serve, (from.holder.0, to.holder.0, 12, 0))
         }
     }
 
@@ -219,13 +254,13 @@ mod tests {
     fn the_compositor_reports_a_paste_between_two_of_its_clients() {
         let world = World::new();
         assert_eq!(
-            world.check(COMPOSITOR, world.serve, DOCUMENTS, TERMINAL),
-            Ok(())
+            world.paste(COMPOSITOR, world.serve, DOCUMENTS, TERMINAL),
+            Ok([DOCUMENTS.generation, TERMINAL.generation])
         );
         // Within one app too.
         assert_eq!(
-            world.check(COMPOSITOR, world.serve, DOCUMENTS, DOCUMENTS),
-            Ok(())
+            world.paste(COMPOSITOR, world.serve, DOCUMENTS, DOCUMENTS),
+            Ok([DOCUMENTS.generation; 2])
         );
         let report = PasteReport::decode(2, 3, 12, 0).unwrap();
         let record = report.record(0x5305, 0x5306);
@@ -250,37 +285,71 @@ mod tests {
         // A client presenting its own connect capability, or a stolen-looking serve grant.
         let connect = world.grant(DOCUMENTS, GRAPHICS, Rights::GFX_CONNECT);
         assert_eq!(
-            world.check(DOCUMENTS, connect, DOCUMENTS, TERMINAL),
+            world.paste(DOCUMENTS, connect, DOCUMENTS, TERMINAL),
             Err(PortError::Denied)
         );
         let forged = world.grant(TERMINAL, GRAPHICS, Rights::GFX_SERVE);
         assert_eq!(
-            world.check(TERMINAL, forged, DOCUMENTS, TERMINAL),
+            world.paste(TERMINAL, forged, DOCUMENTS, TERMINAL),
             Err(PortError::Denied)
         );
         // The compositor's handle in another process's hands is not its.
         assert_eq!(
-            world.check(DOCUMENTS, world.serve, DOCUMENTS, TERMINAL),
+            world.paste(DOCUMENTS, world.serve, DOCUMENTS, TERMINAL),
             Err(PortError::Denied)
         );
         // A restarted compositor pid is a new instance: the old handle is refused.
         assert_eq!(
-            world.check(caller(1, 12), world.serve, DOCUMENTS, TERMINAL),
+            world.paste(caller(1, 12), world.serve, DOCUMENTS, TERMINAL),
             Err(PortError::Denied)
         );
         // The server of another class of port, about its own clients.
         assert_eq!(
-            world.check(OTHER_SERVER, world.console_serve, BYSTANDER, BYSTANDER),
+            world.paste(OTHER_SERVER, world.console_serve, BYSTANDER, BYSTANDER),
             Err(PortError::Denied)
         );
         assert_eq!(
-            world.check(COMPOSITOR, 0, DOCUMENTS, TERMINAL),
+            world.paste(COMPOSITOR, 0, DOCUMENTS, TERMINAL),
             Err(PortError::Invalid)
         );
     }
 
+    /// Authorisation comes first: an unauthorised caller is refused (and so audited) the same
+    /// way whatever its arguments; only the compositor learns that its arguments are bad.
     #[test]
-    fn pids_that_are_not_the_compositors_clients_are_refused() {
+    fn authorisation_is_judged_before_the_arguments() {
+        let mut world = World::new();
+        let connect = world.grant(DOCUMENTS, GRAPHICS, Rights::GFX_CONNECT);
+        for args in [
+            (2, 3, 0, 0),
+            (2, 3, 12, 1),
+            (0, 0, u64::MAX, 7),
+            (2, 3, 12, 0),
+        ] {
+            assert_eq!(
+                world.report(DOCUMENTS, connect, args),
+                Err(PortError::Denied),
+                "{args:?}"
+            );
+            assert_eq!(
+                world.report(OTHER_SERVER, world.console_serve, args),
+                Err(PortError::Denied),
+                "{args:?}"
+            );
+        }
+        for args in [(2, 3, 0, 0), (2, 3, 12, 1), (0, 3, 12, 0)] {
+            assert_eq!(
+                world.report(COMPOSITOR, world.serve, args),
+                Err(PortError::Invalid),
+                "{args:?}"
+            );
+        }
+    }
+
+    /// A pid the port never had a connection from is never named, and is not the compositor
+    /// lacking a right: `PeerClosed`, which the port layer does not audit.
+    #[test]
+    fn pids_that_were_never_the_compositors_clients_are_refused() {
         let world = World::new();
         for (source, destination) in [
             (BYSTANDER, TERMINAL),
@@ -289,11 +358,46 @@ mod tests {
             (OTHER_SERVER, DOCUMENTS),
         ] {
             assert_eq!(
-                world.check(COMPOSITOR, world.serve, source, destination),
-                Err(PortError::Denied),
+                world.paste(COMPOSITOR, world.serve, source, destination),
+                Err(PortError::PeerClosed),
                 "{source:?} -> {destination:?}"
             );
         }
+    }
+
+    /// A client that closed between its paste and the report is still named, with the
+    /// instance that connected, until the compositor takes its close notice; after that it is
+    /// a pid the port no longer holds and the report writes nothing.
+    #[test]
+    fn a_client_that_left_is_named_until_its_close_is_taken() {
+        let mut world = World::new();
+        let connection = world.documents.unwrap().encode();
+        world
+            .core
+            .close(
+                &mut world.table,
+                DOCUMENTS,
+                connection,
+                0,
+                &mut world.effects,
+            )
+            .unwrap();
+        assert_eq!(
+            world.paste(COMPOSITOR, world.serve, DOCUMENTS, TERMINAL),
+            Ok([DOCUMENTS.generation, TERMINAL.generation])
+        );
+        world
+            .core
+            .recv(&world.table, COMPOSITOR, world.serve, &mut world.effects)
+            .expect("the close notice");
+        assert_eq!(
+            world.paste(COMPOSITOR, world.serve, DOCUMENTS, TERMINAL),
+            Err(PortError::PeerClosed)
+        );
+        assert_eq!(
+            world.paste(COMPOSITOR, world.serve, TERMINAL, DOCUMENTS),
+            Err(PortError::PeerClosed)
+        );
     }
 
     #[test]

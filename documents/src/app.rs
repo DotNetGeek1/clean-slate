@@ -13,7 +13,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use clean_slate_graphics::input::{KeyState, KeyUsage, Modifiers, PointerButton};
-use clean_slate_graphics::protocol::clipboard::{ClipboardKind, MAX_CLIPBOARD_BYTES};
+use clean_slate_graphics::protocol::clipboard::{
+    is_hidden_in_a_line, ClipboardKind, MAX_CLIPBOARD_BYTES,
+};
 use clean_slate_graphics::{keymap, Event, Fixed24_8, Point};
 use clean_slate_native_abi::directory::{DIRECTORY_MAX_ENTRIES, DIRECTORY_NAME_MAX};
 use clean_slate_runtime::Error;
@@ -840,12 +842,13 @@ impl App {
         self.pass_to_editor(event);
     }
 
-    /// Adds `c` to the name field when the name stays valid and fits.
+    /// Adds `c` to the name field when the name stays valid and fits. Control characters and
+    /// the invisible format characters ([`is_hidden_in_a_line`], #460) never go into a name.
     fn type_name(&mut self, c: char) {
         let Some(field) = self.rename.as_mut() else {
             return;
         };
-        if c.is_control() || c == '/' || field.len() + c.len_utf8() > DIRECTORY_NAME_MAX {
+        if is_hidden_in_a_line(c) || c == '/' || field.len() + c.len_utf8() > DIRECTORY_NAME_MAX {
             return;
         }
         field.push(c);

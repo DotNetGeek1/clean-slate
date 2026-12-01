@@ -298,6 +298,23 @@ fn a_paste_with_nothing_open_says_so_and_the_name_field_takes_one() {
     // Slashes and control characters cannot be in a name.
     assert_eq!(session.app().rename_text(), Some("notes2xy"));
     assert_eq!(session.app().editor().text(), "");
+    // Nor can the invisible format characters: a bidi override, a line separator, a
+    // zero-width space and a tag character.
+    let hidden = "a\u{202E}b\u{2028}c\u{200B}d\u{E0041}e";
+    for event in paste_events(52, hidden.as_bytes()) {
+        session.handle(&event, &mut host, &mut store);
+    }
+    assert_eq!(session.app().rename_text(), Some("notes2xyabcde"));
+}
+
+#[test]
+fn the_editor_keeps_format_characters_a_document_may_hold() {
+    let (mut session, mut host, mut store) = open_with(b"");
+    let text = "a\u{202E}b\u{2028}c\u{200B}d\u{E0041}e";
+    for event in paste_events(53, text.as_bytes()) {
+        session.handle(&event, &mut host, &mut store);
+    }
+    assert_eq!(session.app().editor().text(), text);
 }
 
 /// Posts `events` from the fake server and hands each, as the client reads it, to the session;

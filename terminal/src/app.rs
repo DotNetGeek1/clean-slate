@@ -4,6 +4,7 @@
 use alloc::string::String;
 
 use clean_slate_graphics::input::{KeyUsage, Modifiers};
+use clean_slate_graphics::protocol::clipboard::{is_hidden_in_a_line, is_line_separator};
 
 use crate::keys::{self, Action};
 use crate::line::{Key, LineEditor, Sink};
@@ -244,20 +245,27 @@ impl Terminal {
     /// Pasted text, typed into the edit line at the edit point; never sent. The line is sent
     /// only when the user presses Enter, so a paste cannot run a command:
     ///
-    /// - line breaks (`\r\n`, `\r`, `\n`) inside the text become one space each, and those at
-    ///   its end are dropped, so a copied line pastes as that line;
-    /// - a tab becomes a space, and other control characters are dropped;
+    /// - line breaks (`\r\n`, `\r`, `\n`, U+2028, U+2029) inside the text become one space
+    ///   each, and those at its end are dropped, so a copied line pastes as that line;
+    /// - a tab becomes a space;
+    /// - other control characters and the invisible format characters
+    ///   ([`is_hidden_in_a_line`]: bidi controls, zero-width characters, the soft hyphen, tags)
+    ///   are dropped and counted;
     /// - what does not fit in the edit line ([`crate::line::LINE_CAPACITY`] characters) is
     ///   dropped and counted.
     pub fn paste(&mut self, text: &str) -> Pasted {
-        let body = text.trim_end_matches(['\r', '\n']);
+        let body = text.trim_end_matches(|c| matches!(c, '\r' | '\n') || is_line_separator(c));
         let mut dropped = 0;
         let mut chars = body.chars().peekable();
         while let Some(ch) = chars.next() {
             let ch = match ch {
                 '\r' if chars.peek() == Some(&'\n') => continue,
                 '\r' | '\n' | '\t' => ' ',
-                ch if ch.is_control() => continue,
+                ch if is_line_separator(ch) => ' ',
+                ch if is_hidden_in_a_line(ch) => {
+                    dropped += 1;
+                    continue;
+                }
                 ch => ch,
             };
             let before = self.editor.line().len();
