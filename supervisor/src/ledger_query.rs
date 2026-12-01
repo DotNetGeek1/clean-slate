@@ -298,6 +298,70 @@ mod tests {
     use clean_slate_native_abi::object::FileAccess;
     use std::vec::Vec;
 
+    /// #478 with #509: a spawned program's access to a file in a home folder is its own app's,
+    /// listed under its name as `row > program`, the file named by the folder walk.
+    #[test]
+    fn a_spawned_programs_folder_file_is_filed_under_the_program() {
+        use crate::ledger::tests::{file, SHELL};
+        use clean_slate_native_abi::directory::FOLDER_ID_BASE;
+        use clean_slate_native_abi::object::{FileAccess, FolderEntryKind};
+        use clean_slate_native_abi::spawn::app_with_program;
+        const PROJECTS: u64 = FOLDER_ID_BASE + 4;
+        const PLAN: u64 = FOLDER_ID_BASE + 21;
+        let hostile = app_with_program(SHELL, 2);
+        let mut index = LedgerIndex::new();
+        index.apply(&file(hostile, PLAN, FileAccess::Write, 1, 10), 0, 1);
+        assert!(index.app(SHELL).is_none(), "not the row's own summary");
+        let apps = ask(
+            Some(&index),
+            LedgerRequest::new(LedgerQuery::Apps, 0),
+            &mut NoNames,
+        );
+        let [LedgerRow::Program(name), LedgerRow::App(app), LedgerRow::End(_)] = apps.as_slice()
+        else {
+            panic!("{apps:?}")
+        };
+        assert_eq!((name.app, name.name()), (hostile, &b"hostile"[..]));
+        assert_eq!((app.app, app.files), (hostile, 1));
+        let mut names = FolderNames::new(|id, visit: &mut dyn FnMut(&FolderRecord) -> bool| {
+            let children = match id {
+                HOME_DIRECTORY_ID => vec![FolderRecord::new(
+                    PROJECTS,
+                    1,
+                    0,
+                    FolderEntryKind::Folder,
+                    b"projects",
+                )],
+                PROJECTS => vec![FolderRecord::new(
+                    PLAN,
+                    1,
+                    4,
+                    FolderEntryKind::File,
+                    b"plan.txt",
+                )],
+                _ => Vec::new(),
+            };
+            for child in &children {
+                if !visit(child) {
+                    break;
+                }
+            }
+            true
+        });
+        let files = ask(
+            Some(&index),
+            LedgerRequest::new(LedgerQuery::Files, hostile),
+            &mut names,
+        );
+        let LedgerRow::File(row) = files[0] else {
+            panic!("{files:?}")
+        };
+        assert_eq!(
+            (row.object, &row.name[..usize::from(row.name_len)]),
+            (PLAN, &b"plan.txt"[..])
+        );
+    }
+
     struct NoNames;
     impl FileNames for NoNames {
         fn name_of(&mut self, _: u64) -> FileName {
