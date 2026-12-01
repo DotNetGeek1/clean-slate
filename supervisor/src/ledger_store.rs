@@ -95,11 +95,12 @@ impl LedgerStore {
         };
         let loaded = load(sys, &entry, index)?;
         let head = ChainPosition::of(chain);
+        let segments = kept_segments(sys, directory)?;
         if loaded == Some(head) {
             store.written = loaded;
+            rebuild_programs(sys, &segments, chain, index)?;
             return Ok((store, LedgerSource::Index));
         }
-        let segments = kept_segments(sys, directory)?;
         let start = loaded.and_then(|position| find(sys, &segments, position).transpose());
         let source = match start {
             Some(Ok(start)) => LedgerSource::CaughtUp(replay(sys, &segments, start, index)?),
@@ -110,6 +111,7 @@ impl LedgerStore {
             }
         };
         index.finish();
+        rebuild_programs(sys, &segments, chain, index)?;
         store.write(sys, index, head)?;
         Ok((store, source))
     }
@@ -166,6 +168,7 @@ impl LedgerStore {
             records: head.records,
             apps_rolled: index.apps_rolled,
             app_count: index.apps().len() as u64,
+            unfiled: index.unfiled,
             head: head.head,
         };
         self.object.write_at(sys, 0, &header.encode())?;
@@ -222,6 +225,7 @@ fn load<S: Syscalls>(
         return Ok(None);
     }
     index.apps_rolled = header.apps_rolled;
+    index.unfiled = header.unfiled;
     // Loading marked nothing to write.
     index.take_dirty();
     Ok(Some(ChainPosition {
@@ -329,6 +333,50 @@ fn replay<S: Syscalls>(
         }
     }
     Ok(added)
+}
+
+/// Rebuilds the index's map of running programs (#478) from the kernel's launch and end
+/// records of the chain's current boot `chain.boot`, which a restarted audit service needs for
+/// the programs still running; the map lives only in memory. A boot whose records the store
+/// has not started on (`next_since` 1, the cursor `begin_boot` sets) has none, and costs no read.
+fn rebuild_programs<S: Syscalls>(
+    sys: &mut S,
+    segments: &[Option<Segment>; 2],
+    chain: &SegmentHeader,
+    index: &mut LedgerIndex,
+) -> Result<(), Error> {
+    index.forget_programs();
+    if chain.next_since <= 1 {
+        return Ok(());
+    }
+    let mut blocks = [0u8; REPLAY_BLOCKS * AUDIT_STORE_BLOCK_BYTES];
+    for segment in segments.iter().flatten() {
+        let mut record = 0;
+        while record < segment.header.records {
+            let count = (segment.header.records - record).min(REPLAY_BLOCKS as u64) as usize;
+            let want = count * AUDIT_STORE_BLOCK_BYTES;
+            let offset = (record + 1) * AUDIT_STORE_BLOCK_BYTES as u64;
+            if segment
+                .entry
+                .object
+                .read_at(sys, offset, &mut blocks[..want])?
+                != want
+            {
+                return Ok(());
+            }
+            for block in blocks[..want].chunks_exact(AUDIT_STORE_BLOCK_BYTES) {
+                let mut boot = [0u8; 8];
+                boot.copy_from_slice(&block[72..80]);
+                if u64::from_le_bytes(boot) == chain.boot {
+                    let mut event = [0u8; 64];
+                    event.copy_from_slice(&block[..64]);
+                    index.note_program(&event, chain.boot);
+                }
+            }
+            record += count as u64;
+        }
+    }
+    Ok(())
 }
 
 /// Adds one stored record block (the 64-byte event, its wall time, its boot) to `index`.

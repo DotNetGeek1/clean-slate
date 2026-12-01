@@ -2,9 +2,9 @@
 
 use crate::audit::{
     AuditEvent, AuditKind, AuditOutcome, AuditSink, PolicyRefusal, AUDIT_FLAG_FOLDED,
-    AUDIT_FLAG_REPEATS,
+    AUDIT_FLAG_HANDLE_RANGE, AUDIT_FLAG_REPEATS,
 };
-use crate::{HolderId, ResourceClass, Rights};
+use crate::{CapabilityError, HolderId, ResourceClass, Rights};
 
 /// Most ordinary records one holder ([`AuditEvent::charged_holder`]) may have in the ring at
 /// once (#219). The kernel's own records, granted to or revoking the kernel, share one budget.
@@ -52,18 +52,24 @@ pub enum Recorded {
 /// between polls (#219 stage D).
 /// Merging consumes no sequence and no space.
 ///
-/// Refusals are summarised rather than lost (#504). A refusal ([`is_summarisable`]) by a holder
-/// that already has an unread refusal of the same operation for the same reason (same kind,
-/// actor, subject, class, rights, outcome, depth and program; the handle and resource may
-/// differ) is merged into that record ([`AUDIT_FLAG_REPEATS`], its `count` the number of
-/// refusals), however many of the holder's records came between. And a refusal by a holder whose
-/// records in its lane are all unread and at its budget, so that storing it would push out one
-/// the reader has not seen, is counted into the holder's newest unread refusal instead
-/// ([`AUDIT_FLAG_FOLDED`]); an allowed authorization likewise into its newest unread allowed
-/// one (not a read of this log, whose merging has its own rule). Either way it consumes no sequence and no space, so a holder
-/// generating refusals as fast as it can holds a bounded number of records that say what it
-/// tried and how often, and loses none of them. Records a reader has been handed are never
+/// Refusals are summarised rather than repeated (#504). A refusal ([`is_summarisable`]) by a
+/// holder that already has an unread record of the same refusal ([`same_refusal`]: same
+/// operation and reason, and the same resource when its handle resolved one) is merged into
+/// that record ([`AUDIT_FLAG_REPEATS`], its `count` the number of refusals), however many of the
+/// holder's records came between. Refusals of handles that named nothing (a handle walk)
+/// collapse per operation and reason and keep the first and last handle tried
+/// ([`AUDIT_FLAG_HANDLE_RANGE`]). At its budget, an allowed use of the very target of an unread
+/// record of the holder's is counted there ([`AUDIT_FLAG_FOLDED`]); no other record is ever
+/// merged into a record naming something else. Records a reader has been handed are never
 /// changed.
+///
+/// Budgets are per principal (#504), not per process: [`Self::record_event_as`] names it, and
+/// the kernel charges a row's instance and every process it spawned or forked to the row. A
+/// principal at its budget makes room by pushing out its own oldest record (a read one costs
+/// nothing; an unread one is a loss that names its holder). A full log makes room by
+/// [`Self::full_victim`]: a read record, else from the principal holding the most. So no
+/// principal, however many processes it has, can push out the unread records of one holding
+/// less than it.
 ///
 /// Nothing is lost silently: every stored record consumes a sequence; [`Self::dropped`]
 /// counts the ones no longer held; and [`Self::read_from`] returns an [`AuditKind::Lost`]
@@ -74,6 +80,8 @@ pub enum Recorded {
 /// stored, names no holder).
 pub struct BoundedAuditLog<const N: usize> {
     events: [AuditEvent; N],
+    /// The budget each held record counts against, by index (#504).
+    principals: [u64; N],
     len: usize,
     next_sequence: u64,
     dropped: u64,
@@ -121,6 +129,7 @@ impl<const N: usize> BoundedAuditLog<N> {
     pub const fn with_budgets(holder_budget: usize, ledger_budget: usize) -> Self {
         Self {
             events: [AuditEvent::EMPTY; N],
+            principals: [0; N],
             len: 0,
             next_sequence: 1,
             dropped: 0,
@@ -179,8 +188,25 @@ impl<const N: usize> BoundedAuditLog<N> {
         self.read_through
     }
 
-    /// Adds `event` (its sequence is assigned here) and says where it went.
-    pub fn record_event(&mut self, mut event: AuditEvent) -> Recorded {
+    /// Records of `principal` in the log, ordinary ones or ledger ones: what its budget counts.
+    pub fn held_by_principal(&self, principal: u64, ledger: bool) -> usize {
+        self.held()
+            .iter()
+            .zip(&self.principals[..self.len])
+            .filter(|(event, owner)| **owner == principal && event.is_ledger_record() == ledger)
+            .count()
+    }
+
+    /// Adds `event` (its sequence is assigned here), charged to its own holder's budget, and
+    /// says where it went.
+    pub fn record_event(&mut self, event: AuditEvent) -> Recorded {
+        self.record_event_as(event, event.charged_holder().0)
+    }
+
+    /// Adds `event`, charged to the budget of `principal` (#504): the kernel charges every
+    /// process of one app row (its instance, the programs it spawned, the processes it forked)
+    /// to one principal, so children cannot multiply the row's share.
+    pub fn record_event_as(&mut self, mut event: AuditEvent, principal: u64) -> Recorded {
         let holder = event.charged_holder();
         let log_read = is_log_read(&event) && event.kind == AuditKind::Authorize;
         // Access records (#407) are never merged into, and an authorization looks past them,
@@ -201,7 +227,7 @@ impl<const N: usize> BoundedAuditLog<N> {
         if is_summarisable(&event) {
             let same = self.newest_unread_summarisable(holder, |held| same_refusal(held, &event));
             if let Some(index) = same {
-                return self.summarise_into(index, AUDIT_FLAG_REPEATS);
+                return self.summarise_repeat(index, &event);
             }
         }
         let ledger = event.is_ledger_record();
@@ -210,53 +236,105 @@ impl<const N: usize> BoundedAuditLog<N> {
         } else {
             self.holder_budget
         };
-        let at_budget = self.held_in_lane(holder, ledger) >= budget;
-        let oldest_of_holder = at_budget.then(|| {
-            self.held()
-                .iter()
-                .position(|held| {
-                    held.charged_holder() == holder && held.is_ledger_record() == ledger
-                })
-                .expect("a holder at its budget has a record")
-        });
-        // #504: rather than push out a record of its own the reader has not seen, a refusal
-        // is counted into the holder's newest unread refusal, and an allowed use into its
-        // newest unread allowed use.
-        if let Some(oldest) = oldest_of_holder {
-            if self.events[oldest].sequence > self.read_through {
-                let into = if is_summarisable(&event) {
-                    self.newest_unread_summarisable(holder, |_| true)
-                } else if is_foldable_use(&event) {
-                    self.held().iter().rposition(|held| {
-                        held.sequence > self.read_through
-                            && held.charged_holder() == holder
-                            && is_foldable_use(held)
-                            && held.count < u32::MAX
+        let at_budget = self.held_by_principal(principal, ledger) >= budget;
+        // At its budget the principal makes room with its oldest record when a reader has it;
+        // otherwise with the holder's own oldest record in the lane, or the principal's oldest
+        // when the holder has none there: a spawned program spends its own history before its
+        // row's.
+        let oldest_of_principal = at_budget.then(|| {
+            let mine = |holder_only: bool| {
+                self.held()
+                    .iter()
+                    .zip(&self.principals[..self.len])
+                    .position(|(held, owner)| {
+                        *owner == principal
+                            && held.is_ledger_record() == ledger
+                            && (!holder_only || held.charged_holder() == holder)
                     })
-                } else {
-                    None
-                };
-                if let Some(index) = into {
+            };
+            let oldest = mine(false).expect("a principal at its budget has a record");
+            if self.events[oldest].sequence <= self.read_through {
+                // Already read: losing it loses nothing.
+                return oldest;
+            }
+            mine(true).unwrap_or(oldest)
+        });
+        // #504: rather than push out an unread record of its own, an allowed use of the very
+        // target an unread record of the holder's names (same class, resource, rights) is
+        // counted there. Nothing else is folded: a use of another target, or one that changes
+        // authority, pushes out the principal's own oldest record, a loss the reader is told of
+        // and that names its holder.
+        if let Some(oldest) = oldest_of_principal {
+            if self.events[oldest].sequence > self.read_through && is_foldable_use(&event) {
+                let same = self.held().iter().rposition(|held| {
+                    held.sequence > self.read_through
+                        && held.count < u32::MAX
+                        && is_foldable_use(held)
+                        && same_target(held, &event)
+                });
+                if let Some(index) = same {
                     return self.summarise_into(index, AUDIT_FLAG_FOLDED);
                 }
             }
         }
         event.sequence = self.next_sequence;
         self.next_sequence += 1;
-        if let Some(oldest) = oldest_of_holder {
+        if let Some(oldest) = oldest_of_principal {
             self.evict(oldest);
         } else if self.len == N {
-            let oldest_ordinary = self
-                .held()
-                .iter()
-                .position(|held| !held.is_ledger_record())
-                .unwrap_or(0);
+            let victim = self.full_victim();
             self.aged_out += 1;
-            self.evict(oldest_ordinary);
+            self.evict(victim);
         }
         self.events[self.len] = event;
+        self.principals[self.len] = principal;
         self.len += 1;
         Recorded::Stored(event.sequence)
+    }
+
+    /// The record a full log pushes out for a principal below its budget (#504). A record a
+    /// reader already has goes first, which loses nothing. Otherwise the oldest ordinary record
+    /// of the principal holding the most ordinary records (the oldest such on a tie; the oldest
+    /// record when all are ledger records).
+    ///
+    /// The invariant this keeps: when the log is full, an unread record is pushed out only from
+    /// a principal holding at least as many ordinary records as any other, so a principal
+    /// holding fewer than its fair share (`N` divided by the principals holding records) never
+    /// loses one to another principal's activity, however many processes that one has.
+    fn full_victim(&self) -> usize {
+        if self.events[0].sequence <= self.read_through {
+            return 0;
+        }
+        let principals = &self.principals[..self.len];
+        let mut victim: Option<(usize, usize)> = None;
+        for (index, held) in self.held().iter().enumerate() {
+            let owner = principals[index];
+            if held.is_ledger_record()
+                || self.held()[..index]
+                    .iter()
+                    .zip(&principals[..index])
+                    .any(|(earlier, p)| *p == owner && !earlier.is_ledger_record())
+            {
+                continue;
+            }
+            let count = self.held_by_principal(owner, false);
+            if victim.is_none_or(|(_, most)| count > most) {
+                victim = Some((index, count));
+            }
+        }
+        victim.map_or(0, |(index, _)| index)
+    }
+
+    /// Counts a repeat of the refusal at `index` (#504). A run of refusals that named no live
+    /// capability also keeps the last handle tried, in `resource_id`
+    /// ([`AUDIT_FLAG_HANDLE_RANGE`]), so the run's range is on the record.
+    fn summarise_repeat(&mut self, index: usize, event: &AuditEvent) -> Recorded {
+        if !names_its_resource(event) {
+            let summary = &mut self.events[index];
+            summary.flags |= AUDIT_FLAG_HANDLE_RANGE;
+            summary.resource_id = event.handle;
+        }
+        self.summarise_into(index, AUDIT_FLAG_REPEATS)
     }
 
     /// The newest record of `holder` no reader has been handed that a refusal may be merged
@@ -305,6 +383,7 @@ impl<const N: usize> BoundedAuditLog<N> {
             self.note_loss(gone.sequence, gone.charged_holder(), gone.program);
         }
         self.events.copy_within(index + 1..self.len, index);
+        self.principals.copy_within(index + 1..self.len, index);
         self.len -= 1;
         self.dropped += 1;
     }
@@ -486,18 +565,53 @@ fn is_summarisable(event: &AuditEvent) -> bool {
         && (event.count == 0 || event.is_summary())
 }
 
-/// An allowed use the ring may count into another of the same holder's at its budget (#504):
-/// an authorization, not a privacy-ledger record nor a read of this log (those keep their own
-/// rules), whose `count` is a use count (a merge's or a fold's).
+/// An allowed use the ring may count into an earlier use of the same target at the holder's
+/// budget (#504): an authorization, not a privacy-ledger record nor a read of this log (those
+/// keep their own rules), and not one that changes or passes on authority: process and
+/// lifecycle control, power, the audit log itself, or any use that asks to delegate. Those are
+/// always stored, or the holder's own oldest record makes room.
 fn is_foldable_use(event: &AuditEvent) -> bool {
     event.kind == AuditKind::Authorize
         && event.is_allowed()
         && !event.is_ledger_record()
         && !is_log_read(event)
+        && !matches!(
+            event.class,
+            ResourceClass::ProcessControl
+                | ResourceClass::LifecycleControl
+                | ResourceClass::Power
+                | ResourceClass::Audit
+        )
+        && !event.requested.contains(Rights::DELEGATE)
 }
 
-/// The same holder refused the same operation for the same reason: all but sequence, time,
-/// handle, resource, count and flags agree.
+/// Two uses by the same holder of the same target: kind, actor, subject, class, resource,
+/// rights, depth and program agree (the handle may differ).
+fn same_target(held: &AuditEvent, event: &AuditEvent) -> bool {
+    held.kind == event.kind
+        && held.actor == event.actor
+        && held.subject == event.subject
+        && held.class == event.class
+        && held.resource_id == event.resource_id
+        && held.requested == event.requested
+        && held.depth == event.depth
+        && held.program == event.program
+}
+
+/// Whether a refusal's `resource_id` is a resource its handle resolved to (#504): every refusal
+/// but an invalid or stale handle, which named no live capability of the holder.
+fn names_its_resource(event: &AuditEvent) -> bool {
+    !matches!(
+        CapabilityError::from_u8(event.outcome.error_code)
+            .filter(|_| event.outcome.tag == AuditOutcome::TAG_DENIED),
+        Some(CapabilityError::InvalidHandle | CapabilityError::StaleHandle)
+    )
+}
+
+/// The same holder refused the same operation for the same reason (#504): kind, actor,
+/// subject, class, rights, outcome, depth and program agree, and so does the resource for a
+/// refusal that resolved one ([`names_its_resource`]). Refusals of handles that named nothing
+/// (a handle walk) collapse per operation and reason, keeping their handle range.
 fn same_refusal(held: &AuditEvent, event: &AuditEvent) -> bool {
     held.kind == event.kind
         && held.actor == event.actor
@@ -507,6 +621,7 @@ fn same_refusal(held: &AuditEvent, event: &AuditEvent) -> bool {
         && held.outcome == event.outcome
         && held.depth == event.depth
         && held.program == event.program
+        && (!names_its_resource(event) || held.resource_id == event.resource_id)
 }
 
 impl<const N: usize> AuditSink for BoundedAuditLog<N> {
@@ -857,6 +972,7 @@ mod tests {
                 .iter()
                 .all(|event| event.kind != AuditKind::Lost));
             assert_eq!(buf[0].sequence, cursor);
+            log.mark_read(next - 1);
             cursor = next;
         }
         assert_eq!(cursor, 31);
@@ -1268,33 +1384,184 @@ mod tests {
         assert_eq!(walked, 1280);
         log.record(allowed_use(5, 2));
         let records = read_all(&log);
-        assert!(
-            records.iter().all(|event| event.kind != AuditKind::Lost),
-            "nothing lost: {records:?}"
-        );
-        // Sequences are contiguous from 1: every record a reader gets is the next one.
-        for (index, event) in records.iter().enumerate() {
-            assert_eq!(event.sequence, index as u64 + 1);
+        // A reader is handed every sequence: a record, or a lost run.
+        let mut next = 1;
+        for event in &records {
+            assert_eq!(event.sequence, next);
+            next = match event.kind {
+                AuditKind::Lost => event.sequence + event.resource_id,
+                _ => event.sequence + 1,
+            };
         }
-        assert_eq!(log.next_sequence(), records.len() as u64 + 1);
-        assert_eq!(log.dropped(), 0);
+        assert_eq!(next, log.next_sequence());
         let of = |holder| records.iter().filter(move |e| e.charged_holder() == holder);
         assert_eq!(
             of(other).count(),
             4,
             "the other holder's records are all there"
         );
+        // Every loss is the walker's own, and named so.
+        let lost: u64 = records
+            .iter()
+            .filter(|e| e.kind == AuditKind::Lost)
+            .inspect(|e| assert_eq!(e.lost_holder(), Some(walker), "{e:?}"))
+            .map(|e| e.resource_id)
+            .sum();
+        assert_eq!(lost, log.dropped());
+        // The refusals of handles that named nothing are one record per call and reason, with
+        // their handle range; the wrong-resource ones are one record per resource, and the
+        // walker's budget, not anyone else's, makes room for them.
         let walk: alloc::vec::Vec<&AuditEvent> = of(walker).collect();
-        assert_eq!(walk.len(), FAMILIES.len() * ERRORS.len());
-        assert!(walk.iter().all(|e| e.flags == AUDIT_FLAG_REPEATS));
-        let counted: u64 = walk.iter().map(|e| u64::from(e.count)).sum();
-        assert_eq!(counted, walked, "every refusal is counted once");
+        assert!(walk.len() <= AUDIT_HOLDER_BUDGET);
+        for family in FAMILIES {
+            let ranges: alloc::vec::Vec<&&AuditEvent> = walk
+                .iter()
+                .filter(|e| e.class == family && e.flags & AUDIT_FLAG_HANDLE_RANGE != 0)
+                .collect();
+            assert!(ranges.len() <= 2, "{family:?}: {ranges:?}");
+        }
+        let unresolved = walk
+            .iter()
+            .find(|e| e.outcome == AuditOutcome::denied(CapabilityError::InvalidHandle))
+            .expect("an invalid-handle run survives");
+        assert_eq!(
+            unresolved.flags,
+            AUDIT_FLAG_REPEATS | AUDIT_FLAG_HANDLE_RANGE
+        );
+        assert!(unresolved.resource_id > unresolved.handle, "{unresolved:?}");
     }
 
-    /// More kinds of refusal than the budget: the newest unread one counts the rest, and no
-    /// unread record is pushed out.
+    /// #504 M1: a holder at its budget cannot hide an allowed use of another target, least of
+    /// all one that changes authority, inside a record naming something else.
     #[test]
-    fn refusals_past_the_budget_fold_into_the_newest_and_take_no_sequence() {
+    fn a_use_past_the_budget_is_never_hidden_in_a_record_of_another_target() {
+        let use_of = |class, id, rights| {
+            crate::audit::event_for(
+                0,
+                HolderId(2),
+                ResourceRef {
+                    class,
+                    id,
+                    instance_generation: 0,
+                },
+                rights,
+                CapabilityHandle::new(1, 1),
+                0,
+                Ok(()),
+            )
+        };
+        let mut log = BoundedAuditLog::<256>::new();
+        log.record(use_event(3));
+        for id in 0..AUDIT_HOLDER_BUDGET as u64 {
+            log.record(use_of(ResourceClass::PersistentObject, id, Rights::READ));
+        }
+        let first_of_holder = 2;
+        for (class, id, rights) in [
+            (ResourceClass::ProcessControl, 777, Rights::TERMINATE),
+            (ResourceClass::IpcEndpoint, 999, Rights::WRITE),
+        ] {
+            let Recorded::Stored(seq) = log.record_event(use_of(class, id, rights)) else {
+                panic!("{class:?} was merged");
+            };
+            let kept = log.get(seq).unwrap();
+            assert_eq!((kept.class, kept.resource_id, kept.flags), (class, id, 0));
+        }
+        // Room came from the holder's own oldest records, a loss that names it.
+        let mut buf = [AuditEvent::EMPTY; 2];
+        log.read_from(1, &mut buf);
+        assert_eq!(buf[0].sequence, 1, "holder 3's record is kept");
+        assert_eq!(
+            buf[1],
+            AuditEvent::lost_by(first_of_holder, 2, HolderId(2), 0)
+        );
+        // A repeat of a target it already has unread is counted there instead.
+        let again = use_of(ResourceClass::PersistentObject, 40, Rights::READ);
+        let Recorded::Merged(seq) = log.record_event(again) else {
+            panic!("a use of the same target is folded");
+        };
+        assert_eq!(log.get(seq).unwrap().resource_id, 40);
+        assert_eq!(log.get(seq).unwrap().flags, AUDIT_FLAG_FOLDED);
+        // ... but never a use that changes authority.
+        let delegate = use_of(ResourceClass::PersistentObject, 41, Rights::DELEGATE);
+        log.record(delegate);
+        log.record(use_of(ResourceClass::PersistentObject, 42, Rights::WRITE));
+        assert!(matches!(log.record_event(delegate), Recorded::Stored(_)));
+    }
+
+    /// #504 M2: a dummy refusal does not hide the probe of a real resource after it.
+    #[test]
+    fn a_refusal_of_another_resource_is_its_own_record() {
+        let mut log = BoundedAuditLog::<64>::new();
+        let wrong = CapabilityError::WrongResource;
+        log.record(refusal(2, ResourceClass::PersistentObject, 1, wrong));
+        let probe = refusal(2, ResourceClass::PersistentObject, 0x4D_0001, wrong);
+        assert_eq!(log.record_event(probe), Recorded::Stored(2));
+        assert_eq!(log.get(2).unwrap().resource_id, 0x4D_0001);
+        assert_eq!(log.record_event(probe), Recorded::Merged(2));
+        // Handles that named nothing collapse, keeping the first and last tried.
+        let mut log = BoundedAuditLog::<64>::new();
+        for slot in 3..103u64 {
+            log.record(refusal(
+                2,
+                ResourceClass::Console,
+                slot,
+                CapabilityError::InvalidHandle,
+            ));
+        }
+        let run = log.get(1).unwrap();
+        assert_eq!(log.next_sequence(), 2);
+        assert_eq!(run.count, 100);
+        assert_eq!(run.flags, AUDIT_FLAG_REPEATS | AUDIT_FLAG_HANDLE_RANGE);
+        assert_eq!(run.handle, CapabilityHandle::new(3, 1).encode());
+        assert_eq!(run.resource_id, CapabilityHandle::new(102, 1).encode());
+    }
+
+    /// #504 M3: a row and its six children, flooding beside five busy rows, cannot push out a
+    /// quiet row's unread records; every loss is reported, and names a busy holder.
+    #[test]
+    fn a_row_and_its_children_cannot_push_out_a_quiet_rows_records() {
+        let mut log = BoundedAuditLog::<256>::new();
+        let quiet_row = 400;
+        for slot in 0..3 {
+            log.record_event_as(grant_to(40, slot), quiet_row);
+        }
+        for round in 0..300u64 {
+            for row in 0..5u64 {
+                log.record_event_as(grant_to(100 + row, round), 1000 + row);
+            }
+            // The row's instance (pid 200) and its six spawned children, one budget.
+            for pid in 200..207u64 {
+                log.record_event_as(grant_to(pid, round), 300);
+            }
+        }
+        for seq in 1..=3 {
+            assert_eq!(log.get(seq).unwrap().subject, HolderId(40), "seq {seq}");
+        }
+        assert!(log.held_by_principal(300, false) <= AUDIT_HOLDER_BUDGET);
+        let records = read_all(&log);
+        let mut next = 1;
+        for event in &records {
+            assert_eq!(event.sequence, next);
+            if event.kind == AuditKind::Lost {
+                assert_ne!(event.lost_holder(), Some(HolderId(40)));
+                next += event.resource_id;
+            } else {
+                next += 1;
+            }
+        }
+        assert_eq!(next, log.next_sequence());
+        let held = records.iter().filter(|e| e.kind != AuditKind::Lost).count() as u64;
+        assert_eq!(
+            held + log.dropped(),
+            log.next_sequence() - 1,
+            "counts exact"
+        );
+    }
+
+    /// More kinds of refusal than the budget: each is its own record, and the holder's own
+    /// oldest makes room, a loss that names it; another holder is unaffected.
+    #[test]
+    fn refusals_past_the_budget_push_out_the_holders_own_oldest() {
         let mut log = BoundedAuditLog::<16>::with_budgets(4, 2);
         log.record(use_event(1));
         for (index, class) in FAMILIES.into_iter().enumerate() {
@@ -1302,46 +1569,40 @@ mod tests {
                 log.record(refusal(2, class, index as u64, error));
             }
         }
-        // Holder 2 stored its first four kinds; the other eleven are counted into the fourth.
         assert_eq!(log.held_by(HolderId(2)), 4);
-        assert_eq!(log.next_sequence(), 6);
-        assert_eq!(log.dropped(), 0);
-        let newest = log.get(5).unwrap();
-        assert_eq!(newest.flags, AUDIT_FLAG_FOLDED);
-        assert_eq!(newest.count, 1 + 11);
+        assert_eq!(log.next_sequence(), 17);
+        assert_eq!(log.dropped(), 11);
         let records = read_all(&log);
-        assert_eq!(records.len(), 5);
-        let total: u32 = records[1..].iter().map(|e| e.count.max(1)).sum();
-        assert_eq!(total, 15);
-        // A repeat of a kind the holder already has unread still goes to that record.
-        log.record(refusal(2, FAMILIES[0], 0, ERRORS[0]));
-        assert_eq!(log.get(2).unwrap().count, 2);
-        assert_eq!(log.get(2).unwrap().flags, AUDIT_FLAG_REPEATS);
-        // Another holder below its budget is unaffected.
-        assert_eq!(log.record_event(use_event(3)), Recorded::Stored(6));
+        assert_eq!(records[0].sequence, 1, "holder 1's record is kept");
+        assert_eq!(records[1], AuditEvent::lost_by(2, 11, HolderId(2), 0));
+        // A repeat of a kind the holder still has unread goes to that record.
+        log.record(refusal(2, FAMILIES[4], 4, ERRORS[2]));
+        assert_eq!(log.get(16).unwrap().count, 2);
+        assert_eq!(log.get(16).unwrap().flags, AUDIT_FLAG_REPEATS);
+        assert_eq!(log.record_event(use_event(3)), Recorded::Stored(17));
     }
 
-    /// #504: an app's distinct allowed uses past its budget are counted into its newest one,
-    /// and its refusals into its newest refusal, each kind apart.
+    /// #504: past its budget an app's allowed uses of a target it has unread are counted
+    /// there; refusals are not folded at all.
     #[test]
-    fn allowed_uses_past_the_budget_fold_apart_from_refusals() {
+    fn allowed_uses_past_the_budget_fold_only_into_the_same_target() {
         let mut log = BoundedAuditLog::<16>::with_budgets(3, 2);
         log.record(allowed_use(2, 0));
         log.record(refusal(2, FAMILIES[0], 0, ERRORS[0]));
         log.record(allowed_use(2, 1));
+        // `allowed_use` names object 1 whatever the handle: one target.
         for slot in 2..6 {
             assert_eq!(log.record_event(allowed_use(2, slot)), Recorded::Merged(3));
         }
-        assert_eq!(
+        assert!(matches!(
             log.record_event(refusal(2, FAMILIES[1], 0, ERRORS[0])),
-            Recorded::Merged(2)
-        );
+            Recorded::Stored(4)
+        ));
         assert_eq!(
             (log.get(3).unwrap().count, log.get(3).unwrap().flags),
             (5, AUDIT_FLAG_FOLDED)
         );
-        assert_eq!(log.get(2).unwrap().count, 2);
-        assert_eq!(log.dropped(), 0);
+        assert_eq!(log.dropped(), 1);
         // A read of this log is never folded: it keeps its own merge rule.
         let read = crate::audit::event_for(
             0,
@@ -1356,7 +1617,7 @@ mod tests {
             0,
             Ok(()),
         );
-        assert_eq!(log.record_event(read), Recorded::Stored(4));
+        assert_eq!(log.record_event(read), Recorded::Stored(5));
     }
 
     /// What a reader has been handed is never changed; a holder at its budget makes room by
@@ -1378,14 +1639,17 @@ mod tests {
             log.record_event(refusal(2, FAMILIES[2], 0, ERRORS[0])),
             Recorded::Stored(4)
         );
-        // Now both of its records are unread: a new kind folds.
-        assert_eq!(
-            log.record_event(refusal(2, FAMILIES[3], 0, ERRORS[0])),
-            Recorded::Merged(4)
-        );
+        // Read records made all the room so far: nothing the reader has not seen is gone.
         let mut buf = [AuditEvent::EMPTY; 4];
         let (count, _) = log.read_from(3, &mut buf);
         assert!(buf[..count].iter().all(|e| e.kind != AuditKind::Lost));
+        // Now both of its records are unread: a new kind pushes out its oldest, reported.
+        assert_eq!(
+            log.record_event(refusal(2, FAMILIES[3], 0, ERRORS[0])),
+            Recorded::Stored(5)
+        );
+        log.read_from(3, &mut buf);
+        assert_eq!(buf[0], AuditEvent::lost_by(3, 1, HolderId(2), 0));
     }
 
     #[test]
@@ -1414,23 +1678,20 @@ mod tests {
     /// A lost run names its holder only when every record in it is noted as that holder's.
     #[test]
     fn a_lost_run_names_its_holder_only_when_it_was_all_that_holders() {
-        // Two holders' unread records aged out of a full log: one run, no single holder.
-        let mut log = BoundedAuditLog::<4>::with_holder_budget(4);
-        for slot in 0..2 {
-            log.record(allowed_use(1, slot));
-        }
-        for slot in 0..2 {
-            log.record(allowed_use(2, slot));
-        }
-        for slot in 0..2 {
-            log.record(allowed_use(3, slot));
-        }
+        // Two holders of one principal at its budget each lose their own oldest: one run of
+        // two holders' records names neither.
+        let mut log = BoundedAuditLog::<8>::with_holder_budget(2);
+        log.record_event_as(grant_to(1, 0), 50);
+        log.record_event_as(grant_to(2, 0), 50);
+        log.record_event_as(grant_to(2, 1), 50);
         let mut buf = [AuditEvent::EMPTY; 1];
         log.read_from(1, &mut buf);
-        assert_eq!(buf[0], AuditEvent::lost_by(1, 2, HolderId(1), 0));
-        log.record(allowed_use(3, 2));
+        assert_eq!(buf[0].sequence, 1);
+        log.read_from(2, &mut buf);
+        assert_eq!(buf[0], AuditEvent::lost_by(2, 1, HolderId(2), 0));
+        log.record_event_as(grant_to(1, 1), 50);
         log.read_from(1, &mut buf);
-        assert_eq!(buf[0], AuditEvent::lost(1, 3), "holders 1 and 2");
+        assert_eq!(buf[0], AuditEvent::lost(1, 2), "holders 1 and 2");
         // Records never stored name nobody.
         let mut log = BoundedAuditLog::<8>::new();
         log.record_lost(2);

@@ -192,6 +192,34 @@ fn the_index_is_written_every_few_drains_while_records_come() {
         .unwrap());
 }
 
+/// #478 M4: an audit service restarted mid-boot still files a running program's refusals:
+/// the map of running programs is rebuilt from the boot's launch records in the chain, and the
+/// count of unfiled refusals is kept with the index.
+#[test]
+fn a_restarted_service_still_files_a_running_programs_refusals() {
+    use crate::ledger::tests::{denied_use, launch};
+    use clean_slate_capability::{CapabilityError, ResourceClass};
+    let hostile = clean_slate_native_abi::spawn::app_with_program(SHELL, 2);
+    let mut sys = store_kernel();
+    let mut first = Service::boot(&mut sys);
+    let unfiled = denied_use(8, 1, ResourceClass::Console, CapabilityError::InvalidHandle);
+    first.drain(&mut sys, &[launch(9, hostile), unfiled], true);
+    assert_eq!(first.index.unfiled, 1);
+    // The service restarts within the boot: no `begin_boot`, the index at the chain's head.
+    let (chain, _) = AuditStore::open(&mut sys, DIRECTORY).expect("chain");
+    let mut index = LedgerIndex::new();
+    let (_, source) = LedgerStore::open(&mut sys, DIRECTORY, chain.header(), &mut index).unwrap();
+    assert_eq!(source, LedgerSource::Index);
+    assert_eq!(index.unfiled, 1, "the count is kept with the index");
+    index.apply(
+        &denied_use(9, 2, ResourceClass::Console, CapabilityError::InvalidHandle),
+        0,
+        chain.header().boot,
+    );
+    assert_eq!(index.app(hostile).unwrap().refusals()[0].count, 1);
+    assert_eq!(index.unfiled, 1);
+}
+
 /// #478: a store written before program identity (a version 1 index, records with zero bytes
 /// where the program number now is), as the audit service of that time left it after one drain
 /// of [`boot_one_records`]. Both files are that service's bytes, kept in `fixtures/`.

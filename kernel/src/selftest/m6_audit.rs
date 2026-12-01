@@ -200,7 +200,7 @@ fn validate_auditor_report(report: &M6FixtureBootstrap) -> Result<(), &'static s
         grant.sequence, denial.sequence, merged.sequence, merged.count
     ));
     kernel_log_fmt(format_args!(
-        "[M6.7] reader told flood seq={} actor={} count={} flags={} records={}\n",
+        "[M6.7] reader told flood seq={} actor={} count={} repeats={} records={}\n",
         flood.sequence,
         flood.actor.0,
         flood.count,
@@ -228,7 +228,7 @@ fn validate_auditor_report(report: &M6FixtureBootstrap) -> Result<(), &'static s
         || flood.actor != HolderId(PREDICTED_INTRUDER_PID)
         || flood.is_allowed()
         || u64::from(flood.count) != INTRUDER_DENIALS
-        || flood.flags != AUDIT_FLAG_REPEATS
+        || flood.flags & AUDIT_FLAG_REPEATS == 0
     {
         return Err("auditor's flood record does not count every one of the intruder's denials");
     }

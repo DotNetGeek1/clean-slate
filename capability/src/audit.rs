@@ -226,8 +226,9 @@ impl NetDestination {
 ///
 /// `program` (#478) is the spawned native program the charged holder is, as the kernel's spawn
 /// record names it (the program number of `clean_slate_native_abi::spawn`), or 0 for a manifest
-/// row's instance, a Linux process or the kernel. Records written before it existed have 0
-/// there (the bytes were padding, always zero), so an old record reads as "no program".
+/// row's instance, a Linux process or the kernel. `flags` takes the first of the three bytes
+/// that were padding before #478/#504 and `program` the last two; they were always zero, so a
+/// record written before reads as "no flags, no program".
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AuditEvent {
@@ -252,11 +253,16 @@ pub struct AuditEvent {
 /// Those may have named other handles or resources: the record keeps the first one's, and its
 /// time.
 pub const AUDIT_FLAG_REPEATS: u8 = 1 << 0;
-/// #504: the holder had its ring budget of unread records, and its refusals that matched none
-/// of them were counted into this one, its newest refusal (or, on an allowed use, its allowed
-/// uses into its newest allowed use), rather than pushing out its older records: `count`
-/// includes them, whatever their operation or reason.
+/// #504: the holder was at its ring budget, and later allowed uses of this record's very target
+/// (class, resource, rights; another handle perhaps) were counted into it rather than pushing
+/// out its older records: `count` includes them.
 pub const AUDIT_FLAG_FOLDED: u8 = 1 << 1;
+/// #504: with [`AUDIT_FLAG_REPEATS`], the refusals named no live capability (invalid or stale
+/// handles); `handle` is the first handle tried and `resource_id` the last.
+pub const AUDIT_FLAG_HANDLE_RANGE: u8 = 1 << 2;
+/// #478: the kernel's launch record of a spawned program (a grant to the child) or its end
+/// record (a revoke of it), both carrying the child's app word in `handle`.
+pub const AUDIT_FLAG_LAUNCH: u8 = 1 << 3;
 
 /// On-wire audit result: a `CapabilityError` code when denied, a [`PolicyRefusal`] code
 /// when refused.
@@ -554,6 +560,10 @@ pub fn format_audit_line(event: &AuditEvent, f: &mut impl core::fmt::Write) -> c
         AUDIT_FLAG_REPEATS => f.write_str(" summary=repeats")?,
         AUDIT_FLAG_FOLDED => f.write_str(" summary=folded")?,
         _ => f.write_str(" summary=repeats,folded")?,
+    }
+    if event.flags & AUDIT_FLAG_HANDLE_RANGE != 0 {
+        f.write_str(" last-handle=")?;
+        write_u64(event.resource_id, f)?;
     }
     if event.program != 0 {
         f.write_str(" program=")?;

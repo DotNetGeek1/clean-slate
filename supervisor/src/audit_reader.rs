@@ -41,7 +41,7 @@ use clean_slate_capability::access::{
 use clean_slate_capability::{
     AccessRecord, AuditEvent, AuditKind, AuditOutcome, CapabilityError, HolderId, NetAccessPhase,
     NetDestination, PolicyRefusal, ResourceClass, Rights, AUDIT_EVENT_SIZE_BYTES,
-    AUDIT_FLAG_FOLDED, AUDIT_FLAG_REPEATS,
+    AUDIT_FLAG_FOLDED, AUDIT_FLAG_HANDLE_RANGE, AUDIT_FLAG_REPEATS,
 };
 use clean_slate_native_abi::object::FileAccess;
 use clean_slate_service_fixtures::native_programs::program_by_id;
@@ -103,6 +103,8 @@ pub struct AuditRecord {
     pub actor: u64,
     pub subject: u64,
     pub resource_id: u64,
+    /// The capability handle the use named (#504: the first of a summarised run's range).
+    pub handle: u64,
     pub class: u8,
     pub kind: u8,
     pub outcome: AuditOutcome,
@@ -179,6 +181,7 @@ impl AuditRecord {
             actor: word(offset_of!(AuditEvent, actor)),
             subject: word(offset_of!(AuditEvent, subject)),
             resource_id: word(offset_of!(AuditEvent, resource_id)),
+            handle: word(offset_of!(AuditEvent, handle)),
             class: bytes[offset_of!(AuditEvent, class)],
             kind: bytes[offset_of!(AuditEvent, kind)],
             outcome: AuditOutcome {
@@ -483,6 +486,10 @@ impl fmt::Display for SummaryLine<'_> {
             write!(f, " n={}", record.refusals())?;
             if record.flags & AUDIT_FLAG_FOLDED != 0 {
                 f.write_str(" folded")?;
+            }
+            // #504: a run of handles that named nothing, first to last.
+            if record.flags & AUDIT_FLAG_HANDLE_RANGE != 0 {
+                write!(f, " h={:#x}..{:#x}", record.handle, record.resource_id)?;
             }
         }
         write_program(f, record.program)
@@ -921,6 +928,7 @@ mod tests {
                 class: ResourceClass::Audit as u8,
                 kind: AuditKind::Delegate as u8,
                 outcome: AuditOutcome::refused(PolicyRefusal::TargetNotLive),
+                handle: 0,
                 flags: AUDIT_FLAG_FOLDED,
                 program: 0x0203,
                 count: 0x0405_0607,
@@ -1115,6 +1123,13 @@ mod tests {
         );
         assert_eq!(summary.summarised, 1310);
         assert_eq!(summary.denied, 4);
+        // A walk of handles that named nothing shows its range.
+        let mut walk = denied(20, 9).with_program(2).with_count(208);
+        walk.flags = AUDIT_FLAG_REPEATS | AUDIT_FLAG_HANDLE_RANGE;
+        walk.handle = 0x1_0001;
+        walk.resource_id = 0x1_00ff;
+        let line = record_line_of(&SummaryLine(&AuditRecord::decode(&bytes_of(&walk))));
+        assert_eq!(line, "[ADT ] #20 n=208 h=0x10001..0x100ff prog=hostile");
         // The widest summary line still fits one message.
         let mut widest = denied(9_999_999_999, 9).with_count(u32::MAX as usize);
         widest.flags = AUDIT_FLAG_REPEATS | AUDIT_FLAG_FOLDED;
@@ -1266,6 +1281,7 @@ mod tests {
                             class,
                             kind,
                             outcome,
+                            handle: 0,
                             flags: 0,
                             program: 0,
                             count: 0,
@@ -1532,6 +1548,7 @@ mod tests {
                     class: ResourceClass::PersistentObject as u8,
                     kind: AuditKind::Access as u8,
                     outcome: AuditOutcome::denied(CapabilityError::WrongResource),
+                    handle: 0,
                     flags: 0,
                     program: 0,
                     count: 0,

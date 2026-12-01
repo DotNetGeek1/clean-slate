@@ -200,7 +200,7 @@ pub fn pick_app(word: &str, names: &Names) -> Result<u64, String> {
         several => match names.own.filter(|own| several.contains(own)) {
             Some(own) => Ok(own),
             None => {
-                let ids: Vec<String> = several.iter().map(|app| format!("{app:#x}")).collect();
+                let ids: Vec<String> = several.iter().map(|&app| app_id(app)).collect();
                 Err(format!("{word} names {}; give the id", ids.join(" ")))
             }
         },

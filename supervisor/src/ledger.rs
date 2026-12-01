@@ -37,7 +37,7 @@ use core::mem::offset_of;
 use clean_slate_capability::access::{net_name_chunk_bytes, NetCloseBytes, NetLookup};
 use clean_slate_capability::{
     AccessRecord, AuditEvent, AuditKind, AuditOutcome, NetAccessPhase, NetDestination,
-    NetTransport, PolicyRefusal, ResourceClass, AUDIT_EVENT_SIZE_BYTES,
+    NetTransport, PolicyRefusal, ResourceClass, AUDIT_EVENT_SIZE_BYTES, AUDIT_FLAG_LAUNCH,
 };
 use clean_slate_native_abi::ledger::{
     AppRow, DestinationRow, FileRow, RefusalRow, Seen, LEDGER_LOOKUP_NAME_BYTES,
@@ -543,12 +543,16 @@ pub struct LedgerIndex {
     /// Slots changed since [`Self::take_dirty`] last ran.
     dirty: u32,
     pending: Option<PendingLookup>,
-    /// The spawned programs of boot `programs_boot` the kernel's launch records named, as
-    /// (pid, app word), oldest replaced first: a program's capability refusals name only its
-    /// pid. Pids are not reused within a boot; the map starts again with each boot's records.
+    /// The running spawned programs of boot `programs_boot`, from the kernel's launch and end
+    /// records, as (pid, app word); (0, 0) is a free entry. A program's capability refusals
+    /// name only its pid and program number. Pids are not reused within a boot; the map
+    /// starts again with each boot's records.
     programs: [(u64, u64); LEDGER_PROGRAM_PIDS],
     next_program: usize,
     programs_boot: u64,
+    /// Spawned programs' refusals that could not be filed: no launch record named their pid
+    /// (#478). Kept with the index, so the omission stays visible.
+    pub unfiled: u64,
 }
 
 const _: () = assert!(LEDGER_MAX_APPS <= 32);
@@ -570,6 +574,7 @@ impl LedgerIndex {
             programs: [(0, 0); LEDGER_PROGRAM_PIDS],
             next_program: 0,
             programs_boot: 0,
+            unfiled: 0,
         }
     }
 
@@ -583,9 +588,8 @@ impl LedgerIndex {
         self.app_count = 0;
         self.apps_rolled = 0;
         self.pending = None;
-        self.programs = [(0, 0); LEDGER_PROGRAM_PIDS];
-        self.next_program = 0;
-        self.programs_boot = 0;
+        self.forget_programs();
+        self.unfiled = 0;
         self.dirty = (1u64 << LEDGER_MAX_APPS).wrapping_sub(1) as u32;
     }
 
@@ -686,14 +690,7 @@ impl LedgerIndex {
             self.add_refusal(app, refusal, 1, at);
             return;
         }
-        if boot != self.programs_boot {
-            self.programs = [(0, 0); LEDGER_PROGRAM_PIDS];
-            self.next_program = 0;
-            self.programs_boot = boot;
-        }
-        if let Some((pid, app)) = program_launch(event) {
-            self.programs[self.next_program] = (pid, app);
-            self.next_program = (self.next_program + 1) % LEDGER_PROGRAM_PIDS;
+        if self.note_program(event, boot) {
             return;
         }
         if let Some((pid, refusal, count)) = capability_refusal(event) {
@@ -702,10 +699,52 @@ impl LedgerIndex {
                 .iter()
                 .find(|(known, app)| *known == pid && *app != 0)
                 .map(|(_, app)| *app);
-            if let Some(app) = app {
-                self.add_refusal(app, refusal, count, at);
+            match app {
+                Some(app) => self.add_refusal(app, refusal, count, at),
+                // #478: a program's refusal with no launch record to file it by is counted.
+                None => self.unfiled = self.unfiled.saturating_add(count),
             }
         }
+    }
+
+    /// Follows the kernel's launch and end records of boot `boot` (#478): a launch maps the
+    /// child's pid to its app word, an end forgets it. Returns whether `event` was one.
+    /// Children alive at once are bounded by the kernel (`MAX_NATIVE_CHILDREN`, 6), well under
+    /// [`LEDGER_PROGRAM_PIDS`], so a running program's entry is never pushed out while the
+    /// kernel's end records arrive; were they missing, the entry launched longest ago goes.
+    pub fn note_program(&mut self, event: &[u8; AUDIT_EVENT_SIZE_BYTES], boot: u64) -> bool {
+        if boot != self.programs_boot {
+            self.programs = [(0, 0); LEDGER_PROGRAM_PIDS];
+            self.next_program = 0;
+            self.programs_boot = boot;
+        }
+        let Some((pid, app, launched)) = program_launch(event) else {
+            return false;
+        };
+        if !launched {
+            for entry in &mut self.programs {
+                if entry.0 == pid {
+                    *entry = (0, 0);
+                }
+            }
+            return true;
+        }
+        let slot = self
+            .programs
+            .iter()
+            .position(|(known, _)| *known == pid || *known == 0)
+            .unwrap_or(self.next_program);
+        self.programs[slot] = (pid, app);
+        self.next_program = (slot + 1) % LEDGER_PROGRAM_PIDS;
+        true
+    }
+
+    /// Forgets the running programs, before [`Self::note_program`] reads a boot's records
+    /// again (a restarted audit service, #478).
+    pub fn forget_programs(&mut self) {
+        self.programs = [(0, 0); LEDGER_PROGRAM_PIDS];
+        self.next_program = 0;
+        self.programs_boot = 0;
     }
 
     /// Adds the `records` of one drain that `keep` kept, as the store appended them in boot
@@ -924,20 +963,24 @@ fn program_of(event: &[u8; AUDIT_EVENT_SIZE_BYTES]) -> u16 {
     u16::from_le_bytes([event[at], event[at + 1]])
 }
 
-/// The kernel's launch record of a spawned program (#478): a grant by the kernel naming the
-/// child process, stamped with the child's program, its app word in `handle`. `(pid, app)`.
-fn program_launch(event: &[u8; AUDIT_EVENT_SIZE_BYTES]) -> Option<(u64, u64)> {
+/// The kernel's launch or end record of a spawned program (#478): marked
+/// [`AUDIT_FLAG_LAUNCH`], a grant (launch) or revoke (end) by the kernel naming the child
+/// process, stamped with the child's program, its app word in `handle`.
+/// `(pid, app, launched)`.
+fn program_launch(event: &[u8; AUDIT_EVENT_SIZE_BYTES]) -> Option<(u64, u64, bool)> {
     let record = AuditRecord::decode(event);
     let program = program_of(event);
     let app = word(event, offset_of!(AuditEvent, handle));
-    let launch = record.kind == AuditKind::Grant as u8
+    let launched = record.kind == AuditKind::Grant as u8;
+    let marked = record.flags & AUDIT_FLAG_LAUNCH != 0
+        && (launched || record.kind == AuditKind::Revoke as u8)
         && record.actor == 0
         && record.class == ResourceClass::ProcessControl as u8
         && record.outcome == AuditOutcome::allowed()
         && record.subject == record.resource_id
         && program != 0
         && app_program(app) == program;
-    launch.then_some((record.subject, app))
+    marked.then_some((record.subject, app, launched))
 }
 
 /// A denied or refused use by a spawned program (#478), other than the privacy ledger's own
@@ -979,7 +1022,8 @@ fn capability_refusal(event: &[u8; AUDIT_EVENT_SIZE_BYTES]) -> Option<(u64, Refu
 /// | 24 | `records`: records of that segment it has read |
 /// | 32 | `apps_rolled` |
 /// | 40 | `app_count` |
-/// | 48 | zero |
+/// | 48 | `unfiled`: spawned programs' refusals that could not be filed (#478) |
+/// | 56 | zero |
 /// | 64 | `head`: the chain hash of the last record read |
 /// | 96 | zero |
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -988,6 +1032,8 @@ pub struct LedgerHeader {
     pub records: u64,
     pub apps_rolled: u64,
     pub app_count: u64,
+    /// [`LedgerIndex::unfiled`] (#478); 0 in an index written before it existed.
+    pub unfiled: u64,
     pub head: ChainHash,
 }
 
@@ -1000,6 +1046,7 @@ impl LedgerHeader {
         put(&mut bytes, 24, self.records);
         put(&mut bytes, 32, self.apps_rolled);
         put(&mut bytes, 40, self.app_count);
+        put(&mut bytes, 48, self.unfiled);
         bytes[64..96].copy_from_slice(&self.head);
         bytes
     }
@@ -1008,7 +1055,7 @@ impl LedgerHeader {
         let version = get(bytes, 8);
         if bytes[..8] != LEDGER_INDEX_MAGIC
             || !(LEDGER_INDEX_OLDEST_VERSION..=LEDGER_INDEX_VERSION).contains(&version)
-            || bytes[48..64].iter().any(|&b| b != 0)
+            || bytes[56..64].iter().any(|&b| b != 0)
             || bytes[96..].iter().any(|&b| b != 0)
         {
             return None;
@@ -1024,6 +1071,7 @@ impl LedgerHeader {
             records: get(bytes, 24),
             apps_rolled: get(bytes, 32),
             app_count,
+            unfiled: get(bytes, 48),
             head,
         })
     }

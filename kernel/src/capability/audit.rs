@@ -11,7 +11,7 @@ use clean_slate_capability::syscall_abi::SYSCALL_NR_CAP_AUDIT_READ;
 use clean_slate_capability::{
     event_for, format_audit_line, AuditEvent, AuditKind, BoundedAuditLog, CapabilityError,
     CapabilityHandle, HolderId, Recorded, ResourceClass, ResourceRef, Rights,
-    AUDIT_EVENT_SIZE_BYTES,
+    AUDIT_EVENT_SIZE_BYTES, AUDIT_FLAG_LAUNCH,
 };
 
 use super::{authorize_current, grant_root};
@@ -75,20 +75,49 @@ fn audit_timestamp_ns() -> u64 {
     crate::time::tsc_hz().map_or(0, |_| crate::time::monotonic_ns())
 }
 
+/// Marks a budget principal that is an app row, not a holder (pids stay far below it).
+const ROW_PRINCIPAL: u64 = 1 << 63;
+
+/// The ring budget a record counts against (#504): one per app row, shared by the row's
+/// instance and every process it spawned or forked (the app the kernel attests for the holder,
+/// `net_app::app_of_live`); the holder itself for a process of no row; the kernel's for the
+/// kernel's own records and for a program's launch and end records, which the program must not
+/// be able to push out.
+fn budget_principal(event: &AuditEvent) -> u64 {
+    let holder = event.charged_holder();
+    if holder == HolderId::KERNEL || event.flags & AUDIT_FLAG_LAUNCH != 0 {
+        return HolderId::KERNEL.0;
+    }
+    let app = crate::service::net_app::app_of_live(holder.0);
+    // An opaque app word (the self-test app) is no row: its `app_row` is itself, past u32.
+    let row = clean_slate_native_abi::spawn::app_row(app);
+    if row != 0 && row <= u64::from(u32::MAX) {
+        ROW_PRINCIPAL | row
+    } else {
+        holder.0
+    }
+}
+
 /// Records one security decision after it has been made (never affects the outcome).
 /// Every path that grants, derives, revokes, inherits or checks authority calls this
 /// (or [`record_decision`]); `audit_coverage` tests hold that.
 pub(crate) fn record(mut event: AuditEvent) {
     event.timestamp_ns = audit_timestamp_ns();
     // #478: a record charged to a spawned program names the program, from the kernel's spawn
-    // record alone.
+    // record alone. Only a program's own launch or end record, which the kernel writes with
+    // the program it names, keeps its number once the child is gone from the table.
     #[cfg(clean_slate_native_spawn)]
     {
-        event.program = crate::service::native_spawn::child_program(event.charged_holder().0);
+        let running = crate::service::native_spawn::child_program(event.charged_holder().0);
+        if running != 0 || event.flags & AUDIT_FLAG_LAUNCH == 0 {
+            event.program = running;
+        }
     }
+    let principal = budget_principal(&event);
     let class = event.class;
     let log = unsafe { audit_log_mut() };
-    let (Recorded::Stored(sequence) | Recorded::Merged(sequence)) = log.record_event(event);
+    let (Recorded::Stored(sequence) | Recorded::Merged(sequence)) =
+        log.record_event_as(event, principal);
     let echo = unsafe { *AUDIT_SERIAL_ECHO.get() };
     // Serial `[AUD ]` lines are for attribution proof (M6.7/M6.8 gates), not every
     // capability check — object-service polls would otherwise flood the log. A merged
@@ -331,8 +360,47 @@ mod tests {
         assert_eq!(count, 1);
         assert_eq!(out[0].kind, AuditKind::Authorize);
         assert_eq!((out[0].sequence, u64::from(out[0].count)), (first, total));
-        assert_eq!(out[0].flags, clean_slate_capability::AUDIT_FLAG_REPEATS);
+        // An invalid handle named nothing: the run keeps its handle range.
+        assert_eq!(
+            out[0].flags,
+            clean_slate_capability::AUDIT_FLAG_REPEATS
+                | clean_slate_capability::AUDIT_FLAG_HANDLE_RANGE
+        );
         assert_eq!(with_audit_log(|log| log.held_by(HolderId(47))), 1);
+    }
+
+    /// #478 M4: a program's launch record counts against the kernel's budget, so the program's
+    /// own flood (records no rule can merge) pushes out its own records, never its launch.
+    #[test]
+    fn a_programs_flood_cannot_push_out_its_launch_record() {
+        let child = HolderId(61);
+        let mut launch = AuditEvent::new(
+            AuditKind::Grant,
+            HolderId::KERNEL,
+            ResourceRef::process(child.0, 0),
+            Rights::empty(),
+        )
+        .with_subject(child);
+        launch.flags = AUDIT_FLAG_LAUNCH;
+        record(launch);
+        let launched = next_sequence() - 1;
+        for id in 0..(3 * AUDIT_HOLDER_BUDGET as u64) {
+            record(
+                AuditEvent::new(
+                    AuditKind::Grant,
+                    HolderId::KERNEL,
+                    ResourceRef::object(id),
+                    Rights::READ,
+                )
+                .with_subject(child),
+            );
+        }
+        let kept = with_audit_log(|log| log.get(launched)).expect("the launch record is kept");
+        assert_eq!(kept.flags, AUDIT_FLAG_LAUNCH);
+        assert_eq!(
+            with_audit_log(|log| log.held_by_principal(child.0, false)),
+            AUDIT_HOLDER_BUDGET
+        );
     }
 
     /// #504: a holder refusing more kinds of operation than its budget, between two reads,
@@ -385,18 +453,40 @@ mod tests {
             }
         }
         let next = next_sequence();
-        assert_eq!(next - first, AUDIT_HOLDER_BUDGET as u64);
         let witnessed = with_audit_log(|log| log.get(witness)).expect("the other holder's record");
         assert_eq!(witnessed.actor, other);
+        assert!(with_audit_log(|log| log.held_by(walker)) <= AUDIT_HOLDER_BUDGET);
         let mut out = [AuditEvent::EMPTY; AUDIT_RING_CAPACITY];
-        let (count, _) = with_audit_log(|log| log.read_from(first, &mut out));
+        let (count, through) = with_audit_log(|log| log.read_from(first, &mut out));
+        assert_eq!(through, next);
         let records = &out[..count];
-        assert!(records.iter().all(|event| event.kind != AuditKind::Lost));
-        let counted: u64 = records
+        // Every refusal is in a kept record's count, or in a record whose loss is reported,
+        // named as the walker's: none is anyone else's.
+        let mut accounted = 0u64;
+        for event in records {
+            if event.kind == AuditKind::Lost {
+                assert_eq!(event.lost_holder(), Some(walker));
+            } else {
+                assert_eq!(event.actor, walker);
+            }
+        }
+        let kept: u64 = records
             .iter()
-            .filter(|event| event.actor == walker)
+            .filter(|event| event.kind != AuditKind::Lost)
             .map(|event| u64::from(event.count.max(1)))
             .sum();
-        assert_eq!(counted, refused);
+        accounted += kept;
+        assert!(accounted <= refused);
+        let lost_records: u64 = records
+            .iter()
+            .filter(|event| event.kind == AuditKind::Lost)
+            .map(|event| event.resource_id)
+            .sum();
+        let kept_records = records.iter().filter(|e| e.kind != AuditKind::Lost).count() as u64;
+        assert_eq!(
+            kept_records + lost_records,
+            next - first,
+            "sequences all accounted"
+        );
     }
 }

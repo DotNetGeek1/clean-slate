@@ -23,9 +23,11 @@
 //! still running is torn down after it, with their children ([`teardown_children_of`]), and
 //! every record it would have read goes.
 
-use clean_slate_capability::{AuditEvent, AuditKind, HolderId, PolicyRefusal, ResourceRef, Rights};
+use clean_slate_capability::{
+    AuditEvent, AuditKind, HolderId, PolicyRefusal, ResourceRef, Rights, AUDIT_FLAG_LAUNCH,
+};
 use clean_slate_native_abi::spawn::{
-    app_row, app_with_program, validate_argv, ChildHandle, ChildStatus, SpawnGrants,
+    app_program, app_row, app_with_program, validate_argv, ChildHandle, ChildStatus, SpawnGrants,
     PROGRAM_NAME_MAX, SPAWN_ARGV_MAX_BYTES,
 };
 use clean_slate_service_fixtures::manifest::Grant;
@@ -118,7 +120,9 @@ pub(crate) fn refusal_event(
 /// The audit record of a started program (#478), like a service's launch record: the kernel
 /// granting the child process its launch, with the child's app word (its row and program) in
 /// `handle`, which a launch names no capability with. The audit service maps the child's pid to
-/// that app with it, so the ledger can file the program's capability refusals under it.
+/// that app with it, so the ledger can file the program's capability refusals under it. It
+/// carries [`AUDIT_FLAG_LAUNCH`], which also charges it to the kernel's ring budget, so the
+/// child cannot push it out with its own records.
 pub(crate) fn launch_event(pid: u64, app: u64) -> AuditEvent {
     let mut event = AuditEvent::new(
         AuditKind::Grant,
@@ -126,8 +130,19 @@ pub(crate) fn launch_event(pid: u64, app: u64) -> AuditEvent {
         ResourceRef::process(pid, 0),
         Rights::empty(),
     )
-    .with_subject(HolderId(pid));
+    .with_subject(HolderId(pid))
+    .with_program(app_program(app));
     event.handle = app;
+    event.flags = AUDIT_FLAG_LAUNCH;
+    event
+}
+
+/// The audit record of a started program's end (#478): the kernel revoking the child's launch,
+/// in the shape of [`launch_event`]. After it the audit service forgets the pid, so its map of
+/// running programs never needs to drop one that is still running.
+pub(crate) fn end_event(pid: u64, app: u64) -> AuditEvent {
+    let mut event = launch_event(pid, app);
+    event.kind = AuditKind::Revoke;
     event
 }
 
@@ -259,10 +274,23 @@ impl<W: Copy> ChildTable<W> {
     /// Removes every record whose parent is `parent` or one of its descendants, and writes the
     /// pids of those still running into `out` (parents before their children); returns how
     /// many. Each is torn down by the caller, and finds no record of its own left.
+    #[cfg(test)]
     pub(crate) fn take_descendants(
         &mut self,
         parent: u64,
         out: &mut [u64; MAX_NATIVE_CHILDREN],
+    ) -> usize {
+        let mut apps = [0u64; MAX_NATIVE_CHILDREN];
+        self.take_descendants_with_apps(parent, out, &mut apps)
+    }
+
+    /// [`Self::take_descendants`], also writing each running child's app word into `apps`
+    /// (#478: the kernel records each one's end).
+    pub(crate) fn take_descendants_with_apps(
+        &mut self,
+        parent: u64,
+        out: &mut [u64; MAX_NATIVE_CHILDREN],
+        apps: &mut [u64; MAX_NATIVE_CHILDREN],
     ) -> usize {
         let mut parents = [0u64; MAX_NATIVE_CHILDREN + 1];
         parents[0] = parent;
@@ -282,6 +310,7 @@ impl<W: Copy> ChildTable<W> {
                 *slot = None;
                 if record.status == ChildStatus::Running {
                     out[running] = record.handle.pid();
+                    apps[running] = record.app;
                     running += 1;
                     parents[parent_count] = record.handle.pid();
                     parent_count += 1;
@@ -368,10 +397,24 @@ mod kernel {
         without_interrupts(|| f(unsafe { &mut *CHILDREN.get() }))
     }
 
-    /// The app word of a running spawned child: its row and its program (#409: its file
-    /// accesses are that app's; #478).
+    /// The child being started, `(pid, app word)`, from the moment its pid exists until it is
+    /// in the table or rolled back (#478): the grants made to it on the way (its console line,
+    /// its instance grants) are its own records too.
+    static STARTING: GlobalCell<Option<(u64, u64)>> = GlobalCell::new(None);
+
+    fn set_starting(starting: Option<(u64, u64)>) {
+        without_interrupts(|| unsafe { *STARTING.get() = starting });
+    }
+
+    /// The app word of a running spawned child, or of the one being started: its row and its
+    /// program (#409: its file accesses are that app's; #478).
     pub(crate) fn child_app(pid: u64) -> Option<u64> {
-        with_children(|children| children.running_child(pid)).map(|(_, app)| app)
+        with_children(|children| children.running_child(pid))
+            .map(|(_, app)| app)
+            .or_else(|| {
+                without_interrupts(|| unsafe { *STARTING.get() })
+                    .and_then(|(starting, app)| (starting == pid).then_some(app))
+            })
     }
 
     /// The program number of `holder` when it is a running spawned child, else 0: what the
@@ -468,9 +511,12 @@ mod kernel {
             Some(allocator) => allocator,
             None => return STATUS_EAGAIN,
         };
-        let pid = match launch(allocator, program, requested, request.argv()) {
+        let child = child_app_for(app, program.id);
+        let launched = launch(allocator, program, requested, request.argv(), child);
+        let pid = match launched {
             Ok(pid) => pid,
             Err(message) => {
+                set_starting(None);
                 kernel_log_fmt(format_args!(
                     "[SPWN] start failed parent={caller} program={} err={message}\n",
                     program.name
@@ -480,7 +526,6 @@ mod kernel {
         };
         let (instance_grants, count) = instance_grants_for(requested);
         let controller = unsafe { service_lifecycle_controller_mut() };
-        let child = child_app_for(app, program.id);
         // Grants under the row (its policy); then the child's own app word, which replaces the
         // row the network client grant attributed, for a child with or without that grant.
         let granted = controller
@@ -490,6 +535,7 @@ mod kernel {
             with_children(|children| children.insert(caller, pid, requested, child))
                 .map_err(|_| "child table full")
         });
+        set_starting(None);
         match inserted {
             Ok(handle) => {
                 // Recorded once the table knows the child, so the record names its program.
@@ -525,6 +571,7 @@ mod kernel {
         program: &'static clean_slate_service_fixtures::native_programs::NativeProgram,
         grants: SpawnGrants,
         argv: &[u8],
+        app: u64,
     ) -> Result<u64, &'static str> {
         let controller = unsafe { service_lifecycle_controller_mut() };
         let slot = controller.allocate_scheduler_slot()?;
@@ -537,6 +584,8 @@ mod kernel {
             slot,
             program,
             |pid| {
+                // From here the child's records name it (#478), its console grant first.
+                set_starting(Some((pid, app)));
                 let console = if grants.contains(SpawnGrants::CONSOLE) {
                     unsafe { crate::ipc::endpoint_table_mut() }
                         .grant_console_capability_for_pid(pid)
@@ -621,13 +670,14 @@ mod kernel {
     /// The process `pid` ended through the exit trap or a fault: if it is a running child, its
     /// parent can now read how, and its bound wake is set.
     pub(crate) fn on_process_ended(pid: u64, status: ChildStatus) {
-        let Some(wake) = with_children(|children| {
-            let ended = children.running_child(pid).is_some();
+        let Some((app, wake)) = with_children(|children| {
+            let ended = children.running_child(pid).map(|(_, app)| app);
             let wake = children.record_end(pid, status);
-            ended.then_some(wake)
+            ended.map(|app| (app, wake))
         }) else {
             return;
         };
+        crate::capability::audit::record(end_event(pid, app));
         kernel_log_fmt(format_args!("[SPWN] child pid={pid} ended {status:?}\n"));
         if let Some((binding, bit)) = wake {
             work_set::signal(binding, bit);
@@ -643,14 +693,24 @@ mod kernel {
         allocator: &mut PageAllocator,
         kernel_root_frame: u64,
     ) {
-        if let Some((binding, bit)) =
-            with_children(|children| children.record_end(parent, ChildStatus::Stopped))
-        {
+        let (ended, wake) = with_children(|children| {
+            let ended = children.running_child(parent).map(|(_, app)| app);
+            (ended, children.record_end(parent, ChildStatus::Stopped))
+        });
+        if let Some(app) = ended {
+            crate::capability::audit::record(end_event(parent, app));
+        }
+        if let Some((binding, bit)) = wake {
             work_set::signal(binding, bit);
         }
         let mut pids = [0u64; MAX_NATIVE_CHILDREN];
-        let count = with_children(|children| children.take_descendants(parent, &mut pids));
-        for &pid in &pids[..count] {
+        let mut apps = [0u64; MAX_NATIVE_CHILDREN];
+        let count = with_children(|children| {
+            children.take_descendants_with_apps(parent, &mut pids, &mut apps)
+        });
+        for (&pid, &app) in pids[..count].iter().zip(&apps[..count]) {
+            // Taken from the table first, so its own teardown finds no record to end.
+            crate::capability::audit::record(end_event(pid, app));
             if teardown_process_by_id(
                 allocator,
                 kernel_root_frame,
@@ -817,6 +877,26 @@ mod tests {
         );
         assert_eq!((launch.subject, launch.resource_id), (HolderId(20), 20));
         assert_eq!(launch.handle, hostile);
+        assert_eq!((launch.flags, launch.program), (AUDIT_FLAG_LAUNCH, 2));
+        let end = end_event(20, hostile);
+        assert_eq!(
+            (end.kind, end.flags, end.handle),
+            (AuditKind::Revoke, AUDIT_FLAG_LAUNCH, hostile)
+        );
+        let mut table = ChildTable::<u8>::new();
+        table.insert(10, 20, SpawnGrants::SPAWN, hostile).unwrap();
+        table
+            .insert(20, 30, SpawnGrants::empty(), child_app_for(hostile, 1))
+            .unwrap();
+        let (mut pids, mut apps) = ([0; MAX_NATIVE_CHILDREN], [0; MAX_NATIVE_CHILDREN]);
+        assert_eq!(
+            table.take_descendants_with_apps(10, &mut pids, &mut apps),
+            2
+        );
+        assert_eq!(
+            (&pids[..2], &apps[..2]),
+            (&[20, 30][..], &[hostile, child_app_for(hostile, 1)][..])
+        );
         assert!(launch.is_allowed());
         let mut table = ChildTable::<u8>::new();
         table.insert(10, 20, SpawnGrants::CONSOLE, hostile).unwrap();

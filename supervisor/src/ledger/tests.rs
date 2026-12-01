@@ -333,6 +333,7 @@ fn a_summary_round_trips_through_its_block() {
 #[test]
 fn a_header_round_trips_and_junk_is_refused() {
     let header = LedgerHeader {
+        unfiled: 9,
         segment: 2,
         records: 40,
         apps_rolled: 1,
@@ -393,7 +394,7 @@ fn a_spawned_program_has_its_own_named_summary() {
 }
 
 /// The kernel's launch record of a program (as `native_spawn::launch_event` writes it).
-fn launch(pid: u64, app: u64) -> [u8; 64] {
+pub(crate) fn launch(pid: u64, app: u64) -> [u8; 64] {
     let mut event = AuditEvent::new(
         AuditKind::Grant,
         HolderId::KERNEL,
@@ -403,10 +404,72 @@ fn launch(pid: u64, app: u64) -> [u8; 64] {
     .with_subject(HolderId(pid))
     .with_program(clean_slate_native_abi::spawn::app_program(app));
     event.handle = app;
+    event.flags = clean_slate_capability::AUDIT_FLAG_LAUNCH;
     bytes_of(&event)
 }
 
-fn denied_use(pid: u64, program: u16, class: ResourceClass, error: CapabilityError) -> [u8; 64] {
+/// The kernel's end record of a program (`native_spawn::end_event`).
+pub(crate) fn ended(pid: u64, app: u64) -> [u8; 64] {
+    let mut event = launch(pid, app);
+    event[offset_of!(AuditEvent, kind)] = AuditKind::Revoke as u8;
+    event
+}
+
+/// #478 M4: a refusal no launch record names is counted unfiled, not lost silently; a
+/// record shaped like a launch but unmarked is not one.
+#[test]
+fn a_programs_refusal_without_its_launch_record_is_counted_unfiled() {
+    use clean_slate_native_abi::spawn::app_with_program;
+    let hostile = app_with_program(SHELL, 2);
+    let mut index = LedgerIndex::new();
+    let mut unmarked = launch(9, hostile);
+    unmarked[offset_of!(AuditEvent, flags)] = 0;
+    index.apply(&unmarked, 0, 1);
+    index.apply(
+        &denied_use(9, 2, ResourceClass::Console, CapabilityError::InvalidHandle),
+        0,
+        1,
+    );
+    assert!(index.apps().is_empty());
+    assert_eq!(index.unfiled, 1);
+}
+
+/// #478 M4: a program that starts and reaps many short programs cannot push its own entry
+/// out: an ended program's entry is freed, a running one's kept.
+#[test]
+fn ended_programs_free_their_entries_and_a_running_one_stays_filed() {
+    use clean_slate_native_abi::spawn::app_with_program;
+    let hostile = app_with_program(SHELL, 2);
+    let hello = app_with_program(SHELL, 1);
+    let mut index = LedgerIndex::new();
+    index.apply(&launch(9, hostile), 0, 1);
+    for pid in 100..(100 + 4 * LEDGER_PROGRAM_PIDS as u64) {
+        index.apply(&launch(pid, hello), 0, 1);
+        index.apply(&ended(pid, hello), 0, 1);
+    }
+    index.apply(
+        &denied_use(9, 2, ResourceClass::Console, CapabilityError::InvalidHandle),
+        0,
+        1,
+    );
+    assert_eq!(index.app(hostile).unwrap().refusals()[0].count, 1);
+    assert_eq!(index.unfiled, 0);
+    // After its end, the pid files nothing.
+    index.apply(&ended(9, hostile), 0, 1);
+    index.apply(
+        &denied_use(9, 2, ResourceClass::Console, CapabilityError::InvalidHandle),
+        0,
+        1,
+    );
+    assert_eq!(index.unfiled, 1);
+}
+
+pub(crate) fn denied_use(
+    pid: u64,
+    program: u16,
+    class: ResourceClass,
+    error: CapabilityError,
+) -> [u8; 64] {
     bytes_of(
         &AuditEvent::new(
             AuditKind::Authorize,
