@@ -318,6 +318,8 @@ const COVERAGE: &[(&str, &str, Coverage)] = &[
     ("service/port.rs", "kernel_client_send", Records),
     ("service/port.rs", "kernel_client_try_recv_event", Records),
     ("service/port.rs", "kernel_client_close", Records),
+    // #507: a refused paste report is recorded like any refused serve operation.
+    ("service/port.rs", "serve_check", Records),
     (
         "service/port.rs",
         "connection_port_key",

@@ -106,6 +106,13 @@ pub const PORT_OP_POST: u64 = 7;
 pub const PORT_OP_DISCONNECT: u64 = 8;
 pub const PORT_OP_BIND_WAKE: u64 = 9;
 pub const PORT_OP_BIND_EVENTS: u64 = 10;
+/// #507: the server of a live graphics port (the compositor) reports one clipboard paste for
+/// the privacy ledger: `rsi` its `GFX_SERVE` handle, `rdx` the pid that set the text, `r10`
+/// the pid that received it, `r8` the bytes (1..=16384), `r9` 0. Both pids must hold an open
+/// connection to that port. The kernel attests both apps and writes the record, charged to
+/// the receiver; it never sees the text. `EACCES` for anyone else or another class of port,
+/// or a pid that is not a client; `EINVAL` for a malformed report.
+pub const PORT_OP_REPORT_PASTE: u64 = 11;
 
 pub const PORT_SEND_WAIT: u64 = 1;
 pub const PORT_RECV_NONBLOCK: u64 = 1;

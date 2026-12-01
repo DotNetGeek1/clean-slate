@@ -191,3 +191,73 @@ fn the_index_is_written_every_few_drains_while_records_come() {
         .after_drain(&mut sys, &mut boot1.index, boot1.chain.header(), true)
         .unwrap());
 }
+
+/// Rewrites the index on disk in the version 1 layout (#410): the same header but version 1,
+/// and the app blocks alone, as a build from before #507 left it.
+fn downgrade_to_version_1(sys: &mut FakeKernel) {
+    use crate::ledger::LEDGER_INDEX_VERSION_1;
+    let entry = DIRECTORY.open(sys, LEDGER_INDEX_NAME).unwrap();
+    let mut header = [0u8; LEDGER_HEADER_BYTES];
+    entry.object.read_at(sys, 0, &mut header).unwrap();
+    let apps = LedgerHeader::decode(&header).unwrap().app_count as usize;
+    let mut blocks = Vec::new();
+    for slot in 0..apps {
+        let mut block = [0u8; LEDGER_APP_BLOCK_BYTES];
+        entry
+            .object
+            .read_at(sys, block_offset(slot, LEDGER_INDEX_VERSION), &mut block)
+            .unwrap();
+        blocks.push(block);
+    }
+    header[8..16].copy_from_slice(&LEDGER_INDEX_VERSION_1.to_le_bytes());
+    entry.object.write_at(sys, 0, &header).unwrap();
+    for (slot, block) in blocks.iter().enumerate() {
+        entry
+            .object
+            .write_at(sys, block_offset(slot, LEDGER_INDEX_VERSION_1), block)
+            .unwrap();
+    }
+    let len = (LEDGER_HEADER_BYTES + apps * LEDGER_APP_BLOCK_BYTES) as u64;
+    entry.object.truncate(sys, len).unwrap();
+    DIRECTORY.set_len(sys, entry.slot, len).unwrap();
+}
+
+#[test]
+fn pastes_survive_a_reboot_and_a_version_1_index_still_opens() {
+    use crate::ledger::tests::{paste, DOCUMENTS, TERMINAL};
+    let mut sys = store_kernel();
+    let mut boot1 = Service::boot(&mut sys);
+    boot1.drain(&mut sys, &boot_one_records(), true);
+    boot1.drain(&mut sys, &[paste(DOCUMENTS, TERMINAL, 12, 20)], true);
+
+    // Across a reboot the paste is read back from the index.
+    let mut boot2 = Service::boot(&mut sys);
+    assert_eq!(boot2.source, LedgerSource::Index);
+    let terminal = boot2.index.app(TERMINAL).expect("the paste's app");
+    assert_eq!(terminal.pastes()[0].source, DOCUMENTS);
+    assert_eq!(terminal.pastes()[0].bytes, 12);
+    boot2.drain(&mut sys, &[paste(DOCUMENTS, TERMINAL, 5, 21)], true);
+
+    // A version 1 index at the chain's head opens as it is, without pastes, and is written
+    // whole in the current layout at once.
+    downgrade_to_version_1(&mut sys);
+    let boot3 = Service::boot(&mut sys);
+    assert_eq!(boot3.source, LedgerSource::Index);
+    assert_eq!(boot3.index.apps().len(), 3);
+    assert_eq!(boot3.index.app(SHELL).unwrap().files().len(), 1);
+    assert!(boot3.index.app(TERMINAL).unwrap().pastes().is_empty());
+    let entry = DIRECTORY.open(&mut sys, LEDGER_INDEX_NAME).unwrap();
+    assert_eq!(entry.len, ledger_index_bytes(3) as u64);
+    let mut boot4 = Service::boot(&mut sys);
+    assert_eq!(boot4.source, LedgerSource::Index);
+    assert_eq!(boot4.index.apps(), boot3.index.apps());
+
+    // A version 1 index behind the chain is caught up from it, pastes included.
+    boot4.drain(&mut sys, &[paste(SHELL, TERMINAL, 3, 22)], true);
+    boot4.drain(&mut sys, &[paste(SHELL, TERMINAL, 4, 23)], false);
+    downgrade_to_version_1(&mut sys);
+    let boot5 = Service::boot(&mut sys);
+    assert_eq!(boot5.source, LedgerSource::CaughtUp(1));
+    let from_shell = boot5.index.app(TERMINAL).unwrap().pastes()[0];
+    assert_eq!((from_shell.source, from_shell.bytes), (SHELL, 4));
+}

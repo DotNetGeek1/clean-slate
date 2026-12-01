@@ -471,11 +471,17 @@ fn the_ledger_is_asked_for_the_three_lists_of_the_rows_app() {
         end(2),
     ];
     let refusals = [LedgerRow::Refusal(refused(NOW)).encode(), end(1)];
-    sys.server_answer_frames(&[&files, &destinations, &refusals]);
+    let pastes = [end(0)];
+    sys.server_answer_frames(&[&files, &destinations, &refusals, &pastes]);
     let mut access = Access::new(subject());
     refresh_access(&mut sys, &mut access);
     assert_eq!(access.state(), AccessState::Shown);
     assert_eq!(access.counts(), (1, 2, 1));
+    // No pastes: no section for them.
+    assert!(access.pastes().is_empty());
+    assert!(access
+        .lines()
+        .all(|line| line != Line::Title(Section::Pastes)));
     assert_eq!(access.totals(Section::Network), (2, 0));
     assert_eq!(access.destinations()[0].destination, tcp(4001));
     let asked: Vec<(LedgerQuery, u64)> = sys
@@ -492,7 +498,46 @@ fn the_ledger_is_asked_for_the_three_lists_of_the_rows_app() {
             (LedgerQuery::Files, SHELL),
             (LedgerQuery::Destinations, SHELL),
             (LedgerQuery::Refusals, SHELL),
+            (LedgerQuery::Pastes, SHELL),
         ]
+    );
+}
+
+/// #507: the pastes the row's app received show as their own section, with their sizes.
+#[test]
+fn pastes_the_app_received_are_shown_when_there_are_any() {
+    use clean_slate_native_abi::ledger::PasteRow;
+    let mut sys = FakeKernel::new();
+    let none = [end(0)];
+    let row = PasteRow {
+        source: 0x5305,
+        count: 3,
+        bytes: 2048,
+        first: wall(NOW - S),
+        last: wall(NOW),
+    };
+    let pastes = [LedgerRow::Paste(row).encode(), end(1)];
+    sys.server_answer_frames(&[&none, &none, &none, &pastes]);
+    let mut access = Access::new(subject());
+    refresh_access(&mut sys, &mut access);
+    assert_eq!(access.state(), AccessState::Shown);
+    assert_eq!(access.pastes(), &[row]);
+    let lines: Vec<Line<'_>> = access.lines().collect();
+    assert_eq!(lines[6], Line::Title(Section::Pastes));
+    assert_eq!(lines[7], Line::Paste(&row));
+    assert_eq!(lines.len(), 8);
+    let cells = access_cells(lines[7], Some(NOW));
+    assert_eq!(cells[0].as_str(), "  from app 0x5305");
+    assert_eq!(cells[1].as_str(), "paste");
+    assert_eq!(cells[2].as_str(), "3x");
+    assert_eq!(cells[3].as_str(), "2.0K");
+    assert!(render::access_footer_text(&access)
+        .as_str()
+        .starts_with("0 files  0 network  0 refused  1 pastes"));
+    // The console line is unchanged.
+    assert_eq!(
+        access_line(&access).as_str(),
+        "[MON ] access pid=7 app=0x5400 files=0 net=0 refused=0\n"
     );
 }
 

@@ -607,6 +607,27 @@ impl<const PORTS: usize, const CONNS: usize, B: Copy + PartialEq> PortCore<PORTS
             .map(|index| self.key(index))
     }
 
+    /// The resource of the port `serve` lets the caller serve (authorised as for `RECV`), and
+    /// for each of `clients` whether it holds an open connection to that port: what a server
+    /// may say about its own clients (#507), and nothing about anyone else's.
+    pub fn serves_clients<const N: usize, const K: usize>(
+        &self,
+        table: &CapabilityTable<N>,
+        caller: Caller,
+        serve: u64,
+        clients: [HolderId; K],
+    ) -> Result<(ResourceRef, [bool; K]), PortError> {
+        let index = self.authorize_serve(table, caller, serve)?;
+        let key = self.key(index);
+        let open = clients.map(|client| {
+            client != HolderId::KERNEL
+                && self.connections.iter().any(|conn| {
+                    conn.port == key && conn.state == ConnState::Open && conn.client == client
+                })
+        });
+        Ok((self.ports[index].resource, open))
+    }
+
     /// The oldest notice wins over requests; otherwise the lowest-`seq` request (FIFO across
     /// connections). A delivered transfer child now belongs to the server.
     pub fn recv<const N: usize>(

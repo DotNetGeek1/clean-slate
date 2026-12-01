@@ -579,6 +579,17 @@ pub fn access_cells(line: Line<'_>, now_unix_ns: Option<u64>) -> [Cell; 5] {
             let _ = write!(count, "{}x", row.count);
             let _ = last.write_str(age_text(row.last, now_unix_ns).as_str());
         }
+        Line::Paste(row) => {
+            if row.source == 0 {
+                let _ = what.write_str("  from (no app)");
+            } else {
+                let _ = write!(what, "  from app {:#x}", row.source);
+            }
+            let _ = kind.write_str("paste");
+            let _ = write!(count, "{}x", row.count);
+            let _ = bytes.write_str(bytes_text(row.bytes).as_str());
+            let _ = last.write_str(age_text(row.last, now_unix_ns).as_str());
+        }
     }
     cells
 }
@@ -619,6 +630,10 @@ pub fn access_footer_text(access: &Access) -> Text<96> {
         out,
         "{files} files  {destinations} network  {refusals} refused"
     );
+    let pastes = access.pastes().len();
+    if pastes > 0 {
+        let _ = write!(out, "  {pastes} pastes");
+    }
     let rolled: u64 = crate::access::Section::ALL
         .iter()
         .map(|&section| access.totals(section).1)
