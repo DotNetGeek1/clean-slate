@@ -272,16 +272,20 @@ pub enum EditorState {
     Scrolled,
     /// The cursor state with a dead key pending: a `^` preedit at the cursor (#472).
     Preedit,
+    /// A paragraph longer than the view is wide, soft-wrapped at word boundaries (#471), with
+    /// the cursor on one of its wrapped rows.
+    Wrapped,
 }
 
 impl EditorState {
     /// Every state, in review order.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Empty,
         Self::Cursor,
         Self::Selection,
         Self::Scrolled,
         Self::Preedit,
+        Self::Wrapped,
     ];
 
     /// Short name for file names and messages.
@@ -292,6 +296,7 @@ impl EditorState {
             Self::Selection => "selection",
             Self::Scrolled => "scrolled",
             Self::Preedit => "preedit",
+            Self::Wrapped => "wrapped",
         }
     }
 }
@@ -307,6 +312,10 @@ const EDITOR_LIMITS: Limits = Limits {
 const EDITOR_ARENA: usize = EDITOR_LIMITS.arena_bytes();
 
 const EDITOR_SAMPLE: &str = "Build a calmer desktop\nLeft rail, no dock.\n\tTabs line up on four columns.\nOpaque first, translucent when cheap.\n";
+
+/// A paragraph that wraps over several rows of the reference view, with accents and the
+/// typographic punctuation the strikes carry.
+const EDITOR_PARAGRAPH: &str = "Notes\nA calmer desktop: one proportional face, measured text and soft wrap \u{2014} lines break at spaces, never inside a word unless the word is wider than the row. Café, naïve, “quoted”\u{2026}\nEnd.";
 
 /// Builds the editor and view for `state` over `arena`.
 fn editor_for<'a>(
@@ -350,8 +359,14 @@ fn editor_for<'a>(
             let at = editor.line_range(29).start + 4;
             editor.set_cursor(at, false);
         }
+        EditorState::Wrapped => {
+            editor.set_text(EDITOR_PARAGRAPH).expect("paragraph fits");
+            let line = editor.line_range(1);
+            let at = line.start + editor.line(1).find("never").unwrap_or(0);
+            editor.set_cursor(at, false);
+        }
     }
-    view.follow_cursor(&editor);
+    view.follow_cursor(&mut editor);
     (editor, view)
 }
 
@@ -388,7 +403,8 @@ pub fn editor_probes(theme: &Theme, state: EditorState) -> [Probe; 4] {
     let text = layout.text;
     let cursor = view.cursor_rect(&editor).expect("cursor on screen");
     let lh = view.line_height() as i32;
-    let cell = theme.font.cell().0 as i32;
+    let body = theme.type_scale.body;
+    let width = |s: &str| crate::text::measure(theme, body, s).width as i32;
     // Row tops sit above the glyph cell (the line height has leading), so they are ink-free.
     let row_top = |row: i32| text.y + row * lh + 1;
     let gutter_probe = Probe {
@@ -419,7 +435,7 @@ pub fn editor_probes(theme: &Theme, state: EditorState) -> [Probe; 4] {
         EditorState::Selection => Probe {
             name: "selection on the first line",
             at: Point {
-                x: text.x + 10 * cell,
+                x: text.x + width("Build a c"),
                 y: row_top(0),
             },
             expected: p.selection,
@@ -435,7 +451,7 @@ pub fn editor_probes(theme: &Theme, state: EditorState) -> [Probe; 4] {
         EditorState::Preedit => Probe {
             name: "preedit underline before the cursor bar",
             at: Point {
-                x: cursor.x - cell + 1,
+                x: cursor.x - width("^") + 1,
                 y: cursor.y + cursor.height as i32 - 1,
             },
             expected: p.accent_magenta,
@@ -443,10 +459,18 @@ pub fn editor_probes(theme: &Theme, state: EditorState) -> [Probe; 4] {
         EditorState::Empty | EditorState::Cursor => Probe {
             name: "no selection on the cursor line",
             at: Point {
-                x: cursor.x + 3 * cell,
+                x: cursor.x + width("abc"),
                 y: cursor.y + 1,
             },
             expected: p.surface_sunken,
+        },
+        EditorState::Wrapped => Probe {
+            name: "no line number on a wrapped row",
+            at: Point {
+                x: gutter.right() - 1 - theme.spacing.sm as i32 - width("0") / 2,
+                y: cursor.y + lh / 2,
+            },
+            expected: p.surface,
         },
     };
     [gutter_probe, cursor_probe, background, fourth]

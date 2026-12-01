@@ -1,16 +1,28 @@
-//! Host tests for the editor model, input mapping and view (#413).
+//! Host tests for the editor model, input mapping and view (#413), and the view's proportional
+//! layout with soft wrap (#471).
 
 use clean_slate_graphics::input::{AxisValue120, KeyState, KeyUsage, Modifiers, PointerButton};
 use clean_slate_graphics::{BufferLayout, Event, Fixed24_8, PixelFormat, Point, Rect, Serial};
 use clean_slate_raster::{pixel_at, visible_crc32, Canvas};
 
 use super::*;
+use crate::layout::RectExt;
 use crate::quality::{QualityTier, Style};
 use crate::reference::{self, EditorState};
 use crate::tokens::{Rgba, CLEAN_SLATE_DARK};
 use crate::widgets::WidgetState;
 
 const THEME: &crate::tokens::Theme = &CLEAN_SLATE_DARK;
+
+/// Advance of `c` in the editor's body face.
+fn adv(c: char) -> i32 {
+    crate::text::advance(THEME, THEME.type_scale.body, c) as i32
+}
+
+/// Measured width of `s` (no tabs) in the editor's body face.
+fn w(s: &str) -> i32 {
+    crate::text::measure(THEME, THEME.type_scale.body, s).width as i32
+}
 
 const SMALL: Limits = Limits {
     text_bytes: 4096,
@@ -620,19 +632,19 @@ fn click_places_the_cursor_and_drag_or_shift_click_selects() {
     let mut e = editor("hello\nworld\n");
     let mut v = view(200);
     let text = v.layout(&e).text;
-    let cell = THEME.font.cell().0 as i32;
     let lh = v.line_height() as i32;
     let mut input = EditorInput::new(true);
-    // Click in the right half of 'l' (col 3) on line 1 lands after it.
+    // Click in the right half of 'l' (col 3) on line 1 lands after it: x is measured.
     input.event(
         &mut e,
         &mut v,
-        &motion(text.x + 3 * cell + 5, text.y + lh + 2),
+        &motion(text.x + w("wor") + adv('l') - 1, text.y + lh + 2),
     );
     assert_eq!(input.event(&mut e, &mut v, &button(true)), Response::Moved);
     assert_eq!(e.cursor_line_col(), (1, 4));
     assert!(input.dragging());
-    input.event(&mut e, &mut v, &motion(text.x + cell + 1, text.y + 2));
+    // The left half of 'e' is before it.
+    input.event(&mut e, &mut v, &motion(text.x + w("h") + 1, text.y + 2));
     assert_eq!(e.selected_text(), "ello\nworl");
     input.event(&mut e, &mut v, &button(false));
     assert!(!input.dragging());
@@ -686,37 +698,56 @@ fn wheel_scrolls_the_view_and_reset_ends_a_drag() {
 // ---- view -----------------------------------------------------------------------------
 
 #[test]
-fn view_follows_the_cursor_down_up_and_sideways() {
-    let text: String = (0..40)
-        .map(|i| format!("{i:02} {}\n", "x".repeat(i * 2)))
-        .collect();
+fn view_follows_the_cursor_down_up_and_into_wrapped_rows() {
+    let text: String = (0..40).map(|i| format!("{i:02} words\n")).collect();
     let mut e = editor(&text);
     let mut v = view(120);
     let rows = v.rows(&e) as usize;
-    let cols = v.columns(&e);
     assert_eq!(rows, (120 - 16) / v.line_height() as usize);
     e.set_cursor(e.line_range(30).start, false);
-    assert!(v.follow_cursor(&e));
+    assert!(v.follow_cursor(&mut e));
     assert_eq!(v.top_line(), 31 - rows);
     assert!(v.cursor_rect(&e).is_some());
-    assert!(!v.follow_cursor(&e));
+    assert!(!v.follow_cursor(&mut e));
     e.move_cursor(Motion::DocStart, false);
-    v.follow_cursor(&e);
-    assert_eq!(v.top_line(), 0);
-    // A long line scrolls sideways so the cursor's column is the last one shown.
-    e.set_cursor(e.line_range(39).end, false);
-    v.follow_cursor(&e);
-    let col = e.cursor_line_col().1;
-    assert!(col >= cols);
-    assert_eq!(v.left_column(), col + 1 - cols);
+    v.follow_cursor(&mut e);
+    assert_eq!((v.top_line(), v.top_row()), (0, 0));
+    // A line wider than the view wraps instead of scrolling sideways: the cursor at its end
+    // is on its last row, inside the text area.
+    let long = "word ".repeat(60);
+    let mut e = editor(&format!("{text}{long}"));
+    e.move_cursor(Motion::DocEnd, false);
+    v.follow_cursor(&mut e);
+    let last = e.line_count() - 1;
+    let wrapped = v.line_rows(&e, last);
+    assert!(
+        wrapped > rows as u32,
+        "the long line takes more rows than fit"
+    );
+    assert_eq!(v.cursor_row(&e), (last, wrapped - 1));
+    assert_eq!((v.top_line(), v.top_row()), (last, wrapped - rows as u32));
+    let text_rect = v.layout(&e).text;
     let rect = v.cursor_rect(&e).unwrap();
-    assert!(rect.x < v.layout(&e).text.x + v.layout(&e).text.width as i32);
-    // Scrolling away hides the cursor rect without moving the cursor.
-    v.scroll_by(&e, -100);
-    assert_eq!(v.top_line(), 0);
+    assert!(rect.x >= text_rect.x && rect.right() <= text_rect.right());
+    assert_eq!(
+        rect.y,
+        text_rect.y + (rows as i32 - 1) * v.line_height() as i32
+    );
+    // Scrolling away hides the cursor rect without moving the cursor; scrolling back stops
+    // with the last page full.
+    let end = e.cursor();
+    v.scroll_by(&mut e, -1000);
+    assert_eq!((v.top_line(), v.top_row()), (0, 0));
     assert_eq!(v.cursor_rect(&e), None);
-    v.scroll_by(&e, 1000);
-    assert_eq!(v.top_line(), e.line_count() - rows);
+    v.scroll_by(&mut e, 1000);
+    assert_eq!((v.top_line(), v.top_row()), (last, wrapped - rows as u32));
+    assert_eq!(e.cursor(), end);
+    // Scrolling by one row steps inside the wrapped line.
+    v.scroll_by(&mut e, -1);
+    assert_eq!(
+        (v.top_line(), v.top_row()),
+        (last, wrapped - rows as u32 - 1)
+    );
 }
 
 #[test]
@@ -725,11 +756,11 @@ fn follow_cursor_clamps_after_the_text_shrinks() {
     let mut e = editor(&text);
     let mut v = view(120);
     e.move_cursor(Motion::DocEnd, false);
-    v.follow_cursor(&e);
+    v.follow_cursor(&mut e);
     assert!(v.top_line() > 0);
     e.set_text("short").unwrap();
-    v.follow_cursor(&e);
-    assert_eq!(v.top_line(), 0);
+    v.follow_cursor(&mut e);
+    assert_eq!((v.top_line(), v.top_row()), (0, 0));
 }
 
 #[test]
@@ -737,7 +768,7 @@ fn gutter_widens_with_the_line_count() {
     let e = editor("a");
     let v = view(200).with_gutter(true);
     let narrow = v.layout(&e).gutter.unwrap().width;
-    let cell = THEME.font.cell().0;
+    let cell = adv('0') as u32;
     assert_eq!(narrow, 3 * cell + 2 * THEME.spacing.sm);
     let many: String = "\n".repeat(1200);
     let limits = Limits {
@@ -1171,11 +1202,11 @@ fn the_view_draws_the_preedit_marked_at_the_cursor_and_moves_the_rest() {
     let plain = paint_focused(&e, &v);
     e.set_preedit("^");
     let marked = paint_focused(&e, &v);
-    let cell = THEME.font.cell().0 as i32;
+    let shift = adv('^');
     let caret = v.cursor_rect(&e).unwrap();
     assert_eq!(
         caret.x,
-        before.x + cell,
+        before.x + shift,
         "the cursor bar sits after the preedit"
     );
     assert_eq!(caret.y, before.y);
@@ -1184,13 +1215,14 @@ fn the_view_draws_the_preedit_marked_at_the_cursor_and_moves_the_rest() {
     let underline_y = caret.y + caret.height as i32 - 1;
     let at = |x: i32| Point { x, y: underline_y };
     assert_eq!(marked.rgb(at(before.x + 1)), p.accent_magenta);
-    assert_eq!(marked.rgb(at(before.x - cell + 1)), p.surface_sunken);
+    assert_eq!(marked.rgb(at(before.x - 2)), p.surface_sunken);
     assert_ne!(p.accent_magenta, p.selection, "distinct from the selection");
     assert_ne!(p.accent_magenta, p.focus_ring, "distinct from the cursor");
-    // The 'd' after the cursor moved one cell right: its old cell now holds '^'.
+    // The 'd' after the cursor moved right by the preedit's advance: where it was now
+    // holds '^'. The inner columns of its advance carry no neighbour's ink.
     let cell_pixels = |f: &Frame, x0: i32| -> Vec<Rgba> {
         let mut out = Vec::new();
-        for dx in 0..cell {
+        for dx in 1..adv('d') - 1 {
             for dy in 2..caret.height as i32 - 3 {
                 out.push(f.rgb(Point {
                     x: x0 + dx,
@@ -1204,7 +1236,7 @@ fn the_view_draws_the_preedit_marked_at_the_cursor_and_moves_the_rest() {
     assert_eq!(
         cell_pixels(&marked, caret.x),
         d_plain,
-        "d is drawn one cell right"
+        "d is drawn the preedit's width right"
     );
     assert_ne!(
         cell_pixels(&marked, before.x),
@@ -1225,14 +1257,13 @@ fn a_preedit_with_a_selection_keeps_the_selection_on_its_side() {
     e.set_preedit("~");
     let frame = paint_focused(&e, &v);
     let caret = v.cursor_rect(&e).unwrap();
-    let cell = THEME.font.cell().0 as i32;
     let p = &THEME.palette;
-    // Row tops are ink-free: the selection wash over c, none over the preedit cell.
+    // Row tops are ink-free: the selection wash over c, none over the preedit.
     let top = caret.y + 1;
-    let preedit_x = caret.x - cell + 1;
+    let preedit_x = caret.x - adv('~') + 1;
     assert_eq!(
         frame.rgb(Point {
-            x: preedit_x - cell,
+            x: preedit_x - 3,
             y: top
         }),
         p.selection
@@ -1244,4 +1275,473 @@ fn a_preedit_with_a_selection_keeps_the_selection_on_its_side() {
         }),
         p.surface_sunken
     );
+}
+
+// ---- proportional layout and soft wrap (#471) ---------------------------------------------
+
+/// A view whose text area is exactly `text_width` pixels wide (no gutter).
+fn wrap_view(text_width: i32) -> EditorView {
+    EditorView::new(
+        THEME,
+        Rect {
+            x: 0,
+            y: 0,
+            width: text_width as u32 + 2 * THEME.spacing.sm,
+            height: 400,
+        },
+    )
+}
+
+/// The rows line `line` wraps into, as text.
+fn rows_of<'e>(v: &EditorView, e: &'e Editor<Vec<u8>>, line: usize) -> Vec<&'e str> {
+    (0..v.line_rows(e, line))
+        .map(|r| &e.text()[v.row_range(e, line, r).unwrap()])
+        .collect()
+}
+
+/// Wrap invariants: rows tile the line, each row's ink fits the width unless it is one
+/// character, and a row ends inside a word only when that word alone is wider than the row.
+fn check_wrap(v: &EditorView, e: &Editor<Vec<u8>>, line: usize, width: i32) {
+    let rows = rows_of(v, e, line);
+    assert_eq!(rows.concat(), e.line(line), "rows tile line {line}");
+    for (i, row) in rows.iter().enumerate() {
+        let ink = row.trim_end_matches([' ', '\t']);
+        assert!(
+            w(ink) <= width || ink.chars().count() == 1,
+            "row {i} {row:?} is {} px, wider than {width}",
+            w(ink)
+        );
+        let Some(next) = rows.get(i + 1) else {
+            continue;
+        };
+        if !row.ends_with([' ', '\t']) {
+            let word = row.rsplit([' ', '\t']).next().unwrap();
+            let rest = next.split([' ', '\t']).next().unwrap();
+            assert!(
+                w(&format!("{word}{rest}")) > width,
+                "row {i} {row:?} broke inside a word that fits"
+            );
+        }
+    }
+}
+
+#[test]
+fn rows_wrap_at_word_boundaries_with_spaces_hanging() {
+    let mut e = editor("abc abc abc");
+    let v = wrap_view(w("abc abc"));
+    assert_eq!(rows_of(&v, &e, 0), ["abc abc ", "abc"]);
+    let v = wrap_view(w("abc abc") - 1);
+    assert_eq!(rows_of(&v, &e, 0), ["abc ", "abc ", "abc"]);
+    // Trailing spaces hang past the edge instead of making a row of their own.
+    e.set_text("abc      ").unwrap();
+    let v = wrap_view(w("abc"));
+    assert_eq!(rows_of(&v, &e, 0), ["abc      "]);
+    e.set_text("abc      d").unwrap();
+    assert_eq!(rows_of(&v, &e, 0), ["abc      ", "d"]);
+    // A tab is a place to break too.
+    e.set_text("abc\tabc").unwrap();
+    assert_eq!(rows_of(&v, &e, 0), ["abc\t", "abc"]);
+    // Empty lines are one empty row.
+    e.set_text("a\n\nb").unwrap();
+    assert_eq!(rows_of(&v, &e, 1), [""]);
+    assert_eq!(v.line_rows(&e, 1), 1);
+}
+
+#[test]
+fn a_word_wider_than_the_row_breaks_at_character_boundaries() {
+    let mut e = editor("aaaaaaaaaa");
+    let v = wrap_view(w("aaaa"));
+    assert_eq!(rows_of(&v, &e, 0), ["aaaa", "aaaa", "aa"]);
+    e.set_text("x aaaaaaaaaa").unwrap();
+    assert_eq!(rows_of(&v, &e, 0), ["x ", "aaaa", "aaaa", "aa"]);
+    // Narrower than one glyph: one character a row, never an empty row.
+    let v = wrap_view(1);
+    e.set_text("éü").unwrap();
+    assert_eq!(rows_of(&v, &e, 0), ["é", "ü"]);
+}
+
+#[test]
+fn accented_punctuation_and_replacement_glyphs_wrap_by_their_advances() {
+    // U+4E2D has no glyph in the strikes: it draws, and measures, as the replacement.
+    let samples = [
+        "Crème brûlée — “quoted” text… with ŁŻŚĆ and the € sign",
+        "naïve café, señor; Ægir’s • bullets – en dash",
+        "x\u{4E2D}\u{4E2D}\u{4E2D}\u{4E2D}\u{4E2D}\u{4E2D}\u{4E2D}\u{4E2D} y",
+    ];
+    let mut e = editor(&samples.join("\n"));
+    for width in [40, 64, 97, 150] {
+        let v = wrap_view(width);
+        for line in 0..samples.len() {
+            check_wrap(&v, &e, line, width);
+        }
+    }
+    let strike = crate::text::strike(THEME.type_scale.body).unwrap();
+    assert!(!strike.has_glyph('\u{4E2D}'));
+    assert_eq!(adv('\u{4E2D}'), adv('\u{FFFD}'));
+    // Accented letters are measured, not counted.
+    e.set_text("éé éé").unwrap();
+    let v = wrap_view(w("éé éé") - 1);
+    assert_eq!(rows_of(&v, &e, 0), ["éé ", "éé"]);
+}
+
+#[test]
+fn the_cursor_sits_at_the_measured_prefix_width() {
+    let mut e = editor("Wil lo\n\ttab");
+    let v = wrap_view(300);
+    let text = v.layout(&e).text;
+    for (pos, prefix) in [(0, ""), (1, "W"), (3, "Wil"), (6, "Wil lo")] {
+        e.set_cursor(pos, false);
+        assert_eq!(v.cursor_rect(&e).unwrap().x, text.x + w(prefix), "at {pos}");
+    }
+    // A tab goes to the next stop of four space widths.
+    e.set_cursor(8, false);
+    assert_eq!(v.cursor_rect(&e).unwrap().x, text.x + 4 * adv(' '));
+    // Status Ln/Col stays logical: the tab is four columns whatever it measures.
+    assert_eq!(e.cursor_line_col(), (1, 4));
+}
+
+#[test]
+fn a_click_lands_on_the_nearest_character_boundary() {
+    let e = editor("Wil lo\nsecond line");
+    let v = wrap_view(300);
+    let text = v.layout(&e).text;
+    let lh = v.line_height() as i32;
+    let at = |x: i32, row: i32| {
+        v.position_at(
+            &e,
+            Point {
+                x: text.x + x,
+                y: text.y + row * lh + 2,
+            },
+        )
+    };
+    let half = adv('W') / 2;
+    assert_eq!(at(half - 1, 0), 0);
+    assert_eq!(at(half + 1, 0), 1);
+    assert_eq!(at(w("Wil") + 1, 0), 3);
+    assert_eq!(at(-5, 0), 0);
+    assert_eq!(at(1000, 0), 6);
+    assert_eq!(at(w("se") + 1, 1), 9);
+}
+
+#[test]
+fn clicks_and_cursor_rows_follow_soft_breaks() {
+    let mut e = editor("abc abc abc");
+    let v = wrap_view(w("abc abc"));
+    let text = v.layout(&e).text;
+    let lh = v.line_height() as i32;
+    // A position at a soft break shows at the start of the next row.
+    e.set_cursor(8, false);
+    assert_eq!(v.cursor_row(&e), (0, 1));
+    let rect = v.cursor_rect(&e).unwrap();
+    assert_eq!((rect.x, rect.y), (text.x, text.y + lh));
+    // Before the break it is on the first row, after the hanging space.
+    e.set_cursor(7, false);
+    assert_eq!(v.cursor_row(&e), (0, 0));
+    // A click on the second row maps into it; past its end, the line's end.
+    let click = |x: i32, row: i32| {
+        v.position_at(
+            &e,
+            Point {
+                x: text.x + x,
+                y: text.y + row * lh + 2,
+            },
+        )
+    };
+    assert_eq!(click(1, 1), 8);
+    assert_eq!(click(1000, 1), 11);
+    // Past the end of a wrapped row, the cursor stays on it: before its last character.
+    assert_eq!(click(1000, 0), 7);
+}
+
+#[test]
+fn vertical_moves_go_by_visual_row_and_keep_the_preferred_x() {
+    let mut e = editor("aaaa aaaa aaaa\nb\naaaa aaaa");
+    let mut v = wrap_view(w("aaaa aaaa"));
+    assert_eq!(rows_of(&v, &e, 0), ["aaaa aaaa ", "aaaa"]);
+    e.set_cursor(7, false); // row 0, after "aaaa aa"
+    v.move_cursor(&mut e, Motion::Down, false);
+    // Row 1 is shorter than the preferred x: its end.
+    assert_eq!(e.cursor(), 14);
+    v.move_cursor(&mut e, Motion::Down, false);
+    assert_eq!(e.cursor(), 16);
+    v.move_cursor(&mut e, Motion::Down, false);
+    // Back at the preferred x on a long enough row.
+    assert_eq!(e.cursor(), 17 + 7);
+    v.move_cursor(&mut e, Motion::Up, false);
+    v.move_cursor(&mut e, Motion::Up, false);
+    v.move_cursor(&mut e, Motion::Up, false);
+    assert_eq!(e.cursor(), 7);
+    // Any other move resets the preferred x.
+    v.move_cursor(&mut e, Motion::Right, false);
+    v.move_cursor(&mut e, Motion::Down, false);
+    v.move_cursor(&mut e, Motion::Up, false);
+    assert_eq!(e.cursor(), 8);
+    // So does an edit: the next vertical move starts from where the cursor is now.
+    e.set_cursor(7, false);
+    v.move_cursor(&mut e, Motion::Down, false);
+    e.type_text("!").unwrap();
+    let typed_at = e.cursor();
+    v.move_cursor(&mut e, Motion::Up, false);
+    v.move_cursor(&mut e, Motion::Down, false);
+    assert_eq!(e.cursor(), typed_at);
+    // Up from the first row goes to the start, Down from the last to the end.
+    e.set_cursor(2, false);
+    v.move_cursor(&mut e, Motion::Up, false);
+    assert_eq!(e.cursor(), 0);
+    e.set_cursor(e.len() - 1, false);
+    v.move_cursor(&mut e, Motion::Down, true);
+    assert_eq!(e.cursor(), e.len());
+    assert_eq!(e.selected_text(), "a");
+}
+
+#[test]
+fn page_moves_count_visual_rows() {
+    let mut e = editor("aaaa aaaa aaaa aaaa\nb\nc\nd");
+    let mut v = wrap_view(w("aaaa"));
+    assert_eq!(v.line_rows(&e, 0), 4);
+    e.set_cursor(1, false);
+    v.move_cursor(&mut e, Motion::PageDown(3), false);
+    assert_eq!(v.cursor_row(&e), (0, 3));
+    v.move_cursor(&mut e, Motion::PageDown(2), false);
+    assert_eq!(v.cursor_row(&e), (2, 0));
+    v.move_cursor(&mut e, Motion::PageUp(4), false);
+    assert_eq!(v.cursor_row(&e), (0, 1));
+    v.move_cursor(&mut e, Motion::PageUp(9), false);
+    assert_eq!(e.cursor(), 0);
+    v.move_cursor(&mut e, Motion::PageDown(99), false);
+    assert_eq!(e.cursor(), e.len());
+}
+
+#[test]
+fn home_and_end_work_on_the_visual_row_then_the_line() {
+    let mut e = editor("aaaa aaaa aaaa\nnext");
+    let mut v = wrap_view(w("aaaa aaaa"));
+    e.set_cursor(12, false); // row 1
+    v.move_cursor(&mut e, Motion::LineStart, false);
+    assert_eq!(e.cursor(), 10);
+    v.move_cursor(&mut e, Motion::LineStart, false);
+    assert_eq!(e.cursor(), 0, "a second Home goes to the line start");
+    e.set_cursor(2, false);
+    v.move_cursor(&mut e, Motion::LineEnd, false);
+    // End of a wrapped row: before the space it broke at, still on row 0.
+    assert_eq!(e.cursor(), 9);
+    assert_eq!(v.cursor_row(&e), (0, 0));
+    v.move_cursor(&mut e, Motion::LineEnd, true);
+    assert_eq!(e.cursor(), 14, "a second End goes to the line end");
+    assert_eq!(e.selected_text(), " aaaa");
+    // On the last row, End is the line end and Home its row start.
+    e.set_cursor(16, false);
+    v.move_cursor(&mut e, Motion::LineEnd, false);
+    assert_eq!(e.cursor(), 19);
+    v.move_cursor(&mut e, Motion::LineStart, false);
+    assert_eq!(e.cursor(), 15);
+    // Through the input mapping too.
+    let mut input = EditorInput::new(true);
+    e.set_cursor(12, false);
+    input.event(&mut e, &mut v, &press(0x4A, 0));
+    assert_eq!(e.cursor(), 10);
+}
+
+#[test]
+fn selection_is_painted_per_wrapped_row() {
+    let mut e = editor("aaaa aaaa aaaa\nb");
+    let v = wrap_view(w("aaaa aaaa"));
+    // From inside row 0 to inside row 1 of line 0.
+    e.set_cursor(2, false);
+    e.set_cursor(12, true);
+    let mut frame = Frame::new(200, 120);
+    v.paint(
+        &mut frame.canvas(),
+        Style::new(THEME, QualityTier::Q0),
+        &e,
+        WidgetState::FOCUSED,
+    );
+    let text = v.layout(&e).text;
+    let lh = v.line_height() as i32;
+    let p = &THEME.palette;
+    let at = |x: i32, row: i32| {
+        frame.rgb(Point {
+            x: text.x + x,
+            y: text.y + row * lh + 1,
+        })
+    };
+    assert_eq!(at(w("a"), 0), p.surface_sunken, "before the selection");
+    assert_eq!(at(w("aaa"), 0), p.selection);
+    assert_eq!(at(w("aaaa aaaa") - 1, 0), p.selection, "to the row's edge");
+    assert_eq!(at(1, 1), p.selection, "row 1 from its start");
+    assert_eq!(at(w("aa") - 2, 1), p.selection);
+    assert_eq!(at(w("aaa"), 1), p.surface_sunken, "after the selection");
+    assert_eq!(at(1, 2), p.surface_sunken, "line 1 is not selected");
+}
+
+#[test]
+fn the_gutter_numbers_the_first_row_of_each_line() {
+    let e = editor("aaaa aaaa aaaa\nb");
+    let probe = EditorView::new(
+        THEME,
+        Rect {
+            x: 0,
+            y: 0,
+            width: 200,
+            height: 120,
+        },
+    )
+    .with_gutter(true);
+    let gutter_w = probe.layout(&e).gutter.unwrap().width as i32;
+    let pad = 2 * THEME.spacing.sm as i32;
+    let v = EditorView::new(
+        THEME,
+        Rect {
+            x: 0,
+            y: 0,
+            width: (gutter_w + pad + w("aaaa aaaa")) as u32,
+            height: 120,
+        },
+    )
+    .with_gutter(true);
+    assert_eq!(v.line_rows(&e, 0), 2);
+    let mut frame = Frame::new(200, 120);
+    v.paint(
+        &mut frame.canvas(),
+        Style::new(THEME, QualityTier::Q0),
+        &e,
+        WidgetState::FOCUSED,
+    );
+    let gutter = v.layout(&e).gutter.unwrap();
+    let text = v.layout(&e).text;
+    let lh = v.line_height() as i32;
+    let inked = |row: i32| {
+        (gutter.x..gutter.right() - 1).any(|x| {
+            (0..lh).any(|dy| {
+                frame.rgb(Point {
+                    x,
+                    y: text.y + row * lh + dy,
+                }) != THEME.palette.surface
+            })
+        })
+    };
+    assert!(inked(0), "line 1's number");
+    assert!(!inked(1), "no number on line 1's wrapped row");
+    assert!(inked(2), "line 2's number");
+}
+
+#[test]
+fn edits_forget_only_the_wrap_rows_they_touch() {
+    const KEY: u32 = 0x8000_0001;
+    let mut e = editor("one\ntwo\nthree");
+    for line in 0..3 {
+        e.cache_rows(line, KEY, line as u32 + 1);
+    }
+    assert_eq!(e.cached_rows(2, KEY), Some(3));
+    assert_eq!(e.cached_rows(2, KEY + 1), None, "another key holds nothing");
+    // Typing in line 1 forgets line 1 only.
+    e.set_cursor(5, false);
+    e.type_text("x").unwrap();
+    assert_eq!(
+        (0..3).map(|l| e.cached_rows(l, KEY)).collect::<Vec<_>>(),
+        [Some(1), None, Some(3)]
+    );
+    // A newline in line 0 shifts the later lines' rows down and forgets both halves.
+    e.cache_rows(1, KEY, 2);
+    e.set_cursor(1, false);
+    e.type_text("\n").unwrap();
+    assert_eq!(
+        (0..4).map(|l| e.cached_rows(l, KEY)).collect::<Vec<_>>(),
+        [None, None, Some(2), Some(3)]
+    );
+    // Undo joins them again and shifts back.
+    e.cache_rows(0, KEY, 7);
+    assert!(e.undo());
+    assert_eq!(
+        (0..3).map(|l| e.cached_rows(l, KEY)).collect::<Vec<_>>(),
+        [None, Some(2), Some(3)]
+    );
+    // A new key (a resize) forgets everything.
+    e.cache_rows(0, KEY + 1, 1);
+    assert_eq!(e.cached_rows(1, KEY), None);
+    assert_eq!(e.cached_rows(1, KEY + 1), None);
+    assert_eq!(e.cached_rows(0, KEY + 1), Some(1));
+    // Loading a file forgets everything.
+    e.set_text("a\nb").unwrap();
+    assert_eq!(e.cached_rows(0, KEY + 1), None);
+}
+
+#[test]
+fn the_view_rows_match_a_fresh_count_after_edits_and_resizes() {
+    let mut e = editor("aaaa aaaa aaaa aaaa\naaaa aaaa a\ncc");
+    let mut v = wrap_view(w("aaaa aaaa"));
+    e.move_cursor(Motion::DocEnd, false);
+    v.follow_cursor(&mut e);
+    v.scroll_by(&mut e, -10);
+    let counts = |v: &EditorView, e: &Editor<Vec<u8>>| {
+        (0..e.line_count())
+            .map(|l| v.line_rows(e, l))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(counts(&v, &e), [2, 2, 1]);
+    e.set_cursor(0, false);
+    e.type_text("aaaa aaaa ").unwrap();
+    v.follow_cursor(&mut e);
+    assert_eq!(counts(&v, &e), [3, 2, 1]);
+    v.set_bounds(wrap_view(w("aaaa")).bounds());
+    v.follow_cursor(&mut e);
+    assert_eq!(counts(&v, &e), [6, 3, 1]);
+    // Every count equals what a view with an empty cache measures.
+    let fresh = editor(e.text());
+    assert_eq!(counts(&v, &e), counts(&v, &fresh));
+}
+
+#[test]
+fn the_clipboard_and_preedit_work_across_wrapped_rows() {
+    let mut e = editor("aaaa aaaa aaaa");
+    let mut v = wrap_view(w("aaaa aaaa"));
+    e.set_cursor(7, false);
+    v.move_cursor(&mut e, Motion::Down, true);
+    assert_eq!(e.copy(), "aa aaaa");
+    let mut cut = String::new();
+    assert!(e.cut(|s| cut.push_str(s)));
+    assert_eq!((cut.as_str(), e.text()), ("aa aaaa", "aaaa aa"));
+    e.paste(" x").unwrap();
+    assert_eq!(e.text(), "aaaa aa x");
+    // A preedit on a wrapped row shows on the cursor's row and moves nothing else.
+    e.set_text("aaaa aaaa aaaa").unwrap();
+    e.set_cursor(12, false);
+    v.follow_cursor(&mut e);
+    let before = v.cursor_rect(&e).unwrap();
+    e.set_preedit("é");
+    let after = v.cursor_rect(&e).unwrap();
+    assert_eq!((after.x, after.y), (before.x + adv('é'), before.y));
+    assert_eq!(v.line_rows(&e, 0), 2, "the preedit does not re-wrap");
+    assert_eq!(e.text(), "aaaa aaaa aaaa");
+}
+
+#[test]
+fn a_one_mebibyte_document_lays_out_by_the_lines_on_screen() {
+    let limits = Limits::DOCUMENT;
+    let mut e = Editor::new(vec![0u8; limits.arena_bytes()], limits).unwrap();
+    // About 1 MiB: 64 Ki - 1 lines of 15 characters and a newline, then one long line.
+    let mut text = "fifteen chars.\n".repeat((1 << 16) - 1);
+    text.push_str(&"long words wrap ".repeat(((1 << 20) - text.len()) / 16));
+    e.set_text(&text).unwrap();
+    assert!(e.len() <= 1 << 20 && e.len() > (1 << 20) - 16);
+    let mut v = view(300).with_gutter(true);
+    e.move_cursor(Motion::DocEnd, false);
+    v.follow_cursor(&mut e);
+    let last = e.line_count() - 1;
+    assert_eq!(v.cursor_row(&e), (last, v.line_rows(&e, last) - 1));
+    let page = v.rows(&e) - 1;
+    v.move_cursor(&mut e, Motion::PageUp(page), false);
+    v.follow_cursor(&mut e);
+    let mut frame = Frame::new(420, 320);
+    v.paint(
+        &mut frame.canvas(),
+        Style::new(THEME, QualityTier::Q0),
+        &e,
+        WidgetState::FOCUSED,
+    );
+    assert!(v.cursor_rect(&e).is_some());
+    e.move_cursor(Motion::DocStart, false);
+    v.follow_cursor(&mut e);
+    assert_eq!((v.top_line(), v.top_row()), (0, 0));
 }

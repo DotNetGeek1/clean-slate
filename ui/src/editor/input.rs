@@ -34,8 +34,8 @@ const USAGE_S: u16 = 0x16;
 const USAGE_Y: u16 = 0x1C;
 const USAGE_Z: u16 = 0x1D;
 
-/// Wheel lines per detent.
-const WHEEL_LINES: i64 = 3;
+/// Wheel rows per detent.
+const WHEEL_ROWS: i64 = 3;
 
 /// What an event did, so the caller knows whether to repaint or save.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,8 +127,8 @@ impl EditorInput {
                 ..
             } => self.button(editor, view, state == KeyState::Pressed),
             Event::PointerAxis { vertical, .. } => {
-                let lines = i64::from(vertical.0) * WHEEL_LINES / 120;
-                if view.scroll_by(editor, lines) {
+                let rows = i64::from(vertical.0) * WHEEL_ROWS / 120;
+                if view.scroll_by(editor, rows) {
                     Response::Moved
                 } else {
                     Response::Ignored
@@ -196,7 +196,7 @@ impl EditorInput {
             return Response::Ignored;
         }
         if let Some(motion) = motion {
-            editor.move_cursor(motion, shift);
+            view.move_cursor(editor, motion, shift);
             view.follow_cursor(editor);
             return Response::Moved;
         }
@@ -253,10 +253,10 @@ impl EditorInput {
         if !self.dragging {
             return Response::Ignored;
         }
-        let before = (editor.cursor(), view.top_line(), view.left_column());
+        let before = (editor.cursor(), view.top_line(), view.top_row());
         editor.set_cursor(view.position_at(editor, p), true);
         view.follow_cursor(editor);
-        if (editor.cursor(), view.top_line(), view.left_column()) == before {
+        if (editor.cursor(), view.top_line(), view.top_row()) == before {
             Response::Ignored
         } else {
             Response::Moved

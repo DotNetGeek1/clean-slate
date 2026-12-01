@@ -4,8 +4,10 @@
 //!   anchor, edits, moves, and a bounded undo history. It draws nothing and is host-tested.
 //! - [`EditorInput`] turns compositor `Key`, `KeyRepeat`, `Text` and pointer events into
 //!   model edits, and reports Ctrl-S to the caller.
-//! - [`EditorView`] paints the visible lines with the design tokens, keeps the cursor on
-//!   screen, maps pointer positions to text positions and reports the cursor's rect.
+//! - [`EditorView`] lays the text out in the proportional body face with soft wrap at word
+//!   boundaries (#471), paints the visible rows with the design tokens, keeps the cursor on
+//!   screen, moves it by visual row, maps pointer positions to text positions and reports
+//!   the cursor's rect.
 //! - [`Editor::copy`], [`Editor::cut`] and [`Editor::paste`] are the clipboard operations
 //!   (#457). The editor never talks to the compositor: the app answers the compositor's
 //!   `ClipboardRequest` with `copy` (or `cut`) and feeds a completed paste to `paste`.
@@ -16,12 +18,20 @@
 //!
 //! The crate stays allocation-free: the caller hands the editor one byte arena of
 //! [`Limits::arena_bytes`] bytes (a `Vec<u8>` or `Box<[u8]>` in an app with a heap, an array
-//! on the host), and the text, the line index and the undo history all live in it with fixed
-//! caps. An insert that would pass a cap is refused with [`EditError`] and changes nothing.
+//! on the host), and the text, the line index, the view's wrap cache and the undo history all
+//! live in it with fixed caps. An insert that would pass a cap is refused with [`EditError`]
+//! and changes nothing.
+//!
+//! The wrap cache keeps, per line, how many visual rows the view last wrapped it into (two
+//! bytes a line, keyed by the view's wrap width). Every edit, undo and redo goes through one
+//! insert and one delete path, which shift the cache with the line index and forget the rows
+//! of the lines they touched, so the view re-measures only those lines; a new width (a
+//! resize) forgets every line.
 //!
 //! Positions are byte offsets into the UTF-8 text. Moves and deletes step one `char` at a
-//! time, which is one cell in the bitmap font the `ui` text path draws, and treat `"\r\n"` as
-//! one unit, so a position is never inside a code point or between `\r` and `\n`.
+//! time and treat `"\r\n"` as one unit, so a position is never inside a code point or between
+//! `\r` and `\n`. The model knows lines and characters only; where a character lands on screen
+//! is the view's (it measures advances).
 
 mod history;
 mod input;
@@ -45,6 +55,12 @@ pub const TAB_COLUMNS: u32 = 4;
 /// Bytes one undo step record takes in the arena.
 const STEP_BYTES: usize = 32;
 
+/// Bytes one line's wrap-cache slot takes in the arena: its row count plus one, 0 unknown.
+const WRAP_SLOT_BYTES: usize = 2;
+
+/// The most rows a wrap-cache slot holds; a line with more is measured each time.
+const WRAP_SLOT_MAX_ROWS: u32 = u16::MAX as u32 - 1;
+
 /// Most bytes of preedit text: what one compositor `Preedit` event carries.
 pub const PREEDIT_MAX_BYTES: usize = TEXT_RUN_MAX_BYTES;
 
@@ -63,7 +79,7 @@ pub struct Limits {
 
 impl Limits {
     /// A document: 1 MiB of text (nsh's redirect limit), 64 Ki lines, 128 KiB and 512 steps
-    /// of undo. The arena is 1.4 MiB.
+    /// of undo. The arena is 1.5 MiB (the wrap cache is 128 KiB of it).
     pub const DOCUMENT: Self = Self {
         text_bytes: 1 << 20,
         lines: 1 << 16,
@@ -74,7 +90,7 @@ impl Limits {
     /// Bytes of arena an editor with these limits needs.
     pub const fn arena_bytes(self) -> usize {
         self.text_bytes as usize
-            + self.lines as usize * 4
+            + self.lines as usize * (4 + WRAP_SLOT_BYTES)
             + self.history_bytes as usize
             + self.history_steps as usize * STEP_BYTES
     }
@@ -155,6 +171,8 @@ pub struct Editor<S> {
     /// The composition in progress (#472), shown at the cursor; not part of the text.
     preedit: [u8; PREEDIT_MAX_BYTES],
     preedit_len: u8,
+    /// The view key the wrap cache's rows were measured for; 0 when it holds none.
+    wrap_key: u32,
 }
 
 impl<S: AsRef<[u8]> + AsMut<[u8]>> Editor<S> {
@@ -182,6 +200,7 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Editor<S> {
             },
             preedit: [0; PREEDIT_MAX_BYTES],
             preedit_len: 0,
+            wrap_key: 0,
         };
         editor.set_start(0, 0);
         Ok(editor)
@@ -514,8 +533,12 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Editor<S> {
         self.limits.text_bytes as usize
     }
 
-    fn pool_offset(&self) -> usize {
+    fn wrap_offset(&self) -> usize {
         self.lines_offset() + self.limits.lines as usize * 4
+    }
+
+    fn pool_offset(&self) -> usize {
+        self.wrap_offset() + self.limits.lines as usize * WRAP_SLOT_BYTES
     }
 
     fn steps_offset(&self) -> usize {
@@ -529,6 +552,56 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Editor<S> {
     fn set_start(&mut self, index: usize, value: usize) {
         let at = self.lines_offset() + index * 4;
         write_u32(self.arena.as_mut(), at, value as u32);
+    }
+
+    // ---- wrap cache (#471) ------------------------------------------------------------------
+
+    /// Rows line `index` wrapped into for view key `key`, if the cache holds them.
+    pub(super) fn cached_rows(&self, index: usize, key: u32) -> Option<u32> {
+        if key == 0 || key != self.wrap_key || index >= self.lines {
+            return None;
+        }
+        let at = self.wrap_offset() + index * WRAP_SLOT_BYTES;
+        let bytes = self.arena.as_ref();
+        let slot = u16::from_le_bytes([bytes[at], bytes[at + 1]]);
+        (slot != 0).then(|| u32::from(slot) - 1)
+    }
+
+    /// Remembers that line `index` wraps into `rows` rows for view key `key`. A new key
+    /// forgets every line first (the view was resized).
+    pub(super) fn cache_rows(&mut self, index: usize, key: u32, rows: u32) {
+        if key == 0 || index >= self.lines {
+            return;
+        }
+        if key != self.wrap_key {
+            let start = self.wrap_offset();
+            let end = start + self.lines * WRAP_SLOT_BYTES;
+            self.arena.as_mut()[start..end].fill(0);
+            self.wrap_key = key;
+        }
+        let slot = if rows <= WRAP_SLOT_MAX_ROWS {
+            rows as u16 + 1
+        } else {
+            0
+        };
+        let at = self.wrap_offset() + index * WRAP_SLOT_BYTES;
+        self.arena.as_mut()[at..at + 2].copy_from_slice(&slot.to_le_bytes());
+    }
+
+    /// Moves the slots of lines `from..lines` to start at `to` (the line index's shift).
+    fn shift_wrap(&mut self, from: usize, to: usize, lines: usize) {
+        let base = self.wrap_offset();
+        self.arena.as_mut().copy_within(
+            base + from * WRAP_SLOT_BYTES..base + lines * WRAP_SLOT_BYTES,
+            base + to * WRAP_SLOT_BYTES,
+        );
+    }
+
+    /// Forgets the rows of lines `range` (they were edited).
+    fn forget_wrap(&mut self, range: Range<usize>) {
+        let base = self.wrap_offset();
+        let bytes = base + range.start * WRAP_SLOT_BYTES..base + range.end * WRAP_SLOT_BYTES;
+        self.arena.as_mut()[bytes].fill(0);
     }
 
     /// Inserts bytes at `at`; the caller has checked the caps.
@@ -562,7 +635,10 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Editor<S> {
                 base + first * 4..base + lines * 4,
                 base + (first + added) * 4,
             );
+            self.shift_wrap(first, first + added, lines);
         }
+        // The line the insert lands in and every line it adds wrap afresh.
+        self.forget_wrap(first - 1..first + added);
         for i in first + added..lines + added {
             let s = self.start(i);
             self.set_start(i, s + n);
@@ -592,7 +668,10 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Editor<S> {
             self.arena
                 .as_mut()
                 .copy_within(base + past * 4..base + lines * 4, base + first * 4);
+            self.shift_wrap(past, first, lines);
         }
+        // The lines the delete joins become one, which wraps afresh.
+        self.forget_wrap(first - 1..first);
         self.lines -= removed;
         for i in first..self.lines {
             let s = self.start(i);
