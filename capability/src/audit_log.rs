@@ -2,7 +2,7 @@
 
 use crate::audit::{
     AuditEvent, AuditKind, AuditOutcome, AuditSink, PolicyRefusal, AUDIT_FLAG_FOLDED,
-    AUDIT_FLAG_HANDLE_RANGE, AUDIT_FLAG_REPEATS,
+    AUDIT_FLAG_HANDLE_RANGE, AUDIT_FLAG_LAUNCH, AUDIT_FLAG_REPEATS,
 };
 use crate::{CapabilityError, HolderId, ResourceClass, Rights};
 
@@ -22,6 +22,71 @@ pub const AUDIT_HOLDER_BUDGET: usize = 64;
 /// with them. One holder holds at most `AUDIT_HOLDER_BUDGET + AUDIT_LEDGER_BUDGET` records.
 pub const AUDIT_LEDGER_BUDGET: usize = 8;
 
+/// Most launch and end records of spawned programs ([`AUDIT_FLAG_LAUNCH`], #478) the ring holds
+/// at once (#504 H-3), in a lane of their own charged to the kernel: no other record pushes
+/// them out, and they push out no other record. The kernel keeps at most
+/// `MAX_NATIVE_CHILDREN` (6) programs alive at once, each with one launch record and no end
+/// record while it lives, so this lane never has to push out a live program's launch record
+/// (see `launch_victim`); ended programs' pairs go first.
+pub const AUDIT_LAUNCH_BUDGET: usize = 32;
+
+/// The share of a principal's budget in a lane its row's own instance keeps for itself
+/// (#504 H-2): the processes the instance spawned or forked together hold at most
+/// `budget - budget * AUDIT_INSTANCE_RESERVE_PERCENT / 100`, and each of them at most
+/// [`AUDIT_DESCENDANT_SHARE_PERCENT`] of the budget. With the ordinary budget of 64: the
+/// instance keeps 32, its descendants share 32, each at most 16. With the ledger budget 8: 4,
+/// 4, and 2 each.
+pub const AUDIT_INSTANCE_RESERVE_PERCENT: usize = 50;
+/// See [`AUDIT_INSTANCE_RESERVE_PERCENT`].
+pub const AUDIT_DESCENDANT_SHARE_PERCENT: usize = 25;
+
+/// The lanes a record is budgeted in: ordinary, privacy ledger (#432), program launches (#478).
+const LANES: usize = 3;
+const ORDINARY: usize = 0;
+const LEDGER: usize = 1;
+const LAUNCH: usize = 2;
+
+/// Whose budget a record counts against (#504): a principal (one per app row, chosen by the
+/// kernel), and whether the record's holder is a process the row's instance spawned or forked
+/// rather than the instance itself.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Charge {
+    pub principal: u64,
+    pub descendant: bool,
+}
+
+impl Charge {
+    /// A holder that is its own principal.
+    pub const fn holder(holder: HolderId) -> Self {
+        Self {
+            principal: holder.0,
+            descendant: false,
+        }
+    }
+}
+
+/// A principal's records in the ring, kept as records come and go (#504 H-4), so choosing what
+/// a full ring pushes out costs work in the number of principals, not of records.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Tally {
+    principal: u64,
+    held: [u16; LANES],
+    descendants: [u16; LANES],
+    /// Ordinary records no reader has been handed: what the principal recorded since the last
+    /// read.
+    unread: u16,
+    /// The sequence of its oldest ordinary record, 0 for none: ties go to the oldest.
+    oldest: u64,
+}
+
+const NO_TALLY: Tally = Tally {
+    principal: 0,
+    held: [0; LANES],
+    descendants: [0; LANES],
+    unread: 0,
+    oldest: 0,
+};
+
 /// Where [`BoundedAuditLog::record_event`] put an event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Recorded {
@@ -29,6 +94,9 @@ pub enum Recorded {
     Stored(u64),
     /// A repeat, merged into the earlier record with this sequence (its `count` went up).
     Merged(u64),
+    /// Took this sequence but was not kept (#504 H-2): a spawned or forked process past its
+    /// share with no record of its own to give up. Readers are told, as a loss naming it.
+    Lost(u64),
 }
 
 /// Fixed-capacity log of [`AuditEvent`] records with contiguous kernel-assigned sequences,
@@ -81,7 +149,13 @@ pub enum Recorded {
 pub struct BoundedAuditLog<const N: usize> {
     events: [AuditEvent; N],
     /// The budget each held record counts against, by index (#504).
-    principals: [u64; N],
+    charges: [Charge; N],
+    /// Per principal holding records, in no order (#504 H-4).
+    tallies: [Tally; N],
+    tally_count: usize,
+    /// Tally entries visited since the last [`Self::take_work`] (tests: per-record work).
+    #[cfg(test)]
+    work: core::cell::Cell<usize>,
     len: usize,
     next_sequence: u64,
     dropped: u64,
@@ -129,7 +203,14 @@ impl<const N: usize> BoundedAuditLog<N> {
     pub const fn with_budgets(holder_budget: usize, ledger_budget: usize) -> Self {
         Self {
             events: [AuditEvent::EMPTY; N],
-            principals: [0; N],
+            charges: [Charge {
+                principal: 0,
+                descendant: false,
+            }; N],
+            tallies: [NO_TALLY; N],
+            tally_count: 0,
+            #[cfg(test)]
+            work: core::cell::Cell::new(0),
             len: 0,
             next_sequence: 1,
             dropped: 0,
@@ -165,14 +246,30 @@ impl<const N: usize> BoundedAuditLog<N> {
     fn held_in_lane(&self, holder: HolderId, ledger: bool) -> usize {
         self.held()
             .iter()
-            .filter(|event| event.charged_holder() == holder && event.is_ledger_record() == ledger)
+            .filter(|event| {
+                event.charged_holder() == holder
+                    && lane_of(event) == if ledger { LEDGER } else { ORDINARY }
+            })
             .count()
     }
 
     /// Records sequences up to `sequence` as handed to a reader. Notes of records lost at or
     /// below it are no longer needed: the reader has been told of those gaps.
     pub fn mark_read(&mut self, sequence: u64) {
+        let before = self.read_through;
         self.read_through = self.read_through.max(sequence);
+        for index in 0..self.len {
+            let read = self.events[index].sequence;
+            if read > before
+                && read <= self.read_through
+                && lane_of(&self.events[index]) == ORDINARY
+            {
+                let principal = self.charges[index].principal;
+                if let Some(tally) = self.tally_index(principal) {
+                    self.tallies[tally].unread = self.tallies[tally].unread.saturating_sub(1);
+                }
+            }
+        }
         let mut kept = 0;
         for index in 0..self.loss_note_count {
             if self.loss_notes[index].last > self.read_through {
@@ -190,23 +287,106 @@ impl<const N: usize> BoundedAuditLog<N> {
 
     /// Records of `principal` in the log, ordinary ones or ledger ones: what its budget counts.
     pub fn held_by_principal(&self, principal: u64, ledger: bool) -> usize {
-        self.held()
+        let lane = if ledger { LEDGER } else { ORDINARY };
+        self.tally_index(principal)
+            .map_or(0, |tally| usize::from(self.tallies[tally].held[lane]))
+    }
+
+    /// Tally entries the ring has visited since the last call (tests only): the work of keeping
+    /// budgets and choosing what to push out, which must stay within a small multiple of the
+    /// number of principals per record (#504 H-4).
+    #[cfg(test)]
+    pub(crate) fn take_work(&self) -> usize {
+        self.work.replace(0)
+    }
+
+    /// Principals holding records.
+    pub fn principals(&self) -> usize {
+        self.tally_count
+    }
+
+    fn tally_index(&self, principal: u64) -> Option<usize> {
+        let found = self.tallies[..self.tally_count]
             .iter()
-            .zip(&self.principals[..self.len])
-            .filter(|(event, owner)| **owner == principal && event.is_ledger_record() == ledger)
-            .count()
+            .position(|tally| tally.principal == principal);
+        #[cfg(test)]
+        self.work
+            .set(self.work.get() + found.map_or(self.tally_count, |index| index + 1));
+        found
+    }
+
+    fn tally(&self, principal: u64) -> Tally {
+        self.tally_index(principal)
+            .map_or(NO_TALLY, |index| self.tallies[index])
+    }
+
+    /// Counts a record into its principal's tally (added) or out of it.
+    fn count(&mut self, index: usize, added: bool) {
+        let event = self.events[index];
+        let charge = self.charges[index];
+        let lane = lane_of(&event);
+        let unread = event.sequence > self.read_through && lane == ORDINARY;
+        let tally = match self.tally_index(charge.principal) {
+            Some(tally) => tally,
+            None => {
+                self.tallies[self.tally_count] = Tally {
+                    principal: charge.principal,
+                    ..NO_TALLY
+                };
+                self.tally_count += 1;
+                self.tally_count - 1
+            }
+        };
+        let entry = &mut self.tallies[tally];
+        let step = |value: u16| {
+            if added {
+                value.saturating_add(1)
+            } else {
+                value.saturating_sub(1)
+            }
+        };
+        entry.held[lane] = step(entry.held[lane]);
+        if charge.descendant {
+            entry.descendants[lane] = step(entry.descendants[lane]);
+        }
+        if unread {
+            entry.unread = step(entry.unread);
+        }
+        if lane == ORDINARY {
+            if added && entry.oldest == 0 {
+                entry.oldest = event.sequence;
+            } else if !added && entry.oldest == event.sequence {
+                let principal = charge.principal;
+                let next = (0..self.len)
+                    .filter(|&other| other != index)
+                    .filter(|&other| {
+                        self.charges[other].principal == principal
+                            && lane_of(&self.events[other]) == ORDINARY
+                    })
+                    .map(|other| self.events[other].sequence)
+                    .min()
+                    .unwrap_or(0);
+                self.tallies[tally].oldest = next;
+            }
+        }
+        let entry = &mut self.tallies[tally];
+        if entry.held.iter().all(|&held| held == 0) {
+            self.tally_count -= 1;
+            self.tallies[tally] = self.tallies[self.tally_count];
+        }
     }
 
     /// Adds `event` (its sequence is assigned here), charged to its own holder's budget, and
     /// says where it went.
     pub fn record_event(&mut self, event: AuditEvent) -> Recorded {
-        self.record_event_as(event, event.charged_holder().0)
+        self.record_event_as(event, Charge::holder(event.charged_holder()))
     }
 
-    /// Adds `event`, charged to the budget of `principal` (#504): the kernel charges every
-    /// process of one app row (its instance, the programs it spawned, the processes it forked)
-    /// to one principal, so children cannot multiply the row's share.
-    pub fn record_event_as(&mut self, mut event: AuditEvent, principal: u64) -> Recorded {
+    /// Adds `event`, charged to `charge` (#504): the kernel charges every process of one app
+    /// row (its instance, the programs it spawned, the processes it forked) to one principal,
+    /// so children cannot multiply the row's share, and marks the instance's descendants, so
+    /// they cannot spend the instance's share either.
+    pub fn record_event_as(&mut self, mut event: AuditEvent, charge: Charge) -> Recorded {
         let holder = event.charged_holder();
         let log_read = is_log_read(&event) && event.kind == AuditKind::Authorize;
         // Access records (#407) are never merged into, and an authorization looks past them,
@@ -230,103 +410,244 @@ impl<const N: usize> BoundedAuditLog<N> {
                 return self.summarise_repeat(index, &event);
             }
         }
-        let ledger = event.is_ledger_record();
-        let budget = if ledger {
-            self.ledger_budget
-        } else {
-            self.holder_budget
-        };
-        let at_budget = self.held_by_principal(principal, ledger) >= budget;
-        // At its budget the principal makes room with its oldest record when a reader has it;
-        // otherwise with the holder's own oldest record in the lane, or the principal's oldest
-        // when the holder has none there: a spawned program spends its own history before its
-        // row's.
-        let oldest_of_principal = at_budget.then(|| {
-            let mine = |holder_only: bool| {
-                self.held()
-                    .iter()
-                    .zip(&self.principals[..self.len])
-                    .position(|(held, owner)| {
-                        *owner == principal
-                            && held.is_ledger_record() == ledger
-                            && (!holder_only || held.charged_holder() == holder)
-                    })
-            };
-            let oldest = mine(false).expect("a principal at its budget has a record");
-            if self.events[oldest].sequence <= self.read_through {
-                // Already read: losing it loses nothing.
-                return oldest;
-            }
-            mine(true).unwrap_or(oldest)
-        });
-        // #504: rather than push out an unread record of its own, an allowed use of the very
-        // target an unread record of the holder's names (same class, resource, rights) is
+        let lane = lane_of(&event);
+        let room = self.room_in_principal(&event, charge, lane);
+        // #504: rather than push out an unread record, or lose this one, an allowed use of the
+        // very target an unread record of the holder's names (same class, resource, rights) is
         // counted there. Nothing else is folded: a use of another target, or one that changes
-        // authority, pushes out the principal's own oldest record, a loss the reader is told of
-        // and that names its holder.
-        if let Some(oldest) = oldest_of_principal {
-            if self.events[oldest].sequence > self.read_through && is_foldable_use(&event) {
-                let same = self.held().iter().rposition(|held| {
-                    held.sequence > self.read_through
-                        && held.count < u32::MAX
-                        && is_foldable_use(held)
-                        && same_target(held, &event)
-                });
-                if let Some(index) = same {
-                    return self.summarise_into(index, AUDIT_FLAG_FOLDED);
-                }
+        // authority, pushes out a record of the holder's own, a loss the reader is told of and
+        // that names its holder.
+        let costs_an_unread = match room {
+            Some(Some(index)) => self.events[index].sequence > self.read_through,
+            Some(None) => true,
+            None => false,
+        };
+        if costs_an_unread && is_foldable_use(&event) {
+            let same = self.held().iter().rposition(|held| {
+                held.sequence > self.read_through
+                    && held.count < u32::MAX
+                    && is_foldable_use(held)
+                    && same_target(held, &event)
+            });
+            if let Some(index) = same {
+                return self.summarise_into(index, AUDIT_FLAG_FOLDED);
             }
         }
         event.sequence = self.next_sequence;
         self.next_sequence += 1;
-        if let Some(oldest) = oldest_of_principal {
-            self.evict(oldest);
-        } else if self.len == N {
-            let victim = self.full_victim();
-            self.aged_out += 1;
-            self.evict(victim);
+        match room {
+            Some(Some(index)) => self.evict(index),
+            Some(None) => {
+                // #504 H-2: a descendant past its share with nothing of its own to give up
+                // loses this record, not its instance's or a sibling's.
+                self.note_loss(event.sequence, holder, event.program);
+                self.dropped += 1;
+                return Recorded::Lost(event.sequence);
+            }
+            None if self.len == N => match self.full_victim(&event, charge) {
+                Some(victim) => {
+                    self.aged_out += 1;
+                    self.evict(victim);
+                }
+                None => {
+                    self.note_loss(event.sequence, holder, event.program);
+                    self.dropped += 1;
+                    return Recorded::Lost(event.sequence);
+                }
+            },
+            None => {}
         }
         self.events[self.len] = event;
-        self.principals[self.len] = principal;
+        self.charges[self.len] = charge;
         self.len += 1;
+        self.count(self.len - 1, true);
         Recorded::Stored(event.sequence)
     }
 
-    /// The record a full log pushes out for a principal below its budget (#504). A record a
-    /// reader already has goes first, which loses nothing. Otherwise the oldest ordinary record
-    /// of the principal holding the most ordinary records (the oldest such on a tie; the oldest
-    /// record when all are ledger records).
+    /// Whether `event`, charged to `charge`, needs room made in its own principal's share of
+    /// `lane`, and where: `None` for no need, `Some(Some(index))` for the record to push out,
+    /// `Some(None)` when the event itself must go.
     ///
-    /// The invariant this keeps: when the log is full, an unread record is pushed out only from
-    /// a principal holding at least as many ordinary records as any other, so a principal
-    /// holding fewer than its fair share (`N` divided by the principals holding records) never
-    /// loses one to another principal's activity, however many processes that one has.
-    fn full_victim(&self) -> usize {
-        if self.events[0].sequence <= self.read_through {
-            return 0;
+    /// The principal's budget in the lane bounds all of it (#504 M3). Within it (H-2) the
+    /// instance keeps [`AUDIT_INSTANCE_RESERVE_PERCENT`]: its descendants together, and each
+    /// of them alone ([`AUDIT_DESCENDANT_SHARE_PERCENT`]), have a smaller cap. The invariant:
+    /// **a descendant's activity never pushes out an unread record of its row's instance or
+    /// of a sibling.** A descendant over a cap gives up a record a reader already has, else its
+    /// own oldest, else the new record. The instance at the budget gives up a read record,
+    /// else its own oldest, else its row's oldest. Launch records have their own rule
+    /// ([`Self::launch_victim`]).
+    fn room_in_principal(
+        &self,
+        event: &AuditEvent,
+        charge: Charge,
+        lane: usize,
+    ) -> Option<Option<usize>> {
+        let budget = self.budget(lane);
+        let tally = self.tally(charge.principal);
+        let holder = event.charged_holder();
+        let full = usize::from(tally.held[lane]) >= budget;
+        let over_share = charge.descendant
+            && (usize::from(tally.descendants[lane])
+                >= budget - budget * AUDIT_INSTANCE_RESERVE_PERCENT / 100
+                || self.held_in_charge(holder, charge.principal, lane)
+                    >= (budget * AUDIT_DESCENDANT_SHARE_PERCENT / 100).max(1));
+        if !full && !over_share {
+            return None;
         }
-        let principals = &self.principals[..self.len];
-        let mut victim: Option<(usize, usize)> = None;
-        for (index, held) in self.held().iter().enumerate() {
-            let owner = principals[index];
-            if held.is_ledger_record()
-                || self.held()[..index]
-                    .iter()
-                    .zip(&principals[..index])
-                    .any(|(earlier, p)| *p == owner && !earlier.is_ledger_record())
-            {
-                continue;
-            }
-            let count = self.held_by_principal(owner, false);
-            if victim.is_none_or(|(_, most)| count > most) {
-                victim = Some((index, count));
-            }
+        if lane == LAUNCH {
+            return Some(Some(self.launch_victim()));
         }
-        victim.map_or(0, |(index, _)| index)
+        let mine = |pick: &dyn Fn(usize) -> bool| {
+            (0..self.len).find(|&index| {
+                self.charges[index].principal == charge.principal
+                    && lane_of(&self.events[index]) == lane
+                    && pick(index)
+            })
+        };
+        let read = |index: usize| self.events[index].sequence <= self.read_through;
+        let own = |index: usize| self.events[index].charged_holder() == holder;
+        if charge.descendant {
+            // Only what the reader has, or the descendant's own.
+            let read_of_descendants =
+                mine(&|index| read(index) && (self.charges[index].descendant || full));
+            return Some(read_of_descendants.or_else(|| mine(&own)));
+        }
+        let oldest = mine(&|_| true);
+        Some(match oldest {
+            Some(index) if read(index) => Some(index),
+            _ => mine(&own).or(oldest),
+        })
     }
 
-    /// Counts a repeat of the refusal at `index` (#504). A run of refusals that named no live
-    /// capability also keeps the last handle tried, in `resource_id`
+    /// Ordinary or ledger or launch records of `holder` charged to `principal`.
+    fn held_in_charge(&self, holder: HolderId, principal: u64, lane: usize) -> usize {
+        (0..self.len)
+            .filter(|&index| {
+                self.charges[index].principal == principal
+                    && lane_of(&self.events[index]) == lane
+                    && self.events[index].charged_holder() == holder
+            })
+            .count()
+    }
+
+    const fn budget(&self, lane: usize) -> usize {
+        match lane {
+            ORDINARY => self.holder_budget,
+            LEDGER => self.ledger_budget,
+            _ => AUDIT_LAUNCH_BUDGET,
+        }
+    }
+
+    /// The launch-lane record to push out when the lane is full (#504 H-3): a record the reader
+    /// has; else the oldest record of an ended program (its launch while its end is held, or an
+    /// end whose launch is gone); else the oldest. A live program's launch record is never
+    /// taken while an ended one's is there, and with [`AUDIT_LAUNCH_BUDGET`] above twice the
+    /// kernel's live children there always is one.
+    fn launch_victim(&self) -> usize {
+        let launches = || (0..self.len).filter(|&index| lane_of(&self.events[index]) == LAUNCH);
+        let held = |kind: AuditKind, subject: HolderId| {
+            launches().any(|index| {
+                self.events[index].kind == kind && self.events[index].subject == subject
+            })
+        };
+        let first = launches().next().unwrap_or(0);
+        if self.events[first].sequence <= self.read_through {
+            return first;
+        }
+        launches()
+            .find(|&index| {
+                let event = &self.events[index];
+                match event.kind {
+                    AuditKind::Revoke => !held(AuditKind::Grant, event.subject),
+                    _ => held(AuditKind::Revoke, event.subject),
+                }
+            })
+            .unwrap_or(first)
+    }
+
+    /// The record a full log pushes out for a record that its principal's share has room for
+    /// (#504). A record a reader already has goes first, which loses nothing. Otherwise, from
+    /// the ordinary records only (ledger and launch records are never taken here):
+    ///
+    /// - when the principal recording holds at least its fair share (the ring's capacity over
+    ///   the principals holding records), its own, as [`Self::room_in_principal`] picks;
+    /// - else from the principal most over its fair share, by records since the last read,
+    ///   then by records held;
+    /// - else from the principal with the most records since the last read.
+    ///
+    /// So a principal within its fair share never loses an unread record while another is over
+    /// it, and one recording past its fair share pays for its own records (the framing case: a
+    /// principal one below another cannot make the other the victim). The choice costs a pass
+    /// over the principals, not over the records.
+    fn full_victim(&self, event: &AuditEvent, charge: Charge) -> Option<usize> {
+        if self.events[0].sequence <= self.read_through {
+            return Some(0);
+        }
+        let principals = self.tally_count.max(1);
+        let fair = N / principals;
+        let mine = self.tally(charge.principal);
+        if usize::from(mine.held[ORDINARY]) >= fair {
+            // A descendant with nothing of its own gives up the new record (H-2).
+            return self.own_oldest(event, charge).or_else(|| {
+                (!charge.descendant)
+                    .then(|| self.oldest_ordinary_of(charge.principal))
+                    .flatten()
+            });
+        }
+        #[cfg(test)]
+        self.work.set(self.work.get() + self.tally_count);
+        // Most records since the last read, then most held, then the oldest.
+        let key = |tally: &Tally| {
+            (
+                tally.unread,
+                tally.held[ORDINARY],
+                core::cmp::Reverse(tally.oldest),
+            )
+        };
+        // A descendant never makes its own row the victim (H-2): that would be its instance's
+        // or a sibling's record.
+        let eligible = |tally: &&Tally| {
+            tally.held[ORDINARY] > 0 && !(charge.descendant && tally.principal == charge.principal)
+        };
+        let over = self.tallies[..self.tally_count]
+            .iter()
+            .filter(eligible)
+            .filter(|tally| usize::from(tally.held[ORDINARY]) > fair)
+            .max_by_key(|tally| key(tally));
+        let victim = over.or_else(|| {
+            self.tallies[..self.tally_count]
+                .iter()
+                .filter(eligible)
+                .max_by_key(|tally| key(tally))
+        });
+        match victim {
+            Some(victim) => self.oldest_ordinary_of(victim.principal),
+            // No ordinary record to take: the oldest ledger record goes, still reported.
+            None => self
+                .own_oldest(event, charge)
+                .or_else(|| (0..self.len).find(|&index| lane_of(&self.events[index]) == LEDGER)),
+        }
+    }
+
+    /// The oldest ordinary record charged to `principal`.
+    fn oldest_ordinary_of(&self, principal: u64) -> Option<usize> {
+        (0..self.len).find(|&index| {
+            self.charges[index].principal == principal && lane_of(&self.events[index]) == ORDINARY
+        })
+    }
+
+    /// The oldest ordinary record of `event`'s own holder under `charge`.
+    fn own_oldest(&self, event: &AuditEvent, charge: Charge) -> Option<usize> {
+        let holder = event.charged_holder();
+        (0..self.len).find(|&index| {
+            self.charges[index].principal == charge.principal
+                && lane_of(&self.events[index]) == ORDINARY
+                && self.events[index].charged_holder() == holder
+        })
+    }
+
+    /// Counts a repeat of the refusal at `index` (#504). A run of refusals that named no
+    /// resource at all also keeps the last handle tried, in `resource_id`
     /// ([`AUDIT_FLAG_HANDLE_RANGE`]), so the run's range is on the record.
     fn summarise_repeat(&mut self, index: usize, event: &AuditEvent) -> Recorded {
         if !names_its_resource(event) {
@@ -382,8 +703,9 @@ impl<const N: usize> BoundedAuditLog<N> {
         if gone.sequence > self.read_through {
             self.note_loss(gone.sequence, gone.charged_holder(), gone.program);
         }
+        self.count(index, false);
         self.events.copy_within(index + 1..self.len, index);
-        self.principals.copy_within(index + 1..self.len, index);
+        self.charges.copy_within(index + 1..self.len, index);
         self.len -= 1;
         self.dropped += 1;
     }
@@ -601,11 +923,25 @@ fn same_target(held: &AuditEvent, event: &AuditEvent) -> bool {
 /// Whether a refusal's `resource_id` is a resource its handle resolved to (#504): every refusal
 /// but an invalid or stale handle, which named no live capability of the holder.
 fn names_its_resource(event: &AuditEvent) -> bool {
-    !matches!(
+    let unresolved = matches!(
         CapabilityError::from_u8(event.outcome.error_code)
             .filter(|_| event.outcome.tag == AuditOutcome::TAG_DENIED),
         Some(CapabilityError::InvalidHandle | CapabilityError::StaleHandle)
-    )
+    );
+    // #504 H-1: a refusal that still names a target (a process-control probe names the pid it
+    // aimed at) keeps it: only one naming no resource at all is a handle walk.
+    !unresolved || event.resource_id != 0
+}
+
+/// The lane a record is budgeted in.
+fn lane_of(event: &AuditEvent) -> usize {
+    if event.flags & AUDIT_FLAG_LAUNCH != 0 {
+        LAUNCH
+    } else if event.is_ledger_record() {
+        LEDGER
+    } else {
+        ORDINARY
+    }
 }
 
 /// The same holder refused the same operation for the same reason (#504): kind, actor,
@@ -694,6 +1030,13 @@ mod tests {
             0,
             Err(CapabilityError::InvalidHandle),
         )
+    }
+
+    fn row_charge(principal: u64, descendant: bool) -> Charge {
+        Charge {
+            principal,
+            descendant,
+        }
     }
 
     /// The kernel granting `subject` a capability on object `slot`: charged to `subject`.
@@ -1337,6 +1680,28 @@ mod tests {
         )
     }
 
+    /// A refusal of handle `slot` that names no resource (resource 0): a handle walk's.
+    fn walk_probe(
+        actor: u64,
+        class: ResourceClass,
+        slot: u64,
+        error: CapabilityError,
+    ) -> AuditEvent {
+        crate::audit::event_for(
+            0,
+            HolderId(actor),
+            ResourceRef {
+                class,
+                id: 0,
+                instance_generation: 0,
+            },
+            Rights::READ,
+            CapabilityHandle::new(slot as u16, 1),
+            0,
+            Err(error),
+        )
+    }
+
     /// Every record a reader from sequence 1 is handed, read in pages as the audit service does.
     fn read_all<const N: usize>(log: &BoundedAuditLog<N>) -> alloc::vec::Vec<AuditEvent> {
         let mut out = alloc::vec::Vec::new();
@@ -1377,7 +1742,7 @@ mod tests {
         let mut walked = 0u64;
         for family in FAMILIES {
             for handle in 0..256u64 {
-                log.record(refusal(9, family, handle, ERRORS[(handle % 3) as usize]));
+                log.record(walk_probe(9, family, handle, ERRORS[(handle % 3) as usize]));
                 walked += 1;
             }
         }
@@ -1501,7 +1866,7 @@ mod tests {
         // Handles that named nothing collapse, keeping the first and last tried.
         let mut log = BoundedAuditLog::<64>::new();
         for slot in 3..103u64 {
-            log.record(refusal(
+            log.record(walk_probe(
                 2,
                 ResourceClass::Console,
                 slot,
@@ -1516,6 +1881,179 @@ mod tests {
         assert_eq!(run.resource_id, CapabilityHandle::new(102, 1).encode());
     }
 
+    /// #504 H-2: inside one row, a spawned program's activity never pushes out an unread record
+    /// of the row's instance or of a sibling; each child is held to its share and pays with
+    /// its own records.
+    #[test]
+    fn children_cannot_spend_their_instances_or_siblings_records() {
+        let mut log = BoundedAuditLog::<256>::new();
+        let (shell, row) = (200, 300);
+        for slot in 0..10 {
+            log.record_event_as(grant_to(shell, slot), row_charge(row, false));
+        }
+        let sibling = 201;
+        for slot in 0..5 {
+            log.record_event_as(grant_to(sibling, slot), row_charge(row, true));
+        }
+        let mut lost_children = 0;
+        for child in 202..207u64 {
+            for slot in 0..100 {
+                if let Recorded::Lost(_) =
+                    log.record_event_as(grant_to(child, slot), row_charge(row, true))
+                {
+                    lost_children += 1;
+                }
+            }
+        }
+        // The shell's and the quiet sibling's records are all still there.
+        for slot in 0..10 {
+            assert!(log
+                .held()
+                .iter()
+                .any(|e| e.subject == HolderId(shell) && e.resource_id == slot));
+        }
+        assert_eq!(log.held_in_charge(HolderId(sibling), row, ORDINARY), 5);
+        let budget = AUDIT_HOLDER_BUDGET;
+        let each = budget * AUDIT_DESCENDANT_SHARE_PERCENT / 100;
+        let pool = budget - budget * AUDIT_INSTANCE_RESERVE_PERCENT / 100;
+        for child in 202..207u64 {
+            assert!(log.held_in_charge(HolderId(child), row, ORDINARY) <= each);
+        }
+        assert!(usize::from(log.tally(row).descendants[ORDINARY]) <= pool);
+        // A child that found the pool full lost its own new records, said so.
+        assert!(lost_children > 0);
+        // The shell, still within its reserve, records as before.
+        assert!(matches!(
+            log.record_event_as(grant_to(shell, 99), row_charge(row, false)),
+            Recorded::Stored(_)
+        ));
+        let records = read_all(&log);
+        // Losses are the children's (a run spanning two children names neither).
+        for event in records.iter().filter(|e| e.kind == AuditKind::Lost) {
+            if let Some(holder) = event.lost_holder() {
+                assert!((202..207).contains(&holder.0), "{event:?}");
+            }
+        }
+        let held = records.iter().filter(|e| e.kind != AuditKind::Lost).count() as u64;
+        assert_eq!(
+            held + log.dropped(),
+            log.next_sequence() - 1,
+            "counts exact"
+        );
+    }
+
+    /// #504 H-3: a row spawning and reaping 200 programs in one drain window cannot push out
+    /// another row's live program's launch record.
+    #[test]
+    fn spawn_churn_cannot_push_out_a_live_programs_launch_record() {
+        let launch = |pid: u64, end: bool| {
+            let mut event = AuditEvent::new(
+                if end {
+                    AuditKind::Revoke
+                } else {
+                    AuditKind::Grant
+                },
+                HolderId::KERNEL,
+                ResourceRef::process(pid, 0),
+                Rights::empty(),
+            )
+            .with_subject(HolderId(pid));
+            event.flags = AUDIT_FLAG_LAUNCH;
+            event
+        };
+        let kernel = Charge::holder(HolderId::KERNEL);
+        let mut log = BoundedAuditLog::<256>::new();
+        let Recorded::Stored(live) = log.record_event_as(launch(900, false), kernel) else {
+            panic!()
+        };
+        for pid in 1000..1200u64 {
+            log.record_event_as(launch(pid, false), kernel);
+            log.record_event_as(grant_to(pid, 0), row_charge(400, true));
+            log.record_event_as(launch(pid, true), kernel);
+        }
+        assert_eq!(log.get(live).unwrap().subject, HolderId(900));
+        assert!(usize::from(log.tally(0).held[LAUNCH]) <= AUDIT_LAUNCH_BUDGET);
+    }
+
+    /// #504 H-4: a full ring with the reader stalled: an attacker one below a busy service
+    /// cannot make the service the victim; and choosing costs work in principals, not records.
+    #[test]
+    fn a_full_ring_takes_from_the_principal_recording_past_its_fair_share() {
+        let mut log = BoundedAuditLog::<256>::new();
+        let (service, attacker) = (10, 11);
+        let fill = |log: &mut BoundedAuditLog<256>, principal: u64, records: u64| {
+            for slot in 0..records {
+                log.record_event_as(grant_to(principal, slot), row_charge(principal, false));
+            }
+        };
+        fill(&mut log, service, 64);
+        fill(&mut log, 12, 64);
+        fill(&mut log, 13, 64);
+        fill(&mut log, attacker, 63);
+        fill(&mut log, 14, 1);
+        assert_eq!(log.len(), 256);
+        log.take_work();
+        log.record_event_as(grant_to(attacker, 1000), row_charge(attacker, false));
+        let work = log.take_work();
+        assert!(work <= 6 * log.principals() + 6, "work {work}");
+        assert_eq!(
+            log.held_by_principal(service, false),
+            64,
+            "the service keeps every record"
+        );
+        assert_eq!(
+            log.held_by_principal(attacker, false),
+            63,
+            "the attacker paid"
+        );
+        // A quiet principal recording takes from the one most over its fair share by recent
+        // records, never from one within it.
+        log.record_event_as(grant_to(14, 5), row_charge(14, false));
+        assert_eq!(log.held_by_principal(14, false), 2);
+        assert!(log.held_by_principal(attacker, false) >= 62);
+    }
+
+    /// #504 H-1: invalid-handle probes that still name their target (a terminate of a pid)
+    /// keep each target: they are never a handle range, and never overwritten.
+    #[test]
+    fn invalid_handle_probes_of_named_targets_keep_each_target() {
+        let mut log = BoundedAuditLog::<64>::new();
+        let terminate = |pid: u64, slot: u16| {
+            crate::audit::event_for(
+                0,
+                HolderId(2),
+                ResourceRef::process(pid, 0),
+                Rights::TERMINATE,
+                CapabilityHandle::new(slot, 1),
+                0,
+                Err(CapabilityError::InvalidHandle),
+            )
+        };
+        for (slot, pid) in [(1, 0xA), (2, 0xB), (3, 0xC), (4, 0xA), (5, 0xB)] {
+            log.record(terminate(pid, slot));
+        }
+        let records = read_all(&log);
+        let targets: alloc::vec::Vec<(u64, u32, u8)> = records
+            .iter()
+            .map(|e| (e.resource_id, e.count, e.flags & AUDIT_FLAG_HANDLE_RANGE))
+            .collect();
+        assert_eq!(targets, [(0xA, 2, 0), (0xB, 2, 0), (0xC, 0, 0)]);
+        // The kernel's line shows a range as handles, never as a resource.
+        let mut walk = BoundedAuditLog::<8>::new();
+        for slot in 7..9 {
+            walk.record(walk_probe(2, ResourceClass::Console, slot, ERRORS[0]));
+        }
+        let mut line = alloc::string::String::new();
+        crate::format_audit_line(&walk.get(1).unwrap(), &mut line).unwrap();
+        assert!(!line.contains(" resource="), "{line}");
+        let first = CapabilityHandle::new(7, 1).encode();
+        let last = CapabilityHandle::new(8, 1).encode();
+        assert!(
+            line.contains(&alloc::format!(" handles={first}..{last} ")),
+            "{line}"
+        );
+    }
+
     /// #504 M3: a row and its six children, flooding beside five busy rows, cannot push out a
     /// quiet row's unread records; every loss is reported, and names a busy holder.
     #[test]
@@ -1523,15 +2061,15 @@ mod tests {
         let mut log = BoundedAuditLog::<256>::new();
         let quiet_row = 400;
         for slot in 0..3 {
-            log.record_event_as(grant_to(40, slot), quiet_row);
+            log.record_event_as(grant_to(40, slot), row_charge(quiet_row, false));
         }
         for round in 0..300u64 {
             for row in 0..5u64 {
-                log.record_event_as(grant_to(100 + row, round), 1000 + row);
+                log.record_event_as(grant_to(100 + row, round), row_charge(1000 + row, false));
             }
             // The row's instance (pid 200) and its six spawned children, one budget.
             for pid in 200..207u64 {
-                log.record_event_as(grant_to(pid, round), 300);
+                log.record_event_as(grant_to(pid, round), row_charge(300, pid != 200));
             }
         }
         for seq in 1..=3 {
@@ -1681,15 +2219,15 @@ mod tests {
         // Two holders of one principal at its budget each lose their own oldest: one run of
         // two holders' records names neither.
         let mut log = BoundedAuditLog::<8>::with_holder_budget(2);
-        log.record_event_as(grant_to(1, 0), 50);
-        log.record_event_as(grant_to(2, 0), 50);
-        log.record_event_as(grant_to(2, 1), 50);
+        log.record_event_as(grant_to(1, 0), row_charge(50, false));
+        log.record_event_as(grant_to(2, 0), row_charge(50, true));
+        log.record_event_as(grant_to(2, 1), row_charge(50, true));
         let mut buf = [AuditEvent::EMPTY; 1];
         log.read_from(1, &mut buf);
         assert_eq!(buf[0].sequence, 1);
         log.read_from(2, &mut buf);
         assert_eq!(buf[0], AuditEvent::lost_by(2, 1, HolderId(2), 0));
-        log.record_event_as(grant_to(1, 1), 50);
+        log.record_event_as(grant_to(1, 1), row_charge(50, false));
         log.read_from(1, &mut buf);
         assert_eq!(buf[0], AuditEvent::lost(1, 2), "holders 1 and 2");
         // Records never stored name nobody.

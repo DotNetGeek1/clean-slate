@@ -258,7 +258,9 @@ pub const AUDIT_FLAG_REPEATS: u8 = 1 << 0;
 /// out its older records: `count` includes them.
 pub const AUDIT_FLAG_FOLDED: u8 = 1 << 1;
 /// #504: with [`AUDIT_FLAG_REPEATS`], the refusals named no live capability (invalid or stale
-/// handles); `handle` is the first handle tried and `resource_id` the last.
+/// handles) and no resource (`resource_id` was 0 in each); `handle` is the first handle tried
+/// and `resource_id` holds the last. A record with this flag names no resource: `resource_id`
+/// is overloaded only on such records, since no spare field is left.
 pub const AUDIT_FLAG_HANDLE_RANGE: u8 = 1 << 2;
 /// #478: the kernel's launch record of a spawned program (a grant to the child) or its end
 /// record (a revoke of it), both carrying the child's app word in `handle`.
@@ -532,6 +534,13 @@ pub fn format_audit_line(event: &AuditEvent, f: &mut impl core::fmt::Write) -> c
             f.write_str(" to=")?;
             destination.write_to(f)?;
         }
+        // #504: a run of handles that named nothing has a range, not a resource.
+        None if event.flags & AUDIT_FLAG_HANDLE_RANGE != 0 => {
+            f.write_str(" handles=")?;
+            write_u64(event.handle, f)?;
+            f.write_str("..")?;
+            write_u64(event.resource_id, f)?;
+        }
         None => {
             f.write_str(" resource=")?;
             write_u64(event.resource_id, f)?;
@@ -560,10 +569,6 @@ pub fn format_audit_line(event: &AuditEvent, f: &mut impl core::fmt::Write) -> c
         AUDIT_FLAG_REPEATS => f.write_str(" summary=repeats")?,
         AUDIT_FLAG_FOLDED => f.write_str(" summary=folded")?,
         _ => f.write_str(" summary=repeats,folded")?,
-    }
-    if event.flags & AUDIT_FLAG_HANDLE_RANGE != 0 {
-        f.write_str(" last-handle=")?;
-        write_u64(event.resource_id, f)?;
     }
     if event.program != 0 {
         f.write_str(" program=")?;

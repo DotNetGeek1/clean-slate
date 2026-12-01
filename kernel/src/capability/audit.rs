@@ -10,7 +10,7 @@ use crate::sync::global_cell::GlobalCell;
 use clean_slate_capability::syscall_abi::SYSCALL_NR_CAP_AUDIT_READ;
 use clean_slate_capability::{
     event_for, format_audit_line, AuditEvent, AuditKind, BoundedAuditLog, CapabilityError,
-    CapabilityHandle, HolderId, Recorded, ResourceClass, ResourceRef, Rights,
+    CapabilityHandle, Charge, HolderId, Recorded, ResourceClass, ResourceRef, Rights,
     AUDIT_EVENT_SIZE_BYTES, AUDIT_FLAG_LAUNCH,
 };
 
@@ -78,23 +78,91 @@ fn audit_timestamp_ns() -> u64 {
 /// Marks a budget principal that is an app row, not a holder (pids stay far below it).
 const ROW_PRINCIPAL: u64 = 1 << 63;
 
+/// Row instances by row: `(pid, row)`, one per row, replaced when the row restarts.
+const ROW_INSTANCES: usize = 32;
+/// Linux processes forked from a row's process tree: `(pid, row)`, oldest replaced first.
+const ROW_FORKS: usize = 64;
+
+/// Who belongs to which row, for the ring budget (#504). Kept here, apart from the service
+/// controller and the process registry, and filled by the paths that launch an instance or
+/// fork a process: [`audit_charge`] runs inside those paths (a launch records its grants while
+/// the controller is borrowed), so it must not borrow either of them again (#504 L-1).
+struct RowMembers {
+    instances: [(u64, u64); ROW_INSTANCES],
+    forks: [(u64, u64); ROW_FORKS],
+    next_fork: usize,
+}
+
+static ROW_MEMBERS: GlobalCell<RowMembers> = GlobalCell::new(RowMembers {
+    instances: [(0, 0); ROW_INSTANCES],
+    forks: [(0, 0); ROW_FORKS],
+    next_fork: 0,
+});
+
+fn row_members() -> &'static mut RowMembers {
+    unsafe { &mut *ROW_MEMBERS.get() }
+}
+
+/// The controller launched `pid` as the instance of manifest row `row` (#504): its records
+/// count against the row's budget, as its instance's.
+#[cfg_attr(not(clean_slate_system_init), allow(dead_code))]
+pub(crate) fn register_row_instance(pid: u64, row: u64) {
+    let members = row_members();
+    let slot = members
+        .instances
+        .iter()
+        .position(|(_, known)| *known == row)
+        .or_else(|| members.instances.iter().position(|(known, _)| *known == 0))
+        .unwrap_or(0);
+    members.instances[slot] = (pid, row);
+}
+
+/// A Linux `fork` of `parent` made `child` (#504): when the parent belongs to a row, the child
+/// counts against that row's budget as a descendant. A fork the table no longer has room for
+/// replaces the oldest; that process then counts against its own budget.
+#[cfg_attr(not(clean_slate_linux_proc), allow(dead_code))]
+pub(crate) fn register_fork(parent: u64, child: u64) {
+    let Some(row) = row_of(parent).map(|(row, _)| row) else {
+        return;
+    };
+    let members = row_members();
+    let slot = members.next_fork;
+    members.forks[slot] = (child, row);
+    members.next_fork = (slot + 1) % ROW_FORKS;
+}
+
+/// The row `pid` belongs to, and whether it is a descendant of the row's instance.
+fn row_of(pid: u64) -> Option<(u64, bool)> {
+    #[cfg(clean_slate_native_spawn)]
+    if let Some(app) = crate::service::native_spawn::child_app(pid) {
+        return Some((clean_slate_native_abi::spawn::app_row(app), true));
+    }
+    let members = row_members();
+    if let Some((_, row)) = members.instances.iter().find(|(known, _)| *known == pid) {
+        return Some((*row, false));
+    }
+    members
+        .forks
+        .iter()
+        .find(|(known, _)| *known == pid && pid != 0)
+        .map(|(_, row)| (*row, true))
+}
+
 /// The ring budget a record counts against (#504): one per app row, shared by the row's
-/// instance and every process it spawned or forked (the app the kernel attests for the holder,
-/// `net_app::app_of_live`); the holder itself for a process of no row; the kernel's for the
-/// kernel's own records and for a program's launch and end records, which the program must not
-/// be able to push out.
-fn budget_principal(event: &AuditEvent) -> u64 {
+/// instance and every process it spawned or forked, the latter marked as descendants (H-2);
+/// the holder itself for a process of no row; the kernel's for the kernel's own records and
+/// for a program's launch and end records, which the program must not be able to push out.
+fn audit_charge(event: &AuditEvent) -> Charge {
     let holder = event.charged_holder();
     if holder == HolderId::KERNEL || event.flags & AUDIT_FLAG_LAUNCH != 0 {
-        return HolderId::KERNEL.0;
+        return Charge::holder(HolderId::KERNEL);
     }
-    let app = crate::service::net_app::app_of_live(holder.0);
-    // An opaque app word (the self-test app) is no row: its `app_row` is itself, past u32.
-    let row = clean_slate_native_abi::spawn::app_row(app);
-    if row != 0 && row <= u64::from(u32::MAX) {
-        ROW_PRINCIPAL | row
-    } else {
-        holder.0
+    match row_of(holder.0) {
+        Some((row, descendant)) if row != 0 && row <= u64::from(u32::MAX) => Charge {
+            principal: ROW_PRINCIPAL | row,
+            descendant,
+        },
+        _ => Charge::holder(holder),
     }
 }
 
@@ -113,11 +181,14 @@ pub(crate) fn record(mut event: AuditEvent) {
             event.program = running;
         }
     }
-    let principal = budget_principal(&event);
+    let principal = audit_charge(&event);
     let class = event.class;
     let log = unsafe { audit_log_mut() };
-    let (Recorded::Stored(sequence) | Recorded::Merged(sequence)) =
-        log.record_event_as(event, principal);
+    let sequence = match log.record_event_as(event, principal) {
+        Recorded::Stored(sequence) | Recorded::Merged(sequence) => sequence,
+        // Not kept: a descendant past its share (#504 H-2); its loss is reported in-band.
+        Recorded::Lost(_) => return,
+    };
     let echo = unsafe { *AUDIT_SERIAL_ECHO.get() };
     // Serial `[AUD ]` lines are for attribution proof (M6.7/M6.8 gates), not every
     // capability check — object-service polls would otherwise flood the log. A merged

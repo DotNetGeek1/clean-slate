@@ -35,6 +35,10 @@ use clean_slate_service_fixtures::manifest::Grant;
 /// Children alive or awaiting their parent's `WAIT` at once, across the system.
 pub(crate) const MAX_NATIVE_CHILDREN: usize = 6;
 
+// #504 H-3: the audit ring's launch lane holds every live child's launch record and still has
+// an ended program's record to give up first.
+const _: () = assert!(2 * MAX_NATIVE_CHILDREN < clean_slate_capability::AUDIT_LAUNCH_BUDGET);
+
 /// The spawn grants a manifest row's instance holds.
 pub(crate) fn row_spawn_grants(grants: &[Grant]) -> SpawnGrants {
     grants
