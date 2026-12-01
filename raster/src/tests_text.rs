@@ -237,13 +237,25 @@ fn measurement_known_strings() {
         assert!(s.advance('i') < s.advance('M'));
         assert_eq!(s.advance('\t'), replacement(s).advance);
     }
-    // 13 px: 71 px before fitting; fitted stems and side bearings round per glyph.
+    // 13 px: 71 px before fitting; fitted stems and side bearings round per glyph, and the
+    // fitted space is 4 px.
     let widths = all_strikes().map(|s| s.measure("Hello, world").width);
-    assert_eq!(widths, [76, 148, 220, 80, 156, 233]);
+    assert_eq!(widths, [77, 148, 220, 81, 156, 233]);
     let widths = all_strikes().map(|s| s.measure(SAMPLE).width);
-    assert_eq!(widths, [309, 595, 887, 316, 628, 927]);
-    // The space: 260 of 1000 units rounds to 3 px at 13 px (3.38) in both weights.
-    assert_eq!(NOTO_SANS_13.advance(' '), 3);
+    assert_eq!(widths, [316, 595, 887, 323, 628, 927]);
+}
+
+/// The fitted 13 px space is 4 px in both weights (3.38 px unfitted, widened with the
+/// fitted letters); unfitted sizes keep the font's space. A no-break space always
+/// matches a space.
+#[test]
+fn space_advances() {
+    let expected = [4, 7, 10, 4, 7, 10];
+    for (s, want) in all_strikes().into_iter().zip(expected) {
+        assert_eq!(s.advance(' '), want, "{} px", s.size_px());
+        assert_eq!(s.advance('\u{A0}'), s.advance(' '), "{} px", s.size_px());
+        assert_eq!(s.glyph('\u{A0}').width, 0);
+    }
 }
 
 fn render(s: &FontStrike, w: u32, h: u32, origin: (i32, i32), clip: Option<Rect>) -> Vec<u8> {
@@ -269,10 +281,10 @@ fn render(s: &FontStrike, w: u32, h: u32, origin: (i32, i32), clip: Option<Rect>
 fn reference_render_golden_crc32() {
     // Regular 26 and 39 px are unfitted and unchanged since #469.
     const GOLDEN: [u32; 6] = [
-        0x6D42_900C,
+        0xA15F_17BE,
         0x8B64_ED47,
         0x808C_921E,
-        0xA9BC_BBFD,
+        0x7CEF_D48F,
         0xA03A_F7E7,
         0x61BB_E98C,
     ];

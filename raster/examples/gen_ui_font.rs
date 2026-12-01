@@ -24,6 +24,7 @@
 //! plus the unfitted right side bearing, rounded. Regular body text also gets 0.4 px of
 //! stem emboldening (the fraction is kept as a partial column right of a crisp edge) and a
 //! midtone coverage boost, because the sRGB-space blend thins light text on dark surfaces.
+//! The fitted space grows with the letters and is at least 4 px (`fitted_space_advance`).
 //! The 26 and 39 px strikes are not fitted: at those sizes fitting gained little.
 
 use std::path::PathBuf;
@@ -125,6 +126,7 @@ pub fn generate(ttfs: &[Vec<u8>]) -> Result<Vec<(String, Vec<u8>)>, String> {
         let font = Font::parse(ttf)?;
         let blues = Blues::measure(&font)?;
         let mut gids = Vec::new();
+        let mut codes = Vec::new();
         for (first, last) in RANGES {
             for code in first..=last {
                 let gid = font.cmap(code)?;
@@ -132,21 +134,24 @@ pub fn generate(ttfs: &[Vec<u8>]) -> Result<Vec<(String, Vec<u8>)>, String> {
                     return Err(format!("U+{code:04X} is not in {}", face.ttf));
                 }
                 gids.push(gid);
+                codes.push(code);
             }
         }
         // Replacement: U+FFFD when the font has it, otherwise `.notdef` (glyph 0, a box).
         gids.push(font.cmap(0xFFFD)?);
+        codes.push(0xFFFD);
 
         for (ppem, line) in STRIKES {
             let fit = if ppem == 13 { face.fit_13 } else { Fit::NONE };
             let descent = ceil_div(-i64::from(font.descender) * i64::from(ppem), font.upem) as u32;
             let ascent = line - descent;
+            let space = fitted_space_advance(&font, &blues, ppem, fit)?;
             let mut entries = Vec::with_capacity(gids.len());
             let mut blob = Vec::new();
             let mut min_left = 0i64;
-            for &gid in &gids {
+            for (&gid, &code) in gids.iter().zip(&codes) {
                 let contours = font.outline(gid, 0)?;
-                let (advance, bm) = rasterize(
+                let (mut advance, bm) = rasterize(
                     &contours,
                     ppem,
                     font.upem,
@@ -154,6 +159,9 @@ pub fn generate(ttfs: &[Vec<u8>]) -> Result<Vec<(String, Vec<u8>)>, String> {
                     fit,
                     i64::from(font.advance(gid)?),
                 );
+                if let (Some(space), 0x20 | 0xA0) = (space, code) {
+                    advance = space;
+                }
                 if bm.width > 0 {
                     min_left = min_left.min(bm.left);
                 }
@@ -207,6 +215,44 @@ pub fn generate(ttfs: &[Vec<u8>]) -> Result<Vec<(String, Vec<u8>)>, String> {
     }
     out.insert(0, (RUST_PATH.to_string(), rust.into_bytes()));
     Ok(out)
+}
+
+/// Narrowest space of a grid-fitted strike, in pixels. At 13 px the growth rule below gives
+/// 3.50 px for Regular (letters grow 3.7%) and 3.47 px for Bold (3.3%): right on the
+/// rounding edge, and 3 px reads as letters running together (#471 previews). 4 px is the
+/// owner-approved width for both weights.
+const MIN_FITTED_SPACE: i64 = 4;
+
+/// The space advance of a grid-fitted strike, or `None` for an unfitted one.
+///
+/// Fitting widens letters: their advances are the fitted ink plus the unfitted side
+/// bearings, and fitted stems are whole pixels (plus emboldening), so a fitted line of
+/// letters is a few per cent wider than the outline says. The space has no ink and would
+/// keep its plain scaled width, so words would close up relative to the letters. Instead
+/// it grows by the same factor as the letters A-Z and a-z, measured here, rounded to
+/// nearest, and never below [`MIN_FITTED_SPACE`]. U+0020 and U+00A0 both take it, so a
+/// no-break space always matches a space.
+fn fitted_space_advance(
+    font: &Font,
+    blues: &Blues,
+    ppem: u32,
+    fit: Fit,
+) -> Result<Option<i64>, String> {
+    if fit == Fit::NONE {
+        return Ok(None);
+    }
+    let (mut fitted_px, mut units) = (0i64, 0i64);
+    for ch in ('A'..='Z').chain('a'..='z') {
+        let gid = font.cmap(ch as u32)?;
+        let advance = i64::from(font.advance(gid)?);
+        let contours = font.outline(gid, 0)?;
+        fitted_px += rasterize(&contours, ppem, font.upem, Some(blues), fit, advance).0;
+        units += advance;
+    }
+    let space_units = i64::from(font.advance(font.cmap(0x20)?)?);
+    // space_units * ppem / upem scaled by fitted_px / (units * ppem / upem).
+    let grown = round_div(space_units * fitted_px, units);
+    Ok(Some(grown.max(MIN_FITTED_SPACE)))
 }
 
 fn check_range(what: &str, v: i64, lo: i64, hi: i64) -> Result<(), String> {
