@@ -158,6 +158,9 @@ jobs:
         run: |
           cargo clippy -p clean-slate-ui --all-targets -- -D warnings
           cargo clippy -p clean-slate-ui --target x86_64-unknown-uefi -- -D warnings
+          # Strike slots the default leaves out (#515): ASCII subsets and unlinked sizes.
+          cargo clippy -p clean-slate-ui --all-targets --no-default-features --features font-13,font-26-ascii -- -D warnings
+          cargo clippy -p clean-slate-ui --no-default-features -- -D warnings
 
       - name: Clippy (capability)
         run: cargo clippy -p clean-slate-capability --all-targets -- -D warnings
@@ -441,6 +444,7 @@ jobs:
           cargo test -p clean-slate-store
           cargo test -p clean-slate-raster
           cargo test -p clean-slate-ui
+          cargo test -p clean-slate-ui --no-default-features --features font-13,font-26-ascii --lib text::slots
           cargo test -p clean-slate-capability
           cargo test -p clean-slate-native-abi
           cargo test -p clean-slate-graphics

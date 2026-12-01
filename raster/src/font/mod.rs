@@ -1,4 +1,5 @@
-//! Embedded Spleen 8×16 glyph atlas and the proportional Noto Sans strikes.
+//! Embedded Spleen 8×16 glyph atlas and the proportional Noto Sans strikes, each also as a
+//! printable-ASCII subset (#515).
 
 mod noto_sans;
 mod proportional;
@@ -76,3 +77,44 @@ pub static NOTO_SANS_STRIKES: [&FontStrike; 3] = [&NOTO_SANS_13, &NOTO_SANS_26, 
 /// of drawing a regular run twice).
 pub static NOTO_SANS_BOLD_STRIKES: [&FontStrike; 3] =
     [&NOTO_SANS_BOLD_13, &NOTO_SANS_BOLD_26, &NOTO_SANS_BOLD_39];
+
+/// Declares the printable-ASCII subset of a generated strike (#515): its ASCII glyphs, `…`
+/// (so truncation looks the same) and the replacement, copied unchanged at compile time, so
+/// an image that links only the subset does not link the rest of the strike's coverage.
+macro_rules! ascii_strike {
+    ($(#[$doc:meta])* $name:ident = $full:ident) => {
+        $(#[$doc])*
+        pub static $name: FontStrike = {
+            const LEN: usize = $full.ascii_coverage_len();
+            static GLYPHS: [proportional::GlyphEntry; proportional::SUBSET + 1] =
+                $full.ascii_glyphs();
+            static COVERAGE: [u8; LEN] = $full.ascii_coverage::<LEN>();
+            $full.ascii_subset(&GLYPHS, &COVERAGE)
+        };
+    };
+}
+
+ascii_strike!(
+    /// [`NOTO_SANS_13`] cut to printable ASCII and `…`; other characters draw as its replacement.
+    NOTO_SANS_13_ASCII = NOTO_SANS_13
+);
+ascii_strike!(
+    /// [`NOTO_SANS_26`] cut to printable ASCII and `…`; other characters draw as its replacement.
+    NOTO_SANS_26_ASCII = NOTO_SANS_26
+);
+ascii_strike!(
+    /// [`NOTO_SANS_39`] cut to printable ASCII and `…`; other characters draw as its replacement.
+    NOTO_SANS_39_ASCII = NOTO_SANS_39
+);
+ascii_strike!(
+    /// [`NOTO_SANS_BOLD_13`] cut to printable ASCII and `…`; other characters draw as its replacement.
+    NOTO_SANS_BOLD_13_ASCII = NOTO_SANS_BOLD_13
+);
+ascii_strike!(
+    /// [`NOTO_SANS_BOLD_26`] cut to printable ASCII and `…`; other characters draw as its replacement.
+    NOTO_SANS_BOLD_26_ASCII = NOTO_SANS_BOLD_26
+);
+ascii_strike!(
+    /// [`NOTO_SANS_BOLD_39`] cut to printable ASCII and `…`; other characters draw as its replacement.
+    NOTO_SANS_BOLD_39_ASCII = NOTO_SANS_BOLD_39
+);
