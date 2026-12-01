@@ -375,6 +375,8 @@ impl ProcessRegistry {
             return Err("process registry slot could not be reused before reap");
         }
         *process = Process::EMPTY;
+        // #504 M-1: its row membership for the ring budget ends with it.
+        crate::capability::audit::forget_member(process_id);
         Ok(())
     }
 

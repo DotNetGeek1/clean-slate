@@ -80,55 +80,105 @@ const ROW_PRINCIPAL: u64 = 1 << 63;
 
 /// Row instances by row: `(pid, row)`, one per row, replaced when the row restarts.
 const ROW_INSTANCES: usize = 32;
-/// Linux processes forked from a row's process tree: `(pid, row)`, oldest replaced first.
-const ROW_FORKS: usize = 64;
+/// Processes forked from a row's process tree: `(pid, row)`. One slot per process the registry
+/// can hold, and a slot is held from the fork until the registry releases the process
+/// ([`forget_member`]), so every live fork has one and none is ever pushed out (#504 M-1).
+const ROW_FORKS: usize = crate::limits::PROCESS_REGISTRY_CAPACITY;
 
 /// Who belongs to which row, for the ring budget (#504). Kept here, apart from the service
 /// controller and the process registry, and filled by the paths that launch an instance or
 /// fork a process: [`audit_charge`] runs inside those paths (a launch records its grants while
 /// the controller is borrowed), so it must not borrow either of them again (#504 L-1).
+/// Reached only through [`with_row_members`]; pid 0 marks a free slot.
 struct RowMembers {
     instances: [(u64, u64); ROW_INSTANCES],
     forks: [(u64, u64); ROW_FORKS],
-    next_fork: usize,
 }
 
-static ROW_MEMBERS: GlobalCell<RowMembers> = GlobalCell::new(RowMembers {
-    instances: [(0, 0); ROW_INSTANCES],
-    forks: [(0, 0); ROW_FORKS],
-    next_fork: 0,
-});
+impl RowMembers {
+    const fn new() -> Self {
+        Self {
+            instances: [(0, 0); ROW_INSTANCES],
+            forks: [(0, 0); ROW_FORKS],
+        }
+    }
 
-fn row_members() -> &'static mut RowMembers {
-    unsafe { &mut *ROW_MEMBERS.get() }
+    fn add_instance(&mut self, pid: u64, row: u64) {
+        let slot = self
+            .instances
+            .iter()
+            .position(|(_, known)| *known == row)
+            .or_else(|| self.instances.iter().position(|(known, _)| *known == 0))
+            .unwrap_or(0);
+        self.instances[slot] = (pid, row);
+    }
+
+    /// `child` counts against `row` as a descendant. Fails only when every slot is held.
+    fn add_fork(&mut self, child: u64, row: u64) -> Result<(), ()> {
+        let slot = self
+            .forks
+            .iter()
+            .position(|(known, _)| *known == child)
+            .or_else(|| self.forks.iter().position(|(known, _)| *known == 0))
+            .ok_or(())?;
+        self.forks[slot] = (child, row);
+        Ok(())
+    }
+
+    /// The row `pid` is an instance or a fork of, and whether it is a descendant.
+    fn row_of(&self, pid: u64) -> Option<(u64, bool)> {
+        if pid == 0 {
+            return None;
+        }
+        if let Some((_, row)) = self.instances.iter().find(|(known, _)| *known == pid) {
+            return Some((*row, false));
+        }
+        self.forks
+            .iter()
+            .find(|(known, _)| *known == pid)
+            .map(|(_, row)| (*row, true))
+    }
+
+    fn forget(&mut self, pid: u64) {
+        for entry in self.instances.iter_mut().chain(self.forks.iter_mut()) {
+            if entry.0 == pid {
+                *entry = (0, 0);
+            }
+        }
+    }
+}
+
+static ROW_MEMBERS: GlobalCell<RowMembers> = GlobalCell::new(RowMembers::new());
+
+/// Runs `f` on the row table with interrupts off (#504 L-4). `f` must not reach this table
+/// again (nothing in [`RowMembers`] does).
+fn with_row_members<R>(f: impl FnOnce(&mut RowMembers) -> R) -> R {
+    crate::arch::x86_64::cpu::without_interrupts(|| f(unsafe { &mut *ROW_MEMBERS.get() }))
 }
 
 /// The controller launched `pid` as the instance of manifest row `row` (#504): its records
 /// count against the row's budget, as its instance's.
 #[cfg_attr(not(clean_slate_system_init), allow(dead_code))]
 pub(crate) fn register_row_instance(pid: u64, row: u64) {
-    let members = row_members();
-    let slot = members
-        .instances
-        .iter()
-        .position(|(_, known)| *known == row)
-        .or_else(|| members.instances.iter().position(|(known, _)| *known == 0))
-        .unwrap_or(0);
-    members.instances[slot] = (pid, row);
+    with_row_members(|members| members.add_instance(pid, row));
 }
 
 /// A Linux `fork` of `parent` made `child` (#504): when the parent belongs to a row, the child
-/// counts against that row's budget as a descendant. A fork the table no longer has room for
-/// replaces the oldest; that process then counts against its own budget.
+/// counts against that row's budget as a descendant until the registry releases it. `Err`
+/// when the table has no free slot, which the fork turns into `EAGAIN`: with a slot per
+/// registry slot that happens only if a released process was never forgotten.
 #[cfg_attr(not(clean_slate_linux_proc), allow(dead_code))]
-pub(crate) fn register_fork(parent: u64, child: u64) {
-    let Some(row) = row_of(parent).map(|(row, _)| row) else {
-        return;
-    };
-    let members = row_members();
-    let slot = members.next_fork;
-    members.forks[slot] = (child, row);
-    members.next_fork = (slot + 1) % ROW_FORKS;
+pub(crate) fn register_fork(parent: u64, child: u64) -> Result<(), ()> {
+    match row_of(parent) {
+        Some((row, _)) => with_row_members(|members| members.add_fork(child, row)),
+        None => Ok(()),
+    }
+}
+
+/// The process registry released `pid` (#504 M-1): it is no member of any row now. Called
+/// after its teardown, so the records its teardown wrote still counted against its row.
+pub(crate) fn forget_member(pid: u64) {
+    with_row_members(|members| members.forget(pid));
 }
 
 /// The row `pid` belongs to, and whether it is a descendant of the row's instance.
@@ -137,15 +187,7 @@ fn row_of(pid: u64) -> Option<(u64, bool)> {
     if let Some(app) = crate::service::native_spawn::child_app(pid) {
         return Some((clean_slate_native_abi::spawn::app_row(app), true));
     }
-    let members = row_members();
-    if let Some((_, row)) = members.instances.iter().find(|(known, _)| *known == pid) {
-        return Some((*row, false));
-    }
-    members
-        .forks
-        .iter()
-        .find(|(known, _)| *known == pid && pid != 0)
-        .map(|(_, row)| (*row, true))
+    with_row_members(|members| members.row_of(pid))
 }
 
 /// The ring budget a record counts against (#504): one per app row, shared by the row's
@@ -406,6 +448,51 @@ mod tests {
         assert_eq!(next_sequence(), first + 1);
         let merged = with_audit_log(|log| log.get(first)).expect("merged record");
         assert_eq!((merged.actor, merged.count), (holder, 3));
+    }
+
+    /// #504 M-1: a long-lived fork keeps its row however many other forks come and go, and
+    /// its own forks count against the row too; a full table is refused, not overwritten.
+    #[test]
+    fn a_long_lived_fork_stays_in_its_row_through_fork_churn() {
+        const ROW: u64 = 0x5400;
+        let (instance, kept, grandchild) = (9_000, 9_001, 9_002);
+        register_row_instance(instance, ROW);
+        register_fork(instance, kept).unwrap();
+        for cycle in 0..(4 * ROW_FORKS as u64 + 64) {
+            let child = 10_000 + cycle;
+            register_fork(instance, child).unwrap();
+            forget_member(child);
+        }
+        assert_eq!(row_of(kept), Some((ROW, true)));
+        register_fork(kept, grandchild).unwrap();
+        assert_eq!(row_of(grandchild), Some((ROW, true)));
+        let refused = AuditEvent::new(
+            AuditKind::Authorize,
+            HolderId(kept),
+            ResourceRef::object(1),
+            Rights::READ,
+        );
+        assert_eq!(
+            audit_charge(&refused),
+            Charge {
+                principal: ROW_PRINCIPAL | ROW,
+                descendant: true
+            }
+        );
+        for pid in [grandchild, kept, instance] {
+            forget_member(pid);
+        }
+        assert_eq!(row_of(kept), None);
+
+        let mut members = RowMembers::new();
+        for pid in 1..=ROW_FORKS as u64 {
+            members.add_fork(pid, ROW).unwrap();
+        }
+        assert_eq!(members.add_fork(99, ROW), Err(()));
+        assert_eq!(members.row_of(1), Some((ROW, true)), "never overwritten");
+        members.forget(1);
+        members.add_fork(99, ROW).unwrap();
+        assert_eq!(members.row_of(99), Some((ROW, true)));
     }
 
     /// #504: a holder repeating one refusal faster than any reader drains holds one record
