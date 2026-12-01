@@ -25,7 +25,11 @@ clean-slate-graphics = { path = "../graphics" }
 clean-slate-native-abi = { path = "../native-abi" }
 clean-slate-raster = { path = "../raster" }
 clean-slate-runtime = { path = "../runtime" }
-clean-slate-ui = { path = "../ui" }
+# Everything the shell draws is ASCII (rail labels and initials are launcher names, which
+# are printable ASCII; the wordmark, tagline and power labels are fixed): the ASCII subsets
+# of 13 px, 13 px bold (initials), 26 px bold (brand mark) and 39 px (wordmark). See
+# docs/SDK-APPLICATIONS.md, Text and image size (#515).
+clean-slate-ui = { path = "../ui", default-features = false, features = ["font-13-ascii", "font-13-bold-ascii", "font-26-bold-ascii", "font-39-ascii"] }
 
 [dev-dependencies]
 clean-slate-runtime = { path = "../runtime", features = ["fake"] }

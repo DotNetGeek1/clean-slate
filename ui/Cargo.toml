@@ -9,6 +9,28 @@ description = "M10 Clean-Slate design tokens, UI primitives, window chrome visua
 [lib]
 path = "src/lib.rs"
 
+# Which Noto Sans strikes an image links (#515). `strike()` picks a strike at run time, so only
+# these features let the linker drop the ones an app never draws. `font-<px>[-bold]` is the
+# whole strike (Latin-1, Latin Extended-A and the UI punctuation); `font-<px>[-bold]-ascii` is
+# its printable-ASCII part, for text an app only ever writes in ASCII (when both are on, the
+# whole strike wins). A size with neither draws in the fixed-width face instead; see
+# `text::strike`. The default links all six whole strikes, which is what host tests and the
+# reference renders use; an app's manifest sets `default-features = false` and names its own.
+[features]
+default = ["font-13", "font-13-bold", "font-26", "font-26-bold", "font-39", "font-39-bold"]
+font-13 = []
+font-13-bold = []
+font-26 = []
+font-26-bold = []
+font-39 = []
+font-39-bold = []
+font-13-ascii = []
+font-13-bold-ascii = []
+font-26-ascii = []
+font-26-bold-ascii = []
+font-39-ascii = []
+font-39-bold-ascii = []
+
 [dependencies]
 clean-slate-graphics = { path = "../graphics" }
 clean-slate-raster = { path = "../raster" }

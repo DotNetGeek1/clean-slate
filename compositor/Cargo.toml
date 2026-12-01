@@ -32,7 +32,9 @@ clean-slate-graphics = { path = "../graphics" }
 clean-slate-native-abi = { path = "../native-abi" }
 clean-slate-port = { path = "../port", optional = true }
 clean-slate-raster = { path = "../raster" }
-clean-slate-ui = { path = "../ui" }
+# Window titles are any app's text: the whole 13 px strikes, regular (inactive) and bold
+# (active). See docs/SDK-APPLICATIONS.md, Text and image size (#515).
+clean-slate-ui = { path = "../ui", default-features = false, features = ["font-13", "font-13-bold"] }
 
 [dev-dependencies]
 clean-slate-graphics = { path = "../graphics", features = ["fake"] }

@@ -26,7 +26,11 @@ clean-slate-graphics = { path = "../../graphics" }
 clean-slate-native-abi = { path = "../../native-abi" }
 clean-slate-raster = { path = "../../raster" }
 clean-slate-runtime = { path = "../../runtime" }
-clean-slate-ui = { path = "../../ui" }
+# An image links only the Noto Sans strikes named here (docs/SDK-APPLICATIONS.md, Text and
+# image size). 13 px regular and bold draw body, label, caption and heading text; add
+# "font-26" or "font-39" (or the "-ascii" subset of either) before drawing title or display
+# text, which otherwise falls back to the fixed-width face.
+clean-slate-ui = { path = "../../ui", default-features = false, features = ["font-13", "font-13-bold"] }
 
 # The runtime's fake kernel, for `cargo test` on the host.
 [dev-dependencies]
