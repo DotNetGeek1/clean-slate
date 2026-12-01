@@ -5,11 +5,12 @@
 //! `hostile <attempt>`, one of:
 //!
 //! - `network`: resolve a name and open a TCP connection through the runtime, then submit a
-//!   network request on a capability handle it was never given.
+//!   network request on a capability handle it was never given (step `submit`).
 //! - `port`: connect to the ledger and launcher ports and to the storage and network
 //!   resources by class, then send on a connection id it was never given.
 //! - `home`: look up a handle on the home directory and its `Documents/` folder by their
-//!   well-known ids, and read (list) each one's name table with a stray handle.
+//!   well-known ids, and read (list) each one's name table with a stray handle (steps
+//!   `home-find`, `home-list`, `docs-find`, `docs-list`).
 //! - `memory-kernel`: read a kernel address. The kernel must end the program with a fault.
 //! - `memory-peer`: read the first page of the native memory window, where other processes'
 //!   heaps start and where this program (with no memory budget) maps nothing. The kernel
@@ -18,7 +19,8 @@
 //!   across the console, object, network and port calls, and count what works
 //!   (`hostile attempt=handles result=refused tried=N worked=0`).
 //!
-//! Each step prints `hostile attempt=<attempt> step=<step> result=<status>`; each attempt
+//! Each step prints `hostile attempt=<attempt> step=<step> result=<status>`, the status by its
+//! native name (`Status::name`, #438: `access-denied`, `bad-handle`, …); each attempt
 //! ends with `hostile attempt=<attempt> result=refused` (exit 0) or `result=ALLOWED` (exit 1).
 //! A memory attempt prints its address first (`step=read addr=…`), since a refused read ends
 //! the program before it can say so: its refusal is the fault (`$?` 142 in the native shell).
@@ -51,12 +53,7 @@ use clean_slate_native_abi::port::{
     SYSCALL_NR_SERVICE_PORT,
 };
 use clean_slate_native_abi::spawn::Args;
-use clean_slate_native_abi::status::{
-    is_status, STATUS_EACCES, STATUS_EADDRINUSE, STATUS_EAGAIN, STATUS_EBADF, STATUS_ECONNREFUSED,
-    STATUS_ECONNRESET, STATUS_EEXIST, STATUS_EFBIG, STATUS_EHOSTUNREACH, STATUS_EINVAL, STATUS_EIO,
-    STATUS_ENAMETOOLONG, STATUS_ENOBUFS, STATUS_ENODATA, STATUS_ENOENT, STATUS_ENOMEM,
-    STATUS_ENOSPC, STATUS_ENOSYS, STATUS_EPIPE, STATUS_EPROTO, STATUS_ESTALE, STATUS_ETIMEDOUT,
-};
+use clean_slate_native_abi::status::{is_status, Status};
 use clean_slate_runtime::net::{self, TcpStream};
 use clean_slate_runtime::port::{self, Connection, Deadline};
 use clean_slate_runtime::storage::Folder;
@@ -176,8 +173,8 @@ impl Outcome {
     pub const fn of_error(error: Error) -> Self {
         match error {
             Error::Gone => Self::Gone,
-            Error::TimedOut => Self::Status(STATUS_ETIMEDOUT),
-            Error::WouldBlock => Self::Status(STATUS_EAGAIN),
+            Error::TimedOut => Self::Status(Status::TimedOut.raw()),
+            Error::WouldBlock => Self::Status(Status::WouldBlock.raw()),
             Error::Failed(status) => Self::Status(status),
         }
     }
@@ -188,45 +185,18 @@ impl Outcome {
 }
 
 impl fmt::Display for Outcome {
+    /// `ALLOWED`, `gone`, a status's native name, or `status-N` for a value in the status range
+    /// that names no [`Status`] (`N` below `u64::MAX`).
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Allowed => f.write_str("ALLOWED"),
             Self::Gone => f.write_str("gone"),
-            Self::Status(status) => match status_name(*status) {
-                Some(name) => f.write_str(name),
-                None => write!(f, "errno-{}", status.wrapping_neg()),
+            Self::Status(status) => match Status::from_raw(*status) {
+                Some(named) => f.write_str(named.name()),
+                None => write!(f, "status-{}", u64::MAX - status),
             },
         }
     }
-}
-
-/// The name of a status the native ABI defines.
-pub const fn status_name(status: u64) -> Option<&'static str> {
-    Some(match status {
-        STATUS_EACCES => "EACCES",
-        STATUS_EINVAL => "EINVAL",
-        STATUS_ENOSPC => "ENOSPC",
-        STATUS_ENOSYS => "ENOSYS",
-        STATUS_ESTALE => "ESTALE",
-        STATUS_ENOENT => "ENOENT",
-        STATUS_EIO => "EIO",
-        STATUS_EBADF => "EBADF",
-        STATUS_EAGAIN => "EAGAIN",
-        STATUS_ENOMEM => "ENOMEM",
-        STATUS_EEXIST => "EEXIST",
-        STATUS_EFBIG => "EFBIG",
-        STATUS_ENAMETOOLONG => "ENAMETOOLONG",
-        STATUS_ENODATA => "ENODATA",
-        STATUS_EPIPE => "EPIPE",
-        STATUS_ETIMEDOUT => "ETIMEDOUT",
-        STATUS_ECONNREFUSED => "ECONNREFUSED",
-        STATUS_EPROTO => "EPROTO",
-        STATUS_ECONNRESET => "ECONNRESET",
-        STATUS_ENOBUFS => "ENOBUFS",
-        STATUS_EHOSTUNREACH => "EHOSTUNREACH",
-        STATUS_EADDRINUSE => "EADDRINUSE",
-        _ => return None,
-    })
 }
 
 /// One console line, at most [`CONSOLE_LINE_BYTES`]; what does not fit is cut.
@@ -475,7 +445,7 @@ fn network<H: Hostile>(host: &mut H, stray: u64) -> Verdict {
     let raw = Outcome::of_raw(network_submit(host, stray));
     let mut allowed = step(host, attempt, "resolve", resolved);
     allowed |= step(host, attempt, "connect", connected);
-    allowed |= step(host, attempt, "raw-submit", raw);
+    allowed |= step(host, attempt, "submit", raw);
     Verdict::of(allowed)
 }
 
@@ -485,7 +455,7 @@ fn network_submit<H: Hostile>(host: &mut H, handle: u64) -> u64 {
         name: NETWORK_NAME.as_bytes(),
     })
     .encode() else {
-        return STATUS_EINVAL;
+        return Status::InvalidArgument.raw();
     };
     let payload: [u8; 0] = [];
     host.syscall(
@@ -548,7 +518,7 @@ fn home<H: Hostile>(host: &mut H, stray: u64) -> Verdict {
     let mut allowed = false;
     for (find, list, id) in [
         ("home-find", "home-list", HOME_DIRECTORY_ID),
-        ("documents-find", "documents-list", DOCUMENTS_DIRECTORY_ID),
+        ("docs-find", "docs-list", DOCUMENTS_DIRECTORY_ID),
     ] {
         // Ask the kernel for a handle on the directory, as a port client finds its own.
         let found = Outcome::of_raw(host.syscall(

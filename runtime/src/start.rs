@@ -1,6 +1,10 @@
 //! Start-up (#451): the entry point, the panic handler and the launch page, so a native app is
 //! a `main` function and a manifest row.
 //!
+//! **Stable:** [`entry!`](crate::entry), [`LaunchPage`], [`Exit`], [`console`] and
+//! [`PANIC_EXIT_CODE`]. `start` and `panic` are what the macro expands to and are hidden from
+//! the docs; call the macro, not them.
+//!
 //! ```ignore
 //! #![no_std]
 //! #![no_main]
@@ -85,6 +89,7 @@ impl LaunchPage for DesktopLaunchPage {
 
 /// What `main` returns: the process's exit code.
 pub trait Exit {
+    /// The exit code.
     fn code(self) -> u32;
 }
 

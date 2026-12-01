@@ -2,15 +2,28 @@
 
 ## Security posture
 
-**Status: partial.** `revoke_for_holder` in `kernel/src/capability/mod.rs` revokes a holder's capability tree. `record` in `kernel/src/capability/audit.rs` records every grant, delegation, revocation, drop, fork inheritance and refusal the kernel makes, and every allowed authorization except per-message use of an established port connection (the `audit_coverage` host test holds that), with contiguous sequence numbers and an in-band record of any it lost. Making compromise local, visible, and recoverable, as this section describes, is not what the running system does. Gaps: [#217](https://github.com/DotNetGeek1/clean-slate/issues/217), [#218](https://github.com/DotNetGeek1/clean-slate/issues/218), [#219](https://github.com/DotNetGeek1/clean-slate/issues/219).
+**Status: partial.** `revoke_for_holder` in `kernel/src/capability/mod.rs` revokes a holder's capability tree. `record` in `kernel/src/capability/audit.rs` records every grant, delegation, revocation, drop, fork inheritance and refusal the kernel makes, and every allowed authorization except per-message use of an established port connection (the `audit_coverage` host test holds that), with contiguous sequence numbers and an in-band record of any it lost. The kernel-hardening, integrated-image and persisted-audit gaps an earlier audit listed are closed (#217, #218, #219): the default image runs every service in its own address space with SMEP and SMAP, and the audit log is persisted in a hash chain. What is not yet shown is a hostile app refused on that image with every refusal on record: [#478](https://github.com/DotNetGeek1/clean-slate/issues/478) is the lane, [#504](https://github.com/DotNetGeek1/clean-slate/issues/504) the audit records a flood can make the kernel drop, and [#487](https://github.com/DotNetGeek1/clean-slate/issues/487) revocation that survives a reboot. [M19 evidence](#m19-evidence-479) maps each M19 example to what proves it.
 
 Clean-Slate assumes that applications, drivers, compatibility runtimes, and even first-party services can eventually contain exploitable bugs.
 
 The goal is not to pretend compromise can be eliminated. The goal is to make compromise local, visible, revocable, and recoverable.
 
+## M19 evidence (#479)
+
+**Status: partial.** The M19 acceptance examples ([ROADMAP.md](ROADMAP.md#m19--privacysecurity-demonstrator)), each with the lane step that proves it today and what is still open. A lane in its own kernel is a self-test build (a Cargo feature), not the default image. Epic [#476](https://github.com/DotNetGeek1/clean-slate/issues/476) adds `test-system-isolation` ([#478](https://github.com/DotNetGeek1/clean-slate/issues/478)), which runs the hostile fixture program (`hostile`, #477) on the default image; until it lands, the rows that need it say so.
+
+| M19 example | Proven today by (lane: step or marker) | Still open |
+|---|---|---|
+| An app without network capability cannot connect | `test-m7-net-caps`, own kernel: `[NET ] denied pid=2 reason=no-authority`, `reason=missing-right`, then `[NET ] denied pid=1 reason=revoked`. On the default image, an app with the capability is refused a destination outside its policy: `test-system-ledger`, step "a connect outside the shell's policy". | `hostile network` (no network grant) on the default image: [#478](https://github.com/DotNetGeek1/clean-slate/issues/478). |
+| An app granted one file cannot enumerate unrelated files | Directory case: `test-system-documents`, step "Documents lists only its own folder" (after the serial shell's `ls` lists `private.txt` in home, the Documents app lists one file). | One file: [#480](https://github.com/DotNetGeek1/clean-slate/issues/480), after the file picker [#458](https://github.com/DotNetGeek1/clean-slate/issues/458). |
+| App-to-app IPC is denied without an explicit channel | `test-m3-ipc`, own kernel: `[CAP ] unauthorized send denied pid=2`; `test-m10-port`, own kernel: `[M10.port] connect denied`, `[M10.port] serve denied`. | `hostile port` on the default image: [#478](https://github.com/DotNetGeek1/clean-slate/issues/478). |
+| A compromised test domain cannot access another domain's memory | `test-m3-address-space`, own kernel: `[SEC ] kernel-memory read denied`, `[SEC ] cross-process read denied`. | `hostile memory-kernel` and `memory-peer` on the default image: [#478](https://github.com/DotNetGeek1/clean-slate/issues/478), which must not count the fault every normal exit logs ([#506](https://github.com/DotNetGeek1/clean-slate/issues/506)). |
+| The privacy ledger attributes file, device and network access | File and network: `test-system-ledger`, steps "ledger nsh" (after a reboot, the serial shell's row lists the fixture destination with one connection and the bytes read, the refused destination, and `note.txt` written and created) and "the monitor's Access view of the serial shell". | Device: nothing to attribute, the system has no camera, microphone or location device, and no issue tracks one. The hostile program's refusals under its own name: [#478](https://github.com/DotNetGeek1/clean-slate/issues/478), which needs [#504](https://github.com/DotNetGeek1/clean-slate/issues/504) (a flood drops refusal records) and a decision on the ledger row of a spawned program (today it is charged to its parent, see [#476](https://github.com/DotNetGeek1/clean-slate/issues/476)). Clipboard pastes: [#507](https://github.com/DotNetGeek1/clean-slate/issues/507). |
+| Driver DMA is constrained by IOMMU on supported real hardware | Nothing: the tree has no IOMMU code. | [#488](https://github.com/DotNetGeek1/clean-slate/issues/488). |
+
 ## Default-deny application authority
 
-**Status: partial.** `grant_root` in `kernel/src/capability/mod.rs` installs an explicit capability. `allocate` in `kernel/src/mm/shared_buffer/syscall.rs` creates a shared buffer for the caller with no capability check, deliberately (see [Ambient creation](#ambient-creation)). There is no launch policy that starts an application with only CPU, memory, and a supervisor IPC endpoint. Camera, microphone, location, and process enumeration are not resources in this tree. The clipboard is (#457): the compositor holds it, and an app reaches it only through a user gesture the compositor itself saw, as described under [Clipboard](#clipboard). Gaps: [#218](https://github.com/DotNetGeek1/clean-slate/issues/218), [#220](https://github.com/DotNetGeek1/clean-slate/issues/220).
+**Status: partial.** `grant_root` in `kernel/src/capability/mod.rs` installs an explicit capability. `allocate` in `kernel/src/mm/shared_buffer/syscall.rs` creates a shared buffer for the caller with no capability check, deliberately (see [Ambient creation](#ambient-creation)). Every native process the kernel launches from a manifest row holds exactly that row's grants, which the kernel checks at launch (`matches-manifest=1` on its authority line), and a program the native shell starts holds only what its parent passed on (#389): the hostile fixture runs with the console alone (#477). Camera, microphone, location, and process enumeration are not resources in this tree. The clipboard is (#457): the compositor holds it, and an app reaches it only through a user gesture the compositor itself saw, as described under [Clipboard](#clipboard). Open: [#484](https://github.com/DotNetGeek1/clean-slate/issues/484) (hardware identifiers), [#458](https://github.com/DotNetGeek1/clean-slate/issues/458) (one user-selected file instead of a folder), [#478](https://github.com/DotNetGeek1/clean-slate/issues/478) (a hostile app refused on the default image).
 
 A newly launched application should begin with almost nothing beyond CPU, memory, and an IPC relationship with its supervisor.
 
@@ -31,7 +44,7 @@ Resources are granted as capabilities.
 
 ## Clipboard
 
-**Status: partial.** The clipboard is a compositor-held resource (#457, [GRAPHICS.md, Clipboard](GRAPHICS.md#clipboard-457)): one UTF-8 text item of at most 16 KiB, tagged with the app that set it. No app holds a capability for it and there is no request that reads it. An app that negotiated the clipboard feature receives the text only when the compositor saw the paste chord (Ctrl+V) while that app's window had keyboard focus, and only that app receives it; it sets the clipboard only by answering a copy or cut chord (Ctrl+C, Ctrl+X) the compositor saw while its window had focus, quoting the serial the compositor gave it, once. A background app can neither read nor overwrite it. The text is emptied when the app that set it closes and is never written to disk. Each paste is recorded with the source app, the destination app and the byte count, never the text; today that record is a `[COMP] paste` line on the serial console, not a privacy ledger entry, because the compositor has no report path to the audit ring yet (see [Privacy ledger](#privacy-ledger)). Not yet: content other than text; Documents and the terminal using it (#460).
+**Status: partial.** The clipboard is a compositor-held resource (#457, [GRAPHICS.md, Clipboard](GRAPHICS.md#clipboard-457)): one UTF-8 text item of at most 16 KiB, tagged with the app that set it. No app holds a capability for it and there is no request that reads it. An app that negotiated the clipboard feature receives the text only when the compositor saw the paste chord (Ctrl+V) while that app's window had keyboard focus, and only that app receives it; it sets the clipboard only by answering a copy or cut chord (Ctrl+C, Ctrl+X) the compositor saw while its window had focus, quoting the serial the compositor gave it, once. A background app can neither read nor overwrite it. The text is emptied when the app that set it closes and is never written to disk. Each paste is recorded with the source app, the destination app and the byte count, never the text; today that record is a `[COMP] paste` line on the serial console, not a privacy ledger entry, because the compositor has no report path to the audit ring yet (see [Privacy ledger](#privacy-ledger)). Not yet: content other than text; Documents and the terminal using it ([#460](https://github.com/DotNetGeek1/clean-slate/issues/460)); pastes in the privacy ledger ([#507](https://github.com/DotNetGeek1/clean-slate/issues/507)); a lane check that an app cannot read it without focus and a gesture ([#481](https://github.com/DotNetGeek1/clean-slate/issues/481)).
 
 ## Ambient creation
 
@@ -60,7 +73,7 @@ Not ambient: `socket(2)` needs the network client capability and fails with `EAC
 
 ## User-selected object access
 
-**Status: partial.** `kernel/src/capability/object.rs` is the kernel side of `SYSCALL_NR_CAP_OBJECT` and handles `OBJECT_OP_READ`, `OBJECT_OP_WRITE` and `OBJECT_OP_DELETE` for one object id; a capability can be bound to one object epoch, so it cannot reach an object re-created under its id, but no grant is bound yet. There is no user file picker, and opening a file does not hide the containing directory. Gap: [#224](https://github.com/DotNetGeek1/clean-slate/issues/224).
+**Status: partial.** `kernel/src/capability/object.rs` is the kernel side of `SYSCALL_NR_CAP_OBJECT` and handles `OBJECT_OP_READ`, `OBJECT_OP_WRITE` and `OBJECT_OP_DELETE` for one object id; a capability can be bound to one object epoch, so it cannot reach an object re-created under its id, but no grant is bound yet. A folder can be granted alone: `Grant::DocumentsDirectory` (#414) gives an app the Documents folder and not the rest of home, which `test-system-documents` checks. There is no user file picker yet, so an app cannot be handed one file without its folder: [#458](https://github.com/DotNetGeek1/clean-slate/issues/458), checked by [#480](https://github.com/DotNetGeek1/clean-slate/issues/480); handing an object to another app is [#459](https://github.com/DotNetGeek1/clean-slate/issues/459).
 
 Opening a file should grant access to the selected object, not necessarily the entire containing directory.
 
@@ -70,7 +83,7 @@ This pattern should extend to directories, devices, clipboard content, camera se
 
 ## Network broker
 
-**Status: partial.** `authorize_network_op` in `kernel/src/capability/network.rs` checks a network capability. `NetworkOp::required_right` distinguishes `NET_RESOLVE`, `NET_CONNECT`, `NET_SEND`, `NET_RECEIVE`, and `NET_RAW_DEVICE`. The audit line records the actor, the operation, and the resource id. Beyond that check, the network service applies a per-app destination policy (#221 stage E, `service-fixtures/src/network_policy.rs`): the kernel attributes each client to the manifest row it was launched for (a fork child to its parent's), and the service lets each app resolve names and reach only the destinations its `NETWORK_POLICIES` entry names; an app without an entry gets nothing. Refusals are audited with their destination (address, port, transport); allowed connections are not recorded per destination, and bytes transferred and a declared purpose are not recorded. See [NETWORK.md](NETWORK.md#per-app-network-policy-221-stage-e). LAN discovery and listening sockets are not separate rights in `NetworkOp`. Gaps: [#221](https://github.com/DotNetGeek1/clean-slate/issues/221), [#220](https://github.com/DotNetGeek1/clean-slate/issues/220).
+**Status: partial.** `authorize_network_op` in `kernel/src/capability/network.rs` checks a network capability. `NetworkOp::required_right` distinguishes `NET_RESOLVE`, `NET_CONNECT`, `NET_SEND`, `NET_RECEIVE`, and `NET_RAW_DEVICE`. The audit line records the actor, the operation, and the resource id. Beyond that check, the network service applies a per-app destination policy (#221 stage E, `service-fixtures/src/network_policy.rs`): the kernel attributes each client to the manifest row it was launched for (a fork child to its parent's), and the service lets each app resolve names and reach only the destinations its `NETWORK_POLICIES` entry names; an app without an entry gets nothing. Refusals are audited with their destination (address, port, transport), and since #408 the privacy ledger records each app's first connection to a destination, its name lookups and the bytes each connection moved; a declared purpose is not recorded. See [NETWORK.md](NETWORK.md#per-app-network-policy-221-stage-e). LAN discovery and listening sockets are not separate rights in `NetworkOp` (a listen is `NET_RECEIVE` on a `tcp-listen` destination the policy names). Open: [#478](https://github.com/DotNetGeek1/clean-slate/issues/478) (an app with no network grant refused on the default image), [#485](https://github.com/DotNetGeek1/clean-slate/issues/485) (relating a connection to the data that preceded it).
 
 Network access should be mediated and attributable to the initiating application/domain.
 
@@ -93,7 +106,7 @@ Raw packet access, LAN discovery, listening sockets, and ordinary outbound conne
 
 **Ledger index and query port (#410).** Next to the chain the audit service keeps `ledger.idx` in its own storage directory: one 4096-byte block per app (keyed by the manifest row id the kernel attested) summarising the files it touched (object id, directory, the modes used, count, first and last seen), the network destinations it reached (destination, phases, count, bytes, the looked-up name, first and last seen), and what the kernel refused it (file access denials and network policy refusals), with a 128-byte header naming the chain position (segment, record count and head hash) the index stands for. The file holds the header and a block for each app it has, no more: the store rewrites every object on each commit, so a short index keeps each chain append cheap. Each record the service persists is applied to the index as it is appended, and the index is written every 10 drains with records and at stop. On open the index is used as written when it names the chain's head; when it names an earlier position the chain still holds, the records after it are replayed (`caught-up`); otherwise (missing, damaged, another chain's, or older than the two kept segments) it is rebuilt from the kept chain (`rebuilt`), and the serial console says which (`[ADT ] ledger apps=N source=index|caught-up|rebuilt records=K`). Retention is capped per app: 16 files, 16 destinations and 8 refusals, with the entry seen longest ago rolling off; the ledger holds 16 apps, and the app seen longest ago rolls off. Every roll-off is counted (per app for its entries, in the header for apps) and the counts are answered with the rows, so a reader knows a summary is not complete. The index is derived: the chain stays the record, and the index covers what the two kept chain segments (2047 records each) and earlier indexes covered.
 
-The audit service serves the ledger on a fixed port (`ResourceClass::Ledger`, id 1; `clean_slate_native_abi::ledger`, client `clean_slate_runtime::ledger`): list the apps, or one app's files, destinations or refusals last seen since a Unix time, in pages of 8 rows ending in a page-end row (status, next cursor, rows matching, rows rolled off). A reader needs `Rights::LEDGER_READ` (bit 30) on the port, granted by the manifest grant `Grant::LedgerReader`, which only native non-system images may hold; it gives no raw `AUDIT_READ`, so a reader sees the summaries, never the ring or the chain. The port is served with `AUDIT_READ` on the ledger resource, which only the audit row's `Grant::LedgerService` gets. In the default image the task monitor and both native shell rows hold it (#411, below). File names are not in the index: at query time the service walks the home folder and the folders in it (#509), through names-only capabilities that list and look up but read no file and whose use is not ledgered, and answers the file's current name, or `(gone)` when home no longer has it. The ledger is local: the audit service holds no network capability, and nothing in the index or the port leaves the machine. The camera, location and update questions below remain open. Gap: [#219](https://github.com/DotNetGeek1/clean-slate/issues/219).
+The audit service serves the ledger on a fixed port (`ResourceClass::Ledger`, id 1; `clean_slate_native_abi::ledger`, client `clean_slate_runtime::ledger`): list the apps, or one app's files, destinations or refusals last seen since a Unix time, in pages of 8 rows ending in a page-end row (status, next cursor, rows matching, rows rolled off). A reader needs `Rights::LEDGER_READ` (bit 30) on the port, granted by the manifest grant `Grant::LedgerReader`, which only native non-system images may hold; it gives no raw `AUDIT_READ`, so a reader sees the summaries, never the ring or the chain. The port is served with `AUDIT_READ` on the ledger resource, which only the audit row's `Grant::LedgerService` gets. In the default image the task monitor and both native shell rows hold it (#411, below). File names are not in the index: at query time the service walks the home folder and the folders in it (#509), through names-only capabilities that list and look up but read no file and whose use is not ledgered, and answers the file's current name, or `(gone)` when home no longer has it. The ledger is local: the audit service holds no network capability, and nothing in the index or the port leaves the machine. The camera, location and update questions below remain open. Open: [#504](https://github.com/DotNetGeek1/clean-slate/issues/504) (an app that floods the audit log makes the kernel drop refusal records before the audit service reads them), [#507](https://github.com/DotNetGeek1/clean-slate/issues/507) (clipboard pastes), [#478](https://github.com/DotNetGeek1/clean-slate/issues/478) (the hostile program's refusals named in the ledger).
 
 **Reading it (#411).** Two readers show the ledger to the person at the machine. The native shell's `ledger` command (`nsh/src/ledger.rs`) lists the apps with activity, and `ledger APP` one app's files (with the modes used), destinations (connections, bytes in and out) and looked-up names, and refusals, newest first; `ledger APP files|net|refused` narrows it. An app is named as `ps` or `apps` shows it, or by its manifest row id; the two shell rows run the same image, so `nsh` means the row the shell runs as. Its output is plain lines, so `>` saves it to a file. The task monitor's Access view (`monitor/src/access.rs`) shows the same three lists for the app of whichever process row is clicked, asking the ledger when the view opens and once a second while it is shown and not minimised, as the process table refreshes. Each reader connects for one answer and closes again, so neither holds an audit service connection between reads. `cargo xtask test-system-ledger` checks both across a reboot ([DEVELOPMENT.md](DEVELOPMENT.md)).
 
@@ -114,7 +127,7 @@ The objective is technical auditability, not vague privacy language.
 
 ## Data provenance
 
-**Status: planned.** `Provenance::root` in `capability/src/provenance.rs` records a capability's delegation parent, depth, and root holder. It does not attach document-read, buffer-size, or connection metadata to an object. No tracking issue is listed in [#230](https://github.com/DotNetGeek1/clean-slate/issues/230).
+**Status: planned.** `Provenance::root` in `capability/src/provenance.rs` records a capability's delegation parent, depth, and root holder. It does not attach document-read, buffer-size, or connection metadata to an object. Planned: [#485](https://github.com/DotNetGeek1/clean-slate/issues/485).
 
 Sensitive objects may carry lightweight provenance metadata.
 
@@ -128,7 +141,7 @@ Correlation does not automatically prove exfiltration, but it gives policy and a
 
 ## Pseudonymous hardware identity
 
-**Status: planned.** `GUEST_MAC` in `network/src/fixture.rs` is one fixed fixture address, not an identifier virtualized per application. No per-application machine identifier, serial number, or hardware inventory was found. No tracking issue is listed in [#230](https://github.com/DotNetGeek1/clean-slate/issues/230).
+**Status: planned.** `GUEST_MAC` in `network/src/fixture.rs` is one fixed fixture address, not an identifier virtualized per application. No per-application machine identifier, serial number, or hardware inventory was found. Planned: [#484](https://github.com/DotNetGeek1/clean-slate/issues/484).
 
 Applications should not receive a fingerprinting buffet by default.
 
@@ -144,7 +157,7 @@ Two unrelated applications should not be able to correlate a user merely because
 
 ## Multiple personas
 
-**Status: planned.** No OS-level persona isolation was found. No tracking issue is listed in [#230](https://github.com/DotNetGeek1/clean-slate/issues/230).
+**Status: planned.** No OS-level persona isolation was found. Planned: [#483](https://github.com/DotNetGeek1/clean-slate/issues/483).
 
 A future Clean-Slate system may expose OS-level personas such as Personal, Development, Gaming, or Anonymous.
 
@@ -152,7 +165,7 @@ Personas should isolate credentials, cookies, application state, network identit
 
 ## Driver security
 
-**Status: planned.** No `IOMMU` symbol exists in this repository. The kernel-memory half of this section is tracked by [#217](https://github.com/DotNetGeek1/clean-slate/issues/217). [#221](https://github.com/DotNetGeek1/clean-slate/issues/221) notes legacy virtio without an IOMMU as not re-checked; it does not track an IOMMU implementation.
+**Status: planned.** No `IOMMU` symbol exists in this repository, and drivers run in the kernel. The kernel-memory hardening #217 asked for (SMEP, SMAP, W^X) is done. Device capabilities, user-space drivers and IOMMU-constrained DMA: [#488](https://github.com/DotNetGeek1/clean-slate/issues/488).
 
 Drivers should run with narrowly scoped device capabilities and IOMMU-enforced DMA limits.
 
@@ -160,7 +173,7 @@ Compromise of a Wi-Fi driver should ideally expose only the Wi-Fi driver domain 
 
 ## Behavioural anomaly detection
 
-**Status: planned.** No behavioural baseline was found. No tracking issue is listed in [#230](https://github.com/DotNetGeek1/clean-slate/issues/230).
+**Status: planned.** No behavioural baseline was found. Planned: [#486](https://github.com/DotNetGeek1/clean-slate/issues/486) (M18).
 
 Clean-Slate should maintain lightweight behavioural baselines for components where useful.
 
@@ -177,7 +190,7 @@ Possible policy responses include:
 
 ## Local-first identity
 
-**Status: planned.** No local-identity or cloud-account implementation was found, so the local identity described here is not present. The absence of a cloud login is not that implementation. No tracking issue is listed in [#230](https://github.com/DotNetGeek1/clean-slate/issues/230).
+**Status: planned.** No local-identity or cloud-account implementation was found, so the local identity described here is not present. The absence of a cloud login is not that implementation. Planned: [#482](https://github.com/DotNetGeek1/clean-slate/issues/482).
 
 A cloud account must not be required to use the OS.
 
@@ -185,7 +198,7 @@ Local identity should be complete enough for ordinary operation, with optional c
 
 ## Principle
 
-**Status: planned.** This remains the design assumption. It is not a property established for the current kernel. Gaps: [#217](https://github.com/DotNetGeek1/clean-slate/issues/217), [#218](https://github.com/DotNetGeek1/clean-slate/issues/218).
+**Status: planned.** This remains the design assumption. It is not a property established for the current kernel. The lane that will test it against a hostile app on the default image is [#478](https://github.com/DotNetGeek1/clean-slate/issues/478); [M19 evidence](#m19-evidence-479) has what each part rests on today.
 
 The core security assumption is:
 

@@ -131,6 +131,10 @@ clean-slate-graphics = {graphics}
 clean-slate-native-abi = {abi}
 clean-slate-raster = {raster}
 clean-slate-runtime = {runtime}
+# An image links only the Noto Sans strikes named here (docs/SDK-APPLICATIONS.md, Text and
+# image size). 13 px regular and bold draw body, label, caption and heading text; add
+# "font-26" or "font-39" (or the "-ascii" subset of either) before drawing title or display
+# text, which otherwise falls back to the fixed-width face.
 clean-slate-ui = {ui}
 
 # The runtime's fake kernel, for `cargo test` on the host.
@@ -141,7 +145,11 @@ clean-slate-runtime = {fake}
                 abi = dep("native-abi"),
                 raster = dep("raster"),
                 runtime = dep("runtime"),
-                ui = dep("ui"),
+                ui = dependency(
+                    &self.sdk,
+                    "ui",
+                    "default-features = false, features = [\"font-13\", \"font-13-bold\"]"
+                ),
                 fake = dependency(&self.sdk, "runtime", "features = [\"fake\"]"),
             ));
         } else {
@@ -387,6 +395,10 @@ panic = "abort"
         }
         assert!(toml_text.contains(
             "[dev-dependencies]\nclean-slate-runtime = { path = \"../../runtime\", features = [\"fake\"] }\n"
+        ));
+        // The 13 px strikes only (#515).
+        assert!(toml_text.contains(
+            "clean-slate-ui = { path = \"../../ui\", default-features = false, features = [\"font-13\", \"font-13-bold\"] }\n"
         ));
         assert!(toml_text
             .contains("[[bin]]\nname = \"my-win\"\npath = \"src/main.rs\"\ntest = false\n"));

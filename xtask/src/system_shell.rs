@@ -851,7 +851,7 @@ mod tests {
     fn relaunch(pid: u64, reason: &str, next: u64, generation: u64) -> String {
         format!(
             "[IPC ] console pid={pid}: [NSH ] exit reason={reason} status=0\n\
-             [PROC] fault pid={pid} vector=128 err=0x0\n\
+             [PROC] exit pid={pid}\n\
              [SVC ] reaped service=21504 pid={pid} residue=0\n\
              [IPC ] console pid=1: [SUP ] restart service=21504 attempt=1\n{}",
             instance(next, generation, 1)

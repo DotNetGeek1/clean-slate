@@ -21,7 +21,8 @@ userspace = []
 
 [dependencies]
 clean-slate-native-abi = { path = "../native-abi" }
-clean-slate-runtime = { path = "../runtime" }
+# First-party service: uses runtime items behind `unstable` (#452).
+clean-slate-runtime = { path = "../runtime", features = ["unstable"] }
 
 [dev-dependencies]
 clean-slate-capability = { path = "../capability" }

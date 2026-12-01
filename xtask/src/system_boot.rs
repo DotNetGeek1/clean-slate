@@ -54,7 +54,7 @@ const CONSOLE_PROBE: &str = "[INIT] console probe on a non-console handle";
 /// [`validate_boot`] and the settle count check them.
 /// Kernel lines (`[KERN]`, `[SVC ]`) are printed by the kernel; `[INIT]` lines reach serial
 /// only through init's console capability, as `[IPC ] console pid=N: …`.
-pub(crate) const MARKERS: [MarkerStep<'static>; 20] = [
+pub(crate) const MARKERS: [MarkerStep<'static>; 21] = [
     MarkerStep::Ordered("[KERN] serial console input on vector="),
     MarkerStep::Ordered("[KERN] boot profile=base"),
     MarkerStep::Ordered("[KERN] init launched pid="),
@@ -83,7 +83,14 @@ pub(crate) const MARKERS: [MarkerStep<'static>; 20] = [
     MarkerStep::Ordered("[INIT] boot settled running=5 down=0; waiting, no deadline"),
     crate::system_desktop::USAGE_BASE,
     MarkerStep::Ordered("[KERN] idle thread halted 16 times in a row while init pid="),
+    // #508: the default kernel registers no personality, and its first user dispatch found the
+    // FS base the boot cleared.
+    MarkerStep::UnorderedGroupAnywhere(&[FIRST_DISPATCH_FS_BASE]),
 ];
+
+/// The kernel's check at its first user dispatch without a personality (#508); it stops the
+/// kernel instead when the base is not 0.
+const FIRST_DISPATCH_FS_BASE: &str = " fs-base=0x0 personality-hooks=none\n";
 
 pub(crate) fn system_data_disk_path() -> PathBuf {
     workspace_root()
@@ -568,10 +575,10 @@ fn validate_refused_boot(output: &str) -> Result<usize, String> {
         ));
     }
     for launch in &launches {
-        let exit = format!("[PROC] fault pid={} vector=128 ", number(launch, "pid")?);
+        let exit = format!("[PROC] exit pid={}", number(launch, "pid")?);
         let at = lines
             .iter()
-            .position(|line| line.starts_with(&exit))
+            .position(|line| *line == exit)
             .ok_or_else(|| format!("no exit line {exit:?}"))?;
         if lines.get(at + 1) != Some(&REFUSAL_LINE) {
             return Err(format!(
@@ -1067,6 +1074,7 @@ mod tests {
              [KERN] serial console input on vector=49\n\
              [KERN] boot profile=base\n\
              [KERN] init launched pid=3 slot=0 declared-services=5\n\
+             [KERN] first user dispatch pid=3 fs-base=0x0 personality-hooks=none\n\
              [KERN] init authority pid=3 lifecycle-control=1 console=1 block-device=0 object-service=0 network=0 net-client=0 net-client-entitlement=0 tmp-objects=0 gfx-serve=0 gfx-shell=0 gfx-client=0 display=0 input=0 audit-read=0 audit-store=0 con-serve=0 con-device=0 con-client=0 launch-serve=1 launch-client=0 power=1 observe=1 ledger-serve=0 ledger-read=0 ledger-names=0 other=0 revoked=0 allowance=0 owned-endpoints=0 ports=1 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=0 linux=0 console-input=0 expected-only-lifecycle-console-launcher=1\n\
              [IPC ] console pid=3: [INIT] boot profile=base\n\
              [IPC ] console pid=3: [INIT] started pid=3 services=5\n\
@@ -1198,6 +1206,18 @@ mod tests {
         let unsettled = transcript(1, 9).replace("running=5 down=0", "running=4 down=1");
         let mut tracker = crate::MarkerTracker::from_steps(&MARKERS);
         assert!(!tracker.consume(&unsettled));
+        // #508: no FS base check, or one that found another value, is not a good boot.
+        for fs_base in [
+            "",
+            "[KERN] first user dispatch pid=3 fs-base=0x7f00 personality-hooks=none\n",
+        ] {
+            let unchecked = transcript(1, 9).replace(
+                "[KERN] first user dispatch pid=3 fs-base=0x0 personality-hooks=none\n",
+                fs_base,
+            );
+            let mut tracker = crate::MarkerTracker::from_steps(&MARKERS);
+            assert!(!tracker.consume(&unchecked), "{fs_base:?}");
+        }
     }
 
     #[test]
@@ -1647,7 +1667,7 @@ mod tests {
         let mut text = String::new();
         for pid in pids {
             text += &format!("[SVC ] launch service=20736 pid={pid} gen=1\n");
-            text += &format!("[PROC] fault pid={pid} vector=128 err=0x0\n{REFUSAL_LINE}\n");
+            text += &format!("[PROC] exit pid={pid}\n{REFUSAL_LINE}\n");
         }
         text
     }

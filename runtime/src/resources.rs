@@ -5,6 +5,9 @@
 //! rows with `Grant::SystemObserver`); without it the kernel refuses with `EACCES`.
 //! [`own_usage`] needs nothing and answers with the caller's own row only. CPU shares come from
 //! two snapshots: [`cpu_share_permille`].
+//!
+//! **Unstable.** The row layout is `clean_slate_native_abi::resources`, which grows with the task
+//! monitor; [`own_usage`] is the part an app may want, and it may move to a stable home.
 
 use clean_slate_native_abi::resources::{
     self, ProcessRow, Snapshot, SnapshotHeader, RESOURCES_OP_SELF, RESOURCES_OP_SYSTEM,
@@ -23,6 +26,7 @@ pub struct ResourceSnapshot {
 }
 
 impl ResourceSnapshot {
+    /// The header the kernel wrote: totals, row counts and the snapshot time.
     pub const fn header(&self) -> &SnapshotHeader {
         &self.header
     }
@@ -32,6 +36,7 @@ impl ResourceSnapshot {
         self.header.snapshot_ns
     }
 
+    /// Every process row, in the kernel's order.
     pub fn rows(&self) -> impl Iterator<Item = ProcessRow> + '_ {
         // `read` checked these bytes, so the decode does not fail.
         Snapshot::decode(&self.bytes[..self.len])

@@ -19,7 +19,8 @@ use crate::arch::x86_64::msr::{read_msr, write_msr};
 use crate::arch::x86_64::{
     bit, cr4_with_guards, guard_support_from_cpuid, nx_supported_from_cpuid, GuardSupport,
     CPUID_EXTENDED_FEATURES_LEAF, CPUID_EXTENDED_MAX_LEAF, CPUID_STRUCTURED_FEATURES_LEAF,
-    CR4_SMAP, CR4_SMEP, CR4_UMIP, IA32_EFER_MSR, IA32_EFER_NXE, RFLAGS_INTERRUPT_ENABLE_BIT,
+    CR4_FSGSBASE, CR4_SMAP, CR4_SMEP, CR4_UMIP, IA32_EFER_MSR, IA32_EFER_NXE, IA32_FS_BASE_MSR,
+    RFLAGS_INTERRUPT_ENABLE_BIT,
 };
 
 pub(crate) struct NxeReport {
@@ -84,7 +85,7 @@ impl fmt::Display for GuardReport {
 }
 
 /// Sets CR0.WP, so a supervisor write to a read-only page faults, and CR4.SMEP, CR4.SMAP and
-/// CR4.UMIP when CPUID reports them; records the SMAP decision for `mm::user_access`. Fails if a bit does not latch. CR0 and CR4 are per CPU: every
+/// CR4.UMIP when CPUID reports them; clears CR4.FSGSBASE and the FS base (#508); records the SMAP decision for `mm::user_access`. Fails if a bit does not latch. CR0 and CR4 are per CPU: every
 /// additional core must call this before running kernel code that relies on the guards.
 pub(crate) fn enable_kernel_guards() -> Result<GuardReport, &'static str> {
     let max_basic_leaf = unsafe { __cpuid(0) }.eax;
@@ -116,6 +117,15 @@ pub(crate) fn enable_kernel_guards() -> Result<GuardReport, &'static str> {
     crate::mm::user_access::record_smap_enabled(cr4 & CR4_SMAP != 0);
     if cr4 & desired != desired {
         return Err("CR4 guard bits did not latch");
+    }
+    if cr4 & CR4_FSGSBASE != 0 {
+        return Err("CR4.FSGSBASE did not clear");
+    }
+    // #508: every user thread starts with FS base 0. With FSGSBASE clear only a `wrmsr` can
+    // change it, and only a registered personality issues one (`process::personality`).
+    write_msr(IA32_FS_BASE_MSR, 0);
+    if read_msr(IA32_FS_BASE_MSR) != 0 {
+        return Err("IA32_FS_BASE did not clear");
     }
     Ok(GuardReport {
         support,
