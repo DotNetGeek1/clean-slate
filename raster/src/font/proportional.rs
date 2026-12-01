@@ -1,4 +1,4 @@
-//! Proportional anti-aliased bitmap strikes (#469).
+//! Proportional anti-aliased bitmap strikes (#469; regular and bold, 13 px grid-fitted, #471).
 //!
 //! A [`FontStrike`] is one face at one pixel size: per-glyph advance, bearings and a
 //! 4-bit coverage bitmap, all static data generated offline by
@@ -7,12 +7,29 @@
 
 use crate::text::TextExtent;
 
-/// Codepoint ranges with real glyphs, in table order (Latin-1 and Latin Extended-A
-/// without the C1 controls).
-const RANGES: [(u32, u32); 2] = [(0x20, 0x7E), (0xA0, 0x17F)];
+/// Codepoint ranges with real glyphs, in table order: Latin-1 and Latin Extended-A without
+/// the C1 controls, then the punctuation the UI meets (hyphens and dashes U+2010–2014,
+/// curly quotes U+2018–201D, bullet U+2022, ellipsis U+2026) and the euro sign U+20AC.
+const RANGES: [(u32, u32); 7] = [
+    (0x20, 0x7E),
+    (0xA0, 0x17F),
+    (0x2010, 0x2014),
+    (0x2018, 0x201D),
+    (0x2022, 0x2022),
+    (0x2026, 0x2026),
+    (0x20AC, 0x20AC),
+];
 
 /// Index of the replacement glyph, after every glyph in [`RANGES`].
-pub(crate) const REPLACEMENT: usize = (0x7E - 0x20 + 1) + (0x17F - 0xA0 + 1);
+pub(crate) const REPLACEMENT: usize = {
+    let mut n = 0;
+    let mut i = 0;
+    while i < RANGES.len() {
+        n += (RANGES[i].1 - RANGES[i].0 + 1) as usize;
+        i += 1;
+    }
+    n
+};
 
 /// Metrics and coverage location of one glyph (generated data).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

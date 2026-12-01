@@ -4,7 +4,10 @@ mod noto_sans;
 mod proportional;
 mod spleen_8x16;
 
-pub use noto_sans::{NOTO_SANS_13, NOTO_SANS_26, NOTO_SANS_39};
+pub use noto_sans::{
+    NOTO_SANS_13, NOTO_SANS_26, NOTO_SANS_39, NOTO_SANS_BOLD_13, NOTO_SANS_BOLD_26,
+    NOTO_SANS_BOLD_39,
+};
 #[cfg(test)]
 pub(crate) use proportional::GlyphEntry;
 pub use proportional::{CoverageGlyph, FontStrike, LineMetrics};
@@ -68,3 +71,8 @@ pub static SPLEEN_8X16: Spleen8x16 = Spleen8x16;
 /// The proportional strikes, smallest first: 13, 26 and 39 px on 16, 32 and 48 px lines
 /// (the design system's 1x, 2x and 3x text cells).
 pub static NOTO_SANS_STRIKES: [&FontStrike; 3] = [&NOTO_SANS_13, &NOTO_SANS_26, &NOTO_SANS_39];
+
+/// The bold strikes, on the same cells as [`NOTO_SANS_STRIKES`] (for strong text, instead
+/// of drawing a regular run twice).
+pub static NOTO_SANS_BOLD_STRIKES: [&FontStrike; 3] =
+    [&NOTO_SANS_BOLD_13, &NOTO_SANS_BOLD_26, &NOTO_SANS_BOLD_39];

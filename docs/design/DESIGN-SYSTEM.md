@@ -90,7 +90,7 @@ Corners are rasterised at pixel centres without anti-aliasing, so they are crisp
 
 ### Typography
 
-M10 maps the type scale onto the #111 Spleen 8×16 bitmap path (`Theme::font`) using integer scale, faux-bold (the run drawn twice, offset by 1 px) and tone. A future font stack replaces `Theme::font` and these rows. No widget changes. `raster` now has proportional Noto Sans strikes for the three cells (13, 26 and 39 px on 16, 32 and 48 px lines, #469; see `docs/GRAPHICS.md`); the `ui` adoption (#471) switches these rows to them.
+M10 maps the type scale onto the #111 Spleen 8×16 bitmap path (`Theme::font`) using integer scale, faux-bold (the run drawn twice, offset by 1 px) and tone. A future font stack replaces `Theme::font` and these rows. No widget changes. `raster` now has proportional Noto Sans Regular and Bold strikes for the three cells (13, 26 and 39 px on 16, 32 and 48 px lines, #469; the 13 px strikes are grid-fitted and a real bold replaces faux-bold, #471; see `docs/GRAPHICS.md`); the `ui` adoption (#471) switches these rows to them.
 
 | Role | Scale | Cell | Weight | Default tone | Use |
 |---|---|---|---|---|---|

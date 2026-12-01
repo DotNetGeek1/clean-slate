@@ -1,117 +1,209 @@
-//! Regenerates the proportional UI font strikes (#469) from the vendored Noto Sans TTF.
+//! Regenerates the proportional UI font strikes (#469, #471) from the vendored Noto Sans TTFs.
 //!
 //! ```text
 //! cargo run -p clean-slate-raster --example gen_ui_font
 //! ```
 //!
-//! Writes `raster/src/font/noto_sans.rs` (metrics) and `raster/src/font/noto_sans_<px>.cov`
-//! (4-bit coverage). The rasteriser is integer-only and has no dependencies, so the output
-//! is byte-for-byte reproducible; `raster/tests/ui_font_regen.rs` regenerates it and
-//! requires equality with the committed files.
+//! Writes `raster/src/font/noto_sans.rs` (metrics) and one 4-bit coverage file per face and
+//! size (`noto_sans_<px>.cov`, `noto_sans_bold_<px>.cov`). The rasteriser is integer-only and
+//! has no dependencies, so the output is byte-for-byte reproducible;
+//! `raster/tests/ui_font_regen.rs` regenerates it and requires equality with the committed
+//! files.
 //!
 //! Each glyph outline (`glyf`, simple and composite) is flattened to line segments in
 //! 1/256 px and sampled on 16 sub-scanlines per pixel with exact horizontal span coverage
 //! under the non-zero rule. Coverage is stored as 4 bits per pixel, high nibble first,
-//! rows padded to a byte, cropped to the inked box. No hinting and no kerning.
+//! rows padded to a byte, cropped to the inked box. No kerning.
+//!
+//! The 13 px strikes are grid-fitted (#471): before rasterising, a light autohinter maps
+//! the outline through piecewise-linear x and y functions so that vertical stems start on
+//! a pixel column and are a whole number of pixels wide (at least one), horizontal stems
+//! fill whole rows, and the baseline, x-height, cap-height, ascender and descender zones
+//! (overshoot included) land on pixel rows. The glyph is then shifted by whole pixels so
+//! its left side bearing is the rounded unfitted one, and its advance is the fitted ink
+//! plus the unfitted right side bearing, rounded. Regular body text also gets 0.4 px of
+//! stem emboldening (the fraction is kept as a partial column right of a crisp edge) and a
+//! midtone coverage boost, because the sRGB-space blend thins light text on dark surfaces.
+//! The 26 and 39 px strikes are not fitted: at those sizes fitting gained little.
 
 use std::path::PathBuf;
 
 /// `(pixels per em, line height)`: the design system's 1x, 2x and 3x text cells.
 pub const STRIKES: [(u32, u32); 3] = [(13, 16), (26, 32), (39, 48)];
 
-/// Codepoint ranges with real glyphs, in table order; everything else is `.notdef`.
-pub const RANGES: [(u32, u32); 2] = [(0x20, 0x7E), (0xA0, 0x17F)];
+/// Codepoint ranges with real glyphs, in table order; everything else is the replacement.
+/// Latin-1 and Latin Extended-A, then the General Punctuation and currency the UI meets:
+/// hyphens and dashes, curly quotes, bullet, ellipsis and the euro sign.
+pub const RANGES: [(u32, u32); 7] = [
+    (0x20, 0x7E),
+    (0xA0, 0x17F),
+    (0x2010, 0x2014),
+    (0x2018, 0x201D),
+    (0x2022, 0x2022),
+    (0x2026, 0x2026),
+    (0x20AC, 0x20AC),
+];
 
-/// Font file the strikes are generated from, relative to the raster crate.
-pub const TTF_PATH: &str = "fonts/NotoSans-Regular.ttf";
+/// One vendored face.
+pub struct Face {
+    /// Style name as the `name` table gives it.
+    pub style: &'static str,
+    /// TTF path relative to the raster crate.
+    pub ttf: &'static str,
+    /// Static name prefix (`NOTO_SANS`, `NOTO_SANS_BOLD`).
+    pub ident: &'static str,
+    /// Coverage file prefix.
+    pub file: &'static str,
+    /// Grid fitting for the 13 px strike.
+    pub fit_13: Fit,
+}
+
+/// The faces, regular first.
+pub const FACES: [Face; 2] = [
+    Face {
+        style: "Regular",
+        ttf: "fonts/NotoSans-Regular.ttf",
+        ident: "NOTO_SANS",
+        file: "noto_sans",
+        fit_13: Fit {
+            x: true,
+            y: true,
+            embolden: 102,
+            boost: 6,
+        },
+    },
+    Face {
+        style: "Bold",
+        ttf: "fonts/NotoSans-Bold.ttf",
+        ident: "NOTO_SANS_BOLD",
+        file: "noto_sans_bold",
+        fit_13: Fit {
+            x: true,
+            y: true,
+            embolden: 0,
+            boost: 0,
+        },
+    },
+];
 
 /// Generated metrics source, relative to the raster crate.
 pub const RUST_PATH: &str = "src/font/noto_sans.rs";
 
-/// Generated files: `(path relative to the raster crate, bytes)`.
-pub fn generate(ttf: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
-    let font = Font::parse(ttf)?;
-    let mut codes = Vec::new();
-    for (first, last) in RANGES {
-        codes.extend(first..=last);
-    }
-    let mut gids = Vec::with_capacity(codes.len() + 1);
-    for &code in &codes {
-        let gid = font.cmap(code)?;
-        if gid == 0 {
-            return Err(format!("U+{code:04X} is not in the font"));
-        }
-        gids.push(gid);
-    }
-    // Replacement: U+FFFD when the font has it, otherwise `.notdef` (glyph 0, a box).
-    gids.push(font.cmap(0xFFFD)?);
+/// Reads the vendored TTFs from the raster crate at `root`, in [`FACES`] order.
+pub fn read_faces(root: &std::path::Path) -> Result<Vec<Vec<u8>>, String> {
+    FACES
+        .iter()
+        .map(|f| std::fs::read(root.join(f.ttf)).map_err(|e| format!("{}: {e}", f.ttf)))
+        .collect()
+}
 
+/// Generated files: `(path relative to the raster crate, bytes)`. `ttfs` are the
+/// [`FACES`] files in order.
+pub fn generate(ttfs: &[Vec<u8>]) -> Result<Vec<(String, Vec<u8>)>, String> {
+    if ttfs.len() != FACES.len() {
+        return Err("one TTF per face".into());
+    }
     let mut out = Vec::new();
     let mut rust = String::new();
     rust.push_str(
         "// @generated by `cargo run -p clean-slate-raster --example gen_ui_font`; do not edit.\n",
     );
     rust.push_str(
-        "// Noto Sans Regular 2.015, The Noto Project Authors, SIL OFL 1.1, see raster/fonts/OFL.noto-sans.txt\n",
+        "// Noto Sans 2.015, The Noto Project Authors, SIL OFL 1.1, see raster/fonts/OFL.noto-sans.txt\n",
     );
-    rust.push_str(&format!("// TTF SHA-256: {}\n", hex(&sha256(ttf))));
+    for (face, ttf) in FACES.iter().zip(ttfs) {
+        rust.push_str(&format!(
+            "// {} TTF SHA-256: {}\n",
+            face.style,
+            hex(&sha256(ttf))
+        ));
+    }
     rust.push('\n');
     rust.push_str("use super::proportional::{g, FontStrike, GlyphEntry};\n");
 
-    for (ppem, line) in STRIKES {
-        let descent = ceil_div(-i64::from(font.descender) * i64::from(ppem), font.upem) as u32;
-        let ascent = line - descent;
-        let mut entries = Vec::with_capacity(gids.len());
-        let mut blob = Vec::new();
-        let mut min_left = 0i64;
-        for &gid in &gids {
-            let advance = round_div(i64::from(font.advance(gid)?) * i64::from(ppem), font.upem);
-            let contours = font.outline(gid, 0)?;
-            let bm = rasterize(&contours, ppem, font.upem);
-            if bm.width > 0 {
-                min_left = min_left.min(bm.left);
+    for (face, ttf) in FACES.iter().zip(ttfs) {
+        let font = Font::parse(ttf)?;
+        let blues = Blues::measure(&font)?;
+        let mut gids = Vec::new();
+        for (first, last) in RANGES {
+            for code in first..=last {
+                let gid = font.cmap(code)?;
+                if gid == 0 {
+                    return Err(format!("U+{code:04X} is not in {}", face.ttf));
+                }
+                gids.push(gid);
             }
-            let offset = blob.len();
-            blob.extend_from_slice(&bm.data);
-            check_range("advance", advance, 0, 255)?;
-            check_range("left", bm.left, -128, 127)?;
-            check_range("top", bm.top, -128, 127)?;
-            check_range("width", bm.width, 0, 255)?;
-            check_range("height", bm.height, 0, 255)?;
-            entries.push(format!(
-                "g({advance}, {}, {}, {}, {}, {offset})",
-                bm.left, bm.top, bm.width, bm.height
+        }
+        // Replacement: U+FFFD when the font has it, otherwise `.notdef` (glyph 0, a box).
+        gids.push(font.cmap(0xFFFD)?);
+
+        for (ppem, line) in STRIKES {
+            let fit = if ppem == 13 { face.fit_13 } else { Fit::NONE };
+            let descent = ceil_div(-i64::from(font.descender) * i64::from(ppem), font.upem) as u32;
+            let ascent = line - descent;
+            let mut entries = Vec::with_capacity(gids.len());
+            let mut blob = Vec::new();
+            let mut min_left = 0i64;
+            for &gid in &gids {
+                let contours = font.outline(gid, 0)?;
+                let (advance, bm) = rasterize(
+                    &contours,
+                    ppem,
+                    font.upem,
+                    Some(&blues),
+                    fit,
+                    i64::from(font.advance(gid)?),
+                );
+                if bm.width > 0 {
+                    min_left = min_left.min(bm.left);
+                }
+                let offset = blob.len();
+                blob.extend_from_slice(&bm.data);
+                check_range("advance", advance, 0, 255)?;
+                check_range("left", bm.left, -128, 127)?;
+                check_range("top", bm.top, -128, 127)?;
+                check_range("width", bm.width, 0, 255)?;
+                check_range("height", bm.height, 0, 255)?;
+                entries.push(format!(
+                    "g({advance}, {}, {}, {}, {}, {offset})",
+                    bm.left, bm.top, bm.width, bm.height
+                ));
+            }
+            let name = format!("{}_{ppem}.cov", face.file);
+            let ident = format!("{}_{ppem}", face.ident);
+            let fitted = if fit == Fit::NONE {
+                ""
+            } else {
+                ", grid-fitted"
+            };
+            rust.push('\n');
+            rust.push_str(&format!(
+                "/// Noto Sans {} at {ppem} px on {line} px lines{fitted}.\n",
+                face.style
             ));
+            rust.push_str(&format!("pub static {ident}: FontStrike = FontStrike {{\n"));
+            rust.push_str(&format!("    size_px: {ppem},\n"));
+            rust.push_str(&format!("    ascent: {ascent},\n"));
+            rust.push_str(&format!("    descent: {descent},\n"));
+            rust.push_str(&format!("    line_height: {line},\n"));
+            rust.push_str(&format!("    min_left: {min_left},\n"));
+            rust.push_str(&format!("    glyphs: &GLYPHS_{ident},\n"));
+            rust.push_str(&format!("    coverage: include_bytes!(\"{name}\"),\n"));
+            rust.push_str("};\n");
+            rust.push('\n');
+            rust.push_str("#[rustfmt::skip]\n");
+            rust.push_str(&format!(
+                "static GLYPHS_{ident}: [GlyphEntry; {}] = [\n",
+                entries.len()
+            ));
+            for chunk in entries.chunks(4) {
+                rust.push_str("    ");
+                rust.push_str(&chunk.join(", "));
+                rust.push_str(",\n");
+            }
+            rust.push_str("];\n");
+            out.push((format!("src/font/{name}"), blob));
         }
-        let name = format!("noto_sans_{ppem}.cov");
-        rust.push('\n');
-        rust.push_str(&format!(
-            "/// Noto Sans Regular at {ppem} px on {line} px lines.\n"
-        ));
-        rust.push_str(&format!(
-            "pub static NOTO_SANS_{ppem}: FontStrike = FontStrike {{\n"
-        ));
-        rust.push_str(&format!("    size_px: {ppem},\n"));
-        rust.push_str(&format!("    ascent: {ascent},\n"));
-        rust.push_str(&format!("    descent: {descent},\n"));
-        rust.push_str(&format!("    line_height: {line},\n"));
-        rust.push_str(&format!("    min_left: {min_left},\n"));
-        rust.push_str(&format!("    glyphs: &GLYPHS_{ppem},\n"));
-        rust.push_str(&format!("    coverage: include_bytes!(\"{name}\"),\n"));
-        rust.push_str("};\n");
-        rust.push('\n');
-        rust.push_str("#[rustfmt::skip]\n");
-        rust.push_str(&format!(
-            "static GLYPHS_{ppem}: [GlyphEntry; {}] = [\n",
-            entries.len()
-        ));
-        for chunk in entries.chunks(4) {
-            rust.push_str("    ");
-            rust.push_str(&chunk.join(", "));
-            rust.push_str(",\n");
-        }
-        rust.push_str("];\n");
-        out.push((format!("src/font/{name}"), blob));
     }
     out.insert(0, (RUST_PATH.to_string(), rust.into_bytes()));
     Ok(out)
@@ -126,8 +218,7 @@ fn check_range(what: &str, v: i64, lo: i64, hi: i64) -> Result<(), String> {
 
 fn main() -> Result<(), String> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let ttf = std::fs::read(root.join(TTF_PATH)).map_err(|e| format!("{TTF_PATH}: {e}"))?;
-    for (path, bytes) in generate(&ttf)? {
+    for (path, bytes) in generate(&read_faces(&root)?)? {
         let full = root.join(&path);
         std::fs::write(&full, &bytes).map_err(|e| format!("{path}: {e}"))?;
         println!("wrote {} ({} bytes)", full.display(), bytes.len());
@@ -142,14 +233,14 @@ fn main() -> Result<(), String> {
 const FIX: i64 = 1 << 14;
 
 #[derive(Clone, Copy)]
-struct Point {
+pub struct Point {
     x: i64,
     y: i64,
     on: bool,
 }
 
-struct Font<'a> {
-    upem: i64,
+pub struct Font<'a> {
+    pub upem: i64,
     descender: i16,
     num_hmetrics: u16,
     loca_long: bool,
@@ -191,7 +282,7 @@ fn table<'a>(ttf: &'a [u8], tag: &[u8; 4]) -> Result<&'a [u8], String> {
 }
 
 impl<'a> Font<'a> {
-    fn parse(ttf: &'a [u8]) -> Result<Self, String> {
+    pub fn parse(ttf: &'a [u8]) -> Result<Self, String> {
         if be32(ttf, 0)? != 0x0001_0000 {
             return Err("not a TrueType-outline font".into());
         }
@@ -220,7 +311,7 @@ impl<'a> Font<'a> {
         })
     }
 
-    fn cmap(&self, code: u32) -> Result<u16, String> {
+    pub fn cmap(&self, code: u32) -> Result<u16, String> {
         if code > 0xFFFF {
             return Ok(0);
         }
@@ -251,7 +342,7 @@ impl<'a> Font<'a> {
         Ok(0)
     }
 
-    fn advance(&self, gid: u16) -> Result<u16, String> {
+    pub fn advance(&self, gid: u16) -> Result<u16, String> {
         let i = gid.min(self.num_hmetrics - 1) as usize;
         be16(self.hmtx, 4 * i)
     }
@@ -275,7 +366,7 @@ impl<'a> Font<'a> {
     }
 
     /// Contours in font units times [`FIX`], y up.
-    fn outline(&self, gid: u16, depth: u32) -> Result<Vec<Vec<Point>>, String> {
+    pub fn outline(&self, gid: u16, depth: u32) -> Result<Vec<Vec<Point>>, String> {
         if depth > 8 {
             return Err(format!("glyph {gid}: composite nesting too deep"));
         }
@@ -427,12 +518,22 @@ const SUB: i64 = 256;
 /// Sub-scanlines per pixel row.
 const ROWS: i64 = 16;
 
-struct Bitmap {
-    left: i64,
-    top: i64,
-    width: i64,
-    height: i64,
-    data: Vec<u8>,
+pub struct Bitmap {
+    pub left: i64,
+    pub top: i64,
+    pub width: i64,
+    pub height: i64,
+    pub data: Vec<u8>,
+}
+
+impl Bitmap {
+    const EMPTY: Self = Self {
+        left: 0,
+        top: 0,
+        width: 0,
+        height: 0,
+        data: Vec::new(),
+    };
 }
 
 fn shr_round(v: i64, bits: u32) -> i64 {
@@ -455,14 +556,326 @@ fn isqrt(v: i64) -> i64 {
     r
 }
 
+/// Grid fitting and weight for one strike.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fit {
+    /// Snap vertical stems to whole pixel columns.
+    pub x: bool,
+    /// Snap horizontal stems and the alignment zones to whole pixel rows.
+    pub y: bool,
+    /// Pixels (in 1/256) added to every fitted vertical stem before rounding its width.
+    pub embolden: i64,
+    /// Midtone coverage boost in sixteenths: `c + boost/16 * c * (1 - c)`.
+    pub boost: i64,
+}
+
+impl Fit {
+    /// Plain unhinted coverage.
+    pub const NONE: Self = Self {
+        x: false,
+        y: false,
+        embolden: 0,
+        boost: 0,
+    };
+}
+
+/// Alignment zones of a face, in font units times [`FIX`], y up: `(flat, overshoot end)`.
+/// A top zone overshoots upwards, a bottom zone downwards.
+pub struct Blues {
+    zones: Vec<(i64, i64)>,
+    /// Widest stem the fitter pairs, in font units times [`FIX`].
+    max_stem: i64,
+}
+
+fn bbox(contours: &[Vec<Point>]) -> (i64, i64, i64, i64) {
+    let pts = contours.iter().flatten();
+    let min_x = pts.clone().map(|p| p.x).min().unwrap_or(0);
+    let max_x = pts.clone().map(|p| p.x).max().unwrap_or(0);
+    let min_y = pts.clone().map(|p| p.y).min().unwrap_or(0);
+    let max_y = pts.map(|p| p.y).max().unwrap_or(0);
+    (min_x, min_y, max_x, max_y)
+}
+
+impl Blues {
+    /// Measures the zones from reference glyphs: baseline and x-height (`x`, `o`), cap
+    /// height (`H`, `O`), ascender (`l`) and descender (`p`).
+    pub fn measure(font: &Font) -> Result<Self, String> {
+        let b = |ch: char| -> Result<(i64, i64, i64, i64), String> {
+            Ok(bbox(&font.outline(font.cmap(ch as u32)?, 0)?))
+        };
+        let (_, o_lo, _, o_hi) = b('o')?;
+        let (_, _, _, x_hi) = b('x')?;
+        let (_, _, _, h_hi) = b('H')?;
+        let (_, _, _, big_o_hi) = b('O')?;
+        let (_, _, _, l_hi) = b('l')?;
+        let (_, p_lo, _, _) = b('p')?;
+        let over = big_o_hi - h_hi;
+        // The stem of `l` sets the scale for pairing.
+        let l = font.outline(font.cmap('l' as u32)?, 0)?;
+        let (l_lo, _, l_hi_x, _) = bbox(&l);
+        Ok(Self {
+            zones: vec![
+                (0, o_lo),
+                (x_hi, o_hi),
+                (h_hi, big_o_hi),
+                (l_hi, l_hi + over),
+                (p_lo, p_lo - (-o_lo)),
+            ],
+            max_stem: 2 * (l_hi_x - l_lo),
+        })
+    }
+}
+
+/// A run of consecutive outline points on one line parallel to an axis: an edge.
+#[derive(Clone, Copy, Debug)]
+struct Run {
+    /// Position across the axis (x for a vertical edge).
+    pos: i64,
+    /// Extent along the edge.
+    lo: i64,
+    hi: i64,
+    /// Travel direction along the edge (+1 up or right).
+    dir: i64,
+}
+
+fn runs(contours: &[Vec<Point>], vertical: bool, tol: i64, min_len: i64) -> Vec<Run> {
+    let across = |p: &Point| if vertical { p.x } else { p.y };
+    let along = |p: &Point| if vertical { p.y } else { p.x };
+    let mut out = Vec::new();
+    for c in contours {
+        let n = c.len();
+        if n < 2 {
+            continue;
+        }
+        let aligned = |i: usize| {
+            let (a, b) = (&c[i], &c[(i + 1) % n]);
+            (across(a) - across(b)).abs() <= tol && along(a) != along(b)
+        };
+        let Some(k) = (0..n).find(|&i| !aligned(i)) else {
+            continue;
+        };
+        let mut flush = |start: usize, len: usize| {
+            let pts: Vec<&Point> = (0..=len).map(|j| &c[(start + j) % n]).collect();
+            let pos = pts.iter().map(|p| across(p)).sum::<i64>() / pts.len() as i64;
+            let lo = pts.iter().map(|p| along(p)).min().unwrap_or(0);
+            let hi = pts.iter().map(|p| along(p)).max().unwrap_or(0);
+            let dir = (along(pts[len]) - along(pts[0])).signum();
+            if hi - lo >= min_len && dir != 0 {
+                out.push(Run { pos, lo, hi, dir });
+            }
+        };
+        let mut cur: Option<(usize, usize)> = None;
+        for step in 0..n {
+            let i = (k + 1 + step) % n;
+            if aligned(i) {
+                cur = Some(match cur {
+                    Some((s, l)) => (s, l + 1),
+                    None => (i, 1),
+                });
+            } else if let Some((s, l)) = cur.take() {
+                flush(s, l);
+            }
+        }
+        if let Some((s, l)) = cur {
+            flush(s, l);
+        }
+    }
+    out
+}
+
+/// Piecewise-linear coordinate map, font units times [`FIX`] to 1/[`SUB`] px.
+struct AxisMap {
+    anchors: Vec<(i64, i64)>,
+    num: i64,
+    den: i64,
+}
+
+impl AxisMap {
+    fn scale(&self, v: i64) -> i64 {
+        round_div(v * self.num, self.den)
+    }
+
+    /// Adds anchors if the map stays strictly increasing.
+    fn try_add(&mut self, new: &[(i64, i64)]) -> bool {
+        for (i, &(s, d)) in new.iter().enumerate() {
+            let others = self.anchors.iter().chain(&new[..i]);
+            for &(s2, d2) in others {
+                let ok = if s2 < s {
+                    d2 < d
+                } else if s2 > s {
+                    d2 > d
+                } else {
+                    d2 == d
+                };
+                if !ok {
+                    return false;
+                }
+            }
+        }
+        self.anchors.extend_from_slice(new);
+        self.anchors.sort_unstable();
+        self.anchors.dedup();
+        true
+    }
+
+    fn apply(&self, v: i64) -> i64 {
+        let a = &self.anchors;
+        let (Some(first), Some(last)) = (a.first(), a.last()) else {
+            return self.scale(v);
+        };
+        if v <= first.0 {
+            return first.1 + self.scale(v - first.0);
+        }
+        if v >= last.0 {
+            return last.1 + self.scale(v - last.0);
+        }
+        let i = a.partition_point(|&(s, _)| s < v);
+        let (lo, hi) = (a[i - 1], a[i]);
+        if hi.0 == v {
+            return hi.1;
+        }
+        lo.1 + round_div((v - lo.0) * (hi.1 - lo.1), hi.0 - lo.0)
+    }
+}
+
+/// Builds the fitted map for one axis. `low_dir` is the travel direction of an edge with
+/// ink on its high side (a stem's left or bottom edge); `zones` are `(lo, hi, target)`.
+fn fit_axis(
+    edges: &[Run],
+    low_dir: i64,
+    zones: &[(i64, i64, i64)],
+    max_stem: i64,
+    embolden: i64,
+    num: i64,
+    den: i64,
+) -> AxisMap {
+    let mut map = AxisMap {
+        anchors: Vec::new(),
+        num,
+        den,
+    };
+    let px = |v: i64| round_div(v * num, den);
+    let snap = |s: i64| round_div(s, SUB) * SUB;
+    let zone_of = |pos: i64| zones.iter().find(|z| z.0 <= pos && pos <= z.1).map(|z| z.2);
+    let mut stems = Vec::new();
+    for (li, l) in edges.iter().enumerate() {
+        if l.dir != low_dir {
+            continue;
+        }
+        let best = edges
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| {
+                h.dir == -low_dir
+                    && h.pos > l.pos
+                    && h.pos - l.pos <= max_stem
+                    && h.lo.max(l.lo) < h.hi.min(l.hi)
+            })
+            .min_by_key(|(_, h)| h.pos - l.pos);
+        if let Some((hi, h)) = best {
+            stems.push((h.pos - l.pos, li, hi));
+        }
+    }
+    stems.sort_unstable();
+    let mut used = vec![false; edges.len()];
+    for &(_, li, hi) in &stems {
+        if used[li] || used[hi] {
+            continue;
+        }
+        let (l, h) = (edges[li], edges[hi]);
+        let (lp, hp) = (px(l.pos), px(h.pos));
+        // A positive `embolden` keeps the fraction: one crisp edge and a partial column.
+        let w = if embolden > 0 {
+            (hp - lp + embolden).max(SUB)
+        } else {
+            snap(hp - lp).max(SUB)
+        };
+        let (a, b) = if let Some(t) = zone_of(l.pos) {
+            (t, t + w)
+        } else if let Some(t) = zone_of(h.pos) {
+            (t - w, t)
+        } else {
+            let a = snap((lp + hp - w).div_euclid(2));
+            (a, a + w)
+        };
+        if map.try_add(&[(l.pos, a), (h.pos, b)]) {
+            used[li] = true;
+            used[hi] = true;
+        }
+    }
+    for (i, e) in edges.iter().enumerate() {
+        if !used[i] {
+            let t = zone_of(e.pos).unwrap_or_else(|| snap(px(e.pos)));
+            map.try_add(&[(e.pos, t)]);
+        }
+    }
+    map
+}
+
 /// Outline to coverage bitmap at `ppem`; y is flipped so `top` is relative to the baseline.
-fn rasterize(contours: &[Vec<Point>], ppem: u32, upem: i64) -> Bitmap {
+/// With `blues` and a [`Fit`] that asks for it, stems and zones are grid-fitted first.
+pub fn rasterize(
+    contours: &[Vec<Point>],
+    ppem: u32,
+    upem: i64,
+    blues: Option<&Blues>,
+    fit: Fit,
+    advance: i64,
+) -> (i64, Bitmap) {
     let den = upem * FIX;
+    let num = i64::from(ppem) * SUB;
+    let tol = 2 * FIX;
+    let min_len = 16 * FIX;
+    let identity = || AxisMap {
+        anchors: Vec::new(),
+        num,
+        den,
+    };
+    let (mx, my) = match blues {
+        Some(blues) => {
+            let mx = if fit.x {
+                let e = runs(contours, true, tol, min_len);
+                fit_axis(&e, 1, &[], blues.max_stem, fit.embolden, num, den)
+            } else {
+                identity()
+            };
+            let my = if fit.y {
+                let zones: Vec<(i64, i64, i64)> = blues
+                    .zones
+                    .iter()
+                    .map(|&(flat, over)| {
+                        let t = round_div(round_div(flat * num, den), SUB) * SUB;
+                        (flat.min(over) - tol, flat.max(over) + tol, t)
+                    })
+                    .collect();
+                let e = runs(contours, false, tol, min_len);
+                fit_axis(&e, -1, &zones, blues.max_stem, 0, num, den)
+            } else {
+                identity()
+            };
+            (mx, my)
+        }
+        None => (identity(), identity()),
+    };
+    // Fitting moves stems by up to half a pixel. Shift the fitted glyph by whole pixels so its
+    // left side bearing is the rounded unfitted one, and set the advance from the fitted ink
+    // plus the unfitted right side bearing, so spacing stays even.
+    let mut shift = 0;
+    let mut advance_px = round_div(advance * i64::from(ppem), upem);
+    let xs = contours.iter().flatten().map(|p| p.x);
+    if let (false, Some(l0), Some(r0)) = (mx.anchors.is_empty(), xs.clone().min(), xs.max()) {
+        let snap = |s: i64| round_div(s, SUB) * SUB;
+        shift = snap(mx.scale(l0)) - snap(mx.apply(l0));
+        let right = mx.apply(r0) + shift + mx.scale(advance * FIX - r0);
+        advance_px = round_div(right, SUB);
+    }
     let to_px = |p: Point| -> (i64, i64) {
-        (
-            round_div(p.x * i64::from(ppem) * SUB, den),
-            round_div(-p.y * i64::from(ppem) * SUB, den),
-        )
+        let y = if my.anchors.is_empty() {
+            my.scale(-p.y)
+        } else {
+            -my.apply(p.y)
+        };
+        (mx.apply(p.x) + shift, y)
     };
     let mut edges: Vec<(i64, i64, i64, i64)> = Vec::new();
     for contour in contours {
@@ -491,13 +904,7 @@ fn rasterize(contours: &[Vec<Point>], ppem: u32, upem: i64) -> Bitmap {
     }
     edges.retain(|e| e.1 != e.3);
     if edges.is_empty() {
-        return Bitmap {
-            left: 0,
-            top: 0,
-            width: 0,
-            height: 0,
-            data: Vec::new(),
-        };
+        return (advance_px, Bitmap::EMPTY);
     }
     let min_x = edges.iter().map(|e| e.0.min(e.2)).min().unwrap_or(0);
     let max_x = edges.iter().map(|e| e.0.max(e.2)).max().unwrap_or(0);
@@ -544,7 +951,11 @@ fn rasterize(contours: &[Vec<Point>], ppem: u32, upem: i64) -> Bitmap {
     let full = SUB * ROWS;
     let cov: Vec<u8> = acc
         .iter()
-        .map(|&a| ((a * 15 + full / 2) / full).clamp(0, 15) as u8)
+        .map(|&a| {
+            let a = a.clamp(0, full);
+            let a = a + fit.boost * a * (full - a) / (16 * full);
+            ((a * 15 + full / 2) / full).clamp(0, 15) as u8
+        })
         .collect();
     let at = |x: i64, y: i64| cov[(y * w + x) as usize];
     let col_empty = |x: i64| (0..h).all(|y| at(x, y) == 0);
@@ -563,13 +974,7 @@ fn rasterize(contours: &[Vec<Point>], ppem: u32, upem: i64) -> Bitmap {
         b -= 1;
     }
     if l == r || t == b {
-        return Bitmap {
-            left: 0,
-            top: 0,
-            width: 0,
-            height: 0,
-            data: Vec::new(),
-        };
+        return (advance_px, Bitmap::EMPTY);
     }
     let mut data = Vec::new();
     for y in t..b {
@@ -581,13 +986,14 @@ fn rasterize(contours: &[Vec<Point>], ppem: u32, upem: i64) -> Bitmap {
             x += 2;
         }
     }
-    Bitmap {
+    let bm = Bitmap {
         left: x0 + l,
         top: y0 + t,
         width: r - l,
         height: b - t,
         data,
-    }
+    };
+    (advance_px, bm)
 }
 
 /// Inserts the implied on-curve midpoint between consecutive off-curve points.
