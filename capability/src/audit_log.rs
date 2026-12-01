@@ -20,7 +20,10 @@ pub const AUDIT_HOLDER_BUDGET: usize = 64;
 /// of the audit service displace only its older ordinary records, never its ledger records;
 /// and still a bound, so an app (or a service reporting on its behalf) cannot flood the ring
 /// with them. One holder holds at most `AUDIT_HOLDER_BUDGET + AUDIT_LEDGER_BUDGET` records.
-pub const AUDIT_LEDGER_BUDGET: usize = 8;
+/// 32 since #504 H-2: a row's descendants share half of it and each holds at most a quarter,
+/// and a forked `wget` (a lookup, its name, a connection, two closes) needs more than the 2 a
+/// budget of 8 left it.
+pub const AUDIT_LEDGER_BUDGET: usize = 32;
 
 /// Most launch and end records of spawned programs ([`AUDIT_FLAG_LAUNCH`], #478) the ring holds
 /// at once (#504 H-3), in a lane of their own charged to the kernel: no other record pushes
@@ -34,8 +37,8 @@ pub const AUDIT_LAUNCH_BUDGET: usize = 32;
 /// (#504 H-2): the processes the instance spawned or forked together hold at most
 /// `budget - budget * AUDIT_INSTANCE_RESERVE_PERCENT / 100`, and each of them at most
 /// [`AUDIT_DESCENDANT_SHARE_PERCENT`] of the budget. With the ordinary budget of 64: the
-/// instance keeps 32, its descendants share 32, each at most 16. With the ledger budget 8: 4,
-/// 4, and 2 each.
+/// instance keeps 32, its descendants share 32, each at most 16. With the ledger budget 32: 16,
+/// 16, and 8 each.
 pub const AUDIT_INSTANCE_RESERVE_PERCENT: usize = 50;
 /// See [`AUDIT_INSTANCE_RESERVE_PERCENT`].
 pub const AUDIT_DESCENDANT_SHARE_PERCENT: usize = 25;
@@ -1940,6 +1943,21 @@ mod tests {
             log.next_sequence() - 1,
             "counts exact"
         );
+    }
+
+    /// #504 H-2: a forked process's ledger share still holds an ordinary fetch's records (a
+    /// lookup, its name, a connection, its closes), as the BusyBox `wget` makes.
+    #[test]
+    fn a_descendants_ledger_share_holds_a_fetch() {
+        let mut log = BoundedAuditLog::<256>::new();
+        for port in 0..5 {
+            let recorded = log.record_event_as(net_access(7, 4000 + port), row_charge(300, true));
+            assert!(
+                matches!(recorded, Recorded::Stored(_)),
+                "{port}: {recorded:?}"
+            );
+        }
+        assert_eq!(log.dropped(), 0);
     }
 
     /// #504 H-3: a row spawning and reaping 200 programs in one drain window cannot push out
