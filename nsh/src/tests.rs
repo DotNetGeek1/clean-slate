@@ -326,10 +326,7 @@ fn a_redirected_program_writes_into_the_file_and_errors_stay_on_the_console() {
     let mut sys = FakeKernel::new();
     sys.grant_directory(0x48, 0x004D_0000);
     let mut shell = Shell::with_programs(PID, Hello);
-    shell.state.home = Some(clean_slate_runtime::storage::Directory::new(
-        0x48,
-        0x004D_0000,
-    ));
+    shell.state.home = Some(clean_slate_runtime::storage::Folder::new(0x48, 0x004D_0000));
     assert_eq!(
         run_with(&mut shell, &mut sys, "hello a > h1; echo $?"),
         "5\n"
@@ -569,10 +566,7 @@ mod programs {
         let mut shell = Shell::with_programs(PID, SpawnPrograms::new(sys).with_console(console));
         let mut home = FakeKernel::new();
         home.grant_directory(0x48, 0x004D_0000);
-        shell.state.home = Some(clean_slate_runtime::storage::Directory::new(
-            0x48,
-            0x004D_0000,
-        ));
+        shell.state.home = Some(clean_slate_runtime::storage::Folder::new(0x48, 0x004D_0000));
         (shell, home)
     }
 
@@ -686,10 +680,7 @@ mod programs {
         let mut shell = shell(SHELL_ROW);
         let mut home = FakeKernel::new();
         home.grant_directory(0x48, 0x004D_0000);
-        shell.state.home = Some(clean_slate_runtime::storage::Directory::new(
-            0x48,
-            0x004D_0000,
-        ));
+        shell.state.home = Some(clean_slate_runtime::storage::Folder::new(0x48, 0x004D_0000));
         assert_eq!(
             run_with(&mut shell, &mut home, "hello > f"),
             "nsh: hello: cannot redirect its output\n"

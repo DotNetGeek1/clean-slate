@@ -8,16 +8,13 @@
 //! Authority is exactly what its manifest row grants: the kernel console line,
 //! `Console{CONSOLE_CONNECT}` on the console port, its heap budget (#356), the native spawn
 //! grant (#389), with which it starts programs in its console session, and, with
-//! `Grant::HomeDirectory`, the home directory its file commands work in (#390).
+//! `Grant::HomeDirectory`, the home folder its file commands work in (#390, #509). Home and its
+//! `Documents/` folder are the storage service's, which makes them when it starts.
 //!
 //! Lines on the kernel console (`[IPC ] console pid=N: ...`):
 //!
 //! - `[NSH ] start pid=N`
 //! - `[NSH ] ready home=on|off`
-//! - `[NSH ] folder Documents created`: with a home directory, the shell writes an empty
-//!   table for each of home's named folders that has none yet (#414), so `Documents/` exists
-//!   from the first boot. A later start leaves it alone. `[NSH ] folder Documents failed: ...`
-//!   when it could not.
 //! - `[NSH ] console reconnected`: on the serial line (a plain console client, #392), the
 //!   console service went and the shell connected a stream on its next instance, keeping its
 //!   state. A session's shell (the terminal's) ends instead: its session went with the service.
@@ -43,7 +40,7 @@ use clean_slate_nsh::Shell;
 use clean_slate_runtime::console::{Console, ConsoleStream, LiveConsoleStream, Tended};
 use clean_slate_runtime::heap::{exit_out_of_memory, RuntimeHeap};
 use clean_slate_runtime::port::{self, Deadline, WorkSet};
-use clean_slate_runtime::storage::Directory;
+use clean_slate_runtime::storage::Folder;
 use clean_slate_runtime::{process, Kernel};
 
 /// How long a serial shell waits for the console service to come back before it exits and
@@ -77,25 +74,6 @@ fn reconnect() -> Option<ConsoleStream> {
     stream
 }
 
-/// Creates each of `home`'s named folders that has no table yet (#414).
-fn ensure_folders(home: Directory) {
-    use clean_slate_native_abi::directory::named_folders;
-    for folder in named_folders(home.id()) {
-        let name = core::str::from_utf8(folder.name).unwrap_or("?");
-        match home
-            .folder(folder.name)
-            .and_then(|dir| dir.ensure(&mut Kernel))
-        {
-            Ok(true) => log(&format!("[NSH ] folder {name} created\n")),
-            Ok(false) => {}
-            Err(error) => log(&format!(
-                "[NSH ] folder {name} failed: {}\n",
-                clean_slate_nsh::files::describe(error)
-            )),
-        }
-    }
-}
-
 #[global_allocator]
 static HEAP: RuntimeHeap = RuntimeHeap::new();
 
@@ -120,15 +98,12 @@ pub extern "C" fn _start() -> ! {
         process::exit();
     };
     let _ = process::report_ready(&mut Kernel, 0);
-    let home = boot.home().map(|(handle, id)| Directory::new(handle, id));
+    let home = boot.home().map(|(handle, id)| Folder::new(handle, id));
     log(if home.is_some() {
         "[NSH ] ready home=on\n"
     } else {
         "[NSH ] ready home=off\n"
     });
-    if let Some(home) = home {
-        ensure_folders(home);
-    }
     // #389: a name no builtin has is started from the kernel's program table, in the console
     // session, and waited for.
     let session = boot.flags & LAUNCH_FLAG_CONSOLE_SESSION != 0;

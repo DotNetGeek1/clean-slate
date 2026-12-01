@@ -250,11 +250,10 @@ fn the_captured_version_three_image_migrates_with_home_and_documents_intact() {
     assert_holds(&store, &old_objects);
 
     // Home and Documents read as the shell and Documents app read them.
-    let home = DirectoryTable::decode(&service_read(
-        &mut store,
-        HOME_DIRECTORY_ID,
-        DIRECTORY_TABLE_BYTES,
-    ))
+    let home = DirectoryTable::decode(
+        // The table's own id is the home folder's now (#509): read it from the store.
+        &store.read_object_by_id(HOME_DIRECTORY_ID).unwrap()[..DIRECTORY_TABLE_BYTES],
+    )
     .unwrap();
     let slot = home.find(b"notes.txt").unwrap();
     assert_eq!(home.entry(slot).unwrap().len, 6);
@@ -262,11 +261,10 @@ fn the_captured_version_three_image_migrates_with_home_and_documents_intact() {
         service_read(&mut store, entry_object_id(HOME_DIRECTORY_ID, slot), 64),
         b"hello\n"
     );
-    let documents = DirectoryTable::decode(&service_read(
-        &mut store,
-        DOCUMENTS_DIRECTORY_ID,
-        DIRECTORY_TABLE_BYTES,
-    ))
+    let documents = DirectoryTable::decode(
+        // The table's own id is the home folder's now (#509): read it from the store.
+        &store.read_object_by_id(DOCUMENTS_DIRECTORY_ID).unwrap()[..DIRECTORY_TABLE_BYTES],
+    )
     .unwrap();
     let slot = documents.find(b"letter.txt").unwrap();
     assert_eq!(

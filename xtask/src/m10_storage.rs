@@ -19,9 +19,10 @@ use crate::{
 const FEATURE: &str = "m10-storage-self-test";
 const TIMEOUT: Duration = Duration::from_secs(90);
 
-pub(crate) const WRITE_MARKERS: [&str; 9] = [
+pub(crate) const WRITE_MARKERS: [&str; 10] = [
     "[STOR] object-service started pid=",
     "[M10.storage] probe spawned pid=",
+    "[M10.storage] step folder isolation",
     "[M10.storage] step create",
     "[M10.storage] step allocate buffer",
     "[M10.storage] step write through buffer",
@@ -31,9 +32,10 @@ pub(crate) const WRITE_MARKERS: [&str; 9] = [
     "[M10.storage] boot PASS",
 ];
 
-pub(crate) const TRUNCATE_MARKERS: [&str; 10] = [
+pub(crate) const TRUNCATE_MARKERS: [&str; 11] = [
     "[STOR] object-service started pid=",
     "[M10.storage] probe spawned pid=",
+    "[M10.storage] step folder isolation",
     "[M10.storage] step open",
     "[M10.storage] step read through buffer",
     "[M10.storage] step check bytes",
@@ -44,9 +46,10 @@ pub(crate) const TRUNCATE_MARKERS: [&str; 10] = [
     "[M10.storage] boot PASS",
 ];
 
-pub(crate) const REMOVE_MARKERS: [&str; 8] = [
+pub(crate) const REMOVE_MARKERS: [&str; 9] = [
     "[STOR] object-service started pid=",
     "[M10.storage] probe spawned pid=",
+    "[M10.storage] step folder isolation",
     "[M10.storage] step read truncated",
     "[M10.storage] step check bytes",
     "[M10.storage] step unlink",

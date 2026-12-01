@@ -1,5 +1,18 @@
-//! The directory capability (#312): a directory is a name table object and the entry objects
-//! that follow it, the model the Linux `/home` projection introduced (#304).
+//! Directories: the user's folders and the fixed-id name tables.
+//!
+//! **Home and Documents (#509, #440).** The user's files live in store folders: the home
+//! folder ([`HOME_DIRECTORY_ID`]) and its `Documents` folder ([`DOCUMENTS_DIRECTORY_ID`]),
+//! two of the [`FOLDER_DIRECTORIES`]. The storage service creates them when it starts (and
+//! moves a store written before #509, whose home and Documents were name tables, into them
+//! once); a `DIRECTORY` capability on one reaches its subtree through the folder operations
+//! of `crate::object`, with the limits of the store's folders (names of 1 to 32 bytes, 16
+//! folders deep, files of up to the store's object size). Home is defined here, natively: the
+//! native shell works in it, the Documents app in its `Documents` folder, and the Linux
+//! personality projects it at `/home`.
+//!
+//! **Name tables (#312).** A table directory is a name table object and the entry objects
+//! that follow it, the model the Linux `/home` projection introduced (#304) and the per-app
+//! state directories (#464) keep.
 //!
 //! Directory `D` is the table object `D`; the object of entry `slot` is
 //! [`entry_object_id`]`(D, slot)`, `D + 1 + slot`. A `PersistentObject` capability on `D`
@@ -18,13 +31,17 @@
 //! [`DIRECTORY_NAME_MAX`] bytes.
 
 pub const DIRECTORY_MAX_ENTRIES: usize = 15;
-/// The home directory's table object (#304): the Linux shell's `/home`, and the native
-/// shell's home directory (#390). Its files are objects `0x4D0001..=0x4D000F`.
+/// The home folder (#509): the user's files, the store folder [`HOME_FOLDER_NAME`] in the
+/// store's root. `Grant::HomeDirectory` names it by this id; the native shell works in it
+/// (#390) and the Linux personality projects it at `/home` (#304, #440). Before #509 this id
+/// was its name table, and its files the objects after it.
 pub const HOME_DIRECTORY_ID: u64 = 0x004D_0000;
-/// The documents directory's table object (#414): the home directory's `Documents/` folder.
-/// Its files are objects `0x4D0101..=0x4D010F`, clear of home's own entries.
+/// The home folder's name in the store's root.
+pub const HOME_FOLDER_NAME: &str = "home";
+/// The Documents folder (#414, #509): the folder [`DOCUMENTS_FOLDER_NAME`] in home.
+/// `Grant::DocumentsDirectory` names it by this id; a home capability reaches it as well.
 pub const DOCUMENTS_DIRECTORY_ID: u64 = 0x004D_0100;
-/// The name the documents directory has in the home directory.
+/// The Documents folder's name in the home folder.
 pub const DOCUMENTS_FOLDER_NAME: &[u8] = b"Documents";
 pub const DIRECTORY_NAME_MAX: usize = 27;
 /// Largest entry a directory takes. The storage service's live-byte budget is under 3 MiB
@@ -48,13 +65,17 @@ pub const fn is_entry_of(directory: u64, object: u64) -> bool {
     object > directory && object - directory <= DIRECTORY_MAX_ENTRIES as u64
 }
 
-/// Whether the storage service records per-app access to `directory`'s table and entries
-/// for the privacy ledger (#409). Only the directories apps keep a user's files in (the home
-/// directory and its named folders): never a service's own store (the audit store would
-/// record its own writes, each write a record), and never an app's own state directory
-/// (#464), which holds no user file.
+/// Whether the storage service records per-app access through fixed-id directory
+/// `directory` for the privacy ledger (#409): a folder a user keeps files in (home and its
+/// Documents, [`FolderDirectory::ledgered`]). Never a service's own store (the audit store
+/// would record its own writes, each write a record), and never an app's own state directory
+/// (#464), which holds no user file. A folder handle's folder is ledgered when it is within
+/// one of these, which the storage service decides.
 pub const fn is_ledgered(directory: u64) -> bool {
-    directory == HOME_DIRECTORY_ID || directory == DOCUMENTS_DIRECTORY_ID
+    match folder_directory(directory) {
+        Some(folder) => folder.ledgered,
+        None => false,
+    }
 }
 
 /// The first per-app state directory's table (#464). App `app` (its manifest row id, the
@@ -91,73 +112,81 @@ pub const fn app_state_directory_of(object: u64) -> Option<u64> {
     Some(object - offset % APP_STATE_BLOCK)
 }
 
-/// A named folder (#414): a directory nested one level in another, listed in it as
-/// `name/`. Its table is not one of the parent's entries: the folders are this fixed table,
-/// so a parent's name table keeps its format and the Linux `/home` never sees them. A
-/// `DIRECTORY` capability on the parent covers the folder's table and entries
-/// ([`covers`]); one on the folder covers the folder alone. A new folder (Pictures, ...) is
-/// one more row here and needs no kernel code.
+/// Ids from here up are the storage service's folders and files (#463, #509): the store gives
+/// each one it creates `FOLDER_ID_BASE + epoch`, so such an id is never reused. The base
+/// itself is the store's implicit root, which no capability names.
+pub const FOLDER_ID_BASE: u64 = 1 << 63;
+
+/// Whether `id` is a folder or file the store's folder operations made (#509): above
+/// [`FOLDER_ID_BASE`], and not `u64::MAX`, which names the storage service's role.
+pub const fn is_tree_id(id: u64) -> bool {
+    id > FOLDER_ID_BASE && id != u64::MAX
+}
+
+/// The folder the storage lane's probe works in (#509): a folder directory, beside the
+/// probe's table directory (`0x4E_0000` and its entries).
+pub const STORAGE_PROBE_FOLDER_ID: u64 = 0x004E_0100;
+
+/// A folder with a fixed id (#509): a capability granted at launch names it by `id`, and the
+/// storage service finds it as the folder `name` in `parent` (`None`: the store's root),
+/// creating it when it starts if it is missing. Every other folder is reached from one of
+/// these.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct NamedFolder {
-    pub parent: u64,
-    pub name: &'static [u8],
+pub struct FolderDirectory {
     pub id: u64,
+    pub parent: Option<u64>,
+    pub name: &'static str,
+    /// Whether accesses through it are in the privacy ledger (#409): a user's files.
+    pub ledgered: bool,
 }
 
-pub const NAMED_FOLDERS: &[NamedFolder] = &[NamedFolder {
-    parent: HOME_DIRECTORY_ID,
-    name: DOCUMENTS_FOLDER_NAME,
-    id: DOCUMENTS_DIRECTORY_ID,
-}];
+/// The folders with fixed ids, parents before their children: home and its Documents
+/// (#509), and the storage lane's probe folder.
+pub const FOLDER_DIRECTORIES: &[FolderDirectory] = &[
+    FolderDirectory {
+        id: HOME_DIRECTORY_ID,
+        parent: None,
+        name: HOME_FOLDER_NAME,
+        ledgered: true,
+    },
+    FolderDirectory {
+        id: DOCUMENTS_DIRECTORY_ID,
+        parent: Some(HOME_DIRECTORY_ID),
+        name: "Documents",
+        ledgered: true,
+    },
+    FolderDirectory {
+        id: STORAGE_PROBE_FOLDER_ID,
+        parent: None,
+        name: "storage-probe",
+        ledgered: false,
+    },
+];
 
-/// The folder `name` in directory `parent`.
-pub fn named_folder(parent: u64, name: &[u8]) -> Option<&'static NamedFolder> {
-    NAMED_FOLDERS
-        .iter()
-        .find(|folder| folder.parent == parent && folder.name == name)
+/// The folder with fixed id `id`.
+pub const fn folder_directory(id: u64) -> Option<&'static FolderDirectory> {
+    let mut index = 0;
+    while index < FOLDER_DIRECTORIES.len() {
+        if FOLDER_DIRECTORIES[index].id == id {
+            return Some(&FOLDER_DIRECTORIES[index]);
+        }
+        index += 1;
+    }
+    None
 }
 
-/// The folders in directory `parent`, in table order.
-pub fn named_folders(parent: u64) -> impl Iterator<Item = &'static NamedFolder> {
-    NAMED_FOLDERS
-        .iter()
-        .filter(move |folder| folder.parent == parent)
+/// Whether a `DIRECTORY` capability on `id` is a folder's (#509): one of
+/// [`FOLDER_DIRECTORIES`], or a folder handle (a [`is_tree_id`] id). Such a capability reaches
+/// the folder's subtree, which the storage service decides; never a fixed-id object.
+pub const fn is_folder_directory(id: u64) -> bool {
+    is_tree_id(id) || folder_directory(id).is_some()
 }
 
-/// Whether a `DIRECTORY` capability on directory `directory`'s table reaches `object`
-/// besides the table itself: one of its entries, or the table or an entry of one of its
-/// named folders.
+/// Whether a `DIRECTORY` capability on table directory `directory` reaches `object` besides
+/// the table itself: one of its entries. A folder directory's capability
+/// ([`is_folder_directory`]) reaches no fixed-id object.
 pub const fn covers(directory: u64, object: u64) -> bool {
-    if is_entry_of(directory, object) {
-        return true;
-    }
-    let mut index = 0;
-    while index < NAMED_FOLDERS.len() {
-        let folder = &NAMED_FOLDERS[index];
-        if folder.parent == directory && (object == folder.id || is_entry_of(folder.id, object)) {
-            return true;
-        }
-        index += 1;
-    }
-    false
-}
-
-/// Whether `object` is a name table a `DIRECTORY` capability on `directory` reaches: its own,
-/// or one of its named folders' (#414). A write of one is compared with the table it replaces
-/// for the privacy ledger (#409).
-pub const fn is_table_under(directory: u64, object: u64) -> bool {
-    if object == directory {
-        return true;
-    }
-    let mut index = 0;
-    while index < NAMED_FOLDERS.len() {
-        let folder = &NAMED_FOLDERS[index];
-        if folder.parent == directory && folder.id == object {
-            return true;
-        }
-        index += 1;
-    }
-    false
+    !is_folder_directory(directory) && is_entry_of(directory, object)
 }
 
 /// Why a directory operation was refused.
@@ -474,36 +503,27 @@ mod tests {
         );
     }
 
+    /// #509: home and Documents are folder directories: Documents is the folder of that name
+    /// in home, both are ledgered, and neither capability reaches a fixed id, their old table
+    /// entries included.
     #[test]
-    fn home_covers_its_documents_folder_and_documents_covers_only_itself() {
-        let documents = DOCUMENTS_DIRECTORY_ID;
-        let last = |directory| entry_object_id(directory, DIRECTORY_MAX_ENTRIES - 1);
-        for object in [
-            entry_object_id(HOME_DIRECTORY_ID, 0),
-            last(HOME_DIRECTORY_ID),
-            documents,
-            entry_object_id(documents, 0),
-            last(documents),
-        ] {
-            assert!(covers(HOME_DIRECTORY_ID, object), "{object:#x}");
+    fn home_and_documents_are_ledgered_folders_and_reach_no_fixed_id() {
+        let home = folder_directory(HOME_DIRECTORY_ID).unwrap();
+        let documents = folder_directory(DOCUMENTS_DIRECTORY_ID).unwrap();
+        assert_eq!((home.parent, home.name), (None, HOME_FOLDER_NAME));
+        assert_eq!(documents.parent, Some(HOME_DIRECTORY_ID));
+        assert_eq!(documents.name.as_bytes(), DOCUMENTS_FOLDER_NAME);
+        for directory in [HOME_DIRECTORY_ID, DOCUMENTS_DIRECTORY_ID] {
+            assert!(is_folder_directory(directory) && is_ledgered(directory));
+            for object in [
+                entry_object_id(HOME_DIRECTORY_ID, 0),
+                entry_object_id(DOCUMENTS_DIRECTORY_ID, 3),
+                DOCUMENTS_DIRECTORY_ID,
+            ] {
+                assert!(!covers(directory, object), "{object:#x}");
+            }
         }
-        assert!(!covers(HOME_DIRECTORY_ID, HOME_DIRECTORY_ID));
-        assert!(!covers(HOME_DIRECTORY_ID, last(documents) + 1));
-        assert!(!covers(HOME_DIRECTORY_ID, last(HOME_DIRECTORY_ID) + 1));
-        // The folder reaches its own entries and nothing of home's.
-        assert!(covers(documents, entry_object_id(documents, 0)));
-        assert!(covers(documents, last(documents)));
-        for object in [
-            HOME_DIRECTORY_ID,
-            entry_object_id(HOME_DIRECTORY_ID, 0),
-            last(HOME_DIRECTORY_ID),
-            documents,
-            last(documents) + 1,
-        ] {
-            assert!(!covers(documents, object), "{object:#x}");
-        }
-        // Home's entries end before the folder's table.
-        assert!(last(HOME_DIRECTORY_ID) < documents);
+        assert!(!is_ledgered(STORAGE_PROBE_FOLDER_ID) && !is_ledgered(0x004F_0000));
     }
 
     /// #464: each app's state directory is its own 16-object block, clear of every fixed
@@ -559,22 +579,34 @@ mod tests {
         // An app's state is never ledgered as a user's file.
         assert!(!is_ledgered(terminal));
         assert!(is_ledgered(HOME_DIRECTORY_ID) && is_ledgered(DOCUMENTS_DIRECTORY_ID));
-        assert!(named_folders(terminal).next().is_none());
     }
 
+    /// #509: a folder directory reaches no fixed-id object, so its subtree is the storage
+    /// service's to decide; the table directories keep their fixed ranges.
     #[test]
-    fn named_folders_are_found_by_parent_and_name() {
-        let documents = named_folder(HOME_DIRECTORY_ID, b"Documents").unwrap();
-        assert_eq!(documents.id, DOCUMENTS_DIRECTORY_ID);
-        assert_eq!(named_folder(HOME_DIRECTORY_ID, b"documents"), None);
-        assert_eq!(named_folder(DOCUMENTS_DIRECTORY_ID, b"Documents"), None);
-        assert_eq!(named_folders(HOME_DIRECTORY_ID).count(), 1);
-        assert_eq!(named_folders(DOCUMENTS_DIRECTORY_ID).count(), 0);
-        for folder in NAMED_FOLDERS {
-            assert_eq!(validate_name(folder.name), Ok(()));
-            // No folder nests further, so a folder's capability never reaches past its own
-            // entries.
-            assert_eq!(named_folders(folder.id).count(), 0);
+    fn folder_directories_cover_no_fixed_ids() {
+        let probe = STORAGE_PROBE_FOLDER_ID;
+        assert!(is_folder_directory(probe));
+        assert!(!covers(probe, probe + 1));
+        assert!(!covers(probe, entry_object_id(probe, 3)));
+        let folder = FOLDER_ID_BASE + 7;
+        assert!(is_tree_id(folder) && is_folder_directory(folder));
+        assert!(!covers(folder, folder + 1));
+        assert!(!is_tree_id(FOLDER_ID_BASE) && !is_tree_id(u64::MAX));
+        assert!(!is_folder_directory(u64::MAX) && !is_folder_directory(FOLDER_ID_BASE));
+        for table in [0x004E_0000, 0x004F_0000, app_state_directory_id(9)] {
+            assert!(!is_folder_directory(table), "{table:#x}");
+            assert!(covers(table, entry_object_id(table, 0)));
+        }
+        // The probe's folder is clear of the probe's table directory.
+        assert!(!is_entry_of(0x004E_0000, probe));
+        for (index, folder) in FOLDER_DIRECTORIES.iter().enumerate() {
+            assert_eq!(folder_directory(folder.id), Some(folder));
+            assert!(validate_name(folder.name.as_bytes()).is_ok());
+            // A parent comes first, so the service creates it first.
+            if let Some(parent) = folder.parent {
+                assert!(FOLDER_DIRECTORIES[..index].iter().any(|f| f.id == parent));
+            }
         }
     }
 

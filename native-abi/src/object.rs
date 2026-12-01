@@ -111,6 +111,232 @@ pub const OBJECT_OP_TRUNCATE: u64 = 6;
 /// always have.
 pub const OBJECT_OP_COMMIT: u64 = 7;
 
+// Folder operations (#509), through [`OBJECT_SUBOP_SUBMIT_AT`] on a folder directory capability
+// (`Rights::DIRECTORY` on a folder: one of `crate::directory::FOLDER_DIRECTORIES`, or a folder
+// handle [`OBJECT_OP_OPEN_FOLDER`] made). `object_id` names a folder: the capability's own
+// id, or a folder found in it. Names travel in the payload (`data`, `len` bytes, at most
+// [`FOLDER_NAME_MAX`]); the results are [`FolderRecord`]s in the poll's output. The kernel
+// forwards a request naming a folder or file id ([`crate::directory::is_tree_id`]) with the
+// capability's directory attested, and the storage service refuses one outside it with
+// [`OBJECT_STATUS_NOT_FOUND`], as it would a missing one. A change is committed before it
+// completes, so `OBJECT_STATUS_OK` means durable, with every change staged before it.
+
+/// Creates the empty folder named by the payload in folder `object_id`; the poll's output
+/// is its [`FolderRecord`]. Needs `WRITE`.
+pub const OBJECT_OP_CREATE_FOLDER: u64 = 8;
+/// Creates the empty file named by the payload in folder `object_id`; the poll's output is
+/// its [`FolderRecord`]. Its bytes are read and written by its id, through the same
+/// capability, with the offset ops. Needs `WRITE`.
+pub const OBJECT_OP_CREATE_FILE: u64 = 9;
+/// The child named by the payload in folder `object_id`: the poll's output is its
+/// [`FolderRecord`]. Needs `READ`.
+pub const OBJECT_OP_LOOKUP: u64 = 10;
+/// Up to [`FOLDER_LIST_RECORDS`] children of folder `object_id`, from the `offset`th in the
+/// store's order: the poll's output is that many [`FolderRecord`]s, fewer at the end. Pages
+/// are read one request each; a change between pages may move a child across the cursor.
+/// Needs `READ`.
+pub const OBJECT_OP_LIST: u64 = 11;
+/// Renames or moves: the payload is [`encode_rename`]'s (the child's name in folder
+/// `object_id`, then its new name), and `offset` is the folder it moves to (`object_id` for a
+/// rename). A file replaces a file of the new name; a folder takes its subtree with it and
+/// never moves into it. Needs `WRITE`.
+pub const OBJECT_OP_RENAME: u64 = 12;
+/// Removes the child named by the payload from folder `object_id`: a file, or an empty
+/// folder ([`OBJECT_STATUS_NOT_EMPTY`] otherwise). Needs `WRITE`.
+pub const OBJECT_OP_REMOVE: u64 = 13;
+/// A capability on folder `object_id` (#509): once the storage service has found it within the
+/// directory of the capability the request came through, the kernel gives the caller a new
+/// handle on it, a child of that capability: `READ`, `WRITE` and `DELEGATE` as the caller asks
+/// in `offset` (0 for all the parent has), never more than the parent has, and always
+/// `DIRECTORY`. The poll returns the handle and its output is the folder's [`FolderRecord`].
+/// The handle reaches the folder's subtree only: never its parent or anything beside it.
+/// Needs `READ`.
+pub const OBJECT_OP_OPEN_FOLDER: u64 = 14;
+
+/// Whether `op` is a folder operation (#509).
+pub const fn is_folder_op(op: u64) -> bool {
+    matches!(
+        op,
+        OBJECT_OP_CREATE_FOLDER
+            | OBJECT_OP_CREATE_FILE
+            | OBJECT_OP_LOOKUP
+            | OBJECT_OP_LIST
+            | OBJECT_OP_RENAME
+            | OBJECT_OP_REMOVE
+            | OBJECT_OP_OPEN_FOLDER
+    )
+}
+
+/// Whether folder op `op` carries names in its payload.
+pub const fn folder_op_takes_names(op: u64) -> bool {
+    matches!(
+        op,
+        OBJECT_OP_CREATE_FOLDER
+            | OBJECT_OP_CREATE_FILE
+            | OBJECT_OP_LOOKUP
+            | OBJECT_OP_RENAME
+            | OBJECT_OP_REMOVE
+    )
+}
+
+/// Whether folder op `op` changes the tree (and needs `WRITE`).
+pub const fn folder_op_writes(op: u64) -> bool {
+    matches!(
+        op,
+        OBJECT_OP_CREATE_FOLDER | OBJECT_OP_CREATE_FILE | OBJECT_OP_RENAME | OBJECT_OP_REMOVE
+    )
+}
+
+/// Longest name of a folder child, in bytes (the store's `MAX_OBJECT_NAME_BYTES`).
+pub const FOLDER_NAME_MAX: usize = 32;
+/// Bytes of one [`FolderRecord`].
+pub const FOLDER_RECORD_BYTES: usize = 64;
+/// Records one [`OBJECT_OP_LIST`] page holds.
+pub const FOLDER_LIST_RECORDS: usize = OBJECT_MAX_PAYLOAD_BYTES / FOLDER_RECORD_BYTES;
+/// Most payload bytes of an [`OBJECT_OP_RENAME`]: a length byte and two names.
+pub const FOLDER_RENAME_MAX_BYTES: usize = 1 + 2 * FOLDER_NAME_MAX;
+
+const _: () = assert!(FOLDER_LIST_RECORDS == 8);
+
+/// Whether a folder child holds bytes or other children.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FolderEntryKind {
+    File = 0,
+    Folder = 1,
+}
+
+/// One child of a folder (#509), as the folder ops report it, little-endian: id@0, epoch@8,
+/// len@16 (a file's bytes, staged changes included; 0 for a folder), kind@24, name length@25,
+/// six reserved zero bytes, name@32 (zero-padded to [`FOLDER_NAME_MAX`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FolderRecord {
+    pub id: u64,
+    pub epoch: u64,
+    pub len: u64,
+    pub kind: FolderEntryKind,
+    name: [u8; FOLDER_NAME_MAX],
+    name_len: u8,
+}
+
+impl FolderRecord {
+    /// A record named `name`, cut to [`FOLDER_NAME_MAX`] bytes.
+    pub fn new(id: u64, epoch: u64, len: u64, kind: FolderEntryKind, name: &[u8]) -> Self {
+        let name_len = name.len().min(FOLDER_NAME_MAX);
+        let mut bytes = [0u8; FOLDER_NAME_MAX];
+        bytes[..name_len].copy_from_slice(&name[..name_len]);
+        Self {
+            id,
+            epoch,
+            len,
+            kind,
+            name: bytes,
+            name_len: name_len as u8,
+        }
+    }
+
+    pub fn name(&self) -> &[u8] {
+        &self.name[..self.name_len as usize]
+    }
+
+    pub fn is_folder(&self) -> bool {
+        self.kind == FolderEntryKind::Folder
+    }
+
+    pub fn encode(&self) -> [u8; FOLDER_RECORD_BYTES] {
+        let mut out = [0u8; FOLDER_RECORD_BYTES];
+        out[0..8].copy_from_slice(&self.id.to_le_bytes());
+        out[8..16].copy_from_slice(&self.epoch.to_le_bytes());
+        out[16..24].copy_from_slice(&self.len.to_le_bytes());
+        out[24] = self.kind as u8;
+        out[25] = self.name_len;
+        out[32..32 + self.name_len as usize].copy_from_slice(self.name());
+        out
+    }
+
+    /// Decodes one record; `None` for a kind, length or padding no record has.
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != FOLDER_RECORD_BYTES {
+            return None;
+        }
+        let word = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+        let kind = match bytes[24] {
+            0 => FolderEntryKind::File,
+            1 => FolderEntryKind::Folder,
+            _ => return None,
+        };
+        let name_len = bytes[25] as usize;
+        if name_len == 0
+            || name_len > FOLDER_NAME_MAX
+            || bytes[26..32].iter().any(|byte| *byte != 0)
+            || bytes[32 + name_len..].iter().any(|byte| *byte != 0)
+        {
+            return None;
+        }
+        Some(Self::new(
+            word(0),
+            word(8),
+            word(16),
+            kind,
+            &bytes[32..32 + name_len],
+        ))
+    }
+}
+
+/// Why a folder child name was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FolderNameError {
+    /// Empty, `.`, `..`, not UTF-8, or holding `/` or NUL.
+    Invalid,
+    /// Longer than [`FOLDER_NAME_MAX`].
+    TooLong,
+}
+
+/// A name a folder child can have: 1 to [`FOLDER_NAME_MAX`] bytes of UTF-8, not `.` or `..`,
+/// with no `/` or NUL. So a name reaches a child and nothing else.
+pub fn validate_folder_name(name: &[u8]) -> Result<(), FolderNameError> {
+    if name.len() > FOLDER_NAME_MAX {
+        return Err(FolderNameError::TooLong);
+    }
+    if name.is_empty()
+        || name == b"."
+        || name == b".."
+        || name.iter().any(|byte| *byte == b'/' || *byte == 0)
+        || core::str::from_utf8(name).is_err()
+    {
+        return Err(FolderNameError::Invalid);
+    }
+    Ok(())
+}
+
+/// The payload of an [`OBJECT_OP_RENAME`]: `from`'s length, `from`, then `to`. Returns the
+/// bytes and how many of them are used.
+pub fn encode_rename(
+    from: &[u8],
+    to: &[u8],
+) -> Result<([u8; FOLDER_RENAME_MAX_BYTES], usize), FolderNameError> {
+    validate_folder_name(from)?;
+    validate_folder_name(to)?;
+    let mut out = [0u8; FOLDER_RENAME_MAX_BYTES];
+    out[0] = from.len() as u8;
+    out[1..1 + from.len()].copy_from_slice(from);
+    out[1 + from.len()..1 + from.len() + to.len()].copy_from_slice(to);
+    Ok((out, 1 + from.len() + to.len()))
+}
+
+/// The two names of an [`OBJECT_OP_RENAME`] payload, each a valid name.
+pub fn decode_rename(payload: &[u8]) -> Result<(&[u8], &[u8]), FolderNameError> {
+    let (&from_len, rest) = payload.split_first().ok_or(FolderNameError::Invalid)?;
+    let from_len = from_len as usize;
+    if from_len > rest.len() {
+        return Err(FolderNameError::Invalid);
+    }
+    let (from, to) = rest.split_at(from_len);
+    validate_folder_name(from)?;
+    validate_folder_name(to)?;
+    Ok((from, to))
+}
+
 pub const OBJECT_MAX_PAYLOAD_BYTES: usize = 512;
 pub const OBJECT_REQUEST_SLOTS: usize = 4;
 
@@ -127,19 +353,44 @@ pub const OBJECT_STATUS_STALE: u64 = 4;
 /// The write would take the store's live bytes past the service's budget: the store is
 /// full. Nothing was staged.
 pub const OBJECT_STATUS_NO_SPACE: u64 = 5;
+/// The folder already has a child of that name, and it cannot be replaced (#509).
+pub const OBJECT_STATUS_NAME_TAKEN: u64 = 6;
+/// Only an empty folder is removed (#509).
+pub const OBJECT_STATUS_NOT_EMPTY: u64 = 7;
+/// The object named as a folder is a file (#509).
+pub const OBJECT_STATUS_NOT_A_FOLDER: u64 = 8;
+/// The object named as a file is a folder (#509).
+pub const OBJECT_STATUS_IS_A_FOLDER: u64 = 9;
+/// A name no folder child can have, or a payload that does not decode (#509).
+pub const OBJECT_STATUS_BAD_NAME: u64 = 10;
+/// A name longer than [`FOLDER_NAME_MAX`] (#509).
+pub const OBJECT_STATUS_NAME_TOO_LONG: u64 = 11;
+/// A move into the folder's own subtree, or deeper than the store's folder depth (#509).
+pub const OBJECT_STATUS_REFUSED: u64 = 12;
 
 /// The native status a poll returns for a failed [`OBJECT_SUBOP_SUBMIT_AT`] request
 /// (#312), so that a failure never reads as a byte count: `NOT_FOUND` is `ENOENT`, `NO_SPACE`
 /// `ENOSPC`, `STALE` `ESTALE` (the object the capability named is gone), `TOO_LARGE` `EFBIG`,
-/// and a store error or any other status `EIO`. [`OBJECT_SUBOP_SUBMIT`]'s requests keep the
-/// raw object status.
+/// the folder statuses (#509) their own (`NAME_TAKEN` `EEXIST`, `NOT_EMPTY` `ENOTEMPTY`,
+/// `NOT_A_FOLDER` `ENOTDIR`, `IS_A_FOLDER` `EISDIR`, `NAME_TOO_LONG` `ENAMETOOLONG`, `BAD_NAME`
+/// and `REFUSED` `EINVAL`), and a store error or any other status `EIO`.
+/// [`OBJECT_SUBOP_SUBMIT`]'s requests keep the raw object status.
 pub const fn object_status_to_native(status: u64) -> u64 {
-    use crate::status::{STATUS_EFBIG, STATUS_EIO, STATUS_ENOENT, STATUS_ENOSPC, STATUS_ESTALE};
+    use crate::status::{
+        STATUS_EEXIST, STATUS_EFBIG, STATUS_EINVAL, STATUS_EIO, STATUS_EISDIR, STATUS_ENAMETOOLONG,
+        STATUS_ENOENT, STATUS_ENOSPC, STATUS_ENOTDIR, STATUS_ENOTEMPTY, STATUS_ESTALE,
+    };
     match status {
         OBJECT_STATUS_NOT_FOUND => STATUS_ENOENT,
         OBJECT_STATUS_NO_SPACE => STATUS_ENOSPC,
         OBJECT_STATUS_STALE => STATUS_ESTALE,
         OBJECT_STATUS_TOO_LARGE => STATUS_EFBIG,
+        OBJECT_STATUS_NAME_TAKEN => STATUS_EEXIST,
+        OBJECT_STATUS_NOT_EMPTY => STATUS_ENOTEMPTY,
+        OBJECT_STATUS_NOT_A_FOLDER => STATUS_ENOTDIR,
+        OBJECT_STATUS_IS_A_FOLDER => STATUS_EISDIR,
+        OBJECT_STATUS_NAME_TOO_LONG => STATUS_ENAMETOOLONG,
+        OBJECT_STATUS_BAD_NAME | OBJECT_STATUS_REFUSED => STATUS_EINVAL,
         _ => STATUS_EIO,
     }
 }
@@ -166,6 +417,10 @@ pub const OBJECT_SUBMIT_AT_BYTES: usize = 64;
 ///   [`OBJECT_MAX_PAYLOAD_BYTES`] read from `data`.
 /// - `TRUNCATE`: `offset` is the new length; `len` is 0.
 /// - `COMMIT`: `offset` and `len` are 0.
+/// - The folder ops (#509): a name-carrying op's `len` payload bytes at `data` (1 to
+///   [`FOLDER_NAME_MAX`], or up to [`FOLDER_RENAME_MAX_BYTES`] for a rename); `LIST` and
+///   `OPEN_FOLDER` carry none. `offset` is `LIST`'s cursor, `RENAME`'s target folder and
+///   `OPEN_FOLDER`'s rights, and 0 for the rest. None takes a buffer.
 ///
 /// With `buffer`, a shared-buffer capability handle (0 for none), a `READ_AT` or `WRITE_AT`
 /// moves up to [`OBJECT_MAX_BUFFER_PAYLOAD_BYTES`] between the object and the buffer's bytes
@@ -255,6 +510,11 @@ impl ObjectSubmitAt {
             OBJECT_OP_READ_AT | OBJECT_OP_WRITE_AT => submit.len <= max as u64,
             OBJECT_OP_TRUNCATE => submit.len == 0,
             OBJECT_OP_COMMIT => submit.len == 0 && submit.offset == 0,
+            OBJECT_OP_RENAME => submit.len >= 3 && submit.len <= FOLDER_RENAME_MAX_BYTES as u64,
+            OBJECT_OP_LIST | OBJECT_OP_OPEN_FOLDER => submit.len == 0,
+            op if folder_op_takes_names(op) => {
+                submit.len >= 1 && submit.len <= FOLDER_NAME_MAX as u64 && submit.offset == 0
+            }
             _ => return Err(ObjectSubmitAtError::UnsupportedOp),
         };
         if !len_ok {
@@ -264,9 +524,9 @@ impl ObjectSubmitAt {
     }
 
     /// Bytes the kernel copies from `data` into the request: an unbuffered write's payload,
-    /// else none.
+    /// or a folder op's names, else none.
     pub fn payload_len(&self) -> usize {
-        if self.op == OBJECT_OP_WRITE_AT && self.buffer == 0 {
+        if (self.op == OBJECT_OP_WRITE_AT && self.buffer == 0) || folder_op_takes_names(self.op) {
             self.len as usize
         } else {
             0
@@ -329,7 +589,7 @@ mod tests {
             check(OBJECT_OP_COMMIT, 1, 0),
             Err(ObjectSubmitAtError::BadLength)
         );
-        for op in [OBJECT_OP_READ, OBJECT_OP_WRITE, OBJECT_OP_DELETE, 0, 99] {
+        for op in [OBJECT_OP_READ, OBJECT_OP_WRITE, OBJECT_OP_DELETE, 0, 15, 99] {
             assert_eq!(check(op, 0, 0), Err(ObjectSubmitAtError::UnsupportedOp));
         }
         assert_eq!(
@@ -411,6 +671,117 @@ mod tests {
         for op in [OBJECT_OP_TRUNCATE, OBJECT_OP_COMMIT] {
             assert_eq!(buffered(op, 0, 0), Err(ObjectSubmitAtError::BadBuffer));
         }
+    }
+
+    /// #509: the folder ops take their names in the payload, no buffer, and only the offsets
+    /// they use.
+    #[test]
+    fn folder_ops_take_names_and_no_buffer() {
+        let check = |op, offset, len| {
+            ObjectSubmitAt::decode(
+                &ObjectSubmitAt {
+                    op,
+                    object_id: 7,
+                    offset,
+                    len,
+                    data: 0x4000_0000,
+                    ..Default::default()
+                }
+                .encode(),
+            )
+        };
+        for op in [
+            OBJECT_OP_CREATE_FOLDER,
+            OBJECT_OP_CREATE_FILE,
+            OBJECT_OP_LOOKUP,
+            OBJECT_OP_REMOVE,
+        ] {
+            let ok = check(op, 0, FOLDER_NAME_MAX as u64).unwrap();
+            assert_eq!(ok.payload_len(), FOLDER_NAME_MAX);
+            for (offset, len) in [(0, 0), (0, FOLDER_NAME_MAX as u64 + 1), (1, 4)] {
+                assert_eq!(check(op, offset, len), Err(ObjectSubmitAtError::BadLength));
+            }
+        }
+        assert!(check(OBJECT_OP_RENAME, 1 << 63, 3).is_ok());
+        assert_eq!(
+            check(OBJECT_OP_RENAME, 0, FOLDER_RENAME_MAX_BYTES as u64 + 1),
+            Err(ObjectSubmitAtError::BadLength)
+        );
+        for op in [OBJECT_OP_LIST, OBJECT_OP_OPEN_FOLDER] {
+            let ok = check(op, 16, 0).unwrap();
+            assert_eq!(ok.payload_len(), 0);
+            assert_eq!(check(op, 0, 1), Err(ObjectSubmitAtError::BadLength));
+        }
+        let buffered = ObjectSubmitAt {
+            op: OBJECT_OP_LOOKUP,
+            len: 4,
+            buffer: 9,
+            ..Default::default()
+        };
+        assert_eq!(
+            ObjectSubmitAt::decode(&buffered.encode()),
+            Err(ObjectSubmitAtError::BadBuffer)
+        );
+        assert!(is_folder_op(OBJECT_OP_OPEN_FOLDER) && !is_folder_op(OBJECT_OP_COMMIT));
+        assert!(folder_op_writes(OBJECT_OP_RENAME) && !folder_op_writes(OBJECT_OP_LIST));
+    }
+
+    #[test]
+    fn folder_records_and_renames_round_trip() {
+        let record = FolderRecord::new((1 << 63) + 5, 5, 1234, FolderEntryKind::File, b"notes.txt");
+        let bytes = record.encode();
+        assert_eq!(&bytes[32..41], b"notes.txt");
+        assert_eq!(FolderRecord::decode(&bytes), Some(record));
+        let folder = FolderRecord::new(9, 1, 0, FolderEntryKind::Folder, &[b'f'; 32]);
+        assert_eq!(FolderRecord::decode(&folder.encode()), Some(folder));
+        let mut bad = bytes;
+        bad[24] = 2;
+        assert_eq!(FolderRecord::decode(&bad), None);
+        let mut bad = bytes;
+        bad[25] = 0;
+        assert_eq!(FolderRecord::decode(&bad), None);
+        let mut bad = bytes;
+        bad[50] = 1;
+        assert_eq!(FolderRecord::decode(&bad), None);
+
+        let (payload, len) = encode_rename(b"a.txt", b"b.txt").unwrap();
+        assert_eq!(
+            decode_rename(&payload[..len]),
+            Ok((&b"a.txt"[..], &b"b.txt"[..]))
+        );
+        for bad in [&b""[..], b"\x05ab", b"\x00x", b"\x01ab/c"] {
+            assert!(decode_rename(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(
+            encode_rename(b"..", b"x").map(|_| ()),
+            Err(FolderNameError::Invalid)
+        );
+        assert_eq!(
+            validate_folder_name(&[b'n'; FOLDER_NAME_MAX + 1]),
+            Err(FolderNameError::TooLong)
+        );
+        assert_eq!(validate_folder_name(&[0xFF]), Err(FolderNameError::Invalid));
+    }
+
+    #[test]
+    fn folder_statuses_poll_as_their_native_statuses() {
+        use crate::status::{STATUS_EEXIST, STATUS_EISDIR, STATUS_ENOTDIR, STATUS_ENOTEMPTY};
+        assert_eq!(
+            object_status_to_native(OBJECT_STATUS_NAME_TAKEN),
+            STATUS_EEXIST
+        );
+        assert_eq!(
+            object_status_to_native(OBJECT_STATUS_NOT_EMPTY),
+            STATUS_ENOTEMPTY
+        );
+        assert_eq!(
+            object_status_to_native(OBJECT_STATUS_NOT_A_FOLDER),
+            STATUS_ENOTDIR
+        );
+        assert_eq!(
+            object_status_to_native(OBJECT_STATUS_IS_A_FOLDER),
+            STATUS_EISDIR
+        );
     }
 
     fn check_bytes(op: u64) -> [u8; OBJECT_SUBMIT_AT_BYTES] {

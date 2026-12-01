@@ -382,7 +382,7 @@ impl HeldAuthority {
                         &mut held.audit_store
                     }
                     ResourceClass::PersistentObject
-                        if record.rights == Rights::READ
+                        if record.rights == Rights::INSPECT.union(Rights::DIRECTORY)
                             && clean_slate_service_fixtures::manifest::is_directory_grant_table(
                                 resource.id,
                             ) =>

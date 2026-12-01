@@ -14,12 +14,17 @@ use std::vec::Vec;
 
 use clean_slate_capability::{HolderId, Rights};
 use clean_slate_native_abi::desktop::SYSCALL_NR_IPC_SEND;
-use clean_slate_native_abi::directory::covers;
+use clean_slate_native_abi::directory::{
+    covers, folder_directory, is_folder_directory, is_tree_id, FOLDER_ID_BASE,
+};
 use clean_slate_native_abi::net::{
     NetAddr, SYSCALL_NR_NETWORK_CAPABILITY, SYSCALL_NR_NETWORK_REQUEST,
 };
 use clean_slate_native_abi::object::{
-    ObjectSubmitAt, OBJECT_OP_COMMIT, OBJECT_OP_READ_AT, OBJECT_OP_TRUNCATE, OBJECT_OP_WRITE_AT,
+    decode_rename, is_folder_op, validate_folder_name, FolderEntryKind, FolderNameError,
+    FolderRecord, ObjectSubmitAt, FOLDER_LIST_RECORDS, OBJECT_OP_COMMIT, OBJECT_OP_CREATE_FILE,
+    OBJECT_OP_CREATE_FOLDER, OBJECT_OP_LIST, OBJECT_OP_LOOKUP, OBJECT_OP_OPEN_FOLDER,
+    OBJECT_OP_READ_AT, OBJECT_OP_REMOVE, OBJECT_OP_RENAME, OBJECT_OP_TRUNCATE, OBJECT_OP_WRITE_AT,
     OBJECT_SUBMIT_AT_BYTES, OBJECT_SUBOP_POLL, OBJECT_SUBOP_SUBMIT_AT, SYSCALL_NR_CAP_OBJECT,
 };
 use clean_slate_native_abi::port::{
@@ -27,8 +32,8 @@ use clean_slate_native_abi::port::{
     PORT_OP_RECV_EVENT, PORT_OP_SEND, PORT_RECV_NONBLOCK,
 };
 use clean_slate_native_abi::status::{
-    STATUS_EACCES, STATUS_EAGAIN, STATUS_EINVAL, STATUS_ENOENT, STATUS_ENOSPC, STATUS_ENOSYS,
-    STATUS_ESTALE,
+    STATUS_EACCES, STATUS_EAGAIN, STATUS_EEXIST, STATUS_EINVAL, STATUS_EISDIR, STATUS_ENAMETOOLONG,
+    STATUS_ENOENT, STATUS_ENOSPC, STATUS_ENOSYS, STATUS_ENOTDIR, STATUS_ENOTEMPTY, STATUS_ESTALE,
 };
 use clean_slate_native_abi::work_set::SYSCALL_NR_WORK_SET;
 use clean_slate_native_abi::{
@@ -54,6 +59,17 @@ struct FakeObject {
     id: u64,
     staged: Option<Vec<u8>>,
     committed: Option<Vec<u8>>,
+    /// A store folder or file (#509): where it is, what it is and its name. A folder op
+    /// commits at once, as the storage service does, so this is never only staged.
+    tree: Option<TreeEntry>,
+}
+
+#[derive(Clone)]
+struct TreeEntry {
+    parent: u64,
+    kind: FolderEntryKind,
+    name: Vec<u8>,
+    epoch: u64,
 }
 
 /// The fake's object capability (syscall 8): grants, objects and completed requests.
@@ -61,8 +77,15 @@ struct FakeObject {
 struct FakeObjects {
     /// `(handle, object id, write right)`.
     grants: Vec<(u64, u64, bool)>,
-    /// `(handle, directory id)`: read-write on the table and its entries.
+    /// `(handle, directory id)`: read-write on the table and its entries, or on a folder
+    /// directory's subtree (#509).
     directories: Vec<(u64, u64)>,
+    /// Folder handles [`OBJECT_OP_OPEN_FOLDER`] made without `WRITE` (#509).
+    read_only: Vec<u64>,
+    /// The fixed-id folders the fake has made: `(fixed id, store id)`.
+    fixed_folders: Vec<(u64, u64)>,
+    next_epoch: u64,
+    next_handle: u64,
     objects: Vec<FakeObject>,
     /// Objects whose epoch-bound capability is stale: every request polls `ESTALE`.
     gone: Vec<u64>,
@@ -397,6 +420,250 @@ impl FakeKernel {
         &self.objects.requests
     }
 
+    /// The store id of the folder fixed-id folder directory `fixed` names (#509), made empty
+    /// the first time it is asked for, as the storage service makes it when it starts.
+    pub fn fixed_folder(&mut self, fixed: u64) -> u64 {
+        // The storage service makes every fixed-id folder when it starts.
+        if self.objects.fixed_folders.is_empty() {
+            for folder in clean_slate_native_abi::directory::FOLDER_DIRECTORIES {
+                self.make_fixed_folder(folder.id);
+            }
+        }
+        self.make_fixed_folder(fixed)
+    }
+
+    fn make_fixed_folder(&mut self, fixed: u64) -> u64 {
+        if let Some(&(_, id)) = self.objects.fixed_folders.iter().find(|f| f.0 == fixed) {
+            return id;
+        }
+        let parent = folder_directory(fixed)
+            .and_then(|folder| folder.parent)
+            .map_or(FOLDER_ID_BASE, |parent| self.make_fixed_folder(parent));
+        let name = folder_directory(fixed).map_or(&b"folder"[..], |f| f.name.as_bytes());
+        let id = self.tree_insert(parent, FolderEntryKind::Folder, name);
+        self.objects.fixed_folders.push((fixed, id));
+        id
+    }
+
+    /// The children of store folder `folder`, in creation order.
+    pub fn folder_children(&self, folder: u64) -> Vec<FolderRecord> {
+        self.objects
+            .objects
+            .iter()
+            .filter(|object| object.tree.as_ref().is_some_and(|t| t.parent == folder))
+            .map(Self::record)
+            .collect()
+    }
+
+    fn tree_insert(&mut self, parent: u64, kind: FolderEntryKind, name: &[u8]) -> u64 {
+        self.objects.next_epoch += 1;
+        let epoch = self.objects.next_epoch;
+        let id = FOLDER_ID_BASE + epoch;
+        let bytes = (kind == FolderEntryKind::File).then(Vec::new);
+        self.objects.objects.push(FakeObject {
+            id,
+            staged: bytes.clone(),
+            committed: None,
+            tree: Some(TreeEntry {
+                parent,
+                kind,
+                name: name.to_vec(),
+                epoch,
+            }),
+        });
+        id
+    }
+
+    fn record(object: &FakeObject) -> FolderRecord {
+        let tree = object.tree.as_ref().expect("a tree object");
+        FolderRecord::new(
+            object.id,
+            tree.epoch,
+            object.staged.as_ref().map_or(0, Vec::len) as u64,
+            tree.kind,
+            &tree.name,
+        )
+    }
+
+    fn tree_entry(&self, id: u64) -> Option<&TreeEntry> {
+        self.find_object(id).and_then(|object| object.tree.as_ref())
+    }
+
+    fn is_folder(&self, id: u64) -> bool {
+        self.tree_entry(id)
+            .is_some_and(|tree| tree.kind == FolderEntryKind::Folder)
+    }
+
+    /// Whether `id` is `folder` or in its subtree.
+    fn within(&self, folder: u64, id: u64) -> bool {
+        let mut current = id;
+        for _ in 0..32 {
+            if current == folder {
+                return true;
+            }
+            match self.tree_entry(current) {
+                Some(tree) => current = tree.parent,
+                None => return false,
+            }
+        }
+        false
+    }
+
+    fn child_of(&self, folder: u64, name: &[u8]) -> Option<usize> {
+        self.objects.objects.iter().position(|object| {
+            object
+                .tree
+                .as_ref()
+                .is_some_and(|tree| tree.parent == folder && tree.name == name)
+        })
+    }
+
+    fn commit_all(&mut self) {
+        for object in &mut self.objects.objects {
+            object.committed = object.staged.clone();
+        }
+    }
+
+    /// What the storage service makes of `id` through folder directory `directory` (#509):
+    /// the directory's folder for its own id, a store id in its subtree, else `ENOENT`.
+    fn folder_target(&mut self, directory: u64, id: u64) -> Result<u64, u64> {
+        let root = if is_tree_id(directory) {
+            if !self.is_folder(directory) {
+                return Err(STATUS_ENOENT);
+            }
+            directory
+        } else {
+            self.fixed_folder(directory)
+        };
+        if id == directory || id == root {
+            return Ok(root);
+        }
+        if is_tree_id(id) && self.within(root, id) {
+            Ok(id)
+        } else {
+            Err(STATUS_ENOENT)
+        }
+    }
+
+    /// Serves a folder op on admitted folder `folder` (#509), as the storage service does.
+    fn serve_folder(
+        &mut self,
+        handle: u64,
+        directory: u64,
+        submit: &ObjectSubmitAt,
+        folder: u64,
+        payload: &[u8],
+    ) -> (u64, Vec<u8>) {
+        if !self.is_folder(folder) {
+            return (STATUS_ENOTDIR, Vec::new());
+        }
+        let name_status = |error| match error {
+            FolderNameError::TooLong => STATUS_ENAMETOOLONG,
+            FolderNameError::Invalid => STATUS_EINVAL,
+        };
+        if submit.op != OBJECT_OP_RENAME
+            && clean_slate_native_abi::object::folder_op_takes_names(submit.op)
+        {
+            if let Err(error) = validate_folder_name(payload) {
+                return (name_status(error), Vec::new());
+            }
+        }
+        match submit.op {
+            OBJECT_OP_CREATE_FOLDER | OBJECT_OP_CREATE_FILE => {
+                if self.child_of(folder, payload).is_some() {
+                    return (STATUS_EEXIST, Vec::new());
+                }
+                let kind = if submit.op == OBJECT_OP_CREATE_FOLDER {
+                    FolderEntryKind::Folder
+                } else {
+                    FolderEntryKind::File
+                };
+                let id = self.tree_insert(folder, kind, payload);
+                self.commit_all();
+                let record = Self::record(self.find_object(id).expect("created"));
+                (0, record.encode().to_vec())
+            }
+            OBJECT_OP_LOOKUP => match self.child_of(folder, payload) {
+                Some(index) => {
+                    let record = Self::record(&self.objects.objects[index]);
+                    (0, record.encode().to_vec())
+                }
+                None => (STATUS_ENOENT, Vec::new()),
+            },
+            OBJECT_OP_LIST => {
+                let bytes: Vec<u8> = self
+                    .folder_children(folder)
+                    .iter()
+                    .skip(submit.offset as usize)
+                    .take(FOLDER_LIST_RECORDS)
+                    .flat_map(FolderRecord::encode)
+                    .collect();
+                (0, bytes)
+            }
+            OBJECT_OP_REMOVE => {
+                let Some(index) = self.child_of(folder, payload) else {
+                    return (STATUS_ENOENT, Vec::new());
+                };
+                let id = self.objects.objects[index].id;
+                if !self.folder_children(id).is_empty() {
+                    return (STATUS_ENOTEMPTY, Vec::new());
+                }
+                self.objects.objects.remove(index);
+                self.commit_all();
+                (0, Vec::new())
+            }
+            OBJECT_OP_RENAME => {
+                let Ok((from, to)) = decode_rename(payload) else {
+                    return (STATUS_EINVAL, Vec::new());
+                };
+                let target = match self.folder_target(directory, submit.offset) {
+                    Ok(target) if self.is_folder(target) => target,
+                    Ok(_) => return (STATUS_ENOTDIR, Vec::new()),
+                    Err(status) => return (status, Vec::new()),
+                };
+                let Some(index) = self.child_of(folder, from) else {
+                    return (STATUS_ENOENT, Vec::new());
+                };
+                let moving = self.objects.objects[index].id;
+                if self.is_folder(moving) && self.within(moving, target) {
+                    return (STATUS_EINVAL, Vec::new());
+                }
+                if let Some(victim) = self.child_of(target, to).filter(|v| *v != index) {
+                    let both_files =
+                        !self.is_folder(moving) && !self.is_folder(self.objects.objects[victim].id);
+                    if !both_files {
+                        return (STATUS_EEXIST, Vec::new());
+                    }
+                    self.objects.objects.remove(victim);
+                }
+                let index = self.child_of(folder, from).expect("still there");
+                let tree = self.objects.objects[index].tree.as_mut().expect("tree");
+                tree.parent = target;
+                tree.name = to.to_vec();
+                self.commit_all();
+                (0, Vec::new())
+            }
+            OBJECT_OP_OPEN_FOLDER => {
+                // The kernel mints only on a store id it can name.
+                if !is_tree_id(submit.object_id) {
+                    return (STATUS_EINVAL, Vec::new());
+                }
+                self.objects.next_handle += 1;
+                let new_handle = 0x7000 + self.objects.next_handle;
+                self.objects.directories.push((new_handle, folder));
+                let wants_write = submit.offset == 0
+                    || Rights::from_bits(submit.offset as u32)
+                        .is_some_and(|rights| rights.contains(Rights::WRITE));
+                if !wants_write || self.objects.read_only.contains(&handle) {
+                    self.objects.read_only.push(new_handle);
+                }
+                let record = Self::record(self.find_object(folder).expect("folder"));
+                (new_handle, record.encode().to_vec())
+            }
+            _ => (STATUS_EINVAL, Vec::new()),
+        }
+    }
+
     fn find_object(&self, id: u64) -> Option<&FakeObject> {
         self.objects.objects.iter().find(|object| object.id == id)
     }
@@ -422,7 +689,27 @@ impl FakeKernel {
                     .map(|&(_, directory)| directory);
                 let id = submit.object_id;
                 if let Some(directory) = directory {
-                    if id != directory && !covers(directory, id) {
+                    // The kernel's part (#509): a folder directory forwards its own id and
+                    // store ids, a table directory its fixed range; a folder op needs a
+                    // folder directory, and a change needs `WRITE`.
+                    let folder = is_folder_directory(directory);
+                    let reaches = id == directory
+                        || if folder {
+                            is_tree_id(id)
+                        } else {
+                            covers(directory, id)
+                        };
+                    let writes = !matches!(
+                        submit.op,
+                        OBJECT_OP_READ_AT
+                            | OBJECT_OP_LIST
+                            | OBJECT_OP_LOOKUP
+                            | OBJECT_OP_OPEN_FOLDER
+                    );
+                    if !reaches
+                        || (is_folder_op(submit.op) && !folder)
+                        || (writes && self.objects.read_only.contains(&args[1]))
+                    {
                         return STATUS_EACCES;
                     }
                 } else {
@@ -455,7 +742,7 @@ impl FakeKernel {
                     } else {
                         Vec::new()
                     }
-                } else if submit.op == OBJECT_OP_WRITE_AT {
+                } else if submit.payload_len() > 0 {
                     // SAFETY: the client passes `len` live bytes at `data`.
                     unsafe {
                         std::slice::from_raw_parts(submit.data as *const u8, submit.len as usize)
@@ -467,7 +754,10 @@ impl FakeKernel {
                 self.objects
                     .requests
                     .push((submit.op, id, submit.offset, submit.len));
-                let (mut result, mut read) = self.serve_object(&submit, &payload);
+                let (mut result, mut read) = match directory.filter(|d| is_folder_directory(*d)) {
+                    Some(directory) => self.serve_in_folder(args[1], directory, &submit, &payload),
+                    None => self.serve_object(&submit, &payload),
+                };
                 if let Some((index, start, _)) = staged {
                     // The bytes moved through the buffer: the poll returns their count.
                     if submit.op == OBJECT_OP_READ_AT {
@@ -500,6 +790,36 @@ impl FakeKernel {
         }
     }
 
+    /// Runs one request through folder directory `directory` (#509): the target is admitted
+    /// as the storage service admits it, then served as a folder op or a byte op on a file.
+    fn serve_in_folder(
+        &mut self,
+        handle: u64,
+        directory: u64,
+        submit: &ObjectSubmitAt,
+        payload: &[u8],
+    ) -> (u64, Vec<u8>) {
+        let target = match self.folder_target(directory, submit.object_id) {
+            Ok(target) => target,
+            Err(status) => return (status, Vec::new()),
+        };
+        if is_folder_op(submit.op) {
+            // A served op polls as its output's length; an open as the new handle.
+            return match self.serve_folder(handle, directory, submit, target, payload) {
+                (0, bytes) => (bytes.len() as u64, bytes),
+                other => other,
+            };
+        }
+        if submit.op != OBJECT_OP_COMMIT && self.is_folder(target) {
+            return (STATUS_EISDIR, Vec::new());
+        }
+        let resolved = ObjectSubmitAt {
+            object_id: target,
+            ..*submit
+        };
+        self.serve_object(&resolved, payload)
+    }
+
     /// Runs one request like the storage service: the poll result and the bytes read.
     fn serve_object(&mut self, submit: &ObjectSubmitAt, payload: &[u8]) -> (u64, Vec<u8>) {
         let id = submit.object_id;
@@ -519,6 +839,7 @@ impl FakeKernel {
                     id,
                     staged: None,
                     committed: None,
+                    tree: None,
                 });
                 self.objects.objects.len() - 1
             }

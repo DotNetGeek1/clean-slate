@@ -204,7 +204,9 @@ const STORAGE_SERVICE_STACK_PAGES: u64 = 8;
     feature = "m2-double-fault-self-test",
     feature = "m2-timer-self-test"
 )))]
-const STORAGE_SERVICE_MAX_CODE_PAGES: usize = 64;
+// #509 raised it from 64: the folder operations, their checks, the per-folder limits and the
+// move of home and Documents into folders took the image to 72 pages. 80 leaves headroom.
+const STORAGE_SERVICE_MAX_CODE_PAGES: usize = 80;
 #[cfg(not(any(
     feature = "m1-self-test",
     feature = "m2-double-fault-self-test",
@@ -1292,16 +1294,20 @@ impl crate::service::grants::BootstrapGrantAuthority for KernelBootstrapGrants {
         unsafe { crate::ipc::endpoint_table_mut() }.grant_console_capability_for_pid(pid)
     }
 
-    /// #410: `READ` on the two name tables alone. Without `DIRECTORY` the capability reaches
-    /// neither table's entries, and the storage service sees no directory for its requests, so
-    /// the ledger's own name lookups are not ledgered.
+    /// #410, #509: names only on the home and Documents folders: `INSPECT | DIRECTORY`, which
+    /// lists and looks up names and lengths and reads no file. The kernel marks its requests
+    /// unledgered, so the ledger's own name lookups are not ledgered.
     fn grant_ledger_names(&mut self, pid: u64) -> Result<(u64, u64), &'static str> {
         use clean_slate_capability::{HolderId, Rights};
         use clean_slate_native_abi::directory::{DOCUMENTS_DIRECTORY_ID, HOME_DIRECTORY_ID};
-        let grant = |table| {
-            crate::capability::object::grant_object_capability(HolderId(pid), table, Rights::READ)
-                .map(|handle| handle.encode())
-                .map_err(|_| "ledger name table grant failed")
+        let grant = |folder| {
+            crate::capability::object::grant_object_capability(
+                HolderId(pid),
+                folder,
+                Rights::INSPECT.union(Rights::DIRECTORY),
+            )
+            .map(|handle| handle.encode())
+            .map_err(|_| "ledger name folder grant failed")
         };
         Ok((grant(HOME_DIRECTORY_ID)?, grant(DOCUMENTS_DIRECTORY_ID)?))
     }
@@ -1563,16 +1569,19 @@ pub(crate) fn launch_storage_probe(
             bootstrap_address: STORAGE_PROBE_BOOTSTRAP_ADDRESS,
         },
         |pid| {
-            let handle = grant_object_capability(
-                HolderId(pid),
-                directory_id,
-                Rights::READ.union(Rights::WRITE).union(Rights::DIRECTORY),
-            )
-            .map_err(|_| "storage probe directory grant failed")?;
+            let rights = Rights::READ.union(Rights::WRITE).union(Rights::DIRECTORY);
+            let handle = grant_object_capability(HolderId(pid), directory_id, rights)
+                .map_err(|_| "storage probe directory grant failed")?;
+            // #509: the folder directory the probe checks folder isolation in.
+            let folder_id = clean_slate_native_abi::directory::STORAGE_PROBE_FOLDER_ID;
+            let folder = grant_object_capability(HolderId(pid), folder_id, rights)
+                .map_err(|_| "storage probe folder grant failed")?;
             Ok(StorageProbeBootstrap {
                 self_pid: pid,
                 directory_handle: handle.encode(),
                 directory_id,
+                folder_handle: folder.encode(),
+                folder_id,
             })
         },
     )

@@ -29,7 +29,6 @@ use core::cell::UnsafeCell;
 
 use clean_slate_capability::syscall_abi::SYSCALL_NR_CAP_AUDIT_READ;
 use clean_slate_capability::{ResourceClass, AUDIT_EVENT_SIZE_BYTES, LEDGER_PORT_ID};
-use clean_slate_native_abi::directory::{DOCUMENTS_DIRECTORY_ID, HOME_DIRECTORY_ID};
 use clean_slate_native_abi::ledger::LEDGER_DISCONNECT_OVERRUN;
 use clean_slate_native_abi::service_ready::ServiceReadyResult;
 use clean_slate_native_abi::status::is_status;
@@ -37,7 +36,7 @@ use clean_slate_native_abi::RecvKind;
 use clean_slate_runtime::clock;
 use clean_slate_runtime::console::Console;
 use clean_slate_runtime::port::{now, Deadline, Server, WorkSet};
-use clean_slate_runtime::storage::Directory;
+use clean_slate_runtime::storage::{Directory, Folder};
 use clean_slate_runtime::{process, Error, Kernel, Syscalls};
 use clean_slate_service_fixtures::audit_service::{
     AuditServiceBootstrap, AUDIT_DRAIN_PERIOD_NS, AUDIT_SERVICE_BOOTSTRAP_ADDRESS,
@@ -48,7 +47,7 @@ use clean_slate_supervisor::audit_reader::{
 };
 use clean_slate_supervisor::audit_store::{worth_keeping, AuditStore, Damage, OpenReport};
 use clean_slate_supervisor::ledger::LedgerIndex;
-use clean_slate_supervisor::ledger_query::{answer, TableNames};
+use clean_slate_supervisor::ledger_query::{answer, FolderNames};
 use clean_slate_supervisor::ledger_store::{LedgerSource, LedgerStore};
 
 /// Nothing ever sets this bit, so a wait on it ends only at its deadline.
@@ -142,7 +141,8 @@ impl StoreSink {
     }
 }
 
-/// The ledger port (#410): its serve capability and the name tables' handles.
+/// The ledger port (#410): its serve capability and the home and Documents folders' handles
+/// it names files through (#509).
 struct LedgerPort {
     server: Server,
     home_names: u64,
@@ -157,18 +157,26 @@ impl LedgerPort {
             if record.kind != RecvKind::Request {
                 continue;
             }
-            let (home, documents) = (self.home_names, self.documents_names);
-            let mut names = TableNames::new(|table| {
-                let handle = if table == HOME_DIRECTORY_ID {
-                    home
-                } else if table == DOCUMENTS_DIRECTORY_ID {
-                    documents
-                } else {
-                    0
-                };
-                (handle != 0)
-                    .then(|| Directory::new(handle, table).table(&mut Kernel).ok())
-                    .flatten()
+            // Home's capability reaches Documents too; Documents' alone reaches nothing of
+            // home's, so it names nothing a walk from home needs.
+            let handle = if self.home_names != 0 {
+                self.home_names
+            } else {
+                self.documents_names
+            };
+            let mut names = FolderNames::new(|folder, visit| {
+                if handle == 0 {
+                    return false;
+                }
+                let mut entries = Folder::new(handle, folder).entries();
+                while let Some(entry) = entries.next(&mut Kernel) {
+                    match entry {
+                        Ok(child) if !visit(&child) => return true,
+                        Ok(_) => {}
+                        Err(_) => return false,
+                    }
+                }
+                true
             });
             let connection = record.envelope.connection;
             let mut overrun = false;

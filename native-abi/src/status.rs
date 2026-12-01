@@ -37,8 +37,12 @@ pub enum Status {
     Pending = u64::MAX - 15,
     /// An object with that name already exists.
     AlreadyExists = u64::MAX - 16,
+    /// The object named as a folder is a file (#509).
+    NotAFolder = u64::MAX - 20,
     /// An argument is malformed or out of range.
     InvalidArgument = u64::MAX - 21,
+    /// The object named as a file is a folder (#509).
+    IsAFolder = u64::MAX - 24,
     /// The data is larger than the object allows.
     TooLarge = u64::MAX - 26,
     /// A fixed table, quota or store has no room left.
@@ -49,6 +53,8 @@ pub enum Status {
     NameTooLong = u64::MAX - 35,
     /// The call or operation is not implemented.
     NotSupported = u64::MAX - 37,
+    /// Only an empty folder is removed (#509).
+    FolderNotEmpty = u64::MAX - 39,
     /// The source has no data to give.
     NoData = u64::MAX - 60,
     /// A peer broke the protocol.
@@ -71,7 +77,7 @@ pub enum Status {
 
 impl Status {
     /// Every status, in wire-value order from the top of the range down.
-    pub const ALL: [Self; 23] = [
+    pub const ALL: [Self; 26] = [
         Self::NotFound,
         Self::IoFailed,
         Self::BadHandle,
@@ -80,12 +86,15 @@ impl Status {
         Self::AccessDenied,
         Self::Pending,
         Self::AlreadyExists,
+        Self::NotAFolder,
         Self::InvalidArgument,
+        Self::IsAFolder,
         Self::TooLarge,
         Self::OutOfSpace,
         Self::PeerClosed,
         Self::NameTooLong,
         Self::NotSupported,
+        Self::FolderNotEmpty,
         Self::NoData,
         Self::ProtocolError,
         Self::AddressInUse,
@@ -125,6 +134,9 @@ impl Status {
             Self::AccessDenied => "access-denied",
             Self::Pending => "pending",
             Self::AlreadyExists => "already-exists",
+            Self::NotAFolder => "not-a-folder",
+            Self::IsAFolder => "is-a-folder",
+            Self::FolderNotEmpty => "folder-not-empty",
             Self::InvalidArgument => "invalid-argument",
             Self::TooLarge => "too-large",
             Self::OutOfSpace => "out-of-space",
@@ -154,6 +166,9 @@ impl Status {
             Self::AccessDenied => "access denied",
             Self::Pending => "still in progress",
             Self::AlreadyExists => "already exists",
+            Self::NotAFolder => "not a folder",
+            Self::IsAFolder => "is a folder",
+            Self::FolderNotEmpty => "folder not empty",
             Self::InvalidArgument => "invalid argument",
             Self::TooLarge => "too large",
             Self::OutOfSpace => "out of space",
@@ -213,6 +228,12 @@ pub const STATUS_EAGAIN: u64 = Status::WouldBlock.raw();
 pub const STATUS_ENOMEM: u64 = Status::OutOfMemory.raw();
 /// Legacy name for [`Status::AlreadyExists`].
 pub const STATUS_EEXIST: u64 = Status::AlreadyExists.raw();
+/// [`Status::NotAFolder`].
+pub const STATUS_ENOTDIR: u64 = Status::NotAFolder.raw();
+/// [`Status::IsAFolder`].
+pub const STATUS_EISDIR: u64 = Status::IsAFolder.raw();
+/// [`Status::FolderNotEmpty`].
+pub const STATUS_ENOTEMPTY: u64 = Status::FolderNotEmpty.raw();
 /// Legacy name for [`Status::TooLarge`].
 pub const STATUS_EFBIG: u64 = Status::TooLarge.raw();
 /// Legacy name for [`Status::NameTooLong`].
@@ -256,7 +277,7 @@ mod tests {
     };
 
     /// Each status's wire value, written out. A change here is an ABI break.
-    const WIRE: [(Status, u64); 23] = [
+    const WIRE: [(Status, u64); 26] = [
         (Status::NotFound, 0xFFFF_FFFF_FFFF_FFFE),
         (Status::IoFailed, 0xFFFF_FFFF_FFFF_FFFB),
         (Status::BadHandle, 0xFFFF_FFFF_FFFF_FFF7),
@@ -265,12 +286,15 @@ mod tests {
         (Status::AccessDenied, 0xFFFF_FFFF_FFFF_FFF3),
         (Status::Pending, 0xFFFF_FFFF_FFFF_FFF0),
         (Status::AlreadyExists, 0xFFFF_FFFF_FFFF_FFEF),
+        (Status::NotAFolder, 0xFFFF_FFFF_FFFF_FFEB),
         (Status::InvalidArgument, 0xFFFF_FFFF_FFFF_FFEA),
+        (Status::IsAFolder, 0xFFFF_FFFF_FFFF_FFE7),
         (Status::TooLarge, 0xFFFF_FFFF_FFFF_FFE5),
         (Status::OutOfSpace, 0xFFFF_FFFF_FFFF_FFE3),
         (Status::PeerClosed, 0xFFFF_FFFF_FFFF_FFE0),
         (Status::NameTooLong, 0xFFFF_FFFF_FFFF_FFDC),
         (Status::NotSupported, 0xFFFF_FFFF_FFFF_FFDA),
+        (Status::FolderNotEmpty, 0xFFFF_FFFF_FFFF_FFD8),
         (Status::NoData, 0xFFFF_FFFF_FFFF_FFC3),
         (Status::ProtocolError, 0xFFFF_FFFF_FFFF_FFB9),
         (Status::AddressInUse, 0xFFFF_FFFF_FFFF_FF9E),

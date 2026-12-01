@@ -1,23 +1,20 @@
-//! The persisted name table of the Linux `/home` directory (#304): a native directory
-//! (`clean_slate_native_abi::directory`, #312) whose table is the object
-//! [`HOME_TABLE_OBJECT_ID`]. The broker is a client of the native directory model: the same
-//! table format, the same entry object ids, and the same `DIRECTORY` capability rule.
+//! The Linux `/home` view's slot table (#304, #509): which files of the native home folder
+//! (`clean_slate_native_abi::directory::HOME_DIRECTORY_ID`, a store folder) `/home` shows,
+//! with their names and lengths, in the `clean_slate_native_abi::directory` table type. It is
+//! kept in the kernel only: the home folder is the storage service's, and the Linux broker
+//! reaches it through the same folder operations and the same `DIRECTORY` capability rule as
+//! a native app.
 
 use clean_slate_linux_abi::{LinuxErrno, EINVAL, ENAMETOOLONG, ENOSPC};
 use clean_slate_native_abi::directory::{self, DirectoryError};
 
 pub use clean_slate_native_abi::directory::{
     DirectoryTable as HomeTable, DIRECTORY_MAX_ENTRY_BYTES as HOME_MAX_FILE_BYTES,
-    DIRECTORY_TABLE_BYTES as HOME_TABLE_BYTES,
 };
 
-/// The `/home` directory: its table object. Holding `READ`/`WRITE` with `DIRECTORY` on it is
-/// holding them on every file in `/home`.
+/// The home folder's fixed id: the Linux row's directory capability names it, and holding
+/// `READ`/`WRITE` with `DIRECTORY` on it is holding them on every file in `/home`.
 pub const HOME_TABLE_OBJECT_ID: u64 = clean_slate_native_abi::directory::HOME_DIRECTORY_ID;
-
-pub const fn home_file_object_id(slot: usize) -> u64 {
-    directory::entry_object_id(HOME_TABLE_OBJECT_ID, slot)
-}
 
 /// The errno a refused directory operation is in Linux.
 pub fn errno(error: DirectoryError) -> LinuxErrno {
@@ -39,12 +36,10 @@ mod tests {
     use clean_slate_native_abi::directory::DIRECTORY_MAX_ENTRIES as HOME_MAX_FILES;
 
     #[test]
-    fn file_object_ids_follow_the_table_object() {
-        assert_eq!(home_file_object_id(0), HOME_TABLE_OBJECT_ID + 1);
-        assert_eq!(
-            home_file_object_id(HOME_MAX_FILES - 1),
-            HOME_TABLE_OBJECT_ID + HOME_MAX_FILES as u64
-        );
+    fn the_view_names_the_native_home_folder() {
+        assert!(clean_slate_native_abi::directory::is_folder_directory(
+            HOME_TABLE_OBJECT_ID
+        ));
     }
 
     #[test]

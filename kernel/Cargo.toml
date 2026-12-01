@@ -192,6 +192,9 @@ x86_64 = { version = "0.15.5", default-features = false, features = ["instructio
 
 [dev-dependencies]
 clean-slate-graphics = { path = "../graphics", features = ["fake"] }
+# #509: host tests run a folder handle's requests through the storage service's checks.
+clean-slate-block = { path = "../block", features = ["alloc"] }
+clean-slate-store = { path = "../store" }
 
 [build-dependencies]
 clean-slate-elf = { path = "../elf" }

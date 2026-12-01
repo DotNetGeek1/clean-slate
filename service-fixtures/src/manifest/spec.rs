@@ -224,25 +224,25 @@ pub enum Grant {
     /// own. The kernel finds the capability itself, so no page carries its handle. Native
     /// images only; meant for the task monitor (#380). Init holds it without a row.
     SystemObserver,
-    /// Root `READ | WRITE | DIRECTORY` on the home directory, the directory whose table is
-    /// `clean_slate_native_abi::directory::HOME_DIRECTORY_ID` (#390): the files the Linux
-    /// shell sees as `/home`. Its handle is written into the launch page (`home_handle`).
-    /// Native shell rows only, which must depend on the object-service row (the one holding
-    /// [`Self::ObjectServiceRole`]), which serves its requests. The home directory's named
-    /// folders (`Documents/`, #414) are inside it.
+    /// Root `READ | WRITE | DIRECTORY` on the home folder,
+    /// `clean_slate_native_abi::directory::HOME_DIRECTORY_ID` (#390, #509): the user's files,
+    /// defined natively (the Linux personality projects it at `/home`). Its handle is written
+    /// into the launch page (`home_handle`). Native shell rows only, which must depend on the
+    /// object-service row (the one holding [`Self::ObjectServiceRole`]), which serves its
+    /// requests. Its `Documents/` folder (#414) is inside it.
     HomeDirectory,
-    /// Root `READ | WRITE | DIRECTORY` on the documents directory alone, the table
-    /// `clean_slate_native_abi::directory::DOCUMENTS_DIRECTORY_ID` (#414): the home
-    /// directory's `Documents/` folder, without the rest of home. Written into the same launch
+    /// Root `READ | WRITE | DIRECTORY` on the Documents folder alone,
+    /// `clean_slate_native_abi::directory::DOCUMENTS_DIRECTORY_ID` (#414, #509): home's
+    /// `Documents/` folder, without the rest of home. Written into the same launch
     /// page fields as [`Self::HomeDirectory`]. Native graphics app rows only, which must
     /// depend on the object-service row like a home directory holder.
     DocumentsDirectory,
     /// #410: the privacy-ledger port. Registers `ResourceRef::ledger_port()` for the instance
     /// being started, with a root `AUDIT_READ` serve capability on it (teardown unregisters
-    /// the port and readers see `ServerGone`), and root `READ` on the home directory's and
-    /// the `Documents/` folder's name tables alone (no `DIRECTORY`, so no file's bytes), whose
-    /// handles are written into the audit bootstrap page, so file names are looked up at
-    /// query time. Audit rows only; at most one row of a manifest.
+    /// the port and readers see `ServerGone`), and root names-only `INSPECT | DIRECTORY` on
+    /// the home and `Documents/` folders (#509: listings and lookups, no file's bytes, never
+    /// ledgered), whose handles are written into the audit bootstrap page, so file names are
+    /// looked up at query time. Audit rows only; at most one row of a manifest.
     LedgerService,
     /// #410: root `LEDGER_READ` on the privacy-ledger port: the instance may ask the audit
     /// service for per-app summaries of file and network access and refusals, and nothing
