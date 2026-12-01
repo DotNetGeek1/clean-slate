@@ -138,9 +138,10 @@ pub enum Recorded {
 /// the kernel charges a row's instance and every process it spawned or forked to the row. A
 /// principal at its budget makes room by pushing out its own oldest record (a read one costs
 /// nothing; an unread one is a loss that names its holder). A full log makes room by
-/// [`Self::full_victim`]: a read record, else from the principal holding the most. So no
-/// principal, however many processes it has, can push out the unread records of one holding
-/// less than it.
+/// [`Self::full_victim`]: a read record, else the recorder's own when it holds at least its
+/// fair share, else from the principal most over its fair share. So a principal within its
+/// fair share loses an unread record to another's activity only when no principal is over
+/// its own, however many processes the others have.
 ///
 /// Nothing is lost silently: every stored record consumes a sequence; [`Self::dropped`]
 /// counts the ones no longer held; and [`Self::read_from`] returns an [`AuditKind::Lost`]
