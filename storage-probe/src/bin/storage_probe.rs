@@ -3,14 +3,14 @@
 //! the `m10-storage-self-test` kernel serves. The kernel ends the boot at the report, so the
 //! probe never returns.
 //!
-//! Its only authority is the directory capability in the bootstrap page and the shared buffer
-//! it allocates.
+//! Its only authority is the directory and folder capabilities in the bootstrap page, the
+//! folder handle it opens, and the shared buffer it allocates.
 
 #![no_std]
 #![no_main]
 
 use clean_slate_capability::syscall_abi::SYSCALL_NR_CAP_GRANT;
-use clean_slate_runtime::storage::Directory;
+use clean_slate_runtime::storage::{Directory, Folder};
 use clean_slate_runtime::{process, Kernel, Syscalls};
 use clean_slate_service_fixtures::storage_probe::{
     StorageProbeBootstrap, STORAGE_PROBE_BOOTSTRAP_ADDRESS, STORAGE_PROBE_CHECK_FAILED,
@@ -29,10 +29,14 @@ pub extern "C" fn _start() -> ! {
     // SAFETY: the kernel maps the bootstrap page at this address before the first instruction.
     let bootstrap = unsafe { *(STORAGE_PROBE_BOOTSTRAP_ADDRESS as *const StorageProbeBootstrap) };
     let directory = Directory::new(bootstrap.directory_handle, bootstrap.directory_id);
+    let folder = Folder::new(bootstrap.folder_handle, bootstrap.folder_id);
     let mut sys = Kernel;
-    match clean_slate_storage_probe::run(&mut sys, directory, |sys, step| {
+    let note = |sys: &mut Kernel, step: clean_slate_service_fixtures::storage_probe::ProbeStep| {
         lane_check(sys, STORAGE_PROBE_CHECK_STEP, step.code())
-    }) {
+    };
+    let result = clean_slate_storage_probe::check_folders(&mut sys, folder, note)
+        .and_then(|()| clean_slate_storage_probe::run(&mut sys, directory, note));
+    match result {
         Ok(stage) => lane_check(&mut sys, STORAGE_PROBE_CHECK_STAGE_DONE, stage.code()),
         Err(failure) => lane_check(&mut sys, STORAGE_PROBE_CHECK_FAILED, failure.encode()),
     }

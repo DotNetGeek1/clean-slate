@@ -113,3 +113,59 @@ fn an_entry_of_another_length_is_refused() {
         })
     );
 }
+
+const FOLDER: Folder = Folder::new(
+    0x72,
+    clean_slate_native_abi::directory::STORAGE_PROBE_FOLDER_ID,
+);
+
+/// #509: the folder check passes on a blank disk and on every boot after, reading back the
+/// note the first boot wrote, through a handle that reaches nothing outside `a`.
+#[test]
+fn the_folder_check_passes_on_every_boot_and_keeps_its_note() {
+    let mut sys = kernel();
+    sys.grant_directory(FOLDER.handle(), FOLDER.id());
+    for _ in 0..3 {
+        sys.restart_storage();
+        let mut steps = Vec::new();
+        assert_eq!(
+            check_folders(&mut sys, FOLDER, |_, step| steps.push(step)),
+            Ok(())
+        );
+        assert_eq!(
+            steps,
+            [
+                ProbeStep::FolderSetup,
+                ProbeStep::FolderOpen,
+                ProbeStep::FolderIsolation
+            ]
+        );
+    }
+    let a = FOLDER.lookup(&mut sys, b"a").unwrap();
+    let names: Vec<_> = sys
+        .folder_children(a.id)
+        .iter()
+        .map(|record| record.name().to_vec())
+        .collect();
+    assert_eq!(names, [b"note".to_vec()]);
+}
+
+/// A note with other bytes fails the check, with the length read as its detail.
+#[test]
+fn a_changed_note_fails_the_folder_check() {
+    let mut sys = kernel();
+    sys.grant_directory(FOLDER.handle(), FOLDER.id());
+    check_folders(&mut sys, FOLDER, |_, _| {}).unwrap();
+    let a = FOLDER.lookup(&mut sys, b"a").unwrap();
+    let in_a = FOLDER.folder(&a).unwrap();
+    let note = in_a.lookup(&mut sys, b"note").unwrap();
+    in_a.file(&note).truncate(&mut sys, 4).unwrap();
+    let failure = check_folders(&mut sys, FOLDER, |_, _| {}).unwrap_err();
+    assert_eq!(
+        failure,
+        ProbeFailure {
+            step: ProbeStep::FolderIsolation,
+            detail: 4
+        }
+    );
+}

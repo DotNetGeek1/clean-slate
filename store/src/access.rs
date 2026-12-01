@@ -19,6 +19,14 @@
 //! gains a name is a [`FileAccess::Create`] of its entry, one that loses its name a
 //! [`FileAccess::Delete`], and one whose name changes a [`FileAccess::Rename`]. A table write
 //! that changes only lengths records nothing: the entry writes it follows were recorded.
+//!
+//! Folders (#509): through a folder directory whose folder is in a ledgered fixed-id folder's
+//! subtree ([`folder_is_ledgered`]), a folder op is recorded on the child it changes, named by
+//! its store id: a create ([`created_access`], once the store has given the id), a remove
+//! ([`FileAccess::Delete`]) and a rename or move ([`FileAccess::Rename`]); a list, lookup or
+//! open is a [`FileAccess::Read`] of the folder, and the byte ops are recorded on the file as
+//! they are on a table directory's entry. The folder directories are ledgered by the service,
+//! which knows the tree; the kernel takes such a record for any store id.
 
 use alloc::vec::Vec;
 use clean_slate_block::BlockDevice;
@@ -26,12 +34,18 @@ use clean_slate_native_abi::directory::{
     covers, entry_object_id, is_ledgered, is_table_under, DirectoryTable, DIRECTORY_MAX_ENTRIES,
     DIRECTORY_TABLE_BYTES,
 };
-use clean_slate_native_abi::object::FileAccess;
+use clean_slate_native_abi::directory::{is_folder_directory, is_tree_id, FOLDER_DIRECTORIES};
+use clean_slate_native_abi::object::{
+    decode_rename, FileAccess, FolderRecord, FOLDER_RECORD_BYTES, OBJECT_OP_CREATE_FILE,
+    OBJECT_OP_CREATE_FOLDER, OBJECT_OP_LIST, OBJECT_OP_LOOKUP, OBJECT_OP_OPEN_FOLDER,
+    OBJECT_OP_REMOVE, OBJECT_OP_RENAME,
+};
 use clean_slate_service_fixtures::{
     ObjectServiceRequest, OBJECT_NO_DIRECTORY, OBJECT_OP_DELETE, OBJECT_OP_READ, OBJECT_OP_READ_AT,
     OBJECT_OP_TRUNCATE, OBJECT_OP_WRITE, OBJECT_OP_WRITE_AT,
 };
 
+use crate::service::resolve_folder_directory;
 use crate::ObjectStore;
 
 /// How often an entry reports its repeat accesses at most (#410), as the network ledger
@@ -156,6 +170,9 @@ pub fn accesses_of<D: BlockDevice>(
     let directory = request.directory;
     let object = request.object_id;
     let mut out = Vec::new();
+    if directory != OBJECT_NO_DIRECTORY && is_folder_directory(directory) {
+        return folder_accesses(store, request, payload);
+    }
     if directory == OBJECT_NO_DIRECTORY || !is_ledgered(directory) {
         return out;
     }
@@ -185,6 +202,89 @@ pub fn accesses_of<D: BlockDevice>(
         out.push((object, mode));
     }
     out
+}
+
+/// Whether `folder` is a ledgered fixed-id folder or in one's subtree (#509): a user's files.
+pub fn folder_is_ledgered<D: BlockDevice>(store: &ObjectStore<D>, folder: u64) -> bool {
+    FOLDER_DIRECTORIES
+        .iter()
+        .filter(|fixed| fixed.ledgered)
+        .filter_map(|fixed| resolve_folder_directory(store, fixed.id))
+        .any(|root| store.is_within(root, folder))
+}
+
+/// The ledgered folder a request through folder directory `request.directory` acts on, if
+/// it reaches one: the directory's folder for its own id, or a store id in its subtree.
+fn ledgered_target<D: BlockDevice>(
+    store: &ObjectStore<D>,
+    request: &ObjectServiceRequest,
+) -> Option<u64> {
+    let root = resolve_folder_directory(store, request.directory)?;
+    let object = request.object_id;
+    let target = if object == request.directory {
+        root
+    } else {
+        object
+    };
+    let reached = target == root || (is_tree_id(target) && store.is_within(root, target));
+    (reached && folder_is_ledgered(store, target)).then_some(target)
+}
+
+/// What a request through a folder directory does, worked out before it is served (#509).
+fn folder_accesses<D: BlockDevice>(
+    store: &ObjectStore<D>,
+    request: &ObjectServiceRequest,
+    payload: &[u8],
+) -> Vec<(u64, FileAccess)> {
+    let mut out = Vec::new();
+    let Some(target) = ledgered_target(store, request) else {
+        return out;
+    };
+    let child = |name: &[u8]| {
+        core::str::from_utf8(name)
+            .ok()
+            .and_then(|name| store.lookup(target, name).ok())
+            .map(|child| child.id)
+    };
+    let access = match request.op {
+        OBJECT_OP_READ
+        | OBJECT_OP_READ_AT
+        | OBJECT_OP_LIST
+        | OBJECT_OP_LOOKUP
+        | OBJECT_OP_OPEN_FOLDER => Some((target, FileAccess::Read)),
+        OBJECT_OP_WRITE | OBJECT_OP_WRITE_AT => Some((target, FileAccess::Write)),
+        OBJECT_OP_TRUNCATE => {
+            let current = store.object_len(target).unwrap_or(0) as u64;
+            (current != request.offset).then_some((target, FileAccess::Write))
+        }
+        OBJECT_OP_DELETE => Some((target, FileAccess::Delete)),
+        OBJECT_OP_REMOVE => child(payload).map(|id| (id, FileAccess::Delete)),
+        OBJECT_OP_RENAME => decode_rename(payload)
+            .ok()
+            .and_then(|(from, _)| child(from))
+            .map(|id| (id, FileAccess::Rename)),
+        _ => None,
+    };
+    out.extend(access);
+    out
+}
+
+/// The access a folder create made (#509), once it is served: a [`FileAccess::Create`] of the
+/// new child, whose id is in the completion's record, when the folder is ledgered.
+pub fn created_access<D: BlockDevice>(
+    store: &ObjectStore<D>,
+    request: &ObjectServiceRequest,
+    served: Option<&[u8]>,
+) -> Option<(u64, FileAccess)> {
+    if !matches!(request.op, OBJECT_OP_CREATE_FOLDER | OBJECT_OP_CREATE_FILE)
+        || request.directory == OBJECT_NO_DIRECTORY
+        || !is_folder_directory(request.directory)
+    {
+        return None;
+    }
+    ledgered_target(store, request)?;
+    let record = FolderRecord::decode(served?.get(..FOLDER_RECORD_BYTES)?)?;
+    Some((record.id, FileAccess::Create))
 }
 
 /// The creates, deletes and renames a whole-table write makes, or `None` when the write is

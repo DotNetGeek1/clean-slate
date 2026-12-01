@@ -2,19 +2,24 @@
 //! native storage probe (`clean-slate-storage-probe-userspace`), and the lane checks it
 //! reports through.
 //!
-//! The probe holds one capability: `READ | WRITE | DIRECTORY` on the directory whose table is
-//! [`STORAGE_PROBE_DIRECTORY_ID`]. Each boot it opens [`STORAGE_PROBE_FILE_NAME`] in that
-//! directory and moves it one stage along ([`ProbeStage`]), so three boots on one data disk
-//! write a 1 MiB object, read it back and truncate it, then read the truncated object back
-//! and unlink it.
+//! The probe holds two capabilities: `READ | WRITE | DIRECTORY` on the directory whose table is
+//! [`STORAGE_PROBE_DIRECTORY_ID`], and the same rights on the folder directory
+//! `clean_slate_native_abi::directory::STORAGE_PROBE_FOLDER_ID` (#509). Each boot it first
+//! checks folder isolation in that folder ([`ProbeStep::FolderIsolation`]): subfolders `a`
+//! and `b`, a note kept in `a` across boots, and a handle opened on `a` that must reach
+//! nothing outside `a`. Then it opens [`STORAGE_PROBE_FILE_NAME`] in the table directory and
+//! moves it one stage along ([`ProbeStage`]), so three boots on one data disk write a 1 MiB
+//! object, read it back and truncate it, then read the truncated object back and unlink it.
 //!
-//! Layout, little-endian, no padding (`repr(C)` of three `u64`s):
+//! Layout, little-endian, no padding (`repr(C)` of five `u64`s):
 //!
 //! | Offset | Field | Meaning |
 //! | --- | --- | --- |
 //! | 0 | `self_pid` | the probe's pid |
 //! | 8 | `directory_handle` | the directory capability |
 //! | 16 | `directory_id` | the directory's table object id |
+//! | 24 | `folder_handle` | the folder directory's capability (#509) |
+//! | 32 | `folder_id` | the folder directory's id |
 
 /// Where the kernel maps the probe's bootstrap page (the slot every bootstrap-page image uses).
 pub const STORAGE_PROBE_BOOTSTRAP_ADDRESS: u64 = 0x0000_4000_0010_0000;
@@ -51,10 +56,17 @@ pub struct StorageProbeBootstrap {
     pub self_pid: u64,
     pub directory_handle: u64,
     pub directory_id: u64,
+    pub folder_handle: u64,
+    pub folder_id: u64,
 }
 
-const _: () = assert!(core::mem::size_of::<StorageProbeBootstrap>() == 24);
+const _: () = assert!(core::mem::size_of::<StorageProbeBootstrap>() == 40);
 const _: () = assert!(core::mem::offset_of!(StorageProbeBootstrap, directory_id) == 16);
+const _: () = assert!(core::mem::offset_of!(StorageProbeBootstrap, folder_id) == 32);
+
+/// The note the folder check keeps in subfolder `a` (#509): written on a disk's first boot
+/// and read back through a handle opened on `a` on every boot after.
+pub const STORAGE_PROBE_FOLDER_NOTE: &[u8] = b"kept in folder a across boots\n";
 
 /// What one boot of the probe did, from the state it found the entry in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,6 +121,13 @@ pub enum ProbeStep {
     Unlink = 11,
     ReopenEntry = 12,
     UnexpectedLength = 13,
+    /// #509: the subfolders and the note exist (made on a disk's first boot).
+    FolderSetup = 14,
+    /// #509: a handle opened on subfolder `a`.
+    FolderOpen = 15,
+    /// #509: the handle reaches `a`'s note and nothing outside `a`. A failure's detail is the
+    /// status, or for a check that reached what it must not, the check's number.
+    FolderIsolation = 16,
 }
 
 impl ProbeStep {
@@ -131,6 +150,9 @@ impl ProbeStep {
             11 => Self::Unlink,
             12 => Self::ReopenEntry,
             13 => Self::UnexpectedLength,
+            14 => Self::FolderSetup,
+            15 => Self::FolderOpen,
+            16 => Self::FolderIsolation,
             _ => return None,
         })
     }
@@ -150,6 +172,9 @@ impl ProbeStep {
             Self::Unlink => "unlink",
             Self::ReopenEntry => "reopen",
             Self::UnexpectedLength => "entry length",
+            Self::FolderSetup => "folder setup",
+            Self::FolderOpen => "folder open",
+            Self::FolderIsolation => "folder isolation",
         }
     }
 }
@@ -240,10 +265,10 @@ mod tests {
         ] {
             assert_eq!(ProbeStage::from_code(stage.code()), Some(stage));
         }
-        for code in 1..=13 {
+        for code in 1..=16 {
             assert_eq!(ProbeStep::from_code(code).unwrap().code(), code);
         }
-        assert_eq!(ProbeStep::from_code(14), None);
+        assert_eq!(ProbeStep::from_code(17), None);
     }
 
     #[test]

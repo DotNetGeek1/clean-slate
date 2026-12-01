@@ -124,10 +124,69 @@ pub fn named_folders(parent: u64) -> impl Iterator<Item = &'static NamedFolder> 
         .filter(move |folder| folder.parent == parent)
 }
 
+/// Ids from here up are the storage service's folders and files (#463, #509): the store gives
+/// each one it creates `FOLDER_ID_BASE + epoch`, so such an id is never reused. The base
+/// itself is the store's implicit root, which no capability names.
+pub const FOLDER_ID_BASE: u64 = 1 << 63;
+
+/// Whether `id` is a folder or file the store's folder operations made (#509): above
+/// [`FOLDER_ID_BASE`], and not `u64::MAX`, which names the storage service's role.
+pub const fn is_tree_id(id: u64) -> bool {
+    id > FOLDER_ID_BASE && id != u64::MAX
+}
+
+/// The folder the storage lane's probe works in (#509): a folder directory, beside the
+/// probe's table directory (`0x4E_0000` and its entries).
+pub const STORAGE_PROBE_FOLDER_ID: u64 = 0x004E_0100;
+
+/// A folder with a fixed id (#509): a capability granted at launch names it by `id`, and the
+/// storage service finds it as the folder `name` in `parent` (`None`: the store's root),
+/// creating it when it starts if it is missing. Every other folder is reached from one of
+/// these.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FolderDirectory {
+    pub id: u64,
+    pub parent: Option<u64>,
+    pub name: &'static str,
+    /// Whether accesses through it are in the privacy ledger (#409): a user's files.
+    pub ledgered: bool,
+}
+
+/// The folders with fixed ids, parents before their children.
+pub const FOLDER_DIRECTORIES: &[FolderDirectory] = &[FolderDirectory {
+    id: STORAGE_PROBE_FOLDER_ID,
+    parent: None,
+    name: "storage-probe",
+    ledgered: false,
+}];
+
+/// The folder with fixed id `id`.
+pub const fn folder_directory(id: u64) -> Option<&'static FolderDirectory> {
+    let mut index = 0;
+    while index < FOLDER_DIRECTORIES.len() {
+        if FOLDER_DIRECTORIES[index].id == id {
+            return Some(&FOLDER_DIRECTORIES[index]);
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Whether a `DIRECTORY` capability on `id` is a folder's (#509): one of
+/// [`FOLDER_DIRECTORIES`], or a folder handle (a [`is_tree_id`] id). Such a capability reaches
+/// the folder's subtree, which the storage service decides; never a fixed-id object.
+pub const fn is_folder_directory(id: u64) -> bool {
+    is_tree_id(id) || folder_directory(id).is_some()
+}
+
 /// Whether a `DIRECTORY` capability on directory `directory`'s table reaches `object`
 /// besides the table itself: one of its entries, or the table or an entry of one of its
-/// named folders.
+/// named folders. A folder directory's capability ([`is_folder_directory`]) reaches no
+/// fixed-id object.
 pub const fn covers(directory: u64, object: u64) -> bool {
+    if is_folder_directory(directory) {
+        return false;
+    }
     if is_entry_of(directory, object) {
         return true;
     }
@@ -560,6 +619,35 @@ mod tests {
         assert!(!is_ledgered(terminal));
         assert!(is_ledgered(HOME_DIRECTORY_ID) && is_ledgered(DOCUMENTS_DIRECTORY_ID));
         assert!(named_folders(terminal).next().is_none());
+    }
+
+    /// #509: a folder directory reaches no fixed-id object, so its subtree is the storage
+    /// service's to decide; the table directories keep their fixed ranges.
+    #[test]
+    fn folder_directories_cover_no_fixed_ids() {
+        let probe = STORAGE_PROBE_FOLDER_ID;
+        assert!(is_folder_directory(probe));
+        assert!(!covers(probe, probe + 1));
+        assert!(!covers(probe, entry_object_id(probe, 3)));
+        let folder = FOLDER_ID_BASE + 7;
+        assert!(is_tree_id(folder) && is_folder_directory(folder));
+        assert!(!covers(folder, folder + 1));
+        assert!(!is_tree_id(FOLDER_ID_BASE) && !is_tree_id(u64::MAX));
+        assert!(!is_folder_directory(u64::MAX) && !is_folder_directory(FOLDER_ID_BASE));
+        for table in [HOME_DIRECTORY_ID, 0x004E_0000, app_state_directory_id(9)] {
+            assert!(!is_folder_directory(table), "{table:#x}");
+            assert!(covers(table, entry_object_id(table, 0)));
+        }
+        // The probe's folder is clear of the probe's table directory.
+        assert!(!is_entry_of(0x004E_0000, probe));
+        for (index, folder) in FOLDER_DIRECTORIES.iter().enumerate() {
+            assert_eq!(folder_directory(folder.id), Some(folder));
+            assert!(validate_name(folder.name.as_bytes()).is_ok());
+            // A parent comes first, so the service creates it first.
+            if let Some(parent) = folder.parent {
+                assert!(FOLDER_DIRECTORIES[..index].iter().any(|f| f.id == parent));
+            }
+        }
     }
 
     #[test]

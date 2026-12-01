@@ -1,24 +1,249 @@
 //! How the storage service serves one object request (#304, #312): the epoch check, the
 //! live-byte budget, staging and commits. The service binary runs it against the disk; host
 //! tests run it against a fake device.
+//!
+//! Folders (#509): a request through a folder directory's capability
+//! (`directory::is_folder_directory`) names its folder by the capability's id, or a folder or
+//! file by its store id. The kernel attests the capability's directory and checks nothing
+//! more about such an id; [`serve`] resolves the directory to its folder
+//! ([`resolve_folder_directory`]) and refuses, as `OBJECT_STATUS_NOT_FOUND`, any object that
+//! is not that folder or in its subtree ([`ObjectStore::is_within`]). A store id is reached
+//! through a folder directory and nothing else, and no folder op runs without one.
 
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use clean_slate_block::BlockDevice;
 use clean_slate_service_fixtures::{
-    ObjectServiceRequest, OBJECT_EPOCH_UNBOUND, OBJECT_MAX_PAYLOAD_BYTES, OBJECT_OP_COMMIT,
-    OBJECT_OP_DELETE, OBJECT_OP_READ, OBJECT_OP_READ_AT, OBJECT_OP_TRUNCATE, OBJECT_OP_WRITE,
-    OBJECT_OP_WRITE_AT, OBJECT_STATUS_NOT_FOUND, OBJECT_STATUS_NO_SPACE, OBJECT_STATUS_OK,
-    OBJECT_STATUS_STALE, OBJECT_STATUS_STORE_ERROR, OBJECT_STATUS_TOO_LARGE,
+    ObjectServiceRequest, OBJECT_EPOCH_UNBOUND, OBJECT_MAX_PAYLOAD_BYTES, OBJECT_NO_DIRECTORY,
+    OBJECT_OP_COMMIT, OBJECT_OP_DELETE, OBJECT_OP_READ, OBJECT_OP_READ_AT, OBJECT_OP_TRUNCATE,
+    OBJECT_OP_WRITE, OBJECT_OP_WRITE_AT, OBJECT_STATUS_NOT_FOUND, OBJECT_STATUS_NO_SPACE,
+    OBJECT_STATUS_OK, OBJECT_STATUS_STALE, OBJECT_STATUS_STORE_ERROR, OBJECT_STATUS_TOO_LARGE,
 };
 
-use crate::access::{accesses_of, AccessLedger, Noted};
-use crate::{ObjectStore, StoreError};
+use crate::access::{accesses_of, created_access, AccessLedger, Noted};
+use crate::{ObjectKind, ObjectStore, StoreError, ROOT_FOLDER_ID};
 use clean_slate_native_abi::directory::{
-    app_state_directory_of, APP_STATE_MAX_BYTES, DIRECTORY_MAX_ENTRIES,
+    app_state_directory_of, folder_directory, is_folder_directory, is_tree_id, APP_STATE_MAX_BYTES,
+    DIRECTORY_MAX_ENTRIES, FOLDER_DIRECTORIES,
 };
-use clean_slate_native_abi::object::FileAccess;
+use clean_slate_native_abi::object::{
+    decode_rename, is_folder_op, FileAccess, FolderEntryKind, FolderNameError, FolderRecord,
+    FOLDER_LIST_RECORDS, OBJECT_OP_CREATE_FILE, OBJECT_OP_CREATE_FOLDER, OBJECT_OP_LIST,
+    OBJECT_OP_LOOKUP, OBJECT_OP_OPEN_FOLDER, OBJECT_OP_REMOVE, OBJECT_OP_RENAME,
+    OBJECT_STATUS_BAD_NAME, OBJECT_STATUS_IS_A_FOLDER, OBJECT_STATUS_NAME_TAKEN,
+    OBJECT_STATUS_NAME_TOO_LONG, OBJECT_STATUS_NOT_A_FOLDER, OBJECT_STATUS_NOT_EMPTY,
+    OBJECT_STATUS_REFUSED,
+};
+
+/// The folder a folder directory names (#509): a folder handle's own id when it is a live
+/// folder, or a fixed-id folder ([`FOLDER_DIRECTORIES`]) found by its name in its parent.
+/// `None` when there is no such folder.
+pub fn resolve_folder_directory<D: BlockDevice>(store: &ObjectStore<D>, id: u64) -> Option<u64> {
+    if is_tree_id(id) {
+        return (kind_of(store, id) == Some(ObjectKind::Folder)).then_some(id);
+    }
+    let fixed = folder_directory(id)?;
+    let parent = match fixed.parent {
+        Some(parent) => resolve_folder_directory(store, parent)?,
+        None => ROOT_FOLDER_ID,
+    };
+    let child = store.lookup(parent, fixed.name).ok()?;
+    (child.kind == ObjectKind::Folder).then_some(child.id)
+}
+
+/// Creates the fixed-id folders that are missing ([`FOLDER_DIRECTORIES`], parents first)
+/// and commits them, once, when the service starts; returns how many it created. A store
+/// that has them all is not written.
+pub fn ensure_folder_directories<D: BlockDevice>(
+    store: &mut ObjectStore<D>,
+) -> Result<usize, StoreError> {
+    let mut created = 0;
+    for fixed in FOLDER_DIRECTORIES {
+        if resolve_folder_directory(store, fixed.id).is_some() {
+            continue;
+        }
+        let parent = match fixed.parent {
+            Some(parent) => resolve_folder_directory(store, parent).ok_or(StoreError::NotFound)?,
+            None => ROOT_FOLDER_ID,
+        };
+        store.create_folder(parent, fixed.name)?;
+        created += 1;
+    }
+    if created > 0 {
+        store.commit()?;
+    }
+    Ok(created)
+}
+
+fn kind_of<D: BlockDevice>(store: &ObjectStore<D>, id: u64) -> Option<ObjectKind> {
+    store
+        .objects()
+        .iter()
+        .find(|object| object.id() == id)
+        .map(|object| object.kind())
+}
+
+/// The object `request` acts on, or the status refusing it (#509). Through a folder
+/// directory's capability: the directory's folder for its own id, else a store id in that
+/// folder's subtree. Through anything else: a fixed id, and never a folder op.
+pub fn admitted_object<D: BlockDevice>(
+    store: &ObjectStore<D>,
+    request: &ObjectServiceRequest,
+) -> Result<u64, u64> {
+    let directory = request.directory;
+    if directory != OBJECT_NO_DIRECTORY && is_folder_directory(directory) {
+        let root = resolve_folder_directory(store, directory).ok_or(OBJECT_STATUS_NOT_FOUND)?;
+        return reach(store, directory, root, request.object_id).ok_or(OBJECT_STATUS_NOT_FOUND);
+    }
+    if is_tree_id(request.object_id) || is_folder_op(request.op) {
+        return Err(OBJECT_STATUS_NOT_FOUND);
+    }
+    Ok(request.object_id)
+}
+
+/// `id` as a holder of folder directory `directory` (whose folder is `root`) names it: the
+/// directory's id is its folder, and a store id counts only within the folder's subtree.
+fn reach<D: BlockDevice>(
+    store: &ObjectStore<D>,
+    directory: u64,
+    root: u64,
+    id: u64,
+) -> Option<u64> {
+    if id == directory || id == root {
+        return Some(root);
+    }
+    (is_tree_id(id) && store.is_within(root, id)).then_some(id)
+}
+
+/// The status a failed folder op completes with.
+fn folder_status(error: StoreError) -> u64 {
+    match error {
+        StoreError::NotFound => OBJECT_STATUS_NOT_FOUND,
+        StoreError::NameTaken => OBJECT_STATUS_NAME_TAKEN,
+        StoreError::FolderNotEmpty => OBJECT_STATUS_NOT_EMPTY,
+        StoreError::NotAFolder => OBJECT_STATUS_NOT_A_FOLDER,
+        StoreError::NotAFile => OBJECT_STATUS_IS_A_FOLDER,
+        StoreError::InvalidObjectName | StoreError::InvalidObjectId => OBJECT_STATUS_BAD_NAME,
+        StoreError::ObjectNameTooLong { .. } => OBJECT_STATUS_NAME_TOO_LONG,
+        StoreError::FolderTooDeep { .. } | StoreError::MoveIntoOwnSubtree => OBJECT_STATUS_REFUSED,
+        StoreError::ObjectTableFull { .. } | StoreError::StorageFull { .. } => {
+            OBJECT_STATUS_NO_SPACE
+        }
+        _ => OBJECT_STATUS_STORE_ERROR,
+    }
+}
+
+fn name_status(error: FolderNameError) -> u64 {
+    match error {
+        FolderNameError::TooLong => OBJECT_STATUS_NAME_TOO_LONG,
+        FolderNameError::Invalid => OBJECT_STATUS_BAD_NAME,
+    }
+}
+
+fn utf8(name: &[u8]) -> Result<&str, u64> {
+    core::str::from_utf8(name).map_err(|_| OBJECT_STATUS_BAD_NAME)
+}
+
+/// The [`FolderRecord`] of `child`.
+fn record(child: &crate::Child) -> FolderRecord {
+    let kind = match child.kind {
+        ObjectKind::File => FolderEntryKind::File,
+        ObjectKind::Folder => FolderEntryKind::Folder,
+    };
+    FolderRecord::new(
+        child.id,
+        child.epoch,
+        child.len as u64,
+        kind,
+        child.name.as_bytes(),
+    )
+}
+
+/// The record of the object `id`, found by id: what `OPEN_FOLDER` reports.
+fn record_of<D: BlockDevice>(store: &ObjectStore<D>, id: u64) -> Option<FolderRecord> {
+    let object = store.objects().iter().find(|object| object.id() == id)?;
+    let kind = match object.kind() {
+        ObjectKind::File => FolderEntryKind::File,
+        ObjectKind::Folder => FolderEntryKind::Folder,
+    };
+    Some(FolderRecord::new(
+        object.id(),
+        object.epoch(),
+        object.len() as u64,
+        kind,
+        object.name().as_bytes(),
+    ))
+}
+
+/// Serves folder op `request` on `folder`, an admitted folder (#509). A change is committed
+/// before it completes.
+fn serve_folder<D: BlockDevice>(
+    store: &mut ObjectStore<D>,
+    request: &ObjectServiceRequest,
+    folder: u64,
+    payload: &[u8],
+) -> Result<Vec<u8>, u64> {
+    let commit = |store: &mut ObjectStore<D>| store.commit().map_err(|_| OBJECT_STATUS_STORE_ERROR);
+    match request.op {
+        OBJECT_OP_CREATE_FOLDER | OBJECT_OP_CREATE_FILE => {
+            let name = utf8(payload)?;
+            if request.op == OBJECT_OP_CREATE_FOLDER {
+                store.create_folder(folder, name)
+            } else {
+                store.create_file(folder, name)
+            }
+            .map_err(folder_status)?;
+            commit(store)?;
+            let child = store.lookup(folder, name).map_err(folder_status)?;
+            Ok(record(&child).encode().to_vec())
+        }
+        OBJECT_OP_LOOKUP => {
+            let child = store
+                .lookup(folder, utf8(payload)?)
+                .map_err(folder_status)?;
+            Ok(record(&child).encode().to_vec())
+        }
+        OBJECT_OP_LIST => {
+            let start = usize::try_from(request.offset).unwrap_or(usize::MAX);
+            Ok(store
+                .list(folder)
+                .map_err(folder_status)?
+                .iter()
+                .skip(start)
+                .take(FOLDER_LIST_RECORDS)
+                .flat_map(|child| record(child).encode())
+                .collect())
+        }
+        OBJECT_OP_REMOVE => {
+            store
+                .remove(folder, utf8(payload)?)
+                .map_err(folder_status)?;
+            commit(store)?;
+            Ok(Vec::new())
+        }
+        OBJECT_OP_RENAME => {
+            let (from, to) = decode_rename(payload).map_err(name_status)?;
+            let root = resolve_folder_directory(store, request.directory)
+                .ok_or(OBJECT_STATUS_NOT_FOUND)?;
+            let target = reach(store, request.directory, root, request.offset)
+                .ok_or(OBJECT_STATUS_NOT_FOUND)?;
+            store
+                .rename(folder, utf8(from)?, target, utf8(to)?)
+                .map_err(folder_status)?;
+            commit(store)?;
+            Ok(Vec::new())
+        }
+        OBJECT_OP_OPEN_FOLDER => {
+            let opened = record_of(store, folder).ok_or(OBJECT_STATUS_NOT_FOUND)?;
+            if !opened.is_folder() {
+                return Err(OBJECT_STATUS_NOT_A_FOLDER);
+            }
+            Ok(opened.encode().to_vec())
+        }
+        _ => Err(OBJECT_STATUS_STORE_ERROR),
+    }
+}
 
 /// `OBJECT_STATUS_STALE` when the request's capability is bound to an object epoch and the
 /// object it names is gone, or now has another epoch: a capability to a deleted object never
@@ -109,6 +334,25 @@ pub fn serve<D: BlockDevice>(
     payload: &[u8],
     budget: u64,
 ) -> (u64, Option<Vec<u8>>) {
+    let target = match admitted_object(store, request) {
+        Ok(target) => target,
+        Err(status) => return (status, None),
+    };
+    if is_folder_op(request.op) {
+        return match serve_folder(store, request, target, payload) {
+            Ok(bytes) => (OBJECT_STATUS_OK, Some(bytes)),
+            Err(status) => (status, None),
+        };
+    }
+    // A folder holds no bytes (#509); a commit through its capability is a commit.
+    if request.op != OBJECT_OP_COMMIT && kind_of(store, target) == Some(ObjectKind::Folder) {
+        return (OBJECT_STATUS_IS_A_FOLDER, None);
+    }
+    let resolved = ObjectServiceRequest {
+        object_id: target,
+        ..*request
+    };
+    let request = &resolved;
     if let Some(status) = stale_status(store, request) {
         return (status, None);
     }
@@ -187,9 +431,10 @@ pub fn serve_recorded<D: BlockDevice>(
     now_ms: u64,
     mut report: impl FnMut(u64, FileAccess, u64),
 ) -> (u64, Option<Vec<u8>>) {
-    let accesses = accesses_of(store, request, payload);
+    let mut accesses = accesses_of(store, request, payload);
     let served = serve(store, request, payload, budget);
     if served.0 == OBJECT_STATUS_OK {
+        accesses.extend(created_access(store, request, served.1.as_deref()));
         for (object, mode) in accesses {
             match ledger.note(request.app, object, request.directory, mode, now_ms) {
                 Noted::First => report(object, mode, 1),
@@ -760,6 +1005,460 @@ mod app_state_tests {
                 &[]
             ),
             OBJECT_STATUS_OK
+        );
+    }
+}
+
+#[cfg(test)]
+mod folder_tests {
+    use super::*;
+    use clean_slate_block::fake::FakeBlockDevice;
+    use clean_slate_block::{BlockDeviceId, BlockGeometry};
+    use clean_slate_native_abi::directory::{FOLDER_ID_BASE, STORAGE_PROBE_FOLDER_ID};
+    use clean_slate_native_abi::object::{encode_rename, FOLDER_RECORD_BYTES};
+
+    const BUDGET: u64 = 64 * 1024;
+    const PROBE: u64 = STORAGE_PROBE_FOLDER_ID;
+
+    fn store() -> ObjectStore<FakeBlockDevice> {
+        let geometry = BlockGeometry::new(BlockDeviceId::new(23), 512, 1024, 8, false).unwrap();
+        let mut store = ObjectStore::format(FakeBlockDevice::new(geometry).unwrap()).unwrap();
+        assert_eq!(
+            ensure_folder_directories(&mut store),
+            Ok(FOLDER_DIRECTORIES.len())
+        );
+        store
+    }
+
+    fn reboot(store: ObjectStore<FakeBlockDevice>) -> ObjectStore<FakeBlockDevice> {
+        let device = store.into_inner();
+        let rebooted =
+            FakeBlockDevice::from_durable_bytes(device.geometry(), device.durable_bytes()).unwrap();
+        ObjectStore::mount(rebooted).unwrap()
+    }
+
+    /// Serves `op` on `object` through `directory`'s capability.
+    fn run(
+        store: &mut ObjectStore<FakeBlockDevice>,
+        directory: u64,
+        op: u64,
+        object: u64,
+        offset: u64,
+        payload: &[u8],
+    ) -> (u64, Option<Vec<u8>>) {
+        let mut request = ObjectServiceRequest::new(1, op, object, payload.len() as u64);
+        request.offset = offset;
+        request.directory = directory;
+        request.payload[..payload.len()].copy_from_slice(payload);
+        let body = if op == OBJECT_OP_READ_AT {
+            &[][..]
+        } else {
+            payload
+        };
+        serve(store, &request, body, BUDGET)
+    }
+
+    fn one(reply: (u64, Option<Vec<u8>>)) -> FolderRecord {
+        assert_eq!(reply.0, OBJECT_STATUS_OK, "{reply:?}");
+        FolderRecord::decode(&reply.1.unwrap()).unwrap()
+    }
+
+    fn names(reply: (u64, Option<Vec<u8>>)) -> Vec<Vec<u8>> {
+        assert_eq!(reply.0, OBJECT_STATUS_OK);
+        reply
+            .1
+            .unwrap()
+            .chunks(FOLDER_RECORD_BYTES)
+            .map(|bytes| FolderRecord::decode(bytes).unwrap().name().to_vec())
+            .collect()
+    }
+
+    #[test]
+    fn fixed_folders_are_created_once() {
+        let mut store = store();
+        let probe = resolve_folder_directory(&store, PROBE).unwrap();
+        assert!(is_tree_id(probe));
+        let generation = store.committed_generation();
+        assert_eq!(ensure_folder_directories(&mut store), Ok(0));
+        assert_eq!(store.committed_generation(), generation);
+        let store = reboot(store);
+        assert_eq!(resolve_folder_directory(&store, PROBE), Some(probe));
+        // A folder handle resolves to itself; a missing id or a table directory to nothing.
+        assert_eq!(resolve_folder_directory(&store, probe), Some(probe));
+        assert_eq!(resolve_folder_directory(&store, probe + 99), None);
+        assert_eq!(resolve_folder_directory(&store, 0x004E_0000), None);
+    }
+
+    /// #509: an app holding a folder creates a subfolder, moves a file into it, lists it and
+    /// reads the file back, across a reboot.
+    #[test]
+    fn a_file_moves_into_a_new_subfolder_and_reads_back_after_a_reboot() {
+        let mut store = store();
+        let file = one(run(
+            &mut store,
+            PROBE,
+            OBJECT_OP_CREATE_FILE,
+            PROBE,
+            0,
+            b"letter.txt",
+        ));
+        assert_eq!((file.kind, file.len), (FolderEntryKind::File, 0));
+        assert_eq!(
+            run(
+                &mut store,
+                PROBE,
+                OBJECT_OP_WRITE_AT,
+                file.id,
+                0,
+                b"Dear Sir"
+            )
+            .0,
+            OBJECT_STATUS_OK
+        );
+        assert_eq!(
+            run(&mut store, PROBE, OBJECT_OP_COMMIT, PROBE, 0, &[]).0,
+            OBJECT_STATUS_OK
+        );
+        let drafts = one(run(
+            &mut store,
+            PROBE,
+            OBJECT_OP_CREATE_FOLDER,
+            PROBE,
+            0,
+            b"drafts",
+        ));
+        assert!(drafts.is_folder());
+        let (rename, len) = encode_rename(b"letter.txt", b"letter.txt").unwrap();
+        assert_eq!(
+            run(
+                &mut store,
+                PROBE,
+                OBJECT_OP_RENAME,
+                PROBE,
+                drafts.id,
+                &rename[..len]
+            )
+            .0,
+            OBJECT_STATUS_OK
+        );
+        let mut store = reboot(store);
+        assert_eq!(
+            names(run(&mut store, PROBE, OBJECT_OP_LIST, PROBE, 0, &[])),
+            [b"drafts"]
+        );
+        assert_eq!(
+            names(run(&mut store, PROBE, OBJECT_OP_LIST, drafts.id, 0, &[])),
+            [b"letter.txt"]
+        );
+        let moved = one(run(
+            &mut store,
+            PROBE,
+            OBJECT_OP_LOOKUP,
+            drafts.id,
+            0,
+            b"letter.txt",
+        ));
+        assert_eq!((moved.id, moved.len), (file.id, 8));
+        let mut read = ObjectServiceRequest::new(1, OBJECT_OP_READ_AT, moved.id, 512);
+        read.directory = PROBE;
+        assert_eq!(
+            serve(&mut store, &read, &[], BUDGET),
+            (OBJECT_STATUS_OK, Some(b"Dear Sir".to_vec()))
+        );
+    }
+
+    #[test]
+    fn listing_pages_through_a_large_folder() {
+        let mut store = store();
+        for index in 0..19u8 {
+            let name = [b'a' + index];
+            one(run(
+                &mut store,
+                PROBE,
+                OBJECT_OP_CREATE_FILE,
+                PROBE,
+                0,
+                &name,
+            ));
+        }
+        let mut seen = Vec::new();
+        let mut cursor = 0;
+        loop {
+            let page = names(run(&mut store, PROBE, OBJECT_OP_LIST, PROBE, cursor, &[]));
+            cursor += page.len() as u64;
+            let last = page.len() < FOLDER_LIST_RECORDS;
+            seen.extend(page);
+            if last {
+                break;
+            }
+        }
+        assert_eq!(seen.len(), 19);
+        assert_eq!(seen[18], b"s");
+    }
+
+    #[test]
+    fn folder_op_failures_have_their_statuses() {
+        let mut store = store();
+        let docs = one(run(
+            &mut store,
+            PROBE,
+            OBJECT_OP_CREATE_FOLDER,
+            PROBE,
+            0,
+            b"docs",
+        ));
+        one(run(
+            &mut store,
+            PROBE,
+            OBJECT_OP_CREATE_FILE,
+            docs.id,
+            0,
+            b"a",
+        ));
+        let file = one(run(
+            &mut store,
+            PROBE,
+            OBJECT_OP_CREATE_FILE,
+            PROBE,
+            0,
+            b"plain",
+        ));
+        for (op, object, payload, status) in [
+            (
+                OBJECT_OP_CREATE_FILE,
+                PROBE,
+                &b"docs"[..],
+                OBJECT_STATUS_NAME_TAKEN,
+            ),
+            (OBJECT_OP_REMOVE, PROBE, b"docs", OBJECT_STATUS_NOT_EMPTY),
+            (OBJECT_OP_LOOKUP, PROBE, b"missing", OBJECT_STATUS_NOT_FOUND),
+            (OBJECT_OP_LOOKUP, PROBE, b"..", OBJECT_STATUS_BAD_NAME),
+            (OBJECT_OP_LIST, file.id, b"", OBJECT_STATUS_NOT_A_FOLDER),
+            (
+                OBJECT_OP_OPEN_FOLDER,
+                file.id,
+                b"",
+                OBJECT_STATUS_NOT_A_FOLDER,
+            ),
+            (
+                OBJECT_OP_WRITE_AT,
+                docs.id,
+                b"bytes",
+                OBJECT_STATUS_IS_A_FOLDER,
+            ),
+            (OBJECT_OP_READ_AT, docs.id, b"", OBJECT_STATUS_IS_A_FOLDER),
+            (
+                OBJECT_OP_CREATE_FILE,
+                PROBE,
+                &[b'n'; 33][..],
+                OBJECT_STATUS_NAME_TOO_LONG,
+            ),
+        ] {
+            assert_eq!(
+                run(&mut store, PROBE, op, object, 0, payload).0,
+                status,
+                "op {op}"
+            );
+        }
+        // A folder never moves into its own subtree.
+        let (rename, len) = encode_rename(b"docs", b"docs").unwrap();
+        assert_eq!(
+            run(
+                &mut store,
+                PROBE,
+                OBJECT_OP_RENAME,
+                PROBE,
+                docs.id,
+                &rename[..len]
+            )
+            .0,
+            OBJECT_STATUS_REFUSED
+        );
+        // An empty folder and a file are removed.
+        for (folder, name) in [(docs.id, &b"a"[..]), (PROBE, b"docs"), (PROBE, b"plain")] {
+            assert_eq!(
+                run(&mut store, PROBE, OBJECT_OP_REMOVE, folder, 0, name).0,
+                OBJECT_STATUS_OK
+            );
+        }
+        assert_eq!(
+            run(&mut store, PROBE, OBJECT_OP_LIST, PROBE, 0, &[]),
+            (OBJECT_STATUS_OK, Some(Vec::new()))
+        );
+        // The removed file's id is gone with it.
+        assert_eq!(
+            run(&mut store, PROBE, OBJECT_OP_WRITE_AT, file.id, 0, b"x").0,
+            OBJECT_STATUS_NOT_FOUND
+        );
+    }
+
+    /// #509: a subfolder's capability reaches its subtree and nothing else: not its parent,
+    /// not a sibling or anything in one, not the store's root, and a move out of it fails.
+    #[test]
+    fn a_subfolder_handle_reaches_neither_its_parent_nor_its_siblings() {
+        let mut store = store();
+        let probe = resolve_folder_directory(&store, PROBE).unwrap();
+        let a = one(run(
+            &mut store,
+            PROBE,
+            OBJECT_OP_CREATE_FOLDER,
+            PROBE,
+            0,
+            b"a",
+        ));
+        let b = one(run(
+            &mut store,
+            PROBE,
+            OBJECT_OP_CREATE_FOLDER,
+            PROBE,
+            0,
+            b"b",
+        ));
+        let in_a = one(run(
+            &mut store,
+            PROBE,
+            OBJECT_OP_CREATE_FILE,
+            a.id,
+            0,
+            b"mine",
+        ));
+        let in_b = one(run(
+            &mut store,
+            PROBE,
+            OBJECT_OP_CREATE_FILE,
+            b.id,
+            0,
+            b"theirs",
+        ));
+        let beside = one(run(
+            &mut store,
+            PROBE,
+            OBJECT_OP_CREATE_FILE,
+            PROBE,
+            0,
+            b"beside",
+        ));
+        let opened = one(run(&mut store, PROBE, OBJECT_OP_OPEN_FOLDER, a.id, 0, &[]));
+        assert_eq!(opened.id, a.id);
+        // The opened handle's directory is `a` itself.
+        let handle = a.id;
+        assert_eq!(
+            names(run(&mut store, handle, OBJECT_OP_LIST, handle, 0, &[])),
+            [b"mine"]
+        );
+        assert_eq!(
+            run(&mut store, handle, OBJECT_OP_WRITE_AT, in_a.id, 0, b"ok").0,
+            OBJECT_STATUS_OK
+        );
+        for object in [
+            probe,
+            b.id,
+            in_b.id,
+            beside.id,
+            FOLDER_ID_BASE,
+            PROBE,
+            PROBE + 1,
+        ] {
+            for (op, payload) in [
+                (OBJECT_OP_LIST, &b""[..]),
+                (OBJECT_OP_LOOKUP, b"b"),
+                (OBJECT_OP_CREATE_FILE, b"planted"),
+                (OBJECT_OP_OPEN_FOLDER, b""),
+                (OBJECT_OP_READ_AT, b""),
+                (OBJECT_OP_WRITE_AT, b"x"),
+                (OBJECT_OP_TRUNCATE, b""),
+                (OBJECT_OP_DELETE, b""),
+            ] {
+                assert_eq!(
+                    run(&mut store, handle, op, object, 0, payload).0,
+                    OBJECT_STATUS_NOT_FOUND,
+                    "op {op} on {object:#x}"
+                );
+            }
+        }
+        // A move to the parent or a sibling is refused, and the file stays.
+        let (rename, len) = encode_rename(b"mine", b"mine").unwrap();
+        for to in [probe, b.id, PROBE] {
+            assert_eq!(
+                run(
+                    &mut store,
+                    handle,
+                    OBJECT_OP_RENAME,
+                    handle,
+                    to,
+                    &rename[..len]
+                )
+                .0,
+                OBJECT_STATUS_NOT_FOUND
+            );
+        }
+        assert_eq!(
+            one(run(
+                &mut store,
+                handle,
+                OBJECT_OP_LOOKUP,
+                handle,
+                0,
+                b"mine"
+            ))
+            .id,
+            in_a.id
+        );
+        assert!(store.lookup(b.id, "planted").is_err());
+        assert!(store.lookup(probe, "planted").is_err());
+        // The parent's capability still reaches everything.
+        assert_eq!(
+            names(run(&mut store, PROBE, OBJECT_OP_LIST, b.id, 0, &[])),
+            [b"theirs"]
+        );
+    }
+
+    /// #509: store ids are reached through a folder directory and nothing else, and no folder
+    /// op runs through a table directory, an object capability or a missing directory.
+    #[test]
+    fn store_ids_and_folder_ops_need_a_folder_directory() {
+        let mut store = store();
+        let file = one(run(
+            &mut store,
+            PROBE,
+            OBJECT_OP_CREATE_FILE,
+            PROBE,
+            0,
+            b"f",
+        ));
+        for directory in [OBJECT_NO_DIRECTORY, 0x004E_0000, 0x004D_0000] {
+            assert_eq!(
+                run(&mut store, directory, OBJECT_OP_WRITE_AT, file.id, 0, b"x").0,
+                OBJECT_STATUS_NOT_FOUND
+            );
+            assert_eq!(
+                run(&mut store, directory, OBJECT_OP_LIST, directory, 0, &[]).0,
+                OBJECT_STATUS_NOT_FOUND
+            );
+            assert_eq!(
+                run(
+                    &mut store,
+                    directory,
+                    OBJECT_OP_CREATE_FILE,
+                    directory,
+                    0,
+                    b"g"
+                )
+                .0,
+                OBJECT_STATUS_NOT_FOUND
+            );
+        }
+        // A folder directory reaches no fixed id either.
+        assert_eq!(
+            run(&mut store, PROBE, OBJECT_OP_WRITE_AT, 0x004E_0001, 0, b"x").0,
+            OBJECT_STATUS_NOT_FOUND
+        );
+        assert_eq!(store.object_len(0x004E_0001), Err(StoreError::NotFound));
+        // A folder directory whose folder is missing reaches nothing.
+        let missing = FOLDER_ID_BASE + 999;
+        assert_eq!(
+            run(&mut store, missing, OBJECT_OP_LIST, missing, 0, &[]).0,
+            OBJECT_STATUS_NOT_FOUND
         );
     }
 }

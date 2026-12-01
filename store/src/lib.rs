@@ -101,6 +101,9 @@ pub const LEGACY_STORE_VERSION: u16 = 3;
 /// `TREE_ID_BASE + epoch`, so such an id is never reused, and an object outside them is never
 /// created there. [`ROOT_FOLDER_ID`] is the first.
 pub const TREE_ID_BASE: u64 = 1 << 63;
+// The wire's names for the store's ids and names (#509).
+const _: () = assert!(TREE_ID_BASE == clean_slate_native_abi::directory::FOLDER_ID_BASE);
+const _: () = assert!(MAX_OBJECT_NAME_BYTES == clean_slate_native_abi::object::FOLDER_NAME_MAX);
 /// The root folder. It is implicit: it has no table entry and cannot be renamed or removed.
 /// Every object created by id ([`ObjectStore::write_object`] and the offset writes) lives in it.
 pub const ROOT_FOLDER_ID: u64 = TREE_ID_BASE;

@@ -35,7 +35,9 @@ use clean_slate_service_fixtures::{
 };
 use clean_slate_store::access::AccessLedger;
 use clean_slate_store::heap::FreeListHeap;
-use clean_slate_store::service::{flush_on_stop, serve_recorded, StopFlush};
+use clean_slate_store::service::{
+    ensure_folder_directories, flush_on_stop, serve_recorded, StopFlush,
+};
 use clean_slate_store::{ObjectStore, OpenError, Opened, StoreError};
 use core::alloc::{GlobalAlloc, Layout};
 use core::ptr;
@@ -71,7 +73,7 @@ static ALLOCATOR: ServiceAllocator =
 
 /// The heap in the image, used when the kernel mapped none (every mode but the object
 /// service). The image, this heap included, must fit `STORAGE_SERVICE_MAX_CODE_PAGES`
-/// (64 pages) in the kernel.
+/// (72 pages) in the kernel.
 const HEAP_BYTES: usize = 128 * 1024;
 static mut HEAP: [u8; HEAP_BYTES] = [0; HEAP_BYTES];
 
@@ -193,6 +195,8 @@ fn run_object_service(bootstrap: &mut StorageServiceBootstrap) -> Result<u64, u6
     let (mut store, opened) = open_store(bootstrap)?;
     let formatted = opened == Opened::Formatted;
     bootstrap.mounted_generation = store.committed_generation();
+    // The fixed-id folders exist before the first request names one (#509).
+    ensure_folder_directories(&mut store).map_err(store_error_code)?;
     // Ready once the store is mounted or formatted. A refusal (no supervised instance, or
     // already reported) changes nothing in the kernel, so the service serves either way.
     raw_syscall(

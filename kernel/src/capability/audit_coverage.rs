@@ -186,6 +186,8 @@ const COVERAGE: &[(&str, &str, Coverage)] = &[
         "rollback_installed_capability",
         Records,
     ),
+    // #509: a folder handle is recorded as a delegation to the caller itself.
+    ("capability/object.rs", "mint_folder", Records),
     (
         "capability/process_control.rs",
         "target_for_denied_log",

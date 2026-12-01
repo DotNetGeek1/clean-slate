@@ -5,11 +5,15 @@ use clean_slate_capability::syscall_abi::{
 };
 
 use clean_slate_capability::{
-    AccessRecord, AuditEvent, CapabilityError, CapabilityHandle, CapabilityState, HolderId,
-    ResourceClass, ResourceRef, Rights,
+    AccessRecord, AuditEvent, AuditKind, CapabilityError, CapabilityHandle, CapabilityRecord,
+    CapabilityState, CapabilityTable, HolderId, Provenance, ResourceClass, ResourceRef, Rights,
 };
 use clean_slate_native_abi::directory;
-use clean_slate_native_abi::object::FileAccess;
+use clean_slate_native_abi::object::{
+    folder_op_writes, is_folder_op, FileAccess, FolderRecord, FOLDER_RECORD_BYTES,
+    OBJECT_OP_CREATE_FILE, OBJECT_OP_CREATE_FOLDER, OBJECT_OP_LIST, OBJECT_OP_LOOKUP,
+    OBJECT_OP_OPEN_FOLDER, OBJECT_OP_REMOVE, OBJECT_OP_RENAME,
+};
 use clean_slate_native_abi::status::STATUS_ETIMEDOUT;
 use clean_slate_native_abi::SharedBufferId;
 use clean_slate_service_fixtures::{
@@ -75,6 +79,25 @@ struct ObjectRequestSlot {
     app: u64,
     /// The directory whose capability authorised the request, or [`OBJECT_NO_DIRECTORY`].
     directory: u64,
+    /// An `OPEN_FOLDER` request's parent capability and the rights asked for (#509): the
+    /// poll that finds it done gives the caller a handle on the folder.
+    open: Option<OpenFolder>,
+}
+
+/// What an `OPEN_FOLDER` request mints from (#509): the caller's capability it came through
+/// (raw handle and its resource id, checked again at the poll) and the rights it asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OpenFolder {
+    pub parent: u64,
+    pub parent_resource: u64,
+    pub requested: Rights,
+}
+
+/// A done `OPEN_FOLDER` request the storage service served: what to mint, and on which folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OpenedFolder {
+    pub open: OpenFolder,
+    pub folder: u64,
 }
 
 /// What the kernel knows about an in-service request a file access record names (#409).
@@ -112,6 +135,7 @@ impl ObjectRequestSlot {
             buffer: None,
             app: 0,
             directory: OBJECT_NO_DIRECTORY,
+            open: None,
         }
     }
 }
@@ -244,6 +268,37 @@ impl ObjectRequestQueue {
         }
     }
 
+    /// Marks `request_id` as an `OPEN_FOLDER` through `open`'s capability (#509).
+    pub fn set_open(&mut self, request_id: u64, open: OpenFolder) {
+        if let Some(slot) = self
+            .slots
+            .iter_mut()
+            .find(|slot| slot.request_id == request_id)
+        {
+            slot.open = Some(open);
+        }
+    }
+
+    /// `client`'s done `OPEN_FOLDER` request `request_id`, when the storage service served it
+    /// and its record names the folder the request named (#509). The service confirms the
+    /// folder is within the capability's directory by serving the request; the kernel mints
+    /// only on the folder the caller named, and only on a store id.
+    pub fn done_open(&self, client: HolderId, request_id: u64) -> Option<OpenedFolder> {
+        let slot = self.slots.iter().find(|slot| {
+            slot.request_id == request_id && slot.client == client && slot.state == SlotState::Done
+        })?;
+        let open = slot.open?;
+        if slot.status != 0 || slot.len < FOLDER_RECORD_BYTES {
+            return None;
+        }
+        let record = FolderRecord::decode(&slot.payload[..FOLDER_RECORD_BYTES])?;
+        (record.is_folder() && record.id == slot.object_id && directory::is_tree_id(record.id))
+            .then_some(OpenedFolder {
+                open,
+                folder: record.id,
+            })
+    }
+
     /// Whether the storage service may record a `mode` access of `object` for the in-service
     /// request `request_id` (`OBJECT_SUBOP_RECORD_ACCESS`), and the facts the record carries.
     /// Only requests through a ledgered directory's capability are recorded. The object is
@@ -260,7 +315,20 @@ impl ObjectRequestQueue {
             .slots
             .iter()
             .find(|slot| slot.request_id == request_id && slot.state == SlotState::InService)?;
-        if slot.directory == OBJECT_NO_DIRECTORY || !directory::is_ledgered(slot.directory) {
+        if slot.directory == OBJECT_NO_DIRECTORY {
+            return None;
+        }
+        let facts = AccessFacts {
+            client: slot.client,
+            app: slot.app,
+            directory: slot.directory,
+        };
+        if directory::is_folder_directory(slot.directory) {
+            // #509: the storage service knows which folders are a user's and which child a
+            // folder op touched; it may name a store id only, in the mode the op has.
+            return folder_access_fits(slot.op, slot.object_id, object, mode).then_some(facts);
+        }
+        if !directory::is_ledgered(slot.directory) {
             return None;
         }
         let own = object == slot.object_id
@@ -272,11 +340,7 @@ impl ObjectRequestQueue {
                 mode,
                 FileAccess::Create | FileAccess::Delete | FileAccess::Rename
             );
-        (own || by_table).then_some(AccessFacts {
-            client: slot.client,
-            app: slot.app,
-            directory: slot.directory,
-        })
+        (own || by_table).then_some(facts)
     }
 
     pub fn poll(
@@ -495,12 +559,111 @@ pub(crate) fn object_request_wait_key(request_id: u64) -> WaitKey {
 
 /// The right an object op needs. Deleting, truncating or committing an object needs
 /// `WRITE`, like changing its bytes.
+/// A folder op (#509) needs `DIRECTORY` as well: `WRITE` to change the tree, `READ` to look.
 fn required_rights(op: u64) -> Option<Rights> {
     match op {
         OBJECT_OP_READ | OBJECT_OP_READ_AT => Some(Rights::READ),
         OBJECT_OP_WRITE | OBJECT_OP_DELETE | OBJECT_OP_WRITE_AT | OBJECT_OP_TRUNCATE
         | OBJECT_OP_COMMIT => Some(Rights::WRITE),
+        op if folder_op_writes(op) => Some(Rights::WRITE.union(Rights::DIRECTORY)),
+        op if is_folder_op(op) => Some(Rights::READ.union(Rights::DIRECTORY)),
         _ => None,
+    }
+}
+
+/// Whether a record the storage service makes for a request through a folder directory fits
+/// it (#509): a store id, in the mode the op has; a byte op's record names its own object.
+fn folder_access_fits(op: u64, request_object: u64, object: u64, mode: FileAccess) -> bool {
+    if !directory::is_tree_id(object) {
+        return false;
+    }
+    match op {
+        OBJECT_OP_CREATE_FOLDER | OBJECT_OP_CREATE_FILE => mode == FileAccess::Create,
+        OBJECT_OP_REMOVE => mode == FileAccess::Delete,
+        OBJECT_OP_RENAME => mode == FileAccess::Rename,
+        OBJECT_OP_LIST | OBJECT_OP_LOOKUP | OBJECT_OP_OPEN_FOLDER => mode == FileAccess::Read,
+        _ => object == request_object,
+    }
+}
+
+/// The rights of a folder handle minted from a parent capability with `parent` rights for a
+/// caller asking for `requested` (empty: all the parent has) (#509): `READ`, `WRITE` and
+/// `DELEGATE` only as the parent has them, and always `DIRECTORY`.
+pub(crate) fn folder_handle_rights(parent: Rights, requested: Rights) -> Rights {
+    let wanted = if requested == Rights::empty() {
+        parent
+    } else {
+        requested
+    };
+    wanted
+        .attenuate(parent)
+        .attenuate(Rights::READ.union(Rights::WRITE).union(Rights::DELEGATE))
+        .union(Rights::DIRECTORY)
+}
+
+/// Installs `holder`'s handle on store folder `opened.folder` (#509): a child of the capability
+/// the `OPEN_FOLDER` request came through, which must still be `holder`'s, still carry `READ |
+/// DIRECTORY` and still name the same folder directory. The holder's quota and the delegation
+/// depth bound it like any child.
+pub(crate) fn mint_folder_in<const N: usize>(
+    table: &mut CapabilityTable<N>,
+    holder: HolderId,
+    opened: OpenedFolder,
+) -> Result<CapabilityHandle, CapabilityError> {
+    if !directory::is_tree_id(opened.folder) {
+        return Err(CapabilityError::WrongResource);
+    }
+    let parent_handle = CapabilityHandle::decode(opened.open.parent)?;
+    let parent = table.authorize_class(
+        holder,
+        parent_handle,
+        ResourceClass::PersistentObject,
+        Rights::READ.union(Rights::DIRECTORY),
+    )?;
+    if parent.resource.id != opened.open.parent_resource
+        || !directory::is_folder_directory(parent.resource.id)
+    {
+        return Err(CapabilityError::WrongResource);
+    }
+    let provenance = Provenance::child_of(parent_handle, &parent.provenance)?;
+    table.install(CapabilityRecord {
+        state: CapabilityState::Live,
+        holder,
+        resource: ResourceRef::object(opened.folder),
+        rights: folder_handle_rights(parent.rights, opened.open.requested),
+        provenance,
+        generation: 0,
+    })
+}
+
+/// [`mint_folder_in`] on the kernel's table, audited as a delegation to the caller itself.
+fn mint_folder(holder: HolderId, opened: OpenedFolder) -> u64 {
+    let table = unsafe { capability_space_mut() };
+    let result = mint_folder_in(table, holder, opened);
+    let rights = with_capability_space(|table| {
+        result
+            .as_ref()
+            .ok()
+            .and_then(|handle| table.record(*handle).ok())
+            .map_or(Rights::empty(), |record| record.rights)
+    });
+    super::audit::record(
+        AuditEvent::new(
+            AuditKind::Delegate,
+            holder,
+            ResourceRef::object(opened.folder),
+            rights,
+        )
+        .with_subject(holder)
+        .with_handle(*result.as_ref().unwrap_or(&CapabilityHandle::INVALID))
+        .with_result(result.map(|_| ())),
+    );
+    match result {
+        Ok(handle) => {
+            log_grant(holder, opened.folder, rights);
+            handle.encode()
+        }
+        Err(error) => error.syscall_status(),
     }
 }
 
@@ -755,10 +918,6 @@ fn log_allowed(holder: HolderId, object_id: u64, op: u64) {
     ));
 }
 
-#[cfg_attr(
-    not(any(feature = "m6-object-self-test", feature = "m6-capabilities-self-test")),
-    allow(dead_code)
-)] // Launch-policy API; exercised by M6 self-tests and the M6.8 integration path.
 fn log_grant(holder: HolderId, object_id: u64, rights: Rights) {
     let mut names = super::RightsNameBuf {
         bytes: [0; 64],
@@ -844,6 +1003,7 @@ fn authorize_object_op(
     raw_handle: u64,
     object_id: u64,
     op: u64,
+    offset: u64,
 ) -> Result<(u64, u64), CapabilityError> {
     let holder = current_holder().map_err(|_| CapabilityError::UnauthorizedHolder)?;
     let required = required_rights(op).ok_or(CapabilityError::InvalidHandle)?;
@@ -853,7 +1013,9 @@ fn authorize_object_op(
     } else {
         OBJECT_NO_DIRECTORY
     };
-    let epoch = match object_epoch(record.resource, record.rights, object_id) {
+    let epoch = match object_epoch(record.resource, record.rights, object_id)
+        .and_then(|epoch| folder_op_target(record.resource, op, offset).map(|()| epoch))
+    {
         Ok(epoch) => epoch,
         Err(error) => {
             if directory != OBJECT_NO_DIRECTORY && directory::is_ledgered(directory) {
@@ -914,18 +1076,44 @@ fn set_request_origin(request_id: u64, holder: HolderId, directory: u64) {
 /// `rights` that passed the op's rights check: the capability's own epoch for its object,
 /// unbound for an object the directory it names with `DIRECTORY` covers, and `WrongResource`
 /// for anything else.
+///
+/// A folder directory's capability (#509) covers no fixed id; a store id
+/// ([`directory::is_tree_id`]) under it goes to the storage service unbound, with the
+/// capability's directory attested, and the service refuses one outside that folder. The
+/// kernel never takes a directory from the caller: it is the capability's own resource.
 fn object_epoch(
     resource: ResourceRef,
     rights: Rights,
     object_id: u64,
 ) -> Result<u64, CapabilityError> {
+    let reached = if directory::is_folder_directory(resource.id) {
+        directory::is_tree_id(object_id)
+    } else {
+        directory::covers(resource.id, object_id)
+    };
     if resource.id == object_id {
         Ok(resource.instance_generation)
-    } else if rights.contains(Rights::DIRECTORY) && directory::covers(resource.id, object_id) {
+    } else if rights.contains(Rights::DIRECTORY) && reached {
         Ok(clean_slate_service_fixtures::OBJECT_EPOCH_UNBOUND)
     } else {
         Err(CapabilityError::WrongResource)
     }
+}
+
+/// A folder op (#509) runs only under a folder directory's capability, and a rename's target
+/// folder (`offset`) is the capability's own folder or a store id, which the storage service
+/// checks is within it.
+fn folder_op_target(resource: ResourceRef, op: u64, offset: u64) -> Result<(), CapabilityError> {
+    if !is_folder_op(op) {
+        return Ok(());
+    }
+    if !directory::is_folder_directory(resource.id) {
+        return Err(CapabilityError::WrongResource);
+    }
+    if op == OBJECT_OP_RENAME && offset != resource.id && !directory::is_tree_id(offset) {
+        return Err(CapabilityError::WrongResource);
+    }
+    Ok(())
 }
 
 fn authorize_service_role(raw_handle: u64) -> Result<(), CapabilityError> {
@@ -990,7 +1178,7 @@ fn handle_submit(frame: &mut SyscallContext) {
             return;
         }
     };
-    let (epoch, directory) = match authorize_object_op(raw_handle, object_id, op) {
+    let (epoch, directory) = match authorize_object_op(raw_handle, object_id, op, 0) {
         Ok(authorized) => authorized,
         Err(error) => {
             log_deny(holder, object_id, op, error);
@@ -1044,14 +1232,30 @@ fn handle_submit_at(frame: &mut SyscallContext) {
             return;
         }
     };
-    let (epoch, directory) = match authorize_object_op(raw_handle, submit.object_id, submit.op) {
-        Ok(authorized) => authorized,
-        Err(error) => {
-            log_deny(holder, submit.object_id, submit.op, error);
-            frame.rax = error.syscall_status();
-            return;
+    // #509: an `OPEN_FOLDER` asks for rights in `offset`.
+    let open = if submit.op == OBJECT_OP_OPEN_FOLDER {
+        match u32::try_from(submit.offset)
+            .ok()
+            .and_then(Rights::from_bits)
+        {
+            Some(requested) => Some(requested),
+            None => {
+                frame.rax = SYSCALL_EINVAL;
+                return;
+            }
         }
+    } else {
+        None
     };
+    let (epoch, directory) =
+        match authorize_object_op(raw_handle, submit.object_id, submit.op, submit.offset) {
+            Ok(authorized) => authorized,
+            Err(error) => {
+                log_deny(holder, submit.object_id, submit.op, error);
+                frame.rax = error.syscall_status();
+                return;
+            }
+        };
     if submit.buffer != 0 {
         frame.rax = submit_staged(holder, &submit, epoch);
         if !clean_slate_native_abi::status::is_status(frame.rax) {
@@ -1074,6 +1278,16 @@ fn handle_submit_at(frame: &mut SyscallContext) {
     ) {
         Ok(request_id) => {
             set_request_origin(request_id, holder, directory);
+            if let Some(requested) = open {
+                queue_mut().set_open(
+                    request_id,
+                    OpenFolder {
+                        parent: raw_handle,
+                        parent_resource: directory,
+                        requested,
+                    },
+                );
+            }
             frame.rax = request_id;
         }
         Err(error) => frame.rax = error.syscall_status(),
@@ -1118,11 +1332,11 @@ fn submit_staged(holder: HolderId, submit: &ObjectSubmitAt, epoch: u64) -> u64 {
 }
 
 /// The request length queued for a decoded `SUBMIT_AT`: the bytes a `READ_AT` asks for or a
-/// `WRITE_AT` carries, 0 for a truncate or a commit.
+/// `WRITE_AT` carries, a folder op's names (#509), 0 for the rest.
 fn queued_len(submit: &ObjectSubmitAt) -> usize {
     match submit.op {
         OBJECT_OP_READ_AT | OBJECT_OP_WRITE_AT => submit.len as usize,
-        _ => 0,
+        _ => submit.payload_len(),
     }
 }
 
@@ -1155,6 +1369,8 @@ fn handle_poll(frame: &mut SyscallContext) {
     };
     let mut scratch = [0u8; OBJECT_MAX_PAYLOAD_BYTES];
     let out = &mut scratch[..len.min(OBJECT_MAX_PAYLOAD_BYTES)];
+    // #509: a served `OPEN_FOLDER` polls as the new handle, its record in the output.
+    let opened = queue_mut().done_open(holder, request_id);
     match queue_mut().poll(holder, request_id, out) {
         Ok(OBJECT_STATUS_PENDING) => {
             if deadline_passed(deadline_ns, monotonic_ns) {
@@ -1166,7 +1382,10 @@ fn handle_poll(frame: &mut SyscallContext) {
         Ok(written) => {
             let copied = &out[..(written as usize).min(out.len())];
             frame.rax = if copied.is_empty() || copy_to_user(frame.r10, copied).is_ok() {
-                written
+                match opened {
+                    Some(opened) => mint_folder(holder, opened),
+                    None => written,
+                }
             } else {
                 SYSCALL_EINVAL
             };
@@ -1939,6 +2158,473 @@ mod tests {
                 )
                 .is_err());
         }
+    }
+
+    const PROBE_FOLDER: u64 = directory::STORAGE_PROBE_FOLDER_ID;
+    const FOLDER_A: u64 = directory::FOLDER_ID_BASE + 5;
+
+    fn grant_folder(
+        table: &mut CapabilityTable<32>,
+        holder: HolderId,
+        id: u64,
+        rights: Rights,
+    ) -> u64 {
+        table
+            .grant(
+                holder,
+                ResourceRef::object(id),
+                rights,
+                Provenance::root(holder),
+            )
+            .unwrap()
+            .encode()
+    }
+
+    fn opening(parent: u64, parent_resource: u64, requested: Rights, folder: u64) -> OpenedFolder {
+        OpenedFolder {
+            open: OpenFolder {
+                parent,
+                parent_resource,
+                requested,
+            },
+            folder,
+        }
+    }
+
+    /// #509: a folder handle is a child of the capability it was opened through: its rights
+    /// never more than the parent's (`DELEGATE` only when the parent has it), always
+    /// `DIRECTORY`, and the holder's quota and the delegation depth bound it.
+    #[test]
+    fn a_folder_handle_is_an_attenuated_child_of_its_parent() {
+        let rwd = Rights::READ.union(Rights::WRITE).union(Rights::DIRECTORY);
+        assert_eq!(folder_handle_rights(rwd, Rights::empty()), rwd);
+        assert_eq!(
+            folder_handle_rights(rwd, Rights::READ),
+            Rights::READ.union(Rights::DIRECTORY)
+        );
+        let read_only = Rights::READ.union(Rights::DIRECTORY);
+        assert_eq!(
+            folder_handle_rights(
+                read_only,
+                Rights::READ.union(Rights::WRITE).union(Rights::DELEGATE)
+            ),
+            read_only
+        );
+        let delegable = rwd.union(Rights::DELEGATE);
+        assert_eq!(folder_handle_rights(delegable, Rights::empty()), delegable);
+        assert_eq!(
+            folder_handle_rights(delegable, Rights::REVOKE.union(Rights::READ)),
+            read_only
+        );
+
+        let mut table = CapabilityTable::<32>::new();
+        let app = HolderId(9);
+        let parent = grant_folder(&mut table, app, PROBE_FOLDER, rwd);
+        let child = mint_folder_in(
+            &mut table,
+            app,
+            opening(parent, PROBE_FOLDER, Rights::READ, FOLDER_A),
+        )
+        .unwrap();
+        let record = table.record(child).unwrap();
+        assert_eq!(record.resource, ResourceRef::object(FOLDER_A));
+        assert_eq!(record.rights, read_only);
+        assert_eq!(
+            record.provenance.parent,
+            Some(CapabilityHandle::decode(parent).unwrap())
+        );
+        assert_eq!(record.holder, app);
+
+        // Only a store folder, through the holder's own live folder-directory capability.
+        for folder in [
+            PROBE_FOLDER,
+            0x004F_0000,
+            directory::FOLDER_ID_BASE,
+            u64::MAX,
+        ] {
+            assert_eq!(
+                mint_folder_in(
+                    &mut table,
+                    app,
+                    opening(parent, PROBE_FOLDER, Rights::empty(), folder)
+                ),
+                Err(CapabilityError::WrongResource),
+                "{folder:#x}"
+            );
+        }
+        assert!(mint_folder_in(
+            &mut table,
+            HolderId(10),
+            opening(parent, PROBE_FOLDER, Rights::empty(), FOLDER_A)
+        )
+        .is_err());
+        assert_eq!(
+            mint_folder_in(
+                &mut table,
+                app,
+                opening(parent, 0x004E_0000, Rights::empty(), FOLDER_A)
+            ),
+            Err(CapabilityError::WrongResource)
+        );
+        let table_directory = grant_folder(&mut table, app, 0x004E_0000, rwd);
+        assert_eq!(
+            mint_folder_in(
+                &mut table,
+                app,
+                opening(table_directory, 0x004E_0000, Rights::empty(), FOLDER_A)
+            ),
+            Err(CapabilityError::WrongResource)
+        );
+        let plain = grant_folder(
+            &mut table,
+            app,
+            PROBE_FOLDER,
+            Rights::READ.union(Rights::WRITE),
+        );
+        assert_eq!(
+            mint_folder_in(
+                &mut table,
+                app,
+                opening(plain, PROBE_FOLDER, Rights::empty(), FOLDER_A)
+            ),
+            Err(CapabilityError::MissingRight)
+        );
+
+        // A handle opened from a folder handle is its child, to the delegation depth.
+        let mut from = child.encode();
+        let mut from_resource = FOLDER_A;
+        let mut depth_refused = false;
+        for step in 1..8u64 {
+            match mint_folder_in(
+                &mut table,
+                app,
+                opening(from, from_resource, Rights::empty(), FOLDER_A + step),
+            ) {
+                Ok(next) => {
+                    from = next.encode();
+                    from_resource = FOLDER_A + step;
+                }
+                Err(error) => {
+                    assert_eq!(error, CapabilityError::DelegationDepthExceeded);
+                    depth_refused = true;
+                    break;
+                }
+            }
+        }
+        assert!(depth_refused);
+
+        // The holder's quota bounds how many it opens.
+        let mut quota_refused = false;
+        for step in 0..clean_slate_capability::HOLDER_SLOT_QUOTA as u64 {
+            if let Err(error) = mint_folder_in(
+                &mut table,
+                app,
+                opening(parent, PROBE_FOLDER, Rights::empty(), FOLDER_A + 100 + step),
+            ) {
+                assert_eq!(error, CapabilityError::QuotaExceeded);
+                quota_refused = true;
+                break;
+            }
+        }
+        assert!(quota_refused);
+    }
+
+    /// #509: the kernel mints only once the storage service served the open, and only on the
+    /// folder the request named, a store folder.
+    #[test]
+    fn an_open_mints_only_the_served_folder_the_request_named() {
+        use clean_slate_native_abi::object::FolderEntryKind;
+        let client = HolderId(3);
+        let open = OpenFolder {
+            parent: 0x77,
+            parent_resource: PROBE_FOLDER,
+            requested: Rights::empty(),
+        };
+        let complete = |status: u64, record: Option<FolderRecord>| {
+            let mut queue = ObjectRequestQueue::new();
+            let request = queue
+                .submit_native_at(client, OBJECT_OP_OPEN_FOLDER, FOLDER_A, 0, 0, &[])
+                .unwrap();
+            queue.set_open(request, open);
+            queue.service_next().unwrap();
+            assert_eq!(queue.done_open(client, request), None, "not done yet");
+            let bytes = record.map_or([0u8; FOLDER_RECORD_BYTES], |record| record.encode());
+            queue.service_complete(request, status, &bytes).unwrap();
+            queue.done_open(client, request)
+        };
+        let folder = |id| FolderRecord::new(id, 5, 0, FolderEntryKind::Folder, b"a");
+        assert_eq!(
+            complete(0, Some(folder(FOLDER_A))),
+            Some(OpenedFolder {
+                open,
+                folder: FOLDER_A
+            })
+        );
+        for (status, record) in [
+            (
+                clean_slate_service_fixtures::OBJECT_STATUS_NOT_FOUND,
+                Some(folder(FOLDER_A)),
+            ),
+            (0, Some(folder(FOLDER_A + 1))),
+            (
+                0,
+                Some(FolderRecord::new(
+                    FOLDER_A,
+                    5,
+                    0,
+                    FolderEntryKind::File,
+                    b"a",
+                )),
+            ),
+            (0, None),
+        ] {
+            assert_eq!(complete(status, record), None, "{status} {record:?}");
+        }
+        // Another holder never sees the request as its own.
+        let mut queue = ObjectRequestQueue::new();
+        let request = queue
+            .submit_native_at(client, OBJECT_OP_OPEN_FOLDER, FOLDER_A, 0, 0, &[])
+            .unwrap();
+        queue.set_open(request, open);
+        queue.service_next().unwrap();
+        queue
+            .service_complete(request, 0, &folder(FOLDER_A).encode())
+            .unwrap();
+        assert_eq!(queue.done_open(HolderId(4), request), None);
+    }
+
+    /// #509: under a folder directory's capability the kernel forwards the capability's own
+    /// id and store ids, never a fixed id; a table directory never forwards a store id; and a
+    /// folder op runs under a folder directory alone.
+    #[test]
+    fn a_folder_directory_forwards_store_ids_and_reaches_no_fixed_id() {
+        let rwd = Rights::READ.union(Rights::WRITE).union(Rights::DIRECTORY);
+        let unbound = Ok(clean_slate_service_fixtures::OBJECT_EPOCH_UNBOUND);
+        let probe = ResourceRef::object(PROBE_FOLDER);
+        assert_eq!(object_epoch(probe, rwd, FOLDER_A), unbound);
+        assert_eq!(object_epoch(probe, rwd, PROBE_FOLDER), Ok(0));
+        for fixed in [
+            PROBE_FOLDER + 1,
+            0x004E_0001,
+            u64::MAX,
+            directory::FOLDER_ID_BASE,
+        ] {
+            assert_eq!(
+                object_epoch(probe, rwd, fixed),
+                Err(CapabilityError::WrongResource),
+                "{fixed:#x}"
+            );
+        }
+        assert_eq!(
+            object_epoch(probe, Rights::READ.union(Rights::WRITE), FOLDER_A),
+            Err(CapabilityError::WrongResource)
+        );
+        let table = ResourceRef::object(0x004E_0000);
+        assert_eq!(
+            object_epoch(table, rwd, FOLDER_A),
+            Err(CapabilityError::WrongResource)
+        );
+        assert_eq!(
+            folder_op_target(table, OBJECT_OP_LIST, 0),
+            Err(CapabilityError::WrongResource)
+        );
+        assert_eq!(folder_op_target(table, OBJECT_OP_READ_AT, 0), Ok(()));
+        assert_eq!(folder_op_target(probe, OBJECT_OP_LIST, 0), Ok(()));
+        assert_eq!(folder_op_target(probe, OBJECT_OP_RENAME, FOLDER_A), Ok(()));
+        assert_eq!(
+            folder_op_target(probe, OBJECT_OP_RENAME, PROBE_FOLDER),
+            Ok(())
+        );
+        assert_eq!(
+            folder_op_target(probe, OBJECT_OP_RENAME, 0x004E_0000),
+            Err(CapabilityError::WrongResource)
+        );
+        assert_eq!(
+            required_rights(OBJECT_OP_CREATE_FILE),
+            Some(Rights::WRITE.union(Rights::DIRECTORY))
+        );
+        assert_eq!(
+            required_rights(OBJECT_OP_OPEN_FOLDER),
+            Some(Rights::READ.union(Rights::DIRECTORY))
+        );
+    }
+
+    /// #509, the kernel and the storage service together: a handle opened on subfolder `a`
+    /// attests `a` as its directory, and nothing it names outside `a` is served: the kernel
+    /// refuses a fixed id, and the service refuses the parent, a sibling and its contents.
+    #[test]
+    fn a_subfolder_handle_reaches_neither_its_parent_nor_its_siblings() {
+        use clean_slate_block::fake::FakeBlockDevice;
+        use clean_slate_block::{BlockDeviceId, BlockGeometry};
+        use clean_slate_native_abi::object::{OBJECT_OP_CREATE_FOLDER, OBJECT_STATUS_NOT_FOUND};
+        use clean_slate_store::service::{
+            ensure_folder_directories, resolve_folder_directory, serve,
+        };
+        use clean_slate_store::ObjectStore;
+
+        let geometry = BlockGeometry::new(BlockDeviceId::new(30), 512, 1024, 8, false).unwrap();
+        let mut store = ObjectStore::format(FakeBlockDevice::new(geometry).unwrap()).unwrap();
+        ensure_folder_directories(&mut store).unwrap();
+        let serve_as = |store: &mut ObjectStore<FakeBlockDevice>,
+                        record: &CapabilityRecord,
+                        op: u64,
+                        object: u64,
+                        payload: &[u8]|
+         -> Result<(u64, Option<std::vec::Vec<u8>>), CapabilityError> {
+            let required = required_rights(op).unwrap();
+            if !record.rights.contains(required) {
+                return Err(CapabilityError::MissingRight);
+            }
+            let epoch = object_epoch(record.resource, record.rights, object)?;
+            folder_op_target(record.resource, op, 0)?;
+            let mut request = ObjectServiceRequest::new(1, op, object, payload.len() as u64);
+            request.epoch = epoch;
+            // The attested directory: the capability's own resource, nothing the caller says.
+            request.directory = record.resource.id;
+            request.payload[..payload.len()].copy_from_slice(payload);
+            Ok(serve(store, &request, payload, 1 << 20))
+        };
+        let mut table = CapabilityTable::<32>::new();
+        let app = HolderId(9);
+        let rwd = Rights::READ.union(Rights::WRITE).union(Rights::DIRECTORY);
+        let parent = grant_folder(&mut table, app, PROBE_FOLDER, rwd);
+        let parent_record = table
+            .record(CapabilityHandle::decode(parent).unwrap())
+            .unwrap();
+        let created = |store: &mut ObjectStore<FakeBlockDevice>, op, folder, name: &[u8]| {
+            let (status, bytes) = serve_as(store, &parent_record, op, folder, name).unwrap();
+            assert_eq!(status, 0);
+            FolderRecord::decode(&bytes.unwrap()).unwrap().id
+        };
+        let a = created(&mut store, OBJECT_OP_CREATE_FOLDER, PROBE_FOLDER, b"a");
+        let b = created(&mut store, OBJECT_OP_CREATE_FOLDER, PROBE_FOLDER, b"b");
+        let in_a = created(&mut store, OBJECT_OP_CREATE_FILE, a, b"mine");
+        let in_b = created(&mut store, OBJECT_OP_CREATE_FILE, b, b"theirs");
+        let root = resolve_folder_directory(&store, PROBE_FOLDER).unwrap();
+
+        let handle = mint_folder_in(
+            &mut table,
+            app,
+            opening(parent, PROBE_FOLDER, Rights::empty(), a),
+        )
+        .unwrap();
+        let record = table.record(handle).unwrap();
+        assert_eq!(record.resource.id, a);
+        // Its own subtree is served.
+        assert_eq!(
+            serve_as(&mut store, &record, OBJECT_OP_WRITE_AT, in_a, b"ok")
+                .unwrap()
+                .0,
+            0
+        );
+        assert_eq!(
+            serve_as(&mut store, &record, OBJECT_OP_LIST, a, &[])
+                .unwrap()
+                .0,
+            0
+        );
+        // The parent's fixed id is not forwarded at all.
+        assert_eq!(
+            serve_as(&mut store, &record, OBJECT_OP_LIST, PROBE_FOLDER, &[]),
+            Err(CapabilityError::WrongResource)
+        );
+        // The parent, a sibling and its file are forwarded and refused by the service.
+        for object in [root, b, in_b] {
+            for (op, payload) in [
+                (OBJECT_OP_LIST, &b""[..]),
+                (OBJECT_OP_LOOKUP, b"theirs"),
+                (OBJECT_OP_CREATE_FILE, b"planted"),
+                (OBJECT_OP_READ_AT, b""),
+                (OBJECT_OP_WRITE_AT, b"x"),
+            ] {
+                assert_eq!(
+                    serve_as(&mut store, &record, op, object, payload).unwrap(),
+                    (OBJECT_STATUS_NOT_FOUND, None),
+                    "op {op} on {object:#x}"
+                );
+            }
+        }
+        assert_eq!(store.read_object_by_id(in_b), Ok(std::vec::Vec::new()));
+    }
+
+    /// #509: through a folder directory the storage service may record a store id only, in
+    /// the mode its op has.
+    #[test]
+    fn folder_access_records_name_store_ids_in_the_ops_mode() {
+        assert!(folder_access_fits(
+            OBJECT_OP_CREATE_FILE,
+            PROBE_FOLDER,
+            FOLDER_A,
+            FileAccess::Create
+        ));
+        assert!(!folder_access_fits(
+            OBJECT_OP_CREATE_FILE,
+            PROBE_FOLDER,
+            FOLDER_A,
+            FileAccess::Delete
+        ));
+        assert!(folder_access_fits(
+            OBJECT_OP_REMOVE,
+            PROBE_FOLDER,
+            FOLDER_A,
+            FileAccess::Delete
+        ));
+        assert!(folder_access_fits(
+            OBJECT_OP_RENAME,
+            PROBE_FOLDER,
+            FOLDER_A,
+            FileAccess::Rename
+        ));
+        assert!(folder_access_fits(
+            OBJECT_OP_LIST,
+            PROBE_FOLDER,
+            FOLDER_A,
+            FileAccess::Read
+        ));
+        assert!(folder_access_fits(
+            OBJECT_OP_WRITE_AT,
+            FOLDER_A,
+            FOLDER_A,
+            FileAccess::Write
+        ));
+        assert!(!folder_access_fits(
+            OBJECT_OP_WRITE_AT,
+            FOLDER_A,
+            FOLDER_A + 1,
+            FileAccess::Write
+        ));
+        assert!(!folder_access_fits(
+            OBJECT_OP_READ_AT,
+            PROBE_FOLDER,
+            PROBE_FOLDER,
+            FileAccess::Read
+        ));
+        assert!(!folder_access_fits(
+            OBJECT_OP_LIST,
+            PROBE_FOLDER,
+            0x004D_0001,
+            FileAccess::Read
+        ));
+
+        let mut queue = ObjectRequestQueue::new();
+        let client = HolderId(3);
+        let create = queue
+            .submit_native_at(client, OBJECT_OP_CREATE_FILE, PROBE_FOLDER, 0, 0, b"f")
+            .unwrap();
+        queue.set_origin(create, 0x21, PROBE_FOLDER);
+        queue.service_next().unwrap();
+        assert_eq!(
+            queue.access_facts(create, FOLDER_A, FileAccess::Create),
+            Some(AccessFacts {
+                client,
+                app: 0x21,
+                directory: PROBE_FOLDER
+            })
+        );
+        assert_eq!(
+            queue.access_facts(create, 0x004E_0101, FileAccess::Create),
+            None
+        );
     }
 
     fn buffer_id(slot: u16) -> SharedBufferId {
