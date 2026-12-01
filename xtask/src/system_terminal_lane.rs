@@ -1169,6 +1169,111 @@ pub(crate) fn run() -> Result<(), XtaskError> {
 const NATIVE_ARTIFACTS: &str = "system-native-shell";
 const NATIVE_SERIAL_LOG: &str = "system-native-shell/serial.log";
 const NATIVE_REBOOT_SERIAL_LOG: &str = "system-native-shell/serial-reboot.log";
+/// #509: the two boots on a disk written before home and Documents were folders.
+const NATIVE_MIGRATION_SERIAL_LOGS: [&str; 2] = [
+    "system-native-shell/serial-migration-1.log",
+    "system-native-shell/serial-migration-2.log",
+];
+
+/// #509: the data disk the code before #509 wrote, home and Documents as name tables
+/// (`store/tests/fixtures/home_tables_v4.img`'s files, written by the same generator on
+/// origin/main at the lane disk's size). Its non-zero blocks only: each a little-endian `u64`
+/// block number and the block's 512 bytes; every other block is zero.
+const HOME_TABLES_DISK_BLOCKS: &[u8] =
+    include_bytes!("../../store/tests/fixtures/home_tables_v4_64mib.blocks");
+
+/// What the shell must print of the moved files, on both boots: home's files with their
+/// recorded lengths and bytes, and Documents'.
+const MIGRATED_FILES: [(&str, &str); 5] = [
+    ("ls", "18  notes.txt"),
+    ("cat notes.txt", "remember the milk"),
+    ("ls Documents", "31  letter.txt"),
+    ("cat Documents/letter.txt", "I write to complain."),
+    ("wc doomsav0.dsg", "2000 doomsav0.dsg"),
+];
+
+/// Lines `ls` must have listed besides: the file whose name clashed with the Documents
+/// folder, the one whose name was not UTF-8, the one cut to its recorded length, and the
+/// folder.
+const MIGRATED_LISTING: [&str; 4] = [
+    "23  Documents~1",
+    "13  caf_",
+    "4  short.txt",
+    "-  Documents/",
+];
+
+/// Writes the pre-#509 disk to `disk`: zero, then its non-zero blocks.
+fn seed_home_tables_disk(disk: &std::path::Path) -> Result<(), XtaskError> {
+    use std::io::{Seek, SeekFrom, Write};
+    if disk.is_file() {
+        std::fs::remove_file(disk)?;
+    }
+    ensure_data_disk(disk)?;
+    let mut file = std::fs::OpenOptions::new().write(true).open(disk)?;
+    for block in HOME_TABLES_DISK_BLOCKS.chunks_exact(8 + 512) {
+        let lba = u64::from_le_bytes(block[..8].try_into().expect("eight bytes"));
+        file.seek(SeekFrom::Start(lba * 512))?;
+        file.write_all(&block[8..])?;
+    }
+    file.flush()?;
+    Ok(())
+}
+
+/// #509: boots twice on a disk written before home and Documents were folders. The storage
+/// service moves the name tables into the folders on the first boot; on both, the native
+/// shell lists and reads every moved file with its name and bytes.
+fn run_native_migration(fixture_port: u16) -> Result<(), XtaskError> {
+    let disk = workspace_root()
+        .join("target")
+        .join(NATIVE_ARTIFACTS)
+        .join("migrated.img");
+    seed_home_tables_disk(&disk)?;
+    let origin = sized_window_origin(
+        QualityTier::Q1,
+        clean_slate_terminal::render::WINDOW_SIZE,
+        1,
+    );
+    for (boot, log) in NATIVE_MIGRATION_SERIAL_LOGS.iter().enumerate() {
+        println!(
+            "\n[STT ] step: boot {} on a disk from before #509 (home and Documents as name tables)",
+            boot + 1
+        );
+        let session = Session::start(
+            &[HOOKS_FEATURE],
+            native_config(&disk, fixture_port),
+            true,
+            &FORBIDDEN,
+            LANE_TIMEOUT,
+            log,
+        )?;
+        let mut lane = Lane {
+            session,
+            pointer: START,
+            artifacts: NATIVE_ARTIFACTS,
+        };
+        lane.session
+            .wait("boot", STEP_TIMEOUT * 3, &mut check_native_boot)?;
+        lane.focus_terminal(origin)?;
+        for (line, answer) in MIGRATED_FILES {
+            lane.type_line(line, line, answer)?;
+        }
+        let transcript = lane.session.transcript();
+        if let Some(missing) = MIGRATED_LISTING
+            .iter()
+            .find(|line| !transcript.contains(*line))
+        {
+            return lane
+                .session
+                .fail(format!("`ls` did not list {missing:?} after the move"));
+        }
+        println!(
+            "\n[STT ] boot {}: home and Documents hold every moved file",
+            boot + 1
+        );
+        lane.session.finish()?;
+    }
+    Ok(())
+}
 const NATIVE_PROFILE: &str = TERMINAL_PROFILE;
 /// The shell's row holds the home directory (#390).
 const NATIVE_READY: &str = "[NSH ] ready home=on";
@@ -1192,37 +1297,54 @@ fn file_step(pid: u64) -> [(&'static str, Option<String>); 7] {
     ]
 }
 
-/// The home directory's first entry object: `note`, the first file on a fresh disk (#409).
-const NOTE_OBJECT: u64 = 0x004D_0001;
+/// The home folder's fixed id (#509): listing home through the shell's capability is a read of
+/// it.
+const HOME_FOLDER: u64 = 0x004D_0000;
 
-/// The file records (#409) the file step must leave on the audit service's serial output:
-/// the first create, write, read and rename of `note`'s object by the shell `writer`, and a
-/// read of the home table by the shell's row (an earlier instance of it may have made that
-/// one), every one attributed to the shell's row.
+/// One file record of the audit service's serial output (`[ADT ] #seq actor mode file object
+/// app=...`): actor, mode, object and app.
+fn file_record(record: &str) -> Option<(&str, &str, u64, &str)> {
+    let mut words = record.split_whitespace();
+    let _sequence = words.next()?;
+    let actor = words.next()?;
+    let mode = words.next()?;
+    if words.next()? != "file" {
+        return None;
+    }
+    let object = u64::from_str_radix(words.next()?.strip_prefix("0x")?, 16).ok()?;
+    let app = words.next()?;
+    Some((actor, mode, object, app))
+}
+
+/// The file records (#409, #509) the file step must leave on the audit service's serial
+/// output: a read of home by the shell's row (an earlier instance of it may have made that
+/// one), and the first create, write, read and rename of `note`'s file by the shell `writer`,
+/// all of one store id (a rename keeps it), every one attributed to the shell's row.
 fn check_file_records(segment: &str, writer: u64) -> Result<(), String> {
     let app = format!("app={:#x}", TERMINAL_SHELL);
-    let records: Vec<&str> = lines(segment)
+    let records: Vec<(&str, &str, u64, &str)> = lines(segment)
         .filter_map(|line| line.split_once("[ADT ] #").map(|(_, record)| record))
+        .filter_map(file_record)
+        .filter(|record| record.3 == app)
         .collect();
-    let has = |who: Option<u64>, mode: &str, object: u64| {
-        let tail = format!(" {mode} file {object:#x} {app}");
-        records.iter().any(|record| {
-            let Some((_, rest)) = record.split_once(' ') else {
-                return false;
-            };
-            let Some((actor, rest)) = rest.split_once(' ') else {
-                return false;
-            };
-            format!(" {rest}").trim_end() == tail && who.is_none_or(|pid| actor == pid.to_string())
+    let writer = writer.to_string();
+    let has = |who: Option<&str>, mode: &str, object: u64| {
+        records.iter().any(|&(actor, kind, id, _)| {
+            kind == mode && id == object && who.is_none_or(|pid| actor == pid)
         })
     };
-    if !has(None, "read", NOTE_OBJECT - 1) {
-        return Err(format!("no read of the home table with {app}"));
+    if !has(None, "read", HOME_FOLDER) {
+        return Err(format!("no read of the home folder with {app}"));
     }
-    for mode in ["create", "write", "read", "rename"] {
-        if !has(Some(writer), mode, NOTE_OBJECT) {
+    let note = records
+        .iter()
+        .find(|&&(actor, kind, id, _)| actor == writer && kind == "create" && id >= 1 << 63)
+        .map(|record| record.2)
+        .ok_or_else(|| format!("no `create file` record of a store id by pid={writer} {app}"))?;
+    for mode in ["write", "read", "rename"] {
+        if !has(Some(&writer), mode, note) {
             return Err(format!(
-                "no `{mode} file {NOTE_OBJECT:#x} {app}` record by pid={writer}"
+                "no `{mode} file {note:#x} {app}` record by pid={writer}"
             ));
         }
     }
@@ -1593,7 +1715,7 @@ pub(crate) fn run_native_shell() -> Result<(), XtaskError> {
     }
     ensure_data_disk(&disk)?;
     let peer = start_shell_fixture_peer()?;
-    let result = run_native_on(&disk, peer.port());
+    let result = run_native_on(&disk, peer.port()).and_then(|()| run_native_migration(peer.port()));
     peer.shutdown();
     result?;
     println!("[STT ] test-system-native-shell PASS");
@@ -1607,25 +1729,33 @@ mod file_record_tests {
     #[test]
     fn the_file_step_needs_each_record_by_the_writer_with_the_shells_app() {
         let audit = |line: &str| format!("[IPC ] console pid=6: [ADT ] {line}\n");
+        let note = "0x8000000000000009";
         let mut text = audit("#40 17 read file 0x4d0000 app=0x5401");
         for (seq, mode) in [(41, "create"), (42, "write"), (43, "read"), (44, "rename")] {
-            text += &audit(&format!("#{seq} 23 {mode} file 0x4d0001 app=0x5401"));
+            text += &audit(&format!("#{seq} 23 {mode} file {note} app=0x5401"));
         }
         assert_eq!(check_file_records(&text, 23), Ok(()));
         assert!(check_file_records(&text, 24)
             .unwrap_err()
-            .contains("create file 0x4d0001"));
+            .contains("create file"));
         let other_app = text.replace(
-            "#44 23 rename file 0x4d0001 app=0x5401",
-            "#44 23 rename file 0x4d0001 app=0x5402",
+            &format!("#44 23 rename file {note} app=0x5401"),
+            &format!("#44 23 rename file {note} app=0x5402"),
         );
         assert!(check_file_records(&other_app, 23)
             .unwrap_err()
             .contains("rename"));
-        let no_table = text.replace("#40 17 read file 0x4d0000", "#40 17 read file 0x4d0002");
-        assert!(check_file_records(&no_table, 23)
+        let other_file = text.replace(
+            &format!("#43 23 read file {note}"),
+            "#43 23 read file 0x800000000000000a",
+        );
+        assert!(check_file_records(&other_file, 23)
             .unwrap_err()
-            .contains("home table"));
+            .contains("read file"));
+        let no_home = text.replace("#40 17 read file 0x4d0000", "#40 17 read file 0x4d0002");
+        assert!(check_file_records(&no_home, 23)
+            .unwrap_err()
+            .contains("home folder"));
     }
 }
 

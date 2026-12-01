@@ -137,9 +137,10 @@ pub fn mode_letters(modes: u8) -> [u8; 5] {
     out
 }
 
-/// A file row's name: `note.txt`, `Documents/plan.txt`, `(home)` for the home folder's own
-/// table (its listing, read when an app lists or looks up names), or the object id when the
-/// ledger has no name for it (`0x4d0003 (gone)`, or just the id when the name could not be read).
+/// A file row's name: `note.txt`, `Documents/plan.txt`, `(home)` for the home folder itself
+/// (read when an app lists it or looks a name up in it, #509), or the object id when the
+/// ledger has no name for it (`0x8000000000000007 (gone)`, or just the id when the name could
+/// not be read).
 pub fn write_file_name(row: &FileRow, f: &mut impl Write) -> fmt::Result {
     if row.object == HOME_DIRECTORY_ID {
         return f.write_str("(home)");

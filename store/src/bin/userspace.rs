@@ -35,6 +35,7 @@ use clean_slate_service_fixtures::{
 };
 use clean_slate_store::access::AccessLedger;
 use clean_slate_store::heap::FreeListHeap;
+use clean_slate_store::home_migration::start;
 use clean_slate_store::service::{flush_on_stop, serve_recorded, StopFlush};
 use clean_slate_store::{ObjectStore, OpenError, Opened, StoreError};
 use core::alloc::{GlobalAlloc, Layout};
@@ -71,7 +72,7 @@ static ALLOCATOR: ServiceAllocator =
 
 /// The heap in the image, used when the kernel mapped none (every mode but the object
 /// service). The image, this heap included, must fit `STORAGE_SERVICE_MAX_CODE_PAGES`
-/// (64 pages) in the kernel.
+/// (80 pages) in the kernel.
 const HEAP_BYTES: usize = 128 * 1024;
 static mut HEAP: [u8; HEAP_BYTES] = [0; HEAP_BYTES];
 
@@ -190,9 +191,14 @@ fn run_object_service(bootstrap: &mut StorageServiceBootstrap) -> Result<u64, u6
     if role_handle == 0 {
         return Err(0);
     }
-    let (mut store, opened) = open_store(bootstrap)?;
+    let (store, opened) = open_store(bootstrap)?;
     let formatted = opened == Opened::Formatted;
     bootstrap.mounted_generation = store.committed_generation();
+    // #509: a store from before folders has home and Documents as name tables; they move
+    // into their folders once, in one commit, and the fixed folders are made. A move that
+    // fails leaves the old layout, is tried again at the next start, and is reported in the
+    // ready detail until then.
+    let (mut store, report) = start(store).map_err(store_error_code)?;
     // Ready once the store is mounted or formatted. A refusal (no supervised instance, or
     // already reported) changes nothing in the kernel, so the service serves either way.
     raw_syscall(
@@ -201,6 +207,7 @@ fn run_object_service(bootstrap: &mut StorageServiceBootstrap) -> Result<u64, u6
             StorageReadyDetail {
                 formatted,
                 generation: bootstrap.mounted_generation,
+                home_pending: report.home_pending,
             }
             .encode(),
             0,

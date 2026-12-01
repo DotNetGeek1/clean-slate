@@ -16,8 +16,8 @@
 //! | 24 | `store_capability` | `READ \| WRITE \| DIRECTORY` handle on the audit store |
 //! | 32 | `store_directory_id` | the store's table object, [`AUDIT_STORE_DIRECTORY_ID`] |
 //! | 40 | `log_read_through` | the highest sequence the log had handed a reader this boot when the instance was launched; 0 for the boot's first instance |
-//! | 48 | `home_names_capability` | `READ` handle on the home directory's name table alone (#410), 0 without `Grant::LedgerService` |
-//! | 56 | `documents_names_capability` | `READ` handle on the `Documents/` folder's name table alone (#410), 0 without it |
+//! | 48 | `home_names_capability` | names-only (`INSPECT | DIRECTORY`) handle on the home folder (#410, #509), 0 without `Grant::LedgerService` |
+//! | 56 | `documents_names_capability` | names-only handle on the `Documents/` folder (#410, #509), 0 without it |
 
 use crate::ServiceId;
 

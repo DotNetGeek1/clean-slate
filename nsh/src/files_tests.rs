@@ -6,15 +6,16 @@ use alloc::vec::Vec;
 use clean_slate_native_abi::directory::DIRECTORY_MAX_ENTRY_BYTES;
 use clean_slate_native_abi::status::STATUS_ENOSPC;
 use clean_slate_runtime::fake::FakeKernel;
-use clean_slate_runtime::storage::Directory;
+use clean_slate_runtime::storage::Folder;
 use clean_slate_runtime::Error;
 
 use crate::files::describe;
 use crate::parse::{parse, ErrorKind, SyntaxError};
 use crate::shell::Shell;
 
-const HOME: Directory = Directory::new(0x48, 0x004D_0000);
-/// The line `ls` ends home's listing with: its Documents folder (#414).
+const HOME: Folder = Folder::new(0x48, 0x004D_0000);
+/// The line `ls` ends home's listing with: its Documents folder (#414), which the storage
+/// service makes (#509).
 const DOCS: &str = "       -  Documents/\n";
 
 struct Home {
@@ -219,47 +220,40 @@ fn wc_counts_lines_words_and_bytes() {
     );
 }
 
+/// #509: names are the folder's, 1 to 32 bytes, and a folder holds more than the 15 files
+/// a name table did.
 #[test]
-fn the_directory_limits_have_their_own_messages() {
+fn the_name_limit_has_its_own_message_and_a_folder_is_never_full() {
     let mut home = Home::new();
-    let long = "n".repeat(28);
+    let long = "n".repeat(33);
     assert_eq!(
         home.run(&alloc::format!("touch {long}")),
         (
-            alloc::format!("nsh: touch: {long}: name too long (the limit is 27 bytes)\n"),
+            alloc::format!("nsh: touch: {long}: name too long (the limit is 32 bytes)\n"),
             1
         )
     );
     assert_eq!(
-        home.run(&alloc::format!("echo x > {}", "n".repeat(28))),
+        home.run(&alloc::format!("echo x > {long}")),
         (
-            alloc::format!("nsh: {long}: name too long (the limit is 27 bytes)\n"),
+            alloc::format!("nsh: {long}: name too long (the limit is 32 bytes)\n"),
             1
         )
+    );
+    assert_eq!(
+        home.run(&alloc::format!("touch {}", "n".repeat(32))),
+        ok("")
     );
     assert_eq!(
         home.run("touch ."),
         ("nsh: touch: .: not a file name: \".\"\n".to_string(), 1)
     );
-    for n in 0..15 {
+    for n in 0..20 {
         home.out(&alloc::format!("touch f{n}"));
     }
-    assert_eq!(
-        home.run("echo x > one-more"),
-        (
-            "nsh: one-more: the home directory is full (the limit is 15 files)\n".to_string(),
-            1
-        )
-    );
-    assert_eq!(
-        home.run("cp f0 one-more"),
-        (
-            "nsh: cp: f0: the home directory is full (the limit is 15 files)\n".to_string(),
-            1
-        )
-    );
-    // An existing name still takes writes.
-    assert_eq!(home.run("echo x > f0"), ok(""));
+    assert_eq!(home.run("echo x > one-more"), ok(""));
+    assert_eq!(home.run("cp f0 two-more"), ok(""));
+    assert_eq!(home.out("ls").lines().count(), 24);
 }
 
 #[test]
@@ -349,17 +343,24 @@ fn documents_is_a_folder_the_commands_reach_by_path() {
         home.run("wc Documents/note.txt"),
         ok("      1       1       4 Documents/note.txt\n")
     );
-    // The file is the folder's first entry object.
-    assert_eq!(
-        home.sys.object_committed(DOCUMENTS_DIRECTORY_ID + 1),
-        Some(&b"doc\n"[..])
-    );
+    // The file is a file of the Documents folder, committed.
+    let documents = home.sys.fixed_folder(DOCUMENTS_DIRECTORY_ID);
+    let note = home.sys.folder_children(documents)[0];
+    assert_eq!(note.name(), b"note.txt");
+    assert_eq!(home.sys.object_committed(note.id), Some(&b"doc\n"[..]));
 
-    // Between home and the folder: cp copies, mv moves, `Documents/` keeps the name.
+    // Between home and the folder: cp copies, mv moves (one change, the same file), and
+    // `Documents/` keeps the name.
     home.out("echo top > t; cp t Documents/");
     assert_eq!(home.run("cat Documents/t"), ok("top\n"));
     home.out("mv Documents/note.txt n");
     assert_eq!(home.run("cat n"), ok("doc\n"));
+    let home_folder = home.sys.fixed_folder(0x004D_0000);
+    assert!(home
+        .sys
+        .folder_children(home_folder)
+        .iter()
+        .any(|child| child.id == note.id && child.name() == b"n"));
     assert_eq!(home.run("ls Documents"), ok("       4  t\n"));
     home.out("mv n Documents/; rm t");
     assert_eq!(home.run("ls"), ok(DOCS));
@@ -403,17 +404,14 @@ fn folder_paths_that_name_no_file_are_refused() {
         home.run("ls Documents/nope"),
         ("nsh: ls: Documents/nope: no such file\n".to_string(), 1)
     );
-    for index in 0..15 {
-        home.out(&alloc::format!("touch Documents/f{index}"));
-    }
+    // A folder is not a file to remove, move or copy.
     assert_eq!(
-        home.run("touch Documents/one-more"),
-        (
-            "nsh: touch: Documents/one-more: the Documents folder is full (the limit is 15 files)\n"
-                .to_string(),
-            1
-        )
+        home.run("rm Documents"),
+        ("nsh: rm: Documents: Documents is a folder\n".to_string(), 1)
     );
-    // Home still has room.
-    assert_eq!(home.run("touch one-more"), ok(""));
+    assert_eq!(
+        home.run("mv Documents x"),
+        ("nsh: mv: Documents: Documents is a folder\n".to_string(), 1)
+    );
+    assert_eq!(home.run("ls"), ok(DOCS));
 }

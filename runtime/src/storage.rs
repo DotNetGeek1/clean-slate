@@ -14,19 +14,30 @@
 //! [`Object::write_from`] and [`Object::read_into`] move bytes through a shared buffer the
 //! process holds ([`crate::buffer::SharedBuffer`]), up to
 //! [`OBJECT_MAX_BUFFER_PAYLOAD_BYTES`] per request instead of 512.
+//!
+//! A [`Folder`] (#509) is a folder of the store reached through a folder directory's
+//! capability: its children are found by name, files are read and written as [`Object`]s
+//! through the same capability, and [`Folder::open`] gets a capability on a subfolder that
+//! reaches that subfolder's subtree and nothing else.
 
+use clean_slate_capability::Rights;
 use clean_slate_native_abi::object::{
-    ObjectSubmitAt, OBJECT_MAX_BUFFER_PAYLOAD_BYTES, OBJECT_MAX_PAYLOAD_BYTES, OBJECT_OP_COMMIT,
-    OBJECT_OP_READ_AT, OBJECT_OP_TRUNCATE, OBJECT_OP_WRITE_AT, OBJECT_POLL_NO_DEADLINE,
+    encode_rename, validate_folder_name, FolderNameError, FolderRecord, ObjectSubmitAt,
+    FOLDER_LIST_RECORDS, FOLDER_RECORD_BYTES, OBJECT_MAX_BUFFER_PAYLOAD_BYTES,
+    OBJECT_MAX_PAYLOAD_BYTES, OBJECT_OP_COMMIT, OBJECT_OP_CREATE_FILE, OBJECT_OP_CREATE_FOLDER,
+    OBJECT_OP_LIST, OBJECT_OP_LOOKUP, OBJECT_OP_OPEN_FOLDER, OBJECT_OP_READ_AT, OBJECT_OP_REMOVE,
+    OBJECT_OP_RENAME, OBJECT_OP_TRUNCATE, OBJECT_OP_WRITE_AT, OBJECT_POLL_NO_DEADLINE,
     OBJECT_SUBMIT_AT_BYTES, OBJECT_SUBOP_POLL, OBJECT_SUBOP_SUBMIT_AT, SYSCALL_NR_CAP_OBJECT,
 };
 
 use clean_slate_native_abi::desktop::DesktopLaunchPage;
 use clean_slate_native_abi::directory::{
-    app_state_directory_of, entry_object_id, named_folder, validate_name, DirectoryError,
-    DirectoryTable, DIRECTORY_MAX_ENTRY_BYTES, DIRECTORY_TABLE_BYTES,
+    app_state_directory_of, entry_object_id, validate_name, DirectoryError, DirectoryTable,
+    DIRECTORY_MAX_ENTRY_BYTES, DIRECTORY_TABLE_BYTES,
 };
-use clean_slate_native_abi::status::{STATUS_EFBIG, STATUS_EINVAL, STATUS_EIO, STATUS_ENOENT};
+use clean_slate_native_abi::status::{
+    STATUS_EFBIG, STATUS_EINVAL, STATUS_EIO, STATUS_ENAMETOOLONG, STATUS_ENOENT, STATUS_ENOTDIR,
+};
 
 use crate::{Error, Syscalls};
 
@@ -276,13 +287,9 @@ impl Directory {
         self.table.id
     }
 
-    /// The named folder `name` in this directory (`directory::NAMED_FOLDERS`, #414), through
-    /// the same capability: a `DIRECTORY` capability on a directory covers its folders.
-    /// `ENOENT` when it has no folder of that name.
-    pub fn folder(self, name: &[u8]) -> Result<Directory, Error> {
-        named_folder(self.table.id, name)
-            .map(|folder| Directory::new(self.table.handle, folder.id))
-            .ok_or(Error::Failed(STATUS_ENOENT))
+    /// The capability handle that authorises the directory.
+    pub const fn handle(self) -> u64 {
+        self.table.handle
     }
 
     /// Writes and commits an empty table when the directory has none yet (#414), so it exists
@@ -392,6 +399,238 @@ impl Directory {
         self.table.write_at(sys, 0, &table.encode())?;
         self.table.commit(sys)
     }
+}
+
+/// A folder of the store (#509), reached through `handle`: a folder directory's capability
+/// (`clean_slate_native_abi::directory::FOLDER_DIRECTORIES`, or a handle [`Folder::open`]
+/// made), on this folder or on one it is within. `id` is the capability's own id for the
+/// folder it names, or the folder's store id.
+///
+/// Every change ([`create_folder`](Self::create_folder), [`create_file`](Self::create_file),
+/// [`rename`](Self::rename), [`remove`](Self::remove)) is committed before it returns, with
+/// every change staged before it. A file's bytes are written through [`Folder::file`] and made
+/// durable with a commit, as for any [`Object`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Folder {
+    handle: u64,
+    id: u64,
+}
+
+impl Folder {
+    /// The folder `id` (a folder directory's fixed id, or a store id), through the
+    /// capability `handle`.
+    pub const fn new(handle: u64, id: u64) -> Self {
+        Self { handle, id }
+    }
+
+    /// The capability handle that authorises the folder.
+    pub const fn handle(self) -> u64 {
+        self.handle
+    }
+
+    /// The folder's id: the fixed id its capability names, or its store id.
+    pub const fn id(self) -> u64 {
+        self.id
+    }
+
+    /// The folder `record` names, through this folder's capability. `ENOTDIR` for a file.
+    pub fn folder(self, record: &FolderRecord) -> Result<Folder, Error> {
+        if !record.is_folder() {
+            return Err(Error::Failed(STATUS_ENOTDIR));
+        }
+        Ok(Folder::new(self.handle, record.id))
+    }
+
+    /// The file `record` names, as an [`Object`] through this folder's capability.
+    pub const fn file(self, record: &FolderRecord) -> Object {
+        Object::new(self.handle, record.id)
+    }
+
+    /// Creates the empty folder `name` here. `EEXIST` when the name is taken.
+    pub fn create_folder<S: Syscalls>(
+        self,
+        sys: &mut S,
+        name: &[u8],
+    ) -> Result<FolderRecord, Error> {
+        self.named(sys, OBJECT_OP_CREATE_FOLDER, name)
+    }
+
+    /// Creates the empty file `name` here. `EEXIST` when the name is taken.
+    pub fn create_file<S: Syscalls>(self, sys: &mut S, name: &[u8]) -> Result<FolderRecord, Error> {
+        self.named(sys, OBJECT_OP_CREATE_FILE, name)
+    }
+
+    /// The child `name`; `ENOENT` when there is none.
+    pub fn lookup<S: Syscalls>(self, sys: &mut S, name: &[u8]) -> Result<FolderRecord, Error> {
+        self.named(sys, OBJECT_OP_LOOKUP, name)
+    }
+
+    /// Up to [`FOLDER_LIST_RECORDS`] children from the `cursor`th, into `out`; returns how
+    /// many. Fewer than a page means the listing ended.
+    pub fn list_page<S: Syscalls>(
+        self,
+        sys: &mut S,
+        cursor: u64,
+        out: &mut [Option<FolderRecord>; FOLDER_LIST_RECORDS],
+    ) -> Result<usize, Error> {
+        let mut bytes = [0u8; OBJECT_MAX_PAYLOAD_BYTES];
+        let read = self.request(sys, OBJECT_OP_LIST, cursor, &[], &mut bytes)?;
+        let mut count = 0;
+        for (slot, record) in out
+            .iter_mut()
+            .zip(bytes[..read].chunks_exact(FOLDER_RECORD_BYTES))
+        {
+            *slot = Some(FolderRecord::decode(record).ok_or(Error::Failed(STATUS_EIO))?);
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    /// Every child, a page at a time: call [`Entries::next`] until it gives `None`.
+    pub const fn entries(self) -> Entries {
+        Entries {
+            folder: self,
+            cursor: 0,
+            page: [None; FOLDER_LIST_RECORDS],
+            len: 0,
+            at: 0,
+            ended: false,
+        }
+    }
+
+    /// Renames the child `name` to `new_name` in folder `to` (this one for a rename, another
+    /// one this capability reaches for a move). A file replaces a file named `new_name`.
+    pub fn rename<S: Syscalls>(
+        self,
+        sys: &mut S,
+        name: &[u8],
+        to: Folder,
+        new_name: &[u8],
+    ) -> Result<(), Error> {
+        let (payload, len) = encode_rename(name, new_name).map_err(name_error)?;
+        self.request(sys, OBJECT_OP_RENAME, to.id, &payload[..len], &mut [])
+            .map(drop)
+    }
+
+    /// Removes the child `name`: a file, or an empty folder (`ENOTEMPTY` otherwise).
+    pub fn remove<S: Syscalls>(self, sys: &mut S, name: &[u8]) -> Result<(), Error> {
+        validate_folder_name(name).map_err(name_error)?;
+        self.request(sys, OBJECT_OP_REMOVE, 0, name, &mut [])
+            .map(drop)
+    }
+
+    /// A capability of its own on `folder`, a folder this one reaches, with at most `rights`
+    /// of this capability's `READ`, `WRITE` and `DELEGATE` (empty for all of them). It reaches
+    /// `folder`'s subtree and nothing else.
+    pub fn open<S: Syscalls>(
+        self,
+        sys: &mut S,
+        folder: &FolderRecord,
+        rights: Rights,
+    ) -> Result<Folder, Error> {
+        if !folder.is_folder() {
+            return Err(Error::Failed(STATUS_ENOTDIR));
+        }
+        let descriptor = ObjectSubmitAt {
+            op: OBJECT_OP_OPEN_FOLDER,
+            object_id: folder.id,
+            offset: u64::from(rights.bits()),
+            ..ObjectSubmitAt::default()
+        };
+        let mut record = [0u8; FOLDER_RECORD_BYTES];
+        let handle =
+            Object::new(self.handle, folder.id).submit_and_wait(sys, &descriptor, &mut record)?;
+        Ok(Folder::new(handle as u64, folder.id))
+    }
+
+    /// Makes every staged change in the store durable: a file's bytes written through
+    /// [`Folder::file`].
+    pub fn commit<S: Syscalls>(self, sys: &mut S) -> Result<(), Error> {
+        Object::new(self.handle, self.id).commit(sys)
+    }
+
+    fn named<S: Syscalls>(self, sys: &mut S, op: u64, name: &[u8]) -> Result<FolderRecord, Error> {
+        validate_folder_name(name).map_err(name_error)?;
+        let mut record = [0u8; FOLDER_RECORD_BYTES];
+        let read = self.request(sys, op, 0, name, &mut record)?;
+        if read != FOLDER_RECORD_BYTES {
+            return Err(Error::Failed(STATUS_EIO));
+        }
+        FolderRecord::decode(&record).ok_or(Error::Failed(STATUS_EIO))
+    }
+
+    fn request<S: Syscalls>(
+        self,
+        sys: &mut S,
+        op: u64,
+        offset: u64,
+        payload: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, Error> {
+        let descriptor = ObjectSubmitAt {
+            op,
+            object_id: self.id,
+            offset,
+            len: payload.len() as u64,
+            data: if payload.is_empty() {
+                0
+            } else {
+                payload.as_ptr() as u64
+            },
+            ..ObjectSubmitAt::default()
+        };
+        Object::new(self.handle, self.id).submit_and_wait(sys, &descriptor, out)
+    }
+}
+
+/// A folder's children, a page at a time ([`Folder::entries`]).
+#[derive(Clone, Copy, Debug)]
+pub struct Entries {
+    folder: Folder,
+    cursor: u64,
+    page: [Option<FolderRecord>; FOLDER_LIST_RECORDS],
+    len: usize,
+    at: usize,
+    ended: bool,
+}
+
+impl Entries {
+    /// The next child, `None` after the last; a failed page ends the listing with its error.
+    pub fn next<S: Syscalls>(&mut self, sys: &mut S) -> Option<Result<FolderRecord, Error>> {
+        if self.at == self.len {
+            if self.ended {
+                return None;
+            }
+            match self.folder.list_page(sys, self.cursor, &mut self.page) {
+                Ok(len) => {
+                    self.len = len;
+                    self.at = 0;
+                    self.cursor += len as u64;
+                    self.ended = len < FOLDER_LIST_RECORDS;
+                    if len == 0 {
+                        return None;
+                    }
+                }
+                Err(error) => {
+                    self.ended = true;
+                    self.len = 0;
+                    self.at = 0;
+                    return Some(Err(error));
+                }
+            }
+        }
+        let record = self.page[self.at];
+        self.at += 1;
+        record.map(Ok)
+    }
+}
+
+/// The status a name the folder ops refuse fails with.
+fn name_error(error: FolderNameError) -> Error {
+    Error::Failed(match error {
+        FolderNameError::TooLong => STATUS_ENAMETOOLONG,
+        FolderNameError::Invalid => STATUS_EINVAL,
+    })
 }
 
 /// The app's own state directory (#464), from its launch page: the [`Directory`] its row's
@@ -516,49 +755,44 @@ mod tests {
         assert_eq!(table.live_count(), 1);
     }
 
-    /// #414: the documents folder is created once, through home's capability or its own, and
-    /// a documents-only capability reaches nothing of home's.
+    /// #414, #509: home and Documents are folders: home's capability finds Documents in home
+    /// and reaches its files; Documents' own capability reaches nothing of home's.
     #[test]
-    fn the_documents_folder_is_created_once_and_a_documents_capability_sees_only_it() {
+    fn home_reaches_documents_and_documents_reaches_nothing_of_home() {
         use clean_slate_native_abi::directory::{DOCUMENTS_DIRECTORY_ID, HOME_DIRECTORY_ID};
-        use clean_slate_native_abi::status::STATUS_EACCES;
-        let home = Directory::new(0x48, HOME_DIRECTORY_ID);
+        let home = Folder::new(0x48, HOME_DIRECTORY_ID);
+        let documents = Folder::new(0x49, DOCUMENTS_DIRECTORY_ID);
         let mut sys = FakeKernel::new();
         sys.grant_directory(0x48, HOME_DIRECTORY_ID);
         sys.grant_directory(0x49, DOCUMENTS_DIRECTORY_ID);
-        let documents = home.folder(b"Documents").unwrap();
-        assert_eq!(documents.id(), DOCUMENTS_DIRECTORY_ID);
-        assert_eq!(home.folder(b"Pictures"), Err(Error::Failed(STATUS_ENOENT)));
-
-        assert_eq!(documents.ensure(&mut sys), Ok(true));
-        let empty = DirectoryTable::empty().encode();
-        assert_eq!(
-            sys.object_committed(DOCUMENTS_DIRECTORY_ID),
-            Some(&empty[..])
-        );
-        // Idempotent: a second boot, or a second holder, leaves it alone.
-        assert_eq!(documents.ensure(&mut sys), Ok(false));
-        let note = documents.create(&mut sys, b"note.txt").unwrap();
-        assert_eq!(note.object.id(), DOCUMENTS_DIRECTORY_ID + 1);
-        note.object.write_at(&mut sys, 0, b"hi\n").unwrap();
-        documents.set_len(&mut sys, note.slot, 3).unwrap();
-        let own = Directory::new(0x49, DOCUMENTS_DIRECTORY_ID);
-        assert_eq!(own.ensure(&mut sys), Ok(false));
-        assert_eq!(own.open(&mut sys, b"note.txt").unwrap().len, 3);
-        // Home's own table never names the folder's files.
-        assert_eq!(home.table(&mut sys).unwrap().live_count(), 0);
-
-        // The documents capability reaches neither home's table nor its files.
-        let home_file = home.create(&mut sys, b"secret").unwrap();
-        let through_documents = Directory::new(0x49, HOME_DIRECTORY_ID);
-        assert_eq!(
-            through_documents.table(&mut sys),
-            Err(Error::Failed(STATUS_EACCES))
-        );
+        let note = documents.create_file(&mut sys, b"note.txt").unwrap();
+        documents
+            .file(&note)
+            .write_at(&mut sys, 0, b"hi\n")
+            .unwrap();
+        documents.commit(&mut sys).unwrap();
+        // Through home: Documents by name, then its file by name.
+        let found = home.lookup(&mut sys, b"Documents").unwrap();
+        assert!(found.is_folder());
+        let in_home = home.folder(&found).unwrap();
+        let seen = in_home.lookup(&mut sys, b"note.txt").unwrap();
+        assert_eq!((seen.id, seen.len), (note.id, 3));
         let mut out = [0u8; 8];
+        assert_eq!(in_home.file(&seen).read_at(&mut sys, 0, &mut out), Ok(3));
+
+        // Documents' capability reaches neither home nor a file of home's.
+        let secret = home.create_file(&mut sys, b"secret").unwrap();
         assert_eq!(
-            Object::new(0x49, home_file.object.id()).read_at(&mut sys, 0, &mut out),
+            Folder::new(0x49, HOME_DIRECTORY_ID).lookup(&mut sys, b"secret"),
             Err(Error::Failed(STATUS_EACCES))
+        );
+        assert_eq!(
+            Object::new(0x49, secret.id).read_at(&mut sys, 0, &mut out),
+            Err(Error::Failed(STATUS_ENOENT))
+        );
+        assert_eq!(
+            Folder::new(0x49, sys.fixed_folder(HOME_DIRECTORY_ID)).lookup(&mut sys, b"secret"),
+            Err(Error::Failed(STATUS_ENOENT))
         );
     }
 
@@ -683,6 +917,157 @@ mod tests {
             .write_at(&mut sys, 0, b"garbage")
             .unwrap();
         assert_eq!(DIRECTORY.table(&mut sys), Err(Error::Failed(STATUS_EIO)));
+    }
+
+    const PROBE_FOLDER: u64 = clean_slate_native_abi::directory::STORAGE_PROBE_FOLDER_ID;
+
+    fn folder_kernel() -> (FakeKernel, Folder) {
+        let mut sys = FakeKernel::new();
+        sys.grant_directory(0x55, PROBE_FOLDER);
+        (sys, Folder::new(0x55, PROBE_FOLDER))
+    }
+
+    fn names<S: Syscalls>(sys: &mut S, folder: Folder) -> std::vec::Vec<std::vec::Vec<u8>> {
+        let mut entries = folder.entries();
+        let mut names = std::vec::Vec::new();
+        while let Some(entry) = entries.next(sys) {
+            names.push(entry.unwrap().name().to_vec());
+        }
+        names
+    }
+
+    /// #509: an app creates a subfolder, moves a file into it, lists it and reads the file
+    /// back, across a storage restart.
+    #[test]
+    fn a_file_moves_into_a_subfolder_and_reads_back_after_a_restart() {
+        let (mut sys, home) = folder_kernel();
+        let letter = home.create_file(&mut sys, b"letter.txt").unwrap();
+        home.file(&letter)
+            .write_at(&mut sys, 0, b"Dear Sir")
+            .unwrap();
+        home.commit(&mut sys).unwrap();
+        let drafts = home.create_folder(&mut sys, b"drafts").unwrap();
+        let drafts = home.folder(&drafts).unwrap();
+        home.rename(&mut sys, b"letter.txt", drafts, b"letter.txt")
+            .unwrap();
+        sys.restart_storage();
+        assert_eq!(names(&mut sys, home), [b"drafts".to_vec()]);
+        assert_eq!(names(&mut sys, drafts), [b"letter.txt".to_vec()]);
+        let moved = drafts.lookup(&mut sys, b"letter.txt").unwrap();
+        assert_eq!((moved.id, moved.len), (letter.id, 8));
+        let mut out = [0u8; 16];
+        assert_eq!(drafts.file(&moved).read_at(&mut sys, 0, &mut out), Ok(8));
+        assert_eq!(&out[..8], b"Dear Sir");
+        assert_eq!(
+            home.lookup(&mut sys, b"letter.txt"),
+            Err(Error::Failed(STATUS_ENOENT))
+        );
+    }
+
+    #[test]
+    fn a_listing_pages_through_many_children() {
+        let (mut sys, home) = folder_kernel();
+        for index in 0..20u8 {
+            home.create_file(&mut sys, &[b'a' + index]).unwrap();
+        }
+        let listed = names(&mut sys, home);
+        assert_eq!(listed.len(), 20);
+        assert_eq!(listed[19], b"t");
+        let lists = sys
+            .object_requests()
+            .iter()
+            .filter(|(op, ..)| *op == OBJECT_OP_LIST)
+            .count();
+        assert_eq!(lists, 3);
+    }
+
+    #[test]
+    fn folder_failures_keep_their_statuses() {
+        use clean_slate_native_abi::status::{
+            STATUS_EEXIST, STATUS_EISDIR, STATUS_ENAMETOOLONG, STATUS_ENOTEMPTY,
+        };
+        let (mut sys, home) = folder_kernel();
+        let docs = home.create_folder(&mut sys, b"docs").unwrap();
+        let docs = home.folder(&docs).unwrap();
+        let file = docs.create_file(&mut sys, b"a").unwrap();
+        assert_eq!(
+            home.create_file(&mut sys, b"docs"),
+            Err(Error::Failed(STATUS_EEXIST))
+        );
+        assert_eq!(
+            home.remove(&mut sys, b"docs"),
+            Err(Error::Failed(STATUS_ENOTEMPTY))
+        );
+        assert_eq!(
+            home.lookup(&mut sys, b".."),
+            Err(Error::Failed(STATUS_EINVAL))
+        );
+        assert_eq!(
+            home.create_file(&mut sys, &[b'x'; 33]),
+            Err(Error::Failed(STATUS_ENAMETOOLONG))
+        );
+        assert_eq!(home.folder(&file), Err(Error::Failed(STATUS_ENOTDIR)));
+        assert_eq!(
+            Object::new(0x55, docs.id()).write_at(&mut sys, 0, b"x"),
+            Err(Error::Failed(STATUS_EISDIR))
+        );
+        docs.remove(&mut sys, b"a").unwrap();
+        home.remove(&mut sys, b"docs").unwrap();
+        assert!(names(&mut sys, home).is_empty());
+    }
+
+    /// #509: an opened subfolder's handle reaches its subtree and nothing else, and a handle
+    /// opened without `WRITE` changes nothing.
+    #[test]
+    fn an_opened_subfolder_reaches_neither_its_parent_nor_a_sibling() {
+        let (mut sys, home) = folder_kernel();
+        let a = home.create_folder(&mut sys, b"a").unwrap();
+        let b = home.create_folder(&mut sys, b"b").unwrap();
+        let secret = home.create_file(&mut sys, b"secret").unwrap();
+        let theirs = home
+            .folder(&b)
+            .unwrap()
+            .create_file(&mut sys, b"theirs")
+            .unwrap();
+        let opened = home.open(&mut sys, &a, Rights::empty()).unwrap();
+        assert_ne!(opened.handle(), home.handle());
+        assert_eq!(opened.id(), a.id);
+        opened.create_file(&mut sys, b"mine").unwrap();
+        assert_eq!(names(&mut sys, opened), [b"mine".to_vec()]);
+        let root = sys.fixed_folder(PROBE_FOLDER);
+        let mut out = [0u8; 8];
+        for id in [root, b.id, secret.id, theirs.id] {
+            let through = Folder::new(opened.handle(), id);
+            assert_eq!(
+                through.lookup(&mut sys, b"secret"),
+                Err(Error::Failed(STATUS_ENOENT)),
+                "{id:#x}"
+            );
+            assert_eq!(
+                Object::new(opened.handle(), id).read_at(&mut sys, 0, &mut out),
+                Err(Error::Failed(STATUS_ENOENT))
+            );
+        }
+        // Its fixed-id parent is not even forwarded.
+        assert_eq!(
+            Folder::new(opened.handle(), PROBE_FOLDER).lookup(&mut sys, b"a"),
+            Err(Error::Failed(STATUS_EACCES))
+        );
+        assert_eq!(
+            opened.rename(&mut sys, b"mine", Folder::new(0, b.id), b"mine"),
+            Err(Error::Failed(STATUS_ENOENT))
+        );
+        // A read-only handle reads and changes nothing.
+        let read_only = home.open(&mut sys, &a, Rights::READ).unwrap();
+        assert_eq!(names(&mut sys, read_only), [b"mine".to_vec()]);
+        assert_eq!(
+            read_only.create_file(&mut sys, b"more"),
+            Err(Error::Failed(STATUS_EACCES))
+        );
+        assert_eq!(
+            home.open(&mut sys, &secret, Rights::empty()),
+            Err(Error::Failed(STATUS_ENOTDIR))
+        );
     }
 
     #[test]

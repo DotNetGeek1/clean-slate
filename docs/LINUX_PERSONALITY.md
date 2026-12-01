@@ -265,6 +265,47 @@ port writes: up to six save games of at most 180 KiB, its config file, and optio
 screenshots and demos. It is not a filesystem; the object store stays a boot/config and
 `/tmp` store, and a real filesystem is a later milestone item.
 
+`/home` is the Linux projection of the native home folder (#509, #440): home is defined in
+`clean-slate-native-abi::directory` (`HOME_DIRECTORY_ID`, the store folder `home` the storage
+service creates), and `/home` shows its files. Each file is a file of that folder, reached by
+its store id, and creates, renames and unlinks are the storage service's folder operations
+(`CREATE_FILE`, `RENAME`, `REMOVE`; [ARCHITECTURE.md](ARCHITECTURE.md#m63-persistent-object-capability-surface)).
+The kernel keeps the view, a slot table with each file's store id
+(`process::linux_fs::home_table`, the native directory table type, and `home_backend`,
+requests), listed from the folder on first use. Folders in home (`Documents/`) and files whose
+names do not fit 27 bytes are not shown, nor anything past the first 15 files. The grant's
+capability carries `DIRECTORY` on the home folder, as a native app's does.
+
+| Limit | Value |
+|-------|-------|
+| Namespace nodes | 64 (`LINUX_FS_MAX_NODES`) |
+| `/tmp` entries | 8 (dirs + files) |
+| `/tmp` file bytes | 512 (`OBJECT_MAX_PAYLOAD_BYTES`) |
+| Tmp object ids | `0x4c_0000` .. +4 files |
+
+Boot (`m9-rootfs`): `init_namespace(linux_rootfs::image())` after integrity log.
+Linux launch grants tmp object capabilities (`grant_linux_tmp_object_capabilities`);
+failure is fail-closed. Tmp I/O uses `ObjectRequestQueue::submit` +
+`block_linux_syscall(0x46 << 56 | request_id)`; `service_complete` wakes the
+blocked syscall. Restart idempotency: poll completed slot before resubmit.
+
+**Lifecycle (12 events):** rootfs integrity log → namespace init → tmp capability
+grant → open path resolve → descriptor alloc → rootfs read or object RMW write →
+object queue submit → block → service_complete wake → restart poll → read copy →
+close (offset discard) → process teardown (namespace retained).
+
+**Debt:** compatibility policy is kernel-resident for M9; mandate prefers a
+userspace fs service — this lane is a broker, not a VFS.
+
+QEMU acceptance: `cargo xtask test-m9-linux-fs` (`fixtures/linux-fs-probe/`).
+
+## #304 — persistent `/home` (stage 1)
+
+`/home` is one flat, writable directory that survives reboots, sized for what a Linux Doom
+port writes: up to six save games of at most 180 KiB, its config file, and optional
+screenshots and demos. It is not a filesystem; the object store stays a boot/config and
+`/tmp` store, and a real filesystem is a later milestone item.
+
 Each file is one storage-service object (`0x4D_0001` + slot), and a 512-byte name table
 (object `0x4D_0000`, magic `CSHOME01`, 15 entries of length + name) lists them. The kernel
 code is `process::linux_fs::home_table` (the native directory table, `clean-slate-native-abi::directory`, #312) and `home_backend` (requests). The table object's capability carries `DIRECTORY`, the native directory right that reaches its entry objects.
@@ -281,15 +322,15 @@ code is `process::linux_fs::home_table` (the native directory table, `clean-slat
 carry an `offset` (request bytes 40..48; the payload moves to 48). `WRITE_AT` and
 `TRUNCATE` are staged, not committed; the next whole-object `WRITE` or `DELETE`, or a
 `COMMIT`, commits them with it. The `/home` broker authorises every request against the
-caller's right on the table object. Native holders reach the same ops through
+caller's directory capability on the home folder. Native holders reach the same ops through
 `OBJECT_SUBOP_SUBMIT_AT` (#312; see [ARCHITECTURE.md](ARCHITECTURE.md#m63-persistent-object-capability-surface)).
 The storage service answers `NO_SPACE` (status 5) past its live-bytes budget or a full
 object table.
 
-**Durability.** Writing the table, with every file's current length, commits the table
-and all staged file bytes together. It is written on create, rename and unlink, and by
-`close` of a written fd, `fsync` and `fdatasync`. A crash loses writes since the last
-commit, never the agreement between the table's lengths and the bytes.
+**Durability.** A create, rename or unlink is committed by the storage service before it
+completes, with every staged file write. `close` of a written fd, `fsync` and `fdatasync`
+commit (`COMMIT` on the home folder) when anything changed since the last commit. A crash
+loses writes since the last commit.
 
 **Syscalls.** `open` (`O_CREAT`, `O_TRUNC`; `O_APPEND` and `O_EXCL` stay `EINVAL`), `read`, `write` (any
 length; file writes are no longer clamped to 4096 bytes), `lseek`, `close`, `stat`,
@@ -303,11 +344,11 @@ authority line reads `tmp-objects=5`.
 that exits without closing a written file leaves the change staged until the next commit.
 No subdirectories, locking, permissions or timestamps.
 
-**Privacy ledger (#409).** `/home` is the home directory's table, which is ledgered, so the
-storage service records the Linux shell's file access there too (see
+**Privacy ledger (#409).** `/home` is the home folder, which is ledgered, so the storage
+service records the Linux shell's file access there too (see
 [ARCHITECTURE.md](ARCHITECTURE.md#m5-storage-layering), file access records): the broker submits
-each request under the table (`object_queue_submit_under`), and the kernel attests the
-caller's app. Attribution is in scope only as far as the kernel can attest it: a process that
+each request under the home folder's capability (`object_queue_submit_under`), and the kernel
+attests the caller's app. Attribution is in scope only as far as the kernel can attest it: a process that
 is a manifest row's instance, or a fork child of a network client row, counts as that row; a
 fork child of any other row is unattributed (app 0). `/tmp` objects are not ledgered. The
 `test-system-ledger` lane (#411) covers native apps only.

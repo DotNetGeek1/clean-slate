@@ -19,7 +19,7 @@ pub const TERMINAL_MEMORY_PAGES: u64 = 768;
 /// output goes to the terminal window and its input comes only from there. The terminal going
 /// away ends its input, so it exits and is started again for the next terminal. It holds no
 /// Linux grants: no `/tmp`, no sockets, no serial input. Its file commands (#390) work in the
-/// home directory, the Linux shell's `/home`. Its system and network commands (#391) use the
+/// home folder (#509), which the Linux personality projects at `/home`. Its system and network commands (#391) use the
 /// native network client under the terminal shell's network policy, the launcher (`apps`,
 /// `start`, and with `LauncherPower` `shutdown` and `reboot`, #375) and the resource snapshot (`ps`, `mem`).
 /// `ledger` reads the privacy ledger (#411) with `Grant::LedgerReader`.

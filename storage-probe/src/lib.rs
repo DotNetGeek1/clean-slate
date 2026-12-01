@@ -7,19 +7,130 @@
 //! through the buffer, checked, and truncated to 4 KiB; a 4 KiB entry is read back, checked,
 //! and unlinked. The lane boots three times on one data disk, so every stage starts from what
 //! the last boot committed.
+//!
+//! Before that, [`check_folders`] (#509) checks a folder handle's isolation in the probe's
+//! folder directory, every boot: the subfolder `a`'s note written on the disk's first boot is
+//! read back through a handle opened on `a`, which reaches nothing outside `a`.
 
 #![cfg_attr(not(test), no_std)]
 
+use clean_slate_capability::Rights;
+use clean_slate_native_abi::object::FolderRecord;
 use clean_slate_native_abi::status::{
-    STATUS_EAGAIN, STATUS_ENOENT, STATUS_ESTALE, STATUS_ETIMEDOUT,
+    STATUS_EACCES, STATUS_EAGAIN, STATUS_ENOENT, STATUS_ESTALE, STATUS_ETIMEDOUT,
 };
 use clean_slate_runtime::buffer::SharedBuffer;
-use clean_slate_runtime::storage::{Directory, Entry};
+use clean_slate_runtime::storage::{Directory, Entry, Folder, Object};
 use clean_slate_runtime::{Error, Syscalls};
 use clean_slate_service_fixtures::storage_probe::{
     probe_byte, ProbeFailure, ProbeStage, ProbeStep, STORAGE_PROBE_FILE_BYTES,
-    STORAGE_PROBE_FILE_NAME, STORAGE_PROBE_TRUNCATED_BYTES,
+    STORAGE_PROBE_FILE_NAME, STORAGE_PROBE_FOLDER_NOTE, STORAGE_PROBE_TRUNCATED_BYTES,
 };
+
+/// Checks folder isolation in `folder`, the probe's folder directory (#509). Makes subfolders
+/// `a` and `b` (with a file in `b`) and `a`'s note on a disk's first boot, then opens a handle
+/// on `a` and checks it reads the note and reaches nothing outside `a`: not `b` or its file
+/// (the storage service refuses them), not the folder directory itself (the kernel refuses
+/// it), and no move out of `a`.
+pub fn check_folders<S: Syscalls>(
+    sys: &mut S,
+    folder: Folder,
+    mut note: impl FnMut(&mut S, ProbeStep),
+) -> Result<(), ProbeFailure> {
+    note(sys, ProbeStep::FolderSetup);
+    let setup = |error| failure(ProbeStep::FolderSetup, error);
+    let a = child(sys, folder, b"a", true).map_err(setup)?;
+    let b = child(sys, folder, b"b", true).map_err(setup)?;
+    let in_a = folder.folder(&a).map_err(setup)?;
+    let in_b = folder.folder(&b).map_err(setup)?;
+    let theirs = child(sys, in_b, b"theirs", false).map_err(setup)?;
+    let mine = match in_a.lookup(sys, b"note") {
+        Ok(record) => record,
+        Err(Error::Failed(STATUS_ENOENT)) => {
+            let record = in_a.create_file(sys, b"note").map_err(setup)?;
+            in_a.file(&record)
+                .write_at(sys, 0, STORAGE_PROBE_FOLDER_NOTE)
+                .map_err(setup)?;
+            in_a.commit(sys).map_err(setup)?;
+            record
+        }
+        Err(error) => return Err(setup(error)),
+    };
+
+    note(sys, ProbeStep::FolderOpen);
+    let opened = folder
+        .open(sys, &a, Rights::empty())
+        .map_err(|error| failure(ProbeStep::FolderOpen, error))?;
+
+    note(sys, ProbeStep::FolderIsolation);
+    let isolation = |error| failure(ProbeStep::FolderIsolation, error);
+    let found = opened.lookup(sys, b"note").map_err(isolation)?;
+    let mut bytes = [0u8; 64];
+    let read = opened
+        .file(&found)
+        .read_at(sys, 0, &mut bytes)
+        .map_err(isolation)?;
+    if found.id != mine.id || &bytes[..read] != STORAGE_PROBE_FOLDER_NOTE {
+        return Err(ProbeFailure {
+            step: ProbeStep::FolderIsolation,
+            detail: read as u64,
+        });
+    }
+    let reach = opened.handle();
+    let checks: [(u64, Result<(), Error>); 5] = [
+        (
+            STATUS_ENOENT,
+            Folder::new(reach, b.id).lookup(sys, b"theirs").map(drop),
+        ),
+        (
+            STATUS_ENOENT,
+            Object::new(reach, theirs.id)
+                .read_at(sys, 0, &mut bytes)
+                .map(drop),
+        ),
+        (
+            STATUS_ENOENT,
+            opened
+                .rename(sys, b"note", Folder::new(reach, b.id), b"note")
+                .map(drop),
+        ),
+        (
+            STATUS_ENOENT,
+            opened.open(sys, &b, Rights::empty()).map(drop),
+        ),
+        (
+            STATUS_EACCES,
+            Folder::new(reach, folder.id()).lookup(sys, b"a").map(drop),
+        ),
+    ];
+    for (number, (expected, result)) in checks.into_iter().enumerate() {
+        match result {
+            Err(Error::Failed(status)) if status == expected => {}
+            Err(error) => return Err(isolation(error)),
+            Ok(()) => {
+                return Err(ProbeFailure {
+                    step: ProbeStep::FolderIsolation,
+                    detail: number as u64 + 1,
+                })
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The child `name` of `folder`, made (a folder, or an empty file) when it is missing.
+fn child<S: Syscalls>(
+    sys: &mut S,
+    folder: Folder,
+    name: &[u8],
+    is_folder: bool,
+) -> Result<FolderRecord, Error> {
+    match folder.lookup(sys, name) {
+        Err(Error::Failed(STATUS_ENOENT)) if is_folder => folder.create_folder(sys, name),
+        Err(Error::Failed(STATUS_ENOENT)) => folder.create_file(sys, name),
+        other => other,
+    }
+}
 
 const FILE_BYTES: usize = STORAGE_PROBE_FILE_BYTES as usize;
 const TRUNCATED_BYTES: usize = STORAGE_PROBE_TRUNCATED_BYTES as usize;

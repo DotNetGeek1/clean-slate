@@ -7,7 +7,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
-use clean_slate_runtime::storage::Directory;
+use clean_slate_runtime::storage::Folder;
 use clean_slate_runtime::Syscalls;
 
 use crate::parse::{self, Part, Simple, Word};
@@ -198,7 +198,7 @@ pub struct State {
     pub exit: Option<Status>,
     /// The home directory the file commands and `>` work in (#390), when the shell's row
     /// holds it.
-    pub home: Option<Directory>,
+    pub home: Option<Folder>,
 }
 
 impl State {

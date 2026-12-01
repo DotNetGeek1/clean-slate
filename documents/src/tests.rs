@@ -66,7 +66,7 @@ fn fake_store() -> DocStore<FakeKernel> {
     let mut sys = FakeKernel::new();
     sys.grant_directory(DOCS_HANDLE, DOCUMENTS_DIRECTORY_ID);
     let mut store = DocStore::new(sys, Directory::new(DOCS_HANDLE, DOCUMENTS_DIRECTORY_ID));
-    assert_eq!(store.ensure(), Ok(true), "a first start writes the table");
+    // The folder is the storage service's (#509): the app never writes one.
     assert_eq!(store.ensure(), Ok(false));
     store
 }
