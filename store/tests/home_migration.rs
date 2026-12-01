@@ -130,7 +130,7 @@ fn the_captured_tables_move_into_the_home_and_documents_folders() {
         Migrated {
             tables: 2,
             files: 8,
-            refused: 0
+            recovered: 0
         }
     );
     assert_eq!(store.committed_generation(), generation + 1, "one commit");
@@ -164,8 +164,10 @@ fn a_store_without_tables_is_not_written() {
     assert_eq!(store.committed_generation(), 0);
 }
 
+/// L4: a table that does not decode loses nothing: it and its entry objects move whole into
+/// `home/recovered`, where they can be seen.
 #[test]
-fn a_table_that_does_not_decode_is_left_with_its_files() {
+fn a_table_that_does_not_decode_is_recovered_whole() {
     let mut store = mount(FIXTURE);
     store
         .write_object(HOME_DIRECTORY_ID, "damaged", &[0xAB; 512])
@@ -177,21 +179,43 @@ fn a_table_that_does_not_decode_is_left_with_its_files() {
         Migrated {
             tables: 1,
             files: 2,
-            refused: 1
+            recovered: 1
         }
     );
-    // Documents moved; home's table and files are where they were.
     let files = folder_files(&store);
-    assert_eq!(files.len(), 2);
     assert!(files.contains_key("home/Documents/letter.txt"));
+    assert_eq!(files["home/recovered/recovered-4d0000"], vec![0xAB; 512]);
     assert_eq!(
-        store.read_object_by_id(HOME_DIRECTORY_ID),
-        Ok(vec![0xAB; 512])
+        files["home/recovered/recovered-4d0001"],
+        b"remember the milk\n".to_vec()
     );
+    // Slot 3's bytes come whole, the ones past its recorded length too, and the orphan.
     assert_eq!(
-        store.read_object_by_id(entry_object_id(HOME_DIRECTORY_ID, 0)),
-        Ok(b"remember the milk\n".to_vec())
+        files["home/recovered/recovered-4d0004"],
+        b"keep|drop-this".to_vec()
     );
+    assert_eq!(files["home/recovered/recovered-4d000a"], b"orphan".to_vec());
+    assert_eq!(table_objects_left(&store), 0);
+}
+
+/// L3: once the home folder exists the move never runs again: a table object that appears
+/// later is never decoded into files.
+#[test]
+fn a_table_that_appears_after_the_move_is_never_decoded() {
+    let mut store = mount(FIXTURE);
+    migrate_home_tables(&mut store).unwrap();
+    let image = store.into_inner().durable_bytes().to_vec();
+    let mut store = mount(&image);
+    let mut table = DirectoryTable::empty();
+    table.create_at(0, b"planted").unwrap();
+    store
+        .write_object(HOME_DIRECTORY_ID, "late", &table.encode())
+        .unwrap();
+    store.commit().unwrap();
+    let generation = store.committed_generation();
+    assert_eq!(migrate_home_tables(&mut store), Ok(Migrated::default()));
+    assert_eq!(store.committed_generation(), generation);
+    assert_eq!(folder_files(&store), expected());
 }
 
 /// Every subset of the pending writes when there are few; otherwise none, all, each prefix,

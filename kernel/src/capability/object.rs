@@ -599,7 +599,8 @@ fn folder_access_fits(
     match op {
         OBJECT_OP_CREATE_FOLDER | OBJECT_OP_CREATE_FILE => store_id && mode == FileAccess::Create,
         OBJECT_OP_REMOVE => store_id && mode == FileAccess::Delete,
-        OBJECT_OP_RENAME => store_id && mode == FileAccess::Rename,
+        // A rename that replaces a file also deletes it.
+        OBJECT_OP_RENAME => store_id && matches!(mode, FileAccess::Rename | FileAccess::Delete),
         OBJECT_OP_LIST | OBJECT_OP_LOOKUP | OBJECT_OP_OPEN_FOLDER => {
             (store_id || own) && mode == FileAccess::Read
         }
@@ -2616,6 +2617,21 @@ mod tests {
             PROBE_FOLDER,
             FOLDER_A,
             FileAccess::Rename
+        ));
+        // The file a rename replaces is a delete.
+        assert!(folder_access_fits(
+            OBJECT_OP_RENAME,
+            PROBE_FOLDER,
+            PROBE_FOLDER,
+            FOLDER_A + 1,
+            FileAccess::Delete
+        ));
+        assert!(!folder_access_fits(
+            OBJECT_OP_RENAME,
+            PROBE_FOLDER,
+            PROBE_FOLDER,
+            FOLDER_A + 1,
+            FileAccess::Write
         ));
         assert!(folder_access_fits(
             OBJECT_OP_LIST,

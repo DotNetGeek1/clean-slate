@@ -55,6 +55,12 @@ pub fn resolve_folder_directory<D: BlockDevice>(store: &ObjectStore<D>, id: u64)
 /// Creates the fixed-id folders that are missing ([`FOLDER_DIRECTORIES`], parents first)
 /// and commits them, once, when the service starts; returns how many it created. A store
 /// that has them all is not written.
+///
+/// A fixed folder that cannot be made is left absent, and the service serves without it:
+/// its capabilities reach nothing (`NOT_FOUND`) until a later start makes it. That is the
+/// rule when its name in its parent is taken by a file (user data is never deleted or renamed
+/// to make room), when its parent is absent, and when the object table is full. Only a
+/// failed commit is an error, and the storage service starts anyway (#509).
 pub fn ensure_folder_directories<D: BlockDevice>(
     store: &mut ObjectStore<D>,
 ) -> Result<usize, StoreError> {
@@ -65,7 +71,8 @@ pub fn ensure_folder_directories<D: BlockDevice>(
     Ok(created)
 }
 
-/// [`ensure_folder_directories`] without the commit: the missing fixed-id folders, staged.
+/// [`ensure_folder_directories`] without the commit: the missing fixed-id folders that can
+/// be made, staged. Never fails: one that cannot be made is skipped.
 pub fn stage_folder_directories<D: BlockDevice>(
     store: &mut ObjectStore<D>,
 ) -> Result<usize, StoreError> {
@@ -75,13 +82,108 @@ pub fn stage_folder_directories<D: BlockDevice>(
             continue;
         }
         let parent = match fixed.parent {
-            Some(parent) => resolve_folder_directory(store, parent).ok_or(StoreError::NotFound)?,
+            Some(parent) => match resolve_folder_directory(store, parent) {
+                Some(parent) => parent,
+                None => continue,
+            },
             None => ROOT_FOLDER_ID,
         };
-        store.create_folder(parent, fixed.name)?;
-        created += 1;
+        if store.create_folder(parent, fixed.name).is_ok() {
+            created += 1;
+        }
     }
     Ok(created)
+}
+
+/// The store ids of the fixed-id folders that exist (#509).
+fn fixed_folder_ids<D: BlockDevice>(store: &ObjectStore<D>) -> Vec<u64> {
+    FOLDER_DIRECTORIES
+        .iter()
+        .filter_map(|fixed| resolve_folder_directory(store, fixed.id))
+        .collect()
+}
+
+/// Whether `name` in folder `parent` is a fixed-id folder's own name and place (#509): no
+/// other object takes it, so the fixed folder is never shadowed, and one that is absent can
+/// be made again at the next start.
+fn reserved_name<D: BlockDevice>(store: &ObjectStore<D>, parent: u64, name: &str) -> bool {
+    FOLDER_DIRECTORIES.iter().any(|fixed| {
+        fixed.name == name
+            && match fixed.parent {
+                Some(fixed_parent) => resolve_folder_directory(store, fixed_parent) == Some(parent),
+                None => parent == ROOT_FOLDER_ID,
+            }
+    })
+}
+
+/// Most bytes home's subtree holds, Documents and every folder in it included (#509). The
+/// storage service's live-byte budget (`STORAGE_SERVICE_LIVE_BYTES_BUDGET`, about 2.67 MiB) is
+/// shared with what the system itself keeps: the audit store (at most three 256 KiB segments),
+/// the per-app state directories (64 KiB each, room for eight rows), the ledger index and
+/// Linux `/tmp`. Home takes 1.25 MiB, as much as a Linux Doom port's six 180 KiB saves and its
+/// config, and leaves [`SYSTEM_RESERVED_BYTES`] to the rest.
+pub const HOME_MAX_BYTES: u64 = 1280 * 1024;
+/// The live bytes the system keeps out of home's reach (#509): three audit segments, eight
+/// app state directories, and 128 KiB for the ledger index and `/tmp`.
+pub const SYSTEM_RESERVED_BYTES: u64 = 3 * 256 * 1024 + 8 * APP_STATE_MAX_BYTES + 128 * 1024;
+const _: () = assert!(
+    HOME_MAX_BYTES + SYSTEM_RESERVED_BYTES
+        <= clean_slate_service_fixtures::STORAGE_SERVICE_LIVE_BYTES_BUDGET
+);
+/// Most bytes the storage probe's folder holds: it keeps a note and two folders.
+pub const PROBE_FOLDER_MAX_BYTES: u64 = 64 * 1024;
+/// Most objects the storage probe's folder holds.
+pub const PROBE_FOLDER_MAX_OBJECTS: usize = 32;
+
+/// The limit on fixed-id folder `id`'s subtree: objects (the folder itself not counted) and
+/// bytes (#509). Home holds at most a quarter of the store's object table (1023 objects on
+/// the lanes' 64 MiB disk, 32 on the smallest store) and [`HOME_MAX_BYTES`]; Documents is in
+/// home and counts against home's limit, whichever capability a request comes through, so
+/// neither a Documents capability nor a folder handle gets around it. `None`: no limit of its
+/// own.
+pub fn folder_limit<D: BlockDevice>(store: &ObjectStore<D>, id: u64) -> Option<(usize, u64)> {
+    match id {
+        clean_slate_native_abi::directory::HOME_DIRECTORY_ID => {
+            Some((store.max_objects() / 4, HOME_MAX_BYTES))
+        }
+        clean_slate_native_abi::directory::STORAGE_PROBE_FOLDER_ID => {
+            Some((PROBE_FOLDER_MAX_OBJECTS, PROBE_FOLDER_MAX_BYTES))
+        }
+        _ => None,
+    }
+}
+
+/// Whether adding `objects` objects and `bytes` bytes at `target` would take a limited
+/// fixed folder containing it past its limit (#509). A limit whose folder already holds
+/// `moving` (a move inside it) gains nothing. Content already past a limit stays; only growth
+/// is refused.
+fn over_folder_limits<D: BlockDevice>(
+    store: &ObjectStore<D>,
+    target: u64,
+    objects: usize,
+    bytes: u64,
+    moving: Option<u64>,
+) -> bool {
+    if objects == 0 && bytes == 0 {
+        return false;
+    }
+    FOLDER_DIRECTORIES.iter().any(|fixed| {
+        let Some((max_objects, max_bytes)) = folder_limit(store, fixed.id) else {
+            return false;
+        };
+        let Some(root) = resolve_folder_directory(store, fixed.id) else {
+            return false;
+        };
+        if target != root && !store.is_within(root, target) {
+            return false;
+        }
+        if moving.is_some_and(|moving| store.is_within(root, moving)) {
+            return false;
+        }
+        let (held_objects, held_bytes) = store.subtree_usage(root);
+        (objects > 0 && held_objects + objects > max_objects)
+            || (bytes > 0 && held_bytes + bytes > max_bytes)
+    })
 }
 
 fn kind_of<D: BlockDevice>(store: &ObjectStore<D>, id: u64) -> Option<ObjectKind> {
@@ -104,7 +206,11 @@ pub fn admitted_object<D: BlockDevice>(
         let root = resolve_folder_directory(store, directory).ok_or(OBJECT_STATUS_NOT_FOUND)?;
         return reach(store, directory, root, request.object_id).ok_or(OBJECT_STATUS_NOT_FOUND);
     }
-    if is_tree_id(request.object_id) || is_folder_op(request.op) {
+    // A fixed folder's id is its capability's to name, never a plain object's (#509).
+    if is_tree_id(request.object_id)
+        || is_folder_op(request.op)
+        || folder_directory(request.object_id).is_some()
+    {
         return Err(OBJECT_STATUS_NOT_FOUND);
     }
     Ok(request.object_id)
@@ -112,7 +218,7 @@ pub fn admitted_object<D: BlockDevice>(
 
 /// `id` as a holder of folder directory `directory` (whose folder is `root`) names it: the
 /// directory's id is its folder, and a store id counts only within the folder's subtree.
-fn reach<D: BlockDevice>(
+pub(crate) fn reach<D: BlockDevice>(
     store: &ObjectStore<D>,
     directory: u64,
     root: u64,
@@ -186,6 +292,12 @@ fn record_of<D: BlockDevice>(store: &ObjectStore<D>, id: u64) -> Option<FolderRe
 
 /// Serves folder op `request` on `folder`, an admitted folder (#509). A change is committed
 /// before it completes.
+///
+/// The fixed-id folders stay where they are: a fixed folder is never removed, renamed or
+/// moved, and no other object takes a fixed folder's name in its parent
+/// ([`reserved_name`]), so home and its Documents can be neither taken away nor shadowed,
+/// whichever capability names them. Growth past a fixed folder's limit ([`folder_limit`]) is
+/// refused with `OBJECT_STATUS_NO_SPACE` and stages nothing.
 fn serve_folder<D: BlockDevice>(
     store: &mut ObjectStore<D>,
     request: &ObjectServiceRequest,
@@ -196,6 +308,12 @@ fn serve_folder<D: BlockDevice>(
     match request.op {
         OBJECT_OP_CREATE_FOLDER | OBJECT_OP_CREATE_FILE => {
             let name = utf8(payload)?;
+            if reserved_name(store, folder, name) {
+                return Err(OBJECT_STATUS_REFUSED);
+            }
+            if over_folder_limits(store, folder, 1, 0, None) {
+                return Err(OBJECT_STATUS_NO_SPACE);
+            }
             if request.op == OBJECT_OP_CREATE_FOLDER {
                 store.create_folder(folder, name)
             } else {
@@ -224,9 +342,12 @@ fn serve_folder<D: BlockDevice>(
                 .collect())
         }
         OBJECT_OP_REMOVE => {
-            store
-                .remove(folder, utf8(payload)?)
-                .map_err(folder_status)?;
+            let name = utf8(payload)?;
+            let child = store.lookup(folder, name).map_err(folder_status)?;
+            if fixed_folder_ids(store).contains(&child.id) {
+                return Err(OBJECT_STATUS_REFUSED);
+            }
+            store.remove(folder, name).map_err(folder_status)?;
             commit(store)?;
             Ok(Vec::new())
         }
@@ -236,8 +357,26 @@ fn serve_folder<D: BlockDevice>(
                 .ok_or(OBJECT_STATUS_NOT_FOUND)?;
             let target = reach(store, request.directory, root, request.offset)
                 .ok_or(OBJECT_STATUS_NOT_FOUND)?;
+            let (from, to) = (utf8(from)?, utf8(to)?);
+            let child = store.lookup(folder, from).map_err(folder_status)?;
+            if fixed_folder_ids(store).contains(&child.id) {
+                return Err(OBJECT_STATUS_REFUSED);
+            }
+            if (target != folder || from != to) && reserved_name(store, target, to) {
+                return Err(OBJECT_STATUS_REFUSED);
+            }
+            let (objects, bytes) = store.subtree_usage(child.id);
+            if over_folder_limits(
+                store,
+                target,
+                objects + 1,
+                bytes + child.len as u64,
+                Some(child.id),
+            ) {
+                return Err(OBJECT_STATUS_NO_SPACE);
+            }
             store
-                .rename(folder, utf8(from)?, target, utf8(to)?)
+                .rename(folder, from, target, to)
                 .map_err(folder_status)?;
             commit(store)?;
             Ok(Vec::new())
@@ -366,6 +505,14 @@ pub fn serve<D: BlockDevice>(
     }
     if over_budget(store, request, payload.len(), budget)
         || over_app_state_limit(store, request, payload.len())
+        || (is_tree_id(target)
+            && over_folder_limits(
+                store,
+                target,
+                0,
+                growth(store, request, payload.len()),
+                None,
+            ))
     {
         return (OBJECT_STATUS_NO_SPACE, None);
     }
@@ -1469,5 +1616,453 @@ mod folder_tests {
             run(&mut store, missing, OBJECT_OP_LIST, missing, 0, &[]).0,
             OBJECT_STATUS_NOT_FOUND
         );
+    }
+}
+
+/// #509 review: the fixed folders stay put whatever a holder does, the service starts even
+/// when one cannot be made, and home is held to its limit so the system keeps its room.
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+    use clean_slate_block::fake::FakeBlockDevice;
+    use clean_slate_block::{BlockDeviceId, BlockGeometry};
+    use clean_slate_native_abi::directory::{
+        app_state_directory_id, entry_object_id, DOCUMENTS_DIRECTORY_ID, HOME_DIRECTORY_ID,
+    };
+    use clean_slate_native_abi::object::encode_rename;
+
+    const HOME: u64 = HOME_DIRECTORY_ID;
+    const DOCS: u64 = DOCUMENTS_DIRECTORY_ID;
+    const BUDGET: u64 = 4 * 1024 * 1024;
+    const AUDIT_STORE: u64 = 0x004F_0000;
+
+    /// 8 MiB: room for home's byte limit; the object table allows 128 objects, so home holds
+    /// 32.
+    fn store() -> ObjectStore<FakeBlockDevice> {
+        let geometry = BlockGeometry::new(BlockDeviceId::new(24), 512, 2048, 8, false).unwrap();
+        let mut store = ObjectStore::format(FakeBlockDevice::new(geometry).unwrap()).unwrap();
+        ensure_folder_directories(&mut store).unwrap();
+        store
+    }
+
+    fn big_store() -> ObjectStore<FakeBlockDevice> {
+        let geometry = BlockGeometry::new(BlockDeviceId::new(25), 512, 16384, 8, false).unwrap();
+        let mut store = ObjectStore::format(FakeBlockDevice::new(geometry).unwrap()).unwrap();
+        ensure_folder_directories(&mut store).unwrap();
+        store
+    }
+
+    /// A power cycle: the durable image mounted again, then what the service does at start.
+    fn restart(store: ObjectStore<FakeBlockDevice>) -> ObjectStore<FakeBlockDevice> {
+        let device = store.into_inner();
+        let rebooted =
+            FakeBlockDevice::from_durable_bytes(device.geometry(), device.durable_bytes()).unwrap();
+        let mut store = ObjectStore::mount(rebooted).unwrap();
+        assert!(crate::home_migration::migrate_home_tables(&mut store).is_ok());
+        assert!(ensure_folder_directories(&mut store).is_ok());
+        store
+    }
+
+    fn run(
+        store: &mut ObjectStore<FakeBlockDevice>,
+        directory: u64,
+        op: u64,
+        object: u64,
+        offset: u64,
+        payload: &[u8],
+    ) -> (u64, Option<Vec<u8>>) {
+        let mut request = ObjectServiceRequest::new(1, op, object, payload.len() as u64);
+        request.offset = offset;
+        request.directory = directory;
+        request.payload[..payload.len().min(OBJECT_MAX_PAYLOAD_BYTES)]
+            .copy_from_slice(&payload[..payload.len().min(OBJECT_MAX_PAYLOAD_BYTES)]);
+        serve(store, &request, payload, BUDGET)
+    }
+
+    fn id(reply: (u64, Option<Vec<u8>>)) -> u64 {
+        assert_eq!(reply.0, OBJECT_STATUS_OK, "{reply:?}");
+        FolderRecord::decode(&reply.1.unwrap()).unwrap().id
+    }
+
+    fn rename(from: &[u8], to: &[u8]) -> Vec<u8> {
+        let (payload, len) = encode_rename(from, to).unwrap();
+        payload[..len].to_vec()
+    }
+
+    /// Home still serves: a listing through its capability works.
+    fn home_serves(store: &mut ObjectStore<FakeBlockDevice>) {
+        assert_eq!(
+            run(store, HOME, OBJECT_OP_LIST, HOME, 0, &[]).0,
+            OBJECT_STATUS_OK
+        );
+    }
+
+    #[test]
+    fn a_fixed_folder_is_never_removed_renamed_moved_or_shadowed() {
+        let mut store = store();
+        let home = resolve_folder_directory(&store, HOME).unwrap();
+        let docs = resolve_folder_directory(&store, DOCS).unwrap();
+        let other = id(run(
+            &mut store,
+            HOME,
+            OBJECT_OP_CREATE_FOLDER,
+            HOME,
+            0,
+            b"other",
+        ));
+        id(run(&mut store, HOME, OBJECT_OP_CREATE_FILE, HOME, 0, b"a"));
+        // Through home's capability, and through a handle on home by its store id (what an
+        // open of home's store id would mint).
+        for directory in [HOME, home] {
+            for (op, folder, offset, payload) in [
+                (OBJECT_OP_REMOVE, HOME, 0, b"Documents".to_vec()),
+                (OBJECT_OP_RENAME, HOME, HOME, rename(b"Documents", b"Docs")),
+                (
+                    OBJECT_OP_RENAME,
+                    HOME,
+                    other,
+                    rename(b"Documents", b"Documents"),
+                ),
+                (OBJECT_OP_CREATE_FILE, HOME, 0, b"Documents".to_vec()),
+                (OBJECT_OP_CREATE_FOLDER, HOME, 0, b"Documents".to_vec()),
+                // A file renamed over the fixed folder's name.
+                (OBJECT_OP_RENAME, HOME, HOME, rename(b"a", b"Documents")),
+            ] {
+                let folder = if folder == HOME && directory == home {
+                    home
+                } else {
+                    folder
+                };
+                let offset = if offset == HOME && directory == home {
+                    home
+                } else {
+                    offset
+                };
+                assert_eq!(
+                    run(&mut store, directory, op, folder, offset, &payload).0,
+                    OBJECT_STATUS_REFUSED,
+                    "op {op} through {directory:#x}"
+                );
+            }
+        }
+        // The folder is a folder, removing its contents is fine, and it is still Documents.
+        assert_eq!(resolve_folder_directory(&store, DOCS), Some(docs));
+        id(run(&mut store, DOCS, OBJECT_OP_CREATE_FILE, DOCS, 0, b"x"));
+        assert_eq!(
+            run(&mut store, DOCS, OBJECT_OP_REMOVE, DOCS, 0, b"x").0,
+            OBJECT_STATUS_OK
+        );
+        let mut store = restart(store);
+        assert_eq!(resolve_folder_directory(&store, DOCS), Some(docs));
+        home_serves(&mut store);
+    }
+
+    /// M1: a name taken by a file, or a full object table, leaves the fixed folder absent:
+    /// the service starts, serves home, answers Documents' capability `NOT_FOUND`, and makes
+    /// the folder at the first start that can. The file is never touched.
+    #[test]
+    fn the_service_starts_when_a_file_holds_documents_name() {
+        let mut store = store();
+        let home = resolve_folder_directory(&store, HOME).unwrap();
+        // A store from before these guards: Documents gone, a file in its place.
+        store.remove(home, "Documents").unwrap();
+        let file = store.create_file(home, "Documents").unwrap();
+        store.write_object_at(file, "-", 0, b"mine").unwrap();
+        store.commit().unwrap();
+        let mut store = restart(store);
+        assert_eq!(resolve_folder_directory(&store, DOCS), None);
+        home_serves(&mut store);
+        assert_eq!(
+            run(&mut store, DOCS, OBJECT_OP_LIST, DOCS, 0, &[]).0,
+            OBJECT_STATUS_NOT_FOUND
+        );
+        assert_eq!(store.read_object_by_id(file), Ok(b"mine".to_vec()));
+        // The person moves the file away: the next start makes the folder.
+        assert_eq!(
+            run(
+                &mut store,
+                HOME,
+                OBJECT_OP_RENAME,
+                HOME,
+                HOME,
+                &rename(b"Documents", b"mine")
+            )
+            .0,
+            OBJECT_STATUS_OK
+        );
+        let mut store = restart(store);
+        assert!(resolve_folder_directory(&store, DOCS).is_some());
+        home_serves(&mut store);
+
+        // A full object table: the folder cannot be made, and the service still starts.
+        let docs = resolve_folder_directory(&store, DOCS).unwrap();
+        store.remove(home, "mine").unwrap();
+        store.delete_object(docs).unwrap();
+        let mut next = 0x1000;
+        while store.objects().len() < store.max_objects() {
+            store.write_object(next, &object_name(next), b"").unwrap();
+            next += 1;
+        }
+        store.commit().unwrap();
+        let mut store = restart(store);
+        assert_eq!(resolve_folder_directory(&store, DOCS), None);
+        home_serves(&mut store);
+    }
+
+    /// M2: a Documents holder that fills its folder is refused at home's object limit, and an
+    /// app's state and the audit store still take writes; a handle on a folder in Documents
+    /// counts against the same limit.
+    #[test]
+    fn filling_documents_stops_at_homes_object_limit() {
+        let mut store = store();
+        let (limit, _) = folder_limit(&store, HOME).unwrap();
+        assert_eq!(limit, store.max_objects() / 4);
+        let inner = id(run(
+            &mut store,
+            DOCS,
+            OBJECT_OP_CREATE_FOLDER,
+            DOCS,
+            0,
+            b"inner",
+        ));
+        let mut made = 0;
+        loop {
+            let name = alloc::format!("f{made}");
+            let (status, _) = run(
+                &mut store,
+                inner,
+                OBJECT_OP_CREATE_FILE,
+                inner,
+                0,
+                name.as_bytes(),
+            );
+            if status == OBJECT_STATUS_NO_SPACE {
+                break;
+            }
+            assert_eq!(status, OBJECT_STATUS_OK);
+            made += 1;
+        }
+        let home = resolve_folder_directory(&store, HOME).unwrap();
+        assert_eq!(store.subtree_usage(home).0, limit);
+        assert_eq!(
+            run(
+                &mut store,
+                DOCS,
+                OBJECT_OP_CREATE_FILE,
+                DOCS,
+                0,
+                b"one-more"
+            )
+            .0,
+            OBJECT_STATUS_NO_SPACE
+        );
+        assert_eq!(
+            run(
+                &mut store,
+                HOME,
+                OBJECT_OP_CREATE_FOLDER,
+                HOME,
+                0,
+                b"one-more"
+            )
+            .0,
+            OBJECT_STATUS_NO_SPACE
+        );
+        // The system's own objects still grow.
+        let state = app_state_directory_id(0x5303);
+        assert_eq!(
+            run(
+                &mut store,
+                state,
+                OBJECT_OP_WRITE_AT,
+                entry_object_id(state, 0),
+                0,
+                b"x"
+            )
+            .0,
+            OBJECT_STATUS_OK
+        );
+        assert_eq!(
+            run(
+                &mut store,
+                AUDIT_STORE,
+                OBJECT_OP_WRITE_AT,
+                AUDIT_STORE + 1,
+                0,
+                b"x"
+            )
+            .0,
+            OBJECT_STATUS_OK
+        );
+        // A move between Documents and the rest of home changes nothing home holds.
+        assert_eq!(
+            run(
+                &mut store,
+                HOME,
+                OBJECT_OP_RENAME,
+                inner,
+                HOME,
+                &rename(b"f0", b"f0")
+            )
+            .0,
+            OBJECT_STATUS_OK
+        );
+    }
+
+    /// M2: bytes are held to [`HOME_MAX_BYTES`] across home's subtree, through Documents and
+    /// through a folder handle alike; growth past it stages nothing, and shrinking or the
+    /// system's objects are not refused.
+    #[test]
+    fn filling_documents_stops_at_homes_byte_limit() {
+        let mut store = big_store();
+        let home_file = id(run(
+            &mut store,
+            HOME,
+            OBJECT_OP_CREATE_FILE,
+            HOME,
+            0,
+            b"big",
+        ));
+        assert_eq!(
+            run(
+                &mut store,
+                HOME,
+                OBJECT_OP_TRUNCATE,
+                home_file,
+                HOME_MAX_BYTES - 10,
+                &[]
+            )
+            .0,
+            OBJECT_STATUS_OK
+        );
+        let inner = id(run(
+            &mut store,
+            DOCS,
+            OBJECT_OP_CREATE_FOLDER,
+            DOCS,
+            0,
+            b"inner",
+        ));
+        let doc = id(run(&mut store, DOCS, OBJECT_OP_CREATE_FILE, inner, 0, b"d"));
+        assert_eq!(
+            run(&mut store, inner, OBJECT_OP_WRITE_AT, doc, 0, &[7; 10]).0,
+            OBJECT_STATUS_OK
+        );
+        for (directory, object, offset) in [
+            (DOCS, doc, 10),
+            (inner, doc, 10),
+            (HOME, home_file, HOME_MAX_BYTES - 10),
+        ] {
+            assert_eq!(
+                run(
+                    &mut store,
+                    directory,
+                    OBJECT_OP_WRITE_AT,
+                    object,
+                    offset,
+                    b"x"
+                )
+                .0,
+                OBJECT_STATUS_NO_SPACE,
+                "{directory:#x}"
+            );
+        }
+        assert_eq!(store.object_len(doc), Ok(10));
+        // Rewriting in place and shrinking are fine.
+        assert_eq!(
+            run(&mut store, DOCS, OBJECT_OP_WRITE_AT, doc, 0, &[8; 10]).0,
+            OBJECT_STATUS_OK
+        );
+        assert_eq!(
+            run(&mut store, HOME, OBJECT_OP_TRUNCATE, home_file, 0, &[]).0,
+            OBJECT_STATUS_OK
+        );
+        assert_eq!(
+            run(&mut store, DOCS, OBJECT_OP_WRITE_AT, doc, 10, b"x").0,
+            OBJECT_STATUS_OK
+        );
+        // Room the system keeps: an app's state and the audit store grow past what home has.
+        assert_eq!(
+            run(
+                &mut store,
+                HOME,
+                OBJECT_OP_TRUNCATE,
+                home_file,
+                HOME_MAX_BYTES - 11,
+                &[]
+            )
+            .0,
+            OBJECT_STATUS_OK
+        );
+        let state = app_state_directory_id(0x5303);
+        assert_eq!(
+            run(
+                &mut store,
+                state,
+                OBJECT_OP_TRUNCATE,
+                entry_object_id(state, 0),
+                60 * 1024,
+                &[]
+            )
+            .0,
+            OBJECT_STATUS_OK
+        );
+        assert_eq!(
+            run(
+                &mut store,
+                AUDIT_STORE,
+                OBJECT_OP_TRUNCATE,
+                AUDIT_STORE + 1,
+                256 * 1024,
+                &[]
+            )
+            .0,
+            OBJECT_STATUS_OK
+        );
+    }
+
+    /// M2: content already past a limit (a store from before it) stays and reads; only growth
+    /// is refused.
+    #[test]
+    fn content_already_past_the_limit_stays_readable() {
+        let mut store = store();
+        let home = resolve_folder_directory(&store, HOME).unwrap();
+        let (limit, _) = folder_limit(&store, HOME).unwrap();
+        for index in 0..limit + 5 {
+            store
+                .create_file(home, &alloc::format!("old{index}"))
+                .unwrap();
+        }
+        store.commit().unwrap();
+        let mut store = restart(store);
+        let old = store.lookup(home, "old0").unwrap().id;
+        assert_eq!(
+            run(&mut store, HOME, OBJECT_OP_READ_AT, old, 0, &[]).0,
+            OBJECT_STATUS_OK
+        );
+        assert_eq!(
+            run(&mut store, HOME, OBJECT_OP_CREATE_FILE, HOME, 0, b"new").0,
+            OBJECT_STATUS_NO_SPACE
+        );
+        assert_eq!(
+            run(&mut store, HOME, OBJECT_OP_REMOVE, HOME, 0, b"old0").0,
+            OBJECT_STATUS_OK
+        );
+    }
+
+    /// L3: a fixed folder's id is never served as a plain object, so no capability without
+    /// `DIRECTORY` reads an old table or writes a new one.
+    #[test]
+    fn a_fixed_folder_id_is_no_plain_object() {
+        let mut store = store();
+        for id in [HOME, DOCS] {
+            for op in [OBJECT_OP_READ_AT, OBJECT_OP_WRITE_AT, OBJECT_OP_WRITE] {
+                assert_eq!(
+                    run(&mut store, OBJECT_NO_DIRECTORY, op, id, 0, b"table").0,
+                    OBJECT_STATUS_NOT_FOUND
+                );
+            }
+            assert_eq!(store.object_len(id), Err(StoreError::NotFound));
+        }
     }
 }

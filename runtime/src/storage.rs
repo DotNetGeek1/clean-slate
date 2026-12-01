@@ -408,14 +408,18 @@ pub struct Folder {
 }
 
 impl Folder {
+    /// The folder `id` (a folder directory's fixed id, or a store id), through the
+    /// capability `handle`.
     pub const fn new(handle: u64, id: u64) -> Self {
         Self { handle, id }
     }
 
+    /// The capability handle that authorises the folder.
     pub const fn handle(self) -> u64 {
         self.handle
     }
 
+    /// The folder's id: the fixed id its capability names, or its store id.
     pub const fn id(self) -> u64 {
         self.id
     }

@@ -235,7 +235,34 @@ fn folder_accesses<D: BlockDevice>(
         _ => None,
     };
     out.extend(access);
+    // A rename onto a file deletes that file (#509): the replaced file is recorded too.
+    if request.op == OBJECT_OP_RENAME {
+        out.extend(replaced_file(store, request, payload).map(|id| (id, FileAccess::Delete)));
+    }
     out
+}
+
+/// The file a rename would replace: the file holding the new name in the target folder, when
+/// it is not the file being renamed.
+fn replaced_file<D: BlockDevice>(
+    store: &ObjectStore<D>,
+    request: &ObjectServiceRequest,
+    payload: &[u8],
+) -> Option<u64> {
+    let (from, to) = decode_rename(payload).ok()?;
+    let (from, to) = (
+        core::str::from_utf8(from).ok()?,
+        core::str::from_utf8(to).ok()?,
+    );
+    let root = resolve_folder_directory(store, request.directory)?;
+    let source = crate::service::reach(store, request.directory, root, request.object_id)?;
+    let target = crate::service::reach(store, request.directory, root, request.offset)?;
+    let moving = store.lookup(source, from).ok()?;
+    let victim = store.lookup(target, to).ok()?;
+    (victim.id != moving.id
+        && victim.kind == crate::ObjectKind::File
+        && moving.kind == crate::ObjectKind::File)
+        .then_some(victim.id)
 }
 
 /// The access a folder create made (#509), once it is served: a [`FileAccess::Create`] of the
@@ -441,6 +468,23 @@ mod tests {
         );
         // The second rename is a repeat of the same (app, object, mode): counted only.
         assert_eq!(h.reported, vec![(SHELL, file, FileAccess::Rename)]);
+        // A rename onto a file deletes that file, and says so.
+        let old = h.create(SHELL, HOME, HOME, b"old.txt");
+        let new = h.create(SHELL, HOME, HOME, b"new.txt");
+        h.reported.clear();
+        let (over, len) = encode_rename(b"new.txt", b"old.txt").unwrap();
+        assert_eq!(
+            h.run(SHELL, HOME, OBJECT_OP_RENAME, HOME, HOME, &over[..len])
+                .0,
+            OBJECT_STATUS_OK
+        );
+        assert_eq!(
+            h.reported,
+            vec![
+                (SHELL, new, FileAccess::Rename),
+                (SHELL, old, FileAccess::Delete)
+            ]
+        );
         assert_eq!(h.ledger.count_of(SHELL, file, FileAccess::Rename), 2);
         h.reported.clear();
         assert_eq!(

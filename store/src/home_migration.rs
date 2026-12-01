@@ -15,8 +15,17 @@
 //!
 //! Names the folder rules refuse are kept as near as they allow: bytes that are not UTF-8
 //! become `_`, and a name already in the folder (a file the Linux shell named `Documents`, say)
-//! gets `~1`, `~2`, ... A table that does not decode is left as it is, with its files: its
-//! names cannot be known, and nothing is lost by waiting.
+//! gets `~1`, `~2`, ...
+//!
+//! A table that does not decode loses nothing either: its names cannot be known, so the
+//! table object itself and every one of its entry objects that exists move whole (no length
+//! applied) into the folder [`RECOVERED_FOLDER_NAME`] in home, each as `recovered-<id>` (the
+//! old object id in hex), where the person and their apps can see them.
+//!
+//! The move runs once: it runs only while the home folder does not exist, and the commit that
+//! makes the home folder is the one that moves the tables. Once home exists the tables' ids
+//! are never decoded again, so a table object that appeared later (no capability can write
+//! one: a fixed folder's id is never served as a plain object) is never turned into files.
 
 use alloc::string::String;
 
@@ -29,6 +38,7 @@ use clean_slate_native_abi::directory::{
 use crate::folders::validate_child_name;
 use crate::service::{resolve_folder_directory, stage_folder_directories};
 use crate::{ObjectStore, StoreError, MAX_OBJECT_NAME_BYTES};
+use alloc::format;
 
 /// What [`migrate_home_tables`] did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -37,9 +47,12 @@ pub struct Migrated {
     pub tables: usize,
     /// Files moved.
     pub files: usize,
-    /// Tables left as they were because they do not decode.
-    pub refused: usize,
+    /// Tables that did not decode, moved whole into [`RECOVERED_FOLDER_NAME`].
+    pub recovered: usize,
 }
+
+/// The folder in home an undecodable table's objects move to.
+pub const RECOVERED_FOLDER_NAME: &str = "recovered";
 
 /// The tables, each with the folder directory its files move to.
 const TABLES: [u64; 2] = [HOME_DIRECTORY_ID, DOCUMENTS_DIRECTORY_ID];
@@ -54,20 +67,19 @@ pub fn migrate_home_tables<D: BlockDevice>(
     store: &mut ObjectStore<D>,
 ) -> Result<Migrated, StoreError> {
     let mut done = Migrated::default();
-    let tables: alloc::vec::Vec<(u64, DirectoryTable)> = TABLES
+    // Done once: the home folder exists only after the move (or on a store that never had
+    // the tables).
+    if resolve_folder_directory(store, HOME_DIRECTORY_ID).is_some() {
+        return Ok(done);
+    }
+    let tables: alloc::vec::Vec<(u64, Option<DirectoryTable>)> = TABLES
         .iter()
         .filter_map(|&id| {
             let bytes = store.read_object_by_id(id).ok()?;
-            match (bytes.len() == DIRECTORY_TABLE_BYTES)
+            let table = (bytes.len() == DIRECTORY_TABLE_BYTES)
                 .then(|| DirectoryTable::decode(&bytes).ok())
-                .flatten()
-            {
-                Some(table) => Some((id, table)),
-                None => {
-                    done.refused += 1;
-                    None
-                }
-            }
+                .flatten();
+            Some((id, table))
         })
         .collect();
     if tables.is_empty() {
@@ -75,7 +87,13 @@ pub fn migrate_home_tables<D: BlockDevice>(
     }
     // The folders first: the home folder, then Documents in it.
     stage_folder_directories(store)?;
+    let home = resolve_folder_directory(store, HOME_DIRECTORY_ID).ok_or(StoreError::NotFound)?;
     for (id, table) in tables {
+        let Some(table) = table else {
+            recover(store, home, id)?;
+            done.recovered += 1;
+            continue;
+        };
         let folder = resolve_folder_directory(store, id).ok_or(StoreError::NotFound)?;
         for (slot, entry) in table.live() {
             let object = entry_object_id(id, slot);
@@ -100,6 +118,29 @@ pub fn migrate_home_tables<D: BlockDevice>(
     }
     store.commit()?;
     Ok(done)
+}
+
+/// Moves undecodable table `id` and each of its entry objects that exists, whole, into the
+/// recovered folder in `home` as `recovered-<id>`, making the folder when it is missing.
+fn recover<D: BlockDevice>(
+    store: &mut ObjectStore<D>,
+    home: u64,
+    id: u64,
+) -> Result<(), StoreError> {
+    let folder = match store.lookup(home, RECOVERED_FOLDER_NAME) {
+        Ok(child) if child.kind == crate::ObjectKind::Folder => child.id,
+        _ => {
+            let name = free_name(store, home, RECOVERED_FOLDER_NAME.as_bytes());
+            store.create_folder(home, &name)?
+        }
+    };
+    for object in (0..=DIRECTORY_MAX_ENTRIES as u64).map(|offset| id + offset) {
+        if store.object_len(object).is_ok() {
+            let name = free_name(store, folder, format!("recovered-{object:x}").as_bytes());
+            store.adopt_as_file(folder, &name, object, usize::MAX)?;
+        }
+    }
+    Ok(())
 }
 
 /// `raw` as a name `folder` does not have yet: non-UTF-8 bytes as `_`, then `~1`, `~2`, ...

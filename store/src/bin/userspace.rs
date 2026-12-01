@@ -198,12 +198,16 @@ fn run_object_service(bootstrap: &mut StorageServiceBootstrap) -> Result<u64, u6
     bootstrap.mounted_generation = store.committed_generation();
     // #509: a store from before folders has home and Documents as name tables; they move
     // into their folders once, in one commit. A failed move leaves the old layout on disk:
-    // mounting again drops what it staged, and the next start tries again.
+    // mounting again drops what it staged, and the next start tries again; the fixed folders
+    // are not made meanwhile, since a home folder marks the move done.
     if migrate_home_tables(&mut store).is_err() {
         store = ObjectStore::mount(store.into_inner()).map_err(store_error_code)?;
+    } else {
+        // The fixed-id folders exist before the first request names one (#509). One that
+        // cannot be made is served absent and tried again at the next start: the service
+        // never fails to start for it.
+        let _ = ensure_folder_directories(&mut store);
     }
-    // The fixed-id folders exist before the first request names one (#509).
-    ensure_folder_directories(&mut store).map_err(store_error_code)?;
     // Ready once the store is mounted or formatted. A refusal (no supervised instance, or
     // already reported) changes nothing in the kernel, so the service serves either way.
     raw_syscall(

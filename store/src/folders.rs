@@ -173,6 +173,26 @@ impl<D: BlockDevice> ObjectStore<D> {
         false
     }
 
+    /// The objects in `folder`'s subtree (`folder` itself not counted) and the bytes they
+    /// hold, staged changes included: what a limit on a folder counts (#509).
+    pub fn subtree_usage(&self, folder: u64) -> (usize, u64) {
+        let mut folders = alloc::vec![folder];
+        let (mut objects, mut bytes) = (0usize, 0u64);
+        let mut next = 0;
+        while next < folders.len() {
+            let parent = folders[next];
+            next += 1;
+            for object in self.objects.iter().filter(|object| object.parent == parent) {
+                objects += 1;
+                bytes += object.data.len() as u64;
+                if object.kind == ObjectKind::Folder {
+                    folders.push(object.id);
+                }
+            }
+        }
+        (objects, bytes)
+    }
+
     /// Stages the object `id`, kept by id in the root, becoming the new file `name` in `folder`
     /// with its first `len` bytes (fewer when it has fewer): the bytes move, they are not
     /// copied, and the file gets a store id of its own. `id` is gone after it. For the

@@ -39,8 +39,9 @@ use clean_slate_linux_abi::{
 use clean_slate_native_abi::directory::DIRECTORY_MAX_ENTRIES;
 use clean_slate_native_abi::object::{
     encode_rename, FolderRecord, FOLDER_LIST_RECORDS, FOLDER_RECORD_BYTES, OBJECT_OP_CREATE_FILE,
-    OBJECT_OP_LIST, OBJECT_OP_REMOVE, OBJECT_OP_RENAME, OBJECT_STATUS_IS_A_FOLDER,
-    OBJECT_STATUS_NAME_TAKEN, OBJECT_STATUS_NAME_TOO_LONG, OBJECT_STATUS_NOT_A_FOLDER,
+    OBJECT_OP_LIST, OBJECT_OP_LOOKUP, OBJECT_OP_REMOVE, OBJECT_OP_RENAME,
+    OBJECT_STATUS_IS_A_FOLDER, OBJECT_STATUS_NAME_TAKEN, OBJECT_STATUS_NAME_TOO_LONG,
+    OBJECT_STATUS_NOT_A_FOLDER,
 };
 use clean_slate_service_fixtures::{
     OBJECT_MAX_PAYLOAD_BYTES, OBJECT_OP_COMMIT, OBJECT_OP_READ, OBJECT_OP_READ_AT,
@@ -577,6 +578,22 @@ pub(crate) fn rename(
     if from == to {
         return Ok(Flow::Done((slot, None)));
     }
+    // #509: a target the view does not show (past its first 15 files, a name longer than it
+    // holds, or made natively since it loaded) is never replaced: the rename would delete a
+    // file `/home` cannot see. Looked up first, once per syscall.
+    if victim.is_none() && progress(ctx.pid, request) == 0 {
+        let completion = step!(object_request(
+            request,
+            ctx,
+            OBJECT_OP_LOOKUP,
+            HOME_TABLE_OBJECT_ID,
+            0,
+            to,
+            0
+        )?);
+        hidden_target(completion.status)?;
+        set_progress(ctx.pid, request, 1);
+    }
     let (payload, len) = encode_rename(from, to).map_err(|_| EIO)?;
     let completion = step!(object_request(
         request,
@@ -594,6 +611,17 @@ pub(crate) fn rename(
     }
     log_commit(state);
     Ok(Flow::Done((slot, victim)))
+}
+
+/// What a lookup of a rename's target that the view does not show allows: going on when the
+/// home folder has no such name, `EEXIST` when it has one the view hides (it would be
+/// replaced unseen), the lookup's own failure otherwise.
+fn hidden_target(lookup: Result<(), u64>) -> Result<(), LinuxErrno> {
+    match lookup {
+        Ok(()) => Err(EEXIST),
+        Err(OBJECT_STATUS_NOT_FOUND) => Ok(()),
+        Err(status) => Err(status_errno(status)),
+    }
 }
 
 /// Reads at most one request's worth of `slot` at `offset` into `out`. A short read is
@@ -682,6 +710,21 @@ pub(crate) fn write(
         note_change();
     }
     Ok(Flow::Done(count))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clean_slate_native_abi::object::OBJECT_STATUS_STORE_ERROR;
+
+    /// #509 review L2: a rename onto a name the view hides is refused, so it never deletes a
+    /// file `/home` cannot see; one onto a free name goes on.
+    #[test]
+    fn a_rename_never_replaces_a_hidden_file() {
+        assert_eq!(hidden_target(Ok(())), Err(EEXIST));
+        assert_eq!(hidden_target(Err(OBJECT_STATUS_NOT_FOUND)), Ok(()));
+        assert_eq!(hidden_target(Err(OBJECT_STATUS_STORE_ERROR)), Err(EIO));
+    }
 }
 
 /// `/home` state is rebuilt from the store after every boot; host tests start clean.
