@@ -192,6 +192,11 @@ impl Screen {
         self.dirty = ALL_ROWS;
     }
 
+    /// Marks the view rows in the bit set `rows` changed (a selection drawn over them).
+    pub fn touch_rows(&mut self, rows: u32) {
+        self.dirty |= rows & ALL_ROWS;
+    }
+
     // ---- scrollback view --------------------------------------------------------------------
 
     /// Scrolls the view back by `rows` (towards older output), as far as history goes.

@@ -124,6 +124,9 @@ fn attached(log: &Log, client: &mut Client<Kernel>, session: &mut Session) -> En
                 match client.next_event(Wait::No) {
                     Ok(event) => {
                         outcome = session.handle(&event, client);
+                        if let Some(note) = session.take_note() {
+                            log.line(&note.line());
+                        }
                         if outcome != Outcome::Continue {
                             break;
                         }

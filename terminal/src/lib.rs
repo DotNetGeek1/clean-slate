@@ -8,6 +8,7 @@
 //! - [`vt`]: the VT100/ANSI subset BusyBox `ash` and its applets use.
 //! - [`line`]: canonical-mode line editing and echo, since the Linux personality has no termios.
 //! - [`keys`]: what a key press means to the terminal.
+//! - [`select`]: the text selection a drag makes, for Ctrl+Shift+C (#460).
 //! - [`app`]: the terminal's state tying those together, and the input waiting for the stream.
 //! - [`render`]: paints the view's rows.
 //! - [`session`]: the compositor protocol client, sans IO.
@@ -24,6 +25,7 @@ pub mod keys;
 pub mod line;
 pub mod render;
 pub mod screen;
+pub mod select;
 pub mod session;
 pub mod vt;
 

@@ -2,7 +2,7 @@
 //! with the syscalls behind [`Host`]. It follows the playground's protocol sequence (#117):
 //!
 //! ```text
-//! start            -> Hello
+//! start            -> Hello{TEXT_INPUT, CLIPBOARD}
 //! Welcome          -> RegisterBuffer(slot 0) + transfer
 //! BufferRegistered -> RegisterBuffer(slot 1) + transfer
 //! BufferRegistered -> CreateSurface
@@ -10,16 +10,22 @@
 //! Configure        -> paint both buffers, Attach(0), Commit{ack}, SetTitle, SetSizeLimits, Show
 //! running          -> keys, repeats and text edit the line; stream output and edits repaint the rows they
 //!                     changed into a released buffer, committed with exactly those rows' damage
+//! ClipboardRequest -> ClipboardOffer{selection, after Ctrl+Shift+C; else 0} + data (#460)
+//! ClipboardPaste   -> ClipboardData chunks reassembled, then typed into the edit line
 //! CloseRequested   -> DestroyWindow, DestroySurface, UnregisterBuffer x2 -> exit
 //! ```
 //!
 //! Two buffers alternate; a committed buffer is not written until `BufferReleased`. Each buffer
 //! keeps the rows it has not yet received, so bringing it up to date repaints only those.
 
-use clean_slate_graphics::geometry::{Rect, Scale120};
+use alloc::format;
+use alloc::string::String;
+
+use clean_slate_graphics::geometry::{Fixed24_8, Rect, Scale120};
 use clean_slate_graphics::ids::{ClientBufferId, Serial, SurfaceId, WindowId};
-use clean_slate_graphics::input::KeyState;
+use clean_slate_graphics::input::{KeyState, Modifiers, PointerButton};
 use clean_slate_graphics::pixel::{BufferLayout, ColorSpace, PixelFormat};
+use clean_slate_graphics::protocol::clipboard::{self, ClipboardKind, MAX_CLIPBOARD_BYTES};
 use clean_slate_graphics::protocol::request::REGION_RECTS_PER_FRAME;
 use clean_slate_graphics::protocol::{
     Event, Features, ProtocolError, ProtocolVersion, Request, PROTOCOL_MAJOR, PROTOCOL_MINOR,
@@ -27,9 +33,10 @@ use clean_slate_graphics::protocol::{
 use clean_slate_graphics::role::SurfaceRole;
 use clean_slate_graphics::window::{WindowStates, WindowTitle};
 use clean_slate_raster::Canvas;
+use clean_slate_runtime::compositor::PasteReceiver;
 use clean_slate_ui::surface::Damage;
 
-use crate::app::Terminal;
+use crate::app::{Pasted, Terminal};
 use crate::render::{self, row_rect, WINDOW_SIZE};
 use crate::screen::ROWS;
 
@@ -103,6 +110,29 @@ impl Slot {
     }
 }
 
+/// A clipboard step worth a console line (#460).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClipboardNote {
+    /// The selection's `bytes` were offered after Ctrl+Shift+C.
+    Copy {
+        bytes: usize,
+    },
+    Paste(Pasted),
+}
+
+impl ClipboardNote {
+    /// `[TERM] copy bytes=N` or `[TERM] paste bytes=N dropped=M`.
+    pub fn line(&self) -> String {
+        match self {
+            Self::Copy { bytes } => format!("[TERM] copy bytes={bytes}\n"),
+            Self::Paste(pasted) => format!(
+                "[TERM] paste bytes={} dropped={}\n",
+                pasted.bytes, pasted.dropped
+            ),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SessionStats {
     pub events: u64,
@@ -122,6 +152,14 @@ pub struct Session {
     /// Rows changed since the last commit.
     uncommitted: u32,
     stats: SessionStats,
+    /// The last key press: its serial and modifiers, which tell Ctrl+Shift+C from Ctrl+C when
+    /// the compositor's `ClipboardRequest` quotes that serial.
+    last_key: Option<(Serial, Modifiers)>,
+    /// Where the pointer is on the window, while it is.
+    pointer: Option<(i32, i32)>,
+    /// The paste being received (#460).
+    paste: PasteReceiver,
+    note: Option<ClipboardNote>,
 }
 
 impl Default for Session {
@@ -161,7 +199,16 @@ impl Session {
                 deferred: 0,
                 protocol_errors: 0,
             },
+            last_key: None,
+            pointer: None,
+            paste: PasteReceiver::new(),
+            note: None,
         }
+    }
+
+    /// The clipboard step since the last call, for the console.
+    pub fn take_note(&mut self) -> Option<ClipboardNote> {
+        self.note.take()
     }
 
     pub const fn terminal(&self) -> &Terminal {
@@ -198,7 +245,7 @@ impl Session {
                 major: PROTOCOL_MAJOR,
                 minor: PROTOCOL_MINOR,
             },
-            features: Features(Features::TEXT_INPUT),
+            features: Features(Features::TEXT_INPUT | Features::CLIPBOARD),
         };
         self.phase = Phase::Hello;
         self.send(host, &hello, None)
@@ -379,11 +426,15 @@ impl Session {
                     .set_focused(surface.is_some() && surface == self.surface);
             }
             Event::Key {
+                serial,
                 usage,
                 state: KeyState::Pressed,
                 modifiers,
                 ..
-            } if self.terminal.focused() => self.terminal.key(usage, modifiers),
+            } if self.terminal.focused() => {
+                self.last_key = Some((serial, modifiers));
+                self.terminal.key(usage, modifiers);
+            }
             // A held key: control keys repeat here, printable ones through the `Text` after it.
             Event::KeyRepeat {
                 usage, modifiers, ..
@@ -392,9 +443,80 @@ impl Session {
                 self.terminal.text(text.as_str());
             }
             Event::Error { .. } => self.stats.protocol_errors += 1,
+            Event::PointerEnter { surface, x, y, .. } if Some(surface) == self.surface => {
+                self.pointer = Some((pixel(x), pixel(y)));
+            }
+            Event::PointerLeave { surface, .. } if Some(surface) == self.surface => {
+                self.pointer = None;
+                self.terminal.release();
+            }
+            Event::PointerMotion { x, y, .. } if self.pointer.is_some() => {
+                let at = (pixel(x), pixel(y));
+                self.pointer = Some(at);
+                self.terminal.drag(render::cell_at(at.0, at.1));
+            }
+            Event::PointerButton {
+                button: PointerButton::Left,
+                state,
+                ..
+            } => match (state, self.pointer) {
+                (KeyState::Pressed, Some((x, y))) => self.terminal.press(render::cell_at(x, y)),
+                (KeyState::Released, _) => self.terminal.release(),
+                _ => {}
+            },
+            Event::ClipboardRequest { serial, kind } => {
+                if let Outcome::Exit(reason) = self.offer(host, serial, kind) {
+                    return Outcome::Exit(reason);
+                }
+            }
+            Event::ClipboardPaste { .. } | Event::ClipboardData { .. } => {
+                if let Some(text) = self.paste.event(event) {
+                    self.note = Some(ClipboardNote::Paste(self.terminal.paste(text)));
+                }
+            }
             _ => {}
         }
         self.present(host)
+    }
+
+    /// Answers the copy or cut chord `serial`. Only a copy whose key press carried Shift
+    /// (Ctrl+Shift+C) offers the selection; Ctrl+C is the interrupt the line editor already
+    /// acted on, and the terminal has nothing to cut, so every other request is declined with
+    /// an empty offer, which leaves the clipboard as it was. A selection over
+    /// [`MAX_CLIPBOARD_BYTES`] cannot happen: the grid holds far less.
+    fn offer(&mut self, host: &mut dyn Host, serial: Serial, kind: ClipboardKind) -> Outcome {
+        let shifted = self
+            .last_key
+            .is_some_and(|(key, modifiers)| key == serial && modifiers.contains(Modifiers::SHIFT));
+        let mut text = if kind == ClipboardKind::Copy && shifted {
+            self.terminal.selected_text()
+        } else {
+            String::new()
+        };
+        if text.len() > MAX_CLIPBOARD_BYTES {
+            text.clear();
+        }
+        let offer = Request::ClipboardOffer {
+            serial,
+            total: text.len() as u32,
+        };
+        if let Outcome::Exit(reason) = self.send(host, &offer, None) {
+            return Outcome::Exit(reason);
+        }
+        for (offset, chunk) in clipboard::chunks(text.as_bytes()) {
+            let data = Request::ClipboardOfferData {
+                serial,
+                offset,
+                chunk,
+            };
+            if let Outcome::Exit(reason) = self.send(host, &data, None) {
+                return Outcome::Exit(reason);
+            }
+        }
+        if !text.is_empty() {
+            self.note = Some(ClipboardNote::Copy { bytes: text.len() });
+        }
+        Outcome::Continue
     }
 
     /// Commits changed rows into a free buffer; waits for a release when none is free.
@@ -468,11 +590,12 @@ impl Session {
             return false;
         };
         let rows = self.slots[slot.index()].stale;
-        render::paint_rows(
+        render::paint_rows_selected(
             &mut canvas,
             self.terminal.screen(),
             rows,
             self.terminal.focused(),
+            self.terminal.selection(),
         );
         self.stats.repainted_rows += u64::from(rows.count_ones());
         self.slots[slot.index()].stale = 0;
@@ -536,4 +659,9 @@ impl Session {
         }
         Outcome::Continue
     }
+}
+
+/// A pointer coordinate in whole pixels.
+const fn pixel(value: Fixed24_8) -> i32 {
+    value.0 >> 8
 }

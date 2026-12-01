@@ -920,3 +920,5 @@ fn a_compositor_that_is_gone_ends_the_session() {
         Outcome::Exit(ExitReason::HostFailed(HostError::Gone))
     );
 }
+
+mod clipboard;
