@@ -9,10 +9,13 @@
 //! Inside a line, `\r` is dropped and every other control byte but `\t` is written in caret
 //! notation (`^[` for ESC), so a client cannot move the cursor or rewrite what is on the line.
 //! A line longer than [`LINE_BYTES`] is written in pieces, each but the last ending in `\`.
-//! A partial line is written, still open, when the service has drained its port
-//! ([`ConsoleCore::idle`]) and when its writer asks to read, so a prompt shows and the kernel's
-//! echo of what is typed continues it; it is ended when its writer closes. The device starts a
-//! line of its own for every write, so a writer's next text starts a new labeled line.
+//! A partial line is written, still open, when its writer asks to read, so a prompt shows and
+//! the kernel's echo of what is typed continues it, and when the service has drained its port
+//! ([`ConsoleCore::idle`]) for a writer whose `READ` waits. It is ended when its writer closes
+//! and written, still open, when the service stops ([`ConsoleCore::show_partials`]). Otherwise
+//! it waits for the rest of its line, so a write the runtime sends as several frames is never
+//! split by a drain between them (#526). The device starts a line of its own for every write,
+//! so a writer's next text starts a new labeled line.
 //!
 //! The serial line's input is the service's too: the kernel's line discipline edits, echoes and
 //! commits lines, and the oldest waiting `READ` among all streams gets them
@@ -753,9 +756,27 @@ impl ConsoleCore {
         }
     }
 
-    /// Writes every stream's partial line, still open: what the service does once it has
-    /// drained its port, so text without a newline (a prompt) is not held back.
+    /// Writes the partial line, still open, of every stream whose `READ` waits: what the
+    /// service does once it has drained its port, so text a reader wrote after asking to read
+    /// is not held back. Any other writer's partial line waits for the rest of its line, since
+    /// a long write reaches the service as several frames and a drain can fall between them
+    /// (#526); that writer shows it when it asks to read. A writer that sends a line longer
+    /// than one frame while its own `READ` already waits (a Linux process after a `poll`
+    /// prefetch) can still have it split here.
     pub fn idle(&mut self, device: &mut impl SerialDevice) {
+        for index in 0..MAX_STREAMS {
+            if self.streams[index]
+                .as_ref()
+                .is_some_and(|stream| stream.pending_read.is_some())
+            {
+                self.show_partial(index, device);
+            }
+        }
+    }
+
+    /// Writes every stream's partial line, still open: what the service does when it stops,
+    /// so nothing a writer sent is lost.
+    pub fn show_partials(&mut self, device: &mut impl SerialDevice) {
         for index in 0..MAX_STREAMS {
             self.show_partial(index, device);
         }
