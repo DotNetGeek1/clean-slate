@@ -142,7 +142,10 @@ pub(crate) fn check_documents(segment: &str) -> Result<u64, String> {
 /// The kernel's spawn line for the probe: its pid.
 fn probe_pid(segment: &str) -> Result<u64, String> {
     let want = format!("[SPWN] start program={PROBE_PROGRAM} pid=");
-    lines(segment)
+    // Whole lines only: a read can end inside the spawn line, after the first digits of its
+    // pid, and the rest arrives with the next read.
+    let complete = segment.rfind('\n').map_or("", |end| &segment[..end]);
+    lines(complete)
         .filter_map(|line| line.find(&want).map(|at| &line[at..]))
         .find_map(|line| number(line, "pid").ok())
         .ok_or_else(|| format!("no {want:?} line for the probe"))
@@ -360,6 +363,9 @@ mod tests {
         let text = "[SPWN] start program=hello pid=42 parent=5 grants=0x4\n";
         assert_eq!(probe_pid(text), Ok(42));
         assert!(probe_pid("[SPWN] start program=other pid=42 parent=5\n").is_err());
+        // A read that ends inside the line names no pid yet, not its first digit.
+        assert!(probe_pid("[SPWN] start program=hello pid=4").is_err());
+        assert_eq!(probe_pid(&format!("ready\n{text}")), Ok(42));
         assert_eq!(probe_command(), "hello --spin 20000 busy\r");
     }
 
