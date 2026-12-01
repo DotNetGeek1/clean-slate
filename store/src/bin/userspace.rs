@@ -72,7 +72,7 @@ static ALLOCATOR: ServiceAllocator =
 
 /// The heap in the image, used when the kernel mapped none (every mode but the object
 /// service). The image, this heap included, must fit `STORAGE_SERVICE_MAX_CODE_PAGES`
-/// (72 pages) in the kernel.
+/// (80 pages) in the kernel.
 const HEAP_BYTES: usize = 128 * 1024;
 static mut HEAP: [u8; HEAP_BYTES] = [0; HEAP_BYTES];
 

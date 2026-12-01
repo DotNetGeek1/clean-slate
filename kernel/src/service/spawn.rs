@@ -204,9 +204,9 @@ const STORAGE_SERVICE_STACK_PAGES: u64 = 8;
     feature = "m2-double-fault-self-test",
     feature = "m2-timer-self-test"
 )))]
-// #509 raised it from 64: the folder operations, their checks and the move of home and
-// Documents into folders took the image to 69 pages.
-const STORAGE_SERVICE_MAX_CODE_PAGES: usize = 72;
+// #509 raised it from 64: the folder operations, their checks, the per-folder limits and the
+// move of home and Documents into folders took the image to 72 pages. 80 leaves headroom.
+const STORAGE_SERVICE_MAX_CODE_PAGES: usize = 80;
 #[cfg(not(any(
     feature = "m1-self-test",
     feature = "m2-double-fault-self-test",
