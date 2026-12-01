@@ -1,5 +1,11 @@
 //! A `GlobalAlloc` over the native memory call (syscall 23, #306).
 //!
+//! **Stable:** [`RuntimeHeap`], [`exit_out_of_memory`], [`usage`] and [`out_of_memory_line`], the
+//! items an app's `#[global_allocator]` and `#[alloc_error_handler]` use. **Unstable:** the
+//! allocator's parts ([`Heap`], [`LockedHeap`], [`PageSource`], [`MemoryPages`], [`ArenaPages`],
+//! [`HeapStats`] and the size constants), public for the network service's arena and the host
+//! tests; their shape follows the allocator.
+//!
 //! Small allocations (up to [`MAX_SMALL_BYTES`], alignment included) come from eight
 //! power-of-two size classes, 16 to 2048 bytes. Each class keeps a free list threaded through
 //! its free blocks; an empty list is refilled by carving the current chunk, and a used-up chunk
@@ -39,6 +45,7 @@ use clean_slate_native_abi::memory::{
 use crate::console::Console;
 use crate::{process, Kernel, Syscalls};
 
+/// Bytes per page of the native memory call.
 pub const PAGE_BYTES: usize = MEMORY_PAGE_BYTES as usize;
 /// Pages mapped at a time for small allocations.
 pub const CHUNK_PAGES: usize = 16;
@@ -64,6 +71,7 @@ pub struct MemoryPages<S: Syscalls> {
 }
 
 impl<S: Syscalls> MemoryPages<S> {
+    /// Pages mapped through `sys`.
     pub const fn new(sys: S) -> Self {
         Self { sys }
     }
@@ -107,6 +115,7 @@ pub struct ArenaPages {
 }
 
 impl ArenaPages {
+    /// The most pages one region can hold.
     pub const MAX_PAGES: usize = 64;
 
     /// A region with no pages: every map is refused.
@@ -135,11 +144,13 @@ impl ArenaPages {
     }
 
     /// Whether `ptr` is inside the region.
+    /// Whether `ptr` is inside the region.
     pub fn contains(&self, ptr: *const u8) -> bool {
         let at = ptr as usize;
         at >= self.base && at < self.base + self.pages * PAGE_BYTES
     }
 
+    /// The most pages mapped at once so far.
     pub fn high_water_pages(&self) -> usize {
         self.high_water
     }
@@ -224,6 +235,7 @@ const fn class_bytes(class: usize) -> usize {
 }
 
 impl<P: PageSource> Heap<P> {
+    /// An empty heap that maps its pages from `source`.
     pub const fn new(source: P) -> Self {
         Self {
             source,
@@ -238,10 +250,12 @@ impl<P: PageSource> Heap<P> {
         }
     }
 
+    /// What the heap has mapped and refused so far.
     pub const fn stats(&self) -> HeapStats {
         self.stats
     }
 
+    /// The page source.
     pub const fn source(&self) -> &P {
         &self.source
     }
@@ -315,6 +329,7 @@ pub struct LockedHeap<P: PageSource> {
 unsafe impl<P: PageSource + Send> Sync for LockedHeap<P> {}
 
 impl<P: PageSource> LockedHeap<P> {
+    /// A locked heap over `source`.
     pub const fn with_source(source: P) -> Self {
         Self {
             locked: AtomicBool::new(false),
@@ -336,6 +351,7 @@ impl<P: PageSource> LockedHeap<P> {
         result
     }
 
+    /// What the heap has mapped and refused so far.
     pub fn stats(&self) -> HeapStats {
         self.with(|heap| heap.stats())
     }
@@ -358,6 +374,7 @@ unsafe impl<P: PageSource> GlobalAlloc for LockedHeap<P> {
 pub type RuntimeHeap = LockedHeap<MemoryPages<Kernel>>;
 
 impl RuntimeHeap {
+    /// The heap over the running kernel's memory call, for a `static`.
     pub const fn new() -> Self {
         Self::with_source(MemoryPages::new(Kernel))
     }

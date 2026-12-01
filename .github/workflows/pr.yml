@@ -124,20 +124,11 @@ jobs:
       - name: Format
         run: cargo fmt --all --check
 
-      - name: Personality boundary (#439)
-        run: cargo xtask check-personality-boundary
-
-      # #441: the default kernel leaves the Linux personality out; with the feature it is in.
-      - name: Default kernel has no Linux personality (#441)
-        run: |
-          set -euo pipefail
-          default_tree="$(cargo tree -p clean-slate-kernel --target x86_64-unknown-uefi --prefix none)"
-          if grep -q '^clean-slate-linux-abi ' <<<"$default_tree"; then
-            echo "the default kernel depends on clean-slate-linux-abi"
-            exit 1
-          fi
-          linux_tree="$(cargo tree -p clean-slate-kernel --target x86_64-unknown-uefi --features linux-personality --prefix none)"
-          grep -q '^clean-slate-linux-abi ' <<<"$linux_tree"
+      # #442: no crate but the kernel (behind linux-personality) and xtask depends on
+      # clean-slate-linux-abi, the default kernel's tree has no linux-abi and the feature's has,
+      # and generic kernel code names no personality (#439). The image half runs after Build.
+      - name: Native core has no Linux (#442)
+        run: cargo xtask check-no-linux
 
       - name: Clippy (xtask)
         run: cargo clippy -p xtask --all-targets -- -D warnings
@@ -232,6 +223,19 @@ jobs:
 
       - name: Clippy (cs)
         run: cargo clippy -p clean-slate-cs --all-targets -- -D warnings
+
+      # #452: runtime is the documented application API. Its `unstable` feature (first-party
+      # services only) builds, lints and passes its tests, and its docs build without warnings
+      # (the crate warns on an undocumented public item).
+      - name: Runtime API (#452)
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: |
+          cargo clippy -p clean-slate-runtime --all-targets --features unstable -- -D warnings
+          cargo clippy -p clean-slate-runtime --all-targets --features fake,unstable -- -D warnings
+          cargo test -p clean-slate-runtime --features fake,unstable
+          cargo doc -p clean-slate-runtime --no-deps
+          cargo doc -p clean-slate-runtime --no-deps --features fake,unstable
 
       # #455: the sample apps are not workspace members (`cargo fmt --all` and the lines above
       # do not reach them). They build with `cs build`, the way a third party's app does, so a
@@ -429,6 +433,11 @@ jobs:
           cargo build -p clean-slate-store
           cargo build -p clean-slate-kernel --target x86_64-unknown-uefi
           cargo xtask build
+
+      # #442: the default kernel `cargo xtask build` just wrote holds no BusyBox bytes and no
+      # part of the packed root filesystem.
+      - name: Default image has no Linux bytes (#442)
+        run: cargo xtask check-no-linux --image
 
       - name: Verify M8 Linux fixture
         run: cargo xtask verify-m8-fixture

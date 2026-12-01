@@ -1,4 +1,8 @@
 //! Shared buffers (syscall 16), allocated and mapped read-write as one step.
+//!
+//! **Unstable.** The compositor client allocates its pixel buffers through this; an app draws
+//! through [`crate::compositor::CompositorClient`] instead. The handle a [`SharedBuffer`] carries
+//! is a raw capability handle, which no app API takes yet.
 
 use clean_slate_native_abi::{
     SHARED_BUFFER_ACCESS_READ_WRITE, SHARED_BUFFER_SUBOP_ALLOCATE, SHARED_BUFFER_SUBOP_MAP,
@@ -49,10 +53,12 @@ impl SharedBuffer {
         self.handle
     }
 
+    /// The mapped length in bytes.
     pub const fn len(&self) -> usize {
         self.len
     }
 
+    /// Whether the buffer has no bytes.
     pub const fn is_empty(&self) -> bool {
         self.len == 0
     }
