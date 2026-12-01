@@ -662,6 +662,34 @@ fn paste_reaches_only_the_focused_client() {
     assert_eq!(count(&h.drain(&b), is_clipboard), 0);
 }
 
+/// #460: the terminal keeps Ctrl+C as its interrupt and declines the request it brings; the
+/// text another app copied survives that and still pastes.
+#[test]
+fn a_decline_from_another_app_keeps_its_text() {
+    let Pair {
+        mut h,
+        mut a,
+        mut b,
+        ..
+    } = clip_pair();
+    copy(&mut h, &mut a, "from A");
+    click(&mut h, B_ONLY);
+    h.drain(&a);
+    let serial = copy_request(&mut h, &b);
+    assert!(offer(&mut h, &mut b, serial, b"").is_empty());
+    assert_eq!(h.comp.clipboard().text(), Some("from A"));
+    ctrl_chord(&mut h, KEY_V);
+    assert_eq!(stream_paste(&mut h, &b), "from A");
+    let records = drain_records(&mut h);
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].source.pid, identity(&h, &a).pid);
+    assert_eq!(records[0].destination.pid, identity(&h, &b).pid);
+}
+
+fn stream_paste(h: &mut Harness, c: &Client) -> String {
+    pasted(&stream(h, c)).unwrap().1
+}
+
 #[test]
 fn an_empty_clipboard_pastes_nothing() {
     let Pair { mut h, a, .. } = clip_pair();
@@ -841,4 +869,8 @@ fn each_paste_is_recorded_without_its_content() {
         )
     );
     assert!(!line.contains("llo"), "never the text");
+    assert_eq!(
+        crate::clipboard::report_failed_line(0xFFFF_FFFF_FFFF_FFF3).as_str(),
+        "[COMP] paste ledger status=0xfffffffffffffff3"
+    );
 }

@@ -1,24 +1,29 @@
 //! The app's compositor session, sans IO, with the syscalls behind [`Host`] and storage
 //! behind [`Store`]. It follows the terminal's protocol sequence (#117), asking for text
-//! input (#309):
+//! input (#309) and the clipboard (#460):
 //!
 //! ```text
-//! start            -> Hello{TEXT_INPUT}
+//! start            -> Hello{TEXT_INPUT, CLIPBOARD}
 //! Welcome          -> RegisterBuffer(slot 0) + transfer
 //! BufferRegistered -> RegisterBuffer(slot 1) + transfer
 //! BufferRegistered -> CreateSurface
 //! SurfaceCreated   -> AssignRole(Toplevel), SetOpaqueRegion(whole), CreateWindow
 //! Configure        -> paint, Attach(0), Commit{ack}, SetTitle, SetSizeLimits, Show
 //! running          -> input goes to the app; a change repaints a released buffer
+//! ClipboardRequest -> ClipboardOffer{selection or 0} + ClipboardOfferData chunks (#460)
+//! ClipboardPaste   -> ClipboardData chunks reassembled, then pasted at the cursor
 //! CloseRequested   -> the app may ask about unsaved changes first; then
 //!                     DestroyWindow, DestroySurface, UnregisterBuffer x2 -> exit
 //! ```
 //!
 //! It never wakes on its own: every repaint follows an event.
 
+use alloc::boxed::Box;
+
 use clean_slate_graphics::geometry::{Rect, Scale120};
 use clean_slate_graphics::ids::{ClientBufferId, Serial, SurfaceId, WindowId};
 use clean_slate_graphics::pixel::{BufferLayout, ColorSpace, PixelFormat};
+use clean_slate_graphics::protocol::clipboard::{self, ClipboardKind};
 use clean_slate_graphics::protocol::request::REGION_RECTS_PER_FRAME;
 use clean_slate_graphics::protocol::{
     Event, Features, ProtocolError, ProtocolVersion, Request, PROTOCOL_MAJOR, PROTOCOL_MINOR,
@@ -26,6 +31,7 @@ use clean_slate_graphics::protocol::{
 use clean_slate_graphics::role::SurfaceRole;
 use clean_slate_graphics::window::{WindowStates, WindowTitle};
 use clean_slate_raster::Canvas;
+use clean_slate_runtime::compositor::PasteReceiver;
 use clean_slate_ui::editor::Limits;
 use clean_slate_ui::surface::Damage;
 
@@ -107,6 +113,8 @@ pub struct Session {
     /// The app changed since the last commit.
     dirty: bool,
     stats: SessionStats,
+    /// The paste being received (#460); 16 KiB, so on the heap.
+    paste: Box<PasteReceiver>,
 }
 
 /// Pixel layout of both buffers: the window, opaque `Xrgb8888`.
@@ -127,6 +135,7 @@ impl Session {
             window: None,
             dirty: false,
             stats: SessionStats::default(),
+            paste: Box::new(PasteReceiver::new()),
         }
     }
 
@@ -166,7 +175,7 @@ impl Session {
                 major: PROTOCOL_MAJOR,
                 minor: PROTOCOL_MINOR,
             },
-            features: Features(Features::TEXT_INPUT),
+            features: Features(Features::TEXT_INPUT | Features::CLIPBOARD),
         };
         self.phase = Phase::Hello;
         self.send(host, &hello, None)
@@ -330,12 +339,49 @@ impl Session {
             Event::PointerEnter { surface, .. } | Event::PointerLeave { surface, .. }
                 if Some(surface) != self.surface => {}
             Event::Error { .. } => self.stats.protocol_errors += 1,
+            Event::ClipboardRequest { serial, kind } => {
+                if let Outcome::Exit(reason) = self.offer(host, serial, kind) {
+                    return Outcome::Exit(reason);
+                }
+            }
+            Event::ClipboardPaste { .. } | Event::ClipboardData { .. } => {
+                if let Some(text) = self.paste.event(event) {
+                    self.app.paste(text);
+                }
+            }
             _ => self.app.event(event, store),
         }
         if self.app.wants_exit() {
             return self.begin_close(host);
         }
         self.present(host)
+    }
+
+    /// Answers the copy or cut chord `serial`: the selection, or an empty offer that declines
+    /// and leaves the clipboard as it was. A cut deletes the selection once it is sent.
+    fn offer(&mut self, host: &mut dyn Host, serial: Serial, kind: ClipboardKind) -> Outcome {
+        let text = self.app.clipboard_text(kind).unwrap_or_default();
+        let offer = Request::ClipboardOffer {
+            serial,
+            total: text.len() as u32,
+        };
+        if let Outcome::Exit(reason) = self.send(host, &offer, None) {
+            return Outcome::Exit(reason);
+        }
+        for (offset, chunk) in clipboard::chunks(text.as_bytes()) {
+            let data = Request::ClipboardOfferData {
+                serial,
+                offset,
+                chunk,
+            };
+            if let Outcome::Exit(reason) = self.send(host, &data, None) {
+                return Outcome::Exit(reason);
+            }
+        }
+        if !text.is_empty() {
+            self.app.offered(kind, text.len());
+        }
+        Outcome::Continue
     }
 
     /// Commits the window into a free buffer when the app changed; waits for a release when

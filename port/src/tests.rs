@@ -625,6 +625,10 @@ fn serve_check_order_for_every_server_operation() {
             Err(expected)
         );
         assert_eq!(w.core.serve_port_key(t, who, serve), Err(expected));
+        assert_eq!(
+            w.core.serves_clients(t, who, serve, [A.holder]),
+            Err(expected)
+        );
     }
     assert!(w.take_effects().is_empty());
     assert_eq!(w.event(A, conn), Err(PortError::WouldBlock));
@@ -634,6 +638,51 @@ fn serve_check_order_for_every_server_operation() {
         .revoke(CapabilityHandle::decode(w.serve).unwrap())
         .unwrap();
     assert_eq!(w.recv().err(), Some(PortError::Stale));
+}
+
+#[test]
+fn a_server_learns_only_whether_its_own_clients_are_connected() {
+    let mut w = World::new(SMALL);
+    let a = w.connect(A);
+    w.connect(B);
+    let (resource, open) = w
+        .core
+        .serves_clients(&w.table, SERVER, w.serve, [A.holder, B.holder, C.holder])
+        .expect("the server");
+    assert_eq!(resource, RESOURCE);
+    assert_eq!(open, [Some(A.generation), Some(B.generation), None]);
+    // The kernel and the server itself are no clients.
+    let (_, open) = w
+        .core
+        .serves_clients(&w.table, SERVER, w.serve, [HolderId::KERNEL, SERVER.holder])
+        .unwrap();
+    assert_eq!(open, [None, None]);
+    // A client that closed is still named until the server takes its notice, then not.
+    w.close(A, a, 0).unwrap();
+    let (_, open) = w
+        .core
+        .serves_clients(&w.table, SERVER, w.serve, [A.holder, B.holder])
+        .unwrap();
+    assert_eq!(open, [Some(A.generation), Some(B.generation)]);
+    w.recv().expect("the close notice");
+    let (_, open) = w
+        .core
+        .serves_clients(&w.table, SERVER, w.serve, [A.holder, B.holder])
+        .unwrap();
+    assert_eq!(open, [None, Some(B.generation)]);
+    // An exit is a close.
+    w.exit(B);
+    let (_, open) = w
+        .core
+        .serves_clients(&w.table, SERVER, w.serve, [B.holder])
+        .unwrap();
+    assert_eq!(open, [Some(B.generation)]);
+    // A client asks about itself: refused like any other serve operation.
+    let cap = w.client_cap(B);
+    assert_eq!(
+        w.core.serves_clients(&w.table, B, cap, [B.holder]),
+        Err(PortError::Denied)
+    );
 }
 
 // ---- SEND ----

@@ -292,3 +292,85 @@ pub(crate) fn check_total(total: u32, zero_ok: bool, request: bool) -> Result<()
     }
     Ok(())
 }
+
+/// Unicode line and paragraph separators (U+2028, U+2029): line breaks a single-line field
+/// treats like `\n` (#460).
+pub const fn is_line_separator(c: char) -> bool {
+    matches!(c, '\u{2028}' | '\u{2029}')
+}
+
+/// Characters pasted text must not carry into a single-line field (the terminal's edit line,
+/// a file name), because they change how the text around them shows without showing
+/// themselves (#460): control characters (Cc), the line and paragraph separators, the bidi
+/// marks, embeddings, overrides and isolates (U+061C, U+200E, U+200F, U+202A..=U+202E,
+/// U+2066..=U+2069), the zero-width characters (U+200B..=U+200D, U+2060, U+FEFF), the soft
+/// hyphen (U+00AD) and the tag block (U+E0000..=U+E007F). A document may hold them, so an
+/// editor paste keeps them.
+pub fn is_hidden_in_a_line(c: char) -> bool {
+    c.is_control()
+        || is_line_separator(c)
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+                | '\u{E0000}'..='\u{E007F}'
+        )
+}
+
+#[cfg(test)]
+mod hidden_tests {
+    use super::*;
+
+    #[test]
+    fn format_characters_are_hidden_in_a_line_and_text_is_not() {
+        for c in [
+            '\u{0}',
+            '\u{7}',
+            '\u{1b}',
+            '\u{7f}',
+            '\u{85}',
+            '\u{00AD}',
+            '\u{061C}',
+            '\u{200B}',
+            '\u{200C}',
+            '\u{200D}',
+            '\u{200E}',
+            '\u{200F}',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{202A}',
+            '\u{202E}',
+            '\u{2060}',
+            '\u{2066}',
+            '\u{2069}',
+            '\u{FEFF}',
+            '\u{E0000}',
+            '\u{E0041}',
+            '\u{E007F}',
+        ] {
+            assert!(is_hidden_in_a_line(c), "{:?}", c);
+        }
+        for c in [
+            'a',
+            ' ',
+            'é',
+            'ש',
+            '\u{2027}',
+            '\u{202F}',
+            '\u{2065}',
+            '\u{206A}',
+            '\u{E0080}',
+            '\u{200A}',
+            '\u{2010}',
+        ] {
+            assert!(!is_hidden_in_a_line(c), "{:?}", c);
+        }
+        assert!(is_line_separator('\u{2028}') && is_line_separator('\u{2029}'));
+        assert!(!is_line_separator('\n'));
+    }
+}

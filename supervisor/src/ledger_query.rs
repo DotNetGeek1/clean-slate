@@ -194,6 +194,16 @@ pub fn answer(
                 |entry| LedgerRow::Refusal(entry.row()),
             )
         }
+        LedgerQuery::Pastes => {
+            let rows = app.pastes().iter().filter(|e| listed(e.last.seen(), since));
+            page(
+                rows,
+                request.cursor,
+                app.pastes_rolled,
+                &mut post,
+                |entry| LedgerRow::Paste(entry.row()),
+            )
+        }
         LedgerQuery::Apps => unreachable!("answered above"),
     }
 }
@@ -407,5 +417,37 @@ mod tests {
             [HOME_DIRECTORY_ID, DOCUMENTS_DIRECTORY_ID],
             "each table read once"
         );
+    }
+
+    #[test]
+    fn pastes_are_listed_by_source_app() {
+        use crate::ledger::tests::{paste, DOCUMENTS, TERMINAL};
+        use clean_slate_native_abi::ledger::PasteRow;
+        let mut index = LedgerIndex::new();
+        index.apply(&paste(DOCUMENTS, TERMINAL, 12, 10), 0, 1);
+        index.apply(&paste(DOCUMENTS, TERMINAL, 3, 11), 0, 1);
+        let rows = ask(
+            Some(&index),
+            LedgerRequest::new(LedgerQuery::Pastes, TERMINAL),
+            &mut NoNames,
+        );
+        assert_eq!(rows.len(), 2);
+        assert!(matches!(
+            rows[0],
+            LedgerRow::Paste(PasteRow {
+                source: DOCUMENTS,
+                count: 2,
+                bytes: 15,
+                ..
+            })
+        ));
+        assert_eq!(end_of(&rows).matching, 1);
+        // The source received nothing.
+        let rows = ask(
+            Some(&index),
+            LedgerRequest::new(LedgerQuery::Pastes, DOCUMENTS),
+            &mut NoNames,
+        );
+        assert_eq!(end_of(&rows).status, LedgerStatus::NoSuchApp);
     }
 }

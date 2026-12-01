@@ -3,6 +3,11 @@
 //! Control keys (Enter, Backspace, the arrows, Ctrl and a letter) always come from raw `Key`
 //! and `KeyRepeat` events. Printable text comes from the compositor's `Text` events (#309).
 //! A compositor without `TEXT_INPUT` sends none, so then the US layout maps printable keys here.
+//!
+//! Ctrl+Shift+C and Ctrl+Shift+V are the clipboard's (#460): they do nothing here, so Ctrl+C
+//! stays the line editor's interrupt only without Shift. The compositor recognises its chords
+//! by the letter the layout types; the C and V keys are in the same place on every layout it
+//! ships, so the usages below match it.
 
 use clean_slate_graphics::input::{KeyUsage, Modifiers};
 use clean_slate_graphics::keymap;
@@ -20,6 +25,8 @@ pub enum Action {
     ScrollForward,
 }
 
+const USAGE_C: u16 = 0x06;
+const USAGE_V: u16 = 0x19;
 const USAGE_ENTER: u16 = 0x28;
 const USAGE_BACKSPACE: u16 = 0x2A;
 const USAGE_HOME: u16 = 0x4A;
@@ -50,6 +57,7 @@ pub fn action(usage: KeyUsage, modifiers: Modifiers, text_events: bool) -> Optio
         USAGE_END => Key::End,
         USAGE_PAGE_UP if shift => return Some(Action::ScrollBack),
         USAGE_PAGE_DOWN if shift => return Some(Action::ScrollForward),
+        USAGE_C | USAGE_V if ctrl && shift => return None,
         0x04..=0x1D if ctrl => Key::Ctrl(char::from(b'a' + (usage.0 - 0x04) as u8)),
         _ if text_events => return None,
         _ => Key::Char(keymap::US.text(usage, modifiers)?),

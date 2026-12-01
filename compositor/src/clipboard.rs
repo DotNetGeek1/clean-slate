@@ -97,8 +97,8 @@ pub struct PasteRecord {
     pub bytes: u32,
 }
 
-/// Where paste records go. The adapter prints each as a `[COMP] paste` console line; the
-/// privacy ledger's report path attaches here when the compositor has one.
+/// Where paste records go. The adapter prints each as a `[COMP] paste` console line and
+/// reports it to the kernel for the privacy ledger (`PORT_OP_REPORT_PASTE`, #507).
 pub trait PasteSink {
     fn paste(&mut self, record: &PasteRecord);
 }
@@ -115,6 +115,12 @@ pub fn paste_line(record: &PasteRecord) -> ConsoleLine {
         "[COMP] paste source={} destination={} bytes={}",
         record.source.pid, record.destination.pid, record.bytes
     ))
+}
+
+/// `[COMP] paste ledger status=<status>`: the kernel refused a paste report (#507). The paste
+/// itself already happened; only its ledger record is missing.
+pub fn report_failed_line(status: u64) -> ConsoleLine {
+    ConsoleLine::format(format_args!("[COMP] paste ledger status={status:#x}"))
 }
 
 /// Paste records not yet handed to a [`PasteSink`], oldest first.

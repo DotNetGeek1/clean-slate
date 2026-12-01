@@ -1,10 +1,12 @@
 //! The Access view (#411): what the privacy ledger (#410) says one row's app touched, its
-//! files, network destinations and refusals, newest first.
+//! files, network destinations and refusals, newest first, and the clipboard pastes it
+//! received (#507), shown only when there are any.
 //!
 //! The model is filled from the ledger port's answers ([`Access::begin`], [`Access::push`],
 //! [`Access::finish`]) and read by the renderer as a list of [`Line`]s: a heading per section,
 //! then its rows. Nothing here does I/O.
 
+use clean_slate_native_abi::ledger::PasteRow;
 use clean_slate_native_abi::ledger::{DestinationRow, FileRow, LedgerRow, PageEnd, RefusalRow};
 use clean_slate_native_abi::resources::ProcessName;
 use clean_slate_runtime::ledger::newest_first;
@@ -13,6 +15,7 @@ use clean_slate_runtime::ledger::newest_first;
 pub const MAX_FILES: usize = 16;
 pub const MAX_DESTINATIONS: usize = 16;
 pub const MAX_REFUSALS: usize = 8;
+pub const MAX_PASTES: usize = 8;
 
 /// Where the view's answer stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,16 +40,19 @@ pub enum Section {
     Files,
     Network,
     Refused,
+    /// The clipboard pastes the app received (#507).
+    Pastes,
 }
 
 impl Section {
-    pub const ALL: [Self; 3] = [Self::Files, Self::Network, Self::Refused];
+    pub const ALL: [Self; 4] = [Self::Files, Self::Network, Self::Refused, Self::Pastes];
 
     pub const fn title(self) -> &'static str {
         match self {
             Self::Files => "Files",
             Self::Network => "Network",
             Self::Refused => "Refused",
+            Self::Pastes => "Pastes",
         }
     }
 }
@@ -58,6 +64,7 @@ pub enum Line<'a> {
     File(&'a FileRow),
     Destination(&'a DestinationRow),
     Refusal(&'a RefusalRow),
+    Paste(&'a PasteRow),
     /// A section with no rows.
     Empty,
 }
@@ -81,8 +88,10 @@ pub struct Access {
     destination_count: usize,
     refusals: [RefusalRow; MAX_REFUSALS],
     refusal_count: usize,
+    pastes: [PasteRow; MAX_PASTES],
+    paste_count: usize,
     /// What each list's last page said: rows matching and rows rolled off.
-    ends: [PageEnd; 3],
+    ends: [PageEnd; 4],
     /// The wall clock at the last answer, for ages.
     now_unix_ns: Option<u64>,
 }
@@ -125,6 +134,13 @@ const EMPTY_REFUSAL: RefusalRow = RefusalRow {
     first: SEEN_NONE,
     last: SEEN_NONE,
 };
+const EMPTY_PASTE: PasteRow = PasteRow {
+    source: 0,
+    count: 0,
+    bytes: 0,
+    first: SEEN_NONE,
+    last: SEEN_NONE,
+};
 const EMPTY_END: PageEnd = PageEnd {
     status: clean_slate_native_abi::ledger::LedgerStatus::Ok,
     next: 0,
@@ -147,7 +163,9 @@ impl Access {
             destination_count: 0,
             refusals: [EMPTY_REFUSAL; MAX_REFUSALS],
             refusal_count: 0,
-            ends: [EMPTY_END; 3],
+            pastes: [EMPTY_PASTE; MAX_PASTES],
+            paste_count: 0,
+            ends: [EMPTY_END; 4],
             now_unix_ns: None,
         }
     }
@@ -176,6 +194,11 @@ impl Access {
         &self.refusals[..self.refusal_count]
     }
 
+    /// The pastes the app received, by the app they came from (#507).
+    pub fn pastes(&self) -> &[PasteRow] {
+        &self.pastes[..self.paste_count]
+    }
+
     /// Rows the ledger holds for `section` (more than the view keeps only if it grew between
     /// pages), and rows it rolled off.
     pub fn totals(&self, section: Section) -> (u32, u64) {
@@ -188,7 +211,8 @@ impl Access {
         self.file_count = 0;
         self.destination_count = 0;
         self.refusal_count = 0;
-        self.ends = [EMPTY_END; 3];
+        self.paste_count = 0;
+        self.ends = [EMPTY_END; 4];
         self.now_unix_ns = now_unix_ns;
     }
 
@@ -207,6 +231,10 @@ impl Access {
                 self.refusals[self.refusal_count] = row;
                 self.refusal_count += 1;
             }
+            LedgerRow::Paste(row) if self.paste_count < MAX_PASTES => {
+                self.pastes[self.paste_count] = row;
+                self.paste_count += 1;
+            }
             _ => {}
         }
     }
@@ -223,6 +251,7 @@ impl Access {
             row.last
         });
         newest_first(&mut self.refusals[..self.refusal_count], |row| row.last);
+        newest_first(&mut self.pastes[..self.paste_count], |row| row.last);
         self.state = AccessState::Shown;
     }
 
@@ -232,22 +261,28 @@ impl Access {
         self.state = state;
     }
 
-    /// The view's lines: each section's title, then its rows or [`Line::Empty`].
+    /// The view's lines: each section's title, then its rows or [`Line::Empty`]. The pastes
+    /// section is left out while the app received none.
     pub fn lines(&self) -> impl Iterator<Item = Line<'_>> {
-        Section::ALL.into_iter().flat_map(move |section| {
-            let count = match section {
-                Section::Files => self.file_count,
-                Section::Network => self.destination_count,
-                Section::Refused => self.refusal_count,
-            };
-            core::iter::once(Line::Title(section))
-                .chain((count == 0).then_some(Line::Empty))
-                .chain((0..count).map(move |index| match section {
-                    Section::Files => Line::File(&self.files[index]),
-                    Section::Network => Line::Destination(&self.destinations[index]),
-                    Section::Refused => Line::Refusal(&self.refusals[index]),
-                }))
-        })
+        Section::ALL
+            .into_iter()
+            .filter(move |&section| section != Section::Pastes || self.paste_count > 0)
+            .flat_map(move |section| {
+                let count = match section {
+                    Section::Files => self.file_count,
+                    Section::Network => self.destination_count,
+                    Section::Refused => self.refusal_count,
+                    Section::Pastes => self.paste_count,
+                };
+                core::iter::once(Line::Title(section))
+                    .chain((count == 0).then_some(Line::Empty))
+                    .chain((0..count).map(move |index| match section {
+                        Section::Files => Line::File(&self.files[index]),
+                        Section::Network => Line::Destination(&self.destinations[index]),
+                        Section::Refused => Line::Refusal(&self.refusals[index]),
+                        Section::Pastes => Line::Paste(&self.pastes[index]),
+                    }))
+            })
     }
 
     /// Counts the console line reports: files, destinations, refusals.

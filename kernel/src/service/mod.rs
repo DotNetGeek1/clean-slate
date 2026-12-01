@@ -35,6 +35,7 @@ pub(crate) mod net_launch;
 pub(crate) mod net_request_wake;
 pub(crate) mod net_resolver;
 pub(crate) mod net_syscall;
+pub(crate) mod paste_ledger;
 pub(crate) mod port;
 pub(crate) mod port_syscall;
 pub(crate) mod service_health;
