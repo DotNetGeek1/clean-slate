@@ -6,11 +6,10 @@
 //!   the folder through it, and writing the file. Both are refused by the kernel.
 //! - Save: writes [`SAVE_TEXT`] into the new file and commits it.
 
-use clean_slate_graphics::protocol::picker::PickOutcome;
+use clean_slate_graphics::protocol::picker::{PickOutcome, PickedFile};
 use clean_slate_native_abi::desktop::ConsoleLine;
 use clean_slate_native_abi::object::{FolderRecord, FOLDER_LIST_RECORDS};
-use clean_slate_runtime::picker;
-use clean_slate_runtime::storage::Folder;
+use clean_slate_runtime::storage::{Folder, Object};
 use clean_slate_runtime::{Error, Syscalls};
 
 /// What the playground writes into a file it is given to save.
@@ -20,8 +19,14 @@ pub const SAVE_TEXT: &[u8] = b"saved by the playground\n";
 const SHOWN: usize = 32;
 
 /// Uses the file of `outcome`, if it is one, and returns the console line saying what
-/// happened.
-pub fn use_pick<S: Syscalls>(sys: &mut S, outcome: &PickOutcome) -> ConsoleLine {
+/// happened. `check` turns the picked file into the object to use; the binary passes
+/// `clean_slate_runtime::picker::verified_file`, which checks the handle in the app's own
+/// capability table first.
+pub fn use_pick<S: Syscalls>(
+    sys: &mut S,
+    outcome: &PickOutcome,
+    check: impl FnOnce(&mut S, &PickedFile) -> Result<Object, Error>,
+) -> ConsoleLine {
     let PickOutcome::Picked(file) = outcome else {
         return ConsoleLine::format(format_args!(
             "[APP ] pick outcome={}",
@@ -33,7 +38,15 @@ pub fn use_pick<S: Syscalls>(sys: &mut S, outcome: &PickOutcome) -> ConsoleLine 
             }
         ));
     };
-    let object = picker::file(file);
+    let object = match check(sys, file) {
+        Ok(object) => object,
+        Err(error) => {
+            return ConsoleLine::format(format_args!(
+                "[APP ] pick unverified error={}",
+                error_name(error)
+            ))
+        }
+    };
     if file.writable {
         let saved = object
             .write_at(sys, 0, SAVE_TEXT)
@@ -91,9 +104,9 @@ fn error_name(error: Error) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clean_slate_graphics::protocol::picker::PickedFile;
     use clean_slate_native_abi::object::{OBJECT_SUBOP_POLL, OBJECT_SUBOP_SUBMIT_AT};
     use clean_slate_native_abi::status::STATUS_EACCES;
+    use clean_slate_runtime::picker;
 
     /// Answers each call in turn from `answers`, recording the subops.
     struct Script {
@@ -117,7 +130,9 @@ mod tests {
             subops: Vec::new(),
         };
         let file = PickedFile::new(0x0004_0011, (1 << 63) + 9, false, b"a.txt").unwrap();
-        let line = use_pick(&mut sys, &PickOutcome::Picked(file));
+        let line = use_pick(&mut sys, &PickOutcome::Picked(file), |_, f| {
+            Ok(picker::file(f))
+        });
         assert_eq!(
             line.as_str(),
             "[APP ] pick opened bytes=0 text= list=refused write=refused"
@@ -142,7 +157,10 @@ mod tests {
         };
         let file = PickedFile::new(0x0004_0012, (1 << 63) + 9, true, b"b.txt").unwrap();
         assert_eq!(
-            use_pick(&mut sys, &PickOutcome::Picked(file)).as_str(),
+            use_pick(&mut sys, &PickOutcome::Picked(file), |_, f| Ok(
+                picker::file(f)
+            ))
+            .as_str(),
             "[APP ] pick saved bytes=24"
         );
         assert_eq!(sys.subops.len(), 6);
@@ -155,7 +173,10 @@ mod tests {
             subops: Vec::new(),
         };
         assert_eq!(
-            use_pick(&mut sys, &PickOutcome::Cancelled).as_str(),
+            use_pick(&mut sys, &PickOutcome::Cancelled, |_, f| Ok(picker::file(
+                f
+            )))
+            .as_str(),
             "[APP ] pick outcome=cancelled"
         );
         assert!(sys.subops.is_empty(), "nothing to use");

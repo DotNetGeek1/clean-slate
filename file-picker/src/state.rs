@@ -108,14 +108,20 @@ pub struct Picker {
     /// The folders below the root the person went into: id and name.
     path: Vec<Entry>,
     entries: Vec<Entry>,
-    /// Index into the shown rows (the way up counts as row 0 below the root).
-    selected: usize,
+    /// Index into the shown rows (the way up counts as row 0 below the root); `None` until the
+    /// person selects a row. Every listing starts with nothing selected (#458 M-1).
+    selected: Option<usize>,
     /// The first row in view.
     scroll: usize,
     name: [u8; PICKED_NAME_MAX],
     name_len: usize,
     name_focused: bool,
     message: Option<&'static str>,
+    /// Whether the person's input counts yet: the session arms the picker only once its window
+    /// has had keyboard focus for [`crate::session::ARM_DELAY_NS`]. Until then every key, text
+    /// and click but Escape and Cancel is ignored, so input aimed at the app that asked cannot
+    /// pick a file.
+    armed: bool,
 }
 
 impl Picker {
@@ -127,12 +133,13 @@ impl Picker {
             root,
             path: Vec::new(),
             entries: Vec::new(),
-            selected: 0,
+            selected: None,
             scroll: 0,
             name: [0; PICKED_NAME_MAX],
             name_len: 0,
             name_focused: false,
             message: None,
+            armed: false,
         }
     }
 
@@ -144,6 +151,21 @@ impl Picker {
     /// The mode of the pick in progress.
     pub fn mode(&self) -> PickMode {
         self.mode
+    }
+
+    /// From now on the person's input counts.
+    pub fn arm(&mut self) {
+        self.armed = true;
+    }
+
+    /// The window lost focus: input stops counting until the session arms it again.
+    pub fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    /// Whether input counts.
+    pub fn is_armed(&self) -> bool {
+        self.armed
     }
 
     /// The folder being shown.
@@ -182,7 +204,7 @@ impl Picker {
             .collect();
         self.entries
             .sort_by(|a, b| b.folder.cmp(&a.folder).then(a.name().cmp(b.name())));
-        self.selected = 0;
+        self.selected = None;
         self.scroll = 0;
         self.phase = Phase::Browsing;
     }
@@ -252,12 +274,12 @@ impl Picker {
     }
 
     fn chosen(&self) -> Option<&Entry> {
-        self.entry_at(self.selected)
+        self.selected.and_then(|row| self.entry_at(row))
     }
 
     /// One key press.
     pub fn key(&mut self, usage: KeyUsage) -> Command {
-        if self.phase != Phase::Browsing {
+        if self.phase != Phase::Browsing || (!self.armed && usage != KEY_ESCAPE) {
             return if self.phase != Phase::Idle && usage == KEY_ESCAPE {
                 self.finish_cancelled()
             } else {
@@ -271,11 +293,11 @@ impl Picker {
                 Command::None
             }
             KEY_UP if !self.name_focused => {
-                self.select(self.selected.saturating_sub(1));
+                self.select(self.selected.map_or(0, |row| row.saturating_sub(1)));
                 Command::None
             }
             KEY_DOWN if !self.name_focused => {
-                self.select(self.selected + 1);
+                self.select(self.selected.map_or(0, |row| row + 1));
                 Command::None
             }
             KEY_BACKSPACE if self.name_focused => {
@@ -285,14 +307,17 @@ impl Picker {
                 Command::None
             }
             KEY_ENTER if self.name_focused => self.confirm(),
-            KEY_ENTER => self.choose(self.selected),
+            KEY_ENTER => match self.selected {
+                Some(row) => self.choose(row),
+                None => Command::None,
+            },
             _ => Command::None,
         }
     }
 
     /// Typed text, for the name field.
     pub fn text(&mut self, text: &str) {
-        if self.phase != Phase::Browsing || !self.name_focused {
+        if self.phase != Phase::Browsing || !self.name_focused || !self.armed {
             return;
         }
         for c in text.chars() {
@@ -312,7 +337,7 @@ impl Picker {
 
     /// A click on `target`.
     pub fn click(&mut self, target: PickerTarget) -> Command {
-        if self.phase != Phase::Browsing {
+        if self.phase != Phase::Browsing || (!self.armed && target != PickerTarget::Cancel) {
             return match target {
                 PickerTarget::Cancel if self.phase != Phase::Idle => self.finish_cancelled(),
                 _ => Command::None,
@@ -327,7 +352,7 @@ impl Picker {
             }
             PickerTarget::Row(row) => {
                 let row = self.scroll + row;
-                if self.selected == row {
+                if self.selected == Some(row) {
                     self.choose(row)
                 } else {
                     self.select(row);
@@ -350,18 +375,22 @@ impl Picker {
         if count == 0 {
             return;
         }
-        self.selected = row.min(count - 1);
-        if self.selected < self.scroll {
-            self.scroll = self.selected;
-        } else if self.selected >= self.scroll + PICKER_ROWS {
-            self.scroll = self.selected + 1 - PICKER_ROWS;
+        let row = row.min(count - 1);
+        self.selected = Some(row);
+        if row < self.scroll {
+            self.scroll = row;
+        } else if row >= self.scroll + PICKER_ROWS {
+            self.scroll = row + 1 - PICKER_ROWS;
         }
     }
 
     /// The confirm button or Enter in the name field.
     fn confirm(&mut self) -> Command {
         match self.mode {
-            PickMode::Open => self.choose(self.selected),
+            PickMode::Open => match self.selected {
+                Some(row) => self.choose(row),
+                None => Command::None,
+            },
             PickMode::Save => {
                 if validate_folder_name(&self.name[..self.name_len]).is_err() {
                     self.message = Some("Type a name for the new file.");
@@ -442,8 +471,10 @@ impl Picker {
             };
             shown += 1;
         }
-        let selected = (self.row_count() > 0 && self.selected >= self.scroll)
-            .then(|| self.selected - self.scroll)
+        let selected = self
+            .selected
+            .filter(|row| *row >= self.scroll)
+            .map(|row| row - self.scroll)
             .filter(|row| *row < shown);
         let can_confirm = match self.mode {
             PickMode::Open => self.chosen().is_some_and(|entry| !entry.folder),
@@ -531,18 +562,23 @@ mod tests {
     fn open_lists_home_folders_first_and_picks_the_chosen_file() {
         let mut picker = Picker::new(HOME);
         assert_eq!(picker.begin(PickMode::Open), Command::List(HOME));
+        picker.arm();
         picker.listed(&home());
         assert_eq!(
             view_rows(&picker),
             [("Documents".into(), true), ("notes.txt".into(), false)]
         );
+        // Nothing is selected at first, so Enter does nothing.
+        assert_eq!(picker.key(KEY_ENTER), Command::None);
         // Enter on a folder opens it; nothing is picked.
+        picker.key(KEY_DOWN);
         assert_eq!(picker.key(KEY_ENTER), Command::List(DOCS));
         picker.listed(&[record(LETTER, b"letter.txt", false)]);
         assert_eq!(
             view_rows(&picker),
             [("..".into(), true), ("letter.txt".into(), false)]
         );
+        picker.key(KEY_DOWN);
         picker.key(KEY_DOWN);
         assert_eq!(
             picker.key(KEY_ENTER),
@@ -570,10 +606,13 @@ mod tests {
     fn the_way_up_never_goes_above_the_root() {
         let mut picker = Picker::new(HOME);
         picker.begin(PickMode::Open);
+        picker.arm();
         picker.listed(&home());
         assert!(view_rows(&picker).iter().all(|(name, _)| name != ".."));
+        picker.key(KEY_DOWN);
         picker.key(KEY_ENTER);
         picker.listed(&[]);
+        picker.key(KEY_DOWN);
         assert_eq!(
             picker.key(KEY_ENTER),
             Command::List(HOME),
@@ -591,6 +630,7 @@ mod tests {
     fn a_folder_is_never_picked_and_open_needs_a_file() {
         let mut picker = Picker::new(HOME);
         picker.begin(PickMode::Open);
+        picker.arm();
         picker.listed(&[record(DOCS, b"Documents", true)]);
         let mut rows = [PickerRow {
             name: "",
@@ -598,7 +638,9 @@ mod tests {
         }; PICKER_ROWS];
         let mut location = [0u8; 96];
         assert!(!picker.view(&mut rows, &mut location).can_confirm);
-        // The confirm button on a folder opens it.
+        // With nothing selected the confirm button does nothing; on a folder it opens it.
+        assert_eq!(picker.click(PickerTarget::Confirm), Command::None);
+        picker.click(PickerTarget::Row(0));
         assert_eq!(picker.click(PickerTarget::Confirm), Command::List(DOCS));
     }
 
@@ -606,6 +648,7 @@ mod tests {
     fn save_takes_a_typed_name_and_retries_a_taken_one() {
         let mut picker = Picker::new(HOME);
         assert_eq!(picker.begin(PickMode::Save), Command::List(HOME));
+        picker.arm();
         picker.listed(&home());
         // An empty name is not a pick.
         assert_eq!(picker.key(KEY_ENTER), Command::None);
@@ -650,6 +693,7 @@ mod tests {
     fn a_name_is_bounded_and_never_cuts_a_character() {
         let mut picker = Picker::new(HOME);
         picker.begin(PickMode::Save);
+        picker.arm();
         picker.listed(&[]);
         picker.text(&"é".repeat(40));
         assert_eq!(picker.pick_name().len(), PICKED_NAME_MAX);
@@ -663,6 +707,7 @@ mod tests {
         for cancel in [0, 1] {
             let mut picker = Picker::new(HOME);
             picker.begin(PickMode::Open);
+            picker.arm();
             picker.listed(&home());
             let command = if cancel == 0 {
                 picker.key(KEY_ESCAPE)
@@ -679,6 +724,7 @@ mod tests {
         }
         let mut picker = Picker::new(HOME);
         picker.begin(PickMode::Open);
+        picker.arm();
         assert_eq!(picker.cancelled(), Command::Close, "the app left");
         assert_eq!(picker.cancelled(), Command::None);
     }
@@ -687,10 +733,12 @@ mod tests {
     fn a_new_pick_forgets_the_last_one() {
         let mut picker = Picker::new(HOME);
         picker.begin(PickMode::Save);
+        picker.arm();
         picker.listed(&home());
         picker.text("secret.txt");
         picker.key(KEY_ESCAPE);
         picker.begin(PickMode::Save);
+        picker.arm();
         assert_eq!(picker.pick_name(), b"");
         assert_eq!(picker.folder(), HOME);
     }
@@ -699,6 +747,7 @@ mod tests {
     fn clicks_select_then_choose_and_the_list_scrolls() {
         let mut picker = Picker::new(HOME);
         picker.begin(PickMode::Open);
+        picker.arm();
         let records: Vec<FolderRecord> = (0..12u64)
             .map(|i| record((1 << 63) + 10 + i, format!("f{i:02}.txt").as_bytes(), false))
             .collect();
@@ -725,6 +774,7 @@ mod tests {
     fn a_listing_keeps_a_bounded_number_of_entries_with_showable_names() {
         let mut picker = Picker::new(HOME);
         picker.begin(PickMode::Open);
+        picker.arm();
         let mut records: Vec<FolderRecord> = (0..(MAX_ENTRIES as u64 + 20))
             .map(|i| record((1 << 63) + i, format!("n{i}").as_bytes(), false))
             .collect();
@@ -732,5 +782,44 @@ mod tests {
         picker.listed(&records);
         assert_eq!(picker.entries.len(), MAX_ENTRIES);
         assert!(picker.entries.iter().all(|e| e.id != (1 << 63) + 999));
+    }
+
+    /// #458 M-1: until the session arms it, the picker takes no key, text or click but Escape
+    /// and Cancel, and every listing starts with nothing selected.
+    #[test]
+    fn an_unarmed_picker_takes_only_a_cancel() {
+        let mut picker = Picker::new(HOME);
+        picker.begin(PickMode::Save);
+        picker.listed(&home());
+        assert!(!picker.is_armed());
+        for usage in [KEY_DOWN, KEY_UP, KEY_ENTER, KEY_TAB, KEY_BACKSPACE] {
+            assert_eq!(picker.key(usage), Command::None);
+        }
+        picker.text("x.txt");
+        assert_eq!(picker.pick_name(), b"");
+        for target in [
+            PickerTarget::Row(0),
+            PickerTarget::Row(0),
+            PickerTarget::Confirm,
+            PickerTarget::NameField,
+        ] {
+            assert_eq!(picker.click(target), Command::None);
+        }
+        assert_eq!(picker.selected, None);
+        assert_eq!(
+            picker.click(PickerTarget::Cancel),
+            Command::Finish(PickOutcome::Cancelled)
+        );
+        let mut picker = Picker::new(HOME);
+        picker.begin(PickMode::Open);
+        picker.listed(&home());
+        assert_eq!(
+            picker.key(KEY_ESCAPE),
+            Command::Finish(PickOutcome::Cancelled)
+        );
+        // A new pick is never armed, whatever the last one was.
+        picker.arm();
+        picker.begin(PickMode::Open);
+        assert!(!picker.is_armed());
     }
 }

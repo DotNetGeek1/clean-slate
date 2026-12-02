@@ -116,7 +116,10 @@ fn run(boot: &DesktopLaunchPage, session: &mut Session, home: (u64, u64)) -> Out
                 break;
             }
         };
-        outcome = session.handle(&event, &mut ClientHost(&mut client), &mut files);
+        // A clock that cannot be read dates focus far in the future, so input never arms: the
+        // picker then only cancels.
+        let now_ns = clean_slate_runtime::clock::monotonic(&mut Kernel).unwrap_or(u64::MAX / 2);
+        outcome = session.handle(&event, &mut ClientHost(&mut client), &mut files, now_ns);
         let note = session.take_note();
         if note == clean_slate_file_picker::Note::Ready {
             let _ = process::report_ready(&mut Kernel, 0);

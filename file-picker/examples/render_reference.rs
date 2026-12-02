@@ -36,24 +36,32 @@ fn home() -> Vec<FolderRecord> {
 fn states() -> Vec<(&'static str, Picker)> {
     let mut open = Picker::new(HOME);
     open.begin(PickMode::Open);
+    open.arm();
     open.listed(&home());
-    for _ in 0..2 {
+    for _ in 0..3 {
         open.key(KEY_DOWN);
     }
+    let mut start = Picker::new(HOME);
+    start.begin(PickMode::Open);
+    start.listed(&home());
     let mut save = Picker::new(HOME);
     save.begin(PickMode::Save);
+    save.arm();
     save.listed(&home());
     save.text("letter.txt");
     let mut taken = Picker::new(HOME);
     taken.begin(PickMode::Save);
+    taken.arm();
     taken.listed(&home());
     taken.text("notes.txt");
     let _ = taken.key(clean_slate_graphics::input::KEY_ENTER);
     taken.refused(clean_slate_native_abi::status::STATUS_EEXIST);
     let mut empty = Picker::new(HOME);
     empty.begin(PickMode::Open);
+    empty.arm();
     empty.listed(&[]);
     vec![
+        ("open-start", start),
         ("open", open),
         ("save", save),
         ("save-taken", taken),

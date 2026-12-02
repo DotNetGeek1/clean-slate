@@ -172,6 +172,8 @@ struct FrameInfo {
     frame: Rect,
     title: WindowTitle,
     state: ChromeState,
+    /// The kernel-named file picker's window (#458): the compositor marks its title bar.
+    system: bool,
 }
 
 const EMPTY_RECT: Rect = Rect {
@@ -1031,10 +1033,12 @@ impl<P: WindowPolicy> Compositor<P> {
             else {
                 continue;
             };
+            // The shell lists the title as the frame shows it (#458).
+            let is_picker = self.picker.is_picker(identity.connection);
             shown[count] = Some(Shown {
                 key: entry.key,
                 pid: identity.pid,
-                title: window.title,
+                title: picker::drawn_title(window.title, is_picker),
                 minimized: window.minimized,
             });
             count += 1;
@@ -1501,6 +1505,7 @@ impl<P: WindowPolicy> Compositor<P> {
                                 hovered: control(self.wm.hover),
                                 pressed: control(self.wm.control_press),
                             },
+                            system: is_picker,
                         })
                     }
                     _ => None,
@@ -1533,6 +1538,9 @@ impl<P: WindowPolicy> Compositor<P> {
                 Decor::Frame(i) => {
                     if let (Some(chrome), Some(Some(f))) = (chrome, frames.get(i)) {
                         chrome.paint_frame(canvas, f.frame, f.title.as_str(), f.state);
+                        if f.system {
+                            picker::paint_system_mark(canvas, chrome.title_bar_rect(f.frame));
+                        }
                     }
                 }
                 Decor::Cursor => policy.paint_cursor(canvas, cursor.position),

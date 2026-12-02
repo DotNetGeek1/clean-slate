@@ -829,6 +829,18 @@ pub(crate) fn file_handle_directory<const N: usize>(
 fn mint_pick(picker: HolderId, request_id: u64, ticket: PickTicket, file: u64) -> u64 {
     use crate::service::file_picker;
     let Some(session) = file_picker::sessions().take(ticket.session, request_id) else {
+        // The session ended (cancel, the app left, a new pick) or never held this request.
+        super::audit::record(
+            AuditEvent::new(
+                AuditKind::Delegate,
+                picker,
+                ResourceRef::object(file),
+                Rights::empty(),
+            )
+            .with_subject(picker)
+            .with_result(Err(CapabilityError::UnauthorizedHolder)),
+        );
+        record_unminted_create(picker, ticket, file);
         return SYSCALL_EACCES;
     };
     // The poller is the session's picker instance, and the requester the instance that asked:
@@ -886,8 +898,26 @@ fn mint_pick(picker: HolderId, request_id: u64, ticket: PickTicket, file: u64) -
             log_grant(session.requester, file, rights);
             handle.encode()
         }
-        Err(error) => error.syscall_status(),
+        Err(error) => {
+            record_unminted_create(picker, ticket, file);
+            error.syscall_status()
+        }
     }
+}
+
+/// A save pick's `CREATE_FILE` the storage service served but no grant followed (#458): the
+/// new, empty file stays in the folder, and the ledger records its creation as the picker's,
+/// since the picker's request made it. A served lookup changed nothing, so it records nothing.
+pub(crate) fn record_unminted_create(picker: HolderId, ticket: PickTicket, file: u64) {
+    if ticket.mode != PICK_MODE_SAVE {
+        return;
+    }
+    let facts = AccessFacts {
+        client: picker,
+        app: crate::service::net_app::app_of_live(picker.0),
+        directory: ticket.parent_resource,
+    };
+    super::audit::record(file_access_event(facts, file, FileAccess::Create, 1));
 }
 
 /// Ops a native client may submit through `OBJECT_SUBOP_SUBMIT`: the whole-object ops. The
@@ -1763,6 +1793,9 @@ fn handle_poll(frame: &mut SyscallContext) {
             } else {
                 if let Some(done) = picked {
                     crate::service::file_picker::sessions().release(done.ticket.session);
+                    if let Some(file) = done.file {
+                        record_unminted_create(holder, done.ticket, file);
+                    }
                 }
                 SYSCALL_EINVAL
             };

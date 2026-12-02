@@ -43,7 +43,14 @@ pub(crate) struct Session {
     pub mode: u64,
     /// The pick request the picker submitted, while it is in the storage service's queue.
     pub submitted: Option<u64>,
+    /// Picks submitted in this session so far, at most [`PICK_ATTEMPTS_MAX`].
+    pub attempts: u8,
 }
+
+/// Picks one session takes (#458): a refused one (a taken name, a vanished file) may be tried
+/// again, up to this many in all, so a picker cannot use a session to probe names or create
+/// files without end.
+pub(crate) const PICK_ATTEMPTS_MAX: u8 = 8;
 
 /// What the picker's submit is allowed to be: the session and its mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,6 +99,7 @@ impl Sessions {
             picker_generation: picker.1,
             mode,
             submitted: None,
+            attempts: 0,
         });
         id
     }
@@ -124,6 +132,7 @@ impl Sessions {
                 session.picker == picker
                     && session.picker_generation == generation
                     && session.submitted.is_none()
+                    && session.attempts < PICK_ATTEMPTS_MAX
             })
             .ok_or(ClaimRefusal::NotThePicker)?;
         let wanted = match session.mode {
@@ -135,6 +144,7 @@ impl Sessions {
             return Err(ClaimRefusal::WrongOp);
         }
         session.submitted = Some(0);
+        session.attempts += 1;
         Ok(Claim {
             session: session.id,
             mode: session.mode,
@@ -629,5 +639,26 @@ mod tests {
             "the first session's pick grants nothing"
         );
         assert_eq!(sessions.open().unwrap().requester, STRANGER.holder);
+    }
+
+    /// #458 L-3: a session takes a bounded number of picks, refused ones included.
+    #[test]
+    fn a_session_takes_a_bounded_number_of_tries() {
+        let mut sessions = Sessions::new();
+        let id = sessions.begin(
+            (APP.holder, APP.generation),
+            (PICKER.holder, PICKER.generation),
+            PICK_MODE_SAVE,
+        );
+        for _ in 0..PICK_ATTEMPTS_MAX {
+            assert!(sessions
+                .claim(PICKER.holder, PICKER.generation, OBJECT_OP_CREATE_FILE)
+                .is_ok());
+            sessions.release(id);
+        }
+        assert_eq!(
+            sessions.claim(PICKER.holder, PICKER.generation, OBJECT_OP_CREATE_FILE),
+            Err(ClaimRefusal::NotThePicker)
+        );
     }
 }

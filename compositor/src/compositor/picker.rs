@@ -14,6 +14,7 @@
 //! - The picker's window may take focus from the app that asked (it is that app's request),
 //!   and its title bar is the only one drawn with [`SYSTEM_TITLE_PREFIX`].
 
+use clean_slate_graphics::geometry::Rect;
 use clean_slate_graphics::limits::MAX_TITLE_BYTES;
 use clean_slate_graphics::protocol::clipboard;
 use clean_slate_graphics::protocol::picker::{PickMode, PickOutcome};
@@ -130,15 +131,10 @@ pub fn drawn_title(title: WindowTitle, is_picker: bool) -> WindowTitle {
         }
         return WindowTitle::from_str_truncating(core::str::from_utf8(&bytes[..len]).unwrap_or(""));
     }
-    // Leading spaces and invisible characters (bidi marks, zero-width spaces) do not hide it.
-    let hidden = |c: char| c.is_whitespace() || clipboard::is_hidden_in_a_line(c);
-    let mut rest = text.trim_start_matches(hidden);
+    let mut rest = text;
     let mut stripped = false;
-    while rest.len() >= SYSTEM_TITLE_PREFIX.len()
-        && rest.as_bytes()[..SYSTEM_TITLE_PREFIX.len()]
-            .eq_ignore_ascii_case(SYSTEM_TITLE_PREFIX.as_bytes())
-    {
-        rest = rest[SYSTEM_TITLE_PREFIX.len()..].trim_start_matches(hidden);
+    while let Some(after) = without_system_prefix(rest) {
+        rest = after;
         stripped = true;
     }
     if !stripped {
@@ -146,6 +142,43 @@ pub fn drawn_title(title: WindowTitle, is_picker: bool) -> WindowTitle {
     } else {
         WindowTitle::from_str_truncating(rest)
     }
+}
+
+/// `text` after a leading look-alike of [`SYSTEM_TITLE_PREFIX`], if it has one: `system` in
+/// any ASCII case, then a colon (`:` or the fullwidth `：`), with any spaces and invisible
+/// characters (bidi marks, zero-width spaces) before, inside and after it. Homoglyphs from
+/// other scripts (a Cyrillic `Ѕ`) are not caught; the frame's system mark is what they lack.
+fn without_system_prefix(text: &str) -> Option<&str> {
+    let hidden = |c: char| c.is_whitespace() || clipboard::is_hidden_in_a_line(c);
+    let rest = text.trim_start_matches(hidden);
+    let word = rest.get(..6)?;
+    if !word.eq_ignore_ascii_case("system") {
+        return None;
+    }
+    let rest = rest[6..].trim_start_matches(hidden);
+    let rest = rest
+        .strip_prefix(':')
+        .or_else(|| rest.strip_prefix('\u{FF1A}'))?;
+    Some(rest.trim_start_matches(hidden))
+}
+
+/// Height of the system mark: the stripe across the top of the picker's title bar.
+pub const SYSTEM_MARK_HEIGHT: u32 = 3;
+
+/// The compositor-drawn mark of the system's picker (#458): a magenta stripe across the top of
+/// its title bar. The title bar is outside every client's content, so no client can draw it,
+/// and the compositor draws it only on the window of the client the kernel named as the
+/// picker for the open pick.
+pub fn paint_system_mark(canvas: &mut clean_slate_raster::Canvas<'_>, title_bar: Rect) {
+    let stripe = Rect {
+        height: SYSTEM_MARK_HEIGHT.min(title_bar.height),
+        ..title_bar
+    };
+    clean_slate_ui::paint::fill(
+        canvas,
+        stripe,
+        clean_slate_ui::CLEAN_SLATE_DARK.palette.accent_magenta,
+    );
 }
 
 impl<P: WindowPolicy> Compositor<P> {
@@ -186,16 +219,17 @@ impl<P: WindowPolicy> Compositor<P> {
             });
             Ok(())
         };
-        if self.picker.session.is_some() {
-            return refuse(self, PickOutcome::Busy);
-        }
-        // Only the app the person is working in may ask: its surface has keyboard focus.
+        // Only the app the person is working in may ask: its surface has keyboard focus. That is
+        // checked first, so an app without focus learns nothing, not even that a pick is open.
         if self
             .wm
             .focus
             .is_none_or(|focus| focus.connection != identity.connection)
         {
             return refuse(self, PickOutcome::Unavailable);
+        }
+        if self.picker.session.is_some() {
+            return refuse(self, PickOutcome::Busy);
         }
         let Ok(picker_pid) = io.port.begin_pick(identity.pid, mode) else {
             return refuse(self, PickOutcome::Unavailable);
@@ -289,6 +323,17 @@ mod tests {
         assert_eq!(drawn_title(fake, false).as_str(), "Open a file");
         let shouting = WindowTitle::from_str_truncating("SYSTEM: system: Open");
         assert_eq!(drawn_title(shouting, false).as_str(), "Open");
+        let hidden = WindowTitle::from_str_truncating("\u{200B} \u{202E}System: Open");
+        assert_eq!(drawn_title(hidden, false).as_str(), "Open");
+        for fake in [
+            "System:Open",
+            "system :Open",
+            "SYSTEM\u{FF1A} Open",
+            " System\u{200B}: Open",
+        ] {
+            let fake = WindowTitle::from_str_truncating(fake);
+            assert_eq!(drawn_title(fake, false).as_str(), "Open", "{fake:?}");
+        }
         let hidden = WindowTitle::from_str_truncating("\u{200B} \u{202E}System: Open");
         assert_eq!(drawn_title(hidden, false).as_str(), "Open");
         let plain = WindowTitle::from_str_truncating("Systems");

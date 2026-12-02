@@ -67,8 +67,11 @@ pub fn revoke_holder_tree<const N: usize>(
 }
 
 /// [`revoke_holder_tree`], calling `visit` with the resource of each live capability
-/// `holder` held before its subtree is revoked. Descendants name the same resource, so
-/// the visited resources are exactly the ones whose capabilities this call revokes.
+/// `holder` held before its subtree is revoked. A descendant does not always name its parent's
+/// resource: a folder handle (#509) and a picked file (#458) name an object inside their
+/// parent's folder. The visited resources are the roots' resources only. Callers use them for
+/// shared buffers, whose delegated children always name the same buffer, so every buffer this
+/// call revokes is visited.
 pub fn revoke_holder_tree_visiting<const N: usize>(
     table: &mut CapabilityTable<N>,
     holder: HolderId,

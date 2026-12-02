@@ -38,6 +38,12 @@ use crate::state::{Command, Picker};
 /// Buffers the picker registers.
 pub const BUFFER_COUNT: usize = 2;
 
+/// How long the picker's window must have had keyboard focus before the person's input counts
+/// (#458 M-1): 500 ms. Keys, text and clicks timestamped earlier are ignored, so an app that has
+/// the person pressing Enter or double-clicking when it asks for a picker cannot turn that
+/// input into a pick. Escape, Cancel and the close control work at once (they give nothing).
+pub const ARM_DELAY_NS: u64 = 500_000_000;
+
 /// Host failure: the runtime's error.
 pub use clean_slate_runtime::Error as HostError;
 
@@ -124,6 +130,9 @@ pub struct Session {
     /// A repaint waits for a free buffer.
     dirty: bool,
     pointer: Point,
+    /// When the window last gained keyboard focus (`now_ns` of that event); `None` while it
+    /// does not have focus.
+    focused_at_ns: Option<u64>,
     records: Vec<FolderRecord>,
     note: Note,
 }
@@ -154,6 +163,7 @@ impl Session {
             shown: false,
             dirty: false,
             pointer: Point { x: 0, y: 0 },
+            focused_at_ns: None,
             records: Vec::new(),
             note: Note::Quiet,
         }
@@ -188,12 +198,19 @@ impl Session {
     }
 
     /// Handles one compositor event.
-    pub fn handle(&mut self, event: &Event, host: &mut dyn Host, files: &mut dyn Files) -> Outcome {
+    /// `now_ns` is the monotonic clock when the event is handled; it dates a focus change.
+    pub fn handle(
+        &mut self,
+        event: &Event,
+        host: &mut dyn Host,
+        files: &mut dyn Files,
+        now_ns: u64,
+    ) -> Outcome {
         match self.phase {
             Phase::New | Phase::Done => Outcome::Continue,
             Phase::Hello | Phase::Registering(_) => self.setup(event, host),
             Phase::Ready | Phase::CreatingSurface | Phase::AwaitingConfigure => {
-                self.running(event, host, files)
+                self.running(event, host, files, now_ns)
             }
         }
     }
@@ -235,7 +252,13 @@ impl Session {
         self.send(host, &Request::RegisterBuffer { layout }, Some(slot))
     }
 
-    fn running(&mut self, event: &Event, host: &mut dyn Host, files: &mut dyn Files) -> Outcome {
+    fn running(
+        &mut self,
+        event: &Event,
+        host: &mut dyn Host,
+        files: &mut dyn Files,
+        now_ns: u64,
+    ) -> Outcome {
         let command = match *event {
             Event::PickerBegin { mode } => {
                 self.note = Note::Began(mode);
@@ -272,13 +295,26 @@ impl Session {
             Event::CloseRequested { window } if Some(window) == self.window => {
                 self.picker.key(clean_slate_graphics::input::KEY_ESCAPE)
             }
+            Event::KeyboardFocus { surface } => {
+                // Input counts only from [`ARM_DELAY_NS`] after the window gained focus.
+                self.focused_at_ns =
+                    (surface.is_some() && surface == self.surface).then_some(now_ns);
+                self.picker.disarm();
+                Command::None
+            }
+            // Only a press acts, so a key or button pressed before focus moved here (its
+            // release, its repeats) does nothing; a repeat never acts at all.
             Event::Key {
                 usage,
                 state: KeyState::Pressed,
+                time_ns,
                 ..
-            } if self.shown => self.picker.key(usage),
-            Event::KeyRepeat { usage, .. } if self.shown => self.picker.key(usage),
-            Event::Text { text, .. } if self.shown => {
+            } if self.shown => {
+                self.arm_for(time_ns);
+                self.picker.key(usage)
+            }
+            Event::Text { text, time_ns, .. } if self.shown => {
+                self.arm_for(time_ns);
                 self.picker.text(text.as_str());
                 Command::None
             }
@@ -289,8 +325,10 @@ impl Session {
             Event::PointerButton {
                 button: PointerButton::Left,
                 state: KeyState::Pressed,
+                time_ns,
                 ..
             } if self.shown => {
+                self.arm_for(time_ns);
                 let layout = picker::layout(self.style, PICKER_SIZE, self.kind());
                 let rows = self.shown_rows();
                 match picker::hit(&layout, self.kind(), rows, self.pointer) {
@@ -306,6 +344,18 @@ impl Session {
         }
         self.dirty = true;
         self.present(host)
+    }
+
+    /// Arms the picker for input made at `time_ns` (the compositor's input timestamp, the
+    /// kernel's monotonic clock) when the window has focus and has had it for
+    /// [`ARM_DELAY_NS`].
+    fn arm_for(&mut self, time_ns: u64) {
+        let Some(focused_at) = self.focused_at_ns else {
+            return;
+        };
+        if !self.picker.is_armed() && time_ns >= focused_at.saturating_add(ARM_DELAY_NS) {
+            self.picker.arm();
+        }
     }
 
     fn kind(&self) -> picker::PickerKind {
@@ -406,6 +456,8 @@ impl Session {
             return Outcome::Continue;
         }
         self.shown = false;
+        self.focused_at_ns = None;
+        self.picker.disarm();
         match self.window {
             Some(window) => self.send(host, &Request::Hide { window }, None),
             None => Outcome::Continue,
@@ -585,10 +637,12 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::KEY_DOWN;
     use clean_slate_graphics::ids::ObjectId;
+    use clean_slate_graphics::input::{KeyUsage, Modifiers, KEY_ENTER, KEY_ESCAPE};
     use clean_slate_graphics::protocol::picker::PickedFile;
     use clean_slate_native_abi::object::FolderEntryKind;
-    use clean_slate_native_abi::status::{STATUS_EACCES, STATUS_EEXIST};
+    use clean_slate_native_abi::status::STATUS_EEXIST;
 
     const HOME: u64 = 0x004D_0000;
     const NOTES: u64 = (1 << 63) + 3;
@@ -654,12 +708,78 @@ mod tests {
         ObjectId::decode(raw).unwrap()
     }
 
+    const SURFACE: u32 = 0x0001_0003;
+    const WINDOW: u32 = 0x0001_0004;
+    /// When the window gains focus in these tests.
+    const FOCUS_AT: u64 = 10_000_000_000;
+
+    struct Rig {
+        session: Session,
+        host: Recorder,
+        store: Store,
+    }
+
+    impl Rig {
+        fn send(&mut self, event: Event, now_ns: u64) {
+            self.session
+                .handle(&event, &mut self.host, &mut self.store, now_ns);
+        }
+
+        fn key(&mut self, usage: KeyUsage, state: KeyState, time_ns: u64) {
+            self.send(
+                Event::Key {
+                    serial: Serial(2),
+                    time_ns,
+                    usage,
+                    state,
+                    modifiers: Modifiers::from_bits(0).unwrap(),
+                },
+                time_ns,
+            );
+        }
+
+        fn repeat(&mut self, usage: KeyUsage, time_ns: u64) {
+            self.send(
+                Event::KeyRepeat {
+                    serial: Serial(3),
+                    time_ns,
+                    usage,
+                    modifiers: Modifiers::from_bits(0).unwrap(),
+                },
+                time_ns,
+            );
+        }
+
+        fn click_at(&mut self, at: clean_slate_graphics::Rect, time_ns: u64) {
+            let x = Fixed24_8((at.x + 2) << 8);
+            let y = Fixed24_8((at.y + 2) << 8);
+            self.send(Event::PointerMotion { time_ns, x, y }, time_ns);
+            for state in [KeyState::Pressed, KeyState::Released] {
+                self.send(
+                    Event::PointerButton {
+                        serial: Serial(4),
+                        time_ns,
+                        button: PointerButton::Left,
+                        state,
+                    },
+                    time_ns,
+                );
+            }
+        }
+
+        fn picks(&self) -> usize {
+            self.store.grants.len()
+        }
+    }
+
     /// A session through setup, its buffers registered.
-    fn ready() -> (Session, Recorder, Store) {
-        let mut session = Session::new(HOME, QualityTier::Q0);
-        let mut host = Recorder::default();
-        let mut store = Store::default();
-        session.start(&mut host);
+    fn ready() -> Rig {
+        let mut rig = Rig {
+            session: Session::new(HOME, QualityTier::Q0),
+            host: Recorder::default(),
+            store: Store::default(),
+        };
+        rig.session.start(&mut rig.host);
         let welcome = Event::Welcome {
             version: clean_slate_graphics::protocol::SERVER_VERSION,
             features: Features(Features::FILE_PICKER | Features::TEXT_INPUT),
@@ -672,39 +792,32 @@ mod tests {
                 },
             },
         };
-        session.handle(&welcome, &mut host, &mut store);
+        rig.send(welcome, 0);
         for raw in [0x0001_0001, 0x0001_0002] {
-            session.handle(
-                &Event::BufferRegistered {
+            rig.send(
+                Event::BufferRegistered {
                     buffer: ClientBufferId(id(raw)),
                 },
-                &mut host,
-                &mut store,
+                0,
             );
         }
-        assert_eq!(session.take_note(), Note::Ready);
-        (session, host, store)
+        assert_eq!(rig.session.take_note(), Note::Ready);
+        rig
     }
 
-    #[test]
-    fn a_pick_shows_the_window_and_answers_with_the_file() {
-        let (mut session, mut host, mut store) = ready();
-        assert!(!session.is_shown(), "no window before a pick");
-        session.handle(
-            &Event::PickerBegin {
-                mode: PickMode::Open,
-            },
-            &mut host,
-            &mut store,
-        );
-        assert_eq!(store.listed, [HOME]);
-        assert!(host.sent.contains(&Request::CreateSurface));
-        let surface = SurfaceId(id(0x0001_0003));
-        session.handle(&Event::SurfaceCreated { surface }, &mut host, &mut store);
-        let window = WindowId(id(0x0001_0004));
-        session.handle(&Event::WindowCreated { window }, &mut host, &mut store);
-        session.handle(
-            &Event::Configure {
+    /// A pick in `mode` with its window shown and focused at [`FOCUS_AT`].
+    fn shown(mode: PickMode) -> Rig {
+        let mut rig = ready();
+        assert!(!rig.session.is_shown(), "no window before a pick");
+        rig.send(Event::PickerBegin { mode }, FOCUS_AT);
+        assert_eq!(rig.store.listed, [HOME]);
+        assert!(rig.host.sent.contains(&Request::CreateSurface));
+        let surface = SurfaceId(id(SURFACE));
+        rig.send(Event::SurfaceCreated { surface }, FOCUS_AT);
+        let window = WindowId(id(WINDOW));
+        rig.send(Event::WindowCreated { window }, FOCUS_AT);
+        rig.send(
+            Event::Configure {
                 window,
                 serial: Serial(1),
                 size: clean_slate_graphics::Size {
@@ -719,67 +832,149 @@ mod tests {
                     height: 768,
                 },
             },
-            &mut host,
-            &mut store,
+            FOCUS_AT,
         );
-        assert!(session.is_shown());
-        assert!(host.sent.contains(&Request::Show { window }));
-        // Enter on the one file picks it.
-        session.handle(
-            &Event::Key {
-                serial: Serial(2),
-                time_ns: 0,
-                usage: clean_slate_graphics::input::KEY_ENTER,
-                state: KeyState::Pressed,
-                modifiers: clean_slate_graphics::input::Modifiers::from_bits(0).unwrap(),
+        assert!(rig.session.is_shown());
+        assert!(rig.host.sent.contains(&Request::Show { window }));
+        rig.send(
+            Event::KeyboardFocus {
+                surface: Some(surface),
             },
-            &mut host,
-            &mut store,
+            FOCUS_AT,
         );
+        rig
+    }
+
+    const ARMED: u64 = FOCUS_AT + ARM_DELAY_NS;
+
+    #[test]
+    fn a_pick_shows_the_window_and_answers_with_the_file() {
+        let mut rig = shown(PickMode::Open);
+        // Once armed: Down selects the one file, Enter picks it.
+        rig.key(KEY_DOWN, KeyState::Pressed, ARMED);
+        rig.key(KEY_ENTER, KeyState::Pressed, ARMED + 1);
         assert_eq!(
-            store.grants,
+            rig.store.grants,
             [(HOME, b"notes.txt".to_vec(), PickMode::Open)]
         );
         let done =
             PickOutcome::Picked(PickedFile::new(0x0004_0011, NOTES, false, b"notes.txt").unwrap());
         assert_eq!(
-            host.sent.last(),
+            rig.host.sent.last(),
             Some(&Request::PickerDone { outcome: done })
         );
-        assert!(host.sent.contains(&Request::Hide { window }));
-        assert!(!session.is_shown());
-        assert_eq!(session.take_note(), Note::Ended(done));
+        assert!(rig.host.sent.contains(&Request::Hide {
+            window: WindowId(id(WINDOW))
+        }));
+        assert!(!rig.session.is_shown());
+        assert_eq!(rig.session.take_note(), Note::Ended(done));
+    }
+
+    /// #458 M-1: the app has the person press Down and Enter, or double-click, just as it asks
+    /// for a picker. Input dated before the window has had focus for `ARM_DELAY_NS` does
+    /// nothing, nor do repeats, and a key held from before the focus change does nothing.
+    #[test]
+    fn input_aimed_at_the_app_cannot_pick() {
+        let mut rig = shown(PickMode::Open);
+        let early = FOCUS_AT + ARM_DELAY_NS - 1;
+        rig.key(KEY_DOWN, KeyState::Pressed, FOCUS_AT);
+        rig.key(KEY_ENTER, KeyState::Pressed, FOCUS_AT + 1);
+        rig.key(KEY_DOWN, KeyState::Pressed, early);
+        rig.key(KEY_ENTER, KeyState::Pressed, early);
+        let layout = picker::layout(rig.session.style, PICKER_SIZE, picker::PickerKind::Open);
+        rig.click_at(layout.rows[0], early);
+        rig.click_at(layout.rows[0], early);
+        rig.click_at(layout.confirm, early);
+        assert_eq!(rig.picks(), 0, "nothing picked before the delay");
+        assert!(!rig.session.picker().is_armed());
+        // After the delay: a key pressed before focus moved only repeats and releases here.
+        rig.repeat(KEY_ENTER, ARMED + 5);
+        rig.repeat(KEY_DOWN, ARMED + 6);
+        rig.key(KEY_ENTER, KeyState::Released, ARMED + 7);
+        assert_eq!(rig.picks(), 0, "repeats and releases never act");
+        // The list starts with nothing selected: a fresh Enter or confirm picks nothing.
+        rig.key(KEY_ENTER, KeyState::Pressed, ARMED + 8);
+        rig.click_at(layout.confirm, ARMED + 9);
+        assert_eq!(rig.picks(), 0, "no selection made while armed, no pick");
+        // A double-click picks only when both clicks land while armed.
+        rig.click_at(layout.rows[0], ARMED + 10);
+        assert_eq!(rig.picks(), 0, "the first click only selects");
+        rig.click_at(layout.rows[0], ARMED + 11);
+        assert_eq!(rig.picks(), 1);
     }
 
     #[test]
-    fn a_refused_pick_keeps_the_window_and_a_cancelled_app_gets_no_answer() {
-        let (mut session, mut host, mut store) = ready();
-        store.refuse = Some(STATUS_EEXIST);
-        session.handle(
-            &Event::PickerBegin {
+    fn losing_focus_disarms_and_regaining_it_restarts_the_delay() {
+        let mut rig = shown(PickMode::Open);
+        rig.key(KEY_DOWN, KeyState::Pressed, ARMED);
+        assert!(rig.session.picker().is_armed());
+        rig.send(Event::KeyboardFocus { surface: None }, ARMED + 1);
+        assert!(!rig.session.picker().is_armed());
+        rig.key(KEY_ENTER, KeyState::Pressed, ARMED + 2);
+        assert_eq!(rig.picks(), 0);
+        let back = ARMED + 10;
+        rig.send(
+            Event::KeyboardFocus {
+                surface: Some(SurfaceId(id(SURFACE))),
+            },
+            back,
+        );
+        rig.key(KEY_ENTER, KeyState::Pressed, back + ARM_DELAY_NS - 1);
+        assert_eq!(rig.picks(), 0, "the delay starts again");
+        rig.key(KEY_ENTER, KeyState::Pressed, back + ARM_DELAY_NS);
+        assert_eq!(
+            rig.picks(),
+            1,
+            "the selection made while armed before still counts"
+        );
+    }
+
+    /// Save: a name typed before the window is armed is not taken.
+    #[test]
+    fn a_save_name_counts_only_when_typed_while_armed() {
+        let mut rig = shown(PickMode::Save);
+        let text = |time_ns| Event::Text {
+            serial: Serial(5),
+            time_ns,
+            text: clean_slate_graphics::TextRun::new("evil.txt").unwrap(),
+        };
+        rig.send(text(FOCUS_AT + 1), FOCUS_AT + 1);
+        rig.key(KEY_ENTER, KeyState::Pressed, ARMED);
+        assert_eq!(rig.picks(), 0, "nothing was typed while armed");
+        assert_eq!(rig.session.picker().pick_name(), b"");
+        rig.send(text(ARMED + 1), ARMED + 1);
+        rig.key(KEY_ENTER, KeyState::Pressed, ARMED + 2);
+        assert_eq!(
+            rig.store.grants,
+            [(HOME, b"evil.txt".to_vec(), PickMode::Save)]
+        );
+    }
+
+    #[test]
+    fn escape_cancels_at_once_and_a_cancelled_app_gets_no_answer() {
+        let mut rig = shown(PickMode::Open);
+        rig.key(KEY_ESCAPE, KeyState::Pressed, FOCUS_AT);
+        assert_eq!(
+            rig.host.sent.last(),
+            Some(&Request::PickerDone {
+                outcome: PickOutcome::Cancelled
+            })
+        );
+        let mut rig = ready();
+        rig.store.refuse = Some(STATUS_EEXIST);
+        rig.send(
+            Event::PickerBegin {
                 mode: PickMode::Save,
             },
-            &mut host,
-            &mut store,
+            0,
         );
-        session.handle(
-            &Event::Text {
-                serial: Serial(1),
-                time_ns: 0,
-                text: clean_slate_graphics::TextRun::new("notes.txt").unwrap(),
-            },
-            &mut host,
-            &mut store,
-        );
-        // The window is not shown yet (no surface), so keys are not taken: the state machine
-        // gets text and keys only while its window is up.
-        assert!(store.grants.is_empty());
-        session.handle(&Event::PickerCancel, &mut host, &mut store);
-        assert_eq!(session.take_note(), Note::Dropped);
-        assert!(!host
+        rig.send(Event::PickerCancel, 0);
+        assert_eq!(rig.session.take_note(), Note::Dropped);
+        assert!(!rig
+            .host
             .sent
             .iter()
             .any(|r| matches!(r, Request::PickerDone { .. })));
-        let _ = STATUS_EACCES;
+        assert_eq!(rig.picks(), 0);
     }
 }

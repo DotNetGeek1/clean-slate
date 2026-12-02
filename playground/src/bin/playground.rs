@@ -191,7 +191,11 @@ fn run(boot: &PlaygroundBootstrap, session: &mut Session, tier: QualityTier) {
             if let Some(picked) = clean_slate_runtime::picker::outcome(&event) {
                 console(
                     boot,
-                    &clean_slate_playground::pick::use_pick(&mut Kernel, &picked),
+                    &clean_slate_playground::pick::use_pick(
+                        &mut Kernel,
+                        &picked,
+                        clean_slate_runtime::picker::verified_file,
+                    ),
                 );
             }
             if !session.is_running() {

@@ -1,14 +1,15 @@
 //! The file picker (#458): how an app with no storage grant gets one file the person picks.
 //!
-//! **Stable:** [`request`], [`outcome`] and [`fn@file`], the app's side. **Unstable** (feature
-//! `unstable`): `grant`, the picker service's side.
+//! **Stable:** [`request`], [`outcome`], [`verified_file`] and [`fn@file`], the app's side.
+//! **Unstable** (feature `unstable`): `grant`, the picker service's side.
 //!
 //! An app asks with [`request`] while its window has keyboard focus (negotiate
 //! `Features::FILE_PICKER` at `Hello`). The system's picker window lists the person's files;
 //! the app never sees the folder, and its request names no file, folder or name. When the
 //! person picks a file (open) or types a new name (save), the app gets a `PickerResult` event:
-//! [`outcome`] reads it, and for [`PickOutcome::Picked`], [`fn@file`] is the file as an
-//! [`Object`], read only for open and readable and writable for save. That object reaches that
+//! [`outcome`] reads it, and for [`PickOutcome::Picked`], [`verified_file`] checks the handle
+//! in the app's own capability table and gives the file as an [`Object`], read only for open
+//! and readable and writable for save. That object reaches that
 //! one file and nothing else: no listing, no sibling, no delete. It lasts until the app exits
 //! or the picker restarts; then the app asks again.
 //!
@@ -45,6 +46,55 @@ pub fn outcome(event: &Event) -> Option<PickOutcome> {
 /// [`Object::read_at`], [`Object::write_at`], [`Object::truncate`] and [`Object::commit`].
 pub const fn file(picked: &PickedFile) -> Object {
     Object::new(picked.handle, picked.object)
+}
+
+/// [`fn@file`], after checking in the app's own capability table that `picked.handle` is what
+/// a pick mints: a delegated persistent-object capability with exactly `READ` (open) or `READ |
+/// WRITE` (save), and no `DIRECTORY`. The handle number comes from the picker, through the
+/// compositor; this check means a wrong number cannot make the app use another of its own
+/// capabilities as the picked file. Without `DIRECTORY` a capability reaches only its own
+/// object, so every request through the returned object reaches `picked.object` or is
+/// refused. `EACCES` when the handle is not such a capability.
+pub fn verified_file<S: Syscalls>(sys: &mut S, picked: &PickedFile) -> Result<Object, Error> {
+    use clean_slate_capability::{syscall_abi::SYSCALL_NR_CAP_DELEGATE, ResourceClass, Rights};
+    use clean_slate_native_abi::picker::CAPABILITY_LIST_OP;
+    use clean_slate_native_abi::status::STATUS_EACCES;
+    let wanted = if picked.writable {
+        Rights::READ.union(Rights::WRITE)
+    } else {
+        Rights::READ
+    };
+    let mut cursor = 0u64;
+    loop {
+        let mut listing = [0u64; 4];
+        let next = sys.call(
+            SYSCALL_NR_CAP_DELEGATE,
+            [
+                CAPABILITY_LIST_OP,
+                cursor,
+                listing.as_mut_ptr() as u64,
+                0,
+                0,
+                0,
+            ],
+        )?;
+        if next == 0 || next <= cursor {
+            return Err(Error::Failed(STATUS_EACCES));
+        }
+        cursor = next;
+        let [handle, class, rights, depth] = listing;
+        if handle != picked.handle {
+            continue;
+        }
+        let ok = class == u64::from(ResourceClass::PersistentObject.as_u8())
+            && rights == u64::from(wanted.bits())
+            && depth >= 1;
+        return if ok {
+            Ok(file(picked))
+        } else {
+            Err(Error::Failed(STATUS_EACCES))
+        };
+    }
 }
 
 /// The picker service's grant (first-party only): submits the pick of the open session through
@@ -217,5 +267,59 @@ mod tests {
         assert_eq!(outcome(&Event::InputReset), None);
         let object = file(&picked);
         assert_eq!((object.handle(), object.id()), (0x0004_0011, (1 << 63) + 9));
+    }
+
+    /// Lists `caps` (handle, class, rights, depth) as the kernel's capability listing does.
+    struct Table(Vec<[u64; 4]>);
+
+    impl Syscalls for Table {
+        fn syscall(&mut self, _nr: u64, args: [u64; 6]) -> u64 {
+            assert_eq!(args[0], clean_slate_native_abi::picker::CAPABILITY_LIST_OP);
+            let cursor = args[1] as usize;
+            let Some(entry) = self.0.get(cursor) else {
+                return 0;
+            };
+            // SAFETY: the caller passed a live 4-word buffer.
+            let out = unsafe { core::slice::from_raw_parts_mut(args[2] as *mut u64, 4) };
+            out.copy_from_slice(entry);
+            cursor as u64 + 1
+        }
+    }
+
+    /// #458 L-4: a handle number from the picker is used only if the app's own table holds a
+    /// picked file's capability there.
+    #[test]
+    fn a_picked_handle_is_checked_against_the_apps_own_table() {
+        use clean_slate_capability::{ResourceClass, Rights};
+        let object = u64::from(ResourceClass::PersistentObject.as_u8());
+        let read = u64::from(Rights::READ.bits());
+        let read_write = u64::from(Rights::READ.union(Rights::WRITE).bits());
+        let directory = u64::from(
+            Rights::READ
+                .union(Rights::WRITE)
+                .union(Rights::DIRECTORY)
+                .bits(),
+        );
+        let mut table = Table(vec![
+            [0x0001_0001, object, directory, 0], // the app's own state directory
+            [0x0002_0001, object, read, 1],      // the picked file
+            [0x0003_0001, object, read_write, 1],
+        ]);
+        let open = |handle| PickedFile::new(handle, (1 << 63) + 9, false, b"a.txt").unwrap();
+        let save = |handle| PickedFile::new(handle, (1 << 63) + 9, true, b"a.txt").unwrap();
+        assert!(verified_file(&mut table, &open(0x0002_0001)).is_ok());
+        assert!(verified_file(&mut table, &save(0x0003_0001)).is_ok());
+        for wrong in [
+            open(0x0001_0001), // a directory capability
+            open(0x0003_0001), // more rights than an open hands out
+            save(0x0002_0001), // fewer rights than a save hands out
+            open(0x0009_0001), // no such handle
+        ] {
+            assert_eq!(
+                verified_file(&mut table, &wrong),
+                Err(Error::Failed(clean_slate_native_abi::status::STATUS_EACCES)),
+                "{wrong:?}"
+            );
+        }
     }
 }

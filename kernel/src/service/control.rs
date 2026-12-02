@@ -49,6 +49,11 @@ const SERVICE_TERMINATE_STATUS: u64 = 0;
 const _: () = assert!(SYSTEM_MANIFEST.len() <= SERVICE_REGISTRY_CAPACITY);
 const _: () = assert!(SYSTEM_DESKTOP_MANIFEST.len() <= SERVICE_REGISTRY_CAPACITY);
 const _: () = assert!(SYSTEM_TERMINAL_DESKTOP_MANIFEST.len() <= SERVICE_REGISTRY_CAPACITY);
+#[cfg(feature = "linux-personality")]
+const _: () = assert!(
+    clean_slate_service_fixtures::manifest::BUSYBOX_TERMINAL_DESKTOP_MANIFEST.len()
+        <= SERVICE_REGISTRY_CAPACITY
+);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct LiveServiceInstance {
@@ -2666,20 +2671,20 @@ mod tests {
     }
 
     #[test]
-    fn registry_holds_thirteen_services_and_refuses_the_fourteenth() {
-        assert_eq!(SERVICE_REGISTRY_CAPACITY, 13);
+    fn registry_holds_sixteen_services_and_refuses_the_seventeenth() {
+        assert_eq!(SERVICE_REGISTRY_CAPACITY, 16);
         let mut controller = ServiceLifecycleController::new();
-        for id in 1..=13 {
+        for id in 1..=16 {
             controller
                 .declare_service(ServiceId(id))
                 .expect("declare within capacity");
         }
         assert_eq!(
-            controller.declare_service(ServiceId(14)),
+            controller.declare_service(ServiceId(17)),
             Err("service registry capacity exceeded")
         );
-        assert!(controller.find_service(ServiceId(14)).is_none());
-        for id in 1..=13 {
+        assert!(controller.find_service(ServiceId(17)).is_none());
+        for id in 1..=16 {
             assert!(controller.find_service(ServiceId(id)).is_some());
         }
         assert_eq!(

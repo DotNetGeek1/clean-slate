@@ -44,6 +44,13 @@ pub const PICK_MODE_SAVE: u64 = 2;
 /// one session; `EINVAL` for an op that does not match the session's mode.
 pub const OBJECT_SUBOP_PICK: u64 = 8;
 
+/// Syscall 10 (`SYSCALL_NR_CAP_DELEGATE`) subop that lists the caller's own capabilities (the
+/// kernel's `DELEGATE_OP_LIST`): `rsi` = cursor (0 to start), `rdx` = pointer to 32 bytes the
+/// kernel fills with the next live capability's handle, resource class, rights bits and
+/// delegation depth (four `u64`). Returns the next cursor, or 0 when there are no more. An app
+/// checks a picked handle with it (`clean_slate_runtime::picker::verified_file`).
+pub const CAPABILITY_LIST_OP: u64 = 2;
+
 /// The mode word of [`crate::port::PORT_OP_PICK_BEGIN`], if it is one.
 pub const fn is_pick_mode(mode: u64) -> bool {
     mode == PICK_MODE_OPEN || mode == PICK_MODE_SAVE

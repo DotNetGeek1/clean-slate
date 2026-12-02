@@ -5,7 +5,7 @@ use super::*;
 use clean_slate_graphics::protocol::picker::{PickMode, PickOutcome, PickedFile};
 use clean_slate_graphics::protocol::Features;
 
-use crate::compositor::picker::{PickerLog, SYSTEM_TITLE_PREFIX};
+use crate::compositor::picker::{paint_system_mark, PickerLog, SYSTEM_TITLE_PREFIX};
 
 const PICK: Features = Features(Features::FILE_PICKER);
 const PICKER_PID: u64 = 4;
@@ -256,4 +256,74 @@ fn the_pickers_window_takes_focus_from_the_app_it_serves() {
         },
     );
     assert!(SYSTEM_TITLE_PREFIX.starts_with("System"));
+}
+
+/// #458 L-1: an app without focus learns nothing, not even that a pick is open.
+#[test]
+fn an_unfocused_app_is_told_unavailable_even_while_a_pick_is_open() {
+    let Desk {
+        mut h,
+        mut a,
+        mut b,
+        p,
+        ..
+    } = desk();
+    open(&mut h, &mut a, PickMode::Open);
+    h.drain(&p);
+    open(&mut h, &mut b, PickMode::Open);
+    assert_eq!(results(&h.drain(&b)), [PickOutcome::Unavailable]);
+}
+
+/// #458 L-2: the compositor marks the picker's title bar with a stripe no client can draw,
+/// and only while the kernel names it the picker.
+#[test]
+fn only_the_pickers_frame_carries_the_system_mark() {
+    use clean_slate_raster::Canvas;
+    let Desk {
+        mut h,
+        mut a,
+        mut p,
+        ..
+    } = desk();
+    let at = Point { x: 30, y: 20 };
+    let bp = h.buffer(&mut p, SIDE, SIDE, GREEN);
+    // Mapped before any pick: an ordinary window, no mark.
+    let (_, wp, _) = map(&mut h, &mut p, bp, at);
+    h.pump();
+    let bar = TestChrome.title_bar_rect(frame(at));
+    let mark = Point {
+        x: bar.x + (bar.width / 2) as i32,
+        y: bar.y,
+    };
+    let before = px(&h, mark);
+    // The expected stripe colour, painted the way the compositor paints it.
+    let layout = clean_slate_graphics::BufferLayout::packed(
+        1,
+        1,
+        clean_slate_graphics::pixel::PixelFormat::Xrgb8888,
+    )
+    .unwrap();
+    let mut one = vec![0u8; layout.byte_len()];
+    paint_system_mark(
+        &mut Canvas::new(&mut one, layout).unwrap(),
+        Rect {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+        },
+    );
+    assert_ne!(before[..3], one[..3]);
+    open(&mut h, &mut a, PickMode::Open);
+    h.drain(&p);
+    // Retitle to repaint the frame.
+    h.roundtrip(
+        &mut p,
+        Request::SetTitle {
+            window: wp,
+            title: WindowTitle::from_str_truncating("Open a file"),
+        },
+    );
+    h.pump();
+    assert_eq!(px(&h, mark)[..3], one[..3], "the picker's bar is marked");
 }

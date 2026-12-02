@@ -73,12 +73,15 @@ impl DesktopRole {
     }
 
     /// The role for a row that names its image: the native shell (#388), whatever its id.
+    /// The file picker (#458) too: the kernel runs its image for the row whose image is
+    /// `FilePicker`, the same rule `file_picker::live_picker` uses to name the picker.
     pub(crate) fn for_spec(spec: &ServiceSpec) -> Option<Self> {
-        matches!(
-            spec.image,
-            clean_slate_service_fixtures::manifest::ServiceImage::NativeShell
-        )
-        .then_some(Self::NativeShell)
+        use clean_slate_service_fixtures::manifest::ServiceImage;
+        match spec.image {
+            ServiceImage::NativeShell => Some(Self::NativeShell),
+            ServiceImage::FilePicker => Some(Self::FilePicker),
+            _ => None,
+        }
     }
 
     pub(crate) const fn for_service(service: ServiceId) -> Option<Self> {
@@ -255,6 +258,13 @@ mod tests {
         for spec in [SYSTEM_SHELL_SPEC, TERMINAL_SHELL_SPEC] {
             assert_eq!(DesktopRole::for_spec(&spec), Some(DesktopRole::NativeShell));
         }
+        // #458: the picker's image is chosen by the row's image, as the kernel names the picker.
+        assert_eq!(
+            DesktopRole::for_spec(
+                &clean_slate_service_fixtures::manifest::FILE_PICKER_SERVICE_SPEC
+            ),
+            Some(DesktopRole::FilePicker)
+        );
         // The BusyBox rows exist only with the Linux personality (#441).
         #[cfg(clean_slate_linux)]
         {
