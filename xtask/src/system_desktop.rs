@@ -550,8 +550,9 @@ fn check_desktop_boot_at(
     let launched = only(output, "[KERN] init launched pid=")?;
     let init_pid = number(launched, "pid")?;
     // The default desktop also declares the task monitor (#380) and Documents (#415),
-    // on-request rows that do not launch at boot.
-    let declared = services.len() + 2 * usize::from(terminal);
+    // on-request rows that do not launch at boot, and the file picker (#458), which this
+    // check does not follow row by row.
+    let declared = services.len() + 3 * usize::from(terminal);
     if number(launched, "declared-services")? != declared as u64 {
         return Err(format!("expected {declared} declared rows: {launched:?}"));
     }
@@ -687,10 +688,11 @@ fn check_desktop_boot_at(
         let count = lines(output).filter(|line| line.contains(prefix)).count();
         // Three graphics grants (the compositor's port and its two clients) and three console
         // grants (the service's port, the app's stream and the serial shell's); the terminal
-        // adds one graphics grant, and the two terminal rows a console grant each.
+        // adds one graphics grant, and the two terminal rows a console grant each; the default
+        // desktop's file picker (#458) adds one graphics grant.
         let want = match (prefix.as_bytes()[1], terminal) {
             (b'G', false) | (b'C', false) => 3,
-            (b'G', true) => 4,
+            (b'G', true) => 5,
             (b'C', true) => 5,
             _ => 1,
         };
@@ -1195,8 +1197,15 @@ pub(crate) fn check_row_gone(
         ready_before = ready_at;
         previous = format!("the new {} was ready", ROW_NAMES[index]);
     }
+    // The default desktop's file picker (#458) is a compositor client this lane does not track
+    // row by row: it ends with the compositor and init starts it again, so its restart is not
+    // counted here.
+    let picker_restart = format!(
+        "[SUP ] restart service={} ",
+        clean_slate_service_fixtures::FILE_PICKER_SERVICE_ID.0
+    );
     let restarts = lines(segment)
-        .filter(|line| line.contains("[SUP ] restart service="))
+        .filter(|line| line.contains("[SUP ] restart service=") && !line.contains(&picker_restart))
         .count();
     if restarts != gone.len() {
         return Err(format!("{restarts} restarts, expected {}", gone.len()));
