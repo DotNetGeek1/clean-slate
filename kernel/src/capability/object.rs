@@ -84,6 +84,11 @@ struct ObjectRequestSlot {
     open: Option<OpenFolder>,
     /// Through a names-only capability (#509, [`names_only`]): never a ledger record.
     unledgered: bool,
+    /// #446: the kernel's package loader asked it ([`apps_read_submit`]). No object syscall
+    /// can poll it: only the loader, through [`apps_read_poll`].
+    kernel_load: bool,
+    /// #446: the loader gave it up while the storage service had it; its completion frees it.
+    abandoned: bool,
 }
 
 /// What an `OPEN_FOLDER` request mints from (#509): the caller's capability it came through
@@ -139,6 +144,8 @@ impl ObjectRequestSlot {
             directory: OBJECT_NO_DIRECTORY,
             open: None,
             unledgered: false,
+            kernel_load: false,
+            abandoned: false,
         }
     }
 }
@@ -343,16 +350,72 @@ impl ObjectRequestQueue {
         .then_some(facts)
     }
 
+    /// Polls `client`'s request `request_id`. A request of the kernel's package loader is not
+    /// one any caller can poll here: it answers as an unknown id does (#446).
     pub fn poll(
         &mut self,
         client: HolderId,
         request_id: u64,
         out: &mut [u8],
     ) -> Result<u64, SyscallQueueError> {
+        self.poll_slot(client, request_id, out, false)
+    }
+
+    /// [`Self::poll`] for the kernel's package loader: only its own requests.
+    pub fn poll_kernel_load(
+        &mut self,
+        client: HolderId,
+        request_id: u64,
+        out: &mut [u8],
+    ) -> Result<u64, SyscallQueueError> {
+        self.poll_slot(client, request_id, out, true)
+    }
+
+    /// Marks `request_id` as the kernel package loader's (#446).
+    pub fn set_kernel_load(&mut self, request_id: u64) {
+        if let Some(slot) = self
+            .slots
+            .iter_mut()
+            .find(|slot| slot.request_id == request_id)
+        {
+            slot.kernel_load = true;
+        }
+    }
+
+    /// Withdraws the package loader's request `request_id` of `client`: freed now unless the
+    /// storage service has it, and then freed when it completes (#446).
+    pub fn cancel_kernel_load(&mut self, client: HolderId, request_id: u64) {
+        let Some(slot) = self.slots.iter_mut().find(|slot| {
+            slot.request_id == request_id
+                && slot.kernel_load
+                && slot.client == client
+                && slot.state != SlotState::Free
+        }) else {
+            return;
+        };
+        if slot.state == SlotState::InService {
+            slot.abandoned = true;
+        } else {
+            *slot = ObjectRequestSlot::free();
+        }
+    }
+
+    fn poll_slot(
+        &mut self,
+        client: HolderId,
+        request_id: u64,
+        out: &mut [u8],
+        kernel_load: bool,
+    ) -> Result<u64, SyscallQueueError> {
         let index = self
             .slots
             .iter()
-            .position(|slot| slot.request_id == request_id)
+            .position(|slot| {
+                slot.request_id == request_id
+                    && slot.state != SlotState::Free
+                    && slot.kernel_load == kernel_load
+                    && !slot.abandoned
+            })
             .ok_or(SyscallQueueError::InvalidRequest)?;
         let slot = &self.slots[index];
         if slot.client != client {
@@ -481,7 +544,10 @@ impl ObjectRequestQueue {
     pub fn requeue_in_service(&mut self) -> usize {
         let mut requeued = 0usize;
         for slot in &mut self.slots {
-            if slot.state == SlotState::InService {
+            if slot.state == SlotState::InService && slot.abandoned {
+                // #446: given up by the package loader; nothing waits for it.
+                *slot = ObjectRequestSlot::free();
+            } else if slot.state == SlotState::InService {
                 slot.state = SlotState::Pending;
                 requeued += 1;
             }
@@ -510,6 +576,11 @@ impl ObjectRequestQueue {
         let slot = &mut self.slots[index];
         if slot.staged {
             return Err(SyscallQueueError::InvalidRequest);
+        }
+        if slot.abandoned {
+            // #446: the package loader gave it up; nobody will poll it.
+            *slot = ObjectRequestSlot::free();
+            return Ok(());
         }
         slot.state = SlotState::Done;
         slot.status = status;
@@ -836,17 +907,27 @@ pub(crate) fn apps_read_submit(
     )?;
     set_request_origin(request_id, client, APPS_DIRECTORY_ID);
     queue_mut().set_unledgered(request_id);
+    // The slot is the client's for teardown, but no object syscall of the client's reaches
+    // it: `OBJECT_SUBOP_POLL` answers its id as an unknown one.
+    queue_mut().set_kernel_load(request_id);
     Ok(request_id)
 }
 
-/// #446: polls a read [`apps_read_submit`] queued for `client`.
+/// #446: polls a request [`apps_read_submit`] queued for `client`; nothing else.
 #[cfg(clean_slate_native_spawn)]
 pub(crate) fn apps_read_poll(
     client: HolderId,
     request_id: u64,
     out: &mut [u8],
 ) -> Result<u64, SyscallQueueError> {
-    queue_mut().poll(client, request_id, out)
+    queue_mut().poll_kernel_load(client, request_id, out)
+}
+
+/// #446: withdraws a request [`apps_read_submit`] queued for `client`, when its load ends
+/// before it is polled.
+#[cfg(clean_slate_native_spawn)]
+pub(crate) fn cancel_kernel_load(client: HolderId, request_id: u64) {
+    queue_mut().cancel_kernel_load(client, request_id);
 }
 
 /// #446: whether a live process holds the storage service's role, so a request queued now
@@ -3155,6 +3236,72 @@ mod tests {
         for _ in 0..OBJECT_REQUEST_SLOTS {
             queue.submit(client, OBJECT_OP_READ, 2, 0, &[]).unwrap();
         }
+    }
+
+    /// #446 review M2: a request of the kernel's package loader is not the caller's to poll.
+    /// In flight or done, an `OBJECT_SUBOP_POLL` of its id gets exactly what an unknown id
+    /// gets, and leaves it in place; only the loader's poll reads it. Withdrawn, it is freed
+    /// at once, or when the storage service completes it.
+    #[test]
+    fn a_kernel_load_request_answers_a_caller_as_an_unknown_id() {
+        let mut queue = ObjectRequestQueue::new();
+        let caller = HolderId(30);
+        let unknown = queue.poll(caller, 999, &mut [0u8; 64]);
+        assert_eq!(unknown, Err(SyscallQueueError::InvalidRequest));
+        let id = queue
+            .submit_at(caller, OBJECT_OP_READ_AT, 1 << 63 | 5, 0, 0, &[0; 8])
+            .unwrap();
+        queue.set_kernel_load(id);
+        let mut out = [0u8; 64];
+        assert_eq!(queue.poll(caller, id, &mut out), unknown);
+        assert_eq!(queue.poll(HolderId(31), id, &mut out), unknown);
+        let request = queue.service_next().expect("dequeue");
+        assert_eq!(queue.poll(caller, id, &mut out), unknown);
+        queue
+            .service_complete(request.request_id, 0, b"package")
+            .unwrap();
+        assert_eq!(queue.poll(caller, id, &mut out), unknown);
+        assert_eq!(out, [0u8; 64]);
+        assert_eq!(queue.poll_kernel_load(caller, id, &mut out), Ok(7));
+        assert_eq!(&out[..7], b"package");
+        // The loader's poll reaches only the loader's requests.
+        let own = queue.submit(caller, OBJECT_OP_READ, 1, 0, &[]).unwrap();
+        assert_eq!(queue.poll_kernel_load(caller, own, &mut out), unknown);
+        queue.reclaim_for_holder(caller);
+
+        // Withdrawn while pending: freed now.
+        let id = queue
+            .submit_at(caller, OBJECT_OP_READ_AT, 1 << 63 | 5, 0, 0, &[0; 8])
+            .unwrap();
+        queue.set_kernel_load(id);
+        queue.cancel_kernel_load(caller, id);
+        assert!(queue.slots.iter().all(|slot| slot.state == SlotState::Free));
+        // Withdrawn in service: freed when it completes, and never readable.
+        let id = queue
+            .submit_at(caller, OBJECT_OP_READ_AT, 1 << 63 | 5, 0, 0, &[0; 8])
+            .unwrap();
+        queue.set_kernel_load(id);
+        let request = queue.service_next().expect("dequeue");
+        queue.cancel_kernel_load(caller, id);
+        assert_eq!(queue.poll_kernel_load(caller, id, &mut out), unknown);
+        queue.service_complete(request.request_id, 0, b"x").unwrap();
+        assert!(queue.slots.iter().all(|slot| slot.state == SlotState::Free));
+        // Withdrawn in service, then the service exits: freed, not requeued.
+        let id = queue
+            .submit_at(caller, OBJECT_OP_READ_AT, 1 << 63 | 5, 0, 0, &[0; 8])
+            .unwrap();
+        queue.set_kernel_load(id);
+        queue.service_next().expect("dequeue");
+        queue.cancel_kernel_load(caller, id);
+        assert_eq!(queue.requeue_in_service(), 0);
+        assert!(queue.slots.iter().all(|slot| slot.state == SlotState::Free));
+        // Another holder cannot withdraw it.
+        let id = queue
+            .submit_at(caller, OBJECT_OP_READ_AT, 1 << 63 | 5, 0, 0, &[0; 8])
+            .unwrap();
+        queue.set_kernel_load(id);
+        queue.cancel_kernel_load(HolderId(31), id);
+        assert!(queue.slots.iter().any(|slot| slot.request_id == id));
     }
 
     #[test]

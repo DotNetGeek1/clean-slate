@@ -29,6 +29,7 @@
 //! | `STATUS_ENOENT` | START: no program by that name, in the table or installed |
 //! | `STATUS_EACCES` | START: the caller may not spawn, or lacks a grant it names or the installed app would get, or the installed app asks for a grant its installer did not allow (each audited) |
 //! | `STATUS_EAGAIN` | START: the kernel's child table or scheduler is full, another installed app is loading, or a running program has the installed app's number under another name |
+//! | `STATUS_ETIMEDOUT` | START: reading the installed app took longer than the kernel allows (10 s) |
 //! | `STATUS_EBADF` | WAIT, BIND_WAKE, STOP: not a handle of a child the caller started, or already released |
 //! | `STATUS_EINVAL` | an unknown op or grant bit, a reserved register non-zero, a malformed name or argument block; START: an installed app whose record or package fails the kernel's checks |
 //!
@@ -79,6 +80,53 @@ pub const PROGRAM_NAME_MAX: usize = 32;
 // and bits 48..64 zero. A row's own instance has program 0, so its app is its row id exactly
 // as before. An app word with any of bits 48..64 set (the self-test app, `u64::MAX`) is opaque:
 // it has no row or program part.
+
+/// #446: why the kernel refused to start an installed app, as the `count` of its audit record.
+///
+/// Every refused start of an installed app is audited once, charged to the caller: kind
+/// `Authorize`, actor the caller, resource the caller's own process, and `handle` the app word
+/// the app would have run as (the caller's row and the app's program number, or the row alone
+/// when no record gave a number). A grant the install record did not allow, or one the caller
+/// does not hold, is refused `grant-not-held` with the missing package grant id bits as
+/// `count`; every other refusal is `invalid-request` with one of these codes as `count`.
+pub mod package_refusal {
+    /// The install record does not decode.
+    pub const RECORD: u64 = 1;
+    /// The record names another app.
+    pub const RECORD_NAME: u64 = 2;
+    /// The name is reserved, a program-table name, or another installed app's, in any case.
+    pub const NAME_CLASH: u64 = 3;
+    /// Another install record has the same program number.
+    pub const PROGRAM_SHARED: u64 = 4;
+    /// The package is not the length the record states.
+    pub const PACKAGE_LENGTH: u64 = 5;
+    /// The package checker refused the package (truncated, damaged hash, bad layout).
+    pub const PACKAGE: u64 = 6;
+    /// The package's hash is not the one the record states.
+    pub const HASH_MISMATCH: u64 = 7;
+    /// The manifest names another app.
+    pub const MANIFEST_NAME: u64 = 8;
+    /// The manifest asks for other grants than the record says it requested.
+    pub const REQUESTED_MISMATCH: u64 = 9;
+    /// A grant no installed program can hold.
+    pub const GRANT_UNSUPPORTED: u64 = 10;
+    /// Both a console port stream and the console session.
+    pub const CONSOLE_CLIENT_AND_SESSION: u64 = 11;
+    /// A windowed app.
+    pub const WINDOW: u64 = 12;
+    /// Not linked at the program address.
+    pub const LOAD_BASE: u64 = 13;
+    /// The image reaches the launch page.
+    pub const IMAGE_SPAN: u64 = 14;
+    /// More heap pages than an installed app may have.
+    pub const HEAP: u64 = 15;
+    /// More stack pages than an installed app may have.
+    pub const STACK: u64 = 16;
+    /// A running program has the number under another name.
+    pub const PROGRAM_IN_USE: u64 = 17;
+    /// The record is there but a file could not be read whole.
+    pub const UNREADABLE: u64 = 18;
+}
 
 /// Highest program number a program-table entry may have; installed packages (#446) are given
 /// numbers above it.

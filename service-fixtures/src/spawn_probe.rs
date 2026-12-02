@@ -81,8 +81,12 @@ pub const PACKAGE_UNDECLARED_PROGRAM: u16 = PROGRAM_BUILTIN_MAX + 2;
 pub const PACKAGE_UNDECLARED_MISSING: u64 = 1 << 4;
 /// A package with one image byte changed after it was installed: its hash no longer matches.
 pub const PACKAGE_CORRUPT: &str = "badhash";
+/// [`PACKAGE_CORRUPT`]'s program number.
+pub const PACKAGE_CORRUPT_PROGRAM: u16 = PROGRAM_BUILTIN_MAX + 3;
 /// A package cut short, whose install record states the shorter length.
 pub const PACKAGE_TRUNCATED: &str = "truncpkg";
+/// [`PACKAGE_TRUNCATED`]'s program number.
+pub const PACKAGE_TRUNCATED_PROGRAM: u16 = PROGRAM_BUILTIN_MAX + 4;
 
 /// The probe's bootstrap page, 1 MiB above the service code address.
 pub const SPAWN_PROBE_BOOTSTRAP_ADDRESS: u64 = 0x0000_4000_0010_0000;
@@ -126,6 +130,9 @@ pub const SPAWN_PROBE_CHECK_FAILED: u64 = 4;
 pub const SPAWN_PROBE_CHECK_PACKAGE_REFUSED: u64 = 5;
 /// Lane check (#446): every package step passed. The kernel ends the boot there.
 pub const SPAWN_PROBE_CHECK_PACKAGES_DONE: u64 = 6;
+/// Lane check (#446): a damaged package was refused; the kernel checks the audit log holds
+/// the refusal, naming the app by the argument, its program number.
+pub const SPAWN_PROBE_CHECK_PACKAGE_DAMAGED: u64 = 7;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SpawnProbeStep {

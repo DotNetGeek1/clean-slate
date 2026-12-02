@@ -24,11 +24,10 @@ use clean_slate_block::{BlockDeviceId, BlockGeometry};
 use clean_slate_native_abi::apps::{
     package_file_name, record_file_name, InstallRecord, APPS_DIRECTORY_ID, INSTALL_RECORD_BYTES,
 };
-use clean_slate_native_abi::spawn::PROGRAM_BUILTIN_MAX;
 use clean_slate_package::{GrantId, HASH_OFFSET, HEADER_SIZE};
 use clean_slate_service_fixtures::spawn_probe::{
-    PACKAGE_CORRUPT, PACKAGE_HELLO, PACKAGE_HELLO_PROGRAM, PACKAGE_TRUNCATED, PACKAGE_UNDECLARED,
-    PACKAGE_UNDECLARED_PROGRAM,
+    PACKAGE_CORRUPT, PACKAGE_CORRUPT_PROGRAM, PACKAGE_HELLO, PACKAGE_HELLO_PROGRAM,
+    PACKAGE_TRUNCATED, PACKAGE_TRUNCATED_PROGRAM, PACKAGE_UNDECLARED, PACKAGE_UNDECLARED_PROGRAM,
 };
 use clean_slate_store::service::{
     ensure_folder_directories, object_name, resolve_folder_directory,
@@ -66,7 +65,7 @@ pub(crate) const MARKERS: [&str; 15] = [
 ];
 
 /// #446: the package boot, in order.
-pub(crate) const PACKAGE_MARKERS: [&str; 14] = [
+pub(crate) const PACKAGE_MARKERS: [&str; 16] = [
     // The storage service (`STORAGE_SERVICE_ID`, 0x5100).
     "[M10.spawn] service 20736 started pid=",
     "[M10.spawn] probe started pid=",
@@ -80,7 +79,9 @@ pub(crate) const PACKAGE_MARKERS: [&str; 14] = [
     "[M10.spawn] package refusal audited actor=",
     "[M10.spawn] step package-grant-refused",
     "package=badhash reason=package-hash",
+    "[M10.spawn] damaged package audited actor=",
     "package=truncpkg reason=package-truncated",
+    "[M10.spawn] damaged package audited actor=",
     "[M10.spawn] PASS packages pid=",
 ];
 
@@ -177,7 +178,7 @@ fn apps() -> Result<Vec<Installed>, XtaskError> {
     // Installed, then one image byte changed: the record's hash is the package's as installed.
     let mut corrupt = installed(
         PACKAGE_CORRUPT,
-        PROGRAM_BUILTIN_MAX + 3,
+        PACKAGE_CORRUPT_PROGRAM,
         hello_package_named(PACKAGE_CORRUPT, &[GrantId::Console])?,
         console,
     );
@@ -186,7 +187,7 @@ fn apps() -> Result<Vec<Installed>, XtaskError> {
     // Cut short by 100 bytes, with a record that states the shorter length.
     let mut truncated = installed(
         PACKAGE_TRUNCATED,
-        PROGRAM_BUILTIN_MAX + 4,
+        PACKAGE_TRUNCATED_PROGRAM,
         hello_package_named(PACKAGE_TRUNCATED, &[GrantId::Console])?,
         console,
     );

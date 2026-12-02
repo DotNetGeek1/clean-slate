@@ -24,17 +24,26 @@
 //! 8. every grant is one a program started by syscall 30 can hold, and not both console kinds;
 //! 9. it is a console program: no window, linked at the program address, and its image ends
 //!    below its launch page, as a program-table image must ([`PROGRAM_IMAGE_SPAN`]);
-//! 10. no running program has its number under another name, or its name under another number.
+//! 10. it asks for at most [`INSTALLED_HEAP_PAGES_MAX`] heap pages and
+//!     [`INSTALLED_STACK_PAGES_MAX`] stack pages;
+//! 11. no running program has its number under another name, or its name under another number.
 //!
 //! Only then does the kernel map the image ([`PackagePlan`]). The image's memory budget is the
 //! manifest's heap pages, which the package format bounds by the native memory limit, and the
 //! kernel applies it as it does a program-table row's.
 
 use clean_slate_native_abi::apps::{
-    reserved_app_name, same_app_name, InstallRecord, RecordError, INSTALLABLE_GRANTS,
-    INSTALL_RECORD_BYTES,
+    app_of_record_file, package_file_name, record_file_name, reserved_app_name, same_app_name,
+    AppFileName, InstallRecord, RecordError, APPS_MAX_INSTALLED, APPS_MAX_OBJECTS,
+    INSTALLABLE_GRANTS, INSTALL_RECORD_BYTES,
 };
-use clean_slate_native_abi::spawn::{SpawnGrants, PROGRAM_LAUNCH_PAGE_ADDRESS};
+use clean_slate_native_abi::object::{
+    FolderEntryKind, FolderRecord, FOLDER_LIST_RECORDS, FOLDER_RECORD_BYTES,
+    OBJECT_MAX_PAYLOAD_BYTES,
+};
+use clean_slate_native_abi::spawn::{
+    package_refusal, SpawnGrants, PROGRAM_LAUNCH_PAGE_ADDRESS, PROGRAM_NAME_MAX,
+};
 use clean_slate_package::{GrantId, Package, PackageError, MAX_SEGMENTS};
 use clean_slate_service_fixtures::native_programs::NATIVE_PROGRAMS;
 
@@ -44,6 +53,13 @@ pub(crate) const PROGRAM_LOAD_BASE: u64 = 0x0000_4000_0000_0000;
 /// Most bytes a program's image spans from its load base, zero fill included: up to its launch
 /// page, as for a program-table image.
 pub(crate) const PROGRAM_IMAGE_SPAN: u64 = PROGRAM_LAUNCH_PAGE_ADDRESS - PROGRAM_LOAD_BASE;
+/// Most heap pages (native memory budget) an installed app may ask for: 1 MiB. The program
+/// table's programs have none; the package format alone would allow 64 MiB, and six running
+/// children could then hold 384 MiB. A package asking for more is refused, not clamped.
+pub(crate) const INSTALLED_HEAP_PAGES_MAX: u64 = 256;
+/// Most user stack pages an installed app may ask for: 64 KiB, twice the program table's
+/// largest (`hostile`, 8 pages).
+pub(crate) const INSTALLED_STACK_PAGES_MAX: u64 = 16;
 
 /// Why an installed package was not started.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,12 +96,41 @@ pub(crate) enum PackageRefusal {
     LoadBase,
     /// The image reaches the launch page.
     ImageSpan,
+    /// More heap pages than [`INSTALLED_HEAP_PAGES_MAX`].
+    HeapTooLarge,
+    /// More stack pages than [`INSTALLED_STACK_PAGES_MAX`].
+    StackTooLarge,
     /// A running program has this number under another name, or this name under another
     /// number.
     ProgramNumberInUse,
 }
 
 impl PackageRefusal {
+    /// The audit record's `count` for this refusal (`clean_slate_native_abi::spawn::
+    /// package_refusal`), or for [`Self::GrantNotAllowed`] the missing grant bits.
+    pub(crate) const fn audit_count(self) -> u64 {
+        match self {
+            Self::GrantNotAllowed { missing, .. } => missing,
+            Self::Record(_) => package_refusal::RECORD,
+            Self::RecordName => package_refusal::RECORD_NAME,
+            Self::NameClash => package_refusal::NAME_CLASH,
+            Self::ProgramShared => package_refusal::PROGRAM_SHARED,
+            Self::PackageLength => package_refusal::PACKAGE_LENGTH,
+            Self::Package(_) => package_refusal::PACKAGE,
+            Self::HashMismatch => package_refusal::HASH_MISMATCH,
+            Self::ManifestName => package_refusal::MANIFEST_NAME,
+            Self::RequestedMismatch => package_refusal::REQUESTED_MISMATCH,
+            Self::GrantUnsupported(_) => package_refusal::GRANT_UNSUPPORTED,
+            Self::ConsoleClientAndSession => package_refusal::CONSOLE_CLIENT_AND_SESSION,
+            Self::Window => package_refusal::WINDOW,
+            Self::LoadBase => package_refusal::LOAD_BASE,
+            Self::ImageSpan => package_refusal::IMAGE_SPAN,
+            Self::HeapTooLarge => package_refusal::HEAP,
+            Self::StackTooLarge => package_refusal::STACK,
+            Self::ProgramNumberInUse => package_refusal::PROGRAM_IN_USE,
+        }
+    }
+
     /// Short name for the kernel log.
     pub(crate) const fn name(self) -> &'static str {
         match self {
@@ -106,6 +151,8 @@ impl PackageRefusal {
             Self::Window => "window",
             Self::LoadBase => "load-base",
             Self::ImageSpan => "image-span",
+            Self::HeapTooLarge => "heap-too-large",
+            Self::StackTooLarge => "stack-too-large",
             Self::ProgramNumberInUse => "program-number-in-use",
         }
     }
@@ -190,6 +237,12 @@ pub(crate) fn check_install<'a>(
     }
     // Every other record that decodes is an installed app: none may share the number, or the
     // name in any case. A record that does not decode installs nothing.
+    //
+    // What this rests on (review L5): `others` is what the storage service's paged listing
+    // and reads gave the loader, and a record it could not read whole counts as absent. Only
+    // the installer grant's holder (the native shell) and the storage service can write the
+    // apps folder, and both are trusted; a running program's number is held apart by
+    // `in_use` below whatever the folder says.
     for other in others
         .iter()
         .filter_map(|bytes| InstallRecord::decode(bytes).ok())
@@ -273,6 +326,12 @@ pub(crate) fn check_install<'a>(
     if segment_count != package.segment_count() {
         return Err(PackageRefusal::Package(PackageError::LoadLength));
     }
+    if u64::from(package.heap_pages()) > INSTALLED_HEAP_PAGES_MAX {
+        return Err(PackageRefusal::HeapTooLarge);
+    }
+    if u64::from(package.stack_pages()) > INSTALLED_STACK_PAGES_MAX {
+        return Err(PackageRefusal::StackTooLarge);
+    }
     if in_use(record.program, name) {
         return Err(PackageRefusal::ProgramNumberInUse);
     }
@@ -299,415 +358,389 @@ pub(crate) fn grant_bits_of(grants: SpawnGrants) -> u64 {
         .fold(0, |bits, grant| bits | 1 << grant.id())
 }
 
-#[cfg(clean_slate_native_spawn)]
-pub(crate) use kernel::{forget_load_of, load_install, release_install, Loaded};
+/// Longest a whole load may take (#446): every lookup, listing page and read of one start.
+/// A storage service that stalls, or answers slowly enough to pass it, ends the start with
+/// `STATUS_ETIMEDOUT` and frees the loader for the next caller.
+pub(crate) const LOAD_TIMEOUT_NS: u64 = 10_000_000_000;
+/// Most listing pages a load reads: as many as the apps folder's object limit fills, and one
+/// more for the short page that ends the listing. A service that answers more is refused.
+pub(crate) const LIST_PAGES_MAX: usize = APPS_MAX_OBJECTS.div_ceil(FOLDER_LIST_RECORDS) + 1;
 
-/// The live side: reading an app's two files from the apps folder through the storage service,
-/// on the syscall 30 caller's thread.
+/// One request the loader asks the storage service, in the apps folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LoadRequest {
+    /// `LOOKUP` of a file name in the folder.
+    Lookup(AppFileName),
+    /// `LIST` of the folder from its `start`th child.
+    List { start: u64 },
+    /// `READ_AT` of `len` bytes at `offset` of store file `object`.
+    Read {
+        object: u64,
+        offset: u64,
+        len: usize,
+    },
+}
+
+/// How a load ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LoadOutcome {
+    /// The record, `other_count` other records and `package_len` package bytes are in the
+    /// buffers.
+    Installed {
+        package_len: usize,
+        other_count: usize,
+    },
+    /// No record of that name: not installed, whatever else the folder holds.
+    NotInstalled,
+    /// The record is there but a file cannot be read whole.
+    Unreadable(&'static str),
+    /// The load passed [`LOAD_TIMEOUT_NS`].
+    TimedOut,
+    /// The storage service went away during the load.
+    ServiceGone,
+    /// The object queue had no room for a request, or lost one.
+    QueueFull,
+}
+
+/// What the loader needs next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LoadStep {
+    Submit(LoadRequest),
+    /// Poll the outstanding request.
+    Poll(u64),
+    Done(LoadOutcome),
+}
+
+/// Where a load puts what it reads: kernel memory, so the bytes checked are the bytes mapped.
+pub(crate) struct LoadBuffers<'a> {
+    pub(crate) record: &'a mut [u8; INSTALL_RECORD_BYTES],
+    pub(crate) others: &'a mut [[u8; INSTALL_RECORD_BYTES]; APPS_MAX_INSTALLED],
+    /// At least the package; its length is the largest package the load takes.
+    pub(crate) package: &'a mut [u8],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    FindRecord,
+    ReadRecord { object: u64 },
+    List { start: u64 },
+    ReadOther { index: usize },
+    FindPackage,
+    ReadPackage { object: u64, len: usize },
+}
+
+/// One start's reading of an app's files, as a state machine the kernel drives across syscall
+/// restarts (`native_spawn`): it says what to ask the storage service next, takes each answer,
+/// and ends with a [`LoadOutcome`]. It holds no memory of its own and does no I/O, so every
+/// path through it is host-tested. Each step first checks the deadline and that the storage
+/// service is live.
 ///
-/// The kernel reads the folder itself, with no capability of the caller's: the caller needs
-/// only the spawn grant, never the installer grant (`Grant::AppInstaller`). Each request names
-/// the apps folder as its directory (the storage service serves a store id only inside it) and
-/// is unledgered (starting an app is not a file access of the caller's). The kernel looks up
-/// `NAME.app` and reads it, then looks up `NAME.csapp` and reads it, one object request of at
-/// most `OBJECT_MAX_PAYLOAD_BYTES` at a time; while a request is pending the caller blocks and
-/// its syscall restarts when the request completes, so the load is a small state machine that
-/// the restarted syscall picks up where it stopped. One load runs at a time, system wide, into
-/// one buffer of `APPS_MAX_BYTES`. The caller's teardown drops its load ([`forget_load_of`])
-/// and the object queue reclaims its request.
+/// It looks up and reads `NAME.app`, lists the folder (at most [`LIST_PAGES_MAX`] pages) and
+/// reads every other `.app` file it holds (at most `APPS_MAX_INSTALLED`), then looks up and
+/// reads `NAME.csapp`, one request of at most `OBJECT_MAX_PAYLOAD_BYTES` at a time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Load {
+    name: [u8; PROGRAM_NAME_MAX],
+    name_len: usize,
+    phase: Phase,
+    /// The outstanding request, 0 for none.
+    request: u64,
+    /// Package bytes read so far.
+    read: usize,
+    others: [u64; APPS_MAX_INSTALLED],
+    other_count: usize,
+    pages: usize,
+    deadline_ns: Option<u64>,
+}
+
+impl Load {
+    /// A load of app `name`, which must end by `deadline_ns` (`None`: no clock, no deadline);
+    /// `None` when `name` cannot be installed.
+    pub(crate) fn new(name: &[u8], deadline_ns: Option<u64>) -> Option<Self> {
+        record_file_name(name)?;
+        let mut stored = [0; PROGRAM_NAME_MAX];
+        stored[..name.len()].copy_from_slice(name);
+        Some(Self {
+            name: stored,
+            name_len: name.len(),
+            phase: Phase::FindRecord,
+            request: 0,
+            read: 0,
+            others: [0; APPS_MAX_INSTALLED],
+            other_count: 0,
+            pages: 0,
+            deadline_ns,
+        })
+    }
+
+    pub(crate) fn name(&self) -> &[u8] {
+        &self.name[..self.name_len]
+    }
+
+    pub(crate) fn deadline_ns(&self) -> Option<u64> {
+        self.deadline_ns
+    }
+
+    /// The request in flight, which whoever ends the load must withdraw.
+    pub(crate) fn outstanding(&self) -> Option<u64> {
+        (self.request != 0).then_some(self.request)
+    }
+
+    /// What to do next at `now_ns`, with the storage service live or not.
+    pub(crate) fn step(&self, now_ns: u64, service_live: bool) -> LoadStep {
+        if self.deadline_ns.is_some_and(|deadline| now_ns >= deadline) {
+            return LoadStep::Done(LoadOutcome::TimedOut);
+        }
+        if !service_live {
+            return LoadStep::Done(LoadOutcome::ServiceGone);
+        }
+        if self.request != 0 {
+            return LoadStep::Poll(self.request);
+        }
+        let file = match self.phase {
+            Phase::FindRecord => record_file_name(self.name()),
+            Phase::FindPackage => package_file_name(self.name()),
+            Phase::ReadRecord { object } => {
+                return LoadStep::Submit(LoadRequest::Read {
+                    object,
+                    offset: 0,
+                    len: INSTALL_RECORD_BYTES,
+                })
+            }
+            Phase::List { start } => return LoadStep::Submit(LoadRequest::List { start }),
+            Phase::ReadOther { index } => {
+                return LoadStep::Submit(LoadRequest::Read {
+                    object: self.others[index],
+                    offset: 0,
+                    len: INSTALL_RECORD_BYTES,
+                })
+            }
+            Phase::ReadPackage { object, len } => {
+                return LoadStep::Submit(LoadRequest::Read {
+                    object,
+                    offset: self.read as u64,
+                    len: (len - self.read).min(OBJECT_MAX_PAYLOAD_BYTES),
+                })
+            }
+        };
+        match file {
+            Some(file) => LoadStep::Submit(LoadRequest::Lookup(file)),
+            None => LoadStep::Done(LoadOutcome::NotInstalled),
+        }
+    }
+
+    /// The request just submitted is `request`.
+    pub(crate) fn submitted(&mut self, request: u64) {
+        self.request = request;
+    }
+
+    fn next_other(&self, index: usize) -> Phase {
+        if index < self.other_count {
+            Phase::ReadOther { index }
+        } else {
+            Phase::FindPackage
+        }
+    }
+
+    /// The outstanding request returned `bytes`; `Some` when the load is over.
+    pub(crate) fn took(
+        &mut self,
+        bytes: &[u8],
+        buffers: &mut LoadBuffers<'_>,
+    ) -> Option<LoadOutcome> {
+        self.request = 0;
+        let unreadable = |why| Some(LoadOutcome::Unreadable(why));
+        match self.phase {
+            Phase::FindRecord => match file_of(bytes, INSTALL_RECORD_BYTES) {
+                Some((object, INSTALL_RECORD_BYTES)) => {
+                    self.phase = Phase::ReadRecord { object };
+                    None
+                }
+                _ => unreadable("install record size"),
+            },
+            Phase::ReadRecord { .. } => {
+                if bytes.len() != INSTALL_RECORD_BYTES {
+                    return unreadable("short install record");
+                }
+                buffers.record.copy_from_slice(bytes);
+                self.phase = Phase::List { start: 0 };
+                None
+            }
+            Phase::List { start } => {
+                self.pages += 1;
+                if self.pages > LIST_PAGES_MAX {
+                    return unreadable("apps listing too long");
+                }
+                if bytes.len() % FOLDER_RECORD_BYTES != 0
+                    || bytes.len() > FOLDER_LIST_RECORDS * FOLDER_RECORD_BYTES
+                {
+                    return unreadable("apps listing");
+                }
+                let own = record_file_name(self.name());
+                for child in bytes.chunks_exact(FOLDER_RECORD_BYTES) {
+                    let Some(child) = FolderRecord::decode(child) else {
+                        return unreadable("apps listing");
+                    };
+                    let other_record = child.kind == FolderEntryKind::File
+                        && app_of_record_file(child.name()).is_some()
+                        && own.is_some_and(|own| own.as_bytes() != child.name());
+                    if !other_record {
+                        continue;
+                    }
+                    if self.other_count == APPS_MAX_INSTALLED {
+                        return unreadable("too many install records");
+                    }
+                    self.others[self.other_count] = child.id;
+                    self.other_count += 1;
+                }
+                let listed = bytes.len() / FOLDER_RECORD_BYTES;
+                self.phase = if listed == FOLDER_LIST_RECORDS {
+                    Phase::List {
+                        start: start + listed as u64,
+                    }
+                } else {
+                    *buffers.others = [[0; INSTALL_RECORD_BYTES]; APPS_MAX_INSTALLED];
+                    self.next_other(0)
+                };
+                None
+            }
+            Phase::ReadOther { index } => {
+                // A record that is not whole stays zeros, which decodes as no record.
+                if bytes.len() == INSTALL_RECORD_BYTES {
+                    buffers.others[index].copy_from_slice(bytes);
+                }
+                self.phase = self.next_other(index + 1);
+                None
+            }
+            Phase::FindPackage => match file_of(bytes, buffers.package.len()) {
+                Some((_, 0)) | None => unreadable("package size"),
+                Some((object, len)) => {
+                    self.phase = Phase::ReadPackage { object, len };
+                    self.read = 0;
+                    None
+                }
+            },
+            Phase::ReadPackage { len, .. } => {
+                let expected = (len - self.read).min(OBJECT_MAX_PAYLOAD_BYTES);
+                if bytes.len() != expected {
+                    return unreadable("short package");
+                }
+                buffers.package[self.read..self.read + expected].copy_from_slice(bytes);
+                self.read += expected;
+                (self.read == len).then_some(LoadOutcome::Installed {
+                    package_len: len,
+                    other_count: self.other_count,
+                })
+            }
+        }
+    }
+
+    /// The outstanding request completed with a store status; `Some` when the load is over.
+    pub(crate) fn failed(&mut self) -> Option<LoadOutcome> {
+        self.request = 0;
+        match self.phase {
+            Phase::FindRecord => Some(LoadOutcome::NotInstalled),
+            Phase::FindPackage => Some(LoadOutcome::Unreadable("no package")),
+            // Another record that cannot be read installs nothing: its slot stays zeros.
+            Phase::ReadOther { index } => {
+                self.phase = self.next_other(index + 1);
+                None
+            }
+            Phase::ReadRecord { .. } | Phase::List { .. } | Phase::ReadPackage { .. } => {
+                Some(LoadOutcome::Unreadable("read failed"))
+            }
+        }
+    }
+}
+
+/// The file a lookup returned, if it is a file of at most `max` bytes.
+fn file_of(bytes: &[u8], max: usize) -> Option<(u64, usize)> {
+    let record = FolderRecord::decode(bytes)?;
+    let len = usize::try_from(record.len).ok()?;
+    (record.kind == FolderEntryKind::File && len <= max).then_some((record.id, len))
+}
+
+/// What a syscall 30 call by a caller with a load in progress does (#446 M1). The caller's
+/// thread is blocked in START while it loads, so the only call it can make is that START
+/// restarted with the same registers: that one continues the load. Anything else (another op,
+/// or START with other registers) abandons the load: the kernel never reads the request from
+/// user memory again once the load has begun.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Resume {
+    /// No load is the caller's: an ordinary call.
+    Fresh,
+    Continue,
+    Abandon,
+}
+
+/// [`Resume`] for a call with op `op` and argument registers `registers` (`rsi`, `rdx`, `r10`,
+/// `r8`, `r9`), when the load in progress is `owner`'s, begun with `begun`.
+pub(crate) fn resume_for(
+    load: Option<(u64, [u64; 5])>,
+    caller: u64,
+    op: u64,
+    registers: [u64; 5],
+) -> Resume {
+    match load {
+        Some((owner, begun)) if owner == caller => {
+            if op == clean_slate_native_abi::spawn::SPAWN_OP_START && begun == registers {
+                Resume::Continue
+            } else {
+                Resume::Abandon
+            }
+        }
+        _ => Resume::Fresh,
+    }
+}
+
+#[cfg(clean_slate_native_spawn)]
+pub(crate) use kernel::{load_buffers, loaded};
+
+/// The loader's buffers: kernel memory no process maps. One load runs at a time, system wide
+/// (`native_spawn` owns it), so one set is enough.
 #[cfg(clean_slate_native_spawn)]
 mod kernel {
-    use crate::arch::x86_64::cpu::without_interrupts;
-    use crate::arch::x86_64::interrupt_context::SyscallContext;
-    use crate::capability::object::{
-        apps_read_poll, apps_read_submit, object_request_wait_key, object_service_available,
-        SyscallQueueError,
-    };
-    use crate::diagnostics::qemu::fatal_kernel_error;
-    use crate::sched::wait::{block_current_thread_with_resume, BlockedResume};
+    use super::LoadBuffers;
     use crate::sync::global_cell::GlobalCell;
-    use clean_slate_capability::HolderId;
-    use clean_slate_native_abi::apps::{
-        app_of_record_file, package_file_name, record_file_name, AppFileName, APPS_MAX_BYTES,
-        APPS_MAX_INSTALLED, INSTALL_RECORD_BYTES,
-    };
-    use clean_slate_native_abi::object::{
-        FolderEntryKind, FolderRecord, FOLDER_LIST_RECORDS, FOLDER_RECORD_BYTES,
-        OBJECT_MAX_PAYLOAD_BYTES, OBJECT_OP_LIST, OBJECT_OP_LOOKUP, OBJECT_OP_READ_AT,
-        OBJECT_STATUS_PENDING,
-    };
-    use clean_slate_native_abi::spawn::{PROGRAM_NAME_MAX, SYSCALL_NR_SPAWN};
-    use clean_slate_native_abi::status::STATUS_EAGAIN;
+    use clean_slate_native_abi::apps::{APPS_MAX_BYTES, APPS_MAX_INSTALLED, INSTALL_RECORD_BYTES};
 
     const PACKAGE_MAX: usize = APPS_MAX_BYTES as usize;
-    const _: () = assert!(INSTALL_RECORD_BYTES <= OBJECT_MAX_PAYLOAD_BYTES);
-    const _: () = assert!(FOLDER_RECORD_BYTES <= OBJECT_MAX_PAYLOAD_BYTES);
 
-    /// How a load ended.
-    pub(crate) enum Loaded {
-        /// The record and the package, in the loader's buffers until [`release_install`].
-        Installed {
-            record: &'static [u8],
-            package: &'static [u8],
-            /// Every other `.app` file in the folder, as read (zeros for one that could not be
-            /// read whole, which decodes as no record).
-            others: &'static [[u8; INSTALL_RECORD_BYTES]],
-        },
-        /// No record of that name: the app is not installed, or there is no store to read.
-        NotInstalled,
-        /// Another load is running, or the object queue is full.
-        Busy,
-        /// The record is there but a file cannot be read whole: no package, a record or
-        /// package of the wrong size, a short read, or a store error.
-        Unreadable(&'static str),
-    }
-
-    #[derive(Clone, Copy)]
-    enum Phase {
-        FindRecord,
-        ReadRecord {
-            object: u64,
-        },
-        /// Listing the folder from its `start`th child, for the other records.
-        List {
-            start: usize,
-        },
-        /// Reading the `index`th other record.
-        ReadOther {
-            index: usize,
-        },
-        FindPackage,
-        ReadPackage {
-            object: u64,
-            len: usize,
-        },
-    }
-
-    struct Loader {
-        /// The caller the load is for; 0 when idle.
-        owner: u64,
-        name: [u8; PROGRAM_NAME_MAX],
-        name_len: usize,
-        phase: Phase,
-        /// The outstanding request, 0 for none.
-        request: u64,
-        /// Bytes of the package read so far.
-        read: usize,
-        /// The other `.app` files the listing found, by store id.
-        others: [u64; APPS_MAX_INSTALLED],
-        other_count: usize,
-    }
-
-    const IDLE: Loader = Loader {
-        owner: 0,
-        name: [0; PROGRAM_NAME_MAX],
-        name_len: 0,
-        phase: Phase::FindRecord,
-        request: 0,
-        read: 0,
-        others: [0; APPS_MAX_INSTALLED],
-        other_count: 0,
-    };
-
-    static LOADER: GlobalCell<Loader> = GlobalCell::new(IDLE);
     static RECORD: GlobalCell<[u8; INSTALL_RECORD_BYTES]> =
         GlobalCell::new([0; INSTALL_RECORD_BYTES]);
     static OTHERS: GlobalCell<[[u8; INSTALL_RECORD_BYTES]; APPS_MAX_INSTALLED]> =
         GlobalCell::new([[0; INSTALL_RECORD_BYTES]; APPS_MAX_INSTALLED]);
     static PACKAGE: GlobalCell<[u8; PACKAGE_MAX]> = GlobalCell::new([0; PACKAGE_MAX]);
 
-    enum Next {
-        Done(Loaded),
-        Lookup(AppFileName),
-        List {
-            start: usize,
-        },
-        Read {
-            object: u64,
-            offset: u64,
-            len: usize,
-        },
-        Poll(u64),
-    }
-
-    fn with_loader<R>(f: impl FnOnce(&mut Loader) -> R) -> R {
-        without_interrupts(|| f(unsafe { &mut *LOADER.get() }))
-    }
-
-    /// The file a lookup returned, if it is a file of at most `max` bytes.
-    fn file_of(bytes: &[u8], max: usize) -> Option<(u64, usize)> {
-        let record = FolderRecord::decode(bytes)?;
-        let len = usize::try_from(record.len).ok()?;
-        (record.kind == FolderEntryKind::File && len <= max).then_some((record.id, len))
-    }
-
-    impl Loader {
-        fn name(&self) -> &[u8] {
-            &self.name[..self.name_len]
-        }
-
-        fn next(&mut self, caller: u64, name: &[u8]) -> Next {
-            if self.owner == 0 {
-                if !object_service_available() {
-                    return Next::Done(Loaded::NotInstalled);
-                }
-                *self = IDLE;
-                *unsafe { &mut *OTHERS.get() } = [[0; INSTALL_RECORD_BYTES]; APPS_MAX_INSTALLED];
-                self.owner = caller;
-                self.name[..name.len()].copy_from_slice(name);
-                self.name_len = name.len();
-            } else if self.owner != caller || self.name() != name {
-                return Next::Done(Loaded::Busy);
-            }
-            if self.request != 0 {
-                return Next::Poll(self.request);
-            }
-            let file = match self.phase {
-                Phase::FindRecord => record_file_name(self.name()),
-                Phase::FindPackage => package_file_name(self.name()),
-                Phase::ReadRecord { object } => {
-                    return Next::Read {
-                        object,
-                        offset: 0,
-                        len: INSTALL_RECORD_BYTES,
-                    }
-                }
-                Phase::List { start } => return Next::List { start },
-                Phase::ReadOther { index } => {
-                    return Next::Read {
-                        object: self.others[index],
-                        offset: 0,
-                        len: INSTALL_RECORD_BYTES,
-                    }
-                }
-                Phase::ReadPackage { object, len } => {
-                    return Next::Read {
-                        object,
-                        offset: self.read as u64,
-                        len: (len - self.read).min(OBJECT_MAX_PAYLOAD_BYTES),
-                    }
-                }
-            };
-            match file {
-                Some(file) => Next::Lookup(file),
-                None => Next::Done(Loaded::NotInstalled),
-            }
-        }
-
-        /// The outstanding request returned `bytes`; `Some` when the load is over.
-        fn took(&mut self, bytes: &[u8]) -> Option<Loaded> {
-            self.request = 0;
-            match self.phase {
-                Phase::FindRecord => match file_of(bytes, INSTALL_RECORD_BYTES) {
-                    Some((object, INSTALL_RECORD_BYTES)) => {
-                        self.phase = Phase::ReadRecord { object };
-                        None
-                    }
-                    _ => Some(Loaded::Unreadable("install record size")),
-                },
-                Phase::ReadRecord { .. } => {
-                    if bytes.len() != INSTALL_RECORD_BYTES {
-                        return Some(Loaded::Unreadable("short install record"));
-                    }
-                    unsafe { &mut *RECORD.get() }.copy_from_slice(bytes);
-                    self.phase = Phase::List { start: 0 };
-                    None
-                }
-                Phase::List { start } => {
-                    if bytes.len() % FOLDER_RECORD_BYTES != 0 {
-                        return Some(Loaded::Unreadable("apps listing"));
-                    }
-                    let own = record_file_name(self.name());
-                    for child in bytes.chunks_exact(FOLDER_RECORD_BYTES) {
-                        let Some(child) = FolderRecord::decode(child) else {
-                            return Some(Loaded::Unreadable("apps listing"));
-                        };
-                        let is_other_record = child.kind == FolderEntryKind::File
-                            && app_of_record_file(child.name()).is_some()
-                            && own.is_some_and(|own| own.as_bytes() != child.name());
-                        if !is_other_record {
-                            continue;
-                        }
-                        if self.other_count == APPS_MAX_INSTALLED {
-                            return Some(Loaded::Unreadable("too many install records"));
-                        }
-                        self.others[self.other_count] = child.id;
-                        self.other_count += 1;
-                    }
-                    let listed = bytes.len() / FOLDER_RECORD_BYTES;
-                    self.phase = if listed == FOLDER_LIST_RECORDS {
-                        Phase::List {
-                            start: start + listed,
-                        }
-                    } else {
-                        self.next_other(0)
-                    };
-                    None
-                }
-                Phase::ReadOther { index } => {
-                    let slot = &mut unsafe { &mut *OTHERS.get() }[index];
-                    if bytes.len() == INSTALL_RECORD_BYTES {
-                        slot.copy_from_slice(bytes);
-                    }
-                    self.phase = self.next_other(index + 1);
-                    None
-                }
-                Phase::FindPackage => match file_of(bytes, PACKAGE_MAX) {
-                    Some((_, 0)) | None => Some(Loaded::Unreadable("package size")),
-                    Some((object, len)) => {
-                        self.phase = Phase::ReadPackage { object, len };
-                        self.read = 0;
-                        None
-                    }
-                },
-                Phase::ReadPackage { len, .. } => {
-                    let expected = (len - self.read).min(OBJECT_MAX_PAYLOAD_BYTES);
-                    if bytes.len() != expected {
-                        return Some(Loaded::Unreadable("short package"));
-                    }
-                    let package: &'static mut [u8; PACKAGE_MAX] = unsafe { &mut *PACKAGE.get() };
-                    package[self.read..self.read + expected].copy_from_slice(bytes);
-                    self.read += expected;
-                    let record: &'static [u8; INSTALL_RECORD_BYTES] = unsafe { &*RECORD.get() };
-                    let others: &'static [[u8; INSTALL_RECORD_BYTES]; APPS_MAX_INSTALLED] =
-                        unsafe { &*OTHERS.get() };
-                    (self.read == len).then(|| Loaded::Installed {
-                        record,
-                        package: &package[..len],
-                        others: &others[..self.other_count],
-                    })
-                }
-            }
-        }
-
-        /// The phase after the other records before `index` are read.
-        fn next_other(&self, index: usize) -> Phase {
-            if index < self.other_count {
-                Phase::ReadOther { index }
-            } else {
-                Phase::FindPackage
-            }
-        }
-
-        /// The outstanding request completed with a store status; `Some` when the load is over.
-        fn failed(&mut self) -> Option<Loaded> {
-            self.request = 0;
-            match self.phase {
-                // No record: not installed, whatever else the folder holds.
-                Phase::FindRecord => Some(Loaded::NotInstalled),
-                Phase::FindPackage => Some(Loaded::Unreadable("no package")),
-                // Another record that cannot be read installs nothing: its slot stays zeros.
-                Phase::ReadOther { index } => {
-                    self.phase = self.next_other(index + 1);
-                    None
-                }
-                Phase::ReadRecord { .. } | Phase::List { .. } | Phase::ReadPackage { .. } => {
-                    Some(Loaded::Unreadable("read failed"))
-                }
-            }
+    /// The buffers, for the one load in progress. Syscalls run with interrupts masked on one
+    /// CPU, so no two borrows are live at once.
+    pub(crate) fn load_buffers() -> LoadBuffers<'static> {
+        LoadBuffers {
+            record: unsafe { &mut *RECORD.get() },
+            others: unsafe { &mut *OTHERS.get() },
+            package: unsafe { &mut *PACKAGE.get() },
         }
     }
 
-    /// Reads the install record and the package of `name` for `caller`. Blocks (the syscall
-    /// restarts) while a request is pending. Only [`Loaded::Installed`] keeps the loader; the
-    /// caller gives it back with [`release_install`] once it is done with the bytes.
-    pub(crate) fn load_install(frame: &mut SyscallContext, caller: u64, name: &[u8]) -> Loaded {
-        if record_file_name(name).is_none() {
-            return Loaded::NotInstalled;
-        }
-        loop {
-            let step = with_loader(|loader| loader.next(caller, name));
-            let submitted = match step {
-                Next::Done(loaded) => return loaded,
-                Next::Lookup(file) => {
-                    apps_read_submit(HolderId(caller), OBJECT_OP_LOOKUP, 0, 0, file.as_bytes())
-                }
-                Next::List { start } => {
-                    apps_read_submit(HolderId(caller), OBJECT_OP_LIST, 0, start as u64, &[])
-                }
-                Next::Read {
-                    object,
-                    offset,
-                    len,
-                } => {
-                    let ask = [0u8; OBJECT_MAX_PAYLOAD_BYTES];
-                    apps_read_submit(
-                        HolderId(caller),
-                        OBJECT_OP_READ_AT,
-                        object,
-                        offset,
-                        &ask[..len],
-                    )
-                }
-                Next::Poll(request) => {
-                    let done = poll(frame, caller, request);
-                    if let Some(loaded) = done {
-                        return finish(loaded);
-                    }
-                    continue;
-                }
-            };
-            match submitted {
-                Ok(request) => with_loader(|loader| loader.request = request),
-                Err(_) => return finish(Loaded::Busy),
-            }
-        }
-    }
-
-    /// Polls `request`; blocks while it is pending. `Some` when the load is over.
-    fn poll(frame: &mut SyscallContext, caller: u64, request: u64) -> Option<Loaded> {
-        let mut chunk = [0u8; OBJECT_MAX_PAYLOAD_BYTES];
-        match apps_read_poll(HolderId(caller), request, &mut chunk) {
-            Ok(OBJECT_STATUS_PENDING) => {
-                block_until_done(frame, request);
-                None
-            }
-            Ok(read) => match usize::try_from(read).ok().and_then(|n| chunk.get(..n)) {
-                Some(bytes) => with_loader(|loader| loader.took(bytes)),
-                None => Some(Loaded::Unreadable("oversized read")),
-            },
-            Err(SyscallQueueError::CompletionStatus(_)) => with_loader(Loader::failed),
-            Err(_) => Some(Loaded::Busy),
-        }
-    }
-
-    /// Ends a load: every outcome but [`Loaded::Installed`] gives the loader back now.
-    fn finish(loaded: Loaded) -> Loaded {
-        if !matches!(loaded, Loaded::Installed { .. }) {
-            with_loader(|loader| *loader = IDLE);
-        }
-        loaded
-    }
-
-    /// Blocks the caller until `request` completes; the woken syscall starts again from the
-    /// top and finds its load here.
-    fn block_until_done(frame: &mut SyscallContext, request: u64) {
-        if let Err(message) = block_current_thread_with_resume(
-            frame as *mut SyscallContext,
-            object_request_wait_key(request),
-            None,
-            BlockedResume::RestartSyscall {
-                nr: SYSCALL_NR_SPAWN,
-                timeout_rax: STATUS_EAGAIN,
-            },
-        ) {
-            fatal_kernel_error(message);
-        }
-    }
-
-    /// Gives back the loader [`load_install`] kept for `caller`'s files.
-    pub(crate) fn release_install(caller: u64) {
-        with_loader(|loader| {
-            if loader.owner == caller {
-                *loader = IDLE;
-            }
-        });
-    }
-
-    /// `pid` is being torn down: a load it was waiting for is dropped, and the object queue
-    /// reclaims its request.
-    pub(crate) fn forget_load_of(pid: u64) {
-        release_install(pid);
+    /// The record, the other records and the package of a load that ended
+    /// [`super::LoadOutcome::Installed`].
+    pub(crate) fn loaded(
+        package_len: usize,
+        other_count: usize,
+    ) -> (
+        &'static [u8],
+        &'static [[u8; INSTALL_RECORD_BYTES]],
+        &'static [u8],
+    ) {
+        let record: &'static [u8; INSTALL_RECORD_BYTES] = unsafe { &*RECORD.get() };
+        let others: &'static [[u8; INSTALL_RECORD_BYTES]; APPS_MAX_INSTALLED] =
+            unsafe { &*OTHERS.get() };
+        let package: &'static [u8; PACKAGE_MAX] = unsafe { &*PACKAGE.get() };
+        (
+            record,
+            &others[..other_count.min(APPS_MAX_INSTALLED)],
+            &package[..package_len.min(PACKAGE_MAX)],
+        )
     }
 }
 
@@ -800,6 +833,317 @@ mod tests {
 
     fn free(_: u16, _: &[u8]) -> bool {
         false
+    }
+
+    /// Review L1: an installed app may not ask for more heap or stack than the stated caps.
+    #[test]
+    fn heap_and_stack_over_the_installed_caps_are_refused() {
+        let console = bits(&[GrantId::Console]);
+        let with = |heap_pages: u32, stack_pages: u32| {
+            let segments = [Segment {
+                offset_from_base: 0,
+                file_offset: 0,
+                filesz: 16,
+                memsz: 16,
+                flags: SEGMENT_R | SEGMENT_X,
+            }];
+            let package = encode(
+                &ManifestSpec {
+                    name: "p",
+                    version: Version::default(),
+                    has_window: false,
+                    heap_pages,
+                    grants: &[GrantId::Console],
+                },
+                &LoadSpec {
+                    load_base: PROGRAM_LOAD_BASE,
+                    entry_offset: 0,
+                    stack_pages,
+                    segments: &segments,
+                },
+                &[0; 16],
+            )
+            .unwrap();
+            let record = record_for("p", &package, console);
+            check_install(&record, &package, b"p", &[], free).map(|_| ())
+        };
+        let heap = INSTALLED_HEAP_PAGES_MAX as u32;
+        let stack = INSTALLED_STACK_PAGES_MAX as u32;
+        assert_eq!(with(heap, stack), Ok(()));
+        assert_eq!(with(heap + 1, 4), Err(PackageRefusal::HeapTooLarge));
+        assert_eq!(with(0, stack + 1), Err(PackageRefusal::StackTooLarge));
+        assert_eq!(
+            PackageRefusal::HeapTooLarge.audit_count(),
+            package_refusal::HEAP
+        );
+    }
+
+    // --- the loader (review M1, M3) ---
+
+    use clean_slate_native_abi::object::{FolderEntryKind, FolderRecord};
+
+    /// A storage service for the loader: files in the apps folder, and how it misbehaves.
+    struct FakeFolder {
+        files: Vec<(Vec<u8>, u64, Vec<u8>)>,
+        /// Never answers.
+        stalled: bool,
+        /// Answers every listing with a full page of files that are not records.
+        babbling: bool,
+    }
+
+    impl FakeFolder {
+        fn with(files: &[(&str, &[u8])]) -> Self {
+            Self {
+                files: files
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (name, bytes))| {
+                        (name.as_bytes().to_vec(), 100 + index as u64, bytes.to_vec())
+                    })
+                    .collect(),
+                stalled: false,
+                babbling: false,
+            }
+        }
+
+        fn record_of(&self, id: u64, name: &[u8], len: usize) -> Vec<u8> {
+            FolderRecord::new(id, 1, len as u64, FolderEntryKind::File, name)
+                .encode()
+                .to_vec()
+        }
+
+        /// The answer to `request`: `Ok(bytes)`, `Err(())` for a store status, `None` while
+        /// it stalls.
+        fn answer(&self, request: LoadRequest) -> Option<Result<Vec<u8>, ()>> {
+            if self.stalled {
+                return None;
+            }
+            Some(match request {
+                LoadRequest::Lookup(file) => self
+                    .files
+                    .iter()
+                    .find(|(name, _, _)| name == file.as_bytes())
+                    .map(|(name, id, bytes)| self.record_of(*id, name, bytes.len()))
+                    .ok_or(()),
+                LoadRequest::List { start } => {
+                    if self.babbling {
+                        return Some(Ok((0..FOLDER_LIST_RECORDS)
+                            .flat_map(|index| self.record_of(index as u64 + 1, b"noise", 0))
+                            .collect()));
+                    }
+                    Ok(self
+                        .files
+                        .iter()
+                        .skip(start as usize)
+                        .take(FOLDER_LIST_RECORDS)
+                        .flat_map(|(name, id, bytes)| self.record_of(*id, name, bytes.len()))
+                        .collect())
+                }
+                LoadRequest::Read {
+                    object,
+                    offset,
+                    len,
+                } => self
+                    .files
+                    .iter()
+                    .find(|(_, id, _)| *id == object)
+                    .map(|(_, _, bytes)| {
+                        let start = (offset as usize).min(bytes.len());
+                        bytes[start..(start + len).min(bytes.len())].to_vec()
+                    })
+                    .ok_or(()),
+            })
+        }
+    }
+
+    struct Ended {
+        outcome: LoadOutcome,
+        /// The request in flight when it ended, which the kernel withdraws.
+        outstanding: Option<u64>,
+        record: [u8; INSTALL_RECORD_BYTES],
+        others: Vec<[u8; INSTALL_RECORD_BYTES]>,
+        package: Vec<u8>,
+        steps: usize,
+    }
+
+    /// Drives a load of `name` against `folder` as the kernel does, one millisecond per step;
+    /// the service goes away after `live_steps` steps.
+    fn drive(folder: &FakeFolder, name: &[u8], live_steps: usize) -> Ended {
+        let mut load = Load::new(name, Some(LOAD_TIMEOUT_NS)).unwrap();
+        let mut record = [0u8; INSTALL_RECORD_BYTES];
+        let mut others = [[0u8; INSTALL_RECORD_BYTES]; APPS_MAX_INSTALLED];
+        let mut package = vec![0u8; clean_slate_native_abi::apps::APPS_MAX_BYTES as usize];
+        let mut pending = None;
+        let mut next_id = 1;
+        for step in 0.. {
+            let now = step as u64 * 1_000_000;
+            let outcome = match load.step(now, step < live_steps) {
+                LoadStep::Done(outcome) => Some(outcome),
+                LoadStep::Submit(request) => {
+                    pending = Some(request);
+                    load.submitted(next_id);
+                    next_id += 1;
+                    None
+                }
+                LoadStep::Poll(_) => match folder.answer(pending.unwrap()) {
+                    None => None,
+                    Some(answer) => {
+                        let mut buffers = LoadBuffers {
+                            record: &mut record,
+                            others: &mut others,
+                            package: &mut package,
+                        };
+                        match answer {
+                            Ok(bytes) => load.took(&bytes, &mut buffers),
+                            Err(()) => load.failed(),
+                        }
+                    }
+                },
+            };
+            if let Some(outcome) = outcome {
+                let (package_len, other_count) = match outcome {
+                    LoadOutcome::Installed {
+                        package_len,
+                        other_count,
+                    } => (package_len, other_count),
+                    _ => (0, 0),
+                };
+                return Ended {
+                    outcome,
+                    outstanding: load.outstanding(),
+                    record,
+                    others: others[..other_count].to_vec(),
+                    package: package[..package_len].to_vec(),
+                    steps: step,
+                };
+            }
+        }
+        unreachable!()
+    }
+
+    #[test]
+    fn a_load_reads_the_record_every_other_record_and_the_package_once() {
+        let (record, package) = good();
+        let other = InstallRecord::new(b"other", PROGRAM + 1, [0; 3], 0, 0, 1, [0; 32])
+            .unwrap()
+            .encode();
+        let folder = FakeFolder::with(&[
+            ("hellopkg.csapp", &package),
+            ("hellopkg.app", &record),
+            ("other.app", &other),
+            ("programs.next", &[0; 16]),
+        ]);
+        let ended = drive(&folder, b"hellopkg", usize::MAX);
+        assert_eq!(
+            ended.outcome,
+            LoadOutcome::Installed {
+                package_len: package.len(),
+                other_count: 1
+            }
+        );
+        assert_eq!(ended.outstanding, None);
+        assert_eq!(&ended.record[..], &record[..]);
+        assert_eq!(&ended.others[0][..], &other[..]);
+        assert_eq!(ended.package, package);
+        // What was read is what the checks pass.
+        assert!(check_install(
+            &ended.record,
+            &ended.package,
+            b"hellopkg",
+            &ended.others,
+            free
+        )
+        .is_ok());
+    }
+
+    /// Review rule 6 at the loader: no record is not installed, a record without a package is
+    /// refused, and a record of the wrong size is refused; none falls back to a bare package.
+    #[test]
+    fn a_load_without_a_whole_record_or_a_package_installs_nothing() {
+        let (record, package) = good();
+        let bare = FakeFolder::with(&[("hellopkg.csapp", &package)]);
+        assert_eq!(
+            drive(&bare, b"hellopkg", usize::MAX).outcome,
+            LoadOutcome::NotInstalled
+        );
+        let no_package = FakeFolder::with(&[("hellopkg.app", &record)]);
+        assert_eq!(
+            drive(&no_package, b"hellopkg", usize::MAX).outcome,
+            LoadOutcome::Unreadable("no package")
+        );
+        let empty_record = FakeFolder::with(&[("hellopkg.app", b""), ("hellopkg.csapp", &package)]);
+        assert_eq!(
+            drive(&empty_record, b"hellopkg", usize::MAX).outcome,
+            LoadOutcome::Unreadable("install record size")
+        );
+        assert!(Load::new(b"no/slash", None).is_none());
+    }
+
+    /// Review M3: a service that never answers ends the load at its deadline, with the request
+    /// in flight handed back for the kernel to withdraw.
+    #[test]
+    fn a_stalled_service_times_the_load_out() {
+        let (record, package) = good();
+        let mut folder =
+            FakeFolder::with(&[("hellopkg.app", &record), ("hellopkg.csapp", &package)]);
+        folder.stalled = true;
+        let ended = drive(&folder, b"hellopkg", usize::MAX);
+        assert_eq!(ended.outcome, LoadOutcome::TimedOut);
+        assert_eq!(ended.outstanding, Some(1));
+        assert_eq!(ended.steps as u64, LOAD_TIMEOUT_NS / 1_000_000);
+    }
+
+    /// Review M3: a service that goes away ends the load at the next step.
+    #[test]
+    fn a_service_that_goes_away_ends_the_load() {
+        let (record, package) = good();
+        let folder = FakeFolder::with(&[("hellopkg.app", &record), ("hellopkg.csapp", &package)]);
+        let ended = drive(&folder, b"hellopkg", 3);
+        assert_eq!(ended.outcome, LoadOutcome::ServiceGone);
+        assert_eq!(ended.steps, 3);
+    }
+
+    /// Review M3: a service that answers every listing with a full page is refused after the
+    /// most pages the folder's object limit can fill.
+    #[test]
+    fn a_babbling_listing_is_cut_off() {
+        let (record, package) = good();
+        let mut folder =
+            FakeFolder::with(&[("hellopkg.app", &record), ("hellopkg.csapp", &package)]);
+        folder.babbling = true;
+        let ended = drive(&folder, b"hellopkg", usize::MAX);
+        assert_eq!(
+            ended.outcome,
+            LoadOutcome::Unreadable("apps listing too long")
+        );
+        assert_eq!(LIST_PAGES_MAX, 6);
+        // Lookup, read, then LIST_PAGES_MAX + 1 listings, each a submit and a poll.
+        assert_eq!(ended.steps, 2 * (2 + LIST_PAGES_MAX + 1) - 1);
+    }
+
+    /// Review M1: once a load is a caller's, only the same START restarted continues it;
+    /// another op, or START with any other register (so another name or argument block),
+    /// abandons it. Other callers are unaffected by it.
+    #[test]
+    fn only_the_same_start_continues_a_load() {
+        use clean_slate_native_abi::spawn::{SPAWN_OP_START, SPAWN_OP_STOP, SPAWN_OP_WAIT};
+        let begun = [0x1000, 8, 0x2000, 4, 1];
+        let load = Some((7, begun));
+        assert_eq!(resume_for(load, 7, SPAWN_OP_START, begun), Resume::Continue);
+        for register in 0..5 {
+            let mut changed = begun;
+            changed[register] ^= 1;
+            assert_eq!(
+                resume_for(load, 7, SPAWN_OP_START, changed),
+                Resume::Abandon,
+                "register {register}"
+            );
+        }
+        for op in [SPAWN_OP_WAIT, SPAWN_OP_STOP, 99] {
+            assert_eq!(resume_for(load, 7, op, begun), Resume::Abandon);
+        }
+        assert_eq!(resume_for(load, 8, SPAWN_OP_START, begun), Resume::Fresh);
+        assert_eq!(resume_for(None, 7, SPAWN_OP_START, begun), Resume::Fresh);
     }
 
     #[test]

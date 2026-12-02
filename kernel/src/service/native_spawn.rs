@@ -130,20 +130,29 @@ pub(crate) fn refusal_event(
     .with_count(usize::try_from(missing.bits()).unwrap_or(usize::MAX))
 }
 
-/// #446: the audit record of an installed app refused because its manifest asks for grants the
-/// installer did not allow. The shape of [`refusal_event`] (the caller asked, its own process
-/// is the resource, [`PolicyRefusal::GrantNotHeld`]), with `count` the package grant id bits
-/// (`clean_slate_package::GrantId`) that were not allowed and `handle` the app word the package
-/// would have run as (the caller's row and the package's program number), which names the
+/// #446: the audit record of a refused installed-app start
+/// (`clean_slate_native_abi::spawn::package_refusal`). The shape of [`refusal_event`] (the
+/// caller asked, its own process is the resource), refused `refusal`: `GrantNotHeld` with
+/// `count` the package grant id bits (`clean_slate_package::GrantId`) the installer did not
+/// allow or the caller does not hold, or `InvalidRequest` with `count` a `package_refusal`
+/// code. `handle` is the app word the package would have run as (the caller's row and the
+/// package's program number, or the row alone when no record gave one), which names the
 /// package. A spawn delegation refusal's `handle` is 0.
 pub(crate) fn package_refusal_event(
     caller: u64,
     caller_generation: u32,
     package_app: u64,
-    missing: u64,
+    refusal: PolicyRefusal,
+    count: u64,
 ) -> AuditEvent {
-    let mut event = refusal_event(caller, caller_generation, SpawnGrants::empty())
-        .with_count(usize::try_from(missing).unwrap_or(usize::MAX));
+    let mut event = AuditEvent::new(
+        AuditKind::Authorize,
+        HolderId(caller),
+        ResourceRef::process(caller, u64::from(caller_generation)),
+        Rights::empty(),
+    )
+    .refused(refusal)
+    .with_count(usize::try_from(count).unwrap_or(usize::MAX));
     event.handle = package_app;
     event
 }
@@ -455,15 +464,20 @@ mod kernel {
     use crate::process::domain::teardown_process_by_id;
     use crate::process::live_instance_generation;
     use crate::sched::work_set::{self, WorkSetBinding};
+    use crate::service::package_launch::{
+        load_buffers, loaded, resume_for, Load, LoadOutcome, LoadRequest, LoadStep, Resume,
+        LOAD_TIMEOUT_NS,
+    };
     use crate::service::service_lifecycle_controller_mut;
     use crate::sync::global_cell::GlobalCell;
     use crate::syscall::service_lifecycle_syscall_allocator_mut;
+    use clean_slate_native_abi::spawn::package_refusal;
     use clean_slate_native_abi::spawn::{
         ProgramLaunchPage, PROGRAM_NO_CONSOLE, SPAWN_OP_BIND_WAKE, SPAWN_OP_START, SPAWN_OP_STOP,
         SPAWN_OP_WAIT,
     };
     use clean_slate_native_abi::status::{
-        STATUS_EACCES, STATUS_EAGAIN, STATUS_EBADF, STATUS_EINVAL, STATUS_ENOENT,
+        STATUS_EACCES, STATUS_EAGAIN, STATUS_EBADF, STATUS_EINVAL, STATUS_ENOENT, STATUS_ETIMEDOUT,
     };
     use clean_slate_service_fixtures::native_programs::find_program;
 
@@ -507,6 +521,19 @@ mod kernel {
             frame.rax = STATUS_EACCES;
             return;
         };
+        // #446: a caller with a load in progress continues it, or abandons it.
+        match resume_for(pending_key(), caller, frame.rdi, registers_of(frame)) {
+            Resume::Fresh => {}
+            Resume::Continue => {
+                frame.rax = drive_package(frame, caller);
+                return;
+            }
+            Resume::Abandon => {
+                abandon_load_of(caller);
+                frame.rax = STATUS_EINVAL;
+                return;
+            }
+        }
         frame.rax = match frame.rdi {
             SPAWN_OP_START => start(frame, caller),
             SPAWN_OP_WAIT => wait(frame, caller),
@@ -582,7 +609,7 @@ mod kernel {
         }
         let Some(program) = find_program(request.name()) else {
             // #446: not in the program table; an installed app of that name, if any.
-            return start_package(frame, caller, app, held_grants, &request);
+            return start_package(frame, caller, app, request);
         };
         if !with_children(|children| children.has_room()) {
             return STATUS_EAGAIN;
@@ -607,48 +634,286 @@ mod kernel {
         }
     }
 
-    /// #446: starts the installed app the caller named, with the grants its package's manifest
-    /// asks for. Each must be one the installer allowed (otherwise the start is refused and
-    /// audited), and one the caller holds and may pass on (otherwise refused and audited as a
-    /// delegation refusal): an installed app never holds more than the process that started
-    /// it. The grant bits the caller named were checked as for any start but are not what the
-    /// app gets.
+    /// #446: the one installed-app start in progress, system wide. It is begun once, from a
+    /// START whose request was copied and checked once, and lives in kernel memory until the
+    /// start ends: the caller's restarted syscalls continue it ([`drive_package`]) and never
+    /// read user memory again. Every way it ends goes through [`end_load`], which withdraws
+    /// the request in flight and frees the loader.
+    struct PendingLoad {
+        owner: u64,
+        /// `rsi`, `rdx`, `r10`, `r8`, `r9` of the START that began it.
+        registers: [u64; 5],
+        request: StartRequest,
+        /// The caller's app word when it began.
+        app: u64,
+        load: Load,
+    }
+
+    static PENDING: GlobalCell<Option<PendingLoad>> = GlobalCell::new(None);
+
+    fn with_pending<R>(f: impl FnOnce(&mut Option<PendingLoad>) -> R) -> R {
+        without_interrupts(|| f(unsafe { &mut *PENDING.get() }))
+    }
+
+    fn registers_of(frame: &SyscallContext) -> [u64; 5] {
+        [frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9]
+    }
+
+    /// The pending load's owner and registers, for [`resume_for`].
+    fn pending_key() -> Option<(u64, [u64; 5])> {
+        with_pending(|pending| {
+            pending
+                .as_ref()
+                .map(|pending| (pending.owner, pending.registers))
+        })
+    }
+
+    /// Takes the pending load out if it is `caller`'s, withdrawing its request in flight.
+    fn end_load(caller: u64) -> Option<PendingLoad> {
+        let ended = with_pending(|pending| {
+            if pending
+                .as_ref()
+                .is_some_and(|pending| pending.owner == caller)
+            {
+                pending.take()
+            } else {
+                None
+            }
+        })?;
+        if let Some(request) = ended.load.outstanding() {
+            crate::capability::object::cancel_kernel_load(HolderId(caller), request);
+        }
+        Some(ended)
+    }
+
+    /// `caller` is being torn down, or made a call that abandons its load: its load ends with
+    /// nothing started.
+    pub(crate) fn abandon_load_of(caller: u64) {
+        if end_load(caller).is_some() {
+            kernel_log_fmt(format_args!(
+                "[SPWN] package load abandoned parent={caller}\n"
+            ));
+        }
+    }
+
+    fn now_ns() -> Option<u64> {
+        crate::time::tsc_hz().map(|_| crate::time::monotonic_ns())
+    }
+
+    /// #446: begins the start of the installed app the caller named: not in the program
+    /// table. The room check is made here, before anything is read, and again once the load
+    /// has ended; the request is the one `start` copied and checked, kept from here on.
     fn start_package(
         frame: &mut SyscallContext,
         caller: u64,
         app: u64,
-        held: SpawnGrants,
-        request: &StartRequest,
+        request: StartRequest,
     ) -> u64 {
-        use crate::service::package_launch::{load_install, release_install, Loaded};
-
         if !with_children(|children| children.has_room()) {
             return STATUS_EAGAIN;
         }
-        let name = core::str::from_utf8(request.name()).unwrap_or("?");
-        let (record, package, others) = match load_install(frame, caller, request.name()) {
-            Loaded::Installed {
-                record,
-                package,
-                others,
-            } => (record, package, others),
-            Loaded::NotInstalled => return STATUS_ENOENT,
-            Loaded::Busy => return STATUS_EAGAIN,
-            Loaded::Unreadable(why) => {
+        let deadline = now_ns().map(|now| now.saturating_add(LOAD_TIMEOUT_NS));
+        let Some(load) = Load::new(request.name(), deadline) else {
+            return STATUS_ENOENT;
+        };
+        if !crate::capability::object::object_service_available() {
+            return STATUS_ENOENT;
+        }
+        let begun = with_pending(|pending| {
+            if pending.is_some() {
+                return false;
+            }
+            *pending = Some(PendingLoad {
+                owner: caller,
+                registers: registers_of(frame),
+                request,
+                app,
+                load,
+            });
+            true
+        });
+        if !begun {
+            return STATUS_EAGAIN;
+        }
+        drive_package(frame, caller)
+    }
+
+    /// Runs `caller`'s load until it ends or a request is pending (the caller then blocks
+    /// and this runs again when the syscall restarts). Every return goes through
+    /// [`finish_package`].
+    fn drive_package(frame: &mut SyscallContext, caller: u64) -> u64 {
+        use crate::capability::object::{apps_read_poll, apps_read_submit, SyscallQueueError};
+        use clean_slate_native_abi::object::{
+            OBJECT_MAX_PAYLOAD_BYTES, OBJECT_OP_LIST, OBJECT_OP_LOOKUP, OBJECT_OP_READ_AT,
+            OBJECT_STATUS_PENDING,
+        };
+
+        loop {
+            let live = crate::capability::object::object_service_available();
+            let now = now_ns().unwrap_or(0);
+            let Some(step) = with_pending(|pending| {
+                pending
+                    .as_ref()
+                    .filter(|pending| pending.owner == caller)
+                    .map(|pending| pending.load.step(now, live))
+            }) else {
+                return STATUS_EAGAIN;
+            };
+            let outcome = match step {
+                LoadStep::Done(outcome) => Some(outcome),
+                LoadStep::Submit(request) => {
+                    let ask = [0u8; OBJECT_MAX_PAYLOAD_BYTES];
+                    let submitted = match request {
+                        LoadRequest::Lookup(file) => apps_read_submit(
+                            HolderId(caller),
+                            OBJECT_OP_LOOKUP,
+                            0,
+                            0,
+                            file.as_bytes(),
+                        ),
+                        LoadRequest::List { start } => {
+                            apps_read_submit(HolderId(caller), OBJECT_OP_LIST, 0, start, &[])
+                        }
+                        LoadRequest::Read {
+                            object,
+                            offset,
+                            len,
+                        } => apps_read_submit(
+                            HolderId(caller),
+                            OBJECT_OP_READ_AT,
+                            object,
+                            offset,
+                            &ask[..len.min(OBJECT_MAX_PAYLOAD_BYTES)],
+                        ),
+                    };
+                    match submitted {
+                        Ok(id) => {
+                            with_pending(|pending| {
+                                if let Some(pending) = pending.as_mut() {
+                                    pending.load.submitted(id);
+                                }
+                            });
+                            None
+                        }
+                        Err(_) => Some(LoadOutcome::QueueFull),
+                    }
+                }
+                LoadStep::Poll(id) => {
+                    let mut chunk = [0u8; OBJECT_MAX_PAYLOAD_BYTES];
+                    match apps_read_poll(HolderId(caller), id, &mut chunk) {
+                        Ok(OBJECT_STATUS_PENDING) => {
+                            let deadline = with_pending(|pending| {
+                                pending
+                                    .as_ref()
+                                    .and_then(|pending| pending.load.deadline_ns())
+                            });
+                            block_until_done(frame, id, deadline);
+                            None
+                        }
+                        Ok(read) => match usize::try_from(read).ok().and_then(|n| chunk.get(..n)) {
+                            Some(bytes) => with_pending(|pending| {
+                                pending.as_mut().and_then(|pending| {
+                                    pending.load.took(bytes, &mut load_buffers())
+                                })
+                            }),
+                            None => Some(LoadOutcome::Unreadable("oversized read")),
+                        },
+                        Err(SyscallQueueError::CompletionStatus(_)) => with_pending(|pending| {
+                            pending.as_mut().and_then(|pending| pending.load.failed())
+                        }),
+                        Err(_) => Some(LoadOutcome::QueueFull),
+                    }
+                }
+            };
+            if let Some(outcome) = outcome {
+                return finish_package(caller, outcome);
+            }
+        }
+    }
+
+    /// Blocks the caller until request `id` completes or the load's deadline passes; either
+    /// way the syscall runs again and [`drive_package`] picks the load up (or times it out).
+    fn block_until_done(frame: &mut SyscallContext, id: u64, deadline: Option<u64>) {
+        use crate::sched::wait::{block_current_thread_with_resume, BlockedResume, Deadline};
+        use clean_slate_native_abi::spawn::SYSCALL_NR_SPAWN;
+        if let Err(message) = block_current_thread_with_resume(
+            frame as *mut SyscallContext,
+            crate::capability::object::object_request_wait_key(id),
+            deadline.map(Deadline::MonotonicNs),
+            BlockedResume::RetrySyscall {
+                nr: SYSCALL_NR_SPAWN,
+            },
+        ) {
+            fatal_kernel_error(message);
+        }
+    }
+
+    /// The one way a load ends: the loader is freed and its request withdrawn first, then the
+    /// outcome is answered (and an installed app checked and started).
+    fn finish_package(caller: u64, outcome: LoadOutcome) -> u64 {
+        let Some(ended) = end_load(caller) else {
+            return STATUS_EAGAIN;
+        };
+        let name = core::str::from_utf8(ended.request.name()).unwrap_or("?");
+        match outcome {
+            LoadOutcome::Installed {
+                package_len,
+                other_count,
+            } => {
+                let (record, others, package) = loaded(package_len, other_count);
+                let installed = Installed {
+                    record,
+                    package,
+                    others,
+                };
+                start_checked_package(caller, ended.app, &ended.request, name, &installed)
+            }
+            LoadOutcome::NotInstalled => STATUS_ENOENT,
+            LoadOutcome::QueueFull | LoadOutcome::ServiceGone => {
+                kernel_log_fmt(format_args!(
+                    "[SPWN] package load failed parent={caller} package={name} reason={outcome:?}\n"
+                ));
+                STATUS_EAGAIN
+            }
+            LoadOutcome::TimedOut => {
+                kernel_log_fmt(format_args!(
+                    "[SPWN] package load timed out parent={caller} package={name}\n"
+                ));
+                STATUS_ETIMEDOUT
+            }
+            LoadOutcome::Unreadable(why) => {
+                audit_package_refusal(
+                    caller,
+                    ended.app,
+                    0,
+                    PolicyRefusal::InvalidRequest,
+                    package_refusal::UNREADABLE,
+                );
                 kernel_log_fmt(format_args!(
                     "[SPWN] package refused parent={caller} package={name} reason=unreadable ({why})\n"
                 ));
-                return STATUS_EINVAL;
+                STATUS_EINVAL
             }
-        };
-        let installed = Installed {
-            record,
-            package,
-            others,
-        };
-        let status = start_checked_package(caller, app, held, request, name, &installed);
-        release_install(caller);
-        status
+        }
+    }
+
+    /// One audit record of a refused installed-app start, charged to the caller
+    /// ([`package_refusal_event`]).
+    fn audit_package_refusal(
+        caller: u64,
+        app: u64,
+        program: u16,
+        refusal: PolicyRefusal,
+        count: u64,
+    ) {
+        let generation = live_instance_generation(caller).map_or(0, |g| g.0);
+        crate::capability::audit::record(package_refusal_event(
+            caller,
+            generation,
+            child_app_for(app, program),
+            refusal,
+            count,
+        ));
     }
 
     /// The files the loader read for one installed app, in kernel memory: what is checked is
@@ -659,10 +924,13 @@ mod kernel {
         others: &'a [[u8; clean_slate_native_abi::apps::INSTALL_RECORD_BYTES]],
     }
 
+    /// Checks and starts a loaded app. Its grants are its manifest's; each must be one the
+    /// installer allowed and one the caller holds now and may pass on, so an installed app
+    /// never holds more than the process that started it. The grant bits the caller named
+    /// were checked as for any start but are not what the app gets.
     fn start_checked_package(
         caller: u64,
         app: u64,
-        held: SpawnGrants,
         request: &StartRequest,
         name: &str,
         installed: &Installed<'_>,
@@ -679,15 +947,14 @@ mod kernel {
         let plan = match checked {
             Ok(plan) => plan,
             Err(refusal) => {
-                if let PackageRefusal::GrantNotAllowed { missing, program } = refusal {
-                    let generation = live_instance_generation(caller).map_or(0, |g| g.0);
-                    crate::capability::audit::record(package_refusal_event(
-                        caller,
-                        generation,
-                        child_app_for(app, program),
-                        missing,
-                    ));
-                }
+                // The number the record gives the app, when it decodes, names it.
+                let program = clean_slate_native_abi::apps::InstallRecord::decode(installed.record)
+                    .map_or(0, |record| record.program);
+                let kind = match refusal {
+                    PackageRefusal::GrantNotAllowed { .. } => PolicyRefusal::GrantNotHeld,
+                    _ => PolicyRefusal::InvalidRequest,
+                };
+                audit_package_refusal(caller, app, program, kind, refusal.audit_count());
                 kernel_log_fmt(format_args!(
                     "[SPWN] package refused parent={caller} package={name} reason={} detail={refusal:?}\n",
                     refusal.name()
@@ -699,16 +966,25 @@ mod kernel {
                 };
             }
         };
-        // The caller must hold, and be able to pass on, every grant the app gets.
+        // The caller must hold, now, and be able to pass on, every grant the app gets.
+        let held = held_by(caller).map_or(SpawnGrants::empty(), |(held, _)| held);
         let missing = plan.grants.missing_from(held);
-        if !missing.is_empty() {
-            let generation = live_instance_generation(caller).map_or(0, |g| g.0);
-            crate::capability::audit::record(refusal_event(caller, generation, missing));
+        if !missing.is_empty() || !held.contains(SpawnGrants::SPAWN) {
+            audit_package_refusal(
+                caller,
+                app,
+                plan.program,
+                PolicyRefusal::GrantNotHeld,
+                grant_bits_of(missing),
+            );
             kernel_log_fmt(format_args!(
                 "[SPWN] package refused parent={caller} package={name} reason=parent-lacks-grant missing={:#x}\n",
                 missing.bits()
             ));
             return STATUS_EACCES;
+        }
+        if !with_children(|children| children.has_room()) {
+            return STATUS_EAGAIN;
         }
         let child = Child {
             name: plan.name.as_bytes(),
@@ -952,7 +1228,7 @@ mod kernel {
         kernel_root_frame: u64,
     ) {
         // #446: an installed app `parent` was waiting to load is dropped with it.
-        crate::service::package_launch::forget_load_of(parent);
+        abandon_load_of(parent);
         let (ended, wake) = with_children(|children| {
             let ended = children.running_child(parent).map(|(_, app)| app);
             (ended, children.record_end(parent, ChildStatus::Stopped))
@@ -1191,7 +1467,7 @@ mod tests {
         assert_eq!(ProgramName::new(&[b'a'; 40]).as_bytes(), &[b'a'; 32]);
 
         let app = child_app_for(0x5800, installed);
-        let event = package_refusal_event(12, 3, app, 1 << 4);
+        let event = package_refusal_event(12, 3, app, PolicyRefusal::GrantNotHeld, 1 << 4);
         assert_eq!(event.actor, HolderId(12));
         assert_eq!(
             event.outcome,
@@ -1199,6 +1475,14 @@ mod tests {
         );
         assert_eq!((event.count, event.handle), (1 << 4, app));
         assert_eq!(refusal_event(12, 3, SpawnGrants::SPAWN).handle, 0);
+        // A damaged package: `invalid-request`, its check's code, and its app word.
+        let code = clean_slate_native_abi::spawn::package_refusal::PACKAGE;
+        let event = package_refusal_event(12, 3, app, PolicyRefusal::InvalidRequest, code);
+        assert_eq!(
+            event.outcome,
+            clean_slate_capability::AuditOutcome::refused(PolicyRefusal::InvalidRequest)
+        );
+        assert_eq!((u64::from(event.count), event.handle), (code, app));
     }
 
     /// #446 review rule 7: whatever grants a started program holds, the kernel gives it no

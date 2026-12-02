@@ -6,10 +6,11 @@ use clean_slate_runtime::port::WorkSet;
 use clean_slate_runtime::process::{self, Child};
 use clean_slate_runtime::{Error, Syscalls};
 use clean_slate_service_fixtures::spawn_probe::{
-    SpawnProbeFailure, SpawnProbeStep, PACKAGE_CORRUPT, PACKAGE_HELLO, PACKAGE_TRUNCATED,
-    PACKAGE_UNDECLARED, PACKAGE_UNDECLARED_MISSING, SPAWN_PROBE_CHECK_ORPHAN,
-    SPAWN_PROBE_CHECK_PACKAGE_REFUSED, SPAWN_PROBE_CHECK_REFUSED, SPAWN_PROBE_CHECK_STEP,
-    SPAWN_PROBE_CHILD_GRANTS, SPAWN_PROBE_DENIED_GRANTS, SPAWN_PROBE_EXIT_CODE,
+    SpawnProbeFailure, SpawnProbeStep, PACKAGE_CORRUPT, PACKAGE_CORRUPT_PROGRAM, PACKAGE_HELLO,
+    PACKAGE_TRUNCATED, PACKAGE_TRUNCATED_PROGRAM, PACKAGE_UNDECLARED, PACKAGE_UNDECLARED_MISSING,
+    SPAWN_PROBE_CHECK_ORPHAN, SPAWN_PROBE_CHECK_PACKAGE_DAMAGED, SPAWN_PROBE_CHECK_PACKAGE_REFUSED,
+    SPAWN_PROBE_CHECK_REFUSED, SPAWN_PROBE_CHECK_STEP, SPAWN_PROBE_CHILD_GRANTS,
+    SPAWN_PROBE_DENIED_GRANTS, SPAWN_PROBE_EXIT_CODE,
 };
 
 /// The work-set bit the probe waits for its children on.
@@ -173,12 +174,28 @@ pub fn run_packages<S: Syscalls>(
             Err(error) => return Err(fail(which, status_word(error))),
             Ok(child) => return Err(fail(which, child.handle().raw())),
         }
-        if which == SpawnProbeStep::PackageGrant {
-            check(
-                sys,
-                SPAWN_PROBE_CHECK_PACKAGE_REFUSED,
-                PACKAGE_UNDECLARED_MISSING,
-            );
+        match which {
+            SpawnProbeStep::PackageGrant => {
+                check(
+                    sys,
+                    SPAWN_PROBE_CHECK_PACKAGE_REFUSED,
+                    PACKAGE_UNDECLARED_MISSING,
+                );
+            }
+            SpawnProbeStep::PackageCorrupt => {
+                check(
+                    sys,
+                    SPAWN_PROBE_CHECK_PACKAGE_DAMAGED,
+                    u64::from(PACKAGE_CORRUPT_PROGRAM),
+                );
+            }
+            _ => {
+                check(
+                    sys,
+                    SPAWN_PROBE_CHECK_PACKAGE_DAMAGED,
+                    u64::from(PACKAGE_TRUNCATED_PROGRAM),
+                );
+            }
         }
         step(sys, which);
     }

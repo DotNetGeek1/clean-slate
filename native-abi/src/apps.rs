@@ -24,7 +24,10 @@
 //!    taken fails, so of two installs of one name only one gets past this step.
 //! 2. It takes a program number ([`next_program`]) and writes the mark one past it, so a
 //!    crash after this step skips the number and never gives it out again.
-//! 3. It writes `NAME.csapp`, replacing a package left by an install that stopped part way.
+//! 3. It writes `NAME.csapp`. A package already under the name without a record (an
+//!    install that stopped part way) holds the name: the installer refuses the name until
+//!    `app remove NAME` clears it, and replaces a package only when one appears between its
+//!    listing and its claim.
 //! 4. It writes the record's bytes into `NAME.app`.
 //!
 //! **Removing** deletes `NAME.app` first, then `NAME.csapp`; the mark stays.
@@ -43,7 +46,9 @@
 //! **Program numbers** are never reused on a store: each install takes the number after the
 //! highest one ever given (the mark), or after the highest one in any record if that is
 //! higher (a missing or damaged mark), from [`PROGRAM_INSTALLED_MIN`] up. Once `u16::MAX` has
-//! been given, no app can be installed on that store again ([`next_program`] is `None`).
+//! been given, no app can be installed on that store again ([`next_program`] is `None`):
+//! 32,768 installs per store, reinstalls of a name included. The installer reads the mark
+//! again after its claim and never writes a mark lower than the one on the store.
 //!
 //! The record, little-endian, fixed size:
 //!
