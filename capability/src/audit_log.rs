@@ -176,15 +176,25 @@ pub struct BoundedAuditLog<const N: usize> {
 }
 
 /// Runs of unread records pushed out whose holder the ring remembers for the reader (#504).
+///
+/// When every note is taken, the oldest note of the principal holding the most notes goes
+/// (#524): a principal whose losses keep opening notes (two of a row's processes losing records
+/// in turn, so no two of one holder's losses are adjacent) only ever drops its own older notes
+/// while another principal holds fewer, so it cannot flush another principal's note. A dropped
+/// note leaves its run's gap naming no holder; it never widens or merges another note, so a
+/// loss is never put on a holder that did not lose it, and the counts, which come from the
+/// sequences and not the notes, stay exact.
 pub const LOSS_NOTES: usize = 32;
 
-/// Unread records pushed out, sequences `first..=last`, all of them `holder`'s.
+/// Unread records pushed out, sequences `first..=last`, all of them `holder`'s, charged to
+/// `principal`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct LossNote {
     first: u64,
     last: u64,
     holder: HolderId,
     program: u16,
+    principal: u64,
 }
 
 const NO_NOTE: LossNote = LossNote {
@@ -192,6 +202,7 @@ const NO_NOTE: LossNote = LossNote {
     last: 0,
     holder: HolderId::KERNEL,
     program: 0,
+    principal: 0,
 };
 
 impl<const N: usize> BoundedAuditLog<N> {
@@ -444,7 +455,7 @@ impl<const N: usize> BoundedAuditLog<N> {
             Some(None) => {
                 // #504 H-2: a descendant past its share with nothing of its own to give up
                 // loses this record, not its instance's or a sibling's.
-                self.note_loss(event.sequence, holder, event.program);
+                self.note_loss(event.sequence, holder, event.program, charge.principal);
                 self.dropped += 1;
                 return Recorded::Lost(event.sequence);
             }
@@ -454,7 +465,7 @@ impl<const N: usize> BoundedAuditLog<N> {
                     self.evict(victim);
                 }
                 None => {
-                    self.note_loss(event.sequence, holder, event.program);
+                    self.note_loss(event.sequence, holder, event.program, charge.principal);
                     self.dropped += 1;
                     return Recorded::Lost(event.sequence);
                 }
@@ -714,7 +725,13 @@ impl<const N: usize> BoundedAuditLog<N> {
     fn evict(&mut self, index: usize) {
         let gone = self.events[index];
         if gone.sequence > self.read_through {
-            self.note_loss(gone.sequence, gone.charged_holder(), gone.program);
+            let principal = self.charges[index].principal;
+            self.note_loss(
+                gone.sequence,
+                gone.charged_holder(),
+                gone.program,
+                principal,
+            );
         }
         self.count(index, false);
         self.events.copy_within(index + 1..self.len, index);
@@ -723,13 +740,16 @@ impl<const N: usize> BoundedAuditLog<N> {
         self.dropped += 1;
     }
 
-    /// Notes that unread record `sequence`, `holder`'s, is gone: a loss the reader will meet.
-    /// A note it extends is one of the same holder's ending just before it or starting just
-    /// after it; otherwise it takes a new note, dropping the oldest when all are taken (that
-    /// run's gap then names no holder).
-    fn note_loss(&mut self, sequence: u64, holder: HolderId, program: u16) {
+    /// Notes that unread record `sequence`, `holder`'s, charged to `principal`, is gone: a loss
+    /// the reader will meet. A note it extends is one of the same holder's ending just before
+    /// it or starting just after it; otherwise it takes a new note. When all are taken, the
+    /// oldest note of the principal holding the most goes (#524, see [`LOSS_NOTES`]); that
+    /// run's gap then names no holder.
+    fn note_loss(&mut self, sequence: u64, holder: HolderId, program: u16, principal: u64) {
         let notes = &mut self.loss_notes[..self.loss_note_count];
-        let same = |note: &LossNote| note.holder == holder && note.program == program;
+        let same = |note: &LossNote| {
+            note.holder == holder && note.program == program && note.principal == principal
+        };
         if let Some(note) = notes
             .iter_mut()
             .find(|note| same(note) && note.last + 1 == sequence)
@@ -745,7 +765,8 @@ impl<const N: usize> BoundedAuditLog<N> {
             return;
         }
         if self.loss_note_count == LOSS_NOTES {
-            self.loss_notes.copy_within(1.., 0);
+            let gone = self.busiest_principals_oldest_note(principal);
+            self.loss_notes.copy_within(gone + 1.., gone);
             self.loss_note_count -= 1;
         }
         self.loss_notes[self.loss_note_count] = LossNote {
@@ -753,8 +774,41 @@ impl<const N: usize> BoundedAuditLog<N> {
             last: sequence,
             holder,
             program,
+            principal,
         };
         self.loss_note_count += 1;
+    }
+
+    /// The note a full set of notes drops (#524): the oldest of the principal holding the most
+    /// notes, counting the one `recording` is about to take; a tie goes to `recording`, else to
+    /// the principal whose oldest note is oldest. Notes are kept oldest first.
+    fn busiest_principals_oldest_note(&self, recording: u64) -> usize {
+        let notes = &self.loss_notes[..self.loss_note_count];
+        let held = |principal: u64| {
+            notes
+                .iter()
+                .filter(|note| note.principal == principal)
+                .count()
+                + usize::from(principal == recording)
+        };
+        let mut pick = 0;
+        let mut most = 0;
+        for (index, note) in notes.iter().enumerate() {
+            let count = held(note.principal);
+            let better = count > most
+                || (count == most
+                    && note.principal == recording
+                    && notes[pick].principal != recording);
+            // Notes come oldest first, so the first note seen of a principal is its oldest.
+            let first_of_its_principal = notes[..index]
+                .iter()
+                .all(|earlier| earlier.principal != note.principal);
+            if better && first_of_its_principal {
+                pick = index;
+                most = count;
+            }
+        }
+        pick
     }
 
     /// The record a read returns for the `missing` sequences from `first` no longer held: one
@@ -2347,6 +2401,50 @@ mod tests {
         // Read gaps are forgotten once the reader is past them.
         log.mark_read(2);
         assert_eq!(log.loss_note_count, 0);
+    }
+
+    /// #524: two of one row's descendants losing records in turn open a note per loss, but
+    /// only ever drop their own row's older notes: another principal's earlier loss still names
+    /// it, no gap names a holder that did not lose every record in it, and counts stay exact.
+    #[test]
+    fn alternating_recorders_cannot_flush_another_principals_loss_note() {
+        let mut log = BoundedAuditLog::<64>::with_budgets(2, 2);
+        let (a, row_b) = (100, 200);
+        for slot in 0..3 {
+            log.record_event_as(grant_to(a, slot), row_charge(a, false));
+        }
+        assert_eq!(log.loss_note_count, 1, "A lost its oldest record");
+        let mut lost_by_b = 0;
+        for turn in 0..65u64 {
+            let child = 201 + turn % 2;
+            let before = log.dropped();
+            log.record_event_as(grant_to(child, turn), row_charge(row_b, true));
+            lost_by_b += log.dropped() - before;
+        }
+        assert_eq!(lost_by_b, 64, "every turn after the first loses one");
+        assert_eq!(log.loss_note_count, LOSS_NOTES);
+        let records = read_all(&log);
+        assert_eq!(records[0], AuditEvent::lost_by(1, 1, HolderId(a), 0));
+        let mut next = 1;
+        let mut lost = 0;
+        for event in &records {
+            assert_eq!(event.sequence, next);
+            if event.kind == AuditKind::Lost {
+                if let Some(holder) = event.lost_holder() {
+                    assert!(
+                        (event.sequence == 1 && holder == HolderId(a))
+                            || (event.sequence > 3 && (201..=202).contains(&holder.0)),
+                        "{event:?}"
+                    );
+                }
+                lost += event.resource_id;
+                next += event.resource_id;
+            } else {
+                next += 1;
+            }
+        }
+        assert_eq!(lost, log.dropped(), "counts exact");
+        assert_eq!(next, log.next_sequence());
     }
 
     /// A full log ages out the oldest ordinary record before any ledger record.
