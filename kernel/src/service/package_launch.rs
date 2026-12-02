@@ -132,6 +132,7 @@ impl PackageRefusal {
     }
 
     /// Short name for the kernel log.
+    #[cfg(clean_slate_native_spawn)]
     pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::Record(_) => "record",
@@ -398,7 +399,9 @@ pub(crate) enum LoadOutcome {
     TimedOut,
     /// The storage service went away during the load.
     ServiceGone,
-    /// The object queue had no room for a request, or lost one.
+    /// The object queue had no room for a request, or lost one. Only the kernel's driver of
+    /// the load sees the queue.
+    #[cfg(clean_slate_native_spawn)]
     QueueFull,
 }
 

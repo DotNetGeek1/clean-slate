@@ -362,6 +362,7 @@ impl ObjectRequestQueue {
     }
 
     /// [`Self::poll`] for the kernel's package loader: only its own requests.
+    #[cfg(any(test, clean_slate_native_spawn))]
     pub fn poll_kernel_load(
         &mut self,
         client: HolderId,
@@ -372,6 +373,7 @@ impl ObjectRequestQueue {
     }
 
     /// Marks `request_id` as the kernel package loader's (#446).
+    #[cfg(any(test, clean_slate_native_spawn))]
     pub fn set_kernel_load(&mut self, request_id: u64) {
         if let Some(slot) = self
             .slots
@@ -384,6 +386,7 @@ impl ObjectRequestQueue {
 
     /// Withdraws the package loader's request `request_id` of `client`: freed now unless the
     /// storage service has it, and then freed when it completes (#446).
+    #[cfg(any(test, clean_slate_native_spawn))]
     pub fn cancel_kernel_load(&mut self, client: HolderId, request_id: u64) {
         let Some(slot) = self.slots.iter_mut().find(|slot| {
             slot.request_id == request_id
