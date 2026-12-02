@@ -653,7 +653,7 @@ mod tests {
         format!(
             "[IPC ] console pid=7: [SHELL] rail start=documents\n\
              [SVC ] launch service={DOCUMENTS} pid={DOC} gen=1\n\
-             [SVC ] authority service={DOCUMENTS} pid={DOC} lifecycle-control=0 console=1 block-device=0 object-service=0 network=0 net-client=0 net-client-entitlement=0 tmp-objects=2 gfx-serve=0 gfx-shell=0 gfx-client=1 display=0 input=0 audit-read=0 audit-store=0 con-serve=0 con-device=0 con-client=1 launch-serve=0 launch-client=0 power=0 observe=0 ledger-serve=0 ledger-read=0 ledger-names=0 other=0 revoked=0 allowance=0 outside=0 matches-manifest=1\n\
+             [SVC ] authority service={DOCUMENTS} pid={DOC} lifecycle-control=0 console=1 block-device=0 object-service=0 network=0 net-client=0 net-client-entitlement=0 tmp-objects=2 gfx-serve=0 gfx-shell=0 gfx-client=1 gfx-settings=0 display=0 input=0 audit-read=0 audit-store=0 con-serve=0 con-device=0 con-client=1 launch-serve=0 launch-client=0 power=0 observe=0 ledger-serve=0 ledger-read=0 ledger-names=0 other=0 revoked=0 allowance=0 outside=0 matches-manifest=1\n\
              [IPC ] console pid={DOC}: [DOC ] start\n\
              [IPC ] console pid={DOC}: [DOC ] ready files={files}\n"
         )

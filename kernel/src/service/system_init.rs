@@ -104,8 +104,10 @@ pub(crate) struct HeldAuthority {
     pub(crate) graphics_serve: usize,
     /// Graphics-class records with `GFX_SHELL` and without `GFX_SERVE` (the desktop shell).
     pub(crate) graphics_shell: usize,
-    /// Every other graphics-class record (an app's `GFX_CONNECT`).
+    /// Every other graphics-class record without `GFX_SETTINGS` (an app's `GFX_CONNECT`).
     pub(crate) graphics_client: usize,
+    /// Graphics-class records with `GFX_SETTINGS` (#473: the Settings rows' app role).
+    pub(crate) graphics_settings: usize,
     /// Display-class records.
     pub(crate) display: usize,
     /// Input-class records.
@@ -237,6 +239,7 @@ impl HeldAuthority {
         graphics_serve: 0,
         graphics_shell: 0,
         graphics_client: 0,
+        graphics_settings: 0,
         display: 0,
         input: 0,
         audit_read: 0,
@@ -304,10 +307,15 @@ impl HeldAuthority {
             tmp_objects: held(Grant::TmpObjects) * LINUX_FILE_OBJECT_GRANTS
                 + held(Grant::HomeDirectory)
                 + held(Grant::DocumentsDirectory)
-                + held(Grant::AppState),
+                + held(Grant::AppState)
+                // #473: the Settings row's state directory, read-only.
+                + held(Grant::SettingsReader),
             graphics_serve: held(Grant::GraphicsPort),
             graphics_shell: held(Grant::GraphicsShellRole),
-            graphics_client: held(Grant::GraphicsAppRole),
+            // Manifest validation puts `GraphicsSettings` only after `GraphicsAppRole`, whose
+            // one record then carries `GFX_SETTINGS` (#473).
+            graphics_client: held(Grant::GraphicsAppRole) - held(Grant::GraphicsSettings),
+            graphics_settings: held(Grant::GraphicsSettings),
             display: held(Grant::DisplayPresenter),
             input: held(Grant::InputSeat),
             audit_read: held(Grant::AuditReader),
@@ -414,6 +422,9 @@ impl HeldAuthority {
                     ResourceClass::Graphics if record.rights.contains(Rights::GFX_SHELL) => {
                         &mut held.graphics_shell
                     }
+                    ResourceClass::Graphics if record.rights.contains(Rights::GFX_SETTINGS) => {
+                        &mut held.graphics_settings
+                    }
                     ResourceClass::Graphics => &mut held.graphics_client,
                     ResourceClass::Display => &mut held.display,
                     ResourceClass::Input => &mut held.input,
@@ -454,7 +465,7 @@ impl fmt::Display for HeldAuthority {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "lifecycle-control={} console={} block-device={} object-service={} network={} net-client={} net-client-entitlement={} tmp-objects={} gfx-serve={} gfx-shell={} gfx-client={} display={} input={} audit-read={} audit-store={} con-serve={} con-device={} con-client={} launch-serve={} launch-client={} power={} observe={} ledger-serve={} ledger-read={} ledger-names={} other={} revoked={} allowance={} {}",
+            "lifecycle-control={} console={} block-device={} object-service={} network={} net-client={} net-client-entitlement={} tmp-objects={} gfx-serve={} gfx-shell={} gfx-client={} gfx-settings={} display={} input={} audit-read={} audit-store={} con-serve={} con-device={} con-client={} launch-serve={} launch-client={} power={} observe={} ledger-serve={} ledger-read={} ledger-names={} other={} revoked={} allowance={} {}",
             self.lifecycle_control,
             self.console,
             self.block_device,
@@ -466,6 +477,7 @@ impl fmt::Display for HeldAuthority {
             self.graphics_serve,
             self.graphics_shell,
             self.graphics_client,
+            self.graphics_settings,
             self.display,
             self.input,
             self.audit_read,
@@ -1055,7 +1067,7 @@ mod tests {
         );
         assert_eq!(
             std::format!("{audit}"),
-            "lifecycle-control=0 console=1 block-device=0 object-service=0 network=0 net-client=0 net-client-entitlement=0 tmp-objects=0 gfx-serve=0 gfx-shell=0 gfx-client=0 display=0 input=0 audit-read=1 audit-store=1 con-serve=0 con-device=0 con-client=0 launch-serve=0 launch-client=0 power=0 observe=0 ledger-serve=1 ledger-read=0 ledger-names=2 other=0 revoked=0 allowance=0 owned-endpoints=0 ports=1 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=0 linux=0 console-input=0"
+            "lifecycle-control=0 console=1 block-device=0 object-service=0 network=0 net-client=0 net-client-entitlement=0 tmp-objects=0 gfx-serve=0 gfx-shell=0 gfx-client=0 gfx-settings=0 display=0 input=0 audit-read=1 audit-store=1 con-serve=0 con-device=0 con-client=0 launch-serve=0 launch-client=0 power=0 observe=0 ledger-serve=1 ledger-read=0 ledger-names=2 other=0 revoked=0 allowance=0 owned-endpoints=0 ports=1 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=0 linux=0 console-input=0"
         );
         assert_eq!(
             row(STORAGE_SERVICE_ID),
@@ -1112,11 +1124,11 @@ mod tests {
         );
         assert_eq!(
             std::format!("{shell}"),
-            "lifecycle-control=0 console=1 block-device=0 object-service=0 network=0 net-client=1 net-client-entitlement=1 tmp-objects=5 gfx-serve=0 gfx-shell=0 gfx-client=0 display=0 input=0 audit-read=0 audit-store=0 con-serve=0 con-device=0 con-client=1 launch-serve=0 launch-client=0 power=0 observe=0 ledger-serve=0 ledger-read=0 ledger-names=0 other=0 revoked=0 allowance=0 owned-endpoints=0 ports=0 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=0 linux=1 console-input=1"
+            "lifecycle-control=0 console=1 block-device=0 object-service=0 network=0 net-client=1 net-client-entitlement=1 tmp-objects=5 gfx-serve=0 gfx-shell=0 gfx-client=0 gfx-settings=0 display=0 input=0 audit-read=0 audit-store=0 con-serve=0 con-device=0 con-client=1 launch-serve=0 launch-client=0 power=0 observe=0 ledger-serve=0 ledger-read=0 ledger-names=0 other=0 revoked=0 allowance=0 owned-endpoints=0 ports=0 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=0 linux=1 console-input=1"
         );
         assert_eq!(
             std::format!("{without_network}"),
-            "lifecycle-control=0 console=1 block-device=0 object-service=0 network=0 net-client=0 net-client-entitlement=1 tmp-objects=5 gfx-serve=0 gfx-shell=0 gfx-client=0 display=0 input=0 audit-read=0 audit-store=0 con-serve=0 con-device=0 con-client=1 launch-serve=0 launch-client=0 power=0 observe=0 ledger-serve=0 ledger-read=0 ledger-names=0 other=0 revoked=0 allowance=0 owned-endpoints=0 ports=0 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=0 linux=1 console-input=1"
+            "lifecycle-control=0 console=1 block-device=0 object-service=0 network=0 net-client=0 net-client-entitlement=1 tmp-objects=5 gfx-serve=0 gfx-shell=0 gfx-client=0 gfx-settings=0 display=0 input=0 audit-read=0 audit-store=0 con-serve=0 con-device=0 con-client=1 launch-serve=0 launch-client=0 power=0 observe=0 ledger-serve=0 ledger-read=0 ledger-names=0 other=0 revoked=0 allowance=0 owned-endpoints=0 ports=0 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=0 linux=1 console-input=1"
         );
         let without_stdin = HeldAuthority::for_grants(
             ServiceImage::LinuxShell,
@@ -1166,7 +1178,7 @@ mod tests {
         );
         assert_eq!(
             std::format!("{compositor}"),
-            "lifecycle-control=0 console=1 block-device=0 object-service=0 network=0 net-client=0 net-client-entitlement=0 tmp-objects=0 gfx-serve=1 gfx-shell=0 gfx-client=0 display=1 input=1 audit-read=0 audit-store=0 con-serve=0 con-device=0 con-client=0 launch-serve=0 launch-client=0 power=0 observe=0 ledger-serve=0 ledger-read=0 ledger-names=0 other=0 revoked=0 allowance=24 owned-endpoints=0 ports=1 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=0 linux=0 console-input=0"
+            "lifecycle-control=0 console=1 block-device=0 object-service=0 network=0 net-client=0 net-client-entitlement=0 tmp-objects=0 gfx-serve=1 gfx-shell=0 gfx-client=0 gfx-settings=0 display=1 input=1 audit-read=0 audit-store=0 con-serve=0 con-device=0 con-client=0 launch-serve=0 launch-client=0 power=0 observe=0 ledger-serve=0 ledger-read=0 ledger-names=0 other=0 revoked=0 allowance=24 owned-endpoints=0 ports=1 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=0 linux=0 console-input=0"
         );
         assert_eq!(
             row(DESKTOP_SHELL_SERVICE_ID),
@@ -1306,7 +1318,7 @@ mod tests {
     fn init_is_expected_to_hold_lifecycle_control_the_console_and_the_launcher_only() {
         assert_eq!(
             std::format!("{}", HeldAuthority::INIT),
-            "lifecycle-control=1 console=1 block-device=0 object-service=0 network=0 net-client=0 net-client-entitlement=0 tmp-objects=0 gfx-serve=0 gfx-shell=0 gfx-client=0 display=0 input=0 audit-read=0 audit-store=0 con-serve=0 con-device=0 con-client=0 launch-serve=1 launch-client=0 power=1 observe=1 ledger-serve=0 ledger-read=0 ledger-names=0 other=0 revoked=0 allowance=0 owned-endpoints=0 ports=1 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=0 linux=0 console-input=0"
+            "lifecycle-control=1 console=1 block-device=0 object-service=0 network=0 net-client=0 net-client-entitlement=0 tmp-objects=0 gfx-serve=0 gfx-shell=0 gfx-client=0 gfx-settings=0 display=0 input=0 audit-read=0 audit-store=0 con-serve=0 con-device=0 con-client=0 launch-serve=1 launch-client=0 power=1 observe=1 ledger-serve=0 ledger-read=0 ledger-names=0 other=0 revoked=0 allowance=0 owned-endpoints=0 ports=1 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=0 linux=0 console-input=0"
         );
         for held in [
             HeldAuthority {
@@ -1389,6 +1401,10 @@ mod tests {
             },
             HeldAuthority {
                 graphics_client: 1,
+                ..HeldAuthority::INIT
+            },
+            HeldAuthority {
+                graphics_settings: 1,
                 ..HeldAuthority::INIT
             },
             HeldAuthority {
@@ -1505,6 +1521,7 @@ mod tests {
             graphics_serve,
             graphics_shell,
             graphics_client,
+            graphics_settings,
             display,
             input,
             audit_read,
@@ -1572,6 +1589,10 @@ mod tests {
             ),
             (
                 graphics_client,
+                ReleasedBy::Hook(Hook::RevokeHolderCapabilities),
+            ),
+            (
+                graphics_settings,
                 ReleasedBy::Hook(Hook::RevokeHolderCapabilities),
             ),
             (display, ReleasedBy::Hook(Hook::RevokeHolderCapabilities)),

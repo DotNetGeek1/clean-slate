@@ -21,6 +21,9 @@ pub(crate) const COMPOSITOR_INPUT_RIGHTS: Rights = Rights::INPUT_CONSUME.union(R
 /// Shell surfaces (background, panels) need `GFX_SHELL` on the connecting capability.
 pub(crate) const SHELL_GRAPHICS_RIGHTS: Rights = Rights::GFX_CONNECT.union(Rights::GFX_SHELL);
 pub(crate) const APP_GRAPHICS_RIGHTS: Rights = Rights::GFX_CONNECT;
+/// #473: the Settings rows' app role, which may also set the keyboard layout and the display
+/// mode (`GFX_SETTINGS`).
+pub(crate) const SETTINGS_GRAPHICS_RIGHTS: Rights = Rights::GFX_CONNECT.union(Rights::GFX_SETTINGS);
 
 /// Root `rights` on the graphics port `graphics` (one compositor generation).
 pub(crate) fn grant_graphics(
@@ -60,7 +63,11 @@ mod tests {
 
     #[test]
     fn only_the_compositor_rights_serve_present_or_consume() {
-        for rights in [SHELL_GRAPHICS_RIGHTS, APP_GRAPHICS_RIGHTS] {
+        for rights in [
+            SHELL_GRAPHICS_RIGHTS,
+            APP_GRAPHICS_RIGHTS,
+            SETTINGS_GRAPHICS_RIGHTS,
+        ] {
             assert!(!rights.contains(Rights::GFX_SERVE));
             assert!(!rights.contains(Rights::DELEGATE));
         }
@@ -76,6 +83,9 @@ mod tests {
             assert!(!rights.contains(Rights::DELEGATE));
         }
         assert_eq!(APP_GRAPHICS_RIGHTS, Rights::GFX_CONNECT);
+        assert!(!APP_GRAPHICS_RIGHTS.contains(Rights::GFX_SETTINGS));
+        assert!(SETTINGS_GRAPHICS_RIGHTS.is_subset_of(Rights::valid_for(ResourceClass::Graphics)));
+        assert!(!SETTINGS_GRAPHICS_RIGHTS.contains(Rights::GFX_SHELL));
         assert_eq!(
             SHELL_GRAPHICS_RIGHTS,
             Rights::GFX_CONNECT.union(Rights::GFX_SHELL)

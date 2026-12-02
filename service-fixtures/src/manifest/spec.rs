@@ -42,6 +42,8 @@ pub enum ServiceImage {
     Monitor,
     /// `clean-slate-documents-userspace`, the Documents app (#415).
     Documents,
+    /// `clean-slate-settings-userspace`, the Settings app and its boot instance (#473).
+    Settings,
     /// `clean-slate-spawn-probe-userspace`, the native spawn probe (#389).
     SpawnProbe,
     /// `clean-slate-nsh-userspace`, the native shell (#388). It reads a `DesktopLaunchPage`
@@ -69,6 +71,7 @@ impl ServiceImage {
             | Self::NetProbe
             | Self::Monitor
             | Self::Documents
+            | Self::Settings
             | Self::SpawnProbe
             | Self::NativeShell => false,
         }
@@ -95,13 +98,14 @@ impl ServiceImage {
             Self::NetProbe => "net-probe",
             Self::Monitor => "monitor",
             Self::Documents => "documents",
+            Self::Settings => "settings",
             Self::SpawnProbe => "spawn-probe",
             Self::NativeShell => "nsh",
         }
     }
 
-    /// The #118 desktop images, the #311 terminal, the #380 task monitor and the #415
-    /// Documents app, which read a `DesktopLaunchPage`.
+    /// The #118 desktop images, the #311 terminal, the #380 task monitor, the #415
+    /// Documents app and the #473 Settings app, which read a `DesktopLaunchPage`.
     pub const fn is_desktop(self) -> bool {
         matches!(
             self,
@@ -111,6 +115,7 @@ impl ServiceImage {
                 | Self::Terminal
                 | Self::Monitor
                 | Self::Documents
+                | Self::Settings
         )
     }
 }
@@ -258,6 +263,18 @@ pub enum Grant {
     /// storage service holds it to `APP_STATE_MAX_BYTES`. Native graphics app rows only, which
     /// must depend on the object-service row like a directory grant holder.
     AppState,
+    /// #473: `GFX_SETTINGS` on the row's `Grant::GraphicsAppRole` capability (the `WRITE` bit
+    /// on the graphics port): the instance may set the keyboard layout and the display mode,
+    /// and list the display's modes. It adds no surface role. Rides on `GraphicsAppRole`,
+    /// which must come before it. Settings rows only.
+    GraphicsSettings,
+    /// #473: root `READ | DIRECTORY`, never `WRITE`, on the Settings row's state directory
+    /// (`SETTINGS_STATE_DIRECTORY_ID`), so the boot instance can read the saved choices and
+    /// cannot change them. Its handle is written into the launch page's directory fields
+    /// (`home_handle`, `home_directory_id`), so the row holds no directory grant and no
+    /// `AppState`. Its reads are not ledgered, as the owner's are not. Settings rows only,
+    /// which must depend on the object-service row like a directory grant holder.
+    SettingsReader,
 }
 
 impl ServiceSpec {
@@ -441,6 +458,10 @@ impl ServiceSpec {
             ServiceImage::NetProbe => "net-probe",
             ServiceImage::Monitor => "monitor",
             ServiceImage::Documents => "documents",
+            ServiceImage::Settings if self.id.0 == crate::SETTINGS_APPLY_SERVICE_ID.0 => {
+                "settings-apply"
+            }
+            ServiceImage::Settings => "settings",
             ServiceImage::SpawnProbe => "spawn-probe",
             ServiceImage::NativeShell if self.id.0 == TERMINAL_SHELL_SERVICE_ID.0 => {
                 "terminal-shell"

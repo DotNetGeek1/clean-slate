@@ -3028,6 +3028,7 @@ fn native_build_std(package: &str) -> clean_slate_sdk_build::BuildStd {
         | "clean-slate-playground"
         | "clean-slate-terminal"
         | "clean-slate-documents"
+        | "clean-slate-settings"
         | "clean-slate-nsh" => clean_slate_sdk_build::BuildStd::CoreAlloc,
         _ => clean_slate_sdk_build::BuildStd::Core,
     }
@@ -3047,7 +3048,7 @@ fn build_native(build: clean_slate_sdk_build::NativeBuild<'_>) -> Result<(), Xta
 }
 
 /// The desktop images the system image embeds for its desktop rows.
-const DESKTOP_USERSPACE_BINS: [(&str, &str); 7] = [
+const DESKTOP_USERSPACE_BINS: [(&str, &str); 8] = [
     ("clean-slate-compositor", "clean-slate-compositor-userspace"),
     (
         "clean-slate-desktop-shell",
@@ -3057,6 +3058,7 @@ const DESKTOP_USERSPACE_BINS: [(&str, &str); 7] = [
     ("clean-slate-terminal", "clean-slate-terminal-userspace"),
     ("clean-slate-monitor", "clean-slate-monitor-userspace"),
     ("clean-slate-documents", "clean-slate-documents-userspace"),
+    ("clean-slate-settings", "clean-slate-settings-userspace"),
     ("clean-slate-nsh", "clean-slate-nsh-userspace"),
 ];
 

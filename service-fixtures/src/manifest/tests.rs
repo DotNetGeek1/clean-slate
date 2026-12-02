@@ -7,8 +7,9 @@ use crate::STORAGE_SERVICE_MODE_PERSISTENCE;
 use crate::{
     AUDIT_SERVICE_ID, COMPOSITOR_SERVICE_ID, CONSOLE_SERVICE_ID, DESKTOP_SHELL_SERVICE_ID,
     DOCUMENTS_SERVICE_ID, MONITOR_SERVICE_ID, NETWORK_SERVICE_ID, NETWORK_SERVICE_MODE_ACCEPTANCE,
-    PLAYGROUND_SERVICE_ID, STORAGE_SERVICE_ID, STORAGE_SERVICE_MODE_OBJECT_SERVICE,
-    SYSTEM_SHELL_SERVICE_ID, TERMINAL_SERVICE_ID, TERMINAL_SHELL_SERVICE_ID,
+    PLAYGROUND_SERVICE_ID, SETTINGS_APPLY_SERVICE_ID, SETTINGS_SERVICE_ID, STORAGE_SERVICE_ID,
+    STORAGE_SERVICE_MODE_OBJECT_SERVICE, SYSTEM_SHELL_SERVICE_ID, TERMINAL_SERVICE_ID,
+    TERMINAL_SHELL_SERVICE_ID,
 };
 use clean_slate_capability::{HOLDER_SLOT_QUOTA, MAX_SLOT_ALLOWANCE};
 use clean_slate_graphics::limits::MAX_REGISTERED_BUFFERS;
@@ -102,6 +103,8 @@ fn the_native_apps_have_a_heap_and_nothing_else_does() {
             SYSTEM_SHELL_SERVICE_ID,
             TERMINAL_SHELL_SERVICE_ID,
             DOCUMENTS_SERVICE_ID,
+            SETTINGS_SERVICE_ID,
+            SETTINGS_APPLY_SERVICE_ID,
         ]
         .contains(&spec.id);
         if app {
@@ -1005,6 +1008,160 @@ fn the_documents_row_is_an_on_request_rail_app_with_only_its_folder() {
         Grant::HomeDirectory,
         ServiceImage::Documents
     ));
+}
+
+/// The default desktop with the Settings rows (#473) after its own: valid as a manifest. No
+/// shipped manifest runs them yet: init's `SERVICE_SLOTS` and the kernel's
+/// `SERVICE_REGISTRY_CAPACITY` hold twelve rows, which the default desktop already has.
+fn with_settings() -> Vec<ServiceSpec> {
+    let mut rows = SYSTEM_TERMINAL_DESKTOP_MANIFEST.to_vec();
+    rows.extend([SETTINGS_SERVICE_SPEC, SETTINGS_APPLY_SERVICE_SPEC]);
+    rows
+}
+
+/// #473: the Settings app is a rail app holding the settings right, its console and its own
+/// state directory; its boot row reads that directory read-only and holds the same graphics
+/// rights. Neither has network, home or Documents.
+#[test]
+fn the_settings_rows_hold_their_controls_and_one_directory() {
+    let rows = with_settings();
+    assert_eq!(validate_manifest(&rows), Ok(()));
+    assert_eq!(
+        *find_service(&rows, SETTINGS_SERVICE_ID).unwrap(),
+        SETTINGS_SERVICE_SPEC
+    );
+    assert_eq!(
+        find_launchable(&rows, b"settings").map(|spec| spec.id),
+        Some(SETTINGS_SERVICE_ID)
+    );
+    assert!(find_service(SYSTEM_TERMINAL_DESKTOP_MANIFEST, SETTINGS_SERVICE_ID).is_none());
+    let settings = SETTINGS_SERVICE_SPEC;
+    assert_eq!(settings.image, ServiceImage::Settings);
+    assert!(settings.image.is_desktop());
+    assert_eq!(settings.launch_name, Some("settings"));
+    assert_eq!(settings.name(), "settings");
+    assert_eq!(settings.start, Start::OnRequest);
+    assert_eq!(
+        settings.grants,
+        [
+            Grant::Console,
+            Grant::GraphicsAppRole,
+            Grant::GraphicsSettings,
+            Grant::AppState,
+        ]
+    );
+    assert_eq!(
+        settings.app_state_directory(),
+        Some(SETTINGS_STATE_DIRECTORY_ID)
+    );
+    let apply = SETTINGS_APPLY_SERVICE_SPEC;
+    assert_eq!(apply.image, ServiceImage::Settings);
+    assert_eq!(apply.launch_name, None);
+    assert_eq!(apply.name(), "settings-apply");
+    assert_eq!(apply.start, Start::AtBoot);
+    assert_eq!(
+        apply.grants,
+        [
+            Grant::Console,
+            Grant::GraphicsAppRole,
+            Grant::GraphicsSettings,
+            Grant::SettingsReader,
+        ]
+    );
+    assert_eq!(apply.app_state_directory(), None, "no state of its own");
+    for row in [settings, apply] {
+        assert!(!row.is_network_client());
+        assert!(!row.grants(Grant::HomeDirectory));
+        assert!(!row.grants(Grant::DocumentsDirectory));
+        assert!(!row.grants(Grant::LedgerReader));
+        assert!(row.depends_on.contains(&STORAGE_SERVICE_ID));
+        assert!(row.depends_on.contains(&COMPOSITOR_SERVICE_ID));
+    }
+}
+
+#[test]
+fn only_the_settings_image_holds_the_settings_grants_and_in_order() {
+    for image in [
+        ServiceImage::Playground,
+        ServiceImage::Terminal,
+        ServiceImage::Monitor,
+        ServiceImage::Documents,
+        ServiceImage::DesktopShell,
+        ServiceImage::Compositor,
+        ServiceImage::NativeShell,
+    ] {
+        assert!(!grant_supported_by_image(Grant::GraphicsSettings, image));
+        assert!(!grant_supported_by_image(Grant::SettingsReader, image));
+    }
+    assert!(grant_supported_by_image(
+        Grant::GraphicsSettings,
+        ServiceImage::Settings
+    ));
+    let base = SYSTEM_TERMINAL_DESKTOP_MANIFEST;
+    let check = |row: ServiceSpec| {
+        let mut rows = base.to_vec();
+        rows.push(row);
+        validate_manifest(&rows)
+    };
+    let at = base.len();
+    assert_eq!(check(SETTINGS_SERVICE_SPEC), Ok(()));
+    let at_apply = {
+        let mut rows = base.to_vec();
+        rows.push(SETTINGS_SERVICE_SPEC);
+        rows.push(SETTINGS_APPLY_SERVICE_SPEC);
+        validate_manifest(&rows)
+    };
+    assert_eq!(at_apply, Ok(()));
+    // The right rides on the app role, which must come first.
+    assert_eq!(
+        check(ServiceSpec {
+            grants: &[
+                Grant::Console,
+                Grant::GraphicsSettings,
+                Grant::GraphicsAppRole
+            ],
+            ..SETTINGS_SERVICE_SPEC
+        }),
+        Err(ManifestError::GraphicsSettingsWithoutAppRole { row: at })
+    );
+    // The reader takes the page's directory fields: no state of its own, no folder.
+    for grants in [
+        &[
+            Grant::Console,
+            Grant::GraphicsAppRole,
+            Grant::SettingsReader,
+            Grant::AppState,
+        ][..],
+        &[
+            Grant::Console,
+            Grant::GraphicsAppRole,
+            Grant::DocumentsDirectory,
+            Grant::SettingsReader,
+        ],
+    ] {
+        assert_eq!(
+            check(ServiceSpec {
+                grants,
+                ..SETTINGS_APPLY_SERVICE_SPEC
+            }),
+            Err(ManifestError::SettingsReaderWithDirectory { row: at })
+        );
+    }
+    // And it reads through the object service.
+    assert_eq!(
+        check(ServiceSpec {
+            depends_on: &[COMPOSITOR_SERVICE_ID],
+            ..SETTINGS_APPLY_SERVICE_SPEC
+        }),
+        Err(ManifestError::DirectoryWithoutStorageDependency { row: at })
+    );
+    assert_eq!(
+        check(ServiceSpec {
+            image: ServiceImage::Documents,
+            ..SETTINGS_SERVICE_SPEC
+        }),
+        Err(ManifestError::GrantNotSupportedByImage { row: at })
+    );
 }
 
 #[test]

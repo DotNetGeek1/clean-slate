@@ -80,6 +80,7 @@ impl LinuxGrants {
                 | Grant::InputSeat
                 | Grant::GraphicsShellRole
                 | Grant::GraphicsAppRole
+                | Grant::GraphicsSettings
                 | Grant::ConsoleService
                 | Grant::ConsoleFrontEnd
                 | Grant::LauncherClient
@@ -91,6 +92,7 @@ impl LinuxGrants {
                 | Grant::HomeDirectory
                 | Grant::DocumentsDirectory
                 | Grant::AppState
+                | Grant::SettingsReader
                 | Grant::LedgerService
                 | Grant::LedgerReader => {
                     return Err("system shell: native grant on a Linux row");
