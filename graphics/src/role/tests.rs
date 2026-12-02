@@ -6,7 +6,7 @@
 use crate::protocol::ProtocolError;
 use crate::role::{
     validate_parent, validate_role, Layer, ParentRef, RoleGrant, SurfaceRole, GFX_CONNECT_BIT,
-    GFX_OVERLAY_BIT, GFX_SHELL_BIT,
+    GFX_OVERLAY_BIT, GFX_SETTINGS_BIT, GFX_SHELL_BIT,
 };
 
 const ROLE_BITS: u32 = GFX_CONNECT_BIT | GFX_SHELL_BIT | GFX_OVERLAY_BIT;
@@ -42,11 +42,13 @@ fn rights_bit_mirrors_have_frozen_values() {
     assert_eq!(GFX_CONNECT_BIT, 1 << 14);
     assert_eq!(GFX_SHELL_BIT, 1 << 15);
     assert_eq!(GFX_OVERLAY_BIT, 1 << 16);
+    assert_eq!(GFX_SETTINGS_BIT, 1 << 1);
 }
 
 #[test]
 fn grant_ignores_every_non_role_bit() {
-    let noise = !ROLE_BITS;
+    // `GFX_SETTINGS` (#473) is read too; it is checked on its own below.
+    let noise = !(ROLE_BITS | GFX_SETTINGS_BIT);
     assert_eq!(grant(noise), grant(0));
     for bits in role_bit_combinations() {
         assert_eq!(grant(bits | noise), grant(bits));
@@ -55,6 +57,20 @@ fn grant_ignores_every_non_role_bit() {
     assert!(!empty.can_connect());
     assert!(!empty.has_shell());
     assert!(!empty.has_overlay());
+    assert!(!empty.has_settings());
+}
+
+#[test]
+fn the_settings_bit_is_read_alone_and_adds_no_role() {
+    assert!(grant(GFX_SETTINGS_BIT).has_settings());
+    assert!(!grant(!GFX_SETTINGS_BIT).has_settings());
+    for bits in role_bit_combinations() {
+        let with = grant(bits | GFX_SETTINGS_BIT);
+        assert!(with.has_settings());
+        for role in ALL_ROLES {
+            assert_eq!(validate_role(role, with), validate_role(role, grant(bits)));
+        }
+    }
 }
 
 #[test]

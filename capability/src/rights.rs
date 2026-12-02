@@ -75,6 +75,12 @@ impl Rights {
     /// per-app summaries of file and network access and refusals, and nothing else. No raw
     /// audit stream comes with it. Only a manifest row's `Grant::LedgerReader` grants it.
     pub const LEDGER_READ: Self = Self(1 << 30);
+    /// On the graphics port, beside `GFX_CONNECT` (#473): change the keyboard layout and the
+    /// display mode, and list the display's modes. It is the `WRITE` bit, which means nothing
+    /// else on a `Graphics` capability, as `READ` and `WRITE` have their own meaning on the
+    /// console; so it costs no new bit. Only a manifest row's `Grant::GraphicsSettings`
+    /// grants it; it adds no surface role.
+    pub const GFX_SETTINGS: Self = Self::WRITE;
 
     const ALL_KNOWN: u32 = (1 << 0)
         | (1 << 1)
@@ -196,6 +202,7 @@ impl Rights {
                     | Self::GFX_SHELL.0
                     | Self::GFX_OVERLAY.0
                     | Self::GFX_SERVE.0
+                    | Self::GFX_SETTINGS.0
                     | Self::DELEGATE.0
                     | Self::REVOKE.0,
             ),
@@ -240,9 +247,10 @@ impl Rights {
     /// delegated child (prevents laundering role authority through delegation).
     pub const fn root_only_for(class: ResourceClass) -> Self {
         match class {
-            ResourceClass::Graphics => {
-                Self(Self::GFX_SHELL.0 | Self::GFX_OVERLAY.0 | Self::GFX_SERVE.0)
-            }
+            // `GFX_SETTINGS` (#473) comes only from a manifest row, like the shell's right.
+            ResourceClass::Graphics => Self(
+                Self::GFX_SHELL.0 | Self::GFX_OVERLAY.0 | Self::GFX_SERVE.0 | Self::GFX_SETTINGS.0,
+            ),
             // A delegated shared buffer is read-only and cannot be passed on or revoked.
             ResourceClass::SharedBuffer => Self(Self::WRITE.0 | Self::DELEGATE.0 | Self::REVOKE.0),
             // Raw NIC authority is granted by the kernel to the live network service only.

@@ -6,7 +6,7 @@ use crate::input::{
     AxisValue120, KeyState, KeyUsage, Modifiers, PointerButton, TextRun, TEXT_RUN_MAX_BYTES,
 };
 use crate::limits::MAX_TITLE_BYTES;
-use crate::mode::{DisplayMode, OutputInfo};
+use crate::mode::{DisplayMode, ModeEntry, OutputInfo};
 use crate::pixel::PixelFormat;
 use crate::window::{DecorationMode, WindowHandle, WindowStates, WindowTitle};
 
@@ -165,6 +165,15 @@ pub enum Event {
         offset: u32,
         chunk: ClipboardChunk,
     },
+    // ---- display settings (#473) ------------------------------------------------------------
+    /// `DisplayModeOffered` (0x8801, `OUTPUT_EVENTS`, #473): entry `index` of the `count`
+    /// modes the output offers, answering `ListDisplayModes` and quoting its tag.
+    DisplayModeOffered {
+        index: u8,
+        count: u8,
+        entry: ModeEntry,
+    },
+    // ---- end display settings (#473) --------------------------------------------------------
 }
 
 impl Event {
@@ -201,6 +210,7 @@ impl Event {
             Self::ClipboardRequest { .. } => OP_CLIPBOARD_REQUEST,
             Self::ClipboardPaste { .. } => OP_CLIPBOARD_PASTE,
             Self::ClipboardData { .. } => OP_CLIPBOARD_DATA,
+            Self::DisplayModeOffered { .. } => OP_DISPLAY_MODE_OFFERED,
         }
     }
 
@@ -218,6 +228,13 @@ impl Event {
             }
             Self::OutputChanged { output } => {
                 Self::encode_output(&mut out, output)?;
+            }
+            Self::DisplayModeOffered {
+                index,
+                count,
+                entry,
+            } => {
+                super::settings::encode_offered(&mut out, index, count, entry)?;
             }
             Self::Error {
                 object,
@@ -512,6 +529,15 @@ impl Event {
             OP_OUTPUT_CHANGED => Self::OutputChanged {
                 output: Self::decode_output(bytes).map_err(|c| decode_error(c, bytes))?,
             },
+            OP_DISPLAY_MODE_OFFERED => {
+                let (index, count, entry) =
+                    super::settings::decode_offered(bytes).map_err(|c| decode_error(c, bytes))?;
+                Self::DisplayModeOffered {
+                    index,
+                    count,
+                    entry,
+                }
+            }
             OP_CLIPBOARD_REQUEST | OP_CLIPBOARD_PASTE | OP_CLIPBOARD_DATA => {
                 Self::decode_clipboard_body(opcode, bytes).map_err(|c| decode_error(c, bytes))?
             }

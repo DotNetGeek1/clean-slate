@@ -8,6 +8,10 @@ pub const GFX_CONNECT_BIT: u32 = 1 << 14;
 pub const GFX_SHELL_BIT: u32 = 1 << 15;
 /// Mirror of `clean_slate_capability::Rights::GFX_OVERLAY`.
 pub const GFX_OVERLAY_BIT: u32 = 1 << 16;
+/// Mirror of `clean_slate_capability::Rights::GFX_SETTINGS` (#473), the `WRITE` bit on a
+/// `Graphics` capability: set the keyboard layout and the display mode, and list the display's
+/// modes.
+pub const GFX_SETTINGS_BIT: u32 = 1 << 1;
 
 /// Role authority derived only from the raw rights bits the port envelope reports for the
 /// caller's `Graphics` capability (planned, #200); never from request fields.
@@ -16,15 +20,17 @@ pub struct RoleGrant {
     connect: bool,
     shell: bool,
     overlay: bool,
+    settings: bool,
 }
 
 impl RoleGrant {
-    /// Bits other than the three role bits are ignored.
+    /// Bits other than the three role bits and `GFX_SETTINGS` are ignored.
     pub const fn from_rights_bits(bits: u32) -> Self {
         Self {
             connect: bits & GFX_CONNECT_BIT != 0,
             shell: bits & GFX_SHELL_BIT != 0,
             overlay: bits & GFX_OVERLAY_BIT != 0,
+            settings: bits & GFX_SETTINGS_BIT != 0,
         }
     }
 
@@ -38,6 +44,12 @@ impl RoleGrant {
 
     pub const fn has_overlay(self) -> bool {
         self.overlay
+    }
+
+    /// `GFX_SETTINGS` (#473): the Settings app's right to change the keyboard layout and the
+    /// display mode. It adds no surface role.
+    pub const fn has_settings(self) -> bool {
+        self.settings
     }
 }
 

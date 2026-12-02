@@ -439,6 +439,7 @@ fn m10_valid_for_masks_exact() {
             .union(Rights::GFX_SHELL)
             .union(Rights::GFX_OVERLAY)
             .union(Rights::GFX_SERVE)
+            .union(Rights::GFX_SETTINGS)
             .union(Rights::DELEGATE)
             .union(Rights::REVOKE)
     );

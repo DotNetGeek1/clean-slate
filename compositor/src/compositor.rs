@@ -726,8 +726,10 @@ impl<P: WindowPolicy> Compositor<P> {
                 {
                     return Err(ProtocolError::UnsupportedFeature);
                 }
-                // Authority comes only from the envelope's rights: the shell's `GFX_SHELL`.
-                if !RoleGrant::from_rights_bits(envelope.rights).has_shell() {
+                // Authority comes only from the envelope's rights: the shell's `GFX_SHELL`, or
+                // the Settings app's `GFX_SETTINGS` (#473).
+                let grant = RoleGrant::from_rights_bits(envelope.rights);
+                if !grant.has_shell() && !grant.has_settings() {
                     return Err(ProtocolError::NotPermitted);
                 }
                 // The next key looks the new table up; nothing already sent changes, but a
@@ -739,6 +741,12 @@ impl<P: WindowPolicy> Compositor<P> {
             }
             Request::SetComposition { surface, mode } => {
                 return self.set_composition(slot, envelope.connection, surface, mode);
+            }
+            Request::ListDisplayModes => {
+                return self.list_display_modes(slot, tag, envelope, io.display);
+            }
+            Request::SetDisplayMode { width, height } => {
+                return self.set_display_mode(slot, envelope, io.display, width, height);
             }
             _ => {}
         }
@@ -994,7 +1002,9 @@ impl<P: WindowPolicy> Compositor<P> {
             | Request::SetKeyboardLayout { .. }
             | Request::SetComposition { .. }
             | Request::ClipboardOffer { .. }
-            | Request::ClipboardOfferData { .. } => Ok(()),
+            | Request::ClipboardOfferData { .. }
+            | Request::ListDisplayModes
+            | Request::SetDisplayMode { .. } => Ok(()),
             Request::AckConfigure { window, serial } => {
                 client.objects.window_mut(window)?.configure.ack(serial)?;
                 resend_wanted(client, window);

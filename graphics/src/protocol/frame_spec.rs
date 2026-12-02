@@ -170,6 +170,17 @@ pub static REQUEST_SPECS: &[OpcodeSpec] = &[
         object: ObjectRule::MustBeZero,
         pads: &[(21, 24)],
     },
+    // Display settings (#473).
+    OpcodeSpec {
+        opcode: super::OP_LIST_DISPLAY_MODES,
+        object: ObjectRule::MustBeZero,
+        pads: &[(12, 64)],
+    },
+    OpcodeSpec {
+        opcode: super::OP_SET_DISPLAY_MODE,
+        object: ObjectRule::MustBeZero,
+        pads: &[(20, 64)],
+    },
 ];
 
 /// Event opcode layout (§3.3).
@@ -328,6 +339,12 @@ pub static EVENT_SPECS: &[OpcodeSpec] = &[
         opcode: super::OP_CLIPBOARD_DATA,
         object: ObjectRule::MustBeZero,
         pads: &[(21, 24)],
+    },
+    // Display settings (#473).
+    OpcodeSpec {
+        opcode: super::OP_DISPLAY_MODE_OFFERED,
+        object: ObjectRule::MustBeZero,
+        pads: &[(15, 16), (24, 64)],
     },
 ];
 
