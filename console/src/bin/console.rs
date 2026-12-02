@@ -7,8 +7,9 @@
 //! `WORK_SET` `WAIT` until a request or notice arrives or its next health report is due, and
 //! drains the port. Its row declares a liveness period (#376): the loop reports health once a
 //! second, so a loop that stops turning stops reporting and init ends the instance. On the stop
-//! notice (#374) it drains once more, writes out partial lines and exits. A startup step that
-//! fails is a `FAIL` line and `ud2`, which init's restart policy handles like any other fault.
+//! notice (#374) it drains once more, writes out every partial line and exits. A startup step
+//! that fails is a `FAIL` line and `ud2`, which init's restart policy handles like any other
+//! fault.
 
 #![no_std]
 #![no_main]
@@ -182,8 +183,9 @@ pub extern "C" fn _start() -> ! {
                 Err(_) => fail(console, b"[CONS] FAIL port RECV refused"),
             }
         }
-        // Drained: hand committed serial input to the waiting reads, and show partial lines,
-        // such as a prompt, before sleeping.
+        // Drained: hand committed serial input to the waiting reads, and show the partial lines
+        // of writers whose reads wait before sleeping (#526: no other partial line, so a long
+        // write sent as several frames is not split by a drain between them).
         core.pump_input(&mut port, &mut input);
         // Once a boot: typed input reached a reader through the service, not the kernel.
         if !input_reported && core.stats().serial_input_bytes > 0 {
@@ -192,8 +194,9 @@ pub extern "C" fn _start() -> ! {
         }
         core.idle(&mut device);
         if stopping {
-            // #374: the drain above wrote every line it was handed, and `idle` the partial
-            // ones, so nothing a writer sent is lost.
+            // #374: the drain above wrote every line it was handed, and `show_partials` writes
+            // the partial ones, so nothing a writer sent is lost.
+            core.show_partials(&mut device);
             let _ = console.send(&mut Kernel, b"[CONS] stopped");
             process::exit();
         }
