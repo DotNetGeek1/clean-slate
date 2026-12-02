@@ -31,7 +31,8 @@
 //! kernel applies it as it does a program-table row's.
 
 use clean_slate_native_abi::apps::{
-    InstallRecord, RecordError, INSTALLABLE_GRANTS, INSTALL_RECORD_BYTES,
+    reserved_app_name, same_app_name, InstallRecord, RecordError, INSTALLABLE_GRANTS,
+    INSTALL_RECORD_BYTES,
 };
 use clean_slate_native_abi::spawn::{SpawnGrants, PROGRAM_LAUNCH_PAGE_ADDRESS};
 use clean_slate_package::{GrantId, Package, PackageError, MAX_SEGMENTS};
@@ -178,9 +179,12 @@ pub(crate) fn check_install<'a>(
     }
     // Built-ins are found first by exact name; one that differs only in case is refused too,
     // so an installed app can never pass for a program-table program.
-    if NATIVE_PROGRAMS
-        .iter()
-        .any(|program| program.name.as_bytes().eq_ignore_ascii_case(name))
+    // The installer's reserved names (#447) are refused here too, so a record written past
+    // the installer cannot take one.
+    if reserved_app_name(name)
+        || NATIVE_PROGRAMS
+            .iter()
+            .any(|program| same_app_name(program.name.as_bytes(), name))
     {
         return Err(PackageRefusal::NameClash);
     }
@@ -193,7 +197,7 @@ pub(crate) fn check_install<'a>(
         if other.program == record.program {
             return Err(PackageRefusal::ProgramShared);
         }
-        if other.name().eq_ignore_ascii_case(name) {
+        if same_app_name(other.name(), name) {
             return Err(PackageRefusal::NameClash);
         }
     }
