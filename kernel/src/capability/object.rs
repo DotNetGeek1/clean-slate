@@ -800,6 +800,60 @@ pub(crate) fn object_queue_submit_under(
     Ok(request_id)
 }
 
+/// #446: submits a read of `len` bytes at `offset` of the apps directory's table or one of its
+/// entries, for the kernel's package loader (`service::package_launch`) starting an installed
+/// app for `client`, the caller of syscall 30. No capability of the client authorises it: the
+/// kernel reads the directory itself, and nothing but these two ids can be named. The slot is
+/// the client's, so the client's teardown reclaims it.
+#[cfg(clean_slate_native_spawn)]
+pub(crate) fn apps_read_submit(
+    client: HolderId,
+    object_id: u64,
+    offset: u64,
+    len: usize,
+) -> Result<u64, SyscallQueueError> {
+    use clean_slate_native_abi::apps::APPS_DIRECTORY_ID;
+    if object_id != APPS_DIRECTORY_ID && !directory::is_entry_of(APPS_DIRECTORY_ID, object_id) {
+        return Err(SyscallQueueError::InvalidRequest);
+    }
+    let ask = [0u8; OBJECT_MAX_PAYLOAD_BYTES];
+    let request_id = queue_mut().submit_at(
+        client,
+        OBJECT_OP_READ_AT,
+        object_id,
+        clean_slate_service_fixtures::OBJECT_EPOCH_UNBOUND,
+        offset,
+        ask.get(..len).ok_or(SyscallQueueError::PayloadTooLarge)?,
+    )?;
+    set_request_origin(request_id, client, OBJECT_NO_DIRECTORY);
+    Ok(request_id)
+}
+
+/// #446: polls a read [`apps_read_submit`] queued for `client`.
+#[cfg(clean_slate_native_spawn)]
+pub(crate) fn apps_read_poll(
+    client: HolderId,
+    request_id: u64,
+    out: &mut [u8],
+) -> Result<u64, SyscallQueueError> {
+    queue_mut().poll(client, request_id, out)
+}
+
+/// #446: whether a live process holds the storage service's role, so a request queued now
+/// will be served.
+#[cfg(clean_slate_native_spawn)]
+pub(crate) fn object_service_available() -> bool {
+    let role = ResourceRef::object(OBJECT_SERVICE_ROLE_ID);
+    with_capability_space(|table| {
+        (0..table.capacity()).any(|slot| {
+            let record = table.record_at(slot);
+            record.state == CapabilityState::Live
+                && record.resource == role
+                && record.rights.contains(Rights::INSPECT)
+        })
+    })
+}
+
 /// Object request slots not yet released by their client.
 #[cfg(feature = "m9-userspace-self-test")]
 pub(crate) fn object_queue_occupied_slots() -> usize {

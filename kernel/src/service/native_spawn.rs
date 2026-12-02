@@ -18,6 +18,15 @@
 //! program a process is: the number comes from the program-table entry the kernel launched,
 //! never from the caller or the child.
 //!
+//! Installed apps (#446): a name the program table does not have is looked up in the apps
+//! directory (`clean_slate_native_abi::apps`). The kernel reads the app's entry through the
+//! storage service itself, checks it (`super::package_launch::check_entry`) and starts it with
+//! the grants its package's manifest asks for, each of which the installer must have allowed;
+//! a grant it did not allow refuses the start and is audited ([`package_refusal_event`]). The
+//! caller still needs the spawn grant, but an installed app's grants are not the caller's to
+//! pass on. Its program number is the one the installer recorded, above the program table's,
+//! and the name the kernel reports for it is its manifest's.
+//!
 //! Lifetimes: a child's end (exit trap, fault, or `STOP`) is recorded for its parent, which
 //! reads it once with `WAIT`. When any process is torn down, every child it started that is
 //! still running is torn down after it, with their children ([`teardown_children_of`]), and
@@ -121,6 +130,48 @@ pub(crate) fn refusal_event(
     .with_count(usize::try_from(missing.bits()).unwrap_or(usize::MAX))
 }
 
+/// #446: the audit record of an installed app refused because its manifest asks for grants the
+/// installer did not allow. The shape of [`refusal_event`] (the caller asked, its own process
+/// is the resource, [`PolicyRefusal::GrantNotHeld`]), with `count` the package grant id bits
+/// (`clean_slate_package::GrantId`) that were not allowed and `handle` the app word the package
+/// would have run as (the caller's row and the package's program number), which names the
+/// package. A spawn delegation refusal's `handle` is 0.
+pub(crate) fn package_refusal_event(
+    caller: u64,
+    caller_generation: u32,
+    package_app: u64,
+    missing: u64,
+) -> AuditEvent {
+    let mut event = refusal_event(caller, caller_generation, SpawnGrants::empty())
+        .with_count(usize::try_from(missing).unwrap_or(usize::MAX));
+    event.handle = package_app;
+    event
+}
+
+/// A program's name as the kernel reports it (#446): its table name, or its package's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ProgramName {
+    bytes: [u8; PROGRAM_NAME_MAX],
+    len: u8,
+}
+
+impl ProgramName {
+    /// `name`, cut at [`PROGRAM_NAME_MAX`] bytes.
+    pub(crate) fn new(name: &[u8]) -> Self {
+        let len = name.len().min(PROGRAM_NAME_MAX);
+        let mut bytes = [0; PROGRAM_NAME_MAX];
+        bytes[..len].copy_from_slice(&name[..len]);
+        Self {
+            bytes,
+            len: len as u8,
+        }
+    }
+
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..usize::from(self.len)]
+    }
+}
+
 /// The audit record of a started program (#478), like a service's launch record: the kernel
 /// granting the child process its launch, with the child's app word (its row and program) in
 /// `handle`, which a launch names no capability with. The audit service maps the child's pid to
@@ -158,6 +209,8 @@ pub(crate) struct ChildRecord<W> {
     /// The child's app word: the manifest row it counts as (its root ancestor's) and its own
     /// program number (#478).
     pub(crate) app: u64,
+    /// The name the program was started by: its table entry's or its package manifest's.
+    pub(crate) name: ProgramName,
     pub(crate) status: ChildStatus,
     pub(crate) wake: Option<(W, u32)>,
 }
@@ -194,12 +247,33 @@ impl<W: Copy> ChildTable<W> {
         self.slots.iter().any(Option::is_none)
     }
 
+    /// #446: whether a running program has number `program` under another name than `name`,
+    /// or `name` under another number, so one number names one program among those running.
+    pub(crate) fn program_in_use(&self, program: u16, name: &[u8]) -> bool {
+        self.slots.iter().flatten().any(|record| {
+            record.status == ChildStatus::Running
+                && ((app_program(record.app) == program) != (record.name.as_bytes() == name))
+        })
+    }
+
+    #[cfg(test)]
     pub(crate) fn insert(
         &mut self,
         parent: u64,
         pid: u64,
         grants: SpawnGrants,
         app: u64,
+    ) -> Result<ChildHandle, TableError> {
+        self.insert_named(parent, pid, grants, app, b"")
+    }
+
+    pub(crate) fn insert_named(
+        &mut self,
+        parent: u64,
+        pid: u64,
+        grants: SpawnGrants,
+        app: u64,
+        name: &[u8],
     ) -> Result<ChildHandle, TableError> {
         let slot = self
             .slots
@@ -217,6 +291,7 @@ impl<W: Copy> ChildTable<W> {
             handle,
             grants,
             app,
+            name: ProgramName::new(name),
             status: ChildStatus::Running,
             wake: None,
         });
@@ -476,7 +551,7 @@ mod kernel {
         request.is_well_formed().then_some(request)
     }
 
-    fn start(frame: &SyscallContext, caller: u64) -> u64 {
+    fn start(frame: &mut SyscallContext, caller: u64) -> u64 {
         let Some(requested) = SpawnGrants::from_bits(frame.r9) else {
             return STATUS_EINVAL;
         };
@@ -506,44 +581,21 @@ mod kernel {
             };
         }
         let Some(program) = find_program(request.name()) else {
-            return STATUS_ENOENT;
+            // #446: not in the program table; an installed app of that name, if any.
+            return start_package(frame, caller, app, &request);
         };
         if !with_children(|children| children.has_room()) {
             return STATUS_EAGAIN;
         }
-        let allocator = match service_lifecycle_syscall_allocator_mut().as_mut() {
-            Some(allocator) => allocator,
-            None => return STATUS_EAGAIN,
+        let child = Child {
+            name: program.name.as_bytes(),
+            grants: requested,
+            app: child_app_for(app, program.id),
+            memory_pages: program.memory_pages,
+            image: Image::Table(program),
         };
-        let child = child_app_for(app, program.id);
-        let launched = launch(allocator, program, requested, request.argv(), child);
-        let pid = match launched {
-            Ok(pid) => pid,
-            Err(message) => {
-                set_starting(None);
-                kernel_log_fmt(format_args!(
-                    "[SPWN] start failed parent={caller} program={} err={message}\n",
-                    program.name
-                ));
-                return STATUS_EAGAIN;
-            }
-        };
-        let (instance_grants, count) = instance_grants_for(requested);
-        let controller = unsafe { service_lifecycle_controller_mut() };
-        // Grants under the row (its policy); then the child's own app word, which replaces the
-        // row the network client grant attributed, for a child with or without that grant.
-        let granted = controller
-            .apply_child_grants(pid, app_row(app), &instance_grants[..count])
-            .and_then(|()| crate::service::net_app::attribute(pid, child));
-        let inserted = granted.and_then(|()| {
-            with_children(|children| children.insert(caller, pid, requested, child))
-                .map_err(|_| "child table full")
-        });
-        set_starting(None);
-        match inserted {
-            Ok(handle) => {
-                // Recorded once the table knows the child, so the record names its program.
-                crate::capability::audit::record(launch_event(pid, child));
+        match start_child(caller, app, &child, request.argv()) {
+            Ok((handle, pid, _)) => {
                 kernel_log_fmt(format_args!(
                     "[SPWN] start program={} pid={pid} parent={caller} grants={:#x}\n",
                     program.name,
@@ -551,10 +603,165 @@ mod kernel {
                 ));
                 handle.raw()
             }
+            Err(status) => status,
+        }
+    }
+
+    /// #446: starts the installed app the caller named, with the grants its package's manifest
+    /// asks for (capped by what the installer allowed), not the grants the caller passed: an
+    /// installed app's authority is decided when it is installed. The caller still needs the
+    /// spawn grant, and what it named was checked as for any start.
+    fn start_package(
+        frame: &mut SyscallContext,
+        caller: u64,
+        app: u64,
+        request: &StartRequest,
+    ) -> u64 {
+        use crate::service::package_launch::{load_entry, release_entry, Loaded};
+
+        if !with_children(|children| children.has_room()) {
+            return STATUS_EAGAIN;
+        }
+        let name = core::str::from_utf8(request.name()).unwrap_or("?");
+        let entry = match load_entry(frame, caller, request.name()) {
+            Loaded::Entry(entry) => entry,
+            Loaded::NotInstalled => return STATUS_ENOENT,
+            Loaded::Busy => return STATUS_EAGAIN,
+            Loaded::Unreadable(why) => {
+                kernel_log_fmt(format_args!(
+                    "[SPWN] package refused parent={caller} package={name} reason=unreadable ({why})\n"
+                ));
+                return STATUS_EINVAL;
+            }
+        };
+        let status = start_checked_package(caller, app, request, name, entry);
+        release_entry(caller);
+        status
+    }
+
+    fn start_checked_package(
+        caller: u64,
+        app: u64,
+        request: &StartRequest,
+        name: &str,
+        entry: &[u8],
+    ) -> u64 {
+        use crate::service::package_launch::{check_entry, grant_bits_of, PackageRefusal};
+
+        let checked = check_entry(entry, request.name(), |program, name| {
+            with_children(|children| children.program_in_use(program, name))
+        });
+        let plan = match checked {
+            Ok(plan) => plan,
+            Err(refusal) => {
+                if let PackageRefusal::GrantNotAllowed { missing, program } = refusal {
+                    let generation = live_instance_generation(caller).map_or(0, |g| g.0);
+                    crate::capability::audit::record(package_refusal_event(
+                        caller,
+                        generation,
+                        child_app_for(app, program),
+                        missing,
+                    ));
+                }
+                kernel_log_fmt(format_args!(
+                    "[SPWN] package refused parent={caller} package={name} reason={} detail={refusal:?}\n",
+                    refusal.name()
+                ));
+                return match refusal {
+                    PackageRefusal::GrantNotAllowed { .. } => STATUS_EACCES,
+                    PackageRefusal::ProgramNumberInUse => STATUS_EAGAIN,
+                    _ => STATUS_EINVAL,
+                };
+            }
+        };
+        let child = Child {
+            name: plan.name.as_bytes(),
+            grants: plan.grants,
+            app: child_app_for(app, plan.program),
+            memory_pages: plan.heap_pages,
+            image: Image::Package(&plan),
+        };
+        match start_child(caller, app, &child, request.argv()) {
+            Ok((handle, pid, console)) => {
+                // What the child holds, compared with its manifest, as a row's launch is.
+                let held = with_children(|children| children.running_child(pid))
+                    .map_or(SpawnGrants::empty(), |(grants, _)| grants);
+                let matches = grant_bits_of(held) == plan.manifest_grants
+                    && console == held.contains(SpawnGrants::CONSOLE);
+                kernel_log_fmt(format_args!(
+                    "[SPWN] start package={} program={} pid={pid} parent={caller} grants={:#x} matches-manifest={}\n",
+                    plan.name,
+                    plan.program,
+                    held.bits(),
+                    u8::from(matches)
+                ));
+                handle.raw()
+            }
+            Err(status) => status,
+        }
+    }
+
+    /// What is being started: a program-table image or a checked package.
+    enum Image<'a> {
+        Table(&'static clean_slate_service_fixtures::native_programs::NativeProgram),
+        Package(&'a crate::service::package_launch::PackagePlan<'a>),
+    }
+
+    struct Child<'a> {
+        /// What the kernel reports the program as: its table name or its package's.
+        name: &'a [u8],
+        grants: SpawnGrants,
+        app: u64,
+        memory_pages: u64,
+        image: Image<'a>,
+    }
+
+    /// Launches `child` for `caller` (of app `app`), applies its grants and records it.
+    /// Returns its handle, pid and whether it was given the console line.
+    fn start_child(
+        caller: u64,
+        app: u64,
+        child: &Child<'_>,
+        argv: &[u8],
+    ) -> Result<(ChildHandle, u64, bool), u64> {
+        let name = core::str::from_utf8(child.name).unwrap_or("?");
+        let allocator = match service_lifecycle_syscall_allocator_mut().as_mut() {
+            Some(allocator) => allocator,
+            None => return Err(STATUS_EAGAIN),
+        };
+        let (pid, console) = match launch(allocator, child, argv) {
+            Ok(launched) => launched,
+            Err(message) => {
+                set_starting(None);
+                kernel_log_fmt(format_args!(
+                    "[SPWN] start failed parent={caller} program={name} err={message}\n"
+                ));
+                return Err(STATUS_EAGAIN);
+            }
+        };
+        let (instance_grants, count) = instance_grants_for(child.grants);
+        let controller = unsafe { service_lifecycle_controller_mut() };
+        // Grants under the row (its policy); then the child's own app word, which replaces the
+        // row the network client grant attributed, for a child with or without that grant.
+        let granted = controller
+            .apply_child_grants(pid, app_row(app), &instance_grants[..count])
+            .and_then(|()| crate::service::net_app::attribute(pid, child.app));
+        let inserted = granted.and_then(|()| {
+            with_children(|children| {
+                children.insert_named(caller, pid, child.grants, child.app, child.name)
+            })
+            .map_err(|_| "child table full")
+        });
+        set_starting(None);
+        match inserted {
+            Ok(handle) => {
+                // Recorded once the table knows the child, so the record names its program.
+                crate::capability::audit::record(launch_event(pid, child.app));
+                Ok((handle, pid, console))
+            }
             Err(message) => {
                 kernel_log_fmt(format_args!(
-                    "[SPWN] start failed parent={caller} program={} pid={pid} err={message}\n",
-                    program.name
+                    "[SPWN] start failed parent={caller} program={name} pid={pid} err={message}\n"
                 ));
                 let root = crate::mm::address_space::kernel_root_frame();
                 if teardown_process_by_id(allocator, root, pid, CHILD_TEARDOWN_STATUS, false)
@@ -562,53 +769,64 @@ mod kernel {
                 {
                     fatal_kernel_error("[SPWN] rollback of a half-granted child failed");
                 }
-                STATUS_EAGAIN
+                Err(STATUS_EAGAIN)
             }
         }
     }
 
     /// Maps the program, its stack and its launch page, and registers it Ready on a free
     /// scheduler slot. The console line capability is granted while the page is written, so
-    /// the child holds it before its first instruction.
+    /// the child holds it before its first instruction. Returns the pid and whether the
+    /// console line was granted.
     fn launch(
         allocator: &mut PageAllocator,
-        program: &'static clean_slate_service_fixtures::native_programs::NativeProgram,
-        grants: SpawnGrants,
+        child: &Child<'_>,
         argv: &[u8],
-        app: u64,
-    ) -> Result<u64, &'static str> {
+    ) -> Result<(u64, bool), &'static str> {
         let controller = unsafe { service_lifecycle_controller_mut() };
         let slot = controller.allocate_scheduler_slot()?;
         let kernel_stack_top =
             crate::service::control::ServiceLifecycleController::resolve_kernel_stack_top(slot)
                 .map_err(|_| "spawn scheduler slot exceeds task stack table")?;
-        let spawned = crate::service::spawn::launch_program(
-            allocator,
-            kernel_stack_top,
-            slot,
-            program,
-            |pid| {
-                // From here the child's records name it (#478), its console grant first.
-                set_starting(Some((pid, app)));
-                let console = if grants.contains(SpawnGrants::CONSOLE) {
-                    unsafe { crate::ipc::endpoint_table_mut() }
-                        .grant_console_capability_for_pid(pid)
-                        .map_err(|_| "child console grant failed")?
-                } else {
-                    PROGRAM_NO_CONSOLE
-                };
-                ProgramLaunchPage::new(pid, console, grants, argv)
-                    .ok_or("child argument block refused")
-            },
-        )?;
-        if program.memory_pages != 0 {
+        let (grants, app) = (child.grants, child.app);
+        let mut console_given = false;
+        let launch_page_for = |pid| {
+            // From here the child's records name it (#478), its console grant first.
+            set_starting(Some((pid, app)));
+            let console = if grants.contains(SpawnGrants::CONSOLE) {
+                unsafe { crate::ipc::endpoint_table_mut() }
+                    .grant_console_capability_for_pid(pid)
+                    .map_err(|_| "child console grant failed")?
+            } else {
+                PROGRAM_NO_CONSOLE
+            };
+            console_given = console != PROGRAM_NO_CONSOLE;
+            ProgramLaunchPage::new(pid, console, grants, argv).ok_or("child argument block refused")
+        };
+        let spawned = match child.image {
+            Image::Table(program) => crate::service::spawn::launch_program(
+                allocator,
+                kernel_stack_top,
+                slot,
+                program,
+                launch_page_for,
+            )?,
+            Image::Package(plan) => crate::service::spawn::launch_package_program(
+                allocator,
+                kernel_stack_top,
+                slot,
+                plan,
+                launch_page_for,
+            )?,
+        };
+        if child.memory_pages != 0 {
             let budget = live_instance_generation(spawned.pid)
                 .ok_or("child has no instance generation")
                 .and_then(|generation| {
                     crate::process::native_mem::set_budget(
                         spawned.pid,
                         generation,
-                        program.memory_pages,
+                        child.memory_pages,
                     )
                 });
             if let Err(message) = budget {
@@ -617,7 +835,7 @@ mod kernel {
                 return Err(message);
             }
         }
-        Ok(spawned.pid)
+        Ok((spawned.pid, console_given))
     }
 
     fn wait(frame: &SyscallContext, caller: u64) -> u64 {
@@ -697,6 +915,8 @@ mod kernel {
         allocator: &mut PageAllocator,
         kernel_root_frame: u64,
     ) {
+        // #446: an installed app `parent` was waiting to load is dropped with it.
+        crate::service::package_launch::forget_load_of(parent);
         let (ended, wake) = with_children(|children| {
             let ended = children.running_child(parent).map(|(_, app)| app);
             (ended, children.record_end(parent, ChildStatus::Stopped))
@@ -908,6 +1128,41 @@ mod tests {
             table.running_child(20),
             Some((SpawnGrants::CONSOLE, hostile))
         );
+    }
+
+    /// #446: among running programs one number names one program, and a refused package is
+    /// audited as the caller's refusal, naming the package by its app word.
+    #[test]
+    fn a_program_number_names_one_running_program() {
+        use clean_slate_native_abi::spawn::PROGRAM_BUILTIN_MAX;
+        let installed = PROGRAM_BUILTIN_MAX + 1;
+        let mut table = ChildTable::<u8>::new();
+        table
+            .insert_named(
+                10,
+                20,
+                SpawnGrants::CONSOLE,
+                child_app_for(0x5800, installed),
+                b"hellopkg",
+            )
+            .unwrap();
+        assert!(!table.program_in_use(installed, b"hellopkg"));
+        assert!(table.program_in_use(installed, b"other"));
+        assert!(table.program_in_use(installed + 1, b"hellopkg"));
+        assert!(!table.program_in_use(installed + 1, b"other"));
+        table.record_end(20, ChildStatus::Exited(0));
+        assert!(!table.program_in_use(installed, b"other"));
+        assert_eq!(ProgramName::new(&[b'a'; 40]).as_bytes(), &[b'a'; 32]);
+
+        let app = child_app_for(0x5800, installed);
+        let event = package_refusal_event(12, 3, app, 1 << 4);
+        assert_eq!(event.actor, HolderId(12));
+        assert_eq!(
+            event.outcome,
+            clean_slate_capability::AuditOutcome::refused(PolicyRefusal::GrantNotHeld)
+        );
+        assert_eq!((event.count, event.handle), (1 << 4, app));
+        assert_eq!(refusal_event(12, 3, SpawnGrants::SPAWN).handle, 0);
     }
 
     #[test]

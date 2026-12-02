@@ -1,14 +1,15 @@
 //! The `m10-spawn` lane's caller (`clean_slate_service_fixtures::spawn_probe`).
 
 use clean_slate_native_abi::spawn::{ChildStatus, SpawnGrants};
-use clean_slate_native_abi::status::STATUS_EACCES;
+use clean_slate_native_abi::status::{STATUS_EACCES, STATUS_EINVAL};
 use clean_slate_runtime::port::WorkSet;
 use clean_slate_runtime::process::{self, Child};
 use clean_slate_runtime::{Error, Syscalls};
 use clean_slate_service_fixtures::spawn_probe::{
-    SpawnProbeFailure, SpawnProbeStep, SPAWN_PROBE_CHECK_ORPHAN, SPAWN_PROBE_CHECK_REFUSED,
-    SPAWN_PROBE_CHECK_STEP, SPAWN_PROBE_CHILD_GRANTS, SPAWN_PROBE_DENIED_GRANTS,
-    SPAWN_PROBE_EXIT_CODE,
+    SpawnProbeFailure, SpawnProbeStep, PACKAGE_CORRUPT, PACKAGE_HELLO, PACKAGE_TRUNCATED,
+    PACKAGE_UNDECLARED, PACKAGE_UNDECLARED_MISSING, SPAWN_PROBE_CHECK_ORPHAN,
+    SPAWN_PROBE_CHECK_PACKAGE_REFUSED, SPAWN_PROBE_CHECK_REFUSED, SPAWN_PROBE_CHECK_STEP,
+    SPAWN_PROBE_CHILD_GRANTS, SPAWN_PROBE_DENIED_GRANTS, SPAWN_PROBE_EXIT_CODE,
 };
 
 /// The work-set bit the probe waits for its children on.
@@ -128,6 +129,60 @@ pub fn run<S: Syscalls>(sys: &mut S, check: LaneCheck<S>) -> Result<Child, Spawn
     let orphan = start(sys, SpawnProbeStep::Orphan, &["--hang"])?;
     check(sys, SPAWN_PROBE_CHECK_ORPHAN, orphan.pid());
     Ok(orphan)
+}
+
+/// #446: the package steps ([`SpawnProbeStep::PACKAGE_STEPS`]). The probe passes its usual
+/// child grants; an installed app gets its manifest's instead.
+pub fn run_packages<S: Syscalls>(
+    sys: &mut S,
+    check: LaneCheck<S>,
+) -> Result<(), SpawnProbeFailure> {
+    let step = |sys: &mut S, step: SpawnProbeStep| {
+        check(sys, SPAWN_PROBE_CHECK_STEP, step.code());
+    };
+    let work_set =
+        WorkSet::create(sys).map_err(|e| fail(SpawnProbeStep::PackageStart, status_word(e)))?;
+    let started = process::spawn(sys, PACKAGE_HELLO, &["pkg"], SPAWN_PROBE_CHILD_GRANTS)
+        .map_err(|error| fail(SpawnProbeStep::PackageStart, status_word(error)))?;
+    match started.wait(sys, work_set, CHILD_BIT) {
+        Ok(ChildStatus::Exited(0)) => {}
+        Ok(got) => return Err(fail(SpawnProbeStep::PackageStart, got.encode())),
+        Err(error) => return Err(fail(SpawnProbeStep::PackageStart, status_word(error))),
+    }
+    step(sys, SpawnProbeStep::PackageStart);
+
+    for (name, want, which) in [
+        (
+            PACKAGE_UNDECLARED,
+            STATUS_EACCES,
+            SpawnProbeStep::PackageGrant,
+        ),
+        (
+            PACKAGE_CORRUPT,
+            STATUS_EINVAL,
+            SpawnProbeStep::PackageCorrupt,
+        ),
+        (
+            PACKAGE_TRUNCATED,
+            STATUS_EINVAL,
+            SpawnProbeStep::PackageTruncated,
+        ),
+    ] {
+        match process::spawn(sys, name, &[] as &[&str], SPAWN_PROBE_CHILD_GRANTS) {
+            Err(Error::Failed(status)) if status == want => {}
+            Err(error) => return Err(fail(which, status_word(error))),
+            Ok(child) => return Err(fail(which, child.handle().raw())),
+        }
+        if which == SpawnProbeStep::PackageGrant {
+            check(
+                sys,
+                SPAWN_PROBE_CHECK_PACKAGE_REFUSED,
+                PACKAGE_UNDECLARED_MISSING,
+            );
+        }
+        step(sys, which);
+    }
+    Ok(())
 }
 
 fn format_u32(mut value: u32, out: &mut [u8; 10]) -> &str {

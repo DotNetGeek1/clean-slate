@@ -171,6 +171,34 @@ fn the_probe_runs_every_step_and_ends_with_a_running_child() {
     assert_eq!(checks, want);
 }
 
+/// #446: the package steps start the installed hello and need each bad package refused with
+/// its own status; a kernel that does not know them fails the first refusal step.
+#[test]
+fn the_package_steps_start_hellopkg_and_need_each_refusal() {
+    use clean_slate_service_fixtures::spawn_probe::PACKAGE_HELLO;
+    let mut kernel = FakeKernel::new();
+    kernel.spawn_program(PACKAGE_HELLO, fake_hello);
+    kernel.spawn_hold(SpawnGrants::CONSOLE.union(SpawnGrants::SPAWN));
+    CHECKS.with(|checks| checks.borrow_mut().clear());
+    let failure = spawn_probe::run_packages(&mut kernel, record).unwrap_err();
+    assert_eq!(failure.step, SpawnProbeStep::PackageGrant);
+    assert_eq!(failure.got, clean_slate_native_abi::status::STATUS_ENOENT);
+    let started: Vec<(String, Vec<Vec<u8>>, SpawnGrants)> = kernel.spawned().to_vec();
+    assert_eq!(
+        started,
+        vec![(
+            PACKAGE_HELLO.to_owned(),
+            vec![b"pkg".to_vec()],
+            SPAWN_PROBE_CHILD_GRANTS
+        )]
+    );
+    let checks = CHECKS.with(|checks| checks.borrow().clone());
+    assert_eq!(
+        checks,
+        vec![(SPAWN_PROBE_CHECK_STEP, SpawnProbeStep::PackageStart.code())]
+    );
+}
+
 #[test]
 fn the_probe_fails_the_step_whose_answer_is_wrong() {
     let mut kernel = FakeKernel::new();

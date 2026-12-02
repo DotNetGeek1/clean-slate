@@ -250,7 +250,7 @@ A language-neutral ABI under the Rust bindings, so the ecosystem is not tied to 
 
 ## Application packages
 
-A native app on disk is one `.csapp` file (#445, epic #443). The `package/` crate (`clean-slate-package`) defines it: `Package::parse` checks a whole file and returns a view that borrows it, and `encode` (feature `alloc`) writes one. `cargo xtask package <app> [--out <path>]` builds the app's ELF as the embedded rows are built, turns it into the image the kernel loads with the same `sdk-build` step the kernel and `cs build` use (`image::materialize_elf_image`), writes `target/packages/<app>.csapp` and parses it back. Today `hello` (`programs/`) is the one app it knows; another app is a row in `xtask/src/package.rs`. Nothing installs or starts a package yet: that is #446 and #447.
+A native app on disk is one `.csapp` file (#445, epic #443). The `package/` crate (`clean-slate-package`) defines it: `Package::parse` checks a whole file and returns a view that borrows it, and `encode` (feature `alloc`) writes one. `cargo xtask package <app> [--out <path>]` builds the app's ELF as the embedded rows are built, turns it into the image the kernel loads with the same `sdk-build` step the kernel and `cs build` use (`image::materialize_elf_image`), writes `target/packages/<app>.csapp` and parses it back. Today `hello` (`programs/`) is the one app it knows; another app is a row in `xtask/src/package.rs`. The kernel starts an installed package (#446, "Installed apps" below); installing one from the shell is #447.
 
 The file is a fixed header and three sections, back to back in this order. Integers are little-endian.
 
@@ -309,6 +309,26 @@ The **image** is the file-backed bytes of the segments from the image base, with
 | Image span, zero fill included | 64 MiB from the load base |
 
 The hash finds damage, not tampering: a package is not signed, and anyone can write one with any grants. Signed packages and a publisher trust policy come later (epic #443). A package holds one x86-64 image and no resources.
+
+### Installed apps (#446)
+
+An installed app lives in the **apps directory** (`native_abi::apps`): the table directory whose name table is object `0x50_0000` (the #312 table format: the table and 15 entry objects), so at most 15 apps are installed. Each app is one entry, named exactly the app's name (a program name of at most 27 bytes, no `/`, not `.` or `..`). The entry is a 96-byte **install record** followed by the package:
+
+| Bytes | Install record field |
+|---|---|
+| 0..8 | magic `CSAPPIN\0` |
+| 8 | version, `1` |
+| 9 | name length |
+| 10..12, 14..16, 28..32 | reserved, zero |
+| 12..14 | program number (`u16`), above `PROGRAM_BUILTIN_MAX` (`0x7fff`) |
+| 16..24 | allowed grants (`u64`): bit `n` allows package grant id `n`; bit 0 zero |
+| 24..28 | package length (`u32`); the entry is exactly the record and this many bytes, at most 1 MiB in all |
+| 32..64 | the package's SHA-256, as its header holds it |
+| 64..96 | name, zero-padded |
+
+The installer writes the record (#447); until it exists, the `m10-spawn` lane writes a store with installed apps on the host. Syscall 30 starts an installed app by name when the program table has no program of that name. The kernel reads the table and the entry through the storage service itself (the caller needs no capability on the directory, and blocks while the kernel reads), then refuses the app unless, in this order: the record is well formed and names the app asked for; the entry is exactly the record and its package; the package parses (`Package::parse`); its SHA-256 is the one recorded; its manifest names the same app; every grant it asks for is allowed by the record; every grant is one a program can hold (`Console`, `ConsoleClient`, `ConsoleSession`, `NetworkClient`, `Spawn`, and not both console kinds); it has no window, is linked at the program address and its image ends below its launch page, as a program-table image must; and no running program has its number under another name. A grant the record does not allow is refused with `STATUS_EACCES` and an audit record (the caller's refusal, `grant-not-held`, with the missing package grant bits as its count and the app's row-and-program word as its handle); any other failed check is `STATUS_EINVAL`, and a corrupt or truncated package never faults the kernel.
+
+An installed app gets exactly its manifest's grants, not the ones the caller passes, and its manifest's heap pages as its memory budget. It runs as its own program number under the caller's row. The kernel logs `[SPWN] start package=<name> program=<number> pid=<pid> parent=<pid> grants=<bits> matches-manifest=<0|1>`, comparing what the child holds with its manifest, and names it in its records by the manifest's name.
 
 ## Development-time sandbox tooling
 

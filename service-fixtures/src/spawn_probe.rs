@@ -7,11 +7,23 @@
 //! fault and a stop. It is refused a child with a grant it does not hold, which the kernel
 //! checks is in the audit log, and a program that does not exist. Last it starts a child that
 //! never ends and exits with it still running: the kernel must tear the child down with it.
+//!
+//! **Packages (#446).** The `m10-spawn-package-self-test` kernel runs the same probe in
+//! [`SPAWN_PROBE_MODE_PACKAGES`], beside the storage service ([`SPAWN_PACKAGE_MANIFEST`]). Its
+//! data disk is a store the lane wrote on the host, whose apps directory holds the packages
+//! named here; none is in the kernel's program table. The probe starts [`PACKAGE_HELLO`], which
+//! prints [`PACKAGE_HELLO_LINE`] and exits 0; it is refused [`PACKAGE_UNDECLARED`], whose
+//! manifest asks for a grant its install record does not allow, which the kernel checks is in
+//! the audit log; and it is refused [`PACKAGE_CORRUPT`] and [`PACKAGE_TRUNCATED`] with
+//! `STATUS_EINVAL`, without a kernel fault.
 
-use clean_slate_native_abi::spawn::SpawnGrants;
+use clean_slate_native_abi::spawn::{SpawnGrants, PROGRAM_BUILTIN_MAX};
 use clean_slate_service_lifecycle::ServiceId;
 
-use crate::manifest::{Grant, Liveness, RestartSpec, ServiceImage, ServiceSpec, Start};
+use crate::manifest::{
+    Grant, Liveness, RestartSpec, ServiceImage, ServiceSpec, Start, STORAGE_SERVICE_SPEC,
+};
+use crate::STORAGE_SERVICE_ID;
 
 pub const SPAWN_PROBE_SERVICE_ID: ServiceId = ServiceId(0x0000_5800);
 
@@ -34,6 +46,44 @@ pub const SPAWN_PROBE_MANIFEST: &[ServiceSpec] = &[SPAWN_PROBE_SPEC];
 
 const _: () = assert!(crate::manifest::validate_manifest(SPAWN_PROBE_MANIFEST).is_ok());
 
+/// The probe's row mode for the program-table steps.
+pub const SPAWN_PROBE_MODE_PROGRAMS: u64 = 0;
+/// The probe's row mode for the installed-package steps (#446).
+pub const SPAWN_PROBE_MODE_PACKAGES: u64 = 1;
+
+/// The probe's row in the package kernel: the same grants, after the storage service.
+pub const SPAWN_PROBE_PACKAGE_SPEC: ServiceSpec = ServiceSpec {
+    mode: SPAWN_PROBE_MODE_PACKAGES,
+    depends_on: &[STORAGE_SERVICE_ID],
+    ..SPAWN_PROBE_SPEC
+};
+
+/// #446: the storage service, which serves the apps directory, and the probe.
+pub const SPAWN_PACKAGE_MANIFEST: &[ServiceSpec] =
+    &[STORAGE_SERVICE_SPEC, SPAWN_PROBE_PACKAGE_SPEC];
+
+const _: () = assert!(crate::manifest::validate_manifest(SPAWN_PACKAGE_MANIFEST).is_ok());
+
+/// An installed `hello` the program table does not have: its install record allows its one
+/// grant, the console.
+pub const PACKAGE_HELLO: &str = "hellopkg";
+/// [`PACKAGE_HELLO`]'s program number.
+pub const PACKAGE_HELLO_PROGRAM: u16 = PROGRAM_BUILTIN_MAX + 1;
+/// What [`PACKAGE_HELLO`] prints when the probe starts it with the argument `pkg`.
+pub const PACKAGE_HELLO_LINE: &str = "hello: pkg";
+/// A package whose manifest asks for the console and the network client, installed with only
+/// the console allowed.
+pub const PACKAGE_UNDECLARED: &str = "grantpkg";
+/// [`PACKAGE_UNDECLARED`]'s program number.
+pub const PACKAGE_UNDECLARED_PROGRAM: u16 = PROGRAM_BUILTIN_MAX + 2;
+/// The grant the kernel refuses [`PACKAGE_UNDECLARED`], as package grant id bits: id 4,
+/// `NetworkClient` (`clean_slate_package::GrantId`).
+pub const PACKAGE_UNDECLARED_MISSING: u64 = 1 << 4;
+/// A package with one image byte changed after it was installed: its hash no longer matches.
+pub const PACKAGE_CORRUPT: &str = "badhash";
+/// A package cut short, whose install record states the shorter length.
+pub const PACKAGE_TRUNCATED: &str = "truncpkg";
+
 /// The probe's bootstrap page, 1 MiB above the service code address.
 pub const SPAWN_PROBE_BOOTSTRAP_ADDRESS: u64 = 0x0000_4000_0010_0000;
 
@@ -43,6 +93,8 @@ pub struct SpawnProbeBootstrap {
     pub self_pid: u64,
     /// `IPC_SEND` handle on the kernel console, from the row's `Grant::Console`.
     pub console_handle: u64,
+    /// The row's mode: [`SPAWN_PROBE_MODE_PROGRAMS`] or [`SPAWN_PROBE_MODE_PACKAGES`].
+    pub mode: u64,
 }
 
 /// The grants the probe gives its children: the console only.
@@ -69,9 +121,22 @@ pub const SPAWN_PROBE_CHECK_ORPHAN: u64 = 3;
 /// Lane check: a step failed; the argument is [`SpawnProbeFailure::encode`]. The kernel ends
 /// the boot there, with a failure.
 pub const SPAWN_PROBE_CHECK_FAILED: u64 = 4;
+/// Lane check (#446): the start of [`PACKAGE_UNDECLARED`] was refused; the kernel checks the
+/// audit log holds the refusal. The argument is the refused package grant bits.
+pub const SPAWN_PROBE_CHECK_PACKAGE_REFUSED: u64 = 5;
+/// Lane check (#446): every package step passed. The kernel ends the boot there.
+pub const SPAWN_PROBE_CHECK_PACKAGES_DONE: u64 = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SpawnProbeStep {
+    /// #446: [`PACKAGE_HELLO`] `pkg` exits 0.
+    PackageStart,
+    /// #446: [`PACKAGE_UNDECLARED`] is refused with `STATUS_EACCES`.
+    PackageGrant,
+    /// #446: [`PACKAGE_CORRUPT`] is refused with `STATUS_EINVAL`.
+    PackageCorrupt,
+    /// #446: [`PACKAGE_TRUNCATED`] is refused with `STATUS_EINVAL`.
+    PackageTruncated,
     /// `hello one two` exits 0.
     Exit,
     /// `hello --exit 7` exits 7.
@@ -99,6 +164,14 @@ impl SpawnProbeStep {
         Self::Orphan,
     ];
 
+    /// The steps of [`SPAWN_PROBE_MODE_PACKAGES`] (#446).
+    pub const PACKAGE_STEPS: [Self; 4] = [
+        Self::PackageStart,
+        Self::PackageGrant,
+        Self::PackageCorrupt,
+        Self::PackageTruncated,
+    ];
+
     pub const fn code(self) -> u64 {
         match self {
             Self::Exit => 1,
@@ -108,6 +181,10 @@ impl SpawnProbeStep {
             Self::Refused => 5,
             Self::Unknown => 6,
             Self::Orphan => 7,
+            Self::PackageStart => 8,
+            Self::PackageGrant => 9,
+            Self::PackageCorrupt => 10,
+            Self::PackageTruncated => 11,
         }
     }
 
@@ -120,12 +197,20 @@ impl SpawnProbeStep {
             5 => Some(Self::Refused),
             6 => Some(Self::Unknown),
             7 => Some(Self::Orphan),
+            8 => Some(Self::PackageStart),
+            9 => Some(Self::PackageGrant),
+            10 => Some(Self::PackageCorrupt),
+            11 => Some(Self::PackageTruncated),
             _ => None,
         }
     }
 
     pub const fn name(self) -> &'static str {
         match self {
+            Self::PackageStart => "package-start",
+            Self::PackageGrant => "package-grant-refused",
+            Self::PackageCorrupt => "package-corrupt-refused",
+            Self::PackageTruncated => "package-truncated-refused",
             Self::Exit => "exit",
             Self::ExitCode => "exit-code",
             Self::Fault => "fault",
@@ -168,7 +253,10 @@ mod tests {
 
     #[test]
     fn steps_round_trip_through_their_codes() {
-        for step in SpawnProbeStep::ALL {
+        for step in SpawnProbeStep::ALL
+            .into_iter()
+            .chain(SpawnProbeStep::PACKAGE_STEPS)
+        {
             assert_eq!(SpawnProbeStep::from_code(step.code()), Some(step));
         }
         assert_eq!(SpawnProbeStep::from_code(0), None);
@@ -178,6 +266,28 @@ mod tests {
         };
         assert_eq!(SpawnProbeFailure::decode(failure.encode()), Some(failure));
         assert_eq!(SpawnProbeFailure::decode(0), None);
+    }
+
+    #[test]
+    fn the_package_probe_row_runs_after_storage_with_the_same_grants() {
+        use crate::native_programs::find_program;
+        use clean_slate_native_abi::apps::{is_installed_program, valid_app_name};
+        assert_eq!(
+            grants_for(SPAWN_PACKAGE_MANIFEST, SPAWN_PROBE_SERVICE_ID),
+            &[Grant::Console, Grant::NativeSpawn]
+        );
+        assert_eq!(SPAWN_PROBE_PACKAGE_SPEC.mode, SPAWN_PROBE_MODE_PACKAGES);
+        for name in [
+            PACKAGE_HELLO,
+            PACKAGE_UNDECLARED,
+            PACKAGE_CORRUPT,
+            PACKAGE_TRUNCATED,
+        ] {
+            assert!(valid_app_name(name.as_bytes()), "{name}");
+            assert!(find_program(name.as_bytes()).is_none(), "{name}");
+        }
+        assert!(is_installed_program(PACKAGE_HELLO_PROGRAM));
+        assert!(is_installed_program(PACKAGE_UNDECLARED_PROGRAM));
     }
 
     #[test]
