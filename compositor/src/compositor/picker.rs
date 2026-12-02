@@ -15,6 +15,7 @@
 //!   and its title bar is the only one drawn with [`SYSTEM_TITLE_PREFIX`].
 
 use clean_slate_graphics::limits::MAX_TITLE_BYTES;
+use clean_slate_graphics::protocol::clipboard;
 use clean_slate_graphics::protocol::picker::{PickMode, PickOutcome};
 use clean_slate_graphics::protocol::{Event, Features, ProtocolError};
 use clean_slate_graphics::window::WindowTitle;
@@ -129,14 +130,18 @@ pub fn drawn_title(title: WindowTitle, is_picker: bool) -> WindowTitle {
         }
         return WindowTitle::from_str_truncating(core::str::from_utf8(&bytes[..len]).unwrap_or(""));
     }
-    let mut rest = text;
+    // Leading spaces and invisible characters (bidi marks, zero-width spaces) do not hide it.
+    let hidden = |c: char| c.is_whitespace() || clipboard::is_hidden_in_a_line(c);
+    let mut rest = text.trim_start_matches(hidden);
+    let mut stripped = false;
     while rest.len() >= SYSTEM_TITLE_PREFIX.len()
         && rest.as_bytes()[..SYSTEM_TITLE_PREFIX.len()]
             .eq_ignore_ascii_case(SYSTEM_TITLE_PREFIX.as_bytes())
     {
-        rest = &rest[SYSTEM_TITLE_PREFIX.len()..];
+        rest = rest[SYSTEM_TITLE_PREFIX.len()..].trim_start_matches(hidden);
+        stripped = true;
     }
-    if rest.len() == text.len() {
+    if !stripped {
         title
     } else {
         WindowTitle::from_str_truncating(rest)
@@ -284,6 +289,8 @@ mod tests {
         assert_eq!(drawn_title(fake, false).as_str(), "Open a file");
         let shouting = WindowTitle::from_str_truncating("SYSTEM: system: Open");
         assert_eq!(drawn_title(shouting, false).as_str(), "Open");
+        let hidden = WindowTitle::from_str_truncating("\u{200B} \u{202E}System: Open");
+        assert_eq!(drawn_title(hidden, false).as_str(), "Open");
         let plain = WindowTitle::from_str_truncating("Systems");
         assert_eq!(drawn_title(plain, false).as_str(), "Systems");
         let long = WindowTitle::from_str_truncating(&"x".repeat(MAX_TITLE_BYTES));

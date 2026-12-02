@@ -129,10 +129,10 @@ const NO_DISPLAY: &str =
     "[KERN] boot profile=desktop has no display output; booting base, desktop rows not declared";
 pub(crate) const SETTLED_DESKTOP: &str =
     "[INIT] boot settled running=8 down=0; waiting, no deadline";
-/// The default desktop: ten rows running and the task monitor (#380) and Documents (#415)
-/// idle until the rail asks.
+/// The default desktop: eleven rows running (the file picker, #458, is the eleventh) and the
+/// task monitor (#380) and Documents (#415) idle until the rail asks.
 pub(crate) const SETTLED_TERMINAL_DESKTOP: &str =
-    "[INIT] boot settled running=10 down=0 idle=2; no deadline";
+    "[INIT] boot settled running=11 down=0 idle=2; no deadline";
 const SETTLED_BASE: &str = "[INIT] boot settled running=5 down=0; waiting, no deadline";
 /// What the app writes through its console stream once it starts (#310).
 const APP_CONSOLE_GREETING: &str = "playground: console stream open";
@@ -187,8 +187,8 @@ const DESKTOP_MARKERS: [MarkerStep<'static>; 14] = [
     USAGE_DESKTOP,
 ];
 
-/// [`DESKTOP_MARKERS`] on the default desktop: ten declared rows, the terminal once the app is
-/// ready, and the ten-row settle line. The terminal's shell depends only on storage and the
+/// [`DESKTOP_MARKERS`] on the default desktop: thirteen declared rows, the terminal once the app
+/// is ready, and the settle line with eleven rows running (the file picker, #458, among them). The terminal's shell depends only on storage and the
 /// console service, so it is not ordered against the desktop rows.
 const TERMINAL_DESKTOP_MARKERS: [MarkerStep<'static>; 17] = [
     MarkerStep::Line {
@@ -197,7 +197,7 @@ const TERMINAL_DESKTOP_MARKERS: [MarkerStep<'static>; 17] = [
     },
     MarkerStep::Line {
         prefix: "[KERN] init launched pid=",
-        fields: &[("declared-services=", "12")],
+        fields: &[("declared-services=", "13")],
     },
     MarkerStep::Line {
         prefix: "[INIT] boot profile=",

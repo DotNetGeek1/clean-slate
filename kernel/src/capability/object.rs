@@ -814,6 +814,7 @@ pub(crate) fn file_handle_directory<const N: usize>(
     }
     let parent = table.record(record.provenance.parent?).ok()?;
     (parent.state == CapabilityState::Live
+        && record.resource.id != parent.resource.id
         && parent.resource.class == ResourceClass::PersistentObject
         && parent.rights.contains(Rights::DIRECTORY)
         && directory::is_folder_directory(parent.resource.id))
@@ -830,7 +831,11 @@ fn mint_pick(picker: HolderId, request_id: u64, ticket: PickTicket, file: u64) -
     let Some(session) = file_picker::sessions().take(ticket.session, request_id) else {
         return SYSCALL_EACCES;
     };
-    let result = if file_picker::requester_live(&session) {
+    // The poller is the session's picker instance, and the requester the instance that asked:
+    // a pid reused by a later process is neither.
+    let picker_live = session.picker == picker
+        && file_picker::caller_generation(picker) == Some(session.picker_generation);
+    let result = if picker_live && file_picker::requester_live(&session) {
         mint_picked_in(
             unsafe { capability_space_mut() },
             picker,
@@ -3834,6 +3839,25 @@ mod tests {
             .unwrap();
         assert_eq!(
             file_handle_directory(&table, &table.record(plain).unwrap()),
+            None
+        );
+        // A child of a folder handle on that same folder, without `DIRECTORY`, is not one
+        // either: it names its parent's folder, not a file in it.
+        let folder = grant_folder(&mut table, PICKER, FOLDER_A, rwd);
+        let folder_handle = CapabilityHandle::decode(folder).unwrap();
+        let parent = table.record(folder_handle).unwrap();
+        let same = table
+            .install(CapabilityRecord {
+                state: CapabilityState::Live,
+                holder: APP,
+                resource: ResourceRef::object(FOLDER_A),
+                rights: Rights::READ,
+                provenance: Provenance::child_of(folder_handle, &parent.provenance).unwrap(),
+                generation: 0,
+            })
+            .unwrap();
+        assert_eq!(
+            file_handle_directory(&table, &table.record(same).unwrap()),
             None
         );
         table
