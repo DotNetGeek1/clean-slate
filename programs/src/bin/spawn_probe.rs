@@ -10,7 +10,7 @@ use clean_slate_runtime::console::Console;
 use clean_slate_runtime::{process, Kernel, Syscalls};
 use clean_slate_service_fixtures::spawn_probe::{
     SpawnProbeBootstrap, SPAWN_PROBE_BOOTSTRAP_ADDRESS, SPAWN_PROBE_CHECK_FAILED,
-    SPAWN_PROBE_SUBOP_LANE_CHECK,
+    SPAWN_PROBE_CHECK_PACKAGES_DONE, SPAWN_PROBE_MODE_PACKAGES, SPAWN_PROBE_SUBOP_LANE_CHECK,
 };
 
 fn lane_check<S: Syscalls>(sys: &mut S, check: u64, arg: u64) -> u64 {
@@ -27,6 +27,19 @@ pub extern "C" fn _start() -> ! {
     let bootstrap = unsafe { *(SPAWN_PROBE_BOOTSTRAP_ADDRESS as *const SpawnProbeBootstrap) };
     let console = Console::new(bootstrap.console_handle);
     console.write_str(&mut sys, "spawn probe started");
+    if bootstrap.mode == SPAWN_PROBE_MODE_PACKAGES {
+        // #446: the installed-package steps; the kernel ends the boot at the done check.
+        match clean_slate_programs::spawn_probe::run_packages(&mut sys, lane_check) {
+            Ok(()) => {
+                lane_check(&mut sys, SPAWN_PROBE_CHECK_PACKAGES_DONE, 0);
+                process::exit()
+            }
+            Err(failure) => {
+                lane_check(&mut sys, SPAWN_PROBE_CHECK_FAILED, failure.encode());
+                process::abort();
+            }
+        }
+    }
     match clean_slate_programs::spawn_probe::run(&mut sys, lane_check) {
         // The orphan check is reported; exiting now must take the child with the probe.
         Ok(_orphan) => process::exit(),

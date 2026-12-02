@@ -183,6 +183,11 @@ const COVERAGE: &[(&str, &str, Coverage)] = &[
     ),
     (
         "capability/object.rs",
+        "object_service_available",
+        NoDecision("#446: the package loader asks whether a storage service is live to read from"),
+    ),
+    (
+        "capability/object.rs",
         "rollback_installed_capability",
         Records,
     ),

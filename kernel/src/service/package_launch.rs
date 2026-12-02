@@ -1,0 +1,1473 @@
+//! #446 starting a native program from an installed package: the checks between the bytes the
+//! kernel read from the apps folder (`clean_slate_native_abi::apps`, #447) and a process.
+//!
+//! An installed app `NAME` is two files in the apps folder: its install record `NAME.app`,
+//! which the installer wrote, and its package `NAME.csapp`. [`check_install`] is the whole
+//! decision, and it is pure, so it is host-tested against every truncation and bit flip of
+//! both files. It runs, in order:
+//!
+//! 1. the record decodes ([`InstallRecord::decode`]): exact length, magic, version, reserved
+//!    bytes, an installable name, a program number in the installed range, known grant bits
+//!    with the allowed ones requested and installable, a bounded package length;
+//! 2. the record is for the app the caller named (the file it was read from is `NAME.app`),
+//!    no program-table program has that name in any case, and no other record in the folder
+//!    that decodes has the same program number or the same name in any case;
+//! 3. the package is exactly the length the record states;
+//! 4. the package parses (`clean_slate_package::Package::parse`: bounded header and sections,
+//!    SHA-256 over the file, manifest, load table, segments inside the image);
+//! 5. the package's SHA-256 is the one the installer recorded, so no byte of it changed since
+//!    it was installed;
+//! 6. the manifest names the same app and asks for exactly the grants the record says it
+//!    requested;
+//! 7. every grant the manifest asks for is one the installer allowed; otherwise the launch is
+//!    refused and audited ([`PackageRefusal::GrantNotAllowed`]);
+//! 8. every grant is one a program started by syscall 30 can hold, and not both console kinds;
+//! 9. it is a console program: no window, linked at the program address, and its image ends
+//!    below its launch page, as a program-table image must ([`PROGRAM_IMAGE_SPAN`]);
+//! 10. it asks for at most [`INSTALLED_HEAP_PAGES_MAX`] heap pages and
+//!     [`INSTALLED_STACK_PAGES_MAX`] stack pages;
+//! 11. no running program has its number under another name, or its name under another number.
+//!
+//! Only then does the kernel map the image ([`PackagePlan`]). The image's memory budget is the
+//! manifest's heap pages, which the package format bounds by the native memory limit, and the
+//! kernel applies it as it does a program-table row's.
+
+use clean_slate_native_abi::apps::{
+    app_of_record_file, package_file_name, record_file_name, reserved_app_name, same_app_name,
+    AppFileName, InstallRecord, RecordError, APPS_MAX_INSTALLED, APPS_MAX_OBJECTS,
+    INSTALLABLE_GRANTS, INSTALL_RECORD_BYTES,
+};
+use clean_slate_native_abi::object::{
+    FolderEntryKind, FolderRecord, FOLDER_LIST_RECORDS, FOLDER_RECORD_BYTES,
+    OBJECT_MAX_PAYLOAD_BYTES,
+};
+use clean_slate_native_abi::spawn::{
+    package_refusal, SpawnGrants, PROGRAM_LAUNCH_PAGE_ADDRESS, PROGRAM_NAME_MAX,
+};
+use clean_slate_package::{GrantId, Package, PackageError, MAX_SEGMENTS};
+use clean_slate_service_fixtures::native_programs::NATIVE_PROGRAMS;
+
+/// Where a program's image is linked and mapped (`SERVICE_USER_CODE_ADDRESS`,
+/// `programs/userspace.ld`).
+pub(crate) const PROGRAM_LOAD_BASE: u64 = 0x0000_4000_0000_0000;
+/// Most bytes a program's image spans from its load base, zero fill included: up to its launch
+/// page, as for a program-table image.
+pub(crate) const PROGRAM_IMAGE_SPAN: u64 = PROGRAM_LAUNCH_PAGE_ADDRESS - PROGRAM_LOAD_BASE;
+/// Most heap pages (native memory budget) an installed app may ask for: 1 MiB. The program
+/// table's programs have none; the package format alone would allow 64 MiB, and six running
+/// children could then hold 384 MiB. A package asking for more is refused, not clamped.
+pub(crate) const INSTALLED_HEAP_PAGES_MAX: u64 = 256;
+/// Most user stack pages an installed app may ask for: 64 KiB, twice the program table's
+/// largest (`hostile`, 8 pages).
+pub(crate) const INSTALLED_STACK_PAGES_MAX: u64 = 16;
+
+/// Why an installed package was not started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PackageRefusal {
+    /// The install record is malformed.
+    Record(RecordError),
+    /// The record is for another app.
+    RecordName,
+    /// The name is a program-table name or another installed app's, in another case.
+    NameClash,
+    /// Another installed app's record has the same program number.
+    ProgramShared,
+    /// The package is not the length the record states.
+    PackageLength,
+    /// The package is malformed or damaged.
+    Package(PackageError),
+    /// The package is not the one the installer recorded.
+    HashMismatch,
+    /// The manifest names another app.
+    ManifestName,
+    /// The manifest asks for other grants than the record says it requested.
+    RequestedMismatch,
+    /// The manifest asks for grants the installer did not allow: `missing` as package grant id
+    /// bits, `program` the number the record gives the app (for the audit record).
+    GrantNotAllowed { missing: u64, program: u16 },
+    /// The manifest asks for grants a program started by syscall 30 cannot hold (package grant
+    /// id bits).
+    GrantUnsupported(u64),
+    /// Both a console port stream and the console session: one console port record per holder.
+    ConsoleClientAndSession,
+    /// A windowed app: syscall 30 starts console programs only.
+    Window,
+    /// Not linked at [`PROGRAM_LOAD_BASE`].
+    LoadBase,
+    /// The image reaches the launch page.
+    ImageSpan,
+    /// More heap pages than [`INSTALLED_HEAP_PAGES_MAX`].
+    HeapTooLarge,
+    /// More stack pages than [`INSTALLED_STACK_PAGES_MAX`].
+    StackTooLarge,
+    /// A running program has this number under another name, or this name under another
+    /// number.
+    ProgramNumberInUse,
+}
+
+impl PackageRefusal {
+    /// The audit record's `count` for this refusal (`clean_slate_native_abi::spawn::
+    /// package_refusal`), or for [`Self::GrantNotAllowed`] the missing grant bits.
+    pub(crate) const fn audit_count(self) -> u64 {
+        match self {
+            Self::GrantNotAllowed { missing, .. } => missing,
+            Self::Record(_) => package_refusal::RECORD,
+            Self::RecordName => package_refusal::RECORD_NAME,
+            Self::NameClash => package_refusal::NAME_CLASH,
+            Self::ProgramShared => package_refusal::PROGRAM_SHARED,
+            Self::PackageLength => package_refusal::PACKAGE_LENGTH,
+            Self::Package(_) => package_refusal::PACKAGE,
+            Self::HashMismatch => package_refusal::HASH_MISMATCH,
+            Self::ManifestName => package_refusal::MANIFEST_NAME,
+            Self::RequestedMismatch => package_refusal::REQUESTED_MISMATCH,
+            Self::GrantUnsupported(_) => package_refusal::GRANT_UNSUPPORTED,
+            Self::ConsoleClientAndSession => package_refusal::CONSOLE_CLIENT_AND_SESSION,
+            Self::Window => package_refusal::WINDOW,
+            Self::LoadBase => package_refusal::LOAD_BASE,
+            Self::ImageSpan => package_refusal::IMAGE_SPAN,
+            Self::HeapTooLarge => package_refusal::HEAP,
+            Self::StackTooLarge => package_refusal::STACK,
+            Self::ProgramNumberInUse => package_refusal::PROGRAM_IN_USE,
+        }
+    }
+
+    /// Short name for the kernel log.
+    #[cfg(clean_slate_native_spawn)]
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Record(_) => "record",
+            Self::RecordName => "record-name",
+            Self::NameClash => "name-clash",
+            Self::ProgramShared => "program-number-shared",
+            Self::PackageLength => "package-length",
+            Self::Package(PackageError::HashMismatch) => "package-hash",
+            Self::Package(PackageError::Truncated) => "package-truncated",
+            Self::Package(_) => "package",
+            Self::HashMismatch => "not-installed-package",
+            Self::ManifestName => "manifest-name",
+            Self::RequestedMismatch => "requested-grants",
+            Self::GrantNotAllowed { .. } => "grant-not-allowed",
+            Self::GrantUnsupported(_) => "grant-unsupported",
+            Self::ConsoleClientAndSession => "console-client-and-session",
+            Self::Window => "window",
+            Self::LoadBase => "load-base",
+            Self::ImageSpan => "image-span",
+            Self::HeapTooLarge => "heap-too-large",
+            Self::StackTooLarge => "stack-too-large",
+            Self::ProgramNumberInUse => "program-number-in-use",
+        }
+    }
+}
+
+/// One segment to map, as `mm::image_loader::EmbeddedSegment` takes it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PlannedSegment {
+    pub(crate) offset_from_base: u64,
+    pub(crate) file_offset: u64,
+    pub(crate) filesz: u64,
+    pub(crate) memsz: u64,
+    pub(crate) flags: u8,
+}
+
+/// A checked package, ready to map.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PackagePlan<'a> {
+    /// The manifest's name: what the kernel reports the program as.
+    pub(crate) name: &'a str,
+    pub(crate) program: u16,
+    /// The grants the child holds: exactly the manifest's.
+    pub(crate) grants: SpawnGrants,
+    /// The manifest's grants as package grant id bits.
+    pub(crate) manifest_grants: u64,
+    pub(crate) image: &'a [u8],
+    segments: [PlannedSegment; MAX_SEGMENTS],
+    segment_count: usize,
+    pub(crate) entry_offset: u64,
+    pub(crate) stack_pages: u64,
+    pub(crate) heap_pages: u64,
+}
+
+impl PackagePlan<'_> {
+    pub(crate) fn segments(&self) -> &[PlannedSegment] {
+        &self.segments[..self.segment_count]
+    }
+}
+
+/// The spawn grant a package grant stands for, if a program can hold it.
+const fn spawn_grant(grant: GrantId) -> Option<SpawnGrants> {
+    match grant {
+        GrantId::Console => Some(SpawnGrants::CONSOLE),
+        GrantId::ConsoleClient => Some(SpawnGrants::CONSOLE_CLIENT),
+        GrantId::ConsoleSession => Some(SpawnGrants::CONSOLE_SESSION),
+        GrantId::NetworkClient => Some(SpawnGrants::NETWORK_CLIENT),
+        GrantId::Spawn => Some(SpawnGrants::SPAWN),
+        GrantId::NetworkStats
+        | GrantId::GraphicsAppRole
+        | GrantId::HomeDirectory
+        | GrantId::DocumentsDirectory
+        | GrantId::SystemObserver
+        | GrantId::LedgerReader => None,
+    }
+}
+
+/// Checks the install record `record` and package `package` the kernel read for the app
+/// `name`. `in_use(program, name)` says whether a running program holds `program` under
+/// another name, or `name` under another number. See the module comment for the order of the
+/// checks.
+pub(crate) fn check_install<'a>(
+    record: &[u8],
+    package: &'a [u8],
+    name: &[u8],
+    others: &[[u8; INSTALL_RECORD_BYTES]],
+    in_use: impl FnOnce(u16, &[u8]) -> bool,
+) -> Result<PackagePlan<'a>, PackageRefusal> {
+    let record = InstallRecord::decode(record).map_err(PackageRefusal::Record)?;
+    if record.name() != name {
+        return Err(PackageRefusal::RecordName);
+    }
+    // Built-ins are found first by exact name; one that differs only in case is refused too,
+    // so an installed app can never pass for a program-table program.
+    // The installer's reserved names (#447) are refused here too, so a record written past
+    // the installer cannot take one.
+    if reserved_app_name(name)
+        || NATIVE_PROGRAMS
+            .iter()
+            .any(|program| same_app_name(program.name.as_bytes(), name))
+    {
+        return Err(PackageRefusal::NameClash);
+    }
+    // Every other record that decodes is an installed app: none may share the number, or the
+    // name in any case. A record that does not decode installs nothing.
+    //
+    // What this rests on (review L5): `others` is what the storage service's paged listing
+    // and reads gave the loader, and a record it could not read whole counts as absent. Only
+    // the installer grant's holder (the native shell) and the storage service can write the
+    // apps folder, and both are trusted; a running program's number is held apart by
+    // `in_use` below whatever the folder says.
+    for other in others
+        .iter()
+        .filter_map(|bytes| InstallRecord::decode(bytes).ok())
+    {
+        if other.program == record.program {
+            return Err(PackageRefusal::ProgramShared);
+        }
+        if same_app_name(other.name(), name) {
+            return Err(PackageRefusal::NameClash);
+        }
+    }
+    if usize::try_from(record.package_len) != Ok(package.len()) {
+        return Err(PackageRefusal::PackageLength);
+    }
+    let package = Package::parse(package).map_err(PackageRefusal::Package)?;
+    if package.sha256() != record.package_sha256 {
+        return Err(PackageRefusal::HashMismatch);
+    }
+    if package.name().as_bytes() != name {
+        return Err(PackageRefusal::ManifestName);
+    }
+    let mut manifest_grants = 0u64;
+    let mut unsupported = 0u64;
+    let mut grants = SpawnGrants::empty();
+    for grant in package.grants() {
+        let bit = 1u64 << grant.id();
+        manifest_grants |= bit;
+        match spawn_grant(grant) {
+            Some(spawn) => grants = grants.union(spawn),
+            None => unsupported |= bit,
+        }
+    }
+    if manifest_grants != record.requested {
+        return Err(PackageRefusal::RequestedMismatch);
+    }
+    let not_allowed = manifest_grants & !record.allowed;
+    if not_allowed != 0 {
+        return Err(PackageRefusal::GrantNotAllowed {
+            missing: not_allowed,
+            program: record.program,
+        });
+    }
+    if unsupported != 0 || manifest_grants & !INSTALLABLE_GRANTS != 0 {
+        return Err(PackageRefusal::GrantUnsupported(
+            unsupported | (manifest_grants & !INSTALLABLE_GRANTS),
+        ));
+    }
+    if grants.contains(SpawnGrants::CONSOLE_CLIENT) && grants.contains(SpawnGrants::CONSOLE_SESSION)
+    {
+        return Err(PackageRefusal::ConsoleClientAndSession);
+    }
+    if package.has_window() {
+        return Err(PackageRefusal::Window);
+    }
+    if package.load_base() != PROGRAM_LOAD_BASE {
+        return Err(PackageRefusal::LoadBase);
+    }
+    let mut segments = [PlannedSegment::default(); MAX_SEGMENTS];
+    let mut segment_count = 0;
+    for segment in package.segments() {
+        // `Package::parse` bounds the count by MAX_SEGMENTS and each end by its image span.
+        let slot = segments
+            .get_mut(segment_count)
+            .ok_or(PackageRefusal::Package(PackageError::SegmentCount))?;
+        let end = segment
+            .offset_from_base
+            .checked_add(u64::from(segment.memsz))
+            .ok_or(PackageRefusal::ImageSpan)?;
+        if end > PROGRAM_IMAGE_SPAN {
+            return Err(PackageRefusal::ImageSpan);
+        }
+        *slot = PlannedSegment {
+            offset_from_base: segment.offset_from_base,
+            file_offset: segment.file_offset,
+            filesz: u64::from(segment.filesz),
+            memsz: u64::from(segment.memsz),
+            flags: segment.flags,
+        };
+        segment_count += 1;
+    }
+    if segment_count != package.segment_count() {
+        return Err(PackageRefusal::Package(PackageError::LoadLength));
+    }
+    if u64::from(package.heap_pages()) > INSTALLED_HEAP_PAGES_MAX {
+        return Err(PackageRefusal::HeapTooLarge);
+    }
+    if u64::from(package.stack_pages()) > INSTALLED_STACK_PAGES_MAX {
+        return Err(PackageRefusal::StackTooLarge);
+    }
+    if in_use(record.program, name) {
+        return Err(PackageRefusal::ProgramNumberInUse);
+    }
+    Ok(PackagePlan {
+        name: package.name(),
+        program: record.program,
+        grants,
+        manifest_grants,
+        image: package.image(),
+        segments,
+        segment_count,
+        entry_offset: package.entry_offset(),
+        stack_pages: u64::from(package.stack_pages()),
+        heap_pages: u64::from(package.heap_pages()),
+    })
+}
+
+/// Package grant id bits of the grants `grants` gives a program: what the launch line compares
+/// with the manifest's.
+pub(crate) fn grant_bits_of(grants: SpawnGrants) -> u64 {
+    GrantId::ALL
+        .iter()
+        .filter(|grant| spawn_grant(**grant).is_some_and(|spawn| grants.contains(spawn)))
+        .fold(0, |bits, grant| bits | 1 << grant.id())
+}
+
+/// Longest a whole load may take (#446): every lookup, listing page and read of one start.
+/// A storage service that stalls, or answers slowly enough to pass it, ends the start with
+/// `STATUS_ETIMEDOUT` and frees the loader for the next caller.
+pub(crate) const LOAD_TIMEOUT_NS: u64 = 10_000_000_000;
+/// Most listing pages a load reads: as many as the apps folder's object limit fills, and one
+/// more for the short page that ends the listing. A service that answers more is refused.
+pub(crate) const LIST_PAGES_MAX: usize = APPS_MAX_OBJECTS.div_ceil(FOLDER_LIST_RECORDS) + 1;
+
+/// One request the loader asks the storage service, in the apps folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LoadRequest {
+    /// `LOOKUP` of a file name in the folder.
+    Lookup(AppFileName),
+    /// `LIST` of the folder from its `start`th child.
+    List { start: u64 },
+    /// `READ_AT` of `len` bytes at `offset` of store file `object`.
+    Read {
+        object: u64,
+        offset: u64,
+        len: usize,
+    },
+}
+
+/// How a load ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LoadOutcome {
+    /// The record, `other_count` other records and `package_len` package bytes are in the
+    /// buffers.
+    Installed {
+        package_len: usize,
+        other_count: usize,
+    },
+    /// No record of that name: not installed, whatever else the folder holds.
+    NotInstalled,
+    /// The record is there but a file cannot be read whole.
+    Unreadable(&'static str),
+    /// The load passed [`LOAD_TIMEOUT_NS`].
+    TimedOut,
+    /// The storage service went away during the load.
+    ServiceGone,
+    /// The object queue had no room for a request, or lost one. Only the kernel's driver of
+    /// the load sees the queue.
+    #[cfg(clean_slate_native_spawn)]
+    QueueFull,
+}
+
+/// What the loader needs next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LoadStep {
+    Submit(LoadRequest),
+    /// Poll the outstanding request.
+    Poll(u64),
+    Done(LoadOutcome),
+}
+
+/// Where a load puts what it reads: kernel memory, so the bytes checked are the bytes mapped.
+pub(crate) struct LoadBuffers<'a> {
+    pub(crate) record: &'a mut [u8; INSTALL_RECORD_BYTES],
+    pub(crate) others: &'a mut [[u8; INSTALL_RECORD_BYTES]; APPS_MAX_INSTALLED],
+    /// At least the package; its length is the largest package the load takes.
+    pub(crate) package: &'a mut [u8],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    FindRecord,
+    ReadRecord { object: u64 },
+    List { start: u64 },
+    ReadOther { index: usize },
+    FindPackage,
+    ReadPackage { object: u64, len: usize },
+}
+
+/// One start's reading of an app's files, as a state machine the kernel drives across syscall
+/// restarts (`native_spawn`): it says what to ask the storage service next, takes each answer,
+/// and ends with a [`LoadOutcome`]. It holds no memory of its own and does no I/O, so every
+/// path through it is host-tested. Each step first checks the deadline and that the storage
+/// service is live.
+///
+/// It looks up and reads `NAME.app`, lists the folder (at most [`LIST_PAGES_MAX`] pages) and
+/// reads every other `.app` file it holds (at most `APPS_MAX_INSTALLED`), then looks up and
+/// reads `NAME.csapp`, one request of at most `OBJECT_MAX_PAYLOAD_BYTES` at a time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Load {
+    name: [u8; PROGRAM_NAME_MAX],
+    name_len: usize,
+    phase: Phase,
+    /// The outstanding request, 0 for none.
+    request: u64,
+    /// Package bytes read so far.
+    read: usize,
+    others: [u64; APPS_MAX_INSTALLED],
+    other_count: usize,
+    pages: usize,
+    deadline_ns: u64,
+}
+
+/// The deadline of a load begun at `now_ns` ([`LOAD_TIMEOUT_NS`] later), or `None` with no
+/// calibrated clock: then no load may begin, since nothing would bound it (review L-a).
+pub(crate) fn load_deadline(now_ns: Option<u64>) -> Option<u64> {
+    now_ns.map(|now| now.saturating_add(LOAD_TIMEOUT_NS))
+}
+
+impl Load {
+    /// A load of app `name`, which must end by `deadline_ns` ([`load_deadline`]); `None` when
+    /// `name` cannot be installed.
+    pub(crate) fn new(name: &[u8], deadline_ns: u64) -> Option<Self> {
+        record_file_name(name)?;
+        let mut stored = [0; PROGRAM_NAME_MAX];
+        stored[..name.len()].copy_from_slice(name);
+        Some(Self {
+            name: stored,
+            name_len: name.len(),
+            phase: Phase::FindRecord,
+            request: 0,
+            read: 0,
+            others: [0; APPS_MAX_INSTALLED],
+            other_count: 0,
+            pages: 0,
+            deadline_ns,
+        })
+    }
+
+    pub(crate) fn name(&self) -> &[u8] {
+        &self.name[..self.name_len]
+    }
+
+    pub(crate) fn deadline_ns(&self) -> u64 {
+        self.deadline_ns
+    }
+
+    /// The request in flight, which whoever ends the load must withdraw.
+    pub(crate) fn outstanding(&self) -> Option<u64> {
+        (self.request != 0).then_some(self.request)
+    }
+
+    /// What to do next at `now_ns`, with the storage service live or not.
+    pub(crate) fn step(&self, now_ns: u64, service_live: bool) -> LoadStep {
+        if now_ns >= self.deadline_ns {
+            return LoadStep::Done(LoadOutcome::TimedOut);
+        }
+        if !service_live {
+            return LoadStep::Done(LoadOutcome::ServiceGone);
+        }
+        if self.request != 0 {
+            return LoadStep::Poll(self.request);
+        }
+        let file = match self.phase {
+            Phase::FindRecord => record_file_name(self.name()),
+            Phase::FindPackage => package_file_name(self.name()),
+            Phase::ReadRecord { object } => {
+                return LoadStep::Submit(LoadRequest::Read {
+                    object,
+                    offset: 0,
+                    len: INSTALL_RECORD_BYTES,
+                })
+            }
+            Phase::List { start } => return LoadStep::Submit(LoadRequest::List { start }),
+            Phase::ReadOther { index } => {
+                return LoadStep::Submit(LoadRequest::Read {
+                    object: self.others[index],
+                    offset: 0,
+                    len: INSTALL_RECORD_BYTES,
+                })
+            }
+            Phase::ReadPackage { object, len } => {
+                return LoadStep::Submit(LoadRequest::Read {
+                    object,
+                    offset: self.read as u64,
+                    len: (len - self.read).min(OBJECT_MAX_PAYLOAD_BYTES),
+                })
+            }
+        };
+        match file {
+            Some(file) => LoadStep::Submit(LoadRequest::Lookup(file)),
+            None => LoadStep::Done(LoadOutcome::NotInstalled),
+        }
+    }
+
+    /// The request just submitted is `request`.
+    pub(crate) fn submitted(&mut self, request: u64) {
+        self.request = request;
+    }
+
+    fn next_other(&self, index: usize) -> Phase {
+        if index < self.other_count {
+            Phase::ReadOther { index }
+        } else {
+            Phase::FindPackage
+        }
+    }
+
+    /// The outstanding request returned `bytes`; `Some` when the load is over.
+    pub(crate) fn took(
+        &mut self,
+        bytes: &[u8],
+        buffers: &mut LoadBuffers<'_>,
+    ) -> Option<LoadOutcome> {
+        self.request = 0;
+        let unreadable = |why| Some(LoadOutcome::Unreadable(why));
+        match self.phase {
+            Phase::FindRecord => match file_of(bytes, INSTALL_RECORD_BYTES) {
+                Some((object, INSTALL_RECORD_BYTES)) => {
+                    self.phase = Phase::ReadRecord { object };
+                    None
+                }
+                _ => unreadable("install record size"),
+            },
+            Phase::ReadRecord { .. } => {
+                if bytes.len() != INSTALL_RECORD_BYTES {
+                    return unreadable("short install record");
+                }
+                buffers.record.copy_from_slice(bytes);
+                self.phase = Phase::List { start: 0 };
+                None
+            }
+            Phase::List { start } => {
+                self.pages += 1;
+                if self.pages > LIST_PAGES_MAX {
+                    return unreadable("apps listing too long");
+                }
+                if bytes.len() % FOLDER_RECORD_BYTES != 0
+                    || bytes.len() > FOLDER_LIST_RECORDS * FOLDER_RECORD_BYTES
+                {
+                    return unreadable("apps listing");
+                }
+                let own = record_file_name(self.name());
+                for child in bytes.chunks_exact(FOLDER_RECORD_BYTES) {
+                    let Some(child) = FolderRecord::decode(child) else {
+                        return unreadable("apps listing");
+                    };
+                    let other_record = child.kind == FolderEntryKind::File
+                        && app_of_record_file(child.name()).is_some()
+                        && own.is_some_and(|own| own.as_bytes() != child.name());
+                    if !other_record {
+                        continue;
+                    }
+                    if self.other_count == APPS_MAX_INSTALLED {
+                        return unreadable("too many install records");
+                    }
+                    self.others[self.other_count] = child.id;
+                    self.other_count += 1;
+                }
+                let listed = bytes.len() / FOLDER_RECORD_BYTES;
+                self.phase = if listed == FOLDER_LIST_RECORDS {
+                    Phase::List {
+                        start: start + listed as u64,
+                    }
+                } else {
+                    *buffers.others = [[0; INSTALL_RECORD_BYTES]; APPS_MAX_INSTALLED];
+                    self.next_other(0)
+                };
+                None
+            }
+            Phase::ReadOther { index } => {
+                // A record that is not whole stays zeros, which decodes as no record.
+                if bytes.len() == INSTALL_RECORD_BYTES {
+                    buffers.others[index].copy_from_slice(bytes);
+                }
+                self.phase = self.next_other(index + 1);
+                None
+            }
+            Phase::FindPackage => match file_of(bytes, buffers.package.len()) {
+                Some((_, 0)) | None => unreadable("package size"),
+                Some((object, len)) => {
+                    self.phase = Phase::ReadPackage { object, len };
+                    self.read = 0;
+                    None
+                }
+            },
+            Phase::ReadPackage { len, .. } => {
+                let expected = (len - self.read).min(OBJECT_MAX_PAYLOAD_BYTES);
+                if bytes.len() != expected {
+                    return unreadable("short package");
+                }
+                buffers.package[self.read..self.read + expected].copy_from_slice(bytes);
+                self.read += expected;
+                (self.read == len).then_some(LoadOutcome::Installed {
+                    package_len: len,
+                    other_count: self.other_count,
+                })
+            }
+        }
+    }
+
+    /// The outstanding request completed with a store status; `Some` when the load is over.
+    pub(crate) fn failed(&mut self) -> Option<LoadOutcome> {
+        self.request = 0;
+        match self.phase {
+            Phase::FindRecord => Some(LoadOutcome::NotInstalled),
+            Phase::FindPackage => Some(LoadOutcome::Unreadable("no package")),
+            // Another record that cannot be read installs nothing: its slot stays zeros.
+            Phase::ReadOther { index } => {
+                self.phase = self.next_other(index + 1);
+                None
+            }
+            Phase::ReadRecord { .. } | Phase::List { .. } | Phase::ReadPackage { .. } => {
+                Some(LoadOutcome::Unreadable("read failed"))
+            }
+        }
+    }
+}
+
+/// The file a lookup returned, if it is a file of at most `max` bytes.
+fn file_of(bytes: &[u8], max: usize) -> Option<(u64, usize)> {
+    let record = FolderRecord::decode(bytes)?;
+    let len = usize::try_from(record.len).ok()?;
+    (record.kind == FolderEntryKind::File && len <= max).then_some((record.id, len))
+}
+
+/// What a syscall 30 call by a caller with a load in progress does (#446 M1). The caller's
+/// thread is blocked in START while it loads, so the only call it can make is that START
+/// restarted with the same registers: that one continues the load. Anything else (another op,
+/// or START with other registers) abandons the load: the kernel never reads the request from
+/// user memory again once the load has begun.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Resume {
+    /// No load is the caller's: an ordinary call.
+    Fresh,
+    Continue,
+    Abandon,
+}
+
+/// [`Resume`] for a call with op `op` and argument registers `registers` (`rsi`, `rdx`, `r10`,
+/// `r8`, `r9`), when the load in progress is `owner`'s, begun with `begun`.
+pub(crate) fn resume_for(
+    load: Option<(u64, [u64; 5])>,
+    caller: u64,
+    op: u64,
+    registers: [u64; 5],
+) -> Resume {
+    match load {
+        Some((owner, begun)) if owner == caller => {
+            if op == clean_slate_native_abi::spawn::SPAWN_OP_START && begun == registers {
+                Resume::Continue
+            } else {
+                Resume::Abandon
+            }
+        }
+        _ => Resume::Fresh,
+    }
+}
+
+#[cfg(clean_slate_native_spawn)]
+pub(crate) use kernel::{load_buffers, loaded};
+
+/// The loader's buffers: kernel memory no process maps. One load runs at a time, system wide
+/// (`native_spawn` owns it), so one set is enough.
+#[cfg(clean_slate_native_spawn)]
+mod kernel {
+    use super::LoadBuffers;
+    use crate::sync::global_cell::GlobalCell;
+    use clean_slate_native_abi::apps::{APPS_MAX_BYTES, APPS_MAX_INSTALLED, INSTALL_RECORD_BYTES};
+
+    const PACKAGE_MAX: usize = APPS_MAX_BYTES as usize;
+
+    static RECORD: GlobalCell<[u8; INSTALL_RECORD_BYTES]> =
+        GlobalCell::new([0; INSTALL_RECORD_BYTES]);
+    static OTHERS: GlobalCell<[[u8; INSTALL_RECORD_BYTES]; APPS_MAX_INSTALLED]> =
+        GlobalCell::new([[0; INSTALL_RECORD_BYTES]; APPS_MAX_INSTALLED]);
+    static PACKAGE: GlobalCell<[u8; PACKAGE_MAX]> = GlobalCell::new([0; PACKAGE_MAX]);
+
+    /// The buffers, for the one load in progress.
+    ///
+    /// The `'static` borrows here and in [`loaded`] are sound only because every caller runs
+    /// inside a syscall with interrupts masked on the one CPU, holds the borrow only until that
+    /// syscall blocks or returns, and only one load exists at a time: no two borrows are ever
+    /// live together. A second CPU, or a borrow kept across a block, would break this.
+    pub(crate) fn load_buffers() -> LoadBuffers<'static> {
+        LoadBuffers {
+            record: unsafe { &mut *RECORD.get() },
+            others: unsafe { &mut *OTHERS.get() },
+            package: unsafe { &mut *PACKAGE.get() },
+        }
+    }
+
+    /// The record, the other records and the package of a load that ended
+    /// [`super::LoadOutcome::Installed`]. Sound under the invariant of [`load_buffers`]: the
+    /// caller reads them within the START that ended the load, before it blocks or returns.
+    pub(crate) fn loaded(
+        package_len: usize,
+        other_count: usize,
+    ) -> (
+        &'static [u8],
+        &'static [[u8; INSTALL_RECORD_BYTES]],
+        &'static [u8],
+    ) {
+        let record: &'static [u8; INSTALL_RECORD_BYTES] = unsafe { &*RECORD.get() };
+        let others: &'static [[u8; INSTALL_RECORD_BYTES]; APPS_MAX_INSTALLED] =
+            unsafe { &*OTHERS.get() };
+        let package: &'static [u8; PACKAGE_MAX] = unsafe { &*PACKAGE.get() };
+        (
+            record,
+            &others[..other_count.min(APPS_MAX_INSTALLED)],
+            &package[..package_len.min(PACKAGE_MAX)],
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clean_slate_native_abi::apps::{INSTALL_RECORD_BYTES, PROGRAM_INSTALLED_MIN};
+    use clean_slate_package::{
+        encode, LoadSpec, ManifestSpec, Segment, Version, HASH_OFFSET, HEADER_SIZE, SEGMENT_R,
+        SEGMENT_W, SEGMENT_X,
+    };
+
+    const PROGRAM: u16 = PROGRAM_INSTALLED_MIN + 2;
+
+    fn package(name: &str, grants: &[GrantId], window: bool, base: u64, span: u32) -> Vec<u8> {
+        let image: Vec<u8> = (0..96u8).collect();
+        let segments = [
+            Segment {
+                offset_from_base: 0,
+                file_offset: 0,
+                filesz: 64,
+                memsz: 64,
+                flags: SEGMENT_R | SEGMENT_X,
+            },
+            Segment {
+                offset_from_base: 0x1000,
+                file_offset: 64,
+                filesz: 32,
+                memsz: span,
+                flags: SEGMENT_R | SEGMENT_W,
+            },
+        ];
+        encode(
+            &ManifestSpec {
+                name,
+                version: Version::default(),
+                has_window: window,
+                heap_pages: 2,
+                grants,
+            },
+            &LoadSpec {
+                load_base: base,
+                entry_offset: 8,
+                stack_pages: 4,
+                segments: &segments,
+            },
+            &image,
+        )
+        .unwrap()
+    }
+
+    fn bits(grants: &[GrantId]) -> u64 {
+        grants.iter().fold(0, |bits, grant| bits | 1 << grant.id())
+    }
+
+    /// The record the installer writes for `package`, allowing `allowed` of what it asks.
+    fn record_for(name: &str, package: &[u8], allowed: u64) -> Vec<u8> {
+        let parsed = Package::parse(package).unwrap();
+        let requested = parsed
+            .grants()
+            .fold(0, |bits, grant| bits | 1 << grant.id());
+        let hash: [u8; 32] = package[HASH_OFFSET..HEADER_SIZE].try_into().unwrap();
+        InstallRecord::new(
+            name.as_bytes(),
+            PROGRAM,
+            [0; 3],
+            requested,
+            allowed & requested,
+            package.len() as u32,
+            hash,
+        )
+        .unwrap()
+        .encode()
+        .to_vec()
+    }
+
+    fn good() -> (Vec<u8>, Vec<u8>) {
+        let package = package(
+            "hellopkg",
+            &[GrantId::Console],
+            false,
+            PROGRAM_LOAD_BASE,
+            0x2000,
+        );
+        (
+            record_for("hellopkg", &package, bits(&[GrantId::Console])),
+            package,
+        )
+    }
+
+    fn free(_: u16, _: &[u8]) -> bool {
+        false
+    }
+
+    /// Review L1: an installed app may not ask for more heap or stack than the stated caps.
+    #[test]
+    fn heap_and_stack_over_the_installed_caps_are_refused() {
+        let console = bits(&[GrantId::Console]);
+        let with = |heap_pages: u32, stack_pages: u32| {
+            let segments = [Segment {
+                offset_from_base: 0,
+                file_offset: 0,
+                filesz: 16,
+                memsz: 16,
+                flags: SEGMENT_R | SEGMENT_X,
+            }];
+            let package = encode(
+                &ManifestSpec {
+                    name: "p",
+                    version: Version::default(),
+                    has_window: false,
+                    heap_pages,
+                    grants: &[GrantId::Console],
+                },
+                &LoadSpec {
+                    load_base: PROGRAM_LOAD_BASE,
+                    entry_offset: 0,
+                    stack_pages,
+                    segments: &segments,
+                },
+                &[0; 16],
+            )
+            .unwrap();
+            let record = record_for("p", &package, console);
+            check_install(&record, &package, b"p", &[], free).map(|_| ())
+        };
+        let heap = INSTALLED_HEAP_PAGES_MAX as u32;
+        let stack = INSTALLED_STACK_PAGES_MAX as u32;
+        assert_eq!(with(heap, stack), Ok(()));
+        assert_eq!(with(heap + 1, 4), Err(PackageRefusal::HeapTooLarge));
+        assert_eq!(with(0, stack + 1), Err(PackageRefusal::StackTooLarge));
+        assert_eq!(
+            PackageRefusal::HeapTooLarge.audit_count(),
+            package_refusal::HEAP
+        );
+    }
+
+    // --- the loader (review M1, M3) ---
+
+    use clean_slate_native_abi::object::{FolderEntryKind, FolderRecord};
+
+    /// A storage service for the loader: files in the apps folder, and how it misbehaves.
+    struct FakeFolder {
+        files: Vec<(Vec<u8>, u64, Vec<u8>)>,
+        /// Never answers.
+        stalled: bool,
+        /// Answers every listing with a full page of files that are not records.
+        babbling: bool,
+    }
+
+    impl FakeFolder {
+        fn with(files: &[(&str, &[u8])]) -> Self {
+            Self {
+                files: files
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (name, bytes))| {
+                        (name.as_bytes().to_vec(), 100 + index as u64, bytes.to_vec())
+                    })
+                    .collect(),
+                stalled: false,
+                babbling: false,
+            }
+        }
+
+        fn record_of(&self, id: u64, name: &[u8], len: usize) -> Vec<u8> {
+            FolderRecord::new(id, 1, len as u64, FolderEntryKind::File, name)
+                .encode()
+                .to_vec()
+        }
+
+        /// The answer to `request`: `Ok(bytes)`, `Err(())` for a store status, `None` while
+        /// it stalls.
+        fn answer(&self, request: LoadRequest) -> Option<Result<Vec<u8>, ()>> {
+            if self.stalled {
+                return None;
+            }
+            Some(match request {
+                LoadRequest::Lookup(file) => self
+                    .files
+                    .iter()
+                    .find(|(name, _, _)| name == file.as_bytes())
+                    .map(|(name, id, bytes)| self.record_of(*id, name, bytes.len()))
+                    .ok_or(()),
+                LoadRequest::List { start } => {
+                    if self.babbling {
+                        return Some(Ok((0..FOLDER_LIST_RECORDS)
+                            .flat_map(|index| self.record_of(index as u64 + 1, b"noise", 0))
+                            .collect()));
+                    }
+                    Ok(self
+                        .files
+                        .iter()
+                        .skip(start as usize)
+                        .take(FOLDER_LIST_RECORDS)
+                        .flat_map(|(name, id, bytes)| self.record_of(*id, name, bytes.len()))
+                        .collect())
+                }
+                LoadRequest::Read {
+                    object,
+                    offset,
+                    len,
+                } => self
+                    .files
+                    .iter()
+                    .find(|(_, id, _)| *id == object)
+                    .map(|(_, _, bytes)| {
+                        let start = (offset as usize).min(bytes.len());
+                        bytes[start..(start + len).min(bytes.len())].to_vec()
+                    })
+                    .ok_or(()),
+            })
+        }
+    }
+
+    struct Ended {
+        outcome: LoadOutcome,
+        /// The request in flight when it ended, which the kernel withdraws.
+        outstanding: Option<u64>,
+        record: [u8; INSTALL_RECORD_BYTES],
+        others: Vec<[u8; INSTALL_RECORD_BYTES]>,
+        package: Vec<u8>,
+        steps: usize,
+    }
+
+    /// Drives a load of `name` against `folder` as the kernel does, one millisecond per step;
+    /// the service goes away after `live_steps` steps.
+    fn drive(folder: &FakeFolder, name: &[u8], live_steps: usize) -> Ended {
+        let mut load = Load::new(name, LOAD_TIMEOUT_NS).unwrap();
+        let mut record = [0u8; INSTALL_RECORD_BYTES];
+        let mut others = [[0u8; INSTALL_RECORD_BYTES]; APPS_MAX_INSTALLED];
+        let mut package = vec![0u8; clean_slate_native_abi::apps::APPS_MAX_BYTES as usize];
+        let mut pending = None;
+        let mut next_id = 1;
+        for step in 0.. {
+            let now = step as u64 * 1_000_000;
+            let outcome = match load.step(now, step < live_steps) {
+                LoadStep::Done(outcome) => Some(outcome),
+                LoadStep::Submit(request) => {
+                    pending = Some(request);
+                    load.submitted(next_id);
+                    next_id += 1;
+                    None
+                }
+                LoadStep::Poll(_) => match folder.answer(pending.unwrap()) {
+                    None => None,
+                    Some(answer) => {
+                        let mut buffers = LoadBuffers {
+                            record: &mut record,
+                            others: &mut others,
+                            package: &mut package,
+                        };
+                        match answer {
+                            Ok(bytes) => load.took(&bytes, &mut buffers),
+                            Err(()) => load.failed(),
+                        }
+                    }
+                },
+            };
+            if let Some(outcome) = outcome {
+                let (package_len, other_count) = match outcome {
+                    LoadOutcome::Installed {
+                        package_len,
+                        other_count,
+                    } => (package_len, other_count),
+                    _ => (0, 0),
+                };
+                return Ended {
+                    outcome,
+                    outstanding: load.outstanding(),
+                    record,
+                    others: others[..other_count].to_vec(),
+                    package: package[..package_len].to_vec(),
+                    steps: step,
+                };
+            }
+        }
+        unreachable!()
+    }
+
+    #[test]
+    fn a_load_reads_the_record_every_other_record_and_the_package_once() {
+        let (record, package) = good();
+        let other = InstallRecord::new(b"other", PROGRAM + 1, [0; 3], 0, 0, 1, [0; 32])
+            .unwrap()
+            .encode();
+        let folder = FakeFolder::with(&[
+            ("hellopkg.csapp", &package),
+            ("hellopkg.app", &record),
+            ("other.app", &other),
+            ("programs.next", &[0; 16]),
+        ]);
+        let ended = drive(&folder, b"hellopkg", usize::MAX);
+        assert_eq!(
+            ended.outcome,
+            LoadOutcome::Installed {
+                package_len: package.len(),
+                other_count: 1
+            }
+        );
+        assert_eq!(ended.outstanding, None);
+        assert_eq!(&ended.record[..], &record[..]);
+        assert_eq!(&ended.others[0][..], &other[..]);
+        assert_eq!(ended.package, package);
+        // What was read is what the checks pass.
+        assert!(check_install(
+            &ended.record,
+            &ended.package,
+            b"hellopkg",
+            &ended.others,
+            free
+        )
+        .is_ok());
+    }
+
+    /// Review rule 6 at the loader: no record is not installed, a record without a package is
+    /// refused, and a record of the wrong size is refused; none falls back to a bare package.
+    #[test]
+    fn a_load_without_a_whole_record_or_a_package_installs_nothing() {
+        let (record, package) = good();
+        let bare = FakeFolder::with(&[("hellopkg.csapp", &package)]);
+        assert_eq!(
+            drive(&bare, b"hellopkg", usize::MAX).outcome,
+            LoadOutcome::NotInstalled
+        );
+        let no_package = FakeFolder::with(&[("hellopkg.app", &record)]);
+        assert_eq!(
+            drive(&no_package, b"hellopkg", usize::MAX).outcome,
+            LoadOutcome::Unreadable("no package")
+        );
+        let empty_record = FakeFolder::with(&[("hellopkg.app", b""), ("hellopkg.csapp", &package)]);
+        assert_eq!(
+            drive(&empty_record, b"hellopkg", usize::MAX).outcome,
+            LoadOutcome::Unreadable("install record size")
+        );
+        assert!(Load::new(b"no/slash", 1).is_none());
+    }
+
+    /// Review M3: a service that never answers ends the load at its deadline, with the request
+    /// in flight handed back for the kernel to withdraw.
+    #[test]
+    fn a_stalled_service_times_the_load_out() {
+        let (record, package) = good();
+        let mut folder =
+            FakeFolder::with(&[("hellopkg.app", &record), ("hellopkg.csapp", &package)]);
+        folder.stalled = true;
+        let ended = drive(&folder, b"hellopkg", usize::MAX);
+        assert_eq!(ended.outcome, LoadOutcome::TimedOut);
+        assert_eq!(ended.outstanding, Some(1));
+        assert_eq!(ended.steps as u64, LOAD_TIMEOUT_NS / 1_000_000);
+    }
+
+    /// Review M3: a service that goes away ends the load at the next step.
+    #[test]
+    fn a_service_that_goes_away_ends_the_load() {
+        let (record, package) = good();
+        let folder = FakeFolder::with(&[("hellopkg.app", &record), ("hellopkg.csapp", &package)]);
+        let ended = drive(&folder, b"hellopkg", 3);
+        assert_eq!(ended.outcome, LoadOutcome::ServiceGone);
+        assert_eq!(ended.steps, 3);
+    }
+
+    /// Review M3: a service that answers every listing with a full page is refused after the
+    /// most pages the folder's object limit can fill.
+    #[test]
+    fn a_babbling_listing_is_cut_off() {
+        let (record, package) = good();
+        let mut folder =
+            FakeFolder::with(&[("hellopkg.app", &record), ("hellopkg.csapp", &package)]);
+        folder.babbling = true;
+        let ended = drive(&folder, b"hellopkg", usize::MAX);
+        assert_eq!(
+            ended.outcome,
+            LoadOutcome::Unreadable("apps listing too long")
+        );
+        assert_eq!(LIST_PAGES_MAX, 6);
+        // Lookup, read, then LIST_PAGES_MAX + 1 listings, each a submit and a poll.
+        assert_eq!(ended.steps, 2 * (2 + LIST_PAGES_MAX + 1) - 1);
+    }
+
+    /// Review L-a: without a calibrated clock there is no deadline, and so no load begins.
+    #[test]
+    fn no_load_begins_without_a_clock() {
+        assert_eq!(load_deadline(None), None);
+        assert_eq!(load_deadline(Some(5)), Some(5 + LOAD_TIMEOUT_NS));
+        assert_eq!(load_deadline(Some(u64::MAX)), Some(u64::MAX));
+        // Every load has a deadline, and reaching it ends the load.
+        let load = Load::new(b"hellopkg", 7).unwrap();
+        assert_eq!(load.deadline_ns(), 7);
+        assert_eq!(load.step(7, true), LoadStep::Done(LoadOutcome::TimedOut));
+    }
+
+    /// Review M1: once a load is a caller's, only the same START restarted continues it;
+    /// another op, or START with any other register (so another name or argument block),
+    /// abandons it. Other callers are unaffected by it.
+    #[test]
+    fn only_the_same_start_continues_a_load() {
+        use clean_slate_native_abi::spawn::{SPAWN_OP_START, SPAWN_OP_STOP, SPAWN_OP_WAIT};
+        let begun = [0x1000, 8, 0x2000, 4, 1];
+        let load = Some((7, begun));
+        assert_eq!(resume_for(load, 7, SPAWN_OP_START, begun), Resume::Continue);
+        for register in 0..5 {
+            let mut changed = begun;
+            changed[register] ^= 1;
+            assert_eq!(
+                resume_for(load, 7, SPAWN_OP_START, changed),
+                Resume::Abandon,
+                "register {register}"
+            );
+        }
+        for op in [SPAWN_OP_WAIT, SPAWN_OP_STOP, 99] {
+            assert_eq!(resume_for(load, 7, op, begun), Resume::Abandon);
+        }
+        assert_eq!(resume_for(load, 8, SPAWN_OP_START, begun), Resume::Fresh);
+        assert_eq!(resume_for(None, 7, SPAWN_OP_START, begun), Resume::Fresh);
+    }
+
+    #[test]
+    fn a_good_install_gives_its_manifest_grants_and_image() {
+        let (record, package) = good();
+        let plan = check_install(&record, &package, b"hellopkg", &[], free).unwrap();
+        assert_eq!(plan.name, "hellopkg");
+        assert_eq!(plan.program, PROGRAM);
+        assert_eq!(plan.grants, SpawnGrants::CONSOLE);
+        assert_eq!(plan.manifest_grants, bits(&[GrantId::Console]));
+        assert_eq!(grant_bits_of(plan.grants), plan.manifest_grants);
+        assert_eq!(plan.image.len(), 96);
+        assert_eq!(plan.segments().len(), 2);
+        assert_eq!(plan.segments()[1].memsz, 0x2000);
+        assert_eq!(
+            (plan.entry_offset, plan.stack_pages, plan.heap_pages),
+            (8, 4, 2)
+        );
+    }
+
+    #[test]
+    fn a_grant_the_installer_did_not_allow_refuses_the_launch() {
+        let asked = [GrantId::Console, GrantId::NetworkClient];
+        let package = package("netpkg", &asked, false, PROGRAM_LOAD_BASE, 0x1000);
+        let record = record_for("netpkg", &package, bits(&[GrantId::Console]));
+        assert_eq!(
+            check_install(&record, &package, b"netpkg", &[], free),
+            Err(PackageRefusal::GrantNotAllowed {
+                missing: bits(&[GrantId::NetworkClient]),
+                program: PROGRAM
+            })
+        );
+        let record = record_for("netpkg", &package, bits(&asked));
+        let plan = check_install(&record, &package, b"netpkg", &[], free).unwrap();
+        assert_eq!(
+            plan.grants,
+            SpawnGrants::CONSOLE.union(SpawnGrants::NETWORK_CLIENT)
+        );
+    }
+
+    #[test]
+    fn the_manifest_must_ask_for_what_the_record_says_it_requested() {
+        let package = package("p", &[GrantId::Console], false, PROGRAM_LOAD_BASE, 0x1000);
+        let hash: [u8; 32] = package[HASH_OFFSET..HEADER_SIZE].try_into().unwrap();
+        let record = InstallRecord::new(
+            b"p",
+            PROGRAM,
+            [0; 3],
+            bits(&[GrantId::Console, GrantId::Spawn]),
+            bits(&[GrantId::Console]),
+            package.len() as u32,
+            hash,
+        )
+        .unwrap()
+        .encode();
+        assert_eq!(
+            check_install(&record, &package, b"p", &[], free),
+            Err(PackageRefusal::RequestedMismatch)
+        );
+    }
+
+    #[test]
+    fn grants_a_program_cannot_hold_are_refused() {
+        // The record never allows them (`INSTALLABLE_GRANTS`), so they are refused as not
+        // allowed, before the kernel's own check.
+        for grant in [
+            GrantId::NetworkStats,
+            GrantId::GraphicsAppRole,
+            GrantId::HomeDirectory,
+            GrantId::DocumentsDirectory,
+            GrantId::SystemObserver,
+            GrantId::LedgerReader,
+        ] {
+            let package = package("p", &[grant], false, PROGRAM_LOAD_BASE, 0x1000);
+            let record = record_for("p", &package, u64::MAX & !1 & !(1 << grant.id()));
+            assert!(matches!(
+                check_install(&record, &package, b"p", &[], free),
+                Err(PackageRefusal::GrantNotAllowed { .. })
+            ));
+        }
+        let both = [GrantId::ConsoleClient, GrantId::ConsoleSession];
+        let package = package("p", &both, false, PROGRAM_LOAD_BASE, 0x1000);
+        let record = record_for("p", &package, bits(&both));
+        assert_eq!(
+            check_install(&record, &package, b"p", &[], free),
+            Err(PackageRefusal::ConsoleClientAndSession)
+        );
+    }
+
+    #[test]
+    fn only_console_programs_that_fit_below_the_launch_page_start() {
+        let console = bits(&[GrantId::Console]);
+        let check = |package: &[u8]| {
+            check_install(&record_for("w", package, console), package, b"w", &[], free).map(|_| ())
+        };
+        let windowed = package("w", &[GrantId::Console], true, PROGRAM_LOAD_BASE, 0x1000);
+        assert_eq!(check(&windowed), Err(PackageRefusal::Window));
+        let elsewhere = package("w", &[GrantId::Console], false, 0x40_0000, 0x1000);
+        assert_eq!(check(&elsewhere), Err(PackageRefusal::LoadBase));
+        // The second segment starts at 0x1000; its zero fill may reach the launch page and
+        // no further.
+        let fits = (PROGRAM_IMAGE_SPAN - 0x1000) as u32;
+        let at_limit = package("w", &[GrantId::Console], false, PROGRAM_LOAD_BASE, fits);
+        assert_eq!(check(&at_limit), Ok(()));
+        let over = package("w", &[GrantId::Console], false, PROGRAM_LOAD_BASE, fits + 1);
+        assert_eq!(check(&over), Err(PackageRefusal::ImageSpan));
+    }
+
+    #[test]
+    fn the_record_and_the_manifest_must_name_the_app_asked_for() {
+        let (record, package) = good();
+        assert_eq!(
+            check_install(&record, &package, b"other", &[], free),
+            Err(PackageRefusal::RecordName)
+        );
+        // A record for `other` beside a package that calls itself `hellopkg`.
+        let record = record_for("other", &package, bits(&[GrantId::Console]));
+        assert_eq!(
+            check_install(&record, &package, b"other", &[], free),
+            Err(PackageRefusal::ManifestName)
+        );
+    }
+
+    /// Review rule 5: a name that is a program-table name in another case, or another installed
+    /// app's in any case, is refused, and so is a number another record holds. A record that
+    /// does not decode installs nothing and blocks nothing.
+    #[test]
+    fn names_and_numbers_clash_with_built_ins_and_other_records() {
+        let console = bits(&[GrantId::Console]);
+        let hello = package(
+            "HELLO",
+            &[GrantId::Console],
+            false,
+            PROGRAM_LOAD_BASE,
+            0x1000,
+        );
+        let record = record_for("HELLO", &hello, console);
+        assert_eq!(
+            check_install(&record, &hello, b"HELLO", &[], free),
+            Err(PackageRefusal::NameClash)
+        );
+        let (record, package) = good();
+        let other = |name: &str, program: u16| -> [u8; INSTALL_RECORD_BYTES] {
+            InstallRecord::new(name.as_bytes(), program, [0; 3], 0, 0, 1, [0; 32])
+                .unwrap()
+                .encode()
+        };
+        assert_eq!(
+            check_install(&record, &package, b"hellopkg", &[other("x", PROGRAM)], free),
+            Err(PackageRefusal::ProgramShared)
+        );
+        assert_eq!(
+            check_install(
+                &record,
+                &package,
+                b"hellopkg",
+                &[other("HelloPkg", PROGRAM + 1)],
+                free
+            ),
+            Err(PackageRefusal::NameClash)
+        );
+        let others = [other("x", PROGRAM + 1), [0; INSTALL_RECORD_BYTES]];
+        assert!(check_install(&record, &package, b"hellopkg", &others, free).is_ok());
+    }
+
+    /// Review rules 1, 2 and 6: the record must be the named app's, and a package is never
+    /// run on its own: no record bytes, or a damaged record, refuse it.
+    #[test]
+    fn a_package_without_a_good_record_never_runs() {
+        let (record, package) = good();
+        assert!(matches!(
+            check_install(&[], &package, b"hellopkg", &[], free),
+            Err(PackageRefusal::Record(_))
+        ));
+        let mut damaged = record.clone();
+        damaged[0] ^= 1;
+        assert!(matches!(
+            check_install(&damaged, &package, b"hellopkg", &[], free),
+            Err(PackageRefusal::Record(_))
+        ));
+        assert!(matches!(
+            check_install(&record, &[], b"hellopkg", &[], free),
+            Err(PackageRefusal::PackageLength)
+        ));
+    }
+
+    #[test]
+    fn a_program_number_in_use_under_another_name_is_refused() {
+        let (record, package) = good();
+        let mut seen = None;
+        assert_eq!(
+            check_install(&record, &package, b"hellopkg", &[], |program, name| {
+                seen = Some((program, name.to_vec()));
+                true
+            }),
+            Err(PackageRefusal::ProgramNumberInUse)
+        );
+        assert_eq!(seen, Some((PROGRAM, b"hellopkg".to_vec())));
+    }
+
+    #[test]
+    fn a_package_that_is_not_the_installed_one_is_refused() {
+        let (record, installed) = good();
+        // A valid package with different code, the same length, beside the same record.
+        let other = package(
+            "hellopkg",
+            &[GrantId::Console],
+            false,
+            PROGRAM_LOAD_BASE,
+            0x3000,
+        );
+        assert_eq!(other.len(), installed.len());
+        assert_eq!(
+            check_install(&record, &other, b"hellopkg", &[], free),
+            Err(PackageRefusal::HashMismatch)
+        );
+    }
+
+    /// What runs: the image, segments, grants and entry point.
+    fn what_runs(plan: &PackagePlan<'_>) -> (Vec<u8>, Vec<PlannedSegment>, SpawnGrants, u64) {
+        (
+            plan.image.to_vec(),
+            plan.segments().to_vec(),
+            plan.grants,
+            plan.entry_offset,
+        )
+    }
+
+    fn reseal(package: &mut [u8]) {
+        if package.len() < HEADER_SIZE {
+            return;
+        }
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(&package[..HASH_OFFSET]);
+        hasher.update(&package[HEADER_SIZE..]);
+        let hash: [u8; 32] = hasher.finalize().into();
+        package[HASH_OFFSET..HEADER_SIZE].copy_from_slice(&hash);
+    }
+
+    /// Fault injection over the classes the checker covers: every truncation of the record and
+    /// of the package, every single-bit flip of each, every package flip again with the
+    /// package's own hash recomputed (so the structural checks and the recorded hash are what
+    /// refuse it), and a package longer than recorded. None panics; none starts different
+    /// code or with other grants.
+    #[test]
+    fn every_truncation_and_bit_flip_is_refused_or_changes_nothing_that_runs() {
+        let (record, package) = good();
+        let expected =
+            what_runs(&check_install(&record, &package, b"hellopkg", &[], free).unwrap());
+        for len in 0..record.len() {
+            assert!(check_install(&record[..len], &package, b"hellopkg", &[], free).is_err());
+        }
+        for len in 0..package.len() {
+            assert!(
+                check_install(&record, &package[..len], b"hellopkg", &[], free).is_err(),
+                "package cut to {len}"
+            );
+        }
+        let mut longer = package.clone();
+        longer.push(0);
+        assert_eq!(
+            check_install(&record, &longer, b"hellopkg", &[], free),
+            Err(PackageRefusal::PackageLength)
+        );
+        for at in 0..INSTALL_RECORD_BYTES {
+            for bit in 0..8 {
+                let mut flipped = record.clone();
+                flipped[at] ^= 1 << bit;
+                if let Ok(plan) = check_install(&flipped, &package, b"hellopkg", &[], free) {
+                    // Only the record's program number (10..12) or app version (12..18) may
+                    // differ: what runs is the same.
+                    assert!(
+                        (10..18).contains(&at),
+                        "record byte {at} bit {bit} accepted"
+                    );
+                    assert_eq!(what_runs(&plan), expected);
+                }
+            }
+        }
+        for at in 0..package.len() {
+            for bit in 0..8 {
+                for resealed in [false, true] {
+                    let mut flipped = package.clone();
+                    flipped[at] ^= 1 << bit;
+                    if resealed {
+                        reseal(&mut flipped);
+                        if flipped == package {
+                            // The flip was in the package's own hash, which resealing rewrote.
+                            continue;
+                        }
+                    }
+                    assert!(
+                        check_install(&record, &flipped, b"hellopkg", &[], free).is_err(),
+                        "package byte {at} bit {bit} resealed={resealed} accepted"
+                    );
+                }
+            }
+        }
+    }
+}

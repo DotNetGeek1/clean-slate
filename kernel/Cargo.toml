@@ -54,6 +54,11 @@ m10-net-listen-self-test = ["m10-net-client-self-test"]
 # its exit, fault and stop, is refused a grant it does not hold, and exits with a child running,
 # which the kernel tears down with it (`cargo xtask test-m10-spawn`).
 m10-spawn-self-test = ["m3-entry-self-test"]
+# #446: the same lane's second boot. The storage service serves an apps directory the lane wrote
+# on the host, and the probe starts an installed app that is not in the program table, is refused
+# one whose manifest asks for a grant its install record does not allow (audited), and is refused
+# a corrupt and a truncated package without a kernel fault.
+m10-spawn-package-self-test = ["m10-spawn-self-test"]
 m4-crash-service-self-test = []
 m4-service-lifecycle-self-test = ["m3-entry-self-test"]
 m4-supervisor-self-test = ["m3-entry-self-test"]
@@ -180,6 +185,8 @@ clean-slate-capability = { path = "../capability" }
 clean-slate-graphics = { path = "../graphics" }
 clean-slate-linux-abi = { path = "../linux-abi", optional = true }
 clean-slate-native-abi = { path = "../native-abi" }
+# #446: installed apps are checked with the package format's own reader before they start.
+clean-slate-package = { path = "../package" }
 clean-slate-port = { path = "../port" }
 clean-slate-raster = { path = "../raster" }
 clean-slate-rootfs = { path = "../rootfs", optional = true }
@@ -195,6 +202,9 @@ clean-slate-graphics = { path = "../graphics", features = ["fake"] }
 # #509: host tests run a folder handle's requests through the storage service's checks.
 clean-slate-block = { path = "../block", features = ["alloc"] }
 clean-slate-store = { path = "../store" }
+# #446: host tests write packages and reseal them after a fault is injected.
+clean-slate-package = { path = "../package", features = ["alloc"] }
+sha2 = { version = "=0.10.9", default-features = false, features = ["force-soft"] }
 
 [build-dependencies]
 clean-slate-elf = { path = "../elf" }
