@@ -1163,24 +1163,26 @@ pub(crate) fn run() -> Result<(), XtaskError> {
 // 6. **Redirect a program** (#401): `hello rd > h1` sends hello's output to the file, not the
 //    terminal (no `[CON ]` line of hello's), `cat h1` shows it, and after `hello rd >> h1`,
 //    `wc h1` counts two lines.
-// 7. **Install** (#447): the lane put a package, `hello.csapp`, in home before the first boot
-//    (formatting the disk on the host as the storage service would). `app install hello.csapp
-//    --allow Console` installs it as program 0x8000 and `app list` shows it.
+// 7. **Install** (#447): the lane put two packages in home before the first boot (formatting
+//    the disk on the host as the storage service would). `app install hello.csapp --allow
+//    Console` is refused: `hello` is the program table's. `app install greeter.csapp --allow
+//    Console --sha256 <its hash>` installs `greeter` as program 0x8000, and `app list` shows
+//    it with the start of its hash.
 // 8. **Reboot** on the same disk: a new shell (it says `home=on`) answers `cat n2` with the
 //    old shell's `file-<pid>`, read back from the store; `app list` still shows the installed
-//    package; `app remove hello` removes it, the audit service prints the delete records of
+//    package; `app remove greeter` removes it, the audit service prints the delete records of
 //    its record and package (the apps folder is ledgered), and `app list` is empty.
 
 const NATIVE_ARTIFACTS: &str = "system-native-shell";
 
-/// #447: the package the lane installs, `hello.csapp` in home: `hello` 1.2.3 asking for the
-/// console, with a small image that is never started (starting a package is #446).
-fn lane_package() -> Result<Vec<u8>, XtaskError> {
+/// #447: a package named `name` 1.2.3 asking for the console, with a small image that is
+/// never started (starting a package is #446).
+fn lane_package(name: &str) -> Result<Vec<u8>, XtaskError> {
     use clean_slate_package::{encode, GrantId, LoadSpec, ManifestSpec, Segment, Version};
     let image: Vec<u8> = (0..0x200u32).map(|index| index as u8).collect();
     encode(
         &ManifestSpec {
-            name: "hello",
+            name,
             version: Version {
                 major: 1,
                 minor: 2,
@@ -1207,16 +1209,31 @@ fn lane_package() -> Result<Vec<u8>, XtaskError> {
     .map_err(|error| XtaskError::Validation(format!("lane package: {error:?}")))
 }
 
+/// The packages the lane puts in home: the one it installs, and one named like the program
+/// table's `hello`, which the shell must refuse.
+const LANE_PACKAGES: [&str; 2] = ["greeter", "hello"];
+
+/// #447: the SHA-256 of the lane's `greeter` package, in hex.
+fn greeter_sha256() -> Result<String, XtaskError> {
+    let bytes = lane_package("greeter")?;
+    let package = clean_slate_package::Package::parse(&bytes)
+        .map_err(|error| XtaskError::Validation(format!("lane package: {error:?}")))?;
+    Ok(package
+        .sha256()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
+}
+
 /// #447: formats the lane's blank disk on the host, as the storage service formats a blank
-/// disk, makes the fixed folders as it does when it starts, and puts [`lane_package`] in home
-/// as `hello.csapp`, the way a person or `fetch` puts a file there.
+/// disk, makes the fixed folders as it does when it starts, and puts each of
+/// [`LANE_PACKAGES`] in home as `NAME.csapp`, the way a person or `fetch` puts a file there.
 fn seed_package_disk(disk: &std::path::Path) -> Result<(), XtaskError> {
     use clean_slate_native_abi::directory::HOME_DIRECTORY_ID;
     use clean_slate_store::service::{ensure_folder_directories, resolve_folder_directory};
     let failed = |what: &str, error: clean_slate_store::StoreError| {
         XtaskError::Validation(format!("seeding {}: {what}: {error:?}", disk.display()))
     };
-    let bytes = lane_package()?;
     let device = DiskImage::open_with(disk, false)?;
     let mut store =
         clean_slate_store::ObjectStore::format(device).map_err(|error| failed("format", error))?;
@@ -1224,34 +1241,53 @@ fn seed_package_disk(disk: &std::path::Path) -> Result<(), XtaskError> {
     let home = resolve_folder_directory(&store, HOME_DIRECTORY_ID).ok_or_else(|| {
         XtaskError::Validation(format!("seeding {}: no home folder", disk.display()))
     })?;
-    let file = store
-        .create_file(home, "hello.csapp")
-        .map_err(|error| failed("create", error))?;
-    store
-        .write_object_at(file, "hello.csapp", 0, &bytes)
-        .map_err(|error| failed("write", error))?;
+    for name in LANE_PACKAGES {
+        let bytes = lane_package(name)?;
+        let file_name = format!("{name}.csapp");
+        let file = store
+            .create_file(home, &file_name)
+            .map_err(|error| failed("create", error))?;
+        store
+            .write_object_at(file, &file_name, 0, &bytes)
+            .map_err(|error| failed("write", error))?;
+    }
     store.commit().map_err(|error| failed("commit", error))?;
     Ok(())
 }
 
-/// #447: what `app list` prints for the installed package.
-const APP_LISTED: &str = "hello  1.2.3  program 0x8000  allowed: Console  denied: none";
+/// #447: the first line `app list` prints for the installed package: its name, version,
+/// program number and the first 16 hex digits of its hash.
+fn app_listed(sha256: &str) -> String {
+    format!("greeter 1.2.3 program 0x8000 sha256 {}", &sha256[..16])
+}
 
-/// #447: install the seeded package and list it, on the first boot.
-const APP_INSTALL_STEP: [(&str, &str); 2] = [
-    (
-        "app install hello.csapp --allow Console",
-        "installed hello as program 0x8000",
-    ),
-    ("app list", APP_LISTED),
-];
+/// #447: on the first boot, the package named like a built-in is refused; the other is
+/// installed, pinned to its hash, and listed.
+fn app_install_step(sha256: &str) -> [(String, String); 3] {
+    [
+        (
+            "app install hello.csapp --allow Console".to_owned(),
+            "hello: name taken by a built-in".to_owned(),
+        ),
+        (
+            format!("app install greeter.csapp --allow Console --sha256 {sha256}"),
+            "installed greeter as program 0x8000".to_owned(),
+        ),
+        ("app list".to_owned(), app_listed(sha256)),
+    ]
+}
 
 /// #447: after the reboot: still installed, then removed.
-const APP_REMOVE_STEP: [(&str, &str); 3] = [
-    ("app list", APP_LISTED),
-    ("app remove hello", "removed hello"),
-    ("app list", "no apps installed"),
-];
+fn app_remove_step(sha256: &str) -> [(String, String); 3] {
+    [
+        ("app list".to_owned(), app_listed(sha256)),
+        (
+            "app remove greeter".to_owned(),
+            "removed greeter".to_owned(),
+        ),
+        ("app list".to_owned(), "no apps installed".to_owned()),
+    ]
+}
 
 /// #447: the audit service printed `delete file` records of two store ids (the install record
 /// and the package) by the shell `remover`, attributed to the terminal shell's row.
@@ -1774,9 +1810,10 @@ fn run_native_on(disk: &std::path::Path, fixture_port: u16) -> Result<(), XtaskE
         }
     }
 
-    println!("\n[STT ] step: install the package in home and list it (#447)");
-    for (line, answer) in APP_INSTALL_STEP {
-        lane.type_line(line, line, answer)?;
+    println!("\n[STT ] step: refuse a built-in's name, install a package and list it (#447)");
+    let sha256 = greeter_sha256()?;
+    for (line, answer) in app_install_step(&sha256) {
+        lane.type_line(&line, &line, &answer)?;
     }
 
     let transcript = lane.session.transcript();
@@ -1817,8 +1854,8 @@ fn run_native_on(disk: &std::path::Path, fixture_port: u16) -> Result<(), XtaskE
     );
     println!("\n[STT ] step: the package is still installed; remove it (#447)");
     let remove_from = lane.session.offset();
-    for (line, answer) in APP_REMOVE_STEP {
-        lane.type_line(line, line, answer)?;
+    for (line, answer) in app_remove_step(&greeter_sha256()?) {
+        lane.type_line(&line, &line, &answer)?;
     }
     lane.session.mark_at(remove_from);
     let remover = rows.shell_pid;
