@@ -258,6 +258,16 @@ pub enum Grant {
     /// storage service holds it to `APP_STATE_MAX_BYTES`. Native graphics app rows only, which
     /// must depend on the object-service row like a directory grant holder.
     AppState,
+    /// #447: root `READ | WRITE | DIRECTORY` on the apps folder,
+    /// `clean_slate_native_abi::apps::APPS_DIRECTORY_ID`, where installed packages and their
+    /// install records live. Its handle is written into the launch page's own fields
+    /// (`apps_handle`, `apps_directory_id`), so a row holds it beside its directory grant. No
+    /// other grant reaches the folder: the storage service serves a store id only within the
+    /// folder of the capability a request came through. It cannot be passed to a spawned
+    /// program (`SpawnGrants` has no bit for it), and a package cannot ask for it. Native
+    /// shell rows only, which must depend on the object-service row like a directory grant
+    /// holder.
+    AppInstaller,
 }
 
 impl ServiceSpec {

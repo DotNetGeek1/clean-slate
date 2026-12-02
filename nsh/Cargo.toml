@@ -23,9 +23,13 @@ userspace = []
 clean-slate-native-abi = { path = "../native-abi" }
 # First-party service: uses runtime items behind `unstable` (#452).
 clean-slate-runtime = { path = "../runtime", features = ["unstable"] }
+# `app install` checks a package (#445, #447) before it copies it into the apps folder.
+clean-slate-package = { path = "../package" }
 
 [dev-dependencies]
 clean-slate-capability = { path = "../capability" }
+# The encoder, to write test packages.
+clean-slate-package = { path = "../package", features = ["alloc"] }
 clean-slate-runtime = { path = "../runtime", features = ["fake"] }
 
 [lints]

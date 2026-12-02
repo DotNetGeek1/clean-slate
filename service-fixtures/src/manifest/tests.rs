@@ -732,7 +732,8 @@ fn the_shell_rows_run_the_native_shell_by_default() {
         assert!(!shell.image.is_desktop());
         // #389: the shell starts programs in its console; #391: its system and network
         // commands; #390: its file commands in the home directory; #375: only the
-        // terminal's shell may shut down or restart; #411: `ledger` reads the privacy ledger.
+        // terminal's shell may shut down or restart; #411: `ledger` reads the privacy ledger;
+        // #447: `app` installs, lists and removes packages in the apps folder.
         let mut want = vec![
             Grant::Console,
             console,
@@ -747,6 +748,7 @@ fn the_shell_rows_run_the_native_shell_by_default() {
             Grant::SystemObserver,
             Grant::HomeDirectory,
             Grant::LedgerReader,
+            Grant::AppInstaller,
         ]);
         assert_eq!(shell.grants, want.as_slice());
         assert_eq!(shell.restart, LINUX_SHELL_ROW.restart);
@@ -1356,6 +1358,65 @@ fn the_home_directory_is_for_the_native_shell_and_needs_the_object_service() {
         Grant::HomeDirectory,
         ServiceImage::NativeShell
     ));
+}
+
+/// #447: the installer grant is the native shell's alone, needs the object service, sits
+/// beside home's directory grant (it is not one), and only the two native shell rows of the
+/// shipped manifests hold it.
+#[test]
+fn the_installer_grant_is_the_native_shells_and_needs_the_object_service() {
+    assert_eq!(directory_grant_id(Grant::AppInstaller), None);
+    let console = CONSOLE_SERVICE_SPEC;
+    let mut shell = TERMINAL_SHELL_SPEC;
+    shell.grants = &[Grant::Console, Grant::ConsoleSession, Grant::AppInstaller];
+    assert_eq!(
+        validate_manifest(&[STORAGE_SERVICE_SPEC, console, shell]),
+        Ok(())
+    );
+    shell.depends_on = &[CONSOLE_SERVICE_ID];
+    assert_eq!(
+        validate_manifest(&[STORAGE_SERVICE_SPEC, console, shell]),
+        Err(ManifestError::DirectoryWithoutStorageDependency { row: 2 })
+    );
+    for image in [
+        ServiceImage::Storage,
+        ServiceImage::Network,
+        ServiceImage::LinuxShell,
+        ServiceImage::Audit,
+        ServiceImage::Console,
+        ServiceImage::DesktopShell,
+        ServiceImage::Playground,
+        ServiceImage::Terminal,
+        ServiceImage::Monitor,
+        ServiceImage::Documents,
+        ServiceImage::SpawnProbe,
+    ] {
+        assert!(
+            !grant_supported_by_image(Grant::AppInstaller, image),
+            "{image:?}"
+        );
+    }
+    assert!(grant_supported_by_image(
+        Grant::AppInstaller,
+        ServiceImage::NativeShell
+    ));
+    let manifests: &[&[ServiceSpec]] = &[
+        SYSTEM_MANIFEST,
+        SYSTEM_DESKTOP_MANIFEST,
+        SYSTEM_TERMINAL_DESKTOP_MANIFEST,
+    ];
+    for manifest in manifests {
+        for row in manifest.iter() {
+            let shell =
+                row.id.0 == SYSTEM_SHELL_SERVICE_ID.0 || row.id.0 == TERMINAL_SHELL_SERVICE_ID.0;
+            assert_eq!(
+                row.grants(Grant::AppInstaller),
+                shell && row.image == ServiceImage::NativeShell,
+                "{:#x}",
+                row.id.0
+            );
+        }
+    }
 }
 
 #[test]

@@ -250,7 +250,7 @@ A language-neutral ABI under the Rust bindings, so the ecosystem is not tied to 
 
 ## Application packages
 
-A native app on disk is one `.csapp` file (#445, epic #443). The `package/` crate (`clean-slate-package`) defines it: `Package::parse` checks a whole file and returns a view that borrows it, and `encode` (feature `alloc`) writes one. `cargo xtask package <app> [--out <path>]` builds the app's ELF as the embedded rows are built, turns it into the image the kernel loads with the same `sdk-build` step the kernel and `cs build` use (`image::materialize_elf_image`), writes `target/packages/<app>.csapp` and parses it back. Today `hello` (`programs/`) is the one app it knows; another app is a row in `xtask/src/package.rs`. Nothing installs or starts a package yet: that is #446 and #447.
+A native app on disk is one `.csapp` file (#445, epic #443). The `package/` crate (`clean-slate-package`) defines it: `Package::parse` checks a whole file and returns a view that borrows it, and `encode` (feature `alloc`) writes one. `cargo xtask package <app> [--out <path>]` builds the app's ELF as the embedded rows are built, turns it into the image the kernel loads with the same `sdk-build` step the kernel and `cs build` use (`image::materialize_elf_image`), writes `target/packages/<app>.csapp` and parses it back. Today `hello` (`programs/`) is the one app it knows; another app is a row in `xtask/src/package.rs`. The native shell installs a package (#447, below); starting one is #446.
 
 The file is a fixed header and three sections, back to back in this order. Integers are little-endian.
 
@@ -309,6 +309,38 @@ The **image** is the file-backed bytes of the segments from the image base, with
 | Image span, zero fill included | 64 MiB from the load base |
 
 The hash finds damage, not tampering: a package is not signed, and anyone can write one with any grants. Signed packages and a publisher trust policy come later (epic #443). A package holds one x86-64 image and no resources.
+
+### Installing a package
+
+Installed packages live in the **apps folder**, the store folder `apps` in the store's root (fixed id `0x50_0000`, `clean_slate_native_abi::apps::APPS_DIRECTORY_ID`). The storage service makes it when it starts and keeps it as it keeps home: it is never removed, renamed or shadowed, and it holds at most 16 apps, 32 objects and 160 KiB (`APPS_MAX_BYTES`, taken from the live-byte budget beside home, whose limit #447 lowered from 1.25 MiB to 1.125 MiB). Only `Grant::AppInstaller` gives a capability on it, root `READ | WRITE | DIRECTORY` in the launch page's `apps_handle` and `apps_directory_id`; the two native shell rows hold it and no app row does. The grant cannot be passed to a spawned program, and a package cannot ask for it. A home capability, or a folder handle opened under home, reaches nothing in the apps folder: the kernel refuses its fixed id under any other capability, and the storage service serves a store id only inside the folder of the capability a request came through. The folder is ledgered, so installs and removals show in the privacy ledger as the shell's file accesses.
+
+The native shell's `app` command:
+
+- `app install FILE [--allow GRANT,...|none]` reads `FILE` from home (`name` or `Folder/name`), checks it with `Package::parse`, prints its name, version and the grants it asks for, and copies it into the apps folder with an install record. The person installing decides each grant with `--allow`: the listed grants are allowed, the rest are denied, `--allow none` denies all. A package that asks for grants is refused without `--allow`, so nothing is allowed by default and there is no prompt for a lane to answer. Only the grants a program can be started with may ever be allowed: `Console`, `ConsoleClient`, `ConsoleSession`, `NetworkClient` and `Spawn` (`INSTALLABLE_GRANTS`, the `SpawnGrants` set). A package asking for any other grant is refused whatever `--allow` says, and so is `--allow` naming a grant the package does not ask for, or a name already installed (remove it first; updates are later work). An installed app's name is at most 26 bytes without `/` (`APP_NAME_MAX`).
+- `app list` prints each app's name, version, program number and its allowed and denied grants, a damaged record as damaged, and a package without a record as an install that did not finish.
+- `app remove NAME` deletes the record, then the package.
+
+For app `NAME` the folder holds `NAME.csapp`, the package as installed, and `NAME.app`, its install record. The installer writes and commits the package, then the record; it removes the record, then the package. An app is installed when its record is there and decodes, and its package's SHA-256 is the record's; a package without a record is not installed, and the next install of that name replaces it. Each install is given a program number from `0x8000` (`PROGRAM_INSTALLED_MIN`, one above the program table's range): the lowest that no installed app has, so no two installed apps share one, and a number is free again only once its app is removed. Two shells installing at the same moment can pick the same number: each install lists the records again once its own is written, and one that finds another app with its number removes its own record and package and says to try again, so at most one of them stays.
+
+The install record is 128 bytes, little-endian (`clean_slate_native_abi::apps::InstallRecord`):
+
+| Bytes | Field |
+|---|---|
+| 0..8 | magic `CSAPPREC` |
+| 8 | format version, `1` |
+| 9 | name length, 1 to 26 |
+| 10..12 | program number (`u16`), `0x8000` or above |
+| 12..18 | the app's version: major, minor, patch (`u16` each) |
+| 18..24 | reserved, zero |
+| 24..32 | requested grants (`u64`): bit `n` is package grant id `n` |
+| 32..40 | allowed grants (`u64`): a subset of the requested ones and of the installable ones |
+| 40..44 | package length (`u32`), 1 to 160 KiB |
+| 44..48 | reserved, zero |
+| 48..80 | the package's SHA-256, as its header holds it |
+| 80..112 | name, zero-padded |
+| 112..128 | reserved, zero |
+
+`InstallRecord::decode` refuses any other length, magic or version, a name that is not installable or whose padding is not zero, a program number below `0x8000`, a grant bit no grant id has, an allowed grant that was not requested or is not installable, a package length of 0 or over the folder's limit, and a reserved byte that is not zero.
 
 ## Development-time sandbox tooling
 

@@ -7,6 +7,7 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
+pub mod apps;
 pub mod clock;
 pub mod console;
 pub mod desktop;

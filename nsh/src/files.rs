@@ -128,7 +128,7 @@ fn check_name(name: &str) -> Result<(), String> {
 }
 
 /// The child `name` of `folder`, `None` when there is none.
-fn find<S: Syscalls>(
+pub(crate) fn find<S: Syscalls>(
     folder: Folder,
     sys: &mut S,
     name: &str,
@@ -145,7 +145,7 @@ fn find<S: Syscalls>(
 
 /// The folder and the name in it that the file argument `path` names: `name` in home, or
 /// `Folder/name` in one of home's folders. A folder's own name is not a file.
-fn resolve<'a, S: Syscalls>(
+pub(crate) fn resolve<'a, S: Syscalls>(
     home: Folder,
     sys: &mut S,
     path: &'a str,

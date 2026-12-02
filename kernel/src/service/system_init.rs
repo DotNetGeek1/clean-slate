@@ -300,11 +300,13 @@ impl HeldAuthority {
             // The native shell's home directory is the `/home` table record a Linux row's
             // `TmpObjects` also holds (#390); no row holds both. A documents app's directory
             // record counts here too (#414): a row holds at most one directory grant. An app's
-            // own state directory (#464) is one more such record, beside it.
+            // own state directory (#464) is one more such record, beside it, and so is the
+            // native shell's apps folder (#447).
             tmp_objects: held(Grant::TmpObjects) * LINUX_FILE_OBJECT_GRANTS
                 + held(Grant::HomeDirectory)
                 + held(Grant::DocumentsDirectory)
-                + held(Grant::AppState),
+                + held(Grant::AppState)
+                + held(Grant::AppInstaller),
             graphics_serve: held(Grant::GraphicsPort),
             graphics_shell: held(Grant::GraphicsShellRole),
             graphics_client: held(Grant::GraphicsAppRole),
@@ -396,7 +398,8 @@ impl HeldAuthority {
                             )
                             || clean_slate_native_abi::directory::app_state_directory_of(
                                 resource.id,
-                            ) == Some(resource.id) =>
+                            ) == Some(resource.id)
+                            || resource.id == clean_slate_native_abi::apps::APPS_DIRECTORY_ID =>
                     {
                         &mut held.tmp_objects
                     }
