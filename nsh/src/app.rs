@@ -111,9 +111,44 @@ pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// Whether `byte` may stand in a word unquoted: it means itself to the shell's parser.
+fn plain(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b"._-/+,:@%=".contains(&byte)
+}
+
+/// `path` for a message: every byte that is not printable ASCII or a space as `\xNN`, so a
+/// file name from home cannot put control bytes (an escape sequence) on the console.
+pub fn shown(path: &str) -> String {
+    let mut out = String::new();
+    for byte in path.bytes() {
+        if byte.is_ascii_graphic() || byte == b' ' {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("\\x{byte:02x}"));
+        }
+    }
+    out
+}
+
+/// `path` as one word the shell reads back as `path`: as it is when every byte is a plain
+/// name character, else in single quotes, a quote in it written `'\''`. `None` when it holds
+/// a byte that is not printable ASCII or a space, which no typed line should carry.
+pub fn quoted(path: &str) -> Option<String> {
+    if !path
+        .bytes()
+        .all(|byte| byte.is_ascii_graphic() || byte == b' ')
+    {
+        return None;
+    }
+    if !path.is_empty() && path.bytes().all(plain) {
+        return Some(path.to_string());
+    }
+    Some(format!("'{}'", path.replace('\'', "'\\''")))
+}
+
 /// A SHA-256 written as 64 hex digits, either case.
 fn parse_sha256(text: &str) -> Option<[u8; PACKAGE_HASH_BYTES]> {
-    if text.len() != 2 * PACKAGE_HASH_BYTES {
+    if text.len() != 2 * PACKAGE_HASH_BYTES || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
     }
     let mut out = [0u8; PACKAGE_HASH_BYTES];
@@ -380,16 +415,35 @@ fn text(name: &AppFileName) -> &str {
     core::str::from_utf8(name.as_bytes()).unwrap_or_default()
 }
 
+/// The program mark's file, and the mark it holds when it decodes.
+fn read_mark<S: Syscalls>(
+    sys: &mut S,
+    apps: Folder,
+) -> Result<(Option<FolderRecord>, Option<ProgramMark>), String> {
+    let name = core::str::from_utf8(PROGRAM_MARK_FILE).unwrap_or_default();
+    match find(apps, sys, name)? {
+        Some(file) if file.is_folder() => Err(format!("{name} is a folder")),
+        Some(file) => {
+            let mark = read_all(sys, apps, &file, PROGRAM_MARK_BYTES as u64)
+                .ok()
+                .and_then(|bytes| ProgramMark::decode(&bytes));
+            Ok((Some(file), mark))
+        }
+        None => Ok((None, None)),
+    }
+}
+
 /// A package read from home and checked.
 struct Loaded {
     bytes: Vec<u8>,
 }
 
 /// Reads and checks the package at `path` in home.
-fn load<S: Syscalls>(sys: &mut S, home: Option<Folder>, path: &str) -> Result<Loaded, String> {
+fn load<S: Syscalls>(sys: &mut S, home: Option<Folder>, raw_path: &str) -> Result<Loaded, String> {
     let home = home.ok_or_else(|| NO_HOME.to_string())?;
+    let path = &shown(raw_path);
     let (folder, file_name) =
-        resolve(home, sys, path).map_err(|message| format!("{path}: {message}"))?;
+        resolve(home, sys, raw_path).map_err(|message| format!("{path}: {}", shown(&message)))?;
     let file = match find(folder, sys, file_name)? {
         Some(file) if file.is_folder() => return Err(format!("{path} is a folder")),
         Some(file) => file,
@@ -429,13 +483,28 @@ fn describe_package(package: &Package<'_>, out: &mut String) {
     ));
 }
 
-/// The command that installs `path` as inspected: every grant it asks for allowed, pinned to
-/// its hash.
-fn install_command(path: &str, package: &Package<'_>) -> String {
+/// The commands that install `path` as inspected, pinned to its hash: for a package that asks
+/// for grants, one denying them all and one allowing them all, so the choice is the person's;
+/// for one that asks for none, the one command. A path that cannot be typed gets no command.
+fn install_choices(path: &str, package: &Package<'_>) -> String {
+    let Some(word) = quoted(path) else {
+        return format!(
+            "no command to install it: {} has a control byte in its name; rename it first\n",
+            shown(path)
+        );
+    };
+    let hash = hex(package.sha256());
+    let asked = requested(package);
+    if asked == 0 {
+        return format!("to install it: app install {word} --sha256 {hash}\n");
+    }
     format!(
-        "app install {path} --allow {} --sha256 {}",
-        grant_list(requested(package)),
-        hex(package.sha256())
+        "{} asks for {}; nothing is allowed unless --allow lists it:\n\
+         to deny them all: app install {word} --allow none --sha256 {hash}\n\
+         to allow them all: app install {word} --allow {} --sha256 {hash}\n",
+        package.name(),
+        grant_list(asked),
+        grant_list(asked)
     )
 }
 
@@ -448,11 +517,8 @@ fn inspect<S: Syscalls>(
     let loaded = load(sys, home, path)?;
     let package = Package::parse(&loaded.bytes).map_err(|error| format!("{error:?}"))?;
     describe_package(&package, out);
-    out.push_str(&format!(
-        "{} bytes; to install it: {}\n",
-        loaded.bytes.len(),
-        install_command(path, &package)
-    ));
+    out.push_str(&format!("{} bytes\n", loaded.bytes.len()));
+    out.push_str(&install_choices(path, &package));
     Ok(())
 }
 
@@ -524,9 +590,9 @@ fn install<S: Syscalls>(
         Some(bits) => bits,
         None if requested == 0 => 0,
         None => {
+            out.push_str(&install_choices(path, &package));
             return Err(format!(
-                "nothing was installed: decide {name}'s grants; to allow them all: {}",
-                install_command(path, &package)
+                "nothing was installed: decide {name}'s grants with --allow"
             ));
         }
     };
@@ -566,23 +632,37 @@ fn install<S: Syscalls>(
         Err(backed_out(message, name, &left))
     };
 
-    // 2. Take a number and move the mark past it before anything names it.
-    let used: Vec<u16> = current
+    // 2. Take a number past every record and the mark as they are now that the name is
+    // claimed, and move the mark past it before anything names it. Another shell may have
+    // installed apps since the listing above, so both are read again here, and the mark once
+    // more right before it is written: it only ever moves forwards.
+    const EXHAUSTED: &str =
+        "every program number has been given on this store; no app can be installed";
+    let now = match contents(sys, apps) {
+        Ok(now) => now,
+        Err(message) => return fail(sys, message, &[&record_name]),
+    };
+    let used: Vec<u16> = now
         .records
         .iter()
         .filter_map(|(_, record)| record.map(|record| record.program))
         .collect();
-    let Some(program) = next_program(current.mark, &used) else {
-        return fail(
-            sys,
-            "every program number has been given on this store; no app can be installed"
-                .to_string(),
-            &[&record_name],
-        );
+    let Some(mut program) = next_program(now.mark, &used) else {
+        return fail(sys, EXHAUSTED.to_string(), &[&record_name]);
     };
-    let mark_name = core::str::from_utf8(PROGRAM_MARK_FILE).unwrap_or_default();
-    let mark_written = match find(apps, sys, mark_name)? {
-        Some(file) if file.is_folder() => Err(format!("{mark_name} is a folder")),
+    let mark_file = match read_mark(sys, apps) {
+        Ok((file, on_disk)) => {
+            if let Some(on_disk) = on_disk.filter(|mark| u32::from(program) < mark.next()) {
+                match u16::try_from(on_disk.next()) {
+                    Ok(next) => program = next,
+                    Err(_) => return fail(sys, EXHAUSTED.to_string(), &[&record_name]),
+                }
+            }
+            file
+        }
+        Err(message) => return fail(sys, message, &[&record_name]),
+    };
+    let mark_written = match mark_file {
         Some(file) => Ok(file),
         None => apps
             .create_file(sys, PROGRAM_MARK_FILE)
@@ -593,7 +673,9 @@ fn install<S: Syscalls>(
         return fail(sys, message, &[&record_name]);
     }
 
-    // 3. The package, in place of one an unfinished install left.
+    // 3. The package. The listing above refused a name with a package left under it, so a
+    // package here can only be one another shell wrote for this name after that listing, and
+    // this install's claim means that shell has backed out: it is replaced.
     let written = (|| {
         if find(apps, sys, text(&package_name))?.is_some() {
             apps.remove(sys, package_name.as_bytes())

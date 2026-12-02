@@ -312,6 +312,20 @@ fn the_subcommands_and_their_arguments_parse() {
     assert!(parse_app(&args(&wrong))
         .unwrap_err()
         .contains("not a SHA-256"));
+    // N6: `from_str_radix` would take a sign; a pin is 64 hex digits and nothing else.
+    for bad in [
+        "+f".repeat(32),
+        format!("+{}", "0".repeat(63)),
+        "-f".repeat(32),
+    ] {
+        let line = format!("app install a --sha256 {bad}");
+        assert!(
+            parse_app(&args(&line))
+                .unwrap_err()
+                .contains("not a SHA-256"),
+            "{bad}"
+        );
+    }
     assert_eq!(grant_list(0), "none");
     assert_eq!(
         grant_list(grant_bit(GrantId::Spawn) | grant_bit(GrantId::Console)),
@@ -337,16 +351,18 @@ fn install_writes_the_package_and_its_record_and_both_survive_a_reboot() {
     let hash = sha(&greeter);
     machine.put("greeter.csapp", &greeter);
 
-    // Grants asked for and not decided: nothing is installed, and the refusal says what to
-    // run, pinned to what was shown.
+    // Grants asked for and not decided: nothing is installed, and the refusal gives both
+    // choices, each pinned to what was shown.
     let (out, status) = machine.run("app install greeter.csapp");
     assert_eq!(status, 1);
     assert_eq!(
         out,
         format!(
             "greeter 1.2.3 asks for: Console,Spawn\nsha256: {hash}\n\
-             nsh: app: nothing was installed: decide greeter's grants; to allow them all: \
-             app install greeter.csapp --allow Console,Spawn --sha256 {hash}\n"
+             greeter asks for Console,Spawn; nothing is allowed unless --allow lists it:\n\
+             to deny them all: app install greeter.csapp --allow none --sha256 {hash}\n\
+             to allow them all: app install greeter.csapp --allow Console,Spawn --sha256 {hash}\n\
+             nsh: app: nothing was installed: decide greeter's grants with --allow\n"
         )
     );
     assert!(machine.apps_files().is_empty());
@@ -410,8 +426,10 @@ fn inspect_shows_the_hash_and_a_changed_package_is_refused_by_its_pin() {
     assert_eq!(
         out,
         format!(
-            "greeter 1.2.3 asks for: Console\nsha256: {hash}\n{} bytes; to install it: \
-             app install greeter.csapp --allow Console --sha256 {hash}\n",
+            "greeter 1.2.3 asks for: Console\nsha256: {hash}\n{} bytes\n\
+             greeter asks for Console; nothing is allowed unless --allow lists it:\n\
+             to deny them all: app install greeter.csapp --allow none --sha256 {hash}\n\
+             to allow them all: app install greeter.csapp --allow Console --sha256 {hash}\n",
             first.len()
         )
     );
@@ -662,14 +680,107 @@ fn a_clash_found_after_writing_backs_out_and_leaves_nothing() {
     assert_eq!(machine.app_files(), ["Greeter.app"]);
     APPS.remove(&mut machine.sys, b"Greeter.app").unwrap();
 
-    // Another shell's record took 0x8001, the number this install takes from the mark.
+    // Another shell's record took 0x8001, the number the first listing's mark gives: the
+    // number is taken again after the claim, so this install gets 0x8002 and no clash.
     let other = InstallRecord::new(b"other", 0x8001, [1, 0, 0], 0, 0, 1, [0; 32]).unwrap();
     let (out, status) = machine.race("app install greeter.csapp", move |sys| {
         put_in(sys, APPS, b"other.app", &other.encode());
     });
-    assert_eq!(status, 1, "{out}");
-    assert!(out.contains("program number at the same time"), "{out}");
-    assert_eq!(machine.app_files(), ["other.app"]);
+    assert_eq!(status, 0, "{out}");
+    assert_eq!(machine.record("greeter").program, 0x8002);
+}
+
+/// N1: a shell that listed the folder before another shell installed two apps takes its
+/// number after theirs and never moves the mark back, so removing the highest app and
+/// installing again gives a new number.
+#[test]
+fn the_mark_never_moves_back_when_another_shell_installs_in_between() {
+    let mut machine = Machine::new();
+    machine.put("greeter.csapp", &package("greeter", &[]));
+    machine.put("one.pkg", &package("one", &[]));
+    machine.put("two.pkg", &package("two", &[]));
+    let (out, status) = machine.race("app install greeter.csapp", |sys| {
+        let mut other = Shell::new(99);
+        other.state.commands.register(APP);
+        other.state.home = Some(HOME);
+        other.state.apps = Some(APPS);
+        for line in ["app install one.pkg", "app install two.pkg"] {
+            let mut out = Vec::new();
+            assert_eq!(other.run_line(line, sys, &mut out), 0, "{line}");
+        }
+    });
+    assert_eq!(status, 0, "{out}");
+    assert_eq!(machine.record("one").program, 0x8000);
+    assert_eq!(machine.record("two").program, 0x8001);
+    assert_eq!(machine.record("greeter").program, 0x8002);
+    assert_eq!(machine.mark(), Some(ProgramMark::after(0x8002)));
+    assert_eq!(machine.run("app remove greeter").1, 0);
+    assert_eq!(machine.install("three"), 0x8003);
+}
+
+/// N2: a file name that is not a plain word is single-quoted in the suggested commands, so
+/// typing them back names the same file; one with a control byte gets no command, and every
+/// echo of it shows the byte as `\xNN`.
+#[test]
+fn suggested_commands_quote_the_file_name_and_control_bytes_never_reach_the_console() {
+    use crate::app::{quoted, shown};
+    let mut machine = Machine::new();
+    let bytes = package("greeter", &[]);
+    let hash = sha(&bytes);
+    for (name, word) in [
+        ("my app.csapp", "'my app.csapp'"),
+        ("a;b", "'a;b'"),
+        ("it's", "'it'\\''s'"),
+        ("plain-1.csapp", "plain-1.csapp"),
+    ] {
+        assert_eq!(quoted(name).as_deref(), Some(word), "{name}");
+        machine.put(name, &bytes);
+        let (out, status) = machine.run(&format!("app inspect {word}"));
+        assert_eq!(status, 0, "{name}: {out}");
+        assert!(
+            out.ends_with(&format!(
+                "to install it: app install {word} --sha256 {hash}\n"
+            )),
+            "{out}"
+        );
+        // The word reads back as the file's name.
+        let (echoed, _) = machine.run(&format!("echo {word}"));
+        assert_eq!(echoed, format!("{name}\n"));
+    }
+    let escape = "e\u{1b}[2Jx";
+    assert_eq!(quoted(escape), None);
+    assert_eq!(shown(escape), "e\\x1b[2Jx");
+    machine.put(escape, &bytes);
+    let (out, status) = machine.run("app inspect 'e\u{1b}[2Jx'");
+    assert_eq!(status, 0, "{out}");
+    assert!(!out.contains('\u{1b}'), "{out:?}");
+    assert!(out.ends_with(
+        "no command to install it: e\\x1b[2Jx has a control byte in its name; rename it first\n"
+    ));
+    let (out, status) = machine.run("app install 'n\u{1b}o'");
+    assert_eq!(status, 1);
+    assert_eq!(out, "nsh: app: n\\x1bo: no such file\n");
+}
+
+/// N7: a record file with bytes that do not decode, or of another length, is damaged.
+#[test]
+fn a_record_that_does_not_decode_is_listed_as_damaged() {
+    let mut machine = Machine::new();
+    machine.install("aa");
+    machine.install("bb");
+    put_in(
+        &mut machine.sys,
+        APPS,
+        b"aa.app",
+        &[0x5A; INSTALL_RECORD_BYTES],
+    );
+    put_in(&mut machine.sys, APPS, b"bb.app", b"short");
+    assert_eq!(
+        machine.run("app list").0,
+        "aa: damaged: damaged install record\nbb: damaged: damaged install record\n"
+    );
+    // A damaged record still holds its number's place: the next install goes past the mark.
+    assert_eq!(machine.install("cc"), 0x8002);
 }
 
 #[test]

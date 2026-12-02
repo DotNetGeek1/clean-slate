@@ -1448,7 +1448,9 @@ fn every_name_the_system_shows_is_reserved_for_apps() {
             program.name
         );
     }
-    for image in [
+    // Every image: `position` has no `_` arm, so a new image does not compile until it has a
+    // place in `IMAGES`, and the check below runs on it.
+    const IMAGES: [ServiceImage; 19] = [
         ServiceImage::Storage,
         ServiceImage::Network,
         ServiceImage::ImmediateExit,
@@ -1468,7 +1470,32 @@ fn every_name_the_system_shows_is_reserved_for_apps() {
         ServiceImage::Documents,
         ServiceImage::SpawnProbe,
         ServiceImage::NativeShell,
-    ] {
+    ];
+    const fn position(image: ServiceImage) -> usize {
+        match image {
+            ServiceImage::Storage => 0,
+            ServiceImage::Network => 1,
+            ServiceImage::ImmediateExit => 2,
+            ServiceImage::M3UserTest => 3,
+            ServiceImage::CrashService => 4,
+            ServiceImage::M6Fixture => 5,
+            ServiceImage::LinuxHello => 6,
+            ServiceImage::LinuxShell => 7,
+            ServiceImage::Compositor => 8,
+            ServiceImage::DesktopShell => 9,
+            ServiceImage::Playground => 10,
+            ServiceImage::Audit => 11,
+            ServiceImage::Console => 12,
+            ServiceImage::Terminal => 13,
+            ServiceImage::NetProbe => 14,
+            ServiceImage::Monitor => 15,
+            ServiceImage::Documents => 16,
+            ServiceImage::SpawnProbe => 17,
+            ServiceImage::NativeShell => 18,
+        }
+    }
+    for (index, image) in IMAGES.into_iter().enumerate() {
+        assert_eq!(position(image), index, "{image:?}");
         assert!(reserved_app_name(image.name().as_bytes()), "{image:?}");
     }
 }
