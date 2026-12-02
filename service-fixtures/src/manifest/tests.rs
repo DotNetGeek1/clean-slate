@@ -1419,6 +1419,60 @@ fn the_installer_grant_is_the_native_shells_and_needs_the_object_service() {
     }
 }
 
+/// #447: no installed app can take a name the system shows for something else: every
+/// program-table name, every row name and process name of the shipped manifests and every
+/// image's process name is reserved (`clean_slate_native_abi::apps::RESERVED_APP_NAMES`).
+#[test]
+fn every_name_the_system_shows_is_reserved_for_apps() {
+    use clean_slate_native_abi::apps::reserved_app_name;
+    let manifests: &[&[ServiceSpec]] = &[
+        SYSTEM_MANIFEST,
+        SYSTEM_DESKTOP_MANIFEST,
+        SYSTEM_TERMINAL_DESKTOP_MANIFEST,
+        #[cfg(feature = "linux-personality")]
+        BUSYBOX_SYSTEM_MANIFEST,
+        #[cfg(feature = "linux-personality")]
+        BUSYBOX_DESKTOP_MANIFEST,
+        #[cfg(feature = "linux-personality")]
+        BUSYBOX_TERMINAL_DESKTOP_MANIFEST,
+    ];
+    for row in manifests.iter().flat_map(|manifest| manifest.iter()) {
+        for name in [row.name(), row.process_name()] {
+            assert!(reserved_app_name(name.as_bytes()), "{name}");
+        }
+    }
+    for program in crate::native_programs::NATIVE_PROGRAMS {
+        assert!(
+            reserved_app_name(program.name.as_bytes()),
+            "{}",
+            program.name
+        );
+    }
+    for image in [
+        ServiceImage::Storage,
+        ServiceImage::Network,
+        ServiceImage::ImmediateExit,
+        ServiceImage::M3UserTest,
+        ServiceImage::CrashService,
+        ServiceImage::M6Fixture,
+        ServiceImage::LinuxHello,
+        ServiceImage::LinuxShell,
+        ServiceImage::Compositor,
+        ServiceImage::DesktopShell,
+        ServiceImage::Playground,
+        ServiceImage::Audit,
+        ServiceImage::Console,
+        ServiceImage::Terminal,
+        ServiceImage::NetProbe,
+        ServiceImage::Monitor,
+        ServiceImage::Documents,
+        ServiceImage::SpawnProbe,
+        ServiceImage::NativeShell,
+    ] {
+        assert!(reserved_app_name(image.name().as_bytes()), "{image:?}");
+    }
+}
+
 #[test]
 fn the_documents_directory_is_for_graphics_apps_and_needs_the_object_service() {
     use clean_slate_native_abi::directory::{DOCUMENTS_DIRECTORY_ID, HOME_DIRECTORY_ID};

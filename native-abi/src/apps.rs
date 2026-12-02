@@ -9,17 +9,41 @@
 //! home, reaches nothing in it, because the service serves a store id only within the folder
 //! the request's capability names.
 //!
-//! For an installed package named `NAME` the folder holds two files:
+//! For an installed package named `NAME` the folder holds two files, and one more file for
+//! the whole folder:
 //!
 //! - `NAME.csapp` ([`PACKAGE_SUFFIX`]): the package's bytes, as installed;
 //! - `NAME.app` ([`RECORD_SUFFIX`]): its install record, [`INSTALL_RECORD_BYTES`] bytes
-//!   ([`InstallRecord`]).
+//!   ([`InstallRecord`]);
+//! - [`PROGRAM_MARK_FILE`]: the program numbers' high-water mark, [`PROGRAM_MARK_BYTES`] bytes
+//!   ([`ProgramMark`]).
 //!
-//! The installer writes and commits the package first and the record last, and removes the
-//! record first and the package last. An app is installed when its record is there and
-//! decodes, and its package's SHA-256 is the record's. A package without a record (an install
-//! that stopped part way) is not installed: the next install of that name replaces it, and a
-//! removal removes it.
+//! **Installing**, in this order, each step committed before the next:
+//!
+//! 1. The installer claims `NAME` by creating `NAME.app` empty. Creating a file whose name is
+//!    taken fails, so of two installs of one name only one gets past this step.
+//! 2. It takes a program number ([`next_program`]) and writes the mark one past it, so a
+//!    crash after this step skips the number and never gives it out again.
+//! 3. It writes `NAME.csapp`, replacing a package left by an install that stopped part way.
+//! 4. It writes the record's bytes into `NAME.app`.
+//!
+//! **Removing** deletes `NAME.app` first, then `NAME.csapp`; the mark stays.
+//!
+//! **Installed** means: `NAME.app` decodes, `NAME.csapp` exists with the record's length,
+//! and the package's SHA-256 is the record's. Anything else under a name (an empty or damaged
+//! record, a missing or changed package, a package without a record) is not installed, holds
+//! the name until it is removed, and is reported as damaged.
+//!
+//! **Names.** An app's name is never one the system already uses for something else
+//! ([`reserved_app_name`]: the program table's programs and the manifest rows' and images'
+//! names, as `ps`, `apps` and the ledger show them), and never another installed app's,
+//! compared ASCII case-insensitively ([`same_app_name`]), so a name in the ledger or in `ps`
+//! means one program.
+//!
+//! **Program numbers** are never reused on a store: each install takes the number after the
+//! highest one ever given (the mark), or after the highest one in any record if that is
+//! higher (a missing or damaged mark), from [`PROGRAM_INSTALLED_MIN`] up. Once `u16::MAX` has
+//! been given, no app can be installed on that store again ([`next_program`] is `None`).
 //!
 //! The record, little-endian, fixed size:
 //!
@@ -41,6 +65,15 @@
 //!
 //! The grant bits use the package format's grant ids (`clean_slate_package::GrantId`, 1 to
 //! [`GRANT_ID_MAX`]); bit 0 and the bits above [`GRANT_ID_MAX`] are always clear.
+//!
+//! The mark, little-endian, fixed size:
+//!
+//! | Bytes | Field |
+//! |---|---|
+//! | 0..8 | magic [`PROGRAM_MARK_MAGIC`] |
+//! | 8 | format version, [`PROGRAM_MARK_VERSION`] |
+//! | 9..12 | reserved, zero |
+//! | 12..16 | the next program number to give (`u32`), [`PROGRAM_INSTALLED_MIN`] to `0x1_0000` (every number given) |
 
 use crate::object::FOLDER_NAME_MAX;
 use crate::spawn::{valid_program_name, PROGRAM_BUILTIN_MAX};
@@ -54,8 +87,9 @@ pub const APPS_FOLDER_NAME: &str = "apps";
 
 /// Most packages installed at once.
 pub const APPS_MAX_INSTALLED: usize = 16;
-/// Most objects the apps folder's subtree holds: a package and a record per installed app.
-pub const APPS_MAX_OBJECTS: usize = 2 * APPS_MAX_INSTALLED;
+/// Most objects the apps folder's subtree holds: a package and a record per installed app,
+/// and the program mark.
+pub const APPS_MAX_OBJECTS: usize = 2 * APPS_MAX_INSTALLED + 1;
 /// Most bytes the apps folder's subtree holds, packages and records together. It comes out
 /// of the storage service's live-byte budget beside home (`store::service::HOME_MAX_BYTES`).
 pub const APPS_MAX_BYTES: u64 = 160 * 1024;
@@ -70,6 +104,18 @@ pub const APP_NAME_MAX: usize = FOLDER_NAME_MAX - PACKAGE_SUFFIX.len();
 /// The lowest program number an installed package is given: above every program-table
 /// number (`PROGRAM_BUILTIN_MAX`).
 pub const PROGRAM_INSTALLED_MIN: u16 = PROGRAM_BUILTIN_MAX + 1;
+
+/// The program numbers' high-water mark's file in the apps folder. Not an app's file name:
+/// it has neither suffix.
+pub const PROGRAM_MARK_FILE: &[u8] = b"programs.next";
+/// The first bytes of the mark.
+pub const PROGRAM_MARK_MAGIC: [u8; 8] = *b"CSAPPNXT";
+/// The only mark format version this crate reads and writes.
+pub const PROGRAM_MARK_VERSION: u8 = 1;
+/// Bytes of the mark.
+pub const PROGRAM_MARK_BYTES: usize = 16;
+/// The mark's value once every program number has been given.
+pub const PROGRAM_NUMBERS_END: u32 = u16::MAX as u32 + 1;
 
 /// The first bytes of every install record.
 pub const INSTALL_RECORD_MAGIC: [u8; 8] = *b"CSAPPREC";
@@ -165,10 +211,118 @@ pub fn app_of_package_file(file: &[u8]) -> Option<&[u8]> {
     valid_app_name(name).then_some(name)
 }
 
-/// The program number a new install gets: the lowest one from [`PROGRAM_INSTALLED_MIN`] that
-/// no installed package in `used` has. `None` when every number is taken.
-pub fn next_program(used: &[u16]) -> Option<u16> {
-    (PROGRAM_INSTALLED_MIN..=u16::MAX).find(|candidate| !used.contains(candidate))
+/// Names the system already gives to something an app could be mistaken for: the program
+/// table's programs (`clean_slate_service_fixtures::native_programs`), the manifest rows'
+/// launch and line names and the images' process names (what `ps`, `apps`, init's lines and
+/// the ledger show), and init. `service-fixtures` checks that every shipped name is here.
+pub const RESERVED_APP_NAMES: &[&str] = &[
+    "hello",
+    "hostile",
+    "init",
+    "kernel",
+    "storage",
+    "network",
+    "immediate-exit",
+    "m3-user-test",
+    "crash-service",
+    "m6-fixture",
+    "linux-hello",
+    "shell",
+    "terminal-shell",
+    "compositor",
+    "desktop-shell",
+    "playground",
+    "audit",
+    "console",
+    "terminal",
+    "net-probe",
+    "monitor",
+    "documents",
+    "spawn-probe",
+    "nsh",
+];
+
+/// Whether two app names are the same name: equal ignoring ASCII case.
+pub fn same_app_name(a: &[u8], b: &[u8]) -> bool {
+    a.eq_ignore_ascii_case(b)
+}
+
+/// Whether `name` is one of [`RESERVED_APP_NAMES`], ignoring ASCII case: an app may not take it.
+pub fn reserved_app_name(name: &[u8]) -> bool {
+    RESERVED_APP_NAMES
+        .iter()
+        .any(|reserved| same_app_name(reserved.as_bytes(), name))
+}
+
+/// Whether `name` may be given to a new app when `installed` are the names the apps folder
+/// already holds (installed or not): an installable name ([`valid_app_name`]), not reserved,
+/// and not any of `installed` ignoring ASCII case.
+pub fn app_name_free<'a>(name: &[u8], installed: impl IntoIterator<Item = &'a [u8]>) -> bool {
+    valid_app_name(name)
+        && !reserved_app_name(name)
+        && !installed
+            .into_iter()
+            .any(|other| same_app_name(other, name))
+}
+
+/// The program number a new install gets: one past the highest number ever given on the
+/// store, which is the mark's value (`mark`, `None` when the mark is missing or damaged) or
+/// one past the highest number in any record (`used`), whichever is higher, and never below
+/// [`PROGRAM_INSTALLED_MIN`]. `None` once `u16::MAX` has been given.
+pub fn next_program(mark: Option<ProgramMark>, used: &[u16]) -> Option<u16> {
+    let from_records = used
+        .iter()
+        .map(|program| u32::from(*program) + 1)
+        .max()
+        .unwrap_or(0);
+    let from_mark = mark.map_or(0, |mark| mark.next);
+    let next = from_records
+        .max(from_mark)
+        .max(u32::from(PROGRAM_INSTALLED_MIN));
+    u16::try_from(next).ok()
+}
+
+/// The program numbers' high-water mark ([`PROGRAM_MARK_FILE`]): the next number to give.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProgramMark {
+    next: u32,
+}
+
+impl ProgramMark {
+    /// The mark written once `program` has been given.
+    pub const fn after(program: u16) -> Self {
+        Self {
+            next: program as u32 + 1,
+        }
+    }
+
+    /// The next program number to give, [`PROGRAM_NUMBERS_END`] when none is left.
+    pub const fn next(self) -> u32 {
+        self.next
+    }
+
+    pub fn encode(self) -> [u8; PROGRAM_MARK_BYTES] {
+        let mut out = [0u8; PROGRAM_MARK_BYTES];
+        out[..8].copy_from_slice(&PROGRAM_MARK_MAGIC);
+        out[8] = PROGRAM_MARK_VERSION;
+        out[12..16].copy_from_slice(&self.next.to_le_bytes());
+        out
+    }
+
+    /// The mark in `bytes`; `None` for anything but a whole, valid mark.
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != PROGRAM_MARK_BYTES
+            || bytes[..8] != PROGRAM_MARK_MAGIC
+            || bytes[8] != PROGRAM_MARK_VERSION
+            || bytes[9..12].iter().any(|byte| *byte != 0)
+        {
+            return None;
+        }
+        let next = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+        (u32::from(PROGRAM_INSTALLED_MIN)..=PROGRAM_NUMBERS_END)
+            .contains(&next)
+            .then_some(Self { next })
+    }
 }
 
 /// Why an install record was refused.
@@ -475,13 +629,70 @@ mod tests {
         assert_eq!(app_of_record_file(b".app"), None);
     }
 
+    /// Numbers only go up: past the mark and past every record, whichever is higher, so a
+    /// removed app's number is never given again, and a missing or damaged mark falls back
+    /// to the records.
     #[test]
-    fn program_numbers_are_the_lowest_free_above_the_table() {
+    fn program_numbers_are_never_given_twice() {
         assert_eq!(PROGRAM_INSTALLED_MIN, 0x8000);
-        assert_eq!(next_program(&[]), Some(0x8000));
-        assert_eq!(next_program(&[0x8000, 0x8002]), Some(0x8001));
-        assert_eq!(next_program(&[0x8001]), Some(0x8000));
-        let all: std::vec::Vec<u16> = (0x8000..=u16::MAX).collect();
-        assert_eq!(next_program(&all), None);
+        assert_eq!(next_program(None, &[]), Some(0x8000));
+        assert_eq!(next_program(None, &[0x8000, 0x8002]), Some(0x8003));
+        // The app with 0x8002 was removed: the mark still says 0x8003.
+        let mark = ProgramMark::after(0x8002);
+        assert_eq!(next_program(Some(mark), &[0x8000]), Some(0x8003));
+        assert_eq!(next_program(Some(mark), &[]), Some(0x8003));
+        // A record past the mark (a mark from an older write) wins.
+        assert_eq!(next_program(Some(mark), &[0x8010]), Some(0x8011));
+        // Exhausted: every number has been given.
+        assert_eq!(next_program(Some(ProgramMark::after(u16::MAX)), &[]), None);
+        assert_eq!(next_program(None, &[u16::MAX]), None);
+        assert_eq!(next_program(None, &[u16::MAX - 1]), Some(u16::MAX));
+    }
+
+    #[test]
+    fn the_mark_round_trips_and_a_damaged_one_is_none() {
+        let mark = ProgramMark::after(0x8004);
+        let bytes = mark.encode();
+        assert_eq!(&bytes[..8], b"CSAPPNXT");
+        assert_eq!(bytes[8], 1);
+        assert_eq!(&bytes[12..16], &0x8005u32.to_le_bytes());
+        assert_eq!(ProgramMark::decode(&bytes), Some(mark));
+        assert_eq!(mark.next(), 0x8005);
+        assert_eq!(
+            ProgramMark::decode(&ProgramMark::after(u16::MAX).encode()).map(ProgramMark::next),
+            Some(PROGRAM_NUMBERS_END)
+        );
+        assert_eq!(ProgramMark::decode(&bytes[..15]), None);
+        for (at, value) in [(0, b'x'), (8, 2), (9, 1), (11, 1), (13, 0), (14, 2)] {
+            let mut bad = bytes;
+            bad[at] = value;
+            assert_eq!(ProgramMark::decode(&bad), None, "byte {at}");
+        }
+        // The mark's file is no app's file.
+        assert_eq!(app_of_record_file(PROGRAM_MARK_FILE), None);
+        assert_eq!(app_of_package_file(PROGRAM_MARK_FILE), None);
+    }
+
+    #[test]
+    fn reserved_and_taken_names_are_refused_ignoring_case() {
+        for name in [
+            &b"hello"[..],
+            b"HELLO",
+            b"Nsh",
+            b"terminal-shell",
+            b"Documents",
+        ] {
+            assert!(reserved_app_name(name), "{name:?}");
+            assert!(!app_name_free(name, []), "{name:?}");
+        }
+        assert!(!reserved_app_name(b"greeter"));
+        assert!(app_name_free(b"greeter", [&b"other"[..]]));
+        assert!(!app_name_free(b"greeter", [&b"GREETER"[..]]));
+        assert!(!app_name_free(b"a/b", []));
+        assert!(same_app_name(b"Greeter", b"gREETER"));
+        assert!(!same_app_name(b"greeter", b"greeters"));
+        for name in RESERVED_APP_NAMES {
+            assert!(valid_program_name(name.as_bytes()), "{name}");
+        }
     }
 }

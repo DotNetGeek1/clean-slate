@@ -188,7 +188,36 @@ fn over_folder_limits<D: BlockDevice>(
         let (held_objects, held_bytes) = store.subtree_usage(root);
         (objects > 0 && held_objects.saturating_add(objects) > max_objects)
             || (bytes > 0 && held_bytes.saturating_add(bytes) > max_bytes)
-    })
+    }) || over_home_and_apps_share(store, target, bytes, moving)
+}
+
+/// Whether adding `bytes` at `target` in the apps folder (#447) would take home and the apps
+/// folder together past [`HOME_MAX_BYTES`] + [`APPS_MAX_BYTES`], their share of the live-byte
+/// budget. Home is held to its own limit, but a store written before #447 lowered it may hold
+/// up to the old 1.25 MiB in home; the apps folder then gets only what home leaves of the
+/// share, so the room the system keeps ([`SYSTEM_RESERVED_BYTES`]) stays the system's.
+fn over_home_and_apps_share<D: BlockDevice>(
+    store: &ObjectStore<D>,
+    target: u64,
+    bytes: u64,
+    moving: Option<u64>,
+) -> bool {
+    if bytes == 0 {
+        return false;
+    }
+    let Some(apps) = resolve_folder_directory(store, APPS_DIRECTORY_ID) else {
+        return false;
+    };
+    if (target != apps && !store.is_within(apps, target))
+        || moving.is_some_and(|moving| store.is_within(apps, moving))
+    {
+        return false;
+    }
+    let home =
+        resolve_folder_directory(store, clean_slate_native_abi::directory::HOME_DIRECTORY_ID)
+            .map_or(0, |home| store.subtree_usage(home).1);
+    let apps_bytes = store.subtree_usage(apps).1;
+    home.saturating_add(apps_bytes).saturating_add(bytes) > HOME_MAX_BYTES + APPS_MAX_BYTES
 }
 
 fn kind_of<D: BlockDevice>(store: &ObjectStore<D>, id: u64) -> Option<ObjectKind> {
@@ -2165,7 +2194,7 @@ mod apps_folder_tests {
         assert!(!store.is_within(home, apps));
         assert!(fixed_folder_ids(&store).contains(&apps));
         assert!(reserved_name(&store, ROOT_FOLDER_ID, "apps"));
-        assert_eq!(folder_limit(&store, APPS), Some((32, 160 * 1024)));
+        assert_eq!(folder_limit(&store, APPS), Some((33, 160 * 1024)));
         // Its own capability lists it; nothing it reaches is the root, so it cannot move or
         // remove the folder itself, and a restart finds the same folder.
         assert_eq!(
@@ -2228,6 +2257,57 @@ mod apps_folder_tests {
         let note = create(&mut store, HOME, OBJECT_OP_CREATE_FILE, HOME, b"note");
         assert_eq!(
             run(&mut store, HOME, OBJECT_OP_WRITE_AT, note, 0, b"hi"),
+            OBJECT_STATUS_OK
+        );
+    }
+
+    /// A store from before #447 may hold up to the old 1.25 MiB in home. The apps folder then
+    /// grows only into what home leaves of their shared share, so the system's reserved room
+    /// is never used for packages; once home shrinks, the apps folder gets its room back.
+    #[test]
+    fn an_upgraded_home_over_its_new_limit_leaves_apps_only_the_rest_of_the_share() {
+        const OLD_HOME_MAX_BYTES: u64 = 1280 * 1024;
+        // 8 MiB: room for a commit of an old home at its limit.
+        let geometry = BlockGeometry::new(BlockDeviceId::new(28), 512, 16384, 8, false).unwrap();
+        let mut store = ObjectStore::format(FakeBlockDevice::new(geometry).unwrap()).unwrap();
+        ensure_folder_directories(&mut store).unwrap();
+        let home = resolve_folder_directory(&store, HOME).unwrap();
+        // Written as the old limit allowed, past today's limit.
+        let old = store.create_file(home, "doomsav0.dsg").unwrap();
+        store
+            .truncate_object(old, "doomsav0.dsg", OLD_HOME_MAX_BYTES)
+            .unwrap();
+        store.commit().unwrap();
+        let room = HOME_MAX_BYTES + APPS_MAX_BYTES - OLD_HOME_MAX_BYTES;
+        assert_eq!(room, 32 * 1024);
+        let package = create(&mut store, APPS, OBJECT_OP_CREATE_FILE, APPS, b"big.csapp");
+        assert_eq!(
+            run(&mut store, APPS, OBJECT_OP_TRUNCATE, package, room + 1, &[]),
+            OBJECT_STATUS_NO_SPACE
+        );
+        assert_eq!(
+            run(&mut store, APPS, OBJECT_OP_WRITE_AT, package, room, b"x"),
+            OBJECT_STATUS_NO_SPACE
+        );
+        assert_eq!(
+            run(&mut store, APPS, OBJECT_OP_TRUNCATE, package, room, &[]),
+            OBJECT_STATUS_OK
+        );
+        assert_eq!(store.object_len(package), Ok(room as usize));
+        // Home shrinks: the apps folder may grow to its own limit again.
+        assert_eq!(
+            run(&mut store, HOME, OBJECT_OP_TRUNCATE, old, 0, &[]),
+            OBJECT_STATUS_OK
+        );
+        assert_eq!(
+            run(
+                &mut store,
+                APPS,
+                OBJECT_OP_TRUNCATE,
+                package,
+                APPS_MAX_BYTES,
+                &[]
+            ),
             OBJECT_STATUS_OK
         );
     }

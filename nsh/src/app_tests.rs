@@ -1,19 +1,27 @@
-//! `app install`, `app list` and `app remove` (#447) against the runtime's fake storage: the
-//! command parsing, the install record each install writes, and what a reboot keeps.
+//! `app install`, `app inspect`, `app list` and `app remove` (#447) against the runtime's fake
+//! storage: the command parsing, the install record each install writes, the names and program
+//! numbers it gives, what a reboot keeps, what a crash part way leaves, and two shells
+//! installing at once.
 
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use clean_slate_native_abi::apps::{
-    InstallRecord, APPS_DIRECTORY_ID, APPS_MAX_BYTES, INSTALL_RECORD_BYTES,
+    InstallRecord, ProgramMark, APPS_DIRECTORY_ID, APPS_MAX_BYTES, INSTALL_RECORD_BYTES,
+    PROGRAM_MARK_FILE,
 };
 use clean_slate_native_abi::directory::HOME_DIRECTORY_ID;
+use clean_slate_native_abi::object::{
+    OBJECT_OP_LIST, OBJECT_SUBOP_SUBMIT_AT, SYSCALL_NR_CAP_OBJECT,
+};
 use clean_slate_package::{encode, GrantId, LoadSpec, ManifestSpec, Package, Segment, Version};
 use clean_slate_runtime::fake::FakeKernel;
 use clean_slate_runtime::storage::Folder;
+use clean_slate_runtime::Syscalls;
 
-use crate::app::{grant_bit, grant_list, parse_app, AppCommand, APP};
+use crate::app::{grant_bit, grant_list, hex, parse_app, AppCommand, APP};
 use crate::shell::{Shell, STATUS_USAGE};
 
 const HOME: Folder = Folder::new(0x48, HOME_DIRECTORY_ID);
@@ -23,9 +31,12 @@ fn args(line: &str) -> Vec<String> {
     line.split(' ').map(str::to_string).collect()
 }
 
-/// A package named `name` asking for `grants`, with a small valid image.
-fn package(name: &str, grants: &[GrantId]) -> Vec<u8> {
-    let image: Vec<u8> = (0..0x200u32).map(|index| index as u8).collect();
+/// A package named `name` asking for `grants`, with a small valid image whose bytes start
+/// with `seed`, so two packages of one name can differ.
+fn package_with(name: &str, grants: &[GrantId], seed: u8) -> Vec<u8> {
+    let image: Vec<u8> = (0..0x200u32)
+        .map(|index| (index as u8).wrapping_add(seed))
+        .collect();
     encode(
         &ManifestSpec {
             name,
@@ -53,6 +64,55 @@ fn package(name: &str, grants: &[GrantId]) -> Vec<u8> {
         &image,
     )
     .unwrap()
+}
+
+fn package(name: &str, grants: &[GrantId]) -> Vec<u8> {
+    package_with(name, grants, 0)
+}
+
+fn sha(bytes: &[u8]) -> String {
+    hex(Package::parse(bytes).unwrap().sha256())
+}
+
+/// Writes `bytes` as all of file `name` in `folder`, creating it, and commits.
+fn put_in(sys: &mut FakeKernel, folder: Folder, name: &[u8], bytes: &[u8]) {
+    let file = match folder.lookup(sys, name) {
+        Ok(file) => file,
+        Err(_) => folder.create_file(sys, name).unwrap(),
+    };
+    folder.file(&file).write_at(sys, 0, bytes).unwrap();
+    folder
+        .file(&file)
+        .truncate(sys, bytes.len() as u64)
+        .unwrap();
+    folder.commit(sys).unwrap();
+}
+
+/// The fake kernel, with `hook` run once on it right before the first object request that
+/// follows a listing: in `app install`, the moment between reading the apps folder and
+/// claiming the name, where another shell may act.
+struct Racing<'a> {
+    sys: &'a mut FakeKernel,
+    hook: Option<Hook<'a>>,
+}
+
+/// What the other shell does, once.
+type Hook<'a> = Box<dyn FnOnce(&mut FakeKernel) + 'a>;
+
+impl Syscalls for Racing<'_> {
+    fn syscall(&mut self, nr: u64, args: [u64; 6]) -> u64 {
+        let after_list = self
+            .sys
+            .object_requests()
+            .last()
+            .is_some_and(|request| request.0 == OBJECT_OP_LIST);
+        if nr == SYSCALL_NR_CAP_OBJECT && args[0] == OBJECT_SUBOP_SUBMIT_AT && after_list {
+            if let Some(hook) = self.hook.take() {
+                hook(self.sys);
+            }
+        }
+        self.sys.syscall(nr, args)
+    }
 }
 
 struct Machine {
@@ -85,14 +145,24 @@ impl Machine {
 
     /// Puts `bytes` in home as file `name`, committed.
     fn put(&mut self, name: &str, bytes: &[u8]) {
-        let file = HOME.create_file(&mut self.sys, name.as_bytes()).unwrap();
-        HOME.file(&file).write_at(&mut self.sys, 0, bytes).unwrap();
-        HOME.commit(&mut self.sys).unwrap();
+        put_in(&mut self.sys, HOME, name.as_bytes(), bytes);
     }
 
     fn run(&mut self, line: &str) -> (String, u8) {
         let mut out = Vec::new();
         let status = self.shell.run_line(line, &mut self.sys, &mut out);
+        (String::from_utf8(out).unwrap(), status)
+    }
+
+    /// Runs `line` with `hook` acting as another shell between the listing and the claim.
+    fn race(&mut self, line: &str, hook: impl FnOnce(&mut FakeKernel) + 'static) -> (String, u8) {
+        let mut out = Vec::new();
+        let mut racing = Racing {
+            sys: &mut self.sys,
+            hook: Some(Box::new(hook)),
+        };
+        let status = self.shell.run_line(line, &mut racing, &mut out);
+        assert!(racing.hook.is_none(), "the race never happened");
         (String::from_utf8(out).unwrap(), status)
     }
 
@@ -107,6 +177,15 @@ impl Machine {
             .collect();
         names.sort();
         names
+    }
+
+    /// The names of the apps' files, without the program mark.
+    fn app_files(&mut self) -> Vec<String> {
+        let mark = String::from_utf8_lossy(PROGRAM_MARK_FILE).into_owned();
+        self.apps_files()
+            .into_iter()
+            .filter(|name| *name != mark)
+            .collect()
     }
 
     /// The committed install record of `name`.
@@ -126,45 +205,78 @@ impl Machine {
         );
         InstallRecord::decode(&bytes).unwrap()
     }
+
+    /// The committed program mark.
+    fn mark(&mut self) -> Option<ProgramMark> {
+        let file = APPS.lookup(&mut self.sys, PROGRAM_MARK_FILE).ok()?;
+        ProgramMark::decode(self.sys.object_committed(file.id)?)
+    }
+
+    /// Installs `name`, asking for nothing, from a home file of its own.
+    fn install(&mut self, name: &str) -> u16 {
+        self.put(&format!("{name}.pkg"), &package(name, &[]));
+        let (out, status) = self.run(&format!("app install {name}.pkg"));
+        assert_eq!(status, 0, "{out}");
+        self.record(name).program
+    }
 }
 
 #[test]
 fn the_subcommands_and_their_arguments_parse() {
     assert_eq!(
-        parse_app(&args("app install hello.csapp")),
+        parse_app(&args("app install greeter.csapp")),
         Ok(AppCommand::Install {
-            file: "hello.csapp".to_string(),
-            allow: None
+            file: "greeter.csapp".to_string(),
+            allow: None,
+            sha256: None,
         })
     );
+    let hash = [0xAB; 32];
     let both = Ok(AppCommand::Install {
-        file: "Documents/hello.csapp".to_string(),
+        file: "Documents/greeter.csapp".to_string(),
         allow: Some(grant_bit(GrantId::Console) | grant_bit(GrantId::Spawn)),
+        sha256: Some(hash),
     });
+    let pin = "AB".repeat(32);
     assert_eq!(
-        parse_app(&args(
-            "app install Documents/hello.csapp --allow Console,Spawn"
-        )),
+        parse_app(&args(&format!(
+            "app install Documents/greeter.csapp --allow Console,Spawn --sha256 {pin}"
+        ))),
         both
     );
     assert_eq!(
-        parse_app(&args(
-            "app install --allow Spawn,Console Documents/hello.csapp"
-        )),
+        parse_app(&args(&format!(
+            "app install --sha256 {} --allow Spawn,Console Documents/greeter.csapp",
+            pin.to_lowercase()
+        ))),
         both
     );
     assert_eq!(
         parse_app(&args("app install a --allow none")),
         Ok(AppCommand::Install {
             file: "a".to_string(),
-            allow: Some(0)
+            allow: Some(0),
+            sha256: None,
         })
     );
-    assert_eq!(parse_app(&args("app list")), Ok(AppCommand::List));
     assert_eq!(
-        parse_app(&args("app remove hello")),
+        parse_app(&args("app inspect a")),
+        Ok(AppCommand::Inspect {
+            file: "a".to_string()
+        })
+    );
+    assert_eq!(
+        parse_app(&args("app list")),
+        Ok(AppCommand::List { verbose: false })
+    );
+    assert_eq!(
+        parse_app(&args("app list -v")),
+        Ok(AppCommand::List { verbose: true })
+    );
+    assert_eq!(
+        parse_app(&args("app remove greeter")),
         Ok(AppCommand::Remove {
-            name: "hello".to_string()
+            name: "greeter".to_string()
         })
     );
     for (line, message) in [
@@ -183,6 +295,10 @@ fn the_subcommands_and_their_arguments_parse() {
         ),
         ("app install a --allow Console,", "no grant named \"\""),
         ("app install a --force", "unknown option --force"),
+        ("app install a --sha256", "usage: app install FILE"),
+        ("app install a --sha256 abc", "not a SHA-256"),
+        ("app inspect", "usage: app inspect FILE"),
+        ("app inspect a b", "usage: app inspect FILE"),
         ("app list everything", "usage: app list"),
         ("app remove", "usage: app remove NAME"),
         ("app remove a b", "usage: app remove NAME"),
@@ -192,6 +308,10 @@ fn the_subcommands_and_their_arguments_parse() {
         let error = parse_app(&args(line)).unwrap_err();
         assert!(error.contains(message), "{line:?}: {error}");
     }
+    let wrong = format!("app install a --sha256 {}zz", "0".repeat(62));
+    assert!(parse_app(&args(&wrong))
+        .unwrap_err()
+        .contains("not a SHA-256"));
     assert_eq!(grant_list(0), "none");
     assert_eq!(
         grant_list(grant_bit(GrantId::Spawn) | grant_bit(GrantId::Console)),
@@ -213,32 +333,42 @@ fn a_usage_error_changes_nothing_and_is_status_2() {
 #[test]
 fn install_writes_the_package_and_its_record_and_both_survive_a_reboot() {
     let mut machine = Machine::new();
-    let hello = package("hello", &[GrantId::Console, GrantId::Spawn]);
-    machine.put("hello.csapp", &hello);
+    let greeter = package("greeter", &[GrantId::Console, GrantId::Spawn]);
+    let hash = sha(&greeter);
+    machine.put("greeter.csapp", &greeter);
 
-    // Grants asked for and not decided: nothing is installed.
-    let (out, status) = machine.run("app install hello.csapp");
+    // Grants asked for and not decided: nothing is installed, and the refusal says what to
+    // run, pinned to what was shown.
+    let (out, status) = machine.run("app install greeter.csapp");
     assert_eq!(status, 1);
     assert_eq!(
         out,
-        "hello 1.2.3 asks for: Console,Spawn\n\
-         nsh: app: allow or deny hello's grants with --allow GRANT,... or --allow none; nothing was installed\n"
+        format!(
+            "greeter 1.2.3 asks for: Console,Spawn\nsha256: {hash}\n\
+             nsh: app: nothing was installed: decide greeter's grants; to allow them all: \
+             app install greeter.csapp --allow Console,Spawn --sha256 {hash}\n"
+        )
     );
     assert!(machine.apps_files().is_empty());
 
-    let (out, status) = machine.run("app install hello.csapp --allow Console");
+    let (out, status) = machine.run(&format!(
+        "app install greeter.csapp --allow Console --sha256 {hash}"
+    ));
     assert_eq!(status, 0, "{out}");
     assert_eq!(
         out,
-        "hello 1.2.3 asks for: Console,Spawn\n\
-         allowed: Console\n\
-         denied: Spawn\n\
-         installed hello as program 0x8000\n"
+        format!(
+            "greeter 1.2.3 asks for: Console,Spawn\nsha256: {hash}\n\
+             allowed: Console\ndenied: Spawn\ninstalled greeter as program 0x8000\n"
+        )
     );
-    assert_eq!(machine.apps_files(), ["hello.app", "hello.csapp"]);
-    let record = machine.record("hello");
-    let parsed = Package::parse(&hello).unwrap();
-    assert_eq!(record.name(), b"hello");
+    assert_eq!(
+        machine.apps_files(),
+        ["greeter.app", "greeter.csapp", "programs.next"]
+    );
+    let record = machine.record("greeter");
+    let parsed = Package::parse(&greeter).unwrap();
+    assert_eq!(record.name(), b"greeter");
     assert_eq!(record.program, 0x8000);
     assert_eq!(record.version, [1, 2, 3]);
     assert_eq!(
@@ -246,63 +376,315 @@ fn install_writes_the_package_and_its_record_and_both_survive_a_reboot() {
         grant_bit(GrantId::Console) | grant_bit(GrantId::Spawn)
     );
     assert_eq!(record.allowed, grant_bit(GrantId::Console));
-    assert_eq!(record.package_len as usize, hello.len());
+    assert_eq!(record.package_len as usize, greeter.len());
     assert_eq!(&record.package_sha256[..], parsed.sha256());
-    let copied = APPS.lookup(&mut machine.sys, b"hello.csapp").unwrap();
-    assert_eq!(machine.sys.object_committed(copied.id), Some(&hello[..]));
+    assert_eq!(machine.mark(), Some(ProgramMark::after(0x8000)));
+    let copied = APPS.lookup(&mut machine.sys, b"greeter.csapp").unwrap();
+    assert_eq!(machine.sys.object_committed(copied.id), Some(&greeter[..]));
 
-    let listing = "hello  1.2.3  program 0x8000  allowed: Console  denied: Spawn\n";
-    assert_eq!(machine.run("app list"), (listing.to_string(), 0));
+    let listing = format!(
+        "greeter 1.2.3 program 0x8000 sha256 {}\n  allowed: Console; denied: Spawn\n",
+        &hash[..16]
+    );
+    assert_eq!(machine.run("app list"), (listing.clone(), 0));
+    assert_eq!(
+        machine.run("app list -v").0,
+        format!("greeter 1.2.3 program 0x8000 sha256 {hash}\n  allowed: Console; denied: Spawn\n")
+    );
 
     machine.sys.restart_storage();
     machine.start_shell(true);
-    assert_eq!(machine.run("app list"), (listing.to_string(), 0));
-    assert_eq!(machine.record("hello"), record);
+    assert_eq!(machine.run("app list"), (listing, 0));
+    assert_eq!(machine.record("greeter"), record);
 }
 
+/// `--sha256` pins the package that was inspected: a file that changed since is refused.
 #[test]
-fn program_numbers_are_unique_while_installed_and_remove_frees_the_name() {
+fn inspect_shows_the_hash_and_a_changed_package_is_refused_by_its_pin() {
     let mut machine = Machine::new();
-    for name in ["one", "two", "three"] {
-        machine.put(
-            &format!("{name}.csapp"),
-            &package(name, &[GrantId::Console]),
+    let first = package_with("greeter", &[GrantId::Console], 0);
+    let hash = sha(&first);
+    machine.put("greeter.csapp", &first);
+    let (out, status) = machine.run("app inspect greeter.csapp");
+    assert_eq!(status, 0, "{out}");
+    assert_eq!(
+        out,
+        format!(
+            "greeter 1.2.3 asks for: Console\nsha256: {hash}\n{} bytes; to install it: \
+             app install greeter.csapp --allow Console --sha256 {hash}\n",
+            first.len()
+        )
+    );
+    assert!(machine.apps_files().is_empty(), "inspect writes nothing");
+
+    // The file is replaced after it was inspected.
+    machine.put(
+        "greeter.csapp",
+        &package_with("greeter", &[GrantId::Console], 1),
+    );
+    let (out, status) = machine.run(&format!(
+        "app install greeter.csapp --allow Console --sha256 {hash}"
+    ));
+    assert_eq!(status, 1);
+    assert!(
+        out.ends_with("nsh: app: package changed: hash mismatch; nothing was installed\n"),
+        "{out}"
+    );
+    assert!(machine.apps_files().is_empty());
+    // Inspect works without the installer grant: it only reads home.
+    machine.start_shell(false);
+    assert_eq!(machine.run("app inspect greeter.csapp").1, 0);
+}
+
+/// M1: a name the system uses, or one the apps folder holds under any case, is refused.
+#[test]
+fn built_in_and_taken_names_are_refused_ignoring_case() {
+    let mut machine = Machine::new();
+    for (name, file) in [("hello", "h1"), ("NSH", "h2"), ("Terminal", "h3")] {
+        machine.put(file, &package(name, &[]));
+        let (out, status) = machine.run(&format!("app install {file}"));
+        assert_eq!(status, 1);
+        assert!(
+            out.ends_with(&format!("nsh: app: {name}: name taken by a built-in\n")),
+            "{out}"
         );
     }
-    assert_eq!(machine.run("app install one.csapp --allow none").1, 0);
-    assert_eq!(machine.run("app install two.csapp --allow Console").1, 0);
-    assert_eq!(machine.record("one").program, 0x8000);
-    assert_eq!(machine.record("one").allowed, 0);
-    assert_eq!(machine.record("two").program, 0x8001);
-
-    // The same name again is refused, and changes nothing.
-    let (out, status) = machine.run("app install one.csapp --allow Console");
+    assert!(machine.apps_files().is_empty());
+    machine.install("greeter");
+    machine.put("upper", &package("Greeter", &[]));
+    let (out, status) = machine.run("app install upper");
     assert_eq!(status, 1);
-    assert!(out.contains("one is already installed"), "{out}");
-    assert_eq!(machine.record("one").allowed, 0);
+    assert!(
+        out.contains("Greeter: the apps folder already holds greeter; remove it first"),
+        "{out}"
+    );
+    let (out, status) = machine.run("app install greeter.pkg");
+    assert_eq!(status, 1);
+    assert!(out.contains("already holds greeter"), "{out}");
+    assert_eq!(machine.app_files(), ["greeter.app", "greeter.csapp"]);
+}
 
+/// M2: numbers only go up: a removed app's number is never given to the next install, even
+/// when the removed app had the highest one.
+#[test]
+fn program_numbers_are_never_reused_after_a_remove() {
+    let mut machine = Machine::new();
+    assert_eq!(machine.install("one"), 0x8000);
+    assert_eq!(machine.install("two"), 0x8001);
+    assert_eq!(
+        machine.run("app remove two"),
+        ("removed two\n".to_string(), 0)
+    );
     assert_eq!(
         machine.run("app remove one"),
         ("removed one\n".to_string(), 0)
     );
+    assert_eq!(machine.apps_files(), ["programs.next"], "the mark stays");
+    assert_eq!(machine.install("three"), 0x8002);
+    // Reinstalling a removed name gets a new number too.
+    assert_eq!(machine.install("one"), 0x8003);
+    assert_eq!(machine.mark(), Some(ProgramMark::after(0x8003)));
+}
+
+/// M2: a missing or damaged mark falls back to one past the highest record, so it never
+/// gives an installed app's number again.
+#[test]
+fn a_missing_or_damaged_mark_falls_back_to_the_records() {
+    let mut machine = Machine::new();
+    machine.install("one");
+    machine.install("two");
+    APPS.remove(&mut machine.sys, PROGRAM_MARK_FILE).unwrap();
+    assert_eq!(machine.install("three"), 0x8002);
+    put_in(&mut machine.sys, APPS, PROGRAM_MARK_FILE, b"not a mark");
+    assert_eq!(machine.install("four"), 0x8003);
+    // A mark behind the records (written by an older install) is passed by them.
+    put_in(
+        &mut machine.sys,
+        APPS,
+        PROGRAM_MARK_FILE,
+        &ProgramMark::after(0x8000).encode(),
+    );
+    assert_eq!(machine.install("five"), 0x8004);
+    // Exhausted: every number has been given on this store.
+    put_in(
+        &mut machine.sys,
+        APPS,
+        PROGRAM_MARK_FILE,
+        &ProgramMark::after(u16::MAX).encode(),
+    );
+    machine.put("six.pkg", &package("six", &[]));
+    let (out, status) = machine.run("app install six.pkg");
+    assert_eq!(status, 1);
+    assert!(
+        out.ends_with(
+            "nsh: app: every program number has been given on this store; no app can be \
+             installed; nothing was installed\n"
+        ),
+        "{out}"
+    );
+    assert!(APPS.lookup(&mut machine.sys, b"six.app").is_err());
+}
+
+/// M2, L3: an install that stopped after each step leaves its name held and listed as
+/// damaged, never a reused number; `remove` clears it and a new install gets a new number.
+#[test]
+fn a_crash_between_the_steps_never_reuses_a_number() {
+    let mut machine = Machine::new();
+    assert_eq!(machine.install("one"), 0x8000);
+    // Stopped after the claim and the mark (steps 1 and 2): an empty record.
+    APPS.create_file(&mut machine.sys, b"half.app").unwrap();
+    APPS.commit(&mut machine.sys).unwrap();
+    put_in(
+        &mut machine.sys,
+        APPS,
+        PROGRAM_MARK_FILE,
+        &ProgramMark::after(0x8001).encode(),
+    );
+    machine.sys.restart_storage();
+    machine.start_shell(true);
+    let listed = machine.run("app list").0;
+    assert!(
+        listed.contains("half: damaged: empty install record (an install that did not finish)"),
+        "{listed}"
+    );
+    machine.put("half.pkg", &package("half", &[]));
+    let (out, status) = machine.run("app install half.pkg");
+    assert_eq!(status, 1);
+    assert!(out.contains("already holds half"), "{out}");
+    // Stopped after the package too (step 3).
+    put_in(&mut machine.sys, APPS, b"half.csapp", &package("half", &[]));
+    assert!(machine
+        .run("app list")
+        .0
+        .contains("half: damaged: empty install record"));
+    assert_eq!(
+        machine.run("app remove half"),
+        ("removed half\n".to_string(), 0)
+    );
+    assert_eq!(
+        machine.install("half"),
+        0x8002,
+        "0x8001 was skipped, not reused"
+    );
+}
+
+/// L3: an app is listed as installed only when its package is there with the record's
+/// length and hash.
+#[test]
+fn list_checks_each_package_against_its_record() {
+    let mut machine = Machine::new();
+    machine.install("aa");
+    machine.install("bb");
+    machine.install("cc");
+    // aa's package changed in place, same length.
+    let aa = APPS.lookup(&mut machine.sys, b"aa.csapp").unwrap();
+    APPS.file(&aa)
+        .write_at(&mut machine.sys, 200, b"X")
+        .unwrap();
+    APPS.commit(&mut machine.sys).unwrap();
+    // bb's package lost a byte.
+    let bb = APPS.lookup(&mut machine.sys, b"bb.csapp").unwrap();
+    APPS.file(&bb)
+        .truncate(&mut machine.sys, bb.len - 1)
+        .unwrap();
+    APPS.commit(&mut machine.sys).unwrap();
+    // A package without a record.
+    put_in(&mut machine.sys, APPS, b"dd.csapp", &package("dd", &[]));
+    let (out, status) = machine.run("app list");
+    assert_eq!(status, 0);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[0], "aa: damaged: package damaged (HashMismatch)");
+    assert_eq!(
+        lines[1],
+        "bb: damaged: package length differs from its record"
+    );
+    assert!(
+        lines[2].starts_with("cc 1.2.3 program 0x8002 sha256 "),
+        "{out}"
+    );
+    assert_eq!(lines[4], "dd: damaged: package without an install record");
+    // A package replaced by another valid package of the same length: its hash differs.
+    let other = package_with("cc", &[], 7);
+    put_in(&mut machine.sys, APPS, b"cc.csapp", &other);
+    assert!(machine
+        .run("app list")
+        .0
+        .contains("cc: damaged: package changed: hash mismatch"));
+    APPS.remove(&mut machine.sys, b"cc.csapp").unwrap();
+    assert!(machine
+        .run("app list")
+        .0
+        .contains("cc: damaged: package missing"));
+}
+
+/// L1: two shells installing one name: the claim is exclusive, so the second is refused and
+/// leaves the first's files alone.
+#[test]
+fn a_second_install_of_the_same_name_at_once_is_refused() {
+    let mut machine = Machine::new();
+    machine.put("greeter.csapp", &package("greeter", &[]));
+    let (out, status) = machine.race("app install greeter.csapp", |sys| {
+        APPS.create_file(sys, b"greeter.app").unwrap();
+        APPS.commit(sys).unwrap();
+    });
+    assert_eq!(status, 1);
+    assert!(
+        out.ends_with(
+            "nsh: app: greeter is being installed from another shell; nothing was installed\n"
+        ),
+        "{out}"
+    );
     assert_eq!(
         machine.apps_files(),
-        ["two.app", "two.csapp"],
-        "the record and the package are gone"
+        ["greeter.app"],
+        "the other shell's claim stays"
     );
-    let (out, status) = machine.run("app remove one");
-    assert_eq!(
-        (out.as_str(), status),
-        ("nsh: app: one: not installed\n", 1)
+}
+
+/// L1: two shells installing names equal but for case, or taking one program number: the
+/// install that sees the other after its own record is written backs out, leaving nothing.
+#[test]
+fn a_clash_found_after_writing_backs_out_and_leaves_nothing() {
+    let mut machine = Machine::new();
+    machine.put("greeter.csapp", &package("greeter", &[]));
+    let (out, status) = machine.race("app install greeter.csapp", |sys| {
+        APPS.create_file(sys, b"Greeter.app").unwrap();
+        APPS.commit(sys).unwrap();
+    });
+    assert_eq!(status, 1);
+    assert!(
+        out.ends_with(
+            "nsh: app: another shell installed greeter's name or program number at the same \
+             time; nothing was installed\n"
+        ),
+        "{out}"
     );
-    // The lowest free number goes to the next install; `two` keeps its own.
-    assert_eq!(machine.run("app install three.csapp --allow Console").1, 0);
-    assert_eq!(machine.record("three").program, 0x8000);
-    assert_eq!(machine.record("two").program, 0x8001);
+    assert_eq!(machine.app_files(), ["Greeter.app"]);
+    APPS.remove(&mut machine.sys, b"Greeter.app").unwrap();
+
+    // Another shell's record took 0x8001, the number this install takes from the mark.
+    let other = InstallRecord::new(b"other", 0x8001, [1, 0, 0], 0, 0, 1, [0; 32]).unwrap();
+    let (out, status) = machine.race("app install greeter.csapp", move |sys| {
+        put_in(sys, APPS, b"other.app", &other.encode());
+    });
+    assert_eq!(status, 1, "{out}");
+    assert!(out.contains("program number at the same time"), "{out}");
+    assert_eq!(machine.app_files(), ["other.app"]);
+}
+
+#[test]
+fn a_failed_back_out_says_what_is_left() {
     assert_eq!(
-        machine.run("app list").0,
-        "three  1.2.3  program 0x8000  allowed: Console  denied: none\n\
-         two  1.2.3  program 0x8001  allowed: Console  denied: none\n"
+        crate::app::backed_out("full".to_string(), "greeter", &[]),
+        "full; nothing was installed"
+    );
+    assert_eq!(
+        crate::app::backed_out(
+            "full".to_string(),
+            "greeter",
+            &["greeter.csapp".to_string(), "greeter.app".to_string()]
+        ),
+        "full; greeter.csapp and greeter.app could not be removed (app remove greeter removes it)"
     );
 }
 
@@ -311,14 +693,17 @@ fn program_numbers_are_unique_while_installed_and_remove_frees_the_name() {
 #[test]
 fn a_package_asking_for_a_grant_no_installed_app_gets_is_refused() {
     let mut machine = Machine::new();
-    let home = package("snoop", &[GrantId::Console, GrantId::HomeDirectory]);
-    machine.put("snoop.csapp", &home);
+    let snoop = package("snoop", &[GrantId::Console, GrantId::HomeDirectory]);
+    let hash = sha(&snoop);
+    machine.put("snoop.csapp", &snoop);
     let (out, status) = machine.run("app install snoop.csapp --allow Console");
     assert_eq!(status, 1);
     assert_eq!(
         out,
-        "snoop 1.2.3 asks for: Console,HomeDirectory\n\
-         nsh: app: snoop asks for HomeDirectory, which an installed app cannot be given; nothing was installed\n"
+        format!(
+            "snoop 1.2.3 asks for: Console,HomeDirectory\nsha256: {hash}\n\
+             nsh: app: snoop asks for HomeDirectory, which an installed app cannot be given; nothing was installed\n"
+        )
     );
     // Not even with the grant denied.
     assert_eq!(machine.run("app install snoop.csapp --allow none").1, 1);
@@ -343,7 +728,7 @@ fn a_package_asking_for_a_grant_no_installed_app_gets_is_refused() {
 #[test]
 fn damaged_missing_oversized_and_badly_named_packages_are_refused() {
     let mut machine = Machine::new();
-    let mut damaged = package("hello", &[]);
+    let mut damaged = package("greeter", &[]);
     let last = damaged.len() - 1;
     damaged[last] ^= 0xFF;
     machine.put("damaged.csapp", &damaged);
@@ -389,27 +774,21 @@ fn damaged_missing_oversized_and_badly_named_packages_are_refused() {
     let (out, status) = machine.run("app install long.csapp");
     assert_eq!(status, 1);
     assert!(out.contains("at most 26 bytes without '/'"), "{out}");
-    let slash = package("a/b", &[]);
-    machine.put("slash.csapp", &slash);
+    machine.put("slash.csapp", &package("a/b", &[]));
     assert_eq!(machine.run("app install slash.csapp").1, 1);
     assert!(machine.apps_files().is_empty());
 }
 
-/// An install that stopped after the package and before the record is not installed: `list`
-/// says so, a new install replaces the package, and `remove` cleans it up.
+/// An install that stopped after the package and before its record is not installed: `list`
+/// says so, and `remove` cleans it up so the name can be installed again.
 #[test]
 fn a_package_without_its_record_is_not_installed() {
     let mut machine = Machine::new();
-    let stray = APPS.create_file(&mut machine.sys, b"half.csapp").unwrap();
-    APPS.file(&stray)
-        .write_at(&mut machine.sys, 0, b"partial")
-        .unwrap();
-    APPS.commit(&mut machine.sys).unwrap();
+    put_in(&mut machine.sys, APPS, b"half.csapp", b"partial");
     assert_eq!(
         machine.run("app list"),
         (
-            "half.csapp: package without an install record (an install that did not finish)\n"
-                .to_string(),
+            "half: damaged: package without an install record\n".to_string(),
             0
         )
     );
@@ -418,49 +797,17 @@ fn a_package_without_its_record_is_not_installed() {
         ("removed half\n".to_string(), 0)
     );
     assert!(machine.apps_files().is_empty());
-
-    let half = package("half", &[]);
-    machine.put("half.csapp", &half);
-    let stray = APPS.create_file(&mut machine.sys, b"half.csapp").unwrap();
-    APPS.file(&stray)
-        .write_at(&mut machine.sys, 0, &[0xEE; 4096])
-        .unwrap();
-    APPS.commit(&mut machine.sys).unwrap();
-    assert_eq!(machine.run("app install half.csapp").1, 0);
-    let copied = APPS.lookup(&mut machine.sys, b"half.csapp").unwrap();
-    assert_eq!(machine.sys.object_committed(copied.id), Some(&half[..]));
-    assert_eq!(machine.run("app list").1, 0);
-}
-
-#[test]
-fn a_damaged_record_is_listed_as_damaged() {
-    let mut machine = Machine::new();
-    machine.put("hello.csapp", &package("hello", &[]));
-    assert_eq!(machine.run("app install hello.csapp").1, 0);
-    let file = APPS.lookup(&mut machine.sys, b"hello.app").unwrap();
-    APPS.file(&file)
-        .write_at(&mut machine.sys, 0, b"X")
-        .unwrap();
-    APPS.commit(&mut machine.sys).unwrap();
-    assert_eq!(
-        machine.run("app list"),
-        ("hello.app: damaged install record\n".to_string(), 0)
-    );
-    // Its name is still taken, and remove still cleans it up.
-    assert_eq!(machine.run("app install hello.csapp").1, 1);
-    assert_eq!(machine.run("app remove hello").1, 0);
-    assert!(machine.apps_files().is_empty());
+    assert_eq!(machine.install("half"), 0x8000);
 }
 
 /// A shell whose row does not hold the installer grant has no apps folder: every subcommand
-/// says so. Its home capability does not reach the apps folder either.
+/// but `inspect` says so. Its home capability does not reach the apps folder either.
 #[test]
 fn without_the_installer_grant_app_changes_nothing() {
     let mut machine = Machine::new();
-    machine.put("hello.csapp", &package("hello", &[]));
-    assert_eq!(machine.run("app install hello.csapp").1, 0);
+    machine.install("greeter");
     machine.start_shell(false);
-    for line in ["app list", "app install hello.csapp", "app remove hello"] {
+    for line in ["app list", "app install greeter.pkg", "app remove greeter"] {
         assert_eq!(
             machine.run(line),
             (
@@ -471,12 +818,12 @@ fn without_the_installer_grant_app_changes_nothing() {
             "{line}"
         );
     }
-    assert_eq!(machine.apps_files(), ["hello.app", "hello.csapp"]);
+    assert_eq!(machine.app_files(), ["greeter.app", "greeter.csapp"]);
     // The apps folder's id through home's capability, and its files by store id.
     assert!(Folder::new(HOME.handle(), APPS_DIRECTORY_ID)
-        .lookup(&mut machine.sys, b"hello.app")
+        .lookup(&mut machine.sys, b"greeter.app")
         .is_err());
-    let package = APPS.lookup(&mut machine.sys, b"hello.csapp").unwrap();
+    let package = APPS.lookup(&mut machine.sys, b"greeter.csapp").unwrap();
     let mut out = [0u8; 8];
     assert!(HOME
         .file(&package)
