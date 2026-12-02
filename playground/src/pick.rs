@@ -106,7 +106,6 @@ mod tests {
     use super::*;
     use clean_slate_native_abi::object::{OBJECT_SUBOP_POLL, OBJECT_SUBOP_SUBMIT_AT};
     use clean_slate_native_abi::status::STATUS_EACCES;
-    use clean_slate_runtime::picker;
 
     /// Answers each call in turn from `answers`, recording the subops.
     struct Script {
@@ -131,7 +130,7 @@ mod tests {
         };
         let file = PickedFile::new(0x0004_0011, (1 << 63) + 9, false, b"a.txt").unwrap();
         let line = use_pick(&mut sys, &PickOutcome::Picked(file), |_, f| {
-            Ok(picker::file(f))
+            Ok(Object::new(f.handle, f.object))
         });
         assert_eq!(
             line.as_str(),
@@ -158,7 +157,7 @@ mod tests {
         let file = PickedFile::new(0x0004_0012, (1 << 63) + 9, true, b"b.txt").unwrap();
         assert_eq!(
             use_pick(&mut sys, &PickOutcome::Picked(file), |_, f| Ok(
-                picker::file(f)
+                Object::new(f.handle, f.object)
             ))
             .as_str(),
             "[APP ] pick saved bytes=24"
@@ -173,8 +172,8 @@ mod tests {
             subops: Vec::new(),
         };
         assert_eq!(
-            use_pick(&mut sys, &PickOutcome::Cancelled, |_, f| Ok(picker::file(
-                f
+            use_pick(&mut sys, &PickOutcome::Cancelled, |_, f| Ok(Object::new(
+                f.handle, f.object
             )))
             .as_str(),
             "[APP ] pick outcome=cancelled"

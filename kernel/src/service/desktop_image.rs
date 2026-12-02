@@ -92,7 +92,6 @@ impl DesktopRole {
             id if id == TERMINAL_SERVICE_ID.0 => Some(Self::Terminal),
             id if id == MONITOR_SERVICE_ID.0 => Some(Self::Monitor),
             id if id == DOCUMENTS_SERVICE_ID.0 => Some(Self::Documents),
-            id if id == FILE_PICKER_SERVICE_ID.0 => Some(Self::FilePicker),
             _ => None,
         }
     }
@@ -253,6 +252,8 @@ mod tests {
         assert_eq!(DesktopRole::for_service(ServiceId(0x5400)), None);
         // The terminal's shell row is BusyBox by id; only its row makes it the native shell.
         assert_eq!(DesktopRole::for_service(TERMINAL_SHELL_SERVICE_ID), None);
+        // #458: nor is the file picker's id: only a row whose image is the picker runs it.
+        assert_eq!(DesktopRole::for_service(FILE_PICKER_SERVICE_ID), None);
         use clean_slate_service_fixtures::manifest::{SYSTEM_SHELL_SPEC, TERMINAL_SHELL_SPEC};
         // #392: both shell rows run the native shell unless BusyBox was asked for.
         for spec in [SYSTEM_SHELL_SPEC, TERMINAL_SHELL_SPEC] {

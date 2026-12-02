@@ -1,7 +1,8 @@
 //! The file picker (#458): how an app with no storage grant gets one file the person picks.
 //!
-//! **Stable:** [`request`], [`outcome`], [`verified_file`] and [`fn@file`], the app's side.
-//! **Unstable** (feature `unstable`): `grant`, the picker service's side.
+//! **Stable:** [`request`], [`outcome`] and [`verified_file`], the app's side; a picked file
+//! becomes usable only through [`verified_file`]. **Unstable** (feature `unstable`): `grant`, the
+//! picker service's side.
 //!
 //! An app asks with [`request`] while its window has keyboard focus (negotiate
 //! `Features::FILE_PICKER` at `Hello`). The system's picker window lists the person's files;
@@ -42,13 +43,14 @@ pub fn outcome(event: &Event) -> Option<PickOutcome> {
     }
 }
 
-/// The picked file, as an object the app reads (and, after a save, writes) with
-/// [`Object::read_at`], [`Object::write_at`], [`Object::truncate`] and [`Object::commit`].
-pub const fn file(picked: &PickedFile) -> Object {
+/// The picked file as an object, unchecked: only [`verified_file`] hands it out.
+const fn file(picked: &PickedFile) -> Object {
     Object::new(picked.handle, picked.object)
 }
 
-/// [`fn@file`], after checking in the app's own capability table that `picked.handle` is what
+/// The picked file, as an object the app reads (and, after a save, writes) with
+/// [`Object::read_at`], [`Object::write_at`], [`Object::truncate`] and [`Object::commit`],
+/// after checking in the app's own capability table that `picked.handle` is what
 /// a pick mints: a delegated persistent-object capability with exactly `READ` (open) or `READ |
 /// WRITE` (save), and no `DIRECTORY`. The handle number comes from the picker, through the
 /// compositor; this check means a wrong number cannot make the app use another of its own
