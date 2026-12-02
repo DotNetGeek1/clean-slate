@@ -27,17 +27,17 @@
 //! | WAIT: a [`ChildStatus`] word | [`ChildStatus::Running`], or how it ended; an ended child's handle is then released |
 //! | BIND_WAKE, STOP: `0` | done (STOP: the child is ended; WAIT reports [`ChildStatus::Stopped`]) |
 //! | `STATUS_ENOENT` | START: no program by that name, in the table or installed |
-//! | `STATUS_EACCES` | START: the caller may not spawn, or lacks a grant it names, or the installed app asks for a grant its installer did not allow (each audited) |
+//! | `STATUS_EACCES` | START: the caller may not spawn, or lacks a grant it names or the installed app would get, or the installed app asks for a grant its installer did not allow (each audited) |
 //! | `STATUS_EAGAIN` | START: the kernel's child table or scheduler is full, another installed app is loading, or a running program has the installed app's number under another name |
 //! | `STATUS_EBADF` | WAIT, BIND_WAKE, STOP: not a handle of a child the caller started, or already released |
-//! | `STATUS_EINVAL` | an unknown op or grant bit, a reserved register non-zero, a malformed name or argument block; START: an installed app whose entry or package fails the kernel's checks |
+//! | `STATUS_EINVAL` | an unknown op or grant bit, a reserved register non-zero, a malformed name or argument block; START: an installed app whose record or package fails the kernel's checks |
 //!
 //! **Installed apps (#446).** A name the program table does not have is looked up in the apps
-//! directory ([`crate::apps`]). The kernel reads the app's entry itself, checks it, and starts
-//! the app with the grants its package's manifest asks for, every one of which its install
-//! record must allow; the grant bits the caller passes are checked as for any start but do not
-//! reach an installed app. Its program number is its install record's, above
-//! [`PROGRAM_BUILTIN_MAX`]. While the kernel reads the entry, START blocks.
+//! folder ([`crate::apps`]). The kernel reads the app's install record and package itself,
+//! checks them, and starts the app with the grants its package's manifest asks for, every one
+//! of which its install record must allow and the caller must hold; the grant bits the caller
+//! passes are checked as for any start but are not what the app gets. Its program number is
+//! its install record's, above [`PROGRAM_BUILTIN_MAX`]. While the kernel reads, START blocks.
 //!
 //! The child reads its pid, its console handle and its arguments from the
 //! [`ProgramLaunchPage`] the kernel maps at [`PROGRAM_LAUNCH_PAGE_ADDRESS`]. It ends with the

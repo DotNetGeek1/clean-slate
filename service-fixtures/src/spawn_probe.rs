@@ -10,7 +10,7 @@
 //!
 //! **Packages (#446).** The `m10-spawn-package-self-test` kernel runs the same probe in
 //! [`SPAWN_PROBE_MODE_PACKAGES`], beside the storage service ([`SPAWN_PACKAGE_MANIFEST`]). Its
-//! data disk is a store the lane wrote on the host, whose apps directory holds the packages
+//! data disk is a store the lane wrote on the host, whose apps folder holds the packages
 //! named here; none is in the kernel's program table. The probe starts [`PACKAGE_HELLO`], which
 //! prints [`PACKAGE_HELLO_LINE`] and exits 0; it is refused [`PACKAGE_UNDECLARED`], whose
 //! manifest asks for a grant its install record does not allow, which the kernel checks is in
@@ -58,7 +58,7 @@ pub const SPAWN_PROBE_PACKAGE_SPEC: ServiceSpec = ServiceSpec {
     ..SPAWN_PROBE_SPEC
 };
 
-/// #446: the storage service, which serves the apps directory, and the probe.
+/// #446: the storage service, which serves the apps folder, and the probe.
 pub const SPAWN_PACKAGE_MANIFEST: &[ServiceSpec] =
     &[STORAGE_SERVICE_SPEC, SPAWN_PROBE_PACKAGE_SPEC];
 
@@ -271,7 +271,7 @@ mod tests {
     #[test]
     fn the_package_probe_row_runs_after_storage_with_the_same_grants() {
         use crate::native_programs::find_program;
-        use clean_slate_native_abi::apps::{is_installed_program, valid_app_name};
+        use clean_slate_native_abi::apps::{valid_app_name, PROGRAM_INSTALLED_MIN};
         assert_eq!(
             grants_for(SPAWN_PACKAGE_MANIFEST, SPAWN_PROBE_SERVICE_ID),
             &[Grant::Console, Grant::NativeSpawn]
@@ -286,8 +286,8 @@ mod tests {
             assert!(valid_app_name(name.as_bytes()), "{name}");
             assert!(find_program(name.as_bytes()).is_none(), "{name}");
         }
-        assert!(is_installed_program(PACKAGE_HELLO_PROGRAM));
-        assert!(is_installed_program(PACKAGE_UNDECLARED_PROGRAM));
+        const { assert!(PACKAGE_HELLO_PROGRAM >= PROGRAM_INSTALLED_MIN) };
+        const { assert!(PACKAGE_UNDECLARED_PROGRAM > PACKAGE_HELLO_PROGRAM) };
     }
 
     #[test]

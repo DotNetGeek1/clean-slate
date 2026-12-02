@@ -141,7 +141,10 @@ pub struct FolderDirectory {
 }
 
 /// The folders with fixed ids, parents before their children: home and its Documents
-/// (#509), and the storage lane's probe folder.
+/// (#509), the storage lane's probe folder, and the apps folder (#447,
+/// [`crate::apps::APPS_DIRECTORY_ID`]). The apps folder is ledgered so that installing and
+/// removing an app leave records in the privacy ledger, through the same access records as a
+/// user's files.
 pub const FOLDER_DIRECTORIES: &[FolderDirectory] = &[
     FolderDirectory {
         id: HOME_DIRECTORY_ID,
@@ -160,6 +163,12 @@ pub const FOLDER_DIRECTORIES: &[FolderDirectory] = &[
         parent: None,
         name: "storage-probe",
         ledgered: false,
+    },
+    FolderDirectory {
+        id: crate::apps::APPS_DIRECTORY_ID,
+        parent: None,
+        name: crate::apps::APPS_FOLDER_NAME,
+        ledgered: true,
     },
 ];
 
@@ -524,6 +533,26 @@ mod tests {
             }
         }
         assert!(!is_ledgered(STORAGE_PROBE_FOLDER_ID) && !is_ledgered(0x004F_0000));
+    }
+
+    /// #447: the apps folder is a ledgered folder directory in the store's root, clear of
+    /// home's subtree, and neither home's nor Documents' capability reaches its fixed id.
+    #[test]
+    fn the_apps_folder_is_a_root_folder_no_other_fixed_capability_reaches() {
+        use crate::apps::{APPS_DIRECTORY_ID, APPS_FOLDER_NAME};
+        let apps = folder_directory(APPS_DIRECTORY_ID).unwrap();
+        assert_eq!((apps.parent, apps.name), (None, APPS_FOLDER_NAME));
+        assert!(is_folder_directory(APPS_DIRECTORY_ID) && is_ledgered(APPS_DIRECTORY_ID));
+        for directory in [
+            HOME_DIRECTORY_ID,
+            DOCUMENTS_DIRECTORY_ID,
+            STORAGE_PROBE_FOLDER_ID,
+        ] {
+            assert!(!covers(directory, APPS_DIRECTORY_ID));
+        }
+        assert!(!covers(APPS_DIRECTORY_ID, APPS_DIRECTORY_ID + 1));
+        assert_eq!(app_state_directory_of(APPS_DIRECTORY_ID), None);
+        assert!(!is_tree_id(APPS_DIRECTORY_ID));
     }
 
     /// #464: each app's state directory is its own 16-object block, clear of every fixed

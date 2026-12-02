@@ -800,32 +800,42 @@ pub(crate) fn object_queue_submit_under(
     Ok(request_id)
 }
 
-/// #446: submits a read of `len` bytes at `offset` of the apps directory's table or one of its
-/// entries, for the kernel's package loader (`service::package_launch`) starting an installed
-/// app for `client`, the caller of syscall 30. No capability of the client authorises it: the
-/// kernel reads the directory itself, and nothing but these two ids can be named. The slot is
-/// the client's, so the client's teardown reclaims it.
+/// #446: submits a read-only request in the apps folder for the kernel's package loader
+/// (`service::package_launch`) starting an installed app for `client`, the caller of syscall
+/// 30: a `LOOKUP` of a name or a `LIST` in the folder itself (`object_id` is ignored), or a
+/// `READ_AT` of a store file (`object_id`, a store id; `payload.len()` bytes at `offset`). No
+/// capability of the client authorises it, and the client never holds the installer grant:
+/// the kernel reads the folder itself. The request names the apps folder as its directory, so
+/// the storage service serves a store id only inside it, and it is unledgered: starting an app
+/// is not the caller's file access. No op that writes can be named. The slot is the client's,
+/// so the client's teardown reclaims it.
 #[cfg(clean_slate_native_spawn)]
 pub(crate) fn apps_read_submit(
     client: HolderId,
+    op: u64,
     object_id: u64,
     offset: u64,
-    len: usize,
+    payload: &[u8],
 ) -> Result<u64, SyscallQueueError> {
     use clean_slate_native_abi::apps::APPS_DIRECTORY_ID;
-    if object_id != APPS_DIRECTORY_ID && !directory::is_entry_of(APPS_DIRECTORY_ID, object_id) {
-        return Err(SyscallQueueError::InvalidRequest);
+    let object_id = match op {
+        OBJECT_OP_LOOKUP | OBJECT_OP_LIST => APPS_DIRECTORY_ID,
+        OBJECT_OP_READ_AT if directory::is_tree_id(object_id) => object_id,
+        _ => return Err(SyscallQueueError::InvalidRequest),
+    };
+    if payload.len() > OBJECT_MAX_PAYLOAD_BYTES {
+        return Err(SyscallQueueError::PayloadTooLarge);
     }
-    let ask = [0u8; OBJECT_MAX_PAYLOAD_BYTES];
     let request_id = queue_mut().submit_at(
         client,
-        OBJECT_OP_READ_AT,
+        op,
         object_id,
         clean_slate_service_fixtures::OBJECT_EPOCH_UNBOUND,
         offset,
-        ask.get(..len).ok_or(SyscallQueueError::PayloadTooLarge)?,
+        payload,
     )?;
-    set_request_origin(request_id, client, OBJECT_NO_DIRECTORY);
+    set_request_origin(request_id, client, APPS_DIRECTORY_ID);
+    queue_mut().set_unledgered(request_id);
     Ok(request_id)
 }
 

@@ -19,13 +19,13 @@
 //! never from the caller or the child.
 //!
 //! Installed apps (#446): a name the program table does not have is looked up in the apps
-//! directory (`clean_slate_native_abi::apps`). The kernel reads the app's entry through the
-//! storage service itself, checks it (`super::package_launch::check_entry`) and starts it with
-//! the grants its package's manifest asks for, each of which the installer must have allowed;
-//! a grant it did not allow refuses the start and is audited ([`package_refusal_event`]). The
-//! caller still needs the spawn grant, but an installed app's grants are not the caller's to
-//! pass on. Its program number is the one the installer recorded, above the program table's,
-//! and the name the kernel reports for it is its manifest's.
+//! folder (`clean_slate_native_abi::apps`). The kernel reads the app's install record and
+//! package through the storage service itself, checks them
+//! (`super::package_launch::check_install`) and starts it with the grants its package's
+//! manifest asks for. Each must be allowed by the installer (a grant it did not allow refuses
+//! the start and is audited, [`package_refusal_event`]) and held by the caller (otherwise the
+//! usual delegation refusal). Its program number is the one the installer recorded, above the
+//! program table's, and the name the kernel reports for it is its manifest's.
 //!
 //! Lifetimes: a child's end (exit trap, fault, or `STOP`) is recorded for its parent, which
 //! reads it once with `WAIT`. When any process is torn down, every child it started that is
@@ -582,7 +582,7 @@ mod kernel {
         }
         let Some(program) = find_program(request.name()) else {
             // #446: not in the program table; an installed app of that name, if any.
-            return start_package(frame, caller, app, &request);
+            return start_package(frame, caller, app, held_grants, &request);
         };
         if !with_children(|children| children.has_room()) {
             return STATUS_EAGAIN;
@@ -608,23 +608,30 @@ mod kernel {
     }
 
     /// #446: starts the installed app the caller named, with the grants its package's manifest
-    /// asks for (capped by what the installer allowed), not the grants the caller passed: an
-    /// installed app's authority is decided when it is installed. The caller still needs the
-    /// spawn grant, and what it named was checked as for any start.
+    /// asks for. Each must be one the installer allowed (otherwise the start is refused and
+    /// audited), and one the caller holds and may pass on (otherwise refused and audited as a
+    /// delegation refusal): an installed app never holds more than the process that started
+    /// it. The grant bits the caller named were checked as for any start but are not what the
+    /// app gets.
     fn start_package(
         frame: &mut SyscallContext,
         caller: u64,
         app: u64,
+        held: SpawnGrants,
         request: &StartRequest,
     ) -> u64 {
-        use crate::service::package_launch::{load_entry, release_entry, Loaded};
+        use crate::service::package_launch::{load_install, release_install, Loaded};
 
         if !with_children(|children| children.has_room()) {
             return STATUS_EAGAIN;
         }
         let name = core::str::from_utf8(request.name()).unwrap_or("?");
-        let entry = match load_entry(frame, caller, request.name()) {
-            Loaded::Entry(entry) => entry,
+        let (record, package, others) = match load_install(frame, caller, request.name()) {
+            Loaded::Installed {
+                record,
+                package,
+                others,
+            } => (record, package, others),
             Loaded::NotInstalled => return STATUS_ENOENT,
             Loaded::Busy => return STATUS_EAGAIN,
             Loaded::Unreadable(why) => {
@@ -634,23 +641,41 @@ mod kernel {
                 return STATUS_EINVAL;
             }
         };
-        let status = start_checked_package(caller, app, request, name, entry);
-        release_entry(caller);
+        let installed = Installed {
+            record,
+            package,
+            others,
+        };
+        let status = start_checked_package(caller, app, held, request, name, &installed);
+        release_install(caller);
         status
+    }
+
+    /// The files the loader read for one installed app, in kernel memory: what is checked is
+    /// what is mapped.
+    struct Installed<'a> {
+        record: &'a [u8],
+        package: &'a [u8],
+        others: &'a [[u8; clean_slate_native_abi::apps::INSTALL_RECORD_BYTES]],
     }
 
     fn start_checked_package(
         caller: u64,
         app: u64,
+        held: SpawnGrants,
         request: &StartRequest,
         name: &str,
-        entry: &[u8],
+        installed: &Installed<'_>,
     ) -> u64 {
-        use crate::service::package_launch::{check_entry, grant_bits_of, PackageRefusal};
+        use crate::service::package_launch::{check_install, grant_bits_of, PackageRefusal};
 
-        let checked = check_entry(entry, request.name(), |program, name| {
-            with_children(|children| children.program_in_use(program, name))
-        });
+        let checked = check_install(
+            installed.record,
+            installed.package,
+            request.name(),
+            installed.others,
+            |program, name| with_children(|children| children.program_in_use(program, name)),
+        );
         let plan = match checked {
             Ok(plan) => plan,
             Err(refusal) => {
@@ -674,6 +699,17 @@ mod kernel {
                 };
             }
         };
+        // The caller must hold, and be able to pass on, every grant the app gets.
+        let missing = plan.grants.missing_from(held);
+        if !missing.is_empty() {
+            let generation = live_instance_generation(caller).map_or(0, |g| g.0);
+            crate::capability::audit::record(refusal_event(caller, generation, missing));
+            kernel_log_fmt(format_args!(
+                "[SPWN] package refused parent={caller} package={name} reason=parent-lacks-grant missing={:#x}\n",
+                missing.bits()
+            ));
+            return STATUS_EACCES;
+        }
         let child = Child {
             name: plan.name.as_bytes(),
             grants: plan.grants,
@@ -1163,6 +1199,29 @@ mod tests {
         );
         assert_eq!((event.count, event.handle), (1 << 4, app));
         assert_eq!(refusal_event(12, 3, SpawnGrants::SPAWN).handle, 0);
+    }
+
+    /// #446 review rule 7: whatever grants a started program holds, the kernel gives it no
+    /// directory: no home, Documents or apps folder capability is among its instance grants,
+    /// and its launch page has no field for one (pid, console line, grants, arguments).
+    #[test]
+    fn a_started_program_is_never_given_a_directory() {
+        for grants in every_set() {
+            let (applied, len) = instance_grants_for(grants);
+            for grant in &applied[..len] {
+                assert!(
+                    matches!(
+                        grant,
+                        Grant::ConsoleClient | Grant::ConsoleSession | Grant::NativeNetworkClient
+                    ),
+                    "{grants:?} gives {grant:?}"
+                );
+            }
+        }
+        assert_eq!(
+            core::mem::size_of::<clean_slate_native_abi::spawn::ProgramLaunchPage>(),
+            5 * 8 + clean_slate_native_abi::spawn::SPAWN_ARGV_MAX_BYTES
+        );
     }
 
     #[test]

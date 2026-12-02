@@ -8,10 +8,10 @@
 //! then an exit code, a fault and a stop. Its start with a grant it does not hold is refused and
 //! audited, an unknown program is not found, and the child it exits with is torn down with it.
 //!
-//! #446: then the installed-package host tests (the apps directory's install record, the
+//! #446: then the installed-package host tests (the apps folder's install record (copied from #447), the
 //! kernel's package checks with their fault injection) and one boot of the
 //! `m10-spawn-package-self-test` kernel on a data disk this lane writes ([`write_apps_disk`]):
-//! a store whose apps directory holds four packages of `hello` under names the program table
+//! a store whose apps folder holds four packages of `hello` under names the program table
 //! does not have. The probe starts the good one, which prints its line and exits 0; the one
 //! asking for a grant its install record does not allow is refused and audited; the corrupt
 //! and the truncated ones are refused, and the kernel does not fault.
@@ -21,15 +21,18 @@ use std::time::Duration;
 
 use clean_slate_block::fake::FakeBlockDevice;
 use clean_slate_block::{BlockDeviceId, BlockGeometry};
-use clean_slate_native_abi::apps::{InstallRecord, APPS_DIRECTORY_ID};
-use clean_slate_native_abi::directory::{entry_object_id, DirectoryTable};
+use clean_slate_native_abi::apps::{
+    package_file_name, record_file_name, InstallRecord, APPS_DIRECTORY_ID, INSTALL_RECORD_BYTES,
+};
 use clean_slate_native_abi::spawn::PROGRAM_BUILTIN_MAX;
 use clean_slate_package::{GrantId, HASH_OFFSET, HEADER_SIZE};
 use clean_slate_service_fixtures::spawn_probe::{
     PACKAGE_CORRUPT, PACKAGE_HELLO, PACKAGE_HELLO_PROGRAM, PACKAGE_TRUNCATED, PACKAGE_UNDECLARED,
     PACKAGE_UNDECLARED_PROGRAM,
 };
-use clean_slate_store::service::object_name;
+use clean_slate_store::service::{
+    ensure_folder_directories, object_name, resolve_folder_directory,
+};
 use clean_slate_store::ObjectStore;
 
 use crate::marker_spec::MarkerSet;
@@ -119,11 +122,12 @@ pub(crate) fn run() -> Result<(), XtaskError> {
     Ok(())
 }
 
-/// One app the lane installs: its entry's name, program number, allowed grants (package grant
-/// id bits), the package bytes on disk and the hash and length its record states.
+/// One app the lane installs: its name, program number, requested and allowed grants (package
+/// grant id bits), the package bytes on disk and the hash and length its record states.
 struct Installed {
     name: &'static str,
     program: u16,
+    requested: u64,
     allowed: u64,
     package: Vec<u8>,
     recorded_hash: [u8; 32],
@@ -140,11 +144,20 @@ fn hash_of(package: &[u8]) -> [u8; 32] {
     hash
 }
 
+/// `package`, installed as `name` with `allowed` of the grants its manifest asks for.
 fn installed(name: &'static str, program: u16, package: Vec<u8>, allowed: u64) -> Installed {
+    let requested = clean_slate_package::Package::parse(&package)
+        .map(|parsed| {
+            parsed
+                .grants()
+                .fold(0, |bits, grant| bits | 1 << grant.id())
+        })
+        .unwrap_or(0);
     Installed {
         name,
         program,
-        allowed,
+        requested,
+        allowed: allowed & requested,
         recorded_hash: hash_of(&package),
         recorded_len: package.len(),
         package,
@@ -192,25 +205,26 @@ fn apps() -> Result<Vec<Installed>, XtaskError> {
     ])
 }
 
-/// The apps-directory entry of `app`: its install record, then its package bytes.
-fn entry_bytes(app: &Installed) -> Result<Vec<u8>, XtaskError> {
+/// The install record `NAME.app` of `app`, as the installer (#447) writes it.
+fn record_bytes(app: &Installed) -> Result<[u8; INSTALL_RECORD_BYTES], XtaskError> {
     let len = u32::try_from(app.recorded_len)
         .map_err(|_| XtaskError::Validation(format!("{}: package too large", app.name)))?;
     let record = InstallRecord::new(
         app.name.as_bytes(),
         app.program,
+        [0; 3],
+        app.requested,
         app.allowed,
         len,
         app.recorded_hash,
     )
-    .ok_or_else(|| XtaskError::Validation(format!("{}: no install record", app.name)))?;
-    let mut entry = record.encode().to_vec();
-    entry.extend_from_slice(&app.package);
-    Ok(entry)
+    .map_err(|error| XtaskError::Validation(format!("{}: record: {error:?}", app.name)))?;
+    Ok(record.encode())
 }
 
-/// Writes the m5 data disk as a formatted store whose apps directory holds [`apps`]: the test
-/// path that puts packages in the apps directory until the shell's installer (#447) does.
+/// Writes the m5 data disk as a formatted store whose apps folder holds [`apps`], each as
+/// `NAME.csapp` and `NAME.app`, the files the installer (#447) writes: the test path that puts
+/// packages in the apps folder without the shell.
 fn write_apps_disk() -> Result<(), XtaskError> {
     let geometry = BlockGeometry::new(
         BlockDeviceId::new(1),
@@ -224,32 +238,33 @@ fn write_apps_disk() -> Result<(), XtaskError> {
         .map_err(|error| XtaskError::Validation(format!("apps disk: {error:?}")))?;
     let store_error = |error| XtaskError::Validation(format!("apps disk store: {error:?}"));
     let mut store = ObjectStore::format(device).map_err(store_error)?;
-    let mut table = DirectoryTable::empty();
-    for (slot, app) in apps()?.iter().enumerate() {
-        let entry = entry_bytes(app)?;
-        table
-            .create_at(slot, app.name.as_bytes())
-            .map_err(|error| XtaskError::Validation(format!("{}: {error:?}", app.name)))?;
-        if let Some(listed) = table.entry_mut(slot) {
-            listed.len = u32::try_from(entry.len()).unwrap_or(u32::MAX);
-        }
-        let id = entry_object_id(APPS_DIRECTORY_ID, slot);
+    ensure_folder_directories(&mut store).map_err(store_error)?;
+    let folder = resolve_folder_directory(&store, APPS_DIRECTORY_ID)
+        .ok_or_else(|| XtaskError::Validation("apps disk: no apps folder".to_owned()))?;
+    let mut write_file = |name: &[u8], bytes: &[u8]| -> Result<(), XtaskError> {
+        let name = std::str::from_utf8(name)
+            .map_err(|_| XtaskError::Validation("apps disk: file name".to_owned()))?;
+        let id = store.create_file(folder, name).map_err(store_error)?;
         store
-            .write_object(id, &object_name(id), &entry)
-            .map_err(store_error)?;
+            .write_object_at(id, &object_name(id), 0, bytes)
+            .map_err(store_error)
+    };
+    for app in apps()? {
+        let name = app.name.as_bytes();
+        let package_file = package_file_name(name)
+            .ok_or_else(|| XtaskError::Validation(format!("{}: name", app.name)))?;
+        let record_file = record_file_name(name)
+            .ok_or_else(|| XtaskError::Validation(format!("{}: name", app.name)))?;
+        // The installer's order: the package first, the record last.
+        write_file(package_file.as_bytes(), &app.package)?;
+        write_file(record_file.as_bytes(), &record_bytes(&app)?)?;
         println!(
-            "[M10.spawn] installed {} slot={slot} entry={} bytes",
+            "[M10.spawn] installed {} program={} package={} bytes",
             app.name,
-            entry.len()
+            app.program,
+            app.package.len()
         );
     }
-    store
-        .write_object(
-            APPS_DIRECTORY_ID,
-            &object_name(APPS_DIRECTORY_ID),
-            &table.encode(),
-        )
-        .map_err(store_error)?;
     store.commit().map_err(store_error)?;
     let device = store.into_inner();
     fs::write(m5_data_disk_path(), device.durable_bytes())?;
@@ -261,19 +276,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_entry_is_its_record_then_its_package() {
+    fn a_record_states_the_package_it_was_written_for() {
         let app = Installed {
             name: "hellopkg",
             program: PACKAGE_HELLO_PROGRAM,
+            requested: 1 << 1,
             allowed: 1 << 1,
             package: vec![1, 2, 3],
             recorded_hash: [9; 32],
             recorded_len: 3,
         };
-        let entry = entry_bytes(&app).unwrap();
-        let record = InstallRecord::decode(&entry).unwrap();
+        let record = InstallRecord::decode(&record_bytes(&app).unwrap()).unwrap();
         assert_eq!(record.name(), b"hellopkg");
-        assert_eq!(record.entry_len(), entry.len());
-        assert_eq!(&entry[entry.len() - 3..], &[1, 2, 3]);
+        assert_eq!((record.package_len, record.package_sha256), (3, [9; 32]));
+        assert_eq!((record.requested, record.allowed), (1 << 1, 1 << 1));
     }
 }

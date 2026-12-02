@@ -11,7 +11,7 @@
 //!
 //! With `m10-spawn-package-self-test` (#446) the storage service starts first and the probe's
 //! row asks for its package steps (`SPAWN_PACKAGE_MANIFEST`): an installed app the program
-//! table does not have starts from the apps directory, one asking for a grant its install
+//! table does not have starts from the apps folder, one asking for a grant its install
 //! record does not allow is refused (the kernel checks the audit record), and a corrupt and a
 //! truncated package are refused. The boot passes at the probe's done check.
 
