@@ -163,6 +163,7 @@ const EMPTY_APP: AppRow = AppRow {
     files_rolled: 0,
     destinations_rolled: 0,
     refusals_rolled: 0,
+    closed: false,
 };
 const EMPTY_PROGRAM: (AppRow, ProgramRow) = (
     EMPTY_APP,
@@ -170,6 +171,7 @@ const EMPTY_PROGRAM: (AppRow, ProgramRow) = (
         app: 0,
         name: [0; clean_slate_native_abi::spawn::PROGRAM_NAME_MAX],
         name_len: 0,
+        closed: false,
     },
 );
 const EMPTY_PASTE: PasteRow = PasteRow {
@@ -218,16 +220,17 @@ impl Access {
 
     /// One row of the ledger's apps listing: keeps the programs spawned under the view's row,
     /// each with the name the listing gave right before it; past the view's room they are
-    /// dropped.
+    /// dropped. A closed summary (#525) is kept as its own line, labelled closed.
     pub fn push_listed(&mut self, row: LedgerRow) {
         match row {
             LedgerRow::Program(program) => self.pending_program = Some(program),
             LedgerRow::App(app) => {
-                let name = self
+                let mut name = self
                     .pending_program
                     .take()
-                    .filter(|program| program.app == app.app)
+                    .filter(|program| program.app == app.app && program.closed == app.closed)
                     .unwrap_or_else(|| ProgramRow::new(app.app, b""));
+                name.closed = app.closed;
                 let under_row = app_program(app.app) != 0 && app_row(app.app) == self.subject.app;
                 if under_row && self.program_count < MAX_PROGRAMS {
                     self.programs[self.program_count] = (app, name);

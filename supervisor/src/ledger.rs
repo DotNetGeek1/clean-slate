@@ -28,16 +28,30 @@
 //! which keeps the program's name next to the number ([`AppSummary::program_name`]): the
 //! program-table entry's name when the summary began. A row's own summary has no program.
 //!
+//! The index persists across images, and a later image may give a program number to another
+//! program (#525). Activity of a number whose live summary names the program differently from
+//! the program table now closes that summary ([`AppSummary::is_closed`]) and goes to one under
+//! the table's name: a closed summary of that name opened again, or a new one. A closed
+//! summary keeps everything filed under the old name, takes nothing more, and takes a slot like
+//! any app: it rolls off when it is the app seen longest ago, counted in
+//! [`LedgerIndex::apps_rolled`]. [`LedgerIndex::app`] answers with live summaries only; the
+//! ledger port lists closed ones flagged as such. An index rebuilt from the chain cannot tell
+//! the images apart (records carry the number alone), so it files the chain's activity of a
+//! number under the name the table gives it now.
+//!
 //! On disk ([`LEDGER_INDEX_NAME`] in the audit store) the index is a
 //! [`LEDGER_HEADER_BYTES`]-byte header naming the chain position it summarises (segment,
 //! records, head hash), then one [`LEDGER_SLOT_BYTES`]-byte slot per app: its
 //! [`LEDGER_APP_BLOCK_BYTES`]-byte block, then (since version 2, #507) its
 //! [`LEDGER_PASTE_BLOCK_BYTES`]-byte paste block. Version 3 (#478) keeps that layout and adds
 //! the program name to the block's head, in bytes versions 1 and 2 leave zero, and the
-//! unfiled refusal count to the header. A version 1 index (app blocks alone) and a version 2
-//! one still open as they are, with no pastes for version 1 and every block a row's; the
-//! index is then rewritten whole as version 3. See `ledger_store` for how it is kept in step
-//! with the chain.
+//! unfiled refusal count to the header. Version 4 (#525) adds the closed mark to the block's
+//! head, in a byte earlier versions leave zero; the version changes so that an image from
+//! before it, which would take a closed summary for a live one, rebuilds its index from the
+//! chain instead of reading it. A version 1 index (app blocks alone), a version 2 and a
+//! version 3 one still open as they are, with no pastes for version 1, every block a row's
+//! before version 3 and none closed before version 4; the index is then rewritten whole as
+//! version 4. See `ledger_store` for how it is kept in step with the chain.
 
 use core::mem::offset_of;
 
@@ -72,13 +86,15 @@ pub const LEDGER_PASTES_PER_APP: usize = 8;
 pub const LEDGER_INDEX_NAME: &[u8] = b"ledger.idx";
 /// The first eight bytes of the index.
 pub const LEDGER_INDEX_MAGIC: [u8; 8] = *b"CSLEDGR1";
-/// The version this index writes: 3 since program names and the unfiled count (#478).
-/// Versions 1 (no paste blocks) and 2 (paste blocks, #507) are read.
-pub const LEDGER_INDEX_VERSION: u64 = 3;
+/// The version this index writes: 4 since closed summaries (#525). Versions 1 (no paste
+/// blocks), 2 (paste blocks, #507) and 3 (program names and the unfiled count, #478) are read.
+pub const LEDGER_INDEX_VERSION: u64 = 4;
 /// The first version, without paste blocks.
 pub const LEDGER_INDEX_VERSION_1: u64 = 1;
 /// The paste blocks (#507), before program names and the unfiled count.
 pub const LEDGER_INDEX_VERSION_2: u64 = 2;
+/// Program names and the unfiled count (#478), before closed summaries.
+pub const LEDGER_INDEX_VERSION_3: u64 = 3;
 pub const LEDGER_HEADER_BYTES: usize = 128;
 pub const LEDGER_APP_BLOCK_BYTES: usize = 4096;
 /// One app's pastes (#507), right after its app block.
@@ -95,7 +111,7 @@ pub const fn ledger_index_bytes(apps: usize) -> usize {
     LEDGER_HEADER_BYTES + apps * LEDGER_SLOT_BYTES
 }
 
-/// What a slot takes on disk in index `version` (1, 2 or 3).
+/// What a slot takes on disk in index `version` (1 to 4).
 pub const fn ledger_slot_bytes(version: u64) -> usize {
     if version == LEDGER_INDEX_VERSION_1 {
         LEDGER_APP_BLOCK_BYTES
@@ -108,6 +124,8 @@ const PASTE_BYTES: usize = 80;
 const PASTES_AT: usize = 32;
 
 const APP_HEAD_BYTES: usize = 128;
+/// In the block head (version 4, #525): 1 for a closed summary, 0 otherwise.
+const CLOSED_AT: usize = 59;
 /// In the block head: the program name's length, then the name.
 const PROGRAM_NAME_LEN_AT: usize = 88;
 const PROGRAM_NAME_AT: usize = 96;
@@ -291,6 +309,9 @@ pub struct AppSummary {
     /// The program's name, for a spawned program whose number named one when the summary began.
     program_name: [u8; PROGRAM_NAME_MAX],
     program_name_len: u8,
+    /// Closed (#525): the program table names the number differently now, so the summary keeps
+    /// the activity filed under the old name and takes nothing more.
+    closed: bool,
     pub first: Stamp,
     pub last: Stamp,
     files: [FileEntry; LEDGER_FILES_PER_APP],
@@ -353,6 +374,7 @@ impl AppSummary {
         app: 0,
         program_name: [0; PROGRAM_NAME_MAX],
         program_name_len: 0,
+        closed: false,
         first: Stamp::ZERO,
         last: Stamp::ZERO,
         files: [EMPTY_FILE; LEDGER_FILES_PER_APP],
@@ -374,19 +396,21 @@ impl AppSummary {
     /// once #446 gives them numbers) leaves the name empty.
     pub fn for_app(app: u64) -> Self {
         let mut summary = Self { app, ..Self::EMPTY };
-        let program = app_program(app);
-        if let Some(entry) = (program != 0).then(|| program_by_id(program)).flatten() {
-            let name = entry.name.as_bytes();
-            let len = name.len().min(PROGRAM_NAME_MAX);
-            summary.program_name[..len].copy_from_slice(&name[..len]);
-            summary.program_name_len = len as u8;
-        }
+        let name = table_name(app);
+        summary.program_name[..name.len()].copy_from_slice(name);
+        summary.program_name_len = name.len() as u8;
         summary
     }
 
     /// The spawned program's name (#478); empty for a row's own summary.
     pub fn program_name(&self) -> &[u8] {
         &self.program_name[..usize::from(self.program_name_len).min(PROGRAM_NAME_MAX)]
+    }
+
+    /// Whether the summary is closed (#525): its program number has another name in the
+    /// program table now. [`LedgerIndex::app`] never answers with a closed summary.
+    pub const fn is_closed(&self) -> bool {
+        self.closed
     }
 
     /// The apps this app received pastes from (#507).
@@ -460,6 +484,7 @@ impl AppSummary {
             files_rolled: self.files_rolled,
             destinations_rolled: self.destinations_rolled,
             refusals_rolled: self.refusals_rolled,
+            closed: self.closed,
         }
     }
 
@@ -481,6 +506,7 @@ impl AppSummary {
         out[56] = self.file_count as u8;
         out[57] = self.destination_count as u8;
         out[58] = self.refusal_count as u8;
+        out[CLOSED_AT] = u8::from(self.closed);
         put(out, 64, self.files_rolled);
         put(out, 72, self.destinations_rolled);
         put(out, 80, self.refusals_rolled);
@@ -534,7 +560,11 @@ impl AppSummary {
         summary.destination_count = usize::from(bytes[57]);
         summary.refusal_count = usize::from(bytes[58]);
         let name_len = usize::from(bytes[PROGRAM_NAME_LEN_AT]);
+        summary.closed = bytes[CLOSED_AT] == 1;
         if summary.file_count > LEDGER_FILES_PER_APP
+            || bytes[CLOSED_AT] > 1
+            // Only a spawned program's summary is ever closed.
+            || (summary.closed && app_program(summary.app) == 0)
             || summary.destination_count > LEDGER_DESTINATIONS_PER_APP
             || summary.refusal_count > LEDGER_REFUSALS_PER_APP
             || (summary.app == 0
@@ -738,8 +768,11 @@ impl LedgerIndex {
         &self.apps[..self.app_count]
     }
 
+    /// `app`'s live summary: never a closed one (#525).
     pub fn app(&self, app: u64) -> Option<&AppSummary> {
-        self.apps().iter().find(|summary| summary.app == app)
+        self.apps()
+            .iter()
+            .find(|summary| summary.app == app && !summary.closed)
     }
 
     /// The slots changed since the last call, as a bit mask, and marks them clean.
@@ -769,8 +802,34 @@ impl LedgerIndex {
             .all(|(slot, summary)| (slot < self.app_count) == (summary.app != 0))
     }
 
+    /// The summary new activity of `app` goes in (#525): its live summary while that names the
+    /// program as the program table does now. When the table names the number differently (a
+    /// later image gave it to another program), the live summary is closed, keeping what was
+    /// filed under the old name, and the activity goes to the summary under the table's name:
+    /// a closed one of that name opened again, else a new one.
     fn summary_for(&mut self, app: u64) -> &mut AppSummary {
-        let slot = match self.apps().iter().position(|summary| summary.app == app) {
+        let name = table_name(app);
+        let live = self
+            .apps()
+            .iter()
+            .position(|summary| summary.app == app && !summary.closed);
+        let found = match live {
+            Some(slot) if self.apps[slot].program_name() == name => Some(slot),
+            _ => {
+                if let Some(slot) = live {
+                    self.apps[slot].closed = true;
+                    self.dirty |= 1 << slot;
+                }
+                let reopened = self.apps().iter().position(|summary| {
+                    summary.app == app && summary.closed && summary.program_name() == name
+                });
+                if let Some(slot) = reopened {
+                    self.apps[slot].closed = false;
+                }
+                reopened
+            }
+        };
+        let slot = match found {
             Some(slot) => slot,
             None => {
                 let slot = if self.app_count < LEDGER_MAX_APPS {
@@ -1146,6 +1205,19 @@ fn net_policy_refusal(event: &[u8; AUDIT_EVENT_SIZE_BYTES]) -> Option<(u64, Refu
     ))
 }
 
+/// The name the program table gives `app`'s program (#478), cut to [`PROGRAM_NAME_MAX`]; empty
+/// for a row's own app and for a number the table does not have.
+fn table_name(app: u64) -> &'static [u8] {
+    let program = app_program(app);
+    match (program != 0).then(|| program_by_id(program)).flatten() {
+        Some(entry) => {
+            let name = entry.name.as_bytes();
+            &name[..name.len().min(PROGRAM_NAME_MAX)]
+        }
+        None => &[],
+    }
+}
+
 /// The program a record stamps (#478), 0 for none.
 fn program_of(event: &[u8; AUDIT_EVENT_SIZE_BYTES]) -> u16 {
     let at = offset_of!(AuditEvent, program);
@@ -1240,8 +1312,8 @@ impl LedgerHeader {
         bytes
     }
 
-    /// The version of the index whose header is `bytes`: 1, 2 (#507) or 3 (#478), `None` for
-    /// any other.
+    /// The version of the index whose header is `bytes`: 1, 2 (#507), 3 (#478) or 4 (#525),
+    /// `None` for any other.
     pub fn version(bytes: &[u8; LEDGER_HEADER_BYTES]) -> Option<u64> {
         let version = get(bytes, 8);
         (LEDGER_INDEX_VERSION_1..=LEDGER_INDEX_VERSION)
@@ -1252,7 +1324,7 @@ impl LedgerHeader {
     /// The header `bytes` holds. Bytes 48..64 are zero before version 3; from version 3, 48
     /// holds `unfiled` and 56..64 are zero.
     pub fn decode(bytes: &[u8; LEDGER_HEADER_BYTES]) -> Option<Self> {
-        let zero_from = if get(bytes, 8) == LEDGER_INDEX_VERSION {
+        let zero_from = if get(bytes, 8) >= LEDGER_INDEX_VERSION_3 {
             56
         } else {
             48

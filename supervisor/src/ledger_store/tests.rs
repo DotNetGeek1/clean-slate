@@ -363,10 +363,10 @@ fn pastes_survive_a_reboot_and_a_version_1_index_still_opens() {
 }
 
 /// #478: an index of version 2 (#507: paste blocks, no program names, header bytes 48..64
-/// zero) at the chain's head opens as it is, pastes included, and is rewritten whole as
-/// version 3, which then carries program names and the unfiled count.
+/// zero) at the chain's head opens as it is, pastes included, and is rewritten whole in the
+/// current version, which carries program names and the unfiled count.
 #[test]
-fn a_version_2_index_opens_with_its_pastes_and_is_rewritten_as_version_3() {
+fn a_version_2_index_opens_with_its_pastes_and_is_rewritten_in_the_current_version() {
     use crate::ledger::tests::{denied_use, paste, DOCUMENTS, TERMINAL};
     use clean_slate_capability::{CapabilityError, ResourceClass};
     let mut sys = store_kernel();
@@ -400,4 +400,67 @@ fn a_version_2_index_opens_with_its_pastes_and_is_rewritten_as_version_3() {
     assert_eq!(boot3.index.app(hostile).unwrap().program_name(), b"hostile");
     let pastes = boot3.index.app(TERMINAL).unwrap().pastes();
     assert!(pastes.iter().any(|p| (p.source, p.bytes) == (hostile, 7)));
+}
+
+/// Sets the version in the index's header on disk, leaving the rest as it is.
+fn set_version(sys: &mut FakeKernel, version: u64) {
+    let entry = DIRECTORY.open(sys, LEDGER_INDEX_NAME).unwrap();
+    entry
+        .object
+        .write_at(sys, 8, &version.to_le_bytes())
+        .unwrap();
+}
+
+/// Names slot `slot`'s program `name` on disk, as an earlier image's index would.
+fn rename_on_disk(sys: &mut FakeKernel, slot: usize, name: &[u8]) {
+    let entry = DIRECTORY.open(sys, LEDGER_INDEX_NAME).unwrap();
+    let mut head = [0u8; 40];
+    head[0] = name.len() as u8;
+    head[8..8 + name.len()].copy_from_slice(name);
+    let at = block_offset(slot, LEDGER_INDEX_VERSION) + 88;
+    entry.object.write_at(sys, at, &head).unwrap();
+}
+
+/// #525: a version 3 index (program names, no closed summaries) opens as it is and is
+/// rewritten as version 4. A program number an earlier image named otherwise has its summary
+/// closed, and the closed summary is kept across a reboot beside the live one. A version 3
+/// index holding a closed summary is not one that version wrote: it is rebuilt from the chain,
+/// which files the number's activity under the name the table gives it now.
+#[test]
+fn a_version_3_index_opens_and_a_closed_summary_survives_a_reboot() {
+    use clean_slate_native_abi::spawn::app_with_program;
+    let hostile = app_with_program(SHELL, 2);
+    let mut sys = store_kernel();
+    let mut boot1 = Service::boot(&mut sys);
+    boot1.drain(&mut sys, &[net_refusal(hostile, tcp(9, 1), 5)], true);
+    set_version(&mut sys, crate::ledger::LEDGER_INDEX_VERSION_3);
+    let boot2 = Service::boot(&mut sys);
+    assert_eq!(boot2.source, LedgerSource::Index);
+    assert_eq!(boot2.index.app(hostile).unwrap().program_name(), b"hostile");
+    assert_eq!(index_version(&mut sys), LEDGER_INDEX_VERSION);
+
+    // The index as an image whose table named program 2 `a` left it.
+    rename_on_disk(&mut sys, 0, b"a");
+    let mut boot3 = Service::boot(&mut sys);
+    assert_eq!(boot3.source, LedgerSource::Index);
+    assert_eq!(boot3.index.app(hostile).unwrap().program_name(), b"a");
+    boot3.drain(&mut sys, &[net_refusal(hostile, tcp(9, 2), 6)], true);
+    let boot4 = Service::boot(&mut sys);
+    assert_eq!(boot4.source, LedgerSource::Index);
+    let live = boot4.index.app(hostile).unwrap();
+    assert_eq!(live.program_name(), b"hostile");
+    assert_eq!(live.refusals()[0].target, tcp(9, 2).encode());
+    let closed = boot4.index.apps().iter().find(|s| s.is_closed()).unwrap();
+    assert_eq!((closed.app, closed.program_name()), (hostile, &b"a"[..]));
+    assert_eq!(closed.refusals()[0].target, tcp(9, 1).encode());
+
+    set_version(&mut sys, crate::ledger::LEDGER_INDEX_VERSION_3);
+    let boot5 = Service::boot(&mut sys);
+    assert!(
+        matches!(boot5.source, LedgerSource::Rebuilt(_)),
+        "{:?}",
+        boot5.source
+    );
+    assert!(boot5.index.apps().iter().all(|s| !s.is_closed()));
+    assert_eq!(boot5.index.app(hostile).unwrap().refusals().len(), 2);
 }

@@ -19,9 +19,10 @@
 //! newest two segments (4094 records), and the index keeps what it summarised before that.
 //!
 //! An index of an earlier version (1, before the paste blocks of #507; 2, before the program
-//! names and unfiled count of #478) is loaded as it is, version 1 with no pastes and every
-//! block of either a row's, and written whole in the current version at once, so the slots
-//! are never a mix of two layouts.
+//! names and unfiled count of #478; 3, before closed summaries of #525) is loaded as it is,
+//! version 1 with no pastes, every block of version 1 or 2 a row's and none of an earlier
+//! version closed, and written whole in the current version at once, so the slots are never a
+//! mix of two layouts.
 
 use clean_slate_native_abi::status::STATUS_ENOENT;
 use clean_slate_runtime::storage::{Directory, Entry, Object};
@@ -33,7 +34,8 @@ use crate::audit_store::{
 use crate::ledger::{
     ledger_index_bytes, ledger_slot_bytes, AppSummary, LedgerHeader, LedgerIndex,
     LEDGER_APP_BLOCK_BYTES, LEDGER_HEADER_BYTES, LEDGER_INDEX_BYTES, LEDGER_INDEX_NAME,
-    LEDGER_INDEX_VERSION, LEDGER_INDEX_VERSION_1, LEDGER_MAX_APPS, LEDGER_PASTE_BLOCK_BYTES,
+    LEDGER_INDEX_VERSION, LEDGER_INDEX_VERSION_1, LEDGER_INDEX_VERSION_3, LEDGER_MAX_APPS,
+    LEDGER_PASTE_BLOCK_BYTES,
 };
 
 /// Drains between index writes while records keep coming (the drain period is one second).
@@ -242,7 +244,11 @@ fn load<S: Syscalls>(
         }
         let summary = AppSummary::decode(&block)
             // Program names came with version 3: an earlier block names none.
-            .filter(|summary| version == LEDGER_INDEX_VERSION || summary.program_name().is_empty());
+            .filter(|summary| {
+                version >= LEDGER_INDEX_VERSION_3 || summary.program_name().is_empty()
+            })
+            // Closed summaries came with version 4 (#525).
+            .filter(|summary| version == LEDGER_INDEX_VERSION || !summary.is_closed());
         let Some(mut summary) = summary else {
             index.clear();
             return Ok(None);

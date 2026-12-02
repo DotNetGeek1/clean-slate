@@ -244,8 +244,13 @@ pub fn parse_app_id(word: &str) -> Option<u64> {
     (app != 0).then_some(app)
 }
 
+/// After a closed summary's label (#525): the activity of the program number under a name the
+/// program table no longer gives it, `nsh > hostile (closed)`.
+pub const PROGRAM_CLOSED: &str = " (closed)";
+
 /// A program's label under its row's name (`nsh > hostile`), from the name a [`ProgramRow`]
 /// gives; bytes that are not printable ASCII show as `?`, and an unnamed program by its number.
+/// A closed summary's name ([`ProgramRow::closed`], #525) is followed by [`PROGRAM_CLOSED`].
 pub fn write_program_label(
     row_name: &str,
     program: &ProgramRow,
@@ -254,7 +259,7 @@ pub fn write_program_label(
     f.write_str(row_name)?;
     f.write_str(PROGRAM_UNDER)?;
     if program.name().is_empty() {
-        return write!(f, "program {}", app_program(program.app));
+        write!(f, "program {}", app_program(program.app))?;
     }
     for &byte in program.name() {
         f.write_char(if byte.is_ascii_graphic() {
@@ -262,6 +267,9 @@ pub fn write_program_label(
         } else {
             '?'
         })?;
+    }
+    if program.closed {
+        f.write_str(PROGRAM_CLOSED)?;
     }
     Ok(())
 }
@@ -479,6 +487,14 @@ mod tests {
         let mut label = String::new();
         write_program_label("0x5400", &ProgramRow::new(hostile, b""), &mut label).unwrap();
         assert_eq!(label, "0x5400 > program 2");
+        // #525: a closed summary's name says so.
+        let mut label = String::new();
+        let closed = ProgramRow {
+            closed: true,
+            ..ProgramRow::new(hostile, b"a")
+        };
+        write_program_label("nsh", &closed, &mut label).unwrap();
+        assert_eq!(label, "nsh > a (closed)");
     }
 
     #[test]

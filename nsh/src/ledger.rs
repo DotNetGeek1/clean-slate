@@ -98,6 +98,8 @@ pub struct Names {
     entries: Vec<(u64, String)>,
     /// Spawned programs' names, from the ledger's own listing (#478).
     programs: Vec<ProgramRow>,
+    /// Closed summaries' rows (#525) and the names they were listed with.
+    closed: Vec<(AppRow, ProgramRow)>,
     /// The row this shell runs as, when it knows.
     pub own: Option<u64>,
 }
@@ -107,15 +109,44 @@ impl Names {
         Self {
             entries: Vec::new(),
             programs: Vec::new(),
+            closed: Vec::new(),
             own,
         }
     }
 
-    /// Adds the name of a spawned program's app, unless it has one.
+    /// Adds the name of a spawned program's app, unless it has one. A closed summary's name
+    /// (#525) is not the app's: it is kept with its row by [`Self::add_closed`].
     pub fn add_program(&mut self, program: ProgramRow) {
-        if app_program(program.app) != 0 && !self.programs.iter().any(|p| p.app == program.app) {
+        if app_program(program.app) != 0
+            && !program.closed
+            && !self.programs.iter().any(|p| p.app == program.app)
+        {
             self.programs.push(program);
         }
+    }
+
+    /// Keeps a closed summary's row (#525) with the name the listing gave right before it.
+    pub fn add_closed(&mut self, row: AppRow, mut program: ProgramRow) {
+        program.closed = true;
+        self.closed.push((row, program));
+    }
+
+    /// What the listing calls `row`: [`Self::display_name`] of its app, or for a closed
+    /// summary (#525) its own name, `nsh > a (closed)`.
+    pub fn row_name(&self, row: &AppRow) -> Option<String> {
+        if !row.closed {
+            return self.display_name(row.app);
+        }
+        let program = self
+            .closed
+            .iter()
+            .find(|(closed, _)| closed == row)
+            .map(|(_, program)| *program)
+            .unwrap_or(ProgramRow {
+                closed: true,
+                ..ProgramRow::new(row.app, b"")
+            });
+        Some(self.program_label(row.app, &program))
     }
 
     /// What the listing calls `app`: its row's name, or for a spawned program its row's name
@@ -124,20 +155,25 @@ impl Names {
         if app_program(app) == 0 {
             return self.name_of(app).map(String::from);
         }
-        let row = app_row(app);
-        let row_name = match self.name_of(row) {
-            Some(name) => String::from(name),
-            None => format!("{row:#x}"),
-        };
         let program = self
             .programs
             .iter()
             .find(|program| program.app == app)
             .copied()
             .unwrap_or_else(|| ProgramRow::new(app, b""));
+        Some(self.program_label(app, &program))
+    }
+
+    /// `nsh > hostile`: `app`'s row by name (or id), and `program`'s name.
+    fn program_label(&self, app: u64, program: &ProgramRow) -> String {
+        let row = app_row(app);
+        let row_name = match self.name_of(row) {
+            Some(name) => String::from(name),
+            None => format!("{row:#x}"),
+        };
         let mut text = String::new();
-        let _ = write_program_label(&row_name, &program, &mut text);
-        Some(text)
+        let _ = write_program_label(&row_name, program, &mut text);
+        text
     }
 
     /// Adds `name` for `app` unless it has one; app 0 (no manifest row) is skipped.
@@ -265,9 +301,7 @@ pub fn format_apps(rows: &[AppRow], names: &Names) -> String {
             text,
             "{:<8} {:<16} {:>5} {:>5} {:>7}  {}",
             app_id(row.app),
-            names
-                .display_name(row.app)
-                .unwrap_or_else(|| String::from("-")),
+            names.row_name(row).unwrap_or_else(|| String::from("-")),
             row.files,
             row.destinations,
             row.refusals,
@@ -552,11 +586,24 @@ fn list(cx: &mut Context<'_>) -> Status {
     0
 }
 
-/// The spawned programs' names an apps listing, or a pastes answer, carries.
-fn add_programs(names: &mut Names, listed: &[LedgerRow]) {
+/// The spawned programs' names an apps listing, or a pastes answer, carries; and each closed
+/// summary's row (#525) with the name right before it.
+pub fn add_programs(names: &mut Names, listed: &[LedgerRow]) {
+    let mut pending = None;
     for row in listed {
-        if let LedgerRow::Program(program) = row {
-            names.add_program(*program);
+        match row {
+            LedgerRow::Program(program) => {
+                names.add_program(*program);
+                pending = Some(*program);
+            }
+            LedgerRow::App(app) if app.closed => {
+                let program = pending
+                    .filter(|program: &ProgramRow| program.app == app.app && program.closed)
+                    .unwrap_or_else(|| ProgramRow::new(app.app, b""));
+                names.add_closed(*app, program);
+                pending = None;
+            }
+            _ => pending = None,
         }
     }
 }

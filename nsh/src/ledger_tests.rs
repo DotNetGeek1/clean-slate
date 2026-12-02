@@ -681,3 +681,63 @@ fn a_spawned_program_is_listed_under_its_row() {
     assert_eq!(names.label(hostile), "nsh > hostile (0x5400:2)");
     assert_eq!(names.label(SHELL), "nsh (0x5400)");
 }
+
+/// #525: a closed summary is listed under its row with its own name, marked closed, beside the
+/// live summary of the same app word, which keeps the live name; picking the program by name
+/// or id gives the live one.
+#[test]
+fn a_closed_summary_is_listed_with_its_own_name_beside_the_live_one() {
+    use clean_slate_native_abi::ledger::ProgramRow;
+    use clean_slate_native_abi::spawn::app_with_program;
+    let program = app_with_program(SHELL, 2);
+    let row = |refusals, closed, ns| AppRow {
+        app: program,
+        refusals,
+        closed,
+        last: wall(WALL_NS + ns),
+        ..AppRow::default()
+    };
+    let (old, live) = (row(1, true, 1), row(2, false, 5));
+    let listed = [
+        LedgerRow::App(AppRow {
+            app: SHELL,
+            last: wall(WALL_NS + 9),
+            ..AppRow::default()
+        }),
+        LedgerRow::Program(ProgramRow {
+            closed: true,
+            ..ProgramRow::new(program, b"a")
+        }),
+        LedgerRow::App(old),
+        LedgerRow::Program(ProgramRow::new(program, b"hostile")),
+        LedgerRow::App(live),
+    ];
+    let mut names = Names::new(None);
+    names.add(SHELL, "nsh");
+    crate::ledger::add_programs(&mut names, &listed);
+    let listing = format_apps(&[listed_app(&listed[0]), old, live], &names);
+    let lines: Vec<&str> = listing.lines().collect();
+    assert_eq!(lines.len(), 4, "{listing}");
+    assert!(lines[1].starts_with("0x5400   nsh "), "{listing}");
+    assert!(
+        lines[2].starts_with("0x5400:2 nsh > hostile        0     0       2  "),
+        "{listing}"
+    );
+    assert!(
+        lines[3].starts_with("0x5400:2 nsh > a (closed)     0     0       1  "),
+        "{listing}"
+    );
+    assert_eq!(pick_app("hostile", &names), Ok(program));
+    assert!(
+        pick_app("a", &names).is_err(),
+        "a closed name picks nothing"
+    );
+    assert_eq!(names.label(program), "nsh > hostile (0x5400:2)");
+}
+
+fn listed_app(row: &LedgerRow) -> AppRow {
+    match row {
+        LedgerRow::App(app) => *app,
+        other => panic!("{other:?}"),
+    }
+}

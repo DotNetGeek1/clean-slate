@@ -140,10 +140,15 @@ pub fn answer(
             .apps()
             .iter()
             .filter(|app| listed(app.last.seen(), since));
-        // #478: a spawned program's row comes after its name.
+        // #478: a spawned program's row comes after its name. #525: a closed summary's name
+        // and row are both flagged, so a reader never takes them for the live summary's.
         let named = |app: &AppSummary| {
-            (!app.program_name().is_empty())
-                .then(|| LedgerRow::Program(ProgramRow::new(app.app, app.program_name())))
+            (!app.program_name().is_empty()).then(|| {
+                LedgerRow::Program(ProgramRow {
+                    closed: app.is_closed(),
+                    ..ProgramRow::new(app.app, app.program_name())
+                })
+            })
         };
         return page_with(
             rows,
@@ -462,6 +467,40 @@ mod tests {
             0,
             "the row's own lists stay its own"
         );
+    }
+
+    /// #525: a closed summary is listed with its old name, its name and row both flagged
+    /// closed; the per-app queries answer for the live summary.
+    #[test]
+    fn a_closed_summary_is_listed_flagged_beside_the_live_one() {
+        use crate::ledger::tests::renamed_index;
+        use clean_slate_native_abi::spawn::app_with_program;
+        let program = app_with_program(SHELL, 2);
+        let index = renamed_index(program, b"a");
+        let apps = ask(
+            Some(&index),
+            LedgerRequest::new(LedgerQuery::Apps, 0),
+            &mut NoNames,
+        );
+        let [LedgerRow::Program(old_name), LedgerRow::App(old), LedgerRow::Program(name), LedgerRow::App(live), LedgerRow::End(end)] =
+            apps.as_slice()
+        else {
+            panic!("{apps:?}")
+        };
+        assert_eq!((old_name.name(), old_name.closed), (&b"a"[..], true));
+        assert_eq!((old.app, old.closed, old.refusals), (program, true, 1));
+        assert_eq!((name.name(), name.closed), (&b"hostile"[..], false));
+        assert_eq!((live.app, live.closed, live.refusals), (program, false, 1));
+        assert_eq!(end.matching, 2);
+        let refusals = ask(
+            Some(&index),
+            LedgerRequest::new(LedgerQuery::Refusals, program),
+            &mut NoNames,
+        );
+        let LedgerRow::Refusal(refusal) = refusals[0] else {
+            panic!("{refusals:?}")
+        };
+        assert_eq!(refusal.target, tcp(1, 2).encode());
     }
 
     #[test]

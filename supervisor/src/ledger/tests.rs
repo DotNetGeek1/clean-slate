@@ -390,6 +390,137 @@ fn a_spawned_program_has_its_own_named_summary() {
     assert!(unknown.program_name().is_empty());
 }
 
+/// A copy of `summary` named `name`, as an index from an image whose program table gave the
+/// number that name would hold.
+fn renamed(summary: &AppSummary, name: &[u8]) -> AppSummary {
+    let mut renamed = *summary;
+    renamed.program_name = [0; PROGRAM_NAME_MAX];
+    renamed.program_name[..name.len()].copy_from_slice(name);
+    renamed.program_name_len = name.len() as u8;
+    renamed
+}
+
+/// An index whose summary of `program` was named `old` by an earlier image (a refusal of
+/// `tcp(1, 1)`), after the program's activity in this one (a refusal of `tcp(1, 2)`).
+pub(crate) fn renamed_index(program: u64, old: &[u8]) -> LedgerIndex {
+    let mut index = LedgerIndex::new();
+    index.apply(&net_refusal(program, tcp(1, 1), 1), 0, 1);
+    let earlier = renamed(index.app(program).unwrap(), old);
+    index.load_slot(0, earlier);
+    index.apply(&net_refusal(program, tcp(1, 2), 2), 0, 2);
+    index
+}
+
+/// #525 acceptance: an index holds a summary for program N named `a`; the program table now
+/// names N `hostile`. New activity of N is shown under `hostile`, the old stays under `a`.
+#[test]
+fn a_number_the_table_names_differently_closes_its_summary_and_starts_another() {
+    use clean_slate_native_abi::spawn::app_with_program;
+    let program = app_with_program(SHELL, 2);
+    let (old_file, new_file) = (0x4E0001, 0x4E0002);
+    // The earlier image's index, written to its block and read back as the next boot does.
+    let mut earlier = LedgerIndex::new();
+    earlier.apply(&file_refusal(program, old_file, 10), 0, 1);
+    let mut block = [0u8; LEDGER_APP_BLOCK_BYTES];
+    renamed(earlier.app(program).unwrap(), b"a").encode(&mut block);
+    let mut index = LedgerIndex::new();
+    index.load_slot(0, AppSummary::decode(&block).expect("block"));
+    index.take_dirty();
+    assert_eq!(index.app(program).unwrap().program_name(), b"a");
+
+    index.apply(&file_refusal(program, new_file, 20), 0, 2);
+    let live = *index.app(program).expect("the live summary");
+    assert_eq!(live.program_name(), b"hostile");
+    assert!(!live.is_closed());
+    let [refusal] = live.refusals() else {
+        panic!("{:?}", live.refusals())
+    };
+    assert_eq!(refusal.target, new_file);
+    let closed: Vec<AppSummary> = index
+        .apps()
+        .iter()
+        .filter(|summary| summary.is_closed())
+        .copied()
+        .collect();
+    let [closed] = closed[..] else {
+        panic!("{:?}", index.apps())
+    };
+    assert_eq!((closed.app, closed.program_name()), (program, &b"a"[..]));
+    let [old] = closed.refusals() else {
+        panic!("{:?}", closed.refusals())
+    };
+    assert_eq!((old.target, old.count), (old_file, 1));
+    assert!(closed.row().closed && !live.row().closed);
+    assert_eq!(index.take_dirty(), 0b11, "both slots are written");
+    // More activity goes to the live summary; the closed one takes nothing.
+    index.apply(&file_refusal(program, old_file, 30), 0, 2);
+    assert_eq!(index.app(program).unwrap().refusals().len(), 2);
+    assert_eq!(index.apps().len(), 2);
+    // The closed summary round-trips with its mark; a mark on a row's block, or one that is
+    // not 0 or 1, is not a block the index writes.
+    closed.encode(&mut block);
+    assert_eq!(AppSummary::decode(&block), Some(closed));
+    block[CLOSED_AT] = 2;
+    assert_eq!(AppSummary::decode(&block), None);
+    let mut row_block = [0u8; LEDGER_APP_BLOCK_BYTES];
+    AppSummary::for_app(SHELL).encode(&mut row_block);
+    row_block[CLOSED_AT] = 1;
+    assert_eq!(AppSummary::decode(&row_block), None);
+}
+
+/// #525: when the table gives a number its old name back, the closed summary of that name is
+/// opened again (one summary per number and name), and the one it replaces is closed.
+#[test]
+fn a_number_given_its_old_name_back_reopens_that_summary() {
+    use clean_slate_native_abi::spawn::app_with_program;
+    let program = app_with_program(SHELL, 2);
+    let mut index = LedgerIndex::new();
+    index.apply(&file_refusal(program, 0x4E0001, 10), 0, 1);
+    index.apply(&file_refusal(program, 0x4E0002, 11), 0, 1);
+    // As an index from an image that named the number `b` after one that named it `hostile`.
+    let current = *index.app(program).unwrap();
+    let mut hostile = current;
+    hostile.closed = true;
+    hostile.refusal_count = 1;
+    index.load_slot(0, hostile);
+    let mut b = renamed(&current, b"b");
+    b.refusals[0] = b.refusals[1];
+    b.refusal_count = 1;
+    index.load_slot(1, b);
+    index.apply(&file_refusal(program, 0x4E0003, 12), 0, 2);
+    assert_eq!(index.apps().len(), 2, "no third summary");
+    let live = index.app(program).unwrap();
+    assert_eq!(live.program_name(), b"hostile");
+    let targets: Vec<u64> = live.refusals().iter().map(|r| r.target).collect();
+    assert_eq!(targets, [0x4E0001, 0x4E0003]);
+    let closed = index.apps().iter().find(|s| s.is_closed()).unwrap();
+    assert_eq!(closed.program_name(), b"b");
+    assert_eq!(closed.refusals()[0].target, 0x4E0002);
+}
+
+/// #525: a closed summary rolls off like any other app, the one seen longest ago first.
+#[test]
+fn a_closed_summary_rolls_off_when_it_is_the_app_seen_longest_ago() {
+    use clean_slate_native_abi::spawn::app_with_program;
+    let program = app_with_program(SHELL, 2);
+    let mut index = LedgerIndex::new();
+    index.apply(&file_refusal(program, 0x4E0001, 1), 0, 1);
+    let old = renamed(index.app(program).unwrap(), b"a");
+    index.load_slot(0, old);
+    index.apply(&file_refusal(program, 0x4E0002, 2), 0, 1);
+    assert_eq!(index.apps().len(), 2);
+    for app in 0..(LEDGER_MAX_APPS - 1) as u64 {
+        index.apply(
+            &file(0x6000 + app, HOME_FILE, FileAccess::Read, 1, 10 + app),
+            0,
+            1,
+        );
+    }
+    assert_eq!(index.apps_rolled, 1);
+    assert!(index.apps().iter().all(|summary| !summary.is_closed()));
+    assert_eq!(index.app(program).unwrap().program_name(), b"hostile");
+}
+
 /// The kernel's launch record of a program (as `native_spawn::launch_event` writes it).
 pub(crate) fn launch(pid: u64, app: u64) -> [u8; 64] {
     let mut event = AuditEvent::new(
@@ -741,10 +872,10 @@ fn a_paste_block_round_trips_and_junk_is_refused() {
     assert!(!empty.decode_pastes(&pastes));
 }
 
-/// #478: a version 3 header holds the unfiled count at 48; a version 1 or 2 header (#507)
-/// must leave 48..64 zero, as those versions did, and still decodes with none.
+/// #478: a version 3 (and, #525, 4) header holds the unfiled count at 48; a version 1 or 2
+/// header (#507) must leave 48..64 zero, as those versions did, and still decodes with none.
 #[test]
-fn version_1_2_and_3_headers_decode_and_others_do_not() {
+fn version_1_2_3_and_4_headers_decode_and_others_do_not() {
     let header = LedgerHeader {
         segment: 1,
         records: 3,
@@ -755,11 +886,15 @@ fn version_1_2_and_3_headers_decode_and_others_do_not() {
     };
     let mut bytes = header.encode();
     assert_eq!(LedgerHeader::version(&bytes), Some(LEDGER_INDEX_VERSION));
-    assert_eq!(LEDGER_INDEX_VERSION, 3);
+    assert_eq!(LEDGER_INDEX_VERSION, 4);
     assert_eq!(LedgerHeader::decode(&bytes), Some(header));
     bytes[56] = 1;
     assert_eq!(LedgerHeader::decode(&bytes), None, "56..64 stay zero");
     bytes[56] = 0;
+    // #525: version 3 has the same header as version 4.
+    bytes[8] = LEDGER_INDEX_VERSION_3 as u8;
+    assert_eq!(LedgerHeader::version(&bytes), Some(LEDGER_INDEX_VERSION_3));
+    assert_eq!(LedgerHeader::decode(&bytes), Some(header));
     // An earlier version with a count where it had zero is not one that version wrote.
     for version in [LEDGER_INDEX_VERSION_1, LEDGER_INDEX_VERSION_2] {
         bytes[8] = version as u8;
@@ -775,13 +910,13 @@ fn version_1_2_and_3_headers_decode_and_others_do_not() {
         bytes[8] = version as u8;
         assert_eq!(LedgerHeader::decode(&bytes), Some(old), "version {version}");
     }
-    for version in [0, 4] {
+    for version in [0, 5] {
         bytes[8] = version;
         assert_eq!(LedgerHeader::version(&bytes), None);
         assert_eq!(LedgerHeader::decode(&bytes), None);
     }
     assert_eq!(ledger_slot_bytes(1), LEDGER_APP_BLOCK_BYTES);
-    for version in [2, 3] {
+    for version in [2, 3, 4] {
         assert_eq!(
             ledger_slot_bytes(version),
             LEDGER_APP_BLOCK_BYTES + LEDGER_PASTE_BLOCK_BYTES
