@@ -33,7 +33,9 @@ pub struct DesktopLaunchPage {
     pub tier: u64,
     /// `READ | WRITE | DIRECTORY` handle on the row's directory, or [`NO_HOME`]: the home
     /// directory for `Grant::HomeDirectory` (#390), the documents directory for
-    /// `Grant::DocumentsDirectory` (#414). A row holds at most one directory grant.
+    /// `Grant::DocumentsDirectory` (#414). A row holds at most one directory grant. For
+    /// `Grant::SettingsReader` (#473), which a row holds instead of one, it is a
+    /// `READ | DIRECTORY` handle on the Settings row's state directory.
     pub home_handle: u64,
     /// That directory's table object ([`crate::directory::HOME_DIRECTORY_ID`] or
     /// [`crate::directory::DOCUMENTS_DIRECTORY_ID`]), or [`NO_HOME`].
