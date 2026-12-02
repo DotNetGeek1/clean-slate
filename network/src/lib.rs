@@ -174,15 +174,36 @@ mod tests {
     }
 
     #[test]
-    fn socket_kind_linux_variants_roundtrip_open_wire() {
-        for kind in [SocketKind::LinuxUdp, SocketKind::LinuxTcp] {
+    fn socket_kind_variants_roundtrip_open_wire() {
+        for kind in [SocketKind::Datagram, SocketKind::Stream] {
             let wire = NetworkRequest::Open { kind }.encode();
             let decoded = NetworkRequest::decode(&wire).unwrap();
             assert!(matches!(decoded, NetworkRequest::Open { kind: k } if k == kind));
         }
-        assert!(SocketKind::LinuxUdp.is_udp());
-        assert!(!SocketKind::LinuxTcp.is_udp());
+        assert!(SocketKind::Datagram.is_udp());
+        assert!(!SocketKind::Stream.is_udp());
         assert!(SocketKind::Udp.is_udp());
+    }
+
+    /// #440: the kinds were renamed (`LinuxUdp` is `Datagram`, `LinuxTcp` is `Stream`); their
+    /// wire values, which the native ABI's `NET_SOCKET_*` constants and the Linux personality
+    /// share, are fixed.
+    #[test]
+    fn socket_kinds_keep_their_wire_values() {
+        let kinds = [
+            (SocketKind::Udp, 1),
+            (SocketKind::Tcp, 2),
+            (SocketKind::Datagram, 3),
+            (SocketKind::Stream, 4),
+        ];
+        for (kind, raw) in kinds {
+            assert_eq!(kind as u8, raw, "{kind:?}");
+            assert_eq!(SocketKind::from_repr(raw), Some(kind));
+            let wire = NetworkRequest::Open { kind }.encode();
+            assert_eq!(wire[8], raw, "{kind:?} on the Open wire");
+        }
+        assert_eq!(SocketKind::from_repr(0), None);
+        assert_eq!(SocketKind::from_repr(5), None);
     }
 
     #[test]
@@ -215,10 +236,10 @@ mod tests {
         let requests = [
             NetworkRequest::Resolve { name },
             NetworkRequest::Open {
-                kind: SocketKind::LinuxUdp,
+                kind: SocketKind::Datagram,
             },
             NetworkRequest::Open {
-                kind: SocketKind::LinuxTcp,
+                kind: SocketKind::Stream,
             },
             NetworkRequest::Open {
                 kind: SocketKind::Tcp,

@@ -310,6 +310,7 @@ version = "0.0.1"
 dependencies = [
  "clean-slate-capability",
  "clean-slate-native-abi",
+ "clean-slate-package",
  "clean-slate-runtime",
 ]
 
@@ -1546,6 +1547,7 @@ dependencies = [
  "clean-slate-desktop-shell",
  "clean-slate-documents",
  "clean-slate-graphics",
+ "clean-slate-hostile",
  "clean-slate-monitor",
  "clean-slate-native-abi",
  "clean-slate-network",

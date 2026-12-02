@@ -602,6 +602,10 @@ pub fn access_cells(line: Line<'_>, now_unix_ns: Option<u64>) -> [Cell; 5] {
                 // `0x5305`, or `0x5400:2` for a spawned program (#478).
                 let _ = what.write_str("  from app ");
                 let _ = write_app_id(row.source, what);
+                // #525: pastes made under a name the program table no longer gives it.
+                if row.closed {
+                    let _ = what.write_str(clean_slate_runtime::ledger::PROGRAM_CLOSED);
+                }
             }
             let _ = kind.write_str("paste");
             let _ = write!(count, "{}x", row.count);

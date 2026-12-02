@@ -734,7 +734,8 @@ fn the_shell_rows_run_the_native_shell_by_default() {
         assert!(!shell.image.is_desktop());
         // #389: the shell starts programs in its console; #391: its system and network
         // commands; #390: its file commands in the home directory; #375: only the
-        // terminal's shell may shut down or restart; #411: `ledger` reads the privacy ledger.
+        // terminal's shell may shut down or restart; #411: `ledger` reads the privacy ledger;
+        // #447: `app` installs, lists and removes packages in the apps folder.
         let mut want = vec![
             Grant::Console,
             console,
@@ -749,6 +750,7 @@ fn the_shell_rows_run_the_native_shell_by_default() {
             Grant::SystemObserver,
             Grant::HomeDirectory,
             Grant::LedgerReader,
+            Grant::AppInstaller,
         ]);
         assert_eq!(shell.grants, want.as_slice());
         assert_eq!(shell.restart, LINUX_SHELL_ROW.restart);
@@ -1358,6 +1360,146 @@ fn the_home_directory_is_for_the_native_shell_and_needs_the_object_service() {
         Grant::HomeDirectory,
         ServiceImage::NativeShell
     ));
+}
+
+/// #447: the installer grant is the native shell's alone, needs the object service, sits
+/// beside home's directory grant (it is not one), and only the two native shell rows of the
+/// shipped manifests hold it.
+#[test]
+fn the_installer_grant_is_the_native_shells_and_needs_the_object_service() {
+    assert_eq!(directory_grant_id(Grant::AppInstaller), None);
+    let console = CONSOLE_SERVICE_SPEC;
+    let mut shell = TERMINAL_SHELL_SPEC;
+    shell.grants = &[Grant::Console, Grant::ConsoleSession, Grant::AppInstaller];
+    assert_eq!(
+        validate_manifest(&[STORAGE_SERVICE_SPEC, console, shell]),
+        Ok(())
+    );
+    shell.depends_on = &[CONSOLE_SERVICE_ID];
+    assert_eq!(
+        validate_manifest(&[STORAGE_SERVICE_SPEC, console, shell]),
+        Err(ManifestError::DirectoryWithoutStorageDependency { row: 2 })
+    );
+    for image in [
+        ServiceImage::Storage,
+        ServiceImage::Network,
+        ServiceImage::LinuxShell,
+        ServiceImage::Audit,
+        ServiceImage::Console,
+        ServiceImage::DesktopShell,
+        ServiceImage::Playground,
+        ServiceImage::Terminal,
+        ServiceImage::Monitor,
+        ServiceImage::Documents,
+        ServiceImage::SpawnProbe,
+    ] {
+        assert!(
+            !grant_supported_by_image(Grant::AppInstaller, image),
+            "{image:?}"
+        );
+    }
+    assert!(grant_supported_by_image(
+        Grant::AppInstaller,
+        ServiceImage::NativeShell
+    ));
+    let manifests: &[&[ServiceSpec]] = &[
+        SYSTEM_MANIFEST,
+        SYSTEM_DESKTOP_MANIFEST,
+        SYSTEM_TERMINAL_DESKTOP_MANIFEST,
+    ];
+    for manifest in manifests {
+        for row in manifest.iter() {
+            let shell =
+                row.id.0 == SYSTEM_SHELL_SERVICE_ID.0 || row.id.0 == TERMINAL_SHELL_SERVICE_ID.0;
+            assert_eq!(
+                row.grants(Grant::AppInstaller),
+                shell && row.image == ServiceImage::NativeShell,
+                "{:#x}",
+                row.id.0
+            );
+        }
+    }
+}
+
+/// #447: no installed app can take a name the system shows for something else: every
+/// program-table name, every row name and process name of the shipped manifests and every
+/// image's process name is reserved (`clean_slate_native_abi::apps::RESERVED_APP_NAMES`).
+#[test]
+fn every_name_the_system_shows_is_reserved_for_apps() {
+    use clean_slate_native_abi::apps::reserved_app_name;
+    let manifests: &[&[ServiceSpec]] = &[
+        SYSTEM_MANIFEST,
+        SYSTEM_DESKTOP_MANIFEST,
+        SYSTEM_TERMINAL_DESKTOP_MANIFEST,
+        #[cfg(feature = "linux-personality")]
+        BUSYBOX_SYSTEM_MANIFEST,
+        #[cfg(feature = "linux-personality")]
+        BUSYBOX_DESKTOP_MANIFEST,
+        #[cfg(feature = "linux-personality")]
+        BUSYBOX_TERMINAL_DESKTOP_MANIFEST,
+    ];
+    for row in manifests.iter().flat_map(|manifest| manifest.iter()) {
+        for name in [row.name(), row.process_name()] {
+            assert!(reserved_app_name(name.as_bytes()), "{name}");
+        }
+    }
+    for program in crate::native_programs::NATIVE_PROGRAMS {
+        assert!(
+            reserved_app_name(program.name.as_bytes()),
+            "{}",
+            program.name
+        );
+    }
+    // Every image: `position` has no `_` arm, so a new image does not compile until it has a
+    // place in `IMAGES`, and the check below runs on it.
+    const IMAGES: [ServiceImage; 19] = [
+        ServiceImage::Storage,
+        ServiceImage::Network,
+        ServiceImage::ImmediateExit,
+        ServiceImage::M3UserTest,
+        ServiceImage::CrashService,
+        ServiceImage::M6Fixture,
+        ServiceImage::LinuxHello,
+        ServiceImage::LinuxShell,
+        ServiceImage::Compositor,
+        ServiceImage::DesktopShell,
+        ServiceImage::Playground,
+        ServiceImage::Audit,
+        ServiceImage::Console,
+        ServiceImage::Terminal,
+        ServiceImage::NetProbe,
+        ServiceImage::Monitor,
+        ServiceImage::Documents,
+        ServiceImage::SpawnProbe,
+        ServiceImage::NativeShell,
+    ];
+    const fn position(image: ServiceImage) -> usize {
+        match image {
+            ServiceImage::Storage => 0,
+            ServiceImage::Network => 1,
+            ServiceImage::ImmediateExit => 2,
+            ServiceImage::M3UserTest => 3,
+            ServiceImage::CrashService => 4,
+            ServiceImage::M6Fixture => 5,
+            ServiceImage::LinuxHello => 6,
+            ServiceImage::LinuxShell => 7,
+            ServiceImage::Compositor => 8,
+            ServiceImage::DesktopShell => 9,
+            ServiceImage::Playground => 10,
+            ServiceImage::Audit => 11,
+            ServiceImage::Console => 12,
+            ServiceImage::Terminal => 13,
+            ServiceImage::NetProbe => 14,
+            ServiceImage::Monitor => 15,
+            ServiceImage::Documents => 16,
+            ServiceImage::SpawnProbe => 17,
+            ServiceImage::NativeShell => 18,
+        }
+    }
+    for (index, image) in IMAGES.into_iter().enumerate() {
+        assert_eq!(position(image), index, "{image:?}");
+        assert!(reserved_app_name(image.name().as_bytes()), "{image:?}");
+    }
 }
 
 #[test]

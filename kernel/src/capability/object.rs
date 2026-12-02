@@ -2930,6 +2930,245 @@ mod tests {
         assert_eq!(store.read_object_by_id(in_b), Ok(std::vec::Vec::new()));
     }
 
+    /// #447, the kernel and the storage service together: only the installer grant's
+    /// capability (root `READ | WRITE | DIRECTORY` on the apps folder's fixed id) reaches the
+    /// apps folder. A process without it, holding home's capability and a folder handle
+    /// opened under home (the most any other row has), is refused read, write, list,
+    /// rename-into and remove, whether it names the folder's fixed id (the kernel refuses) or
+    /// the folder's and its files' store ids (the service refuses); the installer's own handle
+    /// is not its capability; and nothing in the folder changes.
+    #[test]
+    fn a_holder_without_the_installer_grant_reaches_nothing_in_the_apps_folder() {
+        use clean_slate_block::fake::FakeBlockDevice;
+        use clean_slate_block::{BlockDeviceId, BlockGeometry};
+        use clean_slate_native_abi::apps::APPS_DIRECTORY_ID;
+        use clean_slate_native_abi::object::{
+            encode_rename, OBJECT_OP_CREATE_FOLDER, OBJECT_STATUS_NOT_FOUND,
+        };
+        use clean_slate_store::service::{
+            ensure_folder_directories, resolve_folder_directory, serve,
+        };
+        use clean_slate_store::ObjectStore;
+
+        const APPS: u64 = APPS_DIRECTORY_ID;
+        const HOME: u64 = directory::HOME_DIRECTORY_ID;
+        type Served = (u64, Option<std::vec::Vec<u8>>);
+
+        let geometry = BlockGeometry::new(BlockDeviceId::new(31), 512, 1024, 8, false).unwrap();
+        let mut store = ObjectStore::format(FakeBlockDevice::new(geometry).unwrap()).unwrap();
+        ensure_folder_directories(&mut store).unwrap();
+        let mut table = CapabilityTable::<32>::new();
+        let (installer, stranger) = (HolderId(9), HolderId(10));
+        let rwd = Rights::READ.union(Rights::WRITE).union(Rights::DIRECTORY);
+        let apps_handle = grant_folder(&mut table, installer, APPS, rwd);
+        let home_handle = grant_folder(&mut table, stranger, HOME, rwd);
+
+        // What `SUBMIT_AT` does for `holder`'s `handle`: the rights check, the kernel's reach
+        // (`object_epoch`, `folder_op_target`), then the service with the attested directory.
+        let submit = |store: &mut ObjectStore<FakeBlockDevice>,
+                      table: &CapabilityTable<32>,
+                      holder: HolderId,
+                      handle: u64,
+                      op: u64,
+                      object: u64,
+                      offset: u64,
+                      payload: &[u8]|
+         -> Result<Served, CapabilityError> {
+            let record = table.authorize_class(
+                holder,
+                CapabilityHandle::decode(handle)?,
+                ResourceClass::PersistentObject,
+                required_rights(op).unwrap(),
+            )?;
+            let epoch = object_epoch(record.resource, record.rights, object)?;
+            folder_op_target(record.resource, op, offset)?;
+            let mut request = ObjectServiceRequest::new(1, op, object, payload.len() as u64);
+            request.epoch = epoch;
+            request.offset = offset;
+            request.directory = record.resource.id;
+            request.payload[..payload.len()].copy_from_slice(payload);
+            Ok(serve(store, &request, payload, 1 << 20))
+        };
+        let created = |served: Result<Served, CapabilityError>| {
+            let (status, bytes) = served.unwrap();
+            assert_eq!(status, 0);
+            FolderRecord::decode(&bytes.unwrap()).unwrap().id
+        };
+        let rename = |from: &[u8], to: &[u8]| {
+            let (payload, len) = encode_rename(from, to).unwrap();
+            payload[..len].to_vec()
+        };
+
+        // The installer installs a package and its record.
+        let package = created(submit(
+            &mut store,
+            &table,
+            installer,
+            apps_handle,
+            OBJECT_OP_CREATE_FILE,
+            APPS,
+            0,
+            b"hello.csapp",
+        ));
+        let record = created(submit(
+            &mut store,
+            &table,
+            installer,
+            apps_handle,
+            OBJECT_OP_CREATE_FILE,
+            APPS,
+            0,
+            b"hello.app",
+        ));
+        assert_eq!(
+            submit(
+                &mut store,
+                &table,
+                installer,
+                apps_handle,
+                OBJECT_OP_WRITE_AT,
+                package,
+                0,
+                b"CSAPPKG"
+            )
+            .unwrap()
+            .0,
+            0
+        );
+        let apps = resolve_folder_directory(&store, APPS).unwrap();
+
+        // The stranger: home's capability, a home file, and a folder handle under home.
+        let note = created(submit(
+            &mut store,
+            &table,
+            stranger,
+            home_handle,
+            OBJECT_OP_CREATE_FILE,
+            HOME,
+            0,
+            b"note",
+        ));
+        let sub = created(submit(
+            &mut store,
+            &table,
+            stranger,
+            home_handle,
+            OBJECT_OP_CREATE_FOLDER,
+            HOME,
+            0,
+            b"sub",
+        ));
+        let sub_handle = mint_folder_in(
+            &mut table,
+            stranger,
+            opening(home_handle, HOME, Rights::empty(), sub),
+        )
+        .unwrap()
+        .encode();
+        created(submit(
+            &mut store,
+            &table,
+            stranger,
+            sub_handle,
+            OBJECT_OP_CREATE_FILE,
+            sub,
+            0,
+            b"inner",
+        ));
+
+        for (handle, own, file) in [
+            (home_handle, HOME, &b"note"[..]),
+            (sub_handle, sub, b"inner"),
+        ] {
+            let into_apps = rename(file, b"evil.csapp");
+            let kernel_refused = [
+                (OBJECT_OP_READ_AT, APPS, 0, &b""[..]),
+                (OBJECT_OP_WRITE_AT, APPS, 0, b"x"),
+                (OBJECT_OP_LIST, APPS, 0, b""),
+                (OBJECT_OP_LOOKUP, APPS, 0, b"hello.app"),
+                (OBJECT_OP_REMOVE, APPS, 0, b"hello.csapp"),
+                (OBJECT_OP_CREATE_FILE, APPS, 0, b"planted.app"),
+                // Rename into the apps folder named by its fixed id.
+                (OBJECT_OP_RENAME, own, APPS, &into_apps[..]),
+            ];
+            for (op, object, offset, payload) in kernel_refused {
+                assert_eq!(
+                    submit(&mut store, &table, stranger, handle, op, object, offset, payload),
+                    Err(CapabilityError::WrongResource),
+                    "op {op} on {object:#x} through {handle:#x}"
+                );
+            }
+            let service_refused = [
+                (OBJECT_OP_READ_AT, package, 0, &b""[..]),
+                (OBJECT_OP_READ_AT, record, 0, b""),
+                (OBJECT_OP_WRITE_AT, package, 0, b"x"),
+                (OBJECT_OP_TRUNCATE, record, 0, b""),
+                (OBJECT_OP_LIST, apps, 0, b""),
+                (OBJECT_OP_LOOKUP, apps, 0, b"hello.app"),
+                (OBJECT_OP_REMOVE, apps, 0, b"hello.csapp"),
+                (OBJECT_OP_REMOVE, apps, 0, b"hello.app"),
+                (OBJECT_OP_CREATE_FILE, apps, 0, b"planted.app"),
+                (OBJECT_OP_OPEN_FOLDER, apps, 0, b""),
+                // Rename into the apps folder named by its store id.
+                (OBJECT_OP_RENAME, own, apps, &into_apps[..]),
+            ];
+            for (op, object, offset, payload) in service_refused {
+                assert_eq!(
+                    submit(&mut store, &table, stranger, handle, op, object, offset, payload),
+                    Ok((OBJECT_STATUS_NOT_FOUND, None)),
+                    "op {op} on {object:#x} through {handle:#x}"
+                );
+            }
+        }
+        // The installer's handle is not the stranger's capability, for any op.
+        for (op, object) in [
+            (OBJECT_OP_READ_AT, package),
+            (OBJECT_OP_LIST, APPS),
+            (OBJECT_OP_REMOVE, APPS),
+        ] {
+            assert!(submit(
+                &mut store,
+                &table,
+                stranger,
+                apps_handle,
+                op,
+                object,
+                0,
+                b"hello.app"
+            )
+            .is_err());
+        }
+        // Nothing in the apps folder changed, and the note stayed in home.
+        let mut out = [0u8; 16];
+        assert_eq!(store.read_object_at(package, 0, &mut out), Ok(7));
+        assert_eq!(&out[..7], b"CSAPPKG");
+        let names: std::vec::Vec<_> = store
+            .list(apps)
+            .unwrap()
+            .into_iter()
+            .map(|child| child.name)
+            .collect();
+        assert_eq!(names, ["hello.csapp", "hello.app"]);
+        let home = resolve_folder_directory(&store, HOME).unwrap();
+        assert_eq!(store.lookup(home, "note").unwrap().id, note);
+        // The installer still reaches both files.
+        assert_eq!(
+            submit(
+                &mut store,
+                &table,
+                installer,
+                apps_handle,
+                OBJECT_OP_LOOKUP,
+                APPS,
+                0,
+                b"hello.app"
+            )
+            .unwrap()
+            .0,
+            0
+        );
+    }
+
     /// #509: a capability with `INSPECT | DIRECTORY` and no `READ` lists and looks up names,
     /// reads nothing, and is never ledgered: the ledger's own name lookups.
     #[test]

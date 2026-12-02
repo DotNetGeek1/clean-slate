@@ -60,12 +60,14 @@ pub const PROGRAM_NAME_MAX: usize = 32;
 //
 // What identifies a program is its name: the program-table name today
 // (`clean_slate_service_fixtures::native_programs`, [`valid_program_name`]), and the package
-// name once apps are installed from disk (#446). Records carry it as a program number, which
-// names exactly one program for the life of a ledger: a table entry's number is fixed with its
-// name in the table ([`PROGRAM_BUILTIN_MAX`] and below) and never given to another name; an
-// installed package will be given one above it when it is installed, kept with its package
-// name. The audit service keeps the name next to the number in the ledger index, so a summary
-// names its program after the table or the package changes.
+// name once apps are installed from disk (#446). Records carry it as a program number. Within
+// one image a number names exactly one program: a table entry's number is fixed with its name
+// in the table ([`PROGRAM_BUILTIN_MAX`] and below); an installed package will be given one
+// above it when it is installed, kept with its package name. Across images the ledger does not
+// rely on a number keeping its name (#525): the audit service keeps the name next to the
+// number in the ledger index, and when the program table names a number differently from the
+// summary it has, it closes that summary (its activity stays under the old name) and files the
+// number's new activity in a summary under the new name.
 //
 // The number travels in the app word every ledger record already carries (the kernel-attested
 // app, `TrustedCaller::domain`): the row id in bits 0..32, the program number in bits 32..48,
