@@ -717,6 +717,13 @@ mod kernel {
         if !with_children(|children| children.has_room()) {
             return STATUS_EAGAIN;
         }
+        // A name that cannot be installed, or no store to read, is no such program: checked
+        // before the clock, so a kernel without storage answers an unknown name as before.
+        if clean_slate_native_abi::apps::record_file_name(request.name()).is_none()
+            || !crate::capability::object::object_service_available()
+        {
+            return STATUS_ENOENT;
+        }
         // Review L-a: no calibrated clock, no deadline, so no load.
         let Some(deadline) = load_deadline(now_ns()) else {
             kernel_log_fmt(format_args!(
@@ -727,9 +734,6 @@ mod kernel {
         let Some(load) = Load::new(request.name(), deadline) else {
             return STATUS_ENOENT;
         };
-        if !crate::capability::object::object_service_available() {
-            return STATUS_ENOENT;
-        }
         let begun = with_pending(|pending| {
             if pending.is_some() {
                 return false;
