@@ -278,7 +278,7 @@ pub(crate) fn whole_lines_at(segment: &str, expected: &[&str]) -> Option<usize> 
 /// A prompt, BusyBox's ([`PROMPT`]) or the native shell's ([`NATIVE_PROMPT`]), at the start
 /// of a process's console line that starts at or after `from` (a line start); returns the
 /// offset just past it. The console service shows a line without a newline (the prompt) open
-/// once it is idle, so the prompt is the end of the transcript so far.
+/// when its writer asks to read, so the prompt is the end of the transcript so far.
 pub(crate) fn prompt_after(segment: &str, from: usize) -> Option<usize> {
     let mut start = from;
     for piece in segment[from..].split_inclusive('\n') {

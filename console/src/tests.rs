@@ -307,15 +307,60 @@ fn a_device_failure_is_counted_and_the_line_dropped() {
 }
 
 #[test]
-fn an_idle_service_shows_every_partial_line_open_once() {
+fn an_idle_service_shows_only_a_waiting_readers_partial_line_open_once() {
     let mut h = Harness::new();
     h.handle(write(1, 4, b"# "));
     h.handle(write(2, 5, b"a\nb"));
     h.core.idle(&mut h.device);
+    assert_eq!(
+        h.device.text(),
+        ["pid=5: a\n"],
+        "no READ waits, nothing open"
+    );
+    // A blocking read shows the prompt; text its writer adds while the read waits shows at
+    // idle, once.
+    h.handle(read(1, 4, 16, false));
+    h.handle(write(1, 4, b"ls"));
     h.core.idle(&mut h.device);
+    h.core.idle(&mut h.device);
+    assert_eq!(h.device.text(), ["pid=5: a\n", "pid=4: # ", "pid=4: ls"]);
+    h.handle(write(2, 5, b"c\n"));
+    assert_eq!(h.device.text()[3], "pid=5: bc\n");
+}
+
+#[test]
+fn a_line_sent_as_two_frames_with_an_idle_between_is_one_device_line() {
+    let mut h = Harness::new();
+    let line = format!("{:<70}write,cr\n", "note.txt");
+    let (first, second) = line.as_bytes().split_at(CONSOLE_FRAME_PAYLOAD);
+    h.handle(write(1, 4, first));
+    h.core.idle(&mut h.device);
+    h.handle(write(1, 4, second));
+    assert_eq!(h.device.text(), [format!("pid=4: {line}")]);
+}
+
+#[test]
+fn a_prompt_without_a_newline_shows_when_its_writer_reads_not_at_idle() {
+    let mut h = Harness::new();
+    h.handle(write(1, 4, b"name? "));
+    h.core.idle(&mut h.device);
+    assert!(h.device.lines.is_empty());
+    h.handle(read(1, 4, 16, false));
+    assert_eq!(h.device.text(), ["pid=4: name? "]);
+    h.core.idle(&mut h.device);
+    assert_eq!(h.device.text(), ["pid=4: name? "], "shown once");
+}
+
+#[test]
+fn a_stopping_service_shows_every_partial_line_and_a_close_ends_one() {
+    let mut h = Harness::new();
+    h.handle(write(1, 4, b"# "));
+    h.handle(write(2, 5, b"a\nb"));
+    h.core.show_partials(&mut h.device);
     assert_eq!(h.device.text(), ["pid=5: a\n", "pid=4: # ", "pid=5: b"]);
-    h.handle(write(1, 4, b"ls\n"));
-    assert_eq!(h.device.text()[3], "pid=4: ls\n");
+    h.handle(write(1, 4, b"half"));
+    h.handle(record(RecvKind::ClientExited, 1, 4, [0; PORT_FRAME_BYTES]));
+    assert_eq!(h.device.text()[3], "pid=4: half\n");
 }
 
 /// The serial line's committed input: whole lines, then an optional end of input.
@@ -510,7 +555,10 @@ fn session_output_reaches_the_front_end_raw_and_serial_framed() {
     h.handle(session_write(1, 40, b"\x1b[1m~ # "));
     h.handle(read_output());
     assert_eq!(events(&h.port), [(FRONT_SLOT, output(b"\x1b[1m~ # "))]);
+    // On serial, the prompt shows once the shell asks to read (#526).
     h.core.idle(&mut h.device);
+    assert!(h.device.lines.is_empty());
+    h.handle(session_read(1, 40));
     assert_eq!(h.device.text(), ["pid=40: ^[[1m~ # "]);
     // A waiting read is answered as soon as output arrives.
     h.handle(read_output());
