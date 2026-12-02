@@ -51,3 +51,28 @@ pub const fn exit_reason(outcome: crate::Outcome) -> &'static str {
         Outcome::Exit(_) => "failed",
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::record::Settings;
+    use crate::session::Session;
+    use crate::{App, Outcome};
+    use clean_slate_runtime::fake::FakeKernel;
+    use std::boxed::Box;
+
+    #[test]
+    fn the_session_starts_over_the_runtime_client() {
+        let sys = FakeKernel::new();
+        let id = sys.resource_id();
+        let mut client = Client::connect(sys, id).expect("connect");
+        allocate_buffers(&mut client).expect("buffers");
+        assert_eq!(client.sys().live_buffers(), BUFFER_COUNT);
+        let mut session = Box::new(Session::new(App::new(Settings::DEFAULT, false)));
+        assert_eq!(session.start(&mut client), Outcome::Continue);
+        assert!(client.sys().server_recv_frame().is_some(), "Hello was sent");
+        client.shut_down();
+        assert_eq!(client.sys().live_buffers(), 0);
+        assert_eq!(exit_reason(Outcome::Continue), "compositor-gone");
+    }
+}
