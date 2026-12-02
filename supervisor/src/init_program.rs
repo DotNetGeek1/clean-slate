@@ -41,8 +41,9 @@ use clean_slate_supervisor::{
 
 /// Must never appear on serial: the boot lane fails if it does.
 const CONSOLE_PROBE: &[u8] = b"[INIT] console probe on a non-console handle\n";
-/// Supervisor slots: the terminal desktop has ten rows, the desktop eight, the base five.
-const SERVICE_SLOTS: usize = 12;
+/// Supervisor slots: the terminal desktop has thirteen rows (#458 added the file picker), the
+/// desktop eight, the base five; sixteen, the kernel's registry capacity, leaves room for more.
+const SERVICE_SLOTS: usize = 16;
 
 const _: () = assert!(SYSTEM_TERMINAL_DESKTOP_MANIFEST.len() <= SERVICE_SLOTS);
 

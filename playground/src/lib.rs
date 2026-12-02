@@ -15,6 +15,7 @@
 //! - [`launch`]: the launch-page layout the CPL3 binary reads.
 //! - [`host`]: the runtime's compositor client as the session's host.
 //! - [`diag`]: the serial diagnostic lines the CPL3 binary prints through the console.
+//! - [`pick`]: what the app does with a file the system's picker hands it (#458).
 //!
 //! The app is event-driven: it renders only when an event changed the view and a buffer is
 //! free, and it never redraws because time passed.
@@ -28,6 +29,7 @@ pub mod host;
 pub mod keys;
 pub mod launch;
 pub mod layout;
+pub mod pick;
 pub mod render;
 pub mod session;
 pub mod text;

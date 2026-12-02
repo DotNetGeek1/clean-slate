@@ -248,6 +248,7 @@ fn ledger_app_shows_the_pastes_it_received() {
         bytes: 42,
         first: wall(WALL_NS),
         last: wall(WALL_NS + 1_000_000_000),
+        closed: false,
     };
     let from_nowhere = PasteRow {
         source: 0,
@@ -255,6 +256,7 @@ fn ledger_app_shows_the_pastes_it_received() {
         bytes: 16_384,
         first: wall(WALL_NS),
         last: wall(WALL_NS),
+        closed: false,
     };
     let pastes = [
         LedgerRow::Paste(from_nowhere).encode(),
@@ -302,6 +304,7 @@ fn a_paste_from_a_spawned_program_names_its_row_and_program() {
         bytes: 5,
         first: wall(WALL_NS),
         last: wall(WALL_NS),
+        closed: false,
     };
     let pastes = [
         LedgerRow::Program(ProgramRow::new(hostile, b"hostile")).encode(),
@@ -680,4 +683,105 @@ fn a_spawned_program_is_listed_under_its_row() {
     assert_eq!(pick_app("0x5400:2", &names), Ok(hostile));
     assert_eq!(names.label(hostile), "nsh > hostile (0x5400:2)");
     assert_eq!(names.label(SHELL), "nsh (0x5400)");
+}
+
+/// #525: a closed summary is listed under its row with its own name, marked closed, beside the
+/// live summary of the same app word, which keeps the live name; picking the program by name
+/// or id gives the live one.
+#[test]
+fn a_closed_summary_is_listed_with_its_own_name_beside_the_live_one() {
+    use clean_slate_native_abi::ledger::ProgramRow;
+    use clean_slate_native_abi::spawn::app_with_program;
+    let program = app_with_program(SHELL, 2);
+    let row = |refusals, closed, ns| AppRow {
+        app: program,
+        refusals,
+        closed,
+        last: wall(WALL_NS + ns),
+        ..AppRow::default()
+    };
+    let (old, live) = (row(1, true, 1), row(2, false, 5));
+    let listed = [
+        LedgerRow::App(AppRow {
+            app: SHELL,
+            last: wall(WALL_NS + 9),
+            ..AppRow::default()
+        }),
+        LedgerRow::Program(ProgramRow {
+            closed: true,
+            ..ProgramRow::new(program, b"a")
+        }),
+        LedgerRow::App(old),
+        LedgerRow::Program(ProgramRow::new(program, b"hostile")),
+        LedgerRow::App(live),
+    ];
+    let mut names = Names::new(None);
+    names.add(SHELL, "nsh");
+    crate::ledger::add_programs(&mut names, &listed);
+    let listing = format_apps(&[listed_app(&listed[0]), old, live], &names);
+    let lines: Vec<&str> = listing.lines().collect();
+    assert_eq!(lines.len(), 4, "{listing}");
+    assert!(lines[1].starts_with("0x5400   nsh "), "{listing}");
+    assert!(
+        lines[2].starts_with("0x5400:2 nsh > hostile        0     0       2  "),
+        "{listing}"
+    );
+    assert!(
+        lines[3].starts_with("0x5400:2 nsh > a (closed)     0     0       1  "),
+        "{listing}"
+    );
+    assert_eq!(pick_app("hostile", &names), Ok(program));
+    assert!(
+        pick_app("a", &names).is_err(),
+        "a closed name picks nothing"
+    );
+    assert_eq!(names.label(program), "nsh > hostile (0x5400:2)");
+}
+
+fn listed_app(row: &LedgerRow) -> AppRow {
+    match row {
+        LedgerRow::App(app) => *app,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// #525 review M-1: a paste a program made under a name the program table no longer gives its
+/// number is shown under that name, marked closed, apart from its pastes under the new name.
+#[test]
+fn a_paste_from_a_renamed_program_is_shown_under_its_old_name() {
+    use clean_slate_native_abi::ledger::ProgramRow;
+    use clean_slate_native_abi::spawn::app_with_program;
+    let program = app_with_program(SHELL, 2);
+    let paste = |bytes, closed| PasteRow {
+        source: program,
+        count: 1,
+        bytes,
+        first: wall(WALL_NS),
+        last: wall(WALL_NS + bytes),
+        closed,
+    };
+    let rows = [
+        LedgerRow::Program(ProgramRow {
+            closed: true,
+            ..ProgramRow::new(program, b"a")
+        }),
+        LedgerRow::Paste(paste(3, true)),
+        LedgerRow::Program(ProgramRow::new(program, b"hostile")),
+        LedgerRow::Paste(paste(5, false)),
+    ];
+    let mut names = Names::new(None);
+    names.add(SHELL, "nsh");
+    crate::ledger::add_programs(&mut names, &rows);
+    let end = PageEnd {
+        matching: 2,
+        ..PageEnd::default()
+    };
+    let text = crate::ledger::format_pastes(&rows, &end, &names);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 3, "{text}");
+    assert!(lines[1].contains("from nsh > hostile (0x5400:2)"), "{text}");
+    assert!(
+        lines[2].contains("from nsh > a (closed) (0x5400:2)"),
+        "{text}"
+    );
 }

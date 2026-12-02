@@ -243,6 +243,7 @@ pub const RESERVED_APP_NAMES: &[&str] = &[
     "net-probe",
     "monitor",
     "documents",
+    "file-picker",
     "spawn-probe",
     "nsh",
 ];
@@ -686,6 +687,7 @@ mod tests {
             b"Nsh",
             b"terminal-shell",
             b"Documents",
+            b"File-Picker",
         ] {
             assert!(reserved_app_name(name), "{name:?}");
             assert!(!app_name_free(name, []), "{name:?}");

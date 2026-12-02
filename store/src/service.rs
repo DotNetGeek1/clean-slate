@@ -23,6 +23,7 @@ use clean_slate_service_fixtures::{
 
 use crate::access::{accesses_of, created_access, AccessLedger, Noted};
 use crate::{ObjectKind, ObjectStore, StoreError, ROOT_FOLDER_ID};
+use clean_slate_native_abi::apps::{APPS_DIRECTORY_ID, APPS_MAX_BYTES, APPS_MAX_OBJECTS};
 use clean_slate_native_abi::directory::{
     app_state_directory_of, folder_directory, is_folder_directory, is_tree_id, APP_STATE_MAX_BYTES,
     DIRECTORY_MAX_ENTRIES, FOLDER_DIRECTORIES,
@@ -120,14 +121,16 @@ fn reserved_name<D: BlockDevice>(store: &ObjectStore<D>, parent: u64, name: &str
 /// storage service's live-byte budget (`STORAGE_SERVICE_LIVE_BYTES_BUDGET`, about 2.67 MiB) is
 /// shared with what the system itself keeps: the audit store (at most three 256 KiB segments),
 /// the per-app state directories (64 KiB each, room for eight rows), the ledger index and
-/// Linux `/tmp`. Home takes 1.25 MiB, as much as a Linux Doom port's six 180 KiB saves and its
-/// config, and leaves [`SYSTEM_RESERVED_BYTES`] to the rest.
-pub const HOME_MAX_BYTES: u64 = 1280 * 1024;
+/// Linux `/tmp`, and with the apps folder (#447, `APPS_MAX_BYTES`, 160 KiB). Home takes
+/// 1.125 MiB, still more than a Linux Doom port's six 180 KiB saves and its config, and
+/// leaves [`SYSTEM_RESERVED_BYTES`] and the apps folder to the rest. (#509 gave home 1.25 MiB;
+/// #447 took 128 KiB of it for the apps folder.)
+pub const HOME_MAX_BYTES: u64 = 1152 * 1024;
 /// The live bytes the system keeps out of home's reach (#509): three audit segments, eight
 /// app state directories, and 128 KiB for the ledger index and `/tmp`.
 pub const SYSTEM_RESERVED_BYTES: u64 = 3 * 256 * 1024 + 8 * APP_STATE_MAX_BYTES + 128 * 1024;
 const _: () = assert!(
-    HOME_MAX_BYTES + SYSTEM_RESERVED_BYTES
+    HOME_MAX_BYTES + APPS_MAX_BYTES + SYSTEM_RESERVED_BYTES
         <= clean_slate_service_fixtures::STORAGE_SERVICE_LIVE_BYTES_BUDGET
 );
 /// Most bytes the storage probe's folder holds: it keeps a note and two folders.
@@ -139,13 +142,15 @@ pub const PROBE_FOLDER_MAX_OBJECTS: usize = 32;
 /// bytes (#509). Home holds at most a quarter of the store's object table (1023 objects on
 /// the lanes' 64 MiB disk, 32 on the smallest store) and [`HOME_MAX_BYTES`]; Documents is in
 /// home and counts against home's limit, whichever capability a request comes through, so
-/// neither a Documents capability nor a folder handle gets around it. `None`: no limit of its
-/// own.
+/// neither a Documents capability nor a folder handle gets around it. The apps folder (#447)
+/// holds [`APPS_MAX_OBJECTS`] objects (a package and an install record for each of 16 apps)
+/// and [`APPS_MAX_BYTES`]. `None`: no limit of its own.
 pub fn folder_limit<D: BlockDevice>(store: &ObjectStore<D>, id: u64) -> Option<(usize, u64)> {
     match id {
         clean_slate_native_abi::directory::HOME_DIRECTORY_ID => {
             Some((store.max_objects() / 4, HOME_MAX_BYTES))
         }
+        APPS_DIRECTORY_ID => Some((APPS_MAX_OBJECTS, APPS_MAX_BYTES)),
         clean_slate_native_abi::directory::STORAGE_PROBE_FOLDER_ID => {
             Some((PROBE_FOLDER_MAX_OBJECTS, PROBE_FOLDER_MAX_BYTES))
         }
@@ -183,7 +188,36 @@ fn over_folder_limits<D: BlockDevice>(
         let (held_objects, held_bytes) = store.subtree_usage(root);
         (objects > 0 && held_objects.saturating_add(objects) > max_objects)
             || (bytes > 0 && held_bytes.saturating_add(bytes) > max_bytes)
-    })
+    }) || over_home_and_apps_share(store, target, bytes, moving)
+}
+
+/// Whether adding `bytes` at `target` in the apps folder (#447) would take home and the apps
+/// folder together past [`HOME_MAX_BYTES`] + [`APPS_MAX_BYTES`], their share of the live-byte
+/// budget. Home is held to its own limit, but a store written before #447 lowered it may hold
+/// up to the old 1.25 MiB in home; the apps folder then gets only what home leaves of the
+/// share, so the room the system keeps ([`SYSTEM_RESERVED_BYTES`]) stays the system's.
+fn over_home_and_apps_share<D: BlockDevice>(
+    store: &ObjectStore<D>,
+    target: u64,
+    bytes: u64,
+    moving: Option<u64>,
+) -> bool {
+    if bytes == 0 {
+        return false;
+    }
+    let Some(apps) = resolve_folder_directory(store, APPS_DIRECTORY_ID) else {
+        return false;
+    };
+    if (target != apps && !store.is_within(apps, target))
+        || moving.is_some_and(|moving| store.is_within(apps, moving))
+    {
+        return false;
+    }
+    let home =
+        resolve_folder_directory(store, clean_slate_native_abi::directory::HOME_DIRECTORY_ID)
+            .map_or(0, |home| store.subtree_usage(home).1);
+    let apps_bytes = store.subtree_usage(apps).1;
+    home.saturating_add(apps_bytes).saturating_add(bytes) > HOME_MAX_BYTES + APPS_MAX_BYTES
 }
 
 fn kind_of<D: BlockDevice>(store: &ObjectStore<D>, id: u64) -> Option<ObjectKind> {
@@ -2081,5 +2115,263 @@ mod guard_tests {
             }
             assert_eq!(store.object_len(id), Err(StoreError::NotFound));
         }
+    }
+}
+
+/// #447: the apps folder is made at start and kept like home, held to its own limits, and
+/// nothing reached through home (its capability or a folder handle under it) touches it.
+#[cfg(test)]
+mod apps_folder_tests {
+    use super::*;
+    use clean_slate_block::fake::FakeBlockDevice;
+    use clean_slate_block::{BlockDeviceId, BlockGeometry};
+    use clean_slate_native_abi::directory::HOME_DIRECTORY_ID;
+    use clean_slate_native_abi::object::encode_rename;
+
+    const APPS: u64 = APPS_DIRECTORY_ID;
+    const HOME: u64 = HOME_DIRECTORY_ID;
+    const BUDGET: u64 = 4 * 1024 * 1024;
+
+    fn store() -> ObjectStore<FakeBlockDevice> {
+        let geometry = BlockGeometry::new(BlockDeviceId::new(27), 512, 4096, 8, false).unwrap();
+        let mut store = ObjectStore::format(FakeBlockDevice::new(geometry).unwrap()).unwrap();
+        ensure_folder_directories(&mut store).unwrap();
+        store
+    }
+
+    fn serve_in(
+        store: &mut ObjectStore<FakeBlockDevice>,
+        directory: u64,
+        op: u64,
+        object: u64,
+        offset: u64,
+        payload: &[u8],
+    ) -> (u64, Option<Vec<u8>>) {
+        let mut request = ObjectServiceRequest::new(1, op, object, payload.len() as u64);
+        request.offset = offset;
+        request.directory = directory;
+        let len = payload.len().min(OBJECT_MAX_PAYLOAD_BYTES);
+        request.payload[..len].copy_from_slice(&payload[..len]);
+        serve(store, &request, payload, BUDGET)
+    }
+
+    fn run(
+        store: &mut ObjectStore<FakeBlockDevice>,
+        directory: u64,
+        op: u64,
+        object: u64,
+        offset: u64,
+        payload: &[u8],
+    ) -> u64 {
+        serve_in(store, directory, op, object, offset, payload).0
+    }
+
+    /// Creates `name` in `folder` through `directory`'s capability; returns its store id.
+    fn create(
+        store: &mut ObjectStore<FakeBlockDevice>,
+        directory: u64,
+        op: u64,
+        folder: u64,
+        name: &[u8],
+    ) -> u64 {
+        let (status, bytes) = serve_in(store, directory, op, folder, 0, name);
+        assert_eq!(status, OBJECT_STATUS_OK);
+        FolderRecord::decode(&bytes.unwrap()).unwrap().id
+    }
+
+    fn rename(from: &[u8], to: &[u8]) -> Vec<u8> {
+        let (payload, len) = encode_rename(from, to).unwrap();
+        payload[..len].to_vec()
+    }
+
+    #[test]
+    fn the_apps_folder_is_made_at_start_in_the_root_and_cannot_be_taken_away() {
+        let mut store = store();
+        let apps = resolve_folder_directory(&store, APPS).unwrap();
+        assert!(is_tree_id(apps));
+        assert_eq!(store.lookup(ROOT_FOLDER_ID, "apps").unwrap().id, apps);
+        let home = resolve_folder_directory(&store, HOME).unwrap();
+        assert!(!store.is_within(home, apps));
+        assert!(fixed_folder_ids(&store).contains(&apps));
+        assert!(reserved_name(&store, ROOT_FOLDER_ID, "apps"));
+        assert_eq!(folder_limit(&store, APPS), Some((33, 160 * 1024)));
+        // Its own capability lists it; nothing it reaches is the root, so it cannot move or
+        // remove the folder itself, and a restart finds the same folder.
+        assert_eq!(
+            run(&mut store, APPS, OBJECT_OP_LIST, APPS, 0, &[]),
+            OBJECT_STATUS_OK
+        );
+        assert_eq!(
+            run(&mut store, APPS, OBJECT_OP_LIST, ROOT_FOLDER_ID, 0, &[]),
+            OBJECT_STATUS_NOT_FOUND
+        );
+        assert_eq!(ensure_folder_directories(&mut store), Ok(0));
+        assert_eq!(resolve_folder_directory(&store, APPS), Some(apps));
+    }
+
+    #[test]
+    fn the_apps_folder_holds_its_object_and_byte_limits() {
+        let mut store = store();
+        let package = create(&mut store, APPS, OBJECT_OP_CREATE_FILE, APPS, b"big.csapp");
+        assert_eq!(
+            run(
+                &mut store,
+                APPS,
+                OBJECT_OP_TRUNCATE,
+                package,
+                APPS_MAX_BYTES,
+                &[]
+            ),
+            OBJECT_STATUS_OK
+        );
+        assert_eq!(
+            run(
+                &mut store,
+                APPS,
+                OBJECT_OP_WRITE_AT,
+                package,
+                APPS_MAX_BYTES,
+                b"x"
+            ),
+            OBJECT_STATUS_NO_SPACE
+        );
+        assert_eq!(
+            run(&mut store, APPS, OBJECT_OP_TRUNCATE, package, 0, &[]),
+            OBJECT_STATUS_OK
+        );
+        for index in 1..APPS_MAX_OBJECTS {
+            let name = alloc::format!("f{index}");
+            create(
+                &mut store,
+                APPS,
+                OBJECT_OP_CREATE_FILE,
+                APPS,
+                name.as_bytes(),
+            );
+        }
+        assert_eq!(
+            run(&mut store, APPS, OBJECT_OP_CREATE_FILE, APPS, 0, b"more"),
+            OBJECT_STATUS_NO_SPACE
+        );
+        // Home's room is its own: a home file still grows.
+        let note = create(&mut store, HOME, OBJECT_OP_CREATE_FILE, HOME, b"note");
+        assert_eq!(
+            run(&mut store, HOME, OBJECT_OP_WRITE_AT, note, 0, b"hi"),
+            OBJECT_STATUS_OK
+        );
+    }
+
+    /// A store from before #447 may hold up to the old 1.25 MiB in home. The apps folder then
+    /// grows only into what home leaves of their shared share, so the system's reserved room
+    /// is never used for packages; once home shrinks, the apps folder gets its room back.
+    #[test]
+    fn an_upgraded_home_over_its_new_limit_leaves_apps_only_the_rest_of_the_share() {
+        const OLD_HOME_MAX_BYTES: u64 = 1280 * 1024;
+        // 8 MiB: room for a commit of an old home at its limit.
+        let geometry = BlockGeometry::new(BlockDeviceId::new(28), 512, 16384, 8, false).unwrap();
+        let mut store = ObjectStore::format(FakeBlockDevice::new(geometry).unwrap()).unwrap();
+        ensure_folder_directories(&mut store).unwrap();
+        let home = resolve_folder_directory(&store, HOME).unwrap();
+        // Written as the old limit allowed, past today's limit.
+        let old = store.create_file(home, "doomsav0.dsg").unwrap();
+        store
+            .truncate_object(old, "doomsav0.dsg", OLD_HOME_MAX_BYTES)
+            .unwrap();
+        store.commit().unwrap();
+        let room = HOME_MAX_BYTES + APPS_MAX_BYTES - OLD_HOME_MAX_BYTES;
+        assert_eq!(room, 32 * 1024);
+        let package = create(&mut store, APPS, OBJECT_OP_CREATE_FILE, APPS, b"big.csapp");
+        assert_eq!(
+            run(&mut store, APPS, OBJECT_OP_TRUNCATE, package, room + 1, &[]),
+            OBJECT_STATUS_NO_SPACE
+        );
+        assert_eq!(
+            run(&mut store, APPS, OBJECT_OP_WRITE_AT, package, room, b"x"),
+            OBJECT_STATUS_NO_SPACE
+        );
+        assert_eq!(
+            run(&mut store, APPS, OBJECT_OP_TRUNCATE, package, room, &[]),
+            OBJECT_STATUS_OK
+        );
+        assert_eq!(store.object_len(package), Ok(room as usize));
+        // Home shrinks: the apps folder may grow to its own limit again.
+        assert_eq!(
+            run(&mut store, HOME, OBJECT_OP_TRUNCATE, old, 0, &[]),
+            OBJECT_STATUS_OK
+        );
+        assert_eq!(
+            run(
+                &mut store,
+                APPS,
+                OBJECT_OP_TRUNCATE,
+                package,
+                APPS_MAX_BYTES,
+                &[]
+            ),
+            OBJECT_STATUS_OK
+        );
+    }
+
+    /// Through home's capability, or a folder handle in home, the apps folder's id and every
+    /// object in it are out of reach: read, write, list, create, rename into and remove.
+    #[test]
+    fn nothing_through_home_reaches_the_apps_folder() {
+        let mut store = store();
+        let apps = resolve_folder_directory(&store, APPS).unwrap();
+        let package = create(
+            &mut store,
+            APPS,
+            OBJECT_OP_CREATE_FILE,
+            APPS,
+            b"hello.csapp",
+        );
+        assert_eq!(
+            run(&mut store, APPS, OBJECT_OP_WRITE_AT, package, 0, b"CSAPPKG"),
+            OBJECT_STATUS_OK
+        );
+        let note = create(&mut store, HOME, OBJECT_OP_CREATE_FILE, HOME, b"note");
+        let sub = create(&mut store, HOME, OBJECT_OP_CREATE_FOLDER, HOME, b"sub");
+        for directory in [HOME, sub] {
+            for (op, object, payload) in [
+                (OBJECT_OP_READ_AT, package, &[][..]),
+                (OBJECT_OP_WRITE_AT, package, b"x"),
+                (OBJECT_OP_TRUNCATE, package, b""),
+                (OBJECT_OP_LIST, apps, b""),
+                (OBJECT_OP_LIST, APPS, b""),
+                (OBJECT_OP_LOOKUP, apps, b"hello.csapp"),
+                (OBJECT_OP_CREATE_FILE, apps, b"planted.app"),
+                (OBJECT_OP_REMOVE, apps, b"hello.csapp"),
+                (OBJECT_OP_OPEN_FOLDER, apps, b""),
+            ] {
+                assert_eq!(
+                    run(&mut store, directory, op, object, 0, payload),
+                    OBJECT_STATUS_NOT_FOUND,
+                    "op {op} on {object:#x} through {directory:#x}"
+                );
+            }
+        }
+        // Renaming a home file into the apps folder, by its store id or its fixed id.
+        for target in [apps, APPS] {
+            assert_eq!(
+                run(
+                    &mut store,
+                    HOME,
+                    OBJECT_OP_RENAME,
+                    HOME,
+                    target,
+                    &rename(b"note", b"evil.csapp")
+                ),
+                OBJECT_STATUS_NOT_FOUND
+            );
+        }
+        // Nothing changed: the package is as written and the note stayed in home.
+        let mut out = [0u8; 16];
+        assert_eq!(store.read_object_at(package, 0, &mut out), Ok(7));
+        assert_eq!(&out[..7], b"CSAPPKG");
+        assert_eq!(store.lookup(apps, "hello.csapp").unwrap().id, package);
+        assert!(store.lookup(apps, "evil.csapp").is_err());
+        assert!(store.lookup(apps, "planted.app").is_err());
+        let home = resolve_folder_directory(&store, HOME).unwrap();
+        assert_eq!(store.lookup(home, "note").unwrap().id, note);
     }
 }

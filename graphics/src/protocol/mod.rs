@@ -6,6 +6,7 @@ pub mod clipboard;
 pub mod error;
 pub mod event;
 pub mod frame_spec;
+pub mod picker;
 pub mod reference;
 pub mod request;
 
@@ -29,9 +30,10 @@ pub const PROTOCOL_MAJOR: u16 = 1;
 pub const PROTOCOL_MINOR: u16 = 0;
 
 /// Server feature set (§1.1): text input since #309, output events since #314, the clipboard
-/// since #457.
-pub const M10_SERVER_FEATURES: Features =
-    Features(Features::TEXT_INPUT | Features::OUTPUT_EVENTS | Features::CLIPBOARD);
+/// since #457, the file picker since #458.
+pub const M10_SERVER_FEATURES: Features = Features(
+    Features::TEXT_INPUT | Features::OUTPUT_EVENTS | Features::CLIPBOARD | Features::FILE_PICKER,
+);
 /// What the compositor offers a connection holding `GFX_SHELL`: the M10 set plus the window
 /// list (#237).
 pub const SHELL_SERVER_FEATURES: Features = Features(M10_SERVER_FEATURES.0 | Features::WINDOW_LIST);
@@ -105,6 +107,11 @@ impl Features {
     /// after a paste chord pressed while its surface has keyboard focus; any client may ask.
     /// Without it, key delivery is unchanged and the clipboard is out of reach.
     pub const CLIPBOARD: u64 = 1 << 8;
+    /// File picker (#458): requests `0x0A00..=0x0AFF`, events `0x8A00..=0x8AFF`. An app that
+    /// asks for it may send `PickerOpen` and gets `PickerResult`; the file picker service
+    /// asks for it to get `PickerBegin` and `PickerCancel` and to answer with `PickerDone`.
+    /// Any client may ask; the kernel and the compositor decide who is the picker.
+    pub const FILE_PICKER: u64 = 1 << 9;
 
     /// Bits assigned in protocol 1.x (§5.2).
     pub const KNOWN: u64 = Self::TEXT_INPUT
@@ -115,7 +122,8 @@ impl Features {
         | Self::SUBSURFACES
         | Self::WINDOW_LIST
         | Self::OUTPUT_EVENTS
-        | Self::CLIPBOARD;
+        | Self::CLIPBOARD
+        | Self::FILE_PICKER;
 
     pub const fn bits(self) -> u64 {
         self.0
@@ -170,6 +178,11 @@ pub const OP_ACTIVATE_WINDOW: u16 = 0x0700;
 pub const OP_CLIPBOARD_OFFER: u16 = 0x0900;
 /// `ClipboardOfferData` (`0x0901`): one chunk of the offered text.
 pub const OP_CLIPBOARD_OFFER_DATA: u16 = 0x0901;
+// File picker feature requests (`Features::FILE_PICKER`, #458).
+/// `PickerOpen` (`0x0A00`): an app asks for a picker in a [`picker::PickMode`].
+pub const OP_PICKER_OPEN: u16 = 0x0A00;
+/// `PickerDone` (`0x0A01`): the file picker's answer to `PickerBegin`.
+pub const OP_PICKER_DONE: u16 = 0x0A01;
 
 // Event opcodes (§3.1)
 pub const OP_WELCOME: u16 = 0x8001;
@@ -224,6 +237,13 @@ pub const OP_CLIPBOARD_REQUEST: u16 = 0x8900;
 pub const OP_CLIPBOARD_PASTE: u16 = 0x8901;
 /// `ClipboardData` (`0x8902`): one chunk of pasted text.
 pub const OP_CLIPBOARD_DATA: u16 = 0x8902;
+// File picker feature events (`Features::FILE_PICKER`, #458).
+/// `PickerBegin` (`0x8A00`): to the file picker: show a picker in this mode.
+pub const OP_PICKER_BEGIN: u16 = 0x8A00;
+/// `PickerResult` (`0x8A01`): to the app that asked: how its pick ended.
+pub const OP_PICKER_RESULT: u16 = 0x8A01;
+/// `PickerCancel` (`0x8A02`): to the file picker: the app left; close the picker.
+pub const OP_PICKER_CANCEL: u16 = 0x8A02;
 
 /// Version and feature negotiation (§4).
 pub fn negotiate(
@@ -404,6 +424,8 @@ mod tests_clipboard;
 mod tests_layout;
 #[cfg(test)]
 mod tests_malformed;
+#[cfg(test)]
+mod tests_picker;
 #[cfg(test)]
 mod tests_text;
 #[cfg(test)]

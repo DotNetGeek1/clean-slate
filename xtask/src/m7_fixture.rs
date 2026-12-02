@@ -208,6 +208,12 @@ impl M7FixturePeer {
         }
     }
 
+    /// What the guest has put on the wire so far (#478: a lane that must see nothing sent to a
+    /// destination reads this while the guest still runs).
+    pub fn guest_values(&self) -> GuestValues {
+        self.seen.guest.lock().expect("guest values").clone()
+    }
+
     /// Stops the peer and returns what it served over the whole run.
     pub fn shutdown(self) -> FixtureCounts {
         self.shutdown_with_guest_values().0
@@ -850,7 +856,7 @@ fn build_dns_response(query: &[u8], m9_profile: bool) -> Option<(String, Vec<u8>
     Some((name, response))
 }
 
-fn parse_dns_qname(msg: &[u8], mut offset: usize) -> Option<(String, usize)> {
+pub(crate) fn parse_dns_qname(msg: &[u8], mut offset: usize) -> Option<(String, usize)> {
     let mut name = String::new();
     let mut first = true;
     while offset < msg.len() {

@@ -10,6 +10,7 @@ use clean_slate_graphics::abi::display::{
     DisplayError, DisplayModeInfo, PresentRequest, PresentStatus,
 };
 use clean_slate_graphics::mode::ModeList;
+use clean_slate_graphics::protocol::picker::PickMode;
 use clean_slate_graphics::protocol::DisconnectReason;
 use clean_slate_graphics::raw_input::RawInputRecord;
 use clean_slate_native_abi::{ConnectionId, PortRecvRecord, TransferredCap};
@@ -37,6 +38,17 @@ pub trait PortServer {
         connection: ConnectionId,
         reason: DisconnectReason,
     ) -> Result<(), PortFailure>;
+    /// #458 `PORT_OP_PICK_BEGIN`: has the kernel open a file pick session for the client
+    /// process `requester` in `mode`; returns the pid of the picker the kernel found. A backend
+    /// without the kernel's picker has none: [`PortFailure::Gone`].
+    fn begin_pick(&mut self, requester: u64, mode: PickMode) -> Result<u64, PortFailure> {
+        let _ = (requester, mode);
+        Err(PortFailure::Gone)
+    }
+    /// #458 `PORT_OP_PICK_END`: ends `requester`'s session, if the kernel still has it open.
+    fn end_pick(&mut self, requester: u64) {
+        let _ = requester;
+    }
 }
 
 /// Why a transferred shared buffer could not be mapped.

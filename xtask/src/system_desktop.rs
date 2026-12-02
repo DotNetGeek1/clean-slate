@@ -129,10 +129,10 @@ const NO_DISPLAY: &str =
     "[KERN] boot profile=desktop has no display output; booting base, desktop rows not declared";
 pub(crate) const SETTLED_DESKTOP: &str =
     "[INIT] boot settled running=8 down=0; waiting, no deadline";
-/// The default desktop: ten rows running and the task monitor (#380) and Documents (#415)
-/// idle until the rail asks.
+/// The default desktop: eleven rows running (the file picker, #458, is the eleventh) and the
+/// task monitor (#380) and Documents (#415) idle until the rail asks.
 pub(crate) const SETTLED_TERMINAL_DESKTOP: &str =
-    "[INIT] boot settled running=10 down=0 idle=2; no deadline";
+    "[INIT] boot settled running=11 down=0 idle=2; no deadline";
 const SETTLED_BASE: &str = "[INIT] boot settled running=5 down=0; waiting, no deadline";
 /// What the app writes through its console stream once it starts (#310).
 const APP_CONSOLE_GREETING: &str = "playground: console stream open";
@@ -187,8 +187,8 @@ const DESKTOP_MARKERS: [MarkerStep<'static>; 14] = [
     USAGE_DESKTOP,
 ];
 
-/// [`DESKTOP_MARKERS`] on the default desktop: ten declared rows, the terminal once the app is
-/// ready, and the ten-row settle line. The terminal's shell depends only on storage and the
+/// [`DESKTOP_MARKERS`] on the default desktop: thirteen declared rows, the terminal once the app
+/// is ready, and the settle line with eleven rows running (the file picker, #458, among them). The terminal's shell depends only on storage and the
 /// console service, so it is not ordered against the desktop rows.
 const TERMINAL_DESKTOP_MARKERS: [MarkerStep<'static>; 17] = [
     MarkerStep::Line {
@@ -197,7 +197,7 @@ const TERMINAL_DESKTOP_MARKERS: [MarkerStep<'static>; 17] = [
     },
     MarkerStep::Line {
         prefix: "[KERN] init launched pid=",
-        fields: &[("declared-services=", "12")],
+        fields: &[("declared-services=", "13")],
     },
     MarkerStep::Line {
         prefix: "[INIT] boot profile=",
@@ -550,8 +550,9 @@ fn check_desktop_boot_at(
     let launched = only(output, "[KERN] init launched pid=")?;
     let init_pid = number(launched, "pid")?;
     // The default desktop also declares the task monitor (#380) and Documents (#415),
-    // on-request rows that do not launch at boot.
-    let declared = services.len() + 2 * usize::from(terminal);
+    // on-request rows that do not launch at boot, and the file picker (#458), which this
+    // check does not follow row by row.
+    let declared = services.len() + 3 * usize::from(terminal);
     if number(launched, "declared-services")? != declared as u64 {
         return Err(format!("expected {declared} declared rows: {launched:?}"));
     }
@@ -687,10 +688,11 @@ fn check_desktop_boot_at(
         let count = lines(output).filter(|line| line.contains(prefix)).count();
         // Three graphics grants (the compositor's port and its two clients) and three console
         // grants (the service's port, the app's stream and the serial shell's); the terminal
-        // adds one graphics grant, and the two terminal rows a console grant each.
+        // adds one graphics grant, and the two terminal rows a console grant each; the default
+        // desktop's file picker (#458) adds one graphics grant.
         let want = match (prefix.as_bytes()[1], terminal) {
             (b'G', false) | (b'C', false) => 3,
-            (b'G', true) => 4,
+            (b'G', true) => 5,
             (b'C', true) => 5,
             _ => 1,
         };
@@ -1195,8 +1197,15 @@ pub(crate) fn check_row_gone(
         ready_before = ready_at;
         previous = format!("the new {} was ready", ROW_NAMES[index]);
     }
+    // The default desktop's file picker (#458) is a compositor client this lane does not track
+    // row by row: it ends with the compositor and init starts it again, so its restart is not
+    // counted here.
+    let picker_restart = format!(
+        "[SUP ] restart service={} ",
+        clean_slate_service_fixtures::FILE_PICKER_SERVICE_ID.0
+    );
     let restarts = lines(segment)
-        .filter(|line| line.contains("[SUP ] restart service="))
+        .filter(|line| line.contains("[SUP ] restart service=") && !line.contains(&picker_restart))
         .count();
     if restarts != gone.len() {
         return Err(format!("{restarts} restarts, expected {}", gone.len()));

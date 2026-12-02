@@ -302,25 +302,30 @@ mod tests {
         let mut text = format!(
             "[IPC ] console pid=7: [SHELL] rail power={power}\n\
              [IPC ] console pid=7: [SHELL] stop result=accepted\n\
-             [CON ] pid=1: [INIT] system stop requested action={action} services=10\n"
+             [CON ] pid=1: [INIT] system stop requested action={action} services=11\n"
         );
         for line in expected_stop_lines() {
             text.push_str(&format!("[CON ] pid=1: {line}\n"));
         }
         text.push_str(&format!(
-            "[CON ] pid=1: [INIT] system stopped services=10; {action}\n"
+            "[CON ] pid=1: [INIT] system stopped services=11; {action}\n"
         ));
         text
     }
 
     #[test]
-    fn the_default_desktop_stops_its_ten_boot_rows_last_first_and_audit_before_storage() {
+    fn the_default_desktop_stops_its_eleven_boot_rows_last_first_and_audit_before_storage() {
         let lines = expected_stop_lines();
-        assert_eq!(lines.len(), 10);
-        assert!(lines[0].starts_with("[INIT] stop terminal ok"), "{lines:?}");
+        // #458: the file picker is the last boot row, so it stops first.
+        assert_eq!(lines.len(), 11);
+        assert!(
+            lines[0].starts_with("[INIT] stop file-picker ok"),
+            "{lines:?}"
+        );
+        assert!(lines[1].starts_with("[INIT] stop terminal ok"), "{lines:?}");
         assert!(lines.iter().all(|line| !line.contains("monitor")));
-        assert!(lines[8].starts_with("[INIT] stop audit ok"), "{lines:?}");
-        assert!(lines[9].starts_with("[INIT] stop storage ok"), "{lines:?}");
+        assert!(lines[9].starts_with("[INIT] stop audit ok"), "{lines:?}");
+        assert!(lines[10].starts_with("[INIT] stop storage ok"), "{lines:?}");
     }
 
     #[test]
@@ -368,7 +373,7 @@ mod tests {
         assert!(check_stopped(&missing, RailPower::ShutDown, "power-off").is_err());
         let refused = text.replace("result=accepted", "result=already-stopping");
         assert!(check_stopped(&refused, RailPower::ShutDown, "power-off").is_err());
-        let unfinished = text.replace("system stopped services=10; power-off", "");
+        let unfinished = text.replace("system stopped services=11; power-off", "");
         assert!(check_stopped(&unfinished, RailPower::ShutDown, "power-off").is_err());
     }
 

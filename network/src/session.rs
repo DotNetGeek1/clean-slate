@@ -69,13 +69,23 @@ impl fmt::Display for SessionId {
     }
 }
 
+/// What a session carries, as `NetworkRequest::Open` names it. The values are wire values,
+/// shared with the native ABI's `NET_SOCKET_*` constants (`native-abi/src/net.rs`), and never
+/// change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum SocketKind {
+    /// A UDP session served by the service's own request path: the M7 clients and the kernel
+    /// self-tests open it.
     Udp = 1,
+    /// One TLS request and response (`NET_SOCKET_TLS_EXCHANGE`).
     Tcp = 2,
-    LinuxUdp = 3,
-    LinuxTcp = 4,
+    /// A UDP socket connected to one peer (`NET_SOCKET_DATAGRAM`): native programs open it
+    /// through the runtime, and the Linux personality's UDP sockets use it too.
+    Datagram = 3,
+    /// A plain TCP stream, connected or listening (`NET_SOCKET_STREAM`): native programs open
+    /// it through the runtime, and the Linux personality's TCP sockets use it too.
+    Stream = 4,
 }
 
 impl SocketKind {
@@ -83,14 +93,14 @@ impl SocketKind {
         match raw {
             1 => Some(Self::Udp),
             2 => Some(Self::Tcp),
-            3 => Some(Self::LinuxUdp),
-            4 => Some(Self::LinuxTcp),
+            3 => Some(Self::Datagram),
+            4 => Some(Self::Stream),
             _ => None,
         }
     }
 
     pub const fn is_udp(self) -> bool {
-        matches!(self, Self::Udp | Self::LinuxUdp)
+        matches!(self, Self::Udp | Self::Datagram)
     }
 }
 

@@ -48,6 +48,7 @@ mod system_desktop_faults;
 mod system_desktop_lane;
 mod system_display_lane;
 mod system_documents_lane;
+mod system_isolation_lane;
 mod system_lane;
 mod system_ledger_lane;
 mod system_monitor_lane;
@@ -1486,6 +1487,7 @@ fn run(args: impl IntoIterator<Item = OsString>) -> Result<(), XtaskError> {
         ParsedCommand::TestSystemTerminal => system_terminal_lane::run(),
         ParsedCommand::TestSystemMonitor => system_monitor_lane::run(),
         ParsedCommand::TestSystemLedger => system_ledger_lane::run(),
+        ParsedCommand::TestSystemIsolation => system_isolation_lane::run(),
         ParsedCommand::TestSystemDocuments => system_documents_lane::run(),
         ParsedCommand::TestSystemShutdown => system_shutdown_lane::run(),
         ParsedCommand::TestSystemNativeShell => system_terminal_lane::run_native_shell(),
@@ -3028,7 +3030,8 @@ fn native_build_std(package: &str) -> clean_slate_sdk_build::BuildStd {
         | "clean-slate-playground"
         | "clean-slate-terminal"
         | "clean-slate-documents"
-        | "clean-slate-nsh" => clean_slate_sdk_build::BuildStd::CoreAlloc,
+        | "clean-slate-nsh"
+        | "clean-slate-file-picker" => clean_slate_sdk_build::BuildStd::CoreAlloc,
         _ => clean_slate_sdk_build::BuildStd::Core,
     }
 }
@@ -3047,7 +3050,7 @@ fn build_native(build: clean_slate_sdk_build::NativeBuild<'_>) -> Result<(), Xta
 }
 
 /// The desktop images the system image embeds for its desktop rows.
-const DESKTOP_USERSPACE_BINS: [(&str, &str); 7] = [
+const DESKTOP_USERSPACE_BINS: [(&str, &str); 8] = [
     ("clean-slate-compositor", "clean-slate-compositor-userspace"),
     (
         "clean-slate-desktop-shell",
@@ -3058,6 +3061,10 @@ const DESKTOP_USERSPACE_BINS: [(&str, &str); 7] = [
     ("clean-slate-monitor", "clean-slate-monitor-userspace"),
     ("clean-slate-documents", "clean-slate-documents-userspace"),
     ("clean-slate-nsh", "clean-slate-nsh-userspace"),
+    (
+        "clean-slate-file-picker",
+        "clean-slate-file-picker-userspace",
+    ),
 ];
 
 fn build_desktop_userspace() -> Result<(), XtaskError> {
@@ -5749,6 +5756,7 @@ fn print_help() {
     println!("  test-system-terminal #311 system-test-hooks build with fw_cfg opt/clean-slate/desktop=q1 (the default desktop) on a VirtIO-GPU, COM1 and QMP: init settles with ten rows, the terminal shell holds a console session record and the terminal a front-end one, a closed-loop click focuses the terminal, typed echo hello must come back from the terminal's shell through the console session, the window must change, the serial shell still answers, and clicks on the rail's Playground and Terminal slots switch focus through the shell's window list (#237); then (#358) the hooks build faults the terminal (Ctrl-T), its shell (Ctrl-W) and the console service (Ctrl-X): each time the rows that go come back under their restart policies, the others keep their pids, resources return to the baseline, the terminal's shell hangs up rather than reading the serial line, and echo hello-$$ typed into the window must come back from the new session's shell; then a rail click wakes the playground, which must write through the restarted console service from its unchanged pid after the kernel reissued its record on the new port (#368); transcript and screendumps under target/xtask-artifacts/system-terminal; prints [STT ] test-system-terminal PASS (alias: system-terminal)");
     println!("  test-system-monitor #380 system-test-hooks build with fw_cfg opt/clean-slate/desktop=q1 (the default desktop) on a VirtIO-GPU, COM1 and QMP: init settles with the task monitor idle, a click on the rail's Monitor slot starts it, it passes its launch audit and reports a first snapshot with every row, itself and the network counters; a busy loop the serial shell starts must be the process it names the busiest, its window must change between two captures while shown, and the loop must leave its list once it ends, then a click on the rail's Documents slot starts the Documents app (#415), which must pass its launch audit and report ready; transcript and screendumps under target/xtask-artifacts/system-monitor; prints [SMN ] test-system-monitor PASS (alias: system-monitor)");
     println!("  test-system-ledger  #411 system-test-hooks build with fw_cfg opt/clean-slate/desktop=q1 (the default desktop) on a VirtIO-GPU, COM1 and QMP, booted twice on one disk: in the first boot the serial shell fetches the fixture, has a connect outside its policy refused and writes note.txt, then a click on the rail's Shutdown stops every row and powers off; in the second boot the audit service loads its privacy ledger, the serial shell's ledger nsh must list the fixture destination with one connection, the refused destination and note.txt written and created, and the task monitor, opened from the rail, sorted by PID and clicked on the serial shell's row, must report the same lists and show its Access view with each section title and a known row exactly as the host renders them; transcripts and screendump under target/xtask-artifacts/system-ledger; prints [SLG ] test-system-ledger PASS (alias: system-ledger)");
+    println!("  test-system-isolation #478 the default image (no kernel features) with fw_cfg opt/clean-slate/desktop=q1 (the default desktop) and the fixture peer, booted twice on one disk: in the first boot the serial shell starts the hostile fixture program once per attempt (network, port, home, memory-kernel, memory-peer, handles) with the console only; every step must be refused with a native status, the memory attempts must end by a page fault (Faulted(14), $? 142) while the shell still answers, the audit service must print each refusal under prog=hostile, no audit record of another holder may be lost (#504), the fixture must see no packet for the network attempt's destination, and ledger 0x5400:2 must list the refusals; in the second boot, after QEMU was stopped without warning, ledger 0x5400:2 must list the same refusals; a hostile step that succeeds fails the lane as a finding; transcripts under target/xtask-artifacts/system-isolation; prints [ISO ] test-system-isolation PASS (alias: system-isolation)");
     println!("  test-system-documents #416 system-test-hooks build with fw_cfg opt/clean-slate/desktop=q1 (the default desktop) on a VirtIO-GPU, COM1 and QMP, booted three times on one disk: in the first boot a click on the rail's Documents slot starts the Documents app, which must pass its launch audit (console, graphics, the Documents folder, no network) and list no files; a click on New, two typed lines and Ctrl-S must save Untitled with their byte count and the window must match the host render; the serial shell writes private.txt in home and cat Documents/Untitled must print both lines; in the second boot ls lists private.txt but Documents lists one file, the reopened file must match the host render, and a line typed and not saved must be saved to Untitled.unsaved when a click on the rail's Shutdown stops the system; in the third boot Documents lists both files as the host renders them and the recovery file opens with the draft's byte count; transcripts and screendumps under target/xtask-artifacts/system-documents; prints [SDC ] test-system-documents PASS (alias: system-documents)");
     println!("  test-system-shutdown #375 system-test-hooks build with fw_cfg opt/clean-slate/desktop=q1 (the default desktop) on a VirtIO-GPU, COM1 and QMP, booted twice on one disk: init settles with ten rows and the desktop shell holding the launcher's connect|launch_power right, a screendump shows the rail's Shutdown and Restart items as the host renders them, a click on Shutdown makes init stop every row once, last first, each with [INIT] stop <name> ok, then power off through ACPI S5 so QEMU exits by itself with status 0; then, without -no-reboot, a click on Restart stops every row the same way, the kernel resets the machine and the guest boots again in the same QEMU session to the settled desktop; transcripts and screendumps under target/xtask-artifacts/system-shutdown; prints [SSD ] test-system-shutdown PASS (alias: system-shutdown)");
     println!("  test-system-tablet  #313 system-test-hooks build on a VirtIO-GPU at q1 plus virtio-keyboard-pci and virtio-tablet-pci: the kernel gives both input slots to virtio, single absolute QMP moves to the tablet must settle exactly on their targets, clicks must hit the expected window at that position, a virtio key reaches the app, and the tablet corners map to the output edges; prints [STB ] test-system-tablet PASS (alias: system-tablet)");
@@ -5931,6 +5939,7 @@ enum ParsedCommand {
     TestSystemTerminal,
     TestSystemMonitor,
     TestSystemLedger,
+    TestSystemIsolation,
     TestSystemDocuments,
     TestSystemShutdown,
     TestSystemNativeShell,
@@ -6158,6 +6167,9 @@ fn parse_command(command: Option<&std::ffi::OsStr>) -> ParsedCommand {
         }
         Some(cmd) if cmd == "test-system-ledger" || cmd == "system-ledger" => {
             ParsedCommand::TestSystemLedger
+        }
+        Some(cmd) if cmd == "test-system-isolation" || cmd == "system-isolation" => {
+            ParsedCommand::TestSystemIsolation
         }
         Some(cmd) if cmd == "test-system-documents" || cmd == "system-documents" => {
             ParsedCommand::TestSystemDocuments
@@ -6946,6 +6958,12 @@ mod tests {
             assert_eq!(
                 parse_command(Some(alias.as_ref())),
                 ParsedCommand::TestSystemLedger
+            );
+        }
+        for alias in ["test-system-isolation", "system-isolation"] {
+            assert_eq!(
+                parse_command(Some(alias.as_ref())),
+                ParsedCommand::TestSystemIsolation
             );
         }
         for alias in ["test-system-documents", "system-documents"] {

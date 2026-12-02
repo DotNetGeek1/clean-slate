@@ -47,14 +47,17 @@ use clean_slate_graphics::abi::input::{
 };
 use clean_slate_graphics::limits::SCANOUT_BUFFER_COUNT;
 use clean_slate_graphics::mode::ModeList;
+use clean_slate_graphics::protocol::picker::PickMode;
 use clean_slate_graphics::protocol::DisconnectReason;
 use clean_slate_graphics::raw_input::{RawInputRecord, RAW_INPUT_RECORD_BYTES};
 use clean_slate_native_abi::desktop::{
     ConsoleLine, DesktopLaunchPage, DESKTOP_LAUNCH_ADDRESS, SYSCALL_NR_IPC_SEND,
 };
+use clean_slate_native_abi::picker::{PICK_MODE_OPEN, PICK_MODE_SAVE};
 use clean_slate_native_abi::port::{
-    PORT_OP_BIND_WAKE, PORT_OP_DISCONNECT, PORT_OP_FIND_HANDLE, PORT_OP_POST, PORT_OP_RECV,
-    PORT_OP_REPORT_PASTE, PORT_RECV_NONBLOCK, PORT_ROLE_SERVE,
+    PORT_OP_BIND_WAKE, PORT_OP_DISCONNECT, PORT_OP_FIND_HANDLE, PORT_OP_PICK_BEGIN,
+    PORT_OP_PICK_END, PORT_OP_POST, PORT_OP_RECV, PORT_OP_REPORT_PASTE, PORT_RECV_NONBLOCK,
+    PORT_ROLE_SERVE,
 };
 use clean_slate_native_abi::service_ready::SYSCALL_NR_SERVICE_READY;
 use clean_slate_native_abi::service_stop::{SERVICE_STOP_OP_BIND_WAKE, SYSCALL_NR_SERVICE_STOP};
@@ -165,6 +168,34 @@ impl PortServer for KernelPort {
             0,
         );
         checked(raw).map(|_| ()).map_err(port_failure)
+    }
+
+    fn begin_pick(&mut self, requester: u64, mode: PickMode) -> Result<u64, PortFailure> {
+        let mode = match mode {
+            PickMode::Open => PICK_MODE_OPEN,
+            PickMode::Save => PICK_MODE_SAVE,
+        };
+        let raw = syscall(
+            SYSCALL_NR_SERVICE_PORT,
+            PORT_OP_PICK_BEGIN,
+            self.serve,
+            requester,
+            mode,
+            0,
+        );
+        checked(raw).map_err(port_failure)
+    }
+
+    fn end_pick(&mut self, requester: u64) {
+        // `EPIPE` (the grant already ended the session) needs nothing more.
+        syscall(
+            SYSCALL_NR_SERVICE_PORT,
+            PORT_OP_PICK_END,
+            self.serve,
+            requester,
+            0,
+            0,
+        );
     }
 }
 
@@ -641,6 +672,9 @@ pub extern "C" fn _start() -> ! {
                 console(&boot, &clipboard::report_failed_line(status));
             }
         });
+        // Each pick for the lanes (#458): who asked, who served, how it ended. The kernel
+        // recorded the session and writes the grant's own audit and ledger records.
+        compositor.drain_picks(&mut |line| console(&boot, &diag::picker_line(line)));
         // The kernel registered the graphics port before this process ran. The first
         // submitted present is the display presenting, which is after `[COMP] started`.
         if !reported_ready && iteration.presented.is_some() {

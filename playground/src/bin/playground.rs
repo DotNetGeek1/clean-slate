@@ -7,7 +7,8 @@
 //! changed what the panel shows. The stop notice (#374) ends it.
 //!
 //! Authority is exactly the `Graphics{GFX_CONNECT}` and `Console{CONSOLE_CONNECT}`
-//! capabilities its manifest row grants plus the buffers this process allocates. There is no framebuffer, display or input access.
+//! capabilities its manifest row grants plus the buffers this process allocates, and (#458)
+//! the one file the system's picker hands it when the person picks one. There is no framebuffer, display or input access.
 
 #![no_std]
 #![no_main]
@@ -186,6 +187,17 @@ fn run(boot: &PlaygroundBootstrap, session: &mut Session, tier: QualityTier) {
                 },
             };
             outcome = session.handle(&event, &mut client);
+            // #458: a file the system's picker handed over (Ctrl+O, Ctrl+S).
+            if let Some(picked) = clean_slate_runtime::picker::outcome(&event) {
+                console(
+                    boot,
+                    &clean_slate_playground::pick::use_pick(
+                        &mut Kernel,
+                        &picked,
+                        clean_slate_runtime::picker::verified_file,
+                    ),
+                );
+            }
             if !session.is_running() {
                 continue;
             }

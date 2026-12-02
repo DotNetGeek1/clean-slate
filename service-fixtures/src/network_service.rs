@@ -375,7 +375,7 @@ where
         caller: TrustedCaller,
         peer: SocketAddrV4,
     ) -> Result<SessionId, NetworkResponse> {
-        let session = self.alloc_session(caller, SocketKind::LinuxTcp)?;
+        let session = self.alloc_session(caller, SocketKind::Stream)?;
         self.sessions[session.index() as usize].connected_dest = Some(peer);
         Ok(session)
     }
@@ -443,8 +443,8 @@ where
                     return Ok(());
                 };
                 let transport = match self.sessions[index].kind {
-                    SocketKind::Udp | SocketKind::LinuxUdp => NetTransport::Udp,
-                    SocketKind::Tcp | SocketKind::LinuxTcp => NetTransport::Tcp,
+                    SocketKind::Udp | SocketKind::Datagram => NetTransport::Udp,
+                    SocketKind::Tcp | SocketKind::Stream => NetTransport::Tcp,
                 };
                 NetworkTarget::Destination { transport, dest }
             }
@@ -685,7 +685,7 @@ mod tests {
                 other => panic!("open: {other:?}"),
             }
         };
-        let udp = open(&mut service, shell, SocketKind::LinuxUdp);
+        let udp = open(&mut service, shell, SocketKind::Datagram);
         let elsewhere = SocketAddrV4::new(Ipv4Addr::new([10, 77, 0, 50]), 53);
         let connect = NetworkRequest::Connect {
             session: udp,
@@ -716,7 +716,7 @@ mod tests {
         let (response, _) = service.handle_request(shell, to_resolver, &[], &mut out);
         assert_eq!(response, NetworkResponse::Connect);
 
-        let tcp = open(&mut service, shell, SocketKind::LinuxTcp);
+        let tcp = open(&mut service, shell, SocketKind::Stream);
         let web = NetworkRequest::Connect {
             session: tcp,
             dest: elsewhere,
@@ -726,7 +726,7 @@ mod tests {
         // A caller the kernel did not attribute to an app opens nothing.
         let stray = TrustedCaller::new(31, crate::APP_UNATTRIBUTED, 1);
         let open_udp = NetworkRequest::Open {
-            kind: SocketKind::LinuxUdp,
+            kind: SocketKind::Datagram,
         };
         assert_eq!(
             service.authorize_request(&stray, &open_udp),

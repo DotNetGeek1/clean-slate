@@ -224,6 +224,8 @@ mod tests {
             home_directory_id: u64::MAX,
             state_handle: NO_APP_STATE,
             state_directory_id: NO_APP_STATE,
+            apps_handle: u64::MAX,
+            apps_directory_id: u64::MAX,
         }));
         run(page, |launch: &DesktopLaunchPage| {
             assert_eq!(launch.graphics_resource_id, 5);

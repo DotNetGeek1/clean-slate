@@ -18,6 +18,7 @@ pub mod lifecycle;
 pub mod memory;
 pub mod net;
 pub mod object;
+pub mod picker;
 pub mod power;
 pub mod shared_buffer;
 

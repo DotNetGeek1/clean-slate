@@ -435,7 +435,8 @@ at most one page of the request and send it as one `write_socket` call
 (`syscall::linux::write::write_socket_gathered`); socket fds have no console, file or
 pipe write projection. Before #255 `writev` lacked this branch and returned `EBADF`, so
 BusyBox `wget`'s request (musl stdio flushes with `writev`) never left the guest. UDP/TCP I/O is brokered through M7
-`NetworkRequest` frames with at most one in-flight `request_id` per socket row;
+`NetworkRequest` frames on the network service's `Datagram` and `Stream` session kinds, the
+same ones native programs open (#440), with at most one in-flight `request_id` per socket row;
 blocking uses `block_linux_syscall` wait keys `0x53 << 56 | index << 32 | generation`.
 
 Launch: `grant_linux_network_capabilities` from `launch_linux_process_from_spec`

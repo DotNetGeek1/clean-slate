@@ -16,6 +16,7 @@ pub(crate) mod control;
 #[cfg(clean_slate_desktop)]
 pub(crate) mod desktop_image;
 pub(crate) mod display_syscall;
+pub(crate) mod file_picker;
 pub(crate) mod grants;
 pub(crate) mod input_syscall;
 pub(crate) mod instance_generation;
