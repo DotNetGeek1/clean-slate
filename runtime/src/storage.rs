@@ -816,6 +816,8 @@ mod tests {
             home_directory_id: NO_HOME,
             state_handle: NO_APP_STATE,
             state_directory_id: NO_APP_STATE,
+            apps_handle: u64::MAX,
+            apps_directory_id: u64::MAX,
         };
         assert_eq!(app_state(&page), None);
         // A page naming anything but an app state directory gives no handle.

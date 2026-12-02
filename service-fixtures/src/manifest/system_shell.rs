@@ -17,7 +17,8 @@ pub const NATIVE_SHELL_MEMORY_PAGES: u64 = 768;
 /// it does not wait for the network. Its system and network commands use the native network
 /// client under the serial shell's network policy, the launcher (`apps`, `start`) and the
 /// resource snapshot (`ps`, `mem`), and it starts programs from the kernel's table (#389).
-/// `ledger` reads the privacy ledger (#411) with `Grant::LedgerReader`.
+/// `ledger` reads the privacy ledger (#411) with `Grant::LedgerReader`. `app install`, `app
+/// list` and `app remove` work in the apps folder (#447) with `Grant::AppInstaller`.
 pub const SYSTEM_SHELL_SPEC: ServiceSpec = ServiceSpec {
     id: SYSTEM_SHELL_SERVICE_ID,
     image: ServiceImage::NativeShell,
@@ -31,6 +32,7 @@ pub const SYSTEM_SHELL_SPEC: ServiceSpec = ServiceSpec {
         Grant::SystemObserver,
         Grant::HomeDirectory,
         Grant::LedgerReader,
+        Grant::AppInstaller,
     ],
     restart: SHELL_RESTART,
     depends_on: &[STORAGE_SERVICE_ID, CONSOLE_SERVICE_ID],
