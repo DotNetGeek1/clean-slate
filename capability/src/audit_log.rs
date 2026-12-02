@@ -29,9 +29,16 @@ pub const AUDIT_LEDGER_BUDGET: usize = 32;
 /// at once (#504 H-3), in a lane of their own charged to the kernel: no other record pushes
 /// them out, and they push out no other record. The kernel keeps at most
 /// `MAX_NATIVE_CHILDREN` (6) programs alive at once, each with one launch record and no end
-/// record while it lives, so this lane never has to push out a live program's launch record,
-/// nor the end of a program whose launch a reader has (see `launch_victim`); ended programs'
-/// unread pairs go first, the recording row's own before another row's (#523).
+/// record while it lives. So at most 6 unread records here are live programs' launches and at
+/// most 6 are ends of programs whose launch a reader has (those alive at its last read): with
+/// 12 + 1 below this budget, the lane never pushes out either while it holds an ended
+/// program's unread pair (see `launch_victim`).
+///
+/// Which pair goes (#523): the recording row's own oldest while it has one; otherwise the
+/// oldest pair of the row holding the most unread pairs. So a row's churn pays with its own
+/// ended programs, and a row's started-and-ended program loses its records to another row's
+/// recording only when the recording row holds no pair of its own and no row holds more pairs
+/// than the losing row. A quiet row with one pair keeps it while any row holds two.
 pub const AUDIT_LAUNCH_BUDGET: usize = 32;
 
 /// The share of a principal's budget in a lane its row's own instance keeps for itself
@@ -199,6 +206,14 @@ pub struct BoundedAuditLog<const N: usize> {
 /// note leaves its run's gap naming no holder; it never widens or merges another note, so a
 /// loss is never put on a holder that did not lose it, and the counts, which come from the
 /// sequences and not the notes, stay exact.
+///
+/// The property assumes few principals losing records at once (#524 review L-2): a principal
+/// recording with no note of its own, among principals holding one note each, drops the oldest
+/// note of all. A principal is an app row, shared by every process the row spawned or forked;
+/// a process of no row (one the kernel launched outside the manifest, a fork of such a
+/// process) and a pid already forgotten (records about it written after its release) are each
+/// their own principal. With 32 or more of those losing records between two reads, an earlier
+/// loss can still reach the reader naming no holder; it is never put on another holder.
 pub const LOSS_NOTES: usize = 32;
 
 /// Unread records pushed out, sequences `first..=last`, all of them `holder`'s, charged to
@@ -574,9 +589,10 @@ impl<const N: usize> BoundedAuditLog<N> {
     /// of `row` (#504 H-3, #523), in this order:
     ///
     /// 1. the oldest record the reader has;
-    /// 2. the oldest unread launch of an ended program (its end is held too) of `row`, then of
-    ///    any row: [`Self::evict_launch`] takes its end with it, so the reader learns of neither
-    ///    and nothing it was told is left without its end;
+    /// 2. the oldest unread launch of an ended program (its end is held too) of `row`, else of
+    ///    the row holding the most such pairs (#523 review L-1): [`Self::evict_launch`] takes
+    ///    its end with it, so the reader learns of neither and nothing it was told is left
+    ///    without its end;
     /// 3. the oldest end whose launch is gone, of `row`, then of any row: since unread pairs go
     ///    together, the reader was handed that launch, and the end is what tells it the program
     ///    is gone;
@@ -608,9 +624,37 @@ impl<const N: usize> BoundedAuditLog<N> {
             event.kind == AuditKind::Revoke && !held(AuditKind::Grant, event.subject)
         };
         let of_row = |index: usize| self.charges[index].row == row;
-        launches()
-            .find(|&index| of_row(index) && ended_launch(index))
-            .or_else(|| launches().find(|&index| ended_launch(index)))
+        // The unread pairs, oldest first: at most the lane's records.
+        let mut pairs = [0usize; AUDIT_LAUNCH_BUDGET];
+        let mut pair_count = 0;
+        for index in launches().filter(|&index| ended_launch(index)) {
+            if pair_count < pairs.len() {
+                pairs[pair_count] = index;
+                pair_count += 1;
+            }
+        }
+        let pairs = &pairs[..pair_count];
+        let pairs_of = |row: u64| {
+            pairs
+                .iter()
+                .filter(|&&index| self.charges[index].row == row)
+                .count()
+        };
+        // The recording row's oldest pair; else (#523 review L-1) the oldest pair of the row
+        // holding the most, the oldest such row's on a tie, so a row with fewer pairs pays only
+        // when no row holds more.
+        let mut busiest: Option<(usize, usize)> = None;
+        for &index in pairs {
+            let held = pairs_of(self.charges[index].row);
+            if busiest.is_none_or(|(_, most)| held > most) {
+                busiest = Some((index, held));
+            }
+        }
+        pairs
+            .iter()
+            .copied()
+            .find(|&index| of_row(index))
+            .or(busiest.map(|(index, _)| index))
             .or_else(|| launches().find(|&index| of_row(index) && lone_end(index)))
             .or_else(|| launches().find(|&index| lone_end(index)))
             .unwrap_or(first)
@@ -840,6 +884,9 @@ impl<const N: usize> BoundedAuditLog<N> {
     /// The note a full set of notes drops (#524): the oldest of the principal holding the most
     /// notes, counting the one `recording` is about to take; a tie goes to `recording`, else to
     /// the principal whose oldest note is oldest. Notes are kept oldest first.
+    ///
+    /// Costs O(`LOSS_NOTES`²) comparisons (about a thousand), and only when a loss needs a new
+    /// note while all are taken (#524 review N-2).
     fn busiest_principals_oldest_note(&self, recording: u64) -> usize {
         let notes = &self.loss_notes[..self.loss_note_count];
         let held = |principal: u64| {
@@ -2250,6 +2297,70 @@ mod tests {
         let records = read_all(&log);
         let held = records.iter().filter(|e| e.kind != AuditKind::Lost).count() as u64;
         assert_eq!(held + log.dropped(), log.next_sequence() - 1);
+    }
+
+    /// #523 review L-1: at a full lane, a row with live children and its own ended pairs, and a
+    /// third row starting its first program: the pair taken is the busy row's, never the quiet
+    /// row's single pair, which is the oldest.
+    #[test]
+    fn a_full_launch_lane_takes_from_the_row_holding_the_most_pairs() {
+        let (quiet, churning, newcomer) = (0x5304, 0x5400, 0x5305);
+        let mut log = BoundedAuditLog::<256>::new();
+        let mut record = |pid, end, row| {
+            let Recorded::Stored(sequence) =
+                log.record_event_as(launch_record(pid, end), Charge::launch(row))
+            else {
+                panic!()
+            };
+            sequence
+        };
+        let quiet_pair = [record(900, false, quiet), record(900, true, quiet)];
+        for pid in 100..106 {
+            record(pid, false, churning);
+        }
+        for pid in 200..212 {
+            record(pid, false, churning);
+            record(pid, true, churning);
+        }
+        assert_eq!(log.tally(0).held[LAUNCH] as usize, AUDIT_LAUNCH_BUDGET);
+        let mut churning_pairs = 12;
+        // The churning row's pairs pay, one per new launch, while it holds two or more.
+        let mut pid = 300;
+        while churning_pairs >= 2 {
+            log.record_event_as(launch_record(pid, false), Charge::launch(newcomer));
+            churning_pairs -= 1;
+            pid += 1;
+            for sequence in quiet_pair {
+                assert!(log.get(sequence).is_some(), "the quiet row's pair is kept");
+            }
+        }
+        // Live launches are never taken while a pair is held.
+        for pid in 100..106 {
+            assert!(log.held().iter().any(|e| e.subject == HolderId(pid)));
+        }
+    }
+
+    /// #523 review N-1: a launch-lane record is charged to the kernel's budget but its holder
+    /// is the program it is about, so a lost run of one program's launch and end names that
+    /// program to the reader; the note is kept for that.
+    #[test]
+    fn a_lost_launch_pair_names_its_program() {
+        let mut log = BoundedAuditLog::<256>::new();
+        log.record_event_as(
+            launch_record(7, false).with_program(2),
+            Charge::launch(0x5400),
+        );
+        log.record_event_as(
+            launch_record(7, true).with_program(2),
+            Charge::launch(0x5400),
+        );
+        for pid in 100..(100 + AUDIT_LAUNCH_BUDGET as u64 - 2) {
+            log.record_event_as(launch_record(pid, false), Charge::launch(0x5304));
+        }
+        log.record_event_as(launch_record(500, false), Charge::launch(0x5305));
+        let mut buf = [AuditEvent::EMPTY; 1];
+        log.read_from(1, &mut buf);
+        assert_eq!(buf[0], AuditEvent::lost_by(1, 2, HolderId(7), 2));
     }
 
     /// #504 H-4: a full ring with the reader stalled: an attacker one below a busy service
