@@ -549,6 +549,7 @@ fn pastes_the_app_received_are_shown_when_there_are_any() {
         bytes: 2048,
         first: wall(NOW - S),
         last: wall(NOW),
+        closed: false,
     };
     let pastes = [LedgerRow::Paste(row).encode(), end(1)];
     sys.server_answer_frames(&[&none, &none, &none, &pastes, &none]);
@@ -572,6 +573,13 @@ fn pastes_the_app_received_are_shown_when_there_are_any() {
     };
     let cells = access_cells(Line::Paste(&from_program), Some(NOW));
     assert_eq!(cells[0].as_str(), "  from app 0x5400:2");
+    // #525: one it made under a name the program table no longer gives the number says so.
+    let closed = PasteRow {
+        closed: true,
+        ..from_program
+    };
+    let cells = access_cells(Line::Paste(&closed), Some(NOW));
+    assert_eq!(cells[0].as_str(), "  from app 0x5400:2 (closed)");
     assert!(render::access_footer_text(&access)
         .as_str()
         .starts_with("0 files  0 network  0 refused  1 pastes"));
@@ -610,4 +618,45 @@ fn an_unanswered_ledger_says_why() {
     refresh_access(&mut sys, &mut access);
     assert_eq!(access.state(), AccessState::NoApp);
     assert!(sys.server_answered().is_empty());
+}
+
+/// #525: a closed summary of a spawned program is its own line, labelled closed, beside the
+/// live one; a closed summary the ledger has no name for is labelled closed too.
+#[test]
+fn a_closed_program_summary_is_its_own_line_labelled_closed() {
+    let program = app_with_program(SHELL, 2);
+    let mut access = Access::new(subject());
+    access.begin(Some(NOW));
+    let app = |closed, refusals| AppRow {
+        app: program,
+        refusals,
+        closed,
+        ..AppRow::default()
+    };
+    access.push_listed(LedgerRow::Program(ProgramRow {
+        closed: true,
+        ..ProgramRow::new(program, b"a")
+    }));
+    access.push_listed(LedgerRow::App(app(true, 1)));
+    access.push_listed(LedgerRow::Program(ProgramRow::new(program, b"hostile")));
+    access.push_listed(LedgerRow::App(app(false, 2)));
+    access.push_listed(LedgerRow::App(app(true, 3)));
+    let labels: Vec<std::string::String> = access
+        .programs()
+        .iter()
+        .map(|(row, name)| {
+            let mut label = std::string::String::new();
+            clean_slate_runtime::ledger::write_program_label("nsh", name, &mut label).unwrap();
+            assert_eq!(row.closed, name.closed);
+            label
+        })
+        .collect();
+    assert_eq!(
+        labels,
+        [
+            "nsh > a (closed)",
+            "nsh > hostile",
+            "nsh > program 2 (closed)"
+        ]
+    );
 }
