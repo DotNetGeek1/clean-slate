@@ -929,3 +929,26 @@ fn version_1_2_3_and_4_headers_decode_and_others_do_not() {
         );
     }
 }
+
+/// #525 review NIT-2: a paste entry's name tag always has bit 0 set; a block with a tag that
+/// does not, or with a tag on a row's source, is not one the index writes.
+#[test]
+fn a_paste_entry_with_a_tag_the_index_never_writes_is_refused() {
+    use clean_slate_native_abi::spawn::app_with_program;
+    let program = app_with_program(SHELL, 2);
+    let mut index = LedgerIndex::new();
+    index.apply(&paste(program, TERMINAL, 12, 10), 0, 1);
+    let summary = *index.app(TERMINAL).unwrap();
+    let mut pastes = [0u8; LEDGER_PASTE_BLOCK_BYTES];
+    summary.encode_pastes(&mut pastes);
+    let tag_at = PASTES_AT + 24;
+    assert_eq!(get(&pastes, tag_at), name_tag(b"hostile"));
+    let mut back = AppSummary::for_app(TERMINAL);
+    assert!(back.decode_pastes(&pastes));
+    let mut even = pastes;
+    put(&mut even, tag_at, name_tag(b"hostile") & !1);
+    assert!(!back.decode_pastes(&even));
+    let mut on_a_row = pastes;
+    put(&mut on_a_row, PASTES_AT, SHELL);
+    assert!(!back.decode_pastes(&on_a_row));
+}

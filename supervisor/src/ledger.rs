@@ -294,6 +294,13 @@ impl PasteEntry {
 /// names, chosen by their publishers) are not checked against: a publisher could make two of
 /// its own packages share a tag, never a tag of another publisher's name without a second
 /// preimage.
+///
+/// The tag is unkeyed, so an outsider could search offline for a name whose tag collides with
+/// another's (about 2^63 work). That would matter only if a program number passed from one
+/// name to an unrelated one: installed programs' numbers are never reused on a store (#447
+/// allocates them from a persistent high-water mark), so the remaining case is a built-in
+/// program renamed between images. A keyed tag is the stronger fix if numbers ever become
+/// reusable.
 pub fn name_tag(name: &[u8]) -> u64 {
     use sha2::{Digest, Sha256};
     if name.is_empty() {
@@ -483,12 +490,13 @@ impl AppSummary {
         if count > LEDGER_PASTES_PER_APP || (self.app == 0 && count > 0) {
             return false;
         }
-        // Only a spawned program's source has a name.
-        let named_row = (0..count).any(|index| {
+        // Only a spawned program's source has a name, and a name's tag has bit 0 set.
+        let malformed = (0..count).any(|index| {
             let at = &bytes[PASTES_AT + index * PASTE_BYTES..][..PASTE_BYTES];
-            get(at, 24) != 0 && app_program(get(at, 0)) == 0
+            let tag = get(at, 24);
+            tag != 0 && (app_program(get(at, 0)) == 0 || tag & 1 == 0)
         });
-        if named_row {
+        if malformed {
             return false;
         }
         for index in 0..count {
@@ -505,15 +513,6 @@ impl AppSummary {
         self.paste_count = count;
         self.pastes_rolled = get(bytes, 8);
         true
-    }
-
-    /// Gives each paste entry of an index from before version 4, which kept no source name,
-    /// the name the program table gives its source now (#525), as that index's program
-    /// summaries are taken to be named.
-    pub fn name_pastes_from_the_table(&mut self) {
-        for paste in &mut self.pastes[..self.paste_count] {
-            paste.source_name = name_tag(table_name(paste.source));
-        }
     }
 
     pub fn files(&self) -> &[FileEntry] {
@@ -869,6 +868,24 @@ impl LedgerIndex {
         if let Some(slot) = renamed {
             self.apps[slot].closed = true;
             self.dirty |= 1 << slot;
+        }
+    }
+
+    /// Names each paste entry of an index from before version 4, which kept no source name
+    /// (#525): with the name the index's own summary of the source keeps, when it has one,
+    /// else the name the program table gives the source now. [`crate::ledger_store`] calls it
+    /// once the whole index is loaded, before [`Self::close_all_renamed`].
+    pub fn name_old_pastes(&mut self) {
+        for slot in 0..self.app_count {
+            for entry in 0..self.apps[slot].paste_count {
+                let source = self.apps[slot].pastes[entry].source;
+                let name = self.apps[..self.app_count]
+                    .iter()
+                    .find(|summary| summary.app == source)
+                    .map_or_else(|| table_name(source), AppSummary::program_name);
+                let tag = name_tag(name);
+                self.apps[slot].pastes[entry].source_name = tag;
+            }
         }
     }
 

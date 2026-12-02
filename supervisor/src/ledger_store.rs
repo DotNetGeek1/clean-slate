@@ -261,16 +261,16 @@ fn load<S: Syscalls>(
                 index.clear();
                 return Ok(None);
             }
-            if version != LEDGER_INDEX_VERSION {
-                // Paste entries kept no source name before version 4 (#525).
-                summary.name_pastes_from_the_table();
-            }
         }
         index.load_slot(slot, summary);
     }
     if !index.is_compact() || index.apps().len() as u64 != header.app_count {
         index.clear();
         return Ok(None);
+    }
+    if version != LEDGER_INDEX_VERSION {
+        // Paste entries kept no source name before version 4 (#525).
+        index.name_old_pastes();
     }
     index.apps_rolled = header.apps_rolled;
     index.unfiled = header.unfiled;

@@ -624,7 +624,10 @@ impl<const N: usize> BoundedAuditLog<N> {
             event.kind == AuditKind::Revoke && !held(AuditKind::Grant, event.subject)
         };
         let of_row = |index: usize| self.charges[index].row == row;
-        // The unread pairs, oldest first: at most the lane's records.
+        // The unread pairs, oldest first: at most the lane's records. Finding them checks each
+        // launch-lane record's partner over the held records, O(len²) at a full lane (about
+        // 32 * 256 checks with the kernel's ring), paid only when the launch lane is full; the
+        // per-row counts after it are O(pairs²).
         let mut pairs = [0usize; AUDIT_LAUNCH_BUDGET];
         let mut pair_count = 0;
         for index in launches().filter(|&index| ended_launch(index)) {
