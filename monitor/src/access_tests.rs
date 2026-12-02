@@ -549,6 +549,7 @@ fn pastes_the_app_received_are_shown_when_there_are_any() {
         bytes: 2048,
         first: wall(NOW - S),
         last: wall(NOW),
+        closed: false,
     };
     let pastes = [LedgerRow::Paste(row).encode(), end(1)];
     sys.server_answer_frames(&[&none, &none, &none, &pastes, &none]);
@@ -572,6 +573,13 @@ fn pastes_the_app_received_are_shown_when_there_are_any() {
     };
     let cells = access_cells(Line::Paste(&from_program), Some(NOW));
     assert_eq!(cells[0].as_str(), "  from app 0x5400:2");
+    // #525: one it made under a name the program table no longer gives the number says so.
+    let closed = PasteRow {
+        closed: true,
+        ..from_program
+    };
+    let cells = access_cells(Line::Paste(&closed), Some(NOW));
+    assert_eq!(cells[0].as_str(), "  from app 0x5400:2 (closed)");
     assert!(render::access_footer_text(&access)
         .as_str()
         .starts_with("0 files  0 network  0 refused  1 pastes"));

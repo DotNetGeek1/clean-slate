@@ -180,6 +180,7 @@ const EMPTY_PASTE: PasteRow = PasteRow {
     bytes: 0,
     first: SEEN_NONE,
     last: SEEN_NONE,
+    closed: false,
 };
 const EMPTY_END: PageEnd = PageEnd {
     status: clean_slate_native_abi::ledger::LedgerStatus::Ok,

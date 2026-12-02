@@ -261,6 +261,10 @@ fn load<S: Syscalls>(
                 index.clear();
                 return Ok(None);
             }
+            if version != LEDGER_INDEX_VERSION {
+                // Paste entries kept no source name before version 4 (#525).
+                summary.name_pastes_from_the_table();
+            }
         }
         index.load_slot(slot, summary);
     }
@@ -272,6 +276,9 @@ fn load<S: Syscalls>(
     index.unfiled = header.unfiled;
     // Loading marked nothing to write.
     index.take_dirty();
+    // #525: a summary whose program the table names differently now is closed at once, and
+    // that is written with the next write.
+    index.close_all_renamed();
     Ok(Some((
         ChainPosition {
             segment: header.segment,

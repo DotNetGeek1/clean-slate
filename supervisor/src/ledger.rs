@@ -35,7 +35,11 @@
 //! summary keeps everything filed under the old name, takes nothing more, and takes a slot like
 //! any app: it rolls off when it is the app seen longest ago, counted in
 //! [`LedgerIndex::apps_rolled`]. [`LedgerIndex::app`] answers with live summaries only; the
-//! ledger port lists closed ones flagged as such. An index rebuilt from the chain cannot tell
+//! ledger port lists closed ones flagged as such. A summary whose name the table no longer
+//! gives is closed as soon as the index is loaded. Pastes from a program are filed by their
+//! source and the program's name when it made them ([`PasteEntry::source_name`]), so a
+//! receiving app's pastes from a number under an earlier name stay in their own entry, named
+//! and flagged closed, apart from those made under the current name. An index rebuilt from the chain cannot tell
 //! the images apart (records carry the number alone), so it files the chain's activity of a
 //! number under the name the table gives it now.
 //!
@@ -46,7 +50,9 @@
 //! [`LEDGER_PASTE_BLOCK_BYTES`]-byte paste block. Version 3 (#478) keeps that layout and adds
 //! the program name to the block's head, in bytes versions 1 and 2 leave zero, and the
 //! unfiled refusal count to the header. Version 4 (#525) adds the closed mark to the block's
-//! head, in a byte earlier versions leave zero; the version changes so that an image from
+//! head, and each paste entry's source name tag (paste entry bytes 24..32), in bytes earlier
+//! versions leave zero; an earlier index's paste entries take the name the table gives their
+//! source at open; the version changes so that an image from
 //! before it, which would take a closed summary for a live one, rebuilds its index from the
 //! chain instead of reading it. A version 1 index (app blocks alone), a version 2 and a
 //! version 3 one still open as they are, with no pastes for version 1, every block a row's
@@ -239,6 +245,11 @@ pub struct PasteEntry {
     pub count: u64,
     /// Bytes pasted, summed.
     pub bytes: u64,
+    /// The source program's name when these pastes came from it, as [`name_tag`] (#525): a
+    /// program number the table later gives another name starts a new entry, so pastes are
+    /// never filed under, or named after, a program that did not make them. 0 for a source
+    /// with no program name (a row, or a number the table does not have).
+    pub source_name: u64,
     pub first: Stamp,
     pub last: Stamp,
 }
@@ -253,11 +264,18 @@ const EMPTY_PASTE: PasteEntry = PasteEntry {
     source: 0,
     count: 0,
     bytes: 0,
+    source_name: 0,
     first: Stamp::ZERO,
     last: Stamp::ZERO,
 };
 
 impl PasteEntry {
+    /// Whether the pastes came from the source program under a name the program table no
+    /// longer gives its number (#525).
+    pub fn is_closed(&self) -> bool {
+        self.source_name != name_tag(table_name(self.source))
+    }
+
     pub fn row(&self) -> PasteRow {
         PasteRow {
             source: self.source,
@@ -265,8 +283,26 @@ impl PasteEntry {
             bytes: self.bytes,
             first: self.first.seen(),
             last: self.last.seen(),
+            closed: self.is_closed(),
         }
     }
+}
+
+/// A program name as a paste entry keeps it (#525): 0 for no name, else the first eight bytes
+/// of the name's SHA-256 with the low bit set. Two different names share a tag only by a
+/// SHA-256 collision in 63 bits, which the program table's own names (and, from #446, package
+/// names, chosen by their publishers) are not checked against: a publisher could make two of
+/// its own packages share a tag, never a tag of another publisher's name without a second
+/// preimage.
+pub fn name_tag(name: &[u8]) -> u64 {
+    use sha2::{Digest, Sha256};
+    if name.is_empty() {
+        return 0;
+    }
+    let hash = Sha256::digest(name);
+    let mut word = [0u8; 8];
+    word.copy_from_slice(&hash[..8]);
+    u64::from_le_bytes(word) | 1
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -424,7 +460,7 @@ impl AppSummary {
     /// | --- | --- |
     /// | 0 | entries (u8) |
     /// | 8 | `pastes_rolled` |
-    /// | 32 | entries of 80 bytes: 0 source app, 8 count, 16 bytes, 32 first, 56 last |
+    /// | 32 | entries of 80 bytes: 0 source app, 8 count, 16 bytes, 24 the source's name tag ([`PasteEntry::source_name`], version 4; zero before), 32 first, 56 last |
     pub fn encode_pastes(&self, out: &mut [u8; LEDGER_PASTE_BLOCK_BYTES]) {
         out.fill(0);
         out[0] = self.paste_count as u8;
@@ -434,6 +470,7 @@ impl AppSummary {
             put(at, 0, paste.source);
             put(at, 8, paste.count);
             put(at, 16, paste.bytes);
+            put(at, 24, paste.source_name);
             paste.first.encode(&mut at[32..56]);
             paste.last.encode(&mut at[56..80]);
         }
@@ -446,12 +483,21 @@ impl AppSummary {
         if count > LEDGER_PASTES_PER_APP || (self.app == 0 && count > 0) {
             return false;
         }
+        // Only a spawned program's source has a name.
+        let named_row = (0..count).any(|index| {
+            let at = &bytes[PASTES_AT + index * PASTE_BYTES..][..PASTE_BYTES];
+            get(at, 24) != 0 && app_program(get(at, 0)) == 0
+        });
+        if named_row {
+            return false;
+        }
         for index in 0..count {
             let at = &bytes[PASTES_AT + index * PASTE_BYTES..][..PASTE_BYTES];
             self.pastes[index] = PasteEntry {
                 source: get(at, 0),
                 count: get(at, 8),
                 bytes: get(at, 16),
+                source_name: get(at, 24),
                 first: Stamp::decode(&at[32..56]),
                 last: Stamp::decode(&at[56..80]),
             };
@@ -459,6 +505,15 @@ impl AppSummary {
         self.paste_count = count;
         self.pastes_rolled = get(bytes, 8);
         true
+    }
+
+    /// Gives each paste entry of an index from before version 4, which kept no source name,
+    /// the name the program table gives its source now (#525), as that index's program
+    /// summaries are taken to be named.
+    pub fn name_pastes_from_the_table(&mut self) {
+        for paste in &mut self.pastes[..self.paste_count] {
+            paste.source_name = name_tag(table_name(paste.source));
+        }
     }
 
     pub fn files(&self) -> &[FileEntry] {
@@ -802,6 +857,29 @@ impl LedgerIndex {
             .all(|(slot, summary)| (slot < self.app_count) == (summary.app != 0))
     }
 
+    /// Closes `app`'s live summary when the program table names its number differently now
+    /// (#525), as its next activity would. [`crate::ledger_store`] calls it for every summary
+    /// once an index is loaded, so the listing and the paste entries naming the program agree
+    /// from the start.
+    pub fn close_renamed(&mut self, app: u64) {
+        let name = table_name(app);
+        let renamed = self.apps().iter().position(|summary| {
+            summary.app == app && !summary.closed && summary.program_name() != name
+        });
+        if let Some(slot) = renamed {
+            self.apps[slot].closed = true;
+            self.dirty |= 1 << slot;
+        }
+    }
+
+    /// [`Self::close_renamed`] for every app in the index.
+    pub fn close_all_renamed(&mut self) {
+        for slot in 0..self.app_count {
+            let app = self.apps[slot].app;
+            self.close_renamed(app);
+        }
+    }
+
     /// The summary new activity of `app` goes in (#525): its live summary while that names the
     /// program as the program table does now. When the table names the number differently (a
     /// later image gave it to another program), the live summary is closed, keeping what was
@@ -1129,20 +1207,26 @@ impl LedgerIndex {
         }
     }
 
-    /// A paste the destination app (`access.app`) received (#507).
+    /// A paste the destination app (`access.app`) received (#507). It is filed by its source
+    /// and the source program's name as the table gives it now (#525): pastes from a number
+    /// under an earlier name stay in their own entry, and the source's own summary under that
+    /// name is closed.
     fn add_paste(&mut self, access: &AccessRecord, at: Stamp) {
         let Some((source, detail)) = access.as_paste() else {
             return;
         };
+        self.close_renamed(source);
+        let source_name = name_tag(table_name(source));
         let summary = self.summary_for(access.app);
         summary.touch(at);
         let entry = upsert(
             &mut summary.pastes,
             &mut summary.paste_count,
             &mut summary.pastes_rolled,
-            |entry| entry.source == source,
+            |entry| entry.source == source && entry.source_name == source_name,
             || PasteEntry {
                 source,
+                source_name,
                 first: at,
                 ..EMPTY_PASTE
             },
@@ -1207,7 +1291,7 @@ fn net_policy_refusal(event: &[u8; AUDIT_EVENT_SIZE_BYTES]) -> Option<(u64, Refu
 
 /// The name the program table gives `app`'s program (#478), cut to [`PROGRAM_NAME_MAX`]; empty
 /// for a row's own app and for a number the table does not have.
-fn table_name(app: u64) -> &'static [u8] {
+pub fn table_name(app: u64) -> &'static [u8] {
     let program = app_program(app);
     match (program != 0).then(|| program_by_id(program)).flatten() {
         Some(entry) => {

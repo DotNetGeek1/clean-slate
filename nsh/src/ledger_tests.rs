@@ -248,6 +248,7 @@ fn ledger_app_shows_the_pastes_it_received() {
         bytes: 42,
         first: wall(WALL_NS),
         last: wall(WALL_NS + 1_000_000_000),
+        closed: false,
     };
     let from_nowhere = PasteRow {
         source: 0,
@@ -255,6 +256,7 @@ fn ledger_app_shows_the_pastes_it_received() {
         bytes: 16_384,
         first: wall(WALL_NS),
         last: wall(WALL_NS),
+        closed: false,
     };
     let pastes = [
         LedgerRow::Paste(from_nowhere).encode(),
@@ -302,6 +304,7 @@ fn a_paste_from_a_spawned_program_names_its_row_and_program() {
         bytes: 5,
         first: wall(WALL_NS),
         last: wall(WALL_NS),
+        closed: false,
     };
     let pastes = [
         LedgerRow::Program(ProgramRow::new(hostile, b"hostile")).encode(),
@@ -740,4 +743,45 @@ fn listed_app(row: &LedgerRow) -> AppRow {
         LedgerRow::App(app) => *app,
         other => panic!("{other:?}"),
     }
+}
+
+/// #525 review M-1: a paste a program made under a name the program table no longer gives its
+/// number is shown under that name, marked closed, apart from its pastes under the new name.
+#[test]
+fn a_paste_from_a_renamed_program_is_shown_under_its_old_name() {
+    use clean_slate_native_abi::ledger::ProgramRow;
+    use clean_slate_native_abi::spawn::app_with_program;
+    let program = app_with_program(SHELL, 2);
+    let paste = |bytes, closed| PasteRow {
+        source: program,
+        count: 1,
+        bytes,
+        first: wall(WALL_NS),
+        last: wall(WALL_NS + bytes),
+        closed,
+    };
+    let rows = [
+        LedgerRow::Program(ProgramRow {
+            closed: true,
+            ..ProgramRow::new(program, b"a")
+        }),
+        LedgerRow::Paste(paste(3, true)),
+        LedgerRow::Program(ProgramRow::new(program, b"hostile")),
+        LedgerRow::Paste(paste(5, false)),
+    ];
+    let mut names = Names::new(None);
+    names.add(SHELL, "nsh");
+    crate::ledger::add_programs(&mut names, &rows);
+    let end = PageEnd {
+        matching: 2,
+        ..PageEnd::default()
+    };
+    let text = crate::ledger::format_pastes(&rows, &end, &names);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 3, "{text}");
+    assert!(lines[1].contains("from nsh > hostile (0x5400:2)"), "{text}");
+    assert!(
+        lines[2].contains("from nsh > a (closed) (0x5400:2)"),
+        "{text}"
+    );
 }

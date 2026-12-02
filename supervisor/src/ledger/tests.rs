@@ -411,6 +411,12 @@ pub(crate) fn renamed_index(program: u64, old: &[u8]) -> LedgerIndex {
     index
 }
 
+/// Names the source of `app`'s paste entry `entry` `name`, as an earlier image would have.
+pub(crate) fn set_paste_source_name(index: &mut LedgerIndex, app: u64, entry: usize, name: &[u8]) {
+    let slot = index.apps().iter().position(|s| s.app == app).unwrap();
+    index.apps[slot].pastes[entry].source_name = name_tag(name);
+}
+
 /// #525 acceptance: an index holds a summary for program N named `a`; the program table now
 /// names N `hostile`. New activity of N is shown under `hostile`, the old stays under `a`.
 #[test]

@@ -25,7 +25,7 @@
 //! | [`FileRow`] | 2 | 1 modes, 2 flags, 3 name length, 4 first boot, 6 last boot, 8 count (u32), 12 object, 20 first ns, 28 last ns, 36 name (28 bytes) |
 //! | [`DestinationRow`] | 3 | 1 transport, 2 flags, 3 name length, 4 first boot, 6 last boot, 8 connections closed (lookups for a name), 12 first connections, 16 destination, 24 first ns, 32 last ns, 40 bytes in (u64) and 48 bytes out, or for a name 40 the name (24 bytes) |
 //! | [`RefusalRow`] | 4 | 1 class, 2 flags, 3 outcome tag, 4 first boot, 6 last boot, 8 count (u32), 12 target, 20 first ns, 28 last ns, 36 error code, 37 file mode, 40 rights (u32) |
-//! | [`PasteRow`] | 5 | 2 flags, 4 first boot, 6 last boot, 8 pastes (u32), 12 source app, 20 first ns, 28 last ns, 36 bytes (u64) |
+//! | [`PasteRow`] | 5 | 2 flags (bit 7 [`LEDGER_FLAG_CLOSED`]), 4 first boot, 6 last boot, 8 pastes (u32), 12 source app, 20 first ns, 28 last ns, 36 bytes (u64) |
 //! | [`ProgramRow`] | 6 | 1 name length, 2 flags (bit 7 [`LEDGER_FLAG_CLOSED`]), 8 app, 16 name (32 bytes) |
 //! | [`PageEnd`] | 0x7f | 1 status, 4 next cursor (u32, 0 = no more), 8 rows matching (u32), 16 rows rolled off (u64) |
 //!
@@ -49,7 +49,10 @@
 //! activity stays under the old name and nothing more is filed into it. An apps listing lists a
 //! closed summary too, its [`ProgramRow`] (with the old name) and its [`AppRow`] both flagged
 //! [`LEDGER_FLAG_CLOSED`], so a reader never takes it for the live summary of that app word,
-//! which may be listed beside it. The other queries answer for the live summary only. A closed
+//! which may be listed beside it. A pastes answer keeps pastes from a program number under each
+//! name apart: a [`PasteRow`] of pastes made under a name the table no longer gives the number,
+//! and the [`ProgramRow`] before it with that name (when the ledger still has it), are flagged
+//! [`LEDGER_FLAG_CLOSED`]. The other queries answer for the live summary only. A closed
 //! summary rolls off like any other app, the one seen longest ago first; when the table gives
 //! the number its old name back, the closed summary of that name is opened again.
 
@@ -349,6 +352,10 @@ pub struct PasteRow {
     pub bytes: u64,
     pub first: Seen,
     pub last: Seen,
+    /// Pastes from a spawned program under a name the program table no longer gives its number
+    /// ([`LEDGER_FLAG_CLOSED`], #525); the [`ProgramRow`] before it, when the ledger still
+    /// has that name, gives it.
+    pub closed: bool,
 }
 
 /// The end of one page.
@@ -480,6 +487,9 @@ impl LedgerRow {
                 f[8..12].copy_from_slice(&row.count.to_le_bytes());
                 f[12..20].copy_from_slice(&row.source.to_le_bytes());
                 f[36..44].copy_from_slice(&row.bytes.to_le_bytes());
+                if row.closed {
+                    flags |= LEDGER_FLAG_CLOSED;
+                }
             }
             Self::End(end) => {
                 f[0] = TAG_END;
@@ -588,6 +598,7 @@ impl LedgerRow {
                     bytes: u64_at(f, 36),
                     first,
                     last,
+                    closed: flags & LEDGER_FLAG_CLOSED != 0,
                 })
             }
             TAG_END => Self::End(PageEnd {
@@ -735,6 +746,13 @@ mod tests {
                 bytes: 16_384 * 3,
                 first: seen(1, 1, true),
                 last: seen(2, 9, false),
+                closed: false,
+            }),
+            LedgerRow::Paste(PasteRow {
+                source: 0x2_0000_5400,
+                count: 1,
+                closed: true,
+                ..PasteRow::default()
             }),
             LedgerRow::End(PageEnd {
                 status: LedgerStatus::NoSuchApp,
