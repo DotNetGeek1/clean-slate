@@ -41,7 +41,7 @@ use crate::qmp::image::Screenshot;
 use crate::qmp::{InputAction, MouseButton, QCode};
 use crate::system_boot::{
     desktop_qemu_args_for, desktop_qemu_args_with, ensure_data_disk, field, number,
-    start_shell_fixture_peer, system_vm_config, DesktopProfile,
+    start_shell_fixture_peer, system_vm_config, DesktopProfile, DiskImage,
 };
 use crate::system_desktop::{whole_line, GIVE_UP_LINES, SETTLED_TERMINAL_DESKTOP};
 use crate::system_desktop_faults::Session;
@@ -1163,10 +1163,120 @@ pub(crate) fn run() -> Result<(), XtaskError> {
 // 6. **Redirect a program** (#401): `hello rd > h1` sends hello's output to the file, not the
 //    terminal (no `[CON ]` line of hello's), `cat h1` shows it, and after `hello rd >> h1`,
 //    `wc h1` counts two lines.
-// 7. **Reboot** on the same disk: a new shell (it says `home=on`) answers `cat n2` with the
-//    old shell's `file-<pid>`, read back from the store.
+// 7. **Install** (#447): the lane put a package, `hello.csapp`, in home before the first boot
+//    (formatting the disk on the host as the storage service would). `app install hello.csapp
+//    --allow Console` installs it as program 0x8000 and `app list` shows it.
+// 8. **Reboot** on the same disk: a new shell (it says `home=on`) answers `cat n2` with the
+//    old shell's `file-<pid>`, read back from the store; `app list` still shows the installed
+//    package; `app remove hello` removes it, the audit service prints the delete records of
+//    its record and package (the apps folder is ledgered), and `app list` is empty.
 
 const NATIVE_ARTIFACTS: &str = "system-native-shell";
+
+/// #447: the package the lane installs, `hello.csapp` in home: `hello` 1.2.3 asking for the
+/// console, with a small image that is never started (starting a package is #446).
+fn lane_package() -> Result<Vec<u8>, XtaskError> {
+    use clean_slate_package::{encode, GrantId, LoadSpec, ManifestSpec, Segment, Version};
+    let image: Vec<u8> = (0..0x200u32).map(|index| index as u8).collect();
+    encode(
+        &ManifestSpec {
+            name: "hello",
+            version: Version {
+                major: 1,
+                minor: 2,
+                patch: 3,
+            },
+            has_window: false,
+            heap_pages: 16,
+            grants: &[GrantId::Console],
+        },
+        &LoadSpec {
+            load_base: 0x0000_4000_0000_0000,
+            entry_offset: 0,
+            stack_pages: 4,
+            segments: &[Segment {
+                offset_from_base: 0,
+                file_offset: 0,
+                filesz: 0x200,
+                memsz: 0x1000,
+                flags: clean_slate_package::SEGMENT_R | clean_slate_package::SEGMENT_X,
+            }],
+        },
+        &image,
+    )
+    .map_err(|error| XtaskError::Validation(format!("lane package: {error:?}")))
+}
+
+/// #447: formats the lane's blank disk on the host, as the storage service formats a blank
+/// disk, makes the fixed folders as it does when it starts, and puts [`lane_package`] in home
+/// as `hello.csapp`, the way a person or `fetch` puts a file there.
+fn seed_package_disk(disk: &std::path::Path) -> Result<(), XtaskError> {
+    use clean_slate_native_abi::directory::HOME_DIRECTORY_ID;
+    use clean_slate_store::service::{ensure_folder_directories, resolve_folder_directory};
+    let failed = |what: &str, error: clean_slate_store::StoreError| {
+        XtaskError::Validation(format!("seeding {}: {what}: {error:?}", disk.display()))
+    };
+    let bytes = lane_package()?;
+    let device = DiskImage::open_with(disk, false)?;
+    let mut store =
+        clean_slate_store::ObjectStore::format(device).map_err(|error| failed("format", error))?;
+    ensure_folder_directories(&mut store).map_err(|error| failed("fixed folders", error))?;
+    let home = resolve_folder_directory(&store, HOME_DIRECTORY_ID).ok_or_else(|| {
+        XtaskError::Validation(format!("seeding {}: no home folder", disk.display()))
+    })?;
+    let file = store
+        .create_file(home, "hello.csapp")
+        .map_err(|error| failed("create", error))?;
+    store
+        .write_object_at(file, "hello.csapp", 0, &bytes)
+        .map_err(|error| failed("write", error))?;
+    store.commit().map_err(|error| failed("commit", error))?;
+    Ok(())
+}
+
+/// #447: what `app list` prints for the installed package.
+const APP_LISTED: &str = "hello  1.2.3  program 0x8000  allowed: Console  denied: none";
+
+/// #447: install the seeded package and list it, on the first boot.
+const APP_INSTALL_STEP: [(&str, &str); 2] = [
+    (
+        "app install hello.csapp --allow Console",
+        "installed hello as program 0x8000",
+    ),
+    ("app list", APP_LISTED),
+];
+
+/// #447: after the reboot: still installed, then removed.
+const APP_REMOVE_STEP: [(&str, &str); 3] = [
+    ("app list", APP_LISTED),
+    ("app remove hello", "removed hello"),
+    ("app list", "no apps installed"),
+];
+
+/// #447: the audit service printed `delete file` records of two store ids (the install record
+/// and the package) by the shell `remover`, attributed to the terminal shell's row.
+fn check_remove_records(segment: &str, remover: u64) -> Result<(), String> {
+    let app = format!("app={:#x}", TERMINAL_SHELL);
+    let remover = remover.to_string();
+    let mut deleted: Vec<u64> = lines(segment)
+        .filter_map(|line| line.split_once("[ADT ] #").map(|(_, record)| record))
+        .filter_map(file_record)
+        .filter(|&(actor, mode, object, record_app)| {
+            actor == remover && mode == "delete" && object >= 1 << 63 && record_app == app
+        })
+        .map(|record| record.2)
+        .collect();
+    deleted.sort_unstable();
+    deleted.dedup();
+    if deleted.len() >= 2 {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} `delete file` record(s) by pid={remover} {app}, expected the record's and the package's",
+            deleted.len()
+        ))
+    }
+}
 const NATIVE_SERIAL_LOG: &str = "system-native-shell/serial.log";
 const NATIVE_REBOOT_SERIAL_LOG: &str = "system-native-shell/serial-reboot.log";
 /// #509: the two boots on a disk written before home and Documents were folders.
@@ -1664,6 +1774,11 @@ fn run_native_on(disk: &std::path::Path, fixture_port: u16) -> Result<(), XtaskE
         }
     }
 
+    println!("\n[STT ] step: install the package in home and list it (#447)");
+    for (line, answer) in APP_INSTALL_STEP {
+        lane.type_line(line, line, answer)?;
+    }
+
     let transcript = lane.session.transcript();
     if let Err(reason) = check_native_whole(&transcript) {
         return lane.session.fail(format!("whole transcript: {reason}"));
@@ -1700,6 +1815,18 @@ fn run_native_on(disk: &std::path::Path, fixture_port: u16) -> Result<(), XtaskE
         "\n[STT ] native shell pid={} read back pid={writer}'s files after the reboot",
         rows.shell_pid
     );
+    println!("\n[STT ] step: the package is still installed; remove it (#447)");
+    let remove_from = lane.session.offset();
+    for (line, answer) in APP_REMOVE_STEP {
+        lane.type_line(line, line, answer)?;
+    }
+    lane.session.mark_at(remove_from);
+    let remover = rows.shell_pid;
+    lane.session
+        .wait("remove records", STEP_TIMEOUT, &mut |segment| {
+            check_remove_records(segment, remover)
+        })?;
+    println!("\n[STT ] the audit service printed the removal's delete records for pid={remover}");
     lane.session.finish()?;
     Ok(())
 }
@@ -1714,6 +1841,7 @@ pub(crate) fn run_native_shell() -> Result<(), XtaskError> {
         std::fs::remove_file(&disk)?;
     }
     ensure_data_disk(&disk)?;
+    seed_package_disk(&disk)?;
     let peer = start_shell_fixture_peer()?;
     let result = run_native_on(&disk, peer.port()).and_then(|()| run_native_migration(peer.port()));
     peer.shutdown();
