@@ -1391,6 +1391,7 @@ fn the_installer_grant_is_the_native_shells_and_needs_the_object_service() {
         ServiceImage::Terminal,
         ServiceImage::Monitor,
         ServiceImage::Documents,
+        ServiceImage::FilePicker,
         ServiceImage::SpawnProbe,
     ] {
         assert!(
@@ -1452,7 +1453,7 @@ fn every_name_the_system_shows_is_reserved_for_apps() {
     }
     // Every image: `position` has no `_` arm, so a new image does not compile until it has a
     // place in `IMAGES`, and the check below runs on it.
-    const IMAGES: [ServiceImage; 19] = [
+    const IMAGES: [ServiceImage; 20] = [
         ServiceImage::Storage,
         ServiceImage::Network,
         ServiceImage::ImmediateExit,
@@ -1472,6 +1473,7 @@ fn every_name_the_system_shows_is_reserved_for_apps() {
         ServiceImage::Documents,
         ServiceImage::SpawnProbe,
         ServiceImage::NativeShell,
+        ServiceImage::FilePicker,
     ];
     const fn position(image: ServiceImage) -> usize {
         match image {
@@ -1494,6 +1496,7 @@ fn every_name_the_system_shows_is_reserved_for_apps() {
             ServiceImage::Documents => 16,
             ServiceImage::SpawnProbe => 17,
             ServiceImage::NativeShell => 18,
+            ServiceImage::FilePicker => 19,
         }
     }
     for (index, image) in IMAGES.into_iter().enumerate() {
