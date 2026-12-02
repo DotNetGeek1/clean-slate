@@ -1128,7 +1128,7 @@ mod tests {
     #[test]
     fn extra_shell_authority_fails() {
         for (from, to) in [
-            ("tmp-objects=1", "tmp-objects=5"),
+            ("tmp-objects=2", "tmp-objects=5"),
             ("console-input=0 matches", "console-input=1 matches"),
             ("object-service=0 network=0", "object-service=0 network=1"),
             ("net-client=1 ", "net-client=0 "),
