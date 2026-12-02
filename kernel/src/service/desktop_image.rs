@@ -22,16 +22,17 @@ use clean_slate_service_fixtures::init_bootstrap::DESKTOP_MODE_FRAMEBUFFER;
 use clean_slate_service_fixtures::manifest::{Grant, ServiceSpec, DIRECTORY_GRANTS};
 pub(crate) use clean_slate_service_fixtures::{
     COMPOSITOR_SERVICE_ID, DESKTOP_SHELL_SERVICE_ID as SHELL_SERVICE_ID, DOCUMENTS_SERVICE_ID,
-    MONITOR_SERVICE_ID, PLAYGROUND_SERVICE_ID, TERMINAL_SERVICE_ID, TERMINAL_SHELL_SERVICE_ID,
+    FILE_PICKER_SERVICE_ID, MONITOR_SERVICE_ID, PLAYGROUND_SERVICE_ID, TERMINAL_SERVICE_ID,
+    TERMINAL_SHELL_SERVICE_ID,
 };
 use clean_slate_service_lifecycle::ServiceId;
 
 /// The compositor's service port: one connection per holder, the shell plus the four apps
-/// (playground, terminal, task monitor and Documents).
+/// (playground, terminal, task monitor and Documents) and the file picker (#458).
 pub(crate) const COMPOSITOR_PORT_PARAMS: PortParams = PortParams {
     event_depth: CLIENT_EVENT_QUEUE_DEPTH as u16,
     request_depth: SERVER_REQUEST_QUEUE_DEPTH as u16,
-    max_connections: 5,
+    max_connections: 6,
     max_outstanding: MAX_OUTSTANDING_REQUESTS_PER_CLIENT as u16,
     max_connections_per_holder: 1,
 };
@@ -53,6 +54,8 @@ pub(crate) enum DesktopRole {
     /// terminal's shell row, which runs BusyBox unless the row says
     /// `ServiceImage::NativeShell`, so [`Self::for_spec`] picks it from the row, not the id.
     NativeShell,
+    /// The #458 file picker: a graphics client with the home grant, started at boot.
+    FilePicker,
 }
 
 impl DesktopRole {
@@ -65,6 +68,7 @@ impl DesktopRole {
             Self::Monitor => MONITOR_SERVICE_ID,
             Self::Documents => DOCUMENTS_SERVICE_ID,
             Self::NativeShell => TERMINAL_SHELL_SERVICE_ID,
+            Self::FilePicker => FILE_PICKER_SERVICE_ID,
         }
     }
 
@@ -85,6 +89,7 @@ impl DesktopRole {
             id if id == TERMINAL_SERVICE_ID.0 => Some(Self::Terminal),
             id if id == MONITOR_SERVICE_ID.0 => Some(Self::Monitor),
             id if id == DOCUMENTS_SERVICE_ID.0 => Some(Self::Documents),
+            id if id == FILE_PICKER_SERVICE_ID.0 => Some(Self::FilePicker),
             _ => None,
         }
     }
@@ -98,7 +103,8 @@ impl DesktopRole {
             | Self::Terminal
             | Self::Monitor
             | Self::Documents
-            | Self::NativeShell => 32,
+            | Self::NativeShell
+            | Self::FilePicker => 32,
         }
     }
 }

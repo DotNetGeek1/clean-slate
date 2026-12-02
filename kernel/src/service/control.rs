@@ -2666,20 +2666,20 @@ mod tests {
     }
 
     #[test]
-    fn registry_holds_twelve_services_and_refuses_the_thirteenth() {
-        assert_eq!(SERVICE_REGISTRY_CAPACITY, 12);
+    fn registry_holds_thirteen_services_and_refuses_the_fourteenth() {
+        assert_eq!(SERVICE_REGISTRY_CAPACITY, 13);
         let mut controller = ServiceLifecycleController::new();
-        for id in 1..=12 {
+        for id in 1..=13 {
             controller
                 .declare_service(ServiceId(id))
                 .expect("declare within capacity");
         }
         assert_eq!(
-            controller.declare_service(ServiceId(13)),
+            controller.declare_service(ServiceId(14)),
             Err("service registry capacity exceeded")
         );
-        assert!(controller.find_service(ServiceId(13)).is_none());
-        for id in 1..=12 {
+        assert!(controller.find_service(ServiceId(14)).is_none());
+        for id in 1..=13 {
             assert!(controller.find_service(ServiceId(id)).is_some());
         }
         assert_eq!(

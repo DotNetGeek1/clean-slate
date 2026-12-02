@@ -145,6 +145,17 @@
 //! | 21..24 | — | static padding |
 //! | 24..64 | — | `len` bytes of text, the rest zero (`ReservedBitsSet`) |
 //!
+//! ## `PickerOpen` (`0x0A00`, `FILE_PICKER`, object must be 0, #458)
+//!
+//! | Off | W | Field |
+//! |---|---|---|
+//! | 12 | 1 | `mode` u8: 1 open, 2 save; anything else is `MalformedFrame` |
+//! | 13..64 | — | static padding: the app names no folder, file or name |
+//!
+//! ## `PickerDone` (`0x0A01`, `FILE_PICKER`, object must be 0, #458)
+//!
+//! The pick outcome, laid out as in `PickerResult`.
+//!
 //! # Events
 //!
 //! ## `Welcome` (`0x8001`, object must be 0)
@@ -356,6 +367,26 @@
 //!
 //! Laid out as `ClipboardOfferData`; a range past `MAX_CLIPBOARD_BYTES` or serial 0 is
 //! `MalformedFrame`.
+//!
+//! ## `PickerBegin` (`0x8A00`, `FILE_PICKER`, object must be 0, #458)
+//!
+//! Laid out as `PickerOpen`.
+//!
+//! ## `PickerResult` (`0x8A01`, `FILE_PICKER`, object must be 0, #458)
+//!
+//! | Off | W | Field |
+//! |---|---|---|
+//! | 12 | 1 | `status` u8: 1 picked, 2 cancelled, 3 busy, 4 unavailable, 5 failed (else `MalformedFrame`) |
+//! | 13 | 1 | picked: `writable` (0 or 1); otherwise 0 |
+//! | 14 | 1 | picked: name length, 1..=`PICKED_NAME_MAX`; otherwise 0 |
+//! | 15 | — | static padding |
+//! | 16 | 8 | picked: the handle in the app's table (nonzero); otherwise 0 |
+//! | 24 | 8 | picked: the file's store id (nonzero); otherwise 0 |
+//! | 32..64 | — | picked: the name (UTF-8, no `/`, no control character), the rest zero; otherwise 0 |
+//!
+//! ## `PickerCancel` (`0x8A02`, `FILE_PICKER`, object must be 0, #458)
+//!
+//! 12..64 static padding.
 //!
 //! Empty-body events (`BufferRegistered`, `BufferReleased`, `BufferUnregistered`, `SurfaceCreated`,
 //! `WindowCreated`, `CloseRequested`, `KeyboardFocus`, `InputReset`): 12..64 static padding; see §3.1 for object rules.

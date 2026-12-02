@@ -841,6 +841,10 @@ fn main() {
             ("monitor_userspace.bin", "clean-slate-monitor-userspace"),
             ("documents_userspace.bin", "clean-slate-documents-userspace"),
             ("nsh_userspace.bin", "clean-slate-nsh-userspace"),
+            (
+                "file_picker_userspace.bin",
+                "clean-slate-file-picker-userspace",
+            ),
         ] {
             embed_userspace_image(raw_name, bin_name, true);
         }
@@ -1095,6 +1099,9 @@ fn userspace_embed_recipe(bin_name: &str) -> (&'static str, &'static str) {
             ("clean-slate-documents", "core,alloc,compiler_builtins")
         }
         "clean-slate-nsh-userspace" => ("clean-slate-nsh", "core,alloc,compiler_builtins"),
+        "clean-slate-file-picker-userspace" => {
+            ("clean-slate-file-picker", "core,alloc,compiler_builtins")
+        }
         _ => panic!("unexpected userspace bin {bin_name}"),
     }
 }
@@ -1193,6 +1200,9 @@ fn embed_userspace_image(raw_name: &str, bin_name: &str, record_entry_offset: bo
             "monitor_userspace.bin" => ("monitor_userspace_entry.rs", "MONITOR_USERSPACE"),
             "documents_userspace.bin" => ("documents_userspace_entry.rs", "DOCUMENTS_USERSPACE"),
             "nsh_userspace.bin" => ("nsh_userspace_entry.rs", "NSH_USERSPACE"),
+            "file_picker_userspace.bin" => {
+                ("file_picker_userspace_entry.rs", "FILE_PICKER_USERSPACE")
+            }
             _ => panic!("unexpected userspace image {raw_name}"),
         };
         let generated = out_dir.join(generated_file);
@@ -1229,6 +1239,7 @@ fn emits_image_base(prefix: &str) -> bool {
             | "MONITOR_USERSPACE"
             | "DOCUMENTS_USERSPACE"
             | "NSH_USERSPACE"
+            | "FILE_PICKER_USERSPACE"
     )
 }
 
@@ -1303,7 +1314,8 @@ fn userspace_map_base(raw_name: &str) -> u64 {
         | "terminal_userspace.bin"
         | "monitor_userspace.bin"
         | "documents_userspace.bin"
-        | "nsh_userspace.bin" => clean_slate_native_abi::desktop::DESKTOP_IMAGE_BASE,
+        | "nsh_userspace.bin"
+        | "file_picker_userspace.bin" => clean_slate_native_abi::desktop::DESKTOP_IMAGE_BASE,
         _ => USERSPACE_IMAGE_LOAD_BASE,
     }
 }

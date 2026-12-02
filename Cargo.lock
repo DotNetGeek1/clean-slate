@@ -190,6 +190,19 @@ name = "clean-slate-elf"
 version = "0.0.1"
 
 [[package]]
+name = "clean-slate-file-picker"
+version = "0.0.1"
+dependencies = [
+ "clean-slate-capability",
+ "clean-slate-graphics",
+ "clean-slate-native-abi",
+ "clean-slate-raster",
+ "clean-slate-runtime",
+ "clean-slate-sdk-build",
+ "clean-slate-ui",
+]
+
+[[package]]
 name = "clean-slate-graphics"
 version = "0.0.1"
 

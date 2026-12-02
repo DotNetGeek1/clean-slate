@@ -24,7 +24,9 @@
 
 use clean_slate_graphics::geometry::{Rect, Scale120};
 use clean_slate_graphics::ids::{ClientBufferId, Serial, SurfaceId, WindowId};
+use clean_slate_graphics::input::{KeyState, KeyUsage, Modifiers};
 use clean_slate_graphics::pixel::{BufferLayout, ColorSpace, PixelFormat};
+use clean_slate_graphics::protocol::picker::PickMode;
 use clean_slate_graphics::protocol::request::REGION_RECTS_PER_FRAME;
 use clean_slate_graphics::protocol::{
     Event, Features, ProtocolError, ProtocolVersion, Request, PROTOCOL_MAJOR, PROTOCOL_MINOR,
@@ -163,6 +165,19 @@ const fn style_for(tier: QualityTier) -> Style<'static> {
     Style::new(&CLEAN_SLATE_DARK, tier)
 }
 
+/// #458: Ctrl+O asks for a file to open, Ctrl+S for a file to save; the system's picker
+/// answers with `PickerResult`, which the binary handles. The app holds no storage grant.
+pub fn picker_chord(usage: KeyUsage, state: KeyState, modifiers: Modifiers) -> Option<PickMode> {
+    if state != KeyState::Pressed || !modifiers.contains(Modifiers::CTRL) {
+        return None;
+    }
+    match usage {
+        KeyUsage(0x12) => Some(PickMode::Open),
+        KeyUsage(0x16) => Some(PickMode::Save),
+        _ => None,
+    }
+}
+
 fn point(x: Fixed24_8, y: Fixed24_8) -> Point {
     Point {
         x: x.0 >> 8,
@@ -234,7 +249,8 @@ impl Session {
                 major: PROTOCOL_MAJOR,
                 minor: PROTOCOL_MINOR,
             },
-            features: Features(Features::TEXT_INPUT),
+            // #458: the file picker, asked for with Ctrl+O (open) and Ctrl+S (save).
+            features: Features(Features::TEXT_INPUT | Features::FILE_PICKER),
         };
         self.phase = Phase::Hello;
         self.send(host, &hello, None)
@@ -407,7 +423,16 @@ impl Session {
                 state,
                 modifiers,
                 ..
-            } => self.app.key(usage, state, modifiers),
+            } => {
+                if let Some(mode) = picker_chord(usage, state, modifiers) {
+                    if let Outcome::Exit(reason) =
+                        self.send(host, &Request::PickerOpen { mode }, None)
+                    {
+                        return Outcome::Exit(reason);
+                    }
+                }
+                self.app.key(usage, state, modifiers)
+            }
             Event::Text { text, .. } => self.app.text_input(text.as_str()),
             Event::KeyRepeat { usage, .. } => self.app.key_repeat(usage),
             Event::ModifiersChanged { modifiers } => self.app.modifiers_changed(modifiers),

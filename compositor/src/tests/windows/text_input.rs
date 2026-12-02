@@ -83,7 +83,9 @@ fn welcome_offers_text_input_when_asked() {
         matches!(
             inbox.events.as_slice(),
             [(_, Event::Welcome { features, .. })]
-                if *features == Features(TEXT.0 | Features::OUTPUT_EVENTS | Features::CLIPBOARD)
+                if *features == Features(
+                    TEXT.0 | Features::OUTPUT_EVENTS | Features::CLIPBOARD | Features::FILE_PICKER
+                )
         ),
         "{inbox:?}"
     );

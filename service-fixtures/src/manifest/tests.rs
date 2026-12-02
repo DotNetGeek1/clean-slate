@@ -6,9 +6,10 @@ use crate::init_bootstrap::{DESKTOP_MODE_FRAMEBUFFER, DESKTOP_MODE_VIRTIO_GPU};
 use crate::STORAGE_SERVICE_MODE_PERSISTENCE;
 use crate::{
     AUDIT_SERVICE_ID, COMPOSITOR_SERVICE_ID, CONSOLE_SERVICE_ID, DESKTOP_SHELL_SERVICE_ID,
-    DOCUMENTS_SERVICE_ID, MONITOR_SERVICE_ID, NETWORK_SERVICE_ID, NETWORK_SERVICE_MODE_ACCEPTANCE,
-    PLAYGROUND_SERVICE_ID, STORAGE_SERVICE_ID, STORAGE_SERVICE_MODE_OBJECT_SERVICE,
-    SYSTEM_SHELL_SERVICE_ID, TERMINAL_SERVICE_ID, TERMINAL_SHELL_SERVICE_ID,
+    DOCUMENTS_SERVICE_ID, FILE_PICKER_SERVICE_ID, MONITOR_SERVICE_ID, NETWORK_SERVICE_ID,
+    NETWORK_SERVICE_MODE_ACCEPTANCE, PLAYGROUND_SERVICE_ID, STORAGE_SERVICE_ID,
+    STORAGE_SERVICE_MODE_OBJECT_SERVICE, SYSTEM_SHELL_SERVICE_ID, TERMINAL_SERVICE_ID,
+    TERMINAL_SHELL_SERVICE_ID,
 };
 use clean_slate_capability::{HOLDER_SLOT_QUOTA, MAX_SLOT_ALLOWANCE};
 use clean_slate_graphics::limits::MAX_REGISTERED_BUFFERS;
@@ -102,6 +103,7 @@ fn the_native_apps_have_a_heap_and_nothing_else_does() {
             SYSTEM_SHELL_SERVICE_ID,
             TERMINAL_SHELL_SERVICE_ID,
             DOCUMENTS_SERVICE_ID,
+            FILE_PICKER_SERVICE_ID,
         ]
         .contains(&spec.id);
         if app {
@@ -636,7 +638,7 @@ fn the_terminal_desktop_is_the_desktop_then_the_terminal_shell_and_terminal() {
         .iter()
         .map(|spec| spec.id.0)
         .collect();
-    assert_eq!(ids, [0x5401, 0x5303, 0x5304, 0x5305]);
+    assert_eq!(ids, [0x5401, 0x5303, 0x5306, 0x5304, 0x5305]);
     assert!(find_service(SYSTEM_DESKTOP_MANIFEST, TERMINAL_SERVICE_ID).is_none());
     assert!(find_service(SYSTEM_DESKTOP_MANIFEST, MONITOR_SERVICE_ID).is_none());
     assert!(find_service(SYSTEM_DESKTOP_MANIFEST, DOCUMENTS_SERVICE_ID).is_none());
@@ -1632,4 +1634,42 @@ fn a_row_never_stops_while_a_row_left_needs_it() {
     let mut without = rows.clone();
     without[audit] = None;
     assert_eq!(next_to_stop(&without, |_| true), Some(rows.len() - 2));
+}
+
+/// #458: the file picker holds its console line, a graphics connection and home, nothing else;
+/// home is open to it and the native shell, never to a graphics app such as the playground.
+#[test]
+fn the_file_picker_holds_home_and_nothing_else() {
+    assert_eq!(
+        FILE_PICKER_SERVICE_SPEC.grants,
+        &[Grant::Console, Grant::GraphicsAppRole, Grant::HomeDirectory]
+    );
+    assert_eq!(FILE_PICKER_SERVICE_SPEC.image, ServiceImage::FilePicker);
+    assert!(FILE_PICKER_SERVICE_SPEC.image.is_desktop());
+    assert_eq!(
+        find_service(SYSTEM_TERMINAL_DESKTOP_MANIFEST, FILE_PICKER_SERVICE_ID),
+        Some(&FILE_PICKER_SERVICE_SPEC)
+    );
+    assert!(find_service(SYSTEM_DESKTOP_MANIFEST, FILE_PICKER_SERVICE_ID).is_none());
+    for image in [
+        ServiceImage::Playground,
+        ServiceImage::Documents,
+        ServiceImage::Terminal,
+        ServiceImage::DesktopShell,
+    ] {
+        let mut spec = FILE_PICKER_SERVICE_SPEC;
+        spec.image = image;
+        let rows = [STORAGE_SERVICE_SPEC, COMPOSITOR_SERVICE_SPEC, spec];
+        assert_eq!(
+            validate_manifest(&rows),
+            Err(ManifestError::GrantNotSupportedByImage { row: 2 }),
+            "{image:?}"
+        );
+    }
+    let rows = [
+        STORAGE_SERVICE_SPEC,
+        COMPOSITOR_SERVICE_SPEC,
+        FILE_PICKER_SERVICE_SPEC,
+    ];
+    assert_eq!(validate_manifest(&rows), Ok(()));
 }

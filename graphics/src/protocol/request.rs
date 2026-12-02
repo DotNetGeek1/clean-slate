@@ -8,6 +8,7 @@ use crate::role::SurfaceRole;
 use crate::window::{ResizeEdges, WindowHandle, WindowTitle};
 
 use super::clipboard::{self, ClipboardChunk};
+use super::picker::{self, PickMode, PickOutcome};
 use super::*;
 
 /// Maximum damage rects per frame (§2.2).
@@ -123,6 +124,12 @@ pub enum Request {
         offset: u32,
         chunk: ClipboardChunk,
     },
+    /// `PickerOpen` (0x0A00, `FILE_PICKER`, #458): ask for a file picker. The compositor
+    /// takes it only from the client with keyboard focus and answers with `PickerResult`.
+    PickerOpen { mode: PickMode },
+    /// `PickerDone` (0x0A01, `FILE_PICKER`, #458): the file picker's answer to
+    /// `PickerBegin`; the compositor takes it only from the session's picker.
+    PickerDone { outcome: PickOutcome },
 }
 
 impl Request {
@@ -153,6 +160,8 @@ impl Request {
             Self::SetComposition { .. } => OP_SET_COMPOSITION,
             Self::ClipboardOffer { .. } => OP_CLIPBOARD_OFFER,
             Self::ClipboardOfferData { .. } => OP_CLIPBOARD_OFFER_DATA,
+            Self::PickerOpen { .. } => OP_PICKER_OPEN,
+            Self::PickerDone { .. } => OP_PICKER_DONE,
         }
     }
 
@@ -300,6 +309,8 @@ impl Request {
                 write_u32_le(&mut out, 12, serial.0);
                 clipboard::encode_data(&mut out, offset, &chunk, true)?;
             }
+            Self::PickerOpen { mode } => out[12] = mode.as_u8(),
+            Self::PickerDone { outcome } => picker::encode_outcome(&mut out, &outcome),
         }
         Ok(out)
     }
@@ -427,6 +438,12 @@ impl Request {
                     chunk,
                 }
             }
+            OP_PICKER_OPEN => Self::PickerOpen {
+                mode: picker::decode_mode(bytes).map_err(|c| decode_error(c, bytes))?,
+            },
+            OP_PICKER_DONE => Self::PickerDone {
+                outcome: picker::decode_outcome(bytes).map_err(|c| decode_error(c, bytes))?,
+            },
             _ => return Err(decode_error(ProtocolError::UnknownOpcode, bytes)),
         };
         Ok(Tagged { tag, message })

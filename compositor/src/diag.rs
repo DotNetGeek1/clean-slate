@@ -62,6 +62,49 @@ pub fn output_line(width: u32, height: u32) -> ConsoleLine {
 }
 
 /// `[COMP] exit reason=<reason>`.
+/// One file picker line (#458): `[COMP] picker began requester=2 picker=9 mode=open`, then
+/// `[COMP] picker ended requester=2 outcome=picked` (or `refused` for an answer given at
+/// once). Never a file's name.
+pub fn picker_line(line: &crate::compositor::picker::PickerLog) -> ConsoleLine {
+    use crate::compositor::picker::PickerLog;
+    use clean_slate_graphics::protocol::picker::{PickMode, PickOutcome};
+    let mode = |mode: PickMode| match mode {
+        PickMode::Open => "open",
+        PickMode::Save => "save",
+    };
+    let outcome = |outcome: PickOutcome| match outcome {
+        PickOutcome::Picked(_) => "picked",
+        PickOutcome::Cancelled => "cancelled",
+        PickOutcome::Busy => "busy",
+        PickOutcome::Unavailable => "unavailable",
+        PickOutcome::Failed => "failed",
+    };
+    match *line {
+        PickerLog::Began {
+            requester,
+            picker,
+            mode: m,
+        } => ConsoleLine::format(format_args!(
+            "[COMP] picker began requester={requester} picker={picker} mode={}",
+            mode(m)
+        )),
+        PickerLog::Refused {
+            requester,
+            outcome: o,
+        } => ConsoleLine::format(format_args!(
+            "[COMP] picker refused requester={requester} outcome={}",
+            outcome(o)
+        )),
+        PickerLog::Ended {
+            requester,
+            outcome: o,
+        } => ConsoleLine::format(format_args!(
+            "[COMP] picker ended requester={requester} outcome={}",
+            outcome(o)
+        )),
+    }
+}
+
 pub fn exit_line(reason: &str) -> ConsoleLine {
     ConsoleLine::format(format_args!("[COMP] exit reason={reason}"))
 }

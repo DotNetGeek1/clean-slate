@@ -14,6 +14,7 @@ use clean_slate_native_abi::object::{
     OBJECT_OP_CREATE_FILE, OBJECT_OP_CREATE_FOLDER, OBJECT_OP_LIST, OBJECT_OP_LOOKUP,
     OBJECT_OP_OPEN_FOLDER, OBJECT_OP_REMOVE, OBJECT_OP_RENAME,
 };
+use clean_slate_native_abi::picker::{OBJECT_SUBOP_PICK, PICK_MODE_OPEN, PICK_MODE_SAVE};
 use clean_slate_native_abi::status::STATUS_ETIMEDOUT;
 use clean_slate_native_abi::SharedBufferId;
 use clean_slate_service_fixtures::{
@@ -84,6 +85,9 @@ struct ObjectRequestSlot {
     open: Option<OpenFolder>,
     /// Through a names-only capability (#509, [`names_only`]): never a ledger record.
     unledgered: bool,
+    /// A file picker's pick (#458): the poll that finds it served with a file mints the
+    /// session's requester a capability on that file.
+    pick: Option<PickTicket>,
 }
 
 /// What an `OPEN_FOLDER` request mints from (#509): the caller's capability it came through
@@ -100,6 +104,25 @@ pub(crate) struct OpenFolder {
 pub(crate) struct OpenedFolder {
     pub open: OpenFolder,
     pub folder: u64,
+}
+
+/// A file picker's pick request (#458, `OBJECT_SUBOP_PICK`): the session it belongs to, its
+/// mode, and the picker's folder capability it came through (raw handle and that capability's
+/// folder, both checked again when the grant is minted).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PickTicket {
+    pub session: u64,
+    pub mode: u64,
+    pub parent: u64,
+    pub parent_resource: u64,
+}
+
+/// A done pick: its ticket and, when the storage service served it with a file's record, the
+/// file's store id. `file` is `None` for a refused request or a folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DonePick {
+    pub ticket: PickTicket,
+    pub file: Option<u64>,
 }
 
 /// What the kernel knows about an in-service request a file access record names (#409).
@@ -139,6 +162,7 @@ impl ObjectRequestSlot {
             directory: OBJECT_NO_DIRECTORY,
             open: None,
             unledgered: false,
+            pick: None,
         }
     }
 }
@@ -312,6 +336,34 @@ impl ObjectRequestQueue {
                 open,
                 folder: record.id,
             })
+    }
+
+    /// Marks `request_id` as a file picker's pick (#458).
+    pub fn set_pick(&mut self, request_id: u64, ticket: PickTicket) {
+        if let Some(slot) = self
+            .slots
+            .iter_mut()
+            .find(|slot| slot.request_id == request_id)
+        {
+            slot.pick = Some(ticket);
+        }
+    }
+
+    /// `client`'s done pick `request_id` (#458), read before the poll frees the slot. The file
+    /// is the record's id when the storage service served the request (so the object is inside
+    /// the folder of the capability it came through) and the record is a file's, with a store
+    /// id, that a lookup found under the name or a create just made.
+    pub fn done_pick(&self, client: HolderId, request_id: u64) -> Option<DonePick> {
+        let slot = self.slots.iter().find(|slot| {
+            slot.request_id == request_id && slot.client == client && slot.state == SlotState::Done
+        })?;
+        let ticket = slot.pick?;
+        let file = (slot.status == 0 && slot.len >= FOLDER_RECORD_BYTES)
+            .then(|| FolderRecord::decode(&slot.payload[..FOLDER_RECORD_BYTES]))
+            .flatten()
+            .filter(|record| !record.is_folder() && directory::is_tree_id(record.id))
+            .map(|record| record.id);
+        Some(DonePick { ticket, file })
     }
 
     /// Whether the storage service may record a `mode` access of `object` for the in-service
@@ -689,6 +741,150 @@ fn mint_folder(holder: HolderId, opened: OpenedFolder) -> u64 {
     }
 }
 
+/// The rights a pick in `mode` hands the requester (#458): `READ` to open, `READ | WRITE` to
+/// save. Never `DIRECTORY` (it could list), `DELEGATE` (it could pass the file on) or
+/// `INSPECT`.
+pub(crate) const fn pick_rights(mode: u64) -> Option<Rights> {
+    match mode {
+        PICK_MODE_OPEN => Some(Rights::READ),
+        PICK_MODE_SAVE => Some(Rights::READ.union(Rights::WRITE)),
+        _ => None,
+    }
+}
+
+/// Installs `requester`'s capability on the picked file `file` (#458): a child of the
+/// picker's folder capability `ticket.parent`, which must still be `picker`'s, still carry
+/// `READ | DIRECTORY` and still name the folder directory the pick went through. Its rights
+/// are [`pick_rights`] for the ticket's mode, attenuated to the parent's: a parent that lacks
+/// one of them mints nothing (`MissingRight`), so a picker never hands out more than it holds.
+/// The requester's quota and the delegation depth bound it like any child, and revoking the
+/// parent (the picker exiting) revokes it.
+pub(crate) fn mint_picked_in<const N: usize>(
+    table: &mut CapabilityTable<N>,
+    picker: HolderId,
+    requester: HolderId,
+    ticket: PickTicket,
+    file: u64,
+) -> Result<CapabilityHandle, CapabilityError> {
+    if !directory::is_tree_id(file) || file == ticket.parent_resource {
+        return Err(CapabilityError::WrongResource);
+    }
+    if requester == picker || requester == HolderId::KERNEL {
+        return Err(CapabilityError::UnauthorizedHolder);
+    }
+    let wanted = pick_rights(ticket.mode).ok_or(CapabilityError::InvalidRights)?;
+    let parent_handle = CapabilityHandle::decode(ticket.parent)?;
+    let parent = table.authorize_class(
+        picker,
+        parent_handle,
+        ResourceClass::PersistentObject,
+        Rights::READ.union(Rights::DIRECTORY),
+    )?;
+    if parent.resource.id != ticket.parent_resource
+        || !directory::is_folder_directory(parent.resource.id)
+    {
+        return Err(CapabilityError::WrongResource);
+    }
+    let rights = wanted.attenuate(parent.rights);
+    if rights != wanted {
+        return Err(CapabilityError::MissingRight);
+    }
+    let provenance = Provenance::child_of(parent_handle, &parent.provenance)?;
+    table.install(CapabilityRecord {
+        state: CapabilityState::Live,
+        holder: requester,
+        resource: ResourceRef::object(file),
+        rights,
+        provenance,
+        generation: 0,
+    })
+}
+
+/// The folder directory a file handle's requests go through (#458): a capability on a store
+/// id without `DIRECTORY` is a file a picker handed out, a child of the picker's folder
+/// capability, and its requests carry that parent's folder, so the storage service checks the
+/// file is still inside it and the privacy ledger records each access under it. `None` for a
+/// capability that is not such a handle: it has no live parent on a folder directory.
+pub(crate) fn file_handle_directory<const N: usize>(
+    table: &CapabilityTable<N>,
+    record: &CapabilityRecord,
+) -> Option<u64> {
+    if record.rights.contains(Rights::DIRECTORY) || !directory::is_tree_id(record.resource.id) {
+        return None;
+    }
+    let parent = table.record(record.provenance.parent?).ok()?;
+    (parent.state == CapabilityState::Live
+        && parent.resource.class == ResourceClass::PersistentObject
+        && parent.rights.contains(Rights::DIRECTORY)
+        && directory::is_folder_directory(parent.resource.id))
+    .then_some(parent.resource.id)
+}
+
+/// The mint of a done pick (#458), on the kernel's table, for the picker `picker` polling
+/// request `request_id`: ends the session, checks its requester is still the instance that
+/// asked, mints, and records a `Delegate` audit record (the picker hands the file to the
+/// requester) and, on success, the requester's privacy-ledger file access. Returns the handle
+/// in the requester's table, or the refusal's status.
+fn mint_pick(picker: HolderId, request_id: u64, ticket: PickTicket, file: u64) -> u64 {
+    use crate::service::file_picker;
+    let Some(session) = file_picker::sessions().take(ticket.session, request_id) else {
+        return SYSCALL_EACCES;
+    };
+    let result = if file_picker::requester_live(&session) {
+        mint_picked_in(
+            unsafe { capability_space_mut() },
+            picker,
+            session.requester,
+            ticket,
+            file,
+        )
+    } else {
+        Err(CapabilityError::UnauthorizedHolder)
+    };
+    let (rights, depth) = with_capability_space(|table| {
+        result
+            .as_ref()
+            .ok()
+            .and_then(|handle| table.record(*handle).ok())
+            .map_or((Rights::empty(), 0), |record| {
+                (record.rights, record.provenance.depth)
+            })
+    });
+    super::audit::record(
+        AuditEvent::new(
+            AuditKind::Delegate,
+            picker,
+            ResourceRef::object(file),
+            rights,
+        )
+        .with_subject(session.requester)
+        .with_handle(*result.as_ref().unwrap_or(&CapabilityHandle::INVALID))
+        .with_depth(depth)
+        .with_result(result.map(|_| ())),
+    );
+    match result {
+        Ok(handle) => {
+            let facts = AccessFacts {
+                client: session.requester,
+                app: crate::service::net_app::app_of_instance(
+                    session.requester.0,
+                    session.requester_generation,
+                ),
+                directory: ticket.parent_resource,
+            };
+            let mode = if ticket.mode == PICK_MODE_SAVE {
+                FileAccess::Create
+            } else {
+                FileAccess::Read
+            };
+            super::audit::record(file_access_event(facts, file, mode, 1));
+            log_grant(session.requester, file, rights);
+            handle.encode()
+        }
+        Err(error) => error.syscall_status(),
+    }
+}
+
 /// Ops a native client may submit through `OBJECT_SUBOP_SUBMIT`: the whole-object ops. The
 /// offset ops and the commit go through `OBJECT_SUBOP_SUBMIT_AT` (#312), whose descriptor
 /// carries the offset that `SUBMIT` has no register for; [`ObjectSubmitAt::decode`] decides
@@ -1044,6 +1240,14 @@ fn authorize_object_op(
     let unledgered = names_only(op, record.rights).ok_or(CapabilityError::MissingRight)?;
     let directory = if record.rights.contains(Rights::DIRECTORY) {
         record.resource.id
+    } else if directory::is_tree_id(record.resource.id) {
+        // #458: a file a picker handed out goes through the picker's folder, and is the only
+        // object it reaches (`object_epoch`). Writing it is allowed; deleting it is not.
+        if op == OBJECT_OP_DELETE {
+            return Err(CapabilityError::MissingRight);
+        }
+        with_capability_space(|table| file_handle_directory(table, &record))
+            .ok_or(CapabilityError::WrongResource)?
     } else {
         OBJECT_NO_DIRECTORY
     };
@@ -1168,6 +1372,7 @@ pub(crate) fn handle_syscall(frame: &mut SyscallContext) {
         OBJECT_SUBOP_SERVICE_COMPLETE => handle_service_complete(frame),
         OBJECT_SUBOP_CLAIM_BOOTSTRAP_GRANT => handle_claim_bootstrap_grant(frame),
         OBJECT_SUBOP_RECORD_ACCESS => handle_record_access(frame),
+        OBJECT_SUBOP_PICK => handle_pick(frame),
         _ => frame.rax = SYSCALL_ENOSYS,
     }
 }
@@ -1331,6 +1536,119 @@ fn handle_submit_at(frame: &mut SyscallContext) {
     }
 }
 
+/// `OBJECT_SUBOP_PICK` (#458): the file picker submits the pick of its open session. The
+/// session decides first, before the capability is looked at: only the session's picker
+/// instance, once, with the op of the session's mode (`LOOKUP` to open, `CREATE_FILE` to
+/// save). Then the op is authorised through the picker's capability as any folder op is (it
+/// needs a folder directory's `DIRECTORY`), and queued unledgered: the storage service records
+/// nothing of it, and the grant writes the one ledger record, the requester's. A refusal at
+/// either step leaves the session open for another try.
+fn handle_pick(frame: &mut SyscallContext) {
+    use crate::service::file_picker::{self, ClaimRefusal};
+    let raw_handle = frame.rsi;
+    if frame.r10 != OBJECT_SUBMIT_AT_BYTES as u64
+        || validate_user_pointer_range(frame.rdx, frame.r10).is_err()
+    {
+        frame.rax = SYSCALL_EINVAL;
+        return;
+    }
+    let mut descriptor = [0u8; OBJECT_SUBMIT_AT_BYTES];
+    if copy_from_user(&mut descriptor, frame.rdx).is_err() {
+        frame.rax = SYSCALL_EINVAL;
+        return;
+    }
+    let submit = match ObjectSubmitAt::decode(&descriptor) {
+        Ok(submit)
+            if matches!(submit.op, OBJECT_OP_LOOKUP | OBJECT_OP_CREATE_FILE)
+                && submit.buffer == 0 =>
+        {
+            submit
+        }
+        _ => {
+            frame.rax = SYSCALL_EINVAL;
+            return;
+        }
+    };
+    let payload_len = submit.payload_len();
+    if payload_len == 0 || validate_user_pointer_range(submit.data, submit.len).is_err() {
+        frame.rax = SYSCALL_EINVAL;
+        return;
+    }
+    let holder = match current_holder() {
+        Ok(holder) => holder,
+        Err(_) => {
+            frame.rax = SYSCALL_EACCES;
+            return;
+        }
+    };
+    let claim = file_picker::caller_generation(holder)
+        .ok_or(ClaimRefusal::NotThePicker)
+        .and_then(|generation| file_picker::sessions().claim(holder, generation, submit.op));
+    let claim = match claim {
+        Ok(claim) => claim,
+        Err(refusal) => {
+            log_deny(
+                holder,
+                submit.object_id,
+                submit.op,
+                CapabilityError::MissingRight,
+            );
+            frame.rax = match refusal {
+                ClaimRefusal::NotThePicker => SYSCALL_EACCES,
+                ClaimRefusal::WrongOp => SYSCALL_EINVAL,
+            };
+            return;
+        }
+    };
+    let release = |frame: &mut SyscallContext, status: u64| {
+        file_picker::sessions().release(claim.session);
+        frame.rax = status;
+    };
+    let (epoch, directory, _) =
+        match authorize_object_op(raw_handle, submit.object_id, submit.op, 0) {
+            Ok(authorized) => authorized,
+            Err(error) => {
+                log_deny(holder, submit.object_id, submit.op, error);
+                release(frame, error.syscall_status());
+                return;
+            }
+        };
+    if !directory::is_folder_directory(directory) {
+        release(frame, SYSCALL_EACCES);
+        return;
+    }
+    let mut payload = [0u8; OBJECT_MAX_PAYLOAD_BYTES];
+    if copy_from_user(&mut payload[..payload_len], submit.data).is_err() {
+        release(frame, SYSCALL_EINVAL);
+        return;
+    }
+    match queue_mut().submit_native_at(
+        holder,
+        submit.op,
+        submit.object_id,
+        epoch,
+        0,
+        &payload[..payload_len],
+    ) {
+        Ok(request_id) => {
+            set_request_origin(request_id, holder, directory);
+            queue_mut().set_unledgered(request_id);
+            queue_mut().set_pick(
+                request_id,
+                PickTicket {
+                    session: claim.session,
+                    mode: claim.mode,
+                    parent: raw_handle,
+                    parent_resource: directory,
+                },
+            );
+            file_picker::sessions().attach(claim.session, request_id);
+            frame.rax = request_id;
+        }
+        Err(error) => release(frame, error.syscall_status()),
+    }
+}
+
 /// Queues a `SUBMIT_AT` whose bytes move through the caller's shared buffer: the buffer must
 /// give the right the transfer needs (`READ` to write the object from it, `WRITE` to read
 /// the object into it) over the whole range, and stays pinned until the request completes.
@@ -1408,6 +1726,9 @@ fn handle_poll(frame: &mut SyscallContext) {
     let out = &mut scratch[..len.min(OBJECT_MAX_PAYLOAD_BYTES)];
     // #509: a served `OPEN_FOLDER` polls as the new handle, its record in the output.
     let opened = queue_mut().done_open(holder, request_id);
+    // #458: a done pick polls as the requester's new handle, the file's record in the output;
+    // one that found no file (or whose output could not be written) leaves the session open.
+    let picked = queue_mut().done_pick(holder, request_id);
     match queue_mut().poll(holder, request_id, out) {
         Ok(OBJECT_STATUS_PENDING) => {
             if deadline_passed(deadline_ns, monotonic_ns) {
@@ -1419,15 +1740,35 @@ fn handle_poll(frame: &mut SyscallContext) {
         Ok(written) => {
             let copied = &out[..(written as usize).min(out.len())];
             frame.rax = if copied.is_empty() || copy_to_user(frame.r10, copied).is_ok() {
-                match opened {
-                    Some(opened) => mint_folder(holder, opened),
-                    None => written,
+                match (opened, picked) {
+                    (Some(opened), _) => mint_folder(holder, opened),
+                    (
+                        None,
+                        Some(DonePick {
+                            ticket,
+                            file: Some(file),
+                        }),
+                    ) => mint_pick(holder, request_id, ticket, file),
+                    (None, Some(DonePick { ticket, file: None })) => {
+                        crate::service::file_picker::sessions().release(ticket.session);
+                        SYSCALL_EINVAL
+                    }
+                    (None, None) => written,
                 }
             } else {
+                if let Some(done) = picked {
+                    crate::service::file_picker::sessions().release(done.ticket.session);
+                }
                 SYSCALL_EINVAL
             };
         }
-        Err(error) => frame.rax = error.syscall_status(),
+        Err(error) => {
+            // A refused pick (name taken, not found): the poll freed it, so it may be retried.
+            if let (Some(done), SyscallQueueError::CompletionStatus(_)) = (picked, error) {
+                crate::service::file_picker::sessions().release(done.ticket.session);
+            }
+            frame.rax = error.syscall_status();
+        }
     }
 }
 
@@ -3304,5 +3645,255 @@ mod tests {
             revoke_for_holder(filler(object_id));
         }
         revoke_for_holder(holder);
+    }
+
+    // ---- #458 the file picker's grant ---------------------------------------------------
+
+    const HOME: u64 = directory::HOME_DIRECTORY_ID;
+    const NOTE: u64 = directory::FOLDER_ID_BASE + 40;
+    const PICKER: HolderId = HolderId(30);
+    const APP: HolderId = HolderId(31);
+
+    fn ticket(parent: u64, mode: u64) -> PickTicket {
+        PickTicket {
+            session: 1,
+            mode,
+            parent,
+            parent_resource: HOME,
+        }
+    }
+
+    /// #458: the requester gets exactly `READ` (open) or `READ | WRITE` (save) on the one file,
+    /// as a child of the picker's home capability, never `DIRECTORY` or `DELEGATE`, and only
+    /// what the picker's own capability holds.
+    #[test]
+    fn a_pick_mints_the_requester_one_file_with_attenuated_rights() {
+        let rwd = Rights::READ.union(Rights::WRITE).union(Rights::DIRECTORY);
+        let mut table = CapabilityTable::<32>::new();
+        let home = grant_folder(&mut table, PICKER, HOME, rwd);
+        for (mode, wanted) in [
+            (PICK_MODE_OPEN, Rights::READ),
+            (PICK_MODE_SAVE, Rights::READ.union(Rights::WRITE)),
+        ] {
+            let child = mint_picked_in(&mut table, PICKER, APP, ticket(home, mode), NOTE).unwrap();
+            let record = table.record(child).unwrap();
+            assert_eq!(record.holder, APP);
+            assert_eq!(record.resource, ResourceRef::object(NOTE));
+            assert_eq!(record.rights, wanted);
+            assert!(!record.rights.contains(Rights::DIRECTORY));
+            assert!(!record.rights.contains(Rights::DELEGATE));
+            assert_eq!(
+                record.provenance.parent,
+                Some(CapabilityHandle::decode(home).unwrap())
+            );
+            assert_eq!(file_handle_directory(&table, &record), Some(HOME));
+        }
+        // A picker holding read only cannot hand out write.
+        let read_only = grant_folder(
+            &mut table,
+            PICKER,
+            HOME,
+            Rights::READ.union(Rights::DIRECTORY),
+        );
+        assert_eq!(
+            mint_picked_in(
+                &mut table,
+                PICKER,
+                APP,
+                ticket(read_only, PICK_MODE_SAVE),
+                NOTE
+            ),
+            Err(CapabilityError::MissingRight)
+        );
+        assert!(mint_picked_in(
+            &mut table,
+            PICKER,
+            APP,
+            ticket(read_only, PICK_MODE_OPEN),
+            NOTE
+        )
+        .is_ok());
+    }
+
+    /// #458: only a store file, through the picker's own live folder capability for the folder
+    /// the pick went through, for a requester that is another process.
+    #[test]
+    fn a_pick_is_refused_outside_the_pickers_own_folder_capability() {
+        let rwd = Rights::READ.union(Rights::WRITE).union(Rights::DIRECTORY);
+        let mut table = CapabilityTable::<32>::new();
+        let home = grant_folder(&mut table, PICKER, HOME, rwd);
+        // Not a store id, or the folder itself.
+        for file in [HOME, 0x004E_0001, directory::FOLDER_ID_BASE, u64::MAX] {
+            assert_eq!(
+                mint_picked_in(&mut table, PICKER, APP, ticket(home, PICK_MODE_OPEN), file),
+                Err(CapabilityError::WrongResource),
+                "{file:#x}"
+            );
+        }
+        // Another holder presenting the picker's handle; the picker handing itself a file.
+        assert!(mint_picked_in(&mut table, APP, APP, ticket(home, PICK_MODE_OPEN), NOTE).is_err());
+        assert!(mint_picked_in(
+            &mut table,
+            PICKER,
+            PICKER,
+            ticket(home, PICK_MODE_OPEN),
+            NOTE
+        )
+        .is_err());
+        assert!(mint_picked_in(
+            &mut table,
+            PICKER,
+            HolderId::KERNEL,
+            ticket(home, PICK_MODE_OPEN),
+            NOTE
+        )
+        .is_err());
+        // A ticket naming another folder than its capability's.
+        let mut wrong = ticket(home, PICK_MODE_OPEN);
+        wrong.parent_resource = directory::DOCUMENTS_DIRECTORY_ID;
+        assert_eq!(
+            mint_picked_in(&mut table, PICKER, APP, wrong, NOTE),
+            Err(CapabilityError::WrongResource)
+        );
+        // A capability without `DIRECTORY`, or on a table directory.
+        let plain = grant_folder(&mut table, PICKER, HOME, Rights::READ.union(Rights::WRITE));
+        assert_eq!(
+            mint_picked_in(&mut table, PICKER, APP, ticket(plain, PICK_MODE_OPEN), NOTE),
+            Err(CapabilityError::MissingRight)
+        );
+        let table_dir = grant_folder(&mut table, PICKER, 0x004E_0000, rwd);
+        let mut on_table = ticket(table_dir, PICK_MODE_OPEN);
+        on_table.parent_resource = 0x004E_0000;
+        assert_eq!(
+            mint_picked_in(&mut table, PICKER, APP, on_table, NOTE),
+            Err(CapabilityError::WrongResource)
+        );
+        // An unknown mode.
+        assert_eq!(
+            mint_picked_in(&mut table, PICKER, APP, ticket(home, 3), NOTE),
+            Err(CapabilityError::InvalidRights)
+        );
+        // A revoked picker capability (the picker exited) mints nothing.
+        table
+            .revoke(CapabilityHandle::decode(home).unwrap())
+            .unwrap();
+        assert!(
+            mint_picked_in(&mut table, PICKER, APP, ticket(home, PICK_MODE_OPEN), NOTE).is_err()
+        );
+    }
+
+    /// #458: a picked file handle reaches its own file and nothing else: no sibling, no folder
+    /// op, no listing, no delete; and only while its parent lives.
+    #[test]
+    fn a_file_handle_reaches_only_its_file() {
+        let rwd = Rights::READ.union(Rights::WRITE).union(Rights::DIRECTORY);
+        let mut table = CapabilityTable::<32>::new();
+        let home = grant_folder(&mut table, PICKER, HOME, rwd);
+        let child =
+            mint_picked_in(&mut table, PICKER, APP, ticket(home, PICK_MODE_SAVE), NOTE).unwrap();
+        let record = table.record(child).unwrap();
+        assert_eq!(object_epoch(record.resource, record.rights, NOTE), Ok(0));
+        for other in [
+            NOTE + 1,
+            HOME,
+            directory::DOCUMENTS_DIRECTORY_ID,
+            0x004E_0001,
+        ] {
+            assert_eq!(
+                object_epoch(record.resource, record.rights, other),
+                Err(CapabilityError::WrongResource),
+                "{other:#x}"
+            );
+        }
+        // Every folder op needs `DIRECTORY`, which the handle lacks.
+        for op in [
+            OBJECT_OP_LIST,
+            OBJECT_OP_LOOKUP,
+            OBJECT_OP_CREATE_FILE,
+            OBJECT_OP_CREATE_FOLDER,
+            OBJECT_OP_REMOVE,
+            OBJECT_OP_RENAME,
+            OBJECT_OP_OPEN_FOLDER,
+        ] {
+            let required = if matches!(op, OBJECT_OP_LIST | OBJECT_OP_LOOKUP) {
+                Rights::DIRECTORY
+            } else {
+                required_rights(op).unwrap()
+            };
+            assert!(!record.rights.contains(required), "op {op}");
+        }
+        // A plain object capability (no parent) is not a file handle; neither is one whose
+        // parent was revoked.
+        let plain = table
+            .grant(
+                APP,
+                ResourceRef::object(NOTE),
+                Rights::READ,
+                Provenance::root(APP),
+            )
+            .unwrap();
+        assert_eq!(
+            file_handle_directory(&table, &table.record(plain).unwrap()),
+            None
+        );
+        table
+            .revoke(CapabilityHandle::decode(home).unwrap())
+            .unwrap();
+        assert_eq!(file_handle_directory(&table, &record), None);
+    }
+
+    /// #458: the kernel reads a done pick before the poll frees it: the ticket, and the file
+    /// only for a served request whose record is a store file.
+    #[test]
+    fn a_done_pick_names_its_file_only_when_served_with_one() {
+        use clean_slate_native_abi::object::FolderEntryKind;
+        let complete = |op: u64, status: u64, record: Option<FolderRecord>| {
+            let mut queue = ObjectRequestQueue::new();
+            let request = queue
+                .submit_native_at(PICKER, op, HOME, 0, 0, b"note.txt")
+                .unwrap();
+            let pick = ticket(0x77, PICK_MODE_OPEN);
+            queue.set_pick(request, pick);
+            queue.set_unledgered(request);
+            queue.service_next().unwrap();
+            assert_eq!(queue.done_pick(PICKER, request), None, "not done yet");
+            assert_eq!(
+                queue.access_facts(request, NOTE, FileAccess::Read),
+                None,
+                "the storage service records nothing of a pick"
+            );
+            let bytes = record.map_or([0u8; FOLDER_RECORD_BYTES], |record| record.encode());
+            queue.service_complete(request, status, &bytes).unwrap();
+            assert_eq!(queue.done_pick(APP, request), None, "only the picker's");
+            queue.done_pick(PICKER, request).map(|done| {
+                assert_eq!(done.ticket, pick);
+                done.file
+            })
+        };
+        let file = |id| FolderRecord::new(id, 5, 0, FolderEntryKind::File, b"note.txt");
+        assert_eq!(
+            complete(OBJECT_OP_LOOKUP, 0, Some(file(NOTE))),
+            Some(Some(NOTE))
+        );
+        assert_eq!(
+            complete(OBJECT_OP_CREATE_FILE, 0, Some(file(NOTE))),
+            Some(Some(NOTE))
+        );
+        let folder = FolderRecord::new(NOTE, 5, 0, FolderEntryKind::Folder, b"note.txt");
+        for (status, record) in [
+            (0, Some(folder)),
+            (0, Some(file(0x004E_0001))),
+            (
+                clean_slate_service_fixtures::OBJECT_STATUS_NOT_FOUND,
+                Some(file(NOTE)),
+            ),
+            (0, None),
+        ] {
+            assert_eq!(
+                complete(OBJECT_OP_LOOKUP, status, record),
+                Some(None),
+                "{status} {record:?}"
+            );
+        }
     }
 }

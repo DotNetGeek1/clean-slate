@@ -11,6 +11,7 @@ use crate::pixel::PixelFormat;
 use crate::window::{DecorationMode, WindowHandle, WindowStates, WindowTitle};
 
 use super::clipboard::{self, ClipboardChunk, ClipboardKind};
+use super::picker::{self, PickMode, PickOutcome};
 use super::*;
 
 /// Compositor event (§3.2).
@@ -165,6 +166,14 @@ pub enum Event {
         offset: u32,
         chunk: ClipboardChunk,
     },
+    /// `PickerBegin` (0x8A00, `FILE_PICKER`, #458): to the file picker: the kernel opened a
+    /// pick session; show a picker in `mode`.
+    PickerBegin { mode: PickMode },
+    /// `PickerResult` (0x8A01, `FILE_PICKER`, #458): to the app that sent `PickerOpen`.
+    PickerResult { outcome: PickOutcome },
+    /// `PickerCancel` (0x8A02, `FILE_PICKER`, #458): to the file picker: the app that asked
+    /// is gone; close the picker.
+    PickerCancel,
 }
 
 impl Event {
@@ -201,6 +210,9 @@ impl Event {
             Self::ClipboardRequest { .. } => OP_CLIPBOARD_REQUEST,
             Self::ClipboardPaste { .. } => OP_CLIPBOARD_PASTE,
             Self::ClipboardData { .. } => OP_CLIPBOARD_DATA,
+            Self::PickerBegin { .. } => OP_PICKER_BEGIN,
+            Self::PickerResult { .. } => OP_PICKER_RESULT,
+            Self::PickerCancel => OP_PICKER_CANCEL,
         }
     }
 
@@ -387,6 +399,9 @@ impl Event {
                 write_u32_le(&mut out, 12, serial.0);
                 clipboard::encode_data(&mut out, offset, &chunk, false)?;
             }
+            Self::PickerBegin { mode } => out[12] = mode.as_u8(),
+            Self::PickerResult { outcome } => picker::encode_outcome(&mut out, &outcome),
+            Self::PickerCancel => {}
         }
         Ok(out)
     }
@@ -515,6 +530,13 @@ impl Event {
             OP_CLIPBOARD_REQUEST | OP_CLIPBOARD_PASTE | OP_CLIPBOARD_DATA => {
                 Self::decode_clipboard_body(opcode, bytes).map_err(|c| decode_error(c, bytes))?
             }
+            OP_PICKER_BEGIN => Self::PickerBegin {
+                mode: picker::decode_mode(bytes).map_err(|c| decode_error(c, bytes))?,
+            },
+            OP_PICKER_RESULT => Self::PickerResult {
+                outcome: picker::decode_outcome(bytes).map_err(|c| decode_error(c, bytes))?,
+            },
+            OP_PICKER_CANCEL => Self::PickerCancel,
             _ => return Err(decode_error(ProtocolError::UnknownOpcode, bytes)),
         };
         Ok(Tagged { tag, message })

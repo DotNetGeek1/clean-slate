@@ -38,7 +38,10 @@ use clean_slate_ui::chrome::{ChromeControl, ChromeState, ChromeStyle};
 use clean_slate_ui::tokens::ChromeMetrics;
 
 use crate::backend::{DisplayBackend, WaitFailure, WAKE_DISPLAY, WAKE_REQUESTS};
-use crate::fake::{FakeInput, FakeSharedMemory, ScriptedWaiter, WAIT_WOULD_BLOCK_FOREVER};
+use crate::fake::{
+    FakeInput, FakeSharedMemory, KernelPicker, PickingPort, ScriptedWaiter,
+    WAIT_WOULD_BLOCK_FOREVER,
+};
 use crate::wm::{PlaceRequest, CASCADE_STEP, CASCADE_WRAP};
 use crate::{Compositor, Config, Io, Iteration, ServiceError, SurfaceKey, WaitPlan, WindowPolicy};
 
@@ -228,6 +231,8 @@ pub(crate) struct Harness<P: WindowPolicy = LanePolicy> {
     pub waiter: ScriptedWaiter,
     /// Complete each in-flight present before the next iteration (a responsive display).
     pub auto_complete: bool,
+    /// The kernel's file picker sessions (#458), answered by [`PickingPort`].
+    pub kernel_picker: KernelPicker,
     next_buffer_slot: u16,
 }
 
@@ -333,6 +338,7 @@ impl<P: WindowPolicy> Harness<P> {
             input: Box::new(FakeInput::new()),
             waiter: ScriptedWaiter::new(),
             auto_complete: true,
+            kernel_picker: KernelPicker::default(),
             next_buffer_slot: 1,
         }
     }
@@ -340,8 +346,12 @@ impl<P: WindowPolicy> Harness<P> {
 
 impl<P: WindowPolicy> Harness<P> {
     pub fn iterate(&mut self) -> Result<Iteration, ServiceError> {
-        let mut io = Io {
+        let mut port = PickingPort {
             port: &mut self.port,
+            kernel: &mut self.kernel_picker,
+        };
+        let mut io = Io {
+            port: &mut port,
             buffers: &mut *self.shm,
             display: &mut self.display,
             input: &mut *self.input,

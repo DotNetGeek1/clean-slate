@@ -27,6 +27,7 @@
 //! | [`compositor`] | stable | a compositor client: connect, register buffers, send requests, read events |
 //! | [`clock`] | stable | the monotonic clock and the wall clock, when there is one (syscall 24, #308) |
 //! | [`storage`] | stable: `Directory`, `Entry`, `Object`, `app_state`; unstable: shared-buffer transfers | offset reads, writes, truncates and commits on persistent objects (syscall 8, #312) |
+//! | [`picker`] | stable: `request`, `outcome`, `file`; unstable: `grant` | the file picker (#458): one file the person picks, for an app with no storage grant |
 //! | [`net`] | stable: `resolve`, `TcpStream`, `TcpListener`, `UdpSocket`, `tls_exchange`; unstable: `app_stats` | the network service's client (syscalls 14 and 15, #353) |
 //! | [`process`] | stable | exit, abort, the ready report and stop notice, starting native programs and waiting for them (#389) |
 //! | [`buffer`] | unstable | shared buffers (syscall 16), allocated and mapped as one step |
@@ -54,6 +55,7 @@ pub mod heap;
 pub mod launcher;
 pub mod ledger;
 pub mod net;
+pub mod picker;
 pub mod port;
 pub mod process;
 pub mod resources;

@@ -371,10 +371,15 @@ impl<P: WindowPolicy> Compositor<P> {
     /// the focused window belongs to the same client (no focus stealing). Otherwise the
     /// focused window is re-raised so it stays on top.
     fn on_map(&mut self, key: SurfaceKey) {
-        let may_focus = self
-            .wm
-            .focus
-            .is_none_or(|focus| focus.connection == key.connection);
+        // The picker's window may take focus from the app it serves (#458): that app asked.
+        let picked_for = self
+            .picker
+            .session()
+            .filter(|session| session.picker == key.connection)
+            .map(|session| session.requester);
+        let may_focus = self.wm.focus.is_none_or(|focus| {
+            focus.connection == key.connection || Some(focus.connection) == picked_for
+        });
         self.raise(key);
         if may_focus {
             self.set_focus(Some(key));

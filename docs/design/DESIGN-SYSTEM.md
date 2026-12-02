@@ -206,6 +206,14 @@ These live in `clean_slate_ui::widgets`. Each has `measure(style)` (where meanin
 
 `reference::render_editor` and `reference::editor_probes` give app lanes a host render and point checks for the empty, cursor, selection, scrolled, preedit and wrapped states.
 
+### File picker window (#458)
+
+`clean_slate_ui::picker` is the window the file picker service draws (never an app): a `title` heading ("Open a file" or "Save a new file"), a `caption` saying the app gets only the chosen file, the folder's path, an `Inset` list card of up to seven rows (name, and "Folder", "File" or "Up" in a caption at the right; the highlighted row is a selected `Inset` card), for a save a name field (an `Inset` card with the caret), a message line, and Cancel and a primary Open or Save button, which is disabled until there is something to confirm. The list card shows the focus ring while keys go to the list, the name field while they go to the name. `layout`, `paint` and `hit` are pure, so the service and the renders paint the same pixels. Renders by `cargo run -p clean-slate-file-picker --example render_reference -- docs/design`:
+
+| Open | Save | Name taken | Empty folder |
+| --- | --- | --- | --- |
+| ![Picker open](m10-picker-open.png) | ![Picker save](m10-picker-save.png) | ![Picker name taken](m10-picker-save-taken.png) | ![Picker empty](m10-picker-empty.png) |
+
 Native apps (#117) build their content from these with no compositor special cases. An app renders into its own `Toplevel` surface buffer with `Canvas::new(bytes, layout)`, paints widgets, and commits the resulting `Damage`.
 
 ## Icon placeholder strategy

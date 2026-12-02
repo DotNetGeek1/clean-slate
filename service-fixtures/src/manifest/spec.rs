@@ -47,6 +47,9 @@ pub enum ServiceImage {
     /// `clean-slate-nsh-userspace`, the native shell (#388). It reads a `DesktopLaunchPage`
     /// for its pid and console line, like the desktop images, but draws nothing.
     NativeShell,
+    /// `clean-slate-file-picker-userspace`, the file picker (#458). The kernel opens a pick
+    /// session only with the live instance of a row running this image.
+    FilePicker,
 }
 
 impl ServiceImage {
@@ -70,7 +73,8 @@ impl ServiceImage {
             | Self::Monitor
             | Self::Documents
             | Self::SpawnProbe
-            | Self::NativeShell => false,
+            | Self::NativeShell
+            | Self::FilePicker => false,
         }
     }
 
@@ -97,11 +101,12 @@ impl ServiceImage {
             Self::Documents => "documents",
             Self::SpawnProbe => "spawn-probe",
             Self::NativeShell => "nsh",
+            Self::FilePicker => "file-picker",
         }
     }
 
-    /// The #118 desktop images, the #311 terminal, the #380 task monitor and the #415
-    /// Documents app, which read a `DesktopLaunchPage`.
+    /// The #118 desktop images, the #311 terminal, the #380 task monitor, the #415 Documents
+    /// app and the #458 file picker, which read a `DesktopLaunchPage`.
     pub const fn is_desktop(self) -> bool {
         matches!(
             self,
@@ -111,6 +116,7 @@ impl ServiceImage {
                 | Self::Terminal
                 | Self::Monitor
                 | Self::Documents
+                | Self::FilePicker
         )
     }
 }
@@ -227,9 +233,11 @@ pub enum Grant {
     /// Root `READ | WRITE | DIRECTORY` on the home folder,
     /// `clean_slate_native_abi::directory::HOME_DIRECTORY_ID` (#390, #509): the user's files,
     /// defined natively (the Linux personality projects it at `/home`). Its handle is written
-    /// into the launch page (`home_handle`). Native shell rows only, which must depend on the
-    /// object-service row (the one holding [`Self::ObjectServiceRole`]), which serves its
-    /// requests. Its `Documents/` folder (#414) is inside it.
+    /// into the launch page (`home_handle`). Native shell and file picker (#458) rows only,
+    /// which must depend on the object-service row (the one holding
+    /// [`Self::ObjectServiceRole`]), which serves its requests. Its `Documents/` folder (#414)
+    /// is inside it. It carries no `DELEGATE`: the picker hands out one file at a time only
+    /// through the kernel's pick path, never the folder.
     HomeDirectory,
     /// Root `READ | WRITE | DIRECTORY` on the Documents folder alone,
     /// `clean_slate_native_abi::directory::DOCUMENTS_DIRECTORY_ID` (#414, #509): home's
@@ -447,6 +455,7 @@ impl ServiceSpec {
             }
             ServiceImage::NativeShell if self.id.0 == SYSTEM_SHELL_SERVICE_ID.0 => "shell",
             ServiceImage::NativeShell => "nsh",
+            ServiceImage::FilePicker => "file-picker",
         }
     }
 
