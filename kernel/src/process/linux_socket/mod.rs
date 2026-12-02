@@ -517,8 +517,8 @@ pub(crate) mod syscalls {
             None => alloc_socket(ctx.pid, ctx.instance_generation, kind)?,
         };
         let m7_kind = match kind {
-            SocketKindLinux::Udp => SocketKind::LinuxUdp,
-            SocketKindLinux::Tcp => SocketKind::LinuxTcp,
+            SocketKindLinux::Udp => SocketKind::Datagram,
+            SocketKindLinux::Tcp => SocketKind::Stream,
         };
         let opened = with_socket_mut(id, |socket| -> LinuxSyscallResult {
             let outcome = match broker_sync(

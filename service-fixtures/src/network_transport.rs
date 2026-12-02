@@ -535,8 +535,8 @@ mod native_abi_mirrors_the_service_protocol {
         assert_eq!(NET_FRAME_VERSION, NETWORK_PROTOCOL_VERSION);
         assert_eq!(NET_MAX_PAYLOAD_BYTES, MAX_APPLICATION_PAYLOAD_BYTES);
         assert_eq!(NET_MAX_HOSTNAME_BYTES, MAX_REQUEST_HOSTNAME_LEN);
-        assert_eq!(NET_SOCKET_STREAM, SocketKind::LinuxTcp as u8);
-        assert_eq!(NET_SOCKET_DATAGRAM, SocketKind::LinuxUdp as u8);
+        assert_eq!(NET_SOCKET_STREAM, SocketKind::Stream as u8);
+        assert_eq!(NET_SOCKET_DATAGRAM, SocketKind::Datagram as u8);
         assert_eq!(NET_SOCKET_TLS_EXCHANGE, SocketKind::Tcp as u8);
         assert_eq!(
             super::NETWORK_STATUS_PENDING,
@@ -562,7 +562,7 @@ mod native_abi_mirrors_the_service_protocol {
                     kind: NET_SOCKET_STREAM,
                 },
                 NetworkRequest::Open {
-                    kind: SocketKind::LinuxTcp,
+                    kind: SocketKind::Stream,
                 },
             ),
             (
