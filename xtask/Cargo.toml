@@ -27,6 +27,8 @@ clean-slate-package = { path = "../package", features = ["alloc"] }
 clean-slate-sdk-build = { path = "../sdk-build" }
 # The probe constants the native network lanes share with the guest (#359).
 clean-slate-service-fixtures = { path = "../service-fixtures" }
+# The hostile fixture program's attempts and line format, which the isolation lane reads (#478).
+clean-slate-hostile = { path = "../hostile" }
 rcgen = { version = "=0.13.2", default-features = false, features = ["pem", "crypto", "ring"] }
 rustls = { version = "=0.23.26", default-features = false, features = ["ring", "std", "tls12"] }
 time = { version = "=0.3.39", default-features = false, features = ["formatting", "parsing", "macros"] }
