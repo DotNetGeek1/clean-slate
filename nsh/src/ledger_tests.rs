@@ -288,6 +288,37 @@ fn ledger_app_shows_the_pastes_it_received() {
     assert_eq!(requests(&sys)[0].query, LedgerQuery::Pastes);
 }
 
+/// #478: a paste from a spawned program names it as every other row does, `nsh > hostile`,
+/// from the name the pastes answer carries right before it.
+#[test]
+fn a_paste_from_a_spawned_program_names_its_row_and_program() {
+    use clean_slate_native_abi::ledger::ProgramRow;
+    use clean_slate_native_abi::spawn::app_with_program;
+    let hostile = app_with_program(SHELL, 2);
+    let mut sys = desktop();
+    let row = PasteRow {
+        source: hostile,
+        count: 1,
+        bytes: 5,
+        first: wall(WALL_NS),
+        last: wall(WALL_NS),
+    };
+    let pastes = [
+        LedgerRow::Program(ProgramRow::new(hostile, b"hostile")).encode(),
+        LedgerRow::Paste(row).encode(),
+        end(1),
+    ];
+    sys.server_answer_frames(&[&pastes]);
+    let (out, status) = run(&mut sys, "ledger 0x5401 pastes");
+    assert_eq!(status, 0, "{out}");
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[1], "pastes (1)", "{out}");
+    assert!(
+        lines[2].starts_with("  from nsh > hostile (0x5400:2) "),
+        "{out}"
+    );
+}
+
 #[test]
 fn a_section_word_narrows_the_listing() {
     let mut sys = desktop();
@@ -351,6 +382,73 @@ fn ledger_lists_the_apps_with_activity() {
     );
     assert!(lines[2].starts_with("0x5304   monitor "), "{out}");
     assert_eq!(requests(&sys)[0].query, LedgerQuery::Apps);
+}
+
+/// #478: the audit service names a spawned program in the listing, and `ledger hostile` asks
+/// for that program's app.
+#[test]
+fn ledger_names_a_spawned_program_under_its_row() {
+    use clean_slate_native_abi::ledger::ProgramRow;
+    use clean_slate_native_abi::spawn::app_with_program;
+    let hostile = app_with_program(SHELL, 2);
+    let listing = || {
+        [
+            LedgerRow::App(AppRow {
+                app: SHELL,
+                last: wall(WALL_NS),
+                files: 1,
+                ..AppRow::default()
+            })
+            .encode(),
+            LedgerRow::Program(ProgramRow::new(hostile, b"hostile")).encode(),
+            LedgerRow::App(AppRow {
+                app: hostile,
+                last: wall(WALL_NS + 5_000_000_000),
+                refusals: 3,
+                ..AppRow::default()
+            })
+            .encode(),
+            end(2),
+        ]
+    };
+    let mut sys = desktop();
+    let apps = listing();
+    sys.server_answer_frames(&[&apps]);
+    let (out, status) = run(&mut sys, "ledger");
+    assert_eq!(status, 0, "{out}");
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(
+        lines[1..],
+        [
+            "0x5400   nsh                  1     0       0  2026-11-30 09:41:02 UTC",
+            "0x5400:2 nsh > hostile        0     0       3  2026-11-30 09:41:07 UTC",
+        ],
+        "{out}"
+    );
+
+    // By its id: the heading names it from the ledger's listing. (By its name the shell asks
+    // the launcher first, which the fake kernel's one port cannot also serve; `pick_app` takes
+    // the name in `a_spawned_program_is_listed_under_its_row`.)
+    let mut sys = desktop();
+    let apps = listing();
+    let refusals = [LedgerRow::Refusal(refused()).encode(), end(1)];
+    sys.server_answer_frames(&[&apps, &refusals]);
+    let (out, status) = run(&mut sys, "ledger 0x5400:2 refused");
+    assert_eq!(status, 0, "{out}");
+    assert!(
+        out.starts_with("nsh > hostile (0x5400:2)\nrefused (1)\n  10.77.0.50:0/tcp"),
+        "{out}"
+    );
+    let asked: Vec<_> = sys
+        .server_answered()
+        .iter()
+        .filter_map(LedgerRequest::decode)
+        .map(|request| (request.query, request.app))
+        .collect();
+    assert_eq!(
+        asked,
+        [(LedgerQuery::Apps, 0), (LedgerQuery::Refusals, hostile)]
+    );
 }
 
 #[test]
@@ -487,6 +585,21 @@ fn rows_read_as_plain_lines() {
         "{file_refusal}"
     );
     assert!(file_refusal.contains(" file write "), "{file_refusal}");
+    // #478: a spawned program's capability refusal names what it asked for and why.
+    let capability = format_refusal(&RefusalRow {
+        class: ResourceClass::Console as u8,
+        outcome_tag: 1,
+        error_code: clean_slate_capability::CapabilityError::InvalidHandle.as_u8(),
+        count: 256,
+        capability: true,
+        ..refused()
+    });
+    assert!(
+        capability.starts_with("  console invalid-handle "),
+        "{capability}"
+    );
+    assert!(capability.contains(" capability "), "{capability}");
+    assert!(capability.contains("  256x  "), "{capability}");
 
     let empty = format_section(Section::Files, &[], &PageEnd::default());
     assert_eq!(empty, "files (0)\n  (none)\n");
@@ -515,4 +628,56 @@ fn rows_read_as_plain_lines() {
         listing.lines().nth(1).unwrap().starts_with("0x77     -  "),
         "{listing}"
     );
+}
+
+/// #478: a spawned program is listed right under its row, named after it, and `ledger hostile`
+/// or `ledger 0x5400:2` picks it.
+#[test]
+fn a_spawned_program_is_listed_under_its_row() {
+    use clean_slate_native_abi::ledger::ProgramRow;
+    use clean_slate_native_abi::spawn::app_with_program;
+    let hostile = app_with_program(SHELL, 2);
+    let hello = app_with_program(0x5304, 1);
+    let mut names = Names::new(None);
+    names.add(SHELL, "nsh");
+    names.add_program(ProgramRow::new(hostile, b"hostile"));
+    let at = |ns| AppRow {
+        last: wall(WALL_NS + ns),
+        ..AppRow::default()
+    };
+    let rows = [
+        AppRow {
+            app: SHELL,
+            files: 1,
+            ..at(3)
+        },
+        AppRow { app: 0x77, ..at(5) },
+        AppRow {
+            app: hostile,
+            refusals: 2,
+            ..at(10)
+        },
+        AppRow {
+            app: hello,
+            ..at(1)
+        },
+    ];
+    let listing = format_apps(&rows, &names);
+    let lines: Vec<&str> = listing.lines().collect();
+    assert_eq!(lines.len(), 5, "{listing}");
+    assert!(lines[1].starts_with("0x77     -  "), "{listing}");
+    assert!(lines[2].starts_with("0x5400   nsh "), "{listing}");
+    assert!(
+        lines[3].starts_with("0x5400:2 nsh > hostile        0     0       2  "),
+        "{listing}"
+    );
+    // Its row has nothing in the ledger and no name here: the program stands alone.
+    assert!(
+        lines[4].starts_with("0x5304:1 0x5304 > program 1 "),
+        "{listing}"
+    );
+    assert_eq!(pick_app("hostile", &names), Ok(hostile));
+    assert_eq!(pick_app("0x5400:2", &names), Ok(hostile));
+    assert_eq!(names.label(hostile), "nsh > hostile (0x5400:2)");
+    assert_eq!(names.label(SHELL), "nsh (0x5400)");
 }

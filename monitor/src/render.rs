@@ -21,7 +21,8 @@ use crate::access::{Access, AccessState, Line};
 use crate::table::{Column, Process, Table, MAX_ROWS};
 use crate::text::Text;
 use clean_slate_runtime::ledger::{
-    is_net_refusal, mode_letters, write_destination_row, write_file_name, write_refusal_target,
+    is_net_refusal, mode_letters, write_app_id, write_destination_row, write_file_name,
+    write_program_label, write_refusal_target,
 };
 
 /// The column grid's unit: column widths and the window are whole units.
@@ -570,7 +571,9 @@ pub fn access_cells(line: Line<'_>, now_unix_ns: Option<u64>) -> [Cell; 5] {
         Line::Refusal(row) => {
             let _ = what.write_str("  ");
             let _ = write_refusal_target(row, what);
-            if is_net_refusal(row) {
+            if row.capability {
+                let _ = kind.write_str("cap");
+            } else if is_net_refusal(row) {
                 let _ = kind.write_str("net");
             } else {
                 let letters = mode_letters(1 << row.mode.min(7));
@@ -579,11 +582,26 @@ pub fn access_cells(line: Line<'_>, now_unix_ns: Option<u64>) -> [Cell; 5] {
             let _ = write!(count, "{}x", row.count);
             let _ = last.write_str(age_text(row.last, now_unix_ns).as_str());
         }
+        Line::ProgramsTitle => {
+            let _ = what.write_str(PROGRAMS_TITLE);
+        }
+        // `nsh > hostile`: the view's process name stands for the row; the counts are the
+        // program's refusals, files and destinations.
+        Line::Program(row_name, row, program) => {
+            let _ = what.write_str("  ");
+            let _ = write_program_label(row_name, program, what);
+            let _ = kind.write_str("program");
+            let _ = write!(count, "{}x rf", row.refusals);
+            let _ = write!(bytes, "{}f {}n", row.files, row.destinations);
+            let _ = last.write_str(age_text(row.last, now_unix_ns).as_str());
+        }
         Line::Paste(row) => {
             if row.source == 0 {
                 let _ = what.write_str("  from (no app)");
             } else {
-                let _ = write!(what, "  from app {:#x}", row.source);
+                // `0x5305`, or `0x5400:2` for a spawned program (#478).
+                let _ = what.write_str("  from app ");
+                let _ = write_app_id(row.source, what);
             }
             let _ = kind.write_str("paste");
             let _ = write!(count, "{}x", row.count);
@@ -593,6 +611,9 @@ pub fn access_cells(line: Line<'_>, now_unix_ns: Option<u64>) -> [Cell; 5] {
     }
     cells
 }
+
+/// The heading over the programs a row's processes spawned (#478).
+pub const PROGRAMS_TITLE: &str = "Spawned programs";
 
 /// What the heading band says about the view's process: `nsh  pid 7  app 0x5400`.
 pub fn subject_text(access: &Access) -> Text<64> {
@@ -687,11 +708,11 @@ fn paint_access(canvas: &mut Canvas<'_>, access: &Access) {
 }
 
 fn paint_access_line(canvas: &mut Canvas<'_>, index: usize, line: Line<'_>, now: Option<u64>) {
-    if index % 2 == 1 && !matches!(line, Line::Title(_)) {
+    if index % 2 == 1 && !matches!(line, Line::Title(_) | Line::ProgramsTitle) {
         canvas.fill_rect(row_rect(index), STRIPE);
     }
     let (color, muted) = match line {
-        Line::Title(_) => (PALETTE.accent_cyan, PALETTE.accent_cyan),
+        Line::Title(_) | Line::ProgramsTitle => (PALETTE.accent_cyan, PALETTE.accent_cyan),
         Line::Empty => (PALETTE.text_muted, PALETTE.text_muted),
         _ => (PALETTE.text_primary, PALETTE.text_muted),
     };

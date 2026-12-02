@@ -5,7 +5,7 @@
 //! entry names, which it embeds like the service images (#245). A program gets no authority of
 //! its own; everything it holds is what its parent passed on.
 
-use clean_slate_native_abi::spawn::valid_program_name;
+use clean_slate_native_abi::spawn::{valid_program_name, PROGRAM_BUILTIN_MAX};
 
 /// An image the kernel embeds for the program table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,8 +19,13 @@ pub enum ProgramImage {
 /// One program the kernel may start for a caller.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NativeProgram {
-    /// What a caller names: printable ASCII without spaces, at most `PROGRAM_NAME_MAX`.
+    /// What a caller names: printable ASCII without spaces, at most `PROGRAM_NAME_MAX`. It is
+    /// also the program's identity in the audit log and the privacy ledger (#478).
     pub name: &'static str,
+    /// The program number records carry for `name` (#478, `clean_slate_native_abi::spawn`):
+    /// 1..=`PROGRAM_BUILTIN_MAX`, unique in the table, and never given to another name once
+    /// an image has shipped with it, since ledgers on disk keep it.
+    pub id: u16,
     pub image: ProgramImage,
     /// User stack pages.
     pub stack_pages: u64,
@@ -32,6 +37,7 @@ pub struct NativeProgram {
 /// console it was given, then exits 0, or as its first argument says.
 pub const HELLO_PROGRAM: NativeProgram = NativeProgram {
     name: "hello",
+    id: 1,
     image: ProgramImage::Hello,
     stack_pages: 4,
     memory_pages: 0,
@@ -46,6 +52,7 @@ pub const HELLO_PROGRAM: NativeProgram = NativeProgram {
 /// Its stack holds the runtime's TCP receive buffer (4 KiB).
 pub const HOSTILE_PROGRAM: NativeProgram = NativeProgram {
     name: "hostile",
+    id: 2,
     image: ProgramImage::Hostile,
     stack_pages: 8,
     memory_pages: 0,
@@ -62,17 +69,29 @@ pub fn find_program(name: &[u8]) -> Option<&'static NativeProgram> {
         .find(|program| program.name.as_bytes() == name)
 }
 
-/// Every name is valid and unique, and every program has a stack.
+/// The program whose number is `id` (#478): how the audit service names a program the kernel
+/// stamped on a record.
+pub fn program_by_id(id: u16) -> Option<&'static NativeProgram> {
+    NATIVE_PROGRAMS.iter().find(|program| program.id == id)
+}
+
+/// Every name is valid and unique, every number is a table number and unique, and every
+/// program has a stack.
 pub const fn validate_programs(programs: &[NativeProgram]) -> bool {
     let mut index = 0;
     while index < programs.len() {
         let name = programs[index].name.as_bytes();
-        if !valid_program_name(name) || programs[index].stack_pages == 0 {
+        let id = programs[index].id;
+        if !valid_program_name(name)
+            || programs[index].stack_pages == 0
+            || id == 0
+            || id > PROGRAM_BUILTIN_MAX
+        {
             return false;
         }
         let mut earlier = 0;
         while earlier < index {
-            if bytes_equal(programs[earlier].name.as_bytes(), name) {
+            if bytes_equal(programs[earlier].name.as_bytes(), name) || programs[earlier].id == id {
                 return false;
             }
             earlier += 1;
@@ -128,5 +147,23 @@ mod tests {
             ..HELLO_PROGRAM
         };
         assert!(!validate_programs(&[stackless]));
+    }
+
+    #[test]
+    fn program_numbers_are_unique_table_numbers_and_name_their_program() {
+        assert_eq!(program_by_id(HOSTILE_PROGRAM.id), Some(&HOSTILE_PROGRAM));
+        assert_eq!(program_by_id(HELLO_PROGRAM.id), Some(&HELLO_PROGRAM));
+        assert_eq!(program_by_id(0), None);
+        let same_number = NativeProgram {
+            name: "other",
+            ..HELLO_PROGRAM
+        };
+        assert!(!validate_programs(&[HELLO_PROGRAM, same_number]));
+        for id in [0, PROGRAM_BUILTIN_MAX + 1] {
+            assert!(!validate_programs(&[NativeProgram {
+                id,
+                ..HELLO_PROGRAM
+            }]));
+        }
     }
 }

@@ -6,9 +6,11 @@
 //!   clipboard pastes it received when there are any (#507).
 //! - `ledger APP files|net|refused|pastes` shows one of those.
 //!
-//! `APP` is a name or a manifest row id (`0x5400`). A name is what `ps` shows for a running
-//! process, or what `apps` lists; the two shell rows run the same image, so `nsh` names the
-//! row this shell runs as when both run.
+//! `APP` is a name or an app id: a manifest row id (`0x5400`), or a row id and program number
+//! (`0x5400:2`) for a program a row's process spawned (#478), which the ledger keeps as an app
+//! of its own and the listing shows right under its row as `nsh > hostile`. A name is what `ps`
+//! shows for a running process, what `apps` lists, or a spawned program's name; the two shell
+//! rows run the same image, so `nsh` names the row this shell runs as when both run.
 //!
 //! The ledger port needs `Grant::LedgerReader`; without it the command is refused cleanly.
 //! Output is plain lines, so `>` redirect works.
@@ -20,15 +22,16 @@ use core::fmt::Write;
 
 use clean_slate_native_abi::ledger::PasteRow;
 use clean_slate_native_abi::ledger::{
-    AppRow, DestinationRow, FileRow, LedgerQuery, LedgerRow, PageEnd, RefusalRow, Seen,
+    AppRow, DestinationRow, FileRow, LedgerQuery, LedgerRow, PageEnd, ProgramRow, RefusalRow, Seen,
 };
+use clean_slate_native_abi::spawn::{app_program, app_row};
 use clean_slate_native_abi::status::{
     STATUS_EACCES, STATUS_ECONNREFUSED, STATUS_EINVAL, STATUS_EIO, STATUS_ENOENT,
 };
 use clean_slate_runtime::clock::WallTime;
 use clean_slate_runtime::ledger::{
-    is_net_refusal, lookup_answer, newest_first, write_destination_row, write_file_name,
-    write_modes, write_refusal_target, Ledger,
+    is_net_refusal, lookup_answer, newest_first, write_app_id, write_destination_row,
+    write_file_name, write_modes, write_program_label, write_refusal_target, Ledger,
 };
 use clean_slate_runtime::port::{self, Deadline};
 use clean_slate_runtime::{resources, Error, Syscalls};
@@ -93,6 +96,8 @@ impl Section {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Names {
     entries: Vec<(u64, String)>,
+    /// Spawned programs' names, from the ledger's own listing (#478).
+    programs: Vec<ProgramRow>,
     /// The row this shell runs as, when it knows.
     pub own: Option<u64>,
 }
@@ -101,8 +106,38 @@ impl Names {
     pub fn new(own: Option<u64>) -> Self {
         Self {
             entries: Vec::new(),
+            programs: Vec::new(),
             own,
         }
+    }
+
+    /// Adds the name of a spawned program's app, unless it has one.
+    pub fn add_program(&mut self, program: ProgramRow) {
+        if app_program(program.app) != 0 && !self.programs.iter().any(|p| p.app == program.app) {
+            self.programs.push(program);
+        }
+    }
+
+    /// What the listing calls `app`: its row's name, or for a spawned program its row's name
+    /// (or id) and the program's, `nsh > hostile`.
+    pub fn display_name(&self, app: u64) -> Option<String> {
+        if app_program(app) == 0 {
+            return self.name_of(app).map(String::from);
+        }
+        let row = app_row(app);
+        let row_name = match self.name_of(row) {
+            Some(name) => String::from(name),
+            None => format!("{row:#x}"),
+        };
+        let program = self
+            .programs
+            .iter()
+            .find(|program| program.app == app)
+            .copied()
+            .unwrap_or_else(|| ProgramRow::new(app, b""));
+        let mut text = String::new();
+        let _ = write_program_label(&row_name, &program, &mut text);
+        Some(text)
     }
 
     /// Adds `name` for `app` unless it has one; app 0 (no manifest row) is skipped.
@@ -119,32 +154,42 @@ impl Names {
             .map(|(_, name)| name.as_str())
     }
 
-    /// The apps called `name`, in the order their names were added.
+    /// The apps called `name`, in the order their names were added; then the spawned programs
+    /// called `name`.
     pub fn named(&self, name: &str) -> Vec<u64> {
         self.entries
             .iter()
             .filter(|(_, n)| n == name)
             .map(|(id, _)| *id)
+            .chain(
+                self.programs
+                    .iter()
+                    .filter(|program| program.name() == name.as_bytes())
+                    .map(|program| program.app),
+            )
             .collect()
     }
 
-    /// `nsh (0x5400)`, or `0x5400` without a name.
+    /// `nsh (0x5400)`, `nsh > hostile (0x5400:2)`, or the id alone without a name.
     pub fn label(&self, app: u64) -> String {
-        match self.name_of(app) {
-            Some(name) => format!("{name} ({app:#x})"),
-            None => format!("{app:#x}"),
+        let id = app_id(app);
+        match self.display_name(app) {
+            Some(name) => format!("{name} ({id})"),
+            None => id,
         }
     }
 }
 
-/// `0x5400` or `21504` as an app id.
+/// `0x5400`, or `0x5400:2` for a spawned program.
+pub fn app_id(app: u64) -> String {
+    let mut text = String::new();
+    let _ = write_app_id(app, &mut text);
+    text
+}
+
+/// `0x5400`, `21504` or `0x5400:2` as an app id.
 pub fn parse_app_id(word: &str) -> Option<u64> {
-    match word.strip_prefix("0x").or_else(|| word.strip_prefix("0X")) {
-        Some(hex) => u64::from_str_radix(hex, 16).ok(),
-        None if !word.is_empty() && word.bytes().all(|b| b.is_ascii_digit()) => word.parse().ok(),
-        None => None,
-    }
-    .filter(|&app| app != 0)
+    clean_slate_runtime::ledger::parse_app_id(word)
 }
 
 /// The app `word` names: an id, or a name only one app has (this shell's own row wins when
@@ -162,7 +207,7 @@ pub fn pick_app(word: &str, names: &Names) -> Result<u64, String> {
         several => match names.own.filter(|own| several.contains(own)) {
             Some(own) => Ok(own),
             None => {
-                let ids: Vec<String> = several.iter().map(|app| format!("{app:#x}")).collect();
+                let ids: Vec<String> = several.iter().map(|&app| app_id(app)).collect();
                 Err(format!("{word} names {}; give the id", ids.join(" ")))
             }
         },
@@ -191,7 +236,8 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
-/// The listing of every app with activity.
+/// The listing of every app with activity, newest first, each spawned program (#478) right
+/// under its row (or in its own place when its row has nothing listed).
 pub fn format_apps(rows: &[AppRow], names: &Names) -> String {
     let mut text = format!(
         "{:<8} {:<16} {:>5} {:>5} {:>7}  LAST SEEN\n",
@@ -199,12 +245,29 @@ pub fn format_apps(rows: &[AppRow], names: &Names) -> String {
     );
     let mut rows = rows.to_vec();
     newest_first(&mut rows, |row| row.last);
+    let listed_row = |app: u64| rows.iter().any(|row| row.app == app_row(app));
+    let mut ordered: Vec<&AppRow> = Vec::with_capacity(rows.len());
     for row in &rows {
+        if app_program(row.app) != 0 && listed_row(row.app) {
+            continue;
+        }
+        ordered.push(row);
+        if app_program(row.app) == 0 {
+            ordered.extend(
+                rows.iter()
+                    .filter(|program| app_program(program.app) != 0)
+                    .filter(|program| app_row(program.app) == row.app),
+            );
+        }
+    }
+    for row in ordered {
         let _ = writeln!(
             text,
             "{:<8} {:<16} {:>5} {:>5} {:>7}  {}",
-            format!("{:#x}", row.app),
-            names.name_of(row.app).unwrap_or("-"),
+            app_id(row.app),
+            names
+                .display_name(row.app)
+                .unwrap_or_else(|| String::from("-")),
             row.files,
             row.destinations,
             row.refusals,
@@ -266,7 +329,9 @@ pub fn format_destination(row: &DestinationRow) -> String {
 pub fn format_refusal(row: &RefusalRow) -> String {
     let mut what = String::new();
     let _ = write_refusal_target(row, &mut what);
-    let kind = if is_net_refusal(row) {
+    let kind = if row.capability {
+        String::from("capability")
+    } else if is_net_refusal(row) {
         String::from("net")
     } else {
         let mut mode = String::from("file ");
@@ -336,7 +401,8 @@ pub fn format_section(section: Section, rows: &[LedgerRow], end: &PageEnd) -> St
             LedgerRow::File(row) => files.push(*row),
             LedgerRow::Destination(row) => destinations.push(*row),
             LedgerRow::Refusal(row) => refusals.push(*row),
-            LedgerRow::App(_) | LedgerRow::End(_) | LedgerRow::Paste(_) => {}
+            LedgerRow::App(_) | LedgerRow::Program(_) | LedgerRow::End(_) | LedgerRow::Paste(_) => {
+            }
         }
     }
     newest_first(&mut files, |row| row.last);
@@ -460,25 +526,39 @@ fn list(cx: &mut Context<'_>) -> Status {
     let listed = with_ledger(cx, |sys, ledger, deadline| {
         query(sys, ledger, LedgerQuery::Apps, 0, deadline)
     });
-    let rows: Vec<AppRow> = match listed {
-        Ok((rows, _)) => rows
-            .into_iter()
-            .filter_map(|row| match row {
-                LedgerRow::App(app) => Some(app),
-                _ => None,
-            })
-            .collect(),
+    let listed = match listed {
+        Ok((listed, _)) => listed,
         Err(error) => {
             cx.error("ledger", &ledger_error(error));
             return 1;
         }
     };
+    let rows: Vec<AppRow> = listed
+        .iter()
+        .filter_map(|row| match row {
+            LedgerRow::App(app) => Some(*app),
+            _ => None,
+        })
+        .collect();
     let mut names = gather_names(cx, false);
-    if rows.iter().any(|row| names.name_of(row.app).is_none()) {
+    if rows
+        .iter()
+        .any(|row| names.name_of(app_row(row.app)).is_none())
+    {
         names = gather_names(cx, true);
     }
+    add_programs(&mut names, &listed);
     cx.out.write_str(&format_apps(&rows, &names));
     0
+}
+
+/// The spawned programs' names an apps listing, or a pastes answer, carries.
+fn add_programs(names: &mut Names, listed: &[LedgerRow]) {
+    for row in listed {
+        if let LedgerRow::Program(program) = row {
+            names.add_program(*program);
+        }
+    }
 }
 
 fn show(cx: &mut Context<'_>, word: &str, sections: &[Section]) -> Status {
@@ -486,14 +566,32 @@ fn show(cx: &mut Context<'_>, word: &str, sections: &[Section]) -> Status {
     if parse_app_id(word).is_none() && names.named(word).is_empty() {
         names = gather_names(cx, true);
     }
-    let app = match pick_app(word, &names) {
+    // A spawned program's name (#478), for picking it by name or for the heading, is the
+    // ledger's own: asked on the same connection, before the sections.
+    let picked = pick_app(word, &names);
+    // A word that starts with a digit is an id, never a program name.
+    let wants_programs = match parse_app_id(word) {
+        Some(app) => app_program(app) != 0,
+        None => picked.is_err() && !word.starts_with(|c: char| c.is_ascii_digit()),
+    };
+    let mut app = match picked {
         Ok(app) => app,
-        Err(message) => {
+        Err(message) if !wants_programs => {
             cx.error("ledger", &message);
             return 1;
         }
+        Err(_) => 0,
     };
     let answered = with_ledger(cx, |sys, ledger, deadline| {
+        if wants_programs {
+            if let Ok((listed, _)) = query(sys, ledger, LedgerQuery::Apps, 0, deadline) {
+                add_programs(&mut names, &listed);
+            }
+            match pick_app(word, &names) {
+                Ok(found) => app = found,
+                Err(message) => return Ok(Err(message)),
+            }
+        }
         let mut answers = Vec::new();
         for section in sections {
             answers.push((
@@ -501,10 +599,18 @@ fn show(cx: &mut Context<'_>, word: &str, sections: &[Section]) -> Status {
                 query(sys, ledger, section.query(), app, deadline)?,
             ));
         }
-        Ok(answers)
+        Ok(Ok(answers))
     });
     match answered {
-        Ok(answers) => {
+        Ok(Err(message)) => {
+            cx.error("ledger", &message);
+            1
+        }
+        Ok(Ok(answers)) => {
+            // #478: a pastes answer names each spawned program a paste came from.
+            for (_, (rows, _)) in &answers {
+                add_programs(&mut names, rows);
+            }
             let mut text = format!("{}\n", names.label(app));
             let whole = sections.len() > 1;
             for (section, (rows, end)) in answers {

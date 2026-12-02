@@ -25,8 +25,10 @@
 //! the very instance that connected, as the file ledger attests one, or unattributed once that
 //! instance is gone, so a reused pid is never charged) and writes one `AuditKind::Access`
 //! record of class `Graphics` ([`AccessRecord::paste`]) charged to the destination, so it
-//! counts against the destination's ledger budget (`AUDIT_LEDGER_BUDGET`, #432) and no
-//! ordinary audit traffic can displace it. The text never reaches the kernel.
+//! counts against the destination's ledger budget (`AUDIT_LEDGER_BUDGET`, #432), as one of
+//! its row's records within its instance's or descendant's share (#504), and no ordinary audit
+//! traffic can displace it. Each app is the full app word, so a spawned program on either end
+//! is named as itself under its row (#478). The text never reaches the kernel.
 //!
 //! [`net_app::app_of_instance`]: crate::service::net_app::app_of_instance
 

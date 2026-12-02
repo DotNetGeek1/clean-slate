@@ -7,12 +7,13 @@
 
 use core::fmt::{self, Write};
 
-use clean_slate_capability::{NetDestination, ResourceClass, LEDGER_PORT_ID};
+use clean_slate_capability::{AuditOutcome, NetDestination, ResourceClass, LEDGER_PORT_ID};
 use clean_slate_native_abi::directory::HOME_DIRECTORY_ID;
 use clean_slate_native_abi::ledger::{
     DestinationRow, FileRow, LedgerQuery, LedgerRequest, LedgerRow, LedgerStatus, PageEnd,
-    RefusalRow, Seen, LEDGER_FLAG_DOCUMENTS, LEDGER_FLAG_GONE, LEDGER_FLAG_NAME_UNREAD,
+    ProgramRow, RefusalRow, Seen, LEDGER_FLAG_DOCUMENTS, LEDGER_FLAG_GONE, LEDGER_FLAG_NAME_UNREAD,
 };
+use clean_slate_native_abi::spawn::{app_program, app_row, app_with_program};
 use clean_slate_native_abi::status::{STATUS_EINVAL, STATUS_EIO, STATUS_ENOENT};
 
 use crate::port::{Connection, Deadline, Wait};
@@ -188,19 +189,81 @@ pub fn lookup_answer(row: &DestinationRow) -> Option<[u8; 4]> {
     (row.is_lookup() && address != [0; 4]).then_some(address)
 }
 
-/// Whether a refusal was of the network policy (else of a directory, for a file).
+/// Whether a refusal was of the network policy (else of a directory, for a file, or a
+/// spawned program's capability refusal).
 pub const fn is_net_refusal(row: &RefusalRow) -> bool {
-    row.class == ResourceClass::Network as u8
+    row.class == ResourceClass::Network as u8 && !row.capability
 }
 
-/// What was refused: the destination, or `file 0x4d0003` for a file (the ledger keeps a refused
-/// file's object id only).
+/// What was refused: the destination, `file 0x4d0003` for a file (the ledger keeps a refused
+/// file's object id only), or for a spawned program's capability refusal (#478) the class it
+/// asked for and why, `console invalid-handle`.
 pub fn write_refusal_target(row: &RefusalRow, f: &mut impl Write) -> fmt::Result {
-    if is_net_refusal(row) {
+    if row.capability {
+        let class = ResourceClass::from_u8(row.class).map_or("?", ResourceClass::name);
+        let outcome = AuditOutcome {
+            tag: row.outcome_tag,
+            error_code: row.error_code,
+        };
+        write!(f, "{class} {}", outcome.error_name())
+    } else if is_net_refusal(row) {
         write_destination(row.target, f)
     } else {
         write!(f, "file {:#x}", row.target)
     }
+}
+
+/// Between a row's name and the name of a program it spawned (#478): `nsh > hostile`.
+pub const PROGRAM_UNDER: &str = " > ";
+
+/// An app word as the views show it (#478): the row id `0x5400`, or for a spawned program the
+/// row id and the program number, `0x5400:2`. [`parse_app_id`] reads it back.
+pub fn write_app_id(app: u64, f: &mut impl Write) -> fmt::Result {
+    match app_program(app) {
+        0 => write!(f, "{app:#x}"),
+        program => write!(f, "{:#x}:{program}", app_row(app)),
+    }
+}
+
+/// `0x5400`, `21504` or `0x5400:2` as an app word; `None` for anything else or for 0.
+pub fn parse_app_id(word: &str) -> Option<u64> {
+    let number = |text: &str| match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        Some(hex) => u64::from_str_radix(hex, 16).ok(),
+        None if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) => text.parse().ok(),
+        None => None,
+    };
+    let app = match word.split_once(':') {
+        Some((row, program)) => {
+            let row = number(row).filter(|&row| row != 0 && row == app_row(row))?;
+            let program = u16::try_from(number(program)?).ok().filter(|&p| p != 0)?;
+            let app = app_with_program(row, program);
+            (app_program(app) == program).then_some(app)?
+        }
+        None => number(word)?,
+    };
+    (app != 0).then_some(app)
+}
+
+/// A program's label under its row's name (`nsh > hostile`), from the name a [`ProgramRow`]
+/// gives; bytes that are not printable ASCII show as `?`, and an unnamed program by its number.
+pub fn write_program_label(
+    row_name: &str,
+    program: &ProgramRow,
+    f: &mut impl Write,
+) -> fmt::Result {
+    f.write_str(row_name)?;
+    f.write_str(PROGRAM_UNDER)?;
+    if program.name().is_empty() {
+        return write!(f, "program {}", app_program(program.app));
+    }
+    for &byte in program.name() {
+        f.write_char(if byte.is_ascii_graphic() {
+            char::from(byte)
+        } else {
+            '?'
+        })?;
+    }
+    Ok(())
 }
 
 /// The order of last-seen stamps: by boot, then wall-clock stamps after monotonic ones (a
@@ -362,6 +425,60 @@ mod tests {
         let mut text = String::new();
         write_refusal_target(&file, &mut text).unwrap();
         assert_eq!(text, "file 0x4d0003");
+        let capability = RefusalRow {
+            class: ResourceClass::Network as u8,
+            outcome_tag: AuditOutcome::TAG_DENIED,
+            error_code: clean_slate_capability::CapabilityError::UnauthorizedHolder.as_u8(),
+            capability: true,
+            ..RefusalRow::default()
+        };
+        assert!(!is_net_refusal(&capability));
+        let mut text = String::new();
+        write_refusal_target(&capability, &mut text).unwrap();
+        assert_eq!(
+            text,
+            std::format!(
+                "network {}",
+                clean_slate_capability::CapabilityError::UnauthorizedHolder.error_name()
+            )
+        );
+    }
+
+    #[test]
+    fn app_ids_name_the_row_and_any_program_and_read_back() {
+        use std::string::String;
+        let id = |app| {
+            let mut text = String::new();
+            write_app_id(app, &mut text).unwrap();
+            text
+        };
+        assert_eq!(id(0x5400), "0x5400");
+        let hostile = app_with_program(0x5400, 2);
+        assert_eq!(id(hostile), "0x5400:2");
+        assert_eq!(id(u64::MAX), "0xffffffffffffffff");
+        for app in [0x5400, hostile, 21504] {
+            assert_eq!(parse_app_id(&id(app)), Some(app));
+        }
+        assert_eq!(parse_app_id("21504"), Some(0x5400));
+        for junk in [
+            "",
+            "0",
+            "0x0",
+            "nsh",
+            "0x5400:",
+            "0x5400:0",
+            ":2",
+            "0x5400:70000",
+            "0x1:2:3",
+        ] {
+            assert_eq!(parse_app_id(junk), None, "{junk:?}");
+        }
+        let mut label = String::new();
+        write_program_label("nsh", &ProgramRow::new(hostile, b"hostile"), &mut label).unwrap();
+        assert_eq!(label, "nsh > hostile");
+        let mut label = String::new();
+        write_program_label("0x5400", &ProgramRow::new(hostile, b""), &mut label).unwrap();
+        assert_eq!(label, "0x5400 > program 2");
     }
 
     #[test]

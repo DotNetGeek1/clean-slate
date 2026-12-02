@@ -26,13 +26,24 @@
 //! | [`DestinationRow`] | 3 | 1 transport, 2 flags, 3 name length, 4 first boot, 6 last boot, 8 connections closed (lookups for a name), 12 first connections, 16 destination, 24 first ns, 32 last ns, 40 bytes in (u64) and 48 bytes out, or for a name 40 the name (24 bytes) |
 //! | [`RefusalRow`] | 4 | 1 class, 2 flags, 3 outcome tag, 4 first boot, 6 last boot, 8 count (u32), 12 target, 20 first ns, 28 last ns, 36 error code, 37 file mode, 40 rights (u32) |
 //! | [`PasteRow`] | 5 | 2 flags, 4 first boot, 6 last boot, 8 pastes (u32), 12 source app, 20 first ns, 28 last ns, 36 bytes (u64) |
+//! | [`ProgramRow`] | 6 | 1 name length, 8 app, 16 name (32 bytes) |
 //! | [`PageEnd`] | 0x7f | 1 status, 4 next cursor (u32, 0 = no more), 8 rows matching (u32), 16 rows rolled off (u64) |
+//!
+//! An app is the kernel-attested app word (#478, `crate::spawn`): a manifest row id, or for a
+//! spawned program its root row's id and its program number. An [`LedgerQuery::Apps`] answer
+//! names each program it lists: a [`ProgramRow`] comes right before that program's [`AppRow`].
+//! A [`LedgerQuery::Pastes`] answer names each spawned program a paste came from the same way,
+//! right before the [`PasteRow`], when the ledger knows its name. Only `AppRow`s and
+//! `PasteRow`s count towards a page and its cursor.
 //!
 //! Flags: bit 0 the first stamp is wall-clock time, bit 1 the last one is, bit 2 the name
 //! was cut, bit 3 the file is gone (its slot has no name now), bit 4 the file is in the
-//! `Documents/` folder, bit 5 the name could not be read.
+//! `Documents/` folder, bit 5 the name could not be read, bit 6 the refusal is a spawned
+//! program's capability refusal (#478): its class is what the program asked for, its target 0
+//! (the handles it named are not kept), its outcome why it was refused.
 
 use crate::port::PORT_FRAME_BYTES;
+use crate::spawn::PROGRAM_NAME_MAX;
 
 type Frame = [u8; PORT_FRAME_BYTES];
 
@@ -53,12 +64,16 @@ pub const LEDGER_FLAG_NAME_CUT: u8 = 1 << 2;
 pub const LEDGER_FLAG_GONE: u8 = 1 << 3;
 pub const LEDGER_FLAG_DOCUMENTS: u8 = 1 << 4;
 pub const LEDGER_FLAG_NAME_UNREAD: u8 = 1 << 5;
+/// On a [`RefusalRow`]: a capability refusal of a spawned program (#478), not a file or a
+/// network destination.
+pub const LEDGER_FLAG_CAPABILITY: u8 = 1 << 6;
 
 const TAG_APP: u8 = 1;
 const TAG_FILE: u8 = 2;
 const TAG_DESTINATION: u8 = 3;
 const TAG_REFUSAL: u8 = 4;
 const TAG_PASTE: u8 = 5;
+const TAG_PROGRAM: u8 = 6;
 const TAG_END: u8 = 0x7f;
 
 /// What a request lists.
@@ -190,7 +205,8 @@ fn get_seen(frame: &Frame, flags: u8, boots: usize, ns: usize) -> (Seen, Seen) {
 /// One app with activity.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AppRow {
-    /// The app's manifest row id, the kernel-attested identity its records carry.
+    /// The app word, the kernel-attested identity its records carry: the manifest row id, with
+    /// the program number for a spawned program (#478).
     pub app: u64,
     pub first: Seen,
     pub last: Seen,
@@ -200,6 +216,33 @@ pub struct AppRow {
     pub files_rolled: u64,
     pub destinations_rolled: u64,
     pub refusals_rolled: u64,
+}
+
+/// The name of the spawned program an app word names (#478), as the ledger keeps it: the
+/// program-table name, or later a package name. Sent right before the program's [`AppRow`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProgramRow {
+    pub app: u64,
+    pub name: [u8; PROGRAM_NAME_MAX],
+    pub name_len: u8,
+}
+
+impl ProgramRow {
+    /// The row for `app` named `name` (cut to [`PROGRAM_NAME_MAX`] bytes).
+    pub fn new(app: u64, name: &[u8]) -> Self {
+        let len = name.len().min(PROGRAM_NAME_MAX);
+        let mut row = Self {
+            app,
+            name_len: len as u8,
+            ..Self::default()
+        };
+        row.name[..len].copy_from_slice(&name[..len]);
+        row
+    }
+
+    pub fn name(&self) -> &[u8] {
+        &self.name[..usize::from(self.name_len).min(PROGRAM_NAME_MAX)]
+    }
 }
 
 /// One file an app touched.
@@ -270,13 +313,16 @@ pub struct RefusalRow {
     pub count: u32,
     pub first: Seen,
     pub last: Seen,
+    /// A spawned program's capability refusal ([`LEDGER_FLAG_CAPABILITY`]).
+    pub capability: bool,
 }
 
 /// Clipboard text one app received from another (#507): how many pastes and how many bytes,
 /// never the text.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PasteRow {
-    /// The app that set the text (manifest row id); 0 when it had none.
+    /// The app that set the text: its app word, a manifest row id with the program number for
+    /// a spawned program (#478); 0 when it had none.
     pub source: u64,
     /// Pastes recorded (saturating).
     pub count: u32,
@@ -327,6 +373,7 @@ impl LedgerStatus {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LedgerRow {
     App(AppRow),
+    Program(ProgramRow),
     File(FileRow),
     Destination(DestinationRow),
     Refusal(RefusalRow),
@@ -349,6 +396,13 @@ impl LedgerRow {
                 f[40..48].copy_from_slice(&row.files_rolled.to_le_bytes());
                 f[48..56].copy_from_slice(&row.destinations_rolled.to_le_bytes());
                 f[56..64].copy_from_slice(&row.refusals_rolled.to_le_bytes());
+            }
+            Self::Program(row) => {
+                f[0] = TAG_PROGRAM;
+                let name = row.name();
+                f[1] = name.len() as u8;
+                f[8..16].copy_from_slice(&row.app.to_le_bytes());
+                f[16..16 + name.len()].copy_from_slice(name);
             }
             Self::File(row) => {
                 f[0] = TAG_FILE;
@@ -385,6 +439,9 @@ impl LedgerRow {
                 f[0] = TAG_REFUSAL;
                 f[1] = row.class;
                 f[3] = row.outcome_tag;
+                if row.capability {
+                    flags |= LEDGER_FLAG_CAPABILITY;
+                }
                 put_seen(&mut f, &mut flags, row.first, row.last, 4, 20);
                 f[8..12].copy_from_slice(&row.count.to_le_bytes());
                 f[12..20].copy_from_slice(&row.target.to_le_bytes());
@@ -428,6 +485,13 @@ impl LedgerRow {
                     destinations_rolled: u64_at(f, 48),
                     refusals_rolled: u64_at(f, 56),
                 })
+            }
+            TAG_PROGRAM => {
+                let len = usize::from(f[1]);
+                if len > PROGRAM_NAME_MAX {
+                    return None;
+                }
+                Self::Program(ProgramRow::new(u64_at(f, 8), &f[16..16 + len]))
             }
             TAG_FILE => {
                 let (first, last) = get_seen(f, flags, 4, 20);
@@ -485,6 +549,7 @@ impl LedgerRow {
                     count: u32_at(f, 8),
                     first,
                     last,
+                    capability: flags & LEDGER_FLAG_CAPABILITY != 0,
                 })
             }
             TAG_PASTE => {
@@ -571,6 +636,8 @@ mod tests {
                 destinations_rolled: 8,
                 refusals_rolled: 9,
             }),
+            LedgerRow::Program(ProgramRow::new(0x2_0000_5400, &[b'p'; PROGRAM_NAME_MAX])),
+            LedgerRow::Program(ProgramRow::new(0x1_0000_5400, b"hello")),
             LedgerRow::File(FileRow {
                 object: 0x4D0101,
                 modes: 0b11,
@@ -611,6 +678,17 @@ mod tests {
                 count: 3,
                 first: seen(1, 1, true),
                 last: seen(1, 2, false),
+                capability: false,
+            }),
+            LedgerRow::Refusal(RefusalRow {
+                class: 2,
+                outcome_tag: 1,
+                error_code: 1,
+                count: 1280,
+                first: seen(1, 1, true),
+                last: seen(1, 2, true),
+                capability: true,
+                ..RefusalRow::default()
             }),
             LedgerRow::Paste(PasteRow {
                 source: 0x5305,
@@ -630,6 +708,9 @@ mod tests {
             assert_eq!(LedgerRow::decode(&row.encode()), Some(row), "{row:?}");
         }
         assert_eq!(LedgerRow::decode(&[0u8; PORT_FRAME_BYTES]), None);
+        let mut long = LedgerRow::Program(ProgramRow::new(1, b"x")).encode();
+        long[1] = PROGRAM_NAME_MAX as u8 + 1;
+        assert_eq!(LedgerRow::decode(&long), None);
     }
 
     #[test]

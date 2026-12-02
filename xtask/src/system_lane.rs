@@ -21,9 +21,9 @@
 //! The **native shell boot** ([`NATIVE_BOOT`], #405) runs the default image's serial shell, `nsh`,
 //! with no fw_cfg entry:
 //!
-//! 1. The audit flood (#219): [`AUDIT_FLOOD_DENIALS`] Ctrl-A then Ctrl-B, and the audit service
-//!    must print what the ring's per-holder budget kept and exactly how much it lost
-//!    ([`check_audit_flood`]).
+//! 1. The audit flood (#219, #504): [`AUDIT_FLOOD_DENIALS`] Ctrl-A then Ctrl-B, and the audit
+//!    service must print the one record the ring summarised them into, with their exact count,
+//!    and no loss ([`check_audit_flood`]).
 //! 2. Ctrl-Y faults the audit service, which resumes from its persisted cursor
 //!    ([`check_audit_fault`]).
 //! 3. `resolve` and `fetch` from the shell reach the fixture through network generation 1.
@@ -127,12 +127,9 @@ const HOOKS_BANNER: &str =
 /// Init giving up on a row fails the lane whatever step it comes in.
 const GAVE_UP: &[u8] = b"[INIT] gave up";
 const SETTLED: &str = "[INIT] boot settled running=5 down=0; waiting, no deadline";
-/// How many denials the flood step asks for: well past the budget, so most are lost.
+/// How many denials the flood step asks for: more than the audit ring's per-holder budget
+/// (16) and than it holds in all (#219), which the ring must summarise rather than lose (#504).
 const AUDIT_FLOOD_DENIALS: u64 = 100;
-/// `clean_slate_capability::AUDIT_HOLDER_BUDGET`, the records one holder keeps in the audit
-/// ring, stated here rather than taken from the code under test.
-const AUDIT_HOLDER_BUDGET: u64 = 16;
-const _: () = assert!(AUDIT_FLOOD_DENIALS > AUDIT_HOLDER_BUDGET);
 /// One Ctrl-A per denial, then Ctrl-B to commit them.
 const AUDIT_FLOOD_SEND: [u8; AUDIT_FLOOD_DENIALS as usize + 1] = {
     let mut bytes = [0x01; AUDIT_FLOOD_DENIALS as usize + 1];
@@ -437,12 +434,13 @@ fn check_boot_segment(segment: &str, kind: ShellKind) -> Result<State, String> {
 }
 
 /// The flood, in `segment` (the output since it was typed). The kernel's hook line must show it
-/// denied init once (the witness) and then the shell once per Ctrl-A the host typed, in
-/// contiguous sequences, with none allowed and the shell's holder keeping only the budget.
-/// Then the audit service, from its own reads, must print the witness, one lost run of exactly
-/// the denials the budget evicted, and each kept denial, each once and nothing else for those
-/// sequences, before a summary that reaches the last of them. The counts it must match come
-/// from the host: how many bytes it typed and the budget.
+/// denied init once (the witness) and then the shell once per Ctrl-A the host typed, the
+/// shell's denials all summarised (#504) into the one record after the witness (one sequence),
+/// with none allowed. (Its `held` also counts the shell's earlier records the ring still holds,
+/// so it is not checked.) Then the audit service, from its own reads, must print the witness, the shell's
+/// record and its count of exactly the denials typed, each once and nothing else for those
+/// sequences (no lost run), before a summary that reaches the last of them. The count it must
+/// match comes from the host: how many bytes it typed.
 fn check_audit_flood(segment: &str, state: State) -> Result<State, String> {
     let hook = only_kernel_line(segment, "[HOOK] audit flood ")?;
     let witness = number(hook, "witness-seq")?;
@@ -452,12 +450,11 @@ fn check_audit_flood(segment: &str, state: State) -> Result<State, String> {
         || number(hook, "holder")? != state.shell.pid
         || number(hook, "denials")? != AUDIT_FLOOD_DENIALS
         || first != witness + 1
-        || next != first + AUDIT_FLOOD_DENIALS
+        || next != first + 1
         || number(hook, "allowed")? != 0
-        || number(hook, "held")? != AUDIT_HOLDER_BUDGET
     {
         return Err(format!(
-            "expected init pid={} denied once, then the shell pid={} denied {AUDIT_FLOOD_DENIALS} times in the next sequences and keeping {AUDIT_HOLDER_BUDGET}: {hook:?}",
+            "expected init pid={} denied once, then the shell pid={} denied {AUDIT_FLOOD_DENIALS} times in one summarised record after it: {hook:?}",
             state.init_pid, state.shell.pid
         ));
     }
@@ -492,18 +489,11 @@ fn check_audit_flood(segment: &str, state: State) -> Result<State, String> {
         })?;
     let reported = &reported[..summary];
 
-    let lost_run = format!(
-        "lost first={first} missing={}",
-        AUDIT_FLOOD_DENIALS - AUDIT_HOLDER_BUDGET
-    );
-    let mut want = vec![
+    let want = [
         format!("#{witness} {} noright audit", state.init_pid),
-        lost_run.clone(),
+        format!("#{first} {} noright audit", state.shell.pid),
+        format!("#{first} n={AUDIT_FLOOD_DENIALS}"),
     ];
-    want.extend(
-        (next - AUDIT_HOLDER_BUDGET..next)
-            .map(|seq| format!("#{seq} {} noright audit", state.shell.pid)),
-    );
     for line in &want {
         let count = reported.iter().filter(|got| *got == line).count();
         if count != 1 {
@@ -1256,9 +1246,8 @@ pub(crate) fn run() -> Result<(), XtaskError> {
     let (before, after) = (native[0], native[native.len() - 1]);
     let (linux_before, linux_after) = (busybox[0], busybox[busybox.len() - 1]);
     println!(
-        "\n[STM ] PASS ({HOOKS_FEATURE} build). Native shell boot: after {AUDIT_FLOOD_DENIALS} audit denials of the shell, the audit service pid={} printed the witness, the {AUDIT_HOLDER_BUDGET} denials the budget kept and exactly {} lost; Ctrl-Y faulted it and init restarted it as pid={}, which resumed from its persisted cursor without printing the flood again; nsh pid={} resolved and fetched through network pid={} gen={}; a fetch held on the fixture's hold port failed with a reset when Ctrl-\\ faulted the network service, init restarted it as pid={} gen={}, the shell's client capability was re-issued for it, and from the same shell resolve and fetch worked again; Ctrl-X faulted the console service and Ctrl-N silenced its successor, init restarted it each time (last as pid={}), the shell reconnected and a typed echo reached it; a fetch to port 0 was refused by its network policy and audited under the shell's own pid. BusyBox boot: a wget blocked in a TCP read through network pid={} woke with ECONNRESET when its Linux socket was lost, wget worked again through pid={}, and the refused wget was audited under its forked child",
+        "\n[STM ] PASS ({HOOKS_FEATURE} build). Native shell boot: after {AUDIT_FLOOD_DENIALS} audit denials of the shell, the audit service pid={} printed the witness and the one record that counts all {AUDIT_FLOOD_DENIALS} denials, with nothing lost; Ctrl-Y faulted it and init restarted it as pid={}, which resumed from its persisted cursor without printing the flood again; nsh pid={} resolved and fetched through network pid={} gen={}; a fetch held on the fixture's hold port failed with a reset when Ctrl-\\ faulted the network service, init restarted it as pid={} gen={}, the shell's client capability was re-issued for it, and from the same shell resolve and fetch worked again; Ctrl-X faulted the console service and Ctrl-N silenced its successor, init restarted it each time (last as pid={}), the shell reconnected and a typed echo reached it; a fetch to port 0 was refused by its network policy and audited under the shell's own pid. BusyBox boot: a wget blocked in a TCP read through network pid={} woke with ECONNRESET when its Linux socket was lost, wget worked again through pid={}, and the refused wget was audited under its forked child",
         before.audit_pid,
-        AUDIT_FLOOD_DENIALS - AUDIT_HOLDER_BUDGET,
         after.audit_pid,
         before.shell.pid,
         before.network.pid,
@@ -2136,23 +2125,18 @@ mod tests {
         assert_eq!(BUSYBOX_STEPS[1].expect, Expect::Held);
     }
 
-    /// Init's denial at seq 200, the shell's 100 at 201..=300, of which it keeps 285..=300; the
-    /// service had lost 150..=169 before the flood.
+    /// Init's denial at seq 299, the shell's 100 summarised into seq 300; the service had lost
+    /// 150..=169 before the flood.
     fn flood() -> String {
-        let mut text = format!(
-            "[HOOK] audit flood witness-holder={INIT} witness-seq=200 holder={SHELL} denials=100 first-seq=201 next-seq=301 allowed=0 held=16 reader={AUDIT} reader-reads=1 aged-out=0\n\
+        format!(
+            "[HOOK] audit flood witness-holder={INIT} witness-seq=299 holder={SHELL} denials=100 first-seq=300 next-seq=301 allowed=0 held=1 reader={AUDIT} reader-reads=1 aged-out=0\n\
              [IPC ] console pid={AUDIT}: [ADT ] lost first=150 missing=20\n\
-             [IPC ] console pid={AUDIT}: [ADT ] #200 {INIT} noright audit\n\
-             [IPC ] console pid={AUDIT}: [ADT ] lost first=201 missing=84\n"
-        );
-        for seq in 285..301 {
-            text += &format!("[IPC ] console pid={AUDIT}: [ADT ] #{seq} {SHELL} noright audit\n");
-        }
-        text += &format!(
-            "{}[IPC ] console pid={AUDIT}: [ADT ] drained through=302 records=40 lost=104\n",
+             [IPC ] console pid={AUDIT}: [ADT ] #299 {INIT} noright audit\n\
+             [IPC ] console pid={AUDIT}: [ADT ] #300 {SHELL} noright audit\n\
+             [IPC ] console pid={AUDIT}: [ADT ] #300 n=100\n\
+             {}[IPC ] console pid={AUDIT}: [ADT ] drained through=302 records=4 lost=20\n",
             prompt_line()
-        );
-        text
+        )
     }
 
     fn flood_error(segment: &str) -> String {
@@ -2160,7 +2144,7 @@ mod tests {
     }
 
     #[test]
-    fn the_audit_service_reports_the_witness_the_kept_denials_and_the_exact_loss() {
+    fn the_audit_service_reports_the_witness_and_the_floods_one_exact_summary() {
         assert_eq!(check_audit_flood(&flood(), booted()), Ok(flooded()));
         let unfinished = flood().replace("through=302", "through=299");
         assert!(flood_error(&unfinished).contains("waiting for the audit service"));
@@ -2170,24 +2154,25 @@ mod tests {
         );
         assert!(flood_error(&elsewhere).contains("waiting for the audit service"));
         for (from, to) in [
-            ("missing=84", "missing=85"),
-            ("missing=84", "missing=83"),
-            ("[ADT ] #200 1 noright audit\n", ""),
-            ("[ADT ] #290 ", "[ADT ] #29 "),
+            ("#300 n=100", "#300 n=99"),
+            ("#300 n=100", "#300 n=101"),
+            ("[ADT ] #300 n=100\n", ""),
+            ("[ADT ] #299 1 noright audit\n", ""),
             ("[ADT ] #300 4 noright audit", "[ADT ] #300 5 noright audit"),
         ] {
             let error = flood_error(&flood().replace(from, to));
             assert!(error.contains("expected once"), "{to}: {error}");
         }
         let doubled = flood().replace(
-            "[ADT ] #290 4 noright audit\n",
-            "[ADT ] #290 4 noright audit\n[IPC ] console pid=2: [ADT ] #290 4 noright audit\n",
+            "[ADT ] #300 4 noright audit\n",
+            "[ADT ] #300 4 noright audit\n[IPC ] console pid=2: [ADT ] #300 4 noright audit\n",
         );
         assert!(flood_error(&doubled).contains("2 times"));
         for extra in [
-            "#250 4 noright audit",
-            "lost first=190 missing=11",
+            "#300 n=100 folded",
+            "lost first=280 missing=20",
             "lost first=300 missing=5",
+            "lost first=300 missing=1 holder=4",
         ] {
             let text = flood().replace(
                 &prompt_line(),
@@ -2200,19 +2185,19 @@ mod tests {
         }
         let before_flood = flood().replace(
             "[ADT ] lost first=150 missing=20",
-            "[ADT ] lost first=150 missing=51",
+            "[ADT ] lost first=150 missing=150",
         );
         assert!(flood_error(&before_flood).contains("flood's sequences"));
     }
 
     #[test]
-    fn the_flood_hook_must_show_the_typed_denials_contiguous_and_budgeted() {
+    fn the_flood_hook_must_show_the_typed_denials_summarised_after_the_witness() {
         for (from, to) in [
             ("denials=100", "denials=99"),
-            ("first-seq=201", "first-seq=202"),
-            ("next-seq=301", "next-seq=300"),
+            ("first-seq=300", "first-seq=301"),
+            ("next-seq=301", "next-seq=302"),
+            ("next-seq=301", "next-seq=400"),
             ("allowed=0", "allowed=1"),
-            ("held=16", "held=17"),
             ("witness-holder=1", "witness-holder=3"),
             ("holder=4 denials", "holder=3 denials"),
         ] {

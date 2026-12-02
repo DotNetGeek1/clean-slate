@@ -333,6 +333,7 @@ fn a_summary_round_trips_through_its_block() {
 #[test]
 fn a_header_round_trips_and_junk_is_refused() {
     let header = LedgerHeader {
+        unfiled: 9,
         segment: 2,
         records: 40,
         apps_rolled: 1,
@@ -347,6 +348,200 @@ fn a_header_round_trips_and_junk_is_refused() {
     let mut junk = bytes;
     junk[40] = LEDGER_MAX_APPS as u8 + 1;
     assert_eq!(LedgerHeader::decode(&junk), None);
+    // Earlier versions are checked below; a version from the future does not open.
+    for version in [0, LEDGER_INDEX_VERSION + 1] {
+        let mut other = bytes;
+        other[8..16].copy_from_slice(&version.to_le_bytes());
+        assert_eq!(LedgerHeader::decode(&other), None, "version {version}");
+    }
+}
+
+/// #478: a spawned program's records make a summary of its own, named, which round-trips
+/// through its block; the row's own summary is untouched.
+#[test]
+fn a_spawned_program_has_its_own_named_summary() {
+    use clean_slate_native_abi::spawn::app_with_program;
+    let hostile = app_with_program(SHELL, 2);
+    let mut index = LedgerIndex::new();
+    index.apply(&file(SHELL, HOME_FILE, FileAccess::Write, 1, 10), 0, 1);
+    index.apply(&file_refusal(hostile, 0x4E0001, 11), 0, 1);
+    index.apply(&file_refusal(hostile, 0x4E0001, 12), 0, 1);
+    let shell = index.app(SHELL).unwrap();
+    assert!(shell.program_name().is_empty());
+    assert!(shell.refusals().is_empty());
+    let program = *index.app(hostile).unwrap();
+    assert_eq!(program.program_name(), b"hostile");
+    let [refusal] = program.refusals() else {
+        panic!("{:?}", program.refusals())
+    };
+    assert_eq!(refusal.count, 2);
+    let mut block = [0u8; LEDGER_APP_BLOCK_BYTES];
+    program.encode(&mut block);
+    assert_eq!(AppSummary::decode(&block), Some(program));
+    // A name on a row's block, or one too long, is not a block the index writes.
+    let mut named_row = [0u8; LEDGER_APP_BLOCK_BYTES];
+    shell.encode(&mut named_row);
+    named_row[PROGRAM_NAME_LEN_AT] = 1;
+    assert_eq!(AppSummary::decode(&named_row), None);
+    block[PROGRAM_NAME_LEN_AT] = PROGRAM_NAME_MAX as u8 + 1;
+    assert_eq!(AppSummary::decode(&block), None);
+    // A number the program table does not have is kept, unnamed.
+    let unknown = AppSummary::for_app(app_with_program(SHELL, 0x7000));
+    assert!(unknown.program_name().is_empty());
+}
+
+/// The kernel's launch record of a program (as `native_spawn::launch_event` writes it).
+pub(crate) fn launch(pid: u64, app: u64) -> [u8; 64] {
+    let mut event = AuditEvent::new(
+        AuditKind::Grant,
+        HolderId::KERNEL,
+        ResourceRef::process(pid, 0),
+        Rights::empty(),
+    )
+    .with_subject(HolderId(pid))
+    .with_program(clean_slate_native_abi::spawn::app_program(app));
+    event.handle = app;
+    event.flags = clean_slate_capability::AUDIT_FLAG_LAUNCH;
+    bytes_of(&event)
+}
+
+/// The kernel's end record of a program (`native_spawn::end_event`).
+pub(crate) fn ended(pid: u64, app: u64) -> [u8; 64] {
+    let mut event = launch(pid, app);
+    event[offset_of!(AuditEvent, kind)] = AuditKind::Revoke as u8;
+    event
+}
+
+/// #478 M4: a refusal no launch record names is counted unfiled, not lost silently; a
+/// record shaped like a launch but unmarked is not one.
+#[test]
+fn a_programs_refusal_without_its_launch_record_is_counted_unfiled() {
+    use clean_slate_native_abi::spawn::app_with_program;
+    let hostile = app_with_program(SHELL, 2);
+    let mut index = LedgerIndex::new();
+    let mut unmarked = launch(9, hostile);
+    unmarked[offset_of!(AuditEvent, flags)] = 0;
+    index.apply(&unmarked, 0, 1);
+    index.apply(
+        &denied_use(9, 2, ResourceClass::Console, CapabilityError::InvalidHandle),
+        0,
+        1,
+    );
+    assert!(index.apps().is_empty());
+    assert_eq!(index.unfiled, 1);
+}
+
+/// #478 M4: a program that starts and reaps many short programs cannot push its own entry
+/// out: an ended program's entry is freed, a running one's kept.
+#[test]
+fn ended_programs_free_their_entries_and_a_running_one_stays_filed() {
+    use clean_slate_native_abi::spawn::app_with_program;
+    let hostile = app_with_program(SHELL, 2);
+    let hello = app_with_program(SHELL, 1);
+    let mut index = LedgerIndex::new();
+    index.apply(&launch(9, hostile), 0, 1);
+    for pid in 100..(100 + 4 * LEDGER_PROGRAM_PIDS as u64) {
+        index.apply(&launch(pid, hello), 0, 1);
+        index.apply(&ended(pid, hello), 0, 1);
+    }
+    index.apply(
+        &denied_use(9, 2, ResourceClass::Console, CapabilityError::InvalidHandle),
+        0,
+        1,
+    );
+    assert_eq!(index.app(hostile).unwrap().refusals()[0].count, 1);
+    assert_eq!(index.unfiled, 0);
+    // After its end, the pid files nothing.
+    index.apply(&ended(9, hostile), 0, 1);
+    index.apply(
+        &denied_use(9, 2, ResourceClass::Console, CapabilityError::InvalidHandle),
+        0,
+        1,
+    );
+    assert_eq!(index.unfiled, 1);
+}
+
+pub(crate) fn denied_use(
+    pid: u64,
+    program: u16,
+    class: ResourceClass,
+    error: CapabilityError,
+) -> [u8; 64] {
+    bytes_of(
+        &AuditEvent::new(
+            AuditKind::Authorize,
+            HolderId(pid),
+            ResourceRef {
+                class,
+                id: 0x10007,
+                instance_generation: 0,
+            },
+            Rights::READ,
+        )
+        .with_result(Err(error))
+        .with_program(program),
+    )
+}
+
+/// #478: a spawned program's capability refusals are filed under the app its launch record
+/// named, one entry per class and outcome; a row's own denials stay out of the ledger.
+#[test]
+fn a_programs_capability_refusals_are_filed_under_its_launch_records_app() {
+    use clean_slate_native_abi::spawn::app_with_program;
+    let hostile = app_with_program(SHELL, 2);
+    let mut index = LedgerIndex::new();
+    // Before its launch record, a pid is nobody's.
+    index.apply(
+        &denied_use(9, 2, ResourceClass::Console, CapabilityError::InvalidHandle),
+        0,
+        1,
+    );
+    assert!(index.apps().is_empty());
+    index.apply(&launch(9, hostile), 0, 1);
+    for _ in 0..3 {
+        index.apply(
+            &denied_use(9, 2, ResourceClass::Console, CapabilityError::InvalidHandle),
+            0,
+            1,
+        );
+    }
+    index.apply(
+        &denied_use(9, 2, ResourceClass::Ledger, CapabilityError::InvalidHandle),
+        0,
+        1,
+    );
+    // A row's process (no program) is not filed.
+    index.apply(
+        &denied_use(6, 0, ResourceClass::Console, CapabilityError::InvalidHandle),
+        0,
+        1,
+    );
+    let summary = *index.app(hostile).expect("the program's summary");
+    assert_eq!(summary.program_name(), b"hostile");
+    let refusals = summary.refusals();
+    assert_eq!(refusals.len(), 2);
+    assert!(refusals
+        .iter()
+        .all(|refusal| refusal.capability && refusal.target == 0));
+    assert_eq!(refusals[0].count, 3);
+    assert_eq!(refusals[0].class, ResourceClass::Console as u8);
+    assert_eq!(index.apps().len(), 1);
+    // #504: a summarised record counts every refusal it stands for.
+    let mut summarised = denied_use(9, 2, ResourceClass::Console, CapabilityError::InvalidHandle);
+    summarised[offset_of!(AuditEvent, flags)] = clean_slate_capability::AUDIT_FLAG_REPEATS;
+    summarised[offset_of!(AuditEvent, count)..][..4].copy_from_slice(&250u32.to_le_bytes());
+    index.apply(&summarised, 0, 1);
+    assert_eq!(index.app(hostile).unwrap().refusals()[0].count, 253);
+    // The next boot's pid 9 is another process.
+    index.apply(
+        &denied_use(9, 2, ResourceClass::Console, CapabilityError::InvalidHandle),
+        0,
+        2,
+    );
+    assert_eq!(index.app(hostile).unwrap().refusals()[0].count, 253);
+    let mut block = [0u8; LEDGER_APP_BLOCK_BYTES];
+    summary.encode(&mut block);
+    assert_eq!(AppSummary::decode(&block), Some(summary));
 }
 
 // ---- pastes (#507) ----
@@ -436,26 +631,50 @@ fn a_paste_block_round_trips_and_junk_is_refused() {
     assert!(!empty.decode_pastes(&pastes));
 }
 
+/// #478: a version 3 header holds the unfiled count at 48; a version 1 or 2 header (#507)
+/// must leave 48..64 zero, as those versions did, and still decodes with none.
 #[test]
-fn version_1_and_2_headers_decode_and_others_do_not() {
+fn version_1_2_and_3_headers_decode_and_others_do_not() {
     let header = LedgerHeader {
         segment: 1,
         records: 3,
         apps_rolled: 0,
         app_count: 1,
+        unfiled: 5,
         head: [1; 32],
     };
     let mut bytes = header.encode();
     assert_eq!(LedgerHeader::version(&bytes), Some(LEDGER_INDEX_VERSION));
-    bytes[8] = 1;
-    assert_eq!(LedgerHeader::version(&bytes), Some(LEDGER_INDEX_VERSION_1));
+    assert_eq!(LEDGER_INDEX_VERSION, 3);
     assert_eq!(LedgerHeader::decode(&bytes), Some(header));
-    bytes[8] = 3;
-    assert_eq!(LedgerHeader::version(&bytes), None);
-    assert_eq!(LedgerHeader::decode(&bytes), None);
+    bytes[56] = 1;
+    assert_eq!(LedgerHeader::decode(&bytes), None, "56..64 stay zero");
+    bytes[56] = 0;
+    // An earlier version with a count where it had zero is not one that version wrote.
+    for version in [LEDGER_INDEX_VERSION_1, LEDGER_INDEX_VERSION_2] {
+        bytes[8] = version as u8;
+        assert_eq!(LedgerHeader::version(&bytes), Some(version));
+        assert_eq!(LedgerHeader::decode(&bytes), None, "version {version}");
+    }
+    bytes[48..56].fill(0);
+    let old = LedgerHeader {
+        unfiled: 0,
+        ..header
+    };
+    for version in [LEDGER_INDEX_VERSION_1, LEDGER_INDEX_VERSION_2] {
+        bytes[8] = version as u8;
+        assert_eq!(LedgerHeader::decode(&bytes), Some(old), "version {version}");
+    }
+    for version in [0, 4] {
+        bytes[8] = version;
+        assert_eq!(LedgerHeader::version(&bytes), None);
+        assert_eq!(LedgerHeader::decode(&bytes), None);
+    }
     assert_eq!(ledger_slot_bytes(1), LEDGER_APP_BLOCK_BYTES);
-    assert_eq!(
-        ledger_slot_bytes(2),
-        LEDGER_APP_BLOCK_BYTES + LEDGER_PASTE_BLOCK_BYTES
-    );
+    for version in [2, 3] {
+        assert_eq!(
+            ledger_slot_bytes(version),
+            LEDGER_APP_BLOCK_BYTES + LEDGER_PASTE_BLOCK_BYTES
+        );
+    }
 }

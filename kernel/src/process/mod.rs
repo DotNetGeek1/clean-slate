@@ -305,6 +305,8 @@ impl ProcessRegistry {
     pub(super) fn clear(&mut self) {
         self.processes = [const { Process::EMPTY }; PROCESS_REGISTRY_CAPACITY];
         self.next_instance_generation = InstanceGeneration(1);
+        // #504: a pid reused after the reset is no stale row's member.
+        crate::capability::audit::forget_all_members();
     }
 
     pub(super) fn insert(&mut self, process: Process) -> Result<(), &'static str> {
@@ -375,6 +377,8 @@ impl ProcessRegistry {
             return Err("process registry slot could not be reused before reap");
         }
         *process = Process::EMPTY;
+        // #504 M-1: its row membership for the ring budget ends with it.
+        crate::capability::audit::forget_member(process_id);
         Ok(())
     }
 

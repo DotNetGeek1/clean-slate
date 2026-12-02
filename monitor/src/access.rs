@@ -5,16 +5,25 @@
 //! The model is filled from the ledger port's answers ([`Access::begin`], [`Access::push`],
 //! [`Access::finish`]) and read by the renderer as a list of [`Line`]s: a heading per section,
 //! then its rows. Nothing here does I/O.
+//!
+//! Programs the row's processes spawned are apps of their own in the ledger (#478). The view
+//! lists them after the row's own sections, under a "Spawned programs" heading, one line each
+//! (`nsh > hostile`, with its refusals), from the ledger's apps listing
+//! ([`Access::push_listed`]); a row whose processes spawned nothing shows no such heading.
 
-use clean_slate_native_abi::ledger::PasteRow;
-use clean_slate_native_abi::ledger::{DestinationRow, FileRow, LedgerRow, PageEnd, RefusalRow};
+use clean_slate_native_abi::ledger::{
+    AppRow, DestinationRow, FileRow, LedgerRow, PageEnd, PasteRow, ProgramRow, RefusalRow,
+};
 use clean_slate_native_abi::resources::ProcessName;
+use clean_slate_native_abi::spawn::{app_program, app_row};
 use clean_slate_runtime::ledger::newest_first;
 
 /// Rows of each list the view keeps: as many as the ledger holds for one app (#410).
 pub const MAX_FILES: usize = 16;
 pub const MAX_DESTINATIONS: usize = 16;
 pub const MAX_REFUSALS: usize = 8;
+/// Spawned programs the view lists under its row (#478).
+pub const MAX_PROGRAMS: usize = 4;
 pub const MAX_PASTES: usize = 8;
 
 /// Where the view's answer stands.
@@ -67,6 +76,11 @@ pub enum Line<'a> {
     Paste(&'a PasteRow),
     /// A section with no rows.
     Empty,
+    /// The heading over the spawned programs (#478).
+    ProgramsTitle,
+    /// A program the row's processes spawned: the row's name (the view's process name), the
+    /// program's ledger app row, and its name.
+    Program(&'a str, &'a AppRow, &'a ProgramRow),
 }
 
 /// The process whose app the view shows.
@@ -88,6 +102,10 @@ pub struct Access {
     destination_count: usize,
     refusals: [RefusalRow; MAX_REFUSALS],
     refusal_count: usize,
+    programs: [(AppRow, ProgramRow); MAX_PROGRAMS],
+    program_count: usize,
+    /// The name the apps listing gave just before the next app row.
+    pending_program: Option<ProgramRow>,
     pastes: [PasteRow; MAX_PASTES],
     paste_count: usize,
     /// What each list's last page said: rows matching and rows rolled off.
@@ -133,7 +151,27 @@ const EMPTY_REFUSAL: RefusalRow = RefusalRow {
     count: 0,
     first: SEEN_NONE,
     last: SEEN_NONE,
+    capability: false,
 };
+const EMPTY_APP: AppRow = AppRow {
+    app: 0,
+    first: SEEN_NONE,
+    last: SEEN_NONE,
+    files: 0,
+    destinations: 0,
+    refusals: 0,
+    files_rolled: 0,
+    destinations_rolled: 0,
+    refusals_rolled: 0,
+};
+const EMPTY_PROGRAM: (AppRow, ProgramRow) = (
+    EMPTY_APP,
+    ProgramRow {
+        app: 0,
+        name: [0; clean_slate_native_abi::spawn::PROGRAM_NAME_MAX],
+        name_len: 0,
+    },
+);
 const EMPTY_PASTE: PasteRow = PasteRow {
     source: 0,
     count: 0,
@@ -163,10 +201,40 @@ impl Access {
             destination_count: 0,
             refusals: [EMPTY_REFUSAL; MAX_REFUSALS],
             refusal_count: 0,
+            programs: [EMPTY_PROGRAM; MAX_PROGRAMS],
+            program_count: 0,
+            pending_program: None,
             pastes: [EMPTY_PASTE; MAX_PASTES],
             paste_count: 0,
             ends: [EMPTY_END; 4],
             now_unix_ns: None,
+        }
+    }
+
+    /// The spawned programs listed under the row (#478).
+    pub fn programs(&self) -> &[(AppRow, ProgramRow)] {
+        &self.programs[..self.program_count]
+    }
+
+    /// One row of the ledger's apps listing: keeps the programs spawned under the view's row,
+    /// each with the name the listing gave right before it; past the view's room they are
+    /// dropped.
+    pub fn push_listed(&mut self, row: LedgerRow) {
+        match row {
+            LedgerRow::Program(program) => self.pending_program = Some(program),
+            LedgerRow::App(app) => {
+                let name = self
+                    .pending_program
+                    .take()
+                    .filter(|program| program.app == app.app)
+                    .unwrap_or_else(|| ProgramRow::new(app.app, b""));
+                let under_row = app_program(app.app) != 0 && app_row(app.app) == self.subject.app;
+                if under_row && self.program_count < MAX_PROGRAMS {
+                    self.programs[self.program_count] = (app, name);
+                    self.program_count += 1;
+                }
+            }
+            _ => self.pending_program = None,
         }
     }
 
@@ -211,6 +279,8 @@ impl Access {
         self.file_count = 0;
         self.destination_count = 0;
         self.refusal_count = 0;
+        self.program_count = 0;
+        self.pending_program = None;
         self.paste_count = 0;
         self.ends = [EMPTY_END; 4];
         self.now_unix_ns = now_unix_ns;
@@ -251,6 +321,9 @@ impl Access {
             row.last
         });
         newest_first(&mut self.refusals[..self.refusal_count], |row| row.last);
+        newest_first(&mut self.programs[..self.program_count], |(row, _)| {
+            row.last
+        });
         newest_first(&mut self.pastes[..self.paste_count], |row| row.last);
         self.state = AccessState::Shown;
     }
@@ -261,10 +334,11 @@ impl Access {
         self.state = state;
     }
 
-    /// The view's lines: each section's title, then its rows or [`Line::Empty`]. The pastes
-    /// section is left out while the app received none.
+    /// The view's lines: each section's title, then its rows or [`Line::Empty`], the pastes
+    /// section left out while the app received none; then, when the row's processes spawned
+    /// programs, their heading and one line each.
     pub fn lines(&self) -> impl Iterator<Item = Line<'_>> {
-        Section::ALL
+        let sections = Section::ALL
             .into_iter()
             .filter(move |&section| section != Section::Pastes || self.paste_count > 0)
             .flat_map(move |section| {
@@ -282,7 +356,16 @@ impl Access {
                         Section::Refused => Line::Refusal(&self.refusals[index]),
                         Section::Pastes => Line::Paste(&self.pastes[index]),
                     }))
-            })
+            });
+        let programs = self.programs();
+        let row_name = self.subject.name.as_str();
+        sections
+            .chain((!programs.is_empty()).then_some(Line::ProgramsTitle))
+            .chain(
+                programs
+                    .iter()
+                    .map(move |(row, name)| Line::Program(row_name, row, name)),
+            )
     }
 
     /// Counts the console line reports: files, destinations, refusals.

@@ -292,8 +292,9 @@ pub extern "C" fn _start() -> ! {
             emit_line(
                 &mut emit,
                 format_args!(
-                    "[ADT ] ledger apps={} source={how} records={records}",
-                    index.apps().len()
+                    "[ADT ] ledger apps={} source={how} records={records} unfiled={}",
+                    index.apps().len(),
+                    index.unfiled
                 ),
             );
             Some(ledger)

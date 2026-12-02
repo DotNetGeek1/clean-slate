@@ -30,8 +30,12 @@ pub use access::{GraphicsAccessPhase, PasteDetail};
 pub use audit::{
     authorize_audited, event_for, format_audit_line, AuditEvent, AuditKind, AuditOutcome,
     AuditSink, NetDestination, NetTransport, NullAuditSink, PolicyRefusal, AUDIT_EVENT_SIZE_BYTES,
+    AUDIT_FLAG_FOLDED, AUDIT_FLAG_HANDLE_RANGE, AUDIT_FLAG_LAUNCH, AUDIT_FLAG_REPEATS,
 };
-pub use audit_log::{BoundedAuditLog, Recorded, AUDIT_HOLDER_BUDGET, AUDIT_LEDGER_BUDGET};
+pub use audit_log::{
+    BoundedAuditLog, Charge, Recorded, AUDIT_DESCENDANT_SHARE_PERCENT, AUDIT_HOLDER_BUDGET,
+    AUDIT_INSTANCE_RESERVE_PERCENT, AUDIT_LAUNCH_BUDGET, AUDIT_LEDGER_BUDGET,
+};
 pub use authorize::{authorize, fork_inheritable, validate_delegation};
 pub use delegation::{delegate, delegation_depth, list_holder};
 pub use error::syscall_abi;

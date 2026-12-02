@@ -18,9 +18,10 @@
 //! An index rebuilt from the chain holds only what the chain still keeps: the store keeps the
 //! newest two segments (4094 records), and the index keeps what it summarised before that.
 //!
-//! An index of an earlier version (1, before the paste blocks of #507) is loaded as it is,
-//! with no pastes, and written whole in the current version at once, so the slots are never
-//! a mix of two layouts.
+//! An index of an earlier version (1, before the paste blocks of #507; 2, before the program
+//! names and unfiled count of #478) is loaded as it is, version 1 with no pastes and every
+//! block of either a row's, and written whole in the current version at once, so the slots
+//! are never a mix of two layouts.
 
 use clean_slate_native_abi::status::STATUS_ENOENT;
 use clean_slate_runtime::storage::{Directory, Entry, Object};
@@ -32,7 +33,7 @@ use crate::audit_store::{
 use crate::ledger::{
     ledger_index_bytes, ledger_slot_bytes, AppSummary, LedgerHeader, LedgerIndex,
     LEDGER_APP_BLOCK_BYTES, LEDGER_HEADER_BYTES, LEDGER_INDEX_BYTES, LEDGER_INDEX_NAME,
-    LEDGER_INDEX_VERSION, LEDGER_MAX_APPS, LEDGER_PASTE_BLOCK_BYTES,
+    LEDGER_INDEX_VERSION, LEDGER_INDEX_VERSION_1, LEDGER_MAX_APPS, LEDGER_PASTE_BLOCK_BYTES,
 };
 
 /// Drains between index writes while records keep coming (the drain period is one second).
@@ -103,15 +104,16 @@ impl LedgerStore {
             None => (None, LEDGER_INDEX_VERSION),
         };
         let head = ChainPosition::of(chain);
+        let segments = kept_segments(sys, directory)?;
         if loaded == Some(head) {
             if version != LEDGER_INDEX_VERSION {
                 // An earlier layout: written whole now (`written` is still `None`).
                 store.write(sys, index, head)?;
             }
             store.written = loaded;
+            rebuild_programs(sys, &segments, chain, index)?;
             return Ok((store, LedgerSource::Index));
         }
-        let segments = kept_segments(sys, directory)?;
         let start = loaded.and_then(|position| find(sys, &segments, position).transpose());
         let source = match start {
             Some(Ok(start)) => LedgerSource::CaughtUp(replay(sys, &segments, start, index)?),
@@ -122,6 +124,7 @@ impl LedgerStore {
             }
         };
         index.finish();
+        rebuild_programs(sys, &segments, chain, index)?;
         store.write(sys, index, head)?;
         Ok((store, source))
     }
@@ -184,6 +187,7 @@ impl LedgerStore {
             records: head.records,
             apps_rolled: index.apps_rolled,
             app_count: index.apps().len() as u64,
+            unfiled: index.unfiled,
             head: head.head,
         };
         self.object.write_at(sys, 0, &header.encode())?;
@@ -236,11 +240,14 @@ fn load<S: Syscalls>(
             index.clear();
             return Ok(None);
         }
-        let Some(mut summary) = AppSummary::decode(&block) else {
+        let summary = AppSummary::decode(&block)
+            // Program names came with version 3: an earlier block names none.
+            .filter(|summary| version == LEDGER_INDEX_VERSION || summary.program_name().is_empty());
+        let Some(mut summary) = summary else {
             index.clear();
             return Ok(None);
         };
-        if version == LEDGER_INDEX_VERSION {
+        if version != LEDGER_INDEX_VERSION_1 {
             let at = at + LEDGER_APP_BLOCK_BYTES as u64;
             if entry.object.read_at(sys, at, &mut pastes)? != LEDGER_PASTE_BLOCK_BYTES
                 || !summary.decode_pastes(&pastes)
@@ -256,6 +263,7 @@ fn load<S: Syscalls>(
         return Ok(None);
     }
     index.apps_rolled = header.apps_rolled;
+    index.unfiled = header.unfiled;
     // Loading marked nothing to write.
     index.take_dirty();
     Ok(Some((
@@ -366,6 +374,50 @@ fn replay<S: Syscalls>(
         }
     }
     Ok(added)
+}
+
+/// Rebuilds the index's map of running programs (#478) from the kernel's launch and end
+/// records of the chain's current boot `chain.boot`, which a restarted audit service needs for
+/// the programs still running; the map lives only in memory. A boot whose records the store
+/// has not started on (`next_since` 1, the cursor `begin_boot` sets) has none, and costs no read.
+fn rebuild_programs<S: Syscalls>(
+    sys: &mut S,
+    segments: &[Option<Segment>; 2],
+    chain: &SegmentHeader,
+    index: &mut LedgerIndex,
+) -> Result<(), Error> {
+    index.forget_programs();
+    if chain.next_since <= 1 {
+        return Ok(());
+    }
+    let mut blocks = [0u8; REPLAY_BLOCKS * AUDIT_STORE_BLOCK_BYTES];
+    for segment in segments.iter().flatten() {
+        let mut record = 0;
+        while record < segment.header.records {
+            let count = (segment.header.records - record).min(REPLAY_BLOCKS as u64) as usize;
+            let want = count * AUDIT_STORE_BLOCK_BYTES;
+            let offset = (record + 1) * AUDIT_STORE_BLOCK_BYTES as u64;
+            if segment
+                .entry
+                .object
+                .read_at(sys, offset, &mut blocks[..want])?
+                != want
+            {
+                return Ok(());
+            }
+            for block in blocks[..want].chunks_exact(AUDIT_STORE_BLOCK_BYTES) {
+                let mut boot = [0u8; 8];
+                boot.copy_from_slice(&block[72..80]);
+                if u64::from_le_bytes(boot) == chain.boot {
+                    let mut event = [0u8; 64];
+                    event.copy_from_slice(&block[..64]);
+                    index.note_program(&event, chain.boot);
+                }
+            }
+            record += count as u64;
+        }
+    }
+    Ok(())
 }
 
 /// Adds one stored record block (the 64-byte event, its wall time, its boot) to `index`.

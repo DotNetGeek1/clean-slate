@@ -1,6 +1,7 @@
 use super::*;
 use crate::audit_store::AuditStore;
 use crate::ledger::tests::{file, net_refusal, tcp, HOME_FILE, MONITOR, SHELL};
+use crate::ledger::{LEDGER_INDEX_VERSION_1, LEDGER_INDEX_VERSION_2, LEDGER_SLOT_BYTES};
 use clean_slate_native_abi::object::FileAccess;
 use clean_slate_runtime::fake::FakeKernel;
 use std::vec::Vec;
@@ -192,34 +193,132 @@ fn the_index_is_written_every_few_drains_while_records_come() {
         .unwrap());
 }
 
-/// Rewrites the index on disk in the version 1 layout (#410): the same header but version 1,
-/// and the app blocks alone, as a build from before #507 left it.
-fn downgrade_to_version_1(sys: &mut FakeKernel) {
-    use crate::ledger::LEDGER_INDEX_VERSION_1;
+/// #478 M4: an audit service restarted mid-boot still files a running program's refusals:
+/// the map of running programs is rebuilt from the boot's launch records in the chain, and the
+/// count of unfiled refusals is kept with the index.
+#[test]
+fn a_restarted_service_still_files_a_running_programs_refusals() {
+    use crate::ledger::tests::{denied_use, launch};
+    use clean_slate_capability::{CapabilityError, ResourceClass};
+    let hostile = clean_slate_native_abi::spawn::app_with_program(SHELL, 2);
+    let mut sys = store_kernel();
+    let mut first = Service::boot(&mut sys);
+    let unfiled = denied_use(8, 1, ResourceClass::Console, CapabilityError::InvalidHandle);
+    first.drain(&mut sys, &[launch(9, hostile), unfiled], true);
+    assert_eq!(first.index.unfiled, 1);
+    // The service restarts within the boot: no `begin_boot`, the index at the chain's head.
+    let (chain, _) = AuditStore::open(&mut sys, DIRECTORY).expect("chain");
+    let mut index = LedgerIndex::new();
+    let (_, source) = LedgerStore::open(&mut sys, DIRECTORY, chain.header(), &mut index).unwrap();
+    assert_eq!(source, LedgerSource::Index);
+    assert_eq!(index.unfiled, 1, "the count is kept with the index");
+    index.apply(
+        &denied_use(9, 2, ResourceClass::Console, CapabilityError::InvalidHandle),
+        0,
+        chain.header().boot,
+    );
+    assert_eq!(index.app(hostile).unwrap().refusals()[0].count, 1);
+    assert_eq!(index.unfiled, 1);
+}
+
+/// #478: a store written before program identity (a version 1 index, records with zero bytes
+/// where the program number now is), as the audit service of that time left it after one drain
+/// of [`boot_one_records`]. Both files are that service's bytes, kept in `fixtures/`.
+const PRE_IDENTITY_LOG: &[u8] = include_bytes!("fixtures/pre-identity-audit.log");
+const PRE_IDENTITY_INDEX: &[u8] = include_bytes!("fixtures/pre-identity-ledger.idx");
+
+#[test]
+fn a_store_from_before_program_identity_opens_as_it_is_and_takes_programs() {
+    let mut sys = store_kernel();
+    for (name, bytes) in [
+        (AUDIT_LOG_NAME, PRE_IDENTITY_LOG),
+        (LEDGER_INDEX_NAME, PRE_IDENTITY_INDEX),
+    ] {
+        let entry = DIRECTORY.create(&mut sys, name).unwrap();
+        entry.object.write_at(&mut sys, 0, bytes).unwrap();
+        DIRECTORY
+            .set_len(&mut sys, entry.slot, bytes.len() as u64)
+            .unwrap();
+        entry.object.commit(&mut sys).unwrap();
+    }
+    assert_eq!(
+        u64::from_le_bytes(PRE_IDENTITY_INDEX[8..16].try_into().unwrap()),
+        1
+    );
+    let (chain, report) = AuditStore::open(&mut sys, DIRECTORY).expect("chain");
+    assert_eq!((report.verified, report.log_damage), (4, None));
+    let mut index = LedgerIndex::new();
+    let (_, source) = LedgerStore::open(&mut sys, DIRECTORY, chain.header(), &mut index).unwrap();
+    assert_eq!(
+        source,
+        LedgerSource::Index,
+        "the old index is used, not rebuilt"
+    );
+    let mut expected = LedgerIndex::new();
+    expected.apply_kept(&boot_one_records(), |_| true, Some(1_000_000), 1);
+    assert_eq!(index.apps(), expected.apps());
+    assert!(index.apps().iter().all(|app| app.program_name().is_empty()));
+
+    // The next boot appends a program's records to the old chain and index.
+    let mut boot2 = Service::boot(&mut sys);
+    assert_eq!(boot2.source, LedgerSource::Index);
+    let hostile = clean_slate_native_abi::spawn::app_with_program(SHELL, 2);
+    boot2.drain(&mut sys, &[net_refusal(hostile, tcp(9, 1), 5)], true);
+    let mut again = LedgerIndex::new();
+    let (chain, _) = AuditStore::open(&mut sys, DIRECTORY).expect("chain");
+    let (_, source) = LedgerStore::open(&mut sys, DIRECTORY, chain.header(), &mut again).unwrap();
+    assert_eq!(source, LedgerSource::Index);
+    assert_eq!(again.app(hostile).unwrap().program_name(), b"hostile");
+    assert_eq!(again.app(SHELL), expected.app(SHELL));
+    let entry = DIRECTORY.open(&mut sys, LEDGER_INDEX_NAME).unwrap();
+    let mut header = [0u8; LEDGER_HEADER_BYTES];
+    entry.object.read_at(&mut sys, 0, &mut header).unwrap();
+    assert_eq!(
+        u64::from_le_bytes(header[8..16].try_into().unwrap()),
+        crate::ledger::LEDGER_INDEX_VERSION,
+        "written back as the current version"
+    );
+}
+
+/// Rewrites the index on disk in an earlier layout, as a build of that time left it: the same
+/// header but `version` and no unfiled count (#478), the app blocks without program names
+/// (bytes 88..128 of the head), and for version 1 (#410) the app blocks alone, with no paste
+/// blocks (#507).
+fn downgrade(sys: &mut FakeKernel, version: u64) {
     let entry = DIRECTORY.open(sys, LEDGER_INDEX_NAME).unwrap();
     let mut header = [0u8; LEDGER_HEADER_BYTES];
     entry.object.read_at(sys, 0, &mut header).unwrap();
     let apps = LedgerHeader::decode(&header).unwrap().app_count as usize;
-    let mut blocks = Vec::new();
+    let mut slots = Vec::new();
     for slot in 0..apps {
-        let mut block = [0u8; LEDGER_APP_BLOCK_BYTES];
+        let mut bytes = vec![0u8; LEDGER_SLOT_BYTES];
         entry
             .object
-            .read_at(sys, block_offset(slot, LEDGER_INDEX_VERSION), &mut block)
+            .read_at(sys, block_offset(slot, LEDGER_INDEX_VERSION), &mut bytes)
             .unwrap();
-        blocks.push(block);
+        bytes[88..128].fill(0);
+        bytes.truncate(ledger_slot_bytes(version));
+        slots.push(bytes);
     }
-    header[8..16].copy_from_slice(&LEDGER_INDEX_VERSION_1.to_le_bytes());
+    header[8..16].copy_from_slice(&version.to_le_bytes());
+    header[48..56].fill(0);
     entry.object.write_at(sys, 0, &header).unwrap();
-    for (slot, block) in blocks.iter().enumerate() {
+    for (slot, bytes) in slots.iter().enumerate() {
         entry
             .object
-            .write_at(sys, block_offset(slot, LEDGER_INDEX_VERSION_1), block)
+            .write_at(sys, block_offset(slot, version), bytes)
             .unwrap();
     }
-    let len = (LEDGER_HEADER_BYTES + apps * LEDGER_APP_BLOCK_BYTES) as u64;
+    let len = (LEDGER_HEADER_BYTES + apps * ledger_slot_bytes(version)) as u64;
     entry.object.truncate(sys, len).unwrap();
     DIRECTORY.set_len(sys, entry.slot, len).unwrap();
+}
+
+fn index_version(sys: &mut FakeKernel) -> u64 {
+    let entry = DIRECTORY.open(sys, LEDGER_INDEX_NAME).unwrap();
+    let mut header = [0u8; LEDGER_HEADER_BYTES];
+    entry.object.read_at(sys, 0, &mut header).unwrap();
+    u64::from_le_bytes(header[8..16].try_into().unwrap())
 }
 
 #[test]
@@ -240,7 +339,7 @@ fn pastes_survive_a_reboot_and_a_version_1_index_still_opens() {
 
     // A version 1 index at the chain's head opens as it is, without pastes, and is written
     // whole in the current layout at once.
-    downgrade_to_version_1(&mut sys);
+    downgrade(&mut sys, LEDGER_INDEX_VERSION_1);
     let boot3 = Service::boot(&mut sys);
     assert_eq!(boot3.source, LedgerSource::Index);
     assert_eq!(boot3.index.apps().len(), 3);
@@ -248,6 +347,7 @@ fn pastes_survive_a_reboot_and_a_version_1_index_still_opens() {
     assert!(boot3.index.app(TERMINAL).unwrap().pastes().is_empty());
     let entry = DIRECTORY.open(&mut sys, LEDGER_INDEX_NAME).unwrap();
     assert_eq!(entry.len, ledger_index_bytes(3) as u64);
+    assert_eq!(index_version(&mut sys), LEDGER_INDEX_VERSION);
     let mut boot4 = Service::boot(&mut sys);
     assert_eq!(boot4.source, LedgerSource::Index);
     assert_eq!(boot4.index.apps(), boot3.index.apps());
@@ -255,9 +355,49 @@ fn pastes_survive_a_reboot_and_a_version_1_index_still_opens() {
     // A version 1 index behind the chain is caught up from it, pastes included.
     boot4.drain(&mut sys, &[paste(SHELL, TERMINAL, 3, 22)], true);
     boot4.drain(&mut sys, &[paste(SHELL, TERMINAL, 4, 23)], false);
-    downgrade_to_version_1(&mut sys);
+    downgrade(&mut sys, LEDGER_INDEX_VERSION_1);
     let boot5 = Service::boot(&mut sys);
     assert_eq!(boot5.source, LedgerSource::CaughtUp(1));
     let from_shell = boot5.index.app(TERMINAL).unwrap().pastes()[0];
     assert_eq!((from_shell.source, from_shell.bytes), (SHELL, 4));
+}
+
+/// #478: an index of version 2 (#507: paste blocks, no program names, header bytes 48..64
+/// zero) at the chain's head opens as it is, pastes included, and is rewritten whole as
+/// version 3, which then carries program names and the unfiled count.
+#[test]
+fn a_version_2_index_opens_with_its_pastes_and_is_rewritten_as_version_3() {
+    use crate::ledger::tests::{denied_use, paste, DOCUMENTS, TERMINAL};
+    use clean_slate_capability::{CapabilityError, ResourceClass};
+    let mut sys = store_kernel();
+    let mut boot1 = Service::boot(&mut sys);
+    boot1.drain(&mut sys, &boot_one_records(), true);
+    boot1.drain(&mut sys, &[paste(DOCUMENTS, TERMINAL, 12, 20)], true);
+    downgrade(&mut sys, LEDGER_INDEX_VERSION_2);
+    assert_eq!(index_version(&mut sys), LEDGER_INDEX_VERSION_2);
+
+    let mut boot2 = Service::boot(&mut sys);
+    assert_eq!(boot2.source, LedgerSource::Index);
+    let pasted = boot2.index.app(TERMINAL).unwrap().pastes()[0];
+    assert_eq!((pasted.source, pasted.bytes), (DOCUMENTS, 12));
+    assert_eq!(index_version(&mut sys), LEDGER_INDEX_VERSION);
+
+    // A paste from a spawned program, and a refusal no launch record files.
+    let hostile = clean_slate_native_abi::spawn::app_with_program(SHELL, 2);
+    let unfiled = denied_use(8, 1, ResourceClass::Console, CapabilityError::InvalidHandle);
+    boot2.drain(
+        &mut sys,
+        &[
+            net_refusal(hostile, tcp(9, 1), 30),
+            paste(hostile, TERMINAL, 7, 31),
+            unfiled,
+        ],
+        true,
+    );
+    let boot3 = Service::boot(&mut sys);
+    assert_eq!(boot3.source, LedgerSource::Index);
+    assert_eq!(boot3.index.unfiled, 1);
+    assert_eq!(boot3.index.app(hostile).unwrap().program_name(), b"hostile");
+    let pastes = boot3.index.app(TERMINAL).unwrap().pastes();
+    assert!(pastes.iter().any(|p| (p.source, p.bytes) == (hostile, 7)));
 }

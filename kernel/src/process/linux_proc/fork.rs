@@ -158,6 +158,13 @@ pub(crate) fn linux_fork(
         fd_inherited: false,
     };
 
+    // #504 M-1: the child counts against its parent's row from its first record (the
+    // inherited grants below) until the registry releases it; the rollback forgets it.
+    if crate::capability::audit::register_fork(parent_pid, child_pid).is_err() {
+        abort_fork_child(child_pid, &cleanup, allocator);
+        return Err(EAGAIN);
+    }
+
     if linux_fd::inherit_for_child(parent_pid, parent_gen, child_pid, child_gen).is_err() {
         abort_fork_child(child_pid, &cleanup, allocator);
         return Err(EAGAIN);
@@ -229,4 +236,6 @@ fn abort_fork_child(child_pid: u64, cleanup: &ForkChildCleanup, allocator: &mut 
             }
         });
     }
+    // The registry release forgets it; this covers a rollback that could not get that far.
+    crate::capability::audit::forget_member(child_pid);
 }

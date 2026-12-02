@@ -51,6 +51,68 @@ pub const SPAWN_OP_STOP: u64 = 3;
 
 /// Longest program name, in bytes: printable ASCII without spaces.
 pub const PROGRAM_NAME_MAX: usize = 32;
+
+// --- program identity (#478) -------------------------------------------------------------
+//
+// A spawned program carries its own identity in the audit log and the privacy ledger, as well
+// as the manifest row that started it (its root ancestor's). The kernel stamps it from its own
+// spawn record; a program cannot name or change it.
+//
+// What identifies a program is its name: the program-table name today
+// (`clean_slate_service_fixtures::native_programs`, [`valid_program_name`]), and the package
+// name once apps are installed from disk (#446). Records carry it as a program number, which
+// names exactly one program for the life of a ledger: a table entry's number is fixed with its
+// name in the table ([`PROGRAM_BUILTIN_MAX`] and below) and never given to another name; an
+// installed package will be given one above it when it is installed, kept with its package
+// name. The audit service keeps the name next to the number in the ledger index, so a summary
+// names its program after the table or the package changes.
+//
+// The number travels in the app word every ledger record already carries (the kernel-attested
+// app, `TrustedCaller::domain`): the row id in bits 0..32, the program number in bits 32..48,
+// and bits 48..64 zero. A row's own instance has program 0, so its app is its row id exactly
+// as before. An app word with any of bits 48..64 set (the self-test app, `u64::MAX`) is opaque:
+// it has no row or program part.
+
+/// Highest program number a program-table entry may have; installed packages (#446) are given
+/// numbers above it.
+pub const PROGRAM_BUILTIN_MAX: u16 = 0x7fff;
+
+const APP_PROGRAM_SHIFT: u32 = 32;
+const APP_ROW_MASK: u64 = 0xffff_ffff;
+
+/// Whether `app` has the row and program parts described above.
+const fn app_is_structured(app: u64) -> bool {
+    app >> 48 == 0
+}
+
+/// The app word of program `program` started (directly or through other programs) by an
+/// instance of the manifest row `row`; `row` itself when `program` is 0. A row id that does not
+/// fit 32 bits is returned as it is.
+pub const fn app_with_program(row: u64, program: u16) -> u64 {
+    if row > APP_ROW_MASK {
+        return row;
+    }
+    row | ((program as u64) << APP_PROGRAM_SHIFT)
+}
+
+/// The manifest row part of `app`: what per-row policy (the network policy, #221 stage E) is
+/// keyed by.
+pub const fn app_row(app: u64) -> u64 {
+    if app_is_structured(app) {
+        app & APP_ROW_MASK
+    } else {
+        app
+    }
+}
+
+/// The program number in `app`, or 0 for a row's own instance or an opaque app.
+pub const fn app_program(app: u64) -> u16 {
+    if app_is_structured(app) {
+        (app >> APP_PROGRAM_SHIFT) as u16
+    } else {
+        0
+    }
+}
 /// Most arguments one child is given.
 pub const SPAWN_ARGS_MAX: usize = 16;
 /// Largest argument block, in bytes, terminators included.
@@ -478,5 +540,22 @@ mod tests {
         assert!(!valid_program_name(&[b'a'; PROGRAM_NAME_MAX + 1]));
         assert!(valid_program_name(&[b'a'; PROGRAM_NAME_MAX]));
         assert!(!valid_program_name(b"tab\t"));
+    }
+
+    #[test]
+    fn an_app_word_holds_its_row_and_program_and_a_row_alone_is_unchanged() {
+        let app = app_with_program(0x5400, 2);
+        assert_eq!(app, 0x2_0000_5400);
+        assert_eq!((app_row(app), app_program(app)), (0x5400, 2));
+        assert_eq!(app_with_program(0x5400, 0), 0x5400);
+        assert_eq!((app_row(0x5400), app_program(0x5400)), (0x5400, 0));
+        let installed = app_with_program(0xffff_ffff, u16::MAX);
+        assert_eq!(
+            (app_row(installed), app_program(installed)),
+            (0xffff_ffff, u16::MAX)
+        );
+        // The self-test app is opaque, and so is a row id too wide to share the word.
+        assert_eq!((app_row(u64::MAX), app_program(u64::MAX)), (u64::MAX, 0));
+        assert_eq!(app_with_program(1 << 40, 3), 1 << 40);
     }
 }

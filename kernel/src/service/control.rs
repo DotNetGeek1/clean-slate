@@ -871,6 +871,9 @@ impl ServiceLifecycleController {
             ProcessId(spawned.pid),
             DomainId(spawned.domain_id),
         );
+        // #504: the instance's records, and its descendants', count against its row's
+        // audit budget; registered before its grants are recorded.
+        crate::capability::audit::register_row_instance(spawned.pid, u64::from(service_id.0));
         let kernel_root_frame = self.kernel_root_frame;
         if let Some(allowance) = context.spec.and_then(|spec| spec.slot_allowance) {
             let holder = clean_slate_capability::HolderId(spawned.pid);

@@ -220,7 +220,15 @@ impl NetDestination {
 /// inherit touched; on an allowed use it is the number of identical uses the ring merged
 /// into this record (see [`crate::BoundedAuditLog`]); on a service launch record (a grant
 /// naming the launched process) it is the slot allowance the manifest row gave the instance,
-/// 0 for the default quota; otherwise 0.
+/// 0 for the default quota; on a denied or refused use the ring summarised
+/// ([`AUDIT_FLAG_REPEATS`], [`AUDIT_FLAG_FOLDED`] in `flags`) it is how many refusals the record
+/// stands for; otherwise 0.
+///
+/// `program` (#478) is the spawned native program the charged holder is, as the kernel's spawn
+/// record names it (the program number of `clean_slate_native_abi::spawn`), or 0 for a manifest
+/// row's instance, a Linux process or the kernel. `flags` takes the first of the three bytes
+/// that were padding before #478/#504 and `program` the last two; they were always zero, so a
+/// record written before reads as "no flags, no program".
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AuditEvent {
@@ -235,9 +243,28 @@ pub struct AuditEvent {
     pub kind: AuditKind,
     pub depth: u8,
     pub outcome: AuditOutcome,
-    pub _pad: [u8; 3],
+    pub flags: u8,
+    pub program: u16,
     pub count: u32,
 }
+
+/// #504: the ring merged later refusals by the same holder of the same operation for the same
+/// reason into this record before a reader saw it; `count` is how many refusals it stands for.
+/// Those may have named other handles or resources: the record keeps the first one's, and its
+/// time.
+pub const AUDIT_FLAG_REPEATS: u8 = 1 << 0;
+/// #504: the holder was at its ring budget, and later allowed uses of this record's very target
+/// (class, resource, rights; another handle perhaps) were counted into it rather than pushing
+/// out its older records: `count` includes them.
+pub const AUDIT_FLAG_FOLDED: u8 = 1 << 1;
+/// #504: with [`AUDIT_FLAG_REPEATS`], the refusals named no live capability (invalid or stale
+/// handles) and no resource (`resource_id` was 0 in each); `handle` is the first handle tried
+/// and `resource_id` holds the last. A record with this flag names no resource: `resource_id`
+/// is overloaded only on such records, since no spare field is left.
+pub const AUDIT_FLAG_HANDLE_RANGE: u8 = 1 << 2;
+/// #478: the kernel's launch record of a spawned program (a grant to the child) or its end
+/// record (a revoke of it), both carrying the child's app word in `handle`.
+pub const AUDIT_FLAG_LAUNCH: u8 = 1 << 3;
 
 /// On-wire audit result: a `CapabilityError` code when denied, a [`PolicyRefusal`] code
 /// when refused.
@@ -322,7 +349,8 @@ impl AuditEvent {
             kind,
             depth: 0,
             outcome: AuditOutcome::allowed(),
-            _pad: [0; 3],
+            flags: 0,
+            program: 0,
             count: 0,
         }
     }
@@ -344,6 +372,25 @@ impl AuditEvent {
         event
     }
 
+    /// A [`Self::lost`] record whose every missing record was `holder`'s (#504): its `subject`
+    /// names the holder, and `program` the spawned program it was (#478).
+    pub const fn lost_by(first: u64, missing: u64, holder: HolderId, program: u16) -> Self {
+        let mut event = Self::lost(first, missing);
+        event.subject = holder;
+        event.program = program;
+        event
+    }
+
+    /// The holder a [`AuditKind::Lost`] record says lost every record of its run, if one did.
+    pub fn lost_holder(&self) -> Option<HolderId> {
+        (self.kind == AuditKind::Lost && self.subject != HolderId::KERNEL).then_some(self.subject)
+    }
+
+    /// Whether the ring summarised more than one refusal into this record (#504).
+    pub const fn is_summary(&self) -> bool {
+        self.flags & (AUDIT_FLAG_REPEATS | AUDIT_FLAG_FOLDED) != 0
+    }
+
     pub fn with_subject(mut self, subject: HolderId) -> Self {
         self.subject = subject;
         self
@@ -356,6 +403,13 @@ impl AuditEvent {
 
     pub fn with_depth(mut self, depth: u8) -> Self {
         self.depth = depth;
+        self
+    }
+
+    /// Names the spawned program the charged holder is (#478). Only the kernel sets it, from
+    /// its own spawn record.
+    pub fn with_program(mut self, program: u16) -> Self {
+        self.program = program;
         self
     }
 
@@ -461,7 +515,12 @@ pub fn format_audit_line(event: &AuditEvent, f: &mut impl core::fmt::Write) -> c
     f.write_str(event.kind.name())?;
     if event.kind == AuditKind::Lost {
         f.write_str(" missing=")?;
-        return write_u64(event.resource_id, f);
+        write_u64(event.resource_id, f)?;
+        if let Some(holder) = event.lost_holder() {
+            f.write_str(" holder=")?;
+            write_u64(holder.0, f)?;
+        }
+        return Ok(());
     }
     if let Some(access) = crate::AccessRecord::from_event(event) {
         return access.write_to(f);
@@ -474,6 +533,13 @@ pub fn format_audit_line(event: &AuditEvent, f: &mut impl core::fmt::Write) -> c
         Some(destination) => {
             f.write_str(" to=")?;
             destination.write_to(f)?;
+        }
+        // #504: a run of handles that named nothing has a range, not a resource.
+        None if event.flags & AUDIT_FLAG_HANDLE_RANGE != 0 => {
+            f.write_str(" handles=")?;
+            write_u64(event.handle, f)?;
+            f.write_str("..")?;
+            write_u64(event.resource_id, f)?;
         }
         None => {
             f.write_str(" resource=")?;
@@ -497,6 +563,16 @@ pub fn format_audit_line(event: &AuditEvent, f: &mut impl core::fmt::Write) -> c
     if event.count != 0 {
         f.write_str(" count=")?;
         write_u64(u64::from(event.count), f)?;
+    }
+    match event.flags & (AUDIT_FLAG_REPEATS | AUDIT_FLAG_FOLDED) {
+        0 => {}
+        AUDIT_FLAG_REPEATS => f.write_str(" summary=repeats")?,
+        AUDIT_FLAG_FOLDED => f.write_str(" summary=folded")?,
+        _ => f.write_str(" summary=repeats,folded")?,
+    }
+    if event.program != 0 {
+        f.write_str(" program=")?;
+        write_u64(u64::from(event.program), f)?;
     }
     f.write_str(" t=")?;
     write_u64(event.timestamp_ns, f)
