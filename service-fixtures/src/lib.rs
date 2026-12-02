@@ -147,3 +147,5 @@ pub const TERMINAL_SHELL_SERVICE_ID: ServiceId = ServiceId(0x0000_5401);
 pub const MONITOR_SERVICE_ID: ServiceId = ServiceId(0x0000_5304);
 /// The #415 Documents app, launched from the rail.
 pub const DOCUMENTS_SERVICE_ID: ServiceId = ServiceId(0x0000_5305);
+/// The #458 file picker: the system's window that hands an app one file the user picked.
+pub const FILE_PICKER_SERVICE_ID: ServiceId = ServiceId(0x0000_5306);

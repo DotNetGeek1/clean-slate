@@ -1395,7 +1395,7 @@ pub(crate) mod tests {
     }
 
     /// Init's `SERVICE_SLOTS`.
-    const SLOTS: usize = 12;
+    const SLOTS: usize = 16;
 
     /// `manifest` with every row's liveness off.
     fn without_liveness(manifest: &'static [ServiceSpec]) -> &'static [ServiceSpec] {

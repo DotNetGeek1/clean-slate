@@ -68,7 +68,8 @@ pub(crate) const LARGE_USER_MAPPING_TABLES: usize = 5;
 pub(crate) const BASE_ADDRESS_SPACE_PAGE_TABLE_FRAMES: usize = 61;
 
 /// Declared services. The desktop set is ten (storage, audit, console, network, the serial
-/// shell, compositor, desktop shell, playground, the terminal's shell and the terminal);
-/// twelve leaves two spare. A `ServiceRecord` is a few dozen bytes, so the table is about a
-/// kilobyte.
-pub(crate) const SERVICE_REGISTRY_CAPACITY: usize = 12;
+/// shell, compositor, desktop shell, playground, the terminal's shell and the terminal); the
+/// default desktop adds the task monitor, Documents and the file picker (#458), thirteen in all;
+/// sixteen leaves room for three more. A `ServiceRecord` is a few dozen bytes, so the table is
+/// about a kilobyte.
+pub(crate) const SERVICE_REGISTRY_CAPACITY: usize = 16;

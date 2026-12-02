@@ -8,6 +8,7 @@ use super::compositor::COMPOSITOR_SERVICE_SPEC;
 use super::console::CONSOLE_SERVICE_SPEC;
 use super::desktop_shell::DESKTOP_SHELL_SERVICE_SPEC;
 use super::documents::DOCUMENTS_SERVICE_SPEC;
+use super::file_picker::FILE_PICKER_SERVICE_SPEC;
 use super::monitor::MONITOR_SERVICE_SPEC;
 use super::network::NETWORK_SERVICE_SPEC;
 use super::playground::PLAYGROUND_SERVICE_SPEC;
@@ -84,8 +85,8 @@ pub const BUSYBOX_DESKTOP_MANIFEST: &[ServiceSpec] = &[
 const _: () = assert!(validate_manifest(BUSYBOX_DESKTOP_MANIFEST).is_ok());
 
 /// The default desktop profile (`q0`, `q1`): the bare desktop's rows, then the terminal's shell
-/// and the terminal (#311), then the task monitor (#380) and the Documents app (#415), which
-/// start only when asked.
+/// and the terminal (#311), then the file picker (#458), then the task monitor (#380) and the
+/// Documents app (#415), which start only when asked.
 pub const SYSTEM_TERMINAL_DESKTOP_MANIFEST: &[ServiceSpec] = &[
     SYSTEM_MANIFEST[0],
     SYSTEM_MANIFEST[1],
@@ -97,6 +98,7 @@ pub const SYSTEM_TERMINAL_DESKTOP_MANIFEST: &[ServiceSpec] = &[
     PLAYGROUND_SERVICE_SPEC,
     TERMINAL_SHELL_SPEC,
     TERMINAL_SERVICE_SPEC,
+    FILE_PICKER_SERVICE_SPEC,
     MONITOR_SERVICE_SPEC,
     DOCUMENTS_SERVICE_SPEC,
 ];
@@ -116,6 +118,7 @@ pub const BUSYBOX_TERMINAL_DESKTOP_MANIFEST: &[ServiceSpec] = &[
     PLAYGROUND_SERVICE_SPEC,
     BUSYBOX_TERMINAL_SHELL_SPEC,
     TERMINAL_SERVICE_SPEC,
+    FILE_PICKER_SERVICE_SPEC,
     MONITOR_SERVICE_SPEC,
     DOCUMENTS_SERVICE_SPEC,
 ];
@@ -579,6 +582,7 @@ pub(super) const fn grant_supported_by_image(grant: Grant, image: ServiceImage) 
                     | ServiceImage::Terminal
                     | ServiceImage::Monitor
                     | ServiceImage::Documents
+                    | ServiceImage::FilePicker
             )
         }
         Grant::NativeSpawn => {
@@ -593,7 +597,10 @@ pub(super) const fn grant_supported_by_image(grant: Grant, image: ServiceImage) 
         }
         // A Linux process cannot make the native call.
         Grant::SystemObserver => !image.is_linux(),
-        Grant::HomeDirectory => matches!(image, ServiceImage::NativeShell),
+        // #458: the file picker lists home with it; the kernel hands out only single files.
+        Grant::HomeDirectory => {
+            matches!(image, ServiceImage::NativeShell | ServiceImage::FilePicker)
+        }
         // #447: the native shell's `app install`, `app list` and `app remove`.
         Grant::AppInstaller => matches!(image, ServiceImage::NativeShell),
         // #464: the graphics apps, whose launch page carries the state directory.

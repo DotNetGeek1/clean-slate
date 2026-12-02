@@ -116,6 +116,19 @@ pub const PORT_OP_BIND_EVENTS: u64 = 10;
 /// kernel attests both apps (unattributed for an instance that is gone) and writes the
 /// record, charged to the receiver; it never sees the text.
 pub const PORT_OP_REPORT_PASTE: u64 = 11;
+/// #458: the server of a live graphics port (the compositor) opens a file pick session for
+/// one of its clients (`crate::picker`): `rsi` its `GFX_SERVE` handle, `rdx` the requesting
+/// client's pid, `r10` the mode (`PICK_MODE_OPEN` or `PICK_MODE_SAVE`), `r8` and `r9` 0. The
+/// caller is authorised first, as for [`PORT_OP_REPORT_PASTE`]: `EACCES` (audited) for anyone
+/// else. Then `EINVAL` for a malformed request, and `EPIPE` when the requester has no open
+/// connection to the port, when no file picker instance is live with an open connection to
+/// it, or when the requester is the picker. Success replaces any open session and returns the
+/// picker's pid.
+pub const PORT_OP_PICK_BEGIN: u64 = 12;
+/// #458: the compositor ends the open pick session of requester `rdx` (cancel, or either side
+/// left): `rsi` its `GFX_SERVE` handle, `r10`, `r8` and `r9` 0. Authorised as
+/// [`PORT_OP_PICK_BEGIN`]; `EPIPE` when no session of that requester is open.
+pub const PORT_OP_PICK_END: u64 = 13;
 
 pub const PORT_SEND_WAIT: u64 = 1;
 pub const PORT_RECV_NONBLOCK: u64 = 1;
