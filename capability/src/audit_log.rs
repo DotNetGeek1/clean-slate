@@ -29,8 +29,9 @@ pub const AUDIT_LEDGER_BUDGET: usize = 32;
 /// at once (#504 H-3), in a lane of their own charged to the kernel: no other record pushes
 /// them out, and they push out no other record. The kernel keeps at most
 /// `MAX_NATIVE_CHILDREN` (6) programs alive at once, each with one launch record and no end
-/// record while it lives, so this lane never has to push out a live program's launch record
-/// (see `launch_victim`); ended programs' pairs go first.
+/// record while it lives, so this lane never has to push out a live program's launch record,
+/// nor the end of a program whose launch a reader has (see `launch_victim`); ended programs'
+/// unread pairs go first, the recording row's own before another row's (#523).
 pub const AUDIT_LAUNCH_BUDGET: usize = 32;
 
 /// The share of a principal's budget in a lane its row's own instance keeps for itself
@@ -56,6 +57,10 @@ const LAUNCH: usize = 2;
 pub struct Charge {
     pub principal: u64,
     pub descendant: bool,
+    /// For a launch or end record ([`AUDIT_FLAG_LAUNCH`], charged to the kernel): the manifest
+    /// row of the program it is about, so the launch lane can make a row's spawn churn pay with
+    /// its own ended programs' records (#523). 0 for every other record, and when unknown.
+    pub row: u64,
 }
 
 impl Charge {
@@ -64,6 +69,16 @@ impl Charge {
         Self {
             principal: holder.0,
             descendant: false,
+            row: 0,
+        }
+    }
+
+    /// The kernel's charge for a program's launch or end record, about a program of `row`.
+    pub const fn launch(row: u64) -> Self {
+        Self {
+            principal: HolderId::KERNEL.0,
+            descendant: false,
+            row,
         }
     }
 }
@@ -221,6 +236,7 @@ impl<const N: usize> BoundedAuditLog<N> {
             charges: [Charge {
                 principal: 0,
                 descendant: false,
+                row: 0,
             }; N],
             tallies: [NO_TALLY; N],
             tally_count: 0,
@@ -451,6 +467,7 @@ impl<const N: usize> BoundedAuditLog<N> {
         event.sequence = self.next_sequence;
         self.next_sequence += 1;
         match room {
+            Some(Some(index)) if lane == LAUNCH => self.evict_launch(index),
             Some(Some(index)) => self.evict(index),
             Some(None) => {
                 // #504 H-2: a descendant past its share with nothing of its own to give up
@@ -510,7 +527,7 @@ impl<const N: usize> BoundedAuditLog<N> {
             return None;
         }
         if lane == LAUNCH {
-            return Some(Some(self.launch_victim()));
+            return Some(Some(self.launch_victim(charge.row)));
         }
         let mine = |pick: &dyn Fn(usize) -> bool| {
             (0..self.len).find(|&index| {
@@ -553,12 +570,25 @@ impl<const N: usize> BoundedAuditLog<N> {
         }
     }
 
-    /// The launch-lane record to push out when the lane is full (#504 H-3): a record the reader
-    /// has; else the oldest record of an ended program (its launch while its end is held, or an
-    /// end whose launch is gone); else the oldest. A live program's launch record is never
-    /// taken while an ended one's is there, and with [`AUDIT_LAUNCH_BUDGET`] above twice the
-    /// kernel's live children there always is one.
-    fn launch_victim(&self) -> usize {
+    /// The launch-lane record to push out when the lane is full, for a record about a program
+    /// of `row` (#504 H-3, #523), in this order:
+    ///
+    /// 1. the oldest record the reader has;
+    /// 2. the oldest unread launch of an ended program (its end is held too) of `row`, then of
+    ///    any row: [`Self::evict_launch`] takes its end with it, so the reader learns of neither
+    ///    and nothing it was told is left without its end;
+    /// 3. the oldest end whose launch is gone, of `row`, then of any row: since unread pairs go
+    ///    together, the reader was handed that launch, and the end is what tells it the program
+    ///    is gone;
+    /// 4. the oldest record, a live program's launch.
+    ///
+    /// So a row's spawn churn pays with its own ended programs' records while it has any, and
+    /// not with another row's program that started, was refused something and ended since the
+    /// last read. The kernel keeps at most `MAX_NATIVE_CHILDREN` (6) programs alive at once, so
+    /// at most 6 unread launches are of live programs and at most 6 unread ends are of programs
+    /// whose launch the reader has (those alive when it last read); with
+    /// [`AUDIT_LAUNCH_BUDGET`] above twice that, steps 3 and 4 are never reached.
+    fn launch_victim(&self, row: u64) -> usize {
         let launches = || (0..self.len).filter(|&index| lane_of(&self.events[index]) == LAUNCH);
         let held = |kind: AuditKind, subject: HolderId| {
             launches().any(|index| {
@@ -569,15 +599,43 @@ impl<const N: usize> BoundedAuditLog<N> {
         if self.events[first].sequence <= self.read_through {
             return first;
         }
+        let ended_launch = |index: usize| {
+            let event = &self.events[index];
+            event.kind != AuditKind::Revoke && held(AuditKind::Revoke, event.subject)
+        };
+        let lone_end = |index: usize| {
+            let event = &self.events[index];
+            event.kind == AuditKind::Revoke && !held(AuditKind::Grant, event.subject)
+        };
+        let of_row = |index: usize| self.charges[index].row == row;
         launches()
-            .find(|&index| {
-                let event = &self.events[index];
-                match event.kind {
-                    AuditKind::Revoke => !held(AuditKind::Grant, event.subject),
-                    _ => held(AuditKind::Revoke, event.subject),
-                }
-            })
+            .find(|&index| of_row(index) && ended_launch(index))
+            .or_else(|| launches().find(|&index| ended_launch(index)))
+            .or_else(|| launches().find(|&index| of_row(index) && lone_end(index)))
+            .or_else(|| launches().find(|&index| lone_end(index)))
             .unwrap_or(first)
+    }
+
+    /// Pushes out launch-lane record `index` and, when it is an unread launch whose program's
+    /// end is held unread too, that end with it (#523): a reader then never sees a launch
+    /// without its end, nor an end it can mistake for one of a program it was told of.
+    fn evict_launch(&mut self, index: usize) {
+        let launch = self.events[index];
+        let end = (launch.kind != AuditKind::Revoke && launch.sequence > self.read_through)
+            .then(|| {
+                (index + 1..self.len).find(|&other| {
+                    let event = &self.events[other];
+                    lane_of(event) == LAUNCH
+                        && event.kind == AuditKind::Revoke
+                        && event.subject == launch.subject
+                })
+            })
+            .flatten();
+        self.evict(index);
+        if let Some(end) = end {
+            // `evict` moved every later record down one.
+            self.evict(end - 1);
+        }
     }
 
     /// The record a full log pushes out for a record that its principal's share has room for
@@ -1119,6 +1177,7 @@ mod tests {
         Charge {
             principal,
             descendant,
+            row: 0,
         }
     }
 
@@ -2130,6 +2189,67 @@ mod tests {
         }
         assert_eq!(log.get(live).unwrap().subject, HolderId(900));
         assert!(usize::from(log.tally(0).held[LAUNCH]) <= AUDIT_LAUNCH_BUDGET);
+    }
+
+    /// A program's launch (`end` false) or end record, as `native_spawn` writes them.
+    fn launch_record(pid: u64, end: bool) -> AuditEvent {
+        let mut event = AuditEvent::new(
+            if end {
+                AuditKind::Revoke
+            } else {
+                AuditKind::Grant
+            },
+            HolderId::KERNEL,
+            ResourceRef::process(pid, 0),
+            Rights::empty(),
+        )
+        .with_subject(HolderId(pid));
+        event.flags = AUDIT_FLAG_LAUNCH;
+        event
+    }
+
+    /// #523: a row running 64 spawn-and-exit cycles between two reads pays with its own ended
+    /// programs' records. Another row's program that started and ended in that time keeps both
+    /// records, and so does the end of a program whose launch the reader already has.
+    #[test]
+    fn spawn_churn_pays_with_its_own_rows_ended_programs() {
+        let (churning, other) = (0x5400, 0x5304);
+        let mut log = BoundedAuditLog::<256>::new();
+        let record = |log: &mut BoundedAuditLog<256>, pid, end, row| {
+            let Recorded::Stored(sequence) =
+                log.record_event_as(launch_record(pid, end), Charge::launch(row))
+            else {
+                panic!("a launch-lane record is always stored")
+            };
+            sequence
+        };
+        // A program of the churning row the reader was told of, still running at the read.
+        let told = record(&mut log, 800, false, churning);
+        log.mark_read(told);
+        let told_end = record(&mut log, 800, true, churning);
+        // Another row's program starts and ends.
+        let launched = record(&mut log, 900, false, other);
+        let ended = record(&mut log, 900, true, other);
+        for pid in 1000..1064u64 {
+            record(&mut log, pid, false, churning);
+            record(&mut log, pid, true, churning);
+        }
+        assert_eq!(log.get(launched).unwrap().subject, HolderId(900));
+        assert_eq!(log.get(ended).unwrap().subject, HolderId(900));
+        assert_eq!(log.get(told_end).unwrap().subject, HolderId(800));
+        assert!(usize::from(log.tally(0).held[LAUNCH]) <= AUDIT_LAUNCH_BUDGET);
+        // No launch is held without its end, but for the told program's (read and pushed out).
+        let held = log.held();
+        for event in held.iter().filter(|e| lane_of(e) == LAUNCH) {
+            let pair = held.iter().any(|e| {
+                lane_of(e) == LAUNCH && e.subject == event.subject && e.kind != event.kind
+            });
+            assert!(pair || event.subject == HolderId(800), "{event:?}");
+        }
+        // Every loss is reported and counted.
+        let records = read_all(&log);
+        let held = records.iter().filter(|e| e.kind != AuditKind::Lost).count() as u64;
+        assert_eq!(held + log.dropped(), log.next_sequence() - 1);
     }
 
     /// #504 H-4: a full ring with the reader stalled: an attacker one below a busy service

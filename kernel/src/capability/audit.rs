@@ -215,15 +215,21 @@ fn row_of(pid: u64) -> Option<(u64, bool)> {
 /// instance and every process it spawned or forked, the latter marked as descendants (H-2);
 /// the holder itself for a process of no row; the kernel's for the kernel's own records and
 /// for a program's launch and end records, which the program must not be able to push out.
+/// A launch or end record also names the row of the program it is about, from the app word it
+/// carries in `handle`, so a row's spawn churn pays with its own ended programs' records (#523).
 fn audit_charge(event: &AuditEvent) -> Charge {
     let holder = event.charged_holder();
-    if holder == HolderId::KERNEL || event.flags & AUDIT_FLAG_LAUNCH != 0 {
+    if event.flags & AUDIT_FLAG_LAUNCH != 0 {
+        return Charge::launch(clean_slate_native_abi::spawn::app_row(event.handle));
+    }
+    if holder == HolderId::KERNEL {
         return Charge::holder(HolderId::KERNEL);
     }
     match row_of(holder.0) {
         Some((row, descendant)) if row != 0 && row <= u64::from(u32::MAX) => Charge {
             principal: ROW_PRINCIPAL | row,
             descendant,
+            row: 0,
         },
         _ => Charge::holder(holder),
     }
@@ -497,7 +503,8 @@ mod tests {
             audit_charge(&refused),
             Charge {
                 principal: ROW_PRINCIPAL | ROW,
-                descendant: true
+                descendant: true,
+                row: 0,
             }
         );
         for pid in [grandchild, kept, instance] {

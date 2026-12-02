@@ -656,6 +656,24 @@ struct PendingLookup {
 /// Spawned programs whose pid the index maps to their app at once (#478).
 pub const LEDGER_PROGRAM_PIDS: usize = 16;
 
+/// One running program the index knows of (#478): a pid, its app word, the order of its launch
+/// record among this boot's, and whether a lost run was read after that launch (#523), so its
+/// end record may have been in it. A free entry has pid 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ProgramEntry {
+    pid: u64,
+    app: u64,
+    launched: u64,
+    may_have_ended: bool,
+}
+
+const NO_PROGRAM: ProgramEntry = ProgramEntry {
+    pid: 0,
+    app: 0,
+    launched: 0,
+    may_have_ended: false,
+};
+
 /// Every app's summary.
 #[derive(Clone, Debug)]
 pub struct LedgerIndex {
@@ -667,11 +685,11 @@ pub struct LedgerIndex {
     dirty: u32,
     pending: Option<PendingLookup>,
     /// The running spawned programs of boot `programs_boot`, from the kernel's launch and end
-    /// records, as (pid, app word); (0, 0) is a free entry. A program's capability refusals
-    /// name only its pid and program number. Pids are not reused within a boot; the map
-    /// starts again with each boot's records.
-    programs: [(u64, u64); LEDGER_PROGRAM_PIDS],
-    next_program: usize,
+    /// records. A program's capability refusals name only its pid and program number. Pids
+    /// are not reused within a boot; the map starts again with each boot's records.
+    programs: [ProgramEntry; LEDGER_PROGRAM_PIDS],
+    /// Launch records read in boot `programs_boot`.
+    launches: u64,
     programs_boot: u64,
     /// Spawned programs' refusals that could not be filed: no launch record named their pid
     /// (#478). Kept with the index, so the omission stays visible.
@@ -694,8 +712,8 @@ impl LedgerIndex {
             apps_rolled: 0,
             dirty: 0,
             pending: None,
-            programs: [(0, 0); LEDGER_PROGRAM_PIDS],
-            next_program: 0,
+            programs: [NO_PROGRAM; LEDGER_PROGRAM_PIDS],
+            launches: 0,
             programs_boot: 0,
             unfiled: 0,
         }
@@ -820,8 +838,8 @@ impl LedgerIndex {
             let app = self
                 .programs
                 .iter()
-                .find(|(known, app)| *known == pid && *app != 0)
-                .map(|(_, app)| *app);
+                .find(|entry| entry.pid == pid && entry.app != 0)
+                .map(|entry| entry.app);
             match app {
                 Some(app) => self.add_refusal(app, refusal, count, at),
                 // #478: a program's refusal with no launch record to file it by is counted.
@@ -832,22 +850,33 @@ impl LedgerIndex {
 
     /// Follows the kernel's launch and end records of boot `boot` (#478): a launch maps the
     /// child's pid to its app word, an end forgets it. Returns whether `event` was one.
+    ///
     /// Children alive at once are bounded by the kernel (`MAX_NATIVE_CHILDREN`, 6), well under
-    /// [`LEDGER_PROGRAM_PIDS`], so a running program's entry is never pushed out while the
-    /// kernel's end records arrive; were they missing, the entry launched longest ago goes.
+    /// [`LEDGER_PROGRAM_PIDS`], and the ring never pushes out a live program's launch record
+    /// nor the end of one whose launch was read (#523), so the map fills only if end records
+    /// went missing all the same. A lost run read after a launch (an [`AuditKind::Lost`]
+    /// record, also followed here) may have held that program's end; entries launched before
+    /// the latest lost run are the ones a full map gives up first, the one launched longest ago
+    /// of them. An entry launched since cannot have lost its end: its program is running.
     pub fn note_program(&mut self, event: &[u8; AUDIT_EVENT_SIZE_BYTES], boot: u64) -> bool {
         if boot != self.programs_boot {
-            self.programs = [(0, 0); LEDGER_PROGRAM_PIDS];
-            self.next_program = 0;
+            self.programs = [NO_PROGRAM; LEDGER_PROGRAM_PIDS];
+            self.launches = 0;
             self.programs_boot = boot;
+        }
+        if AuditRecord::decode(event).kind == AuditKind::Lost as u8 {
+            for entry in self.programs.iter_mut().filter(|entry| entry.pid != 0) {
+                entry.may_have_ended = true;
+            }
+            return true;
         }
         let Some((pid, app, launched)) = program_launch(event) else {
             return false;
         };
         if !launched {
             for entry in &mut self.programs {
-                if entry.0 == pid {
-                    *entry = (0, 0);
+                if entry.pid == pid {
+                    *entry = NO_PROGRAM;
                 }
             }
             return true;
@@ -855,18 +884,31 @@ impl LedgerIndex {
         let slot = self
             .programs
             .iter()
-            .position(|(known, _)| *known == pid || *known == 0)
-            .unwrap_or(self.next_program);
-        self.programs[slot] = (pid, app);
-        self.next_program = (slot + 1) % LEDGER_PROGRAM_PIDS;
+            .position(|entry| entry.pid == pid || entry.pid == 0)
+            .unwrap_or_else(|| {
+                // Full: the entry launched longest ago of those that may have ended, else of all.
+                let oldest = |may_have_ended: bool| {
+                    (0..LEDGER_PROGRAM_PIDS)
+                        .filter(|&slot| self.programs[slot].may_have_ended == may_have_ended)
+                        .min_by_key(|&slot| self.programs[slot].launched)
+                };
+                oldest(true).or_else(|| oldest(false)).unwrap_or(0)
+            });
+        self.launches += 1;
+        self.programs[slot] = ProgramEntry {
+            pid,
+            app,
+            launched: self.launches,
+            may_have_ended: false,
+        };
         true
     }
 
     /// Forgets the running programs, before [`Self::note_program`] reads a boot's records
     /// again (a restarted audit service, #478).
     pub fn forget_programs(&mut self) {
-        self.programs = [(0, 0); LEDGER_PROGRAM_PIDS];
-        self.next_program = 0;
+        self.programs = [NO_PROGRAM; LEDGER_PROGRAM_PIDS];
+        self.launches = 0;
         self.programs_boot = 0;
     }
 

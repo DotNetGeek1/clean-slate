@@ -461,6 +461,116 @@ fn ended_programs_free_their_entries_and_a_running_one_stays_filed() {
     assert_eq!(index.unfiled, 1);
 }
 
+/// #523: a full program map gives up the entries launched before the latest lost run (their
+/// end may have been in it) before an entry launched since, whose program is running.
+#[test]
+fn a_full_program_map_gives_up_entries_whose_end_may_be_lost_first() {
+    use clean_slate_native_abi::spawn::app_with_program;
+    let hostile = app_with_program(SHELL, 2);
+    let hello = app_with_program(SHELL, 1);
+    let mut index = LedgerIndex::new();
+    // Programs whose end records went missing in a lost run.
+    for pid in 100..(100 + LEDGER_PROGRAM_PIDS as u64) {
+        index.apply(&launch(pid, hello), 0, 1);
+    }
+    index.apply(&bytes_of(&AuditEvent::lost(40, 3)), 0, 1);
+    index.apply(&launch(9, hostile), 0, 1);
+    // One of them did end after all, and its entry is taken again; then launches find the map
+    // full, and each gives up one of the entries whose end may be lost, never the running one.
+    let last = 100 + LEDGER_PROGRAM_PIDS as u64 - 1;
+    index.apply(&ended(last, hello), 0, 1);
+    for pid in 200..(200 + LEDGER_PROGRAM_PIDS as u64 - 2) {
+        index.apply(&launch(pid, hello), 0, 1);
+    }
+    assert!(index.programs.iter().all(|entry| entry.pid != 0), "full");
+    index.apply(
+        &denied_use(9, 2, ResourceClass::Console, CapabilityError::InvalidHandle),
+        0,
+        1,
+    );
+    assert_eq!(index.app(hostile).unwrap().refusals()[0].count, 1);
+    assert_eq!(index.unfiled, 0);
+}
+
+/// #523 acceptance, through the kernel's ring: one row runs 64 spawn-and-exit cycles between
+/// two drains while another row's program starts, is refused something and ends. The second
+/// program's refusal is filed under its app, not unfiled; and the ends of the churning row's
+/// programs that were running at the last drain still arrive, so no entry is left behind.
+#[test]
+fn spawn_churn_in_one_row_leaves_another_rows_refusals_filed() {
+    use clean_slate_capability::{BoundedAuditLog, Charge, Recorded};
+    use clean_slate_native_abi::spawn::{app_row, app_with_program};
+    let churning = app_with_program(SHELL, 1);
+    let hostile = app_with_program(MONITOR, 2);
+    let mut ring = BoundedAuditLog::<256>::new();
+    let mut index = LedgerIndex::new();
+    let mut since = 1;
+    let program = |ring: &mut BoundedAuditLog<256>, pid: u64, app: u64, end: bool| {
+        let mut event = AuditEvent::new(
+            if end {
+                AuditKind::Revoke
+            } else {
+                AuditKind::Grant
+            },
+            HolderId::KERNEL,
+            ResourceRef::process(pid, 0),
+            Rights::empty(),
+        )
+        .with_subject(HolderId(pid))
+        .with_program(clean_slate_native_abi::spawn::app_program(app));
+        event.handle = app;
+        event.flags = AUDIT_FLAG_LAUNCH;
+        let recorded = ring.record_event_as(event, Charge::launch(app_row(app)));
+        assert!(matches!(recorded, Recorded::Stored(_)), "{recorded:?}");
+    };
+    let drain = |ring: &mut BoundedAuditLog<256>, index: &mut LedgerIndex, since: &mut u64| loop {
+        let mut page = [AuditEvent::EMPTY; 8];
+        let (count, next) = ring.read_from(*since, &mut page);
+        for event in &page[..count] {
+            index.apply(&bytes_of(event), 0, 1);
+        }
+        ring.mark_read(next - 1);
+        *since = next;
+        if count < page.len() {
+            return;
+        }
+    };
+    // The churning row's six programs are running when the audit service reads.
+    for pid in 100..106 {
+        program(&mut ring, pid, churning, false);
+    }
+    drain(&mut ring, &mut index, &mut since);
+    for pid in 100..106 {
+        program(&mut ring, pid, churning, true);
+    }
+    // The other row's program starts, is refused something, and ends.
+    program(&mut ring, 900, hostile, false);
+    let refused = AuditEvent::new(
+        AuditKind::Authorize,
+        HolderId(900),
+        ResourceRef::object(7),
+        Rights::READ,
+    )
+    .with_result(Err(CapabilityError::InvalidHandle))
+    .with_program(2);
+    ring.record_event_as(refused, Charge::holder(HolderId(900)));
+    program(&mut ring, 900, hostile, true);
+    for pid in 1000..1064 {
+        program(&mut ring, pid, churning, false);
+        program(&mut ring, pid, churning, true);
+    }
+    drain(&mut ring, &mut index, &mut since);
+    assert!(ring.dropped() > 0, "the churn lost records");
+    let summary = index.app(hostile).expect("the refused program's summary");
+    assert_eq!(summary.refusals()[0].count, 1);
+    assert_eq!(index.unfiled, 0);
+    assert!(
+        index.programs.iter().all(|entry| entry.pid == 0),
+        "every program's end arrived: {:?}",
+        index.programs
+    );
+}
+
 pub(crate) fn denied_use(
     pid: u64,
     program: u16,
