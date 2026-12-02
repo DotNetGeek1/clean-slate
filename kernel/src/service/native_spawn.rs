@@ -465,8 +465,8 @@ mod kernel {
     use crate::process::live_instance_generation;
     use crate::sched::work_set::{self, WorkSetBinding};
     use crate::service::package_launch::{
-        load_buffers, loaded, resume_for, Load, LoadOutcome, LoadRequest, LoadStep, Resume,
-        LOAD_TIMEOUT_NS,
+        load_buffers, load_deadline, loaded, resume_for, Load, LoadOutcome, LoadRequest, LoadStep,
+        Resume,
     };
     use crate::service::service_lifecycle_controller_mut;
     use crate::sync::global_cell::GlobalCell;
@@ -639,6 +639,11 @@ mod kernel {
     /// start ends: the caller's restarted syscalls continue it ([`drive_package`]) and never
     /// read user memory again. Every way it ends goes through [`end_load`], which withdraws
     /// the request in flight and frees the loader.
+    ///
+    /// There is one loader and no fairness between callers (review L-b, follow-up): while one
+    /// caller's start loads, every other installed-app start gets `STATUS_EAGAIN`, so a
+    /// spawn-grant holder that starts installed apps in a loop can keep others out. Each hold is
+    /// bounded by the load's deadline (`LOAD_TIMEOUT_NS`).
     struct PendingLoad {
         owner: u64,
         /// `rsi`, `rdx`, `r10`, `r8`, `r9` of the START that began it.
@@ -712,7 +717,13 @@ mod kernel {
         if !with_children(|children| children.has_room()) {
             return STATUS_EAGAIN;
         }
-        let deadline = now_ns().map(|now| now.saturating_add(LOAD_TIMEOUT_NS));
+        // Review L-a: no calibrated clock, no deadline, so no load.
+        let Some(deadline) = load_deadline(now_ns()) else {
+            kernel_log_fmt(format_args!(
+                "[SPWN] package load refused parent={caller}: no calibrated clock\n"
+            ));
+            return STATUS_EAGAIN;
+        };
         let Some(load) = Load::new(request.name(), deadline) else {
             return STATUS_ENOENT;
         };
@@ -803,9 +814,7 @@ mod kernel {
                     match apps_read_poll(HolderId(caller), id, &mut chunk) {
                         Ok(OBJECT_STATUS_PENDING) => {
                             let deadline = with_pending(|pending| {
-                                pending
-                                    .as_ref()
-                                    .and_then(|pending| pending.load.deadline_ns())
+                                pending.as_ref().map(|pending| pending.load.deadline_ns())
                             });
                             block_until_done(frame, id, deadline);
                             None
@@ -860,6 +869,10 @@ mod kernel {
                 package_len,
                 other_count,
             } => {
+                // The loader is already free here, yet its buffers are read below. That is
+                // sound only because this syscall runs with interrupts masked on one CPU and
+                // nothing from here to the end of `start_checked_package` blocks or yields: no
+                // other load can begin and overwrite them until this START returns.
                 let (record, others, package) = loaded(package_len, other_count);
                 let installed = Installed {
                     record,

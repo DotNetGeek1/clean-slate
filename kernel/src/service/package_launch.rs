@@ -450,13 +450,19 @@ pub(crate) struct Load {
     others: [u64; APPS_MAX_INSTALLED],
     other_count: usize,
     pages: usize,
-    deadline_ns: Option<u64>,
+    deadline_ns: u64,
+}
+
+/// The deadline of a load begun at `now_ns` ([`LOAD_TIMEOUT_NS`] later), or `None` with no
+/// calibrated clock: then no load may begin, since nothing would bound it (review L-a).
+pub(crate) fn load_deadline(now_ns: Option<u64>) -> Option<u64> {
+    now_ns.map(|now| now.saturating_add(LOAD_TIMEOUT_NS))
 }
 
 impl Load {
-    /// A load of app `name`, which must end by `deadline_ns` (`None`: no clock, no deadline);
-    /// `None` when `name` cannot be installed.
-    pub(crate) fn new(name: &[u8], deadline_ns: Option<u64>) -> Option<Self> {
+    /// A load of app `name`, which must end by `deadline_ns` ([`load_deadline`]); `None` when
+    /// `name` cannot be installed.
+    pub(crate) fn new(name: &[u8], deadline_ns: u64) -> Option<Self> {
         record_file_name(name)?;
         let mut stored = [0; PROGRAM_NAME_MAX];
         stored[..name.len()].copy_from_slice(name);
@@ -477,7 +483,7 @@ impl Load {
         &self.name[..self.name_len]
     }
 
-    pub(crate) fn deadline_ns(&self) -> Option<u64> {
+    pub(crate) fn deadline_ns(&self) -> u64 {
         self.deadline_ns
     }
 
@@ -488,7 +494,7 @@ impl Load {
 
     /// What to do next at `now_ns`, with the storage service live or not.
     pub(crate) fn step(&self, now_ns: u64, service_live: bool) -> LoadStep {
-        if self.deadline_ns.is_some_and(|deadline| now_ns >= deadline) {
+        if now_ns >= self.deadline_ns {
             return LoadStep::Done(LoadOutcome::TimedOut);
         }
         if !service_live {
@@ -712,8 +718,12 @@ mod kernel {
         GlobalCell::new([[0; INSTALL_RECORD_BYTES]; APPS_MAX_INSTALLED]);
     static PACKAGE: GlobalCell<[u8; PACKAGE_MAX]> = GlobalCell::new([0; PACKAGE_MAX]);
 
-    /// The buffers, for the one load in progress. Syscalls run with interrupts masked on one
-    /// CPU, so no two borrows are live at once.
+    /// The buffers, for the one load in progress.
+    ///
+    /// The `'static` borrows here and in [`loaded`] are sound only because every caller runs
+    /// inside a syscall with interrupts masked on the one CPU, holds the borrow only until that
+    /// syscall blocks or returns, and only one load exists at a time: no two borrows are ever
+    /// live together. A second CPU, or a borrow kept across a block, would break this.
     pub(crate) fn load_buffers() -> LoadBuffers<'static> {
         LoadBuffers {
             record: unsafe { &mut *RECORD.get() },
@@ -723,7 +733,8 @@ mod kernel {
     }
 
     /// The record, the other records and the package of a load that ended
-    /// [`super::LoadOutcome::Installed`].
+    /// [`super::LoadOutcome::Installed`]. Sound under the invariant of [`load_buffers`]: the
+    /// caller reads them within the START that ended the load, before it blocks or returns.
     pub(crate) fn loaded(
         package_len: usize,
         other_count: usize,
@@ -969,7 +980,7 @@ mod tests {
     /// Drives a load of `name` against `folder` as the kernel does, one millisecond per step;
     /// the service goes away after `live_steps` steps.
     fn drive(folder: &FakeFolder, name: &[u8], live_steps: usize) -> Ended {
-        let mut load = Load::new(name, Some(LOAD_TIMEOUT_NS)).unwrap();
+        let mut load = Load::new(name, LOAD_TIMEOUT_NS).unwrap();
         let mut record = [0u8; INSTALL_RECORD_BYTES];
         let mut others = [[0u8; INSTALL_RECORD_BYTES]; APPS_MAX_INSTALLED];
         let mut package = vec![0u8; clean_slate_native_abi::apps::APPS_MAX_BYTES as usize];
@@ -1076,7 +1087,7 @@ mod tests {
             drive(&empty_record, b"hellopkg", usize::MAX).outcome,
             LoadOutcome::Unreadable("install record size")
         );
-        assert!(Load::new(b"no/slash", None).is_none());
+        assert!(Load::new(b"no/slash", 1).is_none());
     }
 
     /// Review M3: a service that never answers ends the load at its deadline, with the request
@@ -1119,6 +1130,18 @@ mod tests {
         assert_eq!(LIST_PAGES_MAX, 6);
         // Lookup, read, then LIST_PAGES_MAX + 1 listings, each a submit and a poll.
         assert_eq!(ended.steps, 2 * (2 + LIST_PAGES_MAX + 1) - 1);
+    }
+
+    /// Review L-a: without a calibrated clock there is no deadline, and so no load begins.
+    #[test]
+    fn no_load_begins_without_a_clock() {
+        assert_eq!(load_deadline(None), None);
+        assert_eq!(load_deadline(Some(5)), Some(5 + LOAD_TIMEOUT_NS));
+        assert_eq!(load_deadline(Some(u64::MAX)), Some(u64::MAX));
+        // Every load has a deadline, and reaching it ends the load.
+        let load = Load::new(b"hellopkg", 7).unwrap();
+        assert_eq!(load.deadline_ns(), 7);
+        assert_eq!(load.step(7, true), LoadStep::Done(LoadOutcome::TimedOut));
     }
 
     /// Review M1: once a load is a caller's, only the same START restarted continues it;

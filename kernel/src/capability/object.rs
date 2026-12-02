@@ -1040,6 +1040,13 @@ pub(crate) fn recover_object_queue_for_service_holder_exit(holder: HolderId) {
             "[CAP ] object queue requeued in-service={requeued}\n",
         ));
     }
+    // #446 review L-a: a caller blocked on a package-loader request wakes now, so its next
+    // step sees whether the service is still there instead of waiting for its deadline.
+    for slot in &queue_mut().slots {
+        if slot.kernel_load && slot.state != SlotState::Free {
+            wake_all_registered(object_request_wait_key(slot.request_id));
+        }
+    }
 }
 
 /// Drops all object request slots owned by a client holder that is tearing down.
