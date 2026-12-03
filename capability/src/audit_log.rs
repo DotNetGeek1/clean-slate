@@ -2,7 +2,7 @@
 
 use crate::audit::{
     AuditEvent, AuditKind, AuditOutcome, AuditSink, PolicyRefusal, AUDIT_FLAG_FOLDED,
-    AUDIT_FLAG_HANDLE_RANGE, AUDIT_FLAG_LAUNCH, AUDIT_FLAG_REPEATS,
+    AUDIT_FLAG_HANDLE_RANGE, AUDIT_FLAG_INTERLEAVED, AUDIT_FLAG_LAUNCH, AUDIT_FLAG_REPEATS,
 };
 use crate::{CapabilityError, HolderId, ResourceClass, Rights};
 
@@ -144,10 +144,13 @@ pub enum Recorded {
 /// holds one read record and consumes no sequences, also when it writes what it read to storage
 /// between polls (#219 stage D).
 /// Since #480 an allowed use that changes no authority ([`is_foldable_use`]) is also merged
-/// into an earlier unread identical record of the holder's when only such uses of the
-/// holder's came between (a compositor that presents and inspects the display on every frame
-/// holds two records, not two per frame); a refusal or a use that changes authority ends the
-/// run.
+/// into an earlier unread identical record of the holder's when every record of the holder's
+/// held after that one is such a use or an access record (a compositor that presents and
+/// inspects the display on every frame holds two records, not two per frame). The record is
+/// marked [`AUDIT_FLAG_INTERLEAVED`]: its count no longer says where the uses fell among the
+/// holder's others. A record of a refusal or of a use that changes authority held between ends
+/// the run. A refusal that was itself counted into an earlier refusal record leaves no record
+/// between, so it does not end a run (that record's count says it happened, not where).
 /// Merging consumes no sequence and no space.
 ///
 /// Refusals are summarised rather than repeated (#504). A refusal ([`is_summarisable`]) by a
@@ -455,15 +458,18 @@ impl<const N: usize> BoundedAuditLog<N> {
             }
         }
         // #480: an allowed use identical to an unread record of the holder's is counted there
-        // too when only other such uses of the holder's came between. A holder that
-        // alternates between a few uses (the compositor presents and checks the display on
-        // every frame) then holds one record per use rather than one per repetition, and does
-        // not push out its own unread records at its budget. A refusal, or a use that changes
-        // authority, ends the run: what came before and after it keep records of their own.
+        // too when only other such uses of the holder's (and access records) are held after
+        // it. A holder that alternates between a few uses (the compositor presents and checks
+        // the display on every frame) then holds one record per use rather than one per
+        // repetition, and does not push out its own unread records at its budget. The record
+        // is marked: it no longer says where these uses fell among the others. A record of a
+        // refusal or of a use that changes authority held between ends the run; a refusal
+        // counted into an earlier refusal record holds no record between, so it does not.
         if is_foldable_use(&event) {
             if let Some(index) = self.unread_repeat_across_uses(holder, &event) {
                 let merged = &mut self.events[index];
                 merged.count = merged.count.max(1) + 1;
+                merged.flags |= AUDIT_FLAG_INTERLEAVED;
                 return Recorded::Merged(merged.sequence);
             }
         }
@@ -850,13 +856,15 @@ impl<const N: usize> BoundedAuditLog<N> {
         None
     }
 
-    /// `event` is an allowed use identical to `earlier` (but for sequence, time and count),
+    /// `event` is an allowed use identical to `earlier` (but for sequence, time and count, and
+    /// the [`AUDIT_FLAG_INTERLEAVED`] mark, so a marked record takes further repeats),
     /// `earlier` has not been read (or both are reads of this log), and its count has room.
     fn is_repeat(&self, earlier: &AuditEvent, event: &AuditEvent) -> bool {
         let comparable = |e: &AuditEvent| AuditEvent {
             sequence: 0,
             timestamp_ns: 0,
             count: 0,
+            flags: e.flags & !AUDIT_FLAG_INTERLEAVED,
             ..*e
         };
         event.kind == AuditKind::Authorize
@@ -2863,5 +2871,125 @@ mod tests {
         log.record(display_use(4, Rights::INSPECT).with_result(Err(CapabilityError::Revoked)));
         log.record(display_use(4, Rights::DISPLAY_PRESENT));
         assert_eq!(log.held_by(HolderId(4)), 4, "not across the refusal");
+    }
+
+    /// The holder's ordinary records of `rights` uses of the display: their counts.
+    fn display_counts<const N: usize>(
+        log: &BoundedAuditLog<N>,
+        rights: Rights,
+    ) -> alloc::vec::Vec<u32> {
+        read_all(log)
+            .iter()
+            .filter(|event| event.class == ResourceClass::Display && event.requested == rights)
+            .map(|event| event.count)
+            .collect()
+    }
+
+    /// #480 review: a merge across other uses marks the record, and the marked record still
+    /// takes later repeats, through either merge.
+    #[test]
+    fn a_merge_across_other_uses_is_marked_and_takes_further_repeats() {
+        let mut log = BoundedAuditLog::<KERNEL_RING>::new();
+        log.record(display_use(4, Rights::DISPLAY_PRESENT));
+        log.record(display_use(4, Rights::INSPECT));
+        assert_eq!(
+            log.record_event(display_use(4, Rights::DISPLAY_PRESENT)),
+            Recorded::Merged(1)
+        );
+        assert_eq!(log.get(1).unwrap().flags, AUDIT_FLAG_INTERLEAVED);
+        // The newest-record merge leaves no mark: nothing came between.
+        log.record(display_use(4, Rights::INSPECT));
+        assert_eq!(log.get(2).unwrap().flags, 0);
+        assert_eq!(
+            log.record_event(display_use(4, Rights::DISPLAY_PRESENT)),
+            Recorded::Merged(1)
+        );
+        assert_eq!(log.get(1).unwrap().count, 3);
+        assert_eq!(log.get(2).unwrap().count, 2);
+        // The kernel's line names the mark.
+        let mut log2 = BoundedAuditLog::<KERNEL_RING>::new();
+        log2.record(display_use(4, Rights::DISPLAY_PRESENT));
+        log2.record(display_use(4, Rights::INSPECT));
+        log2.record(display_use(4, Rights::DISPLAY_PRESENT));
+        let mut line = alloc::string::String::new();
+        format_audit_line(&log2.get(1).unwrap(), &mut line).unwrap();
+        assert!(line.contains(" interleaved"), "{line}");
+    }
+
+    /// #480 review: which records held between two identical uses end the run. An access
+    /// (ledger) record does not, as for the newest-record merge; a ledger refusal does; so does
+    /// an allowed use of process control, lifecycle control, power or the audit log.
+    #[test]
+    fn what_ends_a_run_of_merges_across_other_uses() {
+        let present = display_use(4, Rights::DISPLAY_PRESENT);
+        let mut log = BoundedAuditLog::<KERNEL_RING>::new();
+        log.record(present);
+        log.record(file_access(4, 0x4D_0001));
+        log.record(display_use(4, Rights::INSPECT));
+        log.record(present);
+        assert_eq!(display_counts(&log, Rights::DISPLAY_PRESENT), [2]);
+        let mut log = BoundedAuditLog::<KERNEL_RING>::new();
+        log.record(present);
+        log.record(net_refusal(4));
+        log.record(present);
+        assert_eq!(display_counts(&log, Rights::DISPLAY_PRESENT), [0, 0]);
+        for class in [
+            ResourceClass::ProcessControl,
+            ResourceClass::LifecycleControl,
+            ResourceClass::Power,
+            ResourceClass::Audit,
+        ] {
+            let mut between = display_use(4, Rights::INSPECT);
+            between.class = class;
+            let mut log = BoundedAuditLog::<KERNEL_RING>::new();
+            log.record(present);
+            log.record(between);
+            log.record(present);
+            assert_eq!(
+                display_counts(&log, Rights::DISPLAY_PRESENT),
+                [0, 0],
+                "{class:?}"
+            );
+        }
+    }
+
+    /// #480 review: uses that differ in handle, flags or depth are different records, and a
+    /// saturated count or a record a reader has been handed takes no further merge.
+    #[test]
+    fn different_saturated_or_read_records_take_no_merge_across_other_uses() {
+        let present = display_use(4, Rights::DISPLAY_PRESENT);
+        let inspect = display_use(4, Rights::INSPECT);
+        let mut other_handle = present;
+        other_handle.handle = CapabilityHandle::new(11, 1).encode();
+        let mut other_flags = present;
+        other_flags.flags = AUDIT_FLAG_FOLDED;
+        let mut other_depth = present;
+        other_depth.depth = 1;
+        for (what, other) in [
+            ("handle", other_handle),
+            ("flags", other_flags),
+            ("depth", other_depth),
+        ] {
+            let mut log = BoundedAuditLog::<KERNEL_RING>::new();
+            log.record(present);
+            log.record(inspect);
+            log.record(other);
+            assert_eq!(log.held_by(HolderId(4)), 3, "{what}");
+        }
+        // A saturated count: the next repeat starts a record of its own.
+        let mut log = BoundedAuditLog::<KERNEL_RING>::new();
+        log.record(present);
+        log.events[0].count = u32::MAX;
+        log.record(inspect);
+        assert!(matches!(log.record_event(present), Recorded::Stored(3)));
+        assert_eq!(log.get(1).unwrap().count, u32::MAX);
+        // A read landing inside a run: later repeats go to a new record, never the read one.
+        let mut log = BoundedAuditLog::<KERNEL_RING>::new();
+        log.record(present);
+        log.record(inspect);
+        log.mark_read(1);
+        assert!(matches!(log.record_event(present), Recorded::Stored(3)));
+        assert_eq!(log.get(1).unwrap().count, 0);
+        assert_eq!(log.get(1).unwrap().flags, 0);
     }
 }

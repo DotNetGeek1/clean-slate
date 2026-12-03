@@ -265,6 +265,11 @@ pub const AUDIT_FLAG_HANDLE_RANGE: u8 = 1 << 2;
 /// #478: the kernel's launch record of a spawned program (a grant to the child) or its end
 /// record (a revoke of it), both carrying the child's app word in `handle`.
 pub const AUDIT_FLAG_LAUNCH: u8 = 1 << 3;
+/// #480: later uses identical to this allowed use were counted into it although other plain
+/// uses of the holder's came between (the ring merges across those): `count` includes them,
+/// and the record no longer says where they fell among the holder's other uses. Bit 4 is kept
+/// for another flag.
+pub const AUDIT_FLAG_INTERLEAVED: u8 = 1 << 5;
 
 /// On-wire audit result: a `CapabilityError` code when denied, a [`PolicyRefusal`] code
 /// when refused.
@@ -569,6 +574,9 @@ pub fn format_audit_line(event: &AuditEvent, f: &mut impl core::fmt::Write) -> c
         AUDIT_FLAG_REPEATS => f.write_str(" summary=repeats")?,
         AUDIT_FLAG_FOLDED => f.write_str(" summary=folded")?,
         _ => f.write_str(" summary=repeats,folded")?,
+    }
+    if event.flags & AUDIT_FLAG_INTERLEAVED != 0 {
+        f.write_str(" interleaved")?;
     }
     if event.program != 0 {
         f.write_str(" program=")?;
