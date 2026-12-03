@@ -109,6 +109,9 @@ enum Progress {
     GaveUp,
     /// A dependency gave up, so init never starts this service.
     Blocked,
+    /// #568: a `Start::AtBootOnce` row whose instance reported ready and then exited cleanly.
+    /// Settled, never started again, and not down.
+    Done,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -228,7 +231,7 @@ where
             init.slots[index] = Some(ServiceSlot {
                 spec,
                 progress: match spec.start {
-                    Start::AtBoot => Progress::NotStarted,
+                    Start::AtBoot | Start::AtBootOnce => Progress::NotStarted,
                     Start::OnRequest => Progress::Idle,
                 },
                 ready_deadline: None,
@@ -337,6 +340,14 @@ where
                 continue;
             }
             self.note_stop_outcome(service, event.kind, event.status_code);
+            if known && self.finishes_one_shot(event) {
+                if self.supervisor.finish_instance(event).is_err() {
+                    self.give_up(service, "bad lifecycle message");
+                    return;
+                }
+                self.mark_done(service, event.instance.generation.0);
+                continue;
+            }
             // A message for a service init does not run is consumed so it cannot wake init
             // again; there is nothing to apply it to.
             if known && self.supervisor.handle_lifecycle_event(event).is_err() {
@@ -345,6 +356,46 @@ where
                 return;
             }
         }
+    }
+
+    /// #568: whether `event` is a one-shot row's instance ending its job: an `Exited` of the
+    /// running instance (it reported ready first) outside a system stop. The kernel reports
+    /// such an instance's exit `Exited` only for code 0 after its ready; anything else is
+    /// `Faulted`, a failure as for any row. Init's own terminate never comes through here.
+    fn finishes_one_shot(&self, event: LifecycleEvent) -> bool {
+        let service = event.instance.service;
+        event.kind == LifecycleEventKind::Exited
+            && self.system_stop.is_none()
+            && self
+                .slot_index(service)
+                .and_then(|index| self.slots[index])
+                .is_some_and(|slot| {
+                    slot.spec.start == Start::AtBootOnce && slot.progress == Progress::Started
+                })
+            && self
+                .supervisor
+                .registry()
+                .query(service)
+                .is_some_and(|snapshot| {
+                    snapshot.state == ServiceLifecycleState::Running
+                        && snapshot.generation == event.instance.generation.0
+                })
+    }
+
+    /// #568: the one-shot row `service` did its job; it is settled and starts no more.
+    fn mark_done(&mut self, service: ServiceId, generation: u32) {
+        let Some(index) = self.slot_index(service) else {
+            return;
+        };
+        if let Some(slot) = self.slots[index].as_mut() {
+            slot.progress = Progress::Done;
+            slot.ready_deadline = None;
+        }
+        self.stop_watching(index);
+        let _ = self.emit(format_args!(
+            "[INIT] service={} done gen={generation}",
+            service.0
+        ));
     }
 
     fn reconcile(&mut self, now: MonotonicTicks) {
@@ -383,23 +434,29 @@ where
                         }
                     }
                 }
+                ServiceLifecycleState::Running if slot.spec.start == Start::AtBootOnce => {
+                    // #568: ready is not the end of a one-shot row: the deadline from its start
+                    // stands until it exits, so boot does not settle before it is done.
+                    self.announce_ready(index, snapshot.generation);
+                    let due = slot.ready_deadline.filter(|(generation, deadline)| {
+                        *generation == snapshot.generation && ticks_reached(now, *deadline)
+                    });
+                    if due.is_some() {
+                        self.set_ready_deadline(index, None);
+                        let timeout_ms = self.ready_timeout_ns / 1_000_000;
+                        let _ = self.emit(format_args!(
+                            "[INIT] service={} not done in {timeout_ms} ms; stopping it",
+                            service.0
+                        ));
+                        if self.supervisor.terminate(service).is_err() {
+                            self.give_up(service, "terminate failed");
+                        }
+                    }
+                }
                 ServiceLifecycleState::Running => {
                     self.set_ready_deadline(index, None);
                     self.watch_liveness(index, snapshot.generation, now);
-                    if snapshot.generation != slot.announced_ready_generation {
-                        if let Some(slot) = self.slots[index].as_mut() {
-                            slot.announced_ready_generation = snapshot.generation;
-                        }
-                        let _ = self.emit(format_args!(
-                            "[INIT] service={} ready gen={}",
-                            service.0, snapshot.generation
-                        ));
-                        if resets_on_ready(slot.spec.restart)
-                            && self.supervisor.reset_restart_attempts(service).is_err()
-                        {
-                            self.give_up(service, "restart reset failed");
-                        }
-                    }
+                    self.announce_ready(index, snapshot.generation);
                 }
                 ServiceLifecycleState::Faulted | ServiceLifecycleState::Exited => {
                     self.set_ready_deadline(index, None);
@@ -426,6 +483,30 @@ where
                     self.give_up_if_exhausted(index);
                 }
             }
+        }
+    }
+
+    /// Logs row `index`'s instance `generation` ready, once, and resets its restart count when
+    /// its policy says so.
+    fn announce_ready(&mut self, index: usize, generation: u32) {
+        let Some(slot) = self.slots[index] else {
+            return;
+        };
+        if generation == slot.announced_ready_generation {
+            return;
+        }
+        if let Some(slot) = self.slots[index].as_mut() {
+            slot.announced_ready_generation = generation;
+        }
+        let service = slot.spec.id;
+        let _ = self.emit(format_args!(
+            "[INIT] service={} ready gen={generation}",
+            service.0
+        ));
+        if resets_on_ready(slot.spec.restart)
+            && self.supervisor.reset_restart_attempts(service).is_err()
+        {
+            self.give_up(service, "restart reset failed");
         }
     }
 
@@ -682,10 +763,12 @@ where
         let mut running = 0;
         let mut down = 0;
         let mut idle = 0;
+        let mut done = 0;
         for slot in self.slots.iter().flatten() {
             match slot.progress {
                 Progress::GaveUp | Progress::Blocked => down += 1,
                 Progress::Idle => idle += 1,
+                Progress::Done => done += 1,
                 Progress::Started
                     if self
                         .supervisor
@@ -703,12 +786,18 @@ where
         let total = self.slots.iter().flatten().count();
         // `no deadline` in the line means no boot work: a row watched for liveness still wakes
         // init once a period.
-        let settled = running + down + idle == total && self.next_deadline_of(false).is_none();
+        let settled =
+            running + down + idle + done == total && self.next_deadline_of(false).is_none();
         if settled && !self.settled_announced {
             // `idle=` appears only with on-request rows, so manifests without any keep the line.
             // The line with `idle=` drops `waiting,` to stay within one 64-byte console
-            // message with two-digit counts (#380: the default desktop's task monitor).
-            let _ = if idle == 0 {
+            // message with two-digit counts (#380: the default desktop's task monitor), and
+            // the line with `done=` (#568: one-shot rows) drops `; no deadline` too.
+            let _ = if done != 0 {
+                self.emit(format_args!(
+                    "[INIT] boot settled running={running} down={down} idle={idle} done={done}"
+                ))
+            } else if idle == 0 {
                 self.emit(format_args!(
                     "[INIT] boot settled running={running} down={down}; waiting, no deadline"
                 ))
@@ -855,7 +944,8 @@ where
     fn app_state(&self, slot: &ServiceSlot) -> AppState {
         match slot.progress {
             Progress::GaveUp | Progress::Blocked => return AppState::Down,
-            Progress::Idle | Progress::NotStarted => return AppState::Idle,
+            // A done one-shot row has no launch name, so no client sees it listed.
+            Progress::Idle | Progress::NotStarted | Progress::Done => return AppState::Idle,
             Progress::Started => {}
         }
         let Some(snapshot) = self.supervisor.registry().query(slot.spec.id) else {
@@ -2957,6 +3047,176 @@ pub(crate) mod tests {
                 assert_eq!(lines.len(), 1);
                 assert!(lines[0].len() < 64, "{:?}", lines[0]);
             }
+        }
+    }
+
+    /// #568: one-shot rows (`Start::AtBootOnce`).
+    mod one_shot {
+        use clean_slate_native_abi::launcher::{StopAction, StopResult};
+        use clean_slate_service_fixtures::manifest::SETTINGS_APPLY_SERVICE_SPEC;
+        use clean_slate_service_fixtures::SETTINGS_APPLY_SERVICE_ID;
+
+        use super::*;
+
+        /// The base rows and a one-shot row after storage, as `settings-apply` follows the
+        /// compositor and storage on the default desktop.
+        const MANIFEST: &[ServiceSpec] = &[
+            SYSTEM_MANIFEST[0],
+            SYSTEM_MANIFEST[1],
+            SYSTEM_MANIFEST[2],
+            SYSTEM_MANIFEST[3],
+            SYSTEM_MANIFEST[4],
+            ServiceSpec {
+                depends_on: &[STORAGE_SERVICE_ID],
+                ..SETTINGS_APPLY_SERVICE_SPEC
+            },
+        ];
+        const ONE_SHOT: ServiceId = SETTINGS_APPLY_SERVICE_ID;
+
+        /// Boots [`MANIFEST`] with every other row ready by 2 s; the one-shot row was started
+        /// at 1 s, with storage's ready.
+        fn booted() -> Harness {
+            let mut harness = Harness::boot_manifest(MANIFEST);
+            harness.report(SECOND, STORAGE_SERVICE_ID, LifecycleEventKind::Ready);
+            assert_eq!(harness.starts_of(ONE_SHOT), 1);
+            harness.report(2 * SECOND, NETWORK_SERVICE_ID, LifecycleEventKind::Ready);
+            harness.report(
+                2 * SECOND,
+                SYSTEM_SHELL_SERVICE_ID,
+                LifecycleEventKind::Ready,
+            );
+            assert!(
+                harness.lines_with("[INIT] boot settled").is_empty(),
+                "not before the one-shot row is done"
+            );
+            harness
+        }
+
+        #[test]
+        fn a_clean_exit_after_ready_is_done_settles_and_is_never_restarted_or_stopped() {
+            let mut harness = booted();
+            harness.report(3 * SECOND, ONE_SHOT, LifecycleEventKind::Ready);
+            assert!(
+                harness.lines_with("[INIT] boot settled").is_empty(),
+                "ready is not done"
+            );
+            assert!(harness.init.next_deadline().is_some(), "the done deadline");
+            harness.report(3 * SECOND, ONE_SHOT, LifecycleEventKind::Exited);
+            assert_eq!(
+                harness.lines_with("[INIT] service=21256 done"),
+                ["[INIT] service=21256 done gen=1"]
+            );
+            assert_eq!(
+                harness.lines_with("[INIT] boot settled"),
+                ["[INIT] boot settled running=5 down=0 idle=0 done=1"]
+            );
+            assert_eq!(harness.init.next_deadline(), None);
+            assert!(harness.lines_with("[INIT] gave up").is_empty());
+            assert!(harness.lines_with("failure").is_empty(), "no failure line");
+            harness.init.on_wake(3_600 * SECOND, None);
+            assert_eq!(harness.starts_of(ONE_SHOT), 1, "never started again");
+
+            assert_eq!(
+                harness
+                    .init
+                    .request_system_stop(4_000 * SECOND, StopAction::Stay),
+                StopResult::Accepted
+            );
+            assert_eq!(
+                harness.lines_with("[INIT] system stop requested"),
+                ["[INIT] system stop requested action=stay services=5"]
+            );
+            assert!(
+                !harness
+                    .requests()
+                    .contains(&(ONE_SHOT, ControlRequestKind::Stop)),
+                "a done row is not stopped"
+            );
+        }
+
+        /// The kernel reports a nonzero code, or an exit before the ready report, as a fault.
+        #[test]
+        fn a_fault_after_ready_is_a_failure_and_the_row_is_down() {
+            let mut harness = booted();
+            harness.report(3 * SECOND, ONE_SHOT, LifecycleEventKind::Ready);
+            harness.report(3 * SECOND, ONE_SHOT, LifecycleEventKind::Faulted);
+            assert_eq!(
+                harness.lines_with("[INIT] gave up service=21256"),
+                ["[INIT] gave up service=21256 restarts=0; init carries on"]
+            );
+            assert!(harness.lines_with("done gen=").is_empty());
+            assert_eq!(
+                harness.lines_with("[INIT] boot settled"),
+                ["[INIT] boot settled running=5 down=1; waiting, no deadline"]
+            );
+            assert_eq!(harness.starts_of(ONE_SHOT), 1);
+        }
+
+        /// Only an instance that reported ready can be done: an `Exited` before its ready
+        /// report is a failure.
+        #[test]
+        fn an_exit_before_ready_is_a_failure_and_the_row_is_down() {
+            let mut harness = booted();
+            harness.report(3 * SECOND, ONE_SHOT, LifecycleEventKind::Exited);
+            assert_eq!(
+                harness.lines_with("[INIT] gave up service=21256"),
+                ["[INIT] gave up service=21256 restarts=0; init carries on"]
+            );
+            assert!(harness.lines_with("done gen=").is_empty());
+            assert_eq!(
+                harness.lines_with("[INIT] boot settled"),
+                ["[INIT] boot settled running=5 down=1; waiting, no deadline"]
+            );
+        }
+
+        #[test]
+        fn a_row_that_never_reports_ready_is_stopped_at_the_ready_timeout_and_is_down() {
+            let mut harness = booted();
+            let deadline = SECOND + INIT_READY_TIMEOUT_NS;
+            assert_eq!(harness.init.next_deadline(), Some(deadline));
+            harness.init.on_wake(deadline, None);
+            assert_eq!(
+                harness.lines_with("[INIT] service=21256 not ready in 10000 ms; stopping it"),
+                ["[INIT] service=21256 not ready in 10000 ms; stopping it"]
+            );
+            assert!(harness
+                .requests()
+                .contains(&(ONE_SHOT, ControlRequestKind::Terminate)));
+            assert!(harness.lines_with("done gen=").is_empty());
+            assert_eq!(
+                harness.lines_with("[INIT] boot settled"),
+                ["[INIT] boot settled running=5 down=1; waiting, no deadline"]
+            );
+            assert_eq!(harness.init.next_deadline(), None);
+        }
+
+        /// A one-shot row that reports ready but never exits is stopped by the same deadline,
+        /// counted from its start, and init's terminate is no clean exit.
+        #[test]
+        fn a_row_that_never_exits_after_ready_is_stopped_and_is_down() {
+            let mut harness = booted();
+            harness.report(3 * SECOND, ONE_SHOT, LifecycleEventKind::Ready);
+            let deadline = SECOND + INIT_READY_TIMEOUT_NS;
+            assert_eq!(harness.init.next_deadline(), Some(deadline));
+            harness.init.on_wake(deadline - 1, None);
+            assert!(harness.lines_with("not done").is_empty());
+            harness.init.on_wake(deadline, None);
+            assert_eq!(
+                harness.lines_with("[INIT] service=21256 not done in 10000 ms; stopping it"),
+                ["[INIT] service=21256 not done in 10000 ms; stopping it"]
+            );
+            assert!(harness.lines_with("done gen=").is_empty());
+            assert_eq!(
+                harness.lines_with("[INIT] boot settled"),
+                ["[INIT] boot settled running=5 down=1; waiting, no deadline"]
+            );
+        }
+
+        /// Init's lines go to the console one 64-byte message each, as for the idle line.
+        #[test]
+        fn the_done_settle_line_fits_one_console_message() {
+            let line = "[INIT] boot settled running=99 down=99 idle=99 done=99\n";
+            assert!(line.len() <= clean_slate_native_abi::desktop::CONSOLE_LINE_BYTES);
         }
     }
 }

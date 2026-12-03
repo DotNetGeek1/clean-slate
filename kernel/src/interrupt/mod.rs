@@ -720,7 +720,7 @@ pub(crate) fn handle_faulted_userspace_exception(context: &InterruptContext) -> 
     let controller = unsafe { service_lifecycle_controller_mut() };
     // #373: the exit trap of an instance that was asked to stop is its answer, not a failure.
     let published = if exit_trap {
-        controller.notify_exit_trap_live_process(pid, context.error_code as u32)
+        controller.notify_exit_trap_live_process(pid, context.error_code as u32, context.rdi)
     } else {
         controller.notify_faulted_live_process(pid, context.error_code as u32)
     };

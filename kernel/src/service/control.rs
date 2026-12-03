@@ -18,7 +18,7 @@ use clean_slate_native_abi::service_stop::{
 #[cfg(clean_slate_desktop)]
 use clean_slate_service_fixtures::manifest::graphics_port_row;
 use clean_slate_service_fixtures::manifest::{
-    find_service, Grant, ServiceSpec, SYSTEM_DESKTOP_MANIFEST, SYSTEM_MANIFEST,
+    find_service, Grant, ServiceSpec, Start, SYSTEM_DESKTOP_MANIFEST, SYSTEM_MANIFEST,
     SYSTEM_TERMINAL_DESKTOP_MANIFEST,
 };
 use clean_slate_service_fixtures::{
@@ -1462,12 +1462,15 @@ impl ServiceLifecycleController {
     /// answered its stop notice, so it is reported `Exited`. Once a system stop has begun, so is
     /// any other live instance's exit (#406): an app that ends because a service it uses stopped
     /// ahead of it (the terminal's shell, when the terminal goes) is ending with the system, not
-    /// failing. At any other time the exit trap is a failure like a fault, as before #373, so
-    /// restart policies count it. A fault is a fault at all times.
+    /// failing. #568: so is the exit with code 0 (`exit_code`, the trap's `rdi`) of a running
+    /// instance of a `Start::AtBootOnce` row in the active manifest: it reported ready and its
+    /// job is done. At any other time the exit trap is a failure like a fault, as before #373,
+    /// so restart policies count it. A fault is a fault at all times.
     pub(crate) fn notify_exit_trap_live_process(
         &mut self,
         pid: u64,
         status_code: u32,
+        exit_code: u64,
     ) -> Result<Option<LifecycleEvent>, LifecycleControlError> {
         let Some(service_index) = self
             .services
@@ -1478,7 +1481,11 @@ impl ServiceLifecycleController {
         };
         let record = self.services[service_index];
         let asked = record.state == ServiceLifecycleState::Stopping;
-        if !asked && !self.system_stopping {
+        let done = exit_code == 0
+            && record.state == ServiceLifecycleState::Running
+            && find_service(self.manifest, record.service)
+                .is_some_and(|spec| spec.start == Start::AtBootOnce);
+        if !asked && !self.system_stopping && !done {
             return self.notify_faulted_live_process(pid, status_code);
         }
         let live = record.live.ok_or(LifecycleControlError::ServiceNotLive)?;
@@ -1499,12 +1506,19 @@ impl ServiceLifecycleController {
         self.push_terminal_pending(event)?;
         self.services[service_index].state = next_state;
         self.services[service_index].live = None;
-        kernel_log_fmt(format_args!(
-            "[SVC ] stopped service={} pid={} on its own{}\n",
-            record.service.0,
-            live.pid,
-            if asked { "" } else { " in system stop" }
-        ));
+        if asked || self.system_stopping {
+            kernel_log_fmt(format_args!(
+                "[SVC ] stopped service={} pid={} on its own{}\n",
+                record.service.0,
+                live.pid,
+                if asked { "" } else { " in system stop" }
+            ));
+        } else {
+            kernel_log_fmt(format_args!(
+                "[SVC ] done service={} pid={}\n",
+                record.service.0, live.pid
+            ));
+        }
         Ok(Some(event))
     }
 
@@ -2891,7 +2905,7 @@ mod tests {
         controller.services[1] = live_record(ServiceId(46), 146);
         controller.services[0].state = ServiceLifecycleState::Stopping;
         let stopped = controller
-            .notify_exit_trap_live_process(145, 0)
+            .notify_exit_trap_live_process(145, 0, 0)
             .expect("published")
             .expect("event");
         assert_eq!(stopped.kind, LifecycleEventKind::Exited);
@@ -2904,11 +2918,14 @@ mod tests {
             ServiceLifecycleState::Exited
         );
         let failed = controller
-            .notify_exit_trap_live_process(146, 0)
+            .notify_exit_trap_live_process(146, 0, 0)
             .expect("published")
             .expect("event");
         assert_eq!(failed.kind, LifecycleEventKind::Faulted);
-        assert_eq!(controller.notify_exit_trap_live_process(999, 0), Ok(None));
+        assert_eq!(
+            controller.notify_exit_trap_live_process(999, 0, 0),
+            Ok(None)
+        );
         // A real fault while stopping is still a fault.
         controller.services[2] = live_record(ServiceId(47), 147);
         controller.services[2].state = ServiceLifecycleState::Stopping;
@@ -2917,6 +2934,51 @@ mod tests {
             .expect("published")
             .expect("event");
         assert_eq!(crashed.kind, LifecycleEventKind::Faulted);
+    }
+
+    /// #568: a one-shot row's running instance that exits with code 0 is done (`Exited`); a
+    /// nonzero code, an exit before its ready report, and the same exit from any other row are
+    /// failures.
+    #[test]
+    fn a_one_shot_rows_clean_exit_after_ready_is_done_and_anything_else_a_failure() {
+        use clean_slate_service_fixtures::{FILE_PICKER_SERVICE_ID, SETTINGS_APPLY_SERVICE_ID};
+
+        let exit = |state: ServiceLifecycleState, service: ServiceId, code: u64| {
+            let mut controller = ServiceLifecycleController::new();
+            controller.use_scenario_manifest(SYSTEM_TERMINAL_DESKTOP_MANIFEST);
+            controller.services[0] = live_record(service, 160);
+            controller.services[0].state = state;
+            let event = controller
+                .notify_exit_trap_live_process(160, 0, code)
+                .expect("published")
+                .expect("event");
+            assert_eq!(
+                controller.services[0].live, None,
+                "the instance is gone either way"
+            );
+            event.kind
+        };
+        let running = ServiceLifecycleState::Running;
+        assert_eq!(
+            exit(running, SETTINGS_APPLY_SERVICE_ID, 0),
+            LifecycleEventKind::Exited
+        );
+        assert_eq!(
+            exit(running, SETTINGS_APPLY_SERVICE_ID, 1),
+            LifecycleEventKind::Faulted
+        );
+        assert_eq!(
+            exit(
+                ServiceLifecycleState::Starting,
+                SETTINGS_APPLY_SERVICE_ID,
+                0
+            ),
+            LifecycleEventKind::Faulted
+        );
+        assert_eq!(
+            exit(running, FILE_PICKER_SERVICE_ID, 0),
+            LifecycleEventKind::Faulted
+        );
     }
 
     /// #406: once init has begun a system stop, a row that exits before its own `Stop` (the
@@ -2941,7 +3003,7 @@ mod tests {
             .expect("stop");
         assert!(controller.system_stopping);
         let hung_up = controller
-            .notify_exit_trap_live_process(149, 0)
+            .notify_exit_trap_live_process(149, 0, 0)
             .expect("published")
             .expect("event");
         assert_eq!(hung_up.kind, LifecycleEventKind::Exited);

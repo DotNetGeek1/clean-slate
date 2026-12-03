@@ -374,6 +374,26 @@ where
         Ok(())
     }
 
+    /// #568: `event` is the `Exited` of an instance whose job was done (a one-shot row's): the
+    /// registry records the exit, and it is no failure, so no failure line and no restart.
+    pub fn finish_instance(
+        &mut self,
+        event: LifecycleEvent,
+    ) -> Result<(), ConvergedSupervisorError> {
+        let service = event.instance.service;
+        self.supervisor
+            .handle_lifecycle_event(event)
+            .map_err(ConvergedSupervisorError::Supervisor)?;
+        self.health
+            .record_mut(service)
+            .map_err(ConvergedSupervisorError::Health)?
+            .clear_active_instance();
+        if let Ok(slot) = self.recovery_slot_mut(service) {
+            slot.healthy_reports_since_spawn = 0;
+        }
+        Ok(())
+    }
+
     fn on_health_failure(
         &mut self,
         event: HealthFailureEvent,

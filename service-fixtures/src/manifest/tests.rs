@@ -1081,7 +1081,11 @@ fn the_settings_rows_hold_their_controls_and_one_directory() {
     assert_eq!(apply.image, ServiceImage::Settings);
     assert_eq!(apply.launch_name, None);
     assert_eq!(apply.name(), "settings-apply");
-    assert_eq!(apply.start, Start::AtBoot);
+    assert_eq!(
+        apply.start,
+        Start::AtBootOnce,
+        "#568: it exits once applied"
+    );
     assert_eq!(
         apply.grants,
         [
@@ -1853,6 +1857,51 @@ fn on_request_rows_are_named_never_restart_and_are_no_dependency() {
     assert_eq!(
         validate_manifest(&rows),
         Err(ManifestError::DependsOnRequestRow { row: 9 }),
+        "the terminal depends on the playground"
+    );
+}
+
+/// #568: a one-shot row is native, unnamed, unwatched, never restarted, and nothing depends on
+/// it, since it is not running once it is done.
+#[test]
+fn one_shot_rows_are_native_unnamed_unwatched_never_restart_and_are_no_dependency() {
+    let mut rows = SYSTEM_TERMINAL_DESKTOP_MANIFEST.to_vec();
+    rows[10].start = Start::AtBootOnce;
+    assert_eq!(
+        validate_manifest(&rows),
+        Err(ManifestError::OneShotRowMisdeclared { row: 10 }),
+        "the file picker restarts on failure"
+    );
+    rows[10].restart = RestartSpec::Never;
+    assert_eq!(validate_manifest(&rows), Ok(()));
+    rows[10].liveness = Liveness::Period {
+        period_ns: MIN_LIVENESS_PERIOD_NS,
+    };
+    assert_eq!(
+        validate_manifest(&rows),
+        Err(ManifestError::OneShotRowMisdeclared { row: 10 })
+    );
+    let mut rows = SYSTEM_TERMINAL_DESKTOP_MANIFEST.to_vec();
+    rows[13].start = Start::AtBootOnce;
+    assert_eq!(
+        validate_manifest(&rows),
+        Err(ManifestError::OneShotRowMisdeclared { row: 13 }),
+        "Settings has a launch name"
+    );
+    let mut shell = LINUX_SHELL_ROW;
+    shell.start = Start::AtBootOnce;
+    shell.restart = RestartSpec::Never;
+    assert_eq!(
+        validate_manifest(&[STORAGE_SERVICE_SPEC, CONSOLE_SERVICE_SPEC, shell]),
+        Err(ManifestError::OneShotRowMisdeclared { row: 2 })
+    );
+    let mut rows = SYSTEM_TERMINAL_DESKTOP_MANIFEST.to_vec();
+    rows[7].start = Start::AtBootOnce;
+    rows[7].restart = RestartSpec::Never;
+    rows[7].launch_name = None;
+    assert_eq!(
+        validate_manifest(&rows),
+        Err(ManifestError::DependsOnOneShotRow { row: 9 }),
         "the terminal depends on the playground"
     );
 }

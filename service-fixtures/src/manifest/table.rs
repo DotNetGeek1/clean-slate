@@ -349,6 +349,15 @@ pub enum ManifestError {
     DependsOnRequestRow {
         row: usize,
     },
+    /// #568: a `Start::AtBootOnce` row is a Linux row, restarts other than `Never`, has a
+    /// `launch_name` or a liveness period.
+    OneShotRowMisdeclared {
+        row: usize,
+    },
+    /// #568: `depends_on` names a `Start::AtBootOnce` row, which is not running once done.
+    DependsOnOneShotRow {
+        row: usize,
+    },
     /// #473: `Grant::GraphicsSettings` without `Grant::GraphicsAppRole` before it, whose
     /// capability carries the right.
     GraphicsSettingsWithoutAppRole {
@@ -423,6 +432,14 @@ pub const fn validate_manifest(manifest: &[ServiceSpec]) -> Result<(), ManifestE
             && (spec.launch_name.is_none() || !matches!(spec.restart, RestartSpec::Never))
         {
             return Err(ManifestError::OnRequestRowMisdeclared { row });
+        }
+        if matches!(spec.start, Start::AtBootOnce)
+            && (spec.image.is_linux()
+                || !matches!(spec.restart, RestartSpec::Never)
+                || spec.launch_name.is_some()
+                || spec.liveness.period_ns().is_some())
+        {
+            return Err(ManifestError::OneShotRowMisdeclared { row });
         }
         let mut grant = 0;
         while grant < spec.grants.len() {
@@ -534,6 +551,9 @@ pub const fn validate_manifest(manifest: &[ServiceSpec]) -> Result<(), ManifestE
             if let Some(depended) = find_service(manifest, spec.depends_on[dependency]) {
                 if matches!(depended.start, Start::OnRequest) {
                     return Err(ManifestError::DependsOnRequestRow { row });
+                }
+                if matches!(depended.start, Start::AtBootOnce) {
+                    return Err(ManifestError::DependsOnOneShotRow { row });
                 }
             }
             dependency += 1;
