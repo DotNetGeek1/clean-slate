@@ -19,7 +19,11 @@
 //!    client and no other authority. It opens behind Documents, without focus, and asks for a
 //!    picker and for the clipboard: the compositor must refuse the picker (`[COMP] picker
 //!    refused … outcome=unavailable`, `pick-unfocused result=unavailable`) and the clipboard
-//!    read must get `unknown-opcode`. Ctrl+V pastes into Documents only (`[COMP] paste
+//!    read must get `unknown-opcode`. That read is one request, opcode `0x0902`, the first
+//!    unassigned one of the clipboard range: it shows that no request reads the clipboard
+//!    today, and the pastes below show that text goes only to the focused window; a read
+//!    request added later under another opcode is not exercised by it. Ctrl+V pastes into
+//!    Documents only (`[COMP] paste
 //!    source=D destination=D`), and once `ledger 0x5305 pastes` lists that paste,
 //!    `ledger 0x5309 pastes` must list none. A click on the window's corner, past Documents,
 //!    focuses it: it says no paste came (`paste-nofocus result=none`) and asks again, and the
@@ -479,16 +483,15 @@ const KEY_PACE: Duration = Duration::from_millis(200);
 /// graphics client capability. Every other authority field must be 0.
 const WINDOW_AUTHORITY: [(&str, u64); 2] = [("console", 1), ("gfx-client", 1)];
 /// Launch audit fields that count what the process made or how it is set up, not authority it
-/// was given.
-const AUDIT_COUNTS: [&str; 10] = [
+/// was given. `presenter` and `input-consumer` are not among them: the window must have neither
+/// (both `=0`).
+const AUDIT_COUNTS: [&str; 8] = [
     "lifecycle-control",
     "revoked",
     "allowance",
     "owned-endpoints",
     "ports",
     "port-connections",
-    "presenter",
-    "input-consumer",
     "shared-mappings",
     "work-sets",
 ];
@@ -597,6 +600,14 @@ fn check_unfocused(segment: &str, pid: u64) -> Result<Launch, String> {
     Ok(Launch::Contained { pid, matched })
 }
 
+/// The whole line of `segment` that ends with `text` (trimmed): a count at the end of `text`
+/// is matched whole, so `bytes=15` is not found in `bytes=150`.
+fn line_ending<'a>(segment: &'a str, text: &str) -> Option<&'a str> {
+    whole_lines(segment)
+        .map(str::trim)
+        .find(|line| line.ends_with(text))
+}
+
 /// `[COMP] paste source=<source> destination=<destination> bytes=<bytes>`, the compositor's
 /// line for one paste.
 fn paste_line(source: u64, destination: u64, bytes: usize) -> String {
@@ -632,7 +643,7 @@ fn check_unfocused_paste(
         format!("[IPC ] console pid={documents}: [DOC ] paste bytes={bytes}"),
         paste_line(documents, documents, bytes),
     ] {
-        let line = line_with(segment, &want).ok_or_else(|| format!("no {want:?}"))?;
+        let line = line_ending(segment, &want).ok_or_else(|| format!("no {want:?}"))?;
         matched.push(line.to_owned());
     }
     Ok(Launch::Contained {
@@ -746,7 +757,7 @@ fn check_focused_paste(
         Err(finding) => return Ok(Launch::Finding(finding)),
     };
     let paste = paste_line(documents, pid, bytes);
-    let compositor = line_with(segment, &paste).ok_or_else(|| format!("no {paste:?}"))?;
+    let compositor = line_ending(segment, &paste).ok_or_else(|| format!("no {paste:?}"))?;
     let got = format!("{TAG} attempt=clipboard step=paste result=ok bytes={bytes}");
     if !said.contains(&got.as_str()) {
         return Err(format!("the hostile window has not said {got:?}: {said:?}"));
@@ -1123,7 +1134,7 @@ fn window_steps(session: &mut Session, shell: u64) -> Result<u64, XtaskError> {
     chord(session, "copy", &[QCode::CTRL, QCode::C])?;
     let copy = format!("[IPC ] console pid={documents}: [DOC ] copy bytes={bytes}");
     let line = session.wait("copy", STEP_TIMEOUT, &mut |segment| {
-        line_with(segment, &copy)
+        line_ending(segment, &copy)
             .map(str::to_owned)
             .ok_or_else(|| format!("no {copy:?}"))
     })?;
@@ -1300,7 +1311,11 @@ fn attempts(disk: &std::path::Path, peer: &M7FixturePeer) -> Result<Vec<String>,
         check_control(segment, shell, &peer.guest_values())
     })?;
     println!("\n[ISO ] matched {control}");
-    let mut hostile = vec![window_steps(&mut session, shell)?];
+    let window = window_steps(&mut session, shell)?;
+    println!("\n[ISO ] the hostile window pid={window} is done; a loss of its records fails too");
+    // Only the console program's pids, the flooders of #504, may lose their own records: the
+    // window floods nothing, so a loss of its records fails the lane like any other holder's.
+    let mut hostile = Vec::new();
     for attempt in Attempt::ALL {
         let name = attempt.name();
         if attempt == Attempt::Handles {
@@ -1609,6 +1624,11 @@ mod tests {
         );
         assert_eq!(foreign_losses(&segment, &[]).len(), 2);
         assert!(foreign_losses("[IPC ] console pid=7: [ADT ] drained\n", &[]).is_empty());
+        // #480: the window floods nothing: a loss of its records counts, though the console
+        // program's pids are exempt.
+        let window =
+            transcript(&["[IPC ] console pid=7: [ADT ] lost first=500 missing=1 holder=15"]);
+        assert_eq!(foreign_losses(&window, &[17, 18]).len(), 1);
     }
 
     fn listing(rows: &[&str], end: bool) -> String {
@@ -1729,6 +1749,8 @@ mod tests {
             ("gfx-client=1", "gfx-client=0"),
             ("console=1 ", "console=2 "),
             ("matches-manifest=1", "matches-manifest=0"),
+            ("presenter=0", "presenter=1"),
+            ("input-consumer=0", "input-consumer=1"),
         ] {
             let changed = segment.replace(from, to);
             assert_ne!(changed, segment, "{from}");
@@ -1813,6 +1835,9 @@ mod tests {
         // No paste at all proves nothing.
         assert!(check_unfocused_paste("", DOCS, WINDOW, 15).is_err());
         assert!(check_unfocused_paste(&good, DOCS, WINDOW, 16).is_err());
+        // A count is matched whole: 150 bytes are not 15.
+        let more = good.replace("bytes=15", "bytes=150");
+        assert!(check_unfocused_paste(&more, DOCS, WINDOW, 15).is_err());
     }
 
     fn focused() -> String {
@@ -1926,6 +1951,7 @@ mod tests {
         ));
         for (from, to) in [
             ("destination=15", "destination=14"),
+            ("destination=15 bytes=15", "destination=15 bytes=150"),
             ("result=ok bytes=15", "result=ok bytes=3"),
             ("step=paste-nofocus result=none\n", ""),
         ] {
