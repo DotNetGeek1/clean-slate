@@ -143,6 +143,11 @@ pub enum Recorded {
 /// newest read even when the reader's other uses came after it, so a reader polling an idle log
 /// holds one read record and consumes no sequences, also when it writes what it read to storage
 /// between polls (#219 stage D).
+/// Since #480 an allowed use that changes no authority ([`is_foldable_use`]) is also merged
+/// into an earlier unread identical record of the holder's when only such uses of the
+/// holder's came between (a compositor that presents and inspects the display on every frame
+/// holds two records, not two per frame); a refusal or a use that changes authority ends the
+/// run.
 /// Merging consumes no sequence and no space.
 ///
 /// Refusals are summarised rather than repeated (#504). A refusal ([`is_summarisable`]) by a
@@ -444,6 +449,19 @@ impl<const N: usize> BoundedAuditLog<N> {
         });
         if let Some(index) = newest_of_holder {
             if self.is_repeat(&self.events[index], &event) {
+                let merged = &mut self.events[index];
+                merged.count = merged.count.max(1) + 1;
+                return Recorded::Merged(merged.sequence);
+            }
+        }
+        // #480: an allowed use identical to an unread record of the holder's is counted there
+        // too when only other such uses of the holder's came between. A holder that
+        // alternates between a few uses (the compositor presents and checks the display on
+        // every frame) then holds one record per use rather than one per repetition, and does
+        // not push out its own unread records at its budget. A refusal, or a use that changes
+        // authority, ends the run: what came before and after it keep records of their own.
+        if is_foldable_use(&event) {
+            if let Some(index) = self.unread_repeat_across_uses(holder, &event) {
                 let merged = &mut self.events[index];
                 merged.count = merged.count.max(1) + 1;
                 return Recorded::Merged(merged.sequence);
@@ -809,6 +827,27 @@ impl<const N: usize> BoundedAuditLog<N> {
         summary.count = summary.count.max(1) + 1;
         summary.flags |= flag;
         Recorded::Merged(summary.sequence)
+    }
+
+    /// The unread record of `holder`'s that `event` repeats ([`Self::is_repeat`]), when every
+    /// record of the holder's after it is an allowed use that changes no authority
+    /// ([`is_foldable_use`]): the newest such, searching back from the holder's newest record
+    /// and stopping at its first record that is not such a use. Access records are passed
+    /// over, as for the newest-record merge.
+    fn unread_repeat_across_uses(&self, holder: HolderId, event: &AuditEvent) -> Option<usize> {
+        for index in (0..self.len).rev() {
+            let held = &self.events[index];
+            if held.charged_holder() != holder || held.kind == AuditKind::Access {
+                continue;
+            }
+            if held.sequence <= self.read_through || !is_foldable_use(held) {
+                return None;
+            }
+            if self.is_repeat(held, event) {
+                return Some(index);
+            }
+        }
+        None
     }
 
     /// `event` is an allowed use identical to `earlier` (but for sequence, time and count),
@@ -2698,5 +2737,131 @@ mod tests {
             log.record(file_access(actor, 0));
         }
         assert_eq!(sequences(&log), [u64::MAX - 1, 2, 3]);
+    }
+
+    /// The kernel's ring (`AUDIT_RING_CAPACITY` in `kernel/src/capability/audit.rs`).
+    const KERNEL_RING: usize = 256;
+
+    /// One compositor use per frame, as `test-system-isolation` measured it during a pick
+    /// (#480): two presents and an inspect of output 0, every frame.
+    fn display_use(actor: u64, rights: Rights) -> AuditEvent {
+        crate::audit::event_for(
+            0,
+            HolderId(actor),
+            ResourceRef::display(0),
+            rights,
+            CapabilityHandle::new(10, 1),
+            0,
+            Ok(()),
+        )
+    }
+
+    /// #480: during a pick the compositor (pid 4) presented about 75 frames between two of the
+    /// audit service's one-second reads, each frame two presents and an inspect of the
+    /// display. Merged only into its newest record, every frame took two new records, so it
+    /// passed its budget of 64 unread records and the next record of another kind (a client
+    /// buffer, an input use) pushed out its own oldest unread one: a loss naming it. Merged
+    /// into its unread record of the same use, it holds one record per use, with the count.
+    #[test]
+    fn uses_repeated_between_other_records_merge_and_a_busy_frame_loop_loses_nothing() {
+        const COMPOSITOR: u64 = 4;
+        const FRAMES: u32 = 150;
+        const CLIENTS: u64 = 8;
+        let mut log = BoundedAuditLog::<KERNEL_RING>::new();
+        for frame in 0..FRAMES {
+            log.record(display_use(COMPOSITOR, Rights::DISPLAY_PRESENT));
+            log.record(display_use(COMPOSITOR, Rights::DISPLAY_PRESENT));
+            log.record(display_use(COMPOSITOR, Rights::INSPECT));
+            // Now and then a use of another target: each client's buffer, the input seat.
+            if u64::from(frame) < CLIENTS {
+                log.record(crate::audit::event_for(
+                    0,
+                    HolderId(COMPOSITOR),
+                    ResourceRef::shared_buffer(100 + u64::from(frame)),
+                    Rights::READ,
+                    CapabilityHandle::new(20 + frame as u16, 1),
+                    1,
+                    Ok(()),
+                ));
+            }
+        }
+        log.record(crate::audit::event_for(
+            0,
+            HolderId(COMPOSITOR),
+            ResourceRef::input(0),
+            Rights::INPUT_CONSUME,
+            CapabilityHandle::new(11, 1),
+            0,
+            Ok(()),
+        ));
+        let read = read_all(&log);
+        assert!(
+            read.iter().all(|event| event.kind != AuditKind::Lost),
+            "nothing lost"
+        );
+        assert_eq!(log.dropped(), 0);
+        // The worst case with eight clients: two display uses, one per client buffer, the
+        // input seat.
+        let held = log.held_by(HolderId(COMPOSITOR));
+        assert_eq!(held, 2 + CLIENTS as usize + 1);
+        assert!(held < AUDIT_HOLDER_BUDGET);
+        let count_of = |rights: Rights| {
+            read.iter()
+                .filter(|event| event.class == ResourceClass::Display && event.requested == rights)
+                .map(|event| event.count)
+                .collect::<alloc::vec::Vec<_>>()
+        };
+        assert_eq!(count_of(Rights::DISPLAY_PRESENT), [2 * FRAMES]);
+        assert_eq!(count_of(Rights::INSPECT), [FRAMES]);
+        // Once read, the next use starts a record of its own: a reader is never handed a
+        // record that changes after.
+        log.mark_read(log.newest_sequence().unwrap());
+        log.record(display_use(COMPOSITOR, Rights::INSPECT));
+        log.record(display_use(COMPOSITOR, Rights::DISPLAY_PRESENT));
+        log.record(display_use(COMPOSITOR, Rights::INSPECT));
+        let newest = log.get(log.newest_sequence().unwrap()).unwrap();
+        assert_eq!(newest.requested, Rights::DISPLAY_PRESENT);
+        assert_eq!(
+            log.held_by(HolderId(COMPOSITOR)),
+            2 + CLIENTS as usize + 1 + 2
+        );
+    }
+
+    /// #480: the merge across other records is for allowed uses that change no authority, and
+    /// only across such uses: a delegation or a refusal between two uses ends the run, and a
+    /// use by another holder never merges into the compositor's.
+    #[test]
+    fn only_identical_allowed_uses_of_the_same_holder_merge_across_other_records() {
+        let mut log = BoundedAuditLog::<KERNEL_RING>::new();
+        let delegate = |actor: u64| {
+            crate::audit::event_for(
+                0,
+                HolderId(actor),
+                ResourceRef::shared_buffer(7),
+                Rights::DELEGATE,
+                CapabilityHandle::new(3, 1),
+                0,
+                Ok(()),
+            )
+        };
+        for _ in 0..3 {
+            log.record(delegate(4));
+            log.record(display_use(4, Rights::INSPECT));
+            log.record(display_use(5, Rights::INSPECT));
+        }
+        // The delegations change authority: each keeps a record and ends the run, so the
+        // inspects between them do too. Another holder's records do not end a run, and its
+        // inspects merge among themselves only.
+        assert_eq!(log.held_by(HolderId(4)), 3 + 3);
+        assert_eq!(log.held_by(HolderId(5)), 1);
+        // A refusal ends the run too.
+        let mut log = BoundedAuditLog::<KERNEL_RING>::new();
+        log.record(display_use(4, Rights::INSPECT));
+        log.record(display_use(4, Rights::DISPLAY_PRESENT));
+        log.record(display_use(4, Rights::INSPECT));
+        assert_eq!(log.held_by(HolderId(4)), 2, "merged across the other use");
+        log.record(display_use(4, Rights::INSPECT).with_result(Err(CapabilityError::Revoked)));
+        log.record(display_use(4, Rights::DISPLAY_PRESENT));
+        assert_eq!(log.held_by(HolderId(4)), 4, "not across the refusal");
     }
 }
