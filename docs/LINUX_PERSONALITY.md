@@ -187,7 +187,7 @@ record as `NotDelegable` (#203). Each copy is charged to the child, which is its
 with its own 16-slot quota (#220); a copy the child has no room for fails the fork with `EAGAIN`
 and every copy already installed is revoked and released. `fork` also
 returns `EAGAIN` when `LINUX_MAX_PROC_ENTRIES` (14) is full, when the parent already has 12
-unreaped children, or when the scheduler or process registry (16 each) is full. Fault exits publish
+unreaped children, or when the scheduler or process registry (24 each) is full. Fault exits publish
 a signalled wait status (`SIGSEGV` for page fault and general protection,
 `SIGILL` for invalid opcode) through `linux_proc/fault.rs` before teardown.
 With `m9-rootfs`, `exec_resolve::resolve_executable` calls
