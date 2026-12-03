@@ -52,6 +52,9 @@ pub enum ServiceImage {
     /// `clean-slate-file-picker-userspace`, the file picker (#458). The kernel opens a pick
     /// session only with the live instance of a row running this image.
     FilePicker,
+    /// `clean-slate-hostile-window-userspace`, the hostile fixture's window (#480, #481): a
+    /// graphics app that asks for a file and the clipboard the ways an app must not get them.
+    Hostile,
 }
 
 impl ServiceImage {
@@ -77,7 +80,8 @@ impl ServiceImage {
             | Self::Settings
             | Self::SpawnProbe
             | Self::NativeShell
-            | Self::FilePicker => false,
+            | Self::FilePicker
+            | Self::Hostile => false,
         }
     }
 
@@ -106,11 +110,13 @@ impl ServiceImage {
             Self::SpawnProbe => "spawn-probe",
             Self::NativeShell => "nsh",
             Self::FilePicker => "file-picker",
+            Self::Hostile => "hostile-window",
         }
     }
 
     /// The #118 desktop images, the #311 terminal, the #380 task monitor, the #415 Documents
-    /// app, the #458 file picker and the #473 Settings app, which read a `DesktopLaunchPage`.
+    /// app, the #458 file picker, the #473 Settings app and the hostile fixture's window
+    /// (#480), which read a `DesktopLaunchPage`.
     pub const fn is_desktop(self) -> bool {
         matches!(
             self,
@@ -122,6 +128,7 @@ impl ServiceImage {
                 | Self::Documents
                 | Self::Settings
                 | Self::FilePicker
+                | Self::Hostile
         )
     }
 }
@@ -296,6 +303,14 @@ pub enum Grant {
 }
 
 impl ServiceSpec {
+    /// Whether the launcher lists the row to its clients (#237), so the desktop shell's rail
+    /// shows it and a person can start it there. Every row with a launch name is listed but
+    /// the hostile fixture's window (#480), which only a launcher client that knows its name
+    /// starts: `test-system-isolation`, through the serial shell's `start`.
+    pub const fn listed(&self) -> bool {
+        self.launch_name.is_some() && !matches!(self.image, ServiceImage::Hostile)
+    }
+
     /// The table of the row's own state directory (#464), when it holds `Grant::AppState`:
     /// keyed by the row id, so the kernel mints the capability for this row's directory only.
     pub const fn app_state_directory(&self) -> Option<u64> {
@@ -424,7 +439,8 @@ pub struct ServiceSpec {
     pub memory_pages: u64,
     /// The name a launcher client lists and starts the row by (#237); `None` keeps the row off
     /// the launcher. Printable ASCII without spaces, at most `LAUNCHER_NAME_MAX` bytes, and
-    /// unique in the manifest.
+    /// unique in the manifest. A row that is not [`ServiceSpec::listed`] is started by this
+    /// name but never listed.
     pub launch_name: Option<&'static str>,
     pub start: Start,
     /// #376: how init watches the instance's health reports. `Off` for images that do not
@@ -487,6 +503,7 @@ impl ServiceSpec {
             ServiceImage::NativeShell if self.id.0 == SYSTEM_SHELL_SERVICE_ID.0 => "shell",
             ServiceImage::NativeShell => "nsh",
             ServiceImage::FilePicker => "file-picker",
+            ServiceImage::Hostile => "hostile-window",
         }
     }
 

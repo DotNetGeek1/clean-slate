@@ -211,8 +211,10 @@ name = "clean-slate-hostile"
 version = "0.0.1"
 dependencies = [
  "clean-slate-capability",
+ "clean-slate-graphics",
  "clean-slate-native-abi",
  "clean-slate-runtime",
+ "clean-slate-sdk-build",
 ]
 
 [[package]]

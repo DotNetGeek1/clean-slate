@@ -131,9 +131,10 @@ pub(crate) const SETTLED_DESKTOP: &str =
     "[INIT] boot settled running=8 down=0; waiting, no deadline";
 /// The default desktop: twelve rows running (the file picker, #458, is the eleventh and
 /// Settings' boot instance, #473, the twelfth) and the task monitor (#380), Documents (#415)
-/// and Settings (#473) idle until the rail asks.
+/// and Settings (#473) idle until the rail asks; the hostile fixture's window (#480) is idle
+/// too, and only `test-system-isolation` starts it, by name.
 pub(crate) const SETTLED_TERMINAL_DESKTOP: &str =
-    "[INIT] boot settled running=12 down=0 idle=3; no deadline";
+    "[INIT] boot settled running=12 down=0 idle=4; no deadline";
 const SETTLED_BASE: &str = "[INIT] boot settled running=5 down=0; waiting, no deadline";
 /// What the app writes through its console stream once it starts (#310).
 const APP_CONSOLE_GREETING: &str = "playground: console stream open";

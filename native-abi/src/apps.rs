@@ -223,6 +223,7 @@ pub fn app_of_package_file(file: &[u8]) -> Option<&[u8]> {
 pub const RESERVED_APP_NAMES: &[&str] = &[
     "hello",
     "hostile",
+    "hostile-window",
     "init",
     "kernel",
     "storage",

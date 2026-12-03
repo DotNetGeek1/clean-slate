@@ -2242,6 +2242,10 @@ mod desktop_images {
     include!(concat!(env!("OUT_DIR"), "/settings_userspace_entry.rs"));
     include!(concat!(env!("OUT_DIR"), "/nsh_userspace_entry.rs"));
     include!(concat!(env!("OUT_DIR"), "/file_picker_userspace_entry.rs"));
+    include!(concat!(
+        env!("OUT_DIR"),
+        "/hostile_window_userspace_entry.rs"
+    ));
 
     pub(super) const COMPOSITOR_USERSPACE_IMAGE: &[u8] =
         include_bytes!(concat!(env!("OUT_DIR"), "/compositor_userspace.bin"));
@@ -2261,6 +2265,8 @@ mod desktop_images {
         include_bytes!(concat!(env!("OUT_DIR"), "/nsh_userspace.bin"));
     pub(super) const FILE_PICKER_USERSPACE_IMAGE: &[u8] =
         include_bytes!(concat!(env!("OUT_DIR"), "/file_picker_userspace.bin"));
+    pub(super) const HOSTILE_WINDOW_USERSPACE_IMAGE: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/hostile_window_userspace.bin"));
 }
 
 /// One embedded #118 desktop image and its fixed user layout.
@@ -2362,6 +2368,15 @@ impl DesktopImage {
                 mapped_code_pages: FILE_PICKER_USERSPACE_MAPPED_CODE_PAGES,
                 stack_pages: role.stack_pages(),
             },
+            DesktopRole::Hostile => Self {
+                bytes: HOSTILE_WINDOW_USERSPACE_IMAGE,
+                segments: &HOSTILE_WINDOW_USERSPACE_SEGMENTS,
+                image_base: HOSTILE_WINDOW_USERSPACE_IMAGE_BASE,
+                relocated_base: HOSTILE_WINDOW_USERSPACE_RELOCATED_BASE,
+                entry_offset: HOSTILE_WINDOW_USERSPACE_ENTRY_OFFSET,
+                mapped_code_pages: HOSTILE_WINDOW_USERSPACE_MAPPED_CODE_PAGES,
+                stack_pages: role.stack_pages(),
+            },
         }
     }
 
@@ -2387,6 +2402,7 @@ const _: () = {
         DesktopRole::Settings,
         DesktopRole::NativeShell,
         DesktopRole::FilePicker,
+        DesktopRole::Hostile,
     ];
     let mut index = 0;
     while index < roles.len() {

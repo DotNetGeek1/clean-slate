@@ -6,10 +6,11 @@ use crate::init_bootstrap::{DESKTOP_MODE_FRAMEBUFFER, DESKTOP_MODE_VIRTIO_GPU};
 use crate::STORAGE_SERVICE_MODE_PERSISTENCE;
 use crate::{
     AUDIT_SERVICE_ID, COMPOSITOR_SERVICE_ID, CONSOLE_SERVICE_ID, DESKTOP_SHELL_SERVICE_ID,
-    DOCUMENTS_SERVICE_ID, FILE_PICKER_SERVICE_ID, MONITOR_SERVICE_ID, NETWORK_SERVICE_ID,
-    NETWORK_SERVICE_MODE_ACCEPTANCE, PLAYGROUND_SERVICE_ID, SETTINGS_APPLY_SERVICE_ID,
-    SETTINGS_SERVICE_ID, STORAGE_SERVICE_ID, STORAGE_SERVICE_MODE_OBJECT_SERVICE,
-    SYSTEM_SHELL_SERVICE_ID, TERMINAL_SERVICE_ID, TERMINAL_SHELL_SERVICE_ID,
+    DOCUMENTS_SERVICE_ID, FILE_PICKER_SERVICE_ID, HOSTILE_SERVICE_ID, MONITOR_SERVICE_ID,
+    NETWORK_SERVICE_ID, NETWORK_SERVICE_MODE_ACCEPTANCE, PLAYGROUND_SERVICE_ID,
+    SETTINGS_APPLY_SERVICE_ID, SETTINGS_SERVICE_ID, STORAGE_SERVICE_ID,
+    STORAGE_SERVICE_MODE_OBJECT_SERVICE, SYSTEM_SHELL_SERVICE_ID, TERMINAL_SERVICE_ID,
+    TERMINAL_SHELL_SERVICE_ID,
 };
 use clean_slate_capability::{HOLDER_SLOT_QUOTA, MAX_SLOT_ALLOWANCE};
 use clean_slate_graphics::limits::MAX_REGISTERED_BUFFERS;
@@ -642,7 +643,7 @@ fn the_terminal_desktop_is_the_desktop_then_the_terminal_shell_and_terminal() {
         .collect();
     assert_eq!(
         ids,
-        [0x5401, 0x5303, 0x5306, 0x5304, 0x5305, 0x5307, 0x5308]
+        [0x5401, 0x5303, 0x5306, 0x5304, 0x5305, 0x5309, 0x5307, 0x5308]
     );
     assert!(find_service(SYSTEM_DESKTOP_MANIFEST, TERMINAL_SERVICE_ID).is_none());
     assert!(find_service(SYSTEM_DESKTOP_MANIFEST, MONITOR_SERVICE_ID).is_none());
@@ -952,7 +953,8 @@ fn the_monitor_row_is_an_on_request_rail_app_that_observes() {
     );
     assert!(monitor.is_network_client());
     assert_eq!(monitor.memory_pages, 0, "the monitor has no heap");
-    // It and the Documents app are the rows not started at boot.
+    // It, Documents, the hostile fixture's window and Settings are the rows not started at
+    // boot.
     let on_request: Vec<u32> = SYSTEM_TERMINAL_DESKTOP_MANIFEST
         .iter()
         .filter(|spec| spec.start == Start::OnRequest)
@@ -963,9 +965,65 @@ fn the_monitor_row_is_an_on_request_rail_app_that_observes() {
         [
             MONITOR_SERVICE_ID.0,
             DOCUMENTS_SERVICE_ID.0,
+            HOSTILE_SERVICE_ID.0,
             SETTINGS_SERVICE_ID.0
         ]
     );
+}
+
+/// #480: the hostile fixture's window holds its console line and a graphics connection and
+/// nothing else, starts only when asked, and is the one row with a launch name that the
+/// launcher does not list (so it is not on the rail).
+#[test]
+fn the_hostile_window_row_is_unlisted_and_holds_only_a_window() {
+    let row = find_service(SYSTEM_TERMINAL_DESKTOP_MANIFEST, HOSTILE_SERVICE_ID)
+        .expect("the default desktop has the hostile window's row");
+    assert_eq!(row.image, ServiceImage::Hostile);
+    assert_eq!(row.grants, [Grant::Console, Grant::GraphicsAppRole]);
+    assert_eq!(row.start, Start::OnRequest);
+    assert_eq!(row.restart, RestartSpec::Never);
+    assert_eq!(row.memory_pages, 0, "no heap");
+    assert_eq!(row.launch_name, Some("hostile-window"));
+    assert!(!row.listed());
+    assert!(!row.is_network_client());
+    let unlisted: Vec<u32> = SYSTEM_TERMINAL_DESKTOP_MANIFEST
+        .iter()
+        .filter(|spec| spec.launch_name.is_some() && !spec.listed())
+        .map(|spec| spec.id.0)
+        .collect();
+    assert_eq!(unlisted, [HOSTILE_SERVICE_ID.0]);
+    assert!(SYSTEM_TERMINAL_DESKTOP_MANIFEST
+        .iter()
+        .filter(|spec| spec.launch_name.is_none())
+        .all(|spec| !spec.listed()));
+    // Only its image may be unlisted: the same image under another name is still unlisted,
+    // and no other image is.
+    assert!(!ServiceSpec {
+        launch_name: Some("other"),
+        ..HOSTILE_SERVICE_SPEC
+    }
+    .listed());
+    assert!(DOCUMENTS_SERVICE_SPEC.listed());
+    // It is no desktop row the BusyBox or bare profiles carry.
+    assert!(find_service(SYSTEM_DESKTOP_MANIFEST, HOSTILE_SERVICE_ID).is_none());
+    // GraphicsAppRole is allowed on its image; a storage or network grant is not.
+    assert!(grant_supported_by_image(
+        Grant::GraphicsAppRole,
+        ServiceImage::Hostile
+    ));
+    for grant in [
+        Grant::HomeDirectory,
+        Grant::DocumentsDirectory,
+        Grant::AppState,
+        Grant::GraphicsSettings,
+        Grant::LauncherClient,
+        Grant::AppInstaller,
+    ] {
+        assert!(
+            !grant_supported_by_image(grant, ServiceImage::Hostile),
+            "{grant:?}"
+        );
+    }
 }
 
 /// #415: the Documents app is a rail app init starts only when asked, holding the
@@ -1635,7 +1693,7 @@ fn every_name_the_system_shows_is_reserved_for_apps() {
     }
     // Every image: `position` has no `_` arm, so a new image does not compile until it has a
     // place in `IMAGES`, and the check below runs on it.
-    const IMAGES: [ServiceImage; 21] = [
+    const IMAGES: [ServiceImage; 22] = [
         ServiceImage::Storage,
         ServiceImage::Network,
         ServiceImage::ImmediateExit,
@@ -1657,6 +1715,7 @@ fn every_name_the_system_shows_is_reserved_for_apps() {
         ServiceImage::NativeShell,
         ServiceImage::FilePicker,
         ServiceImage::Settings,
+        ServiceImage::Hostile,
     ];
     const fn position(image: ServiceImage) -> usize {
         match image {
@@ -1681,6 +1740,7 @@ fn every_name_the_system_shows_is_reserved_for_apps() {
             ServiceImage::NativeShell => 18,
             ServiceImage::FilePicker => 19,
             ServiceImage::Settings => 20,
+            ServiceImage::Hostile => 21,
         }
     }
     for (index, image) in IMAGES.into_iter().enumerate() {

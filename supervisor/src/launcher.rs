@@ -182,8 +182,8 @@ mod tests {
     use clean_slate_native_abi::launcher::StopAction;
     use clean_slate_native_abi::launcher::{AppName, AppState, StartResult};
     use clean_slate_service_fixtures::manifest::{
-        Liveness, RestartSpec, ServiceSpec, Start, CONSOLE_SERVICE_SPEC, PLAYGROUND_SERVICE_SPEC,
-        SYSTEM_MANIFEST,
+        Liveness, RestartSpec, ServiceImage, ServiceSpec, Start, CONSOLE_SERVICE_SPEC,
+        PLAYGROUND_SERVICE_SPEC, SYSTEM_MANIFEST,
     };
     use clean_slate_service_fixtures::{CONSOLE_SERVICE_ID, PLAYGROUND_SERVICE_ID};
     use clean_slate_service_lifecycle::LifecycleEventKind;
@@ -423,6 +423,40 @@ mod tests {
             None,
             "no retry is scheduled"
         );
+    }
+
+    /// #480: the hostile fixture's window's image, as an on-request row: startable by name,
+    /// never listed.
+    static UNLISTED: &[ServiceSpec] = &[
+        CONSOLE_SERVICE_SPEC,
+        ServiceSpec {
+            image: ServiceImage::Hostile,
+            launch_name: Some("hostile-window"),
+            depends_on: &[CONSOLE_SERVICE_ID],
+            grants: &[],
+            restart: RestartSpec::Never,
+            start: Start::OnRequest,
+            liveness: Liveness::Off,
+            ..PLAYGROUND_SERVICE_SPEC
+        },
+    ];
+
+    #[test]
+    fn an_unlisted_row_is_started_by_name_but_never_listed_or_announced() {
+        let mut rig = Rig::new(UNLISTED);
+        rig.request(7, LauncherRequest::List);
+        assert_eq!(rig.port.posted, [(7, LauncherEvent::ListEnd { count: 0 })]);
+        rig.port.posted.clear();
+        rig.report(CONSOLE_SERVICE_ID, LifecycleEventKind::Ready);
+        rig.request(7, start("hostile-window"));
+        assert_eq!(rig.last(), result(StartResult::Started));
+        assert_eq!(rig.harness.starts_of(PLAYGROUND_SERVICE_ID), 1);
+        rig.report(PLAYGROUND_SERVICE_ID, LifecycleEventKind::Ready);
+        assert!(
+            rig.changes().is_empty(),
+            "its state changes are not announced"
+        );
+        assert_eq!(rig.harness.init.launch_entries().count(), 0);
     }
 
     #[test]

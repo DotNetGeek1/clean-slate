@@ -832,9 +832,14 @@ where
         StartResult::Started
     }
 
-    /// The rows a launcher client may list and start, in manifest order.
+    /// The rows a launcher client may list and start, in manifest order. A row that is not
+    /// listed (`ServiceSpec::listed`, the hostile fixture's window, #480) is left out, though
+    /// [`Self::launch`] still starts it by name.
     pub fn launch_entries(&self) -> impl Iterator<Item = AppEntry> + '_ {
         self.slots.iter().flatten().filter_map(|slot| {
+            if !slot.spec.listed() {
+                return None;
+            }
             let name = AppName::new(slot.spec.launch_name?.as_bytes())?;
             let snapshot = self.supervisor.registry().query(slot.spec.id);
             let state = self.app_state(slot);
