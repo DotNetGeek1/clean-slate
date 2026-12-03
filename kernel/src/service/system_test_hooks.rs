@@ -68,7 +68,7 @@ use crate::diagnostics::log::kernel_log_fmt;
 use crate::process::domain::{desktop_resource_snapshot, DesktopResourceSnapshot};
 use crate::sync::global_cell::GlobalCell;
 
-use super::control::service_lifecycle_controller_mut;
+use super::control::{service_lifecycle_controller_mut, with_service_lifecycle_controller};
 
 /// Where the redirected thread resumes: page 0 is never mapped, so the fetch faults.
 const FAULT_USER_RIP: u64 = 0;
@@ -250,9 +250,9 @@ fn audit_flood(denials: u32) {
         ));
         return;
     };
-    let Some(shell) =
-        unsafe { service_lifecycle_controller_mut() }.live_pid(SYSTEM_SHELL_SERVICE_ID)
-    else {
+    let Some(shell) = with_service_lifecycle_controller(|controller| {
+        controller.live_pid(SYSTEM_SHELL_SERVICE_ID)
+    }) else {
         kernel_log_fmt(format_args!(
             "[HOOK] audit flood requested but no shell instance is live; ignored\n"
         ));
@@ -265,9 +265,9 @@ fn audit_flood(denials: u32) {
             Rights::AUDIT_READ,
         ))
     };
-    let reader = unsafe { service_lifecycle_controller_mut() }
-        .live_pid(AUDIT_SERVICE_ID)
-        .unwrap_or(0);
+    let reader =
+        with_service_lifecycle_controller(|controller| controller.live_pid(AUDIT_SERVICE_ID))
+            .unwrap_or(0);
     let (reader_reads, aged_out) = with_audit_log(|log| {
         let is_read_by_reader = |event: &AuditEvent| {
             event.actor == HolderId(reader)

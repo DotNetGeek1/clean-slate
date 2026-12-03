@@ -2042,9 +2042,19 @@ pub(crate) unsafe fn service_lifecycle_controller_mut() -> &'static mut ServiceL
     unsafe { &mut *SERVICE_LIFECYCLE_CONTROLLER.get() }
 }
 
-/// Runs `f` on the controller for a lookup that only reads it (#521). Must not be reached from
-/// inside a controller method, nor while a caller still uses a reference from
-/// [`service_lifecycle_controller_mut`].
+/// Runs `f` on the controller for a lookup that only reads it (#521).
+///
+/// It must not be reached while a `&mut` controller is live: from inside a controller method,
+/// or while a caller still uses a reference it took from [`service_lifecycle_controller_mut`].
+/// Shipped kernels do not check this. In host tests and `system-test-hooks` kernels the `held`
+/// count below catches it only inside the controller methods that count themselves; it does
+/// not see a `let controller = service_lifecycle_controller_mut()` binding held by any other
+/// caller across a call that reaches here, nor the controller methods that do not count
+/// themselves, and it guards neither the process registry nor the scheduler.
+///
+/// It stays a safe fn, like `audit::with_audit_log`: an overlap is always created by a holder of
+/// [`service_lifecycle_controller_mut`]'s reference keeping it live across the call, which
+/// breaks that unsafe accessor's own contract, so the obligation sits with that caller.
 pub(crate) fn with_service_lifecycle_controller<R>(
     f: impl FnOnce(&ServiceLifecycleController) -> R,
 ) -> R {

@@ -874,6 +874,38 @@ mod tests {
         (ran, result)
     }
 
+    /// #521: the thread-reap hook cancels the process's waits itself, before it borrows the
+    /// scheduler for the reap, so no waiter of the process outlives its teardown.
+    #[test]
+    fn the_thread_reap_hook_cancels_the_process_waits() {
+        const PID: u64 = 4_522;
+        crate::process::register_test_process(PID);
+        let generation = crate::process::live_instance_generation(PID).expect("registered");
+        crate::sched::wait::register_waiter_for_tests(
+            PID,
+            generation,
+            5,
+            crate::sched::wait::WaitKey(0x5B << 56 | 1),
+        );
+        assert_eq!(crate::sched::wait::waiters_of_for_tests(PID), 1);
+        let mut allocator = test_allocator();
+        let mut ctx = TeardownContext {
+            process_id: PID,
+            instance_generation: generation,
+            address_space_root: 0,
+            allocator: &mut allocator,
+        };
+        let mut released = ReleasedResources::default();
+        run_teardown_hook(
+            TeardownHook::ThreadReap,
+            &mut ctx,
+            &EXTERNAL_TEARDOWN,
+            &mut released,
+        )
+        .expect("thread reap");
+        assert_eq!(crate::sched::wait::waiters_of_for_tests(PID), 0);
+    }
+
     fn hook_failure(hook: TeardownHook) -> &'static str {
         match hook {
             TeardownHook::Port => "port hook failed",

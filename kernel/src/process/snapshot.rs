@@ -221,7 +221,9 @@ fn identity(pid: u64) -> (u32, ProcessName) {
     if crate::service::system_init::init_pid() == Some(pid) {
         return (0, ProcessName::new(b"init"));
     }
-    match unsafe { crate::service::service_lifecycle_controller_mut() }.live_row_for_pid(pid) {
+    match crate::service::control::with_service_lifecycle_controller(|controller| {
+        controller.live_row_for_pid(pid)
+    }) {
         Some(spec) => (spec.id.0, ProcessName::new(spec.process_name().as_bytes())),
         None => (0, ProcessName::EMPTY),
     }
