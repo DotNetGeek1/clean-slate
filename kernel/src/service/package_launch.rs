@@ -384,6 +384,107 @@ pub(crate) const LOAD_TIMEOUT_NS: u64 = 10_000_000_000;
 /// more for the short page that ends the listing. A service that answers more is refused.
 pub(crate) const LIST_PAGES_MAX: usize = APPS_MAX_OBJECTS.div_ceil(FOLDER_LIST_RECORDS) + 1;
 
+/// Most callers waiting for the loader at once (#563). One more gets `STATUS_EAGAIN` at once.
+pub(crate) const LOADER_QUEUE_MAX: usize = 8;
+/// Longest a caller waits for the loader (#563): a load for each caller that can be ahead of
+/// it and its own turn, each bounded by [`LOAD_TIMEOUT_NS`]. Past it the start ends with
+/// `STATUS_ETIMEDOUT`.
+pub(crate) const LOADER_WAIT_NS: u64 = LOAD_TIMEOUT_NS * (LOADER_QUEUE_MAX as u64 + 1);
+
+/// What a caller asking for the loader does ([`LoaderQueue::turn`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Turn {
+    /// The loader is the caller's: begin its load now.
+    Begin,
+    /// Wait in line until the loader is freed or `deadline_ns`, then ask again.
+    Wait { deadline_ns: u64 },
+    /// The line is full: `STATUS_EAGAIN`.
+    Full,
+    /// The caller waited [`LOADER_WAIT_NS`] without its turn: `STATUS_ETIMEDOUT`.
+    TimedOut,
+}
+
+/// The callers waiting for the one loader (#563), in arrival order. There is still one load
+/// at a time and one set of buffers; a caller that finds the loader busy, or another caller
+/// ahead of it in line, waits instead of failing, and the loader goes to the first in line
+/// once it is free. So a caller that starts installed apps in a loop asks again behind
+/// everyone who arrived during its load: another caller's start begins after at most as many
+/// loads as there were callers ahead of it when it arrived, and one more (the load in
+/// progress). It holds no memory of its own and does no I/O, so it is host-tested.
+///
+/// Every entry ends: the caller's turn ([`Turn::Begin`]), its own deadline ([`Turn::TimedOut`]),
+/// or [`Self::leave`] (the caller's start returned some other way, or it was torn down).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LoaderQueue {
+    /// `(caller, deadline_ns)`, first in line first.
+    waiting: [(u64, u64); LOADER_QUEUE_MAX],
+    len: usize,
+}
+
+impl LoaderQueue {
+    pub(crate) const fn new() -> Self {
+        Self {
+            waiting: [(0, 0); LOADER_QUEUE_MAX],
+            len: 0,
+        }
+    }
+
+    fn position(&self, caller: u64) -> Option<usize> {
+        self.waiting[..self.len]
+            .iter()
+            .position(|(waiting, _)| *waiting == caller)
+    }
+
+    fn remove(&mut self, index: usize) {
+        self.waiting.copy_within(index + 1..self.len, index);
+        self.len -= 1;
+        self.waiting[self.len] = (0, 0);
+    }
+
+    /// `caller` asks for the loader at `now_ns`, with a load in progress (`busy`) or not.
+    pub(crate) fn turn(&mut self, caller: u64, now_ns: u64, busy: bool) -> Turn {
+        let position = self.position(caller);
+        if let Some(index) = position {
+            if now_ns >= self.waiting[index].1 {
+                self.remove(index);
+                return Turn::TimedOut;
+            }
+        }
+        match position {
+            Some(0) if !busy => {
+                self.remove(0);
+                Turn::Begin
+            }
+            None if !busy && self.len == 0 => Turn::Begin,
+            Some(index) => Turn::Wait {
+                deadline_ns: self.waiting[index].1,
+            },
+            None if self.len == LOADER_QUEUE_MAX => Turn::Full,
+            None => {
+                let deadline_ns = now_ns.saturating_add(LOADER_WAIT_NS);
+                self.waiting[self.len] = (caller, deadline_ns);
+                self.len += 1;
+                Turn::Wait { deadline_ns }
+            }
+        }
+    }
+
+    /// `caller` no longer waits; `true` when it did.
+    pub(crate) fn leave(&mut self, caller: u64) -> bool {
+        match self.position(caller) {
+            Some(index) => {
+                self.remove(index);
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
 /// One request the loader asks the storage service, in the apps folder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LoadRequest {
@@ -1211,6 +1312,102 @@ mod tests {
         assert_eq!(LIST_PAGES_MAX, 6);
         // Lookup, read, then LIST_PAGES_MAX + 1 listings, each a submit and a poll.
         assert_eq!(ended.steps, 2 * (2 + LIST_PAGES_MAX + 1) - 1);
+    }
+
+    // --- the loader's line (#563) ---
+
+    /// #563 acceptance: caller A loops on installed-app starts, asking again the moment each
+    /// of its loads ends (before anyone else runs); callers that arrive during A's loads still
+    /// begin theirs, each after at most as many of A's loads as there were callers ahead of it,
+    /// plus the one in progress.
+    #[test]
+    fn a_looping_caller_cannot_keep_another_from_the_loader() {
+        const A: u64 = 10;
+        let others = [11u64, 12, 13];
+        let mut queue = LoaderQueue::new();
+        let mut now = 0;
+        assert_eq!(queue.turn(A, now, false), Turn::Begin);
+        let mut owner = A;
+        // The others arrive, in this order, during A's first load.
+        for (ahead, other) in others.iter().enumerate() {
+            assert!(matches!(queue.turn(*other, now, true), Turn::Wait { .. }));
+            assert_eq!(queue.position(*other), Some(ahead));
+        }
+        let mut a_loads = 0;
+        let mut began = Vec::new();
+        while began.len() < others.len() {
+            // The load in progress ends; its owner (A, or another that is done) asks first.
+            now += LOAD_TIMEOUT_NS / 4;
+            if owner == A {
+                a_loads += 1;
+            }
+            let mut owner_next = None;
+            if matches!(queue.turn(A, now, false), Turn::Begin) {
+                owner_next = Some(A);
+            }
+            // Then every waiting caller runs again, last in line first (the worst order).
+            for other in others.iter().rev() {
+                if began.iter().any(|(done, _)| done == other) || owner_next.is_some() {
+                    continue;
+                }
+                if queue.turn(*other, now, false) == Turn::Begin {
+                    owner_next = Some(*other);
+                    began.push((*other, a_loads));
+                }
+            }
+            owner = owner_next.expect("the loader is free, so someone begins");
+            if owner != A {
+                // While the other loads, A is in line, and waits.
+                assert!(matches!(queue.turn(A, now, true), Turn::Wait { .. }));
+            }
+        }
+        // Arrival order, and the first in line waits for A's load in progress alone.
+        let order: Vec<u64> = began.iter().map(|(caller, _)| *caller).collect();
+        assert_eq!(order, others);
+        for (ahead, (_, loads)) in began.iter().enumerate() {
+            assert!(*loads <= ahead + 1, "{began:?}");
+        }
+        assert!(began.iter().all(|(_, loads)| *loads <= others.len()));
+    }
+
+    /// #563: the line is bounded, a caller waits no longer than its deadline, and one that
+    /// leaves (its start ended another way, or it was torn down) gives up its place.
+    #[test]
+    fn the_line_is_bounded_and_every_place_in_it_ends() {
+        let mut queue = LoaderQueue::new();
+        assert_eq!(queue.turn(1, 0, false), Turn::Begin);
+        assert!(
+            queue.is_empty(),
+            "a caller that begins at once never queues"
+        );
+        for caller in 0..LOADER_QUEUE_MAX as u64 {
+            assert_eq!(
+                queue.turn(100 + caller, 5, true),
+                Turn::Wait {
+                    deadline_ns: 5 + LOADER_WAIT_NS
+                }
+            );
+        }
+        assert_eq!(queue.turn(999, 5, true), Turn::Full);
+        // Asking again keeps the place and the deadline.
+        assert_eq!(
+            queue.turn(103, 7, false),
+            Turn::Wait {
+                deadline_ns: 5 + LOADER_WAIT_NS
+            }
+        );
+        // The first in line leaves: the next one is first.
+        assert!(queue.leave(100));
+        assert!(!queue.leave(100));
+        assert_eq!(queue.turn(101, 8, false), Turn::Begin);
+        // A caller past its deadline is out of the line, whatever is ahead of it.
+        assert_eq!(queue.turn(105, 5 + LOADER_WAIT_NS, true), Turn::TimedOut);
+        assert_eq!(queue.position(105), None);
+        assert_eq!(LOADER_WAIT_NS, 90_000_000_000);
+        for caller in [102, 103, 104, 106, 107] {
+            assert!(queue.leave(caller));
+        }
+        assert!(queue.is_empty());
     }
 
     /// Review L-a: without a calibrated clock there is no deadline, and so no load begins.

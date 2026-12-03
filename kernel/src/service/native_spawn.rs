@@ -466,7 +466,7 @@ mod kernel {
     use crate::sched::work_set::{self, WorkSetBinding};
     use crate::service::package_launch::{
         load_buffers, load_deadline, loaded, resume_for, Load, LoadOutcome, LoadRequest, LoadStep,
-        Resume,
+        LoaderQueue, Resume, Turn,
     };
     use crate::service::service_lifecycle_controller_mut;
     use crate::sync::global_cell::GlobalCell;
@@ -640,10 +640,12 @@ mod kernel {
     /// read user memory again. Every way it ends goes through [`end_load`], which withdraws
     /// the request in flight and frees the loader.
     ///
-    /// There is one loader and no fairness between callers (review L-b, follow-up): while one
-    /// caller's start loads, every other installed-app start gets `STATUS_EAGAIN`, so a
-    /// spawn-grant holder that starts installed apps in a loop can keep others out. Each hold is
-    /// bounded by the load's deadline (`LOAD_TIMEOUT_NS`).
+    /// There is one loader (#563): while one caller's start loads, other installed-app starts
+    /// wait in line ([`LINE`], `LoaderQueue`) for it, in arrival order, and the loader goes to
+    /// the first in line once it is free, so a spawn-grant holder that starts installed apps
+    /// in a loop asks again behind them. Each load is bounded by its deadline
+    /// (`LOAD_TIMEOUT_NS`), each wait by `LOADER_WAIT_NS`, and the line by `LOADER_QUEUE_MAX`
+    /// (one more caller gets `STATUS_EAGAIN`).
     struct PendingLoad {
         owner: u64,
         /// `rsi`, `rdx`, `r10`, `r8`, `r9` of the START that began it.
@@ -658,6 +660,34 @@ mod kernel {
 
     fn with_pending<R>(f: impl FnOnce(&mut Option<PendingLoad>) -> R) -> R {
         without_interrupts(|| f(unsafe { &mut *PENDING.get() }))
+    }
+
+    /// #563: the callers waiting for the loader.
+    static LINE: GlobalCell<LoaderQueue> = GlobalCell::new(LoaderQueue::new());
+
+    /// The pending load and the line together, so a turn is decided against the loader as it
+    /// is.
+    fn with_loader<R>(f: impl FnOnce(&mut Option<PendingLoad>, &mut LoaderQueue) -> R) -> R {
+        without_interrupts(|| f(unsafe { &mut *PENDING.get() }, unsafe { &mut *LINE.get() }))
+    }
+
+    /// What the waiters for the loader block on: woken whenever the loader is freed or a
+    /// place in the line is given up while it is free.
+    const LOADER_FREE_KEY: crate::sched::wait::WaitKey = crate::sched::wait::WaitKey(0x4A << 56);
+
+    /// Wakes the line to ask again, when the loader is free and someone waits.
+    fn wake_line() {
+        let wake = with_loader(|pending, line| pending.is_none() && !line.is_empty());
+        if wake {
+            crate::sched::wait::wake_all_registered(LOADER_FREE_KEY);
+        }
+    }
+
+    /// `caller` gives up its place in the line, if it has one.
+    fn leave_line(caller: u64) {
+        if with_loader(|_, line| line.leave(caller)) {
+            wake_line();
+        }
     }
 
     fn registers_of(frame: &SyscallContext) -> [u64; 5] {
@@ -688,12 +718,15 @@ mod kernel {
         if let Some(request) = ended.load.outstanding() {
             crate::capability::object::cancel_kernel_load(HolderId(caller), request);
         }
+        // #563: the first in line may begin.
+        wake_line();
         Some(ended)
     }
 
     /// `caller` is being torn down, or made a call that abandons its load: its load ends with
-    /// nothing started.
+    /// nothing started, and (#563) it gives up any place in the line.
     pub(crate) fn abandon_load_of(caller: u64) {
+        leave_line(caller);
         if end_load(caller).is_some() {
             kernel_log_fmt(format_args!(
                 "[SPWN] package load abandoned parent={caller}\n"
@@ -706,9 +739,23 @@ mod kernel {
     }
 
     /// #446: begins the start of the installed app the caller named: not in the program
-    /// table. The room check is made here, before anything is read, and again once the load
-    /// has ended; the request is the one `start` copied and checked, kept from here on.
+    /// table. A start that waits for the loader (#563) blocks and runs again from the top;
+    /// one that returns gives up any place in the line, so no place outlives its start.
     fn start_package(
+        frame: &mut SyscallContext,
+        caller: u64,
+        app: u64,
+        request: StartRequest,
+    ) -> u64 {
+        let status = begin_package(frame, caller, app, request);
+        leave_line(caller);
+        status
+    }
+
+    /// [`start_package`]: the room check is made here, before anything is read, and again
+    /// once the load has ended; the request is the one `start` copied and checked, kept from
+    /// here on.
+    fn begin_package(
         frame: &mut SyscallContext,
         caller: u64,
         app: u64,
@@ -725,7 +772,8 @@ mod kernel {
             return STATUS_ENOENT;
         }
         // Review L-a: no calibrated clock, no deadline, so no load.
-        let Some(deadline) = load_deadline(now_ns()) else {
+        let now = now_ns();
+        let Some(deadline) = load_deadline(now) else {
             kernel_log_fmt(format_args!(
                 "[SPWN] package load refused parent={caller}: no calibrated clock\n"
             ));
@@ -734,23 +782,57 @@ mod kernel {
         let Some(load) = Load::new(request.name(), deadline) else {
             return STATUS_ENOENT;
         };
-        let begun = with_pending(|pending| {
-            if pending.is_some() {
-                return false;
+        let now = now.unwrap_or(0);
+        // #563: the loader is the caller's when it is free and no one is ahead in line;
+        // otherwise the caller waits its turn.
+        let turn = with_loader(|pending, line| {
+            let turn = line.turn(caller, now, pending.is_some());
+            if turn == Turn::Begin {
+                *pending = Some(PendingLoad {
+                    owner: caller,
+                    registers: registers_of(frame),
+                    request,
+                    app,
+                    load,
+                });
             }
-            *pending = Some(PendingLoad {
-                owner: caller,
-                registers: registers_of(frame),
-                request,
-                app,
-                load,
-            });
-            true
+            turn
         });
-        if !begun {
-            return STATUS_EAGAIN;
+        match turn {
+            Turn::Begin => drive_package(frame, caller),
+            Turn::Wait { deadline_ns } => wait_for_loader(frame, deadline_ns),
+            Turn::Full => {
+                kernel_log_fmt(format_args!(
+                    "[SPWN] package load refused parent={caller}: loader line full\n"
+                ));
+                STATUS_EAGAIN
+            }
+            Turn::TimedOut => {
+                kernel_log_fmt(format_args!(
+                    "[SPWN] package load timed out waiting for the loader parent={caller}\n"
+                ));
+                STATUS_ETIMEDOUT
+            }
         }
-        drive_package(frame, caller)
+    }
+
+    /// Blocks the caller until the loader is freed or `deadline_ns`; either way its START runs
+    /// again from the top and asks for its turn again (#563). Returns only if the block
+    /// fails, which is fatal.
+    fn wait_for_loader(frame: &mut SyscallContext, deadline_ns: u64) -> u64 {
+        use crate::sched::wait::{block_current_thread_with_resume, BlockedResume, Deadline};
+        use clean_slate_native_abi::spawn::SYSCALL_NR_SPAWN;
+        if let Err(message) = block_current_thread_with_resume(
+            frame as *mut SyscallContext,
+            LOADER_FREE_KEY,
+            Some(Deadline::MonotonicNs(deadline_ns)),
+            BlockedResume::RetrySyscall {
+                nr: SYSCALL_NR_SPAWN,
+            },
+        ) {
+            fatal_kernel_error(message);
+        }
+        STATUS_EAGAIN
     }
 
     /// Runs `caller`'s load until it ends or a request is pending (the caller then blocks
