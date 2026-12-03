@@ -36,7 +36,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use clean_slate_native_abi::desktop::{
     DesktopLaunchPage, DESKTOP_LAUNCH_ADDRESS, LAUNCH_FLAG_CONSOLE_SESSION, NO_CONSOLE,
 };
-use clean_slate_nsh::programs::{SpawnPrograms, SERIAL_CHILD_GRANTS};
+use clean_slate_nsh::programs::{SpawnPrograms, SERIAL_CHILD_GRANTS, SERIAL_PACKAGE_GRANTS};
 use clean_slate_nsh::session::{run_session, End};
 use clean_slate_nsh::Shell;
 use clean_slate_runtime::console::{Console, ConsoleStream, LiveConsoleStream, Tended};
@@ -114,7 +114,9 @@ pub extern "C" fn _start() -> ! {
     let programs = if session {
         SpawnPrograms::new(Kernel).with_console(stream)
     } else {
-        SpawnPrograms::new(Kernel).with_grants(SERIAL_CHILD_GRANTS)
+        SpawnPrograms::new(Kernel)
+            .with_grants(SERIAL_CHILD_GRANTS)
+            .with_package_grants(SERIAL_PACKAGE_GRANTS)
     };
     let mut shell = Shell::with_programs(boot.self_pid, programs);
     shell.state.home = home;

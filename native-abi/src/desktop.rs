@@ -47,8 +47,10 @@ pub struct DesktopLaunchPage {
     /// That directory's table object ([`crate::directory::app_state_directory_id`] of the
     /// row's id), or [`NO_APP_STATE`].
     pub state_directory_id: u64,
-    /// `READ | WRITE | DIRECTORY` handle on the apps folder (`Grant::AppInstaller`, #447), or
-    /// [`NO_APPS`]. Appended after the #464 layout.
+    /// `READ | WRITE | DIRECTORY` handle on the apps folder (`Grant::AppInstaller`, #447), the
+    /// names-only `INSPECT | DIRECTORY` one (`Grant::AppNames`, #448: the desktop shell's rail,
+    /// which lists names and reads no file), or [`NO_APPS`]. No row holds both grants.
+    /// Appended after the #464 layout.
     pub apps_handle: u64,
     /// That folder's fixed id ([`crate::apps::APPS_DIRECTORY_ID`]), or [`NO_APPS`].
     pub apps_directory_id: u64,
@@ -73,7 +75,8 @@ pub const NO_CONSOLE: u64 = u64::MAX;
 pub const NO_HOME: u64 = u64::MAX;
 /// `state_handle` and `state_directory_id` when the row does not hold `Grant::AppState`.
 pub const NO_APP_STATE: u64 = u64::MAX;
-/// `apps_handle` and `apps_directory_id` when the row does not hold `Grant::AppInstaller`.
+/// `apps_handle` and `apps_directory_id` when the row holds neither `Grant::AppInstaller` nor
+/// `Grant::AppNames`.
 pub const NO_APPS: u64 = u64::MAX;
 /// Per-input serial lines (`[APP ] input`, `[APP ] focus`, `[INPT] focus`, `[WIN ] moved`).
 /// Set only by `system-test-hooks`. Lifecycle lines are printed either way (decision D5, #218).
@@ -129,7 +132,7 @@ impl DesktopLaunchPage {
     }
 
     /// `(handle, folder id)` of the apps folder (#447), if the row holds
-    /// `Grant::AppInstaller`.
+    /// `Grant::AppInstaller` or, names only, `Grant::AppNames` (#448).
     pub const fn apps(&self) -> Option<(u64, u64)> {
         if self.apps_handle == NO_APPS || self.apps_directory_id == NO_APPS {
             None

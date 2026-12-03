@@ -165,6 +165,7 @@ pub(crate) fn apply_bootstrap_grants<A: BootstrapGrantAuthority>(
             | Grant::DocumentsDirectory
             | Grant::AppState
             | Grant::AppInstaller
+            | Grant::AppNames
             | Grant::SettingsReader => {}
             // Applied by the Linux launch path while it builds the process.
             Grant::ConsoleInput | Grant::TmpObjects | Grant::NetworkClient => {}
@@ -226,6 +227,7 @@ pub(crate) fn apply_instance_grants<A: InstanceGrantAuthority>(
             | Grant::DocumentsDirectory
             | Grant::AppState
             | Grant::AppInstaller
+            | Grant::AppNames
             | Grant::SettingsReader => Ok(()),
         };
         result.map_err(|message| GrantFailure { grant, message })?;
