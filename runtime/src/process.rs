@@ -29,7 +29,10 @@ pub fn exit() -> ! {
 }
 
 /// Ends the process normally (`int 0x80`) with `code`, which the process that started it reads
-/// from [`Child::wait`] (#389). A service row's code is not reported anywhere.
+/// from [`Child::wait`] (#389). For a service row the kernel reads only whether it is 0, and
+/// only for a one-shot boot row (#568): its running instance's exit with code 0 is its job done,
+/// any other code a failure. Every other row's exit is a failure whatever the code, unless init
+/// asked it to stop.
 pub fn exit_with(code: u32) -> ! {
     #[cfg(all(target_arch = "x86_64", target_os = "none"))]
     // SAFETY: the kernel's exit gate never returns to this process; it reads the code in rdi.

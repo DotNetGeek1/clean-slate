@@ -711,7 +711,9 @@ pub(crate) fn handle_faulted_userspace_exception(context: &InterruptContext) -> 
     crate::service::native_spawn::on_process_ended(
         pid,
         if exit_trap {
-            clean_slate_native_abi::spawn::ChildStatus::Exited(context.rdi as u32)
+            clean_slate_native_abi::spawn::ChildStatus::Exited(
+                crate::service::control::exit_code_of(context.rdi),
+            )
         } else {
             clean_slate_native_abi::spawn::ChildStatus::Faulted(context.vector as u8)
         },

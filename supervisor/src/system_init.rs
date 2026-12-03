@@ -359,13 +359,20 @@ where
     }
 
     /// #568: whether `event` is a one-shot row's instance ending its job: an `Exited` of the
-    /// running instance (it reported ready first) outside a system stop. The kernel reports
-    /// such an instance's exit `Exited` only for code 0 after its ready; anything else is
-    /// `Faulted`, a failure as for any row. Init's own terminate never comes through here.
+    /// running instance (it reported ready first), unless a system stop is stopping that row
+    /// now, whose end is the stop's. The kernel reports such an instance's exit `Exited` only
+    /// for code 0 after its ready (and, once a system stop has begun, any exit, as for every
+    /// row); anything else is `Faulted`, a failure as for any row. Init's own terminate never
+    /// comes through here.
     fn finishes_one_shot(&self, event: LifecycleEvent) -> bool {
         let service = event.instance.service;
+        let index = self.slot_index(service);
+        let being_stopped = self
+            .system_stop
+            .and_then(|stop| stop.current)
+            .is_some_and(|stopping| Some(stopping.index) == index);
         event.kind == LifecycleEventKind::Exited
-            && self.system_stop.is_none()
+            && !being_stopped
             && self
                 .slot_index(service)
                 .and_then(|index| self.slots[index])
@@ -382,9 +389,14 @@ where
                 })
     }
 
-    /// #568: the one-shot row `service` did its job; it is settled and starts no more.
+    /// #568: the one-shot row `service` did its job; it is settled and starts no more. Once a
+    /// system stop has begun, a row that ends this way before the stop reaches it has stopped
+    /// by itself: it is counted and logged with the rows the stop ended, `ok`.
     fn mark_done(&mut self, service: ServiceId, generation: u32) {
         let Some(index) = self.slot_index(service) else {
+            return;
+        };
+        let Some(slot) = self.slots[index] else {
             return;
         };
         if let Some(slot) = self.slots[index].as_mut() {
@@ -392,14 +404,45 @@ where
             slot.ready_deadline = None;
         }
         self.stop_watching(index);
-        let _ = self.emit(format_args!(
-            "[INIT] service={} done gen={generation}",
-            service.0
-        ));
+        let counted = match self.system_stop.as_mut() {
+            Some(stop) if !stop.begun[index] => {
+                stop.begun[index] = true;
+                stop.stopped += 1;
+                true
+            }
+            _ => false,
+        };
+        let _ = if counted {
+            self.emit(format_args!(
+                "[INIT] stop {} {} service={}",
+                slot.spec.name(),
+                StopOutcome::Ok.name(),
+                service.0
+            ))
+        } else {
+            self.emit(format_args!(
+                "[INIT] service={} done gen={generation}",
+                service.0
+            ))
+        };
     }
 
     fn reconcile(&mut self, now: MonotonicTicks) {
         for index in 0..N {
+            if self.slots[index].is_some_and(|slot| {
+                slot.spec.start == Start::AtBootOnce
+                    && slot.progress == Progress::Started
+                    && slot
+                        .ready_deadline
+                        .is_some_and(|(_, deadline)| ticks_reached(now, deadline))
+            }) {
+                // #568: a one-shot row may have reported ready and exited just before its
+                // deadline, with the messages still queued while init woke for something else:
+                // read them before judging it.
+                if let Some(service) = self.slots[index].map(|slot| slot.spec.id) {
+                    self.handle_messages(service, now);
+                }
+            }
             let Some(slot) = self.slots[index] else {
                 continue;
             };
@@ -789,23 +832,9 @@ where
         let settled =
             running + down + idle + done == total && self.next_deadline_of(false).is_none();
         if settled && !self.settled_announced {
-            // `idle=` appears only with on-request rows, so manifests without any keep the line.
-            // The line with `idle=` drops `waiting,` to stay within one 64-byte console
-            // message with two-digit counts (#380: the default desktop's task monitor), and
-            // the line with `done=` (#568: one-shot rows) drops `; no deadline` too.
-            let _ = if done != 0 {
-                self.emit(format_args!(
-                    "[INIT] boot settled running={running} down={down} idle={idle} done={done}"
-                ))
-            } else if idle == 0 {
-                self.emit(format_args!(
-                    "[INIT] boot settled running={running} down={down}; waiting, no deadline"
-                ))
-            } else {
-                self.emit(format_args!(
-                    "[INIT] boot settled running={running} down={down} idle={idle}; no deadline"
-                ))
-            };
+            if let Ok(line) = settled_line(running, down, idle, done) {
+                let _ = self.supervisor.emit_diagnostic(line.as_str());
+            }
         }
         self.settled_announced = settled;
     }
@@ -1362,6 +1391,36 @@ where
         writeln!(line, "{args}").map_err(|_| ConvergedSupervisorError::UnknownService)?;
         self.supervisor.emit_diagnostic(line.as_str())
     }
+}
+
+/// The settle line for these counts, newline included. `idle=` appears only with on-request
+/// rows, so manifests without any keep the line. The line with `idle=` drops `waiting,` to stay
+/// within one 64-byte console message with two-digit counts (#380: the default desktop's task
+/// monitor), and the line with `done=` (#568: one-shot rows) drops `; no deadline` too.
+fn settled_line(
+    running: usize,
+    down: usize,
+    idle: usize,
+    done: usize,
+) -> Result<LineBuffer, fmt::Error> {
+    let mut line = LineBuffer::new();
+    if done != 0 {
+        writeln!(
+            line,
+            "[INIT] boot settled running={running} down={down} idle={idle} done={done}"
+        )?;
+    } else if idle == 0 {
+        writeln!(
+            line,
+            "[INIT] boot settled running={running} down={down}; waiting, no deadline"
+        )?;
+    } else {
+        writeln!(
+            line,
+            "[INIT] boot settled running={running} down={down} idle={idle}; no deadline"
+        )?;
+    }
+    Ok(line)
 }
 
 #[cfg(test)]
@@ -3071,12 +3130,26 @@ pub(crate) mod tests {
                 ..SETTINGS_APPLY_SERVICE_SPEC
             },
         ];
+        /// [`MANIFEST`] with the one-shot row right after storage, so a system stop reaches it
+        /// after every other row but storage.
+        const EARLY: &[ServiceSpec] = &[
+            SYSTEM_MANIFEST[0],
+            MANIFEST[5],
+            SYSTEM_MANIFEST[1],
+            SYSTEM_MANIFEST[2],
+            SYSTEM_MANIFEST[3],
+            SYSTEM_MANIFEST[4],
+        ];
         const ONE_SHOT: ServiceId = SETTINGS_APPLY_SERVICE_ID;
 
-        /// Boots [`MANIFEST`] with every other row ready by 2 s; the one-shot row was started
-        /// at 1 s, with storage's ready.
         fn booted() -> Harness {
-            let mut harness = Harness::boot_manifest(MANIFEST);
+            booted_with(MANIFEST)
+        }
+
+        /// Boots `manifest` with every other row ready by 2 s; the one-shot row was started
+        /// at 1 s, with storage's ready.
+        fn booted_with(manifest: &'static [ServiceSpec]) -> Harness {
+            let mut harness = Harness::boot_manifest(manifest);
             harness.report(SECOND, STORAGE_SERVICE_ID, LifecycleEventKind::Ready);
             assert_eq!(harness.starts_of(ONE_SHOT), 1);
             harness.report(2 * SECOND, NETWORK_SERVICE_ID, LifecycleEventKind::Ready);
@@ -3212,11 +3285,131 @@ pub(crate) mod tests {
             );
         }
 
-        /// Init's lines go to the console one 64-byte message each, as for the idle line.
+        /// The row reported ready and exited cleanly just before its deadline, and init woke
+        /// for the deadline (or another row) before it read those messages: it reads them
+        /// first, and the row is done, not stopped.
         #[test]
-        fn the_done_settle_line_fits_one_console_message() {
-            let line = "[INIT] boot settled running=99 down=99 idle=99 done=99\n";
-            assert!(line.len() <= clean_slate_native_abi::desktop::CONSOLE_LINE_BYTES);
+        fn a_clean_exit_queued_when_the_deadline_comes_is_done() {
+            let deadline = SECOND + INIT_READY_TIMEOUT_NS;
+            for woken_by in [None, Some(NETWORK_SERVICE_ID)] {
+                for ready_seen in [false, true] {
+                    let mut harness = booted();
+                    if ready_seen {
+                        harness.report(3 * SECOND, ONE_SHOT, LifecycleEventKind::Ready);
+                    } else {
+                        harness
+                            .kernel
+                            .0
+                            .borrow_mut()
+                            .report(ONE_SHOT, LifecycleEventKind::Ready);
+                    }
+                    harness
+                        .kernel
+                        .0
+                        .borrow_mut()
+                        .report(ONE_SHOT, LifecycleEventKind::Exited);
+                    harness.init.on_wake(deadline, woken_by);
+                    let case = format!("woken by {woken_by:?}, ready seen {ready_seen}");
+                    assert!(harness.lines_with("not done").is_empty(), "{case}");
+                    assert!(harness.lines_with("not ready").is_empty(), "{case}");
+                    assert!(
+                        !harness
+                            .requests()
+                            .contains(&(ONE_SHOT, ControlRequestKind::Terminate)),
+                        "{case}"
+                    );
+                    assert_eq!(
+                        harness.lines_with("[INIT] service=21256 done"),
+                        ["[INIT] service=21256 done gen=1"],
+                        "{case}"
+                    );
+                    assert_eq!(
+                        harness.lines_with("[INIT] boot settled"),
+                        ["[INIT] boot settled running=5 down=0 idle=0 done=1"],
+                        "{case}"
+                    );
+                }
+            }
+        }
+
+        /// A system stop began while the row was still running; it then exited cleanly before
+        /// the stop reached it. It has stopped by itself: no `Stop` is sent to it, it is
+        /// counted and logged `ok` with the rest, and the stop finishes.
+        #[test]
+        fn a_clean_exit_after_a_system_stop_began_counts_as_stopped_by_itself() {
+            let mut harness = booted_with(EARLY);
+            harness.report(3 * SECOND, ONE_SHOT, LifecycleEventKind::Ready);
+            assert_eq!(
+                harness
+                    .init
+                    .request_system_stop(4 * SECOND, StopAction::Stay),
+                StopResult::Accepted
+            );
+            assert_eq!(
+                harness.lines_with("[INIT] system stop requested"),
+                ["[INIT] system stop requested action=stay services=6"]
+            );
+            assert!(
+                !harness
+                    .requests()
+                    .contains(&(ONE_SHOT, ControlRequestKind::Stop)),
+                "the stop has not reached it yet"
+            );
+            harness.report(4 * SECOND, ONE_SHOT, LifecycleEventKind::Exited);
+            assert_eq!(
+                harness.lines_with("[INIT] stop settings-apply"),
+                ["[INIT] stop settings-apply ok service=21256"]
+            );
+            // Every other row answers its stop at once.
+            for _ in 0..8 {
+                let Some(stopping) = harness
+                    .init
+                    .system_stop
+                    .and_then(|stop| stop.current)
+                    .and_then(|stopping| harness.init.slots[stopping.index])
+                    .map(|slot| slot.spec.id)
+                else {
+                    break;
+                };
+                harness.report(5 * SECOND, stopping, LifecycleEventKind::Exited);
+            }
+            assert!(harness.init.system_stopped());
+            assert!(
+                !harness
+                    .requests()
+                    .contains(&(ONE_SHOT, ControlRequestKind::Stop)),
+                "never asked to stop"
+            );
+            assert_eq!(
+                harness.lines_with("[INIT] system stopped"),
+                ["[INIT] system stopped services=6; waiting, no deadline"]
+            );
+            assert!(harness.lines_with(" fault service=").is_empty());
+            assert!(harness.lines_with(" timeout service=").is_empty());
+        }
+
+        /// Init's lines go to the console one 64-byte message each: every form of the settle
+        /// line init formats fits with two-digit counts, more than its rows can reach.
+        #[test]
+        fn every_settle_line_fits_one_console_message() {
+            assert!(SLOTS < 100, "two-digit counts cover every row");
+            for (running, down, idle, done) in [
+                (99, 99, 0, 0),
+                (99, 99, 99, 0),
+                (99, 99, 99, 99),
+                (99, 99, 0, 99),
+            ] {
+                let line = super::super::settled_line(running, down, idle, done).unwrap();
+                assert!(line
+                    .as_str()
+                    .starts_with("[INIT] boot settled running=99 down=99"));
+                assert!(
+                    line.as_str().len() <= clean_slate_native_abi::desktop::CONSOLE_LINE_BYTES,
+                    "{:?} is {} bytes",
+                    line.as_str(),
+                    line.as_str().len()
+                );
+            }
         }
     }
 }

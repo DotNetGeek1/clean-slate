@@ -42,6 +42,13 @@ use clean_slate_service_lifecycle::TransitionInput;
 
 use crate::limits::SERVICE_REGISTRY_CAPACITY;
 
+/// The exit code a native exit trap carries: the low 32 bits of `rdi`, as the runtime's
+/// `process::exit_with` puts a `u32` there. Native spawn reports a child's code (#389) and the
+/// lifecycle controller judges a one-shot row's exit (#568) through this one reading.
+pub(crate) const fn exit_code_of(rdi: u64) -> u32 {
+    rdi as u32
+}
+
 const SERVICE_PENDING_EVENTS: usize = 16;
 const SERVICE_TERMINATE_STATUS: u64 = 0;
 
@@ -1462,7 +1469,7 @@ impl ServiceLifecycleController {
     /// answered its stop notice, so it is reported `Exited`. Once a system stop has begun, so is
     /// any other live instance's exit (#406): an app that ends because a service it uses stopped
     /// ahead of it (the terminal's shell, when the terminal goes) is ending with the system, not
-    /// failing. #568: so is the exit with code 0 (`exit_code`, the trap's `rdi`) of a running
+    /// failing. #568: so is the exit with code 0 ([`exit_code_of`] the trap's `rdi`) of a running
     /// instance of a `Start::AtBootOnce` row in the active manifest: it reported ready and its
     /// job is done. At any other time the exit trap is a failure like a fault, as before #373,
     /// so restart policies count it. A fault is a fault at all times.
@@ -1470,7 +1477,7 @@ impl ServiceLifecycleController {
         &mut self,
         pid: u64,
         status_code: u32,
-        exit_code: u64,
+        rdi: u64,
     ) -> Result<Option<LifecycleEvent>, LifecycleControlError> {
         let Some(service_index) = self
             .services
@@ -1481,7 +1488,7 @@ impl ServiceLifecycleController {
         };
         let record = self.services[service_index];
         let asked = record.state == ServiceLifecycleState::Stopping;
-        let done = exit_code == 0
+        let done = exit_code_of(rdi) == 0
             && record.state == ServiceLifecycleState::Running
             && find_service(self.manifest, record.service)
                 .is_some_and(|spec| spec.start == Start::AtBootOnce);
@@ -2962,6 +2969,16 @@ mod tests {
         assert_eq!(
             exit(running, SETTINGS_APPLY_SERVICE_ID, 0),
             LifecycleEventKind::Exited
+        );
+        // Only the low 32 bits are the code, as native spawn reads them.
+        assert_eq!(exit_code_of(1 << 32), 0);
+        assert_eq!(
+            exit(running, SETTINGS_APPLY_SERVICE_ID, 1 << 32),
+            LifecycleEventKind::Exited
+        );
+        assert_eq!(
+            exit(running, SETTINGS_APPLY_SERVICE_ID, (1 << 32) | 1),
+            LifecycleEventKind::Faulted
         );
         assert_eq!(
             exit(running, SETTINGS_APPLY_SERVICE_ID, 1),
