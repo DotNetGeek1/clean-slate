@@ -18,9 +18,9 @@ pub(crate) trait BootstrapGrantAuthority {
     fn grant_audit_store(&mut self, pid: u64) -> Result<u64, &'static str>;
     /// Returns the console IPC send handle.
     fn grant_console(&mut self, pid: u64) -> Result<u64, &'static str>;
-    /// #410: returns the `READ` handles on the home directory's and the `Documents/` folder's
-    /// name tables, for the ledger's file names.
-    fn grant_ledger_names(&mut self, pid: u64) -> Result<(u64, u64), &'static str>;
+    /// #410: returns the names-only handles on the home directory's and the `Documents/` folder's
+    /// name tables, and (#561) on the apps folder, for the ledger's file names.
+    fn grant_ledger_names(&mut self, pid: u64) -> Result<(u64, u64, u64), &'static str>;
 }
 
 /// Which client role a graphics role grant gives on the live compositor's port.
@@ -104,8 +104,8 @@ pub(crate) struct BootstrapGrantHandles {
     pub(crate) audit_reader: Option<u64>,
     pub(crate) audit_store: Option<u64>,
     pub(crate) console: Option<u64>,
-    /// The home and `Documents/` name-table handles (#410).
-    pub(crate) ledger_names: Option<(u64, u64)>,
+    /// The home, `Documents/` (#410) and apps folder (#561) names-only handles.
+    pub(crate) ledger_names: Option<(u64, u64, u64)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -165,6 +165,7 @@ pub(crate) fn apply_bootstrap_grants<A: BootstrapGrantAuthority>(
             | Grant::DocumentsDirectory
             | Grant::AppState
             | Grant::AppInstaller
+            | Grant::AppNames
             | Grant::SettingsReader => {}
             // Applied by the Linux launch path while it builds the process.
             Grant::ConsoleInput | Grant::TmpObjects | Grant::NetworkClient => {}
@@ -226,6 +227,7 @@ pub(crate) fn apply_instance_grants<A: InstanceGrantAuthority>(
             | Grant::DocumentsDirectory
             | Grant::AppState
             | Grant::AppInstaller
+            | Grant::AppNames
             | Grant::SettingsReader => Ok(()),
         };
         result.map_err(|message| GrantFailure { grant, message })?;
@@ -304,10 +306,10 @@ mod tests {
             self.outcome(Grant::Console).map(|()| 0xc0e5)
         }
 
-        fn grant_ledger_names(&mut self, pid: u64) -> Result<(u64, u64), &'static str> {
+        fn grant_ledger_names(&mut self, pid: u64) -> Result<(u64, u64, u64), &'static str> {
             self.calls.push(Call::LedgerNames(pid));
             self.outcome(Grant::LedgerService)
-                .map(|()| (0x1e01, 0x1e02))
+                .map(|()| (0x1e01, 0x1e02, 0x1e03))
         }
     }
 
@@ -513,7 +515,7 @@ mod tests {
                 audit_reader: Some(0xad17),
                 audit_store: Some(0xad57),
                 console: Some(0xc0e5),
-                ledger_names: Some((0x1e01, 0x1e02)),
+                ledger_names: Some((0x1e01, 0x1e02, 0x1e03)),
             }
         );
     }

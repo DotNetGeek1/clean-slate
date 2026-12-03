@@ -87,6 +87,11 @@ pub const PACKAGE_CORRUPT_PROGRAM: u16 = PROGRAM_BUILTIN_MAX + 3;
 pub const PACKAGE_TRUNCATED: &str = "truncpkg";
 /// [`PACKAGE_TRUNCATED`]'s program number.
 pub const PACKAGE_TRUNCATED_PROGRAM: u16 = PROGRAM_BUILTIN_MAX + 4;
+/// #563: a package whose version 2 install record approved one stack page fewer than its
+/// manifest asks for: refused at launch, audited `package_refusal::MEMORY_NOT_APPROVED`.
+pub const PACKAGE_MEMORY: &str = "mempkg";
+/// [`PACKAGE_MEMORY`]'s program number.
+pub const PACKAGE_MEMORY_PROGRAM: u16 = PROGRAM_BUILTIN_MAX + 5;
 
 /// The probe's bootstrap page, 1 MiB above the service code address.
 pub const SPAWN_PROBE_BOOTSTRAP_ADDRESS: u64 = 0x0000_4000_0010_0000;
@@ -133,6 +138,10 @@ pub const SPAWN_PROBE_CHECK_PACKAGES_DONE: u64 = 6;
 /// Lane check (#446): a damaged package was refused; the kernel checks the audit log holds
 /// the refusal, naming the app by the argument, its program number.
 pub const SPAWN_PROBE_CHECK_PACKAGE_DAMAGED: u64 = 7;
+/// Lane check (#563): [`PACKAGE_MEMORY`] was refused; the kernel checks the audit log holds
+/// the refusal with `package_refusal::MEMORY_NOT_APPROVED`, naming the app by the argument,
+/// its program number.
+pub const SPAWN_PROBE_CHECK_PACKAGE_MEMORY: u64 = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SpawnProbeStep {
@@ -144,6 +153,8 @@ pub enum SpawnProbeStep {
     PackageCorrupt,
     /// #446: [`PACKAGE_TRUNCATED`] is refused with `STATUS_EINVAL`.
     PackageTruncated,
+    /// #563: [`PACKAGE_MEMORY`] is refused with `STATUS_EINVAL`.
+    PackageMemory,
     /// `hello one two` exits 0.
     Exit,
     /// `hello --exit 7` exits 7.
@@ -172,11 +183,12 @@ impl SpawnProbeStep {
     ];
 
     /// The steps of [`SPAWN_PROBE_MODE_PACKAGES`] (#446).
-    pub const PACKAGE_STEPS: [Self; 4] = [
+    pub const PACKAGE_STEPS: [Self; 5] = [
         Self::PackageStart,
         Self::PackageGrant,
         Self::PackageCorrupt,
         Self::PackageTruncated,
+        Self::PackageMemory,
     ];
 
     pub const fn code(self) -> u64 {
@@ -192,6 +204,7 @@ impl SpawnProbeStep {
             Self::PackageGrant => 9,
             Self::PackageCorrupt => 10,
             Self::PackageTruncated => 11,
+            Self::PackageMemory => 12,
         }
     }
 
@@ -208,6 +221,7 @@ impl SpawnProbeStep {
             9 => Some(Self::PackageGrant),
             10 => Some(Self::PackageCorrupt),
             11 => Some(Self::PackageTruncated),
+            12 => Some(Self::PackageMemory),
             _ => None,
         }
     }
@@ -218,6 +232,7 @@ impl SpawnProbeStep {
             Self::PackageGrant => "package-grant-refused",
             Self::PackageCorrupt => "package-corrupt-refused",
             Self::PackageTruncated => "package-truncated-refused",
+            Self::PackageMemory => "package-memory-refused",
             Self::Exit => "exit",
             Self::ExitCode => "exit-code",
             Self::Fault => "fault",
@@ -289,6 +304,7 @@ mod tests {
             PACKAGE_UNDECLARED,
             PACKAGE_CORRUPT,
             PACKAGE_TRUNCATED,
+            PACKAGE_MEMORY,
         ] {
             assert!(valid_app_name(name.as_bytes()), "{name}");
             assert!(find_program(name.as_bytes()).is_none(), "{name}");

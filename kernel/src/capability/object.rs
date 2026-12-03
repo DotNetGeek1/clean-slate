@@ -7,7 +7,9 @@ use clean_slate_capability::syscall_abi::{
 use clean_slate_capability::{
     AccessRecord, AuditEvent, AuditKind, CapabilityError, CapabilityHandle, CapabilityRecord,
     CapabilityState, CapabilityTable, HolderId, Provenance, ResourceClass, ResourceRef, Rights,
+    AUDIT_FLAG_INSTALL,
 };
+use clean_slate_native_abi::apps;
 use clean_slate_native_abi::directory;
 use clean_slate_native_abi::object::{
     folder_op_writes, is_folder_op, FileAccess, FolderRecord, FOLDER_RECORD_BYTES,
@@ -93,6 +95,9 @@ struct ObjectRequestSlot {
     /// A file picker's pick (#458): the poll that finds it served with a file mints the
     /// session's requester a capability on that file.
     pick: Option<PickTicket>,
+    /// #561: the storage service reported this request's install or removal; it may not
+    /// report another.
+    app_reported: bool,
 }
 
 /// What an `OPEN_FOLDER` request mints from (#509): the caller's capability it came through
@@ -170,6 +175,7 @@ impl ObjectRequestSlot {
             kernel_load: false,
             abandoned: false,
             pick: None,
+            app_reported: false,
         }
     }
 }
@@ -400,6 +406,51 @@ impl ObjectRequestQueue {
         (directory::is_folder_directory(slot.directory)
             && folder_access_fits(slot.op, slot.object_id, slot.directory, object, mode))
         .then_some(facts)
+    }
+
+    /// #561: whether the storage service may report that the in-service request
+    /// `request_id` installed (a write of store file `object` holding `bytes`) or removed (a
+    /// removal of store file `object`) an app, and the facts the records carry; the request is
+    /// then marked reported, so it can be reported once. Only a request through the apps
+    /// folder's capability qualifies. An install's request must be a write at offset 0 (a
+    /// `WRITE`, or a `WRITE_AT`), and when its bytes came in the request itself (not through a
+    /// shared buffer) they must be `bytes`, so a faulty service cannot report other bytes than
+    /// the client wrote.
+    pub fn take_app_record_facts(
+        &mut self,
+        request_id: u64,
+        object: u64,
+        removed: bool,
+        bytes: &[u8; clean_slate_native_abi::apps::INSTALL_RECORD_BYTES],
+    ) -> Option<AccessFacts> {
+        let slot = self
+            .slots
+            .iter_mut()
+            .find(|slot| slot.request_id == request_id && slot.state == SlotState::InService)?;
+        let fits = if removed {
+            slot.op == OBJECT_OP_REMOVE
+        } else {
+            let written = slot.staged
+                || (slot.len == bytes.len() && slot.payload.get(..bytes.len()) == Some(&bytes[..]));
+            matches!(slot.op, OBJECT_OP_WRITE | OBJECT_OP_WRITE_AT)
+                && slot.object_id == object
+                && slot.offset == 0
+                && written
+        };
+        let fits = fits
+            && !slot.app_reported
+            && slot.directory == clean_slate_native_abi::apps::APPS_DIRECTORY_ID
+            && !slot.unledgered
+            && directory::is_tree_id(object);
+        if !fits {
+            return None;
+        }
+        slot.app_reported = true;
+        Some(AccessFacts {
+            client: slot.client,
+            app: slot.app,
+            directory: slot.directory,
+        })
     }
 
     /// Polls `client`'s request `request_id`. A request of the kernel's package loader is not
@@ -1421,46 +1472,78 @@ fn authorize_object_op(
     offset: u64,
 ) -> Result<(u64, u64, bool), CapabilityError> {
     let holder = current_holder().map_err(|_| CapabilityError::UnauthorizedHolder)?;
-    let mut required = required_rights(op).ok_or(CapabilityError::InvalidHandle)?;
-    if matches!(op, OBJECT_OP_LIST | OBJECT_OP_LOOKUP) {
-        // `READ` or, names only, `INSPECT`: checked below.
-        required = Rights::DIRECTORY;
-    }
+    let required = object_op_rights(op).ok_or(CapabilityError::InvalidHandle)?;
     let record = authorize_current_class(raw_handle, ResourceClass::PersistentObject, required)?;
-    let unledgered = names_only(op, record.rights).ok_or(CapabilityError::MissingRight)?;
+    let (epoch, directory, unledgered) =
+        match with_capability_space(|table| object_op_reach(table, &record, op, object_id, offset))
+        {
+            Ok(reach) => reach,
+            Err((error, directory)) => {
+                if directory != OBJECT_NO_DIRECTORY && directory::is_ledgered(directory) {
+                    let facts = AccessFacts {
+                        client: holder,
+                        app: crate::service::net_app::app_of_live(holder.0),
+                        directory,
+                    };
+                    super::audit::record(
+                        file_access_event(facts, object_id, op_access(op), 1)
+                            .with_result(Err(error)),
+                    );
+                }
+                return Err(error);
+            }
+        };
+    log_allowed(holder, object_id, op);
+    Ok((epoch, directory, unledgered))
+}
+
+/// The rights the capability check of `op` asks for: a listing or a lookup needs `DIRECTORY`,
+/// and `READ` or, names only, `INSPECT`, which [`object_op_reach`] checks.
+fn object_op_rights(op: u64) -> Option<Rights> {
+    if matches!(op, OBJECT_OP_LIST | OBJECT_OP_LOOKUP) {
+        return Some(Rights::DIRECTORY);
+    }
+    required_rights(op)
+}
+
+/// What `op` on `object_id` reaches through `record`, a capability of `table` that passed
+/// [`object_op_rights`]: the epoch the request carries, the directory it goes through, and
+/// whether it is names only (unledgered). A refusal also names the directory, for its ledger
+/// record ([`OBJECT_NO_DIRECTORY`] before one is known).
+///
+/// #448: a names-only capability on the apps folder lists and looks up in the folder itself
+/// and nowhere below it.
+fn object_op_reach<const N: usize>(
+    table: &CapabilityTable<N>,
+    record: &CapabilityRecord,
+    op: u64,
+    object_id: u64,
+    offset: u64,
+) -> Result<(u64, u64, bool), (CapabilityError, u64)> {
+    let refused = |error| (error, OBJECT_NO_DIRECTORY);
+    let unledgered = names_only(op, record.rights).ok_or(refused(CapabilityError::MissingRight))?;
     let directory = if record.rights.contains(Rights::DIRECTORY) {
         record.resource.id
     } else if directory::is_tree_id(record.resource.id) {
         // #458: a file a picker handed out goes through the picker's folder, and is the only
         // object it reaches (`object_epoch`). Writing it is allowed; deleting it is not.
         if op == OBJECT_OP_DELETE {
-            return Err(CapabilityError::MissingRight);
+            return Err(refused(CapabilityError::MissingRight));
         }
-        with_capability_space(|table| file_handle_directory(table, &record))
-            .ok_or(CapabilityError::WrongResource)?
+        file_handle_directory(table, record).ok_or(refused(CapabilityError::WrongResource))?
     } else {
         OBJECT_NO_DIRECTORY
     };
-    let epoch = match object_epoch(record.resource, record.rights, object_id)
-        .and_then(|epoch| folder_op_target(record.resource, op, offset).map(|()| epoch))
+    if unledgered
+        && record.resource.id == clean_slate_native_abi::apps::APPS_DIRECTORY_ID
+        && object_id != record.resource.id
     {
-        Ok(epoch) => epoch,
-        Err(error) => {
-            if directory != OBJECT_NO_DIRECTORY && directory::is_ledgered(directory) {
-                let facts = AccessFacts {
-                    client: holder,
-                    app: crate::service::net_app::app_of_live(holder.0),
-                    directory,
-                };
-                super::audit::record(
-                    file_access_event(facts, object_id, op_access(op), 1).with_result(Err(error)),
-                );
-            }
-            return Err(error);
-        }
-    };
-    log_allowed(holder, object_id, op);
-    Ok((epoch, directory, unledgered))
+        return Err((CapabilityError::WrongResource, directory));
+    }
+    object_epoch(record.resource, record.rights, object_id)
+        .and_then(|epoch| folder_op_target(record.resource, op, offset).map(|()| epoch))
+        .map(|epoch| (epoch, directory, unledgered))
+        .map_err(|error| (error, directory))
 }
 
 /// The mode an op's refused access is recorded with.
@@ -1563,6 +1646,7 @@ pub(crate) fn handle_syscall(frame: &mut SyscallContext) {
         OBJECT_SUBOP_CLAIM_BOOTSTRAP_GRANT => handle_claim_bootstrap_grant(frame),
         OBJECT_SUBOP_RECORD_ACCESS => handle_record_access(frame),
         OBJECT_SUBOP_PICK => handle_pick(frame),
+        apps::OBJECT_SUBOP_RECORD_APP => handle_record_app(frame),
         _ => frame.rax = SYSCALL_ENOSYS,
     }
 }
@@ -2048,8 +2132,9 @@ fn handle_service_next(frame: &mut SyscallContext) {
 
 /// Whether init has asked the instance `holder` to stop (#374).
 fn stop_requested_for(holder: HolderId) -> bool {
-    let controller = unsafe { crate::service::service_lifecycle_controller_mut() };
-    matches!(controller.stop_deadline_for_pid(holder.0), Ok(Some(_)))
+    crate::service::control::with_service_lifecycle_controller(|controller| {
+        matches!(controller.stop_deadline_for_pid(holder.0), Ok(Some(_)))
+    })
 }
 
 /// Wakes the storage service if it waits in `OBJECT_SUBOP_SERVICE_NEXT`, so it sees a stop
@@ -2217,6 +2302,134 @@ fn handle_record_access(frame: &mut SyscallContext) {
     frame.rax = 0;
 }
 
+/// `OBJECT_SUBOP_RECORD_APP` (#561): the storage service reports that the request it is
+/// serving installed or removed an app (`clean_slate_native_abi::apps`). The role check is
+/// audited as every service-role use is; [`record_app_report`] makes the decision and builds
+/// the records, which are then written charged to the client.
+fn handle_record_app(frame: &mut SyscallContext) {
+    let holder = match current_holder() {
+        Ok(holder) => holder,
+        Err(_) => {
+            frame.rax = SYSCALL_EACCES;
+            return;
+        }
+    };
+    if let Err(error) = authorize_service_role(frame.rsi) {
+        log_deny(holder, OBJECT_SERVICE_ROLE_ID, 0, error);
+        frame.rax = error.syscall_status();
+        return;
+    }
+    let mut bytes = [0u8; apps::INSTALL_RECORD_BYTES];
+    if validate_user_pointer_range(frame.r9, bytes.len() as u64).is_err()
+        || copy_from_user(&mut bytes, frame.r9).is_err()
+    {
+        frame.rax = SYSCALL_EINVAL;
+        return;
+    }
+    let report = AppReport {
+        role: frame.rsi,
+        request_id: frame.rdx,
+        object: frame.r10,
+        kind: frame.r8,
+    };
+    let decided = super::with_capability_space(|table| {
+        record_app_report(table, queue_mut(), holder, report, &bytes)
+    });
+    match decided {
+        Ok((events, count)) => {
+            for event in &events[..count] {
+                super::audit::record(*event);
+            }
+            frame.rax = 0;
+        }
+        Err(status) => frame.rax = status,
+    }
+}
+
+/// The registers of an `OBJECT_SUBOP_RECORD_APP` call (#561).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AppReport {
+    /// The caller's service role handle.
+    role: u64,
+    request_id: u64,
+    /// The `NAME.app` file's store id.
+    object: u64,
+    /// `APP_RECORD_INSTALLED` or `APP_RECORD_REMOVED`.
+    kind: u64,
+}
+
+/// #561: whether `holder`'s report of an install or removal stands, and its records. Refused:
+/// a holder without the object service role (`EACCES`); an unknown kind, bytes that are no
+/// install record, a reserved name, an install that is not a version 2 record, or a report
+/// that does not fit the request in service ([`ObjectRequestQueue::take_app_record_facts`]:
+/// the apps folder's capability, the very write or a removal, once per request) (`EINVAL`).
+fn record_app_report<const N: usize>(
+    table: &CapabilityTable<N>,
+    queue: &mut ObjectRequestQueue,
+    holder: HolderId,
+    report: AppReport,
+    bytes: &[u8; apps::INSTALL_RECORD_BYTES],
+) -> Result<([AuditEvent; apps::APP_AUDIT_MAX_RECORDS], usize), u64> {
+    let role = CapabilityHandle::decode(report.role).map_err(|_| SYSCALL_EACCES)?;
+    table
+        .authorize(
+            holder,
+            role,
+            ResourceRef::object(OBJECT_SERVICE_ROLE_ID),
+            Rights::INSPECT,
+        )
+        .map_err(|_| SYSCALL_EACCES)?;
+    let removed = match report.kind {
+        apps::APP_RECORD_INSTALLED => false,
+        apps::APP_RECORD_REMOVED => true,
+        _ => return Err(SYSCALL_EINVAL),
+    };
+    let record = apps::InstallRecord::decode(bytes)
+        .ok()
+        .filter(|record| !apps::reserved_app_name(record.name()))
+        // A new install is always version 2: it states the memory approved (#563).
+        .filter(|_| removed || bytes[8] == apps::INSTALL_RECORD_VERSION)
+        .ok_or(SYSCALL_EINVAL)?;
+    let facts = queue
+        .take_app_record_facts(report.request_id, report.object, removed, bytes)
+        .ok_or(SYSCALL_EINVAL)?;
+    Ok(app_audit_events(facts, &record, removed))
+}
+
+/// The audit records of an install or removal of `record` (#561): access records of class
+/// `PersistentObject` charged to the client, in the phases and words
+/// `clean_slate_native_abi::apps::app_audit_words` gives, recorded one after another.
+fn app_audit_events(
+    facts: AccessFacts,
+    record: &apps::InstallRecord,
+    removed: bool,
+) -> ([AuditEvent; apps::APP_AUDIT_MAX_RECORDS], usize) {
+    let (words, count) = apps::app_audit_words(record, removed);
+    let mut events = [AuditEvent::new(
+        AuditKind::Access,
+        facts.client,
+        ResourceRef::object(0),
+        Rights::WRITE,
+    ); apps::APP_AUDIT_MAX_RECORDS];
+    for (event, (phase, resource, detail, words_count)) in events.iter_mut().zip(words) {
+        *event = AccessRecord::new(
+            facts.client,
+            facts.app,
+            ResourceClass::PersistentObject,
+            resource,
+            Rights::WRITE,
+            phase,
+        )
+        .with_detail(detail)
+        .with_count(words_count)
+        .into_event();
+        // #561 review M3: a lane of their own, which the installer's other records never
+        // reach.
+        event.flags = AUDIT_FLAG_INSTALL;
+    }
+    (events, count)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2351,6 +2564,178 @@ mod tests {
         assert_eq!(plain_request.request_id, plain);
         assert_eq!(plain_request.directory, OBJECT_NO_DIRECTORY);
         assert_eq!(queue.access_facts(plain, 9, FileAccess::Read), None);
+    }
+
+    /// A version 2 record for `greeter` (#563), as the installer writes it.
+    fn greeter_record(allowed: u64) -> [u8; apps::INSTALL_RECORD_BYTES] {
+        apps::InstallRecord::new(b"greeter", 0x8001, [1, 2, 3], 0b110, allowed, 100, [7; 32])
+            .unwrap()
+            .with_memory(apps::ApprovedMemory {
+                heap_pages: 2,
+                stack_pages: 4,
+            })
+            .unwrap()
+            .encode()
+    }
+
+    /// #561: an install or removal is reported only by the object service role, only for a
+    /// request in service through the apps folder's capability that wrote exactly the reported
+    /// record at offset 0 (install) or removed a file (remove), and once per request; it is
+    /// written as an install's head and name records charged to the client, in the install
+    /// lane.
+    #[test]
+    fn app_reports_need_the_service_role_and_fit_their_request_once() {
+        let apps_folder = apps::APPS_DIRECTORY_ID;
+        let home = directory::HOME_DIRECTORY_ID;
+        let file = directory::FOLDER_ID_BASE + 20;
+        let (client, service, intruder) = (HolderId(3), HolderId(2), HolderId(9));
+        let record = greeter_record(1 << 1);
+        let mut table = CapabilityTable::<8>::new();
+        let role = table
+            .grant(
+                service,
+                ResourceRef::object(OBJECT_SERVICE_ROLE_ID),
+                Rights::INSPECT,
+                Provenance::root(service),
+            )
+            .unwrap()
+            .encode();
+        let mut queue = ObjectRequestQueue::new();
+        let write = queue
+            .submit_native_at(client, OBJECT_OP_WRITE_AT, file, 0, 0, &record)
+            .unwrap();
+        queue.set_origin(write, 0x5401, apps_folder);
+        let remove = queue
+            .submit_native_at(client, OBJECT_OP_REMOVE, apps_folder, 0, 0, b"greeter.app")
+            .unwrap();
+        queue.set_origin(remove, 0x5401, apps_folder);
+        let in_home = queue
+            .submit_native_at(client, OBJECT_OP_WRITE_AT, file, 0, 0, &record)
+            .unwrap();
+        queue.set_origin(in_home, 0x5401, home);
+        let report = |request_id, object, kind| AppReport {
+            role,
+            request_id,
+            object,
+            kind,
+        };
+        let installed = report(write, file, apps::APP_RECORD_INSTALLED);
+        // Not in service yet.
+        assert_eq!(
+            record_app_report(&table, &mut queue, service, installed, &record).err(),
+            Some(SYSCALL_EINVAL)
+        );
+        for _ in 0..3 {
+            queue.service_next().unwrap();
+        }
+        // A holder without the object service role is refused, with its own handle or the
+        // service's, and its attempt uses nothing up.
+        for (holder, handle) in [(intruder, role), (intruder, 0), (client, role)] {
+            assert_eq!(
+                record_app_report(
+                    &table,
+                    &mut queue,
+                    holder,
+                    AppReport {
+                        role: handle,
+                        ..installed
+                    },
+                    &record
+                )
+                .err(),
+                Some(SYSCALL_EACCES)
+            );
+        }
+        // Other bytes than the request wrote; a version 1 record; another file.
+        let mut v1 = apps::InstallRecord::decode(&record).unwrap();
+        v1.memory = None;
+        for (bytes, object) in [
+            (greeter_record(0), file),
+            (v1.encode(), file),
+            (record, file + 1),
+        ] {
+            assert_eq!(
+                record_app_report(
+                    &table,
+                    &mut queue,
+                    service,
+                    report(write, object, apps::APP_RECORD_INSTALLED),
+                    &bytes
+                )
+                .err(),
+                Some(SYSCALL_EINVAL)
+            );
+        }
+        // Through home's capability, or as a removal of a write: no.
+        assert!(record_app_report(
+            &table,
+            &mut queue,
+            service,
+            report(in_home, file, apps::APP_RECORD_INSTALLED),
+            &record
+        )
+        .is_err());
+        assert!(record_app_report(
+            &table,
+            &mut queue,
+            service,
+            report(write, file, apps::APP_RECORD_REMOVED),
+            &record
+        )
+        .is_err());
+        // The write itself: its records, once.
+        let (events, count) =
+            record_app_report(&table, &mut queue, service, installed, &record).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(
+            record_app_report(&table, &mut queue, service, installed, &record).err(),
+            Some(SYSCALL_EINVAL),
+            "one report per request"
+        );
+        let head = AccessRecord::from_event(&events[0]).unwrap();
+        assert_eq!((head.actor, head.app), (client, 0x5401));
+        assert_eq!(head.class, ResourceClass::PersistentObject);
+        let installed_record = apps::InstallRecord::decode(&record).unwrap();
+        assert_eq!(
+            apps::AppAudit::from_head(head.phase, head.resource_id, head.detail, head.count),
+            Some(apps::AppAudit::of(&installed_record, false))
+        );
+        let name = AccessRecord::from_event(&events[1]).unwrap();
+        assert_eq!(name.phase, apps::APP_AUDIT_PHASE_NAME);
+        assert_eq!(
+            &apps::app_audit_name_chunk(name.resource_id, name.detail)[..7],
+            b"greeter"
+        );
+        assert!(events[..count]
+            .iter()
+            .all(|event| event.flags == AUDIT_FLAG_INSTALL && event.actor == client));
+        // A removal may be of a version 1 record; never a fixed id.
+        assert!(record_app_report(
+            &table,
+            &mut queue,
+            service,
+            report(remove, apps_folder, apps::APP_RECORD_REMOVED),
+            &record
+        )
+        .is_err());
+        assert!(record_app_report(
+            &table,
+            &mut queue,
+            service,
+            report(remove, file, apps::APP_RECORD_REMOVED),
+            &v1.encode()
+        )
+        .is_ok());
+        // An unknown kind.
+        let fresh = queue
+            .submit_native_at(client, OBJECT_OP_REMOVE, apps_folder, 0, 0, b"x.app")
+            .unwrap();
+        queue.set_origin(fresh, 0x5401, apps_folder);
+        queue.service_next().unwrap();
+        assert_eq!(
+            record_app_report(&table, &mut queue, service, report(fresh, file, 2), &record).err(),
+            Some(SYSCALL_EINVAL)
+        );
     }
 
     /// #464: an app's access to its own state directory is never a user-file access: the
@@ -3324,6 +3709,235 @@ mod tests {
         );
     }
 
+    /// #448, the kernel and the storage service together: the desktop shell's `Grant::AppNames`
+    /// capability (root `INSPECT | DIRECTORY` on the apps folder) lists the folder and looks up
+    /// names, unledgered, and nothing else: it cannot read a package's or a record's bytes,
+    /// write, truncate, create, rename, remove or open a folder, and nothing in the folder
+    /// changes.
+    #[test]
+    fn the_rails_names_only_apps_capability_lists_and_does_nothing_else() {
+        use clean_slate_block::fake::FakeBlockDevice;
+        use clean_slate_block::{BlockDeviceId, BlockGeometry};
+        use clean_slate_native_abi::apps::APPS_DIRECTORY_ID;
+        use clean_slate_native_abi::object::{encode_rename, OBJECT_OP_CREATE_FOLDER};
+        use clean_slate_store::service::{
+            ensure_folder_directories, resolve_folder_directory, serve,
+        };
+        use clean_slate_store::ObjectStore;
+
+        const APPS: u64 = APPS_DIRECTORY_ID;
+        type Served = (u64, Option<std::vec::Vec<u8>>);
+
+        let geometry = BlockGeometry::new(BlockDeviceId::new(32), 512, 1024, 8, false).unwrap();
+        let mut store = ObjectStore::format(FakeBlockDevice::new(geometry).unwrap()).unwrap();
+        ensure_folder_directories(&mut store).unwrap();
+        let mut table = CapabilityTable::<32>::new();
+        let (installer, shell) = (HolderId(9), HolderId(11));
+        let rwd = Rights::READ.union(Rights::WRITE).union(Rights::DIRECTORY);
+        let apps_handle = grant_folder(&mut table, installer, APPS, rwd);
+        let names = Rights::INSPECT.union(Rights::DIRECTORY);
+        let names_handle = grant_folder(&mut table, shell, APPS, names);
+
+        // What `SUBMIT_AT` does (`authorize_object_op`, without its audit record and serial
+        // line): the same rights check on `table` (`object_op_rights`,
+        // `authorize_decoded_class`) and the same reach (`object_op_reach`), then the service
+        // with the attested directory. Returns whether the request would be unledgered.
+        let submit = |store: &mut ObjectStore<FakeBlockDevice>,
+                      holder: HolderId,
+                      handle: u64,
+                      op: u64,
+                      object: u64,
+                      offset: u64,
+                      payload: &[u8]|
+         -> Result<(Served, bool), CapabilityError> {
+            let record = super::super::authorize_decoded_class(
+                &table,
+                holder,
+                handle,
+                ResourceClass::PersistentObject,
+                object_op_rights(op).unwrap(),
+            )?;
+            let (epoch, directory, unledgered) =
+                object_op_reach(&table, &record, op, object, offset).map_err(|(error, _)| error)?;
+            let mut request = ObjectServiceRequest::new(1, op, object, payload.len() as u64);
+            request.epoch = epoch;
+            request.offset = offset;
+            request.directory = directory;
+            request.payload[..payload.len()].copy_from_slice(payload);
+            Ok((serve(store, &request, payload, 1 << 20), unledgered))
+        };
+        let created = |served: Result<(Served, bool), CapabilityError>| {
+            let ((status, bytes), _) = served.unwrap();
+            assert_eq!(status, 0);
+            FolderRecord::decode(&bytes.unwrap()).unwrap().id
+        };
+
+        // The installer installs a package and its record.
+        let package = created(submit(
+            &mut store,
+            installer,
+            apps_handle,
+            OBJECT_OP_CREATE_FILE,
+            APPS,
+            0,
+            b"hello.csapp",
+        ));
+        let record = created(submit(
+            &mut store,
+            installer,
+            apps_handle,
+            OBJECT_OP_CREATE_FILE,
+            APPS,
+            0,
+            b"hello.app",
+        ));
+        let ((status, _), _) = submit(
+            &mut store,
+            installer,
+            apps_handle,
+            OBJECT_OP_WRITE_AT,
+            package,
+            0,
+            b"CSAPPKG",
+        )
+        .unwrap();
+        assert_eq!(status, 0);
+        let apps = resolve_folder_directory(&store, APPS).unwrap();
+
+        // The rail lists the folder and looks a name up, and neither is ledgered.
+        let ((status, listing), unledgered) = submit(
+            &mut store,
+            shell,
+            names_handle,
+            OBJECT_OP_LIST,
+            APPS,
+            0,
+            b"",
+        )
+        .unwrap();
+        assert!(unledgered && status == 0);
+        let listed: std::vec::Vec<_> = listing
+            .unwrap()
+            .chunks_exact(FOLDER_RECORD_BYTES)
+            .map(|bytes| FolderRecord::decode(bytes).unwrap())
+            .collect();
+        let names_listed: std::vec::Vec<&[u8]> =
+            listed.iter().map(|record| record.name()).collect();
+        assert_eq!(names_listed, [&b"hello.csapp"[..], b"hello.app"]);
+        assert_eq!(listed[0].len, 7);
+        let ((status, _), unledgered) = submit(
+            &mut store,
+            shell,
+            names_handle,
+            OBJECT_OP_LOOKUP,
+            APPS,
+            0,
+            b"hello.app",
+        )
+        .unwrap();
+        assert!(unledgered && status == 0);
+
+        // Everything else is refused by the kernel before the service sees it.
+        let rename = {
+            let (payload, len) = encode_rename(b"hello.app", b"other.app").unwrap();
+            payload[..len].to_vec()
+        };
+        let refused = [
+            (OBJECT_OP_READ_AT, package, 0, &b""[..]),
+            (OBJECT_OP_READ_AT, record, 0, b""),
+            (OBJECT_OP_WRITE_AT, package, 0, b"x"),
+            (OBJECT_OP_WRITE_AT, record, 0, b"x"),
+            (OBJECT_OP_TRUNCATE, record, 0, b""),
+            (OBJECT_OP_DELETE, package, 0, b""),
+            (OBJECT_OP_COMMIT, APPS, 0, b""),
+            (OBJECT_OP_CREATE_FILE, APPS, 0, b"planted.app"),
+            (OBJECT_OP_CREATE_FOLDER, APPS, 0, b"planted"),
+            (OBJECT_OP_REMOVE, APPS, 0, b"hello.app"),
+            (OBJECT_OP_REMOVE, APPS, 0, b"hello.csapp"),
+            (OBJECT_OP_RENAME, APPS, APPS, &rename[..]),
+            (OBJECT_OP_OPEN_FOLDER, apps, 0, b""),
+        ];
+        for (op, object, offset, payload) in refused {
+            assert_eq!(
+                submit(&mut store, shell, names_handle, op, object, offset, payload),
+                Err(CapabilityError::MissingRight),
+                "op {op} on {object:#x}"
+            );
+        }
+
+        // Names only on the folder itself: not on a store id inside it (a file's, or the
+        // folder's own store id), which a folder below it would have.
+        for object in [record, package, apps] {
+            for (op, payload) in [(OBJECT_OP_LIST, &b""[..]), (OBJECT_OP_LOOKUP, b"hello.app")] {
+                assert_eq!(
+                    submit(&mut store, shell, names_handle, op, object, 0, payload),
+                    Err(CapabilityError::WrongResource),
+                    "op {op} on {object:#x}"
+                );
+            }
+        }
+        // The shell's handle is the shell's: another holder presenting it is refused.
+        let stranger = HolderId(12);
+        for op in [OBJECT_OP_LIST, OBJECT_OP_LOOKUP, OBJECT_OP_READ_AT] {
+            assert!(
+                submit(
+                    &mut store,
+                    stranger,
+                    names_handle,
+                    op,
+                    APPS,
+                    0,
+                    b"hello.app"
+                )
+                .is_err(),
+                "op {op}"
+            );
+        }
+
+        // Nothing in the apps folder changed.
+        let mut out = [0u8; 16];
+        assert_eq!(store.read_object_at(package, 0, &mut out), Ok(7));
+        assert_eq!(&out[..7], b"CSAPPKG");
+        let after: std::vec::Vec<_> = store
+            .list(apps)
+            .unwrap()
+            .into_iter()
+            .map(|child| child.name)
+            .collect();
+        assert_eq!(after, ["hello.csapp", "hello.app"]);
+    }
+
+    /// #448 L3: only the apps folder's names-only capability is held to the folder itself; a
+    /// names-only capability on home (the ledger's) still looks up in a folder below it.
+    #[test]
+    fn only_the_apps_names_capability_is_held_to_its_folder() {
+        let names = Rights::INSPECT.union(Rights::DIRECTORY);
+        let mut table = CapabilityTable::<32>::new();
+        let ledger = HolderId(13);
+        let home = directory::HOME_DIRECTORY_ID;
+        let apps = clean_slate_native_abi::apps::APPS_DIRECTORY_ID;
+        let home_handle = grant_folder(&mut table, ledger, home, names);
+        let apps_handle = grant_folder(&mut table, ledger, apps, names);
+        let below = directory::FOLDER_ID_BASE + 5;
+        let reach = |handle: u64, object: u64| {
+            let record = super::super::authorize_decoded_class(
+                &table,
+                ledger,
+                handle,
+                ResourceClass::PersistentObject,
+                object_op_rights(OBJECT_OP_LOOKUP).unwrap(),
+            )
+            .unwrap();
+            object_op_reach(&table, &record, OBJECT_OP_LOOKUP, object, 0)
+        };
+        assert!(reach(home_handle, below).is_ok());
+        assert!(reach(home_handle, home).is_ok());
+        assert_eq!(
+            reach(apps_handle, below),
+            Err((CapabilityError::WrongResource, apps))
+        );
+        assert!(reach(apps_handle, apps).is_ok());
+    }
     /// #509: a capability with `INSPECT | DIRECTORY` and no `READ` lists and looks up names,
     /// reads nothing, and is never ledgered: the ledger's own name lookups.
     #[test]

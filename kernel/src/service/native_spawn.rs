@@ -113,6 +113,20 @@ pub(crate) const fn check_delegation(
     Ok(())
 }
 
+/// #448: the grants of an installed app's manifest, `wanted`, that the caller cannot give it: a
+/// package gets at most what the caller holds and also named in its START (`requested`), so a
+/// caller bounds what an installed app may get as it does for a program-table program. Any
+/// such grant refuses the start (`GrantNotHeld`, audited); none is silently dropped.
+pub(crate) const fn package_grants_missing(
+    wanted: SpawnGrants,
+    held: SpawnGrants,
+    requested: SpawnGrants,
+) -> SpawnGrants {
+    wanted
+        .missing_from(held)
+        .union(wanted.missing_from(requested))
+}
+
 /// The audit record of a refused start: the caller's own process is the resource, and `count`
 /// holds the missing grant bits.
 pub(crate) fn refusal_event(
@@ -466,7 +480,7 @@ mod kernel {
     use crate::sched::work_set::{self, WorkSetBinding};
     use crate::service::package_launch::{
         load_buffers, load_deadline, loaded, resume_for, Load, LoadOutcome, LoadRequest, LoadStep,
-        Resume,
+        LoaderQueue, Resume, Turn,
     };
     use crate::service::service_lifecycle_controller_mut;
     use crate::sync::global_cell::GlobalCell;
@@ -541,6 +555,10 @@ mod kernel {
             SPAWN_OP_STOP => stop(frame, caller),
             _ => STATUS_EINVAL,
         };
+        // #563 review M2: a START that waits for the loader blocks and never gets here; every
+        // other way a START (or any call) returns gives up the caller's place in the line, a
+        // retried START refused before it reached the line included.
+        leave_line(caller);
     }
 
     fn reserved_zero(registers: &[u64]) -> bool {
@@ -552,8 +570,10 @@ mod kernel {
         if let Some(child) = with_children(|children| children.running_child(pid)) {
             return Some(child);
         }
-        let controller = unsafe { service_lifecycle_controller_mut() };
-        let (service, grants) = controller.row_for_live_pid(pid)?;
+        let (service, grants) =
+            crate::service::control::with_service_lifecycle_controller(|controller| {
+                controller.row_for_live_pid(pid)
+            })?;
         Some((row_spawn_grants(grants), u64::from(service.0)))
     }
 
@@ -609,7 +629,7 @@ mod kernel {
         }
         let Some(program) = find_program(request.name()) else {
             // #446: not in the program table; an installed app of that name, if any.
-            return start_package(frame, caller, app, request);
+            return start_package(frame, caller, app, &request);
         };
         if !with_children(|children| children.has_room()) {
             return STATUS_EAGAIN;
@@ -640,10 +660,12 @@ mod kernel {
     /// read user memory again. Every way it ends goes through [`end_load`], which withdraws
     /// the request in flight and frees the loader.
     ///
-    /// There is one loader and no fairness between callers (review L-b, follow-up): while one
-    /// caller's start loads, every other installed-app start gets `STATUS_EAGAIN`, so a
-    /// spawn-grant holder that starts installed apps in a loop can keep others out. Each hold is
-    /// bounded by the load's deadline (`LOAD_TIMEOUT_NS`).
+    /// There is one loader (#563): while one caller's start loads, other installed-app starts
+    /// wait in line ([`LINE`], `LoaderQueue`) for it, in arrival order, and the loader goes to
+    /// the first in line once it is free, so a spawn-grant holder that starts installed apps
+    /// in a loop asks again behind them. Each load is bounded by its deadline
+    /// (`LOAD_TIMEOUT_NS`), each wait by `LOADER_WAIT_NS`, and the line by `LOADER_QUEUE_MAX`
+    /// (one more caller gets `STATUS_EAGAIN`).
     struct PendingLoad {
         owner: u64,
         /// `rsi`, `rdx`, `r10`, `r8`, `r9` of the START that began it.
@@ -658,6 +680,34 @@ mod kernel {
 
     fn with_pending<R>(f: impl FnOnce(&mut Option<PendingLoad>) -> R) -> R {
         without_interrupts(|| f(unsafe { &mut *PENDING.get() }))
+    }
+
+    /// #563: the callers waiting for the loader.
+    static LINE: GlobalCell<LoaderQueue> = GlobalCell::new(LoaderQueue::new());
+
+    /// The pending load and the line together, so a turn is decided against the loader as it
+    /// is.
+    fn with_loader<R>(f: impl FnOnce(&mut Option<PendingLoad>, &mut LoaderQueue) -> R) -> R {
+        without_interrupts(|| f(unsafe { &mut *PENDING.get() }, unsafe { &mut *LINE.get() }))
+    }
+
+    /// What the waiters for the loader block on: woken whenever the loader is freed or a
+    /// place in the line is given up while it is free.
+    const LOADER_FREE_KEY: crate::sched::wait::WaitKey = crate::sched::wait::WaitKey(0x4A << 56);
+
+    /// Wakes the line to ask again, when the loader is free and someone waits.
+    fn wake_line() {
+        let wake = with_loader(|pending, line| pending.is_none() && !line.is_empty());
+        if wake {
+            crate::sched::wait::wake_all_registered(LOADER_FREE_KEY);
+        }
+    }
+
+    /// `caller` gives up its place in the line, if it has one.
+    fn leave_line(caller: u64) {
+        if with_loader(|_, line| line.leave(caller)) {
+            wake_line();
+        }
     }
 
     fn registers_of(frame: &SyscallContext) -> [u64; 5] {
@@ -688,12 +738,15 @@ mod kernel {
         if let Some(request) = ended.load.outstanding() {
             crate::capability::object::cancel_kernel_load(HolderId(caller), request);
         }
+        // #563: the first in line may begin.
+        wake_line();
         Some(ended)
     }
 
     /// `caller` is being torn down, or made a call that abandons its load: its load ends with
-    /// nothing started.
+    /// nothing started, and (#563) it gives up any place in the line.
     pub(crate) fn abandon_load_of(caller: u64) {
+        leave_line(caller);
         if end_load(caller).is_some() {
             kernel_log_fmt(format_args!(
                 "[SPWN] package load abandoned parent={caller}\n"
@@ -707,12 +760,15 @@ mod kernel {
 
     /// #446: begins the start of the installed app the caller named: not in the program
     /// table. The room check is made here, before anything is read, and again once the load
-    /// has ended; the request is the one `start` copied and checked, kept from here on.
+    /// has ended; the request is the one `start` copied and checked, copied into the pending
+    /// load when it begins and kept from there on. A start that must wait for the loader
+    /// (#563) blocks and runs again from the top; `handle_syscall` gives up its place in the
+    /// line whenever it returns instead.
     fn start_package(
         frame: &mut SyscallContext,
         caller: u64,
         app: u64,
-        request: StartRequest,
+        request: &StartRequest,
     ) -> u64 {
         if !with_children(|children| children.has_room()) {
             return STATUS_EAGAIN;
@@ -725,7 +781,8 @@ mod kernel {
             return STATUS_ENOENT;
         }
         // Review L-a: no calibrated clock, no deadline, so no load.
-        let Some(deadline) = load_deadline(now_ns()) else {
+        let now = now_ns();
+        let Some(deadline) = load_deadline(now) else {
             kernel_log_fmt(format_args!(
                 "[SPWN] package load refused parent={caller}: no calibrated clock\n"
             ));
@@ -734,23 +791,65 @@ mod kernel {
         let Some(load) = Load::new(request.name(), deadline) else {
             return STATUS_ENOENT;
         };
-        let begun = with_pending(|pending| {
-            if pending.is_some() {
-                return false;
+        let now = now.unwrap_or(0);
+        // #563: the loader is the caller's when it is free and no one is ahead in line;
+        // otherwise the caller waits its turn.
+        let answer = with_loader(|pending, line| {
+            let answer = line.turn(caller, app_row(app), now, pending.is_some());
+            if answer.turn == Turn::Begin {
+                *pending = Some(PendingLoad {
+                    owner: caller,
+                    registers: registers_of(frame),
+                    request: StartRequest {
+                        name: request.name,
+                        name_len: request.name_len,
+                        argv: request.argv,
+                        argv_len: request.argv_len,
+                    },
+                    app,
+                    load,
+                });
             }
-            *pending = Some(PendingLoad {
-                owner: caller,
-                registers: registers_of(frame),
-                request,
-                app,
-                load,
-            });
-            true
+            answer
         });
-        if !begun {
-            return STATUS_EAGAIN;
+        if answer.wake_line {
+            wake_line();
         }
-        drive_package(frame, caller)
+        match answer.turn {
+            Turn::Begin => drive_package(frame, caller),
+            Turn::Wait { deadline_ns } => wait_for_loader(frame, deadline_ns),
+            Turn::Full => {
+                kernel_log_fmt(format_args!(
+                    "[SPWN] package load refused parent={caller}: loader line full\n"
+                ));
+                STATUS_EAGAIN
+            }
+            Turn::TimedOut => {
+                kernel_log_fmt(format_args!(
+                    "[SPWN] package load timed out waiting for the loader parent={caller}\n"
+                ));
+                STATUS_ETIMEDOUT
+            }
+        }
+    }
+
+    /// Blocks the caller until the loader is freed or `deadline_ns`; either way its START runs
+    /// again from the top and asks for its turn again (#563). Returns only if the block
+    /// fails, which is fatal.
+    fn wait_for_loader(frame: &mut SyscallContext, deadline_ns: u64) -> u64 {
+        use crate::sched::wait::{block_current_thread_with_resume, BlockedResume, Deadline};
+        use clean_slate_native_abi::spawn::SYSCALL_NR_SPAWN;
+        if let Err(message) = block_current_thread_with_resume(
+            frame as *mut SyscallContext,
+            LOADER_FREE_KEY,
+            Some(Deadline::MonotonicNs(deadline_ns)),
+            BlockedResume::RetrySyscall {
+                nr: SYSCALL_NR_SPAWN,
+            },
+        ) {
+            fatal_kernel_error(message);
+        }
+        STATUS_EAGAIN
     }
 
     /// Runs `caller`'s load until it ends or a request is pending (the caller then blocks
@@ -883,7 +982,16 @@ mod kernel {
                     package,
                     others,
                 };
-                start_checked_package(caller, ended.app, &ended.request, name, &installed)
+                // #448: the grants the START named bound what the app may get.
+                let requested = SpawnGrants::from_bits(ended.registers[4]).unwrap_or_default();
+                start_checked_package(
+                    caller,
+                    ended.app,
+                    &ended.request,
+                    requested,
+                    name,
+                    &installed,
+                )
             }
             LoadOutcome::NotInstalled => STATUS_ENOENT,
             LoadOutcome::QueueFull | LoadOutcome::ServiceGone => {
@@ -942,13 +1050,14 @@ mod kernel {
     }
 
     /// Checks and starts a loaded app. Its grants are its manifest's; each must be one the
-    /// installer allowed and one the caller holds now and may pass on, so an installed app
-    /// never holds more than the process that started it. The grant bits the caller named
-    /// were checked as for any start but are not what the app gets.
+    /// installer allowed, one the caller holds now and may pass on, and (#448) one the caller
+    /// named in its START (`requested`), so an installed app never holds more than the
+    /// process that started it asked to give it.
     fn start_checked_package(
         caller: u64,
         app: u64,
         request: &StartRequest,
+        requested: SpawnGrants,
         name: &str,
         installed: &Installed<'_>,
     ) -> u64 {
@@ -985,7 +1094,7 @@ mod kernel {
         };
         // The caller must hold, now, and be able to pass on, every grant the app gets.
         let held = held_by(caller).map_or(SpawnGrants::empty(), |(held, _)| held);
-        let missing = plan.grants.missing_from(held);
+        let missing = package_grants_missing(plan.grants, held, requested);
         if !missing.is_empty() || !held.contains(SpawnGrants::SPAWN) {
             audit_package_refusal(
                 caller,
@@ -1300,6 +1409,75 @@ mod tests {
 
     fn every_set() -> impl Iterator<Item = SpawnGrants> {
         (0u64..32).map(|bits| SpawnGrants::from_bits(bits).unwrap())
+    }
+
+    /// #448: an installed app gets at most what its starter holds and named in its START. The
+    /// desktop shell holds the console and the spawn grant and names only the console, so a
+    /// package asking for spawn is refused (missing bits audited as `grant-not-held`); a native
+    /// shell naming every grant it holds still starts what it started before.
+    #[test]
+    fn a_package_gets_at_most_the_grants_its_start_named() {
+        use clean_slate_service_fixtures::manifest::{
+            DESKTOP_SHELL_SERVICE_SPEC, SYSTEM_SHELL_SPEC, TERMINAL_SHELL_SPEC,
+        };
+        let console_and_spawn = SpawnGrants::CONSOLE.union(SpawnGrants::SPAWN);
+        let shell = row_spawn_grants(DESKTOP_SHELL_SERVICE_SPEC.grants);
+        assert_eq!(shell, console_and_spawn);
+        assert_eq!(
+            package_grants_missing(console_and_spawn, shell, SpawnGrants::CONSOLE),
+            SpawnGrants::SPAWN
+        );
+        assert!(
+            package_grants_missing(SpawnGrants::CONSOLE, shell, SpawnGrants::CONSOLE).is_empty()
+        );
+        assert!(
+            package_grants_missing(SpawnGrants::empty(), shell, SpawnGrants::CONSOLE).is_empty()
+        );
+        let event = package_refusal_event(
+            7,
+            1,
+            child_app_for(0x5301, 0x8000),
+            PolicyRefusal::GrantNotHeld,
+            crate::service::package_launch::grant_bits_of(SpawnGrants::SPAWN),
+        );
+        assert_eq!(event.count, 1 << 9, "package grant id 9, Spawn");
+        // The native shells name every grant they hold for an installed app (`nsh`'s
+        // `PACKAGE_GRANTS`): whatever they could start before, they still can.
+        let base = SpawnGrants::CONSOLE
+            .union(SpawnGrants::NETWORK_CLIENT)
+            .union(SpawnGrants::SPAWN);
+        assert_eq!(
+            row_spawn_grants(TERMINAL_SHELL_SPEC.grants),
+            base.union(SpawnGrants::CONSOLE_SESSION),
+            "nsh's PACKAGE_GRANTS"
+        );
+        assert_eq!(
+            row_spawn_grants(SYSTEM_SHELL_SPEC.grants),
+            base.union(SpawnGrants::CONSOLE_CLIENT),
+            "nsh's SERIAL_PACKAGE_GRANTS"
+        );
+        for spec in [SYSTEM_SHELL_SPEC, TERMINAL_SHELL_SPEC] {
+            let held = row_spawn_grants(spec.grants);
+            for wanted in every_set() {
+                assert_eq!(
+                    package_grants_missing(wanted, held, held),
+                    wanted.missing_from(held)
+                );
+            }
+        }
+        // A bound is never widened by naming more than is held: delegation refuses that first.
+        for held in every_set() {
+            for requested in every_set() {
+                for wanted in every_set() {
+                    let missing = package_grants_missing(wanted, held, requested);
+                    assert!(wanted.missing_from(missing).missing_from(held).is_empty());
+                    assert!(wanted
+                        .missing_from(missing)
+                        .missing_from(requested)
+                        .is_empty());
+                }
+            }
+        }
     }
 
     #[test]

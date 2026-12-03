@@ -646,6 +646,11 @@ pub(crate) struct LaunchContext {
     pub(crate) generation: InstanceGeneration,
     /// Storage handle the previous instance reported, for images that resume from it.
     pub(crate) previous_handle: u64,
+    /// The live network instance's generation, for a launch that grants `NetworkClient`: the
+    /// launch runs inside the controller, which it must not take again to look it up (#521).
+    /// Only the system shell's Linux rows read it.
+    #[cfg_attr(not(all(clean_slate_system_init, clean_slate_linux)), allow(dead_code))]
+    pub(crate) network_generation: Option<InstanceGeneration>,
 }
 
 impl LaunchContext {
@@ -662,6 +667,7 @@ impl LaunchContext {
         spec: None,
         generation: InstanceGeneration(0),
         previous_handle: 0,
+        network_generation: None,
     };
 
     /// Post-spawn and bootstrap-time grants of the row; none without one.
@@ -1297,7 +1303,7 @@ impl crate::service::grants::BootstrapGrantAuthority for KernelBootstrapGrants {
     /// #410, #509: names only on the home and Documents folders: `INSPECT | DIRECTORY`, which
     /// lists and looks up names and lengths and reads no file. The kernel marks its requests
     /// unledgered, so the ledger's own name lookups are not ledgered.
-    fn grant_ledger_names(&mut self, pid: u64) -> Result<(u64, u64), &'static str> {
+    fn grant_ledger_names(&mut self, pid: u64) -> Result<(u64, u64, u64), &'static str> {
         use clean_slate_capability::{HolderId, Rights};
         use clean_slate_native_abi::directory::{DOCUMENTS_DIRECTORY_ID, HOME_DIRECTORY_ID};
         let grant = |folder| {
@@ -1309,7 +1315,12 @@ impl crate::service::grants::BootstrapGrantAuthority for KernelBootstrapGrants {
             .map(|handle| handle.encode())
             .map_err(|_| "ledger name folder grant failed")
         };
-        Ok((grant(HOME_DIRECTORY_ID)?, grant(DOCUMENTS_DIRECTORY_ID)?))
+        Ok((
+            grant(HOME_DIRECTORY_ID)?,
+            grant(DOCUMENTS_DIRECTORY_ID)?,
+            // #561: the apps folder, so the ledger names its files too.
+            grant(clean_slate_native_abi::apps::APPS_DIRECTORY_ID)?,
+        ))
     }
 }
 
@@ -1393,6 +1404,7 @@ fn launch_audit_userspace_service(
                 log_read_through,
                 home_names_capability: handles.ledger_names.map_or(0, |names| names.0),
                 documents_names_capability: handles.ledger_names.map_or(0, |names| names.1),
+                apps_names_capability: handles.ledger_names.map_or(0, |names| names.2),
             })
         },
     )

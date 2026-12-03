@@ -19,7 +19,7 @@ use clean_slate_native_abi::status::{STATUS_EACCES, STATUS_EINVAL};
 use crate::arch::x86_64::cpu::without_interrupts;
 use crate::arch::x86_64::interrupt_context::SyscallContext;
 use crate::sched::work_set;
-use crate::service::control::StopNoticeRefusal;
+use crate::service::control::{with_service_lifecycle_controller, StopNoticeRefusal};
 use crate::service::service_lifecycle_controller_mut;
 
 pub(crate) fn handle_syscall(frame: &mut SyscallContext) {
@@ -46,8 +46,9 @@ fn handle_query(frame: &SyscallContext) -> u64 {
     let Ok(caller_pid) = crate::syscall::current_syscall_caller_pid() else {
         return StopQuery::NotAServiceInstance.encode();
     };
-    let controller = unsafe { service_lifecycle_controller_mut() };
-    match controller.stop_deadline_for_pid(caller_pid) {
+    match with_service_lifecycle_controller(|controller| {
+        controller.stop_deadline_for_pid(caller_pid)
+    }) {
         Ok(deadline_ns) => encode_deadline(deadline_ns),
         Err(refusal) => refusal_status(refusal),
     }
@@ -67,8 +68,9 @@ fn handle_bind_wake(frame: &SyscallContext) -> u64 {
         return STATUS_EACCES;
     };
     // A caller that is no service instance is refused before its work set is looked at.
-    let controller = unsafe { service_lifecycle_controller_mut() };
-    if let Err(refusal) = controller.stop_deadline_for_pid(caller_pid) {
+    if let Err(refusal) =
+        with_service_lifecycle_controller(|controller| controller.stop_deadline_for_pid(caller_pid))
+    {
         return refusal_status(refusal);
     }
     let Ok(binding) = work_set::bind(HolderId(caller_pid), frame.rsi) else {

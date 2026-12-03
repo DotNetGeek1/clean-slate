@@ -36,8 +36,10 @@
 //! **Installed apps (#446).** A name the program table does not have is looked up in the apps
 //! folder ([`crate::apps`]). The kernel reads the app's install record and package itself,
 //! checks them, and starts the app with the grants its package's manifest asks for, every one
-//! of which its install record must allow and the caller must hold; the grant bits the caller
-//! passes are checked as for any start but are not what the app gets. Its program number is
+//! of which its install record must allow, the caller must hold, and (#448) the caller must name
+//! in the grant bits it passes: those bound what the app may get, and the app gets only what its
+//! manifest asks for within them. A manifest grant outside them refuses the start (audited,
+//! `grant-not-held`); none is silently dropped. Its program number is
 //! its install record's, above [`PROGRAM_BUILTIN_MAX`]. While the kernel reads, START blocks.
 //!
 //! The child reads its pid, its console handle and its arguments from the
@@ -128,6 +130,8 @@ pub mod package_refusal {
     pub const PROGRAM_IN_USE: u64 = 17;
     /// The record is there but a file could not be read whole.
     pub const UNREADABLE: u64 = 18;
+    /// The manifest asks for more heap or stack pages than the install record approved (#563).
+    pub const MEMORY_NOT_APPROVED: u64 = 19;
 }
 
 /// Highest program number a program-table entry may have; installed packages (#446) are given

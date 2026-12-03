@@ -29,6 +29,7 @@ use core::cell::UnsafeCell;
 
 use clean_slate_capability::syscall_abi::SYSCALL_NR_CAP_AUDIT_READ;
 use clean_slate_capability::{ResourceClass, AUDIT_EVENT_SIZE_BYTES, LEDGER_PORT_ID};
+use clean_slate_native_abi::apps::APPS_DIRECTORY_ID;
 use clean_slate_native_abi::ledger::LEDGER_DISCONNECT_OVERRUN;
 use clean_slate_native_abi::service_ready::ServiceReadyResult;
 use clean_slate_native_abi::status::is_status;
@@ -142,11 +143,12 @@ impl StoreSink {
 }
 
 /// The ledger port (#410): its serve capability and the home and Documents folders' handles
-/// it names files through (#509).
+/// it names files through (#509), and the apps folder's (#561).
 struct LedgerPort {
     server: Server,
     home_names: u64,
     documents_names: u64,
+    apps_names: u64,
 }
 
 impl LedgerPort {
@@ -165,6 +167,12 @@ impl LedgerPort {
                 self.documents_names
             };
             let mut names = FolderNames::new(|folder, visit| {
+                // #561: the apps folder is reached through its own handle alone.
+                let handle = if folder == APPS_DIRECTORY_ID {
+                    self.apps_names
+                } else {
+                    handle
+                };
                 if handle == 0 {
                     return false;
                 }
@@ -328,6 +336,7 @@ pub extern "C" fn _start() -> ! {
             server,
             home_names: bootstrap.home_names_capability,
             documents_names: bootstrap.documents_names_capability,
+            apps_names: bootstrap.apps_names_capability,
         });
     let port_mask = if port.is_some() {
         (1 << LEDGER_REQUEST_BIT) | (1 << LEDGER_NOTICE_BIT)

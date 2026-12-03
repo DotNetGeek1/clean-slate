@@ -99,6 +99,11 @@ fn apps() -> &'static mut AppTable {
     unsafe { &mut *APPS.get() }
 }
 
+/// The table for a lookup that only reads it (#521).
+fn apps_ref() -> &'static AppTable {
+    unsafe { &*APPS.get() }
+}
+
 /// What a caller nobody attributed is: no app in a kernel that launches init, the self-test
 /// app in any other.
 const fn unattributed() -> u64 {
@@ -139,7 +144,7 @@ pub(crate) fn inherit(parent: u64, child: u64) {
 pub(crate) fn app_of(pid: u64, instance_generation: u64) -> u64 {
     u32::try_from(instance_generation)
         .ok()
-        .and_then(|generation| apps().get(pid, generation))
+        .and_then(|generation| apps_ref().get(pid, generation))
         .unwrap_or(unattributed())
 }
 
@@ -147,18 +152,24 @@ pub(crate) fn app_of(pid: u64, instance_generation: u64) -> u64 {
 /// app the network table attributes it to (a network client row, or a Linux fork child of
 /// one), else the row a spawned native child counts as (#389), else the manifest row whose
 /// instance it is, else unattributed.
+///
+/// Every table it reads is read through a shared reference (#521). Its callers are object
+/// syscalls and the kernel's own submits for a caller, none of which runs inside a lifecycle
+/// controller method; in host tests and `system-test-hooks` kernels the controller's accessor
+/// checks that.
 pub(crate) fn app_of_live(pid: u64) -> u64 {
-    if let Some(app) = live_generation(pid).and_then(|generation| apps().get(pid, generation)) {
+    if let Some(app) = live_generation(pid).and_then(|generation| apps_ref().get(pid, generation)) {
         return app;
     }
     #[cfg(clean_slate_native_spawn)]
     if let Some(app) = crate::service::native_spawn::child_app(pid) {
         return app;
     }
-    let controller = unsafe { crate::service::service_lifecycle_controller_mut() };
-    controller
-        .live_row_for_pid(pid)
-        .map_or(unattributed(), |row| u64::from(row.id.0))
+    crate::service::control::with_service_lifecycle_controller(|controller| {
+        controller
+            .live_row_for_pid(pid)
+            .map_or(unattributed(), |row| u64::from(row.id.0))
+    })
 }
 
 /// The app of process instance `(pid, generation)` while that instance is live, as

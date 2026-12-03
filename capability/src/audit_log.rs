@@ -2,7 +2,7 @@
 
 use crate::audit::{
     AuditEvent, AuditKind, AuditOutcome, AuditSink, PolicyRefusal, AUDIT_FLAG_FOLDED,
-    AUDIT_FLAG_HANDLE_RANGE, AUDIT_FLAG_LAUNCH, AUDIT_FLAG_REPEATS,
+    AUDIT_FLAG_HANDLE_RANGE, AUDIT_FLAG_INSTALL, AUDIT_FLAG_LAUNCH, AUDIT_FLAG_REPEATS,
 };
 use crate::{CapabilityError, HolderId, ResourceClass, Rights};
 
@@ -41,6 +41,13 @@ pub const AUDIT_LEDGER_BUDGET: usize = 32;
 /// than the losing row. A quiet row with one pair keeps it while any row holds two.
 pub const AUDIT_LAUNCH_BUDGET: usize = 32;
 
+/// Most install and removal records ([`AUDIT_FLAG_INSTALL`], #561) one principal may have in
+/// the ring at once, in a lane of their own: the installer's ordinary and ledger records never
+/// push them out, and they push out none of those. Four installs or removals between two reads
+/// of the audit service (each a head and at most two name records); a principal past it gives
+/// up its own oldest such record, a loss the reader is told of and that names its holder.
+pub const AUDIT_INSTALL_BUDGET: usize = 12;
+
 /// The share of a principal's budget in a lane its row's own instance keeps for itself
 /// (#504 H-2): the processes the instance spawned or forked together hold at most
 /// `budget - budget * AUDIT_INSTANCE_RESERVE_PERCENT / 100`, and each of them at most
@@ -51,11 +58,13 @@ pub const AUDIT_INSTANCE_RESERVE_PERCENT: usize = 50;
 /// See [`AUDIT_INSTANCE_RESERVE_PERCENT`].
 pub const AUDIT_DESCENDANT_SHARE_PERCENT: usize = 25;
 
-/// The lanes a record is budgeted in: ordinary, privacy ledger (#432), program launches (#478).
-const LANES: usize = 3;
+/// The lanes a record is budgeted in: ordinary, privacy ledger (#432), program launches (#478),
+/// app installs and removals (#561).
+const LANES: usize = 4;
 const ORDINARY: usize = 0;
 const LEDGER: usize = 1;
 const LAUNCH: usize = 2;
+const INSTALL: usize = 3;
 
 /// Whose budget a record counts against (#504): a principal (one per app row, chosen by the
 /// kernel), and whether the record's holder is a process the row's instance spawned or forked
@@ -581,6 +590,7 @@ impl<const N: usize> BoundedAuditLog<N> {
         match lane {
             ORDINARY => self.holder_budget,
             LEDGER => self.ledger_budget,
+            INSTALL => AUDIT_INSTALL_BUDGET,
             _ => AUDIT_LAUNCH_BUDGET,
         }
     }
@@ -1112,6 +1122,8 @@ fn names_its_resource(event: &AuditEvent) -> bool {
 fn lane_of(event: &AuditEvent) -> usize {
     if event.flags & AUDIT_FLAG_LAUNCH != 0 {
         LAUNCH
+    } else if event.flags & AUDIT_FLAG_INSTALL != 0 {
+        INSTALL
     } else if event.is_ledger_record() {
         LEDGER
     } else {
@@ -1773,6 +1785,52 @@ mod tests {
             1,
         )
         .into_event()
+    }
+
+    /// #561 review M3: an installer's install records are budgeted in a lane of their own, so
+    /// its file accesses and ordinary records, however many between two reads, never push one
+    /// out; past the lane's budget its own oldest install record goes, as a loss naming it.
+    #[test]
+    fn install_records_survive_the_installers_other_records() {
+        let install = |object: u64| {
+            let mut event = file_access(7, object);
+            event.flags = AUDIT_FLAG_INSTALL;
+            event
+        };
+        let shell = row_charge(0x5400, false);
+        let mut log = BoundedAuditLog::<256>::new();
+        let Recorded::Stored(head) = log.record_event_as(install(1), shell) else {
+            panic!()
+        };
+        for object in 0..200u64 {
+            log.record_event_as(file_access(7, 0x1000 + object), shell);
+            log.record_event_as(use_event(7), shell);
+        }
+        assert_eq!(
+            log.get(head).map(|event| event.flags),
+            Some(AUDIT_FLAG_INSTALL)
+        );
+        let dropped = log.dropped();
+        // Filling the lane pushes out only the installer's own oldest install record.
+        for object in 2..=(AUDIT_INSTALL_BUDGET as u64 + 1) {
+            assert!(matches!(
+                log.record_event_as(install(object), shell),
+                Recorded::Stored(_)
+            ));
+        }
+        assert!(log.get(head).is_none());
+        assert_eq!(log.dropped(), dropped + 1);
+        let mut out = [AuditEvent::new(
+            AuditKind::Access,
+            HolderId(0),
+            ResourceRef::object(0),
+            Rights::empty(),
+        ); 256];
+        let (read, _) = log.read_from(head, &mut out);
+        // The reader meets the gap where the head was, naming the installer.
+        assert_eq!((out[0].kind, out[0].sequence), (AuditKind::Lost, head));
+        assert_eq!(out[0].lost_holder(), Some(HolderId(7)));
+        assert!(read > 0);
     }
 
     fn net_refusal(actor: u64) -> AuditEvent {

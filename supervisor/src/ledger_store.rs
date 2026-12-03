@@ -19,9 +19,10 @@
 //! newest two segments (4094 records), and the index keeps what it summarised before that.
 //!
 //! An index of an earlier version (1, before the paste blocks of #507; 2, before the program
-//! names and unfiled count of #478; 3, before closed summaries of #525) is loaded as it is,
-//! version 1 with no pastes, every block of version 1 or 2 a row's and none of an earlier
-//! version closed, and written whole in the current version at once, so the slots are never a
+//! names and unfiled count of #478; 3, before closed summaries of #525; 4, before the
+//! installed programs' names of #561) is loaded as it is, version 1 with no pastes, every
+//! block of version 1 or 2 a row's, none of an earlier version than 4 closed and no installed
+//! names before 5, and written whole in the current version at once, so the slots are never a
 //! mix of two layouts.
 
 use clean_slate_native_abi::status::STATUS_ENOENT;
@@ -32,10 +33,10 @@ use crate::audit_store::{
     ChainHash, SegmentHeader, AUDIT_LOG_NAME, AUDIT_OLD_NAME, AUDIT_STORE_BLOCK_BYTES,
 };
 use crate::ledger::{
-    ledger_index_bytes, ledger_slot_bytes, AppSummary, LedgerHeader, LedgerIndex,
+    ledger_index_bytes, ledger_names_bytes, ledger_slot_bytes, LedgerHeader, LedgerIndex,
     LEDGER_APP_BLOCK_BYTES, LEDGER_HEADER_BYTES, LEDGER_INDEX_BYTES, LEDGER_INDEX_NAME,
-    LEDGER_INDEX_VERSION, LEDGER_INDEX_VERSION_1, LEDGER_INDEX_VERSION_3, LEDGER_MAX_APPS,
-    LEDGER_PASTE_BLOCK_BYTES,
+    LEDGER_INDEX_VERSION, LEDGER_INDEX_VERSION_1, LEDGER_INDEX_VERSION_3, LEDGER_INDEX_VERSION_4,
+    LEDGER_MAX_APPS, LEDGER_NAMES_BLOCK_BYTES, LEDGER_PASTE_BLOCK_BYTES,
 };
 
 /// Drains between index writes while records keep coming (the drain period is one second).
@@ -168,9 +169,17 @@ impl LedgerStore {
         } else {
             index.take_dirty()
         };
+        let mut block = [0u8; LEDGER_APP_BLOCK_BYTES];
+        // #561: the installed programs' names, when they changed (or on a first write), through
+        // the block's buffer: the audit service's stack has no room for another.
+        if index.take_names_dirty() || self.written.is_none() {
+            let names = &mut block[..LEDGER_NAMES_BLOCK_BYTES];
+            index.installed_names().encode(names);
+            self.object
+                .write_at(sys, LEDGER_HEADER_BYTES as u64, names)?;
+        }
         // Only the slots that hold apps are on disk; the entry's length says how many.
         let apps = index.apps().len();
-        let mut block = [0u8; LEDGER_APP_BLOCK_BYTES];
         let mut pastes = [0u8; LEDGER_PASTE_BLOCK_BYTES];
         for slot in 0..apps {
             if dirty & (1 << slot) == 0 {
@@ -203,13 +212,18 @@ impl LedgerStore {
     }
 }
 
-/// Where slot `slot` starts in an index of `version`.
+/// Where slot `slot` starts in an index of `version`: after the header and (version 5, #561)
+/// the installed programs' names.
 const fn block_offset(slot: usize, version: u64) -> u64 {
-    (LEDGER_HEADER_BYTES + slot * ledger_slot_bytes(version)) as u64
+    (LEDGER_HEADER_BYTES + ledger_names_bytes(version) + slot * ledger_slot_bytes(version)) as u64
 }
 
 /// Loads the index in `entry` into `index` and returns the position it names and its
 /// version, or `None` (and an empty `index`) when there is no whole index that decodes.
+///
+/// Never inlined (#561): its block buffers and decoded summaries are released before the
+/// index is written, so the audit service's 32 KiB stack never holds both at once.
+#[inline(never)]
 fn load<S: Syscalls>(
     sys: &mut S,
     entry: &Entry,
@@ -230,11 +244,24 @@ fn load<S: Syscalls>(
         return Ok(None);
     };
     let apps = header.app_count as usize;
-    let expected = LEDGER_HEADER_BYTES + apps * ledger_slot_bytes(version);
+    let expected =
+        LEDGER_HEADER_BYTES + ledger_names_bytes(version) + apps * ledger_slot_bytes(version);
     if apps > LEDGER_MAX_APPS || entry.len != expected as u64 {
         return Ok(None);
     }
     let mut block = [0u8; LEDGER_APP_BLOCK_BYTES];
+    // #561: the installed programs' names, from version 5; none before. Read through the
+    // block's buffer, and loaded in place.
+    if ledger_names_bytes(version) != 0 {
+        let names = &mut block[..LEDGER_NAMES_BLOCK_BYTES];
+        let read = entry
+            .object
+            .read_at(sys, LEDGER_HEADER_BYTES as u64, names)?;
+        if read != LEDGER_NAMES_BLOCK_BYTES || !index.load_installed_names(names) {
+            index.clear();
+            return Ok(None);
+        }
+    }
     let mut pastes = [0u8; LEDGER_PASTE_BLOCK_BYTES];
     for slot in 0..apps {
         let at = block_offset(slot, version);
@@ -242,33 +269,33 @@ fn load<S: Syscalls>(
             index.clear();
             return Ok(None);
         }
-        let summary = AppSummary::decode(&block)
+        // Decoded in place: the audit service's stack has no room for summary copies.
+        let summary = index.slot_mut(slot);
+        let decoded = summary.decode_from(&block)
             // Program names came with version 3: an earlier block names none.
-            .filter(|summary| {
-                version >= LEDGER_INDEX_VERSION_3 || summary.program_name().is_empty()
-            })
+            && (version >= LEDGER_INDEX_VERSION_3 || summary.program_name().is_empty())
             // Closed summaries came with version 4 (#525).
-            .filter(|summary| version == LEDGER_INDEX_VERSION || !summary.is_closed());
-        let Some(mut summary) = summary else {
+            && (version >= LEDGER_INDEX_VERSION_4 || !summary.is_closed());
+        if !decoded {
             index.clear();
             return Ok(None);
-        };
+        }
         if version != LEDGER_INDEX_VERSION_1 {
             let at = at + LEDGER_APP_BLOCK_BYTES as u64;
             if entry.object.read_at(sys, at, &mut pastes)? != LEDGER_PASTE_BLOCK_BYTES
-                || !summary.decode_pastes(&pastes)
+                || !index.slot_mut(slot).decode_pastes(&pastes)
             {
                 index.clear();
                 return Ok(None);
             }
         }
-        index.load_slot(slot, summary);
+        index.loaded_slot(slot);
     }
     if !index.is_compact() || index.apps().len() as u64 != header.app_count {
         index.clear();
         return Ok(None);
     }
-    if version != LEDGER_INDEX_VERSION {
+    if version < LEDGER_INDEX_VERSION_4 {
         // Paste entries kept no source name before version 4 (#525).
         index.name_old_pastes();
     }
@@ -356,6 +383,7 @@ fn find<S: Syscalls>(
 }
 
 /// Adds every record from `start` (segment slot, record) on to `index`; returns how many.
+#[inline(never)]
 fn replay<S: Syscalls>(
     sys: &mut S,
     segments: &[Option<Segment>; 2],
@@ -393,6 +421,7 @@ fn replay<S: Syscalls>(
 /// records of the chain's current boot `chain.boot`, which a restarted audit service needs for
 /// the programs still running; the map lives only in memory. A boot whose records the store
 /// has not started on (`next_since` 1, the cursor `begin_boot` sets) has none, and costs no read.
+#[inline(never)]
 fn rebuild_programs<S: Syscalls>(
     sys: &mut S,
     segments: &[Option<Segment>; 2],
