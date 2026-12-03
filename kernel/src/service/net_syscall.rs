@@ -50,7 +50,7 @@ use clean_slate_network::device::NetworkDeviceError;
 /// ring is full before failing with `ENOSPC` (a healthy device retires frames
 /// within microseconds; this only bounds a stalled one).
 const TX_SPACE_TIMEOUT_NS: u64 = 500_000_000;
-use crate::service::service_lifecycle_controller_mut;
+use crate::service::control::with_service_lifecycle_controller;
 use crate::syscall::current_syscall_caller_pid;
 use crate::time::{irq_period_ns, monotonic_ns, monotonic_period_ticks, tsc_hz};
 use clean_slate_service_fixtures::{
@@ -160,7 +160,7 @@ fn session_generation_for_request(request: &NetworkRequest) -> Option<SessionGen
 }
 
 pub(crate) fn live_network_service_pid() -> Option<u64> {
-    unsafe { service_lifecycle_controller_mut().live_pid(NETWORK_SERVICE_ID) }
+    with_service_lifecycle_controller(|controller| controller.live_pid(NETWORK_SERVICE_ID))
 }
 
 pub(crate) fn handle_syscall_network_capability(frame: &mut SyscallContext) {
@@ -1049,8 +1049,9 @@ fn handle_wait_work(frame: &mut SyscallContext) {
 
 /// Whether init has asked the network service instance `pid` to stop (#374).
 fn stop_requested_for(pid: u64) -> bool {
-    let controller = unsafe { crate::service::service_lifecycle_controller_mut() };
-    matches!(controller.stop_deadline_for_pid(pid), Ok(Some(_)))
+    with_service_lifecycle_controller(|controller| {
+        matches!(controller.stop_deadline_for_pid(pid), Ok(Some(_)))
+    })
 }
 
 fn handle_monotonic_ticks(frame: &mut SyscallContext) {

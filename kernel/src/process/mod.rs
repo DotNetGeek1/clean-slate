@@ -413,8 +413,24 @@ pub(crate) unsafe fn process_registry_mut() -> &'static mut ProcessRegistry {
     unsafe { &mut *PROCESS_REGISTRY.get() }
 }
 
+/// The instance generation of the registered process `process_id`. It only reads, so it takes
+/// the registry by shared reference (#521).
 pub(crate) fn live_instance_generation(process_id: u64) -> Option<InstanceGeneration> {
-    unsafe { process_registry_mut().instance_generation(process_id) }
+    unsafe { &*PROCESS_REGISTRY.get() }.instance_generation(process_id)
+}
+
+/// Registers a Ready process `process_id` with no address space in this test thread's registry,
+/// for host tests of launch-time grants that look up its instance generation.
+#[cfg(test)]
+pub(crate) fn register_test_process(process_id: u64) {
+    unsafe { process_registry_mut() }
+        .insert(Process {
+            id: process_id,
+            state: ProcessState::Ready,
+            live_threads: 1,
+            ..Process::EMPTY
+        })
+        .expect("test process registered");
 }
 
 pub(super) fn userspace_process_root_frame(process_id: u64) -> Result<u64, &'static str> {

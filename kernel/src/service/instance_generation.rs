@@ -4,7 +4,7 @@ use clean_slate_service_lifecycle::{InstanceGeneration, ServiceId, ServiceInstan
 
 use crate::process::live_instance_generation as live_process_instance_generation;
 
-use super::control::service_lifecycle_controller_mut;
+use super::control::with_service_lifecycle_controller;
 use crate::capability::network::NETWORK_SERVICE_ID;
 
 /// Logical network service identity used in `ResourceClass::Network` capability records.
@@ -20,7 +20,7 @@ pub(crate) fn live_instance_generation(service: ServiceId) -> Option<InstanceGen
 pub(crate) fn live_instance_generation_for_service(
     service: ServiceId,
 ) -> Option<InstanceGeneration> {
-    unsafe { service_lifecycle_controller_mut().authoritative_generation(service) }
+    with_service_lifecycle_controller(|controller| controller.authoritative_generation(service))
 }
 
 /// Generation bound to a live supervised service instance for `pid`, when registered.
@@ -33,16 +33,8 @@ pub(crate) fn live_network_service_generation() -> Option<InstanceGeneration> {
     live_instance_generation_for_service(NETWORK_LOGICAL_SERVICE)
 }
 
-/// Generation of the network instance that is live right now, if one is. Unlike
-/// [`live_network_service_generation`] this is `None` before the first start and between an
-/// instance's death and its replacement. The `NetworkClient` and `NativeNetworkClient` grants
-/// use it (#353).
-pub(crate) fn live_network_instance_generation() -> Option<InstanceGeneration> {
-    live_service_instance_id(NETWORK_LOGICAL_SERVICE).map(|instance| instance.generation)
-}
-
 /// Builds a [`ServiceInstanceId`] view when the pid is the live instance of `service`.
 #[allow(dead_code)]
 pub(crate) fn live_service_instance_id(service: ServiceId) -> Option<ServiceInstanceId> {
-    unsafe { service_lifecycle_controller_mut().live_service_instance_id(service) }
+    with_service_lifecycle_controller(|controller| controller.live_service_instance_id(service))
 }

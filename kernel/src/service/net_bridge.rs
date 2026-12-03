@@ -47,8 +47,10 @@ pub(crate) fn log_entropy_failure(report: &NetworkServiceBootstrap) -> bool {
 /// Exit-trap hook for supervised processes: `pid` is leaving through `int 0x80` and its
 /// address space is still current, so the network service's bootstrap page is readable.
 pub(crate) fn on_exit_trap(pid: u64) {
-    let controller = unsafe { crate::service::control::service_lifecycle_controller_mut() };
-    if controller.live_pid(clean_slate_service_fixtures::NETWORK_SERVICE_ID) != Some(pid) {
+    let live = crate::service::control::with_service_lifecycle_controller(|controller| {
+        controller.live_pid(clean_slate_service_fixtures::NETWORK_SERVICE_ID)
+    });
+    if live != Some(pid) {
         return;
     }
     if let Ok(report) = crate::mm::user_access::read_user::<NetworkServiceBootstrap>(

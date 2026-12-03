@@ -1264,3 +1264,5 @@ mod last_open {
 }
 
 mod clipboard;
+
+mod picker;
