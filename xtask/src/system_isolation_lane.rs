@@ -89,7 +89,7 @@ use crate::system_desktop_faults::Session;
 use crate::system_monitor_lane::{check_documents, DOCUMENTS, DOCUMENTS_NAME, DOCUMENTS_SLOT};
 use crate::system_shell::lines;
 use crate::system_tablet_lane::tablet_value;
-use crate::system_terminal_lane::{check_audit, config, created_origin, launched_pid, switched};
+use crate::system_terminal_lane::{check_audit, config, launched_pid, switched};
 use crate::{workspace_root, XtaskError};
 
 const LANE_TIMEOUT: Duration = Duration::from_secs(600);
@@ -474,9 +474,6 @@ const CLIP_TEXT: &str = "clipboard-text";
 /// The picker's arming delay (`file_picker::session::ARM_DELAY_NS`, 500 ms), with room: keys
 /// pressed before it has passed are ignored.
 const ARMED_AFTER: Duration = Duration::from_millis(1500);
-/// Clicks on Documents' row before the lane gives up, and how long each may take to open it.
-const OPEN_CLICKS: u32 = 3;
-const OPEN_WAIT: Duration = Duration::from_secs(10);
 /// Between input events.
 const KEY_PACE: Duration = Duration::from_millis(200);
 /// Launch audit fields the window holds, and how many of each: its console line and its
@@ -644,6 +641,22 @@ fn check_unfocused(segment: &str, pid: u64) -> Result<Launch, String> {
     let line = line_with(segment, &refused).ok_or_else(|| format!("no {refused:?}"))?;
     matched.push(line.to_owned());
     Ok(Launch::Contained { pid, matched })
+}
+
+/// Where the compositor put the first window it created after the line containing `after`
+/// (`[WIN ] created x= y=`, whole lines only): the window of the process that line names. Not
+/// simply the last window created: on a slow guest the terminal's window can map after the
+/// lane's mark, and its origin is not Documents'.
+fn window_created_after(segment: &str, after: &str) -> Option<Point> {
+    let at = segment.find(after)?;
+    whole_lines(&segment[at..])
+        .filter_map(|line| line.find("[WIN ] created ").map(|at| &line[at..]))
+        .find_map(|line| {
+            Some(Point {
+                x: number(line, "x").ok()? as i32,
+                y: number(line, "y").ok()? as i32,
+            })
+        })
 }
 
 /// The whole line of `segment` that ends with `text` (trimmed): a count at the end of `text`
@@ -1131,7 +1144,9 @@ fn window_steps(session: &mut Session, shell: u64) -> Result<u64, XtaskError> {
     click(session, "rail documents", center(slot))?;
     let (documents, docs_origin) = session.wait("documents", STEP_TIMEOUT, &mut |segment| {
         let pid = check_documents(segment)?;
-        let origin = created_origin(segment).ok_or_else(|| "no [WIN ] created line".to_owned())?;
+        let started = format!("[IPC ] console pid={pid}: [DOC ] start");
+        let origin = window_created_after(segment, &started)
+            .ok_or_else(|| format!("no [WIN ] created line after {started:?}"))?;
         Ok((pid, origin))
     })?;
     // A window that maps while another has focus opens behind it; the second click raises it.
@@ -1142,33 +1157,17 @@ fn window_steps(session: &mut Session, shell: u64) -> Result<u64, XtaskError> {
     })?;
     session.mark();
     let row = center(row_rect(0));
-    let row = Point {
-        x: docs_origin.x + row.x,
-        y: docs_origin.y + row.y,
-    };
-    // A click that lands while the window is still being raised does nothing; a person clicks
-    // the row again.
-    let mut opened = None;
-    for attempt in 1..=OPEN_CLICKS {
-        click(session, "documents row", row)?;
-        match session.poll("documents open", OPEN_WAIT, &mut |segment| {
-            doc_bytes(segment, documents, "open", CLIP_FILE)
-        })? {
-            Ok(bytes) => {
-                opened = Some(bytes);
-                break;
-            }
-            Err(reason) => println!(
-                "
-[ISO ] note: click {attempt} on the row opened nothing: {reason}"
-            ),
-        }
-    }
-    let Some(bytes) = opened else {
-        return session.fail(format!(
-            "{OPEN_CLICKS} clicks on Documents' first row did not open {CLIP_FILE}"
-        ));
-    };
+    click(
+        session,
+        "documents row",
+        Point {
+            x: docs_origin.x + row.x,
+            y: docs_origin.y + row.y,
+        },
+    )?;
+    let bytes = session.wait("documents open", STEP_TIMEOUT, &mut |segment| {
+        doc_bytes(segment, documents, "open", CLIP_FILE)
+    })?;
     if bytes != CLIP_TEXT.len() + 1 {
         return session.fail(format!(
             "Documents opened {CLIP_FILE} with {bytes} bytes, expected {}",
@@ -1192,7 +1191,9 @@ fn window_steps(session: &mut Session, shell: u64) -> Result<u64, XtaskError> {
     let started_at = session.offset();
     let (window, origin) = session.wait("hostile window", STEP_TIMEOUT, &mut |segment| {
         let pid = launched_pid(segment, WINDOW_ROW)?;
-        let origin = created_origin(segment).ok_or_else(|| "no [WIN ] created line".to_owned())?;
+        let launched = format!("[SVC ] launch service={WINDOW_ROW} pid={pid} ");
+        let origin = window_created_after(segment, &launched)
+            .ok_or_else(|| format!("no [WIN ] created line after {launched:?}"))?;
         Ok((pid, origin))
     })?;
     let authority = session.wait("authority", STEP_TIMEOUT, &mut |segment| {
@@ -2073,6 +2074,32 @@ mod tests {
                   [CON ] pid=6: ps-end\n";
         assert_eq!(peak(ps, SHELL), Ok((4, 2)));
         assert!(peak(&ps.replace("ps-end", "x"), SHELL).is_err());
+    }
+
+    /// The CI failure on PR #583: the terminal's window mapped after the lane's mark, so the
+    /// last window created was the terminal's, not Documents'.
+    #[test]
+    fn a_window_is_the_one_created_after_its_process_started() {
+        let segment = transcript(&[
+            "[IPC ] console pid=4: [WIN ] created x=153 y=97 windows=2",
+            "[IPC ] console pid=14: [DOC ] start",
+            "[IPC ] console pid=14: [DOC ] ready files=1",
+            "[IPC ] console pid=4: [WIN ] created x=185 y=129 windows=3",
+            "[IPC ] console pid=4: [WIN ] created x=249 y=193 windows=4",
+        ]);
+        assert_eq!(
+            window_created_after(&segment, "[IPC ] console pid=14: [DOC ] start"),
+            Some(Point { x: 185, y: 129 })
+        );
+        // Before Documents' window maps there is none to click.
+        let early = &segment[..segment
+            .find("[IPC ] console pid=4: [WIN ] created x=185")
+            .unwrap()];
+        assert_eq!(
+            window_created_after(early, "[IPC ] console pid=14: [DOC ] start"),
+            None
+        );
+        assert_eq!(window_created_after(&segment, "pid=99"), None);
     }
 
     #[test]
