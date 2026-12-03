@@ -167,6 +167,57 @@ fn settings_sets_a_mode_and_every_output_client_sees_it() {
     assert!(changed);
 }
 
+/// The guest case (#473): the display finishes the change at a syscall the compositor makes
+/// while presenting, before any display wake is seen. The present then fails `StaleEpoch`, and
+/// the compositor must still re-lay the output out and tell its clients, not just re-query.
+#[test]
+fn a_mode_change_learnt_while_presenting_still_reaches_the_clients() {
+    let mut h = harness();
+    let settings = stamped(&mut h, 2, SETTINGS_FEATURES, SETTINGS);
+    let mut a = h.client(3);
+    let ba = h.buffer(&mut a, 16, 16, RED);
+    let (sa, _) = h.toplevel(&mut a, ba, Point { x: 4, y: 4 });
+    h.drain(&a);
+    h.drain(&settings);
+    // The fake display switches at once, as VirtIO-GPU's answer harvested at a syscall entry.
+    h.inject(&forged(
+        &settings,
+        Request::SetDisplayMode {
+            width: 24,
+            height: 20,
+        },
+        SETTINGS,
+        None,
+    ));
+    assert_eq!(h.display.mode_sets, [(24, 20)]);
+    // A commit (no display wake) makes the next turn present on the old epoch.
+    let inbox = h.damage_commit(
+        &mut a,
+        sa,
+        &[BufferRect {
+            x: 0,
+            y: 0,
+            width: 4,
+            height: 4,
+        }],
+        false,
+    );
+    assert!(inbox.errors().is_empty(), "{inbox:?}");
+    assert_eq!(h.comp.stats().output_changes, 1);
+    assert_eq!(
+        h.comp.present().unwrap().size(),
+        Size {
+            width: 24,
+            height: 20
+        }
+    );
+    let changed =
+        h.drain(&settings).events.iter().any(
+            |(_, e)| matches!(e, Event::OutputChanged { output } if output.mode.width_px == 24),
+        );
+    assert!(changed, "Settings never heard of the new size");
+}
+
 #[test]
 fn settings_changes_the_layout_like_the_shell() {
     let mut h = harness();

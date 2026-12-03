@@ -1635,9 +1635,26 @@ impl<P: WindowPolicy> Compositor<P> {
                     }
                     if error == DisplayError::BufferBusy {
                         if let Ok(status) = io.display.status() {
-                            let _ = tracker.observe(status);
+                            // A mode change may have finished at this very syscall entry
+                            // (#473): re-query now, as `poll_display` would.
+                            if tracker.observe(status).requery {
+                                if let Ok(info) = io.display.query_mode() {
+                                    tracker.requeried(info);
+                                }
+                            }
                         }
                     }
+                }
+                // #473: a mode change the display finished while this frame was being
+                // presented (the kernel harvests completions at every syscall-18 entry) is
+                // learnt here, not in `poll_display`, which then sees nothing new. Re-lay the
+                // output out for it as `poll_display` does, or no window, shell or client would
+                // ever hear of the new size.
+                if self
+                    .present
+                    .is_some_and(|tracker| tracker.size() != present.size())
+                {
+                    self.output_changed();
                 }
                 if retry {
                     if full {
