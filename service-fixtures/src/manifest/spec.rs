@@ -300,6 +300,16 @@ pub enum Grant {
     /// shell rows only, which must depend on the object-service row like a directory grant
     /// holder.
     AppInstaller,
+    /// #448: root names-only `INSPECT | DIRECTORY` on the apps folder,
+    /// `clean_slate_native_abi::apps::APPS_DIRECTORY_ID`: the instance may list the folder and
+    /// look up names in it, seeing names and lengths only. It reads no file's bytes, and
+    /// cannot create, write, rename or remove anything (each needs `READ` or `WRITE`, which it
+    /// lacks), and its listings are not ledgered (#509, `names_only` in the kernel). Its
+    /// handle takes the launch page's apps fields (`apps_handle`, `apps_directory_id`), which
+    /// `Self::AppInstaller` also uses; no image may hold both. Desktop-shell rows only: the
+    /// rail shows the installed apps by name. It needs no dependency on the object-service row:
+    /// without the storage service a listing fails, and the rail shows the built-in rows alone.
+    AppNames,
 }
 
 /// #480: the row whose live instance alone may start a row that is not listed

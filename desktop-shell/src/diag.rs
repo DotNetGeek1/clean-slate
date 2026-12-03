@@ -2,7 +2,8 @@
 //! host-tested. Each is one console message (at most 64 bytes).
 
 use clean_slate_native_abi::desktop::ConsoleLine;
-use clean_slate_native_abi::launcher::{StartResult, StopResult};
+use clean_slate_native_abi::launcher::{AppName, StartResult, StopResult};
+use clean_slate_native_abi::spawn::ChildStatus;
 use clean_slate_ui::shell::RailPower;
 use clean_slate_ui::QualityTier;
 
@@ -36,7 +37,8 @@ pub fn ready_line(session: &ShellSession) -> Option<ConsoleLine> {
 /// What a rail click did: `[SHELL] rail start=<name>` (asked init to start it),
 /// `[SHELL] rail switch=<name> window=<handle>` (focused its window) or
 /// `[SHELL] rail restore=<name> window=<handle>` (restored and focused its minimised window)
-/// or `[SHELL] rail power=shutdown|restart` (asked init to stop the system, #375).
+/// or `[SHELL] rail power=shutdown|restart` (asked init to stop the system, #375) or
+/// `[SHELL] rail run=<name>` (starts the installed app, #448).
 pub fn action_line(action: Action) -> ConsoleLine {
     match action {
         Action::Power(power) => {
@@ -44,6 +46,9 @@ pub fn action_line(action: Action) -> ConsoleLine {
         }
         Action::Start(name) => {
             ConsoleLine::format(format_args!("[SHELL] rail start={}", name.as_str()))
+        }
+        Action::Run(name) => {
+            ConsoleLine::format(format_args!("[SHELL] rail run={}", name.as_str()))
         }
         Action::Activate {
             window,
@@ -84,6 +89,59 @@ pub fn launcher_listed_line(count: usize) -> ConsoleLine {
 /// `[SHELL] launcher unavailable reason=<reason>`: no listing, the rail carries on without it.
 pub fn launcher_unavailable_line(reason: &str) -> ConsoleLine {
     ConsoleLine::format(format_args!("[SHELL] launcher unavailable reason={reason}"))
+}
+
+/// #448: `[SHELL] installed listed=<n> shown=<m>`: a listing of the apps folder found `n`
+/// installed apps the rail may show, and `m` of them fit after the rows. Printed when either
+/// count changes.
+pub fn installed_line(listed: usize, shown: usize) -> ConsoleLine {
+    ConsoleLine::format(format_args!(
+        "[SHELL] installed listed={listed} shown={shown}"
+    ))
+}
+
+/// #448: `[SHELL] installed unavailable reason=<reason>`: the rail shows no installed apps.
+pub fn installed_unavailable_line(reason: &str) -> ConsoleLine {
+    ConsoleLine::format(format_args!(
+        "[SHELL] installed unavailable reason={reason}"
+    ))
+}
+
+/// #448: `[SHELL] run <name> pid=<pid>`, the installed app started, or
+/// `[SHELL] run <name> refused=<status>`, the kernel refused it (and audited every refusal
+/// but an unknown name, `not-found`).
+pub fn run_line(name: &AppName, result: Result<u64, HostError>) -> ConsoleLine {
+    match result {
+        Ok(pid) => ConsoleLine::format(format_args!("[SHELL] run {} pid={pid}", name.as_str())),
+        Err(error) => ConsoleLine::format(format_args!(
+            "[SHELL] run {} refused={}",
+            name.as_str(),
+            error.status().map_or("unknown", |status| status.name())
+        )),
+    }
+}
+
+/// #448 review M2: `[SHELL] run <name> deferred`: the storage service did not answer a listing
+/// promptly, so the shell did not block in syscall 30 for the app; a later click can start it.
+pub fn run_deferred_line(name: &AppName) -> ConsoleLine {
+    ConsoleLine::format(format_args!("[SHELL] run {} deferred", name.as_str()))
+}
+
+/// #448: `[SHELL] ended <name> pid=<pid> exit=<code>|fault=<vector>|stopped`:
+/// an installed app the shell started has ended.
+pub fn ended_line(name: &AppName, pid: u64, status: ChildStatus) -> ConsoleLine {
+    let name = name.as_str();
+    match status {
+        ChildStatus::Exited(code) => {
+            ConsoleLine::format(format_args!("[SHELL] ended {name} pid={pid} exit={code}"))
+        }
+        ChildStatus::Faulted(vector) => ConsoleLine::format(format_args!(
+            "[SHELL] ended {name} pid={pid} fault={vector}"
+        )),
+        ChildStatus::Stopped | ChildStatus::Running => {
+            ConsoleLine::format(format_args!("[SHELL] ended {name} pid={pid} stopped"))
+        }
+    }
 }
 
 /// `[SHELL] exit reason=<reason>`.
@@ -163,6 +221,59 @@ mod tests {
             stop_result_line(StopResult::Refused).as_str(),
             "[SHELL] stop result=refused"
         );
+    }
+
+    /// #448: the installed-app lines fit one console message with the longest app name.
+    #[test]
+    fn installed_app_lines_fit_one_message() {
+        let name = AppName::new(b"greeter").unwrap();
+        assert_eq!(
+            action_line(Action::Run(name)).as_str(),
+            "[SHELL] rail run=greeter"
+        );
+        assert_eq!(
+            installed_line(3, 2).as_str(),
+            "[SHELL] installed listed=3 shown=2"
+        );
+        assert_eq!(
+            installed_unavailable_line("clock").as_str(),
+            "[SHELL] installed unavailable reason=clock"
+        );
+        assert_eq!(
+            run_deferred_line(&name).as_str(),
+            "[SHELL] run greeter deferred"
+        );
+        assert_eq!(
+            run_line(&name, Ok(12)).as_str(),
+            "[SHELL] run greeter pid=12"
+        );
+        let refused = HostError::Failed(clean_slate_native_abi::status::STATUS_EACCES);
+        assert_eq!(
+            run_line(&name, Err(refused)).as_str(),
+            "[SHELL] run greeter refused=access-denied"
+        );
+        assert_eq!(
+            ended_line(&name, 12, ChildStatus::Exited(0)).as_str(),
+            "[SHELL] ended greeter pid=12 exit=0"
+        );
+        assert_eq!(
+            ended_line(&name, 12, ChildStatus::Faulted(14)).as_str(),
+            "[SHELL] ended greeter pid=12 fault=14"
+        );
+        let longest = AppName::new(&[b'x'; clean_slate_native_abi::apps::APP_NAME_MAX]).unwrap();
+        for line in [
+            run_line(
+                &longest,
+                Err(HostError::Failed(
+                    clean_slate_native_abi::status::STATUS_EINVAL,
+                )),
+            ),
+            ended_line(&longest, 999, ChildStatus::Exited(255)),
+            ended_line(&longest, 999, ChildStatus::Stopped),
+        ] {
+            // Whole, not cut at the 64-byte message limit.
+            assert!(line.as_str().len() < 64, "{}", line.as_str());
+        }
     }
 
     #[test]

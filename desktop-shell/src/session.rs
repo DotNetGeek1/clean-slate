@@ -12,6 +12,8 @@
 //!                     and committed with exactly those Damage rects
 //! any phase        -> WindowAdded/Removed/Focused and launcher events -> the rail's apps
 //! rail click       -> ActivateWindow (app has a window) or a launcher START (it is not running)
+//!                     or, for an installed app (#448), a syscall 30 start by the binary
+//! apps listing     -> the installed apps after the rows (#448)
 //! power click      -> a launcher SYSTEM_STOP with power-off or restart (#375)
 //! OutputChanged    -> (once running and nothing is retiring) Shell::new(new size), allocate
 //!                     the other buffer set, RegisterBuffer each in turn, then repaint, Attach
@@ -23,6 +25,8 @@
 //! trusted roles the compositor grants only because the connection's capability carries
 //! `GFX_SHELL`. Placement, layering and the cursor belong to the window manager. There is no
 //! dock surface. Nothing is painted or sent unless an event changed what the rail shows.
+
+use alloc::vec::Vec;
 
 use clean_slate_graphics::geometry::{Rect, Scale120, Size};
 use clean_slate_graphics::ids::{ClientBufferId, SurfaceId};
@@ -201,6 +205,11 @@ pub struct ShellSession {
     acted: Option<Action>,
     /// A start the binary still has to send to init's launcher.
     launch: Option<AppName>,
+    /// An installed app (#448) the binary still has to start with syscall 30.
+    run: Option<AppName>,
+    /// The pointer came onto the rail since the binary last asked (#448): a cue to list the
+    /// apps folder again.
+    list_wanted: bool,
     /// A power request (#375) the binary still has to send to init's launcher.
     power: Option<RailPower>,
     stats: SessionStats,
@@ -262,6 +271,8 @@ impl ShellSession {
             apps: Apps::new(),
             acted: None,
             launch: None,
+            run: None,
+            list_wanted: false,
             power: None,
             stats: SessionStats {
                 events: 0,
@@ -341,6 +352,18 @@ impl ShellSession {
         self.launch.take()
     }
 
+    /// The installed app a rail click asked to start (#448); the binary starts it with syscall
+    /// 30 and reports the child with [`Self::installed_started`].
+    pub fn take_run(&mut self) -> Option<AppName> {
+        self.run.take()
+    }
+
+    /// Whether the pointer came onto the rail since the last call (#448): the binary lists the
+    /// apps folder again, so the rail is current when a person reaches for it.
+    pub fn take_list_wanted(&mut self) -> bool {
+        core::mem::take(&mut self.list_wanted)
+    }
+
     /// The power item a rail click chose (#375); the binary sends the launcher's
     /// `SYSTEM_STOP` with its action.
     pub fn take_power(&mut self) -> Option<RailPower> {
@@ -386,6 +409,37 @@ impl ShellSession {
     /// Handles one event from init's launcher: the rail follows the rows' states.
     pub fn handle_launcher(&mut self, event: &LauncherEvent, host: &mut dyn Host) -> Outcome {
         if !self.apps.on_launcher(event) {
+            return Outcome::Continue;
+        }
+        self.refresh_rail();
+        if self.phase == Phase::Running {
+            self.present_rail(host)
+        } else {
+            Outcome::Continue
+        }
+    }
+
+    /// #448: the installed apps a listing of the apps folder found, in rail order.
+    pub fn handle_installed(&mut self, names: Vec<AppName>, host: &mut dyn Host) -> Outcome {
+        let changed = self.apps.set_installed(names);
+        self.rail_changed(changed, host)
+    }
+
+    /// #448: the binary started installed app `name` as process `pid`.
+    pub fn installed_started(&mut self, name: AppName, pid: u64, host: &mut dyn Host) -> Outcome {
+        let changed = self.apps.installed_started(name, pid);
+        self.rail_changed(changed, host)
+    }
+
+    /// #448: the installed app running as `pid` ended.
+    pub fn installed_ended(&mut self, pid: u64, host: &mut dyn Host) -> Outcome {
+        let changed = self.apps.installed_ended(pid);
+        self.rail_changed(changed, host)
+    }
+
+    /// Repaints and presents the rail when `changed` and the shell is running.
+    fn rail_changed(&mut self, changed: bool, host: &mut dyn Host) -> Outcome {
+        if !changed {
             return Outcome::Continue;
         }
         self.refresh_rail();
@@ -634,6 +688,7 @@ impl ShellSession {
             }
             Event::PointerEnter { surface, x, y, .. } => {
                 self.pointer_on_rail = Some(surface) == self.rail;
+                self.list_wanted |= self.pointer_on_rail;
                 self.pointer_on_rail
                     .then_some(RailInput::PointerMotion(point(x, y)))
             }
@@ -687,6 +742,10 @@ impl ShellSession {
             }
             Action::Start(name) => {
                 self.launch = Some(name);
+                Outcome::Continue
+            }
+            Action::Run(name) => {
+                self.run = Some(name);
                 Outcome::Continue
             }
             Action::Power(power) => {

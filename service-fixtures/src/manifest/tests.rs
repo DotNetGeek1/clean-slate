@@ -1310,9 +1310,14 @@ fn desktop_rows_hold_the_designed_grants_and_order() {
             Grant::Console,
             Grant::GraphicsShellRole,
             Grant::LauncherClient,
-            Grant::LauncherPower
+            Grant::LauncherPower,
+            Grant::NativeSpawn,
+            Grant::AppNames
         ]
     );
+    // #448: the rail lists installed apps by name and starts them; it never installs or
+    // removes one, and does not wait for the storage service to come up.
+    assert!(!shell.grants(Grant::AppInstaller));
     assert_eq!(shell.depends_on, [COMPOSITOR_SERVICE_ID]);
     let app = find_service(SYSTEM_DESKTOP_MANIFEST, PLAYGROUND_SERVICE_ID).unwrap();
     assert_eq!(
@@ -1649,6 +1654,57 @@ fn the_installer_grant_is_the_native_shells_and_needs_the_object_service() {
             assert_eq!(
                 row.grants(Grant::AppInstaller),
                 shell && row.image == ServiceImage::NativeShell,
+                "{:#x}",
+                row.id.0
+            );
+        }
+    }
+}
+
+/// #448: the names-only apps grant is the desktop shell's alone; no image holds it beside the
+/// installer grant, and only the desktop shell row of the shipped manifests holds it.
+#[test]
+fn the_app_names_grant_is_the_desktop_shells_alone() {
+    assert_eq!(directory_grant_id(Grant::AppNames), None);
+    for image in [
+        ServiceImage::Storage,
+        ServiceImage::Network,
+        ServiceImage::LinuxShell,
+        ServiceImage::Audit,
+        ServiceImage::Console,
+        ServiceImage::NativeShell,
+        ServiceImage::Playground,
+        ServiceImage::Terminal,
+        ServiceImage::Monitor,
+        ServiceImage::Documents,
+        ServiceImage::Settings,
+        ServiceImage::FilePicker,
+        ServiceImage::SpawnProbe,
+    ] {
+        assert!(
+            !grant_supported_by_image(Grant::AppNames, image),
+            "{image:?}"
+        );
+    }
+    assert!(grant_supported_by_image(
+        Grant::AppNames,
+        ServiceImage::DesktopShell
+    ));
+    // The two apps-folder grants never share an image, so never a row or the page's fields.
+    assert!(!grant_supported_by_image(
+        Grant::AppInstaller,
+        ServiceImage::DesktopShell
+    ));
+    let manifests: &[&[ServiceSpec]] = &[
+        SYSTEM_MANIFEST,
+        SYSTEM_DESKTOP_MANIFEST,
+        SYSTEM_TERMINAL_DESKTOP_MANIFEST,
+    ];
+    for manifest in manifests {
+        for row in manifest.iter() {
+            assert_eq!(
+                row.grants(Grant::AppNames),
+                row.id.0 == DESKTOP_SHELL_SERVICE_ID.0,
                 "{:#x}",
                 row.id.0
             );

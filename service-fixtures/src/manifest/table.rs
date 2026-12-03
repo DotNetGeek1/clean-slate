@@ -643,6 +643,8 @@ pub(super) const fn grant_supported_by_image(grant: Grant, image: ServiceImage) 
         }
         // #447: the native shell's `app install`, `app list` and `app remove`.
         Grant::AppInstaller => matches!(image, ServiceImage::NativeShell),
+        // #448: the rail's list of installed apps, by name only.
+        Grant::AppNames => matches!(image, ServiceImage::DesktopShell),
         // #464: the graphics apps, whose launch page carries the state directory.
         Grant::DocumentsDirectory | Grant::AppState => matches!(
             image,

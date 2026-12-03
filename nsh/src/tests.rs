@@ -491,9 +491,12 @@ mod programs {
         (String::from_utf8(out).unwrap(), shell.state.status)
     }
 
+    /// The terminal shell row's spawn grants, network client included (#448: a name that can only
+    /// be an installed app names all of them).
     const SHELL_ROW: SpawnGrants = SpawnGrants::SPAWN
         .union(SpawnGrants::CONSOLE)
-        .union(SpawnGrants::CONSOLE_SESSION);
+        .union(SpawnGrants::CONSOLE_SESSION)
+        .union(SpawnGrants::NETWORK_CLIENT);
 
     #[test]
     fn a_program_runs_in_the_console_session_with_its_arguments() {
@@ -505,6 +508,36 @@ mod programs {
         assert_eq!(spawned[0].1, [b"a".to_vec(), b"b c".to_vec()]);
         assert_eq!(spawned[0].2, CHILD_GRANTS);
         assert_eq!(run_in(&mut shell, "echo $?").0, "0\n");
+    }
+
+    /// #448: a name that is not reserved can only be an installed app, whose START names every
+    /// grant the shell may pass on (the kernel bounds the app by it), so an installed app gets
+    /// what it got before; a program-table program still gets the child grants only.
+    #[test]
+    fn an_installed_app_is_started_naming_every_grant_the_shell_may_pass_on() {
+        use crate::programs::{PACKAGE_GRANTS, SERIAL_PACKAGE_GRANTS};
+        let mut sys = FakeKernel::new();
+        sys.spawn_hold(PACKAGE_GRANTS);
+        sys.spawn_program("hello", hello);
+        sys.spawn_program("greeter", hello);
+        let mut shell = Shell::with_programs(PID, SpawnPrograms::new(sys));
+        assert_eq!(run_in(&mut shell, "greeter").1, 0);
+        assert_eq!(run_in(&mut shell, "hello").1, 0);
+        let spawned = shell.programs.sys.spawned();
+        assert_eq!(spawned[0].2, PACKAGE_GRANTS);
+        assert_eq!(spawned[1].2, CHILD_GRANTS);
+
+        let mut sys = FakeKernel::new();
+        sys.spawn_hold(SERIAL_PACKAGE_GRANTS);
+        sys.spawn_program("greeter", hello);
+        let mut serial = Shell::with_programs(
+            PID,
+            SpawnPrograms::new(sys)
+                .with_grants(SERIAL_CHILD_GRANTS)
+                .with_package_grants(SERIAL_PACKAGE_GRANTS),
+        );
+        assert_eq!(run_in(&mut serial, "greeter").1, 0);
+        assert_eq!(serial.programs.sys.spawned()[0].2, SERIAL_PACKAGE_GRANTS);
     }
 
     #[test]
