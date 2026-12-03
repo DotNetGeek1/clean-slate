@@ -552,11 +552,12 @@ fn check_desktop_boot_at(
     }
     let launched = only(output, "[KERN] init launched pid=")?;
     let init_pid = number(launched, "pid")?;
-    // The default desktop also declares the task monitor (#380), Documents (#415) and Settings
-    // (#473), on-request rows that do not launch at boot, and the file picker (#458) and
-    // Settings' boot instance (#473), which this check does not follow row by row (a launch
-    // audit that does not match its row is a `[FAIL]` line).
-    let declared = services.len() + 5 * usize::from(terminal);
+    // The default desktop also declares the task monitor (#380), Documents (#415), Settings
+    // (#473) and the hostile fixture's window (#480), on-request rows that do not launch at
+    // boot, and the file picker (#458) and Settings' boot instance (#473), which this check
+    // does not follow row by row (a launch audit that does not match its row is a `[FAIL]`
+    // line).
+    let declared = services.len() + 6 * usize::from(terminal);
     if number(launched, "declared-services")? != declared as u64 {
         return Err(format!("expected {declared} declared rows: {launched:?}"));
     }
