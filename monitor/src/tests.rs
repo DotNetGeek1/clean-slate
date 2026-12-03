@@ -7,7 +7,7 @@ use std::vec::Vec;
 
 use clean_slate_graphics::geometry::{Fixed24_8, Point, Size};
 use clean_slate_graphics::ids::{ClientBufferId, ObjectId, OutputId, Serial, SurfaceId, WindowId};
-use clean_slate_graphics::input::{KeyState, PointerButton};
+use clean_slate_graphics::input::{AxisValue120, KeyState, KeyUsage, Modifiers, PointerButton};
 use clean_slate_graphics::mode::{OutputInfo, REFERENCE_MODE};
 use clean_slate_graphics::protocol::{Event, Features, ProtocolVersion, Request};
 use clean_slate_graphics::window::{DecorationMode, WindowStates};
@@ -705,4 +705,103 @@ fn without_the_observer_grant_the_snapshot_is_refused() {
     let mut table = Table::new();
     assert!(refresh(&mut sys, &mut table, 9).is_err());
     assert!(table.is_empty());
+}
+
+// ---- more rows than the window (#473) -------------------------------------------------------
+
+fn full_table() -> Vec<ProcessRow> {
+    (1..=MAX_ROWS as u64).map(|pid| row(pid, 0, "p")).collect()
+}
+
+fn key_down(usage: u16) -> Event {
+    Event::Key {
+        serial: Serial(9),
+        time_ns: 0,
+        usage: KeyUsage(usage),
+        state: KeyState::Pressed,
+        modifiers: Modifiers::from_bits(0).expect("modifiers"),
+    }
+}
+
+#[test]
+fn rows_past_the_window_are_counted_apart_from_rows_the_snapshot_dropped() {
+    let small = footer_text(&sampled());
+    assert!(!small.as_str().contains("more"), "{small:?}");
+    let mut table = Table::new();
+    table.update(0, full_table(), None, None, 0);
+    let off = MAX_ROWS - render::VISIBLE_ROWS;
+    let footer = footer_text(&table);
+    assert!(
+        footer
+            .as_str()
+            .starts_with(&format!("{MAX_ROWS} processes (+{off} more, scroll)")),
+        "{footer:?}"
+    );
+    assert!(!footer.as_str().contains("not shown"));
+    // Scrolled to the end, the rows above the window are the ones not on screen.
+    let end = render::footer_text_from(&table, off);
+    assert!(
+        end.as_str().contains(&format!("(+{off} more, scroll)")),
+        "{end:?}"
+    );
+    // Rows the snapshot dropped keep their own count.
+    table.update(100 * MS, full_table(), None, None, 3);
+    let both = footer_text(&table);
+    assert!(
+        both.as_str()
+            .contains(&format!("(+{off} more, scroll) (+3 not shown)")),
+        "{both:?}"
+    );
+}
+
+#[test]
+fn the_wheel_and_page_keys_reach_and_select_every_row() {
+    let (mut session, mut host) = running();
+    session
+        .table_mut()
+        .update(200 * MS, full_table(), None, None, 0);
+    let last = session.table().row(MAX_ROWS - 1).expect("last row").pid;
+    let max = MAX_ROWS - render::VISIBLE_ROWS;
+
+    session.handle(&key_down(0x4E), &mut host); // Page Down
+    assert_eq!(session.scroll(), max, "clamped to the last full window");
+    session.handle(&key_down(0x52), &mut host); // Up
+    assert_eq!(session.scroll(), max - 1);
+    session.handle(&key_down(0x4B), &mut host); // Page Up
+    assert_eq!(session.scroll(), 0);
+    session.handle(&key_down(0x52), &mut host);
+    assert_eq!(session.scroll(), 0, "never above the first row");
+
+    // The wheel needs the pointer over the window: one notch is one row.
+    let wheel = Event::PointerAxis {
+        time_ns: 0,
+        vertical: AxisValue120(120 * MAX_ROWS as i32),
+        horizontal: AxisValue120(0),
+    };
+    session.handle(&wheel, &mut host);
+    assert_eq!(session.scroll(), 0, "no pointer, no wheel");
+    let bottom = row_rect(render::VISIBLE_ROWS - 1);
+    let enter = Event::PointerEnter {
+        serial: Serial(2),
+        surface: surface(),
+        x: fixed(bottom.x + 2),
+        y: fixed(bottom.y + 4),
+    };
+    session.handle(&enter, &mut host);
+    session.handle(&wheel, &mut host);
+    assert_eq!(session.scroll(), max);
+
+    // The bottom row of the window is now the table's last row, and a click selects it.
+    click(
+        &mut session,
+        &mut host,
+        Point {
+            x: bottom.x + 2,
+            y: bottom.y + 4,
+        },
+    );
+    assert_eq!(session.access().map(|a| a.subject().pid), Some(last));
+    // The Access view does not scroll.
+    session.handle(&key_down(0x4B), &mut host);
+    assert_eq!(session.scroll(), max);
 }

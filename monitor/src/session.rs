@@ -125,6 +125,8 @@ pub struct Session {
     window: Option<WindowId>,
     /// The table changed since the last commit.
     dirty: bool,
+    /// The first table row the window shows (#473).
+    scroll: usize,
     /// A commit's frame request has had no `FrameDone` yet.
     awaiting_frame: bool,
     /// Where the pointer is on the surface, while it is on it.
@@ -177,6 +179,7 @@ impl Session {
             surface: None,
             window: None,
             dirty: false,
+            scroll: 0,
             awaiting_frame: false,
             pointer: None,
             stats: SessionStats {
@@ -425,11 +428,49 @@ impl Session {
                 state: KeyState::Pressed,
                 ..
             } => self.click(),
+            // #473: the table holds more rows than the window shows; the wheel and the arrow
+            // and page keys reach the rest.
+            Event::PointerAxis { vertical, .. } if self.pointer.is_some() => {
+                self.scroll_by(i64::from(vertical.0) / 120);
+            }
+            Event::Key {
+                usage,
+                state: KeyState::Pressed,
+                ..
+            }
+            | Event::KeyRepeat { usage, .. } => match usage.0 {
+                0x51 => self.scroll_by(1),
+                0x52 => self.scroll_by(-1),
+                0x4E => self.scroll_by(render::VISIBLE_ROWS as i64),
+                0x4B => self.scroll_by(-(render::VISIBLE_ROWS as i64)),
+                _ => {}
+            },
             Event::InputReset => self.pointer = None,
             Event::Error { .. } => self.stats.protocol_errors += 1,
             _ => {}
         }
         self.present(host)
+    }
+
+    /// The first table row the window shows.
+    pub const fn scroll(&self) -> usize {
+        self.scroll
+    }
+
+    fn max_scroll(&self) -> usize {
+        self.table.len().saturating_sub(render::VISIBLE_ROWS)
+    }
+
+    /// Moves the window `rows` rows down the table (up when negative), within the table.
+    fn scroll_by(&mut self, rows: i64) {
+        if self.access.is_some() || rows == 0 {
+            return;
+        }
+        let target = (self.scroll as i64 + rows).clamp(0, self.max_scroll() as i64) as usize;
+        if target != self.scroll {
+            self.scroll = target;
+            self.dirty = true;
+        }
     }
 
     /// A left click where the pointer is: in the table, a heading sorts and a row opens its
@@ -449,7 +490,8 @@ impl Session {
             self.stats.sorts += 1;
             self.notes.sorted = true;
             self.dirty = true;
-        } else if let Some(process) = render::row_at(point).and_then(|index| self.table.row(index))
+        } else if let Some(process) =
+            render::row_at(point).and_then(|index| self.table.row(index + self.scroll))
         {
             let subject = Subject {
                 pid: process.pid,
@@ -529,7 +571,8 @@ impl Session {
         let Ok(mut canvas) = Canvas::new(bytes, layout) else {
             return false;
         };
-        render::paint(&mut canvas, &self.table, self.access.as_ref());
+        self.scroll = self.scroll.min(self.max_scroll());
+        render::paint_from(&mut canvas, &self.table, self.access.as_ref(), self.scroll);
         true
     }
 
