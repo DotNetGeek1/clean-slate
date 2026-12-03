@@ -66,7 +66,14 @@ const fn table_chars() -> u32 {
 const HEADING_Y: u32 = PADDING;
 /// The first process row's top.
 const ROWS_Y: u32 = HEADING_Y + ROW_HEIGHT + RULE;
-const FOOTER_Y: u32 = ROWS_Y + MAX_ROWS as u32 * ROW_HEIGHT + FOOTER_GAP;
+const FOOTER_Y: u32 = ROWS_Y + VISIBLE_ROWS as u32 * ROW_HEIGHT + FOOTER_GAP;
+
+/// Process rows the window shows: the busiest ones, as the table sorts them. The table holds a
+/// whole snapshot (`MAX_ROWS`, 24 since #473), but the window keeps its 16-row height so it
+/// still fits a 640x480 output.
+pub const VISIBLE_ROWS: usize = 16;
+
+const _: () = assert!(VISIBLE_ROWS <= MAX_ROWS);
 
 pub const WINDOW_SIZE: Size = Size {
     width: table_chars() * CELL_WIDTH + 2 * PADDING,
@@ -340,8 +347,23 @@ fn paint_row(canvas: &mut Canvas<'_>, index: usize, process: &Process, net: bool
 /// The footer: how many processes, how busy the machine was, whether the network counters
 /// came, and the snapshot's time, which moves on every refresh.
 pub fn footer_text(table: &Table) -> Text<96> {
+    footer_text_from(table, 0)
+}
+
+/// Rows the window shows from `first` on: at most [`VISIBLE_ROWS`].
+pub fn shown_rows(table: &Table, first: usize) -> usize {
+    table.len().saturating_sub(first).min(VISIBLE_ROWS)
+}
+
+/// [`footer_text`] with the table scrolled to row `first`: rows the window cannot show are
+/// counted as `+N more` (#473), apart from rows the snapshot itself dropped (`not shown`).
+pub fn footer_text_from(table: &Table, first: usize) -> Text<96> {
     let mut out = Text::new();
     let _ = write!(out, "{} processes", table.len());
+    let off_window = table.len() - shown_rows(table, first);
+    if off_window > 0 {
+        let _ = write!(out, " (+{off_window} more, scroll)");
+    }
     if table.hidden() > 0 {
         let _ = write!(out, " (+{} not shown)", table.hidden());
     }
@@ -361,6 +383,12 @@ pub fn footer_text(table: &Table) -> Text<96> {
 
 /// Paints the whole window: the process table, or with `access` the Access view.
 pub fn paint(canvas: &mut Canvas<'_>, table: &Table, access: Option<&Access>) {
+    paint_from(canvas, table, access, 0);
+}
+
+/// [`paint`] with the table scrolled so row `first` is at the top (#473): the window shows
+/// [`VISIBLE_ROWS`] of up to `MAX_ROWS` rows, and the wheel or the arrow and page keys move it.
+pub fn paint_from(canvas: &mut Canvas<'_>, table: &Table, access: Option<&Access>, first: usize) {
     canvas.fill_rect(
         Rect {
             x: 0,
@@ -375,7 +403,7 @@ pub fn paint(canvas: &mut Canvas<'_>, table: &Table, access: Option<&Access>) {
         return;
     }
     paint_headings(canvas, table);
-    for (index, process) in table.rows().enumerate() {
+    for (index, process) in table.rows().skip(first).take(VISIBLE_ROWS).enumerate() {
         paint_row(canvas, index, process, table.net_available());
     }
     let footer = footer_rect();
@@ -383,7 +411,7 @@ pub fn paint(canvas: &mut Canvas<'_>, table: &Table, access: Option<&Access>) {
         canvas,
         PADDING as i32,
         footer.y + 1,
-        footer_text(table).as_str(),
+        footer_text_from(table, first).as_str(),
         PALETTE.text_muted,
     );
 }
@@ -400,7 +428,7 @@ pub fn row_at(point: Point) -> Option<usize> {
         return None;
     }
     let index = ((point.y - top) as u32 / ROW_HEIGHT) as usize;
-    (index < MAX_ROWS).then_some(index)
+    (index < VISIBLE_ROWS).then_some(index)
 }
 
 // ---- the Access view (#411) -----------------------------------------------------------------
@@ -667,8 +695,8 @@ pub fn access_footer_text(access: &Access) -> Text<96> {
         let _ = write!(out, "  (+{rolled} rolled off)");
     }
     let lines = access.lines().count();
-    if lines > MAX_ROWS {
-        let _ = write!(out, "  (+{} not shown)", lines - MAX_ROWS);
+    if lines > VISIBLE_ROWS {
+        let _ = write!(out, "  (+{} not shown)", lines - VISIBLE_ROWS);
     }
     out
 }
@@ -696,7 +724,7 @@ fn paint_access(canvas: &mut Canvas<'_>, access: &Access) {
             draw_text(canvas, PADDING as i32, row.y + 1, text, PALETTE.text_muted);
         }
         None => {
-            for (index, line) in access.lines().take(MAX_ROWS).enumerate() {
+            for (index, line) in access.lines().take(VISIBLE_ROWS).enumerate() {
                 paint_access_line(canvas, index, line, access.now_unix_ns());
             }
         }

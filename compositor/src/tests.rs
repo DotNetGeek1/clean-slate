@@ -6,6 +6,7 @@ mod limits;
 mod modes;
 mod protocol;
 mod service_loop;
+mod settings;
 mod units;
 mod windows;
 

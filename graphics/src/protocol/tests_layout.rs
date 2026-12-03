@@ -72,6 +72,8 @@ fn request_body_layout_tiles_with_spec_fields() {
             super::OP_CLIPBOARD_OFFER_DATA,
             &[(12, 16), (16, 20), (20, 21), (24, 64)],
         ),
+        (super::OP_LIST_DISPLAY_MODES, &[]),
+        (super::OP_SET_DISPLAY_MODE, &[(12, 16), (16, 20)]),
     ];
     for (op, fields) in cases {
         assert_tiles_12_64(fields, &spec_pads(*op, REQUEST_SPECS));
@@ -164,6 +166,10 @@ fn event_body_layout_tiles_with_spec_fields() {
         (
             super::OP_CLIPBOARD_DATA,
             &[(12, 16), (16, 20), (20, 21), (24, 64)],
+        ),
+        (
+            super::OP_DISPLAY_MODE_OFFERED,
+            &[(12, 13), (13, 14), (14, 15), (16, 20), (20, 24)],
         ),
     ];
     for (op, fields) in cases {

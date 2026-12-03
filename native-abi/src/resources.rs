@@ -45,8 +45,8 @@ pub const RESOURCES_OP_SYSTEM: u64 = 1;
 pub const SNAPSHOT_VERSION: u16 = 1;
 pub const SNAPSHOT_HEADER_BYTES: usize = 64;
 pub const SNAPSHOT_ROW_BYTES: usize = 80;
-/// The most rows a snapshot holds: the kernel's process registry capacity.
-pub const SNAPSHOT_MAX_ROWS: usize = 16;
+/// The most rows a snapshot holds: the kernel's process registry capacity (24 since #473).
+pub const SNAPSHOT_MAX_ROWS: usize = 24;
 pub const SNAPSHOT_MAX_BYTES: usize =
     SNAPSHOT_HEADER_BYTES + SNAPSHOT_MAX_ROWS * SNAPSHOT_ROW_BYTES;
 /// Bytes of a process name: a manifest row's launch name, or its image's name.
@@ -483,7 +483,7 @@ mod tests {
     fn the_layout_has_the_documented_sizes() {
         assert_eq!(snapshot_len(0), SNAPSHOT_HEADER_BYTES);
         assert_eq!(snapshot_len(SNAPSHOT_MAX_ROWS), SNAPSHOT_MAX_BYTES);
-        assert_eq!(SNAPSHOT_MAX_BYTES, 1344);
+        assert_eq!(SNAPSHOT_MAX_BYTES, 1984);
         assert_eq!(56 + PROCESS_NAME_MAX, SNAPSHOT_ROW_BYTES);
     }
 

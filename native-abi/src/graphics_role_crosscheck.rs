@@ -5,7 +5,8 @@
 use clean_slate_capability::{ResourceClass, Rights};
 use clean_slate_graphics::protocol::ProtocolError;
 use clean_slate_graphics::role::{
-    validate_role, Layer, RoleGrant, SurfaceRole, GFX_CONNECT_BIT, GFX_OVERLAY_BIT, GFX_SHELL_BIT,
+    validate_role, Layer, RoleGrant, SurfaceRole, GFX_CONNECT_BIT, GFX_OVERLAY_BIT,
+    GFX_SETTINGS_BIT, GFX_SHELL_BIT,
 };
 
 const SUPPORTED_ROLES: [SurfaceRole; 5] = [
@@ -38,12 +39,18 @@ fn graphics_role_bit_mirrors_equal_capability_rights() {
     assert_eq!(GFX_CONNECT_BIT, Rights::GFX_CONNECT.bits());
     assert_eq!(GFX_SHELL_BIT, Rights::GFX_SHELL.bits());
     assert_eq!(GFX_OVERLAY_BIT, Rights::GFX_OVERLAY.bits());
+    assert_eq!(GFX_SETTINGS_BIT, Rights::GFX_SETTINGS.bits());
 }
 
 #[test]
 fn mirrored_bits_are_valid_graphics_rights() {
     let valid = Rights::valid_for(ResourceClass::Graphics);
-    for bit in [GFX_CONNECT_BIT, GFX_SHELL_BIT, GFX_OVERLAY_BIT] {
+    for bit in [
+        GFX_CONNECT_BIT,
+        GFX_SHELL_BIT,
+        GFX_OVERLAY_BIT,
+        GFX_SETTINGS_BIT,
+    ] {
         let right = Rights::from_bits(bit).expect("mirror names a defined right");
         assert!(valid.contains(right), "{bit:#x} not valid for Graphics");
     }
@@ -54,6 +61,7 @@ fn shell_and_overlay_are_root_only_and_connect_is_delegable() {
     let root_only = Rights::root_only_for(ResourceClass::Graphics).bits();
     assert_ne!(root_only & GFX_SHELL_BIT, 0);
     assert_ne!(root_only & GFX_OVERLAY_BIT, 0);
+    assert_ne!(root_only & GFX_SETTINGS_BIT, 0);
     assert_eq!(root_only & GFX_CONNECT_BIT, 0);
 }
 

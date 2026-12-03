@@ -51,7 +51,7 @@ const FORBIDDEN: [&str; 5] = [
 pub(crate) const MONITOR: u32 = 0x5304;
 /// The shell's listing of init's launchable rows: the playground, the terminal, the monitor and
 /// Documents.
-const LISTED: &str = "[SHELL] launcher listed=4";
+const LISTED: &str = "[SHELL] launcher listed=5";
 /// The monitor's rail slot: init lists its rows in manifest order.
 pub(crate) const MONITOR_SLOT: usize = 2;
 pub(crate) const MONITOR_NAME: &str = "monitor";
@@ -332,7 +332,7 @@ mod tests {
         assert_eq!(check_boot(&boot), Ok(()));
         let launched = format!("{boot}[SVC ] launch service={MONITOR} pid=31 gen=1\n");
         assert!(check_boot(&launched).is_err());
-        assert!(check_boot(&boot.replace("listed=4", "listed=3")).is_err());
+        assert!(check_boot(&boot.replace("listed=5", "listed=3")).is_err());
         let documents = format!("{boot}[SVC ] launch service={DOCUMENTS} pid=32 gen=1\n");
         assert!(check_boot(&documents).is_err());
     }

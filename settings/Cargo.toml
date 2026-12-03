@@ -1,0 +1,36 @@
+[package]
+name = "clean-slate-settings"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Native Settings app (#473): keyboard layout, display mode and text size"
+build = "build.rs"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "clean-slate-settings-userspace"
+path = "src/bin/settings.rs"
+required-features = ["userspace"]
+
+[features]
+default = []
+userspace = []
+
+[dependencies]
+clean-slate-native-abi = { path = "../native-abi" }
+clean-slate-graphics = { path = "../graphics" }
+clean-slate-raster = { path = "../raster" }
+clean-slate-runtime = { path = "../runtime" }
+# Every label is ASCII, drawn at 13 px or, with the Large text size, 26 px: the ASCII subsets
+# of those strikes, regular and bold (headings). See docs/SDK-APPLICATIONS.md, Text and image
+# size (#515).
+clean-slate-ui = { path = "../ui", default-features = false, features = ["font-13-ascii", "font-13-bold-ascii", "font-26-ascii", "font-26-bold-ascii"] }
+
+[dev-dependencies]
+clean-slate-runtime = { path = "../runtime", features = ["fake"] }
+
+[lints]
+workspace = true

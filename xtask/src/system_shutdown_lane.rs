@@ -48,7 +48,7 @@ const FORBIDDEN: [&str; 5] = [
 
 /// The shell's listing of init's launchable rows: the playground, the terminal, the monitor
 /// and Documents.
-const LISTED: &str = "[SHELL] launcher listed=4";
+const LISTED: &str = "[SHELL] launcher listed=5";
 /// The kernel's grant line for a `Grant::LauncherPower` row.
 const POWER_GRANT: &str = "[KERN] launcher authority granted pid=";
 const POWER_RIGHTS: &str = " rights=connect|launch_power";
@@ -302,30 +302,35 @@ mod tests {
         let mut text = format!(
             "[IPC ] console pid=7: [SHELL] rail power={power}\n\
              [IPC ] console pid=7: [SHELL] stop result=accepted\n\
-             [CON ] pid=1: [INIT] system stop requested action={action} services=11\n"
+             [CON ] pid=1: [INIT] system stop requested action={action} services=12\n"
         );
         for line in expected_stop_lines() {
             text.push_str(&format!("[CON ] pid=1: {line}\n"));
         }
         text.push_str(&format!(
-            "[CON ] pid=1: [INIT] system stopped services=11; {action}\n"
+            "[CON ] pid=1: [INIT] system stopped services=12; {action}\n"
         ));
         text
     }
 
     #[test]
-    fn the_default_desktop_stops_its_eleven_boot_rows_last_first_and_audit_before_storage() {
+    fn the_default_desktop_stops_its_twelve_boot_rows_last_first_and_audit_before_storage() {
         let lines = expected_stop_lines();
-        // #458: the file picker is the last boot row, so it stops first.
-        assert_eq!(lines.len(), 11);
+        // #458: the file picker stops right after Settings' boot instance.
+        assert_eq!(lines.len(), 12);
+        // Settings' boot instance (#473) is the last row and nothing depends on it.
         assert!(
-            lines[0].starts_with("[INIT] stop file-picker ok"),
+            lines[0].starts_with("[INIT] stop settings-apply ok"),
             "{lines:?}"
         );
-        assert!(lines[1].starts_with("[INIT] stop terminal ok"), "{lines:?}");
+        assert!(
+            lines[1].starts_with("[INIT] stop file-picker ok"),
+            "{lines:?}"
+        );
+        assert!(lines[2].starts_with("[INIT] stop terminal ok"), "{lines:?}");
         assert!(lines.iter().all(|line| !line.contains("monitor")));
-        assert!(lines[9].starts_with("[INIT] stop audit ok"), "{lines:?}");
-        assert!(lines[10].starts_with("[INIT] stop storage ok"), "{lines:?}");
+        assert!(lines[10].starts_with("[INIT] stop audit ok"), "{lines:?}");
+        assert!(lines[11].starts_with("[INIT] stop storage ok"), "{lines:?}");
     }
 
     #[test]
@@ -373,7 +378,7 @@ mod tests {
         assert!(check_stopped(&missing, RailPower::ShutDown, "power-off").is_err());
         let refused = text.replace("result=accepted", "result=already-stopping");
         assert!(check_stopped(&refused, RailPower::ShutDown, "power-off").is_err());
-        let unfinished = text.replace("system stopped services=11; power-off", "");
+        let unfinished = text.replace("system stopped services=12; power-off", "");
         assert!(check_stopped(&unfinished, RailPower::ShutDown, "power-off").is_err());
     }
 
@@ -398,7 +403,7 @@ mod tests {
         let twice =
             format!("{boot}[KERN] launcher authority granted pid=9 rights=connect|launch_power\n");
         assert!(check_boot(&twice).is_err());
-        assert!(check_boot(&boot.replace("listed=4", "listed=3")).is_err());
+        assert!(check_boot(&boot.replace("listed=5", "listed=3")).is_err());
     }
 
     #[test]

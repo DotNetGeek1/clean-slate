@@ -1,17 +1,18 @@
 //! Capacities shared by every boot. Self-test features do not select these.
 //!
-//! The task stacks are the expensive part: seventeen guarded stacks
-//! (sixteen application slots, plus idle) at 128 KiB plus a 4 KiB guard
-//! are 2,244 KiB of `.bss`. The mapping-table pool is the next largest
-//! static table, at 144 KiB. Everything else below is a few kilobytes.
+//! The task stacks are the expensive part: twenty-five guarded stacks
+//! (twenty-four application slots, plus idle) at 128 KiB plus a 4 KiB guard
+//! are 3,300 KiB of `.bss`. The mapping-table pool is the next largest
+//! static table, at 256 KiB. Everything else below is a few kilobytes.
 
 /// Application and userspace scheduler slots. Idle is extra
 /// ([`SCHEDULER_THREAD_SLOTS`]).
 ///
 /// Consumed by the scheduler table, the task-stack array, FPU images,
 /// the wait table, and the Linux per-process memory and signal tables.
-/// Cost: each of the seventeen slots owns a 128 KiB stack and a 4 KiB guard.
-pub(crate) const TASK_COUNT: usize = 16;
+/// Cost: each of the twenty-five slots owns a 128 KiB stack and a 4 KiB guard. It matches
+/// [`PROCESS_REGISTRY_CAPACITY`]: every process runs at least one thread.
+pub(crate) const TASK_COUNT: usize = 24;
 
 /// `TASK_COUNT` application slots plus the idle thread.
 pub(crate) const SCHEDULER_THREAD_SLOTS: usize = TASK_COUNT + 1;
@@ -30,15 +31,22 @@ pub(crate) const MAX_GUARDED_STACKS: usize = SCHEDULER_THREAD_SLOTS + 1 + IST_ST
 ///
 /// Each `Process` carries an inline page-table frame list
 /// ([`BASE_ADDRESS_SPACE_PAGE_TABLE_FRAMES`] plus the carve-out tables).
-/// Sixteen of those lists are a few kilobytes. The user-mapping tables are
+/// Twenty-four of those lists are a few kilobytes. The user-mapping tables are
 /// not inline; they live in the pool sized from this capacity.
-pub(crate) const PROCESS_REGISTRY_CAPACITY: usize = 16;
+///
+/// Twenty-four (#473): the default desktop runs thirteen processes once it settles (init and
+/// twelve rows), and the task monitor, Documents, Settings and a command or two from a shell
+/// must fit beside them. The resource snapshot holds as many rows
+/// (`clean_slate_native_abi::resources::SNAPSHOT_MAX_ROWS`).
+pub(crate) const PROCESS_REGISTRY_CAPACITY: usize = 24;
+
+const _: () = assert!(TASK_COUNT >= PROCESS_REGISTRY_CAPACITY);
 
 /// User pages every address space can track in its pooled mapping table.
 ///
 /// The pool holds `PROCESS_REGISTRY_CAPACITY + 8` tables (spaces in flight
 /// during exec, fork and spawn). Each entry is two `u64`s, so the pool is
-/// 24 × 512 × 16 = 192 KiB. The largest native space is the network
+/// 32 × 512 × 16 = 256 KiB. The largest native space is the network
 /// service's: about 400 image pages (RSA/P-384 verification and its TLS
 /// scratch heap, #221), an 80-page stack, its bootstrap page and 8 trust pages.
 pub(crate) const SMALL_ADDRESS_SPACE_USER_MAPPINGS: usize = 512;

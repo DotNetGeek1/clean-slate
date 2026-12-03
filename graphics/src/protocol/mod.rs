@@ -9,6 +9,7 @@ pub mod frame_spec;
 pub mod picker;
 pub mod reference;
 pub mod request;
+mod settings;
 
 pub use error::{DisconnectReason, ProtocolError};
 pub use event::Event;
@@ -100,7 +101,8 @@ impl Features {
     /// `GFX_SHELL`; the compositor drops the bit for anyone else.
     pub const WINDOW_LIST: u64 = 1 << 6;
     /// Output changes (#314): events `0x8800..=0x88FF`. A connection that asks for it learns a
-    /// new output mode from `OutputChanged`; any client may ask.
+    /// new output mode from `OutputChanged`; any client may ask. Its requests `0x0800..=0x08FF`
+    /// (#473: `ListDisplayModes`, `SetDisplayMode`) also need `GFX_SETTINGS` in the envelope.
     pub const OUTPUT_EVENTS: u64 = 1 << 7;
     /// Clipboard (#457): requests `0x0900..=0x09FF`, events `0x8900..=0x89FF`. A connection
     /// that asks for it gets `ClipboardRequest` after a copy or cut chord and `ClipboardPaste`
@@ -166,13 +168,21 @@ pub const OP_BEGIN_MOVE: u16 = 0x0036;
 pub const OP_BEGIN_RESIZE: u16 = 0x0037;
 pub const OP_ACK_CONFIGURE: u16 = 0x0038;
 // Text input feature requests (`Features::TEXT_INPUT`, #470).
-/// `SetKeyboardLayout` (`0x0100`): change the active keyboard layout (`GFX_SHELL` only).
+/// `SetKeyboardLayout` (`0x0100`): change the active keyboard layout (`GFX_SHELL` or
+/// `GFX_SETTINGS` only, #473).
 pub const OP_SET_KEYBOARD_LAYOUT: u16 = 0x0100;
 /// `SetComposition` (`0x0101`, #472): how dead keys compose for one of the client's surfaces.
 pub const OP_SET_COMPOSITION: u16 = 0x0101;
 // Window list feature requests (`Features::WINDOW_LIST`, #237).
 /// `ActivateWindow` (`0x0700`): raise and focus a listed window.
 pub const OP_ACTIVATE_WINDOW: u16 = 0x0700;
+// ---- display settings (#473) ----------------------------------------------------------------
+// Output feature requests (`Features::OUTPUT_EVENTS`); each also needs `GFX_SETTINGS`.
+/// `ListDisplayModes` (`0x0800`): the output's modes, answered by `DisplayModeOffered` events.
+pub const OP_LIST_DISPLAY_MODES: u16 = 0x0800;
+/// `SetDisplayMode` (`0x0801`): change the output to a settable listed size.
+pub const OP_SET_DISPLAY_MODE: u16 = 0x0801;
+// ---- end display settings (#473) ------------------------------------------------------------
 // Clipboard feature requests (`Features::CLIPBOARD`, #457).
 /// `ClipboardOffer` (`0x0900`): answers a `ClipboardRequest`; names the text's total length.
 pub const OP_CLIPBOARD_OFFER: u16 = 0x0900;
@@ -229,6 +239,10 @@ pub const OP_WINDOW_MINIMIZED: u16 = 0x8704;
 // negotiated the feature.
 /// `OutputChanged` (`0x8800`): the output's mode changed.
 pub const OP_OUTPUT_CHANGED: u16 = 0x8800;
+// ---- display settings (#473) ----------------------------------------------------------------
+/// `DisplayModeOffered` (`0x8801`): one entry of the list a `ListDisplayModes` asked for.
+pub const OP_DISPLAY_MODE_OFFERED: u16 = 0x8801;
+// ---- end display settings (#473) ------------------------------------------------------------
 // Clipboard feature events (`Features::CLIPBOARD`, #457). Sent only on connections that
 // negotiated the feature, and only to the connection whose surface has keyboard focus.
 /// `ClipboardRequest` (`0x8900`): a copy or cut chord; offer the selection.
@@ -426,6 +440,8 @@ mod tests_layout;
 mod tests_malformed;
 #[cfg(test)]
 mod tests_picker;
+#[cfg(test)]
+mod tests_settings;
 #[cfg(test)]
 mod tests_text;
 #[cfg(test)]

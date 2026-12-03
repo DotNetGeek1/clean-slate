@@ -1049,6 +1049,11 @@ fn canonical_request_for_opcode(op: u16) -> [u8; FRAME_BYTES] {
             offset: 0,
             chunk: clipboard::ClipboardChunk::new(b"a").unwrap(),
         },
+        OP_LIST_DISPLAY_MODES => Request::ListDisplayModes,
+        OP_SET_DISPLAY_MODE => Request::SetDisplayMode {
+            width: 1280,
+            height: 800,
+        },
         OP_PICKER_OPEN => Request::PickerOpen {
             mode: picker::PickMode::Open,
         },
@@ -1198,6 +1203,15 @@ fn canonical_event_for_opcode(op: u16) -> [u8; FRAME_BYTES] {
             serial: Serial(1),
             offset: 0,
             chunk: clipboard::ClipboardChunk::new(b"a").unwrap(),
+        },
+        OP_DISPLAY_MODE_OFFERED => Event::DisplayModeOffered {
+            index: 0,
+            count: 1,
+            entry: crate::mode::ModeEntry {
+                width_px: 1280,
+                height_px: 800,
+                flags: crate::mode::ModeFlags::CURRENT,
+            },
         },
         OP_PICKER_BEGIN => Event::PickerBegin {
             mode: picker::PickMode::Save,

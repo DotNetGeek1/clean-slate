@@ -4,7 +4,8 @@
 //! The system build's manifest rows (#218 S6c) are the only way they launch: the kernel has no
 //! desktop launch policy of its own (S6f). A row's page carries a console only when the row
 //! holds `Grant::Console`, a directory only when it holds a directory grant
-//! (`Grant::HomeDirectory`, #390, or `Grant::DocumentsDirectory`, #414), its own state
+//! (`Grant::HomeDirectory`, #390, or `Grant::DocumentsDirectory`, #414), or the Settings
+//! row's state directory read-only for `Grant::SettingsReader` (#473), its own state
 //! directory only when it holds `Grant::AppState` (#464), the apps folder only when it holds
 //! `Grant::AppInstaller` (#447), and the tier of the desktop mode init runs with.
 
@@ -19,20 +20,24 @@ use clean_slate_native_abi::desktop::{
 };
 use clean_slate_native_abi::PortParams;
 use clean_slate_service_fixtures::init_bootstrap::DESKTOP_MODE_FRAMEBUFFER;
-use clean_slate_service_fixtures::manifest::{Grant, ServiceSpec, DIRECTORY_GRANTS};
+use clean_slate_service_fixtures::manifest::{
+    Grant, ServiceSpec, DIRECTORY_GRANTS, SETTINGS_STATE_DIRECTORY_ID,
+};
 pub(crate) use clean_slate_service_fixtures::{
     COMPOSITOR_SERVICE_ID, DESKTOP_SHELL_SERVICE_ID as SHELL_SERVICE_ID, DOCUMENTS_SERVICE_ID,
-    FILE_PICKER_SERVICE_ID, MONITOR_SERVICE_ID, PLAYGROUND_SERVICE_ID, TERMINAL_SERVICE_ID,
-    TERMINAL_SHELL_SERVICE_ID,
+    FILE_PICKER_SERVICE_ID, MONITOR_SERVICE_ID, PLAYGROUND_SERVICE_ID, SETTINGS_APPLY_SERVICE_ID,
+    SETTINGS_SERVICE_ID, TERMINAL_SERVICE_ID, TERMINAL_SHELL_SERVICE_ID,
 };
 use clean_slate_service_lifecycle::ServiceId;
 
-/// The compositor's service port: one connection per holder, the shell plus the four apps
-/// (playground, terminal, task monitor and Documents) and the file picker (#458).
+/// The compositor's service port: one connection per holder. The default desktop can have
+/// eight at once: the shell, the playground, the terminal and the file picker (#458) from boot,
+/// Settings' boot instance (#473) while it applies the saved choices (it closes its
+/// connection after), and the task monitor, Documents and Settings when the rail starts them.
 pub(crate) const COMPOSITOR_PORT_PARAMS: PortParams = PortParams {
     event_depth: CLIENT_EVENT_QUEUE_DEPTH as u16,
     request_depth: SERVER_REQUEST_QUEUE_DEPTH as u16,
-    max_connections: 6,
+    max_connections: 8,
     max_outstanding: MAX_OUTSTANDING_REQUESTS_PER_CLIENT as u16,
     max_connections_per_holder: 1,
 };
@@ -50,6 +55,8 @@ pub(crate) enum DesktopRole {
     Monitor,
     /// The #415 Documents app, started from the rail.
     Documents,
+    /// The #473 Settings app, started from the rail, and its boot instance: one image.
+    Settings,
     /// The #388 native shell. It reads the same launch page but draws nothing. Its row is the
     /// terminal's shell row, which runs BusyBox unless the row says
     /// `ServiceImage::NativeShell`, so [`Self::for_spec`] picks it from the row, not the id.
@@ -67,6 +74,7 @@ impl DesktopRole {
             Self::Terminal => TERMINAL_SERVICE_ID,
             Self::Monitor => MONITOR_SERVICE_ID,
             Self::Documents => DOCUMENTS_SERVICE_ID,
+            Self::Settings => SETTINGS_SERVICE_ID,
             Self::NativeShell => TERMINAL_SHELL_SERVICE_ID,
             Self::FilePicker => FILE_PICKER_SERVICE_ID,
         }
@@ -92,6 +100,9 @@ impl DesktopRole {
             id if id == TERMINAL_SERVICE_ID.0 => Some(Self::Terminal),
             id if id == MONITOR_SERVICE_ID.0 => Some(Self::Monitor),
             id if id == DOCUMENTS_SERVICE_ID.0 => Some(Self::Documents),
+            id if id == SETTINGS_SERVICE_ID.0 || id == SETTINGS_APPLY_SERVICE_ID.0 => {
+                Some(Self::Settings)
+            }
             _ => None,
         }
     }
@@ -105,6 +116,7 @@ impl DesktopRole {
             | Self::Terminal
             | Self::Monitor
             | Self::Documents
+            | Self::Settings
             | Self::NativeShell
             | Self::FilePicker => 32,
         }
@@ -153,12 +165,17 @@ pub(crate) fn launch_page_for(
     } else {
         NO_CONSOLE
     };
-    // Manifest validation allows one directory grant per row.
+    // Manifest validation allows one directory grant per row, and none beside the Settings
+    // reader (#473), whose read-only handle takes the same fields.
     let directory = match DIRECTORY_GRANTS
         .iter()
         .find(|(grant, _)| spec.grants(*grant))
     {
         Some(&(_, id)) => Some((grant_directory(pid, id)?, id)),
+        None if spec.grants(Grant::SettingsReader) => Some((
+            grant_read_only_directory(pid, SETTINGS_STATE_DIRECTORY_ID)?,
+            SETTINGS_STATE_DIRECTORY_ID,
+        )),
         None => None,
     };
     // #464: the row's own state directory, keyed by its id, so only this row's instances
@@ -208,6 +225,19 @@ fn grant_directory(pid: u64, id: u64) -> Result<u64, &'static str> {
     )
     .map(|handle| handle.encode())
     .map_err(|_| "desktop row directory grant failed")
+}
+
+/// #473: root `READ | DIRECTORY` on the table of directory `id`, the Settings row's state
+/// directory: the boot instance reads every file in it and can write none.
+fn grant_read_only_directory(pid: u64, id: u64) -> Result<u64, &'static str> {
+    use clean_slate_capability::{HolderId, Rights};
+    crate::capability::object::grant_object_capability(
+        HolderId(pid),
+        id,
+        Rights::READ.union(Rights::DIRECTORY),
+    )
+    .map(|handle| handle.encode())
+    .map_err(|_| "desktop row settings reader grant failed")
 }
 
 /// The `(handle, id)` pairs a page carries, each when the row holds its grant.
@@ -280,6 +310,7 @@ mod tests {
             DesktopRole::Terminal,
             DesktopRole::Monitor,
             DesktopRole::Documents,
+            DesktopRole::Settings,
         ] {
             assert_eq!(DesktopRole::for_service(role.service()), Some(role));
         }

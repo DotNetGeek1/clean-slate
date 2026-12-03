@@ -149,3 +149,7 @@ pub const MONITOR_SERVICE_ID: ServiceId = ServiceId(0x0000_5304);
 pub const DOCUMENTS_SERVICE_ID: ServiceId = ServiceId(0x0000_5305);
 /// The #458 file picker: the system's window that hands an app one file the user picked.
 pub const FILE_PICKER_SERVICE_ID: ServiceId = ServiceId(0x0000_5306);
+/// The #473 Settings app, launched from the rail.
+pub const SETTINGS_SERVICE_ID: ServiceId = ServiceId(0x0000_5307);
+/// #473: the Settings image at boot, putting the saved layout and display size in force.
+pub const SETTINGS_APPLY_SERVICE_ID: ServiceId = ServiceId(0x0000_5308);

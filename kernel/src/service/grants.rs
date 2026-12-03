@@ -30,6 +30,9 @@ pub(crate) enum GraphicsRole {
     Shell,
     /// `Grant::GraphicsAppRole`: `GFX_CONNECT`.
     App,
+    /// `Grant::GraphicsAppRole` with `Grant::GraphicsSettings` (#473):
+    /// `GFX_CONNECT | GFX_SETTINGS`.
+    Settings,
 }
 
 /// Grants applied to a spawned instance before it is recorded live.
@@ -145,6 +148,7 @@ pub(crate) fn apply_bootstrap_grants<A: BootstrapGrantAuthority>(
             | Grant::InputSeat
             | Grant::GraphicsShellRole
             | Grant::GraphicsAppRole
+            | Grant::GraphicsSettings
             | Grant::ConsoleService
             | Grant::ConsoleClient
             | Grant::ConsoleSession
@@ -156,11 +160,12 @@ pub(crate) fn apply_bootstrap_grants<A: BootstrapGrantAuthority>(
             | Grant::SystemObserver => {}
             // Checked by syscall 30 (`service::native_spawn`) against the caller's row.
             Grant::NativeSpawn => {}
-            // Written into the desktop launch page (#390, #414, #464, #447).
+            // Written into the desktop launch page (#390, #414, #464, #447, #473).
             Grant::HomeDirectory
             | Grant::DocumentsDirectory
             | Grant::AppState
-            | Grant::AppInstaller => {}
+            | Grant::AppInstaller
+            | Grant::SettingsReader => {}
             // Applied by the Linux launch path while it builds the process.
             Grant::ConsoleInput | Grant::TmpObjects | Grant::NetworkClient => {}
         }
@@ -182,7 +187,12 @@ pub(crate) fn apply_instance_grants<A: InstanceGrantAuthority>(
             Grant::DisplayPresenter => authority.grant_display_presenter(pid),
             Grant::InputSeat => authority.grant_input_seat(pid),
             Grant::GraphicsShellRole => authority.grant_graphics_role(pid, GraphicsRole::Shell),
+            Grant::GraphicsAppRole if grants.contains(&Grant::GraphicsSettings) => {
+                authority.grant_graphics_role(pid, GraphicsRole::Settings)
+            }
             Grant::GraphicsAppRole => authority.grant_graphics_role(pid, GraphicsRole::App),
+            // Carried by the `GraphicsAppRole` grant, which manifest validation puts first.
+            Grant::GraphicsSettings => Ok(()),
             Grant::ConsoleService => authority.grant_console_service(pid),
             Grant::ConsoleClient => authority.grant_console_client(pid, ConsoleClientRole::Plain),
             Grant::ConsoleSession => {
@@ -215,7 +225,8 @@ pub(crate) fn apply_instance_grants<A: InstanceGrantAuthority>(
             | Grant::HomeDirectory
             | Grant::DocumentsDirectory
             | Grant::AppState
-            | Grant::AppInstaller => Ok(()),
+            | Grant::AppInstaller
+            | Grant::SettingsReader => Ok(()),
         };
         result.map_err(|message| GrantFailure { grant, message })?;
     }
@@ -338,7 +349,7 @@ mod tests {
             self.calls.push(Call::GraphicsRole(pid, role));
             self.outcome(match role {
                 GraphicsRole::Shell => Grant::GraphicsShellRole,
-                GraphicsRole::App => Grant::GraphicsAppRole,
+                GraphicsRole::App | GraphicsRole::Settings => Grant::GraphicsAppRole,
             })
         }
 

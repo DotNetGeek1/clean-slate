@@ -12,6 +12,7 @@ use super::file_picker::FILE_PICKER_SERVICE_SPEC;
 use super::monitor::MONITOR_SERVICE_SPEC;
 use super::network::NETWORK_SERVICE_SPEC;
 use super::playground::PLAYGROUND_SERVICE_SPEC;
+use super::settings::{SETTINGS_APPLY_SERVICE_SPEC, SETTINGS_SERVICE_SPEC};
 use super::spec::{directory_grant_id, Grant, RestartSpec, ServiceImage, ServiceSpec, Start};
 use super::storage::STORAGE_SERVICE_SPEC;
 use super::system_shell::SYSTEM_SHELL_SPEC;
@@ -101,6 +102,8 @@ pub const SYSTEM_TERMINAL_DESKTOP_MANIFEST: &[ServiceSpec] = &[
     FILE_PICKER_SERVICE_SPEC,
     MONITOR_SERVICE_SPEC,
     DOCUMENTS_SERVICE_SPEC,
+    SETTINGS_SERVICE_SPEC,
+    SETTINGS_APPLY_SERVICE_SPEC,
 ];
 
 const _: () = assert!(validate_manifest(SYSTEM_TERMINAL_DESKTOP_MANIFEST).is_ok());
@@ -121,6 +124,8 @@ pub const BUSYBOX_TERMINAL_DESKTOP_MANIFEST: &[ServiceSpec] = &[
     FILE_PICKER_SERVICE_SPEC,
     MONITOR_SERVICE_SPEC,
     DOCUMENTS_SERVICE_SPEC,
+    SETTINGS_SERVICE_SPEC,
+    SETTINGS_APPLY_SERVICE_SPEC,
 ];
 
 #[cfg(feature = "linux-personality")]
@@ -344,6 +349,17 @@ pub enum ManifestError {
     DependsOnRequestRow {
         row: usize,
     },
+    /// #473: `Grant::GraphicsSettings` without `Grant::GraphicsAppRole` before it, whose
+    /// capability carries the right.
+    GraphicsSettingsWithoutAppRole {
+        row: usize,
+    },
+    /// #473: `Grant::SettingsReader` beside a directory grant or `Grant::AppState`: its handle
+    /// takes the launch page's directory fields, and the boot instance it is for writes
+    /// nothing.
+    SettingsReaderWithDirectory {
+        row: usize,
+    },
 }
 
 /// Allowances within the table's total also fit the table's allowance entries, since each is
@@ -435,6 +451,11 @@ pub const fn validate_manifest(manifest: &[ServiceSpec]) -> Result<(), ManifestE
             {
                 return Err(ManifestError::LauncherPowerWithoutClient { row });
             }
+            if matches!(spec.grants[grant], Grant::GraphicsSettings)
+                && !grants_before(spec.grants, grant, Grant::GraphicsAppRole)
+            {
+                return Err(ManifestError::GraphicsSettingsWithoutAppRole { row });
+            }
             if matches!(
                 spec.grants[grant],
                 Grant::GraphicsPort
@@ -453,7 +474,10 @@ pub const fn validate_manifest(manifest: &[ServiceSpec]) -> Result<(), ManifestE
                 return Err(ManifestError::AuditStoreWithoutStorageDependency { row });
             }
             if (directory_grant_id(spec.grants[grant]).is_some()
-                || matches!(spec.grants[grant], Grant::AppState | Grant::AppInstaller))
+                || matches!(
+                    spec.grants[grant],
+                    Grant::AppState | Grant::AppInstaller | Grant::SettingsReader
+                ))
                 && !depends_on_row_granting(manifest, row, Grant::ObjectServiceRole)
             {
                 return Err(ManifestError::DirectoryWithoutStorageDependency { row });
@@ -481,6 +505,12 @@ pub const fn validate_manifest(manifest: &[ServiceSpec]) -> Result<(), ManifestE
         }
         if spec.grants(Grant::ConsoleClient) && spec.grants(Grant::ConsoleSession) {
             return Err(ManifestError::ConsoleClientAndSession { row });
+        }
+        if spec.grants(Grant::SettingsReader)
+            && (spec.grants(Grant::AppState)
+                || grants_directory_before(spec.grants, spec.grants.len()))
+        {
+            return Err(ManifestError::SettingsReaderWithDirectory { row });
         }
         if matches!(spec.image, ServiceImage::Storage)
             && spec.grants(Grant::ObjectServiceRole)
@@ -582,9 +612,13 @@ pub(super) const fn grant_supported_by_image(grant: Grant, image: ServiceImage) 
                     | ServiceImage::Terminal
                     | ServiceImage::Monitor
                     | ServiceImage::Documents
+                    | ServiceImage::Settings
                     | ServiceImage::FilePicker
             )
         }
+        // #473: the Settings image alone may change the layout and the display mode, and
+        // read its own record from its boot row.
+        Grant::GraphicsSettings | Grant::SettingsReader => matches!(image, ServiceImage::Settings),
         Grant::NativeSpawn => {
             !image.is_linux()
                 && !matches!(
@@ -610,6 +644,7 @@ pub(super) const fn grant_supported_by_image(grant: Grant, image: ServiceImage) 
                 | ServiceImage::Terminal
                 | ServiceImage::Monitor
                 | ServiceImage::Documents
+                | ServiceImage::Settings
         ),
     }
 }

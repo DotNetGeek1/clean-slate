@@ -840,6 +840,7 @@ fn main() {
             ("terminal_userspace.bin", "clean-slate-terminal-userspace"),
             ("monitor_userspace.bin", "clean-slate-monitor-userspace"),
             ("documents_userspace.bin", "clean-slate-documents-userspace"),
+            ("settings_userspace.bin", "clean-slate-settings-userspace"),
             ("nsh_userspace.bin", "clean-slate-nsh-userspace"),
             (
                 "file_picker_userspace.bin",
@@ -1098,6 +1099,9 @@ fn userspace_embed_recipe(bin_name: &str) -> (&'static str, &'static str) {
         "clean-slate-documents-userspace" => {
             ("clean-slate-documents", "core,alloc,compiler_builtins")
         }
+        "clean-slate-settings-userspace" => {
+            ("clean-slate-settings", "core,alloc,compiler_builtins")
+        }
         "clean-slate-nsh-userspace" => ("clean-slate-nsh", "core,alloc,compiler_builtins"),
         "clean-slate-file-picker-userspace" => {
             ("clean-slate-file-picker", "core,alloc,compiler_builtins")
@@ -1199,6 +1203,7 @@ fn embed_userspace_image(raw_name: &str, bin_name: &str, record_entry_offset: bo
             "terminal_userspace.bin" => ("terminal_userspace_entry.rs", "TERMINAL_USERSPACE"),
             "monitor_userspace.bin" => ("monitor_userspace_entry.rs", "MONITOR_USERSPACE"),
             "documents_userspace.bin" => ("documents_userspace_entry.rs", "DOCUMENTS_USERSPACE"),
+            "settings_userspace.bin" => ("settings_userspace_entry.rs", "SETTINGS_USERSPACE"),
             "nsh_userspace.bin" => ("nsh_userspace_entry.rs", "NSH_USERSPACE"),
             "file_picker_userspace.bin" => {
                 ("file_picker_userspace_entry.rs", "FILE_PICKER_USERSPACE")
@@ -1238,6 +1243,7 @@ fn emits_image_base(prefix: &str) -> bool {
             | "TERMINAL_USERSPACE"
             | "MONITOR_USERSPACE"
             | "DOCUMENTS_USERSPACE"
+            | "SETTINGS_USERSPACE"
             | "NSH_USERSPACE"
             | "FILE_PICKER_USERSPACE"
     )
@@ -1314,6 +1320,7 @@ fn userspace_map_base(raw_name: &str) -> u64 {
         | "terminal_userspace.bin"
         | "monitor_userspace.bin"
         | "documents_userspace.bin"
+        | "settings_userspace.bin"
         | "nsh_userspace.bin"
         | "file_picker_userspace.bin" => clean_slate_native_abi::desktop::DESKTOP_IMAGE_BASE,
         _ => USERSPACE_IMAGE_LOAD_BASE,

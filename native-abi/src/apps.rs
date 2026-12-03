@@ -244,6 +244,8 @@ pub const RESERVED_APP_NAMES: &[&str] = &[
     "monitor",
     "documents",
     "file-picker",
+    "settings",
+    "settings-apply",
     "spawn-probe",
     "nsh",
 ];

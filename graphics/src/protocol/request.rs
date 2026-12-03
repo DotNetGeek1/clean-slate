@@ -104,7 +104,8 @@ pub enum Request {
     /// shell negotiates the feature, so only the shell can send it.
     ActivateWindow { window: WindowHandle },
     /// `SetKeyboardLayout` (0x0100, `TEXT_INPUT`, #470): make `layout` the active keyboard
-    /// layout from the next key on. Needs `GFX_SHELL` in the envelope's rights.
+    /// layout from the next key on. Needs `GFX_SHELL` or `GFX_SETTINGS` (#473) in the
+    /// envelope's rights.
     SetKeyboardLayout { layout: LayoutId },
     /// `SetComposition` (0x0101, `TEXT_INPUT`, #472): how dead keys compose while `surface`
     /// has keyboard focus. Every surface starts in [`ComposeMode::Plain`]; `Preedit` asks for
@@ -124,6 +125,15 @@ pub enum Request {
         offset: u32,
         chunk: ClipboardChunk,
     },
+    // ---- display settings (#473) ------------------------------------------------------------
+    /// `ListDisplayModes` (0x0800, `OUTPUT_EVENTS`, #473): the output's modes, one
+    /// `DisplayModeOffered` per entry, quoting this request's tag. Needs `GFX_SETTINGS`.
+    ListDisplayModes,
+    /// `SetDisplayMode` (0x0801, `OUTPUT_EVENTS`, #473): change the output to `width`×`height`,
+    /// which must be a settable listed size. `OutputChanged` follows once it took effect.
+    /// Needs `GFX_SETTINGS`.
+    SetDisplayMode { width: u32, height: u32 },
+    // ---- end display settings (#473) --------------------------------------------------------
     /// `PickerOpen` (0x0A00, `FILE_PICKER`, #458): ask for a file picker. The compositor
     /// takes it only from the client with keyboard focus and answers with `PickerResult`.
     PickerOpen { mode: PickMode },
@@ -160,6 +170,8 @@ impl Request {
             Self::SetComposition { .. } => OP_SET_COMPOSITION,
             Self::ClipboardOffer { .. } => OP_CLIPBOARD_OFFER,
             Self::ClipboardOfferData { .. } => OP_CLIPBOARD_OFFER_DATA,
+            Self::ListDisplayModes => OP_LIST_DISPLAY_MODES,
+            Self::SetDisplayMode { .. } => OP_SET_DISPLAY_MODE,
             Self::PickerOpen { .. } => OP_PICKER_OPEN,
             Self::PickerDone { .. } => OP_PICKER_DONE,
         }
@@ -309,6 +321,10 @@ impl Request {
                 write_u32_le(&mut out, 12, serial.0);
                 clipboard::encode_data(&mut out, offset, &chunk, true)?;
             }
+            Self::ListDisplayModes => {}
+            Self::SetDisplayMode { width, height } => {
+                super::settings::encode_set_mode(&mut out, width, height)?;
+            }
             Self::PickerOpen { mode } => out[12] = mode.as_u8(),
             Self::PickerDone { outcome } => picker::encode_outcome(&mut out, &outcome),
         }
@@ -437,6 +453,12 @@ impl Request {
                     offset,
                     chunk,
                 }
+            }
+            OP_LIST_DISPLAY_MODES => Self::ListDisplayModes,
+            OP_SET_DISPLAY_MODE => {
+                let (width, height) =
+                    super::settings::decode_set_mode(bytes).map_err(|c| decode_error(c, bytes))?;
+                Self::SetDisplayMode { width, height }
             }
             OP_PICKER_OPEN => Self::PickerOpen {
                 mode: picker::decode_mode(bytes).map_err(|c| decode_error(c, bytes))?,

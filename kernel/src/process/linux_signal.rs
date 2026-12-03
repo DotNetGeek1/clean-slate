@@ -185,7 +185,11 @@ fn registry_mut() -> &'static mut Registry {
 
 #[cfg(feature = "m9-linux-trace-self-test")]
 pub(crate) fn reset_registry_for_selftest() {
-    unsafe { *REGISTRY.get() = Registry::new() };
+    // Slot by slot, in place: a `Registry::new()` temporary is ~49 KiB of the caller's
+    // task stack in debug builds at 24 slots (#473), and this runs on the exit path.
+    for slot in registry_mut().slots.iter_mut() {
+        *slot = None;
+    }
 }
 
 #[cfg(any(

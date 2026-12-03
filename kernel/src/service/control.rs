@@ -1707,7 +1707,7 @@ impl InstanceGrantAuthority for KernelInstanceGrants {
     #[cfg(clean_slate_desktop)]
     fn grant_graphics_role(&mut self, pid: u64, role: GraphicsRole) -> Result<(), &'static str> {
         use crate::capability::graphics::{
-            grant_graphics, APP_GRAPHICS_RIGHTS, SHELL_GRAPHICS_RIGHTS,
+            grant_graphics, APP_GRAPHICS_RIGHTS, SETTINGS_GRAPHICS_RIGHTS, SHELL_GRAPHICS_RIGHTS,
         };
         use clean_slate_capability::{HolderId, ResourceRef};
 
@@ -1717,6 +1717,7 @@ impl InstanceGrantAuthority for KernelInstanceGrants {
         let (rights, names) = match role {
             GraphicsRole::Shell => (SHELL_GRAPHICS_RIGHTS, "connect,shell"),
             GraphicsRole::App => (APP_GRAPHICS_RIGHTS, "connect"),
+            GraphicsRole::Settings => (SETTINGS_GRAPHICS_RIGHTS, "connect,settings"),
         };
         let resource =
             ResourceRef::graphics(u64::from(port.service.0), u64::from(port.generation.0));
@@ -1964,7 +1965,8 @@ const fn rollback_failure_message(grant: Grant) -> &'static str {
         | Grant::DisplayPresenter
         | Grant::InputSeat
         | Grant::GraphicsShellRole
-        | Grant::GraphicsAppRole => "desktop grant rollback teardown failed",
+        | Grant::GraphicsAppRole
+        | Grant::GraphicsSettings => "desktop grant rollback teardown failed",
         Grant::ConsoleService
         | Grant::ConsoleClient
         | Grant::ConsoleSession
@@ -1978,6 +1980,7 @@ const fn rollback_failure_message(grant: Grant) -> &'static str {
         Grant::HomeDirectory => "home directory grant rollback teardown failed",
         Grant::DocumentsDirectory => "documents directory grant rollback teardown failed",
         Grant::AppState => "app state grant rollback teardown failed",
+        Grant::SettingsReader => "settings reader grant rollback teardown failed",
         Grant::AppInstaller => "apps folder grant rollback teardown failed",
         Grant::LedgerService => "ledger port rollback teardown failed",
         Grant::LedgerReader => "ledger reader grant rollback teardown failed",

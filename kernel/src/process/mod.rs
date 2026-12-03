@@ -303,7 +303,11 @@ impl ProcessRegistry {
     }
 
     pub(super) fn clear(&mut self) {
-        self.processes = [const { Process::EMPTY }; PROCESS_REGISTRY_CAPACITY];
+        // Entry by entry, in place: a whole-array temporary is ~14 KiB of the caller's stack
+        // in debug builds at 24 processes (#473).
+        for process in self.processes.iter_mut() {
+            *process = Process::EMPTY;
+        }
         self.next_instance_generation = InstanceGeneration(1);
         // #504: a pid reused after the reset is no stale row's member.
         crate::capability::audit::forget_all_members();
@@ -727,6 +731,8 @@ mod tests {
             }
         }
 
+        // #473: twenty-four processes, and the twenty-fifth refused.
+        assert_eq!(PROCESS_REGISTRY_CAPACITY, 24);
         let mut registry = ProcessRegistry::new();
         for id in 0..PROCESS_REGISTRY_CAPACITY as u64 {
             registry
