@@ -130,6 +130,8 @@ pub mod package_refusal {
     pub const PROGRAM_IN_USE: u64 = 17;
     /// The record is there but a file could not be read whole.
     pub const UNREADABLE: u64 = 18;
+    /// The manifest asks for more heap or stack pages than the install record approved (#563).
+    pub const MEMORY_NOT_APPROVED: u64 = 19;
 }
 
 /// Highest program number a program-table entry may have; installed packages (#446) are given

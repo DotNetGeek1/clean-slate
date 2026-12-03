@@ -41,7 +41,7 @@ use clean_slate_service_fixtures::spawn_probe::{
 #[cfg(feature = "m10-spawn-package-self-test")]
 use clean_slate_service_fixtures::spawn_probe::{
     SPAWN_PROBE_CHECK_PACKAGES_DONE, SPAWN_PROBE_CHECK_PACKAGE_DAMAGED,
-    SPAWN_PROBE_CHECK_PACKAGE_REFUSED,
+    SPAWN_PROBE_CHECK_PACKAGE_MEMORY, SPAWN_PROBE_CHECK_PACKAGE_REFUSED,
 };
 use clean_slate_service_lifecycle::{ControlRequest, ControlRequestKind, LifecycleMessage};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -56,6 +56,9 @@ static REFUSAL_AUDITED: AtomicBool = AtomicBool::new(false);
 /// #446: damaged packages whose refusal the kernel found audited.
 #[cfg(feature = "m10-spawn-package-self-test")]
 static DAMAGED_AUDITED: AtomicU64 = AtomicU64::new(0);
+/// #563: the package over its approved memory was refused, and the refusal audited.
+#[cfg(feature = "m10-spawn-package-self-test")]
+static MEMORY_AUDITED: AtomicBool = AtomicBool::new(false);
 
 /// Serves the probe's lane check (`SYSCALL_NR_CAP_GRANT` sub-operation
 /// [`SPAWN_PROBE_SUBOP_LANE_CHECK`]); `false` for any other sub-operation.
@@ -134,6 +137,31 @@ fn lane_check(pid: u64, check: u64, arg: u64) -> u64 {
             0
         }
         #[cfg(feature = "m10-spawn-package-self-test")]
+        SPAWN_PROBE_CHECK_PACKAGE_MEMORY => {
+            use clean_slate_native_abi::spawn::{app_with_program, package_refusal};
+            use clean_slate_service_fixtures::spawn_probe::PACKAGE_MEMORY_PROGRAM;
+            let package_app =
+                app_with_program(u64::from(SPAWN_PROBE_SERVICE_ID.0), PACKAGE_MEMORY_PROGRAM);
+            if arg != u64::from(PACKAGE_MEMORY_PROGRAM)
+                || !package_audit_has(
+                    pid,
+                    PolicyRefusal::InvalidRequest,
+                    package_refusal::MEMORY_NOT_APPROVED,
+                    package_app,
+                )
+            {
+                fatal_kernel_error(
+                    "[M10.spawn] the package over its approved memory has no audit record",
+                );
+            }
+            MEMORY_AUDITED.store(true, Ordering::Relaxed);
+            kernel_log_fmt(format_args!(
+                "[M10.spawn] memory refusal audited actor={pid} app={package_app:#x}
+"
+            ));
+            0
+        }
+        #[cfg(feature = "m10-spawn-package-self-test")]
         SPAWN_PROBE_CHECK_PACKAGES_DONE => {
             let every_step = SpawnProbeStep::PACKAGE_STEPS
                 .iter()
@@ -141,6 +169,7 @@ fn lane_check(pid: u64, check: u64, arg: u64) -> u64 {
             if STEPS.load(Ordering::Relaxed) != every_step
                 || !REFUSAL_AUDITED.load(Ordering::Relaxed)
                 || DAMAGED_AUDITED.load(Ordering::Relaxed) != 2
+                || !MEMORY_AUDITED.load(Ordering::Relaxed)
             {
                 fatal_kernel_error("[M10.spawn] the probe finished before every package step");
             }

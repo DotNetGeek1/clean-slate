@@ -269,6 +269,7 @@ fn run_object_service(bootstrap: &mut StorageServiceBootstrap) -> Result<u64, u6
             |object, mode, count| {
                 record_access(role_handle, request.request_id, object, mode, count)
             },
+            |change| record_app(role_handle, request.request_id, change),
         );
         let payload = read.as_deref().unwrap_or(&[]);
         object_service_complete_or_abandon(role_handle, request.request_id, status, payload)?;
@@ -295,6 +296,31 @@ fn record_access(
             object,
             u64::from(mode.as_u8()),
             count,
+        ],
+    );
+}
+
+/// Reports an install or a removal in the apps folder to the kernel (#561,
+/// `OBJECT_SUBOP_RECORD_APP`), before the request completes. The kernel decodes the record's
+/// bytes itself and writes the audit records; a refused report changes nothing for the client.
+fn record_app(role_handle: u64, request_id: u64, change: &clean_slate_store::access::AppChange) {
+    use clean_slate_native_abi::apps::{
+        APP_RECORD_INSTALLED, APP_RECORD_REMOVED, OBJECT_SUBOP_RECORD_APP,
+    };
+    let kind = if change.removed {
+        APP_RECORD_REMOVED
+    } else {
+        APP_RECORD_INSTALLED
+    };
+    let _ = raw_syscall(
+        SYSCALL_NR_CAP_OBJECT,
+        [
+            OBJECT_SUBOP_RECORD_APP,
+            role_handle,
+            request_id,
+            change.object,
+            kind,
+            change.record.as_ptr() as u64,
         ],
     );
 }

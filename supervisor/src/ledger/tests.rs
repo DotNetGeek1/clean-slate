@@ -878,10 +878,11 @@ fn a_paste_block_round_trips_and_junk_is_refused() {
     assert!(!empty.decode_pastes(&pastes));
 }
 
-/// #478: a version 3 (and, #525, 4) header holds the unfiled count at 48; a version 1 or 2
-/// header (#507) must leave 48..64 zero, as those versions did, and still decodes with none.
+/// #478: a version 3 (and, #525, 4, and #561, 5) header holds the unfiled count at 48; a
+/// version 1 or 2 header (#507) must leave 48..64 zero, as those versions did, and still
+/// decodes with none.
 #[test]
-fn version_1_2_3_and_4_headers_decode_and_others_do_not() {
+fn version_1_to_5_headers_decode_and_others_do_not() {
     let header = LedgerHeader {
         segment: 1,
         records: 3,
@@ -892,12 +893,12 @@ fn version_1_2_3_and_4_headers_decode_and_others_do_not() {
     };
     let mut bytes = header.encode();
     assert_eq!(LedgerHeader::version(&bytes), Some(LEDGER_INDEX_VERSION));
-    assert_eq!(LEDGER_INDEX_VERSION, 4);
+    assert_eq!(LEDGER_INDEX_VERSION, 5);
     assert_eq!(LedgerHeader::decode(&bytes), Some(header));
     bytes[56] = 1;
     assert_eq!(LedgerHeader::decode(&bytes), None, "56..64 stay zero");
     bytes[56] = 0;
-    // #525: version 3 has the same header as version 4.
+    // #525, #561: versions 3 and 4 have the same header as version 5.
     bytes[8] = LEDGER_INDEX_VERSION_3 as u8;
     assert_eq!(LedgerHeader::version(&bytes), Some(LEDGER_INDEX_VERSION_3));
     assert_eq!(LedgerHeader::decode(&bytes), Some(header));
@@ -916,13 +917,13 @@ fn version_1_2_3_and_4_headers_decode_and_others_do_not() {
         bytes[8] = version as u8;
         assert_eq!(LedgerHeader::decode(&bytes), Some(old), "version {version}");
     }
-    for version in [0, 5] {
+    for version in [0, 6] {
         bytes[8] = version;
         assert_eq!(LedgerHeader::version(&bytes), None);
         assert_eq!(LedgerHeader::decode(&bytes), None);
     }
     assert_eq!(ledger_slot_bytes(1), LEDGER_APP_BLOCK_BYTES);
-    for version in [2, 3, 4] {
+    for version in [2, 3, 4, 5] {
         assert_eq!(
             ledger_slot_bytes(version),
             LEDGER_APP_BLOCK_BYTES + LEDGER_PASTE_BLOCK_BYTES
@@ -951,4 +952,148 @@ fn a_paste_entry_with_a_tag_the_index_never_writes_is_refused() {
     let mut on_a_row = pastes;
     put(&mut on_a_row, PASTES_AT, SHELL);
     assert!(!back.decode_pastes(&on_a_row));
+}
+
+// --- installed programs' names (#561) ---
+
+/// The records the kernel writes when the shell `actor` installs (or removes) `name` as
+/// `program`: the head and the name records (`clean_slate_native_abi::apps::app_audit_words`).
+pub(crate) fn app_records(
+    actor: u64,
+    row: u64,
+    name: &[u8],
+    program: u16,
+    removed: bool,
+) -> Vec<[u8; 64]> {
+    use clean_slate_native_abi::apps::{app_audit_words, InstallRecord};
+    let record =
+        InstallRecord::new(name, program, [1, 0, 0], 1 << 1, 1 << 1, 64, [0xC5; 32]).unwrap();
+    let (words, count) = app_audit_words(&record, removed);
+    words[..count]
+        .iter()
+        .map(|&(phase, resource, detail, count)| {
+            let mut event = AccessRecord::new(
+                HolderId(actor),
+                row,
+                ResourceClass::PersistentObject,
+                resource,
+                Rights::WRITE,
+                phase,
+            )
+            .with_detail(detail)
+            .with_count(count)
+            .into_event();
+            // In their own ring lane, as the kernel writes them (#561 review M3).
+            event.flags = clean_slate_capability::AUDIT_FLAG_INSTALL;
+            bytes_of(&event)
+        })
+        .collect()
+}
+
+/// #561: an installed program's summary goes by the name its install record gave, also one
+/// that began before the name was learned; nothing of the install is filed as a file access.
+#[test]
+fn an_installed_program_is_named_from_its_install_record() {
+    use clean_slate_native_abi::spawn::app_with_program;
+    let greeter = app_with_program(SHELL, 0x8000);
+    let mut index = LedgerIndex::new();
+    // Activity before the install record was read (a chain that lost it, say): no name.
+    index.apply(&net_refusal(greeter, tcp(9, 1), 1), 0, 1);
+    assert_eq!(index.app(greeter).unwrap().program_name(), b"");
+    for event in app_records(12, SHELL, b"greeter", 0x8000, false) {
+        index.apply(&event, 0, 1);
+    }
+    assert_eq!(
+        index.installed_names().name_of(0x8000),
+        Some(&b"greeter"[..])
+    );
+    assert!(index.take_names_dirty());
+    let summary = index.app(greeter).unwrap();
+    assert_eq!(summary.program_name(), b"greeter");
+    assert!(!summary.is_closed());
+    // The install's records are no file of the shell's.
+    assert!(index.app(SHELL).is_none());
+    // Later activity goes to the same summary, and a new row's summary is named at once.
+    index.apply(&net_refusal(greeter, tcp(9, 2), 2), 0, 1);
+    assert_eq!(index.app(greeter).unwrap().refusals().len(), 2);
+    let under_monitor = app_with_program(MONITOR, 0x8000);
+    index.apply(&net_refusal(under_monitor, tcp(9, 3), 3), 0, 1);
+    assert_eq!(index.app(under_monitor).unwrap().program_name(), b"greeter");
+    assert_eq!(index.apps().iter().filter(|s| s.is_closed()).count(), 0);
+}
+
+/// #561: a name is learned only whole, in order, from one actor, and only when it is an
+/// installable name no built-in has; anything else names nothing.
+#[test]
+fn a_cut_forged_or_reserved_name_names_nothing() {
+    let learned = |events: &[[u8; 64]]| {
+        let mut index = LedgerIndex::new();
+        for event in events {
+            index.apply(event, 0, 1);
+        }
+        index.installed_names().name_of(0x8001).map(<[u8]>::to_vec)
+    };
+    let long = b"a-name-of-twenty-six-bytes";
+    let records = app_records(12, SHELL, long, 0x8001, false);
+    assert_eq!(records.len(), 3);
+    assert_eq!(learned(&records), Some(long.to_vec()));
+    // The second part lost: another record in between ends it.
+    let mut cut = records.clone();
+    cut.insert(2, file(SHELL, HOME_FILE, FileAccess::Read, 1, 0));
+    assert_eq!(learned(&cut), None);
+    // A part out of order, or from another actor.
+    let mut swapped = records.clone();
+    swapped.swap(1, 2);
+    assert_eq!(learned(&swapped), None);
+    let mut other_actor = records.clone();
+    other_actor[2] = app_records(13, SHELL, long, 0x8001, false)[2];
+    assert_eq!(learned(&other_actor), None);
+    // A built-in's name, in any case, in records written past the kernel's checks.
+    let mut forged = app_records(12, SHELL, b"Hellx", 0x8001, false);
+    forged[1][offset_of!(AuditEvent, resource_id) + 4] = b'o';
+    assert_eq!(learned(&forged), None);
+}
+
+/// #561: a removal marks the program removed; the name installed again under a new number
+/// names the new program, and the old summary keeps its own name; a record naming a number
+/// otherwise closes the summary under the old name, as #525 does for a renamed program.
+#[test]
+fn removals_reinstalls_and_renamed_numbers() {
+    use clean_slate_native_abi::spawn::app_with_program;
+    let first = app_with_program(SHELL, 0x8000);
+    let second = app_with_program(SHELL, 0x8001);
+    let mut index = LedgerIndex::new();
+    let apply = |index: &mut LedgerIndex, events: Vec<[u8; 64]>| {
+        for event in events {
+            index.apply(&event, 0, 1);
+        }
+    };
+    apply(
+        &mut index,
+        app_records(12, SHELL, b"greeter", 0x8000, false),
+    );
+    index.apply(&net_refusal(first, tcp(9, 1), 1), 0, 1);
+    apply(&mut index, app_records(12, SHELL, b"greeter", 0x8000, true));
+    assert!(index.installed_names().is_removed(0x8000));
+    apply(
+        &mut index,
+        app_records(12, SHELL, b"greeter", 0x8001, false),
+    );
+    index.apply(&net_refusal(second, tcp(9, 2), 2), 0, 1);
+    assert_eq!(index.app(first).unwrap().program_name(), b"greeter");
+    assert_eq!(index.app(second).unwrap().program_name(), b"greeter");
+    assert_ne!(first, second, "the ids tell them apart");
+
+    apply(
+        &mut index,
+        app_records(12, SHELL, b"renamed", 0x8001, false),
+    );
+    assert!(index.app(second).is_none(), "closed under the old name");
+    index.apply(&net_refusal(second, tcp(9, 3), 3), 0, 1);
+    assert_eq!(index.app(second).unwrap().program_name(), b"renamed");
+    let closed = index.apps().iter().find(|s| s.is_closed()).unwrap();
+    assert_eq!(
+        (closed.app, closed.program_name()),
+        (second, &b"greeter"[..])
+    );
 }
