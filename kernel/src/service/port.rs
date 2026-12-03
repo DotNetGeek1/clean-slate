@@ -234,7 +234,8 @@ pub(crate) fn register_port(
     without_interrupts(|| {
         let is_live = server != HolderId::KERNEL
             && live_instance_generation_for_pid(server.0) == Some(server_generation);
-        // Generation 0 is never live, so the engine keeps its check order and reports it last.
+        // Generation 0 is never live, so the engine keeps its check order: the argument checks,
+        // then `ServerNotLive`, then the pool (#569).
         let generation = if is_live {
             u64::from(server_generation.0)
         } else {

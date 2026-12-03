@@ -94,7 +94,8 @@ pub const PORT_MAX_CONNECTIONS: usize = 16;
 /// `max_connections` from it when it is registered, and a registration the pool cannot cover
 /// is refused, so a port's clients never find the pool spent by another port's: the kernel's
 /// ports (compositor 8, console 16, launcher 4, ledger 4) take all 32. A connect is refused
-/// when it would take a slot another live port has not used of its reservation.
+/// when it would take a slot another live port has not used of its reservation, and a port's
+/// quota counts the connections a gone server of the same resource left until they are dropped.
 pub const PORT_CONNECTION_POOL: usize = 32;
 pub const PORT_MAX_OUTSTANDING_PER_CONNECTION: usize = 16;
 

@@ -596,6 +596,158 @@ fn connections_left_by_a_gone_server_count_against_its_own_resource() {
     w.core.check_invariants().unwrap();
 }
 
+/// #569: a registration cannot claim a retired slot, nor one a gone server's connections still
+/// hold for a resource no live port serves.
+#[test]
+fn a_registration_cannot_claim_retired_or_orphaned_slots() {
+    let mut core = PortCore::<1, 2, u32>::new();
+    core.set_connection_generation_for_test(0, u32::MAX);
+    assert_eq!(
+        core.register(RESOURCE, SERVER.holder, 11, params(2, 2, 4, 2, 2)),
+        Err(RegistrationError::PoolFull),
+        "one of the two slots is retired"
+    );
+    assert!(core
+        .register(RESOURCE, SERVER.holder, 11, params(1, 1, 4, 2, 2))
+        .is_ok());
+
+    let mut w = World::new(params(5, 5, 4, 2, 2));
+    for _ in 0..5 {
+        w.connect(A);
+    }
+    w.exit(SERVER);
+    let other = ResourceRef::graphics(8, 1);
+    assert_eq!(
+        w.core
+            .register(other, C.holder, C.generation, params(4, 4, 4, 2, 2)),
+        Err(RegistrationError::PoolFull),
+        "five slots still hold the gone server's connections"
+    );
+    assert!(w
+        .core
+        .register(other, C.holder, C.generation, params(3, 3, 4, 2, 2))
+        .is_ok());
+    // The same resource's next server takes its leftovers against its own quota.
+    assert!(w
+        .core
+        .register(RESOURCE, SERVER.holder, 12, params(5, 5, 4, 2, 2))
+        .is_ok());
+    w.core.check_invariants().unwrap();
+}
+
+/// #569 property: two ports on one pool, clients connecting, closing and taking their ends,
+/// servers taking notices, exiting and coming back. A connect to a live port whose resource
+/// holds fewer connections than its quota always succeeds, a server's next instance can always
+/// register again with the same quota, and every live port can still reach its quota.
+#[test]
+fn random_pool_sequences_keep_every_port_able_to_reach_its_quota() {
+    for seed in [3, 11, 99, 2024, 0xfeed] {
+        run_pool_property(seed, 600);
+    }
+}
+
+fn run_pool_property(seed: u64, steps: usize) {
+    const RESOURCES: [ResourceRef; 2] = [ResourceRef::graphics(7, 1), ResourceRef::graphics(8, 1)];
+    const QUOTAS: [u16; 2] = [5, 3];
+    let mut rng = Lcg(seed);
+    let mut core = Box::new(PortCore::<2, 8, u32>::new());
+    let mut table = Box::new(CapabilityTable::<1024>::new());
+    let mut effects = Effects::new();
+    let mut servers = [caller(1, 1), caller(2, 1)];
+    let mut serves = [0u64; 2];
+    let mut live = [true; 2];
+    for port in 0..2 {
+        core.register(
+            RESOURCES[port],
+            servers[port].holder,
+            servers[port].generation,
+            params(QUOTAS[port], 1, 4, 2, 2),
+        )
+        .unwrap();
+        serves[port] = table
+            .grant(
+                servers[port].holder,
+                RESOURCES[port],
+                Rights::GFX_SERVE,
+                Provenance::root(servers[port].holder),
+            )
+            .unwrap()
+            .encode();
+    }
+    let mut open: Vec<(Caller, ConnectionId)> = Vec::new();
+    let mut next_pid = 100;
+    for step in 0..steps {
+        let port = rng.below(2);
+        match rng.below(6) {
+            0 | 1 => {
+                let who = caller(next_pid, 1);
+                next_pid += 1;
+                let cap = table
+                    .grant(
+                        who.holder,
+                        RESOURCES[port],
+                        Rights::GFX_CONNECT,
+                        Provenance::root(who.holder),
+                    )
+                    .unwrap()
+                    .encode();
+                let below = core.held_for_test(RESOURCES[port]) < usize::from(QUOTAS[port]);
+                let result = core.connect(&table, who, cap, GRAPHICS, RESOURCES[port].id);
+                if live[port] && below {
+                    assert!(
+                        result.is_ok(),
+                        "seed {seed} step {step}: port {port} under quota refused {result:?}"
+                    );
+                }
+                if let Ok(id) = result {
+                    open.push((who, id));
+                }
+            }
+            2 if !open.is_empty() => {
+                let (who, id) = open.swap_remove(rng.below(open.len()));
+                // An open connection closes; a ended one is taken by its client.
+                if core
+                    .close(&mut table, who, id.encode(), 0, &mut effects)
+                    .is_err()
+                {
+                    let _ = core.recv_event(&mut table, who, id.encode(), &mut effects);
+                }
+            }
+            3 if live[port] => {
+                let _ = core.recv(&table, servers[port], serves[port], &mut effects);
+            }
+            4 if live[port] => {
+                core.on_holder_exit(
+                    &mut table,
+                    servers[port].holder,
+                    servers[port].generation,
+                    &mut effects,
+                );
+                live[port] = false;
+            }
+            5 if !live[port] => {
+                servers[port] = caller(servers[port].holder.0, servers[port].generation + 1);
+                assert_eq!(
+                    core.register(
+                        RESOURCES[port],
+                        servers[port].holder,
+                        servers[port].generation,
+                        params(QUOTAS[port], 1, 4, 2, 2),
+                    )
+                    .map(|_| ()),
+                    Ok(()),
+                    "seed {seed} step {step}: port {port} could not come back"
+                );
+                live[port] = true;
+            }
+            _ => {}
+        }
+        effects.clear();
+        core.check_invariants()
+            .unwrap_or_else(|e| panic!("seed {seed} step {step}: {e}"));
+    }
+}
+
 /// #569 acceptance: with the console port's clients at its whole quota (16), the file picker
 /// connects to the compositor and a ledger reader to the ledger, on the kernel's four ports
 /// and its pool.
