@@ -27,6 +27,9 @@
 
 use alloc::vec::Vec;
 use clean_slate_block::BlockDevice;
+use clean_slate_native_abi::apps::{
+    app_of_record_file, InstallRecord, APPS_DIRECTORY_ID, INSTALL_RECORD_BYTES,
+};
 use clean_slate_native_abi::directory::{is_folder_directory, is_tree_id, FOLDER_DIRECTORIES};
 use clean_slate_native_abi::object::{
     decode_rename, FileAccess, FolderRecord, FOLDER_RECORD_BYTES, OBJECT_OP_CREATE_FILE,
@@ -265,6 +268,76 @@ fn replaced_file<D: BlockDevice>(
         .then_some(victim.id)
 }
 
+/// An install or a removal a request through the apps folder's capability makes (#561): the
+/// `NAME.app` file's store id and the install record's bytes, which the service reports to
+/// the kernel (`clean_slate_native_abi::apps::OBJECT_SUBOP_RECORD_APP`) once the request is
+/// served. The kernel decodes the bytes again itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AppChange {
+    pub object: u64,
+    pub removed: bool,
+    pub record: [u8; INSTALL_RECORD_BYTES],
+}
+
+/// The install or removal `request` would make, worked out before it is served (#561), as
+/// [`accesses_of`] is:
+///
+/// - an install: a `WRITE` of a file `NAME.app` in the apps folder, or a `WRITE_AT` at offset
+///   0 of one no longer than a record, whose bytes are a whole install record
+///   ([`InstallRecord::decode`]) for `NAME`; that write completes the record;
+/// - a removal: a `REMOVE` of a file `NAME.app` from the apps folder whose bytes are a whole
+///   install record for `NAME` (the number and grants of the record removed).
+///
+/// `None` for anything else, an empty or damaged record included: that installed nothing.
+pub fn app_change_of<D: BlockDevice>(
+    store: &ObjectStore<D>,
+    request: &ObjectServiceRequest,
+    payload: &[u8],
+) -> Option<AppChange> {
+    if request.directory != APPS_DIRECTORY_ID {
+        return None;
+    }
+    let root = resolve_folder_directory(store, APPS_DIRECTORY_ID)?;
+    let record_of = |name: &[u8], bytes: &[u8]| {
+        let record = InstallRecord::decode(bytes).ok()?;
+        (app_of_record_file(name) == Some(record.name())).then_some(record.encode())
+    };
+    match request.op {
+        OBJECT_OP_WRITE | OBJECT_OP_WRITE_AT => {
+            let file = store
+                .list(root)
+                .ok()?
+                .into_iter()
+                .find(|child| child.id == request.object_id)?;
+            let whole = request.op == OBJECT_OP_WRITE
+                || (request.offset == 0 && file.len <= INSTALL_RECORD_BYTES);
+            if file.kind != crate::ObjectKind::File || !whole {
+                return None;
+            }
+            Some(AppChange {
+                object: file.id,
+                removed: false,
+                record: record_of(file.name.as_bytes(), payload)?,
+            })
+        }
+        OBJECT_OP_REMOVE => {
+            let target = ledgered_target(store, request).filter(|target| *target == root)?;
+            let name = core::str::from_utf8(payload).ok()?;
+            let file = store.lookup(target, name).ok()?;
+            if file.kind != crate::ObjectKind::File {
+                return None;
+            }
+            let bytes = store.read_object_by_id(file.id).ok()?;
+            Some(AppChange {
+                object: file.id,
+                removed: true,
+                record: record_of(name.as_bytes(), &bytes)?,
+            })
+        }
+        _ => None,
+    }
+}
+
 /// The access a folder create made (#509), once it is served: a [`FileAccess::Create`] of the
 /// new child, whose id is in the completion's record, when the folder is ledgered.
 pub fn created_access<D: BlockDevice>(
@@ -309,6 +382,8 @@ mod tests {
         ledger: AccessLedger,
         reported: Vec<(u64, u64, FileAccess)>,
         counts: Vec<u64>,
+        /// #561: the installs and removals reported.
+        apps: Vec<AppChange>,
         now_ms: u64,
     }
 
@@ -322,6 +397,7 @@ mod tests {
                 ledger: AccessLedger::new(),
                 reported: Vec::new(),
                 counts: Vec::new(),
+                apps: Vec::new(),
                 now_ms: 0,
             }
         }
@@ -348,6 +424,7 @@ mod tests {
             };
             let reported = &mut self.reported;
             let counts = &mut self.counts;
+            let apps = &mut self.apps;
             serve_recorded(
                 &mut self.store,
                 &mut self.ledger,
@@ -359,6 +436,7 @@ mod tests {
                     reported.push((app, object, mode));
                     counts.push(count);
                 },
+                |change| apps.push(*change),
             )
         }
 
@@ -694,5 +772,73 @@ mod tests {
             Noted::Repeat(2)
         );
         assert_eq!(ledger.lost(), 1);
+    }
+
+    /// #561: the write that completes `NAME.app` with a record for `NAME` reports an install,
+    /// and the removal of such a file reports a removal with the record removed; nothing else
+    /// does: an empty claim, a record for another name, a partial write, a file outside the
+    /// apps folder, or a failed request.
+    #[test]
+    fn installs_and_removals_in_the_apps_folder_are_reported_with_their_record() {
+        const APPS: u64 = APPS_DIRECTORY_ID;
+        let record = InstallRecord::new(b"greeter", 0x8000, [1, 2, 3], 1 << 1, 1 << 1, 9, [5; 32])
+            .unwrap()
+            .encode();
+        let mut h = Harness::new();
+        let claim = h.create(SHELL, APPS, APPS, b"greeter.app");
+        let other = h.create(SHELL, APPS, APPS, b"other.app");
+        let package = h.create(SHELL, APPS, APPS, b"greeter.csapp");
+        let in_home = h.create(SHELL, HOME, HOME, b"greeter.app");
+        assert!(h.apps.is_empty(), "a claim is not an install");
+        // Not a whole record, a record for another name, the package, a home file.
+        for (directory, object, offset, bytes) in [
+            (APPS, claim, 0, &record[..64]),
+            (APPS, claim, 64, &record[..64]),
+            (APPS, other, 0, &record[..]),
+            (APPS, package, 0, &record[..]),
+            (HOME, in_home, 0, &record[..]),
+        ] {
+            let status = h
+                .run(SHELL, directory, OBJECT_OP_WRITE_AT, object, offset, bytes)
+                .0;
+            assert_eq!(status, OBJECT_STATUS_OK);
+        }
+        assert!(h.apps.is_empty(), "{:?}", h.apps);
+        // The claim now holds 128 bytes; a fresh claim is written whole.
+        h.run(SHELL, APPS, OBJECT_OP_TRUNCATE, claim, 0, &[]);
+        let (status, _) = h.run(SHELL, APPS, OBJECT_OP_WRITE_AT, claim, 0, &record);
+        assert_eq!(status, OBJECT_STATUS_OK);
+        assert_eq!(
+            h.apps,
+            [AppChange {
+                object: claim,
+                removed: false,
+                record
+            }]
+        );
+        // A write past a record's length is no record: the file is longer than one.
+        h.run(SHELL, APPS, OBJECT_OP_WRITE_AT, claim, 128, b"x");
+        h.run(SHELL, APPS, OBJECT_OP_WRITE_AT, claim, 0, &record);
+        assert_eq!(h.apps.len(), 1);
+        h.run(SHELL, APPS, OBJECT_OP_TRUNCATE, claim, 128, &[]);
+        h.status(SHELL, OBJECT_OP_COMMIT, APPS, &[]);
+
+        // Removing the record reports its number; removing a damaged one reports nothing.
+        let (status, _) = h.run(SHELL, APPS, OBJECT_OP_REMOVE, APPS, 0, b"greeter.app");
+        assert_eq!(status, OBJECT_STATUS_OK);
+        assert_eq!(
+            h.apps[1],
+            AppChange {
+                object: claim,
+                removed: true,
+                record
+            }
+        );
+        h.run(SHELL, APPS, OBJECT_OP_REMOVE, APPS, 0, b"other.app");
+        h.run(SHELL, APPS, OBJECT_OP_REMOVE, APPS, 0, b"greeter.csapp");
+        // A removal that fails reports nothing.
+        let (status, _) = h.run(SHELL, APPS, OBJECT_OP_REMOVE, APPS, 0, b"greeter.app");
+        assert_eq!(status, OBJECT_STATUS_NOT_FOUND);
+        assert_eq!(h.apps.len(), 2);
     }
 }

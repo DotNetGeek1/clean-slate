@@ -21,7 +21,7 @@ use clean_slate_service_fixtures::{
     OBJECT_STATUS_OK, OBJECT_STATUS_STALE, OBJECT_STATUS_STORE_ERROR, OBJECT_STATUS_TOO_LARGE,
 };
 
-use crate::access::{accesses_of, created_access, AccessLedger, Noted};
+use crate::access::{accesses_of, app_change_of, created_access, AccessLedger, AppChange, Noted};
 use crate::{ObjectKind, ObjectStore, StoreError, ROOT_FOLDER_ID};
 use clean_slate_native_abi::apps::{APPS_DIRECTORY_ID, APPS_MAX_BYTES, APPS_MAX_OBJECTS};
 use clean_slate_native_abi::directory::{
@@ -610,7 +610,10 @@ pub fn serve<D: BlockDevice>(
 /// `OBJECT_STATUS_OK` is counted in `ledger` at monotonic time `now_ms`, and `report` is
 /// called with the count to report for every (app, object, mode) the ledger had not seen (1)
 /// and (#410) for one whose repeats are due ([`Noted::Report`]); the service reports them to
-/// the kernel. A refused or failed request touched nothing, so it records nothing.
+/// the kernel. A refused or failed request touched nothing, so it records nothing. After them,
+/// `report_app` is called with the install or removal the request made (#561,
+/// [`app_change_of`]), which the service reports to the kernel too.
+#[allow(clippy::too_many_arguments)]
 pub fn serve_recorded<D: BlockDevice>(
     store: &mut ObjectStore<D>,
     ledger: &mut AccessLedger,
@@ -619,8 +622,10 @@ pub fn serve_recorded<D: BlockDevice>(
     budget: u64,
     now_ms: u64,
     mut report: impl FnMut(u64, FileAccess, u64),
+    mut report_app: impl FnMut(&AppChange),
 ) -> (u64, Option<Vec<u8>>) {
     let mut accesses = accesses_of(store, request, payload);
+    let app_change = app_change_of(store, request, payload);
     let served = serve(store, request, payload, budget);
     if served.0 == OBJECT_STATUS_OK {
         accesses.extend(created_access(store, request, served.1.as_deref()));
@@ -630,6 +635,9 @@ pub fn serve_recorded<D: BlockDevice>(
                 Noted::Report(count) => report(object, mode, count),
                 Noted::Repeat(_) | Noted::Lost => {}
             }
+        }
+        if let Some(change) = app_change {
+            report_app(&change);
         }
     }
     served

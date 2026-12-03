@@ -8,6 +8,7 @@ use clean_slate_capability::{
     AccessRecord, AuditEvent, AuditKind, CapabilityError, CapabilityHandle, CapabilityRecord,
     CapabilityState, CapabilityTable, HolderId, Provenance, ResourceClass, ResourceRef, Rights,
 };
+use clean_slate_native_abi::apps;
 use clean_slate_native_abi::directory;
 use clean_slate_native_abi::object::{
     folder_op_writes, is_folder_op, FileAccess, FolderRecord, FOLDER_RECORD_BYTES,
@@ -400,6 +401,36 @@ impl ObjectRequestQueue {
         (directory::is_folder_directory(slot.directory)
             && folder_access_fits(slot.op, slot.object_id, slot.directory, object, mode))
         .then_some(facts)
+    }
+
+    /// #561: whether the storage service may report that the in-service request
+    /// `request_id` installed (a write of store file `object`) or removed (a removal of
+    /// store file `object`) an app, and the facts the records carry. Only a request through
+    /// the apps folder's capability qualifies.
+    pub fn app_record_facts(
+        &self,
+        request_id: u64,
+        object: u64,
+        removed: bool,
+    ) -> Option<AccessFacts> {
+        let slot = self
+            .slots
+            .iter()
+            .find(|slot| slot.request_id == request_id && slot.state == SlotState::InService)?;
+        let fits = if removed {
+            slot.op == OBJECT_OP_REMOVE
+        } else {
+            matches!(slot.op, OBJECT_OP_WRITE | OBJECT_OP_WRITE_AT) && slot.object_id == object
+        };
+        (slot.directory == clean_slate_native_abi::apps::APPS_DIRECTORY_ID
+            && !slot.unledgered
+            && directory::is_tree_id(object)
+            && fits)
+            .then_some(AccessFacts {
+                client: slot.client,
+                app: slot.app,
+                directory: slot.directory,
+            })
     }
 
     /// Polls `client`'s request `request_id`. A request of the kernel's package loader is not
@@ -1563,6 +1594,7 @@ pub(crate) fn handle_syscall(frame: &mut SyscallContext) {
         OBJECT_SUBOP_CLAIM_BOOTSTRAP_GRANT => handle_claim_bootstrap_grant(frame),
         OBJECT_SUBOP_RECORD_ACCESS => handle_record_access(frame),
         OBJECT_SUBOP_PICK => handle_pick(frame),
+        apps::OBJECT_SUBOP_RECORD_APP => handle_record_app(frame),
         _ => frame.rax = SYSCALL_ENOSYS,
     }
 }
@@ -2217,6 +2249,83 @@ fn handle_record_access(frame: &mut SyscallContext) {
     frame.rax = 0;
 }
 
+/// `OBJECT_SUBOP_RECORD_APP` (#561): the storage service reports that the request it is
+/// serving installed or removed an app (`clean_slate_native_abi::apps`). The kernel checks
+/// the request is one through the apps folder's capability that writes (install) or removes
+/// (remove) file `r10` ([`ObjectRequestQueue::app_record_facts`]), copies the record's bytes
+/// from the service, decodes them itself, and writes the records ([`app_audit_events`]),
+/// charged to the client with the app it attested at submit. Only `Grant::AppInstaller`
+/// gives a capability on the apps folder, so no other process can cause one.
+fn handle_record_app(frame: &mut SyscallContext) {
+    let holder = match current_holder() {
+        Ok(holder) => holder,
+        Err(_) => {
+            frame.rax = SYSCALL_EACCES;
+            return;
+        }
+    };
+    if let Err(error) = authorize_service_role(frame.rsi) {
+        log_deny(holder, OBJECT_SERVICE_ROLE_ID, 0, error);
+        frame.rax = error.syscall_status();
+        return;
+    }
+    let removed = match frame.r8 {
+        apps::APP_RECORD_INSTALLED => false,
+        apps::APP_RECORD_REMOVED => true,
+        _ => {
+            frame.rax = SYSCALL_EINVAL;
+            return;
+        }
+    };
+    let mut bytes = [0u8; apps::INSTALL_RECORD_BYTES];
+    let copied = validate_user_pointer_range(frame.r9, bytes.len() as u64).is_ok()
+        && copy_from_user(&mut bytes, frame.r9).is_ok();
+    let record = apps::InstallRecord::decode(&bytes)
+        .ok()
+        .filter(|record| copied && !apps::reserved_app_name(record.name()));
+    let facts = queue_mut().app_record_facts(frame.rdx, frame.r10, removed);
+    let (Some(record), Some(facts)) = (record, facts) else {
+        frame.rax = SYSCALL_EINVAL;
+        return;
+    };
+    let (events, count) = app_audit_events(facts, &record, removed);
+    for event in &events[..count] {
+        super::audit::record(*event);
+    }
+    frame.rax = 0;
+}
+
+/// The audit records of an install or removal of `record` (#561): access records of class
+/// `PersistentObject` charged to the client, in the phases and words
+/// `clean_slate_native_abi::apps::app_audit_words` gives, recorded one after another.
+fn app_audit_events(
+    facts: AccessFacts,
+    record: &apps::InstallRecord,
+    removed: bool,
+) -> ([AuditEvent; apps::APP_AUDIT_MAX_RECORDS], usize) {
+    let (words, count) = apps::app_audit_words(record, removed);
+    let mut events = [AuditEvent::new(
+        AuditKind::Access,
+        facts.client,
+        ResourceRef::object(0),
+        Rights::WRITE,
+    ); apps::APP_AUDIT_MAX_RECORDS];
+    for (event, (phase, resource, detail, words_count)) in events.iter_mut().zip(words) {
+        *event = AccessRecord::new(
+            facts.client,
+            facts.app,
+            ResourceClass::PersistentObject,
+            resource,
+            Rights::WRITE,
+            phase,
+        )
+        .with_detail(detail)
+        .with_count(words_count)
+        .into_event();
+    }
+    (events, count)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2351,6 +2460,72 @@ mod tests {
         assert_eq!(plain_request.request_id, plain);
         assert_eq!(plain_request.directory, OBJECT_NO_DIRECTORY);
         assert_eq!(queue.access_facts(plain, 9, FileAccess::Read), None);
+    }
+
+    /// #561: an install or removal is reported only for a request through the apps folder's
+    /// capability that writes the record file (install) or removes one (remove), and is
+    /// written as an install's head and name records charged to the client.
+    #[test]
+    fn app_records_fit_only_an_apps_folder_write_or_removal() {
+        let apps_folder = apps::APPS_DIRECTORY_ID;
+        let home = directory::HOME_DIRECTORY_ID;
+        let file = directory::FOLDER_ID_BASE + 20;
+        let client = HolderId(3);
+        let mut queue = ObjectRequestQueue::new();
+        let write = queue
+            .submit_native_at(client, OBJECT_OP_WRITE_AT, file, 0, 0, &[0; 8])
+            .unwrap();
+        queue.set_origin(write, 0x5401, apps_folder);
+        let remove = queue
+            .submit_native_at(client, OBJECT_OP_REMOVE, apps_folder, 0, 0, b"x.app")
+            .unwrap();
+        queue.set_origin(remove, 0x5401, apps_folder);
+        let in_home = queue
+            .submit_native_at(client, OBJECT_OP_WRITE_AT, file, 0, 0, &[0; 8])
+            .unwrap();
+        queue.set_origin(in_home, 0x5401, home);
+        // Not in service yet.
+        assert_eq!(queue.app_record_facts(write, file, false), None);
+        for _ in 0..3 {
+            queue.service_next().unwrap();
+        }
+        let facts = AccessFacts {
+            client,
+            app: 0x5401,
+            directory: apps_folder,
+        };
+        assert_eq!(queue.app_record_facts(write, file, false), Some(facts));
+        // A write is no removal, and names its own file only.
+        assert_eq!(queue.app_record_facts(write, file, true), None);
+        assert_eq!(queue.app_record_facts(write, file + 1, false), None);
+        assert_eq!(queue.app_record_facts(remove, file, true), Some(facts));
+        assert_eq!(queue.app_record_facts(remove, file, false), None);
+        // Never a fixed id, and never through another folder's capability.
+        assert_eq!(queue.app_record_facts(remove, apps_folder, true), None);
+        assert_eq!(queue.app_record_facts(in_home, file, false), None);
+
+        let record =
+            apps::InstallRecord::new(b"greeter", 0x8001, [1, 2, 3], 1 << 1, 1 << 1, 100, [7; 32])
+                .unwrap();
+        let (events, count) = app_audit_events(facts, &record, false);
+        assert_eq!(count, 2);
+        let head = AccessRecord::from_event(&events[0]).unwrap();
+        assert_eq!((head.actor, head.app), (client, 0x5401));
+        assert_eq!(head.class, ResourceClass::PersistentObject);
+        assert_eq!(
+            apps::AppAudit::from_head(head.phase, head.resource_id, head.detail, head.count),
+            Some(apps::AppAudit::of(&record, false))
+        );
+        let name = AccessRecord::from_event(&events[1]).unwrap();
+        assert_eq!(name.phase, apps::APP_AUDIT_PHASE_NAME);
+        assert_eq!(
+            &apps::app_audit_name_chunk(name.resource_id, name.detail)[..7],
+            b"greeter"
+        );
+        // Charged to the client's ledger budget, like its file accesses.
+        assert!(events[..count]
+            .iter()
+            .all(|event| event.is_ledger_record() && event.actor == client));
     }
 
     /// #464: an app's access to its own state directory is never a user-file access: the
