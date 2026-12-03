@@ -30,6 +30,8 @@ clean-slate-ui = { path = "../ui", default-features = false, features = ["font-1
 
 [dev-dependencies]
 clean-slate-runtime = { path = "../runtime", features = ["fake"] }
+# tests/picked_store.rs lists a picked file's capability as the kernel does (#460).
+clean-slate-capability = { path = "../capability" }
 
 [lints]
 workspace = true
