@@ -1,9 +1,9 @@
 //! The app's compositor session, sans IO, with the syscalls behind [`Host`] and storage
 //! behind [`Store`]. It follows the terminal's protocol sequence (#117), asking for text
-//! input (#309) and the clipboard (#460):
+//! input (#309), the clipboard and the file picker (#460):
 //!
 //! ```text
-//! start            -> Hello{TEXT_INPUT, CLIPBOARD}
+//! start            -> Hello{TEXT_INPUT, CLIPBOARD, FILE_PICKER}
 //! Welcome          -> RegisterBuffer(slot 0) + transfer
 //! BufferRegistered -> RegisterBuffer(slot 1) + transfer
 //! BufferRegistered -> CreateSurface
@@ -12,6 +12,8 @@
 //! running          -> input goes to the app; a change repaints a released buffer
 //! ClipboardRequest -> ClipboardOffer{selection or 0} + ClipboardOfferData chunks (#460)
 //! ClipboardPaste   -> ClipboardData chunks reassembled, then pasted at the cursor
+//! Open other, Save copy -> PickerOpen{open|save} (#460)
+//! PickerResult     -> the picked file opened, or the buffer written to it
 //! CloseRequested   -> the app may ask about unsaved changes first; then
 //!                     DestroyWindow, DestroySurface, UnregisterBuffer x2 -> exit
 //! ```
@@ -26,7 +28,8 @@ use clean_slate_graphics::pixel::{BufferLayout, ColorSpace, PixelFormat};
 use clean_slate_graphics::protocol::clipboard::{self, ClipboardKind};
 use clean_slate_graphics::protocol::request::REGION_RECTS_PER_FRAME;
 use clean_slate_graphics::protocol::{
-    Event, Features, ProtocolError, ProtocolVersion, Request, PROTOCOL_MAJOR, PROTOCOL_MINOR,
+    Event, Features, ProtocolError, ProtocolVersion, Request, OP_PICKER_OPEN, PROTOCOL_MAJOR,
+    PROTOCOL_MINOR,
 };
 use clean_slate_graphics::role::SurfaceRole;
 use clean_slate_graphics::window::{WindowStates, WindowTitle};
@@ -175,7 +178,7 @@ impl Session {
                 major: PROTOCOL_MAJOR,
                 minor: PROTOCOL_MINOR,
             },
-            features: Features(Features::TEXT_INPUT | Features::CLIPBOARD),
+            features: Features(Features::TEXT_INPUT | Features::CLIPBOARD | Features::FILE_PICKER),
         };
         self.phase = Phase::Hello;
         self.send(host, &hello, None)
@@ -205,6 +208,8 @@ impl Session {
             (Phase::Hello, Event::Welcome { features, .. }) => {
                 self.app
                     .set_text_events(features.contains(Features(Features::TEXT_INPUT)));
+                self.app
+                    .set_picker(features.contains(Features(Features::FILE_PICKER)));
                 self.register(host, BufferSlot(0))
             }
             (Phase::Registering(slot), Event::BufferRegistered { buffer }) => {
@@ -338,7 +343,13 @@ impl Session {
             }
             Event::PointerEnter { surface, .. } | Event::PointerLeave { surface, .. }
                 if Some(surface) != self.surface => {}
-            Event::Error { .. } => self.stats.protocol_errors += 1,
+            Event::Error { request_opcode, .. } => {
+                self.stats.protocol_errors += 1;
+                if request_opcode == OP_PICKER_OPEN {
+                    self.app.pick_refused(store);
+                }
+            }
+            Event::PickerResult { outcome } => self.app.picked(&outcome, store),
             Event::ClipboardRequest { serial, kind } => {
                 if let Outcome::Exit(reason) = self.offer(host, serial, kind) {
                     return Outcome::Exit(reason);
@@ -350,6 +361,11 @@ impl Session {
                 }
             }
             _ => self.app.event(event, store),
+        }
+        if let Some(mode) = self.app.take_pick_request() {
+            if let Outcome::Exit(reason) = self.send(host, &Request::PickerOpen { mode }, None) {
+                return Outcome::Exit(reason);
+            }
         }
         if self.app.wants_exit() {
             return self.begin_close(host);

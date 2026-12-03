@@ -1,10 +1,14 @@
 //! An in-memory [`Store`] for host tests and the reference renders: a name table of up to
-//! [`DIRECTORY_MAX_ENTRIES`] files, with failures that can be armed per operation.
+//! [`DIRECTORY_MAX_ENTRIES`] files, with failures that can be armed per operation, and files
+//! from elsewhere in home that the person picks (#460), whose handles a picker restart revokes.
 
 use alloc::vec::Vec;
 
 use clean_slate_native_abi::directory::{validate_name, DirectoryTable, DIRECTORY_MAX_ENTRIES};
-use clean_slate_native_abi::status::{STATUS_EEXIST, STATUS_ENOENT, STATUS_ENOSPC};
+use clean_slate_native_abi::status::{
+    STATUS_EACCES, STATUS_EEXIST, STATUS_EIO, STATUS_ENOENT, STATUS_ENOSPC,
+};
+use clean_slate_runtime::picker::PickedFile;
 use clean_slate_runtime::Error;
 
 use crate::store::{name_error, Store};
@@ -18,7 +22,21 @@ pub enum Op {
     Create,
     Rename,
     Delete,
+    /// A picked file's read or write.
+    Picked,
 }
+
+/// A file outside Documents a pick handed the app: its handle, whether the handle may write,
+/// and its bytes.
+struct Picked {
+    handle: u64,
+    writable: bool,
+    bytes: Vec<u8>,
+    revoked: bool,
+}
+
+/// The first handle [`MemStore::pick`] mints.
+const FIRST_PICK: u64 = 0x0004_0011;
 
 #[derive(Default)]
 pub struct MemStore {
@@ -27,6 +45,13 @@ pub struct MemStore {
     /// Bytes of all files together a write may not pass (`ENOSPC`).
     budget: Option<usize>,
     pub writes: usize,
+    picked: Vec<Picked>,
+    /// The next picked write fails after this many bytes; `true` when the store's cleanup
+    /// (truncate to empty) then works.
+    partial: Option<(usize, bool)>,
+    /// Files the store holds at most: a folder holds more than the 15 a name table shows
+    /// (#509). `None` is [`DIRECTORY_MAX_ENTRIES`].
+    capacity: Option<usize>,
 }
 
 impl MemStore {
@@ -52,6 +77,16 @@ impl MemStore {
         self.budget = Some(bytes);
     }
 
+    /// The store holds up to `files` files, as a folder past the 15 the app lists does;
+    /// [`Store::table`] still shows the first 15.
+    pub fn set_capacity(&mut self, files: usize) {
+        self.capacity = Some(files);
+    }
+
+    fn full(&self) -> bool {
+        self.files.len() >= self.capacity.unwrap_or(DIRECTORY_MAX_ENTRIES)
+    }
+
     pub fn get(&self, name: &str) -> Option<&[u8]> {
         self.files
             .iter()
@@ -73,13 +108,60 @@ impl MemStore {
     fn index(&self, name: &[u8]) -> Option<usize> {
         self.files.iter().position(|(n, _)| n == name)
     }
+
+    /// The person picks `name` elsewhere in home holding `bytes`: to open (`writable` false,
+    /// a read-only handle) or as a new file to save to (`writable` true). Returns what the
+    /// picker's `PickerResult` carries.
+    pub fn pick(&mut self, name: &str, bytes: &[u8], writable: bool) -> PickedFile {
+        let handle = FIRST_PICK + self.picked.len() as u64;
+        self.picked.push(Picked {
+            handle,
+            writable,
+            bytes: bytes.to_vec(),
+            revoked: false,
+        });
+        PickedFile::new(handle, (1 << 63) + handle, writable, name.as_bytes()).expect("a name")
+    }
+
+    /// The next picked write fails (`EIO`) after `after` bytes are written. With `cleanup`
+    /// the store then leaves the file empty, as [`crate::store::DocStore`] tries to; without
+    /// it the part written stays.
+    pub fn fail_picked_write(&mut self, after: usize, cleanup: bool) {
+        self.partial = Some((after, cleanup));
+    }
+
+    /// The picker restarted: every handle it minted is revoked.
+    pub fn revoke_picks(&mut self) {
+        for picked in &mut self.picked {
+            picked.revoked = true;
+        }
+    }
+
+    /// The bytes of the picked file `file`.
+    pub fn picked_bytes(&self, file: &PickedFile) -> Option<&[u8]> {
+        self.picked
+            .iter()
+            .find(|p| p.handle == file.handle)
+            .map(|p| p.bytes.as_slice())
+    }
+
+    /// The picked file `file` as `verified_file` would accept it: a live handle the app holds
+    /// with the rights the pick says.
+    fn verified(&mut self, file: &PickedFile) -> Result<&mut Picked, Error> {
+        self.armed(Op::Picked)?;
+        self.picked
+            .iter_mut()
+            .find(|p| p.handle == file.handle && !p.revoked && p.writable == file.writable)
+            .ok_or(Error::Failed(STATUS_EACCES))
+    }
 }
 
 impl Store for MemStore {
     fn table(&mut self) -> Result<DirectoryTable, Error> {
         self.armed(Op::Table)?;
         let mut table = DirectoryTable::empty();
-        for (slot, (name, bytes)) in self.files.iter().enumerate() {
+        // A folder past the table's slots lists its first files, as `DocStore` does.
+        for (slot, (name, bytes)) in self.files.iter().enumerate().take(DIRECTORY_MAX_ENTRIES) {
             table.create_at(slot, name).map_err(name_error)?;
             if let Some(entry) = table.entry_mut(slot) {
                 entry.len = bytes.len() as u32;
@@ -115,7 +197,7 @@ impl Store for MemStore {
             Some(index) => self.files[index].1 = data.to_vec(),
             None => {
                 validate_name(name).map_err(name_error)?;
-                if self.files.len() == DIRECTORY_MAX_ENTRIES {
+                if self.full() {
                     return Err(Error::Failed(STATUS_ENOSPC));
                 }
                 self.files.push((name.to_vec(), data.to_vec()));
@@ -131,7 +213,7 @@ impl Store for MemStore {
         if self.index(name).is_some() {
             return Err(Error::Failed(STATUS_EEXIST));
         }
-        if self.files.len() == DIRECTORY_MAX_ENTRIES {
+        if self.full() {
             return Err(Error::Failed(STATUS_ENOSPC));
         }
         self.files.push((name.to_vec(), Vec::new()));
@@ -153,6 +235,30 @@ impl Store for MemStore {
         self.armed(Op::Delete)?;
         let index = self.index(name).ok_or(Error::Failed(STATUS_ENOENT))?;
         self.files.remove(index);
+        Ok(())
+    }
+
+    fn read_picked(&mut self, file: &PickedFile, out: &mut [u8]) -> Result<usize, Error> {
+        let bytes = &self.verified(file)?.bytes;
+        let n = bytes.len().min(out.len());
+        out[..n].copy_from_slice(&bytes[..n]);
+        Ok(n)
+    }
+
+    fn write_picked(&mut self, file: &PickedFile, data: &[u8]) -> Result<(), Error> {
+        let partial = self.partial.take();
+        let picked = self.verified(file)?;
+        if !picked.writable {
+            return Err(Error::Failed(STATUS_EACCES));
+        }
+        if let Some((after, cleanup)) = partial {
+            picked.bytes = data[..after.min(data.len())].to_vec();
+            if cleanup {
+                picked.bytes.clear();
+            }
+            return Err(Error::Failed(STATUS_EIO));
+        }
+        picked.bytes = data.to_vec();
         Ok(())
     }
 }
