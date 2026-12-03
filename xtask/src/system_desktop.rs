@@ -189,7 +189,8 @@ const DESKTOP_MARKERS: [MarkerStep<'static>; 14] = [
     USAGE_DESKTOP,
 ];
 
-/// [`DESKTOP_MARKERS`] on the default desktop: thirteen declared rows, the terminal once the app
+/// [`DESKTOP_MARKERS`] on the default desktop: sixteen declared rows (the hostile fixture's
+/// window, #480, the last on-request one), the terminal once the app
 /// is ready, and the settle line with twelve rows running (the file picker, #458, and Settings' boot instance, #473, among them). The terminal's shell depends only on storage and the
 /// console service, so it is not ordered against the desktop rows.
 const TERMINAL_DESKTOP_MARKERS: [MarkerStep<'static>; 17] = [
@@ -199,7 +200,7 @@ const TERMINAL_DESKTOP_MARKERS: [MarkerStep<'static>; 17] = [
     },
     MarkerStep::Line {
         prefix: "[KERN] init launched pid=",
-        fields: &[("declared-services=", "15")],
+        fields: &[("declared-services=", "16")],
     },
     MarkerStep::Line {
         prefix: "[INIT] boot profile=",
