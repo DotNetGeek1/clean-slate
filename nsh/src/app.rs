@@ -4,7 +4,8 @@
 //!
 //! - `app inspect FILE` reads `FILE` from home (`name` or `Folder/name`, as the file commands
 //!   take it), checks it with `Package::parse`, and prints its name, version, the grants it
-//!   asks for, its SHA-256, and the command that installs it. It changes nothing.
+//!   asks for, its SHA-256, the heap and stack pages it asks for (#563), and the command that
+//!   installs it. It changes nothing.
 //! - `app install FILE [--allow GRANT,...|none] [--sha256 HEX]` prints the same, then copies
 //!   the package into the apps folder with an install record of which grants were allowed.
 //!   The person installing decides with `--allow`: the grants it lists are allowed, the rest
@@ -16,9 +17,14 @@
 //!   grant an installed app may never have (anything but the ones a program can be started
 //!   with, `INSTALLABLE_GRANTS`) is refused, as is `--allow` naming a grant it does not ask
 //!   for, a name the system uses (`reserved_app_name`) and a name the apps folder already
-//!   holds, ignoring ASCII case.
+//!   holds, ignoring ASCII case. So is a package asking for more heap or stack pages than an
+//!   installed app may have (`APPROVED_HEAP_PAGES_MAX`, `APPROVED_STACK_PAGES_MAX`); the
+//!   record approves exactly the memory the package asks for, which was printed above it, and
+//!   the kernel refuses to start a package asking for more than its record approved (#563;
+//!   a package changed since its install is refused earlier, by its hash).
 //! - `app list [-v]` shows each app: name, version, program number and the start of its hash
-//!   (all of it with `-v`), then its allowed and denied grants. An app is listed as installed
+//!   (all of it with `-v`), then its allowed and denied grants and its approved memory (not
+//!   recorded for a record written before #563). An app is listed as installed
 //!   only when its record decodes and its package is there with the record's length and hash;
 //!   anything else under a name is listed as damaged, with the reason. It reads every record
 //!   and every package (160 KiB at most), so the storage service records a read of the folder
@@ -36,9 +42,10 @@ use alloc::vec::Vec;
 
 use clean_slate_native_abi::apps::{
     app_of_package_file, app_of_record_file, next_program, package_file_name, record_file_name,
-    reserved_app_name, same_app_name, valid_app_name, AppFileName, InstallRecord, ProgramMark,
-    APPS_MAX_BYTES, APPS_MAX_INSTALLED, APP_NAME_MAX, GRANT_ID_MAX, INSTALLABLE_GRANTS,
-    INSTALL_RECORD_BYTES, PACKAGE_HASH_BYTES, PROGRAM_MARK_BYTES, PROGRAM_MARK_FILE,
+    reserved_app_name, same_app_name, valid_app_name, AppFileName, ApprovedMemory, InstallRecord,
+    ProgramMark, APPROVED_HEAP_PAGES_MAX, APPROVED_STACK_PAGES_MAX, APPS_MAX_BYTES,
+    APPS_MAX_INSTALLED, APP_NAME_MAX, GRANT_ID_MAX, INSTALLABLE_GRANTS, INSTALL_RECORD_BYTES,
+    PACKAGE_HASH_BYTES, PROGRAM_MARK_BYTES, PROGRAM_MARK_FILE,
 };
 use clean_slate_native_abi::object::FolderRecord;
 use clean_slate_native_abi::status::{STATUS_EEXIST, STATUS_ENOSPC};
@@ -469,18 +476,42 @@ fn requested(package: &Package<'_>) -> u64 {
         .fold(0, |bits, grant| bits | grant_bit(grant))
 }
 
-/// What `inspect` and `install` print first: name, version, grants asked for, hash.
+/// `heap 16 pages (64 KiB), stack 4 pages (16 KiB)`: memory as pages of 4 KiB.
+pub fn memory_text(heap_pages: u32, stack_pages: u32) -> String {
+    format!(
+        "heap {heap_pages} pages ({} KiB), stack {stack_pages} pages ({} KiB)",
+        u64::from(heap_pages) * 4,
+        u64::from(stack_pages) * 4
+    )
+}
+
+/// What `inspect` and `install` print first: name, version, grants asked for, hash, and
+/// (#563) the memory it asks for.
 fn describe_package(package: &Package<'_>, out: &mut String) {
     let version = package.version();
     out.push_str(&format!(
-        "{} {}.{}.{} asks for: {}\nsha256: {}\n",
+        "{} {}.{}.{} asks for: {}\nsha256: {}\nmemory: {}\n",
         package.name(),
         version.major,
         version.minor,
         version.patch,
         grant_list(requested(package)),
-        hex(package.sha256())
+        hex(package.sha256()),
+        memory_text(package.heap_pages(), package.stack_pages())
     ));
+}
+
+/// The memory `package` asks for, as a record approves it (#563); `None` when it is over what
+/// an installed app may have.
+fn approved_memory(package: &Package<'_>) -> Option<ApprovedMemory> {
+    let heap_pages = u16::try_from(package.heap_pages()).ok()?;
+    let stack_pages = u16::try_from(package.stack_pages()).ok()?;
+    (heap_pages <= APPROVED_HEAP_PAGES_MAX && stack_pages <= APPROVED_STACK_PAGES_MAX).then_some(
+        ApprovedMemory {
+            heap_pages,
+            stack_pages,
+        },
+    )
 }
 
 /// The commands that install `path` as inspected, pinned to its hash: for a package that asks
@@ -580,6 +611,15 @@ fn install<S: Syscalls>(
             grant_list(never)
         ));
     }
+    let Some(memory) = approved_memory(&package) else {
+        return Err(format!(
+            "{name} asks for more memory than an installed app may have ({}); nothing was installed",
+            memory_text(
+                u32::from(APPROVED_HEAP_PAGES_MAX),
+                u32::from(APPROVED_STACK_PAGES_MAX)
+            )
+        ));
+    };
     let allowed = match allow {
         Some(bits) if bits & !requested != 0 => {
             return Err(format!(
@@ -702,7 +742,9 @@ fn install<S: Syscalls>(
         allowed,
         bytes.len() as u32,
         hash,
-    ) {
+    )
+    .and_then(|record| record.with_memory(memory))
+    {
         Ok(record) => record,
         Err(error) => {
             return fail(
@@ -801,8 +843,14 @@ fn list<S: Syscalls>(
                 } else {
                     &record.package_sha256[..SHORT_HASH_BYTES]
                 };
+                let memory = match record.memory {
+                    Some(memory) => {
+                        memory_text(u32::from(memory.heap_pages), u32::from(memory.stack_pages))
+                    }
+                    None => "not recorded (an install from before #563)".to_string(),
+                };
                 lines.push_str(&format!(
-                    "{shown} {major}.{minor}.{patch} program {:#06x} sha256 {}\n  allowed: {}; denied: {}\n",
+                    "{shown} {major}.{minor}.{patch} program {:#06x} sha256 {}\n  allowed: {}; denied: {}\n  memory: {memory}\n",
                     record.program,
                     hex(hash),
                     grant_list(record.allowed),

@@ -1289,6 +1289,31 @@ fn app_remove_step(sha256: &str) -> [(String, String); 3] {
     ]
 }
 
+/// #561: the audit service printed the kernel's install (or removal) record of `greeter` by
+/// the shell `actor`: `VERB 32768 allow=0x2 sha=<first 16 hex digits>`, then its name.
+fn check_app_record(segment: &str, actor: u64, verb: &str, sha256: &str) -> Result<(), String> {
+    let head = format!(" {actor} {verb} 32768 allow=0x2 sha={}", &sha256[..16]);
+    let name = format!(" {actor} appname @0 greeter");
+    let records: Vec<&str> = lines(segment)
+        .filter_map(|line| line.split_once("[ADT ] #").map(|(_, record)| record))
+        .collect();
+    let at = records
+        .iter()
+        .position(|record| record.contains(&head))
+        .ok_or_else(|| format!("no `{}` record by pid={actor}", head.trim()))?;
+    if records[at + 1..]
+        .iter()
+        .any(|record| record.contains(&name))
+    {
+        Ok(())
+    } else {
+        Err(format!(
+            "no `{}` record after the {verb} record",
+            name.trim()
+        ))
+    }
+}
+
 /// #447: the audit service printed `delete file` records of two store ids (the install record
 /// and the package) by the shell `remover`, attributed to the terminal shell's row.
 fn check_remove_records(segment: &str, remover: u64) -> Result<(), String> {
@@ -1812,9 +1837,19 @@ fn run_native_on(disk: &std::path::Path, fixture_port: u16) -> Result<(), XtaskE
 
     println!("\n[STT ] step: refuse a built-in's name, install a package and list it (#447)");
     let sha256 = greeter_sha256()?;
+    let install_from = lane.session.offset();
     for (line, answer) in app_install_step(&sha256) {
         lane.type_line(&line, &line, &answer)?;
     }
+    lane.session.mark_at(install_from);
+    let installer = writer;
+    lane.session
+        .wait("install record", STEP_TIMEOUT, &mut |segment| {
+            check_app_record(segment, installer, "install", &sha256)
+        })?;
+    println!(
+        "\n[STT ] the kernel's install record of greeter by pid={installer} was printed (#561)"
+    );
 
     let transcript = lane.session.transcript();
     if let Err(reason) = check_native_whole(&transcript) {
@@ -1862,6 +1897,11 @@ fn run_native_on(disk: &std::path::Path, fixture_port: u16) -> Result<(), XtaskE
     lane.session
         .wait("remove records", STEP_TIMEOUT, &mut |segment| {
             check_remove_records(segment, remover)
+        })?;
+    let sha256 = greeter_sha256()?;
+    lane.session
+        .wait("removal record", STEP_TIMEOUT, &mut |segment| {
+            check_app_record(segment, remover, "remove", &sha256)
         })?;
     println!("\n[STT ] the audit service printed the removal's delete records for pid={remover}");
     lane.session.finish()?;
@@ -1927,6 +1967,23 @@ mod file_record_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #561: the install record must be the shell's, of greeter's number and hash, with the
+    /// name after it.
+    #[test]
+    fn the_install_record_names_the_package_after_its_head() {
+        let sha = "abababababababab".repeat(4);
+        let printed =
+            "[IPC ] console pid=6: [ADT ] #70 12 install 32768 allow=0x2 sha=abababababababab\n\
+                       [IPC ] console pid=6: [ADT ] #71 12 appname @0 greeter\n";
+        assert_eq!(check_app_record(printed, 12, "install", &sha), Ok(()));
+        assert!(check_app_record(printed, 13, "install", &sha).is_err());
+        assert!(check_app_record(printed, 12, "remove", &sha).is_err());
+        let nameless = printed.lines().next().unwrap();
+        assert!(check_app_record(nameless, 12, "install", &sha).is_err());
+        let other_hash = "cd".repeat(32);
+        assert!(check_app_record(printed, 12, "install", &other_hash).is_err());
+    }
 
     fn boot() -> String {
         "[IPC ] console pid=1: [INIT] boot profile=desktop tier=Q1 terminal=on\n\

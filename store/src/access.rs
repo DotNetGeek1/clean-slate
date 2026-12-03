@@ -27,6 +27,10 @@
 
 use alloc::vec::Vec;
 use clean_slate_block::BlockDevice;
+use clean_slate_native_abi::apps::{
+    app_of_record_file, reserved_app_name, InstallRecord, APPS_DIRECTORY_ID, APPS_MAX_INSTALLED,
+    INSTALL_RECORD_BYTES, INSTALL_RECORD_VERSION, RECORD_SUFFIX,
+};
 use clean_slate_native_abi::directory::{is_folder_directory, is_tree_id, FOLDER_DIRECTORIES};
 use clean_slate_native_abi::object::{
     decode_rename, FileAccess, FolderRecord, FOLDER_RECORD_BYTES, OBJECT_OP_CREATE_FILE,
@@ -265,6 +269,147 @@ fn replaced_file<D: BlockDevice>(
         .then_some(victim.id)
 }
 
+/// An install or a removal a request through the apps folder's capability makes (#561): the
+/// `NAME.app` file's store id and the install record's bytes, which the service reports to
+/// the kernel (`clean_slate_native_abi::apps::OBJECT_SUBOP_RECORD_APP`) once the request is
+/// served. The kernel decodes the bytes again itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AppChange {
+    pub object: u64,
+    pub removed: bool,
+    pub record: [u8; INSTALL_RECORD_BYTES],
+}
+
+/// What the apps folder allows a request through its capability to do to install records
+/// (#561), worked out before the request is served, as [`accesses_of`] is. The service
+/// refuses every change to a `NAME.app` file that it could not report as one install or one
+/// removal, so the audit record follows the store's state and not the shape of a request:
+///
+/// - a `WRITE`, or a `WRITE_AT` at offset 0, of exactly one install record, version 2
+///   ([`INSTALL_RECORD_VERSION`]), naming the file's app, into an empty `NAME.app`: allowed,
+///   and reported as an install once served. Any other write to a `.app` file (a part of a
+///   record, a write past offset 0, a write into a file that already holds bytes, bytes that
+///   are no version 2 record for its name) is refused. A record therefore never changes in
+///   place: a change is a removal and an install, two records;
+/// - a `TRUNCATE` of a `.app` file to anything but its current length: refused;
+/// - a `REMOVE` of a `.app` file: allowed, and reported as a removal when the file held a
+///   record (either version) naming its app;
+/// - a `DELETE` of a `.app` file by id: refused (`REMOVE` is the way);
+/// - a `RENAME` from or to a `.app` name: refused, so a record never arrives under, or
+///   leaves, a name without a write or a removal;
+/// - a `CREATE_FOLDER`: refused, so the folder is flat and every `.app` file in it is one the
+///   loader reads (one below it, from an older store, is no install and is never reported);
+/// - a `CREATE_FILE` of a `.app` name when the folder already holds [`APPS_MAX_INSTALLED`] of
+///   them: refused;
+/// - a record naming a reserved app name ([`reserved_app_name`]): refused as any record that
+///   is not the file's is, so every record the service lets in is one the kernel reports.
+///
+/// `Err(())` to refuse (`OBJECT_STATUS_REFUSED`), `Ok(Some(change))` to report once served,
+/// `Ok(None)` for anything else. Requests through any other capability reach no apps-folder
+/// file.
+#[allow(clippy::result_unit_err)]
+pub fn apps_folder_rule<D: BlockDevice>(
+    store: &ObjectStore<D>,
+    request: &ObjectServiceRequest,
+    payload: &[u8],
+) -> Result<Option<AppChange>, ()> {
+    if request.directory != APPS_DIRECTORY_ID {
+        return Ok(None);
+    }
+    let Some(root) = resolve_folder_directory(store, APPS_DIRECTORY_ID) else {
+        return Ok(None);
+    };
+    let is_record_name = |name: &[u8]| name.ends_with(RECORD_SUFFIX);
+    // A byte op names its file by id: a `.app` file directly in the apps folder, where the
+    // loader looks.
+    let record_file = || {
+        store
+            .child(request.object_id)
+            .filter(|file| file.kind == crate::ObjectKind::File)
+            .filter(|file| is_record_name(file.name.as_bytes()))
+            .filter(|file| store.parent(file.id) == Some(root))
+    };
+    match request.op {
+        // Review N1a: the apps folder holds no folders, so every `.app` file is one the loader
+        // reads.
+        OBJECT_OP_CREATE_FOLDER => Err(()),
+        // Review N1b: at most `APPS_MAX_INSTALLED` `.app` names in it, so the ledger's table of
+        // installed names (twice that) is never full of programs not known to be removed.
+        OBJECT_OP_CREATE_FILE if is_record_name(payload) => {
+            let held = store.list(root).map_or(0, |children| {
+                children
+                    .iter()
+                    .filter(|child| is_record_name(child.name.as_bytes()))
+                    .count()
+            });
+            if held >= APPS_MAX_INSTALLED {
+                Err(())
+            } else {
+                Ok(None)
+            }
+        }
+        OBJECT_OP_WRITE | OBJECT_OP_WRITE_AT => {
+            let Some(file) = record_file() else {
+                return Ok(None);
+            };
+            let whole = request.op == OBJECT_OP_WRITE || request.offset == 0;
+            // Review N1c: never a reserved name, which the kernel would not report.
+            let record = InstallRecord::decode(payload).ok().filter(|record| {
+                payload[8] == INSTALL_RECORD_VERSION
+                    && app_of_record_file(file.name.as_bytes()) == Some(record.name())
+                    && !reserved_app_name(record.name())
+            });
+            match record {
+                Some(record) if whole && file.len == 0 => Ok(Some(AppChange {
+                    object: file.id,
+                    removed: false,
+                    record: record.encode(),
+                })),
+                _ => Err(()),
+            }
+        }
+        OBJECT_OP_TRUNCATE => match record_file() {
+            Some(file) if file.len as u64 != request.offset => Err(()),
+            _ => Ok(None),
+        },
+        OBJECT_OP_DELETE => match record_file() {
+            Some(_) => Err(()),
+            None => Ok(None),
+        },
+        OBJECT_OP_RENAME => match decode_rename(payload) {
+            Ok((from, to)) if is_record_name(from) || is_record_name(to) => Err(()),
+            _ => Ok(None),
+        },
+        OBJECT_OP_REMOVE => {
+            let Some(target) = ledgered_target(store, request).filter(|target| *target == root)
+            else {
+                return Ok(None);
+            };
+            let Ok(name) = core::str::from_utf8(payload) else {
+                return Ok(None);
+            };
+            let Some(file) = store
+                .lookup(target, name)
+                .ok()
+                .filter(|file| file.kind == crate::ObjectKind::File && is_record_name(payload))
+            else {
+                return Ok(None);
+            };
+            let record = store
+                .read_object_by_id(file.id)
+                .ok()
+                .and_then(|bytes| InstallRecord::decode(&bytes).ok())
+                .filter(|record| app_of_record_file(payload) == Some(record.name()));
+            Ok(record.map(|record| AppChange {
+                object: file.id,
+                removed: true,
+                record: record.encode(),
+            }))
+        }
+        _ => Ok(None),
+    }
+}
+
 /// The access a folder create made (#509), once it is served: a [`FileAccess::Create`] of the
 /// new child, whose id is in the completion's record, when the folder is ledgered.
 pub fn created_access<D: BlockDevice>(
@@ -309,6 +454,8 @@ mod tests {
         ledger: AccessLedger,
         reported: Vec<(u64, u64, FileAccess)>,
         counts: Vec<u64>,
+        /// #561: the installs and removals reported.
+        apps: Vec<AppChange>,
         now_ms: u64,
     }
 
@@ -322,6 +469,7 @@ mod tests {
                 ledger: AccessLedger::new(),
                 reported: Vec::new(),
                 counts: Vec::new(),
+                apps: Vec::new(),
                 now_ms: 0,
             }
         }
@@ -348,6 +496,7 @@ mod tests {
             };
             let reported = &mut self.reported;
             let counts = &mut self.counts;
+            let apps = &mut self.apps;
             serve_recorded(
                 &mut self.store,
                 &mut self.ledger,
@@ -359,6 +508,7 @@ mod tests {
                     reported.push((app, object, mode));
                     counts.push(count);
                 },
+                |change| apps.push(*change),
             )
         }
 
@@ -694,5 +844,236 @@ mod tests {
             Noted::Repeat(2)
         );
         assert_eq!(ledger.lost(), 1);
+    }
+
+    fn record_of(name: &[u8], program: u16, allowed: u64) -> [u8; INSTALL_RECORD_BYTES] {
+        use clean_slate_native_abi::apps::ApprovedMemory;
+        InstallRecord::new(name, program, [1, 2, 3], 0b110, allowed, 9, [5; 32])
+            .unwrap()
+            .with_memory(ApprovedMemory {
+                heap_pages: 1,
+                stack_pages: 4,
+            })
+            .unwrap()
+            .encode()
+    }
+
+    /// #561: the installer's own path, as `app install` and `app remove` take it: claim, one
+    /// whole version 2 record, a truncate to its length, a commit; then remove. One install and
+    /// one removal are reported, each with the record.
+    #[test]
+    fn the_installers_path_is_allowed_and_reported() {
+        const APPS: u64 = APPS_DIRECTORY_ID;
+        let record = record_of(b"greeter", 0x8000, 0b10);
+        let mut h = Harness::new();
+        let claim = h.create(SHELL, APPS, APPS, b"greeter.app");
+        let package = h.create(SHELL, APPS, APPS, b"greeter.csapp");
+        assert!(h.apps.is_empty(), "a claim is not an install");
+        // Packages and the mark are not records: any write goes.
+        for offset in [0, 7] {
+            let status = h
+                .run(SHELL, APPS, OBJECT_OP_WRITE_AT, package, offset, b"pkg")
+                .0;
+            assert_eq!(status, OBJECT_STATUS_OK);
+        }
+        assert_eq!(
+            h.run(SHELL, APPS, OBJECT_OP_WRITE_AT, claim, 0, &record).0,
+            OBJECT_STATUS_OK
+        );
+        assert_eq!(
+            h.run(SHELL, APPS, OBJECT_OP_TRUNCATE, claim, 128, &[]).0,
+            OBJECT_STATUS_OK
+        );
+        assert_eq!(
+            h.run(SHELL, APPS, OBJECT_OP_COMMIT, APPS, 0, &[]).0,
+            OBJECT_STATUS_OK
+        );
+        let installed = AppChange {
+            object: claim,
+            removed: false,
+            record,
+        };
+        assert_eq!(h.apps, [installed]);
+        let (status, _) = h.run(SHELL, APPS, OBJECT_OP_REMOVE, APPS, 0, b"greeter.app");
+        assert_eq!(status, OBJECT_STATUS_OK);
+        assert_eq!(
+            h.apps[1],
+            AppChange {
+                removed: true,
+                ..installed
+            }
+        );
+        // A removal that fails, or of a claim that holds no record, reports nothing.
+        h.create(SHELL, APPS, APPS, b"empty.app");
+        h.run(SHELL, APPS, OBJECT_OP_REMOVE, APPS, 0, b"empty.app");
+        let (status, _) = h.run(SHELL, APPS, OBJECT_OP_REMOVE, APPS, 0, b"greeter.app");
+        assert_eq!(status, OBJECT_STATUS_NOT_FOUND);
+        assert_eq!(h.apps.len(), 2);
+    }
+
+    /// #561 review H1: every other way to put a record in `NAME.app`, change one, or take one
+    /// away is refused, and a refused request changes nothing: two halves, a write past offset
+    /// 0 after an install (raising its allowed grants), a write into a file that holds bytes,
+    /// a truncate, a rename into or out of a `.app` name, a delete by id, a record for another
+    /// name, and a version 1 record.
+    #[test]
+    fn every_change_the_service_could_not_report_is_refused() {
+        use clean_slate_native_abi::object::encode_rename;
+        use clean_slate_native_abi::object::OBJECT_STATUS_REFUSED;
+        const APPS: u64 = APPS_DIRECTORY_ID;
+        let record = record_of(b"greeter", 0x8000, 0);
+        let mut h = Harness::new();
+        let refused = |h: &mut Harness, op, object, offset, payload: &[u8]| {
+            h.run(SHELL, APPS, op, object, offset, payload).0 == OBJECT_STATUS_REFUSED
+        };
+        let claim = h.create(SHELL, APPS, APPS, b"greeter.app");
+        // Two halves: neither is a whole record, and the second is past offset 0.
+        assert!(refused(&mut h, OBJECT_OP_WRITE_AT, claim, 0, &record[..64]));
+        assert!(refused(
+            &mut h,
+            OBJECT_OP_WRITE_AT,
+            claim,
+            64,
+            &record[64..]
+        ));
+        // A record for another name, and a version 1 record for this one.
+        let other = record_of(b"other", 0x8001, 0);
+        assert!(refused(&mut h, OBJECT_OP_WRITE_AT, claim, 0, &other));
+        let mut v1 = InstallRecord::decode(&record).unwrap();
+        v1.memory = None;
+        assert!(refused(&mut h, OBJECT_OP_WRITE_AT, claim, 0, &v1.encode()));
+        assert!(refused(&mut h, OBJECT_OP_WRITE, claim, 0, &v1.encode()));
+        assert_eq!(h.store.object_len(claim), Ok(0), "nothing was written");
+
+        // Installed, audited with allow=0; raising its grants in place is refused.
+        assert_eq!(
+            h.run(SHELL, APPS, OBJECT_OP_WRITE_AT, claim, 0, &record).0,
+            OBJECT_STATUS_OK
+        );
+        let raised = record_of(b"greeter", 0x8000, 0b110);
+        assert!(refused(
+            &mut h,
+            OBJECT_OP_WRITE_AT,
+            claim,
+            32,
+            &raised[32..40]
+        ));
+        assert!(refused(&mut h, OBJECT_OP_WRITE_AT, claim, 0, &raised));
+        assert!(refused(&mut h, OBJECT_OP_WRITE, claim, 0, &raised));
+        // Truncating it away, or to anything but its length, is refused.
+        assert!(refused(&mut h, OBJECT_OP_TRUNCATE, claim, 0, &[]));
+        assert!(refused(&mut h, OBJECT_OP_TRUNCATE, claim, 127, &[]));
+        // So is deleting it by id, or renaming it away.
+        assert!(refused(&mut h, OBJECT_OP_DELETE, claim, 0, &[]));
+        let away = encode_rename(b"greeter.app", b"kept.bin").unwrap();
+        assert!(refused(
+            &mut h,
+            OBJECT_OP_RENAME,
+            APPS,
+            APPS,
+            &away.0[..away.1]
+        ));
+        assert_eq!(h.store.read_object_by_id(claim).unwrap(), record);
+
+        // A record written elsewhere cannot be renamed into place.
+        let tmp = h.create(SHELL, APPS, APPS, b"x.tmp");
+        assert_eq!(
+            h.run(SHELL, APPS, OBJECT_OP_WRITE_AT, tmp, 0, &raised).0,
+            OBJECT_STATUS_OK
+        );
+        let into = encode_rename(b"x.tmp", b"other.app").unwrap();
+        assert!(refused(
+            &mut h,
+            OBJECT_OP_RENAME,
+            APPS,
+            APPS,
+            &into.0[..into.1]
+        ));
+        // A longer write into a `.app` file, the first step of write-then-truncate, is refused.
+        let long = h.create(SHELL, APPS, APPS, b"long.app");
+        assert!(refused(&mut h, OBJECT_OP_WRITE_AT, long, 0, &[1; 200]));
+        assert_eq!(h.store.object_len(long), Ok(0));
+        // One install was reported, the first; none of the refused requests reported anything.
+        assert_eq!(h.apps.len(), 1);
+        assert_eq!(h.apps[0].record, record);
+    }
+
+    /// The apps folder's children, by name, sorted: what a refusal must leave as it was.
+    fn apps_children(h: &Harness) -> Vec<(alloc::string::String, usize)> {
+        let root = resolve_folder_directory(&h.store, APPS_DIRECTORY_ID).unwrap();
+        let mut children: Vec<_> = h
+            .store
+            .list(root)
+            .unwrap()
+            .into_iter()
+            .map(|child| (child.name, child.len))
+            .collect();
+        children.sort();
+        children
+    }
+
+    /// #561 review N1a: the apps folder holds no folders, and a `.app` file below its root
+    /// (left by an older store) is no install: a record written there is not reported.
+    #[test]
+    fn the_apps_folder_holds_no_folders_and_only_its_own_files_are_records() {
+        use clean_slate_native_abi::object::OBJECT_STATUS_REFUSED;
+        const APPS: u64 = APPS_DIRECTORY_ID;
+        let mut h = Harness::new();
+        let before = apps_children(&h);
+        let (status, _) = h.run(SHELL, APPS, OBJECT_OP_CREATE_FOLDER, APPS, 0, b"sub");
+        assert_eq!(status, OBJECT_STATUS_REFUSED);
+        assert_eq!(apps_children(&h), before, "nothing was made");
+        // An older store's folder, made past the service.
+        let root = resolve_folder_directory(&h.store, APPS).unwrap();
+        let sub = h.store.create_folder(root, "sub").unwrap();
+        let nested = h.store.create_file(sub, "greeter.app").unwrap();
+        let record = record_of(b"greeter", 0x8000, 0);
+        let (status, _) = h.run(SHELL, APPS, OBJECT_OP_WRITE_AT, nested, 0, &record);
+        assert_eq!(status, OBJECT_STATUS_OK);
+        let (status, _) = h.run(SHELL, APPS, OBJECT_OP_REMOVE, sub, 0, b"greeter.app");
+        assert_eq!(status, OBJECT_STATUS_OK);
+        assert!(h.apps.is_empty(), "{:?}", h.apps);
+    }
+
+    /// #561 review N1b: the apps folder holds at most `APPS_MAX_INSTALLED` `.app` names; one
+    /// more claim is refused and makes nothing. Other files are not counted.
+    #[test]
+    fn at_most_the_installed_limit_of_record_files() {
+        use clean_slate_native_abi::object::OBJECT_STATUS_REFUSED;
+        const APPS: u64 = APPS_DIRECTORY_ID;
+        let mut h = Harness::new();
+        for index in 0..APPS_MAX_INSTALLED {
+            h.create(
+                SHELL,
+                APPS,
+                APPS,
+                alloc::format!("app{index}.app").as_bytes(),
+            );
+        }
+        h.create(SHELL, APPS, APPS, b"extra.csapp");
+        let before = apps_children(&h);
+        let (status, _) = h.run(SHELL, APPS, OBJECT_OP_CREATE_FILE, APPS, 0, b"one-more.app");
+        assert_eq!(status, OBJECT_STATUS_REFUSED);
+        assert_eq!(apps_children(&h), before);
+        // A removal makes room again.
+        h.run(SHELL, APPS, OBJECT_OP_REMOVE, APPS, 0, b"app0.app");
+        h.create(SHELL, APPS, APPS, b"one-more.app");
+    }
+
+    /// #561 review N1c: a record naming a reserved app name is refused, like any record that
+    /// is not the file's, so the store never holds a record the kernel would not report.
+    #[test]
+    fn a_record_with_a_reserved_name_is_refused() {
+        use clean_slate_native_abi::object::OBJECT_STATUS_REFUSED;
+        const APPS: u64 = APPS_DIRECTORY_ID;
+        let mut h = Harness::new();
+        let claim = h.create(SHELL, APPS, APPS, b"hello.app");
+        let before = apps_children(&h);
+        let record = record_of(b"hello", 0x8000, 0);
+        let (status, _) = h.run(SHELL, APPS, OBJECT_OP_WRITE_AT, claim, 0, &record);
+        assert_eq!(status, OBJECT_STATUS_REFUSED);
+        assert_eq!(apps_children(&h), before);
+        assert_eq!(h.store.object_len(claim), Ok(0));
+        assert!(h.apps.is_empty());
     }
 }

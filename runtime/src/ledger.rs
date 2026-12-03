@@ -11,7 +11,8 @@ use clean_slate_capability::{AuditOutcome, NetDestination, ResourceClass, LEDGER
 use clean_slate_native_abi::directory::HOME_DIRECTORY_ID;
 use clean_slate_native_abi::ledger::{
     DestinationRow, FileRow, LedgerQuery, LedgerRequest, LedgerRow, LedgerStatus, PageEnd,
-    ProgramRow, RefusalRow, Seen, LEDGER_FLAG_DOCUMENTS, LEDGER_FLAG_GONE, LEDGER_FLAG_NAME_UNREAD,
+    ProgramRow, RefusalRow, Seen, LEDGER_FLAG_APPS, LEDGER_FLAG_DOCUMENTS, LEDGER_FLAG_GONE,
+    LEDGER_FLAG_NAME_UNREAD,
 };
 use clean_slate_native_abi::spawn::{app_program, app_row, app_with_program};
 use clean_slate_native_abi::status::{STATUS_EINVAL, STATUS_EIO, STATUS_ENOENT};
@@ -139,12 +140,19 @@ pub fn mode_letters(modes: u8) -> [u8; 5] {
 }
 
 /// A file row's name: `note.txt`, `Documents/plan.txt`, `(home)` for the home folder itself
-/// (read when an app lists it or looks a name up in it, #509), or the object id when the
+/// (read when an app lists it or looks a name up in it, #509), `apps/greeter.app` for a file in
+/// the apps folder and `(apps)` for that folder itself (#561), or the object id when the
 /// ledger has no name for it (`0x8000000000000007 (gone)`, or just the id when the name could
 /// not be read).
 pub fn write_file_name(row: &FileRow, f: &mut impl Write) -> fmt::Result {
     if row.object == HOME_DIRECTORY_ID {
         return f.write_str("(home)");
+    }
+    if row.object == clean_slate_native_abi::apps::APPS_DIRECTORY_ID {
+        return f.write_str("(apps)");
+    }
+    if row.name_flags & LEDGER_FLAG_APPS != 0 {
+        f.write_str("apps/")?;
     }
     if row.name_flags & LEDGER_FLAG_DOCUMENTS != 0 {
         f.write_str("Documents/")?;

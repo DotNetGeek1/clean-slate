@@ -22,7 +22,9 @@
 //!   For `file` (#409, class `PersistentObject`) `MODE file OBJECT app=APP` for the first
 //!   access per (app, object, mode), where `MODE` is `read`, `write`, `create`, `delete` or
 //!   `rename`, and `OUTCOME file OBJECT app=APP` for an access a directory capability
-//!   refused (an object outside the directory);
+//!   refused (an object outside the directory); and (#561) `install PROGRAM allow=GRANTS
+//!   sha=HASH8` or `remove ...` for an app installed or removed in the apps folder, followed
+//!   by `appname @OFFSET NAME` for each part of its name;
 //! - `[ADT ] drained through=S records=R lost=L`, which the service prints after its first
 //!   drain and after any drain that printed one of the above.
 //!
@@ -43,6 +45,7 @@ use clean_slate_capability::{
     NetDestination, PolicyRefusal, ResourceClass, Rights, AUDIT_EVENT_SIZE_BYTES,
     AUDIT_FLAG_FOLDED, AUDIT_FLAG_HANDLE_RANGE, AUDIT_FLAG_REPEATS,
 };
+use clean_slate_native_abi::apps::{app_audit_name_chunk, AppAudit, APP_AUDIT_PHASE_NAME};
 use clean_slate_native_abi::object::FileAccess;
 use clean_slate_service_fixtures::native_programs::program_by_id;
 
@@ -563,15 +566,48 @@ impl fmt::Display for AccessLine<'_> {
                 )
             }
             (None, _) if access.class == ResourceClass::PersistentObject => {
-                match FileAccess::from_u8(access.phase) {
-                    Some(mode) => write!(
+                let installed = AppAudit::from_head(
+                    access.phase,
+                    access.resource_id,
+                    access.detail,
+                    access.count,
+                );
+                match (FileAccess::from_u8(access.phase), installed) {
+                    (Some(mode), _) => write!(
                         f,
                         " {} file {:#x} app={:#x}",
                         mode.name(),
                         access.resource_id,
                         access.app
                     ),
-                    None => write!(
+                    // #561: an install or removal, then its name.
+                    (None, Some(audit)) => {
+                        let verb = if audit.removed { "remove" } else { "install" };
+                        write!(
+                            f,
+                            " {verb} {} allow={:#x} sha=",
+                            audit.program, audit.allowed
+                        )?;
+                        audit
+                            .hash_prefix
+                            .iter()
+                            .try_for_each(|byte| write!(f, "{byte:02x}"))
+                    }
+                    (None, None) if access.phase == APP_AUDIT_PHASE_NAME => {
+                        let chunk = app_audit_name_chunk(access.resource_id, access.detail);
+                        write!(f, " appname @{} ", access.count)?;
+                        chunk
+                            .iter()
+                            .take_while(|byte| **byte != 0)
+                            .try_for_each(|&byte| {
+                                f.write_char(if byte.is_ascii_graphic() {
+                                    char::from(byte)
+                                } else {
+                                    '?'
+                                })
+                            })
+                    }
+                    (None, _) => write!(
                         f,
                         " allow {class} app={:#x} res={:#x} p={} n={}",
                         access.app, access.resource_id, access.phase, access.count
@@ -1572,6 +1608,52 @@ mod tests {
         widest_access.app = 0xffff;
         let widest = format!("{}", AccessLine(&widest_access));
         assert!(widest.len() <= AUDIT_LINE_MAX_BYTES, "{widest}");
+    }
+
+    /// #561: an install prints its program, allowed grants and hash prefix, then its name.
+    #[test]
+    fn an_install_prints_its_number_grants_hash_and_name() {
+        use clean_slate_native_abi::apps::{app_audit_words, InstallRecord};
+        let record =
+            InstallRecord::new(b"greeter", 0x8000, [1, 2, 3], 0b10, 0b10, 9, [0xAB; 32]).unwrap();
+        let (words, count) = app_audit_words(&record, false);
+        let lines: Vec<String> = words[..count]
+            .iter()
+            .enumerate()
+            .map(|(index, &(phase, resource, detail, count))| {
+                let mut access = AccessRecord::new(
+                    HolderId(12),
+                    0x5401,
+                    ResourceClass::PersistentObject,
+                    resource,
+                    Rights::WRITE,
+                    phase,
+                )
+                .with_detail(detail)
+                .with_count(count);
+                access.sequence = 40 + index as u64;
+                format!("{}", AccessLine(&access))
+            })
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "[ADT ] #40 12 install 32768 allow=0x2 sha=abababababababab",
+                "[ADT ] #41 12 appname @0 greeter",
+            ]
+        );
+        let (words, _) = app_audit_words(&record, true);
+        let head = AccessRecord::new(
+            HolderId(12),
+            0x5401,
+            ResourceClass::PersistentObject,
+            words[0].1,
+            Rights::WRITE,
+            words[0].0,
+        )
+        .with_detail(words[0].2)
+        .with_count(words[0].3);
+        assert!(format!("{}", AccessLine(&head)).contains(" remove 32768 "));
     }
 
     #[test]

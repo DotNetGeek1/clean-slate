@@ -54,10 +54,22 @@
 //! versions leave zero; an earlier index's paste entries take the name the table gives their
 //! source at open; the version changes so that an image from
 //! before it, which would take a closed summary for a live one, rebuilds its index from the
-//! chain instead of reading it. A version 1 index (app blocks alone), a version 2 and a
-//! version 3 one still open as they are, with no pastes for version 1, every block a row's
-//! before version 3 and none closed before version 4; the index is then rewritten whole as
-//! version 4. See `ledger_store` for how it is kept in step with the chain.
+//! chain instead of reading it. Version 5 (#561) adds, between the header and the first slot,
+//! the installed programs' names ([`LEDGER_NAMES_BLOCK_BYTES`], `installed`). A version 1
+//! index (app blocks alone), a version 2, a version 3 and a version 4 one still open as they
+//! are, with no pastes for version 1, every block a row's before version 3, none closed before
+//! version 4 and no installed names before version 5; the index is then rewritten whole as
+//! version 5. See `ledger_store` for how it is kept in step with the chain.
+//!
+//! Installed programs (#561, numbers `PROGRAM_INSTALLED_MIN` and above) are in no program
+//! table: the index learns each one's name from the install record the kernel writes when the
+//! storage service reports an install (`clean_slate_native_abi::apps::AppAudit`, a head record
+//! and the name in records after it), checks it is an installable name no built-in has, and
+//! keeps it (`installed`). A summary of an installed program goes by that name; activity
+//! before the name is learned goes to the program's live summary, which takes the name once it
+//! is learned. A later record naming the number otherwise closes the old summary as a renamed
+//! program's is (#525). Pastes from an installed program keep no name tag: its number is never
+//! given to another program.
 
 use core::mem::offset_of;
 
@@ -65,6 +77,9 @@ use clean_slate_capability::access::{net_name_chunk_bytes, NetCloseBytes, NetLoo
 use clean_slate_capability::{
     AccessRecord, AuditEvent, AuditKind, AuditOutcome, NetAccessPhase, NetDestination,
     NetTransport, PolicyRefusal, ResourceClass, AUDIT_EVENT_SIZE_BYTES, AUDIT_FLAG_LAUNCH,
+};
+use clean_slate_native_abi::apps::{
+    app_audit_name_chunk, AppAudit, APP_AUDIT_PHASE_NAME, APP_NAME_MAX, PROGRAM_INSTALLED_MIN,
 };
 use clean_slate_native_abi::ledger::PasteRow;
 use clean_slate_native_abi::ledger::{
@@ -92,9 +107,12 @@ pub const LEDGER_PASTES_PER_APP: usize = 8;
 pub const LEDGER_INDEX_NAME: &[u8] = b"ledger.idx";
 /// The first eight bytes of the index.
 pub const LEDGER_INDEX_MAGIC: [u8; 8] = *b"CSLEDGR1";
-/// The version this index writes: 4 since closed summaries (#525). Versions 1 (no paste
-/// blocks), 2 (paste blocks, #507) and 3 (program names and the unfiled count, #478) are read.
-pub const LEDGER_INDEX_VERSION: u64 = 4;
+/// The version this index writes: 5 since installed programs' names (#561). Versions 1 (no
+/// paste blocks), 2 (paste blocks, #507), 3 (program names and the unfiled count, #478) and 4
+/// (closed summaries, #525) are read.
+pub const LEDGER_INDEX_VERSION: u64 = 5;
+/// Closed summaries (#525), before installed programs' names.
+pub const LEDGER_INDEX_VERSION_4: u64 = 4;
 /// The first version, without paste blocks.
 pub const LEDGER_INDEX_VERSION_1: u64 = 1;
 /// The paste blocks (#507), before program names and the unfiled count.
@@ -110,14 +128,25 @@ pub const LEDGER_SLOT_BYTES: usize = LEDGER_APP_BLOCK_BYTES + LEDGER_PASTE_BLOCK
 /// The index's largest length on disk: a full ledger.
 pub const LEDGER_INDEX_BYTES: usize = ledger_index_bytes(LEDGER_MAX_APPS);
 
-/// The index's length on disk with `apps` apps: the header and one slot per app. The audit
-/// store rewrites every object on each commit, so an index only as long as its apps keeps the
-/// cost of each chain append small while few apps are in it.
+/// The index's length on disk with `apps` apps: the header, the installed programs' names
+/// (#561) and one slot per app. The audit store rewrites every object on each commit, so an
+/// index only as long as its apps keeps the cost of each chain append small while few apps are
+/// in it.
 pub const fn ledger_index_bytes(apps: usize) -> usize {
-    LEDGER_HEADER_BYTES + apps * LEDGER_SLOT_BYTES
+    LEDGER_HEADER_BYTES + LEDGER_NAMES_BLOCK_BYTES + apps * LEDGER_SLOT_BYTES
 }
 
-/// What a slot takes on disk in index `version` (1 to 4).
+/// The bytes between the header and the first slot in index `version`: the installed
+/// programs' names from version 5 (#561), nothing before.
+pub const fn ledger_names_bytes(version: u64) -> usize {
+    if version >= LEDGER_INDEX_VERSION {
+        LEDGER_NAMES_BLOCK_BYTES
+    } else {
+        0
+    }
+}
+
+/// What a slot takes on disk in index `version` (1 to 5).
 pub const fn ledger_slot_bytes(version: u64) -> usize {
     if version == LEDGER_INDEX_VERSION_1 {
         LEDGER_APP_BLOCK_BYTES
@@ -271,9 +300,10 @@ const EMPTY_PASTE: PasteEntry = PasteEntry {
 
 impl PasteEntry {
     /// Whether the pastes came from the source program under a name the program table no
-    /// longer gives its number (#525).
+    /// longer gives its number (#525). Never for an installed program (#561): its number is
+    /// never given to another program, so its entry keeps no name tag.
     pub fn is_closed(&self) -> bool {
-        self.source_name != name_tag(table_name(self.source))
+        !is_installed(self.source) && self.source_name != name_tag(table_name(self.source))
     }
 
     pub fn row(&self) -> PasteRow {
@@ -435,14 +465,19 @@ impl AppSummary {
     };
 
     /// A new summary for `app`. A spawned program's is named from the program table (#478);
-    /// a number the table does not have (a later image's program, or an installed package's
-    /// once #446 gives them numbers) leaves the name empty.
+    /// a number the table does not have (a later image's program, or an installed package's)
+    /// leaves the name empty.
     pub fn for_app(app: u64) -> Self {
         let mut summary = Self { app, ..Self::EMPTY };
-        let name = table_name(app);
-        summary.program_name[..name.len()].copy_from_slice(name);
-        summary.program_name_len = name.len() as u8;
+        summary.set_program_name(table_name(app));
         summary
+    }
+
+    fn set_program_name(&mut self, name: &[u8]) {
+        let len = name.len().min(PROGRAM_NAME_MAX);
+        self.program_name = [0; PROGRAM_NAME_MAX];
+        self.program_name[..len].copy_from_slice(&name[..len]);
+        self.program_name_len = len as u8;
     }
 
     /// The spawned program's name (#478); empty for a row's own summary.
@@ -607,6 +642,15 @@ impl AppSummary {
     /// The summary a block holds, or `None` for a block no summary encodes to.
     pub fn decode(bytes: &[u8; LEDGER_APP_BLOCK_BYTES]) -> Option<Self> {
         let mut summary = Self::EMPTY;
+        summary.decode_from(bytes).then_some(summary)
+    }
+
+    /// [`Self::decode`] in place (#561): a summary is 5 KiB, and the audit service's stack has
+    /// no room for the copies a returned one costs. `false` (the summary then holds nothing
+    /// meaningful) for a block no summary encodes to.
+    pub fn decode_from(&mut self, bytes: &[u8; LEDGER_APP_BLOCK_BYTES]) -> bool {
+        *self = Self::EMPTY;
+        let summary = self;
         summary.app = get(bytes, 0);
         summary.first = Stamp::decode(&bytes[8..32]);
         summary.last = Stamp::decode(&bytes[32..56]);
@@ -626,7 +670,7 @@ impl AppSummary {
             || name_len > PROGRAM_NAME_MAX
             || (name_len > 0 && app_program(summary.app) == 0)
         {
-            return None;
+            return false;
         }
         summary.program_name[..name_len]
             .copy_from_slice(&bytes[PROGRAM_NAME_AT..PROGRAM_NAME_AT + name_len]);
@@ -681,7 +725,7 @@ impl AppSummary {
                 capability: at[24] != 0,
             };
         }
-        Some(summary)
+        true
     }
 }
 
@@ -778,6 +822,27 @@ pub struct LedgerIndex {
     /// Spawned programs' refusals that could not be filed: no launch record named their pid
     /// (#478). Kept with the index, so the omission stays visible.
     pub unfiled: u64,
+    /// #561: installed programs' names, from the install and removal records.
+    installed: InstalledNames,
+    /// Whether [`Self::installed`] changed since [`Self::take_names_dirty`] last ran.
+    names_dirty: bool,
+    /// #561: an install or removal record whose name records are still arriving.
+    pending_app: Option<PendingApp>,
+}
+
+/// An install or removal head record (#561) and the part of the name read so far.
+#[derive(Clone, Copy, Debug)]
+struct PendingApp {
+    actor: u64,
+    audit: AppAudit,
+    name: [u8; APP_NAME_MAX],
+    received: usize,
+}
+
+/// Whether `app` is an installed program's app word (#561): its number is above the program
+/// table's.
+pub fn is_installed(app: u64) -> bool {
+    app_program(app) >= PROGRAM_INSTALLED_MIN
 }
 
 const _: () = assert!(LEDGER_MAX_APPS <= 32);
@@ -800,6 +865,9 @@ impl LedgerIndex {
             launches: 0,
             programs_boot: 0,
             unfiled: 0,
+            installed: InstalledNames::new(),
+            names_dirty: false,
+            pending_app: None,
         }
     }
 
@@ -815,7 +883,107 @@ impl LedgerIndex {
         self.pending = None;
         self.forget_programs();
         self.unfiled = 0;
+        self.installed.clear();
+        self.names_dirty = true;
+        self.pending_app = None;
         self.dirty = (1u64 << LEDGER_MAX_APPS).wrapping_sub(1) as u32;
+    }
+
+    /// The installed programs' names (#561).
+    pub fn installed_names(&self) -> &InstalledNames {
+        &self.installed
+    }
+
+    /// Loads the installed programs' names from the block `bytes` on disk (#561), in place;
+    /// `false` (and no names) when it is not a block the index wrote.
+    pub fn load_installed_names(&mut self, bytes: &[u8]) -> bool {
+        self.installed.load(bytes)
+    }
+
+    /// Whether the installed programs' names changed since the last call, and marks them
+    /// clean.
+    pub fn take_names_dirty(&mut self) -> bool {
+        core::mem::take(&mut self.names_dirty)
+    }
+
+    /// The name `app`'s program goes by now: empty for a row's own app; the program table's
+    /// for a built-in number (empty when the table has none); for an installed program
+    /// (#561) the name its install record gave, `None` while the index has not learned it.
+    pub fn current_name(&self, app: u64) -> Option<([u8; PROGRAM_NAME_MAX], usize)> {
+        let name = if is_installed(app) {
+            self.installed.name_of(app_program(app))?
+        } else {
+            table_name(app)
+        };
+        let mut out = [0u8; PROGRAM_NAME_MAX];
+        let len = name.len().min(PROGRAM_NAME_MAX);
+        out[..len].copy_from_slice(&name[..len]);
+        Some((out, len))
+    }
+
+    /// #561: the index has learned (or relearned) installed program `program`'s name: each
+    /// live summary of it without a name takes it (it was the same program all along, as the
+    /// number is never given twice), and one under another name is closed, as #525 closes a
+    /// renamed program's.
+    fn name_installed(&mut self, program: u16) {
+        let Some(learned) = self.installed.name_of(program) else {
+            return;
+        };
+        let (mut name, len) = ([0u8; APP_NAME_MAX], learned.len());
+        name[..len].copy_from_slice(learned);
+        for slot in 0..self.app_count {
+            let summary = &mut self.apps[slot];
+            if app_program(summary.app) != program || summary.closed {
+                continue;
+            }
+            if summary.program_name().is_empty() {
+                summary.set_program_name(&name[..len]);
+                self.dirty |= 1 << slot;
+            } else if summary.program_name() != &name[..len] {
+                summary.closed = true;
+                self.dirty |= 1 << slot;
+            }
+        }
+    }
+
+    /// An install or removal head record (#561): its name records come next.
+    fn begin_app(&mut self, access: &AccessRecord, audit: AppAudit) {
+        self.finish();
+        self.pending_app = Some(PendingApp {
+            actor: access.actor.0,
+            audit,
+            name: [0; APP_NAME_MAX],
+            received: 0,
+        });
+    }
+
+    /// A name record (#561): the next part of the pending install's name. Out of turn, it
+    /// ends the pending install, which names nothing.
+    fn add_app_name(&mut self, access: &AccessRecord) {
+        let Some(mut pending) = self.pending_app.take() else {
+            return;
+        };
+        let name_len = usize::from(pending.audit.name_len);
+        let offset = access.count as usize;
+        if pending.actor != access.actor.0 || offset != pending.received || offset >= name_len {
+            return;
+        }
+        let chunk = app_audit_name_chunk(access.resource_id, access.detail);
+        let take = (name_len - offset).min(chunk.len());
+        pending.name[offset..offset + take].copy_from_slice(&chunk[..take]);
+        pending.received += take;
+        if pending.received < name_len {
+            self.pending_app = Some(pending);
+            return;
+        }
+        let audit = pending.audit;
+        if self
+            .installed
+            .learn(audit.program, &pending.name[..name_len], audit.removed)
+        {
+            self.names_dirty = true;
+            self.name_installed(audit.program);
+        }
     }
 
     pub fn apps(&self) -> &[AppSummary] {
@@ -840,6 +1008,19 @@ impl LedgerIndex {
     }
 
     /// Loads slot `slot` from disk.
+    /// Slot `slot`'s summary, to load from disk in place ([`Self::loaded_slot`] then counts
+    /// it).
+    pub fn slot_mut(&mut self, slot: usize) -> &mut AppSummary {
+        &mut self.apps[slot]
+    }
+
+    /// Slot `slot` was loaded in place.
+    pub fn loaded_slot(&mut self, slot: usize) {
+        if self.apps[slot].app != 0 {
+            self.app_count = self.app_count.max(slot + 1);
+        }
+    }
+
     pub fn load_slot(&mut self, slot: usize, summary: AppSummary) {
         self.apps[slot] = summary;
         if summary.app != 0 {
@@ -861,9 +1042,16 @@ impl LedgerIndex {
     /// once an index is loaded, so the listing and the paste entries naming the program agree
     /// from the start.
     pub fn close_renamed(&mut self, app: u64) {
-        let name = table_name(app);
+        // #561: an installed program whose name the index has not learned keeps its summary.
+        let Some((name, len)) = self.current_name(app) else {
+            return;
+        };
+        let name = &name[..len];
         let renamed = self.apps().iter().position(|summary| {
-            summary.app == app && !summary.closed && summary.program_name() != name
+            summary.app == app
+                && !summary.closed
+                && summary.program_name() != name
+                && !(is_installed(app) && summary.program_name().is_empty())
         });
         if let Some(slot) = renamed {
             self.apps[slot].closed = true;
@@ -879,11 +1067,16 @@ impl LedgerIndex {
         for slot in 0..self.app_count {
             for entry in 0..self.apps[slot].paste_count {
                 let source = self.apps[slot].pastes[entry].source;
+                // #561: an installed program's pastes keep no name tag.
                 let name = self.apps[..self.app_count]
                     .iter()
                     .find(|summary| summary.app == source)
                     .map_or_else(|| table_name(source), AppSummary::program_name);
-                let tag = name_tag(name);
+                let tag = if is_installed(source) {
+                    0
+                } else {
+                    name_tag(name)
+                };
                 self.apps[slot].pastes[entry].source_name = tag;
             }
         }
@@ -902,14 +1095,24 @@ impl LedgerIndex {
     /// later image gave it to another program), the live summary is closed, keeping what was
     /// filed under the old name, and the activity goes to the summary under the table's name:
     /// a closed one of that name opened again, else a new one.
+    ///
+    /// #561: an installed program goes by the name its install record gave. While the index
+    /// has not learned it, activity goes to the live summary whatever it is called (a new one
+    /// has no name); a live summary without a name takes the name once it is learned.
     fn summary_for(&mut self, app: u64) -> &mut AppSummary {
-        let name = table_name(app);
+        let current = self.current_name(app);
+        let (name_bytes, name_len) = current.unwrap_or(([0; PROGRAM_NAME_MAX], 0));
+        let name = &name_bytes[..name_len];
         let live = self
             .apps()
             .iter()
             .position(|summary| summary.app == app && !summary.closed);
         let found = match live {
-            Some(slot) if self.apps[slot].program_name() == name => Some(slot),
+            Some(slot) if current.is_none() || self.apps[slot].program_name() == name => Some(slot),
+            Some(slot) if is_installed(app) && self.apps[slot].program_name().is_empty() => {
+                self.apps[slot].set_program_name(name);
+                Some(slot)
+            }
             _ => {
                 if let Some(slot) = live {
                     self.apps[slot].closed = true;
@@ -934,7 +1137,11 @@ impl LedgerIndex {
                     self.apps_rolled = self.apps_rolled.saturating_add(1);
                     oldest(&self.apps[..self.app_count])
                 };
-                self.apps[slot] = AppSummary::for_app(app);
+                // In place: a summary is 5 KiB, too much for the audit service's stack twice.
+                let summary = &mut self.apps[slot];
+                *summary = AppSummary::EMPTY;
+                summary.app = app;
+                summary.set_program_name(name);
                 slot
             }
         };
@@ -956,6 +1163,23 @@ impl LedgerIndex {
             if access.net_phase() == Some(NetAccessPhase::Name) {
                 self.add_name(&access);
                 return;
+            }
+            // #561: an install or removal, then its name.
+            if access.class == ResourceClass::PersistentObject {
+                let head = AppAudit::from_head(
+                    access.phase,
+                    access.resource_id,
+                    access.detail,
+                    access.count,
+                );
+                if let Some(audit) = head {
+                    self.begin_app(&access, audit);
+                    return;
+                }
+                if access.phase == APP_AUDIT_PHASE_NAME {
+                    self.add_app_name(&access);
+                    return;
+                }
             }
             self.finish();
             self.add_access(&access, at);
@@ -1081,7 +1305,9 @@ impl LedgerIndex {
     }
 
     /// Ends a lookup still waiting for its name, keeping what arrived of it.
+    /// An install or removal whose name had not all arrived (#561) names nothing.
     pub fn finish(&mut self) {
+        self.pending_app = None;
         let Some(pending) = self.pending.take() else {
             return;
         };
@@ -1233,7 +1459,12 @@ impl LedgerIndex {
             return;
         };
         self.close_renamed(source);
-        let source_name = name_tag(table_name(source));
+        // #561: an installed program's number keeps its name, so its pastes need no tag.
+        let source_name = if is_installed(source) {
+            0
+        } else {
+            name_tag(table_name(source))
+        };
         let summary = self.summary_for(access.app);
         summary.touch(at);
         let entry = upsert(
@@ -1515,6 +1746,9 @@ fn get(bytes: &[u8], offset: usize) -> u64 {
 fn put(bytes: &mut [u8], offset: usize, value: u64) {
     bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
 }
+
+mod installed;
+pub use installed::{InstalledNames, LEDGER_INSTALLED_NAMES, LEDGER_NAMES_BLOCK_BYTES};
 
 #[cfg(test)]
 pub(crate) mod tests;

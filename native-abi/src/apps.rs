@@ -55,7 +55,7 @@
 //! | Bytes | Field |
 //! |---|---|
 //! | 0..8 | magic [`INSTALL_RECORD_MAGIC`] |
-//! | 8 | format version, [`INSTALL_RECORD_VERSION`] |
+//! | 8 | format version: [`INSTALL_RECORD_VERSION`] (2), or [`INSTALL_RECORD_VERSION_1`] |
 //! | 9 | name length, 1 to [`APP_NAME_MAX`] |
 //! | 10..12 | program number (`u16`), [`PROGRAM_INSTALLED_MIN`] or above |
 //! | 12..18 | the app's version: major, minor, patch (`u16` each) |
@@ -63,10 +63,22 @@
 //! | 24..32 | requested grants (`u64`): bit `n` is the package grant id `n` |
 //! | 32..40 | allowed grants (`u64`), a subset of the requested ones and of [`INSTALLABLE_GRANTS`] |
 //! | 40..44 | package length in bytes (`u32`), 1 to [`APPS_MAX_BYTES`] |
-//! | 44..48 | reserved, zero |
+//! | 44..46 | version 2: approved heap pages (`u16`), 0 to [`APPROVED_HEAP_PAGES_MAX`]; version 1: zero |
+//! | 46..48 | version 2: approved stack pages (`u16`), 0 to [`APPROVED_STACK_PAGES_MAX`]; version 1: zero |
 //! | 48..80 | the package's SHA-256 (the hash its header holds) |
 //! | 80..112 | name, zero-padded |
 //! | 112..128 | reserved, zero |
+//!
+//! **Approved memory** (#563). A version 2 record states the heap and stack pages the person
+//! installing saw and approved: the installer writes the manifest's own figures, and the
+//! kernel refuses to start a package whose manifest asks for more than its record approved
+//! (a changed package is refused earlier, by its hash, so this catches a record approving less
+//! than its own package asks for). Only version 2 records are written: the storage service
+//! refuses a new version 1 record in the apps folder (#561 review). A
+//! version 1 record (written before #563) approved no figure: it still decodes, with
+//! [`InstallRecord::memory`] `None`, and the kernel starts it within the installed-app caps
+//! alone ([`APPROVED_HEAP_PAGES_MAX`], [`APPROVED_STACK_PAGES_MAX`]), the only limit there was
+//! when it was installed. `app list` shows such a record's memory as not recorded.
 //!
 //! The grant bits use the package format's grant ids (`clean_slate_package::GrantId`, 1 to
 //! [`GRANT_ID_MAX`]); bit 0 and the bits above [`GRANT_ID_MAX`] are always clear.
@@ -124,8 +136,15 @@ pub const PROGRAM_NUMBERS_END: u32 = u16::MAX as u32 + 1;
 
 /// The first bytes of every install record.
 pub const INSTALL_RECORD_MAGIC: [u8; 8] = *b"CSAPPREC";
-/// The only record format version this crate reads and writes.
-pub const INSTALL_RECORD_VERSION: u8 = 1;
+/// The record format version the installer writes: 2 since approved memory (#563).
+pub const INSTALL_RECORD_VERSION: u8 = 2;
+/// The first record format version, without approved memory (#447). Still read.
+pub const INSTALL_RECORD_VERSION_1: u8 = 1;
+/// Most heap pages (native memory budget) an installed app may ask for and a record may
+/// approve: 1 MiB. The kernel refuses a package asking for more, whatever its record says.
+pub const APPROVED_HEAP_PAGES_MAX: u16 = 256;
+/// Most user stack pages an installed app may ask for and a record may approve: 64 KiB.
+pub const APPROVED_STACK_PAGES_MAX: u16 = 16;
 /// Bytes of an install record.
 pub const INSTALL_RECORD_BYTES: usize = 128;
 
@@ -356,6 +375,17 @@ pub enum RecordError {
     BadPackageLength,
     /// A reserved byte or the name's padding is not zero.
     ReservedNotZero,
+    /// Approved heap or stack pages over [`APPROVED_HEAP_PAGES_MAX`] or
+    /// [`APPROVED_STACK_PAGES_MAX`].
+    BadMemory,
+}
+
+/// The memory a version 2 record approved (#563): the package's heap pages (its native memory
+/// budget) and user stack pages, as its manifest states them at install.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ApprovedMemory {
+    pub heap_pages: u16,
+    pub stack_pages: u16,
 }
 
 /// What the installer recorded for one installed package.
@@ -376,6 +406,10 @@ pub struct InstallRecord {
     pub package_len: u32,
     /// The package's SHA-256, as its header holds it.
     pub package_sha256: [u8; PACKAGE_HASH_BYTES],
+    /// The memory the person installing approved (#563): `Some` for a version 2 record,
+    /// `None` for a version 1 record, which approved no figure. [`Self::encode`] writes
+    /// version 2 when it is `Some` and version 1 when it is `None`.
+    pub memory: Option<ApprovedMemory>,
 }
 
 impl InstallRecord {
@@ -403,9 +437,18 @@ impl InstallRecord {
             allowed,
             package_len,
             package_sha256,
+            memory: None,
         };
         record.check()?;
         Ok(record)
+    }
+
+    /// The record with `memory` approved (#563), so it encodes as version 2; checked as
+    /// [`Self::decode`] checks one.
+    pub fn with_memory(mut self, memory: ApprovedMemory) -> Result<Self, RecordError> {
+        self.memory = Some(memory);
+        self.check()?;
+        Ok(self)
     }
 
     /// The app's name.
@@ -429,13 +472,27 @@ impl InstallRecord {
         if self.package_len == 0 || u64::from(self.package_len) > APPS_MAX_BYTES {
             return Err(RecordError::BadPackageLength);
         }
+        if self.memory.is_some_and(|memory| {
+            memory.heap_pages > APPROVED_HEAP_PAGES_MAX
+                || memory.stack_pages > APPROVED_STACK_PAGES_MAX
+        }) {
+            return Err(RecordError::BadMemory);
+        }
         Ok(())
     }
 
+    /// The record's bytes: version 2 with approved memory, version 1 without.
     pub fn encode(&self) -> [u8; INSTALL_RECORD_BYTES] {
         let mut out = [0u8; INSTALL_RECORD_BYTES];
         out[..8].copy_from_slice(&INSTALL_RECORD_MAGIC);
-        out[8] = INSTALL_RECORD_VERSION;
+        out[8] = match self.memory {
+            Some(memory) => {
+                out[44..46].copy_from_slice(&memory.heap_pages.to_le_bytes());
+                out[46..48].copy_from_slice(&memory.stack_pages.to_le_bytes());
+                INSTALL_RECORD_VERSION
+            }
+            None => INSTALL_RECORD_VERSION_1,
+        };
         out[9] = self.name_len;
         out[10..12].copy_from_slice(&self.program.to_le_bytes());
         for (index, part) in self.version.iter().enumerate() {
@@ -450,10 +507,11 @@ impl InstallRecord {
         out
     }
 
-    /// Checks `bytes` as a whole record. Every field is bounded: a name of 1 to
-    /// [`APP_NAME_MAX`] installable bytes with zero padding, a program number in the installed
-    /// range, known grant bits with the allowed ones requested and installable, a package
-    /// length within [`APPS_MAX_BYTES`], and every reserved byte zero.
+    /// Checks `bytes` as a whole record of either version. Every field is bounded: a name of 1
+    /// to [`APP_NAME_MAX`] installable bytes with zero padding, a program number in the
+    /// installed range, known grant bits with the allowed ones requested and installable, a
+    /// package length within [`APPS_MAX_BYTES`], approved memory (version 2) within the caps,
+    /// and every reserved byte zero (bytes 44..48 too in version 1).
     pub fn decode(bytes: &[u8]) -> Result<Self, RecordError> {
         if bytes.len() != INSTALL_RECORD_BYTES {
             return Err(RecordError::BadLength);
@@ -461,12 +519,18 @@ impl InstallRecord {
         if bytes[..8] != INSTALL_RECORD_MAGIC {
             return Err(RecordError::BadMagic);
         }
-        if bytes[8] != INSTALL_RECORD_VERSION {
-            return Err(RecordError::UnsupportedVersion(bytes[8]));
+        let version = bytes[8];
+        if version != INSTALL_RECORD_VERSION && version != INSTALL_RECORD_VERSION_1 {
+            return Err(RecordError::UnsupportedVersion(version));
         }
+        let memory_reserved = if version == INSTALL_RECORD_VERSION_1 {
+            44..48
+        } else {
+            44..44
+        };
         let reserved = [
             18..24,
-            44..48,
+            memory_reserved,
             NAME_AT + FOLDER_NAME_MAX..INSTALL_RECORD_BYTES,
         ];
         if reserved
@@ -491,7 +555,7 @@ impl InstallRecord {
         };
         let mut package_sha256 = [0u8; PACKAGE_HASH_BYTES];
         package_sha256.copy_from_slice(&bytes[HASH_AT..NAME_AT]);
-        Self::new(
+        let record = Self::new(
             &name_field[..name_len],
             u16_at(10),
             [u16_at(12), u16_at(14), u16_at(16)],
@@ -499,8 +563,212 @@ impl InstallRecord {
             u64_at(32),
             u32::from_le_bytes([bytes[40], bytes[41], bytes[42], bytes[43]]),
             package_sha256,
+        )?;
+        if version == INSTALL_RECORD_VERSION_1 {
+            return Ok(record);
+        }
+        record.with_memory(ApprovedMemory {
+            heap_pages: u16_at(44),
+            stack_pages: u16_at(46),
+        })
+    }
+}
+
+// --- Install and remove audit records (#561) ---
+
+/// The storage service reports an install or a removal in the apps folder (#561), while it
+/// serves the request that made it: `rsi` = service role handle, `rdx` = request id (in
+/// service), `r10` = the `NAME.app` file's store id, `r8` = [`APP_RECORD_INSTALLED`] or
+/// [`APP_RECORD_REMOVED`], `r9` = the address of the [`INSTALL_RECORD_BYTES`] bytes of the
+/// install record in the service's memory: the bytes the request wrote, or the bytes of the
+/// record it removed. The kernel takes it only for a request through the apps folder's
+/// capability (`Grant::AppInstaller`), a write of that file (install) or a removal from the
+/// folder (remove); it decodes the bytes itself ([`InstallRecord::decode`], and the name must
+/// not be reserved; an install must be version 2, [`INSTALL_RECORD_VERSION`]), requires them to
+/// be the bytes the request carried when it carried them itself, takes one report per request,
+/// and writes [`app_audit_words`] into the audit log as `PersistentObject` access records
+/// charged to the client, with the app it attested at submit, in a ring lane of their own
+/// (`AUDIT_FLAG_INSTALL`). The storage service refuses every change to a `NAME.app` file it
+/// could not report this way (`clean_slate_store::access::apps_folder_rule`).
+pub const OBJECT_SUBOP_RECORD_APP: u64 = 9;
+/// [`OBJECT_SUBOP_RECORD_APP`]'s `r8`: the request wrote a whole install record.
+pub const APP_RECORD_INSTALLED: u64 = 0;
+/// [`OBJECT_SUBOP_RECORD_APP`]'s `r8`: the request removed an install record.
+pub const APP_RECORD_REMOVED: u64 = 1;
+
+/// The access record phase (`PersistentObject` class) of an install's head record. Clear of
+/// the `FileAccess` modes (0 to 4), so a file ledger never takes it for a file access.
+pub const APP_AUDIT_PHASE_INSTALLED: u8 = 16;
+/// The phase of a removal's head record.
+pub const APP_AUDIT_PHASE_REMOVED: u8 = 17;
+/// The phase of a record carrying [`APP_AUDIT_NAME_CHUNK_BYTES`] bytes of the app's name,
+/// right after its head record.
+pub const APP_AUDIT_PHASE_NAME: u8 = 18;
+/// Bytes of the package hash an audit record carries: its first 8.
+pub const APP_AUDIT_HASH_BYTES: usize = 8;
+/// Bytes of the name one name record carries (its `resource_id` and `detail`).
+pub const APP_AUDIT_NAME_CHUNK_BYTES: usize = 16;
+/// Most records one install or removal takes: its head and the name records.
+pub const APP_AUDIT_MAX_RECORDS: usize = 1 + APP_NAME_MAX.div_ceil(APP_AUDIT_NAME_CHUNK_BYTES);
+
+const _: () = assert!(APP_AUDIT_MAX_RECORDS == 3);
+const _: () = assert!(KNOWN_GRANTS < 1 << 12);
+const _: () = assert!(APPROVED_HEAP_PAGES_MAX < 1 << 9 && APPROVED_STACK_PAGES_MAX < 1 << 5);
+
+const AUDIT_REQUESTED_SHIFT: u32 = 16;
+const AUDIT_ALLOWED_SHIFT: u32 = 28;
+const AUDIT_HEAP_SHIFT: u32 = 40;
+const AUDIT_STACK_SHIFT: u32 = 49;
+const AUDIT_MEMORY_BIT: u64 = 1 << 54;
+const AUDIT_DETAIL_BITS: u64 = (1 << 55) - 1;
+
+/// What an install or removal audit record says (#561), but the name: its head record's
+/// `phase`, `resource_id` (the hash prefix, little-endian), `detail` and `count` (the name's
+/// length). `detail` holds, from bit 0: the program number (16 bits), the requested grants
+/// (12 bits, grant id bits as in the record), the allowed grants (12), the approved heap pages
+/// (9) and stack pages (5), and bit 54 set when the record approved memory (version 2); the
+/// rest are zero.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AppAudit {
+    pub removed: bool,
+    pub program: u16,
+    pub requested: u64,
+    pub allowed: u64,
+    pub hash_prefix: [u8; APP_AUDIT_HASH_BYTES],
+    pub memory: Option<ApprovedMemory>,
+    /// The name's length, 1 to [`APP_NAME_MAX`]; the name follows in name records.
+    pub name_len: u8,
+}
+
+impl AppAudit {
+    /// What an install (`removed` false) or removal of `record` reports.
+    pub fn of(record: &InstallRecord, removed: bool) -> Self {
+        let mut hash_prefix = [0u8; APP_AUDIT_HASH_BYTES];
+        hash_prefix.copy_from_slice(&record.package_sha256[..APP_AUDIT_HASH_BYTES]);
+        Self {
+            removed,
+            program: record.program,
+            requested: record.requested,
+            allowed: record.allowed,
+            hash_prefix,
+            memory: record.memory,
+            name_len: record.name_len,
+        }
+    }
+
+    /// The head record's `(phase, resource_id, detail, count)`.
+    pub fn head(&self) -> (u8, u64, u64, u32) {
+        let (heap, stack, flag) = match self.memory {
+            Some(memory) => (
+                u64::from(memory.heap_pages),
+                u64::from(memory.stack_pages),
+                AUDIT_MEMORY_BIT,
+            ),
+            None => (0, 0, 0),
+        };
+        let detail = u64::from(self.program)
+            | (self.requested & KNOWN_GRANTS) << AUDIT_REQUESTED_SHIFT
+            | (self.allowed & KNOWN_GRANTS) << AUDIT_ALLOWED_SHIFT
+            | heap << AUDIT_HEAP_SHIFT
+            | stack << AUDIT_STACK_SHIFT
+            | flag;
+        let phase = if self.removed {
+            APP_AUDIT_PHASE_REMOVED
+        } else {
+            APP_AUDIT_PHASE_INSTALLED
+        };
+        (
+            phase,
+            u64::from_le_bytes(self.hash_prefix),
+            detail,
+            u32::from(self.name_len),
         )
     }
+
+    /// The head record `(phase, resource_id, detail, count)` says, checked as a record is: a
+    /// program number in the installed range, known grant bits with the allowed ones requested
+    /// and installable, approved memory within the caps, a name length an app name can have,
+    /// and every other bit zero. `None` for anything else.
+    pub fn from_head(phase: u8, resource_id: u64, detail: u64, count: u32) -> Option<Self> {
+        let removed = match phase {
+            APP_AUDIT_PHASE_INSTALLED => false,
+            APP_AUDIT_PHASE_REMOVED => true,
+            _ => return None,
+        };
+        let field = |shift: u32, bits: u32| (detail >> shift) & ((1 << bits) - 1);
+        let program = field(0, 16) as u16;
+        let requested = field(AUDIT_REQUESTED_SHIFT, 12);
+        let allowed = field(AUDIT_ALLOWED_SHIFT, 12);
+        let (heap, stack) = (field(AUDIT_HEAP_SHIFT, 9), field(AUDIT_STACK_SHIFT, 5));
+        let memory = (detail & AUDIT_MEMORY_BIT != 0).then_some(ApprovedMemory {
+            heap_pages: heap as u16,
+            stack_pages: stack as u16,
+        });
+        let name_len = u8::try_from(count).ok()?;
+        let fits = detail & !AUDIT_DETAIL_BITS == 0
+            && program >= PROGRAM_INSTALLED_MIN
+            && (requested | allowed) & !KNOWN_GRANTS == 0
+            && allowed & !requested == 0
+            && allowed & !INSTALLABLE_GRANTS == 0
+            && (memory.is_some() || heap | stack == 0)
+            && heap <= u64::from(APPROVED_HEAP_PAGES_MAX)
+            && stack <= u64::from(APPROVED_STACK_PAGES_MAX)
+            && (1..=APP_NAME_MAX).contains(&usize::from(name_len));
+        fits.then_some(Self {
+            removed,
+            program,
+            requested,
+            allowed,
+            hash_prefix: resource_id.to_le_bytes(),
+            memory,
+            name_len,
+        })
+    }
+}
+
+/// The access records an install (`removed` false) or removal of `record` is written as
+/// (#561), each `(phase, resource_id, detail, count)`: the head ([`AppAudit::head`]), then one
+/// name record per [`APP_AUDIT_NAME_CHUNK_BYTES`] bytes of the name, its `resource_id` and
+/// `detail` the bytes (little-endian, zero past the name) and its `count` their offset in it.
+pub fn app_audit_words(
+    record: &InstallRecord,
+    removed: bool,
+) -> ([(u8, u64, u64, u32); APP_AUDIT_MAX_RECORDS], usize) {
+    let mut out = [(0u8, 0u64, 0u64, 0u32); APP_AUDIT_MAX_RECORDS];
+    out[0] = AppAudit::of(record, removed).head();
+    let mut count = 1;
+    for (index, chunk) in record.name().chunks(APP_AUDIT_NAME_CHUNK_BYTES).enumerate() {
+        let mut bytes = [0u8; APP_AUDIT_NAME_CHUNK_BYTES];
+        bytes[..chunk.len()].copy_from_slice(chunk);
+        let (low, high) = bytes.split_at(8);
+        let word = |part: &[u8]| {
+            let mut word = [0u8; 8];
+            word.copy_from_slice(part);
+            u64::from_le_bytes(word)
+        };
+        out[count] = (
+            APP_AUDIT_PHASE_NAME,
+            word(low),
+            word(high),
+            (index * APP_AUDIT_NAME_CHUNK_BYTES) as u32,
+        );
+        count += 1;
+    }
+    (out, count)
+}
+
+/// The name bytes a name record's `resource_id` and `detail` carry.
+pub fn app_audit_name_chunk(resource_id: u64, detail: u64) -> [u8; APP_AUDIT_NAME_CHUNK_BYTES] {
+    let mut out = [0u8; APP_AUDIT_NAME_CHUNK_BYTES];
+    out[..8].copy_from_slice(&resource_id.to_le_bytes());
+    out[8..].copy_from_slice(&detail.to_le_bytes());
+    out
+}
+
+/// Whether `name`, read back from audit records, may name an installed program (#561): an
+/// installable name that is not reserved. A name that fails this is never shown as one.
+pub fn audited_app_name(name: &[u8]) -> bool {
+    valid_app_name(name) && !reserved_app_name(name)
 }
 
 #[cfg(test)]
@@ -552,7 +820,12 @@ mod tests {
             InstallRecord::decode(&bytes)
         };
         assert_eq!(mutate(0, b'X'), Err(RecordError::BadMagic));
-        assert_eq!(mutate(8, 2), Err(RecordError::UnsupportedVersion(2)));
+        for version in [0, 3, 0xff] {
+            assert_eq!(
+                mutate(8, version),
+                Err(RecordError::UnsupportedVersion(version))
+            );
+        }
         assert_eq!(mutate(9, 0), Err(RecordError::BadName));
         assert_eq!(mutate(9, 27), Err(RecordError::BadName));
         // A length shorter than the name leaves name bytes in the padding.
@@ -613,6 +886,148 @@ mod tests {
             assert!(with(1 << id, 0).is_ok(), "{id}");
         }
         assert_eq!(KNOWN_GRANTS, 0b1111_1111_1110);
+    }
+
+    /// #561: an install's audit records carry the program, the grants, the hash prefix and the
+    /// approved memory in the head, and the name in records of 16 bytes after it.
+    #[test]
+    fn install_audit_records_round_trip_and_carry_the_name_in_chunks() {
+        let record = hello().with_memory(MEMORY).unwrap();
+        let (words, count) = app_audit_words(&record, false);
+        assert_eq!(count, 2);
+        let (phase, resource, detail, name_len) = words[0];
+        assert_eq!(phase, APP_AUDIT_PHASE_INSTALLED);
+        assert_eq!(resource.to_le_bytes(), [0xAB; 8]);
+        let audit = AppAudit::from_head(phase, resource, detail, name_len).unwrap();
+        assert_eq!(audit, AppAudit::of(&record, false));
+        assert_eq!(
+            (audit.program, audit.requested, audit.allowed, audit.memory),
+            (0x8000, (1 << 1) | (1 << 9), 1 << 1, Some(MEMORY))
+        );
+        assert_eq!(usize::from(audit.name_len), 5);
+        assert_eq!(words[1].0, APP_AUDIT_PHASE_NAME);
+        assert_eq!(words[1].3, 0);
+        assert_eq!(
+            &app_audit_name_chunk(words[1].1, words[1].2)[..],
+            b"hello\0\0\0\0\0\0\0\0\0\0\0"
+        );
+        // A removal of a version 1 record: no memory.
+        let (words, _) = app_audit_words(&hello(), true);
+        let removed = AppAudit::from_head(words[0].0, words[0].1, words[0].2, words[0].3).unwrap();
+        assert!(removed.removed);
+        assert_eq!(removed.memory, None);
+        // The longest name takes two name records.
+        let long =
+            InstallRecord::new(&[b'x'; APP_NAME_MAX], 0x9000, [0; 3], 0, 0, 1, [0; 32]).unwrap();
+        let (words, count) = app_audit_words(&long, false);
+        assert_eq!(count, APP_AUDIT_MAX_RECORDS);
+        assert_eq!((words[1].3, words[2].3), (0, 16));
+        let tail = app_audit_name_chunk(words[2].1, words[2].2);
+        assert_eq!(&tail[..10], &[b'x'; 10]);
+        assert!(tail[10..].iter().all(|byte| *byte == 0));
+    }
+
+    /// #561: a head that no record could have written is no install.
+    #[test]
+    fn a_head_no_record_could_write_is_refused() {
+        let (words, _) = app_audit_words(&hello().with_memory(MEMORY).unwrap(), false);
+        let (phase, resource, detail, count) = words[0];
+        let head = |phase, detail, count| AppAudit::from_head(phase, resource, detail, count);
+        assert!(head(phase, detail, count).is_some());
+        for bad_phase in [0, 4, APP_AUDIT_PHASE_NAME, 255] {
+            assert_eq!(head(bad_phase, detail, count), None);
+        }
+        for bad_count in [0, 27, 256] {
+            assert_eq!(head(phase, detail, bad_count), None);
+        }
+        // A program number below the installed range.
+        assert_eq!(head(phase, detail & !0xFFFF | 0x7FFF, count), None);
+        // Bit 0 of the grants, an allowed grant not requested, a set reserved bit.
+        assert_eq!(head(phase, detail | 1 << 16, count), None);
+        assert_eq!(head(phase, detail | 1 << (28 + 2), count), None);
+        assert_eq!(head(phase, detail | 1 << 55, count), None);
+        assert_eq!(head(phase, detail | 1 << 63, count), None);
+        // Heap over the cap; memory bits without the memory flag.
+        assert_eq!(head(phase, detail | 0x1FF << 40, count), None);
+        assert_eq!(head(phase, detail & !(1 << 54), count), None);
+        assert!(audited_app_name(b"greeter"));
+        for bad in [&b"hello"[..], b"Nsh", b"a/b", b"", b"a b"] {
+            assert!(!audited_app_name(bad), "{bad:?}");
+        }
+    }
+
+    const MEMORY: ApprovedMemory = ApprovedMemory {
+        heap_pages: 0x00ff,
+        stack_pages: 4,
+    };
+
+    /// #563: a record with approved memory is version 2, the pages at bytes 44..48.
+    #[test]
+    fn a_version_2_record_carries_approved_memory() {
+        let record = hello().with_memory(MEMORY).unwrap();
+        let bytes = record.encode();
+        assert_eq!(bytes[8], 2);
+        assert_eq!(&bytes[44..48], &[0xff, 0, 4, 0]);
+        // Everything else is as version 1 writes it.
+        let v1 = hello().encode();
+        assert_eq!(&bytes[..8], &v1[..8]);
+        assert_eq!(&bytes[9..44], &v1[9..44]);
+        assert_eq!(&bytes[48..], &v1[48..]);
+        assert_eq!(InstallRecord::decode(&bytes), Ok(record));
+        assert_eq!(record.memory, Some(MEMORY));
+        // A version 1 record still decodes, approving no figure.
+        assert_eq!(InstallRecord::decode(&v1).map(|r| r.memory), Ok(None));
+    }
+
+    /// #563: version 2's memory fields are bounded by the installed-app caps, and the same
+    /// bytes in a version 1 record are reserved.
+    #[test]
+    fn approved_memory_is_bounded_and_reserved_in_version_1() {
+        let at_caps = ApprovedMemory {
+            heap_pages: APPROVED_HEAP_PAGES_MAX,
+            stack_pages: APPROVED_STACK_PAGES_MAX,
+        };
+        assert!(hello().with_memory(at_caps).is_ok());
+        for over in [
+            ApprovedMemory {
+                heap_pages: APPROVED_HEAP_PAGES_MAX + 1,
+                ..at_caps
+            },
+            ApprovedMemory {
+                stack_pages: APPROVED_STACK_PAGES_MAX + 1,
+                ..at_caps
+            },
+        ] {
+            assert_eq!(hello().with_memory(over), Err(RecordError::BadMemory));
+        }
+        let good = hello().with_memory(MEMORY).unwrap().encode();
+        let mutate = |at: usize, value: u8| {
+            let mut bytes = good;
+            bytes[at] = value;
+            InstallRecord::decode(&bytes)
+        };
+        // 0x01ff heap pages, 0x0104 stack pages.
+        assert_eq!(mutate(45, 1), Err(RecordError::BadMemory));
+        assert_eq!(mutate(47, 1), Err(RecordError::BadMemory));
+        assert_eq!(
+            mutate(44, 0).map(|record| record.memory),
+            Ok(Some(ApprovedMemory {
+                heap_pages: 0,
+                ..MEMORY
+            }))
+        );
+        // Version 2's bytes read as version 1: its memory is in reserved bytes.
+        assert_eq!(mutate(8, 1), Err(RecordError::ReservedNotZero));
+        // Version 1's bytes read as version 2: no memory approved at all.
+        let mut v1 = hello().encode();
+        v1[8] = 2;
+        assert_eq!(
+            InstallRecord::decode(&v1).map(|record| record.memory),
+            Ok(Some(ApprovedMemory {
+                heap_pages: 0,
+                stack_pages: 0
+            }))
+        );
     }
 
     #[test]
