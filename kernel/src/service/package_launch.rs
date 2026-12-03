@@ -25,7 +25,9 @@
 //! 9. it is a console program: no window, linked at the program address, and its image ends
 //!    below its launch page, as a program-table image must ([`PROGRAM_IMAGE_SPAN`]);
 //! 10. it asks for at most [`INSTALLED_HEAP_PAGES_MAX`] heap pages and
-//!     [`INSTALLED_STACK_PAGES_MAX`] stack pages;
+//!     [`INSTALLED_STACK_PAGES_MAX`] stack pages, and (#563) for a version 2 record at most
+//!     the heap and stack pages the record approved ([`PackageRefusal::MemoryNotApproved`],
+//!     audited); a version 1 record approved no figure and is held to those caps alone;
 //! 11. no running program has its number under another name, or its name under another number.
 //!
 //! Only then does the kernel map the image ([`PackagePlan`]). The image's memory budget is the
@@ -34,8 +36,8 @@
 
 use clean_slate_native_abi::apps::{
     app_of_record_file, package_file_name, record_file_name, reserved_app_name, same_app_name,
-    AppFileName, InstallRecord, RecordError, APPS_MAX_INSTALLED, APPS_MAX_OBJECTS,
-    INSTALLABLE_GRANTS, INSTALL_RECORD_BYTES,
+    AppFileName, InstallRecord, RecordError, APPROVED_HEAP_PAGES_MAX, APPROVED_STACK_PAGES_MAX,
+    APPS_MAX_INSTALLED, APPS_MAX_OBJECTS, INSTALLABLE_GRANTS, INSTALL_RECORD_BYTES,
 };
 use clean_slate_native_abi::object::{
     FolderEntryKind, FolderRecord, FOLDER_LIST_RECORDS, FOLDER_RECORD_BYTES,
@@ -53,13 +55,15 @@ pub(crate) const PROGRAM_LOAD_BASE: u64 = 0x0000_4000_0000_0000;
 /// Most bytes a program's image spans from its load base, zero fill included: up to its launch
 /// page, as for a program-table image.
 pub(crate) const PROGRAM_IMAGE_SPAN: u64 = PROGRAM_LAUNCH_PAGE_ADDRESS - PROGRAM_LOAD_BASE;
-/// Most heap pages (native memory budget) an installed app may ask for: 1 MiB. The program
-/// table's programs have none; the package format alone would allow 64 MiB, and six running
-/// children could then hold 384 MiB. A package asking for more is refused, not clamped.
-pub(crate) const INSTALLED_HEAP_PAGES_MAX: u64 = 256;
-/// Most user stack pages an installed app may ask for: 64 KiB, twice the program table's
-/// largest (`hostile`, 8 pages).
-pub(crate) const INSTALLED_STACK_PAGES_MAX: u64 = 16;
+/// Most heap pages (native memory budget) an installed app may ask for: 1 MiB
+/// (`APPROVED_HEAP_PAGES_MAX`). The program table's programs have none; the package format
+/// alone would allow 64 MiB, and six running children could then hold 384 MiB. A package
+/// asking for more is refused, not clamped.
+pub(crate) const INSTALLED_HEAP_PAGES_MAX: u64 = APPROVED_HEAP_PAGES_MAX as u64;
+/// Most user stack pages an installed app may ask for: 64 KiB (`APPROVED_STACK_PAGES_MAX`),
+/// twice the program table's largest (`hostile`, 8 pages).
+pub(crate) const INSTALLED_STACK_PAGES_MAX: u64 = APPROVED_STACK_PAGES_MAX as u64;
+const _: () = assert!(INSTALLED_HEAP_PAGES_MAX == 256 && INSTALLED_STACK_PAGES_MAX == 16);
 
 /// Why an installed package was not started.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,6 +104,8 @@ pub(crate) enum PackageRefusal {
     HeapTooLarge,
     /// More stack pages than [`INSTALLED_STACK_PAGES_MAX`].
     StackTooLarge,
+    /// More heap or stack pages than the install record approved (#563).
+    MemoryNotApproved,
     /// A running program has this number under another name, or this name under another
     /// number.
     ProgramNumberInUse,
@@ -127,6 +133,7 @@ impl PackageRefusal {
             Self::ImageSpan => package_refusal::IMAGE_SPAN,
             Self::HeapTooLarge => package_refusal::HEAP,
             Self::StackTooLarge => package_refusal::STACK,
+            Self::MemoryNotApproved => package_refusal::MEMORY_NOT_APPROVED,
             Self::ProgramNumberInUse => package_refusal::PROGRAM_IN_USE,
         }
     }
@@ -154,6 +161,7 @@ impl PackageRefusal {
             Self::ImageSpan => "image-span",
             Self::HeapTooLarge => "heap-too-large",
             Self::StackTooLarge => "stack-too-large",
+            Self::MemoryNotApproved => "memory-not-approved",
             Self::ProgramNumberInUse => "program-number-in-use",
         }
     }
@@ -333,6 +341,15 @@ pub(crate) fn check_install<'a>(
     if u64::from(package.stack_pages()) > INSTALLED_STACK_PAGES_MAX {
         return Err(PackageRefusal::StackTooLarge);
     }
+    // #563: a version 2 record states what the person installing approved; a version 1
+    // record approved no figure and is held to the caps above alone.
+    if let Some(approved) = record.memory {
+        if package.heap_pages() > u32::from(approved.heap_pages)
+            || package.stack_pages() > u32::from(approved.stack_pages)
+        {
+            return Err(PackageRefusal::MemoryNotApproved);
+        }
+    }
     if in_use(record.program, name) {
         return Err(PackageRefusal::ProgramNumberInUse);
     }
@@ -366,6 +383,201 @@ pub(crate) const LOAD_TIMEOUT_NS: u64 = 10_000_000_000;
 /// Most listing pages a load reads: as many as the apps folder's object limit fills, and one
 /// more for the short page that ends the listing. A service that answers more is refused.
 pub(crate) const LIST_PAGES_MAX: usize = APPS_MAX_OBJECTS.div_ceil(FOLDER_LIST_RECORDS) + 1;
+
+/// Most callers waiting for the loader at once (#563). One more gets `STATUS_EAGAIN` at once.
+pub(crate) const LOADER_QUEUE_MAX: usize = 8;
+/// Most places one manifest row's processes (an instance and the programs it started) hold in
+/// the line at once: half of it, so one row's spawner and its children never fill it.
+pub(crate) const LOADER_ROW_MAX: usize = LOADER_QUEUE_MAX / 2;
+/// Longest a caller waits for the loader (#563): its turn comes after at most
+/// `LOADER_QUEUE_MAX - 1` callers ahead of it and the load in progress, each bounded by
+/// [`LOAD_TIMEOUT_NS`] (80 s), and one more load's time is slack for the starts and checks
+/// between loads. The wait covers reaching the loader only: the caller's own load then has a
+/// deadline of its own. A place's deadline is also at least `2 * LOADER_STALE_NS` after the one
+/// before it ([`LoaderQueue::turn`]), so the last of eight waits at most 106 s. Past it the
+/// start ends with `STATUS_ETIMEDOUT`.
+pub(crate) const LOADER_WAIT_NS: u64 = LOAD_TIMEOUT_NS * (LOADER_QUEUE_MAX as u64 + 1);
+/// How long past its deadline a place may stay before any caller's turn takes it away (#563
+/// review M2): a waiter blocks until its deadline and then asks again itself, so a place still
+/// there this long after it is one nobody will come back for.
+pub(crate) const LOADER_STALE_NS: u64 = LOAD_TIMEOUT_NS / 10;
+
+/// What a caller asking for the loader does ([`LoaderQueue::turn`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Turn {
+    /// The loader is the caller's: begin its load now.
+    Begin,
+    /// Wait in line until the loader is freed or `deadline_ns`, then ask again. The deadline
+    /// is the caller's own, or sooner, when the place ahead of it would turn stale first
+    /// ([`LoaderQueue::turn`]).
+    Wait { deadline_ns: u64 },
+    /// The line, or the caller's row's share of it, is full: `STATUS_EAGAIN`.
+    Full,
+    /// The caller waited [`LOADER_WAIT_NS`] without its turn: `STATUS_ETIMEDOUT`.
+    TimedOut,
+}
+
+/// A [`LoaderQueue::turn`]: what the caller does, and whether places were given up, so the
+/// line must be woken to ask again (when the loader is free).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Answer {
+    pub(crate) turn: Turn,
+    pub(crate) wake_line: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Waiter {
+    caller: u64,
+    /// The manifest row the caller counts as ([`LOADER_ROW_MAX`]).
+    row: u64,
+    deadline_ns: u64,
+}
+
+const NO_WAITER: Waiter = Waiter {
+    caller: 0,
+    row: 0,
+    deadline_ns: 0,
+};
+
+/// The callers waiting for the one loader (#563), in arrival order. There is still one load
+/// at a time and one set of buffers; a caller that finds the loader busy, or another caller
+/// ahead of it in line, waits instead of failing, and the loader goes to the first in line
+/// once it is free. So a caller that starts installed apps in a loop asks again behind
+/// everyone who arrived during its load: another caller's start begins after at most as many
+/// loads as there were callers ahead of it when it arrived, and one more (the load in
+/// progress). It holds no memory of its own and does no I/O, so it is host-tested.
+///
+/// One place per caller; at most [`LOADER_ROW_MAX`] per manifest row. Every place ends: the
+/// caller's turn ([`Turn::Begin`]), its own deadline ([`Turn::TimedOut`]), [`Self::leave`]
+/// (each START that returns without blocking, and teardown), or, for one nobody came back for,
+/// [`LOADER_STALE_NS`] past its deadline at anyone's turn. A turn that gives up places says so
+/// ([`Answer::wake_line`]), so whoever is next is woken rather than left to its deadline.
+///
+/// A waiter also wakes on its own when the first place would turn stale (#561 review N2), so a
+/// place nobody comes back for never holds up the line until someone else asks. Each place's
+/// own deadline is at least `2 * LOADER_STALE_NS` after the one before it, so the waiter
+/// behind a stale place reaches that moment before its own deadline.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct LoaderQueue {
+    waiting: [Waiter; LOADER_QUEUE_MAX],
+    len: usize,
+}
+
+impl LoaderQueue {
+    pub(crate) const fn new() -> Self {
+        Self {
+            waiting: [NO_WAITER; LOADER_QUEUE_MAX],
+            len: 0,
+        }
+    }
+
+    fn position(&self, caller: u64) -> Option<usize> {
+        self.waiting[..self.len]
+            .iter()
+            .position(|waiter| waiter.caller == caller)
+    }
+
+    fn remove(&mut self, index: usize) {
+        self.waiting.copy_within(index + 1..self.len, index);
+        self.len -= 1;
+        self.waiting[self.len] = NO_WAITER;
+    }
+
+    /// Takes away the places of callers other than `caller` that stayed [`LOADER_STALE_NS`]
+    /// past their deadline; whether any went.
+    fn purge_stale(&mut self, caller: u64, now_ns: u64) -> bool {
+        let mut purged = false;
+        let mut index = 0;
+        while index < self.len {
+            let waiter = self.waiting[index];
+            if waiter.caller != caller
+                && now_ns >= waiter.deadline_ns.saturating_add(LOADER_STALE_NS)
+            {
+                self.remove(index);
+                purged = true;
+            } else {
+                index += 1;
+            }
+        }
+        purged
+    }
+
+    /// When the waiter at `index` blocks until: its own deadline, or, behind the first place,
+    /// the moment that place turns stale, whichever comes first.
+    fn block_deadline(&self, index: usize) -> u64 {
+        let own = self.waiting[index].deadline_ns;
+        if index == 0 {
+            return own;
+        }
+        own.min(self.waiting[0].deadline_ns.saturating_add(LOADER_STALE_NS))
+    }
+
+    /// `caller`, of manifest row `row`, asks for the loader at `now_ns`, with a load in
+    /// progress (`busy`) or not.
+    pub(crate) fn turn(&mut self, caller: u64, row: u64, now_ns: u64, busy: bool) -> Answer {
+        let mut wake_line = self.purge_stale(caller, now_ns);
+        let position = self.position(caller);
+        let turn = match position {
+            Some(index) if now_ns >= self.waiting[index].deadline_ns => {
+                self.remove(index);
+                wake_line = true;
+                Turn::TimedOut
+            }
+            Some(0) if !busy => {
+                self.remove(0);
+                Turn::Begin
+            }
+            None if !busy && self.len == 0 => Turn::Begin,
+            Some(index) => Turn::Wait {
+                deadline_ns: self.block_deadline(index),
+            },
+            None if self.len == LOADER_QUEUE_MAX
+                || self.waiting[..self.len]
+                    .iter()
+                    .filter(|waiter| waiter.row == row)
+                    .count()
+                    >= LOADER_ROW_MAX =>
+            {
+                Turn::Full
+            }
+            None => {
+                // After the last place's, with room to find it stale before its own.
+                let after_last = match self.len {
+                    0 => 0,
+                    len => self.waiting[len - 1]
+                        .deadline_ns
+                        .saturating_add(2 * LOADER_STALE_NS),
+                };
+                let deadline_ns = now_ns.saturating_add(LOADER_WAIT_NS).max(after_last);
+                self.waiting[self.len] = Waiter {
+                    caller,
+                    row,
+                    deadline_ns,
+                };
+                self.len += 1;
+                Turn::Wait {
+                    deadline_ns: self.block_deadline(self.len - 1),
+                }
+            }
+        };
+        Answer { turn, wake_line }
+    }
+
+    /// `caller` no longer waits; `true` when it held a place.
+    pub(crate) fn leave(&mut self, caller: u64) -> bool {
+        match self.position(caller) {
+            Some(index) => {
+                self.remove(index);
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
 
 /// One request the loader asks the storage service, in the apps folder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -761,7 +973,9 @@ mod kernel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clean_slate_native_abi::apps::{INSTALL_RECORD_BYTES, PROGRAM_INSTALLED_MIN};
+    use clean_slate_native_abi::apps::{
+        ApprovedMemory, INSTALL_RECORD_BYTES, PROGRAM_INSTALLED_MIN,
+    };
     use clean_slate_package::{
         encode, LoadSpec, ManifestSpec, Segment, Version, HASH_OFFSET, HEADER_SIZE, SEGMENT_R,
         SEGMENT_W, SEGMENT_X,
@@ -810,8 +1024,9 @@ mod tests {
         grants.iter().fold(0, |bits, grant| bits | 1 << grant.id())
     }
 
-    /// The record the installer writes for `package`, allowing `allowed` of what it asks.
-    fn record_for(name: &str, package: &[u8], allowed: u64) -> Vec<u8> {
+    /// A version 1 record (#447, before approved memory) for `package`, allowing `allowed` of
+    /// what it asks.
+    fn record_v1_for(name: &str, package: &[u8], allowed: u64) -> InstallRecord {
         let parsed = Package::parse(package).unwrap();
         let requested = parsed
             .grants()
@@ -827,8 +1042,24 @@ mod tests {
             hash,
         )
         .unwrap()
-        .encode()
-        .to_vec()
+    }
+
+    /// The record the installer writes for `package` (version 2, #563): allowing `allowed` of
+    /// what it asks, and approving the memory its manifest asks for, capped as the installer
+    /// caps it.
+    fn record_for(name: &str, package: &[u8], allowed: u64) -> Vec<u8> {
+        let parsed = Package::parse(package).unwrap();
+        let memory = ApprovedMemory {
+            heap_pages: parsed.heap_pages().min(u32::from(APPROVED_HEAP_PAGES_MAX)) as u16,
+            stack_pages: parsed
+                .stack_pages()
+                .min(u32::from(APPROVED_STACK_PAGES_MAX)) as u16,
+        };
+        record_v1_for(name, package, allowed)
+            .with_memory(memory)
+            .unwrap()
+            .encode()
+            .to_vec()
     }
 
     fn good() -> (Vec<u8>, Vec<u8>) {
@@ -889,6 +1120,48 @@ mod tests {
         assert_eq!(
             PackageRefusal::HeapTooLarge.audit_count(),
             package_refusal::HEAP
+        );
+    }
+
+    /// #563: a manifest asking for more heap or stack than its version 2 record approved is
+    /// refused, with its own audit code; one asking for no more starts with the manifest's
+    /// figures. A version 1 record approved no figure: it starts within the caps alone.
+    #[test]
+    fn memory_beyond_what_the_record_approved_is_refused() {
+        let (_, package) = good();
+        let console = bits(&[GrantId::Console]);
+        // The manifest asks for 2 heap pages and 4 stack pages.
+        let approving = |heap_pages, stack_pages| {
+            record_v1_for("hellopkg", &package, console)
+                .with_memory(ApprovedMemory {
+                    heap_pages,
+                    stack_pages,
+                })
+                .unwrap()
+                .encode()
+        };
+        let check = |record: &[u8]| check_install(record, &package, b"hellopkg", &[], free);
+        for (heap, stack) in [(1, 4), (2, 3), (0, 0)] {
+            assert_eq!(
+                check(&approving(heap, stack)),
+                Err(PackageRefusal::MemoryNotApproved),
+                "{heap} {stack}"
+            );
+        }
+        for (heap, stack) in [(2, 4), (3, 16), (256, 4)] {
+            let plan = check(&approving(heap, stack)).unwrap();
+            assert_eq!(
+                (plan.heap_pages, plan.stack_pages),
+                (2, 4),
+                "{heap} {stack}"
+            );
+        }
+        let v1 = record_v1_for("hellopkg", &package, console).encode();
+        assert_eq!(v1[8], 1);
+        assert_eq!(check(&v1).map(|plan| plan.heap_pages), Ok(2));
+        assert_eq!(
+            PackageRefusal::MemoryNotApproved.audit_count(),
+            package_refusal::MEMORY_NOT_APPROVED
         );
     }
 
@@ -1133,6 +1406,235 @@ mod tests {
         assert_eq!(LIST_PAGES_MAX, 6);
         // Lookup, read, then LIST_PAGES_MAX + 1 listings, each a submit and a poll.
         assert_eq!(ended.steps, 2 * (2 + LIST_PAGES_MAX + 1) - 1);
+    }
+
+    // --- the loader's line (#563) ---
+
+    const ROW_A: u64 = 0x5400;
+    const ROW_B: u64 = 0x5401;
+
+    /// What the kernel's START does with an answer (`native_spawn::begin_package`): waits on
+    /// `Wait`, wakes the line when told and the loader is free.
+    fn ask(queue: &mut LoaderQueue, caller: u64, row: u64, now: u64, busy: bool) -> Turn {
+        queue.turn(caller, row, now, busy).turn
+    }
+
+    /// #563 acceptance: caller A loops on installed-app starts, asking again the moment each
+    /// of its loads ends (before anyone else runs); callers that arrive during A's loads still
+    /// begin theirs, each after at most as many of A's loads as there were callers ahead of it,
+    /// plus the one in progress.
+    #[test]
+    fn a_looping_caller_cannot_keep_another_from_the_loader() {
+        const A: u64 = 10;
+        let others = [(11u64, ROW_B), (12, ROW_B), (13, ROW_A)];
+        let mut queue = LoaderQueue::new();
+        let mut now = 0;
+        assert_eq!(ask(&mut queue, A, ROW_A, now, false), Turn::Begin);
+        let mut owner = A;
+        // The others arrive, in this order, during A's first load.
+        for (ahead, (other, row)) in others.iter().enumerate() {
+            assert!(matches!(
+                ask(&mut queue, *other, *row, now, true),
+                Turn::Wait { .. }
+            ));
+            assert_eq!(queue.position(*other), Some(ahead));
+        }
+        let mut a_loads = 0;
+        let mut began: Vec<(u64, usize)> = Vec::new();
+        while began.len() < others.len() {
+            // The load in progress ends; its owner (A, or another that is done) asks first.
+            now += LOAD_TIMEOUT_NS / 4;
+            if owner == A {
+                a_loads += 1;
+            }
+            let mut owner_next = None;
+            if ask(&mut queue, A, ROW_A, now, false) == Turn::Begin {
+                owner_next = Some(A);
+            }
+            // Then every waiting caller runs again, last in line first (the worst order).
+            for (other, row) in others.iter().rev() {
+                if began.iter().any(|(done, _)| done == other) || owner_next.is_some() {
+                    continue;
+                }
+                if ask(&mut queue, *other, *row, now, false) == Turn::Begin {
+                    owner_next = Some(*other);
+                    began.push((*other, a_loads));
+                }
+            }
+            owner = owner_next.expect("the loader is free, so someone begins");
+            if owner != A {
+                // While the other loads, A is in line, and waits.
+                assert!(matches!(
+                    ask(&mut queue, A, ROW_A, now, true),
+                    Turn::Wait { .. }
+                ));
+            }
+        }
+        let order: Vec<u64> = began.iter().map(|(caller, _)| *caller).collect();
+        assert_eq!(order, [11, 12, 13], "arrival order");
+        for (ahead, (_, loads)) in began.iter().enumerate() {
+            assert!(*loads <= ahead + 1, "{began:?}");
+        }
+    }
+
+    /// #563: the line is bounded, overall and per row; a caller waits no longer than its
+    /// deadline; and one that leaves gives up its place.
+    #[test]
+    fn the_line_is_bounded_and_every_place_in_it_ends() {
+        let mut queue = LoaderQueue::new();
+        assert_eq!(ask(&mut queue, 1, ROW_A, 0, false), Turn::Begin);
+        assert!(
+            queue.is_empty(),
+            "a caller that begins at once never queues"
+        );
+        // One row holds half the line at most.
+        for caller in 0..LOADER_ROW_MAX as u64 {
+            assert!(matches!(
+                ask(&mut queue, 100 + caller, ROW_A, 5, true),
+                Turn::Wait { .. }
+            ));
+        }
+        assert_eq!(ask(&mut queue, 199, ROW_A, 5, true), Turn::Full);
+        for caller in 0..(LOADER_QUEUE_MAX - LOADER_ROW_MAX) as u64 {
+            assert!(matches!(
+                ask(&mut queue, 200 + caller, ROW_B + caller, 5, true),
+                Turn::Wait { .. }
+            ));
+        }
+        assert_eq!(ask(&mut queue, 999, 0x5500, 5, true), Turn::Full);
+        // Each place's own deadline is at least its wait, and two stale periods after the one
+        // before it; the last is bounded.
+        let deadlines: Vec<u64> = queue.waiting[..queue.len]
+            .iter()
+            .map(|waiter| waiter.deadline_ns)
+            .collect();
+        assert_eq!(deadlines[0], 5 + LOADER_WAIT_NS);
+        for pair in deadlines.windows(2) {
+            assert!(pair[1] >= pair[0] + 2 * LOADER_STALE_NS, "{deadlines:?}");
+        }
+        assert!(
+            deadlines[LOADER_QUEUE_MAX - 1]
+                <= 5 + LOADER_WAIT_NS + 2 * LOADER_STALE_NS * (LOADER_QUEUE_MAX as u64)
+        );
+        // Asking again keeps the place and the deadline.
+        let again = ask(&mut queue, 103, ROW_A, 7, false);
+        assert_eq!(again, ask(&mut queue, 103, ROW_A, 8, false));
+        assert!(matches!(again, Turn::Wait { .. }));
+        // The first in line leaves: the next one is first.
+        assert!(queue.leave(100));
+        assert!(!queue.leave(100));
+        assert_eq!(ask(&mut queue, 101, ROW_A, 8, false), Turn::Begin);
+        assert_eq!(LOADER_WAIT_NS, 90_000_000_000);
+        // Slack: the last place's turn comes after at most `LOADER_QUEUE_MAX` loads.
+        const { assert!(LOAD_TIMEOUT_NS * (LOADER_QUEUE_MAX as u64) < LOADER_WAIT_NS) };
+    }
+
+    /// #563 review M2(b): a caller at its deadline leaves the line, and the answer says to wake
+    /// the line, so the next in line asks again now instead of sleeping to its own deadline.
+    #[test]
+    fn a_timed_out_place_wakes_the_line() {
+        let mut queue = LoaderQueue::new();
+        assert!(matches!(
+            ask(&mut queue, 1, ROW_A, 0, true),
+            Turn::Wait { .. }
+        ));
+        assert!(matches!(
+            ask(&mut queue, 2, ROW_B, 1, true),
+            Turn::Wait { .. }
+        ));
+        let answer = queue.turn(1, ROW_A, LOADER_WAIT_NS, false);
+        assert_eq!(
+            answer,
+            Answer {
+                turn: Turn::TimedOut,
+                wake_line: true
+            }
+        );
+        assert_eq!(
+            ask(&mut queue, 2, ROW_B, LOADER_WAIT_NS, false),
+            Turn::Begin
+        );
+        // An ordinary turn wakes no one.
+        assert!(!queue.turn(3, ROW_A, LOADER_WAIT_NS, true).wake_line);
+    }
+
+    /// #563 review M2(a): a place nobody comes back for (its owner's retried START returned
+    /// without reaching the line, before `leave` existed on every return, say) is taken away
+    /// at anyone's turn once it is `LOADER_STALE_NS` past its deadline, and the line is woken;
+    /// before that it holds. A caller's own expired place is its timeout, never a purge.
+    #[test]
+    fn a_stale_place_is_purged_at_anyones_turn() {
+        let mut queue = LoaderQueue::new();
+        assert!(matches!(
+            ask(&mut queue, 1, ROW_A, 0, true),
+            Turn::Wait { .. }
+        ));
+        let stale = LOADER_WAIT_NS + LOADER_STALE_NS;
+        let early = queue.turn(2, ROW_B, stale - 1, false);
+        // 2 blocks only until 1's place turns stale, not to its own deadline.
+        assert_eq!(early.turn, Turn::Wait { deadline_ns: stale });
+        assert!(!early.wake_line);
+        assert!(queue.leave(2));
+        let answer = queue.turn(2, ROW_B, stale, false);
+        assert_eq!(
+            answer,
+            Answer {
+                turn: Turn::Begin,
+                wake_line: true
+            }
+        );
+        assert_eq!(queue.position(1), None);
+    }
+
+    /// #563 review M2(a): every START that returns without blocking gives up its place
+    /// (`native_spawn::handle_syscall` calls `leave` after each), so a retried START that
+    /// fails early (its name became a built-in, its delegation is refused) never leaves a
+    /// place blocking the line.
+    #[test]
+    fn a_start_that_returns_gives_up_its_place_and_wakes_the_next() {
+        let mut queue = LoaderQueue::new();
+        assert!(matches!(
+            ask(&mut queue, 1, ROW_A, 0, true),
+            Turn::Wait { .. }
+        ));
+        assert!(matches!(
+            ask(&mut queue, 2, ROW_B, 0, true),
+            Turn::Wait { .. }
+        ));
+        // 1's retried START is refused before it reaches the line: its return leaves.
+        assert!(queue.leave(1), "the kernel then wakes the line");
+        assert_eq!(ask(&mut queue, 2, ROW_B, 1, false), Turn::Begin);
+        assert!(queue.is_empty());
+    }
+
+    /// #561 review N2: the first place's owner never comes back and nobody else asks. The one
+    /// waiter behind it blocks only until that place turns stale, wakes on its own, purges it
+    /// and takes its turn, shortly after the first place's deadline and before its own.
+    #[test]
+    fn a_waiter_behind_a_stale_place_wakes_itself_and_takes_its_turn() {
+        let mut queue = LoaderQueue::new();
+        assert!(matches!(
+            ask(&mut queue, 1, ROW_A, 0, true),
+            Turn::Wait { .. }
+        ));
+        // 2 arrives at once: its own deadline would come before 1's place is stale, so it is
+        // set past that.
+        let Turn::Wait { deadline_ns: wake } = ask(&mut queue, 2, ROW_B, 0, true) else {
+            panic!()
+        };
+        assert_eq!(wake, LOADER_WAIT_NS + LOADER_STALE_NS);
+        let own = queue.waiting[1].deadline_ns;
+        assert!(wake < own, "{wake} {own}");
+        // The load in progress has ended; 2's block runs out and it asks again, alone.
+        let answer = queue.turn(2, ROW_B, wake, false);
+        assert_eq!(
+            answer,
+            Answer {
+                turn: Turn::Begin,
+                wake_line: true
+            }
+        );
+        assert!(queue.is_empty());
     }
 
     /// Review L-a: without a calibrated clock there is no deadline, and so no load begins.
@@ -1388,13 +1890,18 @@ mod tests {
         );
     }
 
-    /// What runs: the image, segments, grants and entry point.
-    fn what_runs(plan: &PackagePlan<'_>) -> (Vec<u8>, Vec<PlannedSegment>, SpawnGrants, u64) {
+    /// What runs: the image, segments, grants, entry point, and stack and heap pages.
+    #[allow(clippy::type_complexity)]
+    fn what_runs(
+        plan: &PackagePlan<'_>,
+    ) -> (Vec<u8>, Vec<PlannedSegment>, SpawnGrants, u64, u64, u64) {
         (
             plan.image.to_vec(),
             plan.segments().to_vec(),
             plan.grants,
             plan.entry_offset,
+            plan.stack_pages,
+            plan.heap_pages,
         )
     }
 
@@ -1420,8 +1927,34 @@ mod tests {
         let (record, package) = good();
         let expected =
             what_runs(&check_install(&record, &package, b"hellopkg", &[], free).unwrap());
-        for len in 0..record.len() {
-            assert!(check_install(&record[..len], &package, b"hellopkg", &[], free).is_err());
+        // #563: the current record (version 2, approving memory) and a version 1 record of
+        // the same install, each cut and flipped.
+        let v1 = record_v1_for("hellopkg", &package, bits(&[GrantId::Console]))
+            .encode()
+            .to_vec();
+        assert_eq!((record[8], v1[8]), (2, 1));
+        for record in [&record, &v1] {
+            for len in 0..record.len() {
+                assert!(check_install(&record[..len], &package, b"hellopkg", &[], free).is_err());
+            }
+            for at in 0..INSTALL_RECORD_BYTES {
+                for bit in 0..8 {
+                    let mut flipped = record.clone();
+                    flipped[at] ^= 1 << bit;
+                    if let Ok(plan) = check_install(&flipped, &package, b"hellopkg", &[], free) {
+                        // Only the record's program number (10..12), app version (12..18) or,
+                        // in version 2, approved memory (44..48: approving more than the
+                        // manifest asks) may differ: what runs is the same.
+                        let memory = record[8] == 2 && (44..48).contains(&at);
+                        assert!(
+                            (10..18).contains(&at) || memory,
+                            "version {} record byte {at} bit {bit} accepted",
+                            record[8]
+                        );
+                        assert_eq!(what_runs(&plan), expected);
+                    }
+                }
+            }
         }
         for len in 0..package.len() {
             assert!(
@@ -1435,21 +1968,6 @@ mod tests {
             check_install(&record, &longer, b"hellopkg", &[], free),
             Err(PackageRefusal::PackageLength)
         );
-        for at in 0..INSTALL_RECORD_BYTES {
-            for bit in 0..8 {
-                let mut flipped = record.clone();
-                flipped[at] ^= 1 << bit;
-                if let Ok(plan) = check_install(&flipped, &package, b"hellopkg", &[], free) {
-                    // Only the record's program number (10..12) or app version (12..18) may
-                    // differ: what runs is the same.
-                    assert!(
-                        (10..18).contains(&at),
-                        "record byte {at} bit {bit} accepted"
-                    );
-                    assert_eq!(what_runs(&plan), expected);
-                }
-            }
-        }
         for at in 0..package.len() {
             for bit in 0..8 {
                 for resealed in [false, true] {

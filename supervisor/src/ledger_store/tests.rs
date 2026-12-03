@@ -409,6 +409,28 @@ fn set_version(sys: &mut FakeKernel, version: u64) {
         .object
         .write_at(sys, 8, &version.to_le_bytes())
         .unwrap();
+    relayout(sys, version);
+}
+
+/// Moves the slots of an index written in the current layout to where `version` keeps them:
+/// before version 5 (#561) there is no installed names' block after the header.
+fn relayout(sys: &mut FakeKernel, version: u64) {
+    let entry = DIRECTORY.open(sys, LEDGER_INDEX_NAME).unwrap();
+    let mut header = [0u8; LEDGER_HEADER_BYTES];
+    entry.object.read_at(sys, 0, &mut header).unwrap();
+    let apps = LedgerHeader::decode(&header).unwrap().app_count as usize;
+    let mut slots = vec![0u8; apps * LEDGER_SLOT_BYTES];
+    entry
+        .object
+        .read_at(sys, block_offset(0, LEDGER_INDEX_VERSION), &mut slots)
+        .unwrap();
+    entry
+        .object
+        .write_at(sys, block_offset(0, version), &slots)
+        .unwrap();
+    let len = block_offset(0, version) + slots.len() as u64;
+    entry.object.truncate(sys, len).unwrap();
+    DIRECTORY.set_len(sys, entry.slot, len).unwrap();
 }
 
 /// Names slot `slot`'s program `name` on disk, as an earlier image's index would.
@@ -417,7 +439,7 @@ fn rename_on_disk(sys: &mut FakeKernel, slot: usize, name: &[u8]) {
     let mut head = [0u8; 40];
     head[0] = name.len() as u8;
     head[8..8 + name.len()].copy_from_slice(name);
-    let at = block_offset(slot, LEDGER_INDEX_VERSION) + 88;
+    let at = block_offset(slot, index_version(sys)) + 88;
     entry.object.write_at(sys, at, &head).unwrap();
 }
 
@@ -549,7 +571,7 @@ fn a_version_3_indexs_pastes_take_the_tables_names() {
     assert_eq!(terminal.app, TERMINAL);
     set_version(&mut sys, crate::ledger::LEDGER_INDEX_VERSION_3);
     let entry = DIRECTORY.open(&mut sys, LEDGER_INDEX_NAME).unwrap();
-    let at = block_offset(0, LEDGER_INDEX_VERSION) + (LEDGER_APP_BLOCK_BYTES + 32 + 24) as u64;
+    let at = block_offset(0, index_version(&mut sys)) + (LEDGER_APP_BLOCK_BYTES + 32 + 24) as u64;
     entry.object.write_at(&mut sys, at, &[0u8; 8]).unwrap();
     let mut boot2 = Service::boot(&mut sys);
     assert_eq!(boot2.source, LedgerSource::Index);
@@ -592,7 +614,7 @@ fn a_version_3_indexs_pastes_take_their_sources_stored_name() {
     set_version(&mut sys, crate::ledger::LEDGER_INDEX_VERSION_3);
     rename_on_disk(&mut sys, source_slot, b"a");
     let entry = DIRECTORY.open(&mut sys, LEDGER_INDEX_NAME).unwrap();
-    let at = block_offset(terminal_slot, LEDGER_INDEX_VERSION)
+    let at = block_offset(terminal_slot, index_version(&mut sys))
         + (LEDGER_APP_BLOCK_BYTES + 32 + 24) as u64;
     entry.object.write_at(&mut sys, at, &[0u8; 8]).unwrap();
     let boot2 = Service::boot(&mut sys);
@@ -604,4 +626,65 @@ fn a_version_3_indexs_pastes_take_their_sources_stored_name() {
     assert!(pasted.is_closed());
     let closed = boot2.index.apps().iter().find(|s| s.is_closed()).unwrap();
     assert_eq!((closed.app, closed.program_name()), (program, &b"a"[..]));
+}
+
+/// #561: an installed program's name, learned in one boot, names it in the next: it is kept
+/// in the index (version 5) though the install record is not read again. A version 4 index
+/// opens as it is, with no installed names, and is rewritten as version 5; a damaged names
+/// block is not one the index wrote, so the index is rebuilt from the chain.
+#[test]
+fn installed_names_survive_a_reboot_and_a_version_4_index_still_opens() {
+    use crate::ledger::tests::app_records;
+    use clean_slate_native_abi::spawn::app_with_program;
+    let greeter = app_with_program(SHELL, 0x8000);
+    let mut sys = store_kernel();
+    let mut boot1 = Service::boot(&mut sys);
+    boot1.drain(
+        &mut sys,
+        &app_records(12, SHELL, b"greeter", 0x8000, false),
+        true,
+    );
+    let mut boot2 = Service::boot(&mut sys);
+    assert_eq!(boot2.source, LedgerSource::Index);
+    assert_eq!(
+        boot2.index.installed_names().name_of(0x8000),
+        Some(&b"greeter"[..])
+    );
+    boot2.drain(&mut sys, &[net_refusal(greeter, tcp(9, 1), 5)], true);
+    assert_eq!(boot2.index.app(greeter).unwrap().program_name(), b"greeter");
+    let entry = DIRECTORY.open(&mut sys, LEDGER_INDEX_NAME).unwrap();
+    assert_eq!(entry.len, ledger_index_bytes(1) as u64);
+
+    // A version 4 index: the same slots, no names block.
+    set_version(&mut sys, crate::ledger::LEDGER_INDEX_VERSION_4);
+    let boot3 = Service::boot(&mut sys);
+    assert_eq!(boot3.source, LedgerSource::Index);
+    assert_eq!(boot3.index.app(greeter).unwrap().program_name(), b"greeter");
+    assert_eq!(boot3.index.installed_names().name_of(0x8000), None);
+    assert_eq!(index_version(&mut sys), LEDGER_INDEX_VERSION);
+    let entry = DIRECTORY.open(&mut sys, LEDGER_INDEX_NAME).unwrap();
+    assert_eq!(entry.len, ledger_index_bytes(1) as u64);
+
+    // A names block with a reserved name: rebuilt from the chain, which still holds the
+    // install records, so the name comes back.
+    let entry = DIRECTORY.open(&mut sys, LEDGER_INDEX_NAME).unwrap();
+    let mut forged = [0u8; 32];
+    forged[..2].copy_from_slice(&0x8001u16.to_le_bytes());
+    forged[2] = 5;
+    forged[4..9].copy_from_slice(b"hello");
+    entry
+        .object
+        .write_at(&mut sys, LEDGER_HEADER_BYTES as u64, &forged)
+        .unwrap();
+    let boot4 = Service::boot(&mut sys);
+    assert!(
+        matches!(boot4.source, LedgerSource::Rebuilt(_)),
+        "{:?}",
+        boot4.source
+    );
+    assert_eq!(
+        boot4.index.installed_names().name_of(0x8000),
+        Some(&b"greeter"[..])
+    );
+    assert_eq!(boot4.index.installed_names().name_of(0x8001), None);
 }

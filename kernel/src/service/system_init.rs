@@ -337,8 +337,8 @@ impl HeldAuthority {
             observe: held(Grant::SystemObserver),
             ledger_serve: held(Grant::LedgerService),
             ledger_read: held(Grant::LedgerReader),
-            // Home and `Documents/` (#410).
-            ledger_names: 2 * held(Grant::LedgerService),
+            // Home and `Documents/` (#410), and the apps folder (#561).
+            ledger_names: 3 * held(Grant::LedgerService),
             app_names: held(Grant::AppNames),
             outside: OutsideCapabilitySpace {
                 ports_served: held(Grant::GraphicsPort)
@@ -387,6 +387,11 @@ impl HeldAuthority {
             ..Self::default()
         };
         crate::capability::with_capability_space(|table| {
+            // A names-only handle on the apps folder: the ledger's (#561) when the holder serves
+            // the ledger port (the audit service's row, `Grant::LedgerService`), the rail's
+            // (#448, `Grant::AppNames`) for any other holder. Counted once every record has
+            // been seen.
+            let mut apps_names = 0usize;
             let mut cursor = 0;
             while let Some((next, _, record)) = list_holder(table, HolderId(pid), cursor) {
                 cursor = next;
@@ -400,17 +405,17 @@ impl HeldAuthority {
                     }
                     ResourceClass::PersistentObject
                         if record.rights == Rights::INSPECT.union(Rights::DIRECTORY)
-                            && resource.id == clean_slate_native_abi::apps::APPS_DIRECTORY_ID =>
-                    {
-                        &mut held.app_names
-                    }
-                    ResourceClass::PersistentObject
-                        if record.rights == Rights::INSPECT.union(Rights::DIRECTORY)
                             && clean_slate_service_fixtures::manifest::is_directory_grant_table(
                                 resource.id,
                             ) =>
                     {
                         &mut held.ledger_names
+                    }
+                    ResourceClass::PersistentObject
+                        if record.rights == Rights::INSPECT.union(Rights::DIRECTORY)
+                            && resource.id == clean_slate_native_abi::apps::APPS_DIRECTORY_ID =>
+                    {
+                        &mut apps_names
                     }
                     ResourceClass::PersistentObject
                         if is_tmp_object(resource.id)
@@ -468,6 +473,11 @@ impl HeldAuthority {
                     _ => &mut held.other,
                 };
                 *count += 1;
+            }
+            if held.ledger_serve > 0 {
+                held.ledger_names += apps_names;
+            } else {
+                held.app_names += apps_names;
             }
             held.revoked_records = table.revoked_held_by(HolderId(pid));
             held.slot_allowance = table.slot_allowance(HolderId(pid)).unwrap_or(0);
@@ -1075,7 +1085,7 @@ mod tests {
                 console: 1,
                 console_records: 1,
                 ledger_serve: 1,
-                ledger_names: 2,
+                ledger_names: 3,
                 outside: OutsideCapabilitySpace {
                     ports_served: 1,
                     ..OutsideCapabilitySpace::default()
@@ -1085,7 +1095,7 @@ mod tests {
         );
         assert_eq!(
             std::format!("{audit}"),
-            "lifecycle-control=0 console=1 block-device=0 object-service=0 network=0 net-client=0 net-client-entitlement=0 tmp-objects=0 gfx-serve=0 gfx-shell=0 gfx-client=0 gfx-settings=0 display=0 input=0 audit-read=1 audit-store=1 con-serve=0 con-device=0 con-client=0 launch-serve=0 launch-client=0 power=0 observe=0 ledger-serve=1 ledger-read=0 ledger-names=2 app-names=0 other=0 revoked=0 allowance=0 owned-endpoints=0 ports=1 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=0 linux=0 console-input=0"
+            "lifecycle-control=0 console=1 block-device=0 object-service=0 network=0 net-client=0 net-client-entitlement=0 tmp-objects=0 gfx-serve=0 gfx-shell=0 gfx-client=0 gfx-settings=0 display=0 input=0 audit-read=1 audit-store=1 con-serve=0 con-device=0 con-client=0 launch-serve=0 launch-client=0 power=0 observe=0 ledger-serve=1 ledger-read=0 ledger-names=3 app-names=0 other=0 revoked=0 allowance=0 owned-endpoints=0 ports=1 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=0 linux=0 console-input=0"
         );
         assert_eq!(
             row(STORAGE_SERVICE_ID),
