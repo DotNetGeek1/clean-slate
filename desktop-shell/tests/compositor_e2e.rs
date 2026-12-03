@@ -707,6 +707,213 @@ fn the_rail_starts_idle_apps_and_switches_between_running_ones() {
     });
 }
 
+impl World {
+    /// Hands a listing of the apps folder to the shell (#448), as the binary does.
+    fn installed(&mut self, shell: &mut ShellProc, names: &[&str]) {
+        let names = names
+            .iter()
+            .map(|name| AppName::new(name.as_bytes()).expect("name"))
+            .collect();
+        let outcome = shell
+            .session
+            .handle_installed(names, &mut self.link(&mut shell.proc_));
+        shell.note(outcome);
+        self.settle(Some(shell), &mut []);
+    }
+
+    /// The binary started the installed app as `pid` (#448).
+    fn installed_started(&mut self, shell: &mut ShellProc, name: &str, pid: u64) {
+        let name = AppName::new(name.as_bytes()).expect("name");
+        let outcome = shell
+            .session
+            .installed_started(name, pid, &mut self.link(&mut shell.proc_));
+        shell.note(outcome);
+        self.settle(Some(shell), &mut []);
+    }
+
+    /// The installed app running as `pid` ended (#448).
+    fn installed_ended(&mut self, shell: &mut ShellProc, pid: u64) {
+        let outcome = shell
+            .session
+            .installed_ended(pid, &mut self.link(&mut shell.proc_));
+        shell.note(outcome);
+        self.settle(Some(shell), &mut []);
+    }
+}
+
+/// #448: an installed app on the rail is launched, minimised and restored, closed and
+/// launched again as a built-in row is, and leaves the rail when a listing no longer has it.
+/// The window is the playground's, standing in for the installed app's under its child's pid.
+#[test]
+fn an_installed_app_launches_closes_and_relaunches_from_the_rail() {
+    big_stack(|| {
+        let tier = QualityTier::Q1;
+        let mut world = World::new(tier);
+        let mut shell = world.launch_shell(tier);
+        let layout = *shell.session.shell().expect("shell").rail_layout();
+        let slot = center(layout.item(1).expect("item"));
+        world.launcher(
+            &mut shell,
+            LauncherEvent::Entry(app_entry("playground", AppState::Idle, 0)),
+        );
+        world.launcher(&mut shell, LauncherEvent::ListEnd { count: 1 });
+        let commits = shell.session.stats().commits;
+        world.installed(&mut shell, &["greeter"]);
+        assert!(shell.session.stats().commits > commits, "the rail shows it");
+        let rail = shell.session.shell().unwrap().apps();
+        assert_eq!(rail.len(), 2);
+        assert_eq!(rail.get(1).unwrap().label(), "Greeter");
+        assert!(!rail.get(1).unwrap().running);
+
+        // A click starts it through syscall 30, not init's launcher. The pointer coming onto
+        // the rail first asks the binary to list the apps folder again, once.
+        assert!(!shell.session.take_list_wanted());
+        world.click_at(&mut shell, &mut [], slot);
+        assert!(shell.session.take_list_wanted());
+        assert!(!shell.session.take_list_wanted());
+        let action = shell.session.take_action().expect("action");
+        assert_eq!(
+            diag::action_line(action).as_str(),
+            "[SHELL] rail run=greeter"
+        );
+        assert_eq!(shell.session.take_launch(), None);
+        assert_eq!(
+            shell.session.take_run().map(|n| n.as_str() == "greeter"),
+            Some(true)
+        );
+        world.installed_started(&mut shell, "greeter", 7);
+        let mut app = world.launch_app(&mut shell, 7, tier);
+        world.settle(Some(&mut shell), &mut [&mut app]);
+        let rail = shell.session.shell().unwrap().apps();
+        assert!(rail.get(1).unwrap().running);
+        assert_eq!(rail.selected, Some(1), "its window has focus");
+
+        // Minimised: marked on the rail, and a click on its slot restores it.
+        let key = World::app_key(&app);
+        let frame = world.chrome().frame_rect(world.content(&app));
+        let minimize = center(world.chrome().control_rect(frame, ChromeControl::Minimize));
+        world.click_at(&mut shell, &mut [&mut app], minimize);
+        assert!(world.comp.is_minimized(key));
+        assert!(
+            shell
+                .session
+                .shell()
+                .unwrap()
+                .apps()
+                .get(1)
+                .unwrap()
+                .minimized
+        );
+        world.click_at(&mut shell, &mut [&mut app], slot);
+        let action = shell.session.take_action().expect("action");
+        assert!(
+            diag::action_line(action)
+                .as_str()
+                .starts_with("[SHELL] rail restore=greeter window="),
+            "{}",
+            diag::action_line(action).as_str()
+        );
+        world.settle(Some(&mut shell), &mut [&mut app]);
+        assert!(!world.comp.is_minimized(key));
+        assert_eq!(world.comp.wm().focus, Some(key));
+        assert_eq!(shell.session.take_run(), None, "running: nothing to start");
+
+        // Closed: the window goes, the child ends, and a click starts it again.
+        let frame = world.chrome().frame_rect(world.content(&app));
+        let close = center(world.chrome().control_rect(frame, ChromeControl::Close));
+        world.click_at(&mut shell, &mut [&mut app], close);
+        assert!(app.proc_.exited);
+        world.port.exit_holder(app.proc_.holder);
+        world.waiter.raise(WAKE_REQUESTS);
+        world.settle(Some(&mut shell), &mut []);
+        world.installed_ended(&mut shell, 7);
+        let rail = shell.session.shell().unwrap().apps();
+        assert!(!rail.get(1).unwrap().running && !rail.get(1).unwrap().minimized);
+        assert_eq!(rail.selected, None);
+        world.click_at(&mut shell, &mut [], slot);
+        assert_eq!(
+            shell.session.take_run().map(|n| n.as_str() == "greeter"),
+            Some(true)
+        );
+
+        // Relaunched under a new pid: a new window, running and selected again.
+        world.installed_started(&mut shell, "greeter", 8);
+        let mut again = world.launch_app(&mut shell, 8, tier);
+        world.settle(Some(&mut shell), &mut [&mut again]);
+        let rail = shell.session.shell().unwrap().apps();
+        assert!(rail.get(1).unwrap().running);
+        assert_eq!(rail.selected, Some(1));
+
+        // Removed: the next listing takes it off the rail.
+        world.installed(&mut shell, &[]);
+        assert_eq!(shell.session.shell().unwrap().apps().len(), 1);
+        assert_eq!(shell.session.stats().protocol_errors, 0);
+    });
+}
+
+/// #448 review M2: what happens to a shell that stops draining its connection, as it does while
+/// it is blocked in syscall 30 loading a package. With no input nothing is queued for it and it
+/// is never disconnected. Pointer motion over its background queues an event per move: once
+/// the port's event queue (64) is full the compositor keeps the rest in the client's outbox
+/// and retries every 16 ms, and on the 9th stalled flush in a row it disconnects the shell
+/// (`QueueOverflow`): here after 65 moves and about 110 ms of simulated time from the first.
+/// A person moving a mouse makes 60 to 125 moves a second, so about a second of movement over
+/// the shell's surfaces while it is blocked is enough.
+/// The shell then exits and init restarts it, and every app it started is torn down with it.
+#[test]
+fn a_shell_that_stops_draining_is_disconnected_once_pointer_motion_backs_up() {
+    big_stack(|| {
+        let tier = QualityTier::Q1;
+        let mut world = World::new(tier);
+        let mut shell = world.launch_shell(tier);
+        let before = world.comp.stats().disconnects;
+        let start_ns = world.waiter.now_ns;
+
+        // Idle: nothing is queued, however long the shell does not read.
+        for _ in 0..32 {
+            world.waiter.now_ns += 100_000_000;
+            world.pump();
+        }
+        assert_eq!(
+            world.comp.stats().disconnects,
+            before,
+            "idle never overflows"
+        );
+
+        // The pointer moves over the background while the shell reads nothing.
+        let moved_from_ns = world.waiter.now_ns;
+        let mut moves = 0;
+        while world.comp.stats().disconnects == before && moves < 1_000 {
+            let dx = if moves % 2 == 0 { 3 } else { -3 };
+            assert!(world.input.push(RawInputRecord {
+                seq: 0,
+                time_ns: world.waiter.now_ns,
+                device: InputDeviceId::new(MOUSE_INDEX, 1).expect("device"),
+                kind: RawInputKind::RelMotion { dx, dy: 0 },
+            }));
+            world.waiter.raise(WAKE_INPUT);
+            world.pump();
+            moves += 1;
+        }
+        let stalled_ns = world.waiter.now_ns - moved_from_ns;
+        assert_eq!(
+            world.comp.stats().disconnects,
+            before + 1,
+            "disconnected after {moves} moves"
+        );
+        // The queue holds 64 events; the shell goes once the outbox backs up behind it.
+        assert!((64..=200).contains(&moves), "{moves} moves");
+        eprintln!(
+            "shell disconnected after {moves} pointer moves, {} ms after the first ({} ms idle before)",
+            stalled_ns / 1_000_000,
+            (moved_from_ns - start_ns) / 1_000_000
+        );
+        // Its connection ends with a disconnect once it reads again.
+        world.deliver_shell(&mut shell);
+        assert!(shell.proc_.disconnected);
+    });
+}
+
 /// #357: the minimise control hides the app's window, the rail marks the app, and a click on
 /// its rail slot restores the window where it was, focused, still taking input.
 #[test]
