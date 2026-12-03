@@ -423,14 +423,21 @@ fn check_access_capture(
 }
 
 impl Lane {
-    /// Clicks the monitor window (content at `origin`) at `at` in window coordinates.
+    /// Clicks the monitor window (content at `origin`) at `at` in window coordinates, and
+    /// leaves the transcript marked where the press began, so the wait for the monitor's answer
+    /// sees it whether the monitor printed it before or after the release. `button` marks
+    /// again before each edge, so without this an answer printed between the press and the
+    /// release was skipped and the wait timed out (#581).
     fn click_window(&mut self, origin: Point, at: Point) -> Result<(), XtaskError> {
         self.move_to(Point {
             x: origin.x + at.x,
             y: origin.y + at.y,
         })?;
+        let pressed_from = self.session.offset();
         self.button(true, "content")?;
-        self.button(false, "content")
+        self.button(false, "content")?;
+        self.session.mark_at(pressed_from);
+        Ok(())
     }
 }
 
@@ -545,7 +552,8 @@ fn read_back(disk: &std::path::Path, fixture_port: u16) -> Result<(), XtaskError
         })?;
     lane.rail_switch(MONITOR_SLOT, MONITOR_NAME)?;
     let (pid_x, _) = column_span(Column::Pid);
-    lane.session.mark();
+    // The wait below reads from the press: the monitor (started this boot)
+    // prints `order by=` only for a heading click, so no earlier line can match.
     lane.click_window(
         origin,
         Point {
@@ -558,7 +566,8 @@ fn read_back(disk: &std::path::Path, fixture_port: u16) -> Result<(), XtaskError
         .wait("sorted by pid", STEP_TIMEOUT, &mut |segment| {
             check_order(segment, monitor, shell)
         })?;
-    lane.session.mark();
+    // From the press again: `access pid=` is printed only for a row click, and the heading
+    // click's `order by=` line, which is before it, does not match.
     lane.click_window(origin, center(row_rect(index)))?;
     let counts = lane
         .session
@@ -618,6 +627,23 @@ mod tests {
         .iter()
         .map(|line| format!("[CON ] pid={SHELL}: {line}\n"))
         .collect()
+    }
+
+    /// #581: the monitor may answer the heading click between the press and the release; the
+    /// transcript from the press (what `click_window` leaves marked) holds the answer, while
+    /// the transcript from the release, which the lane used to wait on, does not.
+    #[test]
+    fn the_answer_to_a_click_is_found_from_the_press_whichever_side_of_the_release() {
+        let press = "[IPC ] console pid=4: [INPT] button left down x=317 y=141 hit=content\n";
+        let release = "[IPC ] console pid=4: [INPT] button left up x=317 y=141 hit=content\n";
+        let order = format!("[IPC ] console pid={MON}: [MON ] order by=pid pids=1,{SHELL},9\n");
+        let before_release = format!("{press}{order}{release}");
+        let after_release = format!("{press}{release}{order}");
+        for transcript in [&before_release, &after_release] {
+            assert_eq!(check_order(transcript, MON, SHELL), Ok(1), "{transcript}");
+        }
+        let from_release = &before_release[press.len() + order.len()..];
+        assert!(check_order(from_release, MON, SHELL).is_err());
     }
 
     #[test]
