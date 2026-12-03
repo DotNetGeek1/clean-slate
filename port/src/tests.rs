@@ -240,7 +240,8 @@ impl World {
 
 #[test]
 fn registration_rejects_no_port_class_bad_params_duplicates_and_non_processes() {
-    let mut core = Core::new();
+    // A pool that covers the largest quota and the small port registered after it (#569).
+    let mut core = Box::new(PortCore::<2, { PORT_MAX_CONNECTIONS + 3 }, u32>::new());
     let ok = SMALL;
     assert_eq!(
         core.register(ResourceRef::shared_buffer(1 << 16), SERVER.holder, 11, ok),
@@ -359,12 +360,14 @@ fn port_retires_its_slot_at_the_last_generation() {
     let mut table = CapabilityTable::<4>::new();
     let mut effects = Effects::new();
     core.set_port_generation_for_test(0, u32::MAX - 1);
-    let key = core.register(RESOURCE, SERVER.holder, 11, SMALL).unwrap();
+    // One connection: the pool of one covers it (#569).
+    let one = params(1, 1, 4, 2, 2);
+    let key = core.register(RESOURCE, SERVER.holder, 11, one).unwrap();
     assert_eq!(key.generation(), u32::MAX);
     assert!(core.unregister(&mut table, key, &mut effects));
     assert!(!core.unregister(&mut table, key, &mut effects));
     assert_eq!(
-        core.register(RESOURCE, SERVER.holder, 11, SMALL),
+        core.register(RESOURCE, SERVER.holder, 11, one),
         Err(RegistrationError::RegistryFull)
     );
 }
@@ -517,21 +520,134 @@ fn connect_check_order_reports_the_first_failing_step() {
     assert!(conn(&mut w, d, d_cap, GRAPHICS, SERVICE).is_ok());
 }
 
+/// #569: each port reserves its `max_connections` from the shared pool when it registers, so
+/// a registration the pool cannot cover is refused.
 #[test]
-fn connect_fails_closed_when_the_shared_pool_is_exhausted() {
-    let mut w = World::new(params(8, 8, 4, 2, 2));
+fn registration_is_refused_when_the_pool_cannot_cover_every_quota() {
+    let mut core = Core::new();
+    let other = ResourceRef::graphics(8, 1);
+    core.register(RESOURCE, SERVER.holder, 11, params(5, 5, 4, 2, 2))
+        .unwrap();
+    assert_eq!(
+        core.register(other, C.holder, C.generation, params(4, 4, 4, 2, 2)),
+        Err(RegistrationError::PoolFull)
+    );
+    assert!(core
+        .register(other, C.holder, C.generation, params(3, 3, 4, 2, 2))
+        .is_ok());
+    core.check_invariants().unwrap();
+}
+
+/// #569: a port whose clients hold its whole quota does not stop another port's connect,
+/// and the pool is never exceeded.
+#[test]
+fn a_port_at_its_quota_does_not_stop_another_ports_connect() {
+    let mut w = World::new(params(5, 5, 4, 2, 2));
     let other = ResourceRef::graphics(8, 1);
     w.core
-        .register(other, C.holder, C.generation, params(8, 8, 4, 2, 2))
+        .register(other, C.holder, C.generation, params(3, 3, 4, 2, 2))
         .unwrap();
-    for _ in 0..8 {
+    for _ in 0..5 {
         w.connect(A);
     }
+    let a_cap = w.client_cap(A);
+    assert_eq!(w.connect_with(A, a_cap), Err(PortError::NoSpace));
     let cap = w.grant(B.holder, other, Rights::GFX_CONNECT);
+    for _ in 0..3 {
+        assert!(w.core.connect(&w.table, B, cap, GRAPHICS, 8).is_ok());
+    }
     assert_eq!(
         w.core.connect(&w.table, B, cap, GRAPHICS, 8),
         Err(PortError::NoSpace)
     );
+    assert_eq!(w.core.global_counts().connections, 8, "the whole pool");
+    w.core.check_invariants().unwrap();
+}
+
+/// #569: connections a server's exit left `ServerGone` count against the next port for the
+/// same resource, never against another port's reservation.
+#[test]
+fn connections_left_by_a_gone_server_count_against_its_own_resource() {
+    let mut w = World::new(params(5, 5, 4, 2, 2));
+    let other = ResourceRef::graphics(8, 1);
+    w.core
+        .register(other, C.holder, C.generation, params(3, 3, 4, 2, 2))
+        .unwrap();
+    let left: Vec<ConnectionId> = (0..5).map(|_| w.connect(A)).collect();
+    w.exit(SERVER);
+    w.core
+        .register(RESOURCE, SERVER.holder, 12, params(5, 5, 4, 2, 2))
+        .unwrap();
+    // The five `ServerGone` slots and the other port's three reserved ones fill the pool.
+    let a_cap = w.client_cap(A);
+    assert_eq!(w.connect_with(A, a_cap), Err(PortError::NoSpace));
+    let cap = w.grant(B.holder, other, Rights::GFX_CONNECT);
+    for _ in 0..3 {
+        assert!(w.core.connect(&w.table, B, cap, GRAPHICS, 8).is_ok());
+    }
+    // A client takes its end; that slot is its resource's again.
+    let event = w
+        .core
+        .recv_event(&mut w.table, A, left[0].encode(), &mut w.effects)
+        .unwrap();
+    assert_eq!(event.kind, EventKind::ServerGone);
+    assert!(w.connect_with(A, a_cap).is_ok());
+    assert_eq!(w.connect_with(A, a_cap), Err(PortError::NoSpace));
+    w.core.check_invariants().unwrap();
+}
+
+/// #569 acceptance: with the console port's clients at its whole quota (16), the file picker
+/// connects to the compositor and a ledger reader to the ledger, on the kernel's four ports
+/// and its pool.
+#[test]
+fn with_the_console_full_the_file_picker_and_a_ledger_reader_still_connect() {
+    use clean_slate_native_abi::port::PORT_CONNECTION_POOL;
+
+    const COMPOSITOR: ResourceRef = ResourceRef::graphics(0x5300, 1);
+    const CONSOLE: ResourceRef = ResourceRef::console_port(0x5600, 1);
+    let quota = |max: u16| params(max, 1, 4, 2, 2);
+    let mut core = Box::new(PortCore::<4, PORT_CONNECTION_POOL, u32>::new());
+    let mut table = CapabilityTable::<64>::new();
+    let ports = [
+        (COMPOSITOR, 8),
+        (CONSOLE, 16),
+        (ResourceRef::launcher_port(), 4),
+        (ResourceRef::ledger_port(), 4),
+    ];
+    for (index, (resource, max)) in ports.into_iter().enumerate() {
+        let server = caller(100 + index as u64, 1);
+        core.register(resource, server.holder, server.generation, quota(max))
+            .unwrap();
+    }
+    let connect = |core: &mut PortCore<4, PORT_CONNECTION_POOL, u32>,
+                   table: &mut CapabilityTable<64>,
+                   who: Caller,
+                   resource: ResourceRef| {
+        let rights = port_rights_for(resource.class).unwrap().connect;
+        let cap = table
+            .grant(who.holder, resource, rights, Provenance::root(who.holder))
+            .unwrap();
+        core.connect(
+            table,
+            who,
+            cap.encode(),
+            u64::from(resource.class.as_u8()),
+            resource.id,
+        )
+    };
+    for client in 0..16 {
+        assert!(connect(&mut core, &mut table, caller(200 + client, 1), CONSOLE).is_ok());
+    }
+    assert_eq!(
+        connect(&mut core, &mut table, caller(216, 1), CONSOLE),
+        Err(PortError::NoSpace),
+        "the console's own quota"
+    );
+    let picker = caller(300, 1);
+    assert!(connect(&mut core, &mut table, picker, COMPOSITOR).is_ok());
+    let reader = caller(301, 1);
+    assert!(connect(&mut core, &mut table, reader, ResourceRef::ledger_port()).is_ok());
+    core.check_invariants().unwrap();
 }
 
 #[test]
@@ -1206,8 +1322,13 @@ fn connection_slot_retires_at_the_last_generation() {
     let mut core = PortCore::<1, 1, u32>::new();
     let mut table = CapabilityTable::<4>::new();
     let mut effects = Effects::new();
-    core.register(RESOURCE, SERVER.holder, SERVER.generation, SMALL)
-        .unwrap();
+    core.register(
+        RESOURCE,
+        SERVER.holder,
+        SERVER.generation,
+        params(1, 1, 4, 2, 2),
+    )
+    .unwrap();
     let cap = table
         .grant(
             A.holder,
@@ -1702,7 +1823,12 @@ fn counts_return_to_zero_after_every_role_exits() {
 
 #[test]
 fn engine_state_is_statically_bounded() {
-    assert!(core::mem::size_of::<PortCore<4, 16, u64>>() <= 128 * 1024);
+    // The kernel's shape (#569: a pool of 32): 190,624 bytes, about 4.6 KiB a connection.
+    assert!(
+        core::mem::size_of::<
+            PortCore<4, { clean_slate_native_abi::port::PORT_CONNECTION_POOL }, u64>,
+        >() <= 192 * 1024
+    );
     assert!(core::mem::size_of::<Effects<u64>>() <= 2 * 1024);
 }
 

@@ -88,7 +88,14 @@ slot_generation_id!(ConnectionId, ConnectionIdError);
 pub const PORT_FRAME_BYTES: usize = 64;
 pub const PORT_MAX_EVENT_QUEUE_DEPTH: usize = 64;
 pub const PORT_MAX_REQUEST_QUEUE_DEPTH: usize = 64;
+/// The most connections one port may allow (`PortParams::max_connections`).
 pub const PORT_MAX_CONNECTIONS: usize = 16;
+/// #569: the kernel's one connection pool, shared by every port. Each port reserves its
+/// `max_connections` from it when it is registered, and a registration the pool cannot cover
+/// is refused, so a port's clients never find the pool spent by another port's: the kernel's
+/// ports (compositor 8, console 16, launcher 4, ledger 4) take all 32. A connect is refused
+/// when it would take a slot another live port has not used of its reservation.
+pub const PORT_CONNECTION_POOL: usize = 32;
 pub const PORT_MAX_OUTSTANDING_PER_CONNECTION: usize = 16;
 
 /// Transfers queued but not yet received, per connection and per port. They bound the

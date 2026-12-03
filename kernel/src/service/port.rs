@@ -13,7 +13,7 @@ use clean_slate_capability::{
     AuditEvent, AuditKind, CapabilityError, CapabilityHandle, CapabilityTable, HolderId,
     ResourceClass, ResourceRef, Rights, MAX_SLOTS,
 };
-use clean_slate_native_abi::port::{PORT_MAX_CONNECTIONS, PORT_MAX_TRANSFERS_IN_FLIGHT};
+use clean_slate_native_abi::port::{PORT_CONNECTION_POOL, PORT_MAX_TRANSFERS_IN_FLIGHT};
 #[cfg(any(
     feature = "m10-port-self-test",
     feature = "m10-shared-buffer-self-test",
@@ -50,8 +50,11 @@ use crate::sync::global_cell::GlobalCell;
 
 pub(crate) const PORT_REGISTRY_CAPACITY: usize = 4;
 
+/// #569: the pool covers every port's quota (each registration reserves its own); the static is
+/// built at compile time and never replaced, so its 32 connections (about 4.6 KiB each, mostly
+/// the event ring) are never a value on a kernel stack.
 pub(crate) type KernelPortCore =
-    PortCore<PORT_REGISTRY_CAPACITY, PORT_MAX_CONNECTIONS, WorkSetBinding>;
+    PortCore<PORT_REGISTRY_CAPACITY, PORT_CONNECTION_POOL, WorkSetBinding>;
 
 const _: () =
     assert!(PORT_REGISTRY_CAPACITY * PORT_MAX_TRANSFERS_IN_FLIGHT <= REVOKED_TRANSFERS_CAPACITY);
@@ -591,7 +594,7 @@ mod tests {
             max_outstanding: 1,
             max_connections_per_holder: 1,
         };
-        let mut core: Box<PortCore<2, 1, u32>> = Box::new(PortCore::new());
+        let mut core: Box<PortCore<2, 2, u32>> = Box::new(PortCore::new());
         let first = core
             .register(ResourceRef::graphics(1, 1), HolderId(7), 1, params)
             .unwrap();
