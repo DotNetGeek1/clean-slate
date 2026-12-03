@@ -55,7 +55,7 @@
 //! | Bytes | Field |
 //! |---|---|
 //! | 0..8 | magic [`INSTALL_RECORD_MAGIC`] |
-//! | 8 | format version, [`INSTALL_RECORD_VERSION`] |
+//! | 8 | format version: [`INSTALL_RECORD_VERSION`] (2), or [`INSTALL_RECORD_VERSION_1`] |
 //! | 9 | name length, 1 to [`APP_NAME_MAX`] |
 //! | 10..12 | program number (`u16`), [`PROGRAM_INSTALLED_MIN`] or above |
 //! | 12..18 | the app's version: major, minor, patch (`u16` each) |
@@ -63,10 +63,19 @@
 //! | 24..32 | requested grants (`u64`): bit `n` is the package grant id `n` |
 //! | 32..40 | allowed grants (`u64`), a subset of the requested ones and of [`INSTALLABLE_GRANTS`] |
 //! | 40..44 | package length in bytes (`u32`), 1 to [`APPS_MAX_BYTES`] |
-//! | 44..48 | reserved, zero |
+//! | 44..46 | version 2: approved heap pages (`u16`), 0 to [`APPROVED_HEAP_PAGES_MAX`]; version 1: zero |
+//! | 46..48 | version 2: approved stack pages (`u16`), 0 to [`APPROVED_STACK_PAGES_MAX`]; version 1: zero |
 //! | 48..80 | the package's SHA-256 (the hash its header holds) |
 //! | 80..112 | name, zero-padded |
 //! | 112..128 | reserved, zero |
+//!
+//! **Approved memory** (#563). A version 2 record states the heap and stack pages the person
+//! installing saw and approved: the installer writes the manifest's own figures, and the
+//! kernel refuses to start a package whose manifest asks for more than its record approved. A
+//! version 1 record (written before #563) approved no figure: it still decodes, with
+//! [`InstallRecord::memory`] `None`, and the kernel starts it within the installed-app caps
+//! alone ([`APPROVED_HEAP_PAGES_MAX`], [`APPROVED_STACK_PAGES_MAX`]), the only limit there was
+//! when it was installed. `app list` shows such a record's memory as not recorded.
 //!
 //! The grant bits use the package format's grant ids (`clean_slate_package::GrantId`, 1 to
 //! [`GRANT_ID_MAX`]); bit 0 and the bits above [`GRANT_ID_MAX`] are always clear.
@@ -124,8 +133,15 @@ pub const PROGRAM_NUMBERS_END: u32 = u16::MAX as u32 + 1;
 
 /// The first bytes of every install record.
 pub const INSTALL_RECORD_MAGIC: [u8; 8] = *b"CSAPPREC";
-/// The only record format version this crate reads and writes.
-pub const INSTALL_RECORD_VERSION: u8 = 1;
+/// The record format version the installer writes: 2 since approved memory (#563).
+pub const INSTALL_RECORD_VERSION: u8 = 2;
+/// The first record format version, without approved memory (#447). Still read.
+pub const INSTALL_RECORD_VERSION_1: u8 = 1;
+/// Most heap pages (native memory budget) an installed app may ask for and a record may
+/// approve: 1 MiB. The kernel refuses a package asking for more, whatever its record says.
+pub const APPROVED_HEAP_PAGES_MAX: u16 = 256;
+/// Most user stack pages an installed app may ask for and a record may approve: 64 KiB.
+pub const APPROVED_STACK_PAGES_MAX: u16 = 16;
 /// Bytes of an install record.
 pub const INSTALL_RECORD_BYTES: usize = 128;
 
@@ -355,6 +371,17 @@ pub enum RecordError {
     BadPackageLength,
     /// A reserved byte or the name's padding is not zero.
     ReservedNotZero,
+    /// Approved heap or stack pages over [`APPROVED_HEAP_PAGES_MAX`] or
+    /// [`APPROVED_STACK_PAGES_MAX`].
+    BadMemory,
+}
+
+/// The memory a version 2 record approved (#563): the package's heap pages (its native memory
+/// budget) and user stack pages, as its manifest states them at install.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ApprovedMemory {
+    pub heap_pages: u16,
+    pub stack_pages: u16,
 }
 
 /// What the installer recorded for one installed package.
@@ -375,6 +402,10 @@ pub struct InstallRecord {
     pub package_len: u32,
     /// The package's SHA-256, as its header holds it.
     pub package_sha256: [u8; PACKAGE_HASH_BYTES],
+    /// The memory the person installing approved (#563): `Some` for a version 2 record,
+    /// `None` for a version 1 record, which approved no figure. [`Self::encode`] writes
+    /// version 2 when it is `Some` and version 1 when it is `None`.
+    pub memory: Option<ApprovedMemory>,
 }
 
 impl InstallRecord {
@@ -402,9 +433,18 @@ impl InstallRecord {
             allowed,
             package_len,
             package_sha256,
+            memory: None,
         };
         record.check()?;
         Ok(record)
+    }
+
+    /// The record with `memory` approved (#563), so it encodes as version 2; checked as
+    /// [`Self::decode`] checks one.
+    pub fn with_memory(mut self, memory: ApprovedMemory) -> Result<Self, RecordError> {
+        self.memory = Some(memory);
+        self.check()?;
+        Ok(self)
     }
 
     /// The app's name.
@@ -428,13 +468,27 @@ impl InstallRecord {
         if self.package_len == 0 || u64::from(self.package_len) > APPS_MAX_BYTES {
             return Err(RecordError::BadPackageLength);
         }
+        if self.memory.is_some_and(|memory| {
+            memory.heap_pages > APPROVED_HEAP_PAGES_MAX
+                || memory.stack_pages > APPROVED_STACK_PAGES_MAX
+        }) {
+            return Err(RecordError::BadMemory);
+        }
         Ok(())
     }
 
+    /// The record's bytes: version 2 with approved memory, version 1 without.
     pub fn encode(&self) -> [u8; INSTALL_RECORD_BYTES] {
         let mut out = [0u8; INSTALL_RECORD_BYTES];
         out[..8].copy_from_slice(&INSTALL_RECORD_MAGIC);
-        out[8] = INSTALL_RECORD_VERSION;
+        out[8] = match self.memory {
+            Some(memory) => {
+                out[44..46].copy_from_slice(&memory.heap_pages.to_le_bytes());
+                out[46..48].copy_from_slice(&memory.stack_pages.to_le_bytes());
+                INSTALL_RECORD_VERSION
+            }
+            None => INSTALL_RECORD_VERSION_1,
+        };
         out[9] = self.name_len;
         out[10..12].copy_from_slice(&self.program.to_le_bytes());
         for (index, part) in self.version.iter().enumerate() {
@@ -449,10 +503,11 @@ impl InstallRecord {
         out
     }
 
-    /// Checks `bytes` as a whole record. Every field is bounded: a name of 1 to
-    /// [`APP_NAME_MAX`] installable bytes with zero padding, a program number in the installed
-    /// range, known grant bits with the allowed ones requested and installable, a package
-    /// length within [`APPS_MAX_BYTES`], and every reserved byte zero.
+    /// Checks `bytes` as a whole record of either version. Every field is bounded: a name of 1
+    /// to [`APP_NAME_MAX`] installable bytes with zero padding, a program number in the
+    /// installed range, known grant bits with the allowed ones requested and installable, a
+    /// package length within [`APPS_MAX_BYTES`], approved memory (version 2) within the caps,
+    /// and every reserved byte zero (bytes 44..48 too in version 1).
     pub fn decode(bytes: &[u8]) -> Result<Self, RecordError> {
         if bytes.len() != INSTALL_RECORD_BYTES {
             return Err(RecordError::BadLength);
@@ -460,12 +515,18 @@ impl InstallRecord {
         if bytes[..8] != INSTALL_RECORD_MAGIC {
             return Err(RecordError::BadMagic);
         }
-        if bytes[8] != INSTALL_RECORD_VERSION {
-            return Err(RecordError::UnsupportedVersion(bytes[8]));
+        let version = bytes[8];
+        if version != INSTALL_RECORD_VERSION && version != INSTALL_RECORD_VERSION_1 {
+            return Err(RecordError::UnsupportedVersion(version));
         }
+        let memory_reserved = if version == INSTALL_RECORD_VERSION_1 {
+            44..48
+        } else {
+            44..44
+        };
         let reserved = [
             18..24,
-            44..48,
+            memory_reserved,
             NAME_AT + FOLDER_NAME_MAX..INSTALL_RECORD_BYTES,
         ];
         if reserved
@@ -490,7 +551,7 @@ impl InstallRecord {
         };
         let mut package_sha256 = [0u8; PACKAGE_HASH_BYTES];
         package_sha256.copy_from_slice(&bytes[HASH_AT..NAME_AT]);
-        Self::new(
+        let record = Self::new(
             &name_field[..name_len],
             u16_at(10),
             [u16_at(12), u16_at(14), u16_at(16)],
@@ -498,7 +559,14 @@ impl InstallRecord {
             u64_at(32),
             u32::from_le_bytes([bytes[40], bytes[41], bytes[42], bytes[43]]),
             package_sha256,
-        )
+        )?;
+        if version == INSTALL_RECORD_VERSION_1 {
+            return Ok(record);
+        }
+        record.with_memory(ApprovedMemory {
+            heap_pages: u16_at(44),
+            stack_pages: u16_at(46),
+        })
     }
 }
 
@@ -551,7 +619,12 @@ mod tests {
             InstallRecord::decode(&bytes)
         };
         assert_eq!(mutate(0, b'X'), Err(RecordError::BadMagic));
-        assert_eq!(mutate(8, 2), Err(RecordError::UnsupportedVersion(2)));
+        for version in [0, 3, 0xff] {
+            assert_eq!(
+                mutate(8, version),
+                Err(RecordError::UnsupportedVersion(version))
+            );
+        }
         assert_eq!(mutate(9, 0), Err(RecordError::BadName));
         assert_eq!(mutate(9, 27), Err(RecordError::BadName));
         // A length shorter than the name leaves name bytes in the padding.
@@ -612,6 +685,80 @@ mod tests {
             assert!(with(1 << id, 0).is_ok(), "{id}");
         }
         assert_eq!(KNOWN_GRANTS, 0b1111_1111_1110);
+    }
+
+    const MEMORY: ApprovedMemory = ApprovedMemory {
+        heap_pages: 0x00ff,
+        stack_pages: 4,
+    };
+
+    /// #563: a record with approved memory is version 2, the pages at bytes 44..48.
+    #[test]
+    fn a_version_2_record_carries_approved_memory() {
+        let record = hello().with_memory(MEMORY).unwrap();
+        let bytes = record.encode();
+        assert_eq!(bytes[8], 2);
+        assert_eq!(&bytes[44..48], &[0xff, 0, 4, 0]);
+        // Everything else is as version 1 writes it.
+        let v1 = hello().encode();
+        assert_eq!(&bytes[..8], &v1[..8]);
+        assert_eq!(&bytes[9..44], &v1[9..44]);
+        assert_eq!(&bytes[48..], &v1[48..]);
+        assert_eq!(InstallRecord::decode(&bytes), Ok(record));
+        assert_eq!(record.memory, Some(MEMORY));
+        // A version 1 record still decodes, approving no figure.
+        assert_eq!(InstallRecord::decode(&v1).map(|r| r.memory), Ok(None));
+    }
+
+    /// #563: version 2's memory fields are bounded by the installed-app caps, and the same
+    /// bytes in a version 1 record are reserved.
+    #[test]
+    fn approved_memory_is_bounded_and_reserved_in_version_1() {
+        let at_caps = ApprovedMemory {
+            heap_pages: APPROVED_HEAP_PAGES_MAX,
+            stack_pages: APPROVED_STACK_PAGES_MAX,
+        };
+        assert!(hello().with_memory(at_caps).is_ok());
+        for over in [
+            ApprovedMemory {
+                heap_pages: APPROVED_HEAP_PAGES_MAX + 1,
+                ..at_caps
+            },
+            ApprovedMemory {
+                stack_pages: APPROVED_STACK_PAGES_MAX + 1,
+                ..at_caps
+            },
+        ] {
+            assert_eq!(hello().with_memory(over), Err(RecordError::BadMemory));
+        }
+        let good = hello().with_memory(MEMORY).unwrap().encode();
+        let mutate = |at: usize, value: u8| {
+            let mut bytes = good;
+            bytes[at] = value;
+            InstallRecord::decode(&bytes)
+        };
+        // 0x01ff heap pages, 0x0104 stack pages.
+        assert_eq!(mutate(45, 1), Err(RecordError::BadMemory));
+        assert_eq!(mutate(47, 1), Err(RecordError::BadMemory));
+        assert_eq!(
+            mutate(44, 0).map(|record| record.memory),
+            Ok(Some(ApprovedMemory {
+                heap_pages: 0,
+                ..MEMORY
+            }))
+        );
+        // Version 2's bytes read as version 1: its memory is in reserved bytes.
+        assert_eq!(mutate(8, 1), Err(RecordError::ReservedNotZero));
+        // Version 1's bytes read as version 2: no memory approved at all.
+        let mut v1 = hello().encode();
+        v1[8] = 2;
+        assert_eq!(
+            InstallRecord::decode(&v1).map(|record| record.memory),
+            Ok(Some(ApprovedMemory {
+                heap_pages: 0,
+                stack_pages: 0
+            }))
+        );
     }
 
     #[test]

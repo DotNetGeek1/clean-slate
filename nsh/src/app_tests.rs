@@ -70,6 +70,42 @@ fn package(name: &str, grants: &[GrantId]) -> Vec<u8> {
     package_with(name, grants, 0)
 }
 
+/// #563: what `inspect` and `install` print for the memory [`package_with`]'s packages ask for.
+const MEMORY: &str = "memory: heap 16 pages (64 KiB), stack 4 pages (16 KiB)\n";
+/// #563: what `list` prints for the memory their record approved.
+const LISTED_MEMORY: &str = "  memory: heap 16 pages (64 KiB), stack 4 pages (16 KiB)\n";
+
+/// A package like [`package_with`] asking for `heap_pages` and `stack_pages`.
+fn package_asking(name: &str, heap_pages: u32, stack_pages: u32) -> Vec<u8> {
+    encode(
+        &ManifestSpec {
+            name,
+            version: Version {
+                major: 1,
+                minor: 0,
+                patch: 0,
+            },
+            has_window: false,
+            heap_pages,
+            grants: &[],
+        },
+        &LoadSpec {
+            load_base: 0x0000_4000_0000_0000,
+            entry_offset: 0,
+            stack_pages,
+            segments: &[Segment {
+                offset_from_base: 0,
+                file_offset: 0,
+                filesz: 0x10,
+                memsz: 0x1000,
+                flags: clean_slate_package::SEGMENT_R | clean_slate_package::SEGMENT_X,
+            }],
+        },
+        &[0; 0x10],
+    )
+    .unwrap()
+}
+
 fn sha(bytes: &[u8]) -> String {
     hex(Package::parse(bytes).unwrap().sha256())
 }
@@ -358,7 +394,7 @@ fn install_writes_the_package_and_its_record_and_both_survive_a_reboot() {
     assert_eq!(
         out,
         format!(
-            "greeter 1.2.3 asks for: Console,Spawn\nsha256: {hash}\n\
+            "greeter 1.2.3 asks for: Console,Spawn\nsha256: {hash}\n{MEMORY}\
              greeter asks for Console,Spawn; nothing is allowed unless --allow lists it:\n\
              to deny them all: app install greeter.csapp --allow none --sha256 {hash}\n\
              to allow them all: app install greeter.csapp --allow Console,Spawn --sha256 {hash}\n\
@@ -374,7 +410,7 @@ fn install_writes_the_package_and_its_record_and_both_survive_a_reboot() {
     assert_eq!(
         out,
         format!(
-            "greeter 1.2.3 asks for: Console,Spawn\nsha256: {hash}\n\
+            "greeter 1.2.3 asks for: Console,Spawn\nsha256: {hash}\n{MEMORY}\
              allowed: Console\ndenied: Spawn\ninstalled greeter as program 0x8000\n"
         )
     );
@@ -399,13 +435,15 @@ fn install_writes_the_package_and_its_record_and_both_survive_a_reboot() {
     assert_eq!(machine.sys.object_committed(copied.id), Some(&greeter[..]));
 
     let listing = format!(
-        "greeter 1.2.3 program 0x8000 sha256 {}\n  allowed: Console; denied: Spawn\n",
+        "greeter 1.2.3 program 0x8000 sha256 {}\n  allowed: Console; denied: Spawn\n{LISTED_MEMORY}",
         &hash[..16]
     );
     assert_eq!(machine.run("app list"), (listing.clone(), 0));
     assert_eq!(
         machine.run("app list -v").0,
-        format!("greeter 1.2.3 program 0x8000 sha256 {hash}\n  allowed: Console; denied: Spawn\n")
+        format!(
+            "greeter 1.2.3 program 0x8000 sha256 {hash}\n  allowed: Console; denied: Spawn\n{LISTED_MEMORY}"
+        )
     );
 
     machine.sys.restart_storage();
@@ -426,7 +464,7 @@ fn inspect_shows_the_hash_and_a_changed_package_is_refused_by_its_pin() {
     assert_eq!(
         out,
         format!(
-            "greeter 1.2.3 asks for: Console\nsha256: {hash}\n{} bytes\n\
+            "greeter 1.2.3 asks for: Console\nsha256: {hash}\n{MEMORY}{} bytes\n\
              greeter asks for Console; nothing is allowed unless --allow lists it:\n\
              to deny them all: app install greeter.csapp --allow none --sha256 {hash}\n\
              to allow them all: app install greeter.csapp --allow Console --sha256 {hash}\n",
@@ -620,7 +658,8 @@ fn list_checks_each_package_against_its_record() {
         lines[2].starts_with("cc 1.2.3 program 0x8002 sha256 "),
         "{out}"
     );
-    assert_eq!(lines[4], "dd: damaged: package without an install record");
+    // cc's two lines: its grants, then (#563) its approved memory.
+    assert_eq!(lines[5], "dd: damaged: package without an install record");
     // A package replaced by another valid package of the same length: its hash differs.
     let other = package_with("cc", &[], 7);
     put_in(&mut machine.sys, APPS, b"cc.csapp", &other);
@@ -812,7 +851,7 @@ fn a_package_asking_for_a_grant_no_installed_app_gets_is_refused() {
     assert_eq!(
         out,
         format!(
-            "snoop 1.2.3 asks for: Console,HomeDirectory\nsha256: {hash}\n\
+            "snoop 1.2.3 asks for: Console,HomeDirectory\nsha256: {hash}\n{MEMORY}\
              nsh: app: snoop asks for HomeDirectory, which an installed app cannot be given; nothing was installed\n"
         )
     );
@@ -952,4 +991,64 @@ fn help_lists_app() {
     let (out, status) = machine.run("help app");
     assert_eq!(status, 0);
     assert!(out.starts_with("  app install FILE"), "{out}");
+}
+
+/// #563: the record approves exactly the memory the package asks for, which `install` showed;
+/// a package asking for more than an installed app may have is refused; a record from before
+/// approved memory (version 1) is listed with its memory not recorded.
+#[test]
+fn install_records_the_memory_it_showed_and_refuses_more_than_the_caps() {
+    use clean_slate_native_abi::apps::{
+        ApprovedMemory, APPROVED_HEAP_PAGES_MAX, APPROVED_STACK_PAGES_MAX,
+    };
+    let mut machine = Machine::new();
+    let big = package_asking(
+        "big",
+        u32::from(APPROVED_HEAP_PAGES_MAX),
+        u32::from(APPROVED_STACK_PAGES_MAX),
+    );
+    machine.put("big.csapp", &big);
+    let (out, status) = machine.run("app install big.csapp");
+    assert_eq!(status, 0, "{out}");
+    assert!(
+        out.contains("\nmemory: heap 256 pages (1024 KiB), stack 16 pages (64 KiB)\n"),
+        "{out}"
+    );
+    let record = machine.record("big");
+    assert_eq!(
+        record.memory,
+        Some(ApprovedMemory {
+            heap_pages: APPROVED_HEAP_PAGES_MAX,
+            stack_pages: APPROVED_STACK_PAGES_MAX
+        })
+    );
+    assert_eq!(record.encode()[8], 2);
+
+    for (name, heap, stack) in [
+        ("heapy", u32::from(APPROVED_HEAP_PAGES_MAX) + 1, 1),
+        ("stacky", 0, u32::from(APPROVED_STACK_PAGES_MAX) + 1),
+    ] {
+        machine.put(&format!("{name}.csapp"), &package_asking(name, heap, stack));
+        let (out, status) = machine.run(&format!("app install {name}.csapp"));
+        assert_eq!(status, 1, "{out}");
+        assert!(
+            out.ends_with(&format!(
+                "nsh: app: {name} asks for more memory than an installed app may have \
+                 (heap 256 pages (1024 KiB), stack 16 pages (64 KiB)); nothing was installed\n"
+            )),
+            "{out}"
+        );
+    }
+    assert_eq!(machine.app_files(), ["big.app", "big.csapp"]);
+
+    // The same install as an older installer wrote it: version 1, no memory approved.
+    let mut v1 = record;
+    v1.memory = None;
+    put_in(&mut machine.sys, APPS, b"big.app", &v1.encode());
+    let (out, status) = machine.run("app list");
+    assert_eq!(status, 0, "{out}");
+    assert!(
+        out.ends_with("  memory: not recorded (an install from before #563)\n"),
+        "{out}"
+    );
 }

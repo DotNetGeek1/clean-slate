@@ -25,7 +25,9 @@
 //! 9. it is a console program: no window, linked at the program address, and its image ends
 //!    below its launch page, as a program-table image must ([`PROGRAM_IMAGE_SPAN`]);
 //! 10. it asks for at most [`INSTALLED_HEAP_PAGES_MAX`] heap pages and
-//!     [`INSTALLED_STACK_PAGES_MAX`] stack pages;
+//!     [`INSTALLED_STACK_PAGES_MAX`] stack pages, and (#563) for a version 2 record at most
+//!     the heap and stack pages the record approved ([`PackageRefusal::MemoryNotApproved`],
+//!     audited); a version 1 record approved no figure and is held to those caps alone;
 //! 11. no running program has its number under another name, or its name under another number.
 //!
 //! Only then does the kernel map the image ([`PackagePlan`]). The image's memory budget is the
@@ -34,8 +36,8 @@
 
 use clean_slate_native_abi::apps::{
     app_of_record_file, package_file_name, record_file_name, reserved_app_name, same_app_name,
-    AppFileName, InstallRecord, RecordError, APPS_MAX_INSTALLED, APPS_MAX_OBJECTS,
-    INSTALLABLE_GRANTS, INSTALL_RECORD_BYTES,
+    AppFileName, InstallRecord, RecordError, APPROVED_HEAP_PAGES_MAX, APPROVED_STACK_PAGES_MAX,
+    APPS_MAX_INSTALLED, APPS_MAX_OBJECTS, INSTALLABLE_GRANTS, INSTALL_RECORD_BYTES,
 };
 use clean_slate_native_abi::object::{
     FolderEntryKind, FolderRecord, FOLDER_LIST_RECORDS, FOLDER_RECORD_BYTES,
@@ -53,13 +55,15 @@ pub(crate) const PROGRAM_LOAD_BASE: u64 = 0x0000_4000_0000_0000;
 /// Most bytes a program's image spans from its load base, zero fill included: up to its launch
 /// page, as for a program-table image.
 pub(crate) const PROGRAM_IMAGE_SPAN: u64 = PROGRAM_LAUNCH_PAGE_ADDRESS - PROGRAM_LOAD_BASE;
-/// Most heap pages (native memory budget) an installed app may ask for: 1 MiB. The program
-/// table's programs have none; the package format alone would allow 64 MiB, and six running
-/// children could then hold 384 MiB. A package asking for more is refused, not clamped.
-pub(crate) const INSTALLED_HEAP_PAGES_MAX: u64 = 256;
-/// Most user stack pages an installed app may ask for: 64 KiB, twice the program table's
-/// largest (`hostile`, 8 pages).
-pub(crate) const INSTALLED_STACK_PAGES_MAX: u64 = 16;
+/// Most heap pages (native memory budget) an installed app may ask for: 1 MiB
+/// (`APPROVED_HEAP_PAGES_MAX`). The program table's programs have none; the package format
+/// alone would allow 64 MiB, and six running children could then hold 384 MiB. A package
+/// asking for more is refused, not clamped.
+pub(crate) const INSTALLED_HEAP_PAGES_MAX: u64 = APPROVED_HEAP_PAGES_MAX as u64;
+/// Most user stack pages an installed app may ask for: 64 KiB (`APPROVED_STACK_PAGES_MAX`),
+/// twice the program table's largest (`hostile`, 8 pages).
+pub(crate) const INSTALLED_STACK_PAGES_MAX: u64 = APPROVED_STACK_PAGES_MAX as u64;
+const _: () = assert!(INSTALLED_HEAP_PAGES_MAX == 256 && INSTALLED_STACK_PAGES_MAX == 16);
 
 /// Why an installed package was not started.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,6 +104,8 @@ pub(crate) enum PackageRefusal {
     HeapTooLarge,
     /// More stack pages than [`INSTALLED_STACK_PAGES_MAX`].
     StackTooLarge,
+    /// More heap or stack pages than the install record approved (#563).
+    MemoryNotApproved,
     /// A running program has this number under another name, or this name under another
     /// number.
     ProgramNumberInUse,
@@ -127,6 +133,7 @@ impl PackageRefusal {
             Self::ImageSpan => package_refusal::IMAGE_SPAN,
             Self::HeapTooLarge => package_refusal::HEAP,
             Self::StackTooLarge => package_refusal::STACK,
+            Self::MemoryNotApproved => package_refusal::MEMORY_NOT_APPROVED,
             Self::ProgramNumberInUse => package_refusal::PROGRAM_IN_USE,
         }
     }
@@ -154,6 +161,7 @@ impl PackageRefusal {
             Self::ImageSpan => "image-span",
             Self::HeapTooLarge => "heap-too-large",
             Self::StackTooLarge => "stack-too-large",
+            Self::MemoryNotApproved => "memory-not-approved",
             Self::ProgramNumberInUse => "program-number-in-use",
         }
     }
@@ -332,6 +340,15 @@ pub(crate) fn check_install<'a>(
     }
     if u64::from(package.stack_pages()) > INSTALLED_STACK_PAGES_MAX {
         return Err(PackageRefusal::StackTooLarge);
+    }
+    // #563: a version 2 record states what the person installing approved; a version 1
+    // record approved no figure and is held to the caps above alone.
+    if let Some(approved) = record.memory {
+        if package.heap_pages() > u32::from(approved.heap_pages)
+            || package.stack_pages() > u32::from(approved.stack_pages)
+        {
+            return Err(PackageRefusal::MemoryNotApproved);
+        }
     }
     if in_use(record.program, name) {
         return Err(PackageRefusal::ProgramNumberInUse);
@@ -761,7 +778,9 @@ mod kernel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clean_slate_native_abi::apps::{INSTALL_RECORD_BYTES, PROGRAM_INSTALLED_MIN};
+    use clean_slate_native_abi::apps::{
+        ApprovedMemory, INSTALL_RECORD_BYTES, PROGRAM_INSTALLED_MIN,
+    };
     use clean_slate_package::{
         encode, LoadSpec, ManifestSpec, Segment, Version, HASH_OFFSET, HEADER_SIZE, SEGMENT_R,
         SEGMENT_W, SEGMENT_X,
@@ -810,8 +829,9 @@ mod tests {
         grants.iter().fold(0, |bits, grant| bits | 1 << grant.id())
     }
 
-    /// The record the installer writes for `package`, allowing `allowed` of what it asks.
-    fn record_for(name: &str, package: &[u8], allowed: u64) -> Vec<u8> {
+    /// A version 1 record (#447, before approved memory) for `package`, allowing `allowed` of
+    /// what it asks.
+    fn record_v1_for(name: &str, package: &[u8], allowed: u64) -> InstallRecord {
         let parsed = Package::parse(package).unwrap();
         let requested = parsed
             .grants()
@@ -827,8 +847,24 @@ mod tests {
             hash,
         )
         .unwrap()
-        .encode()
-        .to_vec()
+    }
+
+    /// The record the installer writes for `package` (version 2, #563): allowing `allowed` of
+    /// what it asks, and approving the memory its manifest asks for, capped as the installer
+    /// caps it.
+    fn record_for(name: &str, package: &[u8], allowed: u64) -> Vec<u8> {
+        let parsed = Package::parse(package).unwrap();
+        let memory = ApprovedMemory {
+            heap_pages: parsed.heap_pages().min(u32::from(APPROVED_HEAP_PAGES_MAX)) as u16,
+            stack_pages: parsed
+                .stack_pages()
+                .min(u32::from(APPROVED_STACK_PAGES_MAX)) as u16,
+        };
+        record_v1_for(name, package, allowed)
+            .with_memory(memory)
+            .unwrap()
+            .encode()
+            .to_vec()
     }
 
     fn good() -> (Vec<u8>, Vec<u8>) {
@@ -889,6 +925,48 @@ mod tests {
         assert_eq!(
             PackageRefusal::HeapTooLarge.audit_count(),
             package_refusal::HEAP
+        );
+    }
+
+    /// #563: a manifest asking for more heap or stack than its version 2 record approved is
+    /// refused, with its own audit code; one asking for no more starts with the manifest's
+    /// figures. A version 1 record approved no figure: it starts within the caps alone.
+    #[test]
+    fn memory_beyond_what_the_record_approved_is_refused() {
+        let (_, package) = good();
+        let console = bits(&[GrantId::Console]);
+        // The manifest asks for 2 heap pages and 4 stack pages.
+        let approving = |heap_pages, stack_pages| {
+            record_v1_for("hellopkg", &package, console)
+                .with_memory(ApprovedMemory {
+                    heap_pages,
+                    stack_pages,
+                })
+                .unwrap()
+                .encode()
+        };
+        let check = |record: &[u8]| check_install(record, &package, b"hellopkg", &[], free);
+        for (heap, stack) in [(1, 4), (2, 3), (0, 0)] {
+            assert_eq!(
+                check(&approving(heap, stack)),
+                Err(PackageRefusal::MemoryNotApproved),
+                "{heap} {stack}"
+            );
+        }
+        for (heap, stack) in [(2, 4), (3, 16), (256, 4)] {
+            let plan = check(&approving(heap, stack)).unwrap();
+            assert_eq!(
+                (plan.heap_pages, plan.stack_pages),
+                (2, 4),
+                "{heap} {stack}"
+            );
+        }
+        let v1 = record_v1_for("hellopkg", &package, console).encode();
+        assert_eq!(v1[8], 1);
+        assert_eq!(check(&v1).map(|plan| plan.heap_pages), Ok(2));
+        assert_eq!(
+            PackageRefusal::MemoryNotApproved.audit_count(),
+            package_refusal::MEMORY_NOT_APPROVED
         );
     }
 
@@ -1388,13 +1466,18 @@ mod tests {
         );
     }
 
-    /// What runs: the image, segments, grants and entry point.
-    fn what_runs(plan: &PackagePlan<'_>) -> (Vec<u8>, Vec<PlannedSegment>, SpawnGrants, u64) {
+    /// What runs: the image, segments, grants, entry point, and stack and heap pages.
+    #[allow(clippy::type_complexity)]
+    fn what_runs(
+        plan: &PackagePlan<'_>,
+    ) -> (Vec<u8>, Vec<PlannedSegment>, SpawnGrants, u64, u64, u64) {
         (
             plan.image.to_vec(),
             plan.segments().to_vec(),
             plan.grants,
             plan.entry_offset,
+            plan.stack_pages,
+            plan.heap_pages,
         )
     }
 
@@ -1420,8 +1503,34 @@ mod tests {
         let (record, package) = good();
         let expected =
             what_runs(&check_install(&record, &package, b"hellopkg", &[], free).unwrap());
-        for len in 0..record.len() {
-            assert!(check_install(&record[..len], &package, b"hellopkg", &[], free).is_err());
+        // #563: the current record (version 2, approving memory) and a version 1 record of
+        // the same install, each cut and flipped.
+        let v1 = record_v1_for("hellopkg", &package, bits(&[GrantId::Console]))
+            .encode()
+            .to_vec();
+        assert_eq!((record[8], v1[8]), (2, 1));
+        for record in [&record, &v1] {
+            for len in 0..record.len() {
+                assert!(check_install(&record[..len], &package, b"hellopkg", &[], free).is_err());
+            }
+            for at in 0..INSTALL_RECORD_BYTES {
+                for bit in 0..8 {
+                    let mut flipped = record.clone();
+                    flipped[at] ^= 1 << bit;
+                    if let Ok(plan) = check_install(&flipped, &package, b"hellopkg", &[], free) {
+                        // Only the record's program number (10..12), app version (12..18) or,
+                        // in version 2, approved memory (44..48: approving more than the
+                        // manifest asks) may differ: what runs is the same.
+                        let memory = record[8] == 2 && (44..48).contains(&at);
+                        assert!(
+                            (10..18).contains(&at) || memory,
+                            "version {} record byte {at} bit {bit} accepted",
+                            record[8]
+                        );
+                        assert_eq!(what_runs(&plan), expected);
+                    }
+                }
+            }
         }
         for len in 0..package.len() {
             assert!(
@@ -1435,21 +1544,6 @@ mod tests {
             check_install(&record, &longer, b"hellopkg", &[], free),
             Err(PackageRefusal::PackageLength)
         );
-        for at in 0..INSTALL_RECORD_BYTES {
-            for bit in 0..8 {
-                let mut flipped = record.clone();
-                flipped[at] ^= 1 << bit;
-                if let Ok(plan) = check_install(&flipped, &package, b"hellopkg", &[], free) {
-                    // Only the record's program number (10..12) or app version (12..18) may
-                    // differ: what runs is the same.
-                    assert!(
-                        (10..18).contains(&at),
-                        "record byte {at} bit {bit} accepted"
-                    );
-                    assert_eq!(what_runs(&plan), expected);
-                }
-            }
-        }
         for at in 0..package.len() {
             for bit in 0..8 {
                 for resealed in [false, true] {
