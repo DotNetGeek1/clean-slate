@@ -9,6 +9,7 @@ use super::console::CONSOLE_SERVICE_SPEC;
 use super::desktop_shell::DESKTOP_SHELL_SERVICE_SPEC;
 use super::documents::DOCUMENTS_SERVICE_SPEC;
 use super::file_picker::FILE_PICKER_SERVICE_SPEC;
+use super::hostile::HOSTILE_SERVICE_SPEC;
 use super::monitor::MONITOR_SERVICE_SPEC;
 use super::network::NETWORK_SERVICE_SPEC;
 use super::playground::PLAYGROUND_SERVICE_SPEC;
@@ -87,7 +88,9 @@ const _: () = assert!(validate_manifest(BUSYBOX_DESKTOP_MANIFEST).is_ok());
 
 /// The default desktop profile (`q0`, `q1`): the bare desktop's rows, then the terminal's shell
 /// and the terminal (#311), then the file picker (#458), then the task monitor (#380) and the
-/// Documents app (#415), which start only when asked.
+/// Documents app (#415), which start only when asked, the hostile fixture's window (#480),
+/// which starts only when asked by name and is not listed, and Settings and its boot instance
+/// (#473). Sixteen rows: every service slot.
 pub const SYSTEM_TERMINAL_DESKTOP_MANIFEST: &[ServiceSpec] = &[
     SYSTEM_MANIFEST[0],
     SYSTEM_MANIFEST[1],
@@ -102,6 +105,7 @@ pub const SYSTEM_TERMINAL_DESKTOP_MANIFEST: &[ServiceSpec] = &[
     FILE_PICKER_SERVICE_SPEC,
     MONITOR_SERVICE_SPEC,
     DOCUMENTS_SERVICE_SPEC,
+    HOSTILE_SERVICE_SPEC,
     SETTINGS_SERVICE_SPEC,
     SETTINGS_APPLY_SERVICE_SPEC,
 ];
@@ -124,6 +128,7 @@ pub const BUSYBOX_TERMINAL_DESKTOP_MANIFEST: &[ServiceSpec] = &[
     FILE_PICKER_SERVICE_SPEC,
     MONITOR_SERVICE_SPEC,
     DOCUMENTS_SERVICE_SPEC,
+    HOSTILE_SERVICE_SPEC,
     SETTINGS_SERVICE_SPEC,
     SETTINGS_APPLY_SERVICE_SPEC,
 ];
@@ -614,6 +619,7 @@ pub(super) const fn grant_supported_by_image(grant: Grant, image: ServiceImage) 
                     | ServiceImage::Documents
                     | ServiceImage::Settings
                     | ServiceImage::FilePicker
+                    | ServiceImage::Hostile
             )
         }
         // #473: the Settings image alone may change the layout and the display mode, and
