@@ -727,6 +727,8 @@ mod tests {
             }
         }
 
+        // #473: twenty-four processes, and the twenty-fifth refused.
+        assert_eq!(PROCESS_REGISTRY_CAPACITY, 24);
         let mut registry = ProcessRegistry::new();
         for id in 0..PROCESS_REGISTRY_CAPACITY as u64 {
             registry

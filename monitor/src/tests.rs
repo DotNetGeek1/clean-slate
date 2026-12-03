@@ -289,7 +289,7 @@ fn the_window_fits_the_reference_output_beside_the_rail() {
     let size = WINDOW_SIZE;
     assert!(size.width <= 640 && size.height <= 400, "{size:?}");
     assert_eq!(render::text_line_height(), render::CELL_HEIGHT);
-    let last = row_rect(MAX_ROWS - 1);
+    let last = row_rect(render::VISIBLE_ROWS - 1);
     assert!(last.y as u32 + last.height <= render::footer_rect().y as u32);
 }
 
