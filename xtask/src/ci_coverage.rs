@@ -1,4 +1,4 @@
-//! The PR workflow's `check` job lints every kernel configuration a lane builds (#223).
+//! The PR workflow's `kernel-clippy` job lints every kernel configuration a lane builds (#223).
 //!
 //! Lanes name their kernel features as string literals: a slice such as
 //! `&["m3-entry-self-test", "m3-syscall-self-test"]`, or a single literal handed to a helper
@@ -219,7 +219,7 @@ fn ci_lints_every_kernel_feature_set_a_lane_builds() {
         .collect();
     assert!(
         missing.is_empty(),
-        "pr.yml's check job does not lint these kernel feature sets that xtask builds; add:\n{}",
+        "pr.yml's kernel-clippy job does not lint these kernel feature sets that xtask builds; add:\n{}",
         lines.join("\n")
     );
 }

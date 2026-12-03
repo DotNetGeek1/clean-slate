@@ -97,9 +97,11 @@ on:
       - ".github/**"
   workflow_dispatch:
 
+# A new push to a pull request cancels that PR's older run. Every push to main runs to completion
+# (its group is the commit), so main always has a full result and a saved cache.
 concurrency:
-  group: pr-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: pr-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -108,6 +110,31 @@ env:
   RUSTFLAGS: "-D warnings"
 
 jobs:
+  # The fast gate the acceptance shards wait for, so a formatting slip does not start four QEMU runners.
+  quick:
+    name: quick
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Workspace path filters and crate coverage
+        run: python3 scripts/check-workflow-paths.py
+
+      - name: Acceptance shards cover the exhaustive suite
+        run: |
+          all="$(bash scripts/run-tests.sh --list | sed -n 's/^--exhaustive: *//p' | tr ' ' '\n' | sort)"
+          shards="$(for shard in 1 2 3 4; do bash scripts/run-tests.sh --exhaustive --list --shard "$shard/4"; done | sort)"
+          test -n "$all"
+          diff <(echo "$all") <(echo "$shards")
+
+      - uses: dtolnay/rust-toolchain@1.89.0
+        with:
+          components: rustfmt
+
+      - name: Format
+        run: cargo fmt --all --check
+
   check:
     name: check
     runs-on: ubuntu-latest
@@ -115,18 +142,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Workspace path filters and crate coverage
-        run: python3 scripts/check-workflow-paths.py
-
       - uses: dtolnay/rust-toolchain@1.89.0
         with:
           components: clippy, rustfmt, rust-src
           targets: x86_64-unknown-uefi
 
       - uses: Swatinem/rust-cache@v2
-
-      - name: Format
-        run: cargo fmt --all --check
 
       # #442: no crate but the kernel (behind linux-personality) and xtask depends on
       # clean-slate-linux-abi, the default kernel's tree has no linux-abi and the feature's has,
@@ -303,48 +324,131 @@ jobs:
           cargo clippy -p clean-slate-store --bin clean-slate-storage-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins --release -- -D warnings
           cargo clippy -p clean-slate-net-service --bin clean-slate-network-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins --release -- -D warnings
 
-      # The default image (and the system-test-hooks build) embeds these five ELFs for init's
-      # desktop rows (kernel/build.rs).
-      - name: Build M10 desktop userspace images
-        env:
-          RUSTC_BOOTSTRAP: "1"
-        run: |
-          cargo build -p clean-slate-compositor --bin clean-slate-compositor-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,compiler_builtins --release
-          cargo build -p clean-slate-desktop-shell --bin clean-slate-desktop-shell-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins --release
-          cargo build -p clean-slate-playground --bin clean-slate-playground-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins --release
-          cargo build -p clean-slate-terminal --bin clean-slate-terminal-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins --release
-          cargo build -p clean-slate-monitor --bin clean-slate-monitor-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,compiler_builtins --release
-          cargo build -p clean-slate-documents --bin clean-slate-documents-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins --release
-          cargo build -p clean-slate-file-picker --bin clean-slate-file-picker-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins --release
-          cargo build -p clean-slate-settings --bin clean-slate-settings-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins --release
-          cargo build -p clean-slate-nsh --bin clean-slate-nsh-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins --release
+      - name: Build userspace images
+        uses: ./.github/actions/build-userspace
 
-      # Every kernel build embeds the storage and network ELFs (kernel/build.rs), including
-      # clippy, the bare kernel build, and host tests below; the featureless build (the default
-      # image, also the host tests) embeds init, the audit service and the console service as well,
-      # and the linux-personality system build the Linux init (#441) in place of init. The M4 supervisor
-      # and recovery self-tests embed their supervisor ELFs, and the M6 fixture self-tests (with
-      # m7-net-caps, m9-linux-fs, m9-userspace, m10-port and m10-shared-buffer) the M6 fixture.
-      - name: Build embedded userspace images
-        env:
-          RUSTC_BOOTSTRAP: "1"
+      - name: Clippy (kernel host tests)
         run: |
-          cargo build -p clean-slate-store --bin clean-slate-storage-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins --release
-          cargo build -p clean-slate-net-service --bin clean-slate-network-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins --release
-          for bin in clean-slate-supervisor-init clean-slate-audit-userspace clean-slate-supervisor-userspace clean-slate-supervisor-recovery-userspace clean-slate-m6-fixture-userspace; do
-            cargo build -p clean-slate-supervisor --bin "$bin" --features userspace --target x86_64-unknown-none -Z build-std=core,compiler_builtins --release
-          done
-          cargo build -p clean-slate-supervisor --bin clean-slate-supervisor-init-linux --features userspace,linux-personality --target x86_64-unknown-none -Z build-std=core,compiler_builtins --release
-          cargo build -p clean-slate-console --bin clean-slate-console-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,compiler_builtins --release
-          cargo build -p clean-slate-storage-probe --bin clean-slate-storage-probe-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,compiler_builtins --release
-          cargo build -p clean-slate-net-probe --bin clean-slate-net-probe-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,compiler_builtins --release
-          cargo build -p clean-slate-programs --bin clean-slate-hello-userspace --bin clean-slate-spawn-probe-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,compiler_builtins --release
-          cargo build -p clean-slate-hostile --bin clean-slate-hostile-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,compiler_builtins --release
+          cargo clippy -p clean-slate-kernel --lib --tests -- -D warnings
+          cargo clippy -p clean-slate-kernel --lib --tests --features m4-service-lifecycle-self-test -- -D warnings
+          cargo clippy -p clean-slate-kernel --lib --tests --features m4-recovery-self-test -- -D warnings
+          cargo clippy -p clean-slate-kernel --lib --tests --features m9-rootfs,m9-linux-socket,m9-linux-trace -- -D warnings
+          cargo clippy -p clean-slate-kernel --lib --tests --features system-test-hooks -- -D warnings
+          cargo clippy -p clean-slate-kernel --lib --tests --features linux-personality -- -D warnings
+
+      - name: Build
+        run: |
+          cargo build -p xtask
+          cargo build -p clean-slate-block --features alloc
+          cargo build -p clean-slate-network
+          cargo build -p clean-slate-network --features alloc
+          cargo build -p clean-slate-store
+          cargo build -p clean-slate-kernel --target x86_64-unknown-uefi
+          cargo xtask build
+
+      # #442: the default kernel `cargo xtask build` just wrote holds no BusyBox bytes and no
+      # part of the packed root filesystem.
+      - name: Default image has no Linux bytes (#442)
+        run: cargo xtask check-no-linux --image
+
+      - name: Verify M8 Linux fixture
+        run: cargo xtask verify-m8-fixture
+
+      - name: Host unit tests
+        run: |
+          cargo test -p xtask
+          cargo test -p clean-slate-block
+          cargo test -p clean-slate-block --features alloc
+          cargo test -p clean-slate-network
+          cargo test -p clean-slate-network --features alloc
+          cargo test -p clean-slate-network --features alloc,tls
+          cargo test -p clean-slate-store
+          cargo test -p clean-slate-raster
+          cargo test -p clean-slate-ui
+          cargo test -p clean-slate-ui --no-default-features --features font-13,font-26-ascii --lib text::slots
+          cargo test -p clean-slate-capability
+          cargo test -p clean-slate-native-abi
+          cargo test -p clean-slate-graphics
+          cargo test -p clean-slate-graphics --features fake
+          cargo test -p clean-slate-service-fixtures
+          cargo test -p clean-slate-service-fixtures --features linux-personality
+          cargo test -p clean-slate-service-lifecycle
+          cargo test -p clean-slate-supervisor
+          cargo test -p clean-slate-net-service
+          cargo test -p clean-slate-port
+          cargo test -p clean-slate-port --features fake
+          cargo test -p clean-slate-runtime
+          cargo test -p clean-slate-compositor
+          cargo test -p clean-slate-playground
+          cargo test -p clean-slate-terminal
+          cargo test -p clean-slate-monitor
+          cargo test -p clean-slate-documents
+          cargo test -p clean-slate-file-picker
+          cargo test -p clean-slate-settings
+          cargo test -p clean-slate-nsh
+          cargo test -p clean-slate-console
+          cargo test -p clean-slate-storage-probe
+          cargo test -p clean-slate-net-probe
+          cargo test -p clean-slate-programs
+          cargo test -p clean-slate-hostile
+          cargo test -p clean-slate-desktop-shell
+          cargo test -p clean-slate-linux-abi
+          cargo test -p clean-slate-elf
+          cargo test -p clean-slate-package
+          cargo test -p clean-slate-sdk-build
+          # Includes cs/tests/new_and_build.rs: cs new (console and --window), then cs build of
+          # the app with -Z build-std in an empty directory outside the checkout; and
+          # cs/tests/examples.rs: examples/ is exactly what cs new --relative writes.
+          cargo test -p clean-slate-cs
+          # verify-m9-fixture, clean-slate-rootfs --features std and the M9-gated kernel
+          # host tests run once, as steps of `cargo xtask test-m9` in the acceptance job.
+          cargo test -p clean-slate-rootfs
+          # The default kernel build here; every kernel feature set runs in the kernel-host job.
+          cargo test -p clean-slate-kernel
+
+  # The kernel UEFI clippy lines, split across three runners. The lines stay literal in this file:
+  # `cargo test -p xtask` (ci_coverage) and `cargo xtask kernel-host-tests` read them from here.
+  kernel-clippy:
+    name: kernel-clippy (${{ matrix.shard }}/3)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.89.0
+        with:
+          components: clippy, rust-src
+          targets: x86_64-unknown-uefi
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: kernel-clippy-${{ matrix.shard }}
+
+      - name: Build userspace images
+        uses: ./.github/actions/build-userspace
 
       # Every kernel feature set xtask builds needs a line here: `cargo test -p xtask` fails
       # (ci_coverage) when one is missing.
       - name: Clippy (kernel UEFI)
+        env:
+          SHARD: ${{ matrix.shard }}
         run: |
+          # Each shard runs every third line below, from its own offset.
+          line=0
+          ran=0
+          cargo() {
+            line=$((line + 1))
+            if [ $(((line - 1) % 3 + 1)) -eq "$SHARD" ]; then
+              ran=$((ran + 1))
+              echo "+ cargo $*"
+              command cargo "$@"
+            fi
+          }
+
           cargo clippy -p clean-slate-kernel --target x86_64-unknown-uefi -- -D warnings
           cargo clippy -p clean-slate-kernel --target x86_64-unknown-uefi --features gdb-entry -- -D warnings
           cargo clippy -p clean-slate-kernel --target x86_64-unknown-uefi --features m1-self-test -- -D warnings
@@ -427,85 +531,8 @@ jobs:
           cargo clippy -p clean-slate-kernel --target x86_64-unknown-uefi --features system-test-hooks -- -D warnings
           cargo clippy -p clean-slate-kernel --target x86_64-unknown-uefi --features linux-personality -- -D warnings
           cargo clippy -p clean-slate-kernel --target x86_64-unknown-uefi --features system-test-hooks,linux-personality -- -D warnings
-
-      - name: Clippy (kernel host tests)
-        run: |
-          cargo clippy -p clean-slate-kernel --lib --tests -- -D warnings
-          cargo clippy -p clean-slate-kernel --lib --tests --features m4-service-lifecycle-self-test -- -D warnings
-          cargo clippy -p clean-slate-kernel --lib --tests --features m4-recovery-self-test -- -D warnings
-          cargo clippy -p clean-slate-kernel --lib --tests --features m9-rootfs,m9-linux-socket,m9-linux-trace -- -D warnings
-          cargo clippy -p clean-slate-kernel --lib --tests --features system-test-hooks -- -D warnings
-          cargo clippy -p clean-slate-kernel --lib --tests --features linux-personality -- -D warnings
-
-      - name: Build
-        run: |
-          cargo build -p xtask
-          cargo build -p clean-slate-block --features alloc
-          cargo build -p clean-slate-network
-          cargo build -p clean-slate-network --features alloc
-          cargo build -p clean-slate-store
-          cargo build -p clean-slate-kernel --target x86_64-unknown-uefi
-          cargo xtask build
-
-      # #442: the default kernel `cargo xtask build` just wrote holds no BusyBox bytes and no
-      # part of the packed root filesystem.
-      - name: Default image has no Linux bytes (#442)
-        run: cargo xtask check-no-linux --image
-
-      - name: Verify M8 Linux fixture
-        run: cargo xtask verify-m8-fixture
-
-      - name: Host unit tests
-        run: |
-          cargo test -p xtask
-          cargo test -p clean-slate-block
-          cargo test -p clean-slate-block --features alloc
-          cargo test -p clean-slate-network
-          cargo test -p clean-slate-network --features alloc
-          cargo test -p clean-slate-network --features alloc,tls
-          cargo test -p clean-slate-store
-          cargo test -p clean-slate-raster
-          cargo test -p clean-slate-ui
-          cargo test -p clean-slate-ui --no-default-features --features font-13,font-26-ascii --lib text::slots
-          cargo test -p clean-slate-capability
-          cargo test -p clean-slate-native-abi
-          cargo test -p clean-slate-graphics
-          cargo test -p clean-slate-graphics --features fake
-          cargo test -p clean-slate-service-fixtures
-          cargo test -p clean-slate-service-fixtures --features linux-personality
-          cargo test -p clean-slate-service-lifecycle
-          cargo test -p clean-slate-supervisor
-          cargo test -p clean-slate-net-service
-          cargo test -p clean-slate-port
-          cargo test -p clean-slate-port --features fake
-          cargo test -p clean-slate-runtime
-          cargo test -p clean-slate-compositor
-          cargo test -p clean-slate-playground
-          cargo test -p clean-slate-terminal
-          cargo test -p clean-slate-monitor
-          cargo test -p clean-slate-documents
-          cargo test -p clean-slate-file-picker
-          cargo test -p clean-slate-settings
-          cargo test -p clean-slate-nsh
-          cargo test -p clean-slate-console
-          cargo test -p clean-slate-storage-probe
-          cargo test -p clean-slate-net-probe
-          cargo test -p clean-slate-programs
-          cargo test -p clean-slate-hostile
-          cargo test -p clean-slate-desktop-shell
-          cargo test -p clean-slate-linux-abi
-          cargo test -p clean-slate-elf
-          cargo test -p clean-slate-package
-          cargo test -p clean-slate-sdk-build
-          # Includes cs/tests/new_and_build.rs: cs new (console and --window), then cs build of
-          # the app with -Z build-std in an empty directory outside the checkout; and
-          # cs/tests/examples.rs: examples/ is exactly what cs new --relative writes.
-          cargo test -p clean-slate-cs
-          # verify-m9-fixture, clean-slate-rootfs --features std and the M9-gated kernel
-          # host tests run once, as steps of `cargo xtask test-m9` in the acceptance job.
-          cargo test -p clean-slate-rootfs
-          # The default kernel build here; every kernel feature set runs in the kernel-host job.
-          cargo test -p clean-slate-kernel
+          echo "shard $SHARD ran $ran of $line kernel clippy lines"
+          test "$ran" -gt 0
 
   # #213: the kernel host tests once per kernel clippy line above (`cargo xtask
   # kernel-host-tests` reads them from this file), split across three runners.
@@ -533,10 +560,14 @@ jobs:
         run: cargo xtask kernel-host-tests --shard ${{ matrix.shard }}/3
 
   acceptance:
-    name: acceptance
+    name: acceptance (${{ matrix.shard }}/4)
     runs-on: ubuntu-latest
-    needs: check
-    timeout-minutes: 50
+    needs: quick
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v4
 
@@ -546,6 +577,8 @@ jobs:
           targets: x86_64-unknown-uefi
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: acceptance-${{ matrix.shard }}
 
       - name: Install QEMU and OVMF
         run: |
@@ -553,14 +586,15 @@ jobs:
           sudo apt-get install -y qemu-system-x86 ovmf
 
       # test-m9 and test-m10 run each of their constituents once; --exhaustive does not repeat them.
-      - name: Exhaustive QEMU acceptance (M1–M10 aggregates + constituents)
-        run: bash ./scripts/run-tests.sh --exhaustive
+      # The four shards together run every lane of --exhaustive exactly once (the quick job checks that).
+      - name: QEMU acceptance, shard ${{ matrix.shard }}/4 of the exhaustive suite
+        run: bash ./scripts/run-tests.sh --exhaustive --shard ${{ matrix.shard }}/4
 
       - name: Upload test report
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: xtask-test-report
+          name: xtask-test-report-${{ matrix.shard }}
           path: target/xtask-test-report.txt
           if-no-files-found: ignore
 
@@ -569,6 +603,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: xtask-artifacts
+          name: xtask-artifacts-${{ matrix.shard }}
           path: target/xtask-artifacts
           if-no-files-found: ignore
