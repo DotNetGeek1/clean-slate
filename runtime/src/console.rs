@@ -300,12 +300,15 @@ pub enum Tended {
 ///
 /// A connect the kernel refuses is audited, so while the stream is down a connect is tried
 /// at most once per [`LiveConsoleStream::RETRY_NS`], however often the owner wakes. The dead
-/// connection is closed once its replacement is open (the kernel's reissue, which revokes the
-/// record it was made with, may have ended it already; closing it again is harmless).
+/// connection is closed before a new one is tried (#569): the kernel counts it against the
+/// client's per-holder limit and the port's quota until it is closed, across service
+/// instances, so a connect made while it is still held would be refused. The kernel's reissue,
+/// which revokes the record it was made with, may have ended it already; closing it again is
+/// harmless.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LiveConsoleStream {
     stream: Option<ConsoleStream>,
-    /// The connection the service ended, until a new one replaces it.
+    /// The connection the service ended, until the next [`Self::tend`] closes it.
     dead: Option<Connection>,
     /// The monotonic time before which no connect is tried.
     retry_at: u64,
@@ -338,6 +341,9 @@ impl LiveConsoleStream {
             self.dead = Some(stream.connection);
             self.stream = None;
         }
+        if let Some(dead) = self.dead.take() {
+            let _ = dead.close(sys, 0);
+        }
         let Ok(now) = crate::port::now(sys) else {
             return Tended::Down;
         };
@@ -346,9 +352,6 @@ impl LiveConsoleStream {
         }
         match ConsoleStream::connect(sys) {
             Ok(stream) => {
-                if let Some(dead) = self.dead.take() {
-                    let _ = dead.close(sys, 0);
-                }
                 self.stream = Some(stream);
                 Tended::Connected
             }
@@ -625,7 +628,8 @@ mod tests {
         assert_eq!(live.tend(&mut sys), Tended::Connected);
         let old = live.stream().unwrap();
         sys.server_exit();
-        // The new instance's port is not there yet; the dead connection is kept meanwhile.
+        // The new instance's port is not there yet; the dead connection is closed at once
+        // (#569: it would count against the client's limit on the new instance's port).
         assert_eq!(live.tend(&mut sys), Tended::Down);
         assert_eq!(live.stream(), None);
         let closed = |sys: &FakeKernel| {
@@ -635,7 +639,7 @@ mod tests {
                     && args[2] == old.connection().raw()
             })
         };
-        assert!(!closed(&sys));
+        assert!(closed(&sys));
         // Too soon to try again: no connect is made.
         let calls = sys.calls().len();
         assert_eq!(live.tend(&mut sys), Tended::Down);
@@ -648,8 +652,23 @@ mod tests {
         sys.answer_next(SYSCALL_NR_SERVICE_PORT, 0x99);
         assert_eq!(live.tend(&mut sys), Tended::Connected);
         assert_eq!(live.stream().unwrap().connection().raw(), 0x99);
-        // Then the dead one is closed.
-        assert!(closed(&sys));
+    }
+
+    /// #569: the service restarts while its port is at its whole quota and the other clients
+    /// have not yet dropped their dead connections. The stream still reconnects, since it
+    /// closes its own dead connection first and no other process has to exit.
+    #[test]
+    fn a_live_stream_reconnects_after_a_restart_at_full_quota() {
+        let mut sys = FakeKernel::new();
+        let mut live = LiveConsoleStream::new();
+        assert_eq!(live.tend(&mut sys), Tended::Connected);
+        let quota = sys.port_quota();
+        for holder in 0..quota as u64 - 1 {
+            sys.connect_other(crate::fake::OTHER_CLIENTS + holder);
+        }
+        sys.server_restart();
+        // One tend sees the service gone, closes the dead connection and connects.
+        assert_eq!(live.tend(&mut sys), Tended::Connected);
     }
 
     #[test]

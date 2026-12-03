@@ -437,12 +437,19 @@ impl<const PORTS: usize, const CONNS: usize, B: Copy + PartialEq> PortCore<PORTS
             .authorize(caller.holder, handle, port.resource, rights.connect)
             .map_err(capability_error)?;
         let key = self.key(port_index);
-        let bound = |conn: &&Connection| conn.state != ConnState::Free && conn.port == key;
+        // #569: the per-holder limit counts the holder's connections for the resource across
+        // every server instance, those a gone server left included, so reconnecting after each
+        // restart without closing the dead connection gains a holder nothing. A client closes
+        // its dead connection before it connects again (`LiveConsoleStream::tend`).
         let per_holder = self
             .connections
             .iter()
-            .filter(bound)
-            .filter(|conn| conn.client == caller.holder)
+            .filter(|conn| {
+                conn.state != ConnState::Free
+                    && conn.client == caller.holder
+                    && conn.resource.class == port.resource.class
+                    && conn.resource.id == port.resource.id
+            })
             .count();
         if per_holder >= usize::from(port.params.max_connections_per_holder) {
             return Err(PortError::NoSpace);
@@ -985,6 +992,20 @@ impl<const PORTS: usize, const CONNS: usize, B: Copy + PartialEq> PortCore<PORTS
         self.held_for(resource)
     }
 
+    /// Connections `holder` holds for `resource` across server instances.
+    #[cfg(test)]
+    pub(crate) fn held_by_for_test(&self, holder: HolderId, resource: ResourceRef) -> usize {
+        self.connections
+            .iter()
+            .filter(|conn| {
+                conn.state != ConnState::Free
+                    && conn.client == holder
+                    && conn.resource.class == resource.class
+                    && conn.resource.id == resource.id
+            })
+            .count()
+    }
+
     #[cfg(test)]
     pub(crate) fn set_connection_generation_for_test(&mut self, index: usize, generation: u32) {
         self.connections[index].generation = generation;
@@ -1009,9 +1030,16 @@ impl<const PORTS: usize, const CONNS: usize, B: Copy + PartialEq> PortCore<PORTS
     /// Structural invariants the property test checks after every operation.
     #[cfg(test)]
     pub(crate) fn check_invariants(&self) -> Result<(), String> {
-        // #569: every live port can still reach its quota.
+        // #569: every live port can still reach its quota. A retired slot (one connected
+        // through `u32::MAX` times) is gone from the pool for good, so the promise holds less
+        // the retired slots: past that, connects fail closed (`NoSpace`), never over the pool.
+        let retired = self
+            .connections
+            .iter()
+            .filter(|conn| conn.state == ConnState::Free && conn.generation == u32::MAX)
+            .count();
         let (free, unused) = (self.free_slots(), self.unused_reservations(None));
-        if free < unused {
+        if free + retired < unused {
             return Err(format!(
                 "{free} free slots for {unused} unused reservations"
             ));
@@ -1105,7 +1133,8 @@ impl<const PORTS: usize, const CONNS: usize, B: Copy + PartialEq> PortCore<PORTS
             .count()
     }
 
-    /// Slots a connect can take: free and not retired.
+    /// Slots a connect can take: free and not retired. A retired slot shrinks the pool for good;
+    /// the reservations promise every live port its quota only while none has retired.
     fn free_slots(&self) -> usize {
         self.connections
             .iter()

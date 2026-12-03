@@ -635,10 +635,12 @@ fn a_registration_cannot_claim_retired_or_orphaned_slots() {
     w.core.check_invariants().unwrap();
 }
 
-/// #569 property: two ports on one pool, clients connecting, closing and taking their ends,
-/// servers taking notices, exiting and coming back. A connect to a live port whose resource
-/// holds fewer connections than its quota always succeeds, a server's next instance can always
-/// register again with the same quota, and every live port can still reach its quota.
+/// #569 property: two ports on one pool, holders connecting (some closing their earlier
+/// connections first, some keeping dead ones), closing and taking their ends, servers taking
+/// notices, exiting and coming back. At every step: (a) a server's next instance registers with
+/// the same quota, (b) a holder under its per-holder limit connects to a live port under its
+/// quota, (c) no holder holds more than its limit for a resource across instances, and every
+/// live port can still reach its quota.
 #[test]
 fn random_pool_sequences_keep_every_port_able_to_reach_its_quota() {
     for seed in [3, 11, 99, 2024, 0xfeed] {
@@ -649,6 +651,8 @@ fn random_pool_sequences_keep_every_port_able_to_reach_its_quota() {
 fn run_pool_property(seed: u64, steps: usize) {
     const RESOURCES: [ResourceRef; 2] = [ResourceRef::graphics(7, 1), ResourceRef::graphics(8, 1)];
     const QUOTAS: [u16; 2] = [5, 3];
+    const PER_HOLDER: [u16; 2] = [1, 2];
+    const HOLDERS: u64 = 8;
     let mut rng = Lcg(seed);
     let mut core = Box::new(PortCore::<2, 8, u32>::new());
     let mut table = Box::new(CapabilityTable::<1024>::new());
@@ -661,7 +665,7 @@ fn run_pool_property(seed: u64, steps: usize) {
             RESOURCES[port],
             servers[port].holder,
             servers[port].generation,
-            params(QUOTAS[port], 1, 4, 2, 2),
+            params(QUOTAS[port], PER_HOLDER[port], 4, 2, 2),
         )
         .unwrap();
         serves[port] = table
@@ -674,43 +678,74 @@ fn run_pool_property(seed: u64, steps: usize) {
             .unwrap()
             .encode();
     }
-    let mut open: Vec<(Caller, ConnectionId)> = Vec::new();
-    let mut next_pid = 100;
+    // Each holder keeps one connect capability per port.
+    let mut caps = [[0u64; 2]; HOLDERS as usize];
+    for (holder, caps) in caps.iter_mut().enumerate() {
+        let who = caller(100 + holder as u64, 1);
+        for port in 0..2 {
+            caps[port] = table
+                .grant(
+                    who.holder,
+                    RESOURCES[port],
+                    Rights::GFX_CONNECT,
+                    Provenance::root(who.holder),
+                )
+                .unwrap()
+                .encode();
+        }
+    }
+    let mut open: Vec<(usize, usize, ConnectionId)> = Vec::new();
     for step in 0..steps {
         let port = rng.below(2);
+        let holder = rng.below(HOLDERS as usize);
+        let who = caller(100 + holder as u64, 1);
         match rng.below(6) {
             0 | 1 => {
-                let who = caller(next_pid, 1);
-                next_pid += 1;
-                let cap = table
-                    .grant(
-                        who.holder,
-                        RESOURCES[port],
-                        Rights::GFX_CONNECT,
-                        Provenance::root(who.holder),
-                    )
-                    .unwrap()
-                    .encode();
+                // A well-behaved client drops its earlier connections to the port (a dead one
+                // above all) before it connects again; another keeps them.
+                if rng.below(2) == 0 {
+                    open.retain(|&(h, p, id)| {
+                        if h != holder || p != port {
+                            return true;
+                        }
+                        if core
+                            .close(&mut table, who, id.encode(), 0, &mut effects)
+                            .is_err()
+                        {
+                            let _ = core.recv_event(&mut table, who, id.encode(), &mut effects);
+                        }
+                        false
+                    });
+                }
                 let below = core.held_for_test(RESOURCES[port]) < usize::from(QUOTAS[port]);
-                let result = core.connect(&table, who, cap, GRAPHICS, RESOURCES[port].id);
-                if live[port] && below {
+                let mine = core.held_by_for_test(who.holder, RESOURCES[port]);
+                let result = core.connect(
+                    &table,
+                    who,
+                    caps[holder][port],
+                    GRAPHICS,
+                    RESOURCES[port].id,
+                );
+                // (b): a client under its own limit, on a port under its quota, always connects.
+                if live[port] && below && mine < usize::from(PER_HOLDER[port]) {
                     assert!(
                         result.is_ok(),
                         "seed {seed} step {step}: port {port} under quota refused {result:?}"
                     );
                 }
                 if let Ok(id) = result {
-                    open.push((who, id));
+                    open.push((holder, port, id));
                 }
             }
             2 if !open.is_empty() => {
-                let (who, id) = open.swap_remove(rng.below(open.len()));
-                // An open connection closes; a ended one is taken by its client.
+                let (h, _, id) = open.swap_remove(rng.below(open.len()));
+                let owner = caller(100 + h as u64, 1);
+                // An open connection closes; an ended one is taken by its client.
                 if core
-                    .close(&mut table, who, id.encode(), 0, &mut effects)
+                    .close(&mut table, owner, id.encode(), 0, &mut effects)
                     .is_err()
                 {
-                    let _ = core.recv_event(&mut table, who, id.encode(), &mut effects);
+                    let _ = core.recv_event(&mut table, owner, id.encode(), &mut effects);
                 }
             }
             3 if live[port] => {
@@ -727,12 +762,13 @@ fn run_pool_property(seed: u64, steps: usize) {
             }
             5 if !live[port] => {
                 servers[port] = caller(servers[port].holder.0, servers[port].generation + 1);
+                // (a): the next instance always registers with the same quota.
                 assert_eq!(
                     core.register(
                         RESOURCES[port],
                         servers[port].holder,
                         servers[port].generation,
-                        params(QUOTAS[port], 1, 4, 2, 2),
+                        params(QUOTAS[port], PER_HOLDER[port], 4, 2, 2),
                     )
                     .map(|_| ()),
                     Ok(()),
@@ -745,6 +781,100 @@ fn run_pool_property(seed: u64, steps: usize) {
         effects.clear();
         core.check_invariants()
             .unwrap_or_else(|e| panic!("seed {seed} step {step}: {e}"));
+        // (c): no holder holds more than its limit for a resource, counting every instance.
+        for holder in 0..HOLDERS {
+            for port in 0..2 {
+                let held = core.held_by_for_test(HolderId(100 + holder), RESOURCES[port]);
+                assert!(
+                    held <= usize::from(PER_HOLDER[port]),
+                    "seed {seed} step {step}: holder {holder} holds {held} on port {port}"
+                );
+            }
+        }
+    }
+}
+
+/// #569 (b): after a restart with the port at its whole quota, every client that closes its
+/// dead connection before connecting again (as `LiveConsoleStream::tend` does) reconnects,
+/// without any other process having to exit.
+#[test]
+fn after_a_restart_at_full_quota_every_client_that_closes_its_dead_connection_reconnects() {
+    const CONSOLE: ResourceRef = ResourceRef::console_port(0x5600, 1);
+    let quota = params(16, 1, 4, 2, 2);
+    let mut core = Box::new(PortCore::<1, 16, u32>::new());
+    let mut table = CapabilityTable::<64>::new();
+    let mut effects = Effects::new();
+    let server = caller(1, 1);
+    core.register(CONSOLE, server.holder, server.generation, quota)
+        .unwrap();
+    let rights = port_rights_for(CONSOLE.class).unwrap().connect;
+    let class = u64::from(CONSOLE.class.as_u8());
+    let mut clients = Vec::new();
+    for pid in 100..116 {
+        let who = caller(pid, 1);
+        let cap = table
+            .grant(who.holder, CONSOLE, rights, Provenance::root(who.holder))
+            .unwrap()
+            .encode();
+        let id = core.connect(&table, who, cap, class, CONSOLE.id).unwrap();
+        clients.push((who, cap, id));
+    }
+    core.on_holder_exit(&mut table, server.holder, server.generation, &mut effects);
+    core.register(CONSOLE, server.holder, 2, quota).unwrap();
+    for (who, cap, dead) in &mut clients {
+        core.close(&mut table, *who, dead.encode(), 0, &mut effects)
+            .unwrap();
+        *dead = core
+            .connect(&table, *who, *cap, class, CONSOLE.id)
+            .unwrap_or_else(|error| panic!("{who:?} could not reconnect: {error:?}"));
+    }
+    core.check_invariants().unwrap();
+}
+
+/// #569 (c): a holder that reconnects after each of 20 restarts without closing its dead
+/// connection never holds more than its per-holder limit, and the others still connect.
+#[test]
+fn restarts_cannot_be_used_to_accumulate_slots() {
+    const CONSOLE: ResourceRef = ResourceRef::console_port(0x5600, 1);
+    let quota = params(8, 1, 4, 2, 2);
+    let mut core = Box::new(PortCore::<1, 8, u32>::new());
+    let mut table = CapabilityTable::<64>::new();
+    let mut effects = Effects::new();
+    let rights = port_rights_for(CONSOLE.class).unwrap().connect;
+    let class = u64::from(CONSOLE.class.as_u8());
+    let grant = |table: &mut CapabilityTable<64>, who: Caller| {
+        table
+            .grant(who.holder, CONSOLE, rights, Provenance::root(who.holder))
+            .unwrap()
+            .encode()
+    };
+    let hoarder = caller(100, 1);
+    let hoarder_cap = grant(&mut table, hoarder);
+    let mut server = caller(1, 1);
+    core.register(CONSOLE, server.holder, server.generation, quota)
+        .unwrap();
+    assert!(core
+        .connect(&table, hoarder, hoarder_cap, class, CONSOLE.id)
+        .is_ok());
+    for restart in 0..20u64 {
+        core.on_holder_exit(&mut table, server.holder, server.generation, &mut effects);
+        server = caller(1, server.generation + 1);
+        core.register(CONSOLE, server.holder, server.generation, quota)
+            .unwrap();
+        let _ = core.connect(&table, hoarder, hoarder_cap, class, CONSOLE.id);
+        assert!(
+            core.held_by_for_test(hoarder.holder, CONSOLE) <= 1,
+            "restart {restart}"
+        );
+        // Someone else connects, and leaves cleanly before the next restart.
+        let other = caller(200 + restart, 1);
+        let cap = grant(&mut table, other);
+        let id = core
+            .connect(&table, other, cap, class, CONSOLE.id)
+            .unwrap_or_else(|error| panic!("restart {restart}: {error:?}"));
+        core.close(&mut table, other, id.encode(), 0, &mut effects)
+            .unwrap();
+        core.check_invariants().unwrap();
     }
 }
 
