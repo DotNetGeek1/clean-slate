@@ -15,11 +15,15 @@
 //!
 //! The table holds [`LEDGER_INSTALLED_NAMES`] programs, twice the apps the folder holds at
 //! once. When it is full, the program removed longest ago makes room; a program not known to
-//! be removed is never given up for another. With every install and removal reported (#561
-//! review H1) at most 16 programs are installed at once, so the table holds every installed
-//! program and 16 removed ones. Only lost removal records (each a loss the reader is told of)
-//! could leave it full of programs not known to be removed: a new program's name is then not
-//! learned, and its summaries show its number, while every name already learned stays. On disk (index version 5) it is [`LEDGER_NAMES_BLOCK_BYTES`] bytes right
+//! be removed is never given up for another. The storage service lets the apps folder hold at
+//! most 16 `NAME.app` files (`APPS_MAX_INSTALLED`, #561 review N1b), refuses every change to
+//! one it could not report, and reports every install and removal, so at most 16 programs are
+//! installed at once and the table holds each of them and 16 removed ones. Only lost removal
+//! records (each a loss the reader is told of) could leave it full of programs not known to be
+//! removed: a new program's name is then not learned, and its summaries show its number, while
+//! every name already learned stays.
+//!
+//! On disk (index version 5) it is [`LEDGER_NAMES_BLOCK_BYTES`] bytes right
 //! after the header: one [`INSTALLED_NAME_BYTES`]-byte entry per program, oldest first, then
 //! zeros:
 //!

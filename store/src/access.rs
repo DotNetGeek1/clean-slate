@@ -28,8 +28,8 @@
 use alloc::vec::Vec;
 use clean_slate_block::BlockDevice;
 use clean_slate_native_abi::apps::{
-    app_of_record_file, InstallRecord, APPS_DIRECTORY_ID, INSTALL_RECORD_BYTES,
-    INSTALL_RECORD_VERSION, RECORD_SUFFIX,
+    app_of_record_file, reserved_app_name, InstallRecord, APPS_DIRECTORY_ID, APPS_MAX_INSTALLED,
+    INSTALL_RECORD_BYTES, INSTALL_RECORD_VERSION, RECORD_SUFFIX,
 };
 use clean_slate_native_abi::directory::{is_folder_directory, is_tree_id, FOLDER_DIRECTORIES};
 use clean_slate_native_abi::object::{
@@ -296,7 +296,13 @@ pub struct AppChange {
 ///   record (either version) naming its app;
 /// - a `DELETE` of a `.app` file by id: refused (`REMOVE` is the way);
 /// - a `RENAME` from or to a `.app` name: refused, so a record never arrives under, or
-///   leaves, a name without a write or a removal.
+///   leaves, a name without a write or a removal;
+/// - a `CREATE_FOLDER`: refused, so the folder is flat and every `.app` file in it is one the
+///   loader reads (one below it, from an older store, is no install and is never reported);
+/// - a `CREATE_FILE` of a `.app` name when the folder already holds [`APPS_MAX_INSTALLED`] of
+///   them: refused;
+/// - a record naming a reserved app name ([`reserved_app_name`]): refused as any record that
+///   is not the file's is, so every record the service lets in is one the kernel reports.
 ///
 /// `Err(())` to refuse (`OBJECT_STATUS_REFUSED`), `Ok(Some(change))` to report once served,
 /// `Ok(None)` for anything else. Requests through any other capability reach no apps-folder
@@ -310,23 +316,48 @@ pub fn apps_folder_rule<D: BlockDevice>(
     if request.directory != APPS_DIRECTORY_ID {
         return Ok(None);
     }
+    let Some(root) = resolve_folder_directory(store, APPS_DIRECTORY_ID) else {
+        return Ok(None);
+    };
     let is_record_name = |name: &[u8]| name.ends_with(RECORD_SUFFIX);
-    // A byte op names its file by id: a `.app` file of the apps folder's subtree.
+    // A byte op names its file by id: a `.app` file directly in the apps folder, where the
+    // loader looks.
     let record_file = || {
         store
             .child(request.object_id)
             .filter(|file| file.kind == crate::ObjectKind::File)
             .filter(|file| is_record_name(file.name.as_bytes()))
+            .filter(|file| store.parent(file.id) == Some(root))
     };
     match request.op {
+        // Review N1a: the apps folder holds no folders, so every `.app` file is one the loader
+        // reads.
+        OBJECT_OP_CREATE_FOLDER => Err(()),
+        // Review N1b: at most `APPS_MAX_INSTALLED` `.app` names in it, so the ledger's table of
+        // installed names (twice that) is never full of programs not known to be removed.
+        OBJECT_OP_CREATE_FILE if is_record_name(payload) => {
+            let held = store.list(root).map_or(0, |children| {
+                children
+                    .iter()
+                    .filter(|child| is_record_name(child.name.as_bytes()))
+                    .count()
+            });
+            if held >= APPS_MAX_INSTALLED {
+                Err(())
+            } else {
+                Ok(None)
+            }
+        }
         OBJECT_OP_WRITE | OBJECT_OP_WRITE_AT => {
             let Some(file) = record_file() else {
                 return Ok(None);
             };
             let whole = request.op == OBJECT_OP_WRITE || request.offset == 0;
+            // Review N1c: never a reserved name, which the kernel would not report.
             let record = InstallRecord::decode(payload).ok().filter(|record| {
                 payload[8] == INSTALL_RECORD_VERSION
                     && app_of_record_file(file.name.as_bytes()) == Some(record.name())
+                    && !reserved_app_name(record.name())
             });
             match record {
                 Some(record) if whole && file.len == 0 => Ok(Some(AppChange {
@@ -350,7 +381,8 @@ pub fn apps_folder_rule<D: BlockDevice>(
             _ => Ok(None),
         },
         OBJECT_OP_REMOVE => {
-            let Some(target) = ledgered_target(store, request) else {
+            let Some(target) = ledgered_target(store, request).filter(|target| *target == root)
+            else {
                 return Ok(None);
             };
             let Ok(name) = core::str::from_utf8(payload) else {
@@ -964,5 +996,84 @@ mod tests {
         // One install was reported, the first; none of the refused requests reported anything.
         assert_eq!(h.apps.len(), 1);
         assert_eq!(h.apps[0].record, record);
+    }
+
+    /// The apps folder's children, by name, sorted: what a refusal must leave as it was.
+    fn apps_children(h: &Harness) -> Vec<(alloc::string::String, usize)> {
+        let root = resolve_folder_directory(&h.store, APPS_DIRECTORY_ID).unwrap();
+        let mut children: Vec<_> = h
+            .store
+            .list(root)
+            .unwrap()
+            .into_iter()
+            .map(|child| (child.name, child.len))
+            .collect();
+        children.sort();
+        children
+    }
+
+    /// #561 review N1a: the apps folder holds no folders, and a `.app` file below its root
+    /// (left by an older store) is no install: a record written there is not reported.
+    #[test]
+    fn the_apps_folder_holds_no_folders_and_only_its_own_files_are_records() {
+        use clean_slate_native_abi::object::OBJECT_STATUS_REFUSED;
+        const APPS: u64 = APPS_DIRECTORY_ID;
+        let mut h = Harness::new();
+        let before = apps_children(&h);
+        let (status, _) = h.run(SHELL, APPS, OBJECT_OP_CREATE_FOLDER, APPS, 0, b"sub");
+        assert_eq!(status, OBJECT_STATUS_REFUSED);
+        assert_eq!(apps_children(&h), before, "nothing was made");
+        // An older store's folder, made past the service.
+        let root = resolve_folder_directory(&h.store, APPS).unwrap();
+        let sub = h.store.create_folder(root, "sub").unwrap();
+        let nested = h.store.create_file(sub, "greeter.app").unwrap();
+        let record = record_of(b"greeter", 0x8000, 0);
+        let (status, _) = h.run(SHELL, APPS, OBJECT_OP_WRITE_AT, nested, 0, &record);
+        assert_eq!(status, OBJECT_STATUS_OK);
+        let (status, _) = h.run(SHELL, APPS, OBJECT_OP_REMOVE, sub, 0, b"greeter.app");
+        assert_eq!(status, OBJECT_STATUS_OK);
+        assert!(h.apps.is_empty(), "{:?}", h.apps);
+    }
+
+    /// #561 review N1b: the apps folder holds at most `APPS_MAX_INSTALLED` `.app` names; one
+    /// more claim is refused and makes nothing. Other files are not counted.
+    #[test]
+    fn at_most_the_installed_limit_of_record_files() {
+        use clean_slate_native_abi::object::OBJECT_STATUS_REFUSED;
+        const APPS: u64 = APPS_DIRECTORY_ID;
+        let mut h = Harness::new();
+        for index in 0..APPS_MAX_INSTALLED {
+            h.create(
+                SHELL,
+                APPS,
+                APPS,
+                alloc::format!("app{index}.app").as_bytes(),
+            );
+        }
+        h.create(SHELL, APPS, APPS, b"extra.csapp");
+        let before = apps_children(&h);
+        let (status, _) = h.run(SHELL, APPS, OBJECT_OP_CREATE_FILE, APPS, 0, b"one-more.app");
+        assert_eq!(status, OBJECT_STATUS_REFUSED);
+        assert_eq!(apps_children(&h), before);
+        // A removal makes room again.
+        h.run(SHELL, APPS, OBJECT_OP_REMOVE, APPS, 0, b"app0.app");
+        h.create(SHELL, APPS, APPS, b"one-more.app");
+    }
+
+    /// #561 review N1c: a record naming a reserved app name is refused, like any record that
+    /// is not the file's, so the store never holds a record the kernel would not report.
+    #[test]
+    fn a_record_with_a_reserved_name_is_refused() {
+        use clean_slate_native_abi::object::OBJECT_STATUS_REFUSED;
+        const APPS: u64 = APPS_DIRECTORY_ID;
+        let mut h = Harness::new();
+        let claim = h.create(SHELL, APPS, APPS, b"hello.app");
+        let before = apps_children(&h);
+        let record = record_of(b"hello", 0x8000, 0);
+        let (status, _) = h.run(SHELL, APPS, OBJECT_OP_WRITE_AT, claim, 0, &record);
+        assert_eq!(status, OBJECT_STATUS_REFUSED);
+        assert_eq!(apps_children(&h), before);
+        assert_eq!(h.store.object_len(claim), Ok(0));
+        assert!(h.apps.is_empty());
     }
 }

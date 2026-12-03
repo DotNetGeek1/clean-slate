@@ -87,6 +87,11 @@ impl<D: BlockDevice> ObjectStore<D> {
             .map(Child::of)
     }
 
+    /// The folder holding `id`, staged changes included (#561).
+    pub fn parent(&self, id: u64) -> Option<u64> {
+        self.parent_of(id)
+    }
+
     /// The children of `folder`, in the store's table order.
     pub fn list(&self, folder: u64) -> Result<Vec<Child>, StoreError> {
         self.check_folder(folder)?;
