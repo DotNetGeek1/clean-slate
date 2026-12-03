@@ -3392,7 +3392,7 @@ pub(crate) mod tests {
         /// line init formats fits with two-digit counts, more than its rows can reach.
         #[test]
         fn every_settle_line_fits_one_console_message() {
-            assert!(SLOTS < 100, "two-digit counts cover every row");
+            const _: () = assert!(SLOTS < 100, "two-digit counts cover every row");
             for (running, down, idle, done) in [
                 (99, 99, 0, 0),
                 (99, 99, 99, 0),
