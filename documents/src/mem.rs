@@ -5,7 +5,9 @@
 use alloc::vec::Vec;
 
 use clean_slate_native_abi::directory::{validate_name, DirectoryTable, DIRECTORY_MAX_ENTRIES};
-use clean_slate_native_abi::status::{STATUS_EACCES, STATUS_EEXIST, STATUS_ENOENT, STATUS_ENOSPC};
+use clean_slate_native_abi::status::{
+    STATUS_EACCES, STATUS_EEXIST, STATUS_EIO, STATUS_ENOENT, STATUS_ENOSPC,
+};
 use clean_slate_runtime::picker::PickedFile;
 use clean_slate_runtime::Error;
 
@@ -44,6 +46,9 @@ pub struct MemStore {
     budget: Option<usize>,
     pub writes: usize,
     picked: Vec<Picked>,
+    /// The next picked write fails after this many bytes; `true` when the store's cleanup
+    /// (truncate to empty) then works.
+    partial: Option<(usize, bool)>,
 }
 
 impl MemStore {
@@ -103,6 +108,13 @@ impl MemStore {
             revoked: false,
         });
         PickedFile::new(handle, (1 << 63) + handle, writable, name.as_bytes()).expect("a name")
+    }
+
+    /// The next picked write fails (`EIO`) after `after` bytes are written. With `cleanup`
+    /// the store then leaves the file empty, as [`crate::store::DocStore`] tries to; without
+    /// it the part written stays.
+    pub fn fail_picked_write(&mut self, after: usize, cleanup: bool) {
+        self.partial = Some((after, cleanup));
     }
 
     /// The picker restarted: every handle it minted is revoked.
@@ -220,9 +232,17 @@ impl Store for MemStore {
     }
 
     fn write_picked(&mut self, file: &PickedFile, data: &[u8]) -> Result<(), Error> {
+        let partial = self.partial.take();
         let picked = self.verified(file)?;
         if !picked.writable {
             return Err(Error::Failed(STATUS_EACCES));
+        }
+        if let Some((after, cleanup)) = partial {
+            picked.bytes = data[..after.min(data.len())].to_vec();
+            if cleanup {
+                picked.bytes.clear();
+            }
+            return Err(Error::Failed(STATUS_EIO));
         }
         picked.bytes = data.to_vec();
         Ok(())

@@ -27,7 +27,7 @@ use clean_slate_ui::text;
 use clean_slate_ui::tokens::Rgba;
 use clean_slate_ui::widgets::{Button as UiButton, Card, WidgetState, BUTTON_HEIGHT};
 
-use crate::app::{App, Button, Prompt, Target, Tone, THEME};
+use crate::app::{App, Button, OpenFile, Prompt, Target, Tone, THEME};
 use crate::text::Text;
 
 pub const WINDOW_SIZE: Size = Size {
@@ -179,16 +179,57 @@ fn title_room() -> u32 {
     name_field_rect().width - 3 * PAD - DOT
 }
 
-/// The dirty dot right of the open file's `title`, as the title bar draws it (measured, and
-/// truncated to [`title_room`]).
-pub fn dirty_dot_rect(title: &str) -> Rect {
-    let drawn = text::fit(THEME, THEME.type_scale.heading, title, title_room()).width;
-    Rect {
+/// The caption the title bar draws after the open file's name, if any.
+pub const fn title_caption(open: &OpenFile) -> Option<&'static str> {
+    match (open.elsewhere, open.read_only.is_some()) {
+        (true, true) => Some("elsewhere, read-only"),
+        (true, false) => Some("from elsewhere"),
+        (false, true) => Some("read-only"),
+        (false, false) => None,
+    }
+}
+
+/// Where the title bar puts the open file's name, its dirty dot and its caption: the one
+/// computation painting and [`dirty_dot_rect`] share.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TitleLayout {
+    /// The width the name is fitted to: the caption keeps its room, the name is cut first.
+    pub name_room: u32,
+    /// The dirty dot, right of the name as fitted.
+    pub dot: Rect,
+    /// Where the caption starts: after the dot when it is drawn.
+    pub caption_x: i32,
+}
+
+/// The title bar's layout for `title` with `caption`, the dot drawn when `dirty`.
+pub fn title_layout(title: &str, caption: Option<&str>, dirty: bool) -> TitleLayout {
+    let t = THEME;
+    let caption_room = caption.map_or(0, |caption| {
+        text::measure(t, t.type_scale.caption, caption).width + DOT + 2 * PAD
+    });
+    let name_room = title_room().saturating_sub(caption_room);
+    let drawn = text::fit(t, t.type_scale.heading, title, name_room).width;
+    let dot = Rect {
         x: MAIN_X + (2 * PAD + drawn + PAD) as i32,
         y: ((BAR_HEIGHT - DOT) / 2) as i32,
         width: DOT,
         height: DOT,
+    };
+    TitleLayout {
+        name_room,
+        dot,
+        caption_x: dot.x + if dirty { (DOT + PAD) as i32 } else { 0 },
     }
+}
+
+/// The dirty dot right of a Documents file's `title` (no caption), as the title bar draws it.
+pub fn dirty_dot_rect(title: &str) -> Rect {
+    title_layout(title, None, true).dot
+}
+
+/// The dirty dot of `open`, with its caption, as the title bar draws it.
+pub fn open_dot_rect(open: &OpenFile) -> Rect {
+    title_layout(open.name.display(), title_caption(open), true).dot
 }
 
 /// What is under `p`: with a prompt up, only its buttons are.
@@ -430,33 +471,20 @@ fn paint_bar(canvas: &mut Canvas<'_>, app: &App) {
         );
     } else if let Some(open) = app.open_file() {
         let name = open.name.display();
-        let caption = match (open.elsewhere, open.read_only.is_some()) {
-            (true, true) => Some("elsewhere, read-only"),
-            (true, false) => Some("from elsewhere"),
-            (false, true) => Some("read-only"),
-            (false, false) => None,
-        };
-        // The caption keeps its room: the name is cut first.
-        let caption_room = caption.map_or(0, |caption| {
-            text::measure(t, t.type_scale.caption, caption).width + DOT + 2 * PAD
-        });
-        let drawn = text::draw_fitted(
+        let caption = title_caption(open);
+        let dirty = app.is_dirty();
+        let layout = title_layout(name, caption, dirty);
+        text::draw_fitted(
             canvas,
             t,
             Point { x, y },
             name,
             t.type_scale.heading,
             p.text_primary,
-            title_room().saturating_sub(caption_room),
+            layout.name_room,
         );
-        let mut after = x + (drawn.width + PAD) as i32;
-        if app.is_dirty() {
-            let dot = Rect {
-                x: after,
-                ..dirty_dot_rect(name)
-            };
-            fill_rounded(canvas, dot, DOT / 2, Corners::ALL, p.accent_cyan);
-            after += (DOT + PAD) as i32;
+        if dirty {
+            fill_rounded(canvas, layout.dot, DOT / 2, Corners::ALL, p.accent_cyan);
         }
         if let Some(caption) = caption {
             let color = if open.read_only.is_some() {
@@ -467,7 +495,10 @@ fn paint_bar(canvas: &mut Canvas<'_>, app: &App) {
             text::draw(
                 canvas,
                 t,
-                Point { x: after, y },
+                Point {
+                    x: layout.caption_x,
+                    y,
+                },
                 caption,
                 t.type_scale.caption,
                 color,

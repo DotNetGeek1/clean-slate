@@ -124,6 +124,20 @@ fn a_file_picked_to_open_is_never_written() {
     );
 }
 
+/// The store has one commit point, so bytes a failed copy staged would be made durable by
+/// the next commit, anyone's: the store leaves the file empty instead.
+#[test]
+fn a_copy_that_fails_partway_is_left_empty_not_partial() {
+    let mut store = store();
+    // Room for the first 512-byte request and not the second.
+    store.sys_mut().kernel.set_object_budget(600);
+    let text = vec![b'x'; 2000];
+    assert!(store.write_picked(&saved(), &text).is_err());
+    let kernel = &store.sys().kernel;
+    assert_eq!(kernel.object_staged(SAVED_ID).map(<[u8]>::len), Some(0));
+    assert_eq!(kernel.object_committed(SAVED_ID).map(<[u8]>::len), Some(0));
+}
+
 #[test]
 fn a_revoked_or_wrong_handle_is_refused() {
     let mut store = store();

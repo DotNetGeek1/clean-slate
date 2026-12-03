@@ -27,6 +27,7 @@ use clean_slate_graphics::protocol::clipboard::{
 use clean_slate_graphics::protocol::picker::{PickMode, PickOutcome, PickedFile};
 use clean_slate_graphics::{keymap, Event, Fixed24_8, Point};
 use clean_slate_native_abi::directory::{DIRECTORY_MAX_ENTRIES, DIRECTORY_NAME_MAX};
+use clean_slate_native_abi::status::{STATUS_EEXIST, STATUS_ENOSPC};
 use clean_slate_runtime::Error;
 use clean_slate_ui::editor::{Editor, EditorInput, EditorView, Limits, Response};
 use clean_slate_ui::layout::RectExt;
@@ -567,15 +568,31 @@ impl App {
     }
 
     /// Picks the prompt's button `index`.
+    /// A Save that fails keeps the prompt up with the same continuation, so a picked file
+    /// waiting behind it is not dropped. While a pick is open (only the close control asks
+    /// then), Save copy cannot ask for another one: the prompt stays and says so.
     pub fn answer(&mut self, index: usize, store: &mut dyn Store) {
-        let Some(prompt) = self.prompt.take() else {
+        let Some(prompt) = self.prompt else {
             return;
         };
+        if index == 0
+            && self.awaiting.is_some()
+            && matches!(prompt, Prompt::UnsavedElsewhere { .. })
+        {
+            self.set_notice(
+                Tone::Warning,
+                "The file picker is still open: finish there, or Discard".to_string(),
+            );
+            return;
+        }
+        self.prompt = None;
         self.changed = true;
         match (prompt, index) {
             (Prompt::Unsaved { then, .. }, 0) => {
                 if self.save(store) {
                     self.then(then, store);
+                } else {
+                    self.prompt = Some(prompt);
                 }
             }
             (Prompt::UnsavedElsewhere { then, .. }, 0) => {
@@ -588,12 +605,14 @@ impl App {
             _ => {}
         }
         // A picked file waits only behind its prompt, or the copy that prompt asked for.
-        if !matches!(
+        let behind_prompt = self.prompt.and_then(|prompt| prompt.then()) == Some(After::OpenPicked);
+        let behind_copy = matches!(
             self.awaiting,
             Some(Awaiting::Copy {
                 then: Some(After::OpenPicked)
             })
-        ) {
+        );
+        if !behind_prompt && !behind_copy {
             self.pending = None;
         }
     }
@@ -602,7 +621,11 @@ impl App {
         match after {
             After::Open(name) => self.load(name, store),
             After::New => self.create_untitled(store),
-            After::Close => self.exit = true,
+            After::Close => {
+                // A pick still open is abandoned: its answer arrives after the app is gone.
+                self.drop_wait();
+                self.exit = true;
+            }
             After::OpenPicked => {
                 if let Some(pending) = self.pending.take() {
                     self.show_picked(*pending);
@@ -624,10 +647,25 @@ impl App {
     }
 
     /// The system is stopping (#373): a dirty buffer goes to `<name>.unsaved`, never over
-    /// the file, so the stop does not wait on a question. Returns the files saved.
+    /// the file, so the stop does not wait on a question. Returns the files saved. A file
+    /// from elsewhere goes to a new file in Documents ([`Self::recover_other`]), never over
+    /// one that is there, and its line names no file.
     pub fn stop(&mut self, store: &mut dyn Store) -> usize {
         let mut saved = 0;
-        if let Some(open) = self.open {
+        if let Some(open) = self.open.filter(|open| open.elsewhere) {
+            if self.editor.is_dirty() && open.read_only.is_none() {
+                match self.recover_other(open.name, store) {
+                    Ok(()) => {
+                        saved += 1;
+                        self.log(format!("[DOC ] saved-other bytes={}\n", self.editor.len()));
+                    }
+                    Err(error) => self.log(format!(
+                        "[DOC ] error op=recover-other status={}\n",
+                        status_name(error)
+                    )),
+                }
+            }
+        } else if let Some(open) = self.open {
             if self.editor.is_dirty() && open.read_only.is_none() {
                 let recovery = open.name.recovery();
                 match store.write(recovery.as_bytes(), self.editor.bytes()) {
@@ -650,6 +688,30 @@ impl App {
         }
         self.log(format!("[DOC ] stop saved={saved}\n"));
         saved
+    }
+
+    /// Saves the buffer of a file from elsewhere into Documents at a stop, as the first of
+    /// `<name>.other.unsaved`, `<name>.other2.unsaved`, ... that Documents does not have
+    /// (`create` refuses a taken name, so nothing is overwritten). When Documents already
+    /// shows its 15 files, or every candidate is taken, nothing is written (`ENOSPC`): the
+    /// app has no other place to put the text, so it is lost.
+    fn recover_other(&mut self, name: Name, store: &mut dyn Store) -> Result<(), Error> {
+        let table = store.table()?;
+        if table.live_count() >= DIRECTORY_MAX_ENTRIES {
+            return Err(Error::Failed(STATUS_ENOSPC));
+        }
+        for n in 1..=DIRECTORY_MAX_ENTRIES + 1 {
+            let candidate = name.other_recovery(n);
+            if table.find(candidate.as_bytes()).is_some() {
+                continue;
+            }
+            match store.create(candidate.as_bytes()) {
+                Ok(()) => return store.write(candidate.as_bytes(), self.editor.bytes()),
+                Err(Error::Failed(STATUS_EEXIST)) => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(Error::Failed(STATUS_ENOSPC))
     }
 
     // ---- files from elsewhere, through the picker (#460) ---------------------------------
@@ -709,9 +771,33 @@ impl App {
     /// file that was open when it was asked for.
     fn waiting_on_picker(&mut self) -> bool {
         if self.awaiting.is_some() {
-            self.set_notice(Tone::Info, "Waiting for the file picker".to_string());
+            self.set_notice(
+                Tone::Info,
+                "Waiting for the file picker (Esc stops waiting)".to_string(),
+            );
         }
         self.awaiting.is_some()
+    }
+
+    /// Forgets the pick asked for and the picked file waiting behind a prompt. An answer that
+    /// still comes is ignored ([`Self::picked`] takes only an awaited one).
+    fn drop_wait(&mut self) {
+        self.awaiting = None;
+        self.request = None;
+        self.pending = None;
+    }
+
+    /// Esc while a pick is open: stop waiting for it, for a picker that does not answer.
+    pub fn abandon_pick(&mut self) {
+        if self.awaiting.is_none() {
+            return;
+        }
+        self.drop_wait();
+        self.log("[DOC ] pick abandoned\n".to_string());
+        self.set_notice(
+            Tone::Info,
+            "Stopped waiting: what the file picker hands over now is ignored".to_string(),
+        );
     }
 
     /// The compositor refused `PickerOpen` itself (an `Error` event for it): the pick will not
@@ -731,6 +817,14 @@ impl App {
         };
         self.changed = true;
         let file = match outcome {
+            // A file of the other kind (an answer to an abandoned pick) is not this pick's.
+            PickOutcome::Picked(file)
+                if file.writable != matches!(awaiting, Awaiting::Copy { .. }) =>
+            {
+                self.awaiting = Some(awaiting);
+                self.log("[DOC ] pick outcome=mismatched\n".to_string());
+                return;
+            }
             PickOutcome::Picked(file) => file,
             other => {
                 let (word, text) = match other {
@@ -821,14 +915,29 @@ impl App {
         };
         if let Err(error) = store.write_picked(file, self.editor.bytes()) {
             self.pending = None;
-            return self.fail_picked("save-copy", "Not copied, your text is kept", error);
+            // The store tries to leave the file empty; if it could not, part of the text
+            // stays staged, and the store's next commit (anyone's) makes it durable.
+            let what = format!(
+                "Not copied, your text is kept; {} may be empty or partial",
+                file.name()
+            );
+            return self.fail_picked("save-copy", &what, error);
         }
         let bytes = self.editor.len();
         self.log(format!("[DOC ] saved-copy bytes={bytes}\n"));
         if open.elsewhere {
+            // The changes are kept in the copy; the file they came from is as it was.
             self.editor.mark_saved();
+            self.set_notice(
+                Tone::Info,
+                format!(
+                    "Changes kept in the copy {}; the original is unchanged",
+                    file.name()
+                ),
+            );
+        } else {
+            self.set_notice(Tone::Info, format!("Saved a copy as {}", file.name()));
         }
-        self.set_notice(Tone::Info, format!("Saved a copy as {}", file.name()));
         match then {
             Some(after) if self.prompt.is_none() => self.then(after, store),
             _ => self.pending = None,
@@ -918,13 +1027,13 @@ impl App {
             return;
         };
         let target = render::target_at(self, p);
-        if self.waiting_on_picker() {
-            return;
-        }
         if self.prompt.is_some() {
             if let Some(Target::Button(Button::Prompt(index))) = target {
                 self.answer(index, store);
             }
+            return;
+        }
+        if self.waiting_on_picker() {
             return;
         }
         if self.rename.is_some() && !render::name_field_rect().contains(p) {
@@ -989,16 +1098,21 @@ impl App {
         store: &mut dyn Store,
     ) {
         let ctrl = modifiers.contains(Modifiers::CTRL);
-        if self.awaiting.is_some() {
-            if !repeat {
-                self.waiting_on_picker();
-            }
-            return;
-        }
+        // The close control's prompt is answerable while a pick is open.
         if let Some(prompt) = self.prompt {
             match usage.0 {
                 USAGE_ENTER | USAGE_KEYPAD_ENTER if !repeat => self.answer(0, store),
                 USAGE_ESCAPE => self.answer(prompt.cancel(), store),
+                _ => {}
+            }
+            return;
+        }
+        if self.awaiting.is_some() {
+            match usage.0 {
+                USAGE_ESCAPE if !repeat => self.abandon_pick(),
+                _ if !repeat => {
+                    self.waiting_on_picker();
+                }
                 _ => {}
             }
             return;

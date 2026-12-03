@@ -216,7 +216,8 @@ pub fn probes(state: State) -> Vec<Probe> {
                 Probe {
                     name: "dirty dot",
                     at: {
-                        let dot = dirty_dot_rect("letter");
+                        let app = app_for(state);
+                        let dot = render::open_dot_rect(app.open_file().expect("open"));
                         Point {
                             x: dot.x + 4,
                             y: dot.y + 4,

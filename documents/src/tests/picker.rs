@@ -7,11 +7,14 @@ use clean_slate_graphics::protocol::OP_PICKER_OPEN;
 use clean_slate_ui::text as ui_text;
 use clean_slate_ui::widgets::BUTTON_HEIGHT;
 
+use clean_slate_native_abi::directory::DIRECTORY_NAME_MAX;
+
 use crate::app::Awaiting;
 use crate::render::{OPEN_OTHER_LABEL, SAVE_COPY_LABEL};
 
 const CTRL: u16 = Modifiers::CTRL;
 const SHIFT: u16 = Modifiers::SHIFT;
+const USAGE_N: u16 = 0x11;
 const USAGE_O: u16 = 0x12;
 const USAGE_S: u16 = 0x16;
 const USAGE_ENTER: u16 = 0x28;
@@ -510,6 +513,23 @@ fn while_the_picker_is_open_the_app_takes_no_command() {
         },
     );
     session.app_mut().paste("pasted");
+    // New (Ctrl+N), Delete and Rename are refused too.
+    session.handle(&key(USAGE_N, CTRL), &mut host, &mut store);
+    for button in [Button::Delete, Button::Rename, Button::New] {
+        let r = button_rect(button, None).unwrap();
+        click(
+            &mut session,
+            &mut host,
+            &mut store,
+            Point {
+                x: r.x + 4,
+                y: r.y + 4,
+            },
+        );
+    }
+    assert!(session.app().prompt().is_none(), "no Delete question");
+    assert!(session.app().rename_text().is_none(), "no name field");
+    assert_eq!(store.names(), [&b"notes"[..], b"todo"], "nothing made");
     assert!(asked(&host.take()).is_empty(), "one pick at a time");
     assert_eq!(session.app().editor().text(), "n\n");
     assert_eq!(
@@ -552,13 +572,307 @@ fn a_pick_answered_after_the_close_question_does_not_replace_it() {
 }
 
 #[test]
-fn a_stop_keeps_a_changed_file_from_elsewhere_in_documents() {
+fn a_stop_keeps_a_changed_file_from_elsewhere_in_documents_without_overwriting() {
+    // Documents' own letter has a draft recovered already, and an earlier stop kept one
+    // from elsewhere: neither is overwritten, and the line names no file.
+    let mut store = MemStore::with(&[
+        ("letter", b"mine\n"),
+        ("letter.unsaved", b"my draft\n"),
+        ("letter.other.unsaved", b"earlier\n"),
+    ]);
+    let (mut session, mut host) = picking(&mut store);
+    open_letter(&mut session, &mut host, &mut store, LETTER);
+    session.handle(&text("x"), &mut host, &mut store);
+    session.app_mut().take_lines();
+    assert_eq!(session.app_mut().stop(&mut store), 1);
+    assert_eq!(store.get("letter.unsaved"), Some(&b"my draft\n"[..]));
+    assert_eq!(store.get("letter.other.unsaved"), Some(&b"earlier\n"[..]));
+    assert_eq!(
+        store.get("letter.other2.unsaved"),
+        Some(&b"xDear Sam,\n"[..])
+    );
+    let lines = session.app_mut().take_lines();
+    assert_eq!(
+        lines,
+        ["[DOC ] saved-other bytes=11\n", "[DOC ] stop saved=1\n"]
+    );
+    assert!(lines.iter().all(|l| !l.contains("letter")), "{lines:?}");
+}
+
+#[test]
+fn a_stop_with_documents_full_saves_nothing_over_another_file() {
+    let names: Vec<String> = (0..DIRECTORY_MAX_ENTRIES)
+        .map(|n| format!("f{n}"))
+        .collect();
+    let files: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), &b"keep"[..])).collect();
+    let mut store = MemStore::with(&files);
+    let (mut session, mut host) = picking(&mut store);
+    open_letter(&mut session, &mut host, &mut store, LETTER);
+    session.handle(&text("x"), &mut host, &mut store);
+    session.app_mut().take_lines();
+    assert_eq!(session.app_mut().stop(&mut store), 0);
+    assert_eq!(store.names().len(), DIRECTORY_MAX_ENTRIES);
+    assert!(store
+        .names()
+        .iter()
+        .all(|n| store.get(core::str::from_utf8(n).unwrap()) == Some(&b"keep"[..])));
+    assert_eq!(
+        session.app_mut().take_lines(),
+        [
+            "[DOC ] error op=recover-other status=out-of-space\n",
+            "[DOC ] stop saved=0\n"
+        ]
+    );
+}
+
+#[test]
+fn recovery_names_for_files_from_elsewhere_fit_and_are_distinct() {
+    // 26 ASCII bytes, a two-byte character across byte 27, then four more: 32 bytes.
+    let long = "abcdefghijklmnopqrstuvwxyz\u{e9}1234";
+    assert_eq!(long.len(), 32);
+    let name = Name::new(long.as_bytes());
+    assert_eq!(name.display(), long, "a picked name is kept whole");
+    for n in 1..=DIRECTORY_MAX_ENTRIES + 1 {
+        let other = name.other_recovery(n);
+        assert!(other.as_bytes().len() <= DIRECTORY_NAME_MAX, "{other:?}");
+        assert!(core::str::from_utf8(other.as_bytes()).is_ok(), "{other:?}");
+        assert_ne!(other, name.recovery());
+        assert!(other.display().ends_with(".unsaved"));
+    }
+    assert_ne!(name.other_recovery(1), name.other_recovery(2));
+    // A longer name is cut at a character boundary.
+    let cut = Name::new("abcdefghijklmnopqrstuvwxyz01234\u{e9}".as_bytes());
+    assert_eq!(cut.display(), "abcdefghijklmnopqrstuvwxyz01234");
+}
+
+#[test]
+fn a_long_picked_name_shows_whole_in_the_title_prompt_and_notice() {
+    let long = "abcdefghijklmnopqrstuvwxyz\u{e9}1234";
+    let mut store = MemStore::with(&[("todo", b"t\n")]);
+    let (mut session, mut host) = picking(&mut store);
+    session.handle(&key(USAGE_O, CTRL), &mut host, &mut store);
+    let file = store.pick(long, LETTER, false);
+    session.handle(&picked(file), &mut host, &mut store);
+    let open = session.app().open_file().copied().unwrap();
+    assert_eq!(open.name.display(), long);
+    session.handle(&text("x"), &mut host, &mut store);
+    session.app_mut().open(name("todo"), &mut store);
+    assert!(matches!(
+        session.app().prompt(),
+        Some(Prompt::UnsavedElsewhere { name, .. }) if name.display() == long
+    ));
+    session.handle(&key(USAGE_ESCAPE, 0), &mut host, &mut store);
+    session.handle(&key(USAGE_S, CTRL | SHIFT), &mut host, &mut store);
+    let copy = store.pick(long, b"", true);
+    session.handle(&picked(copy), &mut host, &mut store);
+    let said = notice(&session);
+    assert!(said.contains(long), "{said}");
+    // Item 8: the notice says where the changes went and that the original is unchanged.
+    assert!(said.contains("the original is unchanged"), "{said}");
+}
+
+#[test]
+fn the_dirty_dot_is_where_the_title_bar_paints_it_with_a_long_name_and_caption() {
+    let long = "abcdefghijklmnopqrstuvwxyz\u{e9}1234";
+    let mut store = MemStore::new();
+    let (mut session, mut host) = picking(&mut store);
+    session.handle(&key(USAGE_O, CTRL), &mut host, &mut store);
+    let file = store.pick(long, LETTER, false);
+    session.handle(&picked(file), &mut host, &mut store);
+    session.handle(&text("x"), &mut host, &mut store);
+    let app = session.app();
+    let open = app.open_file().copied().unwrap();
+    let dot = render::open_dot_rect(&open);
+    let layout = render::title_layout(long, render::title_caption(&open), true);
+    assert_eq!(dot, layout.dot);
+    assert!(
+        layout.name_room
+            < ui_text::measure(
+                crate::app::THEME,
+                crate::app::THEME.type_scale.heading,
+                long
+            )
+            .width,
+        "the name is cut"
+    );
+    let mut frame = Frame::new();
+    let frame_layout = frame.layout;
+    render::paint(
+        &mut Canvas::new(&mut frame.bytes, frame_layout).unwrap(),
+        app,
+    );
+    let p = &crate::app::THEME.palette;
+    assert_eq!(
+        frame.rgb(Point {
+            x: dot.x + 4,
+            y: dot.y + 4
+        }),
+        p.accent_cyan
+    );
+    // The caption starts after the dot and ends left of the title bar's buttons.
+    assert!(layout.caption_x >= dot.right());
+    let caption = ui_text::measure(
+        crate::app::THEME,
+        crate::app::THEME.type_scale.caption,
+        "from elsewhere",
+    )
+    .width;
+    assert!(layout.caption_x + caption as i32 <= render::name_field_rect().right());
+}
+
+#[test]
+fn esc_stops_waiting_and_a_late_answer_is_ignored() {
+    let mut store = MemStore::with(&[("notes", b"n\n")]);
+    let (mut session, mut host) = picking(&mut store);
+    session.app_mut().open(name("notes"), &mut store);
+    session.handle(&key(USAGE_S, CTRL | SHIFT), &mut host, &mut store);
+    session.app_mut().take_lines();
+    session.handle(&key(USAGE_ESCAPE, 0), &mut host, &mut store);
+    assert_eq!(session.app().awaiting(), None);
+    assert!(notice(&session).contains("Stopped waiting"));
+    assert!(has_line(
+        &session.app_mut().take_lines(),
+        "[DOC ] pick abandoned\n"
+    ));
+    // The app takes commands again.
+    session.handle(&text("x"), &mut host, &mut store);
+    assert_eq!(session.app().editor().text(), "xn\n");
+    // The picker's late answer, a new file to save to, is ignored: nothing is written.
+    let late = store.pick("late", b"", true);
+    session.handle(&picked(late), &mut host, &mut store);
+    assert_eq!(store.picked_bytes(&late), Some(&b""[..]));
+    assert_eq!(session.app().editor().text(), "xn\n");
+    // An answer of the other kind is not taken for a new pick's.
+    session.handle(&key(USAGE_O, CTRL), &mut host, &mut store);
+    let stale = store.pick("stale", b"", true);
+    session.handle(&picked(stale), &mut host, &mut store);
+    assert_eq!(session.app().awaiting(), Some(Awaiting::Open));
+    assert_eq!(
+        session.app().open_file().map(|o| o.name),
+        Some(name("notes"))
+    );
+}
+
+#[test]
+fn the_close_question_is_answerable_while_waiting() {
+    // Save: the file is saved, the wait dropped, the window closes.
+    let mut store = MemStore::with(&[("notes", b"n\n")]);
+    let (mut session, mut host) = picking(&mut store);
+    session.app_mut().open(name("notes"), &mut store);
+    session.handle(&text("x"), &mut host, &mut store);
+    session.handle(&key(USAGE_O, CTRL), &mut host, &mut store);
+    let close = Event::CloseRequested { window: window() };
+    assert_eq!(
+        session.handle(&close, &mut host, &mut store),
+        Outcome::Continue
+    );
+    assert_eq!(
+        session.handle(&key(USAGE_ENTER, 0), &mut host, &mut store),
+        Outcome::Exit(ExitReason::Closed)
+    );
+    assert_eq!(store.get("notes"), Some(&b"xn\n"[..]));
+    assert_eq!(session.app().awaiting(), None);
+
+    // A file from elsewhere: Save copy cannot ask while a pick is open; the prompt stays,
+    // Discard closes, and the prompt's buttons work by pointer too.
     let mut store = MemStore::new();
     let (mut session, mut host) = picking(&mut store);
     open_letter(&mut session, &mut host, &mut store, LETTER);
     session.handle(&text("x"), &mut host, &mut store);
-    assert_eq!(session.app_mut().stop(&mut store), 1);
-    assert_eq!(store.get("letter.unsaved"), Some(&b"xDear Sam,\n"[..]));
+    session.handle(&key(USAGE_O, CTRL), &mut host, &mut store);
+    host.take();
+    session.handle(&close, &mut host, &mut store);
+    session.handle(&key(USAGE_ENTER, 0), &mut host, &mut store);
+    assert!(asked(&host.take()).is_empty());
+    assert!(matches!(
+        session.app().prompt(),
+        Some(Prompt::UnsavedElsewhere {
+            then: After::Close,
+            ..
+        })
+    ));
+    assert!(notice(&session).contains("still open"));
+    // Cancel closes the question and keeps waiting.
+    session.handle(&key(USAGE_ESCAPE, 0), &mut host, &mut store);
+    assert!(session.app().prompt().is_none());
+    assert_eq!(session.app().awaiting(), Some(Awaiting::Open));
+    session.handle(&close, &mut host, &mut store);
+    let prompt = session.app().prompt().copied();
+    let discard = button_rect(Button::Prompt(1), prompt.as_ref()).unwrap();
+    let mut outcome = Outcome::Continue;
+    for event in [
+        Event::PointerEnter {
+            serial: Serial(2),
+            surface: surface(),
+            x: fixed(discard.x + 4),
+            y: fixed(discard.y + 4),
+        },
+        Event::PointerButton {
+            serial: Serial(3),
+            time_ns: 0,
+            button: PointerButton::Left,
+            state: KeyState::Pressed,
+        },
+    ] {
+        outcome = session.handle(&event, &mut host, &mut store);
+    }
+    assert_eq!(outcome, Outcome::Exit(ExitReason::Closed));
+}
+
+#[test]
+fn a_failed_copy_says_the_file_may_be_empty_or_partial() {
+    let mut store = MemStore::with(&[("notes", b"n\n")]);
+    let (mut session, mut host) = picking(&mut store);
+    session.app_mut().open(name("notes"), &mut store);
+    session.handle(&text("hello "), &mut host, &mut store);
+    // The store left it empty.
+    session.handle(&key(USAGE_S, CTRL | SHIFT), &mut host, &mut store);
+    let copy = store.pick("c1", b"", true);
+    store.fail_picked_write(3, true);
+    session.handle(&picked(copy), &mut host, &mut store);
+    assert_eq!(store.picked_bytes(&copy), Some(&b""[..]));
+    assert!(
+        notice(&session).starts_with("Not copied, your text is kept; c1 may be empty or partial"),
+        "{}",
+        notice(&session)
+    );
+    assert!(session.app().is_dirty());
+    // The cleanup failed too: the part written stays, and the notice said it may.
+    session.handle(&key(USAGE_S, CTRL | SHIFT), &mut host, &mut store);
+    let copy = store.pick("c2", b"", true);
+    store.fail_picked_write(3, false);
+    session.handle(&picked(copy), &mut host, &mut store);
+    assert_eq!(store.picked_bytes(&copy), Some(&b"hel"[..]));
+    assert!(notice(&session).contains("c2 may be empty or partial"));
+    assert!(has_line(
+        &session.app_mut().take_lines(),
+        "[DOC ] error op=save-copy status=io-failed\n"
+    ));
+    assert_eq!(session.app().editor().text(), "hello n\n");
+}
+
+#[test]
+fn a_failed_save_on_the_question_keeps_the_picked_file_waiting() {
+    let mut store = MemStore::with(&[("notes", b"n\n")]);
+    let (mut session, mut host) = picking(&mut store);
+    session.app_mut().open(name("notes"), &mut store);
+    session.handle(&text("x"), &mut host, &mut store);
+    open_letter(&mut session, &mut host, &mut store, LETTER);
+    store.fail_next(Op::Write, Error::Failed(STATUS_ENOSPC));
+    session.handle(&key(USAGE_ENTER, 0), &mut host, &mut store);
+    assert_eq!(
+        session.app().prompt(),
+        Some(&Prompt::Unsaved {
+            name: name("notes"),
+            then: After::OpenPicked
+        })
+    );
+    assert!(session.app().has_pending());
+    assert_eq!(session.app().notice().map(|n| n.tone), Some(Tone::Error));
+    // The next Save goes through and the picked file opens.
+    session.handle(&key(USAGE_ENTER, 0), &mut host, &mut store);
+    assert_eq!(store.get("notes"), Some(&b"xn\n"[..]));
+    assert_eq!(session.app().editor().text(), "Dear Sam,\n");
 }
 
 #[test]
