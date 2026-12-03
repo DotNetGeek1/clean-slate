@@ -66,7 +66,7 @@ fn guest_pixel(value: i32, extent: u32) -> i32 {
 }
 
 /// The QEMU tablet value that lands on pixel `px`.
-fn tablet_value(px: i32, extent: u32) -> Option<i32> {
+pub(crate) fn tablet_value(px: i32, extent: u32) -> Option<i32> {
     let estimate = (i64::from(px) * i64::from(QEMU_ABS_MAX) / i64::from(extent - 1)) as i32;
     (estimate - 4..=estimate + 4)
         .filter(|value| (0..=QEMU_ABS_MAX).contains(value))
