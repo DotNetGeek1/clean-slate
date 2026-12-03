@@ -60,7 +60,8 @@ impl Launcher {
 
     /// One received record. A request from a connection not seen before adds it; a malformed
     /// request, or one the launcher cannot answer in full, ends that connection. `rights` are
-    /// the bits of the client's capability from the record's trusted envelope.
+    /// the bits of the client's capability, and `pid` the client's pid, both from the record's
+    /// trusted envelope.
     #[allow(clippy::too_many_arguments)]
     pub fn on_record<C, D, P, const N: usize>(
         &mut self,
@@ -70,6 +71,7 @@ impl Launcher {
         kind: RecvKind,
         connection: u64,
         rights: u32,
+        pid: u64,
         frame: &Frame,
     ) where
         C: LifecycleControl,
@@ -108,7 +110,7 @@ impl Launcher {
                 port.post(connection, &LauncherEvent::StopResult(result).encode())
             }
             Ok(LauncherRequest::Start(name)) => {
-                let (result, service) = init.launch(now, name.as_bytes());
+                let (result, service) = init.launch(now, name.as_bytes(), pid);
                 port.post(
                     connection,
                     &LauncherEvent::StartResult { result, service }.encode(),
@@ -185,7 +187,10 @@ mod tests {
         Liveness, RestartSpec, ServiceImage, ServiceSpec, Start, CONSOLE_SERVICE_SPEC,
         PLAYGROUND_SERVICE_SPEC, SYSTEM_MANIFEST,
     };
-    use clean_slate_service_fixtures::{CONSOLE_SERVICE_ID, PLAYGROUND_SERVICE_ID};
+    use clean_slate_service_fixtures::{
+        CONSOLE_SERVICE_ID, DESKTOP_SHELL_SERVICE_ID, HOSTILE_SERVICE_ID, PLAYGROUND_SERVICE_ID,
+        SYSTEM_SHELL_SERVICE_ID, TERMINAL_SHELL_SERVICE_ID,
+    };
     use clean_slate_service_lifecycle::LifecycleEventKind;
     use std::vec::Vec;
 
@@ -242,6 +247,11 @@ mod tests {
         }
 
         fn request(&mut self, connection: u64, request: LauncherRequest) {
+            self.request_from(connection, 0, request);
+        }
+
+        /// A request whose envelope names the client `pid`.
+        fn request_from(&mut self, connection: u64, pid: u64, request: LauncherRequest) {
             self.launcher.on_record(
                 &mut self.harness.init,
                 &mut self.port,
@@ -249,8 +259,14 @@ mod tests {
                 RecvKind::Request,
                 connection,
                 Rights::LAUNCH_CONNECT.bits(),
+                pid,
                 &request.encode(),
             );
+        }
+
+        /// The live pid of `service`'s instance.
+        fn pid_of(&self, service: ServiceId) -> u64 {
+            self.harness.kernel.0.borrow().instance(service).pid.0
         }
 
         fn publish(&mut self) {
@@ -425,11 +441,30 @@ mod tests {
         );
     }
 
-    /// #480: the hostile fixture's window's image, as an on-request row: startable by name,
-    /// never listed.
+    /// A launcher client's row: the console's dependant, started at boot.
+    const fn client_row(id: ServiceId) -> ServiceSpec {
+        ServiceSpec {
+            id,
+            depends_on: &[CONSOLE_SERVICE_ID],
+            grants: &[],
+            restart: RestartSpec::Never,
+            start: Start::AtBoot,
+            launch_name: None,
+            liveness: Liveness::Off,
+            ..PLAYGROUND_SERVICE_SPEC
+        }
+    }
+
+    /// #480: the three launcher clients of the default desktop (the serial shell, the desktop
+    /// shell and the terminal's shell), the hostile fixture's window's image as an on-request
+    /// row (startable by name, never listed) and a listed on-request row.
     static UNLISTED: &[ServiceSpec] = &[
         CONSOLE_SERVICE_SPEC,
+        client_row(SYSTEM_SHELL_SERVICE_ID),
+        client_row(DESKTOP_SHELL_SERVICE_ID),
+        client_row(TERMINAL_SHELL_SERVICE_ID),
         ServiceSpec {
+            id: HOSTILE_SERVICE_ID,
             image: ServiceImage::Hostile,
             launch_name: Some("hostile-window"),
             depends_on: &[CONSOLE_SERVICE_ID],
@@ -439,24 +474,90 @@ mod tests {
             liveness: Liveness::Off,
             ..PLAYGROUND_SERVICE_SPEC
         },
+        ServiceSpec {
+            depends_on: &[CONSOLE_SERVICE_ID],
+            grants: &[],
+            restart: RestartSpec::Never,
+            start: Start::OnRequest,
+            liveness: Liveness::Off,
+            ..PLAYGROUND_SERVICE_SPEC
+        },
     ];
 
-    #[test]
-    fn an_unlisted_row_is_started_by_name_but_never_listed_or_announced() {
+    fn unlisted_rig() -> (Rig, [u64; 3]) {
         let mut rig = Rig::new(UNLISTED);
-        rig.request(7, LauncherRequest::List);
-        assert_eq!(rig.port.posted, [(7, LauncherEvent::ListEnd { count: 0 })]);
-        rig.port.posted.clear();
         rig.report(CONSOLE_SERVICE_ID, LifecycleEventKind::Ready);
-        rig.request(7, start("hostile-window"));
-        assert_eq!(rig.last(), result(StartResult::Started));
-        assert_eq!(rig.harness.starts_of(PLAYGROUND_SERVICE_ID), 1);
-        rig.report(PLAYGROUND_SERVICE_ID, LifecycleEventKind::Ready);
+        let clients = [
+            SYSTEM_SHELL_SERVICE_ID,
+            DESKTOP_SHELL_SERVICE_ID,
+            TERMINAL_SHELL_SERVICE_ID,
+        ];
+        for client in clients {
+            rig.report(client, LifecycleEventKind::Ready);
+        }
+        let pids = clients.map(|client| rig.pid_of(client));
+        rig.port.posted.clear();
+        (rig, pids)
+    }
+
+    #[test]
+    fn an_unlisted_row_is_never_listed_or_announced() {
+        let (mut rig, [serial, _, _]) = unlisted_rig();
+        rig.request_from(7, serial, LauncherRequest::List);
+        let LauncherEvent::Entry(entry) = rig.port.posted[0].1 else {
+            panic!("{:?}", rig.port.posted)
+        };
+        assert_eq!(
+            entry.service, PLAYGROUND_SERVICE_ID.0,
+            "only the listed row"
+        );
+        assert_eq!(rig.port.posted[1], (7, LauncherEvent::ListEnd { count: 1 }));
+        rig.port.posted.clear();
+        rig.request_from(7, serial, start("hostile-window"));
+        rig.port.posted.clear();
+        rig.report(HOSTILE_SERVICE_ID, LifecycleEventKind::Ready);
         assert!(
             rig.changes().is_empty(),
             "its state changes are not announced"
         );
-        assert_eq!(rig.harness.init.launch_entries().count(), 0);
+        assert_eq!(rig.harness.init.launch_entries().count(), 1);
+    }
+
+    #[test]
+    fn only_the_serial_shell_starts_an_unlisted_row_and_listed_rows_are_unchanged() {
+        let (mut rig, [serial, desktop, terminal]) = unlisted_rig();
+        let unknown = LauncherEvent::StartResult {
+            result: StartResult::UnknownName,
+            service: 0,
+        };
+        // The desktop shell, the terminal's shell, a pid of no row, and no pid at all are each
+        // answered as for a name no row has; init says why, and nothing starts.
+        for pid in [desktop, terminal, 999, 0] {
+            rig.request_from(7, pid, start("hostile-window"));
+            assert_eq!(rig.last(), unknown, "pid {pid}");
+            let line = format!(
+                "[INIT] launch service={} result=refused: not listed, pid={pid}",
+                HOSTILE_SERVICE_ID.0
+            );
+            assert_eq!(rig.harness.lines_with(&line).len(), 1, "{line}");
+        }
+        assert_eq!(rig.harness.starts_of(HOSTILE_SERVICE_ID), 0);
+        rig.request_from(7, serial, start("hostile-window"));
+        assert_eq!(
+            rig.last(),
+            LauncherEvent::StartResult {
+                result: StartResult::Started,
+                service: HOSTILE_SERVICE_ID.0,
+            }
+        );
+        assert_eq!(rig.harness.starts_of(HOSTILE_SERVICE_ID), 1);
+        // A listed row: the desktop shell starts it, and the others are told it runs.
+        rig.request_from(7, desktop, start("playground"));
+        assert_eq!(rig.last(), result(StartResult::Started));
+        for pid in [serial, terminal] {
+            rig.request_from(7, pid, start("playground"));
+            assert_eq!(rig.last(), result(StartResult::AlreadyRunning), "pid {pid}");
+        }
     }
 
     #[test]
@@ -478,6 +579,7 @@ mod tests {
             RecvKind::Request,
             7,
             Rights::LAUNCH_CONNECT.bits(),
+            0,
             &bad,
         );
         assert_eq!(rig.port.disconnected, [7]);
@@ -497,6 +599,7 @@ mod tests {
             1,
             RecvKind::ClientClosed,
             10,
+            0,
             0,
             &[0; PORT_FRAME_BYTES],
         );
@@ -541,6 +644,7 @@ mod tests {
                 RecvKind::Request,
                 8,
                 power,
+                0,
                 &LauncherRequest::SystemStop(StopAction::PowerOff).encode(),
             );
             assert_eq!(rig.last(), LauncherEvent::StopResult(expected));

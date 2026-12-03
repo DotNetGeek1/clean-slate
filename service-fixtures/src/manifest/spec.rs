@@ -302,11 +302,17 @@ pub enum Grant {
     AppInstaller,
 }
 
+/// #480: the row whose live instance alone may start a row that is not listed
+/// ([`ServiceSpec::listed`]): the serial console's shell. Init knows the requester from the
+/// pid the kernel stamps on each launcher request, never from anything the client says.
+pub const UNLISTED_STARTER: ServiceId = crate::SYSTEM_SHELL_SERVICE_ID;
+
 impl ServiceSpec {
     /// Whether the launcher lists the row to its clients (#237), so the desktop shell's rail
     /// shows it and a person can start it there. Every row with a launch name is listed but
-    /// the hostile fixture's window (#480), which only a launcher client that knows its name
-    /// starts: `test-system-isolation`, through the serial shell's `start`.
+    /// the hostile fixture's window (#480): init starts that row only when the live instance
+    /// of [`UNLISTED_STARTER`] (the serial shell's row) asks for it by name, as
+    /// `test-system-isolation` does with `start hostile-window`, and refuses everyone else.
     pub const fn listed(&self) -> bool {
         self.launch_name.is_some() && !matches!(self.image, ServiceImage::Hostile)
     }

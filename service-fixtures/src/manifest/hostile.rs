@@ -8,8 +8,10 @@ use crate::{COMPOSITOR_SERVICE_ID, DESKTOP_SHELL_SERVICE_ID, HOSTILE_SERVICE_ID}
 /// clipboard, and tries what a picked file and a paste must not give it. It holds its console
 /// line and its graphics connection and nothing else: no storage, no network, no launcher, no
 /// spawn, no settings. It is not started at boot, and the launcher does not list it
-/// ([`ServiceSpec::listed`]), so it is not on the rail and a person cannot start it from the
-/// desktop; `test-system-isolation` starts it with the serial shell's `start hostile-window`.
+/// ([`ServiceSpec::listed`]), so it is not on the rail. Init starts it only for the serial
+/// shell's live instance ([`super::UNLISTED_STARTER`], identified by the pid the kernel stamps
+/// on the request): `test-system-isolation` types `start hostile-window` there. The desktop
+/// shell, the terminal's shell and any other launcher client are refused, and init logs it.
 /// It has no heap.
 pub const HOSTILE_SERVICE_SPEC: ServiceSpec = ServiceSpec {
     id: HOSTILE_SERVICE_ID,

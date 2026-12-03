@@ -153,6 +153,8 @@ pub const FILE_PICKER_SERVICE_ID: ServiceId = ServiceId(0x0000_5306);
 pub const SETTINGS_SERVICE_ID: ServiceId = ServiceId(0x0000_5307);
 /// #473: the Settings image at boot, putting the saved layout and display size in force.
 pub const SETTINGS_APPLY_SERVICE_ID: ServiceId = ServiceId(0x0000_5308);
-/// #480/#481: the hostile fixture's window (`clean_slate_hostile`), started only by the serial
-/// shell's `start` for `test-system-isolation`; the launcher does not list it.
+/// #480/#481: the hostile fixture's window (`clean_slate_hostile`). The launcher does not list
+/// it, and init starts it only when the serial shell's live instance asks by name
+/// (`manifest::UNLISTED_STARTER`), as `test-system-isolation` does; any other launcher client
+/// is refused.
 pub const HOSTILE_SERVICE_ID: ServiceId = ServiceId(0x0000_5309);
