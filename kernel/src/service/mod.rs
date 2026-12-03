@@ -16,6 +16,7 @@ pub(crate) mod control;
 #[cfg(clean_slate_desktop)]
 pub(crate) mod desktop_image;
 pub(crate) mod display_syscall;
+pub(crate) mod file_picker;
 pub(crate) mod grants;
 pub(crate) mod input_syscall;
 pub(crate) mod instance_generation;
@@ -35,6 +36,8 @@ pub(crate) mod net_launch;
 pub(crate) mod net_request_wake;
 pub(crate) mod net_resolver;
 pub(crate) mod net_syscall;
+#[cfg(any(test, clean_slate_native_spawn))]
+pub(crate) mod package_launch;
 pub(crate) mod paste_ledger;
 pub(crate) mod port;
 pub(crate) mod port_syscall;

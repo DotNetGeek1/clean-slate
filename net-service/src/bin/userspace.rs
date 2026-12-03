@@ -859,14 +859,14 @@ struct DnsTcpExchange {
 }
 
 static mut DNS_TCP_EXCHANGE: Option<DnsTcpExchange> = None;
-/// Linux TCP session -> shared-transport connection, owned by the caller that connected it.
+/// Stream session -> shared-transport connection, owned by the caller that connected it.
 #[derive(Clone, Copy)]
-struct LinuxTcpConnection {
+struct StreamConnection {
     owner: clean_slate_network::protocol::TrustedCaller,
     connection: SessionId,
 }
 
-static mut PLAIN_TCP_BY_SESSION: [Option<LinuxTcpConnection>; MAX_SESSIONS as usize] =
+static mut PLAIN_TCP_BY_SESSION: [Option<StreamConnection>; MAX_SESSIONS as usize] =
     [None; MAX_SESSIONS as usize];
 /// Stream session -> shared-transport listener, owned by the caller that asked to listen
 /// (#359). A session listens or holds a connection, never both.
@@ -878,14 +878,14 @@ struct PlainTcpListener {
 
 static mut PLAIN_TCP_LISTENER_BY_SESSION: [Option<PlainTcpListener>; MAX_SESSIONS as usize] =
     [None; MAX_SESSIONS as usize];
-/// Linux UDP session -> datagram endpoint, owned by the caller that connected it.
+/// Datagram session -> datagram endpoint, owned by the caller that connected it.
 #[derive(Clone, Copy)]
-struct LinuxUdpEndpoint {
+struct DatagramEndpoint {
     owner: clean_slate_network::protocol::TrustedCaller,
     endpoint: SessionId,
 }
 
-static mut UDP_ENDPOINT_BY_SESSION: [Option<LinuxUdpEndpoint>; MAX_SESSIONS as usize] =
+static mut UDP_ENDPOINT_BY_SESSION: [Option<DatagramEndpoint>; MAX_SESSIONS as usize] =
     [None; MAX_SESSIONS as usize];
 static mut SERVICE_TLS_READ_BUF: [u8; TLS_RECORD_BUFFER_BYTES] = [0; TLS_RECORD_BUFFER_BYTES];
 static mut SERVICE_TLS_WRITE_BUF: [u8; TLS_RECORD_BUFFER_BYTES] = [0; TLS_RECORD_BUFFER_BYTES];
@@ -903,23 +903,23 @@ static PARKED_REFUSED_FULL: AtomicUsize = AtomicUsize::new(0);
 /// TLS sends refused because a transaction was already in flight.
 static TLS_REFUSED_BUSY: AtomicUsize = AtomicUsize::new(0);
 
-/// Parked requests: one per Linux socket session, plus the resolver's in-flight queries.
+/// Parked requests: one per stream or datagram session, plus the resolver's in-flight queries.
 const MAX_PARKED_REQUESTS: usize = MAX_SESSIONS as usize;
 
 /// A request whose response waits on the network. The service loop keeps serving other
 /// requests and completes it from `pump_parked_requests` when its condition holds.
 #[derive(Clone, Copy)]
 enum ParkedWork {
-    /// Linux UDP receive: completes when the endpoint holds a datagram. No service
+    /// Datagram receive: completes when the endpoint holds a datagram. No service
     /// deadline; the client owns the timeout and cancels by closing.
     UdpReceive { session: SessionId, max_len: u32 },
-    /// Linux TCP receive: completes on data, end of stream or a connection error. No
+    /// Stream receive: completes on data, end of stream or a connection error. No
     /// service deadline, as for UDP.
     TcpReceive { session: SessionId, max_len: u32 },
     /// Accept on a listening stream session (#359): completes when the listener has an
     /// established connection. No service deadline; the client cancels by closing.
     TcpAccept { session: SessionId },
-    /// Linux TCP connect waiting for the handshake to finish by `deadline`.
+    /// Stream connect waiting for the handshake to finish by `deadline`.
     TcpConnect {
         session: SessionId,
         dest: SocketAddrV4,
@@ -1624,7 +1624,7 @@ fn decode_service_request<'a>(
     Some((request, caller, payload))
 }
 
-fn plain_tcp_slot(session: SessionId) -> Option<&'static mut Option<LinuxTcpConnection>> {
+fn plain_tcp_slot(session: SessionId) -> Option<&'static mut Option<StreamConnection>> {
     let index = session.index() as usize;
     if index >= MAX_SESSIONS as usize {
         return None;
@@ -1632,7 +1632,7 @@ fn plain_tcp_slot(session: SessionId) -> Option<&'static mut Option<LinuxTcpConn
     unsafe { Some(&mut *core::ptr::addr_of_mut!(PLAIN_TCP_BY_SESSION[index])) }
 }
 
-fn linux_tcp_connection(
+fn stream_connection(
     caller: clean_slate_network::protocol::TrustedCaller,
     session: SessionId,
 ) -> Option<SessionId> {
@@ -1642,9 +1642,9 @@ fn linux_tcp_connection(
         .map(|mapping| mapping.connection)
 }
 
-/// Linux TCP `close` (also run when the holder exits): sends FIN; the shared transport
+/// Stream `close` (also run when the holder exits): sends FIN; the shared transport
 /// finishes the teardown in `poll` and frees the connection.
-fn close_linux_tcp_connection(
+fn close_stream_connection(
     service_generation: u64,
     caller: clean_slate_network::protocol::TrustedCaller,
     session: SessionId,
@@ -1654,7 +1654,7 @@ fn close_linux_tcp_connection(
     }
 }
 
-fn close_linux_tcp_connections_for_caller(
+fn close_stream_connections_for_caller(
     service_generation: u64,
     caller: clean_slate_network::protocol::TrustedCaller,
 ) {
@@ -1713,7 +1713,7 @@ fn close_tcp_listener_owned_by(
 fn close_tcp_mapping_owned_by(
     service_generation: u64,
     caller: clean_slate_network::protocol::TrustedCaller,
-    slot: &mut Option<LinuxTcpConnection>,
+    slot: &mut Option<StreamConnection>,
 ) {
     let Some(mapping) = slot.filter(|mapping| mapping.owner == caller) else {
         return;
@@ -1729,7 +1729,7 @@ fn close_tcp_mapping_owned_by(
     }
 }
 
-fn udp_endpoint_slot(session: SessionId) -> Option<&'static mut Option<LinuxUdpEndpoint>> {
+fn udp_endpoint_slot(session: SessionId) -> Option<&'static mut Option<DatagramEndpoint>> {
     let index = session.index() as usize;
     if index >= MAX_SESSIONS as usize {
         return None;
@@ -1747,7 +1747,7 @@ fn udp_resolver() -> Result<&'static mut DnsResolver<ServiceLink>, NetworkRespon
     })
 }
 
-fn close_linux_udp_endpoint(
+fn close_datagram_endpoint(
     caller: clean_slate_network::protocol::TrustedCaller,
     session: SessionId,
 ) {
@@ -1766,9 +1766,9 @@ fn close_linux_udp_endpoint(
     }
 }
 
-/// Linux UDP `connect` (the kernel connects before the first send): opens the session's
+/// Datagram `connect` (a client connects before its first send): opens the session's
 /// datagram endpoint, or re-points an existing one at the new peer.
-fn connect_linux_udp_endpoint(
+fn connect_datagram_endpoint(
     caller: clean_slate_network::protocol::TrustedCaller,
     session: SessionId,
     dest: SocketAddrV4,
@@ -1793,7 +1793,7 @@ fn connect_linux_udp_endpoint(
         let _ = udp.table_mut().close(endpoint, caller);
         return Err(to_response(err));
     }
-    *slot = Some(LinuxUdpEndpoint {
+    *slot = Some(DatagramEndpoint {
         owner: caller,
         endpoint,
     });
@@ -1801,7 +1801,7 @@ fn connect_linux_udp_endpoint(
 }
 
 /// Send and receive only use the endpoint `connect` created; a missing one is an error.
-fn linux_udp_endpoint(
+fn datagram_endpoint(
     caller: clean_slate_network::protocol::TrustedCaller,
     session: SessionId,
 ) -> Result<SessionId, NetworkResponse> {
@@ -1814,7 +1814,7 @@ fn linux_udp_endpoint(
         })
 }
 
-fn forget_linux_udp_endpoints_for_caller(caller: clean_slate_network::protocol::TrustedCaller) {
+fn forget_datagram_endpoints_for_caller(caller: clean_slate_network::protocol::TrustedCaller) {
     let mappings = unsafe { &mut *core::ptr::addr_of_mut!(UDP_ENDPOINT_BY_SESSION) };
     for slot in mappings.iter_mut() {
         if slot.is_some_and(|mapping| mapping.owner == caller) {
@@ -1841,7 +1841,7 @@ fn handle_service_udp_send(
     let now = monotonic_ticks().map_err(|_| NetworkResponse::Error {
         code: NetworkError::Timeout.code(),
     })?;
-    let udp_sid = linux_udp_endpoint(caller, session)?;
+    let udp_sid = datagram_endpoint(caller, session)?;
     let udp = udp_resolver()?.udp_mut();
     // When the launch configuration pins the next hop, refresh the pin so a send after the
     // ARP TTL never waits on neighbour discovery; otherwise the stack resolves it with ARP.
@@ -1861,7 +1861,7 @@ fn try_udp_receive_once(
     max_len: u32,
     response_payload: &mut [u8],
 ) -> Result<Option<u32>, NetworkResponse> {
-    let udp_sid = linux_udp_endpoint(caller, session)?;
+    let udp_sid = datagram_endpoint(caller, session)?;
     let want = (max_len as usize).min(response_payload.len());
     match udp_resolver()?
         .udp_mut()
@@ -2076,7 +2076,7 @@ fn poll_parked(
     }
 }
 
-enum LinuxSocketDispatch {
+enum SocketDispatch {
     NotHandled,
     Done(NetworkResponse, u32),
     Deferred,
@@ -2090,11 +2090,11 @@ fn receive_or_park(
     caller: clean_slate_network::protocol::TrustedCaller,
     work: ParkedWork,
     attempt: Result<Option<u32>, NetworkResponse>,
-) -> LinuxSocketDispatch {
+) -> SocketDispatch {
     match attempt {
-        Ok(Some(n)) => LinuxSocketDispatch::Done(NetworkResponse::Receive { payload_len: n }, n),
+        Ok(Some(n)) => SocketDispatch::Done(NetworkResponse::Receive { payload_len: n }, n),
         Ok(None) => park_or_refuse(ctx, request_id, caller, work),
-        Err(response) => LinuxSocketDispatch::Done(response, 0),
+        Err(response) => SocketDispatch::Done(response, 0),
     }
 }
 
@@ -2103,15 +2103,15 @@ fn park_or_refuse(
     request_id: u64,
     caller: clean_slate_network::protocol::TrustedCaller,
     work: ParkedWork,
-) -> LinuxSocketDispatch {
+) -> SocketDispatch {
     if ctx.parked.park(ParkedRequest {
         request_id,
         caller,
         work,
     }) {
-        LinuxSocketDispatch::Deferred
+        SocketDispatch::Deferred
     } else {
-        LinuxSocketDispatch::Done(queue_full(), 0)
+        SocketDispatch::Done(queue_full(), 0)
     }
 }
 
@@ -2154,14 +2154,14 @@ fn attach_plain_tcp_connection(
         let _ = shared_tcp_transport_mut().abort(connection, owner);
         return response;
     }
-    *slot = Some(LinuxTcpConnection {
+    *slot = Some(StreamConnection {
         owner: caller,
         connection,
     });
     NetworkResponse::Connect
 }
 
-/// Linux TCP `connect`: opens a shared-transport connection and parks the request until
+/// Stream `connect`: opens a shared-transport connection and parks the request until
 /// the handshake finishes or `TCP_CONNECT_TIMEOUT_MS` passes. A session that already
 /// holds a connection answers from its state at once.
 fn handle_service_plain_tcp_connect(
@@ -2170,15 +2170,15 @@ fn handle_service_plain_tcp_connect(
     caller: clean_slate_network::protocol::TrustedCaller,
     session: SessionId,
     dest: SocketAddrV4,
-) -> LinuxSocketDispatch {
+) -> SocketDispatch {
     let invalid = NetworkResponse::Error {
         code: NetworkError::InvalidRequest.code(),
     };
     let Some(slot) = plain_tcp_slot(session) else {
-        return LinuxSocketDispatch::Done(invalid, 0);
+        return SocketDispatch::Done(invalid, 0);
     };
     if plain_tcp_listener_slot(session).is_some_and(|listener| listener.is_some()) {
-        return LinuxSocketDispatch::Done(invalid, 0);
+        return SocketDispatch::Done(invalid, 0);
     }
     match *slot {
         Some(mapping) if mapping.owner == caller => {
@@ -2188,9 +2188,9 @@ fn handle_service_plain_tcp_connect(
                     Ok(false) => invalid,
                     Err(response) => response,
                 };
-            return LinuxSocketDispatch::Done(response, 0);
+            return SocketDispatch::Done(response, 0);
         }
-        Some(_) => return LinuxSocketDispatch::Done(invalid, 0),
+        Some(_) => return SocketDispatch::Done(invalid, 0),
         None => {}
     }
     let connecting = ctx.parked.slots.iter().flatten().any(|entry| {
@@ -2201,10 +2201,10 @@ fn handle_service_plain_tcp_connect(
         if !connecting {
             PARKED_REFUSED_FULL.fetch_add(1, Ordering::Relaxed);
         }
-        return LinuxSocketDispatch::Done(if connecting { invalid } else { queue_full() }, 0);
+        return SocketDispatch::Done(if connecting { invalid } else { queue_full() }, 0);
     }
     let Ok(now) = monotonic_ticks() else {
-        return LinuxSocketDispatch::Done(
+        return SocketDispatch::Done(
             NetworkResponse::Error {
                 code: NetworkError::Timeout.code(),
             },
@@ -2215,9 +2215,7 @@ fn handle_service_plain_tcp_connect(
     pin_next_hop(tcp.stack_mut(), dest.addr, now);
     let connection = match tcp.connect(now, plain_tcp_owner(ctx.service_generation), dest) {
         Ok(connection) => connection,
-        Err(err) => {
-            return LinuxSocketDispatch::Done(NetworkResponse::Error { code: err.code() }, 0)
-        }
+        Err(err) => return SocketDispatch::Done(NetworkResponse::Error { code: err.code() }, 0),
     };
     park_or_refuse(
         ctx,
@@ -2238,7 +2236,7 @@ fn handle_service_plain_tcp_send(
     session: SessionId,
     payload: &[u8],
 ) -> Result<u32, NetworkResponse> {
-    let connection = linux_tcp_connection(caller, session).ok_or(NetworkResponse::Error {
+    let connection = stream_connection(caller, session).ok_or(NetworkResponse::Error {
         code: NetworkError::InvalidRequest.code(),
     })?;
     let tick = monotonic_ticks().map_err(|_| NetworkResponse::Error {
@@ -2319,7 +2317,7 @@ fn try_tcp_accept_once(
     };
     match plain_tcp_slot(accepted) {
         Some(slot) if slot.is_none() => {
-            *slot = Some(LinuxTcpConnection {
+            *slot = Some(StreamConnection {
                 owner: caller,
                 connection,
             });
@@ -2351,7 +2349,7 @@ fn try_tcp_receive_once(
     max_len: u32,
     response_payload: &mut [u8],
 ) -> Result<Option<u32>, NetworkResponse> {
-    let connection = linux_tcp_connection(caller, session).ok_or(NetworkResponse::Error {
+    let connection = stream_connection(caller, session).ok_or(NetworkResponse::Error {
         code: NetworkError::InvalidRequest.code(),
     })?;
     let want = (max_len as usize).min(response_payload.len());
@@ -2366,49 +2364,49 @@ fn try_tcp_receive_once(
         Err(err) => Err(NetworkResponse::Error { code: err.code() }),
     }
 }
-/// Linux UDP/TCP session requests. Anything else (M7 sessions, resolve) is `NotHandled`.
-fn handle_linux_socket_data_plane(
+/// Stream and datagram session requests. Anything else (M7 sessions, resolve) is `NotHandled`.
+fn handle_socket_data_plane(
     ctx: &mut ServiceContext<'_>,
     request_id: u64,
     caller: clean_slate_network::protocol::TrustedCaller,
     request: NetworkRequest,
     payload: &[u8],
-) -> LinuxSocketDispatch {
+) -> SocketDispatch {
     let Some(session) = request.session() else {
-        return LinuxSocketDispatch::NotHandled;
+        return SocketDispatch::NotHandled;
     };
     let kind = match ctx.service.session_kind(caller, session) {
-        Ok(kind @ (SocketKind::LinuxUdp | SocketKind::LinuxTcp)) => kind,
-        _ => return LinuxSocketDispatch::NotHandled,
+        Ok(kind @ (SocketKind::Datagram | SocketKind::Stream)) => kind,
+        _ => return SocketDispatch::NotHandled,
     };
     let invalid = NetworkResponse::Error {
         code: NetworkError::InvalidRequest.code(),
     };
     let sent = |result: Result<u32, NetworkResponse>| match result {
-        Ok(bytes_sent) => LinuxSocketDispatch::Done(NetworkResponse::Send { bytes_sent }, 0),
-        Err(response) => LinuxSocketDispatch::Done(response, 0),
+        Ok(bytes_sent) => SocketDispatch::Done(NetworkResponse::Send { bytes_sent }, 0),
+        Err(response) => SocketDispatch::Done(response, 0),
     };
     match (request, kind) {
-        (NetworkRequest::Connect { dest, .. }, SocketKind::LinuxUdp) => {
+        (NetworkRequest::Connect { dest, .. }, SocketKind::Datagram) => {
             let (response, out_len) =
                 ctx.service
                     .handle_request(caller, request, payload, &mut ctx.response_payload[..]);
             if !matches!(response, NetworkResponse::Connect) {
-                return LinuxSocketDispatch::Done(response, out_len);
+                return SocketDispatch::Done(response, out_len);
             }
-            match connect_linux_udp_endpoint(caller, session, dest) {
-                Ok(()) => LinuxSocketDispatch::Done(response, out_len),
-                Err(response) => LinuxSocketDispatch::Done(response, 0),
+            match connect_datagram_endpoint(caller, session, dest) {
+                Ok(()) => SocketDispatch::Done(response, out_len),
+                Err(response) => SocketDispatch::Done(response, 0),
             }
         }
         (NetworkRequest::Connect { dest, .. }, _) => {
             handle_service_plain_tcp_connect(ctx, request_id, caller, session, dest)
         }
         // #359: only stream sessions listen.
-        (NetworkRequest::Listen { .. } | NetworkRequest::Accept { .. }, SocketKind::LinuxUdp) => {
-            LinuxSocketDispatch::Done(invalid, 0)
+        (NetworkRequest::Listen { .. } | NetworkRequest::Accept { .. }, SocketKind::Datagram) => {
+            SocketDispatch::Done(invalid, 0)
         }
-        (NetworkRequest::Listen { port, .. }, _) => LinuxSocketDispatch::Done(
+        (NetworkRequest::Listen { port, .. }, _) => SocketDispatch::Done(
             handle_service_plain_tcp_listen(ctx, caller, session, port),
             0,
         ),
@@ -2418,19 +2416,19 @@ fn handle_linux_socket_data_plane(
                     && matches!(entry.work, ParkedWork::TcpAccept { session: s } if s == session)
             });
             if accepting {
-                return LinuxSocketDispatch::Done(invalid, 0);
+                return SocketDispatch::Done(invalid, 0);
             }
             match try_tcp_accept_once(ctx, caller, session) {
-                Ok(Some(response)) | Err(response) => LinuxSocketDispatch::Done(response, 0),
+                Ok(Some(response)) | Err(response) => SocketDispatch::Done(response, 0),
                 Ok(None) => {
                     park_or_refuse(ctx, request_id, caller, ParkedWork::TcpAccept { session })
                 }
             }
         }
         (NetworkRequest::Send { payload_len, .. }, _) if payload.len() != payload_len as usize => {
-            LinuxSocketDispatch::Done(invalid, 0)
+            SocketDispatch::Done(invalid, 0)
         }
-        (NetworkRequest::Send { .. }, SocketKind::LinuxUdp) => sent(handle_service_udp_send(
+        (NetworkRequest::Send { .. }, SocketKind::Datagram) => sent(handle_service_udp_send(
             ctx.service,
             caller,
             session,
@@ -2442,7 +2440,7 @@ fn handle_linux_socket_data_plane(
             session,
             payload,
         )),
-        (NetworkRequest::Receive { max_len, .. }, SocketKind::LinuxUdp) => {
+        (NetworkRequest::Receive { max_len, .. }, SocketKind::Datagram) => {
             let attempt =
                 try_udp_receive_once(caller, session, max_len, &mut ctx.response_payload[..]);
             let work = ParkedWork::UdpReceive { session, max_len };
@@ -2461,10 +2459,10 @@ fn handle_linux_socket_data_plane(
         }
         (NetworkRequest::Close { .. }, _) => {
             ctx.cancel_session(caller, session);
-            if kind == SocketKind::LinuxUdp {
-                close_linux_udp_endpoint(caller, session);
+            if kind == SocketKind::Datagram {
+                close_datagram_endpoint(caller, session);
             } else {
-                close_linux_tcp_connection(ctx.service_generation, caller, session);
+                close_stream_connection(ctx.service_generation, caller, session);
                 if let Some(slot) = plain_tcp_listener_slot(session) {
                     close_tcp_listener_owned_by(ctx.service_generation, caller, slot);
                 }
@@ -2472,9 +2470,9 @@ fn handle_linux_socket_data_plane(
             let (response, out_len) =
                 ctx.service
                     .handle_request(caller, request, payload, &mut ctx.response_payload[..]);
-            LinuxSocketDispatch::Done(response, out_len)
+            SocketDispatch::Done(response, out_len)
         }
-        _ => LinuxSocketDispatch::NotHandled,
+        _ => SocketDispatch::NotHandled,
     }
 }
 
@@ -2508,10 +2506,10 @@ fn handle_service_request<F: Future<Output = TlsJobOutput>>(
     if let NetworkRequest::Stats { max_len } = request {
         return Some(answer_stats(ctx, max_len));
     }
-    match handle_linux_socket_data_plane(ctx, request_id, caller, request, payload) {
-        LinuxSocketDispatch::Done(response, out_len) => return Some((response, out_len)),
-        LinuxSocketDispatch::Deferred => return None,
-        LinuxSocketDispatch::NotHandled => {}
+    match handle_socket_data_plane(ctx, request_id, caller, request, payload) {
+        SocketDispatch::Done(response, out_len) => return Some((response, out_len)),
+        SocketDispatch::Deferred => return None,
+        SocketDispatch::NotHandled => {}
     }
     match request {
         NetworkRequest::Resolve { name } => handle_service_resolve(ctx, request_id, caller, name),
@@ -2613,7 +2611,7 @@ fn report_refusal(
         NetworkRequest::Resolve { .. } => Some(NetworkTarget::Resolve),
         NetworkRequest::Connect { session, dest } => {
             let transport = match ctx.service.session_kind(caller, session) {
-                Ok(SocketKind::Udp | SocketKind::LinuxUdp) => NetTransport::Udp,
+                Ok(SocketKind::Udp | SocketKind::Datagram) => NetTransport::Udp,
                 _ => NetTransport::Tcp,
             };
             Some(NetworkTarget::Destination { transport, dest })
@@ -2624,8 +2622,8 @@ fn report_refusal(
         (Some(target), _) => audit_destination(target),
         (None, NetworkRequest::Open { kind }) => NetDestination {
             transport: match kind {
-                SocketKind::Udp | SocketKind::LinuxUdp => NetTransport::Udp,
-                SocketKind::Tcp | SocketKind::LinuxTcp => NetTransport::Tcp,
+                SocketKind::Udp | SocketKind::Datagram => NetTransport::Udp,
+                SocketKind::Tcp | SocketKind::Stream => NetTransport::Tcp,
             },
             addr: [0; 4],
             port: 0,
@@ -2710,8 +2708,8 @@ fn record_access(
     match (*request, *response) {
         (NetworkRequest::Connect { session, dest }, NetworkResponse::Connect) => {
             let transport = match ctx.service.session_kind(caller, session) {
-                Ok(SocketKind::Udp | SocketKind::LinuxUdp) => NetTransport::Udp,
-                Ok(SocketKind::Tcp | SocketKind::LinuxTcp) => NetTransport::Tcp,
+                Ok(SocketKind::Udp | SocketKind::Datagram) => NetTransport::Udp,
+                Ok(SocketKind::Tcp | SocketKind::Stream) => NetTransport::Tcp,
                 Err(_) => return,
             };
             let dest = net_destination(transport, dest);
@@ -3018,8 +3016,8 @@ fn drain_holder_exits<F>(ctx: &mut ServiceContext<'_>, tls: &mut TlsJob<'_, F>) 
         if let Some(resolver) = unsafe { (*service_dns_resolver_slot()).as_mut() } {
             resolver.on_holder_exit(caller);
         }
-        forget_linux_udp_endpoints_for_caller(caller);
-        close_linux_tcp_connections_for_caller(ctx.service_generation, caller);
+        forget_datagram_endpoints_for_caller(caller);
+        close_stream_connections_for_caller(ctx.service_generation, caller);
         refusal_reports().forget(caller);
         app_stats().on_holder_exit(&caller);
         // Before the exit is acknowledged, while the kernel still counts the caller a client.
@@ -3327,7 +3325,7 @@ fn run_client_echo(bootstrap: &mut NetworkServiceBootstrap) -> Result<u64, u64> 
 /// queued first, so once the follow-up open completes the receive is already parked.
 fn run_inflight_arm() -> Result<u64, u64> {
     let handle = client_handle()?;
-    let session = open_session(handle, SocketKind::LinuxUdp)?;
+    let session = open_session(handle, SocketKind::Datagram)?;
     // A peer port that never answers (the launcher's probe names it).
     let silent = SocketAddrV4::new(Ipv4Addr::new(probe().silent_ipv4), probe().silent_port);
     connect_session(handle, session, silent)?;

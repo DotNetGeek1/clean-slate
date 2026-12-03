@@ -51,6 +51,7 @@ use clean_slate_ui::chrome::ChromeState;
 mod clipboard;
 mod composition;
 mod output;
+pub mod picker;
 mod routing;
 
 /// Output damage accumulated between presents; overflow collapses to the bounding box.
@@ -171,6 +172,8 @@ struct FrameInfo {
     frame: Rect,
     title: WindowTitle,
     state: ChromeState,
+    /// The kernel-named file picker's window (#458): the compositor marks its title bar.
+    system: bool,
 }
 
 const EMPTY_RECT: Rect = Rect {
@@ -204,6 +207,8 @@ pub struct Compositor<P: WindowPolicy> {
     /// The clipboard (#457): one text item, its owner, the pending offer and the paste being
     /// delivered.
     clipboard: Clipboard,
+    /// The file picker (#458): the pick in progress and its log.
+    picker: picker::Picker,
     policy: P,
     config: Config,
     stats: Stats,
@@ -228,6 +233,7 @@ impl<P: WindowPolicy> Compositor<P> {
             wm: Wm::new(),
             window_list: WindowList::new(),
             clipboard: Clipboard::new(),
+            picker: picker::Picker::new(),
             policy,
             config,
             stats: Stats {
@@ -748,6 +754,8 @@ impl<P: WindowPolicy> Compositor<P> {
             Request::SetDisplayMode { width, height } => {
                 return self.set_display_mode(slot, envelope, io.display, width, height);
             }
+            Request::PickerOpen { mode } => return self.picker_open(slot, mode, io),
+            Request::PickerDone { outcome } => return self.picker_done(slot, outcome, io),
             _ => {}
         }
         let in_flight = self.present.and_then(|p| p.in_flight()).map(|f| f.seq);
@@ -1004,7 +1012,9 @@ impl<P: WindowPolicy> Compositor<P> {
             | Request::ClipboardOffer { .. }
             | Request::ClipboardOfferData { .. }
             | Request::ListDisplayModes
-            | Request::SetDisplayMode { .. } => Ok(()),
+            | Request::SetDisplayMode { .. }
+            | Request::PickerOpen { .. }
+            | Request::PickerDone { .. } => Ok(()),
             Request::AckConfigure { window, serial } => {
                 client.objects.window_mut(window)?.configure.ack(serial)?;
                 resend_wanted(client, window);
@@ -1033,10 +1043,12 @@ impl<P: WindowPolicy> Compositor<P> {
             else {
                 continue;
             };
+            // The shell lists the title as the frame shows it (#458).
+            let is_picker = self.picker.is_picker(identity.connection);
             shown[count] = Some(Shown {
                 key: entry.key,
                 pid: identity.pid,
-                title: window.title,
+                title: picker::drawn_title(window.title, is_picker),
                 minimized: window.minimized,
             });
             count += 1;
@@ -1069,6 +1081,10 @@ impl<P: WindowPolicy> Compositor<P> {
     /// Releases everything `slot` owns: buffer mappings, scene entries, object budget. With a
     /// `reason` the port connection is also disconnected (server-initiated teardown).
     fn teardown(&mut self, slot: usize, reason: Option<DisconnectReason>, io: &mut Io<'_>) {
+        // A pick this client is part of ends with it (#458).
+        if let Some(identity) = self.clients[slot].identity {
+            self.picker_connection_closed(identity.connection, io);
+        }
         let output = self.output_size();
         let Self {
             clients,
@@ -1479,7 +1495,12 @@ impl<P: WindowPolicy> Compositor<P> {
                 if !buffers.read(&entry.mapping, 0, &mut []) {
                     continue;
                 }
-                let title = window.and_then(|w| objects.window(w).ok()).map(|w| w.title);
+                let is_picker = self.clients[client]
+                    .identity
+                    .is_some_and(|id| self.picker.is_picker(id.connection));
+                let title = window
+                    .and_then(|w| objects.window(w).ok())
+                    .map(|w| picker::drawn_title(w.title, is_picker));
                 frames[n] = match (frame, title, self.scene.get(scene)) {
                     (Some(frame), Some(title), Some(entry)) => {
                         let key = entry.key;
@@ -1494,6 +1515,7 @@ impl<P: WindowPolicy> Compositor<P> {
                                 hovered: control(self.wm.hover),
                                 pressed: control(self.wm.control_press),
                             },
+                            system: is_picker,
                         })
                     }
                     _ => None,
@@ -1526,6 +1548,9 @@ impl<P: WindowPolicy> Compositor<P> {
                 Decor::Frame(i) => {
                     if let (Some(chrome), Some(Some(f))) = (chrome, frames.get(i)) {
                         chrome.paint_frame(canvas, f.frame, f.title.as_str(), f.state);
+                        if f.system {
+                            picker::paint_system_mark(canvas, chrome.title_bar_rect(f.frame));
+                        }
                     }
                 }
                 Decor::Cursor => policy.paint_cursor(canvas, cursor.position),

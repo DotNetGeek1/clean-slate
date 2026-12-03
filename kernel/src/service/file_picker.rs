@@ -1,0 +1,664 @@
+//! #458: file pick sessions, the kernel's half of the file picker
+//! (`clean_slate_native_abi::picker`).
+//!
+//! A session says: the app instance `requester` asked, through the compositor, for one file,
+//! and the picker instance `picker` is serving it. Only the compositor opens one
+//! (`PORT_OP_PICK_BEGIN`, [`begin`]) and ends one (`PORT_OP_PICK_END`, [`end`]); only that
+//! picker instance may submit the pick (`OBJECT_SUBOP_PICK`, in `capability::object`), once,
+//! in the session's mode; and the capability is minted only for that requester instance while
+//! it is still live. There is one session at a time: the compositor runs one picker window.
+//!
+//! [`begin`] decides, in this order:
+//!
+//! 1. **Authorisation**, before any argument: the caller is the registered, live server of a
+//!    `Graphics` port (the compositor), as for `PORT_OP_REPORT_PASTE`. Anyone else is refused
+//!    with `EACCES`, audited by the port layer, whatever the arguments.
+//! 2. **Arguments**: a nonzero 32-bit requester pid, a mode `is_pick_mode` accepts, `r8` and
+//!    `r9` zero; else `EINVAL`.
+//! 3. **Parties**: the picker is the live instance of the manifest row whose image is
+//!    `ServiceImage::FilePicker` (the kernel launched it; nothing it says makes it one); the
+//!    requester is another process; both have an open connection to the caller's port, made
+//!    by the instance that is live now. Otherwise `EPIPE`, which writes nothing.
+//!
+//! The session it records replaces any open one, and the answer is the picker's pid, so the
+//! compositor knows which of its clients to tell.
+
+use clean_slate_capability::{CapabilityTable, HolderId, ResourceClass};
+use clean_slate_native_abi::object::{OBJECT_OP_CREATE_FILE, OBJECT_OP_LOOKUP};
+use clean_slate_native_abi::picker::{is_pick_mode, PICK_MODE_OPEN, PICK_MODE_SAVE};
+use clean_slate_port::{Caller, PortCore, PortError};
+
+use crate::arch::x86_64::interrupt_context::SyscallContext;
+use crate::sync::global_cell::GlobalCell;
+
+/// One open pick session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Session {
+    /// Never reused within a boot, so a request of an ended session never matches a new one.
+    pub id: u64,
+    pub requester: HolderId,
+    pub requester_generation: u64,
+    pub picker: HolderId,
+    pub picker_generation: u64,
+    pub mode: u64,
+    /// The pick request the picker submitted, while it is in the storage service's queue.
+    pub submitted: Option<u64>,
+    /// Picks submitted in this session so far, at most [`PICK_ATTEMPTS_MAX`].
+    pub attempts: u8,
+}
+
+/// Picks one session takes (#458): a refused one (a taken name, a vanished file) may be tried
+/// again, up to this many in all, so a picker cannot use a session to probe names or create
+/// files without end.
+pub(crate) const PICK_ATTEMPTS_MAX: u8 = 8;
+
+/// What the picker's submit is allowed to be: the session and its mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Claim {
+    pub session: u64,
+    pub mode: u64,
+}
+
+/// Why a picker's submit was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClaimRefusal {
+    /// No open session, a caller that is not its picker instance, or a pick already submitted.
+    NotThePicker,
+    /// An op the session's mode does not take: `LOOKUP` opens, `CREATE_FILE` saves.
+    WrongOp,
+}
+
+/// The one open session, if any.
+pub(crate) struct Sessions {
+    open: Option<Session>,
+    next_id: u64,
+}
+
+impl Sessions {
+    pub(crate) const fn new() -> Self {
+        Self {
+            open: None,
+            next_id: 1,
+        }
+    }
+
+    /// Opens a session, replacing any open one; returns its id.
+    pub(crate) fn begin(
+        &mut self,
+        requester: (HolderId, u64),
+        picker: (HolderId, u64),
+        mode: u64,
+    ) -> u64 {
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        self.open = Some(Session {
+            id,
+            requester: requester.0,
+            requester_generation: requester.1,
+            picker: picker.0,
+            picker_generation: picker.1,
+            mode,
+            submitted: None,
+            attempts: 0,
+        });
+        id
+    }
+
+    /// Ends the open session of `requester`; false when it has none.
+    pub(crate) fn end(&mut self, requester: HolderId) -> bool {
+        if self
+            .open
+            .is_some_and(|session| session.requester == requester)
+        {
+            self.open = None;
+            return true;
+        }
+        false
+    }
+
+    /// The picker instance `(picker, generation)` submits `op`: allowed once per session, from
+    /// the session's own picker instance, in the session's mode. On success the session is
+    /// marked submitted (with no request yet: [`Self::attach`] names it).
+    pub(crate) fn claim(
+        &mut self,
+        picker: HolderId,
+        generation: u64,
+        op: u64,
+    ) -> Result<Claim, ClaimRefusal> {
+        let session = self
+            .open
+            .as_mut()
+            .filter(|session| {
+                session.picker == picker
+                    && session.picker_generation == generation
+                    && session.submitted.is_none()
+                    && session.attempts < PICK_ATTEMPTS_MAX
+            })
+            .ok_or(ClaimRefusal::NotThePicker)?;
+        let wanted = match session.mode {
+            PICK_MODE_OPEN => OBJECT_OP_LOOKUP,
+            PICK_MODE_SAVE => OBJECT_OP_CREATE_FILE,
+            _ => return Err(ClaimRefusal::WrongOp),
+        };
+        if op != wanted {
+            return Err(ClaimRefusal::WrongOp);
+        }
+        session.submitted = Some(0);
+        session.attempts += 1;
+        Ok(Claim {
+            session: session.id,
+            mode: session.mode,
+        })
+    }
+
+    /// Names the request a [`Self::claim`] of `session` became.
+    pub(crate) fn attach(&mut self, session: u64, request: u64) {
+        if let Some(open) = self.open.as_mut().filter(|open| open.id == session) {
+            open.submitted = Some(request);
+        }
+    }
+
+    /// The claim of `session` did not become a grant (refused at submit, or served with no
+    /// file): the picker may submit again in the same session.
+    pub(crate) fn release(&mut self, session: u64) {
+        if let Some(open) = self.open.as_mut().filter(|open| open.id == session) {
+            open.submitted = None;
+        }
+    }
+
+    /// Ends `session` for the grant of `request`, returning it, when that session is still
+    /// open and that request is its pick. Whatever the grant's outcome, the session is over.
+    pub(crate) fn take(&mut self, session: u64, request: u64) -> Option<Session> {
+        let open = self.open?;
+        if open.id != session || open.submitted != Some(request) {
+            return None;
+        }
+        self.open = None;
+        Some(open)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open(&self) -> Option<Session> {
+        self.open
+    }
+}
+
+static SESSIONS: GlobalCell<Sessions> = GlobalCell::new(Sessions::new());
+
+/// The kernel's sessions. Syscalls run with interrupts masked on one CPU, so no other
+/// reference is live while a syscall holds this one.
+pub(crate) fn sessions() -> &'static mut Sessions {
+    unsafe { &mut *SESSIONS.get() }
+}
+
+/// The checked arguments of `PORT_OP_PICK_BEGIN`: `rdx` requester pid, `r10` mode, `r8` and
+/// `r9` reserved zero.
+pub(crate) fn decode_begin(
+    requester: u64,
+    mode: u64,
+    reserved: [u64; 2],
+) -> Result<(HolderId, u64), PortError> {
+    if reserved != [0, 0] || !is_pick_mode(mode) {
+        return Err(PortError::Invalid);
+    }
+    Ok((pid(requester)?, mode))
+}
+
+/// The checked argument of `PORT_OP_PICK_END`: `rdx` requester pid, `r10`, `r8` and `r9` zero.
+pub(crate) fn decode_end(requester: u64, reserved: [u64; 3]) -> Result<HolderId, PortError> {
+    if reserved != [0, 0, 0] {
+        return Err(PortError::Invalid);
+    }
+    pid(requester)
+}
+
+fn pid(raw: u64) -> Result<HolderId, PortError> {
+    (raw != 0 && u32::try_from(raw).is_ok())
+        .then_some(HolderId(raw))
+        .ok_or(PortError::Invalid)
+}
+
+/// Step 1: `caller`, presenting `serve`, is the registered server of a live `Graphics` port.
+pub(crate) fn authorize<const P: usize, const C: usize, B: Copy + PartialEq, const N: usize>(
+    core: &PortCore<P, C, B>,
+    table: &CapabilityTable<N>,
+    caller: Caller,
+    serve: u64,
+) -> Result<(), PortError> {
+    crate::service::paste_ledger::authorize(core, table, caller, serve)
+}
+
+/// Step 3: the instance generations the requester and the picker connected to the caller's
+/// graphics port with, when both still hold an open connection to it and are two processes.
+/// `live` gives a pid's live instance generation: a connection made by an instance that is
+/// gone (its close not yet taken) does not count.
+pub(crate) fn parties<const P: usize, const C: usize, B: Copy + PartialEq, const N: usize>(
+    core: &PortCore<P, C, B>,
+    table: &CapabilityTable<N>,
+    caller: Caller,
+    serve: u64,
+    requester: HolderId,
+    picker: HolderId,
+    live: impl Fn(u64) -> Option<u64>,
+) -> Result<[u64; 2], PortError> {
+    if requester == picker {
+        return Err(PortError::PeerClosed);
+    }
+    let (resource, [requester_generation, picker_generation]) =
+        core.serves_clients(table, caller, serve, [requester, picker])?;
+    if resource.class != ResourceClass::Graphics {
+        return Err(PortError::Denied);
+    }
+    let check = |who: HolderId, generation: Option<u64>| {
+        generation
+            .filter(|generation| live(who.0) == Some(*generation))
+            .ok_or(PortError::PeerClosed)
+    };
+    Ok([
+        check(requester, requester_generation)?,
+        check(picker, picker_generation)?,
+    ])
+}
+
+fn live_generation(pid: u64) -> Option<u64> {
+    crate::service::instance_generation::live_instance_generation_for_pid(pid)
+        .map(|generation| u64::from(generation.0))
+}
+
+/// The pid of the live file picker instance: the live instance of the row with the picker's
+/// id, when that row's image is the file picker.
+fn live_picker() -> Option<HolderId> {
+    use clean_slate_service_fixtures::manifest::ServiceImage;
+    let controller = unsafe { crate::service::service_lifecycle_controller_mut() };
+    let pid = controller.live_pid(clean_slate_service_fixtures::FILE_PICKER_SERVICE_ID)?;
+    controller
+        .live_row_for_pid(pid)
+        .is_some_and(|row| row.image == ServiceImage::FilePicker)
+        .then_some(HolderId(pid))
+}
+
+/// `PORT_OP_PICK_BEGIN`: opens a session; returns the picker's pid.
+pub(crate) fn begin(frame: &SyscallContext, holder: HolderId) -> Result<u64, PortError> {
+    use crate::service::port::serve_check;
+    serve_check(holder, frame.rsi, |core, table, caller| {
+        authorize(core, table, caller, frame.rsi)
+    })?;
+    let (requester, mode) = decode_begin(frame.rdx, frame.r10, [frame.r8, frame.r9])?;
+    let picker = live_picker().ok_or(PortError::PeerClosed)?;
+    let [requester_generation, picker_generation] =
+        serve_check(holder, frame.rsi, |core, table, caller| {
+            parties(
+                core,
+                table,
+                caller,
+                frame.rsi,
+                requester,
+                picker,
+                live_generation,
+            )
+        })?;
+    sessions().begin(
+        (requester, requester_generation),
+        (picker, picker_generation),
+        mode,
+    );
+    Ok(picker.0)
+}
+
+/// `PORT_OP_PICK_END`: ends the requester's session.
+pub(crate) fn end(frame: &SyscallContext, holder: HolderId) -> Result<u64, PortError> {
+    use crate::service::port::serve_check;
+    serve_check(holder, frame.rsi, |core, table, caller| {
+        authorize(core, table, caller, frame.rsi)
+    })?;
+    let requester = decode_end(frame.rdx, [frame.r10, frame.r8, frame.r9])?;
+    if sessions().end(requester) {
+        Ok(0)
+    } else {
+        Err(PortError::PeerClosed)
+    }
+}
+
+/// The picker submitting: its live instance generation, for [`Sessions::claim`].
+pub(crate) fn caller_generation(holder: HolderId) -> Option<u64> {
+    live_generation(holder.0)
+}
+
+/// Whether the requester of a taken session is still the instance that asked.
+pub(crate) fn requester_live(session: &Session) -> bool {
+    live_generation(session.requester.0) == Some(session.requester_generation)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clean_slate_capability::{Provenance, ResourceRef, Rights};
+    use clean_slate_native_abi::PortParams;
+
+    const COMPOSITOR: Caller = caller(1, 11);
+    const APP: Caller = caller(2, 22);
+    const PICKER: Caller = caller(3, 33);
+    const OTHER_SERVER: Caller = caller(4, 44);
+    const STRANGER: Caller = caller(5, 55);
+    const GRAPHICS: ResourceRef = ResourceRef::graphics(0x5300, 1);
+    const CONSOLE: ResourceRef = ResourceRef::console_port(0x5310, 1);
+    const PARAMS: PortParams = PortParams {
+        event_depth: 4,
+        request_depth: 4,
+        max_connections: 4,
+        max_outstanding: 2,
+        max_connections_per_holder: 1,
+    };
+
+    const fn caller(pid: u64, generation: u64) -> Caller {
+        Caller {
+            holder: HolderId(pid),
+            generation,
+            domain: pid,
+        }
+    }
+
+    struct World {
+        core: PortCore<2, 8, u32>,
+        table: CapabilityTable<32>,
+        serve: u64,
+        console_serve: u64,
+    }
+
+    impl World {
+        fn new() -> Self {
+            let mut core = PortCore::new();
+            core.register(GRAPHICS, COMPOSITOR.holder, COMPOSITOR.generation, PARAMS)
+                .unwrap();
+            core.register(
+                CONSOLE,
+                OTHER_SERVER.holder,
+                OTHER_SERVER.generation,
+                PARAMS,
+            )
+            .unwrap();
+            let mut world = Self {
+                core,
+                table: CapabilityTable::new(),
+                serve: 0,
+                console_serve: 0,
+            };
+            world.serve = world.grant(COMPOSITOR, GRAPHICS, Rights::GFX_SERVE);
+            world.console_serve = world.grant(OTHER_SERVER, CONSOLE, Rights::CONSOLE_SERVE);
+            world.connect(APP, GRAPHICS, Rights::GFX_CONNECT);
+            world.connect(PICKER, GRAPHICS, Rights::GFX_CONNECT);
+            world.connect(STRANGER, CONSOLE, Rights::CONSOLE_CONNECT);
+            world
+        }
+
+        fn grant(&mut self, who: Caller, resource: ResourceRef, rights: Rights) -> u64 {
+            self.table
+                .grant(who.holder, resource, rights, Provenance::root(who.holder))
+                .unwrap()
+                .encode()
+        }
+
+        fn connect(&mut self, who: Caller, port: ResourceRef, rights: Rights) {
+            let cap = self.grant(who, port, rights);
+            self.core
+                .connect(&self.table, who, cap, port.class as u64, port.id)
+                .unwrap();
+        }
+
+        fn live(pid: u64) -> Option<u64> {
+            [APP, PICKER, COMPOSITOR, STRANGER, OTHER_SERVER]
+                .iter()
+                .find(|c| c.holder.0 == pid)
+                .map(|c| c.generation)
+        }
+
+        /// The syscall's steps in its order, on raw registers.
+        fn begin(
+            &self,
+            who: Caller,
+            serve: u64,
+            (requester, mode, r8, r9): (u64, u64, u64, u64),
+            picker: Caller,
+        ) -> Result<[u64; 2], PortError> {
+            authorize(&self.core, &self.table, who, serve)?;
+            let (requester, _) = decode_begin(requester, mode, [r8, r9])?;
+            parties(
+                &self.core,
+                &self.table,
+                who,
+                serve,
+                requester,
+                picker.holder,
+                Self::live,
+            )
+        }
+    }
+
+    #[test]
+    fn the_compositor_opens_a_session_for_a_client_and_the_picker() {
+        let world = World::new();
+        assert_eq!(
+            world.begin(
+                COMPOSITOR,
+                world.serve,
+                (APP.holder.0, PICK_MODE_OPEN, 0, 0),
+                PICKER
+            ),
+            Ok([APP.generation, PICKER.generation])
+        );
+    }
+
+    #[test]
+    fn only_the_compositor_may_open_a_session_whatever_the_arguments() {
+        let mut world = World::new();
+        let connect = world.grant(APP, GRAPHICS, Rights::GFX_CONNECT);
+        let forged = world.grant(PICKER, GRAPHICS, Rights::GFX_SERVE);
+        for args in [
+            (APP.holder.0, PICK_MODE_OPEN, 0, 0),
+            (0, 9, 1, 1),
+            (u64::MAX, PICK_MODE_SAVE, 0, 0),
+        ] {
+            assert_eq!(
+                world.begin(APP, connect, args, PICKER),
+                Err(PortError::Denied)
+            );
+            assert_eq!(
+                world.begin(PICKER, forged, args, PICKER),
+                Err(PortError::Denied)
+            );
+            assert_eq!(
+                world.begin(APP, world.serve, args, PICKER),
+                Err(PortError::Denied),
+                "the compositor's handle in another process"
+            );
+            assert_eq!(
+                world.begin(OTHER_SERVER, world.console_serve, args, PICKER),
+                Err(PortError::Denied),
+                "the server of another class of port"
+            );
+            assert_eq!(
+                world.begin(caller(1, 12), world.serve, args, PICKER),
+                Err(PortError::Denied),
+                "a restarted compositor's old handle"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_begins_and_ends_are_invalid() {
+        for (requester, mode, r8, r9) in [
+            (2, 0, 0, 0),
+            (2, 3, 0, 0),
+            (0, PICK_MODE_OPEN, 0, 0),
+            (1 << 40, PICK_MODE_OPEN, 0, 0),
+            (2, PICK_MODE_OPEN, 1, 0),
+            (2, PICK_MODE_SAVE, 0, 1),
+        ] {
+            assert_eq!(
+                decode_begin(requester, mode, [r8, r9]),
+                Err(PortError::Invalid)
+            );
+        }
+        assert_eq!(
+            decode_begin(2, PICK_MODE_SAVE, [0, 0]),
+            Ok((HolderId(2), PICK_MODE_SAVE))
+        );
+        assert_eq!(decode_end(2, [0, 0, 0]), Ok(HolderId(2)));
+        assert_eq!(decode_end(0, [0, 0, 0]), Err(PortError::Invalid));
+        assert_eq!(decode_end(2, [0, 1, 0]), Err(PortError::Invalid));
+    }
+
+    #[test]
+    fn both_parties_must_be_live_clients_of_the_port_and_two_processes() {
+        let world = World::new();
+        let open = |requester: Caller, picker: Caller| {
+            world.begin(
+                COMPOSITOR,
+                world.serve,
+                (requester.holder.0, PICK_MODE_OPEN, 0, 0),
+                picker,
+            )
+        };
+        // The picker cannot be its own requester.
+        assert_eq!(open(PICKER, PICKER), Err(PortError::PeerClosed));
+        // A process that is not the compositor's client, on either side.
+        assert_eq!(open(STRANGER, PICKER), Err(PortError::PeerClosed));
+        assert_eq!(open(APP, STRANGER), Err(PortError::PeerClosed));
+        assert_eq!(open(caller(9, 1), PICKER), Err(PortError::PeerClosed));
+        // A pid whose connection was made by an instance that is no longer live.
+        let gone = |pid: u64| World::live(pid).filter(|_| pid != APP.holder.0);
+        assert_eq!(
+            parties(
+                &world.core,
+                &world.table,
+                COMPOSITOR,
+                world.serve,
+                APP.holder,
+                PICKER.holder,
+                gone
+            ),
+            Err(PortError::PeerClosed)
+        );
+    }
+
+    #[test]
+    fn a_session_takes_one_pick_from_its_picker_in_its_mode() {
+        let mut sessions = Sessions::new();
+        let app = (APP.holder, APP.generation);
+        let picker = (PICKER.holder, PICKER.generation);
+        let id = sessions.begin(app, picker, PICK_MODE_OPEN);
+        // Not the picker, an earlier picker instance, or the requester itself.
+        for (who, generation) in [
+            (APP.holder, APP.generation),
+            (PICKER.holder, PICKER.generation + 1),
+            (STRANGER.holder, STRANGER.generation),
+        ] {
+            assert_eq!(
+                sessions.claim(who, generation, OBJECT_OP_LOOKUP),
+                Err(ClaimRefusal::NotThePicker)
+            );
+        }
+        // An open session takes a lookup, never a create.
+        assert_eq!(
+            sessions.claim(PICKER.holder, PICKER.generation, OBJECT_OP_CREATE_FILE),
+            Err(ClaimRefusal::WrongOp)
+        );
+        let claim = sessions
+            .claim(PICKER.holder, PICKER.generation, OBJECT_OP_LOOKUP)
+            .unwrap();
+        assert_eq!(
+            claim,
+            Claim {
+                session: id,
+                mode: PICK_MODE_OPEN
+            }
+        );
+        // One pick in flight per session.
+        assert_eq!(
+            sessions.claim(PICKER.holder, PICKER.generation, OBJECT_OP_LOOKUP),
+            Err(ClaimRefusal::NotThePicker)
+        );
+        sessions.attach(id, 40);
+        // Only that request ends the session in a grant.
+        assert_eq!(sessions.take(id, 41), None);
+        assert_eq!(sessions.take(id + 1, 40), None);
+        let taken = sessions.take(id, 40).unwrap();
+        assert_eq!((taken.requester, taken.picker), (APP.holder, PICKER.holder));
+        assert_eq!(sessions.open(), None, "a grant ends the session");
+        assert_eq!(sessions.take(id, 40), None, "and there is only one");
+    }
+
+    #[test]
+    fn a_failed_pick_may_be_tried_again_and_a_cancel_ends_the_session() {
+        let mut sessions = Sessions::new();
+        let id = sessions.begin(
+            (APP.holder, APP.generation),
+            (PICKER.holder, PICKER.generation),
+            PICK_MODE_SAVE,
+        );
+        assert!(sessions
+            .claim(PICKER.holder, PICKER.generation, OBJECT_OP_CREATE_FILE)
+            .is_ok());
+        sessions.attach(id, 7);
+        // The name was taken: the storage service refused the create.
+        sessions.release(id);
+        assert!(sessions
+            .claim(PICKER.holder, PICKER.generation, OBJECT_OP_CREATE_FILE)
+            .is_ok());
+        assert!(!sessions.end(STRANGER.holder));
+        assert!(sessions.end(APP.holder));
+        assert_eq!(sessions.take(id, 7), None);
+        assert_eq!(
+            sessions.claim(PICKER.holder, PICKER.generation, OBJECT_OP_CREATE_FILE),
+            Err(ClaimRefusal::NotThePicker),
+            "no session, no pick"
+        );
+    }
+
+    #[test]
+    fn a_new_session_replaces_the_old_one_and_its_pick() {
+        let mut sessions = Sessions::new();
+        let first = sessions.begin(
+            (APP.holder, APP.generation),
+            (PICKER.holder, PICKER.generation),
+            PICK_MODE_OPEN,
+        );
+        sessions
+            .claim(PICKER.holder, PICKER.generation, OBJECT_OP_LOOKUP)
+            .unwrap();
+        sessions.attach(first, 3);
+        let second = sessions.begin(
+            (STRANGER.holder, STRANGER.generation),
+            (PICKER.holder, PICKER.generation),
+            PICK_MODE_OPEN,
+        );
+        assert_ne!(first, second);
+        assert_eq!(
+            sessions.take(first, 3),
+            None,
+            "the first session's pick grants nothing"
+        );
+        assert_eq!(sessions.open().unwrap().requester, STRANGER.holder);
+    }
+
+    /// #458 L-3: a session takes a bounded number of picks, refused ones included.
+    #[test]
+    fn a_session_takes_a_bounded_number_of_tries() {
+        let mut sessions = Sessions::new();
+        let id = sessions.begin(
+            (APP.holder, APP.generation),
+            (PICKER.holder, PICKER.generation),
+            PICK_MODE_SAVE,
+        );
+        for _ in 0..PICK_ATTEMPTS_MAX {
+            assert!(sessions
+                .claim(PICKER.holder, PICKER.generation, OBJECT_OP_CREATE_FILE)
+                .is_ok());
+            sessions.release(id);
+        }
+        assert_eq!(
+            sessions.claim(PICKER.holder, PICKER.generation, OBJECT_OP_CREATE_FILE),
+            Err(ClaimRefusal::NotThePicker)
+        );
+    }
+}

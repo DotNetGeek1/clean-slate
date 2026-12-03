@@ -12,6 +12,7 @@ use clean_slate_graphics::abi::display::{
 use clean_slate_graphics::fake::FakeDisplay;
 use clean_slate_graphics::limits::{MAX_PRESENT_DAMAGE_RECTS, SCANOUT_BUFFER_COUNT};
 use clean_slate_graphics::mode::ModeList;
+use clean_slate_graphics::protocol::picker::PickMode;
 use clean_slate_graphics::protocol::DisconnectReason;
 use clean_slate_graphics::raw_input::RawInputRecord;
 use clean_slate_native_abi::status::{STATUS_EAGAIN, STATUS_EPIPE, STATUS_ESTALE};
@@ -400,5 +401,63 @@ impl WorkWaiter for ScriptedWaiter {
 
     fn now_ns(&mut self) -> u64 {
         self.now_ns
+    }
+}
+
+/// The kernel's half of the file picker (#458) for host tests: which client pid the kernel
+/// would name as the picker, and the session it holds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KernelPicker {
+    /// The live picker's pid; `None` when no picker runs.
+    pub picker: Option<u64>,
+    /// The open session: requester pid and mode.
+    pub open: Option<(u64, PickMode)>,
+    /// `PORT_OP_PICK_BEGIN` calls that opened a session.
+    pub begun: u32,
+    /// `PORT_OP_PICK_END` calls that ended one.
+    pub ended: u32,
+}
+
+/// A port backend that answers the picker ops as the kernel does (#458): `begin_pick` names
+/// [`KernelPicker::picker`] unless there is none or it is the requester, and replaces any open
+/// session; `end_pick` ends the requester's.
+pub struct PickingPort<'a, P: PortServer> {
+    pub port: &'a mut P,
+    pub kernel: &'a mut KernelPicker,
+}
+
+impl<P: PortServer> PortServer for PickingPort<'_, P> {
+    fn recv(&mut self) -> Result<Option<PortRecvRecord>, PortFailure> {
+        self.port.recv()
+    }
+
+    fn post(&mut self, connection: ConnectionId, frame: &[u8; 64]) -> Result<(), PortFailure> {
+        self.port.post(connection, frame)
+    }
+
+    fn disconnect(
+        &mut self,
+        connection: ConnectionId,
+        reason: DisconnectReason,
+    ) -> Result<(), PortFailure> {
+        self.port.disconnect(connection, reason)
+    }
+
+    fn begin_pick(&mut self, requester: u64, mode: PickMode) -> Result<u64, PortFailure> {
+        let picker = self
+            .kernel
+            .picker
+            .filter(|picker| *picker != requester)
+            .ok_or(PortFailure::Gone)?;
+        self.kernel.open = Some((requester, mode));
+        self.kernel.begun += 1;
+        Ok(picker)
+    }
+
+    fn end_pick(&mut self, requester: u64) {
+        if self.kernel.open.is_some_and(|(open, _)| open == requester) {
+            self.kernel.open = None;
+            self.kernel.ended += 1;
+        }
     }
 }

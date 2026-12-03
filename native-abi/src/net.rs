@@ -96,8 +96,9 @@
 //!   configured server name, sends the payload and reads the peer's answer until it closes, and
 //!   completes once that is done; `RECEIVE` then returns the answer.
 //!
-//! These are the service's `LinuxTcp`, `LinuxUdp` and `Tcp` kinds: the plain stream and
-//! datagram kinds the Linux socket layer also uses, and the M7 TLS kind.
+//! These are the service's `Stream`, `Datagram` and `Tcp` kinds (`SocketKind` in
+//! `network/src/session.rs`), with the same values: the plain stream and datagram kinds, which
+//! the Linux personality's sockets use too, and the M7 TLS kind.
 
 use crate::status::{
     STATUS_EACCES, STATUS_EADDRINUSE, STATUS_ECONNRESET, STATUS_EHOSTUNREACH, STATUS_EINVAL,
@@ -527,6 +528,15 @@ pub const fn net_error_status(code: u16) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #440: the socket kinds' wire values, which the network service's `SocketKind` (`Tcp`,
+    /// `Datagram`, `Stream`) and the Linux personality's sockets share, never change.
+    #[test]
+    fn socket_kinds_keep_their_wire_values() {
+        assert_eq!(NET_SOCKET_TLS_EXCHANGE, 2);
+        assert_eq!(NET_SOCKET_DATAGRAM, 3);
+        assert_eq!(NET_SOCKET_STREAM, 4);
+    }
 
     #[test]
     fn a_resolve_carries_its_name_after_its_length() {

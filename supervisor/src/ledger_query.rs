@@ -17,7 +17,7 @@ use clean_slate_native_abi::ledger::{
 use clean_slate_native_abi::object::FolderRecord;
 use clean_slate_native_abi::port::PORT_FRAME_BYTES;
 
-use crate::ledger::{AppSummary, LedgerIndex, PasteEntry};
+use crate::ledger::{name_tag, table_name, AppSummary, LedgerIndex, PasteEntry};
 
 type Frame = [u8; PORT_FRAME_BYTES];
 
@@ -140,10 +140,15 @@ pub fn answer(
             .apps()
             .iter()
             .filter(|app| listed(app.last.seen(), since));
-        // #478: a spawned program's row comes after its name.
+        // #478: a spawned program's row comes after its name. #525: a closed summary's name
+        // and row are both flagged, so a reader never takes them for the live summary's.
         let named = |app: &AppSummary| {
-            (!app.program_name().is_empty())
-                .then(|| LedgerRow::Program(ProgramRow::new(app.app, app.program_name())))
+            (!app.program_name().is_empty()).then(|| {
+                LedgerRow::Program(ProgramRow {
+                    closed: app.is_closed(),
+                    ..ProgramRow::new(app.app, app.program_name())
+                })
+            })
         };
         return page_with(
             rows,
@@ -213,17 +218,30 @@ pub fn answer(
         }
         LedgerQuery::Pastes => {
             let rows = app.pastes().iter().filter(|e| listed(e.last.seen(), since));
-            // #478: a paste from a spawned program comes after the program's name: the one its
-            // own summary keeps, else the program table's.
+            // #478: a paste from a spawned program comes after the program's name. #525: the
+            // name the program had when it made those pastes: the one a summary of the source
+            // under that name keeps (live or closed), else the program table's when it still
+            // gives the number that name. An entry from a name the table no longer gives is
+            // flagged closed, as is its paste row; one whose name the ledger no longer has is
+            // sent without a name.
             let named = |entry: &PasteEntry| {
-                let program = match index.app(entry.source) {
-                    Some(source) => ProgramRow::new(entry.source, source.program_name()),
-                    None => ProgramRow::new(
-                        entry.source,
-                        AppSummary::for_app(entry.source).program_name(),
-                    ),
-                };
-                (!program.name().is_empty()).then_some(LedgerRow::Program(program))
+                let closed = entry.is_closed();
+                let name = index
+                    .apps()
+                    .iter()
+                    .find(|summary| {
+                        summary.app == entry.source
+                            && name_tag(summary.program_name()) == entry.source_name
+                    })
+                    .map(AppSummary::program_name)
+                    .or_else(|| (!closed).then(|| table_name(entry.source)))
+                    .unwrap_or(&[]);
+                (!name.is_empty()).then(|| {
+                    LedgerRow::Program(ProgramRow {
+                        closed,
+                        ..ProgramRow::new(entry.source, name)
+                    })
+                })
             };
             page_with(
                 rows,
@@ -462,6 +480,70 @@ mod tests {
             0,
             "the row's own lists stay its own"
         );
+    }
+
+    /// #525: a closed summary is listed with its old name, its name and row both flagged
+    /// closed; the per-app queries answer for the live summary.
+    #[test]
+    fn a_closed_summary_is_listed_flagged_beside_the_live_one() {
+        use crate::ledger::tests::renamed_index;
+        use clean_slate_native_abi::spawn::app_with_program;
+        let program = app_with_program(SHELL, 2);
+        let index = renamed_index(program, b"a");
+        let apps = ask(
+            Some(&index),
+            LedgerRequest::new(LedgerQuery::Apps, 0),
+            &mut NoNames,
+        );
+        let [LedgerRow::Program(old_name), LedgerRow::App(old), LedgerRow::Program(name), LedgerRow::App(live), LedgerRow::End(end)] =
+            apps.as_slice()
+        else {
+            panic!("{apps:?}")
+        };
+        assert_eq!((old_name.name(), old_name.closed), (&b"a"[..], true));
+        assert_eq!((old.app, old.closed, old.refusals), (program, true, 1));
+        assert_eq!((name.name(), name.closed), (&b"hostile"[..], false));
+        assert_eq!((live.app, live.closed, live.refusals), (program, false, 1));
+        assert_eq!(end.matching, 2);
+        let refusals = ask(
+            Some(&index),
+            LedgerRequest::new(LedgerQuery::Refusals, program),
+            &mut NoNames,
+        );
+        let LedgerRow::Refusal(refusal) = refusals[0] else {
+            panic!("{refusals:?}")
+        };
+        assert_eq!(refusal.target, tcp(1, 2).encode());
+    }
+
+    /// #525 review M-1: a pastes answer keeps pastes a program number made under an earlier
+    /// name apart, named with that name and flagged closed, from its pastes under the name the
+    /// table gives it now.
+    #[test]
+    fn pastes_from_a_renamed_program_are_answered_under_the_name_that_made_them() {
+        use crate::ledger::tests::{paste, renamed_index, TERMINAL};
+        use clean_slate_native_abi::spawn::app_with_program;
+        let program = app_with_program(SHELL, 2);
+        // N was `a` in an earlier image: its summary, and a paste it made then.
+        let mut index = renamed_index(program, b"a");
+        index.apply(&paste(program, TERMINAL, 3, 3), 0, 2);
+        crate::ledger::tests::set_paste_source_name(&mut index, TERMINAL, 0, b"a");
+        index.apply(&paste(program, TERMINAL, 5, 4), 0, 2);
+        let rows = ask(
+            Some(&index),
+            LedgerRequest::new(LedgerQuery::Pastes, TERMINAL),
+            &mut NoNames,
+        );
+        let [LedgerRow::Program(old_name), LedgerRow::Paste(old), LedgerRow::Program(name), LedgerRow::Paste(new), LedgerRow::End(end)] =
+            rows.as_slice()
+        else {
+            panic!("{rows:?}")
+        };
+        assert_eq!((old_name.name(), old_name.closed), (&b"a"[..], true));
+        assert_eq!((old.source, old.bytes, old.closed), (program, 3, true));
+        assert_eq!((name.name(), name.closed), (&b"hostile"[..], false));
+        assert_eq!((new.source, new.bytes, new.closed), (program, 5, false));
+        assert_eq!(end.matching, 2);
     }
 
     #[test]

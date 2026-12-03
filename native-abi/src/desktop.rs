@@ -47,18 +47,25 @@ pub struct DesktopLaunchPage {
     /// That directory's table object ([`crate::directory::app_state_directory_id`] of the
     /// row's id), or [`NO_APP_STATE`].
     pub state_directory_id: u64,
+    /// `READ | WRITE | DIRECTORY` handle on the apps folder (`Grant::AppInstaller`, #447), or
+    /// [`NO_APPS`]. Appended after the #464 layout.
+    pub apps_handle: u64,
+    /// That folder's fixed id ([`crate::apps::APPS_DIRECTORY_ID`]), or [`NO_APPS`].
+    pub apps_directory_id: u64,
 }
 
 /// Bytes the launch policy writes.
 pub const DESKTOP_LAUNCH_BYTES: usize = core::mem::size_of::<DesktopLaunchPage>();
 
-const _: () = assert!(DESKTOP_LAUNCH_BYTES == 72);
+const _: () = assert!(DESKTOP_LAUNCH_BYTES == 88);
 const _: () = assert!(core::mem::offset_of!(DesktopLaunchPage, graphics_resource_id) == 8);
 const _: () = assert!(core::mem::offset_of!(DesktopLaunchPage, console_handle) == 16);
 // Fields are only appended (#464): every earlier field keeps its offset.
 const _: () = assert!(core::mem::offset_of!(DesktopLaunchPage, home_directory_id) == 48);
 const _: () = assert!(core::mem::offset_of!(DesktopLaunchPage, state_handle) == 56);
 const _: () = assert!(core::mem::offset_of!(DesktopLaunchPage, state_directory_id) == 64);
+const _: () = assert!(core::mem::offset_of!(DesktopLaunchPage, apps_handle) == 72);
+const _: () = assert!(core::mem::offset_of!(DesktopLaunchPage, apps_directory_id) == 80);
 
 /// `console_handle` when the launch policy granted no console.
 pub const NO_CONSOLE: u64 = u64::MAX;
@@ -66,6 +73,8 @@ pub const NO_CONSOLE: u64 = u64::MAX;
 pub const NO_HOME: u64 = u64::MAX;
 /// `state_handle` and `state_directory_id` when the row does not hold `Grant::AppState`.
 pub const NO_APP_STATE: u64 = u64::MAX;
+/// `apps_handle` and `apps_directory_id` when the row does not hold `Grant::AppInstaller`.
+pub const NO_APPS: u64 = u64::MAX;
 /// Per-input serial lines (`[APP ] input`, `[APP ] focus`, `[INPT] focus`, `[WIN ] moved`).
 /// Set only by `system-test-hooks`. Lifecycle lines are printed either way (decision D5, #218).
 /// Bit 0 (the retired self-test fault key) is reserved.
@@ -116,6 +125,16 @@ impl DesktopLaunchPage {
             None
         } else {
             Some((self.state_handle, self.state_directory_id))
+        }
+    }
+
+    /// `(handle, folder id)` of the apps folder (#447), if the row holds
+    /// `Grant::AppInstaller`.
+    pub const fn apps(&self) -> Option<(u64, u64)> {
+        if self.apps_handle == NO_APPS || self.apps_directory_id == NO_APPS {
+            None
+        } else {
+            Some((self.apps_handle, self.apps_directory_id))
         }
     }
 }
@@ -226,6 +245,8 @@ mod tests {
             home_directory_id: NO_HOME,
             state_handle: NO_APP_STATE,
             state_directory_id: NO_APP_STATE,
+            apps_handle: NO_APPS,
+            apps_directory_id: NO_APPS,
         };
         assert!(!page.input_trace());
         assert!(page.is_opaque_tier());
@@ -255,6 +276,15 @@ mod tests {
             ..page
         };
         assert_eq!(page.app_state(), Some((0x4A, state)));
+        assert_eq!(page.home(), Some((0x48, 0x004D_0000)));
+        assert_eq!(page.apps(), None);
+        // #447: the apps folder has fields of its own, beside home's.
+        let page = DesktopLaunchPage {
+            apps_handle: 0x4B,
+            apps_directory_id: crate::apps::APPS_DIRECTORY_ID,
+            ..page
+        };
+        assert_eq!(page.apps(), Some((0x4B, crate::apps::APPS_DIRECTORY_ID)));
         assert_eq!(page.home(), Some((0x48, 0x004D_0000)));
     }
 }

@@ -199,6 +199,9 @@ pub struct State {
     /// The home directory the file commands and `>` work in (#390), when the shell's row
     /// holds it.
     pub home: Option<Folder>,
+    /// The apps folder `app` installs packages into (#447), when the shell's row holds
+    /// `Grant::AppInstaller`.
+    pub apps: Option<Folder>,
 }
 
 impl State {
@@ -261,6 +264,7 @@ impl<P: Programs> Shell<P> {
                 commands,
                 exit: None,
                 home: None,
+                apps: None,
             },
             programs,
         }

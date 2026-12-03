@@ -9,6 +9,7 @@
 //! - [`editor`]: the multi-line text editor (model, input mapping, view; #413).
 //! - [`chrome`]: [`ChromeStyle`], the look/metrics boundary consumed by the window manager.
 //! - [`cursor`]: the compositor-owned pointer visual.
+//! - [`picker`]: the file picker's window (#458), drawn by the picker service.
 //! - [`shell`]: zones, surface plan, wallpaper, rail and rail interaction.
 //! - [`surface`]: damage accumulation and `Damage` request batching for surface hosts.
 //! - [`reference`]: host-side reference desktop and structural probes.
@@ -26,6 +27,7 @@ pub mod editor;
 pub mod icon;
 pub mod layout;
 pub mod paint;
+pub mod picker;
 pub mod quality;
 pub mod reference;
 pub mod shell;

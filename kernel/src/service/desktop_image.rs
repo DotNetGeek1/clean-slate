@@ -6,8 +6,8 @@
 //! holds `Grant::Console`, a directory only when it holds a directory grant
 //! (`Grant::HomeDirectory`, #390, or `Grant::DocumentsDirectory`, #414), or the Settings
 //! row's state directory read-only for `Grant::SettingsReader` (#473), its own state
-//! directory only when it holds `Grant::AppState` (#464), and the tier of the desktop mode
-//! init runs with.
+//! directory only when it holds `Grant::AppState` (#464), the apps folder only when it holds
+//! `Grant::AppInstaller` (#447), and the tier of the desktop mode init runs with.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -16,7 +16,7 @@ use clean_slate_graphics::{
 };
 use clean_slate_native_abi::desktop::{
     DesktopLaunchPage, LAUNCH_FLAG_CONSOLE_SESSION, LAUNCH_FLAG_INPUT_TRACE, LAUNCH_TIER_Q0,
-    LAUNCH_TIER_Q1, NO_APP_STATE, NO_CONSOLE, NO_HOME,
+    LAUNCH_TIER_Q1, NO_APPS, NO_APP_STATE, NO_CONSOLE, NO_HOME,
 };
 use clean_slate_native_abi::PortParams;
 use clean_slate_service_fixtures::init_bootstrap::DESKTOP_MODE_FRAMEBUFFER;
@@ -25,18 +25,19 @@ use clean_slate_service_fixtures::manifest::{
 };
 pub(crate) use clean_slate_service_fixtures::{
     COMPOSITOR_SERVICE_ID, DESKTOP_SHELL_SERVICE_ID as SHELL_SERVICE_ID, DOCUMENTS_SERVICE_ID,
-    MONITOR_SERVICE_ID, PLAYGROUND_SERVICE_ID, SETTINGS_APPLY_SERVICE_ID, SETTINGS_SERVICE_ID,
-    TERMINAL_SERVICE_ID, TERMINAL_SHELL_SERVICE_ID,
+    FILE_PICKER_SERVICE_ID, MONITOR_SERVICE_ID, PLAYGROUND_SERVICE_ID, SETTINGS_APPLY_SERVICE_ID,
+    SETTINGS_SERVICE_ID, TERMINAL_SERVICE_ID, TERMINAL_SHELL_SERVICE_ID,
 };
 use clean_slate_service_lifecycle::ServiceId;
 
-/// The compositor's service port: one connection per holder, the shell plus the five apps
-/// (playground, terminal, task monitor, Documents and Settings) and the Settings boot instance
-/// (#473), which closes its connection once it has applied the saved choices.
+/// The compositor's service port: one connection per holder. The default desktop can have
+/// eight at once: the shell, the playground, the terminal and the file picker (#458) from boot,
+/// Settings' boot instance (#473) while it applies the saved choices (it closes its
+/// connection after), and the task monitor, Documents and Settings when the rail starts them.
 pub(crate) const COMPOSITOR_PORT_PARAMS: PortParams = PortParams {
     event_depth: CLIENT_EVENT_QUEUE_DEPTH as u16,
     request_depth: SERVER_REQUEST_QUEUE_DEPTH as u16,
-    max_connections: 7,
+    max_connections: 8,
     max_outstanding: MAX_OUTSTANDING_REQUESTS_PER_CLIENT as u16,
     max_connections_per_holder: 1,
 };
@@ -60,6 +61,8 @@ pub(crate) enum DesktopRole {
     /// terminal's shell row, which runs BusyBox unless the row says
     /// `ServiceImage::NativeShell`, so [`Self::for_spec`] picks it from the row, not the id.
     NativeShell,
+    /// The #458 file picker: a graphics client with the home grant, started at boot.
+    FilePicker,
 }
 
 impl DesktopRole {
@@ -73,16 +76,20 @@ impl DesktopRole {
             Self::Documents => DOCUMENTS_SERVICE_ID,
             Self::Settings => SETTINGS_SERVICE_ID,
             Self::NativeShell => TERMINAL_SHELL_SERVICE_ID,
+            Self::FilePicker => FILE_PICKER_SERVICE_ID,
         }
     }
 
     /// The role for a row that names its image: the native shell (#388), whatever its id.
+    /// The file picker (#458) too: the kernel runs its image for the row whose image is
+    /// `FilePicker`, the same rule `file_picker::live_picker` uses to name the picker.
     pub(crate) fn for_spec(spec: &ServiceSpec) -> Option<Self> {
-        matches!(
-            spec.image,
-            clean_slate_service_fixtures::manifest::ServiceImage::NativeShell
-        )
-        .then_some(Self::NativeShell)
+        use clean_slate_service_fixtures::manifest::ServiceImage;
+        match spec.image {
+            ServiceImage::NativeShell => Some(Self::NativeShell),
+            ServiceImage::FilePicker => Some(Self::FilePicker),
+            _ => None,
+        }
     }
 
     pub(crate) const fn for_service(service: ServiceId) -> Option<Self> {
@@ -110,7 +117,8 @@ impl DesktopRole {
             | Self::Monitor
             | Self::Documents
             | Self::Settings
-            | Self::NativeShell => 32,
+            | Self::NativeShell
+            | Self::FilePicker => 32,
         }
     }
 }
@@ -176,6 +184,13 @@ pub(crate) fn launch_page_for(
         Some(id) => Some((grant_directory(pid, id)?, id)),
         None => None,
     };
+    // #447: the apps folder, for the native shell rows' `app` command only.
+    let apps = if spec.grants(Grant::AppInstaller) {
+        let id = clean_slate_native_abi::apps::APPS_DIRECTORY_ID;
+        Some((grant_directory(pid, id)?, id))
+    } else {
+        None
+    };
     // #392: the native shell keeps a plain client's stream across console restarts and ends
     // with a session's.
     let session = if spec.grants(Grant::ConsoleSession) {
@@ -186,15 +201,19 @@ pub(crate) fn launch_page_for(
     Ok(page(
         pid,
         console_handle,
-        directory,
-        state,
+        Folders {
+            directory,
+            state,
+            apps,
+        },
         ROW_TIER.load(Ordering::Relaxed),
         row_flags() | session,
     ))
 }
 
 /// Root `READ | WRITE | DIRECTORY` on the table of directory `id`, the one the row's directory
-/// grant names (`DIRECTORY_GRANTS`) or the row's own state directory (#464): with `DIRECTORY`
+/// grant names (`DIRECTORY_GRANTS`), the row's own state directory (#464) or the apps folder
+/// (#447): with `DIRECTORY`
 /// it covers every file in it, and the named folders inside it (`directory::covers`). A
 /// failed spawn's teardown revokes it with the rest of the holder's records.
 fn grant_directory(pid: u64, id: u64) -> Result<u64, &'static str> {
@@ -221,14 +240,29 @@ fn grant_read_only_directory(pid: u64, id: u64) -> Result<u64, &'static str> {
     .map_err(|_| "desktop row settings reader grant failed")
 }
 
+/// The `(handle, id)` pairs a page carries, each when the row holds its grant.
+#[derive(Clone, Copy, Default)]
+struct Folders {
+    /// The row's directory grant's directory.
+    directory: Option<(u64, u64)>,
+    /// The row's own state directory (#464).
+    state: Option<(u64, u64)>,
+    /// The apps folder (#447).
+    apps: Option<(u64, u64)>,
+}
+
 const fn page(
     pid: u64,
     console_handle: u64,
-    directory: Option<(u64, u64)>,
-    state: Option<(u64, u64)>,
+    folders: Folders,
     tier: u64,
     flags: u64,
 ) -> DesktopLaunchPage {
+    let Folders {
+        directory,
+        state,
+        apps,
+    } = folders;
     DesktopLaunchPage {
         self_pid: pid,
         graphics_resource_id: COMPOSITOR_SERVICE_ID.0 as u64,
@@ -250,6 +284,14 @@ const fn page(
         state_directory_id: match state {
             Some((_, id)) => id,
             None => NO_APP_STATE,
+        },
+        apps_handle: match apps {
+            Some((handle, _)) => handle,
+            None => NO_APPS,
+        },
+        apps_directory_id: match apps {
+            Some((_, id)) => id,
+            None => NO_APPS,
         },
     }
 }
@@ -275,11 +317,20 @@ mod tests {
         assert_eq!(DesktopRole::for_service(ServiceId(0x5400)), None);
         // The terminal's shell row is BusyBox by id; only its row makes it the native shell.
         assert_eq!(DesktopRole::for_service(TERMINAL_SHELL_SERVICE_ID), None);
+        // #458: nor is the file picker's id: only a row whose image is the picker runs it.
+        assert_eq!(DesktopRole::for_service(FILE_PICKER_SERVICE_ID), None);
         use clean_slate_service_fixtures::manifest::{SYSTEM_SHELL_SPEC, TERMINAL_SHELL_SPEC};
         // #392: both shell rows run the native shell unless BusyBox was asked for.
         for spec in [SYSTEM_SHELL_SPEC, TERMINAL_SHELL_SPEC] {
             assert_eq!(DesktopRole::for_spec(&spec), Some(DesktopRole::NativeShell));
         }
+        // #458: the picker's image is chosen by the row's image, as the kernel names the picker.
+        assert_eq!(
+            DesktopRole::for_spec(
+                &clean_slate_service_fixtures::manifest::FILE_PICKER_SERVICE_SPEC
+            ),
+            Some(DesktopRole::FilePicker)
+        );
         // The BusyBox rows exist only with the Linux personality (#441).
         #[cfg(clean_slate_linux)]
         {
@@ -301,14 +352,17 @@ mod tests {
     #[test]
     fn only_a_directory_grant_names_a_directory() {
         use clean_slate_native_abi::directory::{DOCUMENTS_DIRECTORY_ID, HOME_DIRECTORY_ID};
-        let without = page(5, NO_CONSOLE, None, None, LAUNCH_TIER_Q1, 0);
+        let without = page(5, NO_CONSOLE, Folders::default(), LAUNCH_TIER_Q1, 0);
         assert_eq!(without.home(), None);
         assert_eq!(without.app_state(), None);
+        assert_eq!(without.apps(), None);
         let with = page(
             5,
             NO_CONSOLE,
-            Some((0x48, HOME_DIRECTORY_ID)),
-            None,
+            Folders {
+                directory: Some((0x48, HOME_DIRECTORY_ID)),
+                ..Folders::default()
+            },
             LAUNCH_TIER_Q1,
             0,
         );
@@ -317,8 +371,10 @@ mod tests {
         let documents = page(
             5,
             NO_CONSOLE,
-            Some((0x49, DOCUMENTS_DIRECTORY_ID)),
-            None,
+            Folders {
+                directory: Some((0x49, DOCUMENTS_DIRECTORY_ID)),
+                ..Folders::default()
+            },
             LAUNCH_TIER_Q1,
             0,
         );
@@ -362,13 +418,53 @@ mod tests {
         let both = page(
             5,
             NO_CONSOLE,
-            Some((0x49, DOCUMENTS_DIRECTORY_ID)),
-            Some((0x4A, other)),
+            Folders {
+                directory: Some((0x49, DOCUMENTS_DIRECTORY_ID)),
+                state: Some((0x4A, other)),
+                apps: None,
+            },
             LAUNCH_TIER_Q1,
             0,
         );
         assert_eq!(both.home(), Some((0x49, DOCUMENTS_DIRECTORY_ID)));
         assert_eq!(both.app_state(), Some((0x4A, other)));
+    }
+
+    /// #447: the apps folder has page fields of its own, beside home's, and only the native
+    /// shell rows hold the grant that fills them.
+    #[test]
+    fn only_the_installer_grant_names_the_apps_folder() {
+        use clean_slate_native_abi::apps::APPS_DIRECTORY_ID;
+        use clean_slate_native_abi::directory::HOME_DIRECTORY_ID;
+        use clean_slate_service_fixtures::manifest::{
+            DOCUMENTS_SERVICE_SPEC, MONITOR_SERVICE_SPEC, PLAYGROUND_SERVICE_SPEC,
+            SYSTEM_SHELL_SPEC, TERMINAL_SERVICE_SPEC, TERMINAL_SHELL_SPEC,
+        };
+        let shell = page(
+            5,
+            NO_CONSOLE,
+            Folders {
+                directory: Some((0x48, HOME_DIRECTORY_ID)),
+                state: None,
+                apps: Some((0x4B, APPS_DIRECTORY_ID)),
+            },
+            LAUNCH_TIER_Q1,
+            0,
+        );
+        assert_eq!(shell.home(), Some((0x48, HOME_DIRECTORY_ID)));
+        assert_eq!(shell.apps(), Some((0x4B, APPS_DIRECTORY_ID)));
+        assert_eq!(shell.app_state(), None);
+        for spec in [SYSTEM_SHELL_SPEC, TERMINAL_SHELL_SPEC] {
+            assert!(spec.grants(Grant::AppInstaller));
+        }
+        for spec in [
+            DOCUMENTS_SERVICE_SPEC,
+            MONITOR_SERVICE_SPEC,
+            PLAYGROUND_SERVICE_SPEC,
+            TERMINAL_SERVICE_SPEC,
+        ] {
+            assert!(!spec.grants(Grant::AppInstaller), "{:#x}", spec.id.0);
+        }
     }
 
     #[test]

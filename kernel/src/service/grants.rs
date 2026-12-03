@@ -160,10 +160,11 @@ pub(crate) fn apply_bootstrap_grants<A: BootstrapGrantAuthority>(
             | Grant::SystemObserver => {}
             // Checked by syscall 30 (`service::native_spawn`) against the caller's row.
             Grant::NativeSpawn => {}
-            // Written into the desktop launch page (#390, #414, #464, #473).
+            // Written into the desktop launch page (#390, #414, #464, #447, #473).
             Grant::HomeDirectory
             | Grant::DocumentsDirectory
             | Grant::AppState
+            | Grant::AppInstaller
             | Grant::SettingsReader => {}
             // Applied by the Linux launch path while it builds the process.
             Grant::ConsoleInput | Grant::TmpObjects | Grant::NetworkClient => {}
@@ -224,6 +225,7 @@ pub(crate) fn apply_instance_grants<A: InstanceGrantAuthority>(
             | Grant::HomeDirectory
             | Grant::DocumentsDirectory
             | Grant::AppState
+            | Grant::AppInstaller
             | Grant::SettingsReader => Ok(()),
         };
         result.map_err(|message| GrantFailure { grant, message })?;
@@ -691,6 +693,20 @@ mod tests {
         let handles = apply_both(&[Grant::SystemObserver], &mut recorder);
         assert_eq!(handles, BootstrapGrantHandles::default());
         assert_eq!(recorder.calls, [Call::SystemObserver(7)]);
+    }
+
+    /// #447: the installer grant reaches no grant call: its capability on the apps folder is
+    /// minted while the launch page is written, like home's. Both native shell rows hold it.
+    #[test]
+    fn the_installer_grant_is_written_into_the_launch_page_only() {
+        use clean_slate_service_fixtures::manifest::{SYSTEM_SHELL_SPEC, TERMINAL_SHELL_SPEC};
+        let mut recorder = Recorder::default();
+        let handles = apply_both(&[Grant::AppInstaller], &mut recorder);
+        assert!(recorder.calls.is_empty());
+        assert_eq!(handles, BootstrapGrantHandles::default());
+        for spec in [SYSTEM_SHELL_SPEC, TERMINAL_SHELL_SPEC] {
+            assert!(spec.grants(Grant::AppInstaller), "{:#x}", spec.id.0);
+        }
     }
 
     #[test]

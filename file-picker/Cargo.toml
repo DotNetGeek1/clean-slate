@@ -1,0 +1,38 @@
+[package]
+name = "clean-slate-file-picker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "The file picker (#458): the system's window that hands an app one file the person picks"
+build = "build.rs"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "clean-slate-file-picker-userspace"
+path = "src/bin/file-picker.rs"
+required-features = ["userspace"]
+
+[features]
+default = []
+userspace = []
+
+[dependencies]
+clean-slate-capability = { path = "../capability" }
+clean-slate-graphics = { path = "../graphics" }
+clean-slate-native-abi = { path = "../native-abi" }
+clean-slate-raster = { path = "../raster" }
+clean-slate-runtime = { path = "../runtime", features = ["unstable"] }
+# 13 px body and caption text and the 26 px heading; names may be any Latin text.
+clean-slate-ui = { path = "../ui", default-features = false, features = ["font-13", "font-13-bold", "font-26"] }
+
+[build-dependencies]
+clean-slate-sdk-build = { path = "../sdk-build" }
+
+[dev-dependencies]
+clean-slate-runtime = { path = "../runtime", features = ["fake", "unstable"] }
+
+[lints]
+workspace = true

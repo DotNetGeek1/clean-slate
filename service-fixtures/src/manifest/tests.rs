@@ -6,10 +6,10 @@ use crate::init_bootstrap::{DESKTOP_MODE_FRAMEBUFFER, DESKTOP_MODE_VIRTIO_GPU};
 use crate::STORAGE_SERVICE_MODE_PERSISTENCE;
 use crate::{
     AUDIT_SERVICE_ID, COMPOSITOR_SERVICE_ID, CONSOLE_SERVICE_ID, DESKTOP_SHELL_SERVICE_ID,
-    DOCUMENTS_SERVICE_ID, MONITOR_SERVICE_ID, NETWORK_SERVICE_ID, NETWORK_SERVICE_MODE_ACCEPTANCE,
-    PLAYGROUND_SERVICE_ID, SETTINGS_APPLY_SERVICE_ID, SETTINGS_SERVICE_ID, STORAGE_SERVICE_ID,
-    STORAGE_SERVICE_MODE_OBJECT_SERVICE, SYSTEM_SHELL_SERVICE_ID, TERMINAL_SERVICE_ID,
-    TERMINAL_SHELL_SERVICE_ID,
+    DOCUMENTS_SERVICE_ID, FILE_PICKER_SERVICE_ID, MONITOR_SERVICE_ID, NETWORK_SERVICE_ID,
+    NETWORK_SERVICE_MODE_ACCEPTANCE, PLAYGROUND_SERVICE_ID, SETTINGS_APPLY_SERVICE_ID,
+    SETTINGS_SERVICE_ID, STORAGE_SERVICE_ID, STORAGE_SERVICE_MODE_OBJECT_SERVICE,
+    SYSTEM_SHELL_SERVICE_ID, TERMINAL_SERVICE_ID, TERMINAL_SHELL_SERVICE_ID,
 };
 use clean_slate_capability::{HOLDER_SLOT_QUOTA, MAX_SLOT_ALLOWANCE};
 use clean_slate_graphics::limits::MAX_REGISTERED_BUFFERS;
@@ -105,6 +105,7 @@ fn the_native_apps_have_a_heap_and_nothing_else_does() {
             DOCUMENTS_SERVICE_ID,
             SETTINGS_SERVICE_ID,
             SETTINGS_APPLY_SERVICE_ID,
+            FILE_PICKER_SERVICE_ID,
         ]
         .contains(&spec.id);
         if app {
@@ -639,7 +640,7 @@ fn the_terminal_desktop_is_the_desktop_then_the_terminal_shell_and_terminal() {
         .iter()
         .map(|spec| spec.id.0)
         .collect();
-    assert_eq!(ids, [0x5401, 0x5303, 0x5304, 0x5305]);
+    assert_eq!(ids, [0x5401, 0x5303, 0x5306, 0x5304, 0x5305]);
     assert!(find_service(SYSTEM_DESKTOP_MANIFEST, TERMINAL_SERVICE_ID).is_none());
     assert!(find_service(SYSTEM_DESKTOP_MANIFEST, MONITOR_SERVICE_ID).is_none());
     assert!(find_service(SYSTEM_DESKTOP_MANIFEST, DOCUMENTS_SERVICE_ID).is_none());
@@ -735,7 +736,8 @@ fn the_shell_rows_run_the_native_shell_by_default() {
         assert!(!shell.image.is_desktop());
         // #389: the shell starts programs in its console; #391: its system and network
         // commands; #390: its file commands in the home directory; #375: only the
-        // terminal's shell may shut down or restart; #411: `ledger` reads the privacy ledger.
+        // terminal's shell may shut down or restart; #411: `ledger` reads the privacy ledger;
+        // #447: `app` installs, lists and removes packages in the apps folder.
         let mut want = vec![
             Grant::Console,
             console,
@@ -750,6 +752,7 @@ fn the_shell_rows_run_the_native_shell_by_default() {
             Grant::SystemObserver,
             Grant::HomeDirectory,
             Grant::LedgerReader,
+            Grant::AppInstaller,
         ]);
         assert_eq!(shell.grants, want.as_slice());
         assert_eq!(shell.restart, LINUX_SHELL_ROW.restart);
@@ -1515,6 +1518,157 @@ fn the_home_directory_is_for_the_native_shell_and_needs_the_object_service() {
     ));
 }
 
+/// #447: the installer grant is the native shell's alone, needs the object service, sits
+/// beside home's directory grant (it is not one), and only the two native shell rows of the
+/// shipped manifests hold it.
+#[test]
+fn the_installer_grant_is_the_native_shells_and_needs_the_object_service() {
+    assert_eq!(directory_grant_id(Grant::AppInstaller), None);
+    let console = CONSOLE_SERVICE_SPEC;
+    let mut shell = TERMINAL_SHELL_SPEC;
+    shell.grants = &[Grant::Console, Grant::ConsoleSession, Grant::AppInstaller];
+    assert_eq!(
+        validate_manifest(&[STORAGE_SERVICE_SPEC, console, shell]),
+        Ok(())
+    );
+    shell.depends_on = &[CONSOLE_SERVICE_ID];
+    assert_eq!(
+        validate_manifest(&[STORAGE_SERVICE_SPEC, console, shell]),
+        Err(ManifestError::DirectoryWithoutStorageDependency { row: 2 })
+    );
+    for image in [
+        ServiceImage::Storage,
+        ServiceImage::Network,
+        ServiceImage::LinuxShell,
+        ServiceImage::Audit,
+        ServiceImage::Console,
+        ServiceImage::DesktopShell,
+        ServiceImage::Playground,
+        ServiceImage::Terminal,
+        ServiceImage::Monitor,
+        ServiceImage::Documents,
+        ServiceImage::FilePicker,
+        ServiceImage::SpawnProbe,
+    ] {
+        assert!(
+            !grant_supported_by_image(Grant::AppInstaller, image),
+            "{image:?}"
+        );
+    }
+    assert!(grant_supported_by_image(
+        Grant::AppInstaller,
+        ServiceImage::NativeShell
+    ));
+    let manifests: &[&[ServiceSpec]] = &[
+        SYSTEM_MANIFEST,
+        SYSTEM_DESKTOP_MANIFEST,
+        SYSTEM_TERMINAL_DESKTOP_MANIFEST,
+    ];
+    for manifest in manifests {
+        for row in manifest.iter() {
+            let shell =
+                row.id.0 == SYSTEM_SHELL_SERVICE_ID.0 || row.id.0 == TERMINAL_SHELL_SERVICE_ID.0;
+            assert_eq!(
+                row.grants(Grant::AppInstaller),
+                shell && row.image == ServiceImage::NativeShell,
+                "{:#x}",
+                row.id.0
+            );
+        }
+    }
+}
+
+/// #447: no installed app can take a name the system shows for something else: every
+/// program-table name, every row name and process name of the shipped manifests and every
+/// image's process name is reserved (`clean_slate_native_abi::apps::RESERVED_APP_NAMES`).
+#[test]
+fn every_name_the_system_shows_is_reserved_for_apps() {
+    use clean_slate_native_abi::apps::reserved_app_name;
+    let manifests: &[&[ServiceSpec]] = &[
+        SYSTEM_MANIFEST,
+        SYSTEM_DESKTOP_MANIFEST,
+        SYSTEM_TERMINAL_DESKTOP_MANIFEST,
+        #[cfg(feature = "linux-personality")]
+        BUSYBOX_SYSTEM_MANIFEST,
+        #[cfg(feature = "linux-personality")]
+        BUSYBOX_DESKTOP_MANIFEST,
+        #[cfg(feature = "linux-personality")]
+        BUSYBOX_TERMINAL_DESKTOP_MANIFEST,
+    ];
+    // #473: the Settings rows, whichever manifests run them.
+    let settings = [SETTINGS_SERVICE_SPEC, SETTINGS_APPLY_SERVICE_SPEC];
+    for row in manifests
+        .iter()
+        .flat_map(|manifest| manifest.iter())
+        .chain(settings.iter())
+    {
+        for name in [row.name(), row.process_name()] {
+            assert!(reserved_app_name(name.as_bytes()), "{name}");
+        }
+    }
+    for program in crate::native_programs::NATIVE_PROGRAMS {
+        assert!(
+            reserved_app_name(program.name.as_bytes()),
+            "{}",
+            program.name
+        );
+    }
+    // Every image: `position` has no `_` arm, so a new image does not compile until it has a
+    // place in `IMAGES`, and the check below runs on it.
+    const IMAGES: [ServiceImage; 21] = [
+        ServiceImage::Storage,
+        ServiceImage::Network,
+        ServiceImage::ImmediateExit,
+        ServiceImage::M3UserTest,
+        ServiceImage::CrashService,
+        ServiceImage::M6Fixture,
+        ServiceImage::LinuxHello,
+        ServiceImage::LinuxShell,
+        ServiceImage::Compositor,
+        ServiceImage::DesktopShell,
+        ServiceImage::Playground,
+        ServiceImage::Audit,
+        ServiceImage::Console,
+        ServiceImage::Terminal,
+        ServiceImage::NetProbe,
+        ServiceImage::Monitor,
+        ServiceImage::Documents,
+        ServiceImage::SpawnProbe,
+        ServiceImage::NativeShell,
+        ServiceImage::FilePicker,
+        ServiceImage::Settings,
+    ];
+    const fn position(image: ServiceImage) -> usize {
+        match image {
+            ServiceImage::Storage => 0,
+            ServiceImage::Network => 1,
+            ServiceImage::ImmediateExit => 2,
+            ServiceImage::M3UserTest => 3,
+            ServiceImage::CrashService => 4,
+            ServiceImage::M6Fixture => 5,
+            ServiceImage::LinuxHello => 6,
+            ServiceImage::LinuxShell => 7,
+            ServiceImage::Compositor => 8,
+            ServiceImage::DesktopShell => 9,
+            ServiceImage::Playground => 10,
+            ServiceImage::Audit => 11,
+            ServiceImage::Console => 12,
+            ServiceImage::Terminal => 13,
+            ServiceImage::NetProbe => 14,
+            ServiceImage::Monitor => 15,
+            ServiceImage::Documents => 16,
+            ServiceImage::SpawnProbe => 17,
+            ServiceImage::NativeShell => 18,
+            ServiceImage::FilePicker => 19,
+            ServiceImage::Settings => 20,
+        }
+    }
+    for (index, image) in IMAGES.into_iter().enumerate() {
+        assert_eq!(position(image), index, "{image:?}");
+        assert!(reserved_app_name(image.name().as_bytes()), "{image:?}");
+    }
+}
+
 #[test]
 fn the_documents_directory_is_for_graphics_apps_and_needs_the_object_service() {
     use clean_slate_native_abi::directory::{DOCUMENTS_DIRECTORY_ID, HOME_DIRECTORY_ID};
@@ -1789,4 +1943,42 @@ fn a_row_never_stops_while_a_row_left_needs_it() {
     let mut without = rows.clone();
     without[audit] = None;
     assert_eq!(next_to_stop(&without, |_| true), Some(rows.len() - 2));
+}
+
+/// #458: the file picker holds its console line, a graphics connection and home, nothing else;
+/// home is open to it and the native shell, never to a graphics app such as the playground.
+#[test]
+fn the_file_picker_holds_home_and_nothing_else() {
+    assert_eq!(
+        FILE_PICKER_SERVICE_SPEC.grants,
+        &[Grant::Console, Grant::GraphicsAppRole, Grant::HomeDirectory]
+    );
+    assert_eq!(FILE_PICKER_SERVICE_SPEC.image, ServiceImage::FilePicker);
+    assert!(FILE_PICKER_SERVICE_SPEC.image.is_desktop());
+    assert_eq!(
+        find_service(SYSTEM_TERMINAL_DESKTOP_MANIFEST, FILE_PICKER_SERVICE_ID),
+        Some(&FILE_PICKER_SERVICE_SPEC)
+    );
+    assert!(find_service(SYSTEM_DESKTOP_MANIFEST, FILE_PICKER_SERVICE_ID).is_none());
+    for image in [
+        ServiceImage::Playground,
+        ServiceImage::Documents,
+        ServiceImage::Terminal,
+        ServiceImage::DesktopShell,
+    ] {
+        let mut spec = FILE_PICKER_SERVICE_SPEC;
+        spec.image = image;
+        let rows = [STORAGE_SERVICE_SPEC, COMPOSITOR_SERVICE_SPEC, spec];
+        assert_eq!(
+            validate_manifest(&rows),
+            Err(ManifestError::GrantNotSupportedByImage { row: 2 }),
+            "{image:?}"
+        );
+    }
+    let rows = [
+        STORAGE_SERVICE_SPEC,
+        COMPOSITOR_SERVICE_SPEC,
+        FILE_PICKER_SERVICE_SPEC,
+    ];
+    assert_eq!(validate_manifest(&rows), Ok(()));
 }

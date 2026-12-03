@@ -8,6 +8,12 @@
 //! row does not hold, and the kernel checks the refusal is in the audit log. It is told a
 //! program that does not exist is not found. Last it starts a child that never ends and exits:
 //! the kernel must tear that child down with it, and the lane passes there.
+//!
+//! With `m10-spawn-package-self-test` (#446) the storage service starts first and the probe's
+//! row asks for its package steps (`SPAWN_PACKAGE_MANIFEST`): an installed app the program
+//! table does not have starts from the apps folder, one asking for a grant its install
+//! record does not allow is refused (the kernel checks the audit record), and a corrupt and a
+//! truncated package are refused. The boot passes at the probe's done check.
 
 use crate::arch::x86_64::context_switch::restore_task_context;
 use crate::arch::x86_64::interrupt_context::SyscallContext;
@@ -30,7 +36,12 @@ use clean_slate_native_abi::status::STATUS_EINVAL;
 use clean_slate_service_fixtures::spawn_probe::{
     SpawnProbeFailure, SpawnProbeStep, SPAWN_PROBE_CHECK_FAILED, SPAWN_PROBE_CHECK_ORPHAN,
     SPAWN_PROBE_CHECK_REFUSED, SPAWN_PROBE_CHECK_STEP, SPAWN_PROBE_DENIED_GRANTS,
-    SPAWN_PROBE_MANIFEST, SPAWN_PROBE_SERVICE_ID, SPAWN_PROBE_SUBOP_LANE_CHECK,
+    SPAWN_PROBE_SERVICE_ID, SPAWN_PROBE_SUBOP_LANE_CHECK,
+};
+#[cfg(feature = "m10-spawn-package-self-test")]
+use clean_slate_service_fixtures::spawn_probe::{
+    SPAWN_PROBE_CHECK_PACKAGES_DONE, SPAWN_PROBE_CHECK_PACKAGE_DAMAGED,
+    SPAWN_PROBE_CHECK_PACKAGE_REFUSED,
 };
 use clean_slate_service_lifecycle::{ControlRequest, ControlRequestKind, LifecycleMessage};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -42,6 +53,9 @@ static ORPHAN_PID: AtomicU64 = AtomicU64::new(0);
 /// Bit `code` for each step the probe reported.
 static STEPS: AtomicU64 = AtomicU64::new(0);
 static REFUSAL_AUDITED: AtomicBool = AtomicBool::new(false);
+/// #446: damaged packages whose refusal the kernel found audited.
+#[cfg(feature = "m10-spawn-package-self-test")]
+static DAMAGED_AUDITED: AtomicU64 = AtomicU64::new(0);
 
 /// Serves the probe's lane check (`SYSCALL_NR_CAP_GRANT` sub-operation
 /// [`SPAWN_PROBE_SUBOP_LANE_CHECK`]); `false` for any other sub-operation.
@@ -77,6 +91,62 @@ fn lane_check(pid: u64, check: u64, arg: u64) -> u64 {
             ));
             0
         }
+        #[cfg(feature = "m10-spawn-package-self-test")]
+        SPAWN_PROBE_CHECK_PACKAGE_REFUSED => {
+            use clean_slate_native_abi::spawn::app_with_program;
+            use clean_slate_service_fixtures::spawn_probe::{
+                PACKAGE_UNDECLARED_MISSING, PACKAGE_UNDECLARED_PROGRAM,
+            };
+            let package_app = app_with_program(
+                u64::from(SPAWN_PROBE_SERVICE_ID.0),
+                PACKAGE_UNDECLARED_PROGRAM,
+            );
+            if arg != PACKAGE_UNDECLARED_MISSING
+                || !package_refusal_is_audited(pid, arg, package_app)
+            {
+                fatal_kernel_error("[M10.spawn] the refused package has no audit record");
+            }
+            REFUSAL_AUDITED.store(true, Ordering::Relaxed);
+            kernel_log_fmt(format_args!(
+                "[M10.spawn] package refusal audited actor={pid} app={package_app:#x} missing={arg:#x}\n"
+            ));
+            0
+        }
+        #[cfg(feature = "m10-spawn-package-self-test")]
+        SPAWN_PROBE_CHECK_PACKAGE_DAMAGED => {
+            use clean_slate_native_abi::spawn::{app_with_program, package_refusal};
+            let Ok(program) = u16::try_from(arg) else {
+                return STATUS_EINVAL;
+            };
+            let package_app = app_with_program(u64::from(SPAWN_PROBE_SERVICE_ID.0), program);
+            if !package_audit_has(
+                pid,
+                PolicyRefusal::InvalidRequest,
+                package_refusal::PACKAGE,
+                package_app,
+            ) {
+                fatal_kernel_error("[M10.spawn] the refused damaged package has no audit record");
+            }
+            DAMAGED_AUDITED.fetch_add(1, Ordering::Relaxed);
+            kernel_log_fmt(format_args!(
+                "[M10.spawn] damaged package audited actor={pid} app={package_app:#x}\n"
+            ));
+            0
+        }
+        #[cfg(feature = "m10-spawn-package-self-test")]
+        SPAWN_PROBE_CHECK_PACKAGES_DONE => {
+            let every_step = SpawnProbeStep::PACKAGE_STEPS
+                .iter()
+                .fold(0u64, |bits, step| bits | 1 << step.code());
+            if STEPS.load(Ordering::Relaxed) != every_step
+                || !REFUSAL_AUDITED.load(Ordering::Relaxed)
+                || DAMAGED_AUDITED.load(Ordering::Relaxed) != 2
+            {
+                fatal_kernel_error("[M10.spawn] the probe finished before every package step");
+            }
+            kernel_log_fmt(format_args!("[M10.spawn] PASS packages pid={pid}\n"));
+            qemu_exit(QEMU_EXIT_SUCCESS)
+        }
         SPAWN_PROBE_CHECK_ORPHAN => {
             ORPHAN_PID.store(arg, Ordering::Relaxed);
             kernel_log_fmt(format_args!("[M10.spawn] exiting with child pid={arg}\n"));
@@ -109,6 +179,33 @@ fn refusal_is_audited(pid: u64, missing: u64) -> bool {
                 event.actor == HolderId(pid)
                     && event.outcome == AuditOutcome::refused(PolicyRefusal::GrantNotHeld)
                     && u64::from(event.count) == missing
+            })
+    })
+}
+
+/// #446: whether the audit log holds the probe's refused package start: its refusal, with the
+/// grants the install record did not allow as its count and the package's app word as its
+/// handle.
+#[cfg(feature = "m10-spawn-package-self-test")]
+fn package_refusal_is_audited(pid: u64, missing: u64, package_app: u64) -> bool {
+    package_audit_has(pid, PolicyRefusal::GrantNotHeld, missing, package_app)
+}
+
+/// #446: whether the audit log holds a refused package start of `pid`'s: `refusal`, `count`
+/// and the package's app word as its handle.
+#[cfg(feature = "m10-spawn-package-self-test")]
+fn package_audit_has(pid: u64, refusal: PolicyRefusal, count: u64, package_app: u64) -> bool {
+    with_audit_log(|log| {
+        let (Some(oldest), Some(newest)) = (log.oldest_sequence(), log.newest_sequence()) else {
+            return false;
+        };
+        (oldest..=newest)
+            .filter_map(|sequence| log.get(sequence))
+            .any(|event| {
+                event.actor == HolderId(pid)
+                    && event.outcome == AuditOutcome::refused(refusal)
+                    && u64::from(event.count) == count
+                    && event.handle == package_app
             })
     })
 }
@@ -149,11 +246,25 @@ pub(crate) fn start_m10_spawn_self_test(page_allocator: PageAllocator) -> ! {
     }
     let kernel_root = current_root_frame_address();
     install_service_lifecycle_syscall_allocator(page_allocator);
-    let services = [SPAWN_PROBE_SERVICE_ID];
+    // #446: the package boot starts the storage service first, which serves the apps
+    // directory; the probe's row then says which steps it runs.
+    #[cfg(feature = "m10-spawn-package-self-test")]
+    let (manifest, services) = (
+        clean_slate_service_fixtures::spawn_probe::SPAWN_PACKAGE_MANIFEST,
+        [
+            clean_slate_service_fixtures::STORAGE_SERVICE_ID,
+            SPAWN_PROBE_SERVICE_ID,
+        ],
+    );
+    #[cfg(not(feature = "m10-spawn-package-self-test"))]
+    let (manifest, services) = (
+        clean_slate_service_fixtures::spawn_probe::SPAWN_PROBE_MANIFEST,
+        [SPAWN_PROBE_SERVICE_ID],
+    );
     let lifecycle_capability = {
         let controller = unsafe { service_lifecycle_controller_mut() };
         controller.clear();
-        controller.use_scenario_manifest(SPAWN_PROBE_MANIFEST);
+        controller.use_scenario_manifest(manifest);
         controller.configure_launch_context(kernel_root);
         for service in services {
             controller
@@ -168,25 +279,40 @@ pub(crate) fn start_m10_spawn_self_test(page_allocator: PageAllocator) -> ! {
         .as_mut()
         .unwrap_or_else(|| fatal_kernel_error("[M10.spawn] allocator missing"));
     let controller = unsafe { service_lifecycle_controller_mut() };
-    let probe = controller
-        .handle_control_message(
-            allocator,
-            SUPERVISOR_TEST_PID,
-            lifecycle_capability,
-            &LifecycleMessage::ControlRequest(ControlRequest::new(
-                SPAWN_PROBE_SERVICE_ID,
-                ControlRequestKind::Start,
-            ))
-            .encode(),
-        )
-        .unwrap_or_else(|_| fatal_kernel_error("[M10.spawn] probe launch failed"))
-        .event
-        .map(|event| event.instance.pid.0)
-        .unwrap_or_else(|| fatal_kernel_error("[M10.spawn] probe pid missing"));
+    let mut started = 0;
+    for service in services {
+        started = controller
+            .handle_control_message(
+                allocator,
+                SUPERVISOR_TEST_PID,
+                lifecycle_capability,
+                &LifecycleMessage::ControlRequest(ControlRequest::new(
+                    service,
+                    ControlRequestKind::Start,
+                ))
+                .encode(),
+            )
+            .unwrap_or_else(|_| fatal_kernel_error("[M10.spawn] service launch failed"))
+            .event
+            .map(|event| event.instance.pid.0)
+            .unwrap_or_else(|| fatal_kernel_error("[M10.spawn] service pid missing"));
+        if service != SPAWN_PROBE_SERVICE_ID {
+            kernel_log_fmt(format_args!(
+                "[M10.spawn] service {} started pid={started}\n",
+                service.0
+            ));
+        }
+    }
+    // The probe is the last row started.
+    let probe = started;
     PROBE_PID.store(probe, Ordering::Relaxed);
     kernel_log_fmt(format_args!("[M10.spawn] probe started pid={probe}\n"));
 
     initialize_timer();
+    // #446: the storage service's block completion waits use TSC `MonotonicNs` deadlines, and
+    // `m3-entry-self-test` skips calibration inside `initialize_timer`.
+    #[cfg(feature = "m10-spawn-package-self-test")]
+    crate::time::calibration::calibrate_apic_tick();
     let frame_pointer =
         start_current_scheduler_thread().unwrap_or_else(|message| fatal_kernel_error(message));
     unsafe { restore_task_context(frame_pointer) }

@@ -7,6 +7,7 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
+pub mod apps;
 pub mod clock;
 pub mod console;
 pub mod desktop;
@@ -17,6 +18,7 @@ pub mod lifecycle;
 pub mod memory;
 pub mod net;
 pub mod object;
+pub mod picker;
 pub mod power;
 pub mod shared_buffer;
 

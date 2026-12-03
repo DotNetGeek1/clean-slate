@@ -8,8 +8,8 @@
 //! Each row's owner has its own module (#444): the system services (`storage`, `network`,
 //! `console`, `audit`), the serial shell (`system_shell`), the BusyBox rows (`busybox`), and
 //! the desktop rows (`compositor`, `desktop_shell`, `playground`, `terminal`, `monitor`,
-//! `documents`). The row types are in `spec`; the manifests, their queries and their
-//! validation are in `table`. Adding an app is its own module plus a line in each table that
+//! `documents`) and the file picker (`file_picker`, #458). The row types are in `spec`; the
+//! manifests, their queries and their validation are in `table`. Adding an app is its own module plus a line in each table that
 //! runs it. Everything is re-exported here, so callers name `manifest::X` as before.
 
 mod audit;
@@ -20,6 +20,7 @@ mod compositor;
 mod console;
 mod desktop_shell;
 mod documents;
+mod file_picker;
 mod monitor;
 mod network;
 mod playground;
@@ -37,6 +38,7 @@ pub use compositor::*;
 pub use console::*;
 pub use desktop_shell::*;
 pub use documents::*;
+pub use file_picker::*;
 pub use monitor::*;
 pub use network::*;
 pub use playground::*;

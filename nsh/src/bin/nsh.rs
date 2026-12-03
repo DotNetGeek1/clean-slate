@@ -8,8 +8,10 @@
 //! Authority is exactly what its manifest row grants: the kernel console line,
 //! `Console{CONSOLE_CONNECT}` on the console port, its heap budget (#356), the native spawn
 //! grant (#389), with which it starts programs in its console session, and, with
-//! `Grant::HomeDirectory`, the home folder its file commands work in (#390, #509). Home and its
-//! `Documents/` folder are the storage service's, which makes them when it starts.
+//! `Grant::HomeDirectory`, the home folder its file commands work in (#390, #509), and with
+//! `Grant::AppInstaller`, the apps folder `app` installs packages into (#447). Home, its
+//! `Documents/` folder and the apps folder are the storage service's, which makes them when it
+//! starts.
 //!
 //! Lines on the kernel console (`[IPC ] console pid=N: ...`):
 //!
@@ -116,6 +118,7 @@ pub extern "C" fn _start() -> ! {
     };
     let mut shell = Shell::with_programs(boot.self_pid, programs);
     shell.state.home = home;
+    shell.state.apps = boot.apps().map(|(handle, id)| Folder::new(handle, id));
     shell
         .state
         .commands
@@ -124,6 +127,7 @@ pub extern "C" fn _start() -> ! {
         .state
         .commands
         .register(clean_slate_nsh::ledger::LEDGER);
+    shell.state.commands.register(clean_slate_nsh::app::APP);
     let mut stream = stream;
     let end = loop {
         let end = run_session(&mut Kernel, stream, &mut shell);

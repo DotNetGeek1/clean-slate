@@ -183,11 +183,21 @@ const COVERAGE: &[(&str, &str, Coverage)] = &[
     ),
     (
         "capability/object.rs",
+        "object_service_available",
+        NoDecision("#446: the package loader asks whether a storage service is live to read from"),
+    ),
+    (
+        "capability/object.rs",
         "rollback_installed_capability",
         Records,
     ),
     // #509: a folder handle is recorded as a delegation to the caller itself.
     ("capability/object.rs", "mint_folder", Records),
+    // #458: the picker's grant records a `Delegate` and the requester's file access.
+    ("capability/object.rs", "mint_pick", Records),
+    // #458: a file handle's folder is its parent's; the handle's use is authorized and
+    // recorded by `authorize_current_class`, and a ledgered refusal records an access.
+    ("capability/object.rs", "authorize_object_op", Records),
     (
         "capability/process_control.rs",
         "target_for_denied_log",

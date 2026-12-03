@@ -11,6 +11,8 @@ use clean_slate_network::fixture::{DNS_SERVER_PORT, PEER_IPV4};
 use clean_slate_network::ipv4::Ipv4Header;
 use clean_slate_network::tcp::{parse_tcp_segment, TcpFlags};
 
+use crate::m7_fixture::parse_dns_qname;
+
 const UDP_HEADER_BYTES: usize = 8;
 const DNS_HEADER_BYTES: usize = 12;
 
@@ -24,6 +26,10 @@ pub struct GuestValues {
     pub tcp_syns: Vec<(u16, u32)>,
     /// `(source port, query ID)` of each distinct DNS query the guest sent to the fixture.
     pub dns_queries: Vec<(u16, u16)>,
+    /// #478: every distinct IPv4 destination address the guest sent a packet to.
+    pub ipv4_destinations: Vec<[u8; 4]>,
+    /// #478: every distinct name the guest's DNS queries to the fixture asked for.
+    pub dns_names: Vec<String>,
 }
 
 impl GuestValues {
@@ -39,6 +45,7 @@ impl GuestValues {
         let Ok((ip, ip_payload)) = Ipv4Header::parse(l3) else {
             return;
         };
+        push_distinct(&mut self.ipv4_destinations, ip.dst.0);
         if ip.protocol == IpProtocol::TCP {
             let Ok((seg, _)) = parse_tcp_segment(ip.src, ip.dst, ip_payload) else {
                 return;
@@ -60,6 +67,11 @@ impl GuestValues {
                 &mut self.dns_queries,
                 (src_port, u16::from_be_bytes([dns[0], dns[1]])),
             );
+            if let Some((name, _)) = parse_dns_qname(dns, DNS_HEADER_BYTES) {
+                if !name.is_empty() {
+                    push_distinct(&mut self.dns_names, name);
+                }
+            }
         }
     }
 
@@ -239,13 +251,19 @@ mod tests {
     }
 
     fn dns_query(port: u16, id: u16) -> Vec<u8> {
+        named_dns_query(port, id, &[])
+    }
+
+    /// A query for `question` (its encoded name, type and class; empty for none).
+    fn named_dns_query(port: u16, id: u16, question: &[u8]) -> Vec<u8> {
         let mut udp = Vec::new();
         udp.extend(port.to_be_bytes());
         udp.extend(DNS_SERVER_PORT.to_be_bytes());
-        udp.extend(((UDP_HEADER_BYTES + DNS_HEADER_BYTES) as u16).to_be_bytes());
+        udp.extend(((UDP_HEADER_BYTES + DNS_HEADER_BYTES + question.len()) as u16).to_be_bytes());
         udp.extend([0, 0]);
         udp.extend(id.to_be_bytes());
         udp.extend([0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]);
+        udp.extend(question);
         let mut frame = vec![0u8; EthernetHeader::LEN + 20 + udp.len()];
         let ip_off = ETH.write(&mut frame).unwrap();
         let ip = Ipv4Header {
@@ -271,6 +289,7 @@ mod tests {
             frames: (tcp_syns.len() + dns_queries.len()) as u32,
             tcp_syns: tcp_syns.to_vec(),
             dns_queries: dns_queries.to_vec(),
+            ..GuestValues::default()
         }
     }
 
@@ -461,6 +480,21 @@ mod tests {
             [(51_000, 0xabcd_0001), (52_000, 0xabcd_0002)]
         );
         assert_eq!(values.dns_queries, [(53_000, 0x1234), (54_000, 0x5678)]);
+        assert_eq!(values.ipv4_destinations, [PEER_IPV4.0]);
+        assert!(
+            values.dns_names.is_empty(),
+            "the test queries carry no name"
+        );
+    }
+
+    #[test]
+    fn observe_records_the_names_queried_once_each() {
+        let mut values = GuestValues::default();
+        let question = b"\x07example\x03com\x00\x00\x01\x00\x01";
+        values.observe(&named_dns_query(53_000, 1, question));
+        values.observe(&named_dns_query(53_001, 2, question));
+        assert_eq!(values.dns_names, ["example.com"]);
+        assert_eq!(values.dns_queries.len(), 2);
     }
 
     #[test]

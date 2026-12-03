@@ -55,11 +55,11 @@ const _: () = assert!(HEADER_BYTES + BODY_BYTES == FRAME_BYTES);
 const _: () = assert!(16 + DAMAGE_RECTS_PER_FRAME * 8 <= 64);
 const _: () = assert!(16 + REGION_RECTS_PER_FRAME * 16 == 64);
 const _: () = assert!(13 + MAX_TITLE_BYTES <= 64);
-const _: () = assert!(Features::KNOWN == 0x1FF);
+const _: () = assert!(Features::KNOWN == 0x3FF);
 
 #[test]
 fn feature_bits_are_distinct_powers_of_two_and_or_to_known() {
-    const BITS: [u64; 9] = [
+    const BITS: [u64; 10] = [
         Features::TEXT_INPUT,
         Features::PRESENTATION_DETAIL,
         Features::RELATIVE_POINTER,
@@ -69,6 +69,7 @@ fn feature_bits_are_distinct_powers_of_two_and_or_to_known() {
         Features::WINDOW_LIST,
         Features::OUTPUT_EVENTS,
         Features::CLIPBOARD,
+        Features::FILE_PICKER,
     ];
     for bit in BITS {
         assert_ne!(bit, 0);
@@ -1053,6 +1054,12 @@ fn canonical_request_for_opcode(op: u16) -> [u8; FRAME_BYTES] {
             width: 1280,
             height: 800,
         },
+        OP_PICKER_OPEN => Request::PickerOpen {
+            mode: picker::PickMode::Open,
+        },
+        OP_PICKER_DONE => Request::PickerDone {
+            outcome: picker::PickOutcome::Cancelled,
+        },
         _ => panic!("opcode"),
     };
     req.encode(TAG).unwrap()
@@ -1206,6 +1213,13 @@ fn canonical_event_for_opcode(op: u16) -> [u8; FRAME_BYTES] {
                 flags: crate::mode::ModeFlags::CURRENT,
             },
         },
+        OP_PICKER_BEGIN => Event::PickerBegin {
+            mode: picker::PickMode::Save,
+        },
+        OP_PICKER_RESULT => Event::PickerResult {
+            outcome: picker::PickOutcome::Busy,
+        },
+        OP_PICKER_CANCEL => Event::PickerCancel,
         _ => panic!("opcode"),
     };
     ev.encode(0).unwrap()

@@ -785,7 +785,7 @@ pub(crate) fn launch_builtin_service(
         }
         #[cfg(clean_slate_userspace_selftest = "m10-spawn")]
         BuiltinServiceImage::SpawnProbePayload => {
-            launch_spawn_probe(allocator, kernel_stack_top, scheduler_slot)
+            launch_spawn_probe(allocator, kernel_stack_top, scheduler_slot, context)
         }
         #[cfg(clean_slate_desktop)]
         BuiltinServiceImage::Desktop(role) => {
@@ -1447,9 +1447,9 @@ fn launch_console_userspace_service(
     clean_slate_userspace_selftest = "m10-storage",
     clean_slate_userspace_selftest = "m10-net"
 ))]
-struct BootstrapPageImage {
-    bytes: &'static [u8],
-    segments: &'static [crate::mm::image_loader::EmbeddedSegment],
+struct BootstrapPageImage<'a> {
+    bytes: &'a [u8],
+    segments: &'a [crate::mm::image_loader::EmbeddedSegment],
     entry_offset: u64,
     stack_pages: u64,
     bootstrap_address: u64,
@@ -1468,7 +1468,7 @@ fn launch_bootstrap_page_image<B: Copy>(
     allocator: &mut PageAllocator,
     kernel_stack_top: u64,
     scheduler_slot: usize,
-    image: &BootstrapPageImage,
+    image: &BootstrapPageImage<'_>,
     bootstrap_for: impl FnOnce(u64) -> Result<B, &'static str>,
 ) -> Result<SpawnedServiceInstance, &'static str> {
     use crate::arch::x86_64::context_switch::build_userspace_entry_frame;
@@ -1623,11 +1623,14 @@ fn launch_spawn_probe(
     allocator: &mut PageAllocator,
     kernel_stack_top: u64,
     scheduler_slot: usize,
+    context: LaunchContext,
 ) -> Result<SpawnedServiceInstance, &'static str> {
     use clean_slate_service_fixtures::spawn_probe::{
         SpawnProbeBootstrap, SPAWN_PROBE_BOOTSTRAP_ADDRESS,
     };
 
+    // #446: the row's mode picks the program-table steps or the installed-package steps.
+    let mode = context.spec.map_or(0, |spec| spec.mode);
     launch_bootstrap_page_image(
         allocator,
         kernel_stack_top,
@@ -1646,6 +1649,7 @@ fn launch_spawn_probe(
             Ok(SpawnProbeBootstrap {
                 self_pid: pid,
                 console_handle,
+                mode,
             })
         },
     )
@@ -1692,6 +1696,63 @@ pub(crate) fn launch_program(
             segments,
             entry_offset,
             stack_pages: program.stack_pages,
+            bootstrap_address: PROGRAM_LAUNCH_PAGE_ADDRESS,
+        },
+        launch_page_for,
+    )
+}
+
+/// #446: launches an installed package's program, which `package_launch::check_entry` has
+/// checked, the way [`launch_program`] launches a program-table image: the same address, the
+/// same launch page, its stack above it. `segments` are the plan's, bounded by the package
+/// format's segment limit.
+#[cfg(clean_slate_native_spawn)]
+#[inline(never)]
+pub(crate) fn launch_package_program(
+    allocator: &mut PageAllocator,
+    kernel_stack_top: u64,
+    scheduler_slot: usize,
+    plan: &crate::service::package_launch::PackagePlan<'_>,
+    launch_page_for: impl FnOnce(
+        u64,
+    ) -> Result<
+        clean_slate_native_abi::spawn::ProgramLaunchPage,
+        &'static str,
+    >,
+) -> Result<SpawnedServiceInstance, &'static str> {
+    use crate::mm::image_loader::EmbeddedSegment;
+    use crate::service::package_launch::PROGRAM_LOAD_BASE;
+    use clean_slate_native_abi::spawn::PROGRAM_LAUNCH_PAGE_ADDRESS;
+    use clean_slate_package::MAX_SEGMENTS;
+
+    const { assert!(PROGRAM_LOAD_BASE == SERVICE_USER_CODE_ADDRESS) };
+    let planned = plan.segments();
+    let mut segments = [EmbeddedSegment {
+        offset_from_base: 0,
+        filesz: 0,
+        memsz: 0,
+        file_offset: 0,
+        flags: 0,
+    }; MAX_SEGMENTS];
+    let count = planned.len().min(MAX_SEGMENTS);
+    for (out, segment) in segments.iter_mut().zip(&planned[..count]) {
+        *out = EmbeddedSegment {
+            offset_from_base: segment.offset_from_base,
+            filesz: segment.filesz,
+            memsz: segment.memsz,
+            file_offset: segment.file_offset,
+            flags: segment.flags,
+        };
+    }
+    launch_bootstrap_page_image(
+        allocator,
+        kernel_stack_top,
+        scheduler_slot,
+        &BootstrapPageImage {
+            bytes: plan.image,
+            segments: &segments[..count],
+            entry_offset: plan.entry_offset,
+            stack_pages: plan.stack_pages,
             bootstrap_address: PROGRAM_LAUNCH_PAGE_ADDRESS,
         },
         launch_page_for,
@@ -2180,6 +2241,7 @@ mod desktop_images {
     include!(concat!(env!("OUT_DIR"), "/documents_userspace_entry.rs"));
     include!(concat!(env!("OUT_DIR"), "/settings_userspace_entry.rs"));
     include!(concat!(env!("OUT_DIR"), "/nsh_userspace_entry.rs"));
+    include!(concat!(env!("OUT_DIR"), "/file_picker_userspace_entry.rs"));
 
     pub(super) const COMPOSITOR_USERSPACE_IMAGE: &[u8] =
         include_bytes!(concat!(env!("OUT_DIR"), "/compositor_userspace.bin"));
@@ -2197,6 +2259,8 @@ mod desktop_images {
         include_bytes!(concat!(env!("OUT_DIR"), "/settings_userspace.bin"));
     pub(super) const NSH_USERSPACE_IMAGE: &[u8] =
         include_bytes!(concat!(env!("OUT_DIR"), "/nsh_userspace.bin"));
+    pub(super) const FILE_PICKER_USERSPACE_IMAGE: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/file_picker_userspace.bin"));
 }
 
 /// One embedded #118 desktop image and its fixed user layout.
@@ -2289,6 +2353,15 @@ impl DesktopImage {
                 mapped_code_pages: NSH_USERSPACE_MAPPED_CODE_PAGES,
                 stack_pages: role.stack_pages(),
             },
+            DesktopRole::FilePicker => Self {
+                bytes: FILE_PICKER_USERSPACE_IMAGE,
+                segments: &FILE_PICKER_USERSPACE_SEGMENTS,
+                image_base: FILE_PICKER_USERSPACE_IMAGE_BASE,
+                relocated_base: FILE_PICKER_USERSPACE_RELOCATED_BASE,
+                entry_offset: FILE_PICKER_USERSPACE_ENTRY_OFFSET,
+                mapped_code_pages: FILE_PICKER_USERSPACE_MAPPED_CODE_PAGES,
+                stack_pages: role.stack_pages(),
+            },
         }
     }
 
@@ -2313,6 +2386,7 @@ const _: () = {
         DesktopRole::Documents,
         DesktopRole::Settings,
         DesktopRole::NativeShell,
+        DesktopRole::FilePicker,
     ];
     let mut index = 0;
     while index < roles.len() {

@@ -15,6 +15,8 @@
 //! - [`system`]: `date`, `uptime`, `apps`, `start`, `ps`, `mem`, `resolve`, `fetch` and
 //!   `listen` (#391).
 //! - [`ledger`] (#411): `ledger`, what the privacy ledger says each app touched.
+//! - [`app`] (#447): `app install`, `app list` and `app remove`, native app packages in the
+//!   apps folder.
 //! - [`session`]: the console session loop: prompt, read a line, run it, until `exit` or the
 //!   end of input.
 //!
@@ -27,6 +29,7 @@
 
 extern crate alloc;
 
+pub mod app;
 pub mod builtins;
 pub mod files;
 pub mod ledger;
@@ -43,6 +46,8 @@ mod system_tests;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+mod app_tests;
 #[cfg(test)]
 mod files_tests;
 #[cfg(test)]

@@ -363,10 +363,10 @@ fn pastes_survive_a_reboot_and_a_version_1_index_still_opens() {
 }
 
 /// #478: an index of version 2 (#507: paste blocks, no program names, header bytes 48..64
-/// zero) at the chain's head opens as it is, pastes included, and is rewritten whole as
-/// version 3, which then carries program names and the unfiled count.
+/// zero) at the chain's head opens as it is, pastes included, and is rewritten whole in the
+/// current version, which carries program names and the unfiled count.
 #[test]
-fn a_version_2_index_opens_with_its_pastes_and_is_rewritten_as_version_3() {
+fn a_version_2_index_opens_with_its_pastes_and_is_rewritten_in_the_current_version() {
     use crate::ledger::tests::{denied_use, paste, DOCUMENTS, TERMINAL};
     use clean_slate_capability::{CapabilityError, ResourceClass};
     let mut sys = store_kernel();
@@ -400,4 +400,208 @@ fn a_version_2_index_opens_with_its_pastes_and_is_rewritten_as_version_3() {
     assert_eq!(boot3.index.app(hostile).unwrap().program_name(), b"hostile");
     let pastes = boot3.index.app(TERMINAL).unwrap().pastes();
     assert!(pastes.iter().any(|p| (p.source, p.bytes) == (hostile, 7)));
+}
+
+/// Sets the version in the index's header on disk, leaving the rest as it is.
+fn set_version(sys: &mut FakeKernel, version: u64) {
+    let entry = DIRECTORY.open(sys, LEDGER_INDEX_NAME).unwrap();
+    entry
+        .object
+        .write_at(sys, 8, &version.to_le_bytes())
+        .unwrap();
+}
+
+/// Names slot `slot`'s program `name` on disk, as an earlier image's index would.
+fn rename_on_disk(sys: &mut FakeKernel, slot: usize, name: &[u8]) {
+    let entry = DIRECTORY.open(sys, LEDGER_INDEX_NAME).unwrap();
+    let mut head = [0u8; 40];
+    head[0] = name.len() as u8;
+    head[8..8 + name.len()].copy_from_slice(name);
+    let at = block_offset(slot, LEDGER_INDEX_VERSION) + 88;
+    entry.object.write_at(sys, at, &head).unwrap();
+}
+
+/// #525: a version 3 index (program names, no closed summaries) opens as it is and is
+/// rewritten as version 4. A program number an earlier image named otherwise has its summary
+/// closed, and the closed summary is kept across a reboot beside the live one. A version 3
+/// index holding a closed summary is not one that version wrote: it is rebuilt from the chain,
+/// which files the number's activity under the name the table gives it now.
+#[test]
+fn a_version_3_index_opens_and_a_closed_summary_survives_a_reboot() {
+    use clean_slate_native_abi::spawn::app_with_program;
+    let hostile = app_with_program(SHELL, 2);
+    let mut sys = store_kernel();
+    let mut boot1 = Service::boot(&mut sys);
+    boot1.drain(&mut sys, &[net_refusal(hostile, tcp(9, 1), 5)], true);
+    set_version(&mut sys, crate::ledger::LEDGER_INDEX_VERSION_3);
+    let boot2 = Service::boot(&mut sys);
+    assert_eq!(boot2.source, LedgerSource::Index);
+    assert_eq!(boot2.index.app(hostile).unwrap().program_name(), b"hostile");
+    assert_eq!(index_version(&mut sys), LEDGER_INDEX_VERSION);
+
+    // The index as an image whose table named program 2 `a` left it: at open, the summary is
+    // closed, as the table names the number `hostile` now.
+    rename_on_disk(&mut sys, 0, b"a");
+    let mut boot3 = Service::boot(&mut sys);
+    assert_eq!(boot3.source, LedgerSource::Index);
+    assert!(boot3.index.app(hostile).is_none(), "no live summary yet");
+    let [closed] = boot3.index.apps() else {
+        panic!("{:?}", boot3.index.apps())
+    };
+    assert!(closed.is_closed());
+    assert_eq!(closed.program_name(), b"a");
+    boot3.drain(&mut sys, &[net_refusal(hostile, tcp(9, 2), 6)], true);
+    let boot4 = Service::boot(&mut sys);
+    assert_eq!(boot4.source, LedgerSource::Index);
+    let live = boot4.index.app(hostile).unwrap();
+    assert_eq!(live.program_name(), b"hostile");
+    assert_eq!(live.refusals()[0].target, tcp(9, 2).encode());
+    let closed = boot4.index.apps().iter().find(|s| s.is_closed()).unwrap();
+    assert_eq!((closed.app, closed.program_name()), (hostile, &b"a"[..]));
+    assert_eq!(closed.refusals()[0].target, tcp(9, 1).encode());
+
+    set_version(&mut sys, crate::ledger::LEDGER_INDEX_VERSION_3);
+    let boot5 = Service::boot(&mut sys);
+    assert!(
+        matches!(boot5.source, LedgerSource::Rebuilt(_)),
+        "{:?}",
+        boot5.source
+    );
+    assert!(boot5.index.apps().iter().all(|s| !s.is_closed()));
+    assert_eq!(boot5.index.app(hostile).unwrap().refusals().len(), 2);
+}
+
+/// #525 review M-1, end to end through the index on disk: in an earlier image program N was
+/// `a` and pasted into the terminal; in this one N is `hostile`. The terminal's paste entry
+/// from `a` stays apart, named `a` and closed; `hostile`'s pastes start an entry of their own.
+#[test]
+fn pastes_from_a_renamed_program_stay_under_the_name_that_made_them() {
+    use crate::ledger::name_tag;
+    use crate::ledger::tests::{paste, TERMINAL};
+    use clean_slate_native_abi::spawn::app_with_program;
+    let program = app_with_program(SHELL, 2);
+    let mut sys = store_kernel();
+    let mut boot1 = Service::boot(&mut sys);
+    boot1.drain(
+        &mut sys,
+        &[
+            net_refusal(program, tcp(9, 1), 5),
+            paste(program, TERMINAL, 10, 6),
+        ],
+        true,
+    );
+    let slot_of = |index: &LedgerIndex, app: u64| {
+        index
+            .apps()
+            .iter()
+            .position(|summary| summary.app == app)
+            .unwrap()
+    };
+    let (source_slot, terminal_slot) = (
+        slot_of(&boot1.index, program),
+        slot_of(&boot1.index, TERMINAL),
+    );
+    // As the earlier image wrote it: N's summary named `a`, the paste entry's source `a`.
+    rename_on_disk(&mut sys, source_slot, b"a");
+    let entry = DIRECTORY.open(&mut sys, LEDGER_INDEX_NAME).unwrap();
+    let at = block_offset(terminal_slot, LEDGER_INDEX_VERSION)
+        + (LEDGER_APP_BLOCK_BYTES + 32 + 24) as u64;
+    entry
+        .object
+        .write_at(&mut sys, at, &name_tag(b"a").to_le_bytes())
+        .unwrap();
+
+    let mut boot2 = Service::boot(&mut sys);
+    assert_eq!(boot2.source, LedgerSource::Index);
+    boot2.drain(&mut sys, &[paste(program, TERMINAL, 3, 7)], true);
+    let boot3 = Service::boot(&mut sys);
+    assert_eq!(boot3.source, LedgerSource::Index);
+    let pastes = boot3.index.app(TERMINAL).unwrap().pastes();
+    let [old, new] = pastes else {
+        panic!("{pastes:?}")
+    };
+    assert_eq!(
+        (old.source, old.bytes, old.is_closed()),
+        (program, 10, true)
+    );
+    assert_eq!(
+        (new.source, new.bytes, new.is_closed()),
+        (program, 3, false)
+    );
+    assert!(old.row().closed && !new.row().closed);
+    let closed = boot3.index.apps().iter().find(|s| s.is_closed()).unwrap();
+    assert_eq!((closed.app, closed.program_name()), (program, &b"a"[..]));
+}
+
+/// #525: a version 3 index's paste entries kept no source name; they take the name the table
+/// gives their source at open, so a program's later pastes add to them.
+#[test]
+fn a_version_3_indexs_pastes_take_the_tables_names() {
+    use crate::ledger::tests::{paste, TERMINAL};
+    use clean_slate_native_abi::spawn::app_with_program;
+    let program = app_with_program(SHELL, 2);
+    let mut sys = store_kernel();
+    let mut boot1 = Service::boot(&mut sys);
+    boot1.drain(&mut sys, &[paste(program, TERMINAL, 10, 6)], true);
+    let [terminal] = boot1.index.apps() else {
+        panic!("{:?}", boot1.index.apps())
+    };
+    assert_eq!(terminal.app, TERMINAL);
+    set_version(&mut sys, crate::ledger::LEDGER_INDEX_VERSION_3);
+    let entry = DIRECTORY.open(&mut sys, LEDGER_INDEX_NAME).unwrap();
+    let at = block_offset(0, LEDGER_INDEX_VERSION) + (LEDGER_APP_BLOCK_BYTES + 32 + 24) as u64;
+    entry.object.write_at(&mut sys, at, &[0u8; 8]).unwrap();
+    let mut boot2 = Service::boot(&mut sys);
+    assert_eq!(boot2.source, LedgerSource::Index);
+    assert!(!boot2.index.app(TERMINAL).unwrap().pastes()[0].is_closed());
+    boot2.drain(&mut sys, &[paste(program, TERMINAL, 3, 7)], true);
+    let [pasted] = boot2.index.app(TERMINAL).unwrap().pastes() else {
+        panic!()
+    };
+    assert_eq!((pasted.count, pasted.bytes), (2, 13));
+}
+
+/// #525 review NIT-1: a version 3 index whose summary of a paste's source keeps a name the
+/// program table no longer gives names that source's old paste entries with the stored name,
+/// not the table's: the pastes stay `a`'s, closed.
+#[test]
+fn a_version_3_indexs_pastes_take_their_sources_stored_name() {
+    use crate::ledger::name_tag;
+    use crate::ledger::tests::{paste, TERMINAL};
+    use clean_slate_native_abi::spawn::app_with_program;
+    let program = app_with_program(SHELL, 2);
+    let mut sys = store_kernel();
+    let mut boot1 = Service::boot(&mut sys);
+    boot1.drain(
+        &mut sys,
+        &[
+            net_refusal(program, tcp(9, 1), 5),
+            paste(program, TERMINAL, 10, 6),
+        ],
+        true,
+    );
+    let slot_of = |app: u64| {
+        boot1
+            .index
+            .apps()
+            .iter()
+            .position(|summary| summary.app == app)
+            .unwrap()
+    };
+    let (source_slot, terminal_slot) = (slot_of(program), slot_of(TERMINAL));
+    set_version(&mut sys, crate::ledger::LEDGER_INDEX_VERSION_3);
+    rename_on_disk(&mut sys, source_slot, b"a");
+    let entry = DIRECTORY.open(&mut sys, LEDGER_INDEX_NAME).unwrap();
+    let at = block_offset(terminal_slot, LEDGER_INDEX_VERSION)
+        + (LEDGER_APP_BLOCK_BYTES + 32 + 24) as u64;
+    entry.object.write_at(&mut sys, at, &[0u8; 8]).unwrap();
+    let boot2 = Service::boot(&mut sys);
+    assert_eq!(boot2.source, LedgerSource::Index);
+    let [pasted] = boot2.index.app(TERMINAL).unwrap().pastes() else {
+        panic!()
+    };
+    assert_eq!(pasted.source_name, name_tag(b"a"));
+    assert!(pasted.is_closed());
+    let closed = boot2.index.apps().iter().find(|s| s.is_closed()).unwrap();
+    assert_eq!((closed.app, closed.program_name()), (program, &b"a"[..]));
 }

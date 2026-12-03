@@ -21,6 +21,8 @@ use super::{capability_space_mut, current_holder, with_capability_space};
 
 pub(crate) const DELEGATE_OP_DELEGATE: u64 = 1;
 pub(crate) const DELEGATE_OP_LIST: u64 = 2;
+// #458: apps list their capabilities to check a picked handle by this number.
+const _: () = assert!(DELEGATE_OP_LIST == clean_slate_native_abi::picker::CAPABILITY_LIST_OP);
 /// M6.5 self-test only: returns encoded child handle or 0 until owner delegation completes.
 #[cfg(feature = "m6-delegation-self-test")]
 pub(crate) const DELEGATE_OP_POLL_CHILD: u64 = 3;

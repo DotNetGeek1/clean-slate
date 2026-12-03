@@ -190,6 +190,19 @@ name = "clean-slate-elf"
 version = "0.0.1"
 
 [[package]]
+name = "clean-slate-file-picker"
+version = "0.0.1"
+dependencies = [
+ "clean-slate-capability",
+ "clean-slate-graphics",
+ "clean-slate-native-abi",
+ "clean-slate-raster",
+ "clean-slate-runtime",
+ "clean-slate-sdk-build",
+ "clean-slate-ui",
+]
+
+[[package]]
 name = "clean-slate-graphics"
 version = "0.0.1"
 
@@ -213,6 +226,7 @@ dependencies = [
  "clean-slate-linux-abi",
  "clean-slate-native-abi",
  "clean-slate-network",
+ "clean-slate-package",
  "clean-slate-port",
  "clean-slate-raster",
  "clean-slate-rootfs",
@@ -220,6 +234,7 @@ dependencies = [
  "clean-slate-service-fixtures",
  "clean-slate-service-lifecycle",
  "clean-slate-store",
+ "sha2",
  "uefi",
  "uefi-raw",
  "x86_64",
@@ -297,6 +312,7 @@ version = "0.0.1"
 dependencies = [
  "clean-slate-capability",
  "clean-slate-native-abi",
+ "clean-slate-package",
  "clean-slate-runtime",
 ]
 
@@ -1544,6 +1560,7 @@ dependencies = [
  "clean-slate-desktop-shell",
  "clean-slate-documents",
  "clean-slate-graphics",
+ "clean-slate-hostile",
  "clean-slate-monitor",
  "clean-slate-native-abi",
  "clean-slate-network",

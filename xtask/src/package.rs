@@ -26,6 +26,7 @@ use crate::{build_native_userspace_bin, cargo_target_dir, XtaskError};
 const SERVICE_USER_CODE_ADDRESS: u64 = 0x0000_4000_0000_0000;
 
 /// One app `cargo xtask package` can build.
+#[derive(Clone, Copy)]
 struct PackagedApp {
     /// The package's name, and what the command line names.
     name: &'static str,
@@ -113,6 +114,29 @@ fn parse_args(args: &[OsString]) -> Result<(&'static PackagedApp, Option<PathBuf
         .find(|app| name.to_str() == Some(app.name))
         .ok_or_else(usage)?;
     Ok((app, out))
+}
+
+/// #446: a package of the `hello` program under another `name`, asking for `grants`: what the
+/// `m10-spawn` lane installs on its data disk as apps the program table does not have.
+pub(crate) fn hello_package_named(
+    name: &'static str,
+    grants: &'static [GrantId],
+) -> Result<Vec<u8>, XtaskError> {
+    let hello = &APPS[0];
+    build_native_userspace_bin(hello.cargo_package, hello.bin)?;
+    let elf_path = cargo_target_dir()
+        .join("x86_64-unknown-none")
+        .join("release")
+        .join(hello.bin);
+    let elf = fs::read(&elf_path).map_err(|error| {
+        XtaskError::Validation(format!("reading {}: {error}", elf_path.display()))
+    })?;
+    let app = PackagedApp {
+        name,
+        grants,
+        ..*hello
+    };
+    package_elf(&app, &elf).map_err(XtaskError::Validation)
 }
 
 /// The package of `app` from its linked ELF.
