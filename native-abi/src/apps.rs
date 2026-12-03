@@ -580,8 +580,12 @@ impl InstallRecord {
 /// record it removed. The kernel takes it only for a request through the apps folder's
 /// capability (`Grant::AppInstaller`), a write of that file (install) or a removal from the
 /// folder (remove); it decodes the bytes itself ([`InstallRecord::decode`], and the name must
-/// not be reserved) and writes [`app_audit_words`] into the audit log as `PersistentObject`
-/// access records charged to the client, with the app it attested at submit.
+/// not be reserved; an install must be version 2, [`INSTALL_RECORD_VERSION`]), requires them to
+/// be the bytes the request carried when it carried them itself, takes one report per request,
+/// and writes [`app_audit_words`] into the audit log as `PersistentObject` access records
+/// charged to the client, with the app it attested at submit, in a ring lane of their own
+/// (`AUDIT_FLAG_INSTALL`). The storage service refuses every change to a `NAME.app` file it
+/// could not report this way (`clean_slate_store::access::apps_folder_rule`).
 pub const OBJECT_SUBOP_RECORD_APP: u64 = 9;
 /// [`OBJECT_SUBOP_RECORD_APP`]'s `r8`: the request wrote a whole install record.
 pub const APP_RECORD_INSTALLED: u64 = 0;

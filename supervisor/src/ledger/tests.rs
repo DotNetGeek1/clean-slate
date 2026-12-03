@@ -972,19 +972,20 @@ pub(crate) fn app_records(
     words[..count]
         .iter()
         .map(|&(phase, resource, detail, count)| {
-            bytes_of(
-                &AccessRecord::new(
-                    HolderId(actor),
-                    row,
-                    ResourceClass::PersistentObject,
-                    resource,
-                    Rights::WRITE,
-                    phase,
-                )
-                .with_detail(detail)
-                .with_count(count)
-                .into_event(),
+            let mut event = AccessRecord::new(
+                HolderId(actor),
+                row,
+                ResourceClass::PersistentObject,
+                resource,
+                Rights::WRITE,
+                phase,
             )
+            .with_detail(detail)
+            .with_count(count)
+            .into_event();
+            // In their own ring lane, as the kernel writes them (#561 review M3).
+            event.flags = clean_slate_capability::AUDIT_FLAG_INSTALL;
+            bytes_of(&event)
         })
         .collect()
 }

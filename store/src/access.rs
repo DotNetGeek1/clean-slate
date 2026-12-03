@@ -29,6 +29,7 @@ use alloc::vec::Vec;
 use clean_slate_block::BlockDevice;
 use clean_slate_native_abi::apps::{
     app_of_record_file, InstallRecord, APPS_DIRECTORY_ID, INSTALL_RECORD_BYTES,
+    INSTALL_RECORD_VERSION, RECORD_SUFFIX,
 };
 use clean_slate_native_abi::directory::{is_folder_directory, is_tree_id, FOLDER_DIRECTORIES};
 use clean_slate_native_abi::object::{
@@ -279,62 +280,101 @@ pub struct AppChange {
     pub record: [u8; INSTALL_RECORD_BYTES],
 }
 
-/// The install or removal `request` would make, worked out before it is served (#561), as
-/// [`accesses_of`] is:
+/// What the apps folder allows a request through its capability to do to install records
+/// (#561), worked out before the request is served, as [`accesses_of`] is. The service
+/// refuses every change to a `NAME.app` file that it could not report as one install or one
+/// removal, so the audit record follows the store's state and not the shape of a request:
 ///
-/// - an install: a `WRITE` of a file `NAME.app` in the apps folder, or a `WRITE_AT` at offset
-///   0 of one no longer than a record, whose bytes are a whole install record
-///   ([`InstallRecord::decode`]) for `NAME`; that write completes the record;
-/// - a removal: a `REMOVE` of a file `NAME.app` from the apps folder whose bytes are a whole
-///   install record for `NAME` (the number and grants of the record removed).
+/// - a `WRITE`, or a `WRITE_AT` at offset 0, of exactly one install record, version 2
+///   ([`INSTALL_RECORD_VERSION`]), naming the file's app, into an empty `NAME.app`: allowed,
+///   and reported as an install once served. Any other write to a `.app` file (a part of a
+///   record, a write past offset 0, a write into a file that already holds bytes, bytes that
+///   are no version 2 record for its name) is refused. A record therefore never changes in
+///   place: a change is a removal and an install, two records;
+/// - a `TRUNCATE` of a `.app` file to anything but its current length: refused;
+/// - a `REMOVE` of a `.app` file: allowed, and reported as a removal when the file held a
+///   record (either version) naming its app;
+/// - a `DELETE` of a `.app` file by id: refused (`REMOVE` is the way);
+/// - a `RENAME` from or to a `.app` name: refused, so a record never arrives under, or
+///   leaves, a name without a write or a removal.
 ///
-/// `None` for anything else, an empty or damaged record included: that installed nothing.
-pub fn app_change_of<D: BlockDevice>(
+/// `Err(())` to refuse (`OBJECT_STATUS_REFUSED`), `Ok(Some(change))` to report once served,
+/// `Ok(None)` for anything else. Requests through any other capability reach no apps-folder
+/// file.
+#[allow(clippy::result_unit_err)]
+pub fn apps_folder_rule<D: BlockDevice>(
     store: &ObjectStore<D>,
     request: &ObjectServiceRequest,
     payload: &[u8],
-) -> Option<AppChange> {
+) -> Result<Option<AppChange>, ()> {
     if request.directory != APPS_DIRECTORY_ID {
-        return None;
+        return Ok(None);
     }
-    let root = resolve_folder_directory(store, APPS_DIRECTORY_ID)?;
-    let record_of = |name: &[u8], bytes: &[u8]| {
-        let record = InstallRecord::decode(bytes).ok()?;
-        (app_of_record_file(name) == Some(record.name())).then_some(record.encode())
+    let is_record_name = |name: &[u8]| name.ends_with(RECORD_SUFFIX);
+    // A byte op names its file by id: a `.app` file of the apps folder's subtree.
+    let record_file = || {
+        store
+            .child(request.object_id)
+            .filter(|file| file.kind == crate::ObjectKind::File)
+            .filter(|file| is_record_name(file.name.as_bytes()))
     };
     match request.op {
         OBJECT_OP_WRITE | OBJECT_OP_WRITE_AT => {
-            let file = store
-                .list(root)
-                .ok()?
-                .into_iter()
-                .find(|child| child.id == request.object_id)?;
-            let whole = request.op == OBJECT_OP_WRITE
-                || (request.offset == 0 && file.len <= INSTALL_RECORD_BYTES);
-            if file.kind != crate::ObjectKind::File || !whole {
-                return None;
+            let Some(file) = record_file() else {
+                return Ok(None);
+            };
+            let whole = request.op == OBJECT_OP_WRITE || request.offset == 0;
+            let record = InstallRecord::decode(payload).ok().filter(|record| {
+                payload[8] == INSTALL_RECORD_VERSION
+                    && app_of_record_file(file.name.as_bytes()) == Some(record.name())
+            });
+            match record {
+                Some(record) if whole && file.len == 0 => Ok(Some(AppChange {
+                    object: file.id,
+                    removed: false,
+                    record: record.encode(),
+                })),
+                _ => Err(()),
             }
-            Some(AppChange {
-                object: file.id,
-                removed: false,
-                record: record_of(file.name.as_bytes(), payload)?,
-            })
         }
+        OBJECT_OP_TRUNCATE => match record_file() {
+            Some(file) if file.len as u64 != request.offset => Err(()),
+            _ => Ok(None),
+        },
+        OBJECT_OP_DELETE => match record_file() {
+            Some(_) => Err(()),
+            None => Ok(None),
+        },
+        OBJECT_OP_RENAME => match decode_rename(payload) {
+            Ok((from, to)) if is_record_name(from) || is_record_name(to) => Err(()),
+            _ => Ok(None),
+        },
         OBJECT_OP_REMOVE => {
-            let target = ledgered_target(store, request).filter(|target| *target == root)?;
-            let name = core::str::from_utf8(payload).ok()?;
-            let file = store.lookup(target, name).ok()?;
-            if file.kind != crate::ObjectKind::File {
-                return None;
-            }
-            let bytes = store.read_object_by_id(file.id).ok()?;
-            Some(AppChange {
+            let Some(target) = ledgered_target(store, request) else {
+                return Ok(None);
+            };
+            let Ok(name) = core::str::from_utf8(payload) else {
+                return Ok(None);
+            };
+            let Some(file) = store
+                .lookup(target, name)
+                .ok()
+                .filter(|file| file.kind == crate::ObjectKind::File && is_record_name(payload))
+            else {
+                return Ok(None);
+            };
+            let record = store
+                .read_object_by_id(file.id)
+                .ok()
+                .and_then(|bytes| InstallRecord::decode(&bytes).ok())
+                .filter(|record| app_of_record_file(payload) == Some(record.name()));
+            Ok(record.map(|record| AppChange {
                 object: file.id,
                 removed: true,
-                record: record_of(name.as_bytes(), &bytes)?,
-            })
+                record: record.encode(),
+            }))
         }
-        _ => None,
+        _ => Ok(None),
     }
 }
 
@@ -774,71 +814,155 @@ mod tests {
         assert_eq!(ledger.lost(), 1);
     }
 
-    /// #561: the write that completes `NAME.app` with a record for `NAME` reports an install,
-    /// and the removal of such a file reports a removal with the record removed; nothing else
-    /// does: an empty claim, a record for another name, a partial write, a file outside the
-    /// apps folder, or a failed request.
-    #[test]
-    fn installs_and_removals_in_the_apps_folder_are_reported_with_their_record() {
-        const APPS: u64 = APPS_DIRECTORY_ID;
-        let record = InstallRecord::new(b"greeter", 0x8000, [1, 2, 3], 1 << 1, 1 << 1, 9, [5; 32])
+    fn record_of(name: &[u8], program: u16, allowed: u64) -> [u8; INSTALL_RECORD_BYTES] {
+        use clean_slate_native_abi::apps::ApprovedMemory;
+        InstallRecord::new(name, program, [1, 2, 3], 0b110, allowed, 9, [5; 32])
             .unwrap()
-            .encode();
+            .with_memory(ApprovedMemory {
+                heap_pages: 1,
+                stack_pages: 4,
+            })
+            .unwrap()
+            .encode()
+    }
+
+    /// #561: the installer's own path, as `app install` and `app remove` take it: claim, one
+    /// whole version 2 record, a truncate to its length, a commit; then remove. One install and
+    /// one removal are reported, each with the record.
+    #[test]
+    fn the_installers_path_is_allowed_and_reported() {
+        const APPS: u64 = APPS_DIRECTORY_ID;
+        let record = record_of(b"greeter", 0x8000, 0b10);
         let mut h = Harness::new();
         let claim = h.create(SHELL, APPS, APPS, b"greeter.app");
-        let other = h.create(SHELL, APPS, APPS, b"other.app");
         let package = h.create(SHELL, APPS, APPS, b"greeter.csapp");
-        let in_home = h.create(SHELL, HOME, HOME, b"greeter.app");
         assert!(h.apps.is_empty(), "a claim is not an install");
-        // Not a whole record, a record for another name, the package, a home file.
-        for (directory, object, offset, bytes) in [
-            (APPS, claim, 0, &record[..64]),
-            (APPS, claim, 64, &record[..64]),
-            (APPS, other, 0, &record[..]),
-            (APPS, package, 0, &record[..]),
-            (HOME, in_home, 0, &record[..]),
-        ] {
+        // Packages and the mark are not records: any write goes.
+        for offset in [0, 7] {
             let status = h
-                .run(SHELL, directory, OBJECT_OP_WRITE_AT, object, offset, bytes)
+                .run(SHELL, APPS, OBJECT_OP_WRITE_AT, package, offset, b"pkg")
                 .0;
             assert_eq!(status, OBJECT_STATUS_OK);
         }
-        assert!(h.apps.is_empty(), "{:?}", h.apps);
-        // The claim now holds 128 bytes; a fresh claim is written whole.
-        h.run(SHELL, APPS, OBJECT_OP_TRUNCATE, claim, 0, &[]);
-        let (status, _) = h.run(SHELL, APPS, OBJECT_OP_WRITE_AT, claim, 0, &record);
-        assert_eq!(status, OBJECT_STATUS_OK);
         assert_eq!(
-            h.apps,
-            [AppChange {
-                object: claim,
-                removed: false,
-                record
-            }]
+            h.run(SHELL, APPS, OBJECT_OP_WRITE_AT, claim, 0, &record).0,
+            OBJECT_STATUS_OK
         );
-        // A write past a record's length is no record: the file is longer than one.
-        h.run(SHELL, APPS, OBJECT_OP_WRITE_AT, claim, 128, b"x");
-        h.run(SHELL, APPS, OBJECT_OP_WRITE_AT, claim, 0, &record);
-        assert_eq!(h.apps.len(), 1);
-        h.run(SHELL, APPS, OBJECT_OP_TRUNCATE, claim, 128, &[]);
-        h.status(SHELL, OBJECT_OP_COMMIT, APPS, &[]);
-
-        // Removing the record reports its number; removing a damaged one reports nothing.
+        assert_eq!(
+            h.run(SHELL, APPS, OBJECT_OP_TRUNCATE, claim, 128, &[]).0,
+            OBJECT_STATUS_OK
+        );
+        assert_eq!(
+            h.run(SHELL, APPS, OBJECT_OP_COMMIT, APPS, 0, &[]).0,
+            OBJECT_STATUS_OK
+        );
+        let installed = AppChange {
+            object: claim,
+            removed: false,
+            record,
+        };
+        assert_eq!(h.apps, [installed]);
         let (status, _) = h.run(SHELL, APPS, OBJECT_OP_REMOVE, APPS, 0, b"greeter.app");
         assert_eq!(status, OBJECT_STATUS_OK);
         assert_eq!(
             h.apps[1],
             AppChange {
-                object: claim,
                 removed: true,
-                record
+                ..installed
             }
         );
-        h.run(SHELL, APPS, OBJECT_OP_REMOVE, APPS, 0, b"other.app");
-        h.run(SHELL, APPS, OBJECT_OP_REMOVE, APPS, 0, b"greeter.csapp");
-        // A removal that fails reports nothing.
+        // A removal that fails, or of a claim that holds no record, reports nothing.
+        h.create(SHELL, APPS, APPS, b"empty.app");
+        h.run(SHELL, APPS, OBJECT_OP_REMOVE, APPS, 0, b"empty.app");
         let (status, _) = h.run(SHELL, APPS, OBJECT_OP_REMOVE, APPS, 0, b"greeter.app");
         assert_eq!(status, OBJECT_STATUS_NOT_FOUND);
         assert_eq!(h.apps.len(), 2);
+    }
+
+    /// #561 review H1: every other way to put a record in `NAME.app`, change one, or take one
+    /// away is refused, and a refused request changes nothing: two halves, a write past offset
+    /// 0 after an install (raising its allowed grants), a write into a file that holds bytes,
+    /// a truncate, a rename into or out of a `.app` name, a delete by id, a record for another
+    /// name, and a version 1 record.
+    #[test]
+    fn every_change_the_service_could_not_report_is_refused() {
+        use clean_slate_native_abi::object::encode_rename;
+        use clean_slate_native_abi::object::OBJECT_STATUS_REFUSED;
+        const APPS: u64 = APPS_DIRECTORY_ID;
+        let record = record_of(b"greeter", 0x8000, 0);
+        let mut h = Harness::new();
+        let refused = |h: &mut Harness, op, object, offset, payload: &[u8]| {
+            h.run(SHELL, APPS, op, object, offset, payload).0 == OBJECT_STATUS_REFUSED
+        };
+        let claim = h.create(SHELL, APPS, APPS, b"greeter.app");
+        // Two halves: neither is a whole record, and the second is past offset 0.
+        assert!(refused(&mut h, OBJECT_OP_WRITE_AT, claim, 0, &record[..64]));
+        assert!(refused(
+            &mut h,
+            OBJECT_OP_WRITE_AT,
+            claim,
+            64,
+            &record[64..]
+        ));
+        // A record for another name, and a version 1 record for this one.
+        let other = record_of(b"other", 0x8001, 0);
+        assert!(refused(&mut h, OBJECT_OP_WRITE_AT, claim, 0, &other));
+        let mut v1 = InstallRecord::decode(&record).unwrap();
+        v1.memory = None;
+        assert!(refused(&mut h, OBJECT_OP_WRITE_AT, claim, 0, &v1.encode()));
+        assert!(refused(&mut h, OBJECT_OP_WRITE, claim, 0, &v1.encode()));
+        assert_eq!(h.store.object_len(claim), Ok(0), "nothing was written");
+
+        // Installed, audited with allow=0; raising its grants in place is refused.
+        assert_eq!(
+            h.run(SHELL, APPS, OBJECT_OP_WRITE_AT, claim, 0, &record).0,
+            OBJECT_STATUS_OK
+        );
+        let raised = record_of(b"greeter", 0x8000, 0b110);
+        assert!(refused(
+            &mut h,
+            OBJECT_OP_WRITE_AT,
+            claim,
+            32,
+            &raised[32..40]
+        ));
+        assert!(refused(&mut h, OBJECT_OP_WRITE_AT, claim, 0, &raised));
+        assert!(refused(&mut h, OBJECT_OP_WRITE, claim, 0, &raised));
+        // Truncating it away, or to anything but its length, is refused.
+        assert!(refused(&mut h, OBJECT_OP_TRUNCATE, claim, 0, &[]));
+        assert!(refused(&mut h, OBJECT_OP_TRUNCATE, claim, 127, &[]));
+        // So is deleting it by id, or renaming it away.
+        assert!(refused(&mut h, OBJECT_OP_DELETE, claim, 0, &[]));
+        let away = encode_rename(b"greeter.app", b"kept.bin").unwrap();
+        assert!(refused(
+            &mut h,
+            OBJECT_OP_RENAME,
+            APPS,
+            APPS,
+            &away.0[..away.1]
+        ));
+        assert_eq!(h.store.read_object_by_id(claim).unwrap(), record);
+
+        // A record written elsewhere cannot be renamed into place.
+        let tmp = h.create(SHELL, APPS, APPS, b"x.tmp");
+        assert_eq!(
+            h.run(SHELL, APPS, OBJECT_OP_WRITE_AT, tmp, 0, &raised).0,
+            OBJECT_STATUS_OK
+        );
+        let into = encode_rename(b"x.tmp", b"other.app").unwrap();
+        assert!(refused(
+            &mut h,
+            OBJECT_OP_RENAME,
+            APPS,
+            APPS,
+            &into.0[..into.1]
+        ));
+        // A longer write into a `.app` file, the first step of write-then-truncate, is refused.
+        let long = h.create(SHELL, APPS, APPS, b"long.app");
+        assert!(refused(&mut h, OBJECT_OP_WRITE_AT, long, 0, &[1; 200]));
+        assert_eq!(h.store.object_len(long), Ok(0));
+        // One install was reported, the first; none of the refused requests reported anything.
+        assert_eq!(h.apps.len(), 1);
+        assert_eq!(h.apps[0].record, record);
     }
 }

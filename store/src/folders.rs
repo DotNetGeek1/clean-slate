@@ -78,6 +78,15 @@ impl<D: BlockDevice> ObjectStore<D> {
             .ok_or(StoreError::NotFound)
     }
 
+    /// The child whose id is `id`, staged changes included: what a byte op on a folder's file
+    /// names (#561). `None` for an id no folder holds.
+    pub fn child(&self, id: u64) -> Option<Child> {
+        self.objects
+            .iter()
+            .find(|object| object.id == id && object.id != ROOT_FOLDER_ID)
+            .map(Child::of)
+    }
+
     /// The children of `folder`, in the store's table order.
     pub fn list(&self, folder: u64) -> Result<Vec<Child>, StoreError> {
         self.check_folder(folder)?;
