@@ -14,8 +14,12 @@
 //! otherwise wins, and the index closes summaries under the old name (#525).
 //!
 //! The table holds [`LEDGER_INSTALLED_NAMES`] programs, twice the apps the folder holds at
-//! once; when it is full, the program removed longest ago goes first, else the one learned
-//! longest ago. On disk (index version 5) it is [`LEDGER_NAMES_BLOCK_BYTES`] bytes right
+//! once. When it is full, the program removed longest ago makes room; a program not known to
+//! be removed is never given up for another. With every install and removal reported (#561
+//! review H1) at most 16 programs are installed at once, so the table holds every installed
+//! program and 16 removed ones. Only lost removal records (each a loss the reader is told of)
+//! could leave it full of programs not known to be removed: a new program's name is then not
+//! learned, and its summaries show its number, while every name already learned stays. On disk (index version 5) it is [`LEDGER_NAMES_BLOCK_BYTES`] bytes right
 //! after the header: one [`INSTALLED_NAME_BYTES`]-byte entry per program, oldest first, then
 //! zeros:
 //!
@@ -63,7 +67,7 @@ impl Entry {
 }
 
 /// The installed programs' names, oldest first.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstalledNames {
     entries: [Entry; LEDGER_INSTALLED_NAMES],
     len: usize,
@@ -146,10 +150,12 @@ impl InstalledNames {
             }
         }
         if self.len == LEDGER_INSTALLED_NAMES {
-            let victim = self.entries[..self.len]
+            let Some(victim) = self.entries[..self.len]
                 .iter()
                 .position(|entry| entry.removed)
-                .unwrap_or(0);
+            else {
+                return false;
+            };
             self.take(victim);
         }
         self.entries[self.len] = entry;
@@ -277,8 +283,10 @@ mod tests {
         assert_eq!(decode(&twice), None);
     }
 
+    /// #561 review L6: a full table gives up a removed program, never one not known to be
+    /// removed: the 33rd such program's name is not learned, and every learned name stays.
     #[test]
-    fn a_full_table_gives_up_a_removed_program_first() {
+    fn a_full_table_gives_up_only_removed_programs() {
         let mut names = InstalledNames::new();
         for index in 0..LEDGER_INSTALLED_NAMES as u16 {
             let name = std::format!("app{index}");
@@ -288,8 +296,14 @@ mod tests {
         assert!(names.learn(0x9000, b"late", false));
         assert_eq!(names.name_of(0x8005), None, "the removed one went");
         assert_eq!(names.name_of(0x8000), Some(&b"app0"[..]));
+        assert!(!names.learn(0x9001, b"later", false), "no room");
+        assert_eq!(names.name_of(0x9001), None);
+        for index in (0..LEDGER_INSTALLED_NAMES as u16).filter(|index| *index != 5) {
+            assert!(names.name_of(0x8000 + index).is_some(), "{index}");
+        }
+        // A removal makes room again.
+        assert!(names.learn(0x8000, b"app0", true));
         assert!(names.learn(0x9001, b"later", false));
-        assert_eq!(names.name_of(0x8000), None, "then the oldest");
-        assert_eq!(names.name_of(0x9001), Some(&b"later"[..]));
+        assert_eq!(names.name_of(0x8000), None);
     }
 }

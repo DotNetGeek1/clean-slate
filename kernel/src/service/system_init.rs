@@ -381,6 +381,10 @@ impl HeldAuthority {
             ..Self::default()
         };
         crate::capability::with_capability_space(|table| {
+            // #561: a names-only handle on the apps folder is the ledger's only when the holder
+            // serves the ledger port (the audit service's row, `Grant::LedgerService`); it is
+            // counted once every record has been seen.
+            let mut apps_names = 0usize;
             let mut cursor = 0;
             while let Some((next, _, record)) = list_holder(table, HolderId(pid), cursor) {
                 cursor = next;
@@ -394,13 +398,17 @@ impl HeldAuthority {
                     }
                     ResourceClass::PersistentObject
                         if record.rights == Rights::INSPECT.union(Rights::DIRECTORY)
-                            && (clean_slate_service_fixtures::manifest::is_directory_grant_table(
+                            && clean_slate_service_fixtures::manifest::is_directory_grant_table(
                                 resource.id,
-                            )
-                                || resource.id
-                                    == clean_slate_native_abi::apps::APPS_DIRECTORY_ID) =>
+                            ) =>
                     {
                         &mut held.ledger_names
+                    }
+                    ResourceClass::PersistentObject
+                        if record.rights == Rights::INSPECT.union(Rights::DIRECTORY)
+                            && resource.id == clean_slate_native_abi::apps::APPS_DIRECTORY_ID =>
+                    {
+                        &mut apps_names
                     }
                     ResourceClass::PersistentObject
                         if is_tmp_object(resource.id)
@@ -458,6 +466,11 @@ impl HeldAuthority {
                     _ => &mut held.other,
                 };
                 *count += 1;
+            }
+            if held.ledger_serve > 0 {
+                held.ledger_names += apps_names;
+            } else {
+                held.other += apps_names;
             }
             held.revoked_records = table.revoked_held_by(HolderId(pid));
             held.slot_allowance = table.slot_allowance(HolderId(pid)).unwrap_or(0);

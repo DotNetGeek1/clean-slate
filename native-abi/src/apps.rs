@@ -71,7 +71,10 @@
 //!
 //! **Approved memory** (#563). A version 2 record states the heap and stack pages the person
 //! installing saw and approved: the installer writes the manifest's own figures, and the
-//! kernel refuses to start a package whose manifest asks for more than its record approved. A
+//! kernel refuses to start a package whose manifest asks for more than its record approved
+//! (a changed package is refused earlier, by its hash, so this catches a record approving less
+//! than its own package asks for). Only version 2 records are written: the storage service
+//! refuses a new version 1 record in the apps folder (#561 review). A
 //! version 1 record (written before #563) approved no figure: it still decodes, with
 //! [`InstallRecord::memory`] `None`, and the kernel starts it within the installed-app caps
 //! alone ([`APPROVED_HEAP_PAGES_MAX`], [`APPROVED_STACK_PAGES_MAX`]), the only limit there was

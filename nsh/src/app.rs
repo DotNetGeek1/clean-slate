@@ -20,7 +20,8 @@
 //!   holds, ignoring ASCII case. So is a package asking for more heap or stack pages than an
 //!   installed app may have (`APPROVED_HEAP_PAGES_MAX`, `APPROVED_STACK_PAGES_MAX`); the
 //!   record approves exactly the memory the package asks for, which was printed above it, and
-//!   the kernel refuses to start a package asking for more than its record approved (#563).
+//!   the kernel refuses to start a package asking for more than its record approved (#563;
+//!   a package changed since its install is refused earlier, by its hash).
 //! - `app list [-v]` shows each app: name, version, program number and the start of its hash
 //!   (all of it with `-v`), then its allowed and denied grants and its approved memory (not
 //!   recorded for a record written before #563). An app is listed as installed
