@@ -12,6 +12,8 @@ use clean_slate_ui::editor::Limits;
 use clean_slate_ui::layout::RectExt;
 use clean_slate_ui::reference::Probe;
 
+use clean_slate_graphics::protocol::picker::PickOutcome;
+
 use crate::app::{App, Button, THEME};
 use crate::mem::MemStore;
 use crate::render::{self, button_rect, dirty_dot_rect, editor_rect, row_rect};
@@ -31,15 +33,23 @@ pub enum State {
     /// `plan` open: a paragraph soft-wrapped over several rows (#471), with a selection from
     /// its first row into its second.
     Selection,
+    /// `letter`, opened from elsewhere in home through the picker (#460), with a line typed:
+    /// no row in the list, `from elsewhere` after its name, Save off and Save copy on.
+    Other,
+    /// The changed `letter` from elsewhere, asking before `todo` opens: Save copy in place
+    /// of Save.
+    OtherPrompt,
 }
 
 impl State {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 7] = [
         Self::Empty,
         Self::Open,
         Self::Dirty,
         Self::Prompt,
         Self::Selection,
+        Self::Other,
+        Self::OtherPrompt,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -49,6 +59,8 @@ impl State {
             Self::Dirty => "dirty",
             Self::Prompt => "prompt",
             Self::Selection => "selection",
+            Self::Other => "other",
+            Self::OtherPrompt => "other-prompt",
         }
     }
 }
@@ -64,6 +76,7 @@ pub const LIMITS: Limits = Limits {
 const NOTES: &[u8] =
     b"Documents\n\nOne file at a time, saved with Ctrl-S.\n\tTabs line up on four columns.\n";
 const TODO: &[u8] = b"milk\nbread\n";
+const LETTER: &[u8] = b"Dear Sam,\n\nThe draft is attached.\n";
 const PLAN: &str = "Plan\nThe editor lays text out in the proportional face and wraps long lines at spaces, so a paragraph reads as one: Ln and Col in the status line still count logical lines and characters.\nNext: the Settings app.\n";
 
 /// Where the [`State::Selection`] selection starts and ends in [`PLAN`].
@@ -83,9 +96,20 @@ pub fn app_for(state: State) -> App {
         _ => MemStore::with(&[("todo", TODO), ("notes", NOTES)]),
     };
     let mut app = App::new(LIMITS);
+    app.set_picker(true);
     app.refresh(&mut store);
     match state {
         State::Empty => {}
+        State::Other | State::OtherPrompt => {
+            app.open_other();
+            app.take_pick_request();
+            let letter = store.pick("letter", LETTER, false);
+            app.picked(&PickOutcome::Picked(letter), &mut store);
+            let editor = app.editor_mut();
+            let end = editor.len();
+            editor.set_cursor(end, false);
+            let _ = editor.type_text("Best, Alex\n");
+        }
         State::Selection => {
             app.open(Name::new(b"plan"), &mut store);
             let (start, end) = plan_selection();
@@ -101,7 +125,7 @@ pub fn app_for(state: State) -> App {
         editor.set_cursor(end, false);
         let _ = editor.type_text("Saved files survive a reboot.\n");
     }
-    if state == State::Prompt {
+    if matches!(state, State::Prompt | State::OtherPrompt) {
         app.open(Name::new(b"todo"), &mut store);
     }
     app.take_lines();
@@ -163,7 +187,47 @@ pub fn probes(state: State) -> Vec<Probe> {
                 expected: p.surface,
             },
         ]),
-        State::Prompt => {
+        State::Other => {
+            let row = row_rect(0);
+            probes.extend([
+                Probe {
+                    name: "no row is the open file's",
+                    at: Point {
+                        x: row.x,
+                        y: row.y + 4,
+                    },
+                    expected: p.surface,
+                },
+                Probe {
+                    name: "Save is off for a file from elsewhere",
+                    at: button_fill(Button::Save),
+                    expected: p.surface,
+                },
+                Probe {
+                    name: "Save copy at rest",
+                    at: button_fill(Button::SaveCopy),
+                    expected: p.control,
+                },
+                Probe {
+                    name: "Open other at rest",
+                    at: button_fill(Button::OpenOther),
+                    expected: p.control,
+                },
+                Probe {
+                    name: "dirty dot",
+                    at: {
+                        let app = app_for(state);
+                        let dot = render::open_dot_rect(app.open_file().expect("open"));
+                        Point {
+                            x: dot.x + 4,
+                            y: dot.y + 4,
+                        }
+                    },
+                    expected: p.accent_cyan,
+                },
+            ]);
+        }
+        State::Prompt | State::OtherPrompt => {
             let card = render::prompt_rect();
             probes.extend([
                 Probe {
@@ -175,7 +239,7 @@ pub fn probes(state: State) -> Vec<Probe> {
                     expected: p.card.opaque,
                 },
                 Probe {
-                    name: "Save is the prompt's primary button",
+                    name: "Save (Save copy) is the prompt's primary button",
                     at: {
                         let r = button_rect(Button::Prompt(0), app_for(state).prompt())
                             .expect("prompt button");

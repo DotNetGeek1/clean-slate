@@ -9,6 +9,12 @@
 //! The app shows a folder as the name table it was before #509: [`Store::table`] lists the
 //! folder's files whose names a table holds (27 bytes at most), the first 15 of them, and the
 //! app keeps to those limits for what it makes. Folders in Documents are not shown (#466).
+//!
+//! A file the person picks through the system's file picker (#458, #460) is reached through
+//! the store too ([`Store::read_picked`], [`Store::write_picked`]): the kernel minted its
+//! capability in the app's table, and [`DocStore`] checks that handle with
+//! `runtime::picker::verified_file` before every use. That capability reaches the one file,
+//! not the folder it is in; Documents' manifest row gains nothing for it.
 
 use alloc::vec::Vec;
 
@@ -21,6 +27,10 @@ use clean_slate_native_abi::status::{
     STATUS_EACCES, STATUS_EEXIST, STATUS_EFBIG, STATUS_EINVAL, STATUS_EIO, STATUS_ENAMETOOLONG,
     STATUS_ENOENT, STATUS_ENOSPC,
 };
+use core::fmt::Write;
+
+use clean_slate_graphics::protocol::picker::PICKED_NAME_MAX;
+use clean_slate_runtime::picker::{verified_file, PickedFile};
 use clean_slate_runtime::storage::{Directory, Folder};
 use clean_slate_runtime::{Error, Syscalls};
 
@@ -40,6 +50,16 @@ pub trait Store {
     fn rename(&mut self, from: &[u8], to: &[u8]) -> Result<(), Error>;
     /// Removes `name`.
     fn delete(&mut self, name: &[u8]) -> Result<(), Error>;
+    /// Reads the picked `file` from its start into `out`; returns the bytes read. `EACCES`
+    /// when its handle is not a picked file's capability in the app's table (never was, or
+    /// revoked since: the picker restarted).
+    fn read_picked(&mut self, file: &PickedFile, out: &mut [u8]) -> Result<usize, Error>;
+    /// Replaces the picked `file`'s bytes with `data`, truncates it to their length and
+    /// commits. `EACCES` for a file picked to open (its handle is read-only) and as for
+    /// [`Self::read_picked`]. On a failure partway the store tries to leave the file empty
+    /// and committed; when that fails too, the part written stays staged and the store's
+    /// next commit, by any holder, makes it durable.
+    fn write_picked(&mut self, file: &PickedFile, data: &[u8]) -> Result<(), Error>;
 }
 
 /// The store over a directory capability: a folder directory's, or a name table's.
@@ -190,6 +210,32 @@ impl<S: Syscalls> Store for DocStore<S> {
         }
         self.dir.unlink(&mut self.sys, name)
     }
+
+    fn read_picked(&mut self, file: &PickedFile, out: &mut [u8]) -> Result<usize, Error> {
+        let object = verified_file(&mut self.sys, file)?;
+        object.read_at(&mut self.sys, 0, out)
+    }
+
+    fn write_picked(&mut self, file: &PickedFile, data: &[u8]) -> Result<(), Error> {
+        if !file.writable {
+            return Err(Error::Failed(STATUS_EACCES));
+        }
+        let object = verified_file(&mut self.sys, file)?;
+        let written = object
+            .write_at(&mut self.sys, 0, data)
+            .and_then(|()| object.truncate(&mut self.sys, data.len() as u64))
+            .and_then(|()| object.commit(&mut self.sys));
+        if let Err(error) = written {
+            // What was staged would be made durable by the store's next commit, anyone's
+            // (the store has one commit point): leave the file empty instead, if the handle
+            // still works.
+            let _ = object
+                .truncate(&mut self.sys, 0)
+                .and_then(|()| object.commit(&mut self.sys));
+            return Err(error);
+        }
+        Ok(())
+    }
 }
 
 /// The status a refused name fails with.
@@ -201,19 +247,25 @@ pub fn name_error(error: DirectoryError) -> Error {
     })
 }
 
-/// A file name: at most [`DIRECTORY_NAME_MAX`] bytes, as the table holds it.
+/// The longest [`Name`]: a picked file's name (#460), longer than a Documents name
+/// ([`DIRECTORY_NAME_MAX`]).
+pub const NAME_BYTES: usize = PICKED_NAME_MAX;
+const _: () = assert!(NAME_BYTES >= DIRECTORY_NAME_MAX);
+
+/// A file name: a Documents name as the table holds it (at most [`DIRECTORY_NAME_MAX`]
+/// bytes), or a picked file's (at most [`NAME_BYTES`]).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Name {
-    bytes: [u8; DIRECTORY_NAME_MAX],
+    bytes: [u8; NAME_BYTES],
     len: u8,
 }
 
 impl Name {
-    /// `bytes` cut to [`DIRECTORY_NAME_MAX`].
+    /// `bytes` cut to [`NAME_BYTES`], at a character boundary when they are UTF-8.
     pub fn new(bytes: &[u8]) -> Self {
-        let len = bytes.len().min(DIRECTORY_NAME_MAX);
+        let len = cut(bytes, NAME_BYTES);
         let mut name = Self {
-            bytes: [0; DIRECTORY_NAME_MAX],
+            bytes: [0; NAME_BYTES],
             len: len as u8,
         };
         name.bytes[..len].copy_from_slice(&bytes[..len]);
@@ -238,19 +290,42 @@ impl Name {
     /// The recovery name a stop notice saves an unsaved buffer to: `<name>.unsaved`, the
     /// name cut (at a character boundary) so the whole fits.
     pub fn recovery(&self) -> Self {
-        const SUFFIX: &[u8] = b".unsaved";
-        let name = self.as_bytes();
-        let mut keep = name.len().min(DIRECTORY_NAME_MAX - SUFFIX.len());
-        if let Ok(text) = core::str::from_utf8(name) {
-            while !text.is_char_boundary(keep) {
-                keep -= 1;
-            }
-        }
+        self.with_suffix(b".unsaved")
+    }
+
+    /// The `n`th recovery name for a file from elsewhere (#460): `<name>.other.unsaved`, then
+    /// `<name>.other2.unsaved`, ..., distinct from a Documents file's [`Self::recovery`] and
+    /// cut to fit a Documents name.
+    pub fn other_recovery(&self, n: usize) -> Self {
+        let mut suffix = crate::text::Text::<24>::new();
+        let _ = if n <= 1 {
+            write!(suffix, ".other.unsaved")
+        } else {
+            write!(suffix, ".other{n}.unsaved")
+        };
+        self.with_suffix(suffix.as_str().as_bytes())
+    }
+
+    /// The name cut (at a character boundary) so that it and `suffix` fit a Documents name,
+    /// then `suffix`.
+    fn with_suffix(&self, suffix: &[u8]) -> Self {
+        let keep = cut(self.as_bytes(), DIRECTORY_NAME_MAX - suffix.len());
         let mut bytes = [0u8; DIRECTORY_NAME_MAX];
         bytes[..keep].copy_from_slice(&self.as_bytes()[..keep]);
-        bytes[keep..keep + SUFFIX.len()].copy_from_slice(SUFFIX);
-        Self::new(&bytes[..keep + SUFFIX.len()])
+        bytes[keep..keep + suffix.len()].copy_from_slice(suffix);
+        Self::new(&bytes[..keep + suffix.len()])
     }
+}
+
+/// How many of `bytes` to keep for at most `max`: never inside a character of UTF-8 text.
+fn cut(bytes: &[u8], max: usize) -> usize {
+    let mut keep = bytes.len().min(max);
+    if let Ok(text) = core::str::from_utf8(bytes) {
+        while !text.is_char_boundary(keep) {
+            keep -= 1;
+        }
+    }
+    keep
 }
 
 impl core::fmt::Debug for Name {
@@ -311,6 +386,16 @@ pub fn describe(error: Error) -> &'static str {
         Error::Gone => "the storage service is gone",
         Error::TimedOut => "storage timed out",
         _ => "storage refused",
+    }
+}
+
+/// A short reason for the status line about a picked file. A handle the app's table no longer
+/// holds was revoked when the picker restarted (or never was a pick): the person picks again.
+pub fn describe_picked(error: Error) -> &'static str {
+    match error {
+        Error::Failed(STATUS_EACCES) => "the picked file can no longer be reached, pick again",
+        Error::Failed(STATUS_ENOENT) => "the picked file is gone",
+        other => describe(other),
     }
 }
 
