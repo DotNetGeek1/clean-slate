@@ -692,21 +692,22 @@ impl App {
 
     /// Saves the buffer of a file from elsewhere into Documents at a stop, as the first of
     /// `<name>.other.unsaved`, `<name>.other2.unsaved`, ... that Documents does not have
-    /// (`create` refuses a taken name, so nothing is overwritten). When Documents already
-    /// shows its 15 files, or every candidate is taken, nothing is written (`ENOSPC`): the
-    /// app has no other place to put the text, so it is lost.
+    /// (`create` refuses a taken name, so nothing is overwritten). The store decides whether
+    /// there is room, as for a Documents file's recovery: when `create` refuses for space, or
+    /// every candidate is taken, nothing is written (`ENOSPC`) and the text is lost, since the
+    /// app has no other place to put it. A file made whose write then fails is removed again
+    /// (best effort), so the next stop does not skip its name.
     fn recover_other(&mut self, name: Name, store: &mut dyn Store) -> Result<(), Error> {
-        let table = store.table()?;
-        if table.live_count() >= DIRECTORY_MAX_ENTRIES {
-            return Err(Error::Failed(STATUS_ENOSPC));
-        }
         for n in 1..=DIRECTORY_MAX_ENTRIES + 1 {
             let candidate = name.other_recovery(n);
-            if table.find(candidate.as_bytes()).is_some() {
-                continue;
-            }
             match store.create(candidate.as_bytes()) {
-                Ok(()) => return store.write(candidate.as_bytes(), self.editor.bytes()),
+                Ok(()) => {
+                    let written = store.write(candidate.as_bytes(), self.editor.bytes());
+                    if written.is_err() {
+                        let _ = store.delete(candidate.as_bytes());
+                    }
+                    return written;
+                }
                 Err(Error::Failed(STATUS_EEXIST)) => continue,
                 Err(error) => return Err(error),
             }

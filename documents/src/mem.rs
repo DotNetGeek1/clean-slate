@@ -49,6 +49,9 @@ pub struct MemStore {
     /// The next picked write fails after this many bytes; `true` when the store's cleanup
     /// (truncate to empty) then works.
     partial: Option<(usize, bool)>,
+    /// Files the store holds at most: a folder holds more than the 15 a name table shows
+    /// (#509). `None` is [`DIRECTORY_MAX_ENTRIES`].
+    capacity: Option<usize>,
 }
 
 impl MemStore {
@@ -72,6 +75,16 @@ impl MemStore {
 
     pub fn set_budget(&mut self, bytes: usize) {
         self.budget = Some(bytes);
+    }
+
+    /// The store holds up to `files` files, as a folder past the 15 the app lists does;
+    /// [`Store::table`] still shows the first 15.
+    pub fn set_capacity(&mut self, files: usize) {
+        self.capacity = Some(files);
+    }
+
+    fn full(&self) -> bool {
+        self.files.len() >= self.capacity.unwrap_or(DIRECTORY_MAX_ENTRIES)
     }
 
     pub fn get(&self, name: &str) -> Option<&[u8]> {
@@ -147,7 +160,8 @@ impl Store for MemStore {
     fn table(&mut self) -> Result<DirectoryTable, Error> {
         self.armed(Op::Table)?;
         let mut table = DirectoryTable::empty();
-        for (slot, (name, bytes)) in self.files.iter().enumerate() {
+        // A folder past the table's slots lists its first files, as `DocStore` does.
+        for (slot, (name, bytes)) in self.files.iter().enumerate().take(DIRECTORY_MAX_ENTRIES) {
             table.create_at(slot, name).map_err(name_error)?;
             if let Some(entry) = table.entry_mut(slot) {
                 entry.len = bytes.len() as u32;
@@ -183,7 +197,7 @@ impl Store for MemStore {
             Some(index) => self.files[index].1 = data.to_vec(),
             None => {
                 validate_name(name).map_err(name_error)?;
-                if self.files.len() == DIRECTORY_MAX_ENTRIES {
+                if self.full() {
                     return Err(Error::Failed(STATUS_ENOSPC));
                 }
                 self.files.push((name.to_vec(), data.to_vec()));
@@ -199,7 +213,7 @@ impl Store for MemStore {
         if self.index(name).is_some() {
             return Err(Error::Failed(STATUS_EEXIST));
         }
-        if self.files.len() == DIRECTORY_MAX_ENTRIES {
+        if self.full() {
             return Err(Error::Failed(STATUS_ENOSPC));
         }
         self.files.push((name.to_vec(), Vec::new()));

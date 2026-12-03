@@ -600,11 +600,24 @@ fn a_stop_keeps_a_changed_file_from_elsewhere_in_documents_without_overwriting()
 }
 
 #[test]
-fn a_stop_with_documents_full_saves_nothing_over_another_file() {
+fn a_stop_past_the_listed_files_saves_when_the_store_has_room() {
+    // Documents lists 15 files; the folder takes more, so the text is kept.
     let names: Vec<String> = (0..DIRECTORY_MAX_ENTRIES)
         .map(|n| format!("f{n}"))
         .collect();
     let files: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), &b"keep"[..])).collect();
+    let mut store = MemStore::with(&files);
+    store.set_capacity(DIRECTORY_MAX_ENTRIES + 1);
+    let (mut session, mut host) = picking(&mut store);
+    open_letter(&mut session, &mut host, &mut store, LETTER);
+    session.handle(&text("x"), &mut host, &mut store);
+    session.app_mut().take_lines();
+    assert_eq!(session.app_mut().stop(&mut store), 1);
+    assert_eq!(
+        store.get("letter.other.unsaved"),
+        Some(&b"xDear Sam,\n"[..])
+    );
+    // A store that refuses the file for space: the text is lost, nothing is overwritten.
     let mut store = MemStore::with(&files);
     let (mut session, mut host) = picking(&mut store);
     open_letter(&mut session, &mut host, &mut store, LETTER);
@@ -612,10 +625,9 @@ fn a_stop_with_documents_full_saves_nothing_over_another_file() {
     session.app_mut().take_lines();
     assert_eq!(session.app_mut().stop(&mut store), 0);
     assert_eq!(store.names().len(), DIRECTORY_MAX_ENTRIES);
-    assert!(store
-        .names()
-        .iter()
-        .all(|n| store.get(core::str::from_utf8(n).unwrap()) == Some(&b"keep"[..])));
+    for n in &names {
+        assert_eq!(store.get(n), Some(&b"keep"[..]));
+    }
     assert_eq!(
         session.app_mut().take_lines(),
         [
@@ -623,6 +635,26 @@ fn a_stop_with_documents_full_saves_nothing_over_another_file() {
             "[DOC ] stop saved=0\n"
         ]
     );
+}
+
+#[test]
+fn a_recovery_file_whose_write_fails_is_removed_so_the_next_stop_reuses_its_name() {
+    let mut store = MemStore::new();
+    let (mut session, mut host) = picking(&mut store);
+    open_letter(&mut session, &mut host, &mut store, LETTER);
+    session.handle(&text("x"), &mut host, &mut store);
+    store.fail_next(Op::Write, Error::Failed(STATUS_EIO));
+    assert_eq!(session.app_mut().stop(&mut store), 0);
+    assert!(
+        store.names().is_empty(),
+        "the empty file made for it is gone"
+    );
+    assert_eq!(session.app_mut().stop(&mut store), 1);
+    assert_eq!(
+        store.get("letter.other.unsaved"),
+        Some(&b"xDear Sam,\n"[..])
+    );
+    assert_eq!(store.get("letter.other2.unsaved"), None);
 }
 
 #[test]
@@ -751,6 +783,30 @@ fn esc_stops_waiting_and_a_late_answer_is_ignored() {
         session.app().open_file().map(|o| o.name),
         Some(name("notes"))
     );
+}
+
+#[test]
+fn a_read_only_answer_while_waiting_for_a_copy_is_refused_and_nothing_is_written() {
+    let mut store = MemStore::with(&[("notes", b"n\n")]);
+    let (mut session, mut host) = picking(&mut store);
+    session.app_mut().open(name("notes"), &mut store);
+    session.handle(&text("x"), &mut host, &mut store);
+    session.handle(&key(USAGE_S, CTRL | SHIFT), &mut host, &mut store);
+    let writes = store.writes;
+    let opened = store.pick("other", b"theirs\n", false);
+    session.handle(&picked(opened), &mut host, &mut store);
+    assert_eq!(
+        session.app().awaiting(),
+        Some(Awaiting::Copy { then: None }),
+        "still waiting for a file to save to"
+    );
+    assert_eq!(store.picked_bytes(&opened), Some(&b"theirs\n"[..]));
+    assert_eq!(store.writes, writes);
+    assert_eq!(session.app().editor().text(), "xn\n");
+    assert!(has_line(
+        &session.app_mut().take_lines(),
+        "[DOC ] pick outcome=mismatched\n"
+    ));
 }
 
 #[test]
