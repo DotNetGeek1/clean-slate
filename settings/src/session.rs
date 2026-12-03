@@ -29,7 +29,7 @@ use clean_slate_graphics::window::{WindowStates, WindowTitle};
 use clean_slate_raster::Canvas;
 use clean_slate_ui::surface::Damage;
 
-use crate::app::App;
+use crate::app::{App, RevertReason};
 use crate::render::{self, WINDOW_SIZE};
 
 /// Title the window manager draws in the native chrome.
@@ -330,6 +330,19 @@ impl Session {
         self.present(host)
     }
 
+    /// The monotonic clock could not be read ([`App::clock_lost`]): a new display mode waiting
+    /// to be kept is reverted now.
+    pub fn clock_lost(&mut self, host: &mut dyn Host) -> Outcome {
+        self.app.clock_lost();
+        if self.phase != Phase::Running {
+            return Outcome::Continue;
+        }
+        if let Outcome::Exit(reason) = self.flush(host) {
+            return Outcome::Exit(reason);
+        }
+        self.present(host)
+    }
+
     /// Sends the requests the app queued.
     fn flush(&mut self, host: &mut dyn Host) -> Outcome {
         for request in self.app.take_requests() {
@@ -413,7 +426,18 @@ impl Session {
 
     // ---- close ------------------------------------------------------------------------------
 
+    /// Init asked the app to stop (#374): a new display mode not yet kept is sent back before
+    /// the app goes ([`App::leave`]). Best effort; nothing waits for the answer.
+    pub fn stop(&mut self, host: &mut dyn Host) -> Outcome {
+        self.app.leave(RevertReason::Stop);
+        self.flush(host)
+    }
+
     fn begin_close(&mut self, host: &mut dyn Host) -> Outcome {
+        // Whatever the app queued goes first: a revert from `close_requested` among it.
+        if let Outcome::Exit(reason) = self.flush(host) {
+            return Outcome::Exit(reason);
+        }
         if let Some(window) = self.window.take() {
             if let Outcome::Exit(reason) = self.send(host, &Request::DestroyWindow { window }, None)
             {

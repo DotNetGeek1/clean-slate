@@ -133,16 +133,23 @@ fn attached(
             .map_or(Deadline::NEVER, Deadline::at);
         let ready =
             match work.sleep_until(&mut Kernel, (1 << COMPOSITOR_BIT) | stop.mask(), deadline) {
-                Ok(ready) if stop.asked(ready) => return End::Stopped,
+                Ok(ready) if stop.asked(ready) => {
+                    // A new display mode not yet kept goes back before the app does.
+                    let _ = session.stop(client);
+                    log.drain(session);
+                    return End::Stopped;
+                }
                 Ok(ready) => ready,
                 Err(_) => return End::WaitFailed,
             };
-        if let Ok(now) = port::now(&mut Kernel) {
-            outcome = session.tick(now, client);
-            log.drain(session);
-            if outcome != Outcome::Continue {
-                break;
-            }
+        outcome = match port::now(&mut Kernel) {
+            Ok(now) => session.tick(now, client),
+            // Without the clock no countdown can end: a mode waiting to be kept is reverted.
+            Err(_) => session.clock_lost(client),
+        };
+        log.drain(session);
+        if outcome != Outcome::Continue {
+            break;
         }
         if ready & (1 << COMPOSITOR_BIT) != 0 {
             loop {

@@ -28,7 +28,10 @@ use clean_slate_runtime::storage::Directory;
 use clean_slate_runtime::Error;
 use clean_slate_ui::tokens::Rgba;
 
-use crate::app::{App, Modes, Page, Summary, Target, Tone, CONFIRM_NS};
+use crate::app::{
+    App, Modes, Page, Summary, Target, Tone, CONFIRM_ARM_NS, CONFIRM_NS, REVERT_ATTEMPTS,
+    REVERT_RETRY_NS,
+};
 use crate::apply::{nothing_line, Applied, BootApply, Sender};
 use crate::record::{DisplaySize, Settings, TextSize, RECORD_MAX_BYTES, STATE_FILE};
 use crate::reference::{self, State};
@@ -242,6 +245,7 @@ fn a_choice_survives_a_reboot_through_the_boot_instance() {
     assert_eq!(source, Source::None);
     let mut app = App::new(settings, true);
     app.set_output(1280, 800);
+    app.tick(SECOND);
     app.choose(2);
     persist(&mut app, &mut state);
     app.show(Page::Text);
@@ -257,7 +261,7 @@ fn a_choice_survives_a_reboot_through_the_boot_instance() {
     assert_eq!(app.take_save(), None, "not before the display changed");
     app.event(&output_changed(1024, 768));
     assert_eq!(app.take_save(), None, "not before it was kept");
-    app.event(&key(0x28, 0)); // Enter: keep it
+    app.event(&key_at(0x28, SECOND + CONFIRM_ARM_NS)); // Enter: keep it
     persist(&mut app, &mut state);
 
     // Second boot: what the store committed, read through the boot instance's handle.
@@ -401,6 +405,7 @@ fn a_layout_is_sent_and_saved_at_once_and_a_refusal_puts_the_old_one_back() {
 fn a_display_size_is_saved_only_once_it_took_effect() {
     let mut app = App::new(Settings::DEFAULT, true);
     app.set_output(1280, 800);
+    app.tick(SECOND);
     app.show(Page::Display);
     assert_eq!(app.modes_state(), Modes::Waiting);
     offer_modes(
@@ -443,7 +448,7 @@ fn a_display_size_is_saved_only_once_it_took_effect() {
     assert_eq!(app.current(), Some(size(800, 600)));
     assert_eq!(app.take_save(), None, "saved only once kept");
     assert!(app.confirm().is_some());
-    app.event(&key(0x28, 0)); // Enter keeps it.
+    app.event(&key_at(0x28, SECOND + CONFIRM_ARM_NS)); // Enter keeps it.
     assert_eq!(app.take_save().unwrap().display, Some(size(800, 600)));
     assert!(app.choice(Page::Display, 0).unwrap().selected);
     assert_eq!(
@@ -557,7 +562,7 @@ fn escape_and_the_revert_button_revert_and_keep_saves() {
     // Keep.
     let mut app = confirming();
     let keep = render::confirm_button_rect(Target::Keep).unwrap();
-    click_at(&mut app, centre(keep));
+    press_at(&mut app, centre(keep), SECOND * 10 + CONFIRM_ARM_NS);
     assert_eq!(app.take_save().unwrap().display, Some(size(800, 600)));
     assert!(app.take_requests().is_empty());
     // Other keys do nothing while asking.
@@ -580,28 +585,281 @@ fn a_second_change_waits_for_the_first_to_be_kept_or_reverted() {
     app.take_requests();
     app.choose(0);
     assert!(app.take_requests().is_empty());
-    // A display that refuses to go back says so and lets the next choice through.
+    // A display that keeps refusing to go back is asked again, a bounded number of times,
+    // then the app says so and lets the next choice through.
+    let back = Request::SetDisplayMode {
+        width: 1280,
+        height: 800,
+    };
+    let mut now = SECOND * 10;
+    for _ in 1..REVERT_ATTEMPTS {
+        app.event(&refused(OP_SET_DISPLAY_MODE));
+        assert_eq!(app.next_tick(), Some(now + REVERT_RETRY_NS));
+        app.choose(0);
+        assert!(app.take_requests().is_empty(), "still going back");
+        app.tick(now + REVERT_RETRY_NS - 1);
+        assert!(app.take_requests().is_empty(), "not before its time");
+        now += REVERT_RETRY_NS;
+        app.tick(now);
+        assert_eq!(app.take_requests(), [back]);
+    }
     app.event(&refused(OP_SET_DISPLAY_MODE));
+    assert_eq!(app.next_tick(), None);
     assert_eq!(
         app.notice().unwrap().text.as_str(),
-        "The display refused 1280 x 800"
+        "Could not go back to 1280 x 800; choose it again"
+    );
+    let lines = lines(&mut app);
+    assert_eq!(
+        lines.last().map(String::as_str),
+        Some("[SET ] mode=1280x800 revert refused code=51 gave-up\n")
+    );
+    assert_eq!(
+        lines.iter().filter(|l| l.ends_with("retrying\n")).count(),
+        REVERT_ATTEMPTS as usize - 1
     );
     app.choose(1);
+    assert_eq!(app.take_requests(), [back]);
+}
+
+#[test]
+fn a_refused_revert_that_then_takes_effect_is_reverted() {
+    let mut app = confirming();
+    app.event(&key(0x29, 0));
+    app.take_requests();
+    app.event(&refused(OP_SET_DISPLAY_MODE));
+    app.tick(SECOND * 10 + REVERT_RETRY_NS);
     assert_eq!(app.take_requests().len(), 1);
+    app.event(&output_changed(1280, 800));
+    assert_eq!(app.next_tick(), None);
+    assert!(lines(&mut app)
+        .last()
+        .is_some_and(|l| l.ends_with("reverted\n")));
+    assert_eq!(app.settings().display, None);
 }
 
 fn click_at(app: &mut App, at: Point) {
+    press_at(app, at, 0);
+}
+
+/// Moves the pointer to `at` and presses there at `time_ns`.
+fn press_at(app: &mut App, at: Point, time_ns: u64) {
     app.event(&Event::PointerMotion {
-        time_ns: 0,
+        time_ns,
         x: fixed(at.x),
         y: fixed(at.y),
     });
     app.event(&Event::PointerButton {
         serial: Serial(3),
-        time_ns: 0,
+        time_ns,
         button: PointerButton::Left,
         state: KeyState::Pressed,
     });
+}
+
+#[test]
+fn keep_is_armed_only_a_while_after_the_confirmation_appears() {
+    let opened = SECOND * 10;
+    let armed = opened + CONFIRM_ARM_NS;
+    let keep = centre(render::confirm_button_rect(Target::Keep).unwrap());
+    let mut app = confirming();
+    assert_eq!(app.confirm().unwrap().opened_ns, opened);
+    // Enter at once, just before the arming delay, or as a repeat after it: nothing.
+    app.event(&key_at(0x28, opened));
+    app.event(&key_at(0x28, armed - 1));
+    app.event(&Event::KeyRepeat {
+        serial: Serial(9),
+        time_ns: armed + SECOND,
+        usage: KeyUsage(0x28),
+        modifiers: Modifiers::from_bits(0).unwrap(),
+    });
+    // Keep clicked at once or just before the delay: nothing either.
+    press_at(&mut app, keep, opened);
+    press_at(&mut app, keep, armed - 1);
+    assert!(app.confirm().is_some());
+    assert_eq!(app.take_save(), None);
+    assert!(app.take_requests().is_empty());
+    // Escape is never held back.
+    let mut early = confirming();
+    early.event(&key_at(0x29, opened));
+    assert_eq!(early.confirm(), None);
+    assert_eq!(early.take_requests().len(), 1);
+    // Revert neither.
+    let mut early = confirming();
+    let revert = centre(render::confirm_button_rect(Target::Revert).unwrap());
+    press_at(&mut early, revert, opened);
+    assert_eq!(early.confirm(), None);
+    // Once armed, Enter keeps.
+    app.event(&key_at(0x28, armed));
+    assert_eq!(app.confirm(), None);
+    assert_eq!(app.take_save().unwrap().display, Some(size(800, 600)));
+}
+
+#[test]
+fn the_confirmation_takes_over_what_the_pointer_is_over() {
+    let mut app = App::new(Settings::DEFAULT, true);
+    app.set_output(1280, 800);
+    app.tick(SECOND * 10);
+    offer_modes(
+        &mut app,
+        &[(800, 600, true), (1280, 800, true)],
+        (1280, 800),
+    );
+    app.show(Page::Display);
+    // The pointer rests on the page underneath, then the new mode takes effect.
+    let at = centre(choice_rect(TextSize::Standard, Page::Display, 1));
+    app.event(&Event::PointerMotion {
+        time_ns: 0,
+        x: fixed(at.x),
+        y: fixed(at.y),
+    });
+    assert_eq!(app.hover(), Some(Target::Choice(1)));
+    app.choose(0);
+    app.take_requests();
+    app.event(&output_changed(800, 600));
+    assert!(app.confirm().is_some());
+    assert_eq!(app.hover(), target_at(&app, at));
+    assert_ne!(app.hover(), Some(Target::Choice(1)));
+    // Kept, the page is back under the pointer.
+    app.event(&key_at(0x28, SECOND * 10 + CONFIRM_ARM_NS));
+    assert_eq!(app.hover(), Some(Target::Choice(1)));
+}
+
+#[test]
+fn without_a_clock_a_new_mode_is_reverted_at_once() {
+    // The clock fails while asking.
+    let mut app = confirming();
+    app.clock_lost();
+    assert_eq!(app.confirm(), None);
+    assert_eq!(app.next_tick(), None, "nothing left to wake for");
+    assert_eq!(app.take_requests().len(), 1);
+    assert!(lines(&mut app)[0].ends_with("reason=clock\n"));
+    // A refused revert is sent again at once rather than on a clock that does not move.
+    app.event(&refused(OP_SET_DISPLAY_MODE));
+    assert!(app.next_tick().is_some());
+    app.clock_lost();
+    assert_eq!(app.take_requests().len(), 1);
+    assert_eq!(app.next_tick(), None);
+
+    // The clock was never read (now 0): no countdown starts.
+    let mut app = App::new(Settings::DEFAULT, true);
+    app.set_output(1280, 800);
+    offer_modes(&mut app, &[(800, 600, true)], (1280, 800));
+    app.show(Page::Display);
+    app.choose(0);
+    app.take_requests();
+    app.event(&output_changed(800, 600));
+    assert_eq!(app.confirm(), None);
+    assert_eq!(app.next_tick(), None);
+    assert_eq!(
+        app.take_requests(),
+        [Request::SetDisplayMode {
+            width: 1280,
+            height: 800
+        }]
+    );
+    // Whatever is pending, the next wake is never at or before the clock as last told.
+    let mut app = confirming();
+    app.tick(SECOND * 10 + CONFIRM_NS - 1);
+    assert!(app.next_tick().unwrap() > SECOND * 10 + CONFIRM_NS - 1);
+}
+
+#[test]
+fn closing_or_stopping_sends_an_unkept_mode_back() {
+    // Closing while asking.
+    let mut app = confirming();
+    assert!(app.close_requested());
+    assert_eq!(
+        app.take_requests(),
+        [Request::SetDisplayMode {
+            width: 1280,
+            height: 800
+        }]
+    );
+    assert!(lines(&mut app)[0].ends_with("reason=close\n"));
+    assert_eq!(app.take_save(), None);
+    // Closing while the new mode is still on its way.
+    let mut app = App::new(Settings::DEFAULT, true);
+    app.set_output(1280, 800);
+    app.tick(SECOND);
+    offer_modes(&mut app, &[(800, 600, true)], (1280, 800));
+    app.show(Page::Display);
+    app.choose(0);
+    app.take_requests();
+    app.leave(crate::app::RevertReason::Stop);
+    assert_eq!(app.pending_mode(), None);
+    assert_eq!(
+        app.take_requests(),
+        [Request::SetDisplayMode {
+            width: 1280,
+            height: 800
+        }]
+    );
+    // Nothing waiting: closing sends nothing.
+    let mut app = App::new(Settings::DEFAULT, true);
+    assert!(app.close_requested());
+    assert!(app.take_requests().is_empty());
+}
+
+/// [`running`], at t=10 s, with 800x600 asked for and shown and the confirmation up.
+fn session_confirming() -> (Box<Session>, FakeHost) {
+    let (mut session, mut host) = running();
+    session.tick(SECOND * 10, &mut host);
+    for (index, (width, flags)) in [(800, ModeFlags::SETTABLE), (1280, ModeFlags::CURRENT)]
+        .into_iter()
+        .enumerate()
+    {
+        let entry = ModeEntry {
+            width_px: width,
+            height_px: if width == 800 { 600 } else { 800 },
+            flags: flags.union(ModeFlags::SETTABLE),
+        };
+        let event = Event::DisplayModeOffered {
+            index: index as u8,
+            count: 2,
+            entry,
+        };
+        session.handle(&event, &mut host);
+    }
+    session.app_mut().show(Page::Display);
+    session.app_mut().choose(0);
+    session.handle(&output_changed(800, 600), &mut host);
+    assert!(session.app().confirm().is_some());
+    host.take();
+    (session, host)
+}
+
+#[test]
+fn a_session_closed_or_stopped_while_asking_sends_the_old_mode_first() {
+    let back = Request::SetDisplayMode {
+        width: 1280,
+        height: 800,
+    };
+    let (mut session, mut host) = session_confirming();
+    let out = session.handle(&Event::CloseRequested { window: window() }, &mut host);
+    assert!(matches!(out, Outcome::Exit(crate::ExitReason::Closed)));
+    let sent = host.take();
+    let at = sent.iter().position(|r| *r == back).expect("sent back");
+    assert!(
+        at < sent
+            .iter()
+            .position(|r| matches!(r, Request::DestroyWindow { .. }))
+            .unwrap()
+    );
+
+    let (mut session, mut host) = session_confirming();
+    assert_eq!(session.stop(&mut host), Outcome::Continue);
+    assert_eq!(host.take(), [back]);
+    assert!(session
+        .app_mut()
+        .take_lines()
+        .iter()
+        .any(|l| l.as_str().ends_with("reason=stop\n")));
+
+    // The clock lost in the session reverts too.
+    let (mut session, mut host) = session_confirming();
+    session.clock_lost(&mut host);
+    assert!(host.take().contains(&back));
 }
 
 #[test]
@@ -647,6 +905,17 @@ fn key(usage: u16, modifiers: u16) -> Event {
         usage: KeyUsage(usage),
         state: KeyState::Pressed,
         modifiers: Modifiers::from_bits(modifiers).unwrap(),
+    }
+}
+
+/// A key pressed at `time_ns`, no modifiers.
+fn key_at(usage: u16, time_ns: u64) -> Event {
+    Event::Key {
+        serial: Serial(9),
+        time_ns,
+        usage: KeyUsage(usage),
+        state: KeyState::Pressed,
+        modifiers: Modifiers::from_bits(0).unwrap(),
     }
 }
 

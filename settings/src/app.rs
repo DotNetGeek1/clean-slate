@@ -45,6 +45,13 @@ const KEY_ESCAPE: KeyUsage = KeyUsage(0x29);
 /// How long a new display mode waits to be kept before the previous one comes back.
 pub const CONFIRM_NS: u64 = 15_000_000_000;
 const SECOND_NS: u64 = 1_000_000_000;
+/// How long the confirmation is on screen before Enter or Keep can keep the new mode: a key
+/// or click meant for the page underneath does not keep a mode the user has not seen.
+pub const CONFIRM_ARM_NS: u64 = SECOND_NS;
+/// Times the previous mode is sent back in all when the compositor refuses it (it is busy
+/// presenting), one [`REVERT_RETRY_NS`] apart, before the app gives up and says so.
+pub const REVERT_ATTEMPTS: u32 = 5;
+pub const REVERT_RETRY_NS: u64 = SECOND_NS;
 
 /// Columns of the display page's grid of sizes.
 pub const MODE_COLUMNS: usize = 2;
@@ -100,8 +107,18 @@ pub struct Confirm {
     pub previous: DisplaySize,
     /// What is shown now.
     pub shown: DisplaySize,
+    /// When it was put up, on the monotonic clock.
+    pub opened_ns: u64,
     /// When it is reverted, on the monotonic clock.
     pub deadline_ns: u64,
+}
+
+impl Confirm {
+    /// Whether a press at `time_ns` (the event's own time) may keep the new mode: it began
+    /// [`CONFIRM_ARM_NS`] or more after the confirmation was put up.
+    pub const fn armed(&self, time_ns: u64) -> bool {
+        time_ns >= self.opened_ns.saturating_add(CONFIRM_ARM_NS)
+    }
 }
 
 /// Why a new display mode was reverted.
@@ -110,6 +127,12 @@ pub enum RevertReason {
     Timeout,
     Escape,
     Button,
+    /// The window was closed before the mode was kept.
+    Close,
+    /// Init stopped the app before the mode was kept.
+    Stop,
+    /// The monotonic clock could not be read, so the countdown cannot run.
+    Clock,
 }
 
 impl RevertReason {
@@ -118,6 +141,9 @@ impl RevertReason {
             Self::Timeout => "timeout",
             Self::Escape => "escape",
             Self::Button => "button",
+            Self::Close => "close",
+            Self::Stop => "stop",
+            Self::Clock => "clock",
         }
     }
 }
@@ -179,6 +205,11 @@ pub struct App {
     confirm: Option<Confirm>,
     /// The previous mode sent back, not yet seen to take effect.
     reverting: Option<DisplaySize>,
+    /// Times `reverting` was sent, and when it is sent again after a refusal.
+    revert_sent: u32,
+    retry_at: Option<u64>,
+    /// Where the pointer is over the window, to find what it is over when the page changes.
+    pointer: Option<Point>,
     /// The monotonic clock as last told ([`Self::tick`]).
     now_ns: u64,
     /// The layout in force before the last `SetKeyboardLayout`, until it is known accepted.
@@ -211,6 +242,9 @@ impl App {
             asked_from: None,
             confirm: None,
             reverting: None,
+            revert_sent: 0,
+            retry_at: None,
+            pointer: None,
             now_ns: 0,
             previous_layout: None,
             save: false,
@@ -278,19 +312,29 @@ impl App {
         })
     }
 
-    /// When the app next needs [`Self::tick`]: the countdown's next whole second, or its end.
+    /// When the app next needs [`Self::tick`]: the countdown's next whole second, or its end,
+    /// or a refused revert's next try. Always after the clock as last told, so a caller that
+    /// sleeps until it never spins.
     pub fn next_tick(&self) -> Option<u64> {
-        let c = self.confirm?;
-        let left = c.deadline_ns.saturating_sub(self.now_ns);
-        let step = match left % SECOND_NS {
-            0 => SECOND_NS.min(left),
-            part => part,
-        };
-        Some(self.now_ns.saturating_add(step.max(1)))
+        let countdown = self.confirm.map(|c| {
+            let left = c.deadline_ns.saturating_sub(self.now_ns);
+            let step = match left % SECOND_NS {
+                0 => SECOND_NS.min(left),
+                part => part,
+            };
+            self.now_ns.saturating_add(step.max(1))
+        });
+        let retry = self
+            .retry_at
+            .map(|at| at.max(self.now_ns.saturating_add(1)));
+        match (countdown, retry) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     /// The monotonic clock moved to `now_ns`: a new mode not kept by its deadline is reverted;
-    /// the countdown repaints.
+    /// a refused revert is sent again when due; the countdown repaints.
     pub fn tick(&mut self, now_ns: u64) {
         self.now_ns = self.now_ns.max(now_ns);
         if let Some(c) = self.confirm {
@@ -298,6 +342,35 @@ impl App {
                 self.revert(RevertReason::Timeout);
             }
             self.changed = true;
+        }
+        if self.retry_at.is_some_and(|at| self.now_ns >= at) {
+            self.retry_at = None;
+            self.send_revert();
+        }
+    }
+
+    /// The monotonic clock could not be read: a countdown cannot run, so a new mode waiting to
+    /// be kept is reverted now, and a refused revert is sent again now rather than on a clock
+    /// that does not move.
+    pub fn clock_lost(&mut self) {
+        if self.confirm.is_some() {
+            self.revert(RevertReason::Clock);
+        }
+        if self.retry_at.take().is_some() {
+            self.send_revert();
+        }
+    }
+
+    /// The app is leaving (its window closed, or init stopping it) with `reason`: a new mode
+    /// not yet kept, or still on its way, is sent back so it does not outlive the app. Best
+    /// effort: the request is queued, and nothing waits for its answer.
+    pub fn leave(&mut self, reason: RevertReason) {
+        if self.confirm.is_some() {
+            self.revert(reason);
+        } else if self.pending_mode.take().is_some() {
+            if let Some(previous) = self.asked_from.take() {
+                self.start_revert(previous, reason);
+            }
         }
     }
 
@@ -432,34 +505,42 @@ impl App {
         self.requests.push(Request::ListDisplayModes);
     }
 
-    /// Closing asks nothing: every choice is already applied and saved.
+    /// Closing asks nothing: every choice is already applied and saved, and a new display mode
+    /// not yet kept is sent back ([`Self::leave`]).
     pub fn close_requested(&mut self) -> bool {
+        self.leave(RevertReason::Close);
         true
     }
 
     pub fn event(&mut self, event: &Event) {
         match *event {
             Event::PointerEnter { x, y, .. } | Event::PointerMotion { x, y, .. } => {
-                self.set_hover(crate::render::target_at(self, point(x, y)));
+                self.pointer = Some(point(x, y));
+                self.rehover();
             }
-            Event::PointerLeave { .. } => self.set_hover(None),
+            Event::PointerLeave { .. } => {
+                self.pointer = None;
+                self.set_hover(None);
+            }
             Event::PointerButton {
                 button: PointerButton::Left,
                 state: KeyState::Pressed,
+                time_ns,
                 ..
             } => {
                 if let Some(target) = self.hover {
-                    self.press(target);
+                    self.press(target, time_ns);
                 }
             }
-            // While a new mode waits to be kept, Enter keeps it and Escape reverts it; nothing
-            // else on the keyboard acts.
+            // While a new mode waits to be kept, Enter keeps it once armed and Escape reverts it
+            // at once; nothing else on the keyboard acts, and a repeat never does.
             Event::Key {
                 usage,
                 state: KeyState::Pressed,
+                time_ns,
                 ..
             } if self.confirm.is_some() => match usage {
-                KEY_ENTER => self.keep(),
+                KEY_ENTER => self.keep_at(time_ns),
                 KEY_ESCAPE => self.revert(RevertReason::Escape),
                 _ => {}
             },
@@ -498,14 +579,15 @@ impl App {
         }
     }
 
-    fn press(&mut self, target: Target) {
+    /// A left press at `time_ns` on `target`.
+    fn press(&mut self, target: Target, time_ns: u64) {
         match target {
             Target::Page(page) => self.show(page),
             Target::Choice(index) => {
                 self.focus = index;
                 self.choose(index);
             }
-            Target::Keep => self.keep(),
+            Target::Keep => self.keep_at(time_ns),
             Target::Revert => self.revert(RevertReason::Button),
         }
         self.changed = true;
@@ -704,17 +786,32 @@ impl App {
                     self.confirm = Some(Confirm {
                         previous,
                         shown: size,
+                        opened_ns: self.now_ns,
                         deadline_ns: self.now_ns.saturating_add(CONFIRM_NS),
                     });
                     self.notify(
                         Tone::Info,
                         "Enter keeps this display mode; Escape goes back",
                     );
+                    // A hover over the page underneath does not carry onto the buttons.
+                    self.rehover();
+                    if self.now_ns == 0 {
+                        // The clock was never read: no countdown could end.
+                        self.clock_lost();
+                    }
                 }
                 _ => self.keep_size(size),
             }
         }
         self.changed = true;
+    }
+
+    /// Enter or Keep pressed at `time_ns`: keeps the new mode only once the confirmation is
+    /// armed ([`Confirm::armed`]); an earlier press does nothing.
+    fn keep_at(&mut self, time_ns: u64) {
+        if self.confirm.is_some_and(|c| c.armed(time_ns)) {
+            self.keep();
+        }
     }
 
     /// Keeps the new mode: it becomes the choice and is saved.
@@ -729,6 +826,7 @@ impl App {
             );
             self.lines.push(line);
             self.changed = true;
+            self.rehover();
         }
     }
 
@@ -743,22 +841,26 @@ impl App {
         });
     }
 
-    /// Sends the previous mode back; nothing is saved.
+    /// Takes the confirmation down and sends the previous mode back; nothing is saved.
     fn revert(&mut self, reason: RevertReason) {
         let Some(c) = self.confirm.take() else {
             return;
         };
-        self.reverting = Some(c.previous);
-        self.requests.push(Request::SetDisplayMode {
-            width: c.previous.width,
-            height: c.previous.height,
-        });
+        self.start_revert(c.previous, reason);
+        self.rehover();
+    }
+
+    fn start_revert(&mut self, previous: DisplaySize, reason: RevertReason) {
+        self.reverting = Some(previous);
+        self.revert_sent = 0;
+        self.retry_at = None;
+        self.send_revert();
         let mut line = Line::new();
         let _ = writeln!(
             line,
             "[SET ] mode={}x{} reverting reason={}",
-            c.previous.width,
-            c.previous.height,
+            previous.width,
+            previous.height,
             reason.word()
         );
         self.lines.push(line);
@@ -766,13 +868,32 @@ impl App {
         let _ = write!(
             text,
             "Going back to {} x {}",
-            c.previous.width, c.previous.height
+            previous.width, previous.height
         );
         self.notice = Some(Notice {
             text,
             tone: Tone::Info,
         });
         self.changed = true;
+    }
+
+    /// Sends `reverting` (again).
+    fn send_revert(&mut self) {
+        if let Some(size) = self.reverting {
+            self.revert_sent += 1;
+            self.requests.push(Request::SetDisplayMode {
+                width: size.width,
+                height: size.height,
+            });
+        }
+    }
+
+    /// What the pointer is over now that the page under it changed.
+    fn rehover(&mut self) {
+        let hover = self
+            .pointer
+            .and_then(|at| crate::render::target_at(self, at));
+        self.set_hover(hover);
     }
 
     fn refused(&mut self, opcode: u16, code: ProtocolError) {
@@ -786,9 +907,45 @@ impl App {
                 let _ = writeln!(line, "[SET ] kb refused code={}", code.code());
                 self.notify(Tone::Warning, "The compositor refused the layout");
             }
+            OP_SET_DISPLAY_MODE if self.pending_mode.is_none() && self.reverting.is_some() => {
+                // The previous mode was refused (the compositor is busy presenting): it is
+                // sent again, a bounded number of times, before the app gives up.
+                let Some(size) = self.reverting else {
+                    return;
+                };
+                if self.revert_sent < REVERT_ATTEMPTS {
+                    self.retry_at = Some(self.now_ns.saturating_add(REVERT_RETRY_NS));
+                    let _ = writeln!(
+                        line,
+                        "[SET ] mode={}x{} revert refused code={} retrying",
+                        size.width,
+                        size.height,
+                        code.code()
+                    );
+                } else {
+                    self.reverting = None;
+                    let _ = writeln!(
+                        line,
+                        "[SET ] mode={}x{} revert refused code={} gave-up",
+                        size.width,
+                        size.height,
+                        code.code()
+                    );
+                    let mut text = Text::<64>::new();
+                    let _ = write!(
+                        text,
+                        "Could not go back to {} x {}; choose it again",
+                        size.width, size.height
+                    );
+                    self.notice = Some(Notice {
+                        text,
+                        tone: Tone::Warning,
+                    });
+                }
+            }
             OP_SET_DISPLAY_MODE => {
                 self.asked_from = None;
-                let size = self.pending_mode.take().or(self.reverting.take());
+                let size = self.pending_mode.take();
                 let _ = writeln!(line, "[SET ] mode refused code={}", code.code());
                 let mut text = Text::<64>::new();
                 match size {
