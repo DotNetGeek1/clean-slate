@@ -396,13 +396,13 @@ impl Scheduler {
         None
     }
 
+    /// Clears the process's exited threads. The caller cancels the process's waits first
+    /// (`wait::cancel_waiters_for_process`): that wakes threads through the scheduler global,
+    /// so it must not run while this method holds `&mut self` (#521).
     pub(crate) fn reap_threads_for_process(
         &mut self,
         process_id: u64,
     ) -> Result<ReapedThreads, &'static str> {
-        if let Some(generation) = crate::process::live_instance_generation(process_id) {
-            wait::cancel_waiters_for_process(process_id, generation);
-        }
         for thread in &self.threads {
             if thread.owner_process_id != process_id || thread.state == ThreadState::Empty {
                 continue;

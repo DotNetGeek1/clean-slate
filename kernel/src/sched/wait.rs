@@ -728,6 +728,38 @@ pub(crate) fn consume_pending_wake_for_tests(key: WaitKey) -> bool {
     wait_table_mut().consume_pending_wake(key)
 }
 
+/// Registers a waiter of instance `(pid, generation)` on `key` for the thread at
+/// `thread_index`, as a block would.
+#[cfg(test)]
+pub(crate) fn register_waiter_for_tests(
+    pid: u64,
+    generation: InstanceGeneration,
+    thread_index: usize,
+    key: WaitKey,
+) {
+    wait_table_mut()
+        .enqueue(WaiterSlot {
+            active: true,
+            pid,
+            generation,
+            tid: thread_index as u64,
+            thread_index,
+            key,
+            deadline: None,
+        })
+        .expect("waiter slot");
+}
+
+/// Waiters of `pid` still registered.
+#[cfg(test)]
+pub(crate) fn waiters_of_for_tests(pid: u64) -> usize {
+    wait_table_mut()
+        .slots
+        .iter()
+        .filter(|slot| slot.active && slot.pid == pid)
+        .count()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

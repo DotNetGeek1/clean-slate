@@ -456,8 +456,13 @@ fn run_teardown_hook(
         }
         TeardownHook::ThreadReap => {
             released.threads = Some(without_interrupts(|| unsafe {
+                let resources = scheduler_mut().resources_for_process(ctx.process_id);
+                // #521: cancelling the waits wakes threads through the scheduler global, so it
+                // runs before the scheduler is borrowed for the reap, not inside it.
+                if let Some(generation) = crate::process::live_instance_generation(ctx.process_id) {
+                    crate::sched::wait::cancel_waiters_for_process(ctx.process_id, generation);
+                }
                 let scheduler = scheduler_mut();
-                let resources = scheduler.resources_for_process(ctx.process_id);
                 let reaped = scheduler.reap_threads_for_process(ctx.process_id)?;
                 if reaped.threads != resources.threads {
                     return Err("scheduler thread cleanup count diverged from teardown snapshot");
@@ -867,6 +872,40 @@ mod tests {
             }
         });
         (ran, result)
+    }
+
+    /// #521: the thread-reap hook cancels the process's waits itself, before it borrows the
+    /// scheduler for the reap, so no waiter of the process outlives its teardown. The M10 port
+    /// self-test traces every hook and fails a hook run out of the full order, as this one is.
+    #[cfg(not(feature = "m10-port-self-test"))]
+    #[test]
+    fn the_thread_reap_hook_cancels_the_process_waits() {
+        const PID: u64 = 4_522;
+        crate::process::register_test_process(PID);
+        let generation = crate::process::live_instance_generation(PID).expect("registered");
+        crate::sched::wait::register_waiter_for_tests(
+            PID,
+            generation,
+            5,
+            crate::sched::wait::WaitKey(0x5B << 56 | 1),
+        );
+        assert_eq!(crate::sched::wait::waiters_of_for_tests(PID), 1);
+        let mut allocator = test_allocator();
+        let mut ctx = TeardownContext {
+            process_id: PID,
+            instance_generation: generation,
+            address_space_root: 0,
+            allocator: &mut allocator,
+        };
+        let mut released = ReleasedResources::default();
+        run_teardown_hook(
+            TeardownHook::ThreadReap,
+            &mut ctx,
+            &EXTERNAL_TEARDOWN,
+            &mut released,
+        )
+        .expect("thread reap");
+        assert_eq!(crate::sched::wait::waiters_of_for_tests(PID), 0);
     }
 
     fn hook_failure(hook: TeardownHook) -> &'static str {
