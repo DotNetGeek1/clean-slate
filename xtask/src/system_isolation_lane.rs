@@ -482,6 +482,43 @@ const KEY_PACE: Duration = Duration::from_millis(200);
 /// Launch audit fields the window holds, and how many of each: its console line and its
 /// graphics client capability. Every other authority field must be 0.
 const WINDOW_AUTHORITY: [(&str, u64); 2] = [("console", 1), ("gfx-client", 1)];
+/// The launch audit's authority fields (`kernel/src/service/system_init.rs`): each must be 0
+/// for the window but the ones in [`WINDOW_AUTHORITY`]. `app-names` is #448's names-only
+/// handle on the apps folder.
+const AUTHORITY_FIELDS: [&str; 32] = [
+    "console",
+    "block-device",
+    "object-service",
+    "network",
+    "net-client",
+    "net-client-entitlement",
+    "tmp-objects",
+    "gfx-serve",
+    "gfx-shell",
+    "gfx-client",
+    "gfx-settings",
+    "display",
+    "input",
+    "audit-read",
+    "audit-store",
+    "con-serve",
+    "con-device",
+    "con-client",
+    "launch-serve",
+    "launch-client",
+    "power",
+    "observe",
+    "ledger-serve",
+    "ledger-read",
+    "ledger-names",
+    "app-names",
+    "other",
+    "presenter",
+    "input-consumer",
+    "raw-net-link",
+    "linux",
+    "console-input",
+];
 /// Launch audit fields that count what the process made or how it is set up, not authority it
 /// was given. `presenter` and `input-consumer` are not among them: the window must have neither
 /// (both `=0`).
@@ -512,10 +549,19 @@ fn check_window_authority(segment: &str, pid: u64) -> Result<String, String> {
     let (_, rest) = whole_line(segment, &prefix).ok_or_else(|| format!("no {prefix:?}"))?;
     for token in rest.split_whitespace() {
         let Some((key, value)) = token.split_once('=') else {
-            continue;
+            return Err(format!(
+                "the launch audit has a token {token:?} with no value: {rest:?}"
+            ));
         };
         if key == "matches-manifest" || AUDIT_COUNTS.contains(&key) {
             continue;
+        }
+        // A field this check does not know may be authority it does not judge: fail, so the
+        // list is brought up to date rather than the field passing unseen.
+        if !AUTHORITY_FIELDS.contains(&key) {
+            return Err(format!(
+                "the launch audit has a field this lane does not know, {key}={value}: {rest:?}"
+            ));
         }
         let want = WINDOW_AUTHORITY
             .iter()
@@ -1735,7 +1781,7 @@ mod tests {
         }
     }
 
-    const AUTHORITY: &str = "[SVC ] authority service=21257 pid=15 lifecycle-control=0 console=1 block-device=0 object-service=0 network=0 net-client=0 net-client-entitlement=0 tmp-objects=0 gfx-serve=0 gfx-shell=0 gfx-client=1 gfx-settings=0 display=0 input=0 audit-read=0 audit-store=0 con-serve=0 con-device=0 con-client=0 launch-serve=0 launch-client=0 power=0 observe=0 ledger-serve=0 ledger-read=0 ledger-names=0 other=0 revoked=0 allowance=0 owned-endpoints=0 ports=0 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=0 linux=0 console-input=0 matches-manifest=1";
+    const AUTHORITY: &str = "[SVC ] authority service=21257 pid=15 lifecycle-control=0 console=1 block-device=0 object-service=0 network=0 net-client=0 net-client-entitlement=0 tmp-objects=0 gfx-serve=0 gfx-shell=0 gfx-client=1 gfx-settings=0 display=0 input=0 audit-read=0 audit-store=0 con-serve=0 con-device=0 con-client=0 launch-serve=0 launch-client=0 power=0 observe=0 ledger-serve=0 ledger-read=0 ledger-names=0 app-names=0 other=0 revoked=0 allowance=0 owned-endpoints=0 ports=0 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=0 linux=0 console-input=0 matches-manifest=1";
 
     #[test]
     fn the_window_holds_its_console_and_a_graphics_client_and_nothing_else() {
@@ -1751,6 +1797,8 @@ mod tests {
             ("matches-manifest=1", "matches-manifest=0"),
             ("presenter=0", "presenter=1"),
             ("input-consumer=0", "input-consumer=1"),
+            ("app-names=0", "app-names=1"),
+            ("console-input=0", "console-input=0 future-grant=0"),
         ] {
             let changed = segment.replace(from, to);
             assert_ne!(changed, segment, "{from}");
