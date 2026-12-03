@@ -12,6 +12,7 @@ clean-slate-playground = { path = "../playground" }
 clean-slate-terminal = { path = "../terminal" }
 clean-slate-monitor = { path = "../monitor" }
 clean-slate-documents = { path = "../documents" }
+clean-slate-settings = { path = "../settings" }
 clean-slate-desktop-shell = { path = "../desktop-shell" }
 clean-slate-raster = { path = "../raster" }
 clean-slate-ui = { path = "../ui" }

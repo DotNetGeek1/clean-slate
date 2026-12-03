@@ -1571,6 +1571,7 @@ dependencies = [
  "clean-slate-rootfs",
  "clean-slate-sdk-build",
  "clean-slate-service-fixtures",
+ "clean-slate-settings",
  "clean-slate-store",
  "clean-slate-terminal",
  "clean-slate-ui",

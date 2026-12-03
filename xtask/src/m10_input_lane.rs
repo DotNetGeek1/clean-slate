@@ -221,6 +221,9 @@ mod tests {
             "dot" => 0x37,
             "slash" => 0x38,
             "semicolon" => 0x33,
+            "apostrophe" => 0x34,
+            "bracket_left" => 0x2F,
+            "equal" => 0x2E,
             letter if letter.len() == 1 && letter.as_bytes()[0].is_ascii_lowercase() => {
                 0x04 + (letter.as_bytes()[0] - b'a')
             }

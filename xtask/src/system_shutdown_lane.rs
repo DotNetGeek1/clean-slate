@@ -56,7 +56,7 @@ const POWER_RIGHTS: &str = " rights=connect|launch_power";
 const POWERED_ROWS: usize = 2;
 /// The kernel's ACPI S5 and reset lines (`kernel/src/power`).
 pub(crate) const OFF_LINE: &str = "[PWR ] off slp_typ=";
-const RESET_LINE: &str = "[PWR ] reset method=";
+pub(crate) const RESET_LINE: &str = "[PWR ] reset method=";
 
 /// The `[INIT] stop` lines a system stop of the default desktop must log, in order: every
 /// row init starts at boot, last first except the audit reader, which stops after every row
