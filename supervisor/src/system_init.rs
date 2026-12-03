@@ -19,7 +19,13 @@
 //! `[INIT] stop <name> ok|timeout|fault service=<id>`: `ok` when it exited by itself,
 //! `timeout` when the kernel (or, as a fallback, init) terminated it at the deadline, `fault`
 //! when it crashed. A crash of any service during the stop is not restarted. After the last row
-//! init logs `[INIT] system stopped`. #375: the request carries a [`StopAction`]. With
+//! init logs `[INIT] system stopped`. The request line counts the rows running when the stop
+//! began and the stopped line the rows it ended, so the two can differ: a row that ends by
+//! itself after the stop began and before the stop reaches it, with its end read first, is not
+//! stopped and not counted. A running one-shot row (#568) that ends that way is the exception:
+//! it is counted and logged `stop <name> ok`, since a one-shot row's job is to end, and once a
+//! stop has begun the kernel reports every exit `Exited`, so a one-shot that fails then (a
+//! nonzero code, out of memory) is logged `ok` too. #375: the request carries a [`StopAction`]. With
 //! `Stay` init then waits with no deadline; with `PowerOff` or `Restart` the line names the
 //! action and [`SystemInit::power_action`] tells `bin/init.rs` to call the kernel's `POWER`
 //! (#372). Should that call return, init logs why and waits as for `Stay`.
@@ -2398,7 +2404,7 @@ pub(crate) mod tests {
         assert_terminated_nothing_and_base_untouched(&harness);
     }
 
-    /// #356: an app whose heap runs out logs and exits normally (`exit_out_of_memory`), and that
+    /// #356: an app whose heap runs out logs and exits with code 1 (`exit_out_of_memory`), and that
     /// exit is restarted like any other: every time while it keeps reaching ready, with the
     /// row's heap budget each time.
     #[test]

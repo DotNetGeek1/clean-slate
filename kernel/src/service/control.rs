@@ -3109,6 +3109,20 @@ mod tests {
             exit(running, FILE_PICKER_SERVICE_ID, 0),
             LifecycleEventKind::Faulted
         );
+        // Once a system stop has begun every exit is `Exited`, a one-shot row's failed one
+        // too (#406): nothing restarts in a stop, and init logs it `stop … ok`.
+        let mut controller = ServiceLifecycleController::new();
+        controller.use_scenario_manifest(SYSTEM_TERMINAL_DESKTOP_MANIFEST);
+        controller.services[0] = live_record(SETTINGS_APPLY_SERVICE_ID, 161);
+        controller.system_stopping = true;
+        assert_eq!(
+            controller
+                .notify_exit_trap_live_process(161, 0, 1)
+                .expect("published")
+                .expect("event")
+                .kind,
+            LifecycleEventKind::Exited
+        );
     }
 
     /// #406: once init has begun a system stop, a row that exits before its own `Stop` (the

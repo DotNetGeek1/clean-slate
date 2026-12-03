@@ -362,7 +362,9 @@ pub enum Start {
     /// failure, init counts the row `done` (settled, not running, not down) and never starts it
     /// again, and a system stop skips it. An exit before the ready report, a nonzero code or a
     /// fault is a failure as for any row. Such a row is native, restarts `Never`, has no
-    /// `launch_name` and no liveness period, and no row depends on it.
+    /// `launch_name` and no liveness period, and no row depends on it. Once a system stop has
+    /// begun the kernel reports every exit `Exited`, whatever its code, so a one-shot instance
+    /// that fails then is counted with the stopped rows as `ok`; nothing restarts in a stop.
     AtBootOnce,
 }
 
