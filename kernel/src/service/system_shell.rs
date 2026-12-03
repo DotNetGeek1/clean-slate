@@ -94,6 +94,7 @@ impl LinuxGrants {
                 | Grant::AppState
                 | Grant::SettingsReader
                 | Grant::AppInstaller
+                | Grant::AppNames
                 | Grant::LedgerService
                 | Grant::LedgerReader => {
                     return Err("system shell: native grant on a Linux row");

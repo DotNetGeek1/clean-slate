@@ -1982,6 +1982,7 @@ const fn rollback_failure_message(grant: Grant) -> &'static str {
         Grant::AppState => "app state grant rollback teardown failed",
         Grant::SettingsReader => "settings reader grant rollback teardown failed",
         Grant::AppInstaller => "apps folder grant rollback teardown failed",
+        Grant::AppNames => "apps folder names grant rollback teardown failed",
         Grant::LedgerService => "ledger port rollback teardown failed",
         Grant::LedgerReader => "ledger reader grant rollback teardown failed",
     }

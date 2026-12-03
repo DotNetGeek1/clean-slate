@@ -7,7 +7,8 @@
 //! (`Grant::HomeDirectory`, #390, or `Grant::DocumentsDirectory`, #414), or the Settings
 //! row's state directory read-only for `Grant::SettingsReader` (#473), its own state
 //! directory only when it holds `Grant::AppState` (#464), the apps folder only when it holds
-//! `Grant::AppInstaller` (#447), and the tier of the desktop mode init runs with.
+//! `Grant::AppInstaller` (#447) or, names only, `Grant::AppNames` (#448), and the tier of the
+//! desktop mode init runs with.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -184,10 +185,13 @@ pub(crate) fn launch_page_for(
         Some(id) => Some((grant_directory(pid, id)?, id)),
         None => None,
     };
-    // #447: the apps folder, for the native shell rows' `app` command only.
+    // #447: the apps folder, for the native shell rows' `app` command only; #448: names only,
+    // for the desktop shell's rail. No image may hold both grants.
+    let apps_id = clean_slate_native_abi::apps::APPS_DIRECTORY_ID;
     let apps = if spec.grants(Grant::AppInstaller) {
-        let id = clean_slate_native_abi::apps::APPS_DIRECTORY_ID;
-        Some((grant_directory(pid, id)?, id))
+        Some((grant_directory(pid, apps_id)?, apps_id))
+    } else if spec.grants(Grant::AppNames) {
+        Some((grant_names_only(pid, apps_id)?, apps_id))
     } else {
         None
     };
@@ -239,6 +243,23 @@ fn grant_read_only_directory(pid: u64, id: u64) -> Result<u64, &'static str> {
     .map(|handle| handle.encode())
     .map_err(|_| "desktop row settings reader grant failed")
 }
+
+/// #448: root names-only `INSPECT | DIRECTORY` on folder `id`, the apps folder: listings and
+/// lookups of names and lengths, never ledgered, and no `READ` or `WRITE`, so no file's bytes
+/// are read and nothing is created, written, renamed or removed through it.
+fn grant_names_only(pid: u64, id: u64) -> Result<u64, &'static str> {
+    crate::capability::object::grant_object_capability(
+        clean_slate_capability::HolderId(pid),
+        id,
+        APP_NAMES_RIGHTS,
+    )
+    .map(|handle| handle.encode())
+    .map_err(|_| "desktop row app names grant failed")
+}
+
+/// The rights `Grant::AppNames` gives on the apps folder (#448).
+pub(crate) const APP_NAMES_RIGHTS: clean_slate_capability::Rights =
+    clean_slate_capability::Rights::INSPECT.union(clean_slate_capability::Rights::DIRECTORY);
 
 /// The `(handle, id)` pairs a page carries, each when the row holds its grant.
 #[derive(Clone, Copy, Default)]
@@ -465,6 +486,31 @@ mod tests {
         ] {
             assert!(!spec.grants(Grant::AppInstaller), "{:#x}", spec.id.0);
         }
+    }
+
+    /// #448: the desktop shell's apps handle is names only (no `READ`, no `WRITE`), it is the
+    /// only row that holds that grant, and no row holds it beside the installer grant.
+    #[test]
+    fn only_the_desktop_shell_holds_the_names_only_apps_grant() {
+        use clean_slate_capability::Rights;
+        use clean_slate_service_fixtures::manifest::{
+            DESKTOP_SHELL_SERVICE_SPEC, SYSTEM_TERMINAL_DESKTOP_MANIFEST,
+        };
+        assert!(DESKTOP_SHELL_SERVICE_SPEC.grants(Grant::AppNames));
+        assert!(!DESKTOP_SHELL_SERVICE_SPEC.grants(Grant::AppInstaller));
+        for spec in SYSTEM_TERMINAL_DESKTOP_MANIFEST {
+            assert_eq!(
+                spec.grants(Grant::AppNames),
+                spec.id == SHELL_SERVICE_ID,
+                "{:#x}",
+                spec.id.0
+            );
+            assert!(!(spec.grants(Grant::AppNames) && spec.grants(Grant::AppInstaller)));
+        }
+        assert_eq!(APP_NAMES_RIGHTS, Rights::INSPECT.union(Rights::DIRECTORY));
+        assert!(!APP_NAMES_RIGHTS.contains(Rights::READ));
+        assert!(!APP_NAMES_RIGHTS.contains(Rights::WRITE));
+        assert!(!APP_NAMES_RIGHTS.contains(Rights::DELEGATE));
     }
 
     #[test]

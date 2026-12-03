@@ -3324,6 +3324,180 @@ mod tests {
         );
     }
 
+    /// #448, the kernel and the storage service together: the desktop shell's `Grant::AppNames`
+    /// capability (root `INSPECT | DIRECTORY` on the apps folder) lists the folder and looks up
+    /// names, unledgered, and nothing else: it cannot read a package's or a record's bytes,
+    /// write, truncate, create, rename, remove or open a folder, and nothing in the folder
+    /// changes.
+    #[test]
+    fn the_rails_names_only_apps_capability_lists_and_does_nothing_else() {
+        use clean_slate_block::fake::FakeBlockDevice;
+        use clean_slate_block::{BlockDeviceId, BlockGeometry};
+        use clean_slate_native_abi::apps::APPS_DIRECTORY_ID;
+        use clean_slate_native_abi::object::{encode_rename, OBJECT_OP_CREATE_FOLDER};
+        use clean_slate_store::service::{
+            ensure_folder_directories, resolve_folder_directory, serve,
+        };
+        use clean_slate_store::ObjectStore;
+
+        const APPS: u64 = APPS_DIRECTORY_ID;
+        type Served = (u64, Option<std::vec::Vec<u8>>);
+
+        let geometry = BlockGeometry::new(BlockDeviceId::new(32), 512, 1024, 8, false).unwrap();
+        let mut store = ObjectStore::format(FakeBlockDevice::new(geometry).unwrap()).unwrap();
+        ensure_folder_directories(&mut store).unwrap();
+        let mut table = CapabilityTable::<32>::new();
+        let (installer, shell) = (HolderId(9), HolderId(11));
+        let rwd = Rights::READ.union(Rights::WRITE).union(Rights::DIRECTORY);
+        let apps_handle = grant_folder(&mut table, installer, APPS, rwd);
+        let names = Rights::INSPECT.union(Rights::DIRECTORY);
+        let names_handle = grant_folder(&mut table, shell, APPS, names);
+
+        // What `SUBMIT_AT` does (`authorize_object_op`): a listing or lookup needs `DIRECTORY`
+        // and either `READ` or, names only, `INSPECT`; every other op its own rights. Then the
+        // kernel's reach and the service with the attested directory. Returns whether the
+        // request would be unledgered.
+        let submit = |store: &mut ObjectStore<FakeBlockDevice>,
+                      holder: HolderId,
+                      handle: u64,
+                      op: u64,
+                      object: u64,
+                      offset: u64,
+                      payload: &[u8]|
+         -> Result<(Served, bool), CapabilityError> {
+            let required = if matches!(op, OBJECT_OP_LIST | OBJECT_OP_LOOKUP) {
+                Rights::DIRECTORY
+            } else {
+                required_rights(op).unwrap()
+            };
+            let record = table.authorize_class(
+                holder,
+                CapabilityHandle::decode(handle)?,
+                ResourceClass::PersistentObject,
+                required,
+            )?;
+            let unledgered = names_only(op, record.rights).ok_or(CapabilityError::MissingRight)?;
+            let epoch = object_epoch(record.resource, record.rights, object)?;
+            folder_op_target(record.resource, op, offset)?;
+            let mut request = ObjectServiceRequest::new(1, op, object, payload.len() as u64);
+            request.epoch = epoch;
+            request.offset = offset;
+            request.directory = record.resource.id;
+            request.payload[..payload.len()].copy_from_slice(payload);
+            Ok((serve(store, &request, payload, 1 << 20), unledgered))
+        };
+        let created = |served: Result<(Served, bool), CapabilityError>| {
+            let ((status, bytes), _) = served.unwrap();
+            assert_eq!(status, 0);
+            FolderRecord::decode(&bytes.unwrap()).unwrap().id
+        };
+
+        // The installer installs a package and its record.
+        let package = created(submit(
+            &mut store,
+            installer,
+            apps_handle,
+            OBJECT_OP_CREATE_FILE,
+            APPS,
+            0,
+            b"hello.csapp",
+        ));
+        let record = created(submit(
+            &mut store,
+            installer,
+            apps_handle,
+            OBJECT_OP_CREATE_FILE,
+            APPS,
+            0,
+            b"hello.app",
+        ));
+        let ((status, _), _) = submit(
+            &mut store,
+            installer,
+            apps_handle,
+            OBJECT_OP_WRITE_AT,
+            package,
+            0,
+            b"CSAPPKG",
+        )
+        .unwrap();
+        assert_eq!(status, 0);
+        let apps = resolve_folder_directory(&store, APPS).unwrap();
+
+        // The rail lists the folder and looks a name up, and neither is ledgered.
+        let ((status, listing), unledgered) = submit(
+            &mut store,
+            shell,
+            names_handle,
+            OBJECT_OP_LIST,
+            APPS,
+            0,
+            b"",
+        )
+        .unwrap();
+        assert!(unledgered && status == 0);
+        let listed: std::vec::Vec<_> = listing
+            .unwrap()
+            .chunks_exact(FOLDER_RECORD_BYTES)
+            .map(|bytes| FolderRecord::decode(bytes).unwrap())
+            .collect();
+        let names_listed: std::vec::Vec<&[u8]> =
+            listed.iter().map(|record| record.name()).collect();
+        assert_eq!(names_listed, [&b"hello.csapp"[..], b"hello.app"]);
+        assert_eq!(listed[0].len, 7);
+        let ((status, _), unledgered) = submit(
+            &mut store,
+            shell,
+            names_handle,
+            OBJECT_OP_LOOKUP,
+            APPS,
+            0,
+            b"hello.app",
+        )
+        .unwrap();
+        assert!(unledgered && status == 0);
+
+        // Everything else is refused by the kernel before the service sees it.
+        let rename = {
+            let (payload, len) = encode_rename(b"hello.app", b"other.app").unwrap();
+            payload[..len].to_vec()
+        };
+        let refused = [
+            (OBJECT_OP_READ_AT, package, 0, &b""[..]),
+            (OBJECT_OP_READ_AT, record, 0, b""),
+            (OBJECT_OP_WRITE_AT, package, 0, b"x"),
+            (OBJECT_OP_WRITE_AT, record, 0, b"x"),
+            (OBJECT_OP_TRUNCATE, record, 0, b""),
+            (OBJECT_OP_DELETE, package, 0, b""),
+            (OBJECT_OP_COMMIT, APPS, 0, b""),
+            (OBJECT_OP_CREATE_FILE, APPS, 0, b"planted.app"),
+            (OBJECT_OP_CREATE_FOLDER, APPS, 0, b"planted"),
+            (OBJECT_OP_REMOVE, APPS, 0, b"hello.app"),
+            (OBJECT_OP_REMOVE, APPS, 0, b"hello.csapp"),
+            (OBJECT_OP_RENAME, APPS, APPS, &rename[..]),
+            (OBJECT_OP_OPEN_FOLDER, apps, 0, b""),
+        ];
+        for (op, object, offset, payload) in refused {
+            assert_eq!(
+                submit(&mut store, shell, names_handle, op, object, offset, payload),
+                Err(CapabilityError::MissingRight),
+                "op {op} on {object:#x}"
+            );
+        }
+
+        // Nothing in the apps folder changed.
+        let mut out = [0u8; 16];
+        assert_eq!(store.read_object_at(package, 0, &mut out), Ok(7));
+        assert_eq!(&out[..7], b"CSAPPKG");
+        let after: std::vec::Vec<_> = store
+            .list(apps)
+            .unwrap()
+            .into_iter()
+            .map(|child| child.name)
+            .collect();
+        assert_eq!(after, ["hello.csapp", "hello.app"]);
+    }
+
     /// #509: a capability with `INSPECT | DIRECTORY` and no `READ` lists and looks up names,
     /// reads nothing, and is never ledgered: the ledger's own name lookups.
     #[test]
