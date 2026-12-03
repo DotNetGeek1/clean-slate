@@ -123,9 +123,15 @@ impl<St: Store> LastOpen<St> {
     }
 
     /// After each event: records the open document when it changed (opened, made or
-    /// renamed). A failed write turns the feature off.
+    /// renamed). A file opened from elsewhere (#460) is not a Documents name and is not
+    /// recorded: the last Documents file stays the one recorded. A failed write turns the
+    /// feature off.
     pub fn note(&mut self, app: &App) {
-        let Some(open) = app.open_file().map(|open| open.name) else {
+        let Some(open) = app
+            .open_file()
+            .filter(|open| !open.elsewhere)
+            .map(|open| open.name)
+        else {
             return;
         };
         if self.recorded == Some(open) {

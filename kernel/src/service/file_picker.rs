@@ -269,12 +269,13 @@ fn live_generation(pid: u64) -> Option<u64> {
 /// id, when that row's image is the file picker.
 fn live_picker() -> Option<HolderId> {
     use clean_slate_service_fixtures::manifest::ServiceImage;
-    let controller = unsafe { crate::service::service_lifecycle_controller_mut() };
-    let pid = controller.live_pid(clean_slate_service_fixtures::FILE_PICKER_SERVICE_ID)?;
-    controller
-        .live_row_for_pid(pid)
-        .is_some_and(|row| row.image == ServiceImage::FilePicker)
-        .then_some(HolderId(pid))
+    crate::service::control::with_service_lifecycle_controller(|controller| {
+        let pid = controller.live_pid(clean_slate_service_fixtures::FILE_PICKER_SERVICE_ID)?;
+        controller
+            .live_row_for_pid(pid)
+            .is_some_and(|row| row.image == ServiceImage::FilePicker)
+            .then_some(HolderId(pid))
+    })
 }
 
 /// `PORT_OP_PICK_BEGIN`: opens a session; returns the picker's pid.

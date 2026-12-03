@@ -1,9 +1,13 @@
 //! Opening a file into the editor: the whole object read from its start, capped at the
-//! editor's limits, and a reason when the file can only be read.
+//! editor's limits, and a reason when the file can only be read. A file from Documents is
+//! read by name ([`load`]); a file the person picked elsewhere (#460) through its handle
+//! ([`load_picked`]).
 
 use alloc::string::String;
 use alloc::vec;
+use alloc::vec::Vec;
 
+use clean_slate_runtime::picker::PickedFile;
 use clean_slate_runtime::Error;
 use clean_slate_ui::editor::Limits;
 
@@ -46,7 +50,8 @@ impl ReadOnly {
 pub struct Loaded {
     /// What the editor shows.
     pub text: String,
-    /// The length the folder records.
+    /// The length the folder records; for a picked file, the bytes read, at most one past
+    /// the editor's text limit (its length is not known otherwise).
     pub len: u64,
     pub read_only: Option<ReadOnly>,
 }
@@ -62,6 +67,28 @@ pub fn load(store: &mut dyn Store, name: &[u8], limits: Limits) -> Result<Loaded
     let mut bytes = vec![0u8; (len as usize).min(cap)];
     let read = store.read(name, &mut bytes)?;
     bytes.truncate(read);
+    Ok(fit(bytes, len, limits))
+}
+
+/// Reads the picked `file` whole, up to `limits.text_bytes` bytes, and fits it to the
+/// editor's limits as [`load`] does. Its length is not known beforehand, so one byte more
+/// than the limit is read: a file that fills it is larger and opens read-only.
+pub fn load_picked(
+    store: &mut dyn Store,
+    file: &PickedFile,
+    limits: Limits,
+) -> Result<Loaded, Error> {
+    let cap = limits.text_bytes as usize;
+    let mut bytes = vec![0u8; cap + 1];
+    let read = store.read_picked(file, &mut bytes)?;
+    bytes.truncate(read.min(cap));
+    Ok(fit(bytes, read as u64, limits))
+}
+
+/// The first `bytes` of a file `len` bytes long as the editor shows them, and why it is
+/// read-only if it is.
+fn fit(bytes: Vec<u8>, len: u64, limits: Limits) -> Loaded {
+    let cap = limits.text_bytes as usize;
     let mut read_only = (len as usize > cap).then_some(ReadOnly::TooLarge);
     let mut text = match String::from_utf8(bytes) {
         Ok(text) => text,
@@ -83,11 +110,11 @@ pub fn load(store: &mut dyn Store, name: &[u8], limits: Limits) -> Result<Loaded
         text.truncate(cut);
         read_only = read_only.or(Some(ReadOnly::TooManyLines));
     }
-    Ok(Loaded {
+    Loaded {
         text,
         len,
         read_only,
-    })
+    }
 }
 
 /// `bytes` with each invalid sequence as U+FFFD, cut to `cap` bytes at a character boundary.

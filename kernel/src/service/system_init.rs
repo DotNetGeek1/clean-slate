@@ -519,19 +519,20 @@ impl fmt::Display for HeldAuthority {
 
 /// Checks that the instance `pid` of `service` holds exactly the authority its manifest row
 /// `spec` names. Logs the comparison; a mismatch is also a `[FAIL]` line and an error.
+/// `network_instance_live` says whether a network instance is live; the controller, which
+/// calls this from inside its launch, passes it down (#521).
 #[cfg(clean_slate_system_init)]
 pub(crate) fn audit_service_authority(
     service: ServiceId,
     pid: u64,
     spec: Option<&ServiceSpec>,
+    network_instance_live: bool,
 ) -> Result<(), &'static str> {
     use clean_slate_capability::{
         AuditEvent, AuditKind, HolderId, PolicyRefusal, ResourceRef, Rights,
     };
 
     let held = HeldAuthority::of(pid);
-    let network_instance_live =
-        crate::service::instance_generation::live_network_instance_generation().is_some();
     let matches = held == HeldAuthority::for_row(spec, network_instance_live);
     kernel_log_fmt(format_args!(
         "[SVC ] authority service={} pid={pid} {held} matches-manifest={}\n",

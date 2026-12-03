@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! +-- sidebar (240) ---------+-- main -------------------------------------------+
-//! | Documents          3/15  | name  •                                    [Save] |
+//! | Documents          3/15  | name  •         [Open other] [Save copy]   [Save] |
 //! |--------------------------|---------------------------------------------------|
 //! | > notes            1.2K  |  1 | the editor (#413), line numbers on the left   |
 //! |   todo               88B |  2 |                                               |
@@ -12,7 +12,8 @@
 //! +--------------------------+---------------------------------------------------+
 //! ```
 //!
-//! A prompt is a card over the middle of the window. Painting is a pure function of the
+//! A file opened from elsewhere (#460) has a caption after its name (`from elsewhere`) and no
+//! row in the list. A prompt is a card over the middle of the window. Painting is a pure function of the
 //! [`App`], so every change repaints the window whole.
 
 use core::fmt::Write;
@@ -26,7 +27,7 @@ use clean_slate_ui::text;
 use clean_slate_ui::tokens::Rgba;
 use clean_slate_ui::widgets::{Button as UiButton, Card, WidgetState, BUTTON_HEIGHT};
 
-use crate::app::{App, Button, Prompt, Target, Tone, THEME};
+use crate::app::{App, Button, OpenFile, Prompt, Target, Tone, THEME};
 use crate::text::Text;
 
 pub const WINDOW_SIZE: Size = Size {
@@ -45,6 +46,10 @@ const SIDE_BUTTON_GAP: u32 = 4;
 pub const BAR_HEIGHT: u32 = 48;
 pub const STATUS_HEIGHT: u32 = 24;
 const SAVE_WIDTH: u32 = 72;
+const SAVE_COPY_WIDTH: u32 = 88;
+const OPEN_OTHER_WIDTH: u32 = 96;
+/// Between the title bar's buttons.
+const BAR_GAP: u32 = 4;
 const DOT: u32 = 8;
 const PROMPT_SIZE: Size = Size {
     width: 384,
@@ -95,16 +100,19 @@ pub fn button_rect(button: Button, prompt: Option<&Prompt>) -> Option<Rect> {
         width: SIDE_BUTTON_WIDTH,
         height: BUTTON_HEIGHT,
     };
+    let bar = |right: u32, width: u32| Rect {
+        x: (right - width) as i32,
+        y: ((BAR_HEIGHT - BUTTON_HEIGHT) / 2) as i32,
+        width,
+        height: BUTTON_HEIGHT,
+    };
     Some(match button {
         Button::New => side(0),
         Button::Rename => side(1),
         Button::Delete => side(2),
-        Button::Save => Rect {
-            x: (WINDOW_SIZE.width - PAD - SAVE_WIDTH) as i32,
-            y: ((BAR_HEIGHT - BUTTON_HEIGHT) / 2) as i32,
-            width: SAVE_WIDTH,
-            height: BUTTON_HEIGHT,
-        },
+        Button::Save => bar(WINDOW_SIZE.width - PAD, SAVE_WIDTH),
+        Button::SaveCopy => bar(SAVE_COPY_RIGHT, SAVE_COPY_WIDTH),
+        Button::OpenOther => bar(OPEN_OTHER_RIGHT, OPEN_OTHER_WIDTH),
         Button::Prompt(index) => {
             let count = prompt?.buttons().len();
             if index >= count {
@@ -122,6 +130,10 @@ pub fn button_rect(button: Button, prompt: Option<&Prompt>) -> Option<Rect> {
         }
     })
 }
+
+/// The right edges of the title bar's buttons left of Save.
+const SAVE_COPY_RIGHT: u32 = WINDOW_SIZE.width - PAD - SAVE_WIDTH - BAR_GAP;
+const OPEN_OTHER_RIGHT: u32 = SAVE_COPY_RIGHT - SAVE_COPY_WIDTH - BAR_GAP;
 
 /// The editor's area: under the title bar, over the status line.
 pub const fn editor_rect() -> Rect {
@@ -142,13 +154,13 @@ pub const fn status_rect() -> Rect {
     }
 }
 
-/// The name field while renaming: the title bar left of the Save button.
+/// The name field while renaming: the title bar left of its buttons.
 pub const fn name_field_rect() -> Rect {
     let x = MAIN_X + PAD as i32;
     Rect {
         x,
         y: ((BAR_HEIGHT - BUTTON_HEIGHT) / 2) as i32,
-        width: (WINDOW_SIZE.width - 2 * PAD - SAVE_WIDTH) - x as u32,
+        width: (OPEN_OTHER_RIGHT - OPEN_OTHER_WIDTH - PAD) - x as u32,
         height: BUTTON_HEIGHT,
     }
 }
@@ -167,16 +179,57 @@ fn title_room() -> u32 {
     name_field_rect().width - 3 * PAD - DOT
 }
 
-/// The dirty dot right of the open file's `title`, as the title bar draws it (measured, and
-/// truncated to [`title_room`]).
-pub fn dirty_dot_rect(title: &str) -> Rect {
-    let drawn = text::fit(THEME, THEME.type_scale.heading, title, title_room()).width;
-    Rect {
+/// The caption the title bar draws after the open file's name, if any.
+pub const fn title_caption(open: &OpenFile) -> Option<&'static str> {
+    match (open.elsewhere, open.read_only.is_some()) {
+        (true, true) => Some("elsewhere, read-only"),
+        (true, false) => Some("from elsewhere"),
+        (false, true) => Some("read-only"),
+        (false, false) => None,
+    }
+}
+
+/// Where the title bar puts the open file's name, its dirty dot and its caption: the one
+/// computation painting and [`dirty_dot_rect`] share.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TitleLayout {
+    /// The width the name is fitted to: the caption keeps its room, the name is cut first.
+    pub name_room: u32,
+    /// The dirty dot, right of the name as fitted.
+    pub dot: Rect,
+    /// Where the caption starts: after the dot when it is drawn.
+    pub caption_x: i32,
+}
+
+/// The title bar's layout for `title` with `caption`, the dot drawn when `dirty`.
+pub fn title_layout(title: &str, caption: Option<&str>, dirty: bool) -> TitleLayout {
+    let t = THEME;
+    let caption_room = caption.map_or(0, |caption| {
+        text::measure(t, t.type_scale.caption, caption).width + DOT + 2 * PAD
+    });
+    let name_room = title_room().saturating_sub(caption_room);
+    let drawn = text::fit(t, t.type_scale.heading, title, name_room).width;
+    let dot = Rect {
         x: MAIN_X + (2 * PAD + drawn + PAD) as i32,
         y: ((BAR_HEIGHT - DOT) / 2) as i32,
         width: DOT,
         height: DOT,
+    };
+    TitleLayout {
+        name_room,
+        dot,
+        caption_x: dot.x + if dirty { (DOT + PAD) as i32 } else { 0 },
     }
+}
+
+/// The dirty dot right of a Documents file's `title` (no caption), as the title bar draws it.
+pub fn dirty_dot_rect(title: &str) -> Rect {
+    title_layout(title, None, true).dot
+}
+
+/// The dirty dot of `open`, with its caption, as the title bar draws it.
+pub fn open_dot_rect(open: &OpenFile) -> Rect {
+    title_layout(open.name.display(), title_caption(open), true).dot
 }
 
 /// What is under `p`: with a prompt up, only its buttons are.
@@ -188,7 +241,14 @@ pub fn target_at(app: &App, p: Point) -> Option<Target> {
             })
             .map(|index| Target::Button(Button::Prompt(index)));
     }
-    for button in [Button::New, Button::Rename, Button::Delete, Button::Save] {
+    for button in [
+        Button::New,
+        Button::Rename,
+        Button::Delete,
+        Button::Save,
+        Button::SaveCopy,
+        Button::OpenOther,
+    ] {
         if button_rect(button, None).is_some_and(|r| r.contains(p)) {
             return Some(Target::Button(button));
         }
@@ -293,7 +353,11 @@ fn paint_sidebar(canvas: &mut Canvas<'_>, app: &App) {
         p.text_muted,
     );
 
-    let open = app.open_file().map(|open| open.name);
+    // A file from elsewhere has no row, whatever its name (#460).
+    let open = app
+        .open_file()
+        .filter(|open| !open.elsewhere)
+        .map(|open| open.name);
     let body = t.type_scale.body;
     for (index, file) in app.files().iter().enumerate() {
         let row = row_rect(index);
@@ -407,34 +471,37 @@ fn paint_bar(canvas: &mut Canvas<'_>, app: &App) {
         );
     } else if let Some(open) = app.open_file() {
         let name = open.name.display();
-        let drawn = text::draw_fitted(
+        let caption = title_caption(open);
+        let dirty = app.is_dirty();
+        let layout = title_layout(name, caption, dirty);
+        text::draw_fitted(
             canvas,
             t,
             Point { x, y },
             name,
             t.type_scale.heading,
             p.text_primary,
-            title_room(),
+            layout.name_room,
         );
-        if app.is_dirty() {
-            fill_rounded(
-                canvas,
-                dirty_dot_rect(name),
-                DOT / 2,
-                Corners::ALL,
-                p.accent_cyan,
-            );
-        } else if open.read_only.is_some() {
+        if dirty {
+            fill_rounded(canvas, layout.dot, DOT / 2, Corners::ALL, p.accent_cyan);
+        }
+        if let Some(caption) = caption {
+            let color = if open.read_only.is_some() {
+                p.warning
+            } else {
+                p.text_muted
+            };
             text::draw(
                 canvas,
                 t,
                 Point {
-                    x: x + (drawn.width + PAD) as i32,
+                    x: layout.caption_x,
                     y,
                 },
-                "read-only",
+                caption,
                 t.type_scale.caption,
-                p.warning,
+                color,
             );
         }
     } else {
@@ -448,14 +515,26 @@ fn paint_bar(canvas: &mut Canvas<'_>, app: &App) {
         );
     }
     if let Some(bounds) = button_rect(Button::Save, None) {
-        let save = if app.is_dirty() {
+        let save = if app.is_dirty() && app.enabled(Button::Save) {
             UiButton::primary("Save")
         } else {
             UiButton::new("Save")
         };
         save.paint(canvas, style, bounds, state(app, Button::Save));
     }
+    for (button, label) in [
+        (Button::OpenOther, OPEN_OTHER_LABEL),
+        (Button::SaveCopy, SAVE_COPY_LABEL),
+    ] {
+        if let Some(bounds) = button_rect(button, None) {
+            UiButton::new(label).paint(canvas, style, bounds, state(app, button));
+        }
+    }
 }
+
+/// The title bar's picker buttons (#460).
+pub const OPEN_OTHER_LABEL: &str = "Open other";
+pub const SAVE_COPY_LABEL: &str = "Save copy";
 
 fn paint_empty(canvas: &mut Canvas<'_>, area: Rect) {
     let t = THEME;
@@ -464,7 +543,7 @@ fn paint_empty(canvas: &mut Canvas<'_>, area: Rect) {
     let lines = [
         ("No document open", t.type_scale.body, p.text_secondary),
         (
-            "Pick a file on the left, or New (Ctrl-N)",
+            "Pick a file on the left, New (Ctrl-N) or Open other (Ctrl-O)",
             t.type_scale.caption,
             p.text_muted,
         ),
@@ -538,6 +617,10 @@ fn paint_prompt(canvas: &mut Canvas<'_>, app: &App, prompt: &Prompt) {
         Prompt::Unsaved { name, .. } => {
             let _ = write!(question, "Save changes to {}?", name.display());
             "Discard drops the changes since the last save."
+        }
+        Prompt::UnsavedElsewhere { name, .. } => {
+            let _ = write!(question, "Keep changes to {}?", name.display());
+            "It came from elsewhere: Save copy writes a new file."
         }
         Prompt::Delete { name } => {
             let _ = write!(question, "Delete {}?", name.display());

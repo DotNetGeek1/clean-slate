@@ -701,6 +701,7 @@ impl ServiceLifecycleController {
         app: u64,
         grants: &[Grant],
     ) -> Result<(), &'static str> {
+        let _held = held::Held::enter();
         let service_id = ServiceId(u32::try_from(app).map_err(|_| "child app row out of range")?);
         let generation = crate::process::live_instance_generation(pid)
             .ok_or("spawned child has no instance generation")?;
@@ -710,6 +711,7 @@ impl ServiceLifecycleController {
         let live_console_port = self.live_console_port();
         let mut authority = KernelInstanceGrants {
             service_id,
+            live_network_generation: self.live_network_generation(),
             #[cfg(clean_slate_desktop)]
             live_graphics_port,
             #[cfg(clean_slate_desktop)]
@@ -717,6 +719,16 @@ impl ServiceLifecycleController {
         };
         apply_instance_grants(grants, pid, generation, &mut authority)
             .map_err(|failure| failure.message)
+    }
+
+    /// The generation of the network instance that is live now, if one is: `None` before the
+    /// first start and between an instance's death and its replacement. The `NetworkClient` and
+    /// `NativeNetworkClient` grants (#353) and the launch audit use it; the methods that launch
+    /// read it from `self` and pass it down, since nothing they reach may take the controller
+    /// again (#521).
+    fn live_network_generation(&self) -> Option<InstanceGeneration> {
+        self.live_service_instance_id(NETWORK_SERVICE_ID)
+            .map(|instance| instance.generation)
     }
 
     /// The manifest row whose live instance is `pid` (#379: the resource snapshot's names).
@@ -814,6 +826,7 @@ impl ServiceLifecycleController {
         service_id: ServiceId,
         generation: InstanceGeneration,
     ) -> Result<LifecycleControlResult, LifecycleControlError> {
+        let _held = held::Held::enter();
         let service_index = self
             .service_index(service_id)
             .ok_or(LifecycleControlError::UnknownService)?;
@@ -946,9 +959,12 @@ impl ServiceLifecycleController {
             },
         )?;
         #[cfg(clean_slate_system_init)]
-        if let Err(message) =
-            super::system_init::audit_service_authority(service_id, spawned.pid, context.spec)
-        {
+        if let Err(message) = super::system_init::audit_service_authority(
+            service_id,
+            spawned.pid,
+            context.spec,
+            self.live_network_generation().is_some(),
+        ) {
             teardown_process_by_id(
                 allocator,
                 kernel_root_frame,
@@ -993,12 +1009,14 @@ impl ServiceLifecycleController {
     where
         F: FnMut(u64) -> Result<(), &'static str>,
     {
+        let _held = held::Held::enter();
         #[cfg(clean_slate_desktop)]
         let live_graphics_port = self.live_graphics_port();
         #[cfg(clean_slate_desktop)]
         let live_console_port = self.live_console_port();
         let mut authority = KernelInstanceGrants {
             service_id,
+            live_network_generation: self.live_network_generation(),
             #[cfg(clean_slate_desktop)]
             live_graphics_port,
             #[cfg(clean_slate_desktop)]
@@ -1089,6 +1107,7 @@ impl ServiceLifecycleController {
             spec: find_service(self.manifest, service_id),
             generation,
             previous_handle: self.scenario_previous_handle,
+            network_generation: self.live_network_generation(),
         }
     }
 
@@ -1107,14 +1126,26 @@ impl ServiceLifecycleController {
             grant_network_authority, revoke_network_capabilities_for_holder, NetworkGrantPolicy,
         };
         use clean_slate_capability::{HolderId, Rights};
+        let _held = held::Held::enter();
         revoke_network_capabilities_for_holder(HolderId(pid));
         let rights = Rights::NET_RESOLVE
             .union(Rights::NET_CONNECT)
             .union(Rights::NET_SEND)
             .union(Rights::NET_RECEIVE);
-        let handle =
-            grant_network_authority(HolderId(pid), rights, NetworkGrantPolicy::Application, None)
-                .map_err(|_| "network client capability grant failed")?;
+        // #521: the network service's generation from `self`, not looked up through the
+        // controller again. These rights always pass the application check, so a missing
+        // generation fails the grant as the lookup's refusal did.
+        let generation = self
+            .authoritative_generation(NETWORK_SERVICE_ID)
+            .map(|generation| u64::from(generation.0))
+            .ok_or("network client capability grant failed")?;
+        let handle = grant_network_authority(
+            HolderId(pid),
+            rights,
+            NetworkGrantPolicy::Application,
+            Some(generation),
+        )
+        .map_err(|_| "network client capability grant failed")?;
         Ok(handle.encode())
     }
 
@@ -1123,6 +1154,7 @@ impl ServiceLifecycleController {
         allocator: &mut PageAllocator,
         service_id: ServiceId,
     ) -> Result<LifecycleControlResult, LifecycleControlError> {
+        let _held = held::Held::enter();
         let service_index = self
             .service_index(service_id)
             .ok_or(LifecycleControlError::UnknownService)?;
@@ -1252,6 +1284,7 @@ impl ServiceLifecycleController {
         request: ControlRequest,
         now_ns: Option<u64>,
     ) -> Result<LifecycleControlResult, LifecycleControlError> {
+        let _held = held::Held::enter();
         let service_id = request.service;
         let kind = request.kind;
         if kind == ControlRequestKind::Stop {
@@ -1339,6 +1372,7 @@ impl ServiceLifecycleController {
         service_index: usize,
         now_ns: u64,
     ) -> Result<(), LifecycleControlError> {
+        let _held = held::Held::enter();
         let record = self.services[service_index];
         let live = record.live.ok_or(LifecycleControlError::ServiceNotLive)?;
         let deadline_ns = stop_deadline_after(now_ns);
@@ -1419,6 +1453,7 @@ impl ServiceLifecycleController {
         allocator: &mut PageAllocator,
         now_ns: u64,
     ) -> usize {
+        let _held = held::Held::enter();
         let mut ended = 0;
         for index in 0..SERVICE_REGISTRY_CAPACITY {
             let record = self.services[index];
@@ -1581,6 +1616,9 @@ struct LiveGraphicsPort {
 
 struct KernelInstanceGrants {
     service_id: ServiceId,
+    /// The live network instance's generation, for the network client grant: the grants run
+    /// inside a controller method, which must not be taken again to look it up (#521).
+    live_network_generation: Option<InstanceGeneration>,
     #[cfg(clean_slate_desktop)]
     live_graphics_port: Option<LiveGraphicsPort>,
     /// The console port of the live `Grant::ConsoleService` instance, as for graphics.
@@ -1838,8 +1876,12 @@ impl InstanceGrantAuthority for KernelInstanceGrants {
 
         crate::service::net_app::attribute(pid, u64::from(self.service_id.0))
             .map_err(|message| self.grant_failed(pid, "network client", message))?;
-        crate::capability::network::grant_network_client_entitlement(HolderId(pid), stats)
-            .map_err(|_| self.grant_failed(pid, "network client", "entitlement refused"))?;
+        crate::capability::network::grant_network_client_entitlement(
+            HolderId(pid),
+            stats,
+            self.live_network_generation,
+        )
+        .map_err(|_| self.grant_failed(pid, "network client", "entitlement refused"))?;
         Ok(())
     }
 
@@ -1997,7 +2039,78 @@ static SERVICE_LIFECYCLE_CONTROLLER: GlobalCell<ServiceLifecycleController> =
 /// The caller must ensure no other live reference to the controller exists for the lifetime of the
 /// returned borrow.
 pub(crate) unsafe fn service_lifecycle_controller_mut() -> &'static mut ServiceLifecycleController {
+    held::assert_free();
     unsafe { &mut *SERVICE_LIFECYCLE_CONTROLLER.get() }
+}
+
+/// Runs `f` on the controller for a lookup that only reads it (#521).
+///
+/// It must not be reached while a `&mut` controller is live: from inside a controller method,
+/// or while a caller still uses a reference it took from [`service_lifecycle_controller_mut`].
+/// Shipped kernels do not check this. In host tests and `system-test-hooks` kernels the `held`
+/// count below catches it only inside the controller methods that count themselves; it does
+/// not see a `let controller = service_lifecycle_controller_mut()` binding held by any other
+/// caller across a call that reaches here, nor the controller methods that do not count
+/// themselves, and it guards neither the process registry nor the scheduler.
+///
+/// It stays a safe fn, like `audit::with_audit_log`: an overlap is always created by a holder of
+/// [`service_lifecycle_controller_mut`]'s reference keeping it live across the call, which
+/// breaks that unsafe accessor's own contract, so the obligation sits with that caller.
+pub(crate) fn with_service_lifecycle_controller<R>(
+    f: impl FnOnce(&ServiceLifecycleController) -> R,
+) -> R {
+    held::assert_free();
+    f(unsafe { &*SERVICE_LIFECYCLE_CONTROLLER.get() })
+}
+
+/// #521: a controller method that calls out of the controller (to launch, grant, tear down or
+/// wake a service) holds `&mut self` until it returns, so nothing it reaches may take the
+/// controller again, not even to read it: what it needs is passed down instead. Host tests and
+/// `system-test-hooks` kernels count those methods here while they run, and both accessors
+/// above refuse the controller while the count is not zero. Other kernels compile none of it.
+#[cfg(any(test, feature = "system-test-hooks"))]
+mod held {
+    use crate::sync::global_cell::GlobalCell;
+
+    static DEPTH: GlobalCell<u32> = GlobalCell::new(0);
+
+    /// One controller method that calls out is running.
+    pub(super) struct Held;
+
+    impl Held {
+        pub(super) fn enter() -> Self {
+            unsafe { *DEPTH.get() += 1 };
+            Self
+        }
+    }
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            unsafe { *DEPTH.get() -= 1 };
+        }
+    }
+
+    pub(super) fn assert_free() {
+        assert!(
+            unsafe { *DEPTH.get() } == 0,
+            "lifecycle controller taken again inside a controller method (#521)"
+        );
+    }
+}
+
+#[cfg(not(any(test, feature = "system-test-hooks")))]
+mod held {
+    pub(super) struct Held;
+
+    impl Held {
+        #[inline(always)]
+        pub(super) fn enter() -> Self {
+            Self
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn assert_free() {}
 }
 
 /// #374: wakes the service calls that block outside a work set, the storage service's
@@ -3646,6 +3759,53 @@ mod tests {
         assert_eq!(
             controller.authorize_block_device_request(81, handle, STORAGE_BLOCK_DEVICE_ID),
             Err(LifecycleControlError::StaleHandle)
+        );
+    }
+
+    /// #521: while a controller method that calls out runs, the controller global is refused,
+    /// to readers too.
+    #[test]
+    #[should_panic(expected = "taken again inside a controller method (#521)")]
+    fn the_controller_is_refused_inside_a_controller_method() {
+        let _held = held::Held::enter();
+        with_service_lifecycle_controller(|controller| controller.live_pid(NETWORK_SERVICE_ID));
+    }
+
+    #[test]
+    fn the_controller_is_handed_out_again_once_the_method_returns() {
+        {
+            let _outer = held::Held::enter();
+            let _nested = held::Held::enter();
+        }
+        assert_eq!(
+            with_service_lifecycle_controller(|controller| controller.live_pid(NETWORK_SERVICE_ID)),
+            None
+        );
+        let _ = unsafe { service_lifecycle_controller_mut() };
+    }
+
+    /// #521: a row's network client grant is applied inside the controller's launch, so it is
+    /// given the live network instance's generation instead of looking it up through the
+    /// controller global, which the launch holds.
+    #[test]
+    fn a_network_client_grant_at_launch_does_not_take_the_controller_again() {
+        const PID: u64 = 4_521;
+        const ROW: ServiceId = ServiceId(0x0000_5400);
+        crate::process::register_test_process(PID);
+        let mut controller = ServiceLifecycleController::new();
+        controller
+            .apply_instance_grants_with_rollback(
+                PID,
+                ROW,
+                &[Grant::NativeNetworkClient],
+                InstanceGeneration(1),
+                |_| panic!("the grant must not roll back"),
+            )
+            .expect("network client grant");
+        assert_eq!(
+            crate::service::net_app::app_of_live(PID),
+            u64::from(ROW.0),
+            "the grant attributed the instance to its row"
         );
     }
 }

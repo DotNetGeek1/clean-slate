@@ -125,6 +125,7 @@ fn apply_linux_grants(
     generation: clean_slate_service_lifecycle::InstanceGeneration,
     wanted: LinuxGrants,
     row: Option<clean_slate_service_lifecycle::ServiceId>,
+    network_generation: Option<clean_slate_service_lifecycle::InstanceGeneration>,
 ) -> Result<(), &'static str> {
     if wanted.console {
         linux_fd::grant_console_stdio_for_process(pid, generation)?;
@@ -140,22 +141,29 @@ fn apply_linux_grants(
         // (#221 stage E); a row-less launch has none.
         let row = row.ok_or("system shell: NetworkClient without a manifest row")?;
         crate::service::net_app::attribute(pid, u64::from(row.0))?;
-        grant_network_client(pid)?;
+        grant_network_client(pid, network_generation)?;
     }
     Ok(())
 }
 
 #[cfg(clean_slate_linux_socket)]
-fn grant_network_client(pid: u64) -> Result<(), &'static str> {
+fn grant_network_client(
+    pid: u64,
+    network_generation: Option<clean_slate_service_lifecycle::InstanceGeneration>,
+) -> Result<(), &'static str> {
     crate::capability::network::grant_network_client_entitlement(
         clean_slate_capability::HolderId(pid),
         false,
+        network_generation,
     )
     .map_err(|_| "system shell: network client entitlement grant failed")
 }
 
 #[cfg(not(clean_slate_linux_socket))]
-fn grant_network_client(_pid: u64) -> Result<(), &'static str> {
+fn grant_network_client(
+    _pid: u64,
+    _network_generation: Option<clean_slate_service_lifecycle::InstanceGeneration>,
+) -> Result<(), &'static str> {
     Err("system shell: NetworkClient needs the Linux socket layer, which this build does not compile")
 }
 
@@ -193,6 +201,7 @@ pub(crate) fn launch(
             launched.instance_generation,
             wanted,
             context.spec.map(|spec| spec.id),
+            context.network_generation,
         ) {
             return Err(
                 match teardown_process_by_id(

@@ -9,7 +9,10 @@
 //! Authority is exactly what its manifest row grants: `Graphics{GFX_CONNECT}`, the console
 //! its lines go to, `READ | WRITE | DIRECTORY` on the Documents folder alone, and the same on
 //! its own state directory (#464), where it keeps the last open document's name, plus the
-//! buffers this process allocates. It has no network grant.
+//! buffers this process allocates. It has no network grant. A file elsewhere in home comes
+//! only through the system's file picker (#460): the kernel mints the one file the person
+//! picks into this process's table, the store checks the handle with
+//! `runtime::picker::verified_file` before each use, and the row gains no grant for it.
 //!
 //! The editor's arena (1.5 MiB) and the file being opened are on the runtime heap (#356),
 //! within the row's `memory_pages`. An allocation the app cannot do without that the heap
