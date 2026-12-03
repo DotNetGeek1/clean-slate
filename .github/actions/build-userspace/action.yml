@@ -1,0 +1,44 @@
+name: Build userspace images
+description: "Builds the CPL3 ELFs kernel/build.rs embeds, which every kernel build, clippy run and host test needs."
+
+runs:
+  using: composite
+  steps:
+    # The default image (and the system-test-hooks build) embeds these five ELFs for init's
+    # desktop rows (kernel/build.rs).
+    - name: Build M10 desktop userspace images
+      shell: bash
+      env:
+        RUSTC_BOOTSTRAP: "1"
+      run: |
+        cargo build -p clean-slate-compositor --bin clean-slate-compositor-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,compiler_builtins --release
+        cargo build -p clean-slate-desktop-shell --bin clean-slate-desktop-shell-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins --release
+        cargo build -p clean-slate-playground --bin clean-slate-playground-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins --release
+        cargo build -p clean-slate-terminal --bin clean-slate-terminal-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins --release
+        cargo build -p clean-slate-monitor --bin clean-slate-monitor-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,compiler_builtins --release
+        cargo build -p clean-slate-documents --bin clean-slate-documents-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins --release
+        cargo build -p clean-slate-file-picker --bin clean-slate-file-picker-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins --release
+        cargo build -p clean-slate-nsh --bin clean-slate-nsh-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins --release
+
+    # Every kernel build embeds the storage and network ELFs (kernel/build.rs), including
+    # clippy, the bare kernel build, and host tests; the featureless build (the default
+    # image, also the host tests) embeds init, the audit service and the console service as well,
+    # and the linux-personality system build the Linux init (#441) in place of init. The M4 supervisor
+    # and recovery self-tests embed their supervisor ELFs, and the M6 fixture self-tests (with
+    # m7-net-caps, m9-linux-fs, m9-userspace, m10-port and m10-shared-buffer) the M6 fixture.
+    - name: Build embedded userspace images
+      shell: bash
+      env:
+        RUSTC_BOOTSTRAP: "1"
+      run: |
+        cargo build -p clean-slate-store --bin clean-slate-storage-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins --release
+        cargo build -p clean-slate-net-service --bin clean-slate-network-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins --release
+        for bin in clean-slate-supervisor-init clean-slate-audit-userspace clean-slate-supervisor-userspace clean-slate-supervisor-recovery-userspace clean-slate-m6-fixture-userspace; do
+          cargo build -p clean-slate-supervisor --bin "$bin" --features userspace --target x86_64-unknown-none -Z build-std=core,compiler_builtins --release
+        done
+        cargo build -p clean-slate-supervisor --bin clean-slate-supervisor-init-linux --features userspace,linux-personality --target x86_64-unknown-none -Z build-std=core,compiler_builtins --release
+        cargo build -p clean-slate-console --bin clean-slate-console-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,compiler_builtins --release
+        cargo build -p clean-slate-storage-probe --bin clean-slate-storage-probe-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,compiler_builtins --release
+        cargo build -p clean-slate-net-probe --bin clean-slate-net-probe-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,compiler_builtins --release
+        cargo build -p clean-slate-programs --bin clean-slate-hello-userspace --bin clean-slate-spawn-probe-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,compiler_builtins --release
+        cargo build -p clean-slate-hostile --bin clean-slate-hostile-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,compiler_builtins --release

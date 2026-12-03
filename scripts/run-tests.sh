@@ -7,6 +7,8 @@
 # test-m10-* boot except test-m3-address-space and test-m3-lifecycle, which test-m3 runs as one
 # merged boot, plus verify-m8-fixture, verify-m9-fixture and test-qmp-smoke, run once inside their
 # aggregate).
+# --shard I/N runs only the I-th of N balanced parts of the selected tests, so CI can split the
+# lanes across N runners; every selected test lands in exactly one shard.
 # OVMF is discovered by xtask on Linux when
 # OVMF_CODE/OVMF_VARS are unset; override with env vars or --ovmf-code/--ovmf-vars.
 set -euo pipefail
@@ -19,6 +21,7 @@ LIST=0
 OVMF_CODE_OVERRIDE=""
 OVMF_VARS_OVERRIDE=""
 REQUESTED=()
+SHARD_SPEC=""
 
 # Ordered registry (matches scripts/run-tests.ps1).
 TEST_NAMES=(
@@ -356,8 +359,42 @@ test_aliases() {
   esac
 }
 
+# Expected CI lane durations in whole seconds (measured 2026-12-02). The weights only balance
+# --shard: a lane not listed gets 30, so a new lane is still assigned to a shard.
+test_weight() {
+  case "$1" in
+    test-m10) echo 397 ;;
+    test-m9) echo 319 ;;
+    test-m7) echo 223 ;;
+    test-m5) echo 95 ;;
+    test-system-native-shell) echo 83 ;;
+    test-system) echo 73 ;;
+    test-m6) echo 72 ;;
+    test-m1) echo 62 ;;
+    test-m8) echo 51 ;;
+    test-net-acceptance) echo 38 ;;
+    test-m2) echo 33 ;;
+    test-m3) echo 32 ;;
+    test-m4) echo 31 ;;
+    test-system-boot) echo 29 ;;
+    test-system-documents) echo 27 ;;
+    test-system-monitor) echo 25 ;;
+    test-system-terminal) echo 20 ;;
+    test-serial-input) echo 18 ;;
+    test-system-shutdown) echo 13 ;;
+    test-system-ledger) echo 12 ;;
+    test-system-display) echo 12 ;;
+    test-system-isolation) echo 12 ;;
+    test-system-shell) echo 5 ;;
+    test-system-tablet) echo 4 ;;
+    test-m3-lifecycle) echo 3 ;;
+    test-m3-address-space) echo 3 ;;
+    *) echo 30 ;;
+  esac
+}
+
 usage() {
-  sed -n '2,20p' "$0" | sed 's/^# \?//'
+  sed -n '2,13p' "$0" | sed 's/^# \?//'
   echo ""
   echo "Options:"
   echo "  --exhaustive       Run every known test not already run by a selected aggregate"
@@ -365,6 +402,7 @@ usage() {
   echo "  --ovmf-code PATH   Set OVMF_CODE"
   echo "  --ovmf-vars PATH   Set OVMF_VARS"
   echo "  --report PATH      Report file (default: target/xtask-test-report.txt)"
+  echo "  --shard I/N        Run only the I-th of N balanced parts of the selected tests"
   echo "  -h, --help         Show this help"
 }
 
@@ -388,6 +426,14 @@ while [[ $# -gt 0 ]]; do
       ;;
     --report)
       REPORT_PATH="$2"
+      shift 2
+      ;;
+    --shard)
+      if [[ $# -lt 2 ]]; then
+        echo "--shard requires I/N" >&2
+        exit 1
+      fi
+      SHARD_SPEC="$2"
       shift 2
       ;;
     -h | --help)
@@ -525,7 +571,51 @@ get_failure_details() {
   fi
 }
 
-if [[ $LIST -eq 1 ]]; then
+if [[ -n "$SHARD_SPEC" ]]; then
+  valid=0
+  if [[ "$SHARD_SPEC" =~ ^([0-9]+)/([0-9]+)$ ]]; then
+    SHARD_INDEX=$((10#${BASH_REMATCH[1]}))
+    SHARD_COUNT=$((10#${BASH_REMATCH[2]}))
+    if ((SHARD_INDEX >= 1 && SHARD_INDEX <= SHARD_COUNT)); then
+      valid=1
+    fi
+  fi
+  if [[ $valid -eq 0 ]]; then
+    echo "Invalid --shard '$SHARD_SPEC': expected I/N with 1 <= I <= N" >&2
+    exit 1
+  fi
+fi
+
+# Keeps only this shard's names in SELECTED. Greedy partition: names by weight descending (ties by
+# name), each to the shard with the smallest total so far (ties to the lowest shard). The result
+# keeps SELECTED's order.
+select_shard() {
+  declare -A assign=()
+  local -a loads=()
+  local -a picked=()
+  local k best w name
+  for ((k = 0; k < SHARD_COUNT; k++)); do
+    loads[k]=0
+  done
+  while read -r w name; do
+    best=0
+    for ((k = 1; k < SHARD_COUNT; k++)); do
+      if ((loads[k] < loads[best])); then
+        best=$k
+      fi
+    done
+    assign[$name]=$((best + 1))
+    loads[best]=$((loads[best] + w))
+  done < <(for name in "${SELECTED[@]}"; do printf '%d %s\n' "$(test_weight "$name")" "$name"; done | LC_ALL=C sort -k1,1nr -k2,2)
+  for name in "${SELECTED[@]}"; do
+    if ((assign[$name] == SHARD_INDEX)); then
+      picked+=("$name")
+    fi
+  done
+  SELECTED=("${picked[@]}")
+}
+
+if [[ $LIST -eq 1 && -z "$SHARD_SPEC" ]]; then
   show_test_list
   exit 0
 fi
@@ -550,6 +640,20 @@ else
   done
 fi
 
+if [[ -n "$SHARD_SPEC" ]]; then
+  select_shard
+  if [[ $LIST -eq 1 ]]; then
+    for name in "${SELECTED[@]}"; do
+      echo "$name"
+    done
+    exit 0
+  fi
+  if [[ ${#SELECTED[@]} -eq 0 ]]; then
+    echo "No tests in shard $SHARD_INDEX/$SHARD_COUNT"
+    exit 0
+  fi
+fi
+
 if [[ -n "$OVMF_CODE_OVERRIDE" ]]; then
   export OVMF_CODE="$OVMF_CODE_OVERRIDE"
 fi
@@ -562,6 +666,9 @@ cd "$REPO_ROOT"
 echo ""
 echo "Clean-Slate xtask suite"
 echo "  repo     $REPO_ROOT"
+if [[ -n "$SHARD_SPEC" ]]; then
+  echo "  shard    $SHARD_INDEX/$SHARD_COUNT"
+fi
 if [[ -n "${OVMF_CODE:-}" ]]; then
   echo "  OVMF_CODE  $OVMF_CODE"
 fi
