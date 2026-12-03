@@ -121,6 +121,12 @@ pub fn run_line(name: &AppName, result: Result<u64, HostError>) -> ConsoleLine {
     }
 }
 
+/// #448 review M2: `[SHELL] run <name> deferred`: the storage service did not answer a listing
+/// promptly, so the shell did not block in syscall 30 for the app; a later click can start it.
+pub fn run_deferred_line(name: &AppName) -> ConsoleLine {
+    ConsoleLine::format(format_args!("[SHELL] run {} deferred", name.as_str()))
+}
+
 /// #448: `[SHELL] ended <name> pid=<pid> exit=<code>|fault=<vector>|stopped`:
 /// an installed app the shell started has ended.
 pub fn ended_line(name: &AppName, pid: u64, status: ChildStatus) -> ConsoleLine {
@@ -232,6 +238,10 @@ mod tests {
         assert_eq!(
             installed_unavailable_line("clock").as_str(),
             "[SHELL] installed unavailable reason=clock"
+        );
+        assert_eq!(
+            run_deferred_line(&name).as_str(),
+            "[SHELL] run greeter deferred"
         );
         assert_eq!(
             run_line(&name, Ok(12)).as_str(),

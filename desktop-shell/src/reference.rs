@@ -88,6 +88,9 @@ pub fn apps(state: RailState) -> Apps {
             name: name(row),
         }));
     }
+    apps.on_launcher(&LauncherEvent::ListEnd {
+        count: ROWS.len() as u8,
+    });
     let terminal = WindowHandle(2);
     apps.on_window(&Event::WindowAdded {
         window: terminal,

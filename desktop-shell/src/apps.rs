@@ -63,6 +63,9 @@ pub struct Apps {
     focused: Option<WindowHandle>,
     /// Installed apps from the last listing (#448), in rail order.
     installed: Vec<AppName>,
+    /// Init's first listing of the rows has ended (#448): until then no installed app is shown,
+    /// so none can take a built-in row's slot or be compared with only some of the rows.
+    rows_listed: bool,
     /// Installed apps the shell started that are still running: name and pid. One whose app
     /// was removed meanwhile stays here until it ends.
     children: Vec<(AppName, u64)>,
@@ -75,6 +78,7 @@ impl Apps {
             windows: Vec::new(),
             focused: None,
             installed: Vec::new(),
+            rows_listed: false,
             children: Vec::new(),
         }
     }
@@ -125,9 +129,9 @@ impl Apps {
     pub fn on_launcher(&mut self, event: &LauncherEvent) -> bool {
         match *event {
             LauncherEvent::Entry(entry) | LauncherEvent::Changed(entry) => self.upsert(entry),
-            LauncherEvent::ListEnd { .. }
-            | LauncherEvent::StartResult { .. }
-            | LauncherEvent::StopResult(_) => false,
+            // #448: the built-in rows are all known: installed apps may be shown after them.
+            LauncherEvent::ListEnd { .. } => !core::mem::replace(&mut self.rows_listed, true),
+            LauncherEvent::StartResult { .. } | LauncherEvent::StopResult(_) => false,
         }
     }
 
@@ -224,11 +228,25 @@ impl Apps {
     /// The installed apps on the rail, in slot order: those that fit in the slots the rows
     /// leave, leaving out any whose name begins with a row's name ignoring case.
     fn shown_installed(&self) -> impl Iterator<Item = &AppName> + '_ {
-        let free = RAIL_APPS.saturating_sub(self.len());
+        let free = if self.rows_listed {
+            RAIL_APPS.saturating_sub(self.len())
+        } else {
+            0
+        };
         self.installed
             .iter()
-            .filter(|name| !self.imitates_row(name))
+            .filter(|name| !self.imitates_row(name) && !self.caption_shared(name))
             .take(free)
+    }
+
+    /// Whether another installed app's caption reads the same as `name`'s, ignoring case: then
+    /// neither is shown, so one cannot pass for the other whichever the listing gives first.
+    fn caption_shared(&self, name: &AppName) -> bool {
+        let caption = caption(name);
+        self.installed
+            .iter()
+            .filter(|other| *other != name)
+            .any(|other| caption.same_as(&self::caption(other)))
     }
 
     /// Whether installed app `name` could be taken for a row on the rail: its name begins with
@@ -437,7 +455,8 @@ mod tests {
             40
         ))));
         assert!(apps.on_launcher(&LauncherEvent::Entry(entry("terminal", AppState::Idle, 0))));
-        assert!(!apps.on_launcher(&LauncherEvent::ListEnd { count: 2 }));
+        // #448: the end of the first listing may let installed apps onto the rail.
+        assert!(apps.on_launcher(&LauncherEvent::ListEnd { count: 2 }));
         apps
     }
 
@@ -693,21 +712,26 @@ mod tests {
         assert_eq!(apps.action(3), None);
     }
 
-    /// #448: rows listed after the installed apps take their slots back, and installed apps
-    /// past the last slot are counted but not shown.
+    /// #448: no installed app is shown until init's listing of the rows has ended, so none can
+    /// take a row's slot; then they fill the slots the rows leave, and those past the last slot
+    /// are counted but not shown.
     #[test]
     fn installed_apps_fill_only_the_slots_the_rows_leave() {
         let mut apps = Apps::new();
         let many: Vec<String> = (0..RAIL_APPS + 3).map(|i| format!("app{i:02}")).collect();
         let many: Vec<&str> = many.iter().map(String::as_str).collect();
         apps.set_installed(installed(&many));
-        assert_eq!(apps.installed_shown(), RAIL_APPS);
+        assert_eq!(apps.installed_shown(), 0);
+        assert_eq!(apps.action(0), None);
         apps.on_launcher(&LauncherEvent::Entry(entry(
             "playground",
             AppState::Idle,
             0,
         )));
         apps.on_launcher(&LauncherEvent::Entry(entry("terminal", AppState::Idle, 0)));
+        assert_eq!(apps.rail().len(), 2, "rows only, until the listing ends");
+        assert!(apps.on_launcher(&LauncherEvent::ListEnd { count: 2 }));
+        assert!(!apps.on_launcher(&LauncherEvent::ListEnd { count: 2 }));
         assert_eq!(apps.rail().len(), RAIL_APPS);
         assert_eq!(
             (apps.installed_listed(), apps.installed_shown()),
@@ -744,6 +768,21 @@ mod tests {
             labels(&apps),
             ["Playground", "Terminal", "Documents", "Docs"]
         );
+    }
+
+    /// #448: two installed apps whose captions read the same, ignoring case, are both hidden,
+    /// whatever order the listing gives them in; others are not affected.
+    #[test]
+    fn installed_apps_whose_captions_collide_are_both_hidden() {
+        let mut apps = listed();
+        assert!(caption(&name("greetings1")).same_as(&caption(&name("greetings2"))));
+        for order in [
+            ["greetings1", "greetings2", "zeta"],
+            ["zeta", "greetings2", "greetings1"],
+        ] {
+            apps.set_installed(installed(&order));
+            assert_eq!(labels(&apps), ["Playground", "Terminal", "Zeta"]);
+        }
     }
 
     /// #448: an installed app is launched, closed and launched again as a built-in is: running

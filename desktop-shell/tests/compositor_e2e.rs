@@ -756,6 +756,7 @@ fn an_installed_app_launches_closes_and_relaunches_from_the_rail() {
             &mut shell,
             LauncherEvent::Entry(app_entry("playground", AppState::Idle, 0)),
         );
+        world.launcher(&mut shell, LauncherEvent::ListEnd { count: 1 });
         let commits = shell.session.stats().commits;
         world.installed(&mut shell, &["greeter"]);
         assert!(shell.session.stats().commits > commits, "the rail shows it");
@@ -847,6 +848,69 @@ fn an_installed_app_launches_closes_and_relaunches_from_the_rail() {
         world.installed(&mut shell, &[]);
         assert_eq!(shell.session.shell().unwrap().apps().len(), 1);
         assert_eq!(shell.session.stats().protocol_errors, 0);
+    });
+}
+
+/// #448 review M2: what happens to a shell that stops draining its connection, as it does while
+/// it is blocked in syscall 30 loading a package. With no input nothing is queued for it and it
+/// is never disconnected. Pointer motion over its background queues an event per move: once
+/// the port's event queue (64) is full the compositor keeps the rest in the client's outbox
+/// and retries every 16 ms, and on the 9th stalled flush in a row it disconnects the shell
+/// (`QueueOverflow`): here after 65 moves and about 110 ms of simulated time from the first.
+/// A person moving a mouse makes 60 to 125 moves a second, so about a second of movement over
+/// the shell's surfaces while it is blocked is enough.
+/// The shell then exits and init restarts it, and every app it started is torn down with it.
+#[test]
+fn a_shell_that_stops_draining_is_disconnected_once_pointer_motion_backs_up() {
+    big_stack(|| {
+        let tier = QualityTier::Q1;
+        let mut world = World::new(tier);
+        let mut shell = world.launch_shell(tier);
+        let before = world.comp.stats().disconnects;
+        let start_ns = world.waiter.now_ns;
+
+        // Idle: nothing is queued, however long the shell does not read.
+        for _ in 0..32 {
+            world.waiter.now_ns += 100_000_000;
+            world.pump();
+        }
+        assert_eq!(
+            world.comp.stats().disconnects,
+            before,
+            "idle never overflows"
+        );
+
+        // The pointer moves over the background while the shell reads nothing.
+        let moved_from_ns = world.waiter.now_ns;
+        let mut moves = 0;
+        while world.comp.stats().disconnects == before && moves < 1_000 {
+            let dx = if moves % 2 == 0 { 3 } else { -3 };
+            assert!(world.input.push(RawInputRecord {
+                seq: 0,
+                time_ns: world.waiter.now_ns,
+                device: InputDeviceId::new(MOUSE_INDEX, 1).expect("device"),
+                kind: RawInputKind::RelMotion { dx, dy: 0 },
+            }));
+            world.waiter.raise(WAKE_INPUT);
+            world.pump();
+            moves += 1;
+        }
+        let stalled_ns = world.waiter.now_ns - moved_from_ns;
+        assert_eq!(
+            world.comp.stats().disconnects,
+            before + 1,
+            "disconnected after {moves} moves"
+        );
+        // The queue holds 64 events; the shell goes once the outbox backs up behind it.
+        assert!((64..=200).contains(&moves), "{moves} moves");
+        eprintln!(
+            "shell disconnected after {moves} pointer moves, {} ms after the first ({} ms idle before)",
+            stalled_ns / 1_000_000,
+            (moved_from_ns - start_ns) / 1_000_000
+        );
+        // Its connection ends with a disconnect once it reads again.
+        world.deliver_shell(&mut shell);
+        assert!(shell.proc_.disconnected);
     });
 }
 

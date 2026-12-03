@@ -13,8 +13,8 @@
 //! reaches for it. A page the storage service has not served is polled again on a short
 //! deadline, a bounded number of times; that is the only time the shell wakes without an
 //! event. A click on an installed app starts it with syscall 30, and the end of each app it
-//! started sets another work-set bit. Without a calibrated clock, or without the capability,
-//! the rail shows the built-in rows only.
+//! started sets another work-set bit. Without the capability the rail shows the built-in rows
+//! only; a clock that cannot be read skips a listing.
 //!
 //! When the compositor goes away the shell releases everything and exits; the desktop launch
 //! policy relaunches it against the restarted compositor.
@@ -34,7 +34,7 @@ use alloc::vec::Vec;
 use clean_slate_desktop_shell::host::Client;
 use clean_slate_desktop_shell::installed::{
     installed_names, AppsLister, Listing, LIST_FAILURES_MAX, LIST_MIN_INTERVAL_NS,
-    LIST_RETRIES_MAX, LIST_RETRY_NS, LIST_WAIT_NS,
+    LIST_RETRIES_MAX, LIST_RETRY_NS, LIST_WAIT_NS, RUN_FRESH_NS,
 };
 use clean_slate_desktop_shell::{diag, ExitReason, Outcome, ShellSession};
 use clean_slate_native_abi::apps::APPS_DIRECTORY_ID;
@@ -175,6 +175,8 @@ struct Installed {
     failures: u32,
     /// The counts the last `[SHELL] installed` line printed.
     reported: Option<(usize, usize)>,
+    /// When the last listing completed (review M2: a start needs a prompt one).
+    done_ns: Option<u64>,
 }
 
 impl Installed {
@@ -193,17 +195,12 @@ impl Installed {
 }
 
 /// #448: a lister on the apps folder when the launch page carries the folder's names-only
-/// handle and the clock works (a listing's polls need deadlines); `None`, with a diagnostic,
-/// otherwise. Its first listing is wanted at once.
+/// handle; `None`, with a diagnostic, otherwise. Its first listing is wanted at once.
 fn installed_lister(boot: &DesktopLaunchPage) -> Option<Installed> {
     let Some((handle, APPS_DIRECTORY_ID)) = boot.apps() else {
         console(boot, &diag::installed_unavailable_line("no-grant"));
         return None;
     };
-    if clock::monotonic(&mut Kernel).is_err() {
-        console(boot, &diag::installed_unavailable_line("clock"));
-        return None;
-    }
     Some(Installed {
         lister: AppsLister::new(handle, APPS_DIRECTORY_ID),
         wanted: true,
@@ -212,6 +209,7 @@ fn installed_lister(boot: &DesktopLaunchPage) -> Option<Installed> {
         retries: 0,
         failures: 0,
         reported: None,
+        done_ns: None,
     })
 }
 
@@ -219,9 +217,10 @@ fn installed_lister(boot: &DesktopLaunchPage) -> Option<Installed> {
 /// unserved page again when its retry is due, and hands a whole listing to the session. A page
 /// not served within [`LIST_WAIT_NS`] is polled again [`LIST_RETRY_NS`] later, at most
 /// [`LIST_RETRIES_MAX`] times; after that the next listing the shell starts polls it again.
-/// After [`LIST_FAILURES_MAX`] failed listings in a row, or once the clock cannot be read, the
-/// shell stops listing and the rail shows no installed apps until the shell restarts. Returns
-/// `false` once listing has stopped.
+/// The clock is read only when a listing is wanted or a retry is pending; a failed read skips
+/// that attempt (the next pointer visit to the rail asks again). After [`LIST_FAILURES_MAX`]
+/// failed listings in a row the shell stops listing and the rail shows no installed apps until
+/// the shell restarts. Returns `false` once listing has stopped.
 fn list_installed(
     boot: &DesktopLaunchPage,
     state: &mut Installed,
@@ -229,11 +228,16 @@ fn list_installed(
     client: &mut Client<Kernel>,
     outcome: &mut Outcome,
 ) -> bool {
-    // Without the clock there is no deadline to wait for: stop listing rather than spin.
+    if !state.wanted && state.retry_ns.is_none() {
+        return true;
+    }
+    // Without the clock there is no deadline to wait for: skip this attempt rather than spin.
+    // The page in flight, if any, stays queued and the next listing polls it.
     let Ok(now) = clock::monotonic(&mut Kernel) else {
         console(boot, &diag::installed_unavailable_line("clock"));
-        *outcome = session.handle_installed(Vec::new(), client);
-        return false;
+        state.wanted = false;
+        state.retry_ns = None;
+        return true;
     };
     let retry = state.retry_ns.is_some_and(|due| now >= due);
     let start = state.wanted && state.wake_ns().is_some_and(|due| now >= due);
@@ -252,6 +256,7 @@ fn list_installed(
     {
         Listing::Done(records) => {
             state.failures = 0;
+            state.done_ns = Some(now);
             *outcome = session.handle_installed(installed_names(&records), client);
             let apps = session.apps();
             let counts = (apps.installed_listed(), apps.installed_shown());
@@ -278,9 +283,25 @@ fn list_installed(
     true
 }
 
+/// Review M2: whether the storage service answered the last listing within [`LIST_WAIT_NS`],
+/// [`RUN_FRESH_NS`] ago at most, and no page is waiting: then a start's reads of the same
+/// folder are expected to be served as promptly, and the shell blocks in syscall 30 only that
+/// long. A start the shell holds back is not lost: the pointer is on the rail, so a listing is
+/// wanted and the next click can start it.
+fn storage_answered(state: &Installed) -> bool {
+    if state.lister.in_progress() || state.retry_ns.is_some() {
+        return false;
+    }
+    let (Some(done), Ok(now)) = (state.done_ns, clock::monotonic(&mut Kernel)) else {
+        return false;
+    };
+    now.saturating_sub(done) <= RUN_FRESH_NS
+}
+
 /// #448: starts installed app `name` (syscall 30) and has the kernel set [`WAKE_CHILD`] when it
-/// ends. The kernel checks the app and gives it only its manifest's grants, each of which the
-/// shell must hold, so the grants passed here are none. Also returns whether the kernel found
+/// ends. The kernel checks the app and gives it its manifest's grants only within what the
+/// START names (#448): the shell names the console alone, so an app asking for more, the spawn
+/// grant included, is refused and audited. Also returns whether the kernel found
 /// no app by that name, so the shell's listing was stale.
 fn run_installed(
     boot: &DesktopLaunchPage,
@@ -294,7 +315,7 @@ fn run_installed(
         &mut Kernel,
         name.as_str(),
         &[] as &[&str],
-        SpawnGrants::empty(),
+        SpawnGrants::CONSOLE,
     );
     console(boot, &diag::run_line(&name, started.map(Child::pid)));
     let child = match started {
@@ -427,11 +448,30 @@ fn run(boot: &DesktopLaunchPage, session: &mut ShellSession) {
             console(boot, &diag::action_line(action));
         }
         if let Some(name) = session.take_run() {
-            let (ran, gone) =
-                run_installed(boot, name, work_set, &mut children, session, &mut client);
+            // Review M2: syscall 30 blocks the shell while the kernel reads the package, and a
+            // shell that reads nothing for long is disconnected by the compositor. Start only
+            // while the storage service has just answered a listing promptly.
+            // No prompt listing lately: list now, past the once-a-second limit, and start only
+            // if that is answered promptly.
+            if let Some(state) = installed.as_mut().filter(|state| !storage_answered(state)) {
+                state.wanted = true;
+                state.started_ns = None;
+                if !list_installed(boot, state, session, &mut client, &mut outcome) {
+                    installed = None;
+                }
+                if outcome != Outcome::Continue {
+                    break;
+                }
+            }
+            let (ran, relist) = if installed.as_ref().is_some_and(storage_answered) {
+                // A start that finds no such app: the listing was stale.
+                run_installed(boot, name, work_set, &mut children, session, &mut client)
+            } else {
+                console(boot, &diag::run_deferred_line(&name));
+                (Outcome::Continue, true)
+            };
             outcome = ran;
-            // The listing was stale: list again.
-            if let (true, Some(state)) = (gone, installed.as_mut()) {
+            if let (true, Some(state)) = (relist, installed.as_mut()) {
                 state.wanted = true;
             }
             if outcome != Outcome::Continue {

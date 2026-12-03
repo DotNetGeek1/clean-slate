@@ -54,6 +54,13 @@ pub const LIST_RETRIES_MAX: u32 = 20;
 /// Most pages one listing reads: the folder holds at most 33 objects (5 pages); a listing that
 /// goes on longer is cut off and counts as failed.
 pub const LIST_PAGES_MAX: usize = 6;
+/// Review M2: how recent a listing the storage service answered within [`LIST_WAIT_NS`] must be
+/// for the shell to start an installed app. Syscall 30 blocks the shell while the kernel reads
+/// the package from the same service, and a shell that does not read its compositor connection
+/// for long is disconnected; a service that has just answered promptly is expected to serve the
+/// load as promptly. Without one, the shell lists first and starts the app only if that listing
+/// is answered within [`LIST_WAIT_NS`] a page.
+pub const RUN_FRESH_NS: u64 = 2_000_000_000;
 /// Listings that fail in a row before the shell stops listing until it restarts.
 pub const LIST_FAILURES_MAX: u32 = 3;
 
