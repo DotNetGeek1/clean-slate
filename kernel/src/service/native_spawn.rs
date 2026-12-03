@@ -541,6 +541,10 @@ mod kernel {
             SPAWN_OP_STOP => stop(frame, caller),
             _ => STATUS_EINVAL,
         };
+        // #563 review M2: a START that waits for the loader blocks and never gets here; every
+        // other way a START (or any call) returns gives up the caller's place in the line, a
+        // retried START refused before it reached the line included.
+        leave_line(caller);
     }
 
     fn reserved_zero(registers: &[u64]) -> bool {
@@ -609,7 +613,7 @@ mod kernel {
         }
         let Some(program) = find_program(request.name()) else {
             // #446: not in the program table; an installed app of that name, if any.
-            return start_package(frame, caller, app, request);
+            return start_package(frame, caller, app, &request);
         };
         if !with_children(|children| children.has_room()) {
             return STATUS_EAGAIN;
@@ -739,27 +743,16 @@ mod kernel {
     }
 
     /// #446: begins the start of the installed app the caller named: not in the program
-    /// table. A start that waits for the loader (#563) blocks and runs again from the top;
-    /// one that returns gives up any place in the line, so no place outlives its start.
+    /// table. The room check is made here, before anything is read, and again once the load
+    /// has ended; the request is the one `start` copied and checked, copied into the pending
+    /// load when it begins and kept from there on. A start that must wait for the loader
+    /// (#563) blocks and runs again from the top; `handle_syscall` gives up its place in the
+    /// line whenever it returns instead.
     fn start_package(
         frame: &mut SyscallContext,
         caller: u64,
         app: u64,
-        request: StartRequest,
-    ) -> u64 {
-        let status = begin_package(frame, caller, app, request);
-        leave_line(caller);
-        status
-    }
-
-    /// [`start_package`]: the room check is made here, before anything is read, and again
-    /// once the load has ended; the request is the one `start` copied and checked, kept from
-    /// here on.
-    fn begin_package(
-        frame: &mut SyscallContext,
-        caller: u64,
-        app: u64,
-        request: StartRequest,
+        request: &StartRequest,
     ) -> u64 {
         if !with_children(|children| children.has_room()) {
             return STATUS_EAGAIN;
@@ -785,20 +778,28 @@ mod kernel {
         let now = now.unwrap_or(0);
         // #563: the loader is the caller's when it is free and no one is ahead in line;
         // otherwise the caller waits its turn.
-        let turn = with_loader(|pending, line| {
-            let turn = line.turn(caller, now, pending.is_some());
-            if turn == Turn::Begin {
+        let answer = with_loader(|pending, line| {
+            let answer = line.turn(caller, app_row(app), now, pending.is_some());
+            if answer.turn == Turn::Begin {
                 *pending = Some(PendingLoad {
                     owner: caller,
                     registers: registers_of(frame),
-                    request,
+                    request: StartRequest {
+                        name: request.name,
+                        name_len: request.name_len,
+                        argv: request.argv,
+                        argv_len: request.argv_len,
+                    },
                     app,
                     load,
                 });
             }
-            turn
+            answer
         });
-        match turn {
+        if answer.wake_line {
+            wake_line();
+        }
+        match answer.turn {
             Turn::Begin => drive_package(frame, caller),
             Turn::Wait { deadline_ns } => wait_for_loader(frame, deadline_ns),
             Turn::Full => {
