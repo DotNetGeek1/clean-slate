@@ -393,7 +393,9 @@ pub(crate) const LOADER_ROW_MAX: usize = LOADER_QUEUE_MAX / 2;
 /// `LOADER_QUEUE_MAX - 1` callers ahead of it and the load in progress, each bounded by
 /// [`LOAD_TIMEOUT_NS`] (80 s), and one more load's time is slack for the starts and checks
 /// between loads. The wait covers reaching the loader only: the caller's own load then has a
-/// deadline of its own. Past it the start ends with `STATUS_ETIMEDOUT`.
+/// deadline of its own. A place's deadline is also at least `2 * LOADER_STALE_NS` after the one
+/// before it ([`LoaderQueue::turn`]), so the last of eight waits at most 106 s. Past it the
+/// start ends with `STATUS_ETIMEDOUT`.
 pub(crate) const LOADER_WAIT_NS: u64 = LOAD_TIMEOUT_NS * (LOADER_QUEUE_MAX as u64 + 1);
 /// How long past its deadline a place may stay before any caller's turn takes it away (#563
 /// review M2): a waiter blocks until its deadline and then asks again itself, so a place still
@@ -405,7 +407,9 @@ pub(crate) const LOADER_STALE_NS: u64 = LOAD_TIMEOUT_NS / 10;
 pub(crate) enum Turn {
     /// The loader is the caller's: begin its load now.
     Begin,
-    /// Wait in line until the loader is freed or `deadline_ns`, then ask again.
+    /// Wait in line until the loader is freed or `deadline_ns`, then ask again. The deadline
+    /// is the caller's own, or sooner, when the place ahead of it would turn stale first
+    /// ([`LoaderQueue::turn`]).
     Wait { deadline_ns: u64 },
     /// The line, or the caller's row's share of it, is full: `STATUS_EAGAIN`.
     Full,
@@ -449,8 +453,10 @@ const NO_WAITER: Waiter = Waiter {
 /// [`LOADER_STALE_NS`] past its deadline at anyone's turn. A turn that gives up places says so
 /// ([`Answer::wake_line`]), so whoever is next is woken rather than left to its deadline.
 ///
-/// A caller that must not wait (a non-blocking start) asks [`Self::try_begin`] instead: it
-/// begins only when the loader is free and no one is in line ahead of it, and takes no place.
+/// A waiter also wakes on its own when the first place would turn stale (#561 review N2), so a
+/// place nobody comes back for never holds up the line until someone else asks. Each place's
+/// own deadline is at least `2 * LOADER_STALE_NS` after the one before it, so the waiter
+/// behind a stale place reaches that moment before its own deadline.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct LoaderQueue {
     waiting: [Waiter; LOADER_QUEUE_MAX],
@@ -496,6 +502,16 @@ impl LoaderQueue {
         purged
     }
 
+    /// When the waiter at `index` blocks until: its own deadline, or, behind the first place,
+    /// the moment that place turns stale, whichever comes first.
+    fn block_deadline(&self, index: usize) -> u64 {
+        let own = self.waiting[index].deadline_ns;
+        if index == 0 {
+            return own;
+        }
+        own.min(self.waiting[0].deadline_ns.saturating_add(LOADER_STALE_NS))
+    }
+
     /// `caller`, of manifest row `row`, asks for the loader at `now_ns`, with a load in
     /// progress (`busy`) or not.
     pub(crate) fn turn(&mut self, caller: u64, row: u64, now_ns: u64, busy: bool) -> Answer {
@@ -513,7 +529,7 @@ impl LoaderQueue {
             }
             None if !busy && self.len == 0 => Turn::Begin,
             Some(index) => Turn::Wait {
-                deadline_ns: self.waiting[index].deadline_ns,
+                deadline_ns: self.block_deadline(index),
             },
             None if self.len == LOADER_QUEUE_MAX
                 || self.waiting[..self.len]
@@ -525,25 +541,26 @@ impl LoaderQueue {
                 Turn::Full
             }
             None => {
-                let deadline_ns = now_ns.saturating_add(LOADER_WAIT_NS);
+                // After the last place's, with room to find it stale before its own.
+                let after_last = match self.len {
+                    0 => 0,
+                    len => self.waiting[len - 1]
+                        .deadline_ns
+                        .saturating_add(2 * LOADER_STALE_NS),
+                };
+                let deadline_ns = now_ns.saturating_add(LOADER_WAIT_NS).max(after_last);
                 self.waiting[self.len] = Waiter {
                     caller,
                     row,
                     deadline_ns,
                 };
                 self.len += 1;
-                Turn::Wait { deadline_ns }
+                Turn::Wait {
+                    deadline_ns: self.block_deadline(self.len - 1),
+                }
             }
         };
         Answer { turn, wake_line }
-    }
-
-    /// For a caller that must not wait: whether the loader is `caller`'s now (free, and no one
-    /// ahead of it in line). A place `caller` held is given up either way. Never adds a place.
-    pub(crate) fn try_begin(&mut self, caller: u64, busy: bool) -> bool {
-        let first = self.position(caller) == Some(0);
-        self.leave(caller);
-        !busy && (first || self.len == 0)
     }
 
     /// `caller` no longer waits; `true` when it held a place.
@@ -1479,21 +1496,30 @@ mod tests {
         }
         assert_eq!(ask(&mut queue, 199, ROW_A, 5, true), Turn::Full);
         for caller in 0..(LOADER_QUEUE_MAX - LOADER_ROW_MAX) as u64 {
-            assert_eq!(
+            assert!(matches!(
                 ask(&mut queue, 200 + caller, ROW_B + caller, 5, true),
-                Turn::Wait {
-                    deadline_ns: 5 + LOADER_WAIT_NS
-                }
-            );
+                Turn::Wait { .. }
+            ));
         }
         assert_eq!(ask(&mut queue, 999, 0x5500, 5, true), Turn::Full);
-        // Asking again keeps the place and the deadline.
-        assert_eq!(
-            ask(&mut queue, 103, ROW_A, 7, false),
-            Turn::Wait {
-                deadline_ns: 5 + LOADER_WAIT_NS
-            }
+        // Each place's own deadline is at least its wait, and two stale periods after the one
+        // before it; the last is bounded.
+        let deadlines: Vec<u64> = queue.waiting[..queue.len]
+            .iter()
+            .map(|waiter| waiter.deadline_ns)
+            .collect();
+        assert_eq!(deadlines[0], 5 + LOADER_WAIT_NS);
+        for pair in deadlines.windows(2) {
+            assert!(pair[1] >= pair[0] + 2 * LOADER_STALE_NS, "{deadlines:?}");
+        }
+        assert!(
+            deadlines[LOADER_QUEUE_MAX - 1]
+                <= 5 + LOADER_WAIT_NS + 2 * LOADER_STALE_NS * (LOADER_QUEUE_MAX as u64)
         );
+        // Asking again keeps the place and the deadline.
+        let again = ask(&mut queue, 103, ROW_A, 7, false);
+        assert_eq!(again, ask(&mut queue, 103, ROW_A, 8, false));
+        assert!(matches!(again, Turn::Wait { .. }));
         // The first in line leaves: the next one is first.
         assert!(queue.leave(100));
         assert!(!queue.leave(100));
@@ -1545,12 +1571,8 @@ mod tests {
         ));
         let stale = LOADER_WAIT_NS + LOADER_STALE_NS;
         let early = queue.turn(2, ROW_B, stale - 1, false);
-        assert_eq!(
-            early.turn,
-            Turn::Wait {
-                deadline_ns: stale - 1 + LOADER_WAIT_NS
-            }
-        );
+        // 2 blocks only until 1's place turns stale, not to its own deadline.
+        assert_eq!(early.turn, Turn::Wait { deadline_ns: stale });
         assert!(!early.wake_line);
         assert!(queue.leave(2));
         let answer = queue.turn(2, ROW_B, stale, false);
@@ -1567,7 +1589,7 @@ mod tests {
     /// #563 review M2(a): every START that returns without blocking gives up its place
     /// (`native_spawn::handle_syscall` calls `leave` after each), so a retried START that
     /// fails early (its name became a built-in, its delegation is refused) never leaves a
-    /// place blocking the line; and a non-blocking caller never takes one.
+    /// place blocking the line.
     #[test]
     fn a_start_that_returns_gives_up_its_place_and_wakes_the_next() {
         let mut queue = LoaderQueue::new();
@@ -1582,18 +1604,37 @@ mod tests {
         // 1's retried START is refused before it reaches the line: its return leaves.
         assert!(queue.leave(1), "the kernel then wakes the line");
         assert_eq!(ask(&mut queue, 2, ROW_B, 1, false), Turn::Begin);
-        // A non-blocking caller: refused while someone is ahead, never queued.
+        assert!(queue.is_empty());
+    }
+
+    /// #561 review N2: the first place's owner never comes back and nobody else asks. The one
+    /// waiter behind it blocks only until that place turns stale, wakes on its own, purges it
+    /// and takes its turn, shortly after the first place's deadline and before its own.
+    #[test]
+    fn a_waiter_behind_a_stale_place_wakes_itself_and_takes_its_turn() {
+        let mut queue = LoaderQueue::new();
         assert!(matches!(
-            ask(&mut queue, 3, ROW_A, 2, true),
+            ask(&mut queue, 1, ROW_A, 0, true),
             Turn::Wait { .. }
         ));
-        assert!(!queue.try_begin(4, false));
-        assert_eq!(queue.position(4), None);
-        assert!(!queue.try_begin(4, true));
-        // The first in line may begin without waiting, and gives up its place.
-        assert!(queue.try_begin(3, false));
+        // 2 arrives at once: its own deadline would come before 1's place is stale, so it is
+        // set past that.
+        let Turn::Wait { deadline_ns: wake } = ask(&mut queue, 2, ROW_B, 0, true) else {
+            panic!()
+        };
+        assert_eq!(wake, LOADER_WAIT_NS + LOADER_STALE_NS);
+        let own = queue.waiting[1].deadline_ns;
+        assert!(wake < own, "{wake} {own}");
+        // The load in progress has ended; 2's block runs out and it asks again, alone.
+        let answer = queue.turn(2, ROW_B, wake, false);
+        assert_eq!(
+            answer,
+            Answer {
+                turn: Turn::Begin,
+                wake_line: true
+            }
+        );
         assert!(queue.is_empty());
-        assert!(queue.try_begin(5, false));
     }
 
     /// Review L-a: without a calibrated clock there is no deadline, and so no load begins.
