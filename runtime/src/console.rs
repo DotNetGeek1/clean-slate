@@ -300,7 +300,8 @@ pub enum Tended {
 ///
 /// A connect the kernel refuses is audited, so while the stream is down a connect is tried
 /// at most once per [`LiveConsoleStream::RETRY_NS`], however often the owner wakes. The dead
-/// connection is closed before a new one is tried (#569): the kernel counts it against the
+/// connection is closed before a new one is tried (#569, see [`Connection::connect`]): the
+/// kernel counts it against the
 /// client's per-holder limit and the port's quota until it is closed, across service
 /// instances, so a connect made while it is still held would be refused. The kernel's reissue,
 /// which revokes the record it was made with, may have ended it already; closing it again is

@@ -370,7 +370,8 @@ pub enum Start {
     /// #568: at boot as [`Start::AtBoot`], for a row with one job to do. Its instance does it,
     /// reports ready and exits with code 0; the kernel reports that exit `Exited` rather than a
     /// failure, init counts the row `done` (settled, not running, not down) and never starts it
-    /// again, and a system stop skips it. An exit before the ready report, a nonzero code or a
+    /// again, and a system stop leaves it out (one still running when the stop reaches it is
+    /// stopped like any other row). An exit before the ready report, a nonzero code or a
     /// fault is a failure as for any row. Such a row is native, restarts `Never`, has no
     /// `launch_name` and no liveness period, and no row depends on it. Once a system stop has
     /// begun the kernel reports every exit `Exited`, whatever its code, so a one-shot instance
