@@ -113,6 +113,20 @@ pub(crate) const fn check_delegation(
     Ok(())
 }
 
+/// #448: the grants of an installed app's manifest, `wanted`, that the caller cannot give it: a
+/// package gets at most what the caller holds and also named in its START (`requested`), so a
+/// caller bounds what an installed app may get as it does for a program-table program. Any
+/// such grant refuses the start (`GrantNotHeld`, audited); none is silently dropped.
+pub(crate) const fn package_grants_missing(
+    wanted: SpawnGrants,
+    held: SpawnGrants,
+    requested: SpawnGrants,
+) -> SpawnGrants {
+    wanted
+        .missing_from(held)
+        .union(wanted.missing_from(requested))
+}
+
 /// The audit record of a refused start: the caller's own process is the resource, and `count`
 /// holds the missing grant bits.
 pub(crate) fn refusal_event(
@@ -883,7 +897,16 @@ mod kernel {
                     package,
                     others,
                 };
-                start_checked_package(caller, ended.app, &ended.request, name, &installed)
+                // #448: the grants the START named bound what the app may get.
+                let requested = SpawnGrants::from_bits(ended.registers[4]).unwrap_or_default();
+                start_checked_package(
+                    caller,
+                    ended.app,
+                    &ended.request,
+                    requested,
+                    name,
+                    &installed,
+                )
             }
             LoadOutcome::NotInstalled => STATUS_ENOENT,
             LoadOutcome::QueueFull | LoadOutcome::ServiceGone => {
@@ -942,13 +965,14 @@ mod kernel {
     }
 
     /// Checks and starts a loaded app. Its grants are its manifest's; each must be one the
-    /// installer allowed and one the caller holds now and may pass on, so an installed app
-    /// never holds more than the process that started it. The grant bits the caller named
-    /// were checked as for any start but are not what the app gets.
+    /// installer allowed, one the caller holds now and may pass on, and (#448) one the caller
+    /// named in its START (`requested`), so an installed app never holds more than the
+    /// process that started it asked to give it.
     fn start_checked_package(
         caller: u64,
         app: u64,
         request: &StartRequest,
+        requested: SpawnGrants,
         name: &str,
         installed: &Installed<'_>,
     ) -> u64 {
@@ -985,7 +1009,7 @@ mod kernel {
         };
         // The caller must hold, now, and be able to pass on, every grant the app gets.
         let held = held_by(caller).map_or(SpawnGrants::empty(), |(held, _)| held);
-        let missing = plan.grants.missing_from(held);
+        let missing = package_grants_missing(plan.grants, held, requested);
         if !missing.is_empty() || !held.contains(SpawnGrants::SPAWN) {
             audit_package_refusal(
                 caller,
@@ -1300,6 +1324,75 @@ mod tests {
 
     fn every_set() -> impl Iterator<Item = SpawnGrants> {
         (0u64..32).map(|bits| SpawnGrants::from_bits(bits).unwrap())
+    }
+
+    /// #448: an installed app gets at most what its starter holds and named in its START. The
+    /// desktop shell holds the console and the spawn grant and names only the console, so a
+    /// package asking for spawn is refused (missing bits audited as `grant-not-held`); a native
+    /// shell naming every grant it holds still starts what it started before.
+    #[test]
+    fn a_package_gets_at_most_the_grants_its_start_named() {
+        use clean_slate_service_fixtures::manifest::{
+            DESKTOP_SHELL_SERVICE_SPEC, SYSTEM_SHELL_SPEC, TERMINAL_SHELL_SPEC,
+        };
+        let console_and_spawn = SpawnGrants::CONSOLE.union(SpawnGrants::SPAWN);
+        let shell = row_spawn_grants(DESKTOP_SHELL_SERVICE_SPEC.grants);
+        assert_eq!(shell, console_and_spawn);
+        assert_eq!(
+            package_grants_missing(console_and_spawn, shell, SpawnGrants::CONSOLE),
+            SpawnGrants::SPAWN
+        );
+        assert!(
+            package_grants_missing(SpawnGrants::CONSOLE, shell, SpawnGrants::CONSOLE).is_empty()
+        );
+        assert!(
+            package_grants_missing(SpawnGrants::empty(), shell, SpawnGrants::CONSOLE).is_empty()
+        );
+        let event = package_refusal_event(
+            7,
+            1,
+            child_app_for(0x5301, 0x8000),
+            PolicyRefusal::GrantNotHeld,
+            crate::service::package_launch::grant_bits_of(SpawnGrants::SPAWN),
+        );
+        assert_eq!(event.count, 1 << 9, "package grant id 9, Spawn");
+        // The native shells name every grant they hold for an installed app (`nsh`'s
+        // `PACKAGE_GRANTS`): whatever they could start before, they still can.
+        let base = SpawnGrants::CONSOLE
+            .union(SpawnGrants::NETWORK_CLIENT)
+            .union(SpawnGrants::SPAWN);
+        assert_eq!(
+            row_spawn_grants(TERMINAL_SHELL_SPEC.grants),
+            base.union(SpawnGrants::CONSOLE_SESSION),
+            "nsh's PACKAGE_GRANTS"
+        );
+        assert_eq!(
+            row_spawn_grants(SYSTEM_SHELL_SPEC.grants),
+            base.union(SpawnGrants::CONSOLE_CLIENT),
+            "nsh's SERIAL_PACKAGE_GRANTS"
+        );
+        for spec in [SYSTEM_SHELL_SPEC, TERMINAL_SHELL_SPEC] {
+            let held = row_spawn_grants(spec.grants);
+            for wanted in every_set() {
+                assert_eq!(
+                    package_grants_missing(wanted, held, held),
+                    wanted.missing_from(held)
+                );
+            }
+        }
+        // A bound is never widened by naming more than is held: delegation refuses that first.
+        for held in every_set() {
+            for requested in every_set() {
+                for wanted in every_set() {
+                    let missing = package_grants_missing(wanted, held, requested);
+                    assert!(wanted.missing_from(missing).missing_from(held).is_empty());
+                    assert!(wanted
+                        .missing_from(missing)
+                        .missing_from(requested)
+                        .is_empty());
+                }
+            }
+        }
     }
 
     #[test]

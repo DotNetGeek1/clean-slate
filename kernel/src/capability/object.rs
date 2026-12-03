@@ -1421,46 +1421,78 @@ fn authorize_object_op(
     offset: u64,
 ) -> Result<(u64, u64, bool), CapabilityError> {
     let holder = current_holder().map_err(|_| CapabilityError::UnauthorizedHolder)?;
-    let mut required = required_rights(op).ok_or(CapabilityError::InvalidHandle)?;
-    if matches!(op, OBJECT_OP_LIST | OBJECT_OP_LOOKUP) {
-        // `READ` or, names only, `INSPECT`: checked below.
-        required = Rights::DIRECTORY;
-    }
+    let required = object_op_rights(op).ok_or(CapabilityError::InvalidHandle)?;
     let record = authorize_current_class(raw_handle, ResourceClass::PersistentObject, required)?;
-    let unledgered = names_only(op, record.rights).ok_or(CapabilityError::MissingRight)?;
+    let (epoch, directory, unledgered) =
+        match with_capability_space(|table| object_op_reach(table, &record, op, object_id, offset))
+        {
+            Ok(reach) => reach,
+            Err((error, directory)) => {
+                if directory != OBJECT_NO_DIRECTORY && directory::is_ledgered(directory) {
+                    let facts = AccessFacts {
+                        client: holder,
+                        app: crate::service::net_app::app_of_live(holder.0),
+                        directory,
+                    };
+                    super::audit::record(
+                        file_access_event(facts, object_id, op_access(op), 1)
+                            .with_result(Err(error)),
+                    );
+                }
+                return Err(error);
+            }
+        };
+    log_allowed(holder, object_id, op);
+    Ok((epoch, directory, unledgered))
+}
+
+/// The rights the capability check of `op` asks for: a listing or a lookup needs `DIRECTORY`,
+/// and `READ` or, names only, `INSPECT`, which [`object_op_reach`] checks.
+fn object_op_rights(op: u64) -> Option<Rights> {
+    if matches!(op, OBJECT_OP_LIST | OBJECT_OP_LOOKUP) {
+        return Some(Rights::DIRECTORY);
+    }
+    required_rights(op)
+}
+
+/// What `op` on `object_id` reaches through `record`, a capability of `table` that passed
+/// [`object_op_rights`]: the epoch the request carries, the directory it goes through, and
+/// whether it is names only (unledgered). A refusal also names the directory, for its ledger
+/// record ([`OBJECT_NO_DIRECTORY`] before one is known).
+///
+/// #448: a names-only capability on the apps folder lists and looks up in the folder itself
+/// and nowhere below it.
+fn object_op_reach<const N: usize>(
+    table: &CapabilityTable<N>,
+    record: &CapabilityRecord,
+    op: u64,
+    object_id: u64,
+    offset: u64,
+) -> Result<(u64, u64, bool), (CapabilityError, u64)> {
+    let refused = |error| (error, OBJECT_NO_DIRECTORY);
+    let unledgered = names_only(op, record.rights).ok_or(refused(CapabilityError::MissingRight))?;
     let directory = if record.rights.contains(Rights::DIRECTORY) {
         record.resource.id
     } else if directory::is_tree_id(record.resource.id) {
         // #458: a file a picker handed out goes through the picker's folder, and is the only
         // object it reaches (`object_epoch`). Writing it is allowed; deleting it is not.
         if op == OBJECT_OP_DELETE {
-            return Err(CapabilityError::MissingRight);
+            return Err(refused(CapabilityError::MissingRight));
         }
-        with_capability_space(|table| file_handle_directory(table, &record))
-            .ok_or(CapabilityError::WrongResource)?
+        file_handle_directory(table, record).ok_or(refused(CapabilityError::WrongResource))?
     } else {
         OBJECT_NO_DIRECTORY
     };
-    let epoch = match object_epoch(record.resource, record.rights, object_id)
-        .and_then(|epoch| folder_op_target(record.resource, op, offset).map(|()| epoch))
+    if unledgered
+        && record.resource.id == clean_slate_native_abi::apps::APPS_DIRECTORY_ID
+        && object_id != record.resource.id
     {
-        Ok(epoch) => epoch,
-        Err(error) => {
-            if directory != OBJECT_NO_DIRECTORY && directory::is_ledgered(directory) {
-                let facts = AccessFacts {
-                    client: holder,
-                    app: crate::service::net_app::app_of_live(holder.0),
-                    directory,
-                };
-                super::audit::record(
-                    file_access_event(facts, object_id, op_access(op), 1).with_result(Err(error)),
-                );
-            }
-            return Err(error);
-        }
-    };
-    log_allowed(holder, object_id, op);
-    Ok((epoch, directory, unledgered))
+        return Err((CapabilityError::WrongResource, directory));
+    }
+    object_epoch(record.resource, record.rights, object_id)
+        .and_then(|epoch| folder_op_target(record.resource, op, offset).map(|()| epoch))
+        .map(|epoch| (epoch, directory, unledgered))
+        .map_err(|error| (error, directory))
 }
 
 /// The mode an op's refused access is recorded with.
@@ -3353,10 +3385,10 @@ mod tests {
         let names = Rights::INSPECT.union(Rights::DIRECTORY);
         let names_handle = grant_folder(&mut table, shell, APPS, names);
 
-        // What `SUBMIT_AT` does (`authorize_object_op`): a listing or lookup needs `DIRECTORY`
-        // and either `READ` or, names only, `INSPECT`; every other op its own rights. Then the
-        // kernel's reach and the service with the attested directory. Returns whether the
-        // request would be unledgered.
+        // What `SUBMIT_AT` does (`authorize_object_op`, without its audit record and serial
+        // line): the same rights check on `table` (`object_op_rights`,
+        // `authorize_decoded_class`) and the same reach (`object_op_reach`), then the service
+        // with the attested directory. Returns whether the request would be unledgered.
         let submit = |store: &mut ObjectStore<FakeBlockDevice>,
                       holder: HolderId,
                       handle: u64,
@@ -3365,24 +3397,19 @@ mod tests {
                       offset: u64,
                       payload: &[u8]|
          -> Result<(Served, bool), CapabilityError> {
-            let required = if matches!(op, OBJECT_OP_LIST | OBJECT_OP_LOOKUP) {
-                Rights::DIRECTORY
-            } else {
-                required_rights(op).unwrap()
-            };
-            let record = table.authorize_class(
+            let record = super::super::authorize_decoded_class(
+                &table,
                 holder,
-                CapabilityHandle::decode(handle)?,
+                handle,
                 ResourceClass::PersistentObject,
-                required,
+                object_op_rights(op).unwrap(),
             )?;
-            let unledgered = names_only(op, record.rights).ok_or(CapabilityError::MissingRight)?;
-            let epoch = object_epoch(record.resource, record.rights, object)?;
-            folder_op_target(record.resource, op, offset)?;
+            let (epoch, directory, unledgered) =
+                object_op_reach(&table, &record, op, object, offset).map_err(|(error, _)| error)?;
             let mut request = ObjectServiceRequest::new(1, op, object, payload.len() as u64);
             request.epoch = epoch;
             request.offset = offset;
-            request.directory = record.resource.id;
+            request.directory = directory;
             request.payload[..payload.len()].copy_from_slice(payload);
             Ok((serve(store, &request, payload, 1 << 20), unledgered))
         };
@@ -3485,6 +3512,35 @@ mod tests {
             );
         }
 
+        // Names only on the folder itself: not on a store id inside it (a file's, or the
+        // folder's own store id), which a folder below it would have.
+        for object in [record, package, apps] {
+            for (op, payload) in [(OBJECT_OP_LIST, &b""[..]), (OBJECT_OP_LOOKUP, b"hello.app")] {
+                assert_eq!(
+                    submit(&mut store, shell, names_handle, op, object, 0, payload),
+                    Err(CapabilityError::WrongResource),
+                    "op {op} on {object:#x}"
+                );
+            }
+        }
+        // The shell's handle is the shell's: another holder presenting it is refused.
+        let stranger = HolderId(12);
+        for op in [OBJECT_OP_LIST, OBJECT_OP_LOOKUP, OBJECT_OP_READ_AT] {
+            assert!(
+                submit(
+                    &mut store,
+                    stranger,
+                    names_handle,
+                    op,
+                    APPS,
+                    0,
+                    b"hello.app"
+                )
+                .is_err(),
+                "op {op}"
+            );
+        }
+
         // Nothing in the apps folder changed.
         let mut out = [0u8; 16];
         assert_eq!(store.read_object_at(package, 0, &mut out), Ok(7));
@@ -3498,6 +3554,37 @@ mod tests {
         assert_eq!(after, ["hello.csapp", "hello.app"]);
     }
 
+    /// #448 L3: only the apps folder's names-only capability is held to the folder itself; a
+    /// names-only capability on home (the ledger's) still looks up in a folder below it.
+    #[test]
+    fn only_the_apps_names_capability_is_held_to_its_folder() {
+        let names = Rights::INSPECT.union(Rights::DIRECTORY);
+        let mut table = CapabilityTable::<32>::new();
+        let ledger = HolderId(13);
+        let home = directory::HOME_DIRECTORY_ID;
+        let apps = clean_slate_native_abi::apps::APPS_DIRECTORY_ID;
+        let home_handle = grant_folder(&mut table, ledger, home, names);
+        let apps_handle = grant_folder(&mut table, ledger, apps, names);
+        let below = directory::FOLDER_ID_BASE + 5;
+        let reach = |handle: u64, object: u64| {
+            let record = super::super::authorize_decoded_class(
+                &table,
+                ledger,
+                handle,
+                ResourceClass::PersistentObject,
+                object_op_rights(OBJECT_OP_LOOKUP).unwrap(),
+            )
+            .unwrap();
+            object_op_reach(&table, &record, OBJECT_OP_LOOKUP, object, 0)
+        };
+        assert!(reach(home_handle, below).is_ok());
+        assert!(reach(home_handle, home).is_ok());
+        assert_eq!(
+            reach(apps_handle, below),
+            Err((CapabilityError::WrongResource, apps))
+        );
+        assert!(reach(apps_handle, apps).is_ok());
+    }
     /// #509: a capability with `INSPECT | DIRECTORY` and no `READ` lists and looks up names,
     /// reads nothing, and is never ledgered: the ledger's own name lookups.
     #[test]
