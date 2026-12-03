@@ -7,10 +7,11 @@ use clean_slate_runtime::process::{self, Child};
 use clean_slate_runtime::{Error, Syscalls};
 use clean_slate_service_fixtures::spawn_probe::{
     SpawnProbeFailure, SpawnProbeStep, PACKAGE_CORRUPT, PACKAGE_CORRUPT_PROGRAM, PACKAGE_HELLO,
-    PACKAGE_TRUNCATED, PACKAGE_TRUNCATED_PROGRAM, PACKAGE_UNDECLARED, PACKAGE_UNDECLARED_MISSING,
-    SPAWN_PROBE_CHECK_ORPHAN, SPAWN_PROBE_CHECK_PACKAGE_DAMAGED, SPAWN_PROBE_CHECK_PACKAGE_REFUSED,
-    SPAWN_PROBE_CHECK_REFUSED, SPAWN_PROBE_CHECK_STEP, SPAWN_PROBE_CHILD_GRANTS,
-    SPAWN_PROBE_DENIED_GRANTS, SPAWN_PROBE_EXIT_CODE,
+    PACKAGE_MEMORY, PACKAGE_MEMORY_PROGRAM, PACKAGE_TRUNCATED, PACKAGE_TRUNCATED_PROGRAM,
+    PACKAGE_UNDECLARED, PACKAGE_UNDECLARED_MISSING, SPAWN_PROBE_CHECK_ORPHAN,
+    SPAWN_PROBE_CHECK_PACKAGE_DAMAGED, SPAWN_PROBE_CHECK_PACKAGE_MEMORY,
+    SPAWN_PROBE_CHECK_PACKAGE_REFUSED, SPAWN_PROBE_CHECK_REFUSED, SPAWN_PROBE_CHECK_STEP,
+    SPAWN_PROBE_CHILD_GRANTS, SPAWN_PROBE_DENIED_GRANTS, SPAWN_PROBE_EXIT_CODE,
 };
 
 /// The work-set bit the probe waits for its children on.
@@ -168,6 +169,7 @@ pub fn run_packages<S: Syscalls>(
             STATUS_EINVAL,
             SpawnProbeStep::PackageTruncated,
         ),
+        (PACKAGE_MEMORY, STATUS_EINVAL, SpawnProbeStep::PackageMemory),
     ] {
         match process::spawn(sys, name, &[] as &[&str], SPAWN_PROBE_CHILD_GRANTS) {
             Err(Error::Failed(status)) if status == want => {}
@@ -180,6 +182,13 @@ pub fn run_packages<S: Syscalls>(
                     sys,
                     SPAWN_PROBE_CHECK_PACKAGE_REFUSED,
                     PACKAGE_UNDECLARED_MISSING,
+                );
+            }
+            SpawnProbeStep::PackageMemory => {
+                check(
+                    sys,
+                    SPAWN_PROBE_CHECK_PACKAGE_MEMORY,
+                    u64::from(PACKAGE_MEMORY_PROGRAM),
                 );
             }
             SpawnProbeStep::PackageCorrupt => {
