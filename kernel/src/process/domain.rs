@@ -456,8 +456,13 @@ fn run_teardown_hook(
         }
         TeardownHook::ThreadReap => {
             released.threads = Some(without_interrupts(|| unsafe {
+                let resources = scheduler_mut().resources_for_process(ctx.process_id);
+                // #521: cancelling the waits wakes threads through the scheduler global, so it
+                // runs before the scheduler is borrowed for the reap, not inside it.
+                if let Some(generation) = crate::process::live_instance_generation(ctx.process_id) {
+                    crate::sched::wait::cancel_waiters_for_process(ctx.process_id, generation);
+                }
                 let scheduler = scheduler_mut();
-                let resources = scheduler.resources_for_process(ctx.process_id);
                 let reaped = scheduler.reap_threads_for_process(ctx.process_id)?;
                 if reaped.threads != resources.threads {
                     return Err("scheduler thread cleanup count diverged from teardown snapshot");
