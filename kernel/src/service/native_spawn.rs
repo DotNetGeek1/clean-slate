@@ -556,8 +556,10 @@ mod kernel {
         if let Some(child) = with_children(|children| children.running_child(pid)) {
             return Some(child);
         }
-        let controller = unsafe { service_lifecycle_controller_mut() };
-        let (service, grants) = controller.row_for_live_pid(pid)?;
+        let (service, grants) =
+            crate::service::control::with_service_lifecycle_controller(|controller| {
+                controller.row_for_live_pid(pid)
+            })?;
         Some((row_spawn_grants(grants), u64::from(service.0)))
     }
 

@@ -2100,8 +2100,9 @@ fn handle_service_next(frame: &mut SyscallContext) {
 
 /// Whether init has asked the instance `holder` to stop (#374).
 fn stop_requested_for(holder: HolderId) -> bool {
-    let controller = unsafe { crate::service::service_lifecycle_controller_mut() };
-    matches!(controller.stop_deadline_for_pid(holder.0), Ok(Some(_)))
+    crate::service::control::with_service_lifecycle_controller(|controller| {
+        matches!(controller.stop_deadline_for_pid(holder.0), Ok(Some(_)))
+    })
 }
 
 /// Wakes the storage service if it waits in `OBJECT_SUBOP_SERVICE_NEXT`, so it sees a stop
