@@ -470,6 +470,9 @@ const CLIP_TEXT: &str = "clipboard-text";
 /// The picker's arming delay (`file_picker::session::ARM_DELAY_NS`, 500 ms), with room: keys
 /// pressed before it has passed are ignored.
 const ARMED_AFTER: Duration = Duration::from_millis(1500);
+/// Clicks on Documents' row before the lane gives up, and how long each may take to open it.
+const OPEN_CLICKS: u32 = 3;
+const OPEN_WAIT: Duration = Duration::from_secs(10);
 /// Between input events.
 const KEY_PACE: Duration = Duration::from_millis(200);
 /// Launch audit fields the window holds, and how many of each: its console line and its
@@ -1082,17 +1085,33 @@ fn window_steps(session: &mut Session, shell: u64) -> Result<u64, XtaskError> {
     })?;
     session.mark();
     let row = center(row_rect(0));
-    click(
-        session,
-        "documents row",
-        Point {
-            x: docs_origin.x + row.x,
-            y: docs_origin.y + row.y,
-        },
-    )?;
-    let bytes = session.wait("documents open", STEP_TIMEOUT, &mut |segment| {
-        doc_bytes(segment, documents, "open", CLIP_FILE)
-    })?;
+    let row = Point {
+        x: docs_origin.x + row.x,
+        y: docs_origin.y + row.y,
+    };
+    // A click that lands while the window is still being raised does nothing; a person clicks
+    // the row again.
+    let mut opened = None;
+    for attempt in 1..=OPEN_CLICKS {
+        click(session, "documents row", row)?;
+        match session.poll("documents open", OPEN_WAIT, &mut |segment| {
+            doc_bytes(segment, documents, "open", CLIP_FILE)
+        })? {
+            Ok(bytes) => {
+                opened = Some(bytes);
+                break;
+            }
+            Err(reason) => println!(
+                "
+[ISO ] note: click {attempt} on the row opened nothing: {reason}"
+            ),
+        }
+    }
+    let Some(bytes) = opened else {
+        return session.fail(format!(
+            "{OPEN_CLICKS} clicks on Documents' first row did not open {CLIP_FILE}"
+        ));
+    };
     if bytes != CLIP_TEXT.len() + 1 {
         return session.fail(format!(
             "Documents opened {CLIP_FILE} with {bytes} bytes, expected {}",
