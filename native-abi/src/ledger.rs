@@ -84,6 +84,9 @@ pub const LEDGER_FLAG_CAPABILITY: u8 = 1 << 6;
 /// On an [`AppRow`] and the [`ProgramRow`] before it: a closed summary (#525), the activity of
 /// a program number under a name the program table no longer gives it.
 pub const LEDGER_FLAG_CLOSED: u8 = 1 << 7;
+/// On a [`FileRow`] (#561): the file is in the apps folder, not in home. The bit is
+/// [`LEDGER_FLAG_CAPABILITY`]'s, which only refusal rows carry.
+pub const LEDGER_FLAG_APPS: u8 = 1 << 6;
 
 const TAG_APP: u8 = 1;
 const TAG_FILE: u8 = 2;
@@ -277,7 +280,8 @@ pub struct FileRow {
     pub count: u32,
     pub first: Seen,
     pub last: Seen,
-    /// [`LEDGER_FLAG_GONE`], [`LEDGER_FLAG_DOCUMENTS`], [`LEDGER_FLAG_NAME_UNREAD`].
+    /// [`LEDGER_FLAG_GONE`], [`LEDGER_FLAG_DOCUMENTS`], [`LEDGER_FLAG_NAME_UNREAD`],
+    /// [`LEDGER_FLAG_APPS`] (#561).
     pub name_flags: u8,
     pub name: [u8; LEDGER_FILE_NAME_BYTES],
     pub name_len: u8,
@@ -440,7 +444,10 @@ impl LedgerRow {
                 f[0] = TAG_FILE;
                 f[1] = row.modes;
                 flags = row.name_flags
-                    & (LEDGER_FLAG_GONE | LEDGER_FLAG_DOCUMENTS | LEDGER_FLAG_NAME_UNREAD);
+                    & (LEDGER_FLAG_GONE
+                        | LEDGER_FLAG_DOCUMENTS
+                        | LEDGER_FLAG_NAME_UNREAD
+                        | LEDGER_FLAG_APPS);
                 let len = usize::from(row.name_len).min(LEDGER_FILE_NAME_BYTES);
                 f[3] = len as u8;
                 put_seen(&mut f, &mut flags, row.first, row.last, 4, 20);
@@ -546,7 +553,10 @@ impl LedgerRow {
                     first,
                     last,
                     name_flags: flags
-                        & (LEDGER_FLAG_GONE | LEDGER_FLAG_DOCUMENTS | LEDGER_FLAG_NAME_UNREAD),
+                        & (LEDGER_FLAG_GONE
+                            | LEDGER_FLAG_DOCUMENTS
+                            | LEDGER_FLAG_NAME_UNREAD
+                            | LEDGER_FLAG_APPS),
                     name,
                     name_len: len as u8,
                 })

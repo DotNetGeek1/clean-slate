@@ -6,18 +6,19 @@
 //! renamed since shows its current name, and one no longer in home is shown by its id with
 //! the gone flag.
 
+use clean_slate_native_abi::apps::APPS_DIRECTORY_ID;
 use clean_slate_native_abi::directory::{
     is_tree_id, DOCUMENTS_DIRECTORY_ID, DOCUMENTS_FOLDER_NAME, HOME_DIRECTORY_ID,
 };
 use clean_slate_native_abi::ledger::{
     LedgerQuery, LedgerRequest, LedgerRow, LedgerStatus, PageEnd, ProgramRow, Seen,
-    LEDGER_FILE_NAME_BYTES, LEDGER_FLAG_DOCUMENTS, LEDGER_FLAG_GONE, LEDGER_FLAG_NAME_UNREAD,
-    LEDGER_PAGE_ROWS,
+    LEDGER_FILE_NAME_BYTES, LEDGER_FLAG_APPS, LEDGER_FLAG_DOCUMENTS, LEDGER_FLAG_GONE,
+    LEDGER_FLAG_NAME_UNREAD, LEDGER_PAGE_ROWS,
 };
 use clean_slate_native_abi::object::FolderRecord;
 use clean_slate_native_abi::port::PORT_FRAME_BYTES;
 
-use crate::ledger::{name_tag, table_name, AppSummary, LedgerIndex, PasteEntry};
+use crate::ledger::{is_installed, name_tag, table_name, AppSummary, LedgerIndex, PasteEntry};
 
 type Frame = [u8; PORT_FRAME_BYTES];
 
@@ -35,6 +36,13 @@ pub enum FileName {
     Gone { documents: bool },
     /// Not a file of home, or home could not be listed.
     Unread,
+    /// #561: a file of the apps folder, by its current name (empty for the folder itself).
+    Apps {
+        name: [u8; LEDGER_FILE_NAME_BYTES],
+        len: u8,
+    },
+    /// #561: the apps folder has no such file now.
+    AppsGone,
 }
 
 impl FileName {
@@ -53,6 +61,14 @@ impl FileName {
 /// Looks file names up.
 pub trait FileNames {
     fn name_of(&mut self, object: u64) -> FileName;
+
+    /// The name of `object`, reached through folder directory `directory` (the one its first
+    /// access went through): in the apps folder for the apps folder's (#561), else as
+    /// [`Self::name_of`].
+    fn name_in(&mut self, object: u64, directory: u64) -> FileName {
+        let _ = directory;
+        self.name_of(object)
+    }
 }
 
 /// Folders [`FolderNames`] keeps to visit at once; a tree wider than this may show a file as
@@ -107,6 +123,38 @@ impl<L: FnMut(u64, &mut dyn FnMut(&FolderRecord) -> bool) -> bool> FileNames for
             }
         }
         found.unwrap_or(FileName::Gone { documents: false })
+    }
+
+    /// #561: a file of the apps folder is looked up there, by listing it (a flat folder).
+    fn name_in(&mut self, object: u64, directory: u64) -> FileName {
+        if directory != APPS_DIRECTORY_ID {
+            return self.name_of(object);
+        }
+        if object == APPS_DIRECTORY_ID {
+            return FileName::Apps {
+                name: [0; LEDGER_FILE_NAME_BYTES],
+                len: 0,
+            };
+        }
+        let mut found = None;
+        let listed = (self.list)(APPS_DIRECTORY_ID, &mut |child: &FolderRecord| {
+            if child.id != object {
+                return true;
+            }
+            let mut name = [0u8; LEDGER_FILE_NAME_BYTES];
+            let len = child.name().len().min(LEDGER_FILE_NAME_BYTES);
+            name[..len].copy_from_slice(&child.name()[..len]);
+            found = Some(FileName::Apps {
+                name,
+                len: len as u8,
+            });
+            false
+        });
+        match found {
+            Some(name) => name,
+            None if listed => FileName::AppsGone,
+            None => FileName::Unread,
+        }
     }
 }
 
@@ -167,7 +215,7 @@ pub fn answer(
             let rows = app.files().iter().filter(|e| listed(e.last.seen(), since));
             page(rows, request.cursor, app.files_rolled, &mut post, |entry| {
                 let mut row = entry.row();
-                match names.name_of(entry.object) {
+                match names.name_in(entry.object, entry.directory) {
                     FileName::Named {
                         name,
                         len,
@@ -186,6 +234,12 @@ pub fn answer(
                         }
                     }
                     FileName::Unread => row.name_flags |= LEDGER_FLAG_NAME_UNREAD,
+                    FileName::Apps { name, len } => {
+                        row.name = name;
+                        row.name_len = len;
+                        row.name_flags |= LEDGER_FLAG_APPS;
+                    }
+                    FileName::AppsGone => row.name_flags |= LEDGER_FLAG_APPS | LEDGER_FLAG_GONE,
                 }
                 LedgerRow::File(row)
             })
@@ -224,16 +278,25 @@ pub fn answer(
             // gives the number that name. An entry from a name the table no longer gives is
             // flagged closed, as is its paste row; one whose name the ledger no longer has is
             // sent without a name.
+            // #561: an installed program's pastes keep no tag; they take the name the index
+            // learned for its number.
             let named = |entry: &PasteEntry| {
                 let closed = entry.is_closed();
-                let name = index
-                    .apps()
-                    .iter()
-                    .find(|summary| {
-                        summary.app == entry.source
-                            && name_tag(summary.program_name()) == entry.source_name
+                let installed = is_installed(entry.source)
+                    .then(|| index.current_name(entry.source))
+                    .flatten();
+                let installed_name = installed.as_ref().map(|(name, len)| &name[..*len]);
+                let name = installed_name
+                    .or_else(|| {
+                        index
+                            .apps()
+                            .iter()
+                            .find(|summary| {
+                                summary.app == entry.source
+                                    && name_tag(summary.program_name()) == entry.source_name
+                            })
+                            .map(AppSummary::program_name)
                     })
-                    .map(AppSummary::program_name)
                     .or_else(|| (!closed).then(|| table_name(entry.source)))
                     .unwrap_or(&[]);
                 (!name.is_empty()).then(|| {
@@ -667,6 +730,61 @@ mod tests {
         // A home that cannot be listed names nothing.
         let mut unreadable = FolderNames::new(|_, _: &mut dyn FnMut(&FolderRecord) -> bool| false);
         assert_eq!(unreadable.name_of(FILE), FileName::Unread);
+    }
+
+    /// #561: a file first reached through the apps folder's capability is named from the apps
+    /// folder, and only there; the folder itself and a file no longer in it are flagged.
+    #[test]
+    fn files_of_the_apps_folder_are_named_from_it() {
+        use clean_slate_native_abi::directory::FOLDER_ID_BASE;
+        use clean_slate_native_abi::object::FolderEntryKind;
+        const RECORD: u64 = FOLDER_ID_BASE + 30;
+        let listed = core::cell::RefCell::new(Vec::new());
+        let mut names = FolderNames::new(|id, visit: &mut dyn FnMut(&FolderRecord) -> bool| {
+            listed.borrow_mut().push(id);
+            if id == APPS_DIRECTORY_ID {
+                visit(&FolderRecord::new(
+                    RECORD,
+                    1,
+                    128,
+                    FolderEntryKind::File,
+                    b"greeter.app",
+                ));
+            }
+            true
+        });
+        let mut expected = [0u8; LEDGER_FILE_NAME_BYTES];
+        expected[..11].copy_from_slice(b"greeter.app");
+        assert_eq!(
+            names.name_in(RECORD, APPS_DIRECTORY_ID),
+            FileName::Apps {
+                name: expected,
+                len: 11
+            }
+        );
+        assert_eq!(
+            names.name_in(RECORD + 1, APPS_DIRECTORY_ID),
+            FileName::AppsGone
+        );
+        assert!(matches!(
+            names.name_in(APPS_DIRECTORY_ID, APPS_DIRECTORY_ID),
+            FileName::Apps { len: 0, .. }
+        ));
+        // Through home's capability the same id is looked up in home alone.
+        assert_eq!(
+            names.name_in(RECORD, HOME_DIRECTORY_ID),
+            FileName::Gone { documents: false }
+        );
+        assert_eq!(
+            *listed.borrow(),
+            [APPS_DIRECTORY_ID, APPS_DIRECTORY_ID, HOME_DIRECTORY_ID]
+        );
+        // An apps folder that cannot be listed names nothing.
+        let mut unreadable = FolderNames::new(|_, _: &mut dyn FnMut(&FolderRecord) -> bool| false);
+        assert_eq!(
+            unreadable.name_in(RECORD, APPS_DIRECTORY_ID),
+            FileName::Unread
+        );
     }
 
     #[test]
