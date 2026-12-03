@@ -316,7 +316,8 @@ impl HeldAuthority {
             graphics_shell: held(Grant::GraphicsShellRole),
             // Manifest validation puts `GraphicsSettings` only after `GraphicsAppRole`, whose
             // one record then carries `GFX_SETTINGS` (#473).
-            graphics_client: held(Grant::GraphicsAppRole) - held(Grant::GraphicsSettings),
+            graphics_client: held(Grant::GraphicsAppRole)
+                .saturating_sub(held(Grant::GraphicsSettings)),
             graphics_settings: held(Grant::GraphicsSettings),
             display: held(Grant::DisplayPresenter),
             input: held(Grant::InputSeat),

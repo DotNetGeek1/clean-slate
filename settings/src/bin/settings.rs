@@ -29,10 +29,10 @@ use clean_slate_native_abi::desktop::{DesktopLaunchPage, DESKTOP_LAUNCH_ADDRESS,
 use clean_slate_native_abi::directory::app_state_directory_of;
 use clean_slate_runtime::console::Console;
 use clean_slate_runtime::heap::{exit_out_of_memory, RuntimeHeap};
-use clean_slate_runtime::port::{Wait, WorkSet};
+use clean_slate_runtime::port::{self, Deadline, Wait, WorkSet};
 use clean_slate_runtime::storage::{self, Directory};
 use clean_slate_runtime::{process, Error, Kernel};
-use clean_slate_settings::apply::{nothing_line, Applied, BootApply};
+use clean_slate_settings::apply::{nothing_line, Applied, BootApply, BOOT_APPLY_TIMEOUT_NS};
 use clean_slate_settings::host::{allocate_buffers, exit_reason, Client};
 use clean_slate_settings::report::{ready_line, state_line};
 use clean_slate_settings::store::{load, save, ReadOnlyState, StateDir, StateRead};
@@ -126,15 +126,24 @@ fn attached(
     let mut outcome = session.start(client);
     let mut announced = false;
     while outcome == Outcome::Continue {
-        let ready = match work.wait(
-            &mut Kernel,
-            (1 << COMPOSITOR_BIT) | stop.mask(),
-            Wait::FOREVER,
-        ) {
-            Ok(ready) if stop.asked(ready) => return End::Stopped,
-            Ok(ready) => ready,
-            Err(_) => return End::WaitFailed,
-        };
+        // A new display mode's countdown wakes the app each second; otherwise it sleeps.
+        let deadline = session
+            .app()
+            .next_tick()
+            .map_or(Deadline::NEVER, Deadline::at);
+        let ready =
+            match work.sleep_until(&mut Kernel, (1 << COMPOSITOR_BIT) | stop.mask(), deadline) {
+                Ok(ready) if stop.asked(ready) => return End::Stopped,
+                Ok(ready) => ready,
+                Err(_) => return End::WaitFailed,
+            };
+        if let Ok(now) = port::now(&mut Kernel) {
+            outcome = session.tick(now, client);
+            log.drain(session);
+            if outcome != Outcome::Continue {
+                break;
+            }
+        }
         if ready & (1 << COMPOSITOR_BIT) != 0 {
             loop {
                 match client.next_event(Wait::No) {
@@ -191,9 +200,14 @@ fn boot_apply(log: &Log, boot: &DesktopLaunchPage, dir: Directory) {
         return;
     };
     let mut done = apply.start(&mut client);
+    // Bounded: the instance reports ready afterwards whatever the compositor did.
+    let deadline = port::now(&mut Kernel).map_or(Deadline::NEVER, |now| {
+        Deadline::after(now, BOOT_APPLY_TIMEOUT_NS)
+    });
     while done.is_none() {
-        match client.next_event(Wait::FOREVER) {
+        match client.next_event(Wait::Until(deadline)) {
             Ok(event) => done = apply.handle(&event, &mut client),
+            Err(Error::TimedOut) => done = apply.expire(),
             Err(_) => done = Some(Applied::Failed),
         }
     }

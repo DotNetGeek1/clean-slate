@@ -24,6 +24,7 @@ use clean_slate_ui::layout::RectExt;
 use clean_slate_ui::paint::{fill, fill_rounded, stroke_rounded, Corners};
 use clean_slate_ui::text;
 use clean_slate_ui::tokens::{Rgba, TextStyle};
+use clean_slate_ui::widgets::{Button as UiButton, Card, WidgetState, BUTTON_HEIGHT};
 
 use crate::app::{App, Modes, Page, Target, Tone, MODE_COLUMNS, THEME};
 use crate::record::TextSize;
@@ -129,6 +130,12 @@ pub fn choice_rect(size: TextSize, page: Page, index: usize) -> Rect {
 
 /// What is under `p`.
 pub fn target_at(app: &App, p: Point) -> Option<Target> {
+    // While a new display mode waits to be kept, only the confirmation's buttons act.
+    if app.confirm().is_some() {
+        return [Target::Keep, Target::Revert]
+            .into_iter()
+            .find(|&target| confirm_button_rect(target).is_some_and(|r| r.contains(p)));
+    }
     let size = app.text_size();
     if let Some(&page) = Page::ALL
         .iter()
@@ -161,6 +168,102 @@ pub fn paint(canvas: &mut Canvas<'_>, app: &App) {
     );
     paint_page(canvas, app);
     paint_status(canvas, app);
+    paint_confirm(canvas, app);
+}
+
+const CONFIRM_SIZE: Size = Size {
+    width: 344,
+    height: 136,
+};
+const CONFIRM_BUTTON_WIDTH: u32 = 96;
+
+/// The "Keep this display mode?" card, over the middle of the page. It keeps 13 px text at
+/// either text size so it fits the smallest output.
+pub const fn confirm_rect() -> Rect {
+    Rect {
+        x: PAGE_X + ((PAGE_WIDTH - CONFIRM_SIZE.width) / 2) as i32,
+        y: ((WINDOW_SIZE.height - CONFIRM_SIZE.height) / 2) as i32,
+        width: CONFIRM_SIZE.width,
+        height: CONFIRM_SIZE.height,
+    }
+}
+
+/// The confirmation's Keep (right) and Revert (left of it) buttons.
+pub fn confirm_button_rect(target: Target) -> Option<Rect> {
+    let card = confirm_rect();
+    let from_right = match target {
+        Target::Keep => 1,
+        Target::Revert => 2,
+        _ => return None,
+    };
+    Some(Rect {
+        x: card.right()
+            - (2 * PAD + from_right * CONFIRM_BUTTON_WIDTH + (from_right - 1) * PAD) as i32,
+        y: card.bottom() - (2 * PAD + BUTTON_HEIGHT) as i32,
+        width: CONFIRM_BUTTON_WIDTH,
+        height: BUTTON_HEIGHT,
+    })
+}
+
+fn paint_confirm(canvas: &mut Canvas<'_>, app: &App) {
+    let Some(confirm) = app.confirm() else {
+        return;
+    };
+    let t = THEME;
+    let p = &t.palette;
+    let style = clean_slate_ui::quality::Style::new(t, clean_slate_ui::quality::QualityTier::Q0);
+    let content = Card::new().paint(canvas, style, confirm_rect(), WidgetState::REST);
+    let heading = t.type_scale.heading;
+    text::draw_fitted(
+        canvas,
+        t,
+        Point {
+            x: content.x,
+            y: content.y,
+        },
+        "Keep this display mode?",
+        heading,
+        p.text_primary,
+        content.width,
+    );
+    let mut detail = crate::text::Text::<64>::new();
+    let _ = core::fmt::Write::write_fmt(
+        &mut detail,
+        format_args!(
+            "Going back to {} x {} in {} s",
+            confirm.previous.width,
+            confirm.previous.height,
+            app.seconds_left()
+        ),
+    );
+    text::draw_fitted(
+        canvas,
+        t,
+        Point {
+            x: content.x,
+            y: content.y + text::line_height(t, heading) as i32 + 4,
+        },
+        detail.as_str(),
+        t.type_scale.caption,
+        p.text_secondary,
+        content.width,
+    );
+    for (target, label) in [(Target::Revert, "Revert"), (Target::Keep, "Keep")] {
+        let Some(bounds) = confirm_button_rect(target) else {
+            continue;
+        };
+        let state = if app.hover() == Some(target) {
+            WidgetState::HOVERED
+        } else {
+            WidgetState::REST
+        };
+        let button = if target == Target::Keep {
+            UiButton::primary(label)
+        } else {
+            UiButton::new(label)
+        };
+        button.paint(canvas, style, bounds, state);
+    }
 }
 
 fn paint_sidebar(canvas: &mut Canvas<'_>, app: &App) {

@@ -5,8 +5,11 @@
 //!
 //! - a layout goes to the compositor as `SetKeyboardLayout` and is saved at once; a refusal
 //!   puts the previous layout back and saves that;
-//! - a display size goes as `SetDisplayMode` and is saved when the `OutputChanged` for it
-//!   arrives, so only a size that took effect is kept; a refusal says so;
+//! - a display size goes as `SetDisplayMode`. When the `OutputChanged` for it arrives the app
+//!   asks "Keep this display mode?" with a countdown of [`CONFIRM_NS`]; Enter or Keep saves it,
+//!   and Escape, Revert or the countdown running out sends the previous size back without
+//!   saving anything. So the record (and the boot instance, which re-applies it) only ever
+//!   holds a size a person kept while seeing it; a refusal says so;
 //! - a text size changes this window's text at once and is saved.
 //!
 //! The app never does IO: the session sends [`App::take_requests`] and the binary saves
@@ -37,6 +40,11 @@ const KEY_RIGHT: KeyUsage = KeyUsage(0x4F);
 const KEY_LEFT: KeyUsage = KeyUsage(0x50);
 const KEY_DOWN: KeyUsage = KeyUsage(0x51);
 const KEY_UP: KeyUsage = KeyUsage(0x52);
+const KEY_ESCAPE: KeyUsage = KeyUsage(0x29);
+
+/// How long a new display mode waits to be kept before the previous one comes back.
+pub const CONFIRM_NS: u64 = 15_000_000_000;
+const SECOND_NS: u64 = 1_000_000_000;
 
 /// Columns of the display page's grid of sizes.
 pub const MODE_COLUMNS: usize = 2;
@@ -79,6 +87,39 @@ pub enum Target {
     Page(Page),
     /// Option `index` of the page shown.
     Choice(usize),
+    /// The confirmation's Keep button.
+    Keep,
+    /// The confirmation's Revert button.
+    Revert,
+}
+
+/// A new display mode waiting to be kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Confirm {
+    /// What comes back if it is not kept.
+    pub previous: DisplaySize,
+    /// What is shown now.
+    pub shown: DisplaySize,
+    /// When it is reverted, on the monotonic clock.
+    pub deadline_ns: u64,
+}
+
+/// Why a new display mode was reverted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RevertReason {
+    Timeout,
+    Escape,
+    Button,
+}
+
+impl RevertReason {
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Timeout => "timeout",
+            Self::Escape => "escape",
+            Self::Button => "button",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,8 +172,15 @@ pub struct App {
     focused: bool,
     notice: Option<Notice>,
     requests: Vec<Request>,
-    /// A `SetDisplayMode` sent and not yet seen to take effect.
+    /// A `SetDisplayMode` sent and not yet seen to take effect, and the size it replaces.
     pending_mode: Option<DisplaySize>,
+    asked_from: Option<DisplaySize>,
+    /// A new mode waiting to be kept.
+    confirm: Option<Confirm>,
+    /// The previous mode sent back, not yet seen to take effect.
+    reverting: Option<DisplaySize>,
+    /// The monotonic clock as last told ([`Self::tick`]).
+    now_ns: u64,
     /// The layout in force before the last `SetKeyboardLayout`, until it is known accepted.
     previous_layout: Option<LayoutId>,
     save: bool,
@@ -160,6 +208,10 @@ impl App {
             notice: None,
             requests: Vec::new(),
             pending_mode: None,
+            asked_from: None,
+            confirm: None,
+            reverting: None,
+            now_ns: 0,
             previous_layout: None,
             save: false,
             saving,
@@ -211,6 +263,42 @@ impl App {
 
     pub const fn pending_mode(&self) -> Option<DisplaySize> {
         self.pending_mode
+    }
+
+    pub const fn confirm(&self) -> Option<Confirm> {
+        self.confirm
+    }
+
+    /// Whole seconds left before the new mode is reverted, rounded up.
+    pub fn seconds_left(&self) -> u64 {
+        self.confirm.map_or(0, |c| {
+            c.deadline_ns
+                .saturating_sub(self.now_ns)
+                .div_ceil(SECOND_NS)
+        })
+    }
+
+    /// When the app next needs [`Self::tick`]: the countdown's next whole second, or its end.
+    pub fn next_tick(&self) -> Option<u64> {
+        let c = self.confirm?;
+        let left = c.deadline_ns.saturating_sub(self.now_ns);
+        let step = match left % SECOND_NS {
+            0 => SECOND_NS.min(left),
+            part => part,
+        };
+        Some(self.now_ns.saturating_add(step.max(1)))
+    }
+
+    /// The monotonic clock moved to `now_ns`: a new mode not kept by its deadline is reverted;
+    /// the countdown repaints.
+    pub fn tick(&mut self, now_ns: u64) {
+        self.now_ns = self.now_ns.max(now_ns);
+        if let Some(c) = self.confirm {
+            if self.now_ns >= c.deadline_ns {
+                self.revert(RevertReason::Timeout);
+            }
+            self.changed = true;
+        }
     }
 
     /// The display sizes listed so far, in the compositor's order.
@@ -364,6 +452,18 @@ impl App {
                     self.press(target);
                 }
             }
+            // While a new mode waits to be kept, Enter keeps it and Escape reverts it; nothing
+            // else on the keyboard acts.
+            Event::Key {
+                usage,
+                state: KeyState::Pressed,
+                ..
+            } if self.confirm.is_some() => match usage {
+                KEY_ENTER => self.keep(),
+                KEY_ESCAPE => self.revert(RevertReason::Escape),
+                _ => {}
+            },
+            Event::KeyRepeat { .. } if self.confirm.is_some() => {}
             Event::Key {
                 usage,
                 state: KeyState::Pressed,
@@ -405,6 +505,8 @@ impl App {
                 self.focus = index;
                 self.choose(index);
             }
+            Target::Keep => self.keep(),
+            Target::Revert => self.revert(RevertReason::Button),
         }
         self.changed = true;
     }
@@ -500,7 +602,11 @@ impl App {
             self.notify(Tone::Warning, "This display cannot change to that size");
             return;
         }
-        if self.pending_mode.is_some() {
+        if self.confirm.is_some() {
+            self.notify(Tone::Warning, "Keep or revert the new display mode first");
+            return;
+        }
+        if self.pending_mode.is_some() || self.reverting.is_some() {
             self.notify(Tone::Warning, "Wait for the display to finish changing");
             return;
         }
@@ -513,6 +619,7 @@ impl App {
             return;
         }
         self.pending_mode = Some(size);
+        self.asked_from = self.current;
         self.requests.push(Request::SetDisplayMode {
             width: size.width,
             height: size.height,
@@ -576,19 +683,95 @@ impl App {
                 entry.flags.without(ModeFlags::CURRENT)
             };
         }
-        if self.pending_mode.take() == Some(size) {
-            self.settings.display = Some(size);
-            self.save = true;
+        if self.reverting == Some(size) {
+            self.reverting = None;
             let mut line = Line::new();
-            let _ = writeln!(line, "[SET ] mode={}x{} applied", size.width, size.height);
+            let _ = writeln!(line, "[SET ] mode={}x{} reverted", size.width, size.height);
             self.lines.push(line);
             let mut text = Text::<64>::new();
-            let _ = write!(text, "Display: {} x {}", size.width, size.height);
+            let _ = write!(text, "Display: back to {} x {}", size.width, size.height);
             self.notice = Some(Notice {
                 text,
                 tone: Tone::Info,
             });
+        } else if self.pending_mode.take() == Some(size) {
+            let mut line = Line::new();
+            let _ = writeln!(line, "[SET ] mode={}x{} applied", size.width, size.height);
+            self.lines.push(line);
+            // Saved only once kept: the boot instance re-applies whatever is saved.
+            match self.asked_from.take() {
+                Some(previous) if previous != size => {
+                    self.confirm = Some(Confirm {
+                        previous,
+                        shown: size,
+                        deadline_ns: self.now_ns.saturating_add(CONFIRM_NS),
+                    });
+                    self.notify(
+                        Tone::Info,
+                        "Enter keeps this display mode; Escape goes back",
+                    );
+                }
+                _ => self.keep_size(size),
+            }
         }
+        self.changed = true;
+    }
+
+    /// Keeps the new mode: it becomes the choice and is saved.
+    fn keep(&mut self) {
+        if let Some(c) = self.confirm.take() {
+            self.keep_size(c.shown);
+            let mut line = Line::new();
+            let _ = writeln!(
+                line,
+                "[SET ] mode={}x{} kept",
+                c.shown.width, c.shown.height
+            );
+            self.lines.push(line);
+            self.changed = true;
+        }
+    }
+
+    fn keep_size(&mut self, size: DisplaySize) {
+        self.settings.display = Some(size);
+        self.save = true;
+        let mut text = Text::<64>::new();
+        let _ = write!(text, "Display: {} x {}", size.width, size.height);
+        self.notice = Some(Notice {
+            text,
+            tone: Tone::Info,
+        });
+    }
+
+    /// Sends the previous mode back; nothing is saved.
+    fn revert(&mut self, reason: RevertReason) {
+        let Some(c) = self.confirm.take() else {
+            return;
+        };
+        self.reverting = Some(c.previous);
+        self.requests.push(Request::SetDisplayMode {
+            width: c.previous.width,
+            height: c.previous.height,
+        });
+        let mut line = Line::new();
+        let _ = writeln!(
+            line,
+            "[SET ] mode={}x{} reverting reason={}",
+            c.previous.width,
+            c.previous.height,
+            reason.word()
+        );
+        self.lines.push(line);
+        let mut text = Text::<64>::new();
+        let _ = write!(
+            text,
+            "Going back to {} x {}",
+            c.previous.width, c.previous.height
+        );
+        self.notice = Some(Notice {
+            text,
+            tone: Tone::Info,
+        });
         self.changed = true;
     }
 
@@ -604,7 +787,8 @@ impl App {
                 self.notify(Tone::Warning, "The compositor refused the layout");
             }
             OP_SET_DISPLAY_MODE => {
-                let size = self.pending_mode.take();
+                self.asked_from = None;
+                let size = self.pending_mode.take().or(self.reverting.take());
                 let _ = writeln!(line, "[SET ] mode refused code={}", code.code());
                 let mut text = Text::<64>::new();
                 match size {

@@ -28,7 +28,7 @@ use clean_slate_runtime::storage::Directory;
 use clean_slate_runtime::Error;
 use clean_slate_ui::tokens::Rgba;
 
-use crate::app::{App, Modes, Page, Summary, Target, Tone};
+use crate::app::{App, Modes, Page, Summary, Target, Tone, CONFIRM_NS};
 use crate::apply::{nothing_line, Applied, BootApply, Sender};
 use crate::record::{DisplaySize, Settings, TextSize, RECORD_MAX_BYTES, STATE_FILE};
 use crate::reference::{self, State};
@@ -256,6 +256,8 @@ fn a_choice_survives_a_reboot_through_the_boot_instance() {
     app.choose(0);
     assert_eq!(app.take_save(), None, "not before the display changed");
     app.event(&output_changed(1024, 768));
+    assert_eq!(app.take_save(), None, "not before it was kept");
+    app.event(&key(0x28, 0)); // Enter: keep it
     persist(&mut app, &mut state);
 
     // Second boot: what the store committed, read through the boot instance's handle.
@@ -439,13 +441,17 @@ fn a_display_size_is_saved_only_once_it_took_effect() {
     assert!(app.take_requests().is_empty());
     app.event(&output_changed(800, 600));
     assert_eq!(app.current(), Some(size(800, 600)));
+    assert_eq!(app.take_save(), None, "saved only once kept");
+    assert!(app.confirm().is_some());
+    app.event(&key(0x28, 0)); // Enter keeps it.
     assert_eq!(app.take_save().unwrap().display, Some(size(800, 600)));
     assert!(app.choice(Page::Display, 0).unwrap().selected);
     assert_eq!(
         lines(&mut app),
         [
             "[SET ] mode=800x600 asked\n",
-            "[SET ] mode=800x600 applied\n"
+            "[SET ] mode=800x600 applied\n",
+            "[SET ] mode=800x600 kept\n"
         ]
     );
 
@@ -469,6 +475,133 @@ fn a_display_size_is_saved_only_once_it_took_effect() {
     fresh.choose(0);
     assert!(fresh.take_requests().is_empty());
     assert_eq!(fresh.take_save().unwrap().display, Some(size(1280, 800)));
+}
+
+/// The app on the display page at 1280x800 at t=10 s, having asked for 800x600 and seen it.
+fn confirming() -> App {
+    let mut app = App::new(Settings::DEFAULT, true);
+    app.set_output(1280, 800);
+    app.tick(SECOND * 10);
+    offer_modes(
+        &mut app,
+        &[(800, 600, true), (1280, 800, true)],
+        (1280, 800),
+    );
+    app.show(Page::Display);
+    app.choose(0);
+    app.take_requests();
+    app.event(&output_changed(800, 600));
+    app.take_lines();
+    app
+}
+
+const SECOND: u64 = 1_000_000_000;
+
+#[test]
+fn a_new_mode_counts_down_and_is_reverted_unless_kept() {
+    let mut app = confirming();
+    let confirm = app.confirm().expect("asks to keep it");
+    assert_eq!(confirm.previous, size(1280, 800));
+    assert_eq!(confirm.shown, size(800, 600));
+    assert_eq!(confirm.deadline_ns, SECOND * 10 + CONFIRM_NS);
+    assert_eq!(app.seconds_left(), CONFIRM_NS / SECOND);
+    // The countdown wakes the app each second.
+    assert_eq!(app.next_tick(), Some(SECOND * 11));
+    app.tick(SECOND * 11 + SECOND / 2);
+    assert_eq!(app.seconds_left(), CONFIRM_NS / SECOND - 1);
+    assert_eq!(app.next_tick(), Some(SECOND * 12));
+    assert!(app.take_requests().is_empty());
+    // The deadline passes: the previous size goes back, and nothing is saved.
+    app.tick(SECOND * 10 + CONFIRM_NS);
+    assert_eq!(app.confirm(), None);
+    assert_eq!(app.next_tick(), None);
+    assert_eq!(
+        app.take_requests(),
+        [Request::SetDisplayMode {
+            width: 1280,
+            height: 800
+        }]
+    );
+    assert_eq!(app.take_save(), None);
+    app.event(&output_changed(1280, 800));
+    assert_eq!(app.confirm(), None, "going back asks nothing");
+    assert_eq!(app.take_save(), None);
+    assert_eq!(app.settings().display, None);
+    assert_eq!(
+        lines(&mut app),
+        [
+            "[SET ] mode=1280x800 reverting reason=timeout\n",
+            "[SET ] mode=1280x800 reverted\n"
+        ]
+    );
+}
+
+#[test]
+fn escape_and_the_revert_button_revert_and_keep_saves() {
+    // Escape.
+    let mut app = confirming();
+    app.event(&key(0x29, 0));
+    assert_eq!(app.confirm(), None);
+    assert_eq!(app.take_requests().len(), 1);
+    assert_eq!(app.take_save(), None);
+    assert!(lines(&mut app)[0].ends_with("reason=escape\n"));
+    // The Revert button: while asking, only the two buttons are targets.
+    let mut app = confirming();
+    let page = render::page_rect(TextSize::Standard, Page::Keyboard);
+    assert_eq!(target_at(&app, centre(page)), None);
+    let revert = render::confirm_button_rect(Target::Revert).unwrap();
+    assert_eq!(target_at(&app, centre(revert)), Some(Target::Revert));
+    click_at(&mut app, centre(revert));
+    assert_eq!(app.confirm(), None);
+    assert!(lines(&mut app)[0].ends_with("reason=button\n"));
+    // Keep.
+    let mut app = confirming();
+    let keep = render::confirm_button_rect(Target::Keep).unwrap();
+    click_at(&mut app, centre(keep));
+    assert_eq!(app.take_save().unwrap().display, Some(size(800, 600)));
+    assert!(app.take_requests().is_empty());
+    // Other keys do nothing while asking.
+    let mut app = confirming();
+    app.event(&key(0x2B, 0));
+    app.event(&key(0x51, 0));
+    assert_eq!(app.page(), Page::Display);
+    assert!(app.confirm().is_some());
+}
+
+#[test]
+fn a_second_change_waits_for_the_first_to_be_kept_or_reverted() {
+    let mut app = confirming();
+    app.choose(1);
+    assert!(app.take_requests().is_empty());
+    assert_eq!(app.notice().unwrap().tone, Tone::Warning);
+    assert!(app.confirm().is_some());
+    // While going back, another choice also waits.
+    app.event(&key(0x29, 0));
+    app.take_requests();
+    app.choose(0);
+    assert!(app.take_requests().is_empty());
+    // A display that refuses to go back says so and lets the next choice through.
+    app.event(&refused(OP_SET_DISPLAY_MODE));
+    assert_eq!(
+        app.notice().unwrap().text.as_str(),
+        "The display refused 1280 x 800"
+    );
+    app.choose(1);
+    assert_eq!(app.take_requests().len(), 1);
+}
+
+fn click_at(app: &mut App, at: Point) {
+    app.event(&Event::PointerMotion {
+        time_ns: 0,
+        x: fixed(at.x),
+        y: fixed(at.y),
+    });
+    app.event(&Event::PointerButton {
+        serial: Serial(3),
+        time_ns: 0,
+        button: PointerButton::Left,
+        state: KeyState::Pressed,
+    });
 }
 
 #[test]
@@ -833,6 +966,23 @@ fn the_boot_exchange_names_what_was_refused() {
         nothing_line(Source::None).as_str(),
         "[SET ] boot src=none\n"
     );
+}
+
+#[test]
+fn a_boot_exchange_with_no_answer_times_out_and_ends() {
+    let mut apply = BootApply::new(german_1024());
+    let mut host = Sent::default();
+    apply.start(&mut host);
+    apply.handle(&welcome(1280, 800), &mut host);
+    // The compositor never answers the list: the binary's bounded wait ends it.
+    assert_eq!(apply.expire(), Some(Applied::TimedOut));
+    assert_eq!(
+        apply.line(Applied::TimedOut).as_str(),
+        "[SET ] boot kb=de mode=1024x768 text=large timed-out\n"
+    );
+    // Once ended, nothing more ends it again.
+    assert_eq!(apply.expire(), None);
+    assert_eq!(apply.handle(&offered(0, 1), &mut host), None);
 }
 
 // ---- console lines ------------------------------------------------------------------------

@@ -317,6 +317,19 @@ impl Session {
         self.present(host)
     }
 
+    /// The monotonic clock moved to `now_ns` ([`App::tick`]): a new display mode's countdown
+    /// repaints, and one not kept in time is reverted.
+    pub fn tick(&mut self, now_ns: u64, host: &mut dyn Host) -> Outcome {
+        self.app.tick(now_ns);
+        if self.phase != Phase::Running {
+            return Outcome::Continue;
+        }
+        if let Outcome::Exit(reason) = self.flush(host) {
+            return Outcome::Exit(reason);
+        }
+        self.present(host)
+    }
+
     /// Sends the requests the app queued.
     fn flush(&mut self, host: &mut dyn Host) -> Outcome {
         for request in self.app.take_requests() {

@@ -15,6 +15,10 @@
 //! ```
 //!
 //! The text size needs nothing at boot: only the Settings window draws with it.
+//!
+//! The exchange is bounded: a compositor that never answers ends it after
+//! [`BOOT_APPLY_TIMEOUT_NS`] with `timed-out` ([`BootApply::expire`]), and the boot instance
+//! reports ready either way, so the boot still settles.
 
 use core::fmt::Write;
 
@@ -28,6 +32,11 @@ use crate::record::Settings;
 use crate::report::Line;
 use crate::session::{HostError, FEATURES};
 use crate::store::Source;
+
+/// How long the boot instance waits for the compositor's answers before it gives up.
+pub const BOOT_APPLY_TIMEOUT_NS: u64 = 5_000_000_000;
+
+const _: () = assert!(BOOT_APPLY_TIMEOUT_NS >= 1_000_000_000);
 
 /// The compositor connection, for sending only: the boot instance maps no buffers.
 pub trait Sender {
@@ -50,6 +59,8 @@ pub enum Applied {
     Refused,
     /// The connection failed before the end.
     Failed,
+    /// No answer came within [`BOOT_APPLY_TIMEOUT_NS`].
+    TimedOut,
 }
 
 impl Applied {
@@ -58,6 +69,7 @@ impl Applied {
             Self::Applied => "applied",
             Self::Refused => "refused",
             Self::Failed => "failed",
+            Self::TimedOut => "timed-out",
         }
     }
 }
@@ -152,6 +164,15 @@ impl BootApply {
             }
             _ => None,
         }
+    }
+
+    /// The wait ran out before the exchange ended: `Some(TimedOut)`, or `None` when it had
+    /// already ended.
+    pub fn expire(&mut self) -> Option<Applied> {
+        if self.phase == Phase::Done {
+            return None;
+        }
+        self.finish(Applied::TimedOut)
     }
 
     fn refused(&self) -> bool {

@@ -26,23 +26,26 @@ pub enum State {
     Display,
     /// Large text chosen: the window drawn at 26 px.
     Text,
+    /// 1024x768 just took effect: asking to keep it, 12 s left (#473).
+    Confirm,
 }
 
 impl State {
-    pub const ALL: [Self; 3] = [Self::Keyboard, Self::Display, Self::Text];
+    pub const ALL: [Self; 4] = [Self::Keyboard, Self::Display, Self::Text, Self::Confirm];
 
     pub const fn name(self) -> &'static str {
         match self {
             Self::Keyboard => "keyboard",
             Self::Display => "display",
             Self::Text => "text",
+            Self::Confirm => "confirm",
         }
     }
 
     const fn page(self) -> Page {
         match self {
             Self::Keyboard => Page::Keyboard,
-            Self::Display => Page::Display,
+            Self::Display | Self::Confirm => Page::Display,
             Self::Text => Page::Text,
         }
     }
@@ -100,6 +103,21 @@ pub fn app_for(state: State) -> App {
     if state == State::Keyboard {
         // The keyboard has moved to French, below the chosen German.
         app.event(&key(0x51));
+    }
+    if state == State::Confirm {
+        app.tick(1_000_000_000);
+        app.choose(2);
+        app.event(&clean_slate_graphics::Event::OutputChanged {
+            output: clean_slate_graphics::mode::OutputInfo {
+                id: clean_slate_graphics::ids::OutputId::new(0, 2).expect("output id"),
+                mode: clean_slate_graphics::mode::DisplayMode::packed(1024, 768).expect("mode"),
+                logical_size: clean_slate_graphics::Size {
+                    width: 1024,
+                    height: 768,
+                },
+            },
+        });
+        app.tick(1_000_000_000 + crate::app::CONFIRM_NS - 12_000_000_000);
     }
     app.take_requests();
     app.take_lines();
@@ -207,6 +225,28 @@ pub fn probes(state: State) -> Vec<Probe> {
                         y: unsettable.y,
                     },
                     expected: p.border_subtle,
+                },
+            ]);
+        }
+        State::Confirm => {
+            let keep = render::confirm_button_rect(crate::app::Target::Keep).expect("keep");
+            let card = render::confirm_rect();
+            probes.extend([
+                Probe {
+                    name: "Keep is the confirmation's primary button",
+                    at: Point {
+                        x: keep.x + 6,
+                        y: keep.y + keep.height as i32 / 2,
+                    },
+                    expected: p.accent_cyan,
+                },
+                Probe {
+                    name: "the confirmation card",
+                    at: Point {
+                        x: card.x + 8,
+                        y: card.bottom() - 8,
+                    },
+                    expected: p.card.opaque,
                 },
             ]);
         }
