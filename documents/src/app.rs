@@ -5,6 +5,14 @@
 //! The buffer is never lost: a failed save leaves the editor dirty with the text in it,
 //! switching away from a dirty file or closing the window asks to save, discard or cancel,
 //! and a stop notice saves a dirty buffer to `<name>.unsaved` instead of blocking the stop.
+//!
+//! Files outside Documents come through the system's file picker (#458, #460): "Open other"
+//! (Ctrl+O) opens one the person picks, and "Save copy" (Ctrl+Shift+S) writes the buffer to a
+//! new file the person names. The app asks ([`App::take_pick_request`], which the session
+//! sends as `PickerOpen`) and the answer comes back to [`App::picked`]. A pick to open hands
+//! over a read-only handle, so a file opened from elsewhere is never saved in place: Save is
+//! off for it and its changes are kept with Save copy, which the unsaved-changes prompt
+//! offers in place of Save.
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -16,6 +24,7 @@ use clean_slate_graphics::input::{KeyState, KeyUsage, Modifiers, PointerButton};
 use clean_slate_graphics::protocol::clipboard::{
     is_hidden_in_a_line, ClipboardKind, MAX_CLIPBOARD_BYTES,
 };
+use clean_slate_graphics::protocol::picker::{PickMode, PickOutcome, PickedFile};
 use clean_slate_graphics::{keymap, Event, Fixed24_8, Point};
 use clean_slate_native_abi::directory::{DIRECTORY_MAX_ENTRIES, DIRECTORY_NAME_MAX};
 use clean_slate_runtime::Error;
@@ -24,9 +33,12 @@ use clean_slate_ui::layout::RectExt;
 use clean_slate_ui::tokens::Theme;
 use clean_slate_ui::CLEAN_SLATE_DARK;
 
-use crate::document::{self, ReadOnly};
+use crate::document::{self, Loaded, ReadOnly};
 use crate::render;
-use crate::store::{describe, list, status_name, FileInfo, Name, Store};
+use crate::store::{describe, describe_picked, list, status_name, FileInfo, Name, Store};
+
+/// What Save says for a file opened from elsewhere (#460).
+const ELSEWHERE_SAVE: &str = "Opened from elsewhere: Save copy (Ctrl+Shift+S) keeps it";
 
 /// The theme every part of the window paints with.
 pub const THEME: &Theme = &CLEAN_SLATE_DARK;
@@ -36,6 +48,7 @@ pub type Arena = Box<[u8]>;
 
 const USAGE_A: u16 = 0x04;
 const USAGE_N: u16 = 0x11;
+const USAGE_O: u16 = 0x12;
 const USAGE_S: u16 = 0x16;
 const USAGE_ENTER: u16 = 0x28;
 const USAGE_ESCAPE: u16 = 0x29;
@@ -55,6 +68,10 @@ pub enum Button {
     Rename,
     Delete,
     Save,
+    /// Open a file from elsewhere in home through the picker (#460).
+    OpenOther,
+    /// Save the buffer to a new file the person names through the picker (#460).
+    SaveCopy,
     /// The prompt's buttons, left to right.
     Prompt(usize),
 }
@@ -73,6 +90,8 @@ pub enum After {
     Open(Name),
     New,
     Close,
+    /// Show the file picked to open, which waits until the prompt is answered (#460).
+    OpenPicked,
 }
 
 /// A question the app asks before a step that would lose text.
@@ -80,6 +99,9 @@ pub enum After {
 pub enum Prompt {
     /// The open file has unsaved changes: Save, Discard or Cancel, then `then`.
     Unsaved { name: Name, then: After },
+    /// The open file, from elsewhere, has unsaved changes: it cannot be saved in place, so
+    /// Save copy, Discard or Cancel, then `then` (#460).
+    UnsavedElsewhere { name: Name, then: After },
     /// Delete the open file: Delete or Cancel.
     Delete { name: Name },
 }
@@ -88,6 +110,7 @@ impl Prompt {
     pub const fn buttons(&self) -> &'static [&'static str] {
         match self {
             Self::Unsaved { .. } => &["Save", "Discard", "Cancel"],
+            Self::UnsavedElsewhere { .. } => &["Save copy", "Discard", "Cancel"],
             Self::Delete { .. } => &["Delete", "Cancel"],
         }
     }
@@ -96,6 +119,30 @@ impl Prompt {
     pub const fn cancel(&self) -> usize {
         self.buttons().len() - 1
     }
+
+    /// What follows an unsaved-changes prompt.
+    const fn then(&self) -> Option<After> {
+        match *self {
+            Self::Unsaved { then, .. } | Self::UnsavedElsewhere { then, .. } => Some(then),
+            Self::Delete { .. } => None,
+        }
+    }
+}
+
+/// The pick the app asked for and waits on (#460).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Awaiting {
+    /// "Open other": a file to open.
+    Open,
+    /// "Save copy": a new file to write the buffer to, then `then` when the unsaved-changes
+    /// prompt asked for it.
+    Copy { then: Option<After> },
+}
+
+/// A file picked to open, read and waiting behind the unsaved-changes prompt.
+struct Pending {
+    name: Name,
+    loaded: Loaded,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,6 +163,9 @@ pub struct Notice {
 pub struct OpenFile {
     pub name: Name,
     pub read_only: Option<ReadOnly>,
+    /// Opened through the picker from outside Documents (#460): its handle is read-only, so
+    /// it is never saved in place, renamed or deleted, and `name` is not a Documents name.
+    pub elsewhere: bool,
 }
 
 pub struct App {
@@ -135,6 +185,14 @@ pub struct App {
     exit: bool,
     changed: bool,
     lines: Vec<String>,
+    /// The compositor offers the file picker (`Features::FILE_PICKER` at `Welcome`).
+    picker: bool,
+    /// The pick asked for and not yet answered.
+    awaiting: Option<Awaiting>,
+    /// A pick to ask for, which the session sends.
+    request: Option<PickMode>,
+    /// A picked file waiting behind the unsaved-changes prompt.
+    pending: Option<Box<Pending>>,
 }
 
 impl App {
@@ -162,6 +220,10 @@ impl App {
             exit: false,
             changed: true,
             lines: Vec::new(),
+            picker: false,
+            awaiting: None,
+            request: None,
+            pending: None,
         }
     }
 
@@ -206,6 +268,16 @@ impl App {
 
     pub const fn focused(&self) -> bool {
         self.focused
+    }
+
+    /// The pick the app waits on, if any (#460).
+    pub const fn awaiting(&self) -> Option<Awaiting> {
+        self.awaiting
+    }
+
+    /// Whether a picked file waits behind the unsaved-changes prompt.
+    pub const fn has_pending(&self) -> bool {
+        self.pending.is_some()
     }
 
     /// The open file has changes that are not saved.
@@ -278,14 +350,14 @@ impl App {
 
     /// Opens `name`, asking first when the open file has unsaved changes.
     pub fn open(&mut self, name: Name, store: &mut dyn Store) {
-        if self.open.is_some_and(|open| open.name == name) {
+        if self
+            .open
+            .is_some_and(|open| open.name == name && !open.elsewhere)
+        {
             return;
         }
         if self.is_dirty() {
-            self.ask(Prompt::Unsaved {
-                name: self.open_name(),
-                then: After::Open(name),
-            });
+            self.ask_unsaved(After::Open(name));
             return;
         }
         self.load(name, store);
@@ -293,6 +365,17 @@ impl App {
 
     fn open_name(&self) -> Name {
         self.open.map_or(Name::new(b""), |open| open.name)
+    }
+
+    /// Asks about the open file's unsaved changes before `then`: Save for a Documents file,
+    /// Save copy for one from elsewhere.
+    fn ask_unsaved(&mut self, then: After) {
+        let name = self.open_name();
+        self.ask(if self.open.is_some_and(|open| open.elsewhere) {
+            Prompt::UnsavedElsewhere { name, then }
+        } else {
+            Prompt::Unsaved { name, then }
+        });
     }
 
     /// Reads `name` into the editor, replacing what it holds.
@@ -318,6 +401,7 @@ impl App {
         self.open = Some(OpenFile {
             name,
             read_only: loaded.read_only,
+            elsewhere: false,
         });
         self.log(format!(
             "[DOC ] open name={} bytes={}\n",
@@ -350,6 +434,10 @@ impl App {
             self.set_notice(Tone::Warning, "This file is read-only".to_string());
             return false;
         }
+        if open.elsewhere {
+            self.set_notice(Tone::Warning, ELSEWHERE_SAVE.to_string());
+            return false;
+        }
         match store.write(open.name.as_bytes(), self.editor.bytes()) {
             Ok(()) => {
                 self.editor.mark_saved();
@@ -373,10 +461,7 @@ impl App {
     /// changes.
     pub fn new_file(&mut self, store: &mut dyn Store) {
         if self.is_dirty() {
-            self.ask(Prompt::Unsaved {
-                name: self.open_name(),
-                then: After::New,
-            });
+            self.ask_unsaved(After::New);
             return;
         }
         self.create_untitled(store);
@@ -409,7 +494,7 @@ impl App {
 
     /// Shows the name field for the open file.
     pub fn begin_rename(&mut self) {
-        let Some(open) = self.open else {
+        let Some(open) = self.open.filter(|open| !open.elsewhere) else {
             return;
         };
         self.rename = Some(open.name.display().to_string());
@@ -450,7 +535,7 @@ impl App {
 
     /// Asks before deleting the open file.
     pub fn ask_delete(&mut self) {
-        if let Some(open) = self.open {
+        if let Some(open) = self.open.filter(|open| !open.elsewhere) {
             self.ask(Prompt::Delete { name: open.name });
         }
     }
@@ -493,9 +578,23 @@ impl App {
                     self.then(then, store);
                 }
             }
-            (Prompt::Unsaved { then, .. }, 1) => self.then(then, store),
+            (Prompt::UnsavedElsewhere { then, .. }, 0) => {
+                self.ask_pick(PickMode::Save, Awaiting::Copy { then: Some(then) });
+            }
+            (Prompt::Unsaved { then, .. } | Prompt::UnsavedElsewhere { then, .. }, 1) => {
+                self.then(then, store);
+            }
             (Prompt::Delete { name }, 0) => self.delete(name, store),
             _ => {}
+        }
+        // A picked file waits only behind its prompt, or the copy that prompt asked for.
+        if !matches!(
+            self.awaiting,
+            Some(Awaiting::Copy {
+                then: Some(After::OpenPicked)
+            })
+        ) {
+            self.pending = None;
         }
     }
 
@@ -504,6 +603,11 @@ impl App {
             After::Open(name) => self.load(name, store),
             After::New => self.create_untitled(store),
             After::Close => self.exit = true,
+            After::OpenPicked => {
+                if let Some(pending) = self.pending.take() {
+                    self.show_picked(*pending);
+                }
+            }
         }
     }
 
@@ -513,17 +617,8 @@ impl App {
         if !self.is_dirty() {
             return true;
         }
-        if !matches!(
-            self.prompt,
-            Some(Prompt::Unsaved {
-                then: After::Close,
-                ..
-            })
-        ) {
-            self.ask(Prompt::Unsaved {
-                name: self.open_name(),
-                then: After::Close,
-            });
+        if self.prompt.and_then(|prompt| prompt.then()) != Some(After::Close) {
+            self.ask_unsaved(After::Close);
         }
         false
     }
@@ -555,6 +650,197 @@ impl App {
         }
         self.log(format!("[DOC ] stop saved={saved}\n"));
         saved
+    }
+
+    // ---- files from elsewhere, through the picker (#460) ---------------------------------
+
+    /// Whether the compositor offers the file picker (`Features::FILE_PICKER` at `Welcome`).
+    pub fn set_picker(&mut self, on: bool) {
+        self.picker = on;
+        self.changed = true;
+    }
+
+    /// The pick to ask the compositor for, once: the session sends it as `PickerOpen`.
+    pub fn take_pick_request(&mut self) -> Option<PickMode> {
+        self.request.take()
+    }
+
+    /// "Open other" (Ctrl+O): asks for a file from elsewhere in home. Unsaved changes are
+    /// asked about once the file is picked, so cancelling the picker changes nothing.
+    pub fn open_other(&mut self) {
+        self.ask_pick(PickMode::Open, Awaiting::Open);
+    }
+
+    /// "Save copy" (Ctrl+Shift+S): asks for a new file to write the buffer to. The open file
+    /// stays open. A read-only file shows less than all of it, so it is not copied.
+    pub fn save_copy(&mut self) {
+        let Some(open) = self.open else {
+            return;
+        };
+        if open.read_only.is_some() {
+            self.set_notice(
+                Tone::Warning,
+                "Not copied: only part of this file is shown".to_string(),
+            );
+            return;
+        }
+        self.ask_pick(PickMode::Save, Awaiting::Copy { then: None });
+    }
+
+    fn ask_pick(&mut self, mode: PickMode, awaiting: Awaiting) {
+        if !self.picker {
+            self.set_notice(
+                Tone::Warning,
+                "The file picker is not available".to_string(),
+            );
+            return;
+        }
+        if self.waiting_on_picker() {
+            return;
+        }
+        self.awaiting = Some(awaiting);
+        self.request = Some(mode);
+        self.rename = None;
+        self.changed = true;
+    }
+
+    /// True, with a notice, while a pick is open: the app takes no command until the picker
+    /// answers, so a copy writes the text it was asked for and a picked file opens over the
+    /// file that was open when it was asked for.
+    fn waiting_on_picker(&mut self) -> bool {
+        if self.awaiting.is_some() {
+            self.set_notice(Tone::Info, "Waiting for the file picker".to_string());
+        }
+        self.awaiting.is_some()
+    }
+
+    /// The compositor refused `PickerOpen` itself (an `Error` event for it): the pick will not
+    /// be answered.
+    pub fn pick_refused(&mut self, store: &mut dyn Store) {
+        if self.awaiting.is_some() {
+            self.picked(&PickOutcome::Unavailable, store);
+        }
+    }
+
+    /// The picker's answer (`PickerResult`). A file picked to open is read at once (its handle
+    /// is revoked if the picker restarts) and shown, after the unsaved-changes prompt when the
+    /// open file has changes. A file picked to save gets the buffer.
+    pub fn picked(&mut self, outcome: &PickOutcome, store: &mut dyn Store) {
+        let Some(awaiting) = self.awaiting.take() else {
+            return;
+        };
+        self.changed = true;
+        let file = match outcome {
+            PickOutcome::Picked(file) => file,
+            other => {
+                let (word, text) = match other {
+                    PickOutcome::Cancelled => ("cancelled", "Nothing picked"),
+                    PickOutcome::Busy => (
+                        "busy",
+                        "Another file picker is open: try again once it closes",
+                    ),
+                    PickOutcome::Unavailable => ("unavailable", "The file picker is not available"),
+                    _ => ("failed", "The file picker could not hand the file over"),
+                };
+                self.log(format!("[DOC ] pick outcome={word}\n"));
+                let tone = if word == "cancelled" {
+                    Tone::Info
+                } else {
+                    Tone::Warning
+                };
+                self.set_notice(tone, text.to_string());
+                self.pending = None;
+                return;
+            }
+        };
+        match awaiting {
+            Awaiting::Open => self.open_picked(file, store),
+            Awaiting::Copy { then } => self.copy_to(file, then, store),
+        }
+    }
+
+    fn open_picked(&mut self, file: &PickedFile, store: &mut dyn Store) {
+        let loaded = match document::load_picked(store, file, self.editor.limits()) {
+            Ok(loaded) => loaded,
+            Err(error) => return self.fail_picked("open-other", "Not opened", error),
+        };
+        let pending = Pending {
+            name: Name::new(file.name().as_bytes()),
+            loaded,
+        };
+        if self.prompt.is_some() {
+            // Only the close control asks while a pick is open; its question comes first.
+            self.set_notice(
+                Tone::Warning,
+                "Not opened: answer the question, then open it again".to_string(),
+            );
+            return;
+        }
+        if self.is_dirty() {
+            self.pending = Some(Box::new(pending));
+            self.ask_unsaved(After::OpenPicked);
+            return;
+        }
+        self.show_picked(pending);
+    }
+
+    /// Puts a picked file in the editor.
+    fn show_picked(&mut self, pending: Pending) {
+        let Pending { name, loaded } = pending;
+        self.rename = None;
+        if let Err(_refused) = self.editor.set_text(&loaded.text) {
+            // `load_picked` fits the text to the editor's limits.
+            self.set_notice(Tone::Error, "Not opened: too large".to_string());
+            return;
+        }
+        self.view = new_view();
+        self.open = Some(OpenFile {
+            name,
+            read_only: loaded.read_only,
+            elsewhere: true,
+        });
+        let cap = u64::from(self.editor.limits().text_bytes);
+        self.log(format!("[DOC ] open-other bytes={}\n", loaded.len.min(cap)));
+        match loaded.read_only {
+            Some(why) => {
+                self.log(format!("[DOC ] read-only other why={}\n", why.word()));
+                self.set_notice(Tone::Warning, why.notice().to_string());
+            }
+            None => self.set_notice(Tone::Info, ELSEWHERE_SAVE.to_string()),
+        }
+        self.changed = true;
+    }
+
+    /// Writes the buffer to the file picked to save, then `then`. A copy of a file from
+    /// elsewhere is where its changes are kept, so the buffer counts as saved; a Documents
+    /// file stays dirty until Save writes it to Documents.
+    fn copy_to(&mut self, file: &PickedFile, then: Option<After>, store: &mut dyn Store) {
+        let Some(open) = self.open else {
+            self.pending = None;
+            return;
+        };
+        if let Err(error) = store.write_picked(file, self.editor.bytes()) {
+            self.pending = None;
+            return self.fail_picked("save-copy", "Not copied, your text is kept", error);
+        }
+        let bytes = self.editor.len();
+        self.log(format!("[DOC ] saved-copy bytes={bytes}\n"));
+        if open.elsewhere {
+            self.editor.mark_saved();
+        }
+        self.set_notice(Tone::Info, format!("Saved a copy as {}", file.name()));
+        match then {
+            Some(after) if self.prompt.is_none() => self.then(after, store),
+            _ => self.pending = None,
+        }
+    }
+
+    fn fail_picked(&mut self, op: &str, what: &str, error: Error) {
+        self.log(format!(
+            "[DOC ] error op={op} status={}\n",
+            status_name(error)
+        ));
+        self.set_notice(Tone::Error, format!("{what}: {}", describe_picked(error)));
     }
 
     // ---- input --------------------------------------------------------------------------
@@ -632,6 +918,9 @@ impl App {
             return;
         };
         let target = render::target_at(self, p);
+        if self.waiting_on_picker() {
+            return;
+        }
         if self.prompt.is_some() {
             if let Some(Target::Button(Button::Prompt(index))) = target {
                 self.answer(index, store);
@@ -665,6 +954,8 @@ impl App {
             Button::Save => {
                 self.save(store);
             }
+            Button::OpenOther => self.open_other(),
+            Button::SaveCopy => self.save_copy(),
             Button::Prompt(index) => self.answer(index, store),
         }
     }
@@ -673,8 +964,16 @@ impl App {
     pub fn enabled(&self, button: Button) -> bool {
         match button {
             Button::New => true,
-            Button::Rename | Button::Delete => self.open.is_some(),
-            Button::Save => self.open.is_some_and(|open| open.read_only.is_none()),
+            Button::Rename | Button::Delete => self.open.is_some_and(|open| !open.elsewhere),
+            Button::Save => self
+                .open
+                .is_some_and(|open| open.read_only.is_none() && !open.elsewhere),
+            // Without the picker the buttons say so when pressed: the compositor offers it to
+            // every client, and whether a picker runs is only known by asking.
+            Button::OpenOther => self.awaiting.is_none(),
+            Button::SaveCopy => {
+                self.awaiting.is_none() && self.open.is_some_and(|open| open.read_only.is_none())
+            }
             Button::Prompt(index) => self
                 .prompt
                 .is_some_and(|prompt| index < prompt.buttons().len()),
@@ -690,6 +989,12 @@ impl App {
         store: &mut dyn Store,
     ) {
         let ctrl = modifiers.contains(Modifiers::CTRL);
+        if self.awaiting.is_some() {
+            if !repeat {
+                self.waiting_on_picker();
+            }
+            return;
+        }
         if let Some(prompt) = self.prompt {
             match usage.0 {
                 USAGE_ENTER | USAGE_KEYPAD_ENTER if !repeat => self.answer(0, store),
@@ -723,11 +1028,29 @@ impl App {
             }
             return;
         }
+        if ctrl && usage.0 == USAGE_O {
+            if !repeat {
+                self.open_other();
+            }
+            return;
+        }
+        if ctrl && modifiers.contains(Modifiers::SHIFT) && usage.0 == USAGE_S {
+            if !repeat {
+                self.save_copy();
+            }
+            return;
+        }
         let Some(open) = self.open else {
             return;
         };
         if open.read_only.is_some() && ctrl && usage.0 == USAGE_S {
             self.set_notice(Tone::Warning, "This file is read-only".to_string());
+            return;
+        }
+        if open.elsewhere && ctrl && usage.0 == USAGE_S {
+            if !repeat {
+                self.set_notice(Tone::Warning, ELSEWHERE_SAVE.to_string());
+            }
             return;
         }
         if open.read_only.is_some() && !read_only_allows(event) {
@@ -754,6 +1077,9 @@ impl App {
     /// [`MAX_CLIPBOARD_BYTES`]; the last two say why on the status line.
     pub fn clipboard_text(&mut self, kind: ClipboardKind) -> Option<String> {
         if self.prompt.is_some() || self.rename.is_some() {
+            return None;
+        }
+        if kind == ClipboardKind::Cut && self.waiting_on_picker() {
             return None;
         }
         let open = self.open?;
@@ -795,7 +1121,7 @@ impl App {
     /// typed into the name field while it is up. A paste the editor cannot hold is refused
     /// whole and the status line says so; one that has nowhere to go says that.
     pub fn paste(&mut self, text: &str) {
-        if self.prompt.is_some() {
+        if self.prompt.is_some() || self.waiting_on_picker() {
             return;
         }
         if self.rename.is_some() {
@@ -830,7 +1156,7 @@ impl App {
     }
 
     fn text(&mut self, event: &Event, text: &str) {
-        if self.prompt.is_some() {
+        if self.prompt.is_some() || self.awaiting.is_some() {
             return;
         }
         if self.rename.is_some() {

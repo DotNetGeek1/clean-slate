@@ -9,6 +9,12 @@
 //! The app shows a folder as the name table it was before #509: [`Store::table`] lists the
 //! folder's files whose names a table holds (27 bytes at most), the first 15 of them, and the
 //! app keeps to those limits for what it makes. Folders in Documents are not shown (#466).
+//!
+//! A file the person picks through the system's file picker (#458, #460) is reached through
+//! the store too ([`Store::read_picked`], [`Store::write_picked`]): the kernel minted its
+//! capability in the app's table, and [`DocStore`] checks that handle with
+//! `runtime::picker::verified_file` before every use. That capability reaches the one file,
+//! not the folder it is in; Documents' manifest row gains nothing for it.
 
 use alloc::vec::Vec;
 
@@ -21,6 +27,7 @@ use clean_slate_native_abi::status::{
     STATUS_EACCES, STATUS_EEXIST, STATUS_EFBIG, STATUS_EINVAL, STATUS_EIO, STATUS_ENAMETOOLONG,
     STATUS_ENOENT, STATUS_ENOSPC,
 };
+use clean_slate_runtime::picker::{verified_file, PickedFile};
 use clean_slate_runtime::storage::{Directory, Folder};
 use clean_slate_runtime::{Error, Syscalls};
 
@@ -40,6 +47,14 @@ pub trait Store {
     fn rename(&mut self, from: &[u8], to: &[u8]) -> Result<(), Error>;
     /// Removes `name`.
     fn delete(&mut self, name: &[u8]) -> Result<(), Error>;
+    /// Reads the picked `file` from its start into `out`; returns the bytes read. `EACCES`
+    /// when its handle is not a picked file's capability in the app's table (never was, or
+    /// revoked since: the picker restarted).
+    fn read_picked(&mut self, file: &PickedFile, out: &mut [u8]) -> Result<usize, Error>;
+    /// Replaces the picked `file`'s bytes with `data`, truncates it to their length and
+    /// commits. `EACCES` for a file picked to open (its handle is read-only) and as for
+    /// [`Self::read_picked`].
+    fn write_picked(&mut self, file: &PickedFile, data: &[u8]) -> Result<(), Error>;
 }
 
 /// The store over a directory capability: a folder directory's, or a name table's.
@@ -190,6 +205,21 @@ impl<S: Syscalls> Store for DocStore<S> {
         }
         self.dir.unlink(&mut self.sys, name)
     }
+
+    fn read_picked(&mut self, file: &PickedFile, out: &mut [u8]) -> Result<usize, Error> {
+        let object = verified_file(&mut self.sys, file)?;
+        object.read_at(&mut self.sys, 0, out)
+    }
+
+    fn write_picked(&mut self, file: &PickedFile, data: &[u8]) -> Result<(), Error> {
+        if !file.writable {
+            return Err(Error::Failed(STATUS_EACCES));
+        }
+        let object = verified_file(&mut self.sys, file)?;
+        object.write_at(&mut self.sys, 0, data)?;
+        object.truncate(&mut self.sys, data.len() as u64)?;
+        object.commit(&mut self.sys)
+    }
 }
 
 /// The status a refused name fails with.
@@ -311,6 +341,16 @@ pub fn describe(error: Error) -> &'static str {
         Error::Gone => "the storage service is gone",
         Error::TimedOut => "storage timed out",
         _ => "storage refused",
+    }
+}
+
+/// A short reason for the status line about a picked file. A handle the app's table no longer
+/// holds was revoked when the picker restarted (or never was a pick): the person picks again.
+pub fn describe_picked(error: Error) -> &'static str {
+    match error {
+        Error::Failed(STATUS_EACCES) => "the picked file can no longer be reached, pick again",
+        Error::Failed(STATUS_ENOENT) => "the picked file is gone",
+        other => describe(other),
     }
 }
 
