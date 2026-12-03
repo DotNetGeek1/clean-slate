@@ -646,6 +646,11 @@ pub(crate) struct LaunchContext {
     pub(crate) generation: InstanceGeneration,
     /// Storage handle the previous instance reported, for images that resume from it.
     pub(crate) previous_handle: u64,
+    /// The live network instance's generation, for a launch that grants `NetworkClient`: the
+    /// launch runs inside the controller, which it must not take again to look it up (#521).
+    /// Only the system shell's Linux rows read it.
+    #[cfg_attr(not(all(clean_slate_system_init, clean_slate_linux)), allow(dead_code))]
+    pub(crate) network_generation: Option<InstanceGeneration>,
 }
 
 impl LaunchContext {
@@ -662,6 +667,7 @@ impl LaunchContext {
         spec: None,
         generation: InstanceGeneration(0),
         previous_handle: 0,
+        network_generation: None,
     };
 
     /// Post-spawn and bootstrap-time grants of the row; none without one.

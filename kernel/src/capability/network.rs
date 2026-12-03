@@ -11,10 +11,9 @@ use clean_slate_capability::{
 };
 use clean_slate_network::error::DenialReason;
 use clean_slate_network::session::{SessionGeneration, SessionId};
-use clean_slate_service_lifecycle::ServiceId;
+use clean_slate_service_lifecycle::{InstanceGeneration, ServiceId};
 
 use crate::diagnostics::log::kernel_log_fmt;
-use crate::service::instance_generation::live_network_instance_generation;
 use crate::service::instance_generation::live_network_service_generation;
 use crate::sync::global_cell::GlobalCell;
 
@@ -673,16 +672,22 @@ fn revoke_entitled_client_capabilities_in<const N: usize>(table: &mut Capability
 /// The `NetworkClient` launch grant for `holder` (a Linux row, in a build with the Linux socket
 /// layer: `system_shell::grant_network_client`), and the `NativeNetworkClient` one (#353), which
 /// with `Grant::NetworkStats` on the row also carries `NET_STATS` (`stats`, #378).
+///
+/// `live_network` is the generation of the network instance that is live now, if one is (none
+/// before the first start and between an instance's death and its replacement). Every caller
+/// grants at launch, inside the lifecycle controller, so it passes the generation down rather
+/// than this taking the controller again (#521).
 pub(crate) fn grant_network_client_entitlement(
     holder: HolderId,
     stats: bool,
+    live_network: Option<InstanceGeneration>,
 ) -> Result<(), CapabilityError> {
     let rights = if stats {
         NETWORK_CLIENT_MAX_RIGHTS
     } else {
         NETWORK_CLIENT_RIGHTS
     };
-    let live_generation = live_network_instance_generation().map(|g| u64::from(g.0));
+    let live_generation = live_network.map(|g| u64::from(g.0));
     let table = unsafe { capability_space_mut() };
     // An entitlement installed without its client capability is left for the launch's
     // teardown to revoke; only a grant that installed nothing is retried.
