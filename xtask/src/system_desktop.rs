@@ -129,10 +129,11 @@ const NO_DISPLAY: &str =
     "[KERN] boot profile=desktop has no display output; booting base, desktop rows not declared";
 pub(crate) const SETTLED_DESKTOP: &str =
     "[INIT] boot settled running=8 down=0; waiting, no deadline";
-/// The default desktop: eleven rows running (the file picker, #458, is the eleventh) and the
-/// task monitor (#380) and Documents (#415) idle until the rail asks.
+/// The default desktop: twelve rows running (the file picker, #458, is the eleventh and
+/// Settings' boot instance, #473, the twelfth) and the task monitor (#380), Documents (#415)
+/// and Settings (#473) idle until the rail asks.
 pub(crate) const SETTLED_TERMINAL_DESKTOP: &str =
-    "[INIT] boot settled running=11 down=0 idle=2; no deadline";
+    "[INIT] boot settled running=12 down=0 idle=3; no deadline";
 const SETTLED_BASE: &str = "[INIT] boot settled running=5 down=0; waiting, no deadline";
 /// What the app writes through its console stream once it starts (#310).
 const APP_CONSOLE_GREETING: &str = "playground: console stream open";
@@ -188,7 +189,7 @@ const DESKTOP_MARKERS: [MarkerStep<'static>; 14] = [
 ];
 
 /// [`DESKTOP_MARKERS`] on the default desktop: thirteen declared rows, the terminal once the app
-/// is ready, and the settle line with eleven rows running (the file picker, #458, among them). The terminal's shell depends only on storage and the
+/// is ready, and the settle line with twelve rows running (the file picker, #458, and Settings' boot instance, #473, among them). The terminal's shell depends only on storage and the
 /// console service, so it is not ordered against the desktop rows.
 const TERMINAL_DESKTOP_MARKERS: [MarkerStep<'static>; 17] = [
     MarkerStep::Line {
@@ -197,7 +198,7 @@ const TERMINAL_DESKTOP_MARKERS: [MarkerStep<'static>; 17] = [
     },
     MarkerStep::Line {
         prefix: "[KERN] init launched pid=",
-        fields: &[("declared-services=", "13")],
+        fields: &[("declared-services=", "15")],
     },
     MarkerStep::Line {
         prefix: "[INIT] boot profile=",
@@ -549,10 +550,11 @@ fn check_desktop_boot_at(
     }
     let launched = only(output, "[KERN] init launched pid=")?;
     let init_pid = number(launched, "pid")?;
-    // The default desktop also declares the task monitor (#380) and Documents (#415),
-    // on-request rows that do not launch at boot, and the file picker (#458), which this
-    // check does not follow row by row.
-    let declared = services.len() + 3 * usize::from(terminal);
+    // The default desktop also declares the task monitor (#380), Documents (#415) and Settings
+    // (#473), on-request rows that do not launch at boot, and the file picker (#458) and
+    // Settings' boot instance (#473), which this check does not follow row by row (a launch
+    // audit that does not match its row is a `[FAIL]` line).
+    let declared = services.len() + 5 * usize::from(terminal);
     if number(launched, "declared-services")? != declared as u64 {
         return Err(format!("expected {declared} declared rows: {launched:?}"));
     }
@@ -689,10 +691,11 @@ fn check_desktop_boot_at(
         // Three graphics grants (the compositor's port and its two clients) and three console
         // grants (the service's port, the app's stream and the serial shell's); the terminal
         // adds one graphics grant, and the two terminal rows a console grant each; the default
-        // desktop's file picker (#458) adds one graphics grant.
+        // desktop's file picker (#458) and Settings' boot instance (#473, `connect,settings`)
+        // add one graphics grant each.
         let want = match (prefix.as_bytes()[1], terminal) {
             (b'G', false) | (b'C', false) => 3,
-            (b'G', true) => 5,
+            (b'G', true) => 6,
             (b'C', true) => 5,
             _ => 1,
         };
@@ -740,7 +743,7 @@ fn check_desktop_boot_at(
         // desktop the terminal, the task monitor and Documents.
         (
             shell,
-            format!("[SHELL] launcher listed={}", if terminal { 4 } else { 1 }),
+            format!("[SHELL] launcher listed={}", if terminal { 5 } else { 1 }),
         ),
         (app, "[APP ] ready".to_owned()),
     ];

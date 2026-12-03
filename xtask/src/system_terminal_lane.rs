@@ -219,7 +219,7 @@ pub(crate) fn key_actions(qcode: QCode, shifted: bool) -> Vec<InputAction> {
 
 /// The shell's listing of init's launchable rows: the playground, the terminal, the task
 /// monitor (#380) and Documents (#415).
-const LISTED: &str = "[SHELL] launcher listed=4";
+const LISTED: &str = "[SHELL] launcher listed=5";
 /// Rail slots in the order init lists its rows (manifest order).
 const RAIL: [(usize, &str); 2] = [(0, "playground"), (1, "terminal")];
 
@@ -1939,8 +1939,8 @@ mod tests {
          [SVC ] launch service=21251 pid=10 gen=1\n\
          [IPC ] console pid=10: [TERM] attached as the console session front end\n\
          [IPC ] console pid=10: [TERM] ready text=on\n\
-         [IPC ] console pid=7: [SHELL] launcher listed=4\n\
-         [IPC ] console pid=1: [INIT] boot settled running=11 down=0 idle=2; no deadline\n\
+         [IPC ] console pid=7: [SHELL] launcher listed=5\n\
+         [IPC ] console pid=1: [INIT] boot settled running=12 down=0 idle=3; no deadline\n\
          [RSRC] baseline compositor=4 desktop-shell=7 app=8 terminal=10 terminal-shell=9 procs=11 conns=8\n"
             .to_owned()
     }
@@ -2007,7 +2007,7 @@ mod tests {
         assert!(check_boot(&text).unwrap_err().contains("[TERM] ready"));
         let text = boot().replace("ready text=on", "ready text=off");
         assert!(check_boot(&text).unwrap_err().contains("text=on"));
-        let text = boot().replace("listed=4", "listed=1");
+        let text = boot().replace("listed=5", "listed=1");
         assert!(check_boot(&text).unwrap_err().contains(LISTED));
     }
 

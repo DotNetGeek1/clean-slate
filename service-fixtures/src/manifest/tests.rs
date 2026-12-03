@@ -640,7 +640,10 @@ fn the_terminal_desktop_is_the_desktop_then_the_terminal_shell_and_terminal() {
         .iter()
         .map(|spec| spec.id.0)
         .collect();
-    assert_eq!(ids, [0x5401, 0x5303, 0x5306, 0x5304, 0x5305]);
+    assert_eq!(
+        ids,
+        [0x5401, 0x5303, 0x5306, 0x5304, 0x5305, 0x5307, 0x5308]
+    );
     assert!(find_service(SYSTEM_DESKTOP_MANIFEST, TERMINAL_SERVICE_ID).is_none());
     assert!(find_service(SYSTEM_DESKTOP_MANIFEST, MONITOR_SERVICE_ID).is_none());
     assert!(find_service(SYSTEM_DESKTOP_MANIFEST, DOCUMENTS_SERVICE_ID).is_none());
@@ -955,7 +958,14 @@ fn the_monitor_row_is_an_on_request_rail_app_that_observes() {
         .filter(|spec| spec.start == Start::OnRequest)
         .map(|spec| spec.id.0)
         .collect();
-    assert_eq!(on_request, [MONITOR_SERVICE_ID.0, DOCUMENTS_SERVICE_ID.0]);
+    assert_eq!(
+        on_request,
+        [
+            MONITOR_SERVICE_ID.0,
+            DOCUMENTS_SERVICE_ID.0,
+            SETTINGS_SERVICE_ID.0
+        ]
+    );
 }
 
 /// #415: the Documents app is a rail app init starts only when asked, holding the
@@ -1013,31 +1023,41 @@ fn the_documents_row_is_an_on_request_rail_app_with_only_its_folder() {
     ));
 }
 
-/// The default desktop with the Settings rows (#473) after its own: valid as a manifest. No
-/// shipped manifest runs them yet: init's `SERVICE_SLOTS` and the kernel's
-/// `SERVICE_REGISTRY_CAPACITY` hold twelve rows, which the default desktop already has.
-fn with_settings() -> Vec<ServiceSpec> {
-    let mut rows = SYSTEM_TERMINAL_DESKTOP_MANIFEST.to_vec();
-    rows.extend([SETTINGS_SERVICE_SPEC, SETTINGS_APPLY_SERVICE_SPEC]);
-    rows
-}
-
 /// #473: the Settings app is a rail app holding the settings right, its console and its own
 /// state directory; its boot row reads that directory read-only and holds the same graphics
 /// rights. Neither has network, home or Documents.
 #[test]
 fn the_settings_rows_hold_their_controls_and_one_directory() {
-    let rows = with_settings();
-    assert_eq!(validate_manifest(&rows), Ok(()));
-    assert_eq!(
-        *find_service(&rows, SETTINGS_SERVICE_ID).unwrap(),
-        SETTINGS_SERVICE_SPEC
-    );
-    assert_eq!(
-        find_launchable(&rows, b"settings").map(|spec| spec.id),
-        Some(SETTINGS_SERVICE_ID)
-    );
-    assert!(find_service(SYSTEM_TERMINAL_DESKTOP_MANIFEST, SETTINGS_SERVICE_ID).is_none());
+    let manifests: &[&[ServiceSpec]] = &[
+        SYSTEM_TERMINAL_DESKTOP_MANIFEST,
+        #[cfg(feature = "linux-personality")]
+        BUSYBOX_TERMINAL_DESKTOP_MANIFEST,
+    ];
+    for manifest in manifests {
+        assert_eq!(
+            *find_service(manifest, SETTINGS_SERVICE_ID).unwrap(),
+            SETTINGS_SERVICE_SPEC
+        );
+        assert_eq!(
+            *find_service(manifest, SETTINGS_APPLY_SERVICE_ID).unwrap(),
+            SETTINGS_APPLY_SERVICE_SPEC
+        );
+        assert_eq!(
+            find_launchable(manifest, b"settings").map(|spec| spec.id),
+            Some(SETTINGS_SERVICE_ID)
+        );
+        assert!(find_launchable(manifest, b"settings-apply").is_none());
+        // No other row, the file picker (#458) among them, can change the layout or mode.
+        for row in manifest.iter() {
+            assert_eq!(
+                row.grants(Grant::GraphicsSettings),
+                row.image == ServiceImage::Settings,
+                "{:#x}",
+                row.id.0
+            );
+        }
+    }
+    assert!(find_service(SYSTEM_DESKTOP_MANIFEST, SETTINGS_SERVICE_ID).is_none());
     let settings = SETTINGS_SERVICE_SPEC;
     assert_eq!(settings.image, ServiceImage::Settings);
     assert!(settings.image.is_desktop());
@@ -1100,7 +1120,7 @@ fn only_the_settings_image_holds_the_settings_grants_and_in_order() {
         Grant::GraphicsSettings,
         ServiceImage::Settings
     ));
-    let base = SYSTEM_TERMINAL_DESKTOP_MANIFEST;
+    let base = &SYSTEM_TERMINAL_DESKTOP_MANIFEST[..SYSTEM_TERMINAL_DESKTOP_MANIFEST.len() - 2];
     let check = |row: ServiceSpec| {
         let mut rows = base.to_vec();
         rows.push(row);
@@ -1917,7 +1937,7 @@ fn the_audit_reader_stops_after_every_row_but_the_storage_it_needs() {
     );
     let desktop = stop_order(SYSTEM_TERMINAL_DESKTOP_MANIFEST);
     assert_eq!(desktop.len(), SYSTEM_TERMINAL_DESKTOP_MANIFEST.len());
-    assert_eq!(desktop[0], "documents");
+    assert_eq!(desktop[0], "settings-apply");
     assert_eq!(&desktop[desktop.len() - 2..], ["audit", "storage"]);
 }
 

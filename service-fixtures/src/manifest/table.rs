@@ -12,6 +12,7 @@ use super::file_picker::FILE_PICKER_SERVICE_SPEC;
 use super::monitor::MONITOR_SERVICE_SPEC;
 use super::network::NETWORK_SERVICE_SPEC;
 use super::playground::PLAYGROUND_SERVICE_SPEC;
+use super::settings::{SETTINGS_APPLY_SERVICE_SPEC, SETTINGS_SERVICE_SPEC};
 use super::spec::{directory_grant_id, Grant, RestartSpec, ServiceImage, ServiceSpec, Start};
 use super::storage::STORAGE_SERVICE_SPEC;
 use super::system_shell::SYSTEM_SHELL_SPEC;
@@ -101,6 +102,8 @@ pub const SYSTEM_TERMINAL_DESKTOP_MANIFEST: &[ServiceSpec] = &[
     FILE_PICKER_SERVICE_SPEC,
     MONITOR_SERVICE_SPEC,
     DOCUMENTS_SERVICE_SPEC,
+    SETTINGS_SERVICE_SPEC,
+    SETTINGS_APPLY_SERVICE_SPEC,
 ];
 
 const _: () = assert!(validate_manifest(SYSTEM_TERMINAL_DESKTOP_MANIFEST).is_ok());
@@ -121,6 +124,8 @@ pub const BUSYBOX_TERMINAL_DESKTOP_MANIFEST: &[ServiceSpec] = &[
     FILE_PICKER_SERVICE_SPEC,
     MONITOR_SERVICE_SPEC,
     DOCUMENTS_SERVICE_SPEC,
+    SETTINGS_SERVICE_SPEC,
+    SETTINGS_APPLY_SERVICE_SPEC,
 ];
 
 #[cfg(feature = "linux-personality")]
