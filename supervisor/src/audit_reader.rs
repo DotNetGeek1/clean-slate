@@ -41,7 +41,7 @@ use clean_slate_capability::access::{
 use clean_slate_capability::{
     AccessRecord, AuditEvent, AuditKind, AuditOutcome, CapabilityError, HolderId, NetAccessPhase,
     NetDestination, PolicyRefusal, ResourceClass, Rights, AUDIT_EVENT_SIZE_BYTES,
-    AUDIT_FLAG_FOLDED, AUDIT_FLAG_HANDLE_RANGE, AUDIT_FLAG_INTERLEAVED, AUDIT_FLAG_REPEATS,
+    AUDIT_FLAG_FOLDED, AUDIT_FLAG_HANDLE_RANGE, AUDIT_FLAG_REPEATS,
 };
 use clean_slate_native_abi::object::FileAccess;
 use clean_slate_service_fixtures::native_programs::program_by_id;
@@ -474,9 +474,10 @@ fn take_summary(record: &AuditRecord, summary: &mut DrainSummary, emit: &mut imp
     }
 }
 
-/// `[ADT ] #S n=COUNT[ folded][ interleaved][ prog=NAME]`: how many refusals the record stands
-/// for, whether it also counts others the holder made past its budget, whether it counts
-/// repeats merged across the holder's other uses (#480), and the program the holder is.
+/// `[ADT ] #S n=COUNT[ folded][ prog=NAME]`: how many refusals the record stands for, whether
+/// it also counts others the holder made past its budget, and the program the holder is. (The
+/// #480 `AUDIT_FLAG_INTERLEAVED` mark is only ever on allowed uses, which the service does not
+/// print: it is in the persisted record and the kernel's audit line.)
 struct SummaryLine<'a>(&'a AuditRecord);
 
 impl fmt::Display for SummaryLine<'_> {
@@ -487,9 +488,6 @@ impl fmt::Display for SummaryLine<'_> {
             write!(f, " n={}", record.refusals())?;
             if record.flags & AUDIT_FLAG_FOLDED != 0 {
                 f.write_str(" folded")?;
-            }
-            if record.flags & AUDIT_FLAG_INTERLEAVED != 0 {
-                f.write_str(" interleaved")?;
             }
             // #504: a run of handles that named nothing, first to last.
             if record.flags & AUDIT_FLAG_HANDLE_RANGE != 0 {
