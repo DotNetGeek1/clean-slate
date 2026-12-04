@@ -67,6 +67,13 @@ pub enum PickerLog {
         requester: u64,
         outcome: PickOutcome,
     },
+    /// #572: a `PickerOpen` whose serial was not greater than the client's last, refused
+    /// (`SerialMismatch`); it started nothing.
+    SerialRefused { requester: u64 },
+    /// #572: the session's picker answered for another session than the open one (one that
+    /// ended, as when its app left during a hand-over), refused (`SerialMismatch`); it ended
+    /// nothing and granted nothing.
+    StaleDone { picker: u64 },
 }
 
 /// Lines kept until the adapter drains them; older ones are dropped first.
@@ -235,6 +242,9 @@ impl<P: WindowPolicy> Compositor<P> {
             .identity
             .ok_or(ProtocolError::InvalidObject)?;
         if serial.0 <= self.clients[slot].pick_serial {
+            self.picker.note(PickerLog::SerialRefused {
+                requester: identity.pid,
+            });
             return Err(ProtocolError::SerialMismatch);
         }
         self.clients[slot].pick_serial = serial.0;
@@ -311,14 +321,20 @@ impl<P: WindowPolicy> Compositor<P> {
         if !self.wants_picker(slot) {
             return Err(ProtocolError::UnsupportedFeature);
         }
-        let connection = self.clients[slot]
+        let identity = self.clients[slot]
             .identity
-            .ok_or(ProtocolError::InvalidObject)?
-            .connection;
-        let Some(session) = self.picker.session.filter(|s| s.picker == connection) else {
+            .ok_or(ProtocolError::InvalidObject)?;
+        let Some(session) = self
+            .picker
+            .session
+            .filter(|s| s.picker == identity.connection)
+        else {
             return Err(ProtocolError::NotPermitted);
         };
         if session.session != serial {
+            self.picker.note(PickerLog::StaleDone {
+                picker: identity.pid,
+            });
             return Err(ProtocolError::SerialMismatch);
         }
         self.end_pick(session, outcome, io);

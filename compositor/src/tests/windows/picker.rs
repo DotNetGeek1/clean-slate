@@ -481,3 +481,59 @@ fn a_late_answer_from_an_ended_session_is_refused() {
     done(&mut h, &mut p, second, PickOutcome::Cancelled);
     assert_eq!(answers(&h.drain(&b)), [(Serial(1), PickOutcome::Cancelled)]);
 }
+
+/// #572 N3: a refused serial and a stale answer are noted in the picker log, one bounded
+/// console line each.
+#[test]
+fn serial_refusals_are_logged() {
+    let Desk {
+        mut h,
+        mut a,
+        mut b,
+        mut p,
+        ..
+    } = desk();
+    open_as(&mut h, &mut a, Serial(5), PickMode::Open);
+    let [(first, _)] = sessions(&h.drain(&p))[..] else {
+        panic!("one session");
+    };
+    open_as(&mut h, &mut a, Serial(5), PickMode::Open);
+    h.port.exit_holder(a.holder);
+    h.waiter.raise(WAKE_NOTICES);
+    h.pump();
+    h.drain(&p);
+    open_as(&mut h, &mut b, Serial(1), PickMode::Open);
+    h.drain(&p);
+    done(&mut h, &mut p, first, file());
+    let mut lines = Vec::new();
+    h.comp.drain_picks(&mut |line| lines.push(*line));
+    assert!(
+        lines.contains(&PickerLog::SerialRefused { requester: 2 }),
+        "{lines:?}"
+    );
+    assert!(
+        lines.contains(&PickerLog::StaleDone { picker: PICKER_PID }),
+        "{lines:?}"
+    );
+    for line in [
+        PickerLog::SerialRefused {
+            requester: u64::MAX,
+        },
+        PickerLog::StaleDone { picker: u64::MAX },
+    ] {
+        let text = crate::diag::picker_line(&line);
+        assert!(
+            text.as_str().len() < clean_slate_native_abi::desktop::CONSOLE_LINE_BYTES,
+            "{}",
+            text.as_str()
+        );
+    }
+    assert_eq!(
+        crate::diag::picker_line(&PickerLog::StaleDone { picker: 4 }).as_str(),
+        "[COMP] picker stale-done picker=4"
+    );
+    assert_eq!(
+        crate::diag::picker_line(&PickerLog::SerialRefused { requester: 2 }).as_str(),
+        "[COMP] picker serial-refused requester=2"
+    );
+}

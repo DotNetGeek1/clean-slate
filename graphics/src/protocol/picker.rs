@@ -212,8 +212,12 @@ pub(crate) fn encode_outcome(
     super::write_u32_le(out, SERIAL_OFFSET, serial.0);
     out[STATUS_OFFSET] = match outcome {
         PickOutcome::Picked(file) => {
+            // `PickedFile::new` checks these, but the fields are public and may have changed
+            // since: a handle the frame cannot carry whole is refused, never cut.
+            if file.handle == 0 || file.handle >> PICKED_HANDLE_BITS != 0 || file.object == 0 {
+                return Err(ProtocolError::MalformedFrame);
+            }
             out[WRITABLE_OFFSET] = u8::from(file.writable);
-            // `PickedFile::new` keeps the handle within `PICKED_HANDLE_BITS`.
             out[HANDLE_OFFSET..OBJECT_OFFSET]
                 .copy_from_slice(&file.handle.to_le_bytes()[..HANDLE_BYTES]);
             super::write_u64_le(out, OBJECT_OFFSET, file.object);

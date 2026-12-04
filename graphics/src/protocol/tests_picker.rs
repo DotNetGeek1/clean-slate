@@ -290,6 +290,32 @@ fn malformed_outcomes_are_refused() {
     assert!(PickedFile::new(1 << PICKED_HANDLE_BITS, 1, false, b"a").is_none());
 }
 
+/// #572 N1: a picked file whose public fields were changed after `PickedFile::new` to a
+/// handle the frame cannot carry whole is refused at encode, never cut to 48 bits.
+#[test]
+fn a_wide_handle_is_refused_at_encode() {
+    let mut file = PickedFile::new(0x0003_0002, (1 << 63) + 42, true, b"a.txt").unwrap();
+    for (handle, object) in [
+        (1u64 << PICKED_HANDLE_BITS | 2, file.object),
+        (0, file.object),
+        (2, 0),
+    ] {
+        file.handle = handle;
+        file.object = object;
+        let outcome = PickOutcome::Picked(file);
+        let done = Request::PickerDone {
+            serial: Serial(1),
+            outcome,
+        };
+        assert_eq!(done.encode(1).unwrap_err(), ProtocolError::MalformedFrame);
+        let result = Event::PickerResult {
+            serial: Serial(1),
+            outcome,
+        };
+        assert_eq!(result.encode(0).unwrap_err(), ProtocolError::MalformedFrame);
+    }
+}
+
 #[test]
 fn the_server_offers_the_picker_to_every_client() {
     assert!(M10_SERVER_FEATURES.contains(Features(Features::FILE_PICKER)));
