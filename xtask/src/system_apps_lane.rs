@@ -36,7 +36,6 @@
 
 use std::time::Duration;
 
-use clean_slate_graphics::Point;
 use clean_slate_package::GrantId;
 use clean_slate_programs::greeter::{GREETING, NETWORK_ALLOWED, NETWORK_REFUSED};
 use clean_slate_ui::shell::RailPower;
@@ -105,8 +104,6 @@ const NETCHECK_PROGRAM: u16 = 0x8001;
 /// The first rail slot after init's five launchable rows (`[SHELL] launcher listed=5`):
 /// installed apps follow them in case-insensitive name order, `greeter` before `netcheck`.
 const FIRST_INSTALLED_SLOT: usize = 5;
-/// How far left of a slot's centre [`Lane::onto_rail`] leaves the pointer.
-const HOVER_NUDGE: i32 = 4;
 /// What the desktop shell names in its START: the console alone (`SpawnGrants::CONSOLE`).
 const RAIL_GRANTS: &str = "grants=0x1";
 
@@ -431,10 +428,10 @@ impl Lane {
     /// shell prints its counts only when they change, so the line can come before the move.
     /// No listing before `since` can count: it could not have seen the change.
     ///
-    /// The pointer stops [`HOVER_NUDGE`] pixels left of the slot's centre, so the click that
-    /// follows ([`Lane::rail_click`], at the centre) moves it again. The rail works out which
-    /// slot is under the pointer only when the pointer moves, and the slot of an app the
-    /// listing has just added is not one yet when the pointer arrives.
+    /// The pointer stops on the slot's centre, and the click that follows
+    /// ([`Lane::rail_click`], at the centre) does not move it: the slot of an app the listing
+    /// adds after the pointer arrived is hovered when the listing lands (#593), so the click
+    /// starts it with no move.
     fn onto_rail(
         &mut self,
         slot: usize,
@@ -445,11 +442,7 @@ impl Lane {
         let Some(item) = rail_item(QualityTier::Q1, slot) else {
             return self.session.fail(format!("the rail has no slot {slot}"));
         };
-        let at = center(item);
-        self.move_to(Point {
-            x: at.x - HOVER_NUDGE,
-            y: at.y,
-        })?;
+        self.move_to(center(item))?;
         self.session.mark_at(since);
         self.session.wait(what, STEP_TIMEOUT, check)
     }

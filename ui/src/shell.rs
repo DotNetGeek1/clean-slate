@@ -378,6 +378,10 @@ pub struct RailState {
     pub pressed: Option<usize>,
     /// Item with keyboard focus.
     pub focused: Option<usize>,
+    /// Last pointer position on the rail (rail-local); none once it leaves. When the rail's
+    /// contents change under a resting pointer, the hovered item is worked out again from
+    /// here (#593).
+    pub pointer: Option<Point>,
 }
 
 /// Result of one [`RailState::apply`] or [`Shell::set_apps`].
@@ -407,8 +411,12 @@ impl RailState {
         let before = *self;
         let mut activated = None;
         match input {
-            RailInput::PointerMotion(p) => self.hovered = layout.hit(p, count),
+            RailInput::PointerMotion(p) => {
+                self.pointer = Some(p);
+                self.hovered = layout.hit(p, count);
+            }
             RailInput::PointerLeave => {
+                self.pointer = None;
                 self.hovered = None;
                 self.pressed = None;
             }
@@ -459,6 +467,13 @@ impl RailState {
                 *slot = None;
             }
         }
+    }
+
+    /// Works out the hovered item again from the last pointer position, over the first
+    /// `count` app slots of `layout` (#593): a click with no move acts on what is under the
+    /// pointer now.
+    fn rehover(&mut self, layout: &RailLayout, count: usize) {
+        self.hovered = self.pointer.and_then(|p| layout.hit(p, count));
     }
 }
 
@@ -585,6 +600,15 @@ impl<'t> Shell<'t> {
         &self.apps
     }
 
+    /// Takes over where the pointer rests from `previous`, a shell laid out for an earlier
+    /// output size, and works out the hovered slot in this layout (#593). A press held on
+    /// `previous` is not carried: its slot may be somewhere else here. Call before painting
+    /// the whole rail; no damage is returned.
+    pub fn keep_pointer(&mut self, previous: &RailState) {
+        self.state.pointer = previous.pointer;
+        self.state.rehover(&self.rail, self.apps.len());
+    }
+
     /// Feeds rail input; repaint [`RailUpdate::damage`] with [`Self::paint_rail`].
     pub fn handle_rail_input(&mut self, input: RailInput) -> RailUpdate {
         let count = self.apps.len();
@@ -592,10 +616,25 @@ impl<'t> Shell<'t> {
     }
 
     /// Replaces what the rail shows; the damage covers exactly the slots that changed.
+    ///
+    /// The hovered slot is worked out again from the last pointer position (#593), so a
+    /// click with no move acts on what is under the pointer now. A press held on an app slot
+    /// whose app changed is dropped: a release only acts on the slot it was pressed on, and a
+    /// listing change must not turn a press on one app into a click on another.
     pub fn set_apps(&mut self, apps: RailApps) -> RailUpdate {
         let before = (self.apps, self.state);
         self.apps = apps;
         self.state.clamp(apps.len());
+        if let Some(pressed) = self.state.pressed.filter(|&i| i < RAIL_APPS) {
+            let same = |a: Option<&RailApp>, b: Option<&RailApp>| match (a, b) {
+                (Some(a), Some(b)) => a.label() == b.label() && a.icon == b.icon,
+                _ => false,
+            };
+            if !same(before.0.get(pressed), apps.get(pressed)) {
+                self.state.pressed = None;
+            }
+        }
+        self.state.rehover(&self.rail, apps.len());
         let mut damage = Damage::new();
         for index in 0..RAIL_APPS {
             let changed = before.0.get(index) != apps.get(index)

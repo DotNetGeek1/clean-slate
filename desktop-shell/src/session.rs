@@ -911,11 +911,18 @@ impl ShellSession {
 
     /// Paints the new set and commits both surfaces with it; the old set retires.
     fn switch(&mut self, host: &mut dyn Host) -> Outcome {
-        let (Some(background), Some(rail), Some(shell)) =
+        let (Some(background), Some(rail), Some(mut shell)) =
             (self.background, self.rail, self.incoming.take())
         else {
             return Outcome::Exit(ExitReason::BadOutput);
         };
+        // The apps may have changed while the new set registered, and the pointer may rest on
+        // the rail: the new layout shows the apps a click acts on, and hovers what is under
+        // the pointer (#593).
+        shell.set_apps(self.apps.rail());
+        if let Some(old) = self.shell.as_ref() {
+            shell.keep_pointer(old.rail_state());
+        }
         let old_set = self.set;
         let old = self.slots;
         self.shell = Some(shell);
