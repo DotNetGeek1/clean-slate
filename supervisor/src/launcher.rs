@@ -35,8 +35,9 @@ pub trait LauncherPort {
     fn post(&mut self, connection: u64, frame: &Frame) -> Result<(), PostRefused>;
     fn disconnect(&mut self, connection: u64);
     /// #582: init refused the request it received last, for `reason`; the kernel writes the
-    /// audit record, charged to the requester. Nothing the client sees changes.
-    fn report_launch_refusal(&mut self, reason: LaunchRefusal);
+    /// audit record, charged to the requester. Nothing the client sees changes. `Err` carries
+    /// the kernel's status when it wrote no record.
+    fn report_launch_refusal(&mut self, reason: LaunchRefusal) -> Result<(), u64>;
 }
 
 pub struct Launcher {
@@ -117,7 +118,9 @@ impl Launcher {
             Ok(LauncherRequest::Start(name)) => {
                 let (result, service) = init.launch(now, name.as_bytes(), pid);
                 if let Some(reason) = init.take_launch_refusal() {
-                    port.report_launch_refusal(reason);
+                    if let Err(status) = port.report_launch_refusal(reason) {
+                        init.launch_refusal_report_failed(reason, status);
+                    }
                 }
                 port.post(
                     connection,
@@ -209,11 +212,14 @@ mod tests {
         full: Vec<u64>,
         /// #582: the refusals init reported to the kernel.
         refusals: Vec<LaunchRefusal>,
+        /// The status the kernel answers a refusal report with, when it refuses it.
+        report_status: Option<u64>,
     }
 
     impl LauncherPort for Port {
-        fn report_launch_refusal(&mut self, reason: LaunchRefusal) {
+        fn report_launch_refusal(&mut self, reason: LaunchRefusal) -> Result<(), u64> {
             self.refusals.push(reason);
+            self.report_status.map_or(Ok(()), Err)
         }
 
         fn post(&mut self, connection: u64, frame: &Frame) -> Result<(), PostRefused> {
@@ -616,6 +622,41 @@ mod tests {
             1,
             "an unknown name is not reported"
         );
+    }
+
+    /// #582: a report the kernel refuses is logged in one console message, and the client's
+    /// answer is unchanged.
+    #[test]
+    fn a_refusal_report_the_kernel_refuses_is_logged_once() {
+        use clean_slate_native_abi::status::{STATUS_EACCES, STATUS_EPIPE};
+        let (mut rig, [_, desktop, _]) = unlisted_rig();
+        rig.request_from(7, desktop, start("hostile-window"));
+        let answer = rig.last();
+        assert!(rig
+            .harness
+            .lines_with("[INIT] refusal not audited")
+            .is_empty());
+
+        rig.port.report_status = Some(STATUS_EACCES);
+        rig.request_from(7, desktop, start("hostile-window"));
+        assert_eq!(rig.last(), answer, "the client's answer is unchanged");
+        let status = STATUS_EACCES as i64;
+        assert_eq!(
+            rig.harness.lines_with("[INIT] refusal not audited"),
+            [format!(
+                "[INIT] refusal not audited reason=unlisted status={status}"
+            )]
+        );
+
+        rig.port.report_status = Some(STATUS_EPIPE);
+        rig.harness.init.request_system_stop(2, StopAction::Stay);
+        rig.request_from(7, desktop, start("playground"));
+        let lines = rig.harness.lines_with("[INIT] refusal not audited");
+        assert_eq!(lines.len(), 2);
+        assert!(lines[1].starts_with("[INIT] refusal not audited reason=stopping status=-"));
+        for line in &lines {
+            assert!(line.len() < 63, "{line:?} must fit one console message");
+        }
     }
 
     #[test]

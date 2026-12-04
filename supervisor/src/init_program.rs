@@ -63,9 +63,10 @@ const MAX_DRAIN_PER_WAKE: usize = 32;
 struct LauncherServer(Server, u64);
 
 impl LauncherPort for LauncherServer {
-    /// A failed report changes nothing init does: the client's answer stands either way.
-    fn report_launch_refusal(&mut self, reason: LaunchRefusal) {
-        let _ = Kernel.syscall(
+    /// A failed report changes nothing init does beyond one log line: the client's answer
+    /// stands either way.
+    fn report_launch_refusal(&mut self, reason: LaunchRefusal) -> Result<(), u64> {
+        let raw = Kernel.syscall(
             SYSCALL_NR_SERVICE_PORT,
             [
                 PORT_OP_REPORT_LAUNCH_REFUSAL,
@@ -76,6 +77,11 @@ impl LauncherPort for LauncherServer {
                 0,
             ],
         );
+        if raw == 0 {
+            Ok(())
+        } else {
+            Err(raw)
+        }
     }
 
     fn post(&mut self, connection: u64, frame: &[u8; PORT_FRAME_BYTES]) -> Result<(), PostRefused> {

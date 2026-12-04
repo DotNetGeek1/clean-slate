@@ -987,6 +987,19 @@ where
         self.launch_refusal.take()
     }
 
+    /// #582: the kernel wrote no audit record for a launch refusal init reported; `status` is
+    /// its answer. One console line, so the gap in the audit chain is at least in init's log.
+    pub fn launch_refusal_report_failed(&mut self, reason: LaunchRefusal, status: u64) {
+        let reason = match reason {
+            LaunchRefusal::SystemStopping => "stopping",
+            LaunchRefusal::NotListed => "unlisted",
+        };
+        let _ = self.emit(format_args!(
+            "[INIT] refusal not audited reason={reason} status={}",
+            status as i64
+        ));
+    }
+
     fn start_on_request(&mut self, index: usize, now: MonotonicTicks) -> StartResult {
         let Some(slot) = self.slots[index] else {
             return StartResult::Refused;
