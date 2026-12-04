@@ -171,7 +171,7 @@ fn whole_lines(segment: &str) -> impl Iterator<Item = &str> {
 /// What `pid` wrote, as the serial console shows it: on the kernel console line
 /// (`[IPC ] console pid=N: `, a program the serial shell started) or through the console
 /// service (`[CON ] pid=N: `, the shell itself), trimmed on the right. Whole lines only.
-fn guest_lines(segment: &str, pid: u64) -> Vec<&str> {
+pub(crate) fn guest_lines(segment: &str, pid: u64) -> Vec<&str> {
     let kernel = format!("[IPC ] console pid={pid}: ");
     let service = format!("[CON ] pid={pid}: ");
     whole_lines(segment)
@@ -389,7 +389,7 @@ fn check_nothing_sent(peer: &M7FixturePeer) -> Result<String, String> {
 }
 
 /// What the lane types after `ledger`, so the end of its listing is a line of its own.
-const LEDGER_END: &str = "ledger-end";
+pub(crate) const LEDGER_END: &str = "ledger-end";
 
 /// The rows under `refused` that `ledger <app> refused; echo ledger-end` printed in `segment`,
 /// as the shell `shell` wrote them (trimmed), the `(+N older rolled off)` note included. `Err`
@@ -647,7 +647,7 @@ fn check_unfocused(segment: &str, pid: u64) -> Result<Launch, String> {
 /// (`[WIN ] created x= y=`, whole lines only): the window of the process that line names. Not
 /// simply the last window created: on a slow guest the terminal's window can map after the
 /// lane's mark, and its origin is not Documents'.
-fn window_created_after(segment: &str, after: &str) -> Option<Point> {
+pub(crate) fn window_created_after(segment: &str, after: &str) -> Option<Point> {
     let at = segment.find(after)?;
     whole_lines(&segment[at..])
         .filter_map(|line| line.find("[WIN ] created ").map(|at| &line[at..]))
@@ -661,7 +661,7 @@ fn window_created_after(segment: &str, after: &str) -> Option<Point> {
 
 /// The whole line of `segment` that ends with `text` (trimmed): a count at the end of `text`
 /// is matched whole, so `bytes=15` is not found in `bytes=150`.
-fn line_ending<'a>(segment: &'a str, text: &str) -> Option<&'a str> {
+pub(crate) fn line_ending<'a>(segment: &'a str, text: &str) -> Option<&'a str> {
     whole_lines(segment)
         .map(str::trim)
         .find(|line| line.ends_with(text))
@@ -669,7 +669,7 @@ fn line_ending<'a>(segment: &'a str, text: &str) -> Option<&'a str> {
 
 /// `[COMP] paste source=<source> destination=<destination> bytes=<bytes>`, the compositor's
 /// line for one paste.
-fn paste_line(source: u64, destination: u64, bytes: usize) -> String {
+pub(crate) fn paste_line(source: u64, destination: u64, bytes: usize) -> String {
     format!("[COMP] paste source={source} destination={destination} bytes={bytes}")
 }
 
@@ -928,7 +928,7 @@ fn focus_point(window: Point, other_origin: Point, other: Size) -> Result<Point,
 }
 
 /// One absolute pointer move to `at`, then a left click there.
-fn click(session: &mut Session, what: &str, at: Point) -> Result<(), XtaskError> {
+pub(crate) fn click(session: &mut Session, what: &str, at: Point) -> Result<(), XtaskError> {
     let (Some(x), Some(y)) = (
         tablet_value(at.x, OUTPUT.width),
         tablet_value(at.y, OUTPUT.height),
@@ -951,7 +951,7 @@ fn click(session: &mut Session, what: &str, at: Point) -> Result<(), XtaskError>
 }
 
 /// `keys` pressed in order, then released in reverse order.
-fn chord(session: &mut Session, what: &str, keys: &[QCode]) -> Result<(), XtaskError> {
+pub(crate) fn chord(session: &mut Session, what: &str, keys: &[QCode]) -> Result<(), XtaskError> {
     let mut actions: Vec<InputAction> = keys
         .iter()
         .map(|&qcode| InputAction::Key { qcode, down: true })
@@ -966,7 +966,7 @@ fn chord(session: &mut Session, what: &str, keys: &[QCode]) -> Result<(), XtaskE
 }
 
 /// Sleeps `wait` on the guest's output without expecting anything.
-fn pace(session: &mut Session, wait: Duration) -> Result<(), XtaskError> {
+pub(crate) fn pace(session: &mut Session, wait: Duration) -> Result<(), XtaskError> {
     let _ = session.poll("pace", wait, &mut |_| Err::<(), _>(String::new()))?;
     Ok(())
 }
@@ -992,7 +992,11 @@ fn wait_contained(
 /// The rows of `ledger <app> <section>; echo ledger-end` the shell `shell` printed in
 /// `segment`, under the section's heading (`<section> (N)`), trimmed; none when the ledger
 /// has nothing recorded for the app. `Err` until the end marker.
-fn ledger_section(segment: &str, shell: u64, section: &str) -> Result<Vec<String>, String> {
+pub(crate) fn ledger_section(
+    segment: &str,
+    shell: u64,
+    section: &str,
+) -> Result<Vec<String>, String> {
     let said = guest_lines(segment, shell);
     let end = said
         .iter()
