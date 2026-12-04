@@ -45,8 +45,8 @@
 //! **Queued start (#578).** A caller that must not block (the desktop shell, which has to keep
 //! reading its compositor connection) asks with `START_QUEUED` instead. It takes START's
 //! registers, and the kernel copies and checks them, makes every refusal and audit record START
-//! makes, and takes a place in the loader's line exactly as START does; but it returns at once
-//! with a [`LoadTicket`]. `BIND_LOAD` has the kernel set a work-set bit when the ticket's outcome
+//! makes, and takes a place in the loader's line exactly as START does; but it returns at once,
+//! with a refusal or a [`LoadTicket`]. `BIND_LOAD` has the kernel set a work-set bit when the ticket's outcome
 //! is known, or might have moved on (a read of the package completed, the loader became free,
 //! the storage service went away, a deadline passed), and at once if it already is.
 //! `LOAD_RESULT` takes the next step of the start without blocking and answers
@@ -65,10 +65,27 @@
 //! | r9       | as START               | 0                   | 0                     |
 //! ```
 //!
-//! START_QUEUED returns a ticket, or `STATUS_EAGAIN` when the caller already holds one or is in
-//! a START of an installed app, or the kernel holds as many tickets as its loader's line has
-//! places (8, at most 4 for one manifest row). BIND_LOAD returns 0. LOAD_RESULT and BIND_LOAD
-//! return `STATUS_EBADF` for a ticket that is not the caller's or has been released.
+//! START_QUEUED makes START's first checks before it issues a ticket, and a refusal there is
+//! its answer, with START's status and audit record and no ticket:
+//!
+//! - `STATUS_EINVAL`: an unknown grant bit, a malformed name or argument block, or both console
+//!   stream grants named;
+//! - `STATUS_EACCES`: the caller may not spawn, or names a grant it does not hold (audited).
+//!
+//! Then it returns `STATUS_EAGAIN` when the caller already holds a ticket or is in a START of an
+//! installed app, or as many tickets are pending as the loader's line has places (8, at most 4
+//! for one manifest row). Otherwise it returns a ticket. Every other outcome START has arrives
+//! through LOAD_RESULT, with START's status and audit record: a [`ChildHandle`] (a program-table
+//! program is started at once, and its handle waits there), `STATUS_ENOENT`, `STATUS_EAGAIN`,
+//! `STATUS_ETIMEDOUT`, `STATUS_EINVAL` for an installed app's record or package, and
+//! `STATUS_EACCES` for its grants. Each time a queued start asks for the loader, the kernel checks
+//! again what a waiting START checks when it asks again (the caller may still pass on the
+//! grants it named, the child table has room, the storage service is there) and refuses it the
+//! same way. A ticket whose outcome is known but unread holds no place in the line and counts
+//! toward neither bound; it is released when read or when its caller ends.
+//!
+//! BIND_LOAD returns 0. LOAD_RESULT and BIND_LOAD return `STATUS_EBADF` for a ticket that is not
+//! the caller's or has been released.
 //!
 //! The child reads its pid, its console handle and its arguments from the
 //! [`ProgramLaunchPage`] the kernel maps at [`PROGRAM_LAUNCH_PAGE_ADDRESS`]. It ends with the

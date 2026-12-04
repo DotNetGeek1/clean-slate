@@ -13,7 +13,39 @@ pub(crate) fn kernel_log_line(message: &str) {
 }
 
 #[cfg(test)]
-pub(crate) fn kernel_log_fmt(_arguments: fmt::Arguments<'_>) {}
+std::thread_local! {
+    /// What [`kernel_log_fmt`] wrote on this test thread, once [`capture_test_log`] began it.
+    static TEST_LOG: core::cell::RefCell<Option<std::string::String>> =
+        const { core::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn kernel_log_fmt(arguments: fmt::Arguments<'_>) {
+    TEST_LOG.with(|log| {
+        if let Some(log) = log.borrow_mut().as_mut() {
+            let _ = fmt::Write::write_fmt(log, arguments);
+        }
+    });
+}
+
+/// Keeps this test thread's [`kernel_log_fmt`] lines from now on, for [`take_test_log`].
+#[cfg(test)]
+#[cfg_attr(not(clean_slate_native_spawn), allow(dead_code))]
+pub(crate) fn capture_test_log() {
+    TEST_LOG.with(|log| *log.borrow_mut() = Some(std::string::String::new()));
+}
+
+/// The lines kept since [`capture_test_log`], which keeps on keeping them.
+#[cfg(test)]
+#[cfg_attr(not(clean_slate_native_spawn), allow(dead_code))]
+pub(crate) fn take_test_log() -> std::string::String {
+    TEST_LOG.with(|log| {
+        log.borrow_mut()
+            .as_mut()
+            .map(core::mem::take)
+            .unwrap_or_default()
+    })
+}
 
 #[cfg(not(test))]
 pub(crate) fn kernel_log_fmt(arguments: fmt::Arguments<'_>) {

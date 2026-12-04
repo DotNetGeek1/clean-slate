@@ -154,8 +154,9 @@ pub struct QueuedStart {
 /// refusals and audit records, and the start goes on while this process does other work. Bind
 /// a work-set bit with [`QueuedStart::bind_wake`] and call [`QueuedStart::result`] when it is
 /// set. One queued start per process at a time; another is [`Error::WouldBlock`], as is a
-/// kernel with no room for one. Bad arguments are `Error::Failed(STATUS_EINVAL)` at once;
-/// every other refusal comes from [`QueuedStart::result`], as [`spawn`] would have returned it.
+/// kernel with no room for one. Bad arguments (`STATUS_EINVAL`) and a grant this process may
+/// not pass on (`STATUS_EACCES`) are refused at once; every other refusal comes from
+/// [`QueuedStart::result`], as [`spawn`] would have returned it.
 pub fn spawn_queued<S: Syscalls, A: AsRef<[u8]>>(
     sys: &mut S,
     name: &str,
@@ -491,21 +492,21 @@ mod tests {
         assert_eq!(child.try_wait(&mut kernel), Ok(ChildStatus::Running));
         // Answered: the ticket is released.
         assert_eq!(start.result(&mut kernel), Err(Error::Failed(STATUS_EBADF)));
-        // Refusals come back as spawn's.
+        // Refusals come back as spawn's: from the result, once there was something to look up.
         let missing = spawn_queued(&mut kernel, "nope", &[] as &[&str], SpawnGrants::empty())
             .unwrap()
             .result(&mut kernel)
             .unwrap_err();
         assert!(is_no_such_program(&missing));
+        // A grant this process may not pass on is refused at once, with no ticket (#578 F1).
         let refused = spawn_queued(
             &mut kernel,
             "hello",
             &[] as &[&str],
             SpawnGrants::NETWORK_CLIENT,
-        )
-        .unwrap()
-        .result(&mut kernel);
+        );
         assert_eq!(refused, Err(Error::Failed(STATUS_EACCES)));
+        assert!(spawn_queued(&mut kernel, "hello", &[] as &[&str], SpawnGrants::empty()).is_ok());
     }
 
     #[test]

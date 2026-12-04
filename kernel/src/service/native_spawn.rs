@@ -430,11 +430,17 @@ impl<W: Copy> ChildTable<W> {
     }
 }
 
-/// #578: most tickets (queued starts) outstanding at once, system wide: as many as the
-/// loader's line has places, and as there, at most [`LOADER_ROW_MAX`] for one manifest row. A
-/// ticket holds its slot until its caller reads its outcome or ends.
+/// #578: most pending tickets (queued starts not yet ended) at once, system wide: as many as
+/// the loader's line has places, and as there, at most [`LOADER_ROW_MAX`] for one manifest
+/// row. A ticket whose start has ended (its outcome unread) counts toward neither (review F1):
+/// it holds no place in the line and no load.
 pub(crate) const MAX_TICKETS: usize = LOADER_QUEUE_MAX;
+/// Tickets kept at once, pending or not: one per caller at most, and a caller is a live
+/// process, so never more than the scheduler has tasks. An unread outcome stays until its
+/// caller reads it or ends, so a caller that never reads keeps one slot here, never a place.
+pub(crate) const TICKET_SLOTS: usize = crate::limits::TASK_COUNT;
 const _: () = assert!(clean_slate_native_abi::spawn::SPAWN_TICKETS_PER_CALLER == 1);
+const _: () = assert!(TICKET_SLOTS >= MAX_TICKETS);
 
 /// Where a queued start is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -474,17 +480,18 @@ impl<W: Copy, R> Ticket<W, R> {
     }
 }
 
-/// The kernel's queued starts (#578): one per caller at most, [`MAX_TICKETS`] in all. It holds
-/// no place in the line and no load itself (`native_spawn` keeps those), so it is host-tested.
+/// The kernel's queued starts (#578): one per caller at most, [`MAX_TICKETS`] pending in all.
+/// It holds no place in the line and no load itself (`native_spawn` keeps those), so it is
+/// host-tested.
 pub(crate) struct TicketTable<W, R> {
-    slots: [Option<Ticket<W, R>>; MAX_TICKETS],
+    slots: [Option<Ticket<W, R>>; TICKET_SLOTS],
     next_serial: u32,
 }
 
 impl<W: Copy, R> TicketTable<W, R> {
     pub(crate) const fn new() -> Self {
         Self {
-            slots: [const { None }; MAX_TICKETS],
+            slots: [const { None }; TICKET_SLOTS],
             next_serial: 0,
         }
     }
@@ -500,8 +507,15 @@ impl<W: Copy, R> TicketTable<W, R> {
         if self.index(owner).is_some() {
             return Err(TicketError::Held);
         }
-        let of_row = self.slots.iter().flatten().filter(|t| t.row == row).count();
-        if of_row >= LOADER_ROW_MAX {
+        let pending = || {
+            self.slots
+                .iter()
+                .flatten()
+                .filter(|t| t.state == TicketState::Pending)
+        };
+        if pending().count() >= MAX_TICKETS
+            || pending().filter(|t| t.row == row).count() >= LOADER_ROW_MAX
+        {
             return Err(TicketError::Full);
         }
         let slot = self
@@ -608,13 +622,16 @@ impl<W: Copy, R> TicketTable<W, R> {
         }
     }
 
-    /// The wakes of every pending ticket.
+    /// The wakes of every pending ticket (at most [`MAX_TICKETS`]).
     pub(crate) fn pending_wakes(&self) -> [Option<(W, u32)>; MAX_TICKETS] {
         let mut out = [None; MAX_TICKETS];
-        for (to, ticket) in out.iter_mut().zip(self.slots.iter().flatten()) {
-            if ticket.state == TicketState::Pending {
-                *to = ticket.wake;
-            }
+        let pending = self
+            .slots
+            .iter()
+            .flatten()
+            .filter(|ticket| ticket.state == TicketState::Pending);
+        for (to, ticket) in out.iter_mut().zip(pending) {
+            *to = ticket.wake;
         }
         out
     }
@@ -667,7 +684,9 @@ mod kernel {
     use crate::diagnostics::log::kernel_log_fmt;
     use crate::diagnostics::qemu::fatal_kernel_error;
     use crate::mm::frame_allocator::PageAllocator;
+    #[cfg(not(test))]
     use crate::mm::user_access::copy_from_user;
+    #[cfg(not(test))]
     use crate::mm::user_mapping::validate_user_pointer_range;
     use crate::process::domain::teardown_process_by_id;
     use crate::process::live_instance_generation;
@@ -730,6 +749,11 @@ mod kernel {
             frame.rax = STATUS_EACCES;
             return;
         };
+        dispatch(frame, caller);
+    }
+
+    /// Syscall 30 for `caller`.
+    fn dispatch(frame: &mut SyscallContext, caller: u64) {
         // #446: a caller with a load in progress continues it, or abandons it.
         match resume_for(pending_key(), caller, frame.rdi, registers_of(frame)) {
             Resume::Fresh => {}
@@ -744,7 +768,7 @@ mod kernel {
             }
         }
         frame.rax = match frame.rdi {
-            SPAWN_OP_START => start(frame, caller, false),
+            SPAWN_OP_START => start(frame, caller),
             SPAWN_OP_WAIT => wait(frame, caller),
             SPAWN_OP_BIND_WAKE => bind_wake(frame, caller),
             SPAWN_OP_STOP => stop(frame, caller),
@@ -790,50 +814,104 @@ mod kernel {
             argv: [0; SPAWN_ARGV_MAX_BYTES],
             argv_len,
         };
-        validate_user_pointer_range(frame.rsi, frame.rdx).ok()?;
-        copy_from_user(&mut request.name[..name_len], frame.rsi).ok()?;
+        copy_in(&mut request.name[..name_len], frame.rsi)?;
         if argv_len > 0 {
-            validate_user_pointer_range(frame.r10, frame.r8).ok()?;
-            copy_from_user(&mut request.argv[..argv_len], frame.r10).ok()?;
+            copy_in(&mut request.argv[..argv_len], frame.r10)?;
         }
         request.is_well_formed().then_some(request)
     }
 
-    /// START, or (#578, `queued`) START_QUEUED's start: the same checks, refusals and audit
-    /// records either way. A queued start never blocks: where START would wait for the loader
-    /// or for a read, it answers [`SPAWN_LOAD_PENDING`] instead.
-    fn start(frame: &mut SyscallContext, caller: u64, queued: bool) -> u64 {
-        let Some(requested) = SpawnGrants::from_bits(frame.r9) else {
-            return STATUS_EINVAL;
+    #[cfg(not(test))]
+    fn copy_in(to: &mut [u8], from: u64) -> Option<()> {
+        validate_user_pointer_range(from, to.len() as u64).ok()?;
+        copy_from_user(to, from).ok()
+    }
+
+    /// Host tests have no user address space: a test's frame names its own buffers.
+    #[cfg(test)]
+    fn copy_in(to: &mut [u8], from: u64) -> Option<()> {
+        to.copy_from_slice(unsafe { core::slice::from_raw_parts(from as *const u8, to.len()) });
+        Some(())
+    }
+
+    /// A start request that passed the checks that need no kernel state but the caller's
+    /// grants: its grant bits, its copied name and arguments, and its caller's app word.
+    struct Checked {
+        requested: SpawnGrants,
+        request: StartRequest,
+        app: u64,
+    }
+
+    /// The checks START and START_QUEUED make first, before a ticket, a place in the line or
+    /// a load: grant bits known, a well-formed request copied, and (audited) the caller may
+    /// pass on what it names. A refusal is the call's status.
+    fn check_start(frame: &SyscallContext, caller: u64) -> Result<Checked, u64> {
+        let requested = SpawnGrants::from_bits(frame.r9).ok_or(STATUS_EINVAL)?;
+        let request = copy_request(frame).ok_or(STATUS_EINVAL)?;
+        let (held, app) = held_by(caller).unwrap_or((SpawnGrants::empty(), 0));
+        refuse_undelegated(caller, held, requested, request.name())?;
+        Ok(Checked {
+            requested,
+            request,
+            app,
+        })
+    }
+
+    /// `caller`, holding `held`, may pass on `requested`; otherwise the refusal is audited,
+    /// logged and answered, the same for START, a queued start and (#578 review F4) a queued
+    /// start's turn at the loader.
+    fn refuse_undelegated(
+        caller: u64,
+        held: SpawnGrants,
+        requested: SpawnGrants,
+        name: &[u8],
+    ) -> Result<(), u64> {
+        let Err(refusal) = check_delegation(held, requested) else {
+            return Ok(());
         };
-        let Some(request) = copy_request(frame) else {
-            return STATUS_EINVAL;
+        let missing = match refusal {
+            Delegation::NoSpawnGrant | Delegation::ConsoleClientAndSession => SpawnGrants::empty(),
+            Delegation::NotHeld(missing) => missing,
         };
-        let held = held_by(caller);
-        let (held_grants, app) = held.unwrap_or((SpawnGrants::empty(), 0));
-        if let Err(refusal) = check_delegation(held_grants, requested) {
-            let missing = match refusal {
-                Delegation::NoSpawnGrant | Delegation::ConsoleClientAndSession => {
-                    SpawnGrants::empty()
-                }
-                Delegation::NotHeld(missing) => missing,
-            };
-            if !matches!(refusal, Delegation::ConsoleClientAndSession) {
-                let generation = live_instance_generation(caller).map_or(0, |g| g.0);
-                crate::capability::audit::record(refusal_event(caller, generation, missing));
-            }
-            kernel_log_fmt(format_args!(
-                "[SPWN] start refused parent={caller} program={} reason={refusal:?}\n",
-                core::str::from_utf8(request.name()).unwrap_or("?")
-            ));
-            return match refusal {
-                Delegation::ConsoleClientAndSession => STATUS_EINVAL,
-                _ => STATUS_EACCES,
-            };
+        if !matches!(refusal, Delegation::ConsoleClientAndSession) {
+            let generation = live_instance_generation(caller).map_or(0, |g| g.0);
+            crate::capability::audit::record(refusal_event(caller, generation, missing));
         }
+        kernel_log_fmt(format_args!(
+            "[SPWN] start refused parent={caller} program={} reason={refusal:?}\n",
+            core::str::from_utf8(name).unwrap_or("?")
+        ));
+        Err(match refusal {
+            Delegation::ConsoleClientAndSession => STATUS_EINVAL,
+            _ => STATUS_EACCES,
+        })
+    }
+
+    /// START.
+    fn start(frame: &mut SyscallContext, caller: u64) -> u64 {
+        match check_start(frame, caller) {
+            Ok(checked) => start_checked(frame, caller, &checked, false),
+            Err(status) => status,
+        }
+    }
+
+    /// The rest of START, or (#578, `queued`) of START_QUEUED, once [`check_start`] passed:
+    /// the same checks, refusals and audit records either way. A queued start never blocks:
+    /// where START would wait for the loader or for a read, it answers [`SPAWN_LOAD_PENDING`].
+    fn start_checked(
+        frame: &mut SyscallContext,
+        caller: u64,
+        checked: &Checked,
+        queued: bool,
+    ) -> u64 {
+        let Checked {
+            requested,
+            ref request,
+            app,
+        } = *checked;
         let Some(program) = find_program(request.name()) else {
             // #446: not in the program table; an installed app of that name, if any.
-            return start_package(frame, caller, app, &request, queued);
+            return start_package(frame, caller, app, request, queued);
         };
         if !with_children(|children| children.has_room()) {
             return STATUS_EAGAIN;
@@ -988,8 +1066,15 @@ mod kernel {
         }
     }
 
+    #[cfg(not(test))]
     fn now_ns() -> Option<u64> {
         crate::time::tsc_hz().map(|_| crate::time::monotonic_ns())
+    }
+
+    /// Host tests set the clock per test thread (the TSC calibration is shared by all).
+    #[cfg(test)]
+    fn now_ns() -> Option<u64> {
+        tests::CLOCK.with(core::cell::Cell::get)
     }
 
     /// #446: begins the start of the installed app the caller named: not in the program
@@ -1017,15 +1102,8 @@ mod kernel {
             ));
             return STATUS_EAGAIN;
         }
-        if !with_children(|children| children.has_room()) {
-            return STATUS_EAGAIN;
-        }
-        // A name that cannot be installed, or no store to read, is no such program: checked
-        // before the clock, so a kernel without storage answers an unknown name as before.
-        if clean_slate_native_abi::apps::record_file_name(request.name()).is_none()
-            || !crate::capability::object::object_service_available()
-        {
-            return STATUS_ENOENT;
+        if let Err(status) = package_ready(request.name()) {
+            return status;
         }
         // Review L-a: no calibrated clock, no deadline, so no load.
         let now = now_ns();
@@ -1071,6 +1149,9 @@ mod kernel {
         if answer.wake_line {
             wake_line();
         }
+        if queued && answer.turn == Turn::Begin {
+            queued_load_began();
+        }
         match answer.turn {
             Turn::Begin if queued => {
                 with_tickets(|tickets| {
@@ -1096,6 +1177,39 @@ mod kernel {
                 STATUS_ETIMEDOUT
             }
         }
+    }
+
+    /// The checks of an installed-app start that depend on the kernel's state, made each time
+    /// it asks for the loader: room in the child table (`STATUS_EAGAIN`), and a name that can
+    /// be installed with a store to read it from (`STATUS_ENOENT`; checked before the clock,
+    /// so a kernel without storage answers an unknown name as before).
+    fn package_ready(name: &[u8]) -> Result<(), u64> {
+        if !with_children(|children| children.has_room()) {
+            return Err(STATUS_EAGAIN);
+        }
+        if clean_slate_native_abi::apps::record_file_name(name).is_none()
+            || !crate::capability::object::object_service_available()
+        {
+            return Err(STATUS_ENOENT);
+        }
+        Ok(())
+    }
+
+    /// #578 review F4: what a blocking START checks again each time it runs from the top to
+    /// ask for the loader, for a queued start's turn: [`refuse_undelegated`] against what
+    /// `owner` holds now, then [`package_ready`].
+    fn recheck_start(owner: u64, requested: SpawnGrants, name: &[u8]) -> Result<(), u64> {
+        let held = held_by(owner).map_or(SpawnGrants::empty(), |(held, _)| held);
+        refuse_undelegated(owner, held, requested, name)?;
+        package_ready(name)
+    }
+
+    /// #578 review F2: a queued start's load began. A blocking START that waits for the loader
+    /// blocked with a deadline that did not know of it; woken, it asks again and blocks no
+    /// later than this load's deadline ([`queued_load_deadline`]), so it ends the load
+    /// ([`expire_queued_load`]) should the load's caller not step it.
+    fn queued_load_began() {
+        crate::sched::wait::wake_all_registered(LOADER_FREE_KEY);
     }
 
     /// Blocks the caller until the loader is freed or `deadline_ns`; either way its START runs
@@ -1276,7 +1390,13 @@ mod kernel {
     }
 
     /// START_QUEUED: a ticket at once; the start itself as START makes it, without blocking.
+    /// #578 review F1: START's first checks ([`check_start`]) come before the ticket, so a
+    /// caller they refuse gets the refusal back at once and never holds a ticket.
     fn start_queued(frame: &mut SyscallContext, caller: u64) -> u64 {
+        let checked = match check_start(frame, caller) {
+            Ok(checked) => checked,
+            Err(status) => return status,
+        };
         // One load per caller: not beside a blocking START of its own (another thread's).
         let loading = with_loader(|pending, line| {
             pending
@@ -1284,7 +1404,7 @@ mod kernel {
                 .is_some_and(|pending| pending.owner == caller)
                 || line.holds(caller)
         });
-        let row = held_by(caller).map_or(0, |(_, app)| app_row(app));
+        let row = app_row(checked.app);
         let issued = if loading {
             Err(TicketError::Held)
         } else {
@@ -1299,7 +1419,7 @@ mod kernel {
                 return STATUS_EAGAIN;
             }
         };
-        let status = start(frame, caller, true);
+        let status = start_checked(frame, caller, &checked, true);
         if status != SPAWN_LOAD_PENDING {
             finish_ticket(caller, status, false);
         }
@@ -1416,6 +1536,11 @@ mod kernel {
     /// `start_package` does, without blocking: its answer ([`SPAWN_LOAD_PENDING`] while it
     /// waits, or once its load has begun) and whether places were given up. It does not drive
     /// the load: [`wake_line`] begins one this way for a caller that is not running.
+    ///
+    /// #578 review F4: each time it asks it makes the checks a blocking START makes when it
+    /// runs again from the top to ask, with the same refusals, audit records and log lines:
+    /// the caller may still pass on the grants it named, the child table has room, and the
+    /// storage service is there. A refused start gives up its place.
     fn take_turn(owner: u64, now: u64) -> (u64, bool) {
         let asked = with_tickets(|tickets| {
             let ticket = tickets.get_mut(owner)?;
@@ -1424,17 +1549,26 @@ mod kernel {
                 app_row(queued.app),
                 ticket.line_deadline,
                 ProgramName::new(queued.request.name()),
+                SpawnGrants::from_bits(queued.registers[4]).unwrap_or_default(),
             ))
         });
-        let load = asked.and_then(|(_, _, name)| {
+        let load = asked.and_then(|(_, _, name, _)| {
             load_deadline(Some(now)).and_then(|deadline| Load::new(name.as_bytes(), deadline))
         });
-        let (Some((row, line_deadline, _)), Some(load)) = (asked, load) else {
+        let (Some((row, line_deadline, name, requested)), Some(load)) = (asked, load) else {
             // Nothing to begin with: it gives up its place.
             let left = with_loader(|_, line| line.leave(owner));
             return (STATUS_ENOENT, left);
         };
+        let loading = with_pending(|pending| pending.as_ref().is_some_and(|p| p.owner == owner));
+        if !loading {
+            if let Err(status) = recheck_start(owner, requested, name.as_bytes()) {
+                let left = with_loader(|_, line| line.leave(owner));
+                return (status, left);
+            }
+        }
         let load_deadline_ns = load.deadline_ns();
+        let mut began = false;
         let answer = with_loader(|pending, line| {
             if pending
                 .as_ref()
@@ -1468,10 +1602,14 @@ mod kernel {
                         load,
                         queued: true,
                     });
+                    began = true;
                 }
             }
             answer
         });
+        if began {
+            queued_load_began();
+        }
         let status = match answer.turn {
             Turn::Begin => {
                 arm_ticket_timer(load_deadline_ns);
@@ -1562,8 +1700,19 @@ mod kernel {
 
     /// The one timeout (`sched::timeout`) that wakes pending queued starts at their next
     /// deadline: its handle and when it fires.
-    static TICKET_TIMER: GlobalCell<Option<(crate::sched::timeout::TimeoutHandle, u64)>> =
-        GlobalCell::new(None);
+    static TICKET_TIMER: GlobalCell<Option<TicketTimer>> = GlobalCell::new(None);
+
+    /// The armed ticket timer. `arming` is the context it was armed with, so a callback of an
+    /// earlier arming (taken due but not yet run when this one was armed) leaves it be.
+    #[derive(Clone, Copy)]
+    struct TicketTimer {
+        handle: crate::sched::timeout::TimeoutHandle,
+        at: u64,
+        arming: u64,
+    }
+
+    /// How many times the ticket timer has been armed: each arming's context.
+    static TICKET_TIMER_ARMINGS: GlobalCell<u64> = GlobalCell::new(0);
 
     /// Has the ticket timer fire by `deadline_ns`. Without a free timeout a pending start's
     /// deadline is still kept, at its caller's next step or anyone's next turn.
@@ -1572,18 +1721,34 @@ mod kernel {
         use crate::sched::wait::Deadline;
         let armed = without_interrupts(|| {
             let timer = unsafe { &mut *TICKET_TIMER.get() };
-            if let Some((handle, at)) = *timer {
-                if at <= deadline_ns {
+            if let Some(armed) = *timer {
+                if armed.at <= deadline_ns {
                     return true;
                 }
-                if rearm(handle, Deadline::MonotonicNs(deadline_ns)) == CancelOutcome::Cancelled {
-                    *timer = Some((handle, deadline_ns));
+                if rearm(armed.handle, Deadline::MonotonicNs(deadline_ns))
+                    == CancelOutcome::Cancelled
+                {
+                    *timer = Some(TicketTimer {
+                        at: deadline_ns,
+                        ..armed
+                    });
                     return true;
                 }
             }
-            match arm(Deadline::MonotonicNs(deadline_ns), ticket_timer_fired, 0) {
+            // #578 review F7: a new arming, which a callback of the one before cannot clear.
+            let armings = unsafe { &mut *TICKET_TIMER_ARMINGS.get() };
+            *armings = armings.wrapping_add(1);
+            match arm(
+                Deadline::MonotonicNs(deadline_ns),
+                ticket_timer_fired,
+                *armings,
+            ) {
                 Ok(handle) => {
-                    *timer = Some((handle, deadline_ns));
+                    *timer = Some(TicketTimer {
+                        handle,
+                        at: deadline_ns,
+                        arming: *armings,
+                    });
                     true
                 }
                 Err(_) => {
@@ -1599,14 +1764,20 @@ mod kernel {
         }
     }
 
-    /// The ticket timer fired (interrupt context: it only sets work-set bits): every pending
-    /// queued start steps, and each that is still pending arms it again for its own deadline.
-    fn ticket_timer_fired(_context: u64) {
-        unsafe { *TICKET_TIMER.get() = None };
+    /// The ticket timer fired (interrupt context: it only sets work-set bits and wakes
+    /// waiters): every pending queued start steps, and each that is still pending arms it
+    /// again for its own deadline. A blocking START waiting for the loader asks again too
+    /// (review F2), so a queued load past its deadline is ended by whoever runs first.
+    fn ticket_timer_fired(arming: u64) {
+        let timer = unsafe { &mut *TICKET_TIMER.get() };
+        if timer.is_some_and(|armed| armed.arming == arming) {
+            *timer = None;
+        }
         let wakes = unsafe { &*TICKETS.get() }.pending_wakes();
         for (binding, bit) in wakes.into_iter().flatten() {
             work_set::signal(binding, bit);
         }
+        crate::sched::wait::wake_all_registered(LOADER_FREE_KEY);
     }
 
     /// Cancels the ticket timer once no queued start is pending.
@@ -1615,8 +1786,8 @@ mod kernel {
             return;
         }
         let timer = without_interrupts(|| unsafe { (*TICKET_TIMER.get()).take() });
-        if let Some((handle, _)) = timer {
-            let _ = crate::sched::timeout::cancel(handle);
+        if let Some(armed) = timer {
+            let _ = crate::sched::timeout::cancel(armed.handle);
         }
     }
 
@@ -2053,6 +2224,467 @@ mod kernel {
         #[cfg(clean_slate_userspace_selftest = "m10-spawn")]
         if count > 0 {
             crate::selftest::m10_spawn::on_children_torn_down(parent, &pids[..count]);
+        }
+    }
+
+    /// #578 review: the kernel's own syscall 30 paths, run on the host. Each test runs on its
+    /// own thread, which has its own instance of every kernel table (`GlobalCell`); a test's
+    /// frames name its own buffers and it sets its own clock ([`now_ns`]).
+    #[cfg(test)]
+    pub(super) mod tests {
+        use super::*;
+        use crate::capability::audit::with_audit_log;
+        use crate::diagnostics::log::{capture_test_log, take_test_log};
+        use clean_slate_capability::{AuditEvent, ResourceRef, Rights};
+        use clean_slate_native_abi::spawn::SYSCALL_NR_SPAWN;
+        use clean_slate_native_abi::status::is_status;
+        use clean_slate_service_fixtures::OBJECT_SERVICE_ROLE_ID;
+        use std::string::String;
+        use std::vec::Vec;
+
+        std::thread_local! {
+            pub(in crate::service::native_spawn) static CLOCK: core::cell::Cell<Option<u64>> =
+                const { core::cell::Cell::new(None) };
+        }
+
+        const SHELL_ROW: u64 = 0x5301;
+        const OTHER_ROW: u64 = 0x5302;
+        /// An installable name that is not in the program table.
+        const NAME: &[u8] = b"notes";
+        const STORAGE: u64 = 900;
+        const T0: u64 = 1_000;
+
+        fn at(now: u64) {
+            CLOCK.with(|clock| clock.set(Some(now)));
+        }
+
+        fn storage_on() {
+            crate::capability::grant_root(
+                HolderId(STORAGE),
+                ResourceRef::object(OBJECT_SERVICE_ROLE_ID),
+                Rights::INSPECT,
+            )
+            .expect("storage role");
+        }
+
+        /// A running spawned program `pid` of manifest row `row`, holding `grants`.
+        fn child(pid: u64, row: u64, grants: SpawnGrants) {
+            with_children(|children| children.insert(1, pid, grants, child_app_for(row, 0x40)))
+                .expect("child table room");
+        }
+
+        fn spawner(pid: u64, row: u64) {
+            child(pid, row, SpawnGrants::SPAWN.union(SpawnGrants::CONSOLE));
+        }
+
+        fn frame(op: u64, rsi: u64, rdx: u64, r9: u64) -> SyscallContext {
+            SyscallContext {
+                rax: SYSCALL_NR_SPAWN,
+                rdx,
+                rbx: 0,
+                rbp: 0,
+                rsi,
+                rdi: op,
+                r8: 0,
+                r9,
+                r10: 0,
+                r12: 0,
+                r13: 0,
+                r14: 0,
+                r15: 0,
+                user_rip: 0x40_1000,
+                user_rflags: 0x202,
+                user_rsp: 0x7fff_0000,
+            }
+        }
+
+        /// START or START_QUEUED of `name` with grant bits `bits`, by `caller`.
+        fn start_call(caller: u64, op: u64, name: &[u8], bits: u64) -> u64 {
+            let mut frame = frame(op, name.as_ptr() as u64, name.len() as u64, bits);
+            dispatch(&mut frame, caller);
+            frame.rax
+        }
+
+        fn queue(caller: u64, name: &[u8]) -> u64 {
+            start_call(caller, SPAWN_OP_START_QUEUED, name, 0)
+        }
+
+        fn read_result(caller: u64, ticket: u64) -> u64 {
+            let mut frame = frame(SPAWN_OP_LOAD_RESULT, ticket, 0, 0);
+            dispatch(&mut frame, caller);
+            frame.rax
+        }
+
+        fn ticket_state(caller: u64, ticket: u64) -> Option<TicketState> {
+            with_tickets(|tickets| tickets.state(caller, ticket as u32).ok())
+        }
+
+        fn loading() -> Option<u64> {
+            with_pending(|pending| pending.as_ref().map(|pending| pending.owner))
+        }
+
+        fn load_deadline_now() -> u64 {
+            with_pending(|pending| pending.as_ref().map(|p| p.load.deadline_ns())).expect("load")
+        }
+
+        fn outstanding() -> u64 {
+            with_pending(|pending| pending.as_ref().and_then(|p| p.load.outstanding()))
+                .expect("a read in flight")
+        }
+
+        fn in_line(caller: u64) -> bool {
+            with_loader(|_, line| line.holds(caller))
+        }
+
+        fn timer() -> Option<TicketTimer> {
+            unsafe { *TICKET_TIMER.get() }
+        }
+
+        /// The read `id` of `caller`'s load is still queued for the storage service.
+        fn read_queued(caller: u64, id: u64) -> bool {
+            let mut out = [0u8; 8];
+            crate::capability::object::apps_read_poll(HolderId(caller), id, &mut out).is_ok()
+        }
+
+        /// One START or START_QUEUED, on a thread of its own (fresh kernel tables) after
+        /// `setup`: its answer, the audit records it made (time stamps cleared), its log, and
+        /// whether its caller then holds a ticket.
+        fn observe(
+            setup: fn(u64),
+            op: u64,
+            name: &'static [u8],
+            bits: u64,
+        ) -> (u64, Vec<AuditEvent>, String, bool) {
+            const CALLER: u64 = 70;
+            std::thread::spawn(move || {
+                at(T0);
+                storage_on();
+                setup(CALLER);
+                capture_test_log();
+                let first = with_audit_log(|log| log.next_sequence());
+                let status = start_call(CALLER, op, name, bits);
+                let mut out = [AuditEvent::EMPTY; 4];
+                let (count, _) = with_audit_log(|log| log.read_from(first, &mut out));
+                let records = out[..count]
+                    .iter()
+                    .map(|record| AuditEvent {
+                        timestamp_ns: 0,
+                        ..*record
+                    })
+                    .collect();
+                let held = with_tickets(|tickets| tickets.get_mut(CALLER).is_some());
+                (status, records, take_test_log(), held)
+            })
+            .join()
+            .expect("observed call")
+        }
+
+        /// F1: every refusal START makes before it touches the line, START_QUEUED makes the
+        /// same way (status, audit record, log line) and answers at once, with no ticket.
+        #[test]
+        fn a_refused_queued_start_answers_as_start_does_and_holds_no_ticket() {
+            fn none(_: u64) {}
+            fn grantless(pid: u64) {
+                child(pid, SHELL_ROW, SpawnGrants::CONSOLE);
+            }
+            fn spawns(pid: u64) {
+                child(pid, SHELL_ROW, SpawnGrants::SPAWN);
+            }
+            fn console_lines(pid: u64) {
+                child(
+                    pid,
+                    SHELL_ROW,
+                    SpawnGrants::SPAWN
+                        .union(SpawnGrants::CONSOLE_CLIENT)
+                        .union(SpawnGrants::CONSOLE_SESSION),
+                );
+            }
+            let both = SpawnGrants::CONSOLE_CLIENT
+                .union(SpawnGrants::CONSOLE_SESSION)
+                .bits();
+            /// A case: what it is, its caller, name, grant bits, status, audit records.
+            type Case = (&'static str, fn(u64), &'static [u8], u64, u64, usize);
+            let cases: [Case; 7] = [
+                ("unknown grant bit", spawns, NAME, 1 << 40, STATUS_EINVAL, 0),
+                ("empty name", spawns, b"", 0, STATUS_EINVAL, 0),
+                ("malformed name", spawns, b"no tes", 0, STATUS_EINVAL, 0),
+                ("no spawn grant", grantless, NAME, 0, STATUS_EACCES, 1),
+                ("not a spawned program", none, NAME, 0, STATUS_EACCES, 1),
+                (
+                    "grant not held",
+                    spawns,
+                    NAME,
+                    SpawnGrants::NETWORK_CLIENT.bits(),
+                    STATUS_EACCES,
+                    1,
+                ),
+                (
+                    "console client and session",
+                    console_lines,
+                    NAME,
+                    both,
+                    STATUS_EINVAL,
+                    0,
+                ),
+            ];
+            for (case, setup, name, bits, status, records) in cases {
+                let start = observe(setup, SPAWN_OP_START, name, bits);
+                let queued = observe(setup, SPAWN_OP_START_QUEUED, name, bits);
+                assert_eq!(start.0, status, "{case}: START");
+                assert_eq!(start.1.len(), records, "{case}: audit records");
+                assert_eq!(
+                    (queued.0, &queued.1, &queued.2),
+                    (start.0, &start.1, &start.2),
+                    "{case}: START_QUEUED as START"
+                );
+                assert!(!queued.3, "{case}: no ticket");
+                if status == STATUS_EACCES || case.starts_with("console") {
+                    assert!(start.2.contains("[SPWN] start refused"), "{case}: logged");
+                }
+            }
+        }
+
+        /// F1: four programs of the shell's row that may not spawn, each asking once with
+        /// garbage and never reading, leave the shell's row its tickets.
+        #[test]
+        fn refused_programs_of_a_row_leave_it_its_tickets() {
+            at(T0);
+            storage_on();
+            for pid in 30..30 + LOADER_ROW_MAX as u64 {
+                child(pid, SHELL_ROW, SpawnGrants::CONSOLE);
+                assert_eq!(queue(pid, b""), STATUS_EINVAL);
+                assert_eq!(queue(pid, NAME), STATUS_EACCES);
+                assert!(with_tickets(|tickets| tickets.get_mut(pid).is_none()));
+            }
+            spawner(40, SHELL_ROW);
+            let ticket = queue(40, NAME);
+            assert!(!is_status(ticket), "a ticket: {ticket:#x}");
+            assert_eq!(ticket_state(40, ticket), Some(TicketState::Pending));
+            assert_eq!(loading(), Some(40));
+        }
+
+        /// F1: eight callers of two rows and none that may not spawn leave the tickets usable.
+        #[test]
+        fn grantless_callers_leave_the_tickets_usable() {
+            at(T0);
+            storage_on();
+            for pid in 30..34 {
+                let row = if pid % 2 == 0 { SHELL_ROW } else { OTHER_ROW };
+                child(pid, row, SpawnGrants::CONSOLE);
+            }
+            // And four that are no spawned program at all.
+            for pid in 30..30 + MAX_TICKETS as u64 {
+                assert_eq!(queue(pid, NAME), STATUS_EACCES, "pid {pid}");
+            }
+            assert!(!with_tickets(|tickets| tickets.any_pending()));
+            spawner(40, OTHER_ROW);
+            let ticket = queue(40, NAME);
+            assert_eq!(ticket_state(40, ticket), Some(TicketState::Pending));
+        }
+
+        /// F1: a start that ended before START_QUEUED returned leaves its outcome unread with
+        /// its caller, holding no place and counting toward no bound.
+        #[test]
+        fn unread_outcomes_hold_no_place_and_no_share_of_the_row() {
+            at(T0);
+            // No storage service: each start ends at once (`STATUS_ENOENT`).
+            let mut tickets = Vec::new();
+            for pid in 30..30 + LOADER_ROW_MAX as u64 {
+                spawner(pid, SHELL_ROW);
+                let ticket = queue(pid, NAME);
+                assert_eq!(
+                    ticket_state(pid, ticket),
+                    Some(TicketState::Done(STATUS_ENOENT))
+                );
+                assert!(!in_line(pid));
+                tickets.push((pid, ticket));
+            }
+            storage_on();
+            spawner(40, SHELL_ROW);
+            let ticket = queue(40, NAME);
+            assert_eq!(ticket_state(40, ticket), Some(TicketState::Pending));
+            for (pid, ticket) in tickets {
+                assert_eq!(read_result(pid, ticket), STATUS_ENOENT);
+            }
+        }
+
+        /// A: a queued start whose load began and whose caller then never steps it. B: queued
+        /// behind it in line. Returns their tickets and A's read in flight.
+        fn a_loading_b_waiting() -> (u64, u64, u64) {
+            at(T0);
+            storage_on();
+            spawner(10, SHELL_ROW);
+            spawner(11, OTHER_ROW);
+            spawner(12, OTHER_ROW);
+            let a = queue(10, NAME);
+            assert_eq!(loading(), Some(10));
+            let read = outstanding();
+            assert!(read_queued(10, read));
+            let b = queue(11, NAME);
+            assert_eq!(ticket_state(11, b), Some(TicketState::Pending));
+            assert!(in_line(11), "B waits in line");
+            assert_eq!(read_result(11, b), SPAWN_LOAD_PENDING);
+            (a, b, read)
+        }
+
+        /// F5: a queued start waits in line behind another load; a third caller asking past
+        /// that load's deadline ends it (`expire_queued_load`), which frees the loader, and
+        /// `wake_line` begins the waiting start's load there and then.
+        #[test]
+        fn a_queued_start_waits_in_line_and_its_load_begins_when_the_one_ahead_expires() {
+            let (a, b, read) = a_loading_b_waiting();
+            let a_deadline = load_deadline_now();
+            // The ticket timer fires by the load's deadline.
+            assert!(timer().is_some_and(|timer| timer.at <= a_deadline));
+            at(a_deadline);
+            capture_test_log();
+            let c = queue(12, NAME);
+            assert_eq!(
+                ticket_state(10, a),
+                Some(TicketState::Done(STATUS_ETIMEDOUT)),
+                "ended by the third caller"
+            );
+            assert!(!read_queued(10, read), "its read withdrawn");
+            assert_eq!(loading(), Some(11), "B's load began in C's call");
+            assert!(!in_line(11));
+            assert!(with_tickets(|tickets| tickets
+                .get_mut(11)
+                .unwrap()
+                .request
+                .is_none()));
+            assert!(in_line(12) && ticket_state(12, c) == Some(TicketState::Pending));
+            assert!(take_test_log().contains("[SPWN] package load timed out parent=10"));
+            assert_eq!(read_result(10, a), STATUS_ETIMEDOUT);
+            // B steps its load: its first read goes out.
+            assert_eq!(read_result(11, b), SPAWN_LOAD_PENDING);
+            assert!(read_queued(11, outstanding()));
+        }
+
+        /// F2: a blocking START waiting for the loader is woken when a queued load begins, and
+        /// asks again with a deadline no later than that load's.
+        #[test]
+        fn a_blocked_start_is_woken_when_a_queued_load_begins() {
+            const WAITER: u64 = 13;
+            let (_, b, _) = a_loading_b_waiting();
+            let a_deadline = load_deadline_now();
+            // WAITER blocked behind B before B's load began.
+            crate::process::register_test_process(WAITER);
+            let generation = live_instance_generation(WAITER).expect("registered");
+            let turn = with_loader(|_, line| line.turn(WAITER, OTHER_ROW, T0 + 1, true));
+            assert!(matches!(turn.turn, Turn::Wait { .. }));
+            crate::sched::wait::register_waiter_for_tests(WAITER, generation, 3, LOADER_FREE_KEY);
+            at(a_deadline);
+            assert_eq!(read_result(11, b), SPAWN_LOAD_PENDING);
+            assert_eq!(loading(), Some(11));
+            assert_eq!(crate::sched::wait::waiters_of_for_tests(WAITER), 0, "woken");
+            let own = with_loader(|_, line| line.deadline_of(WAITER)).expect("its place");
+            assert!(queued_load_deadline(own) <= load_deadline_now());
+        }
+
+        /// F5: the ticket timer, armed for the earliest deadline, sets the pending starts going
+        /// and wakes blocked STARTs; F7: a firing taken before a new arming leaves it armed.
+        #[test]
+        fn the_ticket_timer_fires_by_the_load_deadline_and_a_stale_firing_keeps_a_new_arming() {
+            const WAITER: u64 = 13;
+            let _ = a_loading_b_waiting();
+            let armed = timer().expect("armed");
+            crate::process::register_test_process(WAITER);
+            let generation = live_instance_generation(WAITER).expect("registered");
+            crate::sched::wait::register_waiter_for_tests(WAITER, generation, 3, LOADER_FREE_KEY);
+            assert_eq!(crate::sched::timeout::expire_due(armed.at - 1), 0);
+            assert_eq!(crate::sched::timeout::expire_due(armed.at), 1);
+            assert!(timer().is_none());
+            assert_eq!(crate::sched::wait::waiters_of_for_tests(WAITER), 0);
+            // F7: an arming whose firing was taken but has not run yet ...
+            arm_ticket_timer(T0 + 500);
+            let stale = timer().expect("armed");
+            let _ = crate::sched::timeout::cancel(stale.handle);
+            // ... is replaced by a new one, which its late callback leaves be.
+            arm_ticket_timer(T0 + 400);
+            let fresh = timer().expect("armed again");
+            assert_ne!(fresh.arming, stale.arming);
+            ticket_timer_fired(stale.arming);
+            assert!(timer().is_some_and(|timer| timer.arming == fresh.arming));
+            ticket_timer_fired(fresh.arming);
+            assert!(timer().is_none());
+        }
+
+        /// F5: teardown through the kernel's own hook: a waiting start's ticket and place go; a
+        /// loading start's ticket and load go, its read is withdrawn, and with nothing pending
+        /// the timer is cancelled.
+        #[test]
+        fn teardown_withdraws_the_ticket_the_place_the_load_and_the_timer() {
+            let (_, _, read) = a_loading_b_waiting();
+            let mut allocator = test_allocator();
+            capture_test_log();
+            teardown_children_of(11, &mut allocator, 0);
+            assert!(with_tickets(|tickets| tickets.get_mut(11).is_none()));
+            assert!(!in_line(11));
+            assert_eq!(loading(), Some(10), "A's load goes on");
+            assert!(timer().is_some(), "A is still pending");
+            teardown_children_of(10, &mut allocator, 0);
+            assert!(with_tickets(|tickets| tickets.get_mut(10).is_none()));
+            assert_eq!(loading(), None);
+            assert!(!read_queued(10, read), "its read withdrawn");
+            assert!(timer().is_none());
+            assert_eq!(crate::sched::timeout::armed_count(), 0, "timer cancelled");
+            let log = take_test_log();
+            assert!(log.contains("[SPWN] queued start withdrawn parent=11"));
+            assert!(log.contains("[SPWN] queued start withdrawn parent=10"));
+            assert!(log.contains("[SPWN] package load abandoned parent=10"));
+        }
+
+        /// F4: a queued start's turn makes a blocking START's checks again: a caller that lost
+        /// its spawn grant while it waited is refused as START would refuse it, audited, and
+        /// gives up its place; one whose storage service went away gets `STATUS_ENOENT`.
+        #[test]
+        fn a_queued_start_is_checked_again_when_its_turn_comes() {
+            let (_, b, _) = a_loading_b_waiting();
+            let a_deadline = load_deadline_now();
+            // B ends as a spawned program while it waits: it holds the spawn grant no more.
+            let _ = with_children(|children| children.record_end(11, ChildStatus::Stopped));
+            capture_test_log();
+            let first = with_audit_log(|log| log.next_sequence());
+            at(a_deadline);
+            assert_eq!(read_result(11, b), STATUS_EACCES);
+            assert!(!in_line(11));
+            assert_eq!(loading(), None);
+            let mut out = [AuditEvent::EMPTY; 4];
+            let (count, _) = with_audit_log(|log| log.read_from(first, &mut out));
+            let refusals = out[..count]
+                .iter()
+                .filter(|record| record.actor == HolderId(11) || record.subject == HolderId(11))
+                .count();
+            assert_eq!(refusals, 1, "audited once");
+            assert!(take_test_log().contains("[SPWN] start refused parent=11"));
+
+            // The storage service goes away while C waits behind D's load.
+            spawner(14, SHELL_ROW);
+            let _d = queue(14, NAME);
+            assert_eq!(loading(), Some(14));
+            let d_deadline = load_deadline_now();
+            let c = queue(12, NAME);
+            assert!(in_line(12));
+            crate::capability::revoke_for_resource(ResourceRef::object(OBJECT_SERVICE_ROLE_ID));
+            at(d_deadline);
+            assert_eq!(read_result(12, c), STATUS_ENOENT);
+            assert!(!in_line(12));
+            assert_eq!(loading(), None);
+        }
+
+        fn test_allocator() -> PageAllocator {
+            use crate::boot::uefi::normalize_memory_map_boxed;
+            use uefi::mem::memory_map::{MemoryAttribute, MemoryDescriptor, MemoryType};
+
+            let descriptors = [MemoryDescriptor {
+                ty: MemoryType::CONVENTIONAL,
+                phys_start: 0x10_0000,
+                virt_start: 0,
+                page_count: 1,
+                att: MemoryAttribute::empty(),
+            }];
+            let map = normalize_memory_map_boxed(descriptors.iter(), &[]).expect("normalize map");
+            PageAllocator::new(&map).expect("allocator")
         }
     }
 }

@@ -55,13 +55,11 @@ impl FakeSpawn {
     }
 
     /// START_QUEUED, BIND_LOAD and LOAD_RESULT (#578): one queued start at a time; its
-    /// answer is what START gives once loads are not held.
+    /// answer is what START gives once loads are not held. As the kernel, START's first
+    /// checks (grant bits, argument block, delegation) answer START_QUEUED itself.
     fn queued_call(&mut self, args: [u64; 6]) -> u64 {
         match args[0] {
             SPAWN_OP_START_QUEUED => {
-                if self.queued.is_some() {
-                    return STATUS_EAGAIN;
-                }
                 if args[4] as usize > SPAWN_ARGV_MAX_BYTES {
                     return STATUS_EINVAL;
                 }
@@ -72,6 +70,12 @@ impl FakeSpawn {
                         std::slice::from_raw_parts(args[3] as *const u8, args[4] as usize),
                     )
                 };
+                if let Err(status) = self.check_start(block, args[5]) {
+                    return status;
+                }
+                if self.queued.is_some() {
+                    return STATUS_EAGAIN;
+                }
                 self.next_ticket += 1;
                 let answer = if self.hold_loads {
                     Err((name.to_vec(), block.to_vec(), args[5]))
@@ -177,17 +181,24 @@ impl FakeSpawn {
         self.start_named(name, block, args[5])
     }
 
-    fn start_named(&mut self, name: &[u8], block: &[u8], grants: u64) -> u64 {
-        let Some(grants) = SpawnGrants::from_bits(grants) else {
-            return STATUS_EINVAL;
-        };
+    /// START's checks before any lookup: grant bits, argument block, delegation (recorded).
+    fn check_start(&mut self, block: &[u8], grants: u64) -> Result<SpawnGrants, u64> {
+        let grants = SpawnGrants::from_bits(grants).ok_or(STATUS_EINVAL)?;
         if validate_argv(block).is_err() {
-            return STATUS_EINVAL;
+            return Err(STATUS_EINVAL);
         }
         if !self.held.contains(SpawnGrants::SPAWN) || !grants.missing_from(self.held).is_empty() {
             self.refusals.push(grants.missing_from(self.held));
-            return STATUS_EACCES;
+            return Err(STATUS_EACCES);
         }
+        Ok(grants)
+    }
+
+    fn start_named(&mut self, name: &[u8], block: &[u8], grants: u64) -> u64 {
+        let grants = match self.check_start(block, grants) {
+            Ok(grants) => grants,
+            Err(status) => return status,
+        };
         let Some(&(ref name, program)) = self
             .programs
             .iter()
