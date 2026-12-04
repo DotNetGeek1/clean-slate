@@ -37,7 +37,9 @@
 //! #504): a client asking again and again for the same row for the same reason holds one
 //! unread record whose count grows, and past its budget it pushes out only its own records.
 //! The client's answer is init's and does not change; a client cannot read the audit ring, so
-//! a refusal of an unlisted row stays indistinguishable to it from a name no row has.
+//! to a client with one request outstanding a refusal of an unlisted row is indistinguishable
+//! from a name no row has. A client pipelining requests can time init's report after the
+//! answer, which tells it only whether a reserved name is a real row (#596).
 //!
 //! A report the kernel accepts writes only this record: a serve check that passes records
 //! nothing (`record_port_decision` records an allowed serve decision only where asked to).
