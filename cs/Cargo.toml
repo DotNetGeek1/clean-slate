@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "#453 the `cs` tool: `cs new` writes a native app crate outside the workspace, `cs build` builds it with the sdk-build recipe, `cs doctor` checks the toolchain"
+description = "#453 the `cs` tool: `cs new` writes a native app crate outside the workspace, `cs build` builds it with the sdk-build recipe, `cs run` (#454) boots a guest with it, `cs doctor` checks the toolchain"
 
 [lib]
 path = "src/lib.rs"
@@ -16,6 +16,11 @@ path = "src/main.rs"
 [dependencies]
 clean-slate-native-abi = { path = "../native-abi" }
 clean-slate-sdk-build = { path = "../sdk-build" }
+# `cs run` (#454): the app's package, and the guest's data disk formatted as the storage
+# service formats one, with the package in home.
+clean-slate-package = { path = "../package", features = ["alloc"] }
+clean-slate-store = { path = "../store" }
+clean-slate-block = { path = "../block", features = ["alloc"] }
 
 [lints]
 workspace = true
