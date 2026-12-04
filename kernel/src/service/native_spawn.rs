@@ -980,36 +980,54 @@ mod kernel {
     /// place in the line is given up while it is free.
     const LOADER_FREE_KEY: crate::sched::wait::WaitKey = crate::sched::wait::WaitKey(0x4A << 56);
 
-    /// Wakes the line to ask again, when the loader is free and someone waits. #578: when the
-    /// first in line is a queued start, its load begins here at once (its caller is woken to
-    /// step it), so a queued start never holds the line up while its caller is busy; one
-    /// whose place has run out ends, and the next in line is looked at.
+    /// Wakes the line to ask again, when the loader is free and someone waits.
+    ///
+    /// #578 review round 2 (H1): this runs wherever a load ends or a place is given up,
+    /// teardown inside a controller method included (#521), so it takes nothing a caller's
+    /// turn needs: not the controller (`held_by`), and no turn. When the first in line is a
+    /// queued start, its turn is kept for it ([`keep_turn`]) and its caller is woken to take
+    /// it, with the checks a turn makes ([`take_turn`]), in its own LOAD_RESULT.
     fn wake_line() {
-        for _ in 0..=LOADER_QUEUE_MAX {
-            let first = with_loader(|pending, line| {
-                if pending.is_none() {
-                    line.first()
-                } else {
-                    None
-                }
-            });
-            let Some(first) = first else {
-                return;
-            };
-            if !with_tickets(|tickets| tickets.pending_of(first)) {
-                crate::sched::wait::wake_all_registered(LOADER_FREE_KEY);
-                return;
-            }
-            let Some(now) = now_ns() else {
-                return;
-            };
-            let (status, _) = take_turn(first, now);
-            if status == SPAWN_LOAD_PENDING {
-                signal_ticket(first);
+        let first = with_loader(|pending, line| {
+            if pending.is_none() {
+                line.first()
             } else {
-                finish_ticket(first, status, true);
+                None
             }
+        });
+        let Some(first) = first else {
+            return;
+        };
+        if with_tickets(|tickets| tickets.pending_of(first)) {
+            keep_turn(first);
+            signal_ticket(first);
         }
+        // A blocking START asks again: its own turn, or to block no later than the kept one's
+        // place turns stale.
+        crate::sched::wait::wake_all_registered(LOADER_FREE_KEY);
+    }
+
+    /// The loader is free and `owner`'s queued start is first in line: its place ends within a
+    /// load's time (`LOAD_TIMEOUT_NS`), the most a load whose caller does not step it holds
+    /// the loader. Should its caller not take the turn by then, the next caller to ask once
+    /// the place is stale (`LOADER_STALE_NS` on) takes the place away; the ticket timer wakes
+    /// the waiting callers for that, and the owner's late step answers `STATUS_ETIMEDOUT`.
+    fn keep_turn(owner: u64) {
+        use crate::service::package_launch::{LOADER_STALE_NS, LOAD_TIMEOUT_NS};
+        let Some(now) = now_ns() else {
+            return;
+        };
+        let Some(deadline) =
+            with_loader(|_, line| line.end_place_by(owner, now.saturating_add(LOAD_TIMEOUT_NS)))
+        else {
+            return;
+        };
+        with_tickets(|tickets| {
+            if let Some(ticket) = tickets.get_mut(owner) {
+                ticket.line_deadline = Some(deadline);
+            }
+        });
+        arm_ticket_timer(deadline.saturating_add(LOADER_STALE_NS));
     }
 
     /// `caller` gives up its place in the line, if it has one.
@@ -1367,9 +1385,10 @@ mod kernel {
     // caller. Each step that would block answers `SPAWN_LOAD_PENDING`; the caller takes the
     // next step with LOAD_RESULT when its bound work-set bit says one may be due. That bit is
     // set when the load's read completes or the storage service goes away
-    // ([`on_loader_request_done`]), when its load begins ([`wake_line`], which also begins a
-    // queued start first in line at once), and at its next deadline ([`arm_ticket_timer`]).
-    // The child is started in its caller's own LOAD_RESULT, so a caller torn down while its
+    // ([`on_loader_request_done`]), when its turn comes ([`wake_line`], which keeps the turn for
+    // it: [`keep_turn`]), and at its next deadline ([`arm_ticket_timer`]). Its turn, with the
+    // checks a turn makes ([`take_turn`]), its load and the child's start all run in its
+    // caller's own calls, never in another process's context (round 2 H1), so a caller torn down while its
     // start is queued leaves no half-started process: its ticket, place and load go with it
     // ([`withdraw_ticket_of`], [`abandon_load_of`]). A load nobody steps past its deadline is
     // ended by whoever next asks for the loader ([`expire_queued_load`]).
@@ -1535,7 +1554,8 @@ mod kernel {
     /// A pending queued start that is not loading asks for the loader at `now`, as START's
     /// `start_package` does, without blocking: its answer ([`SPAWN_LOAD_PENDING`] while it
     /// waits, or once its load has begun) and whether places were given up. It does not drive
-    /// the load: [`wake_line`] begins one this way for a caller that is not running.
+    /// the load. Only the owner's own call runs it (round 2 H1: [`recheck_start`] reads the
+    /// controller, which a teardown that reaches [`wake_line`] may hold).
     ///
     /// #578 review F4: each time it asks it makes the checks a blocking START makes when it
     /// runs again from the top to ask, with the same refusals, audit records and log lines:
@@ -2529,7 +2549,8 @@ mod kernel {
 
         /// F5: a queued start waits in line behind another load; a third caller asking past
         /// that load's deadline ends it (`expire_queued_load`), which frees the loader, and
-        /// `wake_line` begins the waiting start's load there and then.
+        /// `wake_line` keeps the turn for the waiting start (round 2 H1), whose own LOAD_RESULT
+        /// begins its load.
         #[test]
         fn a_queued_start_waits_in_line_and_its_load_begins_when_the_one_ahead_expires() {
             let (a, b, read) = a_loading_b_waiting();
@@ -2545,18 +2566,23 @@ mod kernel {
                 "ended by the third caller"
             );
             assert!(!read_queued(10, read), "its read withdrawn");
-            assert_eq!(loading(), Some(11), "B's load began in C's call");
+            assert_eq!(loading(), None, "the loader is free, kept for B");
+            assert_eq!(with_loader(|_, line| line.first()), Some(11));
+            assert!(in_line(12) && ticket_state(12, c) == Some(TicketState::Pending));
+            assert!(take_test_log().contains("[SPWN] package load timed out parent=10"));
+            assert_eq!(read_result(10, a), STATUS_ETIMEDOUT);
+            // C asking again does not take B's turn.
+            assert_eq!(read_result(12, c), SPAWN_LOAD_PENDING);
+            assert_eq!(loading(), None);
+            // B takes its turn: its load begins and its first read goes out.
+            assert_eq!(read_result(11, b), SPAWN_LOAD_PENDING);
+            assert_eq!(loading(), Some(11), "B's load began in B's call");
             assert!(!in_line(11));
             assert!(with_tickets(|tickets| tickets
                 .get_mut(11)
                 .unwrap()
                 .request
                 .is_none()));
-            assert!(in_line(12) && ticket_state(12, c) == Some(TicketState::Pending));
-            assert!(take_test_log().contains("[SPWN] package load timed out parent=10"));
-            assert_eq!(read_result(10, a), STATUS_ETIMEDOUT);
-            // B steps its load: its first read goes out.
-            assert_eq!(read_result(11, b), SPAWN_LOAD_PENDING);
             assert!(read_queued(11, outstanding()));
         }
 
@@ -2607,6 +2633,66 @@ mod kernel {
             assert!(timer().is_some_and(|timer| timer.arming == fresh.arming));
             ticket_timer_fired(fresh.arming);
             assert!(timer().is_none());
+        }
+
+        /// Round 2 H1 (#521): a controller method that tears down the loader's holder reaches
+        /// `wake_line` with the controller held. With a queued start first in line, nothing
+        /// there may take the controller: the turn is kept for its owner, who takes it (and the
+        /// F4 checks) in its own LOAD_RESULT. Here the owner lost the spawn grant meanwhile, so
+        /// what it holds now is read from the controller, in its own call.
+        #[test]
+        fn teardown_inside_a_controller_method_leaves_the_turn_to_its_owner() {
+            let (_, b, _) = a_loading_b_waiting();
+            // B is no longer a spawned program: what it holds is its row's, from the controller.
+            let _ = with_children(|children| children.record_end(11, ChildStatus::Stopped));
+            let mut allocator = test_allocator();
+            {
+                let _held = crate::service::control::hold_controller_for_tests();
+                teardown_children_of(10, &mut allocator, 0);
+            }
+            assert_eq!(loading(), None);
+            assert!(in_line(11), "B keeps its place");
+            assert_eq!(ticket_state(11, b), Some(TicketState::Pending));
+            let kept = with_loader(|_, line| line.deadline_of(11)).expect("its place");
+            assert!(kept <= T0 + crate::service::package_launch::LOAD_TIMEOUT_NS);
+            capture_test_log();
+            let first = with_audit_log(|log| log.next_sequence());
+            assert_eq!(read_result(11, b), STATUS_EACCES);
+            let mut out = [AuditEvent::EMPTY; 4];
+            let (count, _) = with_audit_log(|log| log.read_from(first, &mut out));
+            let refusals = out[..count]
+                .iter()
+                .filter(|record| record.actor == HolderId(11) || record.subject == HolderId(11))
+                .count();
+            assert_eq!(refusals, 1, "audited once");
+            assert!(take_test_log().contains("[SPWN] start refused parent=11"));
+            assert!(!in_line(11));
+            assert_eq!(loading(), None);
+        }
+
+        /// Round 2 H1: a turn kept for an owner that does not take it holds the loader no
+        /// longer than a load's time; past that and `LOADER_STALE_NS`, the next caller to ask
+        /// takes the place away and begins, and the owner's late step times out.
+        #[test]
+        fn a_turn_its_owner_does_not_take_is_given_up_by_its_deadline() {
+            let (_, b, _) = a_loading_b_waiting();
+            let a_deadline = load_deadline_now();
+            at(a_deadline);
+            let c = queue(12, NAME);
+            assert_eq!(loading(), None, "A ended; B's turn is kept for B");
+            let kept = with_loader(|_, line| line.deadline_of(11)).expect("B's place");
+            assert!(kept <= a_deadline + crate::service::package_launch::LOAD_TIMEOUT_NS);
+            assert!(in_line(12));
+            let stale = kept + crate::service::package_launch::LOADER_STALE_NS;
+            assert!(
+                timer().is_some_and(|timer| timer.at <= stale),
+                "woken to clear it"
+            );
+            at(stale);
+            assert_eq!(read_result(12, c), SPAWN_LOAD_PENDING);
+            assert_eq!(loading(), Some(12), "C begins past B's kept turn");
+            assert!(!in_line(11));
+            assert_eq!(read_result(11, b), STATUS_ETIMEDOUT);
         }
 
         /// F5: teardown through the kernel's own hook: a waiting start's ticket and place go; a

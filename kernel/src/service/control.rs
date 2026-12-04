@@ -2119,6 +2119,14 @@ mod held {
     }
 }
 
+/// What a controller method that calls out holds while it runs (#521), for other modules' host
+/// tests of paths a controller method reaches.
+#[cfg(test)]
+#[cfg_attr(not(clean_slate_native_spawn), allow(dead_code))]
+pub(crate) fn hold_controller_for_tests() -> impl Drop {
+    held::Held::enter()
+}
+
 #[cfg(not(any(test, feature = "system-test-hooks")))]
 mod held {
     pub(super) struct Held;

@@ -588,6 +588,16 @@ impl LoaderQueue {
         (self.len > 0).then(|| self.waiting[0].caller)
     }
 
+    /// #578: `caller`'s place ends by `deadline_ns` at the latest; its deadline now, if it holds
+    /// one. A place only ever ends sooner, so the places behind it stay as far apart as
+    /// [`Self::turn`] put them.
+    pub(crate) fn end_place_by(&mut self, caller: u64, deadline_ns: u64) -> Option<u64> {
+        let index = self.position(caller)?;
+        let waiter = &mut self.waiting[index];
+        waiter.deadline_ns = waiter.deadline_ns.min(deadline_ns);
+        Some(waiter.deadline_ns)
+    }
+
     /// The deadline of `caller`'s place, if it holds one (#578: a queued start keeps it, so a
     /// place taken away as stale is not given a new one).
     pub(crate) fn deadline_of(&self, caller: u64) -> Option<u64> {

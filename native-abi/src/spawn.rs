@@ -81,7 +81,10 @@
 //! `STATUS_EACCES` for its grants. Each time a queued start asks for the loader, the kernel checks
 //! again what a waiting START checks when it asks again (the caller may still pass on the
 //! grants it named, the child table has room, the storage service is there) and refuses it the
-//! same way. A ticket whose outcome is known but unread holds no place in the line and counts
+//! same way. A queued start's load begins only in its caller's own LOAD_RESULT: when the loader
+//! frees with it first in line, the kernel keeps the turn for it for at most 10 s and sets its
+//! bit, and a turn not taken by then is given up (`STATUS_ETIMEDOUT`). A ticket whose outcome is
+//! known but unread holds no place in the line and counts
 //! toward neither bound; it is released when read or when its caller ends.
 //!
 //! BIND_LOAD returns 0. LOAD_RESULT and BIND_LOAD return `STATUS_EBADF` for a ticket that is not
