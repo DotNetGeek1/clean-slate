@@ -14,12 +14,11 @@
 
 extern crate alloc;
 
-use alloc::collections::VecDeque;
 use core::alloc::Layout;
 use core::ptr::addr_of_mut;
 
 use clean_slate_file_picker::files::RuntimeFiles;
-use clean_slate_file_picker::session::{buffer_layout, BUFFER_COUNT};
+use clean_slate_file_picker::session::{buffer_layout, HeldEvents, BUFFER_COUNT};
 use clean_slate_file_picker::{diag, ExitReason, Host, HostError, Outcome, Session};
 use clean_slate_graphics::protocol::{Event, Request};
 use clean_slate_native_abi::desktop::{ConsoleLine, DesktopLaunchPage};
@@ -42,8 +41,8 @@ static mut SESSION: Session = Session::new(0, QualityTier::Q1);
 type Client = CompositorClient<Kernel, BUFFER_COUNT>;
 
 /// The compositor client, and the events read while the session waited on another service
-/// (#459), in order, for the event loop.
-struct ClientHost<'a>(&'a mut Client, &'a mut VecDeque<Event>);
+/// (#459), for the event loop.
+struct ClientHost<'a>(&'a mut Client, &'a mut HeldEvents);
 
 impl Host for ClientHost<'_> {
     fn send(&mut self, request: &Request, transfer: Option<usize>) -> Result<(), HostError> {
@@ -54,16 +53,15 @@ impl Host for ClientHost<'_> {
         self.0.pixels(slot)
     }
 
-    /// Reads everything queued, so the compositor's queue for the picker never fills while it
-    /// waits for init. Pointer motion in a row is kept as its last one, so a wait of any length
-    /// keeps a few events, not one per move.
+    /// Reads what is queued, so the compositor's queue for the picker does not fill while it
+    /// waits for init; input read now is dropped (see [`HeldEvents`]). Once the held events
+    /// are full it stops reading, and the compositor's own queue holds the rest.
     fn hold_events(&mut self) {
-        while let Ok(event) = self.0.next_event(Wait::No) {
-            let motion = matches!(event, Event::PointerMotion { .. });
-            if motion && matches!(self.1.back(), Some(Event::PointerMotion { .. })) {
-                self.1.pop_back();
+        while !self.1.is_full() {
+            match self.0.next_event(Wait::No) {
+                Ok(event) => self.1.hold(event),
+                Err(_) => break,
             }
-            self.1.push_back(event);
         }
     }
 }
@@ -78,11 +76,11 @@ fn console(boot: &DesktopLaunchPage, line: &ConsoleLine) {
 /// the service to stop (#374).
 fn next_event(
     client: &mut Client,
-    held: &mut VecDeque<Event>,
+    held: &mut HeldEvents,
     work_set: Option<WorkSet>,
     stop: &process::StopNotice,
 ) -> Result<Event, Outcome> {
-    if let Some(event) = held.pop_front() {
+    if let Some(event) = held.pop() {
         return Ok(event);
     }
     let failed = |error| Outcome::Exit(ExitReason::HostFailed(error));
@@ -128,7 +126,7 @@ fn run(boot: &DesktopLaunchPage, session: &mut Session, home: (u64, u64)) -> Out
         None => process::StopNotice::NONE,
     };
     let mut files = RuntimeFiles::new(Kernel, home.0, home.1);
-    let mut held = VecDeque::new();
+    let mut held = HeldEvents::new();
     let mut outcome = session.start(&mut ClientHost(&mut client, &mut held));
     while outcome == Outcome::Continue {
         let event = match next_event(&mut client, &mut held, work_set, &stop) {

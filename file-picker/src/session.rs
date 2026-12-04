@@ -14,6 +14,7 @@
 //! The window is only ever shown while a pick is open. The picker answers `PickerBegin` only;
 //! it has no way to act for an app that did not ask through the compositor.
 
+use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
 use clean_slate_graphics::geometry::{Rect, Scale120};
@@ -44,6 +45,104 @@ pub const BUFFER_COUNT: usize = 2;
 /// the person pressing Enter or double-clicking when it asks for a picker cannot turn that
 /// input into a pick. Escape, Cancel and the close control work at once (they give nothing).
 pub const ARM_DELAY_NS: u64 = 500_000_000;
+
+/// Most compositor events the picker keeps while it waits on init (#459): the compositor's own
+/// queue size for a client.
+pub const HELD_EVENTS_MAX: usize = 64;
+
+/// Compositor events read while the session waited on another service (#459), for the event
+/// loop afterwards, in order.
+///
+/// Input is dropped: keys, key repeats, text, preedit, pointer buttons and the wheel arrived
+/// while the window said "Opening the file in Documents...", so none of it may act on whatever
+/// the window shows next (after a refusal, the file list: a replayed Enter would pick for the
+/// app that asked). Pointer position, focus and every other event are kept, collapsed to the
+/// state they leave: a run of pointer events keeps its last motion, and its last enter before
+/// it, or only its last leave; a run of focus changes keeps its last.
+///
+/// At most [`HELD_EVENTS_MAX`] are kept: once full, the caller stops reading
+/// ([`Self::is_full`]) and the compositor's own queue holds the rest, and the compositor
+/// disconnects the picker only once that queue is full too. With input dropped and pointer and
+/// focus runs collapsed, an entry is added only when the kind of event changes between a
+/// pointer run, a focus change and anything else (a frame, a configure): filling 64 takes
+/// some 32 focus changes, each needing a click elsewhere, within the wait of at most 5 s. No
+/// person does that while waiting for a window; if it happens, the disconnect is the
+/// compositor's rule for any client that stops reading.
+#[derive(Default)]
+pub struct HeldEvents(VecDeque<Event>);
+
+impl HeldEvents {
+    pub const fn new() -> Self {
+        Self(VecDeque::new())
+    }
+
+    /// No room for another event: stop reading the compositor.
+    pub fn is_full(&self) -> bool {
+        self.0.len() >= HELD_EVENTS_MAX
+    }
+
+    /// Keeps `event` unless it is input; call only while not [`Self::is_full`].
+    pub fn hold(&mut self, event: Event) {
+        if is_input(&event) || self.is_full() {
+            return;
+        }
+        match event {
+            // Where the pointer is now: an enter or a leave ends the run before it.
+            Event::PointerEnter { .. } | Event::PointerLeave { .. } => {
+                while self.0.back().is_some_and(is_pointer) {
+                    self.0.pop_back();
+                }
+            }
+            Event::PointerMotion { .. } => {
+                if matches!(self.0.back(), Some(Event::PointerMotion { .. })) {
+                    self.0.pop_back();
+                }
+            }
+            Event::KeyboardFocus { .. } => {
+                if matches!(self.0.back(), Some(Event::KeyboardFocus { .. })) {
+                    self.0.pop_back();
+                }
+            }
+            _ => {}
+        }
+        self.0.push_back(event);
+    }
+
+    /// The oldest event kept.
+    pub fn pop(&mut self) -> Option<Event> {
+        self.0.pop_front()
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// The pointer entering, moving over or leaving the window.
+fn is_pointer(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::PointerEnter { .. } | Event::PointerMotion { .. } | Event::PointerLeave { .. }
+    )
+}
+
+/// A key, text, a pointer button or the wheel: what a person does to act, as opposed to where
+/// the pointer is or what has focus.
+fn is_input(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Key { .. }
+            | Event::KeyRepeat { .. }
+            | Event::Text { .. }
+            | Event::Preedit { .. }
+            | Event::PointerButton { .. }
+            | Event::PointerAxis { .. }
+    )
+}
 
 /// Host failure: the runtime's error.
 pub use clean_slate_runtime::Error as HostError;
@@ -447,7 +546,11 @@ impl Session {
                     let chosen = self.picker.pick_name();
                     let len = chosen.len().min(name.len());
                     name[..len].copy_from_slice(&chosen[..len]);
-                    match files.open_with(folder, &name[..len], &mut || host.hold_events()) {
+                    let answer = files.open_with(folder, &name[..len], &mut || host.hold_events());
+                    // Whatever arrived up to init's answer arrived while the window said it
+                    // was opening the file: read it now, so its input is dropped too.
+                    host.hold_events();
+                    match answer {
                         Ok(StartResult::Started) => {
                             // The app that asked is told the pick was cancelled.
                             let finish = self.picker.handed();
@@ -704,6 +807,9 @@ mod tests {
         pixels: [Vec<u8>; BUFFER_COUNT],
         /// How often the session read the compositor while it waited on something else.
         held: usize,
+        /// What the compositor sends while the session waits, and what it kept of it.
+        incoming: Vec<Event>,
+        queue: HeldEvents,
     }
 
     impl Host for Recorder {
@@ -721,6 +827,9 @@ mod tests {
 
         fn hold_events(&mut self) {
             self.held += 1;
+            while !self.queue.is_full() && !self.incoming.is_empty() {
+                self.queue.hold(self.incoming.remove(0));
+            }
         }
     }
 
@@ -931,8 +1040,8 @@ mod tests {
         rig.key(KEY_DOWN, KeyState::Pressed, ARMED + 1);
         rig.click_at(layout.open_with, ARMED + 2);
         assert_eq!(rig.store.opened, [(HOME, b"notes.txt".to_vec())]);
-        // L5: while init answered, the compositor was still read.
-        assert_eq!(rig.host.held, 1);
+        // L5: while init answered, the compositor was still read, and once more after.
+        assert_eq!(rig.host.held, 2);
         assert_eq!(rig.picks(), 0, "the app that asked is handed nothing");
         assert!(rig.host.sent.contains(&Request::PickerDone {
             outcome: PickOutcome::Cancelled
@@ -971,6 +1080,136 @@ mod tests {
         // Choosing again still works: Enter picks the file for the app that asked.
         rig.key(KEY_ENTER, KeyState::Pressed, ARMED + 2);
         assert_eq!(rig.picks(), 1);
+    }
+
+    /// N3b: Enter and a click while the window says it is opening the file in Documents are
+    /// dropped, so after `AlreadyRunning` nothing is picked for the app that asked and the
+    /// window stays open; pointer and focus events are replayed, and focus regained then arms
+    /// input only 500 ms later.
+    #[test]
+    fn input_while_handing_over_is_dropped_and_arming_still_holds() {
+        let mut rig = shown(PickMode::Open);
+        let layout = picker::layout(rig.session.style, PICKER_SIZE, picker::PickerKind::Open);
+        rig.key(KEY_DOWN, KeyState::Pressed, ARMED);
+        rig.store.open_answer = Some(StartResult::AlreadyRunning);
+        let mods = Modifiers::from_bits(0).unwrap();
+        let (x, y) = (Fixed24_8(4 << 8), Fixed24_8(4 << 8));
+        let surface = SurfaceId(id(SURFACE));
+        rig.host.incoming = vec![
+            Event::Key {
+                serial: Serial(9),
+                time_ns: ARMED + 2,
+                usage: KEY_ENTER,
+                state: KeyState::Pressed,
+                modifiers: mods,
+            },
+            Event::PointerMotion {
+                time_ns: ARMED + 2,
+                x,
+                y,
+            },
+            Event::PointerButton {
+                serial: Serial(10),
+                time_ns: ARMED + 2,
+                button: PointerButton::Left,
+                state: KeyState::Pressed,
+            },
+            Event::PointerMotion {
+                time_ns: ARMED + 3,
+                x,
+                y,
+            },
+            Event::PointerButton {
+                serial: Serial(10),
+                time_ns: ARMED + 3,
+                button: PointerButton::Left,
+                state: KeyState::Released,
+            },
+            Event::KeyboardFocus { surface: None },
+            Event::KeyboardFocus {
+                surface: Some(surface),
+            },
+        ];
+        rig.click_at(layout.open_with, ARMED + 1);
+        assert_eq!(
+            rig.session.take_note(),
+            Note::OpenedWith(StartResult::AlreadyRunning)
+        );
+        // Kept: one motion (the button between two motions was dropped, so they ran together)
+        // and the last focus change.
+        assert_eq!(rig.host.queue.len(), 2);
+        let replay_at = ARMED + 4;
+        while let Some(event) = rig.host.queue.pop() {
+            assert!(!is_input(&event), "{event:?}");
+            rig.send(event, replay_at);
+        }
+        assert_eq!(rig.picks(), 0, "nothing picked for the app that asked");
+        assert!(rig.session.is_shown());
+        assert!(!rig
+            .host
+            .sent
+            .iter()
+            .any(|r| matches!(r, Request::PickerDone { .. })));
+        // Focus came back at the replay: Enter counts only 500 ms after it.
+        rig.key(KEY_ENTER, KeyState::Pressed, replay_at + 1);
+        assert_eq!(rig.picks(), 0);
+        rig.key(KEY_ENTER, KeyState::Pressed, replay_at + ARM_DELAY_NS);
+        assert_eq!(rig.picks(), 1);
+    }
+
+    /// N3a: the held events stop at [`HELD_EVENTS_MAX`]; input never counts toward it.
+    #[test]
+    fn the_held_events_are_capped_and_input_takes_no_room() {
+        let mut held = HeldEvents::new();
+        let surface = SurfaceId(id(SURFACE));
+        let mods = Modifiers::from_bits(0).unwrap();
+        for n in 0..1000u64 {
+            held.hold(Event::Key {
+                serial: Serial(1),
+                time_ns: n,
+                usage: KEY_ENTER,
+                state: KeyState::Pressed,
+                modifiers: mods,
+            });
+            held.hold(Event::PointerMotion {
+                time_ns: n,
+                x: Fixed24_8(0),
+                y: Fixed24_8(0),
+            });
+        }
+        assert_eq!(
+            held.len(),
+            1,
+            "a run of motion keeps its last; keys are dropped"
+        );
+        // The pointer crossing the window's edge again and again: one entry, where it ended.
+        let (x, y) = (Fixed24_8(0), Fixed24_8(0));
+        for n in 0..1000u64 {
+            held.hold(Event::PointerEnter {
+                serial: Serial(2),
+                surface,
+                x,
+                y,
+            });
+            held.hold(Event::PointerMotion { time_ns: n, x, y });
+            held.hold(Event::PointerLeave {
+                serial: Serial(2),
+                surface,
+            });
+        }
+        assert_eq!(held.len(), 1);
+        assert!(matches!(held.pop(), Some(Event::PointerLeave { .. })));
+        // Focus moving away and back between pointer moves adds entries: the cap holds.
+        let mut n = 0u64;
+        while !held.is_full() {
+            held.hold(Event::KeyboardFocus { surface: None });
+            held.hold(Event::PointerMotion { time_ns: n, x, y });
+            n += 1;
+        }
+        assert_eq!(held.len(), HELD_EVENTS_MAX);
+        held.hold(Event::KeyboardFocus { surface: None });
+        assert_eq!(held.len(), HELD_EVENTS_MAX, "full: nothing more is kept");
+        assert!(matches!(held.pop(), Some(Event::KeyboardFocus { .. })));
     }
 
     /// #459: saving has no open-with button.
