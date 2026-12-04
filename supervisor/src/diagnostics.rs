@@ -32,6 +32,19 @@ pub fn format_restart_line<W: Write>(
     )
 }
 
+/// #575: the kernel refused attempt `attempt` of `service`'s restart.
+pub fn format_restart_failed_line<W: Write>(
+    out: &mut W,
+    service: ServiceId,
+    attempt: u32,
+) -> core::fmt::Result {
+    writeln!(
+        out,
+        "[SUP ] restart failed service={} attempt={}",
+        service.0, attempt
+    )
+}
+
 pub fn format_restarted_line<W: Write>(
     out: &mut W,
     service: ServiceId,
