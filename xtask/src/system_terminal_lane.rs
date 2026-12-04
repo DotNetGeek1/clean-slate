@@ -33,6 +33,7 @@ use std::time::Duration;
 use clean_slate_graphics::{Point, Rect, Size};
 use clean_slate_ui::QualityTier;
 
+use crate::guest_reboot::KERNEL_BOOT_BANNER;
 use crate::m10_desktop_lane::motion_chunks;
 use crate::m10_desktop_visual::{
     center, cursor, rail_item, region_changed, sized_window_origin, OUTPUT,
@@ -651,18 +652,112 @@ fn check_app_console_reopened(segment: &str, app_pid: u64, console_pid: u64) -> 
     Ok(())
 }
 
-/// Where the compositor last put a new window's content, from its `[WIN ] created` line.
-pub(crate) fn created_origin(segment: &str) -> Option<Point> {
-    let complete = segment.rfind('\n').map_or("", |end| &segment[..=end]);
-    lines(complete)
+/// The newline-terminated lines of `segment`: a line still arriving does not count.
+pub(crate) fn whole_lines(segment: &str) -> impl Iterator<Item = &str> {
+    let end = segment.rfind('\n').map_or(0, |at| at + 1);
+    lines(&segment[..end])
+}
+
+/// The default desktop's windows at boot: the terminal's and the playground's. Init's settled
+/// line does not wait for them: each app reports ready before its window maps, and on a slow
+/// guest the playground's window has mapped after a Documents started later (CI run
+/// 47385796117, #459). Every lane that reads a window position boots this desktop (none boots
+/// `q1-bare`, whose one boot window is the playground's).
+pub(crate) const DESKTOP_BOOT_WINDOWS: u64 = 2;
+
+/// Where the compositor put the window of the process that the line containing `after` names:
+/// the first `[WIN ] created x= y= windows=N` after that line (whole lines only) with `N` above
+/// `existing`, the windows already there before the process could create one. Neither the
+/// first window created after the line nor the last one is enough: a window another app
+/// creates late (the terminal's or the playground's, on a slow guest) can map in between, and
+/// its origin is not the process's. Its count is `existing` or less, since the lane waited for
+/// it ([`wait_boot_windows`]) before starting the process. A window that closes in between
+/// lowers the count, so `existing` leaves it out: a terminal restarted after its fault counts
+/// the windows other than its old one.
+pub(crate) fn window_created_after(segment: &str, after: &str, existing: u64) -> Option<Point> {
+    let at = segment.find(after)?;
+    whole_lines(&segment[at..])
         .filter_map(|line| line.find("[WIN ] created ").map(|at| &line[at..]))
-        .filter_map(|line| {
+        .find_map(|line| {
+            if number(line, "windows").ok()? <= existing {
+                return None;
+            }
             Some(Point {
                 x: number(line, "x").ok()? as i32,
                 y: number(line, "y").ok()? as i32,
             })
         })
+}
+
+/// [`window_created_after`] the launch line of `service`'s instance `pid`.
+pub(crate) fn launched_window(
+    segment: &str,
+    service: u32,
+    pid: u64,
+    existing: u64,
+) -> Option<Point> {
+    window_created_after(
+        segment,
+        &format!("[SVC ] launch service={service} pid={pid} "),
+        existing,
+    )
+}
+
+/// How many windows the compositor said it had in its last `[WIN ] created` or `[WIN ] closed`
+/// line (whole lines only), if it said any.
+pub(crate) fn windows_now(segment: &str) -> Option<u64> {
+    whole_lines(segment)
+        .filter_map(|line| {
+            line.find("[WIN ] created ")
+                .or_else(|| line.find("[WIN ] closed "))
+                .map(|at| &line[at..])
+        })
+        .filter_map(|line| number(line, "windows").ok())
         .last()
+}
+
+/// `transcript` from the last kernel boot banner on: the boot the guest is in. A lane that
+/// restarts the machine in one session (`test-system-text`) counts the second boot's windows
+/// from none, not from the first boot's.
+pub(crate) fn this_boot(transcript: &str) -> &str {
+    let banner = String::from_utf8_lossy(KERNEL_BOOT_BANNER);
+    transcript
+        .rfind(banner.as_ref())
+        .map_or(transcript, |at| &transcript[at..])
+}
+
+/// Waits, on the whole transcript of the boot the guest is in ([`this_boot`]), until the
+/// compositor has created the desktop's boot windows ([`DESKTOP_BOOT_WINDOWS`]), so an app the
+/// lane starts next is not taken for one of them and does not open under one that maps later.
+/// The mark is left where it was.
+pub(crate) fn wait_boot_windows(session: &mut Session, tag: &str) -> Result<(), XtaskError> {
+    let mark = session.offset();
+    session.mark_at(0);
+    let windows = session.wait("desktop windows", STEP_TIMEOUT, &mut boot_windows_up)?;
+    session.mark_at(mark);
+    println!("\n[{tag}] the desktop's boot windows are up: windows={windows}");
+    Ok(())
+}
+
+/// [`wait_boot_windows`]'s check on the whole transcript: the window count now, once the
+/// boot the guest is in has at least [`DESKTOP_BOOT_WINDOWS`].
+fn boot_windows_up(transcript: &str) -> Result<u64, String> {
+    match windows_now(this_boot(transcript)) {
+        Some(windows) if windows >= DESKTOP_BOOT_WINDOWS => Ok(windows),
+        other => Err(format!(
+            "the compositor has {} of the desktop's {DESKTOP_BOOT_WINDOWS} boot windows",
+            other.unwrap_or(0)
+        )),
+    }
+}
+
+/// The window of the terminal relaunched as `terminal_pid` after a fault: the first created
+/// after its launch with a count above the windows other than its old one (the playground's).
+/// The lane starts no app and waited for both boot windows first, so no other window can be
+/// created meanwhile. The old window's `[WIN ] closed` may come before the new one's created
+/// line (`windows=2`) or after it (`windows=3`); either is above 1.
+fn terminal_window(segment: &str, terminal_pid: u64) -> Option<Point> {
+    launched_window(segment, TERMINAL, terminal_pid, DESKTOP_BOOT_WINDOWS - 1)
 }
 
 /// `[SVC ] launch` lines per row, as [`LAUNCHES`] wants them, and the one terminal exit.
@@ -853,14 +948,14 @@ impl Lane {
         Ok(())
     }
 
-    /// Where the compositor put the window created since the step's byte was typed.
-    fn created_origin(&mut self, step: &str) -> Result<Point, XtaskError> {
-        match created_origin(&self.session.segment()) {
-            Some(origin) => Ok(origin),
-            None => self
-                .session
-                .fail(format!("{step}: the compositor logged no new window")),
-        }
+    /// Where the compositor put the window of the terminal relaunched as `terminal_pid` after
+    /// `step`'s fault, read from the output since the fault.
+    fn terminal_window(&mut self, step: &str, terminal_pid: u64) -> Result<Point, XtaskError> {
+        self.session.wait(step, STEP_TIMEOUT, &mut |segment| {
+            terminal_window(segment, terminal_pid).ok_or_else(|| {
+                format!("the compositor logged no window of the terminal pid={terminal_pid}")
+            })
+        })
     }
 
     /// Focuses the terminal whose content starts at `origin` with a click on the part the
@@ -1035,6 +1130,9 @@ fn run_on(disk: &std::path::Path, fixture_port: u16) -> Result<(), XtaskError> {
     );
 
     println!("\n[STT ] step: focus and type `echo hello`");
+    // The click goes where the cascade put the terminal; the playground's window, which init's
+    // settled line does not wait for, must be up first so it cannot map over the click later.
+    wait_boot_windows(&mut lane.session, "STT ")?;
     let mut origin = sized_window_origin(
         QualityTier::Q1,
         clean_slate_terminal::render::WINDOW_SIZE,
@@ -1068,7 +1166,7 @@ fn run_on(disk: &std::path::Path, fixture_port: u16) -> Result<(), XtaskError> {
         .wait("terminal fault", STEP_TIMEOUT, &mut |segment| {
             check_terminal_fault(segment, before)
         })?;
-    origin = lane.created_origin("terminal fault")?;
+    origin = lane.terminal_window("terminal fault window", rows.terminal_pid)?;
     println!(
         "\n[STT ] terminal fault: terminal pid={} and shell pid={} relaunched as pid={} and pid={}",
         before.terminal_pid, before.shell_pid, rows.terminal_pid, rows.shell_pid
@@ -1099,7 +1197,7 @@ fn run_on(disk: &std::path::Path, fixture_port: u16) -> Result<(), XtaskError> {
         .wait("console fault", STEP_TIMEOUT, &mut |segment| {
             check_console_fault(segment, before, app_pid, &baseline)
         })?;
-    origin = lane.created_origin("console fault")?;
+    origin = lane.terminal_window("console fault window", rows.terminal_pid)?;
     println!(
         "\n[STT ] console fault: console pid={} relaunched as pid={}, terminal pid={} and its shell pid={} on its port",
         before.console_pid, rows.console_pid, rows.terminal_pid, rows.shell_pid
@@ -2217,15 +2315,97 @@ mod tests {
         assert!(check_app_console_reopened(early, 10, 30).is_err());
     }
 
-    #[test]
-    fn a_new_window_is_found_by_its_created_line() {
-        let segment = "[IPC ] console pid=4: [WIN ] created x=153 y=97 windows=2\n\
-                       [IPC ] console pid=4: [WIN ] created x=185 y=129 windows=2\n";
-        assert_eq!(created_origin(segment), Some(Point { x: 185, y: 129 }));
-        assert_eq!(
-            created_origin("[IPC ] console pid=4: [WIN ] created x=1"),
-            None
+    /// The terminal fault's output: the old window closes, the terminal is launched again, and
+    /// its new window is created; `close_after` logs the old window's close after the new one.
+    fn terminal_restart(close_after: bool) -> String {
+        let closed = "[IPC ] console pid=4: [WIN ] closed windows=1\n";
+        let created = format!(
+            "[IPC ] console pid=4: [WIN ] created x=217 y=161 windows={}\n",
+            if close_after { 3 } else { 2 }
         );
+        format!(
+            "[PROC] fault pid=13 vector=14 rip=0x1\n\
+             {}[SVC ] launch service={TERMINAL} pid=21 gen=2\n\
+             [IPC ] console pid=21: [TERM] start\n\
+             {created}{}",
+            if close_after { "" } else { closed },
+            if close_after {
+                "[IPC ] console pid=4: [WIN ] closed windows=2\n"
+            } else {
+                ""
+            }
+        )
+    }
+
+    /// The terminal's new window after a fault is found by its pid's launch and the count of
+    /// the windows other than its old one, whichever order the close and the create come in.
+    #[test]
+    fn a_restarted_terminal_is_found_by_its_launch_and_count() {
+        for close_after in [false, true] {
+            let segment = terminal_restart(close_after);
+            assert_eq!(
+                terminal_window(&segment, 21),
+                Some(Point { x: 217, y: 161 }),
+                "close after: {close_after}"
+            );
+            assert_eq!(terminal_window(&segment, 13), None);
+            // Before the new window's created line is whole there is nothing to click.
+            let cut = segment.find("[WIN ] created x=217").unwrap() + 20;
+            assert_eq!(terminal_window(&segment[..cut], 21), None);
+        }
+    }
+
+    /// The boot as CI saw it on PR #591: init settled with only one window mapped, and the
+    /// second boot window came later. The lane's first click waits until both are up.
+    #[test]
+    fn the_first_click_waits_for_a_boot_window_that_maps_late() {
+        let banner = String::from_utf8_lossy(KERNEL_BOOT_BANNER).into_owned();
+        let settled = format!(
+            "{banner}\n\
+             [IPC ] console pid=13: [TERM] start\n\
+             [IPC ] console pid=4: [WIN ] created x=121 y=65 windows=1\n\
+             [IPC ] console pid=1: [INIT] boot settled running=11 down=0 idle=4 done=1\n"
+        );
+        assert!(boot_windows_up(&settled)
+            .unwrap_err()
+            .contains("1 of the desktop's 2"));
+        assert!(boot_windows_up("").is_err());
+        let late = format!("{settled}[IPC ] console pid=4: [WIN ] created x=153 y=97 windows=2\n");
+        assert_eq!(boot_windows_up(&late), Ok(2));
+        // A partial line does not count.
+        assert!(boot_windows_up(&late[..late.len() - 1]).is_err());
+    }
+
+    /// A machine restarted in one session counts its windows from the second boot's banner.
+    #[test]
+    fn the_boot_windows_are_counted_in_the_boot_the_guest_is_in() {
+        let banner = String::from_utf8_lossy(KERNEL_BOOT_BANNER).into_owned();
+        let first = format!(
+            "{banner}\n\
+             [IPC ] console pid=4: [WIN ] created x=121 y=65 windows=1\n\
+             [IPC ] console pid=4: [WIN ] created x=153 y=97 windows=2\n\
+             [IPC ] console pid=4: [WIN ] created x=185 y=129 windows=3\n"
+        );
+        assert_eq!(windows_now(this_boot(&first)), Some(3));
+        let second = format!(
+            "{first}[PWR ] reset\n{banner}\n\
+             [IPC ] console pid=4: [WIN ] created x=121 y=65 windows=1\n"
+        );
+        // The first boot's three windows are gone; one of the two boot windows is up.
+        assert_eq!(windows_now(this_boot(&second)), Some(1));
+        assert!(boot_windows_up(&second).is_err());
+        // Before the second boot maps any window, the whole transcript still says three.
+        let before_windows = format!("{first}[PWR ] reset\n{banner}\n");
+        assert_eq!(windows_now(&before_windows), Some(3));
+        assert_eq!(windows_now(this_boot(&before_windows)), None);
+        assert!(boot_windows_up(&before_windows).is_err());
+        let both = format!("{second}[IPC ] console pid=4: [WIN ] created x=153 y=97 windows=2\n");
+        assert_eq!(boot_windows_up(&both), Ok(2));
+        assert_eq!(this_boot("no banner yet\n"), "no banner yet\n");
+    }
+
+    #[test]
+    fn the_boot_terminal_window_is_second_in_the_cascade() {
         // The boot's terminal window, second in the cascade, is where the lane first clicks.
         assert_eq!(
             sized_window_origin(

@@ -49,7 +49,8 @@ use crate::system_monitor_lane::{
 use crate::system_shell::lines;
 use crate::system_shutdown_lane::OFF_LINE;
 use crate::system_terminal_lane::{
-    config, created_origin, key_actions, launched_pid, text_keys, Lane, HOOKS_FEATURE, START,
+    config, key_actions, launched_pid, launched_window, text_keys, wait_boot_windows, Lane,
+    DESKTOP_BOOT_WINDOWS, HOOKS_FEATURE, START,
 };
 use crate::{workspace_root, XtaskError};
 
@@ -366,6 +367,13 @@ fn check_dirty(shot: &Screenshot, origin: Point, name: &str) -> Result<(), Strin
     }
 }
 
+/// The window of Documents `pid`, started from the rail with `existing` windows up: the first
+/// created after its launch with a count above them, not a boot window that maps late.
+fn documents_window(segment: &str, pid: u64, existing: u64) -> Result<Point, String> {
+    launched_window(segment, DOCUMENTS, pid, existing)
+        .ok_or_else(|| format!("no [WIN ] created line of Documents pid={pid}"))
+}
+
 impl Lane {
     /// Clicks the Documents window (content at `origin`) at `at` in window coordinates.
     pub(crate) fn click_documents(&mut self, origin: Point, at: Point) -> Result<(), XtaskError> {
@@ -387,15 +395,21 @@ impl Lane {
     }
 
     /// Starts Documents from the rail with `files` listed and raises its window: its pid and
-    /// where its content is.
-    pub(crate) fn open_documents(&mut self, files: u64) -> Result<(u64, Point), XtaskError> {
+    /// where its content is. `existing` is how many windows are up before Documents starts:
+    /// the desktop's boot windows, which this waits for first, and any the lane opened since.
+    pub(crate) fn open_documents(
+        &mut self,
+        files: u64,
+        existing: u64,
+    ) -> Result<(u64, Point), XtaskError> {
+        wait_boot_windows(&mut self.session, "SDC ")?;
         let pid = self.rail_click(DOCUMENTS_SLOT, "documents start", &mut |segment| {
             check_started(segment, files)
         })?;
         let origin = self
             .session
             .wait("documents window", STEP_TIMEOUT, &mut |segment| {
-                created_origin(segment).ok_or_else(|| "no [WIN ] created line".to_owned())
+                documents_window(segment, pid, existing)
             })?;
         // A window that maps while another has focus opens behind it; the second click raises it.
         self.rail_switch(DOCUMENTS_SLOT, DOCUMENTS_NAME)?;
@@ -502,7 +516,8 @@ fn write(disk: &Path, fixture_port: u16) -> Result<(), XtaskError> {
     let (mut lane, shell) = boot(disk, fixture_port, LOGS[0])?;
 
     println!("\n[SDC ] step: open Documents from the rail");
-    let (documents, origin) = lane.open_documents(0)?;
+    // Each boot is its own QEMU session: the boot windows are the only ones up.
+    let (documents, origin) = lane.open_documents(0, DESKTOP_BOOT_WINDOWS)?;
     if let Err(error) = check_state(&lane.session.transcript(), documents, "last=- source=none") {
         return lane.session.fail(error);
     }
@@ -568,7 +583,7 @@ fn reopen(disk: &Path, fixture_port: u16) -> Result<(), XtaskError> {
     println!("\n[SDC ] {PRIVATE} is in home");
 
     println!("\n[SDC ] step: Documents lists only its own folder");
-    let (documents, origin) = lane.open_documents(1)?;
+    let (documents, origin) = lane.open_documents(1, DESKTOP_BOOT_WINDOWS)?;
 
     println!("\n[SDC ] step: {NAME}, the last document open before the reboot, is open again");
     let bytes = saved_text().len();
@@ -605,7 +620,7 @@ fn reopen(disk: &Path, fixture_port: u16) -> Result<(), XtaskError> {
 fn recover(disk: &Path, fixture_port: u16) -> Result<(), XtaskError> {
     println!("\n[SDC ] step: third boot on the same disk");
     let (mut lane, _) = boot(disk, fixture_port, LOGS[2])?;
-    let (documents, origin) = lane.open_documents(2)?;
+    let (documents, origin) = lane.open_documents(2, DESKTOP_BOOT_WINDOWS)?;
     lane.compare("recovered", origin, Shown::Recovered)?;
 
     println!("\n[SDC ] step: open {RECOVERY}");
@@ -678,6 +693,40 @@ mod tests {
         assert!(check_started(&no_folder, 0).is_err());
         let audit = started(0).replace("matches-manifest=1", "matches-manifest=0");
         assert!(check_started(&audit, 0).is_err());
+    }
+
+    /// #604: a boot window that maps after the rail click and after Documents' launch
+    /// (`windows=2`) is not Documents', and nor is a window created before the launch; the
+    /// last one created is not taken either.
+    #[test]
+    fn a_boot_window_that_maps_late_is_not_taken_for_documents() {
+        let compositor = |line: &str| format!("[IPC ] console pid=4: [WIN ] {line}\n");
+        let (head, tail) = started(0)
+            .split_once("[IPC ] console pid=33: [DOC ] start\n")
+            .map(|(head, tail)| (head.to_owned(), tail.to_owned()))
+            .unwrap();
+        let early = format!(
+            "{}{head}[IPC ] console pid={DOC}: [DOC ] start\n{}{tail}",
+            compositor("created x=121 y=65 windows=1"),
+            compositor("created x=153 y=97 windows=2"),
+        );
+        assert!(documents_window(&early, DOC, DESKTOP_BOOT_WINDOWS).is_err());
+        let segment = format!(
+            "{early}{}{}",
+            compositor("created x=185 y=129 windows=3"),
+            compositor("created x=217 y=161 windows=4"),
+        );
+        assert_eq!(
+            documents_window(&segment, DOC, DESKTOP_BOOT_WINDOWS),
+            Ok(Point { x: 185, y: 129 })
+        );
+        assert!(documents_window(&segment, DOC + 1, DESKTOP_BOOT_WINDOWS).is_err());
+        // With one more window up before the launch (Settings, in `test-system-text`'s first
+        // boot) Documents' is the fourth.
+        assert_eq!(
+            documents_window(&segment, DOC, DESKTOP_BOOT_WINDOWS + 1),
+            Ok(Point { x: 217, y: 161 })
+        );
     }
 
     #[test]

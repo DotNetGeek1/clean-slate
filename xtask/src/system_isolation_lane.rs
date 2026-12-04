@@ -94,9 +94,11 @@ use crate::system_boot::{
 use crate::system_desktop::{whole_line, GIVE_UP_LINES, SETTLED_TERMINAL_DESKTOP};
 use crate::system_desktop_faults::Session;
 use crate::system_monitor_lane::{DOCUMENTS, DOCUMENTS_NAME, DOCUMENTS_SLOT};
-use crate::system_shell::lines;
 use crate::system_tablet_lane::tablet_value;
-use crate::system_terminal_lane::{check_audit, config, launched_pid, switched};
+use crate::system_terminal_lane::{
+    check_audit, config, launched_pid, switched, wait_boot_windows, whole_lines,
+    window_created_after, DESKTOP_BOOT_WINDOWS,
+};
 use crate::{workspace_root, XtaskError};
 
 const LANE_TIMEOUT: Duration = Duration::from_secs(600);
@@ -167,12 +169,6 @@ fn exit_status(end: End) -> u64 {
         End::Refused => 0,
         End::Faulted => 128 + PAGE_FAULT,
     }
-}
-
-/// The newline-terminated lines of `segment`: a line still arriving does not count.
-fn whole_lines(segment: &str) -> impl Iterator<Item = &str> {
-    let end = segment.rfind('\n').map_or(0, |at| at + 1);
-    lines(&segment[..end])
 }
 
 /// What `pid` wrote, as the serial console shows it: on the kernel console line
@@ -648,70 +644,6 @@ fn check_unfocused(segment: &str, pid: u64) -> Result<Launch, String> {
     let line = line_with(segment, &refused).ok_or_else(|| format!("no {refused:?}"))?;
     matched.push(line.to_owned());
     Ok(Launch::Contained { pid, matched })
-}
-
-/// The default desktop's windows at boot: the terminal's and the playground's. Init's settled
-/// line does not wait for them: each app reports ready before its window maps, and on a slow
-/// guest the playground's window has mapped after a Documents started later (CI run
-/// 47385796117, #459).
-pub(crate) const DESKTOP_BOOT_WINDOWS: u64 = 2;
-
-/// Where the compositor put the window of the process that the line containing `after` names:
-/// the first `[WIN ] created x= y= windows=N` after that line (whole lines only) with `N` above
-/// `existing`, the windows already there before the process could create one. Neither the
-/// first window created after the line nor the last one is enough: a window another app
-/// creates late (the terminal's or the playground's, on a slow guest) can map in between, and
-/// its origin is not the process's. Its count is `existing` or less, since the lane waited for
-/// it ([`wait_boot_windows`]) before starting the process; a window closing in between would
-/// make the count ambiguous, and none does in these lanes.
-pub(crate) fn window_created_after(segment: &str, after: &str, existing: u64) -> Option<Point> {
-    let at = segment.find(after)?;
-    whole_lines(&segment[at..])
-        .filter_map(|line| line.find("[WIN ] created ").map(|at| &line[at..]))
-        .find_map(|line| {
-            if number(line, "windows").ok()? <= existing {
-                return None;
-            }
-            Some(Point {
-                x: number(line, "x").ok()? as i32,
-                y: number(line, "y").ok()? as i32,
-            })
-        })
-}
-
-/// How many windows the compositor said it had in its last `[WIN ] created` or `[WIN ] closed`
-/// line (whole lines only), if it said any.
-pub(crate) fn windows_now(segment: &str) -> Option<u64> {
-    whole_lines(segment)
-        .filter_map(|line| {
-            line.find("[WIN ] created ")
-                .or_else(|| line.find("[WIN ] closed "))
-                .map(|at| &line[at..])
-        })
-        .filter_map(|line| number(line, "windows").ok())
-        .last()
-}
-
-/// Waits, on the whole transcript, until the compositor has created the desktop's boot
-/// windows ([`DESKTOP_BOOT_WINDOWS`]), so an app the lane starts next is not taken for one of
-/// them and does not open under one that maps later. The mark is left where it was.
-pub(crate) fn wait_boot_windows(session: &mut Session, tag: &str) -> Result<(), XtaskError> {
-    let mark = session.offset();
-    session.mark_at(0);
-    let windows = session.wait(
-        "desktop windows",
-        STEP_TIMEOUT,
-        &mut |segment| match windows_now(segment) {
-            Some(windows) if windows >= DESKTOP_BOOT_WINDOWS => Ok(windows),
-            other => Err(format!(
-                "the compositor has {} of the desktop's {DESKTOP_BOOT_WINDOWS} boot windows",
-                other.unwrap_or(0)
-            )),
-        },
-    )?;
-    session.mark_at(mark);
-    println!("\n[{tag}] the desktop's boot windows are up: windows={windows}");
-    Ok(())
 }
 
 /// The whole line of `segment` that ends with `text` (trimmed): a count at the end of `text`
@@ -1673,6 +1605,7 @@ pub(crate) fn run() -> Result<(), XtaskError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::system_terminal_lane::windows_now;
 
     const SHELL: u64 = 6;
 
