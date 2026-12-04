@@ -3874,12 +3874,79 @@ mod tests {
         ));
     }
 
+    /// A full queue, so [`ServiceLifecycleController::push_pending`] refuses before its own
+    /// wake and [`ServiceLifecycleController::push_terminal_pending`]'s fallback wakes run under
+    /// its count alone.
+    fn controller_with_full_queue(kind: LifecycleEventKind) -> ServiceLifecycleController {
+        let mut controller = ServiceLifecycleController::new();
+        controller.pending = [Some(event_for(ServiceId(31), 2, kind)); SERVICE_PENDING_EVENTS];
+        controller.pending_count = SERVICE_PENDING_EVENTS;
+        controller
+    }
+
+    /// The fallback that replaces a queued event that is not terminal.
     #[test]
     #[should_panic(expected = "taken again inside a controller method (#521)")]
-    fn push_terminal_pending_refuses_the_controller_at_its_wake() {
-        let mut controller = controller_with_live_storage(ServiceLifecycleState::Running);
+    fn push_terminal_pending_refuses_the_controller_at_its_replacing_wake() {
+        let mut controller = controller_with_full_queue(LifecycleEventKind::Ready);
         read_the_controller_at_the_wake();
-        let _ = controller.notify_instance_faulted(STORAGE_SERVICE_ID, 80);
+        let _ = controller.push_terminal_pending(event_for(
+            STORAGE_SERVICE_ID,
+            80,
+            LifecycleEventKind::Faulted,
+        ));
+    }
+
+    /// The fallback that takes an empty slot the count did not account for.
+    #[test]
+    #[should_panic(expected = "taken again inside a controller method (#521)")]
+    fn push_terminal_pending_refuses_the_controller_at_its_empty_slot_wake() {
+        let mut controller = controller_with_full_queue(LifecycleEventKind::Exited);
+        controller.pending[SERVICE_PENDING_EVENTS - 1] = None;
+        read_the_controller_at_the_wake();
+        let _ = controller.push_terminal_pending(event_for(
+            STORAGE_SERVICE_ID,
+            80,
+            LifecycleEventKind::Faulted,
+        ));
+    }
+
+    /// The fallback that overwrites the first slot of a queue of other services' terminal events.
+    #[test]
+    #[should_panic(expected = "taken again inside a controller method (#521)")]
+    fn push_terminal_pending_refuses_the_controller_at_its_overwriting_wake() {
+        let mut controller = controller_with_full_queue(LifecycleEventKind::Exited);
+        read_the_controller_at_the_wake();
+        let _ = controller.push_terminal_pending(event_for(
+            STORAGE_SERVICE_ID,
+            80,
+            LifecycleEventKind::Faulted,
+        ));
+    }
+
+    /// The three fallbacks above store the event where the comments say, so each test reaches
+    /// the wake it names.
+    #[test]
+    fn push_terminal_pending_fallbacks_store_the_event_where_expected() {
+        let event = event_for(STORAGE_SERVICE_ID, 80, LifecycleEventKind::Faulted);
+
+        let mut replacing = controller_with_full_queue(LifecycleEventKind::Ready);
+        replacing.push_terminal_pending(event).expect("replace");
+        assert_eq!(replacing.pending[0], Some(event));
+
+        let mut empty_slot = controller_with_full_queue(LifecycleEventKind::Exited);
+        empty_slot.pending[SERVICE_PENDING_EVENTS - 1] = None;
+        empty_slot.push_terminal_pending(event).expect("empty slot");
+        assert_eq!(empty_slot.pending[SERVICE_PENDING_EVENTS - 1], Some(event));
+        assert_eq!(
+            empty_slot.pending[0].map(|queued| queued.kind),
+            Some(LifecycleEventKind::Exited)
+        );
+
+        let mut overwriting = controller_with_full_queue(LifecycleEventKind::Exited);
+        overwriting.push_terminal_pending(event).expect("overwrite");
+        assert_eq!(overwriting.pending[0], Some(event));
+        assert_eq!(overwriting.pending_count, SERVICE_PENDING_EVENTS);
     }
 
     #[test]
