@@ -141,9 +141,10 @@ pub fn mode_letters(modes: u8) -> [u8; 5] {
 
 /// A file row's name: `note.txt`, `Documents/plan.txt`, `(home)` for the home folder itself
 /// (read when an app lists it or looks a name up in it, #509), `apps/greeter.app` for a file in
-/// the apps folder and `(apps)` for that folder itself (#561), or the object id when the
-/// ledger has no name for it (`0x8000000000000007 (gone)`, or just the id when the name could
-/// not be read).
+/// the apps folder and `(apps)` for that folder itself (#561). A file no longer there is shown
+/// by the name and folder the ledger last saw it under (#573: `Documents/Untitled (gone)`), or
+/// by its id when it never learned one (`0x8000000000000007 (gone)`); the id alone when the
+/// name could not be read.
 pub fn write_file_name(row: &FileRow, f: &mut impl Write) -> fmt::Result {
     if row.object == HOME_DIRECTORY_ID {
         return f.write_str("(home)");
@@ -158,7 +159,9 @@ pub fn write_file_name(row: &FileRow, f: &mut impl Write) -> fmt::Result {
         f.write_str("Documents/")?;
     }
     let name = core::str::from_utf8(row.name()).unwrap_or("");
-    if row.name_flags & LEDGER_FLAG_GONE != 0 {
+    if row.name_flags & LEDGER_FLAG_GONE != 0 && !name.is_empty() {
+        write!(f, "{name} (gone)")
+    } else if row.name_flags & LEDGER_FLAG_GONE != 0 {
         write!(f, "{:#x} (gone)", row.object)
     } else if row.name_flags & LEDGER_FLAG_NAME_UNREAD != 0 || name.is_empty() {
         write!(f, "{:#x}", row.object)

@@ -20,10 +20,12 @@
 //!
 //! An index of an earlier version (1, before the paste blocks of #507; 2, before the program
 //! names and unfiled count of #478; 3, before closed summaries of #525; 4, before the
-//! installed programs' names of #561) is loaded as it is, version 1 with no pastes, every
-//! block of version 1 or 2 a row's, none of an earlier version than 4 closed and no installed
-//! names before 5, and written whole in the current version at once, so the slots are never a
-//! mix of two layouts.
+//! installed programs' names of #561; 5, before the names of files that are gone of #573) is
+//! loaded as it is, version 1 with no pastes, every block of version 1 or 2 a row's, none of an
+//! earlier version than 4 closed, no installed names before 5 and no known file names before 6,
+//! and written whole in the current version at once, so the slots are never a mix of two
+//! layouts. However it was loaded, every slot's file names are looked up again after the open
+//! (#573: `LedgerIndex::want_all_names`).
 
 use clean_slate_native_abi::status::STATUS_ENOENT;
 use clean_slate_runtime::storage::{Directory, Entry, Object};
@@ -34,9 +36,9 @@ use crate::audit_store::{
 };
 use crate::ledger::{
     ledger_index_bytes, ledger_names_bytes, ledger_slot_bytes, LedgerHeader, LedgerIndex,
-    LEDGER_APP_BLOCK_BYTES, LEDGER_HEADER_BYTES, LEDGER_INDEX_BYTES, LEDGER_INDEX_NAME,
-    LEDGER_INDEX_VERSION, LEDGER_INDEX_VERSION_1, LEDGER_INDEX_VERSION_3, LEDGER_INDEX_VERSION_4,
-    LEDGER_MAX_APPS, LEDGER_NAMES_BLOCK_BYTES, LEDGER_PASTE_BLOCK_BYTES,
+    LEDGER_APP_BLOCK_BYTES, LEDGER_FILE_NAMES_BLOCK_BYTES, LEDGER_HEADER_BYTES, LEDGER_INDEX_BYTES,
+    LEDGER_INDEX_NAME, LEDGER_INDEX_VERSION, LEDGER_INDEX_VERSION_1, LEDGER_INDEX_VERSION_3,
+    LEDGER_INDEX_VERSION_4, LEDGER_MAX_APPS, LEDGER_NAMES_BLOCK_BYTES, LEDGER_PASTE_BLOCK_BYTES,
 };
 
 /// Drains between index writes while records keep coming (the drain period is one second).
@@ -106,6 +108,8 @@ impl LedgerStore {
             Some((position, version)) => (Some(position), version),
             None => (None, LEDGER_INDEX_VERSION),
         };
+        // #573: names may have changed while the service was not running.
+        index.want_all_names();
         let head = ChainPosition::of(chain);
         let segments = kept_segments(sys, directory)?;
         if loaded == Some(head) {
@@ -192,6 +196,13 @@ impl LedgerStore {
             summary.encode_pastes(&mut pastes);
             self.object
                 .write_at(sys, at + LEDGER_APP_BLOCK_BYTES as u64, &pastes)?;
+            // #573: the file names, through the block's buffer.
+            let names = &mut block[..LEDGER_FILE_NAMES_BLOCK_BYTES];
+            let names: &mut [u8; LEDGER_FILE_NAMES_BLOCK_BYTES] =
+                names.try_into().expect("a block holds the names");
+            summary.encode_file_names(names);
+            let at = at + (LEDGER_APP_BLOCK_BYTES + LEDGER_PASTE_BLOCK_BYTES) as u64;
+            self.object.write_at(sys, at, names)?;
         }
         let header = LedgerHeader {
             segment: head.segment,
@@ -284,6 +295,19 @@ fn load<S: Syscalls>(
             let at = at + LEDGER_APP_BLOCK_BYTES as u64;
             if entry.object.read_at(sys, at, &mut pastes)? != LEDGER_PASTE_BLOCK_BYTES
                 || !index.slot_mut(slot).decode_pastes(&pastes)
+            {
+                index.clear();
+                return Ok(None);
+            }
+        }
+        // #573: the known file names, from version 6, through the block's buffer.
+        if version >= LEDGER_INDEX_VERSION {
+            let at = at + (LEDGER_APP_BLOCK_BYTES + LEDGER_PASTE_BLOCK_BYTES) as u64;
+            let names = &mut block[..LEDGER_FILE_NAMES_BLOCK_BYTES];
+            let names: &mut [u8; LEDGER_FILE_NAMES_BLOCK_BYTES] =
+                names.try_into().expect("a block holds the names");
+            if entry.object.read_at(sys, at, names)? != LEDGER_FILE_NAMES_BLOCK_BYTES
+                || !index.slot_mut(slot).decode_file_names(names)
             {
                 index.clear();
                 return Ok(None);

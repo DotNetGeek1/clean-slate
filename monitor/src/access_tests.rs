@@ -250,6 +250,12 @@ fn cells_say_what_kind_how_often_and_when() {
         ..note(0x4d_0009, b"", NOW)
     };
     assert_eq!(file_text(&gone).as_str(), "0x4d0009 (gone)");
+    // #573: a gone file the ledger learned the name of shows that name and its folder.
+    let replaced = FileRow {
+        name_flags: LEDGER_FLAG_GONE | LEDGER_FLAG_DOCUMENTS,
+        ..note(0x4d_0009, b"Untitled", NOW)
+    };
+    assert_eq!(file_text(&replaced).as_str(), "Documents/Untitled (gone)");
     let file_refusal = RefusalRow {
         class: ResourceClass::PersistentObject as u8,
         target: 0x4d_0009,

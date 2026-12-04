@@ -482,6 +482,19 @@ impl App {
                 self.fail("save", "Save not confirmed, your text is kept", error);
                 false
             }
+            // #573: out of space. A save writes the whole new text beside the file before it
+            // replaces it, so it needs room for a second copy: say so, as that is often why.
+            Err(error @ Error::Failed(STATUS_ENOSPC)) => {
+                self.fail("save", "Not saved, your text is kept", error);
+                self.set_notice(
+                    Tone::Error,
+                    format!(
+                        "Not saved, your text is kept: {}; a save needs room for a second copy",
+                        describe(error)
+                    ),
+                );
+                false
+            }
             // #573: any other failure left the file exactly as it was.
             Err(error) => {
                 self.fail("save", "Not saved, your text is kept", error);

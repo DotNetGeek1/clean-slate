@@ -387,10 +387,16 @@ fn check_terminal_pastes(rows: &[String], bytes: usize) -> Result<(), String> {
     }
 }
 
-/// A file row's name and modes: the first two words.
-fn file_row(row: &str) -> Option<(&str, &str)> {
+/// A file row's name, whether the file is gone, and its modes: the first two words, or for a
+/// file no longer there (#573: `Documents/Untitled (gone)`, or `0x... (gone)` when the ledger
+/// never learned its name) the name, the `(gone)` mark and the modes.
+fn file_row(row: &str) -> Option<(&str, bool, &str)> {
     let mut words = row.split_whitespace();
-    Some((words.next()?, words.next()?))
+    let name = words.next()?;
+    match words.next()? {
+        "(gone)" => Some((name, true, words.next()?)),
+        modes => Some((name, false, modes)),
+    }
 }
 
 /// `ledger 0x5305 files`, once it lists the picked file: it was read and only read, the
@@ -400,9 +406,20 @@ fn check_documents_files(rows: &[String]) -> Result<(), String> {
     let mut picked = false;
     let mut own = false;
     for row in rows {
-        let Some((name, modes)) = file_row(row) else {
+        let Some((name, gone, modes)) = file_row(row) else {
             return Err(format!("ledger {DOCUMENTS:#x} files: a row {row:?}"));
         };
+        if gone {
+            // #573: a file no longer there counts as Documents' own only when the ledger saw it
+            // in Documents (a Save replaces the file it saves); a home file, or one whose name
+            // the ledger never learned, is one Documents was never handed.
+            if !name.starts_with("Documents/") {
+                return Err(format!(
+                    "Documents reached {name}, gone now, which it was never handed: {row:?}"
+                ));
+            }
+            continue;
+        }
         if name == OUTSIDE {
             if modes != "read" {
                 return Err(format!(
@@ -431,7 +448,7 @@ fn check_documents_files(rows: &[String]) -> Result<(), String> {
 fn check_picker_files(rows: &[String]) -> Result<(), String> {
     if rows
         .iter()
-        .any(|row| file_row(row).is_some_and(|(name, _)| name == "(home)"))
+        .any(|row| file_row(row).is_some_and(|(name, _, _)| name == "(home)"))
     {
         Ok(())
     } else {
@@ -1127,6 +1144,29 @@ mod tests {
             vec![good[0].clone(), good[1].clone(), file("(home)", "read")],
             vec![good[0].clone(), good[1].clone(), file(SIBLING, "read")],
         ] {
+            assert!(check_documents_files(&rows).is_err(), "{rows:?}");
+        }
+        // #573: the Untitled a Save replaced is gone and named as Documents' own: allowed.
+        let saved = vec![
+            good[0].clone(),
+            good[1].clone(),
+            file("Documents/Untitled (gone)", "create,delete"),
+            file("Documents/.documents-saving (gone)", "create,write"),
+        ];
+        assert_eq!(check_documents_files(&saved), Ok(()));
+        // Only gone: the Documents file must still be there.
+        assert!(check_documents_files(&[good[0].clone(), saved[2].clone()]).is_err());
+        // A home file Documents was never handed is caught though it is gone now: by the
+        // name and home folder the ledger last saw it under, or by its id when it never
+        // learned one; and the picked file gone is not the picked file read.
+        for gone in [
+            file(&format!("{SIBLING} (gone)"), "read,delete"),
+            file("Documents.txt (gone)", "read"),
+            file("0x800000000000000b (gone)", "create,delete"),
+            file(&format!("{OUTSIDE} (gone)"), "read"),
+            file("(home) (gone)", "read"),
+        ] {
+            let rows = vec![good[0].clone(), good[1].clone(), gone];
             assert!(check_documents_files(&rows).is_err(), "{rows:?}");
         }
     }

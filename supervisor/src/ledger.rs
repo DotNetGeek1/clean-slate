@@ -59,7 +59,25 @@
 //! index (app blocks alone), a version 2, a version 3 and a version 4 one still open as they
 //! are, with no pastes for version 1, every block a row's before version 3, none closed before
 //! version 4 and no installed names before version 5; the index is then rewritten whole as
-//! version 5. See `ledger_store` for how it is kept in step with the chain.
+//! version 5. Version 6 (#573) adds, after each slot's paste block, the names the index last
+//! saw its files under ([`LEDGER_FILE_NAMES_BLOCK_BYTES`], [`KnownName`]); an index of an
+//! earlier version opens with none learned, and is rewritten whole as version 6. See
+//! `ledger_store` for how it is kept in step with the chain.
+//!
+//! **Names of files that are gone (#573).** The ledger keeps store ids, and the storage service
+//! records ids only: a file's name is looked up in home when the ledger is asked
+//! (`ledger_query`). A file deleted or replaced since (a Save in Documents renames a new file
+//! over the old one, and the old object is deleted) has no name there any more. So the audit
+//! service also looks the names of the files of each app with new file activity up after each
+//! drain ([`LedgerIndex::learn_names`]), through the same folder walk and the same capabilities
+//! the query uses, and keeps the last name and folder it found for each file entry
+//! ([`FileEntry::known`]). The name is the store's own, read through the audit service's own
+//! grant; nothing an app says names a file. A file that is gone is then shown with the name it
+//! last had and the folder it was in (`Documents/Untitled (gone)`); one whose name was never
+//! learned before it went (created and deleted within one drain, or before the index was
+//! rebuilt) is shown by its id, as before. The bound is one name per file entry (at most 28
+//! bytes, as a row carries): a name lives and rolls off with its entry, and costs
+//! [`LEDGER_FILE_NAMES_BLOCK_BYTES`] per app slot on disk.
 //!
 //! Installed programs (#561, numbers `PROGRAM_INSTALLED_MIN` and above) are in no program
 //! table: the index learns each one's name from the install record the kernel writes when the
@@ -83,7 +101,8 @@ use clean_slate_native_abi::apps::{
 };
 use clean_slate_native_abi::ledger::PasteRow;
 use clean_slate_native_abi::ledger::{
-    AppRow, DestinationRow, FileRow, RefusalRow, Seen, LEDGER_LOOKUP_NAME_BYTES,
+    AppRow, DestinationRow, FileRow, RefusalRow, Seen, LEDGER_FILE_NAME_BYTES,
+    LEDGER_LOOKUP_NAME_BYTES,
 };
 use clean_slate_native_abi::object::FileAccess;
 use clean_slate_native_abi::spawn::{app_program, PROGRAM_NAME_MAX};
@@ -107,10 +126,12 @@ pub const LEDGER_PASTES_PER_APP: usize = 8;
 pub const LEDGER_INDEX_NAME: &[u8] = b"ledger.idx";
 /// The first eight bytes of the index.
 pub const LEDGER_INDEX_MAGIC: [u8; 8] = *b"CSLEDGR1";
-/// The version this index writes: 5 since installed programs' names (#561). Versions 1 (no
-/// paste blocks), 2 (paste blocks, #507), 3 (program names and the unfiled count, #478) and 4
-/// (closed summaries, #525) are read.
-pub const LEDGER_INDEX_VERSION: u64 = 5;
+/// The version this index writes: 6 since the names of files that are gone (#573). Versions 1
+/// (no paste blocks), 2 (paste blocks, #507), 3 (program names and the unfiled count, #478), 4
+/// (closed summaries, #525) and 5 (installed programs' names, #561) are read.
+pub const LEDGER_INDEX_VERSION: u64 = 6;
+/// Installed programs' names (#561), before the names of files that are gone.
+pub const LEDGER_INDEX_VERSION_5: u64 = 5;
 /// Closed summaries (#525), before installed programs' names.
 pub const LEDGER_INDEX_VERSION_4: u64 = 4;
 /// The first version, without paste blocks.
@@ -123,8 +144,12 @@ pub const LEDGER_HEADER_BYTES: usize = 128;
 pub const LEDGER_APP_BLOCK_BYTES: usize = 4096;
 /// One app's pastes (#507), right after its app block.
 pub const LEDGER_PASTE_BLOCK_BYTES: usize = PASTES_AT + LEDGER_PASTES_PER_APP * PASTE_BYTES;
-/// One app's slot on disk in the current version: its app block, then its paste block.
-pub const LEDGER_SLOT_BYTES: usize = LEDGER_APP_BLOCK_BYTES + LEDGER_PASTE_BLOCK_BYTES;
+/// One app's last-known file names (#573), right after its paste block.
+pub const LEDGER_FILE_NAMES_BLOCK_BYTES: usize = LEDGER_FILES_PER_APP * FILE_NAME_BYTES;
+/// One app's slot on disk in the current version: its app block, its paste block, then its
+/// file names block.
+pub const LEDGER_SLOT_BYTES: usize =
+    LEDGER_APP_BLOCK_BYTES + LEDGER_PASTE_BLOCK_BYTES + LEDGER_FILE_NAMES_BLOCK_BYTES;
 /// The index's largest length on disk: a full ledger.
 pub const LEDGER_INDEX_BYTES: usize = ledger_index_bytes(LEDGER_MAX_APPS);
 
@@ -139,23 +164,29 @@ pub const fn ledger_index_bytes(apps: usize) -> usize {
 /// The bytes between the header and the first slot in index `version`: the installed
 /// programs' names from version 5 (#561), nothing before.
 pub const fn ledger_names_bytes(version: u64) -> usize {
-    if version >= LEDGER_INDEX_VERSION {
+    if version >= LEDGER_INDEX_VERSION_5 {
         LEDGER_NAMES_BLOCK_BYTES
     } else {
         0
     }
 }
 
-/// What a slot takes on disk in index `version` (1 to 5).
+/// What a slot takes on disk in index `version` (1 to 6).
 pub const fn ledger_slot_bytes(version: u64) -> usize {
     if version == LEDGER_INDEX_VERSION_1 {
         LEDGER_APP_BLOCK_BYTES
+    } else if version < LEDGER_INDEX_VERSION {
+        LEDGER_APP_BLOCK_BYTES + LEDGER_PASTE_BLOCK_BYTES
     } else {
         LEDGER_SLOT_BYTES
     }
 }
 
 const PASTE_BYTES: usize = 80;
+/// One file's last-known name on disk (#573): length, folder, two zero bytes, the name.
+const FILE_NAME_BYTES: usize = 32;
+const FILE_NAME_AT: usize = 4;
+const _: () = assert!(FILE_NAME_AT + LEDGER_FILE_NAME_BYTES == FILE_NAME_BYTES);
 const PASTES_AT: usize = 32;
 
 const APP_HEAD_BYTES: usize = 128;
@@ -234,6 +265,61 @@ pub struct FileEntry {
     pub count: u64,
     pub first: Stamp,
     pub last: Stamp,
+    /// The name and folder the audit service last found the object under (#573), kept for
+    /// when it is gone.
+    pub known: KnownName,
+}
+
+/// Where a known file name was found (#573).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KnownFolder {
+    /// In home, outside `Documents/` (in home itself or a folder of its own).
+    #[default]
+    Home = 0,
+    /// In `Documents/` or a folder in it.
+    Documents = 1,
+    /// In the apps folder (#561).
+    Apps = 2,
+}
+
+/// The name a file last had in the store and the folder it was in (#573), as the audit service
+/// read them through its own grants; empty until one is found.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KnownName {
+    name: [u8; LEDGER_FILE_NAME_BYTES],
+    len: u8,
+    pub folder: KnownFolder,
+}
+
+impl KnownName {
+    pub const NONE: Self = Self {
+        name: [0; LEDGER_FILE_NAME_BYTES],
+        len: 0,
+        folder: KnownFolder::Home,
+    };
+
+    /// `name` (cut to [`LEDGER_FILE_NAME_BYTES`]) in `folder`.
+    pub fn new(name: &[u8], folder: KnownFolder) -> Self {
+        let mut known = Self::NONE;
+        let len = name.len().min(LEDGER_FILE_NAME_BYTES);
+        known.name[..len].copy_from_slice(&name[..len]);
+        known.len = len as u8;
+        known.folder = folder;
+        known
+    }
+
+    pub fn name(&self) -> &[u8] {
+        &self.name[..usize::from(self.len)]
+    }
+
+    pub fn is_none(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The name's row bytes: the name and its length.
+    pub fn row_name(&self) -> ([u8; LEDGER_FILE_NAME_BYTES], u8) {
+        (self.name, self.len)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -408,6 +494,7 @@ const EMPTY_FILE: FileEntry = FileEntry {
     count: 0,
     first: Stamp::ZERO,
     last: Stamp::ZERO,
+    known: KnownName::NONE,
 };
 const EMPTY_DESTINATION: DestinationEntry = DestinationEntry {
     destination: 0,
@@ -550,6 +637,58 @@ impl AppSummary {
         true
     }
 
+    /// Writes the file names block (#573): for each file entry, in order, its known name.
+    ///
+    /// | Offset | Field |
+    /// | --- | --- |
+    /// | 32 × i | entry i: 0 name length (0 none, 1..=28), 1 folder (0 home, 1 Documents, 2 apps), 2..4 zero, 4..32 the name, zero-padded |
+    pub fn encode_file_names(&self, out: &mut [u8; LEDGER_FILE_NAMES_BLOCK_BYTES]) {
+        out.fill(0);
+        for (index, file) in self.files().iter().enumerate() {
+            let at = &mut out[index * FILE_NAME_BYTES..][..FILE_NAME_BYTES];
+            let name = file.known.name();
+            at[0] = name.len() as u8;
+            at[1] = file.known.folder as u8;
+            at[FILE_NAME_AT..FILE_NAME_AT + name.len()].copy_from_slice(name);
+        }
+    }
+
+    /// Loads the known names `bytes` holds into the file entries; false (nothing changed) for a
+    /// block no summary encodes to: a length past 28, an unknown folder, a byte that should be
+    /// zero, or a name for an entry the summary does not have.
+    pub fn decode_file_names(&mut self, bytes: &[u8; LEDGER_FILE_NAMES_BLOCK_BYTES]) -> bool {
+        let valid = (0..LEDGER_FILES_PER_APP).all(|index| {
+            let at = &bytes[index * FILE_NAME_BYTES..][..FILE_NAME_BYTES];
+            let len = usize::from(at[0]);
+            if index >= self.file_count {
+                return at.iter().all(|&b| b == 0);
+            }
+            len <= LEDGER_FILE_NAME_BYTES
+                && at[1] <= KnownFolder::Apps as u8
+                && (len > 0 || at[1] == 0)
+                && at[2..FILE_NAME_AT].iter().all(|&b| b == 0)
+                && at[FILE_NAME_AT + len..].iter().all(|&b| b == 0)
+        });
+        if !valid {
+            return false;
+        }
+        for index in 0..self.file_count {
+            let at = &bytes[index * FILE_NAME_BYTES..][..FILE_NAME_BYTES];
+            let len = usize::from(at[0]);
+            let folder = match at[1] {
+                1 => KnownFolder::Documents,
+                2 => KnownFolder::Apps,
+                _ => KnownFolder::Home,
+            };
+            self.files[index].known = if len == 0 {
+                KnownName::NONE
+            } else {
+                KnownName::new(&at[FILE_NAME_AT..FILE_NAME_AT + len], folder)
+            };
+        }
+        true
+    }
+
     pub fn files(&self) -> &[FileEntry] {
         &self.files[..self.file_count]
     }
@@ -687,6 +826,7 @@ impl AppSummary {
                 modes: at[24],
                 first: Stamp::decode(&at[32..56]),
                 last: Stamp::decode(&at[56..80]),
+                known: KnownName::NONE,
             };
         }
         for index in 0..summary.destination_count {
@@ -828,6 +968,9 @@ pub struct LedgerIndex {
     names_dirty: bool,
     /// #561: an install or removal record whose name records are still arriving.
     pending_app: Option<PendingApp>,
+    /// #573: slots whose file names [`Self::learn_names`] is to look up: new file activity
+    /// since its last pass, or loaded with names the index has not looked up this run.
+    names_wanted: u32,
 }
 
 /// An install or removal head record (#561) and the part of the name read so far.
@@ -868,6 +1011,7 @@ impl LedgerIndex {
             installed: InstalledNames::new(),
             names_dirty: false,
             pending_app: None,
+            names_wanted: 0,
         }
     }
 
@@ -887,6 +1031,69 @@ impl LedgerIndex {
         self.names_dirty = true;
         self.pending_app = None;
         self.dirty = (1u64 << LEDGER_MAX_APPS).wrapping_sub(1) as u32;
+        self.names_wanted = 0;
+    }
+
+    /// #573: every slot's file names are to be looked up at the next [`Self::learn_names`]
+    /// (after the index is opened: a name may have changed while the service was not running).
+    pub fn want_all_names(&mut self) {
+        self.names_wanted = (1u64 << LEDGER_MAX_APPS).wrapping_sub(1) as u32;
+    }
+
+    /// Whether a slot has file names to look up.
+    pub fn wants_names(&self) -> bool {
+        self.names_wanted & ((1u64 << self.app_count).wrapping_sub(1) as u32) != 0
+    }
+
+    /// #573: looks up, through `names`, the current name of every file of each slot with new
+    /// file activity, and keeps each name found as the file's [`FileEntry::known`] name. A file
+    /// not found (gone, or home could not be listed) keeps the name it had. `names` is the
+    /// walk of home and the apps folder the ledger query uses, through the audit service's own
+    /// capabilities, so a name is always the store's. One walk per slot looked up.
+    pub fn learn_names(&mut self, names: &mut impl crate::ledger_query::FileNames) {
+        use crate::ledger_query::FileName;
+        for slot in 0..self.app_count {
+            if self.names_wanted & (1 << slot) == 0 {
+                continue;
+            }
+            self.names_wanted &= !(1 << slot);
+            let mut objects = [(0u64, 0u64); LEDGER_FILES_PER_APP];
+            let count = self.apps[slot].file_count;
+            for (index, file) in self.apps[slot].files().iter().enumerate() {
+                objects[index] = (file.object, file.directory);
+            }
+            let mut changed = false;
+            let files = &mut self.apps[slot].files;
+            names.names_of(&objects[..count], &mut |index, name| {
+                let known = match name {
+                    FileName::Named {
+                        name,
+                        len,
+                        documents,
+                    } => {
+                        let folder = if documents {
+                            KnownFolder::Documents
+                        } else {
+                            KnownFolder::Home
+                        };
+                        KnownName::new(&name[..usize::from(len)], folder)
+                    }
+                    FileName::Apps { name, len } if len > 0 => {
+                        KnownName::new(&name[..usize::from(len)], KnownFolder::Apps)
+                    }
+                    _ => return,
+                };
+                if let Some(file) = files.get_mut(index) {
+                    if file.known != known {
+                        file.known = known;
+                        changed = true;
+                    }
+                }
+            });
+            if changed {
+                self.dirty |= 1 << slot;
+            }
+        }
     }
 
     /// The installed programs' names (#561).
@@ -1366,6 +1573,14 @@ impl LedgerIndex {
                 entry.modes |= 1 << mode.as_u8();
                 entry.count = entry.count.saturating_add(count);
                 entry.last = at;
+                // #573: its name is looked up after the drain, while the file is still there.
+                let slot = self
+                    .apps()
+                    .iter()
+                    .position(|summary| summary.app == access.app && !summary.closed);
+                if let Some(slot) = slot {
+                    self.names_wanted |= 1 << slot;
+                }
             }
             ResourceClass::Graphics => self.add_paste(access, at),
             ResourceClass::Network => {

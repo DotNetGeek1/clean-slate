@@ -219,6 +219,12 @@ fn a_failed_save_keeps_the_buffer_and_stays_dirty() {
     let notice = app.notice().expect("notice");
     assert_eq!(notice.tone, Tone::Error);
     assert!(notice.text.contains("no space left"), "{}", notice.text);
+    // #573: and why a save can run out of space where the file seems to fit.
+    assert!(
+        notice.text.ends_with("a save needs room for a second copy"),
+        "{}",
+        notice.text
+    );
 
     // An I/O error, in memory.
     let mut mem = MemStore::with(&[("notes", b"old")]);
