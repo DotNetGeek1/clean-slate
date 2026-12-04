@@ -43,7 +43,9 @@ use clean_slate_ui::CLEAN_SLATE_DARK;
 
 use crate::document::{self, Loaded, ReadOnly};
 use crate::render;
-use crate::store::{describe, describe_picked, list, status_name, FileInfo, Name, Store};
+use crate::store::{
+    describe, describe_picked, list, status_name, FileInfo, Name, Store, SAVE_UNCONFIRMED,
+};
 
 /// What Save says for a file opened from elsewhere (#460).
 const ELSEWHERE_SAVE: &str = "Opened from elsewhere: Save copy (Ctrl+Shift+S) keeps it";
@@ -474,6 +476,13 @@ impl App {
                 self.refresh(store);
                 true
             }
+            // #573: the replacement's commit failed twice: it is staged, so the file has its old
+            // text or, at the store's next commit, all of the new.
+            Err(error) if error == SAVE_UNCONFIRMED => {
+                self.fail("save", "Save not confirmed, your text is kept", error);
+                false
+            }
+            // #573: any other failure left the file exactly as it was.
             Err(error) => {
                 self.fail("save", "Not saved, your text is kept", error);
                 false
@@ -1022,12 +1031,15 @@ impl App {
         };
         if let Err(error) = store.write_picked(file, self.editor.bytes()) {
             self.drop_pending(store);
-            // The store tries to leave the file empty; if it could not, part of the text
-            // stays staged, and the store's next commit (anyone's) makes it durable.
-            let what = format!(
-                "Not copied, your text is kept; {} may be empty or partial",
-                file.name()
-            );
+            // #573: the store leaves the file empty, as the pick made it, and says when it
+            // could not: then part of the text may stay staged, and the store's next commit
+            // (anyone's) makes it durable.
+            let left = if error == SAVE_UNCONFIRMED {
+                "may hold part of it"
+            } else {
+                "is left empty"
+            };
+            let what = format!("Not copied, your text is kept; {} {left}", file.name());
             return self.fail_picked("save-copy", &what, error);
         }
         let bytes = self.editor.len();

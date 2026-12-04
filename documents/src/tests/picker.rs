@@ -1056,35 +1056,69 @@ fn the_close_question_is_answerable_while_waiting() {
 }
 
 #[test]
-fn a_failed_copy_says_the_file_may_be_empty_or_partial() {
+fn a_failed_copy_says_whether_the_file_is_left_empty() {
     let mut store = MemStore::with(&[("notes", b"n\n")]);
     let (mut session, mut host) = picking(&mut store);
     session.app_mut().open(name("notes"), &mut store);
     session.handle(&text("hello "), &mut host, &mut store);
-    // The store left it empty.
+    // #573: the store left it empty, and the notice says so.
     session.handle(&key(USAGE_S, CTRL | SHIFT), &mut host, &mut store);
     let copy = store.pick("c1", b"", true);
     store.fail_picked_write(3, true);
     session.handle(&picked(&session, copy), &mut host, &mut store);
     assert_eq!(store.picked_bytes(&copy), Some(&b""[..]));
     assert!(
-        notice(&session).starts_with("Not copied, your text is kept; c1 may be empty or partial"),
+        notice(&session).starts_with("Not copied, your text is kept; c1 is left empty"),
         "{}",
         notice(&session)
     );
+    assert!(has_line(
+        &session.app_mut().take_lines(),
+        "[DOC ] error op=save-copy status=io-failed\n"
+    ));
     assert!(session.app().is_dirty());
-    // The cleanup failed too: the part written stays, and the notice said it may.
+    // The cleanup failed too: the part written may stay, and the notice says it may.
     session.handle(&key(USAGE_S, CTRL | SHIFT), &mut host, &mut store);
     let copy = store.pick("c2", b"", true);
     store.fail_picked_write(3, false);
     session.handle(&picked(&session, copy), &mut host, &mut store);
     assert_eq!(store.picked_bytes(&copy), Some(&b"hel"[..]));
-    assert!(notice(&session).contains("c2 may be empty or partial"));
+    assert!(
+        notice(&session).starts_with(
+            "Not copied, your text is kept; c2 may hold part of it: storage did not confirm it"
+        ),
+        "{}",
+        notice(&session)
+    );
     assert!(has_line(
         &session.app_mut().take_lines(),
-        "[DOC ] error op=save-copy status=io-failed\n"
+        "[DOC ] error op=save-copy status=pending\n"
     ));
     assert_eq!(session.app().editor().text(), "hello n\n");
+}
+
+/// #573: a Save the store could not confirm says so, and keeps the text unsaved.
+#[test]
+fn an_unconfirmed_save_says_so() {
+    let mut store = MemStore::with(&[("notes", b"n\n")]);
+    let (mut session, mut host) = picking(&mut store);
+    session.app_mut().open(name("notes"), &mut store);
+    session.handle(&text("x"), &mut host, &mut store);
+    store.fail_next(Op::Write, crate::store::SAVE_UNCONFIRMED);
+    session.handle(&key(USAGE_S, CTRL), &mut host, &mut store);
+    assert!(
+        notice(&session).starts_with(
+            "Save not confirmed, your text is kept: storage did not confirm it; the file has \
+             its old text or all of the new"
+        ),
+        "{}",
+        notice(&session)
+    );
+    assert!(session.app().is_dirty());
+    assert!(has_line(
+        &session.app_mut().take_lines(),
+        "[DOC ] error op=save status=pending\n"
+    ));
 }
 
 #[test]

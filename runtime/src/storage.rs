@@ -359,6 +359,11 @@ impl Directory {
     }
 
     /// Renames `from` to `to`, replacing `to` if it exists.
+    ///
+    /// The new table is staged before the replaced entry's object is emptied (#573): a failure
+    /// before the table is staged changes nothing, and once it is staged `to` names `from`'s
+    /// bytes, so no commit can make `to` name an emptied object. An object left unemptied is
+    /// in no slot, and [`Self::create`] empties a slot it reuses.
     pub fn rename<S: Syscalls>(self, sys: &mut S, from: &[u8], to: &[u8]) -> Result<(), Error> {
         validate_name(to).map_err(refusal)?;
         let mut table = self.table(sys)?;
@@ -366,11 +371,13 @@ impl Directory {
         if from == to {
             return Ok(());
         }
-        if let Some(victim) = table.find(to) {
-            self.entry_object(victim).truncate(sys, 0)?;
+        let victim = table.rename(slot, to).map_err(refusal)?;
+        self.table.write_at(sys, 0, &table.encode())?;
+        if let Some(victim) = victim {
+            // Best effort: the rename is staged and the commit below makes it durable either way.
+            let _ = self.entry_object(victim).truncate(sys, 0);
         }
-        table.rename(slot, to).map_err(refusal)?;
-        self.commit_table(sys, &table)
+        self.table.commit(sys)
     }
 
     /// Removes `name`: its object is emptied, and the commit drops the name.
