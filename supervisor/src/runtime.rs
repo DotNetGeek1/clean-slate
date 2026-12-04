@@ -121,6 +121,17 @@ where
         Ok(())
     }
 
+    /// #459: the kernel discards the hand-over `requester` staged; nothing is started.
+    pub fn discard_hand_over(
+        &mut self,
+        service: ServiceId,
+        requester: u64,
+    ) -> Result<(), SupervisorError> {
+        self.control
+            .discard_hand_over(service, requester)
+            .map_err(SupervisorError::Control)
+    }
+
     pub fn issue_control(&mut self, request: ControlRequest) -> Result<(), SupervisorError> {
         self.control
             .issue_control(request)

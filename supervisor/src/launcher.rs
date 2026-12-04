@@ -705,7 +705,27 @@ mod tests {
         );
         assert_eq!(rig.harness.kernel.0.borrow().handed.len(), 1);
         assert_eq!(rig.harness.starts_of(DOCUMENTS_SERVICE_ID), 1);
-        // A name no row has.
+        // L1: init answered without a start, so it had the kernel discard the stage.
+        assert!(rig.harness.kernel.0.borrow().staged.is_empty(), "discarded");
+        assert_eq!(
+            rig.harness.kernel.0.borrow().discarded,
+            [(DOCUMENTS_SERVICE_ID, opener)]
+        );
+        // Documents exits; a later `START_WITH` without a fresh stage attaches nothing.
+        rig.report(DOCUMENTS_SERVICE_ID, LifecycleEventKind::Exited);
+        rig.request_from(7, opener, start_with("documents"));
+        assert_eq!(rig.last(), hand_over_refused);
+        assert_eq!(rig.harness.kernel.0.borrow().handed.len(), 1);
+        assert_eq!(rig.harness.starts_of(DOCUMENTS_SERVICE_ID), 1);
+        // A refused arm used the stage up already: init asks for no discard after it.
+        assert_eq!(rig.harness.kernel.0.borrow().discarded.len(), 1);
+        // A name no row has: the stage is discarded too, for row 0.
+        rig.harness
+            .kernel
+            .0
+            .borrow_mut()
+            .staged
+            .push((opener, DOCUMENTS_SERVICE_ID));
         rig.request_from(7, opener, start_with("nothing"));
         assert_eq!(
             rig.last(),
@@ -713,6 +733,11 @@ mod tests {
                 result: StartResult::UnknownName,
                 service: 0,
             }
+        );
+        assert!(rig.harness.kernel.0.borrow().staged.is_empty(), "discarded");
+        assert_eq!(
+            rig.harness.kernel.0.borrow().discarded[1..],
+            [(ServiceId(0), opener)]
         );
         // A plain start of the playground by the opener attaches nothing.
         rig.request_from(7, opener, start("playground"));

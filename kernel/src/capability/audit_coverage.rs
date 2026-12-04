@@ -203,6 +203,9 @@ const COVERAGE: &[(&str, &str, Coverage)] = &[
     ("service/handover.rs", "stage_polled", Records),
     // #459: init's lifecycle control is checked here; a refused arm is a refused `Delegate`.
     ("service/handover.rs", "arm_for_start", Records),
+    // #459: init's lifecycle control is checked (and recorded) here; a discarded stage is a
+    // refused `Delegate` naming its file and row.
+    ("service/handover.rs", "discard_for_start", Records),
     // #459: the mint while the launch page is written records a refusal at once; a minted
     // hand-over is recorded by `finish_start` once the start's outcome is known.
     ("service/handover.rs", "attach_for_launch", Records),

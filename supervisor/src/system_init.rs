@@ -895,6 +895,14 @@ where
     /// the start passes `requester` to the kernel, which attaches the hand-over only if that
     /// very instance staged it for this very row; a refusal there starts nothing
     /// (`HandOverRefused`). A row that is already running gets nothing (`AlreadyRunning`).
+    ///
+    /// Any answer but `Started` and `HandOverRefused` (the kernel used the stage up then)
+    /// came without the kernel seeing the stage, so init asks the kernel to discard it: a stage
+    /// serves one `START_WITH` at most, and a later `START_WITH` needs a fresh one.
+    ///
+    /// Where init refuses (for joining with init's audited launch refusals later): the grant
+    /// check below (`no open-with grant`), and in [`Self::launch_as`] the unlisted-row and
+    /// system-stopping branches, as for [`Self::launch`].
     pub fn launch_with_hand_over(
         &mut self,
         now: MonotonicTicks,
@@ -917,7 +925,18 @@ where
             ));
             return (StartResult::HandOverRefused, 0);
         }
-        self.launch_as(now, name, requester, true)
+        let (result, service) = self.launch_as(now, name, requester, true);
+        if !matches!(result, StartResult::Started | StartResult::HandOverRefused) {
+            let discarded = self
+                .supervisor
+                .discard_hand_over(ServiceId(service), requester);
+            if discarded.is_err() {
+                let _ = self.emit(format_args!(
+                    "[INIT] hand-over from={requester} not discarded"
+                ));
+            }
+        }
+        (result, service)
     }
 
     fn launch_as(
@@ -1570,6 +1589,9 @@ pub(crate) mod tests {
         pub(crate) staged: Vec<(u64, ServiceId)>,
         /// #459: the starts that attached a hand-over, as (row, requester).
         pub(crate) handed: Vec<(ServiceId, u64)>,
+        /// The discards init asked for: the row it was asked for (0 for no row) and the
+        /// requester whose stage went.
+        pub(crate) discarded: Vec<(ServiceId, u64)>,
     }
 
     impl KernelModel {
@@ -1642,6 +1664,18 @@ pub(crate) mod tests {
             let mut model = self.0.borrow_mut();
             model.polls += 1;
             model.fake.poll_event(service)
+        }
+
+        /// As the kernel: the requester's staged hand-over goes, and nothing starts.
+        fn discard_hand_over(
+            &mut self,
+            service: ServiceId,
+            requester: u64,
+        ) -> Result<(), LifecycleControlError> {
+            let mut model = self.0.borrow_mut();
+            model.staged.retain(|(pid, _)| *pid != requester);
+            model.discarded.push((service, requester));
+            Ok(())
         }
 
         /// As the kernel: the requester's staged hand-over is used up; it attaches only when

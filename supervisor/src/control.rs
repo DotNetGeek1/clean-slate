@@ -26,6 +26,18 @@ pub trait LifecycleControl {
         Err(LifecycleControlError::Unsupported)
     }
 
+    /// #459: init answered `requester`'s `START_WITH` of `service` (0 when no row has the name)
+    /// without starting anything: the kernel discards the hand-over `requester` staged, so it
+    /// serves no later `START_WITH`. Nothing is started. A transport without it refuses.
+    fn discard_hand_over(
+        &mut self,
+        service: ServiceId,
+        requester: u64,
+    ) -> Result<(), LifecycleControlError> {
+        let _ = (service, requester);
+        Err(LifecycleControlError::Unsupported)
+    }
+
     /// Poll or dequeue the next lifecycle event for `service`, if any.
     fn poll_event(
         &mut self,

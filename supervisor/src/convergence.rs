@@ -315,6 +315,17 @@ where
             .map_err(ConvergedSupervisorError::Supervisor)
     }
 
+    /// #459: [`SupervisorRuntime::discard_hand_over`].
+    pub fn discard_hand_over(
+        &mut self,
+        service: ServiceId,
+        requester: u64,
+    ) -> Result<(), ConvergedSupervisorError> {
+        self.supervisor
+            .discard_hand_over(service, requester)
+            .map_err(ConvergedSupervisorError::Supervisor)
+    }
+
     pub fn handle_lifecycle_event(
         &mut self,
         event: LifecycleEvent,

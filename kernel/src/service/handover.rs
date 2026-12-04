@@ -22,6 +22,19 @@
 //!
 //! The arm lives for one syscall: [`finish_start`] clears it, so nothing armed outlives the
 //! start that armed it, and no later start of the row (a restart) carries the file.
+//!
+//! A stage serves one `START_WITH` at most. The arm takes it whatever comes next, and when init
+//! answers a `START_WITH` without starting anything (the row is running, busy, down or has no
+//! such name) it asks the kernel to discard it ([`discard_for_start`], syscall 4 with
+//! `LIFECYCLE_HAND_OVER_DISCARD`), through the same check as the arm. Otherwise a stage lasts
+//! until its requester stages again or is no longer the instance that staged it.
+//!
+//! Every refused or discarded hand-over is a refused `Delegate` record charged to the
+//! requester naming the staged file (`resource_id`) and the row it was staged for (`handle`,
+//! which a refused hand-over leaves free: no capability was minted). A stage that is replaced
+//! by the requester's next stage, or outlived by it, is not recorded again: the lookup that
+//! staged it is the requester's own authorized object use (`authorize_object_op`), no
+//! authority moved, and nothing else can use it.
 
 use clean_slate_capability::{CapabilityError, CapabilityHandle, HolderId, Rights};
 use clean_slate_native_abi::handover::{HandOverMode, HANDED_OVER_NAME_MAX};
@@ -177,29 +190,43 @@ impl HandOvers {
     /// The `Start` of `target` names `requester`, whose live instance generation is
     /// `generation`: takes the requester's staged hand-over (it is used up whatever the
     /// answer) and arms it for this start when it was staged by this very instance for this
-    /// very row.
+    /// very row. A refusal returns what was taken, if anything, for its record.
     pub(crate) fn arm(
         &mut self,
         requester: HolderId,
         generation: Option<u64>,
         target: ServiceId,
-    ) -> Result<(), ArmRefusal> {
+    ) -> Result<(), (ArmRefusal, Option<Staged>)> {
         self.armed = None;
         self.outcome = None;
-        let slot = self
-            .staged
-            .iter()
-            .position(|entry| entry.is_some_and(|entry| entry.requester == requester))
-            .ok_or(ArmRefusal::NothingStaged)?;
-        let staged = self.staged[slot].take().ok_or(ArmRefusal::NothingStaged)?;
+        let staged = self
+            .take_staged(requester)
+            .ok_or((ArmRefusal::NothingStaged, None))?;
         if generation != Some(staged.requester_generation) {
-            return Err(ArmRefusal::RequesterGone);
+            return Err((ArmRefusal::RequesterGone, Some(staged)));
         }
         if staged.target != target {
-            return Err(ArmRefusal::WrongTarget);
+            return Err((ArmRefusal::WrongTarget, Some(staged)));
         }
         self.armed = Some(staged);
         Ok(())
+    }
+
+    /// The row `requester`'s staged hand-over is for, if it staged one.
+    pub(crate) fn staged_target(&self, requester: HolderId) -> Option<ServiceId> {
+        self.staged
+            .iter()
+            .flatten()
+            .find(|entry| entry.requester == requester)
+            .map(|entry| entry.target)
+    }
+
+    /// Takes `requester`'s staged hand-over, if it staged one.
+    pub(crate) fn take_staged(&mut self, requester: HolderId) -> Option<Staged> {
+        self.staged
+            .iter_mut()
+            .find(|entry| entry.is_some_and(|entry| entry.requester == requester))
+            .and_then(Option::take)
     }
 
     /// The hand-over armed for the launch of `target`, taken: only the first launch page of
@@ -337,6 +364,7 @@ pub(crate) fn arm_for_start(
     requester: u64,
 ) -> Result<(), u64> {
     use clean_slate_capability::syscall_abi::{SYSCALL_EACCES, SYSCALL_EINVAL};
+    use clean_slate_native_abi::handover::LIFECYCLE_HAND_OVER_REFUSED;
     use clean_slate_service_lifecycle::{ControlRequestKind, LifecycleMessage};
     let service = match LifecycleMessage::decode(message) {
         Ok((LifecycleMessage::ControlRequest(request), _))
@@ -359,25 +387,97 @@ pub(crate) fn arm_for_start(
     let requester = HolderId(requester);
     match hand_overs().arm(requester, live_generation(requester), service) {
         Ok(()) => Ok(()),
-        Err(refusal) => {
+        Err((refusal, staged)) => {
             crate::diagnostics::log::kernel_log_fmt(format_args!(
                 "[HAND] arm from={} service={:#x} result={}\n",
                 requester.0,
                 service.0,
                 refusal.name()
             ));
-            crate::capability::audit::record(
-                clean_slate_capability::AuditEvent::new(
-                    clean_slate_capability::AuditKind::Delegate,
-                    requester,
-                    clean_slate_capability::ResourceRef::object(0),
-                    Rights::empty(),
-                )
-                .with_result(Err(CapabilityError::UnauthorizedHolder)),
-            );
-            Err(SYSCALL_EACCES)
+            let error = match refusal {
+                ArmRefusal::NothingStaged | ArmRefusal::RequesterGone => {
+                    CapabilityError::UnauthorizedHolder
+                }
+                ArmRefusal::WrongTarget => CapabilityError::WrongResource,
+            };
+            // The staged file and the row it was staged for; with nothing staged, the row
+            // being started.
+            let (file, target) = staged.map_or((0, service), |staged| (staged.file, staged.target));
+            crate::capability::audit::record(refused_record(requester, file, target, error));
+            Err(LIFECYCLE_HAND_OVER_REFUSED)
         }
     }
+}
+
+/// A refused or discarded hand-over's `Delegate` record, charged to `requester`: the staged
+/// `file` (`resource_id`) and the row `target` it was staged for, in `handle`, which a refused
+/// hand-over leaves free (no capability was minted), as access and launch records carry an
+/// app there.
+fn refused_record(
+    requester: HolderId,
+    file: u64,
+    target: ServiceId,
+    error: CapabilityError,
+) -> clean_slate_capability::AuditEvent {
+    let mut event = clean_slate_capability::AuditEvent::new(
+        clean_slate_capability::AuditKind::Delegate,
+        requester,
+        clean_slate_capability::ResourceRef::object(file),
+        Rights::empty(),
+    )
+    .with_result(Err(error));
+    event.handle = u64::from(target.0);
+    event
+}
+
+/// Syscall 4 with `r9` = `requester | LIFECYCLE_HAND_OVER_DISCARD`: init answered the
+/// requester's `START_WITH` without starting anything, so its staged hand-over is discarded.
+/// Init (`supervisor_pid`, presenting `handle`) must hold lifecycle control covering the row
+/// the hand-over was staged for, as for the arm; with nothing staged, any lifecycle control it
+/// holds. The message must be a `Start` (of the row init was asked for). Nothing is started.
+/// Returns the syscall status of a refusal; the staged hand-over is kept then.
+pub(crate) fn discard_for_start(
+    supervisor_pid: u64,
+    handle: u64,
+    message: &[u8],
+    requester: u64,
+) -> Result<(), u64> {
+    use clean_slate_capability::syscall_abi::{SYSCALL_EACCES, SYSCALL_EINVAL};
+    use clean_slate_service_lifecycle::{ControlRequestKind, LifecycleMessage};
+    let asked = match LifecycleMessage::decode(message) {
+        Ok((LifecycleMessage::ControlRequest(request), _))
+            if request.kind == ControlRequestKind::Start =>
+        {
+            request.service
+        }
+        _ => return Err(SYSCALL_EINVAL),
+    };
+    if requester == supervisor_pid || u32::try_from(requester).is_err() {
+        return Err(SYSCALL_EINVAL);
+    }
+    let requester = HolderId(requester);
+    let target = hand_overs().staged_target(requester);
+    if unsafe { super::capability::lifecycle_capabilities_mut() }
+        .lifecycle_control
+        .authorize_lifecycle_control(supervisor_pid, handle, target)
+        .is_err()
+    {
+        return Err(SYSCALL_EACCES);
+    }
+    let Some(staged) = hand_overs().take_staged(requester) else {
+        return Ok(());
+    };
+    crate::diagnostics::log::kernel_log_fmt(format_args!(
+        "[HAND] discard from={} service={:#x} object={:#x} asked={:#x} result=not-started\n",
+        requester.0, staged.target.0, staged.file, asked.0
+    ));
+    crate::capability::audit::record(refused_record(
+        requester,
+        staged.file,
+        staged.target,
+        CapabilityError::Revoked,
+    ));
+    Ok(())
 }
 
 /// The launch of `service`'s new instance `pid`: mints it the hand-over armed for this start,
@@ -445,14 +545,8 @@ pub(crate) fn finish_start(started: Option<u64>) {
     let refused = |staged: &Staged, receiver: u64, error: CapabilityError, why: &str| {
         log("give", staged, receiver, why);
         crate::capability::audit::record(
-            AuditEvent::new(
-                AuditKind::Delegate,
-                staged.requester,
-                ResourceRef::object(staged.file),
-                Rights::empty(),
-            )
-            .with_subject(HolderId(receiver))
-            .with_result(Err(error)),
+            refused_record(staged.requester, staged.file, staged.target, error)
+                .with_subject(HolderId(receiver)),
         );
     };
     match finished {
@@ -543,6 +637,18 @@ mod tests {
         }
     }
 
+    /// [`HandOvers::arm`], with the refusal alone.
+    fn arm(
+        hand_overs: &mut HandOvers,
+        requester: HolderId,
+        generation: Option<u64>,
+        target: ServiceId,
+    ) -> Result<(), ArmRefusal> {
+        hand_overs
+            .arm(requester, generation, target)
+            .map_err(|(refusal, _)| refusal)
+    }
+
     fn live(pairs: &'static [(u64, u64)]) -> impl Fn(HolderId) -> Option<u64> {
         move |holder| {
             pairs
@@ -607,6 +713,44 @@ mod tests {
         assert_eq!(hand_overs.staged_by(HolderId(24)).unwrap().file, 9);
     }
 
+    /// L1: a `START_WITH` init answers without a start (Documents already running) discards
+    /// the requester's stage, so a later `START_WITH` without a fresh stage attaches nothing.
+    /// A refused arm hands back what it took, so its record names the file and the row.
+    #[test]
+    fn a_discarded_stage_attaches_nothing_later_and_a_refusal_names_what_it_took() {
+        let everyone = live(&[(20, 1), (21, 1)]);
+        let mut hand_overs = HandOvers::new();
+        hand_overs.stage(staged(SHELL, 1, 5), &everyone).unwrap();
+        hand_overs.stage(staged(PICKER, 1, 7), &everyone).unwrap();
+        // `open a.txt` while Documents runs: init answers already-running and discards.
+        assert_eq!(hand_overs.staged_target(SHELL), Some(DOCUMENTS));
+        assert_eq!(hand_overs.take_staged(SHELL).map(|s| s.file), Some(5));
+        assert_eq!(hand_overs.staged_target(SHELL), None);
+        assert_eq!(hand_overs.take_staged(SHELL), None);
+        // Another requester's stage is untouched.
+        assert_eq!(hand_overs.staged_by(PICKER).map(|s| s.file), Some(7));
+        // Documents has stopped; a `START_WITH` with no fresh stage attaches nothing.
+        assert_eq!(
+            hand_overs.arm(SHELL, Some(1), DOCUMENTS),
+            Err((ArmRefusal::NothingStaged, None))
+        );
+        assert_eq!(hand_overs.take_armed(DOCUMENTS), None);
+        assert_eq!(hand_overs.finish(), None);
+        // A refused arm returns the record it used up.
+        assert_eq!(
+            hand_overs.arm(PICKER, Some(1), MONITOR),
+            Err((ArmRefusal::WrongTarget, Some(staged(PICKER, 1, 7))))
+        );
+        // The refusal record carries the staged file and the row it was staged for.
+        let record = refused_record(PICKER, 7, DOCUMENTS, CapabilityError::WrongResource);
+        assert_eq!(
+            (record.actor, record.resource_id, record.handle),
+            (PICKER, 7, u64::from(DOCUMENTS.0))
+        );
+        assert_eq!(record.kind, clean_slate_capability::AuditKind::Delegate);
+        assert!(!record.is_allowed());
+    }
+
     /// The arm takes the requester's own staged hand-over, for the row being started, from
     /// the instance that staged it; every refusal uses it up and arms nothing.
     #[test]
@@ -614,19 +758,19 @@ mod tests {
         let everyone = live(&[(20, 1), (21, 1)]);
         let mut hand_overs = HandOvers::new();
         assert_eq!(
-            hand_overs.arm(SHELL, Some(1), DOCUMENTS),
+            arm(&mut hand_overs, SHELL, Some(1), DOCUMENTS),
             Err(ArmRefusal::NothingStaged)
         );
         hand_overs.stage(staged(PICKER, 1, 7), &everyone).unwrap();
         // Another requester's hand-over is not the shell's to attach.
         assert_eq!(
-            hand_overs.arm(SHELL, Some(1), DOCUMENTS),
+            arm(&mut hand_overs, SHELL, Some(1), DOCUMENTS),
             Err(ArmRefusal::NothingStaged)
         );
         assert!(hand_overs.staged_by(PICKER).is_some());
         // A start of another row uses it up and arms nothing.
         assert_eq!(
-            hand_overs.arm(PICKER, Some(1), MONITOR),
+            arm(&mut hand_overs, PICKER, Some(1), MONITOR),
             Err(ArmRefusal::WrongTarget)
         );
         assert_eq!(hand_overs.staged_by(PICKER), None);
@@ -635,18 +779,18 @@ mod tests {
         // A requester that is not the instance that staged it (pid reused).
         hand_overs.stage(staged(SHELL, 1, 5), &everyone).unwrap();
         assert_eq!(
-            hand_overs.arm(SHELL, Some(2), DOCUMENTS),
+            arm(&mut hand_overs, SHELL, Some(2), DOCUMENTS),
             Err(ArmRefusal::RequesterGone)
         );
         hand_overs.stage(staged(SHELL, 1, 5), &everyone).unwrap();
         assert_eq!(
-            hand_overs.arm(SHELL, None, DOCUMENTS),
+            arm(&mut hand_overs, SHELL, None, DOCUMENTS),
             Err(ArmRefusal::RequesterGone)
         );
         assert_eq!(hand_overs.finish(), None);
         // The good case: armed for this start of Documents only, taken once.
         hand_overs.stage(staged(SHELL, 1, 5), &everyone).unwrap();
-        hand_overs.arm(SHELL, Some(1), DOCUMENTS).unwrap();
+        arm(&mut hand_overs, SHELL, Some(1), DOCUMENTS).unwrap();
         assert_eq!(hand_overs.staged_by(SHELL), None, "used up");
         assert_eq!(hand_overs.take_armed(MONITOR), None);
         let taken = hand_overs.take_armed(DOCUMENTS).unwrap();
@@ -666,7 +810,7 @@ mod tests {
         let mut hand_overs = HandOvers::new();
         // Armed, then the launch failed before its launch page.
         hand_overs.stage(staged(SHELL, 1, 5), &everyone).unwrap();
-        hand_overs.arm(SHELL, Some(1), DOCUMENTS).unwrap();
+        arm(&mut hand_overs, SHELL, Some(1), DOCUMENTS).unwrap();
         assert_eq!(
             hand_overs.finish(),
             Some(Finished::Unreached(staged(SHELL, 1, 5)))
@@ -675,7 +819,7 @@ mod tests {
         assert_eq!(hand_overs.finish(), None);
         // Minted for pid 40.
         hand_overs.stage(staged(SHELL, 1, 5), &everyone).unwrap();
-        hand_overs.arm(SHELL, Some(1), DOCUMENTS).unwrap();
+        arm(&mut hand_overs, SHELL, Some(1), DOCUMENTS).unwrap();
         let taken = hand_overs.take_armed(DOCUMENTS).unwrap();
         let handle = CapabilityHandle::decode(0x0001_0009).unwrap();
         hand_overs.note(Outcome::Minted {
@@ -693,7 +837,7 @@ mod tests {
         assert_eq!(hand_overs.finish(), None);
         // A refused mint is reported as refused.
         hand_overs.stage(staged(SHELL, 1, 5), &everyone).unwrap();
-        hand_overs.arm(SHELL, Some(1), DOCUMENTS).unwrap();
+        arm(&mut hand_overs, SHELL, Some(1), DOCUMENTS).unwrap();
         let taken = hand_overs.take_armed(DOCUMENTS).unwrap();
         hand_overs.note(Outcome::Refused {
             staged: taken,
@@ -708,13 +852,13 @@ mod tests {
         ));
         // A new arm forgets anything a previous start left.
         hand_overs.stage(staged(SHELL, 1, 5), &everyone).unwrap();
-        hand_overs.arm(SHELL, Some(1), DOCUMENTS).unwrap();
+        arm(&mut hand_overs, SHELL, Some(1), DOCUMENTS).unwrap();
         hand_overs.note(Outcome::Refused {
             staged: staged(SHELL, 1, 5),
             error: CapabilityError::MissingRight,
         });
         assert_eq!(
-            hand_overs.arm(SHELL, Some(1), DOCUMENTS),
+            arm(&mut hand_overs, SHELL, Some(1), DOCUMENTS),
             Err(ArmRefusal::NothingStaged)
         );
         assert_eq!(hand_overs.finish(), None);

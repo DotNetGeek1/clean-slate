@@ -404,6 +404,20 @@ fn handle_syscall_lifecycle_control(frame: &mut SyscallContext) {
     // only for the holder of the row's lifecycle control, and only for one this very requester
     // staged for this very row; otherwise nothing starts.
     let hand_over_from = frame.r9;
+    // A discard (init answered a `START_WITH` without starting anything): the requester's
+    // staged hand-over goes, under the same check as the arm, and nothing starts.
+    if hand_over_from & clean_slate_native_abi::handover::LIFECYCLE_HAND_OVER_DISCARD != 0 {
+        frame.rax = match crate::service::handover::discard_for_start(
+            sender_pid,
+            frame.rdi,
+            &message[..message_length],
+            hand_over_from & !clean_slate_native_abi::handover::LIFECYCLE_HAND_OVER_DISCARD,
+        ) {
+            Ok(()) => 0,
+            Err(status) => status,
+        };
+        return;
+    }
     if hand_over_from != 0 {
         if let Err(status) = crate::service::handover::arm_for_start(
             sender_pid,

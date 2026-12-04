@@ -5353,6 +5353,24 @@ mod tests {
         }
     }
 
+    /// #459: a receiver whose capability slots are full (its allowance is set only after its
+    /// launch page is written, so the mint counts against the default quota) is minted
+    /// nothing: the mint is refused and the launch fails with it.
+    #[test]
+    fn a_hand_over_to_a_receiver_with_no_free_slot_mints_nothing() {
+        let rwd = Rights::READ.union(Rights::WRITE).union(Rights::DIRECTORY);
+        let mut table = CapabilityTable::<32>::with_holder_quota(2);
+        let home = grant_folder(&mut table, SHELL, HOME, rwd);
+        grant_folder(&mut table, DOCS, HOME, rwd);
+        grant_folder(&mut table, DOCS, directory::DOCUMENTS_DIRECTORY_ID, rwd);
+        let before = table.live_count();
+        assert_eq!(
+            mint_handed_over_in(&mut table, &staged(home, Rights::READ), DOCS),
+            Err(CapabilityError::QuotaExceeded)
+        );
+        assert_eq!(table.live_count(), before);
+    }
+
     /// #459: the mint goes through the requester's own capability only: another holder's
     /// handle, a capability on another folder, a names-only one, a revoked one (the requester
     /// exited) or a folder for a file mint nothing.

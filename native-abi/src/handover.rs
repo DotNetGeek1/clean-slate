@@ -19,7 +19,11 @@
 //!    `Start`, and passes the requester's pid from the kernel's envelope to the kernel with the
 //!    start (syscall 4, `r9`, [`LIFECYCLE_HAND_OVER_FROM_REGISTER`]). The kernel takes the
 //!    requester's staged hand-over only when its target is the row being started and the
-//!    requester is still the instance that staged it; otherwise nothing starts.
+//!    requester is still the instance that staged it; otherwise nothing starts
+//!    ([`LIFECYCLE_HAND_OVER_REFUSED`]). When init answers without starting anything (the row
+//!    is running, busy, down or unknown, or it refused the start before asking the kernel),
+//!    it discards the requester's staged hand-over instead
+//!    ([`LIFECYCLE_HAND_OVER_DISCARD`]), so a stage serves one `START_WITH` at most.
 //! 3. **The grant.** While the new instance's launch page is written, the kernel mints it a
 //!    capability on the one file, a child of the requester's folder capability: the staged
 //!    rights, attenuated to what that capability still holds (a capability that lost one mints
@@ -34,7 +38,8 @@
 //! The capability reaches its file and nothing else, through the requester's folder: the
 //! storage service checks the file is still inside it on every request. Revoking the parent
 //! (the requester exiting) revokes it. A row that is already running gets nothing: the start
-//! answers `AlreadyRunning` and the staged hand-over is used up.
+//! answers `AlreadyRunning` and init discards the staged hand-over, so a later `START_WITH`
+//! without a fresh stage attaches nothing.
 
 /// Syscall 8 (`SYSCALL_NR_CAP_OBJECT`) subop: stage a hand-over. `rsi` = the requester's folder
 /// capability, `rdx` = pointer to an `ObjectSubmitAt` descriptor, `r10` = its length
@@ -51,9 +56,24 @@ pub const OBJECT_SUBOP_HAND_OVER: u64 = 10;
 
 /// Syscall 4 (`LIFECYCLE_CONTROL`) register that names the requester whose staged hand-over a
 /// `Start` attaches (`r9`, the sixth argument; 0 for none). Only a `Start` may name one, and
-/// only the holder of the row's lifecycle control (init). `EACCES` when the requester staged
-/// none for that row or is not the instance that staged it; nothing is started then.
+/// only the holder of the row's lifecycle control (init). [`LIFECYCLE_HAND_OVER_REFUSED`] when
+/// the requester staged none for that row or is not the instance that staged it; nothing is
+/// started then. `EACCES` is a caller without that lifecycle control, as for any `Start`.
 pub const LIFECYCLE_HAND_OVER_FROM_REGISTER: usize = 5;
+
+/// Syscall 4 status: the kernel would not arm the requester's staged hand-over for this
+/// `Start` (none staged, staged for another row, or the requester is not the instance that
+/// staged it). The requester's staged hand-over is used up and nothing was started. Apart from
+/// `EACCES`, so init tells a refused hand-over from any other refusal of the start.
+pub const LIFECYCLE_HAND_OVER_REFUSED: u64 = u64::MAX - 0x459;
+
+/// Set in syscall 4's `r9` beside the requester's pid: discard the requester's staged
+/// hand-over and start nothing. Init sends it, with a `Start` of the row it was asked for (or
+/// row 0 when no row has the name), after a `START_WITH` that it answered without starting
+/// anything, so no stage outlives the request it was made for. The kernel checks the caller as
+/// for the arm: it must hold lifecycle control covering the row the hand-over was staged for.
+/// Returns 0 (also when nothing was staged), `EACCES` for a caller without that control.
+pub const LIFECYCLE_HAND_OVER_DISCARD: u64 = 1 << 63;
 
 /// The rights a person chose for the file.
 #[repr(u64)]
@@ -151,6 +171,11 @@ mod tests {
             assert_eq!(HandOverMode::from_u64(raw), None);
         }
         assert!(!HandOverMode::Read.writable() && HandOverMode::ReadWrite.writable());
+        // The refusal is its own status, and the discard bit is above any pid.
+        use crate::status::Status;
+        assert_ne!(LIFECYCLE_HAND_OVER_REFUSED, crate::status::STATUS_EACCES);
+        assert!(Status::from_raw(LIFECYCLE_HAND_OVER_REFUSED).is_none());
+        assert!(LIFECYCLE_HAND_OVER_DISCARD > u64::from(u32::MAX));
     }
 
     #[test]
