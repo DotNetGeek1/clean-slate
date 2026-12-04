@@ -171,13 +171,41 @@ impl Sample {
     }
 }
 
-/// `[SHELL] installed listed=N shown=M`: the desktop shell's listing of the apps folder.
+const INSTALLED_PREFIX: &str = "[SHELL] installed listed=";
+
+/// The desktop shell's latest `[SHELL] installed listed=N shown=M` line in `segment`.
+fn latest_installed(segment: &str) -> Option<&str> {
+    lines(segment)
+        .filter_map(|line| line.find(INSTALLED_PREFIX).map(|at| line[at..].trim_end()))
+        .last()
+}
+
+/// The desktop shell's latest listing in `segment` found `listed` installed apps, however
+/// many it showed: a listing that ends before init has listed the rows shows none
+/// (`desktop-shell/src/apps.rs`), and the shell prints its counts again only at its next
+/// listing, not when the rows' listing ends.
+fn check_listed(segment: &str, listed: usize) -> Result<(), String> {
+    let want = format!("{INSTALLED_PREFIX}{listed} shown=");
+    match latest_installed(segment) {
+        Some(latest) if latest.starts_with(&want) => Ok(()),
+        Some(latest) => Err(format!(
+            "the shell's latest listing is {latest:?}, not {want:?}…"
+        )),
+        None => Err(format!("no {want:?}…")),
+    }
+}
+
+/// `[SHELL] installed listed=N shown=M`: the desktop shell's latest listing of the apps folder
+/// in `segment` found these counts. The shell prints the line only when the counts change, so
+/// the latest one is what the rail shows now.
 fn check_installed(segment: &str, listed: usize, shown: usize) -> Result<(), String> {
-    let want = format!("[SHELL] installed listed={listed} shown={shown}");
-    if lines(segment).any(|line| line.trim_end().ends_with(&want)) {
-        Ok(())
-    } else {
-        Err(format!("no {want:?}"))
+    let want = format!("{INSTALLED_PREFIX}{listed} shown={shown}");
+    match latest_installed(segment) {
+        Some(latest) if latest == want => Ok(()),
+        Some(latest) => Err(format!(
+            "the shell's latest listing is {latest:?}, not {want:?}"
+        )),
+        None => Err(format!("no {want:?}")),
     }
 }
 
@@ -358,8 +386,13 @@ fn check_kernel_image(image: &[u8]) -> Result<(), String> {
 }
 
 impl Lane {
-    /// Moves the pointer onto rail slot `slot` and waits for `check` on the output from before
-    /// the move: the pointer coming onto the rail makes the shell list the apps folder.
+    /// Moves the pointer onto rail slot `slot` and waits for `check` on the output from
+    /// `since`, the transcript offset from before the serial command that changed the apps
+    /// folder: the pointer coming onto the rail makes the shell list the folder, but a listing
+    /// the shell already had pending (it lists at most once a second, and the pointer was on
+    /// the rail for the click before) may run while the command is still writing, and the
+    /// shell prints its counts only when they change, so the line can come before the move.
+    /// No listing before `since` can count: it could not have seen the change.
     ///
     /// The pointer stops [`HOVER_NUDGE`] pixels left of the slot's centre, so the click that
     /// follows ([`Lane::rail_click`], at the centre) moves it again. The rail works out which
@@ -368,6 +401,7 @@ impl Lane {
     fn onto_rail(
         &mut self,
         slot: usize,
+        since: usize,
         what: &str,
         check: &mut dyn FnMut(&str) -> Result<(), String>,
     ) -> Result<(), XtaskError> {
@@ -375,12 +409,11 @@ impl Lane {
             return self.session.fail(format!("the rail has no slot {slot}"));
         };
         let at = center(item);
-        let from = self.session.offset();
         self.move_to(Point {
             x: at.x - HOVER_NUDGE,
             y: at.y,
         })?;
-        self.session.mark_at(from);
+        self.session.mark_at(since);
         self.session.wait(what, STEP_TIMEOUT, check)
     }
 
@@ -472,6 +505,14 @@ fn check_second_boot(segment: &str) -> Result<(), String> {
     check_boot(&segment[at..]).map_err(|error| format!("the second boot: {error}"))
 }
 
+/// The output of the boot after the reset: from its kernel banner on; empty before it.
+fn second_boot_output(segment: &str) -> &str {
+    let banner = String::from_utf8_lossy(KERNEL_BOOT_BANNER);
+    segment
+        .find(banner.as_ref())
+        .map_or("", |at| &segment[at..])
+}
+
 /// The rows' pids a boot's checks need: the serial shell's and the desktop shell's.
 fn shells(segment: &str) -> Result<(u64, u64), String> {
     Ok((
@@ -496,12 +537,16 @@ fn first_boot(lane: &mut Lane, greeter: &Sample) -> Result<(), XtaskError> {
     println!("\n[SAP ] serial shell pid={shell}, desktop shell pid={desktop}; the kernel image holds no sample");
 
     println!("\n[SAP ] step: install {GREETER} from the serial shell");
+    let since = lane.session.offset();
     lane.install(shell, greeter, "none")?;
 
     println!("\n[SAP ] step: start {GREETER} from the rail");
-    lane.onto_rail(FIRST_INSTALLED_SLOT, "rail listing", &mut |segment| {
-        check_installed(segment, 1, 1)
-    })?;
+    lane.onto_rail(
+        FIRST_INSTALLED_SLOT,
+        since,
+        "rail listing",
+        &mut |segment| check_installed(segment, 1, 1),
+    )?;
     let pid = lane.rail_click(FIRST_INSTALLED_SLOT, "greeter start", &mut |segment| {
         check_started(segment, GREETER, greeter.program, desktop)
     })?;
@@ -527,17 +572,15 @@ fn second_boot(lane: &mut Lane, greeter: &Sample, netcheck: &Sample) -> Result<(
         }
     })?;
     lane.session.mark();
+    let reset_at = lane.session.offset();
     // The pointer is where the compositor of the new boot puts it.
     lane.pointer = START;
     let (shell, desktop) = lane
         .session
         .wait("second boot", STEP_TIMEOUT * 3, &mut |segment| {
             check_second_boot(segment)?;
-            let banner = String::from_utf8_lossy(KERNEL_BOOT_BANNER);
-            let boot = segment
-                .find(banner.as_ref())
-                .map_or("", |at| &segment[at..]);
-            check_installed(boot, 1, 1)?;
+            let boot = second_boot_output(segment);
+            check_listed(boot, 1)?;
             shells(boot)
         })?;
     println!("\n[SAP ] second boot: serial shell pid={shell}, desktop shell pid={desktop}");
@@ -553,18 +596,29 @@ fn second_boot(lane: &mut Lane, greeter: &Sample, netcheck: &Sample) -> Result<(
     })?;
     // The audit service wrote its ledger at the stop and loads it again: the name stays.
     lane.ledger_names(shell, greeter)?;
+    // The rail must show the app before the click: the shell's latest count this boot.
+    lane.onto_rail(
+        FIRST_INSTALLED_SLOT,
+        reset_at,
+        "rail listing",
+        &mut |segment| check_installed(second_boot_output(segment), 1, 1),
+    )?;
     let pid = lane.rail_click(FIRST_INSTALLED_SLOT, "greeter start", &mut |segment| {
         check_started(segment, GREETER, greeter.program, desktop)
     })?;
     println!("\n[SAP ] {GREETER} pid={pid} started from the rail after the restart");
 
     println!("\n[SAP ] step: install {NETCHECK} with the network client denied");
+    let since = lane.session.offset();
     lane.install(shell, netcheck, "NetworkClient")?;
     // Off the rail and back: the shell lists the folder when the pointer comes onto it.
     lane.move_to(START)?;
-    lane.onto_rail(FIRST_INSTALLED_SLOT + 1, "rail listing", &mut |segment| {
-        check_installed(segment, 2, 2)
-    })?;
+    lane.onto_rail(
+        FIRST_INSTALLED_SLOT + 1,
+        since,
+        "rail listing",
+        &mut |segment| check_installed(segment, 2, 2),
+    )?;
     lane.rail_click(
         FIRST_INSTALLED_SLOT + 1,
         "netcheck refused",
@@ -614,7 +668,7 @@ fn second_boot(lane: &mut Lane, greeter: &Sample, netcheck: &Sample) -> Result<(
             .fail(format!("`app list` still shows {gone:?} after the removal"));
     }
     lane.move_to(START)?;
-    lane.onto_rail(FIRST_INSTALLED_SLOT, "rail listing", &mut |segment| {
+    lane.onto_rail(FIRST_INSTALLED_SLOT, from, "rail listing", &mut |segment| {
         check_installed(segment, 1, 1)
     })?;
     println!("\n[SAP ] {GREETER} is gone from the store and the rail; {NETCHECK} stays");
@@ -754,6 +808,55 @@ mod tests {
             2
         )
         .is_ok());
+        // Only the latest listing counts: the rail shows what it found.
+        let shrunk = format!("{line}[IPC ] console pid=9: [SHELL] installed listed=1 shown=1\n");
+        assert!(check_installed(&shrunk, 2, 2).is_err());
+        assert_eq!(check_installed(&shrunk, 1, 1), Ok(()));
+    }
+
+    /// A local run under load: the second boot's first listing ended before init had listed
+    /// the rows, so it showed none (`shown=0`), and nothing was printed when the rows' listing
+    /// ended. The boot needs only the count listed; the rail must show the app (`shown=1`, the
+    /// next listing, when the pointer comes onto the rail) before the click.
+    #[test]
+    fn a_boot_listing_before_the_rows_shows_none_until_the_next_listing() {
+        let boot = "[IPC ] console pid=9: [SHELL] ready rail=88x800 surfaces=2 dock=none tier=Q1\n\
+                    [IPC ] console pid=9: [SHELL] installed listed=1 shown=0\n\
+                    [IPC ] console pid=9: [SHELL] launcher listed=5\n";
+        assert_eq!(check_listed(boot, 1), Ok(()));
+        assert!(check_listed(boot, 2).is_err());
+        assert!(check_listed("[SHELL] launcher listed=5\n", 1).is_err());
+        assert!(check_installed(boot, 1, 1).is_err());
+        let visited = format!(
+            "{boot}[IPC ] console pid=4: [INPT] pointer settled x=40 y=430\n\
+             [IPC ] console pid=9: [SHELL] installed listed=1 shown=1\n"
+        );
+        assert_eq!(check_installed(&visited, 1, 1), Ok(()));
+        // Only the boot after the banner counts.
+        let banner = String::from_utf8_lossy(KERNEL_BOOT_BANNER);
+        let first = "[IPC ] console pid=9: [SHELL] installed listed=1 shown=1\n";
+        let both = format!("{first}{banner}\n{boot}");
+        assert!(check_installed(second_boot_output(&both), 1, 1).is_err());
+        assert_eq!(second_boot_output(first), "");
+    }
+
+    /// PR #591's first CI run: a listing the shell had pending since the click ran while
+    /// `app install netcheck` was still writing, so its `listed=2` line came before the
+    /// install's audit record and before the lane moved the pointer, and the listing the move
+    /// caused found the same counts and printed nothing. The transcript from before the
+    /// install command holds it; the one from the move, which the lane used to wait on, does not.
+    #[test]
+    fn a_listing_that_ran_during_the_install_counts_from_the_command_on() {
+        let command = "[CON ] app install netcheck.csapp --allow Console --sha256 5bc5\n";
+        let listed = "[IPC ] console pid=9: [SHELL] installed listed=2 shown=2\n";
+        let record =
+            "[IPC ] console pid=7: [ADT ] #210 6 install 32769 allow=0x2 sha=5bc5dde64f43343b\n\
+                      [IPC ] console pid=7: [ADT ] #211 6 appname @0 netcheck\n";
+        let moved = "[IPC ] console pid=4: [INPT] pointer settled x=40 y=494\n";
+        let transcript = format!("{command}{listed}{record}{moved}");
+        assert_eq!(check_installed(&transcript, 2, 2), Ok(()));
+        let from_the_move = &transcript[command.len() + listed.len() + record.len()..];
+        assert!(check_installed(from_the_move, 2, 2).is_err());
     }
 
     #[test]
