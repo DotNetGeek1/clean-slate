@@ -33,6 +33,7 @@ pub struct FakePort {
     fixtures: [Option<(SharedBufferId, u64)>; FAKE_FIXTURES],
     effects: Effects<FakeWake>,
     serve: u64,
+    params: PortParams,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,7 +129,34 @@ impl FakePort {
             fixtures: [None; FAKE_FIXTURES],
             effects: Effects::new(),
             serve,
+            params,
         })
+    }
+
+    /// The port's `max_connections`.
+    pub const fn quota(&self) -> u16 {
+        self.params.max_connections
+    }
+
+    /// The server exits and its next instance registers the port again with the same
+    /// parameters: its clients' connections are left `ServerGone` until they close them.
+    pub fn restart_server(&mut self) -> Result<(), u64> {
+        self.exit_holder(FAKE_SERVER.holder);
+        self.core
+            .register(
+                FAKE_RESOURCE,
+                FAKE_SERVER.holder,
+                FAKE_SERVER.generation,
+                self.params,
+            )
+            .map_err(|_| STATUS_ENOSPC)?;
+        self.serve = grant_capability(
+            &mut self.table,
+            FAKE_SERVER.holder,
+            FAKE_RESOURCE,
+            Rights::GFX_SERVE,
+        )?;
+        Ok(())
     }
 
     pub const fn caller(holder: HolderId) -> Caller {

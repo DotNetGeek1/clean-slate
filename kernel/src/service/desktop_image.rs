@@ -47,6 +47,19 @@ pub(crate) const COMPOSITOR_PORT_PARAMS: PortParams = PortParams {
 
 const _: () = assert!(COMPOSITOR_PORT_PARAMS.validate().is_ok());
 
+/// #569: the kernel's four ports, every one registered on the default desktop, reserve their
+/// quotas from the one connection pool. Raising a quota past what the pool can serve fails the
+/// build here, rather than the port's registration at boot; a fifth port needs a registry slot
+/// and a term here.
+const _: () = {
+    let quotas = COMPOSITOR_PORT_PARAMS.max_connections as usize
+        + crate::capability::console::CONSOLE_PORT_PARAMS.max_connections as usize
+        + crate::capability::launcher::LAUNCHER_PORT_PARAMS.max_connections as usize
+        + crate::capability::ledger::LEDGER_PORT_PARAMS.max_connections as usize;
+    assert!(super::port::PORT_REGISTRY_CAPACITY == 4);
+    assert!(quotas <= clean_slate_native_abi::port::PORT_CONNECTION_POOL);
+};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DesktopRole {
     Compositor,

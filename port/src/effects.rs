@@ -19,7 +19,7 @@ pub enum Effect<B> {
 /// Distinct effects of one operation are at most `4 * PORTS + 2 * CONNS` (a server wake, a
 /// send-space wake and two signal bits per port, a wake and a client signal bit per
 /// connection); `PortCore::new` asserts that bound fits.
-pub const EFFECTS_CAPACITY: usize = 48;
+pub const EFFECTS_CAPACITY: usize = 80;
 
 /// One operation revokes at most every undelivered transfer child, which is at most
 /// `PORTS * PORT_MAX_TRANSFERS_IN_FLIGHT`; `PortCore::new` asserts that bound fits.

@@ -103,6 +103,11 @@ pub struct Connection {
 
 impl Connection {
     /// Finds the caller's connect capability for (`class`, `resource_id`) and connects with it.
+    ///
+    /// The port's per-holder limit counts the caller's connections for the resource across
+    /// server instances, those a gone server left ([`PortEvent::ServerGone`]) included (#569):
+    /// after the server restarts, close the dead connection before connecting again, or this is
+    /// refused (`ENOSPC`) until it is closed.
     pub fn connect<S: Syscalls>(
         sys: &mut S,
         class: ResourceClass,

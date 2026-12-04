@@ -8,8 +8,9 @@
 //!   choice is sent to the compositor and saved at once, so a stop notice has nothing to save.
 //! - **settings-apply** (`Grant::SettingsReader`): the Settings row's state directory in the
 //!   launch page's directory fields, `READ | DIRECTORY` only. It reads the record, sends the
-//!   layout and display size when there is one, reports ready, closes the connection and waits
-//!   for the stop notice. It draws nothing.
+//!   layout and display size when there is one, closes the connection, reports ready and exits
+//!   with code 0 (#568: a one-shot row, so it holds no process slot and no `GFX_SETTINGS` after
+//!   boot). It draws nothing.
 //!
 //! Authority is exactly what the row grants: `Graphics{GFX_CONNECT | GFX_SETTINGS}`
 //! (`Grant::GraphicsAppRole` with `Grant::GraphicsSettings`), the console its lines go to,
@@ -224,22 +225,6 @@ fn boot_apply(log: &Log, boot: &DesktopLaunchPage, dir: Directory) {
     client.shut_down();
 }
 
-/// The boot instance stays until init stops it: an at-boot row that exited would never count
-/// as settled.
-fn wait_for_stop() {
-    let Ok(work) = WorkSet::create(&mut Kernel) else {
-        return;
-    };
-    let stop = process::StopNotice::bind(&mut Kernel, work, STOP_BIT);
-    loop {
-        match work.wait(&mut Kernel, stop.mask(), Wait::FOREVER) {
-            Ok(ready) if stop.asked(ready) => return,
-            Ok(_) => {}
-            Err(_) => return,
-        }
-    }
-}
-
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     // SAFETY: the launch policy maps and fills the launch page before entry.
@@ -250,9 +235,11 @@ pub extern "C" fn _start() -> ! {
         if let Some(dir) = settings_state(&boot) {
             log.line("[SET ] boot start\n");
             boot_apply(&log, &boot, dir);
+            // #568: ready, then a clean exit: the kernel counts the row done and revokes its
+            // capabilities with the rest of the process. Init takes the ready report as the
+            // end of the job only together with that exit.
             let _ = process::report_ready(&mut Kernel, 0);
-            wait_for_stop();
-            log.line("[SET ] boot exit reason=stopped\n");
+            log.line("[SET ] boot exit reason=done\n");
             process::exit();
         }
     }
@@ -276,7 +263,8 @@ fn out_of_memory(layout: Layout) -> ! {
     exit_out_of_memory((handle != NO_CONSOLE).then_some(handle), "[SET ]", layout)
 }
 
+/// A nonzero code: the boot instance's exit counts as done only with code 0 (#568).
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
-    process::exit();
+    process::exit_with(1);
 }

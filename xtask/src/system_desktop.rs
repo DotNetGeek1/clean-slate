@@ -129,12 +129,13 @@ const NO_DISPLAY: &str =
     "[KERN] boot profile=desktop has no display output; booting base, desktop rows not declared";
 pub(crate) const SETTLED_DESKTOP: &str =
     "[INIT] boot settled running=8 down=0; waiting, no deadline";
-/// The default desktop: twelve rows running (the file picker, #458, is the eleventh and
-/// Settings' boot instance, #473, the twelfth) and the task monitor (#380), Documents (#415)
-/// and Settings (#473) idle until the rail asks; the hostile fixture's window (#480) is idle
-/// too, and only `test-system-isolation` starts it, by name.
+/// The default desktop: eleven rows running (the file picker, #458, is the eleventh), the task
+/// monitor (#380), Documents (#415) and Settings (#473) idle until the rail asks, the hostile
+/// fixture's window (#480) idle too (only `test-system-isolation` starts it, by name), and
+/// Settings' boot instance (#473) done: a one-shot row that applied the saved choices and
+/// exited (#568).
 pub(crate) const SETTLED_TERMINAL_DESKTOP: &str =
-    "[INIT] boot settled running=12 down=0 idle=4; no deadline";
+    "[INIT] boot settled running=11 down=0 idle=4 done=1";
 const SETTLED_BASE: &str = "[INIT] boot settled running=5 down=0; waiting, no deadline";
 /// What the app writes through its console stream once it starts (#310).
 const APP_CONSOLE_GREETING: &str = "playground: console stream open";
@@ -191,7 +192,7 @@ const DESKTOP_MARKERS: [MarkerStep<'static>; 14] = [
 
 /// [`DESKTOP_MARKERS`] on the default desktop: sixteen declared rows (the hostile fixture's
 /// window, #480, the last on-request one), the terminal once the app
-/// is ready, and the settle line with twelve rows running (the file picker, #458, and Settings' boot instance, #473, among them). The terminal's shell depends only on storage and the
+/// is ready, and the settle line with eleven rows running (the file picker, #458, among them) and Settings' boot instance (#473) done (#568). The terminal's shell depends only on storage and the
 /// console service, so it is not ordered against the desktop rows.
 const TERMINAL_DESKTOP_MARKERS: [MarkerStep<'static>; 17] = [
     MarkerStep::Line {

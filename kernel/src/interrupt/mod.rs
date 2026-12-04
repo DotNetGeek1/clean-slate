@@ -711,7 +711,9 @@ pub(crate) fn handle_faulted_userspace_exception(context: &InterruptContext) -> 
     crate::service::native_spawn::on_process_ended(
         pid,
         if exit_trap {
-            clean_slate_native_abi::spawn::ChildStatus::Exited(context.rdi as u32)
+            clean_slate_native_abi::spawn::ChildStatus::Exited(
+                crate::service::control::exit_code_of(context.rdi),
+            )
         } else {
             clean_slate_native_abi::spawn::ChildStatus::Faulted(context.vector as u8)
         },
@@ -720,7 +722,7 @@ pub(crate) fn handle_faulted_userspace_exception(context: &InterruptContext) -> 
     let controller = unsafe { service_lifecycle_controller_mut() };
     // #373: the exit trap of an instance that was asked to stop is its answer, not a failure.
     let published = if exit_trap {
-        controller.notify_exit_trap_live_process(pid, context.error_code as u32)
+        controller.notify_exit_trap_live_process(pid, context.error_code as u32, context.rdi)
     } else {
         controller.notify_faulted_live_process(pid, context.error_code as u32)
     };

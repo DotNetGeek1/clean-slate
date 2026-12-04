@@ -47,10 +47,11 @@ pub const SETTINGS_SERVICE_SPEC: ServiceSpec = ServiceSpec {
 
 /// #473: the Settings image at boot. It reads the Settings row's record through
 /// `Grant::SettingsReader` (`READ | DIRECTORY` on that one directory, never `WRITE`) and sends
-/// the layout and display size with the same graphics rights as the window, then stays until
-/// stopped, drawing nothing: an at-boot row that exits would never settle. It depends on
-/// storage, so a storage service that never comes up leaves this row down and the desktop
-/// running with the compositor's defaults. Not on the launcher.
+/// the layout and display size with the same graphics rights as the window, drawing nothing.
+/// #568: a one-shot row (`Start::AtBootOnce`): it reports ready and exits, so after boot it
+/// holds no process slot and no `GFX_SETTINGS`. It depends on storage, so a storage service
+/// that never comes up leaves this row down and the desktop running with the compositor's
+/// defaults. Not on the launcher.
 pub const SETTINGS_APPLY_SERVICE_SPEC: ServiceSpec = ServiceSpec {
     id: SETTINGS_APPLY_SERVICE_ID,
     image: ServiceImage::Settings,
@@ -66,6 +67,6 @@ pub const SETTINGS_APPLY_SERVICE_SPEC: ServiceSpec = ServiceSpec {
     slot_allowance: None,
     memory_pages: SETTINGS_APPLY_MEMORY_PAGES,
     launch_name: None,
-    start: Start::AtBoot,
+    start: Start::AtBootOnce,
     liveness: Liveness::Off,
 };

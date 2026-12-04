@@ -48,6 +48,9 @@ use crate::Syscalls;
 /// The client process under test.
 pub const CLIENT: HolderId = HolderId(2);
 
+/// The first pid [`FakeKernel::connect_other`] gives other clients.
+pub const OTHER_CLIENTS: u64 = 100;
+
 struct Buffer {
     handle: u64,
     bytes: Vec<u8>,
@@ -962,6 +965,26 @@ impl FakeKernel {
     /// The server process exits.
     pub fn server_exit(&mut self) {
         self.port.exit_holder(FAKE_SERVER.holder);
+    }
+
+    /// The server restarts at once: the port comes back with the same quota, and every
+    /// client's connection is left gone until it closes it.
+    pub fn server_restart(&mut self) {
+        self.port.restart_server().expect("restart");
+    }
+
+    /// The port's `max_connections`.
+    pub fn port_quota(&self) -> u16 {
+        self.port.quota()
+    }
+
+    /// Another client process, pid `holder`, connects to the port and keeps the connection.
+    pub fn connect_other(&mut self, holder: u64) {
+        let cap = self
+            .port
+            .add_client(HolderId(holder))
+            .expect("client capability");
+        self.port.connect(HolderId(holder), cap).expect("connect");
     }
 
     /// Buffers allocated and not yet released.

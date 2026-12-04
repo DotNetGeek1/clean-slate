@@ -59,9 +59,11 @@ pub(crate) const OFF_LINE: &str = "[PWR ] off slp_typ=";
 pub(crate) const RESET_LINE: &str = "[PWR ] reset method=";
 
 /// The `[INIT] stop` lines a system stop of the default desktop must log, in order: every
-/// row init starts at boot, last first except the audit reader, which stops after every row
-/// but storage (#430; init's own `next_to_stop`), each `ok`. The monitor is an on-request row nobody
-/// started. The terminal's shell (native since #392) hangs up when the terminal stops just
+/// row init starts at boot and keeps running, last first except the audit reader, which stops
+/// after every row but storage (#430; init's own `next_to_stop`), each `ok`. The monitor,
+/// Documents, Settings and the hostile fixture's window (#480) are on-request rows nobody
+/// started, and Settings' boot instance (#568) is a one-shot row, done
+/// and gone long before. The terminal's shell (native since #392) hangs up when the terminal stops just
 /// before it, and may exit ahead of its own `Stop`; since #406 the kernel reports an exit once a
 /// system stop has begun as a clean stop, so that row must be `ok` too.
 fn expected_stop_lines() -> Vec<String> {
@@ -302,35 +304,32 @@ mod tests {
         let mut text = format!(
             "[IPC ] console pid=7: [SHELL] rail power={power}\n\
              [IPC ] console pid=7: [SHELL] stop result=accepted\n\
-             [CON ] pid=1: [INIT] system stop requested action={action} services=12\n"
+             [CON ] pid=1: [INIT] system stop requested action={action} services=11\n"
         );
         for line in expected_stop_lines() {
             text.push_str(&format!("[CON ] pid=1: {line}\n"));
         }
         text.push_str(&format!(
-            "[CON ] pid=1: [INIT] system stopped services=12; {action}\n"
+            "[CON ] pid=1: [INIT] system stopped services=11; {action}\n"
         ));
         text
     }
 
     #[test]
-    fn the_default_desktop_stops_its_twelve_boot_rows_last_first_and_audit_before_storage() {
+    fn the_default_desktop_stops_its_eleven_boot_rows_last_first_and_audit_before_storage() {
         let lines = expected_stop_lines();
-        // #458: the file picker stops right after Settings' boot instance.
-        assert_eq!(lines.len(), 12);
-        // Settings' boot instance (#473) is the last row and nothing depends on it.
+        assert_eq!(lines.len(), 11);
+        // Settings' boot instance (#473) is done at boot (#568): the file picker (#458) is the
+        // last boot row still running, and nothing depends on it.
         assert!(
-            lines[0].starts_with("[INIT] stop settings-apply ok"),
+            lines[0].starts_with("[INIT] stop file-picker ok"),
             "{lines:?}"
         );
-        assert!(
-            lines[1].starts_with("[INIT] stop file-picker ok"),
-            "{lines:?}"
-        );
-        assert!(lines[2].starts_with("[INIT] stop terminal ok"), "{lines:?}");
+        assert!(lines[1].starts_with("[INIT] stop terminal ok"), "{lines:?}");
         assert!(lines.iter().all(|line| !line.contains("monitor")));
-        assert!(lines[10].starts_with("[INIT] stop audit ok"), "{lines:?}");
-        assert!(lines[11].starts_with("[INIT] stop storage ok"), "{lines:?}");
+        assert!(lines.iter().all(|line| !line.contains("settings")));
+        assert!(lines[9].starts_with("[INIT] stop audit ok"), "{lines:?}");
+        assert!(lines[10].starts_with("[INIT] stop storage ok"), "{lines:?}");
     }
 
     #[test]
@@ -378,7 +377,7 @@ mod tests {
         assert!(check_stopped(&missing, RailPower::ShutDown, "power-off").is_err());
         let refused = text.replace("result=accepted", "result=already-stopping");
         assert!(check_stopped(&refused, RailPower::ShutDown, "power-off").is_err());
-        let unfinished = text.replace("system stopped services=12; power-off", "");
+        let unfinished = text.replace("system stopped services=11; power-off", "");
         assert!(check_stopped(&unfinished, RailPower::ShutDown, "power-off").is_err());
     }
 
