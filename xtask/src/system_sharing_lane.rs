@@ -730,7 +730,53 @@ fn paste(lane: &mut Lane, documents: u64, rows: Rows) -> Result<(), XtaskError> 
         check_ran(segment, rows.terminal_shell)
     })?;
     println!("\n[SHR ] matched the terminal's shell answered {line:?}");
+
+    // #596: the terminal's shell is not the serial shell, so init answers its start of the
+    // unlisted hostile window as for a name no row has, and the kernel records the refusal
+    // as init receives the request; the audit service prints it.
+    println!("\n[SHR ] step: the terminal's shell asks for the unlisted row");
+    lane.session.mark();
+    lane.type_line(&format!("start {UNLISTED_NAME}"))?;
+    lane.session.input("enter", &InputAction::tap(QCode::RET))?;
+    let lines = lane
+        .session
+        .wait("unlisted", STEP_TIMEOUT, &mut |segment| {
+            check_unlisted_refused(segment, rows.terminal_shell)
+        })?;
+    println!("\n[SHR ] matched {lines:?}");
     Ok(())
+}
+
+/// The unlisted row (#480): only the serial shell's live instance may start it.
+const UNLISTED_NAME: &str = "hostile-window";
+
+/// #596: `shell` was answered as for a name no row has (`no app hostile-window`), and the
+/// audit service printed the kernel's refusal record charged to it: `[ADT ] #S <shell>
+/// unlisted launch`.
+fn check_unlisted_refused(segment: &str, shell: u64) -> Result<Vec<String>, String> {
+    let answer = format!("no app {UNLISTED_NAME}");
+    let answered = guest_lines(segment, shell)
+        .into_iter()
+        .find(|line| line.ends_with(&answer))
+        .ok_or_else(|| format!("the terminal's shell pid={shell} has not said {answer:?}"))?
+        .to_owned();
+    let who = shell.to_string();
+    let record = segment
+        .lines()
+        .filter_map(|line| line.find("[ADT ] #").map(|at| line[at..].trim_end()))
+        .find(|line| {
+            let mut words = line["[ADT ] #".len()..].split_whitespace();
+            let _sequence = words.next();
+            words.next() == Some(who.as_str())
+                && words.collect::<Vec<_>>() == ["unlisted", "launch"]
+        })
+        .ok_or_else(|| {
+            format!(
+                "no audit record of pid={shell}'s refused start: [ADT ] #S {shell} unlisted launch"
+            )
+        })?
+        .to_owned();
+    Ok(vec![answered, record])
 }
 
 /// Step 4: Documents opens [`OUTSIDE`] through the picker, and shows it.
@@ -947,6 +993,31 @@ mod tests {
         ] {
             assert!(
                 check_boot(&mutate(&good, from, to)).is_err(),
+                "{from} -> {to}"
+            );
+        }
+    }
+
+    /// #596: the refused start of the unlisted row needs both the shell's answer and the
+    /// audit record charged to that shell, with the `unlisted` outcome.
+    #[test]
+    fn the_terminal_shell_s_start_of_the_unlisted_row_is_refused_and_recorded() {
+        let good = transcript(&[
+            format!("[IPC ] console pid={TERM_SHELL}: start: no app hostile-window"),
+            "[IPC ] console pid=4: [ADT ] #77 10 unlisted launch".to_owned(),
+        ]);
+        assert_eq!(
+            check_unlisted_refused(&good, TERM_SHELL).map(|lines| lines.len()),
+            Ok(2)
+        );
+        for (from, to) in [
+            ("no app hostile-window", "started hostile-window"),
+            ("#77 10 unlisted", "#77 9 unlisted"),
+            ("unlisted launch", "stopping launch"),
+            ("unlisted launch", "unlisted launch n=2"),
+        ] {
+            assert!(
+                check_unlisted_refused(&mutate(&good, from, to), TERM_SHELL).is_err(),
                 "{from} -> {to}"
             );
         }

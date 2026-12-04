@@ -2149,6 +2149,30 @@ pub(crate) fn with_service_lifecycle_controller<R>(
 static HELD: HeldCount =
     HeldCount::new("lifecycle controller taken again inside a controller method (#521)");
 
+/// #596: host tests of paths that read which pid is a row's live instance: declares `service`
+/// in this thread's controller if it is not yet, and makes `pid` its live instance (or none).
+#[cfg(test)]
+pub(crate) fn set_live_pid_for_tests(service: ServiceId, pid: Option<u64>) {
+    let controller = unsafe { service_lifecycle_controller_mut() };
+    if controller.find_service(service).is_none() {
+        controller
+            .declare_service(service)
+            .expect("test service declared");
+    }
+    let record = controller
+        .services
+        .iter_mut()
+        .find(|entry| entry.service == service)
+        .expect("declared");
+    record.live = pid.map(|pid| LiveServiceInstance {
+        pid,
+        tid: pid,
+        domain_id: pid,
+        generation: InstanceGeneration(1),
+        scheduler_slot: 0,
+    });
+}
+
 /// What a controller method that calls out holds while it runs (#521), for other modules' host
 /// tests of paths a controller method reaches.
 #[cfg(test)]
