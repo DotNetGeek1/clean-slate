@@ -279,15 +279,24 @@ impl StopResult {
     }
 }
 
-/// Why init refused a `START` it reports to the kernel for the audit chain (#582), with
-/// `PORT_OP_REPORT_LAUNCH_REFUSAL` (`crate::port`). The client's answer does not change.
+/// #596: set in the `reason` of a launcher request record (`crate::port::PortRecvRecord`)
+/// when the requester was the live instance of the serial shell's row, the only one that may
+/// start a row that is not listed (#480), at the moment init received the request. The kernel
+/// stamps it, and records the not-listed refusal of a request without it, at that same
+/// receive; init decides from the stamp, never from its own view of which instance is live,
+/// so the two cannot disagree. Every other bit is 0.
+pub const LAUNCHER_FROM_UNLISTED_STARTER: u32 = 1 << 0;
+
+/// Why a `START` was refused, in the audit chain (#582). The client's answer does not change.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LaunchRefusal {
     /// A system stop is under way (#373): the client was answered [`StartResult::Refused`].
+    /// Init reports it with `PORT_OP_REPORT_LAUNCH_REFUSAL` (`crate::port`) after answering.
     SystemStopping = 1,
     /// The row is not listed (#480) and the client is not the serial shell's live instance:
-    /// answered [`StartResult::UnknownName`], as for a name no row has.
+    /// answered [`StartResult::UnknownName`], as for a name no row has. #596: the kernel
+    /// records it itself when init receives the request, and refuses it as a report.
     NotListed = 2,
 }
 

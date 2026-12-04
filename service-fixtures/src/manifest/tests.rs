@@ -1036,6 +1036,36 @@ fn the_monitor_row_is_an_on_request_rail_app_that_observes() {
     );
 }
 
+/// #596: `row_named` finds the one row with the name, never a row without a launch name, and
+/// looks at every row whatever the name; `refused_not_listed` refuses the unlisted row alone,
+/// and only when the request did not come from the live serial shell.
+#[test]
+fn row_named_looks_at_every_row_and_the_not_listed_rule_names_only_the_unlisted_row() {
+    let manifest = SYSTEM_TERMINAL_DESKTOP_MANIFEST;
+    for (name, want) in [
+        (&b"hostile-window"[..], Some(HOSTILE_SERVICE_ID)),
+        (b"documents", Some(DOCUMENTS_SERVICE_ID)),
+        (b"no-such-row", None),
+        (b"hostile-windox", None),
+        (b"hostile-windo", None),
+        (b"hostile-window-", None),
+        (b"", None),
+    ] {
+        let mut seen = 0;
+        let row = row_named(manifest.iter().inspect(|_| seen += 1), name);
+        assert_eq!(row.map(|row| row.id), want, "{name:?}");
+        assert_eq!(seen, manifest.len(), "every row is looked at for {name:?}");
+    }
+    let hostile = row_named(manifest, b"hostile-window");
+    let documents = row_named(manifest, b"documents");
+    assert!(refused_not_listed(hostile, false));
+    assert!(!refused_not_listed(hostile, true));
+    for from_starter in [false, true] {
+        assert!(!refused_not_listed(documents, from_starter));
+        assert!(!refused_not_listed(None, from_starter));
+    }
+}
+
 /// #480: the hostile fixture's window holds its console line and a graphics connection and
 /// nothing else, starts only when asked, and is the one row with a launch name that the
 /// launcher does not list (so it is not on the rail).

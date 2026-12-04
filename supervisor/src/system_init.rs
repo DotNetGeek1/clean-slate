@@ -48,7 +48,7 @@ use clean_slate_native_abi::launcher::{
 use clean_slate_native_abi::service_health::decode_event_status;
 use clean_slate_native_abi::service_stop::{SERVICE_STOP_GRACE_NS, STOP_EXIT_STATUS_DEADLINE};
 use clean_slate_service_fixtures::manifest::{
-    next_to_stop, Grant, RestartSpec, ServiceSpec, Start, UNLISTED_STARTER,
+    next_to_stop, refused_not_listed, row_named, Grant, RestartSpec, ServiceSpec, Start,
 };
 use clean_slate_service_lifecycle::{
     ticks_add, ticks_reached, DependencyEdge, DependencyMetadata, HealthFailureReason,
@@ -187,9 +187,9 @@ pub struct SystemInit<C, D, const N: usize> {
     ready_timeout_ns: u64,
     settled_announced: bool,
     system_stop: Option<SystemStop<N>>,
-    /// #582: why the last launch was refused, with the row and the requester, until
-    /// [`Self::take_launch_refusal`] takes it.
-    launch_refusal: Option<(LaunchRefusal, u32, u64)>,
+    /// #582: why the last launch was refused, until [`Self::take_launch_refusal`] takes it.
+    /// Only a refusal init reports itself: the kernel records a not-listed refusal (#596).
+    launch_refusal: Option<LaunchRefusal>,
 }
 
 impl<C, D, const N: usize> SystemInit<C, D, N>
@@ -907,21 +907,27 @@ where
     ///
     /// `requester` is the client's pid from the kernel's envelope on its request (#480). A row
     /// that is not listed ([`ServiceSpec::listed`], the hostile fixture's window) is started
-    /// only for the live instance of [`UNLISTED_STARTER`], the serial shell's row; anyone else
-    /// is answered as for a name no row has. #582: that refusal, and one because a system stop
-    /// is under way, is left for [`Self::take_launch_refusal`], which the caller calls once it
-    /// has posted the answer: it logs the unlisted refusal then, and the caller reports either
-    /// to the kernel for the audit chain. Nothing init does before the answer tells a refused
-    /// unlisted row from a name no row has.
+    /// only for the live instance of `UNLISTED_STARTER`, the serial shell's row, which
+    /// `from_starter` says: the kernel's stamp on the request
+    /// (`LAUNCHER_FROM_UNLISTED_STARTER`), set when init received it, never init's own view of
+    /// which instance is live. Anyone else is answered as for a name no row has, by the rule
+    /// (`refused_not_listed`) the kernel recorded the refusal by at that receive (#596), so the
+    /// two cannot disagree; init then does exactly what it does for a name no row has: the
+    /// same answer, the same one line, and no report.
+    ///
+    /// #582: a refusal because a system stop is under way is left for
+    /// [`Self::take_launch_refusal`], which the caller calls once it has posted the answer and
+    /// reports to the kernel for the audit chain.
     pub fn launch(
         &mut self,
         now: MonotonicTicks,
         name: &[u8],
         requester: u64,
+        from_starter: bool,
     ) -> (StartResult, u32) {
         // A refusal a caller did not take belongs to an earlier request, never this one.
         self.launch_refusal = None;
-        self.launch_as(now, name, requester, false)
+        self.launch_as(now, name, requester, from_starter, false)
     }
 
     /// #459: a launcher client asks for the row named `name` with the file it staged for that
@@ -935,17 +941,20 @@ where
     /// came without the kernel seeing the stage, so init asks the kernel to discard it: a stage
     /// serves one `START_WITH` at most, and a later `START_WITH` needs a fresh one.
     ///
-    /// Init's refusals of an unlisted row and during a system stop are left for
-    /// [`Self::take_launch_refusal`] exactly as for [`Self::launch`] (#582): the caller posts
-    /// the answer, then takes, reports and logs them. The grant check below
-    /// (`no open-with grant`) stays a console line. The discard runs before the answer for an
-    /// unlisted row and a name no row has alike (row 0, the same kernel call), so nothing init
-    /// does before answering tells them apart on this path either.
+    /// An unlisted row is refused by `from_starter` exactly as for [`Self::launch`] (#596), and
+    /// a refusal during a system stop is left for [`Self::take_launch_refusal`] (#582). The
+    /// grant check below (`no open-with grant`) stays a console line, the same whatever the
+    /// name. The discard runs before the answer for an unlisted row and a name no row has
+    /// alike (row 0, the same kernel call), so nothing init does tells them apart on this
+    /// path either. A requester without the grant is answered `HandOverRefused` whatever the
+    /// name; its start of an unlisted row was still recorded as not listed by the kernel,
+    /// which it is.
     pub fn launch_with_hand_over(
         &mut self,
         now: MonotonicTicks,
         name: &[u8],
         requester: u64,
+        from_starter: bool,
     ) -> (StartResult, u32) {
         // A refusal a caller did not take belongs to an earlier request, never this one.
         self.launch_refusal = None;
@@ -965,7 +974,7 @@ where
             ));
             return (StartResult::HandOverRefused, 0);
         }
-        let (result, service) = self.launch_as(now, name, requester, true);
+        let (result, service) = self.launch_as(now, name, requester, from_starter, true);
         if !matches!(result, StartResult::Started | StartResult::HandOverRefused) {
             let discarded = self
                 .supervisor
@@ -979,30 +988,39 @@ where
         (result, service)
     }
 
+    /// [`Self::launch_named`], then for every `UnknownName` answer (a name no row has, or a row
+    /// that is not listed asked for by anyone but the serial shell) the same one line, which
+    /// names the client and not which of the two it was (#596): the kernel's audit record says
+    /// that. The line is written for both, so an operator on serial still sees the refused
+    /// attempt, and its cost tells a client nothing.
     fn launch_as(
         &mut self,
         now: MonotonicTicks,
         name: &[u8],
         requester: u64,
+        from_starter: bool,
         hand_over: bool,
     ) -> (StartResult, u32) {
-        let unlisted = self.slots.iter().flatten().find(|slot| {
-            !slot.spec.listed()
-                && slot
-                    .spec
-                    .launch_name
-                    .is_some_and(|own| own.as_bytes() == name)
-        });
-        if let Some(slot) = unlisted {
-            let starter = self
-                .supervisor
-                .registry()
-                .query(UNLISTED_STARTER)
-                .and_then(|snapshot| snapshot.active_pid);
-            if starter != Some(requester) || requester == 0 {
-                self.launch_refusal = Some((LaunchRefusal::NotListed, slot.spec.id.0, requester));
-                return (StartResult::UnknownName, 0);
-            }
+        let (result, service) = self.launch_named(now, name, requester, from_starter, hand_over);
+        if result == StartResult::UnknownName {
+            let _ = self.emit(format_args!(
+                "[INIT] launch result=unknown-name pid={requester}"
+            ));
+        }
+        (result, service)
+    }
+
+    fn launch_named(
+        &mut self,
+        now: MonotonicTicks,
+        name: &[u8],
+        requester: u64,
+        from_starter: bool,
+        hand_over: bool,
+    ) -> (StartResult, u32) {
+        let row = row_named(self.slots.iter().flatten().map(|slot| slot.spec), name);
+        if refused_not_listed(row, from_starter) {
+            return (StartResult::UnknownName, 0);
         }
         if self.system_stop.is_some() {
             let service = self
@@ -1021,7 +1039,7 @@ where
             let _ = self.emit(format_args!(
                 "[INIT] launch service={service} result=refused: system stopping"
             ));
-            self.launch_refusal = Some((LaunchRefusal::SystemStopping, service, 0));
+            self.launch_refusal = Some(LaunchRefusal::SystemStopping);
             return (StartResult::Refused, service);
         }
         let Some(index) = self.slots.iter().position(|slot| {
@@ -1058,18 +1076,12 @@ where
         (result, service)
     }
 
-    /// #582: why the last [`Self::launch`] was refused, when it was refused for a reason the
-    /// audit chain records; taken once, after the answer is posted. A refusal of an unlisted
-    /// row is logged here, not in [`Self::launch`], so that init logs nothing before answering
-    /// it that it would not log for a name no row has.
+    /// #582: why the last [`Self::launch`] was refused, when init reports the refusal for the
+    /// audit chain (a system stop under way); taken once, after the answer is posted. A
+    /// not-listed refusal is never here: the kernel recorded it when init received the request
+    /// (#596).
     pub fn take_launch_refusal(&mut self) -> Option<LaunchRefusal> {
-        let (reason, service, requester) = self.launch_refusal.take()?;
-        if reason == LaunchRefusal::NotListed {
-            let _ = self.emit(format_args!(
-                "[INIT] launch service={service} result=refused: not listed, pid={requester}"
-            ));
-        }
-        Some(reason)
+        self.launch_refusal.take()
     }
 
     /// #582: the kernel wrote no audit record for a launch refusal init reported; `status` is
@@ -1661,9 +1673,26 @@ pub(crate) mod tests {
         /// `Start` with its process table full, say). A refused control is not recorded and
         /// changes nothing.
         refuse: Vec<(ServiceId, ControlRequestKind, usize)>,
+        /// #596: when set, every call init makes on the kernel is also a line here, in order
+        /// with init's own lines.
+        pub(crate) trace: Option<SharedLog>,
     }
 
     impl KernelModel {
+        /// The pid of `service`'s live instance, if it has one.
+        pub(crate) fn live_pid(&self, service: ServiceId) -> Option<u64> {
+            self.live
+                .iter()
+                .find(|(id, _)| *id == service)
+                .map(|(_, instance)| instance.pid.0)
+        }
+
+        fn traced(&self, call: std::fmt::Arguments<'_>) {
+            if let Some(trace) = &self.trace {
+                trace.push(format!("kernel: {call}"));
+            }
+        }
+
         pub(crate) fn instance(&self, service: ServiceId) -> ServiceInstanceId {
             self.live
                 .iter()
@@ -1684,6 +1713,7 @@ pub(crate) mod tests {
     impl LifecycleControl for SharedKernel {
         fn issue_control(&mut self, request: ControlRequest) -> Result<(), LifecycleControlError> {
             let mut model = self.0.borrow_mut();
+            model.traced(format_args!("control {request:?}"));
             if let Some((_, _, left)) = model.refuse.iter_mut().find(|(id, kind, left)| {
                 *id == request.service && *kind == request.kind && *left > 0
             }) {
@@ -1737,6 +1767,7 @@ pub(crate) mod tests {
             service: ServiceId,
         ) -> Result<Option<LifecycleEvent>, LifecycleControlError> {
             let mut model = self.0.borrow_mut();
+            model.traced(format_args!("poll {service:?}"));
             model.polls += 1;
             model.fake.poll_event(service)
         }
@@ -1748,6 +1779,7 @@ pub(crate) mod tests {
             requester: u64,
         ) -> Result<(), LifecycleControlError> {
             let mut model = self.0.borrow_mut();
+            model.traced(format_args!("discard {service:?} from={requester}"));
             model.staged.retain(|(pid, _)| *pid != requester);
             model.discarded.push((service, requester));
             Ok(())
@@ -1762,6 +1794,7 @@ pub(crate) mod tests {
         ) -> Result<(), LifecycleControlError> {
             {
                 let mut model = self.0.borrow_mut();
+                model.traced(format_args!("start {service:?} with from={requester}"));
                 let Some(at) = model.staged.iter().position(|(pid, _)| *pid == requester) else {
                     return Err(LifecycleControlError::HandOverRefused);
                 };
@@ -3028,11 +3061,11 @@ pub(crate) mod tests {
             );
             let from = harness.requests().len();
             assert_eq!(
-                harness.init.launch(STOP_AT + 3, b"playground", 0),
+                harness.init.launch(STOP_AT + 3, b"playground", 0, false),
                 (StartResult::Refused, PLAYGROUND_SERVICE_ID.0)
             );
             assert_eq!(
-                harness.init.launch(STOP_AT + 3, b"nope", 0),
+                harness.init.launch(STOP_AT + 3, b"nope", 0, false),
                 (StartResult::UnknownName, 0)
             );
             assert!(harness
@@ -3795,7 +3828,7 @@ pub(crate) mod tests {
                 ServiceLifecycleState::RestartPending
             );
             assert_eq!(
-                harness.init.launch(first, b"playground", 0),
+                harness.init.launch(first, b"playground", 0, false),
                 (StartResult::Busy, PLAYGROUND_SERVICE_ID.0)
             );
             harness.run_until(first + 600 * SECOND);
@@ -3807,7 +3840,9 @@ pub(crate) mod tests {
                 )]
             );
             assert_eq!(
-                harness.init.launch(first + 600 * SECOND, b"playground", 0),
+                harness
+                    .init
+                    .launch(first + 600 * SECOND, b"playground", 0, false),
                 (StartResult::Refused, PLAYGROUND_SERVICE_ID.0)
             );
             assert_eq!(

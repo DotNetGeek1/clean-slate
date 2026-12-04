@@ -20,7 +20,9 @@ use clean_slate_native_abi::port::{PORT_CONNECTION_POOL, PORT_MAX_TRANSFERS_IN_F
     clean_slate_desktop
 ))]
 use clean_slate_native_abi::PortParams;
-use clean_slate_native_abi::{ConnectionId, PortEventRecord, PortRecvRecord, SharedBufferId};
+use clean_slate_native_abi::{
+    ConnectionId, PortEventRecord, PortRecvRecord, RecvKind, SharedBufferId,
+};
 #[cfg(any(
     feature = "m10-port-self-test",
     feature = "m10-shared-buffer-self-test",
@@ -478,23 +480,36 @@ pub(crate) fn serve_check<R>(
 }
 
 pub(crate) fn server_recv(holder: HolderId, serve: u64) -> Result<PortRecvRecord, PortError> {
-    let result = caller_for(holder).and_then(|caller| {
-        with_ports(|core, table, effects| {
-            let result = core.recv(table, caller, serve, effects);
-            // #582: the launcher port's request in service, for init's refusal reports. A
-            // receive that returned a record authorised `serve` for the port it names, so the
-            // class of the handle's resource is the port's: one slot lookup, no second
-            // authorisation.
-            if result.is_ok() {
+    let (result, refusal) = match caller_for(holder) {
+        Err(error) => (Err(error), None),
+        Ok(caller) => with_ports(|core, table, effects| {
+            let mut result = core.recv(table, caller, serve, effects);
+            let mut refusal = None;
+            if let Ok(record) = &mut result {
+                // A receive that returned a record authorised `serve` for the port it names,
+                // so the class of the handle's resource is the port's: one slot lookup, no
+                // second authorisation.
                 let class = CapabilityHandle::decode(serve)
                     .ok()
                     .and_then(|handle| table.record(handle).ok())
                     .map(|record| record.resource.class);
-                crate::service::launch_refusal::received(class, &result);
+                // #596: a launcher request is judged here, before init sees it: the record
+                // carries the kernel's stamp, and a not-listed refusal is recorded below.
+                if class == Some(ResourceClass::Launcher) && record.kind == RecvKind::Request {
+                    let receipt = crate::service::launch_refusal::on_request(record);
+                    record.reason = receipt.stamp;
+                    refusal = receipt.refusal;
+                }
+                // #582: the launcher port's request in service, for init's refusal reports.
+                crate::service::launch_refusal::received(class, record);
             }
-            result
-        })
-    });
+            (result, refusal)
+        }),
+    };
+    // Written before the receive returns, so before init can answer the request.
+    if let Some(event) = refusal {
+        without_interrupts(|| audit::record(event));
+    }
     record_port_decision(serve_event(holder, serve), false, result)
 }
 
