@@ -59,7 +59,8 @@ use crate::system_monitor_lane::{check_boot, DOCUMENTS_SLOT};
 use crate::system_shell::lines;
 use crate::system_shutdown_lane::RESET_LINE;
 use crate::system_terminal_lane::{
-    config, created_origin, key_actions, launched_pid, Lane, HOOKS_FEATURE, START,
+    config, key_actions, launched_pid, launched_window, wait_boot_windows, Lane,
+    DESKTOP_BOOT_WINDOWS, HOOKS_FEATURE, START,
 };
 use crate::{workspace_root, XtaskError};
 
@@ -509,13 +510,21 @@ impl Lane {
     }
 }
 
+/// The window of Settings `pid`, the first app the lane starts: the first created after its
+/// launch above the desktop's boot windows, which the lane waited for before the rail click.
+fn settings_window(segment: &str, pid: u64) -> Result<Point, String> {
+    launched_window(segment, SETTINGS, pid, DESKTOP_BOOT_WINDOWS)
+        .ok_or_else(|| format!("no [WIN ] created line of Settings pid={pid}"))
+}
+
 /// Settings from the rail: choose German on the keyboard page.
 fn choose_german(lane: &mut Lane) -> Result<(), XtaskError> {
+    wait_boot_windows(&mut lane.session, "STX ")?;
     let settings = lane.rail_click(SETTINGS_SLOT, "settings start", &mut check_settings_started)?;
     let origin = lane
         .session
         .wait("settings window", STEP_TIMEOUT, &mut |segment| {
-            created_origin(segment).ok_or_else(|| "no [WIN ] created line".to_owned())
+            settings_window(segment, settings)
         })?;
     // A window that maps while another has focus opens behind it; the second click raises it.
     lane.rail_switch(SETTINGS_SLOT, SETTINGS_NAME)?;
@@ -556,7 +565,8 @@ fn first_boot(lane: &mut Lane) -> Result<(), XtaskError> {
     choose_german(lane)?;
 
     println!("\n[STX ] step: type in Documents and save");
-    let (documents, origin) = lane.open_documents(0)?;
+    // Settings' window is still up, over the boot windows.
+    let (documents, origin) = lane.open_documents(0, DESKTOP_BOOT_WINDOWS + 1)?;
     lane.session.mark();
     let mark = lane.session.offset();
     lane.click_documents(origin, new_button())?;
@@ -601,7 +611,9 @@ fn second_boot(lane: &mut Lane) -> Result<(), XtaskError> {
         })?;
 
     println!("\n[STX ] step: Documents reopens {NAME}; the same keys type German again");
-    let (documents, origin) = lane.open_documents(1)?;
+    // The first app of the second boot, whose boot windows open_documents waits for counting
+    // from its banner (`this_boot`): the first boot's windows went with the reset.
+    let (documents, origin) = lane.open_documents(1, DESKTOP_BOOT_WINDOWS)?;
     // Documents' launch lines came before the rail switch moved the mark: read them from the
     // second boot's output, after its banner.
     let transcript = lane.session.transcript();
@@ -733,6 +745,22 @@ mod tests {
         assert!(GERMAN_LINE.ends_with('\u{e9}'));
         assert_eq!(saved_text(2).len(), 2 * (GERMAN_LINE.len() + 1));
         assert!(GERMAN_LINE.len() > GERMAN_LINE.chars().count(), "UTF-8");
+    }
+
+    /// #604: a boot window that maps after Settings' launch (`windows=2`) is not Settings'.
+    #[test]
+    fn a_boot_window_that_maps_late_is_not_taken_for_settings() {
+        let compositor = |line: &str| format!("[IPC ] console pid=4: [WIN ] {line}\n");
+        let early = format!(
+            "{}{}{}",
+            compositor("created x=121 y=65 windows=1"),
+            started(),
+            compositor("created x=153 y=97 windows=2"),
+        );
+        assert!(settings_window(&early, SET).is_err());
+        let segment = format!("{early}{}", compositor("created x=185 y=129 windows=3"));
+        assert_eq!(settings_window(&segment, SET), Ok(Point { x: 185, y: 129 }));
+        assert!(settings_window(&segment, SET + 1).is_err());
     }
 
     #[test]

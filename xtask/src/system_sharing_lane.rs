@@ -70,12 +70,12 @@ use crate::system_desktop::{whole_line, GIVE_UP_LINES, SETTLED_TERMINAL_DESKTOP}
 use crate::system_desktop_faults::Session;
 use crate::system_documents_lane::{check_named, doc_line, NAME, SHELL_ROW};
 use crate::system_isolation_lane::{
-    chord, click, guest_lines, ledger_section, line_ending, pace, paste_line, wait_boot_windows,
-    window_created_after, DESKTOP_BOOT_WINDOWS, LEDGER_END,
+    chord, click, guest_lines, ledger_section, line_ending, pace, paste_line, LEDGER_END,
 };
 use crate::system_monitor_lane::{check_documents, DOCUMENTS, DOCUMENTS_NAME, DOCUMENTS_SLOT};
 use crate::system_terminal_lane::{
-    check_audit, config, key_actions, launched_pid, switched, text_keys,
+    check_audit, config, key_actions, launched_pid, switched, text_keys, wait_boot_windows,
+    window_created_after, DESKTOP_BOOT_WINDOWS,
 };
 use crate::system_text_lane::{check_probes, Probe};
 use crate::{workspace_root, xtask_artifact_root, XtaskError};

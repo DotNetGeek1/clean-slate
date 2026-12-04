@@ -851,6 +851,60 @@ fn an_installed_app_launches_closes_and_relaunches_from_the_rail() {
     });
 }
 
+/// #593: the pointer rests on a free part of the rail when a listing adds an installed app
+/// there. A click with no move starts it; a listing that takes it away again leaves a click
+/// there doing nothing.
+#[test]
+fn a_click_starts_an_app_listed_under_a_resting_pointer() {
+    big_stack(|| {
+        let tier = QualityTier::Q1;
+        let mut world = World::new(tier);
+        let mut shell = world.launch_shell(tier);
+        let layout = *shell.session.shell().expect("shell").rail_layout();
+        let slot = center(layout.item(1).expect("item"));
+        world.launcher(
+            &mut shell,
+            LauncherEvent::Entry(app_entry("playground", AppState::Idle, 0)),
+        );
+        world.launcher(&mut shell, LauncherEvent::ListEnd { count: 1 });
+        world.pointer_to(&mut shell, &mut [], slot);
+        assert_eq!(shell.session.shell().unwrap().rail_state().hovered, None);
+
+        world.installed(&mut shell, &["greeter"]);
+        assert_eq!(shell.session.shell().unwrap().rail_state().hovered, Some(1));
+        let press = |world: &mut World, shell: &mut ShellProc| {
+            for state in [KeyState::Pressed, KeyState::Released] {
+                world.feed(
+                    shell,
+                    &mut [],
+                    MOUSE_INDEX,
+                    &[RawInputKind::Button {
+                        button: PointerButton::Left,
+                        state,
+                    }],
+                );
+            }
+        };
+        press(&mut world, &mut shell);
+        assert_eq!(
+            world.comp.seat().pointer(),
+            slot,
+            "the pointer did not move"
+        );
+        assert_eq!(
+            shell.session.take_run().map(|n| n.as_str() == "greeter"),
+            Some(true)
+        );
+
+        world.installed(&mut shell, &[]);
+        assert_eq!(shell.session.shell().unwrap().rail_state().hovered, None);
+        press(&mut world, &mut shell);
+        assert_eq!(shell.session.take_run(), None);
+        assert_eq!(shell.session.take_launch(), None);
+        assert_eq!(shell.session.stats().protocol_errors, 0);
+    });
+}
+
 /// #578 acceptance. Before it, the shell started an installed app with a blocking syscall 30,
 /// read nothing from the compositor while the kernel loaded the package, and was disconnected
 /// once pointer motion backed its events up: after 65 moves, about 110 ms (the port queue holds
@@ -1363,5 +1417,55 @@ fn a_mode_change_re_lays_out_the_shell_and_keeps_the_window_inside() {
             },
             "rail drawn at the new height"
         );
+    });
+}
+
+/// #593: the power entry moves up with a shorter output. A pointer resting where the new layout
+/// puts Restart hovers it, and a click with no move restarts.
+#[test]
+fn a_mode_change_hovers_what_the_new_layout_puts_under_a_resting_pointer() {
+    use clean_slate_ui::shell::{RailPower, Shell};
+    big_stack(|| {
+        let tier = QualityTier::Q1;
+        let (width, height) = (1024u32, 768u32);
+        let mut world = World::new(tier);
+        world.display.offer(sized(width, height)).expect("offer");
+        let mut shell = world.launch_shell(tier);
+        let output = clean_slate_graphics::Size { width, height };
+        let small = Shell::new(&CLEAN_SLATE_DARK, tier, output, ShellConfig::M10);
+        let restart = RailPower::Restart.slot();
+        let at = center(small.rail_layout().item(restart).expect("restart"));
+        world.pointer_to(&mut shell, &mut [], at);
+        assert_ne!(
+            shell.session.shell().unwrap().rail_state().hovered,
+            Some(restart)
+        );
+
+        world.display.set_mode(width, height).expect("set mode");
+        world.waiter.raise(WAKE_DISPLAY);
+        world.settle(Some(&mut shell), &mut []);
+        assert_eq!(shell.session.stats().relayouts, 1);
+        assert_eq!(world.comp.seat().pointer(), at, "the pointer did not move");
+        assert_eq!(
+            shell.session.shell().unwrap().rail_state().hovered,
+            Some(restart)
+        );
+        for state in [KeyState::Pressed, KeyState::Released] {
+            world.feed(
+                &mut shell,
+                &mut [],
+                MOUSE_INDEX,
+                &[RawInputKind::Button {
+                    button: PointerButton::Left,
+                    state,
+                }],
+            );
+        }
+        let action = shell.session.take_action().expect("action");
+        assert_eq!(
+            diag::action_line(action).as_str(),
+            "[SHELL] rail power=restart"
+        );
+        assert_eq!(shell.session.stats().protocol_errors, 0);
     });
 }
