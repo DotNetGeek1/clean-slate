@@ -268,6 +268,28 @@ impl StopResult {
     }
 }
 
+/// Why init refused a `START` it reports to the kernel for the audit chain (#582), with
+/// `PORT_OP_REPORT_LAUNCH_REFUSAL` (`crate::port`). The client's answer does not change.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaunchRefusal {
+    /// A system stop is under way (#373): the client was answered [`StartResult::Refused`].
+    SystemStopping = 1,
+    /// The row is not listed (#480) and the client is not the serial shell's live instance:
+    /// answered [`StartResult::UnknownName`], as for a name no row has.
+    NotListed = 2,
+}
+
+impl LaunchRefusal {
+    pub const fn from_u64(raw: u64) -> Option<Self> {
+        match raw {
+            1 => Some(Self::SystemStopping),
+            2 => Some(Self::NotListed),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LauncherRequest {
     List,

@@ -88,6 +88,13 @@ pub enum PolicyRefusal {
     /// process, and its `count` the `SpawnGrants` bits that were missing (0 when the caller
     /// lacks the spawn grant itself).
     GrantNotHeld = 8,
+    /// #582: init refused a launcher `START` because a system stop is under way. The record's
+    /// class is `Launcher`, its `resource_id` the service id of the row asked for, and it is
+    /// charged to the requester.
+    SystemStopping = 9,
+    /// #582: init refused a launcher `START` of a row that is not listed (#480) from anyone but
+    /// the serial shell's live instance. Laid out as [`Self::SystemStopping`].
+    NotListed = 10,
 }
 
 impl PolicyRefusal {
@@ -102,6 +109,8 @@ impl PolicyRefusal {
             6 => Some(Self::Busy),
             7 => Some(Self::DestinationDenied),
             8 => Some(Self::GrantNotHeld),
+            9 => Some(Self::SystemStopping),
+            10 => Some(Self::NotListed),
             _ => None,
         }
     }
@@ -117,6 +126,8 @@ impl PolicyRefusal {
             Self::Busy => "busy",
             Self::DestinationDenied => "destination-denied",
             Self::GrantNotHeld => "grant-not-held",
+            Self::SystemStopping => "system-stopping",
+            Self::NotListed => "not-listed",
         }
     }
 }
