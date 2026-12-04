@@ -221,6 +221,7 @@ pub(crate) fn start_m8_linux_image_self_test(allocator: PageAllocator) -> ! {
         task_stack_top(&stacks[LINUX_SCHEDULER_SLOT]),
         LINUX_SCHEDULER_SLOT,
         LINUX_M8_FIXTURE,
+        crate::service::instance_generation::live_network_service_generation,
     )
     .unwrap_or_else(|error| {
         kernel_log_fmt(format_args!(

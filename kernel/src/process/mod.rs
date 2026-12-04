@@ -36,6 +36,7 @@ use crate::sched::scheduler_mut;
 use crate::sched::Thread;
 use crate::sched::ThreadState;
 use crate::sync::global_cell::GlobalCell;
+use crate::sync::held::HeldCount;
 use clean_slate_service_lifecycle::InstanceGeneration;
 use personality::ExecutionPersonality;
 
@@ -303,6 +304,7 @@ impl ProcessRegistry {
     }
 
     pub(super) fn clear(&mut self) {
+        let _held = HELD.enter();
         // Entry by entry, in place: a whole-array temporary is ~14 KiB of the caller's stack
         // in debug builds at 24 processes (#473).
         for process in self.processes.iter_mut() {
@@ -374,6 +376,7 @@ impl ProcessRegistry {
     }
 
     pub(crate) fn release_reaped(&mut self, process_id: u64) -> Result<(), &'static str> {
+        let _held = HELD.enter();
         let process = self
             .get_mut(process_id)
             .ok_or("process missing from registry during release")?;
@@ -410,14 +413,25 @@ static PROCESS_REGISTRY: GlobalCell<ProcessRegistry> = GlobalCell::new(ProcessRe
 /// The caller must ensure no other live reference to the process registry exists for the
 /// lifetime of the returned borrow.
 pub(crate) unsafe fn process_registry_mut() -> &'static mut ProcessRegistry {
+    HELD.assert_free();
     unsafe { &mut *PROCESS_REGISTRY.get() }
 }
 
 /// The instance generation of the registered process `process_id`. It only reads, so it takes
 /// the registry by shared reference (#521).
 pub(crate) fn live_instance_generation(process_id: u64) -> Option<InstanceGeneration> {
+    HELD.assert_free();
     unsafe { &*PROCESS_REGISTRY.get() }.instance_generation(process_id)
 }
+
+/// #576: a registry method that calls out of the registry (the audit ring's row members, when
+/// a process leaves or the registry is emptied) holds `&mut self` until it returns, so nothing
+/// it reaches may take the registry again. Host tests and `system-test-hooks` kernels count
+/// those methods here, and both accessors above refuse the registry while the count is not
+/// zero. It does not see a `process_registry_mut()` reference that an ordinary caller keeps
+/// across a call that takes the registry again. Other kernels compile none of it.
+static HELD: HeldCount =
+    HeldCount::new("process registry taken again inside a registry method (#576)");
 
 /// Registers a Ready process `process_id` with no address space in this test thread's registry,
 /// for host tests of launch-time grants that look up its instance generation.
@@ -829,5 +843,44 @@ mod tests {
         assert_eq!(process.live_threads, 0);
         assert_eq!(process.state, ProcessState::Exited);
         assert_eq!(process.exit_status, Some(1));
+    }
+
+    /// #576's probe: the registry global read at the audit ring's member table, which a
+    /// counted registry method calls out to, as a second borrow reached from there would be.
+    fn read_the_registry_at_the_audit_members() {
+        crate::sync::held::set_probe(|| {
+            let _ = live_instance_generation(1);
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "process registry taken again inside a registry method (#576)")]
+    fn clear_refuses_the_registry_while_it_runs() {
+        let mut registry = ProcessRegistry::new();
+        read_the_registry_at_the_audit_members();
+        registry.clear();
+    }
+
+    #[test]
+    #[should_panic(expected = "process registry taken again inside a registry method (#576)")]
+    fn release_reaped_refuses_the_registry_while_it_runs() {
+        let mut registry = ProcessRegistry::new();
+        registry
+            .insert(Process {
+                id: 5,
+                state: ProcessState::Reaped,
+                ..Process::EMPTY
+            })
+            .expect("insert");
+        read_the_registry_at_the_audit_members();
+        let _ = registry.release_reaped(5);
+    }
+
+    /// Outside a counted method the same probe reads the registry.
+    #[test]
+    fn the_probe_reads_the_registry_outside_a_registry_method() {
+        read_the_registry_at_the_audit_members();
+        crate::capability::audit::forget_member(5);
+        let _ = unsafe { process_registry_mut() };
     }
 }

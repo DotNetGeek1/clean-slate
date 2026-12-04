@@ -5,7 +5,6 @@
 //! `Deadline` is an absolute calibrated `monotonic_ns()` value (#103, #180).
 
 use crate::arch::x86_64::context_switch::resume_after_scheduler_handoff;
-use crate::arch::x86_64::context_switch::SYSCALL_BLOCKED_RESUME_SENTINEL;
 use crate::arch::x86_64::cpu::disable_interrupts;
 use crate::arch::x86_64::cpu::without_interrupts;
 use crate::arch::x86_64::interrupt_context::SyscallContext;
@@ -704,14 +703,6 @@ fn scheduler_block_and_switch() -> ! {
         crate::diagnostics::qemu::fatal_kernel_error(message);
     }
     resume_after_scheduler_handoff(Some(next), "no runnable thread remained after block")
-}
-
-pub(crate) fn scheduler_handoff_stack_pointer(next_stack_pointer: u64, thread_index: usize) -> u64 {
-    let scheduler = unsafe { scheduler_mut() };
-    if scheduler.threads[thread_index].blocked_syscall_frame != 0 {
-        return SYSCALL_BLOCKED_RESUME_SENTINEL;
-    }
-    next_stack_pointer
 }
 
 pub(crate) fn clear_wait_table_for_tests() {
