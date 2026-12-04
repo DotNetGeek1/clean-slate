@@ -7,7 +7,6 @@ use alloc::vec::Vec;
 use clean_slate_graphics::protocol::picker::PickMode;
 use clean_slate_native_abi::launcher::{LauncherEvent, StartResult};
 use clean_slate_native_abi::object::FolderRecord;
-use clean_slate_native_abi::status::STATUS_ENOENT;
 use clean_slate_runtime::handover::{stage, HandOverMode};
 use clean_slate_runtime::launcher::Launcher;
 use clean_slate_runtime::port::{self, Deadline, Wait};
@@ -19,6 +18,9 @@ use crate::state::MAX_ENTRIES;
 
 /// The app "Open in Documents" starts (#459): its launcher name.
 pub const OPEN_WITH_APP: &str = "documents";
+/// Its manifest row, which the stage names. #600: the picker's launcher connection may not
+/// `LIST`, so the row comes from the manifest's own constant, not from init's list.
+pub const OPEN_WITH_ROW: u32 = clean_slate_service_fixtures::DOCUMENTS_SERVICE_ID.0;
 /// How long the launcher may take to answer.
 const LAUNCHER_TIMEOUT_NS: u64 = 5_000_000_000;
 /// How long one wait for the launcher lasts before the picker reads its compositor again: the
@@ -108,9 +110,10 @@ fn next_answer<S: Syscalls>(
     Err(Error::TimedOut)
 }
 
-/// Finds Documents' row in the launcher's list, stages the file for it (read only: the person
-/// chose to open it), then asks init to start it with the file and waits for the answer,
-/// calling `hold` while it waits (the session reads its compositor then).
+/// Stages the file for Documents' row (read only: the person chose to open it), then asks
+/// init to start it with the file and waits for the answer, calling `hold` while it waits
+/// (the session reads its compositor then). `START_WITH` is the one request the picker's
+/// launcher connection may make (#600); a staged row that is not Documents' attaches nothing.
 fn open_with_over<S: Syscalls>(
     sys: &mut S,
     launcher: Launcher,
@@ -120,19 +123,7 @@ fn open_with_over<S: Syscalls>(
     hold: &mut dyn FnMut(),
 ) -> Result<StartResult, HostError> {
     let deadline = port::now(sys)?.saturating_add(LAUNCHER_TIMEOUT_NS);
-    launcher.request_list(sys)?;
-    let mut service = None;
-    loop {
-        match next_answer(sys, launcher, deadline, hold)? {
-            LauncherEvent::Entry(entry) if entry.name.as_str() == OPEN_WITH_APP => {
-                service = Some(entry.service);
-            }
-            LauncherEvent::ListEnd { .. } => break,
-            _ => {}
-        }
-    }
-    let service = service.ok_or(HostError::Failed(STATUS_ENOENT))?;
-    stage(sys, root, folder, name, service, HandOverMode::Read)?;
+    stage(sys, root, folder, name, OPEN_WITH_ROW, HandOverMode::Read)?;
     launcher.request_start_with(sys, OPEN_WITH_APP)?;
     loop {
         if let LauncherEvent::StartResult { result, .. } =
@@ -147,18 +138,8 @@ fn open_with_over<S: Syscalls>(
 mod tests {
     use super::*;
     use clean_slate_native_abi::directory::HOME_DIRECTORY_ID;
-    use clean_slate_native_abi::launcher::{AppEntry, AppName, AppState, LauncherRequest};
+    use clean_slate_native_abi::launcher::{AppName, LauncherRequest};
     use clean_slate_runtime::fake::FakeKernel;
-
-    fn documents() -> AppEntry {
-        AppEntry {
-            service: 0x5305,
-            state: AppState::Idle,
-            generation: 0,
-            pid: 0,
-            name: AppName::new(b"documents").unwrap(),
-        }
-    }
 
     /// The picker's files over a fake kernel with home and `notes.txt` in it.
     fn files(may: bool) -> (RuntimeFiles<FakeKernel>, u64) {
@@ -174,20 +155,17 @@ mod tests {
     }
 
     /// #459: the file is staged for Documents' row, read only, then Documents is started
-    /// with it.
+    /// with it. #600: `START_WITH` is the only launcher request the picker sends.
     #[test]
     fn open_with_stages_the_file_for_documents_then_starts_it() {
+        assert_eq!(OPEN_WITH_ROW, 0x5305);
         let (mut files, note) = files(true);
-        let list = [
-            LauncherEvent::Entry(documents()).encode(),
-            LauncherEvent::ListEnd { count: 1 }.encode(),
-        ];
         let started = [LauncherEvent::StartResult {
             result: StartResult::Started,
             service: 0x5305,
         }
         .encode()];
-        files.sys.server_answer_frames(&[&list, &started]);
+        files.sys.server_answer_frames(&[&started]);
         assert_eq!(
             files.open_with(HOME_DIRECTORY_ID, b"notes.txt", &mut || {}),
             Ok(StartResult::Started)
@@ -204,49 +182,37 @@ mod tests {
             .collect();
         assert_eq!(
             asked,
-            [
-                Ok(LauncherRequest::List),
-                Ok(LauncherRequest::StartWith(
-                    AppName::new(b"documents").unwrap()
-                ))
-            ]
+            [Ok(LauncherRequest::StartWith(
+                AppName::new(b"documents").unwrap()
+            ))]
         );
     }
 
-    /// #459: no Documents row, or a refused stage, never reaches `START_WITH`.
+    /// #459: a refused stage, or a file that is not there, never reaches `START_WITH`; the
+    /// picker sends no launcher request at all then.
     #[test]
-    fn open_with_starts_nothing_without_documents_or_a_stage() {
+    fn open_with_starts_nothing_without_a_stage() {
         use clean_slate_native_abi::status::STATUS_EACCES;
-        for (may, listed, want) in [
-            (true, false, HostError::Failed(STATUS_ENOENT)),
-            (false, true, HostError::Failed(STATUS_EACCES)),
+        for (may, file, want) in [
+            (
+                false,
+                &b"notes.txt"[..],
+                Some(HostError::Failed(STATUS_EACCES)),
+            ),
+            (true, b"missing.txt", None),
         ] {
             let (mut files, _) = files(may);
-            let mut list = Vec::new();
-            if listed {
-                list.push(LauncherEvent::Entry(documents()).encode());
+            let answer = files.open_with(HOME_DIRECTORY_ID, file, &mut || {});
+            assert!(answer.is_err(), "{answer:?}");
+            if let Some(want) = want {
+                assert_eq!(answer, Err(want));
             }
-            list.push(LauncherEvent::ListEnd { count: 1 }.encode());
-            files.sys.server_answer_frames(&[&list]);
-            assert_eq!(
-                files.open_with(HOME_DIRECTORY_ID, b"notes.txt", &mut || {}),
-                Err(want)
-            );
             assert!(files.sys.hand_overs().is_empty());
-            let asked: Vec<_> = files
-                .sys
-                .server_answered()
-                .iter()
-                .map(LauncherRequest::decode)
-                .collect();
-            assert_eq!(asked, [Ok(LauncherRequest::List)], "no START_WITH");
+            assert!(files.sys.server_answered().is_empty(), "no request");
             while let Some(frame) = files.sys.server_recv_frame() {
                 assert!(
-                    !matches!(
-                        LauncherRequest::decode(&frame),
-                        Ok(LauncherRequest::StartWith(_))
-                    ),
-                    "no START_WITH"
+                    LauncherRequest::decode(&frame).is_err(),
+                    "no launcher request: {frame:?}"
                 );
             }
         }

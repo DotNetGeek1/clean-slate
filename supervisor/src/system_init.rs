@@ -1262,6 +1262,15 @@ where
         ));
     }
 
+    /// #600: a `LIST` or `START` from `requester` on a connection without `LAUNCH_START` (the
+    /// file picker's, which may only `START_WITH`) was refused. One line, the same whatever
+    /// the request named; the kernel recorded the refusal when init received it.
+    pub fn refuse_without_start_right(&mut self, requester: u64) {
+        let _ = self.emit(format_args!(
+            "[INIT] launch refused: no start right, pid={requester}"
+        ));
+    }
+
     /// Whether row `index` has an instance a system stop must end.
     fn stoppable(&self, index: usize) -> bool {
         let Some(slot) = self.slots[index] else {

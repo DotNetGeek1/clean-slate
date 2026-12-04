@@ -190,11 +190,33 @@ fn check_boot(segment: &str) -> Result<Rows, String> {
     ] {
         check_audit(segment, service, pid)?;
     }
+    check_picker_launcher(segment, rows.picker)?;
     said(segment, rows.serial_shell, "[NSH ] ready")?;
     said(segment, rows.terminal_shell, "[NSH ] ready")?;
     said(segment, rows.terminal, "[TERM] attached")?;
     said(segment, rows.picker, "[PICK] ready")?;
     Ok(rows)
+}
+
+/// #600: the picker's launcher right is the `START_WITH`-only one: the kernel granted it so
+/// (`rights=start_with`), and the picker's launch audit counts one such record and no full
+/// client record.
+fn check_picker_launcher(segment: &str, picker: u64) -> Result<(), String> {
+    let granted = format!("[KERN] launcher authority granted pid={picker} rights=");
+    let (_, rights) = whole_line(segment, &granted).ok_or_else(|| format!("no {granted:?}"))?;
+    if rights != "start_with" {
+        return Err(format!(
+            "the picker pid={picker} was granted launcher rights={rights}, expected start_with"
+        ));
+    }
+    let audit = format!("[SVC ] authority service={PICKER} pid={picker} ");
+    let (_, held) = whole_line(segment, &audit).ok_or_else(|| format!("no {audit:?}"))?;
+    if !held.contains(" launch-client=0 launch-start-with=1 ") {
+        return Err(format!(
+            "the picker pid={picker} must hold the START_WITH launcher right alone: {held:?}"
+        ));
+    }
+    Ok(())
 }
 
 /// The serial shell `shell` listed `name` in home: a line of its own ending in ` name`.
@@ -864,10 +886,16 @@ mod tests {
             (SHELL_ROW, SHELL),
             (TERMINAL, TERM),
             (TERMINAL_SHELL, TERM_SHELL),
-            (PICKER, PICK),
         ] {
             lines.extend(launched(service, pid));
         }
+        lines.extend([
+            format!("[KERN] launcher authority granted pid={PICK} rights=start_with"),
+            format!("[SVC ] launch service={PICKER} pid={PICK} gen=1"),
+            format!(
+                "[SVC ] authority service={PICKER} pid={PICK} console=1 launch-serve=0 launch-client=0 launch-start-with=1 power=0 matches-manifest=1"
+            ),
+        ]);
         lines.extend([
             format!("[CON ] pid={SHELL}: [NSH ] ready home=on"),
             format!("[CON ] pid={TERM_SHELL}: [NSH ] ready home=on"),
@@ -892,8 +920,27 @@ mod tests {
         for (from, to) in [
             ("running=11", "running=10"),
             (
-                &format!("pid={PICK} console=1 matches-manifest=1"),
-                &format!("pid={PICK} console=1 matches-manifest=0"),
+                &format!("pid={PICK} console=1 launch-serve=0"),
+                &format!("pid={PICK} console=2 launch-serve=0"),
+            ),
+            ("power=0 matches-manifest=1", "power=0 matches-manifest=0"),
+            // #600: the picker with the full client right, or with none.
+            (
+                "launch-client=0 launch-start-with=1",
+                "launch-client=1 launch-start-with=0",
+            ),
+            (
+                "launch-client=0 launch-start-with=1",
+                "launch-client=1 launch-start-with=1",
+            ),
+            (
+                "launch-client=0 launch-start-with=1",
+                "launch-client=0 launch-start-with=0",
+            ),
+            ("rights=start_with", "rights=connect"),
+            (
+                &format!("granted pid={PICK} "),
+                &format!("granted pid={} ", PICK + 100),
             ),
             (
                 &format!("pid={TERM_SHELL}: [NSH ] ready"),

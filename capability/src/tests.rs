@@ -462,6 +462,7 @@ fn launcher_rights_keep_serving_at_the_root() {
     assert_eq!(
         Rights::valid_for(ResourceClass::Launcher),
         Rights::LAUNCH_CONNECT
+            .union(Rights::LAUNCH_START)
             .union(Rights::LAUNCH_SERVE)
             .union(Rights::LAUNCH_POWER)
             .union(Rights::DELEGATE)
@@ -472,6 +473,17 @@ fn launcher_rights_keep_serving_at_the_root() {
         Rights::root_only_for(ResourceClass::Launcher),
         Rights::LAUNCH_SERVE.union(Rights::LAUNCH_POWER)
     );
+    // #600: listing and plain starts are a bit of their own, which an attenuation can drop
+    // (leaving `START_WITH` only) and never add.
+    assert_eq!(Rights::LAUNCH_START, Rights::WRITE);
+    let full = Rights::LAUNCH_CONNECT.union(Rights::LAUNCH_START);
+    assert_eq!(
+        full.attenuate(Rights::LAUNCH_CONNECT),
+        Rights::LAUNCH_CONNECT
+    );
+    assert!(!Rights::LAUNCH_CONNECT
+        .attenuate(full)
+        .contains(Rights::LAUNCH_START));
     assert_eq!(ResourceClass::Launcher.name(), "launcher");
     assert_eq!(ResourceClass::from_u8(13), Some(ResourceClass::Launcher));
     assert_eq!(

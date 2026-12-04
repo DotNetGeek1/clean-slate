@@ -1,14 +1,17 @@
 //! #237 init's side of the launcher port: answers `LIST` and `START` from [`SystemInit`] and
 //! tells every connected client when a listed row's state or instance changes. #373: a
 //! `SYSTEM_STOP` from a connection whose capability holds `LAUNCH_POWER` (the kernel's trusted
-//! envelope says which rights it holds) starts init's system stop.
+//! envelope says which rights it holds) starts init's system stop. #600: a connection whose
+//! capability lacks `LAUNCH_START` (the file picker's) may only `START_WITH`: its `LIST` is
+//! answered with an empty list and its `START` with `refused`, whatever it names, and it gets
+//! no `CHANGED`; the kernel recorded each such refusal when init received it.
 //!
 //! Host-testable: the port is behind [`LauncherPort`]; `bin/init.rs` implements it with
 //! syscall 17 `POST` and `DISCONNECT` on init's `LAUNCH_SERVE` handle.
 
 use clean_slate_capability::Rights;
 use clean_slate_native_abi::launcher::{
-    AppEntry, LaunchRefusal, LauncherEvent, LauncherRequest, StopResult,
+    AppEntry, LaunchRefusal, LauncherEvent, LauncherRequest, StartResult, StopResult,
     LAUNCHER_FROM_UNLISTED_STARTER,
 };
 use clean_slate_native_abi::port::PORT_FRAME_BYTES;
@@ -41,8 +44,17 @@ pub trait LauncherPort {
     fn report_launch_refusal(&mut self, reason: LaunchRefusal) -> Result<(), u64>;
 }
 
+/// A tracked client: its connection, and (#600) whether its capability holds `LAUNCH_START`,
+/// so it may list the rows and is told when one changes. A connection's rights are those of
+/// the capability it connected with, so they do not change while it is tracked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Client {
+    connection: u64,
+    lists: bool,
+}
+
 pub struct Launcher {
-    clients: [Option<u64>; LAUNCHER_CLIENTS],
+    clients: [Option<Client>; LAUNCHER_CLIENTS],
     reported: [Option<AppEntry>; LISTED_ROWS],
 }
 
@@ -94,12 +106,27 @@ impl Launcher {
                 return;
             }
         }
-        if !self.track(connection) {
+        let lists = rights & Rights::LAUNCH_START.bits() != 0;
+        if !self.track(connection, lists) {
             port.disconnect(connection);
             return;
         }
         let from_starter = stamp & LAUNCHER_FROM_UNLISTED_STARTER != 0;
         let answered = match LauncherRequest::decode(frame) {
+            // #600: refused by the predicate the kernel recorded the refusal by, on the rights
+            // it stamped, before anything about the name is looked at: the same answer and line
+            // whatever the request names.
+            Ok(request) if request.refused_without_start_right(rights) => {
+                init.refuse_without_start_right(pid);
+                let answer = match request {
+                    LauncherRequest::List => LauncherEvent::ListEnd { count: 0 },
+                    _ => LauncherEvent::StartResult {
+                        result: StartResult::Refused,
+                        service: 0,
+                    },
+                };
+                port.post(connection, &answer.encode())
+            }
             Ok(LauncherRequest::List) => {
                 let mut count = 0u8;
                 let mut posted = Ok(());
@@ -178,7 +205,12 @@ impl Launcher {
             }
             let frame = LauncherEvent::Changed(entry).encode();
             for slot in 0..LAUNCHER_CLIENTS {
-                let Some(connection) = self.clients[slot] else {
+                // #600: a client that may not list is not told of changes either.
+                let Some(Client {
+                    connection,
+                    lists: true,
+                }) = self.clients[slot]
+                else {
                     continue;
                 };
                 if port.post(connection, &frame).is_err() {
@@ -190,13 +222,18 @@ impl Launcher {
         }
     }
 
-    fn track(&mut self, connection: u64) -> bool {
-        if self.clients.contains(&Some(connection)) {
+    fn track(&mut self, connection: u64, lists: bool) -> bool {
+        if self
+            .clients
+            .iter()
+            .flatten()
+            .any(|client| client.connection == connection)
+        {
             return true;
         }
         match self.clients.iter_mut().find(|slot| slot.is_none()) {
             Some(slot) => {
-                *slot = Some(connection);
+                *slot = Some(Client { connection, lists });
                 true
             }
             None => false,
@@ -205,7 +242,7 @@ impl Launcher {
 
     fn forget(&mut self, connection: u64) {
         for slot in &mut self.clients {
-            if *slot == Some(connection) {
+            if slot.is_some_and(|client| client.connection == connection) {
                 *slot = None;
             }
         }
@@ -217,7 +254,7 @@ mod tests {
     use super::*;
     use crate::system_init::tests::{Harness, SharedLog};
     use clean_slate_native_abi::launcher::StopAction;
-    use clean_slate_native_abi::launcher::{AppName, AppState, StartResult};
+    use clean_slate_native_abi::launcher::{AppName, AppState};
     use clean_slate_service_fixtures::manifest::{
         Grant, Liveness, RestartSpec, ServiceImage, ServiceSpec, Start, CONSOLE_SERVICE_SPEC,
         PLAYGROUND_SERVICE_SPEC, SYSTEM_MANIFEST,
@@ -322,10 +359,29 @@ mod tests {
             self.request_stamped(connection, pid, stamp, request);
         }
 
-        /// A request from `pid` with the kernel's `stamp` as given.
+        /// A request from `pid` with the kernel's `stamp` as given, on a full client's
+        /// connection (`LAUNCH_CONNECT | LAUNCH_START`).
         fn request_stamped(
             &mut self,
             connection: u64,
+            pid: u64,
+            stamp: u32,
+            request: LauncherRequest,
+        ) {
+            self.request_with(
+                connection,
+                Rights::LAUNCH_CONNECT.union(Rights::LAUNCH_START),
+                pid,
+                stamp,
+                request,
+            );
+        }
+
+        /// A request on a connection whose capability holds `rights`.
+        fn request_with(
+            &mut self,
+            connection: u64,
+            rights: Rights,
             pid: u64,
             stamp: u32,
             request: LauncherRequest,
@@ -336,7 +392,7 @@ mod tests {
                 1,
                 RecvKind::Request,
                 connection,
-                Rights::LAUNCH_CONNECT.bits(),
+                rights.bits(),
                 pid,
                 stamp,
                 &request.encode(),
@@ -1063,6 +1119,87 @@ mod tests {
         let desktop = rig.pid_of(DESKTOP_SHELL_SERVICE_ID);
         rig.request_from(7, desktop, start_with("playground"));
         assert_eq!(rig.port.refusals.len(), 1);
+    }
+
+    /// #600: a connection with `LAUNCH_CONNECT` alone (the file picker's) may only
+    /// `START_WITH`: its `LIST` gets an empty list and its `START` `refused`, whatever it
+    /// names, with the same one line and nothing started or reported; it is told of no change;
+    /// its `START_WITH` is answered as a full client's is.
+    #[test]
+    fn a_connection_without_the_start_right_may_only_start_with() {
+        let mut rig = Rig::new(HAND_OVER);
+        rig.report(CONSOLE_SERVICE_ID, LifecycleEventKind::Ready);
+        for client in [SYSTEM_SHELL_SERVICE_ID, DESKTOP_SHELL_SERVICE_ID] {
+            rig.report(client, LifecycleEventKind::Ready);
+        }
+        let opener = rig.pid_of(SYSTEM_SHELL_SERVICE_ID);
+        let narrow = Rights::LAUNCH_CONNECT;
+        rig.port.posted.clear();
+        rig.request_with(9, narrow, opener, 0, LauncherRequest::List);
+        assert_eq!(rig.port.posted, [(9, LauncherEvent::ListEnd { count: 0 })]);
+        let refused = LauncherEvent::StartResult {
+            result: StartResult::Refused,
+            service: 0,
+        };
+        let log = traced(&mut rig);
+        let mut actions = Vec::new();
+        for name in ["playground", "documents", "hostile-window", "no-such-row"] {
+            actions.push(actions_for(&mut rig, &log, |rig| {
+                rig.request_with(9, narrow, opener, 0, start(name))
+            }));
+            assert_eq!(rig.last(), refused, "{name}");
+        }
+        assert!(
+            actions.windows(2).all(|pair| pair[0] == pair[1]),
+            "{actions:?}"
+        );
+        assert_eq!(
+            actions[0][0],
+            format!("[INIT] launch refused: no start right, pid={opener}")
+        );
+        assert!(actions[0][0].len() < 64);
+        assert_eq!(
+            actions[0].len(),
+            2,
+            "one line and the answer: {:?}",
+            actions[0]
+        );
+        assert_eq!(rig.harness.starts_of(PLAYGROUND_SERVICE_ID), 0);
+        assert!(rig.port.refusals.is_empty());
+        assert_eq!(
+            rig.harness
+                .lines_with("[INIT] launch refused: no start right")
+                .len(),
+            5,
+            "the LIST and the four starts"
+        );
+        // A full client lists and starts; only it is told of the change.
+        rig.request(7, LauncherRequest::List);
+        rig.request(7, start("playground"));
+        rig.port.posted.clear();
+        rig.publish();
+        let playground = rig.pid_of(PLAYGROUND_SERVICE_ID);
+        assert_eq!(rig.changes(), [(7, AppState::Starting, playground)]);
+        // `START_WITH` on the narrow connection: as for a full client.
+        rig.harness
+            .kernel
+            .0
+            .borrow_mut()
+            .staged
+            .push((opener, DOCUMENTS_SERVICE_ID));
+        rig.request_with(9, narrow, opener, 0, start_with("documents"));
+        assert_eq!(
+            rig.last(),
+            LauncherEvent::StartResult {
+                result: StartResult::Started,
+                service: DOCUMENTS_SERVICE_ID.0,
+            }
+        );
+        assert_eq!(
+            rig.harness.kernel.0.borrow().handed,
+            [(DOCUMENTS_SERVICE_ID, opener)]
+        );
+        assert_eq!(rig.launcher.client_count(), 2);
     }
 
     #[test]

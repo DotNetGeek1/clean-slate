@@ -3,7 +3,8 @@
 //! Init refuses some launcher `START`s and `START_WITH`s (#459): any while a system stop is
 //! under way (#373), and one of a row that is not listed (#480) from anyone but the serial
 //! shell's live instance. Init holds no capability that reaches the audit ring, so each such
-//! refusal is recorded by the kernel, in one of two ways.
+//! refusal is recorded by the kernel, as below; so (#600) is a request a narrow launcher
+//! connection may not make.
 //!
 //! **Not listed (#596): at receive.** When init receives a launcher request ([`received`]), the
 //! kernel looks at it itself ([`judge`]): it finds the row the request names in this boot's
@@ -13,10 +14,20 @@
 //! `refused_not_listed` holds it writes the refusal record before the receive returns. Init
 //! answers from the stamp by the same rule on the same manifest (`manifest_for` of the one boot
 //! word both are given), so the record is written exactly when init refuses the row for that
-//! reason, and init does nothing else for an unlisted row it would not do for a name no row
-//! has: no report, no line of its own. A client pipelining requests sees the same work from
+//! reason (a `START_WITH` from a requester without the open-with grant init answers
+//! `hand-over-refused` before it looks at the name; nothing starts either way), and init does
+//! nothing else for an unlisted row it would not do for a name no row has: no report, no line
+//! of its own. A client pipelining requests sees the same work from
 //! init for both; the kernel's own work at receive is the same lookups for every request, and
 //! the one ring append for a refused unlisted row.
+//!
+//! **No start right (#600): at receive.** A connection whose capability lacks `LAUNCH_START`
+//! (the file picker's, `Grant::LauncherStartWith`) may send `START_WITH` and nothing that lists
+//! or plainly starts a row. [`judge`] records a `LIST` or `START` on it as a refused use of the
+//! launcher capability for want of `LAUNCH_START` (`MissingRight`, resource the launcher port,
+//! charged to the requester, summarised like any refusal), before it looks at the name; init
+//! answers it refused by the same predicate on the same kernel-stamped rights
+//! (`LauncherRequest::refused_without_start_right`), so the two cannot disagree either.
 //!
 //! **System stopping: init's report.** Init reports that refusal after it has posted the
 //! client's answer (`PORT_OP_REPORT_LAUNCH_REFUSAL`, syscall 17), and the kernel decides what
@@ -58,8 +69,8 @@
 //! nothing (`record_port_decision` records an allowed serve decision only where asked to).
 
 use clean_slate_capability::{
-    AuditEvent, AuditKind, CapabilityTable, HolderId, PolicyRefusal, ResourceClass, ResourceRef,
-    Rights,
+    AuditEvent, AuditKind, CapabilityError, CapabilityTable, HolderId, PolicyRefusal,
+    ResourceClass, ResourceRef, Rights,
 };
 use clean_slate_native_abi::launcher::{
     LaunchRefusal, LauncherRequest, LAUNCHER_FROM_UNLISTED_STARTER,
@@ -215,33 +226,60 @@ pub(crate) struct Receipt {
     /// The record's `reason`: [`LAUNCHER_FROM_UNLISTED_STARTER`] when the requester is the
     /// live instance of [`UNLISTED_STARTER`], else 0.
     pub(crate) stamp: u32,
-    /// The refusal record to write, charged to the requester, when the request is a start
-    /// init refuses because the row is not listed.
+    /// The refusal record to write, charged to the requester, when init refuses the request
+    /// because the connection lacks `LAUNCH_START` (#600) or because the row is not listed.
     pub(crate) refusal: Option<AuditEvent>,
 }
 
-/// #596: judges launcher request `record` from the kernel's `facts`. Every request gets the
-/// same lookups: its name (empty when it has none) against every row of the manifest
-/// (`row_named`), and its requester against the live starter's pid. The not-listed rule is
-/// `refused_not_listed`, the one init answers by, applied to the stamp init gets.
+/// #600: the record of `pid`'s `LIST` or `START` on a connection without `LAUNCH_START`: a
+/// refused use of its launcher capability for want of that right.
+fn start_right_record(pid: u64) -> AuditEvent {
+    AuditEvent::new(
+        AuditKind::Authorize,
+        HolderId(pid),
+        ResourceRef::launcher_port(),
+        Rights::LAUNCH_START,
+    )
+    .with_result(Err(CapabilityError::MissingRight))
+}
+
+/// #596: judges launcher request `record` from the kernel's `facts`, by the rules init answers
+/// by, in init's order:
+///
+/// 1. (#600) A `LIST` or `START` on a connection whose capability lacks `LAUNCH_START` (the
+///    rights the envelope carries) is refused whatever it names:
+///    `LauncherRequest::refused_without_start_right`.
+/// 2. A `START` or `START_WITH` of a row that is not listed, from anyone but the live
+///    starter: `refused_not_listed` on the stamp init gets.
+///
+/// Every request gets the same lookups whatever it asks for: its name (empty when it has none)
+/// against every row of the manifest (`row_named`), and its requester against the live
+/// starter's pid.
 pub(crate) fn judge(record: &PortRecvRecord, facts: &Facts) -> Receipt {
     let pid = record.envelope.pid;
     let from_starter = pid != 0 && facts.starter == Some(pid);
+    let request = LauncherRequest::decode(&record.frame);
     let name = start_name(&record.frame);
     let row = row_named(
         facts.manifest,
         name.as_ref().map_or(&[][..], |name| name.as_bytes()),
     );
-    let refused = name.is_some() & refused_not_listed(row, from_starter);
+    let lacks_start =
+        request.is_ok_and(|request| request.refused_without_start_right(record.envelope.rights));
+    let not_listed = name.is_some() & refused_not_listed(row, from_starter);
+    let refusal = if lacks_start {
+        Some(start_right_record(pid))
+    } else {
+        row.filter(|_| not_listed)
+            .map(|row| refusal_record(pid, row, PolicyRefusal::NotListed))
+    };
     Receipt {
         stamp: if from_starter {
             LAUNCHER_FROM_UNLISTED_STARTER
         } else {
             0
         },
-        refusal: row
-            .filter(|_| refused)
-            .map(|row| refusal_record(pid, row, PolicyRefusal::NotListed)),
+        refusal,
     }
 }
 
@@ -353,7 +391,7 @@ mod tests {
                 domain: from.domain,
                 instance_generation: from.generation,
                 kernel_seq: seq,
-                rights: Rights::LAUNCH_CONNECT.bits(),
+                rights: Rights::LAUNCH_CONNECT.union(Rights::LAUNCH_START).bits(),
                 transfer: None,
             },
             frame,
@@ -462,6 +500,84 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// #600: on a connection without `LAUNCH_START` a `LIST` or a `START` is recorded as a
+    /// refused use of the launcher capability for want of that right, whatever it names and
+    /// before the not-listed rule; `START_WITH` and `SYSTEM_STOP` are judged as on any
+    /// connection. The same predicate is init's.
+    #[test]
+    fn a_list_or_start_without_the_start_right_is_recorded_and_start_with_is_not() {
+        let narrow = |frame| {
+            let mut record = request(1, SHELL, frame);
+            record.envelope.rights = Rights::LAUNCH_CONNECT.bits();
+            record
+        };
+        let facts = facts(Some(SERIAL_SHELL.holder.0));
+        for frame in [
+            LauncherRequest::List.encode(),
+            start("playground"),
+            start("hostile-window"),
+            start("no-such-row"),
+        ] {
+            let event = judge(&narrow(frame), &facts)
+                .refusal
+                .expect("the refusal is recorded");
+            assert_eq!(event.kind, AuditKind::Authorize);
+            assert_eq!(event.actor, SHELL.holder);
+            assert_eq!(event.charged_holder(), SHELL.holder);
+            assert_eq!(event.class, ResourceClass::Launcher);
+            assert_eq!(event.resource_id, ResourceRef::launcher_port().id);
+            assert_eq!(event.requested, Rights::LAUNCH_START);
+            assert_eq!(
+                event.outcome,
+                AuditOutcome::from_result(Err(CapabilityError::MissingRight))
+            );
+            assert!(LauncherRequest::decode(&frame)
+                .unwrap()
+                .refused_without_start_right(Rights::LAUNCH_CONNECT.bits()));
+        }
+        // Whatever it names, the same record: nothing about the row shows.
+        assert_eq!(
+            judge(&narrow(start("hostile-window")), &facts),
+            judge(&narrow(start("no-such-row")), &facts)
+        );
+        assert_eq!(
+            judge(&narrow(start_with("documents")), &facts).refusal,
+            None
+        );
+        assert_eq!(
+            judge(
+                &narrow(LauncherRequest::SystemStop(StopAction::Stay).encode()),
+                &facts
+            )
+            .refusal,
+            None
+        );
+        // A `START_WITH` of the unlisted row is still not listed, on a narrow connection too.
+        let event = judge(&narrow(start_with("hostile-window")), &facts)
+            .refusal
+            .expect("not listed");
+        assert_eq!(
+            event.outcome,
+            AuditOutcome::refused(PolicyRefusal::NotListed)
+        );
+        // With the right, a `LIST` and a listed `START` record nothing.
+        for frame in [LauncherRequest::List.encode(), start("playground")] {
+            assert_eq!(judge(&request(1, SHELL, frame), &facts).refusal, None);
+        }
+    }
+
+    /// A client looping on `LIST` without the start right holds one summarised record.
+    #[test]
+    fn a_client_looping_without_the_start_right_holds_one_record() {
+        let mut log = BoundedAuditLog::<16>::new();
+        let mut record = request(1, SHELL, LauncherRequest::List.encode());
+        record.envelope.rights = Rights::LAUNCH_CONNECT.bits();
+        for _ in 0..100 {
+            log.record_event(judge(&record, &facts(None)).refusal.unwrap());
+        }
+        assert_eq!(log.held_by(SHELL.holder), 1);
     }
 
     /// No pid is stamped the starter when the starter has no live instance, and pid 0 never is.

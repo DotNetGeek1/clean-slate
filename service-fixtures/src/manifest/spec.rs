@@ -224,15 +224,21 @@ pub enum Grant {
     /// attach as the console session's front end (#311). Terminal rows only, which must depend
     /// on the `ConsoleService` row.
     ConsoleFrontEnd,
-    /// Root `LAUNCH_CONNECT` on init's launcher port (#237): the instance may ask init to start
-    /// a listed row by name, and list those rows. Init always serves the port, so the grant
-    /// needs no dependency. Desktop-shell rows only.
+    /// Root `LAUNCH_CONNECT | LAUNCH_START` on init's launcher port (#237): the instance may
+    /// ask init to start a listed row by name, and list those rows. Init always serves the
+    /// port, so the grant needs no dependency. Desktop-shell and native shell rows only.
     LauncherClient,
     /// #375: the row's `LauncherClient` capability also carries `LAUNCH_POWER`, so the instance
     /// may ask init for a system stop and a power-off or restart after it (the rail's Shut down
     /// and Restart, the native shell's `shutdown` and `reboot`). Rides on `LauncherClient`,
     /// which must come before it. Desktop-shell and native shell rows only.
     LauncherPower,
+    /// #600: root `LAUNCH_CONNECT` alone on init's launcher port, in place of
+    /// [`Self::LauncherClient`]: the instance may send `START_WITH` (start an app with the one
+    /// file it staged for it, [`Self::OpenWith`]) and nothing else that starts or lists a
+    /// row; init refuses its `LIST` and `START`, and the kernel records each refusal. File
+    /// picker rows only, which may not hold `LauncherClient` or `LauncherPower`.
+    LauncherStartWith,
     /// The instance may start native programs from the kernel's program table with syscall 30
     /// (`clean_slate_native_abi::spawn`, #389), passing on only grants its row holds. Native
     /// images other than the system services.
@@ -316,8 +322,9 @@ pub enum Grant {
     /// only from the live instance of a row holding this grant, so no other process can ask
     /// init to start an app with an object attached. It adds no capability record. Native
     /// shell and file picker rows only, the two places a person chooses a file to open: it
-    /// needs `Self::HomeDirectory` (the folder the file comes from) and `Self::LauncherClient`
-    /// (the start) before it in the row.
+    /// needs `Self::HomeDirectory` (the folder the file comes from) and a launcher grant (the
+    /// start: `Self::LauncherClient` on a native shell, `Self::LauncherStartWith` on the file
+    /// picker, #600) before it in the row.
     OpenWith,
 }
 

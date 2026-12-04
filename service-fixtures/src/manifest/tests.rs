@@ -479,6 +479,82 @@ fn open_with_needs_home_and_the_launcher_before_it_on_a_shell_or_the_picker() {
     );
 }
 
+/// #600: the `START_WITH`-only launcher grant belongs to the file picker alone, which may
+/// hand a file over with it in place of the full client grant; the shells and the rail keep
+/// the full one, and nothing else holds either.
+#[test]
+fn the_start_with_launcher_grant_is_the_pickers_alone() {
+    const STORAGE: ServiceSpec = STORAGE_SERVICE_SPEC;
+    for image in [
+        ServiceImage::NativeShell,
+        ServiceImage::DesktopShell,
+        ServiceImage::Documents,
+        ServiceImage::Playground,
+        ServiceImage::Terminal,
+        ServiceImage::Monitor,
+        ServiceImage::Settings,
+        ServiceImage::Hostile,
+        ServiceImage::NetProbe,
+        ServiceImage::LinuxShell,
+    ] {
+        assert!(
+            !grant_supported_by_image(Grant::LauncherStartWith, image),
+            "{image:?}"
+        );
+    }
+    assert!(grant_supported_by_image(
+        Grant::LauncherStartWith,
+        ServiceImage::FilePicker
+    ));
+    for image in [ServiceImage::NativeShell, ServiceImage::DesktopShell] {
+        assert!(grant_supported_by_image(Grant::LauncherClient, image));
+    }
+    // Open-with rides on it as on the full grant, and needs it first.
+    let picker = |grants: &'static [Grant]| ServiceSpec {
+        grants,
+        ..FILE_PICKER_SERVICE_SPEC
+    };
+    let rows = |spec| [STORAGE, COMPOSITOR_SERVICE_SPEC, spec];
+    assert_eq!(
+        validate_manifest(&rows(picker(&[
+            Grant::HomeDirectory,
+            Grant::OpenWith,
+            Grant::LauncherStartWith
+        ]))),
+        Err(ManifestError::OpenWithWithoutHomeAndLauncher { row: 2 })
+    );
+    assert_eq!(
+        validate_manifest(&rows(picker(&[Grant::HomeDirectory, Grant::OpenWith]))),
+        Err(ManifestError::OpenWithWithoutHomeAndLauncher { row: 2 })
+    );
+    assert_eq!(
+        validate_manifest(&rows(picker(&[
+            Grant::HomeDirectory,
+            Grant::LauncherStartWith,
+            Grant::OpenWith
+        ]))),
+        Ok(())
+    );
+    // The shipped desktop: the shells and the rail hold the full grant, the picker the
+    // narrow one.
+    let holders = |grant| -> Vec<ServiceId> {
+        SYSTEM_TERMINAL_DESKTOP_MANIFEST
+            .iter()
+            .filter(|spec| spec.grants(grant))
+            .map(|spec| spec.id)
+            .collect()
+    };
+    assert_eq!(
+        holders(Grant::LauncherClient),
+        [
+            SYSTEM_SHELL_SERVICE_ID,
+            DESKTOP_SHELL_SERVICE_ID,
+            TERMINAL_SHELL_SERVICE_ID
+        ]
+    );
+    assert_eq!(holders(Grant::LauncherStartWith), [FILE_PICKER_SERVICE_ID]);
+}
+
 #[test]
 fn launcher_power_needs_the_launcher_client_before_it() {
     let alone = [row(7, ServiceImage::NativeShell, &[Grant::LauncherPower])];
@@ -2226,8 +2302,9 @@ fn a_row_never_stops_while_a_row_left_needs_it() {
 }
 
 /// #458: the file picker holds its console line, a graphics connection and home, and (#459)
-/// the launcher and open-with for its file action, nothing else; home is open to it and the
-/// native shell, never to a graphics app such as the playground. It may not stop the system.
+/// open-with and (#600) the `START_WITH`-only launcher grant for its file action, nothing
+/// else; home is open to it and the native shell, never to a graphics app such as the
+/// playground. It may not stop the system, and it may not hold the full launcher client.
 #[test]
 fn the_file_picker_holds_home_and_nothing_else() {
     assert_eq!(
@@ -2236,14 +2313,45 @@ fn the_file_picker_holds_home_and_nothing_else() {
             Grant::Console,
             Grant::GraphicsAppRole,
             Grant::HomeDirectory,
-            Grant::LauncherClient,
+            Grant::LauncherStartWith,
             Grant::OpenWith
         ]
     );
-    assert!(!grant_supported_by_image(
-        Grant::LauncherPower,
-        ServiceImage::FilePicker
-    ));
+    for grant in [Grant::LauncherPower, Grant::LauncherClient] {
+        assert!(
+            !grant_supported_by_image(grant, ServiceImage::FilePicker),
+            "{grant:?}"
+        );
+    }
+    // The full client right in its place, or beside it, is refused.
+    for grants in [
+        &[
+            Grant::Console,
+            Grant::GraphicsAppRole,
+            Grant::HomeDirectory,
+            Grant::LauncherClient,
+            Grant::OpenWith,
+        ][..],
+        &[
+            Grant::Console,
+            Grant::GraphicsAppRole,
+            Grant::HomeDirectory,
+            Grant::LauncherStartWith,
+            Grant::LauncherClient,
+            Grant::OpenWith,
+        ],
+    ] {
+        let spec = ServiceSpec {
+            grants,
+            ..FILE_PICKER_SERVICE_SPEC
+        };
+        let rows = [STORAGE_SERVICE_SPEC, COMPOSITOR_SERVICE_SPEC, spec];
+        assert_eq!(
+            validate_manifest(&rows),
+            Err(ManifestError::GrantNotSupportedByImage { row: 2 }),
+            "{grants:?}"
+        );
+    }
     assert_eq!(FILE_PICKER_SERVICE_SPEC.image, ServiceImage::FilePicker);
     assert!(FILE_PICKER_SERVICE_SPEC.image.is_desktop());
     assert_eq!(
