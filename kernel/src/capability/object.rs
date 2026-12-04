@@ -1485,10 +1485,7 @@ fn authorize_object_op(
                         app: crate::service::net_app::app_of_live(holder.0),
                         directory,
                     };
-                    super::audit::record(
-                        file_access_event(facts, object_id, op_access(op), 1)
-                            .with_result(Err(error)),
-                    );
+                    super::audit::record(refused_access_event(facts, object_id, op, error));
                 }
                 return Err(error);
             }
@@ -1546,10 +1543,25 @@ fn object_op_reach<const N: usize>(
         .map_err(|error| (error, directory))
 }
 
-/// The mode an op's refused access is recorded with.
+/// The access record of `op` on `object_id` refused with `error` through a ledgered directory.
+fn refused_access_event(
+    facts: AccessFacts,
+    object_id: u64,
+    op: u64,
+    error: CapabilityError,
+) -> AuditEvent {
+    file_access_event(facts, object_id, op_access(op), 1).with_result(Err(error))
+}
+
+/// The mode an op's refused access is recorded with. A listing, a lookup or a folder open
+/// reads (#579); it is recorded as a read, as an allowed one is ([`folder_access_fits`]).
 fn op_access(op: u64) -> FileAccess {
     match op {
-        OBJECT_OP_READ | OBJECT_OP_READ_AT => FileAccess::Read,
+        OBJECT_OP_READ
+        | OBJECT_OP_READ_AT
+        | OBJECT_OP_LIST
+        | OBJECT_OP_LOOKUP
+        | OBJECT_OP_OPEN_FOLDER => FileAccess::Read,
         OBJECT_OP_DELETE => FileAccess::Delete,
         _ => FileAccess::Write,
     }
@@ -3938,6 +3950,124 @@ mod tests {
         );
         assert!(reach(apps_handle, apps).is_ok());
     }
+
+    /// #579: a refused listing or lookup through a ledgered folder is recorded as a refused
+    /// read, not a refused write.
+    #[test]
+    fn a_refused_list_or_lookup_is_recorded_as_a_refused_read() {
+        let names = Rights::INSPECT.union(Rights::DIRECTORY);
+        let mut table = CapabilityTable::<32>::new();
+        let shell = HolderId(14);
+        let apps = clean_slate_native_abi::apps::APPS_DIRECTORY_ID;
+        let handle = grant_folder(&mut table, shell, apps, names);
+        let below = directory::FOLDER_ID_BASE + 5;
+        for op in [OBJECT_OP_LIST, OBJECT_OP_LOOKUP] {
+            let record = super::super::authorize_decoded_class(
+                &table,
+                shell,
+                handle,
+                ResourceClass::PersistentObject,
+                object_op_rights(op).unwrap(),
+            )
+            .unwrap();
+            let (error, directory) = object_op_reach(&table, &record, op, below, 0).unwrap_err();
+            assert!(directory::is_ledgered(directory), "op {op}");
+            let facts = AccessFacts {
+                client: shell,
+                app: 0x21,
+                directory,
+            };
+            let event = refused_access_event(facts, below, op, error);
+            assert_eq!(
+                event.outcome,
+                clean_slate_capability::AuditOutcome::from_result(Err(error)),
+                "op {op}"
+            );
+            // A refused access record carries its mode where an allowed one does.
+            assert_eq!(
+                (event.kind, event.requested, event.depth),
+                (AuditKind::Access, Rights::READ, FileAccess::Read.as_u8()),
+                "op {op}"
+            );
+            assert_eq!(
+                (event.resource_id, event.subject.0),
+                (below, apps),
+                "op {op}"
+            );
+        }
+        // A folder open reads too, as an allowed one is recorded.
+        assert_eq!(op_access(OBJECT_OP_OPEN_FOLDER), FileAccess::Read);
+        // The other modes are unchanged.
+        assert_eq!(op_access(OBJECT_OP_READ_AT), FileAccess::Read);
+        assert_eq!(op_access(OBJECT_OP_WRITE_AT), FileAccess::Write);
+        assert_eq!(op_access(OBJECT_OP_DELETE), FileAccess::Delete);
+    }
+
+    /// #579, through `authorize_object_op` itself: a refused lookup, listing or folder open
+    /// through a ledgered folder leaves a refused read in the audit ring, with the caller and
+    /// the folder.
+    #[test]
+    fn authorize_object_op_records_a_refused_folder_read_as_a_read() {
+        const PID: u64 = 4_579;
+        let scheduler = unsafe { crate::sched::scheduler_mut() };
+        scheduler
+            .configure_thread(
+                0,
+                90,
+                PID,
+                crate::sched::ThreadKind::User,
+                crate::sched::Scheduler::user_kernel_stack_top(0),
+                0x1000,
+                0x1000,
+            )
+            .expect("thread");
+        scheduler.current_thread = Some(0);
+        let holder = HolderId(PID);
+        let apps = clean_slate_native_abi::apps::APPS_DIRECTORY_ID;
+        let home = directory::HOME_DIRECTORY_ID;
+        let below = directory::FOLDER_ID_BASE + 5;
+        let names = super::super::grant_root(
+            holder,
+            ResourceRef::object(apps),
+            Rights::INSPECT.union(Rights::DIRECTORY),
+        )
+        .expect("names grant")
+        .encode();
+        let read = super::super::grant_root(
+            holder,
+            ResourceRef::object(home),
+            Rights::READ.union(Rights::DIRECTORY),
+        )
+        .expect("read grant")
+        .encode();
+        for (handle, op, object, folder) in [
+            (names, OBJECT_OP_LIST, below, apps),
+            (names, OBJECT_OP_LOOKUP, below, apps),
+            (read, OBJECT_OP_OPEN_FOLDER, apps, home),
+        ] {
+            let error = authorize_object_op(handle, object, op, 0).expect_err("refused");
+            let event = super::super::audit::with_audit_log(|log| {
+                log.get(log.newest_sequence().expect("a record"))
+                    .expect("newest record")
+            });
+            assert_eq!(
+                event.outcome,
+                clean_slate_capability::AuditOutcome::from_result(Err(error)),
+                "op {op}"
+            );
+            assert_eq!(
+                (event.kind, event.requested, event.depth),
+                (AuditKind::Access, Rights::READ, FileAccess::Read.as_u8()),
+                "op {op}"
+            );
+            assert_eq!(
+                (event.actor, event.resource_id, event.subject.0),
+                (holder, object, folder),
+                "op {op}"
+            );
+        }
+    }
+
     /// #509: a capability with `INSPECT | DIRECTORY` and no `READ` lists and looks up names,
     /// reads nothing, and is never ledgered: the ledger's own name lookups.
     #[test]

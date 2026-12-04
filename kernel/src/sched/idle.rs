@@ -15,6 +15,7 @@ use crate::sched::dispatch::prepare_current_scheduler_thread_dispatch;
 use crate::sched::scheduler_mut;
 use crate::sched::task_stacks_mut;
 use crate::sched::wait;
+use crate::sched::Scheduler;
 use crate::sched::ThreadState;
 use crate::sched::IDLE_THREAD_INDEX;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -99,31 +100,57 @@ pub(crate) fn idle_kernel_stack_top() -> u64 {
     }
 }
 
-pub(crate) fn ensure_idle_thread_configured() -> Result<(), &'static str> {
-    if IDLE_THREAD_CONFIGURED.load(Ordering::Acquire) {
-        return Ok(());
-    }
-    without_interrupts(|| {
-        let scheduler = unsafe { scheduler_mut() };
-        if scheduler.threads[IDLE_THREAD_INDEX].state != ThreadState::Empty {
-            IDLE_THREAD_CONFIGURED.store(true, Ordering::Release);
+impl Scheduler {
+    /// Configures the idle thread's slot once. Takes no scheduler global (#576): the scheduler
+    /// methods that hand off to idle call it on `self`.
+    fn configure_idle_thread(&mut self) -> Result<(), &'static str> {
+        if IDLE_THREAD_CONFIGURED.load(Ordering::Acquire) {
             return Ok(());
         }
+        without_interrupts(|| {
+            if self.threads[IDLE_THREAD_INDEX].state != ThreadState::Empty {
+                IDLE_THREAD_CONFIGURED.store(true, Ordering::Release);
+                return Ok(());
+            }
+            let stack_top = idle_kernel_stack_top();
+            let tid = unsafe { id_allocator_mut().allocate_tid()? };
+            self.configure_thread(
+                IDLE_THREAD_INDEX,
+                tid,
+                KERNEL_PROCESS_ID,
+                crate::sched::ThreadKind::Kernel,
+                stack_top,
+                stack_top,
+                clean_slate_idle_thread_bootstrap_entry as usize as u64,
+            )?;
+            self.threads[IDLE_THREAD_INDEX].state = ThreadState::Empty;
+            IDLE_THREAD_CONFIGURED.store(true, Ordering::Release);
+            Ok(())
+        })
+    }
+
+    /// Makes the idle thread current on a fresh idle stack. The scheduler methods that find
+    /// nothing runnable call it on `self`: [`handoff_to_idle_thread`] takes the scheduler
+    /// global, which they hold (#576).
+    pub(super) fn handoff_to_idle(&mut self) -> Result<u64, &'static str> {
+        let _held = super::HELD.enter();
+        self.configure_idle_thread()?;
+        let idle = IDLE_THREAD_INDEX;
+        self.set_current(Some(idle));
+        self.threads[idle].state = ThreadState::Running;
+        self.threads[idle].started = true;
+        // Always bootstrap a clean idle stack. Reusing `saved_stack_pointer` here would
+        // return through `restore_context`/`iretq` from the syscall path after timer
+        // preemption, which corrupts the stack.
         let stack_top = idle_kernel_stack_top();
-        let tid = unsafe { id_allocator_mut().allocate_tid()? };
-        scheduler.configure_thread(
-            IDLE_THREAD_INDEX,
-            tid,
-            KERNEL_PROCESS_ID,
-            crate::sched::ThreadKind::Kernel,
-            stack_top,
-            stack_top,
-            clean_slate_idle_thread_bootstrap_entry as usize as u64,
-        )?;
-        scheduler.threads[IDLE_THREAD_INDEX].state = ThreadState::Empty;
-        IDLE_THREAD_CONFIGURED.store(true, Ordering::Release);
-        Ok(())
-    })
+        unsafe {
+            set_next_task(
+                stack_top,
+                clean_slate_idle_thread_bootstrap_entry as usize as u64,
+            );
+        }
+        Ok(FRESH_TASK_SENTINEL)
+    }
 }
 
 /// Thread exit found nothing runnable. While other threads are still blocked on an
@@ -159,21 +186,5 @@ pub(crate) fn idle_after_last_thread(after: &'static str) -> Result<u64, &'stati
 }
 
 pub(crate) fn handoff_to_idle_thread() -> Result<u64, &'static str> {
-    ensure_idle_thread_configured()?;
-    let scheduler = unsafe { scheduler_mut() };
-    let idle = IDLE_THREAD_INDEX;
-    scheduler.set_current(Some(idle));
-    scheduler.threads[idle].state = ThreadState::Running;
-    scheduler.threads[idle].started = true;
-    // Always bootstrap a clean idle stack. Reusing `saved_stack_pointer` here would
-    // return through `restore_context`/`iretq` from the syscall path after timer
-    // preemption, which corrupts the stack.
-    let stack_top = idle_kernel_stack_top();
-    unsafe {
-        set_next_task(
-            stack_top,
-            clean_slate_idle_thread_bootstrap_entry as usize as u64,
-        );
-    }
-    Ok(FRESH_TASK_SENTINEL)
+    unsafe { scheduler_mut() }.handoff_to_idle()
 }
