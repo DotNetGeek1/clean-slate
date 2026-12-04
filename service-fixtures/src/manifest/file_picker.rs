@@ -11,7 +11,9 @@ pub const FILE_PICKER_MEMORY_PAGES: u64 = 32;
 /// through its own grant and, when the person picks a file or names a new one, has the kernel
 /// hand the app that asked a capability on that one file (`clean_slate_native_abi::picker`).
 /// It holds the home grant and nothing else besides its console line and its graphics
-/// connection: no network, no launcher, no spawn. The kernel recognises it by its image
+/// connection: no network, no spawn. #459: its window's file action ("Open in Documents")
+/// hands the chosen file to an app it starts, with the launcher client grant and
+/// `Grant::OpenWith`; it starts nothing else. The kernel recognises it by its image
 /// ([`ServiceImage::FilePicker`]), never by anything it says, and only an instance of this row
 /// can be a pick session's picker. The desktop shell gains no file access.
 ///
@@ -22,7 +24,13 @@ pub const FILE_PICKER_SERVICE_SPEC: ServiceSpec = ServiceSpec {
     id: FILE_PICKER_SERVICE_ID,
     image: ServiceImage::FilePicker,
     mode: 0,
-    grants: &[Grant::Console, Grant::GraphicsAppRole, Grant::HomeDirectory],
+    grants: &[
+        Grant::Console,
+        Grant::GraphicsAppRole,
+        Grant::HomeDirectory,
+        Grant::LauncherClient,
+        Grant::OpenWith,
+    ],
     restart: DESKTOP_RESTART,
     depends_on: &[COMPOSITOR_SERVICE_ID, STORAGE_SERVICE_ID],
     slot_allowance: None,

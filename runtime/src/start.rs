@@ -226,6 +226,11 @@ mod tests {
             state_directory_id: NO_APP_STATE,
             apps_handle: u64::MAX,
             apps_directory_id: u64::MAX,
+            hand_over_handle: u64::MAX,
+            hand_over_object: u64::MAX,
+            hand_over_flags: 0,
+            hand_over_name_len: 0,
+            hand_over_name: [0; 32],
         }));
         run(page, |launch: &DesktopLaunchPage| {
             assert_eq!(launch.graphics_resource_id, 5);

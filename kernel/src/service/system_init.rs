@@ -141,6 +141,10 @@ pub(crate) struct HeldAuthority {
     /// `Grant::AppNames`. The installer's `READ | WRITE | DIRECTORY` record counts as
     /// `tmp_objects`, so a row that gained more than names on the folder fails its audit.
     pub(crate) app_names: usize,
+    /// #459: the one file a person handed the instance when starting it: a persistent-object
+    /// record on a store file, without `DIRECTORY`. 1 only for the instance the start in
+    /// progress minted it for ([`crate::service::handover::attached_to`]).
+    pub(crate) handed_over: usize,
     /// Capability-space records of any other kind. A console grant also records one IPC
     /// endpoint capability there; those are counted as `console_records`.
     pub(crate) console_records: usize,
@@ -259,6 +263,7 @@ impl HeldAuthority {
         ledger_read: 0,
         ledger_names: 0,
         app_names: 0,
+        handed_over: 0,
         console_records: 1,
         other: 0,
         revoked_records: 0,
@@ -429,6 +434,13 @@ impl HeldAuthority {
                     {
                         &mut held.tmp_objects
                     }
+                    // #459: a handed-over file (a store file, no `DIRECTORY`).
+                    ResourceClass::PersistentObject
+                        if !record.rights.contains(Rights::DIRECTORY)
+                            && clean_slate_native_abi::directory::is_tree_id(resource.id) =>
+                    {
+                        &mut held.handed_over
+                    }
                     ResourceClass::Network if is_network_client_entitlement(&record) => {
                         &mut held.network_client_entitlement
                     }
@@ -491,7 +503,7 @@ impl fmt::Display for HeldAuthority {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "lifecycle-control={} console={} block-device={} object-service={} network={} net-client={} net-client-entitlement={} tmp-objects={} gfx-serve={} gfx-shell={} gfx-client={} gfx-settings={} display={} input={} audit-read={} audit-store={} con-serve={} con-device={} con-client={} launch-serve={} launch-client={} power={} observe={} ledger-serve={} ledger-read={} ledger-names={} app-names={} other={} revoked={} allowance={} {}",
+            "lifecycle-control={} console={} block-device={} object-service={} network={} net-client={} net-client-entitlement={} tmp-objects={} gfx-serve={} gfx-shell={} gfx-client={} gfx-settings={} display={} input={} audit-read={} audit-store={} con-serve={} con-device={} con-client={} launch-serve={} launch-client={} power={} observe={} ledger-serve={} ledger-read={} ledger-names={} app-names={}{} other={} revoked={} allowance={} {}",
             self.lifecycle_control,
             self.console,
             self.block_device,
@@ -519,6 +531,7 @@ impl fmt::Display for HeldAuthority {
             self.ledger_read,
             self.ledger_names,
             self.app_names,
+            HandedOver(self.handed_over),
             self.other + self.console_records.saturating_sub(self.console),
             self.revoked_records,
             self.slot_allowance,
@@ -527,8 +540,25 @@ impl fmt::Display for HeldAuthority {
     }
 }
 
+/// ` handed-over=N` (#459) when an instance holds a handed-over file, nothing otherwise, so
+/// every other launch's line is as it was.
+#[cfg(clean_slate_system_init)]
+struct HandedOver(usize);
+
+#[cfg(clean_slate_system_init)]
+impl fmt::Display for HandedOver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0 == 0 {
+            Ok(())
+        } else {
+            write!(f, " handed-over={}", self.0)
+        }
+    }
+}
+
 /// Checks that the instance `pid` of `service` holds exactly the authority its manifest row
-/// `spec` names. Logs the comparison; a mismatch is also a `[FAIL]` line and an error.
+/// `spec` names, and (#459) the one file a person handed it when the start in progress
+/// attached one. Logs the comparison; a mismatch is also a `[FAIL]` line and an error.
 /// `network_instance_live` says whether a network instance is live; the controller, which
 /// calls this from inside its launch, passes it down (#521).
 #[cfg(clean_slate_system_init)]
@@ -543,7 +573,11 @@ pub(crate) fn audit_service_authority(
     };
 
     let held = HeldAuthority::of(pid);
-    let matches = held == HeldAuthority::for_row(spec, network_instance_live);
+    let expected = HeldAuthority {
+        handed_over: usize::from(crate::service::handover::attached_to(pid)),
+        ..HeldAuthority::for_row(spec, network_instance_live)
+    };
+    let matches = held == expected;
     kernel_log_fmt(format_args!(
         "[SVC ] authority service={} pid={pid} {held} matches-manifest={}\n",
         service.0,
@@ -1231,6 +1265,16 @@ mod tests {
         let with_seat = HeldAuthority { input: 1, ..app };
         assert_ne!(with_seat, app);
         assert!(std::format!("{with_seat}").contains(" input=1 "));
+        // #459: a handed-over file is its own count, named only when held, so every other
+        // launch's line stays as it was; a row never expects one.
+        let handed = HeldAuthority {
+            handed_over: 1,
+            ..app
+        };
+        assert_ne!(handed, app);
+        assert!(std::format!("{handed}").contains(" app-names=0 handed-over=1 other=0 "));
+        assert!(!std::format!("{app}").contains("handed-over"));
+        assert_eq!(row(PLAYGROUND_SERVICE_ID).handed_over, 0);
         // The base rows hold none of the new authority in either manifest.
         native_rows_hold_exactly(|id| {
             HeldAuthority::for_row(find_service(SYSTEM_DESKTOP_MANIFEST, id), true)
@@ -1567,6 +1611,7 @@ mod tests {
             ledger_read,
             ledger_names,
             app_names,
+            handed_over,
             console_records,
             other,
             revoked_records,
@@ -1668,6 +1713,10 @@ mod tests {
                 ReleasedBy::Hook(Hook::RevokeHolderCapabilities),
             ),
             (app_names, ReleasedBy::Hook(Hook::RevokeHolderCapabilities)),
+            (
+                handed_over,
+                ReleasedBy::Hook(Hook::RevokeHolderCapabilities),
+            ),
             (
                 console_records,
                 ReleasedBy::Hook(Hook::RevokeHolderCapabilities),

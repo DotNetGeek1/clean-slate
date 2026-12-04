@@ -12,6 +12,7 @@ pub mod clock;
 pub mod console;
 pub mod desktop;
 pub mod directory;
+pub mod handover;
 pub mod launcher;
 pub mod ledger;
 pub mod lifecycle;

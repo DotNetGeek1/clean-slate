@@ -849,15 +849,30 @@ impl App {
             }
         };
         match awaiting {
-            Awaiting::Open => self.open_picked(file, store),
+            Awaiting::Open => self.open_picked(file, store, "open-other"),
             Awaiting::Copy { then } => self.copy_to(file, then, store),
         }
     }
 
-    fn open_picked(&mut self, file: &PickedFile, store: &mut dyn Store) {
+    /// #459: the file a person handed this app when starting it (the native shell's `open`,
+    /// the file picker's "Open in Documents"), from the launch page. It opens as a picked file
+    /// does: read through its own handle, which the store checks first, and never saved in
+    /// place. A file removed since, or a handle that is not what a hand-over mints, is not
+    /// opened, and the notice says why. The console line names no file.
+    pub fn open_handed(&mut self, file: &PickedFile, store: &mut dyn Store) {
+        self.log(format!(
+            "[DOC ] handed-over writable={}
+",
+            u8::from(file.writable)
+        ));
+        self.changed = true;
+        self.open_picked(file, store, "open-handed");
+    }
+
+    fn open_picked(&mut self, file: &PickedFile, store: &mut dyn Store, op: &str) {
         let loaded = match document::load_picked(store, file, self.editor.limits()) {
             Ok(loaded) => loaded,
-            Err(error) => return self.fail_picked("open-other", "Not opened", error),
+            Err(error) => return self.fail_picked(op, "Not opened", error),
         };
         let pending = Pending {
             name: Name::new(file.name().as_bytes()),
