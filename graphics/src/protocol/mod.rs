@@ -189,10 +189,13 @@ pub const OP_CLIPBOARD_OFFER: u16 = 0x0900;
 /// `ClipboardOfferData` (`0x0901`): one chunk of the offered text.
 pub const OP_CLIPBOARD_OFFER_DATA: u16 = 0x0901;
 // File picker feature requests (`Features::FILE_PICKER`, #458).
-/// `PickerOpen` (`0x0A00`): an app asks for a picker in a [`picker::PickMode`].
+/// `PickerOpen` (`0x0A00`): an app asks for a picker in a [`picker::PickMode`], naming its
+/// request's serial (#572).
 pub const OP_PICKER_OPEN: u16 = 0x0A00;
-/// `PickerDone` (`0x0A01`): the file picker's answer to `PickerBegin`.
-pub const OP_PICKER_DONE: u16 = 0x0A01;
+/// `PickerDone` (`0x0A02`): the file picker's answer to `PickerBegin`, quoting its session's
+/// serial. `0x0A01` was `PickerDone` without a serial (#458), retired by #572 and never
+/// reassigned, so a frame of that shape is `UnknownOpcode`.
+pub const OP_PICKER_DONE: u16 = 0x0A02;
 
 // Event opcodes (§3.1)
 pub const OP_WELCOME: u16 = 0x8001;
@@ -252,11 +255,15 @@ pub const OP_CLIPBOARD_PASTE: u16 = 0x8901;
 /// `ClipboardData` (`0x8902`): one chunk of pasted text.
 pub const OP_CLIPBOARD_DATA: u16 = 0x8902;
 // File picker feature events (`Features::FILE_PICKER`, #458).
-/// `PickerBegin` (`0x8A00`): to the file picker: show a picker in this mode.
+/// `PickerBegin` (`0x8A00`): to the file picker: show a picker in this mode, for the pick
+/// session this serial names (#572).
 pub const OP_PICKER_BEGIN: u16 = 0x8A00;
-/// `PickerResult` (`0x8A01`): to the app that asked: how its pick ended.
-pub const OP_PICKER_RESULT: u16 = 0x8A01;
-/// `PickerCancel` (`0x8A02`): to the file picker: the app left; close the picker.
+/// `PickerResult` (`0x8A03`): to the app that asked: how its pick ended, quoting the serial of
+/// its request. `0x8A01` was `PickerResult` without a serial (#458), retired by #572 and never
+/// reassigned, so a frame of that shape is `UnknownOpcode`.
+pub const OP_PICKER_RESULT: u16 = 0x8A03;
+/// `PickerCancel` (`0x8A02`): to the file picker: the app left; close the picker of the pick
+/// session this serial names.
 pub const OP_PICKER_CANCEL: u16 = 0x8A02;
 
 /// Version and feature negotiation (§4).
