@@ -325,7 +325,7 @@ impl ProcessRegistry {
     /// A refusal leaves the registry unchanged.
     // The refused record travels by value either way; boxing it needs an allocator.
     #[allow(clippy::result_large_err)]
-    pub(super) fn insert_or_return(&mut self, mut process: Process) -> Result<(), RejectedInsert> {
+    pub(crate) fn insert_or_return(&mut self, mut process: Process) -> Result<(), RejectedInsert> {
         let reject = |process, reason| Err(RejectedInsert { process, reason });
         if self
             .processes

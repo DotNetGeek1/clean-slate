@@ -2140,14 +2140,9 @@ pub(crate) fn hold_controller_for_tests() -> impl Drop {
     HELD.enter()
 }
 
-/// #599: runs `launch`, and when it fails releases what it minted for every pid it allocated,
-/// so a launch that failed after its launch page was written (or while writing it) leaves no
-/// capability record, console line or hand-over held by a pid that never ran. Every launcher
-/// takes its pid from the one monotonic allocator, so those are the pids from its next pid
-/// before the launch to its next pid after. A pid the failed launch left registered (no
-/// launcher does: each rolls back its own registration) is torn down like any instance; any
-/// other gets the teardown hooks that need no registry record. A failed release is reported
-/// in place of the launch's error, as the other teardowns in `start_service` are.
+/// #599: `start_service`'s launch through [`crate::process::domain::launch_or_release`], so a
+/// launch that failed after its launch page was written (or while writing it) leaves no
+/// capability record, console line or hand-over held by a pid that never ran.
 ///
 /// Called with the controller's count held: it takes neither the controller nor, inside a
 /// counted method, the scheduler or the registry.
@@ -2158,34 +2153,17 @@ fn launch_or_release(
         &mut PageAllocator,
     ) -> Result<crate::service::spawn::SpawnedServiceInstance, &'static str>,
 ) -> Result<crate::service::spawn::SpawnedServiceInstance, LifecycleControlError> {
-    use crate::process::id_allocator::id_allocator_mut;
-    let first = unsafe { id_allocator_mut() }.next_pid();
-    let message = match launch(allocator) {
-        Ok(spawned) => return Ok(spawned),
-        Err(message) => message,
-    };
-    let end = unsafe { id_allocator_mut() }.next_pid();
-    let mut release_failure = None;
-    for pid in first..end {
-        let released = if unsafe { process_registry_mut().get(pid) }.is_some() {
-            teardown_process_by_id(
-                allocator,
-                kernel_root_frame,
-                pid,
-                SERVICE_TERMINATE_STATUS,
-                false,
-            )
-            .map(|_| ())
-        } else {
-            crate::process::domain::release_unregistered_process(pid, allocator)
-        };
-        if let Err(failure) = released {
-            release_failure.get_or_insert(failure);
-        }
-    }
-    Err(LifecycleControlError::SpawnFailed(
-        release_failure.unwrap_or(message),
-    ))
+    crate::process::domain::launch_or_release(allocator, launch, |allocator, pid| {
+        teardown_process_by_id(
+            allocator,
+            kernel_root_frame,
+            pid,
+            SERVICE_TERMINATE_STATUS,
+            false,
+        )
+        .map(|_| ())
+    })
+    .map_err(LifecycleControlError::SpawnFailed)
 }
 
 /// #374: wakes the service calls that block outside a work set, the storage service's
@@ -4319,6 +4297,76 @@ mod tests {
             .expect("armed");
     }
 
+    /// #599 review: a pid the failed launch left registered goes to the teardown the caller
+    /// names (in the kernel `teardown_process_by_id`, which the host cannot run: it switches
+    /// CR3), not to the unregistered release; the other pids of the launch still get theirs,
+    /// and a failed teardown is reported in place of the launch's error.
+    #[cfg(clean_slate_desktop)]
+    #[test]
+    fn a_pid_a_failed_launch_left_registered_is_torn_down() {
+        use crate::process::id_allocator::id_allocator_mut;
+        use clean_slate_capability::{HolderId, Rights};
+        let mut allocator = leaked_allocator(1);
+        let capabilities = crate::capability::live_capability_count();
+        let mut torn_down = std::vec::Vec::new();
+        let (earlier, last_before) = {
+            let ids = unsafe { id_allocator_mut() };
+            (ids.allocate_pid().unwrap(), ids.allocate_pid().unwrap())
+        };
+        // The launch under test takes two more pids: one it registers, one it does not.
+        let result: Result<(), &str> = crate::process::domain::launch_or_release(
+            &mut allocator,
+            |_| {
+                let ids = unsafe { id_allocator_mut() };
+                let (kept, dropped) = (ids.allocate_pid()?, ids.allocate_pid()?);
+                crate::process::register_test_process(kept);
+                for pid in [kept, dropped] {
+                    crate::capability::object::grant_object_capability(
+                        HolderId(pid),
+                        clean_slate_native_abi::directory::HOME_DIRECTORY_ID,
+                        Rights::READ.union(Rights::DIRECTORY),
+                    )
+                    .expect("minted");
+                }
+                Err("launch failed")
+            },
+            |_, pid| {
+                torn_down.push(pid);
+                Err("teardown failed")
+            },
+        );
+        assert_eq!(result, Err("teardown failed"));
+        assert_eq!(torn_down, [last_before + 1]);
+        // The unregistered pid's record went; the registered one's is its teardown's to free.
+        assert_eq!(crate::capability::live_capability_count(), capabilities + 1);
+        // Pids taken before the launch are not the launch's: they kept nothing released.
+        for pid in [earlier, last_before] {
+            assert!(!torn_down.contains(&pid));
+        }
+    }
+
+    /// #599 review: `start_service`'s release runs with the controller's count held, as in the
+    /// kernel; it reaches no controller accessor, or the count would panic here (#521).
+    #[cfg(clean_slate_desktop)]
+    #[test]
+    fn the_failed_launch_release_runs_with_the_controller_held() {
+        use clean_slate_service_fixtures::manifest::SYSTEM_SHELL_SPEC;
+        unsafe { *crate::sched::scheduler_mut() = crate::sched::Scheduler::new() };
+        let capabilities = crate::capability::live_capability_count();
+        let mut allocator = leaked_allocator(4);
+        let _held = hold_controller_for_tests();
+        let result = launch_or_release(&mut allocator, 0x1000, |allocator| {
+            launch_failing_at(
+                LaunchFailure::Registration,
+                &SYSTEM_SHELL_SPEC,
+                allocator,
+                capabilities,
+            )
+        });
+        assert!(matches!(result, Err(LifecycleControlError::SpawnFailed(_))));
+        assert_eq!(crate::capability::live_capability_count(), capabilities);
+    }
+
     /// #599: a desktop launch that fails after its launch page minted the row's console line,
     /// folder roots and hand-over, or while minting them, leaves the capability table, the IPC
     /// table, the registry and every other per-process table where they were, and the
@@ -4352,7 +4400,6 @@ mod tests {
                 let capabilities = crate::capability::live_capability_count();
                 let processes = unsafe { process_registry_mut() }.occupied_slots();
                 let pid = unsafe { crate::process::id_allocator::id_allocator_mut() }.next_pid();
-                std::eprintln!("DBG {failure:?} {:#x}", spec.id.0);
                 let mut allocator = leaked_allocator(4);
                 let result = launch_or_release(&mut allocator, 0x1000, |allocator| {
                     launch_failing_at(failure, spec, allocator, capabilities)

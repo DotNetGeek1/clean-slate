@@ -617,6 +617,50 @@ pub(crate) fn rollback_registered_process(
     hooks.and(slot_released)
 }
 
+/// #599: runs `launch`, and when it fails releases what it minted for every pid it took from
+/// the pid allocator: a launch that failed after its launch page was written (or while
+/// writing it) leaves no record held by a pid that never ran. Every launcher takes its pid from
+/// the one monotonic allocator, so those are the pids from its next pid before the launch to
+/// its next pid after. Nothing else can take one in between: launches run in a syscall or in
+/// boot before the scheduler starts, with interrupts off throughout (hooks kernels check it),
+/// so no other thread runs. A pid the failed launch left registered (no launcher does: each
+/// rolls back its own registration) goes to `tear_down_registered`, which callers point at
+/// [`teardown_process_by_id`]; any other gets [`release_unregistered_process`]. A failed
+/// release is reported in place of the launch's error.
+///
+/// It takes the process registry and the id allocator only between counted methods, and no
+/// lifecycle controller accessor, so a controller method may call it (#521, #576).
+pub(crate) fn launch_or_release<T>(
+    allocator: &mut PageAllocator,
+    launch: impl FnOnce(&mut PageAllocator) -> Result<T, &'static str>,
+    mut tear_down_registered: impl FnMut(&mut PageAllocator, u64) -> Result<(), &'static str>,
+) -> Result<T, &'static str> {
+    use crate::process::id_allocator::id_allocator_mut;
+    #[cfg(all(feature = "system-test-hooks", not(test)))]
+    assert!(
+        !crate::arch::x86_64::cpu::interrupts_enabled(),
+        "a launch ran with interrupts on (#599)"
+    );
+    let first = unsafe { id_allocator_mut() }.next_pid();
+    let message = match launch(allocator) {
+        Ok(launched) => return Ok(launched),
+        Err(message) => message,
+    };
+    let end = unsafe { id_allocator_mut() }.next_pid();
+    let mut release_failure = None;
+    for pid in first..end {
+        let released = if unsafe { process_registry_mut().get(pid) }.is_some() {
+            tear_down_registered(allocator, pid)
+        } else {
+            release_unregistered_process(pid, allocator)
+        };
+        if let Err(failure) = released {
+            release_failure.get_or_insert(failure);
+        }
+    }
+    Err(release_failure.unwrap_or(message))
+}
+
 /// The hooks [`release_unregistered_process`] runs, in [`TEARDOWN_HOOK_ORDER`]: those keyed by
 /// the pid alone. The rest need the registry record (its generation, its address space or its
 /// threads), and a process that was never registered, or whose registration was rolled back,

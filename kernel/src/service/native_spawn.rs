@@ -2111,6 +2111,28 @@ mod kernel {
         }
     }
 
+    /// What a child `pid` gets at its launch address. From here the child's records name it
+    /// (#478), its console grant (when `grants` hold it) first; `console_given` says whether
+    /// the line was granted.
+    fn child_launch_page(
+        pid: u64,
+        grants: SpawnGrants,
+        app: u64,
+        argv: &[u8],
+        console_given: &mut bool,
+    ) -> Result<ProgramLaunchPage, &'static str> {
+        set_starting(Some((pid, app)));
+        let console = if grants.contains(SpawnGrants::CONSOLE) {
+            unsafe { crate::ipc::endpoint_table_mut() }
+                .grant_console_capability_for_pid(pid)
+                .map_err(|_| "child console grant failed")?
+        } else {
+            PROGRAM_NO_CONSOLE
+        };
+        *console_given = console != PROGRAM_NO_CONSOLE;
+        ProgramLaunchPage::new(pid, console, grants, argv).ok_or("child argument block refused")
+    }
+
     /// Maps the program, its stack and its launch page, and registers it Ready on a free
     /// scheduler slot. The console line capability is granted while the page is written, so
     /// the child holds it before its first instruction. Returns the pid and whether the
@@ -2127,35 +2149,34 @@ mod kernel {
                 .map_err(|_| "spawn scheduler slot exceeds task stack table")?;
         let (grants, app) = (child.grants, child.app);
         let mut console_given = false;
-        let launch_page_for = |pid| {
-            // From here the child's records name it (#478), its console grant first.
-            set_starting(Some((pid, app)));
-            let console = if grants.contains(SpawnGrants::CONSOLE) {
-                unsafe { crate::ipc::endpoint_table_mut() }
-                    .grant_console_capability_for_pid(pid)
-                    .map_err(|_| "child console grant failed")?
-            } else {
-                PROGRAM_NO_CONSOLE
-            };
-            console_given = console != PROGRAM_NO_CONSOLE;
-            ProgramLaunchPage::new(pid, console, grants, argv).ok_or("child argument block refused")
-        };
-        let spawned = match child.image {
-            Image::Table(program) => crate::service::spawn::launch_program(
-                allocator,
-                kernel_stack_top,
-                slot,
-                program,
-                launch_page_for,
-            )?,
-            Image::Package(plan) => crate::service::spawn::launch_package_program(
-                allocator,
-                kernel_stack_top,
-                slot,
-                plan,
-                launch_page_for,
-            )?,
-        };
+        let launch_page_for = |pid| child_launch_page(pid, grants, app, argv, &mut console_given);
+        // #599: a launch that fails after the page minted the child's console line releases
+        // it (and anything else held by the pid) here; this runs in the caller's own syscall,
+        // outside any controller method.
+        let root = crate::mm::address_space::kernel_root_frame();
+        let spawned = crate::process::domain::launch_or_release(
+            allocator,
+            |allocator| match child.image {
+                Image::Table(program) => crate::service::spawn::launch_program(
+                    allocator,
+                    kernel_stack_top,
+                    slot,
+                    program,
+                    launch_page_for,
+                ),
+                Image::Package(plan) => crate::service::spawn::launch_package_program(
+                    allocator,
+                    kernel_stack_top,
+                    slot,
+                    plan,
+                    launch_page_for,
+                ),
+            },
+            |allocator, pid| {
+                teardown_process_by_id(allocator, root, pid, CHILD_TEARDOWN_STATUS, false)
+                    .map(|_| ())
+            },
+        )?;
         if child.memory_pages != 0 {
             let budget = live_instance_generation(spawned.pid)
                 .ok_or("child has no instance generation")
@@ -2927,6 +2948,63 @@ mod kernel {
             }];
             let map = normalize_memory_map_boxed(descriptors.iter(), &[]).expect("normalize map");
             PageAllocator::new(&map).expect("allocator")
+        }
+
+        /// #599 review: a child launch that fails after its launch page granted the console
+        /// line (the program's mapping, its stack, its page or its registration failing) leaves
+        /// no record for the pid that never ran: the endpoint table, the capability space and
+        /// the other per-process tables end where they began. The launch runs through the same
+        /// release as `launch`.
+        #[test]
+        fn a_child_launch_that_fails_after_its_page_releases_the_console_line() {
+            use crate::process::id_allocator::id_allocator_mut;
+            let pid = unsafe { id_allocator_mut() }.next_pid();
+            let capability_records = crate::capability::with_capability_space(|table| {
+                (0..table.capacity())
+                    .filter(|slot| {
+                        table.state_at(*slot) == clean_slate_capability::CapabilityState::Live
+                    })
+                    .count()
+            });
+            let mut allocator = test_allocator();
+            let mut console_given = false;
+            let result: Result<(), &str> = crate::process::domain::launch_or_release(
+                &mut allocator,
+                |_| {
+                    let pid = unsafe { id_allocator_mut() }.allocate_pid()?;
+                    child_launch_page(
+                        pid,
+                        SpawnGrants::CONSOLE,
+                        child_app_for(SHELL_ROW, 0x40),
+                        b"",
+                        &mut console_given,
+                    )?;
+                    assert_eq!(
+                        unsafe { crate::ipc::endpoint_table_mut() }
+                            .resources_for_pid(pid)
+                            .held_capabilities,
+                        1,
+                        "the page granted the console line"
+                    );
+                    Err("allocator could not provide a bootstrap page")
+                },
+                |_, _| panic!("no pid was registered"),
+            );
+            set_starting(None);
+            assert_eq!(result, Err("allocator could not provide a bootstrap page"));
+            assert!(console_given);
+            assert_eq!(
+                crate::process::domain::remaining_owned_resource_count(pid),
+                0
+            );
+            let after = crate::capability::with_capability_space(|table| {
+                (0..table.capacity())
+                    .filter(|slot| {
+                        table.state_at(*slot) == clean_slate_capability::CapabilityState::Live
+                    })
+                    .count()
+            });
+            assert_eq!(after, capability_records);
         }
     }
 }
