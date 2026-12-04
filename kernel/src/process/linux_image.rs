@@ -1397,7 +1397,7 @@ pub(crate) fn launch_linux_process(
     kernel_stack_top: u64,
     scheduler_slot: usize,
     elf_bytes: &[u8],
-    network_generation: Option<clean_slate_service_lifecycle::InstanceGeneration>,
+    network_generation: impl FnOnce() -> Option<clean_slate_service_lifecycle::InstanceGeneration>,
 ) -> Result<LaunchedLinuxProcess, LinuxImageError> {
     use crate::process::linux_exec::{launch_linux_process_with_authority, LinuxLaunchAuthority};
     let spec = crate::process::linux_exec::m8_hello_exec_spec(elf_bytes);

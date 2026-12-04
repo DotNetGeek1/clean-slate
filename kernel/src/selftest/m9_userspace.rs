@@ -386,7 +386,7 @@ fn launch_shell(
         slot,
         &spec,
         authority,
-        crate::service::instance_generation::live_network_service_generation(),
+        crate::service::instance_generation::live_network_service_generation,
     )
     .unwrap_or_else(|err| {
         kernel_log_fmt(format_args!(

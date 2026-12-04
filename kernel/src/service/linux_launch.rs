@@ -142,15 +142,16 @@ fn rollback_half_wired(
 /// On any failure: production teardown when a process was inserted, log
 /// `[LNX ] load failed: …`, return `Err`, never kernel-fatal.
 ///
-/// `network_generation` is the network service's authoritative generation, which the
-/// process's network authority is bound to in a build with the Linux socket layer. The
-/// controller's launch passes it down rather than this taking the controller again (#576).
+/// `network_generation` gives the network service's authoritative generation, which the
+/// process's network authority is bound to in a build with the Linux socket layer; it is
+/// called only for that grant. The controller's launch passes its own value down rather than
+/// this taking the controller again (#576).
 pub(crate) fn launch_linux_hello(
     allocator: &mut PageAllocator,
     kernel_stack_top: u64,
     scheduler_slot: usize,
     elf_bytes: &[u8],
-    network_generation: Option<InstanceGeneration>,
+    network_generation: impl FnOnce() -> Option<InstanceGeneration>,
 ) -> Result<LaunchedLinuxProcess, &'static str> {
     // Nested `without_interrupts` inside `launch_linux_process` is fine; the
     // outer hold covers the grant/install window after registration returns.
@@ -191,7 +192,7 @@ pub(crate) fn launch_linux_hello_fixture(
     allocator: &mut PageAllocator,
     kernel_stack_top: u64,
     scheduler_slot: usize,
-    network_generation: Option<InstanceGeneration>,
+    network_generation: impl FnOnce() -> Option<InstanceGeneration>,
 ) -> Result<LaunchedLinuxProcess, &'static str> {
     ensure_slot_stack_is_idle(scheduler_slot)?;
     launch_linux_hello(

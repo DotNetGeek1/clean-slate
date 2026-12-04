@@ -420,7 +420,7 @@ pub(crate) fn launch_linux_process_from_spec(
         scheduler_slot,
         spec,
         LinuxLaunchAuthority::FULL,
-        crate::service::instance_generation::live_network_service_generation(),
+        crate::service::instance_generation::live_network_service_generation,
     )
 }
 
@@ -457,17 +457,19 @@ impl LinuxLaunchAuthority {
     feature = "m2-timer-self-test"
 )))]
 ///
-/// `network_generation` is the network service's authoritative generation, which network
+/// `network_generation` gives the network service's authoritative generation, which network
 /// authority (`authority.network`, in a build with the Linux socket layer) is bound to; the
-/// grant fails without one. A launch from inside the lifecycle controller passes the
-/// controller's own value: the grant must not take the controller again (#576).
+/// grant fails without one. It is called only for that grant, so a launch without network
+/// authority, or in a build without the socket layer, never asks. A launch from inside the
+/// lifecycle controller passes the controller's own value: the grant must not take the
+/// controller again (#576).
 pub(crate) fn launch_linux_process_with_authority(
     allocator: &mut PageAllocator,
     kernel_stack_top: u64,
     scheduler_slot: usize,
     spec: &LinuxExecSpec<'_>,
     authority: LinuxLaunchAuthority,
-    network_generation: Option<InstanceGeneration>,
+    network_generation: impl FnOnce() -> Option<InstanceGeneration>,
 ) -> Result<LaunchedLinuxProcess, LinuxImageError> {
     let prepared = prepare_linux_image(allocator, spec)?;
     let page_table_frames = prepared.page_table_frames;
@@ -496,7 +498,7 @@ pub(crate) fn launch_linux_process_with_authority(
         #[cfg(clean_slate_linux_socket)]
         crate::process::linux_socket::grant_linux_network_capabilities(
             launched.pid,
-            network_generation,
+            network_generation(),
         )
         .map_err(|_| LinuxImageError::Registry("linux launch: network capability grant failed"))?;
     }

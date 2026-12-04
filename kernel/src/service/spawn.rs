@@ -754,7 +754,7 @@ pub(crate) fn launch_builtin_service(
                 allocator,
                 kernel_stack_top,
                 scheduler_slot,
-                context.network_service_generation,
+                || context.network_service_generation,
             )?;
             if let Err(message) = super::linux_launch::note_linux_hello_launch(launched) {
                 // Process is already Ready; fail closed through production teardown
