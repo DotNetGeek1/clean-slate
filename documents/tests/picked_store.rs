@@ -2,7 +2,9 @@
 //! accepts, over the runtime's fake object store. The fake kernel has no capability listing, so
 //! [`Picks`] answers that one call as the kernel does and passes every other call through.
 
-use clean_slate_capability::syscall_abi::SYSCALL_NR_CAP_DELEGATE;
+use clean_slate_capability::syscall_abi::{
+    CAP_REVOKE_OP_DROP, SYSCALL_NR_CAP_DELEGATE, SYSCALL_NR_CAP_REVOKE,
+};
 use clean_slate_capability::{ResourceClass, Rights};
 use clean_slate_documents::store::{DocStore, Store};
 use clean_slate_native_abi::directory::DOCUMENTS_DIRECTORY_ID;
@@ -24,10 +26,18 @@ const SAVED_ID: u64 = (1 << 63) + 10;
 struct Picks {
     kernel: FakeKernel,
     table: Vec<[u64; 4]>,
+    /// Handles the app dropped (#572).
+    dropped: Vec<u64>,
 }
 
 impl Syscalls for Picks {
     fn syscall(&mut self, nr: u64, args: [u64; 6]) -> u64 {
+        // #572: the app drops a capability of its own.
+        if nr == SYSCALL_NR_CAP_REVOKE && args[0] == CAP_REVOKE_OP_DROP {
+            self.dropped.push(args[1]);
+            self.table.retain(|row| row[0] != args[1]);
+            return 0;
+        }
         if nr != SYSCALL_NR_CAP_DELEGATE || args[0] != CAPABILITY_LIST_OP {
             return self.kernel.syscall(nr, args);
         }
@@ -71,7 +81,11 @@ fn store() -> DocStore<Picks> {
         object_row(SAVED, Rights::READ.union(Rights::WRITE), 1),
     ];
     DocStore::new(
-        Picks { kernel, table },
+        Picks {
+            kernel,
+            table,
+            dropped: Vec::new(),
+        },
         Directory::new(DOCS, DOCUMENTS_DIRECTORY_ID),
     )
 }
@@ -158,4 +172,26 @@ fn a_revoked_or_wrong_handle_is_refused() {
         store.read_picked(&docs, &mut out),
         Err(Error::Failed(STATUS_EACCES))
     );
+}
+
+/// #572: a late answer's file is released: its capability is dropped from the app's table, and
+/// only a picked file's; the Documents folder's own handle is never dropped for one.
+#[test]
+fn a_released_pick_is_dropped_and_nothing_else_is() {
+    let mut store = store();
+    store.release_picked(&saved()).unwrap();
+    assert_eq!(store.sys().dropped, [SAVED]);
+    assert_eq!(
+        store.write_picked(&saved(), b"x"),
+        Err(Error::Failed(STATUS_EACCES)),
+        "gone from the table"
+    );
+    let docs = PickedFile::new(DOCS, OPENED_ID, false, b"a.txt").unwrap();
+    assert_eq!(
+        store.release_picked(&docs),
+        Err(Error::Failed(STATUS_EACCES))
+    );
+    assert_eq!(store.sys().dropped, [SAVED], "the folder's handle stays");
+    let mut out = [0u8; 16];
+    assert_eq!(store.read_picked(&opened(), &mut out), Ok(10));
 }

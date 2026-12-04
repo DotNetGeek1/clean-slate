@@ -33,6 +33,8 @@ struct Picked {
     writable: bool,
     bytes: Vec<u8>,
     revoked: bool,
+    /// The app dropped its capability (#572).
+    released: bool,
 }
 
 /// The first handle [`MemStore::pick`] mints.
@@ -119,6 +121,7 @@ impl MemStore {
             writable,
             bytes: bytes.to_vec(),
             revoked: false,
+            released: false,
         });
         PickedFile::new(handle, (1 << 63) + handle, writable, name.as_bytes()).expect("a name")
     }
@@ -137,6 +140,13 @@ impl MemStore {
         }
     }
 
+    /// Whether the app dropped the picked file `file`'s capability (#572).
+    pub fn released(&self, file: &PickedFile) -> bool {
+        self.picked
+            .iter()
+            .any(|p| p.handle == file.handle && p.released)
+    }
+
     /// The bytes of the picked file `file`.
     pub fn picked_bytes(&self, file: &PickedFile) -> Option<&[u8]> {
         self.picked
@@ -151,7 +161,9 @@ impl MemStore {
         self.armed(Op::Picked)?;
         self.picked
             .iter_mut()
-            .find(|p| p.handle == file.handle && !p.revoked && p.writable == file.writable)
+            .find(|p| {
+                p.handle == file.handle && !p.revoked && !p.released && p.writable == file.writable
+            })
             .ok_or(Error::Failed(STATUS_EACCES))
     }
 }
@@ -259,6 +271,11 @@ impl Store for MemStore {
             return Err(Error::Failed(STATUS_EIO));
         }
         picked.bytes = data.to_vec();
+        Ok(())
+    }
+
+    fn release_picked(&mut self, file: &PickedFile) -> Result<(), Error> {
+        self.verified(file)?.released = true;
         Ok(())
     }
 }

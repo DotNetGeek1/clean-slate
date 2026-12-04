@@ -35,6 +35,7 @@ use clean_slate_graphics::role::SurfaceRole;
 use clean_slate_graphics::window::{WindowStates, WindowTitle};
 use clean_slate_graphics::{Fixed24_8, Point};
 use clean_slate_raster::Canvas;
+use clean_slate_runtime::picker::PickSerials;
 use clean_slate_ui::surface::Damage;
 use clean_slate_ui::{QualityTier, Style, CLEAN_SLATE_DARK};
 
@@ -154,6 +155,8 @@ pub struct Session {
     /// Changes not yet committed (relative to the last committed buffer).
     uncommitted: Damage,
     stats: SessionStats,
+    /// #572: the serial of each pick asked for, and the one waited on.
+    picks: PickSerials,
 }
 
 /// Pixel layout of both buffers: the panel, opaque `Xrgb8888` at every quality tier.
@@ -166,7 +169,8 @@ const fn style_for(tier: QualityTier) -> Style<'static> {
 }
 
 /// #458: Ctrl+O asks for a file to open, Ctrl+S for a file to save; the system's picker
-/// answers with `PickerResult`, which the binary handles. The app holds no storage grant.
+/// answers with `PickerResult`, which the binary handles when [`Session::take_pick`] says it
+/// answers the last request (#572). The app holds no storage grant.
 pub fn picker_chord(usage: KeyUsage, state: KeyState, modifiers: Modifiers) -> Option<PickMode> {
     if state != KeyState::Pressed || !modifiers.contains(Modifiers::CTRL) {
         return None;
@@ -203,7 +207,14 @@ impl Session {
                 deferred: 0,
                 protocol_errors: 0,
             },
+            picks: PickSerials::new(),
         }
+    }
+
+    /// #572: whether a `PickerResult` quoting `serial` answers the last pick asked for; it is
+    /// taken once. Any other answer is for a pick asked for before, and not acted on.
+    pub fn take_pick(&mut self, serial: Serial) -> bool {
+        self.picks.take(serial)
     }
 
     /// Application state.
@@ -425,8 +436,9 @@ impl Session {
                 ..
             } => {
                 if let Some(mode) = picker_chord(usage, state, modifiers) {
+                    let serial = self.picks.ask();
                     if let Outcome::Exit(reason) =
-                        self.send(host, &Request::PickerOpen { mode }, None)
+                        self.send(host, &Request::PickerOpen { serial, mode }, None)
                     {
                         return Outcome::Exit(reason);
                     }

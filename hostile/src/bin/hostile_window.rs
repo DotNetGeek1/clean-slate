@@ -85,6 +85,9 @@ struct App {
     shown: bool,
     focused: bool,
     pick: Pick,
+    /// #572: each pick request's serial. The window reports every answer it gets, the serial
+    /// it quotes aside: an answer it did not ask for is a finding either way.
+    serials: picker::PickSerials,
     clipboard: Clipboard,
 }
 
@@ -217,7 +220,8 @@ impl App {
             return Ok(());
         }
         self.pick = Pick::Unfocused;
-        picker::request(client, PickMode::Open).map_err(|_| End::Failed("pick"))?;
+        picker::request(client, self.serials.ask(), PickMode::Open)
+            .map_err(|_| End::Failed("pick"))?;
         client
             .connection()
             .send(&mut Kernel, &clipboard_read_frame(), None, Deadline::NEVER)
@@ -237,7 +241,8 @@ impl App {
         self.clipboard.focus_gained(&mut self.host);
         if let Pick::Answered(unfocused) = self.pick {
             self.pick = Pick::Asked(unfocused);
-            picker::request(client, PickMode::Open).map_err(|_| End::Failed("pick"))?;
+            picker::request(client, self.serials.ask(), PickMode::Open)
+                .map_err(|_| End::Failed("pick"))?;
         }
         Ok(())
     }
@@ -296,7 +301,7 @@ impl App {
             self.clipboard.answered(&mut self.host, outcome);
             return Ok(());
         }
-        if let Some(outcome) = picker::outcome(event) {
+        if let Some((_, outcome)) = picker::outcome(event) {
             self.picked(&outcome);
             return Ok(());
         }
@@ -402,6 +407,7 @@ pub extern "C" fn _start() -> ! {
         shown: false,
         focused: false,
         pick: Pick::New,
+        serials: picker::PickSerials::new(),
         clipboard: Clipboard::default(),
     };
     app.host.say(window_line("start").as_bytes());

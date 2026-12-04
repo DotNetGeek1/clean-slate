@@ -187,16 +187,21 @@ fn run(boot: &PlaygroundBootstrap, session: &mut Session, tier: QualityTier) {
                 },
             };
             outcome = session.handle(&event, &mut client);
-            // #458: a file the system's picker handed over (Ctrl+O, Ctrl+S).
-            if let Some(picked) = clean_slate_runtime::picker::outcome(&event) {
-                console(
-                    boot,
-                    &clean_slate_playground::pick::use_pick(
-                        &mut Kernel,
-                        &picked,
-                        clean_slate_runtime::picker::verified_file,
-                    ),
-                );
+            // #458: a file the system's picker handed over (Ctrl+O, Ctrl+S). #572: only the
+            // answer to the last pick asked for; an earlier pick's file is dropped unused.
+            if let Some((serial, picked)) = clean_slate_runtime::picker::outcome(&event) {
+                if session.take_pick(serial) {
+                    console(
+                        boot,
+                        &clean_slate_playground::pick::use_pick(
+                            &mut Kernel,
+                            &picked,
+                            clean_slate_runtime::picker::verified_file,
+                        ),
+                    );
+                } else if let clean_slate_runtime::picker::PickOutcome::Picked(file) = picked {
+                    let _ = clean_slate_runtime::picker::release(&mut Kernel, &file);
+                }
             }
             if !session.is_running() {
                 continue;

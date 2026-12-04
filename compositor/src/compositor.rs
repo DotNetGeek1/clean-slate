@@ -754,8 +754,12 @@ impl<P: WindowPolicy> Compositor<P> {
             Request::SetDisplayMode { width, height } => {
                 return self.set_display_mode(slot, envelope, io.display, width, height);
             }
-            Request::PickerOpen { mode } => return self.picker_open(slot, mode, io),
-            Request::PickerDone { outcome } => return self.picker_done(slot, outcome, io),
+            Request::PickerOpen { serial, mode } => {
+                return self.picker_open(slot, serial, mode, io);
+            }
+            Request::PickerDone { serial, outcome } => {
+                return self.picker_done(slot, serial, outcome, io);
+            }
             _ => {}
         }
         let in_flight = self.present.and_then(|p| p.in_flight()).map(|f| f.seq);

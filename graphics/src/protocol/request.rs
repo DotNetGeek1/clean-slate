@@ -135,11 +135,16 @@ pub enum Request {
     SetDisplayMode { width: u32, height: u32 },
     // ---- end display settings (#473) --------------------------------------------------------
     /// `PickerOpen` (0x0A00, `FILE_PICKER`, #458): ask for a file picker. The compositor
-    /// takes it only from the client with keyboard focus and answers with `PickerResult`.
-    PickerOpen { mode: PickMode },
-    /// `PickerDone` (0x0A01, `FILE_PICKER`, #458): the file picker's answer to
-    /// `PickerBegin`; the compositor takes it only from the session's picker.
-    PickerDone { outcome: PickOutcome },
+    /// takes it only from the client with keyboard focus and answers with `PickerResult`
+    /// quoting `serial` (#572), which must be greater than any the client named before.
+    PickerOpen { serial: Serial, mode: PickMode },
+    /// `PickerDone` (0x0A02, `FILE_PICKER`, #458): the file picker's answer to
+    /// `PickerBegin`, quoting its `serial` (#572); the compositor takes it only from the
+    /// session's picker, for the session open now.
+    PickerDone {
+        serial: Serial,
+        outcome: PickOutcome,
+    },
 }
 
 impl Request {
@@ -325,8 +330,10 @@ impl Request {
             Self::SetDisplayMode { width, height } => {
                 super::settings::encode_set_mode(&mut out, width, height)?;
             }
-            Self::PickerOpen { mode } => out[12] = mode.as_u8(),
-            Self::PickerDone { outcome } => picker::encode_outcome(&mut out, &outcome),
+            Self::PickerOpen { serial, mode } => picker::encode_open(&mut out, serial, mode, true)?,
+            Self::PickerDone { serial, outcome } => {
+                picker::encode_outcome(&mut out, serial, &outcome, true)?
+            }
         }
         Ok(out)
     }
@@ -460,12 +467,16 @@ impl Request {
                     super::settings::decode_set_mode(bytes).map_err(|c| decode_error(c, bytes))?;
                 Self::SetDisplayMode { width, height }
             }
-            OP_PICKER_OPEN => Self::PickerOpen {
-                mode: picker::decode_mode(bytes).map_err(|c| decode_error(c, bytes))?,
-            },
-            OP_PICKER_DONE => Self::PickerDone {
-                outcome: picker::decode_outcome(bytes).map_err(|c| decode_error(c, bytes))?,
-            },
+            OP_PICKER_OPEN => {
+                let (serial, mode) =
+                    picker::decode_open(bytes, true).map_err(|c| decode_error(c, bytes))?;
+                Self::PickerOpen { serial, mode }
+            }
+            OP_PICKER_DONE => {
+                let (serial, outcome) =
+                    picker::decode_outcome(bytes, true).map_err(|c| decode_error(c, bytes))?;
+                Self::PickerDone { serial, outcome }
+            }
             _ => return Err(decode_error(ProtocolError::UnknownOpcode, bytes)),
         };
         Ok(Tagged { tag, message })

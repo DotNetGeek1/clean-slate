@@ -13,6 +13,11 @@
 //! over a read-only handle, so a file opened from elsewhere is never saved in place: Save is
 //! off for it and its changes are kept with Save copy, which the unsaved-changes prompt
 //! offers in place of Save.
+//!
+//! Each pick asked for has its own serial (#572), and [`App::picked`] takes only the answer
+//! quoting the one it waits on: after Esc stopped the wait and a new pick was asked for, the
+//! old pick's late answer is not taken for the new one's, and a file it picked is released
+//! from the app's table unused.
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -20,6 +25,7 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
+use clean_slate_graphics::ids::Serial;
 use clean_slate_graphics::input::{KeyState, KeyUsage, Modifiers, PointerButton};
 use clean_slate_graphics::protocol::clipboard::{
     is_hidden_in_a_line, ClipboardKind, MAX_CLIPBOARD_BYTES,
@@ -28,6 +34,7 @@ use clean_slate_graphics::protocol::picker::{PickMode, PickOutcome, PickedFile};
 use clean_slate_graphics::{keymap, Event, Fixed24_8, Point};
 use clean_slate_native_abi::directory::{DIRECTORY_MAX_ENTRIES, DIRECTORY_NAME_MAX};
 use clean_slate_native_abi::status::{STATUS_EEXIST, STATUS_ENOSPC};
+use clean_slate_runtime::picker::PickSerials;
 use clean_slate_runtime::Error;
 use clean_slate_ui::editor::{Editor, EditorInput, EditorView, Limits, Response};
 use clean_slate_ui::layout::RectExt;
@@ -190,8 +197,10 @@ pub struct App {
     picker: bool,
     /// The pick asked for and not yet answered.
     awaiting: Option<Awaiting>,
-    /// A pick to ask for, which the session sends.
-    request: Option<PickMode>,
+    /// A pick to ask for, with its serial, which the session sends.
+    request: Option<(PickMode, Serial)>,
+    /// The serials of the picks asked for (#572); the one waited on goes with `awaiting`.
+    serials: PickSerials,
     /// A picked file waiting behind the unsaved-changes prompt.
     pending: Option<Box<Pending>>,
 }
@@ -224,6 +233,7 @@ impl App {
             picker: false,
             awaiting: None,
             request: None,
+            serials: PickSerials::new(),
             pending: None,
         }
     }
@@ -274,6 +284,11 @@ impl App {
     /// The pick the app waits on, if any (#460).
     pub const fn awaiting(&self) -> Option<Awaiting> {
         self.awaiting
+    }
+
+    /// The serial of the pick the app waits on, if any (#572).
+    pub const fn pick_waiting(&self) -> Option<Serial> {
+        self.serials.waiting()
     }
 
     /// Whether a picked file waits behind the unsaved-changes prompt.
@@ -723,8 +738,9 @@ impl App {
         self.changed = true;
     }
 
-    /// The pick to ask the compositor for, once: the session sends it as `PickerOpen`.
-    pub fn take_pick_request(&mut self) -> Option<PickMode> {
+    /// The pick to ask the compositor for, with its serial, once: the session sends it as
+    /// `PickerOpen`.
+    pub fn take_pick_request(&mut self) -> Option<(PickMode, Serial)> {
         self.request.take()
     }
 
@@ -762,7 +778,7 @@ impl App {
             return;
         }
         self.awaiting = Some(awaiting);
-        self.request = Some(mode);
+        self.request = Some((mode, self.serials.ask()));
         self.rename = None;
         self.changed = true;
     }
@@ -781,10 +797,12 @@ impl App {
     }
 
     /// Forgets the pick asked for and the picked file waiting behind a prompt. An answer that
-    /// still comes is ignored ([`Self::picked`] takes only an awaited one).
+    /// still comes is ignored ([`Self::picked`] takes only the one quoting the serial waited
+    /// on, and none is waited on now).
     fn drop_wait(&mut self) {
         self.awaiting = None;
         self.request = None;
+        self.serials.abandon();
         self.pending = None;
     }
 
@@ -801,29 +819,61 @@ impl App {
         );
     }
 
-    /// The compositor refused `PickerOpen` itself (an `Error` event for it): the pick will not
-    /// be answered.
+    /// The compositor refused `PickerOpen` itself (an `Error` event for it). An error quotes no
+    /// serial, so it is taken as the refusal of the pick waited on, which will not be answered.
     pub fn pick_refused(&mut self, store: &mut dyn Store) {
-        if self.awaiting.is_some() {
-            self.picked(&PickOutcome::Unavailable, store);
+        if let Some(awaiting) = self.awaiting.take() {
+            self.serials.abandon();
+            self.answered(awaiting, &PickOutcome::Unavailable, store);
         }
     }
 
-    /// The picker's answer (`PickerResult`). A file picked to open is read at once (its handle
-    /// is revoked if the picker restarts) and shown, after the unsaved-changes prompt when the
-    /// open file has changes. A file picked to save gets the buffer.
-    pub fn picked(&mut self, outcome: &PickOutcome, store: &mut dyn Store) {
+    /// The picker's answer (`PickerResult`) quoting `serial` (#572). Only the answer to the
+    /// pick the app waits on is taken. Any other is a late answer to a pick the app stopped
+    /// waiting for (Esc, or the close question): it changes nothing, and a file it picked is
+    /// released from the app's table, so a capability the app will never use is not left live.
+    pub fn picked(&mut self, serial: Serial, outcome: &PickOutcome, store: &mut dyn Store) {
+        if !self.serials.take(serial) {
+            self.log("[DOC ] pick outcome=stale\n".to_string());
+            if let PickOutcome::Picked(file) = outcome {
+                self.release(file, store);
+            }
+            return;
+        }
         let Some(awaiting) = self.awaiting.take() else {
             return;
         };
+        self.answered(awaiting, outcome, store);
+    }
+
+    /// Drops the capability of a picked file the app does not use.
+    fn release(&mut self, file: &PickedFile, store: &mut dyn Store) {
+        if let Err(error) = store.release_picked(file) {
+            self.log(format!(
+                "[DOC ] error op=release-pick status={}\n",
+                status_name(error)
+            ));
+        }
+    }
+
+    /// The answer to the pick waited on, `awaiting`. A file picked to open is read at once (its
+    /// handle is revoked if the picker restarts) and shown, after the unsaved-changes prompt
+    /// when the open file has changes. A file picked to save gets the buffer.
+    fn answered(&mut self, awaiting: Awaiting, outcome: &PickOutcome, store: &mut dyn Store) {
         self.changed = true;
         let file = match outcome {
-            // A file of the other kind (an answer to an abandoned pick) is not this pick's.
+            // The answer to this pick, of the other kind: the picker did not do what was asked.
+            // Nothing is written or opened, and the file is released.
             PickOutcome::Picked(file)
                 if file.writable != matches!(awaiting, Awaiting::Copy { .. }) =>
             {
-                self.awaiting = Some(awaiting);
                 self.log("[DOC ] pick outcome=mismatched\n".to_string());
+                self.release(file, store);
+                self.set_notice(
+                    Tone::Warning,
+                    "The file picker could not hand the file over".to_string(),
+                );
+                self.pending = None;
                 return;
             }
             PickOutcome::Picked(file) => file,
