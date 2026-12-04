@@ -1330,6 +1330,9 @@ pub(crate) fn recover_object_queue_for_service_holder_exit(holder: HolderId) {
     for slot in &queue_mut().slots {
         if slot.kernel_load && slot.state != SlotState::Free {
             wake_all_registered(object_request_wait_key(slot.request_id));
+            // #578: and a queued start's caller, which is not blocked, is told to step.
+            #[cfg(clean_slate_native_spawn)]
+            crate::service::native_spawn::on_loader_request_done(slot.request_id);
         }
     }
 }
@@ -2264,7 +2267,12 @@ fn handle_service_complete(frame: &mut SyscallContext) {
         return;
     }
     match queue_mut().service_complete(request_id, status, &payload[..len]) {
-        Ok(()) => frame.rax = 0,
+        Ok(()) => {
+            frame.rax = 0;
+            // #578: a queued start whose load waits on this read may take its next step.
+            #[cfg(clean_slate_native_spawn)]
+            crate::service::native_spawn::on_loader_request_done(request_id);
+        }
         Err(error) => frame.rax = error.syscall_status(),
     }
 }

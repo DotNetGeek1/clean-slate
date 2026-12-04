@@ -577,6 +577,23 @@ impl LoaderQueue {
     pub(crate) fn is_empty(&self) -> bool {
         self.len == 0
     }
+
+    /// Whether `caller` holds a place.
+    pub(crate) fn holds(&self, caller: u64) -> bool {
+        self.position(caller).is_some()
+    }
+
+    /// The caller first in line, if any.
+    pub(crate) fn first(&self) -> Option<u64> {
+        (self.len > 0).then(|| self.waiting[0].caller)
+    }
+
+    /// The deadline of `caller`'s place, if it holds one (#578: a queued start keeps it, so a
+    /// place taken away as stale is not given a new one).
+    pub(crate) fn deadline_of(&self, caller: u64) -> Option<u64> {
+        self.position(caller)
+            .map(|index| self.waiting[index].deadline_ns)
+    }
 }
 
 /// One request the loader asks the storage service, in the apps folder.
@@ -1635,6 +1652,24 @@ mod tests {
             }
         );
         assert!(queue.is_empty());
+    }
+
+    /// #578: what the kernel reads of the line for a queued start: who is first (the one it
+    /// begins at once when the loader is freed), whether a caller holds a place, and its
+    /// deadline, which the start keeps once its place is gone.
+    #[test]
+    fn the_line_says_who_is_first_and_each_place_deadline() {
+        let mut queue = LoaderQueue::new();
+        assert_eq!((queue.first(), queue.holds(1)), (None, false));
+        ask(&mut queue, 1, ROW_A, 0, true);
+        ask(&mut queue, 2, ROW_B, 5, true);
+        assert_eq!(queue.first(), Some(1));
+        assert!(queue.holds(2) && !queue.holds(3));
+        assert_eq!(queue.deadline_of(1), Some(LOADER_WAIT_NS));
+        assert_eq!(queue.deadline_of(2), Some(queue.waiting[1].deadline_ns));
+        assert_eq!(queue.deadline_of(3), None);
+        assert!(queue.leave(1));
+        assert_eq!(queue.first(), Some(2));
     }
 
     /// Review L-a: without a calibrated clock there is no deadline, and so no load begins.

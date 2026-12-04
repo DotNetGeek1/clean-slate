@@ -42,6 +42,34 @@
 //! `grant-not-held`); none is silently dropped. Its program number is
 //! its install record's, above [`PROGRAM_BUILTIN_MAX`]. While the kernel reads, START blocks.
 //!
+//! **Queued start (#578).** A caller that must not block (the desktop shell, which has to keep
+//! reading its compositor connection) asks with `START_QUEUED` instead. It takes START's
+//! registers, and the kernel copies and checks them, makes every refusal and audit record START
+//! makes, and takes a place in the loader's line exactly as START does; but it returns at once
+//! with a [`LoadTicket`]. `BIND_LOAD` has the kernel set a work-set bit when the ticket's outcome
+//! is known, or might have moved on (a read of the package completed, the loader became free,
+//! the storage service went away, a deadline passed), and at once if it already is.
+//! `LOAD_RESULT` takes the next step of the start without blocking and answers
+//! [`SPAWN_LOAD_PENDING`], or what START would have returned: a [`ChildHandle`] or a status. The
+//! ticket is released once it has answered anything but pending. A caller holds at most
+//! [`SPAWN_TICKETS_PER_CALLER`] ticket at a time, and while it holds one that is pending it may
+//! not also START an installed app (`STATUS_EAGAIN`); a ticket is withdrawn, with its place in
+//! the line and its load, when its caller ends.
+//!
+//! ```text
+//! | Register | START_QUEUED (rdi = 4) | BIND_LOAD (rdi = 5) | LOAD_RESULT (rdi = 6) |
+//! | rsi      | as START               | ticket              | ticket                |
+//! | rdx      | as START               | work-set id         | 0                     |
+//! | r10      | as START               | work-set bit 0..=31 | 0                     |
+//! | r8       | as START               | 0                   | 0                     |
+//! | r9       | as START               | 0                   | 0                     |
+//! ```
+//!
+//! START_QUEUED returns a ticket, or `STATUS_EAGAIN` when the caller already holds one or is in
+//! a START of an installed app, or the kernel holds as many tickets as its loader's line has
+//! places (8, at most 4 for one manifest row). BIND_LOAD returns 0. LOAD_RESULT and BIND_LOAD
+//! return `STATUS_EBADF` for a ticket that is not the caller's or has been released.
+//!
 //! The child reads its pid, its console handle and its arguments from the
 //! [`ProgramLaunchPage`] the kernel maps at [`PROGRAM_LAUNCH_PAGE_ADDRESS`]. It ends with the
 //! native exit trap (`int 0x80`), with its exit code in `rdi`.
@@ -58,6 +86,47 @@ pub const SPAWN_OP_WAIT: u64 = 1;
 pub const SPAWN_OP_BIND_WAKE: u64 = 2;
 /// `rdi` op: end a running child.
 pub const SPAWN_OP_STOP: u64 = 3;
+/// `rdi` op (#578): START without blocking; returns a [`LoadTicket`].
+pub const SPAWN_OP_START_QUEUED: u64 = 4;
+/// `rdi` op (#578): set a work-set bit when a ticket's start may have moved on.
+pub const SPAWN_OP_BIND_LOAD: u64 = 5;
+/// `rdi` op (#578): the next step of a ticket's start, without blocking.
+pub const SPAWN_OP_LOAD_RESULT: u64 = 6;
+
+/// What LOAD_RESULT answers while a queued start has no outcome yet (#578): the `Pending`
+/// status, which START itself never returns.
+pub const SPAWN_LOAD_PENDING: u64 = crate::status::Status::Pending.raw();
+
+/// Most tickets (#578) one caller holds at a time.
+pub const SPAWN_TICKETS_PER_CALLER: usize = 1;
+
+/// Names one queued start for the process that asked for it (#578): the kernel's serial for
+/// the start, never 0. A ticket is the caller's alone; another process gets `STATUS_EBADF`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct LoadTicket(u32);
+
+impl LoadTicket {
+    /// `None` for 0.
+    pub const fn new(serial: u32) -> Option<Self> {
+        if serial == 0 {
+            None
+        } else {
+            Some(Self(serial))
+        }
+    }
+
+    /// `None` for a status or a value no [`Self::new`] makes.
+    pub const fn from_raw(raw: u64) -> Option<Self> {
+        if raw > u32::MAX as u64 {
+            return None;
+        }
+        Self::new(raw as u32)
+    }
+
+    pub const fn raw(self) -> u64 {
+        self.0 as u64
+    }
+}
 
 /// Longest program name, in bytes: printable ASCII without spaces.
 pub const PROGRAM_NAME_MAX: usize = 32;
@@ -525,6 +594,30 @@ mod tests {
         for status in [STATUS_EACCES, STATUS_EBADF, STATUS_ENOENT, 0] {
             assert_eq!(ChildHandle::from_raw(status), None);
         }
+    }
+
+    /// #578: a ticket is never 0 and never a status, and pending is no handle and no status
+    /// START returns.
+    #[test]
+    fn tickets_round_trip_and_pending_is_its_own_answer() {
+        let ticket = LoadTicket::new(9).unwrap();
+        assert_eq!(LoadTicket::from_raw(ticket.raw()), Some(ticket));
+        assert_eq!(LoadTicket::new(0), None);
+        assert_eq!(LoadTicket::from_raw(1 << 32), None);
+        assert!(!is_status(LoadTicket::new(u32::MAX).unwrap().raw()));
+        for status in [STATUS_EACCES, STATUS_EBADF, SPAWN_LOAD_PENDING] {
+            assert_eq!(LoadTicket::from_raw(status), None);
+        }
+        assert!(is_status(SPAWN_LOAD_PENDING));
+        assert_eq!(ChildHandle::from_raw(SPAWN_LOAD_PENDING), None);
+        assert_eq!(
+            [
+                SPAWN_OP_START_QUEUED,
+                SPAWN_OP_BIND_LOAD,
+                SPAWN_OP_LOAD_RESULT
+            ],
+            [4, 5, 6]
+        );
     }
 
     #[test]

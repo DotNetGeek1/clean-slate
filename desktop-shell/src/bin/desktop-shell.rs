@@ -12,9 +12,11 @@
 //! second, [`LIST_MIN_INTERVAL_NS`]), so the rail follows installs and removals when a person
 //! reaches for it. A page the storage service has not served is polled again on a short
 //! deadline, a bounded number of times; that is the only time the shell wakes without an
-//! event. A click on an installed app starts it with syscall 30, and the end of each app it
-//! started sets another work-set bit. Without the capability the rail shows the built-in rows
-//! only; a clock that cannot be read skips a listing.
+//! event. A click on an installed app asks syscall 30 for a queued start (#578): the shell
+//! goes on serving its connections while the kernel loads the app, and takes each step of the
+//! start when the kernel sets the start's work-set bit. The end of each app it started sets
+//! another bit. Without the capability the rail shows the built-in rows only; a clock that
+//! cannot be read skips a listing.
 //!
 //! When the compositor goes away the shell releases everything and exits; the desktop launch
 //! policy relaunches it against the restarted compositor.
@@ -33,8 +35,8 @@ use alloc::vec::Vec;
 
 use clean_slate_desktop_shell::host::Client;
 use clean_slate_desktop_shell::installed::{
-    installed_names, AppsLister, Listing, LIST_FAILURES_MAX, LIST_MIN_INTERVAL_NS,
-    LIST_RETRIES_MAX, LIST_RETRY_NS, LIST_WAIT_NS, RUN_FRESH_NS,
+    installed_names, AppsLister, Listing, PendingRun, RunStep, LIST_FAILURES_MAX,
+    LIST_MIN_INTERVAL_NS, LIST_RETRIES_MAX, LIST_RETRY_NS, LIST_WAIT_NS, RUN_POLL_NS,
 };
 use clean_slate_desktop_shell::{diag, ExitReason, Outcome, ShellSession};
 use clean_slate_native_abi::apps::APPS_DIRECTORY_ID;
@@ -42,7 +44,7 @@ use clean_slate_native_abi::desktop::{
     ConsoleLine, DesktopLaunchPage, DESKTOP_LAUNCH_ADDRESS, NO_CONSOLE,
 };
 use clean_slate_native_abi::launcher::{AppName, LauncherEvent, StopAction};
-use clean_slate_native_abi::spawn::{ChildStatus, SpawnGrants};
+use clean_slate_native_abi::spawn::ChildStatus;
 use clean_slate_runtime::clock;
 use clean_slate_runtime::console::Console;
 use clean_slate_runtime::heap::{exit_out_of_memory, RuntimeHeap};
@@ -84,6 +86,9 @@ const WAKE_STOP_BIT: u32 = 2;
 /// #448: an installed app the shell started has ended.
 const WAKE_CHILD_BIT: u32 = 3;
 const WAKE_CHILD: u32 = 1 << WAKE_CHILD_BIT;
+/// #578: the queued start of an installed app may have moved on.
+const WAKE_RUN_BIT: u32 = 4;
+const WAKE_RUN: u32 = 1 << WAKE_RUN_BIT;
 
 /// Most events handled from one source before the other gets a turn.
 const MAX_DRAIN: usize = 64;
@@ -175,8 +180,6 @@ struct Installed {
     failures: u32,
     /// The counts the last `[SHELL] installed` line printed.
     reported: Option<(usize, usize)>,
-    /// When the last listing completed (review M2: a start needs a prompt one).
-    done_ns: Option<u64>,
 }
 
 impl Installed {
@@ -209,7 +212,6 @@ fn installed_lister(boot: &DesktopLaunchPage) -> Option<Installed> {
         retries: 0,
         failures: 0,
         reported: None,
-        done_ns: None,
     })
 }
 
@@ -256,7 +258,6 @@ fn list_installed(
     {
         Listing::Done(records) => {
             state.failures = 0;
-            state.done_ns = Some(now);
             *outcome = session.handle_installed(installed_names(&records), client);
             let apps = session.apps();
             let counts = (apps.installed_listed(), apps.installed_shown());
@@ -283,49 +284,62 @@ fn list_installed(
     true
 }
 
-/// Review M2: whether the storage service answered the last listing within [`LIST_WAIT_NS`],
-/// [`RUN_FRESH_NS`] ago at most, and no page is waiting: then a start's reads of the same
-/// folder are expected to be served as promptly, and the shell blocks in syscall 30 only that
-/// long. A start the shell holds back is not lost: the pointer is on the rail, so a listing is
-/// wanted and the next click can start it.
-fn storage_answered(state: &Installed) -> bool {
-    if state.lister.in_progress() || state.retry_ns.is_some() {
-        return false;
-    }
-    let (Some(done), Ok(now)) = (state.done_ns, clock::monotonic(&mut Kernel)) else {
-        return false;
-    };
-    now.saturating_sub(done) <= RUN_FRESH_NS
-}
-
-/// #448: starts installed app `name` (syscall 30) and has the kernel set [`WAKE_CHILD`] when it
-/// ends. The kernel checks the app and gives it its manifest's grants only within what the
-/// START names (#448): the shell names the console alone, so an app asking for more, the spawn
-/// grant included, is refused and audited. Also returns whether the kernel found
-/// no app by that name, so the shell's listing was stale.
+/// #578: asks the kernel to start installed app `name` without blocking (a queued start, with
+/// [`WAKE_RUN`] bound to it), and shows it as starting. The kernel holds one queued start per
+/// process: a click while another is pending is refused (`would-block`) and logged.
 fn run_installed(
     boot: &DesktopLaunchPage,
     name: AppName,
     work_set: WorkSet,
+    session: &mut ShellSession,
+    client: &mut Client<Kernel>,
+) -> (Outcome, Option<PendingRun>) {
+    match PendingRun::start(&mut Kernel, name, work_set, WAKE_RUN_BIT) {
+        Ok(run) => {
+            console(boot, &diag::run_queued_line(&name));
+            (session.installed_starting(name, client), Some(run))
+        }
+        Err(error) => {
+            console(boot, &diag::run_line(&name, Err(error)));
+            (Outcome::Continue, None)
+        }
+    }
+}
+
+/// #448/#578: takes the next step of the queued start `run`. Once the kernel has started the
+/// app it has the kernel set [`WAKE_CHILD`] when it ends. The kernel checks the app and gives
+/// it its manifest's grants only within what the START names (#448): the shell names the
+/// console alone, so an app asking for more, the spawn grant included, is refused and audited.
+/// Returns whether the start is over, and whether the kernel found no app by that name, so the
+/// shell's listing was stale.
+fn step_run(
+    boot: &DesktopLaunchPage,
+    run: &PendingRun,
+    work_set: WorkSet,
     children: &mut Vec<(AppName, Child)>,
     session: &mut ShellSession,
     client: &mut Client<Kernel>,
-) -> (Outcome, bool) {
-    let started = process::spawn(
-        &mut Kernel,
-        name.as_str(),
-        &[] as &[&str],
-        SpawnGrants::CONSOLE,
-    );
-    console(boot, &diag::run_line(&name, started.map(Child::pid)));
-    let child = match started {
-        Ok(child) => child,
-        Err(error) => return (Outcome::Continue, process::is_no_such_program(&error)),
-    };
-    // Without the wake its end is still found when the pointer next comes onto the rail.
-    let _ = child.bind_wake(&mut Kernel, work_set, WAKE_CHILD_BIT);
-    children.push((name, child));
-    (session.installed_started(name, child.pid(), client), false)
+) -> (Outcome, bool, bool) {
+    let name = run.name();
+    match run.step(&mut Kernel) {
+        RunStep::Pending => (Outcome::Continue, false, false),
+        RunStep::Started(child) => {
+            console(boot, &diag::run_line(&name, Ok(child.pid())));
+            // Without the wake its end is still found when the pointer next comes onto the rail.
+            let _ = child.bind_wake(&mut Kernel, work_set, WAKE_CHILD_BIT);
+            children.push((name, child));
+            (
+                session.installed_started(name, child.pid(), client),
+                true,
+                false,
+            )
+        }
+        RunStep::Refused(error) => {
+            console(boot, &diag::run_line(&name, Err(error)));
+            let relist = process::is_no_such_program(&error);
+            (session.installed_start_failed(name, client), true, relist)
+        }
+    }
 }
 
 /// #448: reaps every installed app the shell started that has ended, so the kernel frees its
@@ -379,6 +393,7 @@ fn run(boot: &DesktopLaunchPage, session: &mut ShellSession) {
     let mut launcher: Option<Launcher> = None;
     let mut installed: Option<Installed> = None;
     let mut children: Vec<(AppName, Child)> = Vec::new();
+    let mut run: Option<PendingRun> = None;
     let mut outcome = session.start(&mut client);
     let mut announced = false;
     let mut woke = WAKE_COMPOSITOR;
@@ -447,30 +462,34 @@ fn run(boot: &DesktopLaunchPage, session: &mut ShellSession) {
         if let Some(action) = session.take_action() {
             console(boot, &diag::action_line(action));
         }
+        // #578: a click asks for a queued start; the shell never blocks while the kernel
+        // loads the app, and steps the start when its bit is set (or, unbound, every
+        // `RUN_POLL_NS`).
         if let Some(name) = session.take_run() {
-            // Review M2: syscall 30 blocks the shell while the kernel reads the package, and a
-            // shell that reads nothing for long is disconnected by the compositor. Start only
-            // while the storage service has just answered a listing promptly.
-            // No prompt listing lately: list now, past the once-a-second limit, and start only
-            // if that is answered promptly.
-            if let Some(state) = installed.as_mut().filter(|state| !storage_answered(state)) {
-                state.wanted = true;
-                state.started_ns = None;
-                if !list_installed(boot, state, session, &mut client, &mut outcome) {
-                    installed = None;
-                }
-                if outcome != Outcome::Continue {
-                    break;
-                }
+            let (asked, queued) = run_installed(boot, name, work_set, session, &mut client);
+            outcome = asked;
+            if outcome != Outcome::Continue {
+                break;
             }
-            let (ran, relist) = if installed.as_ref().is_some_and(storage_answered) {
-                // A start that finds no such app: the listing was stale.
-                run_installed(boot, name, work_set, &mut children, session, &mut client)
-            } else {
-                console(boot, &diag::run_deferred_line(&name));
-                (Outcome::Continue, true)
-            };
-            outcome = ran;
+            if queued.is_some() {
+                run = queued;
+                woke |= WAKE_RUN;
+            }
+        }
+        if let Some(pending) = run.filter(|pending| woke & WAKE_RUN != 0 || !pending.is_bound()) {
+            let (stepped, over, relist) = step_run(
+                boot,
+                &pending,
+                work_set,
+                &mut children,
+                session,
+                &mut client,
+            );
+            outcome = stepped;
+            if over {
+                run = None;
+            }
+            // A start that finds no such app: the listing was stale.
             if let (true, Some(state)) = (relist, installed.as_mut()) {
                 state.wanted = true;
             }
@@ -496,8 +515,17 @@ fn run(boot: &DesktopLaunchPage, session: &mut ShellSession) {
             }
         }
         // With work left over, only collect new bits; otherwise sleep until an event or a
-        // pending listing step (#448).
-        let wait = match (more, installed.as_ref().and_then(Installed::wake_ns)) {
+        // pending listing step (#448), or (#578) the next poll of a queued start whose bit
+        // could not be bound.
+        let poll_ns = run
+            .filter(|pending| !pending.is_bound())
+            .and_then(|_| clock::monotonic(&mut Kernel).ok())
+            .map(|now| now.saturating_add(RUN_POLL_NS));
+        let due = match (installed.as_ref().and_then(Installed::wake_ns), poll_ns) {
+            (Some(listing), Some(poll)) => Some(listing.min(poll)),
+            (listing, poll) => listing.or(poll),
+        };
+        let wait = match (more, due) {
             (0, Some(due)) => Wait::Until(Deadline::at(due)),
             (0, None) => Wait::FOREVER,
             _ => Wait::No,
@@ -505,7 +533,7 @@ fn run(boot: &DesktopLaunchPage, session: &mut ShellSession) {
         woke = more
             | match work_set.wait(
                 &mut Kernel,
-                WAKE_COMPOSITOR | WAKE_LAUNCHER | WAKE_CHILD | stop.mask(),
+                WAKE_COMPOSITOR | WAKE_LAUNCHER | WAKE_CHILD | WAKE_RUN | stop.mask(),
                 wait,
             ) {
                 // #374: nothing to save yet; the panel goes when init asks.

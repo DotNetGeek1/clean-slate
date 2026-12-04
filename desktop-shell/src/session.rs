@@ -352,8 +352,9 @@ impl ShellSession {
         self.launch.take()
     }
 
-    /// The installed app a rail click asked to start (#448); the binary starts it with syscall
-    /// 30 and reports the child with [`Self::installed_started`].
+    /// The installed app a rail click asked to start (#448); the binary asks syscall 30 for a
+    /// queued start (#578), reports it with [`Self::installed_starting`], and the child with
+    /// [`Self::installed_started`] once the kernel has started it.
     pub fn take_run(&mut self) -> Option<AppName> {
         self.run.take()
     }
@@ -428,6 +429,20 @@ impl ShellSession {
     /// #448: the binary started installed app `name` as process `pid`.
     pub fn installed_started(&mut self, name: AppName, pid: u64, host: &mut dyn Host) -> Outcome {
         let changed = self.apps.installed_started(name, pid);
+        self.rail_changed(changed, host)
+    }
+
+    /// #578: the kernel is starting installed app `name` for the binary, which keeps serving
+    /// events meanwhile; the rail shows it as running until [`Self::installed_started`] or
+    /// [`Self::installed_start_failed`].
+    pub fn installed_starting(&mut self, name: AppName, host: &mut dyn Host) -> Outcome {
+        let changed = self.apps.installed_starting(name);
+        self.rail_changed(changed, host)
+    }
+
+    /// #578: the kernel refused or failed the start of installed app `name`.
+    pub fn installed_start_failed(&mut self, name: AppName, host: &mut dyn Host) -> Outcome {
+        let changed = self.apps.installed_start_failed(name);
         self.rail_changed(changed, host)
     }
 
