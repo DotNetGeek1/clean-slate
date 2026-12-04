@@ -675,6 +675,11 @@ impl ServiceLifecycleController {
             .map(|record| record.authoritative_generation)
     }
 
+    /// The rows of this boot's manifest (#582: what init's launch refusal reports name).
+    pub(crate) fn manifest(&self) -> &'static [ServiceSpec] {
+        self.manifest
+    }
+
     #[allow(dead_code)]
     pub(crate) fn live_pid(&self, service: ServiceId) -> Option<u64> {
         self.find_service(service)

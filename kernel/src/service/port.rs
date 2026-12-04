@@ -479,7 +479,17 @@ pub(crate) fn serve_check<R>(
 
 pub(crate) fn server_recv(holder: HolderId, serve: u64) -> Result<PortRecvRecord, PortError> {
     let result = caller_for(holder).and_then(|caller| {
-        with_ports(|core, table, effects| core.recv(table, caller, serve, effects))
+        with_ports(|core, table, effects| {
+            let record = core.recv(table, caller, serve, effects)?;
+            // #582: the launcher port's request in service, for init's refusal reports.
+            if core
+                .serves_clients(table, caller, serve, [])
+                .is_ok_and(|(resource, [])| resource.class == ResourceClass::Launcher)
+            {
+                crate::service::launch_refusal::received(&record);
+            }
+            Ok(record)
+        })
     });
     record_port_decision(serve_event(holder, serve), false, result)
 }

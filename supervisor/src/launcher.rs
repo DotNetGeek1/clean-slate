@@ -7,7 +7,9 @@
 //! syscall 17 `POST` and `DISCONNECT` on init's `LAUNCH_SERVE` handle.
 
 use clean_slate_capability::Rights;
-use clean_slate_native_abi::launcher::{AppEntry, LauncherEvent, LauncherRequest, StopResult};
+use clean_slate_native_abi::launcher::{
+    AppEntry, LaunchRefusal, LauncherEvent, LauncherRequest, StopResult,
+};
 use clean_slate_native_abi::port::PORT_FRAME_BYTES;
 use clean_slate_native_abi::RecvKind;
 use clean_slate_service_lifecycle::MonotonicTicks;
@@ -32,6 +34,9 @@ pub struct PostRefused;
 pub trait LauncherPort {
     fn post(&mut self, connection: u64, frame: &Frame) -> Result<(), PostRefused>;
     fn disconnect(&mut self, connection: u64);
+    /// #582: init refused the request it received last, for `reason`; the kernel writes the
+    /// audit record, charged to the requester. Nothing the client sees changes.
+    fn report_launch_refusal(&mut self, reason: LaunchRefusal);
 }
 
 pub struct Launcher {
@@ -111,6 +116,9 @@ impl Launcher {
             }
             Ok(LauncherRequest::Start(name)) => {
                 let (result, service) = init.launch(now, name.as_bytes(), pid);
+                if let Some(reason) = init.take_launch_refusal() {
+                    port.report_launch_refusal(reason);
+                }
                 port.post(
                     connection,
                     &LauncherEvent::StartResult { result, service }.encode(),
@@ -199,9 +207,15 @@ mod tests {
         posted: Vec<(u64, LauncherEvent)>,
         disconnected: Vec<u64>,
         full: Vec<u64>,
+        /// #582: the refusals init reported to the kernel.
+        refusals: Vec<LaunchRefusal>,
     }
 
     impl LauncherPort for Port {
+        fn report_launch_refusal(&mut self, reason: LaunchRefusal) {
+            self.refusals.push(reason);
+        }
+
         fn post(&mut self, connection: u64, frame: &Frame) -> Result<(), PostRefused> {
             if self.full.contains(&connection) {
                 return Err(PostRefused);
@@ -558,6 +572,50 @@ mod tests {
             rig.request_from(7, pid, start("playground"));
             assert_eq!(rig.last(), result(StartResult::AlreadyRunning), "pid {pid}");
         }
+    }
+
+    /// #582: a refused start of the unlisted row from the desktop shell is reported once for
+    /// the audit chain; its answer is the one a name no row has gets, which is not reported.
+    #[test]
+    fn a_refused_start_of_an_unlisted_row_is_reported_and_answered_as_an_unknown_name() {
+        let (mut rig, [serial, desktop, _]) = unlisted_rig();
+        rig.request_from(7, desktop, start("hostile-window"));
+        let refused = rig.last();
+        assert_eq!(rig.port.refusals, [LaunchRefusal::NotListed]);
+        rig.request_from(7, desktop, start("no-such-row"));
+        assert_eq!(
+            rig.last(),
+            refused,
+            "the same answer as for an unknown name"
+        );
+        assert_eq!(
+            rig.port.refusals.len(),
+            1,
+            "an unknown name is not reported"
+        );
+        // Starts that are not refused, and refusals of other kinds, are not reported.
+        rig.request_from(7, serial, start("hostile-window"));
+        rig.request_from(7, desktop, start("playground"));
+        rig.request_from(7, desktop, start("playground"));
+        assert_eq!(rig.port.refusals.len(), 1);
+        assert_eq!(rig.harness.init.take_launch_refusal(), None, "taken once");
+    }
+
+    /// #582: a start during a system stop is reported with that reason.
+    #[test]
+    fn a_start_during_a_system_stop_is_reported() {
+        let mut rig = Rig::new(ON_REQUEST);
+        rig.report(CONSOLE_SERVICE_ID, LifecycleEventKind::Ready);
+        rig.harness.init.request_system_stop(2, StopAction::Stay);
+        rig.request(7, start("playground"));
+        assert_eq!(rig.last(), result(StartResult::Refused));
+        assert_eq!(rig.port.refusals, [LaunchRefusal::SystemStopping]);
+        rig.request(7, start("nothing"));
+        assert_eq!(
+            rig.port.refusals.len(),
+            1,
+            "an unknown name is not reported"
+        );
     }
 
     #[test]

@@ -43,7 +43,7 @@
 use core::fmt::{self, Write};
 
 use clean_slate_native_abi::launcher::{
-    AppEntry, AppName, AppState, StartResult, StopAction, StopResult,
+    AppEntry, AppName, AppState, LaunchRefusal, StartResult, StopAction, StopResult,
 };
 use clean_slate_native_abi::service_health::decode_event_status;
 use clean_slate_native_abi::service_stop::{SERVICE_STOP_GRACE_NS, STOP_EXIT_STATUS_DEADLINE};
@@ -187,6 +187,8 @@ pub struct SystemInit<C, D, const N: usize> {
     ready_timeout_ns: u64,
     settled_announced: bool,
     system_stop: Option<SystemStop<N>>,
+    /// #582: why the last launch was refused, until [`Self::take_launch_refusal`] takes it.
+    launch_refusal: Option<LaunchRefusal>,
 }
 
 impl<C, D, const N: usize> SystemInit<C, D, N>
@@ -215,6 +217,7 @@ where
             ready_timeout_ns,
             settled_announced: false,
             system_stop: None,
+            launch_refusal: None,
         };
         init.emit(format_args!(
             "[INIT] started pid={self_pid} services={}",
@@ -899,7 +902,9 @@ where
     /// `requester` is the client's pid from the kernel's envelope on its request (#480). A row
     /// that is not listed ([`ServiceSpec::listed`], the hostile fixture's window) is started
     /// only for the live instance of [`UNLISTED_STARTER`], the serial shell's row; anyone else
-    /// is answered as for a name no row has, and init logs the refusal.
+    /// is answered as for a name no row has, and init logs the refusal. #582: that refusal, and
+    /// one because a system stop is under way, is also left for [`Self::take_launch_refusal`],
+    /// so the caller can report it to the kernel for the audit chain.
     pub fn launch(
         &mut self,
         now: MonotonicTicks,
@@ -924,6 +929,7 @@ where
                 let _ = self.emit(format_args!(
                     "[INIT] launch service={service} result=refused: not listed, pid={requester}"
                 ));
+                self.launch_refusal = Some(LaunchRefusal::NotListed);
                 return (StartResult::UnknownName, 0);
             }
         }
@@ -944,6 +950,7 @@ where
             let _ = self.emit(format_args!(
                 "[INIT] launch service={service} result=refused: system stopping"
             ));
+            self.launch_refusal = Some(LaunchRefusal::SystemStopping);
             return (StartResult::Refused, service);
         }
         let Some(index) = self.slots.iter().position(|slot| {
@@ -972,6 +979,12 @@ where
             result.name()
         ));
         (result, service)
+    }
+
+    /// #582: why the last [`Self::launch`] was refused, when it was refused for a reason the
+    /// audit chain records; taken once.
+    pub fn take_launch_refusal(&mut self) -> Option<LaunchRefusal> {
+        self.launch_refusal.take()
     }
 
     fn start_on_request(&mut self, index: usize, now: MonotonicTicks) -> StartResult {
