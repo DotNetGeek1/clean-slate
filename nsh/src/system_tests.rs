@@ -52,8 +52,8 @@ fn every_command_is_in_help() {
     let (out, status) = run(&mut sys, "help");
     assert_eq!(status, 0);
     for name in [
-        "date", "uptime", "apps", "start", "shutdown", "reboot", "ps", "mem", "resolve", "fetch",
-        "listen",
+        "date", "uptime", "apps", "start", "open", "shutdown", "reboot", "ps", "mem", "resolve",
+        "fetch", "listen",
     ] {
         assert!(out.contains(&alloc::format!("  {name} ")), "{name}: {out}");
     }
@@ -511,4 +511,142 @@ fn errors_are_described_in_native_words() {
     sys.answer_next(SYSCALL_NR_CLOCK, NativeStatus::ProtocolError.raw());
     let (out, _) = run(&mut sys, "date");
     assert!(!has_errno_name(&out), "{out}");
+}
+
+/// #459: a shell with home and `Grant::OpenWith` (when `may`), and `note.txt` in home.
+fn opener(may: bool) -> (FakeKernel, Shell) {
+    use crate::files::FILES;
+    let mut sys = FakeKernel::new();
+    sys.grant_directory(0x48, clean_slate_native_abi::directory::HOME_DIRECTORY_ID);
+    if may {
+        sys.allow_hand_over();
+    }
+    let mut shell = shell();
+    shell.state.commands.register(FILES);
+    shell.state.home = Some(clean_slate_runtime::storage::Folder::new(
+        0x48,
+        clean_slate_native_abi::directory::HOME_DIRECTORY_ID,
+    ));
+    let mut out = Vec::new();
+    assert_eq!(shell.run_line("echo hi > note.txt", &mut sys, &mut out), 0);
+    (sys, shell)
+}
+
+fn documents_entry() -> AppEntry {
+    AppEntry {
+        service: 0x5305,
+        ..entry("documents", AppState::Idle, 0)
+    }
+}
+
+/// #459: `open` stages the file for the row the launcher names, then asks for `START_WITH`.
+#[test]
+fn open_stages_the_file_for_the_named_row_then_starts_it_with_it() {
+    use crate::system::open_with;
+    use clean_slate_runtime::handover::HandOverMode;
+    let (mut sys, shell) = opener(true);
+    let home = shell.state.home.unwrap();
+    let launcher = launcher(&mut sys);
+    sys.server_post(&LauncherEvent::Entry(documents_entry()).encode());
+    sys.server_post(&LauncherEvent::ListEnd { count: 1 }.encode());
+    sys.server_post(
+        &LauncherEvent::StartResult {
+            result: StartResult::Started,
+            service: 0x5305,
+        }
+        .encode(),
+    );
+    assert_eq!(
+        open_with(
+            &mut sys,
+            launcher,
+            (home, "note.txt"),
+            "documents",
+            Deadline::NEVER
+        ),
+        Ok(Ok(StartResult::Started))
+    );
+    // Read only, always: the shell never asks for `WRITE` (Documents cannot save a handed
+    // file in place yet, #573).
+    let staged = sys.hand_overs().to_vec();
+    assert_eq!(staged.len(), 1);
+    assert_eq!(
+        (staged[0].1, staged[0].2),
+        (0x5305, HandOverMode::Read as u64)
+    );
+    assert_eq!(
+        LauncherRequest::decode(&sys.server_recv_frame().unwrap()),
+        Ok(LauncherRequest::List)
+    );
+    assert_eq!(
+        LauncherRequest::decode(&sys.server_recv_frame().unwrap()),
+        Ok(LauncherRequest::StartWith(
+            AppName::new(b"documents").unwrap()
+        ))
+    );
+}
+
+/// #459: a refused stage (no grant, no such file) or an app the launcher does not list never
+/// reaches init's `START_WITH`.
+#[test]
+fn open_asks_init_for_nothing_when_the_file_is_not_staged() {
+    use crate::system::open_with;
+    use clean_slate_native_abi::status::{STATUS_EACCES, STATUS_ENOENT};
+    for (may, file, app, want) in [
+        (
+            false,
+            "note.txt",
+            "documents",
+            Err(Some(Error::Failed(STATUS_EACCES))),
+        ),
+        (
+            true,
+            "gone.txt",
+            "documents",
+            Err(Some(Error::Failed(STATUS_ENOENT))),
+        ),
+        (true, "note.txt", "nothing", Err(None)),
+    ] {
+        let (mut sys, shell) = opener(may);
+        let home = shell.state.home.unwrap();
+        let launcher = launcher(&mut sys);
+        sys.server_post(&LauncherEvent::Entry(documents_entry()).encode());
+        sys.server_post(&LauncherEvent::ListEnd { count: 1 }.encode());
+        assert_eq!(
+            open_with(&mut sys, launcher, (home, file), app, Deadline::NEVER),
+            Ok(want),
+            "{file} {app}"
+        );
+        assert!(sys.hand_overs().is_empty());
+        assert_eq!(
+            LauncherRequest::decode(&sys.server_recv_frame().unwrap()),
+            Ok(LauncherRequest::List)
+        );
+        assert_eq!(sys.server_recv_frame(), None, "no START_WITH");
+    }
+}
+
+/// #459: `open`'s usage, a shell without home, and a folder are refused before any call.
+#[test]
+fn open_refuses_bad_usage_no_home_and_folders() {
+    let (mut sys, mut shell) = opener(true);
+    for line in ["open", "open -w", "open a b c", "open note.txt 'two words'"] {
+        let mut out = Vec::new();
+        assert_eq!(shell.run_line(line, &mut sys, &mut out), 2, "{line}");
+    }
+    // `-w` is refused, with the reason, and stages nothing.
+    for line in ["open -w note.txt", "open -w note.txt documents"] {
+        let mut out = Vec::new();
+        assert_eq!(shell.run_line(line, &mut sys, &mut out), 2, "{line}");
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("cannot save a handed file in place"), "{out}");
+    }
+    let mut out = Vec::new();
+    assert_eq!(shell.run_line("open Documents", &mut sys, &mut out), 1);
+    assert!(String::from_utf8(out).unwrap().contains("is a folder"));
+    assert!(sys.hand_overs().is_empty());
+    let mut bare = FakeKernel::new();
+    let (out, status) = run(&mut bare, "open note.txt");
+    assert_eq!(status, 1);
+    assert!(out.contains("no home directory"), "{out}");
 }

@@ -48,7 +48,7 @@ use clean_slate_native_abi::launcher::{
 use clean_slate_native_abi::service_health::decode_event_status;
 use clean_slate_native_abi::service_stop::{SERVICE_STOP_GRACE_NS, STOP_EXIT_STATUS_DEADLINE};
 use clean_slate_service_fixtures::manifest::{
-    next_to_stop, RestartSpec, ServiceSpec, Start, UNLISTED_STARTER,
+    next_to_stop, Grant, RestartSpec, ServiceSpec, Start, UNLISTED_STARTER,
 };
 use clean_slate_service_lifecycle::{
     ticks_add, ticks_reached, DependencyEdge, DependencyMetadata, HealthFailureReason,
@@ -57,12 +57,12 @@ use clean_slate_service_lifecycle::{
     ServiceLifecycleState,
 };
 
-use crate::control::LifecycleControl;
+use crate::control::{LifecycleControl, LifecycleControlError};
 use crate::convergence::{
     ConvergedSupervisor, ConvergedSupervisorError, LineBuffer, ServiceConvergenceConfig,
 };
 use crate::restart_policy::{BoundedRestart, RestartPolicy};
-use crate::runtime::DiagnosticSink;
+use crate::runtime::{DiagnosticSink, SupervisorError};
 
 /// How long a started instance may stay starting before init stops it and applies its restart
 /// policy (provisional, #218 S3b open question).
@@ -921,6 +921,71 @@ where
     ) -> (StartResult, u32) {
         // A refusal a caller did not take belongs to an earlier request, never this one.
         self.launch_refusal = None;
+        self.launch_as(now, name, requester, false)
+    }
+
+    /// #459: a launcher client asks for the row named `name` with the file it staged for that
+    /// row attached (`START_WITH`). As [`Self::launch`], but only for a requester that is the
+    /// live instance of a row holding `Grant::OpenWith` (else `HandOverRefused`, logged), and
+    /// the start passes `requester` to the kernel, which attaches the hand-over only if that
+    /// very instance staged it for this very row; a refusal there starts nothing
+    /// (`HandOverRefused`). A row that is already running gets nothing (`AlreadyRunning`).
+    ///
+    /// Any answer but `Started` and `HandOverRefused` (the kernel used the stage up then)
+    /// came without the kernel seeing the stage, so init asks the kernel to discard it: a stage
+    /// serves one `START_WITH` at most, and a later `START_WITH` needs a fresh one.
+    ///
+    /// Init's refusals of an unlisted row and during a system stop are left for
+    /// [`Self::take_launch_refusal`] exactly as for [`Self::launch`] (#582): the caller posts
+    /// the answer, then takes, reports and logs them. The grant check below
+    /// (`no open-with grant`) stays a console line. The discard runs before the answer for an
+    /// unlisted row and a name no row has alike (row 0, the same kernel call), so nothing init
+    /// does before answering tells them apart on this path either.
+    pub fn launch_with_hand_over(
+        &mut self,
+        now: MonotonicTicks,
+        name: &[u8],
+        requester: u64,
+    ) -> (StartResult, u32) {
+        // A refusal a caller did not take belongs to an earlier request, never this one.
+        self.launch_refusal = None;
+        let holds = requester != 0
+            && self.slots.iter().flatten().any(|slot| {
+                slot.spec.grants(Grant::OpenWith)
+                    && self
+                        .supervisor
+                        .registry()
+                        .query(slot.spec.id)
+                        .and_then(|snapshot| snapshot.active_pid)
+                        == Some(requester)
+            });
+        if !holds {
+            let _ = self.emit(format_args!(
+                "[INIT] launch result=hand-over-refused: no open-with grant, pid={requester}"
+            ));
+            return (StartResult::HandOverRefused, 0);
+        }
+        let (result, service) = self.launch_as(now, name, requester, true);
+        if !matches!(result, StartResult::Started | StartResult::HandOverRefused) {
+            let discarded = self
+                .supervisor
+                .discard_hand_over(ServiceId(service), requester);
+            if discarded.is_err() {
+                let _ = self.emit(format_args!(
+                    "[INIT] hand-over from={requester} not discarded"
+                ));
+            }
+        }
+        (result, service)
+    }
+
+    fn launch_as(
+        &mut self,
+        now: MonotonicTicks,
+        name: &[u8],
+        requester: u64,
+        hand_over: bool,
+    ) -> (StartResult, u32) {
         let unlisted = self.slots.iter().flatten().find(|slot| {
             !slot.spec.listed()
                 && slot
@@ -977,13 +1042,19 @@ where
             AppState::Restarting => StartResult::Busy,
             AppState::Down => StartResult::Refused,
             AppState::Idle if slot.progress != Progress::Idle => StartResult::Busy,
-            AppState::Idle => self.start_on_request(index, now),
+            AppState::Idle => self.start_on_request(index, now, hand_over.then_some(requester)),
         };
         let _ = self.emit(format_args!(
             "[INIT] launch name={} service={service} result={}",
             slot.spec.launch_name.unwrap_or(""),
             result.name()
         ));
+        if hand_over {
+            // A line of its own: one console message holds 64 bytes.
+            let _ = self.emit(format_args!(
+                "[INIT] hand-over from={requester} service={service}"
+            ));
+        }
         (result, service)
     }
 
@@ -1014,7 +1085,13 @@ where
         ));
     }
 
-    fn start_on_request(&mut self, index: usize, now: MonotonicTicks) -> StartResult {
+    /// Starts row `index`, attaching the hand-over `hand_over_from` staged for it (#459).
+    fn start_on_request(
+        &mut self,
+        index: usize,
+        now: MonotonicTicks,
+        hand_over_from: Option<u64>,
+    ) -> StartResult {
         let Some(slot) = self.slots[index] else {
             return StartResult::Refused;
         };
@@ -1030,8 +1107,18 @@ where
             return StartResult::Busy;
         }
         let _ = self.emit_start_line(slot.spec);
-        if self.supervisor.request_start(slot.spec.id).is_err() {
-            return StartResult::Refused;
+        let started = match hand_over_from {
+            None => self.supervisor.request_start(slot.spec.id),
+            Some(requester) => self
+                .supervisor
+                .request_start_with_hand_over(slot.spec.id, requester),
+        };
+        match started {
+            Ok(()) => {}
+            Err(ConvergedSupervisorError::Supervisor(SupervisorError::Control(
+                LifecycleControlError::HandOverRefused,
+            ))) => return StartResult::HandOverRefused,
+            Err(_) => return StartResult::Refused,
         }
         let generation = self
             .supervisor
@@ -1562,6 +1649,14 @@ pub(crate) mod tests {
         live: Vec<(ServiceId, ServiceInstanceId)>,
         generations: Vec<(ServiceId, u32)>,
         polls: usize,
+        /// #459: the hand-overs the model kernel would attach, as (requester, row): what a
+        /// requester staged. A start with a hand-over uses its entry up.
+        pub(crate) staged: Vec<(u64, ServiceId)>,
+        /// #459: the starts that attached a hand-over, as (row, requester).
+        pub(crate) handed: Vec<(ServiceId, u64)>,
+        /// The discards init asked for: the row it was asked for (0 for no row) and the
+        /// requester whose stage went.
+        pub(crate) discarded: Vec<(ServiceId, u64)>,
         /// #575: how many more controls of each kind for each service the kernel refuses (a
         /// `Start` with its process table full, say). A refused control is not recorded and
         /// changes nothing.
@@ -1644,6 +1739,39 @@ pub(crate) mod tests {
             let mut model = self.0.borrow_mut();
             model.polls += 1;
             model.fake.poll_event(service)
+        }
+
+        /// As the kernel: the requester's staged hand-over goes, and nothing starts.
+        fn discard_hand_over(
+            &mut self,
+            service: ServiceId,
+            requester: u64,
+        ) -> Result<(), LifecycleControlError> {
+            let mut model = self.0.borrow_mut();
+            model.staged.retain(|(pid, _)| *pid != requester);
+            model.discarded.push((service, requester));
+            Ok(())
+        }
+
+        /// As the kernel: the requester's staged hand-over is used up; it attaches only when
+        /// it was staged for this row, and otherwise nothing starts.
+        fn issue_start_with_hand_over(
+            &mut self,
+            service: ServiceId,
+            requester: u64,
+        ) -> Result<(), LifecycleControlError> {
+            {
+                let mut model = self.0.borrow_mut();
+                let Some(at) = model.staged.iter().position(|(pid, _)| *pid == requester) else {
+                    return Err(LifecycleControlError::HandOverRefused);
+                };
+                let (_, target) = model.staged.remove(at);
+                if target != service {
+                    return Err(LifecycleControlError::HandOverRefused);
+                }
+                model.handed.push((service, requester));
+            }
+            self.issue_control(ControlRequest::new(service, ControlRequestKind::Start))
         }
     }
 

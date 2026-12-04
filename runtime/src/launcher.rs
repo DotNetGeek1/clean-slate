@@ -52,6 +52,20 @@ impl Launcher {
         )
     }
 
+    /// Asks init to start the row named `name` with the file this process staged for it
+    /// attached (#459, [`crate::handover::stage`]); the answer is a
+    /// [`LauncherEvent::StartResult`], `HandOverRefused` when the kernel found nothing this
+    /// process staged for that row.
+    pub fn request_start_with<S: Syscalls>(self, sys: &mut S, name: &str) -> Result<(), Error> {
+        let name = AppName::new(name.as_bytes()).ok_or(Error::Failed(STATUS_EINVAL))?;
+        self.connection.send(
+            sys,
+            &LauncherRequest::StartWith(name).encode(),
+            None,
+            Deadline::NEVER,
+        )
+    }
+
     /// Asks init to stop the whole system (#373) and then do `action` (#375): stay up, power
     /// off or restart. The answer is a [`LauncherEvent::StopResult`], `Refused` unless the
     /// connection holds `LAUNCH_POWER`.
@@ -95,6 +109,9 @@ mod tests {
         let launcher = launcher(&mut sys);
         launcher.request_list(&mut sys).expect("list");
         launcher.request_start(&mut sys, "terminal").expect("start");
+        launcher
+            .request_start_with(&mut sys, "documents")
+            .expect("start with");
         assert_eq!(
             LauncherRequest::decode(&sys.server_recv_frame().unwrap()),
             Ok(LauncherRequest::List)
@@ -102,6 +119,12 @@ mod tests {
         assert_eq!(
             LauncherRequest::decode(&sys.server_recv_frame().unwrap()),
             Ok(LauncherRequest::Start(AppName::new(b"terminal").unwrap()))
+        );
+        assert_eq!(
+            LauncherRequest::decode(&sys.server_recv_frame().unwrap()),
+            Ok(LauncherRequest::StartWith(
+                AppName::new(b"documents").unwrap()
+            ))
         );
         assert_eq!(
             launcher.request_start(&mut sys, "two words"),

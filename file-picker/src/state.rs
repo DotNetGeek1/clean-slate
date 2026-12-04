@@ -6,8 +6,14 @@
 //! Browsing --folder chosen--> Listing(child) ; --".." chosen--> Listing(parent)
 //! Browsing --file chosen (open) or name confirmed (save)--> Picking --granted--> Idle (Finish Picked)
 //!                                                               --refused--> Browsing (message)
+//! Browsing --"Open in Documents" on a file (open)--> Handing --started--> Idle (Finish Cancelled)
+//!                                                           --refused--> Browsing (message)
 //! any --Escape / Cancel--> Idle (Finish Cancelled) ; any --app left--> Idle (Close)
 //! ```
+//!
+//! #459: "Open in Documents" is the window's file action. It hands the selected file to
+//! Documents, which the picker starts, instead of to the app that asked: that app gets
+//! `Cancelled`, as if the person had closed the picker, and nothing of the file.
 //!
 //! The only inputs are the person's keys and clicks in this window (which the compositor routes
 //! only to the focused window) and the storage answers. The app that asked sends nothing the
@@ -89,6 +95,12 @@ pub enum Command {
     Finish(PickOutcome),
     /// Close the window without answering: the app is gone and the pick with it.
     Close,
+    /// #459: hand the file [`Picker::pick_name`] names, in folder `folder`, to Documents,
+    /// started with it.
+    OpenWith {
+        /// The folder the file is in.
+        folder: u64,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,6 +109,8 @@ enum Phase {
     Listing,
     Browsing,
     Picking,
+    /// #459: handing the selected file to Documents.
+    Handing,
 }
 
 /// The picker's state.
@@ -251,6 +265,25 @@ impl Picker {
         });
     }
 
+    /// #459: Documents was started with the file: the window closes, and the app that asked
+    /// is told the pick was cancelled; it gets nothing of the file.
+    pub fn handed(&mut self) -> Command {
+        if self.phase != Phase::Handing {
+            return Command::None;
+        }
+        self.phase = Phase::Idle;
+        Command::Finish(PickOutcome::Cancelled)
+    }
+
+    /// #459: Documents was not started with the file: say why and let the person choose again.
+    pub fn hand_refused(&mut self, why: &'static str) {
+        if self.phase != Phase::Handing {
+            return;
+        }
+        self.phase = Phase::Browsing;
+        self.message = Some(why);
+    }
+
     /// The name of the pick in progress.
     pub fn pick_name(&self) -> &[u8] {
         match self.mode {
@@ -346,6 +379,7 @@ impl Picker {
         match target {
             PickerTarget::Cancel => self.finish_cancelled(),
             PickerTarget::Confirm => self.confirm(),
+            PickerTarget::OpenWith => self.open_with(),
             PickerTarget::NameField => {
                 self.name_focused = self.mode == PickMode::Save;
                 Command::None
@@ -362,6 +396,18 @@ impl Picker {
                     Command::None
                 }
             }
+        }
+    }
+
+    /// #459: the open-with button: only when opening, with a file (never a folder or the way
+    /// up) selected.
+    fn open_with(&mut self) -> Command {
+        if self.mode != PickMode::Open || self.chosen().is_none_or(|entry| entry.folder) {
+            return Command::None;
+        }
+        self.phase = Phase::Handing;
+        Command::OpenWith {
+            folder: self.folder(),
         }
     }
 
@@ -480,6 +526,9 @@ impl Picker {
             PickMode::Open => self.chosen().is_some_and(|entry| !entry.folder),
             PickMode::Save => self.name_len > 0,
         } && self.phase == Phase::Browsing;
+        let can_open_with = self.mode == PickMode::Open
+            && self.phase == Phase::Browsing
+            && self.chosen().is_some_and(|entry| !entry.folder);
         PickerView {
             kind: match self.mode {
                 PickMode::Open => PickerKind::Open,
@@ -493,9 +542,11 @@ impl Picker {
             message: self.message.or(match self.phase {
                 Phase::Listing => Some("Reading the folder..."),
                 Phase::Picking => Some("Handing the file over..."),
+                Phase::Handing => Some("Opening the file in Documents..."),
                 _ => None,
             }),
             can_confirm,
+            can_open_with,
         }
     }
 

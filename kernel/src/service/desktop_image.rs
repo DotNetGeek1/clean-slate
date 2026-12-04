@@ -16,8 +16,9 @@ use clean_slate_graphics::{
     CLIENT_EVENT_QUEUE_DEPTH, MAX_OUTSTANDING_REQUESTS_PER_CLIENT, SERVER_REQUEST_QUEUE_DEPTH,
 };
 use clean_slate_native_abi::desktop::{
-    DesktopLaunchPage, LAUNCH_FLAG_CONSOLE_SESSION, LAUNCH_FLAG_INPUT_TRACE, LAUNCH_TIER_Q0,
-    LAUNCH_TIER_Q1, NO_APPS, NO_APP_STATE, NO_CONSOLE, NO_HOME,
+    DesktopLaunchPage, HAND_OVER_FLAG_WRITABLE, LAUNCH_FLAG_CONSOLE_SESSION,
+    LAUNCH_FLAG_INPUT_TRACE, LAUNCH_TIER_Q0, LAUNCH_TIER_Q1, NO_APPS, NO_APP_STATE, NO_CONSOLE,
+    NO_HAND_OVER, NO_HOME,
 };
 use clean_slate_native_abi::PortParams;
 use clean_slate_service_fixtures::init_bootstrap::DESKTOP_MODE_FRAMEBUFFER;
@@ -223,7 +224,7 @@ pub(crate) fn launch_page_for(
     } else {
         0
     };
-    Ok(page(
+    let mut page = page(
         pid,
         console_handle,
         Folders {
@@ -233,7 +234,26 @@ pub(crate) fn launch_page_for(
         },
         ROW_TIER.load(Ordering::Relaxed),
         row_flags() | session,
-    ))
+    );
+    // #459: the one file a person handed this start, minted last so a failed grant above
+    // leaves nothing minted. Only the start init armed it for gets it; a refused mint fails
+    // the launch.
+    if let Some((handle, staged)) = super::handover::attach_for_launch(pid, spec.id)? {
+        let name = staged.name();
+        page.hand_over_handle = handle.encode();
+        page.hand_over_object = staged.file;
+        page.hand_over_flags = if staged
+            .rights
+            .contains(clean_slate_capability::Rights::WRITE)
+        {
+            HAND_OVER_FLAG_WRITABLE
+        } else {
+            0
+        };
+        page.hand_over_name_len = name.len() as u64;
+        page.hand_over_name[..name.len()].copy_from_slice(name);
+    }
+    Ok(page)
 }
 
 /// Root `READ | WRITE | DIRECTORY` on the table of directory `id`, the one the row's directory
@@ -335,6 +355,11 @@ const fn page(
             Some((_, id)) => id,
             None => NO_APPS,
         },
+        hand_over_handle: NO_HAND_OVER,
+        hand_over_object: NO_HAND_OVER,
+        hand_over_flags: 0,
+        hand_over_name_len: 0,
+        hand_over_name: [0; clean_slate_native_abi::handover::HANDED_OVER_NAME_MAX],
     }
 }
 
@@ -404,6 +429,7 @@ mod tests {
         assert_eq!(without.home(), None);
         assert_eq!(without.app_state(), None);
         assert_eq!(without.apps(), None);
+        assert_eq!(without.handed_over(), None);
         let with = page(
             5,
             NO_CONSOLE,

@@ -11,6 +11,7 @@ use clean_slate_capability::{
 };
 use clean_slate_native_abi::apps;
 use clean_slate_native_abi::directory;
+use clean_slate_native_abi::handover::OBJECT_SUBOP_HAND_OVER;
 use clean_slate_native_abi::object::{
     folder_op_writes, is_folder_op, FileAccess, FolderRecord, FOLDER_RECORD_BYTES,
     OBJECT_OP_CREATE_FILE, OBJECT_OP_CREATE_FOLDER, OBJECT_OP_LIST, OBJECT_OP_LOOKUP,
@@ -95,6 +96,9 @@ struct ObjectRequestSlot {
     /// A file picker's pick (#458): the poll that finds it served with a file mints the
     /// session's requester a capability on that file.
     pick: Option<PickTicket>,
+    /// #459: an open-with lookup: the poll that finds it served with a file stages the
+    /// hand-over for the requester.
+    hand_over: Option<HandOverTicket>,
     /// #561: the storage service reported this request's install or removal; it may not
     /// report another.
     app_reported: bool,
@@ -125,6 +129,25 @@ pub(crate) struct PickTicket {
     pub mode: u64,
     pub parent: u64,
     pub parent_resource: u64,
+}
+
+/// An open-with lookup (#459, `OBJECT_SUBOP_HAND_OVER`): the row to receive the file, the
+/// rights the person chose, and the requester's folder capability it came through (raw handle
+/// and its folder, both checked again when the hand-over is staged and when it is minted).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HandOverTicket {
+    pub target: clean_slate_service_lifecycle::ServiceId,
+    pub rights: Rights,
+    pub parent: u64,
+    pub parent_resource: u64,
+}
+
+/// A done open-with lookup: its ticket and, when the storage service served it with a file's
+/// record, that record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DoneHandOver {
+    pub ticket: HandOverTicket,
+    pub file: Option<FolderRecord>,
 }
 
 /// A done pick: its ticket and, when the storage service served it with a file's record, the
@@ -175,6 +198,7 @@ impl ObjectRequestSlot {
             kernel_load: false,
             abandoned: false,
             pick: None,
+            hand_over: None,
             app_reported: false,
         }
     }
@@ -377,6 +401,35 @@ impl ObjectRequestQueue {
             .filter(|record| !record.is_folder() && directory::is_tree_id(record.id))
             .map(|record| record.id);
         Some(DonePick { ticket, file })
+    }
+
+    /// Marks `request_id` as an open-with lookup (#459).
+    pub fn set_hand_over(&mut self, request_id: u64, ticket: HandOverTicket) {
+        if let Some(slot) = self
+            .slots
+            .iter_mut()
+            .find(|slot| slot.request_id == request_id)
+        {
+            slot.hand_over = Some(ticket);
+        }
+    }
+
+    /// `client`'s done open-with lookup `request_id` (#459), read before the poll frees the
+    /// slot. The file is the record when the storage service served the request (so the
+    /// object is inside the folder of the capability it came through) and the record is a
+    /// file's, with a store id and a name.
+    pub fn done_hand_over(&self, client: HolderId, request_id: u64) -> Option<DoneHandOver> {
+        let slot = self.slots.iter().find(|slot| {
+            slot.request_id == request_id && slot.client == client && slot.state == SlotState::Done
+        })?;
+        let ticket = slot.hand_over?;
+        let file = (slot.status == 0 && slot.len >= FOLDER_RECORD_BYTES)
+            .then(|| FolderRecord::decode(&slot.payload[..FOLDER_RECORD_BYTES]))
+            .flatten()
+            .filter(|record| {
+                !record.is_folder() && directory::is_tree_id(record.id) && !record.name().is_empty()
+            });
+        Some(DoneHandOver { ticket, file })
     }
 
     /// Whether the storage service may record a `mode` access of `object` for the in-service
@@ -891,21 +944,56 @@ pub(crate) fn mint_picked_in<const N: usize>(
     ticket: PickTicket,
     file: u64,
 ) -> Result<CapabilityHandle, CapabilityError> {
-    if !directory::is_tree_id(file) || file == ticket.parent_resource {
+    mint_file_child_in(
+        table,
+        FileChild {
+            giver: picker,
+            receiver: requester,
+            parent: ticket.parent,
+            parent_resource: ticket.parent_resource,
+            file,
+            wanted: pick_rights(ticket.mode),
+        },
+    )
+}
+
+/// One file handed from `giver`'s folder capability to `receiver` (#458, #459).
+struct FileChild {
+    giver: HolderId,
+    receiver: HolderId,
+    /// The giver's folder capability (raw handle) and the folder it must name.
+    parent: u64,
+    parent_resource: u64,
+    file: u64,
+    /// The rights to give; `None` refuses with `InvalidRights`.
+    wanted: Option<Rights>,
+}
+
+/// Installs `child.receiver`'s capability on the file `child.file`: a child of the giver's
+/// folder capability `child.parent`, which must still be the giver's, still carry `READ |
+/// DIRECTORY` and still name the folder `child.parent_resource`. The rights are exactly
+/// `child.wanted`, which the parent must hold: a parent that lacks one mints nothing
+/// (`MissingRight`), so a giver never hands out more than it holds. The receiver's quota and
+/// the delegation depth bound it like any child, and revoking the parent revokes it.
+fn mint_file_child_in<const N: usize>(
+    table: &mut CapabilityTable<N>,
+    child: FileChild,
+) -> Result<CapabilityHandle, CapabilityError> {
+    if !directory::is_tree_id(child.file) || child.file == child.parent_resource {
         return Err(CapabilityError::WrongResource);
     }
-    if requester == picker || requester == HolderId::KERNEL {
+    if child.receiver == child.giver || child.receiver == HolderId::KERNEL {
         return Err(CapabilityError::UnauthorizedHolder);
     }
-    let wanted = pick_rights(ticket.mode).ok_or(CapabilityError::InvalidRights)?;
-    let parent_handle = CapabilityHandle::decode(ticket.parent)?;
+    let wanted = child.wanted.ok_or(CapabilityError::InvalidRights)?;
+    let parent_handle = CapabilityHandle::decode(child.parent)?;
     let parent = table.authorize_class(
-        picker,
+        child.giver,
         parent_handle,
         ResourceClass::PersistentObject,
         Rights::READ.union(Rights::DIRECTORY),
     )?;
-    if parent.resource.id != ticket.parent_resource
+    if parent.resource.id != child.parent_resource
         || !directory::is_folder_directory(parent.resource.id)
     {
         return Err(CapabilityError::WrongResource);
@@ -917,12 +1005,50 @@ pub(crate) fn mint_picked_in<const N: usize>(
     let provenance = Provenance::child_of(parent_handle, &parent.provenance)?;
     table.install(CapabilityRecord {
         state: CapabilityState::Live,
-        holder: requester,
-        resource: ResourceRef::object(file),
+        holder: child.receiver,
+        resource: ResourceRef::object(child.file),
         rights,
         provenance,
         generation: 0,
     })
+}
+
+/// Installs `receiver`'s capability on the file `staged` names (#459): a child of the
+/// requester's folder capability the hand-over was staged through, with exactly the staged
+/// rights (`READ` or `READ | WRITE`), which that capability must still hold, and never
+/// `DIRECTORY`, `DELEGATE` or `INSPECT`. The receiver may not be the requester.
+pub(crate) fn mint_handed_over_in<const N: usize>(
+    table: &mut CapabilityTable<N>,
+    staged: &crate::service::handover::Staged,
+    receiver: HolderId,
+) -> Result<CapabilityHandle, CapabilityError> {
+    use crate::service::handover::is_hand_over_rights;
+    mint_file_child_in(
+        table,
+        FileChild {
+            giver: staged.requester,
+            receiver,
+            parent: staged.parent,
+            parent_resource: staged.parent_resource,
+            file: staged.file,
+            wanted: is_hand_over_rights(staged.rights).then_some(staged.rights),
+        },
+    )
+}
+
+/// The receiver's privacy-ledger record of a hand-over (#459): a read of the file, charged to
+/// the receiving instance and its app, under the requester's folder.
+pub(crate) fn record_hand_over_access(
+    receiver: HolderId,
+    staged: &crate::service::handover::Staged,
+) {
+    let facts = AccessFacts {
+        client: receiver,
+        app: crate::service::net_app::app_of_live(receiver.0),
+        directory: staged.parent_resource,
+    };
+    super::audit::record(file_access_event(facts, staged.file, FileAccess::Read, 1));
+    log_grant(receiver, staged.file, staged.rights);
 }
 
 /// The folder directory a file handle's requests go through (#458): a capability on a store
@@ -1661,6 +1787,7 @@ pub(crate) fn handle_syscall(frame: &mut SyscallContext) {
         OBJECT_SUBOP_CLAIM_BOOTSTRAP_GRANT => handle_claim_bootstrap_grant(frame),
         OBJECT_SUBOP_RECORD_ACCESS => handle_record_access(frame),
         OBJECT_SUBOP_PICK => handle_pick(frame),
+        OBJECT_SUBOP_HAND_OVER => handle_hand_over(frame),
         apps::OBJECT_SUBOP_RECORD_APP => handle_record_app(frame),
         _ => frame.rax = SYSCALL_ENOSYS,
     }
@@ -1938,6 +2065,168 @@ fn handle_pick(frame: &mut SyscallContext) {
     }
 }
 
+/// `OBJECT_SUBOP_HAND_OVER` (#459): the requester stages an open-with. The caller is checked
+/// first, before any argument: only the live instance of a row holding `Grant::OpenWith` (the
+/// native shells and the file picker). Then the arguments: a `LOOKUP` with a name and no
+/// buffer, a row that takes a hand-over (`r8`), a mode (`r9`). Then the lookup is authorised
+/// through the caller's capability as any folder op is, which must be a folder directory's
+/// capability holding the chosen rights, and queued unledgered: the hand-over writes the one
+/// ledger record, the receiver's. The poll stages it ([`handle_poll`]).
+fn handle_hand_over(frame: &mut SyscallContext) {
+    use crate::service::handover::{accepts_hand_over, may_hand_over, mode_rights};
+    use clean_slate_native_abi::handover::HandOverMode;
+    let raw_handle = frame.rsi;
+    let holder = match current_holder() {
+        Ok(holder) => holder,
+        Err(_) => {
+            frame.rax = SYSCALL_EACCES;
+            return;
+        }
+    };
+    if !may_hand_over(holder) {
+        log_deny(holder, 0, OBJECT_OP_LOOKUP, CapabilityError::MissingRight);
+        super::audit::record(
+            AuditEvent::new(
+                AuditKind::Delegate,
+                holder,
+                ResourceRef::object(0),
+                Rights::empty(),
+            )
+            .with_result(Err(CapabilityError::MissingRight)),
+        );
+        frame.rax = SYSCALL_EACCES;
+        return;
+    }
+    if frame.r10 != OBJECT_SUBMIT_AT_BYTES as u64
+        || validate_user_pointer_range(frame.rdx, frame.r10).is_err()
+    {
+        frame.rax = SYSCALL_EINVAL;
+        return;
+    }
+    let target = match u32::try_from(frame.r8) {
+        Ok(id) if accepts_hand_over(clean_slate_service_lifecycle::ServiceId(id)) => {
+            clean_slate_service_lifecycle::ServiceId(id)
+        }
+        _ => {
+            frame.rax = SYSCALL_EINVAL;
+            return;
+        }
+    };
+    let Some(mode) = HandOverMode::from_u64(frame.r9) else {
+        frame.rax = SYSCALL_EINVAL;
+        return;
+    };
+    let mut descriptor = [0u8; OBJECT_SUBMIT_AT_BYTES];
+    if copy_from_user(&mut descriptor, frame.rdx).is_err() {
+        frame.rax = SYSCALL_EINVAL;
+        return;
+    }
+    let submit = match ObjectSubmitAt::decode(&descriptor) {
+        Ok(submit) if submit.op == OBJECT_OP_LOOKUP && submit.buffer == 0 => submit,
+        _ => {
+            frame.rax = SYSCALL_EINVAL;
+            return;
+        }
+    };
+    let payload_len = submit.payload_len();
+    if payload_len == 0 || validate_user_pointer_range(submit.data, submit.len).is_err() {
+        frame.rax = SYSCALL_EINVAL;
+        return;
+    }
+    let rights = mode_rights(mode);
+    let (epoch, directory, unledgered) =
+        match authorize_object_op(raw_handle, submit.object_id, submit.op, 0) {
+            Ok(authorized) => authorized,
+            Err(error) => {
+                log_deny(holder, submit.object_id, submit.op, error);
+                frame.rax = error.syscall_status();
+                return;
+            }
+        };
+    // The chosen rights must be the capability's own, and it must name a folder of the
+    // person's files: a names-only capability holds no `READ`.
+    let holds = with_capability_space(|table| {
+        CapabilityHandle::decode(raw_handle)
+            .and_then(|handle| table.record(handle))
+            .is_ok_and(|record| record.holder == holder && record.rights.contains(rights))
+    });
+    if unledgered || !holds || !directory::is_folder_directory(directory) {
+        log_deny(
+            holder,
+            submit.object_id,
+            submit.op,
+            CapabilityError::MissingRight,
+        );
+        frame.rax = SYSCALL_EACCES;
+        return;
+    }
+    let mut payload = [0u8; OBJECT_MAX_PAYLOAD_BYTES];
+    if copy_from_user(&mut payload[..payload_len], submit.data).is_err() {
+        frame.rax = SYSCALL_EINVAL;
+        return;
+    }
+    match queue_mut().submit_native_at(
+        holder,
+        submit.op,
+        submit.object_id,
+        epoch,
+        0,
+        &payload[..payload_len],
+    ) {
+        Ok(request_id) => {
+            set_request_origin(request_id, holder, directory);
+            queue_mut().set_unledgered(request_id);
+            queue_mut().set_hand_over(
+                request_id,
+                HandOverTicket {
+                    target,
+                    rights,
+                    parent: raw_handle,
+                    parent_resource: directory,
+                },
+            );
+            frame.rax = request_id;
+        }
+        Err(error) => frame.rax = error.syscall_status(),
+    }
+}
+
+/// A served open-with lookup polled by its requester `holder` (#459): stages the hand-over of
+/// the file the record names. Returns the poll's answer: `written` once staged, else the
+/// refusal's status.
+fn stage_hand_over(
+    holder: HolderId,
+    ticket: HandOverTicket,
+    file: &FolderRecord,
+    written: u64,
+) -> u64 {
+    use clean_slate_native_abi::handover::HANDED_OVER_NAME_MAX;
+    let source = file.name();
+    let Some(requester_generation) = crate::service::handover::live_generation(holder) else {
+        return SYSCALL_EACCES;
+    };
+    if source.is_empty() || source.len() > HANDED_OVER_NAME_MAX {
+        return SYSCALL_EINVAL;
+    }
+    let mut name = [0u8; HANDED_OVER_NAME_MAX];
+    name[..source.len()].copy_from_slice(source);
+    let staged = crate::service::handover::Staged {
+        requester: holder,
+        requester_generation,
+        target: ticket.target,
+        rights: ticket.rights,
+        parent: ticket.parent,
+        parent_resource: ticket.parent_resource,
+        file: file.id,
+        name,
+        name_len: source.len() as u8,
+    };
+    match crate::service::handover::stage_polled(holder, staged) {
+        Ok(()) => written,
+        Err(status) => status,
+    }
+}
+
 /// Queues a `SUBMIT_AT` whose bytes move through the caller's shared buffer: the buffer must
 /// give the right the transfer needs (`READ` to write the object from it, `WRITE` to read
 /// the object into it) over the whole range, and stays pinned until the request completes.
@@ -2018,6 +2307,8 @@ fn handle_poll(frame: &mut SyscallContext) {
     // #458: a done pick polls as the requester's new handle, the file's record in the output;
     // one that found no file (or whose output could not be written) leaves the session open.
     let picked = queue_mut().done_pick(holder, request_id);
+    // #459: a done open-with lookup stages the hand-over, the file's record in the output.
+    let handed = queue_mut().done_hand_over(holder, request_id);
     match queue_mut().poll(holder, request_id, out) {
         Ok(OBJECT_STATUS_PENDING) => {
             if deadline_passed(deadline_ns, monotonic_ns) {
@@ -2030,6 +2321,13 @@ fn handle_poll(frame: &mut SyscallContext) {
             let copied = &out[..(written as usize).min(out.len())];
             frame.rax = if copied.is_empty() || copy_to_user(frame.r10, copied).is_ok() {
                 match (opened, picked) {
+                    (None, None) if handed.is_some() => match handed {
+                        Some(DoneHandOver {
+                            ticket,
+                            file: Some(file),
+                        }) => stage_hand_over(holder, ticket, &file, written),
+                        _ => SYSCALL_EINVAL,
+                    },
                     (Some(opened), _) => mint_folder(holder, opened),
                     (
                         None,
@@ -5109,6 +5407,262 @@ mod tests {
             .revoke(CapabilityHandle::decode(home).unwrap())
             .unwrap();
         assert_eq!(file_handle_directory(&table, &record), None);
+    }
+
+    // ---- #459 open-with: the hand-over's grant -------------------------------------------
+
+    const SHELL: HolderId = HolderId(40);
+    const DOCS: HolderId = HolderId(41);
+    const STRANGER: HolderId = HolderId(42);
+
+    fn staged(parent: u64, rights: Rights) -> crate::service::handover::Staged {
+        let mut name = [0u8; clean_slate_native_abi::handover::HANDED_OVER_NAME_MAX];
+        name[..8].copy_from_slice(b"note.txt");
+        crate::service::handover::Staged {
+            requester: SHELL,
+            requester_generation: 1,
+            target: clean_slate_service_fixtures::DOCUMENTS_SERVICE_ID,
+            rights,
+            parent,
+            parent_resource: HOME,
+            file: NOTE,
+            name,
+            name_len: 8,
+        }
+    }
+
+    /// #459: the receiver gets exactly the staged rights on the one file, as a child of the
+    /// requester's home capability: never `DIRECTORY`, `DELEGATE` or `INSPECT`, never more
+    /// than that capability holds, and only for another process.
+    #[test]
+    fn a_hand_over_mints_the_receiver_one_file_with_the_chosen_rights() {
+        let rwd = Rights::READ.union(Rights::WRITE).union(Rights::DIRECTORY);
+        let mut table = CapabilityTable::<32>::new();
+        let home = grant_folder(&mut table, SHELL, HOME, rwd);
+        for rights in [Rights::READ, Rights::READ.union(Rights::WRITE)] {
+            let child = mint_handed_over_in(&mut table, &staged(home, rights), DOCS).unwrap();
+            let record = table.record(child).unwrap();
+            assert_eq!(record.holder, DOCS);
+            assert_eq!(record.resource, ResourceRef::object(NOTE));
+            assert_eq!(record.rights, rights);
+            assert_eq!(
+                record.provenance.parent,
+                Some(CapabilityHandle::decode(home).unwrap())
+            );
+            assert_eq!(file_handle_directory(&table, &record), Some(HOME));
+        }
+        // Rights a hand-over never gives, even when the parent holds them.
+        let all = rwd.union(Rights::DELEGATE).union(Rights::INSPECT);
+        let wide = grant_folder(&mut table, SHELL, HOME, all);
+        for rights in [
+            Rights::WRITE,
+            Rights::empty(),
+            Rights::READ.union(Rights::DIRECTORY),
+            Rights::READ.union(Rights::DELEGATE),
+            Rights::READ.union(Rights::INSPECT),
+        ] {
+            assert_eq!(
+                mint_handed_over_in(&mut table, &staged(wide, rights), DOCS),
+                Err(CapabilityError::InvalidRights),
+                "{rights:?}"
+            );
+        }
+        // A requester holding read only cannot hand out write.
+        let read_only = grant_folder(
+            &mut table,
+            SHELL,
+            HOME,
+            Rights::READ.union(Rights::DIRECTORY),
+        );
+        assert_eq!(
+            mint_handed_over_in(
+                &mut table,
+                &staged(read_only, Rights::READ.union(Rights::WRITE)),
+                DOCS
+            ),
+            Err(CapabilityError::MissingRight)
+        );
+        // Not to the requester itself, nor to the kernel.
+        for receiver in [SHELL, HolderId::KERNEL] {
+            assert_eq!(
+                mint_handed_over_in(&mut table, &staged(home, Rights::READ), receiver),
+                Err(CapabilityError::UnauthorizedHolder)
+            );
+        }
+    }
+
+    /// #459: a receiver whose capability slots are full (its allowance is set only after its
+    /// launch page is written, so the mint counts against the default quota) is minted
+    /// nothing: the mint is refused and the launch fails with it.
+    #[test]
+    fn a_hand_over_to_a_receiver_with_no_free_slot_mints_nothing() {
+        let rwd = Rights::READ.union(Rights::WRITE).union(Rights::DIRECTORY);
+        let mut table = CapabilityTable::<32>::with_holder_quota(2);
+        let home = grant_folder(&mut table, SHELL, HOME, rwd);
+        grant_folder(&mut table, DOCS, HOME, rwd);
+        grant_folder(&mut table, DOCS, directory::DOCUMENTS_DIRECTORY_ID, rwd);
+        let before = table.live_count();
+        assert_eq!(
+            mint_handed_over_in(&mut table, &staged(home, Rights::READ), DOCS),
+            Err(CapabilityError::QuotaExceeded)
+        );
+        assert_eq!(table.live_count(), before);
+    }
+
+    /// #459: the mint goes through the requester's own capability only: another holder's
+    /// handle, a capability on another folder, a names-only one, a revoked one (the requester
+    /// exited) or a folder for a file mint nothing.
+    #[test]
+    fn a_hand_over_is_refused_outside_the_requesters_own_folder_capability() {
+        let rwd = Rights::READ.union(Rights::WRITE).union(Rights::DIRECTORY);
+        let mut table = CapabilityTable::<32>::new();
+        let home = grant_folder(&mut table, SHELL, HOME, rwd);
+        // The stranger's own home capability, named as if it were the shell's.
+        let strangers = grant_folder(&mut table, STRANGER, HOME, rwd);
+        assert!(mint_handed_over_in(&mut table, &staged(strangers, Rights::READ), DOCS).is_err());
+        // A capability on Documents named as home's.
+        let documents = grant_folder(&mut table, SHELL, directory::DOCUMENTS_DIRECTORY_ID, rwd);
+        assert_eq!(
+            mint_handed_over_in(&mut table, &staged(documents, Rights::READ), DOCS),
+            Err(CapabilityError::WrongResource)
+        );
+        // Names only: no `READ`.
+        let names = grant_folder(
+            &mut table,
+            SHELL,
+            HOME,
+            Rights::INSPECT.union(Rights::DIRECTORY),
+        );
+        assert!(mint_handed_over_in(&mut table, &staged(names, Rights::READ), DOCS).is_err());
+        // The folder itself, or an id that is no store file.
+        for file in [HOME, 0x004E_0001, u64::MAX] {
+            let mut bad = staged(home, Rights::READ);
+            bad.file = file;
+            assert_eq!(
+                mint_handed_over_in(&mut table, &bad, DOCS),
+                Err(CapabilityError::WrongResource),
+                "{file:#x}"
+            );
+        }
+        table
+            .revoke(CapabilityHandle::decode(home).unwrap())
+            .unwrap();
+        assert!(mint_handed_over_in(&mut table, &staged(home, Rights::READ), DOCS).is_err());
+    }
+
+    /// #459: the handed-over file reaches its file and nothing else; no other holder can use
+    /// the handle, so an app that was not handed the file cannot obtain it by naming the
+    /// handle or the id; and it ends with the requester's capability.
+    #[test]
+    fn a_handed_over_file_reaches_only_its_file_and_only_for_its_receiver() {
+        let rwd = Rights::READ.union(Rights::WRITE).union(Rights::DIRECTORY);
+        let mut table = CapabilityTable::<32>::new();
+        let home = grant_folder(&mut table, SHELL, HOME, rwd);
+        let child = mint_handed_over_in(
+            &mut table,
+            &staged(home, Rights::READ.union(Rights::WRITE)),
+            DOCS,
+        )
+        .unwrap();
+        let record = table.record(child).unwrap();
+        assert_eq!(object_epoch(record.resource, record.rights, NOTE), Ok(0));
+        for other in [NOTE + 1, NOTE - 1, HOME, directory::DOCUMENTS_DIRECTORY_ID] {
+            assert_eq!(
+                object_epoch(record.resource, record.rights, other),
+                Err(CapabilityError::WrongResource),
+                "{other:#x}"
+            );
+        }
+        // Every folder op needs `DIRECTORY`, which the handle lacks.
+        for op in [
+            OBJECT_OP_LIST,
+            OBJECT_OP_LOOKUP,
+            OBJECT_OP_CREATE_FILE,
+            OBJECT_OP_REMOVE,
+            OBJECT_OP_RENAME,
+            OBJECT_OP_OPEN_FOLDER,
+        ] {
+            let required = object_op_rights(op).unwrap();
+            assert!(!record.rights.contains(required), "op {op}");
+        }
+        assert_eq!(
+            object_op_reach(&table, &record, OBJECT_OP_DELETE, NOTE, 0).map(|_| ()),
+            Err((CapabilityError::MissingRight, OBJECT_NO_DIRECTORY))
+        );
+        // The stranger presenting the receiver's handle.
+        assert_eq!(
+            table.authorize_class(
+                STRANGER,
+                child,
+                ResourceClass::PersistentObject,
+                Rights::READ
+            ),
+            Err(CapabilityError::UnauthorizedHolder)
+        );
+        // Revoking the requester's home capability (the shell exiting) ends its reach: it
+        // names no folder, so every request through it is refused.
+        table
+            .revoke(CapabilityHandle::decode(home).unwrap())
+            .unwrap();
+        assert_eq!(file_handle_directory(&table, &record), None);
+        assert_eq!(
+            object_op_reach(&table, &record, OBJECT_OP_READ_AT, NOTE, 0).map(|_| ()),
+            Err((CapabilityError::WrongResource, OBJECT_NO_DIRECTORY))
+        );
+    }
+
+    /// #459: the kernel reads a done open-with lookup before the poll frees it: the ticket,
+    /// and the record only for a served lookup of a store file, polled by its own client.
+    #[test]
+    fn a_done_hand_over_names_its_file_only_when_served_with_one() {
+        use clean_slate_native_abi::object::FolderEntryKind;
+        let ticket = HandOverTicket {
+            target: clean_slate_service_fixtures::DOCUMENTS_SERVICE_ID,
+            rights: Rights::READ,
+            parent: 0x77,
+            parent_resource: HOME,
+        };
+        let complete = |status: u64, record: Option<FolderRecord>| {
+            let mut queue = ObjectRequestQueue::new();
+            let request = queue
+                .submit_native_at(SHELL, OBJECT_OP_LOOKUP, HOME, 0, 0, b"note.txt")
+                .unwrap();
+            queue.set_hand_over(request, ticket);
+            queue.set_unledgered(request);
+            queue.service_next().unwrap();
+            assert_eq!(queue.done_hand_over(SHELL, request), None, "not done yet");
+            assert_eq!(
+                queue.access_facts(request, NOTE, FileAccess::Read),
+                None,
+                "the storage service records nothing of the lookup"
+            );
+            let bytes = record.map_or([0u8; FOLDER_RECORD_BYTES], |record| record.encode());
+            queue.service_complete(request, status, &bytes).unwrap();
+            assert_eq!(
+                queue.done_hand_over(DOCS, request),
+                None,
+                "only the client's"
+            );
+            assert_eq!(queue.done_pick(SHELL, request), None, "not a pick");
+            queue.done_hand_over(SHELL, request).map(|done| {
+                assert_eq!(done.ticket, ticket);
+                done.file.map(|file| file.id)
+            })
+        };
+        let file = |id| FolderRecord::new(id, 5, 0, FolderEntryKind::File, b"note.txt");
+        assert_eq!(complete(0, Some(file(NOTE))), Some(Some(NOTE)));
+        let folder = FolderRecord::new(NOTE, 5, 0, FolderEntryKind::Folder, b"note.txt");
+        for (status, record) in [
+            (0, Some(folder)),
+            (0, Some(file(0x004E_0001))),
+            (
+                clean_slate_service_fixtures::OBJECT_STATUS_NOT_FOUND,
+                Some(file(NOTE)),
+            ),
+            (0, None),
+        ] {
+            assert_eq!(complete(status, record), Some(None), "{status} {record:?}");
+        }
     }
 
     /// #458: the kernel reads a done pick before the poll frees it: the ticket, and the file

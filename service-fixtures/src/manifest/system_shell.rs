@@ -18,7 +18,8 @@ pub const NATIVE_SHELL_MEMORY_PAGES: u64 = 768;
 /// client under the serial shell's network policy, the launcher (`apps`, `start`) and the
 /// resource snapshot (`ps`, `mem`), and it starts programs from the kernel's table (#389).
 /// `ledger` reads the privacy ledger (#411) with `Grant::LedgerReader`. `app install`, `app
-/// list` and `app remove` work in the apps folder (#447) with `Grant::AppInstaller`.
+/// list` and `app remove` work in the apps folder (#447) with `Grant::AppInstaller`. `open`
+/// starts an app with one home file handed to it (#459) with `Grant::OpenWith`.
 pub const SYSTEM_SHELL_SPEC: ServiceSpec = ServiceSpec {
     id: SYSTEM_SHELL_SERVICE_ID,
     image: ServiceImage::NativeShell,
@@ -33,6 +34,7 @@ pub const SYSTEM_SHELL_SPEC: ServiceSpec = ServiceSpec {
         Grant::HomeDirectory,
         Grant::LedgerReader,
         Grant::AppInstaller,
+        Grant::OpenWith,
     ],
     restart: SHELL_RESTART,
     depends_on: &[STORAGE_SERVICE_ID, CONSOLE_SERVICE_ID],

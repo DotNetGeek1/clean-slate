@@ -374,6 +374,11 @@ pub enum ManifestError {
     SettingsReaderWithDirectory {
         row: usize,
     },
+    /// #459: `Grant::OpenWith` without `Grant::HomeDirectory` and `Grant::LauncherClient`
+    /// before it: the folder the handed-over file comes from, and the start it rides on.
+    OpenWithWithoutHomeAndLauncher {
+        row: usize,
+    },
 }
 
 /// Allowances within the table's total also fit the table's allowance entries, since each is
@@ -472,6 +477,12 @@ pub const fn validate_manifest(manifest: &[ServiceSpec]) -> Result<(), ManifestE
                 && !grants_before(spec.grants, grant, Grant::LauncherClient)
             {
                 return Err(ManifestError::LauncherPowerWithoutClient { row });
+            }
+            if matches!(spec.grants[grant], Grant::OpenWith)
+                && !(grants_before(spec.grants, grant, Grant::HomeDirectory)
+                    && grants_before(spec.grants, grant, Grant::LauncherClient))
+            {
+                return Err(ManifestError::OpenWithWithoutHomeAndLauncher { row });
             }
             if matches!(spec.grants[grant], Grant::GraphicsSettings)
                 && !grants_before(spec.grants, grant, Grant::GraphicsAppRole)
@@ -624,12 +635,22 @@ pub(super) const fn grant_supported_by_image(grant: Grant, image: ServiceImage) 
         }
         Grant::GraphicsShellRole => matches!(image, ServiceImage::DesktopShell),
         // The rail, and the native shell's `apps` and `start` (#391).
-        Grant::LauncherClient | Grant::LauncherPower => {
+        Grant::LauncherPower => {
             matches!(
                 image,
                 ServiceImage::DesktopShell | ServiceImage::NativeShell
             )
         }
+        // #459: and the file picker's open-with, which starts the app it hands a file to.
+        Grant::LauncherClient => {
+            matches!(
+                image,
+                ServiceImage::DesktopShell | ServiceImage::NativeShell | ServiceImage::FilePicker
+            )
+        }
+        // #459: the two places a person chooses a file to open: the native shell's `open` and
+        // the file picker's window.
+        Grant::OpenWith => matches!(image, ServiceImage::NativeShell | ServiceImage::FilePicker),
         Grant::GraphicsAppRole => {
             matches!(
                 image,
