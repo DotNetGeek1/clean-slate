@@ -394,6 +394,20 @@ pub(crate) fn pick_scheduler_slot_for_relaunch() -> Result<(usize, u64), &'stati
     feature = "m2-double-fault-self-test",
     feature = "m2-timer-self-test"
 )))]
+/// [`launch_linux_process_with_authority`] with full authority, looking the network service's
+/// generation up through the lifecycle controller, so never from inside a controller method
+/// (#576). Only the M9 Linux self-tests use it.
+#[cfg_attr(
+    not(any(
+        feature = "m9-linux-exec-self-test",
+        feature = "m9-linux-fs-self-test",
+        feature = "m9-linux-proc-self-test",
+        feature = "m9-linux-runtime-self-test",
+        feature = "m9-linux-socket-self-test",
+        feature = "m9-linux-trace-self-test"
+    )),
+    allow(dead_code)
+)]
 pub(crate) fn launch_linux_process_from_spec(
     allocator: &mut PageAllocator,
     kernel_stack_top: u64,
@@ -406,6 +420,7 @@ pub(crate) fn launch_linux_process_from_spec(
         scheduler_slot,
         spec,
         LinuxLaunchAuthority::FULL,
+        crate::service::instance_generation::live_network_service_generation,
     )
 }
 
@@ -441,12 +456,20 @@ impl LinuxLaunchAuthority {
     feature = "m2-double-fault-self-test",
     feature = "m2-timer-self-test"
 )))]
+///
+/// `network_generation` gives the network service's authoritative generation, which network
+/// authority (`authority.network`, in a build with the Linux socket layer) is bound to; the
+/// grant fails without one. It is called only for that grant, so a launch without network
+/// authority, or in a build without the socket layer, never asks. A launch from inside the
+/// lifecycle controller passes the controller's own value: the grant must not take the
+/// controller again (#576).
 pub(crate) fn launch_linux_process_with_authority(
     allocator: &mut PageAllocator,
     kernel_stack_top: u64,
     scheduler_slot: usize,
     spec: &LinuxExecSpec<'_>,
     authority: LinuxLaunchAuthority,
+    network_generation: impl FnOnce() -> Option<InstanceGeneration>,
 ) -> Result<LaunchedLinuxProcess, LinuxImageError> {
     let prepared = prepare_linux_image(allocator, spec)?;
     let page_table_frames = prepared.page_table_frames;
@@ -473,10 +496,14 @@ pub(crate) fn launch_linux_process_with_authority(
     .map_err(|_| LinuxImageError::Registry("linux launch: brk init failed"))?;
     if authority.network {
         #[cfg(clean_slate_linux_socket)]
-        crate::process::linux_socket::grant_linux_network_capabilities(launched.pid).map_err(
-            |_| LinuxImageError::Registry("linux launch: network capability grant failed"),
-        )?;
+        crate::process::linux_socket::grant_linux_network_capabilities(
+            launched.pid,
+            network_generation(),
+        )
+        .map_err(|_| LinuxImageError::Registry("linux launch: network capability grant failed"))?;
     }
+    #[cfg(not(clean_slate_linux_socket))]
+    let _ = network_generation;
     if authority.tmp_objects {
         #[cfg(clean_slate_linux_rootfs)]
         crate::process::linux_fs::grant_linux_tmp_object_capabilities(launched.pid).map_err(

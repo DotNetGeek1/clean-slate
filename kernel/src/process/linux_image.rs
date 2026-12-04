@@ -1397,13 +1397,17 @@ pub(crate) fn launch_linux_process(
     kernel_stack_top: u64,
     scheduler_slot: usize,
     elf_bytes: &[u8],
+    network_generation: impl FnOnce() -> Option<clean_slate_service_lifecycle::InstanceGeneration>,
 ) -> Result<LaunchedLinuxProcess, LinuxImageError> {
+    use crate::process::linux_exec::{launch_linux_process_with_authority, LinuxLaunchAuthority};
     let spec = crate::process::linux_exec::m8_hello_exec_spec(elf_bytes);
-    crate::process::linux_exec::launch_linux_process_from_spec(
+    launch_linux_process_with_authority(
         allocator,
         kernel_stack_top,
         scheduler_slot,
         &spec,
+        LinuxLaunchAuthority::FULL,
+        network_generation,
     )
 }
 
