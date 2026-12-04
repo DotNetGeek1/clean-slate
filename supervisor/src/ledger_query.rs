@@ -3,8 +3,9 @@
 //! [`answer`] turns one request frame into the page of row frames and the page end that the
 //! audit service posts back. File names are looked up at query time ([`FolderNames`]): the
 //! storage service records store ids only (#509), which a rename or a move keeps, so a file
-//! renamed since shows its current name, and one no longer in home is shown by its id with
-//! the gone flag.
+//! renamed since shows its current name. One no longer in home has the gone flag, with the
+//! name and folder the index last found it under (#573, [`crate::ledger::KnownName`]), or its
+//! id when the index never learned one.
 
 use clean_slate_native_abi::apps::APPS_DIRECTORY_ID;
 use clean_slate_native_abi::directory::{
@@ -13,7 +14,7 @@ use clean_slate_native_abi::directory::{
 use clean_slate_native_abi::ledger::{
     LedgerQuery, LedgerRequest, LedgerRow, LedgerStatus, PageEnd, ProgramRow, Seen,
     LEDGER_FILE_NAME_BYTES, LEDGER_FLAG_APPS, LEDGER_FLAG_DOCUMENTS, LEDGER_FLAG_GONE,
-    LEDGER_FLAG_NAME_UNREAD, LEDGER_PAGE_ROWS,
+    LEDGER_FLAG_NAME_CUT, LEDGER_FLAG_NAME_UNREAD, LEDGER_PAGE_ROWS,
 };
 use clean_slate_native_abi::object::FolderRecord;
 use clean_slate_native_abi::port::PORT_FRAME_BYTES;
@@ -25,12 +26,13 @@ type Frame = [u8; PORT_FRAME_BYTES];
 /// A file's name as the home folder holds it now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileName {
-    /// Its current name (cut to [`LEDGER_FILE_NAME_BYTES`]), and whether it is in the
-    /// `Documents/` folder.
+    /// Its current name (cut at a character boundary to [`LEDGER_FILE_NAME_BYTES`], `cut`
+    /// then set), and whether it is in the `Documents/` folder.
     Named {
         name: [u8; LEDGER_FILE_NAME_BYTES],
         len: u8,
         documents: bool,
+        cut: bool,
     },
     /// Home has no such file now.
     Gone { documents: bool },
@@ -40,6 +42,7 @@ pub enum FileName {
     Apps {
         name: [u8; LEDGER_FILE_NAME_BYTES],
         len: u8,
+        cut: bool,
     },
     /// #561: the apps folder has no such file now.
     AppsGone,
@@ -48,12 +51,24 @@ pub enum FileName {
 impl FileName {
     fn named(name: &[u8], documents: bool) -> Self {
         let mut bytes = [0u8; LEDGER_FILE_NAME_BYTES];
-        let len = name.len().min(LEDGER_FILE_NAME_BYTES);
+        let len = crate::ledger::fitting_len(name);
         bytes[..len].copy_from_slice(&name[..len]);
         Self::Named {
             name: bytes,
             len: len as u8,
             documents,
+            cut: len < name.len(),
+        }
+    }
+
+    fn in_apps(name: &[u8]) -> Self {
+        let mut bytes = [0u8; LEDGER_FILE_NAME_BYTES];
+        let len = crate::ledger::fitting_len(name);
+        bytes[..len].copy_from_slice(&name[..len]);
+        Self::Apps {
+            name: bytes,
+            len: len as u8,
+            cut: len < name.len(),
         }
     }
 }
@@ -68,6 +83,13 @@ pub trait FileNames {
     fn name_in(&mut self, object: u64, directory: u64) -> FileName {
         let _ = directory;
         self.name_of(object)
+    }
+
+    /// #573: calls `visit` on every child of folder `root` (a fixed folder's id) and of the
+    /// folders in it; false when it could not list them all. By default nothing is walked.
+    fn walk(&mut self, root: u64, visit: &mut dyn FnMut(&FolderRecord)) -> bool {
+        let _ = (root, visit);
+        false
     }
 }
 
@@ -125,6 +147,33 @@ impl<L: FnMut(u64, &mut dyn FnMut(&FolderRecord) -> bool) -> bool> FileNames for
         found.unwrap_or(FileName::Gone { documents: false })
     }
 
+    /// #573: depth first from `root`, through the same `list`. False when a folder could not
+    /// be listed, or the tree is wider than [`FOLDERS_PENDING`] folders waiting at once.
+    fn walk(&mut self, root: u64, visit: &mut dyn FnMut(&FolderRecord)) -> bool {
+        let mut pending = [0u64; FOLDERS_PENDING];
+        pending[0] = root;
+        let mut count = 1;
+        let mut whole = true;
+        while count > 0 {
+            count -= 1;
+            let folder = pending[count];
+            let listed = (self.list)(folder, &mut |child: &FolderRecord| {
+                visit(child);
+                if child.is_folder() {
+                    if count < FOLDERS_PENDING {
+                        pending[count] = child.id;
+                        count += 1;
+                    } else {
+                        whole = false;
+                    }
+                }
+                true
+            });
+            whole &= listed;
+        }
+        whole
+    }
+
     /// #561: a file of the apps folder is looked up there, by listing it (a flat folder).
     fn name_in(&mut self, object: u64, directory: u64) -> FileName {
         if directory != APPS_DIRECTORY_ID {
@@ -134,6 +183,7 @@ impl<L: FnMut(u64, &mut dyn FnMut(&FolderRecord) -> bool) -> bool> FileNames for
             return FileName::Apps {
                 name: [0; LEDGER_FILE_NAME_BYTES],
                 len: 0,
+                cut: false,
             };
         }
         let mut found = None;
@@ -141,13 +191,7 @@ impl<L: FnMut(u64, &mut dyn FnMut(&FolderRecord) -> bool) -> bool> FileNames for
             if child.id != object {
                 return true;
             }
-            let mut name = [0u8; LEDGER_FILE_NAME_BYTES];
-            let len = child.name().len().min(LEDGER_FILE_NAME_BYTES);
-            name[..len].copy_from_slice(&child.name()[..len]);
-            found = Some(FileName::Apps {
-                name,
-                len: len as u8,
-            });
+            found = Some(FileName::in_apps(child.name()));
             false
         });
         match found {
@@ -220,26 +264,39 @@ pub fn answer(
                         name,
                         len,
                         documents,
+                        cut,
                     } => {
                         row.name = name;
                         row.name_len = len;
                         if documents {
                             row.name_flags |= LEDGER_FLAG_DOCUMENTS;
                         }
+                        if cut {
+                            row.name_flags |= LEDGER_FLAG_NAME_CUT;
+                        }
                     }
+                    // #573: a file that is gone is shown by the name and folder the index last
+                    // found it under, when it found one.
                     FileName::Gone { documents } => {
                         row.name_flags |= LEDGER_FLAG_GONE;
                         if documents {
                             row.name_flags |= LEDGER_FLAG_DOCUMENTS;
                         }
+                        with_known(&mut row, entry);
                     }
                     FileName::Unread => row.name_flags |= LEDGER_FLAG_NAME_UNREAD,
-                    FileName::Apps { name, len } => {
+                    FileName::Apps { name, len, cut } => {
                         row.name = name;
                         row.name_len = len;
                         row.name_flags |= LEDGER_FLAG_APPS;
+                        if cut {
+                            row.name_flags |= LEDGER_FLAG_NAME_CUT;
+                        }
                     }
-                    FileName::AppsGone => row.name_flags |= LEDGER_FLAG_APPS | LEDGER_FLAG_GONE,
+                    FileName::AppsGone => {
+                        row.name_flags |= LEDGER_FLAG_APPS | LEDGER_FLAG_GONE;
+                        with_known(&mut row, entry);
+                    }
                 }
                 LedgerRow::File(row)
             })
@@ -316,6 +373,27 @@ pub fn answer(
             )
         }
         LedgerQuery::Apps => unreachable!("answered above"),
+    }
+}
+
+/// #573: a gone file's row takes the name the index last found the file under, and that
+/// name's folder: `Documents/` only when it was found in Documents, `apps/` only in the apps
+/// folder, and only for a file the app reached through that folder's own capability (the index
+/// keeps no other name). Any other gone file keeps the row it had: its id.
+fn with_known(row: &mut clean_slate_native_abi::ledger::FileRow, entry: &crate::ledger::FileEntry) {
+    use crate::ledger::KnownFolder;
+    if entry.known.is_none() || !crate::ledger::keeps_its_name(entry.directory) {
+        return;
+    }
+    (row.name, row.name_len) = entry.known.row_name();
+    if entry.known.cut {
+        row.name_flags |= LEDGER_FLAG_NAME_CUT;
+    }
+    row.name_flags &= !(LEDGER_FLAG_DOCUMENTS | LEDGER_FLAG_APPS);
+    match entry.known.folder {
+        KnownFolder::Documents => row.name_flags |= LEDGER_FLAG_DOCUMENTS,
+        KnownFolder::Apps => row.name_flags |= LEDGER_FLAG_APPS,
+        KnownFolder::Home => {}
     }
 }
 
@@ -759,7 +837,8 @@ mod tests {
             names.name_in(RECORD, APPS_DIRECTORY_ID),
             FileName::Apps {
                 name: expected,
-                len: 11
+                len: 11,
+                cut: false
             }
         );
         assert_eq!(
@@ -843,5 +922,160 @@ mod tests {
         assert_eq!((name.app, name.name()), (hostile, &b"hostile"[..]));
         assert_eq!((from_program.source, from_program.bytes), (hostile, 3));
         assert_eq!(end.matching, 2);
+    }
+    /// #573: the index learns the names of an app's files in its own folder (reached through
+    /// the Documents folder's capability) while they are there, walking that folder from its
+    /// fixed id, and shows such a file that is gone by the name it last had: a Documents file a
+    /// save replaced reads as Documents'. A file reached through home's capability keeps no
+    /// name: gone, it is its id (M3). One made and replaced before a walk is its id too. A file
+    /// known gone is not looked for again; a name past 28 bytes is cut at a character boundary
+    /// and marked; a control or invisible character prints escaped.
+    #[test]
+    fn a_gone_file_keeps_the_name_and_folder_it_last_had() {
+        use clean_slate_capability::{AccessRecord, HolderId, ResourceClass, Rights};
+        use clean_slate_native_abi::directory::FOLDER_ID_BASE;
+        use clean_slate_native_abi::ledger::{LEDGER_FLAG_DOCUMENTS, LEDGER_FLAG_GONE};
+        use clean_slate_native_abi::object::FolderEntryKind;
+        const DOCUMENTS_APP: u64 = 0x5305;
+        const DOCS: u64 = FOLDER_ID_BASE + 2;
+        const UNTITLED: u64 = FOLDER_ID_BASE + 11;
+        const OUTSIDE: u64 = FOLDER_ID_BASE + 20;
+        const NEVER_NAMED: u64 = FOLDER_ID_BASE + 30;
+        const SAVED: u64 = FOLDER_ID_BASE + 12;
+        const LONG: u64 = FOLDER_ID_BASE + 13;
+        const BIDI: u64 = FOLDER_ID_BASE + 14;
+        let access = |object: u64, mode: FileAccess, directory: u64, t: u64| {
+            let mut event = AccessRecord::new(
+                HolderId(12),
+                DOCUMENTS_APP,
+                ResourceClass::PersistentObject,
+                object,
+                Rights::READ,
+                mode.as_u8(),
+            )
+            .with_detail(directory)
+            .into_event();
+            event.timestamp_ns = t;
+            crate::ledger::tests::bytes_of(&event)
+        };
+        let record = |id, kind, name: &[u8]| FolderRecord::new(id, 1, 4, kind, name);
+        // 26 bytes of ASCII, then a three-byte character across byte 28.
+        let long: Vec<u8> = [&[b'l'; 26][..], "\u{20AC}x".as_bytes()].concat();
+        let home = core::cell::RefCell::new(vec![
+            record(OUTSIDE, FolderEntryKind::File, b"a-outside.txt"),
+            record(DOCS, FolderEntryKind::Folder, b"Documents"),
+        ]);
+        let documents = core::cell::RefCell::new(vec![
+            record(UNTITLED, FolderEntryKind::File, b"Untitled"),
+            record(LONG, FolderEntryKind::File, &long),
+            record(BIDI, FolderEntryKind::File, "a\u{202E}txt".as_bytes()),
+        ]);
+        let walked = core::cell::Cell::new(0);
+        let list = |id: u64, visit: &mut dyn FnMut(&FolderRecord) -> bool| {
+            let children = match id {
+                HOME_DIRECTORY_ID => home.borrow().clone(),
+                DOCUMENTS_DIRECTORY_ID | DOCS => {
+                    walked.set(walked.get() + 1);
+                    documents.borrow().clone()
+                }
+                _ => Vec::new(),
+            };
+            for child in &children {
+                if !visit(child) {
+                    break;
+                }
+            }
+            true
+        };
+        let mut index = LedgerIndex::new();
+        for (object, mode) in [
+            (UNTITLED, FileAccess::Create),
+            (LONG, FileAccess::Create),
+            (BIDI, FileAccess::Create),
+        ] {
+            index.apply(&access(object, mode, DOCUMENTS_DIRECTORY_ID, 10), 0, 1);
+        }
+        // A file of home's, reached through home's capability (a pick, say).
+        index.apply(
+            &access(OUTSIDE, FileAccess::Read, HOME_DIRECTORY_ID, 11),
+            0,
+            1,
+        );
+        assert!(index.wants_names());
+        assert_eq!(index.learn_names(&mut FolderNames::new(list)), 3);
+        assert_eq!(walked.get(), 1, "one walk of Documents, from its fixed id");
+        // The save: a new file renamed over Untitled, the old object deleted; the home file
+        // is deleted too; and a file made and replaced before any walk.
+        documents.borrow_mut()[0] = record(SAVED, FolderEntryKind::File, b"Untitled");
+        home.borrow_mut().remove(0);
+        for (object, mode) in [
+            (UNTITLED, FileAccess::Delete),
+            (SAVED, FileAccess::Write),
+            (NEVER_NAMED, FileAccess::Create),
+        ] {
+            index.apply(&access(object, mode, DOCUMENTS_DIRECTORY_ID, 12), 0, 1);
+        }
+        assert_eq!(
+            index.learn_names(&mut FolderNames::new(list)),
+            1,
+            "Untitled again"
+        );
+        let rows = ask(
+            Some(&index),
+            LedgerRequest::new(LedgerQuery::Files, DOCUMENTS_APP),
+            &mut FolderNames::new(list),
+        );
+        let text = |object| {
+            let row = rows
+                .iter()
+                .find_map(|row| match row {
+                    LedgerRow::File(row) if row.object == object => Some(*row),
+                    _ => None,
+                })
+                .expect("a row");
+            let mut out = String::new();
+            clean_slate_runtime::ledger::write_file_name(&row, &mut out).unwrap();
+            (out, row.name_flags)
+        };
+        assert_eq!(
+            text(UNTITLED),
+            (
+                String::from("Documents/Untitled (gone)"),
+                LEDGER_FLAG_GONE | LEDGER_FLAG_DOCUMENTS
+            )
+        );
+        assert_eq!(
+            text(OUTSIDE),
+            (format!("{OUTSIDE:#x} (gone)"), LEDGER_FLAG_GONE),
+            "a home file keeps no name"
+        );
+        assert_eq!(text(SAVED).0, "Documents/Untitled");
+        assert_eq!(
+            text(NEVER_NAMED),
+            (format!("{NEVER_NAMED:#x} (gone)"), LEDGER_FLAG_GONE)
+        );
+        assert_eq!(text(LONG).0, format!("Documents/{}...", "l".repeat(26)));
+        assert_eq!(text(BIDI).0, "Documents/a\\u{202e}txt");
+        // Known gone, with no new activity: not looked for again.
+        let before = walked.get();
+        index.apply(
+            &access(SAVED, FileAccess::Write, DOCUMENTS_DIRECTORY_ID, 13),
+            0,
+            1,
+        );
+        index.learn_names(&mut FolderNames::new(list));
+        let entry = |object| {
+            *index
+                .app(DOCUMENTS_APP)
+                .unwrap()
+                .files()
+                .iter()
+                .find(|file| file.object == object)
+                .unwrap()
+        };
+        assert!(entry(UNTITLED).known.gone && entry(NEVER_NAMED).known.gone);
+        assert!(!entry(SAVED).known.gone);
+        assert!(entry(OUTSIDE).known.is_none(), "never written to the index");
+        assert_eq!(walked.get(), before + 1);
     }
 }

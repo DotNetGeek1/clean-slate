@@ -309,7 +309,7 @@ fn downgrade(sys: &mut FakeKernel, version: u64) {
             .write_at(sys, block_offset(slot, version), bytes)
             .unwrap();
     }
-    let len = (LEDGER_HEADER_BYTES + apps * ledger_slot_bytes(version)) as u64;
+    let len = block_offset(apps, version);
     entry.object.truncate(sys, len).unwrap();
     DIRECTORY.set_len(sys, entry.slot, len).unwrap();
 }
@@ -413,22 +413,30 @@ fn set_version(sys: &mut FakeKernel, version: u64) {
 }
 
 /// Moves the slots of an index written in the current layout to where `version` keeps them:
-/// before version 5 (#561) there is no installed names' block after the header.
+/// before version 5 (#561) there is no installed names' block after the header, and before
+/// version 6 (#573) no file names block after each slot's pastes.
 fn relayout(sys: &mut FakeKernel, version: u64) {
     let entry = DIRECTORY.open(sys, LEDGER_INDEX_NAME).unwrap();
     let mut header = [0u8; LEDGER_HEADER_BYTES];
     entry.object.read_at(sys, 0, &mut header).unwrap();
     let apps = LedgerHeader::decode(&header).unwrap().app_count as usize;
-    let mut slots = vec![0u8; apps * LEDGER_SLOT_BYTES];
-    entry
-        .object
-        .read_at(sys, block_offset(0, LEDGER_INDEX_VERSION), &mut slots)
-        .unwrap();
-    entry
-        .object
-        .write_at(sys, block_offset(0, version), &slots)
-        .unwrap();
-    let len = block_offset(0, version) + slots.len() as u64;
+    let mut slots = Vec::new();
+    for slot in 0..apps {
+        let mut bytes = vec![0u8; LEDGER_SLOT_BYTES];
+        entry
+            .object
+            .read_at(sys, block_offset(slot, LEDGER_INDEX_VERSION), &mut bytes)
+            .unwrap();
+        bytes.truncate(ledger_slot_bytes(version));
+        slots.push(bytes);
+    }
+    for (slot, bytes) in slots.iter().enumerate() {
+        entry
+            .object
+            .write_at(sys, block_offset(slot, version), bytes)
+            .unwrap();
+    }
+    let len = block_offset(apps, version);
     entry.object.truncate(sys, len).unwrap();
     DIRECTORY.set_len(sys, entry.slot, len).unwrap();
 }
@@ -687,4 +695,78 @@ fn installed_names_survive_a_reboot_and_a_version_4_index_still_opens() {
         Some(&b"greeter"[..])
     );
     assert_eq!(boot4.index.installed_names().name_of(0x8001), None);
+}
+
+/// A Documents folder holding the file `object`, named `name.txt`.
+struct OneFile {
+    object: u64,
+}
+
+impl crate::ledger_query::FileNames for OneFile {
+    fn name_of(&mut self, _: u64) -> crate::ledger_query::FileName {
+        crate::ledger_query::FileName::Unread
+    }
+
+    fn walk(
+        &mut self,
+        root: u64,
+        visit: &mut dyn FnMut(&clean_slate_native_abi::object::FolderRecord),
+    ) -> bool {
+        use clean_slate_native_abi::object::{FolderEntryKind, FolderRecord};
+        if root == clean_slate_native_abi::directory::DOCUMENTS_DIRECTORY_ID {
+            visit(&FolderRecord::new(
+                self.object,
+                1,
+                1,
+                FolderEntryKind::File,
+                b"name.txt",
+            ));
+        }
+        true
+    }
+}
+
+/// #573: the names the index learned are kept on disk (version 6) and read back after a
+/// reboot; a version 5 index (no file names block) still opens as it is, with no names, is
+/// rewritten as version 6, and every slot's names are looked up again after the open.
+#[test]
+fn known_file_names_survive_a_reboot_and_a_version_5_index_still_opens() {
+    use crate::ledger::{KnownFolder, LEDGER_INDEX_VERSION_5};
+    use clean_slate_capability::{AccessRecord, HolderId, ResourceClass, Rights};
+    const OBJECT: u64 = (1 << 63) + 40;
+    let mut event = AccessRecord::new(
+        HolderId(12),
+        SHELL,
+        ResourceClass::PersistentObject,
+        OBJECT,
+        Rights::READ,
+        FileAccess::Create.as_u8(),
+    )
+    .with_detail(clean_slate_native_abi::directory::DOCUMENTS_DIRECTORY_ID)
+    .into_event();
+    event.timestamp_ns = 10;
+    let records = vec![crate::ledger::tests::bytes_of(&event)];
+    let mut sys = store_kernel();
+    let mut boot1 = Service::boot(&mut sys);
+    boot1.drain(&mut sys, &records, false);
+    assert_eq!(boot1.index.learn_names(&mut OneFile { object: OBJECT }), 1);
+    boot1
+        .ledger
+        .after_drain(&mut sys, &mut boot1.index, boot1.chain.header(), true)
+        .unwrap();
+    let boot2 = Service::boot(&mut sys);
+    assert_eq!(boot2.source, LedgerSource::Index);
+    let known = boot2.index.app(SHELL).unwrap().files()[0].known;
+    assert_eq!(
+        (known.name(), known.folder),
+        (&b"name.txt"[..], KnownFolder::Documents)
+    );
+    assert!(boot2.index.wants_names(), "looked up again after the open");
+    assert_eq!(index_version(&mut sys), LEDGER_INDEX_VERSION);
+
+    set_version(&mut sys, LEDGER_INDEX_VERSION_5);
+    let boot3 = Service::boot(&mut sys);
+    assert_eq!(boot3.source, LedgerSource::Index);
+    assert!(boot3.index.app(SHELL).unwrap().files()[0].known.is_none());
+    assert_eq!(index_version(&mut sys), LEDGER_INDEX_VERSION, "rewritten");
 }

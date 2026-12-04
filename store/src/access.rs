@@ -13,6 +13,18 @@
 //! not reported when it stops or the app stops accessing the entry stay uncounted in the
 //! ledger.
 //!
+//! The ledger holds [`ACCESS_LEDGER_CAPACITY`] entries. When it is full a new (app, object,
+//! mode) takes the place of one already reported (#573: a Save in Documents makes a new
+//! object each time, so a boot of ordinary saving fills it): first an entry of an object the
+//! ledger itself saw deleted (a remove, a delete, or a rename over it: no request can name it
+//! again); then one with no repeats left to report; then the one reported longest ago. That is
+//! one pass over the entries, with no lookup in the store, so a full ledger costs a request
+//! [`ACCESS_LEDGER_CAPACITY`] comparisons at most. Every entry's first access was reported when it
+//! was made, so evicting loses no first access: an evicted (app, object, mode) that comes back
+//! is reported as a first access again, which the audit log then holds twice. What an eviction
+//! can lose is the repeats an entry had not reported yet, as a stop or an app that stops
+//! accessing a file already does; they are counted in [`AccessLedger::lost`].
+//!
 //! What is recorded (#509): a folder op on the child it changes, named by its store id: a
 //! create ([`FileAccess::Create`], once the store has given the id: [`created_access`]), a
 //! remove ([`FileAccess::Delete`]) and a rename or move ([`FileAccess::Rename`]); a list,
@@ -31,15 +43,18 @@ use clean_slate_native_abi::apps::{
     app_of_record_file, reserved_app_name, InstallRecord, APPS_DIRECTORY_ID, APPS_MAX_INSTALLED,
     INSTALL_RECORD_BYTES, INSTALL_RECORD_VERSION, RECORD_SUFFIX,
 };
-use clean_slate_native_abi::directory::{is_folder_directory, is_tree_id, FOLDER_DIRECTORIES};
+use clean_slate_native_abi::directory::{
+    is_folder_directory, is_tree_id, DOCUMENTS_DIRECTORY_ID, DOCUMENTS_SAVE_TEMP_NAME,
+    FOLDER_DIRECTORIES,
+};
 use clean_slate_native_abi::object::{
     decode_rename, FileAccess, FolderRecord, FOLDER_RECORD_BYTES, OBJECT_OP_CREATE_FILE,
     OBJECT_OP_CREATE_FOLDER, OBJECT_OP_LIST, OBJECT_OP_LOOKUP, OBJECT_OP_OPEN_FOLDER,
     OBJECT_OP_REMOVE, OBJECT_OP_RENAME,
 };
 use clean_slate_service_fixtures::{
-    ObjectServiceRequest, OBJECT_NO_DIRECTORY, OBJECT_OP_DELETE, OBJECT_OP_READ, OBJECT_OP_READ_AT,
-    OBJECT_OP_TRUNCATE, OBJECT_OP_WRITE, OBJECT_OP_WRITE_AT,
+    ObjectServiceRequest, DOCUMENTS_SERVICE_ID, OBJECT_NO_DIRECTORY, OBJECT_OP_DELETE,
+    OBJECT_OP_READ, OBJECT_OP_READ_AT, OBJECT_OP_TRUNCATE, OBJECT_OP_WRITE, OBJECT_OP_WRITE_AT,
 };
 
 use crate::service::resolve_folder_directory;
@@ -67,6 +82,9 @@ pub struct AccessEntry {
     pub reported: u64,
     /// Monotonic ms of the last report.
     pub reported_at_ms: u64,
+    /// #573: the ledger noted a delete of the object (a remove, a delete, or a rename over
+    /// it), so no request can name it again.
+    pub gone: bool,
 }
 
 /// What [`AccessLedger::note`] did with an access.
@@ -78,8 +96,6 @@ pub enum Noted {
     Repeat(u64),
     /// Report this many accesses: the ones since the entry's last report, this one included.
     Report(u64),
-    /// The ledger is full: the access is only counted in [`AccessLedger::lost`].
-    Lost,
 }
 
 /// The boot's (app, object, mode) entries, in first-access order. It lives as long as the
@@ -88,6 +104,7 @@ pub enum Noted {
 pub struct AccessLedger {
     entries: Vec<AccessEntry>,
     lost: u64,
+    evicted: u64,
 }
 
 impl AccessLedger {
@@ -95,11 +112,13 @@ impl AccessLedger {
         Self {
             entries: Vec::new(),
             lost: 0,
+            evicted: 0,
         }
     }
 
     /// Counts one access of `object` by `app` in `mode`, reached through `directory`, at
-    /// monotonic time `now_ms`.
+    /// monotonic time `now_ms`; a full ledger makes room as the module says. A delete marks
+    /// every entry of `object` gone, whichever app's.
     pub fn note(
         &mut self,
         app: u64,
@@ -108,6 +127,15 @@ impl AccessLedger {
         mode: FileAccess,
         now_ms: u64,
     ) -> Noted {
+        if mode == FileAccess::Delete {
+            for entry in self
+                .entries
+                .iter_mut()
+                .filter(|entry| entry.object == object)
+            {
+                entry.gone = true;
+            }
+        }
         if let Some(entry) = self
             .entries
             .iter_mut()
@@ -122,11 +150,7 @@ impl AccessLedger {
             }
             return Noted::Repeat(entry.count);
         }
-        if self.entries.len() >= ACCESS_LEDGER_CAPACITY {
-            self.lost = self.lost.saturating_add(1);
-            return Noted::Lost;
-        }
-        self.entries.push(AccessEntry {
+        let entry = AccessEntry {
             app,
             object,
             directory,
@@ -134,7 +158,33 @@ impl AccessLedger {
             count: 1,
             reported: 1,
             reported_at_ms: now_ms,
-        });
+            gone: mode == FileAccess::Delete,
+        };
+        if self.entries.len() < ACCESS_LEDGER_CAPACITY {
+            self.entries.push(entry);
+            return Noted::First;
+        }
+        // Full: the entry to give up, by what giving it up costs. An object seen deleted comes
+        // first, then an entry with nothing left to report, then the entry reported longest
+        // ago. One pass, nothing looked up.
+        let victim = self
+            .entries
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, entry)| {
+                (
+                    !entry.gone,
+                    entry.count > entry.reported,
+                    entry.reported_at_ms,
+                )
+            })
+            .map(|(index, _)| index);
+        if let Some(index) = victim {
+            let given_up = self.entries[index];
+            self.lost = self.lost.saturating_add(given_up.count - given_up.reported);
+            self.evicted = self.evicted.saturating_add(1);
+            self.entries[index] = entry;
+        }
         Noted::First
     }
 
@@ -150,9 +200,14 @@ impl AccessLedger {
             .map_or(0, |entry| entry.count)
     }
 
-    /// Accesses a full ledger could not keep.
+    /// Repeat accesses a full ledger gave up unreported with the entries it evicted.
     pub fn lost(&self) -> u64 {
         self.lost
+    }
+
+    /// Entries a full ledger gave up to make room.
+    pub fn evicted(&self) -> u64 {
+        self.evicted
     }
 }
 
@@ -407,6 +462,56 @@ pub fn apps_folder_rule<D: BlockDevice>(
             }))
         }
         _ => Ok(None),
+    }
+}
+
+/// #573: whether `request` may touch the Documents app's save file
+/// ([`DOCUMENTS_SAVE_TEMP_NAME`]) directly in the Documents folder. Only the Documents app
+/// (the kernel-attested app [`DOCUMENTS_SERVICE_ID`], its row's own instance) through the
+/// Documents folder's capability may: anything else that would create, remove, rename, move
+/// it or a file onto its name, or read, write, truncate or delete it by its id, is refused
+/// (`Err`). Listing and looking it up stay allowed: a name is no authority. So the save file
+/// is always one the Documents app made, and nobody else can change what a save renames
+/// over the file it saves.
+#[allow(clippy::result_unit_err)]
+pub fn documents_save_rule<D: BlockDevice>(
+    store: &ObjectStore<D>,
+    request: &ObjectServiceRequest,
+    payload: &[u8],
+) -> Result<(), ()> {
+    let owner = request.app == u64::from(DOCUMENTS_SERVICE_ID.0)
+        && request.directory == DOCUMENTS_DIRECTORY_ID;
+    if owner || request.directory == OBJECT_NO_DIRECTORY || !is_folder_directory(request.directory)
+    {
+        return Ok(());
+    }
+    let (Some(documents), Some(root)) = (
+        resolve_folder_directory(store, DOCUMENTS_DIRECTORY_ID),
+        resolve_folder_directory(store, request.directory),
+    ) else {
+        return Ok(());
+    };
+    let name = core::str::from_utf8(DOCUMENTS_SAVE_TEMP_NAME).unwrap_or("");
+    let in_documents =
+        |id: u64| crate::service::reach(store, request.directory, root, id) == Some(documents);
+    let touches = match request.op {
+        OBJECT_OP_CREATE_FILE | OBJECT_OP_CREATE_FOLDER | OBJECT_OP_REMOVE => {
+            payload == DOCUMENTS_SAVE_TEMP_NAME && in_documents(request.object_id)
+        }
+        OBJECT_OP_RENAME => decode_rename(payload).is_ok_and(|(from, to)| {
+            (from == DOCUMENTS_SAVE_TEMP_NAME && in_documents(request.object_id))
+                || (to == DOCUMENTS_SAVE_TEMP_NAME && in_documents(request.offset))
+        }),
+        OBJECT_OP_READ | OBJECT_OP_READ_AT | OBJECT_OP_WRITE | OBJECT_OP_WRITE_AT
+        | OBJECT_OP_TRUNCATE | OBJECT_OP_DELETE => store
+            .lookup(documents, name)
+            .is_ok_and(|file| file.id == request.object_id),
+        _ => false,
+    };
+    if touches {
+        Err(())
+    } else {
+        Ok(())
     }
 }
 
@@ -825,25 +930,144 @@ mod tests {
         assert!(h.ledger.entries().is_empty());
     }
 
+    /// #573: a full ledger gives up an entry instead of a first access: one of an object the
+    /// store no longer has first, then one with nothing left to report, then the one reported
+    /// longest ago. It never holds more than its capacity, and counts the repeats it gave up.
     #[test]
-    fn a_full_ledger_counts_what_it_cannot_keep() {
-        let file = 0x8000_0000_0000_0009;
+    fn a_full_ledger_makes_room_and_never_loses_a_first_access() {
         let mut ledger = AccessLedger::new();
-        for app in 0..ACCESS_LEDGER_CAPACITY as u64 {
+        let file = |n: u64| 0x8000_0000_0000_0000 + n;
+        for n in 0..ACCESS_LEDGER_CAPACITY as u64 {
             assert_eq!(
-                ledger.note(app, file, HOME, FileAccess::Read, 0),
+                ledger.note(SHELL, file(n), HOME, FileAccess::Read, n),
                 Noted::First
             );
         }
+        // Entry 3 has a repeat it has not reported.
         assert_eq!(
-            ledger.note(9999, file, HOME, FileAccess::Read, 0),
-            Noted::Lost
-        );
-        assert_eq!(
-            ledger.note(0, file, HOME, FileAccess::Read, 0),
+            ledger.note(SHELL, file(3), HOME, FileAccess::Read, 3),
             Noted::Repeat(2)
         );
-        assert_eq!(ledger.lost(), 1);
+        // #573 review N1: another app deletes file 7. The ledger marks every entry of it gone
+        // from the delete it notes (no lookup in the store: `note` is given none), and that
+        // entry is the one the delete's own new entry replaces.
+        assert_eq!(
+            ledger.note(EDITOR, file(7), HOME, FileAccess::Delete, 1000),
+            Noted::First
+        );
+        assert_eq!(
+            ledger.count_of(SHELL, file(7), FileAccess::Read),
+            0,
+            "gone first"
+        );
+        assert_eq!(ledger.count_of(EDITOR, file(7), FileAccess::Delete), 1);
+        // Then the oldest with nothing to report: entry 0, not entry 3. The delete entry,
+        // itself gone, would go before it: it is the newest, so the one after shows the order.
+        assert_eq!(
+            ledger.note(EDITOR, file(901), HOME, FileAccess::Read, 1001),
+            Noted::First
+        );
+        assert_eq!(
+            ledger.count_of(EDITOR, file(7), FileAccess::Delete),
+            0,
+            "gone, so first"
+        );
+        assert_eq!(
+            ledger.note(EDITOR, file(902), HOME, FileAccess::Read, 1002),
+            Noted::First
+        );
+        assert_eq!(ledger.count_of(SHELL, file(0), FileAccess::Read), 0);
+        assert_eq!(ledger.count_of(SHELL, file(3), FileAccess::Read), 2);
+        assert_eq!(ledger.lost(), 0, "nothing unreported given up yet");
+        assert_eq!(ledger.entries().len(), ACCESS_LEDGER_CAPACITY);
+        // Evicted, then seen again: a first access again.
+        assert_eq!(
+            ledger.note(SHELL, file(0), HOME, FileAccess::Read, 1003),
+            Noted::First
+        );
+        // Only entries with unreported repeats left: the one reported longest ago goes, and
+        // its repeat is counted lost.
+        let mut ledger = AccessLedger::new();
+        for n in 0..ACCESS_LEDGER_CAPACITY as u64 {
+            ledger.note(SHELL, file(n), HOME, FileAccess::Read, 10 + n);
+            ledger.note(SHELL, file(n), HOME, FileAccess::Read, 10 + n);
+        }
+        assert_eq!(
+            ledger.note(EDITOR, file(999), HOME, FileAccess::Read, 5000),
+            Noted::First
+        );
+        assert_eq!(ledger.count_of(SHELL, file(0), FileAccess::Read), 0);
+        assert_eq!((ledger.lost(), ledger.evicted()), (1, 1));
+        assert_eq!(ledger.entries().len(), ACCESS_LEDGER_CAPACITY);
+    }
+
+    /// #573 review N1: an app cycling reads over more objects than the ledger holds makes
+    /// every request evict, and each eviction is one pass over the entries with nothing looked
+    /// up in the store (`note` is given no store at all), so a request costs at most
+    /// [`ACCESS_LEDGER_CAPACITY`] comparisons, however many objects the store holds.
+    #[test]
+    fn eviction_is_one_pass_with_no_store_lookup() {
+        let mut ledger = AccessLedger::new();
+        let file = |n: u64| 0x8000_0000_0000_0000 + n;
+        // Every request past the capacity is a new (app, object, mode): each evicts.
+        for n in 0..2000u64 {
+            ledger.note(SHELL, file(n % 300), HOME, FileAccess::Read, n);
+            ledger.note(EDITOR, file(n % 300), HOME, FileAccess::Write, n);
+        }
+        assert!(ledger.evicted() > 1000);
+        assert_eq!(ledger.entries().len(), ACCESS_LEDGER_CAPACITY);
+        // `note` takes no store and no lookup: the bound is in its signature, and its only
+        // loop is over the entries.
+        let _: fn(&mut AccessLedger, u64, u64, u64, FileAccess, u64) -> Noted = AccessLedger::note;
+    }
+
+    /// #573, H1: Documents' Save writes a new file beside the one it saves and renames it over,
+    /// so each save is new (app, object, mode) entries. After 70 such saves through the
+    /// service, which take more entries than the ledger holds, a new app's first access to a
+    /// file is still reported.
+    #[test]
+    fn seventy_saves_leave_room_for_every_first_access() {
+        const DOCUMENTS: u64 = 0x5305;
+        let mut h = Harness::new();
+        let docs = DOCS;
+        let target = h.create(DOCUMENTS, docs, docs, b"notes");
+        for save in 0..70u64 {
+            h.now_ms = save * 20_000;
+            let temp = h.create(DOCUMENTS, docs, docs, b".documents-saving");
+            assert_eq!(
+                h.run(DOCUMENTS, docs, OBJECT_OP_WRITE_AT, temp, 0, b"text")
+                    .0,
+                OBJECT_STATUS_OK
+            );
+            let (rename, len) = encode_rename(b".documents-saving", b"notes").unwrap();
+            assert_eq!(
+                h.run(
+                    DOCUMENTS,
+                    docs,
+                    OBJECT_OP_RENAME,
+                    docs,
+                    docs,
+                    &rename[..len]
+                )
+                .0,
+                OBJECT_STATUS_OK
+            );
+        }
+        assert!(h.ledger.evicted() > 0, "the saves filled the ledger");
+        assert!(h.ledger.entries().len() <= ACCESS_LEDGER_CAPACITY);
+        assert_eq!(
+            h.ledger.count_of(DOCUMENTS, target, FileAccess::Write),
+            0,
+            "the first file is long gone"
+        );
+        h.reported.clear();
+        let home_file = h.create(SHELL, HOME, HOME, b"fresh.txt");
+        assert!(h.reported.contains(&(SHELL, home_file, FileAccess::Create)));
+        assert_eq!(
+            h.status(EDITOR, OBJECT_OP_READ, home_file, &[]),
+            OBJECT_STATUS_OK
+        );
+        assert!(h.reported.contains(&(EDITOR, home_file, FileAccess::Read)));
     }
 
     fn record_of(name: &[u8], program: u16, allowed: u64) -> [u8; INSTALL_RECORD_BYTES] {
@@ -1075,5 +1299,88 @@ mod tests {
         assert_eq!(apps_children(&h), before);
         assert_eq!(h.store.object_len(claim), Ok(0));
         assert!(h.apps.is_empty());
+    }
+    /// #573, M2: the Documents app's save file in the Documents folder is its own. Nothing
+    /// else creates it, writes it, reads it, removes it, renames or moves it, or renames a file
+    /// onto its name, through any capability; the same name elsewhere in home is ordinary.
+    #[test]
+    fn the_documents_save_file_is_the_documents_apps_alone() {
+        use clean_slate_native_abi::object::OBJECT_STATUS_REFUSED;
+        const DOCUMENTS: u64 = 0x5305;
+        const TEMP: &[u8] = DOCUMENTS_SAVE_TEMP_NAME;
+        let mut h = Harness::new();
+        let docs = resolve_folder_directory(&h.store, DOCS).unwrap();
+        // Another app, through home's capability and through a Documents capability of its
+        // own, cannot make it.
+        for (app, directory, folder) in [(SHELL, HOME, docs), (EDITOR, DOCS, DOCS)] {
+            let (status, _) = h.run(app, directory, OBJECT_OP_CREATE_FILE, folder, 0, TEMP);
+            assert_eq!(status, OBJECT_STATUS_REFUSED, "{app:#x}");
+        }
+        // The Documents app makes it; nobody else touches it.
+        let temp = h.create(DOCUMENTS, DOCS, DOCS, TEMP);
+        for op in [
+            OBJECT_OP_WRITE_AT,
+            OBJECT_OP_READ_AT,
+            OBJECT_OP_TRUNCATE,
+            OBJECT_OP_WRITE,
+            OBJECT_OP_READ,
+            OBJECT_OP_DELETE,
+        ] {
+            assert_eq!(
+                h.run(SHELL, HOME, op, temp, 0, b"x").0,
+                OBJECT_STATUS_REFUSED,
+                "op {op}"
+            );
+        }
+        assert_eq!(
+            h.run(SHELL, HOME, OBJECT_OP_REMOVE, docs, 0, TEMP).0,
+            OBJECT_STATUS_REFUSED
+        );
+        let home = h.home_folder();
+        let (away, len) = encode_rename(TEMP, b"mine").unwrap();
+        assert_eq!(
+            h.run(SHELL, HOME, OBJECT_OP_RENAME, docs, docs, &away[..len])
+                .0,
+            OBJECT_STATUS_REFUSED
+        );
+        let (out, len_out) = encode_rename(TEMP, TEMP).unwrap();
+        assert_eq!(
+            h.run(SHELL, HOME, OBJECT_OP_RENAME, docs, home, &out[..len_out])
+                .0,
+            OBJECT_STATUS_REFUSED,
+            "moved out"
+        );
+        let other = h.create(SHELL, HOME, HOME, b"plan.txt");
+        let (onto, len) = encode_rename(b"plan.txt", TEMP).unwrap();
+        assert_eq!(
+            h.run(SHELL, HOME, OBJECT_OP_RENAME, home, docs, &onto[..len])
+                .0,
+            OBJECT_STATUS_REFUSED,
+            "moved onto its name"
+        );
+        // Listing and looking it up stay allowed.
+        assert_eq!(
+            h.run(SHELL, HOME, OBJECT_OP_LOOKUP, docs, 0, TEMP).0,
+            OBJECT_STATUS_OK
+        );
+        // The Documents app writes and renames it.
+        assert_eq!(
+            h.run(DOCUMENTS, DOCS, OBJECT_OP_WRITE_AT, temp, 0, b"text")
+                .0,
+            OBJECT_STATUS_OK
+        );
+        let (save, len) = encode_rename(TEMP, b"notes").unwrap();
+        assert_eq!(
+            h.run(DOCUMENTS, DOCS, OBJECT_OP_RENAME, DOCS, DOCS, &save[..len])
+                .0,
+            OBJECT_STATUS_OK
+        );
+        // The same name in home itself is an ordinary file.
+        let mine = h.create(SHELL, HOME, HOME, TEMP);
+        assert_eq!(
+            h.run(SHELL, HOME, OBJECT_OP_WRITE_AT, mine, 0, b"x").0,
+            OBJECT_STATUS_OK
+        );
+        let _ = other;
     }
 }

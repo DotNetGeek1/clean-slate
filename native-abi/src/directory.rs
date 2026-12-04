@@ -43,6 +43,11 @@ pub const HOME_FOLDER_NAME: &str = "home";
 pub const DOCUMENTS_DIRECTORY_ID: u64 = 0x004D_0100;
 /// The Documents folder's name in the home folder.
 pub const DOCUMENTS_FOLDER_NAME: &[u8] = b"Documents";
+/// The file the Documents app writes a save to before it renames it over the file it saves
+/// (#573), directly in the Documents folder. The storage service keeps the name the Documents
+/// app's own: no other app, and no capability but the Documents folder's, may create, write,
+/// read, rename, move or remove a file of this name there.
+pub const DOCUMENTS_SAVE_TEMP_NAME: &[u8] = b".documents-saving";
 pub const DIRECTORY_NAME_MAX: usize = 27;
 /// Largest entry a directory takes. The storage service's live-byte budget is under 3 MiB
 /// for the whole store.

@@ -571,6 +571,18 @@ fn rows_read_as_plain_lines() {
         ..note()
     };
     assert_eq!(file_name(&gone), "0x4d0003 (gone)");
+    // #573: a gone file the ledger learned the name of shows that name and its folder.
+    let replaced = FileRow {
+        name_flags: LEDGER_FLAG_GONE | LEDGER_FLAG_DOCUMENTS,
+        ..note()
+    };
+    assert_eq!(file_name(&replaced), "Documents/note.txt (gone)");
+    let deleted = FileRow {
+        name_flags: LEDGER_FLAG_GONE,
+        ..note()
+    };
+    assert_eq!(file_name(&deleted), "note.txt (gone)");
+    assert!(crate::ledger::format_file(&replaced).starts_with("  Documents/note.txt (gone) "));
 
     let line = format_destination(&DestinationRow {
         connections: 3,

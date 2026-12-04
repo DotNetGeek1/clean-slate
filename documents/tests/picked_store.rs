@@ -6,10 +6,14 @@ use clean_slate_capability::syscall_abi::{
     CAP_REVOKE_OP_DROP, SYSCALL_NR_CAP_DELEGATE, SYSCALL_NR_CAP_REVOKE,
 };
 use clean_slate_capability::{ResourceClass, Rights};
+use clean_slate_documents::store::SAVE_UNCONFIRMED;
 use clean_slate_documents::store::{DocStore, Store};
 use clean_slate_native_abi::directory::DOCUMENTS_DIRECTORY_ID;
+use clean_slate_native_abi::object::{
+    OBJECT_OP_TRUNCATE, OBJECT_SUBOP_SUBMIT_AT, SYSCALL_NR_CAP_OBJECT,
+};
 use clean_slate_native_abi::picker::CAPABILITY_LIST_OP;
-use clean_slate_native_abi::status::STATUS_EACCES;
+use clean_slate_native_abi::status::{STATUS_EACCES, STATUS_EIO, STATUS_ENOSPC};
 use clean_slate_runtime::fake::FakeKernel;
 use clean_slate_runtime::picker::PickedFile;
 use clean_slate_runtime::storage::{Directory, Object};
@@ -28,10 +32,21 @@ struct Picks {
     table: Vec<[u64; 4]>,
     /// Handles the app dropped (#572).
     dropped: Vec<u64>,
+    /// #573: object requests submitted so far, and the ones (counted from 1) the store refuses
+    /// with a status, staging nothing.
+    submits: usize,
+    refuse: Vec<(usize, u64)>,
 }
 
 impl Syscalls for Picks {
     fn syscall(&mut self, nr: u64, args: [u64; 6]) -> u64 {
+        if nr == SYSCALL_NR_CAP_OBJECT && args[0] == OBJECT_SUBOP_SUBMIT_AT {
+            self.submits += 1;
+            let submits = self.submits;
+            if let Some(&(_, status)) = self.refuse.iter().find(|(n, _)| *n == submits) {
+                return status;
+            }
+        }
         // #572: the app drops a capability of its own.
         if nr == SYSCALL_NR_CAP_REVOKE && args[0] == CAP_REVOKE_OP_DROP {
             self.dropped.push(args[1]);
@@ -74,6 +89,10 @@ fn store() -> DocStore<Picks> {
     // What the pick minted: read-only for the open, read-write for the save.
     kernel.grant_object(OPENED, OPENED_ID, false);
     kernel.grant_object(SAVED, SAVED_ID, true);
+    // The pick made the file to save to: new, empty and committed.
+    let saved = Object::new(SAVED, SAVED_ID);
+    saved.truncate(&mut kernel, 0).unwrap();
+    saved.commit(&mut kernel).unwrap();
     let directory = Rights::READ.union(Rights::WRITE).union(Rights::DIRECTORY);
     let table = vec![
         object_row(DOCS, directory, 0),
@@ -85,6 +104,8 @@ fn store() -> DocStore<Picks> {
             kernel,
             table,
             dropped: Vec::new(),
+            submits: 0,
+            refuse: Vec::new(),
         },
         Directory::new(DOCS, DOCUMENTS_DIRECTORY_ID),
     )
@@ -138,18 +159,81 @@ fn a_file_picked_to_open_is_never_written() {
     );
 }
 
-/// The store has one commit point, so bytes a failed copy staged would be made durable by
-/// the next commit, anyone's: the store leaves the file empty instead.
+/// Another holder commits: every change staged in the store becomes durable.
+fn other_commits(store: &mut DocStore<Picks>) {
+    const OTHER: u64 = 0x50;
+    const OTHER_ID: u64 = 0x0060_0000;
+    let kernel = &mut store.sys_mut().kernel;
+    kernel.grant_object(OTHER, OTHER_ID, true);
+    let other = Object::new(OTHER, OTHER_ID);
+    other.write_at(kernel, 0, b"theirs").unwrap();
+    other.commit(kernel).unwrap();
+}
+
+/// #573: the store has one commit point, so bytes a failed copy staged would be made durable
+/// by the next commit, anyone's. Out of space, the copy stages nothing at all: its length is
+/// reserved in one request first. The file stays empty, as the pick made it, through another
+/// holder's commit.
 #[test]
-fn a_copy_that_fails_partway_is_left_empty_not_partial() {
+fn a_copy_out_of_space_stages_nothing() {
     let mut store = store();
-    // Room for the first 512-byte request and not the second.
+    // Room for a 512-byte request, not the whole copy.
     store.sys_mut().kernel.set_object_budget(600);
     let text = vec![b'x'; 2000];
-    assert!(store.write_picked(&saved(), &text).is_err());
+    assert_eq!(
+        store.write_picked(&saved(), &text),
+        Err(Error::Failed(STATUS_ENOSPC))
+    );
     let kernel = &store.sys().kernel;
-    assert_eq!(kernel.object_staged(SAVED_ID).map(<[u8]>::len), Some(0));
-    assert_eq!(kernel.object_committed(SAVED_ID).map(<[u8]>::len), Some(0));
+    assert_eq!(kernel.object_staged(SAVED_ID), Some(&b""[..]));
+    assert_eq!(
+        kernel.object_requests().last().map(|r| r.0),
+        Some(OBJECT_OP_TRUNCATE),
+        "nothing after the reservation"
+    );
+    other_commits(&mut store);
+    assert_eq!(
+        store.sys().kernel.object_committed(SAVED_ID),
+        Some(&b""[..])
+    );
+}
+
+/// #573 acceptance for Save copy: refused at any one of its requests (the reservation, each
+/// write chunk, the commit), the copy leaves the file empty, staged and durable, whatever is
+/// committed after it. A cleanup that is refused too says the file is unconfirmed.
+#[test]
+fn a_copy_refused_at_any_request_leaves_the_file_empty() {
+    let text: Vec<u8> = (0..1600u32).map(|i| b'a' + (i % 26) as u8).collect();
+    // The reservation, four write chunks, the commit.
+    const REQUESTS: usize = 6;
+    let mut whole = store();
+    whole.write_picked(&saved(), &text).unwrap();
+    assert_eq!(whole.sys().submits, REQUESTS);
+    for n in 1..=REQUESTS {
+        let mut store = store();
+        store.sys_mut().refuse = vec![(n, STATUS_EIO)];
+        assert_eq!(
+            store.write_picked(&saved(), &text),
+            Err(Error::Failed(STATUS_EIO)),
+            "request {n}"
+        );
+        assert_eq!(
+            store.sys().kernel.object_staged(SAVED_ID),
+            Some(&b""[..]),
+            "request {n}"
+        );
+        other_commits(&mut store);
+        assert_eq!(
+            store.sys().kernel.object_committed(SAVED_ID),
+            Some(&b""[..]),
+            "request {n}"
+        );
+    }
+    // A write chunk refused, then the cleanup's truncation: part of the copy stays staged,
+    // and the store says the file is unconfirmed.
+    let mut store = store();
+    store.sys_mut().refuse = vec![(3, STATUS_EIO), (4, STATUS_EIO)];
+    assert_eq!(store.write_picked(&saved(), &text), Err(SAVE_UNCONFIRMED));
 }
 
 #[test]
@@ -202,4 +286,42 @@ fn a_released_pick_is_dropped_and_nothing_else_is() {
     assert_eq!(store.sys().dropped, [SAVED], "the folder's handle stays");
     let mut out = [0u8; 16];
     assert_eq!(store.read_picked(&opened(), &mut out), Ok(10));
+}
+
+/// #573, the issue's sequence: a Save fails for space, then Save copy fails too, and its
+/// cleanup commits. That commit takes every change staged in the store with it, so it must
+/// find nothing of the failed Save: the saved file is exactly as it was.
+#[test]
+fn a_failed_save_then_a_failed_copy_leave_the_saved_file_as_it_was() {
+    let mut store = store();
+    store.write(b"notes", b"the old text\n").unwrap();
+    let text: Vec<u8> = (0..1600u32).map(|i| b'a' + (i % 26) as u8).collect();
+    // Room for part of the new text, not all of it.
+    store.sys_mut().kernel.set_object_budget(1000);
+    assert_eq!(
+        store.write(b"notes", &text),
+        Err(Error::Failed(STATUS_ENOSPC))
+    );
+    // Save copy: out of space too; then, with room again, refused partway and cleaned up.
+    assert_eq!(
+        store.write_picked(&saved(), &text),
+        Err(Error::Failed(STATUS_ENOSPC))
+    );
+    store.sys_mut().kernel.set_object_budget(1 << 20);
+    let next = store.sys().submits + 3;
+    store.sys_mut().refuse = vec![(next, STATUS_EIO)];
+    assert_eq!(
+        store.write_picked(&saved(), &text),
+        Err(Error::Failed(STATUS_EIO))
+    );
+    other_commits(&mut store);
+    // What is durable: drop everything staged, as a storage restart does, and read.
+    store.sys_mut().kernel.restart_storage();
+    let mut out = [0u8; 64];
+    let read = store.read(b"notes", &mut out).unwrap();
+    assert_eq!(&out[..read], b"the old text\n");
+    assert_eq!(
+        store.sys().kernel.object_committed(SAVED_ID),
+        Some(&b""[..])
+    );
 }

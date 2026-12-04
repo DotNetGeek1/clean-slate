@@ -15,6 +15,33 @@
 //! capability in the app's table, and [`DocStore`] checks that handle with
 //! `runtime::picker::verified_file` before every use. That capability reaches the one file,
 //! not the folder it is in; Documents' manifest row gains nothing for it.
+//!
+//! **A failed write leaves the file as it was (#573).** The store has one commit point: a
+//! `COMMIT` makes every staged change durable, other holders' too, and it has no way to drop
+//! one object's staged bytes. So a write that stages part of a file and then fails would be
+//! made durable by the next commit, anyone's. [`DocStore`] therefore never stages a byte into
+//! the file it replaces:
+//!
+//! - In a folder, [`Store::write`] creates a file of its own, [`SAVE_TEMP`], beside the file,
+//!   sets its length and writes the new bytes to it, then renames it over the file, which the
+//!   store does as one change committed before it completes. The storage service keeps that
+//!   name the Documents app's alone (`store::access::documents_save_rule`): nobody else can
+//!   make, write, remove or rename onto it, so the file renamed over the one saved holds
+//!   exactly the bytes written. Until the rename the file saved is untouched, staged or
+//!   durable, so no later commit can change it; a failure before it removes the temporary
+//!   file. If the rename itself fails, the store looks the file's name up: the temporary
+//!   file's id there means the rename was staged and only its commit failed, so it commits
+//!   once more, and when that fails too it says so ([`SAVE_UNCONFIRMED`]: the file is then
+//!   exactly the new bytes or exactly as it was, decided by the next commit or a storage
+//!   restart); the temporary file still under its own name means the rename never happened,
+//!   so it is removed and the error returned; anything else is an error, never a save. Two
+//!   commits: the create and the rename.
+//! - In a name table (the app's own state directory), `storage::Directory::replace` writes the
+//!   bytes into a free slot, which no name reaches, and names it in one table write and one
+//!   commit.
+//!
+//! A picked file (Save copy) is reached only through its own capability, so it cannot be
+//! written beside and renamed; see [`Store::write_picked`].
 
 use alloc::vec::Vec;
 
@@ -24,15 +51,29 @@ use clean_slate_native_abi::directory::{
 };
 use clean_slate_native_abi::object::FolderRecord;
 use clean_slate_native_abi::status::{
-    STATUS_EACCES, STATUS_EEXIST, STATUS_EFBIG, STATUS_EINVAL, STATUS_EIO, STATUS_ENAMETOOLONG,
-    STATUS_ENOENT, STATUS_ENOSPC,
+    Status, STATUS_EACCES, STATUS_EEXIST, STATUS_EFBIG, STATUS_EINVAL, STATUS_EIO,
+    STATUS_ENAMETOOLONG, STATUS_ENOENT, STATUS_ENOSPC,
 };
 use core::fmt::Write;
 
 use clean_slate_graphics::protocol::picker::PICKED_NAME_MAX;
 use clean_slate_runtime::picker::{verified_file, PickedFile};
-use clean_slate_runtime::storage::{Directory, Folder};
+use clean_slate_runtime::storage::{Directory, Folder, Replaced};
 use clean_slate_runtime::{Error, Syscalls};
+
+/// The file a save writes before it replaces the one it saves (#573), beside it in the
+/// Documents folder. Documents never lists it, and never makes or renames a file of its own to
+/// this name; the storage service lets no one else touch it. One left by a save that could not
+/// remove it (a crash) is removed when Documents starts ([`DocStore::remove_leftover`]) and by
+/// the next save.
+pub const SAVE_TEMP: &[u8] = clean_slate_native_abi::directory::DOCUMENTS_SAVE_TEMP_NAME;
+
+/// A write whose outcome is not known yet (#573): its last commit failed, and so did the one
+/// tried after it. What it staged stays staged, so the store's next commit (anyone's) makes it
+/// durable, unless the storage service restarts first. For [`Store::write`] the file is then
+/// exactly the new bytes or exactly as it was; for [`Store::write_picked`] it may hold part of
+/// them.
+pub const SAVE_UNCONFIRMED: Error = Error::Failed(Status::Pending.raw());
 
 /// What the app needs from its folder. Every call reads the folder afresh: the native shell
 /// can change it too.
@@ -41,8 +82,9 @@ pub trait Store {
     fn table(&mut self) -> Result<DirectoryTable, Error>;
     /// Reads `name` from its start into `out`; returns the bytes read.
     fn read(&mut self, name: &[u8], out: &mut [u8]) -> Result<usize, Error>;
-    /// Replaces `name`'s bytes with `data` (creating it when missing), truncates it to their
-    /// length and commits. On an error the table still records the old length.
+    /// Replaces `name`'s bytes with `data` (creating it when missing) and commits. An error
+    /// leaves `name` exactly as it was, staged and durable, whatever is committed later (#573);
+    /// except [`SAVE_UNCONFIRMED`], after which it is either as it was or exactly `data`.
     fn write(&mut self, name: &[u8], data: &[u8]) -> Result<(), Error>;
     /// Creates an empty `name`; `EEXIST` when there is one.
     fn create(&mut self, name: &[u8]) -> Result<(), Error>;
@@ -54,17 +96,31 @@ pub trait Store {
     /// when its handle is not a picked file's capability in the app's table (never was, or
     /// revoked since: the picker restarted).
     fn read_picked(&mut self, file: &PickedFile, out: &mut [u8]) -> Result<usize, Error>;
-    /// Replaces the picked `file`'s bytes with `data`, truncates it to their length and
-    /// commits. `EACCES` for a file picked to open (its handle is read-only) and as for
-    /// [`Self::read_picked`]. On a failure partway the store tries to leave the file empty
-    /// and committed; when that fails too, the part written stays staged and the store's
-    /// next commit, by any holder, makes it durable.
+    /// Writes `data` to the picked `file`, a new empty file the person named (a save pick),
+    /// and commits. `EACCES` for a file picked to open (its handle is read-only) and as for
+    /// [`Self::read_picked`]. The file's whole length is reserved first, in one request the
+    /// store takes whole or not at all, so running out of space stages nothing. On any later
+    /// failure (an I/O error, a revoked handle) the store empties the file again and commits
+    /// that, so the file is left empty as it was; when that cleanup fails too it is
+    /// [`SAVE_UNCONFIRMED`]: part of `data` may stay staged and become durable at the store's
+    /// next commit. Between such a failure and the cleanup, another holder's commit can make
+    /// the part written durable until the cleanup commits; a crash in that moment leaves it.
+    /// That window is there with no failure too: from the reservation (the file zero-filled to
+    /// its whole length) to the final commit, another holder's commit makes the file as written
+    /// so far durable, zeros past it, and a crash then leaves it so; the final commit (or the
+    /// cleanup) settles it.
     fn write_picked(&mut self, file: &PickedFile, data: &[u8]) -> Result<(), Error>;
     /// Drops the picked `file`'s capability from the app's table (#572): a late answer's file,
     /// which the app does not use. `EACCES`, and nothing dropped, when its handle is one of
     /// `in_use` (the picked and handed-over files the app uses) or is not a picked file's
     /// capability in the app's table (`runtime::picker::release`).
     fn release_picked(&mut self, file: &PickedFile, in_use: &[u64]) -> Result<(), Error>;
+    /// Whether the last [`Self::write`] was refused for space while it wrote the second copy a
+    /// save needs, over a file that already held bytes (#573): only then does the space the
+    /// old file takes explain the refusal.
+    fn needed_room_for_a_copy(&self) -> bool {
+        false
+    }
 }
 
 /// The store over a directory capability: a folder directory's, or a name table's.
@@ -73,12 +129,35 @@ pub struct DocStore<S: Syscalls> {
     dir: Directory,
     /// The folder `dir`'s capability names, when it is a folder directory (#509).
     folder: Option<Folder>,
+    /// [`Store::needed_room_for_a_copy`] for the last write.
+    copy_refused: bool,
 }
 
 impl<S: Syscalls> DocStore<S> {
     pub fn new(sys: S, dir: Directory) -> Self {
         let folder = is_folder_directory(dir.id()).then(|| Folder::new(dir.handle(), dir.id()));
-        Self { sys, dir, folder }
+        Self {
+            sys,
+            dir,
+            folder,
+            copy_refused: false,
+        }
+    }
+
+    /// Removes a save's temporary file a crash left in the folder (#573), when Documents
+    /// starts: it counts against home's limit for every app and shows in the shell's and the
+    /// picker's listings. Only the Documents app can make a file of that name there (the
+    /// storage service's rule), so it is one of Documents' saves. Returns whether there was
+    /// one.
+    pub fn remove_leftover(&mut self) -> Result<bool, Error> {
+        let Some(folder) = self.folder else {
+            return Ok(false);
+        };
+        match folder.remove(&mut self.sys, SAVE_TEMP) {
+            Ok(()) => Ok(true),
+            Err(Error::Failed(STATUS_ENOENT)) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     pub fn sys(&self) -> &S {
@@ -118,6 +197,75 @@ impl<S: Syscalls> DocStore<S> {
             Err(error) => Err(error),
         }
     }
+
+    /// [`Store::write`] in a folder (#573): `data` goes to a new [`SAVE_TEMP`] beside `name`,
+    /// set to `data`'s length, whose rename over `name` is the one change that touches it. A
+    /// `SAVE_TEMP` left by an earlier save is removed first.
+    fn write_in_folder(&mut self, folder: Folder, name: &[u8], data: &[u8]) -> Result<(), Error> {
+        match folder.remove(&mut self.sys, SAVE_TEMP) {
+            Ok(()) | Err(Error::Failed(STATUS_ENOENT)) => {}
+            Err(error) => return Err(error),
+        }
+        let old_len = match folder.lookup(&mut self.sys, name) {
+            Ok(record) => record.len,
+            Err(_) => 0,
+        };
+        let temp = folder.create_file(&mut self.sys, SAVE_TEMP)?;
+        let object = folder.file(&temp);
+        let written = object
+            .truncate(&mut self.sys, data.len() as u64)
+            .and_then(|()| object.write_at(&mut self.sys, 0, data));
+        if let Err(error) = written {
+            self.copy_refused = error == Error::Failed(STATUS_ENOSPC) && old_len > 0;
+            let _ = self.remove_temp(folder, temp.id);
+            return Err(error);
+        }
+        let Err(error) = folder.rename(&mut self.sys, SAVE_TEMP, folder, name) else {
+            return Ok(());
+        };
+        // Which way the rename went, by the temporary file's id: under the name saved, the
+        // rename was staged and only its commit failed; under its own name, it never happened.
+        match folder.lookup(&mut self.sys, name) {
+            Ok(record) if record.id == temp.id => {
+                folder.commit(&mut self.sys).map_err(|_| SAVE_UNCONFIRMED)
+            }
+            Ok(_) | Err(Error::Failed(STATUS_ENOENT)) => {
+                let _ = self.remove_temp(folder, temp.id);
+                Err(error)
+            }
+            Err(_) => Err(SAVE_UNCONFIRMED),
+        }
+    }
+
+    /// Removes [`SAVE_TEMP`] when it is still the file `id` this save made.
+    fn remove_temp(&mut self, folder: Folder, id: u64) -> Result<(), Error> {
+        match folder.lookup(&mut self.sys, SAVE_TEMP) {
+            Ok(record) if record.id == id => folder.remove(&mut self.sys, SAVE_TEMP),
+            Ok(_) | Err(_) => Ok(()),
+        }
+    }
+
+    /// [`Store::write`] in a name table (the app's state directory, #464): one
+    /// `Directory::replace`, which changes no name until its one commit. When only that commit
+    /// failed, the new table is staged: commit once more, and say it is unconfirmed when that
+    /// fails too.
+    fn write_in_table(&mut self, name: &[u8], data: &[u8]) -> Result<(), Error> {
+        match self.dir.replace(&mut self.sys, name, data) {
+            Ok(()) => Ok(()),
+            Err(Replaced::Unchanged(error)) => Err(error),
+            Err(Replaced::Staged(_)) => {
+                self.dir.commit(&mut self.sys).map_err(|_| SAVE_UNCONFIRMED)
+            }
+        }
+    }
+}
+
+/// `EINVAL` for the name a save writes to first: no file of Documents' is named so.
+fn not_reserved(name: &[u8]) -> Result<(), Error> {
+    if name == SAVE_TEMP {
+        return Err(Error::Failed(STATUS_EINVAL));
+    }
+    Ok(())
 }
 
 impl<S: Syscalls> Store for DocStore<S> {
@@ -129,7 +277,10 @@ impl<S: Syscalls> Store for DocStore<S> {
         let mut entries = folder.entries();
         while let Some(entry) = entries.next(&mut self.sys) {
             let entry = entry?;
-            if entry.is_folder() || validate_name(entry.name()).is_err() {
+            if entry.is_folder()
+                || validate_name(entry.name()).is_err()
+                || entry.name() == SAVE_TEMP
+            {
                 continue;
             }
             let Ok(slot) = table.free_slot() else {
@@ -160,30 +311,17 @@ impl<S: Syscalls> Store for DocStore<S> {
         if data.len() as u64 > DIRECTORY_MAX_ENTRY_BYTES {
             return Err(Error::Failed(STATUS_EFBIG));
         }
-        if let Some(folder) = self.folder {
-            let file = match self.file(folder, name) {
-                Ok(file) => file,
-                Err(Error::Failed(STATUS_ENOENT)) => folder.create_file(&mut self.sys, name)?,
-                Err(error) => return Err(error),
-            };
-            let object = folder.file(&file);
-            object.write_at(&mut self.sys, 0, data)?;
-            object.truncate(&mut self.sys, data.len() as u64)?;
-            return folder.commit(&mut self.sys);
+        not_reserved(name)?;
+        self.copy_refused = false;
+        match self.folder {
+            Some(folder) => self.write_in_folder(folder, name, data),
+            None => self.write_in_table(name, data),
         }
-        let entry = match self.dir.open(&mut self.sys, name) {
-            Ok(entry) => entry,
-            Err(Error::Failed(STATUS_ENOENT)) => self.dir.create(&mut self.sys, name)?,
-            Err(error) => return Err(error),
-        };
-        entry.object.write_at(&mut self.sys, 0, data)?;
-        entry.object.truncate(&mut self.sys, data.len() as u64)?;
-        self.dir
-            .set_len(&mut self.sys, entry.slot, data.len() as u64)
     }
 
     fn create(&mut self, name: &[u8]) -> Result<(), Error> {
         validate_name(name).map_err(name_error)?;
+        not_reserved(name)?;
         if let Some(folder) = self.folder {
             return folder.create_file(&mut self.sys, name).map(drop);
         }
@@ -195,6 +333,7 @@ impl<S: Syscalls> Store for DocStore<S> {
 
     fn rename(&mut self, from: &[u8], to: &[u8]) -> Result<(), Error> {
         validate_name(to).map_err(name_error)?;
+        not_reserved(to)?;
         if let Some(folder) = self.folder {
             if from != to && self.has(folder, to)? {
                 return Err(Error::Failed(STATUS_EEXIST));
@@ -226,24 +365,31 @@ impl<S: Syscalls> Store for DocStore<S> {
             return Err(Error::Failed(STATUS_EACCES));
         }
         let object = verified_file(&mut self.sys, file)?;
+        // The whole length first, in one request: out of space, it stages nothing. The writes
+        // after it then grow nothing, so space cannot fail them.
+        object.truncate(&mut self.sys, data.len() as u64)?;
         let written = object
             .write_at(&mut self.sys, 0, data)
-            .and_then(|()| object.truncate(&mut self.sys, data.len() as u64))
             .and_then(|()| object.commit(&mut self.sys));
-        if let Err(error) = written {
-            // What was staged would be made durable by the store's next commit, anyone's
-            // (the store has one commit point): leave the file empty instead, if the handle
-            // still works.
-            let _ = object
-                .truncate(&mut self.sys, 0)
-                .and_then(|()| object.commit(&mut self.sys));
-            return Err(error);
-        }
-        Ok(())
+        let Err(error) = written else {
+            return Ok(());
+        };
+        // What was staged would be made durable by the store's next commit, anyone's (the
+        // store has one commit point, and no way to drop one file's staged bytes): leave the
+        // file empty again, as the pick made it.
+        object
+            .truncate(&mut self.sys, 0)
+            .and_then(|()| object.commit(&mut self.sys))
+            .map_err(|_| SAVE_UNCONFIRMED)?;
+        Err(error)
     }
 
     fn release_picked(&mut self, file: &PickedFile, in_use: &[u64]) -> Result<(), Error> {
         clean_slate_runtime::picker::release(&mut self.sys, file, in_use)
+    }
+
+    fn needed_room_for_a_copy(&self) -> bool {
+        self.copy_refused
     }
 }
 
@@ -384,6 +530,9 @@ pub fn list(table: &DirectoryTable) -> Vec<FileInfo> {
 /// A short reason for the status line.
 pub fn describe(error: Error) -> &'static str {
     match error {
+        error if error == SAVE_UNCONFIRMED => {
+            "storage did not confirm it; the file has its old text or all of the new"
+        }
         Error::Failed(STATUS_ENOSPC) => "no space left in storage",
         Error::Failed(STATUS_EIO) => "storage could not read or write",
         Error::Failed(STATUS_ENOENT) => "the file is gone",
@@ -402,6 +551,7 @@ pub fn describe(error: Error) -> &'static str {
 /// holds was revoked when the picker restarted (or never was a pick): the person picks again.
 pub fn describe_picked(error: Error) -> &'static str {
     match error {
+        error if error == SAVE_UNCONFIRMED => "storage did not confirm it",
         Error::Failed(STATUS_EACCES) => "the picked file can no longer be reached, pick again",
         Error::Failed(STATUS_ENOENT) => "the picked file is gone",
         other => describe(other),

@@ -632,6 +632,10 @@ pub fn serve_recorded<D: BlockDevice>(
     let Ok(app_change) = apps_folder_rule(store, request, payload) else {
         return (OBJECT_STATUS_REFUSED, None);
     };
+    // #573: the Documents app's save file is its own.
+    if crate::access::documents_save_rule(store, request, payload).is_err() {
+        return (OBJECT_STATUS_REFUSED, None);
+    }
     let mut accesses = accesses_of(store, request, payload);
     let served = serve(store, request, payload, budget);
     if served.0 == OBJECT_STATUS_OK {
@@ -640,7 +644,7 @@ pub fn serve_recorded<D: BlockDevice>(
             match ledger.note(request.app, object, request.directory, mode, now_ms) {
                 Noted::First => report(object, mode, 1),
                 Noted::Report(count) => report(object, mode, count),
-                Noted::Repeat(_) | Noted::Lost => {}
+                Noted::Repeat(_) => {}
             }
         }
         if let Some(change) = app_change {

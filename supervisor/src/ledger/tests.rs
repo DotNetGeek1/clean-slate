@@ -882,7 +882,7 @@ fn a_paste_block_round_trips_and_junk_is_refused() {
 /// version 1 or 2 header (#507) must leave 48..64 zero, as those versions did, and still
 /// decodes with none.
 #[test]
-fn version_1_to_5_headers_decode_and_others_do_not() {
+fn version_1_to_6_headers_decode_and_others_do_not() {
     let header = LedgerHeader {
         segment: 1,
         records: 3,
@@ -893,7 +893,7 @@ fn version_1_to_5_headers_decode_and_others_do_not() {
     };
     let mut bytes = header.encode();
     assert_eq!(LedgerHeader::version(&bytes), Some(LEDGER_INDEX_VERSION));
-    assert_eq!(LEDGER_INDEX_VERSION, 5);
+    assert_eq!(LEDGER_INDEX_VERSION, 6);
     assert_eq!(LedgerHeader::decode(&bytes), Some(header));
     bytes[56] = 1;
     assert_eq!(LedgerHeader::decode(&bytes), None, "56..64 stay zero");
@@ -917,7 +917,7 @@ fn version_1_to_5_headers_decode_and_others_do_not() {
         bytes[8] = version as u8;
         assert_eq!(LedgerHeader::decode(&bytes), Some(old), "version {version}");
     }
-    for version in [0, 6] {
+    for version in [0, 7] {
         bytes[8] = version;
         assert_eq!(LedgerHeader::version(&bytes), None);
         assert_eq!(LedgerHeader::decode(&bytes), None);
@@ -929,6 +929,11 @@ fn version_1_to_5_headers_decode_and_others_do_not() {
             LEDGER_APP_BLOCK_BYTES + LEDGER_PASTE_BLOCK_BYTES
         );
     }
+    // #573: the file names block after the pastes.
+    assert_eq!(
+        ledger_slot_bytes(6),
+        LEDGER_APP_BLOCK_BYTES + LEDGER_PASTE_BLOCK_BYTES + LEDGER_FILE_NAMES_BLOCK_BYTES
+    );
 }
 
 /// #525 review NIT-2: a paste entry's name tag always has bit 0 set; a block with a tag that
@@ -1095,5 +1100,162 @@ fn removals_reinstalls_and_renamed_numbers() {
     assert_eq!(
         (closed.app, closed.program_name()),
         (second, &b"greeter"[..])
+    );
+}
+
+/// #573: the file names block round-trips, and a block no summary writes is refused.
+#[test]
+fn the_file_names_block_round_trips_and_malformed_ones_are_refused() {
+    let mut index = LedgerIndex::new();
+    index.apply(&file(SHELL, HOME_FILE, FileAccess::Read, 1, 10), 0, 1);
+    index.apply(&file(SHELL, HOME_FILE + 1, FileAccess::Read, 1, 11), 0, 1);
+    let mut summary = *index.app(SHELL).unwrap();
+    summary.files[0].known = KnownName::new(b"Untitled", KnownFolder::Documents);
+    let mut block = [0u8; LEDGER_FILE_NAMES_BLOCK_BYTES];
+    summary.encode_file_names(&mut block);
+    let mut back = summary;
+    for file in &mut back.files {
+        file.known = KnownName::NONE;
+    }
+    assert!(back.decode_file_names(&block));
+    assert_eq!(back, summary);
+    let mut cases = Vec::new();
+    let mut bad = block;
+    bad[0] = 29; // longer than a row carries
+    cases.push(bad);
+    let mut bad = block;
+    bad[1] = 3; // no such folder
+    cases.push(bad);
+    let mut bad = block;
+    bad[2] = 1;
+    cases.push(bad);
+    let mut bad = block;
+    bad[4 + 8] = b'x'; // past the name
+    cases.push(bad);
+    let mut bad = block;
+    bad[32 + 1] = 1; // a folder with no name
+    cases.push(bad);
+    let mut bad = block;
+    bad[2 * 32] = 1; // a name for an entry the summary does not have
+    cases.push(bad);
+    for (index, bytes) in cases.iter().enumerate() {
+        let mut copy = summary;
+        assert!(!copy.decode_file_names(bytes), "case {index}");
+        assert_eq!(copy, summary, "case {index}: nothing changed");
+    }
+}
+
+/// #573: a full file list gives up a file known gone before a live one, the gone one seen
+/// longest ago first; a list with none gone gives up the one seen longest ago, as before. The
+/// gone and cut marks survive the names block.
+#[test]
+fn a_full_file_list_gives_up_gone_files_first() {
+    let mut index = LedgerIndex::new();
+    for n in 0..LEDGER_FILES_PER_APP as u64 {
+        index.apply(
+            &file(SHELL, HOME_FILE + n, FileAccess::Read, 1, 10 + n),
+            0,
+            1,
+        );
+    }
+    // Files 5 and 9 are known gone; file 0 is the one seen longest ago.
+    {
+        let summary = index.slot_mut(0);
+        summary.files[5].known.gone = true;
+        summary.files[9].known.gone = true;
+    }
+    index.apply(
+        &file(SHELL, HOME_FILE + 100, FileAccess::Read, 1, 100),
+        0,
+        1,
+    );
+    let objects = |index: &LedgerIndex| -> Vec<u64> {
+        index
+            .app(SHELL)
+            .unwrap()
+            .files()
+            .iter()
+            .map(|f| f.object)
+            .collect()
+    };
+    assert!(
+        !objects(&index).contains(&(HOME_FILE + 5)),
+        "the older gone file"
+    );
+    assert!(objects(&index).contains(&HOME_FILE), "the live file stays");
+    index.apply(
+        &file(SHELL, HOME_FILE + 101, FileAccess::Read, 1, 101),
+        0,
+        1,
+    );
+    assert!(!objects(&index).contains(&(HOME_FILE + 9)));
+    index.apply(
+        &file(SHELL, HOME_FILE + 102, FileAccess::Read, 1, 102),
+        0,
+        1,
+    );
+    assert!(!objects(&index).contains(&HOME_FILE), "then the oldest");
+    assert_eq!(index.app(SHELL).unwrap().files_rolled, 3);
+
+    let mut summary = *index.app(SHELL).unwrap();
+    summary.files[0].known = KnownName::new(&[b'n'; 40], KnownFolder::Documents);
+    summary.files[1].known.gone = true;
+    assert!(summary.files[0].known.cut);
+    let mut block = [0u8; LEDGER_FILE_NAMES_BLOCK_BYTES];
+    summary.encode_file_names(&mut block);
+    let mut back = summary;
+    for file in &mut back.files {
+        file.known = KnownName::NONE;
+    }
+    assert!(back.decode_file_names(&block));
+    assert_eq!(back, summary);
+    let mut bad = block;
+    bad[32 + 1] = 0b1000; // cut, with no name
+    assert!(!back.decode_file_names(&bad));
+    let mut bad = block;
+    bad[1] = 0b1_0000; // an unknown bit
+    assert!(!back.decode_file_names(&bad));
+}
+
+/// #573 review N3: among gone files, one the app created itself goes before one it only
+/// deleted, though the deleted one was seen longer ago: the record that the app deleted a file
+/// it did not make stays.
+#[test]
+fn a_gone_file_the_app_made_goes_before_one_it_deleted() {
+    let mut index = LedgerIndex::new();
+    // File 0: deleted by the app, seen first. File 1: created by the app (a save's object).
+    index.apply(&file(SHELL, HOME_FILE, FileAccess::Delete, 1, 10), 0, 1);
+    index.apply(&file(SHELL, HOME_FILE + 1, FileAccess::Create, 1, 11), 0, 1);
+    for n in 2..LEDGER_FILES_PER_APP as u64 {
+        index.apply(
+            &file(SHELL, HOME_FILE + n, FileAccess::Read, 1, 10 + n),
+            0,
+            1,
+        );
+    }
+    {
+        let summary = index.slot_mut(0);
+        summary.files[0].known.gone = true;
+        summary.files[1].known.gone = true;
+    }
+    index.apply(
+        &file(SHELL, HOME_FILE + 100, FileAccess::Read, 1, 100),
+        0,
+        1,
+    );
+    let objects: Vec<u64> = index
+        .app(SHELL)
+        .unwrap()
+        .files()
+        .iter()
+        .map(|f| f.object)
+        .collect();
+    assert!(
+        !objects.contains(&(HOME_FILE + 1)),
+        "the app's own gone file goes"
+    );
+    assert!(
+        objects.contains(&HOME_FILE),
+        "the deletion of a file it did not make stays"
     );
 }

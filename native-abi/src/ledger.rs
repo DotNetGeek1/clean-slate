@@ -281,7 +281,8 @@ pub struct FileRow {
     pub first: Seen,
     pub last: Seen,
     /// [`LEDGER_FLAG_GONE`], [`LEDGER_FLAG_DOCUMENTS`], [`LEDGER_FLAG_NAME_UNREAD`],
-    /// [`LEDGER_FLAG_APPS`] (#561).
+    /// [`LEDGER_FLAG_APPS`] (#561), and (#573) [`LEDGER_FLAG_NAME_CUT`] when the name was
+    /// longer than [`LEDGER_FILE_NAME_BYTES`] and is cut at a character boundary.
     pub name_flags: u8,
     pub name: [u8; LEDGER_FILE_NAME_BYTES],
     pub name_len: u8,
@@ -447,7 +448,8 @@ impl LedgerRow {
                     & (LEDGER_FLAG_GONE
                         | LEDGER_FLAG_DOCUMENTS
                         | LEDGER_FLAG_NAME_UNREAD
-                        | LEDGER_FLAG_APPS);
+                        | LEDGER_FLAG_APPS
+                        | LEDGER_FLAG_NAME_CUT);
                 let len = usize::from(row.name_len).min(LEDGER_FILE_NAME_BYTES);
                 f[3] = len as u8;
                 put_seen(&mut f, &mut flags, row.first, row.last, 4, 20);
@@ -556,7 +558,8 @@ impl LedgerRow {
                         & (LEDGER_FLAG_GONE
                             | LEDGER_FLAG_DOCUMENTS
                             | LEDGER_FLAG_NAME_UNREAD
-                            | LEDGER_FLAG_APPS),
+                            | LEDGER_FLAG_APPS
+                            | LEDGER_FLAG_NAME_CUT),
                     name,
                     name_len: len as u8,
                 })

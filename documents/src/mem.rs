@@ -11,7 +11,7 @@ use clean_slate_native_abi::status::{
 use clean_slate_runtime::picker::PickedFile;
 use clean_slate_runtime::Error;
 
-use crate::store::{name_error, Store};
+use crate::store::{name_error, Store, SAVE_UNCONFIRMED};
 
 /// Which call an armed failure hits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,9 +126,9 @@ impl MemStore {
         PickedFile::new(handle, (1 << 63) + handle, writable, name.as_bytes()).expect("a name")
     }
 
-    /// The next picked write fails (`EIO`) after `after` bytes are written. With `cleanup`
-    /// the store then leaves the file empty, as [`crate::store::DocStore`] tries to; without
-    /// it the part written stays.
+    /// The next picked write fails after `after` bytes are written. With `cleanup` the store
+    /// then leaves the file empty, as [`crate::store::DocStore`] does (`EIO`); without it the
+    /// part written stays, and the write says so ([`SAVE_UNCONFIRMED`]).
     pub fn fail_picked_write(&mut self, after: usize, cleanup: bool) {
         self.partial = Some((after, cleanup));
     }
@@ -267,8 +267,9 @@ impl Store for MemStore {
             picked.bytes = data[..after.min(data.len())].to_vec();
             if cleanup {
                 picked.bytes.clear();
+                return Err(Error::Failed(STATUS_EIO));
             }
-            return Err(Error::Failed(STATUS_EIO));
+            return Err(SAVE_UNCONFIRMED);
         }
         picked.bytes = data.to_vec();
         Ok(())

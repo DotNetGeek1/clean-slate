@@ -30,7 +30,9 @@ use core::cell::UnsafeCell;
 use clean_slate_capability::syscall_abi::SYSCALL_NR_CAP_AUDIT_READ;
 use clean_slate_capability::{ResourceClass, AUDIT_EVENT_SIZE_BYTES, LEDGER_PORT_ID};
 use clean_slate_native_abi::apps::APPS_DIRECTORY_ID;
+use clean_slate_native_abi::directory::DOCUMENTS_DIRECTORY_ID;
 use clean_slate_native_abi::ledger::LEDGER_DISCONNECT_OVERRUN;
+use clean_slate_native_abi::object::FolderRecord;
 use clean_slate_native_abi::service_ready::ServiceReadyResult;
 use clean_slate_native_abi::status::is_status;
 use clean_slate_native_abi::RecvKind;
@@ -157,6 +159,61 @@ struct LedgerPort {
 }
 
 impl LedgerPort {
+    /// Lists `folder` for the ledger's file names, calling `visit` on each child until it
+    /// returns false; false when the folder cannot be listed. Home's capability reaches
+    /// Documents too; Documents' alone reaches nothing of home's, so it names nothing a walk
+    /// from home needs. #561: the apps folder is reached through its own handle alone.
+    fn list(&self, folder: u64, visit: &mut dyn FnMut(&FolderRecord) -> bool) -> bool {
+        let handle = if folder == APPS_DIRECTORY_ID {
+            self.apps_names
+        } else if folder == DOCUMENTS_DIRECTORY_ID && self.documents_names != 0 {
+            // #573: the Documents folder by its fixed id, through its own capability.
+            self.documents_names
+        } else if self.home_names != 0 {
+            self.home_names
+        } else {
+            self.documents_names
+        };
+        if handle == 0 {
+            return false;
+        }
+        let mut entries = Folder::new(handle, folder).entries();
+        while let Some(entry) = entries.next(&mut Kernel) {
+            match entry {
+                Ok(child) if !visit(&child) => return true,
+                Ok(_) => {}
+                Err(_) => return false,
+            }
+        }
+        true
+    }
+
+    /// #573: after a drain, walks the app folders whose files had new activity, so such a file
+    /// deleted or replaced later is still shown by the name it had. Says what it learned, how
+    /// many children it listed and how long it took, in one line, when it learned a name: a
+    /// lane waits on that line before it replaces a file it made.
+    fn learn_names(&self, sink: &mut StoreSink, emit: &mut impl FnMut(&str)) {
+        if sink.ledger.is_none() || !sink.index.wants_names() {
+            return;
+        }
+        let started = now(&mut Kernel).unwrap_or(0);
+        let mut listed = 0u64;
+        let mut names = FolderNames::new(|folder, visit: &mut dyn FnMut(&FolderRecord) -> bool| {
+            self.list(folder, &mut |child| {
+                listed += 1;
+                visit(child)
+            })
+        });
+        let learned = sink.index.learn_names(&mut names);
+        if learned > 0 {
+            let ms = now(&mut Kernel).unwrap_or(started).saturating_sub(started) / 1_000_000;
+            emit_line(
+                emit,
+                format_args!("[ADT ] ledger names learned={learned} listed={listed} ms={ms}"),
+            );
+        }
+    }
+
     /// Answers every queued request; a client whose queue is full is disconnected.
     fn serve(&self, sink: &StoreSink) {
         let index = sink.ledger.as_ref().map(|_| &*sink.index);
@@ -164,33 +221,7 @@ impl LedgerPort {
             if record.kind != RecvKind::Request {
                 continue;
             }
-            // Home's capability reaches Documents too; Documents' alone reaches nothing of
-            // home's, so it names nothing a walk from home needs.
-            let handle = if self.home_names != 0 {
-                self.home_names
-            } else {
-                self.documents_names
-            };
-            let mut names = FolderNames::new(|folder, visit| {
-                // #561: the apps folder is reached through its own handle alone.
-                let handle = if folder == APPS_DIRECTORY_ID {
-                    self.apps_names
-                } else {
-                    handle
-                };
-                if handle == 0 {
-                    return false;
-                }
-                let mut entries = Folder::new(handle, folder).entries();
-                while let Some(entry) = entries.next(&mut Kernel) {
-                    match entry {
-                        Ok(child) if !visit(&child) => return true,
-                        Ok(_) => {}
-                        Err(_) => return false,
-                    }
-                }
-                true
-            });
+            let mut names = FolderNames::new(|folder, visit| self.list(folder, visit));
             let connection = record.envelope.connection;
             let mut overrun = false;
             answer(index, &record.frame, &mut names, |frame| {
@@ -371,6 +402,12 @@ pub extern "C" fn _start() -> ! {
             first = false;
             if process::report_ready(&mut Kernel, summary.records) != ServiceReadyResult::Accepted {
                 fail(console, b"[ADT ] FAIL SERVICE_READY refused");
+            }
+        }
+        // #573: after the ready report, and never on the stopping drain.
+        if !stopping {
+            if let Some(port) = port.as_ref() {
+                port.learn_names(&mut sink, &mut emit);
             }
         }
         if stopping {

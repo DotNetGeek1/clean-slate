@@ -284,6 +284,27 @@ fn check_documents_started(segment: &str) -> Result<u64, String> {
     }
 }
 
+/// #573: the audit service's `[ADT ] ledger names learned=` line after the record of a file
+/// Documents created (`[ADT ] #N <pid> create file <id> app=<Documents' row>`): the walk that
+/// followed the drain holding the create has named the file.
+fn name_learned_after_create(segment: &str) -> Result<String, String> {
+    let app = format!(" app={DOCUMENTS:#x}");
+    let at = segment
+        .lines()
+        .position(|line| {
+            line.contains("[ADT ] #")
+                && line.contains(" create file 0x")
+                && line.trim_end().ends_with(&app)
+        })
+        .ok_or_else(|| format!("no [ADT ] record of a file Documents created ({app})"))?;
+    segment
+        .lines()
+        .skip(at + 1)
+        .find(|line| line.contains("[ADT ] ledger names learned="))
+        .map(|line| line.trim_end().to_owned())
+        .ok_or_else(|| "no [ADT ] ledger names line after Documents' create".to_owned())
+}
+
 /// `[DOC ] <text>` from Documents `pid`, as a whole line ending there.
 fn doc_said(segment: &str, pid: u64, text: &str) -> Result<String, String> {
     let want = format!("[IPC ] console pid={pid}: [DOC ] {text}");
@@ -409,10 +430,16 @@ fn check_terminal_pastes(rows: &[String], bytes: usize) -> Result<(), String> {
     }
 }
 
-/// A file row's name and modes: the first two words.
-fn file_row(row: &str) -> Option<(&str, &str)> {
+/// A file row's name, whether the file is gone, and its modes: the first two words, or for a
+/// file no longer there (#573: `Documents/Untitled (gone)`, or `0x... (gone)` when the ledger
+/// never learned its name) the name, the `(gone)` mark and the modes.
+fn file_row(row: &str) -> Option<(&str, bool, &str)> {
     let mut words = row.split_whitespace();
-    Some((words.next()?, words.next()?))
+    let name = words.next()?;
+    match words.next()? {
+        "(gone)" => Some((name, true, words.next()?)),
+        modes => Some((name, false, modes)),
+    }
 }
 
 /// `ledger 0x5305 files`, once it lists the picked file: it was read and only read, the
@@ -422,9 +449,20 @@ fn check_documents_files(rows: &[String]) -> Result<(), String> {
     let mut picked = false;
     let mut own = false;
     for row in rows {
-        let Some((name, modes)) = file_row(row) else {
+        let Some((name, gone, modes)) = file_row(row) else {
             return Err(format!("ledger {DOCUMENTS:#x} files: a row {row:?}"));
         };
+        if gone {
+            // #573: a file no longer there counts as Documents' own only when the ledger saw it
+            // in Documents (a Save replaces the file it saves); a home file, or one whose name
+            // the ledger never learned, is one Documents was never handed.
+            if !name.starts_with("Documents/") {
+                return Err(format!(
+                    "Documents reached {name}, gone now, which it was never handed: {row:?}"
+                ));
+            }
+            continue;
+        }
         if name == OUTSIDE {
             if modes != "read" {
                 return Err(format!(
@@ -453,7 +491,7 @@ fn check_documents_files(rows: &[String]) -> Result<(), String> {
 fn check_picker_files(rows: &[String]) -> Result<(), String> {
     if rows
         .iter()
-        .any(|row| file_row(row).is_some_and(|(name, _)| name == "(home)"))
+        .any(|row| file_row(row).is_some_and(|(name, _, _)| name == "(home)"))
     {
         Ok(())
     } else {
@@ -694,6 +732,16 @@ fn copy(lane: &mut Lane) -> Result<(u64, Point), XtaskError> {
             doc_said(segment, documents, &format!("created name={NAME}"))?;
             check_named(segment, documents, "open", NAME, 0)
         })?;
+    // #573: Ctrl+S renames a new file over `Untitled`, and the old object is gone. The ledger
+    // shows a gone file of Documents' by the name it learned while the file was there, in the
+    // walk that follows the drain holding its create record; a gone file it never named reads
+    // as one Documents was never handed. So the save waits for that evidence, not for time.
+    let line = lane.session.wait(
+        "the ledger learned the name",
+        STEP_TIMEOUT,
+        &mut |segment| name_learned_after_create(segment),
+    )?;
+    println!("\n[SHR ] matched {line}");
     lane.type_line(TYPED_LINE)?;
     let bytes = typed_text().len();
     lane.session.mark();
@@ -1242,6 +1290,50 @@ mod tests {
             vec![good[0].clone(), good[1].clone(), file(SIBLING, "read")],
         ] {
             assert!(check_documents_files(&rows).is_err(), "{rows:?}");
+        }
+        // #573: the Untitled a Save replaced is gone and named as Documents' own: allowed.
+        let saved = vec![
+            good[0].clone(),
+            good[1].clone(),
+            file("Documents/Untitled (gone)", "create,delete"),
+            file("Documents/.documents-saving (gone)", "create,write"),
+        ];
+        assert_eq!(check_documents_files(&saved), Ok(()));
+        // Only gone: the Documents file must still be there.
+        assert!(check_documents_files(&[good[0].clone(), saved[2].clone()]).is_err());
+        // A home file Documents was never handed is caught though it is gone now: by the
+        // name and home folder the ledger last saw it under, or by its id when it never
+        // learned one; and the picked file gone is not the picked file read.
+        for gone in [
+            file(&format!("{SIBLING} (gone)"), "read,delete"),
+            file("Documents.txt (gone)", "read"),
+            file("0x800000000000000b (gone)", "create,delete"),
+            file(&format!("{OUTSIDE} (gone)"), "read"),
+            file("(home) (gone)", "read"),
+        ] {
+            let rows = vec![good[0].clone(), good[1].clone(), gone];
+            assert!(check_documents_files(&rows).is_err(), "{rows:?}");
+        }
+    }
+
+    /// #573: the save waits for the walk after the drain that holds Documents' create, not for
+    /// an earlier walk or a create of another app's.
+    #[test]
+    fn the_save_waits_for_the_name_of_the_file_documents_made() {
+        let create =
+            "[IPC ] console pid=7: [ADT ] #235 14 create file 0x800000000000000b app=0x5305";
+        let learned = "[IPC ] console pid=7: [ADT ] ledger names learned=1 listed=1 ms=0";
+        let shell = "[IPC ] console pid=7: [ADT ] #200 6 create file 0x8000000000000008 app=0x5400";
+        assert_eq!(
+            name_learned_after_create(&format!("{create}\n{learned}\n")),
+            Ok(learned.to_owned())
+        );
+        for segment in [
+            format!("{learned}\n{create}\n"),
+            format!("{shell}\n{learned}\n"),
+            format!("{create}\n"),
+        ] {
+            assert!(name_learned_after_create(&segment).is_err(), "{segment:?}");
         }
     }
 
