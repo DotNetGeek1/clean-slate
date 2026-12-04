@@ -225,7 +225,7 @@ impl Write for LineBuffer {
 // Test-only accessor to avoid widening the public API surface.
 #[cfg(test)]
 impl<C, D, const N: usize> Supervisor<C, D, N> {
-    fn registry_mut(&mut self) -> &mut ServiceRegistry<N> {
+    pub(crate) fn registry_mut(&mut self) -> &mut ServiceRegistry<N> {
         &mut self.registry
     }
 }

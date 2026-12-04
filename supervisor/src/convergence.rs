@@ -68,6 +68,9 @@ pub struct ConvergedSupervisor<C, D, const N: usize> {
     /// #373: set for a system stop. No failure schedules a restart, and none that was
     /// scheduled runs.
     restarts_suspended: bool,
+    /// #575: services whose due restart failed in a pass, until [`Self::take_failed_restarts`]
+    /// takes them. A failure is its own row's, never the caller's.
+    failed_restarts: [Option<ServiceId>; N],
 }
 
 impl<C, D, const N: usize> ConvergedSupervisor<C, D, N>
@@ -90,7 +93,14 @@ where
             now: 0,
             dep_health: DependencyHealthSnapshot::empty(),
             restarts_suspended: false,
+            failed_restarts: [None; N],
         }
+    }
+
+    /// #575: the services whose due restart failed since the last call, for the caller to give
+    /// up. Each one's retry is dropped; the restarts of other services due in the same pass ran.
+    pub fn take_failed_restarts(&mut self) -> [Option<ServiceId>; N] {
+        core::mem::replace(&mut self.failed_restarts, [None; N])
     }
 
     /// #373: from now on no restart policy fires, for failures already seen or to come. There
@@ -443,7 +453,14 @@ where
             }
             let service = slot.service;
             let attempt = slot.scheduled_attempt;
-            self.try_execute_restart(service, attempt)?;
+            // #575: an error is this service's own: its retry is dropped and the caller is
+            // told which service failed, and the other services due in this pass still run.
+            if self.try_execute_restart(service, attempt).is_err() {
+                if let Some(slot) = self.recovery[index].as_mut() {
+                    slot.runtime.clear_pending_after_attempt();
+                }
+                self.failed_restarts[index] = Some(service);
+            }
         }
         Ok(())
     }
@@ -479,16 +496,20 @@ where
             slot.runtime.record_attempt_started(attempt);
         }
 
-        // #575: the pending retry is cleared only once the kernel has taken the start. A
-        // refused start (the process table full, say) is this service's failure, not the
-        // caller's: it spends the attempt and is retried after the next back-off, or the
-        // restart policy is exhausted. Other services due in the same pass still run.
-        if self.supervisor.issue_restart_sequence(service).is_err() {
+        // #575: the pending retry is cleared only once the kernel has taken the restart. A
+        // control the kernel refused (`Restart`, or `Start` with the process table full, say)
+        // spends the attempt and is retried after the next back-off, or the restart policy is
+        // exhausted. A registry that cannot follow a control the kernel took is out of step
+        // with the kernel: no retry is issued on its word (a lone `Start` against an instance
+        // that may run), and the error is the service's own (see `drive_pending_restarts`).
+        let issued = self.supervisor.issue_restart_sequence(service);
+        if let Err(SupervisorError::Control(_)) = issued {
             return self.on_restart_failed(service, attempt);
         }
         if let Ok(slot) = self.recovery_slot_mut(service) {
             slot.runtime.clear_pending_after_attempt();
         }
+        issued.map_err(ConvergedSupervisorError::Supervisor)?;
         self.drain_events(service)?;
         self.supervisor
             .log_service_state_public(service)
@@ -746,5 +767,9 @@ where
 {
     pub fn set_now(&mut self, now: MonotonicTicks) {
         self.set_virtual_ticks(now);
+    }
+
+    pub(crate) fn supervisor_mut(&mut self) -> &mut Supervisor<C, D, N> {
+        &mut self.supervisor
     }
 }

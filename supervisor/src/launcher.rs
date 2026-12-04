@@ -117,15 +117,19 @@ impl Launcher {
             }
             Ok(LauncherRequest::Start(name)) => {
                 let (result, service) = init.launch(now, name.as_bytes(), pid);
+                let posted = port.post(
+                    connection,
+                    &LauncherEvent::StartResult { result, service }.encode(),
+                );
+                // #582: only after the answer, so nothing before it tells a refused unlisted
+                // row from a name no row has. The kernel's request in service is unchanged by
+                // the post; only init's next receive replaces it.
                 if let Some(reason) = init.take_launch_refusal() {
                     if let Err(status) = port.report_launch_refusal(reason) {
                         init.launch_refusal_report_failed(reason, status);
                     }
                 }
-                port.post(
-                    connection,
-                    &LauncherEvent::StartResult { result, service }.encode(),
-                )
+                posted
             }
             Err(_) => Err(PostRefused),
         };
@@ -191,7 +195,7 @@ impl Launcher {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::system_init::tests::Harness;
+    use crate::system_init::tests::{Harness, SharedLog};
     use clean_slate_native_abi::launcher::StopAction;
     use clean_slate_native_abi::launcher::{AppName, AppState, StartResult};
     use clean_slate_service_fixtures::manifest::{
@@ -214,15 +218,26 @@ mod tests {
         refusals: Vec<LaunchRefusal>,
         /// The status the kernel answers a refusal report with, when it refuses it.
         report_status: Option<u64>,
+        /// When set, every post and report is also a line in init's log, in order.
+        trace: Option<SharedLog>,
     }
 
     impl LauncherPort for Port {
         fn report_launch_refusal(&mut self, reason: LaunchRefusal) -> Result<(), u64> {
+            if let Some(trace) = &self.trace {
+                trace.push(format!("port: report {reason:?}"));
+            }
             self.refusals.push(reason);
             self.report_status.map_or(Ok(()), Err)
         }
 
         fn post(&mut self, connection: u64, frame: &Frame) -> Result<(), PostRefused> {
+            if let Some(trace) = &self.trace {
+                trace.push(format!(
+                    "port: post {connection} {:?}",
+                    LauncherEvent::decode(frame)
+                ));
+            }
             if self.full.contains(&connection) {
                 return Err(PostRefused);
             }
@@ -578,6 +593,41 @@ mod tests {
             rig.request_from(7, pid, start("playground"));
             assert_eq!(rig.last(), result(StartResult::AlreadyRunning), "pid {pid}");
         }
+    }
+
+    /// #582: init does the same things, in the same order, up to and including posting the
+    /// answer, whether a client asks for the unlisted row or for a name no row has; the log
+    /// line and the report to the kernel come only after the answer.
+    #[test]
+    fn nothing_before_the_answer_tells_an_unlisted_row_from_an_unknown_name() {
+        let (mut rig, [_, desktop, _]) = unlisted_rig();
+        let log = rig.harness.log();
+        rig.port.trace = Some(log.clone());
+        let mut actions = |name: &str| {
+            let from = log.lines().len();
+            rig.request_from(7, desktop, start(name));
+            let lines = log.lines()[from..].to_vec();
+            let post = lines
+                .iter()
+                .position(|line| line.starts_with("port: post"))
+                .expect("an answer");
+            (lines[..=post].to_vec(), lines[post + 1..].to_vec())
+        };
+        let (unlisted, unlisted_after) = actions("hostile-window");
+        let (unknown, unknown_after) = actions("no-such-row");
+        assert_eq!(unlisted, unknown);
+        assert_eq!(unlisted.len(), 1, "the answer is the first thing init does");
+        assert_eq!(
+            unlisted_after,
+            [
+                format!(
+                    "[INIT] launch service={} result=refused: not listed, pid={desktop}",
+                    HOSTILE_SERVICE_ID.0
+                ),
+                "port: report NotListed".to_string(),
+            ]
+        );
+        assert!(unknown_after.is_empty());
     }
 
     /// #582: a refused start of the unlisted row from the desktop shell is reported once for

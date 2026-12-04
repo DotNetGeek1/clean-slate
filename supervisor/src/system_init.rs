@@ -187,8 +187,9 @@ pub struct SystemInit<C, D, const N: usize> {
     ready_timeout_ns: u64,
     settled_announced: bool,
     system_stop: Option<SystemStop<N>>,
-    /// #582: why the last launch was refused, until [`Self::take_launch_refusal`] takes it.
-    launch_refusal: Option<LaunchRefusal>,
+    /// #582: why the last launch was refused, with the row and the requester, until
+    /// [`Self::take_launch_refusal`] takes it.
+    launch_refusal: Option<(LaunchRefusal, u32, u64)>,
 }
 
 impl<C, D, const N: usize> SystemInit<C, D, N>
@@ -439,6 +440,11 @@ where
     }
 
     fn reconcile(&mut self, now: MonotonicTicks) {
+        // #575: a due restart that failed other than by the kernel refusing it (the registry
+        // out of step with the kernel, say) gives up that row, not the row whose message ran it.
+        for service in self.supervisor.take_failed_restarts().into_iter().flatten() {
+            self.give_up(service, "restart failed");
+        }
         for index in 0..N {
             if self.slots[index].is_some_and(|slot| {
                 slot.spec.start == Start::AtBootOnce
@@ -902,9 +908,11 @@ where
     /// `requester` is the client's pid from the kernel's envelope on its request (#480). A row
     /// that is not listed ([`ServiceSpec::listed`], the hostile fixture's window) is started
     /// only for the live instance of [`UNLISTED_STARTER`], the serial shell's row; anyone else
-    /// is answered as for a name no row has, and init logs the refusal. #582: that refusal, and
-    /// one because a system stop is under way, is also left for [`Self::take_launch_refusal`],
-    /// so the caller can report it to the kernel for the audit chain.
+    /// is answered as for a name no row has. #582: that refusal, and one because a system stop
+    /// is under way, is left for [`Self::take_launch_refusal`], which the caller calls once it
+    /// has posted the answer: it logs the unlisted refusal then, and the caller reports either
+    /// to the kernel for the audit chain. Nothing init does before the answer tells a refused
+    /// unlisted row from a name no row has.
     pub fn launch(
         &mut self,
         now: MonotonicTicks,
@@ -925,11 +933,7 @@ where
                 .query(UNLISTED_STARTER)
                 .and_then(|snapshot| snapshot.active_pid);
             if starter != Some(requester) || requester == 0 {
-                let service = slot.spec.id.0;
-                let _ = self.emit(format_args!(
-                    "[INIT] launch service={service} result=refused: not listed, pid={requester}"
-                ));
-                self.launch_refusal = Some(LaunchRefusal::NotListed);
+                self.launch_refusal = Some((LaunchRefusal::NotListed, slot.spec.id.0, requester));
                 return (StartResult::UnknownName, 0);
             }
         }
@@ -950,7 +954,7 @@ where
             let _ = self.emit(format_args!(
                 "[INIT] launch service={service} result=refused: system stopping"
             ));
-            self.launch_refusal = Some(LaunchRefusal::SystemStopping);
+            self.launch_refusal = Some((LaunchRefusal::SystemStopping, service, 0));
             return (StartResult::Refused, service);
         }
         let Some(index) = self.slots.iter().position(|slot| {
@@ -982,9 +986,17 @@ where
     }
 
     /// #582: why the last [`Self::launch`] was refused, when it was refused for a reason the
-    /// audit chain records; taken once.
+    /// audit chain records; taken once, after the answer is posted. A refusal of an unlisted
+    /// row is logged here, not in [`Self::launch`], so that init logs nothing before answering
+    /// it that it would not log for a name no row has.
     pub fn take_launch_refusal(&mut self) -> Option<LaunchRefusal> {
-        self.launch_refusal.take()
+        let (reason, service, requester) = self.launch_refusal.take()?;
+        if reason == LaunchRefusal::NotListed {
+            let _ = self.emit(format_args!(
+                "[INIT] launch service={service} result=refused: not listed, pid={requester}"
+            ));
+        }
+        Some(reason)
     }
 
     /// #582: the kernel wrote no audit record for a launch refusal init reported; `status` is
@@ -1548,9 +1560,10 @@ pub(crate) mod tests {
         live: Vec<(ServiceId, ServiceInstanceId)>,
         generations: Vec<(ServiceId, u32)>,
         polls: usize,
-        /// #575: how many more `Start`s of each service the kernel refuses (its process table
-        /// full, say). A refused start is not recorded and leaves no instance.
-        refuse_starts: Vec<(ServiceId, usize)>,
+        /// #575: how many more controls of each kind for each service the kernel refuses (a
+        /// `Start` with its process table full, say). A refused control is not recorded and
+        /// changes nothing.
+        refuse: Vec<(ServiceId, ControlRequestKind, usize)>,
     }
 
     impl KernelModel {
@@ -1574,15 +1587,11 @@ pub(crate) mod tests {
     impl LifecycleControl for SharedKernel {
         fn issue_control(&mut self, request: ControlRequest) -> Result<(), LifecycleControlError> {
             let mut model = self.0.borrow_mut();
-            if request.kind == ControlRequestKind::Start {
-                if let Some((_, left)) = model
-                    .refuse_starts
-                    .iter_mut()
-                    .find(|(id, left)| *id == request.service && *left > 0)
-                {
-                    *left -= 1;
-                    return Err(LifecycleControlError::TransportFailed);
-                }
+            if let Some((_, _, left)) = model.refuse.iter_mut().find(|(id, kind, left)| {
+                *id == request.service && *kind == request.kind && *left > 0
+            }) {
+                *left -= 1;
+                return Err(LifecycleControlError::TransportFailed);
             }
             model.fake.issue_control(request)?;
             match request.kind {
@@ -1639,6 +1648,17 @@ pub(crate) mod tests {
     #[derive(Clone, Default)]
     pub(crate) struct SharedLog(Rc<RefCell<Vec<String>>>);
 
+    impl SharedLog {
+        /// A line from a test double, in order with init's own lines.
+        pub(crate) fn push(&self, line: String) {
+            self.0.borrow_mut().push(line);
+        }
+
+        pub(crate) fn lines(&self) -> Vec<String> {
+            self.0.borrow().clone()
+        }
+    }
+
     impl DiagnosticSink for SharedLog {
         fn emit_line(&mut self, line: &str) -> Result<(), SupervisorError> {
             self.0.borrow_mut().push(line.trim_end().to_string());
@@ -1673,6 +1693,11 @@ pub(crate) mod tests {
     }
 
     impl Harness {
+        /// Init's log, for a test double to interleave its own actions with init's lines.
+        pub(crate) fn log(&self) -> SharedLog {
+            self.log.clone()
+        }
+
         fn boot() -> Self {
             Self::boot_manifest(SYSTEM_MANIFEST)
         }
@@ -3524,11 +3549,16 @@ pub(crate) mod tests {
         impl Harness {
             /// The kernel refuses the next `count` starts of `service`.
             fn refuse_starts(&self, service: ServiceId, count: usize) {
+                self.refuse(service, ControlRequestKind::Start, count);
+            }
+
+            /// The kernel refuses the next `count` controls of `kind` for `service`.
+            fn refuse(&self, service: ServiceId, kind: ControlRequestKind, count: usize) {
                 self.kernel
                     .0
                     .borrow_mut()
-                    .refuse_starts
-                    .push((service, count));
+                    .refuse
+                    .push((service, kind, count));
             }
 
             /// The default manifest booted with every row ready and init settled, at 2 s.
@@ -3806,6 +3836,113 @@ pub(crate) mod tests {
                 .iter()
                 .any(|(_, kind)| *kind == ControlRequestKind::Start));
             assert_eq!(harness.lines_with("[SUP ] restart failed").len(), 1);
+        }
+
+        /// A refused `Restart` (not only a refused `Start`) spends the attempt and is retried
+        /// whole: the next attempt issues `Restart` again, since the old instance was not
+        /// ended.
+        #[test]
+        fn a_refused_restart_is_retried_after_its_back_off_and_succeeds() {
+            let mut harness = Harness::boot_settled();
+            harness.refuse(STORAGE_SERVICE_ID, ControlRequestKind::Restart, 1);
+            harness.report(10 * SECOND, STORAGE_SERVICE_ID, LifecycleEventKind::Faulted);
+            let from = harness.requests().len();
+            harness.init.on_wake(12 * SECOND, None);
+            assert_eq!(
+                harness.requests()[from..],
+                [],
+                "the refused restart is not recorded"
+            );
+            assert_eq!(
+                harness.lines_with("[SUP ] restart failed"),
+                ["[SUP ] restart failed service=20736 attempt=1"]
+            );
+            assert_eq!(
+                harness.state(STORAGE_SERVICE_ID),
+                ServiceLifecycleState::Faulted
+            );
+            assert_eq!(harness.init.next_deadline(), Some(16 * SECOND));
+
+            harness.init.on_wake(16 * SECOND, None);
+            assert_eq!(
+                harness.requests()[from..],
+                [
+                    (STORAGE_SERVICE_ID, ControlRequestKind::Restart),
+                    (STORAGE_SERVICE_ID, ControlRequestKind::Start),
+                ]
+            );
+            harness.report(17 * SECOND, STORAGE_SERVICE_ID, LifecycleEventKind::Ready);
+            assert!(harness.init.is_settled());
+            assert!(harness.lines_with("[INIT] gave up").is_empty());
+        }
+
+        /// The kernel takes the `Restart` but init's registry cannot follow it (out of step with
+        /// the kernel, here forced): that is no refusal. No retry runs on the registry's word,
+        /// so no lone `Start` is issued, no restart attempt is spent, and the row (not the one
+        /// whose message ran the pass) is given up once.
+        #[test]
+        fn a_restart_the_kernel_took_but_the_registry_cannot_follow_is_not_retried() {
+            let mut harness = Harness::boot_settled();
+            harness.report(10 * SECOND, STORAGE_SERVICE_ID, LifecycleEventKind::Faulted);
+            harness
+                .init
+                .supervisor
+                .supervisor_mut()
+                .registry_mut()
+                .apply_control(ControlRequest::new(
+                    STORAGE_SERVICE_ID,
+                    ControlRequestKind::Start,
+                ))
+                .expect("registry alone: Faulted to Starting");
+            let from = harness.requests().len();
+            harness.init.on_wake(12 * SECOND, None);
+            assert_eq!(
+                harness.requests()[from..],
+                [(STORAGE_SERVICE_ID, ControlRequestKind::Restart)]
+            );
+            assert!(harness.lines_with("[SUP ] restart failed").is_empty());
+            assert_eq!(
+                harness.lines_with("[INIT] gave up"),
+                ["[INIT] gave up service=20736: restart failed"]
+            );
+            harness.run_until(600 * SECOND);
+            assert_eq!(
+                harness.requests()[from..],
+                [(STORAGE_SERVICE_ID, ControlRequestKind::Restart)],
+                "no lone Start, then or later"
+            );
+            assert_eq!(harness.lines_with("[INIT] gave up").len(), 1);
+        }
+
+        /// A due restart that fails is its own row's failure: another row due in the same pass
+        /// still restarts, and the row whose message ran the pass is not given up.
+        #[test]
+        fn a_failed_restart_does_not_stop_another_due_restart_in_the_same_pass() {
+            let mut harness = Harness::boot_settled();
+            harness.report(10 * SECOND, STORAGE_SERVICE_ID, LifecycleEventKind::Faulted);
+            harness.report(10 * SECOND, CONSOLE_SERVICE_ID, LifecycleEventKind::Faulted);
+            harness
+                .init
+                .supervisor
+                .supervisor_mut()
+                .registry_mut()
+                .apply_control(ControlRequest::new(
+                    STORAGE_SERVICE_ID,
+                    ControlRequestKind::Start,
+                ))
+                .expect("registry alone: Faulted to Starting");
+            harness.init.on_wake(12 * SECOND, None);
+            assert_eq!(
+                harness.lines_with("[INIT] gave up"),
+                ["[INIT] gave up service=20736: restart failed"]
+            );
+            assert_eq!(harness.starts_of(CONSOLE_SERVICE_ID), 2);
+            harness.report(13 * SECOND, CONSOLE_SERVICE_ID, LifecycleEventKind::Ready);
+            assert_eq!(
+                harness.state(CONSOLE_SERVICE_ID),
+                ServiceLifecycleState::Running
+            );
+            assert_eq!(harness.lines_with("[INIT] gave up").len(), 1);
         }
 
         /// Every line the refusal paths log fits one console message.
