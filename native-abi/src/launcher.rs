@@ -3,7 +3,11 @@
 //!
 //! Init serves one port, `ResourceRef::launcher_port()`, registered by the kernel when it
 //! launches init; init's `LAUNCH_SERVE` handle is in its bootstrap page. A row with
-//! `Grant::LauncherClient` gets a root `LAUNCH_CONNECT` on it. There is no exec of a path:
+//! `Grant::LauncherClient` gets a root `LAUNCH_CONNECT | LAUNCH_START` on it. #600: a row with
+//! `Grant::LauncherStartWith` (the file picker) gets `LAUNCH_CONNECT` alone, which allows
+//! `START_WITH` only: init answers its `LIST` with an empty list and its `START` with
+//! [`StartResult::Refused`], sends it no `CHANGED`, and the kernel records each such refusal
+//! ([`LauncherRequest::refused_without_start_right`]). There is no exec of a path:
 //! a name names a manifest row that declares it, and init starts that row with exactly the
 //! grants the row declares, as it does at boot.
 //!
@@ -185,7 +189,8 @@ pub enum StartResult {
     /// The row's instance ended and init is restarting it, or a row it depends on is not
     /// running yet; ask again later.
     Busy = 3,
-    /// Init gave up on the row or on a row it depends on, or the kernel refused the start.
+    /// Init gave up on the row or on a row it depends on, the kernel refused the start, or
+    /// (#600) the connection lacks `LAUNCH_START`, whatever the name (service 0).
     Refused = 4,
     /// A `START_WITH` (#459) the kernel would not attach a file to: the row takes no hand-over,
     /// or the client staged none for it. Nothing was started.
@@ -279,15 +284,24 @@ impl StopResult {
     }
 }
 
-/// Why init refused a `START` it reports to the kernel for the audit chain (#582), with
-/// `PORT_OP_REPORT_LAUNCH_REFUSAL` (`crate::port`). The client's answer does not change.
+/// #596: set in the `reason` of a launcher request record (`crate::port::PortRecvRecord`)
+/// when the requester was the live instance of the serial shell's row, the only one that may
+/// start a row that is not listed (#480), at the moment init received the request. The kernel
+/// stamps it, and records the not-listed refusal of a request without it, at that same
+/// receive; init decides from the stamp, never from its own view of which instance is live,
+/// so the two cannot disagree. Every other bit is 0.
+pub const LAUNCHER_FROM_UNLISTED_STARTER: u32 = 1 << 0;
+
+/// Why a `START` was refused, in the audit chain (#582). The client's answer does not change.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LaunchRefusal {
     /// A system stop is under way (#373): the client was answered [`StartResult::Refused`].
+    /// Init reports it with `PORT_OP_REPORT_LAUNCH_REFUSAL` (`crate::port`) after answering.
     SystemStopping = 1,
     /// The row is not listed (#480) and the client is not the serial shell's live instance:
-    /// answered [`StartResult::UnknownName`], as for a name no row has.
+    /// answered [`StartResult::UnknownName`], as for a name no row has. #596: the kernel
+    /// records it itself when init receives the request, and refuses it as a report.
     NotListed = 2,
 }
 
@@ -331,6 +345,15 @@ impl LauncherRequest {
             }
         }
         frame
+    }
+
+    /// #600: whether a connection whose capability holds `rights` (the bits the kernel stamps
+    /// on the request's envelope) is refused this request for want of `LAUNCH_START`: `LIST`
+    /// and `START` need it, `START_WITH` and `SYSTEM_STOP` do not. The kernel records the
+    /// refusal when init receives the request, and init answers it, both by this.
+    pub fn refused_without_start_right(&self, rights: u32) -> bool {
+        matches!(self, Self::List | Self::Start(_))
+            && rights & clean_slate_capability::Rights::LAUNCH_START.bits() == 0
     }
 
     pub fn decode(frame: &Frame) -> Result<Self, LauncherFrameError> {
@@ -491,6 +514,23 @@ mod tests {
 
     fn name(text: &str) -> AppName {
         AppName::new(text.as_bytes()).unwrap()
+    }
+
+    /// #600: without `LAUNCH_START` a connection may send only `START_WITH` and `SYSTEM_STOP`.
+    #[test]
+    fn list_and_start_need_the_start_right_and_start_with_does_not() {
+        use clean_slate_capability::Rights;
+        let connect = Rights::LAUNCH_CONNECT.bits();
+        let full = Rights::LAUNCH_CONNECT.union(Rights::LAUNCH_START).bits();
+        for (request, needs) in [
+            (LauncherRequest::List, true),
+            (LauncherRequest::Start(name("documents")), true),
+            (LauncherRequest::StartWith(name("documents")), false),
+            (LauncherRequest::SystemStop(StopAction::PowerOff), false),
+        ] {
+            assert_eq!(request.refused_without_start_right(connect), needs);
+            assert!(!request.refused_without_start_right(full));
+        }
     }
 
     #[test]

@@ -53,8 +53,9 @@ impl Rights {
     /// the attached front end and its input comes only from there (the terminal's shell, #311).
     /// Only a manifest row grants it at the root; forks inherit it.
     pub const CONSOLE_SESSION: Self = Self(1 << 23);
-    /// Ask init, over the launcher port, to start a manifest row by name and list the rows it
-    /// may start (the desktop shell, #237).
+    /// Connect to init's launcher port (#237). Alone it allows only `START_WITH` (#600, the
+    /// file picker); with [`Self::LAUNCH_START`] the client may also list the rows and start
+    /// one by name (the desktop shell, the native shells).
     pub const LAUNCH_CONNECT: Self = Self(1 << 24);
     /// Serve the launcher port (init only).
     pub const LAUNCH_SERVE: Self = Self(1 << 25);
@@ -81,6 +82,12 @@ impl Rights {
     /// console; so it costs no new bit. Only a manifest row's `Grant::GraphicsSettings`
     /// grants it; it adds no surface role.
     pub const GFX_SETTINGS: Self = Self::WRITE;
+    /// On the launcher port, beside `LAUNCH_CONNECT` (#600): `LIST` the rows and plain-`START`
+    /// one, and get the `CHANGED` stream. A connection without it may send only `START_WITH`
+    /// (start an app with a file the client staged for it) and `SYSTEM_STOP` (which also needs
+    /// `LAUNCH_POWER`). It is the `WRITE` bit, which means nothing else on a `Launcher`
+    /// capability, so it costs no new bit; delegation can drop it, never add it.
+    pub const LAUNCH_START: Self = Self::WRITE;
 
     const ALL_KNOWN: u32 = (1 << 0)
         | (1 << 1)
@@ -224,6 +231,7 @@ impl Rights {
             // Connecting may be delegated as on the other ports; serving is init's alone.
             ResourceClass::Launcher => Self(
                 Self::LAUNCH_CONNECT.0
+                    | Self::LAUNCH_START.0
                     | Self::LAUNCH_SERVE.0
                     | Self::LAUNCH_POWER.0
                     | Self::DELEGATE.0
@@ -275,6 +283,28 @@ impl Rights {
 
     /// Lowercase, pipe-separated names in deterministic bit order.
     pub fn write_names(&self, f: &mut impl fmt::Write) -> fmt::Result {
+        self.write_names_as(f, |_, name| name)
+    }
+
+    /// [`Self::write_names`] for rights on a capability of `class`, naming a bit by the meaning
+    /// that class gives it: on a `Launcher` capability the `WRITE` bit is `launch_start` (#600),
+    /// so a refused `LIST` reads `launch_start`, not `write`. Every other bit, and every other
+    /// class, is named as [`Self::write_names`] names it.
+    pub fn write_names_for(&self, class: ResourceClass, f: &mut impl fmt::Write) -> fmt::Result {
+        self.write_names_as(f, |bit, name| {
+            if matches!(class, ResourceClass::Launcher) && bit == Self::LAUNCH_START.0 {
+                "launch_start"
+            } else {
+                name
+            }
+        })
+    }
+
+    fn write_names_as(
+        &self,
+        f: &mut impl fmt::Write,
+        rename: impl Fn(u32, &'static str) -> &'static str,
+    ) -> fmt::Result {
         const NAMES: [(&str, u32); 31] = [
             ("read", 1 << 0),
             ("write", 1 << 1),
@@ -314,7 +344,7 @@ impl Rights {
                 if !first {
                     f.write_str("|")?;
                 }
-                f.write_str(name)?;
+                f.write_str(rename(bit, name))?;
                 first = false;
             }
         }
