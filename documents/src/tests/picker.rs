@@ -1004,3 +1004,67 @@ fn the_title_bar_buttons_fit_their_labels_and_leave_the_name_room() {
     };
     assert!(width + 16 <= button_rect(Button::Prompt(0), Some(&prompt)).unwrap().width);
 }
+
+/// #459: a file handed over at the start opens as a picked one: its own text, from elsewhere,
+/// never saved in place, and the console line names no file.
+#[test]
+fn a_handed_over_file_opens_at_the_start_over_the_restored_document() {
+    let mut store = MemStore::with(&[("notes", b"n\n")]);
+    let mut app = App::new(SMALL);
+    app.refresh(&mut store);
+    app.open(name("notes"), &mut store);
+    let file = store.pick("note.txt", b"hello\n", false);
+    app.open_handed(&file, &mut store);
+    let open = app.open_file().copied().expect("open");
+    assert!(open.elsewhere);
+    assert_eq!(open.name, name("note.txt"));
+    assert_eq!(app.editor().text(), "hello\n");
+    assert_eq!(app.files().len(), 1, "Documents is listed as it was");
+    let lines = app.take_lines();
+    assert!(
+        lines.iter().any(|l| l == "[DOC ] handed-over writable=0\n"),
+        "{lines:?}"
+    );
+    assert!(lines.iter().all(|l| !l.contains("note.txt")), "{lines:?}");
+    // A writable hand-over says so.
+    let file = store.pick("draft.txt", b"d\n", true);
+    app.open_handed(&file, &mut store);
+    assert_eq!(app.editor().text(), "d\n");
+    assert!(app
+        .take_lines()
+        .iter()
+        .any(|l| l == "[DOC ] handed-over writable=1\n"));
+}
+
+/// #459: a handed-over file removed before the app reads it, or a handle the app's table does
+/// not hold as a hand-over mints it (revoked: the shell that handed it exited), is not opened;
+/// the notice says why and the document open before stays.
+#[test]
+fn a_handed_over_file_that_is_gone_or_revoked_is_not_opened() {
+    use clean_slate_native_abi::status::STATUS_ENOENT;
+    for (error, revoke) in [(Some(Error::Failed(STATUS_ENOENT)), false), (None, true)] {
+        let mut store = MemStore::with(&[("notes", b"n\n")]);
+        let mut app = App::new(SMALL);
+        app.refresh(&mut store);
+        app.open(name("notes"), &mut store);
+        let file = store.pick("note.txt", b"hello\n", false);
+        if let Some(error) = error {
+            store.fail_next(Op::Picked, error);
+        }
+        if revoke {
+            store.revoke_picks();
+        }
+        app.open_handed(&file, &mut store);
+        assert_eq!(app.editor().text(), "n\n", "{error:?}");
+        assert!(!app.open_file().unwrap().elsewhere);
+        let notice = app.notice().map(|n| n.text.clone()).unwrap_or_default();
+        assert!(notice.starts_with("Not opened"), "{notice}");
+        let lines = app.take_lines();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("[DOC ] error op=open-handed status=")),
+            "{lines:?}"
+        );
+    }
+}

@@ -1,15 +1,26 @@
-//! [`Files`] over the runtime: listings through the picker's folder capability, and the
-//! kernel's pick (`clean_slate_runtime::picker::grant`).
+//! [`Files`] over the runtime: listings through the picker's folder capability, the kernel's
+//! pick (`clean_slate_runtime::picker::grant`), and (#459) the hand-over to Documents
+//! (`clean_slate_runtime::handover::stage`, then the launcher's `START_WITH`).
 
 use alloc::vec::Vec;
 
 use clean_slate_graphics::protocol::picker::PickMode;
+use clean_slate_native_abi::launcher::{LauncherEvent, StartResult};
 use clean_slate_native_abi::object::FolderRecord;
+use clean_slate_native_abi::status::STATUS_ENOENT;
+use clean_slate_runtime::handover::{stage, HandOverMode};
+use clean_slate_runtime::launcher::Launcher;
+use clean_slate_runtime::port::{self, Deadline, Wait};
 use clean_slate_runtime::storage::Folder;
 use clean_slate_runtime::Syscalls;
 
 use crate::session::{Files, HostError};
 use crate::state::MAX_ENTRIES;
+
+/// The app "Open in Documents" starts (#459): its launcher name.
+pub const OPEN_WITH_APP: &str = "documents";
+/// How long the launcher may take to answer.
+const LAUNCHER_TIMEOUT_NS: u64 = 5_000_000_000;
 
 /// The picker's storage: its folder capability `handle`, naming folder `root`.
 pub struct RuntimeFiles<S: Syscalls> {
@@ -47,5 +58,146 @@ impl<S: Syscalls> Files for RuntimeFiles<S> {
         mode: PickMode,
     ) -> Result<(u64, FolderRecord), HostError> {
         clean_slate_runtime::picker::grant(&mut self.sys, self.root, folder, name, mode)
+    }
+
+    fn open_with(&mut self, folder: u64, name: &[u8]) -> Result<StartResult, HostError> {
+        // The connection is held only for this, so the picker never keeps one of init's few
+        // launcher slots.
+        let launcher = Launcher::connect(&mut self.sys)?;
+        let result = open_with_over(&mut self.sys, launcher, self.root, folder, name);
+        let _ = launcher.connection().close(&mut self.sys, 0);
+        result
+    }
+}
+
+/// Finds Documents' row in the launcher's list, stages the file for it (read only: the person
+/// chose to open it), then asks init to start it with the file and waits for the answer.
+fn open_with_over<S: Syscalls>(
+    sys: &mut S,
+    launcher: Launcher,
+    root: Folder,
+    folder: u64,
+    name: &[u8],
+) -> Result<StartResult, HostError> {
+    let deadline = Deadline::after(port::now(sys)?, LAUNCHER_TIMEOUT_NS);
+    launcher.request_list(sys)?;
+    let mut service = None;
+    loop {
+        match launcher.next_event(sys, Wait::Until(deadline))? {
+            LauncherEvent::Entry(entry) if entry.name.as_str() == OPEN_WITH_APP => {
+                service = Some(entry.service);
+            }
+            LauncherEvent::ListEnd { .. } => break,
+            _ => {}
+        }
+    }
+    let service = service.ok_or(HostError::Failed(STATUS_ENOENT))?;
+    stage(sys, root, folder, name, service, HandOverMode::Read)?;
+    launcher.request_start_with(sys, OPEN_WITH_APP)?;
+    loop {
+        if let LauncherEvent::StartResult { result, .. } =
+            launcher.next_event(sys, Wait::Until(deadline))?
+        {
+            return Ok(result);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clean_slate_native_abi::directory::HOME_DIRECTORY_ID;
+    use clean_slate_native_abi::launcher::{AppEntry, AppName, AppState, LauncherRequest};
+    use clean_slate_runtime::fake::FakeKernel;
+
+    fn documents() -> AppEntry {
+        AppEntry {
+            service: 0x5305,
+            state: AppState::Idle,
+            generation: 0,
+            pid: 0,
+            name: AppName::new(b"documents").unwrap(),
+        }
+    }
+
+    /// The picker's files over a fake kernel with home and `notes.txt` in it.
+    fn files(may: bool) -> (RuntimeFiles<FakeKernel>, u64) {
+        let mut sys = FakeKernel::new();
+        sys.grant_directory(0x48, HOME_DIRECTORY_ID);
+        if may {
+            sys.allow_hand_over();
+        }
+        let note = Folder::new(0x48, HOME_DIRECTORY_ID)
+            .create_file(&mut sys, b"notes.txt")
+            .unwrap();
+        (RuntimeFiles::new(sys, 0x48, HOME_DIRECTORY_ID), note.id)
+    }
+
+    /// #459: the file is staged for Documents' row, read only, then Documents is started
+    /// with it.
+    #[test]
+    fn open_with_stages_the_file_for_documents_then_starts_it() {
+        let (mut files, note) = files(true);
+        files
+            .sys
+            .server_post(&LauncherEvent::Entry(documents()).encode());
+        files
+            .sys
+            .server_post(&LauncherEvent::ListEnd { count: 1 }.encode());
+        files.sys.server_post(
+            &LauncherEvent::StartResult {
+                result: StartResult::Started,
+                service: 0x5305,
+            }
+            .encode(),
+        );
+        assert_eq!(
+            files.open_with(HOME_DIRECTORY_ID, b"notes.txt"),
+            Ok(StartResult::Started)
+        );
+        assert_eq!(
+            files.sys.hand_overs(),
+            [(note, 0x5305, HandOverMode::Read as u64)]
+        );
+        assert_eq!(
+            LauncherRequest::decode(&files.sys.server_recv_frame().unwrap()),
+            Ok(LauncherRequest::List)
+        );
+        assert_eq!(
+            LauncherRequest::decode(&files.sys.server_recv_frame().unwrap()),
+            Ok(LauncherRequest::StartWith(
+                AppName::new(b"documents").unwrap()
+            ))
+        );
+    }
+
+    /// #459: no Documents row, or a refused stage, never reaches `START_WITH`.
+    #[test]
+    fn open_with_starts_nothing_without_documents_or_a_stage() {
+        use clean_slate_native_abi::status::STATUS_EACCES;
+        for (may, listed, want) in [
+            (true, false, HostError::Failed(STATUS_ENOENT)),
+            (false, true, HostError::Failed(STATUS_EACCES)),
+        ] {
+            let (mut files, _) = files(may);
+            if listed {
+                files
+                    .sys
+                    .server_post(&LauncherEvent::Entry(documents()).encode());
+            }
+            files
+                .sys
+                .server_post(&LauncherEvent::ListEnd { count: 1 }.encode());
+            assert_eq!(
+                files.open_with(HOME_DIRECTORY_ID, b"notes.txt"),
+                Err(want)
+            );
+            assert!(files.sys.hand_overs().is_empty());
+            assert_eq!(
+                LauncherRequest::decode(&files.sys.server_recv_frame().unwrap()),
+                Ok(LauncherRequest::List)
+            );
+            assert_eq!(files.sys.server_recv_frame(), None, "no START_WITH");
+        }
     }
 }

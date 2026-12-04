@@ -105,6 +105,22 @@ where
         Ok(())
     }
 
+    /// #459: [`Self::issue_control`] of a `Start` of `service` with `requester`'s staged
+    /// hand-over attached.
+    pub fn issue_start_with_hand_over(
+        &mut self,
+        service: ServiceId,
+        requester: u64,
+    ) -> Result<(), SupervisorError> {
+        self.control
+            .issue_start_with_hand_over(service, requester)
+            .map_err(SupervisorError::Control)?;
+        self.registry
+            .apply_control(ControlRequest::new(service, ControlRequestKind::Start))
+            .map_err(SupervisorError::Registry)?;
+        Ok(())
+    }
+
     pub fn issue_control(&mut self, request: ControlRequest) -> Result<(), SupervisorError> {
         self.control
             .issue_control(request)

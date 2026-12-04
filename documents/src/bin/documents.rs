@@ -12,7 +12,10 @@
 //! buffers this process allocates. It has no network grant. A file elsewhere in home comes
 //! only through the system's file picker (#460): the kernel mints the one file the person
 //! picks into this process's table, the store checks the handle with
-//! `runtime::picker::verified_file` before each use, and the row gains no grant for it.
+//! `runtime::picker::verified_file` before each use, and the row gains no grant for it. #459:
+//! a file a person handed this instance when starting it (the native shell's `open`, the file
+//! picker's "Open in Documents") comes the same way, minted by the kernel while the launch page
+//! is written; the page names it, and it opens over the restored document.
 //!
 //! The editor's arena (1.5 MiB) and the file being opened are on the runtime heap (#356),
 //! within the row's `memory_pages`. An allocation the app cannot do without that the heap
@@ -95,6 +98,12 @@ fn run(log: &Log, boot: &DesktopLaunchPage, session: &mut Session) -> End {
     let line = last.restore(session.app_mut(), &mut store);
     log.drain(session);
     log.line(line.as_str());
+    // #459: the one file a person handed this instance at its start opens over the restored
+    // document; the store checks its handle before reading it.
+    if let Some(file) = clean_slate_runtime::picker::handed_over(boot) {
+        session.app_mut().open_handed(&file, &mut store);
+        log.drain(session);
+    }
     let Ok(mut client) = Client::connect(Kernel, boot.graphics_resource_id) else {
         log.line("[DOC ] exit reason=connect\n");
         return End::Session(Outcome::Continue);

@@ -28,6 +28,7 @@ use clean_slate_graphics::protocol::{
 use clean_slate_graphics::role::SurfaceRole;
 use clean_slate_graphics::window::WindowTitle;
 use clean_slate_graphics::{BufferRect, Fixed24_8, Point};
+use clean_slate_native_abi::launcher::StartResult;
 use clean_slate_native_abi::object::FolderRecord;
 use clean_slate_raster::Canvas;
 use clean_slate_ui::picker::{self, PickerRow, PICKER_ROWS, PICKER_SIZE};
@@ -67,6 +68,10 @@ pub trait Files {
         name: &[u8],
         mode: PickMode,
     ) -> Result<(u64, FolderRecord), HostError>;
+    /// #459: hands the file `name` in `folder` to Documents, read only: stages it with the
+    /// kernel through the picker's own capability, then asks init to start Documents with it
+    /// (`START_WITH`). Init's answer.
+    fn open_with(&mut self, folder: u64, name: &[u8]) -> Result<StartResult, HostError>;
 }
 
 /// Why the session ended.
@@ -104,6 +109,8 @@ pub enum Note {
     Ended(PickOutcome),
     /// The app left; the pick was dropped.
     Dropped,
+    /// #459: the person chose "Open in Documents"; init answered this.
+    OpenedWith(StartResult),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -425,6 +432,40 @@ impl Session {
                     self.note = Note::Dropped;
                     return self.hide(host);
                 }
+                Command::OpenWith { folder } => {
+                    let mut name = [0u8; 32];
+                    let chosen = self.picker.pick_name();
+                    let len = chosen.len().min(name.len());
+                    name[..len].copy_from_slice(&chosen[..len]);
+                    match files.open_with(folder, &name[..len]) {
+                        Ok(StartResult::Started) => {
+                            // The app that asked is told the pick was cancelled.
+                            let finish = self.picker.handed();
+                            let outcome = self.run(finish, host, files);
+                            self.note = Note::OpenedWith(StartResult::Started);
+                            return outcome;
+                        }
+                        Ok(result) => {
+                            self.note = Note::OpenedWith(result);
+                            self.picker.hand_refused(match result {
+                                StartResult::AlreadyRunning => {
+                                    "Documents is already open. Close it, then try again."
+                                }
+                                StartResult::Busy => "Documents is busy. Try again.",
+                                _ => "Documents could not be started with that file.",
+                            });
+                            Command::None
+                        }
+                        Err(error) => {
+                            self.picker
+                                .hand_refused("Documents could not be started with that file.");
+                            if error == HostError::Gone {
+                                return Outcome::Exit(ExitReason::HostFailed(error));
+                            }
+                            Command::None
+                        }
+                    }
+                }
             };
         }
     }
@@ -672,6 +713,9 @@ mod tests {
         listed: Vec<u64>,
         grants: Vec<(u64, Vec<u8>, PickMode)>,
         refuse: Option<u64>,
+        /// #459: the hand-overs asked for, and init's next answer (started when `None`).
+        opened: Vec<(u64, Vec<u8>)>,
+        open_answer: Option<StartResult>,
     }
 
     impl Files for Store {
@@ -701,6 +745,11 @@ mod tests {
                 0x0004_0011,
                 FolderRecord::new(NOTES, 1, 5, FolderEntryKind::File, name),
             ))
+        }
+
+        fn open_with(&mut self, folder: u64, name: &[u8]) -> Result<StartResult, HostError> {
+            self.opened.push((folder, name.to_vec()));
+            Ok(self.open_answer.take().unwrap_or(StartResult::Started))
         }
     }
 
@@ -846,6 +895,68 @@ mod tests {
     }
 
     const ARMED: u64 = FOCUS_AT + ARM_DELAY_NS;
+
+    /// #459: "Open in Documents" on the selected file hands it to Documents, not to the app
+    /// that asked, which is told the pick was cancelled; the window closes.
+    #[test]
+    fn open_with_hands_the_selected_file_to_documents_and_cancels_the_pick() {
+        let mut rig = shown(PickMode::Open);
+        let layout = picker::layout(rig.session.style, PICKER_SIZE, picker::PickerKind::Open);
+        // Nothing selected: the button does nothing.
+        rig.click_at(layout.open_with, ARMED);
+        assert!(rig.store.opened.is_empty());
+        rig.key(KEY_DOWN, KeyState::Pressed, ARMED + 1);
+        rig.click_at(layout.open_with, ARMED + 2);
+        assert_eq!(rig.store.opened, [(HOME, b"notes.txt".to_vec())]);
+        assert_eq!(rig.picks(), 0, "the app that asked is handed nothing");
+        assert!(rig.host.sent.contains(&Request::PickerDone {
+            outcome: PickOutcome::Cancelled
+        }));
+        assert!(!rig.session.is_shown());
+        assert_eq!(
+            rig.session.take_note(),
+            Note::OpenedWith(StartResult::Started)
+        );
+    }
+
+    /// #459: Documents already running (or another refusal) keeps the window up with the
+    /// reason, and the person may choose again; input before the window is armed does nothing.
+    #[test]
+    fn open_with_refused_keeps_the_pick_open_and_unarmed_input_does_nothing() {
+        let mut rig = shown(PickMode::Open);
+        let layout = picker::layout(rig.session.style, PICKER_SIZE, picker::PickerKind::Open);
+        // Before the arming delay, the selection and the button are ignored.
+        rig.key(KEY_DOWN, KeyState::Pressed, FOCUS_AT + 1);
+        rig.click_at(layout.open_with, FOCUS_AT + 2);
+        assert!(rig.store.opened.is_empty());
+        rig.store.open_answer = Some(StartResult::AlreadyRunning);
+        rig.key(KEY_DOWN, KeyState::Pressed, ARMED);
+        rig.click_at(layout.open_with, ARMED + 1);
+        assert_eq!(rig.store.opened.len(), 1);
+        assert!(rig.session.is_shown());
+        assert!(!rig
+            .host
+            .sent
+            .iter()
+            .any(|r| matches!(r, Request::PickerDone { .. })));
+        assert_eq!(
+            rig.session.take_note(),
+            Note::OpenedWith(StartResult::AlreadyRunning)
+        );
+        // Choosing again still works: Enter picks the file for the app that asked.
+        rig.key(KEY_ENTER, KeyState::Pressed, ARMED + 2);
+        assert_eq!(rig.picks(), 1);
+    }
+
+    /// #459: saving has no open-with button.
+    #[test]
+    fn a_save_pick_has_no_open_with() {
+        let mut rig = shown(PickMode::Save);
+        let open = picker::layout(rig.session.style, PICKER_SIZE, picker::PickerKind::Open);
+        rig.key(KEY_DOWN, KeyState::Pressed, ARMED);
+        rig.click_at(open.open_with, ARMED + 1);
+        assert!(rig.store.opened.is_empty());
+    }
 
     #[test]
     fn a_pick_shows_the_window_and_answers_with_the_file() {

@@ -98,6 +98,10 @@ struct FakeObjects {
     done: Vec<(u64, u64, Vec<u8>)>,
     /// `(op, object id, offset, len)` of every submitted request.
     requests: Vec<(u64, u64, u64, u64)>,
+    /// #459: whether the caller holds `Grant::OpenWith`; without it a hand-over is `EACCES`.
+    may_hand_over: bool,
+    /// #459: the hand-overs the caller staged: `(file id, row, mode)`, newest last.
+    hand_overs: Vec<(u64, u64, u64)>,
 }
 
 /// A host stand-in for the kernel: a fake port with one connection and its server end, plus the
@@ -384,6 +388,16 @@ impl FakeKernel {
     pub fn grant_directory(&mut self, handle: u64, id: u64) {
         self.objects.grants.retain(|grant| grant.0 != handle);
         self.objects.directories.push((handle, id));
+    }
+
+    /// #459: the caller holds `Grant::OpenWith`, so its hand-overs are staged.
+    pub fn allow_hand_over(&mut self) {
+        self.objects.may_hand_over = true;
+    }
+
+    /// #459: the hand-overs the caller staged, `(file id, row, mode)`, oldest first.
+    pub fn hand_overs(&self) -> &[(u64, u64, u64)] {
+        &self.objects.hand_overs
     }
 
     /// Object `id`'s bytes as staged, if it exists.
@@ -774,6 +788,42 @@ impl FakeKernel {
                 let request_id = self.objects.next_request;
                 self.objects.done.push((request_id, result, read));
                 request_id
+            }
+            // #459: a lookup through the caller's folder that the kernel stages for the row in
+            // `args[4]` with the mode in `args[5]`, when the caller may hand over at all.
+            clean_slate_native_abi::handover::OBJECT_SUBOP_HAND_OVER => {
+                if !self.objects.may_hand_over {
+                    return STATUS_EACCES;
+                }
+                if clean_slate_native_abi::handover::HandOverMode::from_u64(args[5]).is_none() {
+                    return STATUS_EINVAL;
+                }
+                let request = self.object_call([
+                    OBJECT_SUBOP_SUBMIT_AT,
+                    args[1],
+                    args[2],
+                    args[3],
+                    0,
+                    0,
+                ]);
+                let served = self
+                    .objects
+                    .done
+                    .iter()
+                    .find(|done| done.0 == request && !clean_slate_native_abi::is_status(done.1))
+                    .and_then(|done| FolderRecord::decode(&done.2))
+                    .filter(|record| !record.is_folder());
+                match served {
+                    Some(record) => self.objects.hand_overs.push((record.id, args[4], args[5])),
+                    None => {
+                        if let Some(done) = self.objects.done.iter_mut().find(|d| d.0 == request) {
+                            if !clean_slate_native_abi::is_status(done.1) {
+                                done.1 = STATUS_EINVAL;
+                            }
+                        }
+                    }
+                }
+                request
             }
             OBJECT_SUBOP_POLL => {
                 let Some(index) = self.objects.done.iter().position(|d| d.0 == args[1]) else {

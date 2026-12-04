@@ -11,6 +11,7 @@ use crate::control::{LifecycleControl, LifecycleControlError};
 const SYSCALL_NR_LIFECYCLE_CONTROL: u64 = 4;
 const SYSCALL_NR_LIFECYCLE_POLL: u64 = 5;
 const SYSCALL_ESTALE: u64 = u64::MAX - 116;
+const SYSCALL_EACCES: u64 = clean_slate_capability::syscall_abi::SYSCALL_EACCES;
 
 /// Userspace transport for capability-gated lifecycle control.
 pub struct SyscallLifecycleControl<const MAX_EVENTS: usize = 16> {
@@ -42,9 +43,12 @@ impl<const MAX_EVENTS: usize> SyscallLifecycleControl<MAX_EVENTS> {
         Ok(())
     }
 
+    /// `request` over syscall 4; `hand_over_from` is the requester whose staged hand-over a
+    /// `Start` attaches (#459, `r9`), 0 for none.
     fn syscall_lifecycle(
         &mut self,
         request: ControlRequest,
+        hand_over_from: u64,
     ) -> Result<Option<LifecycleEvent>, LifecycleControlError> {
         let wire = LifecycleMessage::ControlRequest(request);
         let encoded = wire.encode();
@@ -57,11 +61,14 @@ impl<const MAX_EVENTS: usize> SyscallLifecycleControl<MAX_EVENTS> {
                 encoded.len() as u64,
                 reply.as_mut_ptr() as u64,
                 reply.len() as u64,
-                0,
+                hand_over_from,
             ],
         );
         if result == SYSCALL_ESTALE {
             return Err(LifecycleControlError::TransportFailed);
+        }
+        if hand_over_from != 0 && result == SYSCALL_EACCES {
+            return Err(LifecycleControlError::HandOverRefused);
         }
         if result == 0 {
             return Ok(None);
@@ -110,7 +117,22 @@ impl<const MAX_EVENTS: usize> SyscallLifecycleControl<MAX_EVENTS> {
 
 impl<const MAX_EVENTS: usize> LifecycleControl for SyscallLifecycleControl<MAX_EVENTS> {
     fn issue_control(&mut self, request: ControlRequest) -> Result<(), LifecycleControlError> {
-        match self.syscall_lifecycle(request)? {
+        match self.syscall_lifecycle(request, 0)? {
+            Some(event) => self.push_pending(event),
+            None => Ok(()),
+        }
+    }
+
+    fn issue_start_with_hand_over(
+        &mut self,
+        service: ServiceId,
+        requester: u64,
+    ) -> Result<(), LifecycleControlError> {
+        if requester == 0 {
+            return Err(LifecycleControlError::HandOverRefused);
+        }
+        let request = ControlRequest::new(service, clean_slate_service_lifecycle::ControlRequestKind::Start);
+        match self.syscall_lifecycle(request, requester)? {
             Some(event) => self.push_pending(event),
             None => Ok(()),
         }

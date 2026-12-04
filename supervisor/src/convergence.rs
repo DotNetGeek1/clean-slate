@@ -298,6 +298,23 @@ where
             .map_err(ConvergedSupervisorError::Supervisor)
     }
 
+    /// #459: [`Self::request_start`] with the hand-over `requester` staged for `service`
+    /// attached by the kernel.
+    pub fn request_start_with_hand_over(
+        &mut self,
+        service: ServiceId,
+        requester: u64,
+    ) -> Result<(), ConvergedSupervisorError> {
+        self.ensure_start_ready(service)?;
+        self.supervisor
+            .issue_start_with_hand_over(service, requester)
+            .map_err(ConvergedSupervisorError::Supervisor)?;
+        self.drain_events(service)?;
+        self.supervisor
+            .log_service_state_public(service)
+            .map_err(ConvergedSupervisorError::Supervisor)
+    }
+
     pub fn handle_lifecycle_event(
         &mut self,
         event: LifecycleEvent,

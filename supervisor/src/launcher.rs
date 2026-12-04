@@ -116,6 +116,15 @@ impl Launcher {
                     &LauncherEvent::StartResult { result, service }.encode(),
                 )
             }
+            // #459: the kernel attaches the file only if this very client (its pid from the
+            // envelope) staged it for this very row.
+            Ok(LauncherRequest::StartWith(name)) => {
+                let (result, service) = init.launch_with_hand_over(now, name.as_bytes(), pid);
+                port.post(
+                    connection,
+                    &LauncherEvent::StartResult { result, service }.encode(),
+                )
+            }
             Err(_) => Err(PostRefused),
         };
         if answered.is_err() {
@@ -184,12 +193,12 @@ mod tests {
     use clean_slate_native_abi::launcher::StopAction;
     use clean_slate_native_abi::launcher::{AppName, AppState, StartResult};
     use clean_slate_service_fixtures::manifest::{
-        Liveness, RestartSpec, ServiceImage, ServiceSpec, Start, CONSOLE_SERVICE_SPEC,
+        Grant, Liveness, RestartSpec, ServiceImage, ServiceSpec, Start, CONSOLE_SERVICE_SPEC,
         PLAYGROUND_SERVICE_SPEC, SYSTEM_MANIFEST,
     };
     use clean_slate_service_fixtures::{
-        CONSOLE_SERVICE_ID, DESKTOP_SHELL_SERVICE_ID, HOSTILE_SERVICE_ID, PLAYGROUND_SERVICE_ID,
-        SYSTEM_SHELL_SERVICE_ID, TERMINAL_SHELL_SERVICE_ID,
+        CONSOLE_SERVICE_ID, DESKTOP_SHELL_SERVICE_ID, DOCUMENTS_SERVICE_ID, HOSTILE_SERVICE_ID,
+        PLAYGROUND_SERVICE_ID, SYSTEM_SHELL_SERVICE_ID, TERMINAL_SHELL_SERVICE_ID,
     };
     use clean_slate_service_lifecycle::LifecycleEventKind;
     use std::vec::Vec;
@@ -558,6 +567,148 @@ mod tests {
             rig.request_from(7, pid, start("playground"));
             assert_eq!(rig.last(), result(StartResult::AlreadyRunning), "pid {pid}");
         }
+    }
+
+    /// #459: a row holding open-with (the serial shell's here), one launcher client without it,
+    /// Documents on request, and the playground on request.
+    static HAND_OVER: &[ServiceSpec] = &[
+        CONSOLE_SERVICE_SPEC,
+        ServiceSpec {
+            grants: &[Grant::OpenWith],
+            ..client_row(SYSTEM_SHELL_SERVICE_ID)
+        },
+        client_row(DESKTOP_SHELL_SERVICE_ID),
+        ServiceSpec {
+            id: DOCUMENTS_SERVICE_ID,
+            image: ServiceImage::Documents,
+            launch_name: Some("documents"),
+            depends_on: &[CONSOLE_SERVICE_ID],
+            grants: &[],
+            restart: RestartSpec::Never,
+            start: Start::OnRequest,
+            liveness: Liveness::Off,
+            ..PLAYGROUND_SERVICE_SPEC
+        },
+        ServiceSpec {
+            depends_on: &[CONSOLE_SERVICE_ID],
+            grants: &[],
+            restart: RestartSpec::Never,
+            start: Start::OnRequest,
+            liveness: Liveness::Off,
+            ..PLAYGROUND_SERVICE_SPEC
+        },
+    ];
+
+    fn start_with(name: &str) -> LauncherRequest {
+        LauncherRequest::StartWith(AppName::new(name.as_bytes()).unwrap())
+    }
+
+    /// #459: init passes a `START_WITH` to the kernel only for the live instance of a row that
+    /// holds open-with, naming that instance; the kernel attaches only what that instance
+    /// staged for that row, and otherwise nothing starts. A running row gets nothing.
+    #[test]
+    fn start_with_attaches_only_the_openers_own_hand_over_for_that_row() {
+        let mut rig = Rig::new(HAND_OVER);
+        rig.report(CONSOLE_SERVICE_ID, LifecycleEventKind::Ready);
+        for client in [SYSTEM_SHELL_SERVICE_ID, DESKTOP_SHELL_SERVICE_ID] {
+            rig.report(client, LifecycleEventKind::Ready);
+        }
+        let opener = rig.pid_of(SYSTEM_SHELL_SERVICE_ID);
+        let other = rig.pid_of(DESKTOP_SHELL_SERVICE_ID);
+        rig.port.posted.clear();
+        let refused = LauncherEvent::StartResult {
+            result: StartResult::HandOverRefused,
+            service: 0,
+        };
+        // A client without the grant, a pid of no row and no pid: refused by init, logged,
+        // and the kernel is never asked, even with a hand-over staged under that pid.
+        for pid in [other, 999, 0] {
+            rig.harness
+                .kernel
+                .0
+                .borrow_mut()
+                .staged
+                .push((pid, DOCUMENTS_SERVICE_ID));
+            rig.request_from(7, pid, start_with("documents"));
+            assert_eq!(rig.last(), refused, "pid {pid}");
+            let line =
+                format!("[INIT] launch result=hand-over-refused: no open-with grant, pid={pid}");
+            assert_eq!(rig.harness.lines_with(&line).len(), 1, "{line}");
+        }
+        rig.harness.kernel.0.borrow_mut().staged.clear();
+        assert_eq!(rig.harness.starts_of(DOCUMENTS_SERVICE_ID), 0);
+        let hand_over_refused = LauncherEvent::StartResult {
+            result: StartResult::HandOverRefused,
+            service: DOCUMENTS_SERVICE_ID.0,
+        };
+        // The opener with nothing staged, or with a file staged for another row: the kernel
+        // refuses and nothing starts.
+        rig.request_from(7, opener, start_with("documents"));
+        assert_eq!(rig.last(), hand_over_refused);
+        rig.harness
+            .kernel
+            .0
+            .borrow_mut()
+            .staged
+            .push((opener, PLAYGROUND_SERVICE_ID));
+        rig.request_from(7, opener, start_with("documents"));
+        assert_eq!(rig.last(), hand_over_refused);
+        assert!(rig.harness.kernel.0.borrow().staged.is_empty(), "used up");
+        assert_eq!(rig.harness.starts_of(DOCUMENTS_SERVICE_ID), 0);
+        // Staged for Documents: started with it attached.
+        rig.harness
+            .kernel
+            .0
+            .borrow_mut()
+            .staged
+            .push((opener, DOCUMENTS_SERVICE_ID));
+        rig.request_from(7, opener, start_with("documents"));
+        assert_eq!(
+            rig.last(),
+            LauncherEvent::StartResult {
+                result: StartResult::Started,
+                service: DOCUMENTS_SERVICE_ID.0,
+            }
+        );
+        assert_eq!(
+            rig.harness.kernel.0.borrow().handed,
+            [(DOCUMENTS_SERVICE_ID, opener)]
+        );
+        let line = format!(
+            "[INIT] launch name=documents service={} result=started hand-over-from={opener}",
+            DOCUMENTS_SERVICE_ID.0
+        );
+        assert_eq!(rig.harness.lines_with(&line).len(), 1, "{line}");
+        // Running now: a second open gets nothing, and the kernel is not asked.
+        rig.harness
+            .kernel
+            .0
+            .borrow_mut()
+            .staged
+            .push((opener, DOCUMENTS_SERVICE_ID));
+        rig.request_from(7, opener, start_with("documents"));
+        assert_eq!(
+            rig.last(),
+            LauncherEvent::StartResult {
+                result: StartResult::AlreadyRunning,
+                service: DOCUMENTS_SERVICE_ID.0,
+            }
+        );
+        assert_eq!(rig.harness.kernel.0.borrow().handed.len(), 1);
+        assert_eq!(rig.harness.starts_of(DOCUMENTS_SERVICE_ID), 1);
+        // A name no row has.
+        rig.request_from(7, opener, start_with("nothing"));
+        assert_eq!(
+            rig.last(),
+            LauncherEvent::StartResult {
+                result: StartResult::UnknownName,
+                service: 0,
+            }
+        );
+        // A plain start of the playground by the opener attaches nothing.
+        rig.request_from(7, opener, start("playground"));
+        assert_eq!(rig.last(), result(StartResult::Started));
+        assert_eq!(rig.harness.kernel.0.borrow().handed.len(), 1);
     }
 
     #[test]

@@ -9,6 +9,12 @@
 //! - `date`: the wall clock, or `unknown` when this boot has none (#308 fails closed).
 //! - `uptime`: the monotonic clock.
 //! - `apps`, `start <app>`: init's launcher port (#237), with `Grant::LauncherClient`.
+//! - `open [-w] <file> [app]` (#459): starts the app (Documents unless named) with one home
+//!   file handed to it, read only or with `-w` readable and writable, with `Grant::OpenWith`
+//!   and `Grant::LauncherClient`. The shell stages the file with the kernel through its own
+//!   home capability (`runtime::handover::stage`), then asks init for `START_WITH`; the app
+//!   gets that one file and nothing else of home. An app that is already running gets
+//!   nothing.
 //! - `ps`, `mem`: the resource snapshot (#379), with `Grant::SystemObserver`; without it `ps`
 //!   shows the shell's own row only.
 //! - `resolve`, `fetch`, `listen`: the network service (#353, #359), with
@@ -77,6 +83,12 @@ pub static SYSTEM: &[Command] = &[
         usage: "APP",
         summary: "ask init to start an app",
         run: start,
+    },
+    Command {
+        name: "open",
+        usage: "[-w] FILE [APP]",
+        summary: "start an app (documents if none is named) with one file handed to it, read only (-w: read and write)",
+        run: open,
     },
     Command {
         name: "shutdown",
@@ -375,10 +387,142 @@ fn start(cx: &mut Context<'_>, args: &[String]) -> Status {
         Ok(StartResult::UnknownName) => fail(cx, "start", &format!("no app {name}")),
         Ok(StartResult::Busy) => fail(cx, "start", &format!("{name} is busy, try again")),
         Ok(StartResult::Refused) => fail(cx, "start", &format!("init refused to start {name}")),
+        Ok(StartResult::HandOverRefused) => {
+            fail(cx, "start", &format!("init refused to start {name}"))
+        }
         Err(Error::Failed(STATUS_EINVAL)) if !valid_app_name(&name) => {
             usage(cx, "start", &format!("not an app name: {name}"))
         }
         Err(error) => fail(cx, "start", &launcher_error(error)),
+    }
+}
+
+/// The app `open` starts when none is named (#459).
+pub const OPEN_DEFAULT_APP: &str = "documents";
+
+/// How `open` went once the launcher answered.
+enum Opened {
+    /// No listed app has the name.
+    NoApp,
+    /// The kernel would not stage the file.
+    NotStaged(Error),
+    /// Init's answer to the start.
+    Started(StartResult),
+}
+
+/// Stages `name` in `folder` for `app` with `mode`, then asks init over `launcher` to start
+/// `app` with it attached, and waits for the answer (#459).
+pub fn open_with<S: Syscalls>(
+    sys: &mut S,
+    launcher: Launcher,
+    file: (clean_slate_runtime::storage::Folder, &str),
+    app: &str,
+    mode: clean_slate_runtime::handover::HandOverMode,
+    deadline: Deadline,
+) -> Result<Result<StartResult, Option<Error>>, Error> {
+    let entries = list_apps(sys, launcher, deadline)?;
+    let Some(entry) = entries.iter().find(|entry| entry.name.as_str() == app) else {
+        return Ok(Err(None));
+    };
+    let (folder, name) = file;
+    if let Err(error) = clean_slate_runtime::handover::stage(
+        sys,
+        folder,
+        folder.id(),
+        name.as_bytes(),
+        entry.service,
+        mode,
+    ) {
+        return Ok(Err(Some(error)));
+    }
+    launcher.request_start_with(sys, app)?;
+    loop {
+        if let LauncherEvent::StartResult { result, .. } =
+            launcher.next_event(sys, Wait::Until(deadline))?
+        {
+            return Ok(Ok(result));
+        }
+    }
+}
+
+fn open(cx: &mut Context<'_>, args: &[String]) -> Status {
+    use clean_slate_runtime::handover::HandOverMode;
+    let (mode, rest) = match args.get(1).map(String::as_str) {
+        Some("-w") => (HandOverMode::ReadWrite, &args[2..]),
+        _ => (HandOverMode::Read, &args[1..]),
+    };
+    if rest.is_empty() || rest.len() > 2 {
+        return usage(cx, "open", "usage: open [-w] FILE [APP]");
+    }
+    let path = rest[0].clone();
+    let app = rest.get(1).cloned().unwrap_or_else(|| OPEN_DEFAULT_APP.into());
+    if !valid_app_name(&app) {
+        return usage(cx, "open", &format!("not an app name: {app}"));
+    }
+    let Some(home) = cx.state.home else {
+        return fail(
+            cx,
+            "open",
+            "no home directory (the shell was started without one)",
+        );
+    };
+    let resolved = crate::files::resolve(home, &mut cx.sys(), &path)
+        .map(|(folder, name)| (folder, String::from(name)));
+    let (folder, name) = match resolved {
+        Ok(resolved) => resolved,
+        Err(message) => return fail(cx, "open", &format!("{path}: {message}")),
+    };
+    let answer = with_launcher(cx, |sys, launcher, deadline| {
+        open_with(sys, launcher, (folder, &name), &app, mode, deadline)
+    });
+    let rights = if mode.writable() {
+        "read and write"
+    } else {
+        "read only"
+    };
+    let opened = match answer {
+        Ok(Ok(result)) => Opened::Started(result),
+        Ok(Err(None)) => Opened::NoApp,
+        Ok(Err(Some(error))) => Opened::NotStaged(error),
+        Err(error) => return fail(cx, "open", &launcher_error(error)),
+    };
+    match opened {
+        Opened::Started(StartResult::Started) => {
+            cx.out
+                .write_str(&format!("opened {path} in {app} ({rights})
+"));
+            0
+        }
+        Opened::Started(StartResult::AlreadyRunning) => fail(
+            cx,
+            "open",
+            &format!("{app} is already running; close it, then open {path} again"),
+        ),
+        Opened::Started(StartResult::HandOverRefused) => {
+            fail(cx, "open", &format!("{app} was not handed {path}"))
+        }
+        Opened::Started(StartResult::UnknownName) | Opened::NoApp => {
+            fail(cx, "open", &format!("no app {app}"))
+        }
+        Opened::Started(StartResult::Busy) => {
+            fail(cx, "open", &format!("{app} is busy, try again"))
+        }
+        Opened::Started(StartResult::Refused) => {
+            fail(cx, "open", &format!("init refused to start {app}"))
+        }
+        Opened::NotStaged(Error::Failed(STATUS_EACCES)) => fail(
+            cx,
+            "open",
+            "not permitted (this shell cannot hand files over)",
+        ),
+        Opened::NotStaged(Error::Failed(STATUS_EINVAL)) => {
+            fail(cx, "open", &format!("{app} cannot be handed a file"))
+        }
+        Opened::NotStaged(error) => fail(
+            cx,
+            "open",
+            &format!("{path}: {}", crate::files::describe(error)),
+        ),
     }
 }
 

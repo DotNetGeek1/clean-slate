@@ -2048,6 +2048,8 @@ const fn rollback_failure_message(grant: Grant) -> &'static str {
         Grant::AppNames => "apps folder names grant rollback teardown failed",
         Grant::LedgerService => "ledger port rollback teardown failed",
         Grant::LedgerReader => "ledger reader grant rollback teardown failed",
+        // #459: no record of its own; nothing to roll back.
+        Grant::OpenWith => "open-with grant rollback teardown failed",
     }
 }
 

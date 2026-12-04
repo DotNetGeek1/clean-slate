@@ -400,8 +400,23 @@ fn handle_syscall_lifecycle_control(frame: &mut SyscallContext) {
         frame.rax = SYSCALL_EINVAL;
         return;
     };
+    // #459: `r9` names the requester whose staged hand-over this `Start` attaches. It is armed
+    // only for the holder of the row's lifecycle control, and only for one this very requester
+    // staged for this very row; otherwise nothing starts.
+    let hand_over_from = frame.r9;
+    if hand_over_from != 0 {
+        if let Err(status) = crate::service::handover::arm_for_start(
+            sender_pid,
+            frame.rdi,
+            &message[..message_length],
+            hand_over_from,
+        ) {
+            frame.rax = status;
+            return;
+        }
+    }
     let controller = unsafe { service_lifecycle_controller_mut() };
-    match controller.handle_control_message(
+    let started = match controller.handle_control_message(
         allocator,
         sender_pid,
         frame.rdi,
@@ -411,10 +426,21 @@ fn handle_syscall_lifecycle_control(frame: &mut SyscallContext) {
             Some(event) => {
                 let _ =
                     copy_lifecycle_reply_to_user(frame, LifecycleMessage::LifecycleEvent(event));
+                (event.kind == clean_slate_service_lifecycle::LifecycleEventKind::InstanceSpawned)
+                    .then_some(event.instance.pid.0)
             }
-            None => frame.rax = 0,
+            None => {
+                frame.rax = 0;
+                None
+            }
         },
-        Err(error) => frame.rax = lifecycle_control_syscall_error(error),
+        Err(error) => {
+            frame.rax = lifecycle_control_syscall_error(error);
+            None
+        }
+    };
+    if hand_over_from != 0 {
+        crate::service::handover::finish_start(started);
     }
 }
 

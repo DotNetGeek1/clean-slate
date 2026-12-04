@@ -1,7 +1,7 @@
 //! The file picker (#458): how an app with no storage grant gets one file the person picks.
 //!
-//! **Stable:** [`request`], [`outcome`] and [`verified_file`], the app's side; a picked file
-//! becomes usable only through [`verified_file`]. **Unstable** (feature `unstable`): `grant`, the
+//! **Stable:** [`request`], [`outcome`], [`verified_file`] and [`handed_over`], the app's side;
+//! a picked or handed-over file becomes usable only through [`verified_file`]. **Unstable** (feature `unstable`): `grant`, the
 //! picker service's side.
 //!
 //! An app asks with [`request`] while its window has keyboard focus (negotiate
@@ -41,6 +41,16 @@ pub fn outcome(event: &Event) -> Option<PickOutcome> {
         Event::PickerResult { outcome } => Some(*outcome),
         _ => None,
     }
+}
+
+/// The file a person handed this app when starting it (#459: the native shell's `open`, or
+/// the file picker's "Open in Documents"), from its launch page, as a [`PickedFile`]: readable,
+/// and writable when the person chose so. Like a picked file it becomes usable only through
+/// [`verified_file`], which checks the handle in the app's own capability table. `None` when
+/// nothing was handed over.
+pub fn handed_over(page: &clean_slate_native_abi::desktop::DesktopLaunchPage) -> Option<PickedFile> {
+    let file = page.handed_over()?;
+    PickedFile::new(file.handle, file.object, file.writable, file.name())
 }
 
 /// The picked file as an object, unchecked: only [`verified_file`] hands it out.
@@ -269,6 +279,61 @@ mod tests {
         assert_eq!(outcome(&Event::InputReset), None);
         let object = file(&picked);
         assert_eq!((object.handle(), object.id()), (0x0004_0011, (1 << 63) + 9));
+    }
+
+    /// #459: the launch page's handed-over file reads as a picked one, which only
+    /// `verified_file` makes usable; a page naming none gives none.
+    #[test]
+    fn a_handed_over_file_comes_from_the_launch_page() {
+        use clean_slate_native_abi::desktop::{
+            DesktopLaunchPage, HAND_OVER_FLAG_WRITABLE, NO_APPS, NO_APP_STATE, NO_CONSOLE,
+            NO_HAND_OVER, NO_HOME,
+        };
+        let mut name = [0u8; 32];
+        name[..5].copy_from_slice(b"a.txt");
+        let page = DesktopLaunchPage {
+            self_pid: 9,
+            graphics_resource_id: 0x5300,
+            console_handle: NO_CONSOLE,
+            flags: 0,
+            tier: 0,
+            home_handle: NO_HOME,
+            home_directory_id: NO_HOME,
+            state_handle: NO_APP_STATE,
+            state_directory_id: NO_APP_STATE,
+            apps_handle: NO_APPS,
+            apps_directory_id: NO_APPS,
+            hand_over_handle: 0x0002_0001,
+            hand_over_object: (1 << 63) + 9,
+            hand_over_flags: 0,
+            hand_over_name_len: 5,
+            hand_over_name: name,
+        };
+        let file = handed_over(&page).unwrap();
+        assert_eq!(
+            file,
+            PickedFile::new(0x0002_0001, (1 << 63) + 9, false, b"a.txt").unwrap()
+        );
+        let writable = DesktopLaunchPage {
+            hand_over_flags: HAND_OVER_FLAG_WRITABLE,
+            ..page
+        };
+        assert!(handed_over(&writable).unwrap().writable);
+        let none = DesktopLaunchPage {
+            hand_over_handle: NO_HAND_OVER,
+            hand_over_object: NO_HAND_OVER,
+            hand_over_name_len: 0,
+            ..page
+        };
+        assert_eq!(handed_over(&none), None);
+        // A name a picker frame could not carry is no file.
+        let mut slash = name;
+        slash[1] = b'/';
+        let bad = DesktopLaunchPage {
+            hand_over_name: slash,
+            ..page
+        };
+        assert_eq!(handed_over(&bad), None);
     }
 
     /// Lists `caps` (handle, class, rights, depth) as the kernel's capability listing does.

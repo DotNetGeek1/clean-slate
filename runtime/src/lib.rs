@@ -14,7 +14,8 @@
 //! What only first-party services may call is behind the `unstable` Cargo feature, so an app
 //! that does not enable it cannot reach it: `sys::raw_syscall`, `port::Server` (the serving end
 //! of a port), `console::ConsoleFrontEnd` (the console session's front end), `health` (the
-//! service health report) and `launcher` (asking init to start a row or stop the system).
+//! service health report), `launcher` (asking init to start a row or stop the system) and
+//! `handover` (staging a file to hand to an app a person starts, #459).
 //!
 //! | Module | Stability | What |
 //! |---|---|---|
@@ -27,14 +28,15 @@
 //! | [`compositor`] | stable | a compositor client: connect, register buffers, send requests, read events |
 //! | [`clock`] | stable | the monotonic clock and the wall clock, when there is one (syscall 24, #308) |
 //! | [`storage`] | stable: `Directory`, `Entry`, `Object`, `app_state`; unstable: shared-buffer transfers | offset reads, writes, truncates and commits on persistent objects (syscall 8, #312) |
-//! | [`picker`] | stable: `request`, `outcome`, `verified_file`; unstable: `grant` | the file picker (#458): one file the person picks, for an app with no storage grant |
+//! | [`picker`] | stable: `request`, `outcome`, `verified_file`, `handed_over`; unstable: `grant` | the file picker (#458): one file the person picks, for an app with no storage grant; and the file a person handed the app at its start (#459) |
 //! | [`net`] | stable: `resolve`, `TcpStream`, `TcpListener`, `UdpSocket`, `tls_exchange`; unstable: `app_stats` | the network service's client (syscalls 14 and 15, #353) |
 //! | [`process`] | stable | exit, abort, the ready report and stop notice, starting native programs and waiting for them (#389) |
 //! | [`buffer`] | unstable | shared buffers (syscall 16), allocated and mapped as one step |
 //! | [`resources`] | unstable | per-process CPU time and memory, the whole system's with the observer grant (syscall 28, #379) |
 //! | [`ledger`] | unstable | the privacy ledger's reader (#407), for the task monitor and the shell |
 //! | `health` (feature `unstable`) | unstable | the service health report (syscall 29, #376) and a heartbeat |
-//! | `launcher` (feature `unstable`) | unstable | ask init to start a manifest row by name (#237) |
+//! | `launcher` (feature `unstable`) | unstable | ask init to start a manifest row by name (#237), with a file attached (#459) |
+//! | `handover` (feature `unstable`) | unstable | stage the one file a person hands to an app they start (#459), for the native shell and the file picker |
 //! | `fake`, `fake_spawn` (feature `fake`) | unstable | a host stand-in for the kernel, for clients' host tests |
 //!
 //! The wire definitions stay in `clean-slate-native-abi` and `clean-slate-graphics`; this crate is
@@ -48,6 +50,8 @@ pub mod clock;
 pub mod compositor;
 pub mod console;
 pub mod error;
+#[cfg(any(test, feature = "unstable"))]
+pub mod handover;
 #[cfg(any(test, feature = "unstable"))]
 pub mod health;
 pub mod heap;
