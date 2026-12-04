@@ -680,6 +680,12 @@ impl ServiceLifecycleController {
         self.manifest
     }
 
+    /// Whether init has begun a system stop (#582: a launch refused for that reason is
+    /// recorded only while this holds).
+    pub(crate) fn system_stopping(&self) -> bool {
+        self.system_stopping
+    }
+
     #[allow(dead_code)]
     pub(crate) fn live_pid(&self, service: ServiceId) -> Option<u64> {
         self.find_service(service)

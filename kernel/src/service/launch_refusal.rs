@@ -3,38 +3,44 @@
 //! Init refuses some launcher `START`s: any while a system stop is under way (#373), and one of
 //! a row that is not listed (#480) from anyone but the serial shell's live instance. Init holds
 //! no capability that reaches the audit ring, so it reports each such refusal here
-//! (`PORT_OP_REPORT_LAUNCH_REFUSAL`, syscall 17) and the kernel decides what the record says,
-//! in this order:
+//! (`PORT_OP_REPORT_LAUNCH_REFUSAL`, syscall 17), after it has posted the client's answer, and
+//! the kernel decides what the record says, in this order ([`run`]):
 //!
 //! 1. **Authorisation**, before any argument is looked at: the reporter is the registered,
 //!    live server of the `Launcher` port (the kernel registers it for init alone), checked as
 //!    for every serve operation, `LAUNCH_SERVE` right included. Anyone else is refused with
 //!    `EACCES` and audited the same way whatever the arguments.
-//! 2. **Arguments**: a known [`LaunchRefusal`], `r8` and `r9` zero; else `EINVAL`.
-//! 3. **The request in service**: the kernel keeps the last record init received from the
-//!    launcher port ([`received`]). The report must name that record's `kernel_seq`, and it
-//!    must be a request; the kernel then forgets it, so each request is reported at most once
-//!    and init cannot report one it never received or one it received before another. Else
+//! 2. **Arguments**: a known [`LaunchRefusal`], a nonzero sequence, `r8` and `r9` zero; else
 //!    `EINVAL`.
-//! 4. **The request itself**, from the kernel's own copy of its frame: a `START` of a row of
-//!    this boot's manifest that has a launch name, so the record names the row the client
-//!    asked for, not one init picks. A `NotListed` reason must agree with the kernel's facts:
-//!    the row is not listed and the requester is not the live instance of
-//!    [`UNLISTED_STARTER`]. Else `EINVAL`. (Init alone decides a system stop, so the kernel
-//!    takes `SystemStopping` as given.)
-//! 5. **The requester** is still the instance that sent the request (its pid's live instance
-//!    generation is the envelope's); else `EPIPE`, and nothing is written, so a reused pid is
-//!    never charged.
+//! 3. **The request in service**: the kernel keeps the last record init received from the
+//!    launcher port ([`received`]); posting the answer does not change it, only init's next
+//!    receive does. The report must name that record's `kernel_seq`, and it must be a request;
+//!    the kernel then forgets it, so each request is reported at most once and init cannot
+//!    report one it never received or one it received before another. Else `EINVAL`.
+//! 4. **The request itself**, from the kernel's own copy of its frame and its own facts
+//!    ([`Facts`]): a `START` of a row of this boot's manifest that has a launch name, so the
+//!    record names the row the client asked for, not one init picks. A `NotListed` reason
+//!    must agree: the row is not listed and the requester is not the live instance of
+//!    [`UNLISTED_STARTER`]. A `SystemStopping` reason must too: init has begun a system stop,
+//!    which the kernel knows from init's first `Stop`. A stop that finds no running row sends
+//!    no `Stop`, so its refusals are `EINVAL` and init logs them as not audited. Else `EINVAL`.
 //!
 //! The record is an [`AuditKind::Authorize`] refusal of class `Launcher` charged to the
-//! requester: `resource_id` the row's service id, `requested` `LAUNCH_CONNECT`, outcome
+//! requester the request's envelope names, whether or not it is still running, so a client
+//! that sends a `START` and exits at once is still recorded. Pids are never reused
+//! (`crate::process::id_allocator`), so the pid names that client and no other. The record's
+//! `resource_id` is the row's service id, `requested` `LAUNCH_CONNECT`, outcome
 //! [`PolicyRefusal::SystemStopping`] or [`PolicyRefusal::NotListed`]. It is an ordinary
-//! record, in the requester's own ordinary budget: no new budget. The ring summarises repeated
-//! refusals ([`clean_slate_capability::BoundedAuditLog`], #504): a client asking again and
-//! again for the same row for the same reason holds one unread record whose count grows, and
-//! past its budget it pushes out only its own records. The client's answer is init's and does
-//! not change; a client cannot read the audit ring, so a refusal of an unlisted row stays
-//! indistinguishable to it from a name no row has.
+//! record, in the requester's own ordinary budget: its row's while it is a member of one, its
+//! own once the registry has released it (`crate::capability::audit::forget_member`). No new
+//! budget. The ring summarises repeated refusals ([`clean_slate_capability::BoundedAuditLog`],
+//! #504): a client asking again and again for the same row for the same reason holds one
+//! unread record whose count grows, and past its budget it pushes out only its own records.
+//! The client's answer is init's and does not change; a client cannot read the audit ring, so
+//! a refusal of an unlisted row stays indistinguishable to it from a name no row has.
+//!
+//! A report the kernel accepts writes only this record: a serve check that passes records
+//! nothing (`record_port_decision` records an allowed serve decision only where asked to).
 
 use clean_slate_capability::{
     AuditEvent, AuditKind, CapabilityTable, HolderId, PolicyRefusal, ResourceClass, ResourceRef,
@@ -54,7 +60,6 @@ use crate::sync::global_cell::GlobalCell;
 pub(crate) struct InService {
     seq: u64,
     pid: u64,
-    generation: u64,
     frame: [u8; PORT_FRAME_BYTES],
 }
 
@@ -62,18 +67,29 @@ pub(crate) struct InService {
 /// a request not yet reported. One slot: init answers each record before it takes the next.
 static IN_SERVICE: GlobalCell<Option<InService>> = GlobalCell::new(None);
 
-/// Every record the launcher port's server receives replaces the request in service: a
-/// request becomes it, a client notice leaves none. Called with interrupts disabled, from the
-/// receive itself.
-pub(crate) fn received(record: &PortRecvRecord) {
-    note(unsafe { &mut *IN_SERVICE.get() }, record);
+/// A server's receive on a port of `class` (`None` when the handle names nothing) returned
+/// `result`. A record received from the launcher port replaces the request in service: a
+/// request becomes it, a client notice leaves none. A receive on any other port, and one that
+/// returned nothing (`WouldBlock`, a refusal), leaves it as it was. Called with interrupts
+/// disabled, from the receive itself.
+pub(crate) fn received(class: Option<ResourceClass>, result: &Result<PortRecvRecord, PortError>) {
+    observe(unsafe { &mut *IN_SERVICE.get() }, class, result);
+}
+
+fn observe(
+    slot: &mut Option<InService>,
+    class: Option<ResourceClass>,
+    result: &Result<PortRecvRecord, PortError>,
+) {
+    if let (Some(ResourceClass::Launcher), Ok(record)) = (class, result) {
+        note(slot, record);
+    }
 }
 
 fn note(slot: &mut Option<InService>, record: &PortRecvRecord) {
     *slot = (record.kind == RecvKind::Request).then_some(InService {
         seq: record.envelope.kernel_seq,
         pid: record.envelope.pid,
-        generation: record.envelope.instance_generation,
         frame: record.frame,
     });
 }
@@ -94,6 +110,17 @@ impl Report {
         }
         Ok(Self { seq, reason })
     }
+}
+
+/// What the kernel knows that a report must agree with.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Facts {
+    /// This boot's manifest.
+    pub(crate) manifest: &'static [ServiceSpec],
+    /// The pid of [`UNLISTED_STARTER`]'s live instance.
+    pub(crate) starter: Option<u64>,
+    /// Whether init has begun a system stop.
+    pub(crate) system_stopping: bool,
 }
 
 /// Step 1: whether `caller`, presenting `serve`, is the registered server of the live
@@ -123,18 +150,17 @@ fn take(slot: &mut Option<InService>, report: &Report) -> Result<InService, Port
     }
 }
 
-/// Step 4: the record for `request`, refused for `reason`, from the kernel's facts: this
-/// boot's `manifest` and the pid of [`UNLISTED_STARTER`]'s live instance.
+/// Step 4: the record for `request`, refused for `reason`, from the kernel's `facts`.
 fn record_for(
     request: &InService,
     reason: LaunchRefusal,
-    manifest: &[ServiceSpec],
-    starter: Option<u64>,
+    facts: &Facts,
 ) -> Result<AuditEvent, PortError> {
     let Ok(LauncherRequest::Start(name)) = LauncherRequest::decode(&request.frame) else {
         return Err(PortError::Invalid);
     };
-    let row = manifest
+    let row = facts
+        .manifest
         .iter()
         .find(|spec| {
             spec.launch_name
@@ -142,8 +168,9 @@ fn record_for(
         })
         .ok_or(PortError::Invalid)?;
     let refusal = match reason {
+        LaunchRefusal::SystemStopping if !facts.system_stopping => return Err(PortError::Invalid),
         LaunchRefusal::SystemStopping => PolicyRefusal::SystemStopping,
-        LaunchRefusal::NotListed if row.listed() || starter == Some(request.pid) => {
+        LaunchRefusal::NotListed if row.listed() || facts.starter == Some(request.pid) => {
             return Err(PortError::Invalid)
         }
         LaunchRefusal::NotListed => PolicyRefusal::NotListed,
@@ -162,29 +189,45 @@ fn record_for(
     .refused(refusal))
 }
 
-/// `PORT_OP_REPORT_LAUNCH_REFUSAL`: authorises the caller, checks the report against the
-/// request in service, writes the refusal record charged to the requester.
-pub(crate) fn report(frame: &SyscallContext, holder: HolderId) -> Result<u64, PortError> {
-    use crate::service::port::serve_check;
-    serve_check(holder, frame.rsi, |core, table, caller| {
-        authorize(core, table, caller, frame.rsi)
-    })?;
-    let report = Report::decode(frame.rdx, frame.r10, frame.r8, frame.r9)?;
-    let request = crate::arch::x86_64::cpu::without_interrupts(|| {
-        take(unsafe { &mut *IN_SERVICE.get() }, &report)
-    })?;
-    let (manifest, starter) =
-        crate::service::control::with_service_lifecycle_controller(|controller| {
-            (controller.manifest(), controller.live_pid(UNLISTED_STARTER))
-        });
-    let event = record_for(&request, report.reason, manifest, starter)?;
-    let live = crate::service::instance_generation::live_instance_generation_for_pid(request.pid)
-        .map(|generation| u64::from(generation.0));
-    if live != Some(request.generation) {
-        return Err(PortError::PeerClosed);
-    }
-    crate::arch::x86_64::cpu::without_interrupts(|| crate::capability::audit::record(event));
+/// The steps in order, each on what the one before allowed: `authorize` (step 1) before the
+/// arguments `[seq, reason, r8, r9]` are decoded (2), `take` (3) before the request is judged
+/// against `facts` (4), and `record` only for a report that passed every step.
+fn run(
+    authorize: impl FnOnce() -> Result<(), PortError>,
+    args: [u64; 4],
+    take: impl FnOnce(&Report) -> Result<InService, PortError>,
+    facts: impl FnOnce() -> Facts,
+    record: impl FnOnce(AuditEvent),
+) -> Result<u64, PortError> {
+    authorize()?;
+    let [seq, reason, r8, r9] = args;
+    let report = Report::decode(seq, reason, r8, r9)?;
+    let request = take(&report)?;
+    record(record_for(&request, report.reason, &facts())?);
     Ok(0)
+}
+
+/// `PORT_OP_REPORT_LAUNCH_REFUSAL`: [`run`] on the kernel's port engine, request in service,
+/// service controller and audit ring.
+pub(crate) fn report(frame: &SyscallContext, holder: HolderId) -> Result<u64, PortError> {
+    use crate::arch::x86_64::cpu::without_interrupts;
+    run(
+        || {
+            crate::service::port::serve_check(holder, frame.rsi, |core, table, caller| {
+                authorize(core, table, caller, frame.rsi)
+            })
+        },
+        [frame.rdx, frame.r10, frame.r8, frame.r9],
+        |report| without_interrupts(|| take(unsafe { &mut *IN_SERVICE.get() }, report)),
+        || {
+            crate::service::control::with_service_lifecycle_controller(|controller| Facts {
+                manifest: controller.manifest(),
+                starter: controller.live_pid(UNLISTED_STARTER),
+                system_stopping: controller.system_stopping(),
+            })
+        },
+        |event| without_interrupts(|| crate::capability::audit::record(event)),
+    )
 }
 
 #[cfg(test)]
@@ -241,17 +284,26 @@ mod tests {
         }
     }
 
-    /// Steps 2 to 4 as the syscall runs them, on a slot of its own: what init gets back.
+    /// Steps 2 to 4 as the syscall runs them, on a slot of its own, with a system stop under
+    /// way: what init gets back.
     fn report_on(
         slot: &mut Option<InService>,
         seq: u64,
         reason: u64,
-        manifest: &[ServiceSpec],
+        manifest: &'static [ServiceSpec],
         starter: Option<u64>,
     ) -> Result<AuditEvent, PortError> {
         let report = Report::decode(seq, reason, 0, 0)?;
         let request = take(slot, &report)?;
-        record_for(&request, report.reason, manifest, starter)
+        record_for(
+            &request,
+            report.reason,
+            &Facts {
+                manifest,
+                starter,
+                system_stopping: true,
+            },
+        )
     }
 
     const NOT_LISTED: u64 = LaunchRefusal::NotListed as u64;
@@ -456,5 +508,228 @@ mod tests {
         let held = log.get(2).expect("the shell's refusal record");
         assert_eq!(held.actor, SHELL.holder);
         assert_eq!(held.count, 200);
+    }
+
+    /// A `SystemStopping` report stands only once init has begun a system stop, as the kernel
+    /// knows from init's first `Stop`.
+    #[test]
+    fn a_system_stopping_report_needs_a_system_stop() {
+        for (stopping, expected) in [(false, Err(PortError::Invalid)), (true, Ok(()))] {
+            let mut slot = None;
+            note(&mut slot, &request(3, SHELL, start("playground")));
+            let report = Report::decode(3, STOPPING, 0, 0).unwrap();
+            let request = take(&mut slot, &report).unwrap();
+            let facts = Facts {
+                manifest: SYSTEM_DESKTOP_MANIFEST,
+                starter: None,
+                system_stopping: stopping,
+            };
+            assert_eq!(
+                record_for(&request, report.reason, &facts).map(|_| ()),
+                expected,
+                "system_stopping={stopping}"
+            );
+        }
+    }
+
+    fn received_on(
+        slot: &mut Option<InService>,
+        class: Option<ResourceClass>,
+        result: Result<PortRecvRecord, PortError>,
+    ) {
+        observe(slot, class, &result);
+    }
+
+    /// Only a record the launcher port's server received replaces the request in service: a
+    /// receive on another port, one whose handle names nothing, and one that returned nothing
+    /// (`WouldBlock`, a refusal) leave it as it was.
+    #[test]
+    fn only_a_record_received_from_the_launcher_port_changes_the_request_in_service() {
+        let mut slot = None;
+        let launcher = Some(ResourceClass::Launcher);
+        received_on(
+            &mut slot,
+            launcher,
+            Ok(request(4, SHELL, start("hostile-window"))),
+        );
+        let in_service = slot;
+        assert!(in_service.is_some());
+        let other = request(5, SHELL, start("playground"));
+        received_on(&mut slot, Some(ResourceClass::Console), Ok(other));
+        received_on(&mut slot, None, Ok(other));
+        received_on(&mut slot, launcher, Err(PortError::WouldBlock));
+        received_on(&mut slot, launcher, Err(PortError::Denied));
+        assert_eq!(slot, in_service);
+        received_on(&mut slot, launcher, Ok(other));
+        assert_eq!(slot.map(|request| request.seq), Some(5));
+    }
+
+    /// The whole report, as the syscall runs it, with the kernel's audit ring.
+    struct World {
+        core: PortCore<2, 8, u32>,
+        table: CapabilityTable<32>,
+        serve: u64,
+        connect: u64,
+        slot: Option<InService>,
+        facts: Facts,
+        recorded: Vec<AuditEvent>,
+    }
+
+    impl World {
+        fn new() -> Self {
+            let mut core = PortCore::new();
+            let mut table: CapabilityTable<32> = CapabilityTable::new();
+            let launcher = ResourceRef::launcher_port();
+            core.register(launcher, INIT.holder, INIT.generation, PARAMS)
+                .unwrap();
+            let serve = table
+                .grant(
+                    INIT.holder,
+                    launcher,
+                    Rights::LAUNCH_SERVE,
+                    Provenance::root(INIT.holder),
+                )
+                .unwrap()
+                .encode();
+            let connect = table
+                .grant(
+                    SHELL.holder,
+                    launcher,
+                    Rights::LAUNCH_CONNECT,
+                    Provenance::root(SHELL.holder),
+                )
+                .unwrap()
+                .encode();
+            Self {
+                core,
+                table,
+                serve,
+                connect,
+                slot: None,
+                facts: Facts {
+                    manifest: SYSTEM_TERMINAL_DESKTOP_MANIFEST,
+                    starter: Some(SERIAL_SHELL.holder.0),
+                    system_stopping: false,
+                },
+                recorded: Vec::new(),
+            }
+        }
+
+        fn report(&mut self, who: Caller, handle: u64, args: [u64; 4]) -> Result<u64, PortError> {
+            let Self {
+                core,
+                table,
+                slot,
+                facts,
+                recorded,
+                ..
+            } = self;
+            run(
+                || authorize(core, table, who, handle),
+                args,
+                |report| take(slot, report),
+                || *facts,
+                |event| recorded.push(event),
+            )
+        }
+    }
+
+    /// Authorisation comes first: a caller that is not the launcher's server is `Denied`
+    /// whatever its arguments, and its report neither takes the request in service nor
+    /// records anything.
+    #[test]
+    fn a_report_is_authorised_before_its_arguments_are_read() {
+        let mut world = World::new();
+        note(&mut world.slot, &request(7, SHELL, start("hostile-window")));
+        let in_service = world.slot;
+        let connect = world.connect;
+        for args in [[7, NOT_LISTED, 0, 0], [0, 99, 1, 1]] {
+            assert_eq!(world.report(SHELL, connect, args), Err(PortError::Denied));
+        }
+        // Init's own malformed report is `Invalid`, and still takes nothing.
+        let serve = world.serve;
+        assert_eq!(
+            world.report(INIT, serve, [7, 99, 0, 0]),
+            Err(PortError::Invalid)
+        );
+        assert_eq!(world.slot, in_service);
+        assert!(world.recorded.is_empty());
+        assert_eq!(world.report(INIT, serve, [7, NOT_LISTED, 0, 0]), Ok(0));
+        assert_eq!(world.recorded.len(), 1);
+    }
+
+    /// The request is taken before it is judged: a report naming the request in service
+    /// spends it even when the kernel's facts then refuse it, so it cannot be tried again
+    /// with another reason. A report naming another sequence leaves it in service.
+    #[test]
+    fn the_request_is_taken_then_judged() {
+        let mut world = World::new();
+        let serve = world.serve;
+        note(&mut world.slot, &request(9, SHELL, start("hostile-window")));
+        assert_eq!(
+            world.report(INIT, serve, [8, NOT_LISTED, 0, 0]),
+            Err(PortError::Invalid)
+        );
+        assert!(world.slot.is_some(), "another sequence takes nothing");
+        // No system stop: the facts refuse this reason, and the request is spent.
+        assert_eq!(
+            world.report(INIT, serve, [9, STOPPING, 0, 0]),
+            Err(PortError::Invalid)
+        );
+        assert_eq!(world.slot, None);
+        assert_eq!(
+            world.report(INIT, serve, [9, NOT_LISTED, 0, 0]),
+            Err(PortError::Invalid)
+        );
+        assert!(world.recorded.is_empty());
+    }
+
+    /// A client that sends its `START` and exits before init reports it is still recorded,
+    /// charged to its pid (never reused), and once the registry has released that pid the
+    /// record counts against the pid's own budget: kept, and bounded like any holder's.
+    #[test]
+    fn a_requester_that_has_exited_is_still_recorded_in_its_own_bounded_budget() {
+        use crate::capability::audit::{forget_member, register_row_instance, with_audit_log};
+        use clean_slate_capability::AUDIT_HOLDER_BUDGET;
+        const GONE: Caller = caller(8_820_001, 5);
+        const ROW: u64 = 0x5820;
+        register_row_instance(GONE.holder.0, ROW);
+        forget_member(GONE.holder.0);
+
+        let mut world = World::new();
+        let serve = world.serve;
+        for seq in 1..=3 {
+            note(
+                &mut world.slot,
+                &request(seq, GONE, start("hostile-window")),
+            );
+            assert_eq!(world.report(INIT, serve, [seq, NOT_LISTED, 0, 0]), Ok(0));
+        }
+        for event in world.recorded.drain(..) {
+            assert_eq!(event.charged_holder(), GONE.holder);
+            crate::capability::audit::record(event);
+        }
+        assert_eq!(
+            with_audit_log(|log| log.held_by(GONE.holder)),
+            1,
+            "kept, and repeats summarised"
+        );
+        // Bounded: more distinct refusals than a budget holds keep at most a budget's worth.
+        for id in 0..(2 * AUDIT_HOLDER_BUDGET as u64) {
+            crate::capability::audit::record(
+                AuditEvent::new(
+                    AuditKind::Authorize,
+                    GONE.holder,
+                    ResourceRef {
+                        class: ResourceClass::Launcher,
+                        id: 0x10_000 + id,
+                        instance_generation: 0,
+                    },
+                    Rights::LAUNCH_CONNECT,
+                )
+                .refused(PolicyRefusal::NotListed),
+            );
+        }
+        assert!(with_audit_log(|log| log.held_by(GONE.holder)) <= AUDIT_HOLDER_BUDGET);
     }
 }
