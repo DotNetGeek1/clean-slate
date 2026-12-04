@@ -873,25 +873,23 @@ impl ServiceLifecycleController {
         let kernel_stack_top = Self::resolve_kernel_stack_top(scheduler_slot)?;
         let context = self.launch_context(service_id, generation);
         let grants = context.grants();
-        let spawned = if service_id.0 == 0x0000_4100 {
+        #[cfg(not(feature = "m4-recovery-self-test"))]
+        if service_id.0 == 0x0000_4100 {
+            return Err(LifecycleControlError::SpawnFailed(
+                "crash service launch requires m4-recovery-self-test",
+            ));
+        }
+        let spawned = launch_or_release(allocator, self.kernel_root_frame, |allocator| {
             #[cfg(feature = "m4-recovery-self-test")]
-            {
-                super::recovery_launch::spawn_crash_service(
+            if service_id.0 == 0x0000_4100 {
+                return super::recovery_launch::spawn_crash_service(
                     allocator,
                     kernel_stack_top,
                     scheduler_slot,
                     service_id,
                     generation,
-                )
-                .map_err(LifecycleControlError::SpawnFailed)?
+                );
             }
-            #[cfg(not(feature = "m4-recovery-self-test"))]
-            {
-                return Err(LifecycleControlError::SpawnFailed(
-                    "crash service launch requires m4-recovery-self-test",
-                ));
-            }
-        } else {
             launch_builtin_service(
                 allocator,
                 kernel_stack_top,
@@ -899,19 +897,18 @@ impl ServiceLifecycleController {
                 service_id,
                 context,
             )
-            .map_err(|message| {
+            .inspect_err(|message| {
                 #[cfg(feature = "m8-linux-hello")]
                 if service_id == crate::service::linux_launch::LINUX_HELLO_SERVICE_ID {
                     // `launch_linux_hello` already logged `[LNX ] load failed: â€¦`.
-                    return LifecycleControlError::SpawnFailed(message);
+                    return;
                 }
                 kernel_log_fmt(format_args!(
                     "[SVC ] builtin service spawn failed service={} slot={} err={message}\n",
                     service_id.0, scheduler_slot
                 ));
-                LifecycleControlError::SpawnFailed(message)
-            })?
-        };
+            })
+        })?;
         let instance = ServiceInstanceId::new(
             service_id,
             generation,
@@ -2141,6 +2138,54 @@ static HELD: HeldCount =
 #[cfg_attr(not(clean_slate_native_spawn), allow(dead_code))]
 pub(crate) fn hold_controller_for_tests() -> impl Drop {
     HELD.enter()
+}
+
+/// #599: runs `launch`, and when it fails releases what it minted for every pid it allocated,
+/// so a launch that failed after its launch page was written (or while writing it) leaves no
+/// capability record, console line or hand-over held by a pid that never ran. Every launcher
+/// takes its pid from the one monotonic allocator, so those are the pids from its next pid
+/// before the launch to its next pid after. A pid the failed launch left registered (no
+/// launcher does: each rolls back its own registration) is torn down like any instance; any
+/// other gets the teardown hooks that need no registry record. A failed release is reported
+/// in place of the launch's error, as the other teardowns in `start_service` are.
+///
+/// Called with the controller's count held: it takes neither the controller nor, inside a
+/// counted method, the scheduler or the registry.
+fn launch_or_release(
+    allocator: &mut PageAllocator,
+    kernel_root_frame: u64,
+    launch: impl FnOnce(
+        &mut PageAllocator,
+    ) -> Result<crate::service::spawn::SpawnedServiceInstance, &'static str>,
+) -> Result<crate::service::spawn::SpawnedServiceInstance, LifecycleControlError> {
+    use crate::process::id_allocator::id_allocator_mut;
+    let first = unsafe { id_allocator_mut() }.next_pid();
+    let message = match launch(allocator) {
+        Ok(spawned) => return Ok(spawned),
+        Err(message) => message,
+    };
+    let end = unsafe { id_allocator_mut() }.next_pid();
+    let mut release_failure = None;
+    for pid in first..end {
+        let released = if unsafe { process_registry_mut().get(pid) }.is_some() {
+            teardown_process_by_id(
+                allocator,
+                kernel_root_frame,
+                pid,
+                SERVICE_TERMINATE_STATUS,
+                false,
+            )
+            .map(|_| ())
+        } else {
+            crate::process::domain::release_unregistered_process(pid, allocator)
+        };
+        if let Err(failure) = released {
+            release_failure.get_or_insert(failure);
+        }
+    }
+    Err(LifecycleControlError::SpawnFailed(
+        release_failure.unwrap_or(message),
+    ))
 }
 
 /// #374: wakes the service calls that block outside a work set, the storage service's
@@ -4105,5 +4150,240 @@ mod tests {
                 .collect()
         });
         assert_eq!(generations, [3]);
+    }
+
+    /// #599: the points after `launch_page_for` (and inside it) at which a desktop launch fails.
+    #[cfg(clean_slate_desktop)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum LaunchFailure {
+        /// The hand-over is refused, after the console line and the folders were minted.
+        LaunchPageHandOver,
+        AllocatePage,
+        MapProcessPage,
+        EntryFrame,
+        AddressSpaceTake,
+        Registration,
+    }
+
+    /// #599: an allocator over `pages` leaked pages of host memory, which host tests address
+    /// as physical.
+    #[cfg(clean_slate_desktop)]
+    fn leaked_allocator(pages: usize) -> PageAllocator {
+        use crate::boot::uefi::normalize_memory_map_boxed;
+        use uefi::mem::memory_map::{MemoryAttribute, MemoryDescriptor, MemoryType};
+        #[repr(align(4096))]
+        struct Page([u8; crate::mm::PAGE_SIZE as usize]);
+        let memory: &'static mut [Page] = std::boxed::Box::leak(
+            (0..pages)
+                .map(|_| Page([0; crate::mm::PAGE_SIZE as usize]))
+                .collect::<std::vec::Vec<_>>()
+                .into_boxed_slice(),
+        );
+        let descriptors = [MemoryDescriptor {
+            ty: MemoryType::CONVENTIONAL,
+            phys_start: memory.as_mut_ptr() as u64,
+            virt_start: 0,
+            page_count: pages as u64,
+            att: MemoryAttribute::empty(),
+        }];
+        let map = normalize_memory_map_boxed(descriptors.iter(), &[]).expect("normalize map");
+        PageAllocator::new(&map).expect("allocator")
+    }
+
+    /// #599: does what `launch_desktop_image` does from the pid on, with the kernel's own calls,
+    /// and fails at `failure` (the host has no kernel root to clone, so the address space is a
+    /// bare one). Checks the launch page had minted records before the failure.
+    #[cfg(clean_slate_desktop)]
+    fn launch_failing_at(
+        failure: LaunchFailure,
+        spec: &'static ServiceSpec,
+        allocator: &mut PageAllocator,
+        minted_from: usize,
+    ) -> Result<crate::service::spawn::SpawnedServiceInstance, &'static str> {
+        use crate::mm::address_space::ProcessAddressSpace;
+        use crate::process::id_allocator::id_allocator_mut;
+        let (pid, tid) = {
+            let ids = unsafe { id_allocator_mut() };
+            (ids.allocate_pid()?, ids.allocate_tid()?)
+        };
+        let root = allocator.allocate_page().expect("root page");
+        crate::mm::paging::zero_page(root);
+        let mut slot = Some(ProcessAddressSpace::new_for_tests(root)?);
+        let page = crate::service::desktop_image::launch_page_for(pid, spec);
+        assert!(
+            crate::capability::live_capability_count() > minted_from,
+            "{failure:?}: the launch page minted nothing"
+        );
+        let page = match (failure, page) {
+            (LaunchFailure::LaunchPageHandOver, page) => return page.map(|_| unreachable!()),
+            (_, page) => page?,
+        };
+        assert_eq!(page.self_pid, pid);
+        match failure {
+            LaunchFailure::LaunchPageHandOver => unreachable!(),
+            LaunchFailure::AllocatePage => {
+                while allocator.allocate_page().is_some() {}
+                allocator
+                    .allocate_page()
+                    .ok_or("allocator could not provide a desktop launch page")?;
+            }
+            LaunchFailure::MapProcessPage => {
+                // The host cannot run `map_process_page` (it toggles CR0.WP around the
+                // page-table write), so this returns its refusal. Like every point here it
+                // leaves the launch page's records and an unregistered pid.
+                let _data_frame = allocator.allocate_page().expect("launch page frame");
+                return Err("failed to map an address-space page");
+            }
+            LaunchFailure::EntryFrame => {
+                // The host has no GDT, so the frame is refused as a kernel without one would be.
+                crate::arch::x86_64::context_switch::build_userspace_entry_frame(
+                    crate::sched::Scheduler::user_kernel_stack_top(1),
+                    0x40_0000,
+                    0x30_0000,
+                )?;
+            }
+            LaunchFailure::AddressSpaceTake => {
+                slot = None;
+                slot.take().ok_or("desktop service address space missing")?;
+            }
+            LaunchFailure::Registration => {
+                // The scheduler slot is already taken, as when two starts race for it.
+                unsafe {
+                    crate::sched::scheduler_mut()
+                        .configure_thread(
+                            1,
+                            tid + 1_000,
+                            pid + 1_000,
+                            crate::sched::ThreadKind::User,
+                            crate::sched::Scheduler::user_kernel_stack_top(1),
+                            0x1000,
+                            0x1000,
+                        )
+                        .expect("occupy slot one");
+                }
+                crate::service::spawn::register_spawned_process_checked(
+                    allocator,
+                    slot.take().expect("address space"),
+                    pid,
+                    tid,
+                    crate::sched::Scheduler::user_kernel_stack_top(1),
+                    0x1000,
+                    0x40_0000,
+                    1,
+                )?;
+            }
+        }
+        panic!("{failure:?}: the launch did not fail");
+    }
+
+    /// #599: a requester that staged `note.txt` from its home for the Documents row, armed for
+    /// the next start. With `stale`, the stage names an instance that is not live, so the
+    /// launch page's mint of it is refused.
+    #[cfg(clean_slate_desktop)]
+    fn arm_hand_over(requester: u64, stale: bool) {
+        use crate::service::handover::{hand_overs, live_generation, Staged};
+        use clean_slate_capability::{HolderId, Rights};
+        use clean_slate_native_abi::directory::HOME_DIRECTORY_ID;
+        crate::process::register_test_process(requester);
+        let holder = HolderId(requester);
+        let live = live_generation(holder).expect("requester generation");
+        let generation = if stale { live + 1 } else { live };
+        let parent = crate::capability::object::grant_object_capability(
+            holder,
+            HOME_DIRECTORY_ID,
+            Rights::READ.union(Rights::WRITE).union(Rights::DIRECTORY),
+        )
+        .expect("requester home");
+        let mut name = [0u8; clean_slate_native_abi::handover::HANDED_OVER_NAME_MAX];
+        name[..8].copy_from_slice(b"note.txt");
+        let staged = Staged {
+            requester: holder,
+            requester_generation: generation,
+            target: clean_slate_service_fixtures::DOCUMENTS_SERVICE_ID,
+            rights: Rights::READ,
+            parent: parent.encode(),
+            parent_resource: HOME_DIRECTORY_ID,
+            file: 0x5990,
+            name,
+            name_len: 8,
+        };
+        hand_overs()
+            .stage(staged, |_| Some(generation))
+            .expect("staged");
+        hand_overs()
+            .arm(
+                holder,
+                Some(generation),
+                clean_slate_service_fixtures::DOCUMENTS_SERVICE_ID,
+            )
+            .expect("armed");
+    }
+
+    /// #599: a desktop launch that fails after its launch page minted the row's console line,
+    /// folder roots and hand-over, or while minting them, leaves the capability table, the IPC
+    /// table, the registry and every other per-process table where they were, and the
+    /// hand-over's own `finish_start` still runs without revoking anything twice.
+    #[cfg(clean_slate_desktop)]
+    #[test]
+    fn a_failed_launch_releases_what_its_launch_page_minted() {
+        use clean_slate_service_fixtures::manifest::{DOCUMENTS_SERVICE_SPEC, SYSTEM_SHELL_SPEC};
+        const REQUESTER: u64 = 5_990;
+        let failures = [
+            LaunchFailure::LaunchPageHandOver,
+            LaunchFailure::AllocatePage,
+            LaunchFailure::MapProcessPage,
+            LaunchFailure::EntryFrame,
+            LaunchFailure::AddressSpaceTake,
+            LaunchFailure::Registration,
+        ];
+        for (index, failure) in failures.into_iter().enumerate() {
+            for spec in [&DOCUMENTS_SERVICE_SPEC, &SYSTEM_SHELL_SPEC] {
+                let documents = spec.id == DOCUMENTS_SERVICE_SPEC.id;
+                if documents {
+                    arm_hand_over(
+                        REQUESTER + index as u64,
+                        failure == LaunchFailure::LaunchPageHandOver,
+                    );
+                } else if failure == LaunchFailure::LaunchPageHandOver {
+                    // Only the Documents row takes a hand-over.
+                    continue;
+                }
+                unsafe { *crate::sched::scheduler_mut() = crate::sched::Scheduler::new() };
+                let capabilities = crate::capability::live_capability_count();
+                let processes = unsafe { process_registry_mut() }.occupied_slots();
+                let pid = unsafe { crate::process::id_allocator::id_allocator_mut() }.next_pid();
+                std::eprintln!("DBG {failure:?} {:#x}", spec.id.0);
+                let mut allocator = leaked_allocator(4);
+                let result = launch_or_release(&mut allocator, 0x1000, |allocator| {
+                    launch_failing_at(failure, spec, allocator, capabilities)
+                });
+                assert!(
+                    matches!(result, Err(LifecycleControlError::SpawnFailed(_))),
+                    "{failure:?} {:#x}: {result:?}",
+                    spec.id.0
+                );
+                assert_eq!(
+                    crate::capability::live_capability_count(),
+                    capabilities,
+                    "{failure:?} {:#x}: capability records left live",
+                    spec.id.0
+                );
+                assert_eq!(
+                    unsafe { process_registry_mut() }.occupied_slots(),
+                    processes
+                );
+                assert_eq!(
+                    crate::process::domain::remaining_owned_resource_count(pid),
+                    0,
+                    "{failure:?} {:#x}: per-process resources left",
+                    spec.id.0
+                );
+                if documents {
+                    // The start's own end: it finds the hand-over already revoked.
+                    crate::service::handover::finish_start(None);
+                    assert_eq!(crate::capability::live_capability_count(), capabilities);
+                }
+            }
+        }
     }
 }

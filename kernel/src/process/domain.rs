@@ -617,6 +617,54 @@ pub(crate) fn rollback_registered_process(
     hooks.and(slot_released)
 }
 
+/// The hooks [`release_unregistered_process`] runs, in [`TEARDOWN_HOOK_ORDER`]: those keyed by
+/// the pid alone. The rest need the registry record (its generation, its address space or its
+/// threads), and a process that was never registered, or whose registration was rolled back,
+/// has none: its address space was destroyed with the failed launch.
+const UNREGISTERED_HOOKS: [TeardownHook; 6] = [
+    TeardownHook::IpcEndpoints,
+    TeardownHook::WorkSet,
+    TeardownHook::RevokeHolderCapabilities,
+    TeardownHook::LifecycleCapabilities,
+    TeardownHook::RevokeProcessResource,
+    TeardownHook::DiscardBootstrapGrants,
+];
+
+/// #599: releases what a failed launch minted for `process_id` before the process could be
+/// registered, or after its registration was rolled back: the console line and the folder
+/// roots its launch page names, and a hand-over minted to it. Runs the shared teardown hooks
+/// that need no registry record, reporting the first failure after running them all. Pids are
+/// never reused, so on a pid that holds nothing this releases nothing.
+pub(crate) fn release_unregistered_process(
+    process_id: u64,
+    allocator: &mut PageAllocator,
+) -> Result<(), &'static str> {
+    const PATH: TeardownPath = TeardownPath {
+        process_ran: false,
+        best_effort: true,
+        record_missing: "failed launch release: process was registered",
+        address_space_missing: "failed launch release: process had no address space",
+    };
+    if unsafe { process_registry_mut().get(process_id) }.is_some() {
+        return Err(PATH.record_missing);
+    }
+    let mut ctx = TeardownContext {
+        process_id,
+        instance_generation: InstanceGeneration(0),
+        address_space_root: 0,
+        allocator,
+    };
+    let mut released = ReleasedResources::default();
+    let mut first_failure = None;
+    for hook in UNREGISTERED_HOOKS {
+        if let Err(message) = run_teardown_hook(hook, &mut ctx, &PATH, &mut released) {
+            first_failure.get_or_insert(message);
+        }
+    }
+    crate::capability::audit::forget_member(process_id);
+    first_failure.map_or(Ok(()), Err)
+}
+
 #[allow(dead_code)]
 pub(crate) fn teardown_current_process(
     allocator: &mut PageAllocator,
