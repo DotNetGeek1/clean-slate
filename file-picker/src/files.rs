@@ -138,19 +138,16 @@ mod tests {
     #[test]
     fn open_with_stages_the_file_for_documents_then_starts_it() {
         let (mut files, note) = files(true);
-        files
-            .sys
-            .server_post(&LauncherEvent::Entry(documents()).encode());
-        files
-            .sys
-            .server_post(&LauncherEvent::ListEnd { count: 1 }.encode());
-        files.sys.server_post(
-            &LauncherEvent::StartResult {
-                result: StartResult::Started,
-                service: 0x5305,
-            }
-            .encode(),
-        );
+        let list = [
+            LauncherEvent::Entry(documents()).encode(),
+            LauncherEvent::ListEnd { count: 1 }.encode(),
+        ];
+        let started = [LauncherEvent::StartResult {
+            result: StartResult::Started,
+            service: 0x5305,
+        }
+        .encode()];
+        files.sys.server_answer_frames(&[&list, &started]);
         assert_eq!(
             files.open_with(HOME_DIRECTORY_ID, b"notes.txt"),
             Ok(StartResult::Started)
@@ -159,15 +156,20 @@ mod tests {
             files.sys.hand_overs(),
             [(note, 0x5305, HandOverMode::Read as u64)]
         );
+        let asked: Vec<_> = files
+            .sys
+            .server_answered()
+            .iter()
+            .map(LauncherRequest::decode)
+            .collect();
         assert_eq!(
-            LauncherRequest::decode(&files.sys.server_recv_frame().unwrap()),
-            Ok(LauncherRequest::List)
-        );
-        assert_eq!(
-            LauncherRequest::decode(&files.sys.server_recv_frame().unwrap()),
-            Ok(LauncherRequest::StartWith(
-                AppName::new(b"documents").unwrap()
-            ))
+            asked,
+            [
+                Ok(LauncherRequest::List),
+                Ok(LauncherRequest::StartWith(
+                    AppName::new(b"documents").unwrap()
+                ))
+            ]
         );
     }
 
@@ -180,24 +182,30 @@ mod tests {
             (false, true, HostError::Failed(STATUS_EACCES)),
         ] {
             let (mut files, _) = files(may);
+            let mut list = Vec::new();
             if listed {
-                files
-                    .sys
-                    .server_post(&LauncherEvent::Entry(documents()).encode());
+                list.push(LauncherEvent::Entry(documents()).encode());
             }
-            files
-                .sys
-                .server_post(&LauncherEvent::ListEnd { count: 1 }.encode());
-            assert_eq!(
-                files.open_with(HOME_DIRECTORY_ID, b"notes.txt"),
-                Err(want)
-            );
+            list.push(LauncherEvent::ListEnd { count: 1 }.encode());
+            files.sys.server_answer_frames(&[&list]);
+            assert_eq!(files.open_with(HOME_DIRECTORY_ID, b"notes.txt"), Err(want));
             assert!(files.sys.hand_overs().is_empty());
-            assert_eq!(
-                LauncherRequest::decode(&files.sys.server_recv_frame().unwrap()),
-                Ok(LauncherRequest::List)
-            );
-            assert_eq!(files.sys.server_recv_frame(), None, "no START_WITH");
+            let asked: Vec<_> = files
+                .sys
+                .server_answered()
+                .iter()
+                .map(LauncherRequest::decode)
+                .collect();
+            assert_eq!(asked, [Ok(LauncherRequest::List)], "no START_WITH");
+            while let Some(frame) = files.sys.server_recv_frame() {
+                assert!(
+                    !matches!(
+                        LauncherRequest::decode(&frame),
+                        Ok(LauncherRequest::StartWith(_))
+                    ),
+                    "no START_WITH"
+                );
+            }
         }
     }
 }

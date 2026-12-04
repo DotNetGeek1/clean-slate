@@ -163,12 +163,26 @@ mod tests {
         let home = Folder::new(0x0001_0003, 0x004D_0000);
         let mut sys = script(STATUS_EACCES);
         assert_eq!(
-            stage(&mut sys, home, 0x004D_0000, b"a", 0x5305, HandOverMode::Read),
+            stage(
+                &mut sys,
+                home,
+                0x004D_0000,
+                b"a",
+                0x5305,
+                HandOverMode::Read
+            ),
             Err(Error::Failed(STATUS_EACCES))
         );
         let mut sys = script(3);
         assert_eq!(
-            stage(&mut sys, home, 0x004D_0000, b"a", 0x5305, HandOverMode::Read),
+            stage(
+                &mut sys,
+                home,
+                0x004D_0000,
+                b"a",
+                0x5305,
+                HandOverMode::Read
+            ),
             Err(Error::Failed(STATUS_EIO))
         );
         let mut sys = script(FOLDER_RECORD_BYTES as u64);

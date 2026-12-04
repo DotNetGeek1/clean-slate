@@ -798,14 +798,8 @@ impl FakeKernel {
                 if clean_slate_native_abi::handover::HandOverMode::from_u64(args[5]).is_none() {
                     return STATUS_EINVAL;
                 }
-                let request = self.object_call([
-                    OBJECT_SUBOP_SUBMIT_AT,
-                    args[1],
-                    args[2],
-                    args[3],
-                    0,
-                    0,
-                ]);
+                let request =
+                    self.object_call([OBJECT_SUBOP_SUBMIT_AT, args[1], args[2], args[3], 0, 0]);
                 let served = self
                     .objects
                     .done

@@ -11,12 +11,12 @@ use clean_slate_capability::{
 };
 use clean_slate_native_abi::apps;
 use clean_slate_native_abi::directory;
+use clean_slate_native_abi::handover::OBJECT_SUBOP_HAND_OVER;
 use clean_slate_native_abi::object::{
     folder_op_writes, is_folder_op, FileAccess, FolderRecord, FOLDER_RECORD_BYTES,
     OBJECT_OP_CREATE_FILE, OBJECT_OP_CREATE_FOLDER, OBJECT_OP_LIST, OBJECT_OP_LOOKUP,
     OBJECT_OP_OPEN_FOLDER, OBJECT_OP_REMOVE, OBJECT_OP_RENAME,
 };
-use clean_slate_native_abi::handover::OBJECT_SUBOP_HAND_OVER;
 use clean_slate_native_abi::picker::{OBJECT_SUBOP_PICK, PICK_MODE_OPEN, PICK_MODE_SAVE};
 use clean_slate_native_abi::status::STATUS_ETIMEDOUT;
 use clean_slate_native_abi::SharedBufferId;
@@ -5482,7 +5482,11 @@ mod tests {
             );
             let bytes = record.map_or([0u8; FOLDER_RECORD_BYTES], |record| record.encode());
             queue.service_complete(request, status, &bytes).unwrap();
-            assert_eq!(queue.done_hand_over(DOCS, request), None, "only the client's");
+            assert_eq!(
+                queue.done_hand_over(DOCS, request),
+                None,
+                "only the client's"
+            );
             assert_eq!(queue.done_pick(SHELL, request), None, "not a pick");
             queue.done_hand_over(SHELL, request).map(|done| {
                 assert_eq!(done.ticket, ticket);

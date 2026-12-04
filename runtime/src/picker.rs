@@ -48,7 +48,9 @@ pub fn outcome(event: &Event) -> Option<PickOutcome> {
 /// and writable when the person chose so. Like a picked file it becomes usable only through
 /// [`verified_file`], which checks the handle in the app's own capability table. `None` when
 /// nothing was handed over.
-pub fn handed_over(page: &clean_slate_native_abi::desktop::DesktopLaunchPage) -> Option<PickedFile> {
+pub fn handed_over(
+    page: &clean_slate_native_abi::desktop::DesktopLaunchPage,
+) -> Option<PickedFile> {
     let file = page.handed_over()?;
     PickedFile::new(file.handle, file.object, file.writable, file.name())
 }

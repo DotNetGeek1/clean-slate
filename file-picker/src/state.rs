@@ -402,7 +402,7 @@ impl Picker {
     /// #459: the open-with button: only when opening, with a file (never a folder or the way
     /// up) selected.
     fn open_with(&mut self) -> Command {
-        if self.mode != PickMode::Open || !self.chosen().is_some_and(|entry| !entry.folder) {
+        if self.mode != PickMode::Open || self.chosen().is_none_or(|entry| entry.folder) {
             return Command::None;
         }
         self.phase = Phase::Handing;

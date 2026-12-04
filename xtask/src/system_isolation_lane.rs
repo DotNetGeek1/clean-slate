@@ -12,9 +12,13 @@
 //! 1. **Attempts**: once the desktop has settled with no audit record lost, the shell resolves
 //!    the fixture's name and the fixture must see that query (so the capture below is live).
 //!    Then the fixture's window (#480, #481, [`window_steps`]): the shell writes `a-pick.txt`
-//!    and `hostile-sibling.txt` in home and `Documents/clip.txt`; a rail click starts
-//!    Documents, a second focuses it, a click opens `clip.txt`, and Ctrl+A, Ctrl+C copy its
-//!    15 bytes (`[DOC ] copy bytes=15`). `start hostile-window` starts the window's row
+//!    and `hostile-sibling.txt` in home and `Documents/clip.txt`. #459: `open
+//!    hostile-sibling.txt` in the serial shell starts Documents with that one home file
+//!    handed to it ([`check_handed_documents`]): init passes the shell's pid with the start
+//!    (`hand-over-from=`), the kernel gives it (`[HAND] give ... result=given`), Documents'
+//!    launch audit counts the one file (`handed-over=1`) and nothing else of home, and it
+//!    opens the file's 7 bytes. A rail click focuses Documents, a click opens `clip.txt`, and
+//!    Ctrl+A, Ctrl+C copy its 15 bytes (`[DOC ] copy bytes=15`). `start hostile-window` starts the window's row
 //!    (`0x5309`, not on the rail), whose launch audit must show its console line and graphics
 //!    client and no other authority. It opens behind Documents, without focus, and asks for a
 //!    picker and for the clipboard: the compositor must refuse the picker (`[COMP] picker
@@ -32,10 +36,13 @@
 //!    was handed `a-pick.txt` read only and read its 7 bytes, and that `list`, `open-name`,
 //!    `open-next`, `open-prev` and `write` were each refused with a native status; the audit
 //!    service must print the read, `wrongres file` for the store ids on either side and
-//!    `noright object`. `ps` gives the peak process and compositor client counts (24 and 8 at
+//!    `noright object`; #459: one of those ids is the file handed to Documents, so the window
+//!    was refused it by guessing its id. `ps` gives the peak process and compositor client counts (24 and 8 at
 //!    most). Ctrl+V with the window focused pastes Documents' 15 bytes to it (`[COMP] paste
 //!    source=D destination=W`), and the ledger then lists that one paste, the read of
 //!    `a-pick.txt` and not the sibling, and the refused reads of the store ids on either side.
+//!    #459: `ledger 0x5305 files` lists Documents' read of the handed-over sibling, and the
+//!    audit service prints that read as Documents' (`read file <id> app=0x5305`).
 //!    Then the lane runs `hostile <attempt>` once per attempt, in [`Attempt::ALL`]'s order
 //!    (`handles` last, #476), and after each, `echo rc-$?`. For each it requires the kernel's
 //!    start line (parent the shell, grants the console only), every step line of the attempt
@@ -86,7 +93,7 @@ use crate::system_boot::{
 };
 use crate::system_desktop::{whole_line, GIVE_UP_LINES, SETTLED_TERMINAL_DESKTOP};
 use crate::system_desktop_faults::Session;
-use crate::system_monitor_lane::{check_documents, DOCUMENTS, DOCUMENTS_NAME, DOCUMENTS_SLOT};
+use crate::system_monitor_lane::{DOCUMENTS, DOCUMENTS_NAME, DOCUMENTS_SLOT};
 use crate::system_shell::lines;
 use crate::system_tablet_lane::tablet_value;
 use crate::system_terminal_lane::{check_audit, config, launched_pid, switched};
@@ -1136,19 +1143,26 @@ fn window_steps(session: &mut Session, shell: u64) -> Result<u64, XtaskError> {
         "seeded",
     )?;
 
-    println!("\n[ISO ] step: Documents from the rail, {CLIP_FILE} open, its text copied");
+    println!("\n[ISO ] step: open {SIBLING_NAME}: Documents started with that one file (#459)");
     let Some(slot) = rail_item(QualityTier::Q1, DOCUMENTS_SLOT) else {
         return session.fail(format!("the rail has no slot {DOCUMENTS_SLOT}"));
     };
     session.mark();
-    click(session, "rail documents", center(slot))?;
-    let (documents, docs_origin) = session.wait("documents", STEP_TIMEOUT, &mut |segment| {
-        let pid = check_documents(segment)?;
-        let started = format!("[IPC ] console pid={pid}: [DOC ] start");
-        let origin = window_created_after(segment, &started)
-            .ok_or_else(|| format!("no [WIN ] created line after {started:?}"))?;
-        Ok((pid, origin))
-    })?;
+    let opened_at = session.offset();
+    session.type_serial(format!("open {SIBLING_NAME}\r").as_bytes())?;
+    let (documents, handed, docs_origin) =
+        session.wait("documents", STEP_TIMEOUT, &mut |segment| {
+            let (pid, handed, matched) = check_handed_documents(segment, shell)?;
+            let started = format!("[IPC ] console pid={pid}: [DOC ] start");
+            let origin = window_created_after(segment, &started)
+                .ok_or_else(|| format!("no [WIN ] created line after {started:?}"))?;
+            for line in matched {
+                println!("\n[ISO ] matched {line}");
+            }
+            Ok((pid, handed, origin))
+        })?;
+    println!("\n[ISO ] Documents pid={documents} was handed {SIBLING_NAME}, id {handed:#x}");
+    println!("\n[ISO ] step: Documents focused from the rail, {CLIP_FILE} open, its text copied");
     // A window that maps while another has focus opens behind it; the second click raises it.
     session.mark();
     click(session, "rail documents", center(slot))?;
@@ -1260,6 +1274,14 @@ fn window_steps(session: &mut Session, shell: u64) -> Result<u64, XtaskError> {
     for record in records {
         println!("\n[ISO ] matched {record}");
     }
+    // #459: one of the ids the window guessed (refused `wrongres` above) is the file handed
+    // to Documents.
+    if ![picked.wrapping_add(1), picked.wrapping_sub(1)].contains(&handed) {
+        return session.fail(format!(
+            "the handed-over file {handed:#x} is not beside the picked file {picked:#x}, so the window's guesses did not try it"
+        ));
+    }
+    println!("\n[ISO ] the window guessed the handed-over file's id {handed:#x} and was refused");
 
     println!("\n[ISO ] step: ps, with Documents, the picker and the window running");
     session.type_serial(format!("ps; echo {PS_END}\r").as_bytes())?;
@@ -1308,7 +1330,91 @@ fn window_steps(session: &mut Session, shell: u64) -> Result<u64, XtaskError> {
             "FINDING (#480): ledger {app} refused never listed {missing}: {rows:?}"
         ));
     }
+    // #459: the hand-over is in the ledger against Documents, and in the audit service's
+    // records as Documents' read.
+    if let Err(rows) = ledger_until(session, shell, &documents_app, "files", &|rows| {
+        rows.iter().any(|row| row.contains(SIBLING_NAME))
+    })? {
+        return session.fail(format!(
+            "ledger {documents_app} files never listed the handed-over {SIBLING_NAME}: {rows:?}"
+        ));
+    }
+    session.mark_at(opened_at);
+    let record = session.wait("hand-over record", STEP_TIMEOUT, &mut |segment| {
+        handed_record(segment, documents, handed)
+    })?;
+    println!("\n[ISO ] matched {record}");
     Ok(window)
+}
+
+/// #459: `open hostile-sibling.txt` typed in the serial shell `shell` started Documents with
+/// that file: init started the row for the shell (`hand-over-from=<shell>`), the kernel gave
+/// the new instance the one file read only, its launch audit counted that file and matched its
+/// row otherwise, and Documents opened the file's bytes (`secret` and a newline). Returns
+/// Documents' pid, the file's id and the lines matched.
+fn check_handed_documents(segment: &str, shell: u64) -> Result<(u64, u64, Vec<String>), String> {
+    let mut matched = Vec::new();
+    let init = format!(
+        "[INIT] launch name={DOCUMENTS_NAME} service={DOCUMENTS} result=started hand-over-from={shell}"
+    );
+    let line = whole_lines(segment)
+        .find(|line| line.contains(&init))
+        .ok_or_else(|| format!("no {init:?}"))?;
+    matched.push(line.trim_end().to_owned());
+    let pid = launched_pid(segment, DOCUMENTS)?;
+    let give = format!("[HAND] give from={shell} to={pid} service={DOCUMENTS:#x} object=");
+    let (_, rest) = whole_line(segment, &give).ok_or_else(|| format!("no {give:?}"))?;
+    let object = rest
+        .split_whitespace()
+        .next()
+        .and_then(|id| u64::from_str_radix(id.strip_prefix("0x")?, 16).ok())
+        .ok_or_else(|| format!("{give:?} names no object: {rest:?}"))?;
+    if !rest.ends_with("rights=read result=given") {
+        return Err(format!("the hand-over: {rest:?}"));
+    }
+    matched.push(format!("{give}{rest}"));
+    let prefix = format!("[SVC ] authority service={DOCUMENTS} pid={pid} ");
+    let (_, authority) = whole_line(segment, &prefix).ok_or_else(|| format!("no {prefix:?}"))?;
+    // The Documents folder and its own state directory, the one handed-over file, and no
+    // other record: nothing else of home.
+    for want in [" tmp-objects=2 ", " handed-over=1 other=0 "] {
+        if !authority.contains(want) {
+            return Err(format!(
+                "Documents' launch audit lacks {want:?}: {authority:?}"
+            ));
+        }
+    }
+    if !authority.ends_with("matches-manifest=1") {
+        return Err(format!("Documents' launch audit: {authority:?}"));
+    }
+    matched.push(format!("{prefix}{authority}"));
+    let said = guest_lines(segment, pid);
+    for want in ["[DOC ] handed-over writable=0", "[DOC ] open-other bytes=7"] {
+        if !said.contains(&want) {
+            return Err(format!(
+                "Documents pid={pid} has not said {want:?}: {said:?}"
+            ));
+        }
+    }
+    if !said
+        .iter()
+        .any(|line| line.starts_with("[DOC ] ready files="))
+    {
+        return Err(format!("Documents pid={pid} has not reported ready"));
+    }
+    Ok((pid, object, matched))
+}
+
+/// #459: the audit service's record of Documents' (`pid`) read of the handed-over file
+/// `object`, charged to Documents' app.
+fn handed_record(segment: &str, pid: u64, object: u64) -> Result<String, String> {
+    let want = format!("{pid} read file {object:#x} app={DOCUMENTS:#x}");
+    let records = holder_records(segment, pid);
+    records
+        .iter()
+        .find(|record| record.ends_with(&want))
+        .cloned()
+        .ok_or_else(|| format!("no {want:?}: {records:?}"))
 }
 
 fn boot(
@@ -2110,5 +2216,47 @@ mod tests {
         // Under Documents, or off the screen, is refused.
         assert!(focus_point(Point { x: 100, y: 100 }, docs, DOCUMENTS_SIZE).is_err());
         assert!(focus_point(Point { x: 600, y: 400 }, docs, DOCUMENTS_SIZE).is_err());
+    }
+
+    /// #459: the lines `open hostile-sibling.txt` must bring: init's start for the shell, the
+    /// kernel's hand-over, Documents' audit with the one file and nothing else, and its open.
+    #[test]
+    fn documents_started_with_the_handed_over_file_is_checked_whole() {
+        let authority = "[SVC ] authority service=21253 pid=14 lifecycle-control=0 console=1 block-device=0 object-service=0 network=0 net-client=0 net-client-entitlement=0 tmp-objects=2 gfx-serve=0 gfx-shell=0 gfx-client=1 gfx-settings=0 display=0 input=0 audit-read=0 audit-store=0 con-serve=0 con-device=0 con-client=1 launch-serve=0 launch-client=0 power=0 observe=0 ledger-serve=0 ledger-read=0 ledger-names=0 app-names=0 handed-over=1 other=0 revoked=0 allowance=0 owned-endpoints=0 ports=0 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=0 linux=0 console-input=0 matches-manifest=1";
+        let lines = [
+            "[IPC ] console pid=1: [INIT] launch name=documents service=21253 result=started hand-over-from=7",
+            "[SVC ] launch service=21253 pid=14 gen=1",
+            "[HAND] give from=7 to=14 service=0x5305 object=0x8000000000000006 rights=read result=given",
+            authority,
+            "[IPC ] console pid=14: [DOC ] start",
+            "[IPC ] console pid=14: [DOC ] handed-over writable=0",
+            "[IPC ] console pid=14: [DOC ] open-other bytes=7",
+            "[IPC ] console pid=14: [DOC ] ready files=1",
+        ];
+        let segment = transcript(&lines);
+        let (pid, object, matched) = check_handed_documents(&segment, 7).unwrap();
+        assert_eq!((pid, object), (14, 0x8000_0000_0000_0006));
+        assert_eq!(matched.len(), 3);
+        // Each missing or different line fails it.
+        for (from, to) in [
+            ("hand-over-from=7", "hand-over-from=8"),
+            ("result=given", "result=refused"),
+            ("rights=read", "rights=read-write"),
+            ("handed-over=1 other=0", "handed-over=0 other=0"),
+            ("tmp-objects=2", "tmp-objects=3"),
+            ("matches-manifest=1", "matches-manifest=0"),
+            ("writable=0", "writable=1"),
+            ("bytes=7", "bytes=6"),
+        ] {
+            let changed = segment.replace(from, to);
+            assert!(check_handed_documents(&changed, 7).is_err(), "{to}");
+        }
+        let record = "[ADT ] #41 14 read file 0x8000000000000006 app=0x5305";
+        assert_eq!(
+            handed_record(&transcript(&[record]), 14, 0x8000_0000_0000_0006),
+            Ok(record.to_owned())
+        );
+        assert!(handed_record(&transcript(&[record]), 15, 0x8000_0000_0000_0006).is_err());
+        assert!(handed_record(&transcript(&[record]), 14, 0x8000_0000_0000_0007).is_err());
     }
 }

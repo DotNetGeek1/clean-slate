@@ -116,7 +116,10 @@ pub(crate) enum Outcome {
         handle: CapabilityHandle,
     },
     /// The mint was refused, and the launch with it.
-    Refused { staged: Staged, error: CapabilityError },
+    Refused {
+        staged: Staged,
+        error: CapabilityError,
+    },
 }
 
 /// What a start left behind, for [`finish_start`].
@@ -594,7 +597,9 @@ mod tests {
         );
         // Pid 22's instance is gone (a later instance has generation 2): its entry makes room.
         let later = live(&[(20, 1), (21, 1), (22, 2), (23, 1), (24, 1)]);
-        hand_overs.stage(staged(HolderId(24), 1, 9), &later).unwrap();
+        hand_overs
+            .stage(staged(HolderId(24), 1, 9), &later)
+            .unwrap();
         assert_eq!(hand_overs.staged_by(HolderId(22)), None);
         assert_eq!(hand_overs.staged_by(HolderId(24)).unwrap().file, 9);
     }
@@ -643,7 +648,11 @@ mod tests {
         assert_eq!(hand_overs.take_armed(MONITOR), None);
         let taken = hand_overs.take_armed(DOCUMENTS).unwrap();
         assert_eq!(taken.file, 5);
-        assert_eq!(hand_overs.take_armed(DOCUMENTS), None, "one launch page only");
+        assert_eq!(
+            hand_overs.take_armed(DOCUMENTS),
+            None,
+            "one launch page only"
+        );
     }
 
     /// A start ends the arm: a minted, refused or unreached hand-over is reported once and

@@ -455,7 +455,10 @@ fn open(cx: &mut Context<'_>, args: &[String]) -> Status {
         return usage(cx, "open", "usage: open [-w] FILE [APP]");
     }
     let path = rest[0].clone();
-    let app = rest.get(1).cloned().unwrap_or_else(|| OPEN_DEFAULT_APP.into());
+    let app = rest
+        .get(1)
+        .cloned()
+        .unwrap_or_else(|| OPEN_DEFAULT_APP.into());
     if !valid_app_name(&app) {
         return usage(cx, "open", &format!("not an app name: {app}"));
     }
@@ -488,9 +491,10 @@ fn open(cx: &mut Context<'_>, args: &[String]) -> Status {
     };
     match opened {
         Opened::Started(StartResult::Started) => {
-            cx.out
-                .write_str(&format!("opened {path} in {app} ({rights})
-"));
+            cx.out.write_str(&format!(
+                "opened {path} in {app} ({rights})
+"
+            ));
             0
         }
         Opened::Started(StartResult::AlreadyRunning) => fail(

@@ -242,7 +242,10 @@ pub(crate) fn launch_page_for(
         let name = staged.name();
         page.hand_over_handle = handle.encode();
         page.hand_over_object = staged.file;
-        page.hand_over_flags = if staged.rights.contains(clean_slate_capability::Rights::WRITE) {
+        page.hand_over_flags = if staged
+            .rights
+            .contains(clean_slate_capability::Rights::WRITE)
+        {
             HAND_OVER_FLAG_WRITABLE
         } else {
             0

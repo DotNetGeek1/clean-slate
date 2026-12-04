@@ -131,7 +131,10 @@ impl<const MAX_EVENTS: usize> LifecycleControl for SyscallLifecycleControl<MAX_E
         if requester == 0 {
             return Err(LifecycleControlError::HandOverRefused);
         }
-        let request = ControlRequest::new(service, clean_slate_service_lifecycle::ControlRequestKind::Start);
+        let request = ControlRequest::new(
+            service,
+            clean_slate_service_lifecycle::ControlRequestKind::Start,
+        );
         match self.syscall_lifecycle(request, requester)? {
             Some(event) => self.push_pending(event),
             None => Ok(()),
