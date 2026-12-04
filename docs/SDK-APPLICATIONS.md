@@ -71,13 +71,14 @@ This keeps the kernel free to evolve while maintaining a durable application con
 
 ## CLI/SDK experience
 
-The `cs` tool is the host crate `cs/` (#453). Build it from a checkout with `cargo build -p clean-slate-cs`, or install it with `cargo install --path cs`. Three commands exist today:
+The `cs` tool is the host crate `cs/` (#453). Build it from a checkout with `cargo build -p clean-slate-cs`, or install it with `cargo install --path cs`. Four commands exist today:
 
 ```bash
 cs doctor
 cs new myapp            # or: cs new myapp --window
 cd myapp
 cs build
+cs run                  # console apps; needs QEMU, OVMF and `cargo xtask build` in the SDK checkout
 ```
 
 - `cs new <name>` writes an app crate into `./<name>` and refuses a directory that exists and is not empty. The name must be a crate name and a program name (1 to 32 printable ASCII bytes, no spaces). The crate is a workspace of its own (`[workspace]` in its `Cargo.toml`), so it builds anywhere, also inside another workspace's tree. Its files:
@@ -88,9 +89,46 @@ cs build
   - `rust-toolchain.toml`: the SDK's channel with `rust-src`, and `.gitignore`.
 - `cs new <name> --window` writes a windowed app instead: `window = true`, grants `["Console", "GraphicsAppRole"]`, `heap-pages = 16`, dependencies on `clean-slate-graphics`, `clean-slate-raster` and `clean-slate-ui` (with the 13 px text strikes only, see [Text and image size](#text-and-image-size)) as well, the runtime with its `fake` feature as a dev-dependency, `Layout::Desktop` in `build.rs`, and two sources: `src/main.rs` (start-up) and `src/lib.rs` (the window, with host tests; `cargo test` in the app runs them). [The windowed example](#the-windowed-example) walks through them.
 - `cs build` (in the app, or `--path <dir>`) reads the manifest and checks it: unknown keys, unknown grant names, and `heap-pages` over `NATIVE_MEMORY_MAX_BUDGET_PAGES` are errors. It checks that each SDK path dependency exists and that the app's toolchain is installed with `rust-src`. Then it runs the shared recipe (`NativeBuild`: `core`, or `core` and `alloc` when `heap-pages` is not 0), converts the ELF with `materialize_elf_image` at the app's layout (`Program`, or `Desktop` for `window = true`) and writes `<name>.bin` next to it, in `target/x86_64-unknown-none/release` (`--debug`: `debug`). It reports the image's size in bytes, the pages it maps, the pages it spans, the declared heap against `NATIVE_MEMORY_MAX_BUDGET_PAGES`, and the grants. A console app's span is checked against the 256 pages below its launch page (`PROGRAM_LAUNCH_PAGE_ADDRESS`). A windowed app's is reported without a limit: the kernel's loader has one (`MAX_IMAGE_MAP_PAGES`, inside the kernel), but neither `native-abi` nor `sdk-build` exports it, so `cs` does not guess. When cargo fails, its output is shown and then one line naming the step that failed.
-- `cs doctor` checks rustup, cargo, the SDK checkout, the SDK's pinned toolchain, its `rust-src` component (`-Z build-std` compiles `core` from it) and its `rust-lld` (which links `x86_64-unknown-none`). Each line is `ok` or `missing`, with the command that fixes a missing piece. It never installs anything itself.
+- `cs run` builds a console app, boots it in a Clean-Slate guest under QEMU and prints its console lines; see [cs run](#cs-run-454).
+- `cs doctor` checks rustup, cargo, the SDK checkout, the SDK's pinned toolchain, its `rust-src` component (`-Z build-std` compiles `core` from it) and its `rust-lld` (which links `x86_64-unknown-none`), then what `cs run` boots with: QEMU, OVMF and the system image. Each line is `ok`, `missing` or `skipped`, with the command that fixes a missing piece, and it exits 1 when one is missing. It never installs anything itself.
 
-A console app is a program linked at `SERVICE_USER_CODE_ADDRESS`, the layout the kernel's program table starts; a windowed app is linked at `DESKTOP_IMAGE_BASE`, the layout of the desktop rows. The grants and heap pages are declared and checked, not yet applied: nothing installs an app into a guest yet.
+A console app is a program linked at `SERVICE_USER_CODE_ADDRESS`, the layout the kernel's program table starts; a windowed app is linked at `DESKTOP_IMAGE_BASE`, the layout of the desktop rows. `cs build` checks the declared grants and heap pages; `cs run` hands them to the guest, where the installer records which grants the person allowed and the kernel applies them.
+
+### cs run (#454)
+
+```bash
+cs run [--path <dir>] [--debug] [--allow <GRANT,...|none>] [--image <file>] [--sdk <path>]
+       [--boot-timeout <secs>] [--timeout <secs>]
+```
+
+On a fresh `cs new demo`, `cs run --allow Console` prints `demo: hello` on stdout and exits 0. What it does, in order:
+
+1. **Checks before any build or boot.** The app must be one the guest can install and start as a program (#446): `window = false`, a name of at most 26 bytes (`APP_NAME_MAX`) that no built-in uses, only grants an installed app may be given (`Console`, `ConsoleClient`, `ConsoleSession`, `NetworkClient`, `Spawn`; not both console kinds), and at most 256 heap pages. Each refusal names the manifest field to change.
+2. **Grants.** The grants allowed are exactly the manifest's, as the person decides: on a terminal `cs run` asks once (`demo asks for Console. Allow for this run? [y/N]`); a no stops it there, since the kernel starts an app only with every grant it asks for. Without a terminal, `--allow` decides: grant names the app asks for, or `none`. A name it does not ask for is an error, there is no `all`, and with neither a terminal nor `--allow` nothing runs. `--allow` with fewer grants than the app asks for is passed to the guest as it is, so the person sees the kernel refuse the start.
+3. **Tools.** QEMU is `qemu-system-x86_64` on `PATH` (on Windows also `C:\Program Files\qemu`). OVMF is `OVMF_CODE` and `OVMF_VARS` when both are set, as for `cargo xtask`, else the files the usual packages install (Debian, Fedora and Arch `ovmf`, and the `edk2-x86_64-code.fd` / `edk2-i386-vars.fd` pair QEMU ships on Windows and Homebrew). The system image is `--image`, else `CLEAN_SLATE_IMAGE`, else the newer of `target/x86_64-unknown-uefi/{debug,release}/clean-slate-kernel.efi` in the SDK checkout (`--sdk`, else `CLEAN_SLATE_SDK`, else the checkout `cs` was built from), which `cargo xtask build` (or `build-release`) writes: one UEFI file, the kernel with init, the services and the native shell embedded. `cs` does not build it and does not run xtask; a kernel a QEMU lane left there with test features may not reach the shell, so run `cargo xtask build` again or pass `--image`. `cs doctor` checks all three.
+4. **Build and package.** `cs build`'s recipe, then the ELF becomes a `.csapp` package (#445) the way `cargo xtask package` makes one: the image, the load table from the same ELF, the manifest's name, version, grants and heap pages, and a stack of 16 pages (64 KiB, the most an install record approves). Its SHA-256 is printed. A package over 160 KiB (`APPS_MAX_BYTES`) is refused here.
+5. **Disk.** Each run boots from files in a new temporary directory (printed): the image as `EFI/BOOT/BOOTX64.EFI`, a copy of the OVMF variable store, and a 64 MiB data disk formatted on the host with the `store` crate as the storage service formats a blank disk, with the fixed folders, and the package in home as `NAME.csapp`. Nothing persists between runs: each one installs on an empty store.
+6. **Boot.** The machine of `cargo xtask run` without `--desktop` or `--net` (q35, 512 MiB, the guarded CPU with RDRAND, no display, no network device), so the default image boots its base profile and ends at the native shell on the serial console. COM1 is a loopback socket `cs` listens on; everything the guest prints is written to `<target>/cs-run/<name>/serial.log`, and the path is printed again when the run fails.
+7. **Install and start** by typing into that shell, as a person would: `app install NAME.csapp --allow <decided> --sha256 <hash>`, then `NAME`. The shell's installer writes the install record and the kernel audits it (#447, #561); the kernel then reads, checks and starts the package with the manifest grants the record allows and the shell can pass (#446). The serial shell passes `Console`, `ConsoleClient`, `NetworkClient` and `Spawn`, so an app asking for `ConsoleSession` is refused there. `cs` never writes an install record or a grant itself.
+8. **Output.** The kernel labels every console line with the writer's pid (`[IPC ] console pid=N:` for the console capability, `[CON ] pid=N:` through the console service). The kernel's `[SPWN] start package=NAME ... pid=N parent=<the shell>` names the app's pid, and only that pid's lines are printed, without the label, on stdout; `cs`'s own progress lines go to stderr. The app's input is not connected: what is typed into `cs run`'s terminal does not reach it.
+9. **Exit.** The kernel's `[SPWN] child pid=N ended ...` and the shell's `$?` end the run. `cs run` exits with the app's code as the shell reads it (the low byte of its exit code, `128 + vector` for a fault, 143 if it was stopped), 125 when `cs run` itself failed, with one `error: cs run: ...` line, and 130 after Ctrl-C. `--timeout <secs>` stops an app still running after that long (125).
+
+Each failure reads differently:
+
+| Failure | Error line |
+|---|---|
+| The build | `error: cs run: build failed: step 1 of 2 (cargo build of NAME ...) failed ...`, after cargo's own output |
+| A refused grant | `error: cs run: grant refused: NAME asks for Console and the install denied Console, so the kernel refused to start it (reason=grant-not-allowed ...)`, from the kernel's `[SPWN] package refused` record; any other refusal of the start is `the guest refused to start the app: ...` |
+| No grant decision | `error: cs run: grant not allowed: ...`, before anything is built |
+| A guest that does not boot | `error: cs run: the guest did not boot: ...`: no serial shell within `--boot-timeout` (default 120 s), a `[FAIL]` record or init's death during boot, the shell coming up without its home directory, or QEMU exiting (with the end of its stderr) |
+| The install | `error: cs run: the guest did not install the app: ...` with the shell's `nsh: app: ...` lines |
+| An app that is not this one | `error: cs run: the app did not start: ...` when the shell ran a command of its own with the app's name |
+
+**Ctrl-C.** QEMU runs in a process group of its own, so the terminal's interrupt reaches `cs` only; `cs` then stops and reaps QEMU, removes the run's temporary directory and exits 130. A `cs` killed outright (`SIGKILL`, Task Manager) cannot clean up: its QEMU and its temporary directory stay until removed by hand.
+
+**Windowed apps.** `cs run` refuses an app with `window = true` before building it: the kernel starts an installed app as a console program (#446), with no desktop launch page, and the boot has no display. Build one with `cs build` and test its window logic with `cargo test`, as [the windowed example](#the-windowed-example) does.
+
+**How long.** A run is the app's build (about 15 s cold for the template) and then about 6 s from starting QEMU to the app's exit on a development machine under QEMU's emulation (TCG); a loaded CI runner is slower, which `--boot-timeout` covers. `cargo test -p clean-slate-cs` runs it end to end (`cs/tests/run.rs`): a fresh app's line and exit 0, a refused grant, an image that does not boot and a build failure, each with its error. Those tests build the default image with `cargo xtask build` first and boot it with `--image`, and print a skip line instead when QEMU or OVMF is not installed, which is the case on the PR check runner that runs `cargo test -p clean-slate-cs`, so the PR checks do not boot it.
 
 ### Examples
 
@@ -98,7 +136,7 @@ A console app is a program linked at `SERVICE_USER_CODE_ADDRESS`, the layout the
 
 ### The windowed example
 
-`examples/hello-window` opens one window, draws a line of text in it, and exits when the window's close control is used. It has not run in Clean-Slate yet (installing and starting an app from outside the image is #454); its window logic runs on the host, against the runtime's fake kernel.
+`examples/hello-window` opens one window, draws a line of text in it, and exits when the window's close control is used. It has not run in Clean-Slate yet: an installed app starts as a console program, so `cs run` refuses windowed apps ([cs run](#cs-run-454)); its window logic runs on the host, against the runtime's fake kernel.
 
 - **Manifest.** `window = true` makes `cs build` link it at `DESKTOP_IMAGE_BASE` (`build.rs`: `Layout::Desktop.emit_linker_script()`). `GraphicsAppRole` is the grant that lets it connect to the compositor, `Console` gives it console lines, and `heap-pages = 16` is one heap chunk, which also makes `cs build` compile `alloc`.
 - **Entry and launch page** (`src/main.rs`). `entry!(main)` with `main(page: &DesktopLaunchPage) -> u32`: a desktop app is started with the desktop launch page, whose `graphics_resource_id` names the compositor port it may connect to and whose console handle `entry!` keeps for `start::console()` and panic lines. The return value is the exit code: 0 after a close, 1 when the window could not be shown or the compositor went away, with one console line saying why.
@@ -112,7 +150,6 @@ A console app is a program linked at `SERVICE_USER_CODE_ADDRESS`, the layout the
 Not available yet, and planned:
 
 ```text
-cs run            # #454: build, package, boot a guest with the app, stream its console lines
 cs test
 cs package
 cs install
@@ -122,8 +159,6 @@ cs audit
 cs capabilities
 cs trace
 ```
-
-`cs run` is meant to build the application, launch a QEMU Clean-Slate instance, install the application into the guest, launch it, and stream logs back to the developer.
 
 ## Application manifest
 
@@ -234,7 +269,7 @@ An app is written against these crates. The template `cs new` writes depends on 
 - **`clean-slate-graphics`** (`graphics/`): the compositor protocol's requests and events, geometry, pixel formats and buffer layouts, which `runtime::compositor::CompositorClient` sends and decodes.
 - **`clean-slate-raster`** (`raster/`): the software rasterizer and text, drawing into a buffer a `graphics` layout describes.
 - **`clean-slate-ui`** (`ui/`): the design system: tokens (`CLEAN_SLATE_DARK`), quality tiers, widgets, the text editor and window chrome, drawn with `raster`. `no_std` and allocation-free.
-- **`cs`** (`cs/`, #453): the host tool, not a dependency. `cs new` writes an app, `cs build` builds it with `sdk-build`, `cs doctor` checks the toolchain ([CLI/SDK experience](#clisdk-experience)).
+- **`cs`** (`cs/`, #453): the host tool, not a dependency. `cs new` writes an app, `cs build` builds it with `sdk-build`, `cs run` boots a guest with it, `cs doctor` checks the toolchain ([CLI/SDK experience](#clisdk-experience)).
 
 There is no separate files, network or IPC crate: those clients are modules of `runtime` (`storage`, `net`, `port`).
 

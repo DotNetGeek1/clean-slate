@@ -12,8 +12,8 @@ pub const METADATA_TABLE: &str = "package.metadata.clean-slate";
 /// The keys of [`METADATA_TABLE`]. Every key but `window` (default `false`) is required.
 pub const METADATA_KEYS: [&str; 5] = ["name", "version", "grants", "heap-pages", "window"];
 
-/// Grant names, in on-disk id order (1..=11). The same names as the package format's grant
-/// vocabulary on the "native apps from disk" branch; that crate is not a dependency yet.
+/// Grant names, in on-disk id order (1..=11): the names of the package format's `GrantId`s,
+/// which `package::grant_id` maps them to (a test checks the two agree).
 pub const GRANTS: [&str; 11] = [
     "Console",
     "ConsoleClient",
