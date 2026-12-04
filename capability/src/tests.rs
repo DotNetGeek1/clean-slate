@@ -484,6 +484,34 @@ fn launcher_rights_keep_serving_at_the_root() {
     assert!(!Rights::LAUNCH_CONNECT
         .attenuate(full)
         .contains(Rights::LAUNCH_START));
+    // Its name on a launcher record is the launcher's, not `write`; elsewhere `write` stays.
+    let named = |rights: Rights, class| {
+        let mut names = alloc::string::String::new();
+        rights.write_names_for(class, &mut names).unwrap();
+        names
+    };
+    assert_eq!(
+        named(Rights::LAUNCH_START, ResourceClass::Launcher),
+        "launch_start"
+    );
+    assert_eq!(
+        named(full, ResourceClass::Launcher),
+        "launch_start|launch_connect"
+    );
+    assert_eq!(
+        named(Rights::WRITE, ResourceClass::PersistentObject),
+        "write"
+    );
+    let refused = crate::AuditEvent::new(
+        crate::AuditKind::Authorize,
+        crate::HolderId(7),
+        ResourceRef::launcher_port(),
+        Rights::LAUNCH_START,
+    )
+    .with_result(Err(crate::CapabilityError::MissingRight));
+    let mut line = alloc::string::String::new();
+    crate::format_audit_line(&refused, &mut line).unwrap();
+    assert!(line.contains(" op=launch_start "), "{line}");
     assert_eq!(ResourceClass::Launcher.name(), "launcher");
     assert_eq!(ResourceClass::from_u8(13), Some(ResourceClass::Launcher));
     assert_eq!(

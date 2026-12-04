@@ -283,6 +283,28 @@ impl Rights {
 
     /// Lowercase, pipe-separated names in deterministic bit order.
     pub fn write_names(&self, f: &mut impl fmt::Write) -> fmt::Result {
+        self.write_names_as(f, |_, name| name)
+    }
+
+    /// [`Self::write_names`] for rights on a capability of `class`, naming a bit by the meaning
+    /// that class gives it: on a `Launcher` capability the `WRITE` bit is `launch_start` (#600),
+    /// so a refused `LIST` reads `launch_start`, not `write`. Every other bit, and every other
+    /// class, is named as [`Self::write_names`] names it.
+    pub fn write_names_for(&self, class: ResourceClass, f: &mut impl fmt::Write) -> fmt::Result {
+        self.write_names_as(f, |bit, name| {
+            if matches!(class, ResourceClass::Launcher) && bit == Self::LAUNCH_START.0 {
+                "launch_start"
+            } else {
+                name
+            }
+        })
+    }
+
+    fn write_names_as(
+        &self,
+        f: &mut impl fmt::Write,
+        rename: impl Fn(u32, &'static str) -> &'static str,
+    ) -> fmt::Result {
         const NAMES: [(&str, u32); 31] = [
             ("read", 1 << 0),
             ("write", 1 << 1),
@@ -322,7 +344,7 @@ impl Rights {
                 if !first {
                     f.write_str("|")?;
                 }
-                f.write_str(name)?;
+                f.write_str(rename(bit, name))?;
                 first = false;
             }
         }
