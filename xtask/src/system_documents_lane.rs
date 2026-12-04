@@ -81,9 +81,9 @@ const FORBIDDEN: [&str; 11] = [
 ];
 
 /// The serial shell's manifest row.
-const SHELL_ROW: u32 = 0x5400;
+pub(crate) const SHELL_ROW: u32 = 0x5400;
 /// The name New gives the first file.
-const NAME: &str = "Untitled";
+pub(crate) const NAME: &str = "Untitled";
 const RECOVERY: &str = "Untitled.unsaved";
 /// The two lines typed into the new file, each ended by Enter.
 const LINES: [&str; 2] = ["hello from clean-slate", "second line"];
@@ -103,7 +103,7 @@ fn recovery_text() -> String {
 }
 
 /// One of Documents' `[DOC ]` lines from `pid`, as the text after `[DOC ] {prefix}`.
-fn doc_line(segment: &str, pid: u64, prefix: &str) -> Option<String> {
+pub(crate) fn doc_line(segment: &str, pid: u64, prefix: &str) -> Option<String> {
     let want = format!("[IPC ] console pid={pid}: [DOC ] {prefix}");
     lines(segment)
         .filter_map(|line| line.find(&want).map(|at| &line[at + want.len()..]))
@@ -169,7 +169,7 @@ fn check_started(segment: &str, files: u64) -> Result<u64, String> {
 }
 
 /// `[DOC ] {what} name={name} bytes={bytes}` from `pid`.
-fn check_named(
+pub(crate) fn check_named(
     segment: &str,
     pid: u64,
     what: &str,
@@ -206,7 +206,7 @@ fn check_stop(segment: &str, pid: u64, draft: bool) -> Result<(), String> {
 
 /// #464: what Documents `pid` restored from its state directory at launch:
 /// `[DOC ] state {want}`.
-fn check_state(segment: &str, pid: u64, want: &str) -> Result<(), String> {
+pub(crate) fn check_state(segment: &str, pid: u64, want: &str) -> Result<(), String> {
     match doc_line(segment, pid, "state ").as_deref() {
         Some(got) if got == want => Ok(()),
         Some(other) => Err(format!(
@@ -233,7 +233,7 @@ fn listed_by_shell(segment: &str, shell: u64, name: &str) -> Result<(), String> 
 }
 
 /// A window-coordinate point as the compositor sends it.
-fn motion(at: Point) -> Event {
+pub(crate) fn motion(at: Point) -> Event {
     Event::PointerMotion {
         time_ns: 0,
         x: Fixed24_8(at.x << 8),
@@ -292,7 +292,7 @@ fn host_render(shown: Shown) -> Vec<u8> {
     pixels
 }
 
-fn new_button() -> Point {
+pub(crate) fn new_button() -> Point {
     center(button_rect(Button::New, None).expect("the New button"))
 }
 
@@ -368,7 +368,7 @@ fn check_dirty(shot: &Screenshot, origin: Point, name: &str) -> Result<(), Strin
 
 impl Lane {
     /// Clicks the Documents window (content at `origin`) at `at` in window coordinates.
-    fn click_documents(&mut self, origin: Point, at: Point) -> Result<(), XtaskError> {
+    pub(crate) fn click_documents(&mut self, origin: Point, at: Point) -> Result<(), XtaskError> {
         self.move_to(Point {
             x: origin.x + at.x,
             y: origin.y + at.y,
@@ -388,7 +388,7 @@ impl Lane {
 
     /// Starts Documents from the rail with `files` listed and raises its window: its pid and
     /// where its content is.
-    fn open_documents(&mut self, files: u64) -> Result<(u64, Point), XtaskError> {
+    pub(crate) fn open_documents(&mut self, files: u64) -> Result<(u64, Point), XtaskError> {
         let pid = self.rail_click(DOCUMENTS_SLOT, "documents start", &mut |segment| {
             check_started(segment, files)
         })?;
@@ -418,7 +418,7 @@ impl Lane {
     }
 
     /// Runs `command` in the serial shell and waits for `check`.
-    fn serial(
+    pub(crate) fn serial(
         &mut self,
         what: &str,
         command: &str,
@@ -431,7 +431,7 @@ impl Lane {
     }
 }
 
-const CTRL_S: [InputAction; 4] = [
+pub(crate) const CTRL_S: [InputAction; 4] = [
     InputAction::Key {
         qcode: QCode::CTRL,
         down: true,
