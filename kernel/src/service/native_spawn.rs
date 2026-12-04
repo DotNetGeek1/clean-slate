@@ -471,6 +471,9 @@ pub(crate) struct Ticket<W, R> {
     /// The deadline of its place in the loader's line, once it has had one: past it the start
     /// times out even if the place has been taken away as stale.
     pub(crate) line_deadline: Option<u64>,
+    /// #578 review round 3 (N2): when the loader freed with it first in line and its turn was
+    /// kept for it. Its load must end by then and a load's time, whenever its caller takes it.
+    pub(crate) kept_at: Option<u64>,
     pub(crate) request: Option<R>,
 }
 
@@ -531,6 +534,7 @@ impl<W: Copy, R> TicketTable<W, R> {
             state: TicketState::Pending,
             wake: None,
             line_deadline: None,
+            kept_at: None,
             request: None,
         });
         Ok(self.next_serial)
@@ -1008,10 +1012,12 @@ mod kernel {
     }
 
     /// The loader is free and `owner`'s queued start is first in line: its place ends within a
-    /// load's time (`LOAD_TIMEOUT_NS`), the most a load whose caller does not step it holds
-    /// the loader. Should its caller not take the turn by then, the next caller to ask once
-    /// the place is stale (`LOADER_STALE_NS` on) takes the place away; the ticket timer wakes
-    /// the waiting callers for that, and the owner's late step answers `STATUS_ETIMEDOUT`.
+    /// load's time (`LOAD_TIMEOUT_NS`), and (round 3 N2) so does the load it begins, counted
+    /// from now ([`Ticket::kept_at`]), so one place holds the loader no longer than a load's
+    /// time, as `LOADER_WAIT_NS` counts it. Should its caller not take the turn by then, the
+    /// next caller to ask once the place is stale (`LOADER_STALE_NS` on) takes the place away
+    /// and ends the start with `STATUS_ETIMEDOUT` ([`end_placeless_tickets`]); the ticket timer
+    /// wakes the waiting callers for that.
     fn keep_turn(owner: u64) {
         use crate::service::package_launch::{LOADER_STALE_NS, LOAD_TIMEOUT_NS};
         let Some(now) = now_ns() else {
@@ -1025,6 +1031,7 @@ mod kernel {
         with_tickets(|tickets| {
             if let Some(ticket) = tickets.get_mut(owner) {
                 ticket.line_deadline = Some(deadline);
+                ticket.kept_at = ticket.kept_at.or(Some(now));
             }
         });
         arm_ticket_timer(deadline.saturating_add(LOADER_STALE_NS));
@@ -1165,6 +1172,7 @@ mod kernel {
             answer
         });
         if answer.wake_line {
+            end_placeless_tickets(caller);
             wake_line();
         }
         if queued && answer.turn == Turn::Begin {
@@ -1518,6 +1526,7 @@ mod kernel {
         }
         let (status, wake) = take_turn(caller, now);
         if wake {
+            end_placeless_tickets(caller);
             wake_line();
         }
         if status == SPAWN_LOAD_PENDING && own_load() {
@@ -1570,12 +1579,23 @@ mod kernel {
                 ticket.line_deadline,
                 ProgramName::new(queued.request.name()),
                 SpawnGrants::from_bits(queued.registers[4]).unwrap_or_default(),
+                ticket.kept_at,
             ))
         });
-        let load = asked.and_then(|(_, _, name, _)| {
-            load_deadline(Some(now)).and_then(|deadline| Load::new(name.as_bytes(), deadline))
+        // Round 3 (N2): a turn kept for it has used up part of the load's time already, so the
+        // loader is never held longer than a load's time from when it freed.
+        let load = asked.and_then(|(_, _, name, _, kept_at)| {
+            load_deadline(Some(now))
+                .map(|deadline| {
+                    kept_at.map_or(deadline, |kept| {
+                        deadline.min(
+                            kept.saturating_add(crate::service::package_launch::LOAD_TIMEOUT_NS),
+                        )
+                    })
+                })
+                .and_then(|deadline| Load::new(name.as_bytes(), deadline))
         });
-        let (Some((row, line_deadline, name, requested)), Some(load)) = (asked, load) else {
+        let (Some((row, line_deadline, name, requested, _)), Some(load)) = (asked, load) else {
             // Nothing to begin with: it gives up its place.
             let left = with_loader(|_, line| line.leave(owner));
             return (STATUS_ENOENT, left);
@@ -1664,6 +1684,38 @@ mod kernel {
         if let Some(owner) = expired {
             let status = finish_package(owner, LoadOutcome::TimedOut);
             finish_ticket(owner, status, true);
+        }
+    }
+
+    /// #578 review round 3 (N3): a turn at the loader took away places that stayed stale, so
+    /// a queued start other than `caller`'s may be pending with no place and no load. Each
+    /// such start ends here, as its own step would end it (`STATUS_ETIMEDOUT`, its bit set),
+    /// and stops counting toward the pending bounds; its caller reads the outcome once. Only a
+    /// caller's own turn at the loader runs this, never teardown or the ticket timer.
+    fn end_placeless_tickets(caller: u64) {
+        let mut ended = [0u64; TICKET_SLOTS];
+        let mut count = 0;
+        with_loader(|pending, line| {
+            let loading = pending.as_ref().map(|pending| pending.owner);
+            with_tickets(|tickets| {
+                for ticket in tickets.slots.iter().flatten() {
+                    if ticket.state == TicketState::Pending
+                        && ticket.owner != caller
+                        && Some(ticket.owner) != loading
+                        && !line.holds(ticket.owner)
+                    {
+                        ended[count] = ticket.owner;
+                        count += 1;
+                    }
+                }
+            });
+        });
+        for &owner in &ended[..count] {
+            kernel_log_fmt(format_args!(
+                "[SPWN] package load timed out waiting for the loader parent={owner}
+"
+            ));
+            finish_ticket(owner, STATUS_ETIMEDOUT, true);
         }
     }
 
@@ -2692,7 +2744,115 @@ mod kernel {
             assert_eq!(read_result(12, c), SPAWN_LOAD_PENDING);
             assert_eq!(loading(), Some(12), "C begins past B's kept turn");
             assert!(!in_line(11));
+            // Round 3 N3: B's start ended there, so it holds no pending share any more.
+            assert_eq!(
+                ticket_state(11, b),
+                Some(TicketState::Done(STATUS_ETIMEDOUT))
+            );
+            assert!(!with_tickets(|tickets| tickets.pending_of(11)));
             assert_eq!(read_result(11, b), STATUS_ETIMEDOUT);
+            assert_eq!(read_result(11, b), STATUS_EBADF, "read once");
+        }
+
+        /// Round 3 N2: a kept turn uses up the load's time. B's turn is kept when A's load
+        /// ends; B takes it 9 s later, and its load must end a load's time after the loader
+        /// freed, not after B took the turn.
+        #[test]
+        fn a_kept_turn_taken_late_ends_its_load_a_load_time_after_the_loader_freed() {
+            use crate::service::package_launch::LOAD_TIMEOUT_NS;
+            let (_, b, _) = a_loading_b_waiting();
+            let freed = load_deadline_now();
+            at(freed);
+            let c = queue(12, NAME);
+            assert_eq!(loading(), None);
+            at(freed + LOAD_TIMEOUT_NS - 1_000_000_000);
+            assert_eq!(read_result(11, b), SPAWN_LOAD_PENDING);
+            assert_eq!(loading(), Some(11));
+            assert_eq!(load_deadline_now(), freed + LOAD_TIMEOUT_NS);
+            at(freed + LOAD_TIMEOUT_NS);
+            assert_eq!(read_result(12, c), SPAWN_LOAD_PENDING);
+            assert_eq!(
+                ticket_state(11, b),
+                Some(TicketState::Done(STATUS_ETIMEDOUT)),
+                "ended by 10 s after the loader freed"
+            );
+            assert_eq!(loading(), Some(12));
+        }
+
+        /// Round 3 N2: a blocking START behind seven queued starts that each take their kept
+        /// turn at the last moment and never finish their load still gets its turn within its
+        /// own wait (`LOADER_WAIT_NS`). The blocking START's asks are made as `start_package`
+        /// makes them: the queued load past its deadline ends, then its turn.
+        #[test]
+        fn a_blocking_start_behind_seven_full_places_gets_its_turn_in_time() {
+            use crate::service::package_launch::LOAD_TIMEOUT_NS;
+            const WAITER: u64 = 50;
+            const WAITER_ROW: u64 = 0x5303;
+            fn listed(pid: u64, row: u64) {
+                with_children(|children| {
+                    children.insert(
+                        1000 + pid,
+                        pid,
+                        SpawnGrants::SPAWN.union(SpawnGrants::CONSOLE),
+                        child_app_for(row, 0x40),
+                    )
+                })
+                .expect("child table room");
+            }
+            fn unlisted(pid: u64) {
+                let _ = with_children(|children| {
+                    children.take_descendants(1000 + pid, &mut [0; MAX_NATIVE_CHILDREN])
+                });
+            }
+            fn blocking_ask(now: u64) -> Turn {
+                expire_queued_load(now);
+                let answer = with_loader(|pending, line| {
+                    line.turn(WAITER, WAITER_ROW, now, pending.is_some())
+                });
+                if answer.wake_line {
+                    end_placeless_tickets(WAITER);
+                    wake_line();
+                }
+                answer.turn
+            }
+            at(T0);
+            storage_on();
+            spawner(10, SHELL_ROW);
+            let _a = queue(10, NAME);
+            assert_eq!(loading(), Some(10));
+            // Seven places ahead of the waiter, from two rows (the line's per-row share).
+            let owners: Vec<(u64, u64)> = (20..27)
+                .map(|pid| (pid, if pid < 24 { OTHER_ROW } else { SHELL_ROW }))
+                .collect();
+            let mut tickets = Vec::new();
+            for &(pid, row) in &owners {
+                listed(pid, row);
+                let ticket = queue(pid, NAME);
+                assert_eq!(ticket_state(pid, ticket), Some(TicketState::Pending));
+                assert!(in_line(pid));
+                unlisted(pid);
+                tickets.push(ticket);
+            }
+            assert!(matches!(blocking_ask(T0), Turn::Wait { .. }));
+            let waits_until = with_loader(|_, line| line.deadline_of(WAITER)).expect("placed");
+            let mut now = load_deadline_now();
+            for (&(pid, row), &ticket) in owners.iter().zip(&tickets) {
+                // The load ahead ends at its deadline; this place's turn is kept.
+                at(now);
+                assert!(matches!(blocking_ask(now), Turn::Wait { .. }));
+                assert_eq!(loading(), None);
+                // Its caller takes the turn at the last moment and never finishes the load.
+                listed(pid, row);
+                at(now + LOAD_TIMEOUT_NS - 1);
+                assert_eq!(read_result(pid, ticket), SPAWN_LOAD_PENDING);
+                assert_eq!(loading(), Some(pid));
+                unlisted(pid);
+                now = load_deadline_now();
+                assert!(now <= waits_until, "place {pid} ran past the waiter's wait");
+            }
+            at(now);
+            assert_eq!(blocking_ask(now), Turn::Begin, "the waiter's turn, in time");
+            assert!(now < waits_until);
         }
 
         /// F5: teardown through the kernel's own hook: a waiting start's ticket and place go; a
