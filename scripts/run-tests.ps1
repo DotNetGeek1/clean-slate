@@ -59,10 +59,13 @@
 .PARAMETER Exhaustive
     Run every known test (milestone gates plus each individual constituent
     that no selected aggregate already runs) instead of the default suite. Ignored when explicit test
-    names are given.
+    names are given. A selected test the registry marks UnsupportedOn this host is reported as
+    SKIP with its reason and not run, whether selected by -Exhaustive or by name; skipped tests
+    are not counted as passed, and the exit code is 0 only when every test that ran passed.
 
 .PARAMETER List
-    Print the available tests and exit.
+    Print the available tests, the default and -Exhaustive selections and the tests this host
+    skips, and exit.
 
 .PARAMETER OvmfCode
     Override the OVMF code firmware path.
@@ -123,6 +126,9 @@ $DefaultOvmfVars = "C:\Program Files\qemu\share\edk2-i386-vars.fd"
 #   Aggregate   - runs in the default suite; orchestrates the Constituent entries.
 #   Constituent - debugging workflow for one boundary; only runs when named
 #                 explicitly or with -Exhaustive.
+# UnsupportedOn maps a host (see Get-HostPlatform) to the reason the entry cannot run there.
+# Selection ignores it; the run loop reports such an entry as SKIP with the reason and does
+# not start it, so a skipped entry is never counted as passed.
 $AllTests = [ordered]@{
     "test-m1"               = @{ Aliases = @("m1"); Description = "M1 memory acceptance"; Role = "Milestone" }
     "test-m2"               = @{ Aliases = @("m2"); Description = "M2 interrupt/timer/scheduler acceptance"; Role = "Milestone" }
@@ -218,8 +224,30 @@ $AllTests = [ordered]@{
     "test-system-shell"         = @{ Aliases = @("system-shell"); Description = "#218 S5 default image to its serial-console shell, the native shell since #392, over a private loopback socket: typed commands checked by output only execution produces, then exit and Ctrl-D each relaunch the shell one generation on"; Role = "Constituent" }
     "test-system"               = @{ Aliases = @("system"); Description = "#218 S7b system-test-hooks build (the default image plus COM1 fault hooks: Ctrl-\ network, Ctrl-] compositor, Ctrl-^ desktop shell, Ctrl-_ app), plus two short boots with fw_cfg opt/clean-slate/desktop=q1 (one with a VirtIO-GPU, where the compositor, desktop shell and app rows launch, hold exactly their grants and report ready with their bindings and a presented frame, then the compositor, desktop shell and app are each faulted over COM1 and must come back in dependency order, clients exiting compositor-gone, the old port generation refused as stale and resources matching the baseline after each, with no pointer or keyboard input; one with no display, which boots base), then the native shell boot (#405): nsh resolve and fetch reach the fixture, a fetch blocked in its read fails, saying the network service went away, when that service faults, init restarts network once, the shell's client capability is re-issued for generation 2 and resolve and fetch work again from the same shell, the audit and console services fault and restart under it, and a fetch to port 0 is refused and audited under the shell; then a short BusyBox boot (fw_cfg opt/clean-slate/shell=busybox, the Linux socket checks): a wget blocked in a TCP read wakes with ECONNRESET when its socket is lost, wget works again through generation 2, and the refused wget is audited under its forked child; each HTTP request received and answered by the fixture"; Role = "Constituent" }
     "test-system-desktop"       = @{ Aliases = @("system-desktop"); Description = "#218 S6e system-test-hooks build with fw_cfg opt/clean-slate/desktop=q1 on a VirtIO-GPU, COM1 and QMP: the seven-row boot, the serial shell, the M10 click/key/drag/close script driven closed-loop on the compositor's pointer and button lines, app close and fault, desktop shell fault and compositor fault each restarted by init with input working after, then whole-transcript counts and screendump checks (constituent)"; Role = "Constituent"; CoveredBy = "test-m10" }
-    "test-net-acceptance"       = @{ Aliases = @("net-acceptance"); Description = "#355 #221 acceptance: the M7.8 converged lane on QEMU slirp (restrict=on, DHCP) with a lane-generated CA as the only trust anchor; DNS over TCP and two HTTPS fetches through loopback guestfwd, no M7 test CA in the image, no network::fixture in the net service"; Role = "Constituent" }
+    "test-net-acceptance"       = @{ Aliases = @("net-acceptance"); Description = "#355 #221 acceptance: the M7.8 converged lane on QEMU slirp (restrict=on, DHCP) with a lane-generated CA as the only trust anchor; DNS over TCP and two HTTPS fetches through loopback guestfwd, no M7 test CA in the image, no network::fixture in the net service"; Role = "Constituent"; UnsupportedOn = @{ Windows = "QEMU for Windows cannot start the relay the lane's slirp guestfwd cmd: rules run: it prints Slirp: fork_exec: Failed to execute helper program (No such file or directory), and the QEMU install has no GLib gspawn-win64-helper.exe; the guest then fails with [FAIL] m7 client echo failed. The lane runs on Linux and in CI" } }
 }
+
+function Get-HostPlatform {
+    if ([System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT) {
+        return "Windows"
+    }
+    if ([System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform([System.Runtime.InteropServices.OSPlatform]::OSX)) {
+        return "macOS"
+    }
+    return "Linux"
+}
+
+# Why this host cannot run the entry, or $null when it can.
+function Get-UnsupportedReason {
+    param([string]$Name)
+    $entry = $AllTests[$Name]
+    if ($entry.ContainsKey("UnsupportedOn") -and $entry.UnsupportedOn.ContainsKey($HostPlatform)) {
+        return $entry.UnsupportedOn[$HostPlatform]
+    }
+    return $null
+}
+
+$HostPlatform = Get-HostPlatform
 
 function Get-DefaultSuite {
     return @($AllTests.Keys | Where-Object { $AllTests[$_].Role -ne "Constituent" })
@@ -260,10 +288,18 @@ function Show-TestList {
         if ($aggregate) {
             Write-Host ("  {0,-24} {1} run by: {2}" -f "", "", $aggregate)
         }
+        if ($entry.ContainsKey("UnsupportedOn")) {
+            foreach ($platform in $entry.UnsupportedOn.Keys) {
+                Write-Host ("  {0,-24} {1} skipped on {2}: {3}" -f "", "", $platform, $entry.UnsupportedOn[$platform])
+            }
+        }
     }
     Write-Host ""
     Write-Host "Default suite:  $((Get-DefaultSuite) -join ', ')"
     Write-Host "-Exhaustive:    $((Get-ExhaustiveSuite) -join ', ')"
+    $skipped = @($AllTests.Keys | Where-Object { Get-UnsupportedReason $_ })
+    $skippedText = if ($skipped.Count -gt 0) { $skipped -join ', ' } else { "none" }
+    Write-Host "Skipped on this host ($HostPlatform), reported as SKIP and not run: $skippedText"
     Write-Host "Constituents are per-boundary debugging workflows behind aggregate milestone commands and standalone acceptance lanes."
 }
 
@@ -444,6 +480,19 @@ try {
 
     foreach ($name in $selected) {
         Write-Host ("======== {0} ========" -f $name) -ForegroundColor Cyan
+        $unsupported = Get-UnsupportedReason $name
+        if ($unsupported) {
+            $results.Add([pscustomobject]@{
+                    Name     = $name
+                    Status   = "SKIP"
+                    ExitCode = $null
+                    Duration = [TimeSpan]::Zero
+                    Errors   = @("not run on $HostPlatform`: $unsupported")
+                })
+            Write-Host ("SKIP  {0}  (not run on {1}: {2})" -f $name, $HostPlatform, $unsupported) -ForegroundColor Yellow
+            Write-Host ""
+            continue
+        }
         $outputLines = New-Object System.Collections.Generic.List[string]
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
         $exitCode = Invoke-XtaskTest -Name $name -OutputLines $outputLines
@@ -452,7 +501,7 @@ try {
         $passed = ($exitCode -eq 0)
         $result = [pscustomobject]@{
             Name     = $name
-            Passed   = $passed
+            Status   = if ($passed) { "PASS" } else { "FAIL" }
             ExitCode = $exitCode
             Duration = $sw.Elapsed
             Errors   = if ($passed) { @() } else { Get-FailureDetails -Lines $outputLines.ToArray() }
@@ -468,8 +517,10 @@ try {
         Write-Host ""
     }
 
-    $passedCount = @($results | Where-Object { $_.Passed }).Count
-    $failedCount = $results.Count - $passedCount
+    $passedCount = @($results | Where-Object { $_.Status -eq "PASS" }).Count
+    $failedCount = @($results | Where-Object { $_.Status -eq "FAIL" }).Count
+    $skippedCount = @($results | Where-Object { $_.Status -eq "SKIP" }).Count
+    $runCount = $passedCount + $failedCount
     $totalElapsed = (Get-Date) - $startedAt
 
     $report = New-Object System.Collections.Generic.List[string]
@@ -482,9 +533,12 @@ try {
     $report.Add("")
 
     foreach ($result in $results) {
-        $status = if ($result.Passed) { "PASS" } else { "FAIL" }
-        $report.Add(("{0}  {1,-24} {2}" -f $status, $result.Name, (Format-Duration $result.Duration)))
-        if (-not $result.Passed) {
+        if ($result.Status -eq "SKIP") {
+            $report.Add(("SKIP  {0,-24} {1}" -f $result.Name, $result.Errors[0]))
+            continue
+        }
+        $report.Add(("{0}  {1,-24} {2}" -f $result.Status, $result.Name, (Format-Duration $result.Duration)))
+        if ($result.Status -eq "FAIL") {
             $report.Add("  exit code: $($result.ExitCode)")
             foreach ($errorLine in $result.Errors) {
                 $report.Add("  $errorLine")
@@ -493,7 +547,7 @@ try {
     }
 
     $report.Add("")
-    $report.Add(("{0} passed, {1} failed, {2} run" -f $passedCount, $failedCount, $results.Count))
+    $report.Add(("{0} passed, {1} failed, {2} run, {3} skipped (not run on {4})" -f $passedCount, $failedCount, $runCount, $skippedCount, $HostPlatform))
 
     $reportDir = Split-Path -Parent $ReportPath
     if ($reportDir -and -not (Test-Path -LiteralPath $reportDir)) {
@@ -503,7 +557,10 @@ try {
 
     Write-Host "======== summary ========" -ForegroundColor Cyan
     foreach ($result in $results) {
-        if ($result.Passed) {
+        if ($result.Status -eq "SKIP") {
+            Write-Host ("SKIP  {0,-24} {1}" -f $result.Name, $result.Errors[0]) -ForegroundColor Yellow
+        }
+        elseif ($result.Status -eq "PASS") {
             Write-Host ("PASS  {0,-24} {1}" -f $result.Name, (Format-Duration $result.Duration)) -ForegroundColor Green
         }
         else {
@@ -516,7 +573,7 @@ try {
     }
     Write-Host ""
     $summaryColor = if ($failedCount -eq 0) { "Green" } else { "Red" }
-    Write-Host ("{0} passed, {1} failed  ({2})" -f $passedCount, $failedCount, (Format-Duration $totalElapsed)) -ForegroundColor $summaryColor
+    Write-Host ("{0} passed, {1} failed, {2} skipped (not run on {3})  ({4})" -f $passedCount, $failedCount, $skippedCount, $HostPlatform, (Format-Duration $totalElapsed)) -ForegroundColor $summaryColor
     Write-Host "Report: $ReportPath"
 
     if ($failedCount -gt 0) {
