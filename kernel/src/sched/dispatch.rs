@@ -107,6 +107,13 @@ pub(crate) fn initialize_scheduler() -> Result<(), &'static str> {
     allow(dead_code)
 )]
 pub(crate) fn start_scheduler() -> ! {
+    // #609: the boot path clears IF after `ExitBootServices`; the counted scheduler methods
+    // below assume nothing interrupts them. Hooks kernels check it rather than trust it.
+    #[cfg(all(feature = "system-test-hooks", not(test)))]
+    assert!(
+        !crate::arch::x86_64::cpu::interrupts_enabled(),
+        "start_scheduler entered with interrupts on (#609)"
+    );
     let (stack_pointer, first) = match with_scheduler(|scheduler| scheduler.start()) {
         Ok(stack_pointer) => {
             let scheduler = unsafe { &*scheduler_mut() };
