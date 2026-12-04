@@ -87,7 +87,7 @@ Stated limitations:
 - A system row that must restart while the process registry is full is given up (`[INIT] gave up service=…: restart failed`) and not retried when a slot frees; it stays down, failing closed ([#568](https://github.com/DotNetGeek1/clean-slate/issues/568)).
 - The global port connection pool is smaller than the sum of the ports' per-port connection limits, so connections on one port can exhaust it for the others ([#569](https://github.com/DotNetGeek1/clean-slate/issues/569)).
 - If Settings crashes or loses its compositor connection while the card is up, nothing sends the previous mode back: the unkept mode stays until it is changed again or the machine restarts, when the boot row re-applies only what was saved. A revert sent on close or stop that the compositor refuses is not retried, since the app is gone.
-- Reverting a display mode when its countdown runs out, and a mode surviving a clean-shutdown reboot, are host-tested; in the guest the mode change, Keep and a reboot after a hard stop were driven by hand. No lane drives Settings yet ([#474](https://github.com/DotNetGeek1/clean-slate/issues/474)).
+- Reverting a display mode when its countdown runs out, and a mode surviving a clean-shutdown reboot, are host-tested; in the guest the mode change, Keep and a reboot after a hard stop were driven by hand. `test-system-text` drives Settings' keyboard page: it chooses the German layout, and after a restart from the rail the boot instance applies the saved choice ([#474](https://github.com/DotNetGeek1/clean-slate/issues/474)). No lane drives the display page.
 
 A newly launched application should begin with almost nothing beyond CPU, memory, and an IPC relationship with its supervisor.
 
