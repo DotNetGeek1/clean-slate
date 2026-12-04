@@ -14,7 +14,8 @@ use clean_slate_service_lifecycle::{
 
 use crate::control::LifecycleControl;
 use crate::diagnostics::{
-    format_failure_line, format_restart_line, format_restart_suppressed_line, format_restarted_line,
+    format_failure_line, format_restart_failed_line, format_restart_line,
+    format_restart_suppressed_line, format_restarted_line,
 };
 use crate::registry::{ServiceRegistry, ServiceRegistryError};
 use crate::restart_policy::{
@@ -67,6 +68,9 @@ pub struct ConvergedSupervisor<C, D, const N: usize> {
     /// #373: set for a system stop. No failure schedules a restart, and none that was
     /// scheduled runs.
     restarts_suspended: bool,
+    /// #575: services whose due restart failed in a pass, until [`Self::take_failed_restarts`]
+    /// takes them. A failure is its own row's, never the caller's.
+    failed_restarts: [Option<ServiceId>; N],
 }
 
 impl<C, D, const N: usize> ConvergedSupervisor<C, D, N>
@@ -89,7 +93,14 @@ where
             now: 0,
             dep_health: DependencyHealthSnapshot::empty(),
             restarts_suspended: false,
+            failed_restarts: [None; N],
         }
+    }
+
+    /// #575: the services whose due restart failed since the last call, for the caller to give
+    /// up. Each one's retry is dropped; the restarts of other services due in the same pass ran.
+    pub fn take_failed_restarts(&mut self) -> [Option<ServiceId>; N] {
+        core::mem::replace(&mut self.failed_restarts, [None; N])
     }
 
     /// #373: from now on no restart policy fires, for failures already seen or to come. There
@@ -298,6 +309,34 @@ where
             .map_err(ConvergedSupervisorError::Supervisor)
     }
 
+    /// #459: [`Self::request_start`] with the hand-over `requester` staged for `service`
+    /// attached by the kernel.
+    pub fn request_start_with_hand_over(
+        &mut self,
+        service: ServiceId,
+        requester: u64,
+    ) -> Result<(), ConvergedSupervisorError> {
+        self.ensure_start_ready(service)?;
+        self.supervisor
+            .issue_start_with_hand_over(service, requester)
+            .map_err(ConvergedSupervisorError::Supervisor)?;
+        self.drain_events(service)?;
+        self.supervisor
+            .log_service_state_public(service)
+            .map_err(ConvergedSupervisorError::Supervisor)
+    }
+
+    /// #459: [`SupervisorRuntime::discard_hand_over`].
+    pub fn discard_hand_over(
+        &mut self,
+        service: ServiceId,
+        requester: u64,
+    ) -> Result<(), ConvergedSupervisorError> {
+        self.supervisor
+            .discard_hand_over(service, requester)
+            .map_err(ConvergedSupervisorError::Supervisor)
+    }
+
     pub fn handle_lifecycle_event(
         &mut self,
         event: LifecycleEvent,
@@ -442,7 +481,14 @@ where
             }
             let service = slot.service;
             let attempt = slot.scheduled_attempt;
-            self.try_execute_restart(service, attempt)?;
+            // #575: an error is this service's own: its retry is dropped and the caller is
+            // told which service failed, and the other services due in this pass still run.
+            if self.try_execute_restart(service, attempt).is_err() {
+                if let Some(slot) = self.recovery[index].as_mut() {
+                    slot.runtime.clear_pending_after_attempt();
+                }
+                self.failed_restarts[index] = Some(service);
+            }
         }
         Ok(())
     }
@@ -476,17 +522,52 @@ where
         if let Ok(slot) = self.recovery_slot_mut(service) {
             slot.restart_old_pid = Some(old_pid);
             slot.runtime.record_attempt_started(attempt);
-            slot.runtime.clear_pending_after_attempt();
         }
 
-        self.supervisor
-            .issue_restart_sequence(service)
-            .map_err(ConvergedSupervisorError::Supervisor)?;
+        // #575: the pending retry is cleared only once the kernel has taken the restart. A
+        // control the kernel refused (`Restart`, or `Start` with the process table full, say)
+        // spends the attempt and is retried after the next back-off, or the restart policy is
+        // exhausted. A registry that cannot follow a control the kernel took is out of step
+        // with the kernel: no retry is issued on its word (a lone `Start` against an instance
+        // that may run), and the error is the service's own (see `drive_pending_restarts`).
+        let issued = self.supervisor.issue_restart_sequence(service);
+        if let Err(SupervisorError::Control(_)) = issued {
+            return self.on_restart_failed(service, attempt);
+        }
+        if let Ok(slot) = self.recovery_slot_mut(service) {
+            slot.runtime.clear_pending_after_attempt();
+        }
+        issued.map_err(ConvergedSupervisorError::Supervisor)?;
         self.drain_events(service)?;
         self.supervisor
             .log_service_state_public(service)
             .map_err(ConvergedSupervisorError::Supervisor)?;
         Ok(())
+    }
+
+    /// #575: attempt `attempt` of `service`'s restart was refused by the kernel. The attempt
+    /// counts against the policy: the next one is scheduled with its back-off, or, with none
+    /// left, the retry is dropped and the suppressed line logged, so the caller can see the
+    /// service exhausted.
+    fn on_restart_failed(
+        &mut self,
+        service: ServiceId,
+        attempt: u32,
+    ) -> Result<(), ConvergedSupervisorError> {
+        let mut buffer = LineBuffer::new();
+        format_restart_failed_line(&mut buffer, service, attempt)
+            .map_err(|_| ConvergedSupervisorError::Supervisor(SupervisorError::UnknownService))?;
+        self.emit_line(buffer.as_str())?;
+        let now = self.now;
+        let slot = self.recovery_slot_mut(service)?;
+        let failed_pid = slot.runtime.failed_pid();
+        match slot.runtime.on_failure(failed_pid, now) {
+            RestartDecision::Suppressed(reason) => self.emit_restart_suppressed(service, reason),
+            RestartDecision::Scheduled { attempt, .. } => {
+                slot.scheduled_attempt = attempt;
+                Ok(())
+            }
+        }
     }
 
     fn drain_events(&mut self, service: ServiceId) -> Result<(), ConvergedSupervisorError> {
@@ -714,5 +795,9 @@ where
 {
     pub fn set_now(&mut self, now: MonotonicTicks) {
         self.set_virtual_ticks(now);
+    }
+
+    pub(crate) fn supervisor_mut(&mut self) -> &mut Supervisor<C, D, N> {
+        &mut self.supervisor
     }
 }

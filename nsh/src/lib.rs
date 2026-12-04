@@ -13,7 +13,7 @@
 //! - [`files`] (#390): `ls`, `cat`, `touch`, `rm`, `mv`, `cp` and `wc` on the home directory,
 //!   and `>` / `>>` from any command into a file there.
 //! - [`system`]: `date`, `uptime`, `apps`, `start`, `ps`, `mem`, `resolve`, `fetch` and
-//!   `listen` (#391).
+//!   `listen` (#391), and `open` (#459), which starts an app with one home file handed to it.
 //! - [`ledger`] (#411): `ledger`, what the privacy ledger says each app touched.
 //! - [`app`] (#447): `app install`, `app list` and `app remove`, native app packages in the
 //!   apps folder.

@@ -310,6 +310,15 @@ pub enum Grant {
     /// rail shows the installed apps by name. It needs no dependency on the object-service row:
     /// without the storage service a listing fails, and the rail shows the built-in rows alone.
     AppNames,
+    /// #459: the instance may hand one file it reaches through its home folder capability to
+    /// an app it starts (`clean_slate_native_abi::handover`): it stages the hand-over with
+    /// `OBJECT_SUBOP_HAND_OVER` and asks init for `START_WITH`. The kernel accepts the stage
+    /// only from the live instance of a row holding this grant, so no other process can ask
+    /// init to start an app with an object attached. It adds no capability record. Native
+    /// shell and file picker rows only, the two places a person chooses a file to open: it
+    /// needs `Self::HomeDirectory` (the folder the file comes from) and `Self::LauncherClient`
+    /// (the start) before it in the row.
+    OpenWith,
 }
 
 /// #480: the row whose live instance alone may start a row that is not listed

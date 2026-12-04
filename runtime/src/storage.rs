@@ -818,6 +818,11 @@ mod tests {
             state_directory_id: NO_APP_STATE,
             apps_handle: u64::MAX,
             apps_directory_id: u64::MAX,
+            hand_over_handle: u64::MAX,
+            hand_over_object: u64::MAX,
+            hand_over_flags: 0,
+            hand_over_name_len: 0,
+            hand_over_name: [0; 32],
         };
         assert_eq!(app_state(&page), None);
         // A page naming anything but an app state directory gives no handle.

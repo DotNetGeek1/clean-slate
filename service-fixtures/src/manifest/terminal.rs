@@ -23,7 +23,8 @@ pub const TERMINAL_MEMORY_PAGES: u64 = 768;
 /// native network client under the terminal shell's network policy, the launcher (`apps`,
 /// `start`, and with `LauncherPower` `shutdown` and `reboot`, #375) and the resource snapshot (`ps`, `mem`).
 /// `ledger` reads the privacy ledger (#411) with `Grant::LedgerReader`. `app install`, `app
-/// list` and `app remove` work in the apps folder (#447) with `Grant::AppInstaller`.
+/// list` and `app remove` work in the apps folder (#447) with `Grant::AppInstaller`. `open`
+/// starts an app with one home file handed to it (#459) with `Grant::OpenWith`.
 pub const TERMINAL_SHELL_SPEC: ServiceSpec = ServiceSpec {
     id: TERMINAL_SHELL_SERVICE_ID,
     image: ServiceImage::NativeShell,
@@ -39,6 +40,7 @@ pub const TERMINAL_SHELL_SPEC: ServiceSpec = ServiceSpec {
         Grant::HomeDirectory,
         Grant::LedgerReader,
         Grant::AppInstaller,
+        Grant::OpenWith,
     ],
     restart: SHELL_RESTART,
     depends_on: &[STORAGE_SERVICE_ID, CONSOLE_SERVICE_ID],

@@ -131,6 +131,7 @@ static TEST_TICKS: crate::sync::per_test_thread::PerTestThread<core::sync::atomi
 /// Host tests drive the clock by hand; it stays at 0 (no time passes) unless a test moves it.
 #[cfg(test)]
 pub(crate) fn now_ticks() -> u64 {
+    crate::sync::held::run_probe();
     TEST_TICKS.load(core::sync::atomic::Ordering::Relaxed)
 }
 

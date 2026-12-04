@@ -6,11 +6,37 @@ use clean_slate_service_lifecycle::{ControlRequest, LifecycleEvent, ServiceId};
 pub enum LifecycleControlError {
     TransportFailed,
     Unsupported,
+    /// #459: the kernel would not attach a hand-over to the start: the requester staged none
+    /// for the row, or is not the instance that staged it. Nothing was started.
+    HandOverRefused,
 }
 
 /// Issues control requests and receives lifecycle events from the kernel launch path.
 pub trait LifecycleControl {
     fn issue_control(&mut self, request: ControlRequest) -> Result<(), LifecycleControlError>;
+
+    /// #459: a `Start` of `service` that attaches the hand-over `requester` (a pid from the
+    /// launcher envelope) staged for it. A transport without it refuses.
+    fn issue_start_with_hand_over(
+        &mut self,
+        service: ServiceId,
+        requester: u64,
+    ) -> Result<(), LifecycleControlError> {
+        let _ = (service, requester);
+        Err(LifecycleControlError::Unsupported)
+    }
+
+    /// #459: init answered `requester`'s `START_WITH` of `service` (0 when no row has the name)
+    /// without starting anything: the kernel discards the hand-over `requester` staged, so it
+    /// serves no later `START_WITH`. Nothing is started. A transport without it refuses.
+    fn discard_hand_over(
+        &mut self,
+        service: ServiceId,
+        requester: u64,
+    ) -> Result<(), LifecycleControlError> {
+        let _ = (service, requester);
+        Err(LifecycleControlError::Unsupported)
+    }
 
     /// Poll or dequeue the next lifecycle event for `service`, if any.
     fn poll_event(

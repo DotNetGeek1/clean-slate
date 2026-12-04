@@ -137,6 +137,17 @@ pub const PORT_OP_PICK_BEGIN: u64 = 12;
 /// left): `rsi` its `GFX_SERVE` handle, `r10`, `r8` and `r9` 0. Authorised as
 /// [`PORT_OP_PICK_BEGIN`]; `EPIPE` when no session of that requester is open.
 pub const PORT_OP_PICK_END: u64 = 13;
+/// #582: init, the launcher port's server, reports that it refused the `START` it just
+/// received (`crate::launcher::LaunchRefusal`): `rsi` its `LAUNCH_SERVE` handle, `rdx` the
+/// request's `kernel_seq` from its trusted envelope, `r10` the reason, `r8` and `r9` 0. The
+/// caller is authorised first, as for [`PORT_OP_REPORT_PASTE`]: `EACCES` (audited) for anyone
+/// but the launcher port's live server. Then `EINVAL` for a malformed report, for a sequence
+/// that is not the last record init received from the port (each request is reported at most
+/// once), for a request that is no `START` of a row with a launch name, and for a reason the
+/// kernel's own facts contradict (`NotListed` for a listed row, or from the serial shell's
+/// live instance); `EPIPE` when the requester's instance is gone. Those write nothing. Else
+/// the kernel writes one refusal record charged to the requester, naming the row.
+pub const PORT_OP_REPORT_LAUNCH_REFUSAL: u64 = 14;
 
 pub const PORT_SEND_WAIT: u64 = 1;
 pub const PORT_RECV_NONBLOCK: u64 = 1;

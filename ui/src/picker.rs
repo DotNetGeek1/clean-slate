@@ -31,6 +31,12 @@ const LINE_HEIGHT: u32 = 22;
 const HEADING_HEIGHT: u32 = 34;
 /// Width of each button.
 const BUTTON_WIDTH: u32 = 104;
+/// Width of the open-with button (#459), which carries a longer label.
+const OPEN_WITH_WIDTH: u32 = 168;
+
+/// The open-with button's label (#459): the file action that starts Documents with the
+/// selected file instead of handing it to the app that asked.
+pub const OPEN_WITH_LABEL: &str = "Open in Documents";
 
 /// What the picker was asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,6 +93,8 @@ pub struct PickerView<'a> {
     pub message: Option<&'a str>,
     /// Whether the confirm button does anything now.
     pub can_confirm: bool,
+    /// Open: whether the open-with button (#459) does anything now (a file is selected).
+    pub can_open_with: bool,
 }
 
 /// Where everything is.
@@ -112,6 +120,9 @@ pub struct PickerLayout {
     pub cancel: Rect,
     /// The open or save button.
     pub confirm: Rect,
+    /// Open: the open-with button (#459), at the left of the button row (zero-sized when
+    /// saving).
+    pub open_with: Rect,
 }
 
 /// What a point hits.
@@ -125,6 +136,8 @@ pub enum PickerTarget {
     Cancel,
     /// Open or save.
     Confirm,
+    /// Open: the open-with button (#459).
+    OpenWith,
 }
 
 /// The line under the heading: the app gets the one file chosen, nothing else.
@@ -180,6 +193,14 @@ pub fn layout(style: Style<'_>, size: Size, kind: PickerKind) -> PickerLayout {
     let (rest, confirm) = button_row.split_right(BUTTON_WIDTH);
     let (rest, _) = rest.split_right(t.spacing.sm);
     let (_, cancel) = rest.split_right(BUTTON_WIDTH);
+    let open_with = match kind {
+        PickerKind::Open => button_row.split_left(OPEN_WITH_WIDTH).0,
+        PickerKind::Save => Rect {
+            width: 0,
+            height: 0,
+            ..button_row
+        },
+    };
     PickerLayout {
         bounds,
         heading,
@@ -191,6 +212,7 @@ pub fn layout(style: Style<'_>, size: Size, kind: PickerKind) -> PickerLayout {
         message,
         cancel,
         confirm,
+        open_with,
     }
 }
 
@@ -281,6 +303,13 @@ pub fn paint(canvas: &mut Canvas<'_>, style: Style<'_>, layout: &PickerLayout, v
         ..WidgetState::REST
     };
     Button::primary(view.kind.confirm()).paint(canvas, style, layout.confirm, confirm_state);
+    if view.kind == PickerKind::Open {
+        let open_with_state = WidgetState {
+            disabled: !view.can_open_with,
+            ..WidgetState::REST
+        };
+        Button::new(OPEN_WITH_LABEL).paint(canvas, style, layout.open_with, open_with_state);
+    }
 }
 
 fn row_insets(style: Style<'_>) -> Insets {
@@ -314,6 +343,9 @@ pub fn hit(
     }
     if layout.cancel.contains(point) {
         return Some(PickerTarget::Cancel);
+    }
+    if kind == PickerKind::Open && layout.open_with.contains(point) {
+        return Some(PickerTarget::OpenWith);
     }
     if kind == PickerKind::Save && layout.name_field.contains(point) {
         return Some(PickerTarget::NameField);
@@ -365,9 +397,16 @@ mod tests {
             assert!(l.cancel.right() <= l.confirm.x);
             match kind {
                 PickerKind::Save => {
-                    assert!(l.name_field.height > 0 && l.list.bottom() <= l.name_field.y)
+                    assert!(l.name_field.height > 0 && l.list.bottom() <= l.name_field.y);
+                    assert_eq!(l.open_with.width, 0);
                 }
-                PickerKind::Open => assert_eq!(l.name_field.height, 0),
+                PickerKind::Open => {
+                    assert_eq!(l.name_field.height, 0);
+                    // #459: the open-with button sits left of Cancel, on the button row.
+                    assert!(inside(l.open_with) && l.open_with.width > 0);
+                    assert!(l.open_with.right() < l.cancel.x);
+                    assert_eq!(l.open_with.y, l.cancel.y);
+                }
             }
         }
     }
@@ -398,6 +437,24 @@ mod tests {
         );
         let open = layout(style(), PICKER_SIZE, PickerKind::Open);
         assert_eq!(hit(&open, PickerKind::Open, 0, center(open.heading)), None);
+        // #459: the open-with button, when opening only.
+        assert_eq!(
+            hit(&open, PickerKind::Open, 0, center(open.open_with)),
+            Some(PickerTarget::OpenWith)
+        );
+        assert_ne!(
+            hit(&l, PickerKind::Save, 0, center(open.open_with)),
+            Some(PickerTarget::OpenWith)
+        );
+    }
+
+    /// #459: the open-with label fits its button.
+    #[test]
+    fn the_open_with_label_fits_its_button() {
+        let theme = style().theme;
+        let width = crate::text::measure(theme, theme.type_scale.body, OPEN_WITH_LABEL).width;
+        let open = layout(style(), PICKER_SIZE, PickerKind::Open);
+        assert!(width + 16 <= open.open_with.width, "{width}");
     }
 
     #[test]
@@ -425,6 +482,7 @@ mod tests {
             name_focused: true,
             message: Some("That name is taken."),
             can_confirm: true,
+            can_open_with: false,
         };
         let buffer =
             BufferLayout::packed(PICKER_SIZE.width, PICKER_SIZE.height, PixelFormat::Xrgb8888)

@@ -4,6 +4,7 @@ use core::fmt::Write;
 
 use clean_slate_service_lifecycle::{
     ControlRequest, ControlRequestKind, LifecycleEvent, LifecycleEventKind, ProcessId, ServiceId,
+    ServiceLifecycleState,
 };
 
 use crate::control::{LifecycleControl, LifecycleControlError};
@@ -105,6 +106,33 @@ where
         Ok(())
     }
 
+    /// #459: [`Self::issue_control`] of a `Start` of `service` with `requester`'s staged
+    /// hand-over attached.
+    pub fn issue_start_with_hand_over(
+        &mut self,
+        service: ServiceId,
+        requester: u64,
+    ) -> Result<(), SupervisorError> {
+        self.control
+            .issue_start_with_hand_over(service, requester)
+            .map_err(SupervisorError::Control)?;
+        self.registry
+            .apply_control(ControlRequest::new(service, ControlRequestKind::Start))
+            .map_err(SupervisorError::Registry)?;
+        Ok(())
+    }
+
+    /// #459: the kernel discards the hand-over `requester` staged; nothing is started.
+    pub fn discard_hand_over(
+        &mut self,
+        service: ServiceId,
+        requester: u64,
+    ) -> Result<(), SupervisorError> {
+        self.control
+            .discard_hand_over(service, requester)
+            .map_err(SupervisorError::Control)
+    }
+
     pub fn issue_control(&mut self, request: ControlRequest) -> Result<(), SupervisorError> {
         self.control
             .issue_control(request)
@@ -128,14 +156,22 @@ where
         self.diagnostics.emit_line(line)
     }
 
+    /// `Restart` (ends the old instance), then `Start`. #575: a service left `RestartPending` by
+    /// a start the kernel refused has no instance to end, so only the `Start` is issued again.
     pub fn issue_restart_sequence(&mut self, service: ServiceId) -> Result<(), SupervisorError> {
-        let restart = ControlRequest::new(service, ControlRequestKind::Restart);
-        self.control
-            .issue_control(restart)
-            .map_err(SupervisorError::Control)?;
-        self.registry
-            .apply_control(restart)
-            .map_err(SupervisorError::Registry)?;
+        let restart_pending = self
+            .registry
+            .query(service)
+            .is_some_and(|snapshot| snapshot.state == ServiceLifecycleState::RestartPending);
+        if !restart_pending {
+            let restart = ControlRequest::new(service, ControlRequestKind::Restart);
+            self.control
+                .issue_control(restart)
+                .map_err(SupervisorError::Control)?;
+            self.registry
+                .apply_control(restart)
+                .map_err(SupervisorError::Registry)?;
+        }
 
         let start = ControlRequest::new(service, ControlRequestKind::Start);
         self.control
@@ -216,7 +252,7 @@ impl Write for LineBuffer {
 // Test-only accessor to avoid widening the public API surface.
 #[cfg(test)]
 impl<C, D, const N: usize> Supervisor<C, D, N> {
-    fn registry_mut(&mut self) -> &mut ServiceRegistry<N> {
+    pub(crate) fn registry_mut(&mut self) -> &mut ServiceRegistry<N> {
         &mut self.registry
     }
 }
