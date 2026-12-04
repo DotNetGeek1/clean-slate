@@ -265,3 +265,26 @@ fn the_probe_fails_the_step_whose_answer_is_wrong() {
     let failure = spawn_probe::run(&mut kernel, record).unwrap_err();
     assert_eq!(failure.step, SpawnProbeStep::Refused);
 }
+
+/// #449: the sample app greets, is refused the network it was never given and exits 0; one
+/// that gets the network says so and exits 1, which the lane would see as a finding.
+#[test]
+fn greeter_greets_and_reports_the_network_refused() {
+    use crate::greeter::{self, GREETING, NETWORK_ALLOWED, NETWORK_REFUSED};
+    let mut refused = FakeKernel::without_client_capability();
+    assert_eq!(greeter::run(&mut refused, Some(Console::new(9))), 0);
+    assert_eq!(
+        refused.console(),
+        &[
+            GREETING.as_bytes().to_vec(),
+            NETWORK_REFUSED.as_bytes().to_vec()
+        ]
+    );
+    let mut allowed = FakeKernel::new();
+    assert_eq!(greeter::run(&mut allowed, Some(Console::new(9))), 1);
+    assert_eq!(allowed.console()[1], NETWORK_ALLOWED.as_bytes());
+    // Without a console it says nothing and still exits by what it got.
+    let mut silent = FakeKernel::without_client_capability();
+    assert_eq!(greeter::run(&mut silent, None), 0);
+    assert!(silent.console().is_empty());
+}

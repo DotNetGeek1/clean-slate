@@ -58,6 +58,9 @@ mod system_shutdown_lane;
 mod system_tablet_lane;
 mod system_terminal_lane;
 mod system_text_lane;
+// #449: test-system-apps and the installed-app helpers it shares with the terminal lane.
+mod system_apps_lane;
+mod system_packages;
 
 use marker_spec::{unexpected_guest_failure, MarkerSet, MarkerStep, MarkerTracker};
 use ovmf_vars::RuntimeVarsCopy;
@@ -1496,6 +1499,7 @@ fn run(args: impl IntoIterator<Item = OsString>) -> Result<(), XtaskError> {
         ParsedCommand::TestSystemTablet => system_tablet_lane::run(),
         ParsedCommand::TestSystemDisplay => system_display_lane::run(),
         ParsedCommand::TestSystemText => system_text_lane::run(),
+        ParsedCommand::TestSystemApps => system_apps_lane::run(),
         ParsedCommand::TestSystemSharing => system_sharing_lane::run(),
         ParsedCommand::M5DiskCreate => create_m5_data_disk_image(),
         ParsedCommand::M5DiskReset => reset_m5_data_disk_image(),
@@ -5773,6 +5777,7 @@ fn print_help() {
     println!("  test-system-tablet  #313 system-test-hooks build on a VirtIO-GPU at q1 plus virtio-keyboard-pci and virtio-tablet-pci: the kernel gives both input slots to virtio, single absolute QMP moves to the tablet must settle exactly on their targets, clicks must hit the expected window at that position, a virtio key reaches the app, and the tablet corners map to the output edges; prints [STB ] test-system-tablet PASS (alias: system-tablet)");
     println!("  test-system-display  #314 system-test-hooks build with fw_cfg opt/clean-slate/display=1024x768 and a virtio tablet, booted twice: on the -vga std framebuffer (q0-bare) the compositor starts at 1024x768 with the window where the cascade puts it, and a screendump matches the host render at that size; on a VirtIO-GPU (q1-bare) the compositor switches to the configured 1024x768 and a screendump matches, then the kernel hook byte Ctrl-V sets the device's smallest mode (640x480) behind the compositor's back, the compositor reports the output changed, the window's whole frame must be inside the smaller output, and a screendump matches the host render at 640x480; prints [SDP ] test-system-display PASS (alias: system-display)");
     println!("  test-system-text    #474 system-test-hooks build with fw_cfg opt/clean-slate/desktop=q1 (the default desktop) on a VirtIO-GPU, COM1 and QMP, one QEMU session on a lane-owned disk restarted once from the rail: Settings' boot instance finds no record; a click on the rail's Settings slot starts Settings, which must pass its launch audit (console, graphics with the settings right, its state directory, no network) and open on the keyboard page with US; a click on German must send and save the layout; in Documents the physical keys Y Z ; ' [ - = e and Enter must save the German line (z, y, umlauts, sharp s, and e acute through the acute dead key) and the serial shell's cat and wc must print it and count its UTF-8 bytes; after Restart Settings' boot instance must apply kb=de, the same keys typed into the reopened Untitled must type German again (cat prints the line twice), and a screendump of the Documents window must match the host render at probe points where the German and US text differ; transcripts and screendumps under target/xtask-artifacts/system-text; prints [STX ] test-system-text PASS (alias: system-text)");
+    println!("  test-system-apps    #449 system-test-hooks build with fw_cfg opt/clean-slate/desktop=q1 (the default desktop) on a VirtIO-GPU, COM1 and QMP, one QEMU session on a lane-owned disk restarted once from the rail, with two packages of the greeter sample app (in no program table, not in the kernel image) put in home on the host: the serial shell installs greeter with the console allowed and the audit service must print the kernel's install record; a click on its rail slot must start it under the desktop shell with the console alone, it greets, is refused the network and exits 0, and ledger must name it desktop-shell > greeter; after Restart app list still shows it and a click starts it again; netcheck, installed with the network client denied, must be refused by the kernel (grant-not-allowed, audited grant-not-held); app remove greeter must print the removal record and leave it out of app list and the rail; transcript under target/xtask-artifacts/system-apps; prints [SAP ] test-system-apps PASS (alias: system-apps)");
     println!("  test-system-sharing #461 the default image (no kernel features) with fw_cfg opt/clean-slate/desktop=q1 (the default desktop), a virtio tablet and keyboard, one QEMU session on a lane-owned disk: the serial shell writes a-outside.txt and b-sibling.txt in home; Documents, started from the rail, must pass its launch audit (two directory records, no network) and list no file; Ctrl+N, the line `echo pasted-$$`, Ctrl+S, Ctrl+A and Ctrl+C copy 15 bytes; a rail click focuses the terminal, Ctrl+V must give [COMP] paste source=Documents destination=terminal bytes=15 and [TERM] paste bytes=15 dropped=0, and Enter must make the terminal's shell answer pasted-<its pid>; in Documents Ctrl+O must open the file picker row's instance in open mode, and after the 500 ms arming delay Down, Down, Enter pick a-outside.txt, which Documents must open with its 18 bytes and show as the host renders it at probe points in the editor; ledger 0x5303 pastes must list one paste of 15 bytes from 0x5305 and ledger 0x5305 and 0x5401 pastes none; ledger 0x5305 files must list a-outside.txt read only and Documents/Untitled, and no (home) row or other file of home's, while ledger 0x5306 files lists (home); any [ADT ] lost line fails; Documents' manifest row must hold the Documents folder and no home grant; transcript and screendump under target/xtask-artifacts/system-sharing; prints [SHR ] test-system-sharing PASS (alias: system-sharing)");
     println!("  kernel-host-tests [--shard I/N] Build every embedded userspace ELF, then run the kernel host tests (`cargo test -p clean-slate-kernel --lib`) once per kernel feature set pr.yml lints, less the listed skips; --shard runs every Nth set (#213)");
     println!("  check-personality-boundary Fail when kernel/src/sched, the port engine, the console stream or kernel/src/time names the Linux personality in code (comments and string literals aside); they reach it through the personality hooks (#439)");
@@ -5959,6 +5964,7 @@ enum ParsedCommand {
     TestSystemTablet,
     TestSystemDisplay,
     TestSystemText,
+    TestSystemApps,
     TestSystemSharing,
     TestM10Desktop,
     TestM10,
@@ -6203,6 +6209,9 @@ fn parse_command(command: Option<&std::ffi::OsStr>) -> ParsedCommand {
         }
         Some(cmd) if cmd == "test-system-text" || cmd == "system-text" => {
             ParsedCommand::TestSystemText
+        }
+        Some(cmd) if cmd == "test-system-apps" || cmd == "system-apps" => {
+            ParsedCommand::TestSystemApps
         }
         Some(cmd) if cmd == "test-system-sharing" || cmd == "system-sharing" => {
             ParsedCommand::TestSystemSharing
@@ -7021,6 +7030,12 @@ mod tests {
             assert_eq!(
                 parse_command(Some(alias.as_ref())),
                 ParsedCommand::TestSystemText
+            );
+        }
+        for alias in ["test-system-apps", "system-apps"] {
+            assert_eq!(
+                parse_command(Some(alias.as_ref())),
+                ParsedCommand::TestSystemApps
             );
         }
         for alias in ["test-system-sharing", "system-sharing"] {
