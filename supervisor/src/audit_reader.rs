@@ -25,6 +25,12 @@
 //!   refused (an object outside the directory); and (#561) `install PROGRAM allow=GRANTS
 //!   sha=HASH8` or `remove ...` for an app installed or removed in the apps folder, followed
 //!   by `appname @OFFSET NAME` for each part of its name;
+//! - after a record line, `[ADT ] #S n=COUNT[ folded][ prog=NAME]` for a summarised record or
+//!   a spawned program's (#504, #478), and `[ADT ] #S package=NAME` for a refused start of an
+//!   installed app (#594). A program goes by its program-table name; an installed one by the
+//!   name the privacy ledger learned from its install record (#561, #594: the sink's
+//!   [`AuditSink::installed_names`]), on a line of its own (`[ADT ] #S prog=NAME`, `[ADT ] lost
+//!   first=S prog=NAME`) where the widest line has no room for it; else by its number;
 //! - `[ADT ] drained through=S records=R lost=L`, which the service prints after its first
 //!   drain and after any drain that printed one of the above.
 //!
@@ -47,7 +53,10 @@ use clean_slate_capability::{
 };
 use clean_slate_native_abi::apps::{app_audit_name_chunk, AppAudit, APP_AUDIT_PHASE_NAME};
 use clean_slate_native_abi::object::FileAccess;
+use clean_slate_native_abi::spawn::app_program;
 use clean_slate_service_fixtures::native_programs::program_by_id;
+
+use crate::ledger::InstalledNames;
 
 /// The kernel returns at most this many records per read.
 pub const AUDIT_READ_BATCH: usize = 8;
@@ -74,6 +83,14 @@ pub trait AuditSink {
         batch: &[[u8; AUDIT_EVENT_SIZE_BYTES]],
         next_since: u64,
     ) -> Result<(), clean_slate_runtime::Error>;
+
+    /// The installed programs' names the privacy ledger has learned from the install records
+    /// it kept (#561), through the batch [`Self::persist`] last kept; `None` when the sink keeps
+    /// no ledger. The drain prints an installed program by the name here (#594), else by its
+    /// number.
+    fn installed_names(&self) -> Option<&InstalledNames> {
+        None
+    }
 }
 
 /// Keeps nothing.
@@ -345,10 +362,13 @@ impl AuditDrain {
             sink.persist(&drained[..len], cursor)
                 .map_err(DrainError::Persist)?;
         }
+        // The sink kept the batch first, so a name an install record in it gave is known here.
+        let names = sink.installed_names();
         for raw in &drained[..len] {
             self.take(
                 AuditRecord::decode(raw),
                 decode_access(raw).or_else(|| decode_file_refusal(raw)),
+                names,
                 &mut summary,
                 emit,
             );
@@ -362,6 +382,7 @@ impl AuditDrain {
         &mut self,
         record: AuditRecord,
         access: Option<AccessRecord>,
+        names: Option<&InstalledNames>,
         summary: &mut DrainSummary,
         emit: &mut impl FnMut(&str),
     ) {
@@ -380,7 +401,19 @@ impl AuditDrain {
         if record.is_lost() {
             summary.lost = summary.lost.saturating_add(record.resource_id);
             if !printed {
-                emit_line(emit, format_args!("{}", LostLine(&record)));
+                emit_line(emit, format_args!("{}", LostLine(&record, names)));
+                if record.subject != HolderId::KERNEL.0 {
+                    if let Some(name) = installed_name(record.program, names) {
+                        emit_line(
+                            emit,
+                            format_args!(
+                                "[ADT ] lost first={} prog={}",
+                                record.sequence,
+                                Printable(name)
+                            ),
+                        );
+                    }
+                }
             }
         } else {
             summary.records = summary.records.saturating_add(1);
@@ -399,12 +432,22 @@ impl AuditDrain {
                         }
                         None => emit_line(emit, format_args!("{}", RecordLine(&record))),
                     }
-                    take_summary(&record, summary, emit);
+                    take_summary(&record, names, summary, emit);
                 }
                 _ => {
                     summary.refused += 1;
                     emit_line(emit, format_args!("{}", RecordLine(&record)));
-                    take_summary(&record, summary, emit);
+                    take_summary(&record, names, summary, emit);
+                    if let Some(program) = refused_package(&record) {
+                        emit_line(
+                            emit,
+                            format_args!(
+                                "[ADT ] #{} package={}",
+                                record.sequence,
+                                ProgramName(program, names)
+                            ),
+                        );
+                    }
                 }
             }
         }
@@ -467,13 +510,28 @@ impl AuditDrain {
 
 /// After a printed denial or refusal that the ring summarised (#504) or that a spawned program
 /// made (#478), its second line: `[ADT ] #S n=COUNT[ folded][ prog=NAME]`, counted in
-/// [`DrainSummary::summarised`] when summarised.
-fn take_summary(record: &AuditRecord, summary: &mut DrainSummary, emit: &mut impl FnMut(&str)) {
+/// [`DrainSummary::summarised`] when summarised. A summarised record of an installed program
+/// the audit service has a name for (#594) gives the program a line of its own,
+/// `[ADT ] #S prog=NAME`, as the name would not fit after the widest counts.
+fn take_summary(
+    record: &AuditRecord,
+    names: Option<&InstalledNames>,
+    summary: &mut DrainSummary,
+    emit: &mut impl FnMut(&str),
+) {
     if record.is_summary() {
         summary.summarised = summary.summarised.saturating_add(record.refusals());
     }
     if record.is_summary() || record.program != 0 {
-        emit_line(emit, format_args!("{}", SummaryLine(record)));
+        emit_line(emit, format_args!("{}", SummaryLine(record, names)));
+    }
+    if record.is_summary() {
+        if let Some(name) = installed_name(record.program, names) {
+            emit_line(
+                emit,
+                format_args!("[ADT ] #{} prog={}", record.sequence, Printable(name)),
+            );
+        }
     }
 }
 
@@ -481,11 +539,11 @@ fn take_summary(record: &AuditRecord, summary: &mut DrainSummary, emit: &mut imp
 /// it also counts others the holder made past its budget, and the program the holder is. (The
 /// #480 `AUDIT_FLAG_INTERLEAVED` mark is only ever on allowed uses, which the service does not
 /// print: it is in the persisted record and the kernel's audit line.)
-struct SummaryLine<'a>(&'a AuditRecord);
+struct SummaryLine<'a>(&'a AuditRecord, Option<&'a InstalledNames>);
 
 impl fmt::Display for SummaryLine<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let record = self.0;
+        let (record, names) = (self.0, self.1);
         write!(f, "[ADT ] #{}", record.sequence)?;
         if record.is_summary() {
             write!(f, " n={}", record.refusals())?;
@@ -496,28 +554,94 @@ impl fmt::Display for SummaryLine<'_> {
             if record.flags & AUDIT_FLAG_HANDLE_RANGE != 0 {
                 write!(f, " h={:#x}..{:#x}", record.handle, record.resource_id)?;
             }
+            // An installed program's name has a line of its own (`take_summary`).
+            if installed_name(record.program, names).is_some() {
+                return Ok(());
+            }
         }
-        write_program(f, record.program)
+        write_program(f, record.program, names)
     }
 }
 
-/// ` prog=NAME` for a spawned program (#478), its number when the table has no name for it;
-/// nothing for 0.
-fn write_program(f: &mut fmt::Formatter<'_>, program: u16) -> fmt::Result {
-    match (program, program_by_id(program)) {
-        (0, _) => Ok(()),
-        (_, Some(entry)) => write!(f, " prog={}", entry.name),
-        (number, None) => write!(f, " prog={number}"),
+/// ` prog=NAME` for a spawned program (#478); nothing for 0.
+fn write_program(
+    f: &mut fmt::Formatter<'_>,
+    program: u16,
+    names: Option<&InstalledNames>,
+) -> fmt::Result {
+    if program == 0 {
+        return Ok(());
     }
+    write!(f, " prog={}", ProgramName(program, names))
+}
+
+/// A program by name: the program table's name for a built-in number; for an installed
+/// program (#594) the name the privacy ledger learned from its install record (#561), by the
+/// ledger's own rules (`crate::ledger::InstalledNames`); else the number.
+struct ProgramName<'a>(u16, Option<&'a InstalledNames>);
+
+impl fmt::Display for ProgramName<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (program, names) = (self.0, self.1);
+        if let Some(entry) = program_by_id(program) {
+            return f.write_str(entry.name);
+        }
+        match installed_name(program, names) {
+            Some(name) => write!(f, "{}", Printable(name)),
+            None => write!(f, "{program}"),
+        }
+    }
+}
+
+/// The name the ledger learned for installed program `program`, when it has one a reader can
+/// tell from a number: a name of digits alone (an installable name may be one) would read as
+/// another program's number, so such a program is printed by its own number.
+fn installed_name(program: u16, names: Option<&InstalledNames>) -> Option<&[u8]> {
+    names?
+        .name_of(program)
+        .filter(|name| !name.iter().all(u8::is_ascii_digit))
+}
+
+/// Bytes as ASCII, `?` for any byte that is not a printable one. A learned name is printable
+/// ASCII already (`audited_app_name`); this keeps the console line ASCII whatever it holds.
+struct Printable<'a>(&'a [u8]);
+
+impl fmt::Display for Printable<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.iter().try_for_each(|&byte| {
+            f.write_char(if byte.is_ascii_graphic() {
+                char::from(byte)
+            } else {
+                '?'
+            })
+        })
+    }
+}
+
+/// The installed program a refused package start was for (#594): the kernel writes the refusal
+/// (`GrantNotHeld`, the caller's own process the resource) with the app word the package would
+/// have run as in its handle (`package_refusal_event`), where the plain refusal of a start
+/// (`refusal_event`) has 0. `None` for any other record, for a summarised one (its handle may
+/// be the first of a run), and when the app word names no program.
+fn refused_package(record: &AuditRecord) -> Option<u16> {
+    let package_start = record.kind == AuditKind::Authorize as u8
+        && record.class == ResourceClass::ProcessControl as u8
+        && record.outcome == AuditOutcome::refused(PolicyRefusal::GrantNotHeld)
+        && record.actor == record.subject
+        && !record.is_summary()
+        && record.flags & AUDIT_FLAG_HANDLE_RANGE == 0;
+    Some(app_program(record.handle)).filter(|&program| package_start && program != 0)
 }
 
 /// `[ADT ] lost first=S missing=N[ holder=H[ prog=NAME]]`: a run of sequences the log no longer
-/// had, with the holder whose records they all were when the kernel could say (#504).
-struct LostLine<'a>(&'a AuditRecord);
+/// had, with the holder whose records they all were when the kernel could say (#504). An
+/// installed program the audit service has a name for (#594) is named on a line of its own,
+/// `[ADT ] lost first=S prog=NAME`, which the drain prints next.
+struct LostLine<'a>(&'a AuditRecord, Option<&'a InstalledNames>);
 
 impl fmt::Display for LostLine<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let record = self.0;
+        let (record, names) = (self.0, self.1);
         write!(
             f,
             "[ADT ] lost first={} missing={}",
@@ -525,7 +649,9 @@ impl fmt::Display for LostLine<'_> {
         )?;
         if record.subject != HolderId::KERNEL.0 {
             write!(f, " holder={}", record.subject)?;
-            write_program(f, record.program)?;
+            if installed_name(record.program, names).is_none() {
+                write_program(f, record.program, names)?;
+            }
         }
         Ok(())
     }
@@ -1168,13 +1294,13 @@ mod tests {
         walk.flags = AUDIT_FLAG_REPEATS | AUDIT_FLAG_HANDLE_RANGE;
         walk.handle = 0x1_0001;
         walk.resource_id = 0x1_00ff;
-        let line = record_line_of(&SummaryLine(&AuditRecord::decode(&bytes_of(&walk))));
+        let line = record_line_of(&SummaryLine(&AuditRecord::decode(&bytes_of(&walk)), None));
         assert_eq!(line, "[ADT ] #20 n=208 h=0x10001..0x100ff prog=hostile");
         // The widest summary line still fits one message.
         let mut widest = denied(9_999_999_999, 9).with_count(u32::MAX as usize);
         widest.flags = AUDIT_FLAG_REPEATS | AUDIT_FLAG_FOLDED;
         widest.program = 2;
-        let line = record_line_of(&SummaryLine(&AuditRecord::decode(&bytes_of(&widest))));
+        let line = record_line_of(&SummaryLine(&AuditRecord::decode(&bytes_of(&widest)), None));
         assert!(
             line.len() <= AUDIT_LINE_MAX_BYTES && !line.ends_with('~'),
             "{line}"
@@ -1335,6 +1461,64 @@ mod tests {
             }
         }
         assert_eq!(longest.len(), AUDIT_LINE_MAX_BYTES, "{longest}");
+
+        // #594: the lines that name a program, at the largest sequence, count and program
+        // number, with the longest installed name, learned and not, and a summary's widest
+        // flags.
+        use clean_slate_native_abi::apps::APP_NAME_MAX;
+        let longest_name = "w".repeat(APP_NAME_MAX);
+        for named in [false, true] {
+            let mut sink = LedgerSink(crate::ledger::LedgerIndex::new());
+            let mut reader = AuditDrain::new();
+            let installs = install_events(1, 12, 12, longest_name.as_bytes(), u16::MAX);
+            if named {
+                drain_into(&mut reader, &mut sink, installs);
+                assert!(sink.0.installed_names().name_of(u16::MAX).is_some());
+            }
+            let first = max - 2;
+            let mut reader = AuditDrain::resume(first, 0);
+            let mut widest = denied(first, max).with_count(u32::MAX as usize);
+            widest.flags = AUDIT_FLAG_REPEATS | AUDIT_FLAG_FOLDED;
+            widest.program = u16::MAX;
+            let mut plain = denied(first + 1, max);
+            plain.program = u16::MAX;
+            let lines = drain_into(
+                &mut reader,
+                &mut sink,
+                vec![widest, plain, package_refused(first + 2, max, u16::MAX)],
+            );
+            assert_eq!(lines.len(), if named { 7 } else { 6 }, "{lines:?}");
+            for line in &lines {
+                assert!(
+                    line.len() <= AUDIT_LINE_MAX_BYTES && !line.ends_with('~'),
+                    "{line}"
+                );
+            }
+            let wanted = if named {
+                format!("prog={longest_name}")
+            } else {
+                "prog=65535".to_owned()
+            };
+            assert!(
+                lines.iter().any(|line| line.ends_with(&wanted)),
+                "{lines:?}"
+            );
+            assert!(lines[lines.len() - 1].contains(" package="), "{lines:?}");
+            // A lost run's own name line.
+            let mut reader = AuditDrain::resume(max, 0);
+            let lines = drain_into(
+                &mut reader,
+                &mut sink,
+                vec![AuditEvent::lost_by(max, 1, HolderId(9), u16::MAX)],
+            );
+            if named {
+                assert_eq!(
+                    lines[1],
+                    format!("[ADT ] lost first={max} prog={longest_name}")
+                );
+                assert!(lines[1].len() <= AUDIT_LINE_MAX_BYTES);
+            }
+        }
     }
 
     #[test]
@@ -1610,6 +1794,202 @@ mod tests {
         widest_access.app = 0xffff;
         let widest = format!("{}", AccessLine(&widest_access));
         assert!(widest.len() <= AUDIT_LINE_MAX_BYTES, "{widest}");
+    }
+
+    /// Keeps each batch in a ledger index, as the audit service does, and hands the drain the
+    /// names it learned (#594).
+    struct LedgerSink(crate::ledger::LedgerIndex);
+
+    impl AuditSink for LedgerSink {
+        fn persist(
+            &mut self,
+            batch: &[[u8; AUDIT_EVENT_SIZE_BYTES]],
+            _: u64,
+        ) -> Result<(), clean_slate_runtime::Error> {
+            self.0.apply_kept(batch, |_| true, None, 1);
+            Ok(())
+        }
+
+        fn installed_names(&self) -> Option<&InstalledNames> {
+            Some(self.0.installed_names())
+        }
+    }
+
+    /// The records the kernel writes when `actor` installs `name` as `program`, from
+    /// `sequence` on; the name records are by `name_actor`.
+    fn install_events(
+        sequence: u64,
+        actor: u64,
+        name_actor: u64,
+        name: &[u8],
+        program: u16,
+    ) -> Vec<AuditEvent> {
+        use clean_slate_native_abi::apps::{app_audit_words, InstallRecord};
+        let record = InstallRecord::new(name, program, [1, 0, 0], 0b10, 0b10, 9, [0xAB; 32])
+            .expect("an installable name");
+        let (words, count) = app_audit_words(&record, false);
+        words[..count]
+            .iter()
+            .enumerate()
+            .map(|(index, &(phase, resource, detail, count))| {
+                let by = if index == 0 { actor } else { name_actor };
+                let mut event = AccessRecord::new(
+                    HolderId(by),
+                    0x5400,
+                    ResourceClass::PersistentObject,
+                    resource,
+                    Rights::WRITE,
+                    phase,
+                )
+                .with_detail(detail)
+                .with_count(count)
+                .into_event();
+                event.sequence = sequence + index as u64;
+                event.flags = clean_slate_capability::AUDIT_FLAG_INSTALL;
+                event
+            })
+            .collect()
+    }
+
+    /// A refused start by `caller` of the installed app that would have run as `program`
+    /// under its row (`package_refusal_event` in the kernel).
+    fn package_refused(sequence: u64, caller: u64, program: u16) -> AuditEvent {
+        let mut event = AuditEvent::new(
+            AuditKind::Authorize,
+            HolderId(caller),
+            ResourceRef::process(caller, 1),
+            Rights::empty(),
+        )
+        .refused(PolicyRefusal::GrantNotHeld)
+        .with_count(1 << 16);
+        event.handle = clean_slate_native_abi::spawn::app_with_program(0x5301, program);
+        event.sequence = sequence;
+        event
+    }
+
+    fn drain_into(
+        reader: &mut AuditDrain,
+        sink: &mut impl AuditSink,
+        events: Vec<AuditEvent>,
+    ) -> Vec<String> {
+        let mut lines = Vec::new();
+        let mut script = Script::new(vec![events]);
+        reader
+            .drain(&mut script, sink, &mut |line: &str| {
+                lines.push(String::from(line))
+            })
+            .expect("drain");
+        lines
+            .into_iter()
+            .filter(|line| !line.contains(" appname ") && !line.contains(" install "))
+            .collect()
+    }
+
+    /// #594: an installed program is printed by the name the ledger learned from its install
+    /// record, in every line that names a program; one the ledger has no name for, by number.
+    #[test]
+    fn installed_programs_are_printed_by_the_name_the_ledger_learned() {
+        let mut sink = LedgerSink(crate::ledger::LedgerIndex::new());
+        let mut reader = AuditDrain::new();
+        let mut events = install_events(1, 12, 12, b"greeter", 0x8000);
+        let next = events.len() as u64 + 1;
+        let mut summarised = denied(next + 1, 14).with_program(0x8000).with_count(5);
+        summarised.flags = AUDIT_FLAG_REPEATS;
+        events.extend([
+            denied(next, 14).with_program(0x8000),
+            summarised,
+            AuditEvent::lost_by(next + 2, 3, HolderId(14), 0x8000),
+            denied(next + 5, 15).with_program(0x8001),
+        ]);
+        let lines = drain_into(&mut reader, &mut sink, events);
+        let at = |offset: u64| next + offset;
+        assert_eq!(
+            lines,
+            [
+                format!("[ADT ] #{} 14 noright audit", at(0)),
+                format!("[ADT ] #{} prog=greeter", at(0)),
+                format!("[ADT ] #{} 14 noright audit", at(1)),
+                format!("[ADT ] #{} n=5", at(1)),
+                format!("[ADT ] #{} prog=greeter", at(1)),
+                format!("[ADT ] lost first={} missing=3 holder=14", at(2)),
+                format!("[ADT ] lost first={} prog=greeter", at(2)),
+                format!("[ADT ] #{} 15 noright audit", at(5)),
+                format!("[ADT ] #{} prog=32769", at(5)),
+            ]
+        );
+        // A sink with no ledger: numbers, as before.
+        let mut reader = AuditDrain::new();
+        let mut events = install_events(1, 12, 12, b"greeter", 0x8000);
+        events.push(denied(next, 14).with_program(0x8000));
+        let lines = drain_into(&mut reader, &mut NoSink, events);
+        assert_eq!(lines[1], format!("[ADT ] #{next} prog=32768"));
+    }
+
+    /// #594: the drain takes a name only as the ledger does (#561): never one that did not
+    /// arrive whole from the installer, nor a built-in's; and a name of digits alone, which
+    /// would read as a number, is printed as the program's own number.
+    #[test]
+    fn a_name_the_ledger_did_not_learn_is_never_printed() {
+        for (name_actor, name, program) in [
+            (13, &b"greeter"[..], 0x8000u16),
+            (12, b"hello", 0x8001),
+            (12, b"NSH", 0x8002),
+            (12, b"12345", 0x8003),
+        ] {
+            let mut sink = LedgerSink(crate::ledger::LedgerIndex::new());
+            let mut reader = AuditDrain::new();
+            let mut events = install_events(1, 12, name_actor, name, program);
+            let next = events.len() as u64 + 1;
+            events.push(denied(next, 14).with_program(program));
+            events.push(package_refused(next + 1, 9, program));
+            let lines = drain_into(&mut reader, &mut sink, events);
+            assert_eq!(
+                lines[1..],
+                [
+                    format!("[ADT ] #{next} prog={program}"),
+                    format!("[ADT ] #{} 9 nogrant process", next + 1),
+                    format!("[ADT ] #{} package={program}", next + 1),
+                ],
+                "{name:?}"
+            );
+        }
+    }
+
+    /// #594: a refused start of an installed app names the app; a start refused for a grant the
+    /// caller does not hold (no app word), a summarised refusal and any other record do not.
+    #[test]
+    fn a_refused_package_start_names_the_app() {
+        let mut sink = LedgerSink(crate::ledger::LedgerIndex::new());
+        let mut reader = AuditDrain::new();
+        let mut events = install_events(1, 12, 12, b"netcheck", 0x8001);
+        let next = events.len() as u64 + 1;
+        let mut plain = package_refused(next + 1, 9, 0);
+        plain.handle = 0;
+        let mut repeated = package_refused(next + 2, 9, 0x8001).with_count(3);
+        repeated.flags = AUDIT_FLAG_REPEATS;
+        let mut other = denied(next + 3, 9);
+        other.handle = package_refused(0, 9, 0x8001).handle;
+        events.extend([package_refused(next, 9, 0x8001), plain, repeated, other]);
+        let lines = drain_into(&mut reader, &mut sink, events);
+        assert_eq!(
+            lines,
+            [
+                format!("[ADT ] #{next} 9 nogrant process"),
+                format!("[ADT ] #{next} package=netcheck"),
+                format!("[ADT ] #{} 9 nogrant process", next + 1),
+                format!("[ADT ] #{} 9 nogrant process", next + 2),
+                format!("[ADT ] #{} n=3", next + 2),
+                format!("[ADT ] #{} 9 noright audit", next + 3),
+            ]
+        );
+        // Without the ledger's names: the number.
+        let mut reader = AuditDrain::resume(next, 0);
+        let lines = drain_into(
+            &mut reader,
+            &mut NoSink,
+            vec![package_refused(next, 9, 0x8001)],
+        );
+        assert_eq!(lines[1], format!("[ADT ] #{next} package=32769"));
     }
 
     /// #561: an install prints its program, allowed grants and hash prefix, then its name.
