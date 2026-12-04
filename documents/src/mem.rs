@@ -274,8 +274,19 @@ impl Store for MemStore {
         Ok(())
     }
 
-    fn release_picked(&mut self, file: &PickedFile) -> Result<(), Error> {
-        self.verified(file)?.released = true;
+    /// As `runtime::picker::release`: a handle in `in_use` is refused, and either rights a
+    /// pick mints are accepted, whatever `file.writable` says.
+    fn release_picked(&mut self, file: &PickedFile, in_use: &[u64]) -> Result<(), Error> {
+        self.armed(Op::Picked)?;
+        if in_use.contains(&file.handle) {
+            return Err(Error::Failed(STATUS_EACCES));
+        }
+        let picked = self
+            .picked
+            .iter_mut()
+            .find(|p| p.handle == file.handle && !p.revoked && !p.released)
+            .ok_or(Error::Failed(STATUS_EACCES))?;
+        picked.released = true;
         Ok(())
     }
 }

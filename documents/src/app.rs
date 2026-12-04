@@ -151,6 +151,8 @@ pub enum Awaiting {
 struct Pending {
     name: Name,
     loaded: Loaded,
+    /// The file's capability, released if it is never shown (#572 N4).
+    file: PickedFile,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -203,6 +205,10 @@ pub struct App {
     serials: PickSerials,
     /// A picked file waiting behind the unsaved-changes prompt.
     pending: Option<Box<Pending>>,
+    /// The file from elsewhere last shown in the editor (#572 L1): its capability is in use.
+    shown_elsewhere: Option<PickedFile>,
+    /// The handle of the file handed over at start (#459), in use.
+    handed: Option<u64>,
 }
 
 impl App {
@@ -235,6 +241,8 @@ impl App {
             request: None,
             serials: PickSerials::new(),
             pending: None,
+            shown_elsewhere: None,
+            handed: None,
         }
     }
 
@@ -628,7 +636,7 @@ impl App {
             })
         );
         if !behind_prompt && !behind_copy {
-            self.pending = None;
+            self.drop_pending(store);
         }
     }
 
@@ -638,7 +646,7 @@ impl App {
             After::New => self.create_untitled(store),
             After::Close => {
                 // A pick still open is abandoned: its answer arrives after the app is gone.
-                self.drop_wait();
+                self.drop_wait(store);
                 self.exit = true;
             }
             After::OpenPicked => {
@@ -799,19 +807,27 @@ impl App {
     /// Forgets the pick asked for and the picked file waiting behind a prompt. An answer that
     /// still comes is ignored ([`Self::picked`] takes only the one quoting the serial waited
     /// on, and none is waited on now).
-    fn drop_wait(&mut self) {
+    fn drop_wait(&mut self, store: &mut dyn Store) {
         self.awaiting = None;
         self.request = None;
         self.serials.abandon();
-        self.pending = None;
+        self.drop_pending(store);
+    }
+
+    /// Forgets the picked file waiting behind a prompt, releasing its capability (#572 N4):
+    /// the app will not show it.
+    fn drop_pending(&mut self, store: &mut dyn Store) {
+        if let Some(pending) = self.pending.take() {
+            self.release(&pending.file, store);
+        }
     }
 
     /// Esc while a pick is open: stop waiting for it, for a picker that does not answer.
-    pub fn abandon_pick(&mut self) {
+    pub fn abandon_pick(&mut self, store: &mut dyn Store) {
         if self.awaiting.is_none() {
             return;
         }
-        self.drop_wait();
+        self.drop_wait(store);
         self.log("[DOC ] pick abandoned\n".to_string());
         self.set_notice(
             Tone::Info,
@@ -821,6 +837,14 @@ impl App {
 
     /// The compositor refused `PickerOpen` itself (an `Error` event for it). An error quotes no
     /// serial, so it is taken as the refusal of the pick waited on, which will not be answered.
+    /// That is sound even when the error is in fact for an earlier, abandoned request (Esc, then
+    /// a new request sent before the compositor read the old one): the compositor answers a
+    /// `PickerOpen` with an error only for what is wrong with the connection or the app's own
+    /// encoding, never for the pick (`UnsupportedFeature` without `FILE_PICKER`, which the app
+    /// never asks without; `InvalidObject` for a connection with no identity; a frame that does
+    /// not decode), and each of those refuses every later request on the connection the same
+    /// way, the one waited on included. The one error that depends on the request,
+    /// `SerialMismatch`, the app's growing serials never draw.
     pub fn pick_refused(&mut self, store: &mut dyn Store) {
         if let Some(awaiting) = self.awaiting.take() {
             self.serials.abandon();
@@ -846,9 +870,23 @@ impl App {
         self.answered(awaiting, outcome, store);
     }
 
+    /// The handles of picked and handed-over files the app uses (#572 L1): never released,
+    /// whatever an answer names.
+    fn in_use(&self) -> Vec<u64> {
+        [
+            self.shown_elsewhere.map(|file| file.handle),
+            self.pending.as_ref().map(|pending| pending.file.handle),
+            self.handed,
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
     /// Drops the capability of a picked file the app does not use.
     fn release(&mut self, file: &PickedFile, store: &mut dyn Store) {
-        if let Err(error) = store.release_picked(file) {
+        let in_use = self.in_use();
+        if let Err(error) = store.release_picked(file, &in_use) {
             self.log(format!(
                 "[DOC ] error op=release-pick status={}\n",
                 status_name(error)
@@ -873,7 +911,7 @@ impl App {
                     Tone::Warning,
                     "The file picker could not hand the file over".to_string(),
                 );
-                self.pending = None;
+                self.drop_pending(store);
                 return;
             }
             PickOutcome::Picked(file) => file,
@@ -894,7 +932,7 @@ impl App {
                     Tone::Warning
                 };
                 self.set_notice(tone, text.to_string());
-                self.pending = None;
+                self.drop_pending(store);
                 return;
             }
         };
@@ -916,6 +954,7 @@ impl App {
             u8::from(file.writable)
         ));
         self.changed = true;
+        self.handed = Some(file.handle);
         self.open_picked(file, store, "open-handed");
     }
 
@@ -927,6 +966,7 @@ impl App {
         let pending = Pending {
             name: Name::new(file.name().as_bytes()),
             loaded,
+            file: *file,
         };
         if self.prompt.is_some() {
             // Only the close control asks while a pick is open; its question comes first.
@@ -946,7 +986,7 @@ impl App {
 
     /// Puts a picked file in the editor.
     fn show_picked(&mut self, pending: Pending) {
-        let Pending { name, loaded } = pending;
+        let Pending { name, loaded, file } = pending;
         self.rename = None;
         if let Err(_refused) = self.editor.set_text(&loaded.text) {
             // `load_picked` fits the text to the editor's limits.
@@ -954,6 +994,7 @@ impl App {
             return;
         }
         self.view = new_view();
+        self.shown_elsewhere = Some(file);
         self.open = Some(OpenFile {
             name,
             read_only: loaded.read_only,
@@ -976,11 +1017,11 @@ impl App {
     /// file stays dirty until Save writes it to Documents.
     fn copy_to(&mut self, file: &PickedFile, then: Option<After>, store: &mut dyn Store) {
         let Some(open) = self.open else {
-            self.pending = None;
+            self.drop_pending(store);
             return;
         };
         if let Err(error) = store.write_picked(file, self.editor.bytes()) {
-            self.pending = None;
+            self.drop_pending(store);
             // The store tries to leave the file empty; if it could not, part of the text
             // stays staged, and the store's next commit (anyone's) makes it durable.
             let what = format!(
@@ -1006,7 +1047,7 @@ impl App {
         }
         match then {
             Some(after) if self.prompt.is_none() => self.then(after, store),
-            _ => self.pending = None,
+            _ => self.drop_pending(store),
         }
     }
 
@@ -1175,7 +1216,7 @@ impl App {
         }
         if self.awaiting.is_some() {
             match usage.0 {
-                USAGE_ESCAPE if !repeat => self.abandon_pick(),
+                USAGE_ESCAPE if !repeat => self.abandon_pick(store),
                 _ if !repeat => {
                     self.waiting_on_picker();
                 }

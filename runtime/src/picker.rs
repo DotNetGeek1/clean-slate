@@ -104,14 +104,38 @@ impl PickSerials {
     }
 }
 
-/// Drops the capability a pick minted for an answer the app does not take (#572), after
-/// checking with [`verified_file`] that `picked.handle` is a picked file's capability in the
-/// app's own table: a handle number that is not, which only a wrong answer could carry, is
-/// left alone, so no answer can make the app drop another of its capabilities. `EACCES` when
-/// the handle is not a picked file's; the kernel's status when the drop is refused.
-pub fn release<S: Syscalls>(sys: &mut S, picked: &PickedFile) -> Result<(), Error> {
+/// Drops the capability a pick minted for an answer the app does not take (#572).
+///
+/// The handle number in an answer is only the picker's word, so before dropping it this
+/// checks two things. It must not be one of `in_use`: the handles of picked or handed-over
+/// files the app holds and uses (a file opened from elsewhere, one waiting behind a prompt, the
+/// file handed over at start). And the app's own table must hold, at that handle, what a pick
+/// mints: a delegated persistent-object capability with `READ` or `READ | WRITE` and nothing
+/// else (no `DIRECTORY`, no `DELEGATE`), whichever `picked.writable` claims, so a capability
+/// minted for a save is released even when the answer calls it read only. A handle that fails
+/// either check is left alone: no answer can make the app drop its directory grants or a file
+/// it named in use. What remains is a picked-file capability the app holds but did not name
+/// in use; such a capability serves the app nothing. `EACCES` when a check fails; the kernel's
+/// status when the drop is refused.
+pub fn release<S: Syscalls>(sys: &mut S, picked: &PickedFile, in_use: &[u64]) -> Result<(), Error> {
     use clean_slate_capability::syscall_abi::{CAP_REVOKE_OP_DROP, SYSCALL_NR_CAP_REVOKE};
-    verified_file(sys, picked)?;
+    use clean_slate_capability::{ResourceClass, Rights};
+    use clean_slate_native_abi::status::STATUS_EACCES;
+    if in_use.contains(&picked.handle) {
+        return Err(Error::Failed(STATUS_EACCES));
+    }
+    let read = u64::from(Rights::READ.bits());
+    let read_write = u64::from(Rights::READ.union(Rights::WRITE).bits());
+    let releasable = matches!(
+        listed(sys, picked.handle)?,
+        Some([class, rights, depth])
+            if class == u64::from(ResourceClass::PersistentObject.as_u8())
+                && (rights == read || rights == read_write)
+                && depth >= 1
+    );
+    if !releasable {
+        return Err(Error::Failed(STATUS_EACCES));
+    }
     sys.call(
         SYSCALL_NR_CAP_REVOKE,
         [CAP_REVOKE_OP_DROP, picked.handle, 0, 0, 0, 0],
@@ -146,14 +170,32 @@ const fn file(picked: &PickedFile) -> Object {
 /// object, so every request through the returned object reaches `picked.object` or is
 /// refused. `EACCES` when the handle is not such a capability.
 pub fn verified_file<S: Syscalls>(sys: &mut S, picked: &PickedFile) -> Result<Object, Error> {
-    use clean_slate_capability::{syscall_abi::SYSCALL_NR_CAP_DELEGATE, ResourceClass, Rights};
-    use clean_slate_native_abi::picker::CAPABILITY_LIST_OP;
+    use clean_slate_capability::{ResourceClass, Rights};
     use clean_slate_native_abi::status::STATUS_EACCES;
     let wanted = if picked.writable {
         Rights::READ.union(Rights::WRITE)
     } else {
         Rights::READ
     };
+    let ok = matches!(
+        listed(sys, picked.handle)?,
+        Some([class, rights, depth])
+            if class == u64::from(ResourceClass::PersistentObject.as_u8())
+                && rights == u64::from(wanted.bits())
+                && depth >= 1
+    );
+    if ok {
+        Ok(file(picked))
+    } else {
+        Err(Error::Failed(STATUS_EACCES))
+    }
+}
+
+/// The app's own capability table's `(class, rights, depth)` for `handle`, from the kernel's
+/// listing (syscall 10 `CAPABILITY_LIST_OP`); `None` when the table holds no such handle.
+fn listed<S: Syscalls>(sys: &mut S, handle: u64) -> Result<Option<[u64; 3]>, Error> {
+    use clean_slate_capability::syscall_abi::SYSCALL_NR_CAP_DELEGATE;
+    use clean_slate_native_abi::picker::CAPABILITY_LIST_OP;
     let mut cursor = 0u64;
     loop {
         let mut listing = [0u64; 4];
@@ -169,21 +211,13 @@ pub fn verified_file<S: Syscalls>(sys: &mut S, picked: &PickedFile) -> Result<Ob
             ],
         )?;
         if next == 0 || next <= cursor {
-            return Err(Error::Failed(STATUS_EACCES));
+            return Ok(None);
         }
         cursor = next;
-        let [handle, class, rights, depth] = listing;
-        if handle != picked.handle {
-            continue;
+        let [listed, class, rights, depth] = listing;
+        if listed == handle {
+            return Ok(Some([class, rights, depth]));
         }
-        let ok = class == u64::from(ResourceClass::PersistentObject.as_u8())
-            && rights == u64::from(wanted.bits())
-            && depth >= 1;
-        return if ok {
-            Ok(file(picked))
-        } else {
-            Err(Error::Failed(STATUS_EACCES))
-        };
     }
 }
 
@@ -458,19 +492,37 @@ mod tests {
         use clean_slate_capability::{ResourceClass, Rights};
         let object = u64::from(ResourceClass::PersistentObject.as_u8());
         let read = u64::from(Rights::READ.bits());
+        let read_write = u64::from(Rights::READ.union(Rights::WRITE).bits());
         let directory = u64::from(Rights::READ.union(Rights::DIRECTORY).bits());
+        let delegate = u64::from(Rights::READ.union(Rights::DELEGATE).bits());
         let mut table = Table(vec![
             [0x0001_0001, object, directory, 0],
             [0x0002_0001, object, read, 1],
+            // A file the app has open from elsewhere, and a save pick's capability.
+            [0x0003_0001, object, read, 1],
+            [0x0004_0001, object, read_write, 1],
+            [0x0005_0001, object, delegate, 1],
         ]);
         let file = |handle| PickedFile::new(handle, (1 << 63) + 9, false, b"a.txt").unwrap();
-        assert_eq!(release(&mut table, &file(0x0002_0001)), Ok(()));
+        let in_use = [0x0003_0001];
+        assert_eq!(release(&mut table, &file(0x0002_0001), &in_use), Ok(()));
         assert!(table.dropped(0x0002_0001));
-        assert_eq!(
-            release(&mut table, &file(0x0001_0001)),
-            Err(Error::Failed(clean_slate_native_abi::status::STATUS_EACCES))
-        );
+        let refused = Err(Error::Failed(clean_slate_native_abi::status::STATUS_EACCES));
+        // #572 L-1: an answer naming the file the app is using leaves it alone.
+        assert_eq!(release(&mut table, &file(0x0003_0001), &in_use), refused);
+        assert!(!table.dropped(0x0003_0001), "the file in use stays");
+        // #572 L-2: a save pick's capability is released though the answer says read only.
+        assert_eq!(release(&mut table, &file(0x0004_0001), &in_use), Ok(()));
+        assert!(table.dropped(0x0004_0001));
+        for kept in [0x0001_0001, 0x0005_0001, 0x0009_0001] {
+            assert_eq!(
+                release(&mut table, &file(kept), &in_use),
+                refused,
+                "{kept:#x}"
+            );
+        }
         assert!(!table.dropped(0x0001_0001), "the app's own directory stays");
+        assert!(!table.dropped(0x0005_0001), "a delegable capability stays");
     }
 
     /// Lists `caps` (handle, class, rights, depth) as the kernel's capability listing does,

@@ -179,7 +179,15 @@ fn a_revoked_or_wrong_handle_is_refused() {
 #[test]
 fn a_released_pick_is_dropped_and_nothing_else_is() {
     let mut store = store();
-    store.release_picked(&saved()).unwrap();
+    // #572 L1: a handle the app names in use is never dropped.
+    assert_eq!(
+        store.release_picked(&opened(), &[OPENED]),
+        Err(Error::Failed(STATUS_EACCES))
+    );
+    assert!(store.sys().dropped.is_empty());
+    // #572 L2: a save pick's capability is dropped though the answer calls it read only.
+    let claimed = PickedFile::new(SAVED, SAVED_ID, false, b"copy.txt").unwrap();
+    store.release_picked(&claimed, &[OPENED]).unwrap();
     assert_eq!(store.sys().dropped, [SAVED]);
     assert_eq!(
         store.write_picked(&saved(), b"x"),
@@ -188,7 +196,7 @@ fn a_released_pick_is_dropped_and_nothing_else_is() {
     );
     let docs = PickedFile::new(DOCS, OPENED_ID, false, b"a.txt").unwrap();
     assert_eq!(
-        store.release_picked(&docs),
+        store.release_picked(&docs, &[]),
         Err(Error::Failed(STATUS_EACCES))
     );
     assert_eq!(store.sys().dropped, [SAVED], "the folder's handle stays");

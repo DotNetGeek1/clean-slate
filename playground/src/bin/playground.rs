@@ -200,7 +200,13 @@ fn run(boot: &PlaygroundBootstrap, session: &mut Session, tier: QualityTier) {
                         ),
                     );
                 } else if let clean_slate_runtime::picker::PickOutcome::Picked(file) = picked {
-                    let _ = clean_slate_runtime::picker::release(&mut Kernel, &file);
+                    // The playground uses each picked file once, at once, so no handle it
+                    // holds is in use.
+                    if let Err(error) =
+                        clean_slate_runtime::picker::release(&mut Kernel, &file, &[])
+                    {
+                        console(boot, &clean_slate_playground::pick::release_failed(error));
+                    }
                 }
             }
             if !session.is_running() {

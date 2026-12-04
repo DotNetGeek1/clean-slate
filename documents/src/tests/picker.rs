@@ -943,6 +943,11 @@ fn an_answer_is_taken_once_and_only_for_a_serial_the_app_named() {
     );
     assert!(store.released(&stray));
     assert_eq!(session.app().awaiting(), Some(Awaiting::Open));
+    assert_eq!(
+        session.app().open_file().map(|o| o.name),
+        Some(name("notes")),
+        "the stray answer opened nothing"
+    );
     let file = store.pick("file", b"file\n", false);
     session.handle(
         &answer(asked, PickOutcome::Picked(file)),
@@ -1259,4 +1264,109 @@ fn a_handed_over_file_that_is_gone_or_revoked_is_not_opened() {
             "{lines:?}"
         );
     }
+}
+
+/// Ctrl+O, then the person picks `name` holding `bytes`; returns the file picked.
+fn open_other_file(
+    session: &mut Session,
+    host: &mut FakeHost,
+    store: &mut MemStore,
+    name: &str,
+    bytes: &[u8],
+) -> PickedFile {
+    host.take();
+    session.handle(&key(USAGE_O, CTRL), host, store);
+    let [(PickMode::Open, serial)] = serials(&host.take())[..] else {
+        panic!("one open asked for");
+    };
+    let file = store.pick(name, bytes, false);
+    session.handle(&answer(serial, PickOutcome::Picked(file)), host, store);
+    file
+}
+
+/// #572 L1: a late answer naming the handle of a file the app uses (the file from elsewhere it
+/// is editing, the one handed over at start, the one waiting behind the prompt) releases
+/// nothing.
+#[test]
+fn a_late_answer_never_releases_a_file_in_use() {
+    let mut store = MemStore::new();
+    let (mut session, mut host) = picking(&mut store);
+    let handed = store.pick("handed", b"handed\n", false);
+    session.app_mut().open_handed(&handed, &mut store);
+    let letter = open_other_file(&mut session, &mut host, &mut store, "letter", LETTER);
+    assert_eq!(session.app().editor().text(), "Dear Sam,\n");
+    session.handle(&text("x"), &mut host, &mut store);
+    // A second file waits behind the question about the changed letter.
+    let waiting = open_other_file(&mut session, &mut host, &mut store, "waiting", b"w\n");
+    assert!(session.app().has_pending());
+    session.app_mut().take_lines();
+    for used in [letter, handed, waiting] {
+        session.handle(
+            &answer(Serial(1), PickOutcome::Picked(used)),
+            &mut host,
+            &mut store,
+        );
+        assert!(!store.released(&used), "{used:?}");
+    }
+    assert!(has_line(
+        &session.app_mut().take_lines(),
+        "[DOC ] error op=release-pick status=access-denied\n"
+    ));
+    assert_eq!(session.app().editor().text(), "xDear Sam,\n");
+    assert!(session.app().has_pending());
+}
+
+/// #572 L2: the answer to a Save copy says read only, but the kernel minted a writable
+/// capability: it is released all the same.
+#[test]
+fn a_wrong_kind_answer_is_released_whatever_it_claims() {
+    let mut store = MemStore::with(&[("notes", b"n\n")]);
+    let (mut session, mut host) = picking(&mut store);
+    session.app_mut().open(name("notes"), &mut store);
+    session.handle(&key(USAGE_S, CTRL | SHIFT), &mut host, &mut store);
+    let minted = store.pick("copy", b"", true);
+    let claimed = PickedFile::new(minted.handle, minted.object, false, b"copy").unwrap();
+    session.handle(&picked(&session, claimed), &mut host, &mut store);
+    assert!(store.released(&minted));
+    assert_eq!(
+        store.picked_bytes(&minted),
+        Some(&b""[..]),
+        "nothing written"
+    );
+    assert_eq!(session.app().awaiting(), None);
+}
+
+/// #572 N4: a picked file dropped while it waits (Cancel on its question, or Esc on the copy
+/// that question asked for) is released, not left in the app's table.
+#[test]
+fn a_dropped_waiting_file_is_released() {
+    let mut store = MemStore::with(&[("notes", b"n\n")]);
+    let (mut session, mut host) = picking(&mut store);
+    session.app_mut().open(name("notes"), &mut store);
+    session.handle(&text("x"), &mut host, &mut store);
+    let first = open_other_file(&mut session, &mut host, &mut store, "first", LETTER);
+    assert!(session.app().has_pending());
+    session.handle(&key(USAGE_ESCAPE, 0), &mut host, &mut store);
+    assert!(!session.app().has_pending());
+    assert!(store.released(&first));
+    // A file from elsewhere, changed; a second one waits behind Save copy, which Esc abandons.
+    let mut store = MemStore::new();
+    let (mut session, mut host) = picking(&mut store);
+    let letter = open_other_file(&mut session, &mut host, &mut store, "letter", LETTER);
+    session.handle(&text("y"), &mut host, &mut store);
+    let second = open_other_file(&mut session, &mut host, &mut store, "second", b"s\n");
+    assert!(matches!(
+        session.app().prompt(),
+        Some(Prompt::UnsavedElsewhere { .. })
+    ));
+    session.app_mut().answer(0, &mut store);
+    assert!(matches!(
+        session.app().awaiting(),
+        Some(Awaiting::Copy { .. })
+    ));
+    assert!(session.app().has_pending());
+    session.handle(&key(USAGE_ESCAPE, 0), &mut host, &mut store);
+    assert!(!session.app().has_pending());
+    assert!(store.released(&second));
+    assert!(!store.released(&letter), "the file shown stays");
 }
