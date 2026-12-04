@@ -591,6 +591,7 @@ impl LoaderQueue {
     /// #578: `caller`'s place ends by `deadline_ns` at the latest; its deadline now, if it holds
     /// one. A place only ever ends sooner, so the places behind it stay as far apart as
     /// [`Self::turn`] put them.
+    #[cfg(clean_slate_native_spawn)]
     pub(crate) fn end_place_by(&mut self, caller: u64, deadline_ns: u64) -> Option<u64> {
         let index = self.position(caller)?;
         let waiter = &mut self.waiting[index];

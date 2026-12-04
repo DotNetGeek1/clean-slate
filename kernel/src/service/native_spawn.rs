@@ -473,14 +473,9 @@ pub(crate) struct Ticket<W, R> {
     pub(crate) line_deadline: Option<u64>,
     /// #578 review round 3 (N2): when the loader freed with it first in line and its turn was
     /// kept for it. Its load must end by then and a load's time, whenever its caller takes it.
+    #[cfg(clean_slate_native_spawn)]
     pub(crate) kept_at: Option<u64>,
     pub(crate) request: Option<R>,
-}
-
-impl<W: Copy, R> Ticket<W, R> {
-    pub(crate) fn row(&self) -> u64 {
-        self.row
-    }
 }
 
 /// The kernel's queued starts (#578): one per caller at most, [`MAX_TICKETS`] pending in all.
@@ -534,6 +529,7 @@ impl<W: Copy, R> TicketTable<W, R> {
             state: TicketState::Pending,
             wake: None,
             line_deadline: None,
+            #[cfg(clean_slate_native_spawn)]
             kept_at: None,
             request: None,
         });
