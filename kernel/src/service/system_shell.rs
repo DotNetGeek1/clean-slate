@@ -85,6 +85,7 @@ impl LinuxGrants {
                 | Grant::ConsoleFrontEnd
                 | Grant::LauncherClient
                 | Grant::LauncherPower
+                | Grant::LauncherStartWith
                 | Grant::NativeNetworkClient
                 | Grant::NetworkStats
                 | Grant::NativeSpawn

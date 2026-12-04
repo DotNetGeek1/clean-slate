@@ -89,10 +89,9 @@ pub(crate) fn is_hand_over_rights(rights: Rights) -> bool {
 }
 
 /// Whether the row `target` takes a hand-over: Documents (#460 opens a file it did not list),
-/// the only app whose launch reads one.
-pub(crate) const fn accepts_hand_over(target: ServiceId) -> bool {
-    target.0 == clean_slate_service_fixtures::DOCUMENTS_SERVICE_ID.0
-}
+/// the only app whose launch reads one. #600: the one rule, shared with init, which answers a
+/// `START_WITH` of any other row with one uniform refusal.
+pub(crate) use clean_slate_service_fixtures::manifest::accepts_hand_over;
 
 /// Why a stage was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

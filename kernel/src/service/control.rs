@@ -1888,16 +1888,24 @@ impl InstanceGrantAuthority for KernelInstanceGrants {
     /// Init serves the launcher port from boot on and never restarts, so there is no live
     /// instance to look up.
     #[cfg(clean_slate_desktop)]
-    fn grant_launcher_client(&mut self, pid: u64, power: bool) -> Result<(), &'static str> {
+    fn grant_launcher_client(
+        &mut self,
+        pid: u64,
+        role: super::grants::LauncherRole,
+    ) -> Result<(), &'static str> {
+        use super::grants::LauncherRole;
         use crate::capability::launcher::{
             grant_launcher_port, LAUNCHER_CLIENT_RIGHTS, LAUNCHER_POWER_CLIENT_RIGHTS,
+            LAUNCHER_START_WITH_RIGHTS,
         };
         use clean_slate_capability::HolderId;
 
-        let (rights, label) = if power {
-            (LAUNCHER_POWER_CLIENT_RIGHTS, "connect|launch_power")
-        } else {
-            (LAUNCHER_CLIENT_RIGHTS, "connect")
+        // `connect` is the full client right (list and start) as it always was; #600's
+        // `START_WITH`-only right is `start_with`.
+        let (rights, label) = match role {
+            LauncherRole::Power => (LAUNCHER_POWER_CLIENT_RIGHTS, "connect|launch_power"),
+            LauncherRole::Client => (LAUNCHER_CLIENT_RIGHTS, "connect"),
+            LauncherRole::StartWith => (LAUNCHER_START_WITH_RIGHTS, "start_with"),
         };
         grant_launcher_port(HolderId(pid), rights)
             .map_err(|_| self.grant_failed(pid, "launcher client", "capability refused"))?;
@@ -1908,7 +1916,11 @@ impl InstanceGrantAuthority for KernelInstanceGrants {
     }
 
     #[cfg(not(clean_slate_desktop))]
-    fn grant_launcher_client(&mut self, pid: u64, _power: bool) -> Result<(), &'static str> {
+    fn grant_launcher_client(
+        &mut self,
+        pid: u64,
+        _role: super::grants::LauncherRole,
+    ) -> Result<(), &'static str> {
         Err(self.grant_failed(pid, "launcher client", DESKTOP_NOT_COMPILED))
     }
 
@@ -2058,7 +2070,9 @@ const fn rollback_failure_message(grant: Grant) -> &'static str {
         | Grant::ConsoleClient
         | Grant::ConsoleSession
         | Grant::ConsoleFrontEnd => "console grant rollback teardown failed",
-        Grant::LauncherClient | Grant::LauncherPower => "launcher grant rollback teardown failed",
+        Grant::LauncherClient | Grant::LauncherPower | Grant::LauncherStartWith => {
+            "launcher grant rollback teardown failed"
+        }
         Grant::NativeNetworkClient | Grant::NetworkStats => {
             "network client grant rollback teardown failed"
         }
@@ -2134,6 +2148,30 @@ pub(crate) fn with_service_lifecycle_controller<R>(
 /// observer, which touches only that self-test's state.
 static HELD: HeldCount =
     HeldCount::new("lifecycle controller taken again inside a controller method (#521)");
+
+/// #596: host tests of paths that read which pid is a row's live instance: declares `service`
+/// in this thread's controller if it is not yet, and makes `pid` its live instance (or none).
+#[cfg(test)]
+pub(crate) fn set_live_pid_for_tests(service: ServiceId, pid: Option<u64>) {
+    let controller = unsafe { service_lifecycle_controller_mut() };
+    if controller.find_service(service).is_none() {
+        controller
+            .declare_service(service)
+            .expect("test service declared");
+    }
+    let record = controller
+        .services
+        .iter_mut()
+        .find(|entry| entry.service == service)
+        .expect("declared");
+    record.live = pid.map(|pid| LiveServiceInstance {
+        pid,
+        tid: pid,
+        domain_id: pid,
+        generation: InstanceGeneration(1),
+        scheduler_slot: 0,
+    });
+}
 
 /// What a controller method that calls out holds while it runs (#521), for other modules' host
 /// tests of paths a controller method reaches.

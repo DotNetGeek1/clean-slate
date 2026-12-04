@@ -569,7 +569,7 @@ pub fn format_audit_line(event: &AuditEvent, f: &mut impl core::fmt::Write) -> c
     if event.requested.bits() == 0 {
         f.write_str("none")?;
     } else {
-        event.requested.write_names(f)?;
+        event.requested.write_names_for(event.class, f)?;
     }
     f.write_str(" outcome=")?;
     f.write_str(event.outcome.error_name())?;

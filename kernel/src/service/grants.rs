@@ -59,9 +59,9 @@ pub(crate) trait InstanceGrantAuthority {
         pid: u64,
         role: ConsoleClientRole,
     ) -> Result<(), &'static str>;
-    /// `LAUNCH_CONNECT` on init's launcher port (#237), with `LAUNCH_POWER` when `power` (the
-    /// row also holds `Grant::LauncherPower`, #375).
-    fn grant_launcher_client(&mut self, pid: u64, power: bool) -> Result<(), &'static str>;
+    /// `LAUNCH_CONNECT` on init's launcher port (#237), with the rights of `role`
+    /// ([`LauncherRole`]).
+    fn grant_launcher_client(&mut self, pid: u64, role: LauncherRole) -> Result<(), &'static str>;
     /// The network client entitlement and, when a network instance is live, a client
     /// capability bound to it; the instance is attributed to its row for the per-app network
     /// policy (#353). With `stats` (the row also holds `Grant::NetworkStats`, #378) both carry
@@ -74,6 +74,17 @@ pub(crate) trait InstanceGrantAuthority {
     fn grant_ledger_service(&mut self, pid: u64) -> Result<(), &'static str>;
     /// #410: `LEDGER_READ` on the privacy-ledger port.
     fn grant_ledger_reader(&mut self, pid: u64) -> Result<(), &'static str>;
+}
+
+/// Which launcher port client a row is (#237, #375, #600).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LauncherRole {
+    /// `Grant::LauncherClient`: `LAUNCH_CONNECT | LAUNCH_START`, list and start.
+    Client,
+    /// `Grant::LauncherClient` with `Grant::LauncherPower`: that and `LAUNCH_POWER`.
+    Power,
+    /// `Grant::LauncherStartWith`: `LAUNCH_CONNECT` alone, `START_WITH` only.
+    StartWith,
 }
 
 /// Which console port client a row is (#310, #311).
@@ -155,6 +166,7 @@ pub(crate) fn apply_bootstrap_grants<A: BootstrapGrantAuthority>(
             | Grant::ConsoleFrontEnd
             | Grant::LauncherClient
             | Grant::LauncherPower
+            | Grant::LauncherStartWith
             | Grant::NativeNetworkClient
             | Grant::NetworkStats
             | Grant::SystemObserver => {}
@@ -204,11 +216,15 @@ pub(crate) fn apply_instance_grants<A: InstanceGrantAuthority>(
             Grant::ConsoleFrontEnd => {
                 authority.grant_console_client(pid, ConsoleClientRole::FrontEnd)
             }
-            Grant::LauncherClient => {
-                authority.grant_launcher_client(pid, grants.contains(&Grant::LauncherPower))
+            Grant::LauncherClient if grants.contains(&Grant::LauncherPower) => {
+                authority.grant_launcher_client(pid, LauncherRole::Power)
             }
+            Grant::LauncherClient => authority.grant_launcher_client(pid, LauncherRole::Client),
             // Carried by the `LauncherClient` grant, which manifest validation puts first.
             Grant::LauncherPower => Ok(()),
+            Grant::LauncherStartWith => {
+                authority.grant_launcher_client(pid, LauncherRole::StartWith)
+            }
             Grant::NativeNetworkClient => {
                 authority.grant_native_network_client(pid, grants.contains(&Grant::NetworkStats))
             }
@@ -264,7 +280,7 @@ mod tests {
         GraphicsRole(u64, GraphicsRole),
         ConsoleService(u64),
         ConsoleClient(u64, ConsoleClientRole),
-        LauncherClient(u64, bool),
+        LauncherClient(u64, LauncherRole),
         NativeNetworkClient(u64, bool),
         SystemObserver(u64),
         LedgerNames(u64),
@@ -372,9 +388,16 @@ mod tests {
             self.outcome(role.grant())
         }
 
-        fn grant_launcher_client(&mut self, pid: u64, power: bool) -> Result<(), &'static str> {
-            self.calls.push(Call::LauncherClient(pid, power));
-            self.outcome(Grant::LauncherClient)
+        fn grant_launcher_client(
+            &mut self,
+            pid: u64,
+            role: LauncherRole,
+        ) -> Result<(), &'static str> {
+            self.calls.push(Call::LauncherClient(pid, role));
+            self.outcome(match role {
+                LauncherRole::StartWith => Grant::LauncherStartWith,
+                LauncherRole::Client | LauncherRole::Power => Grant::LauncherClient,
+            })
         }
 
         fn grant_native_network_client(
@@ -584,7 +607,7 @@ mod tests {
             calls(DESKTOP_SHELL_SERVICE_ID),
             [
                 Call::GraphicsRole(7, GraphicsRole::Shell),
-                Call::LauncherClient(7, true)
+                Call::LauncherClient(7, LauncherRole::Power)
             ]
         );
         assert_eq!(
@@ -678,17 +701,47 @@ mod tests {
     }
 
     /// #375: `LauncherPower` adds no call of its own; it rides on the launcher client grant.
+    /// #600: `LauncherStartWith` is a launcher grant of its own, with the narrow role.
     #[test]
     fn launcher_power_rides_on_the_launcher_client_grant() {
         let mut recorder = Recorder::default();
         apply_both(&[Grant::LauncherClient], &mut recorder);
-        assert_eq!(recorder.calls, [Call::LauncherClient(7, false)]);
+        assert_eq!(
+            recorder.calls,
+            [Call::LauncherClient(7, LauncherRole::Client)]
+        );
         let mut recorder = Recorder::default();
         apply_both(
             &[Grant::LauncherClient, Grant::LauncherPower],
             &mut recorder,
         );
-        assert_eq!(recorder.calls, [Call::LauncherClient(7, true)]);
+        assert_eq!(
+            recorder.calls,
+            [Call::LauncherClient(7, LauncherRole::Power)]
+        );
+        let mut recorder = Recorder::default();
+        apply_both(&[Grant::LauncherStartWith], &mut recorder);
+        assert_eq!(
+            recorder.calls,
+            [Call::LauncherClient(7, LauncherRole::StartWith)]
+        );
+        // The file picker's shipped row asks for the narrow role and no other launcher call.
+        let mut recorder = Recorder::default();
+        apply_both(
+            clean_slate_service_fixtures::manifest::FILE_PICKER_SERVICE_SPEC.grants,
+            &mut recorder,
+        );
+        assert!(recorder
+            .calls
+            .contains(&Call::LauncherClient(7, LauncherRole::StartWith)));
+        assert_eq!(
+            recorder
+                .calls
+                .iter()
+                .filter(|call| matches!(call, Call::LauncherClient(..)))
+                .count(),
+            1
+        );
     }
 
     /// #379: the system observer grant is one instance grant call, after launch.

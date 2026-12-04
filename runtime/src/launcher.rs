@@ -2,7 +2,9 @@
 //! and lists the rows it may start. The wire format is `clean_slate_native_abi::launcher`.
 //!
 //! **Unstable**, behind the `unstable` feature: the launcher port and the rows it starts are the
-//! system manifest's, and only the desktop shell and the native shell hold `LAUNCH_CONNECT`.
+//! system manifest's, and only the desktop shell and the native shells hold `LAUNCH_CONNECT`
+//! with `LAUNCH_START`, which listing and plain starts need. #600: the file picker holds
+//! `LAUNCH_CONNECT` alone, so init answers only its `START_WITH`.
 
 use clean_slate_capability::{ResourceClass, LAUNCHER_PORT_ID};
 use clean_slate_native_abi::launcher::{AppName, LauncherEvent, LauncherRequest, StopAction};
