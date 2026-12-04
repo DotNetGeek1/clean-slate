@@ -348,6 +348,17 @@ fn run_inner() -> Result<(), &'static str> {
     let wall_reading = crate::time::wall::capture_firmware_time();
 
     let mut memory_map = unsafe { ::uefi::boot::exit_boot_services(None) };
+    // #609: from here until `start_scheduler` hands the CPU to the first thread, interrupts must
+    // stay off. The firmware's IDT is still loaded until `install_interrupt_handlers` below, the
+    // timer and the device vectors are not programmed yet, and the scheduler's methods are
+    // counted in hooks kernels on the assumption that nothing interrupts them during boot.
+    // Neither UEFI nor `exit_boot_services` promises IF=0, so the kernel clears it itself.
+    // Nothing before `start_scheduler` relies on the firmware having left them on: kernel
+    // threads enable them when they start, user threads enter with IF set in their entry frame,
+    // and the self-tests that wait for an interrupt during boot use `sti; hlt` after the
+    // kernel's own IDT is installed.
+    #[cfg(not(test))]
+    crate::arch::x86_64::cpu::disable_interrupts();
     memory_map.sort();
     serial_write_line("[BOOT] UEFI memory map acquired");
     serial_write_line("[BOOT] ExitBootServices OK");

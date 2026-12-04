@@ -172,7 +172,7 @@ pub(crate) fn without_interrupts<T>(f: impl FnOnce() -> T) -> T {
     result
 }
 
-fn interrupts_enabled() -> bool {
+pub(crate) fn interrupts_enabled() -> bool {
     bit(read_rflags(), RFLAGS_INTERRUPT_ENABLE_BIT as u32) != 0
 }
 

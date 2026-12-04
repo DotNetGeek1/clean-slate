@@ -908,8 +908,12 @@ pub(crate) fn register_spawned_process_checked(
             exit_status: None,
             execution_personality: ExecutionPersonality::Native,
         };
-        if let Err(message) = unsafe { process_registry_mut().insert(process) } {
-            return RegisterOutcome::InsertFailed(message);
+        if let Err(rejected) = unsafe { process_registry_mut().insert_or_return(process) } {
+            // The refused record comes back with its address space, which is destroyed below
+            // as on a failed precondition, not dropped.
+            let mut process = rejected.process;
+            address_space_slot = process.resource_domain.take_address_space();
+            return RegisterOutcome::InsertFailed(rejected.reason);
         }
         if let Err(message) = unsafe {
             scheduler_mut().configure_thread(
@@ -956,7 +960,10 @@ pub(crate) fn register_spawned_process_checked(
                 Err(rollback) => Err(rollback),
             }
         }
-        RegisterOutcome::InsertFailed(message) => Err(message),
+        RegisterOutcome::InsertFailed(message) => match address_space_slot.as_ref() {
+            Some(address_space) => discard_address_space(address_space, allocator, message),
+            None => Err(message),
+        },
     }
 }
 
@@ -992,6 +999,36 @@ fn discard_address_space(
         Ok(()) => Err(original_error),
         Err(destroy_error) => Err(destroy_error),
     }
+}
+
+/// Maps the launch or bootstrap page `frame` at `virtual_address`. On a refusal nothing was
+/// mapped and the frame is still the caller's (`map_process_page`), so the address space's
+/// teardown would not free it: it is freed here, and a failure to free it is reported in place
+/// of the refusal.
+#[cfg(any(
+    clean_slate_system_init,
+    clean_slate_native_spawn,
+    clean_slate_userspace_selftest = "m10-storage",
+    clean_slate_userspace_selftest = "m10-net"
+))]
+fn map_page_or_free(
+    address_space: &mut crate::mm::address_space::ProcessAddressSpace,
+    virtual_address: u64,
+    frame: u64,
+    flags: x86_64::structures::paging::PageTableFlags,
+    allocator: &mut PageAllocator,
+) -> Result<(), &'static str> {
+    let Err(message) = crate::mm::address_space::map_process_page(
+        address_space,
+        virtual_address,
+        frame,
+        flags,
+        allocator,
+    ) else {
+        return Ok(());
+    };
+    unsafe { allocator.free_page(frame) }?;
+    Err(message)
 }
 
 /// Create a process address space, run `body`, and destroy it if `body` fails
@@ -1492,7 +1529,6 @@ fn launch_bootstrap_page_image<B: Copy>(
     bootstrap_for: impl FnOnce(u64) -> Result<B, &'static str>,
 ) -> Result<SpawnedServiceInstance, &'static str> {
     use crate::arch::x86_64::context_switch::build_userspace_entry_frame;
-    use crate::mm::address_space::map_process_page;
     use crate::mm::image_loader::map_embedded_segments;
     use crate::mm::image_loader::map_user_stack_pages;
     use crate::mm::paging::zero_page;
@@ -1523,15 +1559,16 @@ fn launch_bootstrap_page_image<B: Copy>(
                 image.segments,
             )?;
             map_user_stack_pages(address_space, allocator, stack_address, image.stack_pages)?;
+            // The page's grants first: a refused one then leaves no frame to free.
+            let bootstrap = bootstrap_for(pid)?;
             let data_frame = allocator
                 .allocate_page()
                 .ok_or("allocator could not provide a bootstrap page")?;
             zero_page(data_frame);
-            let bootstrap = bootstrap_for(pid)?;
             unsafe {
                 ptr::write(phys_to_virt(data_frame) as *mut B, bootstrap);
             }
-            map_process_page(
+            map_page_or_free(
                 address_space,
                 image.bootstrap_address,
                 data_frame,
@@ -2448,7 +2485,6 @@ fn launch_desktop_image(
     context: LaunchContext,
 ) -> Result<SpawnedServiceInstance, &'static str> {
     use crate::arch::x86_64::context_switch::build_userspace_entry_frame;
-    use crate::mm::address_space::map_process_page;
     use crate::mm::image_loader::{map_embedded_segments, map_user_stack_pages};
     use crate::mm::paging::zero_page;
     use crate::mm::phys_to_virt;
@@ -2492,7 +2528,7 @@ fn launch_desktop_image(
                 .ok_or("allocator could not provide a desktop launch page")?;
             zero_page(data_frame);
             unsafe { ptr::write(phys_to_virt(data_frame) as *mut DesktopLaunchPage, page) };
-            map_process_page(
+            map_page_or_free(
                 address_space,
                 DESKTOP_LAUNCH_ADDRESS,
                 data_frame,
@@ -2561,6 +2597,95 @@ mod tests {
             registration_preconditions_ok(1, 4, false, 0, 8),
             Err("supervised launch: scheduler slot was occupied")
         );
+    }
+
+    /// #599 review: an allocator over `pages` leaked pages of host memory, which host tests
+    /// address as physical.
+    #[cfg(clean_slate_desktop)]
+    fn leaked_allocator(pages: usize) -> crate::mm::frame_allocator::PageAllocator {
+        use crate::boot::uefi::normalize_memory_map_boxed;
+        use uefi::mem::memory_map::{MemoryAttribute, MemoryDescriptor, MemoryType};
+        #[repr(align(4096))]
+        struct Page([u8; crate::mm::PAGE_SIZE as usize]);
+        let memory: &'static mut [Page] = std::boxed::Box::leak(
+            (0..pages)
+                .map(|_| Page([0; crate::mm::PAGE_SIZE as usize]))
+                .collect::<std::vec::Vec<_>>()
+                .into_boxed_slice(),
+        );
+        let descriptors = [MemoryDescriptor {
+            ty: MemoryType::CONVENTIONAL,
+            phys_start: memory.as_mut_ptr() as u64,
+            virt_start: 0,
+            page_count: pages as u64,
+            att: MemoryAttribute::empty(),
+        }];
+        let map = normalize_memory_map_boxed(descriptors.iter(), &[]).expect("normalize map");
+        crate::mm::frame_allocator::PageAllocator::new(&map).expect("allocator")
+    }
+
+    /// #599 review: a bare process address space on a fresh zeroed page.
+    #[cfg(clean_slate_desktop)]
+    fn bare_space(
+        allocator: &mut crate::mm::frame_allocator::PageAllocator,
+    ) -> crate::mm::address_space::ProcessAddressSpace {
+        let root = allocator.allocate_page().expect("root page");
+        crate::mm::paging::zero_page(root);
+        crate::mm::address_space::ProcessAddressSpace::new_for_tests(root).expect("space")
+    }
+
+    /// #599 review: a launch page `map_process_page` refuses is freed, not leaked. The refusal
+    /// here is the shared-buffer window, one the host can reach; the host cannot run the
+    /// page-table write itself (it toggles CR0.WP), where a failure leaves the frame the
+    /// caller's in the same way.
+    #[cfg(clean_slate_desktop)]
+    #[test]
+    fn a_refused_launch_page_mapping_frees_its_frame() {
+        let mut allocator = leaked_allocator(4);
+        let mut space = bare_space(&mut allocator);
+        let frame = allocator.allocate_page().expect("launch page");
+        let free = allocator.stats().free_pages;
+        let refused = super::map_page_or_free(
+            &mut space,
+            clean_slate_native_abi::shared_buffer::SHARED_WINDOW_BASE,
+            frame,
+            PageTableFlags::PRESENT | PageTableFlags::NO_EXECUTE | PageTableFlags::USER_ACCESSIBLE,
+            &mut allocator,
+        );
+        assert_eq!(
+            refused,
+            Err("user mapping overlaps the shared-buffer window")
+        );
+        assert_eq!(allocator.stats().free_pages, free + 1);
+    }
+
+    /// #599 review: a registration the registry refuses (a pid it already holds) destroys the
+    /// address space it was handed instead of dropping it.
+    #[cfg(clean_slate_desktop)]
+    #[test]
+    fn a_refused_registry_insert_destroys_the_address_space() {
+        const PID: u64 = 5_991;
+        crate::process::register_test_process(PID);
+        unsafe { *crate::sched::scheduler_mut() = crate::sched::Scheduler::new() };
+        let mut allocator = leaked_allocator(4);
+        let free = allocator.stats().free_pages;
+        let space = bare_space(&mut allocator);
+        assert_eq!(allocator.stats().free_pages, free - 1);
+        let refused = super::register_spawned_process_checked(
+            &mut allocator,
+            space,
+            PID,
+            9_000,
+            crate::sched::Scheduler::user_kernel_stack_top(1),
+            0x1000,
+            0x40_0000,
+            1,
+        );
+        assert_eq!(
+            refused.map(|instance| instance.pid),
+            Err("process id already existed in registry")
+        );
+        assert_eq!(allocator.stats().free_pages, free);
     }
 
     #[test]

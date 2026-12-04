@@ -81,6 +81,7 @@ pub(crate) fn with_capability_space<R>(f: impl FnOnce(&CapabilityTable<MAX_SLOTS
 
 /// Live capability records across all holders.
 #[cfg(any(
+    all(test, clean_slate_desktop),
     feature = "m9-userspace-self-test",
     feature = "m10-port-self-test",
     feature = "m10-shared-buffer-self-test",

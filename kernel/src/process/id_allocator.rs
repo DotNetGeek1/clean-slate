@@ -26,6 +26,12 @@ impl IdAllocator {
         Ok(pid)
     }
 
+    /// The pid the next [`Self::allocate_pid`] returns: every pid allocated after this read is
+    /// at or above it.
+    pub(crate) fn next_pid(&self) -> u64 {
+        self.next_pid
+    }
+
     pub(crate) fn allocate_tid(&mut self) -> Result<u64, &'static str> {
         let tid = self.next_tid;
         self.next_tid = self

@@ -255,6 +255,13 @@ pub(crate) struct ProcessAddressSpace {
 
 #[allow(dead_code)]
 impl ProcessAddressSpace {
+    /// Host tests only: an address space on `root_frame` without the kernel half
+    /// [`create_process_address_space`] clones in, which needs the kernel's root.
+    #[cfg(all(test, clean_slate_desktop))]
+    pub(crate) fn new_for_tests(root_frame: u64) -> Result<Self, &'static str> {
+        Self::new(root_frame)
+    }
+
     fn new(root_frame: u64) -> Result<Self, &'static str> {
         let mut address_space = Self {
             root_frame,

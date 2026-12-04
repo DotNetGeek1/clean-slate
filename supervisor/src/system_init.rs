@@ -60,7 +60,8 @@ use clean_slate_service_lifecycle::{
 
 use crate::control::{LifecycleControl, LifecycleControlError};
 use crate::convergence::{
-    ConvergedSupervisor, ConvergedSupervisorError, LineBuffer, ServiceConvergenceConfig,
+    ConvergedSupervisor, ConvergedSupervisorError, LineBuffer, PriorTerminate, RetiredInstance,
+    ServiceConvergenceConfig,
 };
 use crate::restart_policy::{BoundedRestart, RestartPolicy};
 use crate::runtime::{DiagnosticSink, SupervisorError};
@@ -495,8 +496,8 @@ where
                             "[INIT] service={} not ready in {timeout_ms} ms; stopping it",
                             service.0
                         ));
-                        if self.supervisor.terminate(service).is_err() {
-                            self.give_up(service, "terminate failed");
+                        if let Err(error) = self.supervisor.terminate(service) {
+                            self.give_up_after_terminate(service, error);
                         }
                     }
                 }
@@ -514,8 +515,8 @@ where
                             "[INIT] service={} not done in {timeout_ms} ms; stopping it",
                             service.0
                         ));
-                        if self.supervisor.terminate(service).is_err() {
-                            self.give_up(service, "terminate failed");
+                        if let Err(error) = self.supervisor.terminate(service) {
+                            self.give_up_after_terminate(service, error);
                         }
                     }
                 }
@@ -737,8 +738,8 @@ where
             reason.diagnostic_token(),
             generation.0
         ));
-        if self.supervisor.terminate(service).is_err() {
-            self.give_up(service, "terminate failed");
+        if let Err(error) = self.supervisor.terminate(service) {
+            self.give_up_after_terminate(service, error);
         }
     }
 
@@ -764,6 +765,7 @@ where
                 if let Some(slot) = self.slots[index].as_mut() {
                     slot.progress = Progress::GaveUp;
                 }
+                self.retire(index, PriorTerminate::None);
             }
             return;
         }
@@ -795,6 +797,7 @@ where
                 runtime.attempts()
             ))
         };
+        self.retire(index, PriorTerminate::None);
     }
 
     fn start_eligible(&mut self, now: MonotonicTicks) {
@@ -1138,6 +1141,13 @@ where
             Err(ConvergedSupervisorError::Supervisor(SupervisorError::Control(
                 LifecycleControlError::HandOverRefused,
             ))) => return StartResult::HandOverRefused,
+            // #597: the kernel took the `Start` and a step after it failed. The row is given
+            // up, which terminates that instance, rather than left idle with an instance init
+            // no longer manages.
+            Err(_) if self.supervisor.may_run_instance(slot.spec.id) => {
+                self.give_up(slot.spec.id, "start request failed");
+                return StartResult::Refused;
+            }
             Err(_) => return StartResult::Refused,
         }
         let generation = self
@@ -1279,11 +1289,16 @@ where
         ));
     }
 
-    /// Whether row `index` has an instance a system stop must end.
+    /// Whether row `index` has an instance a system stop must end. #597: a given-up row's
+    /// instance is terminated when it is given up, but one the kernel refused to terminate is
+    /// still stopped here, in its row's place in the order.
     fn stoppable(&self, index: usize) -> bool {
         let Some(slot) = self.slots[index] else {
             return false;
         };
+        if slot.progress == Progress::GaveUp {
+            return self.supervisor.may_run_instance(slot.spec.id);
+        }
         slot.progress == Progress::Started
             && self
                 .supervisor
@@ -1434,13 +1449,29 @@ where
             .registry()
             .query(slot.spec.id)
             .map(|snapshot| snapshot.state);
-        let ended = matches!(
-            state,
-            None | Some(ServiceLifecycleState::Exited)
-                | Some(ServiceLifecycleState::Faulted)
-                | Some(ServiceLifecycleState::Declared)
-        );
+        // #597: a given-up row stopped on evidence its registry may not show (a `Start` the
+        // kernel took whose call then failed) has ended only once that evidence is gone too.
+        let unseen_instance =
+            slot.progress == Progress::GaveUp && self.supervisor.may_run_instance(slot.spec.id);
+        let ended = !unseen_instance
+            && matches!(
+                state,
+                None | Some(ServiceLifecycleState::Exited)
+                    | Some(ServiceLifecycleState::Faulted)
+                    | Some(ServiceLifecycleState::Declared)
+            );
         if !ended {
+            if unseen_instance && stopping.forced {
+                // Init's `Terminate` was refused and no message will end the wait: nothing
+                // more init can do for it.
+                let _ = self.emit(format_args!(
+                    "[INIT] stop {} timeout service={}; left behind",
+                    slot.spec.name(),
+                    slot.spec.id.0
+                ));
+                self.end_current();
+                return true;
+            }
             if stopping.forced || !ticks_reached(now, stopping.deadline) {
                 return false;
             }
@@ -1449,8 +1480,10 @@ where
                 slot.spec.id.0
             ));
             self.force_stop(stopping.index);
-            let still_live =
-                self.supervisor
+            let still_live = (slot.progress == Progress::GaveUp
+                && self.supervisor.may_run_instance(slot.spec.id))
+                || self
+                    .supervisor
                     .registry()
                     .query(slot.spec.id)
                     .is_some_and(|snapshot| {
@@ -1521,6 +1554,16 @@ where
     }
 
     fn give_up(&mut self, service: ServiceId, reason: &str) {
+        self.give_up_after(service, reason, PriorTerminate::None);
+    }
+
+    /// [`Self::give_up`] when init's own `Terminate` of the row's instance failed, the kernel
+    /// having taken or refused it (`prior`): the give-up does not ask the kernel again (#597).
+    fn give_up_after_terminate(&mut self, service: ServiceId, prior: PriorTerminate) {
+        self.give_up_after(service, "terminate failed", prior);
+    }
+
+    fn give_up_after(&mut self, service: ServiceId, reason: &str, prior: PriorTerminate) {
         let Some(index) = self.slot_index(service) else {
             return;
         };
@@ -1532,6 +1575,30 @@ where
             "[INIT] gave up service={}: {reason}",
             service.0
         ));
+        self.retire(index, prior);
+    }
+
+    /// #597: row `index` has just been given up. No restart of it runs again, and an instance
+    /// init has evidence of is terminated, so none outlives a row the launcher reports down,
+    /// unless the kernel refuses the `Terminate` (then a system stop still stops it). Every
+    /// give-up comes through here. The instance's end is read from its messages by the next
+    /// [`Self::handle_messages`] of the row, like any end.
+    fn retire(&mut self, index: usize, prior: PriorTerminate) {
+        let Some(slot) = self.slots[index] else {
+            return;
+        };
+        self.stop_watching(index);
+        let service = slot.spec.id;
+        let _ = match self.supervisor.retire(service, prior) {
+            Ok(RetiredInstance::Terminated) if prior == PriorTerminate::None => self.emit(
+                format_args!("[INIT] terminated given-up service={}", service.0),
+            ),
+            Ok(RetiredInstance::TerminateRefused) => self.emit(format_args!(
+                "[INIT] terminate failed service={}; carrying on",
+                service.0
+            )),
+            Ok(RetiredInstance::Terminated | RetiredInstance::NoneLive) | Err(_) => Ok(()),
+        };
     }
 
     /// A supervisor call that drives due retries failed; each service with a retry due is the
@@ -1690,6 +1757,11 @@ pub(crate) mod tests {
         /// `Start` with its process table full, say). A refused control is not recorded and
         /// changes nothing.
         refuse: Vec<(ServiceId, ControlRequestKind, usize)>,
+        /// #597: the services with an instance running in the model kernel: started and not
+        /// yet ended by `Restart`, `Terminate` or a reported exit.
+        running: Vec<ServiceId>,
+        /// #597: each entry fails the next poll of that service's messages once.
+        fail_polls: Vec<ServiceId>,
         /// #596: when set, every call init makes on the kernel is also a line here, in order
         /// with init's own lines.
         pub(crate) trace: Option<SharedLog>,
@@ -1721,6 +1793,12 @@ pub(crate) mod tests {
         pub(crate) fn report(&mut self, service: ServiceId, kind: LifecycleEventKind) {
             let event = LifecycleEvent::new(self.instance(service), kind);
             self.fake.push_pending(event).expect("queue event");
+            if matches!(
+                kind,
+                LifecycleEventKind::Exited | LifecycleEventKind::Faulted
+            ) {
+                self.running.retain(|id| *id != service);
+            }
         }
     }
 
@@ -1763,6 +1841,8 @@ pub(crate) mod tests {
                     );
                     model.live.retain(|(id, _)| *id != request.service);
                     model.live.push((request.service, instance));
+                    model.running.retain(|id| *id != request.service);
+                    model.running.push(request.service);
                     model
                         .fake
                         .push_pending(LifecycleEvent::new(
@@ -1773,6 +1853,9 @@ pub(crate) mod tests {
                 }
                 ControlRequestKind::Terminate => {
                     model.report(request.service, LifecycleEventKind::Exited);
+                }
+                ControlRequestKind::Restart => {
+                    model.running.retain(|id| *id != request.service);
                 }
                 _ => {}
             }
@@ -1786,6 +1869,10 @@ pub(crate) mod tests {
             let mut model = self.0.borrow_mut();
             model.traced(format_args!("poll {service:?}"));
             model.polls += 1;
+            if let Some(at) = model.fail_polls.iter().position(|id| *id == service) {
+                model.fail_polls.remove(at);
+                return Err(LifecycleControlError::TransportFailed);
+            }
             model.fake.poll_event(service)
         }
 
@@ -4141,6 +4228,581 @@ pub(crate) mod tests {
                 .into_iter()
                 .chain(lines)
             {
+                assert!(line.len() < 64, "{line:?} is {} bytes", line.len());
+            }
+        }
+    }
+
+    /// #597: a row given up while an instance of it may be running.
+    mod given_up_instances {
+        use super::*;
+
+        impl Harness {
+            /// The default manifest booted with every row ready and init settled, at 2 s.
+            fn base_settled_for_give_up() -> Self {
+                let mut harness = Self::boot();
+                harness.report(SECOND, STORAGE_SERVICE_ID, LifecycleEventKind::Ready);
+                harness.report(2 * SECOND, NETWORK_SERVICE_ID, LifecycleEventKind::Ready);
+                harness.report(
+                    2 * SECOND,
+                    SYSTEM_SHELL_SERVICE_ID,
+                    LifecycleEventKind::Ready,
+                );
+                assert!(harness.init.is_settled());
+                harness
+            }
+
+            /// The services the model kernel is running an instance of.
+            fn model_running(&self) -> Vec<ServiceId> {
+                self.kernel.0.borrow().running.clone()
+            }
+
+            /// The next poll of `service`'s messages fails.
+            fn fail_next_poll(&self, service: ServiceId) {
+                self.kernel.0.borrow_mut().fail_polls.push(service);
+            }
+
+            /// The control requests for `service` since request `from`.
+            fn requests_for(&self, from: usize, service: ServiceId) -> Vec<ControlRequestKind> {
+                self.requests()[from..]
+                    .iter()
+                    .filter(|(id, _)| *id == service)
+                    .map(|(_, kind)| *kind)
+                    .collect()
+            }
+
+            fn attempts(&self, service: ServiceId) -> u32 {
+                self.init
+                    .supervisor()
+                    .recovery_runtime(service)
+                    .expect("registered")
+                    .attempts()
+            }
+
+            /// Storage's restart at 12 s is taken by the kernel, but reading the new
+            /// instance's messages fails, so the restart fails after the kernel started it.
+            fn fail_storage_restart_after_the_kernel_took_it(&mut self) -> usize {
+                self.report(10 * SECOND, STORAGE_SERVICE_ID, LifecycleEventKind::Faulted);
+                assert!(!self.model_running().contains(&STORAGE_SERVICE_ID));
+                self.fail_next_poll(STORAGE_SERVICE_ID);
+                let from = self.requests().len();
+                self.init.on_wake(12 * SECOND, None);
+                // The kernel wakes init for the messages the give-up left queued.
+                self.init.on_wake(12 * SECOND, Some(STORAGE_SERVICE_ID));
+                from
+            }
+        }
+
+        /// The #575 route: the kernel took the restart's `Start`, then init could not read the
+        /// new instance's messages. The row is given up and that instance terminated; no
+        /// restart of it runs again and its attempt count stays where it was.
+        #[test]
+        fn a_restart_that_fails_after_the_kernel_took_it_ends_the_new_instance() {
+            let mut harness = Harness::base_settled_for_give_up();
+            let from = harness.fail_storage_restart_after_the_kernel_took_it();
+            assert_eq!(
+                harness.requests_for(from, STORAGE_SERVICE_ID),
+                [
+                    ControlRequestKind::Restart,
+                    ControlRequestKind::Start,
+                    ControlRequestKind::Terminate,
+                ]
+            );
+            assert_eq!(
+                harness.lines_with("[INIT] gave up"),
+                ["[INIT] gave up service=20736: restart failed"]
+            );
+            assert_eq!(
+                harness.lines_with("[INIT] terminated given-up"),
+                ["[INIT] terminated given-up service=20736"]
+            );
+            assert!(!harness.model_running().contains(&STORAGE_SERVICE_ID));
+            assert_eq!(
+                harness.state(STORAGE_SERVICE_ID),
+                ServiceLifecycleState::Exited
+            );
+            let attempts = harness.attempts(STORAGE_SERVICE_ID);
+            assert_eq!(attempts, 1);
+
+            harness.run_until(600 * SECOND);
+            assert_eq!(
+                harness.requests_for(from, STORAGE_SERVICE_ID).len(),
+                3,
+                "nothing more for the given-up row"
+            );
+            assert_eq!(harness.attempts(STORAGE_SERVICE_ID), attempts);
+            assert_eq!(harness.init.next_deadline(), None);
+        }
+
+        /// The `give_up_on_due_retries` route: a row whose retry is due waits on a dependency
+        /// that is down when a supervisor call fails, so it is given up. Before #597 its retry
+        /// stayed pending and ran when the dependency came back, starting an instance of a row
+        /// the launcher reports down. Init had no evidence of a live instance, so nothing is
+        /// terminated.
+        #[test]
+        fn a_row_given_up_with_a_due_retry_is_never_restarted() {
+            let mut harness = Harness::base_settled_for_give_up();
+            harness.kernel.0.borrow_mut().refuse.push((
+                STORAGE_SERVICE_ID,
+                ControlRequestKind::Start,
+                1,
+            ));
+            harness.report(10 * SECOND, STORAGE_SERVICE_ID, LifecycleEventKind::Faulted);
+            harness.report(10 * SECOND, NETWORK_SERVICE_ID, LifecycleEventKind::Faulted);
+            harness.init.on_wake(12 * SECOND, None);
+            assert_eq!(
+                harness.state(STORAGE_SERVICE_ID),
+                ServiceLifecycleState::RestartPending
+            );
+            let network = harness
+                .init
+                .supervisor()
+                .recovery_runtime(NETWORK_SERVICE_ID)
+                .expect("registered");
+            assert!(network.pending(), "the network's retry waits on storage");
+            let due = network.not_before().max(12 * SECOND);
+            assert!(due < 16 * SECOND, "storage's retry is not due yet");
+            let from = harness.requests().len();
+            let network_starts = harness.starts_of(NETWORK_SERVICE_ID);
+            let attempts = harness.attempts(NETWORK_SERVICE_ID);
+
+            // Stands in for a supervisor call that failed in this wake.
+            harness.init.give_up_on_due_retries(due);
+            assert_eq!(
+                harness.lines_with("[INIT] gave up"),
+                ["[INIT] gave up service=20992: restart failed"]
+            );
+            assert!(harness.lines_with("[INIT] terminated given-up").is_empty());
+            assert!(harness.requests()[from..].is_empty(), "nothing terminated");
+
+            harness.init.on_wake(16 * SECOND, None);
+            harness.report(17 * SECOND, STORAGE_SERVICE_ID, LifecycleEventKind::Ready);
+            harness.run_until(600 * SECOND);
+            assert_eq!(harness.starts_of(NETWORK_SERVICE_ID), network_starts);
+            assert!(!harness.model_running().contains(&NETWORK_SERVICE_ID));
+            assert_eq!(harness.attempts(NETWORK_SERVICE_ID), attempts);
+            assert_eq!(
+                harness.lines_with("[INIT] boot settled").last().unwrap(),
+                "[INIT] boot settled running=4 down=1; waiting, no deadline"
+            );
+        }
+
+        /// A row others depend on, given up during boot before it settles: the kernel took its
+        /// `Start` but init's registry, out of step with it, could not follow. Its instance is
+        /// terminated, the rows that need it are not started, and boot settles with only the
+        /// rows that do not need it running.
+        #[test]
+        fn a_row_given_up_at_boot_after_the_kernel_took_its_start_ends_its_instance() {
+            let kernel = SharedKernel::default();
+            let log = SharedLog::default();
+            let mut init = SystemInit::new(
+                INIT_PID,
+                kernel.clone(),
+                log.clone(),
+                without_liveness(SYSTEM_MANIFEST),
+                INIT_READY_TIMEOUT_NS,
+            )
+            .expect("init registers the manifest");
+            init.supervisor
+                .supervisor_mut()
+                .registry_mut()
+                .apply_control(ControlRequest::new(
+                    STORAGE_SERVICE_ID,
+                    ControlRequestKind::Start,
+                ))
+                .expect("registry alone: Declared to Starting");
+            init.boot(0);
+            let mut harness = Harness {
+                init,
+                kernel,
+                log,
+                audit_ready_at_once: true,
+            };
+            harness.report(0, CONSOLE_SERVICE_ID, LifecycleEventKind::Ready);
+
+            assert_eq!(
+                harness.requests_for(0, STORAGE_SERVICE_ID),
+                [ControlRequestKind::Start, ControlRequestKind::Terminate]
+            );
+            assert_eq!(
+                harness.lines_with("[INIT] gave up"),
+                ["[INIT] gave up service=20736: start request failed"]
+            );
+            assert_eq!(
+                harness.lines_with("[INIT] terminated given-up"),
+                ["[INIT] terminated given-up service=20736"]
+            );
+            for dependent in [
+                NETWORK_SERVICE_ID,
+                SYSTEM_SHELL_SERVICE_ID,
+                AUDIT_SERVICE_ID,
+            ] {
+                assert_eq!(harness.starts_of(dependent), 0, "{dependent:?}");
+            }
+            assert_eq!(harness.model_running(), [CONSOLE_SERVICE_ID]);
+            harness.run_until(600 * SECOND);
+            assert!(harness.init.is_settled());
+            assert_eq!(harness.init.next_deadline(), None);
+            assert_eq!(harness.model_running(), [CONSOLE_SERVICE_ID]);
+            assert!(harness
+                .lines_with("[INIT] boot settled")
+                .last()
+                .unwrap()
+                .starts_with("[INIT] boot settled running=1 "));
+        }
+
+        /// The rows that depend on a given-up row keep running; when one of them fails later
+        /// it is given up too, not restarted against a row that is down.
+        #[test]
+        fn a_dependent_of_a_given_up_row_is_not_restarted_against_it() {
+            let mut harness = Harness::base_settled_for_give_up();
+            harness.fail_storage_restart_after_the_kernel_took_it();
+            assert_eq!(
+                harness.state(NETWORK_SERVICE_ID),
+                ServiceLifecycleState::Running
+            );
+            let starts = harness.starts_of(NETWORK_SERVICE_ID);
+            harness.report(20 * SECOND, NETWORK_SERVICE_ID, LifecycleEventKind::Faulted);
+            harness.run_until(600 * SECOND);
+            assert_eq!(harness.starts_of(NETWORK_SERVICE_ID), starts);
+            assert!(harness
+                .lines_with("[INIT] gave up service=20992")
+                .iter()
+                .any(|line| line.ends_with("service=20736 is down")));
+            assert!(!harness.model_running().contains(&NETWORK_SERVICE_ID));
+        }
+
+        /// Ends each row a system stop asks to stop, in the order it asks, until it is done.
+        fn finish_system_stop(harness: &mut Harness, from: usize) -> Vec<ServiceId> {
+            for step in 0..SLOTS as u64 {
+                if harness.init.system_stopped() {
+                    break;
+                }
+                let stopping = harness.requests()[from..]
+                    .iter()
+                    .rev()
+                    .find(|(_, kind)| *kind == ControlRequestKind::Stop)
+                    .map(|(service, _)| *service)
+                    .expect("a row is being stopped");
+                assert!(harness.model_running().contains(&stopping), "{stopping:?}");
+                harness.report(30 * SECOND + step, stopping, LifecycleEventKind::Exited);
+            }
+            assert!(harness.init.system_stopped());
+            harness.requests()[from..]
+                .iter()
+                .filter(|(_, kind)| *kind == ControlRequestKind::Stop)
+                .map(|(service, _)| *service)
+                .collect()
+        }
+
+        /// A system stop after such a failure stops every running instance, in reverse
+        /// manifest order, and leaves none running.
+        #[test]
+        fn a_system_stop_after_a_given_up_restart_leaves_no_instance_running() {
+            let mut harness = Harness::base_settled_for_give_up();
+            harness.fail_storage_restart_after_the_kernel_took_it();
+            let from = harness.requests().len();
+            assert_eq!(
+                harness
+                    .init
+                    .request_system_stop(25 * SECOND, StopAction::Stay),
+                StopResult::Accepted
+            );
+            let stops = finish_system_stop(&mut harness, from);
+            assert!(!stops.contains(&STORAGE_SERVICE_ID), "it has no instance");
+            assert_eq!(stops.len(), 4);
+            assert!(harness.model_running().is_empty());
+        }
+
+        /// When the kernel refuses the give-up's `Terminate`, the instance init has evidence of
+        /// is still stopped by a system stop, in its row's place: after every row that needs
+        /// it.
+        #[test]
+        fn an_instance_whose_terminate_was_refused_is_stopped_by_a_system_stop() {
+            let mut harness = Harness::base_settled_for_give_up();
+            harness.kernel.0.borrow_mut().refuse.push((
+                STORAGE_SERVICE_ID,
+                ControlRequestKind::Terminate,
+                1,
+            ));
+            harness.fail_storage_restart_after_the_kernel_took_it();
+            assert_eq!(
+                harness.lines_with("[INIT] terminate failed"),
+                ["[INIT] terminate failed service=20736; carrying on"]
+            );
+            assert!(harness.model_running().contains(&STORAGE_SERVICE_ID));
+            harness.run_until(600 * SECOND);
+            assert_eq!(harness.starts_of(STORAGE_SERVICE_ID), 2, "never restarted");
+
+            let from = harness.requests().len();
+            assert_eq!(
+                harness
+                    .init
+                    .request_system_stop(25 * SECOND, StopAction::Stay),
+                StopResult::Accepted
+            );
+            let stops = finish_system_stop(&mut harness, from);
+            assert_eq!(stops.len(), 5);
+            assert_eq!(stops.last(), Some(&STORAGE_SERVICE_ID));
+            assert!(harness.model_running().is_empty());
+        }
+
+        /// A row given up with no evidence of an instance (its starts refused until its
+        /// policy ran out) gets no `Terminate`.
+        #[test]
+        fn a_row_given_up_with_no_instance_is_not_terminated() {
+            let mut harness = Harness::base_settled_for_give_up();
+            harness.kernel.0.borrow_mut().refuse.push((
+                STORAGE_SERVICE_ID,
+                ControlRequestKind::Start,
+                usize::MAX,
+            ));
+            harness.report(10 * SECOND, STORAGE_SERVICE_ID, LifecycleEventKind::Faulted);
+            let from = harness.requests().len();
+            harness.run_until(600 * SECOND);
+            assert_eq!(
+                harness.lines_with("[INIT] gave up"),
+                ["[INIT] gave up service=20736 restarts=3: start refused"]
+            );
+            assert!(!harness
+                .requests_for(from, STORAGE_SERVICE_ID)
+                .contains(&ControlRequestKind::Terminate));
+        }
+
+        /// The terminal desktop manifest booted with every row it started reporting ready.
+        fn terminal_desktop_settled() -> Harness {
+            use clean_slate_service_fixtures::manifest::SYSTEM_TERMINAL_DESKTOP_MANIFEST;
+            let mut harness = Harness::boot_manifest(SYSTEM_TERMINAL_DESKTOP_MANIFEST);
+            for pass in 0..SLOTS as u64 {
+                let starting: Vec<ServiceId> =
+                    SYSTEM_TERMINAL_DESKTOP_MANIFEST
+                        .iter()
+                        .map(|spec| spec.id)
+                        .filter(|id| {
+                            harness.init.supervisor().registry().query(*id).is_some_and(
+                                |snapshot| snapshot.state == ServiceLifecycleState::Starting,
+                            )
+                        })
+                        .collect();
+                if starting.is_empty() {
+                    break;
+                }
+                for id in starting {
+                    harness.report(SECOND + pass, id, LifecycleEventKind::Ready);
+                }
+            }
+            harness
+        }
+
+        /// M1: an on-request start the kernel took whose messages init then could not read is
+        /// given up and its instance terminated, instead of the row staying idle beside an
+        /// instance init no longer manages; a system stop then leaves nothing running.
+        #[test]
+        fn an_on_request_start_that_fails_after_the_kernel_took_it_ends_the_instance() {
+            use clean_slate_service_fixtures::MONITOR_SERVICE_ID;
+            let mut harness = terminal_desktop_settled();
+            harness.fail_next_poll(MONITOR_SERVICE_ID);
+            let from = harness.requests().len();
+            assert_eq!(
+                harness.init.launch(10 * SECOND, b"monitor", 0, false),
+                (StartResult::Refused, MONITOR_SERVICE_ID.0)
+            );
+            assert_eq!(
+                harness.requests_for(from, MONITOR_SERVICE_ID),
+                [ControlRequestKind::Start, ControlRequestKind::Terminate]
+            );
+            assert_eq!(
+                harness.lines_with("[INIT] gave up"),
+                [std::format!(
+                    "[INIT] gave up service={}: start request failed",
+                    MONITOR_SERVICE_ID.0
+                )]
+            );
+            assert!(!harness.model_running().contains(&MONITOR_SERVICE_ID));
+            harness.init.on_wake(10 * SECOND, Some(MONITOR_SERVICE_ID));
+            assert_eq!(
+                harness.init.launch(11 * SECOND, b"monitor", 0, false),
+                (StartResult::Refused, MONITOR_SERVICE_ID.0)
+            );
+
+            let from = harness.requests().len();
+            assert_eq!(
+                harness
+                    .init
+                    .request_system_stop(25 * SECOND, StopAction::Stay),
+                StopResult::Accepted
+            );
+            let stops = finish_system_stop(&mut harness, from);
+            assert!(!stops.contains(&MONITOR_SERVICE_ID));
+            assert!(harness.model_running().is_empty());
+        }
+
+        /// M1: an on-request start the kernel refuses answers as before: `Refused`, nothing
+        /// given up, and the row can be started later.
+        #[test]
+        fn an_on_request_start_the_kernel_refuses_is_only_refused() {
+            use clean_slate_service_fixtures::MONITOR_SERVICE_ID;
+            let mut harness = terminal_desktop_settled();
+            harness.kernel.0.borrow_mut().refuse.push((
+                MONITOR_SERVICE_ID,
+                ControlRequestKind::Start,
+                1,
+            ));
+            assert_eq!(
+                harness.init.launch(10 * SECOND, b"monitor", 0, false),
+                (StartResult::Refused, MONITOR_SERVICE_ID.0)
+            );
+            assert!(harness.lines_with("[INIT] gave up").is_empty());
+            assert!(!harness.model_running().contains(&MONITOR_SERVICE_ID));
+            assert_eq!(
+                harness.init.launch(11 * SECOND, b"monitor", 0, false),
+                (StartResult::Started, MONITOR_SERVICE_ID.0)
+            );
+            assert!(harness.model_running().contains(&MONITOR_SERVICE_ID));
+        }
+
+        /// L1: a given-up row whose only evidence is a `Start` the kernel took (its registry,
+        /// out of step, reads it ended) and whose `Terminate` the kernel refused is not logged
+        /// stopped `ok` by a system stop. If init's own `Terminate` there is refused too it is
+        /// left behind; if the kernel takes it the row is stopped with `timeout`.
+        #[test]
+        fn a_given_up_row_known_only_by_its_start_is_not_logged_stopped_ok() {
+            for refusals in [2usize, 1] {
+                let mut harness = Harness::base_settled_for_give_up();
+                harness.kernel.0.borrow_mut().refuse.push((
+                    STORAGE_SERVICE_ID,
+                    ControlRequestKind::Terminate,
+                    refusals,
+                ));
+                harness.report(10 * SECOND, STORAGE_SERVICE_ID, LifecycleEventKind::Faulted);
+                harness.fail_next_poll(STORAGE_SERVICE_ID);
+                harness.init.on_wake(12 * SECOND, None);
+                assert_eq!(
+                    harness.lines_with("[INIT] terminate failed"),
+                    ["[INIT] terminate failed service=20736; carrying on"]
+                );
+                // The registry, out of step, reads the new instance ended; its messages are
+                // still queued.
+                let instance = harness.kernel.0.borrow().instance(STORAGE_SERVICE_ID);
+                harness
+                    .init
+                    .supervisor
+                    .supervisor_mut()
+                    .registry_mut()
+                    .apply_event(LifecycleEvent::new(instance, LifecycleEventKind::Exited))
+                    .expect("registry alone: Starting to Exited");
+                assert!(harness
+                    .init
+                    .supervisor()
+                    .may_run_instance(STORAGE_SERVICE_ID));
+
+                let from = harness.requests().len();
+                harness
+                    .init
+                    .request_system_stop(25 * SECOND, StopAction::Stay);
+                for step in 0..4u64 {
+                    let stopping = harness.requests()[from..]
+                        .iter()
+                        .rev()
+                        .find(|(_, kind)| *kind == ControlRequestKind::Stop)
+                        .map(|(service, _)| *service)
+                        .expect("a row is being stopped");
+                    harness.report(30 * SECOND + step, stopping, LifecycleEventKind::Exited);
+                }
+                assert!(harness.init.system_stopped(), "refusals={refusals}");
+                let storage: Vec<String> = harness
+                    .lines_with("[INIT] stop storage")
+                    .into_iter()
+                    .filter(|line| !line.contains(" refused "))
+                    .collect();
+                assert!(
+                    !storage.iter().any(|line| line.contains(" ok ")),
+                    "{storage:?}"
+                );
+                if refusals == 2 {
+                    assert_eq!(
+                        storage,
+                        ["[INIT] stop storage timeout service=20736; left behind"]
+                    );
+                } else {
+                    assert_eq!(storage, ["[INIT] stop storage timeout service=20736"]);
+                    assert!(harness.model_running().is_empty());
+                }
+            }
+        }
+
+        /// L2: a "terminate failed" give-up whose `Terminate` the kernel took (only reading the
+        /// instance's messages failed) does not ask again, does not log a refusal, and leaves
+        /// the row out of a later system stop.
+        #[test]
+        fn a_give_up_after_a_terminate_the_kernel_took_does_not_terminate_again() {
+            let mut harness = Harness::boot();
+            harness.report(SECOND, STORAGE_SERVICE_ID, LifecycleEventKind::Ready);
+            harness.report(2 * SECOND, NETWORK_SERVICE_ID, LifecycleEventKind::Ready);
+            // The shell never reports ready: init terminates it at its deadline, and reading
+            // the messages after that `Terminate` fails.
+            let deadline = harness
+                .init
+                .next_deadline()
+                .expect("the shell's ready deadline");
+            harness.fail_next_poll(SYSTEM_SHELL_SERVICE_ID);
+            let from = harness.requests().len();
+            harness.init.on_wake(deadline, None);
+            assert_eq!(
+                harness.requests_for(from, SYSTEM_SHELL_SERVICE_ID),
+                [ControlRequestKind::Terminate]
+            );
+            assert_eq!(
+                harness.lines_with("[INIT] gave up"),
+                ["[INIT] gave up service=21504: terminate failed"]
+            );
+            assert!(harness.lines_with("[INIT] terminate failed").is_empty());
+            assert!(harness.lines_with("[INIT] terminated given-up").is_empty());
+            assert!(!harness.model_running().contains(&SYSTEM_SHELL_SERVICE_ID));
+            assert!(!harness
+                .init
+                .supervisor()
+                .may_run_instance(SYSTEM_SHELL_SERVICE_ID));
+
+            let from = harness.requests().len();
+            harness
+                .init
+                .request_system_stop(deadline + SECOND, StopAction::Stay);
+            let stops = finish_system_stop(&mut harness, from);
+            assert!(!stops.contains(&SYSTEM_SHELL_SERVICE_ID));
+            assert!(harness.lines_with("[INIT] stop shell").is_empty());
+        }
+
+        /// L3: the give-up leaves the instance's messages for init to read: its end reaches
+        /// the registry only through `handle_messages`, as any end does.
+        #[test]
+        fn the_give_up_leaves_the_instances_end_for_init_to_read() {
+            let mut harness = Harness::base_settled_for_give_up();
+            harness.report(10 * SECOND, STORAGE_SERVICE_ID, LifecycleEventKind::Faulted);
+            harness.fail_next_poll(STORAGE_SERVICE_ID);
+            harness.init.on_wake(12 * SECOND, None);
+            assert_eq!(
+                harness.lines_with("[INIT] terminated given-up"),
+                ["[INIT] terminated given-up service=20736"]
+            );
+            assert_eq!(
+                harness.state(STORAGE_SERVICE_ID),
+                ServiceLifecycleState::Stopping,
+                "the end is still queued"
+            );
+            harness.init.on_wake(12 * SECOND, Some(STORAGE_SERVICE_ID));
+            assert_eq!(
+                harness.state(STORAGE_SERVICE_ID),
+                ServiceLifecycleState::Exited
+            );
+        }
+
+        #[test]
+        fn the_give_up_lines_fit_one_console_message() {
+            for line in [
+                "[INIT] terminated given-up service=4294967295",
+                "[INIT] terminate failed service=4294967295; carrying on",
+            ] {
                 assert!(line.len() < 64, "{line:?} is {} bytes", line.len());
             }
         }
