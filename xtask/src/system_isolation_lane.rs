@@ -650,20 +650,68 @@ fn check_unfocused(segment: &str, pid: u64) -> Result<Launch, String> {
     Ok(Launch::Contained { pid, matched })
 }
 
-/// Where the compositor put the first window it created after the line containing `after`
-/// (`[WIN ] created x= y=`, whole lines only): the window of the process that line names. Not
-/// simply the last window created: on a slow guest the terminal's window can map after the
-/// lane's mark, and its origin is not Documents'.
-pub(crate) fn window_created_after(segment: &str, after: &str) -> Option<Point> {
+/// The default desktop's windows at boot: the terminal's and the playground's. Init's settled
+/// line does not wait for them: each app reports ready before its window maps, and on a slow
+/// guest the playground's window has mapped after a Documents started later (CI run
+/// 47385796117, #459).
+pub(crate) const DESKTOP_BOOT_WINDOWS: u64 = 2;
+
+/// Where the compositor put the window of the process that the line containing `after` names:
+/// the first `[WIN ] created x= y= windows=N` after that line (whole lines only) with `N` above
+/// `existing`, the windows already there before the process could create one. Neither the
+/// first window created after the line nor the last one is enough: a window another app
+/// creates late (the terminal's or the playground's, on a slow guest) can map in between, and
+/// its origin is not the process's. Its count is `existing` or less, since the lane waited for
+/// it ([`wait_boot_windows`]) before starting the process; a window closing in between would
+/// make the count ambiguous, and none does in these lanes.
+pub(crate) fn window_created_after(segment: &str, after: &str, existing: u64) -> Option<Point> {
     let at = segment.find(after)?;
     whole_lines(&segment[at..])
         .filter_map(|line| line.find("[WIN ] created ").map(|at| &line[at..]))
         .find_map(|line| {
+            if number(line, "windows").ok()? <= existing {
+                return None;
+            }
             Some(Point {
                 x: number(line, "x").ok()? as i32,
                 y: number(line, "y").ok()? as i32,
             })
         })
+}
+
+/// How many windows the compositor said it had in its last `[WIN ] created` or `[WIN ] closed`
+/// line (whole lines only), if it said any.
+pub(crate) fn windows_now(segment: &str) -> Option<u64> {
+    whole_lines(segment)
+        .filter_map(|line| {
+            line.find("[WIN ] created ")
+                .or_else(|| line.find("[WIN ] closed "))
+                .map(|at| &line[at..])
+        })
+        .filter_map(|line| number(line, "windows").ok())
+        .last()
+}
+
+/// Waits, on the whole transcript, until the compositor has created the desktop's boot
+/// windows ([`DESKTOP_BOOT_WINDOWS`]), so an app the lane starts next is not taken for one of
+/// them and does not open under one that maps later. The mark is left where it was.
+pub(crate) fn wait_boot_windows(session: &mut Session, tag: &str) -> Result<(), XtaskError> {
+    let mark = session.offset();
+    session.mark_at(0);
+    let windows = session.wait(
+        "desktop windows",
+        STEP_TIMEOUT,
+        &mut |segment| match windows_now(segment) {
+            Some(windows) if windows >= DESKTOP_BOOT_WINDOWS => Ok(windows),
+            other => Err(format!(
+                "the compositor has {} of the desktop's {DESKTOP_BOOT_WINDOWS} boot windows",
+                other.unwrap_or(0)
+            )),
+        },
+    )?;
+    session.mark_at(mark);
+    println!("\n[{tag}] the desktop's boot windows are up: windows={windows}");
+    Ok(())
 }
 
 /// The whole line of `segment` that ends with `text` (trimmed): a count at the end of `text`
@@ -1151,6 +1199,9 @@ fn window_steps(session: &mut Session, shell: u64) -> Result<u64, XtaskError> {
     let Some(slot) = rail_item(QualityTier::Q1, DOCUMENTS_SLOT) else {
         return session.fail(format!("the rail has no slot {DOCUMENTS_SLOT}"));
     };
+    // The serial shell starts Documents at once, unlike a rail click: wait for the desktop's
+    // own windows first, so Documents' window is the next one and opens over none mapped later.
+    wait_boot_windows(session, "ISO ")?;
     session.mark();
     let opened_at = session.offset();
     session.type_serial(format!("open {SIBLING_NAME}\r").as_bytes())?;
@@ -1158,8 +1209,8 @@ fn window_steps(session: &mut Session, shell: u64) -> Result<u64, XtaskError> {
         session.wait("documents", STEP_TIMEOUT, &mut |segment| {
             let (pid, handed, matched) = check_handed_documents(segment, shell)?;
             let started = format!("[IPC ] console pid={pid}: [DOC ] start");
-            let origin = window_created_after(segment, &started)
-                .ok_or_else(|| format!("no [WIN ] created line after {started:?}"))?;
+            let origin = window_created_after(segment, &started, DESKTOP_BOOT_WINDOWS)
+                .ok_or_else(|| format!("no [WIN ] created line of Documents after {started:?}"))?;
             for line in matched {
                 println!("\n[ISO ] matched {line}");
             }
@@ -1210,7 +1261,8 @@ fn window_steps(session: &mut Session, shell: u64) -> Result<u64, XtaskError> {
     let (window, origin) = session.wait("hostile window", STEP_TIMEOUT, &mut |segment| {
         let pid = launched_pid(segment, WINDOW_ROW)?;
         let launched = format!("[SVC ] launch service={WINDOW_ROW} pid={pid} ");
-        let origin = window_created_after(segment, &launched)
+        // The desktop's boot windows and Documents' are up.
+        let origin = window_created_after(segment, &launched, DESKTOP_BOOT_WINDOWS + 1)
             .ok_or_else(|| format!("no [WIN ] created line after {launched:?}"))?;
         Ok((pid, origin))
     })?;
@@ -2199,8 +2251,9 @@ mod tests {
             "[IPC ] console pid=4: [WIN ] created x=185 y=129 windows=3",
             "[IPC ] console pid=4: [WIN ] created x=249 y=193 windows=4",
         ]);
+        let start = "[IPC ] console pid=14: [DOC ] start";
         assert_eq!(
-            window_created_after(&segment, "[IPC ] console pid=14: [DOC ] start"),
+            window_created_after(&segment, start, DESKTOP_BOOT_WINDOWS),
             Some(Point { x: 185, y: 129 })
         );
         // Before Documents' window maps there is none to click.
@@ -2208,10 +2261,55 @@ mod tests {
             .find("[IPC ] console pid=4: [WIN ] created x=185")
             .unwrap()];
         assert_eq!(
-            window_created_after(early, "[IPC ] console pid=14: [DOC ] start"),
+            window_created_after(early, start, DESKTOP_BOOT_WINDOWS),
             None
         );
-        assert_eq!(window_created_after(&segment, "pid=99"), None);
+        assert_eq!(
+            window_created_after(&segment, "pid=99", DESKTOP_BOOT_WINDOWS),
+            None
+        );
+    }
+
+    /// The CI failure on PR #591 (run 47385796117): the playground's boot window mapped after
+    /// Documents started and before Documents' own window, so the first window created after
+    /// `[DOC ] start` was the playground's (windows=2) and the lane clicked Documents' row at
+    /// the playground's origin. Only a window past the boot windows is Documents'.
+    #[test]
+    fn a_boot_window_that_maps_late_is_not_taken_for_documents() {
+        let segment = transcript(&[
+            "[IPC ] console pid=13: [TERM] start",
+            "[IPC ] console pid=4: [WIN ] created x=121 y=65 windows=1",
+            "[IPC ] console pid=1: [INIT] boot settled running=11 down=0 idle=4 done=1",
+            "[IPC ] console pid=14: [DOC ] start",
+            "[IPC ] console pid=14: [DOC ] open-other bytes=7",
+            "[IPC ] console pid=4: [WIN ] created x=153 y=97 windows=2",
+            "[IPC ] console pid=14: [DOC ] ready files=1",
+            "[IPC ] console pid=4: [WIN ] created x=185 y=129 windows=3",
+            "[IPC ] console pid=9: [SHELL] rail switch=documents window=3",
+        ]);
+        let start = "[IPC ] console pid=14: [DOC ] start";
+        assert_eq!(
+            window_created_after(&segment, start, DESKTOP_BOOT_WINDOWS),
+            Some(Point { x: 185, y: 129 })
+        );
+        // At boot settled only the terminal's window was up: the lane must wait.
+        let settled = &segment[..segment.find("[IPC ] console pid=14").unwrap()];
+        assert_eq!(windows_now(settled), Some(1));
+        assert_eq!(windows_now(&segment), Some(3));
+    }
+
+    /// The count is the compositor's last word, a close included; partial lines do not count.
+    #[test]
+    fn the_window_count_is_the_last_one_the_compositor_gave() {
+        assert_eq!(windows_now(""), None);
+        let segment = transcript(&[
+            "[IPC ] console pid=4: [WIN ] created x=121 y=65 windows=1",
+            "[IPC ] console pid=4: [WIN ] created x=153 y=97 windows=2",
+            "[IPC ] console pid=4: [WIN ] closed windows=1",
+        ]);
+        assert_eq!(windows_now(&segment), Some(1));
+        let partial = format!("{segment}[IPC ] console pid=4: [WIN ] created x=1 y=1 windows=2");
+        assert_eq!(windows_now(&partial), Some(1));
     }
 
     #[test]
