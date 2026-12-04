@@ -141,26 +141,36 @@ fn rollback_half_wired(
 ///
 /// On any failure: production teardown when a process was inserted, log
 /// `[LNX ] load failed: …`, return `Err`, never kernel-fatal.
+///
+/// `network_generation` is the network service's authoritative generation, which the
+/// process's network authority is bound to in a build with the Linux socket layer. The
+/// controller's launch passes it down rather than this taking the controller again (#576).
 pub(crate) fn launch_linux_hello(
     allocator: &mut PageAllocator,
     kernel_stack_top: u64,
     scheduler_slot: usize,
     elf_bytes: &[u8],
+    network_generation: Option<InstanceGeneration>,
 ) -> Result<LaunchedLinuxProcess, &'static str> {
     // Nested `without_interrupts` inside `launch_linux_process` is fine; the
     // outer hold covers the grant/install window after registration returns.
     without_interrupts(|| {
-        let launched =
-            match launch_linux_process(allocator, kernel_stack_top, scheduler_slot, elf_bytes) {
-                Ok(launched) => launched,
-                Err(error) => {
-                    kernel_log_fmt(format_args!(
-                        "[LNX ] load failed: {}\n",
-                        error.description()
-                    ));
-                    return Err(error.description());
-                }
-            };
+        let launched = match launch_linux_process(
+            allocator,
+            kernel_stack_top,
+            scheduler_slot,
+            elf_bytes,
+            network_generation,
+        ) {
+            Ok(launched) => launched,
+            Err(error) => {
+                kernel_log_fmt(format_args!(
+                    "[LNX ] load failed: {}\n",
+                    error.description()
+                ));
+                return Err(error.description());
+            }
+        };
 
         if let Err(message) = wire_linux_stdio(launched.pid, launched.instance_generation) {
             kernel_log_fmt(format_args!("[LNX ] load failed: {message}\n"));
@@ -181,6 +191,7 @@ pub(crate) fn launch_linux_hello_fixture(
     allocator: &mut PageAllocator,
     kernel_stack_top: u64,
     scheduler_slot: usize,
+    network_generation: Option<InstanceGeneration>,
 ) -> Result<LaunchedLinuxProcess, &'static str> {
     ensure_slot_stack_is_idle(scheduler_slot)?;
     launch_linux_hello(
@@ -188,6 +199,7 @@ pub(crate) fn launch_linux_hello_fixture(
         kernel_stack_top,
         scheduler_slot,
         LINUX_M8_FIXTURE,
+        network_generation,
     )
 }
 

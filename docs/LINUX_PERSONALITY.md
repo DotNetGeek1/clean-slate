@@ -439,8 +439,10 @@ BusyBox `wget`'s request (musl stdio flushes with `writev`) never left the guest
 same ones native programs open (#440), with at most one in-flight `request_id` per socket row;
 blocking uses `block_linux_syscall` wait keys `0x53 << 56 | index << 32 | generation`.
 
-Launch: `grant_linux_network_capabilities` from `launch_linux_process_from_spec`
-when feature `m9-linux-socket` is enabled (fail closed on grant failure). The socket layer
+Launch: `grant_linux_network_capabilities` from `launch_linux_process_with_authority`
+when feature `m9-linux-socket` is enabled (fail closed on grant failure), bound to the network
+service's generation the launch's caller passes: a launch from inside the lifecycle controller
+passes the controller's own value rather than the grant taking the controller again (#576). The socket layer
 itself is compiled under cfg `clean_slate_linux_socket`, which covers that feature and the
 default image ([Network client](#network-client-218-s7a)). Teardown:
 last `SocketRef` release submits `NetworkRequest::Close`; process exit releases all

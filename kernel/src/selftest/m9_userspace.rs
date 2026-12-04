@@ -380,15 +380,21 @@ fn launch_shell(
     };
     let (slot, stack_top) =
         pick_scheduler_slot_for_relaunch().unwrap_or_else(|m| fatal_kernel_error(m));
-    let launched =
-        launch_linux_process_with_authority(allocator, stack_top, slot, &spec, authority)
-            .unwrap_or_else(|err| {
-                kernel_log_fmt(format_args!(
-                    "[M9  ] busybox launch err={}\n",
-                    err.description()
-                ));
-                fatal_kernel_error("m9 userspace busybox launch failed");
-            });
+    let launched = launch_linux_process_with_authority(
+        allocator,
+        stack_top,
+        slot,
+        &spec,
+        authority,
+        crate::service::instance_generation::live_network_service_generation(),
+    )
+    .unwrap_or_else(|err| {
+        kernel_log_fmt(format_args!(
+            "[M9  ] busybox launch err={}\n",
+            err.description()
+        ));
+        fatal_kernel_error("m9 userspace busybox launch failed");
+    });
     if !LOW_VA_ENTRY_RANGE.contains(&launched.entry) {
         fatal_kernel_error("m9 userspace busybox entry outside the conventional low VA window");
     }
@@ -1106,8 +1112,11 @@ pub(crate) fn start_m9_userspace_self_test(page_allocator: PageAllocator) -> ! {
     launch_storage_service(controller, allocator, lifecycle_capability);
     crate::selftest::m7_net_service::init_minimal_state_for_m9_socket(lifecycle_capability);
     launch_network_service(controller, allocator, lifecycle_capability);
-    crate::process::linux_socket::grant_linux_network_capabilities(supervisor_holder())
-        .unwrap_or_else(|_| fatal_kernel_error("network grant"));
+    crate::process::linux_socket::grant_linux_network_capabilities(
+        supervisor_holder(),
+        controller.authoritative_generation(NETWORK_SERVICE_ID),
+    )
+    .unwrap_or_else(|_| fatal_kernel_error("network grant"));
 
     spawn_native_sibling(allocator);
 

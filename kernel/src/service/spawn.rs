@@ -651,6 +651,11 @@ pub(crate) struct LaunchContext {
     /// Only the system shell's Linux rows read it.
     #[cfg_attr(not(all(clean_slate_system_init, clean_slate_linux)), allow(dead_code))]
     pub(crate) network_generation: Option<InstanceGeneration>,
+    /// The network service's authoritative generation (`None` while its row is undeclared),
+    /// for the M8 Linux hello launch, whose full authority includes the network: the launch
+    /// runs inside the controller, which it must not take again to look it up (#576).
+    #[cfg(feature = "m8-linux-hello")]
+    pub(crate) network_service_generation: Option<InstanceGeneration>,
 }
 
 impl LaunchContext {
@@ -668,6 +673,8 @@ impl LaunchContext {
         generation: InstanceGeneration(0),
         previous_handle: 0,
         network_generation: None,
+        #[cfg(feature = "m8-linux-hello")]
+        network_service_generation: None,
     };
 
     /// Post-spawn and bootstrap-time grants of the row; none without one.
@@ -747,6 +754,7 @@ pub(crate) fn launch_builtin_service(
                 allocator,
                 kernel_stack_top,
                 scheduler_slot,
+                context.network_service_generation,
             )?;
             if let Err(message) = super::linux_launch::note_linux_hello_launch(launched) {
                 // Process is already Ready; fail closed through production teardown

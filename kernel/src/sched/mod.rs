@@ -22,6 +22,7 @@ use crate::arch::x86_64::context_switch::SYSCALL_BLOCKED_RESUME_SENTINEL;
 use crate::arch::x86_64::context_switch::TASK_STACK_SIZE;
 use crate::process::KERNEL_PROCESS_ID;
 use crate::sync::global_cell::GlobalCell;
+use crate::sync::held::HeldCount;
 pub(super) const TASK_REQUIRED_PREEMPTIONS: u64 = 2;
 const TASK_PROGRESS_CHUNK: u64 = 4_096;
 
@@ -188,6 +189,7 @@ impl Scheduler {
     /// whose syscall is still blocked; it has no interrupt frame to `iretq` through
     /// and must resume via [`SYSCALL_BLOCKED_RESUME_SENTINEL`] like every other switch.
     fn start(&mut self) -> Result<u64, &'static str> {
+        let _held = HELD.enter();
         let next = self
             .next_runnable_from(None)
             .ok_or("scheduler had no runnable threads")?;
@@ -403,6 +405,7 @@ impl Scheduler {
         &mut self,
         process_id: u64,
     ) -> Result<ReapedThreads, &'static str> {
+        let _held = HELD.enter();
         for thread in &self.threads {
             if thread.owner_process_id != process_id || thread.state == ThreadState::Empty {
                 continue;
@@ -442,6 +445,7 @@ impl Scheduler {
         &mut self,
         current_stack_pointer: u64,
     ) -> Result<u64, &'static str> {
+        let _held = HELD.enter();
         let current = self
             .current_thread
             .ok_or("timer interrupt arrived before a current thread existed")?;
@@ -463,7 +467,7 @@ impl Scheduler {
 
         let Some(next) = self.next_runnable_from(Some(current)) else {
             if self.has_blocked_threads() {
-                return idle::handoff_to_idle_thread();
+                return self.handoff_to_idle();
             }
             return Err("scheduler lost all runnable threads during timer interrupt");
         };
@@ -496,6 +500,7 @@ impl Scheduler {
     }
 
     pub(super) fn yield_from_blocked_thread(&mut self) -> Result<u64, &'static str> {
+        let _held = HELD.enter();
         let current = self
             .current_thread
             .ok_or("block yield required a current thread")?;
@@ -504,7 +509,7 @@ impl Scheduler {
         }
         let Some(next) = self.next_runnable_from(Some(current)) else {
             if self.has_blocked_threads() {
-                return idle::handoff_to_idle_thread();
+                return self.handoff_to_idle();
             }
             return Err("scheduler lost all runnable threads during block yield");
         };
@@ -535,10 +540,17 @@ impl Scheduler {
         // `clean_slate_blocked_syscall_resume_from_schedule`. Bouncing that case to
         // idle instead (as this once did) starved the woken thread: the idle wake
         // round-robin re-picked the lower slot every time it blocked again.
-        Ok(wait::scheduler_handoff_stack_pointer(
-            next_stack_pointer,
-            thread_index,
-        ))
+        Ok(self.handoff_stack_pointer(next_stack_pointer, thread_index))
+    }
+
+    /// The stack pointer a handoff to `thread_index` resumes: the blocked-syscall sentinel
+    /// for a thread whose syscall is still blocked, else `next_stack_pointer`. It reads
+    /// `self`, which the dispatching method holds, not the scheduler global (#576).
+    fn handoff_stack_pointer(&self, next_stack_pointer: u64, thread_index: usize) -> u64 {
+        if self.threads[thread_index].blocked_syscall_frame != 0 {
+            return SYSCALL_BLOCKED_RESUME_SENTINEL;
+        }
+        next_stack_pointer
     }
 
     pub(super) fn on_timer_interrupt_while_idle(
@@ -559,20 +571,19 @@ impl Scheduler {
     }
 
     pub(super) fn wake_from_idle_loop(&mut self) -> Result<u64, &'static str> {
+        let _held = HELD.enter();
         let idle = IDLE_THREAD_INDEX;
         if let Some(next) = self.next_runnable_from(Some(idle)) {
             self.threads[idle].state = ThreadState::Ready;
             self.make_current(next);
             self.threads[next].state = ThreadState::Running;
-            return Ok(wait::scheduler_handoff_stack_pointer(
-                self.threads[next].saved_stack_pointer,
-                next,
-            ));
+            return Ok(self.handoff_stack_pointer(self.threads[next].saved_stack_pointer, next));
         }
         Err("idle woke without a runnable thread")
     }
 
     pub(super) fn pick_next_runnable_stack_pointer(&mut self) -> Result<u64, &'static str> {
+        let _held = HELD.enter();
         let current = self.current_thread;
         let Some(next) = self.next_runnable_from(current) else {
             if self.has_blocked_threads() {
@@ -582,10 +593,7 @@ impl Scheduler {
         };
         self.make_current(next);
         self.threads[next].state = ThreadState::Running;
-        Ok(wait::scheduler_handoff_stack_pointer(
-            self.threads[next].saved_stack_pointer,
-            next,
-        ))
+        Ok(self.handoff_stack_pointer(self.threads[next].saved_stack_pointer, next))
     }
 
     fn note_progress(&mut self, thread_id: u64, progress: u64) {
@@ -608,6 +616,7 @@ impl Scheduler {
     }
 
     pub(super) fn finish_current_thread(&mut self) -> Result<Option<u64>, &'static str> {
+        let _held = HELD.enter();
         let current = self
             .current_thread
             .ok_or("thread exit occurred without a current thread")?;
@@ -616,7 +625,7 @@ impl Scheduler {
 
         let Some(next) = self.next_runnable_from(Some(current)) else {
             if self.has_blocked_threads() {
-                return idle::handoff_to_idle_thread().map(Some);
+                return self.handoff_to_idle().map(Some);
             }
             self.set_current(None);
             return Ok(None);
@@ -635,13 +644,13 @@ impl Scheduler {
                 }
                 Ok(Some(FRESH_TASK_SENTINEL))
             } else {
-                Ok(Some(wait::scheduler_handoff_stack_pointer(
+                Ok(Some(self.handoff_stack_pointer(
                     self.threads[next].saved_stack_pointer,
                     next,
                 )))
             }
         } else {
-            Ok(Some(wait::scheduler_handoff_stack_pointer(
+            Ok(Some(self.handoff_stack_pointer(
                 self.threads[next].saved_stack_pointer,
                 next,
             )))
@@ -698,8 +707,17 @@ pub(crate) fn with_scheduler<R>(f: impl FnOnce(&mut Scheduler) -> R) -> R {
 /// The caller must ensure no other live reference to the scheduler exists for the
 /// lifetime of the returned borrow.
 pub(crate) unsafe fn scheduler_mut() -> &'static mut Scheduler {
+    HELD.assert_free();
     unsafe { &mut *SCHEDULER.get() }
 }
+
+/// #576: a scheduler method that dispatches (it picks the next thread, hands off to idle or
+/// reaps) holds `&mut self` until it returns, so nothing it reaches may take the scheduler
+/// again: what it needs it reads from `self`. Host tests and `system-test-hooks` kernels count
+/// those methods here, and [`scheduler_mut`], and so [`with_scheduler`], refuse the scheduler
+/// while the count is not zero. It does not see a `scheduler_mut()` reference that an ordinary
+/// caller keeps across a call that takes the scheduler again. Other kernels compile none of it.
+static HELD: HeldCount = HeldCount::new("scheduler taken again inside a scheduler method (#576)");
 
 static TASK_STACKS: GlobalCell<[TaskStack; SCHEDULER_THREAD_SLOTS]> =
     GlobalCell::new([const { TaskStack::new() }; SCHEDULER_THREAD_SLOTS]);
@@ -1069,5 +1087,125 @@ mod tests {
             scheduler.resources_for_process(7),
             ThreadProcessResources::default()
         );
+    }
+
+    /// #576's probe: the scheduler global taken at the clock read each dispatching method
+    /// makes when it changes the current thread, as a second borrow reached from there would.
+    fn take_the_scheduler_at_the_clock() {
+        crate::sync::held::set_probe(|| {
+            let _ = unsafe { scheduler_mut() };
+        });
+    }
+
+    /// Two Ready kernel threads in slots 0 and 1, and the idle thread configured.
+    fn two_ready_threads() -> Scheduler {
+        let mut scheduler = Scheduler::new();
+        scheduler
+            .configure_kernel_thread(0, 1, 0x1000, 0x1000)
+            .expect("task 1");
+        scheduler
+            .configure_kernel_thread(1, 2, 0x2000, 0x2000)
+            .expect("task 2");
+        scheduler
+            .configure_kernel_thread(IDLE_THREAD_INDEX, 9_999, 0x3000, 0x3000)
+            .expect("idle");
+        scheduler.threads[IDLE_THREAD_INDEX].state = ThreadState::Ready;
+        scheduler
+    }
+
+    #[test]
+    #[should_panic(expected = "scheduler taken again inside a scheduler method (#576)")]
+    fn start_refuses_the_scheduler_while_it_runs() {
+        let mut scheduler = two_ready_threads();
+        take_the_scheduler_at_the_clock();
+        let _ = scheduler.start();
+    }
+
+    #[test]
+    #[should_panic(expected = "scheduler taken again inside a scheduler method (#576)")]
+    fn a_timer_interrupt_refuses_the_scheduler_while_it_runs() {
+        let mut scheduler = two_ready_threads();
+        scheduler.start().expect("start");
+        take_the_scheduler_at_the_clock();
+        let _ = scheduler.on_timer_interrupt(0x1010);
+    }
+
+    #[test]
+    #[should_panic(expected = "scheduler taken again inside a scheduler method (#576)")]
+    fn a_block_yield_refuses_the_scheduler_while_it_runs() {
+        let mut scheduler = two_ready_threads();
+        scheduler.start().expect("start");
+        scheduler.threads[0].state = ThreadState::Blocked;
+        take_the_scheduler_at_the_clock();
+        let _ = scheduler.yield_from_blocked_thread();
+    }
+
+    #[test]
+    #[should_panic(expected = "scheduler taken again inside a scheduler method (#576)")]
+    fn a_thread_exit_refuses_the_scheduler_while_it_runs() {
+        let mut scheduler = two_ready_threads();
+        scheduler.start().expect("start");
+        take_the_scheduler_at_the_clock();
+        let _ = scheduler.finish_current_thread();
+    }
+
+    #[test]
+    #[should_panic(expected = "scheduler taken again inside a scheduler method (#576)")]
+    fn an_idle_wake_refuses_the_scheduler_while_it_runs() {
+        let mut scheduler = two_ready_threads();
+        scheduler.current_thread = Some(IDLE_THREAD_INDEX);
+        take_the_scheduler_at_the_clock();
+        let _ = scheduler.wake_from_idle_loop();
+    }
+
+    #[test]
+    #[should_panic(expected = "scheduler taken again inside a scheduler method (#576)")]
+    fn a_voluntary_yield_refuses_the_scheduler_while_it_runs() {
+        let mut scheduler = two_ready_threads();
+        scheduler.start().expect("start");
+        scheduler.threads[0].state = ThreadState::Ready;
+        take_the_scheduler_at_the_clock();
+        let _ = scheduler.pick_next_runnable_stack_pointer();
+    }
+
+    #[test]
+    #[should_panic(expected = "scheduler taken again inside a scheduler method (#576)")]
+    fn a_handoff_to_idle_refuses_the_scheduler_while_it_runs() {
+        let mut scheduler = two_ready_threads();
+        scheduler.start().expect("start");
+        take_the_scheduler_at_the_clock();
+        let _ = scheduler.handoff_to_idle();
+    }
+
+    #[test]
+    #[should_panic(expected = "scheduler taken again inside a scheduler method (#576)")]
+    fn a_reap_refuses_the_scheduler_while_it_runs() {
+        let mut scheduler = two_ready_threads();
+        scheduler.threads[0].state = ThreadState::Exited;
+        scheduler.threads[0].owner_process_id = 7;
+        take_the_scheduler_at_the_clock();
+        let _ = scheduler.reap_threads_for_process(7);
+    }
+
+    /// #576: a handoff resumes a thread whose syscall is still blocked through the sentinel,
+    /// read from the scheduler doing the handoff.
+    #[test]
+    fn a_handoff_reads_the_blocked_syscall_from_its_own_scheduler() {
+        let mut scheduler = two_ready_threads();
+        scheduler.start().expect("start");
+        scheduler.threads[1].started = true;
+        scheduler.threads[1].blocked_syscall_frame = 0x2f00;
+        assert_eq!(
+            scheduler.on_timer_interrupt(0x1010).expect("tick"),
+            SYSCALL_BLOCKED_RESUME_SENTINEL
+        );
+    }
+
+    /// Outside a counted method the same probe takes the scheduler.
+    #[test]
+    fn the_probe_takes_the_scheduler_outside_a_scheduler_method() {
+        let mut scheduler = two_ready_threads();
+        take_the_scheduler_at_the_clock();
+        let _ = scheduler.cpu_totals();
     }
 }
