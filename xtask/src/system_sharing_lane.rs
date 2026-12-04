@@ -480,12 +480,11 @@ fn host_picked() -> App {
     let (mut app, mut store) = host_typed();
     app.set_picker(true);
     app.open_other();
-    assert!(
-        app.take_pick_request().is_some(),
-        "the host app asks for a pick"
-    );
+    let (_, serial) = app
+        .take_pick_request()
+        .expect("the host app asks for a pick");
     let file = store.pick(OUTSIDE, outside_text().as_bytes(), false);
-    app.picked(&PickOutcome::Picked(file), &mut store);
+    app.picked(serial, &PickOutcome::Picked(file), &mut store);
     let lines = app.take_lines();
     let opened = format!("[DOC ] open-other bytes={}\n", outside_text().len());
     assert!(

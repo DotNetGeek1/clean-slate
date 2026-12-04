@@ -60,6 +60,11 @@ pub trait Store {
     /// and committed; when that fails too, the part written stays staged and the store's
     /// next commit, by any holder, makes it durable.
     fn write_picked(&mut self, file: &PickedFile, data: &[u8]) -> Result<(), Error>;
+    /// Drops the picked `file`'s capability from the app's table (#572): a late answer's file,
+    /// which the app does not use. `EACCES`, and nothing dropped, when its handle is one of
+    /// `in_use` (the picked and handed-over files the app uses) or is not a picked file's
+    /// capability in the app's table (`runtime::picker::release`).
+    fn release_picked(&mut self, file: &PickedFile, in_use: &[u64]) -> Result<(), Error>;
 }
 
 /// The store over a directory capability: a folder directory's, or a name table's.
@@ -235,6 +240,10 @@ impl<S: Syscalls> Store for DocStore<S> {
             return Err(error);
         }
         Ok(())
+    }
+
+    fn release_picked(&mut self, file: &PickedFile, in_use: &[u64]) -> Result<(), Error> {
+        clean_slate_runtime::picker::release(&mut self.sys, file, in_use)
     }
 }
 

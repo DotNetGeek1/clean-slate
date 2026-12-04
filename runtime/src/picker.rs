@@ -1,6 +1,7 @@
 //! The file picker (#458): how an app with no storage grant gets one file the person picks.
 //!
-//! **Stable:** [`request`], [`outcome`], [`verified_file`] and [`handed_over`], the app's side;
+//! **Stable:** [`request`], [`outcome`], [`PickSerials`], [`verified_file`], [`release`] and
+//! [`handed_over`], the app's side;
 //! a picked or handed-over file becomes usable only through [`verified_file`]. **Unstable** (feature `unstable`): `grant`, the
 //! picker service's side.
 //!
@@ -16,7 +17,15 @@
 //!
 //! The kernel mints the capability; the event only says which slot of the app's table holds
 //! it. See `clean_slate_native_abi::picker` for the checks on the way.
+//!
+//! **Serials (#572).** Each request names a serial and its answer quotes it, so an app can
+//! tell the answer to its request from a late answer to one it stopped waiting for (the
+//! person pressed Esc on a picker that did not answer, then asked again). [`PickSerials`]
+//! keeps an app's serials: [`PickSerials::ask`] for a request, [`PickSerials::take`] for an
+//! answer. A late answer that picked a file still minted a capability in the app's table;
+//! [`release`] drops it, so a file the app did not take is not left reachable.
 
+use clean_slate_graphics::ids::Serial;
 use clean_slate_graphics::protocol::{Event, Request};
 
 pub use clean_slate_graphics::protocol::picker::{PickMode, PickOutcome, PickedFile};
@@ -25,22 +34,113 @@ use crate::compositor::CompositorClient;
 use crate::storage::Object;
 use crate::{Error, Syscalls};
 
-/// Asks the compositor for a file picker in `mode`. The answer comes later as an event that
-/// [`outcome`] reads; `PickOutcome::Unavailable` when the app's window did not have focus or
-/// no picker runs, `PickOutcome::Busy` while another pick is open.
+/// Asks the compositor for a file picker in `mode`, as request `serial` (from
+/// [`PickSerials::ask`]). The answer comes later as an event that [`outcome`] reads, quoting
+/// `serial`; `PickOutcome::Unavailable` when the app's window did not have focus or no picker
+/// runs, `PickOutcome::Busy` while another pick is open. The compositor refuses a serial not
+/// greater than every one the connection named before (`SerialMismatch`).
 pub fn request<S: Syscalls, const N: usize>(
     client: &mut CompositorClient<S, N>,
+    serial: Serial,
     mode: PickMode,
 ) -> Result<(), Error> {
-    client.send(&Request::PickerOpen { mode }, None)
+    client.send(&Request::PickerOpen { serial, mode }, None)
 }
 
-/// The outcome of a pick, if `event` is one.
-pub fn outcome(event: &Event) -> Option<PickOutcome> {
+/// The serial and outcome of a pick, if `event` is one.
+pub fn outcome(event: &Event) -> Option<(Serial, PickOutcome)> {
     match event {
-        Event::PickerResult { outcome } => Some(*outcome),
+        Event::PickerResult { serial, outcome } => Some((*serial, *outcome)),
         _ => None,
     }
+}
+
+/// An app's pick serials on one compositor connection (#572): each request's is greater than
+/// the last, and at most one is waited on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PickSerials {
+    last: u32,
+    waiting: Option<Serial>,
+}
+
+impl PickSerials {
+    /// No request made yet.
+    pub const fn new() -> Self {
+        Self {
+            last: 0,
+            waiting: None,
+        }
+    }
+
+    /// The serial for a new request, which is now the one waited on: an answer to any earlier
+    /// request is no longer taken. Past `u32::MAX` requests it stays at `u32::MAX`, which the
+    /// compositor refuses as not greater than the last.
+    pub fn ask(&mut self) -> Serial {
+        self.last = self.last.saturating_add(1);
+        let serial = Serial(self.last);
+        self.waiting = Some(serial);
+        serial
+    }
+
+    /// The request waited on, if any.
+    pub const fn waiting(&self) -> Option<Serial> {
+        self.waiting
+    }
+
+    /// Stops waiting: no answer is taken until the next request.
+    pub fn abandon(&mut self) {
+        self.waiting = None;
+    }
+
+    /// Whether the answer quoting `serial` is the one waited on. If it is, it is taken and
+    /// nothing more is waited on; any other answer is not this app's to act on (a request it
+    /// stopped waiting for, or none it made), and a file it picked goes to [`release`].
+    pub fn take(&mut self, serial: Serial) -> bool {
+        if self.waiting != Some(serial) {
+            return false;
+        }
+        self.waiting = None;
+        true
+    }
+}
+
+/// Drops the capability a pick minted for an answer the app does not take (#572).
+///
+/// The handle number in an answer is only the picker's word, so before dropping it this
+/// checks two things. It must not be one of `in_use`: the handles of picked or handed-over
+/// files the app holds and uses (a file opened from elsewhere, one waiting behind a prompt, the
+/// file handed over at start). And the app's own table must hold, at that handle, what a pick
+/// mints: a delegated persistent-object capability with `READ` or `READ | WRITE` and nothing
+/// else (no `DIRECTORY`, no `DELEGATE`), whichever `picked.writable` claims, so a capability
+/// minted for a save is released even when the answer calls it read only. A handle that fails
+/// either check is left alone: no answer can make the app drop its directory grants or a file
+/// it named in use. What remains is a picked-file capability the app holds but did not name
+/// in use; such a capability serves the app nothing. `EACCES` when a check fails; the kernel's
+/// status when the drop is refused.
+pub fn release<S: Syscalls>(sys: &mut S, picked: &PickedFile, in_use: &[u64]) -> Result<(), Error> {
+    use clean_slate_capability::syscall_abi::{CAP_REVOKE_OP_DROP, SYSCALL_NR_CAP_REVOKE};
+    use clean_slate_capability::{ResourceClass, Rights};
+    use clean_slate_native_abi::status::STATUS_EACCES;
+    if in_use.contains(&picked.handle) {
+        return Err(Error::Failed(STATUS_EACCES));
+    }
+    let read = u64::from(Rights::READ.bits());
+    let read_write = u64::from(Rights::READ.union(Rights::WRITE).bits());
+    let releasable = matches!(
+        listed(sys, picked.handle)?,
+        Some([class, rights, depth])
+            if class == u64::from(ResourceClass::PersistentObject.as_u8())
+                && (rights == read || rights == read_write)
+                && depth >= 1
+    );
+    if !releasable {
+        return Err(Error::Failed(STATUS_EACCES));
+    }
+    sys.call(
+        SYSCALL_NR_CAP_REVOKE,
+        [CAP_REVOKE_OP_DROP, picked.handle, 0, 0, 0, 0],
+    )
+    .map(drop)
 }
 
 /// The file a person handed this app when starting it (#459: the native shell's `open`, or
@@ -70,14 +170,32 @@ const fn file(picked: &PickedFile) -> Object {
 /// object, so every request through the returned object reaches `picked.object` or is
 /// refused. `EACCES` when the handle is not such a capability.
 pub fn verified_file<S: Syscalls>(sys: &mut S, picked: &PickedFile) -> Result<Object, Error> {
-    use clean_slate_capability::{syscall_abi::SYSCALL_NR_CAP_DELEGATE, ResourceClass, Rights};
-    use clean_slate_native_abi::picker::CAPABILITY_LIST_OP;
+    use clean_slate_capability::{ResourceClass, Rights};
     use clean_slate_native_abi::status::STATUS_EACCES;
     let wanted = if picked.writable {
         Rights::READ.union(Rights::WRITE)
     } else {
         Rights::READ
     };
+    let ok = matches!(
+        listed(sys, picked.handle)?,
+        Some([class, rights, depth])
+            if class == u64::from(ResourceClass::PersistentObject.as_u8())
+                && rights == u64::from(wanted.bits())
+                && depth >= 1
+    );
+    if ok {
+        Ok(file(picked))
+    } else {
+        Err(Error::Failed(STATUS_EACCES))
+    }
+}
+
+/// The app's own capability table's `(class, rights, depth)` for `handle`, from the kernel's
+/// listing (syscall 10 `CAPABILITY_LIST_OP`); `None` when the table holds no such handle.
+fn listed<S: Syscalls>(sys: &mut S, handle: u64) -> Result<Option<[u64; 3]>, Error> {
+    use clean_slate_capability::syscall_abi::SYSCALL_NR_CAP_DELEGATE;
+    use clean_slate_native_abi::picker::CAPABILITY_LIST_OP;
     let mut cursor = 0u64;
     loop {
         let mut listing = [0u64; 4];
@@ -93,21 +211,13 @@ pub fn verified_file<S: Syscalls>(sys: &mut S, picked: &PickedFile) -> Result<Ob
             ],
         )?;
         if next == 0 || next <= cursor {
-            return Err(Error::Failed(STATUS_EACCES));
+            return Ok(None);
         }
         cursor = next;
-        let [handle, class, rights, depth] = listing;
-        if handle != picked.handle {
-            continue;
+        let [listed, class, rights, depth] = listing;
+        if listed == handle {
+            return Ok(Some([class, rights, depth]));
         }
-        let ok = class == u64::from(ResourceClass::PersistentObject.as_u8())
-            && rights == u64::from(wanted.bits())
-            && depth >= 1;
-        return if ok {
-            Ok(file(picked))
-        } else {
-            Err(Error::Failed(STATUS_EACCES))
-        };
     }
 }
 
@@ -275,9 +385,13 @@ mod tests {
     fn the_app_side_reads_the_outcome_and_the_file() {
         let picked = PickedFile::new(0x0004_0011, (1 << 63) + 9, true, b"a.txt").unwrap();
         let event = Event::PickerResult {
+            serial: Serial(3),
             outcome: PickOutcome::Picked(picked),
         };
-        assert_eq!(outcome(&event), Some(PickOutcome::Picked(picked)));
+        assert_eq!(
+            outcome(&event),
+            Some((Serial(3), PickOutcome::Picked(picked)))
+        );
         assert_eq!(outcome(&Event::InputReset), None);
         let object = file(&picked);
         assert_eq!((object.handle(), object.id()), (0x0004_0011, (1 << 63) + 9));
@@ -338,11 +452,97 @@ mod tests {
         assert_eq!(handed_over(&bad), None);
     }
 
-    /// Lists `caps` (handle, class, rights, depth) as the kernel's capability listing does.
+    /// #572: each request's serial is greater than the last; only the one waited on is taken,
+    /// once, and nothing is taken after Esc until the next request.
+    #[test]
+    fn only_the_answer_to_the_request_waited_on_is_taken() {
+        let mut serials = PickSerials::new();
+        assert_eq!(serials.waiting(), None);
+        assert!(!serials.take(Serial(1)), "nothing asked yet");
+        let first = serials.ask();
+        assert_eq!(first, Serial(1));
+        serials.abandon();
+        assert!(!serials.take(first), "abandoned");
+        let second = serials.ask();
+        assert!(second.0 > first.0);
+        // The abandoned request's answer arrives first, then the new one's.
+        assert!(!serials.take(first));
+        assert!(serials.take(second));
+        assert!(!serials.take(second), "taken once");
+        // Asking again without abandoning: the earlier request is no longer waited on.
+        let third = serials.ask();
+        let fourth = serials.ask();
+        assert!(!serials.take(third));
+        assert!(serials.take(fourth));
+        let mut spent = PickSerials {
+            last: u32::MAX,
+            waiting: None,
+        };
+        assert_eq!(
+            spent.ask(),
+            Serial(u32::MAX),
+            "never wraps to a smaller one"
+        );
+    }
+
+    /// #572: a late answer's capability is dropped only when the app's table holds a picked
+    /// file's capability at that handle.
+    #[test]
+    fn release_drops_only_a_picked_files_capability() {
+        use clean_slate_capability::{ResourceClass, Rights};
+        let object = u64::from(ResourceClass::PersistentObject.as_u8());
+        let read = u64::from(Rights::READ.bits());
+        let read_write = u64::from(Rights::READ.union(Rights::WRITE).bits());
+        let directory = u64::from(Rights::READ.union(Rights::DIRECTORY).bits());
+        let delegate = u64::from(Rights::READ.union(Rights::DELEGATE).bits());
+        let mut table = Table(vec![
+            [0x0001_0001, object, directory, 0],
+            [0x0002_0001, object, read, 1],
+            // A file the app has open from elsewhere, and a save pick's capability.
+            [0x0003_0001, object, read, 1],
+            [0x0004_0001, object, read_write, 1],
+            [0x0005_0001, object, delegate, 1],
+        ]);
+        let file = |handle| PickedFile::new(handle, (1 << 63) + 9, false, b"a.txt").unwrap();
+        let in_use = [0x0003_0001];
+        assert_eq!(release(&mut table, &file(0x0002_0001), &in_use), Ok(()));
+        assert!(table.dropped(0x0002_0001));
+        let refused = Err(Error::Failed(clean_slate_native_abi::status::STATUS_EACCES));
+        // #572 L-1: an answer naming the file the app is using leaves it alone.
+        assert_eq!(release(&mut table, &file(0x0003_0001), &in_use), refused);
+        assert!(!table.dropped(0x0003_0001), "the file in use stays");
+        // #572 L-2: a save pick's capability is released though the answer says read only.
+        assert_eq!(release(&mut table, &file(0x0004_0001), &in_use), Ok(()));
+        assert!(table.dropped(0x0004_0001));
+        for kept in [0x0001_0001, 0x0005_0001, 0x0009_0001] {
+            assert_eq!(
+                release(&mut table, &file(kept), &in_use),
+                refused,
+                "{kept:#x}"
+            );
+        }
+        assert!(!table.dropped(0x0001_0001), "the app's own directory stays");
+        assert!(!table.dropped(0x0005_0001), "a delegable capability stays");
+    }
+
+    /// Lists `caps` (handle, class, rights, depth) as the kernel's capability listing does,
+    /// and drops one on `CAP_REVOKE_OP_DROP`.
     struct Table(Vec<[u64; 4]>);
 
+    impl Table {
+        fn dropped(&self, handle: u64) -> bool {
+            !self.0.iter().any(|entry| entry[0] == handle)
+        }
+    }
+
     impl Syscalls for Table {
-        fn syscall(&mut self, _nr: u64, args: [u64; 6]) -> u64 {
+        fn syscall(&mut self, nr: u64, args: [u64; 6]) -> u64 {
+            use clean_slate_capability::syscall_abi::{CAP_REVOKE_OP_DROP, SYSCALL_NR_CAP_REVOKE};
+            if nr == SYSCALL_NR_CAP_REVOKE {
+                assert_eq!(args[0], CAP_REVOKE_OP_DROP);
+                self.0.retain(|entry| entry[0] != args[1]);
+                return 0;
+            }
             assert_eq!(args[0], clean_slate_native_abi::picker::CAPABILITY_LIST_OP);
             let cursor = args[1] as usize;
             let Some(entry) = self.0.get(cursor) else {

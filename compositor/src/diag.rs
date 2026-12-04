@@ -64,7 +64,8 @@ pub fn output_line(width: u32, height: u32) -> ConsoleLine {
 /// `[COMP] exit reason=<reason>`.
 /// One file picker line (#458): `[COMP] picker began requester=2 picker=9 mode=open`, then
 /// `[COMP] picker ended requester=2 outcome=picked` (or `refused` for an answer given at
-/// once). Never a file's name.
+/// once). #572: `[COMP] picker serial-refused requester=2` and `[COMP] picker stale-done
+/// picker=9` for requests refused for their serial. Never a file's name.
 pub fn picker_line(line: &crate::compositor::picker::PickerLog) -> ConsoleLine {
     use crate::compositor::picker::PickerLog;
     use clean_slate_graphics::protocol::picker::{PickMode, PickOutcome};
@@ -102,6 +103,12 @@ pub fn picker_line(line: &crate::compositor::picker::PickerLog) -> ConsoleLine {
             "[COMP] picker ended requester={requester} outcome={}",
             outcome(o)
         )),
+        PickerLog::SerialRefused { requester } => ConsoleLine::format(format_args!(
+            "[COMP] picker serial-refused requester={requester}"
+        )),
+        PickerLog::StaleDone { picker } => {
+            ConsoleLine::format(format_args!("[COMP] picker stale-done picker={picker}"))
+        }
     }
 }
 

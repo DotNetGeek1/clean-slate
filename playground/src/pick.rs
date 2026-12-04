@@ -91,6 +91,15 @@ pub fn use_pick<S: Syscalls>(
     }
 }
 
+/// #572: the console line for a late answer's file whose capability could not be released
+/// (`clean_slate_runtime::picker::release` refused it, or the kernel did).
+pub fn release_failed(error: Error) -> ConsoleLine {
+    ConsoleLine::format(format_args!(
+        "[APP ] pick release-failed error={}",
+        error_name(error)
+    ))
+}
+
 fn error_name(error: Error) -> &'static str {
     match error {
         Error::Gone => "gone",
@@ -179,5 +188,25 @@ mod tests {
             "[APP ] pick outcome=cancelled"
         );
         assert!(sys.subops.is_empty(), "nothing to use");
+    }
+
+    /// #572 L3: a release that fails says so, in one console message.
+    #[test]
+    fn a_failed_release_is_one_line() {
+        let line = release_failed(Error::Failed(STATUS_EACCES));
+        assert_eq!(line.as_str(), "[APP ] pick release-failed error=eacces");
+        for error in [
+            Error::Gone,
+            Error::WouldBlock,
+            Error::Failed(1),
+            Error::TimedOut,
+        ] {
+            let line = release_failed(error);
+            assert!(
+                line.as_str().len() < clean_slate_native_abi::desktop::CONSOLE_LINE_BYTES,
+                "{}",
+                line.as_str()
+            );
+        }
     }
 }
