@@ -13,6 +13,13 @@
 //!
 //! The window is only ever shown while a pick is open. The picker answers `PickerBegin` only;
 //! it has no way to act for an app that did not ask through the compositor.
+//!
+//! #572: `PickerBegin` names the pick session; the picker's `PickerDone` quotes it, and a
+//! `PickerCancel` closes the window only for the pick it names. While the picker waits on init
+//! for "Open in Documents" (#459), a `PickerCancel` and the next `PickerBegin` are held with
+//! the other events and handled after the answer, so the handed-over pick's `PickerDone`
+//! quotes its own session, which the compositor no longer takes if that session ended, and
+//! the next pick opens afterwards with its own.
 
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
@@ -251,6 +258,9 @@ pub struct Session {
     focused_at_ns: Option<u64>,
     records: Vec<FolderRecord>,
     note: Note,
+    /// The serial of the pick session open now (#572): from its `PickerBegin` until its
+    /// `PickerDone` is sent or its `PickerCancel` comes.
+    pick: Option<Serial>,
 }
 
 /// The pixel layout of both buffers.
@@ -282,6 +292,7 @@ impl Session {
             focused_at_ns: None,
             records: Vec::new(),
             note: Note::Quiet,
+            pick: None,
         }
     }
 
@@ -376,11 +387,17 @@ impl Session {
         now_ns: u64,
     ) -> Outcome {
         let command = match *event {
-            Event::PickerBegin { mode } => {
+            Event::PickerBegin { serial, mode } => {
                 self.note = Note::Began(mode);
+                self.pick = Some(serial);
                 self.picker.begin(mode)
             }
-            Event::PickerCancel => self.picker.cancelled(),
+            // A cancel for a pick already answered, or for no pick, closes nothing.
+            Event::PickerCancel { serial } if self.pick == Some(serial) => {
+                self.pick = None;
+                self.picker.cancelled()
+            }
+            Event::PickerCancel { .. } => Command::None,
             Event::SurfaceCreated { surface } if self.phase == Phase::CreatingSurface => {
                 self.surface = Some(surface);
                 self.phase = Phase::AwaitingConfigure;
@@ -535,7 +552,11 @@ impl Session {
                     if let Outcome::Exit(reason) = self.hide(host) {
                         return Outcome::Exit(reason);
                     }
-                    return self.send(host, &Request::PickerDone { outcome }, None);
+                    // Only an open pick finishes, and every pick opens with `PickerBegin`.
+                    let Some(serial) = self.pick.take() else {
+                        return Outcome::Continue;
+                    };
+                    return self.send(host, &Request::PickerDone { serial, outcome }, None);
                 }
                 Command::Close => {
                     self.note = Note::Dropped;
@@ -990,7 +1011,7 @@ mod tests {
     fn shown(mode: PickMode) -> Rig {
         let mut rig = ready();
         assert!(!rig.session.is_shown(), "no window before a pick");
-        rig.send(Event::PickerBegin { mode }, FOCUS_AT);
+        rig.send(Event::PickerBegin { serial: PICK, mode }, FOCUS_AT);
         assert_eq!(rig.store.listed, [HOME]);
         assert!(rig.host.sent.contains(&Request::CreateSurface));
         let surface = SurfaceId(id(SURFACE));
@@ -1027,6 +1048,27 @@ mod tests {
     }
 
     const ARMED: u64 = FOCUS_AT + ARM_DELAY_NS;
+    /// The pick session [`shown`] opens (#572).
+    const PICK: Serial = Serial(7);
+
+    /// The `PickerDone` requests sent, with the session each quotes.
+    fn answers(rig: &Rig) -> Vec<(Serial, PickOutcome)> {
+        rig.host
+            .sent
+            .iter()
+            .filter_map(|r| match r {
+                Request::PickerDone { serial, outcome } => Some((*serial, *outcome)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Hands the session what the compositor sent while it waited, as the binary does.
+    fn replay_held(rig: &mut Rig, now_ns: u64) {
+        while let Some(event) = rig.host.queue.pop() {
+            rig.send(event, now_ns);
+        }
+    }
 
     /// #459: "Open in Documents" on the selected file hands it to Documents, not to the app
     /// that asked, which is told the pick was cancelled; the window closes.
@@ -1043,9 +1085,7 @@ mod tests {
         // L5: while init answered, the compositor was still read, and once more after.
         assert_eq!(rig.host.held, 2);
         assert_eq!(rig.picks(), 0, "the app that asked is handed nothing");
-        assert!(rig.host.sent.contains(&Request::PickerDone {
-            outcome: PickOutcome::Cancelled
-        }));
+        assert_eq!(answers(&rig), [(PICK, PickOutcome::Cancelled)]);
         assert!(!rig.session.is_shown());
         assert_eq!(
             rig.session.take_note(),
@@ -1236,7 +1276,10 @@ mod tests {
             PickOutcome::Picked(PickedFile::new(0x0004_0011, NOTES, false, b"notes.txt").unwrap());
         assert_eq!(
             rig.host.sent.last(),
-            Some(&Request::PickerDone { outcome: done })
+            Some(&Request::PickerDone {
+                serial: PICK,
+                outcome: done
+            })
         );
         assert!(rig.host.sent.contains(&Request::Hide {
             window: WindowId(id(WINDOW))
@@ -1332,6 +1375,7 @@ mod tests {
         assert_eq!(
             rig.host.sent.last(),
             Some(&Request::PickerDone {
+                serial: PICK,
                 outcome: PickOutcome::Cancelled
             })
         );
@@ -1339,11 +1383,12 @@ mod tests {
         rig.store.refuse = Some(STATUS_EEXIST);
         rig.send(
             Event::PickerBegin {
+                serial: Serial(3),
                 mode: PickMode::Save,
             },
             0,
         );
-        rig.send(Event::PickerCancel, 0);
+        rig.send(Event::PickerCancel { serial: Serial(3) }, 0);
         assert_eq!(rig.session.take_note(), Note::Dropped);
         assert!(!rig
             .host
@@ -1351,5 +1396,73 @@ mod tests {
             .iter()
             .any(|r| matches!(r, Request::PickerDone { .. })));
         assert_eq!(rig.picks(), 0);
+    }
+    /// #572: a cancel for another session than the open one (a pick already answered) closes
+    /// nothing; the open pick's own cancel closes it, and its answer is never sent.
+    #[test]
+    fn a_cancel_closes_only_the_pick_it_names() {
+        let mut rig = shown(PickMode::Open);
+        rig.send(Event::PickerCancel { serial: Serial(6) }, ARMED);
+        assert!(rig.session.is_shown());
+        assert!(rig.session.picker().is_open());
+        rig.send(Event::PickerCancel { serial: PICK }, ARMED);
+        assert!(!rig.session.is_shown());
+        assert_eq!(rig.session.take_note(), Note::Dropped);
+        // A second cancel for it, or Escape now, sends nothing.
+        rig.send(Event::PickerCancel { serial: PICK }, ARMED + 1);
+        rig.key(KEY_ESCAPE, KeyState::Pressed, ARMED + 2);
+        assert!(answers(&rig).is_empty());
+    }
+
+    /// #572 with #459: while the picker waits on init for "Open in Documents", the app that
+    /// asked leaves (`PickerCancel`) and another app's pick begins. Both are held. The handed
+    /// pick's answer quotes its own session, which the compositor no longer takes; the held
+    /// cancel then closes nothing, and the next pick opens with its own session, whose answer
+    /// quotes that.
+    #[test]
+    fn the_serial_holds_through_a_hand_over() {
+        let mut rig = shown(PickMode::Open);
+        let layout = picker::layout(rig.session.style, PICKER_SIZE, picker::PickerKind::Open);
+        let next = Serial(8);
+        rig.host.incoming = vec![
+            Event::PickerCancel { serial: PICK },
+            Event::PickerBegin {
+                serial: next,
+                mode: PickMode::Save,
+            },
+        ];
+        rig.key(KEY_DOWN, KeyState::Pressed, ARMED);
+        rig.click_at(layout.open_with, ARMED + 1);
+        assert_eq!(rig.host.queue.len(), 2, "both were held");
+        assert_eq!(answers(&rig), [(PICK, PickOutcome::Cancelled)]);
+        replay_held(&mut rig, ARMED + 2);
+        assert!(rig.session.picker().is_open(), "the next pick is open");
+        assert_eq!(rig.session.picker().mode(), PickMode::Save);
+        rig.key(KEY_ESCAPE, KeyState::Pressed, ARMED + 3);
+        assert_eq!(
+            answers(&rig),
+            [
+                (PICK, PickOutcome::Cancelled),
+                (next, PickOutcome::Cancelled)
+            ]
+        );
+        assert_eq!(rig.picks(), 0);
+    }
+
+    /// #572 with #459: init refuses the hand-over while the app that asked has left: the held
+    /// cancel names the open pick, so it closes, and no answer is sent for it.
+    #[test]
+    fn a_cancel_held_through_a_refused_hand_over_closes_the_pick() {
+        let mut rig = shown(PickMode::Open);
+        let layout = picker::layout(rig.session.style, PICKER_SIZE, picker::PickerKind::Open);
+        rig.store.open_answer = Some(StartResult::AlreadyRunning);
+        rig.host.incoming = vec![Event::PickerCancel { serial: PICK }];
+        rig.key(KEY_DOWN, KeyState::Pressed, ARMED);
+        rig.click_at(layout.open_with, ARMED + 1);
+        assert!(rig.session.is_shown(), "refused: the window stays");
+        replay_held(&mut rig, ARMED + 2);
+        assert!(!rig.session.is_shown());
+        assert!(!rig.session.picker().is_open());
+        assert!(answers(&rig).is_empty());
     }
 }
