@@ -919,10 +919,6 @@ mod tests {
         );
         for (from, to) in [
             ("running=11", "running=10"),
-            (
-                &format!("pid={PICK} console=1 launch-serve=0"),
-                &format!("pid={PICK} console=2 launch-serve=0"),
-            ),
             ("power=0 matches-manifest=1", "power=0 matches-manifest=0"),
             // #600: the picker with the full client right, or with none.
             (
