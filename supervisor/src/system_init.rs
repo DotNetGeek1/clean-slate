@@ -48,7 +48,8 @@ use clean_slate_native_abi::launcher::{
 use clean_slate_native_abi::service_health::decode_event_status;
 use clean_slate_native_abi::service_stop::{SERVICE_STOP_GRACE_NS, STOP_EXIT_STATUS_DEADLINE};
 use clean_slate_service_fixtures::manifest::{
-    next_to_stop, refused_not_listed, row_named, Grant, RestartSpec, ServiceSpec, Start,
+    accepts_hand_over, next_to_stop, refused_not_listed, spec_named, Grant, RestartSpec,
+    ServiceSpec, Start,
 };
 use clean_slate_service_lifecycle::{
     ticks_add, ticks_reached, DependencyEdge, DependencyMetadata, HealthFailureReason,
@@ -190,6 +191,9 @@ pub struct SystemInit<C, D, const N: usize> {
     /// #582: why the last launch was refused, until [`Self::take_launch_refusal`] takes it.
     /// Only a refusal init reports itself: the kernel records a not-listed refusal (#596).
     launch_refusal: Option<LaunchRefusal>,
+    /// How many times init has looked a requested name up (#596 tests).
+    #[cfg(test)]
+    name_looks: core::cell::Cell<usize>,
 }
 
 impl<C, D, const N: usize> SystemInit<C, D, N>
@@ -219,6 +223,8 @@ where
             settled_announced: false,
             system_stop: None,
             launch_refusal: None,
+            #[cfg(test)]
+            name_looks: core::cell::Cell::new(0),
         };
         init.emit(format_args!(
             "[INIT] started pid={self_pid} services={}",
@@ -912,8 +918,13 @@ where
     /// (`LAUNCHER_FROM_UNLISTED_STARTER`), set when init received it, never init's own view of
     /// which instance is live. Anyone else is answered as for a name no row has, by the rule
     /// (`refused_not_listed`) the kernel recorded the refusal by at that receive (#596), so the
-    /// two cannot disagree; init then does exactly what it does for a name no row has: the
-    /// same answer, the same one line, and no report.
+    /// two cannot disagree.
+    ///
+    /// Both refusals take the same path (#596): one look for the name ([`Self::slot_named`],
+    /// every slot, every byte), then the one `UnknownName` exit, which writes the same line.
+    /// Nothing after the look compares a name again, and nothing before it depends on the name,
+    /// so init does the same work for an unlisted row as for a name no row has; what still
+    /// differs is the kernel's one audit-ring append at the receive.
     ///
     /// #582: a refusal because a system stop is under way is left for
     /// [`Self::take_launch_refusal`], which the caller calls once it has posted the answer and
@@ -927,28 +938,39 @@ where
     ) -> (StartResult, u32) {
         // A refusal a caller did not take belongs to an earlier request, never this one.
         self.launch_refusal = None;
-        self.launch_as(now, name, requester, from_starter, false)
+        let index = self.slot_named(name);
+        let row = index
+            .and_then(|index| self.slots[index])
+            .map(|slot| slot.spec);
+        match index.filter(|_| !refused_not_listed(row, from_starter)) {
+            Some(index) => self.launch_slot(now, index, None),
+            None => {
+                let _ = self.emit(format_args!(
+                    "[INIT] launch result=unknown-name pid={requester}"
+                ));
+                (StartResult::UnknownName, 0)
+            }
+        }
     }
 
     /// #459: a launcher client asks for the row named `name` with the file it staged for that
-    /// row attached (`START_WITH`). As [`Self::launch`], but only for a requester that is the
-    /// live instance of a row holding `Grant::OpenWith` (else `HandOverRefused`, logged), and
-    /// the start passes `requester` to the kernel, which attaches the hand-over only if that
-    /// very instance staged it for this very row; a refusal there starts nothing
-    /// (`HandOverRefused`). A row that is already running gets nothing (`AlreadyRunning`).
+    /// row attached (`START_WITH`). Only for a requester that is the live instance of a row
+    /// holding `Grant::OpenWith` (else `HandOverRefused`, logged), and (#600) only for a row
+    /// that takes a hand-over (`accepts_hand_over`, Documents) and, as for [`Self::launch`], is
+    /// not an unlisted row asked for by anyone but the serial shell. Every other name, whether
+    /// no row has it, its row takes no hand-over, or its row is not listed, gets one answer,
+    /// `HandOverRefused` with service 0, and one line, decided by the one name look before
+    /// any row's state is read and without a start control to the kernel: so a `START_WITH`
+    /// tells a client nothing about which rows exist or what state they are in. For the row
+    /// that takes it the answer says that row's state (`AlreadyRunning`, `Busy`, `Refused`), as
+    /// a client needs to tell the person, and the start passes `requester` to the kernel, which
+    /// attaches the hand-over only if that very instance staged it for this very row; a refusal
+    /// there starts nothing (`HandOverRefused` with the row's id).
     ///
-    /// Any answer but `Started` and `HandOverRefused` (the kernel used the stage up then)
-    /// came without the kernel seeing the stage, so init asks the kernel to discard it: a stage
-    /// serves one `START_WITH` at most, and a later `START_WITH` needs a fresh one.
-    ///
-    /// An unlisted row is refused by `from_starter` exactly as for [`Self::launch`] (#596), and
-    /// a refusal during a system stop is left for [`Self::take_launch_refusal`] (#582). The
-    /// grant check below (`no open-with grant`) stays a console line, the same whatever the
-    /// name. The discard runs before the answer for an unlisted row and a name no row has
-    /// alike (row 0, the same kernel call), so nothing init does tells them apart on this
-    /// path either. A requester without the grant is answered `HandOverRefused` whatever the
-    /// name; its start of an unlisted row was still recorded as not listed by the kernel,
-    /// which it is.
+    /// Any answer that came without the kernel seeing the stage (all but `Started` and the
+    /// kernel's own `HandOverRefused`) has init ask the kernel to discard it, for row 0 when
+    /// the name was refused: a stage serves one `START_WITH` at most. The grant check
+    /// (`no open-with grant`) stays a console line and discards nothing, as before.
     pub fn launch_with_hand_over(
         &mut self,
         now: MonotonicTicks,
@@ -974,8 +996,20 @@ where
             ));
             return (StartResult::HandOverRefused, 0);
         }
-        let (result, service) = self.launch_as(now, name, requester, from_starter, true);
-        if !matches!(result, StartResult::Started | StartResult::HandOverRefused) {
+        let index = self.slot_named(name);
+        let row = index
+            .and_then(|index| self.slots[index])
+            .map(|slot| slot.spec);
+        let takes = row.is_some_and(|row| accepts_hand_over(row.id))
+            && !refused_not_listed(row, from_starter);
+        let (result, service) = match index.filter(|_| takes) {
+            Some(index) => self.launch_slot(now, index, Some(requester)),
+            None => {
+                let _ = self.emit(format_args!("[INIT] start-with refused pid={requester}"));
+                (StartResult::HandOverRefused, 0)
+            }
+        };
+        if service == 0 || !matches!(result, StartResult::Started | StartResult::HandOverRefused) {
             let discarded = self
                 .supervisor
                 .discard_hand_over(ServiceId(service), requester);
@@ -988,86 +1022,60 @@ where
         (result, service)
     }
 
-    /// [`Self::launch_named`], then for every `UnknownName` answer (a name no row has, or a row
-    /// that is not listed asked for by anyone but the serial shell) the same one line, which
-    /// names the client and not which of the two it was (#596): the kernel's audit record says
-    /// that. The line is written for both, so an operator on serial still sees the refused
-    /// attempt, and its cost tells a client nothing.
-    fn launch_as(
-        &mut self,
-        now: MonotonicTicks,
-        name: &[u8],
-        requester: u64,
-        from_starter: bool,
-        hand_over: bool,
-    ) -> (StartResult, u32) {
-        let (result, service) = self.launch_named(now, name, requester, from_starter, hand_over);
-        if result == StartResult::UnknownName {
-            let _ = self.emit(format_args!(
-                "[INIT] launch result=unknown-name pid={requester}"
-            ));
+    /// #596: the slot whose row's launch name is `name`: every slot is looked at and every
+    /// name compared over all its bytes (`spec_named`), whatever `name` is and wherever (or
+    /// whether) a row has it. The only place init compares a requested name.
+    fn slot_named(&self, name: &[u8]) -> Option<usize> {
+        #[cfg(test)]
+        self.name_looks.set(self.name_looks.get() + 1);
+        let mut found = None;
+        for (index, slot) in self.slots.iter().enumerate() {
+            let named = slot.is_some_and(|slot| spec_named(slot.spec, name));
+            if named & found.is_none() {
+                found = Some(index);
+            }
         }
-        (result, service)
+        found
     }
 
-    fn launch_named(
+    /// How many times [`Self::slot_named`] has looked for a name.
+    #[cfg(test)]
+    pub(crate) fn name_looks(&self) -> usize {
+        self.name_looks.get()
+    }
+
+    /// Starts slot `index`'s row on request, attaching the hand-over `hand_over_from` staged
+    /// for it (#459), unless a system stop is under way or its state answers otherwise.
+    fn launch_slot(
         &mut self,
         now: MonotonicTicks,
-        name: &[u8],
-        requester: u64,
-        from_starter: bool,
-        hand_over: bool,
+        index: usize,
+        hand_over_from: Option<u64>,
     ) -> (StartResult, u32) {
-        let row = row_named(self.slots.iter().flatten().map(|slot| slot.spec), name);
-        if refused_not_listed(row, from_starter) {
+        let Some(slot) = self.slots[index] else {
             return (StartResult::UnknownName, 0);
-        }
+        };
+        let service = slot.spec.id.0;
         if self.system_stop.is_some() {
-            let service = self
-                .slots
-                .iter()
-                .flatten()
-                .find(|slot| {
-                    slot.spec
-                        .launch_name
-                        .is_some_and(|own| own.as_bytes() == name)
-                })
-                .map_or(0, |slot| slot.spec.id.0);
-            if service == 0 {
-                return (StartResult::UnknownName, 0);
-            }
             let _ = self.emit(format_args!(
                 "[INIT] launch service={service} result=refused: system stopping"
             ));
             self.launch_refusal = Some(LaunchRefusal::SystemStopping);
             return (StartResult::Refused, service);
         }
-        let Some(index) = self.slots.iter().position(|slot| {
-            slot.is_some_and(|slot| {
-                slot.spec
-                    .launch_name
-                    .is_some_and(|own| own.as_bytes() == name)
-            })
-        }) else {
-            return (StartResult::UnknownName, 0);
-        };
-        let Some(slot) = self.slots[index] else {
-            return (StartResult::UnknownName, 0);
-        };
-        let service = slot.spec.id.0;
         let result = match self.app_state(&slot) {
             AppState::Starting | AppState::Running => StartResult::AlreadyRunning,
             AppState::Restarting => StartResult::Busy,
             AppState::Down => StartResult::Refused,
             AppState::Idle if slot.progress != Progress::Idle => StartResult::Busy,
-            AppState::Idle => self.start_on_request(index, now, hand_over.then_some(requester)),
+            AppState::Idle => self.start_on_request(index, now, hand_over_from),
         };
         let _ = self.emit(format_args!(
             "[INIT] launch name={} service={service} result={}",
             slot.spec.launch_name.unwrap_or(""),
             result.name()
         ));
-        if hand_over {
+        if let Some(requester) = hand_over_from {
             // A line of its own: one console message holds 64 bytes.
             let _ = self.emit(format_args!(
                 "[INIT] hand-over from={requester} service={service}"

@@ -254,7 +254,7 @@ mod tests {
     use super::*;
     use crate::system_init::tests::{Harness, SharedLog};
     use clean_slate_native_abi::launcher::StopAction;
-    use clean_slate_native_abi::launcher::{AppName, AppState};
+    use clean_slate_native_abi::launcher::{AppName, AppState, LauncherFrameError};
     use clean_slate_service_fixtures::manifest::{
         Grant, Liveness, RestartSpec, ServiceImage, ServiceSpec, Start, CONSOLE_SERVICE_SPEC,
         PLAYGROUND_SERVICE_SPEC, SYSTEM_MANIFEST,
@@ -844,7 +844,8 @@ mod tests {
         assert_eq!(rig.harness.starts_of(DOCUMENTS_SERVICE_ID), 1);
         // A refused arm used the stage up already: init asks for no discard after it.
         assert_eq!(rig.harness.kernel.0.borrow().discarded.len(), 1);
-        // A name no row has: the stage is discarded too, for row 0.
+        // A name no row has (#600: refused as any row that takes no hand-over): the stage is
+        // discarded too, for row 0.
         rig.harness
             .kernel
             .0
@@ -855,7 +856,7 @@ mod tests {
         assert_eq!(
             rig.last(),
             LauncherEvent::StartResult {
-                result: StartResult::UnknownName,
+                result: StartResult::HandOverRefused,
                 service: 0,
             }
         );
@@ -894,21 +895,32 @@ mod tests {
     fn init_does_the_same_for_an_unlisted_row_and_an_unknown_name_up_to_its_next_receive() {
         let (mut rig, [_, desktop, terminal]) = unlisted_rig();
         let log = traced(&mut rig);
-        for pid in [desktop, terminal, 999] {
-            let unlisted = actions_for(&mut rig, &log, |rig| {
-                rig.request_from(7, pid, start("hostile-window"))
-            });
-            let unknown = actions_for(&mut rig, &log, |rig| {
-                rig.request_from(7, pid, start("hostile-windox"))
-            });
-            assert_eq!(unlisted, unknown, "pid {pid}");
-            assert_eq!(unlisted.len(), 2, "{unlisted:?}");
-            assert_eq!(
-                unlisted[0],
-                format!("[INIT] launch result=unknown-name pid={pid}")
-            );
-            assert!(unlisted[1].starts_with("port: post 7 "), "{unlisted:?}");
-            assert!(unlisted[1].contains("UnknownName"), "{unlisted:?}");
+        // During a system stop too: neither is a stop refusal.
+        for stopping in [false, true] {
+            if stopping {
+                rig.harness.init.request_system_stop(2, StopAction::Stay);
+            }
+            for pid in [desktop, terminal, 999] {
+                // One look for the name, and only one, for each: no second, name-dependent step.
+                let looks = rig.harness.init.name_looks();
+                let unlisted = actions_for(&mut rig, &log, |rig| {
+                    rig.request_from(7, pid, start("hostile-window"))
+                });
+                assert_eq!(rig.harness.init.name_looks() - looks, 1);
+                let looks = rig.harness.init.name_looks();
+                let unknown = actions_for(&mut rig, &log, |rig| {
+                    rig.request_from(7, pid, start("hostile-windox"))
+                });
+                assert_eq!(rig.harness.init.name_looks() - looks, 1);
+                assert_eq!(unlisted, unknown, "pid {pid}");
+                assert_eq!(unlisted.len(), 2, "{unlisted:?}");
+                assert_eq!(
+                    unlisted[0],
+                    format!("[INIT] launch result=unknown-name pid={pid}")
+                );
+                assert!(unlisted[1].starts_with("port: post 7 "), "{unlisted:?}");
+                assert!(unlisted[1].contains("UnknownName"), "{unlisted:?}");
+            }
         }
         assert!(rig.port.refusals.is_empty(), "init reports neither");
         assert_eq!(rig.harness.init.take_launch_refusal(), None);
@@ -1090,35 +1102,167 @@ mod tests {
         UNLISTED[5],
     ];
 
-    /// #459 with #582: a `START_WITH` during a system stop is answered `Refused`, then
-    /// reported, as a `START` is. Init's own grant check stays a console line, reported nowhere.
+    /// #459 with #582: a `START_WITH` of Documents during a system stop is answered `Refused`,
+    /// then reported, as a `START` is. Init's own grant check stays a console line, reported
+    /// nowhere, and so does (#600) a `START_WITH` of a row that takes no hand-over.
     #[test]
     fn a_refused_start_with_is_answered_then_reported_as_a_start_is() {
-        let mut rig = Rig::new(UNLISTED_OPEN_WITH);
+        let mut rig = Rig::new(HAND_OVER);
         rig.report(CONSOLE_SERVICE_ID, LifecycleEventKind::Ready);
-        for client in [
-            SYSTEM_SHELL_SERVICE_ID,
-            DESKTOP_SHELL_SERVICE_ID,
-            TERMINAL_SHELL_SERVICE_ID,
-        ] {
+        for client in [SYSTEM_SHELL_SERVICE_ID, DESKTOP_SHELL_SERVICE_ID] {
             rig.report(client, LifecycleEventKind::Ready);
         }
-        let opener = rig.pid_of(TERMINAL_SHELL_SERVICE_ID);
+        let opener = rig.pid_of(SYSTEM_SHELL_SERVICE_ID);
         let log = traced(&mut rig);
         rig.harness.init.request_system_stop(2, StopAction::Stay);
         let actions = actions_for(&mut rig, &log, |rig| {
-            rig.request_from(7, opener, start_with("playground"))
+            rig.request_from(7, opener, start_with("documents"))
         });
         let post = actions
             .iter()
             .position(|line| line.starts_with("port: post"))
             .expect("an answer");
         assert_eq!(actions[post + 1..], ["port: report SystemStopping"]);
-        assert_eq!(rig.last(), result(StartResult::Refused));
+        assert_eq!(
+            rig.last(),
+            LauncherEvent::StartResult {
+                result: StartResult::Refused,
+                service: DOCUMENTS_SERVICE_ID.0,
+            }
+        );
         assert_eq!(rig.port.refusals, [LaunchRefusal::SystemStopping]);
+        rig.request_from(7, opener, start_with("playground"));
         let desktop = rig.pid_of(DESKTOP_SHELL_SERVICE_ID);
-        rig.request_from(7, desktop, start_with("playground"));
+        rig.request_from(7, desktop, start_with("documents"));
         assert_eq!(rig.port.refusals.len(), 1);
+    }
+
+    /// An at-boot row with a launch name, for the `START_WITH` matrix below.
+    const fn named_row(id: u32, name: &'static str, restart: RestartSpec) -> ServiceSpec {
+        ServiceSpec {
+            launch_name: Some(name),
+            restart,
+            ..client_row(ServiceId(id))
+        }
+    }
+
+    const RUNNING: ServiceId = ServiceId(0x6101);
+    const RESTARTING: ServiceId = ServiceId(0x6102);
+    const DOWN: ServiceId = ServiceId(0x6103);
+
+    /// #600: the serial shell holding open-with, Documents, and rows that take no hand-over in
+    /// each state a client could tell apart: running, restarting, down, idle (the playground),
+    /// and the unlisted hostile window.
+    static START_WITH_MATRIX: &[ServiceSpec] = &[
+        CONSOLE_SERVICE_SPEC,
+        ServiceSpec {
+            grants: &[Grant::OpenWith],
+            ..client_row(SYSTEM_SHELL_SERVICE_ID)
+        },
+        HAND_OVER[3],
+        named_row(RUNNING.0, "running-app", RestartSpec::Never),
+        named_row(
+            RESTARTING.0,
+            "restarting-app",
+            RestartSpec::OnFailure {
+                max_attempts: 3,
+                backoff_base_ns: 1_000_000_000_000,
+                initial_delay_ns: 1_000_000_000_000,
+            },
+        ),
+        named_row(DOWN.0, "down-app", RestartSpec::Never),
+        UNLISTED[4],
+        HAND_OVER[4],
+    ];
+
+    /// #600: a `START_WITH` of any name but Documents' gets one answer (`hand-over-refused`,
+    /// service 0), one line and the same discard (row 0), whatever the row's state, whether
+    /// it is unlisted, and whether any row has the name, on a narrow connection and on a full
+    /// one alike: no kernel start control, no report, one name look. The client learns nothing
+    /// about which rows exist or their states.
+    #[test]
+    fn a_start_with_of_any_row_but_documents_gives_one_answer_whatever_the_row() {
+        let mut rig = Rig::new(START_WITH_MATRIX);
+        rig.report(CONSOLE_SERVICE_ID, LifecycleEventKind::Ready);
+        for row in [SYSTEM_SHELL_SERVICE_ID, RUNNING] {
+            rig.report(row, LifecycleEventKind::Ready);
+        }
+        rig.report(RESTARTING, LifecycleEventKind::Faulted);
+        rig.report(DOWN, LifecycleEventKind::Faulted);
+        let state = |rig: &Rig, id: ServiceId| {
+            rig.harness
+                .init
+                .launch_entries()
+                .find(|entry| entry.service == id.0)
+                .map(|entry| entry.state)
+        };
+        assert_eq!(state(&rig, RUNNING), Some(AppState::Running));
+        assert_eq!(state(&rig, RESTARTING), Some(AppState::Restarting));
+        assert_eq!(state(&rig, DOWN), Some(AppState::Down));
+        assert_eq!(state(&rig, PLAYGROUND_SERVICE_ID), Some(AppState::Idle));
+        let opener = rig.pid_of(SYSTEM_SHELL_SERVICE_ID);
+        let log = traced(&mut rig);
+        let refused = LauncherEvent::StartResult {
+            result: StartResult::HandOverRefused,
+            service: 0,
+        };
+        for rights in [
+            Rights::LAUNCH_CONNECT,
+            Rights::LAUNCH_CONNECT.union(Rights::LAUNCH_START),
+        ] {
+            let mut seen = Vec::new();
+            for name in [
+                "running-app",
+                "restarting-app",
+                "down-app",
+                "playground",
+                "hostile-window",
+                "no-such-row",
+            ] {
+                let looks = rig.harness.init.name_looks();
+                let actions = actions_for(&mut rig, &log, |rig| {
+                    rig.harness
+                        .kernel
+                        .0
+                        .borrow_mut()
+                        .staged
+                        .push((opener, DOCUMENTS_SERVICE_ID));
+                    rig.request_with(9, rights, opener, 0, start_with(name));
+                });
+                assert_eq!(rig.harness.init.name_looks() - looks, 1, "{name}");
+                assert_eq!(rig.last(), refused, "{name}");
+                assert!(
+                    !actions
+                        .iter()
+                        .any(|line| line.starts_with("kernel: control")
+                            || line.starts_with("kernel: start")
+                            || line.contains("report")),
+                    "{name}: {actions:?}"
+                );
+                seen.push(actions);
+            }
+            assert!(seen.windows(2).all(|pair| pair[0] == pair[1]), "{seen:?}");
+            assert_eq!(
+                seen[0],
+                [
+                    format!("[INIT] start-with refused pid={opener}"),
+                    format!("kernel: discard ServiceId(0) from={opener}"),
+                    format!("port: post 9 {:?}", Ok::<_, LauncherFrameError>(refused)),
+                ]
+            );
+            assert!(seen[0][0].len() < 64);
+        }
+        assert!(
+            rig.harness.kernel.0.borrow().staged.is_empty(),
+            "every stage went"
+        );
+        // Only the boot's starts: none for any `START_WITH`.
+        for id in [RUNNING, RESTARTING, DOWN] {
+            assert_eq!(rig.harness.starts_of(id), 1, "{id:?}");
+        }
+        assert_eq!(rig.harness.starts_of(PLAYGROUND_SERVICE_ID), 0);
+        assert_eq!(rig.harness.starts_of(HOSTILE_SERVICE_ID), 0);
+        assert!(rig.port.refusals.is_empty());
     }
 
     /// #600: a connection with `LAUNCH_CONNECT` alone (the file picker's) may only

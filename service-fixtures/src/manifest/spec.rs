@@ -346,13 +346,27 @@ pub fn row_named<'a>(
 ) -> Option<&'a ServiceSpec> {
     let mut found = None;
     for spec in rows {
-        let own = spec.launch_name.unwrap_or("").as_bytes();
-        let same = spec.launch_name.is_some() & !name.is_empty() & same_name(own, name);
-        if same & found.is_none() {
+        if spec_named(spec, name) & found.is_none() {
             found = Some(spec);
         }
     }
     found
+}
+
+/// #596: whether `spec`'s launch name is `name`, with the same work whatever either is: a row
+/// without a launch name, or an empty `name`, never matches. [`row_named`]'s comparison, for a
+/// caller that keeps its rows its own way (init's slots).
+pub fn spec_named(spec: &ServiceSpec, name: &[u8]) -> bool {
+    let own = spec.launch_name.unwrap_or("").as_bytes();
+    spec.launch_name.is_some() & !name.is_empty() & same_name(own, name)
+}
+
+/// #459, #600: whether the row `target` takes a hand-over (`START_WITH`): Documents, the only
+/// app whose launch reads one. The kernel stages and arms a hand-over only for such a row, and
+/// init answers a `START_WITH` of any other name with one uniform refusal before it looks at
+/// any row's state, so the answer says nothing about which rows exist.
+pub const fn accepts_hand_over(target: ServiceId) -> bool {
+    target.0 == crate::DOCUMENTS_SERVICE_ID.0
 }
 
 /// Whether two names of at most `LAUNCHER_NAME_MAX` bytes are equal, comparing every byte

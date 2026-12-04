@@ -13,13 +13,17 @@
 //! latter on the record init gets (`LAUNCHER_FROM_UNLISTED_STARTER` in its `reason`), and when
 //! `refused_not_listed` holds it writes the refusal record before the receive returns. Init
 //! answers from the stamp by the same rule on the same manifest (`manifest_for` of the one boot
-//! word both are given), so the record is written exactly when init refuses the row for that
-//! reason (a `START_WITH` from a requester without the open-with grant init answers
-//! `hand-over-refused` before it looks at the name; nothing starts either way), and init does
-//! nothing else for an unlisted row it would not do for a name no row has: no report, no line
-//! of its own. A client pipelining requests sees the same work from
-//! init for both; the kernel's own work at receive is the same lookups for every request, and
-//! the one ring append for a refused unlisted row.
+//! word both are given), so the record is written exactly when the request names an unlisted
+//! row from anyone but the starter, and init never starts the row then. For a `START` init
+//! refuses it for that reason; a `START_WITH` init refuses before that rule is reached, for
+//! want of the open-with grant or (#600) because the row takes no hand-over, answered as every
+//! such name is. Init's work is the same for an unlisted row as for a name no row has, down
+//! to the instruction: one look for the name over every slot and byte, the same exit, the
+//! same line and answer, no report. The kernel's work at receive is the same lookups for every
+//! request; what differs is its one append of the record to the in-memory audit ring, before
+//! the receive returns. A request the kernel judged and recorded but that init then does not
+//! answer (its client slots all taken, so it disconnects the client, or the copy of the record
+//! out to init fails) still leaves its record.
 //!
 //! **No start right (#600): at receive.** A connection whose capability lacks `LAUNCH_START`
 //! (the file picker's, `Grant::LauncherStartWith`) may send `START_WITH` and nothing that lists
