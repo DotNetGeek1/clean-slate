@@ -987,17 +987,15 @@ where
             AppState::Idle if slot.progress != Progress::Idle => StartResult::Busy,
             AppState::Idle => self.start_on_request(index, now, hand_over.then_some(requester)),
         };
+        let _ = self.emit(format_args!(
+            "[INIT] launch name={} service={service} result={}",
+            slot.spec.launch_name.unwrap_or(""),
+            result.name()
+        ));
         if hand_over {
+            // A line of its own: one console message holds 64 bytes.
             let _ = self.emit(format_args!(
-                "[INIT] launch name={} service={service} result={} hand-over-from={requester}",
-                slot.spec.launch_name.unwrap_or(""),
-                result.name()
-            ));
-        } else {
-            let _ = self.emit(format_args!(
-                "[INIT] launch name={} service={service} result={}",
-                slot.spec.launch_name.unwrap_or(""),
-                result.name()
+                "[INIT] hand-over from={requester} service={service}"
             ));
         }
         (result, service)

@@ -675,10 +675,19 @@ mod tests {
             [(DOCUMENTS_SERVICE_ID, opener)]
         );
         let line = format!(
-            "[INIT] launch name=documents service={} result=started hand-over-from={opener}",
+            "[INIT] hand-over from={opener} service={}",
             DOCUMENTS_SERVICE_ID.0
         );
-        assert_eq!(rig.harness.lines_with(&line).len(), 1, "{line}");
+        // One console message holds 64 bytes.
+        assert!(line.len() <= 64);
+        // One for each of the opener's three starts with a hand-over: the two the kernel
+        // refused and this one.
+        assert_eq!(rig.harness.lines_with(&line).len(), 3, "{line}");
+        let started = format!(
+            "[INIT] launch name=documents service={} result=started",
+            DOCUMENTS_SERVICE_ID.0
+        );
+        assert_eq!(rig.harness.lines_with(&started).len(), 1, "{started}");
         // Running now: a second open gets nothing, and the kernel is not asked.
         rig.harness
             .kernel

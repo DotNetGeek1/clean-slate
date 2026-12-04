@@ -15,7 +15,7 @@
 //!    and `hostile-sibling.txt` in home and `Documents/clip.txt`. #459: `open
 //!    hostile-sibling.txt` in the serial shell starts Documents with that one home file
 //!    handed to it ([`check_handed_documents`]): init passes the shell's pid with the start
-//!    (`hand-over-from=`), the kernel gives it (`[HAND] give ... result=given`), Documents'
+//!    (`[INIT] hand-over from=<shell>`), the kernel gives it (`[HAND] give ... result=given`), Documents'
 //!    launch audit counts the one file (`handed-over=1`) and nothing else of home, and it
 //!    opens the file's 7 bytes. A rail click focuses Documents, a click opens `clip.txt`, and
 //!    Ctrl+A, Ctrl+C copy its 15 bytes (`[DOC ] copy bytes=15`). `start hostile-window` starts the window's row
@@ -1348,19 +1348,21 @@ fn window_steps(session: &mut Session, shell: u64) -> Result<u64, XtaskError> {
 }
 
 /// #459: `open hostile-sibling.txt` typed in the serial shell `shell` started Documents with
-/// that file: init started the row for the shell (`hand-over-from=<shell>`), the kernel gave
+/// that file: init started the row for the shell (`[INIT] hand-over from=<shell>`), the kernel gave
 /// the new instance the one file read only, its launch audit counted that file and matched its
 /// row otherwise, and Documents opened the file's bytes (`secret` and a newline). Returns
 /// Documents' pid, the file's id and the lines matched.
 fn check_handed_documents(segment: &str, shell: u64) -> Result<(u64, u64, Vec<String>), String> {
     let mut matched = Vec::new();
-    let init = format!(
-        "[INIT] launch name={DOCUMENTS_NAME} service={DOCUMENTS} result=started hand-over-from={shell}"
-    );
-    let line = whole_lines(segment)
-        .find(|line| line.contains(&init))
-        .ok_or_else(|| format!("no {init:?}"))?;
-    matched.push(line.trim_end().to_owned());
+    for init in [
+        format!("[INIT] launch name={DOCUMENTS_NAME} service={DOCUMENTS} result=started"),
+        format!("[INIT] hand-over from={shell} service={DOCUMENTS}"),
+    ] {
+        let line = whole_lines(segment)
+            .find(|line| line.trim_end().ends_with(&init))
+            .ok_or_else(|| format!("no {init:?}"))?;
+        matched.push(line.trim_end().to_owned());
+    }
     let pid = launched_pid(segment, DOCUMENTS)?;
     let give = format!("[HAND] give from={shell} to={pid} service={DOCUMENTS:#x} object=");
     let (_, rest) = whole_line(segment, &give).ok_or_else(|| format!("no {give:?}"))?;
@@ -2224,7 +2226,8 @@ mod tests {
     fn documents_started_with_the_handed_over_file_is_checked_whole() {
         let authority = "[SVC ] authority service=21253 pid=14 lifecycle-control=0 console=1 block-device=0 object-service=0 network=0 net-client=0 net-client-entitlement=0 tmp-objects=2 gfx-serve=0 gfx-shell=0 gfx-client=1 gfx-settings=0 display=0 input=0 audit-read=0 audit-store=0 con-serve=0 con-device=0 con-client=1 launch-serve=0 launch-client=0 power=0 observe=0 ledger-serve=0 ledger-read=0 ledger-names=0 app-names=0 handed-over=1 other=0 revoked=0 allowance=0 owned-endpoints=0 ports=0 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=0 linux=0 console-input=0 matches-manifest=1";
         let lines = [
-            "[IPC ] console pid=1: [INIT] launch name=documents service=21253 result=started hand-over-from=7",
+            "[IPC ] console pid=1: [INIT] launch name=documents service=21253 result=started",
+            "[IPC ] console pid=1: [INIT] hand-over from=7 service=21253",
             "[SVC ] launch service=21253 pid=14 gen=1",
             "[HAND] give from=7 to=14 service=0x5305 object=0x8000000000000006 rights=read result=given",
             authority,
@@ -2236,10 +2239,11 @@ mod tests {
         let segment = transcript(&lines);
         let (pid, object, matched) = check_handed_documents(&segment, 7).unwrap();
         assert_eq!((pid, object), (14, 0x8000_0000_0000_0006));
-        assert_eq!(matched.len(), 3);
+        assert_eq!(matched.len(), 4);
         // Each missing or different line fails it.
         for (from, to) in [
-            ("hand-over-from=7", "hand-over-from=8"),
+            ("hand-over from=7", "hand-over from=8"),
+            ("result=started", "result=busy"),
             ("result=given", "result=refused"),
             ("rights=read", "rights=read-write"),
             ("handed-over=1 other=0", "handed-over=0 other=0"),
