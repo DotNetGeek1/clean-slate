@@ -225,7 +225,7 @@ impl ServiceLifecycleController {
 
     /// Queues `event` and wakes the lifecycle waiters. It and [`Self::push_terminal_pending`]
     /// count themselves in [`HELD`] (#576) for the wake, the only call out of the controller the
-    /// `notify_*` methods make.
+    /// `notify_*` methods make that can reach code taking the controller.
     #[allow(dead_code)]
     fn push_pending(&mut self, event: LifecycleEvent) -> Result<(), LifecycleControlError> {
         let _held = HELD.enter();
@@ -2082,8 +2082,9 @@ pub(crate) unsafe fn service_lifecycle_controller_mut() -> &'static mut ServiceL
 /// It must not be reached while a `&mut` controller is live: from inside a controller method,
 /// or while a caller still uses a reference it took from [`service_lifecycle_controller_mut`].
 /// Shipped kernels do not check this. In host tests and `system-test-hooks` kernels the
-/// [`HELD`] count below catches it inside every controller method that calls out; it does not
-/// see a `let controller = service_lifecycle_controller_mut()` binding held by any other caller
+/// [`HELD`] count below catches it inside the controller methods counted there, which are the
+/// ones whose calls out can reach code that takes the controller. It does not see a
+/// `let controller = service_lifecycle_controller_mut()` binding held by any other caller
 /// across a call that reaches here. The scheduler and the process registry have counts of
 /// their own (#576).
 ///
@@ -2100,9 +2101,24 @@ pub(crate) fn with_service_lifecycle_controller<R>(
 /// #521: a controller method that calls out of the controller (to launch, grant, tear down or
 /// wake a service) holds `&mut self` until it returns, so nothing it reaches may take the
 /// controller again, not even to read it: what it needs is passed down instead. Host tests and
-/// `system-test-hooks` kernels count those methods here while they run (#576: every method that
-/// calls out, the lifecycle wakes included), and both accessors above refuse the controller
-/// while the count is not zero. Other kernels compile none of it.
+/// `system-test-hooks` kernels count here, while they run, the methods whose calls out can reach
+/// code that takes the controller, and both accessors above refuse the controller while the
+/// count is not zero. Other kernels compile none of it.
+///
+/// Counted (#521, #576): `start_service`, `terminate_service`, `request_stop`,
+/// `terminate_overdue_stops`, `handle_control_request_at`, `apply_instance_grants_with_rollback`,
+/// `apply_child_grants`, `grant_network_client_capability`, `report_ready_from_pid`,
+/// `store_health_report`, and `push_pending` / `push_terminal_pending`, whose lifecycle wakes
+/// are the only call out the `notify_*` methods make.
+///
+/// Not counted, because nothing they call out to takes the controller: the methods whose only
+/// calls out are the serial log (`declare_service`, `log_*`, and the logging in
+/// `notify_exit_trap_live_process`, whose wake goes through `push_terminal_pending`), the TSC
+/// clock (`poll_pending_event`), or the lifecycle capability table and the audit ring it records
+/// to (`clear`, `grant_lifecycle_control_capability`, `acquire_block_device_capability`,
+/// `authorize_block_device_request`, `authorize_lifecycle_control`); and
+/// `poll_pending_event_authorized`, whose one other call out is the M4 recovery self-test's
+/// observer, which touches only that self-test's state.
 static HELD: HeldCount =
     HeldCount::new("lifecycle controller taken again inside a controller method (#521)");
 
