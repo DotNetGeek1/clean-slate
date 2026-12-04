@@ -1629,16 +1629,20 @@ impl LedgerIndex {
                 let summary = self.summary_for(access.app);
                 summary.touch(at);
                 let object = access.resource_id;
-                // #573: a full list gives up a file known gone first (the gone one seen longest
-                // ago), so saving, which leaves a gone object each time, keeps live files.
+                // #573: a full list gives up a file known gone first, so saving, which leaves a
+                // gone object each time, keeps live files. Among gone files, one the app created
+                // itself (a save's own objects) goes before one it only read, wrote or deleted,
+                // so the record that it deleted a file it did not make stays longest; then the
+                // one seen longest ago.
                 let known = summary.files().iter().any(|entry| entry.object == object);
                 let full = summary.file_count == LEDGER_FILES_PER_APP;
+                let created = 1 << FileAccess::Create.as_u8();
                 let gone = summary
                     .files()
                     .iter()
                     .enumerate()
                     .filter(|(_, entry)| entry.known.gone)
-                    .min_by_key(|(_, entry)| entry.last.key())
+                    .min_by_key(|(_, entry)| (entry.modes & created == 0, entry.last.key()))
                     .map(|(index, _)| index);
                 if let (false, true, Some(index)) = (known, full, gone) {
                     summary.files_rolled = summary.files_rolled.saturating_add(1);

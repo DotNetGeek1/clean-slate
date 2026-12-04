@@ -1216,3 +1216,46 @@ fn a_full_file_list_gives_up_gone_files_first() {
     bad[1] = 0b1_0000; // an unknown bit
     assert!(!back.decode_file_names(&bad));
 }
+
+/// #573 review N3: among gone files, one the app created itself goes before one it only
+/// deleted, though the deleted one was seen longer ago: the record that the app deleted a file
+/// it did not make stays.
+#[test]
+fn a_gone_file_the_app_made_goes_before_one_it_deleted() {
+    let mut index = LedgerIndex::new();
+    // File 0: deleted by the app, seen first. File 1: created by the app (a save's object).
+    index.apply(&file(SHELL, HOME_FILE, FileAccess::Delete, 1, 10), 0, 1);
+    index.apply(&file(SHELL, HOME_FILE + 1, FileAccess::Create, 1, 11), 0, 1);
+    for n in 2..LEDGER_FILES_PER_APP as u64 {
+        index.apply(
+            &file(SHELL, HOME_FILE + n, FileAccess::Read, 1, 10 + n),
+            0,
+            1,
+        );
+    }
+    {
+        let summary = index.slot_mut(0);
+        summary.files[0].known.gone = true;
+        summary.files[1].known.gone = true;
+    }
+    index.apply(
+        &file(SHELL, HOME_FILE + 100, FileAccess::Read, 1, 100),
+        0,
+        1,
+    );
+    let objects: Vec<u64> = index
+        .app(SHELL)
+        .unwrap()
+        .files()
+        .iter()
+        .map(|f| f.object)
+        .collect();
+    assert!(
+        !objects.contains(&(HOME_FILE + 1)),
+        "the app's own gone file goes"
+    );
+    assert!(
+        objects.contains(&HOME_FILE),
+        "the deletion of a file it did not make stays"
+    );
+}

@@ -16,8 +16,10 @@
 //! The ledger holds [`ACCESS_LEDGER_CAPACITY`] entries. When it is full a new (app, object,
 //! mode) takes the place of one already reported (#573: a Save in Documents makes a new
 //! object each time, so a boot of ordinary saving fills it): first an entry of an object the
-//! store no longer has, which no request can name again; then one with no repeats left to
-//! report; then the one reported longest ago. Every entry's first access was reported when it
+//! ledger itself saw deleted (a remove, a delete, or a rename over it: no request can name it
+//! again); then one with no repeats left to report; then the one reported longest ago. That is
+//! one pass over the entries, with no lookup in the store, so a full ledger costs a request
+//! [`ACCESS_LEDGER_CAPACITY`] comparisons at most. Every entry's first access was reported when it
 //! was made, so evicting loses no first access: an evicted (app, object, mode) that comes back
 //! is reported as a first access again, which the audit log then holds twice. What an eviction
 //! can lose is the repeats an entry had not reported yet, as a stop or an app that stops
@@ -80,6 +82,9 @@ pub struct AccessEntry {
     pub reported: u64,
     /// Monotonic ms of the last report.
     pub reported_at_ms: u64,
+    /// #573: the ledger noted a delete of the object (a remove, a delete, or a rename over
+    /// it), so no request can name it again.
+    pub gone: bool,
 }
 
 /// What [`AccessLedger::note`] did with an access.
@@ -112,8 +117,8 @@ impl AccessLedger {
     }
 
     /// Counts one access of `object` by `app` in `mode`, reached through `directory`, at
-    /// monotonic time `now_ms`. `exists` says whether the store still has an object; a full
-    /// ledger makes room as the module says.
+    /// monotonic time `now_ms`; a full ledger makes room as the module says. A delete marks
+    /// every entry of `object` gone, whichever app's.
     pub fn note(
         &mut self,
         app: u64,
@@ -121,8 +126,16 @@ impl AccessLedger {
         directory: u64,
         mode: FileAccess,
         now_ms: u64,
-        exists: impl Fn(u64) -> bool,
     ) -> Noted {
+        if mode == FileAccess::Delete {
+            for entry in self
+                .entries
+                .iter_mut()
+                .filter(|entry| entry.object == object)
+            {
+                entry.gone = true;
+            }
+        }
         if let Some(entry) = self
             .entries
             .iter_mut()
@@ -145,21 +158,22 @@ impl AccessLedger {
             count: 1,
             reported: 1,
             reported_at_ms: now_ms,
+            gone: mode == FileAccess::Delete,
         };
         if self.entries.len() < ACCESS_LEDGER_CAPACITY {
             self.entries.push(entry);
             return Noted::First;
         }
-        // Full: the entry to give up, by what giving it up costs. An object the store no
-        // longer has comes first, then an entry with nothing left to report, then the entry
-        // reported longest ago.
+        // Full: the entry to give up, by what giving it up costs. An object seen deleted comes
+        // first, then an entry with nothing left to report, then the entry reported longest
+        // ago. One pass, nothing looked up.
         let victim = self
             .entries
             .iter()
             .enumerate()
             .min_by_key(|(_, entry)| {
                 (
-                    exists(entry.object),
+                    !entry.gone,
                     entry.count > entry.reported,
                     entry.reported_at_ms,
                 )
@@ -923,21 +937,22 @@ mod tests {
     fn a_full_ledger_makes_room_and_never_loses_a_first_access() {
         let mut ledger = AccessLedger::new();
         let file = |n: u64| 0x8000_0000_0000_0000 + n;
-        let all_live = |_: u64| true;
         for n in 0..ACCESS_LEDGER_CAPACITY as u64 {
             assert_eq!(
-                ledger.note(SHELL, file(n), HOME, FileAccess::Read, n, all_live),
+                ledger.note(SHELL, file(n), HOME, FileAccess::Read, n),
                 Noted::First
             );
         }
-        // Entry 3 has a repeat it has not reported; entry 7's object is gone.
+        // Entry 3 has a repeat it has not reported.
         assert_eq!(
-            ledger.note(SHELL, file(3), HOME, FileAccess::Read, 3, all_live),
+            ledger.note(SHELL, file(3), HOME, FileAccess::Read, 3),
             Noted::Repeat(2)
         );
-        let gone = |object: u64| object != file(7);
+        // #573 review N1: another app deletes file 7. The ledger marks every entry of it gone
+        // from the delete it notes (no lookup in the store: `note` is given none), and that
+        // entry is the one the delete's own new entry replaces.
         assert_eq!(
-            ledger.note(EDITOR, file(900), HOME, FileAccess::Read, 1000, gone),
+            ledger.note(EDITOR, file(7), HOME, FileAccess::Delete, 1000),
             Noted::First
         );
         assert_eq!(
@@ -945,9 +960,20 @@ mod tests {
             0,
             "gone first"
         );
-        // Then the oldest with nothing to report: entry 0, not entry 3.
+        assert_eq!(ledger.count_of(EDITOR, file(7), FileAccess::Delete), 1);
+        // Then the oldest with nothing to report: entry 0, not entry 3. The delete entry,
+        // itself gone, would go before it: it is the newest, so the one after shows the order.
         assert_eq!(
-            ledger.note(EDITOR, file(901), HOME, FileAccess::Read, 1001, all_live),
+            ledger.note(EDITOR, file(901), HOME, FileAccess::Read, 1001),
+            Noted::First
+        );
+        assert_eq!(
+            ledger.count_of(EDITOR, file(7), FileAccess::Delete),
+            0,
+            "gone, so first"
+        );
+        assert_eq!(
+            ledger.note(EDITOR, file(902), HOME, FileAccess::Read, 1002),
             Noted::First
         );
         assert_eq!(ledger.count_of(SHELL, file(0), FileAccess::Read), 0);
@@ -956,23 +982,43 @@ mod tests {
         assert_eq!(ledger.entries().len(), ACCESS_LEDGER_CAPACITY);
         // Evicted, then seen again: a first access again.
         assert_eq!(
-            ledger.note(SHELL, file(0), HOME, FileAccess::Read, 1002, all_live),
+            ledger.note(SHELL, file(0), HOME, FileAccess::Read, 1003),
             Noted::First
         );
         // Only entries with unreported repeats left: the one reported longest ago goes, and
         // its repeat is counted lost.
         let mut ledger = AccessLedger::new();
         for n in 0..ACCESS_LEDGER_CAPACITY as u64 {
-            ledger.note(SHELL, file(n), HOME, FileAccess::Read, 10 + n, all_live);
-            ledger.note(SHELL, file(n), HOME, FileAccess::Read, 10 + n, all_live);
+            ledger.note(SHELL, file(n), HOME, FileAccess::Read, 10 + n);
+            ledger.note(SHELL, file(n), HOME, FileAccess::Read, 10 + n);
         }
         assert_eq!(
-            ledger.note(EDITOR, file(999), HOME, FileAccess::Read, 5000, all_live),
+            ledger.note(EDITOR, file(999), HOME, FileAccess::Read, 5000),
             Noted::First
         );
         assert_eq!(ledger.count_of(SHELL, file(0), FileAccess::Read), 0);
         assert_eq!((ledger.lost(), ledger.evicted()), (1, 1));
         assert_eq!(ledger.entries().len(), ACCESS_LEDGER_CAPACITY);
+    }
+
+    /// #573 review N1: an app cycling reads over more objects than the ledger holds makes
+    /// every request evict, and each eviction is one pass over the entries with nothing looked
+    /// up in the store (`note` is given no store at all), so a request costs at most
+    /// [`ACCESS_LEDGER_CAPACITY`] comparisons, however many objects the store holds.
+    #[test]
+    fn eviction_is_one_pass_with_no_store_lookup() {
+        let mut ledger = AccessLedger::new();
+        let file = |n: u64| 0x8000_0000_0000_0000 + n;
+        // Every request past the capacity is a new (app, object, mode): each evicts.
+        for n in 0..2000u64 {
+            ledger.note(SHELL, file(n % 300), HOME, FileAccess::Read, n);
+            ledger.note(EDITOR, file(n % 300), HOME, FileAccess::Write, n);
+        }
+        assert!(ledger.evicted() > 1000);
+        assert_eq!(ledger.entries().len(), ACCESS_LEDGER_CAPACITY);
+        // `note` takes no store and no lookup: the bound is in its signature, and its only
+        // loop is over the entries.
+        let _: fn(&mut AccessLedger, u64, u64, u64, FileAccess, u64) -> Noted = AccessLedger::note;
     }
 
     /// #573, H1: Documents' Save writes a new file beside the one it saves and renames it over,

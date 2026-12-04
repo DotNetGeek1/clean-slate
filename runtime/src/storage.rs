@@ -403,7 +403,10 @@ impl Directory {
     /// was, whatever is committed later. [`Replaced::Staged`] when only the commit failed: the
     /// new table is staged, so the next commit (anyone's) makes the change durable, unless the
     /// storage service restarts first; the caller may commit again. `ENOSPC` (unchanged) when
-    /// the table has no free slot, as when it already holds every slot it has (15).
+    /// the table has no free slot, as when it already holds every slot it has (15): replacing a
+    /// name needs a second slot, where `set_len` over the entry in place did not. Its one
+    /// caller, Documents' state directory (`documents::store::DocStore`), holds one name
+    /// (`last-open`), so its table is never full; a table that can be should not use this.
     pub fn replace<S: Syscalls>(
         self,
         sys: &mut S,
@@ -855,6 +858,25 @@ mod tests {
     /// table write and one commit. Refused at any request before the table is staged, every
     /// name is as it was, and another commit after the failure changes nothing; refused at the
     /// commit, the new table is staged.
+    #[test]
+    fn replace_refuses_a_full_table_and_changes_nothing() {
+        let mut sys = directory_kernel();
+        DIRECTORY.ensure(&mut sys).unwrap();
+        for n in 0..15u8 {
+            DIRECTORY.replace(&mut sys, &[b'a' + n], &[n; 4]).unwrap();
+        }
+        assert_eq!(
+            DIRECTORY.replace(&mut sys, b"a", b"new"),
+            Err(Replaced::Unchanged(Error::Failed(
+                clean_slate_native_abi::status::STATUS_ENOSPC
+            )))
+        );
+        let mut out = [0u8; 8];
+        let entry = DIRECTORY.open(&mut sys, b"a").unwrap();
+        assert_eq!(entry.object.read_at(&mut sys, 0, &mut out), Ok(4));
+        assert_eq!(&out[..4], &[0; 4]);
+    }
+
     #[test]
     fn replace_changes_nothing_named_until_its_one_commit() {
         let mut sys = directory_kernel();

@@ -640,11 +640,8 @@ pub fn serve_recorded<D: BlockDevice>(
     let served = serve(store, request, payload, budget);
     if served.0 == OBJECT_STATUS_OK {
         accesses.extend(created_access(store, request, served.1.as_deref()));
-        // An object the store no longer has: a store id that names nothing now. A fixed id
-        // (home, Documents) always stays.
-        let exists = |object: u64| !is_tree_id(object) || store.child(object).is_some();
         for (object, mode) in accesses {
-            match ledger.note(request.app, object, request.directory, mode, now_ms, exists) {
+            match ledger.note(request.app, object, request.directory, mode, now_ms) {
                 Noted::First => report(object, mode, 1),
                 Noted::Report(count) => report(object, mode, count),
                 Noted::Repeat(_) => {}
