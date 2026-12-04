@@ -70,8 +70,12 @@ pub const LIFECYCLE_HAND_OVER_REFUSED: u64 = u64::MAX - 0x459;
 /// Set in syscall 4's `r9` beside the requester's pid: discard the requester's staged
 /// hand-over and start nothing. Init sends it, with a `Start` of the row it was asked for (or
 /// row 0 when no row has the name), after a `START_WITH` that it answered without starting
-/// anything, so no stage outlives the request it was made for. The kernel checks the caller as
-/// for the arm: it must hold lifecycle control covering the row the hand-over was staged for.
+/// anything, so a stage serves at most one `START_WITH`. A stage still outlives a request when
+/// the requester stages and never sends `START_WITH`, when this discard itself fails (init logs
+/// `[INIT] hand-over from=N not discarded`), or when init's own grant check answers
+/// `HandOverRefused` without asking the kernel; it then lasts until the requester stages again
+/// or is no longer the instance that staged it. The kernel checks the caller as for the arm:
+/// it must hold lifecycle control covering the row the hand-over was staged for.
 /// Returns 0 (also when nothing was staged), `EACCES` for a caller without that control.
 pub const LIFECYCLE_HAND_OVER_DISCARD: u64 = 1 << 63;
 

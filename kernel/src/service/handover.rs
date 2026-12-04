@@ -26,8 +26,10 @@
 //! A stage serves one `START_WITH` at most. The arm takes it whatever comes next, and when init
 //! answers a `START_WITH` without starting anything (the row is running, busy, down or has no
 //! such name) it asks the kernel to discard it ([`discard_for_start`], syscall 4 with
-//! `LIFECYCLE_HAND_OVER_DISCARD`), through the same check as the arm. Otherwise a stage lasts
-//! until its requester stages again or is no longer the instance that staged it.
+//! `LIFECYCLE_HAND_OVER_DISCARD`), through the same check as the arm. A stage the requester
+//! never follows with `START_WITH`, one whose discard fails, and one init refuses at its own
+//! grant check without asking the kernel are not discarded: such a stage lasts until its
+//! requester stages again or is no longer the instance that staged it.
 //!
 //! Every refused or discarded hand-over is a refused `Delegate` record charged to the
 //! requester naming the staged file (`resource_id`) and the row it was staged for (`handle`,
