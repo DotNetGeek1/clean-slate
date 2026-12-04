@@ -4604,7 +4604,7 @@ pub(crate) mod tests {
             harness.fail_next_poll(MONITOR_SERVICE_ID);
             let from = harness.requests().len();
             assert_eq!(
-                harness.init.launch(10 * SECOND, b"monitor", 0),
+                harness.init.launch(10 * SECOND, b"monitor", 0, false),
                 (StartResult::Refused, MONITOR_SERVICE_ID.0)
             );
             assert_eq!(
@@ -4621,7 +4621,7 @@ pub(crate) mod tests {
             assert!(!harness.model_running().contains(&MONITOR_SERVICE_ID));
             harness.init.on_wake(10 * SECOND, Some(MONITOR_SERVICE_ID));
             assert_eq!(
-                harness.init.launch(11 * SECOND, b"monitor", 0),
+                harness.init.launch(11 * SECOND, b"monitor", 0, false),
                 (StartResult::Refused, MONITOR_SERVICE_ID.0)
             );
 
@@ -4649,13 +4649,13 @@ pub(crate) mod tests {
                 1,
             ));
             assert_eq!(
-                harness.init.launch(10 * SECOND, b"monitor", 0),
+                harness.init.launch(10 * SECOND, b"monitor", 0, false),
                 (StartResult::Refused, MONITOR_SERVICE_ID.0)
             );
             assert!(harness.lines_with("[INIT] gave up").is_empty());
             assert!(!harness.model_running().contains(&MONITOR_SERVICE_ID));
             assert_eq!(
-                harness.init.launch(11 * SECOND, b"monitor", 0),
+                harness.init.launch(11 * SECOND, b"monitor", 0, false),
                 (StartResult::Started, MONITOR_SERVICE_ID.0)
             );
             assert!(harness.model_running().contains(&MONITOR_SERVICE_ID));
