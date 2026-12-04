@@ -199,6 +199,59 @@ fn the_package_steps_start_hellopkg_and_need_each_refusal() {
     );
 }
 
+/// #578: the queued steps start the installed hello and the table's with queued starts, then
+/// repeat each refusal queued, asking the kernel to compare audit records after each; a kernel
+/// that does not know the refused packages fails the queued refusal step.
+#[test]
+fn the_queued_steps_start_both_programs_and_repeat_each_refusal() {
+    use clean_slate_runtime::port::WorkSet;
+    use clean_slate_service_fixtures::spawn_probe::{PACKAGE_HELLO, SPAWN_PROBE_CHECK_QUEUED_SAME};
+    let mut kernel = FakeKernel::new();
+    kernel.spawn_program(PACKAGE_HELLO, fake_hello);
+    kernel.spawn_program("hello", fake_hello);
+    kernel.spawn_hold(SpawnGrants::CONSOLE.union(SpawnGrants::SPAWN));
+    CHECKS.with(|checks| checks.borrow_mut().clear());
+    let work_set = WorkSet::create(&mut kernel).unwrap();
+    let failure = spawn_probe::run_queued(&mut kernel, record, work_set).unwrap_err();
+    assert_eq!(failure.step, SpawnProbeStep::PackageQueuedRefused);
+    assert_eq!(failure.got, clean_slate_native_abi::status::STATUS_ENOENT);
+    let started: Vec<(String, Vec<Vec<u8>>, SpawnGrants)> = kernel.spawned().to_vec();
+    assert_eq!(
+        started,
+        vec![
+            (
+                PACKAGE_HELLO.to_owned(),
+                vec![b"pkg".to_vec()],
+                SPAWN_PROBE_CHILD_GRANTS
+            ),
+            (
+                "hello".to_owned(),
+                vec![b"queued".to_vec()],
+                SPAWN_PROBE_CHILD_GRANTS
+            ),
+        ]
+    );
+    // The blocking and the queued start with the denied grant were both refused.
+    assert_eq!(
+        kernel.spawn_refusals(),
+        &[SPAWN_PROBE_DENIED_GRANTS, SPAWN_PROBE_DENIED_GRANTS]
+    );
+    assert!(kernel.calls().iter().any(|(_, args)| args[0]
+        == clean_slate_native_abi::spawn::SPAWN_OP_BIND_LOAD
+        && args[3] == u64::from(spawn_probe::LOAD_BIT)));
+    let checks = CHECKS.with(|checks| checks.borrow().clone());
+    assert_eq!(
+        checks,
+        vec![
+            (
+                SPAWN_PROBE_CHECK_STEP,
+                SpawnProbeStep::PackageQueuedStart.code()
+            ),
+            (SPAWN_PROBE_CHECK_QUEUED_SAME, 0),
+        ]
+    );
+}
+
 #[test]
 fn the_probe_fails_the_step_whose_answer_is_wrong() {
     let mut kernel = FakeKernel::new();

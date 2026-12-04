@@ -2,16 +2,17 @@
 
 use clean_slate_native_abi::spawn::{ChildStatus, SpawnGrants};
 use clean_slate_native_abi::status::{STATUS_EACCES, STATUS_EINVAL};
-use clean_slate_runtime::port::WorkSet;
+use clean_slate_runtime::port::{Wait, WorkSet};
 use clean_slate_runtime::process::{self, Child};
 use clean_slate_runtime::{Error, Syscalls};
 use clean_slate_service_fixtures::spawn_probe::{
     SpawnProbeFailure, SpawnProbeStep, PACKAGE_CORRUPT, PACKAGE_CORRUPT_PROGRAM, PACKAGE_HELLO,
     PACKAGE_MEMORY, PACKAGE_MEMORY_PROGRAM, PACKAGE_TRUNCATED, PACKAGE_TRUNCATED_PROGRAM,
-    PACKAGE_UNDECLARED, PACKAGE_UNDECLARED_MISSING, SPAWN_PROBE_CHECK_ORPHAN,
-    SPAWN_PROBE_CHECK_PACKAGE_DAMAGED, SPAWN_PROBE_CHECK_PACKAGE_MEMORY,
-    SPAWN_PROBE_CHECK_PACKAGE_REFUSED, SPAWN_PROBE_CHECK_REFUSED, SPAWN_PROBE_CHECK_STEP,
-    SPAWN_PROBE_CHILD_GRANTS, SPAWN_PROBE_DENIED_GRANTS, SPAWN_PROBE_EXIT_CODE,
+    PACKAGE_UNDECLARED, PACKAGE_UNDECLARED_MISSING, PACKAGE_UNDECLARED_PROGRAM,
+    SPAWN_PROBE_CHECK_ORPHAN, SPAWN_PROBE_CHECK_PACKAGE_DAMAGED, SPAWN_PROBE_CHECK_PACKAGE_MEMORY,
+    SPAWN_PROBE_CHECK_PACKAGE_REFUSED, SPAWN_PROBE_CHECK_QUEUED_SAME, SPAWN_PROBE_CHECK_REFUSED,
+    SPAWN_PROBE_CHECK_STEP, SPAWN_PROBE_CHILD_GRANTS, SPAWN_PROBE_DENIED_GRANTS,
+    SPAWN_PROBE_EXIT_CODE,
 };
 
 /// The work-set bit the probe waits for its children on.
@@ -208,6 +209,98 @@ pub fn run_packages<S: Syscalls>(
         }
         step(sys, which);
     }
+    run_queued(sys, check, work_set)
+}
+
+/// The work-set bit a queued start (#578) sets when it may have moved on.
+pub const LOAD_BIT: u32 = 1;
+
+/// #578: a queued start, asked for and stepped as the desktop shell does: on its bit, never
+/// blocking in syscall 30. What [`process::spawn`] would have returned.
+fn start_queued<S: Syscalls>(
+    sys: &mut S,
+    work_set: WorkSet,
+    name: &str,
+    args: &[&str],
+    grants: SpawnGrants,
+) -> Result<Child, Error> {
+    let start = process::spawn_queued(sys, name, args, grants)?;
+    start.bind_wake(sys, work_set, LOAD_BIT)?;
+    loop {
+        if let Some(child) = start.result(sys)? {
+            return Ok(child);
+        }
+        work_set.wait(sys, 1 << LOAD_BIT, Wait::FOREVER)?;
+    }
+}
+
+/// #578: the package steps again with queued starts. The good package and a program-table
+/// program start and exit 0; each refused start is refused with the status of its blocking
+/// start, and the kernel checks each left the same audit record as the blocking one did.
+pub(crate) fn run_queued<S: Syscalls>(
+    sys: &mut S,
+    check: LaneCheck<S>,
+    work_set: WorkSet,
+) -> Result<(), SpawnProbeFailure> {
+    let queued = SpawnProbeStep::PackageQueuedStart;
+    for (name, args) in [(PACKAGE_HELLO, ["pkg"]), ("hello", ["queued"])] {
+        let child = start_queued(sys, work_set, name, &args, SPAWN_PROBE_CHILD_GRANTS)
+            .map_err(|error| fail(queued, status_word(error)))?;
+        match child.wait(sys, work_set, CHILD_BIT) {
+            Ok(ChildStatus::Exited(0)) => {}
+            Ok(got) => return Err(fail(queued, got.encode())),
+            Err(error) => return Err(fail(queued, status_word(error))),
+        }
+    }
+    check(sys, SPAWN_PROBE_CHECK_STEP, queued.code());
+
+    let refused = SpawnProbeStep::PackageQueuedRefused;
+    // The blocking start with a grant the probe does not hold, which the queued one repeats.
+    match process::spawn(
+        sys,
+        PACKAGE_HELLO,
+        &[] as &[&str],
+        SPAWN_PROBE_DENIED_GRANTS,
+    ) {
+        Err(Error::Failed(STATUS_EACCES)) => {}
+        Err(error) => return Err(fail(refused, status_word(error))),
+        Ok(child) => return Err(fail(refused, child.handle().raw())),
+    }
+    for (name, grants, want, case) in [
+        (PACKAGE_HELLO, SPAWN_PROBE_DENIED_GRANTS, STATUS_EACCES, 0),
+        (
+            PACKAGE_UNDECLARED,
+            SPAWN_PROBE_CHILD_GRANTS,
+            STATUS_EACCES,
+            PACKAGE_UNDECLARED_PROGRAM,
+        ),
+        (
+            PACKAGE_CORRUPT,
+            SPAWN_PROBE_CHILD_GRANTS,
+            STATUS_EINVAL,
+            PACKAGE_CORRUPT_PROGRAM,
+        ),
+        (
+            PACKAGE_TRUNCATED,
+            SPAWN_PROBE_CHILD_GRANTS,
+            STATUS_EINVAL,
+            PACKAGE_TRUNCATED_PROGRAM,
+        ),
+        (
+            PACKAGE_MEMORY,
+            SPAWN_PROBE_CHILD_GRANTS,
+            STATUS_EINVAL,
+            PACKAGE_MEMORY_PROGRAM,
+        ),
+    ] {
+        match start_queued(sys, work_set, name, &[], grants) {
+            Err(Error::Failed(status)) if status == want => {}
+            Err(error) => return Err(fail(refused, status_word(error))),
+            Ok(child) => return Err(fail(refused, child.handle().raw())),
+        }
+        check(sys, SPAWN_PROBE_CHECK_QUEUED_SAME, u64::from(case));
+    }
+    check(sys, SPAWN_PROBE_CHECK_STEP, refused.code());
     Ok(())
 }
 

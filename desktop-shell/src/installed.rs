@@ -20,6 +20,10 @@
 //! [`AppsLister`] lists the folder a page at a time without blocking the shell for long: each
 //! poll waits until a deadline the caller gives, and a page not served by then is polled
 //! again later, under the same request. [`LIST_MIN_INTERVAL_NS`] says when the shell lists.
+//!
+//! [`PendingRun`] starts an installed app with a queued start (#578): the kernel loads and
+//! checks the package while the shell goes on serving its compositor connection, and sets a
+//! work-set bit whenever the start may have moved on.
 
 use alloc::vec::Vec;
 
@@ -33,8 +37,10 @@ use clean_slate_native_abi::object::{
     OBJECT_MAX_PAYLOAD_BYTES, OBJECT_OP_LIST, OBJECT_SUBMIT_AT_BYTES, OBJECT_SUBOP_POLL,
     OBJECT_SUBOP_SUBMIT_AT, SYSCALL_NR_CAP_OBJECT,
 };
+use clean_slate_native_abi::spawn::SpawnGrants;
 use clean_slate_native_abi::status::STATUS_EIO;
-use clean_slate_runtime::port::Deadline;
+use clean_slate_runtime::port::{Deadline, WorkSet};
+use clean_slate_runtime::process::{spawn_queued, Child, QueuedStart};
 use clean_slate_runtime::{Error, Syscalls};
 
 /// The shortest time between two listings the shell starts. There is no notification of a
@@ -54,13 +60,9 @@ pub const LIST_RETRIES_MAX: u32 = 20;
 /// Most pages one listing reads: the folder holds at most 33 objects (5 pages); a listing that
 /// goes on longer is cut off and counts as failed.
 pub const LIST_PAGES_MAX: usize = 6;
-/// Review M2: how recent a listing the storage service answered within [`LIST_WAIT_NS`] must be
-/// for the shell to start an installed app. Syscall 30 blocks the shell while the kernel reads
-/// the package from the same service, and a shell that does not read its compositor connection
-/// for long is disconnected; a service that has just answered promptly is expected to serve the
-/// load as promptly. Without one, the shell lists first and starts the app only if that listing
-/// is answered within [`LIST_WAIT_NS`] a page.
-pub const RUN_FRESH_NS: u64 = 2_000_000_000;
+/// #578: how often the shell asks after a queued start whose work-set bit could not be bound
+/// (it never is otherwise: the kernel sets the bit whenever the start may have moved on).
+pub const RUN_POLL_NS: u64 = LIST_RETRY_NS;
 /// Listings that fail in a row before the shell stops listing until it restarts.
 pub const LIST_FAILURES_MAX: u32 = 3;
 
@@ -239,6 +241,62 @@ impl AppsLister {
         self.cursor = 0;
         self.pages = 0;
         self.records.clear();
+    }
+}
+
+/// What a step of a [`PendingRun`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunStep {
+    /// The kernel is still loading or waiting for its loader.
+    Pending,
+    /// The app is running.
+    Started(Child),
+    /// The kernel refused or failed the start, as syscall 30's START would have.
+    Refused(Error),
+}
+
+/// #578: an installed app the shell asked the kernel to start, until the kernel answers.
+#[derive(Clone, Copy, Debug)]
+pub struct PendingRun {
+    name: AppName,
+    start: QueuedStart,
+    /// Whether the kernel sets a work-set bit when the start may have moved on; without it
+    /// the shell asks every [`RUN_POLL_NS`].
+    bound: bool,
+}
+
+impl PendingRun {
+    /// Asks the kernel to start installed app `name` without blocking, with the console grant
+    /// alone (#448: the kernel refuses, and audits, an app asking for more), and to set `bit` of
+    /// `work_set` when the start may have moved on. The bit is set once at once.
+    pub fn start<S: Syscalls>(
+        sys: &mut S,
+        name: AppName,
+        work_set: WorkSet,
+        bit: u32,
+    ) -> Result<Self, Error> {
+        let start = spawn_queued(sys, name.as_str(), &[] as &[&str], SpawnGrants::CONSOLE)?;
+        let bound = start.bind_wake(sys, work_set, bit).is_ok();
+        Ok(Self { name, start, bound })
+    }
+
+    /// The app being started.
+    pub const fn name(&self) -> AppName {
+        self.name
+    }
+
+    /// Whether the kernel wakes the shell for it; otherwise ask every [`RUN_POLL_NS`].
+    pub const fn is_bound(&self) -> bool {
+        self.bound
+    }
+
+    /// Takes the start's next step; once it is not [`RunStep::Pending`], the start is over.
+    pub fn step<S: Syscalls>(&self, sys: &mut S) -> RunStep {
+        match self.start.result(sys) {
+            Ok(None) => RunStep::Pending,
+            Ok(Some(child)) => RunStep::Started(child),
+            Err(error) => RunStep::Refused(error),
+        }
     }
 }
 

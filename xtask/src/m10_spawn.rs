@@ -18,7 +18,10 @@
 //! record is version 2, approving exactly the memory its manifest asks for; `mempkg`'s
 //! approves one stack page fewer than its manifest asks for, and it is refused and audited;
 //! the other records are version 1 (from before approved memory) and still start or are
-//! refused as before.
+//! refused as before. #578: the probe then asks for the same starts queued (START_QUEUED,
+//! stepped with LOAD_RESULT each time the kernel sets its work-set bit): `hellopkg` and the
+//! table's `hello` start, and each refused start is refused with the same status and leaves the
+//! same audit record as its blocking start, which the kernel counts (two of each).
 
 use std::fs;
 use std::time::Duration;
@@ -70,8 +73,10 @@ pub(crate) const MARKERS: [&str; 15] = [
     "[M10.spawn] PASS pid=",
 ];
 
-/// #446: the package boot, in order.
-pub(crate) const PACKAGE_MARKERS: [&str; 18] = [
+/// #446: the package boot, in order. #578: then the same starts queued (START_QUEUED, stepped
+/// on its work-set bit): both programs start, and each refusal leaves the record its blocking
+/// start left.
+pub(crate) const PACKAGE_MARKERS: [&str; 27] = [
     // The storage service (`STORAGE_SERVICE_ID`, 0x5100).
     "[M10.spawn] service 20736 started pid=",
     "[M10.spawn] probe started pid=",
@@ -90,6 +95,15 @@ pub(crate) const PACKAGE_MARKERS: [&str; 18] = [
     "[M10.spawn] damaged package audited actor=",
     "package=mempkg reason=memory-not-approved",
     "[M10.spawn] memory refusal audited actor=",
+    "[SPWN] start package=hellopkg program=32768 pid=",
+    "[SPWN] start program=hello pid=",
+    "[M10.spawn] step package-queued-start",
+    "[M10.spawn] queued refusal audited as blocking case=0 records=2",
+    "[M10.spawn] queued refusal audited as blocking case=32769 records=2",
+    "[M10.spawn] queued refusal audited as blocking case=32770 records=2",
+    "[M10.spawn] queued refusal audited as blocking case=32771 records=2",
+    "[M10.spawn] queued refusal audited as blocking case=32772 records=2",
+    "[M10.spawn] step package-queued-refused",
     "[M10.spawn] PASS packages pid=",
 ];
 

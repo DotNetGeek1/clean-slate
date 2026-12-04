@@ -42,6 +42,7 @@ use clean_slate_service_fixtures::spawn_probe::{
 use clean_slate_service_fixtures::spawn_probe::{
     SPAWN_PROBE_CHECK_PACKAGES_DONE, SPAWN_PROBE_CHECK_PACKAGE_DAMAGED,
     SPAWN_PROBE_CHECK_PACKAGE_MEMORY, SPAWN_PROBE_CHECK_PACKAGE_REFUSED,
+    SPAWN_PROBE_CHECK_QUEUED_SAME,
 };
 use clean_slate_service_lifecycle::{ControlRequest, ControlRequestKind, LifecycleMessage};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -59,6 +60,9 @@ static DAMAGED_AUDITED: AtomicU64 = AtomicU64::new(0);
 /// #563: the package over its approved memory was refused, and the refusal audited.
 #[cfg(feature = "m10-spawn-package-self-test")]
 static MEMORY_AUDITED: AtomicBool = AtomicBool::new(false);
+/// #578: queued starts whose refusal the kernel found audited exactly as their blocking start.
+#[cfg(feature = "m10-spawn-package-self-test")]
+static QUEUED_AUDITED: AtomicU64 = AtomicU64::new(0);
 
 /// Serves the probe's lane check (`SYSCALL_NR_CAP_GRANT` sub-operation
 /// [`SPAWN_PROBE_SUBOP_LANE_CHECK`]); `false` for any other sub-operation.
@@ -162,6 +166,50 @@ fn lane_check(pid: u64, check: u64, arg: u64) -> u64 {
             0
         }
         #[cfg(feature = "m10-spawn-package-self-test")]
+        SPAWN_PROBE_CHECK_QUEUED_SAME => {
+            use clean_slate_native_abi::spawn::{app_with_program, package_refusal};
+            use clean_slate_service_fixtures::spawn_probe::{
+                PACKAGE_CORRUPT_PROGRAM, PACKAGE_MEMORY_PROGRAM, PACKAGE_TRUNCATED_PROGRAM,
+                PACKAGE_UNDECLARED_MISSING, PACKAGE_UNDECLARED_PROGRAM,
+            };
+            let row = u64::from(SPAWN_PROBE_SERVICE_ID.0);
+            let program = u16::try_from(arg).unwrap_or(u16::MAX);
+            let app = app_with_program(row, program);
+            // The record the blocking start of the case left (#446, #448, #563).
+            let (refusal, count, handle) = match program {
+                0 => (
+                    PolicyRefusal::GrantNotHeld,
+                    SPAWN_PROBE_DENIED_GRANTS.bits(),
+                    0,
+                ),
+                PACKAGE_UNDECLARED_PROGRAM => {
+                    (PolicyRefusal::GrantNotHeld, PACKAGE_UNDECLARED_MISSING, app)
+                }
+                PACKAGE_CORRUPT_PROGRAM | PACKAGE_TRUNCATED_PROGRAM => {
+                    (PolicyRefusal::InvalidRequest, package_refusal::PACKAGE, app)
+                }
+                PACKAGE_MEMORY_PROGRAM => (
+                    PolicyRefusal::InvalidRequest,
+                    package_refusal::MEMORY_NOT_APPROVED,
+                    app,
+                ),
+                _ => return STATUS_EINVAL,
+            };
+            // One record for the blocking start and one, the same, for the queued start.
+            let same = package_audit_count(pid, refusal, count, handle);
+            if same != 2 {
+                kernel_log_fmt(format_args!(
+                    "[M10.spawn] queued refusal case={arg} records={same}\n"
+                ));
+                fatal_kernel_error("[M10.spawn] the queued start was not audited as START was");
+            }
+            QUEUED_AUDITED.fetch_add(1, Ordering::Relaxed);
+            kernel_log_fmt(format_args!(
+                "[M10.spawn] queued refusal audited as blocking case={arg} records={same}\n"
+            ));
+            0
+        }
+        #[cfg(feature = "m10-spawn-package-self-test")]
         SPAWN_PROBE_CHECK_PACKAGES_DONE => {
             let every_step = SpawnProbeStep::PACKAGE_STEPS
                 .iter()
@@ -170,6 +218,7 @@ fn lane_check(pid: u64, check: u64, arg: u64) -> u64 {
                 || !REFUSAL_AUDITED.load(Ordering::Relaxed)
                 || DAMAGED_AUDITED.load(Ordering::Relaxed) != 2
                 || !MEMORY_AUDITED.load(Ordering::Relaxed)
+                || QUEUED_AUDITED.load(Ordering::Relaxed) != 5
             {
                 fatal_kernel_error("[M10.spawn] the probe finished before every package step");
             }
@@ -224,18 +273,25 @@ fn package_refusal_is_audited(pid: u64, missing: u64, package_app: u64) -> bool 
 /// and the package's app word as its handle.
 #[cfg(feature = "m10-spawn-package-self-test")]
 fn package_audit_has(pid: u64, refusal: PolicyRefusal, count: u64, package_app: u64) -> bool {
+    package_audit_count(pid, refusal, count, package_app) > 0
+}
+
+/// #578: how many such records the audit log holds.
+#[cfg(feature = "m10-spawn-package-self-test")]
+fn package_audit_count(pid: u64, refusal: PolicyRefusal, count: u64, package_app: u64) -> usize {
     with_audit_log(|log| {
         let (Some(oldest), Some(newest)) = (log.oldest_sequence(), log.newest_sequence()) else {
-            return false;
+            return 0;
         };
         (oldest..=newest)
             .filter_map(|sequence| log.get(sequence))
-            .any(|event| {
+            .filter(|event| {
                 event.actor == HolderId(pid)
                     && event.outcome == AuditOutcome::refused(refusal)
                     && u64::from(event.count) == count
                     && event.handle == package_app
             })
+            .count()
     })
 }
 

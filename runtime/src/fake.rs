@@ -277,6 +277,17 @@ impl FakeKernel {
         self.spawn.refusals()
     }
 
+    /// #578: a queued start stays pending, as while the kernel loads a package, until
+    /// [`Self::spawn_finish_loads`].
+    pub fn spawn_hold_loads(&mut self) {
+        self.spawn.hold_loads();
+    }
+
+    /// #578: queued starts get their answers from now on.
+    pub fn spawn_finish_loads(&mut self) {
+        self.spawn.finish_loads();
+    }
+
     /// Gives the client the network client capability `handle` (#353); without it every
     /// network call is refused with `EACCES`. The fake's service may resolve names until
     /// [`Self::net_forbid_resolve`].

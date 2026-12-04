@@ -851,39 +851,68 @@ fn an_installed_app_launches_closes_and_relaunches_from_the_rail() {
     });
 }
 
-/// #448 review M2: what happens to a shell that stops draining its connection, as it does while
-/// it is blocked in syscall 30 loading a package. With no input nothing is queued for it and it
-/// is never disconnected. Pointer motion over its background queues an event per move: once
-/// the port's event queue (64) is full the compositor keeps the rest in the client's outbox
-/// and retries every 16 ms, and on the 9th stalled flush in a row it disconnects the shell
-/// (`QueueOverflow`): here after 65 moves and about 110 ms of simulated time from the first.
-/// A person moving a mouse makes 60 to 125 moves a second, so about a second of movement over
-/// the shell's surfaces while it is blocked is enough.
-/// The shell then exits and init restarts it, and every app it started is torn down with it.
+/// #578 acceptance. Before it, the shell started an installed app with a blocking syscall 30,
+/// read nothing from the compositor while the kernel loaded the package, and was disconnected
+/// once pointer motion backed its events up: after 65 moves, about 110 ms (the port queue holds
+/// 64 events, then the 9th stalled flush, 16 ms apart, ends the connection). Now a click asks
+/// for a queued start and the shell keeps serving its connection while the kernel loads the
+/// app, however long the load takes: here a kernel whose load does not end for over a minute,
+/// with 1,000 pointer moves 8 ms apart (125 a second, a fast mouse, 15 times the 65 that ended
+/// a blocked shell) over the shell's surfaces meanwhile. The app shows as starting, a click on
+/// it asks for nothing, and once the load ends it starts with the console grant alone.
 #[test]
-fn a_shell_that_stops_draining_is_disconnected_once_pointer_motion_backs_up() {
+fn a_shell_keeps_draining_while_an_installed_app_loads() {
+    use clean_slate_desktop_shell::installed::{PendingRun, RunStep};
+    use clean_slate_native_abi::spawn::{ChildStatus, SpawnGrants};
+    use clean_slate_runtime::fake::FakeKernel;
+    use clean_slate_runtime::port::WorkSet;
+
     big_stack(|| {
         let tier = QualityTier::Q1;
         let mut world = World::new(tier);
         let mut shell = world.launch_shell(tier);
-        let before = world.comp.stats().disconnects;
-        let start_ns = world.waiter.now_ns;
-
-        // Idle: nothing is queued, however long the shell does not read.
-        for _ in 0..32 {
-            world.waiter.now_ns += 100_000_000;
-            world.pump();
-        }
-        assert_eq!(
-            world.comp.stats().disconnects,
-            before,
-            "idle never overflows"
+        let layout = *shell.session.shell().expect("shell").rail_layout();
+        let slot = center(layout.item(1).expect("item"));
+        world.launcher(
+            &mut shell,
+            LauncherEvent::Entry(app_entry("playground", AppState::Idle, 0)),
         );
+        world.launcher(&mut shell, LauncherEvent::ListEnd { count: 1 });
+        world.installed(&mut shell, &["greeter"]);
+        world.click_at(&mut shell, &mut [], slot);
+        let name = shell.session.take_run().expect("a click asks to run it");
 
-        // The pointer moves over the background while the shell reads nothing.
+        // What the binary does with it: a queued start, against a kernel still loading.
+        let mut kernel = FakeKernel::new();
+        kernel.spawn_program("greeter", |_| ChildStatus::Running);
+        kernel.spawn_hold(SpawnGrants::CONSOLE.union(SpawnGrants::SPAWN));
+        kernel.spawn_hold_loads();
+        let work_set = WorkSet::create(&mut kernel).expect("work set");
+        let run = PendingRun::start(&mut kernel, name, work_set, 4).expect("queued");
+        assert!(run.is_bound());
+        let outcome = shell
+            .session
+            .installed_starting(name, &mut world.link(&mut shell.proc_));
+        shell.note(outcome);
+        world.settle(Some(&mut shell), &mut []);
+        assert!(
+            shell
+                .session
+                .shell()
+                .unwrap()
+                .apps()
+                .get(1)
+                .unwrap()
+                .running,
+            "shown as starting"
+        );
+        world.click_at(&mut shell, &mut [], slot);
+        assert_eq!(shell.session.take_run(), None, "starting: nothing to start");
+
+        let before = world.comp.stats().disconnects;
         let moved_from_ns = world.waiter.now_ns;
-        let mut moves = 0;
-        while world.comp.stats().disconnects == before && moves < 1_000 {
+        for moves in 0..1_000 {
+            world.waiter.now_ns += 8_000_000;
             let dx = if moves % 2 == 0 { 3 } else { -3 };
             assert!(world.input.push(RawInputRecord {
                 seq: 0,
@@ -893,24 +922,43 @@ fn a_shell_that_stops_draining_is_disconnected_once_pointer_motion_backs_up() {
             }));
             world.waiter.raise(WAKE_INPUT);
             world.pump();
-            moves += 1;
+            // The shell's loop: it drains its connection, then steps the start.
+            world.deliver_shell(&mut shell);
+            assert_eq!(run.step(&mut kernel), RunStep::Pending, "move {moves}");
         }
-        let stalled_ns = world.waiter.now_ns - moved_from_ns;
-        assert_eq!(
-            world.comp.stats().disconnects,
-            before + 1,
-            "disconnected after {moves} moves"
-        );
-        // The queue holds 64 events; the shell goes once the outbox backs up behind it.
-        assert!((64..=200).contains(&moves), "{moves} moves");
+        // And a minute more of a load that has not ended.
+        for _ in 0..60 {
+            world.waiter.now_ns += 1_000_000_000;
+            world.pump();
+            world.deliver_shell(&mut shell);
+            assert_eq!(run.step(&mut kernel), RunStep::Pending);
+        }
+        assert_eq!(world.comp.stats().disconnects, before, "never disconnected");
+        assert!(!shell.proc_.disconnected && shell.exit.is_none());
         eprintln!(
-            "shell disconnected after {moves} pointer moves, {} ms after the first ({} ms idle before)",
-            stalled_ns / 1_000_000,
-            (moved_from_ns - start_ns) / 1_000_000
+            "shell served 1000 pointer moves over {} ms of a load that had not ended",
+            (world.waiter.now_ns - moved_from_ns) / 1_000_000
         );
-        // Its connection ends with a disconnect once it reads again.
-        world.deliver_shell(&mut shell);
-        assert!(shell.proc_.disconnected);
+
+        // The load ends: the app starts, with the console grant alone, and shows as running.
+        kernel.spawn_finish_loads();
+        let RunStep::Started(child) = run.step(&mut kernel) else {
+            panic!("started once the load ended");
+        };
+        assert_eq!(kernel.spawned().len(), 1);
+        assert_eq!(kernel.spawned()[0].2, SpawnGrants::CONSOLE);
+        world.installed_started(&mut shell, "greeter", child.pid());
+        assert!(
+            shell
+                .session
+                .shell()
+                .unwrap()
+                .apps()
+                .get(1)
+                .unwrap()
+                .running
+        );
+        assert_eq!(shell.session.stats().protocol_errors, 0);
     });
 }
 
