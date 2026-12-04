@@ -30,6 +30,7 @@ use core::cell::UnsafeCell;
 use clean_slate_capability::syscall_abi::SYSCALL_NR_CAP_AUDIT_READ;
 use clean_slate_capability::{ResourceClass, AUDIT_EVENT_SIZE_BYTES, LEDGER_PORT_ID};
 use clean_slate_native_abi::apps::APPS_DIRECTORY_ID;
+use clean_slate_native_abi::directory::DOCUMENTS_DIRECTORY_ID;
 use clean_slate_native_abi::ledger::LEDGER_DISCONNECT_OVERRUN;
 use clean_slate_native_abi::object::FolderRecord;
 use clean_slate_native_abi::service_ready::ServiceReadyResult;
@@ -165,6 +166,9 @@ impl LedgerPort {
     fn list(&self, folder: u64, visit: &mut dyn FnMut(&FolderRecord) -> bool) -> bool {
         let handle = if folder == APPS_DIRECTORY_ID {
             self.apps_names
+        } else if folder == DOCUMENTS_DIRECTORY_ID && self.documents_names != 0 {
+            // #573: the Documents folder by its fixed id, through its own capability.
+            self.documents_names
         } else if self.home_names != 0 {
             self.home_names
         } else {
@@ -184,14 +188,30 @@ impl LedgerPort {
         true
     }
 
-    /// #573: after a drain, looks up the names of the files of each app with new file
-    /// activity, so a file deleted or replaced later is still shown by the name it had.
-    fn learn_names(&self, sink: &mut StoreSink) {
+    /// #573: after a drain, walks the app folders whose files had new activity, so such a file
+    /// deleted or replaced later is still shown by the name it had. Says what it learned, how
+    /// many children it listed and how long it took, in one line, when it learned a name: a
+    /// lane waits on that line before it replaces a file it made.
+    fn learn_names(&self, sink: &mut StoreSink, emit: &mut impl FnMut(&str)) {
         if sink.ledger.is_none() || !sink.index.wants_names() {
             return;
         }
-        let mut names = FolderNames::new(|folder, visit| self.list(folder, visit));
-        sink.index.learn_names(&mut names);
+        let started = now(&mut Kernel).unwrap_or(0);
+        let mut listed = 0u64;
+        let mut names = FolderNames::new(|folder, visit: &mut dyn FnMut(&FolderRecord) -> bool| {
+            self.list(folder, &mut |child| {
+                listed += 1;
+                visit(child)
+            })
+        });
+        let learned = sink.index.learn_names(&mut names);
+        if learned > 0 {
+            let ms = now(&mut Kernel).unwrap_or(started).saturating_sub(started) / 1_000_000;
+            emit_line(
+                emit,
+                format_args!("[ADT ] ledger names learned={learned} listed={listed} ms={ms}"),
+            );
+        }
     }
 
     /// Answers every queued request; a client whose queue is full is disconnected.
@@ -378,13 +398,16 @@ pub extern "C" fn _start() -> ! {
         if first || summary.printed_anything() {
             format_drain_summary(&summary, &mut emit);
         }
-        if let Some(port) = port.as_ref() {
-            port.learn_names(&mut sink);
-        }
         if first {
             first = false;
             if process::report_ready(&mut Kernel, summary.records) != ServiceReadyResult::Accepted {
                 fail(console, b"[ADT ] FAIL SERVICE_READY refused");
+            }
+        }
+        // #573: after the ready report, and never on the stopping drain.
+        if !stopping {
+            if let Some(port) = port.as_ref() {
+                port.learn_names(&mut sink, &mut emit);
             }
         }
         if stopping {

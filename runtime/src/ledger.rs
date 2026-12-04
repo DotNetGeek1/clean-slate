@@ -12,7 +12,7 @@ use clean_slate_native_abi::directory::HOME_DIRECTORY_ID;
 use clean_slate_native_abi::ledger::{
     DestinationRow, FileRow, LedgerQuery, LedgerRequest, LedgerRow, LedgerStatus, PageEnd,
     ProgramRow, RefusalRow, Seen, LEDGER_FLAG_APPS, LEDGER_FLAG_DOCUMENTS, LEDGER_FLAG_GONE,
-    LEDGER_FLAG_NAME_UNREAD,
+    LEDGER_FLAG_NAME_CUT, LEDGER_FLAG_NAME_UNREAD,
 };
 use clean_slate_native_abi::spawn::{app_program, app_row, app_with_program};
 use clean_slate_native_abi::status::{STATUS_EINVAL, STATUS_EIO, STATUS_ENOENT};
@@ -144,7 +144,9 @@ pub fn mode_letters(modes: u8) -> [u8; 5] {
 /// the apps folder and `(apps)` for that folder itself (#561). A file no longer there is shown
 /// by the name and folder the ledger last saw it under (#573: `Documents/Untitled (gone)`), or
 /// by its id when it never learned one (`0x8000000000000007 (gone)`); the id alone when the
-/// name could not be read.
+/// name could not be read. A name the ledger had to cut ends in `...` (#573). A control or
+/// invisible character in a name (a bidi mark, a zero-width space) is written as `\u{...}`,
+/// so a name cannot move or hide what is printed around it.
 pub fn write_file_name(row: &FileRow, f: &mut impl Write) -> fmt::Result {
     if row.object == HOME_DIRECTORY_ID {
         return f.write_str("(home)");
@@ -159,15 +161,34 @@ pub fn write_file_name(row: &FileRow, f: &mut impl Write) -> fmt::Result {
         f.write_str("Documents/")?;
     }
     let name = core::str::from_utf8(row.name()).unwrap_or("");
+    let cut = if row.name_flags & LEDGER_FLAG_NAME_CUT != 0 {
+        "..."
+    } else {
+        ""
+    };
     if row.name_flags & LEDGER_FLAG_GONE != 0 && !name.is_empty() {
-        write!(f, "{name} (gone)")
+        write_escaped(name, f)?;
+        write!(f, "{cut} (gone)")
     } else if row.name_flags & LEDGER_FLAG_GONE != 0 {
         write!(f, "{:#x} (gone)", row.object)
     } else if row.name_flags & LEDGER_FLAG_NAME_UNREAD != 0 || name.is_empty() {
         write!(f, "{:#x}", row.object)
     } else {
-        f.write_str(name)
+        write_escaped(name, f)?;
+        f.write_str(cut)
     }
+}
+
+/// `name`, with each control or invisible character written as `\u{...}` (#573).
+fn write_escaped(name: &str, f: &mut impl Write) -> fmt::Result {
+    for c in name.chars() {
+        if c.is_control() || clean_slate_graphics::protocol::clipboard::is_hidden_in_a_line(c) {
+            write!(f, "\\u{{{:x}}}", u32::from(c))?;
+        } else {
+            f.write_char(c)?;
+        }
+    }
+    Ok(())
 }
 
 /// A `NetDestination` encoding as `a.b.c.d:port/tcp`, or its raw value when it is not one.

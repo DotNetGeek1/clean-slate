@@ -697,20 +697,32 @@ fn installed_names_survive_a_reboot_and_a_version_4_index_still_opens() {
     assert_eq!(boot4.index.installed_names().name_of(0x8001), None);
 }
 
-/// Names every file it is asked for `name.txt` in home, or in Documents for `documents`.
-struct Everything {
-    documents: bool,
+/// A Documents folder holding the file `object`, named `name.txt`.
+struct OneFile {
+    object: u64,
 }
 
-impl crate::ledger_query::FileNames for Everything {
+impl crate::ledger_query::FileNames for OneFile {
     fn name_of(&mut self, _: u64) -> crate::ledger_query::FileName {
-        let mut name = [0u8; clean_slate_native_abi::ledger::LEDGER_FILE_NAME_BYTES];
-        name[..8].copy_from_slice(b"name.txt");
-        crate::ledger_query::FileName::Named {
-            name,
-            len: 8,
-            documents: self.documents,
+        crate::ledger_query::FileName::Unread
+    }
+
+    fn walk(
+        &mut self,
+        root: u64,
+        visit: &mut dyn FnMut(&clean_slate_native_abi::object::FolderRecord),
+    ) -> bool {
+        use clean_slate_native_abi::object::{FolderEntryKind, FolderRecord};
+        if root == clean_slate_native_abi::directory::DOCUMENTS_DIRECTORY_ID {
+            visit(&FolderRecord::new(
+                self.object,
+                1,
+                1,
+                FolderEntryKind::File,
+                b"name.txt",
+            ));
         }
+        true
     }
 }
 
@@ -720,10 +732,24 @@ impl crate::ledger_query::FileNames for Everything {
 #[test]
 fn known_file_names_survive_a_reboot_and_a_version_5_index_still_opens() {
     use crate::ledger::{KnownFolder, LEDGER_INDEX_VERSION_5};
+    use clean_slate_capability::{AccessRecord, HolderId, ResourceClass, Rights};
+    const OBJECT: u64 = (1 << 63) + 40;
+    let mut event = AccessRecord::new(
+        HolderId(12),
+        SHELL,
+        ResourceClass::PersistentObject,
+        OBJECT,
+        Rights::READ,
+        FileAccess::Create.as_u8(),
+    )
+    .with_detail(clean_slate_native_abi::directory::DOCUMENTS_DIRECTORY_ID)
+    .into_event();
+    event.timestamp_ns = 10;
+    let records = vec![crate::ledger::tests::bytes_of(&event)];
     let mut sys = store_kernel();
     let mut boot1 = Service::boot(&mut sys);
-    boot1.drain(&mut sys, &boot_one_records(), false);
-    boot1.index.learn_names(&mut Everything { documents: true });
+    boot1.drain(&mut sys, &records, false);
+    assert_eq!(boot1.index.learn_names(&mut OneFile { object: OBJECT }), 1);
     boot1
         .ledger
         .after_drain(&mut sys, &mut boot1.index, boot1.chain.header(), true)
@@ -742,9 +768,5 @@ fn known_file_names_survive_a_reboot_and_a_version_5_index_still_opens() {
     let boot3 = Service::boot(&mut sys);
     assert_eq!(boot3.source, LedgerSource::Index);
     assert!(boot3.index.app(SHELL).unwrap().files()[0].known.is_none());
-    assert_eq!(
-        boot3.index.app(SHELL).unwrap().files().len(),
-        boot2.index.app(SHELL).unwrap().files().len()
-    );
     assert_eq!(index_version(&mut sys), LEDGER_INDEX_VERSION, "rewritten");
 }

@@ -1144,3 +1144,75 @@ fn the_file_names_block_round_trips_and_malformed_ones_are_refused() {
         assert_eq!(copy, summary, "case {index}: nothing changed");
     }
 }
+
+/// #573: a full file list gives up a file known gone before a live one, the gone one seen
+/// longest ago first; a list with none gone gives up the one seen longest ago, as before. The
+/// gone and cut marks survive the names block.
+#[test]
+fn a_full_file_list_gives_up_gone_files_first() {
+    let mut index = LedgerIndex::new();
+    for n in 0..LEDGER_FILES_PER_APP as u64 {
+        index.apply(
+            &file(SHELL, HOME_FILE + n, FileAccess::Read, 1, 10 + n),
+            0,
+            1,
+        );
+    }
+    // Files 5 and 9 are known gone; file 0 is the one seen longest ago.
+    {
+        let summary = index.slot_mut(0);
+        summary.files[5].known.gone = true;
+        summary.files[9].known.gone = true;
+    }
+    index.apply(
+        &file(SHELL, HOME_FILE + 100, FileAccess::Read, 1, 100),
+        0,
+        1,
+    );
+    let objects = |index: &LedgerIndex| -> Vec<u64> {
+        index
+            .app(SHELL)
+            .unwrap()
+            .files()
+            .iter()
+            .map(|f| f.object)
+            .collect()
+    };
+    assert!(
+        !objects(&index).contains(&(HOME_FILE + 5)),
+        "the older gone file"
+    );
+    assert!(objects(&index).contains(&HOME_FILE), "the live file stays");
+    index.apply(
+        &file(SHELL, HOME_FILE + 101, FileAccess::Read, 1, 101),
+        0,
+        1,
+    );
+    assert!(!objects(&index).contains(&(HOME_FILE + 9)));
+    index.apply(
+        &file(SHELL, HOME_FILE + 102, FileAccess::Read, 1, 102),
+        0,
+        1,
+    );
+    assert!(!objects(&index).contains(&HOME_FILE), "then the oldest");
+    assert_eq!(index.app(SHELL).unwrap().files_rolled, 3);
+
+    let mut summary = *index.app(SHELL).unwrap();
+    summary.files[0].known = KnownName::new(&[b'n'; 40], KnownFolder::Documents);
+    summary.files[1].known.gone = true;
+    assert!(summary.files[0].known.cut);
+    let mut block = [0u8; LEDGER_FILE_NAMES_BLOCK_BYTES];
+    summary.encode_file_names(&mut block);
+    let mut back = summary;
+    for file in &mut back.files {
+        file.known = KnownName::NONE;
+    }
+    assert!(back.decode_file_names(&block));
+    assert_eq!(back, summary);
+    let mut bad = block;
+    bad[32 + 1] = 0b1000; // cut, with no name
+    assert!(!back.decode_file_names(&bad));
+    let mut bad = block;
+    bad[1] = 0b1_0000; // an unknown bit
+    assert!(!back.decode_file_names(&bad));
+}
