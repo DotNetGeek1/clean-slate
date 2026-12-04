@@ -172,6 +172,16 @@ pub(crate) fn write_requests_from(pid: u64) -> u64 {
     backend.write_requests.requests_from(pid)
 }
 
+/// Whether a request is on the device and not yet harvested by its caller's syscall. The
+/// hooks build's resource snapshot waits for it (#602). Read from the idle hook with interrupts
+/// masked: the backend is only changed inside a block syscall, which also runs masked and holds
+/// no borrow across its block, and the completion interrupt only wakes the waiter.
+#[cfg(feature = "system-test-hooks")]
+pub(crate) fn request_in_flight() -> bool {
+    let backend = unsafe { &*BLOCK_BACKEND.get() };
+    backend.in_flight.is_some()
+}
+
 /// Interrupt context: only wakes the waiter; the harvest runs in its syscall.
 fn wake_block_completion() {
     wake_all_registered(BLOCK_COMPLETION_KEY);

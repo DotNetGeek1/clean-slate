@@ -45,7 +45,12 @@
 //! - the desktop resource snapshot, taken at the first quiescence (no runnable thread, no
 //!   present in flight) once the compositor, desktop shell and app instances, and on the default
 //!   desktop the terminal's and its shell's, are live and have all reported ready: the first is
-//!   `[RSRC] baseline`, each later one is compared with it;
+//!   `[RSRC] baseline`, each later one is compared with it. Quiescent is not settled: a
+//!   client can be blocked with a timeout on storage while storage waits on the device and the
+//!   client's reply sits queued. So the snapshot is also put off while any port request or event
+//!   is queued or a block request is in flight (`[RSRC] deferred ...` once, then
+//!   `[RSRC] deferral end ...` before the snapshot), for at most 5 s, after which it is taken as it
+//!   stands so a real residue still shows (#602);
 //! - after the baseline, `[IDLE ] quiet ... presents=N` once per stretch of at least half a
 //!   second in which nothing ran, so a lane can require that an untouched desktop does not
 //!   present;
@@ -358,6 +363,8 @@ struct DesktopEvidence {
     /// The desktop row pids the last snapshot was taken with; 0 for a row not declared.
     snapshot_pids: Option<[u64; 5]>,
     baseline: Option<DesktopResourceSnapshot>,
+    /// The snapshot being put off while work is still moving (#602).
+    deferral: Option<Deferral>,
     /// The live compositor's port generation, and the one before it once it has restarted.
     port_generation: Option<u32>,
     retired_port_generation: Option<u32>,
@@ -370,6 +377,7 @@ static EVIDENCE: GlobalCell<DesktopEvidence> = GlobalCell::new(DesktopEvidence {
     ready: [None; 5],
     snapshot_pids: None,
     baseline: None,
+    deferral: None,
     port_generation: None,
     retired_port_generation: None,
     quiet_since: None,
@@ -533,7 +541,19 @@ fn observe_quiet() {
 }
 
 /// Takes the desktop resource snapshot once every live desktop row has reported ready under a
-/// set of pids not yet snapshotted, and the system is quiescent.
+/// set of pids not yet snapshotted, and the system is quiescent and settled: no port request
+/// or event queued and no block request in flight, or [`SETTLE_LIMIT_NS`] spent waiting for
+/// that (#602, [`decide_snapshot`]).
+///
+/// Runs on the idle thread with interrupts masked, outside every scheduler, registry and
+/// lifecycle controller method (#521, #576). It reads: its own `EVIDENCE`, otherwise written
+/// only by the ready and launch hooks in syscall context, also masked; the lifecycle controller
+/// through the read-only `with_service_lifecycle_controller`; the scheduler's runnable check;
+/// the active display's status; the port core's global counts through `port::with_ports`; the
+/// block bridge's in-flight request (`block_bridge::request_in_flight`); the monotonic clock;
+/// and, once it takes the snapshot, everything `desktop_resource_snapshot` counts. None of
+/// those is borrowed by the code the idle thread interrupted, because the idle thread runs only
+/// when no other thread does.
 fn snapshot_at_quiescence() {
     let state = evidence();
     let mut pids = [0u64; 5];
@@ -563,6 +583,25 @@ fn snapshot_at_quiescence() {
     });
     if presenting {
         return;
+    }
+    let ports = super::port::global_counts();
+    let moving = Moving {
+        queued_requests: ports.queued_requests,
+        queued_events: ports.queued_events,
+        block_request: super::block_bridge::request_in_flight(),
+    };
+    let now_ns = crate::time::monotonic_ns();
+    match decide_snapshot(&mut state.deferral, pids, moving, now_ns) {
+        SnapshotDecision::Defer { first } => {
+            if first {
+                kernel_log_fmt(format_args!("{}\n", DeferredLine(moving)));
+            }
+            return;
+        }
+        SnapshotDecision::Take(None) => {}
+        SnapshotDecision::Take(Some(ended)) => {
+            kernel_log_fmt(format_args!("{}\n", DeferralEndLine(ended)));
+        }
     }
     let after = state
         .snapshot_pids
@@ -596,6 +635,136 @@ fn snapshot_at_quiescence() {
                 "mismatch"
             }
         )),
+    }
+}
+
+/// How long a due snapshot is put off while work is still moving before it is taken anyway.
+/// A storage request is abandoned by the block bridge after `BLOCK_COMPLETION_TIMEOUT_NS` (5 s),
+/// so anything still queued or in flight after that is residue, which the snapshot must show:
+/// the lane's comparison then fails with the true numbers. Well inside a lane step's 60 s.
+const SETTLE_LIMIT_NS: u64 = 5_000_000_000;
+
+/// Work still moving at an idle where the snapshot is due (#602). A quiescent system can still be
+/// waiting on it: a client blocked with a timeout on storage while storage waits on the device,
+/// with a reply queued for that client it will read once it runs again.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Moving {
+    /// Port requests queued for a server, over every port.
+    queued_requests: usize,
+    /// Port events queued for a client, over every port.
+    queued_events: usize,
+    /// A block request is on the device and not yet harvested.
+    block_request: bool,
+}
+
+impl Moving {
+    fn is_settled(&self) -> bool {
+        self.queued_requests == 0 && self.queued_events == 0 && !self.block_request
+    }
+}
+
+/// A due snapshot being put off, for the desktop pids it is due for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Deferral {
+    pids: [u64; 5],
+    since_ns: u64,
+    /// Idles at which the snapshot was due and put off.
+    idles: u32,
+}
+
+/// The end of a put-off snapshot: how long it waited, and whether the work settled or the
+/// [`SETTLE_LIMIT_NS`] bound was reached first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DeferralEnd {
+    idles: u32,
+    waited_ns: u64,
+    settled: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SnapshotDecision {
+    /// Take the snapshot now, ending the deferral if there was one.
+    Take(Option<DeferralEnd>),
+    /// Put it off to a later idle; `first` on the first idle of this attempt.
+    Defer { first: bool },
+}
+
+/// Whether the snapshot due for `pids` is taken at this quiescent idle. It is put off while
+/// `moving` is not settled, for at most [`SETTLE_LIMIT_NS`] from the first idle it was put off
+/// at; past that it is taken as it stands. A deferral for other pids (a restart came first) is
+/// dropped, and the new attempt starts its own.
+fn decide_snapshot(
+    deferral: &mut Option<Deferral>,
+    pids: [u64; 5],
+    moving: Moving,
+    now_ns: u64,
+) -> SnapshotDecision {
+    if deferral.is_some_and(|current| current.pids != pids) {
+        *deferral = None;
+    }
+    let end = |current: Deferral, settled: bool| DeferralEnd {
+        idles: current.idles,
+        waited_ns: now_ns.saturating_sub(current.since_ns),
+        settled,
+    };
+    if moving.is_settled() {
+        return SnapshotDecision::Take(deferral.take().map(|current| end(current, true)));
+    }
+    match deferral {
+        None => {
+            *deferral = Some(Deferral {
+                pids,
+                since_ns: now_ns,
+                idles: 1,
+            });
+            SnapshotDecision::Defer { first: true }
+        }
+        Some(current) if now_ns.saturating_sub(current.since_ns) >= SETTLE_LIMIT_NS => {
+            let ended = end(*current, false);
+            *deferral = None;
+            SnapshotDecision::Take(Some(ended))
+        }
+        Some(current) => {
+            current.idles = current.idles.saturating_add(1);
+            SnapshotDecision::Defer { first: false }
+        }
+    }
+}
+
+/// Counts shown saturated to `u32` so the line fits a console line whatever they are.
+fn saturated(count: impl TryInto<u32>) -> u32 {
+    count.try_into().unwrap_or(u32::MAX)
+}
+
+/// `[RSRC] deferred qreq=N qev=N blk=0|1`: logged once per snapshot attempt, at the first idle
+/// it is put off at.
+struct DeferredLine(Moving);
+
+impl core::fmt::Display for DeferredLine {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "[RSRC] deferred qreq={} qev={} blk={}",
+            saturated(self.0.queued_requests),
+            saturated(self.0.queued_events),
+            u8::from(self.0.block_request)
+        )
+    }
+}
+
+/// `[RSRC] deferral end idles=N ms=N settled=0|1`: logged just before the put-off snapshot.
+/// `settled=0` means the bound was reached and the snapshot shows what was still moving.
+struct DeferralEndLine(DeferralEnd);
+
+impl core::fmt::Display for DeferralEndLine {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "[RSRC] deferral end idles={} ms={} settled={}",
+            self.0.idles,
+            saturated(self.0.waited_ns / 1_000_000),
+            u8::from(self.0.settled)
+        )
     }
 }
 
@@ -674,6 +843,180 @@ mod tests {
             assert!(FAULT_TARGETS.iter().all(|target| target.byte != byte));
         }
         assert_ne!(AUDIT_FLOOD_QUEUE_BYTE, AUDIT_FLOOD_COMMIT_BYTE);
+    }
+
+    const PIDS: [u64; 5] = [5, 6, 7, 8, 9];
+    const SETTLED: Moving = Moving {
+        queued_requests: 0,
+        queued_events: 0,
+        block_request: false,
+    };
+    /// The #602 window: the launcher's list (5 entries and an end marker) queued for the
+    /// restarted shell while storage waits on the device.
+    const SHELL_WAITING: Moving = Moving {
+        queued_requests: 0,
+        queued_events: 6,
+        block_request: true,
+    };
+
+    #[test]
+    fn a_settled_snapshot_is_taken_at_once() {
+        let mut deferral = None;
+        assert_eq!(
+            decide_snapshot(&mut deferral, PIDS, SETTLED, 100),
+            SnapshotDecision::Take(None)
+        );
+        assert_eq!(deferral, None);
+    }
+
+    #[test]
+    fn queued_port_work_or_a_block_request_puts_the_snapshot_off_until_it_settles() {
+        for moving in [
+            SHELL_WAITING,
+            Moving {
+                queued_events: 1,
+                ..SETTLED
+            },
+            Moving {
+                queued_requests: 1,
+                ..SETTLED
+            },
+            Moving {
+                block_request: true,
+                ..SETTLED
+            },
+        ] {
+            let mut deferral = None;
+            assert_eq!(
+                decide_snapshot(&mut deferral, PIDS, moving, 1_000),
+                SnapshotDecision::Defer { first: true },
+                "{moving:?}"
+            );
+            assert_eq!(
+                decide_snapshot(&mut deferral, PIDS, moving, 2_000_000),
+                SnapshotDecision::Defer { first: false }
+            );
+            assert_eq!(
+                decide_snapshot(&mut deferral, PIDS, moving, 3_000_000),
+                SnapshotDecision::Defer { first: false }
+            );
+            assert_eq!(
+                decide_snapshot(&mut deferral, PIDS, SETTLED, 21_001_000),
+                SnapshotDecision::Take(Some(DeferralEnd {
+                    idles: 3,
+                    waited_ns: 21_000_000,
+                    settled: true,
+                }))
+            );
+            assert_eq!(deferral, None);
+        }
+    }
+
+    #[test]
+    fn work_that_never_settles_is_snapshotted_once_the_bound_is_reached() {
+        let mut deferral = None;
+        let start = 7_000;
+        assert_eq!(
+            decide_snapshot(&mut deferral, PIDS, SHELL_WAITING, start),
+            SnapshotDecision::Defer { first: true }
+        );
+        assert_eq!(
+            decide_snapshot(
+                &mut deferral,
+                PIDS,
+                SHELL_WAITING,
+                start + SETTLE_LIMIT_NS - 1
+            ),
+            SnapshotDecision::Defer { first: false }
+        );
+        // Taken as it stands: the lane's exact comparison then reports the residue.
+        assert_eq!(
+            decide_snapshot(&mut deferral, PIDS, SHELL_WAITING, start + SETTLE_LIMIT_NS),
+            SnapshotDecision::Take(Some(DeferralEnd {
+                idles: 2,
+                waited_ns: SETTLE_LIMIT_NS,
+                settled: false,
+            }))
+        );
+        assert_eq!(deferral, None);
+        // However many idles come first, the bound is on time from the first deferral.
+        let mut deferral = None;
+        let mut decisions = (0..100_000u64).map(|idle| {
+            decide_snapshot(&mut deferral, PIDS, SHELL_WAITING, start + idle * 100_000)
+        });
+        let taken_at = decisions
+            .position(|decision| matches!(decision, SnapshotDecision::Take(_)))
+            .unwrap();
+        assert_eq!(taken_at as u64, SETTLE_LIMIT_NS / 100_000);
+    }
+
+    #[test]
+    fn a_restart_during_a_deferral_starts_a_new_attempt() {
+        let mut deferral = None;
+        decide_snapshot(&mut deferral, PIDS, SHELL_WAITING, 0);
+        let restarted = [5, 16, 7, 8, 9];
+        // The new pids get their own first idle and their own bound, not the old one's.
+        assert_eq!(
+            decide_snapshot(&mut deferral, restarted, SHELL_WAITING, SETTLE_LIMIT_NS),
+            SnapshotDecision::Defer { first: true }
+        );
+        assert_eq!(
+            deferral,
+            Some(Deferral {
+                pids: restarted,
+                since_ns: SETTLE_LIMIT_NS,
+                idles: 1,
+            })
+        );
+        assert_eq!(
+            decide_snapshot(&mut deferral, restarted, SETTLED, SETTLE_LIMIT_NS + 1),
+            SnapshotDecision::Take(Some(DeferralEnd {
+                idles: 1,
+                waited_ns: 1,
+                settled: true,
+            }))
+        );
+    }
+
+    #[test]
+    fn the_deferral_lines_fit_a_console_line_and_do_not_look_like_snapshot_lines() {
+        use clean_slate_native_abi::desktop::CONSOLE_LINE_BYTES;
+
+        let deferred = std::format!("{}\n", DeferredLine(SHELL_WAITING));
+        assert_eq!(deferred, "[RSRC] deferred qreq=0 qev=6 blk=1\n");
+        let ended = DeferralEnd {
+            idles: 3,
+            waited_ns: 21_500_000,
+            settled: true,
+        };
+        assert_eq!(
+            std::format!("{}\n", DeferralEndLine(ended)),
+            "[RSRC] deferral end idles=3 ms=21 settled=1\n"
+        );
+        let widest = [
+            std::format!(
+                "{}\n",
+                DeferredLine(Moving {
+                    queued_requests: usize::MAX,
+                    queued_events: usize::MAX,
+                    block_request: true,
+                })
+            ),
+            std::format!(
+                "{}\n",
+                DeferralEndLine(DeferralEnd {
+                    idles: u32::MAX,
+                    waited_ns: u64::MAX,
+                    settled: false,
+                })
+            ),
+        ];
+        for line in widest.iter().chain([&deferred]) {
+            assert!(line.len() <= CONSOLE_LINE_BYTES, "{line:?}");
+            for lane_prefix in ["[RSRC] baseline", "[RSRC] snapshot", "[RSRC] compare"] {
+                assert!(!line.starts_with(lane_prefix), "{line:?}");
+            }
+        }
     }
 
     #[test]
