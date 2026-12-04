@@ -159,28 +159,21 @@ where
     /// `Restart` (ends the old instance), then `Start`. #575: a service left `RestartPending` by
     /// a start the kernel refused has no instance to end, so only the `Start` is issued again.
     pub fn issue_restart_sequence(&mut self, service: ServiceId) -> Result<(), SupervisorError> {
+        self.issue_restart_end(service)?;
+        self.issue_control(ControlRequest::new(service, ControlRequestKind::Start))
+    }
+
+    /// The first half of [`Self::issue_restart_sequence`]: `Restart`, which ends the old
+    /// instance, unless the service is `RestartPending` and has none.
+    pub fn issue_restart_end(&mut self, service: ServiceId) -> Result<(), SupervisorError> {
         let restart_pending = self
             .registry
             .query(service)
             .is_some_and(|snapshot| snapshot.state == ServiceLifecycleState::RestartPending);
-        if !restart_pending {
-            let restart = ControlRequest::new(service, ControlRequestKind::Restart);
-            self.control
-                .issue_control(restart)
-                .map_err(SupervisorError::Control)?;
-            self.registry
-                .apply_control(restart)
-                .map_err(SupervisorError::Registry)?;
+        if restart_pending {
+            return Ok(());
         }
-
-        let start = ControlRequest::new(service, ControlRequestKind::Start);
-        self.control
-            .issue_control(start)
-            .map_err(SupervisorError::Control)?;
-        self.registry
-            .apply_control(start)
-            .map_err(SupervisorError::Registry)?;
-        Ok(())
+        self.issue_control(ControlRequest::new(service, ControlRequestKind::Restart))
     }
 
     fn drain_events_for(&mut self, service: ServiceId) -> Result<(), SupervisorError> {

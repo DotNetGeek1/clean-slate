@@ -54,6 +54,23 @@ struct RecoverySlot {
     restart_old_pid: Option<u64>,
     last_healthy_gen_emitted: u32,
     healthy_reports_since_spawn: u32,
+    /// #597: the kernel took a `Start` of this service, and the call that issued it failed
+    /// after that: an instance may run that the registry does not show.
+    start_unconfirmed: bool,
+    /// #597: the caller gave the service up ([`ConvergedSupervisor::retire`]): no failure of it
+    /// schedules a restart any more.
+    retired: bool,
+}
+
+/// #597: what [`ConvergedSupervisor::retire`] did about the service's instance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetiredInstance {
+    /// Init had no evidence of a live instance, so nothing was terminated.
+    NoneLive,
+    /// The kernel took the `Terminate` of the live instance.
+    Terminated,
+    /// The kernel refused the `Terminate`; an instance may still run.
+    TerminateRefused,
 }
 
 /// Userspace supervisor with health, dependency readiness, and bounded restart policy.
@@ -157,6 +174,8 @@ where
             restart_old_pid: None,
             last_healthy_gen_emitted: 0,
             healthy_reports_since_spawn: 0,
+            start_unconfirmed: false,
+            retired: false,
         });
         Ok(())
     }
@@ -300,13 +319,10 @@ where
 
     pub fn request_start(&mut self, service: ServiceId) -> Result<(), ConvergedSupervisorError> {
         self.ensure_start_ready(service)?;
-        self.supervisor
-            .issue_control(ControlRequest::new(service, ControlRequestKind::Start))
-            .map_err(ConvergedSupervisorError::Supervisor)?;
-        self.drain_events(service)?;
-        self.supervisor
-            .log_service_state_public(service)
-            .map_err(ConvergedSupervisorError::Supervisor)
+        let issued = self
+            .supervisor
+            .issue_control(ControlRequest::new(service, ControlRequestKind::Start));
+        self.follow_start(service, issued)
     }
 
     /// #459: [`Self::request_start`] with the hand-over `requester` staged for `service`
@@ -317,13 +333,81 @@ where
         requester: u64,
     ) -> Result<(), ConvergedSupervisorError> {
         self.ensure_start_ready(service)?;
-        self.supervisor
-            .issue_start_with_hand_over(service, requester)
-            .map_err(ConvergedSupervisorError::Supervisor)?;
+        let issued = self
+            .supervisor
+            .issue_start_with_hand_over(service, requester);
+        self.follow_start(service, issued)
+    }
+
+    /// The rest of a start whose `Start` control was `issued`: reads the new instance's
+    /// messages and logs its state. #597: a control error is the kernel's refusal, so nothing
+    /// started; any other error comes after the kernel took the `Start`, so until this returns
+    /// `Ok` the service is marked as possibly running an instance its registry may not show.
+    fn follow_start(
+        &mut self,
+        service: ServiceId,
+        issued: Result<(), SupervisorError>,
+    ) -> Result<(), ConvergedSupervisorError> {
+        if !matches!(issued, Err(SupervisorError::Control(_))) {
+            self.recovery_slot_mut(service)?.start_unconfirmed = true;
+        }
+        issued.map_err(ConvergedSupervisorError::Supervisor)?;
         self.drain_events(service)?;
         self.supervisor
             .log_service_state_public(service)
-            .map_err(ConvergedSupervisorError::Supervisor)
+            .map_err(ConvergedSupervisorError::Supervisor)?;
+        self.recovery_slot_mut(service)?.start_unconfirmed = false;
+        Ok(())
+    }
+
+    /// #597: the caller gives `service` up for good. Its pending retry is dropped and no later
+    /// failure of it schedules one; its attempt count is left as it is. When init has evidence
+    /// of a live instance (the registry shows one spawned, running or stopping, or the kernel
+    /// took a `Start` whose call then failed), that instance is terminated and its messages
+    /// read, so no instance outlives a row the launcher reports down. Without evidence nothing
+    /// is terminated.
+    pub fn retire(
+        &mut self,
+        service: ServiceId,
+    ) -> Result<RetiredInstance, ConvergedSupervisorError> {
+        let live = self.may_run_instance(service);
+        let slot = self.recovery_slot_mut(service)?;
+        slot.retired = true;
+        slot.runtime.clear_pending_after_attempt();
+        if !live {
+            return Ok(RetiredInstance::NoneLive);
+        }
+        let terminated = self
+            .supervisor
+            .issue_control(ControlRequest::new(service, ControlRequestKind::Terminate));
+        if let Err(SupervisorError::Control(_)) = terminated {
+            // Still the evidence it was: a system stop ends the instance in its turn.
+            return Ok(RetiredInstance::TerminateRefused);
+        }
+        self.recovery_slot_mut(service)?.start_unconfirmed = false;
+        // The kernel took it. Its `Exited` goes to the registry when it can follow; a registry
+        // that cannot changes nothing more, since no restart of the service runs.
+        let _ = self.drain_events(service);
+        Ok(RetiredInstance::Terminated)
+    }
+
+    /// #597: whether init has evidence that `service` may have a live instance: the registry
+    /// shows one spawned (it has a pid), running or stopping, or the kernel took a `Start` of it
+    /// whose call then failed and no message of that instance has been read since.
+    pub fn may_run_instance(&self, service: ServiceId) -> bool {
+        let unconfirmed = self
+            .recovery
+            .iter()
+            .flatten()
+            .any(|slot| slot.service == service && slot.start_unconfirmed);
+        unconfirmed
+            || self.registry().query(service).is_some_and(|snapshot| {
+                snapshot.active_pid.is_some()
+                    || matches!(
+                        snapshot.state,
+                        ServiceLifecycleState::Running | ServiceLifecycleState::Stopping
+                    )
+            })
     }
 
     /// #459: [`SupervisorRuntime::discard_hand_over`].
@@ -370,6 +454,17 @@ where
                 return Ok(());
             }
             Err(error) => return Err(ConvergedSupervisorError::Supervisor(error)),
+        }
+        // #597: the registry now shows the instance, or its end.
+        if matches!(
+            kind,
+            LifecycleEventKind::InstanceSpawned
+                | LifecycleEventKind::Exited
+                | LifecycleEventKind::Faulted
+        ) {
+            if let Ok(slot) = self.recovery_slot_mut(service) {
+                slot.start_unconfirmed = false;
+            }
         }
 
         match kind {
@@ -447,7 +542,7 @@ where
         if let Some(pid) = failed_pid {
             self.emit_failure(service, pid)?;
         }
-        if self.restarts_suspended {
+        if self.restarts_suspended || self.recovery_slot_mut(service)?.retired {
             return Ok(());
         }
         let now = self.now;
@@ -530,19 +625,23 @@ where
         // exhausted. A registry that cannot follow a control the kernel took is out of step
         // with the kernel: no retry is issued on its word (a lone `Start` against an instance
         // that may run), and the error is the service's own (see `drive_pending_restarts`).
-        let issued = self.supervisor.issue_restart_sequence(service);
+        let ended = self.supervisor.issue_restart_end(service);
+        let start_issued = ended.is_ok();
+        let issued = ended.and_then(|()| {
+            self.supervisor
+                .issue_control(ControlRequest::new(service, ControlRequestKind::Start))
+        });
         if let Err(SupervisorError::Control(_)) = issued {
             return self.on_restart_failed(service, attempt);
         }
         if let Ok(slot) = self.recovery_slot_mut(service) {
             slot.runtime.clear_pending_after_attempt();
         }
-        issued.map_err(ConvergedSupervisorError::Supervisor)?;
-        self.drain_events(service)?;
-        self.supervisor
-            .log_service_state_public(service)
-            .map_err(ConvergedSupervisorError::Supervisor)?;
-        Ok(())
+        if !start_issued {
+            // The registry could not follow the `Restart`; no `Start` went to the kernel.
+            return issued.map_err(ConvergedSupervisorError::Supervisor);
+        }
+        self.follow_start(service, issued)
     }
 
     /// #575: attempt `attempt` of `service`'s restart was refused by the kernel. The attempt
