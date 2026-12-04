@@ -18,6 +18,7 @@ pub(crate) mod desktop_image;
 pub(crate) mod display_syscall;
 pub(crate) mod file_picker;
 pub(crate) mod grants;
+pub(crate) mod handover;
 pub(crate) mod input_syscall;
 pub(crate) mod instance_generation;
 pub(crate) mod launch_refusal;

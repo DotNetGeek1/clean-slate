@@ -18,7 +18,7 @@ use core::alloc::Layout;
 use core::ptr::addr_of_mut;
 
 use clean_slate_file_picker::files::RuntimeFiles;
-use clean_slate_file_picker::session::{buffer_layout, BUFFER_COUNT};
+use clean_slate_file_picker::session::{buffer_layout, HeldEvents, BUFFER_COUNT};
 use clean_slate_file_picker::{diag, ExitReason, Host, HostError, Outcome, Session};
 use clean_slate_graphics::protocol::{Event, Request};
 use clean_slate_native_abi::desktop::{ConsoleLine, DesktopLaunchPage};
@@ -40,7 +40,9 @@ static mut SESSION: Session = Session::new(0, QualityTier::Q1);
 
 type Client = CompositorClient<Kernel, BUFFER_COUNT>;
 
-struct ClientHost<'a>(&'a mut Client);
+/// The compositor client, and the events read while the session waited on another service
+/// (#459), for the event loop.
+struct ClientHost<'a>(&'a mut Client, &'a mut HeldEvents);
 
 impl Host for ClientHost<'_> {
     fn send(&mut self, request: &Request, transfer: Option<usize>) -> Result<(), HostError> {
@@ -50,6 +52,18 @@ impl Host for ClientHost<'_> {
     fn pixels(&mut self, slot: usize) -> Option<&mut [u8]> {
         self.0.pixels(slot)
     }
+
+    /// Reads what is queued, so the compositor's queue for the picker does not fill while it
+    /// waits for init; input read now is dropped (see [`HeldEvents`]). Once the held events
+    /// are full it stops reading, and the compositor's own queue holds the rest.
+    fn hold_events(&mut self) {
+        while !self.1.is_full() {
+            match self.0.next_event(Wait::No) {
+                Ok(event) => self.1.hold(event),
+                Err(_) => break,
+            }
+        }
+    }
 }
 
 fn console(boot: &DesktopLaunchPage, line: &ConsoleLine) {
@@ -58,12 +72,17 @@ fn console(boot: &DesktopLaunchPage, line: &ConsoleLine) {
     }
 }
 
-/// The next event, or `Stopped` once init asked the service to stop (#374).
+/// The next event (one read while the session waited first), or `Stopped` once init asked
+/// the service to stop (#374).
 fn next_event(
     client: &mut Client,
+    held: &mut HeldEvents,
     work_set: Option<WorkSet>,
     stop: &process::StopNotice,
 ) -> Result<Event, Outcome> {
+    if let Some(event) = held.pop() {
+        return Ok(event);
+    }
     let failed = |error| Outcome::Exit(ExitReason::HostFailed(error));
     let Some(work_set) = work_set else {
         return client.next_event(Wait::FOREVER).map_err(failed);
@@ -107,9 +126,10 @@ fn run(boot: &DesktopLaunchPage, session: &mut Session, home: (u64, u64)) -> Out
         None => process::StopNotice::NONE,
     };
     let mut files = RuntimeFiles::new(Kernel, home.0, home.1);
-    let mut outcome = session.start(&mut ClientHost(&mut client));
+    let mut held = HeldEvents::new();
+    let mut outcome = session.start(&mut ClientHost(&mut client, &mut held));
     while outcome == Outcome::Continue {
-        let event = match next_event(&mut client, work_set, &stop) {
+        let event = match next_event(&mut client, &mut held, work_set, &stop) {
             Ok(event) => event,
             Err(ended) => {
                 outcome = ended;
@@ -119,7 +139,12 @@ fn run(boot: &DesktopLaunchPage, session: &mut Session, home: (u64, u64)) -> Out
         // A clock that cannot be read dates focus far in the future, so input never arms: the
         // picker then only cancels.
         let now_ns = clean_slate_runtime::clock::monotonic(&mut Kernel).unwrap_or(u64::MAX / 2);
-        outcome = session.handle(&event, &mut ClientHost(&mut client), &mut files, now_ns);
+        outcome = session.handle(
+            &event,
+            &mut ClientHost(&mut client, &mut held),
+            &mut files,
+            now_ns,
+        );
         let note = session.take_note();
         if note == clean_slate_file_picker::Note::Ready {
             let _ = process::report_ready(&mut Kernel, 0);

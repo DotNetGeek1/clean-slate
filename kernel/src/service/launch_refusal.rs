@@ -1,7 +1,8 @@
 //! #582: init's launch refusals reach the audit chain.
 //!
-//! Init refuses some launcher `START`s: any while a system stop is under way (#373), and one of
-//! a row that is not listed (#480) from anyone but the serial shell's live instance. Init holds
+//! Init refuses some launcher `START`s and `START_WITH`s (#459): any while a system stop is
+//! under way (#373), and one of a row that is not listed (#480) from anyone but the serial
+//! shell's live instance. Init holds
 //! no capability that reaches the audit ring, so it reports each such refusal here
 //! (`PORT_OP_REPORT_LAUNCH_REFUSAL`, syscall 17), after it has posted the client's answer, and
 //! the kernel decides what the record says, in this order ([`run`]):
@@ -18,7 +19,8 @@
 //!    the kernel then forgets it, so each request is reported at most once and init cannot
 //!    report one it never received or one it received before another. Else `EINVAL`.
 //! 4. **The request itself**, from the kernel's own copy of its frame and its own facts
-//!    ([`Facts`]): a `START` of a row of this boot's manifest that has a launch name, so the
+//!    ([`Facts`]): a `START` or `START_WITH` of a row of this boot's manifest that has a
+//!    launch name, so the
 //!    record names the row the client asked for, not one init picks. A `NotListed` reason
 //!    must agree: the row is not listed and the requester is not the live instance of
 //!    [`UNLISTED_STARTER`]. A `SystemStopping` reason must too: init has begun a system stop,
@@ -158,8 +160,11 @@ fn record_for(
     reason: LaunchRefusal,
     facts: &Facts,
 ) -> Result<AuditEvent, PortError> {
-    let Ok(LauncherRequest::Start(name)) = LauncherRequest::decode(&request.frame) else {
-        return Err(PortError::Invalid);
+    // #459: `START_WITH` is a `START` with a file attached; init refuses it for the same
+    // reasons, and the record is the same.
+    let name = match LauncherRequest::decode(&request.frame) {
+        Ok(LauncherRequest::Start(name) | LauncherRequest::StartWith(name)) => name,
+        _ => return Err(PortError::Invalid),
     };
     let row = facts
         .manifest
@@ -357,6 +362,41 @@ mod tests {
             event.outcome,
             AuditOutcome::refused(PolicyRefusal::SystemStopping)
         );
+    }
+
+    /// #459: a refused `START_WITH` (the unlisted row, or any row during a stop) is recorded
+    /// exactly as the `START` would be; the facts still decide, as for `START`.
+    #[test]
+    fn a_refused_start_with_is_recorded_as_its_start() {
+        let start_with = |name: &str| {
+            LauncherRequest::StartWith(AppName::new(name.as_bytes()).unwrap()).encode()
+        };
+        let manifest = SYSTEM_TERMINAL_DESKTOP_MANIFEST;
+        for (frame_with, frame, reason) in [
+            (
+                start_with("hostile-window"),
+                start("hostile-window"),
+                NOT_LISTED,
+            ),
+            (start_with("playground"), start("playground"), STOPPING),
+        ] {
+            let mut slot = None;
+            note(&mut slot, &request(5, SHELL, frame_with));
+            let with = report_on(&mut slot, 5, reason, manifest, Some(SERIAL_SHELL.holder.0));
+            note(&mut slot, &request(6, SHELL, frame));
+            let plain = report_on(&mut slot, 6, reason, manifest, Some(SERIAL_SHELL.holder.0));
+            assert!(with.is_ok());
+            assert_eq!(with, plain);
+        }
+        // A listed row is not "not listed" for a `START_WITH` either, nor is a name no row has.
+        for name in ["playground", "no-such-row"] {
+            let mut slot = None;
+            note(&mut slot, &request(2, SHELL, start_with(name)));
+            assert_eq!(
+                report_on(&mut slot, 2, NOT_LISTED, manifest, None),
+                Err(PortError::Invalid)
+            );
+        }
     }
 
     /// Only the request init received last, and only while it is still the last record.

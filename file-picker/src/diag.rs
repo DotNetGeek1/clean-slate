@@ -21,6 +21,9 @@ pub fn note_line(note: Note) -> Option<ConsoleLine> {
             outcome_name(outcome)
         )),
         Note::Dropped => ConsoleLine::format(format_args!("[PICK] dropped (the app left)")),
+        Note::OpenedWith(result) => {
+            ConsoleLine::format(format_args!("[PICK] open-with result={}", result.name()))
+        }
     })
 }
 
@@ -68,6 +71,14 @@ mod tests {
             "[PICK] done outcome=cancelled"
         );
         assert!(note_line(Note::Quiet).is_none());
+        assert_eq!(
+            note_line(Note::OpenedWith(
+                clean_slate_native_abi::launcher::StartResult::AlreadyRunning
+            ))
+            .unwrap()
+            .as_str(),
+            "[PICK] open-with result=already-running"
+        );
         assert_eq!(exit_line("stopped").as_str(), "[PICK] exit reason=stopped");
     }
 }

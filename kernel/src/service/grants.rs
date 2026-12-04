@@ -167,6 +167,8 @@ pub(crate) fn apply_bootstrap_grants<A: BootstrapGrantAuthority>(
             | Grant::AppInstaller
             | Grant::AppNames
             | Grant::SettingsReader => {}
+            // #459: checked by `OBJECT_SUBOP_HAND_OVER` against the caller's row; no record.
+            Grant::OpenWith => {}
             // Applied by the Linux launch path while it builds the process.
             Grant::ConsoleInput | Grant::TmpObjects | Grant::NetworkClient => {}
         }
@@ -228,7 +230,8 @@ pub(crate) fn apply_instance_grants<A: InstanceGrantAuthority>(
             | Grant::AppState
             | Grant::AppInstaller
             | Grant::AppNames
-            | Grant::SettingsReader => Ok(()),
+            | Grant::SettingsReader
+            | Grant::OpenWith => Ok(()),
         };
         result.map_err(|message| GrantFailure { grant, message })?;
     }

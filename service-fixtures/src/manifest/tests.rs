@@ -416,6 +416,69 @@ fn network_stats_needs_the_native_client_before_it() {
     assert_eq!(validate_manifest(&ordered), Ok(()));
 }
 
+/// #459: only the native shell and the file picker may hand a file over, and each needs home
+/// (where the file comes from) and the launcher (the start) before the grant.
+#[test]
+fn open_with_needs_home_and_the_launcher_before_it_on_a_shell_or_the_picker() {
+    const STORAGE: ServiceSpec = STORAGE_SERVICE_SPEC;
+    let shell = |grants: &'static [Grant]| ServiceSpec {
+        depends_on: &[STORAGE_SERVICE_ID],
+        ..row(7, ServiceImage::NativeShell, grants)
+    };
+    for grants in [
+        &[Grant::OpenWith][..],
+        &[Grant::HomeDirectory, Grant::OpenWith],
+        &[Grant::LauncherClient, Grant::OpenWith],
+        &[Grant::OpenWith, Grant::HomeDirectory, Grant::LauncherClient],
+        &[Grant::HomeDirectory, Grant::OpenWith, Grant::LauncherClient],
+    ] {
+        assert_eq!(
+            validate_manifest(&[STORAGE, shell(grants)]),
+            Err(ManifestError::OpenWithWithoutHomeAndLauncher { row: 1 }),
+            "{grants:?}"
+        );
+    }
+    assert_eq!(
+        validate_manifest(&[
+            STORAGE,
+            shell(&[Grant::HomeDirectory, Grant::LauncherClient, Grant::OpenWith])
+        ]),
+        Ok(())
+    );
+    for image in [
+        ServiceImage::Documents,
+        ServiceImage::Playground,
+        ServiceImage::Terminal,
+        ServiceImage::Monitor,
+        ServiceImage::Settings,
+        ServiceImage::DesktopShell,
+        ServiceImage::Hostile,
+        ServiceImage::NetProbe,
+    ] {
+        assert!(
+            !grant_supported_by_image(Grant::OpenWith, image),
+            "{image:?}"
+        );
+    }
+    for image in [ServiceImage::NativeShell, ServiceImage::FilePicker] {
+        assert!(grant_supported_by_image(Grant::OpenWith, image));
+    }
+    // The rows that hold it in the shipped manifest: the two native shells and the picker.
+    let holders: Vec<ServiceId> = SYSTEM_TERMINAL_DESKTOP_MANIFEST
+        .iter()
+        .filter(|spec| spec.grants(Grant::OpenWith))
+        .map(|spec| spec.id)
+        .collect();
+    assert_eq!(
+        holders,
+        [
+            SYSTEM_SHELL_SERVICE_ID,
+            TERMINAL_SHELL_SERVICE_ID,
+            FILE_PICKER_SERVICE_ID
+        ]
+    );
+}
+
 #[test]
 fn launcher_power_needs_the_launcher_client_before_it() {
     let alone = [row(7, ServiceImage::NativeShell, &[Grant::LauncherPower])];
@@ -741,7 +804,8 @@ fn the_shell_rows_run_the_native_shell_by_default() {
         // #389: the shell starts programs in its console; #391: its system and network
         // commands; #390: its file commands in the home directory; #375: only the
         // terminal's shell may shut down or restart; #411: `ledger` reads the privacy ledger;
-        // #447: `app` installs, lists and removes packages in the apps folder.
+        // #447: `app` installs, lists and removes packages in the apps folder; #459: `open`
+        // hands one home file to an app it starts.
         let mut want = vec![
             Grant::Console,
             console,
@@ -757,6 +821,7 @@ fn the_shell_rows_run_the_native_shell_by_default() {
             Grant::HomeDirectory,
             Grant::LedgerReader,
             Grant::AppInstaller,
+            Grant::OpenWith,
         ]);
         assert_eq!(shell.grants, want.as_slice());
         assert_eq!(shell.restart, LINUX_SHELL_ROW.restart);
@@ -2130,14 +2195,25 @@ fn a_row_never_stops_while_a_row_left_needs_it() {
     assert_eq!(next_to_stop(&without, |_| true), Some(rows.len() - 2));
 }
 
-/// #458: the file picker holds its console line, a graphics connection and home, nothing else;
-/// home is open to it and the native shell, never to a graphics app such as the playground.
+/// #458: the file picker holds its console line, a graphics connection and home, and (#459)
+/// the launcher and open-with for its file action, nothing else; home is open to it and the
+/// native shell, never to a graphics app such as the playground. It may not stop the system.
 #[test]
 fn the_file_picker_holds_home_and_nothing_else() {
     assert_eq!(
         FILE_PICKER_SERVICE_SPEC.grants,
-        &[Grant::Console, Grant::GraphicsAppRole, Grant::HomeDirectory]
+        &[
+            Grant::Console,
+            Grant::GraphicsAppRole,
+            Grant::HomeDirectory,
+            Grant::LauncherClient,
+            Grant::OpenWith
+        ]
     );
+    assert!(!grant_supported_by_image(
+        Grant::LauncherPower,
+        ServiceImage::FilePicker
+    ));
     assert_eq!(FILE_PICKER_SERVICE_SPEC.image, ServiceImage::FilePicker);
     assert!(FILE_PICKER_SERVICE_SPEC.image.is_desktop());
     assert_eq!(
