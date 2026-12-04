@@ -38,12 +38,12 @@ use crate::system_boot::{ensure_data_disk, number, start_shell_fixture_peer};
 use crate::system_desktop::GIVE_UP_LINES;
 use crate::system_desktop_faults::Session;
 use crate::system_monitor_lane::{
-    check_boot, check_opened, monitor_line, MONITOR_NAME, MONITOR_SLOT,
+    check_boot, check_opened, monitor_line, monitor_window, MONITOR_NAME, MONITOR_SLOT,
 };
 use crate::system_shell::lines;
 use crate::system_shutdown_lane::OFF_LINE;
 use crate::system_terminal_lane::{
-    config, created_origin, launched_pid, Lane, HOOKS_FEATURE, START,
+    config, launched_pid, wait_boot_windows, Lane, HOOKS_FEATURE, START,
 };
 use crate::{workspace_root, XtaskError};
 
@@ -544,11 +544,13 @@ fn read_back(disk: &std::path::Path, fixture_port: u16) -> Result<(), XtaskError
     println!("\n[SLG ] ledger nsh lists {FIXTURE_DESTINATION} with one connection, {REFUSED_DESTINATION} refused and {NOTE}");
 
     println!("\n[SLG ] step: the monitor's Access view of the serial shell");
+    // The monitor is the first app the lane starts in this boot (its own QEMU session).
+    wait_boot_windows(&mut lane.session, "SLG ")?;
     let monitor = lane.rail_click(MONITOR_SLOT, "monitor start", &mut check_opened)?;
     let origin = lane
         .session
         .wait("monitor window", STEP_TIMEOUT, &mut |segment| {
-            created_origin(segment).ok_or_else(|| "no [WIN ] created line".to_owned())
+            monitor_window(segment, monitor)
         })?;
     lane.rail_switch(MONITOR_SLOT, MONITOR_NAME)?;
     let (pid_x, _) = column_span(Column::Pid);

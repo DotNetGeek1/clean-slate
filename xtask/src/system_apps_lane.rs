@@ -17,7 +17,8 @@
 //!    one app; a click on its slot asks syscall 30 for a queued start (#578), which the kernel
 //!    takes (`run greeter queued`) and starts under the desktop shell, with the console alone,
 //!    while the shell goes on serving the compositor. The app greets, is refused the network,
-//!    and exits 0; the shell reaps it.
+//!    and exits 0; the shell reaps it. The audit service prints its refusal under the name its
+//!    install record gave (`prog=greeter`, #594).
 //! 4. **Ledger**: once the audit service has printed the app's refusal, `ledger` in the serial
 //!    shell lists the app under the desktop shell's row by the name its install record gave
 //!    (`desktop-shell > greeter`, #561).
@@ -26,8 +27,8 @@
 //!    wrote its ledger at the stop), and a click starts it again.
 //! 6. **Refusal**: `app install netcheck.csapp --allow Console --sha256 <hash>` installs it with
 //!    the network client denied. A click on its slot queues a start the kernel then refuses
-//!    (`grant-not-allowed`, audited as `grant-not-held` under the desktop shell) and nothing
-//!    starts.
+//!    (`grant-not-allowed`, audited as `grant-not-held` under the desktop shell, naming the app:
+//!    `package=netcheck`, #594) and nothing starts.
 //! 7. **Remove**: `app remove greeter`; the audit service prints the kernel's removal record,
 //!    `app list` shows only `netcheck`, and the rail, listed again when the pointer comes back
 //!    onto it, shows one app.
@@ -36,7 +37,6 @@
 
 use std::time::Duration;
 
-use clean_slate_graphics::Point;
 use clean_slate_package::GrantId;
 use clean_slate_programs::greeter::{GREETING, NETWORK_ALLOWED, NETWORK_REFUSED};
 use clean_slate_ui::shell::RailPower;
@@ -105,8 +105,6 @@ const NETCHECK_PROGRAM: u16 = 0x8001;
 /// The first rail slot after init's five launchable rows (`[SHELL] launcher listed=5`):
 /// installed apps follow them in case-insensitive name order, `greeter` before `netcheck`.
 const FIRST_INSTALLED_SLOT: usize = 5;
-/// How far left of a slot's centre [`Lane::onto_rail`] leaves the pointer.
-const HOVER_NUDGE: i32 = 4;
 /// What the desktop shell names in its START: the console alone (`SpawnGrants::CONSOLE`).
 const RAIL_GRANTS: &str = "grants=0x1";
 
@@ -291,27 +289,45 @@ fn check_started(segment: &str, name: &str, program: u16, shell: u64) -> Result<
     Ok(pid)
 }
 
-/// The audit service printed a refusal by installed program `program` running as `pid`:
-/// `[ADT ] #S PID ...` and its second line `[ADT ] #S prog=PROGRAM` (#478).
-fn check_refusal_printed(segment: &str, pid: u64, program: u16) -> Result<(), String> {
-    let records: Vec<&str> = lines(segment)
+/// The audit service's record lines (`[ADT ] #S …`), from after the `#`.
+fn audit_records(segment: &str) -> Vec<&str> {
+    lines(segment)
         .filter_map(|line| line.split_once("[ADT ] #").map(|(_, rest)| rest.trim_end()))
-        .collect();
-    let tagged = format!(" prog={program}");
+        .collect()
+}
+
+/// A record line `[ADT ] #S {head}` with the line `[ADT ] #S {tag}` of the same record.
+fn record_tagged(records: &[&str], head: &str, tag: &str) -> bool {
+    records.iter().any(|record| {
+        record.split_once(' ').is_some_and(|(sequence, rest)| {
+            sequence.parse::<u64>().is_ok()
+                && rest == tag
+                && records
+                    .iter()
+                    .any(|other| *other == format!("{sequence} {head}"))
+        })
+    })
+}
+
+/// The audit service printed a refusal by installed app `name` running as `pid`:
+/// `[ADT ] #S PID …` and its second line `[ADT ] #S prog=NAME` (#478), the app by the name its
+/// install record gave (#594).
+fn check_refusal_printed(segment: &str, pid: u64, name: &str) -> Result<(), String> {
+    let records = audit_records(segment);
+    let tag = format!("prog={name}");
     let found = records.iter().any(|record| {
-        let Some((sequence, _)) = record.split_once(' ') else {
-            return false;
-        };
-        record.ends_with(&tagged)
-            && records
-                .iter()
-                .any(|other| other.starts_with(&format!("{sequence} {pid} ")))
+        record.split_once(' ').is_some_and(|(sequence, rest)| {
+            rest == tag
+                && records
+                    .iter()
+                    .any(|other| other.starts_with(&format!("{sequence} {pid} ")))
+        })
     });
     if found {
         Ok(())
     } else {
         Err(format!(
-            "the audit service has not printed a refusal by pid={pid} prog={program}"
+            "the audit service has not printed a refusal by pid={pid} {tag}"
         ))
     }
 }
@@ -389,21 +405,16 @@ fn check_refused(segment: &str, name: &str, program: u16, shell: u64) -> Result<
         ));
     }
     // The kernel charges the refusal to the caller, with the app's row and program number in the
-    // record's handle, which the audit service does not print: its line is the caller's
-    // `nogrant` (`PolicyRefusal::GrantNotHeld`) on the process class.
-    let want = format!(" {shell} nogrant process");
-    let audited = lines(segment).any(|line| {
-        line.split_once("[ADT ] #")
-            .and_then(|(_, record)| record.trim_end().split_once(' '))
-            .is_some_and(|(sequence, rest)| {
-                sequence.parse::<u64>().is_ok() && format!(" {rest}") == want
-            })
-    });
-    if audited {
+    // record's handle: the audit service prints the caller's `nogrant`
+    // (`PolicyRefusal::GrantNotHeld`) on the process class, then the app by the name its
+    // install record gave (#594).
+    let head = format!("{shell} nogrant process");
+    let tag = format!("package={name}");
+    if record_tagged(&audit_records(segment), &head, &tag) {
         Ok(())
     } else {
         Err(format!(
-            "the audit service has not printed the refusal of {name} (program {program}): no `[ADT ] #S{want}`"
+            "the audit service has not printed the refusal of {name} (program {program}): no `[ADT ] #S {head}` with `[ADT ] #S {tag}`"
         ))
     }
 }
@@ -431,10 +442,10 @@ impl Lane {
     /// shell prints its counts only when they change, so the line can come before the move.
     /// No listing before `since` can count: it could not have seen the change.
     ///
-    /// The pointer stops [`HOVER_NUDGE`] pixels left of the slot's centre, so the click that
-    /// follows ([`Lane::rail_click`], at the centre) moves it again. The rail works out which
-    /// slot is under the pointer only when the pointer moves, and the slot of an app the
-    /// listing has just added is not one yet when the pointer arrives.
+    /// The pointer stops on the slot's centre, and the click that follows
+    /// ([`Lane::rail_click`], at the centre) does not move it: the slot of an app the listing
+    /// adds after the pointer arrived is hovered when the listing lands (#593), so the click
+    /// starts it with no move.
     fn onto_rail(
         &mut self,
         slot: usize,
@@ -445,11 +456,7 @@ impl Lane {
         let Some(item) = rail_item(QualityTier::Q1, slot) else {
             return self.session.fail(format!("the rail has no slot {slot}"));
         };
-        let at = center(item);
-        self.move_to(Point {
-            x: at.x - HOVER_NUDGE,
-            y: at.y,
-        })?;
+        self.move_to(center(item))?;
         self.session.mark_at(since);
         self.session.wait(what, STEP_TIMEOUT, check)
     }
@@ -590,7 +597,7 @@ fn first_boot(lane: &mut Lane, greeter: &Sample) -> Result<(), XtaskError> {
     println!("\n[SAP ] {GREETER} pid={pid} started from the rail, greeted, was refused the network and exited 0");
     lane.session
         .wait("refusal printed", STEP_TIMEOUT, &mut |segment| {
-            check_refusal_printed(segment, pid, greeter.program)
+            check_refusal_printed(segment, pid, greeter.name)
         })?;
 
     println!("\n[SAP ] step: ledger names {GREETER}");
@@ -923,17 +930,20 @@ mod tests {
     fn the_refusal_must_be_the_apps_and_tagged_with_its_program() {
         let printed = format!(
             "[IPC ] console pid=7: [ADT ] #216 {APP} invalid net\n\
-             [IPC ] console pid=7: [ADT ] #216 prog=32768\n"
+             [IPC ] console pid=7: [ADT ] #216 prog=greeter\n"
         );
-        assert_eq!(
-            check_refusal_printed(&printed, APP, GREETER_PROGRAM),
-            Ok(())
-        );
-        assert!(check_refusal_printed(&printed, 15, GREETER_PROGRAM).is_err());
-        assert!(check_refusal_printed(&printed, APP, NETCHECK_PROGRAM).is_err());
+        assert_eq!(check_refusal_printed(&printed, APP, GREETER), Ok(()));
+        assert!(check_refusal_printed(&printed, 15, GREETER).is_err());
+        assert!(check_refusal_printed(&printed, APP, NETCHECK).is_err());
         // The tag of another record does not count.
         let other = mutate(&printed, "#216 prog=", "#217 prog=");
-        assert!(check_refusal_printed(&other, APP, GREETER_PROGRAM).is_err());
+        assert!(check_refusal_printed(&other, APP, GREETER).is_err());
+        // #594: by number, as before the audit service named installed programs, it fails.
+        let numbered = mutate(&printed, "prog=greeter", "prog=32768");
+        assert!(check_refusal_printed(&numbered, APP, GREETER).is_err());
+        // A longer name that starts with it is another app.
+        let longer = mutate(&printed, "prog=greeter", "prog=greeter2");
+        assert!(check_refusal_printed(&longer, APP, GREETER).is_err());
     }
 
     /// `ledger; echo ledger-end` as the serial shell printed it.
@@ -981,7 +991,8 @@ mod tests {
              [IPC ] console pid={DSH}: [SHELL] run netcheck queued\n\
              [SPWN] package refused parent={DSH} package=netcheck reason=grant-not-allowed detail=GrantNotAllowed {{ missing: 16, program: 32769 }}\n\
              [IPC ] console pid={DSH}: [SHELL] run netcheck refused=access-denied\n\
-             [IPC ] console pid=8: [ADT ] #228 {DSH} nogrant process\n"
+             [IPC ] console pid=8: [ADT ] #228 {DSH} nogrant process\n\
+             [IPC ] console pid=8: [ADT ] #228 package=netcheck\n"
         )
     }
 
@@ -999,6 +1010,11 @@ mod tests {
             ("run netcheck queued", "run netcheck refused=would-block"),
             ("9 nogrant process", "9 invalid process"),
             ("#228 9 nogrant", "#228 10 nogrant"),
+            // #594: the refusal must name the app, on the same record.
+            ("#228 package=netcheck", "#228 package=32769"),
+            ("#228 package=netcheck", "#228 package=greeter"),
+            ("#228 package=netcheck", "#228 package=netcheck2"),
+            ("#228 package=", "#229 package="),
         ] {
             let text = mutate(&refused(), from, to);
             assert!(

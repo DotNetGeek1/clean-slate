@@ -47,7 +47,7 @@ use clean_slate_supervisor::audit_reader::{
     DrainError, AUDIT_READ_BATCH,
 };
 use clean_slate_supervisor::audit_store::{worth_keeping, AuditStore, Damage, OpenReport};
-use clean_slate_supervisor::ledger::LedgerIndex;
+use clean_slate_supervisor::ledger::{InstalledNames, LedgerIndex};
 use clean_slate_supervisor::ledger_query::{answer, FolderNames};
 use clean_slate_supervisor::ledger_store::{LedgerSource, LedgerStore};
 
@@ -127,6 +127,11 @@ impl AuditSink for StoreSink {
         ledger
             .after_drain(&mut Kernel, self.index, self.store.header(), false)
             .map(drop)
+    }
+
+    /// The ledger's names (#594): the drain prints installed programs by them.
+    fn installed_names(&self) -> Option<&InstalledNames> {
+        self.ledger.as_ref().map(|_| self.index.installed_names())
     }
 }
 

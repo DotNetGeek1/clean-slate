@@ -637,6 +637,148 @@ fn set_apps_damages_only_the_slots_that_changed() {
     );
 }
 
+/// Centre of rail slot `index`.
+fn slot_centre(shell: &Shell<'_>, index: usize) -> Point {
+    let r = shell.rail_layout().item(index).unwrap();
+    Point {
+        x: r.x + r.width as i32 / 2,
+        y: r.y + r.height as i32 / 2,
+    }
+}
+
+#[test]
+fn a_listing_that_adds_an_app_under_a_resting_pointer_hovers_it_and_a_click_starts_it() {
+    // #593: the pointer rests on the free slot 2; a listing then adds App2 there.
+    let mut shell = shell_with(QualityTier::Q0, 2);
+    shell.handle_rail_input(RailInput::PointerMotion(slot_centre(&shell, 2)));
+    assert_eq!(
+        shell.rail_state().hovered,
+        None,
+        "a free slot is not an item"
+    );
+
+    let u = shell.set_apps(apps(3, Some(0)));
+    assert_eq!(shell.rail_state().hovered, Some(2));
+    assert!(u
+        .damage
+        .rects()
+        .contains(&shell.rail_layout().item(2).unwrap()));
+
+    // A click with no move starts it.
+    shell.handle_rail_input(RailInput::PointerButton { pressed: true });
+    let u = shell.handle_rail_input(RailInput::PointerButton { pressed: false });
+    assert_eq!(u.activated, Some(2));
+}
+
+#[test]
+fn an_app_removed_under_a_resting_pointer_is_no_longer_hovered_and_a_click_does_nothing() {
+    let mut shell = shell_with(QualityTier::Q0, 3);
+    shell.handle_rail_input(RailInput::PointerMotion(slot_centre(&shell, 2)));
+    assert_eq!(shell.rail_state().hovered, Some(2));
+
+    shell.set_apps(apps(2, Some(0)));
+    assert_eq!(shell.rail_state().hovered, None);
+    shell.handle_rail_input(RailInput::PointerButton { pressed: true });
+    let u = shell.handle_rail_input(RailInput::PointerButton { pressed: false });
+    assert_eq!(u.activated, None);
+
+    // The listing brings it back: hovered again, and a click acts on it.
+    shell.set_apps(apps(3, Some(0)));
+    assert_eq!(shell.rail_state().hovered, Some(2));
+    shell.handle_rail_input(RailInput::PointerButton { pressed: true });
+    let u = shell.handle_rail_input(RailInput::PointerButton { pressed: false });
+    assert_eq!(u.activated, Some(2));
+
+    // The pointer left: a later listing hovers nothing.
+    shell.handle_rail_input(RailInput::PointerLeave);
+    shell.set_apps(apps(4, Some(0)));
+    assert_eq!(shell.rail_state().hovered, None);
+}
+
+#[test]
+fn a_release_acts_only_on_the_app_the_press_was_on() {
+    // A press on App1, then a listing removes App0 so App2 slides into slot 1 under the
+    // pointer: the release must not start App2.
+    let mut shell = shell_with(QualityTier::Q0, 3);
+    shell.handle_rail_input(RailInput::PointerMotion(slot_centre(&shell, 1)));
+    shell.handle_rail_input(RailInput::PointerButton { pressed: true });
+    assert_eq!(shell.rail_state().pressed, Some(1));
+    let mut shifted = apps(3, Some(0));
+    shifted.apps[0] = shifted.apps[1];
+    shifted.apps[1] = shifted.apps[2];
+    shifted.apps[2] = None;
+    shell.set_apps(shifted);
+    assert_eq!(shell.rail_state().hovered, Some(1));
+    assert_eq!(
+        shell.rail_state().pressed,
+        None,
+        "the pressed app went away"
+    );
+    let u = shell.handle_rail_input(RailInput::PointerButton { pressed: false });
+    assert_eq!(u.activated, None);
+
+    // A press on a free slot, then a listing adds an app there: the release starts nothing.
+    let mut shell = shell_with(QualityTier::Q0, 2);
+    shell.handle_rail_input(RailInput::PointerMotion(slot_centre(&shell, 2)));
+    shell.handle_rail_input(RailInput::PointerButton { pressed: true });
+    shell.set_apps(apps(3, Some(0)));
+    assert_eq!(shell.rail_state().hovered, Some(2));
+    let u = shell.handle_rail_input(RailInput::PointerButton { pressed: false });
+    assert_eq!(u.activated, None, "the press was on no app");
+
+    // The same app staying put (it starts running, focus moves) keeps the press.
+    let mut shell = shell_with(QualityTier::Q0, 3);
+    shell.handle_rail_input(RailInput::PointerMotion(slot_centre(&shell, 1)));
+    shell.handle_rail_input(RailInput::PointerButton { pressed: true });
+    let mut running = apps(3, Some(1));
+    running.apps[1] = Some(RailApp::new("App1", Icon::Apps, true));
+    shell.set_apps(running);
+    let u = shell.handle_rail_input(RailInput::PointerButton { pressed: false });
+    assert_eq!(u.activated, Some(1));
+
+    // A press on the power entry survives any listing: its slot does not move.
+    let mut shell = shell_with(QualityTier::Q0, 3);
+    let restart = RailPower::Restart.slot();
+    shell.handle_rail_input(RailInput::PointerMotion(slot_centre(&shell, restart)));
+    shell.handle_rail_input(RailInput::PointerButton { pressed: true });
+    shell.set_apps(apps(5, Some(0)));
+    let u = shell.handle_rail_input(RailInput::PointerButton { pressed: false });
+    assert_eq!(u.activated, Some(restart));
+}
+
+#[test]
+fn a_new_layout_keeps_the_resting_pointer_but_not_a_held_press() {
+    let mut shell = shell_with(QualityTier::Q0, 3);
+    let restart = RailPower::Restart.slot();
+    shell.handle_rail_input(RailInput::PointerMotion(slot_centre(&shell, 1)));
+    shell.handle_rail_input(RailInput::PointerButton { pressed: true });
+
+    let mut next = Shell::new(THEME, QualityTier::Q0, reference::SIZE, ShellConfig::M10);
+    next.set_apps(apps(3, Some(0)));
+    next.keep_pointer(shell.rail_state());
+    assert_eq!(next.rail_state().hovered, Some(1));
+    assert_eq!(next.rail_state().pressed, None);
+    let u = next.handle_rail_input(RailInput::PointerButton { pressed: false });
+    assert_eq!(u.activated, None, "the press was on the old layout");
+
+    // On a shorter output the power entry moves up: the resting pointer finds it there.
+    let short = Size {
+        width: 640,
+        height: 480,
+    };
+    let mut small = Shell::new(THEME, QualityTier::Q0, short, ShellConfig::M10);
+    small.set_apps(apps(3, Some(0)));
+    let mut tall = Shell::new(THEME, QualityTier::Q0, reference::SIZE, ShellConfig::M10);
+    tall.set_apps(apps(3, Some(0)));
+    tall.handle_rail_input(RailInput::PointerMotion(slot_centre(&small, restart)));
+    assert_ne!(tall.rail_state().hovered, Some(restart));
+    small.keep_pointer(tall.rail_state());
+    assert_eq!(small.rail_state().hovered, Some(restart));
+    small.handle_rail_input(RailInput::PointerButton { pressed: true });
+    let u = small.handle_rail_input(RailInput::PointerButton { pressed: false });
+    assert_eq!(u.activated, Some(restart));
+}
+
 #[test]
 fn rail_labels_truncate_on_a_char_boundary() {
     let long = "é".repeat(20);
