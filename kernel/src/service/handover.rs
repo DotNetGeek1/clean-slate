@@ -54,6 +54,7 @@ pub(crate) struct Staged {
 
 impl Staged {
     /// The file's name.
+    #[cfg_attr(not(clean_slate_desktop), allow(dead_code))]
     pub(crate) fn name(&self) -> &[u8] {
         &self.name[..usize::from(self.name_len).min(HANDED_OVER_NAME_MAX)]
     }
@@ -216,6 +217,7 @@ impl HandOvers {
     }
 
     /// The receiver `pid` was minted a hand-over by the start in progress.
+    #[cfg_attr(not(clean_slate_system_init), allow(dead_code))]
     pub(crate) fn attached_to(&self, pid: u64) -> bool {
         matches!(self.outcome, Some(Outcome::Minted { receiver, .. }) if receiver.0 == pid)
     }
@@ -428,6 +430,7 @@ pub(crate) fn attach_for_launch(
 }
 
 /// Whether the start in progress minted `pid` a hand-over: the launch audit counts it.
+#[cfg_attr(not(clean_slate_system_init), allow(dead_code))]
 pub(crate) fn attached_to(pid: u64) -> bool {
     hand_overs().attached_to(pid)
 }
