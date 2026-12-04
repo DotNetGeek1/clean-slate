@@ -5,8 +5,9 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use clean_slate_cs::doctor::{self, Status, System};
-use clean_slate_cs::sdk::{built_in_sdk, resolve_sdk, SDK_ENV};
-use clean_slate_cs::{app, new_app, parse_args, Command, USAGE};
+use clean_slate_cs::guest::ToolEnv;
+use clean_slate_cs::sdk::{built_in_sdk, check_sdk, resolve_sdk, SDK_ENV};
+use clean_slate_cs::{app, new_app, parse_args, run, Command, USAGE};
 
 fn main() -> ExitCode {
     let mut args = Vec::new();
@@ -67,10 +68,23 @@ fn main() -> ExitCode {
                 Err(err) => fail(&err),
             }
         }
+        Command::Run(options) => match run::run(&options, &System, &ToolEnv::from_process()) {
+            Ok(code) => ExitCode::from(code),
+            Err(err) => {
+                eprintln!("error: cs run: {err}");
+                ExitCode::from(err.exit_code())
+            }
+        },
         Command::Doctor { sdk } => {
             let sdk_env = env::var_os(SDK_ENV);
             let root = resolve_sdk(sdk.as_deref(), sdk_env.as_deref(), &built_in_sdk());
-            let checks = doctor::doctor(&System, &root);
+            let mut checks = doctor::doctor(&System, &root);
+            let sdk_path = check_sdk(&root).ok();
+            checks.extend(doctor::run_checks(
+                &System,
+                &ToolEnv::from_process(),
+                sdk_path.as_deref(),
+            ));
             print!("{}", doctor::render(&checks));
             if checks.iter().any(|check| check.status == Status::Missing) {
                 ExitCode::FAILURE

@@ -1,10 +1,13 @@
 //! `cs doctor`, and the toolchain check `cs build` runs first: rustup, cargo, the SDK, the
 //! pinned toolchain, `rust-src` (for `-Z build-std`) and `rust-lld` (which links
-//! `x86_64-unknown-none`).
+//! `x86_64-unknown-none`). `cs doctor` also checks what `cs run` boots with ([`run_checks`]):
+//! QEMU, OVMF and the system image.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::SystemTime;
 
+use crate::guest::{find_image, find_ovmf, find_qemu, install_qemu, ToolEnv, IMAGE_ENV};
 use crate::sdk::{check_sdk, read_toolchain_channel, SdkRoot, SDK_ENV};
 
 /// What a program printed, and whether it succeeded.
@@ -19,6 +22,10 @@ pub trait Host {
     /// Runs `program` with `args`; `None` when it cannot be started (not on `PATH`).
     fn run(&self, program: &str, args: &[&str]) -> Option<Output>;
     fn is_file(&self, path: &Path) -> bool;
+    /// When `path` was last written, if that can be read.
+    fn modified(&self, _path: &Path) -> Option<SystemTime> {
+        None
+    }
 }
 
 /// The real host. rustup never installs a toolchain on the checks' behalf.
@@ -39,6 +46,12 @@ impl Host for System {
 
     fn is_file(&self, path: &Path) -> bool {
         path.is_file()
+    }
+
+    fn modified(&self, path: &Path) -> Option<SystemTime> {
+        std::fs::metadata(path)
+            .and_then(|meta| meta.modified())
+            .ok()
     }
 }
 
@@ -250,6 +263,48 @@ pub fn doctor(host: &dyn Host, sdk: &SdkRoot) -> Vec<Check> {
         ))),
         None => checks.push(Check::skipped(
             "toolchain, rust-src and rust-lld (need the SDK's rust-toolchain.toml)",
+        )),
+    }
+    checks
+}
+
+/// What `cs run` needs besides the build (#454): QEMU, OVMF and the system image in the SDK
+/// checkout `sdk` (`None` when the SDK was not found).
+pub fn run_checks(host: &dyn Host, env: &ToolEnv, sdk: Option<&Path>) -> Vec<Check> {
+    let mut checks = Vec::new();
+    match find_qemu(host) {
+        Ok((program, version)) => checks.push(Check::ok(format!(
+            "QEMU (for cs run): {program}: {version}"
+        ))),
+        Err(err) => checks.push(Check::missing(
+            format!("QEMU (for cs run): {err}"),
+            install_qemu(),
+        )),
+    }
+    match find_ovmf(host, env) {
+        Ok(ovmf) => checks.push(Check::ok(format!(
+            "OVMF (for cs run): {} and {}",
+            ovmf.code.display(),
+            ovmf.vars.display()
+        ))),
+        Err(err) => checks.push(Check::missing(
+            format!("OVMF (for cs run): {err}"),
+            "install OVMF, or set OVMF_CODE and OVMF_VARS",
+        )),
+    }
+    match sdk {
+        Some(sdk) => match find_image(host, None, env, sdk) {
+            Ok(image) => checks.push(Check::ok(format!(
+                "system image (for cs run): {}",
+                image.display()
+            ))),
+            Err(err) => checks.push(Check::missing(
+                format!("system image (for cs run): {err}"),
+                format!("cargo xtask build in {}, or set {IMAGE_ENV}", sdk.display()),
+            )),
+        },
+        None => checks.push(Check::skipped(
+            "system image (for cs run) (needs the SDK checkout)",
         )),
     }
     checks
@@ -500,6 +555,52 @@ mod tests {
         assert!(
             report.contains("(the checkout cs was built from)\n"),
             "{report}"
+        );
+    }
+
+    #[test]
+    fn run_checks_find_qemu_ovmf_and_the_image() {
+        let mut fake = Fake::default().answer(
+            "qemu-system-x86_64 --version",
+            "QEMU emulator version 8.2.2\n",
+        );
+        fake.files
+            .extend([PathBuf::from("c.fd"), PathBuf::from("v.fd")]);
+        let sdk = Path::new("sdk");
+        let image = sdk
+            .join("target")
+            .join("x86_64-unknown-uefi")
+            .join("debug")
+            .join("clean-slate-kernel.efi");
+        fake.files.push(image.clone());
+        let env = ToolEnv {
+            ovmf_code: Some("c.fd".into()),
+            ovmf_vars: Some("v.fd".into()),
+            image: None,
+        };
+        let checks = run_checks(&fake, &env, Some(sdk));
+        let report = render(&checks);
+        assert!(checks.iter().all(|c| c.status == Status::Ok), "{report}");
+        assert_eq!(
+            report,
+            format!(
+                "ok       QEMU (for cs run): qemu-system-x86_64: QEMU emulator version 8.2.2\n\
+                 ok       OVMF (for cs run): c.fd and v.fd\n\
+                 ok       system image (for cs run): {}\n",
+                image.display()
+            )
+        );
+
+        let checks = run_checks(&Fake::default(), &ToolEnv::default(), None);
+        assert_eq!(
+            checks.iter().map(|c| c.status).collect::<Vec<_>>(),
+            [Status::Missing, Status::Missing, Status::Skipped]
+        );
+        let checks = run_checks(&fake, &env, Some(Path::new("elsewhere")));
+        assert_eq!(checks[2].status, Status::Missing);
+        assert_eq!(
+            checks[2].fix.as_deref(),
+            Some("cargo xtask build in elsewhere, or set CLEAN_SLATE_IMAGE")
         );
     }
 

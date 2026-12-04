@@ -254,16 +254,27 @@ fn in_order(session: &Session, lines: &[&str]) -> Result<(), XtaskError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::process::ExitStatusExt;
 
     const ACPI: &str = "[PWR ] acpi pm1a=0x604 pm1b=none reset=io:0xcf9=0x0f s5=0/0 source=dsdt\n";
     const BANNER: &str = "[BOOT] UEFI memory map acquired\n";
 
-    fn session(output: &str, exited: Option<i32>) -> Session {
+    /// A process exit status carrying `code`, as `wait` reports a normal exit on this host.
+    #[cfg(unix)]
+    fn exit_status(code: u8) -> ExitStatus {
+        std::os::unix::process::ExitStatusExt::from_raw(i32::from(code) << 8)
+    }
+
+    /// A process exit status carrying `code`, as `GetExitCodeProcess` reports it on this host.
+    #[cfg(windows)]
+    fn exit_status(code: u8) -> ExitStatus {
+        std::os::windows::process::ExitStatusExt::from_raw(u32::from(code))
+    }
+
+    fn session(output: &str, exited: Option<u8>) -> Session {
         Session {
             command: "qemu".into(),
             output: output.into(),
-            exited: exited.map(|code| ExitStatus::from_raw(code << 8)),
+            exited: exited.map(exit_status),
         }
     }
 
