@@ -224,15 +224,21 @@ pub enum Grant {
     /// attach as the console session's front end (#311). Terminal rows only, which must depend
     /// on the `ConsoleService` row.
     ConsoleFrontEnd,
-    /// Root `LAUNCH_CONNECT` on init's launcher port (#237): the instance may ask init to start
-    /// a listed row by name, and list those rows. Init always serves the port, so the grant
-    /// needs no dependency. Desktop-shell rows only.
+    /// Root `LAUNCH_CONNECT | LAUNCH_START` on init's launcher port (#237): the instance may
+    /// ask init to start a listed row by name, and list those rows. Init always serves the
+    /// port, so the grant needs no dependency. Desktop-shell and native shell rows only.
     LauncherClient,
     /// #375: the row's `LauncherClient` capability also carries `LAUNCH_POWER`, so the instance
     /// may ask init for a system stop and a power-off or restart after it (the rail's Shut down
     /// and Restart, the native shell's `shutdown` and `reboot`). Rides on `LauncherClient`,
     /// which must come before it. Desktop-shell and native shell rows only.
     LauncherPower,
+    /// #600: root `LAUNCH_CONNECT` alone on init's launcher port, in place of
+    /// [`Self::LauncherClient`]: the instance may send `START_WITH` (start an app with the one
+    /// file it staged for it, [`Self::OpenWith`]) and nothing else that starts or lists a
+    /// row; init refuses its `LIST` and `START`, and the kernel records each refusal. File
+    /// picker rows only, which may not hold `LauncherClient` or `LauncherPower`.
+    LauncherStartWith,
     /// The instance may start native programs from the kernel's program table with syscall 30
     /// (`clean_slate_native_abi::spawn`, #389), passing on only grants its row holds. Native
     /// images other than the system services.
@@ -316,15 +322,73 @@ pub enum Grant {
     /// only from the live instance of a row holding this grant, so no other process can ask
     /// init to start an app with an object attached. It adds no capability record. Native
     /// shell and file picker rows only, the two places a person chooses a file to open: it
-    /// needs `Self::HomeDirectory` (the folder the file comes from) and `Self::LauncherClient`
-    /// (the start) before it in the row.
+    /// needs `Self::HomeDirectory` (the folder the file comes from) and a launcher grant (the
+    /// start: `Self::LauncherClient` on a native shell, `Self::LauncherStartWith` on the file
+    /// picker, #600) before it in the row.
     OpenWith,
 }
 
 /// #480: the row whose live instance alone may start a row that is not listed
 /// ([`ServiceSpec::listed`]): the serial console's shell. Init knows the requester from the
-/// pid the kernel stamps on each launcher request, never from anything the client says.
+/// pid the kernel stamps on each launcher request, never from anything the client says, and
+/// (#596) whether that pid was this row's live instance from the kernel's stamp on the same
+/// request (`clean_slate_native_abi::launcher::LAUNCHER_FROM_UNLISTED_STARTER`).
 pub const UNLISTED_STARTER: ServiceId = crate::SYSTEM_SHELL_SERVICE_ID;
+
+/// #596: the row of `rows` whose launch name is `name`. Every row is looked at and every
+/// comparison runs over [`clean_slate_native_abi::launcher::LAUNCHER_NAME_MAX`] bytes, so the
+/// work is the same whether or not, and wherever, a row has the name. Launch names are unique
+/// (`validate_manifest`), so at most one row matches. The kernel, when init receives a
+/// launcher request, and init, when it answers it, both find the row with this.
+pub fn row_named<'a>(
+    rows: impl IntoIterator<Item = &'a ServiceSpec>,
+    name: &[u8],
+) -> Option<&'a ServiceSpec> {
+    let mut found = None;
+    for spec in rows {
+        if spec_named(spec, name) & found.is_none() {
+            found = Some(spec);
+        }
+    }
+    found
+}
+
+/// #596: whether `spec`'s launch name is `name`, with the same work whatever either is: a row
+/// without a launch name, or an empty `name`, never matches. [`row_named`]'s comparison, for a
+/// caller that keeps its rows its own way (init's slots).
+pub fn spec_named(spec: &ServiceSpec, name: &[u8]) -> bool {
+    let own = spec.launch_name.unwrap_or("").as_bytes();
+    spec.launch_name.is_some() & !name.is_empty() & same_name(own, name)
+}
+
+/// #459, #600: whether the row `target` takes a hand-over (`START_WITH`): Documents, the only
+/// app whose launch reads one. The kernel stages and arms a hand-over only for such a row, and
+/// init answers a `START_WITH` of any other name with one uniform refusal before it looks at
+/// any row's state, so the answer says nothing about which rows exist.
+pub const fn accepts_hand_over(target: ServiceId) -> bool {
+    target.0 == crate::DOCUMENTS_SERVICE_ID.0
+}
+
+/// Whether two names of at most `LAUNCHER_NAME_MAX` bytes are equal, comparing every byte
+/// position however early they differ.
+fn same_name(own: &[u8], name: &[u8]) -> bool {
+    use clean_slate_native_abi::launcher::LAUNCHER_NAME_MAX;
+    let mut differ = u8::from(own.len() != name.len());
+    for index in 0..LAUNCHER_NAME_MAX {
+        let left = own.get(index).copied().unwrap_or(0);
+        let right = name.get(index).copied().unwrap_or(0);
+        differ |= left ^ right;
+    }
+    differ == 0 && own.len() <= LAUNCHER_NAME_MAX
+}
+
+/// #480, #596: whether a `START` or `START_WITH` of `row` (the row [`row_named`] found, if any)
+/// is refused because the row is not listed: it is, and the requester was not the live
+/// instance of [`UNLISTED_STARTER`] when init received the request (`from_starter`, the
+/// kernel's stamp). The one rule the kernel records the refusal by and init answers by.
+pub fn refused_not_listed(row: Option<&ServiceSpec>, from_starter: bool) -> bool {
+    row.is_some_and(|row| !row.listed()) && !from_starter
+}
 
 impl ServiceSpec {
     /// Whether the launcher lists the row to its clients (#237), so the desktop shell's rail

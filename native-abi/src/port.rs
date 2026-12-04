@@ -143,10 +143,11 @@ pub const PORT_OP_PICK_END: u64 = 13;
 /// caller is authorised first, as for [`PORT_OP_REPORT_PASTE`]: `EACCES` (audited) for anyone
 /// but the launcher port's live server. Then `EINVAL` for a malformed report, for a sequence
 /// that is not the last record init received from the port (each request is reported at most
-/// once), for a request that is no `START` of a row with a launch name, and for a reason the
-/// kernel's own facts contradict (`NotListed` for a listed row, or from the serial shell's
-/// live instance); `EPIPE` when the requester's instance is gone. Those write nothing. Else
-/// the kernel writes one refusal record charged to the requester, naming the row.
+/// once), for a request that is no `START` of a row with a launch name, for `NotListed` (#596:
+/// the kernel records that refusal itself when init receives the request), and for a reason
+/// the kernel's own facts contradict (`SystemStopping` before init's first `Stop`). Those
+/// write nothing. Else the kernel writes one refusal record charged to the requester, naming
+/// the row.
 pub const PORT_OP_REPORT_LAUNCH_REFUSAL: u64 = 14;
 
 pub const PORT_SEND_WAIT: u64 = 1;
@@ -416,6 +417,9 @@ impl TrustedEnvelope {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PortRecvRecord {
     pub kind: RecvKind,
+    /// A notice's reason. On a request it is 0, except on the launcher port, where the kernel
+    /// stamps what it found when init received the request
+    /// (`crate::launcher::LAUNCHER_FROM_UNLISTED_STARTER`, #596).
     pub reason: u32,
     pub envelope: TrustedEnvelope,
     pub frame: [u8; PORT_FRAME_BYTES],

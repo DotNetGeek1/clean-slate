@@ -485,7 +485,7 @@ const WINDOW_AUTHORITY: [(&str, u64); 2] = [("console", 1), ("gfx-client", 1)];
 /// The launch audit's authority fields (`kernel/src/service/system_init.rs`): each must be 0
 /// for the window but the ones in [`WINDOW_AUTHORITY`]. `app-names` is #448's names-only
 /// handle on the apps folder.
-const AUTHORITY_FIELDS: [&str; 32] = [
+const AUTHORITY_FIELDS: [&str; 33] = [
     "console",
     "block-device",
     "object-service",
@@ -506,6 +506,7 @@ const AUTHORITY_FIELDS: [&str; 32] = [
     "con-client",
     "launch-serve",
     "launch-client",
+    "launch-start-with",
     "power",
     "observe",
     "ledger-serve",
@@ -1879,7 +1880,7 @@ mod tests {
         }
     }
 
-    const AUTHORITY: &str = "[SVC ] authority service=21257 pid=15 lifecycle-control=0 console=1 block-device=0 object-service=0 network=0 net-client=0 net-client-entitlement=0 tmp-objects=0 gfx-serve=0 gfx-shell=0 gfx-client=1 gfx-settings=0 display=0 input=0 audit-read=0 audit-store=0 con-serve=0 con-device=0 con-client=0 launch-serve=0 launch-client=0 power=0 observe=0 ledger-serve=0 ledger-read=0 ledger-names=0 app-names=0 other=0 revoked=0 allowance=0 owned-endpoints=0 ports=0 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=0 linux=0 console-input=0 matches-manifest=1";
+    const AUTHORITY: &str = "[SVC ] authority service=21257 pid=15 lifecycle-control=0 console=1 block-device=0 object-service=0 network=0 net-client=0 net-client-entitlement=0 tmp-objects=0 gfx-serve=0 gfx-shell=0 gfx-client=1 gfx-settings=0 display=0 input=0 audit-read=0 audit-store=0 con-serve=0 con-device=0 con-client=0 launch-serve=0 launch-client=0 launch-start-with=0 power=0 observe=0 ledger-serve=0 ledger-read=0 ledger-names=0 app-names=0 other=0 revoked=0 allowance=0 owned-endpoints=0 ports=0 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=0 linux=0 console-input=0 matches-manifest=1";
 
     #[test]
     fn the_window_holds_its_console_and_a_graphics_client_and_nothing_else() {
@@ -1889,6 +1890,7 @@ mod tests {
             ("tmp-objects=0", "tmp-objects=1"),
             ("net-client=0", "net-client=1"),
             ("launch-client=0", "launch-client=1"),
+            ("launch-start-with=0", "launch-start-with=1"),
             ("gfx-settings=0", "gfx-settings=1"),
             ("gfx-client=1", "gfx-client=0"),
             ("console=1 ", "console=2 "),
@@ -2259,7 +2261,7 @@ mod tests {
     /// kernel's hand-over, Documents' audit with the one file and nothing else, and its open.
     #[test]
     fn documents_started_with_the_handed_over_file_is_checked_whole() {
-        let authority = "[SVC ] authority service=21253 pid=14 lifecycle-control=0 console=1 block-device=0 object-service=0 network=0 net-client=0 net-client-entitlement=0 tmp-objects=2 gfx-serve=0 gfx-shell=0 gfx-client=1 gfx-settings=0 display=0 input=0 audit-read=0 audit-store=0 con-serve=0 con-device=0 con-client=1 launch-serve=0 launch-client=0 power=0 observe=0 ledger-serve=0 ledger-read=0 ledger-names=0 app-names=0 handed-over=1 other=0 revoked=0 allowance=0 owned-endpoints=0 ports=0 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=0 linux=0 console-input=0 matches-manifest=1";
+        let authority = "[SVC ] authority service=21253 pid=14 lifecycle-control=0 console=1 block-device=0 object-service=0 network=0 net-client=0 net-client-entitlement=0 tmp-objects=2 gfx-serve=0 gfx-shell=0 gfx-client=1 gfx-settings=0 display=0 input=0 audit-read=0 audit-store=0 con-serve=0 con-device=0 con-client=1 launch-serve=0 launch-client=0 launch-start-with=0 power=0 observe=0 ledger-serve=0 ledger-read=0 ledger-names=0 app-names=0 handed-over=1 other=0 revoked=0 allowance=0 owned-endpoints=0 ports=0 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=0 linux=0 console-input=0 matches-manifest=1";
         let lines = [
             "[IPC ] console pid=1: [INIT] launch name=documents service=21253 result=started",
             "[IPC ] console pid=1: [INIT] hand-over from=7 service=21253",

@@ -190,11 +190,33 @@ fn check_boot(segment: &str) -> Result<Rows, String> {
     ] {
         check_audit(segment, service, pid)?;
     }
+    check_picker_launcher(segment, rows.picker)?;
     said(segment, rows.serial_shell, "[NSH ] ready")?;
     said(segment, rows.terminal_shell, "[NSH ] ready")?;
     said(segment, rows.terminal, "[TERM] attached")?;
     said(segment, rows.picker, "[PICK] ready")?;
     Ok(rows)
+}
+
+/// #600: the picker's launcher right is the `START_WITH`-only one: the kernel granted it so
+/// (`rights=start_with`), and the picker's launch audit counts one such record and no full
+/// client record.
+fn check_picker_launcher(segment: &str, picker: u64) -> Result<(), String> {
+    let granted = format!("[KERN] launcher authority granted pid={picker} rights=");
+    let (_, rights) = whole_line(segment, &granted).ok_or_else(|| format!("no {granted:?}"))?;
+    if rights != "start_with" {
+        return Err(format!(
+            "the picker pid={picker} was granted launcher rights={rights}, expected start_with"
+        ));
+    }
+    let audit = format!("[SVC ] authority service={PICKER} pid={picker} ");
+    let (_, held) = whole_line(segment, &audit).ok_or_else(|| format!("no {audit:?}"))?;
+    if !held.contains(" launch-client=0 launch-start-with=1 ") {
+        return Err(format!(
+            "the picker pid={picker} must hold the START_WITH launcher right alone: {held:?}"
+        ));
+    }
+    Ok(())
 }
 
 /// The serial shell `shell` listed `name` in home: a line of its own ending in ` name`.
@@ -707,7 +729,53 @@ fn paste(lane: &mut Lane, documents: u64, rows: Rows) -> Result<(), XtaskError> 
         check_ran(segment, rows.terminal_shell)
     })?;
     println!("\n[SHR ] matched the terminal's shell answered {line:?}");
+
+    // #596: the terminal's shell is not the serial shell, so init answers its start of the
+    // unlisted hostile window as for a name no row has, and the kernel records the refusal
+    // as init receives the request; the audit service prints it.
+    println!("\n[SHR ] step: the terminal's shell asks for the unlisted row");
+    lane.session.mark();
+    lane.type_line(&format!("start {UNLISTED_NAME}"))?;
+    lane.session.input("enter", &InputAction::tap(QCode::RET))?;
+    let lines = lane
+        .session
+        .wait("unlisted", STEP_TIMEOUT, &mut |segment| {
+            check_unlisted_refused(segment, rows.terminal_shell)
+        })?;
+    println!("\n[SHR ] matched {lines:?}");
     Ok(())
+}
+
+/// The unlisted row (#480): only the serial shell's live instance may start it.
+const UNLISTED_NAME: &str = "hostile-window";
+
+/// #596: `shell` was answered as for a name no row has (`no app hostile-window`), and the
+/// audit service printed the kernel's refusal record charged to it: `[ADT ] #S <shell>
+/// unlisted launch`.
+fn check_unlisted_refused(segment: &str, shell: u64) -> Result<Vec<String>, String> {
+    let answer = format!("no app {UNLISTED_NAME}");
+    let answered = guest_lines(segment, shell)
+        .into_iter()
+        .find(|line| line.ends_with(&answer))
+        .ok_or_else(|| format!("the terminal's shell pid={shell} has not said {answer:?}"))?
+        .to_owned();
+    let who = shell.to_string();
+    let record = segment
+        .lines()
+        .filter_map(|line| line.find("[ADT ] #").map(|at| line[at..].trim_end()))
+        .find(|line| {
+            let mut words = line["[ADT ] #".len()..].split_whitespace();
+            let _sequence = words.next();
+            words.next() == Some(who.as_str())
+                && words.collect::<Vec<_>>() == ["unlisted", "launch"]
+        })
+        .ok_or_else(|| {
+            format!(
+                "no audit record of pid={shell}'s refused start: [ADT ] #S {shell} unlisted launch"
+            )
+        })?
+        .to_owned();
+    Ok(vec![answered, record])
 }
 
 /// Step 4: Documents opens [`OUTSIDE`] through the picker, and shows it.
@@ -863,10 +931,16 @@ mod tests {
             (SHELL_ROW, SHELL),
             (TERMINAL, TERM),
             (TERMINAL_SHELL, TERM_SHELL),
-            (PICKER, PICK),
         ] {
             lines.extend(launched(service, pid));
         }
+        lines.extend([
+            format!("[KERN] launcher authority granted pid={PICK} rights=start_with"),
+            format!("[SVC ] launch service={PICKER} pid={PICK} gen=1"),
+            format!(
+                "[SVC ] authority service={PICKER} pid={PICK} console=1 launch-serve=0 launch-client=0 launch-start-with=1 power=0 matches-manifest=1"
+            ),
+        ]);
         lines.extend([
             format!("[CON ] pid={SHELL}: [NSH ] ready home=on"),
             format!("[CON ] pid={TERM_SHELL}: [NSH ] ready home=on"),
@@ -890,9 +964,24 @@ mod tests {
         );
         for (from, to) in [
             ("running=11", "running=10"),
+            ("power=0 matches-manifest=1", "power=0 matches-manifest=0"),
+            // #600: the picker with the full client right, or with none.
             (
-                &format!("pid={PICK} console=1 matches-manifest=1"),
-                &format!("pid={PICK} console=1 matches-manifest=0"),
+                "launch-client=0 launch-start-with=1",
+                "launch-client=1 launch-start-with=0",
+            ),
+            (
+                "launch-client=0 launch-start-with=1",
+                "launch-client=1 launch-start-with=1",
+            ),
+            (
+                "launch-client=0 launch-start-with=1",
+                "launch-client=0 launch-start-with=0",
+            ),
+            ("rights=start_with", "rights=connect"),
+            (
+                &format!("granted pid={PICK} "),
+                &format!("granted pid={} ", PICK + 100),
             ),
             (
                 &format!("pid={TERM_SHELL}: [NSH ] ready"),
@@ -903,6 +992,31 @@ mod tests {
         ] {
             assert!(
                 check_boot(&mutate(&good, from, to)).is_err(),
+                "{from} -> {to}"
+            );
+        }
+    }
+
+    /// #596: the refused start of the unlisted row needs both the shell's answer and the
+    /// audit record charged to that shell, with the `unlisted` outcome.
+    #[test]
+    fn the_terminal_shell_s_start_of_the_unlisted_row_is_refused_and_recorded() {
+        let good = transcript(&[
+            format!("[IPC ] console pid={TERM_SHELL}: start: no app hostile-window"),
+            "[IPC ] console pid=4: [ADT ] #77 10 unlisted launch".to_owned(),
+        ]);
+        assert_eq!(
+            check_unlisted_refused(&good, TERM_SHELL).map(|lines| lines.len()),
+            Ok(2)
+        );
+        for (from, to) in [
+            ("no app hostile-window", "started hostile-window"),
+            ("#77 10 unlisted", "#77 9 unlisted"),
+            ("unlisted launch", "stopping launch"),
+            ("unlisted launch", "unlisted launch n=2"),
+        ] {
+            assert!(
+                check_unlisted_refused(&mutate(&good, from, to), TERM_SHELL).is_err(),
                 "{from} -> {to}"
             );
         }

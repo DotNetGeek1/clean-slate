@@ -203,6 +203,7 @@ dependencies = [
  "clean-slate-raster",
  "clean-slate-runtime",
  "clean-slate-sdk-build",
+ "clean-slate-service-fixtures",
  "clean-slate-ui",
 ]
 
