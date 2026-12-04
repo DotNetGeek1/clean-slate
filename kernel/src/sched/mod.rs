@@ -1201,6 +1201,50 @@ mod tests {
         );
     }
 
+    /// Thread 0 current in `current_state`, thread 1 Blocked: nothing else is runnable, so a
+    /// counted method falls through to its idle handoff.
+    fn only_blocked_threads_remain(current_state: ThreadState) -> Scheduler {
+        let mut scheduler = two_ready_threads();
+        scheduler.current_thread = Some(0);
+        scheduler.threads[0].started = true;
+        scheduler.threads[0].state = current_state;
+        scheduler.threads[1].state = ThreadState::Blocked;
+        scheduler
+    }
+
+    /// #576: the idle handoffs below run on the scheduler doing them. The free
+    /// `handoff_to_idle_thread` they once called took the scheduler global while the method
+    /// held `&mut self`.
+    #[test]
+    fn a_thread_exit_with_only_blocked_threads_hands_off_to_idle_on_itself() {
+        let mut scheduler = only_blocked_threads_remain(ThreadState::Running);
+        assert_eq!(
+            scheduler.finish_current_thread(),
+            Ok(Some(FRESH_TASK_SENTINEL))
+        );
+        assert_eq!(scheduler.current_thread, Some(IDLE_THREAD_INDEX));
+    }
+
+    #[test]
+    fn a_timer_interrupt_with_only_blocked_threads_hands_off_to_idle_on_itself() {
+        let mut scheduler = only_blocked_threads_remain(ThreadState::Blocked);
+        assert_eq!(
+            scheduler.on_timer_interrupt(0x1010),
+            Ok(FRESH_TASK_SENTINEL)
+        );
+        assert_eq!(scheduler.current_thread, Some(IDLE_THREAD_INDEX));
+    }
+
+    #[test]
+    fn a_block_yield_with_only_blocked_threads_hands_off_to_idle_on_itself() {
+        let mut scheduler = only_blocked_threads_remain(ThreadState::Blocked);
+        assert_eq!(
+            scheduler.yield_from_blocked_thread(),
+            Ok(FRESH_TASK_SENTINEL)
+        );
+        assert_eq!(scheduler.current_thread, Some(IDLE_THREAD_INDEX));
+    }
+
     /// Outside a counted method the same probe takes the scheduler.
     #[test]
     fn the_probe_takes_the_scheduler_outside_a_scheduler_method() {
