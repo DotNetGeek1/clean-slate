@@ -69,6 +69,8 @@ pub struct Apps {
     /// Installed apps the shell started that are still running: name and pid. One whose app
     /// was removed meanwhile stays here until it ends.
     children: Vec<(AppName, u64)>,
+    /// #578: the installed app the kernel is starting for the shell, until it answers.
+    starting: Option<AppName>,
 }
 
 impl Apps {
@@ -80,6 +82,7 @@ impl Apps {
             installed: Vec::new(),
             rows_listed: false,
             children: Vec::new(),
+            starting: None,
         }
     }
 
@@ -106,11 +109,32 @@ impl Apps {
     /// The shell started installed app `name` as process `pid`; `true` when the rail may look
     /// different.
     pub fn installed_started(&mut self, name: AppName, pid: u64) -> bool {
+        let was_starting = self.starting == Some(name);
+        if was_starting {
+            self.starting = None;
+        }
         if pid == 0 || self.children.iter().any(|child| child.1 == pid) {
-            return false;
+            return was_starting;
         }
         self.children.push((name, pid));
         true
+    }
+
+    /// #578: the kernel is starting installed app `name` for the shell: it shows as running,
+    /// and a click on it asks for nothing, until the kernel answers. `true` when the rail may
+    /// look different.
+    pub fn installed_starting(&mut self, name: AppName) -> bool {
+        self.starting.replace(name) != Some(name)
+    }
+
+    /// #578: the start of installed app `name` was refused or failed; `true` when the rail
+    /// may look different.
+    pub fn installed_start_failed(&mut self, name: AppName) -> bool {
+        if self.starting == Some(name) {
+            self.starting = None;
+            return true;
+        }
+        false
     }
 
     /// The installed app running as `pid` ended; `true` when the rail may look different.
@@ -206,7 +230,7 @@ impl Apps {
         let first = self.len();
         for (index, name) in self.shown_installed().enumerate() {
             let pid = self.child_of(name);
-            let running = pid != 0;
+            let running = pid != 0 || self.starting == Some(*name);
             if let Some(slot) = out.apps.get_mut(first + index) {
                 *slot = Some(self.item(name, pid, running));
             }
@@ -294,7 +318,8 @@ impl Apps {
             None => {
                 let name = *self.shown_installed().nth(slot.checked_sub(self.len())?)?;
                 let pid = self.child_of(&name);
-                (name, pid, (pid == 0).then_some(Action::Run(name)))
+                let idle = pid == 0 && self.starting != Some(name);
+                (name, pid, idle.then_some(Action::Run(name)))
             }
         };
         if let Some(window) = self.windows_of(pid).find(|w| w.minimized) {
@@ -858,6 +883,32 @@ mod tests {
                 restore: false,
             })
         );
+    }
+
+    /// #578: while the kernel starts an installed app the rail shows it running and a click on
+    /// it asks for nothing; a refusal makes it startable again, a start makes it its child's.
+    #[test]
+    fn an_installed_app_being_started_shows_as_running_until_the_kernel_answers() {
+        let mut apps = listed();
+        apps.set_installed(installed(&["greeter", "other"]));
+        let greeter = name("greeter");
+        assert!(apps.installed_starting(greeter));
+        assert!(!apps.installed_starting(greeter));
+        assert!(apps.rail().get(2).unwrap().running);
+        assert_eq!(apps.action(2), None);
+        assert_eq!(apps.action(3), Some(Action::Run(name("other"))));
+        // Refused: startable again; a refusal for another name changes nothing.
+        assert!(!apps.installed_start_failed(name("other")));
+        assert!(apps.installed_start_failed(greeter));
+        assert!(!apps.rail().get(2).unwrap().running);
+        assert_eq!(apps.action(2), Some(Action::Run(greeter)));
+        // Started: the child's from then on.
+        apps.installed_starting(greeter);
+        assert!(apps.installed_started(greeter, 70));
+        assert!(!apps.installed_start_failed(greeter));
+        assert!(apps.rail().get(2).unwrap().running);
+        assert!(apps.installed_ended(70));
+        assert_eq!(apps.action(2), Some(Action::Run(greeter)));
     }
 
     /// #448: removing an installed app while it runs takes it off the rail; its child is

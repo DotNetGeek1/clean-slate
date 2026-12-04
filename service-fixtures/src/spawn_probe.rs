@@ -143,8 +143,21 @@ pub const SPAWN_PROBE_CHECK_PACKAGE_DAMAGED: u64 = 7;
 /// its program number.
 pub const SPAWN_PROBE_CHECK_PACKAGE_MEMORY: u64 = 8;
 
+/// Lane check (#578): the probe's queued start was refused as its blocking start of the same
+/// app was; the kernel checks the audit log holds exactly two identical refusals of the probe's
+/// for it, one for each start. The argument names the case: 0 for a start with a grant the
+/// probe does not hold ([`SPAWN_PROBE_DENIED_GRANTS`]), otherwise the refused package's program
+/// number.
+pub const SPAWN_PROBE_CHECK_QUEUED_SAME: u64 = 9;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SpawnProbeStep {
+    /// #578: a queued start of [`PACKAGE_HELLO`] `pkg`, and of the program table's `hello`,
+    /// each exit 0.
+    PackageQueuedStart,
+    /// #578: every refused package start, and a start with a grant the probe does not hold,
+    /// queued, is refused with the status and audit record of its blocking start.
+    PackageQueuedRefused,
     /// #446: [`PACKAGE_HELLO`] `pkg` exits 0.
     PackageStart,
     /// #446: [`PACKAGE_UNDECLARED`] is refused with `STATUS_EACCES`.
@@ -182,13 +195,15 @@ impl SpawnProbeStep {
         Self::Orphan,
     ];
 
-    /// The steps of [`SPAWN_PROBE_MODE_PACKAGES`] (#446).
-    pub const PACKAGE_STEPS: [Self; 5] = [
+    /// The steps of [`SPAWN_PROBE_MODE_PACKAGES`] (#446, #578).
+    pub const PACKAGE_STEPS: [Self; 7] = [
         Self::PackageStart,
         Self::PackageGrant,
         Self::PackageCorrupt,
         Self::PackageTruncated,
         Self::PackageMemory,
+        Self::PackageQueuedStart,
+        Self::PackageQueuedRefused,
     ];
 
     pub const fn code(self) -> u64 {
@@ -205,6 +220,8 @@ impl SpawnProbeStep {
             Self::PackageCorrupt => 10,
             Self::PackageTruncated => 11,
             Self::PackageMemory => 12,
+            Self::PackageQueuedStart => 13,
+            Self::PackageQueuedRefused => 14,
         }
     }
 
@@ -222,6 +239,8 @@ impl SpawnProbeStep {
             10 => Some(Self::PackageCorrupt),
             11 => Some(Self::PackageTruncated),
             12 => Some(Self::PackageMemory),
+            13 => Some(Self::PackageQueuedStart),
+            14 => Some(Self::PackageQueuedRefused),
             _ => None,
         }
     }
@@ -233,6 +252,8 @@ impl SpawnProbeStep {
             Self::PackageCorrupt => "package-corrupt-refused",
             Self::PackageTruncated => "package-truncated-refused",
             Self::PackageMemory => "package-memory-refused",
+            Self::PackageQueuedStart => "package-queued-start",
+            Self::PackageQueuedRefused => "package-queued-refused",
             Self::Exit => "exit",
             Self::ExitCode => "exit-code",
             Self::Fault => "fault",

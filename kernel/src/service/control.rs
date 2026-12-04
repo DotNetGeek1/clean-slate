@@ -2135,6 +2135,14 @@ pub(crate) fn with_service_lifecycle_controller<R>(
 static HELD: HeldCount =
     HeldCount::new("lifecycle controller taken again inside a controller method (#521)");
 
+/// What a controller method that calls out holds while it runs (#521), for other modules' host
+/// tests of paths a controller method reaches.
+#[cfg(test)]
+#[cfg_attr(not(clean_slate_native_spawn), allow(dead_code))]
+pub(crate) fn hold_controller_for_tests() -> impl Drop {
+    HELD.enter()
+}
+
 /// #374: wakes the service calls that block outside a work set, the storage service's
 /// `OBJECT_SUBOP_SERVICE_NEXT` and the network service's `NET_SUBOP_WAIT_WORK`, so the one
 /// being stopped sees its notice. Each checks for its own notice and otherwise waits again.
