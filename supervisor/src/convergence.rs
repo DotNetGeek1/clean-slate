@@ -60,6 +60,20 @@ struct RecoverySlot {
     /// #597: the caller gave the service up ([`ConvergedSupervisor::retire`]): no failure of it
     /// schedules a restart any more.
     retired: bool,
+    /// #597: the kernel took a `Terminate` of the retired service's instance: it has none.
+    instance_ended: bool,
+}
+
+/// #597: whether the give-up [`ConvergedSupervisor::retire`] completes already tried a
+/// `Terminate` of the instance (init's own terminate failing is a reason to give a row up).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PriorTerminate {
+    /// None was tried.
+    None,
+    /// The kernel took it; only reading the instance's messages or logging failed after.
+    Taken,
+    /// The kernel refused it.
+    Refused,
 }
 
 /// #597: what [`ConvergedSupervisor::retire`] did about the service's instance.
@@ -176,6 +190,7 @@ where
             healthy_reports_since_spawn: 0,
             start_unconfirmed: false,
             retired: false,
+            instance_ended: false,
         });
         Ok(())
     }
@@ -293,14 +308,30 @@ where
 
     /// Terminates `service`'s live instance. The resulting exit is a failure like any other, so
     /// the service's restart policy applies to it.
-    pub fn terminate(&mut self, service: ServiceId) -> Result<(), ConvergedSupervisorError> {
-        self.supervisor
-            .issue_control(ControlRequest::new(service, ControlRequestKind::Terminate))
-            .map_err(ConvergedSupervisorError::Supervisor)?;
-        self.drain_events(service)?;
+    /// On failure it says whether the kernel took the `Terminate` (reading the instance's
+    /// messages or logging its state failed after it, or the registry could not follow) or
+    /// refused it.
+    pub fn terminate(&mut self, service: ServiceId) -> Result<(), PriorTerminate> {
+        let issued = self
+            .supervisor
+            .issue_control(ControlRequest::new(service, ControlRequestKind::Terminate));
+        if let Err(SupervisorError::Control(_)) = issued {
+            return Err(PriorTerminate::Refused);
+        }
+        // #597: the instance is gone whatever the registry makes of it; a retired service never
+        // gets another.
+        if let Ok(slot) = self.recovery_slot_mut(service) {
+            slot.start_unconfirmed = false;
+            if slot.retired {
+                slot.instance_ended = true;
+            }
+        }
+        issued.map_err(|_| PriorTerminate::Taken)?;
+        self.drain_events(service)
+            .map_err(|_| PriorTerminate::Taken)?;
         self.supervisor
             .log_service_state_public(service)
-            .map_err(ConvergedSupervisorError::Supervisor)
+            .map_err(|_| PriorTerminate::Taken)
     }
 
     /// #373: asks `service`'s live instance to stop. The kernel answers with nothing at once;
@@ -363,17 +394,30 @@ where
     /// #597: the caller gives `service` up for good. Its pending retry is dropped and no later
     /// failure of it schedules one; its attempt count is left as it is. When init has evidence
     /// of a live instance (the registry shows one spawned, running or stopping, or the kernel
-    /// took a `Start` whose call then failed), that instance is terminated and its messages
-    /// read, so no instance outlives a row the launcher reports down. Without evidence nothing
-    /// is terminated.
+    /// took a `Start` whose call then failed) and `prior` says no `Terminate` was tried for
+    /// this give-up, that instance is terminated, so no instance outlives a row the launcher
+    /// reports down. Without evidence nothing is terminated. The instance's messages are left
+    /// queued for the caller to read, so its end reaches whatever the caller does with it (a
+    /// system stop's outcome, say).
     pub fn retire(
         &mut self,
         service: ServiceId,
+        prior: PriorTerminate,
     ) -> Result<RetiredInstance, ConvergedSupervisorError> {
         let live = self.may_run_instance(service);
         let slot = self.recovery_slot_mut(service)?;
         slot.retired = true;
         slot.runtime.clear_pending_after_attempt();
+        match prior {
+            // The kernel ended the instance already; asking again would only be refused.
+            PriorTerminate::Taken => {
+                slot.instance_ended = true;
+                slot.start_unconfirmed = false;
+                return Ok(RetiredInstance::Terminated);
+            }
+            PriorTerminate::Refused => return Ok(RetiredInstance::TerminateRefused),
+            PriorTerminate::None => {}
+        }
         if !live {
             return Ok(RetiredInstance::NoneLive);
         }
@@ -384,22 +428,28 @@ where
             // Still the evidence it was: a system stop ends the instance in its turn.
             return Ok(RetiredInstance::TerminateRefused);
         }
-        self.recovery_slot_mut(service)?.start_unconfirmed = false;
-        // The kernel took it. Its `Exited` goes to the registry when it can follow; a registry
-        // that cannot changes nothing more, since no restart of the service runs.
-        let _ = self.drain_events(service);
+        // The kernel took it, whether or not the registry could follow: the row has no
+        // instance from here on, and none is started again.
+        let slot = self.recovery_slot_mut(service)?;
+        slot.instance_ended = true;
+        slot.start_unconfirmed = false;
         Ok(RetiredInstance::Terminated)
     }
 
     /// #597: whether init has evidence that `service` may have a live instance: the registry
     /// shows one spawned (it has a pid), running or stopping, or the kernel took a `Start` of it
-    /// whose call then failed and no message of that instance has been read since.
+    /// whose call then failed and no message of that service has been read since. A retired
+    /// service whose instance the kernel terminated has none.
     pub fn may_run_instance(&self, service: ServiceId) -> bool {
-        let unconfirmed = self
+        let slot = self
             .recovery
             .iter()
             .flatten()
-            .any(|slot| slot.service == service && slot.start_unconfirmed);
+            .find(|slot| slot.service == service);
+        if slot.is_some_and(|slot| slot.retired && slot.instance_ended) {
+            return false;
+        }
+        let unconfirmed = slot.is_some_and(|slot| slot.start_unconfirmed);
         unconfirmed
             || self.registry().query(service).is_some_and(|snapshot| {
                 snapshot.active_pid.is_some()
