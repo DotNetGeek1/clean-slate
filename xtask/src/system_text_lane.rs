@@ -364,9 +364,9 @@ const TEXT_PROBES: usize = 48;
 /// A point of the Documents window (window coordinates) and the colour the host render has
 /// there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Probe {
-    at: Point,
-    rgb: [u8; 3],
+pub(crate) struct Probe {
+    pub(crate) at: Point,
+    pub(crate) rgb: [u8; 3],
 }
 
 /// The probes the capture must match: up to [`TEXT_PROBES`] points of the editor where the
@@ -407,7 +407,7 @@ fn probes() -> Vec<Probe> {
 
 /// The capture shows the window (content at `origin`) as the host renders it at every probe
 /// the pointer does not cover.
-fn check_probes(
+pub(crate) fn check_probes(
     shot: &Screenshot,
     origin: Point,
     probes: &[Probe],
