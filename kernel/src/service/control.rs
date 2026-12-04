@@ -4002,6 +4002,39 @@ mod tests {
         crate::service::lifecycle_wait::wake_lifecycle_waiters();
     }
 
+    /// #459 with #576: the hand-over steps `start_service` reaches while it holds the
+    /// controller (the launch page's mint, its refusal record, the launch audit's count) take
+    /// neither the controller nor the registry. `finish_start` and the arm run outside it.
+    #[test]
+    fn the_hand_over_steps_inside_a_start_take_no_controller() {
+        use crate::service::handover::{attach_for_launch, attached_to, hand_overs, Staged};
+        use clean_slate_capability::{HolderId, Rights};
+        let documents = clean_slate_service_fixtures::DOCUMENTS_SERVICE_ID;
+        let requester = HolderId(0x7_0459);
+        let staged = Staged {
+            requester,
+            requester_generation: 1,
+            target: documents,
+            rights: Rights::READ,
+            parent: 0x0001_0003,
+            parent_resource: clean_slate_native_abi::directory::HOME_DIRECTORY_ID,
+            file: (1 << 63) + 9,
+            name: [b'a'; clean_slate_native_abi::handover::HANDED_OVER_NAME_MAX],
+            name_len: 1,
+        };
+        hand_overs().stage(staged, |_| Some(1)).unwrap();
+        hand_overs()
+            .arm(requester, Some(1), documents)
+            .expect("armed");
+        {
+            let _held = HELD.enter();
+            // The requester is no live instance here, so the mint is refused and recorded.
+            assert!(attach_for_launch(0x7_0460, documents).is_err());
+            assert!(!attached_to(0x7_0460));
+        }
+        assert!(hand_overs().finish().is_some());
+    }
+
     #[test]
     fn the_controller_is_handed_out_again_once_the_method_returns() {
         {
