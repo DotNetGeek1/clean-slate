@@ -219,7 +219,16 @@ fn a_failed_save_keeps_the_buffer_and_stays_dirty() {
     let notice = app.notice().expect("notice");
     assert_eq!(notice.tone, Tone::Error);
     assert!(notice.text.contains("no space left"), "{}", notice.text);
-    // #573: and why a save can run out of space where the file seems to fit.
+    // #573: a first save keeps no old copy, so the second-copy reason is not given.
+    assert!(!notice.text.contains("second copy"), "{}", notice.text);
+    // Saved once, then a save that needs room for the new text beside the old: it says why.
+    store.sys_mut().set_object_budget(1 << 20);
+    assert!(app.save(&mut store));
+    type_into(&mut app, "more\n");
+    // Room for the saved text and a little more, not for the whole new text beside it.
+    store.sys_mut().set_object_budget(46);
+    assert!(!app.save(&mut store));
+    let notice = app.notice().expect("notice");
     assert!(
         notice.text.ends_with("a save needs room for a second copy"),
         "{}",

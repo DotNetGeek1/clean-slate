@@ -88,6 +88,10 @@ fn run(log: &Log, boot: &DesktopLaunchPage, session: &mut Session) -> End {
     if let Ok(true) = store.ensure() {
         log.line("[DOC ] folder created\n");
     }
+    // #573: a save's temporary file a crash left behind.
+    if let Ok(true) = store.remove_leftover() {
+        log.line("[DOC ] leftover save removed\n");
+    }
     session.app_mut().refresh(&mut store);
     // #464: the last open document, from the app's own state directory; off without it.
     let state = storage::app_state(boot).and_then(|dir| {

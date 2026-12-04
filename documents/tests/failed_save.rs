@@ -5,9 +5,11 @@
 //!
 //! [`Faulty`] fails the `n`th object request of a save in one of two ways, the two the storage
 //! service has: [`Fault::Refuse`], a request the store refuses and stages nothing for (out of
-//! space, an I/O error); and [`Fault::Unconfirmed`], a request the store carried out but
-//! reports as failed, as a commit that failed leaves what it staged staged (the fake commits a
-//! folder change at once, so this is the case where the staged change did become durable).
+//! space, an I/O error); and [`Fault::Unconfirmed`], a request that commits and whose commit
+//! failed after staging: the service then reports a failure for a change it staged (the fake
+//! commits a folder change at once, so this is the case where the staged change did become
+//! durable). Only a commit, or a folder change, which commits, can fail that way; a write or a
+//! truncate that fails stages nothing, so the fault leaves those requests alone.
 
 use clean_slate_documents::store::{DocStore, Store, SAVE_TEMP, SAVE_UNCONFIRMED};
 use clean_slate_native_abi::directory::{
@@ -18,7 +20,7 @@ use clean_slate_native_abi::object::{
 };
 use clean_slate_native_abi::status::{STATUS_EIO, STATUS_ENOSPC};
 use clean_slate_runtime::fake::FakeKernel;
-use clean_slate_runtime::storage::{Directory, Object};
+use clean_slate_runtime::storage::{Directory, Folder, Object};
 use clean_slate_runtime::{Error, Syscalls};
 
 const DOCS: u64 = 0x48;
@@ -41,6 +43,12 @@ enum Fault {
     Refuse(u64),
     /// The request is carried out, and its poll says it failed.
     Unconfirmed,
+    /// #573, M1: something else in the folder removes the save's temporary file just before
+    /// the request, which is then refused.
+    TempRemovedThenRefused,
+    /// #573, M1: something else renames the temporary file away just before the request,
+    /// which is then refused.
+    TempMovedThenRefused,
 }
 
 struct Faulty {
@@ -64,10 +72,21 @@ impl Syscalls for Faulty {
                 .map(|(_, fault)| *fault);
             return match fault {
                 Some(Fault::Refuse(status)) => status,
-                Some(Fault::Unconfirmed) => {
+                Some(Fault::Unconfirmed) if commits(args) => {
                     let request = self.kernel.syscall(nr, args);
                     self.unconfirmed.push(request);
                     request
+                }
+                Some(Fault::Unconfirmed) => self.kernel.syscall(nr, args),
+                Some(Fault::TempRemovedThenRefused) => {
+                    let _ = Folder::new(DOCS, DOCUMENTS_DIRECTORY_ID)
+                        .remove(&mut self.kernel, SAVE_TEMP);
+                    STATUS_EIO
+                }
+                Some(Fault::TempMovedThenRefused) => {
+                    let docs = Folder::new(DOCS, DOCUMENTS_DIRECTORY_ID);
+                    let _ = docs.rename(&mut self.kernel, SAVE_TEMP, docs, b"moved");
+                    STATUS_EIO
                 }
                 None => self.kernel.syscall(nr, args),
             };
@@ -81,6 +100,23 @@ impl Syscalls for Faulty {
         }
         self.kernel.syscall(nr, args)
     }
+}
+
+/// Whether the object request `args` submits commits the store: a commit, or a folder change.
+fn commits(args: [u64; 6]) -> bool {
+    use clean_slate_native_abi::object::{
+        ObjectSubmitAt, OBJECT_OP_COMMIT, OBJECT_OP_CREATE_FILE, OBJECT_OP_REMOVE,
+        OBJECT_OP_RENAME, OBJECT_SUBMIT_AT_BYTES,
+    };
+    // SAFETY: the runtime passes a live descriptor of `OBJECT_SUBMIT_AT_BYTES` bytes.
+    let bytes =
+        unsafe { core::slice::from_raw_parts(args[2] as *const u8, OBJECT_SUBMIT_AT_BYTES) };
+    ObjectSubmitAt::decode(bytes).is_ok_and(|submit| {
+        matches!(
+            submit.op,
+            OBJECT_OP_COMMIT | OBJECT_OP_CREATE_FILE | OBJECT_OP_REMOVE | OBJECT_OP_RENAME
+        )
+    })
 }
 
 /// Where the store under test keeps its files.
@@ -183,10 +219,12 @@ fn a_save_refused_at_any_request_leaves_the_file_as_it_was() {
                 let mut store = store(kind);
                 store.sys_mut().faults = vec![(n, Fault::Refuse(status))];
                 if store.write(NAME, &new_text()).is_ok() {
-                    // Only the table's best-effort emptying of the replaced entry may be
-                    // refused without failing the save: the rename was staged before it.
-                    assert!(matches!(kind, Kind::Table), "request {n}");
-                    assert_eq!(durable(&store, kind, NAME), Some(new_text()));
+                    // A refusal the save can do without (a lookup of how long the old file
+                    // was, the best-effort emptying of a replaced table entry): saved, whole.
+                    assert!(
+                        durable(&store, kind, NAME) == Some(new_text()),
+                        "{kind:?} request {n}: saved, but not the new text"
+                    );
                     continue;
                 }
                 let as_it_was = |store: &DocStore<Faulty>, when: &str| {
@@ -245,12 +283,12 @@ fn an_unconfirmed_request_never_leaves_part_of_a_save() {
                 other_commits(&mut store);
                 let now = durable(&store, kind, NAME);
                 match saved {
-                    Ok(()) => assert_eq!(now, Some(new_text()), "{kind:?} request {n}"),
+                    Ok(()) => assert!(now == Some(new_text()), "{kind:?} request {n}: saved"),
                     Err(error) if error == SAVE_UNCONFIRMED => assert!(
                         now.as_deref() == Some(OLD) || now == Some(new_text()),
-                        "{kind:?} request {n}: {now:?}"
+                        "{kind:?} request {n}: a mix"
                     ),
-                    Err(_) => assert_eq!(now.as_deref(), Some(OLD), "{kind:?} request {n}"),
+                    Err(_) => assert!(now.as_deref() == Some(OLD), "{kind:?} request {n}"),
                 }
             }
         }
@@ -263,10 +301,11 @@ fn an_unconfirmed_request_never_leaves_part_of_a_save() {
 fn the_temporary_file_is_never_the_apps() {
     let mut store = store(Kind::Folder);
     store.sys_mut().faults = vec![
-        // Requests: 1 remove a leftover, 2 create, 3 to 6 the four write chunks, 7 rename. The
-        // third chunk is refused; after it come the lookup (6) and the removal (7), refused too.
-        (5, Fault::Refuse(STATUS_EIO)),
+        // Requests: 1 remove a leftover, 2 look the file up, 3 create, 4 set the length, 5 to 8
+        // the four write chunks, 9 rename. The third chunk is refused; after it come the
+        // temporary file's lookup (8) and its removal (9), refused too.
         (7, Fault::Refuse(STATUS_EIO)),
+        (9, Fault::Refuse(STATUS_EIO)),
     ];
     assert!(store.write(NAME, &new_text()).is_err());
     let table = store.table().unwrap();
@@ -286,4 +325,45 @@ fn the_temporary_file_is_never_the_apps() {
             Err(Error::Failed(clean_slate_native_abi::status::STATUS_EINVAL))
         );
     }
+}
+
+/// #573, M1: a save decides by the temporary file's id, never by its name being gone. If
+/// something else in the folder removes or renames the temporary file during a save, the save
+/// fails at whichever request that happens: it never reports a save, and the file saved is as
+/// it was.
+#[test]
+fn a_save_whose_temporary_file_is_taken_is_never_saved() {
+    let requests = requests_of_a_save(Kind::Folder);
+    for fault in [Fault::TempRemovedThenRefused, Fault::TempMovedThenRefused] {
+        // From the first write after the create to the rename.
+        for n in 4..=requests {
+            let mut store = store(Kind::Folder);
+            store.sys_mut().faults = vec![(n, fault)];
+            let saved = store.write(NAME, &new_text());
+            assert!(saved.is_err(), "request {n}: a save reported");
+            assert!(
+                durable(&store, Kind::Folder, NAME).as_deref() == Some(OLD),
+                "request {n}: the file changed"
+            );
+        }
+    }
+}
+
+/// #573, M2: a save's temporary file a crash left is removed when Documents starts, so it does
+/// not count against home's limit or show in listings until the next save.
+#[test]
+fn a_leftover_temporary_file_is_removed_at_start() {
+    let mut store = store(Kind::Folder);
+    let docs = Folder::new(DOCS, DOCUMENTS_DIRECTORY_ID);
+    let temp = docs
+        .create_file(&mut store.sys_mut().kernel, SAVE_TEMP)
+        .unwrap();
+    docs.file(&temp)
+        .write_at(&mut store.sys_mut().kernel, 0, &new_text())
+        .unwrap();
+    docs.commit(&mut store.sys_mut().kernel).unwrap();
+    assert_eq!(store.remove_leftover(), Ok(true));
+    assert_eq!(durable(&store, Kind::Folder, SAVE_TEMP), None);
+    assert_eq!(store.remove_leftover(), Ok(false), "nothing left");
+    assert_eq!(durable(&store, Kind::Folder, NAME).as_deref(), Some(OLD));
 }

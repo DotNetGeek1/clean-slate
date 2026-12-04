@@ -263,6 +263,15 @@ pub struct Directory {
     table: Object,
 }
 
+/// How [`Directory::replace`] failed (#573).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Replaced {
+    /// Before the new table was staged: every name is as it was.
+    Unchanged(Error),
+    /// The new table is staged and its commit failed.
+    Staged(Error),
+}
+
 /// An entry of a [`Directory`]: its slot, and its object.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Entry {
@@ -310,8 +319,10 @@ impl Directory {
         }
     }
 
-    /// The table as last committed; a directory never written is empty. A table that does
-    /// not decode is `EIO`, never overwritten.
+    /// The table as the store serves it now: its staged bytes, which are the last committed
+    /// ones unless a change was staged since (#573: [`Self::replace`]'s recovery reads a table
+    /// staged and not yet committed, and relies on seeing it). A directory never written is
+    /// empty. A table that does not decode is `EIO`, never overwritten.
     pub fn table<S: Syscalls>(self, sys: &mut S) -> Result<DirectoryTable, Error> {
         let mut bytes = [0u8; DIRECTORY_TABLE_BYTES];
         match self.table.read_at(sys, 0, &mut bytes) {
@@ -377,6 +388,63 @@ impl Directory {
             // Best effort: the rename is staged and the commit below makes it durable either way.
             let _ = self.entry_object(victim).truncate(sys, 0);
         }
+        self.table.commit(sys)
+    }
+
+    /// Replaces `name`'s bytes with `data` (#573), creating the entry when there is none, so
+    /// that nothing a name reaches changes until one commit makes the whole change durable:
+    /// the bytes go to a free slot's object, which no name reaches (committed by anyone, they
+    /// change no file); then one table write names that slot `name` with `data`'s length and
+    /// drops the slot that held it, and one commit makes both durable. The old slot's object is
+    /// emptied after the table is staged (best effort: a slot is emptied again when it is
+    /// reused). One commit in all.
+    ///
+    /// [`Replaced::Unchanged`] when it failed before the table was staged: every name is as it
+    /// was, whatever is committed later. [`Replaced::Staged`] when only the commit failed: the
+    /// new table is staged, so the next commit (anyone's) makes the change durable, unless the
+    /// storage service restarts first; the caller may commit again. `ENOSPC` (unchanged) when
+    /// the table has no free slot, as when it already holds every slot it has (15).
+    pub fn replace<S: Syscalls>(
+        self,
+        sys: &mut S,
+        name: &[u8],
+        data: &[u8],
+    ) -> Result<(), Replaced> {
+        let unchanged = Replaced::Unchanged;
+        validate_name(name).map_err(|error| unchanged(refusal(error)))?;
+        if data.len() as u64 > DIRECTORY_MAX_ENTRY_BYTES {
+            return Err(unchanged(Error::Failed(STATUS_EFBIG)));
+        }
+        let mut table = self.table(sys).map_err(unchanged)?;
+        let slot = table
+            .free_slot()
+            .map_err(|error| unchanged(refusal(error)))?;
+        let object = self.entry_object(slot);
+        object
+            .truncate(sys, 0)
+            .and_then(|()| object.write_at(sys, 0, data))
+            .map_err(unchanged)?;
+        let old = table.find(name);
+        if let Some(old) = old {
+            table.remove(old);
+        }
+        table
+            .create_at(slot, name)
+            .map_err(|error| unchanged(refusal(error)))?;
+        if let Some(entry) = table.entry_mut(slot) {
+            entry.len = data.len() as u32;
+        }
+        self.table
+            .write_at(sys, 0, &table.encode())
+            .map_err(unchanged)?;
+        if let Some(old) = old {
+            let _ = self.entry_object(old).truncate(sys, 0);
+        }
+        self.table.commit(sys).map_err(Replaced::Staged)
+    }
+
+    /// Commits the directory: every change staged in the store.
+    pub fn commit<S: Syscalls>(self, sys: &mut S) -> Result<(), Error> {
         self.table.commit(sys)
     }
 
@@ -760,6 +828,113 @@ mod tests {
         assert_eq!(reopened.len, 1000);
         let table = DIRECTORY.table(&mut sys).unwrap();
         assert_eq!(table.live_count(), 1);
+    }
+
+    /// #573: `table` reads the table as staged, not as last committed: a table staged and not
+    /// committed is what it returns. `replace`'s recovery depends on it.
+    #[test]
+    fn the_table_is_read_as_staged() {
+        let mut sys = directory_kernel();
+        DIRECTORY.ensure(&mut sys).unwrap();
+        let mut staged = DirectoryTable::empty();
+        staged.create_at(3, b"staged").unwrap();
+        DIRECTORY
+            .table
+            .write_at(&mut sys, 0, &staged.encode())
+            .unwrap();
+        assert_eq!(DIRECTORY.table(&mut sys).unwrap().find(b"staged"), Some(3));
+        let committed = sys.object_committed(0x5100_0000).unwrap().to_vec();
+        assert_eq!(
+            DirectoryTable::decode(&committed).unwrap().find(b"staged"),
+            None,
+            "not committed"
+        );
+    }
+
+    /// #573: `replace` writes the new bytes where no name reaches them, then names them in one
+    /// table write and one commit. Refused at any request before the table is staged, every
+    /// name is as it was, and another commit after the failure changes nothing; refused at the
+    /// commit, the new table is staged.
+    #[test]
+    fn replace_changes_nothing_named_until_its_one_commit() {
+        let mut sys = directory_kernel();
+        DIRECTORY.ensure(&mut sys).unwrap();
+        DIRECTORY.replace(&mut sys, b"notes", b"old text").unwrap();
+        let durable = |sys: &FakeKernel| {
+            let table = DirectoryTable::decode(sys.object_committed(0x5100_0000)?).ok()?;
+            let slot = table.find(b"notes")?;
+            let len = table.entry(slot)?.len as usize;
+            Some(sys.object_committed(entry_object_id(0x5100_0000, slot))?[..len].to_vec())
+        };
+        assert_eq!(durable(&sys).as_deref(), Some(&b"old text"[..]));
+        let new = [b'n'; 1300];
+        // A whole replace: the table read, the slot emptied, three write chunks, the table
+        // write, the old slot emptied, the commit.
+        let before = sys.object_requests().len();
+        DIRECTORY.replace(&mut sys, b"notes", &new).unwrap();
+        let requests = sys.object_requests().len() - before;
+        assert_eq!(durable(&sys).as_deref(), Some(&new[..]));
+        let commits = sys.object_requests()[before..]
+            .iter()
+            .filter(|request| request.0 == OBJECT_OP_COMMIT)
+            .count();
+        assert_eq!(commits, 1, "one commit");
+        for n in 1..=requests {
+            let mut sys = directory_kernel();
+            DIRECTORY.ensure(&mut sys).unwrap();
+            DIRECTORY.replace(&mut sys, b"notes", b"old text").unwrap();
+            // The `n`th object request of the replace is refused.
+            let mut refused = Refusing {
+                kernel: sys,
+                submits: 0,
+                refuse: n,
+            };
+            let result = DIRECTORY.replace(&mut refused, b"notes", &new);
+            let sys = &mut refused.kernel;
+            match result {
+                // Only the best-effort emptying of the old slot, after the table is staged,
+                // may be refused without failing the replace.
+                Ok(()) => {
+                    assert_eq!(
+                        n,
+                        requests - 1,
+                        "request {n} of {requests} refused, yet it replaced"
+                    );
+                    assert_eq!(durable(sys).as_deref(), Some(&new[..]));
+                }
+                Err(Replaced::Unchanged(_)) => {
+                    assert_eq!(durable(sys).as_deref(), Some(&b"old text"[..]), "{n}");
+                    // Another holder's commit after the failure changes no name.
+                    DIRECTORY.commit(sys).unwrap();
+                    assert_eq!(durable(sys).as_deref(), Some(&b"old text"[..]), "{n}");
+                }
+                Err(Replaced::Staged(_)) => {
+                    assert_eq!(n, requests, "only the commit fails staged");
+                    DIRECTORY.commit(sys).unwrap();
+                    assert_eq!(durable(sys).as_deref(), Some(&new[..]));
+                }
+            }
+        }
+    }
+
+    /// Refuses the `refuse`th object request (counted from 1) with `EIO`, staging nothing.
+    struct Refusing {
+        kernel: FakeKernel,
+        submits: usize,
+        refuse: usize,
+    }
+
+    impl Syscalls for Refusing {
+        fn syscall(&mut self, nr: u64, args: [u64; 6]) -> u64 {
+            use clean_slate_native_abi::object::{OBJECT_SUBOP_SUBMIT_AT, SYSCALL_NR_CAP_OBJECT};
+            if nr == SYSCALL_NR_CAP_OBJECT && args[0] == OBJECT_SUBOP_SUBMIT_AT {
+                self.submits += 1;
+                if self.submits == self.refuse {
+                    return clean_slate_native_abi::status::STATUS_EIO;
+                }
+            }
+            self.kernel.syscall(nr, args)
+        }
     }
 
     /// #414, #509: home and Documents are folders: home's capability finds Documents in home
