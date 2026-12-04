@@ -9,12 +9,13 @@
 //! - `date`: the wall clock, or `unknown` when this boot has none (#308 fails closed).
 //! - `uptime`: the monotonic clock.
 //! - `apps`, `start <app>`: init's launcher port (#237), with `Grant::LauncherClient`.
-//! - `open [-w] <file> [app]` (#459): starts the app (Documents unless named) with one home
-//!   file handed to it, read only or with `-w` readable and writable, with `Grant::OpenWith`
-//!   and `Grant::LauncherClient`. The shell stages the file with the kernel through its own
-//!   home capability (`runtime::handover::stage`), then asks init for `START_WITH`; the app
-//!   gets that one file and nothing else of home. An app that is already running gets
-//!   nothing.
+//! - `open <file> [app]` (#459): starts the app (Documents unless named) with one home file
+//!   handed to it read only, with `Grant::OpenWith` and `Grant::LauncherClient`. There is no
+//!   writable hand-over from the shell yet: Documents cannot save a handed file in place
+//!   (#573), so `open -w` is a usage error and the shell never asks for `WRITE`. The shell
+//!   stages the file with the kernel through its own home capability
+//!   (`runtime::handover::stage`), then asks init for `START_WITH`; the app gets that one
+//!   file and nothing else of home. An app that is already running gets nothing.
 //! - `ps`, `mem`: the resource snapshot (#379), with `Grant::SystemObserver`; without it `ps`
 //!   shows the shell's own row only.
 //! - `resolve`, `fetch`, `listen`: the network service (#353, #359), with
@@ -86,8 +87,8 @@ pub static SYSTEM: &[Command] = &[
     },
     Command {
         name: "open",
-        usage: "[-w] FILE [APP]",
-        summary: "start an app (documents if none is named) with one file handed to it, read only (-w: read and write)",
+        usage: "FILE [APP]",
+        summary: "start an app (documents if none is named) with one file handed to it, read only",
         run: open,
     },
     Command {
@@ -410,14 +411,13 @@ enum Opened {
     Started(StartResult),
 }
 
-/// Stages `name` in `folder` for `app` with `mode`, then asks init over `launcher` to start
+/// Stages `name` in `folder` for `app`, read only, then asks init over `launcher` to start
 /// `app` with it attached, and waits for the answer (#459).
 pub fn open_with<S: Syscalls>(
     sys: &mut S,
     launcher: Launcher,
     file: (clean_slate_runtime::storage::Folder, &str),
     app: &str,
-    mode: clean_slate_runtime::handover::HandOverMode,
     deadline: Deadline,
 ) -> Result<Result<StartResult, Option<Error>>, Error> {
     let entries = list_apps(sys, launcher, deadline)?;
@@ -431,7 +431,7 @@ pub fn open_with<S: Syscalls>(
         folder.id(),
         name.as_bytes(),
         entry.service,
-        mode,
+        clean_slate_runtime::handover::HandOverMode::Read,
     ) {
         return Ok(Err(Some(error)));
     }
@@ -446,13 +446,16 @@ pub fn open_with<S: Syscalls>(
 }
 
 fn open(cx: &mut Context<'_>, args: &[String]) -> Status {
-    use clean_slate_runtime::handover::HandOverMode;
-    let (mode, rest) = match args.get(1).map(String::as_str) {
-        Some("-w") => (HandOverMode::ReadWrite, &args[2..]),
-        _ => (HandOverMode::Read, &args[1..]),
-    };
+    if args.get(1).is_some_and(|arg| arg == "-w") {
+        return usage(
+            cx,
+            "open",
+            "-w: documents cannot save a handed file in place yet; open hands it read only",
+        );
+    }
+    let rest = &args[1..];
     if rest.is_empty() || rest.len() > 2 {
-        return usage(cx, "open", "usage: open [-w] FILE [APP]");
+        return usage(cx, "open", "usage: open FILE [APP]");
     }
     let path = rest[0].clone();
     let app = rest
@@ -476,13 +479,8 @@ fn open(cx: &mut Context<'_>, args: &[String]) -> Status {
         Err(message) => return fail(cx, "open", &format!("{path}: {message}")),
     };
     let answer = with_launcher(cx, |sys, launcher, deadline| {
-        open_with(sys, launcher, (folder, &name), &app, mode, deadline)
+        open_with(sys, launcher, (folder, &name), &app, deadline)
     });
-    let rights = if mode.writable() {
-        "read and write"
-    } else {
-        "read only"
-    };
     let opened = match answer {
         Ok(Ok(result)) => Opened::Started(result),
         Ok(Err(None)) => Opened::NoApp,
@@ -492,7 +490,7 @@ fn open(cx: &mut Context<'_>, args: &[String]) -> Status {
     match opened {
         Opened::Started(StartResult::Started) => {
             cx.out.write_str(&format!(
-                "opened {path} in {app} ({rights})
+                "opened {path} in {app} (read only)
 "
             ));
             0

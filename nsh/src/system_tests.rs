@@ -562,16 +562,17 @@ fn open_stages_the_file_for_the_named_row_then_starts_it_with_it() {
             launcher,
             (home, "note.txt"),
             "documents",
-            HandOverMode::ReadWrite,
             Deadline::NEVER
         ),
         Ok(Ok(StartResult::Started))
     );
+    // Read only, always: the shell never asks for `WRITE` (Documents cannot save a handed
+    // file in place yet, #573).
     let staged = sys.hand_overs().to_vec();
     assert_eq!(staged.len(), 1);
     assert_eq!(
         (staged[0].1, staged[0].2),
-        (0x5305, HandOverMode::ReadWrite as u64)
+        (0x5305, HandOverMode::Read as u64)
     );
     assert_eq!(
         LauncherRequest::decode(&sys.server_recv_frame().unwrap()),
@@ -591,7 +592,6 @@ fn open_stages_the_file_for_the_named_row_then_starts_it_with_it() {
 fn open_asks_init_for_nothing_when_the_file_is_not_staged() {
     use crate::system::open_with;
     use clean_slate_native_abi::status::{STATUS_EACCES, STATUS_ENOENT};
-    use clean_slate_runtime::handover::HandOverMode;
     for (may, file, app, want) in [
         (
             false,
@@ -613,14 +613,7 @@ fn open_asks_init_for_nothing_when_the_file_is_not_staged() {
         sys.server_post(&LauncherEvent::Entry(documents_entry()).encode());
         sys.server_post(&LauncherEvent::ListEnd { count: 1 }.encode());
         assert_eq!(
-            open_with(
-                &mut sys,
-                launcher,
-                (home, file),
-                app,
-                HandOverMode::Read,
-                Deadline::NEVER
-            ),
+            open_with(&mut sys, launcher, (home, file), app, Deadline::NEVER),
             Ok(want),
             "{file} {app}"
         );
@@ -640,6 +633,13 @@ fn open_refuses_bad_usage_no_home_and_folders() {
     for line in ["open", "open -w", "open a b c", "open note.txt 'two words'"] {
         let mut out = Vec::new();
         assert_eq!(shell.run_line(line, &mut sys, &mut out), 2, "{line}");
+    }
+    // `-w` is refused, with the reason, and stages nothing.
+    for line in ["open -w note.txt", "open -w note.txt documents"] {
+        let mut out = Vec::new();
+        assert_eq!(shell.run_line(line, &mut sys, &mut out), 2, "{line}");
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("cannot save a handed file in place"), "{out}");
     }
     let mut out = Vec::new();
     assert_eq!(shell.run_line("open Documents", &mut sys, &mut out), 1);
