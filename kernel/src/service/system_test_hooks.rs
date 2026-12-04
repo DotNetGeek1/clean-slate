@@ -68,7 +68,7 @@ use crate::diagnostics::log::kernel_log_fmt;
 use crate::process::domain::{desktop_resource_snapshot, DesktopResourceSnapshot};
 use crate::sync::global_cell::GlobalCell;
 
-use super::control::{service_lifecycle_controller_mut, with_service_lifecycle_controller};
+use super::control::with_service_lifecycle_controller;
 
 /// Where the redirected thread resumes: page 0 is never mapped, so the fetch faults.
 const FAULT_USER_RIP: u64 = 0;
@@ -192,8 +192,10 @@ pub(crate) fn run_pending() {
 
 /// Ctrl-N: from now on the live console instance's health reports go nowhere.
 fn mute_console_health() {
-    let controller = unsafe { service_lifecycle_controller_mut() };
-    let Some(instance) = controller.live_service_instance_id(CONSOLE_SERVICE_ID) else {
+    let instance = with_service_lifecycle_controller(|controller| {
+        controller.live_service_instance_id(CONSOLE_SERVICE_ID)
+    });
+    let Some(instance) = instance else {
         kernel_log_fmt(format_args!(
             "[HOOK] console health mute requested but no console instance is live; ignored\n"
         ));
@@ -298,8 +300,13 @@ fn audit_flood(denials: u32) {
 }
 
 fn arm(target: &FaultTarget, requested: &AtomicBool) {
-    let controller = unsafe { service_lifecycle_controller_mut() };
-    let Some(instance) = controller.live_service_instance_id(target.service) else {
+    let (instance, pid) = with_service_lifecycle_controller(|controller| {
+        (
+            controller.live_service_instance_id(target.service),
+            controller.live_pid(target.service),
+        )
+    });
+    let Some(instance) = instance else {
         requested.store(false, Ordering::Relaxed);
         kernel_log_fmt(format_args!(
             "[HOOK] {name} fault requested but no {name} instance is live; ignored\n",
@@ -307,7 +314,7 @@ fn arm(target: &FaultTarget, requested: &AtomicBool) {
         ));
         return;
     };
-    let Some(pid) = controller.live_pid(target.service) else {
+    let Some(pid) = pid else {
         return;
     };
     let Some(process_generation) = crate::process::live_instance_generation(pid) else {
@@ -528,14 +535,16 @@ fn observe_quiet() {
 /// Takes the desktop resource snapshot once every live desktop row has reported ready under a
 /// set of pids not yet snapshotted, and the system is quiescent.
 fn snapshot_at_quiescence() {
-    let controller = unsafe { service_lifecycle_controller_mut() };
     let state = evidence();
     let mut pids = [0u64; 5];
     for (index, row) in DESKTOP_ROWS.iter().enumerate() {
-        if index >= TERMINAL_ROW && !controller.is_declared(*row) {
+        let (declared, live) = with_service_lifecycle_controller(|controller| {
+            (controller.is_declared(*row), controller.live_pid(*row))
+        });
+        if index >= TERMINAL_ROW && !declared {
             continue;
         }
-        let Some(pid) = controller.live_pid(*row) else {
+        let Some(pid) = live else {
             return;
         };
         if state.ready[index] != Some(pid) {

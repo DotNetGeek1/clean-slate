@@ -193,12 +193,16 @@ pub(crate) fn register_fork(parent: u64, child: u64) -> Result<(), ()> {
 /// record written about `pid` after this (a late paste or access report naming a client that
 /// has closed) is charged to `pid` itself, under its own budget, not its row's.
 pub(crate) fn forget_member(pid: u64) {
+    #[cfg(test)]
+    crate::sync::held::run_probe();
     with_row_members(|members| members.forget(pid));
 }
 
 /// The process registry was emptied (a self-test or boot reset, which also restarts pid and
 /// generation numbering): no process is a member of any row (#504).
 pub(crate) fn forget_all_members() {
+    #[cfg(test)]
+    crate::sync::held::run_probe();
     with_row_members(|members| *members = RowMembers::new());
 }
 

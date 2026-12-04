@@ -190,6 +190,7 @@ fn prove_malformed_load(allocator: &mut PageAllocator, state: &mut ObserverState
         task_stack_top(&stacks[MALFORMED_SLOT]),
         MALFORMED_SLOT,
         MALFORMED_BAD_MAGIC,
+        crate::service::instance_generation::live_network_service_generation,
     ) {
         Ok(_) => {
             fatal_kernel_error("m8.7 malformed ELF launch unexpectedly succeeded");
