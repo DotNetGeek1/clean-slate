@@ -172,8 +172,32 @@ pub fn recipe<'a>(
     }
 }
 
+/// What [`build_app`] made.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Built {
+    pub manifest: AppManifest,
+    /// The app directory, absolute.
+    pub dir: PathBuf,
+    /// The target directory the build used.
+    pub target: PathBuf,
+    pub elf: PathBuf,
+    pub image: PathBuf,
+    pub measure: Measure,
+}
+
 /// Builds the app in `dir` and writes its image next to the ELF. Returns the report.
 pub fn build(dir: &Path, release: bool, host: &dyn Host) -> Result<String, String> {
+    let built = build_app(dir, release, host)?;
+    Ok(render_report(
+        &built.manifest,
+        release,
+        &built.image,
+        &built.measure,
+    ))
+}
+
+/// Builds the app in `dir` and writes its image next to the ELF.
+pub fn build_app(dir: &Path, release: bool, host: &dyn Host) -> Result<Built, String> {
     let dir = std::path::absolute(dir)
         .map_err(|err| format!("not an app directory: {}: {err}", dir.display()))?;
     let (manifest, doc) = load_app(&dir)?;
@@ -220,7 +244,14 @@ pub fn build(dir: &Path, release: bool, host: &dyn Host) -> Result<String, Strin
     let image_path = elf_path.with_file_name(format!("{}.bin", manifest.package));
     fs::write(&image_path, &measure.image)
         .map_err(|err| format!("cannot write {}: {err}", image_path.display()))?;
-    Ok(render_report(&manifest, release, &image_path, &measure))
+    Ok(Built {
+        manifest,
+        dir,
+        target,
+        elf: elf_path,
+        image: image_path,
+        measure,
+    })
 }
 
 #[cfg(test)]
