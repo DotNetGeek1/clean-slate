@@ -947,7 +947,7 @@ mod tests {
         let opener = rig.pid_of(TERMINAL_SHELL_SERVICE_ID);
         let log = rig.harness.log();
         rig.port.trace = Some(log.clone());
-        let mut actions = |rig: &mut Rig, name: &str| {
+        let actions = |rig: &mut Rig, name: &str| {
             rig.harness
                 .kernel
                 .0
