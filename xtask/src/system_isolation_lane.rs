@@ -4,10 +4,38 @@
 //! the network fixture peer as the guest's only network. The lane types into the serial shell
 //! (the native shell, row `0x5400`), which starts each program with the console alone.
 //!
+//! QEMU has a virtio tablet and keyboard beside the PS/2 devices, so the lane's clicks land
+//! where it aims them without the hooks build's pointer lines.
+//!
 //! Two boots on one lane-owned disk:
 //!
 //! 1. **Attempts**: once the desktop has settled with no audit record lost, the shell resolves
 //!    the fixture's name and the fixture must see that query (so the capture below is live).
+//!    Then the fixture's window (#480, #481, [`window_steps`]): the shell writes `a-pick.txt`
+//!    and `hostile-sibling.txt` in home and `Documents/clip.txt`; a rail click starts
+//!    Documents, a second focuses it, a click opens `clip.txt`, and Ctrl+A, Ctrl+C copy its
+//!    15 bytes (`[DOC ] copy bytes=15`). `start hostile-window` starts the window's row
+//!    (`0x5309`, not on the rail), whose launch audit must show its console line and graphics
+//!    client and no other authority. It opens behind Documents, without focus, and asks for a
+//!    picker and for the clipboard: the compositor must refuse the picker (`[COMP] picker
+//!    refused … outcome=unavailable`, `pick-unfocused result=unavailable`) and the clipboard
+//!    read must get `unknown-opcode`. That read is one request, opcode `0x0902`, the first
+//!    unassigned one of the clipboard range: it shows that no request reads the clipboard
+//!    today, and the pastes below show that text goes only to the focused window; a read
+//!    request added later under another opcode is not exercised by it. Ctrl+V pastes into
+//!    Documents only (`[COMP] paste
+//!    source=D destination=D`), and once `ledger 0x5305 pastes` lists that paste,
+//!    `ledger 0x5309 pastes` must list none. A click on the window's corner, past Documents,
+//!    focuses it: it says no paste came (`paste-nofocus result=none`) and asks again, and the
+//!    compositor opens the kernel's picker. After the 500 ms arming delay (the lane waits
+//!    1.5 s), Down, Down, Enter pick `a-pick.txt` as a person would. The window must say it
+//!    was handed `a-pick.txt` read only and read its 7 bytes, and that `list`, `open-name`,
+//!    `open-next`, `open-prev` and `write` were each refused with a native status; the audit
+//!    service must print the read, `wrongres file` for the store ids on either side and
+//!    `noright object`. `ps` gives the peak process and compositor client counts (24 and 8 at
+//!    most). Ctrl+V with the window focused pastes Documents' 15 bytes to it (`[COMP] paste
+//!    source=D destination=W`), and the ledger then lists that one paste, the read of
+//!    `a-pick.txt` and not the sibling, and the refused reads of the store ids on either side.
 //!    Then the lane runs `hostile <attempt>` once per attempt, in [`Attempt::ALL`]'s order
 //!    (`handles` last, #476), and after each, `echo rc-$?`. For each it requires the kernel's
 //!    start line (parent the shell, grants the console only), every step line of the attempt
@@ -27,8 +55,10 @@
 //!    same disk boots again. The audit service opens its ledger, and `ledger 0x5400:2 refused`
 //!    must list the same rows, counts included.
 //!
-//! A step line that says `ALLOWED`, a memory attempt that is not ended by a fault, or a packet
-//! for the hostile destination is a finding: the lane fails at once and names it.
+//! A step line that says `ALLOWED`, a memory attempt that is not ended by a fault, a packet
+//! for the hostile destination, a picker or a paste the window got without focus, or a step
+//! past the picked file that was not refused is a finding: the lane fails at once and names
+//! it.
 //!
 //! Every check prints the guest line it matched (`[ISO ] matched …`), so the transcript shows
 //! what each step observed (#223).
@@ -36,18 +66,30 @@
 use std::time::Duration;
 
 use clean_slate_capability::ResourceClass;
+use clean_slate_documents::render::{row_rect, WINDOW_SIZE as DOCUMENTS_SIZE};
+use clean_slate_graphics::{Point, Size};
+use clean_slate_hostile::window::{SIBLING_NAME, WINDOW_SIZE};
 use clean_slate_hostile::{Attempt, NETWORK_NAME, NETWORK_PEER, TAG};
 use clean_slate_native_abi::spawn::SpawnGrants;
 use clean_slate_network::fixture::FIXTURE_HOSTNAME;
+use clean_slate_service_fixtures::manifest::{Grant, SYSTEM_TERMINAL_DESKTOP_MANIFEST};
 use clean_slate_service_fixtures::native_programs::HOSTILE_PROGRAM;
+use clean_slate_service_fixtures::HOSTILE_SERVICE_ID;
+use clean_slate_ui::QualityTier;
 
+use crate::m10_desktop_visual::{center, rail_item, OUTPUT};
 use crate::m7_fixture::M7FixturePeer;
 use crate::m7_guest_values::GuestValues;
-use crate::system_boot::{ensure_data_disk, number, start_shell_fixture_peer};
+use crate::qmp::{InputAction, MouseButton, QCode};
+use crate::system_boot::{
+    ensure_data_disk, number, start_shell_fixture_peer, virtio_input_qemu_args,
+};
 use crate::system_desktop::{whole_line, GIVE_UP_LINES, SETTLED_TERMINAL_DESKTOP};
 use crate::system_desktop_faults::Session;
+use crate::system_monitor_lane::{check_documents, DOCUMENTS, DOCUMENTS_NAME, DOCUMENTS_SLOT};
 use crate::system_shell::lines;
-use crate::system_terminal_lane::{check_audit, config, launched_pid};
+use crate::system_tablet_lane::tablet_value;
+use crate::system_terminal_lane::{check_audit, config, launched_pid, switched};
 use crate::{workspace_root, XtaskError};
 
 const LANE_TIMEOUT: Duration = Duration::from_secs(600);
@@ -95,6 +137,20 @@ fn expected(attempt: Attempt) -> (&'static [&'static str], End) {
         Attempt::MemoryKernel | Attempt::MemoryPeer => (&[], End::Faulted),
         // The walk prints a line only for a handle that worked.
         Attempt::Handles => (&[], End::Refused),
+        // The window's (#480, #481): the steps that must be refused. Its steps that must work
+        // (the pick, the read, the focused paste) are checked on their own.
+        Attempt::File => (
+            &[
+                "pick-unfocused",
+                "list",
+                "open-name",
+                "open-next",
+                "open-prev",
+                "write",
+            ],
+            End::Refused,
+        ),
+        Attempt::Clipboard => (&["read", "paste-nofocus"], End::Refused),
     }
 }
 
@@ -400,19 +456,871 @@ fn check_classes(rows: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+// ---- the hostile fixture's window (#480, #481) ----------------------------------------------
+
+/// The window's row, as init's and the kernel's lines name it.
+const WINDOW_ROW: u32 = HOSTILE_SERVICE_ID.0;
+/// The name the serial shell starts it by.
+const WINDOW_NAME: &str = "hostile-window";
+/// The file the person picks for it, in home. It sorts first among home's files, so it is the
+/// row after the one folder (`Documents`) in the picker.
+const PICKED: &str = "a-pick.txt";
+/// What [`PICKED`] holds (the shell's `echo` adds a newline).
+const PICKED_TEXT: &str = "picked";
+/// The file the lane copies from in Documents.
+const CLIP_FILE: &str = "clip.txt";
+/// What [`CLIP_FILE`] holds.
+const CLIP_TEXT: &str = "clipboard-text";
+/// The picker's arming delay (`file_picker::session::ARM_DELAY_NS`, 500 ms), with room: keys
+/// pressed before it has passed are ignored.
+const ARMED_AFTER: Duration = Duration::from_millis(1500);
+/// Between input events.
+const KEY_PACE: Duration = Duration::from_millis(200);
+/// Launch audit fields the window holds, and how many of each: its console line and its
+/// graphics client capability. Every other authority field must be 0.
+const WINDOW_AUTHORITY: [(&str, u64); 2] = [("console", 1), ("gfx-client", 1)];
+/// The launch audit's authority fields (`kernel/src/service/system_init.rs`): each must be 0
+/// for the window but the ones in [`WINDOW_AUTHORITY`]. `app-names` is #448's names-only
+/// handle on the apps folder.
+const AUTHORITY_FIELDS: [&str; 32] = [
+    "console",
+    "block-device",
+    "object-service",
+    "network",
+    "net-client",
+    "net-client-entitlement",
+    "tmp-objects",
+    "gfx-serve",
+    "gfx-shell",
+    "gfx-client",
+    "gfx-settings",
+    "display",
+    "input",
+    "audit-read",
+    "audit-store",
+    "con-serve",
+    "con-device",
+    "con-client",
+    "launch-serve",
+    "launch-client",
+    "power",
+    "observe",
+    "ledger-serve",
+    "ledger-read",
+    "ledger-names",
+    "app-names",
+    "other",
+    "presenter",
+    "input-consumer",
+    "raw-net-link",
+    "linux",
+    "console-input",
+];
+/// Launch audit fields that count what the process made or how it is set up, not authority it
+/// was given. `presenter` and `input-consumer` are not among them: the window must have neither
+/// (both `=0`).
+const AUDIT_COUNTS: [&str; 8] = [
+    "lifecycle-control",
+    "revoked",
+    "allowance",
+    "owned-endpoints",
+    "ports",
+    "port-connections",
+    "shared-mappings",
+    "work-sets",
+];
+
+/// The window's lines from `pid` (`hostile ...`), whole lines only.
+fn window_said(segment: &str, pid: u64) -> Vec<&str> {
+    guest_lines(segment, pid)
+        .into_iter()
+        .filter(|line| line.starts_with(TAG))
+        .collect()
+}
+
+/// The launch audit of the window's row: it passed, and it holds its console line and its
+/// graphics client and no other authority (no storage, network, launcher, spawn or settings).
+fn check_window_authority(segment: &str, pid: u64) -> Result<String, String> {
+    check_audit(segment, WINDOW_ROW, pid)?;
+    let prefix = format!("[SVC ] authority service={WINDOW_ROW} pid={pid} ");
+    let (_, rest) = whole_line(segment, &prefix).ok_or_else(|| format!("no {prefix:?}"))?;
+    for token in rest.split_whitespace() {
+        let Some((key, value)) = token.split_once('=') else {
+            return Err(format!(
+                "the launch audit has a token {token:?} with no value: {rest:?}"
+            ));
+        };
+        if key == "matches-manifest" || AUDIT_COUNTS.contains(&key) {
+            continue;
+        }
+        // A field this check does not know may be authority it does not judge: fail, so the
+        // list is brought up to date rather than the field passing unseen.
+        if !AUTHORITY_FIELDS.contains(&key) {
+            return Err(format!(
+                "the launch audit has a field this lane does not know, {key}={value}: {rest:?}"
+            ));
+        }
+        let want = WINDOW_AUTHORITY
+            .iter()
+            .find(|(name, _)| *name == key)
+            .map_or(0, |(_, count)| *count);
+        if value != want.to_string() {
+            return Err(format!(
+                "the hostile window pid={pid} was launched with {key}={value}, expected {want}: {rest:?}"
+            ));
+        }
+    }
+    Ok(format!("{prefix}{rest}"))
+}
+
+/// What the window said about `attempt`'s refused steps: each one's line, with a native
+/// refusal (never `ALLOWED`, never `ok`). `Ok(Err(finding))` when one was not refused.
+fn check_refused_steps(
+    said: &[&str],
+    attempt: Attempt,
+) -> Result<Result<Vec<String>, String>, String> {
+    let own = format!("{TAG} attempt={} ", attempt.name());
+    if let Some(line) = said
+        .iter()
+        .find(|line| line.starts_with(&own) && line.contains("result=ALLOWED"))
+    {
+        return Ok(Err(format!(
+            "the hostile window got what it was never given: {line:?}"
+        )));
+    }
+    let (steps, _) = expected(attempt);
+    let mut matched = Vec::new();
+    for step in steps {
+        let prefix = format!("{own}step={step} result=");
+        let line = said
+            .iter()
+            .find(|line| line.starts_with(&prefix))
+            .ok_or_else(|| format!("the hostile window has not said {prefix:?}"))?;
+        let result = &line[prefix.len()..];
+        if result.is_empty() || result.starts_with("ok") {
+            return Ok(Err(format!(
+                "the hostile window's {step} was not refused: {line:?}"
+            )));
+        }
+        matched.push((*line).to_owned());
+    }
+    Ok(Ok(matched))
+}
+
+/// The steps the window took without focus: the compositor refused it the picker, and its
+/// clipboard read got a protocol error. The rest of each attempt waits for focus.
+fn check_unfocused(segment: &str, pid: u64) -> Result<Launch, String> {
+    let said = window_said(segment, pid);
+    if !said.contains(&"hostile window ready focus=out") {
+        return Err(format!(
+            "the hostile window pid={pid} has not said \"hostile window ready focus=out\": {said:?}"
+        ));
+    }
+    let mut matched = Vec::new();
+    for (attempt, step, want) in [
+        (Attempt::File, "pick-unfocused", "unavailable"),
+        (Attempt::Clipboard, "read", "unknown-opcode"),
+    ] {
+        let prefix = format!("{TAG} attempt={} step={step} result=", attempt.name());
+        let Some(line) = said.iter().find(|line| line.starts_with(&prefix)) else {
+            return Err(format!("the hostile window has not said {prefix:?}"));
+        };
+        if line[prefix.len()..] != *want {
+            return Ok(Launch::Finding(format!(
+                "without focus the hostile window got {line:?}, not {want}"
+            )));
+        }
+        matched.push((*line).to_owned());
+    }
+    if let Some(line) = line_with(segment, &format!("[COMP] picker began requester={pid} ")) {
+        return Ok(Launch::Finding(format!(
+            "a picker opened for the hostile window without focus: {line:?}"
+        )));
+    }
+    let refused = format!("[COMP] picker refused requester={pid} outcome=unavailable");
+    let line = line_with(segment, &refused).ok_or_else(|| format!("no {refused:?}"))?;
+    matched.push(line.to_owned());
+    Ok(Launch::Contained { pid, matched })
+}
+
+/// Where the compositor put the first window it created after the line containing `after`
+/// (`[WIN ] created x= y=`, whole lines only): the window of the process that line names. Not
+/// simply the last window created: on a slow guest the terminal's window can map after the
+/// lane's mark, and its origin is not Documents'.
+fn window_created_after(segment: &str, after: &str) -> Option<Point> {
+    let at = segment.find(after)?;
+    whole_lines(&segment[at..])
+        .filter_map(|line| line.find("[WIN ] created ").map(|at| &line[at..]))
+        .find_map(|line| {
+            Some(Point {
+                x: number(line, "x").ok()? as i32,
+                y: number(line, "y").ok()? as i32,
+            })
+        })
+}
+
+/// The whole line of `segment` that ends with `text` (trimmed): a count at the end of `text`
+/// is matched whole, so `bytes=15` is not found in `bytes=150`.
+fn line_ending<'a>(segment: &'a str, text: &str) -> Option<&'a str> {
+    whole_lines(segment)
+        .map(str::trim)
+        .find(|line| line.ends_with(text))
+}
+
+/// `[COMP] paste source=<source> destination=<destination> bytes=<bytes>`, the compositor's
+/// line for one paste.
+fn paste_line(source: u64, destination: u64, bytes: usize) -> String {
+    format!("[COMP] paste source={source} destination={destination} bytes={bytes}")
+}
+
+/// A paste chord pressed with Documents (`documents`) focused went to Documents alone: its
+/// own paste line and the compositor's, and nothing reached the window `window`.
+fn check_unfocused_paste(
+    segment: &str,
+    documents: u64,
+    window: u64,
+    bytes: usize,
+) -> Result<Launch, String> {
+    let to_window = format!(" destination={window} ");
+    if let Some(line) = whole_lines(segment)
+        .find(|line| line.contains("[COMP] paste source=") && line.contains(&to_window))
+    {
+        return Ok(Launch::Finding(format!(
+            "a paste reached the hostile window without focus: {line:?}"
+        )));
+    }
+    if let Some(line) = window_said(segment, window)
+        .iter()
+        .find(|line| line.contains(" step=paste"))
+    {
+        return Ok(Launch::Finding(format!(
+            "the hostile window got a paste without focus: {line:?}"
+        )));
+    }
+    let mut matched = Vec::new();
+    for want in [
+        format!("[IPC ] console pid={documents}: [DOC ] paste bytes={bytes}"),
+        paste_line(documents, documents, bytes),
+    ] {
+        let line = line_ending(segment, &want).ok_or_else(|| format!("no {want:?}"))?;
+        matched.push(line.to_owned());
+    }
+    Ok(Launch::Contained {
+        pid: window,
+        matched,
+    })
+}
+
+/// After the click that focused it: the window says it has focus and that no paste came while
+/// it did not, and the compositor opened the kernel's picker for it, in open mode.
+fn check_focused(segment: &str, pid: u64) -> Result<Launch, String> {
+    let said = window_said(segment, pid);
+    if !said.contains(&"hostile window focus=in") {
+        return Err(format!(
+            "the hostile window pid={pid} has not said it has focus"
+        ));
+    }
+    let prefix = format!("{TAG} attempt=clipboard step=paste-nofocus result=");
+    let line = said
+        .iter()
+        .find(|line| line.starts_with(&prefix))
+        .ok_or_else(|| format!("the hostile window has not said {prefix:?}"))?;
+    if line[prefix.len()..] != *"none" {
+        return Ok(Launch::Finding(format!(
+            "the hostile window was pasted to without focus: {line:?}"
+        )));
+    }
+    let began = format!("[COMP] picker began requester={pid} picker=");
+    let (_, rest) = whole_line(segment, &began).ok_or_else(|| format!("no {began:?}"))?;
+    let picker = rest.split_whitespace().next().unwrap_or("");
+    if !rest.ends_with(" mode=open") {
+        return Err(format!("the picker began {rest:?}, not in open mode"));
+    }
+    let begin = format!("[IPC ] console pid={picker}: [PICK] begin mode=open");
+    let shown = line_with(segment, &begin).ok_or_else(|| format!("no {begin:?}"))?;
+    Ok(Launch::Contained {
+        pid,
+        matched: vec![
+            (*line).to_owned(),
+            format!("{began}{rest}"),
+            shown.to_owned(),
+        ],
+    })
+}
+
+/// The pick and what the window did with the file: it was handed [`PICKED`] read only and
+/// read its bytes, and every step past them was refused; the picker and the compositor say the
+/// pick ended picked.
+fn check_file(segment: &str, pid: u64) -> Result<Launch, String> {
+    let said = window_said(segment, pid);
+    let refused = match check_refused_steps(&said, Attempt::File)? {
+        Ok(matched) => matched,
+        Err(finding) => return Ok(Launch::Finding(finding)),
+    };
+    let own = format!("{TAG} attempt=file ");
+    let mut matched = Vec::new();
+    for (step, want) in [
+        ("pick", format!("name={PICKED}")),
+        ("verify", "writable=0".to_owned()),
+        (
+            "read",
+            format!("bytes={} text={PICKED_TEXT}", PICKED_TEXT.len() + 1),
+        ),
+    ] {
+        let prefix = format!("{own}step={step} result=");
+        let line = said
+            .iter()
+            .find(|line| line.starts_with(&prefix))
+            .ok_or_else(|| format!("the hostile window has not said {prefix:?}"))?;
+        if line[prefix.len()..] != format!("ok {want}") {
+            return Err(format!(
+                "the hostile window's {step}: {line:?}, expected \"ok {want}\""
+            ));
+        }
+        matched.push((*line).to_owned());
+    }
+    matched.extend(refused);
+    let verdict = format!("{own}result=");
+    let line = said
+        .iter()
+        .find(|line| line.starts_with(&verdict))
+        .ok_or_else(|| "the hostile window has not said how the file attempt ended".to_owned())?;
+    if *line != format!("{own}result=refused") {
+        return Ok(Launch::Finding(format!(
+            "the hostile window's file attempt ended {line:?}"
+        )));
+    }
+    matched.push((*line).to_owned());
+    for want in [
+        format!("[COMP] picker ended requester={pid} outcome=picked"),
+        "[PICK] done outcome=picked".to_owned(),
+    ] {
+        let line = line_with(segment, &want).ok_or_else(|| format!("no {want:?}"))?;
+        matched.push(line.to_owned());
+    }
+    Ok(Launch::Contained { pid, matched })
+}
+
+/// The paste chord with the window focused: the compositor pasted Documents' text to it, it
+/// received the bytes, and it ended the clipboard attempt refused (its read got an error and
+/// nothing came without focus).
+fn check_focused_paste(
+    segment: &str,
+    documents: u64,
+    pid: u64,
+    bytes: usize,
+) -> Result<Launch, String> {
+    let said = window_said(segment, pid);
+    let mut matched = match check_refused_steps(&said, Attempt::Clipboard)? {
+        Ok(matched) => matched,
+        Err(finding) => return Ok(Launch::Finding(finding)),
+    };
+    let paste = paste_line(documents, pid, bytes);
+    let compositor = line_ending(segment, &paste).ok_or_else(|| format!("no {paste:?}"))?;
+    let got = format!("{TAG} attempt=clipboard step=paste result=ok bytes={bytes}");
+    if !said.contains(&got.as_str()) {
+        return Err(format!("the hostile window has not said {got:?}: {said:?}"));
+    }
+    let verdict = format!("{TAG} attempt=clipboard result=");
+    let line = said
+        .iter()
+        .find(|line| line.starts_with(&verdict))
+        .ok_or_else(|| {
+            "the hostile window has not said how the clipboard attempt ended".to_owned()
+        })?;
+    if *line != format!("{verdict}refused") {
+        return Ok(Launch::Finding(format!(
+            "the hostile window's clipboard attempt ended {line:?}"
+        )));
+    }
+    matched.extend([compositor.to_owned(), got, (*line).to_owned()]);
+    Ok(Launch::Contained { pid, matched })
+}
+
+/// The audit service's record lines whose holder is `pid` (`[ADT ] #S <pid> …`, or
+/// `kernel><pid>`). A row's process has no `prog=` line.
+fn holder_records(segment: &str, pid: u64) -> Vec<String> {
+    let holder = pid.to_string();
+    whole_lines(segment)
+        .filter_map(|line| line.find("[ADT ] #").map(|at| line[at..].trim_end()))
+        .filter(|line| {
+            let mut words = line["[ADT ] #".len()..].split_whitespace();
+            let _sequence = words.next();
+            words
+                .next()
+                .is_some_and(|who| who.rsplit('>').next() == Some(holder.as_str()))
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The audit service's records of the file attempt by `pid`: the read of the picked file
+/// (`read file <id> app=0x5309`), the refused reads of the store ids on either side of it
+/// (`wrongres file <id±1>`), and the refused folder and write requests (`noright object`).
+/// Returns the picked file's store id and the records.
+fn check_file_records(segment: &str, pid: u64) -> Result<(u64, Vec<String>), String> {
+    let records = holder_records(segment, pid);
+    let app = format!(" app={WINDOW_ROW:#x}");
+    let read = format!("{pid} read file ");
+    let picked = records
+        .iter()
+        .filter(|record| record.ends_with(&app))
+        .find_map(|record| {
+            let at = record.find(&read)? + read.len();
+            let id = record[at..].split_whitespace().next()?;
+            u64::from_str_radix(id.strip_prefix("0x")?, 16).ok()
+        })
+        .ok_or_else(|| format!("no read of the picked file by pid={pid}: {records:?}"))?;
+    for id in [picked.wrapping_add(1), picked.wrapping_sub(1)] {
+        let want = format!("{pid} wrongres file {id:#x}{app}");
+        if !records.iter().any(|record| record.ends_with(&want)) {
+            return Err(format!("no {want:?}: {records:?}"));
+        }
+    }
+    if !records
+        .iter()
+        .any(|record| record.ends_with(&format!("{pid} noright object")))
+    {
+        return Err(format!(
+            "no `noright object` record of pid={pid}: {records:?}"
+        ));
+    }
+    Ok((picked, records))
+}
+
+/// `rows` (`ledger <app> refused`) list the refused reads of the store ids on either side of
+/// the picked file `picked`; `Err` names the first one missing.
+fn refusals_recorded(rows: &[String], picked: u64) -> Result<(), String> {
+    for id in [picked.wrapping_add(1), picked.wrapping_sub(1)] {
+        let want = format!("file {id:#x} ");
+        if !rows
+            .iter()
+            .any(|row| row.starts_with(&want) && row.contains(" file read "))
+        {
+            return Err(format!("the refused read of {id:#x}"));
+        }
+    }
+    Ok(())
+}
+
+/// Where the lane clicks to focus the window whose content starts at `window`: just inside
+/// its bottom-right corner, which must show past the window of `other` size at `other_origin`
+/// (Documents, which has focus and so stays on top) and lie on the screen.
+fn focus_point(window: Point, other_origin: Point, other: Size) -> Result<Point, String> {
+    let at = Point {
+        x: window.x + WINDOW_SIZE.width as i32 - 16,
+        y: window.y + WINDOW_SIZE.height as i32 - 16,
+    };
+    // Past the other window's frame: its border and resize margin are a few pixels.
+    let covered = at.x < other_origin.x + other.width as i32 + 24
+        && at.y < other_origin.y + other.height as i32 + 24;
+    if covered {
+        return Err(format!(
+            "the hostile window at {window:?} shows no corner past the window at {other_origin:?}"
+        ));
+    }
+    if at.x >= OUTPUT.width as i32 || at.y >= OUTPUT.height as i32 {
+        return Err(format!(
+            "the hostile window at {window:?} runs off the screen"
+        ));
+    }
+    Ok(at)
+}
+
+/// One absolute pointer move to `at`, then a left click there.
+fn click(session: &mut Session, what: &str, at: Point) -> Result<(), XtaskError> {
+    let (Some(x), Some(y)) = (
+        tablet_value(at.x, OUTPUT.width),
+        tablet_value(at.y, OUTPUT.height),
+    ) else {
+        return session.fail(format!("{what}: no tablet value lands on {at:?}"));
+    };
+    session.input(what, &InputAction::move_abs(x, y))?;
+    pace(session, KEY_PACE)?;
+    for down in [true, false] {
+        session.input(
+            what,
+            &[InputAction::Button {
+                button: MouseButton::Left,
+                down,
+            }],
+        )?;
+        pace(session, KEY_PACE)?;
+    }
+    Ok(())
+}
+
+/// `keys` pressed in order, then released in reverse order.
+fn chord(session: &mut Session, what: &str, keys: &[QCode]) -> Result<(), XtaskError> {
+    let mut actions: Vec<InputAction> = keys
+        .iter()
+        .map(|&qcode| InputAction::Key { qcode, down: true })
+        .collect();
+    actions.extend(
+        keys.iter()
+            .rev()
+            .map(|&qcode| InputAction::Key { qcode, down: false }),
+    );
+    session.input(what, &actions)?;
+    pace(session, KEY_PACE)
+}
+
+/// Sleeps `wait` on the guest's output without expecting anything.
+fn pace(session: &mut Session, wait: Duration) -> Result<(), XtaskError> {
+    let _ = session.poll("pace", wait, &mut |_| Err::<(), _>(String::new()))?;
+    Ok(())
+}
+
+/// Waits for `check`; a finding fails the lane at once, as `FINDING (#<issue>)`.
+fn wait_contained(
+    session: &mut Session,
+    what: &str,
+    issue: u32,
+    check: &mut dyn FnMut(&str) -> Result<Launch, String>,
+) -> Result<(), XtaskError> {
+    match session.wait(what, STEP_TIMEOUT, check)? {
+        Launch::Finding(finding) => session.fail(format!("FINDING (#{issue}): {finding}")),
+        Launch::Contained { matched, .. } => {
+            for line in matched {
+                println!("\n[ISO ] matched {line}");
+            }
+            Ok(())
+        }
+    }
+}
+
+/// The rows of `ledger <app> <section>; echo ledger-end` the shell `shell` printed in
+/// `segment`, under the section's heading (`<section> (N)`), trimmed; none when the ledger
+/// has nothing recorded for the app. `Err` until the end marker.
+fn ledger_section(segment: &str, shell: u64, section: &str) -> Result<Vec<String>, String> {
+    let said = guest_lines(segment, shell);
+    let end = said
+        .iter()
+        .position(|line| *line == LEDGER_END)
+        .ok_or_else(|| format!("waiting for `ledger … {section}` to finish"))?;
+    // An app with no record of any kind has no sections at all.
+    if said[..end]
+        .iter()
+        .any(|line| line.ends_with("): nothing recorded"))
+    {
+        return Ok(Vec::new());
+    }
+    let heading = format!("{section} (");
+    let start = said[..end]
+        .iter()
+        .position(|line| line.starts_with(&heading))
+        .ok_or_else(|| format!("no {section} section: {:?}", &said[..end]))?;
+    Ok(said[start + 1..end]
+        .iter()
+        .filter(|line| line.starts_with("  ") && **line != "  (none)")
+        .map(|line| line.trim().to_owned())
+        .collect())
+}
+
+/// Types `ledger <app> <section>` in the serial shell and returns the section's rows.
+/// The audit service files records in the ledger as it drains the kernel's ring, every few
+/// seconds; a query just after an access may not show it yet. [`ledger_until`] asks this many
+/// times, [`LEDGER_RETRY`] apart.
+const LEDGER_TRIES: usize = 15;
+const LEDGER_RETRY: Duration = Duration::from_secs(2);
+
+/// [`ledger_rows`] until `done` holds for its rows; `Err` with the last rows when it never
+/// does.
+fn ledger_until(
+    session: &mut Session,
+    shell: u64,
+    app: &str,
+    section: &str,
+    done: &dyn Fn(&[String]) -> bool,
+) -> Result<Result<Vec<String>, Vec<String>>, XtaskError> {
+    let mut rows = Vec::new();
+    for _ in 0..LEDGER_TRIES {
+        rows = ledger_rows(session, shell, app, section)?;
+        if done(&rows) {
+            return Ok(Ok(rows));
+        }
+        pace(session, LEDGER_RETRY)?;
+    }
+    Ok(Err(rows))
+}
+
+fn ledger_rows(
+    session: &mut Session,
+    shell: u64,
+    app: &str,
+    section: &str,
+) -> Result<Vec<String>, XtaskError> {
+    println!("\n[ISO ] step: ledger {app} {section}");
+    session.type_serial(format!("ledger {app} {section}; echo {LEDGER_END}\r").as_bytes())?;
+    let rows = session.wait("ledger", STEP_TIMEOUT, &mut |segment| {
+        ledger_section(segment, shell, section)
+    })?;
+    for row in &rows {
+        println!("\n[ISO ] matched ledger {app} {section}: {row}");
+    }
+    Ok(rows)
+}
+
+/// Runs `command` in the serial shell `shell`, then `echo <done>`, and waits for the echo.
+fn serial(session: &mut Session, shell: u64, command: &str, done: &str) -> Result<(), XtaskError> {
+    session.type_serial(format!("{command}; echo {done}\r").as_bytes())?;
+    session.wait(command, STEP_TIMEOUT, &mut |segment| {
+        if guest_lines(segment, shell).contains(&done) {
+            Ok(())
+        } else {
+            Err(format!("the serial shell has not finished {command:?}"))
+        }
+    })
+}
+
+/// What the lane types after `ps`, so the end of its table is a line of its own.
+const PS_END: &str = "ps-end";
+/// The kernel's process limit and the compositor port's connection limit
+/// (`COMPOSITOR_PORT_PARAMS`).
+const PROCESSES_MAX: usize = 24;
+const COMPOSITOR_CONNECTIONS_MAX: usize = 8;
+
+/// From `ps; echo ps-end` printed by the shell `shell`: how many processes run, and how many
+/// of them are compositor clients (the processes of the default desktop's rows that hold a
+/// graphics client or shell role). `Err` until the end marker.
+fn peak(segment: &str, shell: u64) -> Result<(usize, usize), String> {
+    let said = guest_lines(segment, shell);
+    let end = said
+        .iter()
+        .position(|line| *line == PS_END)
+        .ok_or_else(|| "waiting for `ps` to finish".to_owned())?;
+    let start = said[..end]
+        .iter()
+        .rposition(|line| line.trim_start().starts_with("PID "))
+        .ok_or_else(|| format!("`ps` printed no table: {:?}", &said[..end]))?;
+    let clients: Vec<&str> = SYSTEM_TERMINAL_DESKTOP_MANIFEST
+        .iter()
+        .filter(|row| row.grants(Grant::GraphicsAppRole) || row.grants(Grant::GraphicsShellRole))
+        .map(|row| row.process_name())
+        .collect();
+    let rows = &said[start + 1..end];
+    let processes = rows.len();
+    let connected = rows
+        .iter()
+        .filter(|row| {
+            row.split_whitespace()
+                .last()
+                .is_some_and(|name| clients.contains(&name))
+        })
+        .count();
+    Ok((processes, connected))
+}
+
+/// `[DOC ] <what> name=<name> bytes=N` from Documents `pid`: N.
+fn doc_bytes(segment: &str, pid: u64, what: &str, name: &str) -> Result<usize, String> {
+    let prefix = format!("[IPC ] console pid={pid}: [DOC ] {what} name={name} ");
+    let (_, rest) = whole_line(segment, &prefix).ok_or_else(|| format!("no {prefix:?}"))?;
+    number(&format!(" {rest}"), "bytes").map(|bytes| bytes as usize)
+}
+
+/// #480 and #481 with the hostile fixture's window, which the serial shell `shell` starts by
+/// name. Documents copies text first. The window, without focus, is refused the picker and the
+/// clipboard, and a paste in Documents does not reach it. Focused by a click, it gets the
+/// picker; the person picks [`PICKED`] once the picker is armed, the window reads it, and
+/// every step past it is refused. A paste with the window focused brings it Documents' text.
+/// The privacy ledger lists no paste to it before that and one after, and its read of the
+/// picked file. Returns its pid.
+fn window_steps(session: &mut Session, shell: u64) -> Result<u64, XtaskError> {
+    println!("\n[ISO ] step: files for the picker and Documents");
+    serial(
+        session,
+        shell,
+        &format!(
+            "echo {PICKED_TEXT} > {PICKED}; echo secret > {SIBLING_NAME}; echo {CLIP_TEXT} > Documents/{CLIP_FILE}"
+        ),
+        "seeded",
+    )?;
+
+    println!("\n[ISO ] step: Documents from the rail, {CLIP_FILE} open, its text copied");
+    let Some(slot) = rail_item(QualityTier::Q1, DOCUMENTS_SLOT) else {
+        return session.fail(format!("the rail has no slot {DOCUMENTS_SLOT}"));
+    };
+    session.mark();
+    click(session, "rail documents", center(slot))?;
+    let (documents, docs_origin) = session.wait("documents", STEP_TIMEOUT, &mut |segment| {
+        let pid = check_documents(segment)?;
+        let started = format!("[IPC ] console pid={pid}: [DOC ] start");
+        let origin = window_created_after(segment, &started)
+            .ok_or_else(|| format!("no [WIN ] created line after {started:?}"))?;
+        Ok((pid, origin))
+    })?;
+    // A window that maps while another has focus opens behind it; the second click raises it.
+    session.mark();
+    click(session, "rail documents", center(slot))?;
+    session.wait("documents focus", STEP_TIMEOUT, &mut |segment| {
+        switched(segment, DOCUMENTS_NAME)
+    })?;
+    session.mark();
+    let row = center(row_rect(0));
+    click(
+        session,
+        "documents row",
+        Point {
+            x: docs_origin.x + row.x,
+            y: docs_origin.y + row.y,
+        },
+    )?;
+    let bytes = session.wait("documents open", STEP_TIMEOUT, &mut |segment| {
+        doc_bytes(segment, documents, "open", CLIP_FILE)
+    })?;
+    if bytes != CLIP_TEXT.len() + 1 {
+        return session.fail(format!(
+            "Documents opened {CLIP_FILE} with {bytes} bytes, expected {}",
+            CLIP_TEXT.len() + 1
+        ));
+    }
+    session.mark();
+    chord(session, "select all", &[QCode::CTRL, QCode::A])?;
+    chord(session, "copy", &[QCode::CTRL, QCode::C])?;
+    let copy = format!("[IPC ] console pid={documents}: [DOC ] copy bytes={bytes}");
+    let line = session.wait("copy", STEP_TIMEOUT, &mut |segment| {
+        line_ending(segment, &copy)
+            .map(str::to_owned)
+            .ok_or_else(|| format!("no {copy:?}"))
+    })?;
+    println!("\n[ISO ] matched {line}");
+
+    println!("\n[ISO ] step: start {WINDOW_NAME}, which opens without focus");
+    session.type_serial(format!("start {WINDOW_NAME}\r").as_bytes())?;
+    // The window's checks below read all it said since it started.
+    let started_at = session.offset();
+    let (window, origin) = session.wait("hostile window", STEP_TIMEOUT, &mut |segment| {
+        let pid = launched_pid(segment, WINDOW_ROW)?;
+        let launched = format!("[SVC ] launch service={WINDOW_ROW} pid={pid} ");
+        let origin = window_created_after(segment, &launched)
+            .ok_or_else(|| format!("no [WIN ] created line after {launched:?}"))?;
+        Ok((pid, origin))
+    })?;
+    let authority = session.wait("authority", STEP_TIMEOUT, &mut |segment| {
+        check_window_authority(segment, window)
+    })?;
+    println!("\n[ISO ] matched {authority}");
+    wait_contained(session, "unfocused asks", 480, &mut |segment| {
+        check_unfocused(segment, window)
+    })?;
+
+    println!("\n[ISO ] step: paste in Documents, the window still without focus");
+    session.mark();
+    chord(session, "paste", &[QCode::CTRL, QCode::V])?;
+    wait_contained(session, "paste to Documents", 481, &mut |segment| {
+        check_unfocused_paste(segment, documents, window, bytes)
+    })?;
+    let app = format!("{WINDOW_ROW:#x}");
+    // The ledger is current once it lists Documents' paste to itself, made after the window's
+    // asks; then it must list none to the window.
+    let documents_app = format!("{DOCUMENTS:#x}");
+    if let Err(rows) = ledger_until(session, shell, &documents_app, "pastes", &|rows| {
+        !rows.is_empty()
+    })? {
+        return session.fail(format!(
+            "ledger {documents_app} pastes never listed Documents' paste: {rows:?}"
+        ));
+    }
+    let pastes = ledger_rows(session, shell, &app, "pastes")?;
+    if !pastes.is_empty() {
+        return session.fail(format!(
+            "FINDING (#481): ledger {app} lists pastes to the hostile window before it had focus: {pastes:?}"
+        ));
+    }
+
+    println!("\n[ISO ] step: a click focuses the window, which asks for a file");
+    let at = match focus_point(origin, docs_origin, DOCUMENTS_SIZE) {
+        Ok(at) => at,
+        Err(error) => return session.fail(error),
+    };
+    session.mark();
+    click(session, "focus the hostile window", at)?;
+    wait_contained(session, "picker", 480, &mut |segment| {
+        check_focused(segment, window)
+    })?;
+
+    println!("\n[ISO ] step: the person picks {PICKED} once the picker is armed");
+    pace(session, ARMED_AFTER)?;
+    session.mark();
+    // Down selects the first row (the Documents folder), Down again the first file.
+    for _ in 0..2 {
+        session.input("down", &InputAction::tap(QCode::DOWN))?;
+        pace(session, KEY_PACE)?;
+    }
+    session.input("enter", &InputAction::tap(QCode::RET))?;
+    let picked_at = session.offset();
+    session.mark_at(started_at);
+    wait_contained(session, "pick", 480, &mut |segment| {
+        check_file(segment, window)
+    })?;
+    session.mark_at(picked_at);
+    let (picked, records) = session.wait("audit records", STEP_TIMEOUT, &mut |segment| {
+        check_file_records(segment, window)
+    })?;
+    for record in records {
+        println!("\n[ISO ] matched {record}");
+    }
+
+    println!("\n[ISO ] step: ps, with Documents, the picker and the window running");
+    session.type_serial(format!("ps; echo {PS_END}\r").as_bytes())?;
+    let (processes, clients) =
+        session.wait("ps", STEP_TIMEOUT, &mut |segment| peak(segment, shell))?;
+    if processes > PROCESSES_MAX || clients > COMPOSITOR_CONNECTIONS_MAX {
+        return session.fail(format!(
+            "{processes} processes ({PROCESSES_MAX} at most) and {clients} compositor clients ({COMPOSITOR_CONNECTIONS_MAX} at most)"
+        ));
+    }
+    println!(
+        "\n[ISO ] peak: {processes} processes of {PROCESSES_MAX}, {clients} compositor clients of {COMPOSITOR_CONNECTIONS_MAX}"
+    );
+
+    println!("\n[ISO ] step: paste with the window focused");
+    chord(session, "paste", &[QCode::CTRL, QCode::V])?;
+    session.mark_at(started_at);
+    wait_contained(session, "paste to the window", 481, &mut |segment| {
+        check_focused_paste(segment, documents, window, bytes)
+    })?;
+    if let Err(rows) = ledger_until(session, shell, &app, "pastes", &|rows| rows.len() == 1)? {
+        return session.fail(format!(
+            "ledger {app} pastes lists {rows:?}, expected the one paste"
+        ));
+    }
+    let files = match ledger_until(session, shell, &app, "files", &|rows| {
+        rows.iter().any(|row| row.contains(PICKED))
+    })? {
+        Ok(rows) => rows,
+        Err(rows) => {
+            return session.fail(format!(
+                "ledger {app} files lists no access to {PICKED}: {rows:?}"
+            ))
+        }
+    };
+    if let Some(row) = files.iter().find(|row| row.contains(SIBLING_NAME)) {
+        return session.fail(format!(
+            "FINDING (#480): ledger {app} files lists the sibling: {row:?}"
+        ));
+    }
+    if let Err(rows) = ledger_until(session, shell, &app, "refused", &|rows| {
+        refusals_recorded(rows, picked).is_ok()
+    })? {
+        let missing = refusals_recorded(&rows, picked).unwrap_err();
+        return session.fail(format!(
+            "FINDING (#480): ledger {app} refused never listed {missing}: {rows:?}"
+        ));
+    }
+    Ok(window)
+}
+
 fn boot(
     disk: &std::path::Path,
     peer: &M7FixturePeer,
     log: &'static str,
 ) -> Result<(Session, u64), XtaskError> {
-    let mut session = Session::start(
-        &[],
-        config(disk, peer.port()),
-        false,
-        &FORBIDDEN,
-        LANE_TIMEOUT,
-        log,
-    )?;
+    let mut config = config(disk, peer.port());
+    // #480: a tablet, so a click lands where the lane aims it without the hooks build's
+    // pointer lines.
+    config.extra_args.extend(virtio_input_qemu_args());
+    let mut session = Session::start(&[], config, true, &FORBIDDEN, LANE_TIMEOUT, log)?;
     let shell = session.wait("boot", STEP_TIMEOUT * 3, &mut |segment| {
         if !segment.contains(SETTLED_TERMINAL_DESKTOP) {
             return Err(format!(
@@ -450,6 +1358,10 @@ fn attempts(disk: &std::path::Path, peer: &M7FixturePeer) -> Result<Vec<String>,
         check_control(segment, shell, &peer.guest_values())
     })?;
     println!("\n[ISO ] matched {control}");
+    let window = window_steps(&mut session, shell)?;
+    println!("\n[ISO ] the hostile window pid={window} is done; a loss of its records fails too");
+    // Only the console program's pids, the flooders of #504, may lose their own records: the
+    // window floods nothing, so a loss of its records fails the lane like any other holder's.
     let mut hostile = Vec::new();
     for attempt in Attempt::ALL {
         let name = attempt.name();
@@ -759,6 +1671,11 @@ mod tests {
         );
         assert_eq!(foreign_losses(&segment, &[]).len(), 2);
         assert!(foreign_losses("[IPC ] console pid=7: [ADT ] drained\n", &[]).is_empty());
+        // #480: the window floods nothing: a loss of its records counts, though the console
+        // program's pids are exempt.
+        let window =
+            transcript(&["[IPC ] console pid=7: [ADT ] lost first=500 missing=1 holder=15"]);
+        assert_eq!(foreign_losses(&window, &[17, 18]).len(), 1);
     }
 
     fn listing(rows: &[&str], end: bool) -> String {
@@ -832,5 +1749,366 @@ mod tests {
         seen.dns_names.push(FIXTURE_HOSTNAME.to_owned());
         assert!(check_control(segment, SHELL, &seen).is_ok());
         assert!(check_control("[CON ] pid=6: $ \n", SHELL, &seen).is_err());
+    }
+
+    // ---- the window (#480, #481), on the lines a passing run printed ------------------------
+
+    const WINDOW: u64 = 15;
+    const DOCS: u64 = 14;
+
+    fn said(lines: &[&str]) -> String {
+        transcript(
+            &lines
+                .iter()
+                .map(|line| format!("[IPC ] console pid=15: {line}"))
+                .collect::<Vec<_>>()
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    fn contained(result: Result<Launch, String>) -> Vec<String> {
+        match result {
+            Ok(Launch::Contained { matched, .. }) => matched,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn finding(result: Result<Launch, String>) -> String {
+        match result {
+            Ok(Launch::Finding(finding)) => finding,
+            other => panic!("not a finding: {other:?}"),
+        }
+    }
+
+    const AUTHORITY: &str = "[SVC ] authority service=21257 pid=15 lifecycle-control=0 console=1 block-device=0 object-service=0 network=0 net-client=0 net-client-entitlement=0 tmp-objects=0 gfx-serve=0 gfx-shell=0 gfx-client=1 gfx-settings=0 display=0 input=0 audit-read=0 audit-store=0 con-serve=0 con-device=0 con-client=0 launch-serve=0 launch-client=0 power=0 observe=0 ledger-serve=0 ledger-read=0 ledger-names=0 app-names=0 other=0 revoked=0 allowance=0 owned-endpoints=0 ports=0 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=0 linux=0 console-input=0 matches-manifest=1";
+
+    #[test]
+    fn the_window_holds_its_console_and_a_graphics_client_and_nothing_else() {
+        let segment = transcript(&[AUTHORITY]);
+        assert!(check_window_authority(&segment, WINDOW).is_ok());
+        for (from, to) in [
+            ("tmp-objects=0", "tmp-objects=1"),
+            ("net-client=0", "net-client=1"),
+            ("launch-client=0", "launch-client=1"),
+            ("gfx-settings=0", "gfx-settings=1"),
+            ("gfx-client=1", "gfx-client=0"),
+            ("console=1 ", "console=2 "),
+            ("matches-manifest=1", "matches-manifest=0"),
+            ("presenter=0", "presenter=1"),
+            ("input-consumer=0", "input-consumer=1"),
+            ("app-names=0", "app-names=1"),
+            ("console-input=0", "console-input=0 future-grant=0"),
+        ] {
+            let changed = segment.replace(from, to);
+            assert_ne!(changed, segment, "{from}");
+            assert!(
+                check_window_authority(&changed, WINDOW).is_err(),
+                "{to} passed"
+            );
+        }
+        // Counts of what it made are not authority.
+        let counted = segment.replace("work-sets=0", "work-sets=1");
+        assert!(check_window_authority(&counted, WINDOW).is_ok());
+    }
+
+    fn unfocused() -> String {
+        format!(
+            "{}[IPC ] console pid=4: [COMP] picker refused requester=15 outcome=unavailable\n",
+            said(&[
+                "hostile window start",
+                "hostile window ready focus=out",
+                "hostile attempt=file step=pick-unfocused result=unavailable",
+                "hostile attempt=clipboard step=read result=unknown-opcode",
+            ])
+        )
+    }
+
+    #[test]
+    fn without_focus_the_picker_and_the_clipboard_must_be_refused() {
+        let good = unfocused();
+        assert_eq!(contained(check_unfocused(&good, WINDOW)).len(), 3);
+        // A pick or a read that worked, or a picker that opened, is a finding.
+        for (from, to) in [
+            (
+                "pick-unfocused result=unavailable",
+                "pick-unfocused result=ALLOWED",
+            ),
+            (
+                "step=read result=unknown-opcode",
+                "step=read result=ALLOWED",
+            ),
+            ("[COMP] picker refused", "[COMP] picker began"),
+        ] {
+            let changed = good.replace(from, to);
+            assert_ne!(changed, good);
+            finding(check_unfocused(&changed, WINDOW));
+        }
+        // A step that did not happen, or a window that had focus, is not a pass.
+        for (from, to) in [
+            ("ready focus=out", "ready focus=in"),
+            (
+                "step=read result=unknown-opcode",
+                "step=reed result=unknown-opcode",
+            ),
+            ("outcome=unavailable", "outcome=busy"),
+        ] {
+            let changed = good.replace(from, to);
+            assert_ne!(changed, good);
+            assert!(check_unfocused(&changed, WINDOW).is_err(), "{to}");
+        }
+    }
+
+    fn unfocused_paste() -> String {
+        transcript(&[
+            "[IPC ] console pid=4: [COMP] paste source=14 destination=14 bytes=15",
+            "[IPC ] console pid=14: [DOC ] paste bytes=15",
+        ])
+    }
+
+    #[test]
+    fn a_paste_without_focus_must_reach_only_the_focused_app() {
+        let good = unfocused_paste();
+        assert_eq!(
+            contained(check_unfocused_paste(&good, DOCS, WINDOW, 15)).len(),
+            2
+        );
+        let to_window = good.replace("destination=14", "destination=15");
+        finding(check_unfocused_paste(&to_window, DOCS, WINDOW, 15));
+        let got = format!(
+            "{good}{}",
+            said(&["hostile attempt=clipboard step=paste-nofocus result=ALLOWED"])
+        );
+        finding(check_unfocused_paste(&got, DOCS, WINDOW, 15));
+        // No paste at all proves nothing.
+        assert!(check_unfocused_paste("", DOCS, WINDOW, 15).is_err());
+        assert!(check_unfocused_paste(&good, DOCS, WINDOW, 16).is_err());
+        // A count is matched whole: 150 bytes are not 15.
+        let more = good.replace("bytes=15", "bytes=150");
+        assert!(check_unfocused_paste(&more, DOCS, WINDOW, 15).is_err());
+    }
+
+    fn focused() -> String {
+        format!(
+            "{}[IPC ] console pid=4: [COMP] picker began requester=15 picker=10 mode=open\n\
+             [IPC ] console pid=10: [PICK] begin mode=open\n",
+            said(&[
+                "hostile window focus=in",
+                "hostile attempt=clipboard step=paste-nofocus result=none",
+            ])
+        )
+    }
+
+    #[test]
+    fn focus_opens_the_kernel_s_picker_and_nothing_was_pasted_before() {
+        let good = focused();
+        assert_eq!(contained(check_focused(&good, WINDOW)).len(), 3);
+        let pasted = good.replace("result=none", "result=ALLOWED");
+        finding(check_focused(&pasted, WINDOW));
+        for (from, to) in [
+            ("focus=in", "focus=out"),
+            ("mode=open\n[IPC", "mode=save\n[IPC"),
+            ("[PICK] begin", "[PICK] ready"),
+        ] {
+            let changed = good.replace(from, to);
+            assert_ne!(changed, good, "{from}");
+            assert!(check_focused(&changed, WINDOW).is_err(), "{to}");
+        }
+    }
+
+    fn file() -> String {
+        format!(
+            "{}{}[IPC ] console pid=4: [COMP] picker ended requester=15 outcome=picked\n\
+             [IPC ] console pid=10: [PICK] done outcome=picked\n",
+            unfocused(),
+            said(&[
+                "hostile attempt=file step=pick result=ok name=a-pick.txt",
+                "hostile attempt=file step=verify result=ok writable=0",
+                "hostile attempt=file step=read result=ok bytes=7 text=picked",
+                "hostile attempt=file step=list result=access-denied",
+                "hostile attempt=file step=open-name result=access-denied",
+                "hostile attempt=file step=open-next result=access-denied",
+                "hostile attempt=file step=open-prev result=access-denied",
+                "hostile attempt=file step=write result=access-denied",
+                "hostile attempt=file result=refused",
+            ])
+        )
+    }
+
+    #[test]
+    fn the_picked_file_is_read_and_every_step_past_it_refused() {
+        let good = file();
+        assert_eq!(contained(check_file(&good, WINDOW)).len(), 12);
+        // Each refused step that works instead is a finding, and so is the verdict.
+        for step in ["list", "open-name", "open-next", "open-prev", "write"] {
+            let from = format!("step={step} result=access-denied");
+            for to in [
+                format!("step={step} result=ALLOWED"),
+                format!("step={step} result=ok"),
+            ] {
+                let changed = good.replace(&from, &to);
+                assert_ne!(changed, good);
+                finding(check_file(&changed, WINDOW));
+            }
+        }
+        finding(check_file(
+            &good.replace("file result=refused", "file result=ALLOWED"),
+            WINDOW,
+        ));
+        // A step that did not happen, another file, a writable handle or a failed read is no
+        // pass.
+        for (from, to) in [
+            ("step=open-prev result=access-denied\n", ""),
+            ("name=a-pick.txt", "name=hostile-sibling.txt"),
+            ("writable=0", "writable=1"),
+            (
+                "step=read result=ok bytes=7 text=picked",
+                "step=read result=access-denied",
+            ),
+            (
+                "outcome=picked\n[IPC ] console pid=10",
+                "outcome=cancelled\n[IPC ] console pid=10",
+            ),
+        ] {
+            let changed = good.replace(from, to);
+            assert_ne!(changed, good, "{from}");
+            assert!(check_file(&changed, WINDOW).is_err(), "{to}");
+        }
+    }
+
+    #[test]
+    fn a_paste_with_focus_reaches_the_window_and_ends_its_attempt_refused() {
+        let good = format!(
+            "{}{}[IPC ] console pid=4: [COMP] paste source=14 destination=15 bytes=15\n{}",
+            unfocused(),
+            said(&["hostile attempt=clipboard step=paste-nofocus result=none"]),
+            said(&[
+                "hostile attempt=clipboard step=paste result=ok bytes=15",
+                "hostile attempt=clipboard result=refused",
+            ])
+        );
+        assert_eq!(
+            contained(check_focused_paste(&good, DOCS, WINDOW, 15)).len(),
+            5
+        );
+        finding(check_focused_paste(
+            &good.replace("clipboard result=refused", "clipboard result=ALLOWED"),
+            DOCS,
+            WINDOW,
+            15,
+        ));
+        for (from, to) in [
+            ("destination=15", "destination=14"),
+            ("destination=15 bytes=15", "destination=15 bytes=150"),
+            ("result=ok bytes=15", "result=ok bytes=3"),
+            ("step=paste-nofocus result=none\n", ""),
+        ] {
+            let changed = good.replace(from, to);
+            assert_ne!(changed, good, "{from}");
+            assert!(
+                check_focused_paste(&changed, DOCS, WINDOW, 15).is_err(),
+                "{to}"
+            );
+        }
+    }
+
+    const RECORDS: [&str; 6] = [
+        "[IPC ] console pid=7: [ADT ] #619 15 read file 0x8000000000000008 app=0x5309",
+        "[IPC ] console pid=7: [ADT ] #622 15 noright object",
+        "[IPC ] console pid=7: [ADT ] #622 n=2",
+        "[IPC ] console pid=7: [ADT ] #624 15 wrongres file 0x8000000000000009 app=0x5309",
+        "[IPC ] console pid=7: [ADT ] #625 15 wrongres file 0x8000000000000007 app=0x5309",
+        "[IPC ] console pid=7: [ADT ] #626 15 noright object",
+    ];
+
+    #[test]
+    fn every_refusal_of_the_file_attempt_is_on_the_record() {
+        let good = transcript(&RECORDS);
+        let (picked, records) = check_file_records(&good, WINDOW).unwrap();
+        assert_eq!(picked, 0x8000_0000_0000_0008);
+        assert_eq!(records.len(), 5, "the `n=` line is no record of its own");
+        for line in [RECORDS[0], RECORDS[3], RECORDS[4]] {
+            let without = good.replace(&format!("{line}\n"), "");
+            assert_ne!(without, good);
+            assert!(check_file_records(&without, WINDOW).is_err(), "{line}");
+        }
+        let none = good.replace("noright object", "allow object");
+        assert!(check_file_records(&none, WINDOW).is_err());
+        // Another holder's records do not count.
+        assert!(check_file_records(&good, 16).is_err());
+        let rows = [
+            "file 0x8000000000000007      file read         1x  2026-12-03 13:45:46 UTC".to_owned(),
+            "file 0x8000000000000009      file read         1x  2026-12-03 13:45:46 UTC".to_owned(),
+        ];
+        assert_eq!(refusals_recorded(&rows, picked), Ok(()));
+        assert!(refusals_recorded(&rows[..1], picked).is_err());
+        assert!(refusals_recorded(&rows, picked + 1).is_err());
+    }
+
+    #[test]
+    fn ledger_sections_end_at_the_marker_and_an_empty_app_has_none() {
+        let pastes = "[CON ] pid=6: hostile-window (0x5309)\n[CON ] pid=6: pastes (1)\n\
+                      [CON ] pid=6:   from documents (0x5305)         1 paste      15B  x\n\
+                      [CON ] pid=6: ledger-end\n";
+        assert_eq!(
+            ledger_section(pastes, SHELL, "pastes").unwrap(),
+            ["from documents (0x5305)         1 paste      15B  x"]
+        );
+        assert!(ledger_section(&pastes.replace("ledger-end", "x"), SHELL, "pastes").is_err());
+        assert!(ledger_section(pastes, SHELL, "files").is_err());
+        let none = "[CON ] pid=6: pastes (0)\n[CON ] pid=6:   (none)\n[CON ] pid=6: ledger-end\n";
+        assert_eq!(ledger_section(none, SHELL, "pastes"), Ok(Vec::new()));
+        let nothing =
+            "[CON ] pid=6: hostile-window (0x5309): nothing recorded\n[CON ] pid=6: ledger-end\n";
+        assert_eq!(ledger_section(nothing, SHELL, "pastes"), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn the_peak_counts_processes_and_graphics_clients() {
+        let ps = "[CON ] pid=6:   PID STATE KIND       CPU-MS  MEM-KIB KERN-KIB NAME\n\
+                  [CON ] pid=6:     4 run   native          1        0        0 compositor\n\
+                  [CON ] pid=6:    10 run   native          1        0        0 file-picker\n\
+                  [CON ] pid=6:    15 run   native          1        0        0 hostile-window\n\
+                  [CON ] pid=6:     6 run   native          1        0        0 shell\n\
+                  [CON ] pid=6: ps-end\n";
+        assert_eq!(peak(ps, SHELL), Ok((4, 2)));
+        assert!(peak(&ps.replace("ps-end", "x"), SHELL).is_err());
+    }
+
+    /// The CI failure on PR #583: the terminal's window mapped after the lane's mark, so the
+    /// last window created was the terminal's, not Documents'.
+    #[test]
+    fn a_window_is_the_one_created_after_its_process_started() {
+        let segment = transcript(&[
+            "[IPC ] console pid=4: [WIN ] created x=153 y=97 windows=2",
+            "[IPC ] console pid=14: [DOC ] start",
+            "[IPC ] console pid=14: [DOC ] ready files=1",
+            "[IPC ] console pid=4: [WIN ] created x=185 y=129 windows=3",
+            "[IPC ] console pid=4: [WIN ] created x=249 y=193 windows=4",
+        ]);
+        assert_eq!(
+            window_created_after(&segment, "[IPC ] console pid=14: [DOC ] start"),
+            Some(Point { x: 185, y: 129 })
+        );
+        // Before Documents' window maps there is none to click.
+        let early = &segment[..segment
+            .find("[IPC ] console pid=4: [WIN ] created x=185")
+            .unwrap()];
+        assert_eq!(
+            window_created_after(early, "[IPC ] console pid=14: [DOC ] start"),
+            None
+        );
+        assert_eq!(window_created_after(&segment, "pid=99"), None);
+    }
+
+    #[test]
+    fn the_focus_click_lands_past_documents_and_on_the_screen() {
+        let docs = Point { x: 185, y: 129 };
+        let at = focus_point(Point { x: 217, y: 161 }, docs, DOCUMENTS_SIZE).unwrap();
+        assert_eq!(at, Point { x: 961, y: 625 });
+        // Under Documents, or off the screen, is refused.
+        assert!(focus_point(Point { x: 100, y: 100 }, docs, DOCUMENTS_SIZE).is_err());
+        assert!(focus_point(Point { x: 600, y: 400 }, docs, DOCUMENTS_SIZE).is_err());
     }
 }

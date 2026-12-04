@@ -206,6 +206,7 @@ mod tests {
             "shift" => 0xE1,
             "ret" => 0x28,
             "right" => 0x4F,
+            "down" => 0x51,
             "esc" => 0x29,
             "c" => 0x06,
             "e" => 0x08,

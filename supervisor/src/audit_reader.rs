@@ -478,7 +478,9 @@ fn take_summary(record: &AuditRecord, summary: &mut DrainSummary, emit: &mut imp
 }
 
 /// `[ADT ] #S n=COUNT[ folded][ prog=NAME]`: how many refusals the record stands for, whether
-/// it also counts others the holder made past its budget, and the program the holder is.
+/// it also counts others the holder made past its budget, and the program the holder is. (The
+/// #480 `AUDIT_FLAG_INTERLEAVED` mark is only ever on allowed uses, which the service does not
+/// print: it is in the persisted record and the kernel's audit line.)
 struct SummaryLine<'a>(&'a AuditRecord);
 
 impl fmt::Display for SummaryLine<'_> {

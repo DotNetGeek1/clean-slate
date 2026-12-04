@@ -1997,7 +1997,7 @@ mod tests {
          [IPC ] console pid=10: [TERM] attached as the console session front end\n\
          [IPC ] console pid=10: [TERM] ready text=on\n\
          [IPC ] console pid=7: [SHELL] launcher listed=5\n\
-         [IPC ] console pid=1: [INIT] boot settled running=12 down=0 idle=3; no deadline\n\
+         [IPC ] console pid=1: [INIT] boot settled running=12 down=0 idle=4; no deadline\n\
          [RSRC] baseline compositor=4 desktop-shell=7 app=8 terminal=10 terminal-shell=9 procs=11 conns=8\n"
             .to_owned()
     }

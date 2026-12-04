@@ -30,8 +30,8 @@ pub use access::{GraphicsAccessPhase, PasteDetail};
 pub use audit::{
     authorize_audited, event_for, format_audit_line, AuditEvent, AuditKind, AuditOutcome,
     AuditSink, NetDestination, NetTransport, NullAuditSink, PolicyRefusal, AUDIT_EVENT_SIZE_BYTES,
-    AUDIT_FLAG_FOLDED, AUDIT_FLAG_HANDLE_RANGE, AUDIT_FLAG_INSTALL, AUDIT_FLAG_LAUNCH,
-    AUDIT_FLAG_REPEATS,
+    AUDIT_FLAG_FOLDED, AUDIT_FLAG_HANDLE_RANGE, AUDIT_FLAG_INSTALL, AUDIT_FLAG_INTERLEAVED,
+    AUDIT_FLAG_LAUNCH, AUDIT_FLAG_REPEATS,
 };
 pub use audit_log::{
     BoundedAuditLog, Charge, Recorded, AUDIT_DESCENDANT_SHARE_PERCENT, AUDIT_HOLDER_BUDGET,

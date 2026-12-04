@@ -131,9 +131,10 @@ pub(crate) const SETTLED_DESKTOP: &str =
     "[INIT] boot settled running=8 down=0; waiting, no deadline";
 /// The default desktop: twelve rows running (the file picker, #458, is the eleventh and
 /// Settings' boot instance, #473, the twelfth) and the task monitor (#380), Documents (#415)
-/// and Settings (#473) idle until the rail asks.
+/// and Settings (#473) idle until the rail asks; the hostile fixture's window (#480) is idle
+/// too, and only `test-system-isolation` starts it, by name.
 pub(crate) const SETTLED_TERMINAL_DESKTOP: &str =
-    "[INIT] boot settled running=12 down=0 idle=3; no deadline";
+    "[INIT] boot settled running=12 down=0 idle=4; no deadline";
 const SETTLED_BASE: &str = "[INIT] boot settled running=5 down=0; waiting, no deadline";
 /// What the app writes through its console stream once it starts (#310).
 const APP_CONSOLE_GREETING: &str = "playground: console stream open";
@@ -188,7 +189,8 @@ const DESKTOP_MARKERS: [MarkerStep<'static>; 14] = [
     USAGE_DESKTOP,
 ];
 
-/// [`DESKTOP_MARKERS`] on the default desktop: thirteen declared rows, the terminal once the app
+/// [`DESKTOP_MARKERS`] on the default desktop: sixteen declared rows (the hostile fixture's
+/// window, #480, the last on-request one), the terminal once the app
 /// is ready, and the settle line with twelve rows running (the file picker, #458, and Settings' boot instance, #473, among them). The terminal's shell depends only on storage and the
 /// console service, so it is not ordered against the desktop rows.
 const TERMINAL_DESKTOP_MARKERS: [MarkerStep<'static>; 17] = [
@@ -198,7 +200,7 @@ const TERMINAL_DESKTOP_MARKERS: [MarkerStep<'static>; 17] = [
     },
     MarkerStep::Line {
         prefix: "[KERN] init launched pid=",
-        fields: &[("declared-services=", "15")],
+        fields: &[("declared-services=", "16")],
     },
     MarkerStep::Line {
         prefix: "[INIT] boot profile=",
@@ -550,11 +552,12 @@ fn check_desktop_boot_at(
     }
     let launched = only(output, "[KERN] init launched pid=")?;
     let init_pid = number(launched, "pid")?;
-    // The default desktop also declares the task monitor (#380), Documents (#415) and Settings
-    // (#473), on-request rows that do not launch at boot, and the file picker (#458) and
-    // Settings' boot instance (#473), which this check does not follow row by row (a launch
-    // audit that does not match its row is a `[FAIL]` line).
-    let declared = services.len() + 5 * usize::from(terminal);
+    // The default desktop also declares the task monitor (#380), Documents (#415), Settings
+    // (#473) and the hostile fixture's window (#480), on-request rows that do not launch at
+    // boot, and the file picker (#458) and Settings' boot instance (#473), which this check
+    // does not follow row by row (a launch audit that does not match its row is a `[FAIL]`
+    // line).
+    let declared = services.len() + 6 * usize::from(terminal);
     if number(launched, "declared-services")? != declared as u64 {
         return Err(format!("expected {declared} declared rows: {launched:?}"));
     }

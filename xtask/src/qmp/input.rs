@@ -44,6 +44,8 @@ qcodes! {
     N9 => "9", DOT => "dot", SLASH => "slash", SEMICOLON => "semicolon",
     // #474: the text lane types keys that differ between the US and German layouts.
     APOSTROPHE => "apostrophe", BRACKET_LEFT => "bracket_left", EQUAL => "equal",
+    // #480: the isolation lane moves through the file picker's rows.
+    DOWN => "down",
 }
 
 impl QCode {
