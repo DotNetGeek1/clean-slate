@@ -845,6 +845,21 @@ export OVMF_CODE=/path/to/OVMF_CODE.fd
 export OVMF_VARS=/path/to/OVMF_VARS.fd
 ```
 
+## Known Windows host problems
+
+Two intermittent problems hit local builds and QEMU lanes on the Windows development host. Neither has been seen on CI (Linux), and neither is understood yet; each is tracked in its issue. Retry only a failure that shows one of the signatures below, and count the retries. Anything else is a real failure: copy its log (the terminal output, and the transcript under `target/xtask-artifacts/<lane>` where the lane writes one) before re-running, because a re-run overwrites it.
+
+**rustc fails inside its compile-time evaluator ([#247](https://github.com/DotNetGeek1/clean-slate/issues/247)).** A build, clippy or test run of the kernel or another crate stops with one of:
+
+- `error[E0080]: scalar size mismatch: expected N bytes but got 8 bytes instead`, where N is a value that makes no sense for the code (0, 113, 21428011008 and other garbage values have been seen);
+- `error: internal compiler error: compiler\rustc_const_eval\src\interpret\operand.rs:662:13: primitive read not possible for type: usize`, after which rustc also writes a `rustc-ice-*.txt` report.
+
+It points at code the change did not touch, often in a dependency, and the same command builds the same tree when run again. Retry the same command; under load it can take several attempts. A different case with a similar effect: when an earlier build ran out of disk space, the build cache can be left damaged so that one crate keeps failing to build; `cargo clean -p <crate>` for that crate has helped.
+
+**QEMU dies during a lane ([#251](https://github.com/DotNetGeek1/clean-slate/issues/251)).** The lane fails with `reading the serial port failed (An existing connection was forcibly closed by the remote host. (os error 10054))`, QEMU's exit code is `0` or `0xc0000005` (an access violation in QEMU), and the transcript tail the lane prints is cut off mid-line with no guest `[FAIL]` line. With exit code `0` it typically happens at guest power-off, while the lane waits for the shutdown lines; `0xc0000005` has also been seen earlier in a boot. It is more frequent when the machine is busy. Re-run the same lane.
+
+A build or lane that passed only on a retry, or a failure you cannot place, is settled by CI on Linux: push the commit and read the job that runs it (for a lane, the acceptance shard that `bash scripts/run-tests.sh --exhaustive --list --shard I/4` lists it in).
+
 ## Diagnostics first
 
 Serial logging should exist before significant kernel subsystems are added.
