@@ -12,7 +12,7 @@ use clean_slate_runtime::handover::{stage, HandOverMode};
 use clean_slate_runtime::launcher::Launcher;
 use clean_slate_runtime::port::{self, Deadline, Wait};
 use clean_slate_runtime::storage::Folder;
-use clean_slate_runtime::Syscalls;
+use clean_slate_runtime::{Error, Syscalls};
 
 use crate::session::{Files, HostError};
 use crate::state::MAX_ENTRIES;
@@ -21,6 +21,12 @@ use crate::state::MAX_ENTRIES;
 pub const OPEN_WITH_APP: &str = "documents";
 /// How long the launcher may take to answer.
 const LAUNCHER_TIMEOUT_NS: u64 = 5_000_000_000;
+/// How long one wait for the launcher lasts before the picker reads its compositor again: the
+/// compositor disconnects a client whose 64-event queue stays full, which pointer motion fills
+/// in about 110 ms.
+const LAUNCHER_SLICE_NS: u64 = 10_000_000;
+/// The most slices one answer is waited for, so the wait ends even on a clock that stands.
+const LAUNCHER_SLICES: u64 = LAUNCHER_TIMEOUT_NS / LAUNCHER_SLICE_NS;
 
 /// The picker's storage: its folder capability `handle`, naming folder `root`.
 pub struct RuntimeFiles<S: Syscalls> {
@@ -60,30 +66,64 @@ impl<S: Syscalls> Files for RuntimeFiles<S> {
         clean_slate_runtime::picker::grant(&mut self.sys, self.root, folder, name, mode)
     }
 
-    fn open_with(&mut self, folder: u64, name: &[u8]) -> Result<StartResult, HostError> {
+    fn open_with(
+        &mut self,
+        folder: u64,
+        name: &[u8],
+        hold: &mut dyn FnMut(),
+    ) -> Result<StartResult, HostError> {
         // The connection is held only for this, so the picker never keeps one of init's few
         // launcher slots.
         let launcher = Launcher::connect(&mut self.sys)?;
-        let result = open_with_over(&mut self.sys, launcher, self.root, folder, name);
+        let result = open_with_over(&mut self.sys, launcher, self.root, folder, name, hold);
         let _ = launcher.connection().close(&mut self.sys, 0);
         result
     }
 }
 
+/// The launcher's next event, waiting until `deadline` (ns) in slices of
+/// [`LAUNCHER_SLICE_NS`], calling `hold` between them.
+fn next_answer<S: Syscalls>(
+    sys: &mut S,
+    launcher: Launcher,
+    deadline: u64,
+    hold: &mut dyn FnMut(),
+) -> Result<LauncherEvent, HostError> {
+    for _ in 0..LAUNCHER_SLICES {
+        match launcher.next_event(sys, Wait::No) {
+            Err(Error::WouldBlock) => {}
+            answer => return answer,
+        }
+        hold();
+        let now = port::now(sys)?;
+        if now >= deadline {
+            return Err(Error::TimedOut);
+        }
+        let slice = Deadline::at(now.saturating_add(LAUNCHER_SLICE_NS).min(deadline));
+        match launcher.next_event(sys, Wait::Until(slice)) {
+            Err(Error::TimedOut) => {}
+            answer => return answer,
+        }
+    }
+    Err(Error::TimedOut)
+}
+
 /// Finds Documents' row in the launcher's list, stages the file for it (read only: the person
-/// chose to open it), then asks init to start it with the file and waits for the answer.
+/// chose to open it), then asks init to start it with the file and waits for the answer,
+/// calling `hold` while it waits (the session reads its compositor then).
 fn open_with_over<S: Syscalls>(
     sys: &mut S,
     launcher: Launcher,
     root: Folder,
     folder: u64,
     name: &[u8],
+    hold: &mut dyn FnMut(),
 ) -> Result<StartResult, HostError> {
-    let deadline = Deadline::after(port::now(sys)?, LAUNCHER_TIMEOUT_NS);
+    let deadline = port::now(sys)?.saturating_add(LAUNCHER_TIMEOUT_NS);
     launcher.request_list(sys)?;
     let mut service = None;
     loop {
-        match launcher.next_event(sys, Wait::Until(deadline))? {
+        match next_answer(sys, launcher, deadline, hold)? {
             LauncherEvent::Entry(entry) if entry.name.as_str() == OPEN_WITH_APP => {
                 service = Some(entry.service);
             }
@@ -96,7 +136,7 @@ fn open_with_over<S: Syscalls>(
     launcher.request_start_with(sys, OPEN_WITH_APP)?;
     loop {
         if let LauncherEvent::StartResult { result, .. } =
-            launcher.next_event(sys, Wait::Until(deadline))?
+            next_answer(sys, launcher, deadline, hold)?
         {
             return Ok(result);
         }
@@ -149,7 +189,7 @@ mod tests {
         .encode()];
         files.sys.server_answer_frames(&[&list, &started]);
         assert_eq!(
-            files.open_with(HOME_DIRECTORY_ID, b"notes.txt"),
+            files.open_with(HOME_DIRECTORY_ID, b"notes.txt", &mut || {}),
             Ok(StartResult::Started)
         );
         assert_eq!(
@@ -188,7 +228,10 @@ mod tests {
             }
             list.push(LauncherEvent::ListEnd { count: 1 }.encode());
             files.sys.server_answer_frames(&[&list]);
-            assert_eq!(files.open_with(HOME_DIRECTORY_ID, b"notes.txt"), Err(want));
+            assert_eq!(
+                files.open_with(HOME_DIRECTORY_ID, b"notes.txt", &mut || {}),
+                Err(want)
+            );
             assert!(files.sys.hand_overs().is_empty());
             let asked: Vec<_> = files
                 .sys

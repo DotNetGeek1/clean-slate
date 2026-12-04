@@ -54,6 +54,10 @@ pub trait Host {
     fn send(&mut self, request: &Request, transfer: Option<usize>) -> Result<(), HostError>;
     /// The read-write mapping of buffer `slot`.
     fn pixels(&mut self, slot: usize) -> Option<&mut [u8]>;
+    /// Reads what the compositor has sent so far and keeps it for the event loop (#459), so
+    /// a wait on another service does not leave the compositor's queue for this client to
+    /// fill: it disconnects a client whose queue (64 events) stays full.
+    fn hold_events(&mut self) {}
 }
 
 /// The storage side: listings and the kernel's pick, through the picker's own capability.
@@ -70,8 +74,14 @@ pub trait Files {
     ) -> Result<(u64, FolderRecord), HostError>;
     /// #459: hands the file `name` in `folder` to Documents, read only: stages it with the
     /// kernel through the picker's own capability, then asks init to start Documents with it
-    /// (`START_WITH`). Init's answer.
-    fn open_with(&mut self, folder: u64, name: &[u8]) -> Result<StartResult, HostError>;
+    /// (`START_WITH`). Init's answer. `hold` is called while it waits for init, often enough
+    /// that the compositor's queue for the picker never fills ([`Host::hold_events`]).
+    fn open_with(
+        &mut self,
+        folder: u64,
+        name: &[u8],
+        hold: &mut dyn FnMut(),
+    ) -> Result<StartResult, HostError>;
 }
 
 /// Why the session ended.
@@ -437,7 +447,7 @@ impl Session {
                     let chosen = self.picker.pick_name();
                     let len = chosen.len().min(name.len());
                     name[..len].copy_from_slice(&chosen[..len]);
-                    match files.open_with(folder, &name[..len]) {
+                    match files.open_with(folder, &name[..len], &mut || host.hold_events()) {
                         Ok(StartResult::Started) => {
                             // The app that asked is told the pick was cancelled.
                             let finish = self.picker.handed();
@@ -692,6 +702,8 @@ mod tests {
     struct Recorder {
         sent: Vec<Request>,
         pixels: [Vec<u8>; BUFFER_COUNT],
+        /// How often the session read the compositor while it waited on something else.
+        held: usize,
     }
 
     impl Host for Recorder {
@@ -705,6 +717,10 @@ mod tests {
             let pixels = self.pixels.get_mut(slot)?;
             pixels.resize(len, 0);
             Some(pixels)
+        }
+
+        fn hold_events(&mut self) {
+            self.held += 1;
         }
     }
 
@@ -747,7 +763,14 @@ mod tests {
             ))
         }
 
-        fn open_with(&mut self, folder: u64, name: &[u8]) -> Result<StartResult, HostError> {
+        fn open_with(
+            &mut self,
+            folder: u64,
+            name: &[u8],
+            hold: &mut dyn FnMut(),
+        ) -> Result<StartResult, HostError> {
+            // Init takes its time: the session keeps reading the compositor meanwhile.
+            hold();
             self.opened.push((folder, name.to_vec()));
             Ok(self.open_answer.take().unwrap_or(StartResult::Started))
         }
@@ -908,6 +931,8 @@ mod tests {
         rig.key(KEY_DOWN, KeyState::Pressed, ARMED + 1);
         rig.click_at(layout.open_with, ARMED + 2);
         assert_eq!(rig.store.opened, [(HOME, b"notes.txt".to_vec())]);
+        // L5: while init answered, the compositor was still read.
+        assert_eq!(rig.host.held, 1);
         assert_eq!(rig.picks(), 0, "the app that asked is handed nothing");
         assert!(rig.host.sent.contains(&Request::PickerDone {
             outcome: PickOutcome::Cancelled
