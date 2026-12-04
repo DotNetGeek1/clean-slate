@@ -41,10 +41,13 @@ use crate::qmp::image::Screenshot;
 use crate::qmp::{InputAction, MouseButton, QCode};
 use crate::system_boot::{
     desktop_qemu_args_for, desktop_qemu_args_with, ensure_data_disk, field, number,
-    start_shell_fixture_peer, system_vm_config, DesktopProfile, DiskImage,
+    start_shell_fixture_peer, system_vm_config, DesktopProfile,
 };
 use crate::system_desktop::{whole_line, GIVE_UP_LINES, SETTLED_TERMINAL_DESKTOP};
 use crate::system_desktop_faults::Session;
+use crate::system_packages::{
+    check_app_record as installed_record, package_sha256, seed_home_files,
+};
 use crate::system_shell::lines;
 use crate::{workspace_root, xtask_artifact_root, VmLaunchConfig, XtaskError};
 
@@ -1215,44 +1218,17 @@ const LANE_PACKAGES: [&str; 2] = ["greeter", "hello"];
 
 /// #447: the SHA-256 of the lane's `greeter` package, in hex.
 fn greeter_sha256() -> Result<String, XtaskError> {
-    let bytes = lane_package("greeter")?;
-    let package = clean_slate_package::Package::parse(&bytes)
-        .map_err(|error| XtaskError::Validation(format!("lane package: {error:?}")))?;
-    Ok(package
-        .sha256()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
+    package_sha256(&lane_package("greeter")?)
 }
 
-/// #447: formats the lane's blank disk on the host, as the storage service formats a blank
-/// disk, makes the fixed folders as it does when it starts, and puts each of
-/// [`LANE_PACKAGES`] in home as `NAME.csapp`, the way a person or `fetch` puts a file there.
+/// #447: the lane's blank disk, formatted on the host with each of [`LANE_PACKAGES`] in home
+/// as `NAME.csapp`.
 fn seed_package_disk(disk: &std::path::Path) -> Result<(), XtaskError> {
-    use clean_slate_native_abi::directory::HOME_DIRECTORY_ID;
-    use clean_slate_store::service::{ensure_folder_directories, resolve_folder_directory};
-    let failed = |what: &str, error: clean_slate_store::StoreError| {
-        XtaskError::Validation(format!("seeding {}: {what}: {error:?}", disk.display()))
-    };
-    let device = DiskImage::open_with(disk, false)?;
-    let mut store =
-        clean_slate_store::ObjectStore::format(device).map_err(|error| failed("format", error))?;
-    ensure_folder_directories(&mut store).map_err(|error| failed("fixed folders", error))?;
-    let home = resolve_folder_directory(&store, HOME_DIRECTORY_ID).ok_or_else(|| {
-        XtaskError::Validation(format!("seeding {}: no home folder", disk.display()))
-    })?;
-    for name in LANE_PACKAGES {
-        let bytes = lane_package(name)?;
-        let file_name = format!("{name}.csapp");
-        let file = store
-            .create_file(home, &file_name)
-            .map_err(|error| failed("create", error))?;
-        store
-            .write_object_at(file, &file_name, 0, &bytes)
-            .map_err(|error| failed("write", error))?;
-    }
-    store.commit().map_err(|error| failed("commit", error))?;
-    Ok(())
+    let files = LANE_PACKAGES
+        .iter()
+        .map(|name| Ok((format!("{name}.csapp"), lane_package(name)?)))
+        .collect::<Result<Vec<_>, XtaskError>>()?;
+    seed_home_files(disk, &files)
 }
 
 /// #447: the first line `app list` prints for the installed package: its name, version,
@@ -1292,26 +1268,7 @@ fn app_remove_step(sha256: &str) -> [(String, String); 3] {
 /// #561: the audit service printed the kernel's install (or removal) record of `greeter` by
 /// the shell `actor`: `VERB 32768 allow=0x2 sha=<first 16 hex digits>`, then its name.
 fn check_app_record(segment: &str, actor: u64, verb: &str, sha256: &str) -> Result<(), String> {
-    let head = format!(" {actor} {verb} 32768 allow=0x2 sha={}", &sha256[..16]);
-    let name = format!(" {actor} appname @0 greeter");
-    let records: Vec<&str> = lines(segment)
-        .filter_map(|line| line.split_once("[ADT ] #").map(|(_, record)| record))
-        .collect();
-    let at = records
-        .iter()
-        .position(|record| record.contains(&head))
-        .ok_or_else(|| format!("no `{}` record by pid={actor}", head.trim()))?;
-    if records[at + 1..]
-        .iter()
-        .any(|record| record.contains(&name))
-    {
-        Ok(())
-    } else {
-        Err(format!(
-            "no `{}` record after the {verb} record",
-            name.trim()
-        ))
-    }
+    installed_record(segment, actor, verb, 0x8000, 0x2, sha256, "greeter")
 }
 
 /// #447: the audit service printed `delete file` records of two store ids (the install record

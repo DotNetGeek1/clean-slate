@@ -1570,6 +1570,7 @@ dependencies = [
  "clean-slate-nsh",
  "clean-slate-package",
  "clean-slate-playground",
+ "clean-slate-programs",
  "clean-slate-raster",
  "clean-slate-rootfs",
  "clean-slate-sdk-build",
