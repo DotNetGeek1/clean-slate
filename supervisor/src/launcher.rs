@@ -657,6 +657,21 @@ mod tests {
         assert_eq!(rig.harness.init.take_launch_refusal(), None, "taken once");
     }
 
+    /// #582: a refusal no caller took belongs to its own request: the next `START`, which
+    /// succeeds, reports nothing.
+    #[test]
+    fn a_refusal_not_taken_is_not_reported_for_the_next_start() {
+        let (mut rig, [_, desktop, _]) = unlisted_rig();
+        assert_eq!(
+            rig.harness.init.launch(1, b"hostile-window", desktop),
+            (StartResult::UnknownName, 0)
+        );
+        rig.request_from(7, desktop, start("playground"));
+        assert_eq!(rig.last(), result(StartResult::Started));
+        assert!(rig.port.refusals.is_empty());
+        assert_eq!(rig.harness.init.take_launch_refusal(), None);
+    }
+
     /// #582: a start during a system stop is reported with that reason.
     #[test]
     fn a_start_during_a_system_stop_is_reported() {

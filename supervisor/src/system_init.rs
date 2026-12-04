@@ -919,6 +919,8 @@ where
         name: &[u8],
         requester: u64,
     ) -> (StartResult, u32) {
+        // A refusal a caller did not take belongs to an earlier request, never this one.
+        self.launch_refusal = None;
         let unlisted = self.slots.iter().flatten().find(|slot| {
             !slot.spec.listed()
                 && slot
