@@ -14,8 +14,10 @@
 //!    Console --sha256 <hash>`; it installs `greeter` as program 0x8000, and the audit service
 //!    prints the kernel's install record by the shell (#561).
 //! 3. **Rail start**: the pointer comes onto the rail, the shell lists the folder and shows
-//!    one app; a click on its slot starts it with syscall 30 under the desktop shell, with the
-//!    console alone. The app greets, is refused the network, and exits 0; the shell reaps it.
+//!    one app; a click on its slot asks syscall 30 for a queued start (#578), which the kernel
+//!    takes (`run greeter queued`) and starts under the desktop shell, with the console alone,
+//!    while the shell goes on serving the compositor. The app greets, is refused the network,
+//!    and exits 0; the shell reaps it.
 //! 4. **Ledger**: once the audit service has printed the app's refusal, `ledger` in the serial
 //!    shell lists the app under the desktop shell's row by the name its install record gave
 //!    (`desktop-shell > greeter`, #561).
@@ -23,7 +25,7 @@
 //!    still shows it with its number and hash, `ledger` still names it (the audit service
 //!    wrote its ledger at the stop), and a click starts it again.
 //! 6. **Refusal**: `app install netcheck.csapp --allow Console --sha256 <hash>` installs it with
-//!    the network client denied. A click on its slot is refused by the kernel
+//!    the network client denied. A click on its slot queues a start the kernel then refuses
 //!    (`grant-not-allowed`, audited as `grant-not-held` under the desktop shell) and nothing
 //!    starts.
 //! 7. **Remove**: `app remove greeter`; the audit service prints the kernel's removal record,
@@ -62,9 +64,16 @@ const ARTIFACTS: &str = "system-apps";
 const SERIAL_LOG: &str = "system-apps/serial.log";
 /// Lines that fail the lane wherever they appear: init giving up on a row, the shell losing
 /// its launcher or the apps folder, a refused restart, the audit service failing or losing a
-/// record (nothing in this lane floods the ring), the sample getting the network, and a rail
-/// start the shell held back (#448's stopgap until #578).
-const FORBIDDEN: [&str; 11] = [
+/// record (nothing in this lane floods the ring), and the sample getting the network.
+///
+/// Then the ways a rail start (#578, a queued start) can go wrong other than the one refusal
+/// the lane expects, every one of which the kernel or the shell prints only then: the kernel
+/// refusing or withdrawing a queued start, or having no timeout for it (`[SPWN] queued
+/// start …`); a load the kernel abandoned, refused, timed out or failed (`[SPWN] package
+/// load …`); a start that failed after its checks (`[SPWN] start failed`); and the shell's
+/// start refused because another is still pending (`refused=would-block`). Only the desktop
+/// shell starts programs in this lane, and one at a time.
+const FORBIDDEN: [&str; 13] = [
     GIVE_UP_LINES[0],
     GIVE_UP_LINES[1],
     "[SHELL] launcher unavailable",
@@ -74,8 +83,10 @@ const FORBIDDEN: [&str; 11] = [
     "[ADT ] FAIL",
     "[ADT ] lost ",
     NETWORK_ALLOWED,
-    "[SHELL] run greeter deferred",
-    "[SHELL] run netcheck deferred",
+    "[SPWN] queued start ",
+    "[SPWN] package load ",
+    "[SPWN] start failed",
+    " refused=would-block",
 ];
 
 /// The serial shell's manifest row: it installs and removes.
@@ -215,15 +226,39 @@ fn app_said(segment: &str, pid: u64, text: &str) -> bool {
     lines(segment).any(|line| line.trim_end().ends_with(&want))
 }
 
+/// The desktop shell's whole lines that start with each of `wanted`, in that order (each
+/// after the one before it).
+fn shell_in_order(segment: &str, wanted: &[String]) -> Result<(), String> {
+    let mut from = 0;
+    for want in wanted {
+        let rest = &segment[from..];
+        let (at, _) = whole_line(rest, want).ok_or_else(|| {
+            if segment.contains(want.as_str()) {
+                format!("{want:?} came before the line it must follow")
+            } else {
+                format!("no {want:?}")
+            }
+        })?;
+        from += at + want.len();
+    }
+    Ok(())
+}
+
 /// A rail click started installed app `name` (program `program`) under the desktop shell
 /// `shell` with the console alone; it greeted, was refused the network, exited 0 and was reaped.
 /// Returns its pid.
 fn check_started(segment: &str, name: &str, program: u16, shell: u64) -> Result<u64, String> {
-    let clicked = format!("[SHELL] rail run={name}");
-    if !lines(segment).any(|line| line.trim_end().ends_with(&clicked)) {
-        return Err(format!("no {clicked:?}"));
-    }
     let run = format!("[SHELL] run {name} pid=");
+    // #578: the shell prints `queued` once the kernel took the start, and the pid only when a
+    // later step of that start finds the app started.
+    shell_in_order(
+        segment,
+        &[
+            format!("[SHELL] rail run={name}"),
+            format!("[SHELL] run {name} queued"),
+            run.clone(),
+        ],
+    )?;
     let (_, rest) = whole_line(segment, &run).ok_or_else(|| format!("no {run:?}"))?;
     let pid: u64 = rest
         .trim()
@@ -331,20 +366,22 @@ fn check_ledger_names(rows: &[String], row: u32, program: u16, name: &str) -> Re
 /// shell's `refused=` line, no start, and the audit service's `grant-not-held` record by the
 /// desktop shell `shell` tagged with the program.
 fn check_refused(segment: &str, name: &str, program: u16, shell: u64) -> Result<(), String> {
-    let clicked = format!("[SHELL] rail run={name}");
-    if !lines(segment).any(|line| line.trim_end().ends_with(&clicked)) {
-        return Err(format!("no {clicked:?}"));
-    }
+    // #578: the kernel takes the queued start and refuses it once it has read the record, so
+    // the shell says `queued` first and the refusal at the start's next step.
+    shell_in_order(
+        segment,
+        &[
+            format!("[SHELL] rail run={name}"),
+            format!("[SHELL] run {name} queued"),
+            format!("[SHELL] run {name} refused=access-denied"),
+        ],
+    )?;
     let refused = format!("[SPWN] package refused parent={shell} package={name} ");
     let (_, rest) = whole_line(segment, &refused).ok_or_else(|| format!("no {refused:?}"))?;
     if !rest.starts_with("reason=grant-not-allowed ") {
         return Err(format!(
             "{name} was refused for another reason: {rest:?}, expected grant-not-allowed"
         ));
-    }
-    let answered = format!("[SHELL] run {name} refused=");
-    if whole_line(segment, &answered).is_none() {
-        return Err(format!("no {answered:?}"));
     }
     if segment.contains(&format!("[SPWN] start package={name} ")) {
         return Err(format!(
@@ -757,6 +794,7 @@ mod tests {
         format!(
             "[IPC ] console pid={DSH}: [SHELL] installed listed=1 shown=1\n\
              [IPC ] console pid={DSH}: [SHELL] rail run=greeter\n\
+             [IPC ] console pid={DSH}: [SHELL] run greeter queued\n\
              [SPWN] start package=greeter program=32768 pid={APP} parent={DSH} grants=0x1 matches-manifest=1\n\
              [IPC ] console pid={APP}: greeter: hello from an installed app\n\
              [IPC ] console pid={APP}: greeter: network refused\n\
@@ -775,7 +813,8 @@ mod tests {
         );
         for (from, to) in [
             ("rail run=greeter", "rail run=netcheck"),
-            ("run greeter pid=", "run greeter deferred x="),
+            ("run greeter pid=", "run greeter refused=x pid="),
+            ("run greeter queued", "run greeter refused=would-block"),
             ("parent=9", "parent=6"),
             ("grants=0x1", "grants=0x3"),
             ("matches-manifest=1", "matches-manifest=0"),
@@ -794,6 +833,27 @@ mod tests {
         }
         // The desktop shell of another boot is not this one.
         assert!(check_started(&started(), GREETER, GREETER_PROGRAM, 5).is_err());
+        // #578: the pid comes at a step after the queued start, never before it.
+        let queued = format!("[IPC ] console pid={DSH}: [SHELL] run greeter queued\n");
+        let late =
+            mutate(&started(), &queued, "").replace("[PROC] exit", &format!("{queued}[PROC] exit"));
+        assert!(check_started(&late, GREETER, GREETER_PROGRAM, DSH)
+            .unwrap_err()
+            .contains("came before"));
+    }
+
+    #[test]
+    fn shell_lines_must_come_in_order() {
+        let text = "[SHELL] a\n[SHELL] b\n[SHELL] c\n";
+        let want = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            shell_in_order(text, &want(&["[SHELL] a", "[SHELL] c"])),
+            Ok(())
+        );
+        assert!(shell_in_order(text, &want(&["[SHELL] c", "[SHELL] a"])).is_err());
+        assert!(shell_in_order(text, &want(&["[SHELL] d"])).is_err());
+        // A line still arriving does not count.
+        assert!(shell_in_order("[SHELL] a", &want(&["[SHELL] a"])).is_err());
     }
 
     #[test]
@@ -918,6 +978,7 @@ mod tests {
     fn refused() -> String {
         format!(
             "[IPC ] console pid={DSH}: [SHELL] rail run=netcheck\n\
+             [IPC ] console pid={DSH}: [SHELL] run netcheck queued\n\
              [SPWN] package refused parent={DSH} package=netcheck reason=grant-not-allowed detail=GrantNotAllowed {{ missing: 16, program: 32769 }}\n\
              [IPC ] console pid={DSH}: [SHELL] run netcheck refused=access-denied\n\
              [IPC ] console pid=8: [ADT ] #228 {DSH} nogrant process\n"
@@ -934,6 +995,8 @@ mod tests {
             ("rail run=netcheck", "rail run=greeter"),
             ("reason=grant-not-allowed", "reason=parent-lacks-grant"),
             ("refused=access-denied", "pid=20"),
+            ("refused=access-denied", "refused=invalid-argument"),
+            ("run netcheck queued", "run netcheck refused=would-block"),
             ("9 nogrant process", "9 invalid process"),
             ("#228 9 nogrant", "#228 10 nogrant"),
         ] {
