@@ -1262,6 +1262,13 @@ mod tests {
 
     /// `(file under kernel/src, enclosing function, call)`.
     const DIRECT_TEARDOWN_ALLOWLIST: &[(&str, &str, &str)] = &[
+        // #599 review: the record the registry refused is handed back unregistered; its
+        // address space is taken out and destroyed like a failed precondition's.
+        (
+            "service/spawn.rs",
+            "register_spawned_process_checked",
+            "take_address_space",
+        ),
         // The shared teardown block and its entry points.
         (
             "process/domain.rs",
