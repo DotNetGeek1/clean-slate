@@ -41,12 +41,14 @@ impl Syscalls for Fake {
     }
 }
 
-impl Hostile for Fake {
+impl Say for Fake {
     fn say(&mut self, line: &[u8]) {
         assert!(line.len() <= CONSOLE_LINE_BYTES, "{line:?}");
         self.lines.push(String::from_utf8(line.to_vec()).unwrap());
     }
+}
 
+impl Hostile for Fake {
     fn read_word(&mut self, address: u64) -> u64 {
         self.reads.push(address);
         0

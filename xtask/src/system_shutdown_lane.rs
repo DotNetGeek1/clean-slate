@@ -60,8 +60,9 @@ const RESET_LINE: &str = "[PWR ] reset method=";
 
 /// The `[INIT] stop` lines a system stop of the default desktop must log, in order: every
 /// row init starts at boot and keeps running, last first except the audit reader, which stops
-/// after every row but storage (#430; init's own `next_to_stop`), each `ok`. The monitor is an
-/// on-request row nobody started, and Settings' boot instance (#568) is a one-shot row, done
+/// after every row but storage (#430; init's own `next_to_stop`), each `ok`. The monitor,
+/// Documents, Settings and the hostile fixture's window (#480) are on-request rows nobody
+/// started, and Settings' boot instance (#568) is a one-shot row, done
 /// and gone long before. The terminal's shell (native since #392) hangs up when the terminal stops just
 /// before it, and may exit ahead of its own `Stop`; since #406 the kernel reports an exit once a
 /// system stop has begun as a clean stop, so that row must be `ok` too.

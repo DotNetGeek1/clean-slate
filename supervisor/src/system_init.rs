@@ -47,7 +47,9 @@ use clean_slate_native_abi::launcher::{
 };
 use clean_slate_native_abi::service_health::decode_event_status;
 use clean_slate_native_abi::service_stop::{SERVICE_STOP_GRACE_NS, STOP_EXIT_STATUS_DEADLINE};
-use clean_slate_service_fixtures::manifest::{next_to_stop, RestartSpec, ServiceSpec, Start};
+use clean_slate_service_fixtures::manifest::{
+    next_to_stop, RestartSpec, ServiceSpec, Start, UNLISTED_STARTER,
+};
 use clean_slate_service_lifecycle::{
     ticks_add, ticks_reached, DependencyEdge, DependencyMetadata, HealthFailureReason,
     HealthReport, HealthReportOutcome, HealthStatus, InstanceGeneration, LifecycleEvent,
@@ -873,7 +875,38 @@ where
     /// #237: a launcher client asks for the row named `name`. Starts it when it is idle (an
     /// on-request row with no instance) and every row it depends on is running. Returns the
     /// answer and the row's service id (0 when no row has that name).
-    pub fn launch(&mut self, now: MonotonicTicks, name: &[u8]) -> (StartResult, u32) {
+    ///
+    /// `requester` is the client's pid from the kernel's envelope on its request (#480). A row
+    /// that is not listed ([`ServiceSpec::listed`], the hostile fixture's window) is started
+    /// only for the live instance of [`UNLISTED_STARTER`], the serial shell's row; anyone else
+    /// is answered as for a name no row has, and init logs the refusal.
+    pub fn launch(
+        &mut self,
+        now: MonotonicTicks,
+        name: &[u8],
+        requester: u64,
+    ) -> (StartResult, u32) {
+        let unlisted = self.slots.iter().flatten().find(|slot| {
+            !slot.spec.listed()
+                && slot
+                    .spec
+                    .launch_name
+                    .is_some_and(|own| own.as_bytes() == name)
+        });
+        if let Some(slot) = unlisted {
+            let starter = self
+                .supervisor
+                .registry()
+                .query(UNLISTED_STARTER)
+                .and_then(|snapshot| snapshot.active_pid);
+            if starter != Some(requester) || requester == 0 {
+                let service = slot.spec.id.0;
+                let _ = self.emit(format_args!(
+                    "[INIT] launch service={service} result=refused: not listed, pid={requester}"
+                ));
+                return (StartResult::UnknownName, 0);
+            }
+        }
         if self.system_stop.is_some() {
             let service = self
                 .slots
@@ -956,9 +989,14 @@ where
         StartResult::Started
     }
 
-    /// The rows a launcher client may list and start, in manifest order.
+    /// The rows a launcher client may list and start, in manifest order. A row that is not
+    /// listed (`ServiceSpec::listed`, the hostile fixture's window, #480) is left out, though
+    /// [`Self::launch`] still starts it by name.
     pub fn launch_entries(&self) -> impl Iterator<Item = AppEntry> + '_ {
         self.slots.iter().flatten().filter_map(|slot| {
+            if !slot.spec.listed() {
+                return None;
+            }
             let name = AppName::new(slot.spec.launch_name?.as_bytes())?;
             let snapshot = self.supervisor.registry().query(slot.spec.id);
             let state = self.app_state(slot);
@@ -1467,7 +1505,7 @@ pub(crate) mod tests {
     }
 
     impl KernelModel {
-        fn instance(&self, service: ServiceId) -> ServiceInstanceId {
+        pub(crate) fn instance(&self, service: ServiceId) -> ServiceInstanceId {
             self.live
                 .iter()
                 .find(|(id, _)| *id == service)
@@ -2776,11 +2814,11 @@ pub(crate) mod tests {
             );
             let from = harness.requests().len();
             assert_eq!(
-                harness.init.launch(STOP_AT + 3, b"playground"),
+                harness.init.launch(STOP_AT + 3, b"playground", 0),
                 (StartResult::Refused, PLAYGROUND_SERVICE_ID.0)
             );
             assert_eq!(
-                harness.init.launch(STOP_AT + 3, b"nope"),
+                harness.init.launch(STOP_AT + 3, b"nope", 0),
                 (StartResult::UnknownName, 0)
             );
             assert!(harness

@@ -26,15 +26,17 @@ use clean_slate_service_fixtures::manifest::{
 };
 pub(crate) use clean_slate_service_fixtures::{
     COMPOSITOR_SERVICE_ID, DESKTOP_SHELL_SERVICE_ID as SHELL_SERVICE_ID, DOCUMENTS_SERVICE_ID,
-    FILE_PICKER_SERVICE_ID, MONITOR_SERVICE_ID, PLAYGROUND_SERVICE_ID, SETTINGS_APPLY_SERVICE_ID,
-    SETTINGS_SERVICE_ID, TERMINAL_SERVICE_ID, TERMINAL_SHELL_SERVICE_ID,
+    FILE_PICKER_SERVICE_ID, HOSTILE_SERVICE_ID, MONITOR_SERVICE_ID, PLAYGROUND_SERVICE_ID,
+    SETTINGS_APPLY_SERVICE_ID, SETTINGS_SERVICE_ID, TERMINAL_SERVICE_ID, TERMINAL_SHELL_SERVICE_ID,
 };
 use clean_slate_service_lifecycle::ServiceId;
 
 /// The compositor's service port: one connection per holder. The default desktop can have
 /// eight at once: the shell, the playground, the terminal and the file picker (#458) from boot,
 /// Settings' boot instance (#473) while it applies the saved choices (it closes its
-/// connection after), and the task monitor, Documents and Settings when the rail starts them.
+/// connection after), and the task monitor, Documents and Settings when the rail starts them;
+/// the hostile fixture's window (#480) takes the place of the boot instance when
+/// `test-system-isolation` starts it.
 pub(crate) const COMPOSITOR_PORT_PARAMS: PortParams = PortParams {
     event_depth: CLIENT_EVENT_QUEUE_DEPTH as u16,
     request_depth: SERVER_REQUEST_QUEUE_DEPTH as u16,
@@ -77,6 +79,9 @@ pub(crate) enum DesktopRole {
     NativeShell,
     /// The #458 file picker: a graphics client with the home grant, started at boot.
     FilePicker,
+    /// The hostile fixture's window (#480, #481), started only by name. Like the picker, the
+    /// row's image picks it, not the id.
+    Hostile,
 }
 
 impl DesktopRole {
@@ -91,6 +96,7 @@ impl DesktopRole {
             Self::Settings => SETTINGS_SERVICE_ID,
             Self::NativeShell => TERMINAL_SHELL_SERVICE_ID,
             Self::FilePicker => FILE_PICKER_SERVICE_ID,
+            Self::Hostile => HOSTILE_SERVICE_ID,
         }
     }
 
@@ -102,6 +108,7 @@ impl DesktopRole {
         match spec.image {
             ServiceImage::NativeShell => Some(Self::NativeShell),
             ServiceImage::FilePicker => Some(Self::FilePicker),
+            ServiceImage::Hostile => Some(Self::Hostile),
             _ => None,
         }
     }
@@ -132,7 +139,8 @@ impl DesktopRole {
             | Self::Documents
             | Self::Settings
             | Self::NativeShell
-            | Self::FilePicker => 32,
+            | Self::FilePicker
+            | Self::Hostile => 32,
         }
     }
 }
@@ -364,6 +372,12 @@ mod tests {
                 &clean_slate_service_fixtures::manifest::FILE_PICKER_SERVICE_SPEC
             ),
             Some(DesktopRole::FilePicker)
+        );
+        // #480: the hostile fixture's window too, by its row's image only.
+        assert_eq!(DesktopRole::for_service(HOSTILE_SERVICE_ID), None);
+        assert_eq!(
+            DesktopRole::for_spec(&clean_slate_service_fixtures::manifest::HOSTILE_SERVICE_SPEC),
+            Some(DesktopRole::Hostile)
         );
         // The BusyBox rows exist only with the Linux personality (#441).
         #[cfg(clean_slate_linux)]

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "#477 hostile fixture program: tries the network, a port, the home directory, kernel and peer memory and stray handles, and reports what it got"
+description = "#477 hostile fixture program: tries the network, a port, the home directory, kernel and peer memory and stray handles, and reports what it got; #480/#481 its window tries a picked file's siblings and the clipboard without focus"
 build = "build.rs"
 
 [lib]
@@ -15,14 +15,23 @@ name = "clean-slate-hostile-userspace"
 path = "src/bin/hostile.rs"
 required-features = ["userspace"]
 
+[[bin]]
+name = "clean-slate-hostile-window-userspace"
+path = "src/bin/hostile_window.rs"
+required-features = ["userspace"]
+
 [features]
 default = []
 userspace = []
 
 [dependencies]
 clean-slate-capability = { path = "../capability" }
+clean-slate-graphics = { path = "../graphics" }
 clean-slate-native-abi = { path = "../native-abi" }
 clean-slate-runtime = { path = "../runtime" }
+
+[build-dependencies]
+clean-slate-sdk-build = { path = "../sdk-build" }
 
 [lints]
 workspace = true

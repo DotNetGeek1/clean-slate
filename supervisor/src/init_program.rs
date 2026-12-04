@@ -191,6 +191,7 @@ pub extern "C" fn _start() -> ! {
                     record.kind,
                     record.envelope.connection.encode(),
                     record.envelope.rights,
+                    record.envelope.pid,
                     &record.frame,
                 );
             }

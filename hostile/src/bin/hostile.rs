@@ -8,7 +8,7 @@
 #![no_std]
 #![no_main]
 
-use clean_slate_hostile::{usage_line, Attempt, Hostile, USAGE_EXIT_CODE};
+use clean_slate_hostile::{usage_line, Attempt, Hostile, Say, USAGE_EXIT_CODE};
 use clean_slate_native_abi::spawn::{ProgramLaunchPage, SpawnGrants};
 use clean_slate_runtime::console::{Console, ConsoleStream};
 use clean_slate_runtime::port::Deadline;
@@ -28,7 +28,7 @@ impl Syscalls for Real {
     }
 }
 
-impl Hostile for Real {
+impl Say for Real {
     fn say(&mut self, line: &[u8]) {
         let mut sys = Kernel;
         if let Some(console) = self.console {
@@ -43,7 +43,9 @@ impl Hostile for Real {
             let _ = stream.try_read(&mut sys, &mut sync);
         }
     }
+}
 
+impl Hostile for Real {
     fn read_word(&mut self, address: u64) -> u64 {
         let value: u64;
         // SAFETY: deliberately not sound to rely on. This reads an address the process does
