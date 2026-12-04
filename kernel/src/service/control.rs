@@ -2112,7 +2112,6 @@ pub(crate) fn with_service_lifecycle_controller<R>(
 /// #521: a controller method that calls out of the controller (to launch, grant, tear down or
 /// wake a service) holds `&mut self` until it returns, so nothing it reaches may take the
 /// controller again, not even to read it: what it needs is passed down instead. Host tests and
-
 /// `system-test-hooks` kernels count here, while they run, the methods whose calls out can reach
 /// code that takes the controller, and both accessors above refuse the controller while the
 /// count is not zero. Other kernels compile none of it.
