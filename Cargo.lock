@@ -264,6 +264,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "clean-slate-names"
+version = "0.0.1"
+
+[[package]]
 name = "clean-slate-native-abi"
 version = "0.0.1"
 dependencies = [
@@ -382,6 +386,7 @@ version = "0.0.1"
 dependencies = [
  "clean-slate-capability",
  "clean-slate-graphics",
+ "clean-slate-names",
  "clean-slate-native-abi",
  "clean-slate-port",
 ]

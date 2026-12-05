@@ -22,6 +22,7 @@ fake = ["dep:clean-slate-port", "clean-slate-port/fake"]
 [dependencies]
 clean-slate-capability = { path = "../capability" }
 clean-slate-graphics = { path = "../graphics" }
+clean-slate-names = { path = "../names" }
 clean-slate-native-abi = { path = "../native-abi" }
 clean-slate-port = { path = "../port", optional = true }
 
