@@ -8,10 +8,18 @@
 //! model legal partial pre-flush persistence, then reboot from the durable
 //! image and assert that recovery exposes exactly the previous generation or
 //! exactly the new one.
+//!
+//! The device is the sector-level fault device (#532). Besides the reboot that
+//! keeps only what was flushed, every fault is also crashed with every subset
+//! and order of the sectors still pending: the new generation must mount
+//! exactly when the superblock write is durable, the previous one otherwise.
 
 use clean_slate_block::fake::FakeBlockDevice;
 use clean_slate_block::fault::{
     FaultAction, FaultController, FaultInjectingBlockDevice, FaultPlan, FaultTrigger,
+};
+use clean_slate_block::fault_device::{
+    subset_plans, CrashStep, FailureRecord, FaultDevice, Patch, SplitMix64,
 };
 use clean_slate_block::{BlockDeviceId, BlockGeometry, BlockIoError, BlockTransportError};
 use clean_slate_store::{ObjectStore, StoreError, SUPERBLOCK_SLOTS};
@@ -110,7 +118,62 @@ fn assert_new_generation(store: &FaultStore) {
     assert_eq!(store.read_object_by_name(BETA_NAME).unwrap(), BETA_BYTES);
 }
 
-/// Commit with `plan` armed, assert the deterministic error, reboot, remount.
+/// Pending-patch counts above `EXHAUSTIVE_PATCH_LIMIT` take this many sampled plans.
+const SAMPLED_PLANS: usize = 64;
+/// Seeds the sampled plans.
+const PLAN_SEED: u64 = 0x5eed;
+
+fn superblock_slots(image: &[u8]) -> &[u8] {
+    &image[..512 * usize::try_from(SUPERBLOCK_SLOTS).unwrap()]
+}
+
+/// Crash `device` every way its pending patches allow: the new generation
+/// must mount exactly when the superblock write is durable. The commit
+/// flushed the payload before it wrote the superblock, so a durable
+/// superblock never names a partial payload.
+fn assert_every_crash_is_previous_or_new(device: &FaultDevice, had_alpha: bool, fault: FaultPlan) {
+    let pending = device.pending();
+    let baseline = build_baseline_image(had_alpha);
+    let superblock_durable =
+        superblock_slots(&device.durable_image()) != superblock_slots(&baseline);
+    let mut rng = SplitMix64(PLAN_SEED);
+    for plan in subset_plans(&pending, SAMPLED_PLANS, &mut rng) {
+        let image = device.crash_image(&plan);
+        let new = superblock_durable || plan_keeps_superblock(&pending, &plan);
+        let record = || FailureRecord::capture(device, PLAN_SEED, &plan);
+        let rebooted = FaultInjectingBlockDevice::new(
+            FakeBlockDevice::from_durable_bytes(geometry(), &image).unwrap(),
+        );
+        let store = ObjectStore::mount(rebooted)
+            .unwrap_or_else(|error| panic!("{fault:?}: mount failed {error:?}: {}", record()));
+        assert_eq!(
+            store.committed_generation(),
+            if new { 2 } else { 1 },
+            "{fault:?}: {}",
+            record()
+        );
+        if new {
+            assert_new_generation(&store);
+        } else {
+            assert_previous_generation(&store, had_alpha);
+        }
+    }
+}
+
+fn plan_keeps_superblock(pending: &[Patch], plan: &[CrashStep]) -> bool {
+    plan.iter().any(
+        |step| matches!(step, CrashStep::Persist(index) if pending[*index].lba < SUPERBLOCK_SLOTS),
+    )
+}
+
+/// The durable image of the baseline: generation 1, as `build_baseline` commits it.
+fn build_baseline_image(include_alpha: bool) -> Vec<u8> {
+    let (store, _) = build_baseline(include_alpha);
+    store.into_inner().durable_bytes()
+}
+
+/// Commit with `plan` armed, assert the deterministic error, crash every way
+/// the pending writes allow, then reboot from the durable image and remount.
 fn commit_under_fault(include_alpha: bool, plan: FaultPlan) -> FaultStore {
     let (mut store, controller) = build_baseline(include_alpha);
     stage_alpha_update(&mut store);
@@ -119,7 +182,9 @@ fn commit_under_fault(include_alpha: bool, plan: FaultPlan) -> FaultStore {
     let result = store.commit();
     assert_eq!(result, Err(fault_error()), "plan {plan:?}");
 
-    let (remounted, _) = reboot_and_mount(&store.into_inner());
+    let device = store.into_inner();
+    assert_every_crash_is_previous_or_new(&device.fault_device(), include_alpha, plan);
+    let (remounted, _) = reboot_and_mount(&device);
     remounted
 }
 
@@ -136,7 +201,9 @@ fn commit_under_fault_with_early_persistence(
     let result = store.commit();
     assert_eq!(result, Err(fault_error()), "plan {plan:?}");
 
-    let (remounted, _) = reboot_and_mount(&store.into_inner());
+    let device = store.into_inner();
+    assert_every_crash_is_previous_or_new(&device.fault_device(), include_alpha, plan);
+    let (remounted, _) = reboot_and_mount(&device);
     remounted
 }
 
@@ -226,8 +293,11 @@ fn recovery_falls_back_to_previous_generation_when_newer_superblock_is_corrupted
     // checksum field of the slot holding generation 2.
     let newer_slot = usize::try_from(2 % SUPERBLOCK_SLOTS).unwrap();
     let block_size = usize::try_from(geometry().logical_block_size()).unwrap();
-    let mut device = store.into_inner();
-    device.durable_bytes_mut()[newer_slot * block_size + SUPERBLOCK_CHECKSUM_OFFSET] ^= 0xff;
+    let mut image = store.into_inner().durable_bytes();
+    image[newer_slot * block_size + SUPERBLOCK_CHECKSUM_OFFSET] ^= 0xff;
+    let device = FaultInjectingBlockDevice::new(
+        FakeBlockDevice::from_durable_bytes(geometry(), &image).unwrap(),
+    );
 
     let (remounted, _) = reboot_and_mount(&device);
     assert_previous_generation(&remounted, true);

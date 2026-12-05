@@ -1,9 +1,29 @@
+//! Counted fault triggers armed after a device has been handed over.
+//!
+//! [`FaultInjectingBlockDevice`] is a thin front for the sector-level
+//! [`FaultDevice`](crate::fault_device::FaultDevice): a [`FaultController`]
+//! arms one write or flush fault by its 1-based count, and a reboot keeps only
+//! what the device persisted. Crash tests that choose what a power loss keeps
+//! use the fault device itself.
+//!
+//! Since it moved onto the fault device (#532) it differs from the wrapper it
+//! replaced in three ways:
+//! - [`FaultInjectingBlockDevice::new`] starts from `inner`'s durable bytes:
+//!   writes `inner` holds that were never flushed are dropped;
+//! - cloning shares one device (and its controller), it no longer copies it;
+//! - [`FaultController::arm`] no longer powers a dead device back on; arming
+//!   one after its power loss panics. Reboot it with
+//!   [`FaultInjectingBlockDevice::rebooted_from_durable`] instead.
+
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
 use crate::fake::{FakeBlockDevice, FakeBlockDeviceError};
-use crate::{BlockDevice, BlockGeometry, BlockIoError, BlockTransportError};
+use crate::fault_device::{
+    power_loss_error, FailedFlush, FailedWrite, FaultDevice, OpRef, PowerLoss,
+};
+use crate::{BlockDevice, BlockGeometry, BlockIoError};
 
 /// When an armed fault fires, counted from the moment the plan is armed
 /// (counts are cumulative over the device's lifetime, not reset by `arm`).
@@ -37,110 +57,103 @@ pub struct FaultPlan {
 /// ownership of the device has moved into the code under test.
 #[derive(Clone, Debug)]
 pub struct FaultController {
-    state: Rc<RefCell<FaultState>>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct FaultState {
-    write_count: u64,
-    flush_count: u64,
-    plan: Option<FaultPlan>,
-    powered_off: bool,
-    early_persist_writes: Vec<u64>,
+    device: FaultDevice,
+    early_persist_writes: Rc<RefCell<Vec<u64>>>,
 }
 
 impl FaultController {
-    fn new() -> Self {
-        Self {
-            state: Rc::new(RefCell::new(FaultState {
-                write_count: 0,
-                flush_count: 0,
-                plan: None,
-                powered_off: false,
-                early_persist_writes: Vec::new(),
-            })),
-        }
-    }
-
+    /// Arm `plan`, replacing any plan that has not fired.
+    ///
+    /// # Panics
+    /// If the device has lost power: reboot it first.
     pub fn arm(&self, plan: FaultPlan) {
-        let mut state = self.state.borrow_mut();
-        state.plan = Some(plan);
-        state.powered_off = false;
+        assert!(
+            !self.device.is_powered_off(),
+            "arm does not power a device back on; reboot it with rebooted_from_durable"
+        );
+        self.device.configure(|config| {
+            config.power_loss = None;
+            config.failed_writes.clear();
+            config.failed_flushes.clear();
+            let (ordinal, at) = match plan.trigger {
+                FaultTrigger::AfterWrite(n) => (ordinal(n), OpRef::Write(ordinal(n))),
+                FaultTrigger::AfterFlush(n) => (ordinal(n), OpRef::Flush(ordinal(n))),
+            };
+            match (plan.action, plan.trigger) {
+                (FaultAction::PowerLoss, _) => {
+                    config.power_loss = Some(PowerLoss {
+                        at,
+                        completes: true,
+                    })
+                }
+                (FaultAction::IoError(error), FaultTrigger::AfterWrite(_)) => {
+                    config.failed_writes.push(FailedWrite {
+                        write: ordinal,
+                        landed: false,
+                        error,
+                    })
+                }
+                (FaultAction::IoError(error), FaultTrigger::AfterFlush(_)) => {
+                    config.failed_flushes.push(FailedFlush {
+                        flush: ordinal,
+                        error,
+                    })
+                }
+            }
+        });
     }
 
+    /// The device's cache writes these 1-based writes back as soon as they
+    /// land, before any flush.
     pub fn set_early_persist_writes(&self, writes: &[u64]) {
-        let mut state = self.state.borrow_mut();
-        state.early_persist_writes.clear();
-        state.early_persist_writes.extend_from_slice(writes);
+        let mut early = self.early_persist_writes.borrow_mut();
+        early.clear();
+        early.extend_from_slice(writes);
     }
 
     pub fn write_count(&self) -> u64 {
-        self.state.borrow().write_count
+        count(self.device.write_count())
     }
 
     pub fn flush_count(&self) -> u64 {
-        self.state.borrow().flush_count
-    }
-
-    fn ensure_online(&self) -> Result<(), BlockIoError> {
-        if self.state.borrow().powered_off {
-            return Err(power_loss_error());
-        }
-        Ok(())
-    }
-
-    fn next_write_plan(&self) -> Result<(u64, bool, Option<FaultAction>), BlockIoError> {
-        let mut state = self.state.borrow_mut();
-        if state.powered_off {
-            return Err(power_loss_error());
-        }
-        state.write_count += 1;
-        let write_count = state.write_count;
-        let persist_early = state.early_persist_writes.contains(&write_count);
-        let Some(plan) = state.plan else {
-            return Ok((write_count, persist_early, None));
-        };
-        if plan.trigger != FaultTrigger::AfterWrite(write_count) {
-            return Ok((write_count, persist_early, None));
-        }
-        state.plan = None;
-        Ok((write_count, persist_early, Some(plan.action)))
-    }
-
-    fn next_flush_plan(&self) -> Result<Option<FaultAction>, BlockIoError> {
-        let mut state = self.state.borrow_mut();
-        if state.powered_off {
-            return Err(power_loss_error());
-        }
-        state.flush_count += 1;
-        let Some(plan) = state.plan else {
-            return Ok(None);
-        };
-        if plan.trigger != FaultTrigger::AfterFlush(state.flush_count) {
-            return Ok(None);
-        }
-        state.plan = None;
-        Ok(Some(plan.action))
-    }
-
-    fn power_off(&self) {
-        self.state.borrow_mut().powered_off = true;
+        count(self.device.flush_count())
     }
 }
 
-/// [`FakeBlockDevice`] wrapper that fails deterministically at counted
-/// write/flush boundaries so host tests can exercise a store's crash model.
+fn ordinal(one_based: u64) -> usize {
+    usize::try_from(one_based.checked_sub(1).expect("fault counts start at 1"))
+        .expect("count fits usize")
+}
+
+fn count(value: usize) -> u64 {
+    u64::try_from(value).expect("count fits u64")
+}
+
+/// Block device that fails deterministically at counted write/flush
+/// boundaries so host tests can exercise a store's crash model.
 #[derive(Clone, Debug)]
 pub struct FaultInjectingBlockDevice {
-    inner: FakeBlockDevice,
+    device: FaultDevice,
     controller: FaultController,
 }
 
 impl FaultInjectingBlockDevice {
+    /// A device whose live and durable images start as `inner`'s durable
+    /// bytes.
     pub fn new(inner: FakeBlockDevice) -> Self {
+        Self::on(FaultDevice::from_image(
+            inner.geometry(),
+            inner.durable_bytes(),
+        ))
+    }
+
+    fn on(device: FaultDevice) -> Self {
         Self {
-            inner,
-            controller: FaultController::new(),
+            controller: FaultController {
+                device: device.clone(),
+                early_persist_writes: Rc::new(RefCell::new(Vec::new())),
+            },
+            device,
         }
     }
 
@@ -148,29 +161,26 @@ impl FaultInjectingBlockDevice {
         self.controller.clone()
     }
 
-    pub fn durable_bytes(&self) -> &[u8] {
-        self.inner.durable_bytes()
+    /// The fault device underneath, to crash it with a plan of one's own.
+    pub fn fault_device(&self) -> FaultDevice {
+        self.device.clone()
     }
 
-    pub fn durable_bytes_mut(&mut self) -> &mut [u8] {
-        self.inner.durable_bytes_mut()
+    pub fn durable_bytes(&self) -> Vec<u8> {
+        self.device.durable_image()
     }
 
     /// Model a reboot: a fresh, powered-on device whose live and durable
     /// images both equal this device's durable bytes. Un-flushed writes and
     /// any armed fault plan are discarded.
     pub fn rebooted_from_durable(&self) -> Result<Self, FakeBlockDeviceError> {
-        Ok(Self::new(self.inner.rebooted()?))
-    }
-
-    pub fn into_inner(self) -> FakeBlockDevice {
-        self.inner
+        Ok(Self::on(self.device.rebooted(&[])))
     }
 }
 
 impl BlockDevice for FaultInjectingBlockDevice {
     fn geometry(&self) -> BlockGeometry {
-        self.inner.geometry()
+        self.device.geometry()
     }
 
     fn read_blocks(
@@ -179,47 +189,28 @@ impl BlockDevice for FaultInjectingBlockDevice {
         blocks: u32,
         buffer: &mut [u8],
     ) -> Result<(), BlockIoError> {
-        self.controller.ensure_online()?;
-        self.inner.read_blocks(lba, blocks, buffer)
+        self.device.read_blocks(lba, blocks, buffer)
     }
 
     fn write_blocks(&mut self, lba: u64, blocks: u32, buffer: &[u8]) -> Result<(), BlockIoError> {
-        let (_, persist_early, action) = self.controller.next_write_plan()?;
-        match action {
-            Some(FaultAction::IoError(error)) => Err(error),
-            Some(FaultAction::PowerLoss) => {
-                self.inner.write_blocks(lba, blocks, buffer)?;
-                if persist_early {
-                    self.inner.persist_blocks(lba, blocks)?;
-                }
-                self.controller.power_off();
-                Err(power_loss_error())
-            }
-            None => {
-                self.inner.write_blocks(lba, blocks, buffer)?;
-                if persist_early {
-                    self.inner.persist_blocks(lba, blocks)?;
-                }
-                Ok(())
-            }
+        let before = self.device.write_count();
+        let result = self.device.write_blocks(lba, blocks, buffer);
+        if self.device.write_count() > before
+            && (result.is_ok() || result == Err(power_loss_error()))
+            && self
+                .controller
+                .early_persist_writes
+                .borrow()
+                .contains(&count(self.device.write_count()))
+        {
+            self.device.write_back(before);
         }
+        result
     }
 
     fn flush(&mut self) -> Result<(), BlockIoError> {
-        match self.controller.next_flush_plan()? {
-            Some(FaultAction::IoError(error)) => Err(error),
-            Some(FaultAction::PowerLoss) => {
-                self.inner.flush()?;
-                self.controller.power_off();
-                Err(power_loss_error())
-            }
-            None => self.inner.flush(),
-        }
+        self.device.flush()
     }
-}
-
-fn power_loss_error() -> BlockIoError {
-    BlockIoError::Transport(BlockTransportError::DeviceFault)
 }
 
 #[cfg(test)]
@@ -227,16 +218,19 @@ mod tests {
     use alloc::vec;
 
     use super::*;
-    use crate::{BlockDeviceId, BlockGeometry};
+    use crate::{BlockDeviceId, BlockGeometry, BlockTransportError};
 
     fn geometry() -> BlockGeometry {
         BlockGeometry::new(BlockDeviceId::new(11), 512, 8, 4, false).unwrap()
     }
 
+    fn device() -> FaultInjectingBlockDevice {
+        FaultInjectingBlockDevice::new(FakeBlockDevice::new(geometry()).unwrap())
+    }
+
     #[test]
     fn power_loss_after_write_keeps_old_durable_bytes() {
-        let inner = FakeBlockDevice::new(geometry()).unwrap();
-        let mut device = FaultInjectingBlockDevice::new(inner);
+        let mut device = device();
         device.controller().arm(FaultPlan {
             trigger: FaultTrigger::AfterWrite(1),
             action: FaultAction::PowerLoss,
@@ -246,12 +240,28 @@ mod tests {
 
         assert_eq!(result, Err(power_loss_error()));
         assert!(device.durable_bytes().iter().all(|byte| *byte == 0));
+        assert!(device.rebooted_from_durable().unwrap().durable_bytes() == device.durable_bytes());
+    }
+
+    #[test]
+    #[should_panic(expected = "does not power a device back on")]
+    fn arming_a_device_after_its_power_loss_fails_loudly() {
+        let mut device = device();
+        let controller = device.controller();
+        controller.arm(FaultPlan {
+            trigger: FaultTrigger::AfterWrite(1),
+            action: FaultAction::PowerLoss,
+        });
+        assert!(device.write_blocks(0, 1, &vec![1; 512]).is_err());
+        controller.arm(FaultPlan {
+            trigger: FaultTrigger::AfterWrite(2),
+            action: FaultAction::PowerLoss,
+        });
     }
 
     #[test]
     fn configured_write_can_persist_before_flush() {
-        let inner = FakeBlockDevice::new(geometry()).unwrap();
-        let mut device = FaultInjectingBlockDevice::new(inner);
+        let mut device = device();
         device.controller().set_early_persist_writes(&[1]);
 
         device.write_blocks(0, 1, &vec![0x33; 512]).unwrap();
@@ -262,8 +272,7 @@ mod tests {
 
     #[test]
     fn failed_flush_does_not_make_new_bytes_durable() {
-        let inner = FakeBlockDevice::new(geometry()).unwrap();
-        let mut device = FaultInjectingBlockDevice::new(inner);
+        let mut device = device();
         device.write_blocks(0, 1, &vec![0xaa; 512]).unwrap();
         device.controller().arm(FaultPlan {
             trigger: FaultTrigger::AfterFlush(1),
@@ -274,5 +283,31 @@ mod tests {
 
         assert_eq!(result, Err(power_loss_error()));
         assert!(device.durable_bytes().iter().all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn power_loss_on_a_flush_completes_it_and_an_io_error_on_a_write_changes_nothing() {
+        let reset = BlockIoError::Transport(BlockTransportError::ResetRequired);
+        let mut device = device();
+        let controller = device.controller();
+        controller.arm(FaultPlan {
+            trigger: FaultTrigger::AfterWrite(1),
+            action: FaultAction::IoError(reset),
+        });
+        assert_eq!(device.write_blocks(0, 1, &vec![0x11; 512]), Err(reset));
+        let mut read = vec![0xff; 512];
+        device.read_blocks(0, 1, &mut read).unwrap();
+        assert_eq!(read, vec![0; 512]);
+
+        device.write_blocks(1, 1, &vec![0x22; 512]).unwrap();
+        controller.arm(FaultPlan {
+            trigger: FaultTrigger::AfterFlush(1),
+            action: FaultAction::PowerLoss,
+        });
+        assert_eq!(device.flush(), Err(power_loss_error()));
+        assert_eq!(device.flush(), Err(power_loss_error()));
+        assert_eq!((controller.write_count(), controller.flush_count()), (2, 1));
+        assert!(device.durable_bytes()[..512].iter().all(|byte| *byte == 0));
+        assert_eq!(&device.durable_bytes()[512..1024], &vec![0x22; 512]);
     }
 }

@@ -5,8 +5,8 @@
 //! These tests record the block operations a commit issues and require:
 //! every payload write, then a flush, then the superblock write, then a flush.
 
-use clean_slate_block::fake::FakeBlockDevice;
-use clean_slate_block::{BlockDevice, BlockDeviceId, BlockGeometry, BlockIoError};
+use clean_slate_block::fault_device::{FaultConfig, FaultDevice, OpKind, OpOutcome};
+use clean_slate_block::{BlockDeviceId, BlockGeometry};
 use clean_slate_store::{ObjectStore, SUPERBLOCK_SLOTS};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,63 +15,46 @@ enum BlockOp {
     Flush,
 }
 
-/// [`FakeBlockDevice`] that records every write and flush it is given.
-struct RecordingBlockDevice {
-    inner: FakeBlockDevice,
-    ops: Vec<BlockOp>,
-}
-
-impl BlockDevice for RecordingBlockDevice {
-    fn geometry(&self) -> BlockGeometry {
-        self.inner.geometry()
-    }
-
-    fn read_blocks(
-        &mut self,
-        lba: u64,
-        blocks: u32,
-        buffer: &mut [u8],
-    ) -> Result<(), BlockIoError> {
-        self.inner.read_blocks(lba, blocks, buffer)
-    }
-
-    fn write_blocks(&mut self, lba: u64, blocks: u32, buffer: &[u8]) -> Result<(), BlockIoError> {
-        self.ops.push(BlockOp::Write { lba, blocks });
-        self.inner.write_blocks(lba, blocks, buffer)
-    }
-
-    fn flush(&mut self) -> Result<(), BlockIoError> {
-        self.ops.push(BlockOp::Flush);
-        self.inner.flush()
-    }
-}
-
 /// Single-block transfers split each multi-block payload into several writes.
 fn geometry() -> BlockGeometry {
     BlockGeometry::new(BlockDeviceId::new(41), 512, 32, 1, false).unwrap()
 }
 
+/// The block operations `device` was given, from its op log.
+fn ops(device: &FaultDevice) -> Vec<BlockOp> {
+    device
+        .log()
+        .into_iter()
+        .map(|op| {
+            assert_eq!(op.outcome, OpOutcome::Completed);
+            match op.kind {
+                OpKind::Write { lba, data, .. } => BlockOp::Write {
+                    lba,
+                    blocks: u32::try_from(data.len() / 512).unwrap(),
+                },
+                OpKind::Flush => BlockOp::Flush,
+            }
+        })
+        .collect()
+}
+
 /// Ops issued by commit number `generation` of `alpha` (1300 bytes, three
 /// blocks) and `beta` (one block), after `generation - 1` earlier commits.
 fn record_commit(generation: u64) -> Vec<BlockOp> {
-    let device = RecordingBlockDevice {
-        inner: FakeBlockDevice::new(geometry()).unwrap(),
-        ops: Vec::new(),
-    };
-    let mut store = ObjectStore::format(device).unwrap();
+    let mut store =
+        ObjectStore::format(FaultDevice::new(geometry(), FaultConfig::default())).unwrap();
     store.write_object(1, "alpha", &[0x11; 1300]).unwrap();
     store.write_object(2, "beta", b"beta-stable").unwrap();
     for _ in 1..generation {
         store.commit().unwrap();
     }
-    let mut device = store.into_inner();
-    device.ops.clear();
-    let mut store = ObjectStore::mount(device).unwrap();
+    let device = FaultDevice::from_image(geometry(), &store.into_inner().durable_image());
+    let mut store = ObjectStore::mount(device.clone()).unwrap();
     store.write_object(1, "alpha", &[0x22; 1300]).unwrap();
     store.write_object(2, "beta", b"beta-stable").unwrap();
     store.commit().unwrap();
     assert_eq!(store.committed_generation(), generation);
-    store.into_inner().ops
+    ops(&device)
 }
 
 #[test]
