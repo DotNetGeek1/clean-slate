@@ -968,6 +968,20 @@ impl Lane {
         Ok(())
     }
 
+    /// Where the compositor put the boot terminal's window. Its launch line is before the
+    /// output the boot step has already read, so this reads the whole transcript of this boot.
+    fn boot_terminal_window(&mut self, step: &str, terminal_pid: u64) -> Result<Point, XtaskError> {
+        let mark = self.session.offset();
+        self.session.mark_at(0);
+        let found = self.session.wait(step, STEP_TIMEOUT, &mut |transcript| {
+            terminal_window(this_boot(transcript), terminal_pid).ok_or_else(|| {
+                format!("the compositor logged no window of the terminal pid={terminal_pid}")
+            })
+        });
+        self.session.mark_at(mark);
+        found
+    }
+
     /// Where the compositor put the window of the terminal relaunched as `terminal_pid` after
     /// `step`'s fault, read from the output since the fault.
     fn terminal_window(&mut self, step: &str, terminal_pid: u64) -> Result<Point, XtaskError> {
@@ -1154,7 +1168,7 @@ fn run_on(disk: &std::path::Path, fixture_port: u16) -> Result<(), XtaskError> {
     // playground's window, which init's settled line does not wait for, must be up first so it
     // cannot map over the click later.
     wait_boot_windows(&mut lane.session, "STT ")?;
-    let mut origin = lane.terminal_window("boot terminal window", rows.terminal_pid)?;
+    let mut origin = lane.boot_terminal_window("boot terminal window", rows.terminal_pid)?;
     lane.type_in_terminal(origin, rows.shell_pid, "typing")?;
 
     println!("\n[STT ] step: serial shell");

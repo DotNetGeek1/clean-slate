@@ -92,7 +92,7 @@ fn run(log: &Log, boot: &DesktopLaunchPage, session: &mut Session) -> End {
     // #573, #622: a save's temporary file a crash left behind, or a file of its name, is kept.
     if let Ok(Some(name)) = store.recover_leftover() {
         let mut line = clean_slate_documents::text::Text::<64>::new();
-        let _ = write!(line, "[DOC ] leftover save kept as {name}\n");
+        let _ = writeln!(line, "[DOC ] leftover save kept as {name}");
         log.line(line.as_str());
     }
     session.app_mut().refresh(&mut store);
