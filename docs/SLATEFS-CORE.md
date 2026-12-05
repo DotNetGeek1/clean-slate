@@ -258,6 +258,15 @@ FS1b clarifications, 2026-12-05 (format choices the text left open, fixed by the
 3. Tree 1's owner is a nonzero dataset ID; trees 2–5 have owner 0.
 4. A null PageRef is allowed only as the head of an empty deferred-free list and as a list node's `next` terminator.
 
+FS1c clarifications, 2026-12-05 (allocator choices the text left open, fixed by the #538 planner; for review):
+
+1. Free-tree records: key tag 0x01 then big-endian first page (9 bytes); value schema version 1 then little-endian page count (9 bytes). Ranges are nonempty, inside `[2, page_count)`, and never touch.
+2. Every node of R(N) is born in generation N; a reader refuses any other, a revisited node (cycle), overlapping ranges anywhere in the list, and a node page the list itself retires.
+3. A page taken and released within one transaction never reached a root: it is free again in F(N+1), not retired. Only unused pool pages and pages of generation N or older go to R(N+1). The pool takes fresh pages from F(N) only.
+4. Budgets: a transaction allocates at most 64 payload pages and frees at most 64 older payload pages (an overwrite of a page counts once on each side); "256 new metadata pages" counts the new data/security/directory nodes still in use plus the whole pool (free-tree and list nodes included), so a transaction may hold at most 240 such nodes before planning. Payload allocation is refused (`NoSpace`) when it would leave fewer than 64 pages of F(N) for the transaction; metadata may use those 64.
+5. Counters: free = pages in F, retired = pages in R, used = page count − 2 − free − retired (it includes the free tree's and the list's own nodes), reserve = min(free, 64).
+6. The host scrub reads directory values as version, data-tree root PageRef, root object ID, hook, and extent values as version, extent ID, physical page, page count u32, birth generation, CRC u32 (section 4 field order, version byte first); every other data-tree tag but 0x02 and 0x03 is refused.
+
 ## References
 
 - [Original vision](SLATEFS.md) and [review baseline #528](https://github.com/DotNetGeek1/clean-slate/pull/528).

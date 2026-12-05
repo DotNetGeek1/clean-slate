@@ -1,0 +1,1731 @@
+//! SlateFS FS1c (#538): the free-extent tree, the deferred-free list, the generation rule,
+//! the five-step transaction planner, its budgets and counters, and the host scrub.
+//! `docs/SLATEFS-CORE.md` section 6 (up to "Commit and mount") is the contract.
+//!
+//! The tests stand in for the commit protocol (#541): a transaction's pages are published
+//! by writing the staged pages, and the "selector" is the set of roots the test keeps.
+//! After every commit the scrub must find each page exactly once (reachable, free or
+//! retired), the counters must agree with it, and the two previous generations must still
+//! read back intact: the newest because a commit never writes over a reachable page, the
+//! one before because the generation rule keeps R(N) out of N + 1's allocations.
+//!
+//! `SLATEFS_ALLOC_SCALE=<n>` multiplies the random workload's seeds and commits.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use clean_slate_block::fake::FakeBlockDevice;
+use clean_slate_block::{BlockDeviceId, BlockGeometry};
+use clean_slate_store::slatefs::{
+    decode_node, encode_deferred_list, encode_node, free_range_key, free_range_value,
+    free_tree_identity, genesis_free_root, read_deferred_list, read_free_tree, scrub,
+    AllocatorState, BTree, ChildEntry, CommitPlan, Corruption, FreeRange, NodeBody,
+    NodeExpectation, PageAllocator, PageIo, PageRanges, PageRef, PageStore, Record, ScrubReport,
+    SlateError, SpaceTransaction, StagedStore, TreeId, TreeIdentity, VolumeRoots,
+    DEFERRED_RANGES_PER_NODE, EMERGENCY_HEADROOM_PAGES, INITIAL_POOL_PAGES, MAX_METADATA_PAGES,
+    MAX_PAYLOAD_PAGES, PAGE_SIZE,
+};
+
+const DATASET: u64 = 1;
+
+// ---------------------------------------------------------------------------------------
+// Test support.
+// ---------------------------------------------------------------------------------------
+
+/// xorshift64*: deterministic and seedable.
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+    }
+
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn below(&mut self, bound: u64) -> u64 {
+        self.next() % bound
+    }
+}
+
+fn scale() -> u64 {
+    std::env::var("SLATEFS_ALLOC_SCALE")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(1)
+        .max(1)
+}
+
+/// The device: page I/O over a fake block device, counting every page write that reaches
+/// it, so a test can prove a failed transaction wrote nothing.
+struct Device {
+    io: PageIo<FakeBlockDevice>,
+    writes: usize,
+}
+
+impl Device {
+    fn new(pages: u64) -> Self {
+        let geometry =
+            BlockGeometry::new(BlockDeviceId::new(538), 512, pages * 8, 64, false).unwrap();
+        Self {
+            io: PageIo::new(FakeBlockDevice::new(geometry).unwrap(), pages).unwrap(),
+            writes: 0,
+        }
+    }
+
+    fn read(&mut self, page: u64) -> Vec<u8> {
+        let mut bytes = vec![0u8; PAGE_SIZE];
+        self.io.read_page(page, &mut bytes).unwrap();
+        bytes
+    }
+}
+
+impl PageStore for Device {
+    fn read_page(&mut self, page: u64, buffer: &mut [u8]) -> Result<(), SlateError> {
+        self.io.read_page(page, buffer)
+    }
+
+    fn write_page(&mut self, page: u64, buffer: &[u8]) -> Result<(), SlateError> {
+        self.writes += 1;
+        self.io.write_page(page, buffer)
+    }
+}
+
+fn directory_identity() -> TreeIdentity {
+    TreeIdentity::new(TreeId::DatasetDirectory, 0).unwrap()
+}
+
+fn security_identity() -> TreeIdentity {
+    TreeIdentity::new(TreeId::Security, 0).unwrap()
+}
+
+fn data_identity() -> TreeIdentity {
+    TreeIdentity::new(TreeId::DatasetData, DATASET).unwrap()
+}
+
+/// Directory record (section 4): tag 0x01 + dataset; version, root, root object, hook.
+fn directory_key(dataset: u64) -> Vec<u8> {
+    let mut key = vec![0x01];
+    key.extend_from_slice(&dataset.to_be_bytes());
+    key
+}
+
+fn directory_value(root: PageRef) -> Vec<u8> {
+    let mut value = vec![1];
+    value.extend_from_slice(&root.encode());
+    value.extend_from_slice(&0u64.to_le_bytes());
+    value.extend_from_slice(&0u64.to_le_bytes());
+    value
+}
+
+/// Extent record (section 4): tag 0x04 + object + logical page; version, extent ID,
+/// physical page, page count u32, birth generation, payload CRC.
+fn extent_key(object: u64, index: u64) -> Vec<u8> {
+    let mut key = vec![0x04];
+    key.extend_from_slice(&object.to_be_bytes());
+    key.extend_from_slice(&index.to_be_bytes());
+    key
+}
+
+fn extent_value(extent: u64, page: u64, generation: u64) -> Vec<u8> {
+    let mut value = vec![1];
+    value.extend_from_slice(&extent.to_le_bytes());
+    value.extend_from_slice(&page.to_le_bytes());
+    value.extend_from_slice(&1u32.to_le_bytes());
+    value.extend_from_slice(&generation.to_le_bytes());
+    value.extend_from_slice(&0u32.to_le_bytes());
+    value
+}
+
+fn extent_page(value: &[u8]) -> u64 {
+    u64::from_le_bytes(value[9..17].try_into().unwrap())
+}
+
+fn security_key(key: u64) -> Vec<u8> {
+    let mut out = vec![0x07];
+    out.extend_from_slice(&key.to_be_bytes());
+    out
+}
+
+/// A payload page stamped with its extent and page, so a stray write over it shows.
+fn payload(stamp: u64, page: u64) -> Vec<u8> {
+    let mut bytes = vec![stamp as u8; PAGE_SIZE];
+    bytes[..8].copy_from_slice(&stamp.to_le_bytes());
+    bytes[8..16].copy_from_slice(&page.to_le_bytes());
+    bytes
+}
+
+/// A stamp that marks a planted record whose page holds no known payload.
+const UNKNOWN_STAMP: u64 = u64::MAX;
+
+/// One published generation: what a selector would name, and the model of its contents.
+#[derive(Clone, Debug)]
+struct Generation {
+    state: AllocatorState,
+    directory: PageRef,
+    security: PageRef,
+    data: Option<PageRef>,
+    /// (object, logical page) -> (physical page, stamp).
+    extents: BTreeMap<(u64, u64), (u64, u64)>,
+    /// security key -> value length.
+    secure: BTreeMap<u64, usize>,
+}
+
+impl Generation {
+    fn roots(&self) -> VolumeRoots {
+        VolumeRoots {
+            page_count: self.state.page_count(),
+            generation: self.state.generation(),
+            directory: self.directory,
+            security: self.security,
+            free: self.state.free_root(),
+            deferred: self.state.deferred_head(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Op {
+    Write {
+        object: u64,
+        index: u64,
+    },
+    Delete {
+        object: u64,
+        index: u64,
+    },
+    Secure {
+        key: u64,
+        len: usize,
+    },
+    Unsecure {
+        key: u64,
+    },
+    /// Planted fault: a payload page allocated and written but referenced by nothing.
+    Leak,
+    /// Planted fault: an extent record naming `page` without allocating it.
+    Alias {
+        object: u64,
+        index: u64,
+        page: u64,
+    },
+    /// Planted fault: the payload page of a live extent freed while the extent stays.
+    RetireLive {
+        object: u64,
+        index: u64,
+    },
+}
+
+/// A volume and its last three published generations (newest last).
+struct Volume {
+    device: Device,
+    history: VecDeque<Generation>,
+    next_stamp: u64,
+}
+
+impl Volume {
+    /// Formats `pages` pages as genesis would (roots at pages 2, 3 and 4), then creates the
+    /// dataset in generation 1.
+    fn new(pages: u64) -> Self {
+        let mut device = Device::new(pages);
+        let (bytes, directory) = encode_node(
+            TreeId::DatasetDirectory,
+            0,
+            2,
+            0,
+            0,
+            &NodeBody::Leaf(Vec::new()),
+        )
+        .unwrap();
+        device.write_page(2, &bytes).unwrap();
+        let (bytes, security) =
+            encode_node(TreeId::Security, 0, 3, 0, 0, &NodeBody::Leaf(Vec::new())).unwrap();
+        device.write_page(3, &bytes).unwrap();
+        let (bytes, free) = genesis_free_root(pages).unwrap();
+        device.write_page(4, &bytes).unwrap();
+        let state = AllocatorState::open(&mut device, pages, 0, free, PageRef::NULL).unwrap();
+        let counters = state.counters();
+        assert_eq!(
+            (counters.free, counters.retired, counters.used),
+            (pages - 5, 0, 3)
+        );
+        let mut volume = Self {
+            device,
+            history: VecDeque::from([Generation {
+                state,
+                directory,
+                security,
+                data: None,
+                extents: BTreeMap::new(),
+                secure: BTreeMap::new(),
+            }]),
+            next_stamp: 1,
+        };
+        volume.check();
+        volume.commit(&[]).unwrap();
+        volume.check();
+        volume
+    }
+
+    fn current(&self) -> &Generation {
+        self.history.back().unwrap()
+    }
+
+    /// Commits `ops` as one transaction. A failed transaction must not have written a page.
+    fn commit(&mut self, ops: &[Op]) -> Result<CommitPlan, SlateError> {
+        let writes = self.device.writes;
+        let result = self.try_commit(ops);
+        if result.is_err() {
+            assert_eq!(
+                self.device.writes, writes,
+                "a failed transaction wrote to the device"
+            );
+        }
+        result
+    }
+
+    fn try_commit(&mut self, ops: &[Op]) -> Result<CommitPlan, SlateError> {
+        let current = self.current().clone();
+        let pages = current.state.page_count();
+        // R(N), read independently of the planner.
+        let released = read_deferred_list(
+            &mut self.device,
+            current.state.deferred_head(),
+            current.state.generation(),
+            pages,
+        )?;
+        let mut staged = StagedStore::new(&mut self.device);
+        let mut tx = SpaceTransaction::begin(&mut staged, &current.state)?;
+        let generation = tx.generation();
+        let mut directory = BTree::open(directory_identity(), current.directory)?;
+        let mut security = BTree::open(security_identity(), current.security)?;
+        let mut data = match current.data {
+            Some(root) => BTree::open(data_identity(), root)?,
+            None => BTree::create(&mut staged, &mut tx, data_identity(), generation)?,
+        };
+        let mut extents = current.extents.clone();
+        let mut secure = current.secure.clone();
+        for op in ops {
+            match *op {
+                Op::Write { object, index } => {
+                    let page = tx.allocate_payload_page()?;
+                    let stamp = self.next_stamp;
+                    self.next_stamp += 1;
+                    staged.write_page(page, &payload(stamp, page))?;
+                    let old = data.insert(
+                        &mut staged,
+                        &mut tx,
+                        generation,
+                        &extent_key(object, index),
+                        &extent_value(stamp, page, generation),
+                    )?;
+                    if let Some(old) = old {
+                        tx.free_payload_page(extent_page(&old))?;
+                    }
+                    extents.insert((object, index), (page, stamp));
+                }
+                Op::Delete { object, index } => {
+                    let key = extent_key(object, index);
+                    if let Some(old) = data.remove(&mut staged, &mut tx, generation, &key)? {
+                        tx.free_payload_page(extent_page(&old))?;
+                        extents.remove(&(object, index));
+                    }
+                }
+                Op::Secure { key, len } => {
+                    security.insert(
+                        &mut staged,
+                        &mut tx,
+                        generation,
+                        &security_key(key),
+                        &vec![key as u8; len],
+                    )?;
+                    secure.insert(key, len);
+                }
+                Op::Unsecure { key } => {
+                    security.remove(&mut staged, &mut tx, generation, &security_key(key))?;
+                    secure.remove(&key);
+                }
+                Op::Leak => {
+                    let page = tx.allocate_payload_page()?;
+                    staged.write_page(page, &payload(0, page))?;
+                }
+                Op::Alias {
+                    object,
+                    index,
+                    page,
+                } => {
+                    data.insert(
+                        &mut staged,
+                        &mut tx,
+                        generation,
+                        &extent_key(object, index),
+                        &extent_value(0, page, generation),
+                    )?;
+                    extents.insert((object, index), (page, UNKNOWN_STAMP));
+                }
+                Op::RetireLive { object, index } => {
+                    tx.free_payload_page(extents[&(object, index)].0)?;
+                }
+            }
+        }
+        directory.insert(
+            &mut staged,
+            &mut tx,
+            generation,
+            &directory_key(DATASET),
+            &directory_value(data.root()),
+        )?;
+        let plan = tx.plan(&mut staged)?;
+
+        // The generation rule, from R(N) as read above: nothing it holds is reused in N + 1,
+        // all of it is free in F(N + 1), and R(N)'s own nodes retire into R(N + 1).
+        for range in released.ranges.ranges() {
+            assert!(!plan.allocated.overlaps(range.start, range.count).unwrap());
+            assert!(!plan.retired.overlaps(range.start, range.count).unwrap());
+        }
+        assert_eq!(plan.released, released.ranges);
+        for node in &released.nodes {
+            assert!(
+                plan.retired.contains(node.page),
+                "old list page not retired"
+            );
+        }
+        // No recursion: the free tree and the list are built from the pool alone, and the
+        // pool holds nothing else that was allocated.
+        assert_subset(&plan.free_tree_pages, &plan.pool);
+        assert_subset(&plan.list_pages, &plan.pool);
+        assert!(plan.pool.pages() >= INITIAL_POOL_PAGES);
+
+        // Every page this generation holds is staged (every payload page here is written),
+        // and nothing else is.
+        let written = staged.publish()?;
+        assert_eq!(written as u64, plan.allocated.pages());
+        self.history.push_back(Generation {
+            state: plan.state,
+            directory: directory.root(),
+            security: security.root(),
+            data: Some(data.root()),
+            extents,
+            secure,
+        });
+        if self.history.len() > 3 {
+            self.history.pop_front();
+        }
+        Ok(plan)
+    }
+
+    /// The scrub of the newest generation is clean and agrees with the counters, and the
+    /// newest three generations read back intact.
+    /// Scrubs the newest generation.
+    fn scrub(&mut self) -> ScrubReport {
+        let roots = self.current().roots();
+        scrub(&mut self.device, &roots).unwrap()
+    }
+
+    fn check(&mut self) {
+        let current = self.current().clone();
+        let report = self.scrub();
+        assert!(
+            report.is_clean(),
+            "generation {}: leaked {:?}, doubly claimed {:?}",
+            current.state.generation(),
+            report.leaked,
+            report.doubly_claimed
+        );
+        assert!(report.matches(&current.state.counters()));
+        let counters = current.state.counters();
+        assert_eq!(
+            counters.free + counters.retired + counters.used + 2,
+            counters.page_count
+        );
+        assert_eq!(
+            counters.reserve,
+            counters.free.min(EMERGENCY_HEADROOM_PAGES)
+        );
+        for generation in self.history.clone() {
+            verify_generation(&mut self.device, &generation).unwrap();
+        }
+    }
+}
+
+fn assert_subset(inner: &PageRanges, outer: &PageRanges) {
+    for range in inner.ranges() {
+        let inside: u64 = outer
+            .intersection(range.start, range.count)
+            .unwrap()
+            .iter()
+            .map(|piece| piece.count)
+            .sum();
+        assert_eq!(inside, range.count, "{range:?} is not inside {outer:?}");
+    }
+}
+
+/// Reads every tree, the free tree and the list of `generation`, and every payload page
+/// its model names; says what is damaged.
+fn verify_generation(device: &mut Device, generation: &Generation) -> Result<(), String> {
+    let pages = generation.state.page_count();
+    let at = generation.state.generation();
+    let fail = |what: &str, error: SlateError| format!("generation {at}: {what}: {error:?}");
+    BTree::open(directory_identity(), generation.directory)
+        .and_then(|tree| tree.verify(device))
+        .map_err(|error| fail("directory", error))?;
+    let security = BTree::open(security_identity(), generation.security).unwrap();
+    let records = security
+        .verify(device)
+        .and_then(|_| security.page_after(device, None, usize::MAX))
+        .map_err(|error| fail("security", error))?;
+    if records.len() != generation.secure.len() {
+        return Err(format!("generation {at}: security records differ"));
+    }
+    read_free_tree(device, generation.state.free_root(), pages)
+        .map_err(|error| fail("free tree", error))?;
+    read_deferred_list(device, generation.state.deferred_head(), at, pages)
+        .map_err(|error| fail("deferred list", error))?;
+    let Some(root) = generation.data else {
+        return Ok(());
+    };
+    let data = BTree::open(data_identity(), root).unwrap();
+    let records = data
+        .verify(device)
+        .and_then(|_| data.page_after(device, None, usize::MAX))
+        .map_err(|error| fail("data", error))?;
+    if records.len() != generation.extents.len() {
+        return Err(format!("generation {at}: extent records differ"));
+    }
+    for ((object, index), (page, stamp)) in &generation.extents {
+        let value = data
+            .get(device, &extent_key(*object, *index))
+            .map_err(|error| fail("extent", error))?;
+        if value.map(|value| extent_page(&value)) != Some(*page) {
+            return Err(format!("generation {at}: extent ({object}, {index}) moved"));
+        }
+        if *stamp != UNKNOWN_STAMP && device.read(*page) != payload(*stamp, *page) {
+            return Err(format!(
+                "generation {at}: payload page {page} was overwritten"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn ranges(list: &[(u64, u64)]) -> PageRanges {
+    let mut set = PageRanges::new();
+    for (start, count) in list {
+        set.insert(*start, *count).unwrap();
+    }
+    set
+}
+
+fn free_leaf(page: u64, generation: u64, list: &[(u64, u64)]) -> (Vec<u8>, PageRef) {
+    free_leaf_raw(
+        page,
+        generation,
+        list.iter()
+            .map(|(start, count)| Record {
+                key: free_range_key(*start).to_vec(),
+                value: free_range_value(*count).to_vec(),
+            })
+            .collect(),
+    )
+}
+
+fn free_leaf_raw(page: u64, generation: u64, records: Vec<Record>) -> (Vec<u8>, PageRef) {
+    encode_node(
+        TreeId::Free,
+        0,
+        page,
+        generation,
+        0,
+        &NodeBody::Leaf(records),
+    )
+    .unwrap()
+}
+
+fn list_node(page: u64, generation: u64, list: &[(u64, u64)], next: PageRef) -> (Vec<u8>, PageRef) {
+    encode_node(
+        TreeId::Retirement,
+        0,
+        page,
+        generation,
+        0,
+        &NodeBody::DeferredFree {
+            ranges: list
+                .iter()
+                .map(|(start, count)| FreeRange {
+                    start: *start,
+                    count: *count,
+                })
+                .collect(),
+            next,
+        },
+    )
+    .unwrap()
+}
+
+fn corrupt(reason: Corruption) -> SlateError {
+    SlateError::Corrupt(reason)
+}
+
+// ---------------------------------------------------------------------------------------
+// Page-range sets and the tree's floor search.
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn page_ranges_match_a_set_model_and_stay_merged() {
+    let mut rng = Rng::new(538);
+    let mut set = PageRanges::new();
+    let mut model = BTreeSet::new();
+    for _ in 0..4000 {
+        let start = 2 + rng.below(300);
+        let count = 1 + rng.below(6);
+        let pages: Vec<u64> = (start..start + count).collect();
+        let present = pages.iter().filter(|page| model.contains(*page)).count();
+        match rng.below(4) {
+            0 | 1 => {
+                let result = set.insert(start, count);
+                if present == 0 {
+                    result.unwrap();
+                    model.extend(pages);
+                } else {
+                    assert_eq!(result, Err(corrupt(Corruption::OverlappingFreeRanges)));
+                }
+            }
+            2 => {
+                let result = set.remove(start, count);
+                if present == pages.len() {
+                    result.unwrap();
+                    for page in pages {
+                        model.remove(&page);
+                    }
+                } else {
+                    assert_eq!(result, Err(corrupt(Corruption::BadFreeRange)));
+                }
+            }
+            _ => {
+                set.union(start, count).unwrap();
+                model.extend(pages);
+            }
+        }
+        assert_eq!(set.pages(), model.len() as u64);
+        assert_eq!(set.iter_pages().collect::<BTreeSet<_>>(), model);
+        let all: Vec<FreeRange> = set.ranges().collect();
+        for pair in all.windows(2) {
+            assert!(pair[0].start + pair[0].count < pair[1].start, "{all:?}");
+        }
+        let probe = 2 + rng.below(310);
+        assert_eq!(set.contains(probe), model.contains(&probe));
+    }
+    assert_eq!(set.insert(5, 0), Err(corrupt(Corruption::BadFreeRange)));
+    assert_eq!(
+        set.insert(u64::MAX, 2),
+        Err(corrupt(Corruption::BadFreeRange))
+    );
+}
+
+#[test]
+fn floor_finds_the_greatest_key_at_or_below() {
+    let mut device = Device::new(1024);
+    let mut allocator = BumpAllocator::new(100, 1000);
+    let identity = free_tree_identity().unwrap();
+    let mut tree = BTree::create(&mut device, &mut allocator, identity, 1).unwrap();
+    assert_eq!(tree.floor(&mut device, &free_range_key(50)).unwrap(), None);
+    for start in (10..3000).step_by(4) {
+        tree.insert(
+            &mut device,
+            &mut allocator,
+            1,
+            &free_range_key(start),
+            &free_range_value(1),
+        )
+        .unwrap();
+    }
+    assert!(tree.verify(&mut device).unwrap().height >= 2);
+    let floor = |device: &mut Device, page: u64| {
+        tree.floor(device, &free_range_key(page))
+            .unwrap()
+            .map(|record| u64::from_be_bytes(record.key[1..].try_into().unwrap()))
+    };
+    assert_eq!(floor(&mut device, 9), None);
+    assert_eq!(floor(&mut device, 10), Some(10));
+    assert_eq!(floor(&mut device, 13), Some(10));
+    assert_eq!(floor(&mut device, 14), Some(14));
+    for page in [1000, 1001, 2345, 2998, 5000] {
+        assert_eq!(
+            floor(&mut device, page),
+            Some(10 + (page.min(2998) - 10) / 4 * 4)
+        );
+    }
+}
+
+/// Hands out pages from a fixed area, reusing retired ones at once (no crash model).
+struct BumpAllocator {
+    next: u64,
+    limit: u64,
+    free: Vec<u64>,
+}
+
+impl BumpAllocator {
+    fn new(first: u64, limit: u64) -> Self {
+        Self {
+            next: first,
+            limit,
+            free: Vec::new(),
+        }
+    }
+}
+
+impl PageAllocator for BumpAllocator {
+    fn allocate_page(&mut self) -> Result<u64, SlateError> {
+        if let Some(page) = self.free.pop() {
+            return Ok(page);
+        }
+        if self.next >= self.limit {
+            return Err(SlateError::NoSpace);
+        }
+        self.next += 1;
+        Ok(self.next - 1)
+    }
+
+    fn retire_pages(&mut self, pages: &[PageRef]) -> Result<(), SlateError> {
+        self.free.extend(pages.iter().map(|at| at.page));
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// The free-extent tree and the deferred-free list on disk.
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn genesis_free_root_holds_everything_after_the_format_pages() {
+    let (bytes, at) = genesis_free_root(1000).unwrap();
+    assert_eq!((at.page, at.generation), (4, 0));
+    let node = decode_node(
+        &bytes,
+        at,
+        &NodeExpectation {
+            tree: TreeId::Free,
+            owner: 0,
+            level: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        node.body,
+        NodeBody::Leaf(vec![Record {
+            key: vec![0x01, 0, 0, 0, 0, 0, 0, 0, 5],
+            value: vec![1, 0xE3, 0x03, 0, 0, 0, 0, 0, 0],
+        }])
+    );
+    assert!(genesis_free_root(255).is_err());
+}
+
+#[test]
+fn free_tree_reads_refuse_unmerged_overlapping_or_misplaced_ranges() {
+    let pages = 512;
+    let mut device = Device::new(pages);
+    let read = |device: &mut Device, list: &[(u64, u64)]| {
+        let (bytes, at) = free_leaf(4, 1, list);
+        device.write_page(4, &bytes).unwrap();
+        read_free_tree(device, at, pages).map(|contents| contents.ranges)
+    };
+    assert_eq!(
+        read(&mut device, &[(10, 2), (20, 5)]).unwrap(),
+        ranges(&[(10, 2), (20, 5)])
+    );
+    assert_eq!(
+        read(&mut device, &[(10, 2), (12, 1)]),
+        Err(corrupt(Corruption::UnmergedFreeRanges))
+    );
+    assert_eq!(
+        read(&mut device, &[(10, 5), (12, 1)]),
+        Err(corrupt(Corruption::OverlappingFreeRanges))
+    );
+    assert_eq!(
+        read(&mut device, &[(1, 3)]),
+        Err(corrupt(Corruption::BadFreeRange))
+    );
+    assert_eq!(
+        read(&mut device, &[(10, 0)]),
+        Err(corrupt(Corruption::BadFreeRange))
+    );
+    assert_eq!(
+        read(&mut device, &[(pages - 2, 3)]),
+        Err(corrupt(Corruption::BadFreeRange))
+    );
+    assert_eq!(
+        read(&mut device, &[(10, u64::MAX)]),
+        Err(corrupt(Corruption::BadFreeRange))
+    );
+    for (key, value) in [
+        (
+            vec![0x02, 0, 0, 0, 0, 0, 0, 0, 10],
+            free_range_value(1).to_vec(),
+        ),
+        (free_range_key(10).to_vec(), vec![2, 1, 0, 0, 0, 0, 0, 0, 0]),
+        (free_range_key(10).to_vec(), vec![1, 1, 0, 0, 0, 0, 0, 0]),
+        (
+            free_range_key(10)[..8].to_vec(),
+            free_range_value(1).to_vec(),
+        ),
+    ] {
+        let (bytes, at) = free_leaf_raw(4, 1, vec![Record { key, value }]);
+        device.write_page(4, &bytes).unwrap();
+        assert_eq!(
+            read_free_tree(&mut device, at, pages),
+            Err(corrupt(Corruption::BadFreeRecord))
+        );
+    }
+}
+
+#[test]
+fn opening_the_allocator_refuses_pages_claimed_twice() {
+    let pages = 512;
+    let mut device = Device::new(pages);
+    // The free root at page 4 lists its own page as free.
+    let (bytes, free) = free_leaf(4, 2, &[(4, 10)]);
+    device.write_page(4, &bytes).unwrap();
+    assert_eq!(
+        AllocatorState::open(&mut device, pages, 2, free, PageRef::NULL),
+        Err(corrupt(Corruption::DuplicatePage))
+    );
+    let (bytes, free) = free_leaf(4, 2, &[(10, 10)]);
+    device.write_page(4, &bytes).unwrap();
+    // A retired range that is also free.
+    let (bytes, head) = list_node(5, 2, &[(15, 2)], PageRef::NULL);
+    device.write_page(5, &bytes).unwrap();
+    assert_eq!(
+        AllocatorState::open(&mut device, pages, 2, free, head),
+        Err(corrupt(Corruption::DuplicatePage))
+    );
+    // A list node that is free.
+    let (bytes, head) = list_node(12, 2, &[(30, 2)], PageRef::NULL);
+    device.write_page(12, &bytes).unwrap();
+    assert_eq!(
+        AllocatorState::open(&mut device, pages, 2, free, head),
+        Err(corrupt(Corruption::DuplicatePage))
+    );
+    // A free-tree node that is retired.
+    let (bytes, head) = list_node(5, 2, &[(4, 1)], PageRef::NULL);
+    device.write_page(5, &bytes).unwrap();
+    assert_eq!(
+        AllocatorState::open(&mut device, pages, 2, free, head),
+        Err(corrupt(Corruption::DuplicatePage))
+    );
+    // Consistent: counters add up.
+    let (bytes, head) = list_node(5, 2, &[(30, 3)], PageRef::NULL);
+    device.write_page(5, &bytes).unwrap();
+    let counters = AllocatorState::open(&mut device, pages, 2, free, head)
+        .unwrap()
+        .counters();
+    assert_eq!(
+        (counters.free, counters.retired, counters.used),
+        (10, 3, pages - 2 - 13)
+    );
+    assert_eq!((counters.reserve, counters.payload_available), (10, 0));
+}
+
+#[test]
+fn deferred_list_walks_refuse_cycles_duplicates_and_foreign_nodes() {
+    let pages = 512;
+    let generation = 9;
+    let mut device = Device::new(pages);
+    let put = |device: &mut Device, page: u64, list: &[(u64, u64)], next: PageRef| {
+        let (bytes, at) = list_node(page, generation, list, next);
+        device.write_page(page, &bytes).unwrap();
+        at
+    };
+    let read =
+        |device: &mut Device, head: PageRef| read_deferred_list(device, head, generation, pages);
+
+    // A good three-node list.
+    let c = put(&mut device, 30, &[(100, 5)], PageRef::NULL);
+    let b = put(&mut device, 31, &[(110, 1), (120, 2)], c);
+    let a = put(&mut device, 32, &[(90, 3)], b);
+    let list = read(&mut device, a).unwrap();
+    assert_eq!(
+        list.ranges,
+        ranges(&[(90, 3), (100, 5), (110, 1), (120, 2)])
+    );
+    assert_eq!(list.nodes, vec![a, b, c]);
+    assert_eq!(read(&mut device, PageRef::NULL).unwrap().ranges.pages(), 0);
+
+    // A node that links to itself, and a longer cycle back to the head.
+    let self_loop = PageRef {
+        page: 40,
+        generation,
+        checksum: 0x1234_5678,
+    };
+    let looped = put(&mut device, 40, &[(200, 1)], self_loop);
+    assert_eq!(
+        read(&mut device, looped),
+        Err(corrupt(Corruption::DeferredFreeCycle))
+    );
+    let back_to_head = PageRef {
+        page: 42,
+        generation,
+        checksum: 7,
+    };
+    let tail = put(&mut device, 41, &[(210, 1)], back_to_head);
+    let head = put(&mut device, 42, &[(220, 1)], tail);
+    assert_eq!(
+        read(&mut device, head),
+        Err(corrupt(Corruption::DeferredFreeCycle))
+    );
+
+    // The same range in two nodes, and overlapping ranges in two nodes.
+    let tail = put(&mut device, 50, &[(300, 4)], PageRef::NULL);
+    let head = put(&mut device, 51, &[(300, 4)], tail);
+    assert_eq!(
+        read(&mut device, head),
+        Err(corrupt(Corruption::OverlappingFreeRanges))
+    );
+    let head = put(&mut device, 51, &[(302, 9)], tail);
+    assert_eq!(
+        read(&mut device, head),
+        Err(corrupt(Corruption::OverlappingFreeRanges))
+    );
+
+    // A node retiring its own page, a range past the volume, a node from another
+    // generation and a page that is not a list node.
+    let head = put(&mut device, 52, &[(50, 5)], PageRef::NULL);
+    assert_eq!(
+        read(&mut device, head),
+        Err(corrupt(Corruption::DuplicatePage))
+    );
+    let head = put(&mut device, 53, &[(pages - 1, 2)], PageRef::NULL);
+    assert_eq!(
+        read(&mut device, head),
+        Err(corrupt(Corruption::BadFreeRange))
+    );
+    let (bytes, stale) = list_node(54, generation - 1, &[(400, 1)], PageRef::NULL);
+    device.write_page(54, &bytes).unwrap();
+    assert_eq!(
+        read(&mut device, stale),
+        Err(corrupt(Corruption::StaleDeferredList))
+    );
+    let head = put(&mut device, 55, &[(410, 1)], stale);
+    assert_eq!(
+        read(&mut device, head),
+        Err(corrupt(Corruption::StaleDeferredList))
+    );
+    let (bytes, leaf) = free_leaf(56, generation, &[(420, 1)]);
+    device.write_page(56, &bytes).unwrap();
+    assert_eq!(read(&mut device, leaf), Err(corrupt(Corruption::WrongTree)));
+    let outside = PageRef {
+        page: pages,
+        generation,
+        checksum: 1,
+    };
+    assert_eq!(
+        read(&mut device, outside),
+        Err(corrupt(Corruption::PageRefOutsideVolume))
+    );
+}
+
+#[test]
+fn deferred_list_encoding_fills_nodes_and_round_trips() {
+    let pages = 4096;
+    let mut device = Device::new(pages);
+    let mut set = PageRanges::new();
+    for index in 0..(DEFERRED_RANGES_PER_NODE as u64 * 2 + 5) {
+        set.insert(100 + index * 3, 2).unwrap();
+    }
+    assert!(encode_deferred_list(&set, &[10, 11], 4).is_err());
+    assert!(encode_deferred_list(&set, &[10, 11, 12, 13], 4).is_err());
+    let (head, nodes) = encode_deferred_list(&set, &[10, 11, 12], 4).unwrap();
+    for (page, bytes) in &nodes {
+        device.write_page(*page, bytes).unwrap();
+    }
+    let list = read_deferred_list(&mut device, head, 4, pages).unwrap();
+    assert_eq!(list.ranges, set);
+    assert_eq!(
+        list.nodes.iter().map(|at| at.page).collect::<Vec<_>>(),
+        vec![10, 11, 12]
+    );
+    let (empty, none) = encode_deferred_list(&PageRanges::new(), &[], 4).unwrap();
+    assert!(empty.is_null() && none.is_empty());
+}
+
+#[test]
+fn deferred_list_walks_never_panic_on_damaged_nodes() {
+    let pages = 512;
+    let mut rng = Rng::new(0x538);
+    let mut device = Device::new(pages);
+    let (tail, _) = list_node(20, 3, &[(100, 2), (200, 1)], PageRef::NULL);
+    for _ in 0..400 {
+        let mut bytes = tail.clone();
+        for _ in 0..1 + rng.below(4) {
+            let at = rng.below(PAGE_SIZE as u64) as usize;
+            bytes[at] ^= 1 << rng.below(8);
+        }
+        device.write_page(20, &bytes).unwrap();
+        // With the right CRC in the reference the damage is still caught by the node checks;
+        // with the stored CRC it is caught by the parent check.
+        let resealed = PageRef {
+            page: 20,
+            generation: 3,
+            checksum: u32::from_le_bytes(bytes[40..44].try_into().unwrap()),
+        };
+        let _ = read_deferred_list(&mut device, resealed, 3, pages);
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Transactions on a working volume.
+// ---------------------------------------------------------------------------------------
+
+fn random_ops(rng: &mut Rng, volume: &Volume) -> Vec<Op> {
+    let mut ops = Vec::new();
+    for _ in 0..1 + rng.below(12) {
+        let object = rng.below(6);
+        let index = rng.below(24);
+        ops.push(match rng.below(10) {
+            0..=4 => Op::Write { object, index },
+            5 | 6 => {
+                // Delete something that exists most of the time.
+                let extents = &volume.current().extents;
+                match extents
+                    .keys()
+                    .nth(rng.below(extents.len().max(1) as u64) as usize)
+                {
+                    Some((object, index)) => Op::Delete {
+                        object: *object,
+                        index: *index,
+                    },
+                    None => Op::Delete { object, index },
+                }
+            }
+            7 | 8 => Op::Secure {
+                key: rng.below(64),
+                len: 64 + rng.below(448) as usize,
+            },
+            _ => Op::Unsecure { key: rng.below(64) },
+        });
+    }
+    ops
+}
+
+#[test]
+fn random_workload_never_frees_or_retires_a_reachable_page() {
+    for seed in 0..3 * scale() {
+        let mut rng = Rng::new(seed);
+        let mut volume = Volume::new(2048);
+        for _ in 0..40 * scale() {
+            let ops = random_ops(&mut rng, &volume);
+            volume.commit(&ops).unwrap();
+            volume.check();
+        }
+        let counters = volume.current().state.counters();
+        assert!(counters.used > 50, "{counters:?}");
+        assert!(counters.retired > 0, "{counters:?}");
+    }
+}
+
+#[test]
+fn deferred_frees_are_reused_only_from_the_second_generation_on() {
+    let mut volume = Volume::new(1024);
+    // Generation A writes twenty extents.
+    let writes: Vec<Op> = (0..20)
+        .map(|index| Op::Write { object: 1, index })
+        .collect();
+    volume.commit(&writes).unwrap();
+    volume.check();
+    let freed: PageRanges = {
+        let mut set = PageRanges::new();
+        for (page, _) in volume.current().extents.values() {
+            set.insert(*page, 1).unwrap();
+        }
+        set
+    };
+    // Generation B deletes them: their pages go to R(B).
+    let deletes: Vec<Op> = (0..20)
+        .map(|index| Op::Delete { object: 1, index })
+        .collect();
+    let b = volume.commit(&deletes).unwrap();
+    volume.check();
+    assert_subset(&freed, &b.retired);
+    let b_list = read_deferred_list(
+        &mut volume.device,
+        b.state.deferred_head(),
+        b.state.generation(),
+        1024,
+    )
+    .unwrap();
+    assert!(!b_list.nodes.is_empty());
+
+    // Generation C takes as many payload pages as it may. It goes past the freed pages, so
+    // lowest-fit would have taken them first if the rule did not keep them out.
+    let writes: Vec<Op> = (0..MAX_PAYLOAD_PAGES)
+        .map(|index| Op::Write { object: 2, index })
+        .collect();
+    let c = volume.commit(&writes).unwrap();
+    volume.check();
+    let first_freed = freed.iter_pages().next().unwrap();
+    assert!(c.allocated.iter_pages().any(|page| page > first_freed));
+    for range in freed.ranges() {
+        assert!(!c.allocated.overlaps(range.start, range.count).unwrap());
+    }
+    // They are free in F(C), and R(B)'s list nodes retired into R(C).
+    let free_c = read_free_tree(&mut volume.device, c.state.free_root(), 1024).unwrap();
+    assert_subset(&freed, &free_c.ranges);
+    for node in &b_list.nodes {
+        assert!(c.retired.contains(node.page));
+    }
+
+    // Generation D reuses them, lowest first: it takes more pages than F(C) holds below the
+    // first freed page.
+    let below = free_c
+        .ranges
+        .iter_pages()
+        .take_while(|page| *page < first_freed)
+        .count() as u64;
+    assert!(below + 1 < MAX_PAYLOAD_PAGES);
+    let writes: Vec<Op> = (0..MAX_PAYLOAD_PAGES)
+        .map(|index| Op::Write { object: 3, index })
+        .collect();
+    let d = volume.commit(&writes).unwrap();
+    volume.check();
+    assert!(d.allocated.contains(first_freed) || d.pool.contains(first_freed));
+    assert_eq!(
+        d.allocated.iter_pages().next(),
+        free_c.ranges.iter_pages().next()
+    );
+}
+
+#[test]
+fn negative_control_reusing_released_pages_a_generation_early_damages_the_older_root() {
+    // Build the same history as above, then replace the allocator state of B by one that
+    // breaks the rule: R(B) merged straight into the free tree. C then reuses R(B)'s pages,
+    // which generation A (the other crash selector while C is formed) still reaches.
+    let pages = 1024;
+    let mut volume = Volume::new(pages);
+    let writes: Vec<Op> = (0..20)
+        .map(|index| Op::Write { object: 1, index })
+        .collect();
+    volume.commit(&writes).unwrap();
+    let deletes: Vec<Op> = (0..20)
+        .map(|index| Op::Delete { object: 1, index })
+        .collect();
+    volume.commit(&deletes).unwrap();
+    volume.check();
+    let honest = volume.current().state;
+    let free = read_free_tree(&mut volume.device, honest.free_root(), pages).unwrap();
+    let released = read_deferred_list(
+        &mut volume.device,
+        honest.deferred_head(),
+        honest.generation(),
+        pages,
+    )
+    .unwrap();
+    // The broken free tree lives in [pages - 40, pages), out of everyone's way.
+    let mut broken_set = free.ranges.clone();
+    for range in released.ranges.ranges() {
+        broken_set.insert(range.start, range.count).unwrap();
+    }
+    broken_set.subtract(pages - 40, 40).unwrap();
+    let mut area = BumpAllocator::new(pages - 40, pages);
+    let mut tree = BTree::create(
+        &mut volume.device,
+        &mut area,
+        free_tree_identity().unwrap(),
+        honest.generation(),
+    )
+    .unwrap();
+    for range in broken_set.ranges() {
+        tree.insert(
+            &mut volume.device,
+            &mut area,
+            honest.generation(),
+            &free_range_key(range.start),
+            &free_range_value(range.count),
+        )
+        .unwrap();
+    }
+    let broken = AllocatorState::open(
+        &mut volume.device,
+        pages,
+        honest.generation(),
+        tree.root(),
+        PageRef::NULL,
+    )
+    .unwrap();
+    let a = volume.history[volume.history.len() - 2].clone();
+    verify_generation(&mut volume.device, &a).unwrap();
+    // Twenty writes from the honest state leave A intact ...
+    let writes: Vec<Op> = (0..20)
+        .map(|index| Op::Write { object: 2, index })
+        .collect();
+    let saved = volume.history.clone();
+    volume.commit(&writes).unwrap();
+    verify_generation(&mut volume.device, &a).unwrap();
+    // ... and the same writes from the broken state do not. (The honest run only wrote
+    // pages of F(B), which neither A nor B reaches.)
+    volume.history = saved;
+    volume.history.back_mut().unwrap().state = broken;
+    volume.commit(&writes).unwrap();
+    let damage = verify_generation(&mut volume.device, &a);
+    assert!(
+        damage.is_err(),
+        "without the generation rule the older root should have been overwritten"
+    );
+}
+
+#[test]
+fn pages_released_in_their_own_transaction_go_straight_back_to_the_free_tree() {
+    let mut volume = Volume::new(1024);
+    // Write and overwrite one extent in one transaction: the first page never reaches a
+    // root, so it is free in the next generation rather than retired.
+    volume
+        .commit(&[
+            Op::Write {
+                object: 1,
+                index: 0,
+            },
+            Op::Write {
+                object: 1,
+                index: 0,
+            },
+        ])
+        .unwrap();
+    volume.check();
+
+    // The same by hand, where the page is known.
+    let state = volume.current().state;
+    let mut staged = StagedStore::new(&mut volume.device);
+    let mut tx = SpaceTransaction::begin(&mut staged, &state).unwrap();
+    let page = tx.allocate_payload_page().unwrap();
+    staged.write_page(page, &payload(1, page)).unwrap();
+    tx.free_payload_page(page).unwrap();
+    assert_eq!(tx.counters().unwrap().transient, 1);
+    let plan = tx.plan(&mut staged).unwrap();
+    assert!(!staged.is_staged(page));
+    staged.publish().unwrap();
+    assert!(!plan.allocated.contains(page) && !plan.retired.contains(page));
+    let free = read_free_tree(&mut volume.device, plan.state.free_root(), 1024).unwrap();
+    assert!(free.ranges.contains(page));
+    assert_ne!(volume.device.read(page), payload(1, page));
+}
+
+#[test]
+fn transactions_refuse_to_release_pages_they_may_not() {
+    let mut volume = Volume::new(1024);
+    volume
+        .commit(&[Op::Write {
+            object: 1,
+            index: 0,
+        }])
+        .unwrap();
+    let live = volume.current().extents[&(1, 0)].0;
+    let state = volume.current().state;
+    let lowest_free = read_free_tree(&mut volume.device, state.free_root(), 1024)
+        .unwrap()
+        .ranges
+        .iter_pages()
+        .next()
+        .unwrap();
+    let mut staged = StagedStore::new(&mut volume.device);
+    let mut tx = SpaceTransaction::begin(&mut staged, &state).unwrap();
+    // Selector pages, pages past the volume and free pages.
+    for page in [0, 1, 1024, 2000, lowest_free] {
+        assert_eq!(
+            tx.free_payload_page(page),
+            Err(SlateError::InvalidRetirement { page })
+        );
+    }
+    // A double free.
+    tx.free_payload_page(live).unwrap();
+    assert_eq!(
+        tx.free_payload_page(live),
+        Err(SlateError::InvalidRetirement { page: live })
+    );
+    // retire_pages is all or nothing: one bad entry records none of them.
+    let counters = tx.counters().unwrap();
+    let older = PageRef {
+        page: 3,
+        generation: 0,
+        checksum: 0,
+    };
+    let duplicate = [older, older];
+    assert_eq!(
+        tx.retire_pages(&duplicate),
+        Err(SlateError::InvalidRetirement { page: 3 })
+    );
+    let wrong_generation = [
+        older,
+        PageRef {
+            page: 2,
+            generation: tx.generation(),
+            checksum: 0,
+        },
+    ];
+    assert_eq!(
+        tx.retire_pages(&wrong_generation),
+        Err(SlateError::InvalidRetirement { page: 2 })
+    );
+    assert_eq!(tx.counters().unwrap(), counters);
+    drop(tx);
+
+    // A page that is free beyond the pages the transaction looked at is caught by plan.
+    let mut tx = SpaceTransaction::begin(&mut staged, &state).unwrap();
+    tx.free_payload_page(1000).unwrap();
+    assert_eq!(
+        tx.plan(&mut staged),
+        Err(SlateError::InvalidRetirement { page: 1000 })
+    );
+    // A staged page the transaction never allocated.
+    let tx = SpaceTransaction::begin(&mut staged, &state).unwrap();
+    staged.write_page(700, &vec![1; PAGE_SIZE]).unwrap();
+    assert_eq!(
+        tx.plan(&mut staged),
+        Err(SlateError::InvalidAllocation { page: 700 })
+    );
+    drop(staged);
+    assert_eq!(volume.device.read(700), vec![0; PAGE_SIZE]);
+}
+
+#[test]
+fn a_page_retired_twice_across_generations_is_refused() {
+    let mut volume = Volume::new(1024);
+    volume
+        .commit(&[Op::Write {
+            object: 1,
+            index: 0,
+        }])
+        .unwrap();
+    let page = volume.current().extents[&(1, 0)].0;
+    volume
+        .commit(&[Op::Delete {
+            object: 1,
+            index: 0,
+        }])
+        .unwrap();
+    volume.check();
+    // The page is in R(N) now; freeing it again in N + 1 is a double free.
+    let state = volume.current().state;
+    let mut staged = StagedStore::new(&mut volume.device);
+    let mut tx = SpaceTransaction::begin(&mut staged, &state).unwrap();
+    tx.free_payload_page(page).unwrap();
+    assert_eq!(
+        tx.plan(&mut staged),
+        Err(SlateError::InvalidRetirement { page })
+    );
+}
+
+// ---------------------------------------------------------------------------------------
+// Budgets and a near-full volume.
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn budgets_refuse_oversized_transactions_before_any_write() {
+    let mut volume = Volume::new(2048);
+    // Payload allocation: 64 pages fit, 65 do not.
+    let writes: Vec<Op> = (0..=MAX_PAYLOAD_PAGES)
+        .map(|index| Op::Write { object: 1, index })
+        .collect();
+    assert_eq!(
+        volume.commit(&writes).map(|_| ()),
+        Err(SlateError::TransactionTooLarge)
+    );
+    volume.commit(&writes[..64]).unwrap();
+    volume.commit(&writes[64..]).unwrap();
+    volume.check();
+    // Payload frees: 65 old pages in one transaction are too many.
+    let deletes: Vec<Op> = (0..=MAX_PAYLOAD_PAGES)
+        .map(|index| Op::Delete { object: 1, index })
+        .collect();
+    assert_eq!(
+        volume.commit(&deletes).map(|_| ()),
+        Err(SlateError::TransactionTooLarge)
+    );
+    volume.check();
+    // Metadata: a transaction that would hold more than 256 new metadata pages with its
+    // pool is refused at the allocation that would pass the budget.
+    let big: Vec<Op> = (0..2000)
+        .map(|key| Op::Secure {
+            key: 1_000 + key,
+            len: 512,
+        })
+        .collect();
+    assert_eq!(
+        volume.commit(&big).map(|_| ()),
+        Err(SlateError::TransactionTooLarge)
+    );
+    volume.check();
+    // Everything above left the volume as it was.
+    assert_eq!(volume.current().extents.len(), 65);
+}
+
+#[test]
+fn near_full_volume_refuses_payload_before_damage_but_still_frees() {
+    let pages = 512;
+    let mut volume = Volume::new(pages);
+    // Fill with payload, sixteen pages a transaction and then one, until even one page is
+    // refused. Every refusal leaves the volume exactly as it was.
+    let mut object = 0;
+    let mut batch = 16;
+    loop {
+        let writes: Vec<Op> = (0..batch)
+            .map(|index| Op::Write { object, index })
+            .collect();
+        match volume.commit(&writes) {
+            Ok(_) => object += 1,
+            Err(SlateError::NoSpace) if batch > 1 => batch = 1,
+            Err(error) => {
+                assert_eq!(error, SlateError::NoSpace);
+                break;
+            }
+        }
+        if object % 4 == 0 {
+            volume.check();
+        }
+    }
+    volume.check();
+    // Payload stops at the headroom, which metadata may dip into.
+    let counters = volume.current().state.counters();
+    assert!(counters.free <= EMERGENCY_HEADROOM_PAGES, "{counters:?}");
+    assert!(
+        counters.free >= EMERGENCY_HEADROOM_PAGES / 2,
+        "{counters:?}"
+    );
+    assert_eq!(counters.payload_available, 0);
+
+    // Frees still commit, out of the headroom.
+    let deletes: Vec<Op> = (0..16)
+        .map(|index| Op::Delete { object: 0, index })
+        .collect();
+    volume.commit(&deletes).unwrap();
+    volume.check();
+    // The freed pages are retired, then free, then allocatable.
+    let mut reused = false;
+    for _ in 0..3 {
+        if volume
+            .commit(&[Op::Write {
+                object: 99,
+                index: 0,
+            }])
+            .is_ok()
+        {
+            reused = true;
+            break;
+        }
+        volume.commit(&[]).unwrap();
+        volume.check();
+    }
+    assert!(reused, "freed space never came back");
+    volume.check();
+}
+
+// ---------------------------------------------------------------------------------------
+// The planner under pool pressure: a fragmented free tree.
+// ---------------------------------------------------------------------------------------
+
+const FRAGMENTED_PAGES: u64 = 16384;
+/// More than half a leaf (168 ranges fit), so no two neighbouring leaves can merge.
+const RANGES_PER_LEAF: usize = 90;
+const FRAGMENTED_LEAVES: usize = 70;
+const TREE_AREA: u64 = 13000;
+const LIST_PAGE: u64 = 13100;
+
+/// A generation-3 allocator state by hand: F holds 6300 even pages from 10 on as
+/// single-page ranges, 90 to a leaf, in 70 leaves under one internal root at pages 13000
+/// onward; R holds one odd page in the middle of every leaf, so step 3 rewrites every leaf.
+fn fragmented() -> (Device, AllocatorState, PageRanges, PageRanges, usize) {
+    let generation = 3;
+    let mut device = Device::new(FRAGMENTED_PAGES);
+    let evens: Vec<u64> = (0..(RANGES_PER_LEAF * FRAGMENTED_LEAVES) as u64)
+        .map(|index| 10 + 2 * index)
+        .collect();
+    let mut free = PageRanges::new();
+    let mut released = PageRanges::new();
+    let mut entries = Vec::new();
+    for (leaf, chunk) in evens.chunks(RANGES_PER_LEAF).enumerate() {
+        let page = TREE_AREA + leaf as u64;
+        let list: Vec<(u64, u64)> = chunk.iter().map(|start| (*start, 1)).collect();
+        let (bytes, at) = free_leaf(page, generation, &list);
+        device.write_page(page, &bytes).unwrap();
+        entries.push(ChildEntry {
+            key: free_range_key(chunk[0]).to_vec(),
+            child: at,
+        });
+        for start in chunk {
+            free.insert(*start, 1).unwrap();
+        }
+        released.insert(chunk[RANGES_PER_LEAF / 2] + 1, 1).unwrap();
+    }
+    let leaves = entries.len();
+    let root_page = TREE_AREA + leaves as u64;
+    let (bytes, root) = encode_node(
+        TreeId::Free,
+        0,
+        root_page,
+        generation,
+        1,
+        &NodeBody::Internal(entries),
+    )
+    .unwrap();
+    device.write_page(root_page, &bytes).unwrap();
+    let (head, nodes) = encode_deferred_list(&released, &[LIST_PAGE], generation).unwrap();
+    for (page, bytes) in nodes {
+        device.write_page(page, &bytes).unwrap();
+    }
+    let state =
+        AllocatorState::open(&mut device, FRAGMENTED_PAGES, generation, root, head).unwrap();
+    assert_eq!(state.counters().free, evens.len() as u64);
+    (device, state, free, released, leaves)
+}
+
+#[test]
+fn pool_exhaustion_replans_with_a_doubled_pool_built_only_from_the_pool() {
+    let (mut device, state, free, released, leaves) = fragmented();
+    let writes = device.writes;
+    let mut staged = StagedStore::new(&mut device);
+    let tx = SpaceTransaction::begin(&mut staged, &state).unwrap();
+    let plan = tx.plan(&mut staged).unwrap();
+    // Every leaf changes, plus the root: 16, 32 and 64 pool pages are too few.
+    assert!(leaves as u64 + 1 > 64);
+    assert_eq!(plan.attempts, 4);
+    assert_eq!(plan.pool.pages(), 128);
+    assert!(plan.free_tree_pages.pages() > 64);
+    assert_subset(&plan.free_tree_pages, &plan.pool);
+    assert_subset(&plan.list_pages, &plan.pool);
+    // The pool came lowest-first out of F(N); R(N) was not touched.
+    assert_eq!(
+        plan.pool.iter_pages().collect::<Vec<_>>(),
+        free.iter_pages().take(128).collect::<Vec<_>>()
+    );
+    for range in released.ranges() {
+        assert!(!plan.pool.overlaps(range.start, range.count).unwrap());
+    }
+    // Nothing reached the device while planning, through all four attempts.
+    drop(staged);
+    assert_eq!(device.writes, writes);
+
+    // Run it again and publish: F(N + 1) is F(N) minus the pool plus R(N), merged.
+    let mut staged = StagedStore::new(&mut device);
+    let tx = SpaceTransaction::begin(&mut staged, &state).unwrap();
+    let plan = tx.plan(&mut staged).unwrap();
+    staged.publish().unwrap();
+    let mut expected = free.clone();
+    for page in plan.pool.iter_pages() {
+        expected.remove(page, 1).unwrap();
+    }
+    for range in released.ranges() {
+        expected.insert(range.start, range.count).unwrap();
+    }
+    let contents = read_free_tree(&mut device, plan.state.free_root(), FRAGMENTED_PAGES).unwrap();
+    assert_eq!(contents.ranges, expected);
+    // The new tree's nodes are exactly the pool pages it used, none of them free.
+    assert_eq!(contents.nodes, plan.free_tree_pages);
+    for node in contents.nodes.ranges() {
+        assert!(!contents.ranges.overlaps(node.start, node.count).unwrap());
+    }
+    // R(N + 1): the replaced tree, the old list node and the unused pool.
+    let list = read_deferred_list(
+        &mut device,
+        plan.state.deferred_head(),
+        plan.state.generation(),
+        FRAGMENTED_PAGES,
+    )
+    .unwrap();
+    let mut retired = ranges(&[(TREE_AREA, leaves as u64 + 1), (LIST_PAGE, 1)]);
+    for page in plan.pool.iter_pages() {
+        if !plan.free_tree_pages.contains(page) && !plan.list_pages.contains(page) {
+            retired.insert(page, 1).unwrap();
+        }
+    }
+    assert_eq!(list.ranges, retired);
+    assert_eq!(plan.retired, retired);
+    let counters = plan.state.counters();
+    assert_eq!(counters.free, expected.pages());
+    assert_eq!(counters.retired, retired.pages());
+    // The reopened state agrees with the plan's.
+    let reopened = AllocatorState::open(
+        &mut device,
+        FRAGMENTED_PAGES,
+        plan.state.generation(),
+        plan.state.free_root(),
+        plan.state.deferred_head(),
+    )
+    .unwrap();
+    assert_eq!(reopened, plan.state);
+}
+
+#[test]
+fn a_plan_that_needs_more_than_the_metadata_budget_fails_without_writing() {
+    let (mut device, state, _, _, _) = fragmented();
+    let writes = device.writes;
+    let mut staged = StagedStore::new(&mut device);
+    let mut tx = SpaceTransaction::begin(&mut staged, &state).unwrap();
+    // 220 metadata pages leave room for a pool of 36, and the free tree needs more.
+    for _ in 0..220 {
+        let page = tx.allocate_page().unwrap();
+        staged.write_page(page, &vec![0xA5; PAGE_SIZE]).unwrap();
+    }
+    assert_eq!(MAX_METADATA_PAGES - 220, 36);
+    assert_eq!(tx.plan(&mut staged), Err(SlateError::TransactionTooLarge));
+    drop(staged);
+    assert_eq!(device.writes, writes);
+
+    // The budget check at allocation: 240 pages in use plus the smallest pool is the limit.
+    let mut staged = StagedStore::new(&mut device);
+    let mut tx = SpaceTransaction::begin(&mut staged, &state).unwrap();
+    for _ in 0..MAX_METADATA_PAGES - INITIAL_POOL_PAGES {
+        tx.allocate_page().unwrap();
+    }
+    assert_eq!(tx.allocate_page(), Err(SlateError::TransactionTooLarge));
+}
+
+#[test]
+fn a_volume_without_room_for_the_pool_reports_no_space_without_writing() {
+    let pages = 256;
+    let mut device = Device::new(pages);
+    // Only ten pages are free: not enough for the smallest pool.
+    let (bytes, free) = free_leaf(4, 1, &[(100, 10)]);
+    device.write_page(4, &bytes).unwrap();
+    let state = AllocatorState::open(&mut device, pages, 1, free, PageRef::NULL).unwrap();
+    let writes = device.writes;
+    let mut staged = StagedStore::new(&mut device);
+    let mut tx = SpaceTransaction::begin(&mut staged, &state).unwrap();
+    assert_eq!(tx.allocate_payload_page(), Err(SlateError::NoSpace));
+    assert_eq!(tx.plan(&mut staged), Err(SlateError::NoSpace));
+    drop(staged);
+    assert_eq!(device.writes, writes);
+}
+
+// ---------------------------------------------------------------------------------------
+// The scrub.
+// ---------------------------------------------------------------------------------------
+
+fn worked_volume() -> Volume {
+    let mut volume = Volume::new(1024);
+    let mut rng = Rng::new(77);
+    for _ in 0..8 {
+        let ops = random_ops(&mut rng, &volume);
+        volume.commit(&ops).unwrap();
+    }
+    volume
+        .commit(&[
+            Op::Write {
+                object: 7,
+                index: 0,
+            },
+            Op::Write {
+                object: 7,
+                index: 1,
+            },
+        ])
+        .unwrap();
+    volume.check();
+    volume
+}
+
+#[test]
+fn scrub_catches_a_planted_leak() {
+    let mut volume = worked_volume();
+    let plan = volume.commit(&[Op::Leak]).unwrap();
+    let report = volume.scrub();
+    assert!(!report.is_clean());
+    assert!(report.doubly_claimed.is_empty());
+    assert_eq!(report.leaked.pages(), 1);
+    let leaked = report.leaked.iter_pages().next().unwrap();
+    assert!(plan.allocated.contains(leaked));
+    assert!(!report.matches(&plan.state.counters()));
+}
+
+#[test]
+fn scrub_catches_planted_double_allocations() {
+    // An extent naming a free page.
+    let mut volume = worked_volume();
+    let free_page = 1023;
+    volume
+        .commit(&[Op::Alias {
+            object: 8,
+            index: 0,
+            page: free_page,
+        }])
+        .unwrap();
+    let report = volume.scrub();
+    assert_eq!(report.doubly_claimed, ranges(&[(free_page, 1)]));
+    assert!(report.free.contains(free_page) && report.reachable.contains(free_page));
+
+    // Two extents naming one page.
+    let mut volume = worked_volume();
+    let (shared, _) = volume.current().extents[&(7, 0)];
+    volume
+        .commit(&[Op::Alias {
+            object: 8,
+            index: 0,
+            page: shared,
+        }])
+        .unwrap();
+    let report = volume.scrub();
+    assert_eq!(report.doubly_claimed, ranges(&[(shared, 1)]));
+    assert!(report.leaked.is_empty());
+
+    // A live extent's page retired while the extent still names it.
+    let mut volume = worked_volume();
+    let (live, _) = volume.current().extents[&(7, 1)];
+    volume
+        .commit(&[Op::RetireLive {
+            object: 7,
+            index: 1,
+        }])
+        .unwrap();
+    let report = volume.scrub();
+    assert_eq!(report.doubly_claimed, ranges(&[(live, 1)]));
+    assert!(report.retired.contains(live));
+}
+
+#[test]
+fn scrub_refuses_records_that_break_the_schema() {
+    let mut volume = worked_volume();
+    let current = volume.current().clone();
+    let mut staged = StagedStore::new(&mut volume.device);
+    let mut tx = SpaceTransaction::begin(&mut staged, &current.state).unwrap();
+    let generation = tx.generation();
+    let mut data = BTree::open(data_identity(), current.data.unwrap()).unwrap();
+    let mut value = extent_value(1, 600, generation);
+    value[17] = 2; // a two-page extent: not in v1
+    data.insert(&mut staged, &mut tx, generation, &extent_key(9, 9), &value)
+        .unwrap();
+    let mut directory = BTree::open(directory_identity(), current.directory).unwrap();
+    directory
+        .insert(
+            &mut staged,
+            &mut tx,
+            generation,
+            &directory_key(DATASET),
+            &directory_value(data.root()),
+        )
+        .unwrap();
+    let plan = tx.plan(&mut staged).unwrap();
+    staged.publish().unwrap();
+    let roots = VolumeRoots {
+        directory: directory.root(),
+        free: plan.state.free_root(),
+        deferred: plan.state.deferred_head(),
+        generation,
+        ..current.roots()
+    };
+    assert_eq!(
+        scrub(&mut volume.device, &roots),
+        Err(corrupt(Corruption::BadRecord))
+    );
+}
+
+// ---------------------------------------------------------------------------------------
+// The allocator source stays inside the engine's rules.
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn every_list_capacity_and_budget_constant_is_what_section_6_says() {
+    assert_eq!(DEFERRED_RANGES_PER_NODE, 182);
+    assert_eq!(EMERGENCY_HEADROOM_PAGES, 64);
+    assert_eq!(MAX_PAYLOAD_PAGES, 64);
+    assert_eq!(MAX_METADATA_PAGES, 256);
+    assert_eq!(INITIAL_POOL_PAGES, 16);
+}
