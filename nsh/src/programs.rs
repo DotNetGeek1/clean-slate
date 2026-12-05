@@ -25,6 +25,9 @@ use crate::shell::{Output, Programs, Status};
 pub const CHILD_BIT: u32 = 0;
 /// The work-set bit the shell's console stream sets while a redirected child runs (#401).
 pub const CONSOLE_BIT: u32 = 1;
+/// A work-set bit nothing binds: a builtin's sleep (#644, [`Programs::work_set`]) waits on it.
+pub const IDLE_BIT: u32 = 31;
+const _: () = assert!(IDLE_BIT != CHILD_BIT && IDLE_BIT != CONSOLE_BIT && IDLE_BIT < 32);
 /// `$?` when a program could not be started (refused, or no room for it).
 pub const STATUS_CANNOT_RUN: Status = 126;
 /// `$?` of a stopped program: `128 + 15`, as for a terminated one elsewhere.
@@ -337,5 +340,9 @@ impl<S: Syscalls> Programs for SpawnPrograms<S> {
             Some(out) => self.run_captured(work_set, name, args, out, err),
             None => self.run_to_terminal(work_set, name, args, err),
         }
+    }
+
+    fn work_set(&mut self) -> Option<WorkSet> {
+        SpawnPrograms::work_set(self).ok()
     }
 }
