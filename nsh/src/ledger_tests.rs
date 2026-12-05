@@ -797,3 +797,145 @@ fn a_paste_from_a_renamed_program_is_shown_under_its_old_name() {
         "{text}"
     );
 }
+
+/// #624: the frames this shell sent, as clears.
+fn clears(sys: &FakeKernel) -> Vec<clean_slate_native_abi::ledger::ClearNamesRequest> {
+    sys.server_answered()
+        .iter()
+        .filter_map(clean_slate_native_abi::ledger::ClearNamesRequest::decode)
+        .collect()
+}
+
+/// #624: `ledger --forget APP NAME` finds the gone files of APP shown by NAME (with or
+/// without their folder) and clears each; a live file or one shown by its id is not asked
+/// about; the count is said.
+#[test]
+fn forget_clears_the_gone_files_shown_by_a_name() {
+    use clean_slate_native_abi::ledger::{ClearNamesRequest, ClearScope};
+    let gone = |object| FileRow {
+        object,
+        name_flags: LEDGER_FLAG_GONE | LEDGER_FLAG_DOCUMENTS,
+        ..note()
+    };
+    let live = FileRow {
+        object: 0x4d_0010,
+        name_flags: LEDGER_FLAG_DOCUMENTS,
+        ..note()
+    };
+    let by_id = FileRow {
+        object: 0x4d_0011,
+        name_flags: LEDGER_FLAG_GONE,
+        name_len: 0,
+        ..note()
+    };
+    for typed in ["Documents/note.txt", "note.txt"] {
+        let mut sys = desktop();
+        sys.server_answer_frames(&[
+            &[
+                LedgerRow::File(gone(0x4d_0003)).encode(),
+                LedgerRow::File(live).encode(),
+                LedgerRow::File(by_id).encode(),
+                LedgerRow::File(gone(0x4d_0004)).encode(),
+                end(4),
+            ],
+            &[end(1)],
+            &[end(1)],
+        ]);
+        let (out, status) = run(&mut sys, &alloc::format!("ledger --forget monitor {typed}"));
+        assert_eq!(
+            (out.as_str(), status),
+            ("cleared 2 kept names of monitor (0x5304)\n", 0)
+        );
+        let file = |object| ClearNamesRequest {
+            scope: ClearScope::File,
+            app: 0x5304,
+            object,
+        };
+        assert_eq!(clears(&sys), [file(0x4d_0003), file(0x4d_0004)]);
+    }
+
+    let mut sys = desktop();
+    sys.server_answer_frames(&[&[LedgerRow::File(live).encode(), end(1)]]);
+    let (out, status) = run(&mut sys, "ledger --forget monitor note.txt");
+    assert_eq!(status, 1);
+    assert_eq!(
+        out,
+        "nsh: ledger: monitor (0x5304) has no gone file note.txt with a kept name\n"
+    );
+    assert!(clears(&sys).is_empty(), "nothing asked");
+}
+
+/// #624: one app's kept names, or every app's; a refusal and usage mistakes say so.
+#[test]
+fn forget_clears_an_apps_or_every_apps_kept_names() {
+    use clean_slate_native_abi::ledger::{ClearNamesRequest, ClearScope};
+    let mut sys = desktop();
+    sys.server_answer_frames(&[&[end(3)]]);
+    assert_eq!(
+        run(&mut sys, "ledger --forget 0x5305"),
+        ("cleared 3 kept names of 0x5305\n".into(), 0)
+    );
+    assert_eq!(
+        clears(&sys),
+        [ClearNamesRequest {
+            scope: ClearScope::App,
+            app: 0x5305,
+            object: 0,
+        }]
+    );
+
+    let mut sys = desktop();
+    sys.server_answer_frames(&[&[end(1)]]);
+    assert_eq!(
+        run(&mut sys, "ledger --forget --all"),
+        ("cleared 1 kept name\n".into(), 0)
+    );
+    assert_eq!(
+        clears(&sys),
+        [ClearNamesRequest {
+            scope: ClearScope::All,
+            app: 0,
+            object: 0,
+        }]
+    );
+
+    // A shell whose capability lacks the clear right is refused, and says so.
+    let mut sys = desktop();
+    sys.server_answer_frames(&[&[status_frame(LedgerStatus::Refused)]]);
+    assert_eq!(
+        run(&mut sys, "ledger --forget --all"),
+        (
+            "nsh: ledger: not permitted (this shell may not clear the ledger)\n".into(),
+            1
+        )
+    );
+
+    // A write that failed: not done, and asking again is the way on.
+    let mut sys = desktop();
+    sys.server_answer_frames(&[&[status_frame(LedgerStatus::Unavailable)]]);
+    assert_eq!(
+        run(&mut sys, "ledger --forget --all"),
+        (
+            "nsh: ledger: the ledger could not be written; try again\n".into(),
+            1
+        )
+    );
+
+    let mut sys = desktop();
+    sys.server_answer_frames(&[&[status_frame(LedgerStatus::NoSuchApp)]]);
+    assert_eq!(
+        run(&mut sys, "ledger --forget monitor"),
+        ("monitor (0x5304): nothing recorded\n".into(), 0)
+    );
+
+    for line in ["ledger --forget", "ledger --forget a b c"] {
+        let mut sys = desktop();
+        let (out, status) = run(&mut sys, line);
+        assert_eq!(status, crate::shell::STATUS_USAGE, "{line}");
+        assert_eq!(
+            out,
+            "nsh: ledger: usage: ledger --forget APP [NAME] | ledger --forget --all\n"
+        );
+        assert!(sys.server_answered().is_empty());
+    }
+}

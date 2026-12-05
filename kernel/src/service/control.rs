@@ -1992,16 +1992,29 @@ impl InstanceGrantAuthority for KernelInstanceGrants {
         Ok(())
     }
 
-    /// #410: `LEDGER_READ` on the ledger port, whether or not an audit instance serves it now.
+    /// #410: `LEDGER_READ` on the ledger port, whether or not an audit instance serves it now;
+    /// with `clear` (#624, `Grant::LedgerClearer`) also `LEDGER_CLEAR`.
     #[cfg(clean_slate_desktop)]
-    fn grant_ledger_reader(&mut self, pid: u64) -> Result<(), &'static str> {
-        use crate::capability::ledger::{grant_ledger_port, LEDGER_READER_RIGHTS};
+    fn grant_ledger_reader(&mut self, pid: u64, clear: bool) -> Result<(), &'static str> {
+        use crate::capability::ledger::{
+            grant_ledger_port, LEDGER_CLEARER_RIGHTS, LEDGER_READER_RIGHTS,
+        };
         use clean_slate_capability::HolderId;
 
-        grant_ledger_port(HolderId(pid), LEDGER_READER_RIGHTS)
+        let rights = if clear {
+            LEDGER_CLEARER_RIGHTS
+        } else {
+            LEDGER_READER_RIGHTS
+        };
+        grant_ledger_port(HolderId(pid), rights)
             .map_err(|_| self.grant_failed(pid, "ledger reader", "capability refused"))?;
+        let names = if clear {
+            "ledger_read|ledger_clear"
+        } else {
+            "ledger_read"
+        };
         kernel_log_fmt(format_args!(
-            "[KERN] ledger reader granted pid={pid} rights=ledger_read\n"
+            "[KERN] ledger reader granted pid={pid} rights={names}\n"
         ));
         Ok(())
     }
@@ -2012,7 +2025,7 @@ impl InstanceGrantAuthority for KernelInstanceGrants {
     }
 
     #[cfg(not(clean_slate_desktop))]
-    fn grant_ledger_reader(&mut self, pid: u64) -> Result<(), &'static str> {
+    fn grant_ledger_reader(&mut self, pid: u64, _clear: bool) -> Result<(), &'static str> {
         Err(self.grant_failed(pid, "ledger reader", DESKTOP_NOT_COMPILED))
     }
 
@@ -2089,7 +2102,9 @@ const fn rollback_failure_message(grant: Grant) -> &'static str {
         Grant::AppInstaller => "apps folder grant rollback teardown failed",
         Grant::AppNames => "apps folder names grant rollback teardown failed",
         Grant::LedgerService => "ledger port rollback teardown failed",
-        Grant::LedgerReader => "ledger reader grant rollback teardown failed",
+        Grant::LedgerReader | Grant::LedgerClearer => {
+            "ledger reader grant rollback teardown failed"
+        }
         // #459: no record of its own; nothing to roll back.
         Grant::OpenWith => "open-with grant rollback teardown failed",
     }

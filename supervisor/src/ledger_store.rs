@@ -27,6 +27,8 @@
 //! layouts. However it was loaded, every slot's file names are looked up again after the open
 //! (#573: `LedgerIndex::want_all_names`).
 
+use clean_slate_native_abi::ledger::{LedgerRow, LedgerStatus, PageEnd};
+use clean_slate_native_abi::port::PORT_FRAME_BYTES;
 use clean_slate_native_abi::status::STATUS_ENOENT;
 use clean_slate_runtime::storage::{Directory, Entry, Object};
 use clean_slate_runtime::{Error, Syscalls};
@@ -40,6 +42,7 @@ use crate::ledger::{
     LEDGER_INDEX_NAME, LEDGER_INDEX_VERSION, LEDGER_INDEX_VERSION_1, LEDGER_INDEX_VERSION_3,
     LEDGER_INDEX_VERSION_4, LEDGER_MAX_APPS, LEDGER_NAMES_BLOCK_BYTES, LEDGER_PASTE_BLOCK_BYTES,
 };
+use crate::ledger_query::{answer_clear, Cleared};
 
 /// Drains between index writes while records keep coming (the drain period is one second).
 pub const LEDGER_WRITE_PERIOD_DRAINS: u32 = 10;
@@ -159,24 +162,55 @@ impl LedgerStore {
         Ok(true)
     }
 
+    /// #624: writes the changed slots at once, naming the chain's head `chain` as before (the
+    /// index has applied every record kept through it): a clear of kept names reaches the disk
+    /// now, not at the next periodic write.
+    pub fn write_now<S: Syscalls>(
+        &mut self,
+        sys: &mut S,
+        index: &mut LedgerIndex,
+        chain: &SegmentHeader,
+    ) -> Result<(), Error> {
+        self.write(sys, index, ChainPosition::of(chain))
+    }
+
     /// Writes every changed slot and the header naming `head`, and commits them together.
+    /// #624: a write that fails marks everything it took as changed again, so the next write
+    /// carries it (a cleared name is not left on disk because one write failed).
     fn write<S: Syscalls>(
         &mut self,
         sys: &mut S,
         index: &mut LedgerIndex,
         head: ChainPosition,
     ) -> Result<(), Error> {
+        let slots = index.take_dirty();
+        let names = index.take_names_dirty();
+        let written = self.write_taken(sys, index, head, slots, names);
+        if written.is_err() {
+            index.restore_dirty(slots, names);
+        }
+        written
+    }
+
+    /// [`Self::write`] of the changed `slots` and, when `names`, the installed programs' names.
+    fn write_taken<S: Syscalls>(
+        &mut self,
+        sys: &mut S,
+        index: &mut LedgerIndex,
+        head: ChainPosition,
+        slots: u32,
+        names: bool,
+    ) -> Result<(), Error> {
         // A first write fills every slot, so the entry has its whole length.
         let dirty = if self.written.is_none() {
-            index.take_dirty();
             u32::MAX
         } else {
-            index.take_dirty()
+            slots
         };
         let mut block = [0u8; LEDGER_APP_BLOCK_BYTES];
         // #561: the installed programs' names, when they changed (or on a first write), through
         // the block's buffer: the audit service's stack has no room for another.
-        if index.take_names_dirty() || self.written.is_none() {
+        if names || self.written.is_none() {
             let names = &mut block[..LEDGER_NAMES_BLOCK_BYTES];
             index.installed_names().encode(names);
             self.object
@@ -221,6 +255,54 @@ impl LedgerStore {
         self.drains = 0;
         Ok(())
     }
+}
+
+/// #624: what [`serve_clear`] did with a clear of kept names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClearServed {
+    /// The page end to post to the client.
+    pub answer: [u8; PORT_FRAME_BYTES],
+    /// The clear carried out on the index, when it was.
+    pub cleared: Option<Cleared>,
+    /// The index write that failed, when one did; the answer then says `Unavailable`.
+    pub write_failed: Option<Error>,
+}
+
+/// #624: answers `frame` when it is a clear of kept names (`None` for any other request), from
+/// a connection whose capability holds `rights`, on `index` and its entry `ledger` (`None`
+/// when the index could not be opened), the chain's head being `chain`. A clear carried out
+/// is written before the answer whenever the index has anything unwritten, whether or not
+/// this clear matched a name, so `Ok` is never answered while an earlier clear's names are
+/// still on disk; a failed write keeps everything unwritten for the next write and is
+/// answered `Unavailable`.
+pub fn serve_clear<S: Syscalls>(
+    sys: &mut S,
+    ledger: Option<&mut LedgerStore>,
+    index: &mut LedgerIndex,
+    chain: &SegmentHeader,
+    frame: &[u8; PORT_FRAME_BYTES],
+    rights: u32,
+) -> Option<ClearServed> {
+    let loaded = ledger.is_some();
+    let (mut answer, cleared) = answer_clear(loaded.then_some(&mut *index), frame, rights)?;
+    let mut write_failed = None;
+    if let (Some(_), Some(ledger)) = (cleared, ledger) {
+        if index.is_dirty() {
+            if let Err(error) = ledger.write_now(sys, index, chain) {
+                write_failed = Some(error);
+                answer = LedgerRow::End(PageEnd {
+                    status: LedgerStatus::Unavailable,
+                    ..PageEnd::default()
+                })
+                .encode();
+            }
+        }
+    }
+    Some(ClearServed {
+        answer,
+        cleared,
+        write_failed,
+    })
 }
 
 /// Where slot `slot` starts in an index of `version`: after the header and (version 5, #561)

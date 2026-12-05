@@ -284,6 +284,10 @@ pub enum ManifestError {
     LauncherPowerWithoutClient {
         row: usize,
     },
+    /// `Grant::LedgerClearer` without `Grant::LedgerReader` before it (#624).
+    LedgerClearerWithoutReader {
+        row: usize,
+    },
     /// A second row holds `Grant::GraphicsPort`, `Grant::InputSeat`, `Grant::AuditReader`,
     /// `Grant::AuditStore` or `Grant::ConsoleService`.
     DuplicateExclusiveGrant {
@@ -479,6 +483,11 @@ pub const fn validate_manifest(manifest: &[ServiceSpec]) -> Result<(), ManifestE
             {
                 return Err(ManifestError::LauncherPowerWithoutClient { row });
             }
+            if matches!(spec.grants[grant], Grant::LedgerClearer)
+                && !grants_before(spec.grants, grant, Grant::LedgerReader)
+            {
+                return Err(ManifestError::LedgerClearerWithoutReader { row });
+            }
             if matches!(spec.grants[grant], Grant::OpenWith)
                 && !(grants_before(spec.grants, grant, Grant::HomeDirectory)
                     && (grants_before(spec.grants, grant, Grant::LauncherClient)
@@ -626,6 +635,8 @@ pub(super) const fn grant_supported_by_image(grant: Grant, image: ServiceImage) 
                         | ServiceImage::Audit
                 )
         }
+        // #624: only where the person types: the native shells.
+        Grant::LedgerClearer => matches!(image, ServiceImage::NativeShell),
         Grant::ConsoleInput | Grant::TmpObjects | Grant::NetworkClient => {
             matches!(image, ServiceImage::LinuxShell)
         }

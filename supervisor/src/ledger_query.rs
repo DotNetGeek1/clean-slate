@@ -12,9 +12,10 @@ use clean_slate_native_abi::directory::{
     is_tree_id, DOCUMENTS_DIRECTORY_ID, DOCUMENTS_FOLDER_NAME, HOME_DIRECTORY_ID,
 };
 use clean_slate_native_abi::ledger::{
-    LedgerQuery, LedgerRequest, LedgerRow, LedgerStatus, PageEnd, ProgramRow, Seen,
-    LEDGER_FILE_NAME_BYTES, LEDGER_FLAG_APPS, LEDGER_FLAG_DOCUMENTS, LEDGER_FLAG_GONE,
-    LEDGER_FLAG_NAME_CUT, LEDGER_FLAG_NAME_UNREAD, LEDGER_PAGE_ROWS,
+    ClearJudgement, ClearNamesRequest, ClearScope, LedgerQuery, LedgerRequest, LedgerRow,
+    LedgerStatus, PageEnd, ProgramRow, Seen, LEDGER_FILE_NAME_BYTES, LEDGER_FLAG_APPS,
+    LEDGER_FLAG_DOCUMENTS, LEDGER_FLAG_GONE, LEDGER_FLAG_NAME_CUT, LEDGER_FLAG_NAME_UNREAD,
+    LEDGER_PAGE_ROWS,
 };
 use clean_slate_native_abi::object::FolderRecord;
 use clean_slate_native_abi::port::PORT_FRAME_BYTES;
@@ -199,6 +200,81 @@ impl<L: FnMut(u64, &mut dyn FnMut(&FolderRecord) -> bool) -> bool> FileNames for
             None if listed => FileName::AppsGone,
             None => FileName::Unread,
         }
+    }
+}
+
+/// #624: a clear the service carried out: what it was asked and how many names it cleared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cleared {
+    pub request: ClearNamesRequest,
+    pub names: usize,
+}
+
+/// #624: answers `frame` when it is a clear of kept names, from a connection whose capability
+/// holds `rights` (the bits on the request's kernel envelope): `None` for any other request
+/// (answer it with [`answer`]). Judged as the kernel judged it when the service received it
+/// ([`ClearNamesRequest::judge`]), so the record and the answer agree: without
+/// `LEDGER_CLEAR` the answer is [`LedgerStatus::Refused`] and nothing changes; a malformed
+/// clear is a bad request; one naming an app the ledger has no summary of is
+/// [`LedgerStatus::NoSuchApp`]. Otherwise the names are cleared
+/// ([`LedgerIndex::clear_kept_names`]) and the page end's `matching` says how many.
+pub fn answer_clear(
+    index: Option<&mut LedgerIndex>,
+    frame: &Frame,
+    rights: u32,
+) -> Option<(Frame, Option<Cleared>)> {
+    let end = |status, matching| {
+        LedgerRow::End(PageEnd {
+            status,
+            next: 0,
+            matching,
+            rolled: 0,
+        })
+        .encode()
+    };
+    let request = match ClearNamesRequest::judge(frame, rights)? {
+        ClearJudgement::Refused => return Some((end(LedgerStatus::Refused, 0), None)),
+        ClearJudgement::Malformed => return Some((end(LedgerStatus::BadRequest, 0), None)),
+        ClearJudgement::Allowed(request) => request,
+    };
+    let Some(index) = index else {
+        return Some((end(LedgerStatus::Unavailable, 0), None));
+    };
+    let (app, object) = match request.scope {
+        ClearScope::All => (None, None),
+        ClearScope::App => (Some(request.app), None),
+        ClearScope::File => (Some(request.app), Some(request.object)),
+    };
+    if app.is_some_and(|app| !index.apps().iter().any(|summary| summary.app == app)) {
+        return Some((end(LedgerStatus::NoSuchApp, 0), None));
+    }
+    let names = index.clear_kept_names(app, object);
+    let answer = end(LedgerStatus::Ok, u32::try_from(names).unwrap_or(u32::MAX));
+    Some((answer, Some(Cleared { request, names })))
+}
+
+/// #624: the audit service's line for a clear it carried out: how many names, the scope, and
+/// the app (for one app or one file). Never a name or a file id: the console says that the
+/// person cleared names, not what they were. Fits one console message at the largest values.
+pub fn format_cleared(cleared: &Cleared, emit: &mut impl FnMut(&str)) {
+    let scope = match cleared.request.scope {
+        ClearScope::All => "all",
+        ClearScope::App => "app",
+        ClearScope::File => "file",
+    };
+    if cleared.request.scope == ClearScope::All {
+        crate::audit_reader::emit_line(
+            emit,
+            format_args!("[ADT ] ledger cleared={} scope={scope}", cleared.names),
+        );
+    } else {
+        crate::audit_reader::emit_line(
+            emit,
+            format_args!(
+                "[ADT ] ledger cleared={} scope={scope} app={:#x}",
+                cleared.names, cleared.request.app
+            ),
+        );
     }
 }
 
@@ -1077,5 +1153,275 @@ mod tests {
         assert!(!entry(SAVED).known.gone);
         assert!(entry(OUTSIDE).known.is_none(), "never written to the index");
         assert_eq!(walked.get(), before + 1);
+    }
+
+    const SHELL_GONE: u64 = clean_slate_native_abi::directory::FOLDER_ID_BASE + 14;
+    const READ: u32 = clean_slate_capability::Rights::LEDGER_READ.bits();
+    const CLEAR: u32 = clean_slate_capability::Rights::LEDGER_READ
+        .union(clean_slate_capability::Rights::LEDGER_CLEAR)
+        .bits();
+
+    /// #624: Documents' index with two of its files gone, each with its kept name, one live
+    /// file, and a gone file of the shell's own: (index, the gone ids, the live id).
+    fn kept_names() -> (LedgerIndex, [u64; 2], u64) {
+        use clean_slate_capability::{AccessRecord, HolderId, ResourceClass, Rights};
+        use clean_slate_native_abi::directory::FOLDER_ID_BASE;
+        use clean_slate_native_abi::object::FolderEntryKind;
+        const DOCUMENTS_APP: u64 = 0x5305;
+        let (first, second, live) = (
+            FOLDER_ID_BASE + 11,
+            FOLDER_ID_BASE + 12,
+            FOLDER_ID_BASE + 13,
+        );
+        let access = |app: u64, object: u64| {
+            let mut event = AccessRecord::new(
+                HolderId(12),
+                app,
+                ResourceClass::PersistentObject,
+                object,
+                Rights::READ,
+                FileAccess::Create.as_u8(),
+            )
+            .with_detail(DOCUMENTS_DIRECTORY_ID)
+            .into_event();
+            event.timestamp_ns = 10;
+            crate::ledger::tests::bytes_of(&event)
+        };
+        let children = core::cell::RefCell::new(vec![
+            FolderRecord::new(first, 1, 4, FolderEntryKind::File, b"Untitled"),
+            FolderRecord::new(second, 1, 4, FolderEntryKind::File, b"diary"),
+            FolderRecord::new(live, 1, 4, FolderEntryKind::File, b"plan"),
+            FolderRecord::new(SHELL_GONE, 1, 4, FolderEntryKind::File, b"shell-note"),
+        ]);
+        let list = |id: u64, visit: &mut dyn FnMut(&FolderRecord) -> bool| {
+            if id == DOCUMENTS_DIRECTORY_ID {
+                for child in children.borrow().iter() {
+                    if !visit(child) {
+                        break;
+                    }
+                }
+            }
+            true
+        };
+        let mut index = LedgerIndex::new();
+        for object in [first, second, live] {
+            index.apply(&access(DOCUMENTS_APP, object), 0, 1);
+        }
+        index.apply(&access(SHELL, SHELL_GONE), 0, 1);
+        assert_eq!(index.learn_names(&mut FolderNames::new(list)), 4);
+        children.borrow_mut().retain(|child| child.id == live);
+        index.want_all_names();
+        index.learn_names(&mut FolderNames::new(list));
+        (index, [first, second], live)
+    }
+
+    /// Home with every file gone: what a query finds for [`kept_names`]' gone files.
+    struct AllGone;
+    impl FileNames for AllGone {
+        fn name_of(&mut self, _: u64) -> FileName {
+            FileName::Gone { documents: false }
+        }
+    }
+
+    fn named_files(index: &LedgerIndex, app: u64) -> Vec<(u64, Vec<u8>, bool)> {
+        let rows = ask(
+            Some(index),
+            LedgerRequest::new(LedgerQuery::Files, app),
+            &mut AllGone,
+        );
+        rows.iter()
+            .filter_map(|row| match row {
+                LedgerRow::File(file) => Some((
+                    file.object,
+                    file.name[..usize::from(file.name_len)].to_vec(),
+                    file.name_flags & LEDGER_FLAG_GONE != 0,
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn clear(
+        index: Option<&mut LedgerIndex>,
+        request: ClearNamesRequest,
+        rights: u32,
+    ) -> (PageEnd, Option<Cleared>) {
+        let (frame, cleared) = answer_clear(index, &request.encode(), rights).expect("a clear");
+        let Some(LedgerRow::End(end)) = LedgerRow::decode(&frame) else {
+            panic!("an end")
+        };
+        (end, cleared)
+    }
+
+    /// #624: a cleared name is gone from the query's answer; the entry stays, gone, by its id.
+    /// Without the clear right nothing changes and the answer is `Refused`; the scopes clear
+    /// one file, one app, or all; a live file's name is the store's and is not touched.
+    #[test]
+    fn a_cleared_name_no_longer_answers_and_only_the_clear_right_clears() {
+        const DOCUMENTS_APP: u64 = 0x5305;
+        let (mut index, [first, second], live) = kept_names();
+        index.take_dirty();
+        let before = named_files(&index, DOCUMENTS_APP);
+        assert!(
+            before.contains(&(first, b"Untitled".to_vec(), true)),
+            "{before:?}"
+        );
+        assert!(before.contains(&(second, b"diary".to_vec(), true)));
+
+        let file = ClearNamesRequest {
+            scope: ClearScope::File,
+            app: DOCUMENTS_APP,
+            object: first,
+        };
+        let (end, cleared) = clear(Some(&mut index), file, READ);
+        assert_eq!((end.status, cleared), (LedgerStatus::Refused, None));
+        assert_eq!(
+            named_files(&index, DOCUMENTS_APP),
+            before,
+            "nothing changed"
+        );
+        assert_eq!(index.take_dirty(), 0, "nothing to write");
+
+        let (end, cleared) = clear(Some(&mut index), file, CLEAR);
+        assert_eq!((end.status, end.matching), (LedgerStatus::Ok, 1));
+        assert_eq!(
+            cleared,
+            Some(Cleared {
+                request: file,
+                names: 1
+            })
+        );
+        assert_ne!(index.take_dirty(), 0, "the slot is to be written");
+        let after = named_files(&index, DOCUMENTS_APP);
+        assert!(
+            after.contains(&(first, Vec::new(), true)),
+            "by its id: {after:?}"
+        );
+        assert!(after.contains(&(second, b"diary".to_vec(), true)));
+        assert!(!after.iter().any(|(_, name, _)| name == b"Untitled"));
+        // Again: nothing left to clear for that file.
+        assert_eq!(clear(Some(&mut index), file, CLEAR).0.matching, 0);
+
+        let app = ClearNamesRequest {
+            scope: ClearScope::App,
+            app: DOCUMENTS_APP,
+            object: 0,
+        };
+        assert_eq!(clear(Some(&mut index), app, CLEAR).0.matching, 1);
+        let entry = |index: &LedgerIndex, app, object| {
+            index
+                .app(app)
+                .unwrap()
+                .files()
+                .iter()
+                .find(|file| file.object == object)
+                .unwrap()
+                .known
+        };
+        assert!(entry(&index, DOCUMENTS_APP, second).is_none());
+        assert_eq!(
+            entry(&index, DOCUMENTS_APP, live).name(),
+            b"plan",
+            "live: kept"
+        );
+        assert_eq!(
+            entry(&index, SHELL, SHELL_GONE).name(),
+            b"shell-note",
+            "another app's"
+        );
+
+        let all = ClearNamesRequest {
+            scope: ClearScope::All,
+            app: 0,
+            object: 0,
+        };
+        let (end, cleared) = clear(Some(&mut index), all, CLEAR);
+        assert_eq!((end.status, end.matching), (LedgerStatus::Ok, 1));
+        assert_eq!(cleared.map(|c| c.names), Some(1));
+        assert!(entry(&index, SHELL, SHELL_GONE).is_none());
+        assert_eq!(entry(&index, DOCUMENTS_APP, live).name(), b"plan");
+
+        // An app the ledger does not have, a malformed clear, no index, and a query.
+        let nobody = ClearNamesRequest {
+            scope: ClearScope::App,
+            app: 0x5999,
+            object: 0,
+        };
+        assert_eq!(
+            clear(Some(&mut index), nobody, CLEAR).0.status,
+            LedgerStatus::NoSuchApp
+        );
+        let mut malformed = all.encode();
+        malformed[40] = 1;
+        let (frame, cleared) = answer_clear(Some(&mut index), &malformed, CLEAR).unwrap();
+        assert_eq!(cleared, None);
+        assert!(matches!(
+            LedgerRow::decode(&frame),
+            Some(LedgerRow::End(PageEnd {
+                status: LedgerStatus::BadRequest,
+                ..
+            }))
+        ));
+        assert_eq!(clear(None, all, CLEAR).0.status, LedgerStatus::Unavailable);
+        assert_eq!(clear(None, all, READ).0.status, LedgerStatus::Refused);
+        let query = LedgerRequest::new(LedgerQuery::Files, DOCUMENTS_APP).encode();
+        assert!(answer_clear(Some(&mut index), &query, CLEAR).is_none());
+        // A reader's answer path refuses a clear frame as a bad request.
+        let mut rows = Vec::new();
+        answer(Some(&index), &all.encode(), &mut NoNames, |frame| {
+            rows.push(LedgerRow::decode(frame).unwrap());
+            true
+        });
+        assert_eq!(end_of(&rows).status, LedgerStatus::BadRequest);
+    }
+
+    /// #624: the clear's console line fits one message, uncut, at the largest values, and
+    /// names no file.
+    #[test]
+    fn the_cleared_line_fits_one_message() {
+        use crate::audit_reader::AUDIT_LINE_MAX_BYTES;
+        use std::string::{String, ToString};
+        for scope in [ClearScope::All, ClearScope::App, ClearScope::File] {
+            let cleared = Cleared {
+                request: ClearNamesRequest {
+                    scope,
+                    app: if scope == ClearScope::All {
+                        0
+                    } else {
+                        u64::MAX
+                    },
+                    object: if scope == ClearScope::File {
+                        u64::MAX
+                    } else {
+                        0
+                    },
+                },
+                names: crate::ledger::LEDGER_MAX_APPS * crate::ledger::LEDGER_FILES_PER_APP,
+            };
+            let mut lines = Vec::new();
+            format_cleared(&cleared, &mut |line: &str| lines.push(line.to_string()));
+            let [line] = lines.as_slice() else {
+                panic!("{lines:?}")
+            };
+            assert!(line.len() < AUDIT_LINE_MAX_BYTES, "{line}");
+            assert!(!line.ends_with('~'), "{line}");
+            assert!(
+                line.starts_with("[ADT ] ledger cleared=256 scope="),
+                "{line}"
+            );
+        }
+        let mut line = String::new();
+        format_cleared(
+            &Cleared {
+                request: ClearNamesRequest {
+                    scope: ClearScope::File,
+                    app: 0x5305,
+                    object: 0x8000_0000_0000_000b,
+                },
+                names: 1,
+            },
+            &mut |text: &str| line.push_str(text),
+        );
+        assert_eq!(line, "[ADT ] ledger cleared=1 scope=file app=0x5305");
     }
 }

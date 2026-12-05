@@ -139,6 +139,11 @@ pub(crate) struct HeldAuthority {
     pub(crate) ledger_serve: usize,
     /// Every other ledger-class record (a `Grant::LedgerReader` row's `LEDGER_READ`).
     pub(crate) ledger_read: usize,
+    /// #624: those of them that also carry `LEDGER_CLEAR` (a `Grant::LedgerClearer` row's,
+    /// the native shells'). Compared like every other count, so a reader holding the clear
+    /// right without the grant, or a clearer holding a read-only record, does not match its
+    /// row. Not printed: the authority line keeps its fields (`ledger-read` counts the record).
+    pub(crate) ledger_clear: usize,
     /// `READ`-only records on a directory's name table: the ledger's file names (#410).
     pub(crate) ledger_names: usize,
     /// #448: names-only (`INSPECT | DIRECTORY`) records on the apps folder: the desktop shell's
@@ -266,6 +271,7 @@ impl HeldAuthority {
         observe: 1,
         ledger_serve: 0,
         ledger_read: 0,
+        ledger_clear: 0,
         ledger_names: 0,
         app_names: 0,
         handed_over: 0,
@@ -348,6 +354,8 @@ impl HeldAuthority {
             observe: held(Grant::SystemObserver),
             ledger_serve: held(Grant::LedgerService),
             ledger_read: held(Grant::LedgerReader),
+            // #624: the reader's one record carries the clear right too.
+            ledger_clear: held(Grant::LedgerClearer),
             // Home and `Documents/` (#410), and the apps folder (#561).
             ledger_names: 3 * held(Grant::LedgerService),
             app_names: held(Grant::AppNames),
@@ -490,7 +498,12 @@ impl HeldAuthority {
                     ResourceClass::Ledger if record.rights.contains(Rights::AUDIT_READ) => {
                         &mut held.ledger_serve
                     }
-                    ResourceClass::Ledger => &mut held.ledger_read,
+                    ResourceClass::Ledger => {
+                        if record.rights.contains(Rights::LEDGER_CLEAR) {
+                            held.ledger_clear += 1;
+                        }
+                        &mut held.ledger_read
+                    }
                     _ => &mut held.other,
                 };
                 *count += 1;
@@ -1349,6 +1362,66 @@ mod tests {
         }
     }
 
+    /// #624: the clear right on a ledger record is counted apart, so a row whose ledger record
+    /// carries `LEDGER_CLEAR` without `Grant::LedgerClearer` (the monitor's row) fails its
+    /// launch audit, as does a shell whose record lacks it; the line keeps its fields.
+    #[cfg(clean_slate_system_init)]
+    #[test]
+    fn a_ledger_clear_right_must_come_from_the_clearer_grant() {
+        use crate::capability::ledger::{
+            grant_ledger_port, LEDGER_CLEARER_RIGHTS, LEDGER_READER_RIGHTS,
+        };
+        use clean_slate_capability::HolderId;
+        use clean_slate_service_fixtures::manifest::{
+            find_service, SYSTEM_TERMINAL_DESKTOP_MANIFEST,
+        };
+        use clean_slate_service_fixtures::{
+            MONITOR_SERVICE_ID, SYSTEM_SHELL_SERVICE_ID, TERMINAL_SHELL_SERVICE_ID,
+        };
+
+        let row =
+            |id| HeldAuthority::for_row(find_service(SYSTEM_TERMINAL_DESKTOP_MANIFEST, id), true);
+        let monitor = row(MONITOR_SERVICE_ID);
+        assert_eq!((monitor.ledger_read, monitor.ledger_clear), (1, 0));
+        for shell in [SYSTEM_SHELL_SERVICE_ID, TERMINAL_SHELL_SERVICE_ID] {
+            let held = row(shell);
+            assert_eq!((held.ledger_read, held.ledger_clear), (1, 1), "{shell:?}");
+        }
+        let line = std::format!("{}", row(SYSTEM_SHELL_SERVICE_ID));
+        assert!(
+            line.contains(" ledger-serve=0 ledger-read=1 ledger-names=0 "),
+            "{line}"
+        );
+
+        // What the kernel finds: a reader record and a clearer record, on pids of their own.
+        let (reader, clearer) = (0x6240_0001, 0x6240_0002);
+        // Pids of this test alone: no process is registered under them.
+        grant_ledger_port(HolderId(reader), LEDGER_READER_RIGHTS).unwrap();
+        grant_ledger_port(HolderId(clearer), LEDGER_CLEARER_RIGHTS).unwrap();
+        let found = |pid| {
+            let held = HeldAuthority::of(pid);
+            (held.ledger_read, held.ledger_clear)
+        };
+        assert_eq!(found(reader), (1, 0));
+        assert_eq!(found(clearer), (1, 1));
+
+        // The monitor holding the clear right does not match its row; a shell without it
+        // does not match its own.
+        let monitor_with_clear = HeldAuthority {
+            ledger_clear: 1,
+            ..monitor
+        };
+        assert_ne!(monitor_with_clear, monitor);
+        let shell = row(SYSTEM_SHELL_SERVICE_ID);
+        assert_ne!(
+            HeldAuthority {
+                ledger_clear: 0,
+                ..shell
+            },
+            shell
+        );
+    }
+
     #[cfg(clean_slate_system_init)]
     #[test]
     fn a_desktop_request_without_a_display_boots_base() {
@@ -1658,6 +1731,7 @@ mod tests {
             observe,
             ledger_serve,
             ledger_read,
+            ledger_clear,
             ledger_names,
             app_names,
             handed_over,
@@ -1759,6 +1833,10 @@ mod tests {
             ),
             (
                 ledger_read,
+                ReleasedBy::Hook(Hook::RevokeHolderCapabilities),
+            ),
+            (
+                ledger_clear,
                 ReleasedBy::Hook(Hook::RevokeHolderCapabilities),
             ),
             (

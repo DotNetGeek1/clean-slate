@@ -976,11 +976,14 @@ fn system_observe_is_observe_only_and_stays_at_the_root() {
 fn the_ledger_is_read_with_its_own_right_and_served_with_audit_read() {
     assert_eq!(
         Rights::valid_for(ResourceClass::Ledger),
-        Rights::LEDGER_READ.union(Rights::AUDIT_READ)
+        Rights::LEDGER_READ
+            .union(Rights::LEDGER_CLEAR)
+            .union(Rights::AUDIT_READ)
     );
+    // #624: clearing kept names comes only from a manifest row, as serving does.
     assert_eq!(
         Rights::root_only_for(ResourceClass::Ledger),
-        Rights::AUDIT_READ
+        Rights::AUDIT_READ.union(Rights::LEDGER_CLEAR)
     );
     assert!(!Rights::valid_for(ResourceClass::Ledger).contains(Rights::DELEGATE));
     assert_eq!(ResourceClass::Ledger.name(), "ledger");
@@ -988,6 +991,24 @@ fn the_ledger_is_read_with_its_own_right_and_served_with_audit_read() {
     let mut names = alloc::string::String::new();
     Rights::LEDGER_READ.write_names(&mut names).unwrap();
     assert_eq!(names, "ledger_read");
+    // #624: the clear right is the `WRITE` bit, named as the ledger's on a ledger record.
+    assert_eq!(Rights::LEDGER_CLEAR, Rights::WRITE);
+    let mut names = alloc::string::String::new();
+    Rights::LEDGER_CLEAR
+        .union(Rights::LEDGER_READ)
+        .write_names_for(ResourceClass::Ledger, &mut names)
+        .unwrap();
+    assert_eq!(names, "ledger_clear|ledger_read");
+    let refused = crate::AuditEvent::new(
+        crate::AuditKind::Authorize,
+        crate::HolderId(7),
+        ResourceRef::ledger_port(),
+        Rights::LEDGER_CLEAR,
+    )
+    .with_result(Err(crate::CapabilityError::MissingRight));
+    let mut line = alloc::string::String::new();
+    crate::format_audit_line(&refused, &mut line).unwrap();
+    assert!(line.contains(" op=ledger_clear "), "{line}");
     assert_eq!(
         ResourceRef::ledger_port(),
         ResourceRef {

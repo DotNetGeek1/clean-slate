@@ -770,3 +770,265 @@ fn known_file_names_survive_a_reboot_and_a_version_5_index_still_opens() {
     assert!(boot3.index.app(SHELL).unwrap().files()[0].known.is_none());
     assert_eq!(index_version(&mut sys), LEDGER_INDEX_VERSION, "rewritten");
 }
+
+/// The whole index file as it is on disk.
+fn index_bytes(sys: &mut FakeKernel) -> Vec<u8> {
+    let entry = DIRECTORY.open(sys, LEDGER_INDEX_NAME).unwrap();
+    let mut bytes = vec![0u8; entry.len as usize];
+    assert_eq!(
+        entry.object.read_at(sys, 0, &mut bytes).unwrap(),
+        bytes.len()
+    );
+    bytes
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
+}
+
+/// #624: the Documents files the shell made (`KEPT` then `LIVE`).
+const KEPT: u64 = (1 << 63) + 40;
+const LIVE: u64 = (1 << 63) + 41;
+
+/// A Documents folder holding `files`, counting its walks.
+struct Folder {
+    files: Vec<(u64, &'static [u8])>,
+    walks: usize,
+}
+
+impl Folder {
+    fn new(files: &[(u64, &'static [u8])]) -> Self {
+        Self {
+            files: files.to_vec(),
+            walks: 0,
+        }
+    }
+}
+
+impl crate::ledger_query::FileNames for Folder {
+    fn name_of(&mut self, _: u64) -> crate::ledger_query::FileName {
+        crate::ledger_query::FileName::Unread
+    }
+
+    fn walk(
+        &mut self,
+        root: u64,
+        visit: &mut dyn FnMut(&clean_slate_native_abi::object::FolderRecord),
+    ) -> bool {
+        use clean_slate_native_abi::object::{FolderEntryKind, FolderRecord};
+        if root == clean_slate_native_abi::directory::DOCUMENTS_DIRECTORY_ID {
+            self.walks += 1;
+            for (object, name) in &self.files {
+                visit(&FolderRecord::new(
+                    *object,
+                    1,
+                    1,
+                    FolderEntryKind::File,
+                    name,
+                ));
+            }
+        }
+        true
+    }
+}
+
+/// #624: a booted service whose index keeps `diary.txt` for the gone file `KEPT` (written to
+/// disk), beside the live `LIVE`.
+fn kept_on_disk(sys: &mut FakeKernel) -> Service {
+    use clean_slate_capability::{AccessRecord, HolderId, ResourceClass, Rights};
+    let made = |object: u64, t: u64| {
+        let mut event = AccessRecord::new(
+            HolderId(12),
+            SHELL,
+            ResourceClass::PersistentObject,
+            object,
+            Rights::READ,
+            FileAccess::Create.as_u8(),
+        )
+        .with_detail(clean_slate_native_abi::directory::DOCUMENTS_DIRECTORY_ID)
+        .into_event();
+        event.timestamp_ns = t;
+        crate::ledger::tests::bytes_of(&event)
+    };
+    let mut boot = Service::boot(sys);
+    boot.drain(sys, &[made(KEPT, 10), made(LIVE, 11)], false);
+    let mut both = Folder::new(&[(KEPT, b"diary.txt"), (LIVE, b"live.txt")]);
+    assert_eq!(boot.index.learn_names(&mut both), 2);
+    // `KEPT` is then deleted: a walk lists Documents without it.
+    boot.index.want_all_names();
+    boot.index
+        .learn_names(&mut Folder::new(&[(LIVE, b"live.txt")]));
+    let known = boot.index.app(SHELL).unwrap().files()[0].known;
+    assert!(known.gone && known.name() == b"diary.txt", "{known:?}");
+    boot.ledger
+        .after_drain(sys, &mut boot.index, boot.chain.header(), true)
+        .unwrap();
+    assert!(contains(&index_bytes(sys), b"diary.txt"), "kept");
+    boot
+}
+
+/// The kept name of `KEPT` in `index`.
+fn kept(index: &LedgerIndex) -> crate::ledger::KnownName {
+    index
+        .app(SHELL)
+        .unwrap()
+        .files()
+        .iter()
+        .find(|file| file.object == KEPT)
+        .unwrap()
+        .known
+}
+
+/// #624: a kept name the person cleared is gone from `ledger.idx` as soon as the clear is
+/// written, stays gone across a reboot while the file stays gone (the walk after the open
+/// runs, for the live file, and does not bring it back), and a rebuild from the chain cannot
+/// bring it back (the chain holds no names).
+#[test]
+fn a_cleared_name_leaves_the_index_at_once_and_does_not_come_back() {
+    let mut sys = store_kernel();
+    let mut boot1 = kept_on_disk(&mut sys);
+    assert_eq!(boot1.index.clear_kept_names(Some(SHELL), Some(KEPT)), 1);
+    boot1
+        .ledger
+        .write_now(&mut sys, &mut boot1.index, boot1.chain.header())
+        .unwrap();
+    assert!(!contains(&index_bytes(&mut sys), b"diary.txt"), "cleared");
+    assert!(
+        contains(&index_bytes(&mut sys), b"live.txt"),
+        "the live name stays"
+    );
+
+    let mut boot2 = Service::boot(&mut sys);
+    assert_eq!(boot2.source, LedgerSource::Index);
+    let known = kept(&boot2.index);
+    assert!(known.is_none() && known.gone, "{known:?}");
+    assert!(boot2.index.wants_names());
+    let mut documents = Folder::new(&[(LIVE, b"live.txt")]);
+    boot2.index.learn_names(&mut documents);
+    assert_eq!(documents.walks, 1, "the walk after the open ran");
+    assert!(
+        kept(&boot2.index).is_none(),
+        "and did not bring the name back"
+    );
+
+    // A rebuild from the chain: the index names another chain's head, so it is rebuilt.
+    let entry = DIRECTORY.open(&mut sys, LEDGER_INDEX_NAME).unwrap();
+    let mut header = [0u8; LEDGER_HEADER_BYTES];
+    entry.object.read_at(&mut sys, 0, &mut header).unwrap();
+    header[64] ^= 1;
+    entry.object.write_at(&mut sys, 0, &header).unwrap();
+    entry.object.commit(&mut sys).unwrap();
+    let boot3 = Service::boot(&mut sys);
+    assert!(
+        matches!(boot3.source, LedgerSource::Rebuilt(_)),
+        "{:?}",
+        boot3.source
+    );
+    assert!(kept(&boot3.index).is_none());
+    assert!(!contains(&index_bytes(&mut sys), b"diary.txt"));
+}
+
+/// `clear` of `KEPT` as the shell sends it, served on `boot`: (status, names matched, whether
+/// the write failed).
+fn serve(
+    sys: &mut FakeKernel,
+    boot: &mut Service,
+) -> (clean_slate_native_abi::ledger::LedgerStatus, u32, bool) {
+    use clean_slate_native_abi::ledger::{ClearNamesRequest, ClearScope, LedgerRow};
+    let frame = ClearNamesRequest {
+        scope: ClearScope::File,
+        app: SHELL,
+        object: KEPT,
+    }
+    .encode();
+    let rights = clean_slate_capability::Rights::LEDGER_READ
+        .union(clean_slate_capability::Rights::LEDGER_CLEAR)
+        .bits();
+    let served = serve_clear(
+        sys,
+        Some(&mut boot.ledger),
+        &mut boot.index,
+        boot.chain.header(),
+        &frame,
+        rights,
+    )
+    .expect("a clear");
+    let Some(LedgerRow::End(end)) = LedgerRow::decode(&served.answer) else {
+        panic!("an end")
+    };
+    assert_eq!(
+        served.cleared.is_some(),
+        end.status != LedgerStatus::Refused
+    );
+    (end.status, end.matching, served.write_failed.is_some())
+}
+
+/// #624 review M1: a clear whose write fails is answered `Unavailable` and keeps the cleared
+/// slot unwritten, not lost: the same clear again (which matches nothing now) still writes it
+/// and only then answers `Ok`. A periodic write and a reboot later the name is nowhere.
+#[test]
+fn a_failed_clear_write_is_retried_and_never_answered_ok_before_it_is_written() {
+    use clean_slate_native_abi::ledger::LedgerStatus;
+    let mut sys = store_kernel();
+    let mut boot1 = kept_on_disk(&mut sys);
+    sys.fail_object_writes(1);
+    assert_eq!(
+        serve(&mut sys, &mut boot1),
+        (LedgerStatus::Unavailable, 0, true)
+    );
+    assert!(kept(&boot1.index).is_none(), "cleared in the index");
+    assert!(boot1.index.is_dirty(), "and still to be written");
+    assert!(
+        contains(&index_bytes(&mut sys), b"diary.txt"),
+        "not yet on disk"
+    );
+
+    assert_eq!(serve(&mut sys, &mut boot1), (LedgerStatus::Ok, 0, false));
+    assert!(!boot1.index.is_dirty());
+    assert!(!contains(&index_bytes(&mut sys), b"diary.txt"));
+
+    boot1.drain(
+        &mut sys,
+        &[file(SHELL, HOME_FILE, FileAccess::Read, 1, 30)],
+        true,
+    );
+    let boot2 = Service::boot(&mut sys);
+    assert_eq!(boot2.source, LedgerSource::Index);
+    assert!(kept(&boot2.index).is_none());
+    assert!(!contains(&index_bytes(&mut sys), b"diary.txt"));
+}
+
+/// #624 review M1: when the retry's write fails too it is `Unavailable` again, never `Ok`; the
+/// cleared slot is still carried, by the next periodic write, and is gone after a reboot.
+#[test]
+fn a_clear_whose_retry_fails_too_is_written_by_the_next_periodic_write() {
+    use clean_slate_native_abi::ledger::LedgerStatus;
+    let mut sys = store_kernel();
+    let mut boot1 = kept_on_disk(&mut sys);
+    sys.fail_object_writes(1);
+    assert_eq!(
+        serve(&mut sys, &mut boot1),
+        (LedgerStatus::Unavailable, 0, true)
+    );
+    sys.fail_object_writes(1);
+    assert_eq!(
+        serve(&mut sys, &mut boot1),
+        (LedgerStatus::Unavailable, 0, true)
+    );
+    assert!(boot1.index.is_dirty());
+    assert!(contains(&index_bytes(&mut sys), b"diary.txt"));
+
+    boot1.drain(
+        &mut sys,
+        &[file(SHELL, HOME_FILE, FileAccess::Read, 1, 30)],
+        true,
+    );
+    assert!(!boot1.index.is_dirty());
+    assert!(!contains(&index_bytes(&mut sys), b"diary.txt"));
+    let boot2 = Service::boot(&mut sys);
+    assert_eq!(boot2.source, LedgerSource::Index);
+    assert!(kept(&boot2.index).is_none());
+    assert!(!contains(&index_bytes(&mut sys), b"diary.txt"));
+}

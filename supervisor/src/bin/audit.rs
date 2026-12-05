@@ -50,8 +50,8 @@ use clean_slate_supervisor::audit_reader::{
 };
 use clean_slate_supervisor::audit_store::{worth_keeping, AuditStore, Damage, OpenReport};
 use clean_slate_supervisor::ledger::{InstalledNames, LedgerIndex};
-use clean_slate_supervisor::ledger_query::{answer, FolderNames};
-use clean_slate_supervisor::ledger_store::{LedgerSource, LedgerStore};
+use clean_slate_supervisor::ledger_query::{answer, format_cleared, FolderNames};
+use clean_slate_supervisor::ledger_store::{serve_clear, LedgerSource, LedgerStore};
 
 /// Nothing ever sets this bit, so a wait on it ends only at its deadline.
 const WAIT_MASK: u32 = 1;
@@ -214,26 +214,51 @@ impl LedgerPort {
         }
     }
 
-    /// Answers every queued request; a client whose queue is full is disconnected.
-    fn serve(&self, sink: &StoreSink) {
-        let index = sink.ledger.as_ref().map(|_| &*sink.index);
+    /// Answers every queued request; a client whose queue is full is disconnected. #624: a
+    /// clear of kept names (which the kernel recorded as the request was received) is carried
+    /// out on the index, which is written at once, and said on the console without names.
+    fn serve(&self, sink: &mut StoreSink, emit: &mut impl FnMut(&str)) {
         while let Ok(Some(record)) = self.server.recv(&mut Kernel) {
             if record.kind != RecvKind::Request {
                 continue;
             }
-            let mut names = FolderNames::new(|folder, visit| self.list(folder, visit));
             let connection = record.envelope.connection;
             let mut overrun = false;
-            answer(index, &record.frame, &mut names, |frame| {
-                match self.server.post(&mut Kernel, connection, frame) {
-                    Ok(()) => true,
-                    Err(Error::WouldBlock) => {
-                        overrun = true;
-                        false
-                    }
-                    Err(_) => false,
+            let mut post = |frame: &[u8; 64]| match self.server.post(&mut Kernel, connection, frame)
+            {
+                Ok(()) => true,
+                Err(Error::WouldBlock) => {
+                    overrun = true;
+                    false
                 }
-            });
+                Err(_) => false,
+            };
+            let served = serve_clear(
+                &mut Kernel,
+                sink.ledger.as_mut(),
+                sink.index,
+                sink.store.header(),
+                &record.frame,
+                record.envelope.rights,
+            );
+            if let Some(served) = served {
+                if let Some(cleared) = served.cleared {
+                    format_cleared(&cleared, emit);
+                }
+                // A failed write keeps everything unwritten for the next write (the next clear
+                // or the next periodic write) and is answered `Unavailable`.
+                if let Some(error) = served.write_failed {
+                    emit_line(
+                        emit,
+                        format_args!("[ADT ] FAIL ledger write status={:#x}", status(error)),
+                    );
+                }
+                post(&served.answer);
+            } else {
+                let index = sink.ledger.as_ref().map(|_| &*sink.index);
+                let mut names = FolderNames::new(|folder, visit| self.list(folder, visit));
+                answer(index, &record.frame, &mut names, post);
+            }
             if overrun {
                 let _ = self
                     .server
@@ -443,7 +468,7 @@ pub extern "C" fn _start() -> ! {
                 Err(_) => fail(console, b"[ADT ] FAIL WORK_SET WAIT failed"),
             }
             if let Some(port) = port.as_ref() {
-                port.serve(&sink);
+                port.serve(&mut sink, &mut emit);
             }
             let Ok(at) = now(&mut Kernel) else {
                 fail(console, b"[ADT ] FAIL WORK_SET NOW failed");

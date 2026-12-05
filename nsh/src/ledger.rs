@@ -5,6 +5,12 @@
 //! - `ledger APP` shows one app's files, destinations and refusals, newest first, and the
 //!   clipboard pastes it received when there are any (#507).
 //! - `ledger APP files|net|refused|pastes` shows one of those.
+//! - `ledger --forget APP NAME`, `ledger --forget APP` and `ledger --forget --all` (#624) clear
+//!   the names the ledger keeps for gone files (an app's own files in Documents or the apps
+//!   folder, #573): those of APP shown as `NAME (gone)`, all of APP's, or every app's. The
+//!   entries stay, shown by their id. Only a shell may: the clear needs `LEDGER_CLEAR`
+//!   (`Grant::LedgerClearer`, the native shell rows), and the kernel records every clear asked
+//!   for, allowed or refused, on the audit chain without the name.
 //!
 //! `APP` is a name or an app id: a manifest row id (`0x5400`), or a row id and program number
 //! (`0x5400:2`) for a program a row's process spawned (#478), which the ledger keeps as an app
@@ -22,7 +28,8 @@ use core::fmt::Write;
 
 use clean_slate_native_abi::ledger::PasteRow;
 use clean_slate_native_abi::ledger::{
-    AppRow, DestinationRow, FileRow, LedgerQuery, LedgerRow, PageEnd, ProgramRow, RefusalRow, Seen,
+    AppRow, ClearNamesRequest, ClearScope, DestinationRow, FileRow, LedgerQuery, LedgerRow,
+    PageEnd, ProgramRow, RefusalRow, Seen, LEDGER_FLAG_GONE,
 };
 use clean_slate_native_abi::spawn::{app_program, app_row};
 use clean_slate_native_abi::status::{
@@ -44,7 +51,7 @@ pub const LEDGER_TIMEOUT_NS: u64 = 5_000_000_000;
 
 pub static LEDGER: &[Command] = &[Command {
     name: "ledger",
-    usage: "[APP [files|net|refused|pastes]]",
+    usage: "[APP [files|net|refused|pastes]] | --forget APP [NAME] | --forget --all",
     summary: "show what apps touched: files, network, refusals, pastes",
     run: ledger,
 }];
@@ -568,6 +575,13 @@ fn with_ledger<T>(
 fn ledger(cx: &mut Context<'_>, args: &[String]) -> Status {
     match &args[1..] {
         [] => list(cx),
+        [flag, all] if flag == FORGET && all == "--all" => forget(cx, None, None),
+        [flag, app] if flag == FORGET => forget(cx, Some(app), None),
+        [flag, app, name] if flag == FORGET => forget(cx, Some(app), Some(name)),
+        [flag, ..] if flag == FORGET => {
+            cx.error("ledger", FORGET_USAGE);
+            STATUS_USAGE
+        }
         [app] => show(cx, app, &Section::ALL),
         [app, section] => match Section::parse(section) {
             Some(section) => show(cx, app, &[section]),
@@ -583,6 +597,140 @@ fn ledger(cx: &mut Context<'_>, args: &[String]) -> Status {
             cx.error("ledger", "usage: ledger [APP [files|net|refused|pastes]]");
             STATUS_USAGE
         }
+    }
+}
+
+/// #624: the flag that asks for a clear: no app name starts with `-`.
+const FORGET: &str = "--forget";
+const FORGET_USAGE: &str = "usage: ledger --forget APP [NAME] | ledger --forget --all";
+
+/// Whether gone file `row` is the one the person named `name`: as the listing shows it,
+/// without ` (gone)` (`Documents/Untitled`), or by its kept name alone (`Untitled`). Only a
+/// row with a kept name matches; one shown by its id has none to clear.
+pub fn names_gone_file(row: &FileRow, name: &str) -> bool {
+    if row.name_flags & LEDGER_FLAG_GONE == 0 || row.name().is_empty() {
+        return false;
+    }
+    let shown = file_name(row);
+    shown.strip_suffix(" (gone)") == Some(name) || row.name() == name.as_bytes()
+}
+
+/// `cleared 2 kept names of documents (0x5305)`, `cleared 1 kept name` for every app.
+pub fn format_cleared(cleared: u32, of: Option<&str>) -> String {
+    let noun = if cleared == 1 { "name" } else { "names" };
+    match of {
+        Some(label) => format!(
+            "cleared {cleared} kept {noun} of {label}
+"
+        ),
+        None => format!(
+            "cleared {cleared} kept {noun}
+"
+        ),
+    }
+}
+
+/// `ledger --forget` (#624): clears kept names of gone files, for one file of an app (each
+/// gone entry shown by that name), one app, or every app (`app` `None`).
+fn forget(cx: &mut Context<'_>, app: Option<&String>, name: Option<&String>) -> Status {
+    let Some(word) = app else {
+        let request = ClearNamesRequest {
+            scope: ClearScope::All,
+            app: 0,
+            object: 0,
+        };
+        return match with_ledger(cx, |sys, ledger, deadline| {
+            ledger.clear_names(sys, &request, deadline)
+        }) {
+            Ok(cleared) => {
+                cx.out.write_str(&format_cleared(cleared, None));
+                0
+            }
+            Err(error) => {
+                cx.error("ledger", &forget_error(error));
+                1
+            }
+        };
+    };
+    let mut names = gather_names(cx, false);
+    if parse_app_id(word).is_none() && names.named(word).is_empty() {
+        names = gather_names(cx, true);
+    }
+    let app = match pick_app(word, &names) {
+        Ok(app) => app,
+        Err(message) => {
+            cx.error("ledger", &message);
+            return 1;
+        }
+    };
+    let label = names.label(app);
+    let cleared = with_ledger(cx, |sys, ledger, deadline| {
+        let Some(name) = name else {
+            let request = ClearNamesRequest {
+                scope: ClearScope::App,
+                app,
+                object: 0,
+            };
+            return ledger.clear_names(sys, &request, deadline).map(Some);
+        };
+        let (rows, _) = query(sys, ledger, LedgerQuery::Files, app, deadline)?;
+        let objects: Vec<u64> = rows
+            .iter()
+            .filter_map(|row| match row {
+                LedgerRow::File(file) if names_gone_file(file, name) => Some(file.object),
+                _ => None,
+            })
+            .collect();
+        if objects.is_empty() {
+            return Ok(None);
+        }
+        let mut cleared = 0u32;
+        for object in objects {
+            let request = ClearNamesRequest {
+                scope: ClearScope::File,
+                app,
+                object,
+            };
+            cleared = cleared.saturating_add(ledger.clear_names(sys, &request, deadline)?);
+        }
+        Ok(Some(cleared))
+    });
+    match cleared {
+        Ok(Some(cleared)) => {
+            cx.out.write_str(&format_cleared(cleared, Some(&label)));
+            0
+        }
+        Ok(None) => {
+            let name = name.map_or("", String::as_str);
+            cx.error(
+                "ledger",
+                &format!("{label} has no gone file {name} with a kept name"),
+            );
+            1
+        }
+        Err(Error::Failed(STATUS_ENOENT)) => {
+            cx.out.write_str(&format!(
+                "{label}: nothing recorded
+"
+            ));
+            0
+        }
+        Err(error) => {
+            cx.error("ledger", &forget_error(error));
+            1
+        }
+    }
+}
+
+fn forget_error(error: Error) -> String {
+    match error {
+        Error::Failed(STATUS_EACCES) => {
+            "not permitted (this shell may not clear the ledger)".into()
+        }
+        // #624: the index is not loaded, or the clear's write failed (it is kept for the next
+        // write, and asking again writes it first).
+        Error::Failed(STATUS_EIO) => "the ledger could not be written; try again".into(),
+        other => ledger_error(other),
     }
 }
 
