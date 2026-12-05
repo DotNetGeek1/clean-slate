@@ -218,6 +218,14 @@ const COVERAGE: &[(&str, &str, Coverage)] = &[
     // again only to decide the report (`record_app_report`), whose install or removal records
     // this function writes.
     ("capability/object.rs", "handle_record_app", Records),
+    // #623: the service role check is recorded by `authorize_service_role`; the table is read
+    // again only to decide the report (`repeats_lost_event`), whose record this function
+    // writes.
+    (
+        "capability/object.rs",
+        "handle_report_repeats_lost",
+        Records,
+    ),
     (
         "capability/process_control.rs",
         "target_for_denied_log",

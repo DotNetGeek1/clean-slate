@@ -1,7 +1,8 @@
 //! The `ledger` command (#411): what the privacy ledger (#410) says each app touched.
 //!
 //! - `ledger` lists the apps with activity: their files, network destinations and refusals,
-//!   and when each was last seen.
+//!   and when each was last seen; and (#623) how many repeat file accesses the storage
+//!   service lost uncounted when its access ledger was full, which no app is named for.
 //! - `ledger APP` shows one app's files, destinations and refusals, newest first, and the
 //!   clipboard pastes it received when there are any (#507).
 //! - `ledger APP files|net|refused|pastes` shows one of those.
@@ -734,12 +735,27 @@ fn forget_error(error: Error) -> String {
     }
 }
 
+/// #623: the line under the apps listing for file repeat accesses the storage service lost
+/// before counting them, when there are any. It names no app: the kernel could not attest
+/// whose they were. At most 54 bytes, within a console message.
+pub fn format_repeats_lost(lost: u64) -> Option<String> {
+    (lost > 0).then(|| {
+        format!(
+            "(+{lost} file repeats lost, app unknown)
+"
+        )
+    })
+}
+
 fn list(cx: &mut Context<'_>) -> Status {
     let listed = with_ledger(cx, |sys, ledger, deadline| {
-        query(sys, ledger, LedgerQuery::Apps, 0, deadline)
+        let (listed, _) = query(sys, ledger, LedgerQuery::Apps, 0, deadline)?;
+        // #623: best effort: an audit service that does not know the query lists the apps.
+        let lost = ledger.repeats_lost(sys, deadline).unwrap_or(0);
+        Ok((listed, lost))
     });
-    let listed = match listed {
-        Ok((listed, _)) => listed,
+    let (listed, lost) = match listed {
+        Ok(answer) => answer,
         Err(error) => {
             cx.error("ledger", &ledger_error(error));
             return 1;
@@ -761,6 +777,9 @@ fn list(cx: &mut Context<'_>) -> Status {
     }
     add_programs(&mut names, &listed);
     cx.out.write_str(&format_apps(&rows, &names));
+    if let Some(line) = format_repeats_lost(lost) {
+        cx.out.write_str(&line);
+    }
     0
 }
 

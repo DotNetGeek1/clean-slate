@@ -15,8 +15,8 @@ use clean_slate_native_abi::resources::{Personality, ProcessName, ProcessRow, Pr
 use clean_slate_runtime::fake::FakeKernel;
 
 use crate::ledger::{
-    file_name, format_apps, format_bytes, format_destination, format_refusal, format_section,
-    format_seen, parse_app_id, pick_app, Names, Section, LEDGER,
+    file_name, format_apps, format_bytes, format_destination, format_refusal, format_repeats_lost,
+    format_section, format_seen, parse_app_id, pick_app, Names, Section, LEDGER,
 };
 use crate::shell::{Shell, Status};
 
@@ -373,7 +373,8 @@ fn ledger_lists_the_apps_with_activity() {
         .encode(),
         end(2),
     ];
-    sys.server_answer_frames(&[&apps]);
+    // #623: then the repeats lost, none here: no line for them.
+    sys.server_answer_frames(&[&apps, &[end(0)]]);
     let (out, status) = run(&mut sys, "ledger");
     assert_eq!(status, 0, "{out}");
     let lines: Vec<&str> = out.lines().collect();
@@ -385,6 +386,59 @@ fn ledger_lists_the_apps_with_activity() {
     );
     assert!(lines[2].starts_with("0x5304   monitor "), "{out}");
     assert_eq!(requests(&sys)[0].query, LedgerQuery::Apps);
+    assert_eq!(requests(&sys)[1].query, LedgerQuery::RepeatsLost);
+}
+
+/// #623: repeats the storage service lost are shown under the listing, naming no app; an
+/// audit service that does not know the query still has its apps listed, with no such line.
+#[test]
+fn ledger_shows_the_repeats_lost_under_the_listing() {
+    let apps = || {
+        [
+            LedgerRow::App(AppRow {
+                app: SHELL,
+                last: wall(WALL_NS),
+                files: 1,
+                ..AppRow::default()
+            })
+            .encode(),
+            end(1),
+        ]
+    };
+    let mut sys = desktop();
+    let lost = LedgerRow::End(PageEnd {
+        rolled: 17,
+        ..PageEnd::default()
+    })
+    .encode();
+    sys.server_answer_frames(&[&apps(), &[lost]]);
+    let (out, code) = run(&mut sys, "ledger");
+    assert_eq!(code, 0, "{out}");
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 3, "{out}");
+    assert_eq!(lines[2], "(+17 file repeats lost, app unknown)");
+
+    let mut sys = desktop();
+    sys.server_answer_frames(&[&apps(), &[status(LedgerStatus::BadRequest)]]);
+    let (out, code) = run(&mut sys, "ledger");
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(out.lines().count(), 2, "{out}");
+}
+
+/// #623: the repeats-lost line fits one console message (64 bytes) at the largest count, and
+/// there is none for no loss.
+#[test]
+fn the_repeats_lost_line_fits_a_console_message() {
+    assert_eq!(format_repeats_lost(0), None);
+    let longest = format_repeats_lost(u64::MAX).unwrap();
+    assert!(longest.len() <= 64, "{} bytes: {longest}", longest.len());
+    assert_eq!(
+        format_repeats_lost(1).as_deref(),
+        Some(
+            "(+1 file repeats lost, app unknown)
+"
+        )
+    );
 }
 
 /// #478: the audit service names a spawned program in the listing, and `ledger hostile` asks
@@ -416,7 +470,7 @@ fn ledger_names_a_spawned_program_under_its_row() {
     };
     let mut sys = desktop();
     let apps = listing();
-    sys.server_answer_frames(&[&apps]);
+    sys.server_answer_frames(&[&apps, &[end(0)]]);
     let (out, status) = run(&mut sys, "ledger");
     assert_eq!(status, 0, "{out}");
     let lines: Vec<&str> = out.lines().collect();

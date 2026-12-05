@@ -17,6 +17,9 @@ use clean_slate_native_abi::object::{
     OBJECT_OP_CREATE_FILE, OBJECT_OP_CREATE_FOLDER, OBJECT_OP_LIST, OBJECT_OP_LOOKUP,
     OBJECT_OP_OPEN_FOLDER, OBJECT_OP_REMOVE, OBJECT_OP_RENAME,
 };
+use clean_slate_native_abi::object::{
+    FILE_ACCESS_PHASE_REPEATS_LOST, OBJECT_SUBOP_REPORT_REPEATS_LOST,
+};
 use clean_slate_native_abi::picker::{OBJECT_SUBOP_PICK, PICK_MODE_OPEN, PICK_MODE_SAVE};
 use clean_slate_native_abi::status::STATUS_ETIMEDOUT;
 use clean_slate_native_abi::SharedBufferId;
@@ -1794,6 +1797,7 @@ pub(crate) fn handle_syscall(frame: &mut SyscallContext) {
         OBJECT_SUBOP_PICK => handle_pick(frame),
         OBJECT_SUBOP_HAND_OVER => handle_hand_over(frame),
         apps::OBJECT_SUBOP_RECORD_APP => handle_record_app(frame),
+        OBJECT_SUBOP_REPORT_REPEATS_LOST => handle_report_repeats_lost(frame),
         _ => frame.rax = SYSCALL_ENOSYS,
     }
 }
@@ -2684,6 +2688,112 @@ fn handle_record_access(frame: &mut SyscallContext) {
     frame.rax = 0;
 }
 
+/// `OBJECT_SUBOP_REPORT_REPEATS_LOST` (#623): the storage service reports repeat accesses its
+/// full ledger gave up before reporting them. The authority is the access report's, checked
+/// the same way: the object service role (the check audited, a refusal logged), and an access
+/// that fits the request it is serving ([`repeats_lost_event`]). The kernel writes the record,
+/// charged to the service itself: it names no app, file or directory, since the kernel cannot
+/// attest whose repeats they were. `0` only when the ring kept the record (`ENOSPC` when it
+/// did not), so the service reports the count again rather than lose it.
+fn handle_report_repeats_lost(frame: &mut SyscallContext) {
+    let holder = match current_holder() {
+        Ok(holder) => holder,
+        Err(_) => {
+            frame.rax = SYSCALL_EACCES;
+            return;
+        }
+    };
+    if let Err(error) = authorize_service_role(frame.rsi) {
+        log_deny(holder, OBJECT_SERVICE_ROLE_ID, 0, error);
+        frame.rax = error.syscall_status();
+        return;
+    }
+    let report = LostReport {
+        role: frame.rsi,
+        request_id: frame.rdx,
+        object: frame.r10,
+        mode: frame.r8,
+        count: frame.r9,
+    };
+    let decided = super::with_capability_space(|table| {
+        repeats_lost_event(table, queue_mut(), holder, report)
+    });
+    let event = match decided {
+        Ok(event) => event,
+        Err(status) => {
+            frame.rax = status;
+            return;
+        }
+    };
+    // An access record is never merged, so the ring kept it exactly when it is the newest.
+    let newest = || super::audit::with_audit_log(|log| log.newest_sequence());
+    let before = newest();
+    super::audit::record(event);
+    frame.rax = if newest() != before {
+        0
+    } else {
+        SYSCALL_ENOSPC
+    };
+}
+
+/// The registers of an `OBJECT_SUBOP_REPORT_REPEATS_LOST` call (#623).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LostReport {
+    /// The caller's service role handle.
+    role: u64,
+    request_id: u64,
+    /// An access of the request, as an access report names it.
+    object: u64,
+    mode: u64,
+    /// Repeats lost; 0 is no report.
+    count: u64,
+}
+
+/// #623: the record of `service`'s report of lost repeats, if it stands. Refused: a holder
+/// without the object service role (`EACCES`); a zero count, or an access that does not fit
+/// the in-service request exactly as an access report must
+/// ([`ObjectRequestQueue::access_facts`]) (`EINVAL`). The record: a `PersistentObject` access
+/// record charged to `service`, with app 0, object 0 and no directory, phase
+/// `FILE_ACCESS_PHASE_REPEATS_LOST` and the count saturated at `u32::MAX`. The request's own
+/// facts (its client, app and directory) are not written: the lost repeats need not be that
+/// client's.
+fn repeats_lost_event<const N: usize>(
+    table: &CapabilityTable<N>,
+    queue: &ObjectRequestQueue,
+    service: HolderId,
+    report: LostReport,
+) -> Result<AuditEvent, u64> {
+    let role = CapabilityHandle::decode(report.role).map_err(|_| SYSCALL_EACCES)?;
+    table
+        .authorize(
+            service,
+            role,
+            ResourceRef::object(OBJECT_SERVICE_ROLE_ID),
+            Rights::INSPECT,
+        )
+        .map_err(|_| SYSCALL_EACCES)?;
+    let mode = u8::try_from(report.mode)
+        .ok()
+        .and_then(FileAccess::from_u8)
+        .ok_or(SYSCALL_EINVAL)?;
+    if report.count == 0 {
+        return Err(SYSCALL_EINVAL);
+    }
+    queue
+        .access_facts(report.request_id, report.object, mode)
+        .ok_or(SYSCALL_EINVAL)?;
+    Ok(AccessRecord::new(
+        service,
+        0,
+        ResourceClass::PersistentObject,
+        0,
+        Rights::empty(),
+        FILE_ACCESS_PHASE_REPEATS_LOST,
+    )
+    .with_count(u32::try_from(report.count).unwrap_or(u32::MAX))
+    .into_event())
+}
+
 /// `OBJECT_SUBOP_RECORD_APP` (#561): the storage service reports that the request it is
 /// serving installed or removed an app (`clean_slate_native_abi::apps`). The role check is
 /// audited as every service-role use is; [`record_app_report`] makes the decision and builds
@@ -2946,6 +3056,200 @@ mod tests {
         assert_eq!(plain_request.request_id, plain);
         assert_eq!(plain_request.directory, OBJECT_NO_DIRECTORY);
         assert_eq!(queue.access_facts(plain, 9, FileAccess::Read), None);
+    }
+
+    /// #623: a report of lost repeats stands only from the object service role, only with an
+    /// access that fits a request in service (the access report's own check), and only with a
+    /// count; its record is the service's own, names no app, file or directory, and saturates.
+    #[test]
+    fn repeats_lost_reports_need_the_service_role_and_a_request_in_service() {
+        let home = directory::HOME_DIRECTORY_ID;
+        let file = directory::FOLDER_ID_BASE + 12;
+        let (client, service, intruder) = (HolderId(3), HolderId(2), HolderId(9));
+        let mut table = CapabilityTable::<8>::new();
+        let role = table
+            .grant(
+                service,
+                ResourceRef::object(OBJECT_SERVICE_ROLE_ID),
+                Rights::INSPECT,
+                Provenance::root(service),
+            )
+            .unwrap()
+            .encode();
+        let mut queue = ObjectRequestQueue::new();
+        let read = queue.submit(client, OBJECT_OP_READ, file, 0, &[]).unwrap();
+        queue.set_origin(read, 0x21, home);
+        let audit = 0x004F_0000;
+        let unledgered = queue
+            .submit(client, OBJECT_OP_READ, audit + 1, 0, &[])
+            .unwrap();
+        queue.set_origin(unledgered, 0x30, audit);
+        let report = |request_id, object, count| LostReport {
+            role,
+            request_id,
+            object,
+            mode: u64::from(FileAccess::Read.as_u8()),
+            count,
+        };
+        // Pending, not in service: refused.
+        assert_eq!(
+            repeats_lost_event(&table, &queue, service, report(read, file, 3)),
+            Err(SYSCALL_EINVAL)
+        );
+        queue.service_next().unwrap();
+        // Not the role's holder: refused, whatever it names.
+        assert_eq!(
+            repeats_lost_event(&table, &queue, intruder, report(read, file, 3)),
+            Err(SYSCALL_EACCES)
+        );
+        assert_eq!(
+            repeats_lost_event(
+                &table,
+                &queue,
+                service,
+                LostReport {
+                    role: 0,
+                    ..report(read, file, 3)
+                }
+            ),
+            Err(SYSCALL_EACCES)
+        );
+        // An access the request did not make, a mode that is none, or nothing lost: refused.
+        assert_eq!(
+            repeats_lost_event(&table, &queue, service, report(read, file + 1, 3)),
+            Err(SYSCALL_EINVAL)
+        );
+        for mode in [5, 99, u64::MAX] {
+            assert_eq!(
+                repeats_lost_event(
+                    &table,
+                    &queue,
+                    service,
+                    LostReport {
+                        mode,
+                        ..report(read, file, 3)
+                    }
+                ),
+                Err(SYSCALL_EINVAL)
+            );
+        }
+        assert_eq!(
+            repeats_lost_event(&table, &queue, service, report(read, file, 0)),
+            Err(SYSCALL_EINVAL)
+        );
+        let event = repeats_lost_event(&table, &queue, service, report(read, file, 3)).unwrap();
+        let record = AccessRecord::from_event(&event).unwrap();
+        assert_eq!(
+            record,
+            AccessRecord::new(
+                service,
+                0,
+                ResourceClass::PersistentObject,
+                0,
+                Rights::empty(),
+                FILE_ACCESS_PHASE_REPEATS_LOST
+            )
+            .with_count(3)
+        );
+        assert_eq!(event.charged_holder(), service, "the service's own row");
+        assert_eq!(event.flags, 0);
+        let saturated = repeats_lost_event(&table, &queue, service, report(read, file, u64::MAX));
+        assert_eq!(saturated.unwrap().count, u32::MAX);
+        // A request the ledger never records (a service's own store) carries none.
+        queue.service_next().unwrap();
+        assert_eq!(
+            repeats_lost_event(&table, &queue, service, report(unledgered, audit + 1, 3)),
+            Err(SYSCALL_EINVAL)
+        );
+        // Completed: no longer in service.
+        queue.service_complete(read, 0, &[]).unwrap();
+        assert_eq!(
+            repeats_lost_event(&table, &queue, service, report(read, file, 3)),
+            Err(SYSCALL_EINVAL)
+        );
+    }
+
+    /// #623 with #504: a looping storage service reporting lost repeats as fast as it can holds
+    /// at most its own ledger budget of such records, pushes out no other holder's records
+    /// (ledger or ordinary), and its role checks between them merge into one record (the ring
+    /// looks past access records).
+    #[test]
+    fn a_flood_of_lost_reports_stays_in_the_services_own_budget() {
+        use clean_slate_capability::{event_for, BoundedAuditLog, AUDIT_LEDGER_BUDGET};
+        let (client, service, other) = (HolderId(3), HolderId(2), HolderId(5));
+        let home = directory::HOME_DIRECTORY_ID;
+        let file = directory::FOLDER_ID_BASE + 12;
+        let mut table = CapabilityTable::<8>::new();
+        let role = table
+            .grant(
+                service,
+                ResourceRef::object(OBJECT_SERVICE_ROLE_ID),
+                Rights::INSPECT,
+                Provenance::root(service),
+            )
+            .unwrap()
+            .encode();
+        let mut queue = ObjectRequestQueue::new();
+        let read = queue.submit(client, OBJECT_OP_READ, file, 0, &[]).unwrap();
+        queue.set_origin(read, 0x21, home);
+        queue.service_next().unwrap();
+        let mut log = BoundedAuditLog::<256>::new();
+        // Others' records first: a client's file access and another holder's use.
+        let facts = queue.access_facts(read, file, FileAccess::Read).unwrap();
+        log.record_event(file_access_event(facts, file, FileAccess::Read, 1));
+        let others_use = event_for(
+            0,
+            other,
+            ResourceRef::object(7),
+            Rights::READ,
+            CapabilityHandle::INVALID,
+            0,
+            Ok(()),
+        );
+        log.record_event(others_use);
+        let role_use = event_for(
+            0,
+            service,
+            ResourceRef::object(OBJECT_SERVICE_ROLE_ID),
+            Rights::INSPECT,
+            CapabilityHandle::decode(role).unwrap(),
+            0,
+            Ok(()),
+        );
+        let report = LostReport {
+            role,
+            request_id: read,
+            object: file,
+            mode: u64::from(FileAccess::Read.as_u8()),
+            count: 1,
+        };
+        for _ in 0..1000 {
+            log.record_event(role_use);
+            log.record_event(repeats_lost_event(&table, &queue, service, report).unwrap());
+        }
+        let mut out = [AuditEvent::new(
+            AuditKind::Lost,
+            HolderId::KERNEL,
+            ResourceRef::object(0),
+            Rights::empty(),
+        ); 256];
+        let (read, _) = log.read_from(0, &mut out);
+        let held = &out[..read];
+        let lost_records = held
+            .iter()
+            .filter(|event| event.charged_holder() == service && event.kind == AuditKind::Access)
+            .count();
+        assert!(lost_records <= AUDIT_LEDGER_BUDGET, "{lost_records}");
+        let role_records: Vec<_> = held
+            .iter()
+            .filter(|event| event.charged_holder() == service && event.kind == AuditKind::Authorize)
+            .collect();
+        assert_eq!(role_records.len(), 1, "the role checks fold");
+        assert_eq!(role_records[0].count, 1000);
+        assert!(held
+            .iter()
+            .any(|event| event.charged_holder() == client && event.kind == AuditKind::Access));
+        assert!(held.iter().any(|event| event.charged_holder() == other));
     }
 
     /// A version 2 record for `greeter` (#563), as the installer writes it.

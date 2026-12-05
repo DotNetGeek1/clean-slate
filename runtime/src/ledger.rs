@@ -76,6 +76,20 @@ impl Ledger {
         Ok(end.matching)
     }
 
+    /// #623: the file repeat accesses the storage service reported lost before counting them
+    /// (its access ledger was full), as the ledger keeps them: no app is named for them. An
+    /// audit service that does not know the query answers `EINVAL`.
+    pub fn repeats_lost<S: Syscalls>(self, sys: &mut S, deadline: Deadline) -> Result<u64, Error> {
+        let request = LedgerRequest::new(LedgerQuery::RepeatsLost, 0);
+        // The answer is a page end alone.
+        let mut stray = false;
+        let end = self.exchange(sys, &request.encode(), deadline, |_| stray = true)?;
+        if stray {
+            return Err(Error::Failed(STATUS_EINVAL));
+        }
+        Ok(end.rolled)
+    }
+
     /// Sends `frame` and reads the answer: each row to `row`, then the page end.
     fn exchange<S: Syscalls>(
         self,
@@ -627,6 +641,35 @@ mod tests {
         sys.server_post(&end(LedgerStatus::Ok, 0, 1));
         assert_eq!(
             ledger.clear_names(&mut sys, &request, Deadline::NEVER),
+            Err(Error::Failed(STATUS_EINVAL))
+        );
+    }
+
+    /// #623: the repeats-lost query sends its own request and reads one page end's count; a
+    /// row before the end is no answer to it.
+    #[test]
+    fn repeats_lost_reads_the_count_of_one_page_end() {
+        let mut sys = FakeKernel::new();
+        let ledger = ledger(&mut sys);
+        sys.server_post(
+            &LedgerRow::End(PageEnd {
+                rolled: 12,
+                ..PageEnd::default()
+            })
+            .encode(),
+        );
+        assert_eq!(ledger.repeats_lost(&mut sys, Deadline::NEVER), Ok(12));
+        let request = LedgerRequest::decode(&sys.server_recv_frame().unwrap()).unwrap();
+        assert_eq!(request.query, LedgerQuery::RepeatsLost);
+        sys.server_post(&end(LedgerStatus::BadRequest, 0, 0));
+        assert_eq!(
+            ledger.repeats_lost(&mut sys, Deadline::NEVER),
+            Err(Error::Failed(STATUS_EINVAL))
+        );
+        sys.server_post(&file(1));
+        sys.server_post(&end(LedgerStatus::Ok, 0, 1));
+        assert_eq!(
+            ledger.repeats_lost(&mut sys, Deadline::NEVER),
             Err(Error::Failed(STATUS_EINVAL))
         );
     }

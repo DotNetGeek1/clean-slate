@@ -20,9 +20,10 @@
 //!
 //! An index of an earlier version (1, before the paste blocks of #507; 2, before the program
 //! names and unfiled count of #478; 3, before closed summaries of #525; 4, before the
-//! installed programs' names of #561; 5, before the names of files that are gone of #573) is
-//! loaded as it is, version 1 with no pastes, every block of version 1 or 2 a row's, none of an
-//! earlier version than 4 closed, no installed names before 5 and no known file names before 6,
+//! installed programs' names of #561; 5, before the names of files that are gone of #573; 6,
+//! before the count of repeats lost of #623) is loaded as it is, version 1 with no pastes, every
+//! block of version 1 or 2 a row's, none of an earlier version than 4 closed, no installed
+//! names before 5, no known file names before 6 and no repeats lost before 7,
 //! and written whole in the current version at once, so the slots are never a mix of two
 //! layouts. However it was loaded, every slot's file names are looked up again after the open
 //! (#573: `LedgerIndex::want_all_names`).
@@ -40,7 +41,8 @@ use crate::ledger::{
     ledger_index_bytes, ledger_names_bytes, ledger_slot_bytes, LedgerHeader, LedgerIndex,
     LEDGER_APP_BLOCK_BYTES, LEDGER_FILE_NAMES_BLOCK_BYTES, LEDGER_HEADER_BYTES, LEDGER_INDEX_BYTES,
     LEDGER_INDEX_NAME, LEDGER_INDEX_VERSION, LEDGER_INDEX_VERSION_1, LEDGER_INDEX_VERSION_3,
-    LEDGER_INDEX_VERSION_4, LEDGER_MAX_APPS, LEDGER_NAMES_BLOCK_BYTES, LEDGER_PASTE_BLOCK_BYTES,
+    LEDGER_INDEX_VERSION_4, LEDGER_INDEX_VERSION_6, LEDGER_MAX_APPS, LEDGER_NAMES_BLOCK_BYTES,
+    LEDGER_PASTE_BLOCK_BYTES,
 };
 use crate::ledger_query::{answer_clear, Cleared};
 
@@ -244,6 +246,7 @@ impl LedgerStore {
             apps_rolled: index.apps_rolled,
             app_count: index.apps().len() as u64,
             unfiled: index.unfiled,
+            repeats_lost: index.repeats_lost,
             head: head.head,
         };
         self.object.write_at(sys, 0, &header.encode())?;
@@ -383,7 +386,7 @@ fn load<S: Syscalls>(
             }
         }
         // #573: the known file names, from version 6, through the block's buffer.
-        if version >= LEDGER_INDEX_VERSION {
+        if version >= LEDGER_INDEX_VERSION_6 {
             let at = at + (LEDGER_APP_BLOCK_BYTES + LEDGER_PASTE_BLOCK_BYTES) as u64;
             let names = &mut block[..LEDGER_FILE_NAMES_BLOCK_BYTES];
             let names: &mut [u8; LEDGER_FILE_NAMES_BLOCK_BYTES] =
@@ -407,6 +410,7 @@ fn load<S: Syscalls>(
     }
     index.apps_rolled = header.apps_rolled;
     index.unfiled = header.unfiled;
+    index.repeats_lost = header.repeats_lost;
     // Loading marked nothing to write.
     index.take_dirty();
     // #525: a summary whose program the table names differently now is closed at once, and

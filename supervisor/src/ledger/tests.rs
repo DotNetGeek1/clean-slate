@@ -36,6 +36,43 @@ pub(crate) fn file(app: u64, object: u64, mode: FileAccess, count: u32, t: u64) 
     bytes_of(&event)
 }
 
+/// #623: the kernel's repeats-lost record, as `OBJECT_SUBOP_REPORT_REPEATS_LOST` writes it:
+/// charged to the storage service (`service`), naming no app, no file and no directory.
+pub(crate) fn repeats_lost(service: u64, count: u32, t: u64) -> [u8; 64] {
+    let mut event = AccessRecord::new(
+        HolderId(service),
+        0,
+        ResourceClass::PersistentObject,
+        0,
+        Rights::empty(),
+        FILE_ACCESS_PHASE_REPEATS_LOST,
+    )
+    .with_count(count)
+    .into_event();
+    event.timestamp_ns = t;
+    bytes_of(&event)
+}
+
+/// #623: a repeats-lost record adds its count to the index's figure and files nothing under
+/// any app; the counts add up, saturating; a file record between is filed as ever.
+#[test]
+fn repeats_lost_are_counted_for_no_app() {
+    let mut index = LedgerIndex::new();
+    index.apply(&repeats_lost(2, 3, 10), 0, 1);
+    assert_eq!(index.repeats_lost, 3);
+    assert!(index.apps().is_empty(), "no app is named for them");
+    index.apply(&file(SHELL, HOME_FILE, FileAccess::Read, 1, 11), 0, 1);
+    index.apply(&repeats_lost(2, 4, 12), 0, 1);
+    assert_eq!(index.repeats_lost, 7);
+    assert_eq!(index.apps().len(), 1);
+    assert_eq!(index.app(SHELL).unwrap().files()[0].count, 1);
+    index.repeats_lost = u64::MAX - 1;
+    index.apply(&repeats_lost(2, u32::MAX, 13), 0, 1);
+    assert_eq!(index.repeats_lost, u64::MAX);
+    index.clear();
+    assert_eq!(index.repeats_lost, 0);
+}
+
 pub(crate) fn net(app: u64, dest: NetDestination, phase: NetAccessPhase, t: u64) -> AccessRecord {
     let mut record = AccessRecord::new(
         HolderId(12),
@@ -334,6 +371,7 @@ fn a_summary_round_trips_through_its_block() {
 fn a_header_round_trips_and_junk_is_refused() {
     let header = LedgerHeader {
         unfiled: 9,
+        repeats_lost: 11,
         segment: 2,
         records: 40,
         apps_rolled: 1,
@@ -878,27 +916,40 @@ fn a_paste_block_round_trips_and_junk_is_refused() {
     assert!(!empty.decode_pastes(&pastes));
 }
 
-/// #478: a version 3 (and, #525, 4, and #561, 5) header holds the unfiled count at 48; a
-/// version 1 or 2 header (#507) must leave 48..64 zero, as those versions did, and still
-/// decodes with none.
+/// #478: a version 3 (and, #525, 4, #561, 5, and #573, 6) header holds the unfiled count at
+/// 48; a version 1 or 2 header (#507) must leave 48..64 zero, as those versions did, and still
+/// decodes with none. #623: a version 7 header holds the repeats lost at 56, which every
+/// earlier version leaves zero.
 #[test]
-fn version_1_to_6_headers_decode_and_others_do_not() {
+fn version_1_to_7_headers_decode_and_others_do_not() {
     let header = LedgerHeader {
         segment: 1,
         records: 3,
         apps_rolled: 0,
         app_count: 1,
         unfiled: 5,
+        repeats_lost: 0,
         head: [1; 32],
     };
-    let mut bytes = header.encode();
+    let lost = LedgerHeader {
+        repeats_lost: 300,
+        ..header
+    };
+    let mut bytes = lost.encode();
     assert_eq!(LedgerHeader::version(&bytes), Some(LEDGER_INDEX_VERSION));
-    assert_eq!(LEDGER_INDEX_VERSION, 6);
+    assert_eq!(LEDGER_INDEX_VERSION, 7);
+    assert_eq!(LedgerHeader::decode(&bytes), Some(lost));
+    // Before version 7, 56..64 stay zero: a count there is not one that version wrote.
+    for version in [LEDGER_INDEX_VERSION_3, LEDGER_INDEX_VERSION_6] {
+        bytes[8] = version as u8;
+        assert_eq!(LedgerHeader::decode(&bytes), None, "version {version}");
+    }
+    bytes[56..64].fill(0);
+    bytes[8] = LEDGER_INDEX_VERSION as u8;
     assert_eq!(LedgerHeader::decode(&bytes), Some(header));
-    bytes[56] = 1;
-    assert_eq!(LedgerHeader::decode(&bytes), None, "56..64 stay zero");
-    bytes[56] = 0;
-    // #525, #561: versions 3 and 4 have the same header as version 5.
+    // #525, #561, #573: versions 3 to 6 have the same header as version 7, without the count.
+    bytes[8] = LEDGER_INDEX_VERSION_6 as u8;
+    assert_eq!(LedgerHeader::decode(&bytes), Some(header));
     bytes[8] = LEDGER_INDEX_VERSION_3 as u8;
     assert_eq!(LedgerHeader::version(&bytes), Some(LEDGER_INDEX_VERSION_3));
     assert_eq!(LedgerHeader::decode(&bytes), Some(header));
@@ -917,7 +968,7 @@ fn version_1_to_6_headers_decode_and_others_do_not() {
         bytes[8] = version as u8;
         assert_eq!(LedgerHeader::decode(&bytes), Some(old), "version {version}");
     }
-    for version in [0, 7] {
+    for version in [0, 8] {
         bytes[8] = version;
         assert_eq!(LedgerHeader::version(&bytes), None);
         assert_eq!(LedgerHeader::decode(&bytes), None);
@@ -929,11 +980,13 @@ fn version_1_to_6_headers_decode_and_others_do_not() {
             LEDGER_APP_BLOCK_BYTES + LEDGER_PASTE_BLOCK_BYTES
         );
     }
-    // #573: the file names block after the pastes.
-    assert_eq!(
-        ledger_slot_bytes(6),
-        LEDGER_APP_BLOCK_BYTES + LEDGER_PASTE_BLOCK_BYTES + LEDGER_FILE_NAMES_BLOCK_BYTES
-    );
+    // #573: the file names block after the pastes; #623: version 7's slots are version 6's.
+    for version in [6, 7] {
+        assert_eq!(
+            ledger_slot_bytes(version),
+            LEDGER_APP_BLOCK_BYTES + LEDGER_PASTE_BLOCK_BYTES + LEDGER_FILE_NAMES_BLOCK_BYTES
+        );
+    }
 }
 
 /// #525 review NIT-2: a paste entry's name tag always has bit 0 set; a block with a tag that
