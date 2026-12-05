@@ -15,8 +15,9 @@ use crate::arch::x86_64::port::{
     port_in, port_in_u16, port_in_u32, port_out, port_out_u16, port_out_u32,
 };
 use crate::device::pci::{
-    find_single_function, release_intx, route_intx, IntxRoute, MsixCapability, PciFunction,
-    PCI_COMMAND_BUS_MASTER, PCI_COMMAND_IO_SPACE,
+    find_single_function, release_intx, route_intx, IntxRoute, MsixCapability, PciConfigWrite,
+    PciFunction, PCI_COMMAND_BUS_MASTER, PCI_COMMAND_INTX_DISABLE, PCI_COMMAND_IO_SPACE,
+    PCI_COMMAND_OFFSET,
 };
 use crate::diagnostics::log::kernel_log_fmt;
 use crate::interrupt::irq::{allocate_device_vector, msi_message, release_device_vector};
@@ -630,10 +631,14 @@ impl VirtioBlockDevice {
                 self.reset_failed = true;
                 // Leave the device stopped rather than half programmed. A
                 // status that would not clear may mean the device still runs,
-                // so bus mastering goes off too: no DMA can then reach a
-                // buffer the queue hands back after this (#539).
+                // so it is cut off on the bus too (#539).
                 self.registers.write_u8(VIRTIO_PCI_STATUS, 0);
-                self.function.update_command(0, PCI_COMMAND_BUS_MASTER);
+                let command = isolate_failed_function(&self.function);
+                if command & PCI_COMMAND_BUS_MASTER != 0 {
+                    kernel_log_fmt(format_args!(
+                        "[BLK ] bus mastering stayed on command={command:#06x}\n"
+                    ));
+                }
                 kernel_log_fmt(format_args!(
                     "[BLK ] device reset failed: {}\n",
                     error.as_str()
@@ -697,13 +702,7 @@ impl VirtioBlockDevice {
     /// Lend the DMA region out as a buffer of `len` bytes, or `None` while it
     /// is already lent, too small, or in use by a request in flight.
     pub(crate) fn lease_dma_buffer(&self, len: usize) -> Option<DmaBuffer> {
-        if len > DMA_DATA_BUFFER_BYTES || self.in_flight.is_some() {
-            return None;
-        }
-        DMA_DATA_LEASED
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .ok()?;
-        Some(DmaBuffer { len })
+        lease_dma_data(len, self.in_flight.is_some())
     }
 
     /// Submit a read straight into `buffer`; the data is there once
@@ -956,6 +955,30 @@ impl VirtioBlockDevice {
             _ => Err(BlockIoError::Transport(BlockTransportError::DeviceFault)),
         }
     }
+}
+
+/// Lend [`DMA_DATA`] unless it is lent, too small, or a request (a copying
+/// one included) is in flight on it.
+fn lease_dma_data(len: usize, request_in_flight: bool) -> Option<DmaBuffer> {
+    if len > DMA_DATA_BUFFER_BYTES || request_in_flight {
+        return None;
+    }
+    DMA_DATA_LEASED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .ok()?;
+    Some(DmaBuffer { len })
+}
+
+/// Cut a device whose reset failed off the bus: bus mastering off, so it can
+/// no longer DMA into a buffer handed back after the failure, and INTx
+/// disabled, so it cannot hold a shared interrupt line asserted. Writing the
+/// dword with a zero status half clears no RW1C status bits. Returns the
+/// command register as read back.
+fn isolate_failed_function<C: PciConfigWrite>(config: &C) -> u16 {
+    let command = config.read_u16(PCI_COMMAND_OFFSET);
+    let isolated = (command | PCI_COMMAND_INTX_DISABLE) & !PCI_COMMAND_BUS_MASTER;
+    config.write_u32(PCI_COMMAND_OFFSET, u32::from(isolated));
+    config.read_u16(PCI_COMMAND_OFFSET)
 }
 
 /// The copying submissions write or read [`DMA_DATA`] themselves, so they
@@ -1267,6 +1290,53 @@ fn encode_device_id(function: PciFunction) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::device::pci::{FakeConfigSpace, PciConfigRead};
+
+    /// One test owns the lease of the static region, so no other test races it.
+    #[test]
+    fn the_dma_region_is_lent_once_and_copying_submits_refuse_meanwhile() {
+        assert!(ensure_dma_data_not_leased().is_ok());
+        assert!(
+            lease_dma_data(512, true).is_none(),
+            "no lease while a copying request is in flight"
+        );
+        assert!(lease_dma_data(DMA_DATA_BUFFER_BYTES + 1, false).is_none());
+
+        let mut buffer = lease_dma_data(1024, false).expect("the region is free");
+        assert_eq!(buffer.as_ref().len(), 1024);
+        buffer.as_mut().fill(0x5c);
+        assert!(lease_dma_data(512, false).is_none(), "lent only once");
+        assert_eq!(
+            ensure_dma_data_not_leased(),
+            Err(BlockIoError::Transport(BlockTransportError::ResetRequired))
+        );
+
+        drop(buffer);
+        assert!(ensure_dma_data_not_leased().is_ok());
+        let again = lease_dma_data(DMA_DATA_BUFFER_BYTES, false).expect("returned on drop");
+        drop(again);
+    }
+
+    #[test]
+    fn a_failed_reset_turns_bus_mastering_off_and_disables_intx() {
+        let config = FakeConfigSpace::new();
+        config.set_u16(
+            PCI_COMMAND_OFFSET,
+            PCI_COMMAND_IO_SPACE | PCI_COMMAND_BUS_MASTER,
+        );
+
+        let command = isolate_failed_function(&config);
+
+        assert_eq!(command, PCI_COMMAND_IO_SPACE | PCI_COMMAND_INTX_DISABLE);
+        assert_eq!(config.read_u16(PCI_COMMAND_OFFSET), command);
+        assert_eq!(
+            config.writes(),
+            [(
+                PCI_COMMAND_OFFSET,
+                u32::from(PCI_COMMAND_IO_SPACE | PCI_COMMAND_INTX_DISABLE)
+            )]
+        );
+    }
 
     #[test]
     fn queue_layout_rejects_tiny_and_large_sizes() {

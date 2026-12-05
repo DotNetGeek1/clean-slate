@@ -49,6 +49,8 @@ pub(crate) trait QueueHardware {
     fn now_ns(&self) -> u64;
 
     /// Whether the device takes requests; a failed reset leaves it closed.
+    /// Informational only (logs): the queue never checks it and relies on
+    /// `start` refusing a closed device instead.
     fn is_ready(&self) -> bool;
 
     /// A buffer of `len` bytes from the bounded pool, or `None` when every
@@ -63,7 +65,10 @@ pub(crate) trait QueueHardware {
     ) -> Result<(), BlockIoError>;
 
     /// The next request the device finished. Once it is returned the device
-    /// no longer touches that request's buffer.
+    /// no longer touches that request's buffer. A `Timeout` or
+    /// `ResetRequired` result, or an ID the device does not hold, makes the
+    /// queue call `reset` at once, even if the device already reset itself,
+    /// so `reset` must be harmless on a device holding nothing.
     fn poll(&mut self) -> Option<(RequestId, Result<(), BlockIoError>)>;
 
     /// Stop the device and forget every request it holds. When this returns,
@@ -223,7 +228,10 @@ impl<H: QueueHardware, const N: usize> DeviceBlockQueue<H, N> {
         slot.state = SlotState::Done(outcome);
         let (id, kind) = (slot.id, slot.request.kind());
         if matches!(outcome, Outcome::TimedOut | Outcome::Reset) {
-            self.reset_device();
+            // Only `harvest` ends a request this way: the device reported it.
+            // Reset it whatever else it holds; a device need not have stopped
+            // itself.
+            self.reset_device(true);
         } else if kind == RequestKind::Flush && outcome != Outcome::Completed {
             for slot in self.slots.iter_mut().flatten() {
                 if slot.id > id && slot.state == SlotState::Waiting {
@@ -233,11 +241,12 @@ impl<H: QueueHardware, const N: usize> DeviceBlockQueue<H, N> {
         }
     }
 
-    /// Reset the device if it holds anything, then end every request it held
-    /// `Reset` and every waiting one `Cancelled`. The reset comes first, so no
-    /// buffer can be taken back while the device may still reach it.
-    fn reset_device(&mut self) {
-        if self.started() > 0 {
+    /// Reset the device if it holds anything (or `always`), then end every
+    /// request it held `Reset` and every waiting one `Cancelled`. The reset
+    /// comes first, so no buffer can be taken back while the device may still
+    /// reach it.
+    fn reset_device(&mut self, always: bool) {
+        if always || self.started() > 0 {
             // A failed reset still stops the device (see `QueueHardware`),
             // which then refuses every later start.
             let _ = self.hardware.reset();
@@ -260,7 +269,7 @@ impl<H: QueueHardware, const N: usize> DeviceBlockQueue<H, N> {
                 Some(index) => self.end(index, outcome_of(result)),
                 // The device answered for a request it does not hold, so
                 // nothing it says about the others can be trusted.
-                None => self.reset_device(),
+                None => self.reset_device(true),
             }
         }
     }
@@ -274,7 +283,7 @@ impl<H: QueueHardware, const N: usize> DeviceBlockQueue<H, N> {
         }) else {
             return;
         };
-        self.reset_device();
+        self.reset_device(false);
         if let Some(slot) = self.slots[index].as_mut() {
             slot.state = SlotState::Done(Outcome::TimedOut);
         }
@@ -372,7 +381,7 @@ impl<H: QueueHardware, const N: usize> BlockQueue for DeviceBlockQueue<H, N> {
     }
 
     fn reset(&mut self) {
-        self.reset_device();
+        self.reset_device(false);
     }
 }
 
@@ -467,6 +476,8 @@ impl QueueHardware for VirtioBlockHardware {
         Some((id, result))
     }
 
+    /// With nothing in flight, including after the driver reset itself on a
+    /// bad completion, this resets nothing and counts no reset.
     fn reset(&mut self) -> Result<(), BlockResetError> {
         self.in_flight = None;
         self.device.abandon_in_flight()
@@ -492,6 +503,8 @@ pub(crate) mod test_device {
 
     pub(crate) const BLOCK: usize = 512;
     pub(crate) const BLOCKS: usize = 8;
+    /// What a freshly leased buffer holds.
+    pub(crate) const POISON: u8 = 0xa5;
 
     #[derive(Debug)]
     pub(crate) struct GuardedBuffer {
@@ -562,6 +575,8 @@ pub(crate) mod test_device {
         pub(crate) failed_closed: bool,
         /// The next start fails with this error.
         pub(crate) refuse_next_start: Option<BlockIoError>,
+        /// Finish every request as soon as it starts, inside `start`.
+        pub(crate) finish_on_start: bool,
         lent: Rc<Cell<usize>>,
         pool: usize,
     }
@@ -633,6 +648,7 @@ pub(crate) mod test_device {
             reset_fails: false,
             failed_closed: false,
             refuse_next_start: None,
+            finish_on_start: false,
             lent: Rc::new(Cell::new(0)),
             pool,
         }));
@@ -676,7 +692,8 @@ pub(crate) mod test_device {
             }
             state.lent.set(state.lent.get() + 1);
             Some(GuardedBuffer {
-                bytes: vec![0; len],
+                // Poison, so nothing can pass for a zeroed read.
+                bytes: vec![POISON; len],
                 device_owned: Rc::new(Cell::new(false)),
                 lent: Rc::clone(&state.lent),
             })
@@ -734,6 +751,9 @@ pub(crate) mod test_device {
                 owned,
             });
             state.started.push(id);
+            if state.finish_on_start {
+                state.finish(id, Ok(()));
+            }
             Ok(())
         }
 
@@ -770,7 +790,9 @@ mod tests {
     };
     use clean_slate_block::{BlockIoError, BlockRequestError, BlockTransportError};
 
-    use super::test_device::{test_hardware, DeviceState, GuardedBuffer, TestHardware, BLOCK};
+    use super::test_device::{
+        test_hardware, DeviceState, GuardedBuffer, TestHardware, BLOCK, POISON,
+    };
     use super::{DeviceBlockQueue, QueueHardware};
 
     const TIMEOUT: u64 = 1_000;
@@ -1182,5 +1204,48 @@ mod tests {
         assert_eq!(completion.kind, RequestKind::Flush);
         assert!(completion.buffer.is_none());
         assert_eq!(vec![completion.id], state.borrow().started);
+    }
+
+    /// The test device does not reset itself when it reports a request
+    /// reset or timed out; the queue resets it, even with nothing else held.
+    #[test]
+    fn a_reported_reset_or_timeout_resets_the_device_even_with_nothing_else_held() {
+        for error in [
+            BlockTransportError::ResetRequired,
+            BlockTransportError::Timeout,
+        ] {
+            let (mut queue, state) = queue::<2>(1, 2);
+            let only = submit_write(&mut queue, 0, 0xb0);
+            state
+                .borrow_mut()
+                .finish(only, Err(BlockIoError::Transport(error)));
+            assert_eq!(state.borrow().resets, 0);
+
+            let completion = take(&mut queue);
+            let expected = match error {
+                BlockTransportError::Timeout => Outcome::TimedOut,
+                _ => Outcome::Reset,
+            };
+            assert_eq!((completion.id, completion.outcome), (only, expected));
+            assert_eq!(state.borrow().resets, 1);
+        }
+    }
+
+    #[test]
+    fn a_completion_for_an_unknown_id_resets_the_device_with_nothing_started() {
+        let (mut queue, state) = queue::<2>(1, 2);
+        state.borrow_mut().post(RequestId::new(7), Ok(()));
+
+        assert!(queue.take_completion().is_none());
+        assert_eq!(state.borrow().resets, 1);
+        let after = submit_write(&mut queue, 0, 0xc0);
+        assert!(state.borrow().holds(after));
+    }
+
+    #[test]
+    fn a_leased_buffer_starts_poisoned() {
+        let (mut queue, _state) = queue::<1>(1, 1);
+        let buffer = queue.lease_buffer(BLOCK).unwrap();
+        assert!(buffer.as_ref().iter().all(|byte| *byte == POISON));
     }
 }

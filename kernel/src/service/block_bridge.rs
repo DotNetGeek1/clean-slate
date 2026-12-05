@@ -767,6 +767,73 @@ mod tests {
     }
 
     #[test]
+    fn a_request_the_device_finishes_while_starting_completes_at_once() {
+        let mut bridge = Bridge::new();
+        bridge.state.borrow_mut().fill_block(2, 0x4e);
+        bridge.state.borrow_mut().finish_on_start = true;
+        let mut payload = [0u8; 512];
+
+        let done = bridge.step(OWNER, &read_request(16), &mut payload, 0);
+        assert_eq!(completed_status(done), BlockTransportStatus::Ok);
+        assert_eq!(payload, [0x4e; 512]);
+        assert!(bridge.in_flight.is_none());
+        assert_eq!(bridge.state.borrow().lent(), 0);
+    }
+
+    /// Pinned behaviour: a second caller arriving after the deadline drains
+    /// the owner's request even though the device completed it. Nothing is
+    /// reset, and the owner's retry finds another request in the slot and
+    /// later runs its own again.
+    #[test]
+    fn a_late_second_caller_drains_a_completed_request_and_the_owner_reruns() {
+        let mut bridge = Bridge::new();
+        let mut payload = [0u8; 512];
+        bridge.step(OWNER, &read_request(17), &mut payload, 0);
+        let owners = bridge.state.borrow().started[0];
+        bridge.complete();
+
+        let mut other_payload = [0u8; 512];
+        let other = bridge.step(
+            OTHER,
+            &read_request(18),
+            &mut other_payload,
+            BLOCK_COMPLETION_TIMEOUT_NS,
+        );
+        assert!(matches!(other, BlockRequestStep::Wait { .. }));
+        assert_eq!(bridge.state.borrow().resets, 0);
+        assert_eq!(bridge.in_flight.map(|f| f.owner), Some(OTHER));
+
+        let owner_retry = bridge.step(
+            OWNER,
+            &read_request(17),
+            &mut payload,
+            BLOCK_COMPLETION_TIMEOUT_NS,
+        );
+        assert!(matches!(owner_retry, BlockRequestStep::Wait { .. }));
+        bridge.complete();
+        let other_done = bridge.step(
+            OTHER,
+            &read_request(18),
+            &mut other_payload,
+            BLOCK_COMPLETION_TIMEOUT_NS + 1,
+        );
+        assert_eq!(completed_status(other_done), BlockTransportStatus::Ok);
+
+        let rerun = bridge.step(
+            OWNER,
+            &read_request(17),
+            &mut payload,
+            BLOCK_COMPLETION_TIMEOUT_NS + 2,
+        );
+        assert!(matches!(rerun, BlockRequestStep::Wait { .. }));
+        let started = bridge.state.borrow().started.clone();
+        assert_eq!(started.len(), 3);
+        assert_eq!(started[0], owners);
+        assert!(started[2] > started[1], "the owner's request runs again");
+        assert_eq!(bridge.state.borrow().resets, 0);
+    }
+
+    #[test]
     fn a_request_the_device_refuses_completes_at_once() {
         let mut bridge = Bridge::new();
         bridge.state.borrow_mut().refuse_next_start =
