@@ -25,7 +25,9 @@
 //!   `rename`, and `OUTCOME file OBJECT app=APP` for an access a directory capability
 //!   refused (an object outside the directory); and (#561) `install PROGRAM allow=GRANTS
 //!   sha=HASH8` or `remove ...` for an app installed or removed in the apps folder, followed
-//!   by `appname @OFFSET NAME` for each part of its name;
+//!   by `appname @OFFSET NAME` for each part of its name; and (#623) `uncounted-files n=N
+//!   app=?` for `N` repeat file accesses the storage service lost before counting them
+//!   ([`UNCOUNTED_FILES`]), charged to the service and naming no app;
 //! - after a record line, `[ADT ] #S n=COUNT[ folded][ prog=NAME]` for a summarised record or
 //!   a spawned program's (#504, #478), and `[ADT ] #S package=NAME` for a refused start of an
 //!   installed app (#594). A program goes by its program-table name; an installed one by the
@@ -54,7 +56,7 @@ use clean_slate_capability::{
     AUDIT_FLAG_FOLDED, AUDIT_FLAG_HANDLE_RANGE, AUDIT_FLAG_REPEATS,
 };
 use clean_slate_native_abi::apps::{app_audit_name_chunk, AppAudit, APP_AUDIT_PHASE_NAME};
-use clean_slate_native_abi::object::FileAccess;
+use clean_slate_native_abi::object::{FileAccess, FILE_ACCESS_PHASE_REPEATS_LOST};
 use clean_slate_native_abi::spawn::app_program;
 use clean_slate_service_fixtures::native_programs::program_by_id;
 
@@ -697,6 +699,10 @@ impl fmt::Display for AccessLine<'_> {
                     access.count,
                 );
                 match (FileAccess::from_u8(access.phase), installed) {
+                    // #623: repeats the storage service lost uncounted, naming no app.
+                    (None, None) if access.phase == FILE_ACCESS_PHASE_REPEATS_LOST => {
+                        write!(f, "{UNCOUNTED_FILES}{} app=?", access.count)
+                    }
                     (Some(mode), _) => write!(
                         f,
                         " {} file {:#x} app={:#x}",
@@ -801,6 +807,10 @@ pub fn format_drain_summary(summary: &DrainSummary, emit: &mut impl FnMut(&str))
 /// A record line fits one console message while its sequence, actor and subject are each
 /// below 10^10, which covers the whole `u32` range.
 pub const RECORD_LINE_MAX_NUMBER: u64 = 9_999_999_999;
+
+/// #623: what the line of a repeats-lost record says after its sequence and actor, up to its
+/// count: lanes that forbid a lost record forbid this too.
+pub const UNCOUNTED_FILES: &str = " uncounted-files n=";
 
 struct RecordLine<'a>(&'a AuditRecord);
 
@@ -1814,6 +1824,34 @@ mod tests {
         widest_access.app = 0xffff;
         let widest = format!("{}", AccessLine(&widest_access));
         assert!(widest.len() <= AUDIT_LINE_MAX_BYTES, "{widest}");
+    }
+
+    /// #623: a repeats-lost record has a line of its own, never read as an allowed access by
+    /// app 0, and it fits one message at the largest sequence, actor and count.
+    #[test]
+    fn a_repeats_lost_record_has_its_own_line_that_fits() {
+        use clean_slate_native_abi::object::FILE_ACCESS_PHASE_REPEATS_LOST;
+        let mut lost = AccessRecord::new(
+            HolderId(2),
+            0,
+            ResourceClass::PersistentObject,
+            0,
+            Rights::empty(),
+            FILE_ACCESS_PHASE_REPEATS_LOST,
+        )
+        .with_count(5);
+        lost.sequence = 40;
+        assert_eq!(
+            format!("{}", AccessLine(&lost)),
+            "[ADT ] #40 2 uncounted-files n=5 app=?"
+        );
+        assert!(format!("{}", AccessLine(&lost)).contains(UNCOUNTED_FILES));
+        lost.sequence = RECORD_LINE_MAX_NUMBER;
+        lost.actor = HolderId(RECORD_LINE_MAX_NUMBER);
+        lost.count = u32::MAX;
+        let widest = format!("{}", AccessLine(&lost));
+        assert!(widest.len() <= AUDIT_LINE_MAX_BYTES, "{widest}");
+        assert!(!widest.contains("allow"), "{widest}");
     }
 
     /// Keeps each batch in a ledger index, as the audit service does, and hands the drain the

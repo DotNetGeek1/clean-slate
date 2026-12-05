@@ -61,8 +61,13 @@
 //! version 4 and no installed names before version 5; the index is then rewritten whole as
 //! version 5. Version 6 (#573) adds, after each slot's paste block, the names the index last
 //! saw its files under ([`LEDGER_FILE_NAMES_BLOCK_BYTES`], [`KnownName`]); an index of an
-//! earlier version opens with none learned, and is rewritten whole as version 6. See
-//! `ledger_store` for how it is kept in step with the chain.
+//! earlier version opens with none learned, and is rewritten whole as version 6. Version 7
+//! (#623) keeps version 6's layout and adds to the header, in bytes earlier versions leave
+//! zero, the count of file repeats the storage service reported lost
+//! ([`LedgerIndex::repeats_lost`]); an index of an earlier version opens with none, and is
+//! rewritten whole as version 7. An image from before version 7 does not read a version 7
+//! index: it rebuilds its index from the chain. See `ledger_store` for how it is kept in step
+//! with the chain.
 //!
 //! **Names of an app's own files that are gone (#573).** The ledger keeps store ids, and the
 //! storage service records ids only: a file's name is looked up in home when the ledger is
@@ -112,7 +117,7 @@ use clean_slate_native_abi::ledger::{
     AppRow, DestinationRow, FileRow, RefusalRow, Seen, LEDGER_FILE_NAME_BYTES,
     LEDGER_LOOKUP_NAME_BYTES,
 };
-use clean_slate_native_abi::object::{FileAccess, FolderRecord};
+use clean_slate_native_abi::object::{FileAccess, FolderRecord, FILE_ACCESS_PHASE_REPEATS_LOST};
 use clean_slate_native_abi::spawn::{app_program, PROGRAM_NAME_MAX};
 use clean_slate_service_fixtures::native_programs::program_by_id;
 
@@ -134,10 +139,13 @@ pub const LEDGER_PASTES_PER_APP: usize = 8;
 pub const LEDGER_INDEX_NAME: &[u8] = b"ledger.idx";
 /// The first eight bytes of the index.
 pub const LEDGER_INDEX_MAGIC: [u8; 8] = *b"CSLEDGR1";
-/// The version this index writes: 6 since the names of files that are gone (#573). Versions 1
-/// (no paste blocks), 2 (paste blocks, #507), 3 (program names and the unfiled count, #478), 4
-/// (closed summaries, #525) and 5 (installed programs' names, #561) are read.
-pub const LEDGER_INDEX_VERSION: u64 = 6;
+/// The version this index writes: 7 since the count of repeats the storage service lost
+/// (#623). Versions 1 (no paste blocks), 2 (paste blocks, #507), 3 (program names and the
+/// unfiled count, #478), 4 (closed summaries, #525), 5 (installed programs' names, #561) and 6
+/// (the names of files that are gone, #573) are read.
+pub const LEDGER_INDEX_VERSION: u64 = 7;
+/// The names of files that are gone (#573), before the count of repeats lost.
+pub const LEDGER_INDEX_VERSION_6: u64 = 6;
 /// Installed programs' names (#561), before the names of files that are gone.
 pub const LEDGER_INDEX_VERSION_5: u64 = 5;
 /// Closed summaries (#525), before installed programs' names.
@@ -179,11 +187,11 @@ pub const fn ledger_names_bytes(version: u64) -> usize {
     }
 }
 
-/// What a slot takes on disk in index `version` (1 to 6).
+/// What a slot takes on disk in index `version` (1 to 7; 7 lays slots out as 6 does).
 pub const fn ledger_slot_bytes(version: u64) -> usize {
     if version == LEDGER_INDEX_VERSION_1 {
         LEDGER_APP_BLOCK_BYTES
-    } else if version < LEDGER_INDEX_VERSION {
+    } else if version < LEDGER_INDEX_VERSION_6 {
         LEDGER_APP_BLOCK_BYTES + LEDGER_PASTE_BLOCK_BYTES
     } else {
         LEDGER_SLOT_BYTES
@@ -999,6 +1007,10 @@ pub struct LedgerIndex {
     /// Spawned programs' refusals that could not be filed: no launch record named their pid
     /// (#478). Kept with the index, so the omission stays visible.
     pub unfiled: u64,
+    /// #623: file repeat accesses the storage service reported it gave up uncounted (its
+    /// access ledger was full), from the kernel's repeats-lost records. No app is named for
+    /// them: the kernel cannot attest whose they were. Kept with the index (version 7).
+    pub repeats_lost: u64,
     /// #561: installed programs' names, from the install and removal records.
     installed: InstalledNames,
     /// Whether [`Self::installed`] changed since [`Self::take_names_dirty`] last ran.
@@ -1059,6 +1071,7 @@ impl LedgerIndex {
             launches: 0,
             programs_boot: 0,
             unfiled: 0,
+            repeats_lost: 0,
             installed: InstalledNames::new(),
             names_dirty: false,
             pending_app: None,
@@ -1078,6 +1091,7 @@ impl LedgerIndex {
         self.pending = None;
         self.forget_programs();
         self.unfiled = 0;
+        self.repeats_lost = 0;
         self.installed.clear();
         self.names_dirty = true;
         self.pending_app = None;
@@ -1488,6 +1502,16 @@ impl LedgerIndex {
         if let Some(access) = decode_access(event) {
             if access.net_phase() == Some(NetAccessPhase::Name) {
                 self.add_name(&access);
+                return;
+            }
+            // #623: the storage service's repeats lost, counted for no app. Only the kernel
+            // writes access records, and it writes this phase only for the object service's
+            // role (`OBJECT_SUBOP_REPORT_REPEATS_LOST`).
+            if access.class == ResourceClass::PersistentObject
+                && access.phase == FILE_ACCESS_PHASE_REPEATS_LOST
+            {
+                self.finish();
+                self.repeats_lost = self.repeats_lost.saturating_add(u64::from(access.count));
                 return;
             }
             // #561: an install or removal, then its name.
@@ -1975,7 +1999,7 @@ fn capability_refusal(event: &[u8; AUDIT_EVENT_SIZE_BYTES]) -> Option<(u64, Refu
 /// | 32 | `apps_rolled` |
 /// | 40 | `app_count` |
 /// | 48 | `unfiled`: spawned programs' refusals that could not be filed (#478); zero before version 3 |
-/// | 56 | zero |
+/// | 56 | `repeats_lost`: file repeats the storage service lost (#623); zero before version 7 |
 /// | 64 | `head`: the chain hash of the last record read |
 /// | 96 | zero |
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1986,6 +2010,8 @@ pub struct LedgerHeader {
     pub app_count: u64,
     /// [`LedgerIndex::unfiled`] (#478); 0 in an index written before it existed.
     pub unfiled: u64,
+    /// [`LedgerIndex::repeats_lost`] (#623); 0 in an index written before version 7.
+    pub repeats_lost: u64,
     pub head: ChainHash,
 }
 
@@ -1999,12 +2025,13 @@ impl LedgerHeader {
         put(&mut bytes, 32, self.apps_rolled);
         put(&mut bytes, 40, self.app_count);
         put(&mut bytes, 48, self.unfiled);
+        put(&mut bytes, 56, self.repeats_lost);
         bytes[64..96].copy_from_slice(&self.head);
         bytes
     }
 
-    /// The version of the index whose header is `bytes`: 1, 2 (#507), 3 (#478) or 4 (#525),
-    /// `None` for any other.
+    /// The version of the index whose header is `bytes`: 1 to [`LEDGER_INDEX_VERSION`], `None`
+    /// for any other.
     pub fn version(bytes: &[u8; LEDGER_HEADER_BYTES]) -> Option<u64> {
         let version = get(bytes, 8);
         (LEDGER_INDEX_VERSION_1..=LEDGER_INDEX_VERSION)
@@ -2013,9 +2040,12 @@ impl LedgerHeader {
     }
 
     /// The header `bytes` holds. Bytes 48..64 are zero before version 3; from version 3, 48
-    /// holds `unfiled` and 56..64 are zero.
+    /// holds `unfiled`; 56..64 are zero before version 7, which holds `repeats_lost` there.
     pub fn decode(bytes: &[u8; LEDGER_HEADER_BYTES]) -> Option<Self> {
-        let zero_from = if get(bytes, 8) >= LEDGER_INDEX_VERSION_3 {
+        let version = get(bytes, 8);
+        let zero_from = if version >= LEDGER_INDEX_VERSION {
+            64
+        } else if version >= LEDGER_INDEX_VERSION_3 {
             56
         } else {
             48
@@ -2039,6 +2069,11 @@ impl LedgerHeader {
             apps_rolled: get(bytes, 32),
             app_count,
             unfiled: get(bytes, 48),
+            repeats_lost: if version >= LEDGER_INDEX_VERSION {
+                get(bytes, 56)
+            } else {
+                0
+            },
             head,
         })
     }

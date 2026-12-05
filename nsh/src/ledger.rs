@@ -1,7 +1,8 @@
 //! The `ledger` command (#411): what the privacy ledger (#410) says each app touched.
 //!
 //! - `ledger` lists the apps with activity: their files, network destinations and refusals,
-//!   and when each was last seen.
+//!   and when each was last seen; and (#623) how many repeat file accesses the storage
+//!   service lost uncounted when its access ledger was full, which no app is named for.
 //! - `ledger APP` shows one app's files, destinations and refusals, newest first, and the
 //!   clipboard pastes it received when there are any (#507).
 //! - `ledger APP files|net|refused|pastes` shows one of those.
@@ -743,12 +744,28 @@ fn forget_error(error: Error) -> String {
     }
 }
 
+/// #623: the line under the apps listing for file repeat accesses the storage service lost
+/// before counting them, from the ledger's answer: none when there are none, or when the audit
+/// service is older than the question (`EINVAL`); the count, naming no app (the kernel could
+/// not attest whose they were); or, when the answer could not be had, that it is unknown. At
+/// most 61 bytes, within a console message.
+pub fn format_repeats_lost(lost: Result<u64, Error>) -> Option<String> {
+    match lost {
+        Ok(0) | Err(Error::Failed(STATUS_EINVAL)) => None,
+        Ok(lost) => Some(format!("(+{lost} file accesses uncounted, app unknown)\n")),
+        Err(_) => Some(String::from("(file accesses uncounted: unknown)\n")),
+    }
+}
+
 fn list(cx: &mut Context<'_>) -> Status {
     let listed = with_ledger(cx, |sys, ledger, deadline| {
-        query(sys, ledger, LedgerQuery::Apps, 0, deadline)
+        let (listed, _) = query(sys, ledger, LedgerQuery::Apps, 0, deadline)?;
+        // #623: the apps are listed whatever this answer is.
+        let lost = ledger.repeats_lost(sys, deadline);
+        Ok((listed, lost))
     });
-    let listed = match listed {
-        Ok((listed, _)) => listed,
+    let (listed, lost) = match listed {
+        Ok(answer) => answer,
         Err(error) => {
             cx.error("ledger", &ledger_error(error));
             return 1;
@@ -770,6 +787,9 @@ fn list(cx: &mut Context<'_>) -> Status {
     }
     add_programs(&mut names, &listed);
     cx.out.write_str(&format_apps(&rows, &names));
+    if let Some(line) = format_repeats_lost(lost) {
+        cx.out.write_str(&line);
+    }
     0
 }
 

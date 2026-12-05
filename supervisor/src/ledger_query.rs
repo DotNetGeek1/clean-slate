@@ -376,6 +376,10 @@ pub fn answer(
             |app| LedgerRow::App(app.row()),
         );
     }
+    // #623: the repeats the storage service reported lost, which no app is named for.
+    if request.query == LedgerQuery::RepeatsLost {
+        return post(&end(LedgerStatus::Ok, 0, 0, index.repeats_lost));
+    }
     let Some(app) = index.app(request.app) else {
         return post(&end(LedgerStatus::NoSuchApp, 0, 0, 0));
     };
@@ -497,7 +501,7 @@ pub fn answer(
                 |entry| LedgerRow::Paste(entry.row()),
             )
         }
-        LedgerQuery::Apps => unreachable!("answered above"),
+        LedgerQuery::Apps | LedgerQuery::RepeatsLost => unreachable!("answered above"),
     }
 }
 
@@ -833,6 +837,40 @@ mod tests {
             })
             .collect();
         assert_eq!(objects, [HOME_FILE + 1, HOME_FILE + 2]);
+    }
+
+    /// #623: the repeats-lost query is answered with a page end alone holding the count, for
+    /// any app word; without an index it is unavailable.
+    #[test]
+    fn the_repeats_lost_answer_is_a_page_end_with_the_count() {
+        use crate::ledger::tests::repeats_lost;
+        let mut index = LedgerIndex::new();
+        let rows = ask(
+            Some(&index),
+            LedgerRequest::new(LedgerQuery::RepeatsLost, 0),
+            &mut NoNames,
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(end_of(&rows).rolled, 0);
+        index.apply(&repeats_lost(2, 42, 10), 0, 1);
+        let rows = ask(
+            Some(&index),
+            LedgerRequest::new(LedgerQuery::RepeatsLost, 0x5400),
+            &mut NoNames,
+        );
+        assert_eq!(
+            rows,
+            [LedgerRow::End(PageEnd {
+                rolled: 42,
+                ..PageEnd::default()
+            })]
+        );
+        let rows = ask(
+            None,
+            LedgerRequest::new(LedgerQuery::RepeatsLost, 0),
+            &mut NoNames,
+        );
+        assert_eq!(end_of(&rows).status, LedgerStatus::Unavailable);
     }
 
     #[test]

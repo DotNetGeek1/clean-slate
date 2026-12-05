@@ -3,7 +3,7 @@
 use core::convert::TryFrom;
 use core::mem::{align_of, size_of};
 use core::ptr::{read_volatile, write_volatile};
-use core::sync::atomic::{compiler_fence, fence, Ordering};
+use core::sync::atomic::{compiler_fence, fence, AtomicBool, Ordering};
 
 use clean_slate_block::{
     BlockDeviceId, BlockGeometry, BlockGeometryError, BlockIoError, BlockRequestError,
@@ -15,8 +15,9 @@ use crate::arch::x86_64::port::{
     port_in, port_in_u16, port_in_u32, port_out, port_out_u16, port_out_u32,
 };
 use crate::device::pci::{
-    find_single_function, release_intx, route_intx, IntxRoute, MsixCapability, PciFunction,
-    PCI_COMMAND_BUS_MASTER, PCI_COMMAND_IO_SPACE,
+    find_single_function, release_intx, route_intx, IntxRoute, MsixCapability, PciConfigWrite,
+    PciFunction, PCI_COMMAND_BUS_MASTER, PCI_COMMAND_INTX_DISABLE, PCI_COMMAND_IO_SPACE,
+    PCI_COMMAND_OFFSET,
 };
 use crate::diagnostics::log::kernel_log_fmt;
 use crate::interrupt::irq::{allocate_device_vector, msi_message, release_device_vector};
@@ -103,6 +104,39 @@ static DMA_DATA: GlobalCell<DmaDataBuffer> = GlobalCell::new(DmaDataBuffer {
 
 fn dma_data_ptr() -> *mut u8 {
     unsafe { core::ptr::addr_of_mut!((*DMA_DATA.get()).bytes) as *mut u8 }
+}
+
+/// Whether [`DMA_DATA`] is lent out as a [`DmaBuffer`].
+static DMA_DATA_LEASED: AtomicBool = AtomicBool::new(false);
+
+/// [`DMA_DATA`] lent out as one queue buffer (#539): the device reads a write
+/// from it and writes a read into it in place, with no copy in the driver.
+/// At most one exists, so a buffer the device may still use cannot be handed
+/// to anyone else; dropping it returns the region. Its length is the request's,
+/// not the region's, as `BlockQueue` requires.
+#[derive(Debug)]
+pub(crate) struct DmaBuffer {
+    len: usize,
+}
+
+impl AsRef<[u8]> for DmaBuffer {
+    fn as_ref(&self) -> &[u8] {
+        // The lease makes this the only safe handle on the region, and the
+        // queue holding it keeps the caller off it while the device owns it.
+        unsafe { core::slice::from_raw_parts(dma_data_ptr(), self.len) }
+    }
+}
+
+impl AsMut<[u8]> for DmaBuffer {
+    fn as_mut(&mut self) -> &mut [u8] {
+        unsafe { core::slice::from_raw_parts_mut(dma_data_ptr(), self.len) }
+    }
+}
+
+impl Drop for DmaBuffer {
+    fn drop(&mut self) {
+        DMA_DATA_LEASED.store(false, Ordering::Release);
+    }
 }
 
 /// How the device signals request completions.
@@ -464,6 +498,7 @@ impl BlockResetError {
 /// request that poisoned the queue still fails. A reset that fails leaves the
 /// device failed closed until the next boot.
 pub(crate) struct VirtioBlockDevice {
+    function: PciFunction,
     registers: LegacyRegisters,
     queue: QueueState,
     request: RequestState,
@@ -530,6 +565,7 @@ impl VirtioBlockDevice {
         set_driver_ok(&registers);
 
         Ok(Self {
+            function,
             registers,
             queue,
             request: RequestState {
@@ -593,8 +629,16 @@ impl VirtioBlockDevice {
             }
             Err(error) => {
                 self.reset_failed = true;
-                // Leave the device stopped rather than half programmed.
+                // Leave the device stopped rather than half programmed. A
+                // status that would not clear may mean the device still runs,
+                // so it is cut off on the bus too (#539).
                 self.registers.write_u8(VIRTIO_PCI_STATUS, 0);
+                let command = isolate_failed_function(&self.function);
+                if command & PCI_COMMAND_BUS_MASTER != 0 {
+                    kernel_log_fmt(format_args!(
+                        "[BLK ] bus mastering stayed on command={command:#06x}\n"
+                    ));
+                }
                 kernel_log_fmt(format_args!(
                     "[BLK ] device reset failed: {}\n",
                     error.as_str()
@@ -640,6 +684,7 @@ impl VirtioBlockDevice {
         len: usize,
     ) -> Result<(), BlockIoError> {
         self.geometry.validate_read(lba, blocks, len)?;
+        ensure_dma_data_not_leased()?;
         self.submit_rw(VIRTIO_BLK_T_IN, lba, blocks, None, len)
     }
 
@@ -650,7 +695,37 @@ impl VirtioBlockDevice {
         data: &[u8],
     ) -> Result<(), BlockIoError> {
         self.geometry.validate_write(lba, blocks, data.len())?;
+        ensure_dma_data_not_leased()?;
         self.submit_rw(VIRTIO_BLK_T_OUT, lba, blocks, Some(data), data.len())
+    }
+
+    /// Lend the DMA region out as a buffer of `len` bytes, or `None` while it
+    /// is already lent, too small, or in use by a request in flight.
+    pub(crate) fn lease_dma_buffer(&self, len: usize) -> Option<DmaBuffer> {
+        lease_dma_data(len, self.in_flight.is_some())
+    }
+
+    /// Submit a read straight into `buffer`; the data is there once
+    /// [`Self::take_completion`] reports success (call it with `None`).
+    pub(crate) fn submit_read_into(
+        &mut self,
+        lba: u64,
+        blocks: u32,
+        buffer: &DmaBuffer,
+    ) -> Result<(), BlockIoError> {
+        self.geometry.validate_read(lba, blocks, buffer.len)?;
+        self.submit_rw(VIRTIO_BLK_T_IN, lba, blocks, None, buffer.len)
+    }
+
+    /// Submit a write of `buffer` as it stands, without copying it.
+    pub(crate) fn submit_write_from(
+        &mut self,
+        lba: u64,
+        blocks: u32,
+        buffer: &DmaBuffer,
+    ) -> Result<(), BlockIoError> {
+        self.geometry.validate_write(lba, blocks, buffer.len)?;
+        self.submit_rw(VIRTIO_BLK_T_OUT, lba, blocks, None, buffer.len)
     }
 
     pub(crate) fn submit_flush(&mut self) -> Result<(), BlockIoError> {
@@ -766,7 +841,7 @@ impl VirtioBlockDevice {
             ));
         }
 
-        let device_writes_data = write_data.is_none();
+        let device_writes_data = request_type == VIRTIO_BLK_T_IN;
         if let Some(data) = write_data {
             unsafe {
                 core::ptr::copy_nonoverlapping(data.as_ptr(), dma_data_ptr(), data_len);
@@ -880,6 +955,39 @@ impl VirtioBlockDevice {
             _ => Err(BlockIoError::Transport(BlockTransportError::DeviceFault)),
         }
     }
+}
+
+/// Lend [`DMA_DATA`] unless it is lent, too small, or a request (a copying
+/// one included) is in flight on it.
+fn lease_dma_data(len: usize, request_in_flight: bool) -> Option<DmaBuffer> {
+    if len > DMA_DATA_BUFFER_BYTES || request_in_flight {
+        return None;
+    }
+    DMA_DATA_LEASED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .ok()?;
+    Some(DmaBuffer { len })
+}
+
+/// Cut a device whose reset failed off the bus: bus mastering off, so it can
+/// no longer DMA into a buffer handed back after the failure, and INTx
+/// disabled, so it cannot hold a shared interrupt line asserted. Writing the
+/// dword with a zero status half clears no RW1C status bits. Returns the
+/// command register as read back.
+fn isolate_failed_function<C: PciConfigWrite>(config: &C) -> u16 {
+    let command = config.read_u16(PCI_COMMAND_OFFSET);
+    let isolated = (command | PCI_COMMAND_INTX_DISABLE) & !PCI_COMMAND_BUS_MASTER;
+    config.write_u32(PCI_COMMAND_OFFSET, u32::from(isolated));
+    config.read_u16(PCI_COMMAND_OFFSET)
+}
+
+/// The copying submissions write or read [`DMA_DATA`] themselves, so they
+/// refuse while it is lent out as a [`DmaBuffer`].
+fn ensure_dma_data_not_leased() -> Result<(), BlockIoError> {
+    if DMA_DATA_LEASED.load(Ordering::Acquire) {
+        return Err(BlockIoError::Transport(BlockTransportError::ResetRequired));
+    }
+    Ok(())
 }
 
 /// Install `sink` and route the queue interrupt: MSI-X when the function
@@ -1182,6 +1290,53 @@ fn encode_device_id(function: PciFunction) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::device::pci::{FakeConfigSpace, PciConfigRead};
+
+    /// One test owns the lease of the static region, so no other test races it.
+    #[test]
+    fn the_dma_region_is_lent_once_and_copying_submits_refuse_meanwhile() {
+        assert!(ensure_dma_data_not_leased().is_ok());
+        assert!(
+            lease_dma_data(512, true).is_none(),
+            "no lease while a copying request is in flight"
+        );
+        assert!(lease_dma_data(DMA_DATA_BUFFER_BYTES + 1, false).is_none());
+
+        let mut buffer = lease_dma_data(1024, false).expect("the region is free");
+        assert_eq!(buffer.as_ref().len(), 1024);
+        buffer.as_mut().fill(0x5c);
+        assert!(lease_dma_data(512, false).is_none(), "lent only once");
+        assert_eq!(
+            ensure_dma_data_not_leased(),
+            Err(BlockIoError::Transport(BlockTransportError::ResetRequired))
+        );
+
+        drop(buffer);
+        assert!(ensure_dma_data_not_leased().is_ok());
+        let again = lease_dma_data(DMA_DATA_BUFFER_BYTES, false).expect("returned on drop");
+        drop(again);
+    }
+
+    #[test]
+    fn a_failed_reset_turns_bus_mastering_off_and_disables_intx() {
+        let config = FakeConfigSpace::new();
+        config.set_u16(
+            PCI_COMMAND_OFFSET,
+            PCI_COMMAND_IO_SPACE | PCI_COMMAND_BUS_MASTER,
+        );
+
+        let command = isolate_failed_function(&config);
+
+        assert_eq!(command, PCI_COMMAND_IO_SPACE | PCI_COMMAND_INTX_DISABLE);
+        assert_eq!(config.read_u16(PCI_COMMAND_OFFSET), command);
+        assert_eq!(
+            config.writes(),
+            [(
+                PCI_COMMAND_OFFSET,
+                u32::from(PCI_COMMAND_IO_SPACE | PCI_COMMAND_INTX_DISABLE)
+            )]
+        );
+    }
 
     #[test]
     fn queue_layout_rejects_tiny_and_large_sizes() {

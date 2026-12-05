@@ -623,7 +623,10 @@ pub fn serve<D: BlockDevice>(
 /// `report_app` is called with the install or removal the request made (#561,
 /// [`apps_folder_rule`]), which the service reports to the kernel too, at once: the store serves
 /// staged bytes, so from that moment the loader reads the record. A request that rule refuses
-/// is answered `OBJECT_STATUS_REFUSED` and touches nothing.
+/// is answered `OBJECT_STATUS_REFUSED` and touches nothing. Then (#623), when the ledger has
+/// lost repeats to report ([`AccessLedger::lost_to_report`]) and the request made an access,
+/// `report_lost` is called with its first access and the count, and says whether the kernel
+/// kept the record; one it did not keep is reported again at the next interval.
 #[allow(clippy::too_many_arguments)]
 pub fn serve_recorded<D: BlockDevice>(
     store: &mut ObjectStore<D>,
@@ -634,6 +637,7 @@ pub fn serve_recorded<D: BlockDevice>(
     now_ms: u64,
     mut report: impl FnMut(u64, FileAccess, u64),
     mut report_app: impl FnMut(&AppChange),
+    mut report_lost: impl FnMut(u64, FileAccess, u64) -> bool,
 ) -> (u64, Option<Vec<u8>>) {
     // #537: a v2 frame never reaches the v1 rules, the store or the ledger.
     if is_v2_frame(request) {
@@ -651,12 +655,20 @@ pub fn serve_recorded<D: BlockDevice>(
     let served = serve(store, request, payload, budget);
     if served.0 == OBJECT_STATUS_OK {
         accesses.extend(created_access(store, request, served.1.as_deref()));
-        for (object, mode) in accesses {
+        for &(object, mode) in &accesses {
             match ledger.note(request.app, object, request.directory, mode, now_ms) {
                 Noted::First => report(object, mode, 1),
                 Noted::Report(count) => report(object, mode, count),
                 Noted::Repeat(_) => {}
             }
+        }
+        // #623: repeats a full ledger gave up unreported, with one of this request's accesses,
+        // which the kernel checks as it checks an access report.
+        if let (Some(&(object, mode)), Some(count)) =
+            (accesses.first(), ledger.lost_to_report(now_ms))
+        {
+            let kept = report_lost(object, mode, count);
+            ledger.lost_report_tried(count, now_ms, kept);
         }
         if let Some(change) = app_change {
             report_app(&change);
@@ -2544,7 +2556,7 @@ mod v2_tests {
         bare.flags = 0;
         frames.push(bare);
         for request in &frames {
-            let (mut reported, mut apps) = (0, 0);
+            let (mut reported, mut apps, mut lost) = (0, 0, 0);
             let served = serve_recorded(
                 &mut store,
                 &mut ledger,
@@ -2554,13 +2566,18 @@ mod v2_tests {
                 0,
                 |_, _, _| reported += 1,
                 |_| apps += 1,
+                // #623: nor is a lost-repeats report attached to a v2 frame.
+                |_, _, _| {
+                    lost += 1;
+                    true
+                },
             );
             assert_eq!(served, (OBJECT_STATUS_STORE_ERROR, None), "{request:?}");
             assert_eq!(
                 serve(&mut store, request, b"name", 4 * 1024 * 1024),
                 (OBJECT_STATUS_STORE_ERROR, None)
             );
-            assert_eq!((reported, apps), (0, 0));
+            assert_eq!((reported, apps, lost), (0, 0, 0));
             assert!(is_v2_frame(request));
         }
         assert!(!store.has_uncommitted());
