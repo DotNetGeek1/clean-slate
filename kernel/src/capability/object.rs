@@ -1963,7 +1963,9 @@ fn handle_submit_at(frame: &mut SyscallContext) {
 /// the picker as actor and subject, the object the submit named (the record `mint_pick`
 /// writes for a pick whose session has ended), when the session's compositor instance has
 /// exited (#632) or for the session's first stale submit only (#633): a picker repeating a
-/// stale submit cannot push records out of the ring with it.
+/// stale submit cannot push records out of the ring with it. The deny line is printed for the
+/// first refusal of each kind per holder and session, and later ones are counted (#638,
+/// [`crate::service::file_picker::Sessions::deny_line`]); the records are not affected.
 fn claim_pick(
     holder: HolderId,
     op: u64,
@@ -1971,7 +1973,8 @@ fn claim_pick(
     serial: u64,
     live: impl Fn(u64) -> Option<u64>,
 ) -> Result<crate::service::file_picker::Claim, u64> {
-    use crate::service::file_picker::{self, ClaimRefusal};
+    use crate::service::file_picker::{self, ClaimRefusal, DenyLine};
+    let session = file_picker::sessions().open_id();
     let claim = match live(holder.0) {
         Some(generation) => file_picker::sessions().claim(holder, generation, op, serial, &live),
         None => Err(ClaimRefusal::NotThePicker),
@@ -1999,16 +2002,22 @@ fn claim_pick(
             .with_result(Err(CapabilityError::UnauthorizedHolder)),
         );
     }
-    log_deny(
-        holder,
-        object_id,
-        op,
-        if session_refusal {
-            CapabilityError::UnauthorizedHolder
-        } else {
-            CapabilityError::MissingRight
-        },
-    );
+    if let DenyLine::Print { folded } = file_picker::sessions().deny_line(holder, session, refusal)
+    {
+        if let Some((earlier, count)) = folded {
+            file_picker::log_folded(earlier, count);
+        }
+        log_deny(
+            holder,
+            object_id,
+            op,
+            if session_refusal {
+                CapabilityError::UnauthorizedHolder
+            } else {
+                CapabilityError::MissingRight
+            },
+        );
+    }
     Err(match refusal {
         ClaimRefusal::WrongOp => SYSCALL_EINVAL,
         ClaimRefusal::NotThePicker
@@ -5404,6 +5413,55 @@ mod tests {
             clean_slate_capability::AuditOutcome::from_result(Ok(()))
         );
         assert_eq!(crate::service::file_picker::sessions().open(), None);
+    }
+
+    /// #638: a picker repeating a refused submit prints one deny line per kind in a session,
+    /// and its records are what they were (one for the stale submits, one for the compositor
+    /// gone); the refusals after the session ended are printed once more after the count of
+    /// those folded. Without the `DenyLine` check in `claim_pick` 64 stale lines are printed
+    /// and the first assertion on the log fails.
+    #[test]
+    fn a_looping_pickers_deny_lines_are_folded_and_its_records_unchanged() {
+        open_pick_session();
+        crate::diagnostics::log::capture_test_log();
+        let first = next_audit_sequence();
+        let submit = |serial: u64| {
+            claim_pick(PICKER, OBJECT_OP_LOOKUP, HOME, serial, live_generation)
+                .map(|claim| claim.session)
+        };
+        let deny = |reason: &str| {
+            format!(
+                "[CAP ] deny holder={} object={HOME} op={} reason={reason}\n",
+                PICKER.0,
+                op_name(OBJECT_OP_LOOKUP)
+            )
+        };
+        for _ in 0..64 {
+            assert_eq!(submit(PICK_SERIAL + 1), Err(SYSCALL_EACCES));
+        }
+        assert_eq!(
+            crate::diagnostics::log::take_test_log(),
+            deny("no-authority"),
+            "one line for 64 stale submits"
+        );
+        restart_compositor();
+        for _ in 0..8 {
+            assert_eq!(submit(PICK_SERIAL), Err(SYSCALL_EACCES));
+        }
+        assert_eq!(
+            crate::diagnostics::log::take_test_log(),
+            format!(
+                "{}[CAP ] pick deny x63 holder={}\n{}",
+                deny("no-authority"),
+                PICKER.0,
+                deny("missing-right")
+            ),
+            "the compositor gone, then the folded count and the first refusal with no session"
+        );
+        let records = audit_records_from(first);
+        assert_eq!(records.len(), 2);
+        assert_pick_refusal(&records[0], HOME);
+        assert_pick_refusal(&records[1], HOME);
     }
 
     /// #632: once the compositor instance that began a session has exited, the picker's

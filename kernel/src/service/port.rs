@@ -591,9 +591,12 @@ pub(crate) fn on_holder_exit(
     holder: HolderId,
     generation: InstanceGeneration,
 ) -> PortReleaseCounts {
-    with_ports(|core, table, effects| {
+    let released = with_ports(|core, table, effects| {
         core.on_holder_exit(table, holder, u64::from(generation.0), effects)
-    })
+    });
+    // #638: a pick session ends with the graphics server instance that began it.
+    crate::service::file_picker::on_server_exit(holder, u64::from(generation.0));
+    released
 }
 
 pub(crate) fn counts_for(holder: HolderId) -> HolderPortCounts {

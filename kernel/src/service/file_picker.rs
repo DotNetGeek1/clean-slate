@@ -21,15 +21,19 @@
 //!    requester is another process; both have an open connection to the caller's port, made
 //!    by the instance that is live now. Otherwise `EPIPE`, which writes nothing.
 //!
-//! The session it records replaces any open one, and the answer is the picker's pid, so the
-//! compositor knows which of its clients to tell.
+//! The session it records replaces an open one the caller began, or one whose beginning
+//! instance is no longer live; while another live graphics server instance's session is open,
+//! the begin is refused with `EACCES` and audited by the port layer (#638). The answer is the
+//! picker's pid, so the compositor knows which of its clients to tell.
 //!
-//! A session belongs to the compositor instance that began it (#632): once that instance has
-//! exited, the session takes no pick. The picker's next submit ends it with a `ServerGone`
-//! refusal (audited) only while the session has no pick in flight and tries left; otherwise
-//! the submit is refused as `NotThePicker` (not audited) and the session stays held, and a pick
-//! in flight grants nothing when polled, which ends the session. A restarted compositor
-//! begins its own sessions.
+//! A session belongs to the compositor instance that began it (#632): only that instance ends
+//! it with [`end`] (another live graphics server is refused with `EACCES`, audited by the port
+//! layer, #638), and when that instance exits its port teardown ends it
+//! ([`on_server_exit`], #638). Should a session still be open after its compositor has gone,
+//! it takes no pick: the picker's next submit ends it with a `ServerGone` refusal (audited)
+//! only while the session has no pick in flight and tries left; otherwise the submit is
+//! refused as `NotThePicker` (not audited), and a pick in flight grants nothing when polled,
+//! which ends the session. A restarted compositor begins its own sessions.
 
 use clean_slate_capability::{CapabilityTable, HolderId, ResourceClass};
 use clean_slate_native_abi::object::{OBJECT_OP_CREATE_FILE, OBJECT_OP_LOOKUP};
@@ -94,10 +98,50 @@ pub(crate) enum ClaimRefusal {
     WrongOp,
 }
 
+impl ClaimRefusal {
+    /// The bit of this kind of refusal in [`DenyFold::kinds`].
+    const fn kind_bit(self) -> u8 {
+        match self {
+            Self::NotThePicker => 1,
+            Self::StaleSession { .. } => 2,
+            Self::ServerGone => 4,
+            Self::WrongOp => 8,
+        }
+    }
+}
+
+/// #638: what the kernel prints for a refused pick submit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DenyLine {
+    /// Print the deny line. `folded` names the earlier refusals that were not printed, when
+    /// there were any: their holder and how many (printed first, as [`log_folded`] does).
+    Print { folded: Option<(HolderId, u32)> },
+    /// The same holder has had this kind of refusal printed in the same session: count it.
+    Quiet,
+}
+
+/// #638: the deny lines of refused pick submits, folded per holder and session. A refusal
+/// prints its line the first time its kind is refused for that holder in that session (the
+/// session open when it was submitted, or none); later ones are counted, and the count is
+/// printed when a refusal of another holder or session comes. Only a session's begin or end
+/// changes the session, and the picker begins none and ends at most one by itself (its grant,
+/// or the refusal that finds the compositor gone), so a looping picker prints at most one line
+/// per kind per session, and cannot start the count again on its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DenyFold {
+    /// The holder and session of the last printed line.
+    key: Option<(HolderId, u64)>,
+    /// The kinds of refusal printed for `key`.
+    kinds: u8,
+    /// Refusals for `key` not printed.
+    folded: u32,
+}
+
 /// The one open session, if any.
 pub(crate) struct Sessions {
     open: Option<Session>,
     next_id: u64,
+    deny: DenyFold,
 }
 
 impl Sessions {
@@ -105,11 +149,36 @@ impl Sessions {
         Self {
             open: None,
             next_id: 1,
+            deny: DenyFold {
+                key: None,
+                kinds: 0,
+                folded: 0,
+            },
+        }
+    }
+
+    /// Whether the graphics server instance `server` may begin a session now (#638): no
+    /// session is open, the open one is its own, or the instance that began it is no longer
+    /// live (`live` gives a pid's live instance generation), so a restarted compositor always
+    /// may. Otherwise `Denied`: one live server instance cannot replace another's session.
+    pub(crate) fn may_begin(
+        &self,
+        server: (HolderId, u64),
+        live: impl Fn(u64) -> Option<u64>,
+    ) -> Result<(), PortError> {
+        match self.open {
+            Some(open)
+                if (open.server, open.server_generation) != server
+                    && live(open.server.0) == Some(open.server_generation) =>
+            {
+                Err(PortError::Denied)
+            }
+            _ => Ok(()),
         }
     }
 
     /// Opens a session for the pick `serial` of the graphics server instance `server`,
-    /// replacing any open one (a restarted server's included); returns its id.
+    /// replacing any open one; returns its id. [`Self::may_begin`] says whether it may.
     pub(crate) fn begin(
         &mut self,
         requester: (HolderId, u64),
@@ -137,16 +206,69 @@ impl Sessions {
         id
     }
 
-    /// Ends the open session of `requester`; false when it has none.
-    pub(crate) fn end(&mut self, requester: HolderId) -> bool {
-        if self
-            .open
-            .is_some_and(|session| session.requester == requester)
-        {
-            self.open = None;
-            return true;
+    /// The graphics server instance `server` ends the open session of `requester`. A session
+    /// is ended only by the instance that began it (#638): an open session of another instance
+    /// is `Denied`, whatever its requester; `PeerClosed` when `requester` has no open session.
+    pub(crate) fn end(
+        &mut self,
+        requester: HolderId,
+        server: (HolderId, u64),
+    ) -> Result<(), PortError> {
+        let open = self.open.ok_or(PortError::PeerClosed)?;
+        if (open.server, open.server_generation) != server {
+            return Err(PortError::Denied);
         }
-        false
+        if open.requester != requester {
+            return Err(PortError::PeerClosed);
+        }
+        self.open = None;
+        Ok(())
+    }
+
+    /// The graphics server instance `server` is being torn down (#638): ends the session it
+    /// began, if one is open, returning its id. Nothing was refused, so nothing is audited.
+    pub(crate) fn server_exited(&mut self, server: (HolderId, u64)) -> Option<u64> {
+        let open = self
+            .open
+            .filter(|open| (open.server, open.server_generation) == server)?;
+        self.open = None;
+        Some(open.id)
+    }
+
+    /// The id of the open session, 0 when there is none (ids start at 1).
+    pub(crate) fn open_id(&self) -> u64 {
+        self.open.map_or(0, |open| open.id)
+    }
+
+    /// #638: whether to print the deny line of `holder`'s submit refused as `refusal`, with
+    /// `session` the id of the session that was open when it was submitted
+    /// ([`Self::open_id`]). See [`DenyFold`].
+    pub(crate) fn deny_line(
+        &mut self,
+        holder: HolderId,
+        session: u64,
+        refusal: ClaimRefusal,
+    ) -> DenyLine {
+        let bit = refusal.kind_bit();
+        let fold = &mut self.deny;
+        if fold.key == Some((holder, session)) {
+            if fold.kinds & bit != 0 {
+                fold.folded = fold.folded.saturating_add(1);
+                return DenyLine::Quiet;
+            }
+            fold.kinds |= bit;
+            return DenyLine::Print { folded: None };
+        }
+        let folded = fold
+            .key
+            .filter(|_| fold.folded != 0)
+            .map(|(earlier, _)| (earlier, fold.folded));
+        *fold = DenyFold {
+            key: Some((holder, session)),
+            kinds: bit,
+            folded: 0,
+        };
+        DenyLine::Print { folded }
     }
 
     /// The picker instance `(picker, generation)` submits `op` for pick `serial`: allowed once
@@ -356,7 +478,7 @@ fn begin_with(
     let picker = picker().ok_or(PortError::PeerClosed)?;
     let [requester_generation, picker_generation] =
         serve_check(holder, frame.rsi, |core, table, caller| {
-            parties(
+            let generations = parties(
                 core,
                 table,
                 caller,
@@ -364,7 +486,11 @@ fn begin_with(
                 requester,
                 picker,
                 live_generation,
-            )
+            )?;
+            // #638: last, so a refusal here is the port layer's audited `Denied`.
+            sessions()
+                .may_begin((caller.holder, caller.generation), live_generation)
+                .map(|()| generations)
         })?;
     sessions().begin(
         (requester, requester_generation),
@@ -376,18 +502,42 @@ fn begin_with(
     Ok(picker.0)
 }
 
-/// `PORT_OP_PICK_END`: ends the requester's session.
+/// `PORT_OP_PICK_END`: the compositor instance that began the requester's session ends it.
+/// A session another live graphics server instance began is refused with `EACCES`, recorded
+/// by the port layer as any `Denied` decision is (#638).
 pub(crate) fn end(frame: &SyscallContext, holder: HolderId) -> Result<u64, PortError> {
     use crate::service::port::serve_check;
     serve_check(holder, frame.rsi, |core, table, caller| {
         authorize(core, table, caller, frame.rsi)
     })?;
     let requester = decode_end(frame.rdx, [frame.r10, frame.r8, frame.r9])?;
-    if sessions().end(requester) {
-        Ok(0)
-    } else {
-        Err(PortError::PeerClosed)
+    serve_check(holder, frame.rsi, |_, _, caller| {
+        sessions().end(requester, (caller.holder, caller.generation))
+    })?;
+    Ok(0)
+}
+
+/// #638: the port teardown slot of `holder`'s instance `generation` (called from
+/// `port::on_holder_exit`, after the ports are released). The session that instance began
+/// ends with it. Nothing is refused, so nothing goes in the audit ring; one console line says
+/// the session ended. It takes no lock and no lifecycle controller or process registry
+/// accessor, only the sessions (which no syscall holds across a teardown), so it is safe inside
+/// the counted controller and registry methods that tear a process down (#521, #576).
+pub(crate) fn on_server_exit(holder: HolderId, generation: u64) {
+    if sessions().server_exited((holder, generation)).is_some() {
+        crate::diagnostics::log::kernel_log_fmt(format_args!(
+            "[CAP ] pick session ended server={}\n",
+            holder.0
+        ));
     }
+}
+
+/// #638: the line for `count` refused pick submits of `holder` that were not printed.
+pub(crate) fn log_folded(holder: HolderId, count: u32) {
+    crate::diagnostics::log::kernel_log_fmt(format_args!(
+        "[CAP ] pick deny x{count} holder={}\n",
+        holder.0
+    ));
 }
 
 /// The picker submitting: its live instance generation, for [`Sessions::claim`].
@@ -726,8 +876,11 @@ mod tests {
                 SERIAL
             )
             .is_ok());
-        assert!(!sessions.end(STRANGER.holder));
-        assert!(sessions.end(APP.holder));
+        assert_eq!(
+            sessions.end(STRANGER.holder, SERVER),
+            Err(PortError::PeerClosed)
+        );
+        assert_eq!(sessions.end(APP.holder, SERVER), Ok(()));
         assert_eq!(sessions.take(id, 7), None);
         assert_eq!(
             sessions.pick(
@@ -784,7 +937,7 @@ mod tests {
             PICK_MODE_OPEN,
             SERIAL,
         );
-        assert!(sessions.end(APP.holder));
+        assert_eq!(sessions.end(APP.holder, SERVER), Ok(()));
         let second = sessions.begin(
             (STRANGER.holder, STRANGER.generation),
             (PICKER.holder, PICKER.generation),
@@ -1042,5 +1195,358 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// #638: only the compositor instance that began a session ends it: another server, or
+    /// the same pid's next instance, is `Denied` and the session stays open. Without the
+    /// server check in [`Sessions::end`] the first assertion fails (`Ok(())`).
+    #[test]
+    fn only_the_beginning_compositor_instance_ends_its_session() {
+        let mut sessions = Sessions::new();
+        sessions.begin(
+            (APP.holder, APP.generation),
+            (PICKER.holder, PICKER.generation),
+            SERVER,
+            PICK_MODE_OPEN,
+            SERIAL,
+        );
+        let restarted = (COMPOSITOR.holder, COMPOSITOR.generation + 1);
+        for server in [(OTHER_SERVER.holder, OTHER_SERVER.generation), restarted] {
+            assert_eq!(sessions.end(APP.holder, server), Err(PortError::Denied));
+            assert_eq!(
+                sessions.end(STRANGER.holder, server),
+                Err(PortError::Denied)
+            );
+        }
+        assert!(sessions.open().is_some());
+        assert_eq!(
+            sessions.end(STRANGER.holder, SERVER),
+            Err(PortError::PeerClosed)
+        );
+        assert_eq!(sessions.end(APP.holder, SERVER), Ok(()));
+        assert_eq!(sessions.open(), None);
+        assert_eq!(sessions.end(APP.holder, SERVER), Err(PortError::PeerClosed));
+    }
+
+    /// #638: a session is replaced by its own compositor instance, or by any once the instance
+    /// that began it is gone (a restarted compositor, same pid or not), never while it is live.
+    /// Without the check in [`Sessions::may_begin`] the `Denied` assertion fails.
+    #[test]
+    fn a_live_compositors_session_is_not_replaced_by_another_server() {
+        let mut sessions = Sessions::new();
+        let other = (OTHER_SERVER.holder, OTHER_SERVER.generation);
+        let restarted = (COMPOSITOR.holder, COMPOSITOR.generation + 1);
+        assert_eq!(sessions.may_begin(other, World::live), Ok(()), "none open");
+        sessions.begin(
+            (APP.holder, APP.generation),
+            (PICKER.holder, PICKER.generation),
+            SERVER,
+            PICK_MODE_OPEN,
+            SERIAL,
+        );
+        assert_eq!(
+            sessions.may_begin(other, World::live),
+            Err(PortError::Denied)
+        );
+        assert_eq!(sessions.may_begin(SERVER, World::live), Ok(()), "its own");
+        let gone = |pid: u64| World::live(pid).filter(|_| pid != COMPOSITOR.holder.0);
+        let replaced = |pid: u64| {
+            if pid == COMPOSITOR.holder.0 {
+                Some(restarted.1)
+            } else {
+                World::live(pid)
+            }
+        };
+        assert_eq!(sessions.may_begin(other, gone), Ok(()));
+        assert_eq!(sessions.may_begin(restarted, replaced), Ok(()));
+        assert_eq!(sessions.may_begin(other, replaced), Ok(()));
+    }
+
+    /// #638: the teardown of the instance that began the session ends it; another process's,
+    /// or another instance's on the same pid, does not. Without the generation in the match
+    /// [`Sessions::server_exited`] ends it for the compositor pid's next instance, and the
+    /// loop's assertion fails.
+    #[test]
+    fn a_session_ends_with_the_teardown_of_its_compositor_instance() {
+        let mut sessions = Sessions::new();
+        let id = sessions.begin(
+            (APP.holder, APP.generation),
+            (PICKER.holder, PICKER.generation),
+            SERVER,
+            PICK_MODE_OPEN,
+            SERIAL,
+        );
+        for exiting in [
+            (APP.holder, APP.generation),
+            (PICKER.holder, PICKER.generation),
+            (COMPOSITOR.holder, COMPOSITOR.generation + 1),
+            (OTHER_SERVER.holder, OTHER_SERVER.generation),
+        ] {
+            assert_eq!(sessions.server_exited(exiting), None);
+        }
+        assert_eq!(sessions.open().map(|open| open.id), Some(id));
+        assert_eq!(sessions.server_exited(SERVER), Some(id));
+        assert_eq!(sessions.open(), None);
+        assert_eq!(sessions.server_exited(SERVER), None);
+    }
+
+    /// #638: a looping picker prints one deny line per kind of refusal in a session, whatever
+    /// the number of its submits, and the count of the rest when another holder's or another
+    /// session's refusal is printed. Without the `Quiet` branch the second assertion fails.
+    #[test]
+    fn a_looping_pickers_deny_lines_are_folded_per_session() {
+        let mut sessions = Sessions::new();
+        let stale = ClaimRefusal::StaleSession { first: false };
+        let picker = PICKER.holder;
+        let session = 1;
+        assert_eq!(
+            sessions.deny_line(picker, session, stale),
+            DenyLine::Print { folded: None },
+            "an honest single refusal is printed"
+        );
+        for _ in 0..1000 {
+            assert_eq!(sessions.deny_line(picker, session, stale), DenyLine::Quiet);
+        }
+        // Each other kind is printed once in the session, so alternating kinds starts nothing.
+        for refusal in [ClaimRefusal::WrongOp, ClaimRefusal::NotThePicker] {
+            assert_eq!(
+                sessions.deny_line(picker, session, refusal),
+                DenyLine::Print { folded: None }
+            );
+        }
+        for refusal in [stale, ClaimRefusal::WrongOp, ClaimRefusal::NotThePicker] {
+            assert_eq!(
+                sessions.deny_line(picker, session, refusal),
+                DenyLine::Quiet
+            );
+        }
+        // The compositor gone: its own kind, printed once.
+        assert_eq!(
+            sessions.deny_line(picker, session, ClaimRefusal::ServerGone),
+            DenyLine::Print { folded: None }
+        );
+        // The next session (begun by the compositor) prints again, after the count.
+        assert_eq!(
+            sessions.deny_line(picker, 0, ClaimRefusal::NotThePicker),
+            DenyLine::Print {
+                folded: Some((picker, 1003))
+            }
+        );
+        assert_eq!(
+            sessions.deny_line(STRANGER.holder, 0, ClaimRefusal::NotThePicker),
+            DenyLine::Print { folded: None },
+            "another holder's refusal is printed"
+        );
+    }
+
+    /// #638: the new console lines fit the 64-byte console line at their widest.
+    #[test]
+    fn the_pick_console_lines_fit_a_console_line() {
+        crate::diagnostics::log::capture_test_log();
+        log_folded(HolderId(u64::MAX), u32::MAX);
+        let folded = crate::diagnostics::log::take_test_log();
+        assert_eq!(
+            folded,
+            format!("[CAP ] pick deny x{} holder={}\n", u32::MAX, u64::MAX)
+        );
+        assert!(folded.len() <= 64, "{} bytes: {folded}", folded.len());
+        let widest = (HolderId(u64::MAX), u64::MAX);
+        sessions().begin(
+            (APP.holder, APP.generation),
+            (PICKER.holder, PICKER.generation),
+            widest,
+            PICK_MODE_OPEN,
+            SERIAL,
+        );
+        on_server_exit(widest.0, widest.1);
+        let ended = crate::diagnostics::log::take_test_log();
+        assert_eq!(
+            ended,
+            format!("[CAP ] pick session ended server={}\n", u64::MAX)
+        );
+        assert!(ended.len() <= 64, "{} bytes: {ended}", ended.len());
+    }
+
+    fn pick_frame(serve: u64, requester: u64, mode: u64, serial: u64) -> SyscallContext {
+        SyscallContext {
+            rax: 0,
+            rdx: requester,
+            rbx: 0,
+            rbp: 0,
+            rsi: serve,
+            rdi: 0,
+            r8: serial,
+            r9: 0,
+            r10: mode,
+            r12: 0,
+            r13: 0,
+            r14: 0,
+            r15: 0,
+            user_rip: 0,
+            user_rflags: 0,
+            user_rsp: 0,
+        }
+    }
+
+    fn audit_records_from(first: u64) -> std::vec::Vec<clean_slate_capability::AuditEvent> {
+        crate::capability::audit::with_audit_log(|log| {
+            (first..log.next_sequence())
+                .filter_map(|sequence| log.get(sequence))
+                .collect()
+        })
+    }
+
+    fn next_audit_sequence() -> u64 {
+        crate::capability::audit::with_audit_log(|log| log.next_sequence())
+    }
+
+    /// #638: `PORT_OP_PICK_END` and `PORT_OP_PICK_BEGIN` themselves, on this test thread's
+    /// process registry, port core, capability space and audit ring: a second live graphics
+    /// server can neither end nor replace the first one's session; each refusal is `EACCES`
+    /// (`Denied`) with the port layer's `Authorize` refusal record, and the session stays the
+    /// first's. The first ends it; and once its instance is gone the other server may begin.
+    /// Without the server check in [`Sessions::end`] the first assertion fails (`Ok(0)`), and
+    /// without [`Sessions::may_begin`] in [`begin_with`] the second (`Ok(picker)`).
+    #[test]
+    fn another_live_compositor_can_neither_end_nor_replace_a_session() {
+        use crate::service::port::with_ports_for_test;
+        use clean_slate_capability::{AuditKind, AuditOutcome, CapabilityError};
+        const COMP: u64 = 0x6381;
+        const OTHER: u64 = 0x6382;
+        const REQUESTER: u64 = 0x6383;
+        const PICKER_PID: u64 = 0x6384;
+        for pid in [PICKER_PID, REQUESTER, COMP, OTHER] {
+            crate::process::register_test_process(pid);
+        }
+        let generation = |pid: u64| live_generation(pid).expect("registered");
+        let caller = |pid: u64| Caller {
+            holder: HolderId(pid),
+            generation: generation(pid),
+            domain: pid,
+        };
+        let grant = |pid: u64, port: ResourceRef, rights: Rights| {
+            crate::capability::grant_root(HolderId(pid), port, rights)
+                .expect("grant")
+                .encode()
+        };
+        let ports = [
+            (COMP, ResourceRef::graphics(0x5381, generation(COMP))),
+            (OTHER, ResourceRef::graphics(0x5382, generation(OTHER))),
+        ];
+        let serve = ports.map(|(pid, port)| grant(pid, port, Rights::GFX_SERVE));
+        let connects = ports.map(|(_, port)| {
+            [REQUESTER, PICKER_PID].map(|pid| (pid, grant(pid, port, Rights::GFX_CONNECT)))
+        });
+        with_ports_for_test(|core, table, _| {
+            for ((server, port), clients) in ports.into_iter().zip(connects) {
+                core.register(port, HolderId(server), generation(server), PARAMS)
+                    .expect("registered port");
+                for (pid, cap) in clients {
+                    core.connect(table, caller(pid), cap, port.class as u64, port.id)
+                        .expect("connected");
+                }
+            }
+        });
+        let begin_by = |server: u64, serve: u64| {
+            begin_with(
+                &pick_frame(serve, REQUESTER, PICK_MODE_OPEN, SERIAL),
+                HolderId(server),
+                || Some(HolderId(PICKER_PID)),
+            )
+        };
+        let end_by =
+            |server: u64, serve: u64| end(&pick_frame(serve, REQUESTER, 0, 0), HolderId(server));
+        assert_eq!(begin_by(COMP, serve[0]), Ok(PICKER_PID));
+        let session = sessions().open().expect("a session");
+        let first = next_audit_sequence();
+        assert_eq!(end_by(OTHER, serve[1]), Err(PortError::Denied));
+        assert_eq!(begin_by(OTHER, serve[1]), Err(PortError::Denied));
+        assert_eq!(
+            sessions().open(),
+            Some(session),
+            "still the first's session"
+        );
+        // The ring counts the second identical refusal into the first's record, as it does
+        // every repeated refusal of a holder's.
+        let records = audit_records_from(first);
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(records[0].count, 2, "both refusals are counted");
+        for record in records {
+            assert_eq!(record.kind, AuditKind::Authorize);
+            assert_eq!(record.resource_id, ports[1].1.id, "the other server's port");
+            assert_eq!(record.actor, HolderId(OTHER));
+            assert_eq!(
+                record.outcome,
+                AuditOutcome::from_result(Err(CapabilityError::MissingRight))
+            );
+        }
+        // The compositor that began it ends it.
+        assert_eq!(end_by(COMP, serve[0]), Ok(0));
+        assert_eq!(sessions().open(), None);
+        // A session of a compositor instance that has exited is replaced.
+        assert_eq!(begin_by(COMP, serve[0]), Ok(PICKER_PID));
+        let process = unsafe { crate::process::process_registry_mut() }
+            .get_mut(COMP)
+            .expect("compositor");
+        process.instance_generation =
+            clean_slate_service_lifecycle::InstanceGeneration(process.instance_generation.0 + 1);
+        assert_eq!(begin_by(OTHER, serve[1]), Ok(PICKER_PID));
+        assert_eq!(
+            sessions().open().map(|open| open.server),
+            Some(HolderId(OTHER))
+        );
+    }
+
+    /// #638: the W5 `Port` teardown slot (`port::on_holder_exit`) of the compositor instance
+    /// that began the session ends it, with one console line and no audit record; the
+    /// teardown of the requester or the picker, or of another instance on the compositor's
+    /// pid, leaves it open. Without the call in `port::on_holder_exit` the session is still
+    /// open after the compositor's teardown, and the "ended it" assertion fails.
+    #[test]
+    fn the_compositors_port_teardown_ends_its_session() {
+        use clean_slate_service_lifecycle::InstanceGeneration;
+        const COMP: u64 = 0x6391;
+        const REQUESTER: u64 = 0x6392;
+        const PICKER_PID: u64 = 0x6393;
+        for pid in [PICKER_PID, REQUESTER, COMP] {
+            crate::process::register_test_process(pid);
+        }
+        let instance = |pid: u64| (HolderId(pid), live_generation(pid).expect("registered"));
+        let exit = |(holder, generation): (HolderId, u64)| {
+            crate::service::port::on_holder_exit(
+                holder,
+                InstanceGeneration(u32::try_from(generation).expect("32-bit generation")),
+            )
+        };
+        let id = sessions().begin(
+            instance(REQUESTER),
+            instance(PICKER_PID),
+            instance(COMP),
+            PICK_MODE_OPEN,
+            SERIAL,
+        );
+        crate::diagnostics::log::capture_test_log();
+        let first = next_audit_sequence();
+        let (comp, comp_generation) = instance(COMP);
+        for exiting in [
+            instance(REQUESTER),
+            instance(PICKER_PID),
+            (comp, comp_generation + 1),
+        ] {
+            exit(exiting);
+        }
+        assert_eq!(sessions().open().map(|open| open.id), Some(id));
+        assert_eq!(crate::diagnostics::log::take_test_log(), "");
+        exit(instance(COMP));
+        assert_eq!(
+            sessions().open(),
+            None,
+            "the compositor's teardown ended it"
+        );
+        assert_eq!(
+            crate::diagnostics::log::take_test_log(),
+            format!("[CAP ] pick session ended server={COMP}\n")
+        );
+        assert_eq!(next_audit_sequence(), first, "nothing was refused");
     }
 }
