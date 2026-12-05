@@ -1074,9 +1074,10 @@ pub(crate) fn file_handle_directory<const N: usize>(
 
 /// The mint of a done pick (#458), on the kernel's table, for the picker `picker` polling
 /// request `request_id`: ends the session, checks its requester is still the instance that
-/// asked, mints, and records a `Delegate` audit record (the picker hands the file to the
-/// requester) and, on success, the requester's privacy-ledger file access. Returns the handle
-/// in the requester's table, or the refusal's status.
+/// asked and its compositor the instance that began it (#632), mints, and records a `Delegate`
+/// audit record (the picker hands the file to the requester) and, on success, the requester's
+/// privacy-ledger file access. Returns the handle in the requester's table, or the refusal's
+/// status.
 fn mint_pick(picker: HolderId, request_id: u64, ticket: PickTicket, file: u64) -> u64 {
     use crate::service::file_picker;
     let Some(session) = file_picker::sessions().take(ticket.session, request_id) else {
@@ -1095,10 +1096,14 @@ fn mint_pick(picker: HolderId, request_id: u64, ticket: PickTicket, file: u64) -
         return SYSCALL_EACCES;
     };
     // The poller is the session's picker instance, and the requester the instance that asked:
-    // a pid reused by a later process is neither.
+    // a pid reused by a later process is neither. The compositor instance that began the
+    // session is still live (#632): a session does not outlive it.
     let picker_live = session.picker == picker
         && file_picker::caller_generation(picker) == Some(session.picker_generation);
-    let result = if picker_live && file_picker::requester_live(&session) {
+    let result = if picker_live
+        && file_picker::requester_live(&session)
+        && file_picker::server_live(&session)
+    {
         mint_picked_in(
             unsafe { capability_space_mut() },
             picker,
@@ -1952,18 +1957,79 @@ fn handle_submit_at(frame: &mut SyscallContext) {
     }
 }
 
+/// The open pick session's decision on the submit of `op` on `object_id` for pick `serial` by
+/// `holder` ([`crate::service::file_picker::Sessions::claim`]); `live` gives a pid's live
+/// instance generation. A refusal returns its status, and writes a `Delegate` refusal record,
+/// the picker as actor and subject, the object the submit named (the record `mint_pick`
+/// writes for a pick whose session has ended), when the session's compositor instance has
+/// exited (#632) or for the session's first stale submit only (#633): a picker repeating a
+/// stale submit cannot push records out of the ring with it.
+fn claim_pick(
+    holder: HolderId,
+    op: u64,
+    object_id: u64,
+    serial: u64,
+    live: impl Fn(u64) -> Option<u64>,
+) -> Result<crate::service::file_picker::Claim, u64> {
+    use crate::service::file_picker::{self, ClaimRefusal};
+    let claim = match live(holder.0) {
+        Some(generation) => file_picker::sessions().claim(holder, generation, op, serial, &live),
+        None => Err(ClaimRefusal::NotThePicker),
+    };
+    let refusal = match claim {
+        Ok(claim) => return Ok(claim),
+        Err(refusal) => refusal,
+    };
+    let session_refusal = matches!(
+        refusal,
+        ClaimRefusal::StaleSession { .. } | ClaimRefusal::ServerGone
+    );
+    if matches!(
+        refusal,
+        ClaimRefusal::StaleSession { first: true } | ClaimRefusal::ServerGone
+    ) {
+        super::audit::record(
+            AuditEvent::new(
+                AuditKind::Delegate,
+                holder,
+                ResourceRef::object(object_id),
+                Rights::empty(),
+            )
+            .with_subject(holder)
+            .with_result(Err(CapabilityError::UnauthorizedHolder)),
+        );
+    }
+    log_deny(
+        holder,
+        object_id,
+        op,
+        if session_refusal {
+            CapabilityError::UnauthorizedHolder
+        } else {
+            CapabilityError::MissingRight
+        },
+    );
+    Err(match refusal {
+        ClaimRefusal::WrongOp => SYSCALL_EINVAL,
+        ClaimRefusal::NotThePicker
+        | ClaimRefusal::StaleSession { .. }
+        | ClaimRefusal::ServerGone => SYSCALL_EACCES,
+    })
+}
+
 /// `OBJECT_SUBOP_PICK` (#458): the file picker submits the pick of its open session. The
 /// session decides first, before the capability is looked at: only the session's picker
 /// instance, once, for the pick serial in `r8` that the session was begun with (#615: the
 /// compositor's serial, which the picker's `PickerBegin` quotes, so a pick answered for an
 /// earlier session is refused and uses none of this session's tries), with the op of the
-/// session's mode (`LOOKUP` to open, `CREATE_FILE` to save). Then the op is authorised through
+/// session's mode (`LOOKUP` to open, `CREATE_FILE` to save), while the compositor instance that
+/// began the session is live (#632; see [`claim_pick`]). Then the op is authorised through
 /// the picker's capability as any folder op is (it needs a folder directory's `DIRECTORY`), and
 /// queued unledgered: the storage service records nothing of it, and the grant writes the one
 /// ledger record, the requester's. A refusal at either step leaves the session open for another
-/// try.
+/// try, except one for a session whose compositor has exited, which ends it.
 fn handle_pick(frame: &mut SyscallContext) {
-    use crate::service::file_picker::{self, ClaimRefusal};
+    use crate::service::file_picker;
     let raw_handle = frame.rsi;
     if frame.r10 != OBJECT_SUBMIT_AT_BYTES as u64
         || frame.r9 != 0
@@ -2005,42 +2071,12 @@ fn handle_pick(frame: &mut SyscallContext) {
             return;
         }
     };
-    let claim = file_picker::caller_generation(holder)
-        .ok_or(ClaimRefusal::NotThePicker)
-        .and_then(|generation| {
-            file_picker::sessions().claim(holder, generation, submit.op, serial)
-        });
-    let claim = match claim {
+    let claim = match claim_pick(holder, submit.op, submit.object_id, serial, |pid| {
+        file_picker::caller_generation(HolderId(pid))
+    }) {
         Ok(claim) => claim,
-        Err(refusal) => {
-            if refusal == ClaimRefusal::StaleSession {
-                // The same record `mint_pick` writes for a pick whose session has ended: a
-                // `Delegate` refusal, the picker as actor, the folder the submit named.
-                super::audit::record(
-                    AuditEvent::new(
-                        AuditKind::Delegate,
-                        holder,
-                        ResourceRef::object(submit.object_id),
-                        Rights::empty(),
-                    )
-                    .with_subject(holder)
-                    .with_result(Err(CapabilityError::UnauthorizedHolder)),
-                );
-            }
-            log_deny(
-                holder,
-                submit.object_id,
-                submit.op,
-                if refusal == ClaimRefusal::StaleSession {
-                    CapabilityError::UnauthorizedHolder
-                } else {
-                    CapabilityError::MissingRight
-                },
-            );
-            frame.rax = match refusal {
-                ClaimRefusal::NotThePicker | ClaimRefusal::StaleSession => SYSCALL_EACCES,
-                ClaimRefusal::WrongOp => SYSCALL_EINVAL,
-            };
+        Err(status) => {
+            frame.rax = status;
             return;
         }
     };
@@ -5237,6 +5273,221 @@ mod tests {
             parent,
             parent_resource: HOME,
         }
+    }
+
+    const COMPOSITOR: HolderId = HolderId(32);
+    const PICK_SERIAL: u64 = 9;
+    const PICK_REQUEST: u64 = 0x633;
+
+    fn live_generation(pid: u64) -> Option<u64> {
+        crate::service::file_picker::caller_generation(HolderId(pid))
+    }
+
+    /// The pick parties on this test thread's kernel state: the picker, the app and the
+    /// compositor are live processes, the picker holds `HOME` with `READ | DIRECTORY`, and
+    /// the compositor has an open session for pick `PICK_SERIAL`. Returns the session id and
+    /// the picker's folder handle.
+    fn open_pick_session() -> (u64, u64) {
+        for pid in [PICKER, APP, COMPOSITOR] {
+            if live_generation(pid.0).is_none() {
+                crate::process::register_test_process(pid.0);
+            }
+        }
+        let home = grant_object_capability(PICKER, HOME, Rights::READ.union(Rights::DIRECTORY))
+            .expect("picker's folder")
+            .encode();
+        let live = |who: HolderId| (who, live_generation(who.0).expect("registered"));
+        let session = crate::service::file_picker::sessions().begin(
+            live(APP),
+            live(PICKER),
+            live(COMPOSITOR),
+            PICK_MODE_OPEN,
+            PICK_SERIAL,
+        );
+        (session, home)
+    }
+
+    /// The compositor process exits and a new instance takes its pid.
+    fn restart_compositor() {
+        let process = unsafe { crate::process::process_registry_mut() }
+            .get_mut(COMPOSITOR.0)
+            .expect("compositor");
+        process.instance_generation =
+            clean_slate_service_lifecycle::InstanceGeneration(process.instance_generation.0 + 1);
+    }
+
+    fn audit_records_from(first: u64) -> std::vec::Vec<AuditEvent> {
+        super::super::audit::with_audit_log(|log| {
+            (first..log.next_sequence())
+                .filter_map(|sequence| log.get(sequence))
+                .collect()
+        })
+    }
+
+    fn next_audit_sequence() -> u64 {
+        super::super::audit::with_audit_log(|log| log.next_sequence())
+    }
+
+    fn refused_by(error: CapabilityError) -> clean_slate_capability::AuditOutcome {
+        clean_slate_capability::AuditOutcome::from_result(Err(error))
+    }
+
+    /// The `Delegate` refusal a refused pick submit writes: the picker as actor and subject,
+    /// the object the submit named.
+    fn assert_pick_refusal(event: &AuditEvent, object: u64) {
+        assert_eq!(event.kind, AuditKind::Delegate);
+        assert_eq!(
+            (event.actor, event.subject, event.resource_id),
+            (PICKER, PICKER, object)
+        );
+        assert_eq!(
+            event.outcome,
+            refused_by(CapabilityError::UnauthorizedHolder)
+        );
+    }
+
+    /// The picker submits `serial`'s pick, claims it, and the storage service serves it with
+    /// `NOTE`: the poll's grant. Returns the claim's status and the grant's.
+    fn pick_and_grant(home: u64, serial: u64) -> (Result<u64, u64>, Option<u64>) {
+        let claim = match claim_pick(PICKER, OBJECT_OP_LOOKUP, HOME, serial, live_generation) {
+            Ok(claim) => claim,
+            Err(status) => return (Err(status), None),
+        };
+        crate::service::file_picker::sessions().attach(claim.session, PICK_REQUEST);
+        let mut ticket = ticket(home, claim.mode);
+        ticket.session = claim.session;
+        (
+            Ok(claim.session),
+            Some(mint_pick(PICKER, PICK_REQUEST, ticket, NOTE)),
+        )
+    }
+
+    /// #633: the stale submits of one session leave one `Delegate` refusal record, whatever
+    /// their number, and a valid pick after them is still granted and recorded, with the stale
+    /// record still in the ring.
+    #[test]
+    fn stale_picks_of_a_session_leave_one_record_and_a_valid_pick_is_still_recorded() {
+        let (session, home) = open_pick_session();
+        let first = next_audit_sequence();
+        for _ in 0..64 {
+            assert_eq!(
+                claim_pick(
+                    PICKER,
+                    OBJECT_OP_LOOKUP,
+                    HOME,
+                    PICK_SERIAL + 1,
+                    live_generation
+                ),
+                Err(SYSCALL_EACCES)
+            );
+        }
+        let records = audit_records_from(first);
+        assert_eq!(records.len(), 1, "one record for 64 stale submits");
+        assert_pick_refusal(&records[0], HOME);
+        // The session's own pick is still taken, and its grant recorded.
+        let (claimed, granted) = pick_and_grant(home, PICK_SERIAL);
+        assert_eq!(claimed, Ok(session));
+        let handle = granted.expect("a grant");
+        assert!(CapabilityHandle::decode(handle).is_ok(), "{handle:#x}");
+        let records = audit_records_from(first);
+        assert_pick_refusal(&records[0], HOME);
+        let grant = records[1..]
+            .iter()
+            .find(|event| event.kind == AuditKind::Delegate)
+            .expect("the grant's record");
+        assert_eq!(
+            (grant.actor, grant.subject, grant.resource_id),
+            (PICKER, APP, NOTE)
+        );
+        assert_eq!(
+            grant.outcome,
+            clean_slate_capability::AuditOutcome::from_result(Ok(()))
+        );
+        assert_eq!(crate::service::file_picker::sessions().open(), None);
+    }
+
+    /// #632: once the compositor instance that began a session has exited, the picker's
+    /// submit, even with the session's own serial, takes no pick: it is refused, audited once,
+    /// and ends the session. A new compositor instance's session takes its pick.
+    #[test]
+    fn a_pick_after_its_compositor_exited_is_refused_and_audited() {
+        open_pick_session();
+        restart_compositor();
+        let first = next_audit_sequence();
+        assert_eq!(pick_and_grant(0, PICK_SERIAL), (Err(SYSCALL_EACCES), None));
+        let records = audit_records_from(first);
+        assert_eq!(records.len(), 1);
+        assert_pick_refusal(&records[0], HOME);
+        assert_eq!(crate::service::file_picker::sessions().open(), None);
+        // No session now: a further submit is refused without a record.
+        let first = next_audit_sequence();
+        assert_eq!(pick_and_grant(0, PICK_SERIAL), (Err(SYSCALL_EACCES), None));
+        assert_eq!(next_audit_sequence(), first);
+        // The new compositor instance begins a session, and it takes its pick.
+        let (session, home) = open_pick_session();
+        let (claimed, granted) = pick_and_grant(home, PICK_SERIAL);
+        assert_eq!(claimed, Ok(session));
+        assert!(CapabilityHandle::decode(granted.expect("a grant")).is_ok());
+    }
+
+    /// #632, #633: a session that has recorded its stale submit and then loses its compositor
+    /// still records the refusal that ends it: two records, the session's most.
+    #[test]
+    fn a_session_with_a_stale_record_still_records_its_compositor_gone() {
+        open_pick_session();
+        let first = next_audit_sequence();
+        for serial in [PICK_SERIAL + 1, PICK_SERIAL + 1] {
+            assert_eq!(
+                claim_pick(PICKER, OBJECT_OP_LOOKUP, HOME, serial, live_generation),
+                Err(SYSCALL_EACCES)
+            );
+        }
+        restart_compositor();
+        for _ in 0..2 {
+            assert_eq!(
+                claim_pick(PICKER, OBJECT_OP_LOOKUP, HOME, PICK_SERIAL, live_generation),
+                Err(SYSCALL_EACCES)
+            );
+        }
+        let records = audit_records_from(first);
+        assert_eq!(
+            records.len(),
+            2,
+            "the stale record and the compositor-gone one"
+        );
+        assert_pick_refusal(&records[0], HOME);
+        assert_pick_refusal(&records[1], HOME);
+        assert_eq!(crate::service::file_picker::sessions().open(), None);
+    }
+
+    /// #632: a pick submitted while the compositor was live, and served after it exited,
+    /// grants nothing: the grant is refused and recorded as a `Delegate` refusal for the app.
+    #[test]
+    fn a_pick_served_after_its_compositor_exited_grants_nothing() {
+        let (session, home) = open_pick_session();
+        let claim = claim_pick(PICKER, OBJECT_OP_LOOKUP, HOME, PICK_SERIAL, live_generation)
+            .expect("claimed while the compositor is live");
+        crate::service::file_picker::sessions().attach(claim.session, PICK_REQUEST);
+        restart_compositor();
+        let mut ticket = ticket(home, claim.mode);
+        ticket.session = session;
+        let first = next_audit_sequence();
+        assert_eq!(
+            mint_pick(PICKER, PICK_REQUEST, ticket, NOTE),
+            SYSCALL_EACCES
+        );
+        let records = audit_records_from(first);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].kind, AuditKind::Delegate);
+        assert_eq!(
+            (records[0].actor, records[0].subject, records[0].resource_id),
+            (PICKER, APP, NOTE)
+        );
+        assert_eq!(
+            records[0].outcome,
+            refused_by(CapabilityError::UnauthorizedHolder)
+        );
+        assert_eq!(crate::service::file_picker::sessions().open(), None);
     }
 
     /// #458: the requester gets exactly `READ` (open) or `READ | WRITE` (save) on the one file,

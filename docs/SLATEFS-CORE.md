@@ -62,7 +62,7 @@ Write the selector in the first logical sector of each reserved page; remaining 
 | 184 | 4 | selector CRC-32C |
 | 188 | 4 | zero |
 
-PageRef = page number u64, birth generation u64, expected CRC-32C u32, zero u32. Null is all zero and allowed only for an empty deferred-free list (trees have real empty root leaves). No reference to slot pages. A valid newer selector with an unknown incompatible flag refuses mount rather than falling back to something older; unknown read-only-compatible flags permit read-only mount, compatible flags can be ignored. No auto-format at mount; explicit format checks authorised target and volume geometry, rejects a nonblank target unless separately authorised. Genesis reserves pages 0–4: the initial empty dataset-directory root at page 2, security root containing the volume record with zero high-waters/cursors at page 3, free root containing range [5, page_count) at page 4, empty retirement list. Zero both selector pages, write roots and flush, then publish generation 0 in slot 0 and flush. Slot 1 stays invalid (zeroed) until generation 1 is published there. A single valid genesis slot is the normal post-format state; a torn first format with no valid slot is refused, not automatically reinitialised. Dataset/root creation is a normal subsequent transaction.
+PageRef = page number u64, birth generation u64, expected CRC-32C u32, zero u32. Null is all zero and allowed only as the head of an empty deferred-free list and as a list node's `next` terminator (trees have real empty root leaves). No reference to slot pages. In FS1–FS3 every commit is linear: the parent generation is generation − 1, and 0 in genesis. A valid newer selector with an unknown incompatible flag refuses mount rather than falling back to something older; unknown read-only-compatible flags permit read-only mount, compatible flags can be ignored. No auto-format at mount; explicit format checks authorised target and volume geometry, rejects a nonblank target unless separately authorised. Genesis reserves pages 0–4: the initial empty dataset-directory root at page 2, security root containing the volume record with zero high-waters/cursors at page 3, free root containing range [5, page_count) at page 4, empty retirement list. Zero both selector pages, write roots and flush, then publish generation 0 in slot 0 and flush. Slot 1 stays invalid (zeroed) until generation 1 is published there. A single valid genesis slot is the normal post-format state; a torn first format with no valid slot is refused, not automatically reinitialised. Dataset/root creation is a normal subsequent transaction.
 
 ### Metadata pages
 
@@ -76,13 +76,15 @@ All metadata nodes are exactly 4096 bytes. Header is 64 bytes:
 | 6 | 2 | item count |
 | 8 | 4 | tree ID (1 dataset data, 2 security, 3 free, 4 retirement, 5 dataset directory) |
 | 12 | 4 | zero |
-| 16 | 8 | owning dataset ID (the dataset for tree 1; 0 for the global trees 2–5) |
+| 16 | 8 | owning dataset ID (the dataset for tree 1, never 0; 0 for the global trees 2–5) |
 | 24 | 8 | birth generation |
 | 32 | 8 | this physical page number |
 | 40 | 4 | CRC-32C over all 4096 bytes, field zeroed |
 | 44 | 2 | end of forward slot array |
 | 46 | 2 | start of backward packed records |
 | 48 | 16 | zero |
+
+Field 44 is the offset just past the slot array (64 + 2 × item count). Field 46 is the offset of the first record; with no records it is the end of the record area. The record area ends at the page end (4096), except in a deferred-free list node, where it ends at 4072 and the last 24 bytes hold the next PageRef. Records are packed in ascending key order at ascending addresses, with no gaps, so the last record ends exactly at the end of the record area and slot i holds the offset of record i. Bytes between field 44's and field 46's offsets are zero.
 
 On every read check the expected PageRef generation/checksum, in-page CRC, page number, type, tree, owner and level before interpreting records. A valid stale block has its own valid CRC but cannot satisfy a different parent's expected generation/checksum. This detects accidental corruption/lost or misdirected writes, not adversarial forgery. An immutable page is never edited in place. Only selectors are overwritten.
 
@@ -248,6 +250,13 @@ Review amendments, 2026-12-01 (second review of the candidate):
 6. `create-temporary` and `link` (orphan kind 2) for crash-safe streaming saves without visible temporary names.
 7. Extent records carry a page count (1 in v1) for later multi-page extents.
 8. Unicode version pinned in the volume record; read-only mounts never write; storage image code budget and second-device migration called out.
+
+FS1b clarifications, 2026-12-05 (format choices the text left open, fixed by the #533 codec):
+
+1. Records are packed in ascending key order at ascending addresses and end at the end of the record area (4072 in a deferred-free list node); header fields 44 and 46 are defined exactly.
+2. The selector's parent generation is generation − 1 (0 in genesis) for the linear commits of FS1–FS3.
+3. Tree 1's owner is a nonzero dataset ID; trees 2–5 have owner 0.
+4. A null PageRef is allowed only as the head of an empty deferred-free list and as a list node's `next` terminator.
 
 ## References
 

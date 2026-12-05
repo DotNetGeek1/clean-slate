@@ -88,6 +88,12 @@ impl Rights {
     /// `LAUNCH_POWER`). It is the `WRITE` bit, which means nothing else on a `Launcher`
     /// capability, so it costs no new bit; delegation can drop it, never add it.
     pub const LAUNCH_START: Self = Self::WRITE;
+    /// On the privacy-ledger port, beside [`Self::LEDGER_READ`] (#624): ask the audit service
+    /// to clear the file names the ledger keeps for gone files. It is the `WRITE` bit, which
+    /// means nothing else on a `Ledger` capability, so it costs no new bit. Only a manifest
+    /// row's `Grant::LedgerClearer` grants it (the native shells); it is root-only, and the
+    /// ledger has no `DELEGATE`, so it is never passed on.
+    pub const LEDGER_CLEAR: Self = Self::WRITE;
 
     const ALL_KNOWN: u32 = (1 << 0)
         | (1 << 1)
@@ -246,8 +252,10 @@ impl Rights {
             // #410: readers ask with `LEDGER_READ`; the port is served with the existing
             // `AUDIT_READ` bit (the audit service, which holds the raw log, is its only
             // server), so the ledger costs one new bit. No `DELEGATE`: a reader cannot pass
-            // the ledger on.
-            ResourceClass::Ledger => Self(Self::LEDGER_READ.0 | Self::AUDIT_READ.0),
+            // the ledger on. #624: `LEDGER_CLEAR` is the `WRITE` bit.
+            ResourceClass::Ledger => {
+                Self(Self::LEDGER_READ.0 | Self::LEDGER_CLEAR.0 | Self::AUDIT_READ.0)
+            }
         }
     }
 
@@ -275,8 +283,9 @@ impl Rights {
             ResourceClass::Power => Self::POWER_CONTROL,
             // Only a root grant (init, or a `Grant::SystemObserver` row) sees every process.
             ResourceClass::SystemObserve => Self::OBSERVE,
-            // Serving the ledger is the audit service's alone (#410).
-            ResourceClass::Ledger => Self::AUDIT_READ,
+            // Serving the ledger is the audit service's alone (#410); clearing its kept names
+            // comes only from a manifest row (#624).
+            ResourceClass::Ledger => Self(Self::AUDIT_READ.0 | Self::LEDGER_CLEAR.0),
             _ => Self::empty(),
         }
     }
@@ -288,12 +297,15 @@ impl Rights {
 
     /// [`Self::write_names`] for rights on a capability of `class`, naming a bit by the meaning
     /// that class gives it: on a `Launcher` capability the `WRITE` bit is `launch_start` (#600),
-    /// so a refused `LIST` reads `launch_start`, not `write`. Every other bit, and every other
-    /// class, is named as [`Self::write_names`] names it.
+    /// so a refused `LIST` reads `launch_start`, not `write`, and on a `Ledger` capability it is
+    /// `ledger_clear` (#624). Every other bit, and every other class, is named as
+    /// [`Self::write_names`] names it.
     pub fn write_names_for(&self, class: ResourceClass, f: &mut impl fmt::Write) -> fmt::Result {
         self.write_names_as(f, |bit, name| {
             if matches!(class, ResourceClass::Launcher) && bit == Self::LAUNCH_START.0 {
                 "launch_start"
+            } else if matches!(class, ResourceClass::Ledger) && bit == Self::LEDGER_CLEAR.0 {
+                "ledger_clear"
             } else {
                 name
             }

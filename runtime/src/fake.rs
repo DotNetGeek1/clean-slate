@@ -32,8 +32,9 @@ use clean_slate_native_abi::port::{
     PORT_OP_RECV_EVENT, PORT_OP_SEND, PORT_RECV_NONBLOCK,
 };
 use clean_slate_native_abi::status::{
-    STATUS_EACCES, STATUS_EAGAIN, STATUS_EEXIST, STATUS_EINVAL, STATUS_EISDIR, STATUS_ENAMETOOLONG,
-    STATUS_ENOENT, STATUS_ENOSPC, STATUS_ENOSYS, STATUS_ENOTDIR, STATUS_ENOTEMPTY, STATUS_ESTALE,
+    STATUS_EACCES, STATUS_EAGAIN, STATUS_EEXIST, STATUS_EINVAL, STATUS_EIO, STATUS_EISDIR,
+    STATUS_ENAMETOOLONG, STATUS_ENOENT, STATUS_ENOSPC, STATUS_ENOSYS, STATUS_ENOTDIR,
+    STATUS_ENOTEMPTY, STATUS_ESTALE,
 };
 use clean_slate_native_abi::work_set::SYSCALL_NR_WORK_SET;
 use clean_slate_native_abi::{
@@ -93,6 +94,8 @@ struct FakeObjects {
     /// Objects whose epoch-bound capability is stale: every request polls `ESTALE`.
     gone: Vec<u64>,
     budget: Option<usize>,
+    /// Writes still to fail with `EIO`, from the next one on (#624).
+    failing_writes: usize,
     next_request: u64,
     /// `(request id, poll result, bytes read)`.
     done: Vec<(u64, u64, Vec<u8>)>,
@@ -426,6 +429,12 @@ impl FakeKernel {
     /// The store's live-byte budget: a write past it polls `ENOSPC`.
     pub fn set_object_budget(&mut self, bytes: usize) {
         self.objects.budget = Some(bytes);
+    }
+
+    /// The next `count` object writes (`WRITE_AT`) poll `EIO` and change nothing, as a store
+    /// that failed them would (#624).
+    pub fn fail_object_writes(&mut self, count: usize) {
+        self.objects.failing_writes = count;
     }
 
     /// Object `id` was deleted under the client's epoch-bound capability.
@@ -883,6 +892,10 @@ impl FakeKernel {
         let id = submit.object_id;
         if self.objects.gone.contains(&id) {
             return (STATUS_ESTALE, Vec::new());
+        }
+        if submit.op == OBJECT_OP_WRITE_AT && self.objects.failing_writes > 0 {
+            self.objects.failing_writes -= 1;
+            return (STATUS_EIO, Vec::new());
         }
         let live: usize = self
             .objects

@@ -555,6 +555,92 @@ fn the_start_with_launcher_grant_is_the_pickers_alone() {
     assert_eq!(holders(Grant::LauncherStartWith), [FILE_PICKER_SERVICE_ID]);
 }
 
+/// #624: clearing kept ledger names is the native shells' alone. Every holder of the reader
+/// grant is listed, so a new reader is a decision; the monitor reads and never clears.
+#[test]
+fn only_the_native_shells_may_clear_the_ledgers_kept_names() {
+    let holders = |grant| -> Vec<ServiceId> {
+        SYSTEM_TERMINAL_DESKTOP_MANIFEST
+            .iter()
+            .chain(SYSTEM_MANIFEST)
+            .chain(SYSTEM_DESKTOP_MANIFEST)
+            .filter(|spec| spec.grants(grant))
+            .map(|spec| spec.id)
+            .fold(Vec::new(), |mut ids, id| {
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+                ids
+            })
+    };
+    assert_eq!(
+        holders(Grant::LedgerClearer),
+        [SYSTEM_SHELL_SERVICE_ID, TERMINAL_SHELL_SERVICE_ID]
+    );
+    assert_eq!(
+        holders(Grant::LedgerReader),
+        [
+            SYSTEM_SHELL_SERVICE_ID,
+            TERMINAL_SHELL_SERVICE_ID,
+            MONITOR_SERVICE_ID
+        ]
+    );
+    for spec in SYSTEM_TERMINAL_DESKTOP_MANIFEST
+        .iter()
+        .chain(SYSTEM_MANIFEST)
+        .chain(SYSTEM_DESKTOP_MANIFEST)
+    {
+        assert_eq!(
+            spec.grants(Grant::LedgerClearer),
+            spec.image == ServiceImage::NativeShell && spec.grants(Grant::LedgerReader),
+            "{:?}",
+            spec.id
+        );
+    }
+    for image in [
+        ServiceImage::Monitor,
+        ServiceImage::Playground,
+        ServiceImage::Documents,
+        ServiceImage::Settings,
+        ServiceImage::FilePicker,
+        ServiceImage::DesktopShell,
+        ServiceImage::Terminal,
+        ServiceImage::Hostile,
+        ServiceImage::Audit,
+        ServiceImage::Storage,
+        ServiceImage::LinuxShell,
+    ] {
+        assert!(
+            !grant_supported_by_image(Grant::LedgerClearer, image),
+            "{image:?}"
+        );
+    }
+    assert!(grant_supported_by_image(
+        Grant::LedgerClearer,
+        ServiceImage::NativeShell
+    ));
+    let alone = [row(7, ServiceImage::NativeShell, &[Grant::LedgerClearer])];
+    assert_eq!(
+        validate_manifest(&alone),
+        Err(ManifestError::LedgerClearerWithoutReader { row: 0 })
+    );
+    let reversed = [row(
+        7,
+        ServiceImage::NativeShell,
+        &[Grant::LedgerClearer, Grant::LedgerReader],
+    )];
+    assert_eq!(
+        validate_manifest(&reversed),
+        Err(ManifestError::LedgerClearerWithoutReader { row: 0 })
+    );
+    let monitor = [row(
+        7,
+        ServiceImage::Monitor,
+        &[Grant::LedgerReader, Grant::LedgerClearer],
+    )];
+    assert!(validate_manifest(&monitor).is_err());
+}
+
 #[test]
 fn launcher_power_needs_the_launcher_client_before_it() {
     let alone = [row(7, ServiceImage::NativeShell, &[Grant::LauncherPower])];
@@ -881,7 +967,7 @@ fn the_shell_rows_run_the_native_shell_by_default() {
         // commands; #390: its file commands in the home directory; #375: only the
         // terminal's shell may shut down or restart; #411: `ledger` reads the privacy ledger;
         // #447: `app` installs, lists and removes packages in the apps folder; #459: `open`
-        // hands one home file to an app it starts.
+        // hands one home file to an app it starts; #624: `ledger forget` clears kept names.
         let mut want = vec![
             Grant::Console,
             console,
@@ -896,6 +982,8 @@ fn the_shell_rows_run_the_native_shell_by_default() {
             Grant::SystemObserver,
             Grant::HomeDirectory,
             Grant::LedgerReader,
+            // #624: the person may clear the ledger's kept names from either shell.
+            Grant::LedgerClearer,
             Grant::AppInstaller,
             Grant::OpenWith,
         ]);

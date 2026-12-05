@@ -276,6 +276,13 @@ pub enum Grant {
     /// the capability outlives an audit service restart, and the grant needs no dependency.
     /// Native images other than the system services.
     LedgerReader,
+    /// #624: the row's `LedgerReader` capability also carries `LEDGER_CLEAR` (the `WRITE` bit
+    /// on the ledger port), so the instance may ask the audit service to forget the names it
+    /// keeps for gone files. A clear changes what the person can later see, so only a place
+    /// the person types into holds it: native shell rows only, never the task monitor or a
+    /// package (no package grant id names it). Rides on `LedgerReader`, which must come
+    /// before it, as `LauncherPower` rides on `LauncherClient`.
+    LedgerClearer,
     /// #464: root `READ | WRITE | DIRECTORY` on the row's own state directory, the table
     /// `clean_slate_native_abi::directory::app_state_directory_id(row id)`: a directory no
     /// other row's grant names, so no other app can reach it. Its handle is written into the

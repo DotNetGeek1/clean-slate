@@ -4463,10 +4463,17 @@ pub(crate) mod tests {
         /// kernel has an instance one generation past the registry's (a start init does not
         /// see), and init's own boot `Start` is taken by the kernel but refused by the registry
         /// (it reads `Starting`). Init gives storage up and its `Terminate` is refused
-        /// `refused_terminates` times. The model kernel replaces the first instance without
-        /// ending it, which the real kernel refuses (`ServiceAlreadyLive`): this covers the code
-        /// path of a discarded end, not a sequence the real kernel is known to produce.
-        fn boot_with_unfollowed_storage_start(refused_terminates: usize) -> Harness {
+        /// `refused_terminates` times. Unless `first_instance_exited`, the model kernel replaces
+        /// the first instance without ending it, which the real kernel refuses
+        /// (`ServiceAlreadyLive`): this covers the code path of a discarded end, not a sequence
+        /// the real kernel is known to produce. With `first_instance_exited` (#631) the first
+        /// instance's `Exited` is queued before boot, so the kernel has one live instance, the
+        /// second, and storage's queue reads `InstanceSpawned(1)`, `Exited(1)`,
+        /// `InstanceSpawned(2)`.
+        fn boot_with_unfollowed_storage_start(
+            refused_terminates: usize,
+            first_instance_exited: bool,
+        ) -> Harness {
             let kernel = SharedKernel::default();
             let log = SharedLog::default();
             let mut init = SystemInit::new(
@@ -4492,6 +4499,12 @@ pub(crate) mod tests {
                     ControlRequestKind::Start,
                 ))
                 .expect("kernel takes a start init's registry does not follow");
+            if first_instance_exited {
+                kernel
+                    .0
+                    .borrow_mut()
+                    .report(STORAGE_SERVICE_ID, LifecycleEventKind::Exited);
+            }
             kernel.0.borrow_mut().refuse.push((
                 STORAGE_SERVICE_ID,
                 ControlRequestKind::Terminate,
@@ -4522,7 +4535,7 @@ pub(crate) mod tests {
         /// row's deadline.
         #[test]
         fn an_unfollowed_instance_ending_in_a_system_stop_is_stopped_not_left_behind() {
-            let mut harness = boot_with_unfollowed_storage_start(1);
+            let mut harness = boot_with_unfollowed_storage_start(1, false);
             assert_eq!(
                 harness
                     .init
@@ -4557,7 +4570,7 @@ pub(crate) mod tests {
         /// `Terminate` refused each time: the row is still left behind at its deadline.
         #[test]
         fn an_unfollowed_instance_with_no_end_and_a_refused_terminate_is_left_behind() {
-            let mut harness = boot_with_unfollowed_storage_start(usize::MAX);
+            let mut harness = boot_with_unfollowed_storage_start(usize::MAX, false);
             assert_eq!(
                 harness
                     .init
@@ -4579,6 +4592,70 @@ pub(crate) mod tests {
             }
             harness.run_until(600 * SECOND);
             assert!(harness.init.system_stopped());
+            assert_eq!(
+                harness.lines_with("[INIT] stop storage"),
+                ["[INIT] stop storage timeout service=20736; left behind"]
+            );
+        }
+
+        /// #631: the mirror of the #626 tests. The kernel has one live storage instance, the
+        /// unfollowed start's (generation 2); the first instance's `Exited` is queued before
+        /// it. The registry accepts `InstanceSpawned(1)` and `Exited(1)` during the stop, but
+        /// the end of that older instance says nothing of generation 2: the row is not logged
+        /// stopped while generation 2 is live, and with init's `Terminate` refused each time it
+        /// is left behind at its deadline.
+        #[test]
+        fn an_older_instance_ending_leaves_the_unfollowed_instance_live() {
+            let mut harness = boot_with_unfollowed_storage_start(usize::MAX, true);
+            assert_eq!(
+                harness
+                    .kernel
+                    .0
+                    .borrow()
+                    .instance(STORAGE_SERVICE_ID)
+                    .generation,
+                InstanceGeneration(2)
+            );
+            assert_eq!(
+                harness
+                    .init
+                    .request_system_stop(25 * SECOND, StopAction::Stay),
+                StopResult::Accepted
+            );
+            let mut reached_storage = false;
+            for step in 0..SLOTS as u64 {
+                let stopping = harness
+                    .requests()
+                    .iter()
+                    .rev()
+                    .find(|(_, kind)| *kind == ControlRequestKind::Stop)
+                    .map(|(service, _)| *service)
+                    .expect("a row is being stopped");
+                if stopping == STORAGE_SERVICE_ID {
+                    reached_storage = true;
+                    break;
+                }
+                assert!(!harness.init.system_stopped());
+                harness.report(26 * SECOND + step, stopping, LifecycleEventKind::Exited);
+            }
+            assert!(reached_storage, "the stop reaches storage");
+            // Init reads storage's queue: `InstanceSpawned(1)` and `Exited(1)` are accepted.
+            harness.init.on_wake(27 * SECOND, Some(STORAGE_SERVICE_ID));
+            assert_eq!(
+                harness.state(STORAGE_SERVICE_ID),
+                ServiceLifecycleState::Exited
+            );
+            assert!(harness.model_running().contains(&STORAGE_SERVICE_ID));
+            assert!(harness
+                .init
+                .supervisor()
+                .may_run_instance(STORAGE_SERVICE_ID));
+            assert!(harness.lines_with("[INIT] stop storage").is_empty());
+            assert!(!harness.init.system_stopped());
+
+            harness.run_until(600 * SECOND);
+            assert!(harness.init.system_stopped());
+            assert!(harness.model_running().contains(&STORAGE_SERVICE_ID));
             assert_eq!(
                 harness.lines_with("[INIT] stop storage"),
                 ["[INIT] stop storage timeout service=20736; left behind"]

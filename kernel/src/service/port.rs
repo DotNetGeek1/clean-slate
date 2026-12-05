@@ -502,6 +502,11 @@ pub(crate) fn server_recv(holder: HolderId, serve: u64) -> Result<PortRecvRecord
                 }
                 // #582: the launcher port's request in service, for init's refusal reports.
                 crate::service::launch_refusal::received(class, record);
+                // #624: a clear of the ledger's kept names is recorded, refused or allowed,
+                // before the audit service sees it.
+                if class == Some(ResourceClass::Ledger) {
+                    refusal = crate::service::ledger_clear::on_request(record);
+                }
             }
             (result, refusal)
         }),

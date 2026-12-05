@@ -23,6 +23,7 @@ pub mod doctor;
 pub mod guest;
 pub mod interrupt;
 pub mod manifest;
+pub mod orphan;
 pub mod package;
 pub mod run;
 pub mod sdk;

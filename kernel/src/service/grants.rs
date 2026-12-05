@@ -72,8 +72,9 @@ pub(crate) trait InstanceGrantAuthority {
     /// #410: registers the privacy-ledger port for the instance and grants it `AUDIT_READ`
     /// there, the port's serve right.
     fn grant_ledger_service(&mut self, pid: u64) -> Result<(), &'static str>;
-    /// #410: `LEDGER_READ` on the privacy-ledger port.
-    fn grant_ledger_reader(&mut self, pid: u64) -> Result<(), &'static str>;
+    /// #410: `LEDGER_READ` on the privacy-ledger port; with `clear` (the row also holds
+    /// `Grant::LedgerClearer`, #624) and `LEDGER_CLEAR`.
+    fn grant_ledger_reader(&mut self, pid: u64, clear: bool) -> Result<(), &'static str>;
 }
 
 /// Which launcher port client a row is (#237, #375, #600).
@@ -151,7 +152,7 @@ pub(crate) fn apply_bootstrap_grants<A: BootstrapGrantAuthority>(
             Grant::LedgerService => {
                 handles.ledger_names = Some(authority.grant_ledger_names(pid)?);
             }
-            Grant::LedgerReader => {}
+            Grant::LedgerReader | Grant::LedgerClearer => {}
             Grant::BlockDevice
             | Grant::NetworkService
             | Grant::GraphicsPort
@@ -232,7 +233,11 @@ pub(crate) fn apply_instance_grants<A: InstanceGrantAuthority>(
             Grant::NetworkStats => Ok(()),
             Grant::SystemObserver => authority.grant_system_observer(pid),
             Grant::LedgerService => authority.grant_ledger_service(pid),
-            Grant::LedgerReader => authority.grant_ledger_reader(pid),
+            Grant::LedgerReader => {
+                authority.grant_ledger_reader(pid, grants.contains(&Grant::LedgerClearer))
+            }
+            // Carried by the `LedgerReader` grant, which manifest validation puts first (#624).
+            Grant::LedgerClearer => Ok(()),
             Grant::ObjectServiceRole
             | Grant::AuditReader
             | Grant::AuditStore
@@ -285,7 +290,7 @@ mod tests {
         SystemObserver(u64),
         LedgerNames(u64),
         LedgerService(u64),
-        LedgerReader(u64),
+        LedgerReader(u64, bool),
     }
 
     #[derive(Default)]
@@ -419,8 +424,8 @@ mod tests {
             self.outcome(Grant::LedgerService)
         }
 
-        fn grant_ledger_reader(&mut self, pid: u64) -> Result<(), &'static str> {
-            self.calls.push(Call::LedgerReader(pid));
+        fn grant_ledger_reader(&mut self, pid: u64, clear: bool) -> Result<(), &'static str> {
+            self.calls.push(Call::LedgerReader(pid, clear));
             self.outcome(Grant::LedgerReader)
         }
     }
@@ -550,8 +555,40 @@ mod tests {
     fn a_ledger_reader_gets_its_right_once_it_is_spawned_and_nothing_at_bootstrap() {
         let mut recorder = Recorder::default();
         let handles = apply_both(&[Grant::LedgerReader], &mut recorder);
-        assert_eq!(recorder.calls, [Call::LedgerReader(7)]);
+        assert_eq!(recorder.calls, [Call::LedgerReader(7, false)]);
         assert_eq!(handles, BootstrapGrantHandles::default());
+    }
+
+    /// #624: `LedgerClearer` adds no call of its own; it rides on the reader grant, which then
+    /// carries the clear right. The shipped manifests give it to the native shells and never
+    /// to the monitor, whose reader grant stays read-only.
+    #[test]
+    fn the_ledger_clear_right_rides_on_the_reader_grant() {
+        let mut recorder = Recorder::default();
+        let handles = apply_both(&[Grant::LedgerReader, Grant::LedgerClearer], &mut recorder);
+        assert_eq!(recorder.calls, [Call::LedgerReader(7, true)]);
+        assert_eq!(handles, BootstrapGrantHandles::default());
+        use clean_slate_service_fixtures::manifest::{
+            find_service, SYSTEM_TERMINAL_DESKTOP_MANIFEST,
+        };
+        use clean_slate_service_fixtures::{
+            MONITOR_SERVICE_ID, SYSTEM_SHELL_SERVICE_ID, TERMINAL_SHELL_SERVICE_ID,
+        };
+        for (row, clear) in [
+            (SYSTEM_SHELL_SERVICE_ID, true),
+            (TERMINAL_SHELL_SERVICE_ID, true),
+            (MONITOR_SERVICE_ID, false),
+        ] {
+            let spec = find_service(SYSTEM_TERMINAL_DESKTOP_MANIFEST, row).unwrap();
+            let mut recorder = Recorder::default();
+            apply_both(spec.grants, &mut recorder);
+            let ledger: Vec<_> = recorder
+                .calls
+                .iter()
+                .filter(|call| matches!(call, Call::LedgerReader(..)))
+                .collect();
+            assert_eq!(ledger, [&Call::LedgerReader(7, clear)], "{row:?}");
+        }
     }
 
     #[test]
