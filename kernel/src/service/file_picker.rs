@@ -23,6 +23,13 @@
 //!
 //! The session it records replaces any open one, and the answer is the picker's pid, so the
 //! compositor knows which of its clients to tell.
+//!
+//! A session belongs to the compositor instance that began it (#632): once that instance has
+//! exited, the session takes no pick. The picker's next submit ends it with a `ServerGone`
+//! refusal (audited) only while the session has no pick in flight and tries left; otherwise
+//! the submit is refused as `NotThePicker` (not audited) and the session stays held, and a pick
+//! in flight grants nothing when polled, which ends the session. A restarted compositor
+//! begins its own sessions.
 
 use clean_slate_capability::{CapabilityTable, HolderId, ResourceClass};
 use clean_slate_native_abi::object::{OBJECT_OP_CREATE_FILE, OBJECT_OP_LOOKUP};
@@ -44,11 +51,18 @@ pub(crate) struct Session {
     pub requester_generation: u64,
     pub picker: HolderId,
     pub picker_generation: u64,
+    /// #632: the graphics server instance that began the session. The session is that
+    /// instance's: once it is gone, the session takes no pick and grants nothing.
+    pub server: HolderId,
+    pub server_generation: u64,
     pub mode: u64,
     /// The pick request the picker submitted, while it is in the storage service's queue.
     pub submitted: Option<u64>,
     /// Picks submitted in this session so far, at most [`PICK_ATTEMPTS_MAX`].
     pub attempts: u8,
+    /// #633: a stale submit of this session has been refused already, so later ones are
+    /// refused without an audit record of their own.
+    pub stale_reported: bool,
 }
 
 /// Picks one session takes (#458): a refused one (a taken name, a vanished file) may be tried
@@ -70,7 +84,12 @@ pub(crate) enum ClaimRefusal {
     NotThePicker,
     /// The picker's instance, but a pick of another session: its serial is not the open
     /// session's (a pick answered for a session that has since ended, or was replaced).
-    StaleSession,
+    /// `first` is true for the open session's first such refusal only (#633): that one is
+    /// audited, and the rest of the session's are not.
+    StaleSession { first: bool },
+    /// The picker's instance, but the graphics server instance that began the session has
+    /// exited (#632). This refusal ends the session, so a session reports it once.
+    ServerGone,
     /// An op the session's mode does not take: `LOOKUP` opens, `CREATE_FILE` saves.
     WrongOp,
 }
@@ -89,12 +108,13 @@ impl Sessions {
         }
     }
 
-    /// Opens a session for the compositor's pick `serial`, replacing any open one; returns its
-    /// id.
+    /// Opens a session for the pick `serial` of the graphics server instance `server`,
+    /// replacing any open one (a restarted server's included); returns its id.
     pub(crate) fn begin(
         &mut self,
         requester: (HolderId, u64),
         picker: (HolderId, u64),
+        server: (HolderId, u64),
         mode: u64,
         serial: u64,
     ) -> u64 {
@@ -107,9 +127,12 @@ impl Sessions {
             requester_generation: requester.1,
             picker: picker.0,
             picker_generation: picker.1,
+            server: server.0,
+            server_generation: server.1,
             mode,
             submitted: None,
             attempts: 0,
+            stale_reported: false,
         });
         id
     }
@@ -129,14 +152,18 @@ impl Sessions {
     /// The picker instance `(picker, generation)` submits `op` for pick `serial`: allowed once
     /// per session, from the session's own picker instance, for the session's serial, in the
     /// session's mode. On success the session is marked submitted (with no request yet:
-    /// [`Self::attach`] names it). A refused serial changes nothing: no submit or attempt of
-    /// the open session is used up by a pick that belongs to an earlier session.
+    /// [`Self::attach`] names it). A refused serial uses up no submit or attempt of the open
+    /// session: a pick that belongs to an earlier session only marks the open one as having
+    /// refused a stale submit (#633). `live` gives a pid's live instance generation: when the
+    /// graphics server instance that began the session is no longer live (#632), the session
+    /// ends and takes no pick.
     pub(crate) fn claim(
         &mut self,
         picker: HolderId,
         generation: u64,
         op: u64,
         serial: u64,
+        live: impl Fn(u64) -> Option<u64>,
     ) -> Result<Claim, ClaimRefusal> {
         let session = self
             .open
@@ -148,8 +175,14 @@ impl Sessions {
                     && session.attempts < PICK_ATTEMPTS_MAX
             })
             .ok_or(ClaimRefusal::NotThePicker)?;
+        if live(session.server.0) != Some(session.server_generation) {
+            self.open = None;
+            return Err(ClaimRefusal::ServerGone);
+        }
         if session.serial != serial {
-            return Err(ClaimRefusal::StaleSession);
+            let first = !session.stale_reported;
+            session.stale_reported = true;
+            return Err(ClaimRefusal::StaleSession { first });
         }
         let wanted = match session.mode {
             PICK_MODE_OPEN => OBJECT_OP_LOOKUP,
@@ -305,12 +338,22 @@ fn live_picker() -> Option<HolderId> {
 
 /// `PORT_OP_PICK_BEGIN`: opens a session; returns the picker's pid.
 pub(crate) fn begin(frame: &SyscallContext, holder: HolderId) -> Result<u64, PortError> {
+    begin_with(frame, holder, live_picker)
+}
+
+/// [`begin`], with the live picker found by `picker` (the manifest lookup, [`live_picker`],
+/// which host tests have no lifecycle controller for). It is asked at the same step.
+fn begin_with(
+    frame: &SyscallContext,
+    holder: HolderId,
+    picker: impl FnOnce() -> Option<HolderId>,
+) -> Result<u64, PortError> {
     use crate::service::port::serve_check;
-    serve_check(holder, frame.rsi, |core, table, caller| {
-        authorize(core, table, caller, frame.rsi)
+    let server_generation = serve_check(holder, frame.rsi, |core, table, caller| {
+        authorize(core, table, caller, frame.rsi).map(|()| caller.generation)
     })?;
     let (requester, mode, serial) = decode_begin(frame.rdx, frame.r10, frame.r8, frame.r9)?;
-    let picker = live_picker().ok_or(PortError::PeerClosed)?;
+    let picker = picker().ok_or(PortError::PeerClosed)?;
     let [requester_generation, picker_generation] =
         serve_check(holder, frame.rsi, |core, table, caller| {
             parties(
@@ -326,6 +369,7 @@ pub(crate) fn begin(frame: &SyscallContext, holder: HolderId) -> Result<u64, Por
     sessions().begin(
         (requester, requester_generation),
         (picker, picker_generation),
+        (holder, server_generation),
         mode,
         serial,
     );
@@ -356,6 +400,11 @@ pub(crate) fn requester_live(session: &Session) -> bool {
     live_generation(session.requester.0) == Some(session.requester_generation)
 }
 
+/// Whether the graphics server instance that began a taken session is still live (#632).
+pub(crate) fn server_live(session: &Session) -> bool {
+    live_generation(session.server.0) == Some(session.server_generation)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -371,6 +420,31 @@ mod tests {
     const CONSOLE: ResourceRef = ResourceRef::console_port(0x5310, 1);
     /// The compositor's serial for the session the tests open.
     const SERIAL: u64 = 5;
+    /// The compositor instance that begins the tests' sessions.
+    const SERVER: (HolderId, u64) = (COMPOSITOR.holder, COMPOSITOR.generation);
+
+    /// [`Sessions::claim`] while every party of [`World`] is live.
+    trait Pick {
+        fn pick(
+            &mut self,
+            picker: HolderId,
+            generation: u64,
+            op: u64,
+            serial: u64,
+        ) -> Result<Claim, ClaimRefusal>;
+    }
+
+    impl Pick for Sessions {
+        fn pick(
+            &mut self,
+            picker: HolderId,
+            generation: u64,
+            op: u64,
+            serial: u64,
+        ) -> Result<Claim, ClaimRefusal> {
+            self.claim(picker, generation, op, serial, World::live)
+        }
+    }
     const PARAMS: PortParams = PortParams {
         event_depth: 4,
         request_depth: 4,
@@ -576,7 +650,7 @@ mod tests {
         let mut sessions = Sessions::new();
         let app = (APP.holder, APP.generation);
         let picker = (PICKER.holder, PICKER.generation);
-        let id = sessions.begin(app, picker, PICK_MODE_OPEN, SERIAL);
+        let id = sessions.begin(app, picker, SERVER, PICK_MODE_OPEN, SERIAL);
         // Not the picker, an earlier picker instance, or the requester itself.
         for (who, generation) in [
             (APP.holder, APP.generation),
@@ -584,13 +658,13 @@ mod tests {
             (STRANGER.holder, STRANGER.generation),
         ] {
             assert_eq!(
-                sessions.claim(who, generation, OBJECT_OP_LOOKUP, SERIAL),
+                sessions.pick(who, generation, OBJECT_OP_LOOKUP, SERIAL),
                 Err(ClaimRefusal::NotThePicker)
             );
         }
         // An open session takes a lookup, never a create.
         assert_eq!(
-            sessions.claim(
+            sessions.pick(
                 PICKER.holder,
                 PICKER.generation,
                 OBJECT_OP_CREATE_FILE,
@@ -599,7 +673,7 @@ mod tests {
             Err(ClaimRefusal::WrongOp)
         );
         let claim = sessions
-            .claim(PICKER.holder, PICKER.generation, OBJECT_OP_LOOKUP, SERIAL)
+            .pick(PICKER.holder, PICKER.generation, OBJECT_OP_LOOKUP, SERIAL)
             .unwrap();
         assert_eq!(
             claim,
@@ -610,7 +684,7 @@ mod tests {
         );
         // One pick in flight per session.
         assert_eq!(
-            sessions.claim(PICKER.holder, PICKER.generation, OBJECT_OP_LOOKUP, SERIAL),
+            sessions.pick(PICKER.holder, PICKER.generation, OBJECT_OP_LOOKUP, SERIAL),
             Err(ClaimRefusal::NotThePicker)
         );
         sessions.attach(id, 40);
@@ -629,11 +703,12 @@ mod tests {
         let id = sessions.begin(
             (APP.holder, APP.generation),
             (PICKER.holder, PICKER.generation),
+            SERVER,
             PICK_MODE_SAVE,
             SERIAL,
         );
         assert!(sessions
-            .claim(
+            .pick(
                 PICKER.holder,
                 PICKER.generation,
                 OBJECT_OP_CREATE_FILE,
@@ -644,7 +719,7 @@ mod tests {
         // The name was taken: the storage service refused the create.
         sessions.release(id);
         assert!(sessions
-            .claim(
+            .pick(
                 PICKER.holder,
                 PICKER.generation,
                 OBJECT_OP_CREATE_FILE,
@@ -655,7 +730,7 @@ mod tests {
         assert!(sessions.end(APP.holder));
         assert_eq!(sessions.take(id, 7), None);
         assert_eq!(
-            sessions.claim(
+            sessions.pick(
                 PICKER.holder,
                 PICKER.generation,
                 OBJECT_OP_CREATE_FILE,
@@ -672,16 +747,18 @@ mod tests {
         let first = sessions.begin(
             (APP.holder, APP.generation),
             (PICKER.holder, PICKER.generation),
+            SERVER,
             PICK_MODE_OPEN,
             SERIAL,
         );
         sessions
-            .claim(PICKER.holder, PICKER.generation, OBJECT_OP_LOOKUP, SERIAL)
+            .pick(PICKER.holder, PICKER.generation, OBJECT_OP_LOOKUP, SERIAL)
             .unwrap();
         sessions.attach(first, 3);
         let second = sessions.begin(
             (STRANGER.holder, STRANGER.generation),
             (PICKER.holder, PICKER.generation),
+            SERVER,
             PICK_MODE_OPEN,
             SERIAL + 1,
         );
@@ -703,6 +780,7 @@ mod tests {
         let first = sessions.begin(
             (APP.holder, APP.generation),
             (PICKER.holder, PICKER.generation),
+            SERVER,
             PICK_MODE_OPEN,
             SERIAL,
         );
@@ -710,14 +788,18 @@ mod tests {
         let second = sessions.begin(
             (STRANGER.holder, STRANGER.generation),
             (PICKER.holder, PICKER.generation),
+            SERVER,
             PICK_MODE_OPEN,
             SERIAL + 1,
         );
         assert_ne!(first, second);
-        for _ in 0..(2 * PICK_ATTEMPTS_MAX as usize) {
+        for attempt in 0..(2 * PICK_ATTEMPTS_MAX as usize) {
             assert_eq!(
-                sessions.claim(PICKER.holder, PICKER.generation, OBJECT_OP_LOOKUP, SERIAL),
-                Err(ClaimRefusal::StaleSession)
+                sessions.pick(PICKER.holder, PICKER.generation, OBJECT_OP_LOOKUP, SERIAL),
+                Err(ClaimRefusal::StaleSession {
+                    first: attempt == 0
+                }),
+                "#633: only the session's first stale submit is reported"
             );
         }
         let open = sessions.open().unwrap();
@@ -728,7 +810,7 @@ mod tests {
         );
         // The open session still takes its own pick, once.
         let claim = sessions
-            .claim(
+            .pick(
                 PICKER.holder,
                 PICKER.generation,
                 OBJECT_OP_LOOKUP,
@@ -747,12 +829,13 @@ mod tests {
         let id = sessions.begin(
             (APP.holder, APP.generation),
             (PICKER.holder, PICKER.generation),
+            SERVER,
             PICK_MODE_SAVE,
             SERIAL,
         );
         for _ in 0..PICK_ATTEMPTS_MAX {
             assert!(sessions
-                .claim(
+                .pick(
                     PICKER.holder,
                     PICKER.generation,
                     OBJECT_OP_CREATE_FILE,
@@ -762,7 +845,7 @@ mod tests {
             sessions.release(id);
         }
         assert_eq!(
-            sessions.claim(
+            sessions.pick(
                 PICKER.holder,
                 PICKER.generation,
                 OBJECT_OP_CREATE_FILE,
@@ -770,5 +853,194 @@ mod tests {
             ),
             Err(ClaimRefusal::NotThePicker)
         );
+    }
+
+    /// #632: a session whose compositor instance has exited (gone, or restarted as another
+    /// instance on the same pid) takes no pick, even with its own serial, and the refusal ends
+    /// it; the new compositor instance begins its own session, which takes its pick.
+    #[test]
+    fn a_session_takes_no_pick_once_its_compositor_has_exited() {
+        let restarted = caller(COMPOSITOR.holder.0, COMPOSITOR.generation + 1);
+        let gone = |pid: u64| World::live(pid).filter(|_| pid != COMPOSITOR.holder.0);
+        let replaced = |pid: u64| {
+            if pid == COMPOSITOR.holder.0 {
+                Some(restarted.generation)
+            } else {
+                World::live(pid)
+            }
+        };
+        for live in [&gone as &dyn Fn(u64) -> Option<u64>, &replaced] {
+            let mut sessions = Sessions::new();
+            sessions.begin(
+                (APP.holder, APP.generation),
+                (PICKER.holder, PICKER.generation),
+                SERVER,
+                PICK_MODE_OPEN,
+                SERIAL,
+            );
+            assert_eq!(
+                sessions.claim(
+                    PICKER.holder,
+                    PICKER.generation,
+                    OBJECT_OP_LOOKUP,
+                    SERIAL,
+                    live
+                ),
+                Err(ClaimRefusal::ServerGone)
+            );
+            assert_eq!(sessions.open(), None, "the refusal ends the session");
+            assert_eq!(
+                sessions.claim(
+                    PICKER.holder,
+                    PICKER.generation,
+                    OBJECT_OP_LOOKUP,
+                    SERIAL,
+                    live
+                ),
+                Err(ClaimRefusal::NotThePicker),
+                "and is reported once"
+            );
+        }
+        // The restarted compositor begins a session, and it takes its pick.
+        let mut sessions = Sessions::new();
+        let id = sessions.begin(
+            (APP.holder, APP.generation),
+            (PICKER.holder, PICKER.generation),
+            (restarted.holder, restarted.generation),
+            PICK_MODE_OPEN,
+            SERIAL + 1,
+        );
+        let claim = sessions
+            .claim(
+                PICKER.holder,
+                PICKER.generation,
+                OBJECT_OP_LOOKUP,
+                SERIAL + 1,
+                replaced,
+            )
+            .unwrap();
+        assert_eq!(claim.session, id);
+    }
+
+    /// #632: the server check comes after the picker check, so a caller that is not the
+    /// session's picker learns nothing of the server and cannot end the session.
+    #[test]
+    fn only_the_sessions_picker_finds_its_compositor_gone() {
+        let mut sessions = Sessions::new();
+        sessions.begin(
+            (APP.holder, APP.generation),
+            (PICKER.holder, PICKER.generation),
+            SERVER,
+            PICK_MODE_OPEN,
+            SERIAL,
+        );
+        let gone = |pid: u64| World::live(pid).filter(|_| pid != COMPOSITOR.holder.0);
+        assert_eq!(
+            sessions.claim(APP.holder, APP.generation, OBJECT_OP_LOOKUP, SERIAL, gone),
+            Err(ClaimRefusal::NotThePicker)
+        );
+        assert!(sessions.open().is_some());
+    }
+
+    /// #632: `PORT_OP_PICK_BEGIN` itself, on this test thread's process registry, port core
+    /// and capability space, records the beginning server's holder and live instance
+    /// generation in the session: the caller's, not the requester's or the picker's.
+    #[test]
+    fn pick_begin_records_the_beginning_compositor_instance() {
+        use crate::arch::x86_64::interrupt_context::SyscallContext;
+        use crate::service::port::with_ports_for_test;
+        const COMP: u64 = 0x6321;
+        const REQUESTER: u64 = 0x6322;
+        const PICKER_PID: u64 = 0x6323;
+        for pid in [PICKER_PID, REQUESTER, COMP] {
+            crate::process::register_test_process(pid);
+        }
+        let generation = |pid: u64| live_generation(pid).expect("registered");
+        let server_generation = generation(COMP);
+        assert_ne!(server_generation, generation(REQUESTER));
+        assert_ne!(server_generation, generation(PICKER_PID));
+        let caller = |pid: u64| Caller {
+            holder: HolderId(pid),
+            generation: generation(pid),
+            domain: pid,
+        };
+        let port = ResourceRef::graphics(0x5300, server_generation);
+        let grant = |pid: u64, rights: Rights| {
+            crate::capability::grant_root(HolderId(pid), port, rights)
+                .expect("grant")
+                .encode()
+        };
+        let serve = grant(COMP, Rights::GFX_SERVE);
+        let connects = [REQUESTER, PICKER_PID].map(|pid| (pid, grant(pid, Rights::GFX_CONNECT)));
+        with_ports_for_test(|core, table, _| {
+            core.register(port, HolderId(COMP), server_generation, PARAMS)
+                .expect("registered port");
+            for (pid, cap) in connects {
+                core.connect(table, caller(pid), cap, port.class as u64, port.id)
+                    .expect("connected");
+            }
+        });
+        let frame = SyscallContext {
+            rax: 0,
+            rdx: REQUESTER,
+            rbx: 0,
+            rbp: 0,
+            rsi: serve,
+            rdi: 0,
+            r8: SERIAL,
+            r9: 0,
+            r10: PICK_MODE_OPEN,
+            r12: 0,
+            r13: 0,
+            r14: 0,
+            r15: 0,
+            user_rip: 0,
+            user_rflags: 0,
+            user_rsp: 0,
+        };
+        assert_eq!(
+            begin_with(&frame, HolderId(COMP), || Some(HolderId(PICKER_PID))),
+            Ok(PICKER_PID)
+        );
+        let session = sessions().open().expect("a session");
+        assert_eq!(
+            (session.server, session.server_generation),
+            (HolderId(COMP), server_generation)
+        );
+        assert_eq!(
+            (session.requester, session.requester_generation),
+            (HolderId(REQUESTER), generation(REQUESTER))
+        );
+        assert_eq!(
+            (session.picker, session.picker_generation),
+            (HolderId(PICKER_PID), generation(PICKER_PID))
+        );
+        assert_eq!((session.serial, session.mode), (SERIAL, PICK_MODE_OPEN));
+    }
+
+    /// #633: each session reports its own first stale submit.
+    #[test]
+    fn each_session_reports_its_first_stale_submit() {
+        let mut sessions = Sessions::new();
+        for serial in [SERIAL, SERIAL + 1] {
+            sessions.begin(
+                (APP.holder, APP.generation),
+                (PICKER.holder, PICKER.generation),
+                SERVER,
+                PICK_MODE_OPEN,
+                serial,
+            );
+            for first in [true, false, false] {
+                assert_eq!(
+                    sessions.pick(
+                        PICKER.holder,
+                        PICKER.generation,
+                        OBJECT_OP_LOOKUP,
+                        serial + 7
+                    ),
+                    Err(ClaimRefusal::StaleSession { first })
+                );
+            }
+        }
     }
 }
