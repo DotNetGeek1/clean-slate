@@ -1422,7 +1422,7 @@ mod tests {
         assert!(rig.port.disconnected.is_empty());
         assert_eq!(
             rig.harness
-                .lines_with("[INIT] system stop refused: the client does not hold launch_power")
+                .lines_with(crate::system_init::STOP_REFUSED_LINE)
                 .len(),
             1
         );

@@ -7,6 +7,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
+use clean_slate_runtime::port::WorkSet;
 use clean_slate_runtime::storage::Folder;
 use clean_slate_runtime::Syscalls;
 
@@ -48,6 +49,8 @@ pub struct Context<'a> {
     pub sys: &'a mut dyn Syscalls,
     pub out: &'a mut dyn Output,
     pub err: &'a mut dyn Output,
+    /// The shell's programs, for [`Programs::work_set`].
+    pub programs: &'a mut dyn Programs,
 }
 
 /// A `&mut dyn Syscalls` as a sized [`Syscalls`], for the runtime's generic calls.
@@ -165,6 +168,13 @@ pub trait Programs {
         out: Option<&mut dyn Output>,
         err: &mut dyn Output,
     ) -> Option<Status>;
+
+    /// #644: the shell's work set, for a builtin that must sleep before it asks again (the
+    /// `ledger` command, while the audit service is busy); `None` when there is none. A sleep
+    /// on it names a bit nothing binds, so it takes no event a program wait is owed.
+    fn work_set(&mut self) -> Option<WorkSet> {
+        None
+    }
 }
 
 /// No programs: every unknown name is "command not found".
@@ -395,6 +405,7 @@ impl<P: Programs> Shell<P> {
                 sys,
                 out,
                 err,
+                programs: &mut self.programs,
             };
             return (command.run)(&mut context, args);
         }

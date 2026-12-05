@@ -1415,10 +1415,10 @@ fn handed_record(segment: &str, pid: u64, object: u64) -> Result<String, String>
 /// What the serial shell says when init refuses its `shutdown` (#375): its row's launcher
 /// grant carries the start right and not `LAUNCH_POWER`.
 const SHUTDOWN_REFUSED: &str = "nsh: shutdown: not permitted (this shell has no power grant)";
-/// Init's line for a `SYSTEM_STOP` from a client without `LAUNCH_POWER`, as far as the
-/// console shows it: the whole line (`… does not hold launch_power`) is one byte past a
-/// 64-byte console message, so its last letter is cut off.
-const STOP_REFUSED: &str = "[INIT] system stop refused: the client does not hold launch_powe";
+/// Init's line for a `SYSTEM_STOP` from a client without `LAUNCH_POWER`
+/// (`supervisor::system_init::STOP_REFUSED_LINE`), whole: it fits one 64-byte console message
+/// since #628, so the lane requires the line to end with it.
+const STOP_REFUSED: &str = "[INIT] system stop refused: the client lacks launch_power";
 
 /// #628: `shutdown; echo rc-$?` typed into the serial shell `shell`, in `segment` (the output
 /// since it was typed). The shell says it is not permitted and its status is 1, init refuses
@@ -1437,7 +1437,10 @@ fn check_stop_refused(segment: &str, shell: u64) -> Result<Vec<String>, String> 
         .find(|line| **line == SHUTDOWN_REFUSED)
         .ok_or_else(|| format!("the shell pid={shell} has not said {SHUTDOWN_REFUSED:?}"))?;
     let status = check_answer(segment, shell, 1)?;
-    let init = line_with(segment, STOP_REFUSED).ok_or_else(|| format!("no {STOP_REFUSED:?}"))?;
+    let init = whole_lines(segment)
+        .map(str::trim)
+        .find(|line| line.ends_with(STOP_REFUSED))
+        .ok_or_else(|| format!("no line ending {STOP_REFUSED:?}"))?;
     let want = format!(" {shell} noright launch");
     let record = holder_records(segment, shell)
         .into_iter()
@@ -2327,6 +2330,16 @@ mod tests {
         }
         let partial = segment.trim_end_matches('\n');
         assert!(check_stop_refused(partial, SHELL).is_err());
+        // Init's line must be whole: the line cut at 64 bytes before #628 shortened it is not it,
+        // and neither is one with more after it.
+        assert!(STOP_REFUSED.len() < 64);
+        for init in [
+            "[IPC ] console pid=1: [INIT] system stop refused: the client lacks launch_powe",
+            &format!("[IPC ] console pid=1: {STOP_REFUSED}x"),
+        ] {
+            let other = segment.replace(all[1], init);
+            assert!(check_stop_refused(&other, SHELL).is_err(), "{init}");
+        }
         // The shell's status must be 1.
         let zero = segment.replace("rc-1", "rc-0");
         assert!(check_stop_refused(&zero, SHELL).is_err());

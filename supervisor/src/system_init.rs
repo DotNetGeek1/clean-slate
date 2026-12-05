@@ -188,6 +188,9 @@ pub struct SystemInit<C, D, const N: usize> {
     slots: [Option<ServiceSlot>; N],
     ready_timeout_ns: u64,
     settled_announced: bool,
+    /// #619: init has told the kernel its boot settled. Set the first time boot settles and
+    /// never cleared, so the report is sent once.
+    boot_settled_reported: bool,
     system_stop: Option<SystemStop<N>>,
     /// #582: why the last launch was refused, until [`Self::take_launch_refusal`] takes it.
     /// Only a refusal init reports itself: the kernel records a not-listed refusal (#596).
@@ -222,6 +225,7 @@ where
             slots: [None; N],
             ready_timeout_ns,
             settled_announced: false,
+            boot_settled_reported: false,
             system_stop: None,
             launch_refusal: None,
             #[cfg(test)]
@@ -882,6 +886,11 @@ where
                 let _ = self.supervisor.emit_diagnostic(line.as_str());
             }
         }
+        // #619: the kernel's test baseline waits for this. Its answer changes nothing here.
+        if settled && !self.boot_settled_reported {
+            self.boot_settled_reported = true;
+            let _ = self.supervisor.report_boot_settled();
+        }
         self.settled_announced = settled;
     }
 
@@ -1275,9 +1284,7 @@ where
 
     /// #373: a `SYSTEM_STOP` from a client without `LAUNCH_POWER`. Nothing changes.
     pub fn refuse_system_stop(&mut self) {
-        let _ = self.emit(format_args!(
-            "[INIT] system stop refused: the client does not hold launch_power"
-        ));
+        let _ = self.emit(format_args!("{STOP_REFUSED_LINE}"));
     }
 
     /// #600: a `LIST` or `START` from `requester` on a connection without `LAUNCH_START` (the
@@ -1688,6 +1695,10 @@ where
     }
 }
 
+/// #628: init's answer to a `SYSTEM_STOP` from a client without `LAUNCH_POWER`. Within one
+/// 64-byte console message with its newline, so the console shows it whole.
+pub const STOP_REFUSED_LINE: &str = "[INIT] system stop refused: the client lacks launch_power";
+
 /// The settle line for these counts, newline included. `idle=` appears only with on-request
 /// rows, so manifests without any keep the line. The line with `idle=` drops `waiting,` to stay
 /// within one 64-byte console message with two-digit counts (#380: the default desktop's task
@@ -1773,6 +1784,8 @@ pub(crate) mod tests {
         /// #596: when set, every call init makes on the kernel is also a line here, in order
         /// with init's own lines.
         pub(crate) trace: Option<SharedLog>,
+        /// #619: how many boot-settled reports init sent.
+        pub(crate) settle_reports: usize,
     }
 
     impl KernelModel {
@@ -1882,6 +1895,18 @@ pub(crate) mod tests {
                 return Err(LifecycleControlError::TransportFailed);
             }
             model.fake.poll_event(service)
+        }
+
+        /// As a `system-test-hooks` kernel: the first report is taken, later ones are refused.
+        fn report_boot_settled(&mut self) -> Result<(), LifecycleControlError> {
+            let mut model = self.0.borrow_mut();
+            model.traced(format_args!("boot settled report"));
+            model.settle_reports += 1;
+            if model.settle_reports == 1 {
+                Ok(())
+            } else {
+                Err(LifecycleControlError::Unsupported)
+            }
         }
 
         /// As the kernel: the requester's staged hand-over goes, and nothing starts.
@@ -5016,6 +5041,189 @@ pub(crate) mod tests {
             ] {
                 assert!(line.len() < 64, "{line:?} is {} bytes", line.len());
             }
+        }
+    }
+
+    /// #628: the refusal line is shown whole on the console, and the lanes that forbid it match
+    /// its unchanged start.
+    #[test]
+    fn the_stop_refused_line_fits_one_console_message_with_its_newline() {
+        use clean_slate_native_abi::desktop::CONSOLE_LINE_BYTES;
+        assert!(
+            STOP_REFUSED_LINE.len() < CONSOLE_LINE_BYTES,
+            "{STOP_REFUSED_LINE:?} is {} bytes",
+            STOP_REFUSED_LINE.len()
+        );
+        assert!(STOP_REFUSED_LINE.starts_with("[INIT] system stop refused"));
+        assert!(STOP_REFUSED_LINE.ends_with("launch_power"));
+    }
+
+    /// #619: init tells the kernel once that its boot settled, for the `system-test-hooks`
+    /// baseline, and only once it has: never while a row waits on its retry timer, which the
+    /// kernel cannot tell from a row init gave up.
+    mod boot_settled_report {
+        use super::*;
+        use clean_slate_service_fixtures::manifest::RestartSpec;
+
+        fn reports(harness: &Harness) -> usize {
+            harness.kernel.0.borrow().settle_reports
+        }
+
+        #[test]
+        fn init_reports_once_right_after_its_settle_line_and_never_again() {
+            let mut harness = Harness::boot();
+            let log = harness.log();
+            harness.kernel.0.borrow_mut().trace = Some(log.clone());
+            harness.report(SECOND, STORAGE_SERVICE_ID, LifecycleEventKind::Ready);
+            harness.report(2 * SECOND, NETWORK_SERVICE_ID, LifecycleEventKind::Ready);
+            assert_eq!(reports(&harness), 0, "the shell is still starting");
+            harness.report(
+                2 * SECOND,
+                SYSTEM_SHELL_SERVICE_ID,
+                LifecycleEventKind::Ready,
+            );
+            assert_eq!(reports(&harness), 1);
+            let lines = log.lines();
+            let settled = lines
+                .iter()
+                .position(|line| line.starts_with("[INIT] boot settled"))
+                .expect("settled");
+            assert_eq!(lines[settled + 1], "kernel: boot settled report");
+            assert_eq!(
+                lines
+                    .iter()
+                    .filter(|line| *line == "kernel: boot settled report")
+                    .count(),
+                1
+            );
+            // A fault and restart after boot settles it again; the report is not sent again.
+            harness.report(10 * SECOND, NETWORK_SERVICE_ID, LifecycleEventKind::Faulted);
+            harness.init.on_wake(12 * SECOND, None);
+            harness.report(13 * SECOND, NETWORK_SERVICE_ID, LifecycleEventKind::Ready);
+            assert_eq!(harness.lines_with("[INIT] boot settled").len(), 2);
+            assert_eq!(reports(&harness), 1);
+            harness.init.on_wake(1_000 * SECOND, None);
+            assert_eq!(reports(&harness), 1);
+        }
+
+        /// The #619 window: every other row is up and the network service faulted at boot, so
+        /// the kernel reads it `Faulted` while init waits on its back-off.
+        #[test]
+        fn a_row_waiting_on_the_retry_timer_holds_the_report() {
+            let mut harness = Harness::boot();
+            harness.report(SECOND, STORAGE_SERVICE_ID, LifecycleEventKind::Ready);
+            harness.report(2 * SECOND, NETWORK_SERVICE_ID, LifecycleEventKind::Faulted);
+            harness.report(
+                2 * SECOND,
+                SYSTEM_SHELL_SERVICE_ID,
+                LifecycleEventKind::Ready,
+            );
+            assert!(harness.lines_with("[INIT] boot settled").is_empty());
+            assert_eq!(reports(&harness), 0);
+            let retry = harness
+                .init
+                .next_deadline()
+                .expect("the retry is due later");
+            harness.init.on_wake(retry - 1, None);
+            assert_eq!(reports(&harness), 0);
+            harness.init.on_wake(retry, None);
+            assert_eq!(harness.starts_of(NETWORK_SERVICE_ID), 2);
+            assert_eq!(
+                reports(&harness),
+                0,
+                "the retried instance is still starting"
+            );
+            harness.report(
+                retry + SECOND,
+                NETWORK_SERVICE_ID,
+                LifecycleEventKind::Ready,
+            );
+            assert_eq!(
+                harness.lines_with("[INIT] boot settled"),
+                ["[INIT] boot settled running=5 down=0; waiting, no deadline"]
+            );
+            assert_eq!(reports(&harness), 1);
+        }
+
+        /// A row given up after its retries: boot settles with it down, and init reports.
+        #[test]
+        fn a_given_up_row_still_lets_init_report() {
+            let mut harness = Harness::boot();
+            let mut now = SECOND;
+            for _ in 0..3 {
+                now = harness.fail_storage_and_run_retry(now) + SECOND;
+                assert_eq!(reports(&harness), 0);
+            }
+            harness.report(now, STORAGE_SERVICE_ID, LifecycleEventKind::Faulted);
+            assert_eq!(
+                harness.lines_with("[INIT] boot settled"),
+                ["[INIT] boot settled running=1 down=4; waiting, no deadline"]
+            );
+            assert_eq!(reports(&harness), 1);
+        }
+
+        /// A row with no restart policy that ends at boot is given up at once, so init reports.
+        #[test]
+        fn a_row_with_no_restart_policy_that_ends_still_lets_init_report() {
+            let manifest: &'static [ServiceSpec] = std::boxed::Box::leak(
+                SYSTEM_MANIFEST
+                    .iter()
+                    .map(|spec| {
+                        if spec.id == NETWORK_SERVICE_ID {
+                            ServiceSpec {
+                                restart: RestartSpec::Never,
+                                ..*spec
+                            }
+                        } else {
+                            *spec
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice(),
+            );
+            for ended in [LifecycleEventKind::Exited, LifecycleEventKind::Faulted] {
+                let mut harness = Harness::boot_manifest(manifest);
+                harness.report(SECOND, STORAGE_SERVICE_ID, LifecycleEventKind::Ready);
+                harness.report(2 * SECOND, NETWORK_SERVICE_ID, ended);
+                harness.report(
+                    2 * SECOND,
+                    SYSTEM_SHELL_SERVICE_ID,
+                    LifecycleEventKind::Ready,
+                );
+                assert_eq!(harness.starts_of(NETWORK_SERVICE_ID), 1, "{ended:?}");
+                assert_eq!(
+                    harness.lines_with("[INIT] boot settled"),
+                    ["[INIT] boot settled running=4 down=1; waiting, no deadline"],
+                    "{ended:?}"
+                );
+                assert_eq!(reports(&harness), 1, "{ended:?}");
+            }
+        }
+
+        /// A system stop begun before boot settles: init never settles, so it never reports,
+        /// and the kernel's baseline is never taken (its side of this case is in
+        /// `kernel/src/service/system_test_hooks.rs`).
+        #[test]
+        fn a_stop_during_boot_sends_no_report() {
+            let mut harness = Harness::boot();
+            harness.report(SECOND, STORAGE_SERVICE_ID, LifecycleEventKind::Ready);
+            assert_eq!(
+                harness
+                    .init
+                    .request_system_stop(2 * SECOND, StopAction::Stay),
+                StopResult::Accepted
+            );
+            let mut now = 2 * SECOND;
+            for _ in 0..64 {
+                now = harness
+                    .init
+                    .next_deadline()
+                    .unwrap_or(now + SECOND)
+                    .max(now);
+                harness.init.on_wake(now, None);
+            }
+            assert!(harness.lines_with("[INIT] boot settled").is_empty());
+            assert_eq!(reports(&harness), 0);
         }
     }
 }
