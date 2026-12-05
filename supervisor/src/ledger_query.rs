@@ -20,6 +20,13 @@ use clean_slate_native_abi::ledger::{
 use clean_slate_native_abi::object::FolderRecord;
 use clean_slate_native_abi::port::PORT_FRAME_BYTES;
 
+use core::mem::offset_of;
+
+use clean_slate_capability::{
+    AuditEvent, AuditKind, AuditOutcome, ResourceClass, Rights, AUDIT_EVENT_SIZE_BYTES,
+};
+
+use crate::audit_reader::{emit_line, AuditRecord};
 use crate::ledger::{is_installed, name_tag, table_name, AppSummary, LedgerIndex, PasteEntry};
 
 type Frame = [u8; PORT_FRAME_BYTES];
@@ -276,6 +283,48 @@ pub fn format_cleared(cleared: &Cleared, emit: &mut impl FnMut(&str)) {
             ),
         );
     }
+}
+
+/// #642: a line for the kernel's record of an allowed clear of kept names (an `Authorize` on
+/// the ledger port, allowed, requesting `LEDGER_CLEAR`; `kernel/src/service/ledger_clear.rs`),
+/// which the drain prints no line for (it prints refusals and accesses):
+/// `[ADT ] #S WHO allowed ledger clear`, with ` n=N` when the ring counted later identical
+/// clears into it. Like the drain's own lines, it is printed only once the record is kept.
+/// Returns whether `event` was one. Fits one console message while the sequence and the
+/// holder are within `RECORD_LINE_MAX_NUMBER`.
+pub fn format_clear_recorded(
+    event: &[u8; AUDIT_EVENT_SIZE_BYTES],
+    emit: &mut impl FnMut(&str),
+) -> bool {
+    let record = AuditRecord::decode(event);
+    let at = offset_of!(AuditEvent, requested);
+    let mut requested = [0u8; 4];
+    requested.copy_from_slice(&event[at..at + 4]);
+    let clear = record.kind == AuditKind::Authorize as u8
+        && record.class == ResourceClass::Ledger as u8
+        && record.outcome.tag == AuditOutcome::TAG_ALLOWED
+        && u32::from_le_bytes(requested) & Rights::LEDGER_CLEAR.bits() != 0;
+    if !clear {
+        return false;
+    }
+    if record.count > 1 {
+        emit_line(
+            emit,
+            format_args!(
+                "[ADT ] #{} {} allowed ledger clear n={}",
+                record.sequence, record.actor, record.count
+            ),
+        );
+    } else {
+        emit_line(
+            emit,
+            format_args!(
+                "[ADT ] #{} {} allowed ledger clear",
+                record.sequence, record.actor
+            ),
+        );
+    }
+    true
 }
 
 /// Answers `frame` from `index` (`None` when the ledger could not be loaded): calls `post`
@@ -1461,5 +1510,60 @@ mod tests {
             &mut |text: &str| line.push_str(text),
         );
         assert_eq!(line, "[ADT ] ledger cleared=1 scope=file app=0x5305");
+    }
+
+    fn clear_record(rights: Rights) -> AuditEvent {
+        use clean_slate_capability::{HolderId, ResourceRef};
+        AuditEvent::new(
+            AuditKind::Authorize,
+            HolderId(6),
+            ResourceRef::ledger_port(),
+            rights,
+        )
+    }
+
+    fn printed(event: &AuditEvent) -> (bool, Vec<std::string::String>) {
+        use std::string::ToString;
+        let mut lines = Vec::new();
+        let bytes = crate::ledger::tests::bytes_of(event);
+        let found = format_clear_recorded(&bytes, &mut |line: &str| lines.push(line.to_string()));
+        (found, lines)
+    }
+
+    /// #642: the kernel's allowed clear record gets a line of its own; a refused one (the
+    /// drain prints it) or any other ledger record none here; and the line fits one message
+    /// uncut at the largest numbers a record line allows.
+    #[test]
+    fn an_allowed_clear_record_is_printed_and_fits_one_message() {
+        use crate::audit_reader::{AUDIT_LINE_MAX_BYTES, RECORD_LINE_MAX_NUMBER};
+        use clean_slate_capability::{CapabilityError, HolderId};
+        let mut allowed = clear_record(Rights::LEDGER_CLEAR);
+        allowed.sequence = 412;
+        assert_eq!(
+            printed(&allowed),
+            (true, vec!["[ADT ] #412 6 allowed ledger clear".into()])
+        );
+        for other in [
+            clear_record(Rights::LEDGER_CLEAR).with_result(Err(CapabilityError::MissingRight)),
+            clear_record(Rights::LEDGER_READ),
+            clear_record(Rights::empty()),
+        ] {
+            assert_eq!(printed(&other), (false, Vec::new()), "{other:?}");
+        }
+        let mut largest = clear_record(Rights::LEDGER_CLEAR);
+        largest.sequence = RECORD_LINE_MAX_NUMBER;
+        largest.actor = HolderId(RECORD_LINE_MAX_NUMBER);
+        largest.count = u32::MAX;
+        let (found, lines) = printed(&largest);
+        assert!(found);
+        let [line] = lines.as_slice() else {
+            panic!("{lines:?}")
+        };
+        assert!(line.len() < AUDIT_LINE_MAX_BYTES, "{line}");
+        assert!(!line.ends_with('~'), "{line}");
+        assert!(
+            line.ends_with(" allowed ledger clear n=4294967295"),
+            "{line}"
+        );
     }
 }

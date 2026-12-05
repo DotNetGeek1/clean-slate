@@ -18,6 +18,7 @@ on:
       - "playground/**"
       - "terminal/**"
       - "monitor/**"
+      - "names/**"
       - "documents/**"
       - "file-picker/**"
       - "settings/**"
@@ -66,6 +67,7 @@ on:
       - "playground/**"
       - "terminal/**"
       - "monitor/**"
+      - "names/**"
       - "documents/**"
       - "file-picker/**"
       - "settings/**"
@@ -194,6 +196,8 @@ jobs:
         run: |
           cargo clippy -p clean-slate-port --all-targets -- -D warnings
           cargo clippy -p clean-slate-port --all-targets --features fake -- -D warnings
+          cargo clippy -p clean-slate-names --all-targets -- -D warnings
+          cargo clippy -p clean-slate-names --all-targets --no-default-features -- -D warnings
           cargo clippy -p clean-slate-runtime --all-targets -- -D warnings
           cargo clippy -p clean-slate-runtime --all-targets --features fake -- -D warnings
 
@@ -377,6 +381,8 @@ jobs:
           cargo test -p clean-slate-net-service
           cargo test -p clean-slate-port
           cargo test -p clean-slate-port --features fake
+          cargo test -p clean-slate-names
+          cargo test -p clean-slate-names --no-default-features
           cargo test -p clean-slate-runtime
           cargo test -p clean-slate-compositor
           cargo test -p clean-slate-playground
