@@ -10,7 +10,9 @@
 //!
 //! Before that, [`check_folders`] (#509) checks a folder handle's isolation in the probe's
 //! folder directory, every boot: the subfolder `a`'s note written on the disk's first boot is
-//! read back through a handle opened on `a`, which reaches nothing outside `a`.
+//! read back through a handle opened on `a`, which reaches nothing outside `a`. Then
+//! [`check_v2`] (#656) sends one v2 request through the folder directory, which must be
+//! answered `Unsupported`, and one through the table directory, which must be refused.
 
 #![cfg_attr(not(test), no_std)]
 
@@ -19,12 +21,14 @@ use clean_slate_native_abi::object::FolderRecord;
 use clean_slate_native_abi::status::{
     STATUS_EACCES, STATUS_EAGAIN, STATUS_ENOENT, STATUS_ESTALE, STATUS_ETIMEDOUT,
 };
+use clean_slate_native_abi::storage_v2::V2Status;
 use clean_slate_runtime::buffer::SharedBuffer;
-use clean_slate_runtime::storage::{Directory, Entry, Folder, Object};
+use clean_slate_runtime::storage::{Directory, Entry, Folder, Object, StorageV2, V2Target};
 use clean_slate_runtime::{Error, Syscalls};
 use clean_slate_service_fixtures::storage_probe::{
     probe_byte, ProbeFailure, ProbeStage, ProbeStep, STORAGE_PROBE_FILE_BYTES,
     STORAGE_PROBE_FILE_NAME, STORAGE_PROBE_FOLDER_NOTE, STORAGE_PROBE_TRUNCATED_BYTES,
+    V2_OUTPUT_DETAIL,
 };
 
 /// Checks folder isolation in `folder`, the probe's folder directory (#509). Makes subfolders
@@ -115,6 +119,83 @@ pub fn check_folders<S: Syscalls>(
             }
         }
     }
+    Ok(())
+}
+
+/// The bytes of the shared buffer the v2 check allocates, all of them its one slice.
+pub const V2_BUFFER_BYTES: usize = 4096;
+
+/// Checks the v2 storage request path in a boot (#656, #537). Through `folder`, the probe's
+/// folder directory, one `lookup` of `a` from a [`V2_BUFFER_BYTES`] shared buffer must come
+/// back `Unsupported` (what the storage service answers every v2 request until #550), for its
+/// own sequence (the client checks the completion answers the request it sent), with no
+/// output: the kernel's submit, slice pin, attestation, input copy at `SERVICE_NEXT` and
+/// checked completion all ran. Then one request through `directory`, a table directory, must
+/// be refused `EACCES`: the v2 boundary carries v2 only through a folder directory. The
+/// buffer is released either way.
+pub fn check_v2<S: Syscalls>(
+    sys: &mut S,
+    folder: Folder,
+    directory: Directory,
+    mut note: impl FnMut(&mut S, ProbeStep),
+) -> Result<(), ProbeFailure> {
+    note(sys, ProbeStep::V2Lookup);
+    let mut buffer = SharedBuffer::allocate(sys, V2_BUFFER_BYTES)
+        .map_err(|error| failure(ProbeStep::V2Lookup, error))?;
+    let checked = v2_requests(sys, &mut buffer, folder, directory, &mut note);
+    let _ = buffer.release(sys);
+    checked
+}
+
+fn v2_requests<S: Syscalls>(
+    sys: &mut S,
+    buffer: &mut SharedBuffer,
+    folder: Folder,
+    directory: Directory,
+    note: &mut impl FnMut(&mut S, ProbeStep),
+) -> Result<(), ProbeFailure> {
+    let lookup = |error| failure(ProbeStep::V2Lookup, error);
+    let mut client = StorageV2::new(folder.handle(), buffer, 0, V2_BUFFER_BYTES).map_err(lookup)?;
+    // The fixed folder's capability is not bound to an epoch: the header's is not checked.
+    let target = V2Target {
+        id: folder.id(),
+        epoch: 0,
+    };
+    let reply = client.lookup(sys, target, b"a").map_err(lookup)?;
+    if reply.status != V2Status::Unsupported {
+        return Err(ProbeFailure {
+            step: ProbeStep::V2Lookup,
+            detail: u64::from(reply.status.as_u16()),
+        });
+    }
+    if !reply.output.is_empty() {
+        return Err(ProbeFailure {
+            step: ProbeStep::V2Lookup,
+            detail: V2_OUTPUT_DETAIL + reply.output.len() as u64,
+        });
+    }
+    note(sys, ProbeStep::V2Unsupported);
+
+    note(sys, ProbeStep::V2TableDirectory);
+    let mut client = StorageV2::new(directory.handle(), buffer, 0, V2_BUFFER_BYTES)
+        .map_err(|error| failure(ProbeStep::V2TableDirectory, error))?;
+    // A commit of the table itself: the v1 commit's rights and reach allow it, so only the
+    // v2 boundary refuses it.
+    let table = V2Target {
+        id: directory.id(),
+        epoch: 0,
+    };
+    match client.commit(sys, table) {
+        Err(Error::Failed(STATUS_EACCES)) => {}
+        Err(error) => return Err(failure(ProbeStep::V2TableDirectory, error)),
+        Ok(_) => {
+            return Err(ProbeFailure {
+                step: ProbeStep::V2TableDirectory,
+                detail: 0,
+            })
+        }
+    }
+    note(sys, ProbeStep::V2Refused);
     Ok(())
 }
 

@@ -150,6 +150,155 @@ fn the_folder_check_passes_on_every_boot_and_keeps_its_note() {
     assert_eq!(names, [b"note".to_vec()]);
 }
 
+/// The fake with the probe's two capabilities, as the kernel grants them.
+fn v2_kernel() -> FakeKernel {
+    let mut sys = kernel();
+    sys.grant_directory(FOLDER.handle(), FOLDER.id());
+    sys
+}
+
+fn check_v2_steps(sys: &mut FakeKernel) -> (Result<(), ProbeFailure>, Vec<ProbeStep>) {
+    let mut steps = Vec::new();
+    let result = check_v2(sys, FOLDER, DIRECTORY, |_, step| steps.push(step));
+    (result, steps)
+}
+
+/// #656: today's storage service answers the lookup `Unsupported` for its sequence with no
+/// output, and the kernel refuses the table directory's request, so the check passes; the
+/// only request the service saw is the lookup, and the buffer is released.
+#[test]
+fn the_v2_check_passes_against_todays_service() {
+    let mut sys = v2_kernel();
+    let (result, steps) = check_v2_steps(&mut sys);
+    assert_eq!(result, Ok(()));
+    assert_eq!(
+        steps,
+        [
+            ProbeStep::V2Lookup,
+            ProbeStep::V2Unsupported,
+            ProbeStep::V2TableDirectory,
+            ProbeStep::V2Refused
+        ]
+    );
+    let [(header, input)] = sys.v2_requests() else {
+        panic!("one v2 request: {:?}", sys.v2_requests());
+    };
+    assert_eq!(header.op, clean_slate_native_abi::storage_v2::V2Op::Lookup);
+    assert_eq!(header.object_id, FOLDER.id());
+    assert_eq!(header.sequence, 1);
+    assert_eq!(header.buffer_offset, 0);
+    assert_eq!(input, b"a");
+    assert_eq!(sys.live_buffers(), 0, "the buffer is released");
+}
+
+/// The probe runs the v2 check every boot, between the folder check and its stage.
+#[test]
+fn the_v2_check_runs_beside_the_folder_check_and_the_stages() {
+    let mut sys = v2_kernel();
+    for stage in [
+        ProbeStage::Wrote,
+        ProbeStage::Truncated,
+        ProbeStage::Removed,
+    ] {
+        sys.restart_storage();
+        check_folders(&mut sys, FOLDER, |_, _| {}).unwrap();
+        check_v2_steps(&mut sys).0.unwrap();
+        assert_eq!(run(&mut sys, DIRECTORY, |_, _| {}), Ok(stage));
+    }
+}
+
+/// A service that answers anything but `Unsupported` fails the lookup with the status it
+/// answered, and the refusal is never tried.
+#[test]
+fn another_answer_fails_the_v2_lookup_with_its_status() {
+    use clean_slate_native_abi::storage_v2::{V2Completion, V2Status};
+    let mut sys = v2_kernel();
+    sys.v2_answer(|header, _| {
+        V2Completion {
+            status: V2Status::NotFound,
+            sequence: header.sequence,
+            generation: 0,
+            returned: 0,
+        }
+        .encode()
+        .to_vec()
+    });
+    let (result, steps) = check_v2_steps(&mut sys);
+    assert_eq!(
+        result,
+        Err(ProbeFailure {
+            step: ProbeStep::V2Lookup,
+            detail: u64::from(V2Status::NotFound.as_u16())
+        })
+    );
+    assert_eq!(steps, [ProbeStep::V2Lookup]);
+    assert_eq!(sys.live_buffers(), 0);
+}
+
+/// An `Unsupported` answer that returns bytes fails the lookup with their count.
+#[test]
+fn output_fails_the_v2_lookup() {
+    use clean_slate_native_abi::storage_v2::{V2Completion, V2Status};
+    let mut sys = v2_kernel();
+    sys.v2_answer(|header, _| {
+        let mut reply = V2Completion {
+            status: V2Status::Unsupported,
+            sequence: header.sequence,
+            generation: 0,
+            returned: 3,
+        }
+        .encode()
+        .to_vec();
+        reply.extend_from_slice(b"abc");
+        reply
+    });
+    assert_eq!(
+        check_v2_steps(&mut sys).0,
+        Err(ProbeFailure {
+            step: ProbeStep::V2Lookup,
+            detail: V2_OUTPUT_DETAIL + 3
+        })
+    );
+}
+
+/// A completion for another sequence never reaches the probe: the kernel fails the request
+/// `EIO`, and so does the lookup.
+#[test]
+fn a_completion_for_another_request_fails_the_v2_lookup() {
+    let mut sys = v2_kernel();
+    sys.v2_answer(|header, input| {
+        let mut reply = clean_slate_runtime::fake::v2_unsupported(header, input);
+        reply[8..16].copy_from_slice(&(header.sequence + 1).to_le_bytes());
+        reply
+    });
+    assert_eq!(
+        check_v2_steps(&mut sys).0,
+        Err(ProbeFailure {
+            step: ProbeStep::V2Lookup,
+            detail: clean_slate_native_abi::status::STATUS_EIO
+        })
+    );
+}
+
+/// A v2 request the kernel took through the "table directory" fails the negative with
+/// detail 0 (here the probe is handed its folder directory in its place).
+#[test]
+fn a_v2_request_the_boundary_does_not_refuse_fails_the_negative() {
+    let mut sys = v2_kernel();
+    let mut steps = Vec::new();
+    let in_its_place = Directory::new(FOLDER.handle(), FOLDER.id());
+    let result = check_v2(&mut sys, FOLDER, in_its_place, |_, step| steps.push(step));
+    assert_eq!(
+        result,
+        Err(ProbeFailure {
+            step: ProbeStep::V2TableDirectory,
+            detail: 0
+        })
+    );
+    assert_eq!(steps.last(), Some(&ProbeStep::V2TableDirectory));
+    assert_eq!(sys.live_buffers(), 0);
+}
+
 /// A note with other bytes fails the check, with the length read as its detail.
 #[test]
 fn a_changed_note_fails_the_folder_check() {
