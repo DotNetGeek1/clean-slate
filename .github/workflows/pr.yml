@@ -559,6 +559,37 @@ jobs:
       - name: Kernel host tests per feature set
         run: cargo xtask kernel-host-tests --shard ${{ matrix.shard }}/3
 
+  # #627: `cs run` end to end under QEMU (cs/tests/run.rs): a fresh `cs new` app's line and exit 0,
+  # a refused grant, an image that does not boot, a build failure, and a `cs` killed outright that
+  # takes its QEMU with it. The `check` job runs the same file without QEMU, where those tests
+  # skip; CS_RUN_REQUIRE_QEMU turns a skip here into a failure.
+  cs-run:
+    name: cs-run
+    runs-on: ubuntu-latest
+    needs: quick
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.89.0
+        with:
+          components: rust-src
+          targets: x86_64-unknown-uefi
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: cs-run
+
+      - name: Install QEMU and OVMF
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 ovmf
+
+      - name: cs run under QEMU
+        env:
+          CS_RUN_REQUIRE_QEMU: "1"
+        run: cargo test -p clean-slate-cs --test run
+
   acceptance:
     name: acceptance (${{ matrix.shard }}/4)
     runs-on: ubuntu-latest

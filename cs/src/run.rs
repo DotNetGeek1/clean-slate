@@ -9,9 +9,11 @@
 //! 3. **Disk.** A temporary directory holds this boot's EFI system partition (the image as
 //!    `EFI/BOOT/BOOTX64.EFI`), its copy of the OVMF variable store and its data disk, formatted
 //!    on the host with the package in home ([`disk::seed_disk`]). It is removed when the run
-//!    ends, however it ends, once QEMU has been stopped and reaped.
+//!    ends, once QEMU has been stopped and reaped; after a `cs` killed outright, by the next
+//!    run ([`orphan`]).
 //! 4. **Boot.** QEMU runs in a process group of its own, so Ctrl-C reaches `cs` only; `cs`
-//!    then stops QEMU. COM1 is a loopback socket `cs` listens on. Everything the guest prints
+//!    then stops QEMU. Where the host allows it, QEMU also dies with a `cs` killed outright
+//!    ([`orphan`]). COM1 is a loopback socket `cs` listens on. Everything the guest prints
 //!    is written to `<target>/cs-run/serial.log`.
 //! 5. **Install and start** by typing into the serial shell, as a person would
 //!    ([`transcript`]): `app install NAME.csapp --allow <decided> --sha256 <hash>`, then
@@ -33,6 +35,7 @@ use crate::app::{build_app, load_app};
 use crate::doctor::Host;
 use crate::guest::{self, Launch, ToolEnv};
 use crate::manifest::{AppManifest, GRANTS};
+use crate::orphan::{self, Tie};
 use crate::package::{check_runnable, package_app};
 use crate::sdk::{built_in_sdk, check_sdk, resolve_sdk};
 use crate::transcript::{install_line, run_line, Event, Outcome, Watch};
@@ -237,18 +240,45 @@ fn grant_refused(manifest: &AppManifest, allowed: &[String], detail: &str) -> St
 /// the files.
 struct Guest {
     dir: PathBuf,
+    /// Held while the run lives, so a later run knows the directory is in use ([`orphan`]).
+    lock: Option<File>,
     qemu: Option<Child>,
+    tie: Option<Tie>,
 }
 
 impl Guest {
+    /// Removes the boot directories of runs that were killed, then makes this run's.
     fn new() -> Result<Self, RunError> {
+        let temp = std::env::temp_dir();
+        for stale in orphan::sweep_stale(&temp, orphan::STALE_AFTER) {
+            eprintln!(
+                "cs run: removed {}, left by a run that was killed",
+                stale.display()
+            );
+        }
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |since| since.subsec_nanos());
-        let dir = std::env::temp_dir().join(format!("cs-run-{}-{nanos:08x}", std::process::id()));
+        let dir = temp.join(format!(
+            "{}{}-{nanos:08x}",
+            orphan::DIR_PREFIX,
+            std::process::id()
+        ));
         fs::create_dir_all(&dir)
             .map_err(|err| RunError::Setup(format!("cannot create {}: {err}", dir.display())))?;
-        Ok(Self { dir, qemu: None })
+        let mut guest = Self {
+            dir,
+            lock: None,
+            qemu: None,
+            tie: None,
+        };
+        guest.lock = Some(orphan::hold_lock(&guest.dir).map_err(|err| {
+            RunError::Setup(format!(
+                "cannot lock {}: {err}",
+                guest.dir.join(orphan::LOCK_FILE).display()
+            ))
+        })?);
+        Ok(guest)
     }
 
     /// How QEMU ended, if it has; what it wrote on stderr, at most its last lines.
@@ -271,6 +301,8 @@ impl Drop for Guest {
             let _ = qemu.kill();
             let _ = qemu.wait();
         }
+        self.tie = None;
+        self.lock = None;
         let _ = fs::remove_dir_all(&self.dir);
     }
 }
@@ -315,7 +347,8 @@ fn accept_serial(listener: &TcpListener, guest: &mut Guest) -> Result<TcpStream,
 }
 
 /// Starts QEMU for `launch` with its stderr in the guest's directory, in a process group of its
-/// own so the terminal's Ctrl-C reaches `cs` alone.
+/// own so the terminal's Ctrl-C reaches `cs` alone, tied to `cs` so it dies with a `cs` killed
+/// outright where the host allows it ([`orphan`]).
 fn start_qemu(qemu: &str, launch: &Launch, guest: &mut Guest) -> Result<(), RunError> {
     let stderr = File::create(guest.dir.join("qemu-stderr.log"))
         .map_err(|err| RunError::Setup(format!("QEMU log: {err}")))?;
@@ -337,9 +370,18 @@ fn start_qemu(qemu: &str, launch: &Launch, guest: &mut Guest) -> Result<(), RunE
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         command.creation_flags(CREATE_NEW_PROCESS_GROUP);
     }
+    orphan::die_with_cs(&mut command);
     let child = command
         .spawn()
         .map_err(|err| RunError::Setup(format!("cannot start {qemu}: {err}")))?;
+    eprintln!("cs run: QEMU started (pid {})", child.id());
+    match orphan::tie(&child) {
+        Ok(tie) => guest.tie = Some(tie),
+        Err(err) => eprintln!(
+            "cs run: warning: QEMU is not tied to cs ({err}); if cs is killed outright, stop QEMU (pid {}) by hand",
+            child.id()
+        ),
+    }
     guest.qemu = Some(child);
     Ok(())
 }
