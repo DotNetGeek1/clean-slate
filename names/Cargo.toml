@@ -1,0 +1,24 @@
+[package]
+name = "clean-slate-names"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "SlateFS name rules (#535): UTF-8, NFC and the 255-byte bound; the runtime's NFC normaliser and the service's NFC check, pinned to one Unicode version"
+
+[lib]
+path = "src/lib.rs"
+
+[features]
+default = ["normalize"]
+# `normalize`: the runtime's NFC normaliser, which needs the decompositions of the characters
+# excluded from composition. The storage service leaves it off (`default-features = false`) and
+# keeps only `validate`, which refuses those characters without needing their decompositions.
+normalize = []
+
+# No dependencies: the store engine and the runtime both link this, and the engine must not
+# depend on native-abi (store/tests/slatefs_tree.rs). tests/names.rs checks this list stays empty.
+[dependencies]
+
+[lints]
+workspace = true

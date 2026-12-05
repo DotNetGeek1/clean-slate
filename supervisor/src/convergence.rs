@@ -485,6 +485,13 @@ where
             .map_err(ConvergedSupervisorError::Supervisor)
     }
 
+    /// #619: [`SupervisorRuntime::report_boot_settled`].
+    pub fn report_boot_settled(&mut self) -> Result<(), ConvergedSupervisorError> {
+        self.supervisor
+            .report_boot_settled()
+            .map_err(ConvergedSupervisorError::Supervisor)
+    }
+
     pub fn handle_lifecycle_event(
         &mut self,
         event: LifecycleEvent,

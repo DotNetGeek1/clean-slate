@@ -32,6 +32,21 @@
 //!    ledger does record a listing of home.
 //! 6. **Ledger** (#507): `ledger 0x5303 pastes` must list the one paste, from Documents, with
 //!    its bytes; `ledger 0x5305 pastes` and `ledger 0x5401 pastes` must list none.
+//! 7. **Forget** (#642): the Untitled object step 2's save replaced is gone, and the ledger
+//!    learned its name before the save, so `ledger 0x5305 files` must come to list
+//!    `Documents/Untitled (gone)`. (A second save, as #642 suggests, is not possible here:
+//!    after the pick the open file is the picked one, which Documents does not save.) The
+//!    serial shell then runs `ledger --forget 0x5305 Untitled`: it must say `cleared N kept
+//!    name(s) of ...` with N at least 1; the audit service must print `[ADT ] ledger
+//!    cleared=K scope=file app=0x5305` for each clear request, the Ks adding up to N; and,
+//!    once its next drain has kept them, `[ADT ] #S <shell> allowed ledger clear` for the
+//!    kernel's allowed record of each request, charged to the serial shell (the drain prints
+//!    no line for an allowed record, so the audit service prints this one for it). The next
+//!    `ledger 0x5305 files` must show no `Untitled (gone)`: each cleared entry is shown by its
+//!    id, `0x... (gone)`, with the modes it had, and every other row is as it was, the live
+//!    `Documents/Untitled` among them. The lane has no reboot: a system stop makes Documents,
+//!    the terminal and the picker log the exit lines this lane forbids, so that the name stays
+//!    cleared after a reboot is left to the audit service's host tests.
 //!
 //! Any `[ADT ] lost` line fails the lane: nothing here floods the audit log, so no record of
 //! any holder may be lost.
@@ -501,6 +516,177 @@ fn check_picker_files(rows: &[String]) -> Result<(), String> {
     }
 }
 
+/// A file row as the lane compares it before and after a clear (#642): name, gone, modes.
+fn row_key(row: &str) -> Option<(String, bool, String)> {
+    file_row(row).map(|(name, gone, modes)| (name.to_owned(), gone, modes.to_owned()))
+}
+
+/// #642: whether `row` shows the Untitled step 2's save replaced by its kept name.
+fn is_kept_untitled(row: &str) -> bool {
+    file_row(row).is_some_and(|(name, gone, _)| gone && name == format!("Documents/{NAME}"))
+}
+
+/// #642: `ledger 0x5305 files` shows `Documents/Untitled (gone)`: a kept name to clear.
+fn check_kept_name(rows: &[String]) -> Result<(), String> {
+    if rows.iter().any(|row| is_kept_untitled(row)) {
+        Ok(())
+    } else {
+        Err(format!(
+            "ledger {DOCUMENTS:#x} files lists no Documents/{NAME} (gone): {rows:?}"
+        ))
+    }
+}
+
+/// #642: `[ADT ] ledger cleared=K scope=file app=0x5305`, the audit service's line for one
+/// clear request of the lane's: K. `None` for any other line.
+fn cleared_line(line: &str) -> Option<u32> {
+    let rest = line.strip_prefix("[ADT ] ledger cleared=")?;
+    let (count, scope) = rest.split_once(' ')?;
+    (scope == format!("scope=file app={DOCUMENTS:#x}"))
+        .then(|| count.parse().ok())
+        .flatten()
+}
+
+/// #642: `[ADT ] #S WHO allowed ledger clear[ n=K]`, the line for the kernel's allowed record
+/// of a clear: who it is charged to and how many clears it stands for. `None` for any other
+/// line.
+fn allowed_clear_line(line: &str) -> Option<(u64, u32)> {
+    let rest = line.strip_prefix("[ADT ] #")?;
+    let words: Vec<&str> = rest.split(' ').collect();
+    let (sequence, who, count) = match words.as_slice() {
+        [sequence, who, "allowed", "ledger", "clear"] => (*sequence, *who, 1),
+        [sequence, who, "allowed", "ledger", "clear", count] => {
+            (*sequence, *who, count.strip_prefix("n=")?.parse().ok()?)
+        }
+        _ => return None,
+    };
+    sequence.parse::<u64>().ok()?;
+    Some((who.parse().ok()?, count))
+}
+
+/// #642: after `ledger --forget 0x5305 Untitled` in the serial shell `shell`: the shell said
+/// `cleared N kept name(s) of <Documents>` with N at least 1 and finished; the audit service
+/// printed one `[ADT ] ledger cleared=K scope=file app=0x5305` per clear request, the Ks
+/// adding up to N, and no other clear; and the kernel's allowed records of those requests,
+/// all charged to `shell`, are kept and printed, one clear each. Returns N and the lines.
+fn check_forgotten(segment: &str, shell: u64) -> Result<(u32, Vec<String>), String> {
+    let said = guest_lines(segment, shell);
+    if !said.contains(&LEDGER_END) {
+        return Err(format!(
+            "the serial shell pid={shell} has not finished the clear"
+        ));
+    }
+    let answer = said
+        .iter()
+        .find(|line| line.starts_with("cleared "))
+        .ok_or_else(|| {
+            format!("the serial shell pid={shell} has not said `cleared N ...`: {said:?}")
+        })?;
+    let words: Vec<&str> = answer.split(' ').collect();
+    let id = format!("{DOCUMENTS:#x}");
+    let (cleared, noun, label) = match words.as_slice() {
+        ["cleared", count, "kept", noun, "of", label @ ..] => (count, *noun, label.join(" ")),
+        _ => return Err(format!("not a cleared line: {answer:?}")),
+    };
+    let cleared: u32 = cleared
+        .parse()
+        .map_err(|_| format!("not a count of names: {answer:?}"))?;
+    let noun_ok = noun == if cleared == 1 { "name" } else { "names" };
+    if cleared == 0 || !noun_ok || !(label == id || label.ends_with(&format!(" ({id})"))) {
+        return Err(format!(
+            "expected `cleared N kept name(s) of ... ({id})`, N at least 1: {answer:?}"
+        ));
+    }
+    let adt: Vec<&str> = segment
+        .lines()
+        .filter_map(|line| line.find("[ADT ] ").map(|at| line[at..].trim_end()))
+        .collect();
+    let mut lines = vec![(*answer).to_owned()];
+    let mut requests = 0u32;
+    let mut sum = 0u32;
+    for line in adt
+        .iter()
+        .filter(|line| line.starts_with("[ADT ] ledger cleared="))
+    {
+        let count = cleared_line(line)
+            .ok_or_else(|| format!("a clear the lane did not ask for: {line:?}"))?;
+        requests += 1;
+        sum = sum.saturating_add(count);
+        lines.push((*line).to_owned());
+    }
+    if requests == 0 || sum != cleared {
+        return Err(format!(
+            "the audit service's [ADT ] ledger cleared= lines add up to {sum} in {requests}, the shell said {cleared}"
+        ));
+    }
+    let mut recorded = 0u32;
+    for line in &adt {
+        let Some((who, count)) = allowed_clear_line(line) else {
+            continue;
+        };
+        if who != shell {
+            return Err(format!(
+                "an allowed clear charged to pid={who}, not the serial shell: {line:?}"
+            ));
+        }
+        recorded = recorded.saturating_add(count);
+        lines.push((*line).to_owned());
+    }
+    if recorded != requests {
+        return Err(format!(
+            "{recorded} of the {requests} allowed clear record(s) of pid={shell} printed"
+        ));
+    }
+    Ok((cleared, lines))
+}
+
+/// #642: `ledger 0x5305 files` after the clear of `cleared` names, against `before`: no row
+/// shows `Documents/Untitled (gone)`; each entry that did is shown by its id now, `0x...
+/// (gone)`, with the modes it had; and every other row is as it was (the live
+/// `Documents/Untitled` among them).
+fn check_name_cleared(before: &[String], rows: &[String], cleared: u32) -> Result<(), String> {
+    let mut keys = Vec::new();
+    for row in rows {
+        if is_kept_untitled(row) {
+            return Err(format!("the cleared name is still listed: {row:?}"));
+        }
+        keys.push(
+            row_key(row).ok_or_else(|| format!("ledger {DOCUMENTS:#x} files: a row {row:?}"))?,
+        );
+    }
+    let mut want = Vec::new();
+    let mut cleared_modes = Vec::new();
+    for row in before {
+        let key =
+            row_key(row).ok_or_else(|| format!("ledger {DOCUMENTS:#x} files: a row {row:?}"))?;
+        if is_kept_untitled(row) {
+            cleared_modes.push(key.2);
+        } else {
+            want.push(key);
+        }
+    }
+    // A gone row shown by its id that was not there before: an entry the clear left nameless.
+    let (newly_by_id, mut rest): (Vec<_>, Vec<_>) = keys
+        .into_iter()
+        .partition(|key| key.1 && key.0.starts_with("0x") && !want.contains(key));
+    let mut shown_by_id: Vec<String> = newly_by_id.into_iter().map(|key| key.2).collect();
+    shown_by_id.sort();
+    cleared_modes.sort();
+    rest.sort();
+    want.sort();
+    if usize::try_from(cleared).ok() != Some(cleared_modes.len()) || shown_by_id != cleared_modes {
+        return Err(format!(
+            "expected the {cleared} cleared entr(ies) shown by id with modes {cleared_modes:?}: {rows:?}"
+        ));
+    }
+    if rest != want {
+        return Err(format!(
+            "the other rows changed: before {before:?}, after {rows:?}"
+        ));
+    }
+    Ok(())
+}
+
 // ---- the Documents window, rendered on the host ----------------------------------------------
 
 /// Documents over an in-memory folder holding `Untitled` with the typed line, open.
@@ -647,20 +833,20 @@ impl Lane {
         Ok(rows)
     }
 
-    /// [`Self::ledger_rows`] until `check` accepts them; the lane fails with its last reason
-    /// when it never does.
+    /// [`Self::ledger_rows`] until `check` accepts them, and those rows; the lane fails with
+    /// its last reason when it never does.
     fn ledger_until(
         &mut self,
         shell: u64,
         app: u32,
         section: &str,
         check: &dyn Fn(&[String]) -> Result<(), String>,
-    ) -> Result<(), XtaskError> {
+    ) -> Result<Vec<String>, XtaskError> {
         let mut reason = String::new();
         for _ in 0..LEDGER_TRIES {
             let rows = self.ledger_rows(shell, app, section)?;
             match check(&rows) {
-                Ok(()) => return Ok(()),
+                Ok(()) => return Ok(rows),
                 Err(why) => reason = why,
             }
             pace(&mut self.session, LEDGER_RETRY)?;
@@ -885,6 +1071,31 @@ fn ledger(lane: &mut Lane, shell: u64) -> Result<(), XtaskError> {
     Ok(())
 }
 
+/// Step 7 (#642): the kept name of the Untitled the save replaced, cleared from the serial shell.
+fn forget(lane: &mut Lane, shell: u64) -> Result<(), XtaskError> {
+    println!("\n[SHR ] step: the ledger keeps Documents/{NAME} (gone)");
+    let before = lane.ledger_until(shell, DOCUMENTS, "files", &|rows| check_kept_name(rows))?;
+
+    let command = format!("ledger --forget {DOCUMENTS:#x} {NAME}");
+    println!("\n[SHR ] step: {command}");
+    lane.session.mark();
+    lane.session
+        .type_serial(format!("{command}; echo {LEDGER_END}\r").as_bytes())?;
+    let (cleared, lines) = lane.session.wait("forget", STEP_TIMEOUT, &mut |segment| {
+        check_forgotten(segment, shell)
+    })?;
+    for line in &lines {
+        println!("\n[SHR ] matched {line}");
+    }
+
+    println!("\n[SHR ] step: the entry is shown by its id");
+    let rows = lane.ledger_rows(shell, DOCUMENTS, "files")?;
+    if let Err(error) = check_name_cleared(&before, &rows, cleared) {
+        return lane.session.fail(error);
+    }
+    Ok(())
+}
+
 fn run_on(disk: &Path, fixture_port: u16) -> Result<(), XtaskError> {
     if let Err(error) = check_documents_row() {
         return Err(XtaskError::Validation(error));
@@ -921,6 +1132,7 @@ fn run_on(disk: &Path, fixture_port: u16) -> Result<(), XtaskError> {
     paste(&mut lane, documents, rows)?;
     pick(&mut lane, documents, origin, rows)?;
     ledger(&mut lane, rows.serial_shell)?;
+    forget(&mut lane, rows.serial_shell)?;
     lane.session.finish()?;
     Ok(())
 }
@@ -1342,6 +1554,135 @@ mod tests {
         assert_eq!(check_picker_files(&[file("(home)", "read")]), Ok(()));
         assert!(check_picker_files(&[file(OUTSIDE, "read")]).is_err());
         assert!(check_picker_files(&[]).is_err());
+    }
+
+    fn forgotten() -> String {
+        transcript(&[
+            format!("[CON ] pid={SHELL}: cleared 1 kept name of documents (0x5305)"),
+            "[IPC ] console pid=7: [ADT ] ledger cleared=1 scope=file app=0x5305".to_owned(),
+            format!("[CON ] pid={SHELL}: {LEDGER_END}"),
+            format!("[IPC ] console pid=7: [ADT ] #812 {SHELL} allowed ledger clear"),
+        ])
+    }
+
+    /// #642: the clear needs the shell's cleared line and its end, the audit service's line
+    /// with the same count, and the kernel's allowed record charged to the serial shell; each
+    /// dropped or changed fails.
+    #[test]
+    fn the_clear_is_answered_said_and_recorded() {
+        let good = forgotten();
+        assert_eq!(
+            check_forgotten(&good, SHELL).map(|(cleared, lines)| (cleared, lines.len())),
+            Ok((1, 3))
+        );
+        let lines: Vec<&str> = good.lines().collect();
+        for drop in 0..lines.len() {
+            let mut kept = lines.clone();
+            kept.remove(drop);
+            let text: String = kept.iter().map(|line| format!("{line}\n")).collect();
+            assert!(
+                check_forgotten(&text, SHELL).is_err(),
+                "without {:?}",
+                lines[drop]
+            );
+        }
+        for (from, to) in [
+            ("cleared 1 kept name of", "cleared 0 kept names of"),
+            ("cleared 1 kept name of", "cleared 2 kept names of"),
+            ("(0x5305)", "(0x5306)"),
+            ("cleared=1 scope=file", "cleared=2 scope=file"),
+            ("scope=file app=0x5305", "scope=app app=0x5305"),
+            ("scope=file app=0x5305", "scope=file app=0x5306"),
+            (&format!(" {SHELL} allowed"), " 10 allowed"),
+            ("allowed ledger clear", "noright ledger clear"),
+            ("allowed ledger clear", "allowed ledger"),
+            ("allowed ledger clear", "allowed ledger clear n=2"),
+        ] {
+            assert!(
+                check_forgotten(&mutate(&good, from, to), SHELL).is_err(),
+                "{from} -> {to}"
+            );
+        }
+        // Two clear requests: two audit lines adding up to the shell's count, and two
+        // allowed records, or one the ring counted both into.
+        let two = |records: &[&str]| {
+            let mut lines = vec![
+                format!("[CON ] pid={SHELL}: cleared 3 kept names of 0x5305"),
+                "[IPC ] console pid=7: [ADT ] ledger cleared=1 scope=file app=0x5305".to_owned(),
+                "[IPC ] console pid=7: [ADT ] ledger cleared=2 scope=file app=0x5305".to_owned(),
+                format!("[CON ] pid={SHELL}: {LEDGER_END}"),
+            ];
+            lines.extend(
+                records
+                    .iter()
+                    .map(|record| format!("[IPC ] console pid=7: {record}")),
+            );
+            transcript(&lines)
+        };
+        let both = format!("[ADT ] #9 {SHELL} allowed ledger clear");
+        assert!(check_forgotten(&two(&[&both, &both]), SHELL).is_ok());
+        let folded = format!("[ADT ] #9 {SHELL} allowed ledger clear n=2");
+        assert!(check_forgotten(&two(&[&folded]), SHELL).is_ok());
+        assert!(check_forgotten(&two(&[&both]), SHELL).is_err());
+    }
+
+    /// #642: a failed index write fails the lane wherever it appears.
+    #[test]
+    fn a_failed_ledger_write_is_forbidden() {
+        let line = "[IPC ] console pid=7: [ADT ] FAIL ledger write status=0xffffffffffffffe3";
+        assert!(FORBIDDEN.iter().any(|forbidden| line.contains(forbidden)));
+    }
+
+    /// #642: the listing before the clear shows the kept name; after it, the entry by its id
+    /// with the same modes, and every other row as it was.
+    #[test]
+    fn the_cleared_entry_is_shown_by_its_id_and_nothing_else_changes() {
+        let before = vec![
+            file(OUTSIDE, "read"),
+            file("Documents/Untitled", "write,create"),
+            file("Documents/Untitled (gone)", "create,delete"),
+            file("Documents/.documents-saving (gone)", "create,write"),
+        ];
+        assert_eq!(check_kept_name(&before), Ok(()));
+        assert!(check_kept_name(&[before[0].clone(), before[1].clone()]).is_err());
+        let after = vec![
+            before[0].clone(),
+            before[1].clone(),
+            file("0x800000000000000b (gone)", "create,delete"),
+            before[3].clone(),
+        ];
+        assert_eq!(check_name_cleared(&before, &after, 1), Ok(()));
+        for rows in [
+            // The name is still there, or the entry went with it.
+            before.clone(),
+            vec![after[0].clone(), after[1].clone(), after[3].clone()],
+            // The entry by its id with other modes; the live file or another gone name
+            // changed or gone.
+            vec![
+                after[0].clone(),
+                after[1].clone(),
+                file("0x800000000000000b (gone)", "create"),
+                after[3].clone(),
+            ],
+            vec![after[0].clone(), after[2].clone(), after[3].clone()],
+            vec![
+                after[0].clone(),
+                file("Documents/Untitled", "write"),
+                after[2].clone(),
+                after[3].clone(),
+            ],
+            vec![after[0].clone(), after[1].clone(), after[2].clone()],
+            vec![
+                after[0].clone(),
+                after[1].clone(),
+                after[2].clone(),
+                file("0x800000000000000d (gone)", "create,write"),
+            ],
+        ] {
+            assert!(check_name_cleared(&before, &rows, 1).is_err(), "{rows:?}");
+        }
+        // The shell's count must match the entries cleared.
+        assert!(check_name_cleared(&before, &after, 2).is_err());
     }
 
     #[test]

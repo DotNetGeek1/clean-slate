@@ -142,7 +142,9 @@ pub(crate) struct HeldAuthority {
     /// #624: those of them that also carry `LEDGER_CLEAR` (a `Grant::LedgerClearer` row's,
     /// the native shells'). Compared like every other count, so a reader holding the clear
     /// right without the grant, or a clearer holding a read-only record, does not match its
-    /// row. Not printed: the authority line keeps its fields (`ledger-read` counts the record).
+    /// row. #642: printed after `ledger-read` as ` ledger-clear=N` when not 0 (`ledger-read`
+    /// counts the record too), so a row holding the wrong ledger rights shows it, and every
+    /// other row's line is as it was.
     pub(crate) ledger_clear: usize,
     /// `READ`-only records on a directory's name table: the ledger's file names (#410).
     pub(crate) ledger_names: usize,
@@ -525,7 +527,7 @@ impl fmt::Display for HeldAuthority {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "lifecycle-control={} console={} block-device={} object-service={} network={} net-client={} net-client-entitlement={} tmp-objects={} gfx-serve={} gfx-shell={} gfx-client={} gfx-settings={} display={} input={} audit-read={} audit-store={} con-serve={} con-device={} con-client={} launch-serve={} launch-client={} launch-start-with={} power={} observe={} ledger-serve={} ledger-read={} ledger-names={} app-names={}{} other={} revoked={} allowance={} {}",
+            "lifecycle-control={} console={} block-device={} object-service={} network={} net-client={} net-client-entitlement={} tmp-objects={} gfx-serve={} gfx-shell={} gfx-client={} gfx-settings={} display={} input={} audit-read={} audit-store={} con-serve={} con-device={} con-client={} launch-serve={} launch-client={} launch-start-with={} power={} observe={} ledger-serve={} ledger-read={}{} ledger-names={} app-names={}{} other={} revoked={} allowance={} {}",
             self.lifecycle_control,
             self.console,
             self.block_device,
@@ -552,6 +554,7 @@ impl fmt::Display for HeldAuthority {
             self.observe,
             self.ledger_serve,
             self.ledger_read,
+            LedgerClear(self.ledger_clear),
             self.ledger_names,
             self.app_names,
             HandedOver(self.handed_over),
@@ -575,6 +578,22 @@ impl fmt::Display for HandedOver {
             Ok(())
         } else {
             write!(f, " handed-over={}", self.0)
+        }
+    }
+}
+
+/// ` ledger-clear=N` (#642) when an instance holds the ledger clear right, nothing otherwise,
+/// so every other launch's line is as it was.
+#[cfg(clean_slate_system_init)]
+struct LedgerClear(usize);
+
+#[cfg(clean_slate_system_init)]
+impl fmt::Display for LedgerClear {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0 == 0 {
+            Ok(())
+        } else {
+            write!(f, " ledger-clear={}", self.0)
         }
     }
 }
@@ -1364,7 +1383,8 @@ mod tests {
 
     /// #624: the clear right on a ledger record is counted apart, so a row whose ledger record
     /// carries `LEDGER_CLEAR` without `Grant::LedgerClearer` (the monitor's row) fails its
-    /// launch audit, as does a shell whose record lacks it; the line keeps its fields.
+    /// launch audit, as does a shell whose record lacks it. #642: the line shows the clear
+    /// right where it is held, and only there.
     #[cfg(clean_slate_system_init)]
     #[test]
     fn a_ledger_clear_right_must_come_from_the_clearer_grant() {
@@ -1389,9 +1409,15 @@ mod tests {
         }
         let line = std::format!("{}", row(SYSTEM_SHELL_SERVICE_ID));
         assert!(
+            line.contains(" ledger-serve=0 ledger-read=1 ledger-clear=1 ledger-names=0 "),
+            "{line}"
+        );
+        let line = std::format!("{monitor}");
+        assert!(
             line.contains(" ledger-serve=0 ledger-read=1 ledger-names=0 "),
             "{line}"
         );
+        assert!(!line.contains("ledger-clear"), "{line}");
 
         // What the kernel finds: a reader record and a clearer record, on pids of their own.
         let (reader, clearer) = (0x6240_0001, 0x6240_0002);
@@ -1412,6 +1438,9 @@ mod tests {
             ..monitor
         };
         assert_ne!(monitor_with_clear, monitor);
+        // #642: and its line says so where the expected line does not.
+        assert!(std::format!("{monitor_with_clear}")
+            .contains(" ledger-read=1 ledger-clear=1 ledger-names=0 "));
         let shell = row(SYSTEM_SHELL_SERVICE_ID);
         assert_ne!(
             HeldAuthority {
