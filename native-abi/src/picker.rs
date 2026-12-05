@@ -12,8 +12,9 @@
 //! 2. **The pick.** The picker lists home through its own folder capability. When the person
 //!    picks a file (open) or types a new name (save), it submits [`OBJECT_SUBOP_PICK`]: a
 //!    `LOOKUP` (open) or `CREATE_FILE` (save) through that capability, naming the folder and
-//!    the name. The kernel accepts it only from the session's picker instance, in the
-//!    session's mode, once per session.
+//!    the name, and the session's serial (#615: the one its `PickerBegin` quoted). The kernel
+//!    accepts it only from the session's picker instance, in the session's mode, for that
+//!    serial, once per session.
 //! 3. **The grant.** The storage service serves the lookup or create as usual, so it confirms
 //!    the file is inside the picker's folder. When the picker polls the done request, the
 //!    kernel mints the requester a capability on that one file, as a child of the picker's
@@ -34,14 +35,17 @@ pub const PICK_MODE_SAVE: u64 = 2;
 
 /// Syscall 8 (`SYSCALL_NR_CAP_OBJECT`) subop: the file picker submits the pick. `rsi` = the
 /// picker's folder capability, `rdx` = pointer to an `ObjectSubmitAt` descriptor, `r10` = its
-/// length (`OBJECT_SUBMIT_AT_BYTES`). The descriptor's op is `OBJECT_OP_LOOKUP` for an open
-/// session and `OBJECT_OP_CREATE_FILE` for a save session, its object the folder (the
-/// capability's own folder or a store id inside it) and its payload the file's name; no
-/// buffer. Returns a request id, polled with `OBJECT_SUBOP_POLL`. A poll that finds it served
-/// with a file's record copies the record out and returns the handle the kernel minted in the
-/// requester's table; nothing is minted for a folder, a refused request or a session that
-/// ended. `EACCES` from a caller that is not the open session's picker or a second submit in
-/// one session; `EINVAL` for an op that does not match the session's mode.
+/// length (`OBJECT_SUBMIT_AT_BYTES`), `r8` = the pick's serial (#615: the session serial its
+/// `PickerBegin` quoted, nonzero and 32 bits), `r9` = 0. The descriptor's op is
+/// `OBJECT_OP_LOOKUP` for an open session and `OBJECT_OP_CREATE_FILE` for a save session, its
+/// object the folder (the capability's own folder or a store id inside it) and its payload the
+/// file's name; no buffer. Returns a request id, polled with `OBJECT_SUBOP_POLL`. A poll that
+/// finds it served with a file's record copies the record out and returns the handle the
+/// kernel minted in the requester's table; nothing is minted for a folder, a refused request
+/// or a session that ended. `EACCES` from a caller that is not the open session's picker, a
+/// second submit in one session, or a serial that is not the open session's (a pick of an
+/// earlier session, which uses none of the open session's tries); `EINVAL` for an op that does
+/// not match the session's mode, for a malformed serial, or for a nonzero `r9`.
 pub const OBJECT_SUBOP_PICK: u64 = 8;
 
 /// Syscall 10 (`SYSCALL_NR_CAP_DELEGATE`) subop that lists the caller's own capabilities (the

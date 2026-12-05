@@ -466,7 +466,7 @@ mod tests {
         let created = window_origin_at(VIRTIO_GPU_Q1.tier, OUTPUT, 0);
         let mut transcript = compositor("[COMP] started output=1280x800 tier=Q1");
         transcript += &compositor(&format!(
-            "[WIN ] created x={} y={} windows=1",
+            "[WIN ] created x={} y={} windows=1 pid=7",
             created.x, created.y
         ));
         let state = replay(&transcript, &VIRTIO_GPU_Q1).unwrap();
@@ -506,8 +506,8 @@ mod tests {
     #[test]
     fn the_replay_rejects_a_second_window_or_start() {
         let mut transcript = compositor("[COMP] started output=1024x768 tier=Q0");
-        transcript += &compositor("[WIN ] created x=1 y=2 windows=1");
-        transcript += &compositor("[WIN ] created x=3 y=4 windows=2");
+        transcript += &compositor("[WIN ] created x=1 y=2 windows=1 pid=7");
+        transcript += &compositor("[WIN ] created x=3 y=4 windows=2 pid=7");
         assert!(replay(&transcript, &FRAMEBUFFER_Q0)
             .unwrap_err()
             .contains("second window"));
@@ -529,7 +529,7 @@ mod tests {
             let created = window_origin_at(run.machine.tier, OUTPUT, 0);
             let mut transcript = compositor("[COMP] started output=1280x800 tier=Q1");
             transcript += &compositor(&format!(
-                "[WIN ] created x={} y={} windows=1",
+                "[WIN ] created x={} y={} windows=1 pid=7",
                 created.x, created.y
             ));
             transcript += &compositor(&format!(

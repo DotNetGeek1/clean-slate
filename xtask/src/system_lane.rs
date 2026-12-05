@@ -507,7 +507,7 @@ fn check_audit_flood(segment: &str, state: State) -> Result<State, String> {
         let about_flood = if let Some(rest) = line.strip_prefix('#') {
             let seq = rest.split(' ').next().and_then(|seq| seq.parse().ok());
             seq.is_some_and(|seq| flood.contains(&seq))
-        } else if line.starts_with("lost ") {
+        } else if line.starts_with("lost ") && line.contains(" missing=") {
             let (start, missing) = (number(line, "first")?, number(line, "missing")?);
             start < flood.end && flood.start < start + missing
         } else {
@@ -768,7 +768,7 @@ fn check_audit_fault(segment: &str, state: State) -> Result<State, String> {
                 .and_then(|sequence| sequence.parse().ok())
                 .unwrap_or(0);
             sequence <= printed
-        } else if line.starts_with("lost ") {
+        } else if line.starts_with("lost ") && line.contains(" missing=") {
             number(line, "first")? + number(line, "missing")? - 1 <= printed
         } else {
             false
@@ -2172,7 +2172,7 @@ mod tests {
             "#300 n=100 folded",
             "lost first=280 missing=20",
             "lost first=300 missing=5",
-            "lost first=300 missing=1 holder=4",
+            "lost first=300 missing=1 who=4",
         ] {
             let text = flood().replace(
                 &prompt_line(),

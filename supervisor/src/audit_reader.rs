@@ -7,7 +7,8 @@
 //! are contiguous, so a gap the kernel did not report is a `FAIL` line rather than silence.
 //!
 //! Lines, each at most one console message, and ending in `~` where one had to be cut:
-//! - `[ADT ] lost first=S missing=N` for each lost run;
+//! - `[ADT ] lost first=S missing=N[ who=H]` for each lost run, `H` being its holder when the
+//!   kernel could say, and `[ADT ] lost first=S prog=NAME` after it for that holder's program;
 //! - `[ADT ] #S WHO OUTCOME [KIND] CLASS` for each denied or refused record, where `WHO` is the
 //!   actor `A`, `A>H` when it acted on another holder `H`, `A>kernel` when that holder is the
 //!   kernel, `kernel>H` when the kernel acted on `H`, or `kernel` alone; `KIND` is named only
@@ -29,8 +30,9 @@
 //!   a spawned program's (#504, #478), and `[ADT ] #S package=NAME` for a refused start of an
 //!   installed app (#594). A program goes by its program-table name; an installed one by the
 //!   name the privacy ledger learned from its install record (#561, #594: the sink's
-//!   [`AuditSink::installed_names`]), on a line of its own (`[ADT ] #S prog=NAME`, `[ADT ] lost
-//!   first=S prog=NAME`) where the widest line has no room for it; else by its number;
+//!   [`AuditSink::installed_names`]), on a line of its own (`[ADT ] #S prog=NAME`; a lost run's
+//!   program always, `[ADT ] lost first=S prog=NAME`, as its line has no room for it); else by
+//!   its number;
 //! - `[ADT ] drained through=S records=R lost=L`, which the service prints after its first
 //!   drain and after any drain that printed one of the above.
 //!
@@ -401,18 +403,16 @@ impl AuditDrain {
         if record.is_lost() {
             summary.lost = summary.lost.saturating_add(record.resource_id);
             if !printed {
-                emit_line(emit, format_args!("{}", LostLine(&record, names)));
-                if record.subject != HolderId::KERNEL.0 {
-                    if let Some(name) = installed_name(record.program, names) {
-                        emit_line(
-                            emit,
-                            format_args!(
-                                "[ADT ] lost first={} prog={}",
-                                record.sequence,
-                                Printable(name)
-                            ),
-                        );
-                    }
+                emit_line(emit, format_args!("{}", LostLine(&record)));
+                if record.subject != HolderId::KERNEL.0 && record.program != 0 {
+                    emit_line(
+                        emit,
+                        format_args!(
+                            "[ADT ] lost first={} prog={}",
+                            record.sequence,
+                            ProgramName(record.program, names)
+                        ),
+                    );
                 }
             }
         } else {
@@ -633,25 +633,23 @@ fn refused_package(record: &AuditRecord) -> Option<u16> {
     Some(app_program(record.handle)).filter(|&program| package_start && program != 0)
 }
 
-/// `[ADT ] lost first=S missing=N[ holder=H[ prog=NAME]]`: a run of sequences the log no longer
-/// had, with the holder whose records they all were when the kernel could say (#504). An
-/// installed program the audit service has a name for (#594) is named on a line of its own,
-/// `[ADT ] lost first=S prog=NAME`, which the drain prints next.
-struct LostLine<'a>(&'a AuditRecord, Option<&'a InstalledNames>);
+/// `[ADT ] lost first=S missing=N[ who=H]`: a run of sequences the log no longer had, with the
+/// holder whose records they all were when the kernel could say (#504). `who` is the word the
+/// record lines use for the holder (`h=` is a summary's handle range). A run whose holder had a
+/// program is followed by `[ADT ] lost first=S prog=NAME`, which the drain prints next: the
+/// holder's number and its program do not fit one message together.
+struct LostLine<'a>(&'a AuditRecord);
 
 impl fmt::Display for LostLine<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (record, names) = (self.0, self.1);
+        let record = self.0;
         write!(
             f,
             "[ADT ] lost first={} missing={}",
             record.sequence, record.resource_id
         )?;
         if record.subject != HolderId::KERNEL.0 {
-            write!(f, " holder={}", record.subject)?;
-            if installed_name(record.program, names).is_none() {
-                write_program(f, record.program, names)?;
-            }
+            write!(f, " who={}", record.subject)?;
         }
         Ok(())
     }
@@ -1281,9 +1279,11 @@ mod tests {
                 "[ADT ] #2 n=40 folded",
                 "[ADT ] #3 9 noright audit",
                 "[ADT ] #3 prog=hostile",
-                "[ADT ] lost first=4 missing=7 holder=9 prog=hostile",
-                "[ADT ] lost first=11 missing=1 holder=6",
-                "[ADT ] lost first=12 missing=1 holder=6 prog=28672",
+                "[ADT ] lost first=4 missing=7 who=9",
+                "[ADT ] lost first=4 prog=hostile",
+                "[ADT ] lost first=11 missing=1 who=6",
+                "[ADT ] lost first=12 missing=1 who=6",
+                "[ADT ] lost first=12 prog=28672",
                 "[ADT ] #13 6 noright audit",
             ]
         );
@@ -1504,20 +1504,40 @@ mod tests {
                 "{lines:?}"
             );
             assert!(lines[lines.len() - 1].contains(" package="), "{lines:?}");
-            // A lost run's own name line.
+            // A lost run at the largest numbers in each of its forms: the kernel's own, a
+            // holder's, and a holder's program by number, table name or installed name, which
+            // is on the line after the run's.
+            for event in [
+                AuditEvent::lost(max, max),
+                AuditEvent::lost_by(max, max, HolderId(max), 0),
+                AuditEvent::lost_by(max, max, HolderId(max), 2),
+                AuditEvent::lost_by(max, max, HolderId(max), u16::MAX),
+            ] {
+                let mut reader = AuditDrain::resume(max, 0);
+                let lines = drain_into(&mut reader, &mut sink, vec![event]);
+                for line in &lines {
+                    assert!(
+                        line.len() <= AUDIT_LINE_MAX_BYTES && !line.ends_with('~'),
+                        "{line}"
+                    );
+                }
+            }
             let mut reader = AuditDrain::resume(max, 0);
             let lines = drain_into(
                 &mut reader,
                 &mut sink,
-                vec![AuditEvent::lost_by(max, 1, HolderId(9), u16::MAX)],
+                vec![AuditEvent::lost_by(max, max, HolderId(max), u16::MAX)],
             );
-            if named {
-                assert_eq!(
-                    lines[1],
-                    format!("[ADT ] lost first={max} prog={longest_name}")
-                );
-                assert!(lines[1].len() <= AUDIT_LINE_MAX_BYTES);
-            }
+            let name = if named {
+                longest_name.clone()
+            } else {
+                u16::MAX.to_string()
+            };
+            assert_eq!(
+                lines[0],
+                format!("[ADT ] lost first={max} missing={max} who={max}")
+            );
+            assert_eq!(lines[1], format!("[ADT ] lost first={max} prog={name}"));
         }
     }
 
@@ -1911,7 +1931,7 @@ mod tests {
                 format!("[ADT ] #{} 14 noright audit", at(1)),
                 format!("[ADT ] #{} n=5", at(1)),
                 format!("[ADT ] #{} prog=greeter", at(1)),
-                format!("[ADT ] lost first={} missing=3 holder=14", at(2)),
+                format!("[ADT ] lost first={} missing=3 who=14", at(2)),
                 format!("[ADT ] lost first={} prog=greeter", at(2)),
                 format!("[ADT ] #{} 15 noright audit", at(5)),
                 format!("[ADT ] #{} prog=32769", at(5)),

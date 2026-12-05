@@ -45,6 +45,7 @@ use clean_slate_graphics::abi::input::{
     INPUT_ABI_VERSION, INPUT_SUBOP_BIND_WAKE, INPUT_SUBOP_FIND_HANDLE, INPUT_SUBOP_READ_BATCH,
     READ_BATCH_MAX_RECORDS,
 };
+use clean_slate_graphics::ids::Serial;
 use clean_slate_graphics::limits::SCANOUT_BUFFER_COUNT;
 use clean_slate_graphics::mode::ModeList;
 use clean_slate_graphics::protocol::picker::PickMode;
@@ -170,7 +171,12 @@ impl PortServer for KernelPort {
         checked(raw).map(|_| ()).map_err(port_failure)
     }
 
-    fn begin_pick(&mut self, requester: u64, mode: PickMode) -> Result<u64, PortFailure> {
+    fn begin_pick(
+        &mut self,
+        requester: u64,
+        mode: PickMode,
+        serial: Serial,
+    ) -> Result<u64, PortFailure> {
         let mode = match mode {
             PickMode::Open => PICK_MODE_OPEN,
             PickMode::Save => PICK_MODE_SAVE,
@@ -181,7 +187,7 @@ impl PortServer for KernelPort {
             self.serve,
             requester,
             mode,
-            0,
+            u64::from(serial.0),
         );
         checked(raw).map_err(port_failure)
     }

@@ -1234,7 +1234,7 @@ fn compositor_diagnostics_track_window_lifecycle_and_return_rows_to_baseline() {
         assert_eq!(
             observe(&world, &mut tracker),
             [
-                format!("[WIN ] created x={} y={} windows=1", at.x, at.y),
+                format!("[WIN ] created x={} y={} windows=1 pid=7", at.x, at.y),
                 format!("[INPT] focus window x={} y={}", at.x, at.y),
                 String::from("[COMP] rows clients=2 surfaces=3 windows=1"),
             ]

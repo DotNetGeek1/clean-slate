@@ -13,8 +13,9 @@
 //! 1. **Authorisation**, before any argument: the caller is the registered, live server of a
 //!    `Graphics` port (the compositor), as for `PORT_OP_REPORT_PASTE`. Anyone else is refused
 //!    with `EACCES`, audited by the port layer, whatever the arguments.
-//! 2. **Arguments**: a nonzero 32-bit requester pid, a mode `is_pick_mode` accepts, `r8` and
-//!    `r9` zero; else `EINVAL`.
+//! 2. **Arguments**: a nonzero 32-bit requester pid, a mode `is_pick_mode` accepts, a nonzero
+//!    32-bit pick serial in `r8` (the compositor's session serial, which the picker's submit
+//!    must name), and `r9` zero; else `EINVAL`.
 //! 3. **Parties**: the picker is the live instance of the manifest row whose image is
 //!    `ServiceImage::FilePicker` (the kernel launched it; nothing it says makes it one); the
 //!    requester is another process; both have an open connection to the caller's port, made
@@ -36,6 +37,9 @@ use crate::sync::global_cell::GlobalCell;
 pub(crate) struct Session {
     /// Never reused within a boot, so a request of an ended session never matches a new one.
     pub id: u64,
+    /// The compositor's serial for this pick (`PORT_OP_PICK_BEGIN`'s `r8`): the picker's
+    /// `PickerBegin` quotes it, and only a submit naming it is this session's pick.
+    pub serial: u64,
     pub requester: HolderId,
     pub requester_generation: u64,
     pub picker: HolderId,
@@ -64,6 +68,9 @@ pub(crate) struct Claim {
 pub(crate) enum ClaimRefusal {
     /// No open session, a caller that is not its picker instance, or a pick already submitted.
     NotThePicker,
+    /// The picker's instance, but a pick of another session: its serial is not the open
+    /// session's (a pick answered for a session that has since ended, or was replaced).
+    StaleSession,
     /// An op the session's mode does not take: `LOOKUP` opens, `CREATE_FILE` saves.
     WrongOp,
 }
@@ -82,17 +89,20 @@ impl Sessions {
         }
     }
 
-    /// Opens a session, replacing any open one; returns its id.
+    /// Opens a session for the compositor's pick `serial`, replacing any open one; returns its
+    /// id.
     pub(crate) fn begin(
         &mut self,
         requester: (HolderId, u64),
         picker: (HolderId, u64),
         mode: u64,
+        serial: u64,
     ) -> u64 {
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
         self.open = Some(Session {
             id,
+            serial,
             requester: requester.0,
             requester_generation: requester.1,
             picker: picker.0,
@@ -116,14 +126,17 @@ impl Sessions {
         false
     }
 
-    /// The picker instance `(picker, generation)` submits `op`: allowed once per session, from
-    /// the session's own picker instance, in the session's mode. On success the session is
-    /// marked submitted (with no request yet: [`Self::attach`] names it).
+    /// The picker instance `(picker, generation)` submits `op` for pick `serial`: allowed once
+    /// per session, from the session's own picker instance, for the session's serial, in the
+    /// session's mode. On success the session is marked submitted (with no request yet:
+    /// [`Self::attach`] names it). A refused serial changes nothing: no submit or attempt of
+    /// the open session is used up by a pick that belongs to an earlier session.
     pub(crate) fn claim(
         &mut self,
         picker: HolderId,
         generation: u64,
         op: u64,
+        serial: u64,
     ) -> Result<Claim, ClaimRefusal> {
         let session = self
             .open
@@ -135,6 +148,9 @@ impl Sessions {
                     && session.attempts < PICK_ATTEMPTS_MAX
             })
             .ok_or(ClaimRefusal::NotThePicker)?;
+        if session.serial != serial {
+            return Err(ClaimRefusal::StaleSession);
+        }
         let wanted = match session.mode {
             PICK_MODE_OPEN => OBJECT_OP_LOOKUP,
             PICK_MODE_SAVE => OBJECT_OP_CREATE_FILE,
@@ -191,17 +207,26 @@ pub(crate) fn sessions() -> &'static mut Sessions {
     unsafe { &mut *SESSIONS.get() }
 }
 
-/// The checked arguments of `PORT_OP_PICK_BEGIN`: `rdx` requester pid, `r10` mode, `r8` and
-/// `r9` reserved zero.
+/// The checked arguments of `PORT_OP_PICK_BEGIN`: `rdx` requester pid, `r10` mode, `r8` the
+/// compositor's pick serial, `r9` reserved zero.
 pub(crate) fn decode_begin(
     requester: u64,
     mode: u64,
-    reserved: [u64; 2],
-) -> Result<(HolderId, u64), PortError> {
-    if reserved != [0, 0] || !is_pick_mode(mode) {
+    serial: u64,
+    reserved: u64,
+) -> Result<(HolderId, u64, u64), PortError> {
+    if reserved != 0 || !is_pick_mode(mode) {
         return Err(PortError::Invalid);
     }
-    Ok((pid(requester)?, mode))
+    Ok((pid(requester)?, mode, pick_serial(serial)?))
+}
+
+/// A pick serial, as the compositor numbers them: nonzero and 32 bits (its counter never
+/// yields 0). A submit's `r8` is checked the same way, so a zero there is malformed, not stale.
+pub(crate) fn pick_serial(raw: u64) -> Result<u64, PortError> {
+    (raw != 0 && u32::try_from(raw).is_ok())
+        .then_some(raw)
+        .ok_or(PortError::Invalid)
 }
 
 /// The checked argument of `PORT_OP_PICK_END`: `rdx` requester pid, `r10`, `r8` and `r9` zero.
@@ -284,7 +309,7 @@ pub(crate) fn begin(frame: &SyscallContext, holder: HolderId) -> Result<u64, Por
     serve_check(holder, frame.rsi, |core, table, caller| {
         authorize(core, table, caller, frame.rsi)
     })?;
-    let (requester, mode) = decode_begin(frame.rdx, frame.r10, [frame.r8, frame.r9])?;
+    let (requester, mode, serial) = decode_begin(frame.rdx, frame.r10, frame.r8, frame.r9)?;
     let picker = live_picker().ok_or(PortError::PeerClosed)?;
     let [requester_generation, picker_generation] =
         serve_check(holder, frame.rsi, |core, table, caller| {
@@ -302,6 +327,7 @@ pub(crate) fn begin(frame: &SyscallContext, holder: HolderId) -> Result<u64, Por
         (requester, requester_generation),
         (picker, picker_generation),
         mode,
+        serial,
     );
     Ok(picker.0)
 }
@@ -343,6 +369,8 @@ mod tests {
     const STRANGER: Caller = caller(5, 55);
     const GRAPHICS: ResourceRef = ResourceRef::graphics(0x5300, 1);
     const CONSOLE: ResourceRef = ResourceRef::console_port(0x5310, 1);
+    /// The compositor's serial for the session the tests open.
+    const SERIAL: u64 = 5;
     const PARAMS: PortParams = PortParams {
         event_depth: 4,
         request_depth: 4,
@@ -422,7 +450,7 @@ mod tests {
             picker: Caller,
         ) -> Result<[u64; 2], PortError> {
             authorize(&self.core, &self.table, who, serve)?;
-            let (requester, _) = decode_begin(requester, mode, [r8, r9])?;
+            let (requester, _, _) = decode_begin(requester, mode, r8, r9)?;
             parties(
                 &self.core,
                 &self.table,
@@ -442,7 +470,7 @@ mod tests {
             world.begin(
                 COMPOSITOR,
                 world.serve,
-                (APP.holder.0, PICK_MODE_OPEN, 0, 0),
+                (APP.holder.0, PICK_MODE_OPEN, SERIAL, 0),
                 PICKER
             ),
             Ok([APP.generation, PICKER.generation])
@@ -455,9 +483,9 @@ mod tests {
         let connect = world.grant(APP, GRAPHICS, Rights::GFX_CONNECT);
         let forged = world.grant(PICKER, GRAPHICS, Rights::GFX_SERVE);
         for args in [
-            (APP.holder.0, PICK_MODE_OPEN, 0, 0),
+            (APP.holder.0, PICK_MODE_OPEN, SERIAL, 0),
             (0, 9, 1, 1),
-            (u64::MAX, PICK_MODE_SAVE, 0, 0),
+            (u64::MAX, PICK_MODE_SAVE, SERIAL, 0),
         ] {
             assert_eq!(
                 world.begin(APP, connect, args, PICKER),
@@ -487,22 +515,23 @@ mod tests {
 
     #[test]
     fn malformed_begins_and_ends_are_invalid() {
-        for (requester, mode, r8, r9) in [
-            (2, 0, 0, 0),
-            (2, 3, 0, 0),
-            (0, PICK_MODE_OPEN, 0, 0),
-            (1 << 40, PICK_MODE_OPEN, 0, 0),
-            (2, PICK_MODE_OPEN, 1, 0),
-            (2, PICK_MODE_SAVE, 0, 1),
+        for (requester, mode, serial, r9) in [
+            (2, 0, SERIAL, 0),
+            (2, 3, SERIAL, 0),
+            (0, PICK_MODE_OPEN, SERIAL, 0),
+            (1 << 40, PICK_MODE_OPEN, SERIAL, 0),
+            (2, PICK_MODE_OPEN, 0, 0),
+            (2, PICK_MODE_OPEN, 1 << 32, 0),
+            (2, PICK_MODE_SAVE, SERIAL, 1),
         ] {
             assert_eq!(
-                decode_begin(requester, mode, [r8, r9]),
+                decode_begin(requester, mode, serial, r9),
                 Err(PortError::Invalid)
             );
         }
         assert_eq!(
-            decode_begin(2, PICK_MODE_SAVE, [0, 0]),
-            Ok((HolderId(2), PICK_MODE_SAVE))
+            decode_begin(2, PICK_MODE_SAVE, SERIAL, 0),
+            Ok((HolderId(2), PICK_MODE_SAVE, SERIAL))
         );
         assert_eq!(decode_end(2, [0, 0, 0]), Ok(HolderId(2)));
         assert_eq!(decode_end(0, [0, 0, 0]), Err(PortError::Invalid));
@@ -516,7 +545,7 @@ mod tests {
             world.begin(
                 COMPOSITOR,
                 world.serve,
-                (requester.holder.0, PICK_MODE_OPEN, 0, 0),
+                (requester.holder.0, PICK_MODE_OPEN, SERIAL, 0),
                 picker,
             )
         };
@@ -547,7 +576,7 @@ mod tests {
         let mut sessions = Sessions::new();
         let app = (APP.holder, APP.generation);
         let picker = (PICKER.holder, PICKER.generation);
-        let id = sessions.begin(app, picker, PICK_MODE_OPEN);
+        let id = sessions.begin(app, picker, PICK_MODE_OPEN, SERIAL);
         // Not the picker, an earlier picker instance, or the requester itself.
         for (who, generation) in [
             (APP.holder, APP.generation),
@@ -555,17 +584,22 @@ mod tests {
             (STRANGER.holder, STRANGER.generation),
         ] {
             assert_eq!(
-                sessions.claim(who, generation, OBJECT_OP_LOOKUP),
+                sessions.claim(who, generation, OBJECT_OP_LOOKUP, SERIAL),
                 Err(ClaimRefusal::NotThePicker)
             );
         }
         // An open session takes a lookup, never a create.
         assert_eq!(
-            sessions.claim(PICKER.holder, PICKER.generation, OBJECT_OP_CREATE_FILE),
+            sessions.claim(
+                PICKER.holder,
+                PICKER.generation,
+                OBJECT_OP_CREATE_FILE,
+                SERIAL
+            ),
             Err(ClaimRefusal::WrongOp)
         );
         let claim = sessions
-            .claim(PICKER.holder, PICKER.generation, OBJECT_OP_LOOKUP)
+            .claim(PICKER.holder, PICKER.generation, OBJECT_OP_LOOKUP, SERIAL)
             .unwrap();
         assert_eq!(
             claim,
@@ -576,7 +610,7 @@ mod tests {
         );
         // One pick in flight per session.
         assert_eq!(
-            sessions.claim(PICKER.holder, PICKER.generation, OBJECT_OP_LOOKUP),
+            sessions.claim(PICKER.holder, PICKER.generation, OBJECT_OP_LOOKUP, SERIAL),
             Err(ClaimRefusal::NotThePicker)
         );
         sessions.attach(id, 40);
@@ -596,21 +630,37 @@ mod tests {
             (APP.holder, APP.generation),
             (PICKER.holder, PICKER.generation),
             PICK_MODE_SAVE,
+            SERIAL,
         );
         assert!(sessions
-            .claim(PICKER.holder, PICKER.generation, OBJECT_OP_CREATE_FILE)
+            .claim(
+                PICKER.holder,
+                PICKER.generation,
+                OBJECT_OP_CREATE_FILE,
+                SERIAL
+            )
             .is_ok());
         sessions.attach(id, 7);
         // The name was taken: the storage service refused the create.
         sessions.release(id);
         assert!(sessions
-            .claim(PICKER.holder, PICKER.generation, OBJECT_OP_CREATE_FILE)
+            .claim(
+                PICKER.holder,
+                PICKER.generation,
+                OBJECT_OP_CREATE_FILE,
+                SERIAL
+            )
             .is_ok());
         assert!(!sessions.end(STRANGER.holder));
         assert!(sessions.end(APP.holder));
         assert_eq!(sessions.take(id, 7), None);
         assert_eq!(
-            sessions.claim(PICKER.holder, PICKER.generation, OBJECT_OP_CREATE_FILE),
+            sessions.claim(
+                PICKER.holder,
+                PICKER.generation,
+                OBJECT_OP_CREATE_FILE,
+                SERIAL
+            ),
             Err(ClaimRefusal::NotThePicker),
             "no session, no pick"
         );
@@ -623,15 +673,17 @@ mod tests {
             (APP.holder, APP.generation),
             (PICKER.holder, PICKER.generation),
             PICK_MODE_OPEN,
+            SERIAL,
         );
         sessions
-            .claim(PICKER.holder, PICKER.generation, OBJECT_OP_LOOKUP)
+            .claim(PICKER.holder, PICKER.generation, OBJECT_OP_LOOKUP, SERIAL)
             .unwrap();
         sessions.attach(first, 3);
         let second = sessions.begin(
             (STRANGER.holder, STRANGER.generation),
             (PICKER.holder, PICKER.generation),
             PICK_MODE_OPEN,
+            SERIAL + 1,
         );
         assert_ne!(first, second);
         assert_eq!(
@@ -642,6 +694,52 @@ mod tests {
         assert_eq!(sessions.open().unwrap().requester, STRANGER.holder);
     }
 
+    /// #615: a pick answered for a session that has ended cannot be granted into the next one,
+    /// even by the same picker instance, and its refused submits use none of the next
+    /// session's tries.
+    #[test]
+    fn a_pick_for_an_ended_session_grants_nothing_in_the_next_one() {
+        let mut sessions = Sessions::new();
+        let first = sessions.begin(
+            (APP.holder, APP.generation),
+            (PICKER.holder, PICKER.generation),
+            PICK_MODE_OPEN,
+            SERIAL,
+        );
+        assert!(sessions.end(APP.holder));
+        let second = sessions.begin(
+            (STRANGER.holder, STRANGER.generation),
+            (PICKER.holder, PICKER.generation),
+            PICK_MODE_OPEN,
+            SERIAL + 1,
+        );
+        assert_ne!(first, second);
+        for _ in 0..(2 * PICK_ATTEMPTS_MAX as usize) {
+            assert_eq!(
+                sessions.claim(PICKER.holder, PICKER.generation, OBJECT_OP_LOOKUP, SERIAL),
+                Err(ClaimRefusal::StaleSession)
+            );
+        }
+        let open = sessions.open().unwrap();
+        assert_eq!(
+            (open.id, open.serial, open.attempts, open.submitted),
+            (second, SERIAL + 1, 0, None),
+            "the stale submits changed nothing of the open session"
+        );
+        // The open session still takes its own pick, once.
+        let claim = sessions
+            .claim(
+                PICKER.holder,
+                PICKER.generation,
+                OBJECT_OP_LOOKUP,
+                SERIAL + 1,
+            )
+            .unwrap();
+        assert_eq!(claim.session, second);
+        sessions.attach(second, 11);
+        assert!(sessions.take(second, 11).is_some());
+    }
+
     /// #458 L-3: a session takes a bounded number of picks, refused ones included.
     #[test]
     fn a_session_takes_a_bounded_number_of_tries() {
@@ -650,15 +748,26 @@ mod tests {
             (APP.holder, APP.generation),
             (PICKER.holder, PICKER.generation),
             PICK_MODE_SAVE,
+            SERIAL,
         );
         for _ in 0..PICK_ATTEMPTS_MAX {
             assert!(sessions
-                .claim(PICKER.holder, PICKER.generation, OBJECT_OP_CREATE_FILE)
+                .claim(
+                    PICKER.holder,
+                    PICKER.generation,
+                    OBJECT_OP_CREATE_FILE,
+                    SERIAL
+                )
                 .is_ok());
             sessions.release(id);
         }
         assert_eq!(
-            sessions.claim(PICKER.holder, PICKER.generation, OBJECT_OP_CREATE_FILE),
+            sessions.claim(
+                PICKER.holder,
+                PICKER.generation,
+                OBJECT_OP_CREATE_FILE,
+                SERIAL
+            ),
             Err(ClaimRefusal::NotThePicker)
         );
     }

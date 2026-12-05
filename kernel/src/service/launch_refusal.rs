@@ -235,14 +235,14 @@ pub(crate) struct Receipt {
     pub(crate) refusal: Option<AuditEvent>,
 }
 
-/// #600: the record of `pid`'s `LIST` or `START` on a connection without `LAUNCH_START`: a
+/// #600, #628: the record of `pid`'s launcher request on a connection without `right`: a
 /// refused use of its launcher capability for want of that right.
-fn start_right_record(pid: u64) -> AuditEvent {
+fn missing_right_record(pid: u64, right: Rights) -> AuditEvent {
     AuditEvent::new(
         AuditKind::Authorize,
         HolderId(pid),
         ResourceRef::launcher_port(),
-        Rights::LAUNCH_START,
+        right,
     )
     .with_result(Err(CapabilityError::MissingRight))
 }
@@ -253,7 +253,9 @@ fn start_right_record(pid: u64) -> AuditEvent {
 /// 1. (#600) A `LIST` or `START` on a connection whose capability lacks `LAUNCH_START` (the
 ///    rights the envelope carries) is refused whatever it names:
 ///    `LauncherRequest::refused_without_start_right`.
-/// 2. A `START` or `START_WITH` of a row that is not listed, from anyone but the live
+/// 2. (#628) A `SYSTEM_STOP` on a connection whose capability lacks `LAUNCH_POWER` is refused:
+///    `LauncherRequest::refused_without_power_right`.
+/// 3. A `START` or `START_WITH` of a row that is not listed, from anyone but the live
 ///    starter: `refused_not_listed` on the stamp init gets.
 ///
 /// Every request gets the same lookups whatever it asks for: its name (empty when it has none)
@@ -270,9 +272,16 @@ pub(crate) fn judge(record: &PortRecvRecord, facts: &Facts) -> Receipt {
     );
     let lacks_start =
         request.is_ok_and(|request| request.refused_without_start_right(record.envelope.rights));
+    let lacks_power =
+        request.is_ok_and(|request| request.refused_without_power_right(record.envelope.rights));
     let not_listed = name.is_some() & refused_not_listed(row, from_starter);
+    // At most one rule applies to a request: the start right to `LIST` and `START`, the power
+    // right to `SYSTEM_STOP`, and not-listed only to a name, which only `START` and `START_WITH`
+    // carry. So the chain below picks the only record there can be.
     let refusal = if lacks_start {
-        Some(start_right_record(pid))
+        Some(missing_right_record(pid, Rights::LAUNCH_START))
+    } else if lacks_power {
+        Some(missing_right_record(pid, Rights::LAUNCH_POWER))
     } else {
         row.filter(|_| not_listed)
             .map(|row| refusal_record(pid, row, PolicyRefusal::NotListed))
@@ -461,8 +470,9 @@ mod tests {
 
     /// #596: the stamp says whether the requester is the live serial shell, on every request;
     /// a refusal is recorded exactly for a start of the unlisted row without the stamp, by the
-    /// rule init answers by (`refused_not_listed` on the stamp). Nothing else is recorded: a
-    /// listed row, a name no row has, a `LIST` or a `SYSTEM_STOP`.
+    /// rule init answers by (`refused_not_listed` on the stamp). A `SYSTEM_STOP` without
+    /// `LAUNCH_POWER` is recorded too (#628, checked in the loop). Nothing else is recorded: a
+    /// listed row, a name no row has, a `LIST` with the start right.
     #[test]
     fn the_stamp_and_the_record_follow_the_one_rule_init_answers_by() {
         let frames = [
@@ -487,6 +497,23 @@ mod tests {
                         "{frame:?} {from:?} {starter:?}"
                     );
                     assert_eq!(receipt.stamp & !LAUNCHER_FROM_UNLISTED_STARTER, 0);
+                    if matches!(
+                        LauncherRequest::decode(&frame),
+                        Ok(LauncherRequest::SystemStop(_))
+                    ) {
+                        // #628: `request` grants the start right, not `LAUNCH_POWER`, so a
+                        // SYSTEM_STOP is refused for want of the power right, whoever sends it.
+                        let event = receipt
+                            .refusal
+                            .expect("a SYSTEM_STOP without LAUNCH_POWER is recorded");
+                        assert_eq!(event.actor, from.holder);
+                        assert_eq!(event.requested, Rights::LAUNCH_POWER);
+                        assert_eq!(
+                            event.outcome,
+                            AuditOutcome::from_result(Err(CapabilityError::MissingRight))
+                        );
+                        continue;
+                    }
                     // Init's rule, on the stamp it gets.
                     let refused = start_name(&frame).is_some_and(|name| {
                         refused_not_listed(
@@ -550,13 +577,16 @@ mod tests {
             judge(&narrow(start_with("documents")), &facts).refusal,
             None
         );
+        // This connection lacks `LAUNCH_POWER` too, so a `SYSTEM_STOP` is recorded for that
+        // right, not the start right (#628).
         assert_eq!(
             judge(
                 &narrow(LauncherRequest::SystemStop(StopAction::Stay).encode()),
                 &facts
             )
-            .refusal,
-            None
+            .refusal
+            .map(|event| event.requested),
+            Some(Rights::LAUNCH_POWER)
         );
         // A `START_WITH` of the unlisted row is still not listed, on a narrow connection too.
         let event = judge(&narrow(start_with("hostile-window")), &facts)
@@ -570,6 +600,35 @@ mod tests {
         for frame in [LauncherRequest::List.encode(), start("playground")] {
             assert_eq!(judge(&request(1, SHELL, frame), &facts).refusal, None);
         }
+    }
+
+    /// #628: a `SYSTEM_STOP` on a connection without `LAUNCH_POWER` is recorded as a refused
+    /// use of the launcher capability for want of that right, charged to the requester; with
+    /// the right, nothing is. The same predicate is init's.
+    #[test]
+    fn a_system_stop_without_the_power_right_is_recorded_and_with_it_is_not() {
+        let stop = LauncherRequest::SystemStop(StopAction::PowerOff).encode();
+        let facts = facts(Some(SERIAL_SHELL.holder.0));
+        let narrow = request(1, SHELL, stop);
+        assert!(LauncherRequest::decode(&stop)
+            .unwrap()
+            .refused_without_power_right(narrow.envelope.rights));
+        let event = judge(&narrow, &facts)
+            .refusal
+            .expect("the refusal is recorded");
+        assert_eq!(event.kind, AuditKind::Authorize);
+        assert_eq!(event.actor, SHELL.holder);
+        assert_eq!(event.charged_holder(), SHELL.holder);
+        assert_eq!(event.class, ResourceClass::Launcher);
+        assert_eq!(event.resource_id, ResourceRef::launcher_port().id);
+        assert_eq!(event.requested, Rights::LAUNCH_POWER);
+        assert_eq!(
+            event.outcome,
+            AuditOutcome::from_result(Err(CapabilityError::MissingRight))
+        );
+        let mut powered = request(2, SHELL, stop);
+        powered.envelope.rights = Rights::LAUNCH_CONNECT.union(Rights::LAUNCH_POWER).bits();
+        assert_eq!(judge(&powered, &facts).refusal, None);
     }
 
     /// A client looping on `LIST` without the start right holds one summarised record.

@@ -811,6 +811,13 @@ impl ServiceLifecycleController {
         self.find_service(service).is_some()
     }
 
+    /// `service`'s lifecycle state as the kernel records it, `None` if init did not declare it
+    /// (#619: the boot settle gate reads every at-boot row).
+    #[cfg(feature = "system-test-hooks")]
+    pub(crate) fn service_state(&self, service: ServiceId) -> Option<ServiceLifecycleState> {
+        self.find_service(service).map(|record| record.state)
+    }
+
     fn find_service(&self, service: ServiceId) -> Option<&ServiceRecord> {
         self.services
             .iter()

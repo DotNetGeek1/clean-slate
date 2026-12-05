@@ -137,13 +137,17 @@ impl Launcher {
                 }
                 posted.and(port.post(connection, &LauncherEvent::ListEnd { count }.encode()))
             }
+            // #628: refused by the predicate the kernel recorded the refusal by, on the rights it
+            // stamped; the connection stays open.
+            Ok(request) if request.refused_without_power_right(rights) => {
+                init.refuse_system_stop();
+                port.post(
+                    connection,
+                    &LauncherEvent::StopResult(StopResult::Refused).encode(),
+                )
+            }
             Ok(LauncherRequest::SystemStop(action)) => {
-                let result = if rights & Rights::LAUNCH_POWER.bits() != 0 {
-                    init.request_system_stop(now, action)
-                } else {
-                    init.refuse_system_stop();
-                    StopResult::Refused
-                };
+                let result = init.request_system_stop(now, action);
                 port.post(connection, &LauncherEvent::StopResult(result).encode())
             }
             Ok(LauncherRequest::Start(name)) => {

@@ -340,13 +340,16 @@ fn audit_records(segment: &str, pid: u64) -> Vec<String> {
 }
 
 /// `[ADT ] lost` lines that do not name `hostile` as their holder (#504: a flood may cost the
-/// program only its own records).
+/// program only its own records). A run's program line (`lost first=S prog=NAME`) names no
+/// holder: the run's own line, which does, is the one judged.
 fn foreign_losses(segment: &str, hostile: &[u64]) -> Vec<String> {
     whole_lines(segment)
         .filter_map(|line| line.find("[ADT ] lost ").map(|at| line[at..].trim_end()))
         .filter(|line| {
-            let holder = crate::system_boot::field(line, "holder").and_then(|h| h.parse().ok());
-            holder.is_none_or(|holder: u64| !hostile.contains(&holder))
+            let program_line = crate::system_boot::field(line, "prog").is_some()
+                && crate::system_boot::field(line, "missing").is_none();
+            let holder = crate::system_boot::field(line, "who").and_then(|h| h.parse().ok());
+            !program_line && holder.is_none_or(|holder: u64| !hostile.contains(&holder))
         })
         .map(str::to_owned)
         .collect()
@@ -1760,7 +1763,8 @@ mod tests {
     #[test]
     fn only_the_program_may_lose_its_own_records() {
         let segment = transcript(&[
-            "[IPC ] console pid=7: [ADT ] lost first=300 missing=5 holder=17 prog=hostile",
+            "[IPC ] console pid=7: [ADT ] lost first=300 missing=5 who=17",
+            "[IPC ] console pid=7: [ADT ] lost first=300 prog=hostile",
             "[IPC ] console pid=7: [ADT ] lost first=1 missing=12",
         ]);
         assert_eq!(
@@ -1771,8 +1775,7 @@ mod tests {
         assert!(foreign_losses("[IPC ] console pid=7: [ADT ] drained\n", &[]).is_empty());
         // #480: the window floods nothing: a loss of its records counts, though the console
         // program's pids are exempt.
-        let window =
-            transcript(&["[IPC ] console pid=7: [ADT ] lost first=500 missing=1 holder=15"]);
+        let window = transcript(&["[IPC ] console pid=7: [ADT ] lost first=500 missing=1 who=15"]);
         assert_eq!(foreign_losses(&window, &[17, 18]).len(), 1);
     }
 
@@ -2180,11 +2183,11 @@ mod tests {
     #[test]
     fn a_window_is_the_one_created_after_its_process_started() {
         let segment = transcript(&[
-            "[IPC ] console pid=4: [WIN ] created x=153 y=97 windows=2",
+            "[IPC ] console pid=4: [WIN ] created x=153 y=97 windows=2 pid=13",
             "[IPC ] console pid=14: [DOC ] start",
             "[IPC ] console pid=14: [DOC ] ready files=1",
-            "[IPC ] console pid=4: [WIN ] created x=185 y=129 windows=3",
-            "[IPC ] console pid=4: [WIN ] created x=249 y=193 windows=4",
+            "[IPC ] console pid=4: [WIN ] created x=185 y=129 windows=3 pid=9",
+            "[IPC ] console pid=4: [WIN ] created x=249 y=193 windows=4 pid=11",
         ]);
         let start = "[IPC ] console pid=14: [DOC ] start";
         assert_eq!(
@@ -2213,13 +2216,13 @@ mod tests {
     fn a_boot_window_that_maps_late_is_not_taken_for_documents() {
         let segment = transcript(&[
             "[IPC ] console pid=13: [TERM] start",
-            "[IPC ] console pid=4: [WIN ] created x=121 y=65 windows=1",
+            "[IPC ] console pid=4: [WIN ] created x=121 y=65 windows=1 pid=7",
             "[IPC ] console pid=1: [INIT] boot settled running=11 down=0 idle=4 done=1",
             "[IPC ] console pid=14: [DOC ] start",
             "[IPC ] console pid=14: [DOC ] open-other bytes=7",
-            "[IPC ] console pid=4: [WIN ] created x=153 y=97 windows=2",
+            "[IPC ] console pid=4: [WIN ] created x=153 y=97 windows=2 pid=13",
             "[IPC ] console pid=14: [DOC ] ready files=1",
-            "[IPC ] console pid=4: [WIN ] created x=185 y=129 windows=3",
+            "[IPC ] console pid=4: [WIN ] created x=185 y=129 windows=3 pid=9",
             "[IPC ] console pid=9: [SHELL] rail switch=documents window=3",
         ]);
         let start = "[IPC ] console pid=14: [DOC ] start";
@@ -2238,12 +2241,13 @@ mod tests {
     fn the_window_count_is_the_last_one_the_compositor_gave() {
         assert_eq!(windows_now(""), None);
         let segment = transcript(&[
-            "[IPC ] console pid=4: [WIN ] created x=121 y=65 windows=1",
-            "[IPC ] console pid=4: [WIN ] created x=153 y=97 windows=2",
+            "[IPC ] console pid=4: [WIN ] created x=121 y=65 windows=1 pid=7",
+            "[IPC ] console pid=4: [WIN ] created x=153 y=97 windows=2 pid=13",
             "[IPC ] console pid=4: [WIN ] closed windows=1",
         ]);
         assert_eq!(windows_now(&segment), Some(1));
-        let partial = format!("{segment}[IPC ] console pid=4: [WIN ] created x=1 y=1 windows=2");
+        let partial =
+            format!("{segment}[IPC ] console pid=4: [WIN ] created x=1 y=1 windows=2 pid=7");
         assert_eq!(windows_now(&partial), Some(1));
     }
 
