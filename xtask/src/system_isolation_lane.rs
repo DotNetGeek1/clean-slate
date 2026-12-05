@@ -56,7 +56,10 @@
 //!    `ledger 0x5400:2 refused` (the program's app, `nsh > hostile`) must list a capability
 //!    refusal on the network, ledger, launcher and persistent-object classes; after it the
 //!    lane reads the list again, and no `[ADT ] lost` line of the run may name another holder
-//!    (#504).
+//!    (#504). Before that read, #628: `shutdown` in the serial shell, whose row's launcher
+//!    grant lacks `LAUNCH_POWER`, must be refused (`nsh: shutdown: not permitted …`, status 1,
+//!    `[INIT] system stop refused …`, no stop begun), and the audit service must print the
+//!    kernel's record of it charged to the shell (`[ADT ] #S <shell> noright launch`).
 //! 2. **Reboot**: QEMU is stopped without warning (a power cut: the serial shell's row has no
 //!    power grant, and the default image has no test hook to click Shutdown with), and the
 //!    same disk boots again. The audit service opens its ledger, and `ledger 0x5400:2 refused`
@@ -96,8 +99,8 @@ use crate::system_desktop_faults::Session;
 use crate::system_monitor_lane::{DOCUMENTS, DOCUMENTS_NAME, DOCUMENTS_SLOT};
 use crate::system_tablet_lane::tablet_value;
 use crate::system_terminal_lane::{
-    check_audit, config, launched_pid, switched, wait_boot_windows, whole_lines,
-    window_created_after, DESKTOP_BOOT_WINDOWS,
+    check_audit, config, launched_pid, launched_window, switched, wait_boot_windows, whole_lines,
+    window_of_pid_after,
 };
 use crate::{workspace_root, XtaskError};
 
@@ -1136,7 +1139,7 @@ fn window_steps(session: &mut Session, shell: u64) -> Result<u64, XtaskError> {
         return session.fail(format!("the rail has no slot {DOCUMENTS_SLOT}"));
     };
     // The serial shell starts Documents at once, unlike a rail click: wait for the desktop's
-    // own windows first, so Documents' window is the next one and opens over none mapped later.
+    // own windows first, so Documents' window opens over none mapped later.
     wait_boot_windows(session, "ISO ")?;
     session.mark();
     let opened_at = session.offset();
@@ -1145,7 +1148,7 @@ fn window_steps(session: &mut Session, shell: u64) -> Result<u64, XtaskError> {
         session.wait("documents", STEP_TIMEOUT, &mut |segment| {
             let (pid, handed, matched) = check_handed_documents(segment, shell)?;
             let started = format!("[IPC ] console pid={pid}: [DOC ] start");
-            let origin = window_created_after(segment, &started, DESKTOP_BOOT_WINDOWS)
+            let origin = window_of_pid_after(segment, &started, pid)
                 .ok_or_else(|| format!("no [WIN ] created line of Documents after {started:?}"))?;
             for line in matched {
                 println!("\n[ISO ] matched {line}");
@@ -1196,10 +1199,8 @@ fn window_steps(session: &mut Session, shell: u64) -> Result<u64, XtaskError> {
     let started_at = session.offset();
     let (window, origin) = session.wait("hostile window", STEP_TIMEOUT, &mut |segment| {
         let pid = launched_pid(segment, WINDOW_ROW)?;
-        let launched = format!("[SVC ] launch service={WINDOW_ROW} pid={pid} ");
-        // The desktop's boot windows and Documents' are up.
-        let origin = window_created_after(segment, &launched, DESKTOP_BOOT_WINDOWS + 1)
-            .ok_or_else(|| format!("no [WIN ] created line after {launched:?}"))?;
+        let origin = launched_window(segment, WINDOW_ROW, pid)
+            .ok_or_else(|| format!("no [WIN ] created line of {WINDOW_NAME} pid={pid}"))?;
         Ok((pid, origin))
     })?;
     let authority = session.wait("authority", STEP_TIMEOUT, &mut |segment| {
@@ -1411,6 +1412,57 @@ fn handed_record(segment: &str, pid: u64, object: u64) -> Result<String, String>
         .ok_or_else(|| format!("no {want:?}: {records:?}"))
 }
 
+/// What the serial shell says when init refuses its `shutdown` (#375): its row's launcher
+/// grant carries the start right and not `LAUNCH_POWER`.
+const SHUTDOWN_REFUSED: &str = "nsh: shutdown: not permitted (this shell has no power grant)";
+/// Init's line for a `SYSTEM_STOP` from a client without `LAUNCH_POWER`.
+const STOP_REFUSED: &str = "[INIT] system stop refused: the client does not hold launch_power";
+
+/// #628: `shutdown; echo rc-$?` typed into the serial shell `shell`, in `segment` (the output
+/// since it was typed). The shell says it is not permitted and its status is 1, init refuses
+/// the stop and begins none, and the audit service prints the kernel's record of the refusal:
+/// a refused use of the shell's launcher capability for want of the power right, charged to
+/// the shell (`<shell> noright launch`). Returns the lines matched.
+fn check_stop_refused(segment: &str, shell: u64) -> Result<Vec<String>, String> {
+    if let Some(begun) = line_with(segment, "[INIT] system stop requested") {
+        return Err(format!(
+            "FINDING (#628): init began a system stop for the serial shell: {begun:?}"
+        ));
+    }
+    let said = guest_lines(segment, shell);
+    let answer = said
+        .iter()
+        .find(|line| **line == SHUTDOWN_REFUSED)
+        .ok_or_else(|| format!("the shell pid={shell} has not said {SHUTDOWN_REFUSED:?}"))?;
+    let status = check_answer(segment, shell, 1)?;
+    let init = line_with(segment, STOP_REFUSED).ok_or_else(|| format!("no {STOP_REFUSED:?}"))?;
+    let want = format!(" {shell} noright launch");
+    let record = holder_records(segment, shell)
+        .into_iter()
+        .find(|record| record.ends_with(&want))
+        .ok_or_else(|| {
+            format!(
+                "the audit service has printed no record ending {want:?} of the shell pid={shell}"
+            )
+        })?;
+    Ok(vec![(*answer).to_owned(), status, init.to_owned(), record])
+}
+
+/// #628: the serial shell asks init to power the machine off and is refused, and the refusal
+/// is audited. The shell's row holds no power grant, so nothing stops.
+fn refused_stop(session: &mut Session, shell: u64) -> Result<(), XtaskError> {
+    println!("\n[ISO ] step: shutdown in the serial shell, which holds no power grant (#628)");
+    session.mark();
+    session.type_serial(b"shutdown; echo rc-$?\r")?;
+    let matched = session.wait("refused stop", STEP_TIMEOUT, &mut |segment| {
+        check_stop_refused(segment, shell)
+    })?;
+    for line in matched {
+        println!("\n[ISO ] matched {line}");
+    }
+    Ok(())
+}
+
 fn boot(
     disk: &std::path::Path,
     peer: &M7FixturePeer,
@@ -1524,6 +1576,7 @@ fn attempts(disk: &std::path::Path, peer: &M7FixturePeer) -> Result<Vec<String>,
             }
         }
     }
+    refused_stop(&mut session, shell)?;
 
     let transcript = session.transcript();
     let losses = foreign_losses(&transcript, &hostile);
@@ -2179,61 +2232,109 @@ mod tests {
     }
 
     /// The CI failure on PR #583: the terminal's window mapped after the lane's mark, so the
-    /// last window created was the terminal's, not Documents'.
+    /// last window created was the terminal's, not Documents'. #613: Documents' is the one the
+    /// compositor names by Documents' pid, whichever came first.
     #[test]
-    fn a_window_is_the_one_created_after_its_process_started() {
+    fn a_window_is_the_one_its_process_owns() {
         let segment = transcript(&[
-            "[IPC ] console pid=4: [WIN ] created x=153 y=97 windows=2 pid=13",
+            "[IPC ] console pid=4: [WIN ] created x=153 y=97 windows=2 pid=14",
             "[IPC ] console pid=14: [DOC ] start",
             "[IPC ] console pid=14: [DOC ] ready files=1",
-            "[IPC ] console pid=4: [WIN ] created x=185 y=129 windows=3 pid=9",
-            "[IPC ] console pid=4: [WIN ] created x=249 y=193 windows=4 pid=11",
+            "[IPC ] console pid=4: [WIN ] created x=185 y=129 windows=3 pid=11",
+            "[IPC ] console pid=4: [WIN ] created x=249 y=193 windows=4 pid=14",
         ]);
         let start = "[IPC ] console pid=14: [DOC ] start";
         assert_eq!(
-            window_created_after(&segment, start, DESKTOP_BOOT_WINDOWS),
-            Some(Point { x: 185, y: 129 })
+            window_of_pid_after(&segment, start, 14),
+            Some(Point { x: 249, y: 193 })
         );
         // Before Documents' window maps there is none to click.
         let early = &segment[..segment
-            .find("[IPC ] console pid=4: [WIN ] created x=185")
+            .find("[IPC ] console pid=4: [WIN ] created x=249")
             .unwrap()];
-        assert_eq!(
-            window_created_after(early, start, DESKTOP_BOOT_WINDOWS),
-            None
-        );
-        assert_eq!(
-            window_created_after(&segment, "pid=99", DESKTOP_BOOT_WINDOWS),
-            None
-        );
+        assert_eq!(window_of_pid_after(early, start, 14), None);
+        assert_eq!(window_of_pid_after(&segment, "pid=99", 14), None);
     }
 
     /// The CI failure on PR #591 (run 47385796117): the playground's boot window mapped after
     /// Documents started and before Documents' own window, so the first window created after
-    /// `[DOC ] start` was the playground's (windows=2) and the lane clicked Documents' row at
-    /// the playground's origin. Only a window past the boot windows is Documents'.
+    /// `[DOC ] start` was the playground's and the lane clicked Documents' row at the
+    /// playground's origin. Only the window named by Documents' pid is Documents'.
     #[test]
     fn a_boot_window_that_maps_late_is_not_taken_for_documents() {
         let segment = transcript(&[
             "[IPC ] console pid=13: [TERM] start",
-            "[IPC ] console pid=4: [WIN ] created x=121 y=65 windows=1 pid=7",
+            "[IPC ] console pid=4: [WIN ] created x=121 y=65 windows=1 pid=13",
             "[IPC ] console pid=1: [INIT] boot settled running=11 down=0 idle=4 done=1",
             "[IPC ] console pid=14: [DOC ] start",
             "[IPC ] console pid=14: [DOC ] open-other bytes=7",
-            "[IPC ] console pid=4: [WIN ] created x=153 y=97 windows=2 pid=13",
+            "[IPC ] console pid=4: [WIN ] created x=153 y=97 windows=2 pid=7",
             "[IPC ] console pid=14: [DOC ] ready files=1",
-            "[IPC ] console pid=4: [WIN ] created x=185 y=129 windows=3 pid=9",
+            "[IPC ] console pid=4: [WIN ] created x=185 y=129 windows=3 pid=14",
             "[IPC ] console pid=9: [SHELL] rail switch=documents window=3",
         ]);
         let start = "[IPC ] console pid=14: [DOC ] start";
         assert_eq!(
-            window_created_after(&segment, start, DESKTOP_BOOT_WINDOWS),
+            window_of_pid_after(&segment, start, 14),
             Some(Point { x: 185, y: 129 })
         );
         // At boot settled only the terminal's window was up: the lane must wait.
         let settled = &segment[..segment.find("[IPC ] console pid=14").unwrap()];
         assert_eq!(windows_now(settled), Some(1));
         assert_eq!(windows_now(&segment), Some(3));
+    }
+
+    /// #628: the serial shell's refused `shutdown` needs its answer, its status, init's line
+    /// and the audit record charged to the shell; a stop begun is a finding.
+    #[test]
+    fn a_refused_stop_needs_the_shell_s_answer_init_s_line_and_the_record() {
+        let shell = SHELL.to_string();
+        let lines = [
+            format!("[CON ] pid={SHELL}: {SHUTDOWN_REFUSED}"),
+            format!("[IPC ] console pid=1: {STOP_REFUSED}"),
+            format!("[CON ] pid={SHELL}: rc-1"),
+            format!("[IPC ] console pid=7: [ADT ] #301 {shell} noright launch"),
+        ];
+        let all: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let segment = transcript(&all);
+        assert_eq!(
+            check_stop_refused(&segment, SHELL),
+            Ok(vec![
+                SHUTDOWN_REFUSED.to_owned(),
+                "rc-1".to_owned(),
+                format!("[IPC ] console pid=1: {STOP_REFUSED}"),
+                format!("[ADT ] #301 {shell} noright launch"),
+            ])
+        );
+        // Each line is needed: the record above all, which is what #628 adds.
+        for missing in 0..all.len() {
+            let mut fewer = all.clone();
+            fewer.remove(missing);
+            assert!(
+                check_stop_refused(&transcript(&fewer), SHELL).is_err(),
+                "{missing}"
+            );
+        }
+        // Another holder's record, another class, or a record still arriving is not it.
+        for record in [
+            "[IPC ] console pid=7: [ADT ] #301 9 noright launch",
+            &format!("[IPC ] console pid=7: [ADT ] #301 {shell} noright ledger"),
+        ] {
+            let other = segment.replace(all[3], record);
+            assert!(check_stop_refused(&other, SHELL).is_err(), "{record}");
+        }
+        let partial = segment.trim_end_matches('\n');
+        assert!(check_stop_refused(partial, SHELL).is_err());
+        // The shell's status must be 1.
+        let zero = segment.replace("rc-1", "rc-0");
+        assert!(check_stop_refused(&zero, SHELL).is_err());
+        // A stop begun fails the step whatever else was said.
+        let begun = format!(
+            "{segment}[IPC ] console pid=1: [INIT] system stop requested action=power-off services=11\n"
+        );
+        assert!(check_stop_refused(&begun, SHELL)
+            .unwrap_err()
+            .contains("FINDING (#628)"));
     }
 
     /// The count is the compositor's last word, a close included; partial lines do not count.

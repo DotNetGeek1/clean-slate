@@ -665,41 +665,13 @@ pub(crate) fn whole_lines(segment: &str) -> impl Iterator<Item = &str> {
 /// `q1-bare`, whose one boot window is the playground's).
 pub(crate) const DESKTOP_BOOT_WINDOWS: u64 = 2;
 
-/// Where the compositor put the window of the process that the line containing `after` names:
-/// the first `[WIN ] created x= y= windows=N` after that line (whole lines only) with `N` above
-/// `existing`, the windows already there before the process could create one. Neither the
-/// first window created after the line nor the last one is enough: a window another app
-/// creates late (the terminal's or the playground's, on a slow guest) can map in between, and
-/// its origin is not the process's. Its count is `existing` or less, since the lane waited for
-/// it ([`wait_boot_windows`]) before starting the process. A window that closes in between
-/// lowers the count, so `existing` leaves it out: a terminal restarted after its fault counts
-/// the windows other than its old one.
-pub(crate) fn window_created_after(segment: &str, after: &str, existing: u64) -> Option<Point> {
-    let at = segment.find(after)?;
-    whole_lines(&segment[at..])
-        .filter_map(|line| line.find("[WIN ] created ").map(|at| &line[at..]))
-        .find_map(|line| {
-            if number(line, "windows").ok()? <= existing {
-                return None;
-            }
-            Some(Point {
-                x: number(line, "x").ok()? as i32,
-                y: number(line, "y").ok()? as i32,
-            })
-        })
-}
-
-/// [`window_created_after`] the launch line of `service`'s instance `pid`.
-pub(crate) fn launched_window(
-    segment: &str,
-    service: u32,
-    pid: u64,
-    existing: u64,
-) -> Option<Point> {
-    window_created_after(
+/// The window of `service`'s instance `pid`, from its launch line on ([`window_of_pid_after`]):
+/// whatever other windows map meanwhile, the compositor names this one by its owner's pid.
+pub(crate) fn launched_window(segment: &str, service: u32, pid: u64) -> Option<Point> {
+    window_of_pid_after(
         segment,
         &format!("[SVC ] launch service={service} pid={pid} "),
-        existing,
+        pid,
     )
 }
 
@@ -773,11 +745,7 @@ pub(crate) fn window_of_pid_after(segment: &str, after: &str, pid: u64) -> Optio
 /// The window of the terminal instance `terminal_pid`, from its launch line on: the boot
 /// terminal's, or the one relaunched after a fault.
 fn terminal_window(segment: &str, terminal_pid: u64) -> Option<Point> {
-    window_of_pid_after(
-        segment,
-        &format!("[SVC ] launch service={TERMINAL} pid={terminal_pid} "),
-        terminal_pid,
-    )
+    launched_window(segment, TERMINAL, terminal_pid)
 }
 
 /// `[SVC ] launch` lines per row, as [`LAUNCHES`] wants them, and the one terminal exit.

@@ -75,7 +75,7 @@ use crate::system_isolation_lane::{
 use crate::system_monitor_lane::{check_documents, DOCUMENTS, DOCUMENTS_NAME, DOCUMENTS_SLOT};
 use crate::system_terminal_lane::{
     check_audit, config, key_actions, launched_pid, switched, text_keys, wait_boot_windows,
-    window_created_after, DESKTOP_BOOT_WINDOWS,
+    window_of_pid_after,
 };
 use crate::system_text_lane::{check_probes, Probe};
 use crate::{workspace_root, xtask_artifact_root, XtaskError};
@@ -704,7 +704,7 @@ fn wait_matched(
 fn copy(lane: &mut Lane) -> Result<(u64, Point), XtaskError> {
     println!("\n[SHR ] step: Documents from the rail");
     // Init settles before the desktop's own windows map: wait for them, so Documents' window
-    // is the next one and opens over none mapped later.
+    // opens over none mapped later.
     wait_boot_windows(&mut lane.session, "SHR ")?;
     lane.session.mark();
     lane.rail("rail documents", DOCUMENTS_SLOT)?;
@@ -713,7 +713,7 @@ fn copy(lane: &mut Lane) -> Result<(u64, Point), XtaskError> {
         .wait("documents", STEP_TIMEOUT, &mut |segment| {
             let pid = check_documents_started(segment)?;
             let started = format!("[IPC ] console pid={pid}: [DOC ] start");
-            let origin = window_created_after(segment, &started, DESKTOP_BOOT_WINDOWS)
+            let origin = window_of_pid_after(segment, &started, pid)
                 .ok_or_else(|| format!("no [WIN ] created line of Documents after {started:?}"))?;
             Ok((pid, origin))
         })?;
