@@ -1040,7 +1040,8 @@ fn a_second_query_waits_for_a_busy_audit_service_and_answers() {
     let set = clean_slate_runtime::port::WorkSet::create(&mut sys).expect("work set");
     let mut shell = Shell::with_programs(PID, HeldWorkSet(Some(set)));
     shell.state.commands.register(LEDGER);
-    sys.server_answer_frames(&[&apps_answer(), &apps_answer()]);
+    // #623: each `ledger` then asks for the repeats lost, none here.
+    sys.server_answer_frames(&[&apps_answer(), &[end(0)], &apps_answer(), &[end(0)]]);
     let mut out = Vec::new();
     assert_eq!(shell.run_line("ledger", &mut sys, &mut out), 0);
     sys.server_takes_notices_after_waits(2);
@@ -1070,7 +1071,8 @@ fn a_port_that_stays_busy_is_said_as_busy() {
         let set = clean_slate_runtime::port::WorkSet::create(&mut sys).expect("work set");
         let mut shell = Shell::with_programs(PID, HeldWorkSet(held.then_some(set)));
         shell.state.commands.register(LEDGER);
-        sys.server_answer_frames(&[&apps_answer()]);
+        // #623: the first `ledger` then asks for the repeats lost, none here.
+        sys.server_answer_frames(&[&apps_answer(), &[end(0)]]);
         let mut out = Vec::new();
         assert_eq!(shell.run_line("ledger", &mut sys, &mut out), 0);
         let mut second = Vec::new();
