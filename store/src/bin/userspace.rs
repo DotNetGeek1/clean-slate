@@ -22,7 +22,7 @@ use clean_slate_service_fixtures::{
     ObjectServiceRequest, StorageServiceBootstrap, BLOCK_TRANSPORT_MAX_PAYLOAD_BYTES,
     BLOCK_TRANSPORT_REQUEST_BYTES, BLOCK_TRANSPORT_RESPONSE_BYTES, BLOCK_TRANSPORT_VERSION,
     OBJECT_MAX_BUFFER_PAYLOAD_BYTES, OBJECT_MAX_PAYLOAD_BYTES, OBJECT_OP_READ_AT,
-    OBJECT_REQUEST_STAGED, OBJECT_SERVICE_REQUEST_BYTES, OBJECT_STATUS_TOO_LARGE,
+    OBJECT_REQUEST_STAGED, OBJECT_SERVICE_REQUEST_BYTES, OBJECT_STATUS_OK, OBJECT_STATUS_TOO_LARGE,
     OBJECT_SUBOP_RECORD_ACCESS, OBJECT_SUBOP_SERVICE_COMPLETE, OBJECT_SUBOP_SERVICE_NEXT,
     STORAGE_BLOCK_DEVICE_ID, STORAGE_SERVICE_BOOTSTRAP_ADDRESS as BOOTSTRAP_ADDRESS,
     STORAGE_SERVICE_LIVE_BYTES_BUDGET, STORAGE_SERVICE_MODE_CRASH_ARM_EARLY,
@@ -36,7 +36,9 @@ use clean_slate_service_fixtures::{
 use clean_slate_store::access::AccessLedger;
 use clean_slate_store::heap::FreeListHeap;
 use clean_slate_store::home_migration::start;
-use clean_slate_store::service::{flush_on_stop, serve_recorded, StopFlush};
+use clean_slate_store::service::{
+    answer_v2, flush_on_stop, is_v2_frame, serve_recorded, StopFlush,
+};
 use clean_slate_store::{ObjectStore, OpenError, Opened, StoreError};
 use core::alloc::{GlobalAlloc, Layout};
 use core::ptr;
@@ -238,6 +240,18 @@ fn run_object_service(bootstrap: &mut StorageServiceBootstrap) -> Result<u64, u6
             _ => return Err(0),
         }
         let request = ObjectServiceRequest::decode(&request_buf).map_err(|_| 0u64)?;
+        // #537: a v2 request is answered `Unsupported` from its frame alone, before any v1
+        // rule, the store or the ledger sees it; its staged input is never read. #550 serves it.
+        if is_v2_frame(&request) {
+            let completion = answer_v2(&request);
+            object_service_complete_or_abandon(
+                role_handle,
+                request.request_id,
+                OBJECT_STATUS_OK,
+                &completion,
+            )?;
+            continue;
+        }
         let len = usize::try_from(request.len).map_err(|_| 0u64)?;
         let staged = request.flags == OBJECT_REQUEST_STAGED;
         let max = if staged {

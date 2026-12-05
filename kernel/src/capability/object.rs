@@ -22,6 +22,9 @@ use clean_slate_native_abi::object::{
 };
 use clean_slate_native_abi::picker::{OBJECT_SUBOP_PICK, PICK_MODE_OPEN, PICK_MODE_SAVE};
 use clean_slate_native_abi::status::STATUS_ETIMEDOUT;
+use clean_slate_native_abi::storage_v2::{
+    OBJECT_OP_V2_REQUEST, OBJECT_REQUEST_V2, OBJECT_SUBOP_SUBMIT_V2, V2_FRAME_PAYLOAD_BYTES,
+};
 use clean_slate_native_abi::SharedBufferId;
 use clean_slate_service_fixtures::{
     object_status_to_native, ObjectServiceRequest, ObjectSubmitAt, OBJECT_MAX_BUFFER_PAYLOAD_BYTES,
@@ -47,9 +50,12 @@ use crate::sync::global_cell::GlobalCell;
 use crate::time::{monotonic_ns, tsc_hz};
 
 use super::{
-    authorize_current, authorize_current_class, capability_space_mut, current_holder, grant_root,
-    with_capability_space,
+    authorize_current, capability_space_mut, current_holder, grant_root, with_capability_space,
 };
+
+/// #537: the v2 storage service request transport.
+#[path = "object_v2.rs"]
+mod v2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SlotState {
@@ -454,7 +460,11 @@ impl ObjectRequestQueue {
             .slots
             .iter()
             .find(|slot| slot.request_id == request_id && slot.state == SlotState::InService)?;
-        if slot.directory == OBJECT_NO_DIRECTORY || slot.unledgered {
+        // #537: a v2 request records nothing until #550 defines its accesses.
+        if slot.directory == OBJECT_NO_DIRECTORY
+            || slot.unledgered
+            || slot.op == OBJECT_OP_V2_REQUEST
+        {
             return None;
         }
         let facts = AccessFacts {
@@ -665,7 +675,12 @@ impl ObjectRequestQueue {
             buffer_offset,
             len: slot.len as u64,
         });
-        if slot.staged {
+        if slot.op == OBJECT_OP_V2_REQUEST {
+            // #537: the v2 header and the kernel's attestation; the input is staged.
+            request.flags = OBJECT_REQUEST_V2;
+            request.payload[..V2_FRAME_PAYLOAD_BYTES]
+                .copy_from_slice(&slot.payload[..V2_FRAME_PAYLOAD_BYTES]);
+        } else if slot.staged {
             request.flags = OBJECT_REQUEST_STAGED;
         } else {
             request.payload[..slot.len].copy_from_slice(&slot.payload[..slot.len]);
@@ -790,7 +805,8 @@ impl ObjectRequestQueue {
             .iter_mut()
             .find(|slot| slot.request_id == request_id && slot.state == SlotState::InService)
             .ok_or(SyscallQueueError::InvalidRequest)?;
-        if !slot.staged || moved > slot.len as u64 {
+        // #537: a v2 request completes only with a checked completion record.
+        if !slot.staged || slot.op == OBJECT_OP_V2_REQUEST || moved > slot.len as u64 {
             return Err(SyscallQueueError::InvalidRequest);
         }
         slot.state = SlotState::Done;
@@ -1633,26 +1649,52 @@ fn authorize_object_op(
     offset: u64,
 ) -> Result<(u64, u64, bool), CapabilityError> {
     let holder = current_holder().map_err(|_| CapabilityError::UnauthorizedHolder)?;
+    authorize_object_op_for(holder, raw_handle, object_id, op, offset, |_, _| Ok(()))
+        .map(|(reach, _)| reach)
+}
+
+/// [`authorize_object_op`] for an explicit `holder` (#537), returning the capability record as
+/// well. `also` is checked with the record and the epoch once the capability reaches the
+/// object, and its refusal is handled as a reach refusal (a ledgered directory's is an access
+/// record).
+fn authorize_object_op_for(
+    holder: HolderId,
+    raw_handle: u64,
+    object_id: u64,
+    op: u64,
+    offset: u64,
+    also: impl FnOnce(&CapabilityRecord, u64) -> Result<(), CapabilityError>,
+) -> Result<((u64, u64, bool), CapabilityRecord), CapabilityError> {
     let required = object_op_rights(op).ok_or(CapabilityError::InvalidHandle)?;
-    let record = authorize_current_class(raw_handle, ResourceClass::PersistentObject, required)?;
-    let (epoch, directory, unledgered) =
-        match with_capability_space(|table| object_op_reach(table, &record, op, object_id, offset))
-        {
-            Ok(reach) => reach,
-            Err((error, directory)) => {
-                if directory != OBJECT_NO_DIRECTORY && directory::is_ledgered(directory) {
-                    let facts = AccessFacts {
-                        client: holder,
-                        app: crate::service::net_app::app_of_live(holder.0),
-                        directory,
-                    };
-                    super::audit::record(refused_access_event(facts, object_id, op, error));
-                }
-                return Err(error);
+    let record = super::authorize_holder_class(
+        holder,
+        raw_handle,
+        ResourceClass::PersistentObject,
+        required,
+    )?;
+    let reach =
+        with_capability_space(|table| object_op_reach(table, &record, op, object_id, offset))
+            .and_then(|(epoch, directory, unledgered)| {
+                also(&record, epoch)
+                    .map(|()| (epoch, directory, unledgered))
+                    .map_err(|error| (error, directory))
+            });
+    let (epoch, directory, unledgered) = match reach {
+        Ok(reach) => reach,
+        Err((error, directory)) => {
+            if directory != OBJECT_NO_DIRECTORY && directory::is_ledgered(directory) {
+                let facts = AccessFacts {
+                    client: holder,
+                    app: crate::service::net_app::app_of_live(holder.0),
+                    directory,
+                };
+                super::audit::record(refused_access_event(facts, object_id, op, error));
             }
-        };
+            return Err(error);
+        }
+    };
     log_allowed(holder, object_id, op);
-    Ok((epoch, directory, unledgered))
+    Ok(((epoch, directory, unledgered), record))
 }
 
 /// The rights the capability check of `op` asks for: a listing or a lookup needs `DIRECTORY`,
@@ -1822,6 +1864,7 @@ pub(crate) fn handle_syscall(frame: &mut SyscallContext) {
         OBJECT_SUBOP_HAND_OVER => handle_hand_over(frame),
         apps::OBJECT_SUBOP_RECORD_APP => handle_record_app(frame),
         OBJECT_SUBOP_REPORT_REPEATS_LOST => handle_report_repeats_lost(frame),
+        OBJECT_SUBOP_SUBMIT_V2 => v2::handle_submit_v2(frame),
         _ => frame.rax = SYSCALL_ENOSYS,
     }
 }
@@ -2526,7 +2569,9 @@ fn handle_service_next(frame: &mut SyscallContext) {
     }
     match queue_mut().service_next_staged() {
         Some((request, staged)) => {
-            let staged_write = staged.filter(|_| request.op == OBJECT_OP_WRITE_AT);
+            // #537: a v2 request's input is copied in, before any completion is written.
+            let staged_write =
+                staged.filter(|_| matches!(request.op, OBJECT_OP_WRITE_AT | OBJECT_OP_V2_REQUEST));
             if let Some(staged) = staged_write {
                 if copy_buffer_to_staging(staged, frame.r10, frame.r8).is_err() {
                     queue_mut().return_to_pending(request.request_id);
@@ -2668,6 +2713,13 @@ fn handle_service_complete(frame: &mut SyscallContext) {
     if let Err(error) = authorize_service_role(frame.rsi) {
         log_deny(holder, OBJECT_SERVICE_ROLE_ID, 0, error);
         frame.rax = error.syscall_status();
+        return;
+    }
+    if let Some((OBJECT_OP_V2_REQUEST, _)) = staged {
+        let src = frame.r8;
+        frame.rax = v2::complete_v2(request_id, status, len as u64, |at, out| {
+            copy_from_user(out, src + at).map_err(|_| ())
+        });
         return;
     }
     if let Some((op, staged)) = staged {
