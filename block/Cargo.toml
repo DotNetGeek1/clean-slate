@@ -8,6 +8,8 @@ description = "Shared M5 block I/O contract and fake host-test backend"
 
 [features]
 alloc = []
+# Host crash-test support: the sector-level fault device (#532).
+test-support = ["alloc"]
 
 [dependencies]
 

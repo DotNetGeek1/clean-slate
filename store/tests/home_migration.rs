@@ -16,11 +16,10 @@
 //! by the Linux shell) and `caf\xe9` (not UTF-8), and slot 9's object holding `orphan` with no
 //! name. Documents: `letter.txt` and `plan.md`.
 
-mod support;
-
 use std::collections::BTreeMap;
 
 use clean_slate_block::fake::FakeBlockDevice;
+use clean_slate_block::fault_device::{CrashStep, FaultConfig, FaultDevice};
 use clean_slate_block::{BlockDevice, BlockDeviceId, BlockGeometry};
 use clean_slate_native_abi::directory::{
     app_state_directory_id, entry_object_id, DirectoryTable, DOCUMENTS_DIRECTORY_ID,
@@ -29,7 +28,6 @@ use clean_slate_native_abi::directory::{
 use clean_slate_store::home_migration::{migrate_home_tables, Migrated};
 use clean_slate_store::service::resolve_folder_directory;
 use clean_slate_store::{ObjectKind, ObjectStore};
-use support::fault_device::{CrashStep, FaultConfig, FaultDevice};
 
 const FIXTURE: &[u8] = include_bytes!("fixtures/home_tables_v4.img");
 /// The same files on a disk of the size the QEMU lanes attach (64 MiB), as
@@ -267,10 +265,7 @@ fn a_crash_at_any_point_of_the_migration_leaves_the_tables_or_the_folders() {
         let device = FaultDevice::from_image_with(
             geometry,
             FIXTURE,
-            FaultConfig {
-                power_loss_at_op: Some(start + crash_at),
-                ..FaultConfig::default()
-            },
+            FaultConfig::power_loss_at_op(start + crash_at),
         );
         let mut store = ObjectStore::mount(device.clone()).unwrap();
         assert!(migrate_home_tables(&mut store).is_err(), "op {crash_at}");
