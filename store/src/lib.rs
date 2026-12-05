@@ -84,6 +84,7 @@ pub mod folders;
 pub mod heap;
 pub mod home_migration;
 pub mod service;
+pub mod slatefs;
 
 use alloc::string::String;
 use alloc::vec;
