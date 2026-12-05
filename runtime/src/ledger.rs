@@ -15,10 +15,18 @@ use clean_slate_native_abi::ledger::{
     LEDGER_FLAG_GONE, LEDGER_FLAG_NAME_CUT, LEDGER_FLAG_NAME_UNREAD,
 };
 use clean_slate_native_abi::spawn::{app_program, app_row, app_with_program};
-use clean_slate_native_abi::status::{STATUS_EACCES, STATUS_EINVAL, STATUS_EIO, STATUS_ENOENT};
+use clean_slate_native_abi::status::{
+    STATUS_EACCES, STATUS_EINVAL, STATUS_EIO, STATUS_ENOENT, STATUS_ENOSPC,
+};
 
-use crate::port::{Connection, Deadline, Wait};
+use crate::port::{self, Connection, Deadline, Wait, WorkSet};
 use crate::{Error, Syscalls};
+
+/// #644: how long [`Ledger::connect_waiting`] sleeps before it asks a busy port again.
+pub const BUSY_RETRY_NS: u64 = 20_000_000;
+/// #644: the most connects [`Ledger::connect_waiting`] makes, so it ends even if every sleep
+/// ended early: with [`BUSY_RETRY_NS`], about five seconds of waiting.
+pub const BUSY_TRIES: u32 = 250;
 
 /// The client end of the caller's connection to the ledger port.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,6 +39,47 @@ impl Ledger {
     /// without one is refused (`EACCES`); with no audit service serving, `ECONNREFUSED`.
     pub fn connect<S: Syscalls>(sys: &mut S) -> Result<Self, Error> {
         Connection::connect(sys, ResourceClass::Ledger, LEDGER_PORT_ID).map(Self::from_connection)
+    }
+
+    /// #644: [`Self::connect`], waiting a bounded time for a busy port. The ledger port holds
+    /// one connection per caller, and a closed one stays held until the audit service takes its
+    /// close notice, which it cannot while it is busy writing its store or its index: a query
+    /// right after another can be refused `ENOSPC` for a while. Then this sleeps on `work_set`
+    /// (asked for only then; `idle` names bits nothing sets) for [`BUSY_RETRY_NS`] and tries
+    /// again, at most [`BUSY_TRIES`] times in all and never past `deadline`. Without a work set,
+    /// or when the port stays busy (or is full of other callers' connections), the answer is
+    /// `ENOSPC`; any other refusal is returned at once.
+    pub fn connect_waiting<S: Syscalls>(
+        sys: &mut S,
+        deadline: Deadline,
+        idle: u32,
+        work_set: impl FnOnce() -> Option<WorkSet>,
+    ) -> Result<Self, Error> {
+        let mut work_set = Some(work_set);
+        let mut set = None;
+        let mut tries = 0;
+        loop {
+            tries += 1;
+            match Self::connect(sys) {
+                Err(Error::Failed(STATUS_ENOSPC)) if tries < BUSY_TRIES => {}
+                other => return other,
+            }
+            if set.is_none() {
+                set = work_set.take().and_then(|make| make());
+            }
+            let Some(set) = set else {
+                return Err(Error::Failed(STATUS_ENOSPC));
+            };
+            let now = port::now(sys)?;
+            let mut wake = Deadline::after(now, BUSY_RETRY_NS);
+            if deadline != Deadline::NEVER {
+                if now >= deadline.raw() {
+                    return Err(Error::Failed(STATUS_ENOSPC));
+                }
+                wake = wake.min(deadline);
+            }
+            set.sleep_until(sys, idle, wake)?;
+        }
     }
 
     /// A ledger client over a connection the caller already holds.
@@ -595,6 +644,108 @@ mod tests {
         assert!(ledger
             .page(&mut sys, &request, Deadline::NEVER, |_| {})
             .is_ok());
+    }
+
+    /// A query on a fresh connection, closed after its answer, as the shell's `ledger` does.
+    fn query_and_close(sys: &mut FakeKernel, ledger: Ledger) {
+        sys.server_answer_frames(&[&[end(LedgerStatus::Ok, 0, 0)]]);
+        let request = LedgerRequest::new(LedgerQuery::Apps, 0);
+        assert!(ledger.page(sys, &request, Deadline::NEVER, |_| {}).is_ok());
+        ledger.connection().close(sys, 0).expect("close");
+    }
+
+    /// #644, the cause: the port holds one connection per caller, and a connection the caller
+    /// closed stays held until the server takes its close notice. While the audit service is
+    /// busy (writing its store or index), the next connect is refused `ENOSPC`: the shell's
+    /// `nsh: ledger: out of space`.
+    #[test]
+    fn a_closed_connection_is_held_until_the_server_takes_its_notice() {
+        let mut sys = FakeKernel::new();
+        let first = Ledger::connect(&mut sys).expect("connect");
+        query_and_close(&mut sys, first);
+        assert_eq!(Ledger::connect(&mut sys), Err(Error::Failed(STATUS_ENOSPC)));
+        // The server takes the notice: the next connect is accepted.
+        assert!(sys.server_recv_frame().is_some());
+        assert!(Ledger::connect(&mut sys).is_ok());
+    }
+
+    /// #644: a busy port is waited for, a sleep of [`BUSY_RETRY_NS`] between tries, and the
+    /// connect made as soon as the server has taken the notice. The work set is asked for
+    /// only when the port is busy.
+    #[test]
+    fn a_busy_port_is_waited_for_and_connected_to() {
+        let mut sys = FakeKernel::new();
+        let first = Ledger::connect(&mut sys).expect("connect");
+        query_and_close(&mut sys, first);
+        sys.server_takes_notices_after_waits(3);
+        let set = WorkSet::create(&mut sys).expect("work set");
+        let mut asked = 0;
+        let ledger = Ledger::connect_waiting(&mut sys, Deadline::NEVER, 1 << 31, || {
+            asked += 1;
+            Some(set)
+        });
+        assert!(ledger.is_ok());
+        assert_eq!(asked, 1);
+        // The fake's clock reads 1: each sleep is until 1 + BUSY_RETRY_NS.
+        assert_eq!(sys.work_set_waits(), [1 + BUSY_RETRY_NS; 3]);
+
+        // A free port is connected to at once, and no work set is asked for.
+        let mut sys = FakeKernel::new();
+        let ledger = Ledger::connect_waiting(&mut sys, Deadline::NEVER, 1 << 31, || {
+            panic!("no work set is needed")
+        });
+        assert!(ledger.is_ok());
+        assert!(sys.work_set_waits().is_empty());
+    }
+
+    /// #644: the wait is bounded. A port that stays busy is `ENOSPC` after [`BUSY_TRIES`]
+    /// connects even when every sleep returns at once (the fake's do), never past the
+    /// deadline, and at once without a work set; any other refusal is not retried.
+    #[test]
+    fn a_port_that_stays_busy_is_given_up_on() {
+        let busy = || {
+            let mut sys = FakeKernel::new();
+            let first = Ledger::connect(&mut sys).expect("connect");
+            query_and_close(&mut sys, first);
+            sys
+        };
+        let mut sys = busy();
+        let set = WorkSet::create(&mut sys).expect("work set");
+        assert_eq!(
+            Ledger::connect_waiting(&mut sys, Deadline::NEVER, 1 << 31, || Some(set)),
+            Err(Error::Failed(STATUS_ENOSPC))
+        );
+        assert_eq!(sys.work_set_waits().len(), BUSY_TRIES as usize - 1);
+
+        // The fake's clock reads 1: a deadline at 1 has passed, so no sleep at all; one later
+        // caps the sleep.
+        let mut sys = busy();
+        assert_eq!(
+            Ledger::connect_waiting(&mut sys, Deadline::at(1), 1 << 31, || Some(set)),
+            Err(Error::Failed(STATUS_ENOSPC))
+        );
+        assert!(sys.work_set_waits().is_empty());
+        let mut sys = busy();
+        sys.server_takes_notices_after_waits(1);
+        assert!(Ledger::connect_waiting(&mut sys, Deadline::at(5), 1 << 31, || Some(set)).is_ok());
+        assert_eq!(sys.work_set_waits(), [5]);
+
+        let mut sys = busy();
+        assert_eq!(
+            Ledger::connect_waiting(&mut sys, Deadline::NEVER, 1 << 31, || None),
+            Err(Error::Failed(STATUS_ENOSPC))
+        );
+        assert!(sys.work_set_waits().is_empty());
+
+        // No audit service: refused at once, not waited for.
+        let mut sys = FakeKernel::new();
+        sys.server_exit();
+        assert_eq!(
+            Ledger::connect_waiting(&mut sys, Deadline::NEVER, 1 << 31, || panic!("no wait")),
+            Err(Error::Failed(
+                clean_slate_native_abi::status::STATUS_ECONNREFUSED
+            ))
+        );
     }
 
     /// #624: a clear sends its own frame and reads one page end: the names cleared, or the

@@ -50,7 +50,9 @@ use clean_slate_supervisor::audit_reader::{
 };
 use clean_slate_supervisor::audit_store::{worth_keeping, AuditStore, Damage, OpenReport};
 use clean_slate_supervisor::ledger::{InstalledNames, LedgerIndex};
-use clean_slate_supervisor::ledger_query::{answer, format_cleared, FolderNames};
+use clean_slate_supervisor::ledger_query::{
+    answer, format_clear_recorded, format_cleared, FolderNames,
+};
 use clean_slate_supervisor::ledger_store::{serve_clear, LedgerSource, LedgerStore};
 
 /// Nothing ever sets this bit, so a wait on it ends only at its deadline.
@@ -109,6 +111,8 @@ struct StoreSink {
     index: &'static mut LedgerIndex,
     /// `None` when the index could not be opened.
     ledger: Option<LedgerStore>,
+    /// Where the lines for allowed clears go (#642).
+    console: Console,
 }
 
 impl AuditSink for StoreSink {
@@ -121,6 +125,13 @@ impl AuditSink for StoreSink {
         let keep = |event: &[u8; AUDIT_EVENT_SIZE_BYTES]| worth_keeping(event, reader, store);
         self.store
             .append(&mut Kernel, batch, keep, self.boot_epoch_ns, next_since)?;
+        // #642: the kernel's allowed clears, which the drain prints no line for, once kept.
+        let console = self.console;
+        for event in batch.iter().filter(|event| keep(event)) {
+            format_clear_recorded(event, &mut |line: &str| {
+                let _ = console.send(&mut Kernel, line.as_bytes());
+            });
+        }
         let Some(ledger) = self.ledger.as_mut() else {
             return Ok(());
         };
@@ -383,6 +394,7 @@ pub extern "C" fn _start() -> ! {
         store_id: bootstrap.store_directory_id,
         index,
         ledger,
+        console,
     };
     // The port is there when the row holds `Grant::LedgerService`; without it the service
     // keeps the index and answers no one.

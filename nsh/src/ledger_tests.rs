@@ -939,3 +939,96 @@ fn forget_clears_an_apps_or_every_apps_kept_names() {
         assert!(sys.server_answered().is_empty());
     }
 }
+
+/// #644: programs that hold a work set (the fake kernel's), as the shipped shell's do once it
+/// has waited for one, so the `ledger` command can sleep on it.
+struct HeldWorkSet(Option<clean_slate_runtime::port::WorkSet>);
+
+impl crate::shell::Programs for HeldWorkSet {
+    fn run(
+        &mut self,
+        _: &str,
+        _: &[String],
+        _: Option<&mut dyn crate::shell::Output>,
+        _: &mut dyn crate::shell::Output,
+    ) -> Option<Status> {
+        None
+    }
+
+    fn work_set(&mut self) -> Option<clean_slate_runtime::port::WorkSet> {
+        self.0
+    }
+}
+
+fn apps_answer() -> [Frame; 2] {
+    let app = LedgerRow::App(AppRow {
+        app: SHELL,
+        first: wall(WALL_NS),
+        last: wall(WALL_NS),
+        files: 1,
+        ..AppRow::default()
+    });
+    [app.encode(), end(1)]
+}
+
+/// #644: two `ledger` commands back to back while the audit service is busy (it takes the
+/// first command's close notice only after the shell has slept twice): the second waits for
+/// the port and answers, it is not refused as "out of space". The sleep is on a bit no
+/// program wait binds.
+#[test]
+fn a_second_query_waits_for_a_busy_audit_service_and_answers() {
+    use crate::programs::IDLE_BIT;
+    let mut sys = desktop();
+    let set = clean_slate_runtime::port::WorkSet::create(&mut sys).expect("work set");
+    let mut shell = Shell::with_programs(PID, HeldWorkSet(Some(set)));
+    shell.state.commands.register(LEDGER);
+    sys.server_answer_frames(&[&apps_answer(), &apps_answer()]);
+    let mut out = Vec::new();
+    assert_eq!(shell.run_line("ledger", &mut sys, &mut out), 0);
+    sys.server_takes_notices_after_waits(2);
+    let mut second = Vec::new();
+    let status = shell.run_line("ledger", &mut sys, &mut second);
+    let second = String::from_utf8(second).unwrap();
+    assert_eq!(status, 0, "{second}");
+    assert_eq!(second, String::from_utf8(out).unwrap());
+    assert_eq!(sys.work_set_waits().len(), 2);
+    let idle = sys
+        .calls()
+        .iter()
+        .filter(|(nr, args)| {
+            *nr == clean_slate_native_abi::work_set::SYSCALL_NR_WORK_SET
+                && args[0] == clean_slate_native_abi::work_set::WORK_SET_OP_WAIT
+        })
+        .all(|(_, args)| args[2] == 1 << IDLE_BIT);
+    assert!(idle);
+}
+
+/// #644: an audit service that stays busy, or a shell with no work set to wait on, is said
+/// as busy, never as "out of space".
+#[test]
+fn a_port_that_stays_busy_is_said_as_busy() {
+    for held in [true, false] {
+        let mut sys = desktop();
+        let set = clean_slate_runtime::port::WorkSet::create(&mut sys).expect("work set");
+        let mut shell = Shell::with_programs(PID, HeldWorkSet(held.then_some(set)));
+        shell.state.commands.register(LEDGER);
+        sys.server_answer_frames(&[&apps_answer()]);
+        let mut out = Vec::new();
+        assert_eq!(shell.run_line("ledger", &mut sys, &mut out), 0);
+        let mut second = Vec::new();
+        let status = shell.run_line("ledger", &mut sys, &mut second);
+        let second = String::from_utf8(second).unwrap();
+        assert_eq!(status, 1);
+        assert_eq!(
+            second, "nsh: ledger: the audit service is busy; try again\n",
+            "held={held}"
+        );
+        assert!(!second.contains("out of space"));
+        let waits = sys.work_set_waits().len();
+        if held {
+            assert_eq!(waits, clean_slate_runtime::ledger::BUSY_TRIES as usize - 1);
+        } else {
+            assert_eq!(waits, 0);
+        }
+    }
+}

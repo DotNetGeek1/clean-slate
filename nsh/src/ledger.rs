@@ -33,7 +33,7 @@ use clean_slate_native_abi::ledger::{
 };
 use clean_slate_native_abi::spawn::{app_program, app_row};
 use clean_slate_native_abi::status::{
-    STATUS_EACCES, STATUS_ECONNREFUSED, STATUS_EINVAL, STATUS_EIO, STATUS_ENOENT,
+    STATUS_EACCES, STATUS_ECONNREFUSED, STATUS_EINVAL, STATUS_EIO, STATUS_ENOENT, STATUS_ENOSPC,
 };
 use clean_slate_runtime::clock::WallTime;
 use clean_slate_runtime::ledger::{
@@ -43,6 +43,7 @@ use clean_slate_runtime::ledger::{
 use clean_slate_runtime::port::{self, Deadline};
 use clean_slate_runtime::{resources, Error, Syscalls};
 
+use crate::programs::IDLE_BIT;
 use crate::shell::{Command, Context, Status, STATUS_USAGE};
 use crate::system::{describe, format_civil, format_duration, format_ip, list_apps};
 
@@ -515,6 +516,9 @@ fn ledger_error(error: Error) -> String {
         Error::Failed(STATUS_EACCES) => "not permitted (this shell has no ledger grant)".into(),
         Error::Failed(STATUS_ECONNREFUSED) => "the audit service is not running".into(),
         Error::Failed(STATUS_EIO) => "the ledger is not loaded".into(),
+        // #644: the port still holds this shell's last connection (the audit service is busy)
+        // or every connection it allows: nothing is out of space.
+        Error::Failed(STATUS_ENOSPC) => "the audit service is busy; try again".into(),
         other => describe(other),
     }
 }
@@ -554,20 +558,25 @@ fn gather_names(cx: &mut Context<'_>, launcher: bool) -> Names {
     names
 }
 
-/// Connects to the ledger port, runs `body` and closes the connection.
+/// Connects to the ledger port, runs `body` and closes the connection. #644: the port holds
+/// this shell's previous connection until the audit service takes its close notice, which it
+/// cannot while it writes its store or index; so a busy port is waited for, within the same
+/// [`LEDGER_TIMEOUT_NS`] the query has (`Ledger::connect_waiting`), and one still busy then is
+/// `ENOSPC`, which [`ledger_error`] says as busy.
 fn with_ledger<T>(
     cx: &mut Context<'_>,
     body: impl FnOnce(&mut crate::shell::Sys<'_>, Ledger, Deadline) -> Result<T, Error>,
 ) -> Result<T, Error> {
-    let mut sys = cx.sys();
+    let mut sys = crate::shell::Sys(&mut *cx.sys);
+    let programs = &mut *cx.programs;
+    let deadline = Deadline::after(port::now(&mut sys)?, LEDGER_TIMEOUT_NS);
     // A row without `Grant::LedgerReader` holds no capability to connect with.
-    let ledger = Ledger::connect(&mut sys).map_err(|error| match error {
-        Error::Failed(STATUS_EINVAL | STATUS_ENOENT) => Error::Failed(STATUS_EACCES),
-        other => other,
-    })?;
-    let result = port::now(&mut sys)
-        .map(|now| Deadline::after(now, LEDGER_TIMEOUT_NS))
-        .and_then(|deadline| body(&mut sys, ledger, deadline));
+    let ledger = Ledger::connect_waiting(&mut sys, deadline, 1 << IDLE_BIT, || programs.work_set())
+        .map_err(|error| match error {
+            Error::Failed(STATUS_EINVAL | STATUS_ENOENT) => Error::Failed(STATUS_EACCES),
+            other => other,
+        })?;
+    let result = body(&mut sys, ledger, deadline);
     let _ = ledger.connection().close(&mut sys, 0);
     result
 }
