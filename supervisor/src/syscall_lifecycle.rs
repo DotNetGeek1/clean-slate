@@ -13,6 +13,9 @@ const SYSCALL_NR_LIFECYCLE_POLL: u64 = 5;
 const SYSCALL_ESTALE: u64 = u64::MAX - 116;
 const SYSCALL_EACCES: u64 = clean_slate_capability::syscall_abi::SYSCALL_EACCES;
 use clean_slate_native_abi::handover::{LIFECYCLE_HAND_OVER_DISCARD, LIFECYCLE_HAND_OVER_REFUSED};
+use clean_slate_native_abi::service_ready::{
+    INIT_BOOT_SETTLED_DETAIL, SERVICE_READY_ACCEPTED, SYSCALL_NR_SERVICE_READY,
+};
 
 /// Userspace transport for capability-gated lifecycle control.
 pub struct SyscallLifecycleControl<const MAX_EVENTS: usize = 16> {
@@ -165,6 +168,20 @@ impl<const MAX_EVENTS: usize> LifecycleControl for SyscallLifecycleControl<MAX_E
             // A discard starts nothing, so it answers no event.
             Some(_) => Err(LifecycleControlError::TransportFailed),
             None => Ok(()),
+        }
+    }
+
+    /// Syscall 22 `SERVICE_READY` with [`INIT_BOOT_SETTLED_DETAIL`]: answered `0` only by a
+    /// `system-test-hooks` kernel; any other kernel refuses it as init's ready report.
+    fn report_boot_settled(&mut self) -> Result<(), LifecycleControlError> {
+        let result = raw_syscall(
+            SYSCALL_NR_SERVICE_READY,
+            [INIT_BOOT_SETTLED_DETAIL, 0, 0, 0, 0, 0],
+        );
+        if result == SERVICE_READY_ACCEPTED {
+            Ok(())
+        } else {
+            Err(LifecycleControlError::Unsupported)
         }
     }
 

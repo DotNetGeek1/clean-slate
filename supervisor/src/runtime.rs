@@ -133,6 +133,13 @@ where
             .map_err(SupervisorError::Control)
     }
 
+    /// #619: [`LifecycleControl::report_boot_settled`].
+    pub fn report_boot_settled(&mut self) -> Result<(), SupervisorError> {
+        self.control
+            .report_boot_settled()
+            .map_err(SupervisorError::Control)
+    }
+
     pub fn issue_control(&mut self, request: ControlRequest) -> Result<(), SupervisorError> {
         self.control
             .issue_control(request)
