@@ -107,7 +107,10 @@ permissions:
   contents: read
 
 env:
-  RUSTFLAGS: "-D warnings"
+  # The two cfgs are the ones .cargo/config.toml gives the bare-metal targets (#536: software
+  # chacha20/poly1305 backends). A RUSTFLAGS variable replaces the config's lists, so they
+  # are repeated here.
+  RUSTFLAGS: "-D warnings --cfg chacha20_force_soft --cfg poly1305_force_soft"
 
 jobs:
   # The fast gate the acceptance shards wait for, so a formatting slip does not start four QEMU runners.
@@ -286,6 +289,16 @@ jobs:
 
       - name: Clippy (store)
         run: cargo clippy -p clean-slate-store --all-targets -- -D warnings
+
+      # #536: clippy does not run codegen. Debug builds of the store for both bare-metal
+      # targets are where the chacha20/poly1305 SIMD backends crash LLVM, so build them for
+      # real (the soft-backend cfgs come from RUSTFLAGS above).
+      - name: Build store (bare-metal debug)
+        env:
+          RUSTC_BOOTSTRAP: "1"
+        run: |
+          cargo build -p clean-slate-store --lib --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins
+          cargo build -p clean-slate-store --lib --target x86_64-unknown-uefi
 
       - name: Clippy (service libraries)
         run: |

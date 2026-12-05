@@ -1,18 +1,21 @@
 //! SlateFS extent encryption, key epochs and the key provider interface (#536,
 //! `docs/SLATEFS-CORE.md` section 5).
 //!
-//! The known-answer values were computed outside this crate: HChaCha20 written out in
-//! Python and checked against draft-irtf-cfrg-xchacha-03 section 2.2.1, ChaCha20-Poly1305
-//! from Python `cryptography`, and HKDF-SHA256 from Python `hmac`/`hashlib` checked
-//! against RFC 5869 A.1.
+//! The known-answer values come from `fixtures/slatefs/make_crypto_golden.py`, an
+//! independent Python implementation: HChaCha20 written out and checked against
+//! draft-irtf-cfrg-xchacha-03 section 2.2.1, ChaCha20-Poly1305 from Python `cryptography`,
+//! and HKDF-SHA256 from `hmac`/`hashlib` checked against RFC 5869 A.1.
+//!
+//! The fixture provider and the single-step calls come from the `test-fixtures` feature,
+//! which the store's dev-dependency on itself turns on for these tests only.
 
 use std::collections::VecDeque;
 
 use clean_slate_store::slatefs::crypto::{
-    decrypt_extent, encrypt_extent, open_extent, seal_extent, unwrap_extent_key, wrap_extent_key,
-    CryptoError, DataSeal, EntropyError, EntropySource, ExtentIdentity, ExtentKey, ExtentPlace,
-    FixtureKeyProvider, KeyProvider, KeyRecord, VolumeSecret, ALGORITHM_XCHACHA20_POLY1305,
-    EXTENT_BYTES, KEY_RECORD_BYTES, KEY_RECORD_VERSION,
+    decrypt_extent, encrypt_extent, open_extent, rewrap_key_record, seal_extent, unwrap_extent_key,
+    wrap_extent_key, CryptoError, DataSeal, EntropyError, EntropySource, ExtentIdentity, ExtentKey,
+    ExtentPlace, FixtureKeyProvider, KeyProvider, KeyRecord, ALGORITHM_XCHACHA20_POLY1305,
+    EXTENT_BYTES, KEY_BYTES, KEY_RECORD_BYTES, KEY_RECORD_VERSION,
 };
 use sha2::{Digest, Sha256};
 
@@ -94,6 +97,12 @@ impl EntropySource for ZeroEntropy {
 
 const EPOCH: u32 = 7;
 
+/// Asks `provider` for an epoch's secret, keeping only whether it answered.
+fn secret(provider: &FixtureKeyProvider, epoch: u32) -> Result<(), CryptoError> {
+    let mut buffer = [0u8; KEY_BYTES];
+    provider.volume_secret(epoch, &mut buffer)
+}
+
 fn identity() -> ExtentIdentity {
     ExtentIdentity {
         volume_uuid: range(0x10),
@@ -115,8 +124,8 @@ fn plaintext() -> [u8; EXTENT_BYTES] {
 
 fn provider() -> FixtureKeyProvider {
     let mut provider = FixtureKeyProvider::new();
-    provider.add_epoch(EPOCH, range(0xa0)).unwrap();
-    provider.add_epoch(EPOCH + 1, range(0xc0)).unwrap();
+    provider.add_epoch(EPOCH, &range(0xa0)).unwrap();
+    provider.add_epoch(EPOCH + 1, &range(0xc0)).unwrap();
     provider
 }
 
@@ -202,7 +211,10 @@ fn xchacha20_poly1305_matches_the_draft_vector() {
     assert_eq!(tag[..], unhex("c0875924c1c7987947deafd8780acf49")[..]);
 }
 
-/// The whole SlateFS use: data AAD, HKDF wrapping key, wrap AAD and record layout.
+/// The whole SlateFS use: data AAD, HKDF wrapping key, wrap AAD and record layout. Besides
+/// the unit test of the AAD bytes, this is what pins the wrap AAD's volume UUID and dataset
+/// ID: changing either also changes the wrapping key, so the tamper tests below fail whether
+/// or not the wrap AAD binds them.
 #[test]
 fn sealing_a_fixed_extent_matches_the_golden_vector() {
     let (record, ciphertext) = known_seal();
@@ -218,15 +230,15 @@ fn sealing_a_fixed_extent_matches_the_golden_vector() {
     assert_eq!(record.data.nonce, range(0x60));
     assert_eq!(
         record.data.tag[..],
-        unhex("75955d0c509ed86d8192db14fc100435")[..]
+        unhex("126481427d21cf49084a16dec0aea1d1")[..]
     );
     assert_eq!(record.wrapped.epoch, EPOCH);
     assert_eq!(record.wrapped.nonce, range(0x80));
     assert_eq!(
         record.wrapped.ciphertext[..],
         unhex(
-            "f5b11976ac00d5bc23d42b98840c77908491a2f09f03012fd7adc4ae957f8943\
-             bcef4edd5c8196ad6b4f1c5d68bde024"
+            "aa751a156fa57aa418cbfb37009d918e46796d9ca8ee5a3d5b5d8f0ffe79e26d\
+             472e7150d3d340a5db25168e739d97dc"
         )[..]
     );
     let encoded = record.encode();
@@ -234,10 +246,10 @@ fn sealing_a_fixed_extent_matches_the_golden_vector() {
         encoded[..],
         unhex(
             "010107000000808182838485868788898a8b8c8d8e8f9091929394959697\
-             f5b11976ac00d5bc23d42b98840c77908491a2f09f03012fd7adc4ae957f8943\
-             bcef4edd5c8196ad6b4f1c5d68bde024\
+             aa751a156fa57aa418cbfb37009d918e46796d9ca8ee5a3d5b5d8f0ffe79e26d\
+             472e7150d3d340a5db25168e739d97dc\
              606162636465666768696a6b6c6d6e6f7071727374757677\
-             75955d0c509ed86d8192db14fc100435"
+             126481427d21cf49084a16dec0aea1d1"
         )[..]
     );
     assert_eq!(KeyRecord::decode(&encoded), Ok(record));
@@ -450,9 +462,9 @@ fn any_changed_aad_field_fails() {
 }
 
 #[test]
-fn the_data_and_wrap_purposes_do_not_mix() {
-    // The data key and nonce cannot open the wrapped key, and the wrap nonce/tag cannot
-    // open the data, even though both use the same AEAD.
+fn swapping_the_data_and_wrap_nonces_fails() {
+    // The purpose labels themselves are tested by the unit test
+    // `the_data_and_wrap_purposes_do_not_mix`, which needs the module's internals.
     let (record, ciphertext) = sealed();
     let swapped = KeyRecord {
         data: DataSeal {
@@ -514,7 +526,7 @@ fn a_key_wrapped_under_epoch_e_does_not_unwrap_under_e_plus_1() {
         open(&provider(), &identity(), place(), &next, &ciphertext),
         Err(CryptoError::AuthenticationFailed)
     );
-    // Rotation: unwrap under e, re-wrap under e+1, and the record opens under e+1.
+    // The single-step calls agree: unwrap under e, wrap under e+1, and it opens under e+1.
     let key = unwrap_extent_key(&provider(), &identity(), &record.wrapped).unwrap();
     let rewrapped = wrap_extent_key(
         &provider(),
@@ -536,12 +548,147 @@ fn a_key_wrapped_under_epoch_e_does_not_unwrap_under_e_plus_1() {
 }
 
 #[test]
+fn a_relabelled_epoch_fails_even_when_both_epochs_share_a_secret() {
+    // A provider that (wrongly) hands out one secret for two epochs: the epoch is still
+    // bound by the HKDF info and the wrap AAD, so relabelling the record does not work.
+    let mut shared = FixtureKeyProvider::new();
+    shared.add_epoch(EPOCH, &range(0xa0)).unwrap();
+    shared.add_epoch(EPOCH + 1, &range(0xa0)).unwrap();
+    let mut ciphertext = [0u8; EXTENT_BYTES];
+    let record = seal_extent(
+        &shared,
+        EPOCH,
+        &mut CounterEntropy(21),
+        &identity(),
+        place(),
+        &plaintext(),
+        &mut ciphertext,
+    )
+    .unwrap();
+    assert_eq!(
+        open(&shared, &identity(), place(), &record, &ciphertext),
+        Ok(plaintext())
+    );
+    for epoch in [EPOCH + 1, EPOCH - 1, EPOCH ^ (1 << 31)] {
+        let mut relabelled = record;
+        relabelled.wrapped.epoch = epoch;
+        if epoch != EPOCH + 1 {
+            shared.add_epoch(epoch, &range(0xa0)).unwrap();
+        }
+        assert_eq!(
+            open(&shared, &identity(), place(), &relabelled, &ciphertext),
+            Err(CryptoError::AuthenticationFailed),
+            "epoch {epoch}"
+        );
+    }
+}
+
+#[test]
+fn rewrapping_a_record_matches_the_golden_vector_and_rotates_the_epoch() {
+    let (record, ciphertext) = known_seal();
+    let mut entropy = ScriptedEntropy::new(&[&range::<24>(0xe0)]);
+    let rotated =
+        rewrap_key_record(&provider(), EPOCH + 1, &mut entropy, &identity(), &record).unwrap();
+    assert_eq!(
+        rotated.encode()[..],
+        unhex(
+            "010108000000e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7\
+             a7c0ffdfb5788e397295108ec1368d7a321c1545091b5c66754434f320e3ce9e\
+             40a244ec268988b73c5b54ad2e78909c\
+             606162636465666768696a6b6c6d6e6f7071727374757677\
+             126481427d21cf49084a16dec0aea1d1"
+        )[..]
+    );
+    assert_eq!(rotated.data, record.data);
+    // Both open until epoch e is destroyed; then only the re-wrapped record does.
+    let mut provider = provider();
+    assert_eq!(
+        open(&provider, &identity(), place(), &record, &ciphertext),
+        Ok(plaintext())
+    );
+    provider.destroy_epoch(EPOCH).unwrap();
+    assert_eq!(
+        open(&provider, &identity(), place(), &record, &ciphertext),
+        Err(CryptoError::EpochDestroyed(EPOCH))
+    );
+    assert_eq!(
+        open(&provider, &identity(), place(), &rotated, &ciphertext),
+        Ok(plaintext())
+    );
+    // A record whose epoch is gone cannot be re-wrapped either.
+    assert_eq!(
+        rewrap_key_record(
+            &provider,
+            EPOCH + 1,
+            &mut CounterEntropy(4),
+            &identity(),
+            &record
+        ),
+        Err(CryptoError::EpochDestroyed(EPOCH))
+    );
+}
+
+#[test]
+fn rewrapping_refuses_a_tampered_record_and_bad_entropy() {
+    let (record, _) = sealed();
+    let mut tampered = record;
+    tampered.wrapped.ciphertext[0] ^= 1;
+    assert_eq!(
+        rewrap_key_record(
+            &provider(),
+            EPOCH + 1,
+            &mut CounterEntropy(4),
+            &identity(),
+            &tampered
+        ),
+        Err(CryptoError::AuthenticationFailed)
+    );
+    let other = ExtentIdentity {
+        extent: identity().extent + 1,
+        ..identity()
+    };
+    assert_eq!(
+        rewrap_key_record(
+            &provider(),
+            EPOCH + 1,
+            &mut CounterEntropy(4),
+            &other,
+            &record
+        ),
+        Err(CryptoError::AuthenticationFailed)
+    );
+    // The new wrap nonce may not repeat the record's own nonces.
+    for repeat in [record.wrapped.nonce, record.data.nonce] {
+        assert_eq!(
+            rewrap_key_record(
+                &provider(),
+                EPOCH + 1,
+                &mut ScriptedEntropy::new(&[&repeat]),
+                &identity(),
+                &record
+            ),
+            Err(CryptoError::EntropyUnavailable)
+        );
+    }
+    for mut entropy in [
+        Box::new(FailingEntropy) as Box<dyn EntropySource>,
+        Box::new(ShortEntropy),
+        Box::new(ZeroEntropy),
+    ] {
+        assert_eq!(
+            rewrap_key_record(&provider(), EPOCH + 1, &mut *entropy, &identity(), &record),
+            Err(CryptoError::EntropyUnavailable)
+        );
+    }
+}
+
+#[test]
 fn a_destroyed_epoch_is_refused() {
     let (record, ciphertext) = sealed();
     let mut provider = provider();
     provider.destroy_epoch(EPOCH).unwrap();
     assert_eq!(
-        provider.volume_secret(EPOCH).map(|_| ()),
+        secret(&provider, EPOCH),
         Err(CryptoError::EpochDestroyed(EPOCH))
     );
     assert_eq!(
@@ -554,7 +701,7 @@ fn a_destroyed_epoch_is_refused() {
             EPOCH,
             &mut CounterEntropy(1),
             &identity(),
-            &ExtentKey::from_bytes(range(0x40))
+            &ExtentKey::from_bytes(&range(0x40))
         ),
         Err(CryptoError::EpochDestroyed(EPOCH))
     );
@@ -576,25 +723,22 @@ fn a_destroyed_epoch_is_refused() {
     // epoch is untouched.
     assert_eq!(provider.destroy_epoch(EPOCH), Ok(()));
     assert_eq!(
-        provider.add_epoch(EPOCH, range(0xa0)),
+        provider.add_epoch(EPOCH, &range(0xa0)),
         Err(CryptoError::EpochDestroyed(EPOCH))
     );
-    assert!(provider.volume_secret(EPOCH + 1).is_ok());
+    assert_eq!(secret(&provider, EPOCH + 1), Ok(()));
 }
 
 #[test]
 fn the_fixture_provider_refuses_unknown_and_duplicate_epochs() {
     let mut provider = provider();
-    assert_eq!(
-        provider.volume_secret(99).map(|_| ()),
-        Err(CryptoError::UnknownEpoch(99))
-    );
+    assert_eq!(secret(&provider, 99), Err(CryptoError::UnknownEpoch(99)));
     assert_eq!(
         provider.destroy_epoch(99),
         Err(CryptoError::UnknownEpoch(99))
     );
     assert_eq!(
-        provider.add_epoch(EPOCH, range(0)),
+        provider.add_epoch(EPOCH, &range(0)),
         Err(CryptoError::EpochExists(EPOCH))
     );
     let (record, ciphertext) = sealed();
@@ -610,7 +754,7 @@ fn the_fixture_provider_refuses_unknown_and_duplicate_epochs() {
 
 #[test]
 fn a_failing_short_or_zero_entropy_source_is_an_error_never_a_zero_nonce() {
-    let key = ExtentKey::from_bytes(range(0x40));
+    let key = ExtentKey::from_bytes(&range(0x40));
     let sources: [&mut dyn EntropySource; 3] =
         [&mut FailingEntropy, &mut ShortEntropy, &mut ZeroEntropy];
     for entropy in sources {
@@ -687,6 +831,58 @@ fn entropy_running_out_part_way_through_a_seal_is_an_error() {
     assert_eq!(ciphertext, [0u8; EXTENT_BYTES]);
 }
 
+/// Claims success and returns the same nonzero bytes every time.
+struct StuckEntropy;
+
+impl EntropySource for StuckEntropy {
+    fn fill(&mut self, out: &mut [u8]) -> Result<usize, EntropyError> {
+        out.fill(0x5a);
+        Ok(out.len())
+    }
+}
+
+#[test]
+fn a_stuck_entropy_source_is_refused_within_one_seal() {
+    let mut ciphertext = [0x55u8; EXTENT_BYTES];
+    assert_eq!(
+        seal_extent(
+            &provider(),
+            EPOCH,
+            &mut StuckEntropy,
+            &identity(),
+            place(),
+            &plaintext(),
+            &mut ciphertext
+        ),
+        Err(CryptoError::EntropyUnavailable)
+    );
+    assert_eq!(ciphertext, [0u8; EXTENT_BYTES]);
+    // Each repeat on its own: data nonce = start of the key, wrap nonce = start of the
+    // key, wrap nonce = data nonce.
+    let key = range::<32>(0x40);
+    let cases: [[&[u8]; 3]; 3] = [
+        [&key, &key[..24], &range::<24>(0x80)],
+        [&key, &range::<24>(0x60), &key[..24]],
+        [&key, &range::<24>(0x60), &range::<24>(0x60)],
+    ];
+    for chunks in cases {
+        let mut ciphertext = [0x55u8; EXTENT_BYTES];
+        assert_eq!(
+            seal_extent(
+                &provider(),
+                EPOCH,
+                &mut ScriptedEntropy::new(&chunks),
+                &identity(),
+                place(),
+                &plaintext(),
+                &mut ciphertext
+            ),
+            Err(CryptoError::EntropyUnavailable)
+        );
+        assert_eq!(ciphertext, [0u8; EXTENT_BYTES]);
+    }
+}
+
 // Key record codec.
 
 #[test]
@@ -758,15 +954,10 @@ fn the_key_record_decoder_never_panics_on_arbitrary_bytes() {
 
 #[test]
 fn debug_output_shows_no_key_bytes() {
-    let key = ExtentKey::from_bytes([0xab; 32]);
-    let secret = VolumeSecret::new([0xcd; 32]);
+    let key = ExtentKey::from_bytes(&[0xab; 32]);
     let mut provider = FixtureKeyProvider::new();
-    provider.add_epoch(3, [0xef; 32]).unwrap();
-    for text in [
-        format!("{key:?}"),
-        format!("{secret:?}"),
-        format!("{provider:?}"),
-    ] {
+    provider.add_epoch(3, &[0xef; 32]).unwrap();
+    for text in [format!("{key:?}"), format!("{provider:?}")] {
         for needle in ["171", "205", "239", "ab", "cd", "ef", "AB", "CD", "EF"] {
             assert!(!text.contains(needle), "{text} contains {needle}");
         }

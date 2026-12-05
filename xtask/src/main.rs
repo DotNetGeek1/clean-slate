@@ -1373,6 +1373,12 @@ fn main() -> ExitCode {
     {
         env::set_var("CLEAN_SLATE_NET_STATIC", XTASK_LAB_NETWORK);
     }
+    if let Some(rustflags) = env::var_os("RUSTFLAGS") {
+        env::set_var(
+            "RUSTFLAGS",
+            with_soft_crypto_cfgs(&rustflags.to_string_lossy()),
+        );
+    }
     match run(env::args_os()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -1380,6 +1386,26 @@ fn main() -> ExitCode {
             ExitCode::from(1)
         }
     }
+}
+
+/// The `--cfg` flags `.cargo/config.toml` gives the bare-metal targets so the SlateFS crypto
+/// (#536) uses the software chacha20/poly1305 backends. A `RUSTFLAGS` variable replaces the
+/// config's lists, so every cargo run xtask starts gets them added to it.
+const SOFT_CRYPTO_CFGS: [&str; 2] = ["chacha20_force_soft", "poly1305_force_soft"];
+
+fn with_soft_crypto_cfgs(rustflags: &str) -> String {
+    let words: Vec<&str> = rustflags.split_whitespace().collect();
+    let mut out = rustflags.trim().to_owned();
+    for cfg in SOFT_CRYPTO_CFGS {
+        if !words.windows(2).any(|pair| pair == ["--cfg", cfg]) {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str("--cfg ");
+            out.push_str(cfg);
+        }
+    }
+    out
 }
 
 fn run(args: impl IntoIterator<Item = OsString>) -> Result<(), XtaskError> {
@@ -6437,6 +6463,54 @@ mod tests {
     use super::*;
     use std::sync::{Mutex, OnceLock};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn soft_crypto_cfgs_are_added_to_rustflags_once() {
+        assert_eq!(
+            with_soft_crypto_cfgs("-D warnings"),
+            "-D warnings --cfg chacha20_force_soft --cfg poly1305_force_soft"
+        );
+        assert_eq!(
+            with_soft_crypto_cfgs(""),
+            "--cfg chacha20_force_soft --cfg poly1305_force_soft"
+        );
+        let full = "-D warnings --cfg chacha20_force_soft --cfg poly1305_force_soft";
+        assert_eq!(with_soft_crypto_cfgs(full), full);
+        assert_eq!(
+            with_soft_crypto_cfgs("--cfg poly1305_force_soft"),
+            "--cfg poly1305_force_soft --cfg chacha20_force_soft"
+        );
+    }
+
+    /// The same cfgs reach every bare-metal build: the cargo config for plain cargo, the
+    /// workflow's RUSTFLAGS for CI (a RUSTFLAGS variable replaces the config's lists).
+    #[test]
+    fn soft_crypto_cfgs_are_in_the_cargo_config_and_the_workflow() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let config = fs::read_to_string(root.join(".cargo/config.toml")).expect("config");
+        for target in ["x86_64-unknown-uefi", "x86_64-unknown-none"] {
+            let section = config
+                .split(&format!("[target.{target}]"))
+                .nth(1)
+                .unwrap_or_else(|| panic!("no [target.{target}] in .cargo/config.toml"));
+            let rustflags = section.lines().find(|line| line.starts_with("rustflags"));
+            for cfg in SOFT_CRYPTO_CFGS {
+                assert!(
+                    rustflags.is_some_and(|line| line.contains(&format!("\"--cfg\", \"{cfg}\""))),
+                    "{target} rustflags lack --cfg {cfg}"
+                );
+            }
+        }
+        let workflow = fs::read_to_string(root.join(".github/workflows/pr.yml")).expect("pr.yml");
+        let rustflags = workflow
+            .lines()
+            .find(|line| line.trim_start().starts_with("RUSTFLAGS:"))
+            .expect("pr.yml sets RUSTFLAGS");
+        let value = rustflags
+            .split_once(':')
+            .map(|(_, value)| value.trim().trim_matches('"'));
+        assert_eq!(value.map(with_soft_crypto_cfgs).as_deref(), value);
+    }
 
     #[test]
     fn qemu_version_reads_the_emulator_line() {

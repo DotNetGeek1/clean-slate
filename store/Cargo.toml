@@ -11,6 +11,10 @@ path = "src/lib.rs"
 
 [features]
 userspace = []
+# Test-only key material: `slatefs::crypto::FixtureKeyProvider`, `ExtentKey::from_bytes` and
+# the single-step encrypt and wrap calls (#536). Only the store's own tests turn it on (the
+# dev-dependency on this package below); no production build may.
+test-fixtures = []
 
 [[bin]]
 name = "clean-slate-storage-userspace"
@@ -33,6 +37,8 @@ zeroize = { version = "=1.9.0", default-features = false }
 [dev-dependencies]
 # #532: crash tests run on the sector-level fault device.
 clean-slate-block = { path = "../block", features = ["alloc", "test-support"] }
+# #536: the store's own tests see `test-fixtures`.
+clean-slate-store = { path = ".", features = ["test-fixtures"] }
 
 [lints]
 workspace = true

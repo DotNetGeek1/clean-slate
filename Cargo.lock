@@ -465,6 +465,7 @@ dependencies = [
  "clean-slate-capability",
  "clean-slate-native-abi",
  "clean-slate-service-fixtures",
+ "clean-slate-store",
  "hkdf",
  "poly1305",
  "sha2",
