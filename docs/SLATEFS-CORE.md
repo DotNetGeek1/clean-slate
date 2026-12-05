@@ -265,6 +265,9 @@ FS3 v2 protocol clarifications, 2026-12-05 (transport choices section 7 left ope
 3. Header fields per op: `arg` is the read/write offset, truncate length, rename or link destination folder, list limit (1 to 64), or open-folder rights bits (as v1); `input length` is a read's requested bytes and nothing is copied in for it. Link names the temporary file in `object id`, the folder in `arg` and the name in the input. Rename's payload is exactly `u16, u16, names`. Fields an op does not use are zero, and an expected revision is allowed only on list and the mutations that name an object or folder (create-file, create-folder, write-at, truncate, rename, remove, link); others carry `u64::MAX`.
 4. Lookup, create-file, create-folder, open-folder, create-temporary and link return one returned record; list returns records packed back to back; read-at returns bytes; the rest return nothing. A record's kind is 0 file, 1 folder.
 5. The kernel attests holder, session (the live instance generation), the capability's resource id and rights, and the capacity after the header in the frame's payload; epoch, app and directory stay in the frame's own fields.
+6. The frame's epoch (the kernel's, from the capability) is the authority: when the capability is bound to the object's epoch, the header's epoch must equal it, and a different one is refused at submit as a stale handle is (`ESTALE`).
+7. Until #550 widens it deliberately, v2 is accepted only through a folder directory's capability other than the apps folder's; plain object capabilities (a picker's file handle), table directories (app state), fixed ids and the apps folder are refused. #550 must extend the #561 install-reporting rules to v2 before allowing the apps folder.
+8. Names refuse `.`, `..`, `/` and NUL, as the v1 folder ops do. The service, the runtime and record decoding must all use one name predicate: the names crate's (#535) once both are merged.
 
 ## References
 

@@ -3,12 +3,13 @@
 //!
 //! A v2 request rides the object request queue as a staged request of op
 //! [`OBJECT_OP_V2_REQUEST`]: the kernel authorises it through the capability it names exactly as
-//! the v1 op of the same rights and reach ([`authorising_op`]), binds and pins the caller's
-//! shared-buffer slice, and attests the holder, session, capability, rights and capacity in the
-//! frame after the header; the frame's epoch, app and directory are attested as for v1. The
-//! service gets a copy of the input in its staging area when it takes the request, and its
-//! completion is checked against the request before the kernel writes it into the slice. No
-//! tree logic runs here: which object a name reaches is the storage service's to decide.
+//! the v1 op of the same rights and reach ([`authorising_op`]), within the narrower boundary
+//! [`v2_boundary`] keeps until #550, binds and pins the caller's shared-buffer slice, and
+//! attests the holder, session, capability, rights and capacity in the frame after the header;
+//! the frame's epoch, app and directory are attested as for v1. The service gets a copy of the
+//! input in its staging area when it takes the request, and its completion is checked against
+//! the request before the kernel writes it into the slice. No tree logic runs here: which
+//! object a name reaches is the storage service's to decide.
 
 use clean_slate_native_abi::storage_v2::{
     check_slice, V2Attestation, V2Completion, V2Header, V2Op, V2_ATTESTATION_BYTES,
@@ -37,11 +38,38 @@ fn authorising_op(op: V2Op) -> u64 {
     }
 }
 
+/// The v2 boundary until #550 widens it deliberately, checked once the capability reaches the
+/// object:
+///
+/// - only a folder directory's capability (a fixed folder or a folder handle, with
+///   `DIRECTORY`) and never the apps folder's (whose install reporting, #561, has no v2 rules
+///   yet): no plain object capability (a picker's file handle, a `/tmp` object), no table
+///   directory (an app state directory), no fixed id;
+/// - the frame's epoch (the kernel's, from the capability) is the authority: when the
+///   capability is bound to an epoch for the object, the header's epoch must be that epoch, and
+///   a different one is refused as a stale handle is (`ESTALE`).
+fn v2_boundary(
+    header: &V2Header,
+    record: &CapabilityRecord,
+    epoch: u64,
+) -> Result<(), CapabilityError> {
+    let id = record.resource.id;
+    if !record.rights.contains(Rights::DIRECTORY)
+        || !directory::is_folder_directory(id)
+        || id == apps::APPS_DIRECTORY_ID
+    {
+        return Err(CapabilityError::WrongResource);
+    }
+    if epoch != clean_slate_service_fixtures::OBJECT_EPOCH_UNBOUND && header.epoch != epoch {
+        return Err(CapabilityError::StaleHandle);
+    }
+    Ok(())
+}
+
 /// `OBJECT_SUBOP_SUBMIT_V2`: `rsi` = object capability handle, `rdx`/`r10` = the 80-byte
 /// header, `r8` = the caller's shared-buffer handle, `r9` = the slice's capacity. Returns the
-/// request id or a native status.
+/// request id or a native status ([`submit_v2_for`]).
 pub(super) fn handle_submit_v2(frame: &mut SyscallContext) {
-    let raw_handle = frame.rsi;
     if frame.r10 != V2_HEADER_BYTES as u64
         || validate_user_pointer_range(frame.rdx, frame.r10).is_err()
     {
@@ -54,20 +82,6 @@ pub(super) fn handle_submit_v2(frame: &mut SyscallContext) {
         frame.rax = SYSCALL_EINVAL;
         return;
     }
-    let Ok(header) = V2Header::decode(&bytes) else {
-        frame.rax = SYSCALL_EINVAL;
-        return;
-    };
-    let capacity = frame.r9;
-    let rights_ok = header.op != V2Op::OpenFolder
-        || u32::try_from(header.arg)
-            .ok()
-            .and_then(Rights::from_bits)
-            .is_some();
-    if check_slice(&header, capacity, u64::MAX).is_err() || !rights_ok {
-        frame.rax = SYSCALL_EINVAL;
-        return;
-    }
     let holder = match current_holder() {
         Ok(holder) => holder,
         Err(_) => {
@@ -75,39 +89,91 @@ pub(super) fn handle_submit_v2(frame: &mut SyscallContext) {
             return;
         }
     };
-    let op = authorising_op(header.op);
-    let (epoch, directory, unledgered) =
-        match authorize_object_op(raw_handle, header.object_id, op, header.arg) {
-            Ok(authorized) => authorized,
-            Err(error) => {
-                log_deny(holder, header.object_id, op, error);
-                frame.rax = error.syscall_status();
-                return;
-            }
-        };
-    let (capability, rights) = with_capability_space(|table| {
-        CapabilityHandle::decode(raw_handle)
-            .ok()
-            .and_then(|handle| table.record(handle).ok())
-            .map_or((0, 0), |record| {
-                (record.resource.id, u64::from(record.rights.bits()))
-            })
-    });
-    let attestation = V2Attestation {
-        holder: holder.0,
+    let submit = V2Submit {
+        holder,
         session: crate::service::instance_generation::live_instance_generation_for_pid(holder.0)
             .map_or(0, |generation| u64::from(generation.0)),
-        capability,
-        rights,
-        capacity,
+        raw_handle: frame.rsi,
+        buffer_handle: frame.r8,
+        capacity: frame.r9,
     };
-    frame.rax = bind_and_queue(queue_mut(), holder, &header, attestation, epoch, frame.r8);
-    if !clean_slate_native_abi::status::is_status(frame.rax) {
-        set_request_origin(frame.rax, holder, directory);
+    frame.rax = submit_v2_for(submit, &bytes);
+}
+
+/// The caller's side of a v2 submit, as the syscall read it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct V2Submit {
+    pub holder: HolderId,
+    /// The holder's live instance generation, 0 for none.
+    pub session: u64,
+    /// The object capability the request goes through.
+    pub raw_handle: u64,
+    /// The caller's shared buffer.
+    pub buffer_handle: u64,
+    pub capacity: u64,
+}
+
+/// A v2 submit, with the header already copied in: decode and check the header and the slice's
+/// shape, authorise it ([`authorising_op`], [`v2_boundary`]; a refusal is audited and logged
+/// as v1's is), attest the capability record's resource id and rights with the holder, session
+/// and capacity, bind the slice ([`bind_and_queue`]) and attest the origin. Returns the request
+/// id or a native status.
+pub(super) fn submit_v2_for(submit: V2Submit, bytes: &[u8; V2_HEADER_BYTES]) -> u64 {
+    let holder = submit.holder;
+    let Ok(header) = V2Header::decode(bytes) else {
+        return SYSCALL_EINVAL;
+    };
+    let rights_ok = header.op != V2Op::OpenFolder
+        || u32::try_from(header.arg)
+            .ok()
+            .and_then(Rights::from_bits)
+            .is_some();
+    if check_slice(&header, submit.capacity, u64::MAX).is_err() || !rights_ok {
+        return SYSCALL_EINVAL;
+    }
+    let op = authorising_op(header.op);
+    let handle = CapabilityHandle::decode(submit.raw_handle).unwrap_or(CapabilityHandle::INVALID);
+    let authorized = authorize_object_op_for(
+        holder,
+        submit.raw_handle,
+        header.object_id,
+        op,
+        header.arg,
+        |record, epoch| {
+            v2_boundary(&header, record, epoch).inspect_err(|error| {
+                super::super::audit::record_decision(
+                    holder,
+                    record.resource,
+                    object_op_rights(op).unwrap_or(Rights::empty()),
+                    handle,
+                    record.provenance.depth,
+                    Err(*error),
+                );
+            })
+        },
+    );
+    let ((epoch, directory, unledgered), record) = match authorized {
+        Ok(authorized) => authorized,
+        Err(error) => {
+            log_deny(holder, header.object_id, op, error);
+            return error.syscall_status();
+        }
+    };
+    let attestation = V2Attestation {
+        holder: holder.0,
+        session: submit.session,
+        capability: record.resource.id,
+        rights: u64::from(record.rights.bits()),
+        capacity: submit.capacity,
+    };
+    let request_id = bind_and_queue(holder, &header, attestation, epoch, submit.buffer_handle);
+    if !clean_slate_native_abi::status::is_status(request_id) {
+        set_request_origin(request_id, holder, directory);
         if unledgered {
-            queue_mut().set_unledgered(frame.rax);
+            queue_mut().set_unledgered(request_id);
         }
     }
+    request_id
 }
 
 /// Binds the slice `[header.buffer_offset, + attestation.capacity)` of `holder`'s shared
@@ -117,9 +183,10 @@ pub(super) fn handle_submit_v2(frame: &mut SyscallContext) {
 /// which only the buffer's owner holds, over a range inside the buffer
 /// ([`object_io::pin_for_holder`]: checked arithmetic, audited). The buffer is pinned until
 /// the request completes or is reclaimed, so its frames stay the request's even if the owner
-/// unmaps or releases it. Returns the request id or a native status.
+/// unmaps or releases it. The queue is borrowed only after the pin, and a refused queueing
+/// leaves no slot holding the buffer, so its one unpin is the pin's only release. Returns the
+/// request id or a native status.
 pub(super) fn bind_and_queue(
-    queue: &mut ObjectRequestQueue,
     holder: HolderId,
     header: &V2Header,
     attestation: V2Attestation,
@@ -139,7 +206,8 @@ pub(super) fn bind_and_queue(
         Ok(buffer) => buffer,
         Err(status) => return status,
     };
-    match queue.submit_v2(holder, header, attestation, epoch, buffer) {
+    let queued = queue_mut().submit_v2(holder, header, attestation, epoch, buffer);
+    match queued {
         Ok(request_id) => request_id,
         Err(error) => {
             object_io::unpin(buffer);
@@ -160,7 +228,8 @@ pub(super) struct InServiceV2 {
 impl ObjectRequestQueue {
     /// Queues a v2 request whose slice the caller pinned: a staged request of
     /// [`OBJECT_OP_V2_REQUEST`] moving the header's copy-in bytes, with the header and the
-    /// attestation in its payload.
+    /// attestation in its payload. Every refusal comes before a slot holds the buffer: the slot
+    /// is written whole, in one step, and only then does it hold the pin.
     pub(super) fn submit_v2(
         &mut self,
         client: HolderId,
@@ -169,24 +238,30 @@ impl ObjectRequestQueue {
         epoch: u64,
         buffer: SharedBufferId,
     ) -> Result<u64, SyscallQueueError> {
-        let request_id = self.submit_staged(
-            client,
-            OBJECT_OP_V2_REQUEST,
-            header.object_id,
-            epoch,
-            0,
-            header.copy_in_len(),
-            buffer,
-            header.buffer_offset,
-        )?;
-        let slot = self
+        let len = usize::try_from(header.copy_in_len())
+            .map_err(|_| SyscallQueueError::PayloadTooLarge)?;
+        let index = self
             .slots
-            .iter_mut()
-            .find(|slot| slot.request_id == request_id)
-            .ok_or(SyscallQueueError::InvalidRequest)?;
+            .iter()
+            .position(|slot| slot.state == SlotState::Free)
+            .ok_or(SyscallQueueError::QueueFull)?;
+        let request_id = self.alloc_request_id();
+        let mut slot = ObjectRequestSlot::free();
+        slot.state = SlotState::Pending;
+        slot.client = client;
+        slot.request_id = request_id;
+        slot.op = OBJECT_OP_V2_REQUEST;
+        slot.object_id = header.object_id;
+        slot.epoch = epoch;
+        slot.len = len;
+        slot.native_statuses = true;
+        slot.staged = true;
+        slot.buffer = Some((buffer, header.buffer_offset));
         slot.payload[..V2_HEADER_BYTES].copy_from_slice(&header.encode());
         slot.payload[V2_HEADER_BYTES..V2_HEADER_BYTES + V2_ATTESTATION_BYTES]
             .copy_from_slice(&attestation.encode());
+        self.slots[index] = slot;
+        wake_all_registered(OBJECT_SERVICE_WORK_KEY);
         Ok(request_id)
     }
 
@@ -240,35 +315,38 @@ impl ObjectRequestQueue {
         Ok(buffer)
     }
 
-    /// Fails the in-service v2 request `request_id` with `status` and releases its pin.
-    fn fail_v2(&mut self, request_id: u64, status: u64) {
-        if let Ok(Some(buffer)) = self.service_complete_v2(request_id, status, 0) {
-            object_io::unpin(buffer);
-        }
+    /// Fails the in-service v2 request `request_id` with `status`; returns the buffer whose
+    /// pin the caller releases.
+    fn fail_v2(&mut self, request_id: u64, status: u64) -> Option<SharedBufferId> {
+        self.service_complete_v2(request_id, status, 0)
+            .ok()
+            .flatten()
     }
 }
 
 /// `OBJECT_SUBOP_SERVICE_COMPLETE` of a v2 request: `len` bytes the service wrote, read
 /// through `read_service(offset, out)` (its own memory). A zero `status` must come with a
 /// completion that decodes, answers the request's sequence and counts exactly the bytes after
-/// it, all within the slice's capacity ([`V2Completion::check`]); the kernel writes the
-/// completion it checked, then the output, into the client's slice, so a service changing its
-/// bytes after the check changes nothing the client reads as the completion. A malformed
-/// completion fails the request (`OBJECT_STATUS_STORE_ERROR`, so the client is never left
-/// waiting) and the call (`EINVAL`). A nonzero `status` fails the request with nothing written.
-/// Either way the pin is released.
+/// it, all within the slice's capacity ([`V2Completion::check`]). The kernel copies the output
+/// into the client's slice first and the completion it checked last, so a service changing its
+/// bytes after the check changes nothing the client reads as the completion, and a copy that
+/// fails part way leaves output bytes but never a completion. A malformed completion or a
+/// failed copy fails the request (`OBJECT_STATUS_STORE_ERROR`, so the client is never left
+/// waiting) and the call (`EINVAL`). A nonzero `status` fails the request with nothing
+/// written. Either way the pin is released, with no borrow of the queue held across the unpin.
 pub(super) fn complete_v2(
-    queue: &mut ObjectRequestQueue,
     request_id: u64,
     status: u64,
     len: u64,
     mut read_service: impl FnMut(u64, &mut [u8]) -> Result<(), ()>,
 ) -> u64 {
-    let Some(v2) = queue.in_service_v2(request_id) else {
+    let Some(v2) = queue_mut().in_service_v2(request_id) else {
         return SYSCALL_EINVAL;
     };
     if status != 0 {
-        queue.fail_v2(request_id, status);
+        if let Some(buffer) = queue_mut().fail_v2(request_id, status) {
+            object_io::unpin(buffer);
+        }
         return 0;
     }
     let mut head = [0u8; V2_COMPLETION_BYTES];
@@ -279,6 +357,13 @@ pub(super) fn complete_v2(
     let written = checked
         && object_io::for_each_chunk(
             v2.buffer,
+            v2.buffer_offset + V2_COMPLETION_BYTES as u64,
+            len - V2_COMPLETION_BYTES as u64,
+            |at, bytes| read_service(V2_COMPLETION_BYTES as u64 + at, bytes),
+        )
+        .is_ok()
+        && object_io::for_each_chunk(
+            v2.buffer,
             v2.buffer_offset,
             V2_COMPLETION_BYTES as u64,
             |at, bytes| {
@@ -287,22 +372,16 @@ pub(super) fn complete_v2(
                 Ok(())
             },
         )
-        .is_ok()
-        && object_io::for_each_chunk(
-            v2.buffer,
-            v2.buffer_offset + V2_COMPLETION_BYTES as u64,
-            len - V2_COMPLETION_BYTES as u64,
-            |at, bytes| read_service(V2_COMPLETION_BYTES as u64 + at, bytes),
-        )
         .is_ok();
     if !written {
-        queue.fail_v2(
-            request_id,
-            clean_slate_service_fixtures::OBJECT_STATUS_STORE_ERROR,
-        );
+        let failed = clean_slate_service_fixtures::OBJECT_STATUS_STORE_ERROR;
+        if let Some(buffer) = queue_mut().fail_v2(request_id, failed) {
+            object_io::unpin(buffer);
+        }
         return SYSCALL_EINVAL;
     }
-    match queue.service_complete_v2(request_id, 0, len) {
+    let completed = queue_mut().service_complete_v2(request_id, 0, len);
+    match completed {
         Ok(buffer) => {
             if let Some(buffer) = buffer {
                 object_io::unpin(buffer);
@@ -379,20 +458,15 @@ mod tests {
 
     /// What the storage service does with the request it takes: the kernel's copy of the
     /// input (`copy_buffer_to_staging` in the syscall), into its own staging area.
-    fn service_takes(queue: &mut ObjectRequestQueue) -> (ObjectServiceRequest, std::vec::Vec<u8>) {
-        let (request, staged) = queue.service_next_staged().expect("a request");
+    fn service_takes() -> (ObjectServiceRequest, std::vec::Vec<u8>) {
+        let (request, staged) = queue_mut().service_next_staged().expect("a request");
         let staged = staged.expect("a v2 request is staged");
         let input = read_buffer(staged.buffer, staged.buffer_offset, staged.len as usize);
         (request, input)
     }
 
-    fn complete_from(
-        queue: &mut ObjectRequestQueue,
-        request_id: u64,
-        status: u64,
-        bytes: &[u8],
-    ) -> u64 {
-        complete_v2(queue, request_id, status, bytes.len() as u64, |at, out| {
+    fn complete_from(request_id: u64, status: u64, bytes: &[u8]) -> u64 {
+        complete_v2(request_id, status, bytes.len() as u64, |at, out| {
             let at = at as usize;
             out.copy_from_slice(&bytes[at..at + out.len()]);
             Ok(())
@@ -418,19 +492,11 @@ mod tests {
         write_buffer(id, offset, b"note.txt");
         let header = create_file(7, 8, offset);
         let attested = attestation(512);
-        let mut queue = ObjectRequestQueue::new();
-        let request_id = bind_and_queue(
-            &mut queue,
-            HolderId(CLIENT),
-            &header,
-            attested,
-            0,
-            root.encode(),
-        );
+        let request_id = bind_and_queue(HolderId(CLIENT), &header, attested, 0, root.encode());
         assert!(!clean_slate_native_abi::status::is_status(request_id));
-        queue.set_origin(request_id, 0x21, HOME);
+        queue_mut().set_origin(request_id, 0x21, HOME);
 
-        let (request, input) = service_takes(&mut queue);
+        let (request, input) = service_takes();
         // The client rewrites its buffer once the service has the request: the service's copy
         // is what it was.
         write_buffer(id, offset, b"evil.txt");
@@ -480,9 +546,9 @@ mod tests {
         };
         reply[..V2_COMPLETION_BYTES].copy_from_slice(&completion.encode());
         let total = V2_COMPLETION_BYTES + output;
-        assert_eq!(complete_from(&mut queue, request_id, 0, &reply[..total]), 0);
+        assert_eq!(complete_from(request_id, 0, &reply[..total]), 0);
         assert_eq!(
-            queue.poll(HolderId(CLIENT), request_id, &mut []),
+            queue_mut().poll(HolderId(CLIENT), request_id, &mut []),
             Ok(total as u64)
         );
         let written = read_buffer(id, offset, total);
@@ -511,22 +577,8 @@ mod tests {
             Rights::READ,
         )
         .unwrap();
-        let mut queue = ObjectRequestQueue::new();
-        fn submit(
-            queue: &mut ObjectRequestQueue,
-            holder: u64,
-            header: V2Header,
-            capacity: u64,
-            handle: u64,
-        ) -> u64 {
-            bind_and_queue(
-                queue,
-                HolderId(holder),
-                &header,
-                attestation(capacity),
-                0,
-                handle,
-            )
+        fn submit(holder: u64, header: V2Header, capacity: u64, handle: u64) -> u64 {
+            bind_and_queue(HolderId(holder), &header, attestation(capacity), 0, handle)
         }
         let root = root.encode();
         let cases = [
@@ -620,7 +672,7 @@ mod tests {
             ),
         ];
         for (case, holder, header, capacity, handle, status) in cases {
-            let refused = submit(&mut queue, holder, header, capacity, handle);
+            let refused = submit(holder, header, capacity, handle);
             assert!(
                 clean_slate_native_abi::status::is_status(refused),
                 "{case}: {refused:#x}"
@@ -635,7 +687,6 @@ mod tests {
         )
         .unwrap();
         assert!(clean_slate_native_abi::status::is_status(submit(
-            &mut queue,
             CLIENT,
             create_file(1, 8, 0),
             64,
@@ -645,24 +696,20 @@ mod tests {
         release(id, &mut frames);
         assert!(is_reclaimed(id), "no refusal left a pin");
         assert!(clean_slate_native_abi::status::is_status(submit(
-            &mut queue,
             CLIENT,
             create_file(1, 8, 0),
             64,
             root
         )));
-        assert!(queue.service_next_staged().is_none(), "nothing was queued");
+        assert!(
+            queue_mut().service_next_staged().is_none(),
+            "nothing was queued"
+        );
         // The whole buffer is a slice it may use.
         let (whole, whole_root) = allocate_for_test(CLIENT, PAGE, &mut frames);
-        let accepted = submit(
-            &mut queue,
-            CLIENT,
-            create_file(1, 8, 0),
-            PAGE,
-            whole_root.encode(),
-        );
+        let accepted = submit(CLIENT, create_file(1, 8, 0), PAGE, whole_root.encode());
         assert!(!clean_slate_native_abi::status::is_status(accepted));
-        queue.reclaim_for_holder_releasing(HolderId(CLIENT), object_io::unpin);
+        queue_mut().reclaim_for_holder_releasing(HolderId(CLIENT), object_io::unpin);
         release(whole, &mut frames);
         assert!(is_reclaimed(whole));
     }
@@ -675,9 +722,7 @@ mod tests {
         let mut frames = test_frames(64);
         let (id, root) = allocate_for_test(CLIENT, PAGE, &mut frames);
         write_buffer(id, 0, b"kept");
-        let mut queue = ObjectRequestQueue::new();
         let request_id = bind_and_queue(
-            &mut queue,
             HolderId(CLIENT),
             &create_file(3, 4, 0),
             attestation(64),
@@ -686,7 +731,7 @@ mod tests {
         );
         release(id, &mut frames);
         assert!(!is_reclaimed(id), "pinned by the request");
-        let (_, input) = service_takes(&mut queue);
+        let (_, input) = service_takes();
         assert_eq!(input, b"kept");
         let completion = V2Completion {
             status: V2Status::Unsupported,
@@ -694,21 +739,17 @@ mod tests {
             generation: 0,
             returned: 0,
         };
-        assert_eq!(
-            complete_from(&mut queue, request_id, 0, &completion.encode()),
-            0
-        );
+        assert_eq!(complete_from(request_id, 0, &completion.encode()), 0);
         drain_pending(&mut frames);
         assert!(is_reclaimed(id), "freed with the completion");
         assert_eq!(
-            queue.poll(HolderId(CLIENT), request_id, &mut []),
+            queue_mut().poll(HolderId(CLIENT), request_id, &mut []),
             Ok(V2_COMPLETION_BYTES as u64)
         );
 
         // A client that exits with a request queued gives its pin back.
         let (id, root) = allocate_for_test(CLIENT, PAGE, &mut frames);
         bind_and_queue(
-            &mut queue,
             HolderId(CLIENT),
             &create_file(4, 4, 0),
             attestation(64),
@@ -717,7 +758,7 @@ mod tests {
         );
         release(id, &mut frames);
         assert_eq!(
-            queue.reclaim_for_holder_releasing(HolderId(CLIENT), object_io::unpin),
+            queue_mut().reclaim_for_holder_releasing(HolderId(CLIENT), object_io::unpin),
             1
         );
         drain_pending(&mut frames);
@@ -770,18 +811,16 @@ mod tests {
         for (case, bytes) in cases {
             let (id, root) = allocate_for_test(CLIENT, PAGE, &mut frames);
             write_buffer(id, 0, b"name");
-            let mut queue = ObjectRequestQueue::new();
             let request_id = bind_and_queue(
-                &mut queue,
                 HolderId(CLIENT),
                 &create_file(5, 4, 0),
                 attestation(64),
                 0,
                 root.encode(),
             );
-            service_takes(&mut queue);
+            service_takes();
             assert_eq!(
-                complete_from(&mut queue, request_id, 0, bytes),
+                complete_from(request_id, 0, bytes),
                 SYSCALL_EINVAL,
                 "{case}"
             );
@@ -791,7 +830,7 @@ mod tests {
                 "{case}: nothing written over the input"
             );
             assert_eq!(
-                queue.poll(HolderId(CLIENT), request_id, &mut []),
+                queue_mut().poll(HolderId(CLIENT), request_id, &mut []),
                 Err(SyscallQueueError::CompletionStatus(
                     object_status_to_native(
                         clean_slate_service_fixtures::OBJECT_STATUS_STORE_ERROR
@@ -804,20 +843,18 @@ mod tests {
         }
 
         let (id, root) = allocate_for_test(CLIENT, PAGE, &mut frames);
-        let mut queue = ObjectRequestQueue::new();
         let request_id = bind_and_queue(
-            &mut queue,
             HolderId(CLIENT),
             &create_file(5, 4, 0),
             attestation(64),
             0,
             root.encode(),
         );
-        service_takes(&mut queue);
+        service_takes();
         let status = clean_slate_service_fixtures::OBJECT_STATUS_STORE_ERROR;
-        assert_eq!(complete_from(&mut queue, request_id, status, &[]), 0);
+        assert_eq!(complete_from(request_id, status, &[]), 0);
         assert_eq!(
-            queue.poll(HolderId(CLIENT), request_id, &mut []),
+            queue_mut().poll(HolderId(CLIENT), request_id, &mut []),
             Err(SyscallQueueError::CompletionStatus(
                 object_status_to_native(status)
             ))
@@ -848,7 +885,6 @@ mod tests {
 
         let mut frames = test_frames(64);
         let (id, root) = allocate_for_test(CLIENT, PAGE, &mut frames);
-        let mut queue = ObjectRequestQueue::new();
         let header = V2Header {
             sequence: 9,
             object_id: directory::FOLDER_ID_BASE + 3,
@@ -856,49 +892,47 @@ mod tests {
             arg: 0,
             ..V2Header::new(V2Op::WriteAt)
         };
-        let request_id = bind_and_queue(
-            &mut queue,
-            HolderId(CLIENT),
-            &header,
-            attestation(64),
-            0,
-            root.encode(),
-        );
-        queue.set_origin(request_id, 0x21, HOME);
-        service_takes(&mut queue);
+        let request_id =
+            bind_and_queue(HolderId(CLIENT), &header, attestation(64), 0, root.encode());
+        queue_mut().set_origin(request_id, 0x21, HOME);
+        service_takes();
         for mode in FileAccess::ALL {
             assert_eq!(
-                queue.access_facts(request_id, header.object_id, mode),
+                queue_mut().access_facts(request_id, header.object_id, mode),
                 None,
                 "{mode:?}"
             );
-            assert_eq!(queue.access_facts(request_id, HOME, mode), None, "{mode:?}");
+            assert_eq!(
+                queue_mut().access_facts(request_id, HOME, mode),
+                None,
+                "{mode:?}"
+            );
         }
         let install = [0u8; apps::INSTALL_RECORD_BYTES];
         for removed in [false, true] {
             assert_eq!(
-                queue.take_app_record_facts(request_id, header.object_id, removed, &install),
+                queue_mut().take_app_record_facts(request_id, header.object_id, removed, &install),
                 None
             );
         }
-        assert_eq!(queue.done_open(HolderId(CLIENT), request_id), None);
+        assert_eq!(queue_mut().done_open(HolderId(CLIENT), request_id), None);
         // The v1 completions refuse it: the frame path and the staged path.
         assert_eq!(
-            queue.service_complete(request_id, 0, &[]),
+            queue_mut().service_complete(request_id, 0, &[]),
             Err(SyscallQueueError::InvalidRequest)
         );
         assert_eq!(
-            queue.service_complete_staged(request_id, 0, 16),
+            queue_mut().service_complete_staged(request_id, 0, 16),
             Err(SyscallQueueError::InvalidRequest)
         );
         // A v1 request is no v2 one.
-        let v1 = queue
+        let v1 = queue_mut()
             .submit_native_at(HolderId(CLIENT), OBJECT_OP_COMMIT, HOME, 0, 0, &[])
             .unwrap();
-        queue.service_next_staged();
-        assert_eq!(queue.in_service_v2(v1), None);
-        assert_eq!(complete_from(&mut queue, v1, 0, &[0; 32]), SYSCALL_EINVAL);
-        queue.reclaim_for_holder_releasing(HolderId(CLIENT), object_io::unpin);
+        queue_mut().service_next_staged();
+        assert_eq!(queue_mut().in_service_v2(v1), None);
+        assert_eq!(complete_from(v1, 0, &[0; 32]), SYSCALL_EINVAL);
+        queue_mut().reclaim_for_holder_releasing(HolderId(CLIENT), object_io::unpin);
         release(id, &mut frames);
         assert!(is_reclaimed(id));
     }
@@ -988,5 +1022,557 @@ mod tests {
         // A folder op needs a folder directory: a plain object capability has none.
         assert!(reach(&plain, V2Op::ReadAt, 0x5100_0000, 0).is_ok());
         assert!(reach(&plain, V2Op::Lookup, 0x5100_0000, 0).is_err());
+    }
+
+    const ALL: Rights = Rights::READ.union(Rights::WRITE).union(Rights::DIRECTORY);
+    const FOLDER: u64 = directory::FOLDER_ID_BASE + 20;
+    const FILE: u64 = directory::FOLDER_ID_BASE + 21;
+
+    /// `holder`'s root capability on `resource`, in the kernel's table.
+    fn grant(holder: u64, resource: ResourceRef, rights: Rights) -> u64 {
+        crate::capability::grant_root(HolderId(holder), resource, rights)
+            .expect("grant")
+            .encode()
+    }
+
+    /// The syscall's submit for `CLIENT` (session 7) through capability `handle`.
+    fn submit_through(handle: u64, buffer: u64, capacity: u64, header: &V2Header) -> u64 {
+        submit_v2_for(
+            V2Submit {
+                holder: HolderId(CLIENT),
+                session: 7,
+                raw_handle: handle,
+                buffer_handle: buffer,
+                capacity,
+            },
+            &header.encode(),
+        )
+    }
+
+    /// A valid header for `op` on store ids under a folder directory, `sequence` 1.
+    fn header_for(op: V2Op) -> V2Header {
+        let mut header = V2Header::new(op);
+        header.sequence = 1;
+        header.object_id = FOLDER;
+        match op {
+            V2Op::Lookup | V2Op::CreateFile | V2Op::CreateFolder | V2Op::Remove => {
+                header.input_len = 4;
+            }
+            V2Op::List => header.arg = 8,
+            V2Op::ReadAt | V2Op::WriteAt => {
+                header.object_id = FILE;
+                header.input_len = 8;
+            }
+            V2Op::Truncate => header.object_id = FILE,
+            V2Op::Rename => {
+                header.input_len = 6;
+                header.arg = FOLDER;
+            }
+            V2Op::Link => {
+                header.object_id = FILE;
+                header.input_len = 4;
+                header.arg = FOLDER;
+            }
+            V2Op::Commit | V2Op::OpenFolder | V2Op::CreateTemporary => {}
+        }
+        header
+    }
+
+    fn occupied() -> usize {
+        queue_mut()
+            .slots
+            .iter()
+            .filter(|slot| slot.state != SlotState::Free)
+            .count()
+    }
+
+    fn drop_requests() {
+        queue_mut().reclaim_for_holder_releasing(HolderId(CLIENT), object_io::unpin);
+    }
+
+    fn newest_sequence() -> u64 {
+        crate::capability::audit::with_audit_log(|log| log.newest_sequence().unwrap_or(0))
+    }
+
+    /// The audit records after sequence `first`.
+    fn records_after(first: u64) -> std::vec::Vec<AuditEvent> {
+        crate::capability::audit::with_audit_log(|log| {
+            let newest = log.newest_sequence().unwrap_or(0);
+            (first + 1..=newest)
+                .filter_map(|seq| log.get(seq))
+                .collect()
+        })
+    }
+
+    fn refused_by(records: &[AuditEvent], error: CapabilityError) -> bool {
+        let outcome = clean_slate_capability::AuditOutcome::from_result(Err(error));
+        records
+            .iter()
+            .any(|event| event.kind == AuditKind::Authorize && event.outcome == outcome)
+    }
+
+    /// M3: the syscall glue attests the capability record's resource id and rights with the
+    /// caller's holder, session and the capacity; the frame's directory and app are the
+    /// kernel's.
+    #[test]
+    fn the_submit_attests_the_capability_record_and_the_caller() {
+        let mut frames = test_frames(64);
+        let (id, root) = allocate_for_test(CLIENT, PAGE, &mut frames);
+        let home = grant(CLIENT, ResourceRef::object(HOME), ALL);
+        write_buffer(id, 0, b"note");
+        let request_id = submit_through(home, root.encode(), 256, &header_for(V2Op::Lookup));
+        assert!(!clean_slate_native_abi::status::is_status(request_id));
+        let (request, input) = service_takes();
+        assert_eq!((request.request_id, &input[..]), (request_id, &b"note"[..]));
+        let record = with_capability_space(|table| {
+            table
+                .record(CapabilityHandle::decode(home).unwrap())
+                .unwrap()
+        });
+        assert_eq!(
+            V2Attestation::decode(&request.payload[V2_HEADER_BYTES..V2_FRAME_PAYLOAD_BYTES]),
+            Some(V2Attestation {
+                holder: CLIENT,
+                session: 7,
+                capability: record.resource.id,
+                rights: u64::from(record.rights.bits()),
+                capacity: 256,
+            })
+        );
+        assert_eq!(record.resource.id, HOME);
+        assert_eq!(request.directory, HOME);
+        assert_eq!(request.app, crate::service::net_app::app_of_live(CLIENT));
+        drop_requests();
+        release(id, &mut frames);
+        assert!(is_reclaimed(id));
+    }
+
+    /// M3: `arg` is what authorisation sees: a rename's or a link's destination must be the
+    /// capability's folder or a store id, and an open's rights must be rights bits.
+    #[test]
+    fn the_header_arg_reaches_authorisation() {
+        let mut frames = test_frames(64);
+        let (id, root) = allocate_for_test(CLIENT, PAGE, &mut frames);
+        let home = grant(CLIENT, ResourceRef::object(HOME), ALL);
+        let fixed = directory::entry_object_id(HOME, 0);
+        for op in [V2Op::Rename, V2Op::Link] {
+            let to_fixed = V2Header {
+                arg: fixed,
+                ..header_for(op)
+            };
+            assert_eq!(
+                submit_through(home, root.encode(), 64, &to_fixed),
+                SYSCALL_EACCES,
+                "{op:?} to a fixed id"
+            );
+            assert_eq!(occupied(), 0);
+            for to in [HOME, FOLDER] {
+                let header = V2Header {
+                    arg: to,
+                    ..header_for(op)
+                };
+                let accepted = submit_through(home, root.encode(), 64, &header);
+                assert!(
+                    !clean_slate_native_abi::status::is_status(accepted),
+                    "{op:?}"
+                );
+                drop_requests();
+            }
+        }
+        let bad_rights = V2Header {
+            arg: u64::from(u32::MAX),
+            ..header_for(V2Op::OpenFolder)
+        };
+        assert_eq!(
+            submit_through(home, root.encode(), 64, &bad_rights),
+            SYSCALL_EINVAL
+        );
+        let open = V2Header {
+            arg: u64::from(Rights::READ.bits()),
+            ..header_for(V2Op::OpenFolder)
+        };
+        assert!(!clean_slate_native_abi::status::is_status(submit_through(
+            home,
+            root.encode(),
+            64,
+            &open
+        )));
+        drop_requests();
+        release(id, &mut frames);
+        assert!(is_reclaimed(id));
+    }
+
+    /// M3: a names-only capability lists and looks up unledgered; a reading one is ledgered.
+    #[test]
+    fn a_names_only_lookup_is_unledgered() {
+        let mut frames = test_frames(64);
+        let (id, root) = allocate_for_test(CLIENT, PAGE, &mut frames);
+        let names = grant(
+            CLIENT,
+            ResourceRef::object(HOME),
+            Rights::INSPECT.union(Rights::DIRECTORY),
+        );
+        let reading = grant(CLIENT, ResourceRef::object(HOME), ALL);
+        for (handle, unledgered) in [(names, true), (reading, false)] {
+            for op in [V2Op::Lookup, V2Op::List] {
+                let request_id = submit_through(handle, root.encode(), 64, &header_for(op));
+                let slot = queue_mut()
+                    .slots
+                    .iter()
+                    .find(|slot| slot.request_id == request_id)
+                    .copied()
+                    .expect("queued");
+                assert_eq!(slot.unledgered, unledgered, "{op:?}");
+                drop_requests();
+            }
+        }
+        // Names only reads nothing.
+        assert_eq!(
+            submit_through(names, root.encode(), 64, &header_for(V2Op::ReadAt)),
+            SYSCALL_EACCES
+        );
+        release(id, &mut frames);
+        assert!(is_reclaimed(id));
+    }
+
+    /// M3: every opcode keeps its own rights. Through a read-only capability the reads are
+    /// queued and every change is refused with no slot taken: authorising every opcode as a
+    /// lookup would fail here.
+    #[test]
+    fn a_change_through_a_read_only_capability_is_refused() {
+        let mut frames = test_frames(64);
+        let (id, root) = allocate_for_test(CLIENT, PAGE, &mut frames);
+        let read_only = grant(
+            CLIENT,
+            ResourceRef::object(HOME),
+            Rights::READ.union(Rights::DIRECTORY),
+        );
+        for op in V2Op::ALL {
+            let result = submit_through(read_only, root.encode(), 64, &header_for(op));
+            let reads = matches!(
+                op,
+                V2Op::Lookup | V2Op::List | V2Op::ReadAt | V2Op::OpenFolder
+            );
+            if reads {
+                assert!(!clean_slate_native_abi::status::is_status(result), "{op:?}");
+                drop_requests();
+            } else {
+                assert_eq!(result, SYSCALL_EACCES, "{op:?}");
+                assert_eq!(occupied(), 0, "{op:?}");
+            }
+        }
+        release(id, &mut frames);
+        assert!(is_reclaimed(id));
+    }
+
+    /// M1: through a capability bound to an epoch, the header's epoch must be the kernel's;
+    /// a different one is refused as a stale handle is, audited, with no slot and no pin. An
+    /// object the capability reaches unbound, and an unbound capability, are unaffected.
+    #[test]
+    fn the_header_epoch_must_match_a_bound_capability() {
+        let mut frames = test_frames(64);
+        let (id, root) = allocate_for_test(CLIENT, PAGE, &mut frames);
+        let bound = grant(
+            CLIENT,
+            ResourceRef {
+                class: ResourceClass::PersistentObject,
+                id: HOME,
+                instance_generation: 5,
+            },
+            ALL,
+        );
+        let at_home = |epoch| V2Header {
+            object_id: HOME,
+            epoch,
+            ..header_for(V2Op::Lookup)
+        };
+        let first = newest_sequence();
+        assert_eq!(
+            submit_through(bound, root.encode(), 64, &at_home(4)),
+            CapabilityError::StaleHandle.syscall_status()
+        );
+        assert!(refused_by(
+            &records_after(first),
+            CapabilityError::StaleHandle
+        ));
+        assert_eq!(occupied(), 0);
+        let accepted = submit_through(bound, root.encode(), 64, &at_home(5));
+        assert!(!clean_slate_native_abi::status::is_status(accepted));
+        let (request, _) = service_takes();
+        assert_eq!((request.request_id, request.epoch), (accepted, 5));
+        drop_requests();
+        // A store id under the bound folder is reached unbound: its epoch is the service's.
+        let below = V2Header {
+            epoch: 9,
+            ..header_for(V2Op::Lookup)
+        };
+        assert!(!clean_slate_native_abi::status::is_status(submit_through(
+            bound,
+            root.encode(),
+            64,
+            &below
+        )));
+        drop_requests();
+        let unbound = grant(CLIENT, ResourceRef::object(HOME), ALL);
+        assert!(!clean_slate_native_abi::status::is_status(submit_through(
+            unbound,
+            root.encode(),
+            64,
+            &at_home(9)
+        )));
+        drop_requests();
+        release(id, &mut frames);
+        assert!(is_reclaimed(id), "no refusal left a pin");
+    }
+
+    /// M2: only a folder directory's capability other than the apps folder's carries v2. A
+    /// plain object capability, a table directory (an app state directory), the apps folder
+    /// and a picker's file handle are each refused and audited, with no slot and no pin; a
+    /// folder handle is accepted.
+    #[test]
+    fn v2_goes_only_through_a_folder_directory_other_than_the_apps_folder() {
+        let mut frames = test_frames(64);
+        let (id, root) = allocate_for_test(CLIENT, PAGE, &mut frames);
+        let plain_id = 0x5100_0000;
+        let plain = grant(
+            CLIENT,
+            ResourceRef::object(plain_id),
+            Rights::READ.union(Rights::WRITE),
+        );
+        let state_id = directory::app_state_directory_id(0x5303);
+        let state = grant(CLIENT, ResourceRef::object(state_id), ALL);
+        let apps_folder = grant(CLIENT, ResourceRef::object(apps::APPS_DIRECTORY_ID), ALL);
+        let picker_home = grant(OTHER, ResourceRef::object(HOME), ALL);
+        let picked = mint_picked_in(
+            unsafe { capability_space_mut() },
+            HolderId(OTHER),
+            HolderId(CLIENT),
+            PickTicket {
+                session: 1,
+                mode: PICK_MODE_SAVE,
+                parent: picker_home,
+                parent_resource: HOME,
+            },
+            FILE,
+        )
+        .expect("picked file")
+        .encode();
+        let read_at = |object| V2Header {
+            object_id: object,
+            ..header_for(V2Op::ReadAt)
+        };
+        let lookup_in = |object| V2Header {
+            object_id: object,
+            ..header_for(V2Op::Lookup)
+        };
+        let cases = [
+            ("a plain object capability", plain, read_at(plain_id)),
+            (
+                "an app state directory",
+                state,
+                read_at(directory::entry_object_id(state_id, 0)),
+            ),
+            (
+                "the apps folder",
+                apps_folder,
+                lookup_in(apps::APPS_DIRECTORY_ID),
+            ),
+            ("a picker's file handle", picked, read_at(FILE)),
+        ];
+        for (case, handle, header) in cases {
+            let first = newest_sequence();
+            assert_eq!(
+                submit_through(handle, root.encode(), 64, &header),
+                SYSCALL_EACCES,
+                "{case}"
+            );
+            assert!(
+                refused_by(&records_after(first), CapabilityError::WrongResource),
+                "{case} is audited"
+            );
+            assert_eq!(occupied(), 0, "{case}");
+        }
+        let home = grant(CLIENT, ResourceRef::object(HOME), ALL);
+        let handle = mint_folder_in(
+            unsafe { capability_space_mut() },
+            HolderId(CLIENT),
+            OpenedFolder {
+                open: OpenFolder {
+                    parent: home,
+                    parent_resource: HOME,
+                    requested: Rights::empty(),
+                },
+                folder: FOLDER,
+            },
+        )
+        .expect("folder handle")
+        .encode();
+        assert!(!clean_slate_native_abi::status::is_status(submit_through(
+            handle,
+            root.encode(),
+            64,
+            &lookup_in(FOLDER)
+        )));
+        drop_requests();
+        release(id, &mut frames);
+        assert!(is_reclaimed(id));
+    }
+
+    /// A service that exits with a v2 request in service: the request goes back to pending,
+    /// keeps its pin, and the next `SERVICE_NEXT` copies the slice's input again.
+    #[test]
+    fn a_service_exit_requeues_a_v2_request_with_its_pin() {
+        let mut frames = test_frames(64);
+        let (id, root) = allocate_for_test(CLIENT, PAGE, &mut frames);
+        write_buffer(id, 0, b"abcd");
+        let request_id = bind_and_queue(
+            HolderId(CLIENT),
+            &create_file(2, 4, 0),
+            attestation(64),
+            0,
+            root.encode(),
+        );
+        assert_eq!(service_takes().1, b"abcd");
+        write_buffer(id, 0, b"wxyz");
+        assert_eq!(queue_mut().requeue_in_service(), 1);
+        release(id, &mut frames);
+        assert!(!is_reclaimed(id), "the pin stays");
+        let (request, input) = service_takes();
+        assert_eq!((request.request_id, &input[..]), (request_id, &b"wxyz"[..]));
+        let done = V2Completion {
+            status: V2Status::Unsupported,
+            sequence: 2,
+            generation: 0,
+            returned: 0,
+        };
+        assert_eq!(complete_from(request_id, 0, &done.encode()), 0);
+        drain_pending(&mut frames);
+        assert!(is_reclaimed(id));
+    }
+
+    /// A full queue refuses a v2 request with exactly one unpin: the buffer is reclaimed (no
+    /// pin left) and the unpin did not run twice (its count would underflow).
+    #[test]
+    fn a_full_queue_releases_the_pin_once() {
+        let mut frames = test_frames(64);
+        let (id, root) = allocate_for_test(CLIENT, PAGE, &mut frames);
+        for _ in 0..OBJECT_REQUEST_SLOTS {
+            queue_mut()
+                .submit_native_at(HolderId(CLIENT), OBJECT_OP_COMMIT, HOME, 0, 0, &[])
+                .unwrap();
+        }
+        assert_eq!(
+            bind_and_queue(
+                HolderId(CLIENT),
+                &create_file(1, 4, 0),
+                attestation(64),
+                0,
+                root.encode(),
+            ),
+            SYSCALL_ENOSPC
+        );
+        drop_requests();
+        release(id, &mut frames);
+        assert!(is_reclaimed(id));
+    }
+
+    /// A client that exits while its v2 request is in service gives its pin back; the
+    /// service's later completion is refused and releases nothing twice. A second completion
+    /// of a completed request is refused the same way.
+    #[test]
+    fn a_completion_after_the_client_left_or_a_second_one_is_refused() {
+        let done = |sequence| V2Completion {
+            status: V2Status::Unsupported,
+            sequence,
+            generation: 0,
+            returned: 0,
+        };
+        let mut frames = test_frames(64);
+        let (id, root) = allocate_for_test(CLIENT, PAGE, &mut frames);
+        let request_id = bind_and_queue(
+            HolderId(CLIENT),
+            &create_file(3, 4, 0),
+            attestation(64),
+            0,
+            root.encode(),
+        );
+        service_takes();
+        assert_eq!(
+            queue_mut().reclaim_for_holder_releasing(HolderId(CLIENT), object_io::unpin),
+            1
+        );
+        assert_eq!(
+            complete_from(request_id, 0, &done(3).encode()),
+            SYSCALL_EINVAL
+        );
+        release(id, &mut frames);
+        assert!(is_reclaimed(id));
+
+        let (id, root) = allocate_for_test(CLIENT, PAGE, &mut frames);
+        let request_id = bind_and_queue(
+            HolderId(CLIENT),
+            &create_file(4, 4, 0),
+            attestation(64),
+            0,
+            root.encode(),
+        );
+        service_takes();
+        assert_eq!(complete_from(request_id, 0, &done(4).encode()), 0);
+        assert_eq!(
+            complete_from(request_id, 0, &done(4).encode()),
+            SYSCALL_EINVAL
+        );
+        assert_eq!(
+            queue_mut().poll(HolderId(CLIENT), request_id, &mut []),
+            Ok(V2_COMPLETION_BYTES as u64)
+        );
+        release(id, &mut frames);
+        assert!(is_reclaimed(id));
+    }
+
+    /// L1: an output copy that faults fails the request, and the slice never holds a
+    /// completion: the output goes first and the checked completion last.
+    #[test]
+    fn an_output_copy_that_faults_leaves_no_completion() {
+        let mut frames = test_frames(64);
+        let (id, root) = allocate_for_test(CLIENT, PAGE, &mut frames);
+        write_buffer(id, 0, b"name");
+        let request_id = bind_and_queue(
+            HolderId(CLIENT),
+            &create_file(6, 4, 0),
+            attestation(64),
+            0,
+            root.encode(),
+        );
+        service_takes();
+        let mut reply = [0u8; 40];
+        reply[..V2_COMPLETION_BYTES].copy_from_slice(
+            &V2Completion {
+                status: V2Status::Ok,
+                sequence: 6,
+                generation: 1,
+                returned: 8,
+            }
+            .encode(),
+        );
+        let faulted = complete_v2(request_id, 0, reply.len() as u64, |at, out| {
+            if at >= V2_COMPLETION_BYTES as u64 {
+                return Err(());
+            }
+            let at = at as usize;
+            out.copy_from_slice(&reply[at..at + out.len()]);
+            Ok(())
+        });
+        assert_eq!(faulted, SYSCALL_EINVAL);
+        assert!(V2Completion::decode(&read_buffer(id, 0, V2_COMPLETION_BYTES)).is_err());
+        assert_eq!(read_buffer(id, 0, 4), b"name");
+        assert_eq!(
+            queue_mut().poll(HolderId(CLIENT), request_id, &mut []),
+            Err(SyscallQueueError::CompletionStatus(
+                object_status_to_native(clean_slate_service_fixtures::OBJECT_STATUS_STORE_ERROR)
+            ))
+        );
+        release(id, &mut frames);
+        assert!(is_reclaimed(id));
     }
 }

@@ -47,8 +47,7 @@ use crate::sync::global_cell::GlobalCell;
 use crate::time::{monotonic_ns, tsc_hz};
 
 use super::{
-    authorize_current, authorize_current_class, capability_space_mut, current_holder, grant_root,
-    with_capability_space,
+    authorize_current, capability_space_mut, current_holder, grant_root, with_capability_space,
 };
 
 /// #537: the v2 storage service request transport.
@@ -1623,26 +1622,52 @@ fn authorize_object_op(
     offset: u64,
 ) -> Result<(u64, u64, bool), CapabilityError> {
     let holder = current_holder().map_err(|_| CapabilityError::UnauthorizedHolder)?;
+    authorize_object_op_for(holder, raw_handle, object_id, op, offset, |_, _| Ok(()))
+        .map(|(reach, _)| reach)
+}
+
+/// [`authorize_object_op`] for an explicit `holder` (#537), returning the capability record as
+/// well. `also` is checked with the record and the epoch once the capability reaches the
+/// object, and its refusal is handled as a reach refusal (a ledgered directory's is an access
+/// record).
+fn authorize_object_op_for(
+    holder: HolderId,
+    raw_handle: u64,
+    object_id: u64,
+    op: u64,
+    offset: u64,
+    also: impl FnOnce(&CapabilityRecord, u64) -> Result<(), CapabilityError>,
+) -> Result<((u64, u64, bool), CapabilityRecord), CapabilityError> {
     let required = object_op_rights(op).ok_or(CapabilityError::InvalidHandle)?;
-    let record = authorize_current_class(raw_handle, ResourceClass::PersistentObject, required)?;
-    let (epoch, directory, unledgered) =
-        match with_capability_space(|table| object_op_reach(table, &record, op, object_id, offset))
-        {
-            Ok(reach) => reach,
-            Err((error, directory)) => {
-                if directory != OBJECT_NO_DIRECTORY && directory::is_ledgered(directory) {
-                    let facts = AccessFacts {
-                        client: holder,
-                        app: crate::service::net_app::app_of_live(holder.0),
-                        directory,
-                    };
-                    super::audit::record(refused_access_event(facts, object_id, op, error));
-                }
-                return Err(error);
+    let record = super::authorize_holder_class(
+        holder,
+        raw_handle,
+        ResourceClass::PersistentObject,
+        required,
+    )?;
+    let reach =
+        with_capability_space(|table| object_op_reach(table, &record, op, object_id, offset))
+            .and_then(|(epoch, directory, unledgered)| {
+                also(&record, epoch)
+                    .map(|()| (epoch, directory, unledgered))
+                    .map_err(|error| (error, directory))
+            });
+    let (epoch, directory, unledgered) = match reach {
+        Ok(reach) => reach,
+        Err((error, directory)) => {
+            if directory != OBJECT_NO_DIRECTORY && directory::is_ledgered(directory) {
+                let facts = AccessFacts {
+                    client: holder,
+                    app: crate::service::net_app::app_of_live(holder.0),
+                    directory,
+                };
+                super::audit::record(refused_access_event(facts, object_id, op, error));
             }
-        };
+            return Err(error);
+        }
+    };
     log_allowed(holder, object_id, op);
-    Ok((epoch, directory, unledgered))
+    Ok(((epoch, directory, unledgered), record))
 }
 
 /// The rights the capability check of `op` asks for: a listing or a lookup needs `DIRECTORY`,
@@ -2653,7 +2678,7 @@ fn handle_service_complete(frame: &mut SyscallContext) {
     }
     if let Some((OBJECT_OP_V2_REQUEST, _)) = staged {
         let src = frame.r8;
-        frame.rax = v2::complete_v2(queue_mut(), request_id, status, len as u64, |at, out| {
+        frame.rax = v2::complete_v2(request_id, status, len as u64, |at, out| {
             copy_from_user(out, src + at).map_err(|_| ())
         });
         return;
