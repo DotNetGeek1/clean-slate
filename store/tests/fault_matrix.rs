@@ -34,7 +34,8 @@
 //!   power loss. On an honest device that keeps it, no crash, including one
 //!   during the first `format`, leaves the image refused. That holds with 512
 //!   and 4096-byte sectors, and with 4 KiB sectors written as 512-byte patches
-//!   (a superblock's meaningful bytes sit in its first 512);
+//!   (a superblock's meaningful bytes sit in its first 512). The modes and
+//!   disks each test runs are listed in `docs/DEVELOPMENT.md`;
 //! - as defence in depth, on an honest device whose writes tear at any byte,
 //!   an image is refused only when the first `format` was interrupted, and
 //!   then as `InterruptedFormat`. No format order avoids such refusals: the
@@ -57,9 +58,9 @@ use std::time::Instant;
 
 use clean_slate_block::fake::FakeBlockDevice;
 use clean_slate_block::fault_device::{
-    random_subset, subset_plans, whole_write_plans, write_prefix_plans, CrashStep, Dishonesty,
-    FailedFlush, FailedWrite, FailureRecord, FaultConfig, FaultDevice, OpKind, OpOutcome, OpRef,
-    Patch, PowerLoss, SplitMix64 as Rng,
+    plan_is_honest, random_subset, subset_plans, whole_write_plans, write_prefix_plans, CrashStep,
+    Dishonesty, FailedFlush, FailedWrite, FailureRecord, FaultConfig, FaultDevice, OpKind,
+    OpOutcome, OpRef, Patch, PowerLoss, SplitMix64 as Rng,
 };
 use clean_slate_block::{
     BlockDevice, BlockDeviceId, BlockGeometry, BlockIoError, BlockTransportError,
@@ -107,6 +108,10 @@ const FLIP_BITS: &[usize] = &[0, 32, 33, 40, 64, 96];
 /// Plans sampled when the pending sectors (or writes) are too many to
 /// enumerate.
 const SAMPLED_PLANS: usize = 64;
+/// Sector-level subsets sampled per crash in the split and failed-I/O retry
+/// modes, whose crashes are many (eight patches a sector, or a crash at
+/// every operation after each failure).
+const SMALL_SAMPLED_PLANS: usize = 16;
 
 /// Logical sector size, pending-patch size and fixed seed count of one run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -124,13 +129,13 @@ const DISK_512: Disk = Disk {
 const DISK_4K: Disk = Disk {
     sector: 4096,
     patch: 4096,
-    seeds: 4,
+    seeds: 2,
 };
 /// 4 KiB sectors whose writes split at 512-byte boundaries.
 const DISK_4K_SPLIT: Disk = Disk {
     sector: 4096,
     patch: 512,
-    seeds: 4,
+    seeds: 2,
 };
 
 fn geometry(disk: Disk) -> BlockGeometry {
@@ -315,20 +320,37 @@ struct Run {
     last_acked: Option<u64>,
 }
 
-/// Format and run `workload`, stopping at the first operation that fails: the
-/// power loss, or an injected I/O error.
-fn run_workload(workload: &Workload, faults: FaultConfig, disk: Disk, protocol: Protocol) -> Run {
+/// Format and run `workload`, stopping at the power loss. An injected I/O
+/// error stops the run too, unless `retry`: then, the device still online,
+/// the failed `format` or `commit` is tried once more and the run goes on.
+fn run_workload(
+    workload: &Workload,
+    faults: FaultConfig,
+    disk: Disk,
+    protocol: Protocol,
+    retry: bool,
+) -> Run {
     let device = FaultDevice::new(geometry(disk), faults);
     let mut run = Run {
         device: device.clone(),
         snapshots: vec![Snapshot::new()],
         last_acked: None,
     };
-    let mut store = match ObjectStore::format(under(protocol, device)) {
-        Ok(store) => store,
-        Err(error) => {
-            assert!(run.device.crash_op().is_some(), "format failed: {error:?}");
-            return run;
+    let mut retried = false;
+    let mut may_retry = |run: &Run| {
+        let again = retry && !retried && !run.device.is_powered_off();
+        retried |= again;
+        again
+    };
+    let mut store = loop {
+        match ObjectStore::format(under(protocol, device.clone())) {
+            Ok(store) => break store,
+            Err(error) => {
+                assert!(run.device.crash_op().is_some(), "format failed: {error:?}");
+                if !may_retry(&run) {
+                    return run;
+                }
+            }
         }
     };
     run.last_acked = Some(0);
@@ -344,11 +366,18 @@ fn run_workload(workload: &Workload, faults: FaultConfig, disk: Disk, protocol: 
             }
         }
         run.snapshots.push(snapshot_of(&store));
-        match store.commit() {
-            Ok(()) => run.last_acked = Some(store.committed_generation()),
-            Err(error) => {
-                assert!(run.device.crash_op().is_some(), "commit failed: {error:?}");
-                return run;
+        loop {
+            match store.commit() {
+                Ok(()) => {
+                    run.last_acked = Some(store.committed_generation());
+                    break;
+                }
+                Err(error) => {
+                    assert!(run.device.crash_op().is_some(), "commit failed: {error:?}");
+                    if !may_retry(&run) {
+                        return run;
+                    }
+                }
             }
         }
     }
@@ -474,6 +503,10 @@ enum Mode {
     /// I/O error and the device stays online: a failed write that may have
     /// landed, or a failed flush that persisted nothing.
     FailedIo,
+    /// As `FailedIo`, but the store tries the failed `format` or `commit`
+    /// again on the still-online device and the workload goes on; then a
+    /// power loss interrupts each later operation in turn.
+    FailedIoRetry,
     /// Flushes are acknowledged without persisting; pending writes then
     /// persist in any subset and order, or tear.
     DroppedFlush,
@@ -488,7 +521,12 @@ impl Mode {
     fn is_honest(self) -> bool {
         matches!(
             self,
-            Self::Honest | Self::SectorAtomic | Self::Split | Self::Torn | Self::FailedIo
+            Self::Honest
+                | Self::SectorAtomic
+                | Self::Split
+                | Self::Torn
+                | Self::FailedIo
+                | Self::FailedIoRetry
         )
     }
 
@@ -497,7 +535,7 @@ impl Mode {
     fn is_sector_atomic(self) -> bool {
         matches!(
             self,
-            Self::Honest | Self::SectorAtomic | Self::Split | Self::FailedIo
+            Self::Honest | Self::SectorAtomic | Self::Split | Self::FailedIo | Self::FailedIoRetry
         )
     }
 
@@ -554,6 +592,10 @@ impl Matrix {
             protocol: Protocol::V4,
             seeds: disk.seeds,
         }
+    }
+
+    fn seeds(self, seeds: u64) -> Self {
+        Self { seeds, ..self }
     }
 
     fn under(self, protocol: Protocol, seeds: u64) -> Self {
@@ -802,6 +844,7 @@ fn device_faults(matrix: Matrix, clean: &Run, rng: &mut Rng) -> FaultConfig {
         | Mode::Split
         | Mode::Torn
         | Mode::FailedIo
+        | Mode::FailedIoRetry
         | Mode::BitFlip => base,
         Mode::DroppedFlush => {
             let flushes = log.iter().filter(|op| op.kind == OpKind::Flush).count();
@@ -840,44 +883,56 @@ fn device_faults(matrix: Matrix, clean: &Run, rng: &mut Rng) -> FaultConfig {
     }
 }
 
-/// The fault that ends the run at operation `prefix`: a power loss that
-/// interrupts it, or for `FailedIo` an I/O error on it (a failed write that
-/// landed or not, or a failed flush).
+/// The faults that end the run at operation `prefix`: a power loss that
+/// interrupts it or, in the failed-I/O modes, an I/O error on it: a failed
+/// write that landed and one that did not, or a failed flush.
 fn crash_point(
     matrix: Matrix,
     faults: &FaultConfig,
     clean: &Run,
     prefix: usize,
-    rng: &mut Rng,
-) -> FaultConfig {
+) -> Vec<FaultConfig> {
     let mut faults = faults.clone();
-    if matrix.mode != Mode::FailedIo {
-        faults.power_loss = Some(PowerLoss {
-            at: OpRef::Op(prefix),
-            completes: false,
-        });
-        return faults;
+    if !matches!(matrix.mode, Mode::FailedIo | Mode::FailedIoRetry) {
+        faults.power_loss = Some(power_loss_at(prefix));
+        return vec![faults];
     }
     let log = clean.device.log();
     let error = BlockIoError::Transport(BlockTransportError::ResetRequired);
     match log[prefix].kind {
-        OpKind::Write { .. } => faults.failed_writes.push(FailedWrite {
-            write: log[..prefix]
-                .iter()
-                .filter(|op| op.kind != OpKind::Flush)
-                .count(),
-            landed: rng.coin(),
-            error,
-        }),
-        OpKind::Flush => faults.failed_flushes.push(FailedFlush {
-            flush: log[..prefix]
-                .iter()
-                .filter(|op| op.kind == OpKind::Flush)
-                .count(),
-            error,
-        }),
+        OpKind::Write { .. } => [true, false]
+            .into_iter()
+            .map(|landed| {
+                let mut faults = faults.clone();
+                faults.failed_writes.push(FailedWrite {
+                    write: log[..prefix]
+                        .iter()
+                        .filter(|op| op.kind != OpKind::Flush)
+                        .count(),
+                    landed,
+                    error,
+                });
+                faults
+            })
+            .collect(),
+        OpKind::Flush => {
+            faults.failed_flushes.push(FailedFlush {
+                flush: log[..prefix]
+                    .iter()
+                    .filter(|op| op.kind == OpKind::Flush)
+                    .count(),
+                error,
+            });
+            vec![faults]
+        }
     }
-    faults
+}
+
+fn power_loss_at(op: usize) -> PowerLoss {
+    PowerLoss {
+        at: OpRef::Op(op),
+        completes: false,
+    }
 }
 
 /// Another LBA for a `blocks`-block write aimed at `lba`: the other
@@ -984,8 +1039,9 @@ fn crash_plans(mode: Mode, device: &FaultDevice, rng: &mut Rng) -> Vec<Vec<Crash
             plans.extend(write_prefix_plans(&pending, rng));
             plans
         }
+        Mode::FailedIoRetry => subset_plans(&pending, SMALL_SAMPLED_PLANS, rng),
         Mode::Split => {
-            let mut plans = subset_plans(&pending, SAMPLED_PLANS, rng);
+            let mut plans = subset_plans(&pending, SMALL_SAMPLED_PLANS, rng);
             plans.extend(whole_write_plans(&pending, SAMPLED_PLANS, rng));
             plans.extend(write_prefix_plans(&pending, rng));
             plans
@@ -1092,9 +1148,32 @@ struct Report {
     outcomes: BTreeMap<String, u64>,
     failures: Vec<String>,
     failure_count: u64,
+    /// Every failure, by its message with the numbers taken out.
+    failure_kinds: BTreeMap<String, u64>,
 }
 
 const REPORTED_FAILURES: usize = 8;
+
+/// A failure message with each number (decimal or hex) replaced by `N`, so
+/// failures of one kind share one key.
+fn failure_kind(failure: &str) -> String {
+    let mut kind = String::new();
+    let mut chars = failure.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c.is_ascii_digit() {
+            while chars
+                .peek()
+                .is_some_and(|next| next.is_ascii_alphanumeric())
+            {
+                chars.next();
+            }
+            kind.push('N');
+        } else {
+            kind.push(c);
+        }
+    }
+    kind
+}
 
 impl Report {
     fn record(&mut self, result: Result<Outcome, String>, context: impl FnOnce() -> String) {
@@ -1103,11 +1182,37 @@ impl Report {
             Ok(outcome) => *self.outcomes.entry(format!("{outcome:?}")).or_default() += 1,
             Err(failure) => {
                 self.failure_count += 1;
+                *self
+                    .failure_kinds
+                    .entry(failure_kind(&failure))
+                    .or_default() += 1;
                 if self.failures.len() < REPORTED_FAILURES {
                     self.failures.push(format!("{}: {failure}", context()));
                 }
             }
         }
+    }
+
+    /// The matrix failed, and every failure is of one of `kinds`.
+    fn assert_fails_only_as(&self, kinds: &[&str]) {
+        assert!(
+            self.failure_count > 0,
+            "the matrix passed: the control went unnoticed"
+        );
+        let explained = self
+            .failure_kinds
+            .iter()
+            .filter(|(kind, _)| kinds.contains(&kind.as_str()))
+            .map(|(_, count)| count)
+            .sum::<u64>();
+        assert_eq!(
+            explained,
+            self.failure_count,
+            "failures not of the expected kinds; all kinds: {:#?}\nfirst failures:\n{}",
+            self.failure_kinds,
+            self.failures.join("\n")
+        );
+        eprintln!("expected failures by kind: {:#?}", self.failure_kinds);
     }
 }
 
@@ -1122,6 +1227,9 @@ fn scale() -> u64 {
 /// Writes the failure's durable image to `CLEAN_SLATE_FAULT_DUMP_DIR`, if set,
 /// and names the file.
 fn dump(matrix: Matrix, record: &FailureRecord) -> String {
+    if matrix.protocol != Protocol::V4 {
+        return "image not kept: a negative control's failures are expected".to_owned();
+    }
     let Some(dir) = std::env::var_os(DUMP_ENV) else {
         return format!("set {DUMP_ENV} to keep the image");
     };
@@ -1159,12 +1267,13 @@ fn crash_matrix(matrix: Matrix) -> Report {
     for seed in (0..seeds * scale()).map(|index| FIRST_SEED + index) {
         let mut rng = Rng(seed);
         let workload = generate_workload(&mut rng, disk.sector);
-        let clean = run_workload(&workload, FaultConfig::default(), disk, protocol);
+        let retry = mode == Mode::FailedIoRetry;
+        let clean = run_workload(&workload, FaultConfig::default(), disk, protocol, false);
         let op_count = clean.device.log().len();
         report.workloads += 1;
         // A power loss can also come after the last operation; an I/O error
         // needs an operation to fail.
-        let crash_points = if mode == Mode::FailedIo {
+        let crash_points = if matches!(mode, Mode::FailedIo | Mode::FailedIoRetry) {
             op_count
         } else {
             op_count + 1
@@ -1173,21 +1282,49 @@ fn crash_matrix(matrix: Matrix) -> Report {
             let faults = device_faults(matrix, &clean, &mut rng);
             report.device_configs += 1;
             for prefix in 0..crash_points {
-                let config = crash_point(matrix, &faults, &clean, prefix, &mut rng);
-                let run = run_workload(&workload, config.clone(), disk, protocol);
-                report.crash_points += 1;
-                for plan in crash_plans(mode, &run.device, &mut rng) {
-                    let image = run.device.crash_image(&plan);
-                    report.record(check(matrix, &run, &image), || {
-                        let record = FailureRecord::capture(&run.device, seed, &plan);
-                        format!(
-                            "{mode:?} {protocol:?} {}/{}-byte sectors/patches faults {config:?}: \
-                             {record}; {}",
-                            disk.sector,
-                            disk.patch,
-                            dump(matrix, &record)
-                        )
-                    });
+                for config in crash_point(matrix, &faults, &clean, prefix) {
+                    let configs = if retry {
+                        // The failure, the retry, then a power loss at each
+                        // later operation (or none, after the last).
+                        let retried = run_workload(&workload, config.clone(), disk, protocol, true);
+                        assert_eq!(
+                            retried.last_acked,
+                            Some(u64::try_from(workload.commits.len()).unwrap()),
+                            "seed {seed:#x}: the retry after {config:?} did not finish the workload"
+                        );
+                        let ops = retried.device.log().len();
+                        (prefix + 1..=ops)
+                            .map(|later| FaultConfig {
+                                power_loss: Some(power_loss_at(later)),
+                                ..config.clone()
+                            })
+                            .collect()
+                    } else {
+                        vec![config]
+                    };
+                    for config in configs {
+                        if mode.is_honest() {
+                            assert!(config.is_honest(), "{mode:?} armed {config:?}");
+                        }
+                        let run = run_workload(&workload, config.clone(), disk, protocol, retry);
+                        report.crash_points += 1;
+                        for plan in crash_plans(mode, &run.device, &mut rng) {
+                            if mode.is_honest() {
+                                assert!(plan_is_honest(&plan), "{mode:?} planned {plan:?}");
+                            }
+                            let image = run.device.crash_image(&plan);
+                            report.record(check(matrix, &run, &image), || {
+                                let record = FailureRecord::capture(&run.device, seed, &plan);
+                                format!(
+                                    "{mode:?} {protocol:?} {}/{}-byte sectors/patches faults \
+                                     {config:?}: {record}; {}",
+                                    disk.sector,
+                                    disk.patch,
+                                    dump(matrix, &record)
+                                )
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -1237,6 +1374,40 @@ fn honest_crash_at_every_prefix_mounts_newest_intact_commit() {
 }
 
 #[test]
+fn sector_atomic_tear_with_4k_sectors_never_leaves_a_refused_disk() {
+    let report = crash_matrix(Matrix::new(Mode::SectorAtomic, DISK_4K));
+    assert_holds(&report);
+    assert_reaches_both_sides_of_a_commit(&report);
+}
+
+/// As the 512-byte torn mode, on 4 KiB sectors: tears at the superblock's
+/// fields and anywhere else in a write.
+#[test]
+fn torn_write_with_4k_sectors_never_mixes_generations() {
+    let report = crash_matrix(Matrix::new(Mode::Torn, DISK_4K));
+    assert_holds(&report);
+    assert_only_refusal_is_an_interrupted_first_format(&report);
+}
+
+#[test]
+fn failed_io_with_4k_sectors_mounts_newest_intact_commit() {
+    let report = crash_matrix(Matrix::new(Mode::FailedIo, DISK_4K));
+    assert_holds(&report);
+    assert_reaches_both_sides_of_a_commit(&report);
+}
+
+/// An I/O error at any write or flush, then the store tries again on the
+/// still-online device and the workload goes on; a power loss then cuts each
+/// later operation in turn. The newest intact commit mounts, and never one
+/// older than the last acknowledged.
+#[test]
+fn failed_io_then_retry_then_crash_at_every_later_operation() {
+    let report = crash_matrix(Matrix::new(Mode::FailedIoRetry, DISK_512).seeds(1));
+    assert_holds(&report);
+    assert_reaches_both_sides_of_a_commit(&report);
+}
+
+#[test]
 fn honest_crash_with_4k_sectors_mounts_newest_intact_commit() {
     let report = crash_matrix(Matrix::new(Mode::Honest, DISK_4K));
     assert_holds(&report);
@@ -1268,6 +1439,10 @@ fn split_4k_sectors_at_every_prefix_never_leave_a_refused_disk() {
 fn torn_write_at_every_prefix_never_mixes_generations() {
     let report = crash_matrix(Matrix::new(Mode::Torn, DISK_512));
     assert_holds(&report);
+    assert_only_refusal_is_an_interrupted_first_format(&report);
+}
+
+fn assert_only_refusal_is_an_interrupted_first_format(report: &Report) {
     assert!(report.outcomes.contains_key("InFlight") && report.outcomes.contains_key("LastAcked"));
     let refused = report
         .outcomes
@@ -1329,18 +1504,9 @@ fn negative_control_omitting_the_payload_flush_fails_the_honest_matrix() {
 
     let report = crash_matrix(honest.under(Protocol::OmitPayloadFlush, CONTROL_SEEDS));
 
-    assert!(
-        report.failure_count > 0,
-        "omitting the payload flush went unnoticed"
-    );
-    assert!(
-        report.failures.iter().all(
-            |failure| failure.contains("honest device mounted generation")
-                && failure.contains("newest intact superblock is generation")
-        ),
-        "{}",
-        report.failures.join("\n")
-    );
+    report.assert_fails_only_as(&[
+        "honest device mounted generation N; newest intact superblock is generation Some(N)",
+    ]);
 }
 
 /// Negative control (#532): a superblock written in place over the last
@@ -1358,17 +1524,10 @@ fn negative_control_torn_superblock_without_its_fallback_fails_the_torn_matrix()
 
     let report = single_slot(Mode::Torn);
 
-    assert!(
-        report.failure_count > 0,
-        "a torn superblock without a fallback went unnoticed"
-    );
-    assert!(
-        report.failures.iter().all(|failure| failure
-            .contains("older than acknowledged generation")
-            || failure.contains("not because a tear interrupted the first format")),
-        "{}",
-        report.failures.join("\n")
-    );
+    report.assert_fails_only_as(&[
+        "honest device mounted Corrupt(ChecksumMismatch), older than acknowledged generation \
+         Some(N)",
+    ]);
 }
 
 #[test]

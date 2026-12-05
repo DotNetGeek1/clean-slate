@@ -287,14 +287,17 @@ impl FaultDevice {
 
     /// Change the armed faults, for a fault armed after the code under test
     /// took the device. Counts stay cumulative over the device's life.
+    ///
+    /// # Panics
+    /// If the change alters the patch size: pending patches were cut at the
+    /// old size, and plans tell outcomes apart by patch offset.
     pub fn configure(&self, change: impl FnOnce(&mut FaultConfig)) {
         let mut state = self.state.borrow_mut();
-        let sector_bytes = state.sector_bytes;
+        let patch_bytes = state.config.patch_bytes;
         change(&mut state.config);
-        state.patch_bytes = state.config.patch_bytes.unwrap_or(sector_bytes);
         assert!(
-            state.patch_bytes > 0 && sector_bytes % state.patch_bytes == 0,
-            "patch size does not divide the sector"
+            state.config.patch_bytes == patch_bytes,
+            "the patch size is fixed when the device is made"
         );
     }
 
@@ -948,6 +951,32 @@ mod tests {
                 ..FaultConfig::default()
             },
         );
+    }
+
+    #[test]
+    #[should_panic(expected = "patch size is fixed")]
+    fn configure_refuses_to_change_the_patch_size() {
+        let mut device = FaultDevice::new(geometry_4k(), FaultConfig::default());
+        device.write_blocks(0, 1, &vec![1; 4096]).unwrap();
+        device.configure(|config| config.patch_bytes = Some(512));
+    }
+
+    #[test]
+    fn configure_arms_faults_and_keeps_the_patch_size() {
+        let config = FaultConfig {
+            patch_bytes: Some(512),
+            ..FaultConfig::default()
+        };
+        let mut device = FaultDevice::new(geometry_4k(), config);
+        device.configure(|config| {
+            config.failed_flushes.push(FailedFlush {
+                flush: 0,
+                error: other_error(),
+            })
+        });
+        device.write_blocks(0, 1, &vec![1; 4096]).unwrap();
+        assert_eq!(device.flush(), Err(other_error()));
+        assert_eq!(device.pending().len(), 8);
     }
 
     #[test]

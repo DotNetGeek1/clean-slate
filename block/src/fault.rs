@@ -5,6 +5,15 @@
 //! arms one write or flush fault by its 1-based count, and a reboot keeps only
 //! what the device persisted. Crash tests that choose what a power loss keeps
 //! use the fault device itself.
+//!
+//! Since it moved onto the fault device (#532) it differs from the wrapper it
+//! replaced in three ways:
+//! - [`FaultInjectingBlockDevice::new`] starts from `inner`'s durable bytes:
+//!   writes `inner` holds that were never flushed are dropped;
+//! - cloning shares one device (and its controller), it no longer copies it;
+//! - [`FaultController::arm`] no longer powers a dead device back on; arming
+//!   one after its power loss panics. Reboot it with
+//!   [`FaultInjectingBlockDevice::rebooted_from_durable`] instead.
 
 use alloc::rc::Rc;
 use alloc::vec::Vec;
@@ -54,7 +63,14 @@ pub struct FaultController {
 
 impl FaultController {
     /// Arm `plan`, replacing any plan that has not fired.
+    ///
+    /// # Panics
+    /// If the device has lost power: reboot it first.
     pub fn arm(&self, plan: FaultPlan) {
+        assert!(
+            !self.device.is_powered_off(),
+            "arm does not power a device back on; reboot it with rebooted_from_durable"
+        );
         self.device.configure(|config| {
             config.power_loss = None;
             config.failed_writes.clear();
@@ -225,6 +241,22 @@ mod tests {
         assert_eq!(result, Err(power_loss_error()));
         assert!(device.durable_bytes().iter().all(|byte| *byte == 0));
         assert!(device.rebooted_from_durable().unwrap().durable_bytes() == device.durable_bytes());
+    }
+
+    #[test]
+    #[should_panic(expected = "does not power a device back on")]
+    fn arming_a_device_after_its_power_loss_fails_loudly() {
+        let mut device = device();
+        let controller = device.controller();
+        controller.arm(FaultPlan {
+            trigger: FaultTrigger::AfterWrite(1),
+            action: FaultAction::PowerLoss,
+        });
+        assert!(device.write_blocks(0, 1, &vec![1; 512]).is_err());
+        controller.arm(FaultPlan {
+            trigger: FaultTrigger::AfterWrite(2),
+            action: FaultAction::PowerLoss,
+        });
     }
 
     #[test]

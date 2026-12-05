@@ -1013,7 +1013,7 @@ The host crash-consistency contract is explicit:
 - writes become durable only after `flush` succeeds;
 - `clean-slate-store` commits by writing object data into the inactive copy-on-write arena, then `flush`, then the next-generation superblock into the inactive superblock slot, then `flush` (`store/tests/commit_order.rs` pins this order);
 - the exact commit point is the successful return from that final `flush`;
-- a write of one logical block (512 bytes on today's disks) is assumed atomic on power loss; under that assumption no crash, the first `format` included, leaves a refused disk (`store/tests/fault_matrix.rs`, honest, sector-atomic, split-sector and failed-I/O modes, on 512 and 4096-byte sectors). A tear inside a block during the first `format` is refused as `InterruptedFormat`, never formatted;
+- a write of one logical block (512 bytes on today's disks) is assumed atomic on power loss; under that assumption no crash, the first `format` included, leaves a refused disk (`store/tests/fault_matrix.rs`; the table below gives its modes and disks). A tear inside a block during the first `format` is refused as `InterruptedFormat`, never formatted;
 - recovery must choose either the last previously committed generation or the fully committed new generation, never a mixed/torn combination.
 
 Useful fast M5 host commands:
@@ -1021,12 +1021,25 @@ Useful fast M5 host commands:
 - `cargo test -p clean-slate-block` for the block contract, fake backend, and the sector-level fault device (`block/src/fault_device.rs`, the `test-support` feature);
 - `cargo test -p clean-slate-store` for the M5 host-side object-store format, copy-on-write persistence, remount, and crash-consistency tests.
 
-The store's crash matrix (`cargo test -p clean-slate-store --test fault_matrix`, #532) runs a fixed seed set on every PR. Two environment variables widen or keep it:
+The store's crash matrix (`cargo test -p clean-slate-store --test fault_matrix`, #532) runs a fixed seed set on every PR. Which modes run on which disk, with each mode's fixed PR seed count (`CLEAN_SLATE_STORE_FAULT_SCALE=N` multiplies every count):
+
+| Mode | 512-byte sectors | 4096-byte sectors | 4096-byte sectors written as 512-byte patches |
+|---|---|---|---|
+| honest (any subset and order of pending sectors) | 16 | 2 | |
+| sector-atomic (tears at sector boundaries) | 16 | 2 | |
+| split (tears at 512-byte boundaries inside a sector) | | | 2 |
+| torn (byte tears, including at the superblock's fields) | 16 | 2 | |
+| failed I/O (a failed write, landed and not, or a failed flush; device online) | 16 | 2 | |
+| failed I/O, retried, then a power loss at every later operation | 1 | | |
+| lying flush, bit flip, misdirected write (dishonest) | 16 each | | |
+| negative controls (honest with the payload flush omitted; torn and honest with one superblock slot) | 4 each | | |
+
+Two environment variables widen or keep it:
 
 - `CLEAN_SLATE_STORE_FAULT_SCALE=N` runs N times as many seeded workloads in every mode (each mode's fixed seeds times N, starting from the same first seed), for a longer local or scheduled run, for example `CLEAN_SLATE_STORE_FAULT_SCALE=20 cargo test --release -p clean-slate-store --test fault_matrix`;
-- `CLEAN_SLATE_FAULT_DUMP_DIR=<dir>` writes the durable image of each reported failure there. Every failure message also names the seed, the operation the crash ended the run at, the sector choices of the crash plan and the image's FNV-1a digest, so a case can be replayed from the seed.
+- `CLEAN_SLATE_FAULT_DUMP_DIR=<dir>` writes the durable image of each reported failure there (not for the negative controls, whose failures are expected). Every failure message also names the seed, the operation the crash ended the run at, the sector choices of the crash plan and the image's FNV-1a digest, so a case can be replayed from the seed.
 
-The matrix's two negative controls (`negative_control_*`) run v4 with a deliberately broken protocol and assert that the matrix fails: omitting each commit's payload flush fails the honest mode, and writing each superblock in place with no second slot fails the torn mode while still passing the honest one.
+The matrix's two negative controls (`negative_control_*`) run v4 with a deliberately broken protocol and assert that the matrix fails, with every failure of the one expected kind: omitting each commit's payload flush fails the honest mode, and writing each superblock in place with no second slot fails the torn mode while still passing the honest one.
 
 ## Test layers
 
