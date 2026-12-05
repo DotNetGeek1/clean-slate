@@ -439,6 +439,7 @@ dependencies = [
  "clean-slate-capability",
  "clean-slate-native-abi",
  "clean-slate-service-fixtures",
+ "clean-slate-store",
 ]
 
 [[package]]
