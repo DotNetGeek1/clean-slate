@@ -1,9 +1,11 @@
 //! #454 acceptance: `cs run` on a fresh `cs new` app, in a directory outside the repository
 //! whose path has a space, prints the app's line and exits 0; a build failure, a refused grant
-//! and a guest that does not boot each end with exit code 125 and an error of their own.
+//! and a guest that does not boot each end with exit code 125 and an error of their own. #627: a
+//! `cs` killed outright leaves no QEMU, and the next run removes its files.
 //!
 //! These boot QEMU, so each test first looks for QEMU and OVMF the way `cs run` does and, only
-//! when either is not installed, prints why and returns. The default image is built once with
+//! when either is not installed, prints why and returns (or fails, with `CS_RUN_REQUIRE_QEMU`
+//! set, as in the PR workflow's `cs-run` job). The default image is built once with
 //! `cargo xtask build` in this checkout (the image `cs run` boots is this checkout's, and the
 //! tests pass it with `--image`), so a test kernel left in `target/` by a lane is never booted.
 //! The apps share one target directory under the scratch directory, with a name each, so the
@@ -39,6 +41,10 @@ fn repo() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap()
 }
 
+/// Set (to anything) where QEMU must be there, as in the PR workflow's `cs-run` job: a missing
+/// QEMU or OVMF fails the test instead of skipping it.
+const REQUIRE_QEMU: &str = "CS_RUN_REQUIRE_QEMU";
+
 /// Whether QEMU and OVMF are installed; says why not when they are not.
 fn qemu_present(test: &str) -> bool {
     let env = ToolEnv::from_process();
@@ -46,6 +52,9 @@ fn qemu_present(test: &str) -> bool {
         .err()
         .or_else(|| find_ovmf(&System, &env).err());
     match missing {
+        Some(why) if std::env::var_os(REQUIRE_QEMU).is_some() => {
+            panic!("{test}: {REQUIRE_QEMU} is set and QEMU or OVMF is not installed: {why}")
+        }
         Some(why) => {
             eprintln!("{test}: skipped, QEMU or OVMF is not installed: {why}");
             false
@@ -241,4 +250,107 @@ fn a_build_failure_is_its_own_error() {
         "{stderr}"
     );
     assert!(!stderr.contains("cs run: booting"), "{stderr}");
+}
+
+/// Whether a process with `pid` is still running.
+#[cfg(any(windows, target_os = "linux"))]
+fn running(pid: u32) -> bool {
+    if cfg!(windows) {
+        let output = Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stdout).contains(&format!("\"{pid}\""))
+    } else {
+        // A zombie or a gone process has no `/proc/PID/exe` target; a running process has.
+        fs::read_link(format!("/proc/{pid}/exe")).is_ok()
+    }
+}
+
+/// #627: `cs` killed outright (no handler of its own runs) takes its QEMU with it, and the next
+/// run removes the boot directory it left. Only where the host can tie QEMU to `cs` (Windows,
+/// Linux).
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn a_killed_run_leaves_no_qemu_and_its_files_go_with_the_next_run() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    use std::time::{Duration, Instant, SystemTime};
+
+    use clean_slate_cs::orphan::{sweep_stale, LOCK_FILE, STALE_AFTER};
+
+    if !qemu_present("a_killed_run_leaves_no_qemu_and_its_files_go_with_the_next_run") {
+        return;
+    }
+    let image = default_image();
+    let scratch = Scratch::new("killed");
+    let app = new_app(&scratch, "killed");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_cs"))
+        .args([
+            "run",
+            "--image",
+            image.to_str().unwrap(),
+            "--allow",
+            "Console",
+        ])
+        .current_dir(&app)
+        .env_remove("CLEAN_SLATE_SDK")
+        .env_remove("CLEAN_SLATE_IMAGE")
+        .env("CARGO_TARGET_DIR", scratch.0.join("target"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut boot_dir = None;
+    let mut qemu = None;
+    let mut seen = String::new();
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    while qemu.is_none() {
+        let Some(Ok(line)) = lines.next() else {
+            let _ = child.kill();
+            panic!("cs ended before QEMU started:\n{seen}");
+        };
+        if let Some(dir) = line.strip_prefix("cs run: boot files in ") {
+            boot_dir = Some(PathBuf::from(
+                dir.trim_end_matches(" (removed when the run ends)"),
+            ));
+        }
+        if let Some(pid) = line
+            .strip_prefix("cs run: QEMU started (pid ")
+            .and_then(|rest| rest.strip_suffix(')'))
+        {
+            qemu = Some(pid.parse::<u32>().unwrap());
+        }
+        seen.push_str(&line);
+        seen.push('\n');
+    }
+    let qemu = qemu.unwrap();
+    let boot_dir = boot_dir.unwrap_or_else(|| panic!("no boot files line in\n{seen}"));
+    // SIGKILL on Linux, TerminateProcess on Windows: no handler of `cs` runs.
+    child.kill().unwrap();
+    child.wait().unwrap();
+    // Not read to its end: had QEMU inherited the pipe, that would wait for QEMU.
+    drop(lines);
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while running(qemu) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(!running(qemu), "QEMU (pid {qemu}) outlived the killed cs");
+    let lock = boot_dir.join(LOCK_FILE);
+    assert!(
+        lock.exists(),
+        "a killed cs cannot have removed {}",
+        boot_dir.display()
+    );
+
+    // What the next `cs run` does first. The lock file is aged past `STALE_AFTER` rather than
+    // waited out; another test's run may sweep it first, which is as good.
+    if let Ok(file) = fs::OpenOptions::new().write(true).open(&lock) {
+        file.set_modified(SystemTime::now() - 2 * STALE_AFTER)
+            .unwrap();
+    }
+    sweep_stale(&std::env::temp_dir(), STALE_AFTER);
+    assert!(!boot_dir.exists(), "{} was not removed", boot_dir.display());
 }
