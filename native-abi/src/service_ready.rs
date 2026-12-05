@@ -19,10 +19,23 @@
 //!
 //! The kernel keeps at most one pending ready message per service, outside the shared
 //! lifecycle event queue, so acceptance never depends on queue space.
+//!
+//! **Init's boot-settled report (#619).** Init is not a service instance, so every kernel
+//! answers its ready report `STATUS_EACCES` and does nothing else. Init sends one such call, with
+//! `rdi` = [`INIT_BOOT_SETTLED_DETAIL`], once, the first time its boot settles (every at-boot
+//! row running, done, idle or given up, and no start, retry or ready deadline due). Only a
+//! `system-test-hooks` kernel acts on it, and only when the caller is the kernel-identified init:
+//! it answers `0` to the first and `STATUS_EEXIST` to any later one, and its resource baseline
+//! waits for it. From any other caller the call is an ordinary ready report, the same in every
+//! build. It grants nothing and changes no production decision.
 
 use crate::status::{STATUS_EACCES, STATUS_EEXIST, STATUS_EINVAL};
 
 pub const SYSCALL_NR_SERVICE_READY: u64 = 22;
+
+/// `rdi` of init's boot-settled report (#619): ASCII `INITSETL`. Init's other ready call, its
+/// boot probe that the refusal path is live, passes 0 and stays refused in every build.
+pub const INIT_BOOT_SETTLED_DETAIL: u64 = u64::from_be_bytes(*b"INITSETL");
 
 /// Result of an accepted report.
 pub const SERVICE_READY_ACCEPTED: u64 = 0;
@@ -125,5 +138,12 @@ mod tests {
             ServiceReadyResult::decode(1),
             ServiceReadyResult::Unknown(1)
         );
+    }
+
+    #[test]
+    fn the_boot_settled_detail_is_not_the_probes_and_not_a_status() {
+        assert_ne!(INIT_BOOT_SETTLED_DETAIL, 0);
+        assert!(!is_status(INIT_BOOT_SETTLED_DETAIL));
+        assert_eq!(INIT_BOOT_SETTLED_DETAIL.to_be_bytes(), *b"INITSETL");
     }
 }

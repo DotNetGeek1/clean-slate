@@ -36,7 +36,7 @@ use clean_slate_native_abi::status::{
     STATUS_ENAMETOOLONG, STATUS_ENOENT, STATUS_ENOSPC, STATUS_ENOSYS, STATUS_ENOTDIR,
     STATUS_ENOTEMPTY, STATUS_ESTALE,
 };
-use clean_slate_native_abi::work_set::SYSCALL_NR_WORK_SET;
+use clean_slate_native_abi::work_set::{SYSCALL_NR_WORK_SET, WORK_SET_OP_WAIT};
 use clean_slate_native_abi::{
     ConnectionId, PortEventRecord, PortParams, SharedBufferId, SHARED_BUFFER_SUBOP_ALLOCATE,
     SHARED_BUFFER_SUBOP_MAP, SHARED_BUFFER_SUBOP_RELEASE, SHARED_BUFFER_SUBOP_UNMAP,
@@ -127,6 +127,9 @@ pub struct FakeKernel {
     net: crate::fake_net::FakeNet,
     spawn: crate::fake_spawn::FakeSpawn,
     resources: FakeResources,
+    /// #644: work-set waits left before the server takes every record its port holds (the
+    /// close notices that keep closed connections held); `None`: it never does.
+    server_takes_after_waits: Option<usize>,
 }
 
 /// What syscall 28 `RESOURCES` answers (#379).
@@ -225,6 +228,7 @@ impl FakeKernel {
             net: crate::fake_net::FakeNet::default(),
             spawn: crate::fake_spawn::FakeSpawn::default(),
             resources: FakeResources::default(),
+            server_takes_after_waits: None,
         }
     }
 
@@ -1041,6 +1045,21 @@ impl FakeKernel {
         self.port.restart_server().expect("restart");
     }
 
+    /// #644: the server is busy for `waits` of the client's work-set waits, then takes every
+    /// record its port holds, so a connection the client closed is let go of.
+    pub fn server_takes_notices_after_waits(&mut self, waits: usize) {
+        self.server_takes_after_waits = Some(waits);
+    }
+
+    /// The client's work-set waits so far, with each one's deadline.
+    pub fn work_set_waits(&self) -> Vec<u64> {
+        self.calls
+            .iter()
+            .filter(|(nr, args)| *nr == SYSCALL_NR_WORK_SET && args[0] == WORK_SET_OP_WAIT)
+            .map(|(_, args)| args[3])
+            .collect()
+    }
+
     /// The port's `max_connections`.
     pub fn port_quota(&self) -> u16 {
         self.port.quota()
@@ -1211,7 +1230,12 @@ impl Syscalls for FakeKernel {
             SYSCALL_NR_CAP_OBJECT => self.object_call(args),
             SYSCALL_NR_NETWORK_CAPABILITY => self.net.capability_call(args),
             SYSCALL_NR_NETWORK_REQUEST => self.net.request_call(args),
-            SYSCALL_NR_WORK_SET => 1,
+            SYSCALL_NR_WORK_SET => {
+                if args[0] == WORK_SET_OP_WAIT {
+                    self.server_takes_after_wait();
+                }
+                1
+            }
             clean_slate_native_abi::spawn::SYSCALL_NR_SPAWN => self.spawn.call(args),
             clean_slate_native_abi::resources::SYSCALL_NR_RESOURCES => self.resources.call(args),
             SYSCALL_NR_IPC_SEND => {
@@ -1222,6 +1246,19 @@ impl Syscalls for FakeKernel {
                 args[2]
             }
             _ => STATUS_ENOSYS,
+        }
+    }
+}
+
+impl FakeKernel {
+    fn server_takes_after_wait(&mut self) {
+        match self.server_takes_after_waits {
+            Some(0 | 1) => {
+                self.server_takes_after_waits = None;
+                while self.port.server_recv().is_ok() {}
+            }
+            Some(left) => self.server_takes_after_waits = Some(left - 1),
+            None => {}
         }
     }
 }
