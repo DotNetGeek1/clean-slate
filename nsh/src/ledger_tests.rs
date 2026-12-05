@@ -416,7 +416,7 @@ fn ledger_shows_the_repeats_lost_under_the_listing() {
     assert_eq!(code, 0, "{out}");
     let lines: Vec<&str> = out.lines().collect();
     assert_eq!(lines.len(), 3, "{out}");
-    assert_eq!(lines[2], "(+17 file repeats lost, app unknown)");
+    assert_eq!(lines[2], "(+17 file accesses uncounted, app unknown)");
 
     let mut sys = desktop();
     sys.server_answer_frames(&[&apps(), &[status(LedgerStatus::BadRequest)]]);
@@ -425,20 +425,24 @@ fn ledger_shows_the_repeats_lost_under_the_listing() {
     assert_eq!(out.lines().count(), 2, "{out}");
 }
 
-/// #623: the repeats-lost line fits one console message (64 bytes) at the largest count, and
-/// there is none for no loss.
+/// #623: the repeats-lost line fits one console message (64 bytes) at the largest count;
+/// there is none for no loss or an older audit service (`EINVAL`), and an answer that could
+/// not be had says the count is unknown rather than nothing.
 #[test]
 fn the_repeats_lost_line_fits_a_console_message() {
-    assert_eq!(format_repeats_lost(0), None);
-    let longest = format_repeats_lost(u64::MAX).unwrap();
+    use clean_slate_native_abi::status::{STATUS_EINVAL, STATUS_EIO};
+    use clean_slate_runtime::Error;
+    assert_eq!(format_repeats_lost(Ok(0)), None);
+    assert_eq!(format_repeats_lost(Err(Error::Failed(STATUS_EINVAL))), None);
+    let longest = format_repeats_lost(Ok(u64::MAX)).unwrap();
     assert!(longest.len() <= 64, "{} bytes: {longest}", longest.len());
     assert_eq!(
-        format_repeats_lost(1).as_deref(),
-        Some(
-            "(+1 file repeats lost, app unknown)
-"
-        )
+        format_repeats_lost(Ok(1)).as_deref(),
+        Some("(+1 file accesses uncounted, app unknown)\n")
     );
+    let unknown = format_repeats_lost(Err(Error::Failed(STATUS_EIO))).unwrap();
+    assert_eq!(unknown, "(file accesses uncounted: unknown)\n");
+    assert!(unknown.len() <= 64);
 }
 
 /// #478: the audit service names a spawned program in the listing, and `ledger hostile` asks

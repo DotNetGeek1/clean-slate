@@ -1168,13 +1168,17 @@ mod tests {
             OBJECT_STATUS_OK
         );
         assert_eq!(h.lost.len(), 1);
+        // #623 review M2: the pending count goes with the next eligible request once the
+        // interval has passed, though that request evicts nothing itself.
         h.now_ms = 1 + REPEAT_REPORT_INTERVAL_MS;
+        let evicted = h.ledger.evicted();
         assert_eq!(
             h.status(EDITOR, OBJECT_OP_READ, file, &[]),
             OBJECT_STATUS_OK
         );
+        assert_eq!(h.ledger.evicted(), evicted, "this request lost nothing");
         assert_eq!(h.lost.len(), 2);
-        assert_eq!(h.lost[1].2, 3);
+        assert_eq!(h.lost[1], (file, FileAccess::Read, 3));
         assert_eq!(h.ledger.lost_to_report(u64::MAX), None, "all reported");
         // A refused report stays pending and comes again an interval later.
         h.keeps_lost = false;

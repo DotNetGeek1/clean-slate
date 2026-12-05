@@ -88,12 +88,13 @@ const SERIAL_LOG: &str = "system-sharing/serial.log";
 /// must be the default image), the audit service failing or losing a record, the launcher
 /// gone, and the apps the lane drives failing or leaving. Documents logs a `pick` line only
 /// for a pick that did not hand it a file (cancelled, busy, abandoned, mismatched).
-const FORBIDDEN: [&str; 12] = [
+const FORBIDDEN: [&str; 13] = [
     GIVE_UP_LINES[0],
     GIVE_UP_LINES[1],
     "[HOOK]",
     "[ADT ] FAIL",
     "[ADT ] lost ",
+    " uncounted-files n=",
     "[SHELL] launcher unavailable",
     "[DOC ] error op=",
     "[DOC ] exit reason=",
@@ -946,6 +947,14 @@ pub(crate) fn run() -> Result<(), XtaskError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #623: a repeats-lost record's drain line (the audit service's `UNCOUNTED_FILES`) fails
+    /// the lane, as a lost record does.
+    #[test]
+    fn uncounted_file_accesses_are_forbidden() {
+        let line = "[IPC ] console pid=7: [ADT ] #40 2 uncounted-files n=5 app=?";
+        assert!(FORBIDDEN.iter().any(|forbidden| line.contains(forbidden)));
+    }
 
     const SHELL: u64 = 6;
     const TERM: u64 = 9;

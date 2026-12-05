@@ -36,8 +36,9 @@ pub const OBJECT_SUBOP_RECORD_ACCESS: u64 = 7;
 /// The storage service reports repeat accesses its full ledger gave up before reporting them
 /// (#623, `AccessLedger::lost`). Registers as [`OBJECT_SUBOP_RECORD_ACCESS`]: `rsi` = service
 /// role handle, `rdx` = request id in service, `r10`/`r8` = an access of that request (the
-/// kernel checks it fits the request exactly as for an access report), `r9` = the repeats lost
-/// since the last accepted report (nonzero; saturated at `u32::MAX`). The kernel writes one
+/// kernel checks it fits the request exactly as for an access report; one report per request),
+/// `r9` = the repeats lost since the last accepted report (nonzero; saturated at `u32::MAX`).
+/// The kernel writes one
 /// `PersistentObject` access record with phase [`FILE_ACCESS_PHASE_REPEATS_LOST`], charged to
 /// the storage service, naming no app (0), no file (0) and no directory: the kernel cannot
 /// attest whose repeats they were, and the service's word for it is not taken. Returns 0 only

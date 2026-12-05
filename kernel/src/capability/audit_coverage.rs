@@ -45,8 +45,10 @@ const GATEWAYS: [&str; 4] = [
 ];
 
 /// Calls that put a record in the audit ring, and the local helpers that wrap them.
-const RECORDERS: [&str; 9] = [
+const RECORDERS: [&str; 10] = [
     "audit::record(",
+    // #623: `record`, saying whether the ring kept the record.
+    "audit::record_kept(",
     "record_decision(",
     "record_kernel_revoke(",
     "record_network_audit(",

@@ -736,22 +736,23 @@ fn forget_error(error: Error) -> String {
 }
 
 /// #623: the line under the apps listing for file repeat accesses the storage service lost
-/// before counting them, when there are any. It names no app: the kernel could not attest
-/// whose they were. At most 54 bytes, within a console message.
-pub fn format_repeats_lost(lost: u64) -> Option<String> {
-    (lost > 0).then(|| {
-        format!(
-            "(+{lost} file repeats lost, app unknown)
-"
-        )
-    })
+/// before counting them, from the ledger's answer: none when there are none, or when the audit
+/// service is older than the question (`EINVAL`); the count, naming no app (the kernel could
+/// not attest whose they were); or, when the answer could not be had, that it is unknown. At
+/// most 61 bytes, within a console message.
+pub fn format_repeats_lost(lost: Result<u64, Error>) -> Option<String> {
+    match lost {
+        Ok(0) | Err(Error::Failed(STATUS_EINVAL)) => None,
+        Ok(lost) => Some(format!("(+{lost} file accesses uncounted, app unknown)\n")),
+        Err(_) => Some(String::from("(file accesses uncounted: unknown)\n")),
+    }
 }
 
 fn list(cx: &mut Context<'_>) -> Status {
     let listed = with_ledger(cx, |sys, ledger, deadline| {
         let (listed, _) = query(sys, ledger, LedgerQuery::Apps, 0, deadline)?;
-        // #623: best effort: an audit service that does not know the query lists the apps.
-        let lost = ledger.repeats_lost(sys, deadline).unwrap_or(0);
+        // #623: the apps are listed whatever this answer is.
+        let lost = ledger.repeats_lost(sys, deadline);
         Ok((listed, lost))
     });
     let (listed, lost) = match listed {

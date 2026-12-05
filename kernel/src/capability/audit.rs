@@ -242,7 +242,14 @@ fn audit_charge(event: &AuditEvent) -> Charge {
 /// Records one security decision after it has been made (never affects the outcome).
 /// Every path that grants, derives, revokes, inherits or checks authority calls this
 /// (or [`record_decision`]); `audit_coverage` tests hold that.
-pub(crate) fn record(mut event: AuditEvent) {
+pub(crate) fn record(event: AuditEvent) {
+    record_kept(event);
+}
+
+/// [`record`], saying whether the ring kept the event (stored, or merged into a record it
+/// holds): `false` when the ring could not keep it (#623: a report that must not be lost
+/// silently is then refused, so its sender keeps it).
+pub(crate) fn record_kept(mut event: AuditEvent) -> bool {
     event.timestamp_ns = audit_timestamp_ns();
     // #478: a record charged to a spawned program names the program, from the kernel's spawn
     // record alone. Only a program's own launch or end record, which the kernel writes with
@@ -260,7 +267,7 @@ pub(crate) fn record(mut event: AuditEvent) {
     let sequence = match log.record_event_as(event, principal) {
         Recorded::Stored(sequence) | Recorded::Merged(sequence) => sequence,
         // Not kept: a descendant past its share (#504 H-2); its loss is reported in-band.
-        Recorded::Lost(_) => return,
+        Recorded::Lost(_) => return false,
     };
     let echo = unsafe { *AUDIT_SERIAL_ECHO.get() };
     // Serial `[AUD ]` lines are for attribution proof (M6.7/M6.8 gates), not every
@@ -279,6 +286,7 @@ pub(crate) fn record(mut event: AuditEvent) {
             kernel_log_fmt(format_args!("{}\n", text));
         }
     }
+    true
 }
 
 /// Records an [`AuditKind::Authorize`] decision.
