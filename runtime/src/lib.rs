@@ -33,6 +33,7 @@
 //! | [`process`] | stable | exit, abort, the ready report and stop notice, starting native programs and waiting for them (#389) |
 //! | [`buffer`] | unstable | shared buffers (syscall 16), allocated and mapped as one step |
 //! | [`resources`] | unstable | per-process CPU time and memory, the whole system's with the observer grant (syscall 28, #379) |
+//! | [`name`] | unstable | SlateFS names (#535): NFC normalisation before a name is sent, pinned to one Unicode version |
 //! | [`ledger`] | unstable | the privacy ledger's reader (#407), for the task monitor and the shell |
 //! | `health` (feature `unstable`) | unstable | the service health report (syscall 29, #376) and a heartbeat |
 //! | `launcher` (feature `unstable`) | unstable | ask init to start a manifest row by name (#237), with a file attached (#459) |
@@ -58,6 +59,7 @@ pub mod heap;
 #[cfg(any(test, feature = "unstable"))]
 pub mod launcher;
 pub mod ledger;
+pub mod name;
 pub mod net;
 pub mod picker;
 pub mod port;
