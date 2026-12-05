@@ -513,8 +513,8 @@ mod tests {
     fn durable_block(
         queue: &SyncBlockQueue<FaultInjectingBlockDevice, Vec<u8>, 4>,
         lba: usize,
-    ) -> &[u8] {
-        &queue.device().durable_bytes()[lba * BLOCK..(lba + 1) * BLOCK]
+    ) -> Vec<u8> {
+        queue.device().durable_bytes()[lba * BLOCK..(lba + 1) * BLOCK].to_vec()
     }
 
     fn arm(
