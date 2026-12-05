@@ -94,7 +94,7 @@ In the default image the kernel launches userspace init instead of the two kerne
 [CAP ] net client entitlement holder=6 service=20992 instance-generation=1
 [KERN] launcher authority granted pid=6 rights=connect
 [KERN] system observer granted pid=6 rights=observe
-[KERN] ledger reader granted pid=6 rights=ledger_read
+[KERN] ledger reader granted pid=6 rights=ledger_read|ledger_clear
 [SVC ] authority service=21504 pid=6 lifecycle-control=0 console=1 block-device=0 object-service=0 network=0 net-client=1 net-client-entitlement=1 tmp-objects=1 gfx-serve=0 gfx-shell=0 gfx-client=0 display=0 input=0 audit-read=0 audit-store=0 con-serve=0 con-device=0 con-client=1 launch-serve=0 launch-client=1 launch-start-with=0 power=0 observe=1 ledger-serve=0 ledger-read=1 ledger-names=0 other=0 revoked=0 allowance=0 owned-endpoints=0 ports=0 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=0 linux=0 console-input=0 matches-manifest=1
 [SVC ] launch service=21504 pid=6 gen=1
 [IPC ] console pid=1: [INIT] service=21760 ready gen=1

@@ -727,6 +727,9 @@ fn forget_error(error: Error) -> String {
         Error::Failed(STATUS_EACCES) => {
             "not permitted (this shell may not clear the ledger)".into()
         }
+        // #624: the index is not loaded, or the clear's write failed (it is kept for the next
+        // write, and asking again writes it first).
+        Error::Failed(STATUS_EIO) => "the ledger could not be written; try again".into(),
         other => ledger_error(other),
     }
 }

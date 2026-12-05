@@ -910,6 +910,17 @@ fn forget_clears_an_apps_or_every_apps_kept_names() {
         )
     );
 
+    // A write that failed: not done, and asking again is the way on.
+    let mut sys = desktop();
+    sys.server_answer_frames(&[&[status_frame(LedgerStatus::Unavailable)]]);
+    assert_eq!(
+        run(&mut sys, "ledger --forget --all"),
+        (
+            "nsh: ledger: the ledger could not be written; try again\n".into(),
+            1
+        )
+    );
+
     let mut sys = desktop();
     sys.server_answer_frames(&[&[status_frame(LedgerStatus::NoSuchApp)]]);
     assert_eq!(

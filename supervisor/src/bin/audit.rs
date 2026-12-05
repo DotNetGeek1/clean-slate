@@ -31,7 +31,7 @@ use clean_slate_capability::syscall_abi::SYSCALL_NR_CAP_AUDIT_READ;
 use clean_slate_capability::{ResourceClass, AUDIT_EVENT_SIZE_BYTES, LEDGER_PORT_ID};
 use clean_slate_native_abi::apps::APPS_DIRECTORY_ID;
 use clean_slate_native_abi::directory::DOCUMENTS_DIRECTORY_ID;
-use clean_slate_native_abi::ledger::{LedgerRow, LedgerStatus, PageEnd, LEDGER_DISCONNECT_OVERRUN};
+use clean_slate_native_abi::ledger::LEDGER_DISCONNECT_OVERRUN;
 use clean_slate_native_abi::object::FolderRecord;
 use clean_slate_native_abi::service_ready::ServiceReadyResult;
 use clean_slate_native_abi::status::is_status;
@@ -50,8 +50,8 @@ use clean_slate_supervisor::audit_reader::{
 };
 use clean_slate_supervisor::audit_store::{worth_keeping, AuditStore, Damage, OpenReport};
 use clean_slate_supervisor::ledger::{InstalledNames, LedgerIndex};
-use clean_slate_supervisor::ledger_query::{answer, answer_clear, format_cleared, FolderNames};
-use clean_slate_supervisor::ledger_store::{LedgerSource, LedgerStore};
+use clean_slate_supervisor::ledger_query::{answer, format_cleared, FolderNames};
+use clean_slate_supervisor::ledger_store::{serve_clear, LedgerSource, LedgerStore};
 
 /// Nothing ever sets this bit, so a wait on it ends only at its deadline.
 const WAIT_MASK: u32 = 1;
@@ -233,36 +233,27 @@ impl LedgerPort {
                 }
                 Err(_) => false,
             };
-            let loaded = sink.ledger.is_some();
-            let index = loaded.then_some(&mut *sink.index);
-            if let Some((mut end, cleared)) =
-                answer_clear(index, &record.frame, record.envelope.rights)
-            {
-                if let Some(cleared) = cleared {
+            let served = serve_clear(
+                &mut Kernel,
+                sink.ledger.as_mut(),
+                sink.index,
+                sink.store.header(),
+                &record.frame,
+                record.envelope.rights,
+            );
+            if let Some(served) = served {
+                if let Some(cleared) = served.cleared {
                     format_cleared(&cleared, emit);
-                    // Written before the answer, so a client told it is done finds it so on
-                    // disk. A failed write is answered `Unavailable`: the names are gone from
-                    // what the port answers, and on disk at the next write that succeeds.
-                    if let Some(ledger) = sink.ledger.as_mut().filter(|_| cleared.names > 0) {
-                        if let Err(error) =
-                            ledger.write_now(&mut Kernel, sink.index, sink.store.header())
-                        {
-                            emit_line(
-                                emit,
-                                format_args!(
-                                    "[ADT ] FAIL ledger write status={:#x}",
-                                    status(error)
-                                ),
-                            );
-                            end = LedgerRow::End(PageEnd {
-                                status: LedgerStatus::Unavailable,
-                                ..PageEnd::default()
-                            })
-                            .encode();
-                        }
-                    }
                 }
-                post(&end);
+                // A failed write keeps everything unwritten for the next write (the next clear
+                // or the next periodic write) and is answered `Unavailable`.
+                if let Some(error) = served.write_failed {
+                    emit_line(
+                        emit,
+                        format_args!("[ADT ] FAIL ledger write status={:#x}", status(error)),
+                    );
+                }
+                post(&served.answer);
             } else {
                 let index = sink.ledger.as_ref().map(|_| &*sink.index);
                 let mut names = FolderNames::new(|folder, visit| self.list(folder, visit));

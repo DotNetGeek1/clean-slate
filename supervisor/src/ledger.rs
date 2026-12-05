@@ -1314,6 +1314,20 @@ impl LedgerIndex {
         core::mem::take(&mut self.dirty)
     }
 
+    /// #624: marks `slots` (a [`Self::take_dirty`] mask) changed again, and the installed
+    /// programs' names when `names` (a [`Self::take_names_dirty`] answer): a write that took
+    /// them and failed gives them back, so the next write still carries them.
+    pub fn restore_dirty(&mut self, slots: u32, names: bool) {
+        self.dirty |= slots;
+        self.names_dirty |= names;
+    }
+
+    /// #624: whether anything changed since the index was last written: a slot or the
+    /// installed programs' names.
+    pub fn is_dirty(&self) -> bool {
+        self.dirty != 0 || self.names_dirty
+    }
+
     /// Slot `slot`'s summary, an empty one past the last app.
     pub fn slot(&self, slot: usize) -> &AppSummary {
         &self.apps[slot]

@@ -208,8 +208,9 @@ impl ClearScope {
 /// own folder gave them, #573). It needs `Rights::LEDGER_CLEAR` on the ledger port beside
 /// `LEDGER_READ`; only the native shells' `Grant::LedgerClearer` gives it. The kernel looks at
 /// every such request when the audit service receives it and records it, allowed or refused
-/// (`kernel/src/service/ledger_clear.rs`), so the clear itself is on the audit chain; the
-/// record carries the scope, the app and the file id, never a name.
+/// (`kernel/src/service/ledger_clear.rs`), so the clear itself is on the audit chain. The
+/// record names the requester, the ledger port and the `ledger_clear` right, and nothing of
+/// the request: not its scope, app or file id, and never a name.
 ///
 /// Frame: 0 magic, 4 [`LEDGER_OP_CLEAR_NAMES`], 5 scope, 16 app (0 for [`ClearScope::All`]),
 /// 24 object (the file's store id, 0 unless [`ClearScope::File`]); the rest zero. The answer is
