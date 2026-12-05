@@ -258,6 +258,14 @@ FS1b clarifications, 2026-12-05 (format choices the text left open, fixed by the
 3. Tree 1's owner is a nonzero dataset ID; trees 2–5 have owner 0.
 4. A null PageRef is allowed only as the head of an empty deferred-free list and as a list node's `next` terminator.
 
+FS3 v2 protocol clarifications, 2026-12-05 (transport choices section 7 left open, fixed by #537 in `native-abi::storage_v2`; the header, completion and status table above are unchanged):
+
+1. Numbers: object sub-operation `OBJECT_SUBOP_SUBMIT_V2` = 16 on the existing object syscall; the service frame carries op `0x200` with flags 2. No new syscall, right or frame field.
+2. The slice is named outside the header: the caller's own shared buffer in `r8` (owner root, `READ | WRITE`) and the capacity in `r9`; the header's buffer offset is where the slice starts. Capacity is at least the 32-byte completion and at most 32 B + 64 KiB. The completion and output are written at the slice's start, over the input, after the input is copied into the service's staging area.
+3. Header fields per op: `arg` is the read/write offset, truncate length, rename or link destination folder, list limit (1 to 64), or open-folder rights bits (as v1); `input length` is a read's requested bytes and nothing is copied in for it. Link names the temporary file in `object id`, the folder in `arg` and the name in the input. Rename's payload is exactly `u16, u16, names`. Fields an op does not use are zero, and an expected revision is allowed only on list and the mutations that name an object or folder (create-file, create-folder, write-at, truncate, rename, remove, link); others carry `u64::MAX`.
+4. Lookup, create-file, create-folder, open-folder, create-temporary and link return one returned record; list returns records packed back to back; read-at returns bytes; the rest return nothing. A record's kind is 0 file, 1 folder.
+5. The kernel attests holder, session (the live instance generation), the capability's resource id and rights, and the capacity after the header in the frame's payload; epoch, app and directory stay in the frame's own fields.
+
 ## References
 
 - [Original vision](SLATEFS.md) and [review baseline #528](https://github.com/DotNetGeek1/clean-slate/pull/528).

@@ -19,6 +19,9 @@ use clean_slate_native_abi::object::{
 };
 use clean_slate_native_abi::picker::{OBJECT_SUBOP_PICK, PICK_MODE_OPEN, PICK_MODE_SAVE};
 use clean_slate_native_abi::status::STATUS_ETIMEDOUT;
+use clean_slate_native_abi::storage_v2::{
+    OBJECT_OP_V2_REQUEST, OBJECT_REQUEST_V2, OBJECT_SUBOP_SUBMIT_V2, V2_FRAME_PAYLOAD_BYTES,
+};
 use clean_slate_native_abi::SharedBufferId;
 use clean_slate_service_fixtures::{
     object_status_to_native, ObjectServiceRequest, ObjectSubmitAt, OBJECT_MAX_BUFFER_PAYLOAD_BYTES,
@@ -47,6 +50,10 @@ use super::{
     authorize_current, authorize_current_class, capability_space_mut, current_holder, grant_root,
     with_capability_space,
 };
+
+/// #537: the v2 storage service request transport.
+#[path = "object_v2.rs"]
+mod v2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SlotState {
@@ -448,7 +455,11 @@ impl ObjectRequestQueue {
             .slots
             .iter()
             .find(|slot| slot.request_id == request_id && slot.state == SlotState::InService)?;
-        if slot.directory == OBJECT_NO_DIRECTORY || slot.unledgered {
+        // #537: a v2 request records nothing until #550 defines its accesses.
+        if slot.directory == OBJECT_NO_DIRECTORY
+            || slot.unledgered
+            || slot.op == OBJECT_OP_V2_REQUEST
+        {
             return None;
         }
         let facts = AccessFacts {
@@ -638,7 +649,12 @@ impl ObjectRequestQueue {
             buffer_offset,
             len: slot.len as u64,
         });
-        if slot.staged {
+        if slot.op == OBJECT_OP_V2_REQUEST {
+            // #537: the v2 header and the kernel's attestation; the input is staged.
+            request.flags = OBJECT_REQUEST_V2;
+            request.payload[..V2_FRAME_PAYLOAD_BYTES]
+                .copy_from_slice(&slot.payload[..V2_FRAME_PAYLOAD_BYTES]);
+        } else if slot.staged {
             request.flags = OBJECT_REQUEST_STAGED;
         } else {
             request.payload[..slot.len].copy_from_slice(&slot.payload[..slot.len]);
@@ -763,7 +779,8 @@ impl ObjectRequestQueue {
             .iter_mut()
             .find(|slot| slot.request_id == request_id && slot.state == SlotState::InService)
             .ok_or(SyscallQueueError::InvalidRequest)?;
-        if !slot.staged || moved > slot.len as u64 {
+        // #537: a v2 request completes only with a checked completion record.
+        if !slot.staged || slot.op == OBJECT_OP_V2_REQUEST || moved > slot.len as u64 {
             return Err(SyscallQueueError::InvalidRequest);
         }
         slot.state = SlotState::Done;
@@ -1794,6 +1811,7 @@ pub(crate) fn handle_syscall(frame: &mut SyscallContext) {
         OBJECT_SUBOP_PICK => handle_pick(frame),
         OBJECT_SUBOP_HAND_OVER => handle_hand_over(frame),
         apps::OBJECT_SUBOP_RECORD_APP => handle_record_app(frame),
+        OBJECT_SUBOP_SUBMIT_V2 => v2::handle_submit_v2(frame),
         _ => frame.rax = SYSCALL_ENOSYS,
     }
 }
@@ -2487,7 +2505,9 @@ fn handle_service_next(frame: &mut SyscallContext) {
     }
     match queue_mut().service_next_staged() {
         Some((request, staged)) => {
-            let staged_write = staged.filter(|_| request.op == OBJECT_OP_WRITE_AT);
+            // #537: a v2 request's input is copied in, before any completion is written.
+            let staged_write =
+                staged.filter(|_| matches!(request.op, OBJECT_OP_WRITE_AT | OBJECT_OP_V2_REQUEST));
             if let Some(staged) = staged_write {
                 if copy_buffer_to_staging(staged, frame.r10, frame.r8).is_err() {
                     queue_mut().return_to_pending(request.request_id);
@@ -2629,6 +2649,13 @@ fn handle_service_complete(frame: &mut SyscallContext) {
     if let Err(error) = authorize_service_role(frame.rsi) {
         log_deny(holder, OBJECT_SERVICE_ROLE_ID, 0, error);
         frame.rax = error.syscall_status();
+        return;
+    }
+    if let Some((OBJECT_OP_V2_REQUEST, _)) = staged {
+        let src = frame.r8;
+        frame.rax = v2::complete_v2(queue_mut(), request_id, status, len as u64, |at, out| {
+            copy_from_user(out, src + at).map_err(|_| ())
+        });
         return;
     }
     if let Some((op, staged)) = staged {
