@@ -111,6 +111,11 @@ pub enum LedgerQuery {
     /// The clipboard pastes one app received, by the app they came from, as [`PasteRow`]s
     /// (#507).
     Pastes = 5,
+    /// #623: the file repeat accesses the storage service reported it lost before counting
+    /// them (its access ledger was full), as the kernel recorded them, naming no app. The
+    /// answer is a [`PageEnd`] alone whose `rolled` holds that count; `app` and `cursor` are
+    /// ignored.
+    RepeatsLost = 6,
 }
 
 impl LedgerQuery {
@@ -121,6 +126,7 @@ impl LedgerQuery {
             3 => Some(Self::Destinations),
             4 => Some(Self::Refusals),
             5 => Some(Self::Pastes),
+            6 => Some(Self::RepeatsLost),
             _ => None,
         }
     }
@@ -483,7 +489,8 @@ pub struct PageEnd {
     pub next: u32,
     /// Rows the request matches in all.
     pub matching: u32,
-    /// Rows the list has rolled off over its life (apps for [`LedgerQuery::Apps`]).
+    /// Rows the list has rolled off over its life (apps for [`LedgerQuery::Apps`]); for
+    /// [`LedgerQuery::RepeatsLost`], the repeats lost (#623).
     pub rolled: u64,
 }
 
@@ -775,6 +782,9 @@ mod tests {
         let mut pastes = LedgerRequest::new(LedgerQuery::Pastes, 0x5306);
         pastes.cursor = 8;
         assert_eq!(LedgerRequest::decode(&pastes.encode()), Some(pastes));
+        // #623: the repeats-lost query.
+        let lost = LedgerRequest::new(LedgerQuery::RepeatsLost, 0);
+        assert_eq!(LedgerRequest::decode(&lost.encode()), Some(lost));
         let mut bad = frame;
         bad[4] = 9;
         assert_eq!(LedgerRequest::decode(&bad), None);

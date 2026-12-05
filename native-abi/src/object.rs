@@ -33,6 +33,23 @@ pub const OBJECT_SUBOP_SUBMIT_AT: u64 = 6;
 /// with the app it attested when the request was submitted; the service names neither the
 /// app nor the directory.
 pub const OBJECT_SUBOP_RECORD_ACCESS: u64 = 7;
+/// The storage service reports repeat accesses its full ledger gave up before reporting them
+/// (#623, `AccessLedger::lost`). Registers as [`OBJECT_SUBOP_RECORD_ACCESS`]: `rsi` = service
+/// role handle, `rdx` = request id in service, `r10`/`r8` = an access of that request (the
+/// kernel checks it fits the request exactly as for an access report; one report per request),
+/// `r9` = the repeats lost since the last accepted report (nonzero; saturated at `u32::MAX`).
+/// The kernel writes one
+/// `PersistentObject` access record with phase [`FILE_ACCESS_PHASE_REPEATS_LOST`], charged to
+/// the storage service, naming no app (0), no file (0) and no directory: the kernel cannot
+/// attest whose repeats they were, and the service's word for it is not taken. Returns 0 only
+/// when the record is in the audit ring; anything else leaves the count for the service to
+/// report again.
+pub const OBJECT_SUBOP_REPORT_REPEATS_LOST: u64 = 11;
+
+/// The `phase` of the kernel's repeats-lost record (#623, [`OBJECT_SUBOP_REPORT_REPEATS_LOST`]):
+/// no [`FileAccess`] mode and no app-audit phase (`crate::apps`), so a reader that does not
+/// know it files nothing under any app.
+pub const FILE_ACCESS_PHASE_REPEATS_LOST: u8 = 32;
 
 /// How an app touched a file, for the privacy ledger (#407, #409): the `phase` byte of a
 /// `PersistentObject` access record. The storage service records the first access per (app,
@@ -537,6 +554,40 @@ impl ObjectSubmitAt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #623: the repeats-lost sub-operation takes no number in use, and its record's phase is
+    /// no file access mode and no app-audit phase, so no reader files it under an app.
+    #[test]
+    fn the_repeats_lost_subop_and_phase_are_new() {
+        use crate::apps::{
+            APP_AUDIT_PHASE_INSTALLED, APP_AUDIT_PHASE_NAME, APP_AUDIT_PHASE_REMOVED,
+            OBJECT_SUBOP_RECORD_APP,
+        };
+        use crate::handover::OBJECT_SUBOP_HAND_OVER;
+        use crate::picker::OBJECT_SUBOP_PICK;
+        for taken in [
+            OBJECT_SUBOP_SUBMIT,
+            OBJECT_SUBOP_POLL,
+            OBJECT_SUBOP_SERVICE_NEXT,
+            OBJECT_SUBOP_SERVICE_COMPLETE,
+            OBJECT_SUBOP_CLAIM_BOOTSTRAP_GRANT,
+            OBJECT_SUBOP_SUBMIT_AT,
+            OBJECT_SUBOP_RECORD_ACCESS,
+            OBJECT_SUBOP_PICK,
+            OBJECT_SUBOP_RECORD_APP,
+            OBJECT_SUBOP_HAND_OVER,
+        ] {
+            assert_ne!(taken, OBJECT_SUBOP_REPORT_REPEATS_LOST);
+        }
+        assert_eq!(FileAccess::from_u8(FILE_ACCESS_PHASE_REPEATS_LOST), None);
+        for phase in [
+            APP_AUDIT_PHASE_INSTALLED,
+            APP_AUDIT_PHASE_REMOVED,
+            APP_AUDIT_PHASE_NAME,
+        ] {
+            assert_ne!(phase, FILE_ACCESS_PHASE_REPEATS_LOST);
+        }
+    }
 
     #[test]
     fn submit_at_round_trips_and_has_a_fixed_layout() {

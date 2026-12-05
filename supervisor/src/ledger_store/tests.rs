@@ -1032,3 +1032,34 @@ fn a_clear_whose_retry_fails_too_is_written_by_the_next_periodic_write() {
     assert!(kept(&boot2.index).is_none());
     assert!(!contains(&index_bytes(&mut sys), b"diary.txt"));
 }
+
+/// #623: the count of repeats lost is kept in the index's header (version 7) across a reboot;
+/// a version 6 index, which has none, still opens as it is, with none, and is rewritten as
+/// version 7.
+#[test]
+fn repeats_lost_survive_a_reboot_and_a_version_6_index_still_opens() {
+    use crate::ledger::tests::repeats_lost;
+    use crate::ledger::LEDGER_INDEX_VERSION_6;
+    let mut sys = store_kernel();
+    let mut boot1 = Service::boot(&mut sys);
+    let mut records = boot_one_records();
+    records.push(repeats_lost(2, 5, 20));
+    boot1.drain(&mut sys, &records, true);
+    assert_eq!(boot1.index.repeats_lost, 5);
+    let mut boot2 = Service::boot(&mut sys);
+    assert_eq!(boot2.source, LedgerSource::Index);
+    assert_eq!(boot2.index.repeats_lost, 5, "kept with the index");
+    boot2.drain(&mut sys, &[repeats_lost(2, 2, 30)], true);
+    assert_eq!(boot2.index.repeats_lost, 7);
+    assert_eq!(index_version(&mut sys), LEDGER_INDEX_VERSION);
+
+    // As a version 6 image left it: no count in the header.
+    let entry = DIRECTORY.open(&mut sys, LEDGER_INDEX_NAME).unwrap();
+    entry.object.write_at(&mut sys, 56, &[0u8; 8]).unwrap();
+    set_version(&mut sys, LEDGER_INDEX_VERSION_6);
+    let boot3 = Service::boot(&mut sys);
+    assert_eq!(boot3.source, LedgerSource::Index, "opened as it is");
+    assert_eq!(boot3.index.repeats_lost, 0);
+    assert_eq!(boot3.index.apps().len(), 2, "every summary kept");
+    assert_eq!(index_version(&mut sys), LEDGER_INDEX_VERSION, "rewritten");
+}

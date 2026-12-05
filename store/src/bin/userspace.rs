@@ -270,6 +270,9 @@ fn run_object_service(bootstrap: &mut StorageServiceBootstrap) -> Result<u64, u6
                 record_access(role_handle, request.request_id, object, mode, count)
             },
             |change| record_app(role_handle, request.request_id, change),
+            |object, mode, count| {
+                report_repeats_lost(role_handle, request.request_id, object, mode, count)
+            },
         );
         let payload = read.as_deref().unwrap_or(&[]);
         object_service_complete_or_abandon(role_handle, request.request_id, status, payload)?;
@@ -298,6 +301,31 @@ fn record_access(
             count,
         ],
     );
+}
+
+/// Reports repeat accesses the full ledger gave up unreported (#623,
+/// `OBJECT_SUBOP_REPORT_REPEATS_LOST`), with an access of the request in service, which the
+/// kernel checks as it checks an access report. The kernel records the count naming no app.
+/// Whether it kept the record: one it refused or could not keep is reported again later.
+fn report_repeats_lost(
+    role_handle: u64,
+    request_id: u64,
+    object: u64,
+    mode: clean_slate_native_abi::object::FileAccess,
+    count: u64,
+) -> bool {
+    use clean_slate_native_abi::object::OBJECT_SUBOP_REPORT_REPEATS_LOST;
+    raw_syscall(
+        SYSCALL_NR_CAP_OBJECT,
+        [
+            OBJECT_SUBOP_REPORT_REPEATS_LOST,
+            role_handle,
+            request_id,
+            object,
+            u64::from(mode.as_u8()),
+            count,
+        ],
+    ) == 0
 }
 
 /// Reports an install or a removal in the apps folder to the kernel (#561,
