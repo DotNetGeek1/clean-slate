@@ -204,15 +204,51 @@ const STORAGE_SERVICE_STACK_PAGES: u64 = 8;
     feature = "m2-double-fault-self-test",
     feature = "m2-timer-self-test"
 )))]
-// #509 raised it from 64: the folder operations, their checks, the per-folder limits and the
-// move of home and Documents into folders took the image to 72 pages. 80 leaves headroom.
-const STORAGE_SERVICE_MAX_CODE_PAGES: usize = 80;
+// #509 raised it from 64 to 80 (folder operations: 72 pages). #540 raised it to 160 for the
+// SlateFS engine, measured on the release image with each component forced in by a temporary
+// edit to `store/src/bin/userspace.rs` that calls its entry points (pages as
+// `STORAGE_USERSPACE_MAPPED_CODE_PAGES` counts them; the in-image 128 KiB fixture heap is 32
+// of them; .rodata holds source paths, so it shifts a little with the checkout path). Each row
+// is main plus that component alone:
+//
+//   image                                            pages   .text bytes   .rodata bytes
+//   main, no SlateFS linked (the shipped image)         75       145,346           9,208
+//   B+ tree and codecs (#533)                           96       224,834          10,531
+//   allocator, planner and scrub (#538; has the tree)  130       362,482          12,507
+//   extent crypto, software backends (#536)             85       183,682           9,500
+//   service name check, `validate` only (#535)          79       148,722          22,232
+//   all four together                                  149       425,058          25,815
+//
+// The all-four image carries a second copy of the tree's generic code for the tree probe's
+// own page allocator; without that probe (allocator, crypto and name check) it is 144.
+// Headroom: 11 pages (44 KiB, about 7%) over 149, close to the margin #509 left. It absorbs
+// codegen drift and the glue that calls these parts, not new engine code: #550 re-measures
+// with the commit protocol, mount and object layer linked and raises the cap again in its own
+// reviewed change. The image may not reach the bootstrap page 1 MiB (256 pages) above the
+// code address; the second assert below holds the cap under it.
+const STORAGE_SERVICE_MAX_CODE_PAGES: usize = 160;
 #[cfg(not(any(
     feature = "m1-self-test",
     feature = "m2-double-fault-self-test",
     feature = "m2-timer-self-test"
 )))]
-const _: () = assert!(STORAGE_USERSPACE_MAPPED_CODE_PAGES <= STORAGE_SERVICE_MAX_CODE_PAGES);
+const _: () = assert!(
+    STORAGE_USERSPACE_MAPPED_CODE_PAGES <= STORAGE_SERVICE_MAX_CODE_PAGES,
+    "storage service image exceeds STORAGE_SERVICE_MAX_CODE_PAGES (kernel/src/service/spawn.rs): \
+     its PT_LOAD page count is STORAGE_USERSPACE_MAPPED_CODE_PAGES in the kernel build's \
+     OUT_DIR/storage_userspace_entry.rs. Shrink the image, or measure it and raise the cap in a \
+     reviewed change with the measured table in the comment next to the constant (#540)"
+);
+#[cfg(not(any(
+    feature = "m1-self-test",
+    feature = "m2-double-fault-self-test",
+    feature = "m2-timer-self-test"
+)))]
+const _: () = assert!(
+    SERVICE_USER_CODE_ADDRESS + (STORAGE_SERVICE_MAX_CODE_PAGES as u64) * PAGE_SIZE
+        <= STORAGE_SERVICE_BOOTSTRAP_ADDRESS,
+    "STORAGE_SERVICE_MAX_CODE_PAGES would let the storage image overlap its bootstrap page"
+);
 #[cfg(not(any(
     feature = "m1-self-test",
     feature = "m2-double-fault-self-test",
