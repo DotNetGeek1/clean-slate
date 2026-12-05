@@ -1,8 +1,8 @@
 //! SlateFS format v1: page geometry, on-disk codecs and the paged copy-on-write B+ tree
 //! (FS1b, #533). The contract is `docs/SLATEFS-CORE.md` section 3.
 //!
-//! This module is the bottom of the SlateFS engine. It holds no filesystem policy: there
-//! is no allocator, commit protocol, mount, object or name here. A tree takes its page
+//! This module is the bottom of the SlateFS engine. Its only filesystem policy is the
+//! allocator (below); there is no commit protocol, mount, object or name here. A tree takes its page
 //! allocation through [`PageAllocator`] and its page I/O through [`PageStore`], so the
 //! free-extent tree and transaction planner (#538), the commit protocol (#541) and the
 //! page cache (#557) plug in from above without changing the tree.
@@ -21,6 +21,19 @@
 //!   split, sibling merge, root split and collapse, a height limit of
 //!   [`MAX_TREE_HEIGHT`], and [`Cursor`] range scans over a bounded ancestor stack.
 //!
+//!
+//! The allocator (FS1c, #538, section 6 up to "Commit and mount") sits on top:
+//!
+//! - [`PageRanges`]: merged page-range sets with checked arithmetic.
+//! - The free-extent tree (tree 3): [`read_free_tree`], [`genesis_free_root`] and the
+//!   record codec.
+//! - The deferred-free list (tree 4): [`read_deferred_list`] with cycle and duplicate
+//!   checks, and [`encode_deferred_list`].
+//! - [`AllocatorState`], [`SpaceTransaction`] and [`StagedStore`]: the five-step planner,
+//!   the generation rule, the budgets and the counters; see `planner.rs`.
+//! - [`scrub`]: walks every root and compares an independent reachability model with the
+//!   free tree and the list.
+//!
 //! Every integer is encoded field by field in little-endian order (big-endian only for
 //! ordered key parts); nothing relies on Rust struct layout. Corrupt input returns
 //! [`SlateError::Corrupt`] and never panics.
@@ -34,9 +47,14 @@
 
 mod codec;
 pub mod crypto;
+mod deferred;
+mod free_tree;
 mod geometry;
 mod node;
+mod planner;
+mod scrub;
 mod selector;
+mod space;
 mod tree;
 
 use clean_slate_block::BlockIoError;
@@ -44,6 +62,16 @@ use clean_slate_block::BlockIoError;
 pub use codec::{
     Features, MountMode, PageRef, INCOMPAT_ENCRYPTED_EXTENTS, KNOWN_COMPATIBLE, KNOWN_INCOMPATIBLE,
     KNOWN_READ_ONLY_COMPATIBLE, PAGE_REF_BYTES, UNMOUNTABLE_INCOMPATIBLE,
+};
+pub use deferred::{
+    deferred_nodes_needed, encode_deferred_list, read_deferred_list, DeferredList, EncodedPage,
+    DEFERRED_RANGES_PER_NODE,
+};
+pub use free_tree::{
+    decode_free_record, free_range_at_or_below, free_range_key, free_range_value,
+    free_tree_identity, free_tree_overlaps, genesis_free_root, read_free_tree, FreeTreeContents,
+    FREE_KEY_BYTES, FREE_RANGE_TAG, FREE_RECORD_VERSION, FREE_VALUE_BYTES, GENESIS_FIRST_FREE_PAGE,
+    GENESIS_FREE_ROOT_PAGE,
 };
 pub use geometry::{
     PageIo, PageStore, VolumeGeometry, FIRST_TREE_PAGE, MIN_VOLUME_PAGES, PAGE_SIZE, SELECTOR_SLOTS,
@@ -53,9 +81,22 @@ pub use node::{
     NodeType, Record, TreeId, DEFERRED_FREE_NEXT_OFFSET, MAX_LEVEL, NODE_CRC_OFFSET,
     NODE_HEADER_BYTES, NODE_MAGIC,
 };
+#[cfg(feature = "test-hooks")]
+pub use planner::PlannerFault;
+pub use planner::{
+    AllocatorState, CommitPlan, PlanSummary, SpaceCounters, SpaceTransaction, StagedStore,
+    TransactionCounters, CANDIDATE_PAGES, EMERGENCY_HEADROOM_PAGES, HEADROOM_GROWTH_SLACK_NODES,
+    INITIAL_POOL_PAGES, MAX_METADATA_PAGES, MAX_PAYLOAD_PAGES, MIN_NEXT_COMMIT_PAGES,
+};
+pub use scrub::{
+    scrub, ScrubReport, VolumeRoots, DATA_CHILD_TAG, DATA_EXTENT_TAG, DATA_OBJECT_TAG,
+    DIRECTORY_DATASET_TAG, DIRECTORY_KEY_BYTES, DIRECTORY_VALUE_BYTES, EXTENT_KEY_BYTES,
+    EXTENT_VALUE_BYTES, RECORD_VERSION,
+};
 pub use selector::{
     Selector, FORMAT_VERSION, SELECTOR_CRC_OFFSET, SELECTOR_HEADER_BYTES, SELECTOR_MAGIC,
 };
+pub use space::PageRanges;
 pub use tree::{
     BTree, Cursor, PageAllocator, TreeIdentity, TreeStats, MAX_KEY_BYTES, MAX_TREE_HEIGHT,
     MAX_VALUE_BYTES, MIN_KEY_BYTES,
@@ -114,6 +155,16 @@ pub enum SlateError {
     InvalidAllocation { page: u64 },
     /// The allocator has no page to give.
     NoSpace,
+    /// The transaction would pass a per-transaction budget: [`MAX_PAYLOAD_PAGES`] payload
+    /// pages allocated or freed, or [`MAX_METADATA_PAGES`] new metadata pages including the
+    /// allocator's pool. Reported before anything is written.
+    TransactionTooLarge,
+    /// A page handed to the allocator to retire or free is not one it may release: outside
+    /// the volume, a selector, free, already released, or with the wrong birth generation.
+    InvalidRetirement { page: u64 },
+    /// One of the planner's own consistency checks failed: a bug in this engine, not
+    /// damage on disk. Poison the writer; the durable state is untouched.
+    InternalInvariant,
     /// Records could not be packed into two nodes. Unreachable within the key and value
     /// bounds; reported rather than assumed.
     NodeOverflow,
@@ -206,8 +257,21 @@ pub enum Corruption {
     BadFreeRange,
     /// Two deferred-free ranges in one node overlap or are out of order.
     OverlappingFreeRanges,
-    /// The same page is reachable twice in one tree.
+    /// The same page is reachable twice in one tree, or claimed twice by the allocator's
+    /// structures (free and retired, or a free-tree or list node that is free or retired).
     DuplicatePage,
+    /// A free-tree record is not tag 0x01 with a 9-byte key and a version-1 9-byte value.
+    BadFreeRecord,
+    /// Two free-tree ranges touch; the free tree always merges adjacent ranges.
+    UnmergedFreeRanges,
+    /// A deferred-free list node links back to a node already visited.
+    DeferredFreeCycle,
+    /// A deferred-free list node was not born in the generation whose list it is in.
+    StaleDeferredList,
+    /// A directory or data-tree record the scrub follows does not match its schema.
+    BadRecord,
+    /// The free tree's and the list's page counts do not fit the volume.
+    SpaceAccounting,
 }
 
 impl From<BlockIoError> for SlateError {
