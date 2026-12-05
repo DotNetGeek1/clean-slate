@@ -770,3 +770,88 @@ fn known_file_names_survive_a_reboot_and_a_version_5_index_still_opens() {
     assert!(boot3.index.app(SHELL).unwrap().files()[0].known.is_none());
     assert_eq!(index_version(&mut sys), LEDGER_INDEX_VERSION, "rewritten");
 }
+
+/// The whole index file as it is on disk.
+fn index_bytes(sys: &mut FakeKernel) -> Vec<u8> {
+    let entry = DIRECTORY.open(sys, LEDGER_INDEX_NAME).unwrap();
+    let mut bytes = vec![0u8; entry.len as usize];
+    assert_eq!(
+        entry.object.read_at(sys, 0, &mut bytes).unwrap(),
+        bytes.len()
+    );
+    bytes
+}
+
+/// #624: a kept name the person cleared is gone from `ledger.idx` as soon as the clear is
+/// written, stays gone across a reboot (the walk after the open looks for no gone file), and a
+/// rebuild from the chain cannot bring it back (the chain holds no names).
+#[test]
+fn a_cleared_name_leaves_the_index_at_once_and_does_not_come_back() {
+    use clean_slate_capability::{AccessRecord, HolderId, ResourceClass, Rights};
+    const OBJECT: u64 = (1 << 63) + 40;
+    let mut event = AccessRecord::new(
+        HolderId(12),
+        SHELL,
+        ResourceClass::PersistentObject,
+        OBJECT,
+        Rights::READ,
+        FileAccess::Create.as_u8(),
+    )
+    .with_detail(clean_slate_native_abi::directory::DOCUMENTS_DIRECTORY_ID)
+    .into_event();
+    event.timestamp_ns = 10;
+    let records = vec![crate::ledger::tests::bytes_of(&event)];
+    let contains = |haystack: &[u8], needle: &[u8]| {
+        haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+    };
+    let mut sys = store_kernel();
+    let mut boot1 = Service::boot(&mut sys);
+    boot1.drain(&mut sys, &records, false);
+    assert_eq!(boot1.index.learn_names(&mut OneFile { object: OBJECT }), 1);
+    // The file is then gone: a walk lists Documents without it.
+    boot1.index.want_all_names();
+    assert_eq!(boot1.index.learn_names(&mut OneFile { object: 0 }), 0);
+    let known = boot1.index.app(SHELL).unwrap().files()[0].known;
+    assert!(known.gone && known.name() == b"name.txt");
+    boot1
+        .ledger
+        .after_drain(&mut sys, &mut boot1.index, boot1.chain.header(), true)
+        .unwrap();
+    assert!(contains(&index_bytes(&mut sys), b"name.txt"), "kept");
+
+    assert_eq!(boot1.index.clear_kept_names(Some(SHELL), Some(OBJECT)), 1);
+    boot1
+        .ledger
+        .write_now(&mut sys, &mut boot1.index, boot1.chain.header())
+        .unwrap();
+    assert!(
+        !contains(&index_bytes(&mut sys), b"name.txt"),
+        "cleared on disk"
+    );
+
+    let mut boot2 = Service::boot(&mut sys);
+    assert_eq!(boot2.source, LedgerSource::Index);
+    let known = boot2.index.app(SHELL).unwrap().files()[0].known;
+    assert!(known.is_none() && known.gone, "{known:?}");
+    // The walk after the open finds the name nowhere to learn: a gone file is not looked for.
+    assert_eq!(boot2.index.learn_names(&mut OneFile { object: OBJECT }), 0);
+    assert!(boot2.index.app(SHELL).unwrap().files()[0].known.is_none());
+
+    // A rebuild from the chain: the index names another chain's head, so it is rebuilt.
+    let entry = DIRECTORY.open(&mut sys, LEDGER_INDEX_NAME).unwrap();
+    let mut header = [0u8; LEDGER_HEADER_BYTES];
+    entry.object.read_at(&mut sys, 0, &mut header).unwrap();
+    header[64] ^= 1;
+    entry.object.write_at(&mut sys, 0, &header).unwrap();
+    entry.object.commit(&mut sys).unwrap();
+    let boot3 = Service::boot(&mut sys);
+    assert!(
+        matches!(boot3.source, LedgerSource::Rebuilt(_)),
+        "{:?}",
+        boot3.source
+    );
+    assert!(boot3.index.app(SHELL).unwrap().files()[0].known.is_none());
+    assert!(!contains(&index_bytes(&mut sys), b"name.txt"));
+}

@@ -1259,3 +1259,66 @@ fn a_gone_file_the_app_made_goes_before_one_it_deleted() {
         "the deletion of a file it did not make stays"
     );
 }
+
+/// #624: clearing one app's kept names clears them in each of its summaries, the closed one
+/// too, and no other app's; a live file's name and a gone file's modes, count and times stay;
+/// only the changed slots are dirty.
+#[test]
+fn clearing_an_apps_kept_names_reaches_its_closed_summary_and_no_other_app() {
+    use clean_slate_native_abi::spawn::app_with_program;
+    let program = app_with_program(SHELL, 2);
+    let mut index = renamed_index(program, b"a");
+    index.apply(&file(program, HOME_FILE, FileAccess::Write, 3, 20), 0, 2);
+    index.apply(&file(MONITOR, HOME_FILE + 1, FileAccess::Read, 1, 21), 0, 2);
+    let gone = KnownName {
+        gone: true,
+        ..KnownName::new(b"diary", KnownFolder::Documents)
+    };
+    // The closed summary (slot 0) and the live one each get a gone named file; the monitor too.
+    index.apps[0].files[0] = FileEntry {
+        object: HOME_FILE + 7,
+        known: gone,
+        ..FileEntry::default()
+    };
+    index.apps[0].file_count = 1;
+    for slot in 1..index.app_count {
+        let count = index.apps[slot].file_count;
+        for file in &mut index.apps[slot].files[..count] {
+            file.known = gone;
+        }
+    }
+    let live = index.app(program).unwrap().files()[0];
+    index.take_dirty();
+    assert!(index.apps[0].is_closed());
+
+    assert_eq!(index.clear_kept_names(Some(program), None), 2);
+    let monitor_slot = index.apps().iter().position(|s| s.app == MONITOR).unwrap();
+    assert_eq!(
+        index.take_dirty(),
+        ((1u32 << index.app_count) - 1) & !(1 << monitor_slot)
+    );
+    for summary in index.apps().iter().filter(|s| s.app == program) {
+        for file in summary.files() {
+            assert!(file.known.is_none() && file.known.gone, "{file:?}");
+        }
+    }
+    let after = index.app(program).unwrap().files()[0];
+    assert_eq!(
+        (
+            after.object,
+            after.modes,
+            after.count,
+            after.first,
+            after.last
+        ),
+        (live.object, live.modes, live.count, live.first, live.last)
+    );
+    assert_eq!(
+        index.app(MONITOR).unwrap().files()[0].known.name(),
+        b"diary"
+    );
+    // A live file's name is the store's: not cleared.
+    index.apps[monitor_slot].files[0].known.gone = false;
+    assert_eq!(index.clear_kept_names(None, None), 0);
+    assert_eq!(index.take_dirty(), 0);
+}

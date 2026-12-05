@@ -1167,6 +1167,40 @@ impl LedgerIndex {
         learned
     }
 
+    /// #624: forgets the names kept for gone files, as the person asked: every app's (`app`
+    /// `None`), or `app`'s (each of its summaries, closed ones too), or of that app only the
+    /// file `object`. A live file's name is not kept in this sense (the ledger shows the
+    /// store's current name), so it is left alone. The entry stays, gone and nameless, so it
+    /// is shown by its id as a file that never had a name read; its name is not learned again
+    /// (a walk looks for no gone file), and a rebuild from the chain cannot bring it back (the
+    /// chain holds no names). Each changed slot is dirty, so the next index write leaves the
+    /// name out. Returns how many names it cleared.
+    pub fn clear_kept_names(&mut self, app: Option<u64>, object: Option<u64>) -> usize {
+        let mut cleared = 0;
+        for slot in 0..self.app_count {
+            let summary = &mut self.apps[slot];
+            if app.is_some_and(|app| summary.app != app) {
+                continue;
+            }
+            let count = summary.file_count;
+            for file in &mut summary.files[..count] {
+                if !file.known.gone
+                    || file.known.is_none()
+                    || object.is_some_and(|object| file.object != object)
+                {
+                    continue;
+                }
+                file.known = KnownName {
+                    gone: true,
+                    ..KnownName::NONE
+                };
+                self.dirty |= 1 << slot;
+                cleared += 1;
+            }
+        }
+        cleared
+    }
+
     /// The installed programs' names (#561).
     pub fn installed_names(&self) -> &InstalledNames {
         &self.installed

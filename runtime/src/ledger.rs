@@ -10,12 +10,12 @@ use core::fmt::{self, Write};
 use clean_slate_capability::{AuditOutcome, NetDestination, ResourceClass, LEDGER_PORT_ID};
 use clean_slate_native_abi::directory::HOME_DIRECTORY_ID;
 use clean_slate_native_abi::ledger::{
-    DestinationRow, FileRow, LedgerQuery, LedgerRequest, LedgerRow, LedgerStatus, PageEnd,
-    ProgramRow, RefusalRow, Seen, LEDGER_FLAG_APPS, LEDGER_FLAG_DOCUMENTS, LEDGER_FLAG_GONE,
-    LEDGER_FLAG_NAME_CUT, LEDGER_FLAG_NAME_UNREAD,
+    ClearNamesRequest, DestinationRow, FileRow, LedgerQuery, LedgerRequest, LedgerRow,
+    LedgerStatus, PageEnd, ProgramRow, RefusalRow, Seen, LEDGER_FLAG_APPS, LEDGER_FLAG_DOCUMENTS,
+    LEDGER_FLAG_GONE, LEDGER_FLAG_NAME_CUT, LEDGER_FLAG_NAME_UNREAD,
 };
 use clean_slate_native_abi::spawn::{app_program, app_row, app_with_program};
-use clean_slate_native_abi::status::{STATUS_EINVAL, STATUS_EIO, STATUS_ENOENT};
+use clean_slate_native_abi::status::{STATUS_EACCES, STATUS_EINVAL, STATUS_EIO, STATUS_ENOENT};
 
 use crate::port::{Connection, Deadline, Wait};
 use crate::{Error, Syscalls};
@@ -51,10 +51,40 @@ impl Ledger {
         sys: &mut S,
         request: &LedgerRequest,
         deadline: Deadline,
+        row: impl FnMut(LedgerRow),
+    ) -> Result<PageEnd, Error> {
+        self.exchange(sys, &request.encode(), deadline, row)
+    }
+
+    /// #624: asks the audit service to clear the names it keeps for gone files; returns how
+    /// many it cleared (and wrote to its index). Needs `LEDGER_CLEAR` on the caller's ledger
+    /// capability (`Grant::LedgerClearer`, the native shells): without it the answer is
+    /// `EACCES`, and the kernel has recorded the refusal. `ENOENT` for an app the ledger does
+    /// not have, `EIO` when the ledger is not loaded or the index could not be written.
+    pub fn clear_names<S: Syscalls>(
+        self,
+        sys: &mut S,
+        request: &ClearNamesRequest,
+        deadline: Deadline,
+    ) -> Result<u32, Error> {
+        // The answer is a page end alone; any row before it is no answer to a clear.
+        let mut stray = false;
+        let end = self.exchange(sys, &request.encode(), deadline, |_| stray = true)?;
+        if stray {
+            return Err(Error::Failed(STATUS_EINVAL));
+        }
+        Ok(end.matching)
+    }
+
+    /// Sends `frame` and reads the answer: each row to `row`, then the page end.
+    fn exchange<S: Syscalls>(
+        self,
+        sys: &mut S,
+        frame: &[u8; 64],
+        deadline: Deadline,
         mut row: impl FnMut(LedgerRow),
     ) -> Result<PageEnd, Error> {
-        self.connection
-            .send(sys, &request.encode(), None, deadline)?;
+        self.connection.send(sys, frame, None, deadline)?;
         loop {
             let frame = self.connection.recv_frame(sys, Wait::Until(deadline))?;
             match LedgerRow::decode(&frame).ok_or(Error::Failed(STATUS_EINVAL))? {
@@ -64,6 +94,7 @@ impl Ledger {
                         LedgerStatus::NoSuchApp => Err(Error::Failed(STATUS_ENOENT)),
                         LedgerStatus::Unavailable => Err(Error::Failed(STATUS_EIO)),
                         LedgerStatus::BadRequest => Err(Error::Failed(STATUS_EINVAL)),
+                        LedgerStatus::Refused => Err(Error::Failed(STATUS_EACCES)),
                     };
                 }
                 other => row(other),
@@ -564,5 +595,39 @@ mod tests {
         assert!(ledger
             .page(&mut sys, &request, Deadline::NEVER, |_| {})
             .is_ok());
+    }
+
+    /// #624: a clear sends its own frame and reads one page end: the names cleared, or the
+    /// refusal as `EACCES`; a row before the end is no answer to a clear.
+    #[test]
+    fn a_clear_reads_its_count_or_its_refusal() {
+        use clean_slate_native_abi::ledger::ClearScope;
+        let mut sys = FakeKernel::new();
+        let ledger = ledger(&mut sys);
+        let request = ClearNamesRequest {
+            scope: ClearScope::File,
+            app: 0x5306,
+            object: 0x8000_0000_0000_000b,
+        };
+        sys.server_post(&end(LedgerStatus::Ok, 0, 2));
+        assert_eq!(
+            ledger.clear_names(&mut sys, &request, Deadline::NEVER),
+            Ok(2)
+        );
+        assert_eq!(
+            ClearNamesRequest::decode(&sys.server_recv_frame().unwrap()),
+            Some(request)
+        );
+        sys.server_post(&end(LedgerStatus::Refused, 0, 0));
+        assert_eq!(
+            ledger.clear_names(&mut sys, &request, Deadline::NEVER),
+            Err(Error::Failed(STATUS_EACCES))
+        );
+        sys.server_post(&file(1));
+        sys.server_post(&end(LedgerStatus::Ok, 0, 1));
+        assert_eq!(
+            ledger.clear_names(&mut sys, &request, Deadline::NEVER),
+            Err(Error::Failed(STATUS_EINVAL))
+        );
     }
 }

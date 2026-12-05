@@ -31,7 +31,7 @@ use clean_slate_capability::syscall_abi::SYSCALL_NR_CAP_AUDIT_READ;
 use clean_slate_capability::{ResourceClass, AUDIT_EVENT_SIZE_BYTES, LEDGER_PORT_ID};
 use clean_slate_native_abi::apps::APPS_DIRECTORY_ID;
 use clean_slate_native_abi::directory::DOCUMENTS_DIRECTORY_ID;
-use clean_slate_native_abi::ledger::LEDGER_DISCONNECT_OVERRUN;
+use clean_slate_native_abi::ledger::{LedgerRow, LedgerStatus, PageEnd, LEDGER_DISCONNECT_OVERRUN};
 use clean_slate_native_abi::object::FolderRecord;
 use clean_slate_native_abi::service_ready::ServiceReadyResult;
 use clean_slate_native_abi::status::is_status;
@@ -50,7 +50,7 @@ use clean_slate_supervisor::audit_reader::{
 };
 use clean_slate_supervisor::audit_store::{worth_keeping, AuditStore, Damage, OpenReport};
 use clean_slate_supervisor::ledger::{InstalledNames, LedgerIndex};
-use clean_slate_supervisor::ledger_query::{answer, FolderNames};
+use clean_slate_supervisor::ledger_query::{answer, answer_clear, format_cleared, FolderNames};
 use clean_slate_supervisor::ledger_store::{LedgerSource, LedgerStore};
 
 /// Nothing ever sets this bit, so a wait on it ends only at its deadline.
@@ -214,26 +214,60 @@ impl LedgerPort {
         }
     }
 
-    /// Answers every queued request; a client whose queue is full is disconnected.
-    fn serve(&self, sink: &StoreSink) {
-        let index = sink.ledger.as_ref().map(|_| &*sink.index);
+    /// Answers every queued request; a client whose queue is full is disconnected. #624: a
+    /// clear of kept names (which the kernel recorded as the request was received) is carried
+    /// out on the index, which is written at once, and said on the console without names.
+    fn serve(&self, sink: &mut StoreSink, emit: &mut impl FnMut(&str)) {
         while let Ok(Some(record)) = self.server.recv(&mut Kernel) {
             if record.kind != RecvKind::Request {
                 continue;
             }
-            let mut names = FolderNames::new(|folder, visit| self.list(folder, visit));
             let connection = record.envelope.connection;
             let mut overrun = false;
-            answer(index, &record.frame, &mut names, |frame| {
-                match self.server.post(&mut Kernel, connection, frame) {
-                    Ok(()) => true,
-                    Err(Error::WouldBlock) => {
-                        overrun = true;
-                        false
-                    }
-                    Err(_) => false,
+            let mut post = |frame: &[u8; 64]| match self.server.post(&mut Kernel, connection, frame)
+            {
+                Ok(()) => true,
+                Err(Error::WouldBlock) => {
+                    overrun = true;
+                    false
                 }
-            });
+                Err(_) => false,
+            };
+            let loaded = sink.ledger.is_some();
+            let index = loaded.then_some(&mut *sink.index);
+            if let Some((mut end, cleared)) =
+                answer_clear(index, &record.frame, record.envelope.rights)
+            {
+                if let Some(cleared) = cleared {
+                    format_cleared(&cleared, emit);
+                    // Written before the answer, so a client told it is done finds it so on
+                    // disk. A failed write is answered `Unavailable`: the names are gone from
+                    // what the port answers, and on disk at the next write that succeeds.
+                    if let Some(ledger) = sink.ledger.as_mut().filter(|_| cleared.names > 0) {
+                        if let Err(error) =
+                            ledger.write_now(&mut Kernel, sink.index, sink.store.header())
+                        {
+                            emit_line(
+                                emit,
+                                format_args!(
+                                    "[ADT ] FAIL ledger write status={:#x}",
+                                    status(error)
+                                ),
+                            );
+                            end = LedgerRow::End(PageEnd {
+                                status: LedgerStatus::Unavailable,
+                                ..PageEnd::default()
+                            })
+                            .encode();
+                        }
+                    }
+                }
+                post(&end);
+            } else {
+                let index = sink.ledger.as_ref().map(|_| &*sink.index);
+                let mut names = FolderNames::new(|folder, visit| self.list(folder, visit));
+                answer(index, &record.frame, &mut names, post);
+            }
             if overrun {
                 let _ = self
                     .server
@@ -443,7 +477,7 @@ pub extern "C" fn _start() -> ! {
                 Err(_) => fail(console, b"[ADT ] FAIL WORK_SET WAIT failed"),
             }
             if let Some(port) = port.as_ref() {
-                port.serve(&sink);
+                port.serve(&mut sink, &mut emit);
             }
             let Ok(at) = now(&mut Kernel) else {
                 fail(console, b"[ADT ] FAIL WORK_SET NOW failed");

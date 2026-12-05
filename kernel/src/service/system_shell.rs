@@ -98,6 +98,7 @@ impl LinuxGrants {
                 | Grant::AppNames
                 | Grant::LedgerService
                 | Grant::LedgerReader
+                | Grant::LedgerClearer
                 | Grant::OpenWith => {
                     return Err("system shell: native grant on a Linux row");
                 }

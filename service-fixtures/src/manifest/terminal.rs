@@ -39,6 +39,7 @@ pub const TERMINAL_SHELL_SPEC: ServiceSpec = ServiceSpec {
         Grant::SystemObserver,
         Grant::HomeDirectory,
         Grant::LedgerReader,
+        Grant::LedgerClearer,
         Grant::AppInstaller,
         Grant::OpenWith,
     ],

@@ -159,6 +159,18 @@ impl LedgerStore {
         Ok(true)
     }
 
+    /// #624: writes the changed slots at once, naming the chain's head `chain` as before (the
+    /// index has applied every record kept through it): a clear of kept names reaches the disk
+    /// now, not at the next periodic write.
+    pub fn write_now<S: Syscalls>(
+        &mut self,
+        sys: &mut S,
+        index: &mut LedgerIndex,
+        chain: &SegmentHeader,
+    ) -> Result<(), Error> {
+        self.write(sys, index, ChainPosition::of(chain))
+    }
+
     /// Writes every changed slot and the header naming `head`, and commits them together.
     fn write<S: Syscalls>(
         &mut self,
