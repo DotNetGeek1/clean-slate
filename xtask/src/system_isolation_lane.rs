@@ -1415,8 +1415,10 @@ fn handed_record(segment: &str, pid: u64, object: u64) -> Result<String, String>
 /// What the serial shell says when init refuses its `shutdown` (#375): its row's launcher
 /// grant carries the start right and not `LAUNCH_POWER`.
 const SHUTDOWN_REFUSED: &str = "nsh: shutdown: not permitted (this shell has no power grant)";
-/// Init's line for a `SYSTEM_STOP` from a client without `LAUNCH_POWER`.
-const STOP_REFUSED: &str = "[INIT] system stop refused: the client does not hold launch_power";
+/// Init's line for a `SYSTEM_STOP` from a client without `LAUNCH_POWER`, as far as the
+/// console shows it: the whole line (`… does not hold launch_power`) is one byte past a
+/// 64-byte console message, so its last letter is cut off.
+const STOP_REFUSED: &str = "[INIT] system stop refused: the client does not hold launch_powe";
 
 /// #628: `shutdown; echo rc-$?` typed into the serial shell `shell`, in `segment` (the output
 /// since it was typed). The shell says it is not permitted and its status is 1, init refuses
