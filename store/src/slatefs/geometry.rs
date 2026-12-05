@@ -1,0 +1,249 @@
+//! Page geometry and page I/O over a [`BlockDevice`].
+
+use alloc::vec::Vec;
+use core::ops::Range;
+
+use clean_slate_block::{BlockDevice, BlockGeometry};
+
+use super::{GeometryError, SlateError};
+
+/// Bytes in a page; every metadata node is exactly one page.
+pub const PAGE_SIZE: usize = 4096;
+const PAGE_BYTES: u32 = 4096;
+/// The smallest volume, in pages.
+pub const MIN_VOLUME_PAGES: u64 = 256;
+/// Pages 0 and 1 hold the two selector slots and are never allocated.
+pub const SELECTOR_SLOTS: u64 = 2;
+/// The first page a node may live in.
+pub const FIRST_TREE_PAGE: u64 = SELECTOR_SLOTS;
+
+/// The volume's page geometry over its device: 4096-byte pages over 512- or 4096-byte
+/// logical sectors, page `p` at LBA `p * (4096 / sector size)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VolumeGeometry {
+    sector_size: u32,
+    sectors_per_page: u32,
+    page_count: u64,
+    max_transfer_blocks: u32,
+}
+
+impl VolumeGeometry {
+    /// A volume of `page_count` pages at the start of `device`.
+    pub fn new(device: BlockGeometry, page_count: u64) -> Result<Self, SlateError> {
+        let sector_size = device.logical_block_size();
+        if sector_size != 512 && sector_size != 4096 {
+            return Err(GeometryError::UnsupportedSectorSize(sector_size).into());
+        }
+        if page_count < MIN_VOLUME_PAGES {
+            return Err(GeometryError::TooFewPages(page_count).into());
+        }
+        let sectors_per_page = PAGE_BYTES / sector_size;
+        let sectors = page_count
+            .checked_mul(u64::from(sectors_per_page))
+            .ok_or(GeometryError::AddressOverflow)?;
+        if sectors > device.block_count() {
+            return Err(GeometryError::VolumeExceedsDevice.into());
+        }
+        Ok(Self {
+            sector_size,
+            sectors_per_page,
+            page_count,
+            max_transfer_blocks: device.max_transfer_blocks(),
+        })
+    }
+
+    /// The largest whole-page volume on `device`; trailing sectors that do not make a
+    /// whole page are never touched.
+    pub fn whole_device(device: BlockGeometry) -> Result<Self, SlateError> {
+        let sector_size = device.logical_block_size();
+        if sector_size != 512 && sector_size != 4096 {
+            return Err(GeometryError::UnsupportedSectorSize(sector_size).into());
+        }
+        Self::new(
+            device,
+            device.block_count() / u64::from(PAGE_BYTES / sector_size),
+        )
+    }
+
+    pub const fn sector_size(&self) -> u32 {
+        self.sector_size
+    }
+
+    pub const fn sectors_per_page(&self) -> u32 {
+        self.sectors_per_page
+    }
+
+    pub const fn page_count(&self) -> u64 {
+        self.page_count
+    }
+
+    pub const fn max_transfer_blocks(&self) -> u32 {
+        self.max_transfer_blocks
+    }
+
+    /// The first LBA of `page`, which must lie inside the volume.
+    pub fn page_lba(&self, page: u64) -> Result<u64, SlateError> {
+        if page >= self.page_count {
+            return Err(GeometryError::PageOutsideVolume(page).into());
+        }
+        Ok(page
+            .checked_mul(u64::from(self.sectors_per_page))
+            .ok_or(GeometryError::AddressOverflow)?)
+    }
+
+    /// Checks that `page` may hold a node: inside the volume and not a selector page.
+    pub fn check_node_page(&self, page: u64) -> Result<(), SlateError> {
+        if page < FIRST_TREE_PAGE {
+            return Err(GeometryError::SelectorPage(page).into());
+        }
+        self.page_lba(page).map(|_| ())
+    }
+}
+
+/// Whole-page reads and writes of node pages. [`PageIo`] implements it over a block
+/// device; a later page cache can implement it over its buffers.
+pub trait PageStore {
+    /// Reads node page `page` into `buffer`, which is [`PAGE_SIZE`] bytes.
+    fn read_page(&mut self, page: u64, buffer: &mut [u8]) -> Result<(), SlateError>;
+
+    /// Writes [`PAGE_SIZE`] bytes from `buffer` to node page `page`. A page is written
+    /// once after allocation and never edited in place.
+    fn write_page(&mut self, page: u64, buffer: &[u8]) -> Result<(), SlateError>;
+}
+
+/// Page and selector I/O against a block device, inside one [`VolumeGeometry`].
+///
+/// Node I/O refuses the selector pages and every page at or past the page count before
+/// issuing a request, and every transfer is split into whole-sector requests of at most
+/// `max_transfer_blocks` sectors, so no request leaves the volume or exceeds what the
+/// device accepts.
+pub struct PageIo<D> {
+    device: D,
+    geometry: VolumeGeometry,
+}
+
+impl<D: BlockDevice> PageIo<D> {
+    /// Page I/O for a volume of `page_count` pages at the start of `device`.
+    pub fn new(device: D, page_count: u64) -> Result<Self, SlateError> {
+        let geometry = VolumeGeometry::new(device.geometry(), page_count)?;
+        Ok(Self { device, geometry })
+    }
+
+    pub const fn geometry(&self) -> VolumeGeometry {
+        self.geometry
+    }
+
+    pub const fn device(&self) -> &D {
+        &self.device
+    }
+
+    pub fn device_mut(&mut self) -> &mut D {
+        &mut self.device
+    }
+
+    pub fn into_inner(self) -> D {
+        self.device
+    }
+
+    /// Reads selector `slot`, the first logical sector of page `slot`, into `sector`.
+    pub fn read_selector(&mut self, slot: u8, sector: &mut [u8]) -> Result<(), SlateError> {
+        let lba = self.selector_lba(slot)?;
+        self.check_len(sector.len(), self.geometry.sector_size)?;
+        self.device.read_blocks(lba, 1, sector)?;
+        Ok(())
+    }
+
+    /// Writes selector `slot`; the rest of the selector page is never written.
+    pub fn write_selector(&mut self, slot: u8, sector: &[u8]) -> Result<(), SlateError> {
+        let lba = self.selector_lba(slot)?;
+        self.check_len(sector.len(), self.geometry.sector_size)?;
+        self.device.write_blocks(lba, 1, sector)?;
+        Ok(())
+    }
+
+    pub fn flush(&mut self) -> Result<(), SlateError> {
+        Ok(self.device.flush()?)
+    }
+
+    fn selector_lba(&self, slot: u8) -> Result<u64, SlateError> {
+        if u64::from(slot) >= SELECTOR_SLOTS {
+            return Err(GeometryError::InvalidSlot(slot).into());
+        }
+        self.geometry.page_lba(u64::from(slot))
+    }
+
+    fn check_len(&self, len: usize, expected: u32) -> Result<(), SlateError> {
+        if usize::try_from(expected).ok() != Some(len) {
+            return Err(SlateError::InvalidBuffer { len });
+        }
+        Ok(())
+    }
+
+    /// Splits one page transfer into sector-aligned requests of at most
+    /// `max_transfer_blocks` sectors: (first LBA, sectors, byte range of the page).
+    fn requests(&self, page: u64, len: usize) -> Result<Vec<Request>, SlateError> {
+        self.geometry.check_node_page(page)?;
+        self.check_len(len, PAGE_BYTES)?;
+        let first_lba = self.geometry.page_lba(page)?;
+        let sector_bytes = usize::try_from(self.geometry.sector_size)
+            .map_err(|_| GeometryError::AddressOverflow)?;
+        let mut requests = Vec::new();
+        let mut done: u32 = 0;
+        while done < self.geometry.sectors_per_page {
+            let blocks =
+                (self.geometry.sectors_per_page - done).min(self.geometry.max_transfer_blocks);
+            let lba = first_lba
+                .checked_add(u64::from(done))
+                .ok_or(GeometryError::AddressOverflow)?;
+            let start = usize::try_from(done)
+                .ok()
+                .and_then(|done| done.checked_mul(sector_bytes))
+                .ok_or(GeometryError::AddressOverflow)?;
+            let end = usize::try_from(blocks)
+                .ok()
+                .and_then(|blocks| blocks.checked_mul(sector_bytes))
+                .and_then(|bytes| bytes.checked_add(start))
+                .ok_or(GeometryError::AddressOverflow)?;
+            requests.push(Request {
+                lba,
+                blocks,
+                bytes: start..end,
+            });
+            done = done
+                .checked_add(blocks)
+                .ok_or(GeometryError::AddressOverflow)?;
+        }
+        Ok(requests)
+    }
+}
+
+/// One device request of a page transfer.
+struct Request {
+    lba: u64,
+    blocks: u32,
+    bytes: Range<usize>,
+}
+
+impl<D: BlockDevice> PageStore for PageIo<D> {
+    fn read_page(&mut self, page: u64, buffer: &mut [u8]) -> Result<(), SlateError> {
+        for request in self.requests(page, buffer.len())? {
+            let chunk = buffer
+                .get_mut(request.bytes)
+                .ok_or(SlateError::InvalidBuffer { len: PAGE_SIZE })?;
+            self.device
+                .read_blocks(request.lba, request.blocks, chunk)?;
+        }
+        Ok(())
+    }
+
+    fn write_page(&mut self, page: u64, buffer: &[u8]) -> Result<(), SlateError> {
+        for request in self.requests(page, buffer.len())? {
+            let chunk = buffer
+                .get(request.bytes)
+                .ok_or(SlateError::InvalidBuffer { len: PAGE_SIZE })?;
+            self.device
+                .write_blocks(request.lba, request.blocks, chunk)?;
+        }
+        Ok(())
+    }
+}
