@@ -501,6 +501,30 @@ where
                 {
                     self.maybe_emit_acceptance_health(service, generation)?;
                 }
+                // #626: the end of an instance whose `Start` the registry never followed (its
+                // generation is past the registry's) is discarded here, but it still ends that
+                // instance. One live instance per service: an instance past the registry's
+                // generation is the unconfirmed start's, so its end clears the unconfirmed start.
+                if matches!(
+                    kind,
+                    LifecycleEventKind::Exited | LifecycleEventKind::Faulted
+                ) {
+                    let authoritative = self
+                        .registry()
+                        .query(service)
+                        .map(|snapshot| snapshot.generation);
+                    if let Ok(slot) = self.recovery_slot_mut(service) {
+                        if slot.start_unconfirmed
+                            && authoritative
+                                .is_some_and(|authoritative| generation.0 > authoritative)
+                        {
+                            slot.start_unconfirmed = false;
+                            if slot.retired {
+                                slot.instance_ended = true;
+                            }
+                        }
+                    }
+                }
                 return Ok(());
             }
             Err(error) => return Err(ConvergedSupervisorError::Supervisor(error)),

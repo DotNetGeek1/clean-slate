@@ -4,6 +4,7 @@
 
 use alloc::vec::Vec;
 
+use clean_slate_graphics::ids::Serial;
 use clean_slate_graphics::protocol::picker::PickMode;
 use clean_slate_native_abi::launcher::{LauncherEvent, StartResult};
 use clean_slate_native_abi::object::FolderRecord;
@@ -64,8 +65,9 @@ impl<S: Syscalls> Files for RuntimeFiles<S> {
         folder: u64,
         name: &[u8],
         mode: PickMode,
+        serial: Serial,
     ) -> Result<(u64, FolderRecord), HostError> {
-        clean_slate_runtime::picker::grant(&mut self.sys, self.root, folder, name, mode)
+        clean_slate_runtime::picker::grant(&mut self.sys, self.root, folder, name, mode, serial)
     }
 
     fn open_with(

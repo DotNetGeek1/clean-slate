@@ -268,7 +268,10 @@ impl<P: WindowPolicy> Compositor<P> {
         if self.picker.session.is_some() {
             return refuse(self, PickOutcome::Busy);
         }
-        let Ok(picker_pid) = io.port.begin_pick(identity.pid, mode) else {
+        // The session's serial is drawn before the kernel is asked: the kernel holds the session
+        // under it, and the `PickerBegin` below tells the picker the same number.
+        let session = self.picker.next_session();
+        let Ok(picker_pid) = io.port.begin_pick(identity.pid, mode, session) else {
             return refuse(self, PickOutcome::Unavailable);
         };
         let picker = self
@@ -283,7 +286,6 @@ impl<P: WindowPolicy> Compositor<P> {
             io.port.end_pick(identity.pid);
             return refuse(self, PickOutcome::Unavailable);
         };
-        let session = self.picker.next_session();
         self.picker.session = Some(PickSession {
             requester: identity.connection,
             requester_pid: identity.pid,

@@ -349,21 +349,122 @@ fn a_save_whose_temporary_file_is_taken_is_never_saved() {
     }
 }
 
-/// #573, M2: a save's temporary file a crash left is removed when Documents starts, so it does
-/// not count against home's limit or show in listings until the next save.
-#[test]
-fn a_leftover_temporary_file_is_removed_at_start() {
-    let mut store = store(Kind::Folder);
+/// Makes a committed file `name` with `bytes` in the Documents folder, as a crash would leave
+/// one, and resets the request count so a fault counts from the next request.
+fn plant(store: &mut DocStore<Faulty>, name: &[u8], bytes: &[u8]) {
     let docs = Folder::new(DOCS, DOCUMENTS_DIRECTORY_ID);
-    let temp = docs
-        .create_file(&mut store.sys_mut().kernel, SAVE_TEMP)
-        .unwrap();
-    docs.file(&temp)
-        .write_at(&mut store.sys_mut().kernel, 0, &new_text())
+    let file = docs.create_file(&mut store.sys_mut().kernel, name).unwrap();
+    docs.file(&file)
+        .write_at(&mut store.sys_mut().kernel, 0, bytes)
         .unwrap();
     docs.commit(&mut store.sys_mut().kernel).unwrap();
-    assert_eq!(store.remove_leftover(), Ok(true));
+    store.sys_mut().submits = 0;
+}
+
+/// #573, M2, #622: a save's temporary file a crash left is moved aside when Documents starts,
+/// under a name the person can see, with its bytes; it is not deleted.
+#[test]
+fn a_leftover_temporary_file_is_kept_aside_at_start() {
+    let mut store = store(Kind::Folder);
+    plant(&mut store, SAVE_TEMP, &new_text());
+    assert_eq!(store.recover_leftover(), Ok(Some("recovered-save")));
     assert_eq!(durable(&store, Kind::Folder, SAVE_TEMP), None);
-    assert_eq!(store.remove_leftover(), Ok(false), "nothing left");
+    assert_eq!(
+        durable(&store, Kind::Folder, b"recovered-save"),
+        Some(new_text())
+    );
+    assert_eq!(store.recover_leftover(), Ok(None), "nothing left");
     assert_eq!(durable(&store, Kind::Folder, NAME).as_deref(), Some(OLD));
+}
+
+/// #622: a file of the save's name that a person made before the name was reserved survives
+/// startup recovery byte for byte, under the recovered name, and shows in the listing.
+#[test]
+fn a_user_file_named_like_the_save_temp_survives_startup() {
+    let mut store = store(Kind::Folder);
+    plant(&mut store, SAVE_TEMP, b"my own notes\n");
+    assert_eq!(store.recover_leftover(), Ok(Some("recovered-save")));
+    assert_eq!(
+        durable(&store, Kind::Folder, b"recovered-save").as_deref(),
+        Some(&b"my own notes\n"[..])
+    );
+    let table = store.table().unwrap();
+    assert!(table.find(b"recovered-save").is_some(), "listed");
+    assert!(
+        table.find(SAVE_TEMP).is_none(),
+        "not listed under its own name"
+    );
+}
+
+/// #622: with a user's file of the save's name and no startup recovery, a save succeeds, the
+/// saved file holds the new bytes, and the user's bytes survive under a recovered name.
+#[test]
+fn a_save_moves_a_user_file_named_like_the_save_temp_aside() {
+    let mut store = store(Kind::Folder);
+    plant(&mut store, SAVE_TEMP, b"my own notes\n");
+    store.write(NAME, &new_text()).unwrap();
+    assert_eq!(durable(&store, Kind::Folder, NAME), Some(new_text()));
+    assert_eq!(
+        durable(&store, Kind::Folder, b"recovered-save").as_deref(),
+        Some(&b"my own notes\n"[..])
+    );
+}
+
+/// #622: when `recovered-save` is taken, the next free name is used, and the file already
+/// under `recovered-save` is not overwritten.
+#[test]
+fn the_next_free_recovered_name_is_used() {
+    let mut store = store(Kind::Folder);
+    plant(&mut store, b"recovered-save", b"older");
+    plant(&mut store, SAVE_TEMP, b"mine");
+    assert_eq!(store.recover_leftover(), Ok(Some("recovered-save-2")));
+    assert_eq!(
+        durable(&store, Kind::Folder, b"recovered-save").as_deref(),
+        Some(&b"older"[..])
+    );
+    assert_eq!(
+        durable(&store, Kind::Folder, b"recovered-save-2").as_deref(),
+        Some(&b"mine"[..])
+    );
+}
+
+/// #622: when every recovered name is taken, the file stays where it is, and the error is
+/// returned; nothing is deleted.
+#[test]
+fn a_leftover_stays_put_when_every_recovered_name_is_taken() {
+    let mut store = store(Kind::Folder);
+    plant(&mut store, b"recovered-save", b"1");
+    for n in 2..=9 {
+        plant(&mut store, format!("recovered-save-{n}").as_bytes(), b"n");
+    }
+    plant(&mut store, SAVE_TEMP, b"mine");
+    assert!(store.recover_leftover().is_err());
+    assert_eq!(
+        durable(&store, Kind::Folder, SAVE_TEMP).as_deref(),
+        Some(&b"mine"[..])
+    );
+}
+
+/// #622: if the file cannot be moved aside, the save fails with that error and both files are
+/// intact: the file saved, and the user's file where it was.
+#[test]
+fn a_save_fails_and_keeps_both_files_when_the_move_aside_fails() {
+    // Requests: 1 look up the save's name, 2 look up `recovered-save`, 3 rename it there.
+    for n in 1..=3 {
+        let mut store = store(Kind::Folder);
+        plant(&mut store, SAVE_TEMP, b"mine");
+        store.sys_mut().faults = vec![(n, Fault::Refuse(STATUS_EIO))];
+        assert!(store.write(NAME, &new_text()).is_err(), "request {n}");
+        assert_eq!(
+            durable(&store, Kind::Folder, NAME).as_deref(),
+            Some(OLD),
+            "request {n}: the file saved"
+        );
+        assert_eq!(
+            durable(&store, Kind::Folder, SAVE_TEMP).as_deref(),
+            Some(&b"mine"[..]),
+            "request {n}: the user's file"
+        );
+        assert_eq!(durable(&store, Kind::Folder, b"recovered-save"), None);
+    }
 }

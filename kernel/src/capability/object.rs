@@ -1954,20 +1954,28 @@ fn handle_submit_at(frame: &mut SyscallContext) {
 
 /// `OBJECT_SUBOP_PICK` (#458): the file picker submits the pick of its open session. The
 /// session decides first, before the capability is looked at: only the session's picker
-/// instance, once, with the op of the session's mode (`LOOKUP` to open, `CREATE_FILE` to
-/// save). Then the op is authorised through the picker's capability as any folder op is (it
-/// needs a folder directory's `DIRECTORY`), and queued unledgered: the storage service records
-/// nothing of it, and the grant writes the one ledger record, the requester's. A refusal at
-/// either step leaves the session open for another try.
+/// instance, once, for the pick serial in `r8` that the session was begun with (#615: the
+/// compositor's serial, which the picker's `PickerBegin` quotes, so a pick answered for an
+/// earlier session is refused and uses none of this session's tries), with the op of the
+/// session's mode (`LOOKUP` to open, `CREATE_FILE` to save). Then the op is authorised through
+/// the picker's capability as any folder op is (it needs a folder directory's `DIRECTORY`), and
+/// queued unledgered: the storage service records nothing of it, and the grant writes the one
+/// ledger record, the requester's. A refusal at either step leaves the session open for another
+/// try.
 fn handle_pick(frame: &mut SyscallContext) {
     use crate::service::file_picker::{self, ClaimRefusal};
     let raw_handle = frame.rsi;
     if frame.r10 != OBJECT_SUBMIT_AT_BYTES as u64
+        || frame.r9 != 0
         || validate_user_pointer_range(frame.rdx, frame.r10).is_err()
     {
         frame.rax = SYSCALL_EINVAL;
         return;
     }
+    let Ok(serial) = file_picker::pick_serial(frame.r8) else {
+        frame.rax = SYSCALL_EINVAL;
+        return;
+    };
     let mut descriptor = [0u8; OBJECT_SUBMIT_AT_BYTES];
     if copy_from_user(&mut descriptor, frame.rdx).is_err() {
         frame.rax = SYSCALL_EINVAL;
@@ -1999,18 +2007,38 @@ fn handle_pick(frame: &mut SyscallContext) {
     };
     let claim = file_picker::caller_generation(holder)
         .ok_or(ClaimRefusal::NotThePicker)
-        .and_then(|generation| file_picker::sessions().claim(holder, generation, submit.op));
+        .and_then(|generation| {
+            file_picker::sessions().claim(holder, generation, submit.op, serial)
+        });
     let claim = match claim {
         Ok(claim) => claim,
         Err(refusal) => {
+            if refusal == ClaimRefusal::StaleSession {
+                // The same record `mint_pick` writes for a pick whose session has ended: a
+                // `Delegate` refusal, the picker as actor, the folder the submit named.
+                super::audit::record(
+                    AuditEvent::new(
+                        AuditKind::Delegate,
+                        holder,
+                        ResourceRef::object(submit.object_id),
+                        Rights::empty(),
+                    )
+                    .with_subject(holder)
+                    .with_result(Err(CapabilityError::UnauthorizedHolder)),
+                );
+            }
             log_deny(
                 holder,
                 submit.object_id,
                 submit.op,
-                CapabilityError::MissingRight,
+                if refusal == ClaimRefusal::StaleSession {
+                    CapabilityError::UnauthorizedHolder
+                } else {
+                    CapabilityError::MissingRight
+                },
             );
             frame.rax = match refusal {
-                ClaimRefusal::NotThePicker => SYSCALL_EACCES,
+                ClaimRefusal::NotThePicker | ClaimRefusal::StaleSession => SYSCALL_EACCES,
                 ClaimRefusal::WrongOp => SYSCALL_EINVAL,
             };
             return;

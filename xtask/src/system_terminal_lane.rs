@@ -751,13 +751,33 @@ fn boot_windows_up(transcript: &str) -> Result<u64, String> {
     }
 }
 
-/// The window of the terminal relaunched as `terminal_pid` after a fault: the first created
-/// after its launch with a count above the windows other than its old one (the playground's).
-/// The lane starts no app and waited for both boot windows first, so no other window can be
-/// created meanwhile. The old window's `[WIN ] closed` may come before the new one's created
-/// line (`windows=2`) or after it (`windows=3`); either is above 1.
+/// The first `[WIN ] created x= y= windows=N pid=P` line with `P` equal to `pid`, after the line
+/// `after` (whole lines only): the window the compositor made for that process, whatever the
+/// order the other apps' windows came in. The compositor names each window's client by its
+/// kernel-stamped pid, which is the pid of the process's launch line.
+pub(crate) fn window_of_pid_after(segment: &str, after: &str, pid: u64) -> Option<Point> {
+    let at = segment.find(after)?;
+    whole_lines(&segment[at..])
+        .filter_map(|line| line.find("[WIN ] created ").map(|at| &line[at..]))
+        .find_map(|line| {
+            if number(line, "pid").ok()? != pid {
+                return None;
+            }
+            Some(Point {
+                x: number(line, "x").ok()? as i32,
+                y: number(line, "y").ok()? as i32,
+            })
+        })
+}
+
+/// The window of the terminal instance `terminal_pid`, from its launch line on: the boot
+/// terminal's, or the one relaunched after a fault.
 fn terminal_window(segment: &str, terminal_pid: u64) -> Option<Point> {
-    launched_window(segment, TERMINAL, terminal_pid, DESKTOP_BOOT_WINDOWS - 1)
+    window_of_pid_after(
+        segment,
+        &format!("[SVC ] launch service={TERMINAL} pid={terminal_pid} "),
+        terminal_pid,
+    )
 }
 
 /// `[SVC ] launch` lines per row, as [`LAUNCHES`] wants them, and the one terminal exit.
@@ -948,6 +968,20 @@ impl Lane {
         Ok(())
     }
 
+    /// Where the compositor put the boot terminal's window. Its launch line is before the
+    /// output the boot step has already read, so this reads the whole transcript of this boot.
+    fn boot_terminal_window(&mut self, step: &str, terminal_pid: u64) -> Result<Point, XtaskError> {
+        let mark = self.session.offset();
+        self.session.mark_at(0);
+        let found = self.session.wait(step, STEP_TIMEOUT, &mut |transcript| {
+            terminal_window(this_boot(transcript), terminal_pid).ok_or_else(|| {
+                format!("the compositor logged no window of the terminal pid={terminal_pid}")
+            })
+        });
+        self.session.mark_at(mark);
+        found
+    }
+
     /// Where the compositor put the window of the terminal relaunched as `terminal_pid` after
     /// `step`'s fault, read from the output since the fault.
     fn terminal_window(&mut self, step: &str, terminal_pid: u64) -> Result<Point, XtaskError> {
@@ -1130,14 +1164,11 @@ fn run_on(disk: &std::path::Path, fixture_port: u16) -> Result<(), XtaskError> {
     );
 
     println!("\n[STT ] step: focus and type `echo hello`");
-    // The click goes where the cascade put the terminal; the playground's window, which init's
-    // settled line does not wait for, must be up first so it cannot map over the click later.
+    // The click goes where the compositor put the terminal's window (found by its pid); the
+    // playground's window, which init's settled line does not wait for, must be up first so it
+    // cannot map over the click later.
     wait_boot_windows(&mut lane.session, "STT ")?;
-    let mut origin = sized_window_origin(
-        QualityTier::Q1,
-        clean_slate_terminal::render::WINDOW_SIZE,
-        1,
-    );
+    let mut origin = lane.boot_terminal_window("boot terminal window", rows.terminal_pid)?;
     lane.type_in_terminal(origin, rows.shell_pid, "typing")?;
 
     println!("\n[STT ] step: serial shell");
@@ -2320,7 +2351,7 @@ mod tests {
     fn terminal_restart(close_after: bool) -> String {
         let closed = "[IPC ] console pid=4: [WIN ] closed windows=1\n";
         let created = format!(
-            "[IPC ] console pid=4: [WIN ] created x=217 y=161 windows={}\n",
+            "[IPC ] console pid=4: [WIN ] created x=217 y=161 windows={} pid=21\n",
             if close_after { 3 } else { 2 }
         );
         format!(
@@ -2337,10 +2368,10 @@ mod tests {
         )
     }
 
-    /// The terminal's new window after a fault is found by its pid's launch and the count of
-    /// the windows other than its old one, whichever order the close and the create come in.
+    /// The terminal's new window after a fault is found by its pid, whichever order the close
+    /// and the create come in, and whatever other window maps in between.
     #[test]
-    fn a_restarted_terminal_is_found_by_its_launch_and_count() {
+    fn a_restarted_terminal_is_found_by_its_pid() {
         for close_after in [false, true] {
             let segment = terminal_restart(close_after);
             assert_eq!(
@@ -2353,6 +2384,34 @@ mod tests {
             let cut = segment.find("[WIN ] created x=217").unwrap() + 20;
             assert_eq!(terminal_window(&segment[..cut], 21), None);
         }
+        // Another app's window created after the terminal's, at a cascade slot the terminal
+        // does not have, is not taken for it.
+        let segment = format!(
+            "{}[IPC ] console pid=4: [WIN ] created x=121 y=65 windows=4 pid=9\n",
+            terminal_restart(false)
+        );
+        assert_eq!(
+            terminal_window(&segment, 21),
+            Some(Point { x: 217, y: 161 })
+        );
+        assert_eq!(terminal_window(&segment, 9), None);
+    }
+
+    /// The boot's terminal window is the one its boot pid created, so a playground window that
+    /// maps first, or a second one after it, does not move the lane's first click.
+    #[test]
+    fn the_boot_terminal_window_is_found_by_its_pid() {
+        let banner = String::from_utf8_lossy(KERNEL_BOOT_BANNER).into_owned();
+        let segment = format!(
+            "{banner}\n\
+             [SVC ] launch service={APP} pid=7 gen=1\n\
+             [SVC ] launch service={TERMINAL} pid=13 gen=1\n\
+             [IPC ] console pid=4: [WIN ] created x=121 y=65 windows=1 pid=7\n\
+             [IPC ] console pid=4: [WIN ] created x=153 y=97 windows=2 pid=13\n\
+             [IPC ] console pid=4: [WIN ] created x=185 y=129 windows=3 pid=9\n"
+        );
+        assert_eq!(terminal_window(&segment, 13), Some(Point { x: 153, y: 97 }));
+        assert_eq!(terminal_window(&segment, 7), None);
     }
 
     /// The boot as CI saw it on PR #591: init settled with only one window mapped, and the
@@ -2363,14 +2422,15 @@ mod tests {
         let settled = format!(
             "{banner}\n\
              [IPC ] console pid=13: [TERM] start\n\
-             [IPC ] console pid=4: [WIN ] created x=121 y=65 windows=1\n\
+             [IPC ] console pid=4: [WIN ] created x=121 y=65 windows=1 pid=7\n\
              [IPC ] console pid=1: [INIT] boot settled running=11 down=0 idle=4 done=1\n"
         );
         assert!(boot_windows_up(&settled)
             .unwrap_err()
             .contains("1 of the desktop's 2"));
         assert!(boot_windows_up("").is_err());
-        let late = format!("{settled}[IPC ] console pid=4: [WIN ] created x=153 y=97 windows=2\n");
+        let late =
+            format!("{settled}[IPC ] console pid=4: [WIN ] created x=153 y=97 windows=2 pid=13\n");
         assert_eq!(boot_windows_up(&late), Ok(2));
         // A partial line does not count.
         assert!(boot_windows_up(&late[..late.len() - 1]).is_err());
@@ -2382,14 +2442,14 @@ mod tests {
         let banner = String::from_utf8_lossy(KERNEL_BOOT_BANNER).into_owned();
         let first = format!(
             "{banner}\n\
-             [IPC ] console pid=4: [WIN ] created x=121 y=65 windows=1\n\
-             [IPC ] console pid=4: [WIN ] created x=153 y=97 windows=2\n\
-             [IPC ] console pid=4: [WIN ] created x=185 y=129 windows=3\n"
+             [IPC ] console pid=4: [WIN ] created x=121 y=65 windows=1 pid=7\n\
+             [IPC ] console pid=4: [WIN ] created x=153 y=97 windows=2 pid=13\n\
+             [IPC ] console pid=4: [WIN ] created x=185 y=129 windows=3 pid=9\n"
         );
         assert_eq!(windows_now(this_boot(&first)), Some(3));
         let second = format!(
             "{first}[PWR ] reset\n{banner}\n\
-             [IPC ] console pid=4: [WIN ] created x=121 y=65 windows=1\n"
+             [IPC ] console pid=4: [WIN ] created x=121 y=65 windows=1 pid=7\n"
         );
         // The first boot's three windows are gone; one of the two boot windows is up.
         assert_eq!(windows_now(this_boot(&second)), Some(1));
@@ -2399,22 +2459,10 @@ mod tests {
         assert_eq!(windows_now(&before_windows), Some(3));
         assert_eq!(windows_now(this_boot(&before_windows)), None);
         assert!(boot_windows_up(&before_windows).is_err());
-        let both = format!("{second}[IPC ] console pid=4: [WIN ] created x=153 y=97 windows=2\n");
+        let both =
+            format!("{second}[IPC ] console pid=4: [WIN ] created x=153 y=97 windows=2 pid=13\n");
         assert_eq!(boot_windows_up(&both), Ok(2));
         assert_eq!(this_boot("no banner yet\n"), "no banner yet\n");
-    }
-
-    #[test]
-    fn the_boot_terminal_window_is_second_in_the_cascade() {
-        // The boot's terminal window, second in the cascade, is where the lane first clicks.
-        assert_eq!(
-            sized_window_origin(
-                QualityTier::Q1,
-                clean_slate_terminal::render::WINDOW_SIZE,
-                1
-            ),
-            Point { x: 153, y: 97 }
-        );
     }
 
     fn native_boot() -> String {

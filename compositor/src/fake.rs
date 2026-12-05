@@ -10,6 +10,7 @@ use clean_slate_graphics::abi::display::{
     DisplayError, DisplayModeInfo, PresentRequest, PresentStatus,
 };
 use clean_slate_graphics::fake::FakeDisplay;
+use clean_slate_graphics::ids::Serial;
 use clean_slate_graphics::limits::{MAX_PRESENT_DAMAGE_RECTS, SCANOUT_BUFFER_COUNT};
 use clean_slate_graphics::mode::ModeList;
 use clean_slate_graphics::protocol::picker::PickMode;
@@ -412,6 +413,8 @@ pub struct KernelPicker {
     pub picker: Option<u64>,
     /// The open session: requester pid and mode.
     pub open: Option<(u64, PickMode)>,
+    /// The serial the open session was begun with (#615: the `r8` of `PORT_OP_PICK_BEGIN`).
+    pub serial: Option<Serial>,
     /// `PORT_OP_PICK_BEGIN` calls that opened a session.
     pub begun: u32,
     /// `PORT_OP_PICK_END` calls that ended one.
@@ -443,13 +446,19 @@ impl<P: PortServer> PortServer for PickingPort<'_, P> {
         self.port.disconnect(connection, reason)
     }
 
-    fn begin_pick(&mut self, requester: u64, mode: PickMode) -> Result<u64, PortFailure> {
+    fn begin_pick(
+        &mut self,
+        requester: u64,
+        mode: PickMode,
+        serial: Serial,
+    ) -> Result<u64, PortFailure> {
         let picker = self
             .kernel
             .picker
             .filter(|picker| *picker != requester)
             .ok_or(PortFailure::Gone)?;
         self.kernel.open = Some((requester, mode));
+        self.kernel.serial = Some(serial);
         self.kernel.begun += 1;
         Ok(picker)
     }
@@ -457,6 +466,7 @@ impl<P: PortServer> PortServer for PickingPort<'_, P> {
     fn end_pick(&mut self, requester: u64) {
         if self.kernel.open.is_some_and(|(open, _)| open == requester) {
             self.kernel.open = None;
+            self.kernel.serial = None;
             self.kernel.ended += 1;
         }
     }

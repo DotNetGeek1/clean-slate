@@ -652,8 +652,9 @@ mod tests {
     /// no other record; a notice keeps the reason its client chose, so a close reason is never
     /// taken for a stamp; another port's record is left as the engine made it, from the
     /// starter too. A refused request (an unlisted row from anyone else, a `LIST` without
-    /// `LAUNCH_START`) leaves exactly one audit record charged to its requester, already
-    /// written when the receive returns; an allowed one leaves none.
+    /// `LAUNCH_START`, a `SYSTEM_STOP` without `LAUNCH_POWER`, #628) leaves exactly one audit
+    /// record charged to its requester, already written when the receive returns; an allowed
+    /// one leaves none.
     #[test]
     fn the_launcher_port_s_requests_are_stamped_and_judged_as_init_receives_them() {
         use crate::capability::audit::with_audit_log;
@@ -662,7 +663,7 @@ mod tests {
         use crate::service::control::{service_lifecycle_controller_mut, set_live_pid_for_tests};
         use clean_slate_capability::LAUNCHER_PORT_ID;
         use clean_slate_native_abi::launcher::{
-            AppName, LauncherRequest, LAUNCHER_FROM_UNLISTED_STARTER,
+            AppName, LauncherRequest, StopAction, LAUNCHER_FROM_UNLISTED_STARTER,
         };
         use clean_slate_native_abi::RecvKind;
         use clean_slate_service_fixtures::manifest::{
@@ -675,8 +676,9 @@ mod tests {
         const SHELL: u64 = 5_960_004;
         const PICKER: u64 = 5_960_005;
         const DESKTOP: u64 = 5_960_006;
+        const POWER: u64 = 5_960_007;
         let console = ResourceRef::console_port(0x5310, 1);
-        for pid in [INIT, SERIAL, CONSOLE_SERVER, SHELL, PICKER, DESKTOP] {
+        for pid in [INIT, SERIAL, CONSOLE_SERVER, SHELL, PICKER, DESKTOP, POWER] {
             crate::process::register_test_process(pid);
         }
         unsafe { service_lifecycle_controller_mut() }
@@ -801,6 +803,19 @@ mod tests {
             assert_eq!(notice.kind, RecvKind::ClientClosed);
             assert_eq!(notice.reason, reason, "{pid}");
             assert_eq!(held(pid), before);
+        }
+
+        // #628: a `SYSTEM_STOP` without `LAUNCH_POWER` (the desktop's connection holds the start
+        // right only): one record; with the power right, none. Connected here, after the closes
+        // above, because the port takes four clients.
+        let power = connect(POWER, Rights::LAUNCH_CONNECT.union(Rights::LAUNCH_POWER));
+        for (pid, connection, recorded) in [(DESKTOP, desktop, 1), (POWER, power, 0)] {
+            let request = LauncherRequest::SystemStop(StopAction::Stay);
+            let (record, written) = exchange(pid, connection, request);
+            assert_eq!(record.kind, RecvKind::Request, "{pid} {request:?}");
+            assert_eq!(record.envelope.pid, pid);
+            assert_eq!(record.reason, 0, "{pid} {request:?}");
+            assert_eq!(written, recorded, "{pid} {request:?}");
         }
 
         // Another port's request, from the starter itself: no stamp, no record.

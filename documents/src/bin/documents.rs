@@ -29,6 +29,7 @@ extern crate alloc;
 
 use alloc::boxed::Box;
 use core::alloc::Layout;
+use core::fmt::Write;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use clean_slate_documents::host::{allocate_buffers, exit_reason, Client};
@@ -88,9 +89,11 @@ fn run(log: &Log, boot: &DesktopLaunchPage, session: &mut Session) -> End {
     if let Ok(true) = store.ensure() {
         log.line("[DOC ] folder created\n");
     }
-    // #573: a save's temporary file a crash left behind.
-    if let Ok(true) = store.remove_leftover() {
-        log.line("[DOC ] leftover save removed\n");
+    // #573, #622: a save's temporary file a crash left behind, or a file of its name, is kept.
+    if let Ok(Some(name)) = store.recover_leftover() {
+        let mut line = clean_slate_documents::text::Text::<64>::new();
+        let _ = writeln!(line, "[DOC ] leftover save kept as {name}");
+        log.line(line.as_str());
     }
     session.app_mut().refresh(&mut store);
     // #464: the last open document, from the app's own state directory; off without it.

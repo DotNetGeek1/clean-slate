@@ -356,6 +356,14 @@ impl LauncherRequest {
             && rights & clean_slate_capability::Rights::LAUNCH_START.bits() == 0
     }
 
+    /// #628: whether a connection whose capability holds `rights` is refused this request for
+    /// want of `LAUNCH_POWER`: only `SYSTEM_STOP` needs it. The kernel records the refusal when
+    /// init receives the request, and init answers it, both by this.
+    pub fn refused_without_power_right(&self, rights: u32) -> bool {
+        matches!(self, Self::SystemStop(_))
+            && rights & clean_slate_capability::Rights::LAUNCH_POWER.bits() == 0
+    }
+
     pub fn decode(frame: &Frame) -> Result<Self, LauncherFrameError> {
         match frame[0] {
             LAUNCHER_REQUEST_LIST => {
@@ -531,6 +539,24 @@ mod tests {
             assert_eq!(request.refused_without_start_right(connect), needs);
             assert!(!request.refused_without_start_right(full));
         }
+    }
+
+    /// #628: without `LAUNCH_POWER` only a `SYSTEM_STOP` is refused for want of it.
+    #[test]
+    fn system_stop_needs_the_power_right_and_nothing_else_does() {
+        use clean_slate_capability::Rights;
+        let start = Rights::LAUNCH_CONNECT.union(Rights::LAUNCH_START).bits();
+        let power = Rights::LAUNCH_CONNECT.union(Rights::LAUNCH_POWER).bits();
+        for request in [
+            LauncherRequest::List,
+            LauncherRequest::Start(name("documents")),
+            LauncherRequest::StartWith(name("documents")),
+        ] {
+            assert!(!request.refused_without_power_right(start));
+        }
+        let stop = LauncherRequest::SystemStop(StopAction::PowerOff);
+        assert!(stop.refused_without_power_right(start));
+        assert!(!stop.refused_without_power_right(power));
     }
 
     #[test]

@@ -125,6 +125,11 @@ fn the_focused_app_gets_a_picker_and_the_pickers_answer() {
     let [(session, PickMode::Open)] = sessions(&h.drain(&p))[..] else {
         panic!("one open session");
     };
+    assert_eq!(
+        h.kernel_picker.serial,
+        Some(session),
+        "the kernel's session is begun with the serial the picker is told"
+    );
     assert!(results(&h.drain(&a)).is_empty(), "nothing until the pick");
     assert!(h.drain(&b).events.is_empty());
 

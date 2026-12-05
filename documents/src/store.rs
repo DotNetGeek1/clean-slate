@@ -63,10 +63,24 @@ use clean_slate_runtime::{Error, Syscalls};
 
 /// The file a save writes before it replaces the one it saves (#573), beside it in the
 /// Documents folder. Documents never lists it, and never makes or renames a file of its own to
-/// this name; the storage service lets no one else touch it. One left by a save that could not
-/// remove it (a crash) is removed when Documents starts ([`DocStore::remove_leftover`]) and by
-/// the next save.
+/// this name; the storage service lets no one else touch it. A file of this name found when
+/// Documents starts or at a save is moved aside, never deleted (#622): see
+/// [`DocStore::recover_leftover`].
 pub const SAVE_TEMP: &[u8] = clean_slate_native_abi::directory::DOCUMENTS_SAVE_TEMP_NAME;
+
+/// Where a [`SAVE_TEMP`] found in the folder is moved to (#622), the first name here that is
+/// free. Each is 27 bytes at most; the names are visible in the Documents list.
+const RECOVERED: [&str; 9] = [
+    "recovered-save",
+    "recovered-save-2",
+    "recovered-save-3",
+    "recovered-save-4",
+    "recovered-save-5",
+    "recovered-save-6",
+    "recovered-save-7",
+    "recovered-save-8",
+    "recovered-save-9",
+];
 
 /// A write whose outcome is not known yet (#573): its last commit failed, and so did the one
 /// tried after it. What it staged stays staged, so the store's next commit (anyone's) makes it
@@ -144,20 +158,17 @@ impl<S: Syscalls> DocStore<S> {
         }
     }
 
-    /// Removes a save's temporary file a crash left in the folder (#573), when Documents
-    /// starts: it counts against home's limit for every app and shows in the shell's and the
-    /// picker's listings. Only the Documents app can make a file of that name there (the
-    /// storage service's rule), so it is one of Documents' saves. Returns whether there was
-    /// one.
-    pub fn remove_leftover(&mut self) -> Result<bool, Error> {
+    /// Moves a file of [`SAVE_TEMP`]'s name found in the folder when Documents starts aside, to
+    /// a name a person can see (#622). Returns the name used, or `None` when there was no such
+    /// file. The file is no save's by its name alone: the storage service keeps the name for
+    /// Documents, but an image made before it was reserved can hold a user's file there, so it
+    /// is never deleted here. The leftover of a crashed save is kept too, for the person to
+    /// see.
+    pub fn recover_leftover(&mut self) -> Result<Option<&'static str>, Error> {
         let Some(folder) = self.folder else {
-            return Ok(false);
+            return Ok(None);
         };
-        match folder.remove(&mut self.sys, SAVE_TEMP) {
-            Ok(()) => Ok(true),
-            Err(Error::Failed(STATUS_ENOENT)) => Ok(false),
-            Err(error) => Err(error),
-        }
+        self.move_temp_aside(folder)
     }
 
     pub fn sys(&self) -> &S {
@@ -198,14 +209,36 @@ impl<S: Syscalls> DocStore<S> {
         }
     }
 
-    /// [`Store::write`] in a folder (#573): `data` goes to a new [`SAVE_TEMP`] beside `name`,
-    /// set to `data`'s length, whose rename over `name` is the one change that touches it. A
-    /// `SAVE_TEMP` left by an earlier save is removed first.
-    fn write_in_folder(&mut self, folder: Folder, name: &[u8], data: &[u8]) -> Result<(), Error> {
-        match folder.remove(&mut self.sys, SAVE_TEMP) {
-            Ok(()) | Err(Error::Failed(STATUS_ENOENT)) => {}
+    /// Moves a file named [`SAVE_TEMP`] in `folder` aside (#622) to the first free name of
+    /// [`RECOVERED`], and returns that name; `None` when there is no such file. A name is free
+    /// when lookup gives `ENOENT` for it, and the rename only ever goes to a free name: the
+    /// folder's rename replaces a file it finds at its target. `EEXIST` when all are taken; the
+    /// file then stays where it is.
+    fn move_temp_aside(&mut self, folder: Folder) -> Result<Option<&'static str>, Error> {
+        match self.file(folder, SAVE_TEMP) {
+            Ok(_) => {}
+            Err(Error::Failed(STATUS_ENOENT)) => return Ok(None),
             Err(error) => return Err(error),
         }
+        for name in RECOVERED {
+            match folder.lookup(&mut self.sys, name.as_bytes()) {
+                Ok(_) => {}
+                Err(Error::Failed(STATUS_ENOENT)) => {
+                    folder.rename(&mut self.sys, SAVE_TEMP, folder, name.as_bytes())?;
+                    return Ok(Some(name));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(Error::Failed(STATUS_EEXIST))
+    }
+
+    /// [`Store::write`] in a folder (#573): `data` goes to a new [`SAVE_TEMP`] beside `name`,
+    /// set to `data`'s length, whose rename over `name` is the one change that touches it. A
+    /// file of [`SAVE_TEMP`]'s name already there is moved aside first (#622), never deleted;
+    /// when that fails, the save fails with its error and nothing changes.
+    fn write_in_folder(&mut self, folder: Folder, name: &[u8], data: &[u8]) -> Result<(), Error> {
+        self.move_temp_aside(folder)?;
         let old_len = match folder.lookup(&mut self.sys, name) {
             Ok(record) => record.len,
             Err(_) => 0,

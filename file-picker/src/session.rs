@@ -170,13 +170,15 @@ pub trait Host {
 pub trait Files {
     /// Lists folder `folder` into `out`.
     fn list(&mut self, folder: u64, out: &mut Vec<FolderRecord>) -> Result<(), HostError>;
-    /// Hands the file `name` in `folder` to the app that asked (`OBJECT_SUBOP_PICK`): the
-    /// handle minted in the app's table and the file's record.
+    /// Hands the file `name` in `folder` to the app that asked (`OBJECT_SUBOP_PICK`) for the
+    /// pick `serial` (#615: the session serial the kernel was begun with, which the picker's
+    /// `PickerBegin` quoted): the handle minted in the app's table and the file's record.
     fn grant(
         &mut self,
         folder: u64,
         name: &[u8],
         mode: PickMode,
+        serial: Serial,
     ) -> Result<(u64, FolderRecord), HostError>;
     /// #459: hands the file `name` in `folder` to Documents, read only: stages it with the
     /// kernel through the picker's own capability, then asks init to start Documents with it
@@ -531,7 +533,11 @@ impl Session {
                     let picked = self.picker.pick_name();
                     let len = picked.len().min(name.len());
                     name[..len].copy_from_slice(&picked[..len]);
-                    match files.grant(folder, &name[..len], mode) {
+                    // The pick this answers is the one open now: its `PickerBegin`'s serial. A
+                    // pick is only made while one is open; without one the kernel refuses serial 0
+                    // (no session holds it), so the grant is refused, not made.
+                    let serial = self.pick.unwrap_or(Serial(0));
+                    match files.grant(folder, &name[..len], mode, serial) {
                         Ok((handle, record)) => self.picker.granted(handle, &record),
                         Err(HostError::Failed(status)) => {
                             self.picker.refused(status);
@@ -857,7 +863,7 @@ mod tests {
     #[derive(Default)]
     struct Store {
         listed: Vec<u64>,
-        grants: Vec<(u64, Vec<u8>, PickMode)>,
+        grants: Vec<(u64, Vec<u8>, PickMode, Serial)>,
         refuse: Option<u64>,
         /// #459: the hand-overs asked for, and init's next answer (started when `None`).
         opened: Vec<(u64, Vec<u8>)>,
@@ -882,8 +888,9 @@ mod tests {
             folder: u64,
             name: &[u8],
             mode: PickMode,
+            serial: Serial,
         ) -> Result<(u64, FolderRecord), HostError> {
-            self.grants.push((folder, name.to_vec(), mode));
+            self.grants.push((folder, name.to_vec(), mode, serial));
             if let Some(status) = self.refuse.take() {
                 return Err(HostError::Failed(status));
             }
@@ -1270,7 +1277,7 @@ mod tests {
         rig.key(KEY_ENTER, KeyState::Pressed, ARMED + 1);
         assert_eq!(
             rig.store.grants,
-            [(HOME, b"notes.txt".to_vec(), PickMode::Open)]
+            [(HOME, b"notes.txt".to_vec(), PickMode::Open, PICK)]
         );
         let done =
             PickOutcome::Picked(PickedFile::new(0x0004_0011, NOTES, false, b"notes.txt").unwrap());
@@ -1364,7 +1371,7 @@ mod tests {
         rig.key(KEY_ENTER, KeyState::Pressed, ARMED + 2);
         assert_eq!(
             rig.store.grants,
-            [(HOME, b"evil.txt".to_vec(), PickMode::Save)]
+            [(HOME, b"evil.txt".to_vec(), PickMode::Save, PICK)]
         );
     }
 

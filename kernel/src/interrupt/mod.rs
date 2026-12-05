@@ -595,6 +595,36 @@ fn interrupted_stack_pointer(context: &InterruptContext) -> u64 {
     unsafe { core::ptr::read(frame_end) }
 }
 
+/// Dumps every general register of a user-mode process that faulted. The lines start with
+/// `[PROC] regs`, not `[PROC] fault`, so the fault lines keep their order for test lanes.
+#[cfg(feature = "system-test-hooks")]
+fn log_user_fault_registers(pid: u64, context: &InterruptContext) {
+    kernel_log_fmt(format_args!(
+        "[PROC] regs pid={} rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x}\n",
+        pid, context.rax, context.rbx, context.rcx, context.rdx
+    ));
+    kernel_log_fmt(format_args!(
+        "[PROC] regs pid={} rsi={:#x} rdi={:#x} rbp={:#x} rsp={:#x}\n",
+        pid,
+        context.rsi,
+        context.rdi,
+        context.rbp,
+        interrupted_stack_pointer(context)
+    ));
+    kernel_log_fmt(format_args!(
+        "[PROC] regs pid={} r8={:#x} r9={:#x} r10={:#x} r11={:#x}\n",
+        pid, context.r8, context.r9, context.r10, context.r11
+    ));
+    kernel_log_fmt(format_args!(
+        "[PROC] regs pid={} r12={:#x} r13={:#x} r14={:#x} r15={:#x}\n",
+        pid, context.r12, context.r13, context.r14, context.r15
+    ));
+    kernel_log_fmt(format_args!(
+        "[PROC] regs pid={} rip={:#x} cs={:#x} rflags={:#x}\n",
+        pid, context.rip, context.cs, context.rflags
+    ));
+}
+
 /// Fail-closed report for a fault on a kernel stack guard page (#162). Runs on
 /// the double-fault IST stack when the overflow escalated to #DF.
 fn report_kernel_stack_overflow(
@@ -689,6 +719,10 @@ pub(crate) fn handle_faulted_userspace_exception(context: &InterruptContext) -> 
             fault_address,
             bit(context.error_code, 4)
         ));
+    }
+    #[cfg(feature = "system-test-hooks")]
+    if !exit_trap {
+        log_user_fault_registers(pid, context);
     }
     if exit_trap {
         crate::service::net_bridge::on_exit_trap(pid);

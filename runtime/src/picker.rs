@@ -223,12 +223,14 @@ fn listed<S: Syscalls>(sys: &mut S, handle: u64) -> Result<Option<[u64; 3]>, Err
 
 /// The picker service's grant (first-party only): submits the pick of the open session through
 /// the picker's folder capability `folder`, the file `name` in folder `in_folder` (the
-/// capability's own folder id, or a store id inside it). In [`PickMode::Open`] the file must
-/// exist; in [`PickMode::Save`] the store creates it and the name must be free. Returns the
-/// handle the kernel minted in the requesting app's table and the file's record. `EACCES` when
-/// the caller is not the open session's picker or has submitted already; `EINVAL` when the
-/// name is a folder's; the storage service's status (`ENOENT`, `EEXIST`, ...) otherwise. A
-/// refused pick leaves the session open, so the person may choose again.
+/// capability's own folder id, or a store id inside it). `serial` is the session's serial (#615:
+/// the one its `PickerBegin` quoted, which the kernel checks against the open session). In
+/// [`PickMode::Open`] the file must exist; in [`PickMode::Save`] the store creates it and the
+/// name must be free. Returns the handle the kernel minted in the requesting app's table and
+/// the file's record. `EACCES` when the caller is not the open session's picker, has submitted
+/// already, or names another session's serial; `EINVAL` when the name is a folder's; the
+/// storage service's status (`ENOENT`, `EEXIST`, ...) otherwise. A refused pick leaves the
+/// session open, so the person may choose again.
 #[cfg(any(test, feature = "unstable"))]
 pub fn grant<S: Syscalls>(
     sys: &mut S,
@@ -236,6 +238,7 @@ pub fn grant<S: Syscalls>(
     in_folder: u64,
     name: &[u8],
     mode: PickMode,
+    serial: Serial,
 ) -> Result<(u64, clean_slate_native_abi::object::FolderRecord), Error> {
     use clean_slate_native_abi::object::{
         validate_folder_name, FolderRecord, ObjectSubmitAt, FOLDER_RECORD_BYTES,
@@ -264,7 +267,7 @@ pub fn grant<S: Syscalls>(
             folder.handle(),
             descriptor.as_ptr() as u64,
             OBJECT_SUBMIT_AT_BYTES as u64,
-            0,
+            u64::from(serial.0),
             0,
         ],
     )?;
@@ -294,6 +297,9 @@ mod tests {
     };
     use clean_slate_native_abi::picker::OBJECT_SUBOP_PICK;
     use clean_slate_native_abi::status::STATUS_EACCES;
+
+    /// The session serial the grants in these tests name.
+    const SERIAL: Serial = Serial(41);
 
     /// Answers the pick submit with request 7 and its poll with `answer`, writing `record`.
     struct Script {
@@ -349,8 +355,15 @@ mod tests {
     fn open_looks_the_name_up_through_the_pickers_folder_and_returns_the_minted_handle() {
         let mut sys = script(0x0004_0011);
         let home = Folder::new(0x0001_0003, 0x004D_0000);
-        let (handle, record) =
-            grant(&mut sys, home, 0x004D_0000, b"a.txt", PickMode::Open).unwrap();
+        let (handle, record) = grant(
+            &mut sys,
+            home,
+            0x004D_0000,
+            b"a.txt",
+            PickMode::Open,
+            SERIAL,
+        )
+        .unwrap();
         assert_eq!(handle, 0x0004_0011);
         assert_eq!(record.id, (1 << 63) + 9);
         let submit = sys.submitted.unwrap();
@@ -361,22 +374,43 @@ mod tests {
             sys.calls[0][1], 0x0001_0003,
             "through the picker's own capability"
         );
+        assert_eq!(
+            sys.calls[0][4],
+            u64::from(SERIAL.0),
+            "the pick's serial in r8"
+        );
+        assert_eq!(sys.calls[0][5], 0, "r9 stays zero");
     }
 
     #[test]
     fn save_creates_and_a_refusal_is_an_error() {
         let mut sys = script(0x0004_0012);
         let home = Folder::new(0x0001_0003, 0x004D_0000);
-        grant(&mut sys, home, (1 << 63) + 2, b"new.txt", PickMode::Save).unwrap();
+        grant(
+            &mut sys,
+            home,
+            (1 << 63) + 2,
+            b"new.txt",
+            PickMode::Save,
+            SERIAL,
+        )
+        .unwrap();
         assert_eq!(sys.submitted.unwrap().op, OBJECT_OP_CREATE_FILE);
         let mut sys = script(STATUS_EACCES);
         assert_eq!(
-            grant(&mut sys, home, 0x004D_0000, b"a.txt", PickMode::Open),
+            grant(
+                &mut sys,
+                home,
+                0x004D_0000,
+                b"a.txt",
+                PickMode::Open,
+                SERIAL
+            ),
             Err(Error::Failed(STATUS_EACCES))
         );
         let mut sys = script(1);
         for bad in [&b""[..], b"a/b", &[b'x'; 40]] {
-            assert!(grant(&mut sys, home, 0x004D_0000, bad, PickMode::Open).is_err());
+            assert!(grant(&mut sys, home, 0x004D_0000, bad, PickMode::Open, SERIAL).is_err());
         }
         assert!(sys.calls.is_empty(), "a bad name never reaches the kernel");
     }

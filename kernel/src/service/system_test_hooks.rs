@@ -45,7 +45,10 @@
 //! - the desktop resource snapshot, taken at the first quiescence (no runnable thread, no
 //!   present in flight) once the compositor, desktop shell and app instances, and on the default
 //!   desktop the terminal's and its shell's, are live and have all reported ready: the first is
-//!   `[RSRC] baseline`, each later one is compared with it. Quiescent is not settled: a
+//!   `[RSRC] baseline`, each later one is compared with it. The baseline also waits until every
+//!   at-boot row init starts has settled, whatever its desktop role, logging
+//!   `[RSRC] deferred boot rows=N` while it does (#619; no time limit, since a baseline taken
+//!   early is wrong). Quiescent is not settled: a
 //!   client can be blocked with a timeout on storage while storage waits on the device and the
 //!   client's reply sits queued. So the snapshot is also put off while any port request or event
 //!   is queued or a block request is in flight (`[RSRC] deferred ...` once, then
@@ -62,11 +65,12 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use clean_slate_capability::{AuditEvent, AuditKind, HolderId, ResourceClass, ResourceRef, Rights};
 use clean_slate_port::PortError;
+use clean_slate_service_fixtures::manifest::Start;
 use clean_slate_service_fixtures::{
     AUDIT_SERVICE_ID, COMPOSITOR_SERVICE_ID, CONSOLE_SERVICE_ID, DESKTOP_SHELL_SERVICE_ID,
     PLAYGROUND_SERVICE_ID, SYSTEM_SHELL_SERVICE_ID, TERMINAL_SERVICE_ID, TERMINAL_SHELL_SERVICE_ID,
 };
-use clean_slate_service_lifecycle::{ServiceId, ServiceInstanceId};
+use clean_slate_service_lifecycle::{ServiceId, ServiceInstanceId, ServiceLifecycleState};
 
 use crate::capability::network::NETWORK_SERVICE_ID;
 use crate::diagnostics::log::kernel_log_fmt;
@@ -365,6 +369,9 @@ struct DesktopEvidence {
     baseline: Option<DesktopResourceSnapshot>,
     /// The snapshot being put off while work is still moving (#602).
     deferral: Option<Deferral>,
+    /// Whether the current stretch of the baseline being put off for pending at-boot rows (#619)
+    /// has been logged.
+    boot_deferral_reported: bool,
     /// The live compositor's port generation, and the one before it once it has restarted.
     port_generation: Option<u32>,
     retired_port_generation: Option<u32>,
@@ -378,6 +385,7 @@ static EVIDENCE: GlobalCell<DesktopEvidence> = GlobalCell::new(DesktopEvidence {
     snapshot_pids: None,
     baseline: None,
     deferral: None,
+    boot_deferral_reported: false,
     port_generation: None,
     retired_port_generation: None,
     quiet_since: None,
@@ -543,7 +551,8 @@ fn observe_quiet() {
 /// Takes the desktop resource snapshot once every live desktop row has reported ready under a
 /// set of pids not yet snapshotted, and the system is quiescent and settled: no port request
 /// or event queued and no block request in flight, or [`SETTLE_LIMIT_NS`] spent waiting for
-/// that (#602, [`decide_snapshot`]).
+/// that (#602, [`decide_snapshot`]). The baseline also waits, with no time limit, until no
+/// at-boot row is pending ([`boot_rows_pending`], #619); later snapshots do not.
 ///
 /// Runs on the idle thread with interrupts masked, outside every scheduler, registry and
 /// lifecycle controller method (#521, #576). It reads: its own `EVIDENCE`, otherwise written
@@ -577,6 +586,17 @@ fn snapshot_at_quiescence() {
     }
     if unsafe { crate::sched::scheduler_mut() }.has_runnable_threads() {
         return;
+    }
+    if state.baseline.is_none() {
+        let pending = boot_rows_pending_now();
+        if pending > 0 {
+            if !state.boot_deferral_reported {
+                state.boot_deferral_reported = true;
+                kernel_log_fmt(format_args!("{}\n", BootDeferredLine(pending)));
+            }
+            return;
+        }
+        state.boot_deferral_reported = false;
     }
     let presenting = crate::device::display::with_active_display(|display| {
         display.is_some_and(|display| display.state().status().in_flight_index.is_some())
@@ -779,6 +799,72 @@ fn restarted_row(before: [u64; 5], now: [u64; 5]) -> &'static str {
         (false, false, true, ..) => "app-restart",
         (false, false, false, true, _) => "terminal-restart",
         _ => "terminal-shell-restart",
+    }
+}
+
+/// One at-boot row as the kernel records it now, for [`boot_rows_pending`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BootRow {
+    /// `Start::AtBoot` or `Start::AtBootOnce`: init starts the row at boot.
+    at_boot: bool,
+    /// `Start::AtBootOnce`: the row's one job, and so its exit, is still to come while it runs.
+    one_shot: bool,
+    state: ServiceLifecycleState,
+    /// Every row in `depends_on` is `Running`.
+    dependencies_running: bool,
+}
+
+impl BootRow {
+    /// Whether this row has not settled, so boot is not settled on its account. A row is pending
+    /// while init is starting or restarting it, and once its dependencies run while init has not
+    /// launched it yet. A one-shot row is pending while `Running` too: its exit, which init waits
+    /// for before boot is done, has not come. A `Running` row is otherwise settled. `Exited`,
+    /// `Faulted` and `Stopping` rows are settled. A row never launched whose dependency is not
+    /// running is not pending: init blocks it (or gives up on the dependency), and a dependency
+    /// still starting is itself pending.
+    fn pending(&self) -> bool {
+        self.at_boot
+            && match self.state {
+                ServiceLifecycleState::Starting | ServiceLifecycleState::RestartPending => true,
+                ServiceLifecycleState::Declared => self.dependencies_running,
+                ServiceLifecycleState::Running => self.one_shot,
+                ServiceLifecycleState::Stopping
+                | ServiceLifecycleState::Exited
+                | ServiceLifecycleState::Faulted => false,
+            }
+    }
+}
+
+/// How many of `rows` have not settled (#619).
+fn boot_rows_pending(rows: impl IntoIterator<Item = BootRow>) -> usize {
+    rows.into_iter().filter(BootRow::pending).count()
+}
+
+/// The active manifest's at-boot rows, as the kernel records them now (#619).
+fn boot_rows_pending_now() -> usize {
+    with_service_lifecycle_controller(|controller| {
+        let state_of = |service: ServiceId| controller.service_state(service);
+        boot_rows_pending(controller.manifest().iter().map(|spec| {
+            BootRow {
+                at_boot: matches!(spec.start, Start::AtBoot | Start::AtBootOnce),
+                one_shot: matches!(spec.start, Start::AtBootOnce),
+                // A row init has not declared is not launched yet.
+                state: state_of(spec.id).unwrap_or(ServiceLifecycleState::Declared),
+                dependencies_running: spec.depends_on.iter().all(|dependency| {
+                    state_of(*dependency) == Some(ServiceLifecycleState::Running)
+                }),
+            }
+        }))
+    })
+}
+
+/// `[RSRC] deferred boot rows=N`: logged once per stretch in which the baseline is put off for
+/// at-boot rows that have not settled (#619). Distinct from the `[RSRC] deferred qreq=` line.
+struct BootDeferredLine(usize);
+
+impl core::fmt::Display for BootDeferredLine {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "[RSRC] deferred boot rows={}", saturated(self.0))
     }
 }
 
@@ -1010,13 +1096,113 @@ mod tests {
                     settled: false,
                 })
             ),
+            std::format!("{}\n", BootDeferredLine(usize::MAX)),
         ];
+        assert_eq!(
+            std::format!("{}\n", BootDeferredLine(3)),
+            "[RSRC] deferred boot rows=3\n"
+        );
         for line in widest.iter().chain([&deferred]) {
             assert!(line.len() <= CONSOLE_LINE_BYTES, "{line:?}");
             for lane_prefix in ["[RSRC] baseline", "[RSRC] snapshot", "[RSRC] compare"] {
                 assert!(!line.starts_with(lane_prefix), "{line:?}");
             }
         }
+    }
+
+    /// An at-boot row in `state`, its dependencies running or not.
+    fn boot_row(state: ServiceLifecycleState, dependencies_running: bool) -> BootRow {
+        BootRow {
+            at_boot: true,
+            one_shot: false,
+            state,
+            dependencies_running,
+        }
+    }
+
+    #[test]
+    fn the_boot_settle_gate_follows_the_order_the_at_boot_rows_start_in() {
+        use ServiceLifecycleState::{Declared, Running, Starting};
+        // The #619 order: the desktop rows are up and the playground was first; three more
+        // at-boot rows are still to be launched, each with its dependencies running.
+        let mut rows = [
+            boot_row(Declared, true),
+            boot_row(Declared, true),
+            boot_row(Declared, true),
+        ];
+        assert_eq!(boot_rows_pending(rows), 3);
+        rows[0].state = Starting;
+        assert_eq!(boot_rows_pending(rows), 3);
+        rows[0].state = Running;
+        assert_eq!(boot_rows_pending(rows), 2);
+        rows[1].state = Starting;
+        assert_eq!(boot_rows_pending(rows), 2);
+        rows[1].state = Running;
+        assert_eq!(boot_rows_pending(rows), 1);
+        rows[2].state = Starting;
+        assert_eq!(boot_rows_pending(rows), 1);
+        rows[2].state = Running;
+        assert_eq!(boot_rows_pending(rows), 0);
+    }
+
+    #[test]
+    fn a_never_launched_row_whose_dependency_is_not_running_is_not_pending() {
+        use ServiceLifecycleState::{Declared, Faulted, Starting};
+        // The dependency gave up (Faulted) or is still starting: the starting one is the pending
+        // row, and the blocked one waits on it rather than blocking boot by itself.
+        assert_eq!(boot_rows_pending([boot_row(Declared, false)]), 0);
+        assert_eq!(boot_rows_pending([boot_row(Faulted, false)]), 0);
+        assert_eq!(boot_rows_pending([boot_row(Starting, false)]), 1);
+    }
+
+    #[test]
+    fn an_on_request_row_is_never_pending() {
+        use ServiceLifecycleState::{Declared, RestartPending, Starting};
+        for state in [Declared, Starting, RestartPending] {
+            let row = BootRow {
+                at_boot: false,
+                one_shot: false,
+                state,
+                dependencies_running: true,
+            };
+            assert_eq!(boot_rows_pending([row]), 0, "{state:?}");
+        }
+    }
+
+    #[test]
+    fn restarting_and_starting_at_boot_rows_are_pending_and_settled_states_are_not() {
+        use ServiceLifecycleState::{Exited, Faulted, Running, Starting, Stopping};
+        assert_eq!(
+            boot_rows_pending([boot_row(ServiceLifecycleState::RestartPending, true)]),
+            1
+        );
+        assert_eq!(
+            boot_rows_pending([boot_row(ServiceLifecycleState::RestartPending, false)]),
+            1
+        );
+        assert_eq!(boot_rows_pending([boot_row(Starting, true)]), 1);
+        for state in [Running, Exited, Faulted, Stopping] {
+            assert_eq!(boot_rows_pending([boot_row(state, true)]), 0, "{state:?}");
+        }
+    }
+
+    #[test]
+    fn a_one_shot_row_is_pending_until_its_exit_is_reported() {
+        use ServiceLifecycleState::{Declared, Exited, Faulted, Running};
+        let one_shot = |state, dependencies_running| BootRow {
+            at_boot: true,
+            one_shot: true,
+            state,
+            dependencies_running,
+        };
+        // Launched after its dependencies run, and still running: its exit will move the counts.
+        assert_eq!(boot_rows_pending([one_shot(Declared, true)]), 1);
+        assert_eq!(boot_rows_pending([one_shot(Running, true)]), 1);
+        // Its exit has been reported (Done or a failure nothing restarts), or its dependencies
+        // never came up.
+        assert_eq!(boot_rows_pending([one_shot(Exited, true)]), 0);
+        assert_eq!(boot_rows_pending([one_shot(Faulted, true)]), 0);
+        assert_eq!(boot_rows_pending([one_shot(Declared, false)]), 0);
     }
 
     #[test]

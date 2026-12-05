@@ -1450,16 +1450,21 @@ where
             .query(slot.spec.id)
             .map(|snapshot| snapshot.state);
         // #597: a given-up row stopped on evidence its registry may not show (a `Start` the
-        // kernel took whose call then failed) has ended only once that evidence is gone too.
+        // kernel took whose call then failed) has ended only once that evidence is gone.
+        // #626: for a given-up row that evidence, not the registry (which may not have followed
+        // the instance's end), says whether an instance is left.
         let unseen_instance =
             slot.progress == Progress::GaveUp && self.supervisor.may_run_instance(slot.spec.id);
-        let ended = !unseen_instance
-            && matches!(
+        let ended = if slot.progress == Progress::GaveUp {
+            !unseen_instance
+        } else {
+            matches!(
                 state,
                 None | Some(ServiceLifecycleState::Exited)
                     | Some(ServiceLifecycleState::Faulted)
                     | Some(ServiceLifecycleState::Declared)
-            );
+            )
+        };
         if !ended {
             if unseen_instance && stopping.forced {
                 // Init's `Terminate` was refused and no message will end the wait: nothing
@@ -1480,10 +1485,12 @@ where
                 slot.spec.id.0
             ));
             self.force_stop(stopping.index);
-            let still_live = (slot.progress == Progress::GaveUp
-                && self.supervisor.may_run_instance(slot.spec.id))
-                || self
-                    .supervisor
+            // #626: a given-up row's evidence decides, as above: its registry may not show the
+            // end its `Terminate` (which the kernel may have taken) brought.
+            let still_live = if slot.progress == Progress::GaveUp {
+                self.supervisor.may_run_instance(slot.spec.id)
+            } else {
+                self.supervisor
                     .registry()
                     .query(slot.spec.id)
                     .is_some_and(|snapshot| {
@@ -1491,7 +1498,8 @@ where
                             snapshot.state,
                             ServiceLifecycleState::Exited | ServiceLifecycleState::Faulted
                         )
-                    });
+                    })
+            };
             if still_live {
                 // Nothing more init can do for it; do not hold up the rest.
                 let _ = self.emit(format_args!(
@@ -4449,6 +4457,132 @@ pub(crate) mod tests {
                 .last()
                 .unwrap()
                 .starts_with("[INIT] boot settled running=1 "));
+        }
+
+        /// Storage booted into a given-up row whose instance init's registry never followed: the
+        /// kernel has an instance one generation past the registry's (a start init does not
+        /// see), and init's own boot `Start` is taken by the kernel but refused by the registry
+        /// (it reads `Starting`). Init gives storage up and its `Terminate` is refused
+        /// `refused_terminates` times. The model kernel replaces the first instance without
+        /// ending it, which the real kernel refuses (`ServiceAlreadyLive`): this covers the code
+        /// path of a discarded end, not a sequence the real kernel is known to produce.
+        fn boot_with_unfollowed_storage_start(refused_terminates: usize) -> Harness {
+            let kernel = SharedKernel::default();
+            let log = SharedLog::default();
+            let mut init = SystemInit::new(
+                INIT_PID,
+                kernel.clone(),
+                log.clone(),
+                without_liveness(SYSTEM_MANIFEST),
+                INIT_READY_TIMEOUT_NS,
+            )
+            .expect("init registers the manifest");
+            init.supervisor
+                .supervisor_mut()
+                .registry_mut()
+                .apply_control(ControlRequest::new(
+                    STORAGE_SERVICE_ID,
+                    ControlRequestKind::Start,
+                ))
+                .expect("registry alone: Declared to Starting");
+            kernel
+                .clone()
+                .issue_control(ControlRequest::new(
+                    STORAGE_SERVICE_ID,
+                    ControlRequestKind::Start,
+                ))
+                .expect("kernel takes a start init's registry does not follow");
+            kernel.0.borrow_mut().refuse.push((
+                STORAGE_SERVICE_ID,
+                ControlRequestKind::Terminate,
+                refused_terminates,
+            ));
+            init.boot(0);
+            let mut harness = Harness {
+                init,
+                kernel,
+                log,
+                audit_ready_at_once: true,
+            };
+            harness.report(0, CONSOLE_SERVICE_ID, LifecycleEventKind::Ready);
+            assert_eq!(
+                harness.lines_with("[INIT] gave up"),
+                ["[INIT] gave up service=20736: start request failed"]
+            );
+            assert!(harness
+                .init
+                .supervisor()
+                .may_run_instance(STORAGE_SERVICE_ID));
+            harness
+        }
+
+        /// #626: the unfollowed instance of a given-up row ends during a system stop. Its `Exited`
+        /// is discarded by the registry, but it still ends the instance: the row is logged
+        /// stopped `ok` as the stop ends it, not left behind, and the stop does not wait for the
+        /// row's deadline.
+        #[test]
+        fn an_unfollowed_instance_ending_in_a_system_stop_is_stopped_not_left_behind() {
+            let mut harness = boot_with_unfollowed_storage_start(1);
+            assert_eq!(
+                harness
+                    .init
+                    .request_system_stop(25 * SECOND, StopAction::Stay),
+                StopResult::Accepted
+            );
+            for step in 0..SLOTS as u64 {
+                if harness.init.system_stopped() {
+                    break;
+                }
+                let stopping = harness
+                    .requests()
+                    .iter()
+                    .rev()
+                    .find(|(_, kind)| *kind == ControlRequestKind::Stop)
+                    .map(|(service, _)| *service)
+                    .expect("a row is being stopped");
+                harness.report(26 * SECOND + step, stopping, LifecycleEventKind::Exited);
+            }
+            assert!(harness.init.system_stopped());
+            assert_eq!(
+                harness.lines_with("[INIT] stop storage"),
+                ["[INIT] stop storage ok service=20736"]
+            );
+            assert!(harness
+                .lines_with("still live after its stop deadline")
+                .is_empty());
+            assert!(harness.model_running().is_empty());
+        }
+
+        /// #626: the same give-up, with no end message for the unfollowed instance and init's
+        /// `Terminate` refused each time: the row is still left behind at its deadline.
+        #[test]
+        fn an_unfollowed_instance_with_no_end_and_a_refused_terminate_is_left_behind() {
+            let mut harness = boot_with_unfollowed_storage_start(usize::MAX);
+            assert_eq!(
+                harness
+                    .init
+                    .request_system_stop(25 * SECOND, StopAction::Stay),
+                StopResult::Accepted
+            );
+            for step in 0..SLOTS as u64 {
+                let stopping = harness
+                    .requests()
+                    .iter()
+                    .rev()
+                    .find(|(_, kind)| *kind == ControlRequestKind::Stop)
+                    .map(|(service, _)| *service)
+                    .expect("a row is being stopped");
+                if stopping == STORAGE_SERVICE_ID || harness.init.system_stopped() {
+                    break;
+                }
+                harness.report(26 * SECOND + step, stopping, LifecycleEventKind::Exited);
+            }
+            harness.run_until(600 * SECOND);
+            assert!(harness.init.system_stopped());
+            assert_eq!(
+                harness.lines_with("[INIT] stop storage"),
+                ["[INIT] stop storage timeout service=20736; left behind"]
+            );
         }
 
         /// The rows that depend on a given-up row keep running; when one of them fails later
