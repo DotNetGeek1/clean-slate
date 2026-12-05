@@ -202,6 +202,26 @@ impl BTree {
         }
     }
 
+    /// The pages a search for `key` reads, root first: the path an insert or delete of
+    /// `key` copies. The allocator uses it to estimate what a later commit will copy.
+    pub fn path<S: PageStore>(&self, store: &mut S, key: &[u8]) -> Result<Vec<u64>, SlateError> {
+        check_key(key)?;
+        let mut pages = Vec::with_capacity(MAX_TREE_HEIGHT);
+        let mut visit = Visit::root(self.root);
+        loop {
+            let node = load(store, self.identity, &visit)?;
+            pages.push(visit.at.page);
+            match node.body {
+                NodeBody::Leaf(_) => return Ok(pages),
+                NodeBody::Internal(entries) => {
+                    let index = child_index(&entries, key);
+                    visit = Visit::child(&entries, index, &visit.bounds.high, node.header.level)?;
+                }
+                NodeBody::DeferredFree { .. } => return Err(Corruption::WrongNodeType.into()),
+            }
+        }
+    }
+
     /// Inserts or updates `key`, writing the copied path with birth `generation`, and
     /// returns the previous value.
     pub fn insert<S: PageStore, A: PageAllocator>(

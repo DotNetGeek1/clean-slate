@@ -79,10 +79,12 @@ pub use node::{
     NodeType, Record, TreeId, DEFERRED_FREE_NEXT_OFFSET, MAX_LEVEL, NODE_CRC_OFFSET,
     NODE_HEADER_BYTES, NODE_MAGIC,
 };
+#[cfg(feature = "test-hooks")]
+pub use planner::PlannerFault;
 pub use planner::{
-    AllocatorState, CommitPlan, PlannerFault, SpaceCounters, SpaceTransaction, StagedStore,
-    TransactionCounters, CANDIDATE_PAGES, EMERGENCY_HEADROOM_PAGES, INITIAL_POOL_PAGES,
-    MAX_METADATA_PAGES, MAX_PAYLOAD_PAGES,
+    AllocatorState, CommitPlan, PlanSummary, SpaceCounters, SpaceTransaction, StagedStore,
+    TransactionCounters, CANDIDATE_PAGES, EMERGENCY_HEADROOM_PAGES, HEADROOM_GROWTH_SLACK_NODES,
+    INITIAL_POOL_PAGES, MAX_METADATA_PAGES, MAX_PAYLOAD_PAGES, MIN_NEXT_COMMIT_PAGES,
 };
 pub use scrub::{
     scrub, ScrubReport, VolumeRoots, DATA_CHILD_TAG, DATA_EXTENT_TAG, DATA_OBJECT_TAG,

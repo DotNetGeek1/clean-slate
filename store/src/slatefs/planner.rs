@@ -48,22 +48,27 @@
 //! them with [`CommitPlan::publish`], flushes and writes the selector, and allocates
 //! nothing. On any error the staged pages are dropped and the device is untouched.
 //!
-//! **Emergency headroom** ([`EMERGENCY_HEADROOM_PAGES`], H). Let the allowance be
-//! `free(N) + |R(N)| - H` (zero if negative): the most pages a transaction may consume while
-//! leaving at least H pages in F(N + 1), because F(N + 1) = F(N) - consumed + R(N). A
-//! transaction *frees* if it frees at least one older payload page, or retires more older
-//! nodes than it holds new ones (its metadata shrinks). Then:
+//! **Space rule.** Write S(N) = free(N) + |R(N)|. Every commit has F(N + 1) = S(N) -
+//! consumed, where consumed counts every page that leaves the free set (payload, new
+//! nodes, the whole pool, list nodes), and S(N + 1) = S(N) - its net growth. A transaction
+//! *grows* unless it allocates no more payload pages than it frees older ones and holds no
+//! more new nodes than the older nodes it retires plus [`HEADROOM_GROWTH_SLACK_NODES`].
+//! A plan is refused with [`SlateError::NoSpace`], before anything is written, unless:
 //!
-//! - A transaction that does not free must consume at most the allowance, counting its
-//!   payload, its metadata *and* its whole pool and list. So F(N + 1) >= H after it.
-//! - A transaction that frees may go below that, into the headroom, but only for what
-//!   freeing needs: its *growth* (new payload pages, plus new metadata nodes beyond the
-//!   older nodes it retires) must still fit the allowance. What it takes from the headroom
-//!   is therefore only copy-on-write replacements of nodes it retires and the allocator's
-//!   own pool and list, all of which come back as R(N + 1) two generations later. Freeing
-//!   one page does not unlock growth.
-//! - A payload page is refused with [`SlateError::NoSpace`] as soon as it would break the
-//!   applicable rule, counting the smallest pool for a transaction that does not free.
+//! 1. F(N + 1) >= the cost of the smallest next commit, computed from the shape of F(N + 1)
+//!    and R(N + 1) and never below [`MIN_NEXT_COMMIT_PAGES`] (the floor, for every
+//!    transaction: the next commit can always take its pool);
+//! 2. F(N + 1) >= [`EMERGENCY_HEADROOM_PAGES`] if the transaction grows (only a
+//!    transaction that does not grow may use the headroom); and
+//! 3. S(N + 1) >= twice that floor if S(N + 1) < S(N) (a transaction that lowers S leaves
+//!    enough for the smallest next commit to pass rule 1 itself).
+//!
+//! The consumption bounds behind rules 1 and 2 are also checked before the pool and after
+//! every pool doubling, and a payload page is refused as soon as it, the metadata so far
+//! and the smallest pool would break them. What a non-growing transaction borrows from
+//! the headroom (copy-on-write replacements of the nodes it retires, its pool and list)
+//! comes back through R(N + 1), and it can come back only because rule 1 lets the next
+//! commit run. Freeing one page does not unlock growth: the slack is two nodes.
 //!
 //! Budgets: a transaction allocates at most [`MAX_PAYLOAD_PAGES`] payload pages, frees at
 //! most as many, and holds at most [`MAX_METADATA_PAGES`] new metadata pages including the
@@ -95,6 +100,26 @@ pub const MAX_PAYLOAD_PAGES: u64 = 64;
 pub const MAX_METADATA_PAGES: u64 = 256;
 /// The first size of the allocator's scratch pool.
 pub const INITIAL_POOL_PAGES: u64 = 16;
+/// The least F(N + 1) every transaction must leave, whatever its class: what the smallest
+/// next commit consumes. That is its 16-page pool plus the paths it copies (the directory
+/// path and one data or security path, at most 4 levels each at FS1-FS3 scales) and a
+/// list node, about 26 pages, rounded up to 32. Each commit also computes the cost of the
+/// next one from the actual shape of F(N + 1) and R(N + 1)
+/// ([`AllocatorState::commit_floor`]), which can be higher on a fragmented free tree.
+pub const MIN_NEXT_COMMIT_PAGES: u64 = 32;
+/// New nodes a transaction may add beyond the older nodes it retires and still count as
+/// not growing. A delete in the object engine adds two records to the security tree
+/// (section 4: an object tombstone, tag 0x04, and a change record, tag 0x07); each insert
+/// copies a path the delete already copies and can split at most one leaf, so two nodes.
+pub const HEADROOM_GROWTH_SLACK_NODES: u64 = 2;
+/// Paths the smallest next commit copies besides the free tree: see
+/// [`MIN_NEXT_COMMIT_PAGES`].
+const NEXT_COMMIT_CALLER_PAGES: u64 = 8;
+/// List nodes the smallest next commit writes.
+const NEXT_COMMIT_LIST_PAGES: u64 = 2;
+/// Retired ranges the next-commit estimate looks up one by one; with more, it assumes the
+/// largest pool.
+const FLOOR_ESTIMATE_RANGES: usize = 128;
 /// Free pages `begin` reads ahead: every page the caller's allocations can take (in use
 /// at once: at most 240 metadata and 64 payload pages, and released pages are reused
 /// first). The pool reads further on demand.
@@ -158,7 +183,52 @@ pub struct AllocatorState {
     deferred_head: PageRef,
     /// The pages of F(N)'s own nodes: no caller may release them.
     free_nodes: PageRanges,
+    /// What the smallest commit from this state consumes, at least.
+    commit_floor: u64,
     counters: SpaceCounters,
+}
+
+/// An upper estimate of what the smallest commit from a state with free tree `tree` and
+/// list ranges `retired` consumes: the pool it needs to copy every free-tree node its edit
+/// reaches (the lowest leaf, where its own pages come from, and the leaves holding each
+/// retired range's neighbours; each copied node may split once, plus a new root, plus list
+/// nodes), rounded up to the pool size the planner would reach by doubling, plus its own
+/// paths. Never below [`MIN_NEXT_COMMIT_PAGES`].
+fn commit_floor<S: PageStore>(
+    tree: &BTree,
+    store: &mut S,
+    retired: &PageRanges,
+    page_count: u64,
+) -> Result<u64, SlateError> {
+    let largest = MAX_METADATA_PAGES
+        .checked_add(NEXT_COMMIT_CALLER_PAGES)
+        .ok_or_else(internal)?;
+    // Estimating costs a descent per range; past this many, assume the largest pool.
+    if retired.len() > FLOOR_ESTIMATE_RANGES {
+        return Ok(largest);
+    }
+    let mut nodes = BTreeSet::new();
+    nodes.extend(tree.path(store, &free_range_key(FIRST_TREE_PAGE))?);
+    for range in retired.ranges() {
+        nodes.extend(tree.path(store, &free_range_key(range.start))?);
+        let end = range_end(range.start, range.count)?;
+        if end < page_count {
+            nodes.extend(tree.path(store, &free_range_key(end))?);
+        }
+    }
+    let tree_pages = count(nodes.len())?
+        .checked_mul(2)
+        .and_then(|pages| pages.checked_add(1 + NEXT_COMMIT_LIST_PAGES))
+        .ok_or_else(internal)?;
+    let mut pool = INITIAL_POOL_PAGES;
+    while pool < tree_pages && pool < MAX_METADATA_PAGES {
+        pool = pool.saturating_mul(2);
+    }
+    let cost = pool
+        .min(MAX_METADATA_PAGES)
+        .checked_add(NEXT_COMMIT_CALLER_PAGES)
+        .ok_or_else(internal)?;
+    Ok(cost.max(MIN_NEXT_COMMIT_PAGES))
 }
 
 impl AllocatorState {
@@ -193,14 +263,23 @@ impl AllocatorState {
         }
         let counters = SpaceCounters::new(page_count, free.ranges.pages(), deferred.ranges.pages())
             .ok_or(Corruption::SpaceAccounting)?;
+        let tree = BTree::open(free_tree_identity()?, free_root)?;
+        let commit_floor = commit_floor(&tree, store, &deferred.ranges, page_count)?;
         Ok(Self {
             page_count,
             generation,
             free_root,
             deferred_head,
             free_nodes: free.nodes,
+            commit_floor,
             counters,
         })
+    }
+
+    /// What the smallest commit from this state consumes, at least: every commit leaves
+    /// F(N + 1) at or above this, so the next one can run.
+    pub const fn commit_floor(&self) -> u64 {
+        self.commit_floor
     }
 
     pub const fn page_count(&self) -> u64 {
@@ -306,12 +385,13 @@ pub struct TransactionCounters {
     pub transient: u64,
     /// Pages taken from F(N) so far.
     pub taken: u64,
-    /// Whether the transaction frees, as the headroom rule defines it.
-    pub frees: bool,
+    /// Whether the transaction grows net, so it may not use the headroom.
+    pub grows: bool,
 }
 
-/// A deliberate fault for tests of the planner's own self-checks. Never set outside tests.
-#[doc(hidden)]
+/// A deliberate fault for tests of the planner's own self-checks. Only in builds with the
+/// `test-hooks` feature, which only the store's own tests enable.
+#[cfg(feature = "test-hooks")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlannerFault {
     /// After rebuilding the free tree, delete one range the plan meant to keep.
@@ -342,6 +422,7 @@ pub struct SpaceTransaction {
     retired: PageRanges,
     retired_nodes: u64,
     freed_payload: u64,
+    #[cfg(feature = "test-hooks")]
     fault: Option<PlannerFault>,
 }
 
@@ -375,6 +456,7 @@ impl SpaceTransaction {
             retired: PageRanges::new(),
             retired_nodes: 0,
             freed_payload: 0,
+            #[cfg(feature = "test-hooks")]
             fault: None,
         };
         transaction.read_ahead(store, &tree, CANDIDATE_PAGES)?;
@@ -430,9 +512,22 @@ impl SpaceTransaction {
         &self.state
     }
 
-    #[doc(hidden)]
+    /// Arms a deliberate fault (tests only).
+    #[cfg(feature = "test-hooks")]
     pub fn inject_planner_fault(&mut self, fault: PlannerFault) {
         self.fault = Some(fault);
+    }
+
+    /// Whether a test armed the fault that drops a free range after the rebuild.
+    fn drop_free_range_fault(&self) -> bool {
+        #[cfg(feature = "test-hooks")]
+        {
+            self.fault == Some(PlannerFault::DropFreeRange)
+        }
+        #[cfg(not(feature = "test-hooks"))]
+        {
+            false
+        }
     }
 
     pub fn counters(&self) -> Result<TransactionCounters, SlateError> {
@@ -444,14 +539,23 @@ impl SpaceTransaction {
             freed_payload: self.freed_payload,
             transient: count(self.transient.len())?,
             taken: self.taken.pages(),
-            frees: self.frees()?,
+            grows: self.grows(0)?,
         })
     }
 
-    /// Whether this transaction frees: an older payload page freed, or more older nodes
-    /// retired than new nodes held.
-    fn frees(&self) -> Result<bool, SlateError> {
-        Ok(self.freed_payload > 0 || count(self.metadata.len())? < self.retired_nodes)
+    /// Whether the transaction grows net, with `payload` more payload pages: more new
+    /// payload pages than older ones freed, or more new nodes than older nodes retired plus
+    /// [`HEADROOM_GROWTH_SLACK_NODES`]. Only a transaction that does not grow may use the
+    /// headroom.
+    fn grows(&self, payload: u64) -> Result<bool, SlateError> {
+        let new_payload = count(self.payload.len())?
+            .checked_add(payload)
+            .ok_or_else(internal)?;
+        let allowed_nodes = self
+            .retired_nodes
+            .checked_add(HEADROOM_GROWTH_SLACK_NODES)
+            .ok_or_else(internal)?;
+        Ok(new_payload > self.freed_payload || count(self.metadata.len())? > allowed_nodes)
     }
 
     /// Pages that leave the free set for good so far: taken and not released again.
@@ -462,36 +566,29 @@ impl SpaceTransaction {
             .ok_or_else(internal)
     }
 
-    /// New payload pages, plus new metadata nodes beyond the older nodes retired.
-    fn growth(&self) -> Result<u64, SlateError> {
-        count(self.payload.len())?
-            .checked_add(count(self.metadata.len())?.saturating_sub(self.retired_nodes))
-            .ok_or_else(internal)
-    }
-
-    /// `free(N) + |R(N)| - H`: what may be consumed while F(N + 1) keeps the headroom.
-    fn allowance(&self) -> Result<u64, SlateError> {
-        Ok(self
-            .state
+    /// S(N) = free(N) + |R(N)|: the pages free in F(N + 1) if nothing were consumed.
+    fn reclaimable(&self) -> Result<u64, SlateError> {
+        self.state
             .counters
             .free
             .checked_add(self.previous.ranges.pages())
-            .ok_or_else(internal)?
-            .saturating_sub(EMERGENCY_HEADROOM_PAGES))
+            .ok_or_else(internal)
     }
 
-    /// The headroom rule with `consumed` more pages consumed and `grown` more growth.
-    fn within_headroom(&self, consumed: u64, grown: u64) -> Result<bool, SlateError> {
-        let allowance = self.allowance()?;
-        if self.frees()? {
-            Ok(self.growth()?.checked_add(grown).ok_or_else(internal)? <= allowance)
+    /// Whether consuming `more` pages beyond what is consumed now keeps F(N + 1) at or above
+    /// the floor that applies: [`EMERGENCY_HEADROOM_PAGES`] for a transaction that grows,
+    /// [`MIN_NEXT_COMMIT_PAGES`] for one that does not.
+    fn within_floor(&self, more: u64, grows: bool) -> Result<bool, SlateError> {
+        let floor = if grows {
+            EMERGENCY_HEADROOM_PAGES
         } else {
-            Ok(self
-                .consumed()?
-                .checked_add(consumed)
-                .ok_or_else(internal)?
-                <= allowance)
-        }
+            MIN_NEXT_COMMIT_PAGES
+        };
+        let consumed = self.consumed()?.checked_add(more).ok_or_else(internal)?;
+        let reclaimable = self.reclaimable()?;
+        Ok(consumed
+            .checked_add(floor)
+            .is_some_and(|needed| needed <= reclaimable))
     }
 
     /// A page released earlier in this transaction, else the lowest untaken page read
@@ -507,15 +604,15 @@ impl SpaceTransaction {
 
     /// A page for one payload extent of this transaction. Refuses with
     /// [`SlateError::TransactionTooLarge`] past [`MAX_PAYLOAD_PAGES`], and with
-    /// [`SlateError::NoSpace`] when it would break the headroom rule (for a transaction
-    /// that does not free, counting its metadata so far and the smallest pool).
+    /// [`SlateError::NoSpace`] when the page, the metadata so far and the smallest pool
+    /// would break the floor that applies (see the module notes).
     pub fn allocate_payload_page(&mut self) -> Result<u64, SlateError> {
         if count(self.payload.len())? >= MAX_PAYLOAD_PAGES {
             return Err(SlateError::TransactionTooLarge);
         }
         let fresh = u64::from(self.transient.is_empty());
-        let consumed = fresh.checked_add(INITIAL_POOL_PAGES).ok_or_else(internal)?;
-        if !self.within_headroom(consumed, 1)? {
+        let more = fresh.checked_add(INITIAL_POOL_PAGES).ok_or_else(internal)?;
+        if !self.within_floor(more, self.grows(1)?)? {
             return Err(SlateError::NoSpace);
         }
         let page = self.take_page()?;
@@ -607,8 +704,8 @@ impl SpaceTransaction {
             }
         }
 
-        let frees = self.frees()?;
-        if !self.within_headroom(INITIAL_POOL_PAGES, 0)? {
+        let grows = self.grows(0)?;
+        if !self.within_floor(INITIAL_POOL_PAGES, grows)? {
             return Err(SlateError::NoSpace);
         }
         let ceiling = MAX_METADATA_PAGES
@@ -623,13 +720,14 @@ impl SpaceTransaction {
                 let page = self.take_pool_page(&mut store, &old_free)?;
                 pool.insert(page);
             }
-            if !self.within_headroom(0, 0)? {
+            // Rechecked after every doubling: a bigger pool consumes more.
+            if !self.within_floor(0, grows)? {
                 return Err(SlateError::NoSpace);
             }
             for page in &pool {
                 store.discard(*page);
             }
-            if let Some(mut plan) = self.attempt(&mut store, &old_free, &pool, attempts, frees)? {
+            if let Some(mut plan) = self.attempt(&mut store, &old_free, &pool, attempts, grows)? {
                 plan.pages = core::mem::take(&mut store.pages);
                 return Ok(plan);
             }
@@ -661,7 +759,7 @@ impl SpaceTransaction {
         old_free: &BTree,
         pool: &BTreeSet<u64>,
         attempts: u32,
-        frees: bool,
+        grows: bool,
     ) -> Result<Option<CommitPlan>, SlateError> {
         let page_count = self.state.page_count;
         let previous = &self.previous;
@@ -689,7 +787,7 @@ impl SpaceTransaction {
             &removed,
             &previous.ranges,
             page_count,
-            self.fault,
+            self.drop_free_range_fault(),
         );
         let (old_records, new_records) = match edits {
             Ok(edits) => edits,
@@ -721,11 +819,11 @@ impl SpaceTransaction {
         // Step 5: validate the sets.
         let mut free_tree_pages = PageRanges::new();
         for page in &pool_allocator.handed_out {
-            free_tree_pages.insert(*page, 1)?;
+            free_tree_pages.insert(*page, 1).map_err(|_| internal())?;
         }
         let mut list_set = PageRanges::new();
         for page in list_pages {
-            list_set.insert(*page, 1)?;
+            list_set.insert(*page, 1).map_err(|_| internal())?;
         }
         let mut allocated = PageRanges::new();
         let new_pages = self
@@ -818,27 +916,48 @@ impl SpaceTransaction {
         }
         let counters =
             SpaceCounters::new(page_count, free_read, next_retired.pages()).ok_or_else(internal)?;
+
+        // The floors, on the exact result: F(N + 1) must fund the smallest next commit (its
+        // cost computed from F(N + 1) and R(N + 1)); a transaction that grows must leave the
+        // headroom too; and one that lowers S = free + retired must leave enough for two
+        // smallest commits, so the next commit can pass this same check.
+        let next_floor = commit_floor(&free_tree, store, &next_retired, page_count)?;
+        let reclaimable_after = free_read
+            .checked_add(next_retired.pages())
+            .ok_or_else(internal)?;
+        let lowers = reclaimable_after < self.reclaimable()?;
+        if free_read < next_floor
+            || (grows && free_read < EMERGENCY_HEADROOM_PAGES)
+            || (lowers && reclaimable_after < next_floor.saturating_mul(2))
+        {
+            return Err(SlateError::NoSpace);
+        }
+
         let mut pool_set = PageRanges::new();
         for page in pool {
-            pool_set.insert(*page, 1)?;
+            pool_set.insert(*page, 1).map_err(|_| internal())?;
         }
         Ok(Some(CommitPlan {
-            state: AllocatorState {
-                page_count,
-                generation: self.generation,
-                free_root: free_tree.root(),
-                deferred_head,
-                free_nodes,
-                counters,
+            summary: PlanSummary {
+                state: AllocatorState {
+                    page_count,
+                    generation: self.generation,
+                    free_root: free_tree.root(),
+                    deferred_head,
+                    free_nodes,
+                    commit_floor: next_floor,
+                    counters,
+                },
+                allocated,
+                free_tree_pages,
+                list_pages: list_set,
+                pool: pool_set,
+                released: previous.ranges.clone(),
+                retired: next_retired,
+                consumed: removed.pages(),
+                attempts,
+                grows,
             },
-            allocated,
-            free_tree_pages,
-            list_pages: list_set,
-            pool: pool_set,
-            released: previous.ranges.clone(),
-            retired: next_retired,
-            attempts,
-            frees,
             pages: BTreeMap::new(),
         }))
     }
@@ -885,7 +1004,7 @@ impl PageAllocator for SpaceTransaction {
             if self.metadata.remove(&at.page) {
                 self.transient.insert(at.page);
             } else {
-                self.retired.insert(at.page, 1)?;
+                self.retired.insert(at.page, 1).map_err(|_| internal())?;
                 self.retired_nodes = self.retired_nodes.checked_add(1).ok_or_else(internal)?;
             }
         }
@@ -952,7 +1071,7 @@ fn rebuild_free_tree<S: PageStore>(
     removed: &PageRanges,
     added: &PageRanges,
     page_count: u64,
-    fault: Option<PlannerFault>,
+    drop_free_range: bool,
 ) -> Result<(FreeRecords, FreeRecords), SlateError> {
     let mut old = FreeRecords::new();
     for range in removed.ranges() {
@@ -1016,7 +1135,7 @@ fn rebuild_free_tree<S: PageStore>(
             )?;
         }
     }
-    if fault == Some(PlannerFault::DropFreeRange) {
+    if drop_free_range {
         if let Some(start) = new.keys().next() {
             tree.remove(store, allocator, generation, &free_range_key(*start))?;
         }
@@ -1044,12 +1163,9 @@ fn fit_list<'p>(
     Ok(None)
 }
 
-/// A complete, validated plan for generation N + 1, holding the pages to write. Publish it
-/// by [`CommitPlan::publish`], flushing, and writing a selector naming
-/// `state.free_root()` and `state.deferred_head()` with the transaction's other roots; once
-/// that selector is durable, `state` is the allocator's next state.
-#[derive(Clone, PartialEq, Eq)]
-pub struct CommitPlan {
+/// What a plan for generation N + 1 does, for the caller, the scrub and the tests.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlanSummary {
     /// The allocator state of generation N + 1.
     pub state: AllocatorState,
     /// Every page generation N + 1 newly holds: metadata, payload, free-tree and list nodes.
@@ -1064,10 +1180,21 @@ pub struct CommitPlan {
     pub released: PageRanges,
     /// R(N + 1).
     pub retired: PageRanges,
+    /// Pages that left the free set: F(N + 1) = F(N) - consumed + R(N).
+    pub consumed: u64,
     /// Plans tried: 1 unless the pool ran out.
     pub attempts: u32,
-    /// Whether the transaction freed, as the headroom rule defines it.
-    pub frees: bool,
+    /// Whether the transaction grows net (and so could not use the headroom).
+    pub grows: bool,
+}
+
+/// A complete, validated plan for generation N + 1, holding the pages to write. Publish it
+/// once with [`CommitPlan::publish`], then flush and write a selector naming
+/// `state.free_root()` and `state.deferred_head()` with the transaction's other roots; once
+/// that selector is durable, `state` is the allocator's next state.
+#[derive(PartialEq, Eq)]
+pub struct CommitPlan {
+    pub summary: PlanSummary,
     pages: BTreeMap<u64, Vec<u8>>,
 }
 
@@ -1077,28 +1204,21 @@ impl CommitPlan {
         self.pages.keys().copied()
     }
 
-    /// Writes every page of the plan to `store` in page order and returns how many. It
-    /// allocates nothing and does not flush.
-    pub fn publish<S: PageStore>(&self, store: &mut S) -> Result<usize, SlateError> {
+    /// Writes every page of the plan to `store` in page order, once: the plan is consumed.
+    /// It allocates nothing and does not flush. Returns the summary, whose `state` becomes
+    /// current once the selector naming it is durable.
+    pub fn publish<S: PageStore>(self, store: &mut S) -> Result<PlanSummary, SlateError> {
         for (page, bytes) in &self.pages {
             store.write_page(*page, bytes)?;
         }
-        Ok(self.pages.len())
+        Ok(self.summary)
     }
 }
 
 impl fmt::Debug for CommitPlan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CommitPlan")
-            .field("state", &self.state)
-            .field("allocated", &self.allocated)
-            .field("free_tree_pages", &self.free_tree_pages)
-            .field("list_pages", &self.list_pages)
-            .field("pool", &self.pool)
-            .field("released", &self.released)
-            .field("retired", &self.retired)
-            .field("attempts", &self.attempts)
-            .field("frees", &self.frees)
+            .field("summary", &self.summary)
             .field("pages", &self.pages.len())
             .finish()
     }
