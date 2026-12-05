@@ -29,7 +29,9 @@
 //! A session belongs to the compositor instance that began it (#632): only that instance ends
 //! it with [`end`] (another live graphics server is refused with `EACCES`, audited by the port
 //! layer, #638), and when that instance exits its port teardown ends it
-//! ([`on_server_exit`], #638). Should a session still be open after its compositor has gone,
+//! ([`on_server_exit`], #638); the picker's next submit is then still refused as `ServerGone`
+//! and audited, once, as below ([`Sessions::claim`]). Should a session still be open after its
+//! compositor has gone,
 //! it takes no pick: the picker's next submit ends it with a `ServerGone` refusal (audited)
 //! only while the session has no pick in flight and tries left; otherwise the submit is
 //! refused as `NotThePicker` (not audited), and a pick in flight grants nothing when polled,
@@ -116,21 +118,24 @@ pub(crate) enum DenyLine {
     /// Print the deny line. `folded` names the earlier refusals that were not printed, when
     /// there were any: their holder and how many (printed first, as [`log_folded`] does).
     Print { folded: Option<(HolderId, u32)> },
-    /// The same holder has had this kind of refusal printed in the same session: count it.
+    /// The same holder instance has had this kind of refusal printed in the same period:
+    /// count it.
     Quiet,
 }
 
-/// #638: the deny lines of refused pick submits, folded per holder and session. A refusal
-/// prints its line the first time its kind is refused for that holder in that session (the
-/// session open when it was submitted, or none); later ones are counted, and the count is
-/// printed when a refusal of another holder or session comes. Only a session's begin or end
-/// changes the session, and the picker begins none and ends at most one by itself (its grant,
-/// or the refusal that finds the compositor gone), so a looping picker prints at most one line
-/// per kind per session, and cannot start the count again on its own.
+/// #638: the deny lines of refused pick submits, folded per holder instance and period. A
+/// period is the time between two changes of the open session (a begin, an end, a grant's
+/// take, the compositor's teardown, a submit that finds the compositor gone), with or without
+/// a session open. A refusal prints its line the first time its kind is refused for that
+/// holder instance in that period; later ones are counted, and the count is printed when the
+/// period ends or a refusal of another holder instance or period is printed. The picker begins
+/// no session and ends at most one by itself (its grant, or the submit that finds the
+/// compositor gone), so a looping picker prints at most one line per kind per period, and
+/// cannot start the count again on its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DenyFold {
-    /// The holder and session of the last printed line.
-    key: Option<(HolderId, u64)>,
+    /// The holder, its instance generation and the period of the last printed line.
+    key: Option<(HolderId, u64, u64)>,
     /// The kinds of refusal printed for `key`.
     kinds: u8,
     /// Refusals for `key` not printed.
@@ -141,6 +146,13 @@ struct DenyFold {
 pub(crate) struct Sessions {
     open: Option<Session>,
     next_id: u64,
+    /// Changes of the open session so far: the deny fold's period ([`DenyFold`]).
+    period: u64,
+    /// #638: the picker instance of the session the compositor's teardown ended while it had
+    /// no pick in flight and tries left. Its next submit while no session is open is refused
+    /// as `ServerGone` and audited, as it was before the teardown ended sessions; that submit
+    /// or the next begin clears it. It grants nothing.
+    gone_picker: Option<(HolderId, u64)>,
     deny: DenyFold,
 }
 
@@ -149,12 +161,24 @@ impl Sessions {
         Self {
             open: None,
             next_id: 1,
+            period: 0,
+            gone_picker: None,
             deny: DenyFold {
                 key: None,
                 kinds: 0,
                 folded: 0,
             },
         }
+    }
+
+    /// The open session changed: a new deny-fold period starts, and the count of the last
+    /// period's folded refusals is printed (#638).
+    fn changed(&mut self) {
+        self.period = self.period.wrapping_add(1);
+        if let Some((holder, _, _)) = self.deny.key.filter(|_| self.deny.folded != 0) {
+            log_folded(holder, self.deny.folded);
+        }
+        self.deny.folded = 0;
     }
 
     /// Whether the graphics server instance `server` may begin a session now (#638): no
@@ -189,6 +213,8 @@ impl Sessions {
     ) -> u64 {
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
+        self.changed();
+        self.gone_picker = None;
         self.open = Some(Session {
             id,
             serial,
@@ -222,36 +248,44 @@ impl Sessions {
             return Err(PortError::PeerClosed);
         }
         self.open = None;
+        self.changed();
         Ok(())
     }
 
     /// The graphics server instance `server` is being torn down (#638): ends the session it
-    /// began, if one is open, returning its id. Nothing was refused, so nothing is audited.
+    /// began, if one is open, returning its id. Nothing was refused, so nothing is audited
+    /// here; when the session could still have taken a pick, its picker instance's next
+    /// submit is refused as `ServerGone` and audited ([`Self::claim`]).
     pub(crate) fn server_exited(&mut self, server: (HolderId, u64)) -> Option<u64> {
         let open = self
             .open
             .filter(|open| (open.server, open.server_generation) == server)?;
         self.open = None;
+        self.changed();
+        if open.submitted.is_none() && open.attempts < PICK_ATTEMPTS_MAX {
+            self.gone_picker = Some((open.picker, open.picker_generation));
+        }
         Some(open.id)
     }
 
-    /// The id of the open session, 0 when there is none (ids start at 1).
-    pub(crate) fn open_id(&self) -> u64 {
-        self.open.map_or(0, |open| open.id)
+    /// The current deny-fold period ([`DenyFold`]).
+    pub(crate) fn period(&self) -> u64 {
+        self.period
     }
 
-    /// #638: whether to print the deny line of `holder`'s submit refused as `refusal`, with
-    /// `session` the id of the session that was open when it was submitted
-    /// ([`Self::open_id`]). See [`DenyFold`].
+    /// #638: whether to print the deny line of the submit of `holder`'s instance `generation`
+    /// (0 when it has no live instance) refused as `refusal`, with `period` the period when it
+    /// was submitted ([`Self::period`]). See [`DenyFold`].
     pub(crate) fn deny_line(
         &mut self,
         holder: HolderId,
-        session: u64,
+        generation: u64,
+        period: u64,
         refusal: ClaimRefusal,
     ) -> DenyLine {
         let bit = refusal.kind_bit();
         let fold = &mut self.deny;
-        if fold.key == Some((holder, session)) {
+        if fold.key == Some((holder, generation, period)) {
             if fold.kinds & bit != 0 {
                 fold.folded = fold.folded.saturating_add(1);
                 return DenyLine::Quiet;
@@ -262,9 +296,9 @@ impl Sessions {
         let folded = fold
             .key
             .filter(|_| fold.folded != 0)
-            .map(|(earlier, _)| (earlier, fold.folded));
+            .map(|(earlier, _, _)| (earlier, fold.folded));
         *fold = DenyFold {
-            key: Some((holder, session)),
+            key: Some((holder, generation, period)),
             kinds: bit,
             folded: 0,
         };
@@ -278,7 +312,8 @@ impl Sessions {
     /// session: a pick that belongs to an earlier session only marks the open one as having
     /// refused a stale submit (#633). `live` gives a pid's live instance generation: when the
     /// graphics server instance that began the session is no longer live (#632), the session
-    /// ends and takes no pick.
+    /// ends and takes no pick. With no session open, the picker instance of a session its
+    /// compositor's teardown ended is refused once more as `ServerGone` (#638).
     pub(crate) fn claim(
         &mut self,
         picker: HolderId,
@@ -287,6 +322,10 @@ impl Sessions {
         serial: u64,
         live: impl Fn(u64) -> Option<u64>,
     ) -> Result<Claim, ClaimRefusal> {
+        if self.open.is_none() && self.gone_picker == Some((picker, generation)) {
+            self.gone_picker = None;
+            return Err(ClaimRefusal::ServerGone);
+        }
         let session = self
             .open
             .as_mut()
@@ -299,6 +338,7 @@ impl Sessions {
             .ok_or(ClaimRefusal::NotThePicker)?;
         if live(session.server.0) != Some(session.server_generation) {
             self.open = None;
+            self.changed();
             return Err(ClaimRefusal::ServerGone);
         }
         if session.serial != serial {
@@ -345,6 +385,7 @@ impl Sessions {
             return None;
         }
         self.open = None;
+        self.changed();
         Some(open)
     }
 
@@ -1290,52 +1331,173 @@ mod tests {
         assert_eq!(sessions.server_exited(SERVER), None);
     }
 
-    /// #638: a looping picker prints one deny line per kind of refusal in a session, whatever
-    /// the number of its submits, and the count of the rest when another holder's or another
-    /// session's refusal is printed. Without the `Quiet` branch the second assertion fails.
+    /// #638: a looping picker prints one deny line per kind of refusal in a period, whatever
+    /// the number of its submits, and the count of the rest when another holder's refusal is
+    /// printed. Without the `Quiet` branch the second assertion fails.
     #[test]
-    fn a_looping_pickers_deny_lines_are_folded_per_session() {
+    fn a_looping_pickers_deny_lines_are_folded_per_period() {
         let mut sessions = Sessions::new();
         let stale = ClaimRefusal::StaleSession { first: false };
-        let picker = PICKER.holder;
-        let session = 1;
+        let (picker, generation) = (PICKER.holder, PICKER.generation);
+        let period = sessions.period();
+        let mut line = |holder: HolderId, refusal: ClaimRefusal| {
+            sessions.deny_line(holder, generation, period, refusal)
+        };
         assert_eq!(
-            sessions.deny_line(picker, session, stale),
+            line(picker, stale),
             DenyLine::Print { folded: None },
             "an honest single refusal is printed"
         );
         for _ in 0..1000 {
-            assert_eq!(sessions.deny_line(picker, session, stale), DenyLine::Quiet);
+            assert_eq!(line(picker, stale), DenyLine::Quiet);
         }
-        // Each other kind is printed once in the session, so alternating kinds starts nothing.
-        for refusal in [ClaimRefusal::WrongOp, ClaimRefusal::NotThePicker] {
-            assert_eq!(
-                sessions.deny_line(picker, session, refusal),
-                DenyLine::Print { folded: None }
-            );
+        // Each other kind is printed once in the period, so alternating kinds starts nothing.
+        for refusal in [
+            ClaimRefusal::WrongOp,
+            ClaimRefusal::NotThePicker,
+            ClaimRefusal::ServerGone,
+        ] {
+            assert_eq!(line(picker, refusal), DenyLine::Print { folded: None });
         }
         for refusal in [stale, ClaimRefusal::WrongOp, ClaimRefusal::NotThePicker] {
-            assert_eq!(
-                sessions.deny_line(picker, session, refusal),
-                DenyLine::Quiet
-            );
+            assert_eq!(line(picker, refusal), DenyLine::Quiet);
         }
-        // The compositor gone: its own kind, printed once.
         assert_eq!(
-            sessions.deny_line(picker, session, ClaimRefusal::ServerGone),
-            DenyLine::Print { folded: None }
-        );
-        // The next session (begun by the compositor) prints again, after the count.
-        assert_eq!(
-            sessions.deny_line(picker, 0, ClaimRefusal::NotThePicker),
+            line(STRANGER.holder, ClaimRefusal::NotThePicker),
             DenyLine::Print {
                 folded: Some((picker, 1003))
-            }
+            },
+            "another holder's refusal is printed, after the count"
+        );
+    }
+
+    /// #638 (review L1/L4): two periods with no session open, with a session begun and
+    /// granted between them and no refusal in it, are not folded together, and neither are two
+    /// instances of the picker on one pid. Keyed on the open session's id (0 both times), the
+    /// second assertion fails.
+    #[test]
+    fn each_period_and_each_picker_instance_prints_its_own_line() {
+        let mut sessions = Sessions::new();
+        let (picker, generation) = (PICKER.holder, PICKER.generation);
+        let refusal = ClaimRefusal::NotThePicker;
+        let before = sessions.period();
+        assert_eq!(
+            sessions.deny_line(picker, generation, before, refusal),
+            DenyLine::Print { folded: None }
+        );
+        let id = sessions.begin(
+            (APP.holder, APP.generation),
+            (picker, generation),
+            SERVER,
+            PICK_MODE_OPEN,
+            SERIAL,
+        );
+        sessions
+            .pick(picker, generation, OBJECT_OP_LOOKUP, SERIAL)
+            .unwrap();
+        sessions.attach(id, 9);
+        assert!(sessions.take(id, 9).is_some());
+        let after = sessions.period();
+        assert_eq!(
+            sessions.deny_line(picker, generation, after, refusal),
+            DenyLine::Print { folded: None },
+            "the next period with no session prints again"
         );
         assert_eq!(
-            sessions.deny_line(STRANGER.holder, 0, ClaimRefusal::NotThePicker),
+            sessions.deny_line(picker, generation + 1, after, refusal),
             DenyLine::Print { folded: None },
-            "another holder's refusal is printed"
+            "a restarted picker on the same pid prints its own"
+        );
+        assert_eq!(
+            sessions.deny_line(picker, generation + 1, after, refusal),
+            DenyLine::Quiet
+        );
+    }
+
+    /// #638 (review L3): the count of a period's folded refusals is printed when the open
+    /// session changes, so the last count is not lost. Without the print in
+    /// `Sessions::changed` the log is empty.
+    #[test]
+    fn a_folded_count_is_printed_when_the_session_changes() {
+        let mut sessions = Sessions::new();
+        let period = sessions.period();
+        let stale = ClaimRefusal::StaleSession { first: false };
+        for _ in 0..4 {
+            sessions.deny_line(PICKER.holder, PICKER.generation, period, stale);
+        }
+        crate::diagnostics::log::capture_test_log();
+        sessions.begin(
+            (APP.holder, APP.generation),
+            (PICKER.holder, PICKER.generation),
+            SERVER,
+            PICK_MODE_OPEN,
+            SERIAL,
+        );
+        assert_eq!(
+            crate::diagnostics::log::take_test_log(),
+            format!("[CAP ] pick deny x3 holder={}\n", PICKER.holder.0)
+        );
+        assert_eq!(sessions.end(APP.holder, SERVER), Ok(()));
+        assert_eq!(crate::diagnostics::log::take_test_log(), "", "printed once");
+    }
+
+    /// #638 (review M1): the session's picker instance, and only it, is refused once as
+    /// `ServerGone` after the compositor's teardown ended its session; anyone else is
+    /// `NotThePicker` and leaves the marker. A session with a pick in flight leaves none,
+    /// and a begin clears it. Nothing is granted.
+    #[test]
+    fn a_session_ended_by_teardown_is_reported_to_its_picker_once() {
+        let mut sessions = Sessions::new();
+        let begin = |sessions: &mut Sessions| {
+            sessions.begin(
+                (APP.holder, APP.generation),
+                (PICKER.holder, PICKER.generation),
+                SERVER,
+                PICK_MODE_OPEN,
+                SERIAL,
+            )
+        };
+        begin(&mut sessions);
+        assert!(sessions.server_exited(SERVER).is_some());
+        for (who, generation) in [
+            (STRANGER.holder, STRANGER.generation),
+            (APP.holder, APP.generation),
+            (PICKER.holder, PICKER.generation + 1),
+        ] {
+            assert_eq!(
+                sessions.pick(who, generation, OBJECT_OP_LOOKUP, SERIAL),
+                Err(ClaimRefusal::NotThePicker)
+            );
+        }
+        assert_eq!(
+            sessions.pick(PICKER.holder, PICKER.generation, OBJECT_OP_LOOKUP, SERIAL),
+            Err(ClaimRefusal::ServerGone)
+        );
+        assert_eq!(
+            sessions.pick(PICKER.holder, PICKER.generation, OBJECT_OP_LOOKUP, SERIAL),
+            Err(ClaimRefusal::NotThePicker),
+            "once"
+        );
+        // A pick in flight: its poll reports it instead.
+        let id = begin(&mut sessions);
+        sessions
+            .pick(PICKER.holder, PICKER.generation, OBJECT_OP_LOOKUP, SERIAL)
+            .unwrap();
+        sessions.attach(id, 3);
+        assert!(sessions.server_exited(SERVER).is_some());
+        assert_eq!(
+            sessions.pick(PICKER.holder, PICKER.generation, OBJECT_OP_LOOKUP, SERIAL),
+            Err(ClaimRefusal::NotThePicker)
+        );
+        // A begin clears the marker.
+        begin(&mut sessions);
+        assert!(sessions.server_exited(SERVER).is_some());
+        begin(&mut sessions);
+        assert_eq!(sessions.end(APP.holder, SERVER), Ok(()));
+        assert_eq!(
+            sessions.pick(PICKER.holder, PICKER.generation, OBJECT_OP_LOOKUP, SERIAL),
+            Err(ClaimRefusal::NotThePicker),
+            "the begin cleared it"
         );
     }
 
@@ -1480,6 +1642,19 @@ mod tests {
                 AuditOutcome::from_result(Err(CapabilityError::MissingRight))
             );
         }
+        // Review 4a: the session check is last, so a live server whose port the parties are
+        // not connected to learns `PeerClosed` as with no session open, not `Denied`. With
+        // `may_begin` before `parties` this is `Denied`.
+        const THIRD: u64 = 0x6385;
+        crate::process::register_test_process(THIRD);
+        let third_port = ResourceRef::graphics(0x5385, generation(THIRD));
+        let third_serve = grant(THIRD, third_port, Rights::GFX_SERVE);
+        with_ports_for_test(|core, _, _| {
+            core.register(third_port, HolderId(THIRD), generation(THIRD), PARAMS)
+                .expect("registered port");
+        });
+        assert_eq!(begin_by(THIRD, third_serve), Err(PortError::PeerClosed));
+        assert_eq!(sessions().open(), Some(session));
         // The compositor that began it ends it.
         assert_eq!(end_by(COMP, serve[0]), Ok(0));
         assert_eq!(sessions().open(), None);

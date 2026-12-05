@@ -1964,7 +1964,7 @@ fn handle_submit_at(frame: &mut SyscallContext) {
 /// writes for a pick whose session has ended), when the session's compositor instance has
 /// exited (#632) or for the session's first stale submit only (#633): a picker repeating a
 /// stale submit cannot push records out of the ring with it. The deny line is printed for the
-/// first refusal of each kind per holder and session, and later ones are counted (#638,
+/// first refusal of each kind per holder instance and period, and later ones are counted (#638,
 /// [`crate::service::file_picker::Sessions::deny_line`]); the records are not affected.
 fn claim_pick(
     holder: HolderId,
@@ -1974,8 +1974,9 @@ fn claim_pick(
     live: impl Fn(u64) -> Option<u64>,
 ) -> Result<crate::service::file_picker::Claim, u64> {
     use crate::service::file_picker::{self, ClaimRefusal, DenyLine};
-    let session = file_picker::sessions().open_id();
-    let claim = match live(holder.0) {
+    let period = file_picker::sessions().period();
+    let instance = live(holder.0);
+    let claim = match instance {
         Some(generation) => file_picker::sessions().claim(holder, generation, op, serial, &live),
         None => Err(ClaimRefusal::NotThePicker),
     };
@@ -2002,7 +2003,8 @@ fn claim_pick(
             .with_result(Err(CapabilityError::UnauthorizedHolder)),
         );
     }
-    if let DenyLine::Print { folded } = file_picker::sessions().deny_line(holder, session, refusal)
+    if let DenyLine::Print { folded } =
+        file_picker::sessions().deny_line(holder, instance.unwrap_or(0), period, refusal)
     {
         if let Some((earlier, count)) = folded {
             file_picker::log_folded(earlier, count);
@@ -5451,17 +5453,127 @@ mod tests {
         assert_eq!(
             crate::diagnostics::log::take_test_log(),
             format!(
-                "{}[CAP ] pick deny x63 holder={}\n{}",
-                deny("no-authority"),
+                "[CAP ] pick deny x63 holder={}\n{}{}",
                 PICKER.0,
+                deny("no-authority"),
                 deny("missing-right")
             ),
-            "the compositor gone, then the folded count and the first refusal with no session"
+            "the count as the session ends, the compositor gone, then the first refusal with \
+             no session"
         );
         let records = audit_records_from(first);
         assert_eq!(records.len(), 2);
         assert_pick_refusal(&records[0], HOME);
         assert_pick_refusal(&records[1], HOME);
+    }
+
+    /// The compositor's port teardown (the W5 `Port` slot), as process exit runs it.
+    fn compositor_teardown() {
+        let generation = live_generation(COMPOSITOR.0).expect("compositor");
+        crate::service::port::on_holder_exit(
+            COMPOSITOR,
+            clean_slate_service_lifecycle::InstanceGeneration(
+                u32::try_from(generation).expect("32-bit generation"),
+            ),
+        );
+    }
+
+    /// #638 (review M1): after the compositor's teardown ended a session that could still take
+    /// a pick, the picker's next submit is refused and recorded as a `Delegate` refusal, once,
+    /// as when the session outlived its compositor; another process's submit in between is
+    /// refused without a record and does not use up that record. Without the marker
+    /// `Sessions::server_exited` leaves, no record is written and the first `len` assertion
+    /// fails.
+    #[test]
+    fn a_pick_after_the_compositors_teardown_is_still_recorded_once() {
+        open_pick_session();
+        compositor_teardown();
+        assert_eq!(crate::service::file_picker::sessions().open(), None);
+        let first = next_audit_sequence();
+        assert_eq!(
+            claim_pick(APP, OBJECT_OP_LOOKUP, HOME, PICK_SERIAL, live_generation).map(|_| ()),
+            Err(SYSCALL_EACCES)
+        );
+        assert_eq!(
+            next_audit_sequence(),
+            first,
+            "a stranger's submit: no record"
+        );
+        for _ in 0..2 {
+            assert_eq!(pick_and_grant(0, PICK_SERIAL), (Err(SYSCALL_EACCES), None));
+        }
+        let records = audit_records_from(first);
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_pick_refusal(&records[0], HOME);
+        assert_eq!(records[0].count.max(1), 1, "recorded once");
+    }
+
+    /// #638 (review 4b): a pick in flight when the compositor's teardown ends its session
+    /// mints nothing when polled, and writes one `Delegate` refusal.
+    #[test]
+    fn a_pick_in_flight_at_the_compositors_teardown_mints_nothing() {
+        let (session, home) = open_pick_session();
+        let claim = claim_pick(PICKER, OBJECT_OP_LOOKUP, HOME, PICK_SERIAL, live_generation)
+            .expect("claimed while the compositor is live");
+        crate::service::file_picker::sessions().attach(claim.session, PICK_REQUEST);
+        compositor_teardown();
+        let mut ticket = ticket(home, claim.mode);
+        ticket.session = session;
+        let first = next_audit_sequence();
+        assert_eq!(
+            mint_pick(PICKER, PICK_REQUEST, ticket, NOTE),
+            SYSCALL_EACCES
+        );
+        let records = audit_records_from(first);
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(records[0].kind, AuditKind::Delegate);
+        assert_eq!(records[0].resource_id, NOTE);
+        assert_eq!(
+            records[0].outcome,
+            refused_by(CapabilityError::UnauthorizedHolder)
+        );
+        let app_holds_note = with_capability_space(|table| {
+            let mut cursor = 0usize;
+            let mut found = false;
+            while let Some((next, _, record)) = crate::capability::list_holder(table, APP, cursor) {
+                found |= record.resource.id == NOTE;
+                cursor = next;
+            }
+            found
+        });
+        assert!(!app_holds_note, "the app holds no capability on the file");
+    }
+
+    /// #638 (review 4c): another holder's refusal between a folding picker's is printed every
+    /// time.
+    #[test]
+    fn another_holders_refusal_is_printed_between_a_folding_pickers() {
+        open_pick_session();
+        crate::diagnostics::log::capture_test_log();
+        let line = |holder: HolderId, reason: &str| {
+            format!(
+                "[CAP ] deny holder={} object={HOME} op={} reason={reason}\n",
+                holder.0,
+                op_name(OBJECT_OP_LOOKUP)
+            )
+        };
+        for round in 0..3 {
+            for _ in 0..4 {
+                let _ = claim_pick(
+                    PICKER,
+                    OBJECT_OP_LOOKUP,
+                    HOME,
+                    PICK_SERIAL + 1,
+                    live_generation,
+                );
+            }
+            let _ = claim_pick(APP, OBJECT_OP_LOOKUP, HOME, PICK_SERIAL, live_generation);
+            let log = crate::diagnostics::log::take_test_log();
+            assert!(
+                log.ends_with(&line(APP, "missing-right")),
+                "round {round}: {log}"
+            );
+        }
     }
 
     /// #632: once the compositor instance that began a session has exited, the picker's
