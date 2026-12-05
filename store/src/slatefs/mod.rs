@@ -41,7 +41,7 @@ use clean_slate_block::BlockIoError;
 
 pub use codec::{
     Features, MountMode, PageRef, INCOMPAT_ENCRYPTED_EXTENTS, KNOWN_COMPATIBLE, KNOWN_INCOMPATIBLE,
-    KNOWN_READ_ONLY_COMPATIBLE, PAGE_REF_BYTES,
+    KNOWN_READ_ONLY_COMPATIBLE, PAGE_REF_BYTES, UNMOUNTABLE_INCOMPATIBLE,
 };
 pub use geometry::{
     PageIo, PageStore, VolumeGeometry, FIRST_TREE_PAGE, MIN_VOLUME_PAGES, PAGE_SIZE, SELECTOR_SLOTS,
@@ -88,9 +88,15 @@ pub enum SlateError {
     Geometry(GeometryError),
     /// On-disk bytes failed validation.
     Corrupt(Corruption),
-    /// A valid selector names incompatible features this reader does not know; mount
-    /// must refuse rather than fall back to an older selector.
-    UnknownIncompatibleFeatures(u64),
+    /// An intact selector (magic, CRC, version, header length and slot all good) names
+    /// incompatible features this reader does not know. Nothing else in it was checked or
+    /// interpreted. It is still a selector of `generation`: if that is the newest
+    /// generation on the volume, mount must refuse rather than fall back to the older
+    /// slot.
+    UnknownIncompatibleFeatures { generation: u64, unknown: u64 },
+    /// The volume uses incompatible features this engine cannot mount (yet): see
+    /// [`UNMOUNTABLE_INCOMPATIBLE`].
+    UnsupportedFeatures(u64),
     /// A key is shorter than [`MIN_KEY_BYTES`] or longer than [`MAX_KEY_BYTES`].
     InvalidKey { len: usize },
     /// A value is longer than [`MAX_VALUE_BYTES`].
@@ -196,6 +202,8 @@ pub enum Corruption {
     ContextViolation,
     /// A deferred-free range is empty, starts in the selector pages or overflows.
     BadFreeRange,
+    /// Two deferred-free ranges in one node overlap or are out of order.
+    OverlappingFreeRanges,
     /// The same page is reachable twice in one tree.
     DuplicatePage,
 }

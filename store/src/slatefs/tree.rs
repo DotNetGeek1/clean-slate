@@ -14,10 +14,16 @@
 //! A mutation never edits a page. It reads the path, builds the replacement nodes in
 //! memory, checks the height limit, and only then allocates and writes the new pages,
 //! children before parents (a parent's reference carries its child's CRC). The pages it
-//! replaced are reported to [`PageAllocator::retire_page`] once every new page is written,
-//! and the tree's root changes last. If any step fails the tree keeps its old root and no
-//! page is retired; pages already allocated for the failed operation are the allocator's
-//! to reclaim when the transaction is discarded.
+//! replaced are reported in one all-or-nothing [`PageAllocator::retire_pages`] call once
+//! every new page is written, and the tree's root changes only after that call succeeds.
+//!
+//! Failure contract: if `insert` or `remove` returns an error, the tree keeps its old root
+//! (which still reads exactly as before) and no page of the failed operation was retired.
+//! Pages allocated for it are not handed back one by one: once allocation has started,
+//! any error means the caller must discard the transaction's allocator state as a whole.
+//! A delete can fail with [`SlateError::HeightLimit`] too, in theory: removing a minimum
+//! can lengthen a separator key, which can split a full internal node up to the root of a
+//! tree already at [`MAX_TREE_HEIGHT`].
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeSet;
@@ -51,9 +57,11 @@ pub trait PageAllocator {
     /// page, and must not be reachable from any root a reader may still use.
     fn allocate_page(&mut self) -> Result<u64, SlateError>;
 
-    /// A node a successful operation replaced: it is no longer reachable from the tree's
-    /// new root, but the previous root may still reach it.
-    fn retire_page(&mut self, page: PageRef) -> Result<(), SlateError>;
+    /// The nodes one successful operation replaced, all at once: none is reachable from the
+    /// tree's new root, but the previous root may still reach them. The call is
+    /// all-or-nothing: on `Err` the allocator must have recorded none of `pages`, and the
+    /// operation then fails with the tree's root unchanged.
+    fn retire_pages(&mut self, pages: &[PageRef]) -> Result<(), SlateError>;
 }
 
 /// Which tree a [`BTree`] is: every node it reads must carry this tree ID and owner.
@@ -64,8 +72,8 @@ pub struct TreeIdentity {
 }
 
 impl TreeIdentity {
-    /// A B+ tree identity. The retirement list is not a B+ tree, and only a dataset data
-    /// tree has a nonzero owner.
+    /// A B+ tree identity. The retirement list is not a B+ tree; a dataset data tree has a
+    /// nonzero owner (its dataset ID) and every other tree has owner 0.
     pub fn new(tree: TreeId, owner: u64) -> Result<Self, SlateError> {
         if tree == TreeId::Retirement {
             return Err(SlateError::InvalidEncoding(Corruption::WrongTree));
@@ -960,11 +968,9 @@ impl<'s, S: PageStore> Writer<'s, S> {
         Ok(at)
     }
 
-    /// Reports every replaced page, once the new pages are written.
+    /// Reports every replaced page in one all-or-nothing call, once the new pages are
+    /// written.
     fn retire<A: PageAllocator>(&mut self, allocator: &mut A) -> Result<(), SlateError> {
-        for page in self.retired.drain(..) {
-            allocator.retire_page(page)?;
-        }
-        Ok(())
+        allocator.retire_pages(&self.retired)
     }
 }

@@ -6,17 +6,23 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 
 use clean_slate_block::fake::FakeBlockDevice;
-use clean_slate_block::{BlockDevice, BlockDeviceId, BlockGeometry, BlockIoError};
+use clean_slate_block::{
+    BlockDevice, BlockDeviceId, BlockGeometry, BlockIoError, BlockTransportError,
+};
 use clean_slate_store::slatefs::{
     crc32c, decode_node, encode_node, BTree, ChildEntry, Corruption, Features, FreeRange,
     GeometryError, MountMode, NodeBody, NodeExpectation, NodeType, PageAllocator, PageIo, PageRef,
     PageStore, Record, Selector, SlateError, TreeId, TreeIdentity, VolumeGeometry, MAX_KEY_BYTES,
     MAX_TREE_HEIGHT, MAX_VALUE_BYTES, NODE_CRC_OFFSET, PAGE_SIZE, SELECTOR_CRC_OFFSET,
+    UNMOUNTABLE_INCOMPATIBLE,
 };
 
 const SELECTOR_GOLDEN: &[u8] = include_bytes!("fixtures/slatefs/selector_512.bin");
 const LEAF_GOLDEN: &[u8] = include_bytes!("fixtures/slatefs/leaf.bin");
 const INTERNAL_GOLDEN: &[u8] = include_bytes!("fixtures/slatefs/internal.bin");
+const SELECTOR_4096_GOLDEN: &[u8] = include_bytes!("fixtures/slatefs/selector_4096.bin");
+const EMPTY_ROOT_GOLDEN: &[u8] = include_bytes!("fixtures/slatefs/empty_root.bin");
+const DEFERRED_FREE_GOLDEN: &[u8] = include_bytes!("fixtures/slatefs/deferred_free.bin");
 
 const PAGES: u64 = 1024;
 const OWNER: u64 = 7;
@@ -111,7 +117,8 @@ impl BlockDevice for RecordingDevice {
 
 /// Hands out pages from 2 upward. With `reuse`, a retired page goes back on the free list
 /// at once (fine here: no crash model, and the old root is dropped after each operation);
-/// without it, nothing is ever reused, so old roots stay readable.
+/// without it, nothing is ever reused, so old roots stay readable. It can be told to fail
+/// its Nth allocation or its retire call.
 struct TestAllocator {
     next: u64,
     limit: u64,
@@ -119,6 +126,8 @@ struct TestAllocator {
     free: Vec<u64>,
     allocations: usize,
     retired: Vec<PageRef>,
+    fail_allocation: Option<usize>,
+    fail_retire: bool,
 }
 
 impl TestAllocator {
@@ -130,6 +139,8 @@ impl TestAllocator {
             free: Vec::new(),
             allocations: 0,
             retired: Vec::new(),
+            fail_allocation: None,
+            fail_retire: false,
         }
     }
 }
@@ -137,6 +148,9 @@ impl TestAllocator {
 impl PageAllocator for TestAllocator {
     fn allocate_page(&mut self) -> Result<u64, SlateError> {
         self.allocations += 1;
+        if self.fail_allocation == Some(self.allocations) {
+            return Err(SlateError::NoSpace);
+        }
         if let Some(page) = self.free.pop() {
             return Ok(page);
         }
@@ -147,12 +161,38 @@ impl PageAllocator for TestAllocator {
         Ok(self.next - 1)
     }
 
-    fn retire_page(&mut self, page: PageRef) -> Result<(), SlateError> {
-        self.retired.push(page);
+    fn retire_pages(&mut self, pages: &[PageRef]) -> Result<(), SlateError> {
+        if self.fail_retire {
+            return Err(SlateError::NoSpace);
+        }
+        self.retired.extend_from_slice(pages);
         if self.reuse {
-            self.free.push(page.page);
+            self.free.extend(pages.iter().map(|page| page.page));
         }
         Ok(())
+    }
+}
+
+/// A page store that fails its Nth write.
+struct FailingStore<'a> {
+    inner: &'a mut PageIo<FakeBlockDevice>,
+    fail_write: Option<usize>,
+    writes: usize,
+}
+
+impl PageStore for FailingStore<'_> {
+    fn read_page(&mut self, page: u64, buffer: &mut [u8]) -> Result<(), SlateError> {
+        self.inner.read_page(page, buffer)
+    }
+
+    fn write_page(&mut self, page: u64, buffer: &[u8]) -> Result<(), SlateError> {
+        self.writes += 1;
+        if self.fail_write == Some(self.writes) {
+            return Err(SlateError::Io(BlockIoError::Transport(
+                BlockTransportError::DeviceFault,
+            )));
+        }
+        self.inner.write_page(page, buffer)
     }
 }
 
@@ -616,7 +656,16 @@ fn selector_decode_rules() {
     );
     assert_eq!(
         decode_patched(|s| s[8] = 2, 1),
-        Err(corrupt(Corruption::UnsupportedVersion(2)))
+        Err(corrupt(Corruption::UnsupportedVersion(2))),
+        "an intact selector of a newer format reports its version"
+    );
+    // A torn sector with garbage where the version lives reports the checksum, not a
+    // version: the CRC is checked first.
+    let mut torn_version = SELECTOR_GOLDEN.to_vec();
+    torn_version[8..12].copy_from_slice(&[0xA7, 0x3C, 0x00, 0x91]);
+    assert_eq!(
+        Selector::decode(&torn_version, 1, &geometry_512()),
+        Err(corrupt(Corruption::SelectorChecksum))
     );
     assert_eq!(
         decode_patched(|s| s[10] = 191, 1),
@@ -632,7 +681,8 @@ fn selector_decode_rules() {
         );
     }
 
-    // Geometry agreement.
+    // Geometry agreement. The header alone knows only the sector it was read from; the
+    // page count is checked against the device as a separate step.
     assert_eq!(
         decode_patched(|s| s[12..16].copy_from_slice(&4096u32.to_le_bytes()), 1),
         Err(corrupt(Corruption::SectorSizeMismatch))
@@ -640,6 +690,21 @@ fn selector_decode_rules() {
     assert_eq!(
         decode_patched(|s| s[16..24].copy_from_slice(&257u64.to_le_bytes()), 1),
         Err(corrupt(Corruption::PageCountMismatch))
+    );
+    let mut bigger = SELECTOR_GOLDEN.to_vec();
+    bigger[16..24].copy_from_slice(&257u64.to_le_bytes());
+    reseal_selector(&mut bigger);
+    let header = Selector::decode_header(&bigger, 1).unwrap();
+    assert_eq!(header.page_count, 257);
+    assert_eq!(
+        header.check_geometry(&geometry_512()),
+        Err(corrupt(Corruption::PageCountMismatch))
+    );
+    let geometry_257 = VolumeGeometry::new(block_geometry(512, 257 * 8, 8), 257).unwrap();
+    assert_eq!(header.check_geometry(&geometry_257), Ok(()));
+    assert_eq!(
+        Selector::decode_header(&SELECTOR_GOLDEN[..500], 1),
+        Err(SlateError::InvalidBuffer { len: 500 })
     );
     assert_eq!(
         Selector::decode(&SELECTOR_GOLDEN[..256], 1, &geometry_512()),
@@ -777,39 +842,126 @@ fn no_page_ref_may_name_a_selector_page_or_leave_the_volume() {
 
 #[test]
 fn feature_flag_decode_rules() {
-    // The known incompatible bit (encrypted extents) mounts read-write.
-    let known = Features {
-        compatible: 0,
-        read_only_compatible: 0,
-        incompatible: 1,
-    };
-    assert_eq!(known.mount_mode(), Ok(MountMode::ReadWrite));
-    assert!(known.encrypted_extents());
+    // No incompatible features: read-write.
+    assert_eq!(Features::default().mount_mode(), Ok(MountMode::ReadWrite));
     assert!(!Features::default().encrypted_extents());
 
-    // An unknown incompatible bit: the selector itself is valid (so it stays the newest
-    // selector), but the mount is refused rather than falling back to an older one.
-    let unknown = decode_patched(|s| s[72] = 0b10_0001, 1).unwrap();
+    // Encrypted extents are a known feature (the selector decodes) that this engine
+    // cannot mount until FS2 implements them, so the mount refuses.
+    let encrypted = decode_patched(|_| {}, 1).unwrap();
+    assert!(encrypted.features.encrypted_extents());
     assert_eq!(
-        unknown.features.mount_mode(),
-        Err(SlateError::UnknownIncompatibleFeatures(0b10_0000))
+        encrypted.features.mount_mode(),
+        Err(SlateError::UnsupportedFeatures(1))
+    );
+    assert_eq!(UNMOUNTABLE_INCOMPATIBLE, 1);
+
+    // An unknown incompatible bit: decoding stops right after the integrity checks and
+    // reports the generation, so a mount can tell this is the newest selector and refuse
+    // rather than fall back to the older slot.
+    assert_eq!(
+        decode_patched(|s| s[72] = 0b10_0001, 1),
+        Err(SlateError::UnknownIncompatibleFeatures {
+            generation: 5,
+            unknown: 0b10_0000
+        })
     );
     let high = Features {
         compatible: 0,
         read_only_compatible: 0,
         incompatible: 1 << 63,
     };
+    assert_eq!(high.unknown_incompatible(), 1 << 63);
     assert_eq!(
         high.mount_mode(),
-        Err(SlateError::UnknownIncompatibleFeatures(1 << 63))
+        Err(SlateError::UnsupportedFeatures(1 << 63))
+    );
+    // A writer refuses to encode a feature it does not know.
+    let unknown_encode = Selector {
+        features: high,
+        ..golden_selector()
+    };
+    assert_eq!(
+        unknown_encode.encode(),
+        Err(SlateError::UnknownIncompatibleFeatures {
+            generation: 5,
+            unknown: 1 << 63
+        })
     );
 
     // Unknown read-only-compatible bits allow a read-only mount; unknown compatible bits
     // are ignored.
-    let read_only = decode_patched(|s| s[64] = 4, 1).unwrap();
+    let read_only = decode_patched(
+        |s| {
+            s[64] = 4;
+            s[72] = 0;
+        },
+        1,
+    )
+    .unwrap();
     assert_eq!(read_only.features.mount_mode(), Ok(MountMode::ReadOnly));
-    let compatible = decode_patched(|s| s[56..64].fill(0xFF), 1).unwrap();
+    let compatible = decode_patched(
+        |s| {
+            s[56..64].fill(0xFF);
+            s[72] = 0;
+        },
+        1,
+    )
+    .unwrap();
     assert_eq!(compatible.features.mount_mode(), Ok(MountMode::ReadWrite));
+}
+
+#[test]
+fn an_unknown_incompatible_feature_is_reported_before_any_format_rule() {
+    // An intact selector of a newer feature set may follow rules this reader does not
+    // know. Whatever else it holds, it must come back as UnknownIncompatibleFeatures with
+    // its generation, never as Corrupt (which would let a mount fall back to the older
+    // slot).
+    let unknown = |s: &mut Vec<u8>| s[79] = 0x40;
+    let refused = Err(SlateError::UnknownIncompatibleFeatures {
+        generation: 5,
+        unknown: 0x40 << 56,
+    });
+    type Patch = fn(&mut Vec<u8>);
+    let cases: [(&str, Patch); 6] = [
+        ("broken parent generation", |s| s[176] = 3),
+        ("nonzero reserved byte after the slot", |s| s[50] = 1),
+        ("nonzero byte past the header", |s| s[400] = 7),
+        ("null dataset-directory root", |s| s[80..104].fill(0)),
+        ("security root at a selector page", |s| s[104..112].fill(0)),
+        ("other sector size and page count", |s| {
+            s[12..24].fill(0xEE);
+        }),
+    ];
+    for (name, patch) in cases {
+        assert_eq!(
+            decode_patched(
+                |s| {
+                    unknown(s);
+                    patch(s);
+                },
+                1
+            ),
+            refused,
+            "{name}"
+        );
+        // Without the unknown feature the same bytes are corrupt.
+        assert!(
+            matches!(decode_patched(patch, 1), Err(SlateError::Corrupt(_))),
+            "{name}"
+        );
+    }
+    // The integrity checks still come first: a torn or misplaced selector is corrupt.
+    let mut torn = SELECTOR_GOLDEN.to_vec();
+    unknown(&mut torn);
+    assert_eq!(
+        Selector::decode_header(&torn, 1),
+        Err(corrupt(Corruption::SelectorChecksum))
+    );
+    assert_eq!(
+        decode_patched(unknown, 0),
+        Err(corrupt(Corruption::SlotMismatch))
+    );
 }
 
 #[test]
@@ -2368,6 +2520,300 @@ fn random_operations_match_a_btreemap_model() {
     }
 }
 
+#[test]
+fn golden_4096_selector_empty_root_and_deferred_free_node_bytes() {
+    // A genesis selector on a 4096-byte-sector device: slot 0, parent 0, an empty
+    // deferred-free list.
+    let genesis = Selector {
+        sector_size: 4096,
+        page_count: 300,
+        generation: 0,
+        parent_generation: 0,
+        deferred_free_head: PageRef::NULL,
+        ..golden_selector()
+    };
+    assert_eq!(genesis.encode().unwrap(), SELECTOR_4096_GOLDEN);
+    let geometry = VolumeGeometry::new(block_geometry(4096, 300, 8), 300).unwrap();
+    assert_eq!(
+        Selector::decode(SELECTOR_4096_GOLDEN, 0, &geometry),
+        Ok(genesis)
+    );
+    assert!(SELECTOR_4096_GOLDEN[192..].iter().all(|b| *b == 0));
+
+    // The empty dataset-directory root leaf of genesis (page 2, generation 0).
+    let (bytes, at) = encode_node(
+        TreeId::DatasetDirectory,
+        0,
+        2,
+        0,
+        0,
+        &NodeBody::Leaf(Vec::new()),
+    )
+    .unwrap();
+    assert_eq!(bytes, EMPTY_ROOT_GOLDEN);
+    assert_eq!(u16::from_le_bytes([bytes[44], bytes[45]]), 64);
+    assert_eq!(u16::from_le_bytes([bytes[46], bytes[47]]), 4096);
+    let identity = TreeIdentity::new(TreeId::DatasetDirectory, 0).unwrap();
+    let mut store = volume(4096, 1);
+    store.write_page(2, EMPTY_ROOT_GOLDEN).unwrap();
+    let tree = BTree::open(identity, at).unwrap();
+    assert_eq!(tree.verify(&mut store).unwrap().records, 0);
+
+    // A deferred-free list node: records end at 4072, the next reference fills the rest.
+    let body = NodeBody::DeferredFree {
+        ranges: vec![
+            FreeRange { start: 5, count: 3 },
+            FreeRange {
+                start: 300,
+                count: 1,
+            },
+        ],
+        next: PageRef {
+            page: 40,
+            generation: 6,
+            checksum: 0xABCD,
+        },
+    };
+    let (bytes, at) = encode_node(TreeId::Retirement, 0, 20, 6, 0, &body).unwrap();
+    assert_eq!(bytes, DEFERRED_FREE_GOLDEN);
+    assert_eq!(
+        u16::from_le_bytes([bytes[46], bytes[47]]),
+        4072 - 2 * 20,
+        "start of records"
+    );
+    let expect = NodeExpectation {
+        tree: TreeId::Retirement,
+        owner: 0,
+        level: Some(0),
+    };
+    assert_eq!(
+        decode_node(DEFERRED_FREE_GOLDEN, at, &expect).unwrap().body,
+        body
+    );
+}
+
+#[test]
+fn deferred_free_ranges_in_one_node_may_not_overlap() {
+    let expect = NodeExpectation {
+        tree: TreeId::Retirement,
+        owner: 0,
+        level: Some(0),
+    };
+    let list = |ranges: Vec<FreeRange>| NodeBody::DeferredFree {
+        ranges,
+        next: PageRef::NULL,
+    };
+    // Touching ranges are fine; overlapping ones are not.
+    let touching = list(vec![
+        FreeRange { start: 5, count: 3 },
+        FreeRange { start: 8, count: 2 },
+    ]);
+    let (bytes, at) = encode_node(TreeId::Retirement, 0, 20, 6, 0, &touching).unwrap();
+    assert_eq!(decode_node(&bytes, at, &expect).unwrap().body, touching);
+    let overlapping = list(vec![
+        FreeRange { start: 5, count: 4 },
+        FreeRange { start: 8, count: 2 },
+    ]);
+    assert_eq!(
+        encode_node(TreeId::Retirement, 0, 20, 6, 0, &overlapping).map(|_| ()),
+        Err(SlateError::InvalidEncoding(
+            Corruption::OverlappingFreeRanges
+        ))
+    );
+    // The same overlap written by hand: the first count grows from 3 to 4.
+    let mut patched = bytes.clone();
+    let first_value = 4072 - 2 * 20 + 4 + 8;
+    assert_eq!(patched[first_value], 3);
+    patched[first_value] = 4;
+    let at = reseal_node(&mut patched, 20, 6);
+    assert_eq!(
+        decode_node(&patched, at, &expect),
+        Err(corrupt(Corruption::OverlappingFreeRanges))
+    );
+}
+
+#[test]
+fn a_dataset_data_tree_has_a_nonzero_owner() {
+    assert_eq!(
+        TreeIdentity::new(TreeId::DatasetData, 0),
+        Err(SlateError::InvalidEncoding(Corruption::WrongOwner))
+    );
+    assert!(TreeIdentity::new(TreeId::DatasetData, 1).is_ok());
+    for tree in [TreeId::Security, TreeId::Free, TreeId::DatasetDirectory] {
+        assert!(TreeIdentity::new(tree, 0).is_ok());
+        assert_eq!(
+            TreeIdentity::new(tree, 1),
+            Err(SlateError::InvalidEncoding(Corruption::WrongOwner))
+        );
+    }
+    assert_eq!(
+        encode_node(
+            TreeId::DatasetData,
+            0,
+            10,
+            3,
+            0,
+            &NodeBody::Leaf(Vec::new())
+        )
+        .map(|_| ()),
+        Err(SlateError::InvalidEncoding(Corruption::WrongOwner))
+    );
+    // A data-tree node on disk claiming owner 0 is refused even when the reader expects 0.
+    let (mut bytes, _) = sample_leaf();
+    bytes[16..24].fill(0);
+    let at = reseal_node(&mut bytes, 10, 3);
+    let expect = NodeExpectation {
+        tree: TreeId::DatasetData,
+        owner: 0,
+        level: Some(0),
+    };
+    assert_eq!(
+        decode_node(&bytes, at, &expect),
+        Err(corrupt(Corruption::WrongOwner))
+    );
+}
+
+type Model = BTreeMap<Vec<u8>, Vec<u8>>;
+type Operation = dyn Fn(
+    &mut BTree,
+    &mut FailingStore,
+    &mut TestAllocator,
+) -> Result<Option<Vec<u8>>, SlateError>;
+
+/// Runs `op` against `tree` with a failure injected at every allocation, then at every
+/// page write, then at the retire call, until the operation succeeds. After each failure
+/// the tree must keep its old root, which still verifies and reads exactly as `model`,
+/// and nothing may have been retired. New pages come from `first_free` upward so the
+/// failed attempts never touch a live page. Returns the tree after the successful run
+/// and the operation's result.
+fn assert_atomic_under_failures(
+    store: &mut PageIo<FakeBlockDevice>,
+    tree: BTree,
+    model: &Model,
+    first_free: u64,
+    op: &Operation,
+) -> (BTree, Option<Vec<u8>>) {
+    let expected: Vec<_> = model.clone().into_iter().collect();
+    let attempt = |store: &mut PageIo<FakeBlockDevice>,
+                   fail_allocation: Option<usize>,
+                   fail_write: Option<usize>,
+                   fail_retire: bool| {
+        let mut allocator = TestAllocator::new(PAGES, false);
+        allocator.next = first_free;
+        allocator.fail_allocation = fail_allocation;
+        allocator.fail_retire = fail_retire;
+        let mut failing = FailingStore {
+            inner: store,
+            fail_write,
+            writes: 0,
+        };
+        let mut copy = tree;
+        let result = op(&mut copy, &mut failing, &mut allocator);
+        (copy, result, allocator)
+    };
+    let check_unchanged = |store: &mut PageIo<FakeBlockDevice>,
+                           copy: BTree,
+                           allocator: &TestAllocator,
+                           what: &str| {
+        assert_eq!(copy.root(), tree.root(), "{what}: root changed");
+        assert!(allocator.retired.is_empty(), "{what}: pages retired");
+        tree.verify(store).unwrap();
+        assert_eq!(all(&tree, store), expected, "{what}: contents changed");
+    };
+
+    let mut failures = 0;
+    for n in 1.. {
+        let (copy, result, allocator) = attempt(store, Some(n), None, false);
+        match result {
+            Err(error) => {
+                assert_eq!(error, SlateError::NoSpace);
+                check_unchanged(store, copy, &allocator, &format!("allocation {n}"));
+                failures += 1;
+            }
+            Ok(_) => {
+                assert_eq!(allocator.allocations, n - 1, "every allocation was tried");
+                break;
+            }
+        }
+    }
+    for n in 1.. {
+        let (copy, result, allocator) = attempt(store, None, Some(n), false);
+        match result {
+            Err(error) => {
+                assert!(matches!(error, SlateError::Io(_)), "{error:?}");
+                check_unchanged(store, copy, &allocator, &format!("write {n}"));
+                failures += 1;
+            }
+            Ok(_) => break,
+        }
+    }
+    let (copy, result, allocator) = attempt(store, None, None, true);
+    assert_eq!(result, Err(SlateError::NoSpace));
+    check_unchanged(store, copy, &allocator, "retire");
+
+    let (after, result, allocator) = attempt(store, None, None, false);
+    assert!(!allocator.retired.is_empty());
+    assert!(failures >= 2, "only {failures} failure points");
+    (after, result.unwrap())
+}
+
+#[test]
+fn failed_operations_leave_the_tree_unchanged_and_retire_nothing() {
+    let mut store = volume(512, 8);
+    let mut allocator = TestAllocator::new(PAGES, false);
+    let mut tree = new_tree(&mut store, &mut allocator);
+    let mut model = Model::new();
+    for (generation, (key, value)) in full_leaf_records().into_iter().enumerate() {
+        tree.insert(
+            &mut store,
+            &mut allocator,
+            generation as u64 + 2,
+            &key,
+            &value,
+        )
+        .unwrap();
+        model.insert(key, value);
+    }
+    assert_eq!(tree.verify(&mut store).unwrap().leaves, 1);
+
+    // An insert that splits the full root leaf: three new pages, three writes.
+    let key = numbered(35)[1..].to_vec();
+    let insert_key = key.clone();
+    let (tree, previous) = assert_atomic_under_failures(
+        &mut store,
+        tree,
+        &model,
+        allocator.next,
+        &move |tree, store, allocator| tree.insert(store, allocator, 20, &insert_key, b"x"),
+    );
+    assert_eq!(previous, None);
+    model.insert(key, b"x".to_vec());
+    assert_eq!(tree.verify(&mut store).unwrap().leaves, 2);
+    assert_eq!(
+        all(&tree, &mut store),
+        model.clone().into_iter().collect::<Vec<_>>()
+    );
+
+    // A remove that merges the two leaves and collapses the root. The insert above wrote
+    // its pages from the old high-water mark; start past them.
+    let removed_key = full_leaf_records()[7].0.clone();
+    let remove_key = removed_key.clone();
+    let (tree, previous) = assert_atomic_under_failures(
+        &mut store,
+        tree,
+        &model,
+        allocator.next + 64,
+        &move |tree, store, allocator| tree.remove(store, allocator, 21, &remove_key),
+    );
+    assert_eq!(previous, model.remove(&removed_key));
+    let stats = tree.verify(&mut store).unwrap();
+    assert_eq!((stats.height, stats.leaves), (1, 1));
+    assert_eq!(
+        all(&tree, &mut store),
+        model.into_iter().collect::<Vec<_>>()
+    );
+}
+
 // ---------------------------------------------------------------------------------------
 // Independence from native-abi (section 7).
 // ---------------------------------------------------------------------------------------
@@ -2384,6 +2830,10 @@ fn the_slatefs_engine_does_not_depend_on_native_abi() {
         files += 1;
         assert!(!source.contains("native_abi"), "{path:?} names native-abi");
         // Outside its own module the engine reaches only this crate's CRC-32C ...
+        assert!(
+            !source.contains("super::super"),
+            "{path:?} reaches out of the module through super::super"
+        );
         for (index, _) in source.match_indices("crate::") {
             assert!(
                 source[index..].starts_with("crate::crc32c"),

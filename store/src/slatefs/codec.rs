@@ -135,8 +135,13 @@ impl PageRef {
 /// Incompatible feature bit 0: extents are encrypted (section 5). Without it the volume is
 /// an unencrypted experimental fixture.
 pub const INCOMPAT_ENCRYPTED_EXTENTS: u64 = 1 << 0;
-/// Every incompatible feature this reader understands.
+/// Every incompatible feature whose on-disk meaning this reader knows. A selector with any
+/// other incompatible bit is refused at decode.
 pub const KNOWN_INCOMPATIBLE: u64 = INCOMPAT_ENCRYPTED_EXTENTS;
+/// Known incompatible features the engine cannot mount yet. Encrypted extents are defined
+/// by the format but implemented in FS2 (#546), which removes the bit from this set; until
+/// then [`Features::mount_mode`] refuses an encrypted volume rather than misread it.
+pub const UNMOUNTABLE_INCOMPATIBLE: u64 = INCOMPAT_ENCRYPTED_EXTENTS;
 /// Every read-only-compatible feature this reader understands (none in format v1).
 pub const KNOWN_READ_ONLY_COMPATIBLE: u64 = 0;
 /// Every compatible feature this reader understands (none in format v1).
@@ -161,16 +166,19 @@ pub enum MountMode {
 }
 
 impl Features {
-    /// Applies the decode rules: an unknown incompatible bit refuses the mount (a valid
-    /// newer selector carrying it must not fall back to an older one), an unknown
-    /// read-only-compatible bit allows only a read-only mount, and unknown compatible bits
-    /// are ignored.
+    /// Incompatible bits this reader does not know.
+    pub const fn unknown_incompatible(&self) -> u64 {
+        self.incompatible & !KNOWN_INCOMPATIBLE
+    }
+
+    /// Applies the decode rules: an incompatible bit the engine cannot mount refuses the
+    /// mount (an unknown one, which selector decoding already refuses, or one in
+    /// [`UNMOUNTABLE_INCOMPATIBLE`]), an unknown read-only-compatible bit allows only a
+    /// read-only mount, and unknown compatible bits are ignored.
     pub fn mount_mode(&self) -> Result<MountMode, SlateError> {
-        let unknown_incompatible = self.incompatible & !KNOWN_INCOMPATIBLE;
-        if unknown_incompatible != 0 {
-            return Err(SlateError::UnknownIncompatibleFeatures(
-                unknown_incompatible,
-            ));
+        let refused = self.unknown_incompatible() | (self.incompatible & UNMOUNTABLE_INCOMPATIBLE);
+        if refused != 0 {
+            return Err(SlateError::UnsupportedFeatures(refused));
         }
         if self.read_only_compatible & !KNOWN_READ_ONLY_COMPATIBLE != 0 {
             return Ok(MountMode::ReadOnly);

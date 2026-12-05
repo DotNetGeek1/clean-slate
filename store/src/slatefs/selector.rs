@@ -122,9 +122,7 @@ impl Selector {
     }
 
     /// Decodes and checks the selector read from slot `read_slot` of a volume with
-    /// `geometry`. Unknown feature bits do not fail decoding: a valid selector with an
-    /// unknown incompatible feature is still the newest selector, and the mount must then
-    /// refuse through [`Features::mount_mode`] rather than fall back to an older one.
+    /// `geometry`: [`Selector::decode_header`] then [`Selector::check_geometry`].
     pub fn decode(
         sector: &[u8],
         read_slot: u8,
@@ -133,8 +131,36 @@ impl Selector {
         if usize::try_from(geometry.sector_size()).ok() != Some(sector.len()) {
             return Err(SlateError::InvalidBuffer { len: sector.len() });
         }
+        let selector = Self::decode_header(sector, read_slot)?;
+        selector.check_geometry(geometry)?;
+        Ok(selector)
+    }
+
+    /// Decodes and checks the selector in `sector`, a whole logical sector (512 or 4096
+    /// bytes) read from slot `read_slot`, knowing nothing of the device but its sector
+    /// size.
+    ///
+    /// The checks run in this order. Integrity first: the magic, the CRC-32C (so a torn
+    /// sector reports [`Corruption::SelectorChecksum`] whatever bytes it holds), the format
+    /// version (so an intact selector of a newer format reports
+    /// [`Corruption::UnsupportedVersion`]), the header length, and the slot (0 or 1,
+    /// matching the generation's parity and the slot it was read from). Then the
+    /// incompatible feature word: an unknown bit returns
+    /// [`SlateError::UnknownIncompatibleFeatures`] with the generation, before any other
+    /// field is checked, because such a selector may follow rules this reader does not
+    /// know and must still count as the newest selector. Only then the format v1 rules:
+    /// sector size, reserved bytes, PageRefs and the parent generation.
+    pub fn decode_header(sector: &[u8], read_slot: u8) -> Result<Self, SlateError> {
+        if sector.len() != 512 && sector.len() != 4096 {
+            return Err(SlateError::InvalidBuffer { len: sector.len() });
+        }
         if read_array::<8>(sector, 0)? != SELECTOR_MAGIC {
             return Err(Corruption::BadMagic.into());
+        }
+        if read_u32(sector, SELECTOR_CRC_OFFSET)?
+            != crc32c_with_zeroed_field(sector, SELECTOR_CRC_OFFSET)?
+        {
+            return Err(Corruption::SelectorChecksum.into());
         }
         let version = read_u16(sector, OFF_VERSION)?;
         if version != FORMAT_VERSION {
@@ -144,10 +170,27 @@ impl Selector {
         if usize::from(header_len) != SELECTOR_HEADER_BYTES {
             return Err(Corruption::BadHeaderLength(header_len).into());
         }
-        if read_u32(sector, SELECTOR_CRC_OFFSET)?
-            != crc32c_with_zeroed_field(sector, SELECTOR_CRC_OFFSET)?
-        {
-            return Err(Corruption::SelectorChecksum.into());
+        let generation = read_u64(sector, OFF_GENERATION)?;
+        let slot = read_u8(sector, OFF_SLOT)?;
+        if u64::from(slot) != generation % SELECTOR_SLOTS || slot != read_slot {
+            return Err(Corruption::SlotMismatch.into());
+        }
+        let features = Features {
+            compatible: read_u64(sector, OFF_COMPATIBLE)?,
+            read_only_compatible: read_u64(sector, OFF_RO_COMPATIBLE)?,
+            incompatible: read_u64(sector, OFF_INCOMPATIBLE)?,
+        };
+        let unknown = features.unknown_incompatible();
+        if unknown != 0 {
+            return Err(SlateError::UnknownIncompatibleFeatures {
+                generation,
+                unknown,
+            });
+        }
+
+        let sector_size = read_u32(sector, OFF_SECTOR_SIZE)?;
+        if usize::try_from(sector_size).ok() != Some(sector.len()) {
+            return Err(Corruption::SectorSizeMismatch.into());
         }
         if !is_zero(sector, OFF_SLOT + 1, OFF_COMPATIBLE)?
             || !is_zero(sector, OFF_TRAILING_ZERO, sector.len())?
@@ -155,15 +198,11 @@ impl Selector {
             return Err(Corruption::NonzeroReserved.into());
         }
         let selector = Self {
-            sector_size: read_u32(sector, OFF_SECTOR_SIZE)?,
+            sector_size,
             page_count: read_u64(sector, OFF_PAGE_COUNT)?,
             volume_uuid: read_array(sector, OFF_UUID)?,
-            generation: read_u64(sector, OFF_GENERATION)?,
-            features: Features {
-                compatible: read_u64(sector, OFF_COMPATIBLE)?,
-                read_only_compatible: read_u64(sector, OFF_RO_COMPATIBLE)?,
-                incompatible: read_u64(sector, OFF_INCOMPATIBLE)?,
-            },
+            generation,
+            features,
             dataset_directory_root: PageRef::decode(&read_array::<24>(
                 sector,
                 OFF_DIRECTORY_ROOT,
@@ -173,22 +212,31 @@ impl Selector {
             deferred_free_head: PageRef::decode(&read_array::<24>(sector, OFF_DEFERRED_FREE)?)?,
             parent_generation: read_u64(sector, OFF_PARENT_GENERATION)?,
         };
-        let slot = read_u8(sector, OFF_SLOT)?;
-        if slot != selector.slot() || slot != read_slot {
-            return Err(Corruption::SlotMismatch.into());
-        }
-        if selector.sector_size != geometry.sector_size() {
-            return Err(Corruption::SectorSizeMismatch.into());
-        }
-        if selector.page_count != geometry.page_count() {
-            return Err(Corruption::PageCountMismatch.into());
-        }
         selector.validate()?;
         Ok(selector)
     }
 
+    /// Checks that a decoded selector describes the volume `geometry` it was read from:
+    /// the same logical sector size and page count.
+    pub fn check_geometry(&self, geometry: &VolumeGeometry) -> Result<(), SlateError> {
+        if self.sector_size != geometry.sector_size() {
+            return Err(Corruption::SectorSizeMismatch.into());
+        }
+        if self.page_count != geometry.page_count() {
+            return Err(Corruption::PageCountMismatch.into());
+        }
+        Ok(())
+    }
+
     /// The rules every selector satisfies whatever device it is read from.
     fn validate(&self) -> Result<(), SlateError> {
+        let unknown = self.features.unknown_incompatible();
+        if unknown != 0 {
+            return Err(SlateError::UnknownIncompatibleFeatures {
+                generation: self.generation,
+                unknown,
+            });
+        }
         if self.sector_size != 512 && self.sector_size != 4096 {
             return Err(Corruption::SectorSizeMismatch.into());
         }

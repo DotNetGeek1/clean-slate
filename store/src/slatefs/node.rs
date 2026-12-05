@@ -88,10 +88,13 @@ impl TreeId {
         }
     }
 
-    /// Whether `owner` is a legal owning dataset ID for this tree: any dataset for a data
-    /// tree, 0 for the global trees.
+    /// Whether `owner` is a legal owning dataset ID for this tree: a nonzero dataset ID
+    /// for a data tree, 0 for the global trees.
     pub const fn owner_allowed(self, owner: u64) -> bool {
-        matches!(self, Self::DatasetData) || owner == 0
+        match self {
+            Self::DatasetData => owner != 0,
+            _ => owner == 0,
+        }
     }
 }
 
@@ -314,7 +317,25 @@ fn encoded_records(body: &NodeBody) -> Result<Vec<RawRecord>, SlateError> {
             return Err(SlateError::InvalidEncoding(Corruption::KeysNotIncreasing));
         }
     }
+    if let NodeBody::DeferredFree { ranges, .. } = body {
+        check_ranges_disjoint(ranges).map_err(invalid)?;
+    }
     Ok(records)
+}
+
+/// Ranges in one deferred-free node must not overlap: each ends at or before the next
+/// starts (keys already increase strictly).
+fn check_ranges_disjoint(ranges: &[FreeRange]) -> Result<(), SlateError> {
+    for pair in ranges.windows(2) {
+        let end = pair[0]
+            .start
+            .checked_add(pair[0].count)
+            .ok_or(Corruption::BadFreeRange)?;
+        if end > pair[1].start {
+            return Err(Corruption::OverlappingFreeRanges.into());
+        }
+    }
+    Ok(())
 }
 
 /// The header identity rules that do not depend on the reader's expectation.
@@ -512,6 +533,7 @@ pub fn decode_node(
                     count: read_u64(value, 0)?,
                 });
             }
+            check_ranges_disjoint(&ranges)?;
             NodeBody::DeferredFree { ranges, next }
         }
     };
