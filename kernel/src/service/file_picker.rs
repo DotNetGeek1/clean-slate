@@ -25,8 +25,11 @@
 //! compositor knows which of its clients to tell.
 //!
 //! A session belongs to the compositor instance that began it (#632): once that instance has
-//! exited, the picker's next submit ends the session and takes no pick, and a pick already
-//! submitted grants nothing. A restarted compositor begins its own sessions.
+//! exited, the session takes no pick. The picker's next submit ends it with a `ServerGone`
+//! refusal (audited) only while the session has no pick in flight and tries left; otherwise
+//! the submit is refused as `NotThePicker` (not audited) and the session stays held, and a pick
+//! in flight grants nothing when polled, which ends the session. A restarted compositor
+//! begins its own sessions.
 
 use clean_slate_capability::{CapabilityTable, HolderId, ResourceClass};
 use clean_slate_native_abi::object::{OBJECT_OP_CREATE_FILE, OBJECT_OP_LOOKUP};
@@ -335,12 +338,22 @@ fn live_picker() -> Option<HolderId> {
 
 /// `PORT_OP_PICK_BEGIN`: opens a session; returns the picker's pid.
 pub(crate) fn begin(frame: &SyscallContext, holder: HolderId) -> Result<u64, PortError> {
+    begin_with(frame, holder, live_picker)
+}
+
+/// [`begin`], with the live picker found by `picker` (the manifest lookup, [`live_picker`],
+/// which host tests have no lifecycle controller for). It is asked at the same step.
+fn begin_with(
+    frame: &SyscallContext,
+    holder: HolderId,
+    picker: impl FnOnce() -> Option<HolderId>,
+) -> Result<u64, PortError> {
     use crate::service::port::serve_check;
     let server_generation = serve_check(holder, frame.rsi, |core, table, caller| {
         authorize(core, table, caller, frame.rsi).map(|()| caller.generation)
     })?;
     let (requester, mode, serial) = decode_begin(frame.rdx, frame.r10, frame.r8, frame.r9)?;
-    let picker = live_picker().ok_or(PortError::PeerClosed)?;
+    let picker = picker().ok_or(PortError::PeerClosed)?;
     let [requester_generation, picker_generation] =
         serve_check(holder, frame.rsi, |core, table, caller| {
             parties(
@@ -927,6 +940,82 @@ mod tests {
             Err(ClaimRefusal::NotThePicker)
         );
         assert!(sessions.open().is_some());
+    }
+
+    /// #632: `PORT_OP_PICK_BEGIN` itself, on this test thread's process registry, port core
+    /// and capability space, records the beginning server's holder and live instance
+    /// generation in the session: the caller's, not the requester's or the picker's.
+    #[test]
+    fn pick_begin_records_the_beginning_compositor_instance() {
+        use crate::arch::x86_64::interrupt_context::SyscallContext;
+        use crate::service::port::with_ports_for_test;
+        const COMP: u64 = 0x6321;
+        const REQUESTER: u64 = 0x6322;
+        const PICKER_PID: u64 = 0x6323;
+        for pid in [PICKER_PID, REQUESTER, COMP] {
+            crate::process::register_test_process(pid);
+        }
+        let generation = |pid: u64| live_generation(pid).expect("registered");
+        let server_generation = generation(COMP);
+        assert_ne!(server_generation, generation(REQUESTER));
+        assert_ne!(server_generation, generation(PICKER_PID));
+        let caller = |pid: u64| Caller {
+            holder: HolderId(pid),
+            generation: generation(pid),
+            domain: pid,
+        };
+        let port = ResourceRef::graphics(0x5300, server_generation);
+        let grant = |pid: u64, rights: Rights| {
+            crate::capability::grant_root(HolderId(pid), port, rights)
+                .expect("grant")
+                .encode()
+        };
+        let serve = grant(COMP, Rights::GFX_SERVE);
+        let connects = [REQUESTER, PICKER_PID].map(|pid| (pid, grant(pid, Rights::GFX_CONNECT)));
+        with_ports_for_test(|core, table, _| {
+            core.register(port, HolderId(COMP), server_generation, PARAMS)
+                .expect("registered port");
+            for (pid, cap) in connects {
+                core.connect(table, caller(pid), cap, port.class as u64, port.id)
+                    .expect("connected");
+            }
+        });
+        let frame = SyscallContext {
+            rax: 0,
+            rdx: REQUESTER,
+            rbx: 0,
+            rbp: 0,
+            rsi: serve,
+            rdi: 0,
+            r8: SERIAL,
+            r9: 0,
+            r10: PICK_MODE_OPEN,
+            r12: 0,
+            r13: 0,
+            r14: 0,
+            r15: 0,
+            user_rip: 0,
+            user_rflags: 0,
+            user_rsp: 0,
+        };
+        assert_eq!(
+            begin_with(&frame, HolderId(COMP), || Some(HolderId(PICKER_PID))),
+            Ok(PICKER_PID)
+        );
+        let session = sessions().open().expect("a session");
+        assert_eq!(
+            (session.server, session.server_generation),
+            (HolderId(COMP), server_generation)
+        );
+        assert_eq!(
+            (session.requester, session.requester_generation),
+            (HolderId(REQUESTER), generation(REQUESTER))
+        );
+        assert_eq!(
+            (session.picker, session.picker_generation),
+            (HolderId(PICKER_PID), generation(PICKER_PID))
+        );
+        assert_eq!((session.serial, session.mode), (SERIAL, PICK_MODE_OPEN));
     }
 
     /// #633: each session reports its own first stale submit.

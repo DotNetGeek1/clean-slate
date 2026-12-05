@@ -5430,6 +5430,36 @@ mod tests {
         assert!(CapabilityHandle::decode(granted.expect("a grant")).is_ok());
     }
 
+    /// #632, #633: a session that has recorded its stale submit and then loses its compositor
+    /// still records the refusal that ends it: two records, the session's most.
+    #[test]
+    fn a_session_with_a_stale_record_still_records_its_compositor_gone() {
+        open_pick_session();
+        let first = next_audit_sequence();
+        for serial in [PICK_SERIAL + 1, PICK_SERIAL + 1] {
+            assert_eq!(
+                claim_pick(PICKER, OBJECT_OP_LOOKUP, HOME, serial, live_generation),
+                Err(SYSCALL_EACCES)
+            );
+        }
+        restart_compositor();
+        for _ in 0..2 {
+            assert_eq!(
+                claim_pick(PICKER, OBJECT_OP_LOOKUP, HOME, PICK_SERIAL, live_generation),
+                Err(SYSCALL_EACCES)
+            );
+        }
+        let records = audit_records_from(first);
+        assert_eq!(
+            records.len(),
+            2,
+            "the stale record and the compositor-gone one"
+        );
+        assert_pick_refusal(&records[0], HOME);
+        assert_pick_refusal(&records[1], HOME);
+        assert_eq!(crate::service::file_picker::sessions().open(), None);
+    }
+
     /// #632: a pick submitted while the compositor was live, and served after it exited,
     /// grants nothing: the grant is refused and recorded as a `Delegate` refusal for the app.
     #[test]
