@@ -1251,7 +1251,12 @@ mod tests {
     fn the_native_shell_holds_exactly_its_row_and_reports_ready() {
         for (from, to) in [
             ("pid=6 lifecycle-control=0 console=1 block-device=0 object-service=0 network=0 net-client=1 net-client-entitlement=1 tmp-objects=2", "pid=6 lifecycle-control=0 console=1 block-device=0 object-service=0 network=0 net-client=1 net-client-entitlement=1 tmp-objects=5"),
-            ("launch-client=1 launch-start-with=0 power=0 observe=1 ledger-serve=0 ledger-read=1 ledger-names=0 app-names=0 other=0 revoked=0 allowance=0 owned-endpoints=0 ports=0 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=0 linux=0", "launch-client=1 launch-start-with=0 power=0 observe=1 ledger-serve=0 ledger-read=1 ledger-names=0 app-names=0 other=0 revoked=0 allowance=0 owned-endpoints=0 ports=0 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=0 linux=1"),
+            ("launch-client=1 launch-start-with=0 power=0 observe=1 ledger-serve=0 ledger-read=1 ledger-clear=1 ledger-names=0 app-names=0 other=0 revoked=0 allowance=0 owned-endpoints=0 ports=0 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=0 linux=0", "launch-client=1 launch-start-with=0 power=0 observe=1 ledger-serve=0 ledger-read=1 ledger-clear=1 ledger-names=0 app-names=0 other=0 revoked=0 allowance=0 owned-endpoints=0 ports=0 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=0 linux=1"),
+            // #642: the shell row without the ledger clear right, or with it twice; the
+            // monitor's line shows none.
+            (" ledger-read=1 ledger-clear=1 ledger-names=0 ", " ledger-read=1 ledger-names=0 "),
+            (" ledger-read=1 ledger-clear=1 ledger-names=0 ", " ledger-read=1 ledger-clear=2 ledger-names=0 "),
+            (" ledger-read=1 ledger-clear=1 ledger-names=0 ", " ledger-read=0 ledger-clear=1 ledger-names=0 "),
             (
                 "pid=6 lifecycle-control=0 console=1 block-device=0 object-service=0 network=0",
                 "pid=6 lifecycle-control=0 console=1 block-device=0 object-service=0 network=1",

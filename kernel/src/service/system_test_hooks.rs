@@ -46,9 +46,12 @@
 //!   present in flight) once the compositor, desktop shell and app instances, and on the default
 //!   desktop the terminal's and its shell's, are live and have all reported ready: the first is
 //!   `[RSRC] baseline`, each later one is compared with it. The baseline also waits until every
-//!   at-boot row init starts has settled, whatever its desktop role, logging
-//!   `[RSRC] deferred boot rows=N` while it does (#619; no time limit, since a baseline taken
-//!   early is wrong). Quiescent is not settled: a
+//!   at-boot row init starts has settled, whatever its desktop role, and until init has reported
+//!   that its boot has settled (`[HOOK] init settled`, init's one `SERVICE_READY` with
+//!   `INIT_BOOT_SETTLED_DETAIL`, from init's pid only: a row waiting on init's retry timer looks
+//!   `Faulted` or `Exited` to the kernel, like a row init gave up), logging
+//!   `[RSRC] deferred boot rows=N init=0|1` while it does (#619; no time limit, since a baseline
+//!   taken early is wrong). Quiescent is not settled: a
 //!   client can be blocked with a timeout on storage while storage waits on the device and the
 //!   client's reply sits queued. So the snapshot is also put off while any port request or event
 //!   is queued or a block request is in flight (`[RSRC] deferred ...` once, then
@@ -64,6 +67,7 @@
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use clean_slate_capability::{AuditEvent, AuditKind, HolderId, ResourceClass, ResourceRef, Rights};
+use clean_slate_native_abi::service_ready::{ServiceReadyResult, INIT_BOOT_SETTLED_DETAIL};
 use clean_slate_port::PortError;
 use clean_slate_service_fixtures::manifest::Start;
 use clean_slate_service_fixtures::{
@@ -403,6 +407,81 @@ fn desktop_row_index(service: ServiceId) -> Option<usize> {
     DESKTOP_ROWS.iter().position(|row| *row == service)
 }
 
+/// Set once init has reported that its boot settled (#619); never cleared.
+static INIT_BOOT_SETTLED: AtomicBool = AtomicBool::new(false);
+
+/// What a `SERVICE_READY` call is to the boot-settle gate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettleReport {
+    /// Not init's boot-settled report: the call is handled as in every build.
+    NotOne,
+    /// Init's first report: the gate opens.
+    First,
+    /// Init reported again; nothing changes.
+    Repeat,
+}
+
+/// Classifies `detail` from `caller_pid`. Only the kernel-identified init (`init_pid`) can send
+/// the report: from any other pid, the same detail word is that caller's own ready report and
+/// leaves `settled` as it was.
+fn settle_report(
+    settled: &AtomicBool,
+    caller_pid: u64,
+    init_pid: Option<u64>,
+    detail: u64,
+) -> SettleReport {
+    if detail != INIT_BOOT_SETTLED_DETAIL || init_pid != Some(caller_pid) {
+        return SettleReport::NotOne;
+    }
+    if settled.swap(true, Ordering::Relaxed) {
+        SettleReport::Repeat
+    } else {
+        SettleReport::First
+    }
+}
+
+/// `SERVICE_READY` from `caller_pid`, before the controller sees it: the answer to init's
+/// boot-settled report, or `None` for every other call. Reads only init's pid and this module's
+/// flag, so it takes no controller (#521, #576).
+pub(crate) fn on_ready_call(caller_pid: u64, detail: u64) -> Option<ServiceReadyResult> {
+    match settle_report(
+        &INIT_BOOT_SETTLED,
+        caller_pid,
+        super::system_init::init_pid(),
+        detail,
+    ) {
+        SettleReport::NotOne => None,
+        SettleReport::First => {
+            kernel_log_fmt(format_args!(
+                "{}\n",
+                InitSettledLine {
+                    pid: caller_pid,
+                    ms: uptime_ms()
+                }
+            ));
+            Some(ServiceReadyResult::Accepted)
+        }
+        SettleReport::Repeat => Some(ServiceReadyResult::NotStarting),
+    }
+}
+
+/// `[HOOK] init settled pid=N ms=N`: init's boot-settled report was taken.
+struct InitSettledLine {
+    pid: u64,
+    ms: u64,
+}
+
+impl core::fmt::Display for InitSettledLine {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "[HOOK] init settled pid={} ms={}",
+            self.pid,
+            saturated(self.ms)
+        )
+    }
+}
+
 /// The kernel accepted `pid`'s ready report for `service`.
 pub(crate) fn on_service_ready(service: ServiceId, pid: u64) {
     if let Some(index) = desktop_row_index(service) {
@@ -552,7 +631,8 @@ fn observe_quiet() {
 /// set of pids not yet snapshotted, and the system is quiescent and settled: no port request
 /// or event queued and no block request in flight, or [`SETTLE_LIMIT_NS`] spent waiting for
 /// that (#602, [`decide_snapshot`]). The baseline also waits, with no time limit, until no
-/// at-boot row is pending ([`boot_rows_pending`], #619); later snapshots do not.
+/// at-boot row is pending ([`boot_rows_pending`]) and init has reported its boot settled
+/// ([`BootGate`], #619); later snapshots do not.
 ///
 /// Runs on the idle thread with interrupts masked, outside every scheduler, registry and
 /// lifecycle controller method (#521, #576). It reads: its own `EVIDENCE`, otherwise written
@@ -588,11 +668,14 @@ fn snapshot_at_quiescence() {
         return;
     }
     if state.baseline.is_none() {
-        let pending = boot_rows_pending_now();
-        if pending > 0 {
+        let gate = BootGate {
+            rows_pending: boot_rows_pending_now(),
+            init_settled: INIT_BOOT_SETTLED.load(Ordering::Relaxed),
+        };
+        if !gate.open() {
             if !state.boot_deferral_reported {
                 state.boot_deferral_reported = true;
-                kernel_log_fmt(format_args!("{}\n", BootDeferredLine(pending)));
+                kernel_log_fmt(format_args!("{}\n", BootDeferredLine(gate)));
             }
             return;
         }
@@ -858,13 +941,36 @@ fn boot_rows_pending_now() -> usize {
     })
 }
 
-/// `[RSRC] deferred boot rows=N`: logged once per stretch in which the baseline is put off for
-/// at-boot rows that have not settled (#619). Distinct from the `[RSRC] deferred qreq=` line.
-struct BootDeferredLine(usize);
+/// What the baseline waits for at boot (#619): the kernel's own view of the at-boot rows, and
+/// init's report, which alone tells a row waiting on init's retry timer from a row init gave
+/// up. Both must hold; neither has a time limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BootGate {
+    /// [`boot_rows_pending`] now.
+    rows_pending: usize,
+    /// Init has reported that its boot settled ([`on_ready_call`]).
+    init_settled: bool,
+}
+
+impl BootGate {
+    fn open(&self) -> bool {
+        self.rows_pending == 0 && self.init_settled
+    }
+}
+
+/// `[RSRC] deferred boot rows=N init=0|1`: logged once per stretch in which the baseline is put
+/// off for at-boot rows that have not settled or for init's report (#619), with the counts at
+/// its start. Distinct from the `[RSRC] deferred qreq=` line.
+struct BootDeferredLine(BootGate);
 
 impl core::fmt::Display for BootDeferredLine {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "[RSRC] deferred boot rows={}", saturated(self.0))
+        write!(
+            f,
+            "[RSRC] deferred boot rows={} init={}",
+            saturated(self.0.rows_pending),
+            u8::from(self.0.init_settled)
+        )
     }
 }
 
@@ -1096,11 +1202,44 @@ mod tests {
                     settled: false,
                 })
             ),
-            std::format!("{}\n", BootDeferredLine(usize::MAX)),
+            std::format!(
+                "{}\n",
+                BootDeferredLine(BootGate {
+                    rows_pending: usize::MAX,
+                    init_settled: true,
+                })
+            ),
+            std::format!(
+                "{}\n",
+                InitSettledLine {
+                    pid: u64::MAX,
+                    ms: u64::MAX,
+                }
+            ),
         ];
         assert_eq!(
-            std::format!("{}\n", BootDeferredLine(3)),
-            "[RSRC] deferred boot rows=3\n"
+            std::format!(
+                "{}\n",
+                BootDeferredLine(BootGate {
+                    rows_pending: 3,
+                    init_settled: false,
+                })
+            ),
+            "[RSRC] deferred boot rows=3 init=0\n"
+        );
+        assert_eq!(
+            std::format!(
+                "{}\n",
+                BootDeferredLine(BootGate {
+                    rows_pending: 0,
+                    init_settled: false,
+                })
+            ),
+            "[RSRC] deferred boot rows=0 init=0\n"
+        );
+        assert_eq!(
+            std::format!("{}\n", InitSettledLine { pid: 1, ms: 912 }),
+            "[HOOK] init settled pid=1 ms=912\n"
         );
         for line in widest.iter().chain([&deferred]) {
             assert!(line.len() <= CONSOLE_LINE_BYTES, "{line:?}");
@@ -1203,6 +1342,127 @@ mod tests {
         assert_eq!(boot_rows_pending([one_shot(Exited, true)]), 0);
         assert_eq!(boot_rows_pending([one_shot(Faulted, true)]), 0);
         assert_eq!(boot_rows_pending([one_shot(Declared, false)]), 0);
+    }
+
+    const INIT: u64 = 1;
+
+    #[test]
+    fn only_init_can_report_its_boot_settled_and_only_once() {
+        let settled = AtomicBool::new(false);
+        // Another process with the same word (a service, or a spawned program): its call is its
+        // own ready report, handled as in every build, and the gate stays shut.
+        for caller in [2, 7, 0, u64::MAX] {
+            assert_eq!(
+                settle_report(&settled, caller, Some(INIT), INIT_BOOT_SETTLED_DETAIL),
+                SettleReport::NotOne,
+                "{caller}"
+            );
+        }
+        // Before init is launched no pid is init, pid 0 included.
+        assert_eq!(
+            settle_report(&settled, 0, None, INIT_BOOT_SETTLED_DETAIL),
+            SettleReport::NotOne
+        );
+        // Init's other ready call, its boot probe, stays an ordinary (refused) ready report.
+        for detail in [0, 1, INIT_BOOT_SETTLED_DETAIL ^ 1] {
+            assert_eq!(
+                settle_report(&settled, INIT, Some(INIT), detail),
+                SettleReport::NotOne
+            );
+        }
+        assert!(!settled.load(Ordering::Relaxed));
+        assert_eq!(
+            settle_report(&settled, INIT, Some(INIT), INIT_BOOT_SETTLED_DETAIL),
+            SettleReport::First
+        );
+        assert!(settled.load(Ordering::Relaxed));
+        assert_eq!(
+            settle_report(&settled, INIT, Some(INIT), INIT_BOOT_SETTLED_DETAIL),
+            SettleReport::Repeat
+        );
+        // Once open, nobody else's call changes anything either.
+        assert_eq!(
+            settle_report(&settled, 2, Some(INIT), INIT_BOOT_SETTLED_DETAIL),
+            SettleReport::NotOne
+        );
+        assert!(settled.load(Ordering::Relaxed));
+    }
+
+    /// The #619 remainder: an at-boot row faulted at boot and init will retry it after its
+    /// back-off. The kernel reads it `Faulted`, exactly as it reads a row init has given up, so
+    /// its own count says boot is settled; only init's report opens the gate.
+    #[test]
+    fn a_row_waiting_on_inits_retry_timer_holds_the_baseline_until_init_reports() {
+        use ServiceLifecycleState::{Faulted, Running, Starting};
+        let mut rows = [boot_row(Running, true), boot_row(Faulted, true)];
+        let gate = |rows: [BootRow; 2], init_settled| BootGate {
+            rows_pending: boot_rows_pending(rows),
+            init_settled,
+        };
+        assert_eq!(gate(rows, false).rows_pending, 0);
+        assert!(!gate(rows, false).open());
+        // The retry fires: the row restarts, which the kernel's own count sees too.
+        rows[1].state = Starting;
+        assert!(!gate(rows, false).open());
+        rows[1].state = Running;
+        assert!(!gate(rows, false).open());
+        // Init settles and reports.
+        assert!(gate(rows, true).open());
+        // A row the kernel still sees starting holds it even after init's report.
+        rows[1].state = Starting;
+        assert!(!gate(rows, true).open());
+    }
+
+    /// The boots that took a baseline before #619's report, and still must: init settles in
+    /// each (its host tests in `supervisor/src/system_init.rs` show the report is sent), and the
+    /// kernel's own count is 0 too. A row given up after its retries and a row with no restart
+    /// policy that ended both read `Faulted` or `Exited`, and init counts each as down.
+    #[test]
+    fn a_given_up_row_or_a_row_with_no_restart_policy_still_reaches_a_baseline() {
+        use ServiceLifecycleState::{Declared, Exited, Faulted, Running};
+        for ended in [Faulted, Exited] {
+            // The ended row, a row blocked on it (never launched), and a running row.
+            let rows = [
+                boot_row(ended, true),
+                boot_row(Declared, false),
+                boot_row(Running, true),
+            ];
+            let gate = BootGate {
+                rows_pending: boot_rows_pending(rows),
+                init_settled: true,
+            };
+            assert!(gate.open(), "{ended:?}");
+        }
+    }
+
+    /// A system stop begun during boot: init stops settling, so it never reports, and no
+    /// baseline is taken, ever. That fails loudly rather than hanging quietly: the lane's wait for
+    /// `[RSRC] baseline` times out, and the one deferral line names init as the reason. A
+    /// baseline taken while rows are being stopped would be wrong anyway.
+    #[test]
+    fn a_stop_during_boot_shuts_the_gate_and_the_deferral_line_says_why() {
+        use ServiceLifecycleState::{Exited, Running, Stopping};
+        let rows = [
+            boot_row(Running, true),
+            boot_row(Stopping, true),
+            boot_row(Exited, true),
+        ];
+        let gate = BootGate {
+            rows_pending: boot_rows_pending(rows),
+            init_settled: false,
+        };
+        assert!(!gate.open());
+        assert_eq!(
+            std::format!("{}", BootDeferredLine(gate)),
+            "[RSRC] deferred boot rows=0 init=0"
+        );
+    }
+
+    #[test]
+    fn the_init_settled_line_is_not_inits_own_settle_line() {
+        let line = std::format!("{}", InitSettledLine { pid: 1, ms: 5 });
+        assert!(!line.contains("boot settled"));
+        assert!(line.starts_with("[HOOK] "));
     }
 
     #[test]
