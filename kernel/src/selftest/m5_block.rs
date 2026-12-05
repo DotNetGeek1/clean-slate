@@ -1,9 +1,11 @@
+use clean_slate_block::queue::{BlockQueue, BlockRequest, Completion, Outcome, RequestId};
 use clean_slate_block::{BlockIoError, BlockTransportError};
 
 use crate::arch::x86_64::cpu::{disable_interrupts, enable_interrupts_and_halt};
 use crate::device::virtio::block::{
-    block_interrupt_stats, VirtioBlockDevice, BLOCK_COMPLETION_TIMEOUT_NS,
+    block_interrupt_stats, DmaBuffer, VirtioBlockDevice, BLOCK_COMPLETION_TIMEOUT_NS,
 };
+use crate::device::virtio::block_queue::{DeviceBlockQueue, VirtioBlockHardware};
 use crate::interrupt::timer::initialize_timer;
 use crate::time::monotonic_ns;
 use crate::{serial_write_fmt, serial_write_line};
@@ -89,34 +91,52 @@ pub(crate) fn run_m5_block_self_test() -> Result<(), &'static str> {
     }
 
     run_dropped_completion_recovery(
-        &mut device,
+        device,
         start_lba,
         transfer_blocks,
         &mut write_buffer[..transfer_bytes],
-        &mut read_buffer[..transfer_bytes],
     )?;
 
     serial_write_line("[M5.2] PASS");
     Ok(())
 }
 
-/// #199: a request whose completion is dropped times out, the timeout resets
-/// the device, and a write, flush and read after the reset succeed.
+type SelfTestQueue = DeviceBlockQueue<VirtioBlockHardware, 1>;
+
+/// #199 through the queued interface (#539): a read whose completion is
+/// dropped ends `TimedOut` after the device reset, its DMA buffer cannot be
+/// leased again before that completion, and a write, flush and read through
+/// the queue after the reset succeed.
 fn run_dropped_completion_recovery(
-    device: &mut VirtioBlockDevice,
+    device: VirtioBlockDevice,
     lba: u64,
     blocks: u32,
-    write_buffer: &mut [u8],
-    read_buffer: &mut [u8],
+    pattern: &mut [u8],
 ) -> Result<(), &'static str> {
-    device.drop_next_completion();
-    device
-        .submit_read(lba, blocks, read_buffer.len())
-        .map_err(map_block_io_error)?;
-    match await_completion(device, Some(read_buffer)) {
-        Err(BlockIoError::Transport(BlockTransportError::Timeout)) => {}
-        Err(error) => return Err(map_block_io_error(error)),
-        Ok(()) => return Err("dropped virtio block completion still completed"),
+    let len = pattern.len();
+    let mut queue: SelfTestQueue = DeviceBlockQueue::new(
+        VirtioBlockHardware::new(device),
+        BLOCK_COMPLETION_TIMEOUT_NS,
+    );
+    queue.hardware_mut().device_mut().drop_next_completion();
+    let buffer = queue
+        .lease_buffer(len)
+        .ok_or("virtio block DMA buffer unavailable")?;
+    let dropped = submit(
+        &mut queue,
+        BlockRequest::Read {
+            lba,
+            blocks,
+            buffer,
+        },
+    )?;
+    if queue.lease_buffer(len).is_some() {
+        return Err("virtio block DMA buffer lent while the device owns it");
+    }
+    let completion = await_queue_completion(&mut queue);
+    let device = queue.hardware().device();
+    if completion.id != dropped || completion.outcome != Outcome::TimedOut {
+        return Err("dropped virtio block completion did not time out");
     }
     if !device.is_ready() || device.reset_count() != 1 {
         return Err("virtio block timeout did not reset the device");
@@ -125,22 +145,37 @@ fn run_dropped_completion_recovery(
         "[BLK ] fault dropped-completion timed out; resets={}\n",
         device.reset_count()
     ));
+    drop(completion);
 
-    for (index, slot) in write_buffer.iter_mut().enumerate() {
+    for (index, slot) in pattern.iter_mut().enumerate() {
         *slot = ((index * 53 + 7) & 0xff) as u8;
     }
-    device
-        .submit_write(lba, blocks, write_buffer)
-        .map_err(map_block_io_error)?;
-    await_completion(device, None).map_err(map_block_io_error)?;
-    device.submit_flush().map_err(map_block_io_error)?;
-    await_completion(device, None).map_err(map_block_io_error)?;
-    read_buffer.fill(0);
-    device
-        .submit_read(lba, blocks, read_buffer.len())
-        .map_err(map_block_io_error)?;
-    await_completion(device, Some(read_buffer)).map_err(map_block_io_error)?;
-    if read_buffer != write_buffer {
+    let mut buffer = queue
+        .lease_buffer(len)
+        .ok_or("virtio block DMA buffer not returned")?;
+    buffer.as_mut().copy_from_slice(pattern);
+    run_to_completion(
+        &mut queue,
+        BlockRequest::Write {
+            lba,
+            blocks,
+            buffer,
+        },
+    )?;
+    run_to_completion(&mut queue, BlockRequest::Flush)?;
+    let buffer = queue
+        .lease_buffer(len)
+        .ok_or("virtio block DMA buffer not returned")?;
+    let read_back = run_to_completion(
+        &mut queue,
+        BlockRequest::Read {
+            lba,
+            blocks,
+            buffer,
+        },
+    )?
+    .ok_or("virtio block read returned no buffer")?;
+    if read_back.as_ref() != &pattern[..] {
         return Err("virtio block readback mismatch after reset");
     }
     serial_write_fmt(format_args!(
@@ -149,6 +184,43 @@ fn run_dropped_completion_recovery(
     Ok(())
 }
 
+fn submit(
+    queue: &mut SelfTestQueue,
+    request: BlockRequest<DmaBuffer>,
+) -> Result<RequestId, &'static str> {
+    queue
+        .submit(request)
+        .map_err(|_| "virtio block queue rejected a request")
+}
+
+/// Submit `request`, wait for it, and hand back its buffer if it completed.
+fn run_to_completion(
+    queue: &mut SelfTestQueue,
+    request: BlockRequest<DmaBuffer>,
+) -> Result<Option<DmaBuffer>, &'static str> {
+    let id = submit(queue, request)?;
+    let completion = await_queue_completion(queue);
+    if completion.id != id {
+        return Err("virtio block queue completed another request");
+    }
+    match completion.outcome {
+        Outcome::Completed => Ok(completion.buffer),
+        Outcome::TimedOut => Err("virtio block completion timed out"),
+        _ => Err("virtio block request failed after reset"),
+    }
+}
+
+/// Halt until the queue has a completion. The queue checks its deadline on
+/// every call, and the periodic timer ends a `hlt` that no completion does.
+fn await_queue_completion(queue: &mut SelfTestQueue) -> Completion<DmaBuffer> {
+    loop {
+        disable_interrupts();
+        if let Some(completion) = queue.take_completion() {
+            return completion;
+        }
+        enable_interrupts_and_halt();
+    }
+}
 /// Halt until the in-flight request completes or its TSC deadline passes.
 /// The check runs with interrupts masked and `sti; hlt` re-enables them
 /// atomically, so a completion interrupt cannot land between check and halt.

@@ -23,7 +23,11 @@
 //! was made, so evicting loses no first access: an evicted (app, object, mode) that comes back
 //! is reported as a first access again, which the audit log then holds twice. What an eviction
 //! can lose is the repeats an entry had not reported yet, as a stop or an app that stops
-//! accessing a file already does; they are counted in [`AccessLedger::lost`].
+//! accessing a file already does; they are counted in [`AccessLedger::lost`]. That count is
+//! reported to the kernel (#623, `OBJECT_SUBOP_REPORT_REPEATS_LOST`), which records it naming
+//! no app: [`AccessLedger::lost_to_report`] gives what has not been reported, at most once per
+//! [`REPEAT_REPORT_INTERVAL_MS`], and a report the kernel did not keep leaves it to report
+//! again ([`AccessLedger::lost_report_tried`]).
 //!
 //! What is recorded (#509): a folder op on the child it changes, named by its store id: a
 //! create ([`FileAccess::Create`], once the store has given the id: [`created_access`]), a
@@ -105,6 +109,10 @@ pub struct AccessLedger {
     entries: Vec<AccessEntry>,
     lost: u64,
     evicted: u64,
+    /// #623: of [`Self::lost`], what the kernel has recorded.
+    lost_reported: u64,
+    /// #623: monotonic ms of the last report of lost repeats tried, kept or not.
+    lost_tried_at_ms: Option<u64>,
 }
 
 impl AccessLedger {
@@ -113,6 +121,8 @@ impl AccessLedger {
             entries: Vec::new(),
             lost: 0,
             evicted: 0,
+            lost_reported: 0,
+            lost_tried_at_ms: None,
         }
     }
 
@@ -208,6 +218,27 @@ impl AccessLedger {
     /// Entries a full ledger gave up to make room.
     pub fn evicted(&self) -> u64 {
         self.evicted
+    }
+
+    /// #623: the lost repeats to report to the kernel at monotonic time `now_ms`: those not
+    /// yet reported, at most `u32::MAX` (the record's count), or `None` when there are none or
+    /// a report was tried less than [`REPEAT_REPORT_INTERVAL_MS`] ago, kept or not. So a
+    /// service reports its losses at most once per interval, with all gathered since.
+    pub fn lost_to_report(&self, now_ms: u64) -> Option<u64> {
+        let pending = self.lost.saturating_sub(self.lost_reported);
+        let due = self
+            .lost_tried_at_ms
+            .is_none_or(|at| now_ms.saturating_sub(at) >= REPEAT_REPORT_INTERVAL_MS);
+        (pending != 0 && due).then(|| pending.min(u64::from(u32::MAX)))
+    }
+
+    /// #623: a report of `count` lost repeats was tried at `now_ms`; `kept` says whether the
+    /// kernel recorded it. One it did not keep stays to be reported at the next interval.
+    pub fn lost_report_tried(&mut self, count: u64, now_ms: u64, kept: bool) {
+        self.lost_tried_at_ms = Some(now_ms);
+        if kept {
+            self.lost_reported = self.lost_reported.saturating_add(count).min(self.lost);
+        }
     }
 }
 
@@ -561,6 +592,10 @@ mod tests {
         counts: Vec<u64>,
         /// #561: the installs and removals reported.
         apps: Vec<AppChange>,
+        /// #623: the lost-repeats reports tried: the access they came with and the count.
+        lost: Vec<(u64, FileAccess, u64)>,
+        /// #623: whether the kernel keeps a lost-repeats report.
+        keeps_lost: bool,
         now_ms: u64,
     }
 
@@ -575,6 +610,8 @@ mod tests {
                 reported: Vec::new(),
                 counts: Vec::new(),
                 apps: Vec::new(),
+                lost: Vec::new(),
+                keeps_lost: true,
                 now_ms: 0,
             }
         }
@@ -602,6 +639,8 @@ mod tests {
             let reported = &mut self.reported;
             let counts = &mut self.counts;
             let apps = &mut self.apps;
+            let lost = &mut self.lost;
+            let keeps_lost = self.keeps_lost;
             serve_recorded(
                 &mut self.store,
                 &mut self.ledger,
@@ -614,6 +653,10 @@ mod tests {
                     counts.push(count);
                 },
                 |change| apps.push(*change),
+                |object, mode, count| {
+                    lost.push((object, mode, count));
+                    keeps_lost
+                },
             )
         }
 
@@ -1019,6 +1062,141 @@ mod tests {
         // `note` takes no store and no lookup: the bound is in its signature, and its only
         // loop is over the entries.
         let _: fn(&mut AccessLedger, u64, u64, u64, FileAccess, u64) -> Noted = AccessLedger::note;
+    }
+
+    /// Fills `ledger` with entries of objects no request names, each with `repeats` repeats it
+    /// has not reported, at time 0.
+    fn fill_with_unreported(ledger: &mut AccessLedger, repeats: u64) {
+        for n in 0..ACCESS_LEDGER_CAPACITY as u64 {
+            for _ in 0..=repeats {
+                ledger.note(SHELL, 0x8000_0000_0000_0000 + n, HOME, FileAccess::Read, 0);
+            }
+        }
+    }
+
+    /// #623: nothing lost, nothing to report; repeats given up unreported are reported once,
+    /// then not again within the interval; what is lost meanwhile is gathered into the next
+    /// report; a report the kernel did not keep stays to be reported at the next interval.
+    #[test]
+    fn lost_repeats_are_reported_at_most_once_per_interval_and_never_dropped() {
+        let mut ledger = AccessLedger::new();
+        let file = |n: u64| 0x9000_0000_0000_0000 + n;
+        assert_eq!(ledger.lost_to_report(0), None);
+        // Full of entries with nothing left to report: evicting loses nothing.
+        for n in 0..ACCESS_LEDGER_CAPACITY as u64 {
+            ledger.note(SHELL, file(n), HOME, FileAccess::Read, 0);
+        }
+        ledger.note(EDITOR, file(999), HOME, FileAccess::Read, 1);
+        assert_eq!((ledger.evicted(), ledger.lost()), (1, 0));
+        assert_eq!(
+            ledger.lost_to_report(1),
+            None,
+            "nothing lost, nothing reported"
+        );
+
+        let mut ledger = AccessLedger::new();
+        fill_with_unreported(&mut ledger, 2);
+        ledger.note(EDITOR, file(1), HOME, FileAccess::Read, 5);
+        assert_eq!(ledger.lost(), 2);
+        assert_eq!(ledger.lost_to_report(5), Some(2));
+        ledger.lost_report_tried(2, 5, true);
+        assert_eq!(ledger.lost_to_report(5), None, "reported");
+        // Two more evictions within the interval: gathered, not reported yet. (Each new entry
+        // is given a repeat first, so it is not the one with nothing to report that goes.)
+        ledger.note(EDITOR, file(1), HOME, FileAccess::Read, 6);
+        ledger.note(EDITOR, file(2), HOME, FileAccess::Read, 6);
+        ledger.note(EDITOR, file(2), HOME, FileAccess::Read, 7);
+        ledger.note(EDITOR, file(3), HOME, FileAccess::Read, 7);
+        assert_eq!(ledger.lost(), 6);
+        assert_eq!(
+            ledger.lost_to_report(5 + REPEAT_REPORT_INTERVAL_MS - 1),
+            None
+        );
+        let due = 5 + REPEAT_REPORT_INTERVAL_MS;
+        assert_eq!(ledger.lost_to_report(due), Some(4), "the count since");
+        // Not kept (refused, or the ring could not keep it): still pending, tried again at
+        // the next interval, not before.
+        ledger.lost_report_tried(4, due, false);
+        assert_eq!(ledger.lost_to_report(due + 1), None);
+        let again = due + REPEAT_REPORT_INTERVAL_MS;
+        assert_eq!(ledger.lost_to_report(again), Some(4));
+        ledger.lost_report_tried(4, again, true);
+        assert_eq!(ledger.lost_to_report(again * 2), None);
+    }
+
+    /// #623: one report carries at most `u32::MAX` (the record's count); the rest stays.
+    #[test]
+    fn a_lost_report_is_saturated_and_the_rest_stays() {
+        let mut ledger = AccessLedger::new();
+        ledger.lost = u64::from(u32::MAX) + 7;
+        assert_eq!(ledger.lost_to_report(0), Some(u64::from(u32::MAX)));
+        ledger.lost_report_tried(u64::from(u32::MAX), 0, true);
+        assert_eq!(ledger.lost_to_report(REPEAT_REPORT_INTERVAL_MS), Some(7));
+        ledger.lost_report_tried(u64::MAX, REPEAT_REPORT_INTERVAL_MS, true);
+        assert_eq!(ledger.lost_to_report(u64::MAX), None);
+    }
+
+    /// #623: through the service, a request whose first access evicts an entry with unreported
+    /// repeats brings one lost report with the right count, with that request's access; a
+    /// request that loses nothing brings none.
+    #[test]
+    fn an_eviction_with_unreported_repeats_is_reported_once_with_its_request() {
+        let mut h = Harness::new();
+        let file = h.create(SHELL, HOME, HOME, b"notes.txt");
+        assert_eq!(
+            h.status(SHELL, OBJECT_OP_WRITE, file, b"hello"),
+            OBJECT_STATUS_OK
+        );
+        assert!(h.lost.is_empty(), "nothing lost yet");
+        h.ledger = AccessLedger::new();
+        fill_with_unreported(&mut h.ledger, 3);
+        h.now_ms = 1;
+        assert_eq!(
+            h.status(EDITOR, OBJECT_OP_READ, file, &[]),
+            OBJECT_STATUS_OK
+        );
+        assert_eq!(h.lost, vec![(file, FileAccess::Read, 3)]);
+        // Its repeat loses nothing: no report.
+        assert_eq!(
+            h.status(EDITOR, OBJECT_OP_READ, file, &[]),
+            OBJECT_STATUS_OK
+        );
+        assert_eq!(h.lost.len(), 1);
+        // A second eviction within the interval waits; after it, one report with both.
+        assert_eq!(
+            h.status(EDITOR, OBJECT_OP_WRITE, file, b"again"),
+            OBJECT_STATUS_OK
+        );
+        assert_eq!(h.lost.len(), 1);
+        // #623 review M2: the pending count goes with the next eligible request once the
+        // interval has passed, though that request evicts nothing itself.
+        h.now_ms = 1 + REPEAT_REPORT_INTERVAL_MS;
+        let evicted = h.ledger.evicted();
+        assert_eq!(
+            h.status(EDITOR, OBJECT_OP_READ, file, &[]),
+            OBJECT_STATUS_OK
+        );
+        assert_eq!(h.ledger.evicted(), evicted, "this request lost nothing");
+        assert_eq!(h.lost.len(), 2);
+        assert_eq!(h.lost[1], (file, FileAccess::Read, 3));
+        assert_eq!(h.ledger.lost_to_report(u64::MAX), None, "all reported");
+        // A refused report stays pending and comes again an interval later.
+        h.keeps_lost = false;
+        h.ledger.lost = h.ledger.lost() + 5;
+        h.now_ms += REPEAT_REPORT_INTERVAL_MS;
+        assert_eq!(
+            h.status(EDITOR, OBJECT_OP_READ, file, &[]),
+            OBJECT_STATUS_OK
+        );
+        assert_eq!(h.lost.last().unwrap().2, 5);
+        h.keeps_lost = true;
+        h.now_ms += REPEAT_REPORT_INTERVAL_MS;
+        assert_eq!(
+            h.status(EDITOR, OBJECT_OP_READ, file, &[]),
+            OBJECT_STATUS_OK
+        );
+        assert_eq!(h.lost.last().unwrap().2, 5, "reported again");
+        assert_eq!(h.ledger.lost_to_report(u64::MAX), None);
     }
 
     /// #573, H1: Documents' Save writes a new file beside the one it saves and renames it over,

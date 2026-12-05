@@ -73,7 +73,7 @@ const SERIAL_LOG: &str = "system-apps/serial.log";
 /// load …`); a start that failed after its checks (`[SPWN] start failed`); and the shell's
 /// start refused because another is still pending (`refused=would-block`). Only the desktop
 /// shell starts programs in this lane, and one at a time.
-const FORBIDDEN: [&str; 13] = [
+const FORBIDDEN: [&str; 14] = [
     GIVE_UP_LINES[0],
     GIVE_UP_LINES[1],
     "[SHELL] launcher unavailable",
@@ -82,6 +82,7 @@ const FORBIDDEN: [&str; 13] = [
     "[SHELL] stop result=refused",
     "[ADT ] FAIL",
     "[ADT ] lost ",
+    " uncounted-files n=",
     NETWORK_ALLOWED,
     "[SPWN] queued start ",
     "[SPWN] package load ",
@@ -785,6 +786,14 @@ fn run_on(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #623: a repeats-lost record's drain line (the audit service's `UNCOUNTED_FILES`) fails
+    /// the lane, as a lost record does.
+    #[test]
+    fn uncounted_file_accesses_are_forbidden() {
+        let line = "[IPC ] console pid=7: [ADT ] #40 2 uncounted-files n=5 app=?";
+        assert!(FORBIDDEN.iter().any(|forbidden| line.contains(forbidden)));
+    }
 
     const DSH: u64 = 9;
     const APP: u64 = 14;
