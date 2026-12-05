@@ -4,7 +4,8 @@
 //! probe never returns.
 //!
 //! Its only authority is the directory and folder capabilities in the bootstrap page, the
-//! folder handle it opens, and the shared buffer it allocates.
+//! folder handle it opens, and the shared buffers it allocates (#656: a 4 KiB one for the v2
+//! check, then the stage's).
 
 #![no_std]
 #![no_main]
@@ -35,6 +36,7 @@ pub extern "C" fn _start() -> ! {
         lane_check(sys, STORAGE_PROBE_CHECK_STEP, step.code())
     };
     let result = clean_slate_storage_probe::check_folders(&mut sys, folder, note)
+        .and_then(|()| clean_slate_storage_probe::check_v2(&mut sys, folder, directory, note))
         .and_then(|()| clean_slate_storage_probe::run(&mut sys, directory, note));
     match result {
         Ok(stage) => lane_check(&mut sys, STORAGE_PROBE_CHECK_STAGE_DONE, stage.code()),
