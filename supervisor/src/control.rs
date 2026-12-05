@@ -38,6 +38,14 @@ pub trait LifecycleControl {
         Err(LifecycleControlError::Unsupported)
     }
 
+    /// #619: tells the kernel, once, that init's boot has settled. Only a `system-test-hooks`
+    /// kernel acts on it (its resource baseline waits for it); every other kernel refuses it and
+    /// nothing changes. Init does nothing differently whatever the answer. A transport without it
+    /// refuses.
+    fn report_boot_settled(&mut self) -> Result<(), LifecycleControlError> {
+        Err(LifecycleControlError::Unsupported)
+    }
+
     /// Poll or dequeue the next lifecycle event for `service`, if any.
     fn poll_event(
         &mut self,
