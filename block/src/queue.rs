@@ -7,7 +7,7 @@
 //! completion the queue owns the buffer, so the type system stops a caller
 //! from reading or writing memory the device may still be using:
 //!
-//! ```compile_fail
+//! ```compile_fail,E0382
 //! use clean_slate_block::queue::{BlockQueue, BlockRequest, SyncBlockQueue};
 //! # use clean_slate_block::{BlockDevice, BlockDeviceId, BlockGeometry, BlockIoError};
 //! # struct D;
@@ -34,8 +34,9 @@ use crate::{BlockDevice, BlockGeometry, BlockIoError, BlockTransportError};
 /// Identity of one submitted request, issued by the queue at submit.
 ///
 /// IDs strictly increase in submission order within one queue instance and
-/// are not reused before 2^64 submissions. A caller never picks one; `new` is
-/// public only so queue implementations in other crates can issue them.
+/// are never reused: once they run out, `submit` answers
+/// [`SubmitError::IdsExhausted`]. A caller never picks one; `new` is public
+/// only so queue implementations in other crates can issue them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct RequestId(u64);
 
@@ -49,7 +50,8 @@ impl RequestId {
     }
 }
 
-/// One request. Reads and writes move their buffer into the queue.
+/// One request. Reads and writes move their buffer into the queue; its
+/// `as_ref().len()` must equal `blocks` times the logical block size.
 #[derive(Debug, PartialEq, Eq)]
 pub enum BlockRequest<B> {
     Read {
@@ -100,19 +102,23 @@ pub enum Outcome {
     /// completed before it durable.
     Completed,
     /// The device reported an error. A failed write leaves its range
-    /// unknown; a failed flush adds no durability.
+    /// unknown. A failed flush guarantees nothing: some, all or none of the
+    /// earlier completed writes may be durable.
     Failed(BlockIoError),
     /// The device did not finish within the implementation's deadline. The
-    /// implementation reset the device to take the buffer back, so every
-    /// other request outstanding at that moment ends [`Outcome::Reset`]. A
-    /// timed-out write leaves its range unknown.
+    /// implementation reset the device to take the buffer back; every other
+    /// request already given to the device ends [`Outcome::Reset`] and every
+    /// request not yet given to it ends [`Outcome::Cancelled`]. A timed-out
+    /// write leaves its range unknown; a timed-out flush guarantees nothing,
+    /// like a failed one.
     TimedOut,
-    /// A device reset, asked for by [`BlockQueue::reset`] or by the device,
-    /// ended the request. Its effect is unknown: a write may or may not have
-    /// reached the medium.
+    /// The request had been given to the device when a device reset, asked
+    /// for by [`BlockQueue::reset`] or by the device, ended it. Its effect is
+    /// unknown: a write may or may not have reached the medium.
     Reset,
-    /// The request never started and had no effect: the caller cancelled it,
-    /// or a flush submitted before it did not complete.
+    /// The request was never given to the device and had no effect: the
+    /// caller cancelled it, a flush before it did not complete, or a timeout
+    /// or reset ended the queue's work before it started.
     Cancelled,
 }
 
@@ -132,6 +138,9 @@ pub enum SubmitError {
     QueueFull,
     /// The request failed the geometry checks of [`BlockGeometry`].
     Invalid(BlockIoError),
+    /// The queue has issued every [`RequestId`] it can; it accepts nothing
+    /// more.
+    IdsExhausted,
 }
 
 /// A request the queue did not accept, handed back whole with its buffer.
@@ -161,7 +170,9 @@ pub enum CancelOutcome {
 /// - **Bounded.** At most [`capacity`](Self::capacity) requests are
 ///   outstanding, counted from submit until their completion is taken. A
 ///   submit past that is rejected with [`SubmitError::QueueFull`]; nothing
-///   grows. A full queue is checked before the request's geometry.
+///   grows. A full queue is checked before the request's geometry. A read
+///   or write buffer's `as_ref().len()` must equal `blocks` times the
+///   logical block size, or the request is [`SubmitError::Invalid`].
 /// - **Buffer ownership.** An accepted request's buffer belongs to the queue
 ///   until its terminal completion is taken, whatever the outcome; a rejected
 ///   request returns it at once. An implementation that lets hardware reach a
@@ -177,25 +188,36 @@ pub enum CancelOutcome {
 /// - **Flush fence.** A flush starts only after every request submitted
 ///   before it is terminal, and no request submitted after it starts until
 ///   the flush is terminal. A completed flush makes durable every write that
-///   completed before it. If a flush ends any other way, or is cancelled,
-///   every request submitted after it that has not started ends
-///   [`Outcome::Cancelled`], so nothing written past a failed fence can reach
-///   the medium ahead of the writes it was meant to cover. There is no FUA and
-///   no write-through: a completed write alone is never durable.
+///   completed before it. A flush that ends any other way guarantees
+///   nothing: some, all or none of the earlier completed writes may be
+///   durable. If a flush ends any way but [`Outcome::Completed`], including
+///   by cancellation, every later request still waiting when it becomes
+///   terminal ends [`Outcome::Cancelled`], so nothing written past a failed
+///   fence can reach the medium ahead of the writes it was meant to cover.
+///   Requests submitted after the flush became terminal are not fenced by
+///   it. There is no FUA and no write-through: a completed write alone is
+///   never durable.
 /// - **Cancellation.** [`cancel`](Self::cancel) ends a request that has not
-///   started with [`Outcome::Cancelled`] and no effect; a started request
-///   runs to its own outcome. [`reset`](Self::reset) is the only way to
-///   abandon started requests.
-/// - **Timeout and reset.** A device that misses its deadline ends that
-///   request [`Outcome::TimedOut`] and every other outstanding one
-///   [`Outcome::Reset`]; [`reset`](Self::reset) ends every non-terminal
-///   request [`Outcome::Reset`]. The queue accepts new requests afterwards.
+///   been given to the device with [`Outcome::Cancelled`] and no effect; a
+///   started request runs to its own outcome. [`reset`](Self::reset) is the
+///   only way to abandon started requests.
+/// - **Timeout and reset.** One rule covers both: a request already given to
+///   the device ends [`Outcome::Reset`] (effect unknown) and a request not
+///   yet given to it ends [`Outcome::Cancelled`] (no effect). A device that
+///   misses its deadline ends that request [`Outcome::TimedOut`] and every
+///   other non-terminal one by that rule; [`reset`](Self::reset) ends every
+///   non-terminal request by that rule. The queue accepts new requests
+///   afterwards.
 /// - **Waiting.** [`take_completion`](Self::take_completion) never blocks.
 ///   A queue driven by device interrupts returns `None` while requests are in
 ///   flight, and the caller then waits on the device's completion
 ///   notification instead of spinning. The synchronous adapter does the
 ///   device work inside `take_completion` and never returns `None` while a
 ///   request is outstanding.
+/// - **Left to the implementation.** How a consumer obtains a `Buffer`, how
+///   deadlines are driven and how the completion notification is obtained
+///   belong to the concrete queue (the virtio-blk queue of #539), not to
+///   this trait.
 pub trait BlockQueue {
     /// The buffer a request owns. A `Copy` buffer such as an array is copied
     /// into the request, so the caller only keeps an unrelated copy; a buffer
@@ -232,16 +254,24 @@ struct Slot<B> {
 ///
 /// The device runs one request at a time (device depth 1), strictly in
 /// submission order, inside [`take_completion`](BlockQueue::take_completion).
-/// No request is ever started when `cancel` is called, so `cancel` never
-/// answers [`CancelOutcome::Started`]. A device error
+/// No request is ever started when `cancel` or `reset` is called, so
+/// `cancel` never answers [`CancelOutcome::Started`] and `reset` ends every
+/// waiting request [`Outcome::Cancelled`]. A device error
 /// `Transport(Timeout)` ends the request `TimedOut` and
-/// `Transport(ResetRequired)` ends it `Reset`; either ends every other
-/// outstanding request `Reset`. Other errors end it `Failed`.
+/// `Transport(ResetRequired)` ends it `Reset`; other errors end it `Failed`.
+/// After `TimedOut`, `Reset`, or a flush that did not complete, every waiting
+/// request ends `Cancelled`, since none of them had started.
+///
+/// [`reset`](BlockQueue::reset) only abandons queued requests. Recovering the
+/// device, including the reset a `TimedOut` implies, belongs to the
+/// underlying [`BlockDevice`]; this adapter never touches the device outside
+/// a request.
 #[derive(Debug)]
 pub struct SyncBlockQueue<D, B, const N: usize> {
     device: D,
     slots: [Option<Slot<B>>; N],
-    next_id: u64,
+    /// The next ID to issue; `None` once they have run out.
+    next_id: Option<u64>,
 }
 
 impl<D, B, const N: usize> SyncBlockQueue<D, B, N>
@@ -254,7 +284,7 @@ where
         Self {
             device,
             slots: core::array::from_fn(|_| None),
-            next_id: 1,
+            next_id: Some(1),
         }
     }
 
@@ -291,14 +321,13 @@ where
         }
     }
 
-    /// Index of the slot with the lowest ID matching `pick`.
-    fn oldest(&self, pick: impl Fn(&Slot<B>) -> bool) -> Option<usize> {
+    /// Removes the slot with the lowest ID matching `pick`.
+    fn take_oldest(&mut self, pick: impl Fn(&Slot<B>) -> bool) -> Option<Slot<B>> {
         self.slots
-            .iter()
-            .enumerate()
-            .filter_map(|(index, slot)| slot.as_ref().filter(|s| pick(s)).map(|s| (index, s.id)))
-            .min_by_key(|(_, id)| *id)
-            .map(|(index, _)| index)
+            .iter_mut()
+            .filter(|slot| slot.as_ref().is_some_and(&pick))
+            .min_by_key(|slot| slot.as_ref().map(|s| s.id))
+            .and_then(Option::take)
     }
 
     /// Ends every request that has not started, and is newer than `after`,
@@ -311,10 +340,8 @@ where
         }
     }
 
-    fn run(&mut self, index: usize) {
-        let Some(slot) = self.slots[index].as_mut() else {
-            return;
-        };
+    /// Runs a request taken out of its slot and returns its outcome.
+    fn run(&mut self, slot: &mut Slot<B>) -> Outcome {
         let result = match &mut slot.request {
             BlockRequest::Read {
                 lba,
@@ -334,16 +361,15 @@ where
             Err(BlockIoError::Transport(BlockTransportError::ResetRequired)) => Outcome::Reset,
             Err(error) => Outcome::Failed(error),
         };
-        slot.outcome = Some(outcome);
-        let id = slot.id;
-        let is_flush = slot.request.kind() == RequestKind::Flush;
 
-        // Requests run in ID order, so every request still waiting is newer.
-        if matches!(outcome, Outcome::TimedOut | Outcome::Reset) {
-            self.end_waiting(id, Outcome::Reset);
-        } else if is_flush && outcome != Outcome::Completed {
-            self.end_waiting(id, Outcome::Cancelled);
+        // Requests run in ID order, so every request still waiting is newer
+        // and has not started.
+        let failed_fence =
+            slot.request.kind() == RequestKind::Flush && outcome != Outcome::Completed;
+        if failed_fence || matches!(outcome, Outcome::TimedOut | Outcome::Reset) {
+            self.end_waiting(slot.id, Outcome::Cancelled);
         }
+        outcome
     }
 }
 
@@ -379,8 +405,14 @@ where
                 request,
             });
         }
-        let id = RequestId(self.next_id);
-        self.next_id = self.next_id.wrapping_add(1);
+        let Some(raw) = self.next_id else {
+            return Err(Rejected {
+                error: SubmitError::IdsExhausted,
+                request,
+            });
+        };
+        let id = RequestId(raw);
+        self.next_id = raw.checked_add(1);
         self.slots[free] = Some(Slot {
             id,
             request,
@@ -404,26 +436,24 @@ where
     }
 
     fn take_completion(&mut self) -> Option<Completion<B>> {
-        let index = match self.oldest(|slot| slot.outcome.is_some()) {
-            Some(index) => index,
-            None => {
-                let index = self.oldest(|slot| slot.outcome.is_none())?;
-                self.run(index);
-                index
-            }
+        let mut slot = self
+            .take_oldest(|slot| slot.outcome.is_some())
+            .or_else(|| self.take_oldest(|_| true))?;
+        let outcome = match slot.outcome {
+            Some(outcome) => outcome,
+            None => self.run(&mut slot),
         };
-        let slot = self.slots[index].take()?;
         Some(Completion {
             id: slot.id,
             kind: slot.request.kind(),
-            outcome: slot.outcome?,
+            outcome,
             buffer: slot.request.into_buffer(),
         })
     }
 
     fn reset(&mut self) {
         for slot in self.slots.iter_mut().flatten() {
-            slot.outcome.get_or_insert(Outcome::Reset);
+            slot.outcome.get_or_insert(Outcome::Cancelled);
         }
     }
 }
@@ -500,6 +530,9 @@ mod tests {
 
     #[test]
     fn requests_complete_in_submission_order_with_increasing_ids() {
+        // The overlapping writes and read on LBA 3 check this adapter's
+        // strict FIFO order. They are not a pattern for callers: the
+        // contract lets requests between flushes run in any order.
         let mut queue = fake_queue::<4>();
 
         let first = submit(&mut queue, write(3, 0x11));
@@ -612,7 +645,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_flush_cancels_every_later_request_and_adds_no_durability() {
+    fn a_failed_flush_cancels_every_later_request_and_guarantees_nothing() {
         let mut queue = fault_queue::<4>();
         arm(
             &queue,
@@ -644,6 +677,9 @@ mod tests {
         );
 
         assert_eq!(queue.device().controller().write_count(), 1);
+        // This fault device persists nothing on a rejected flush. That is its
+        // behaviour, not the contract: after a failed flush some, all or none
+        // of the earlier completed writes may be durable.
         assert!(queue.device().durable_bytes().iter().all(|byte| *byte == 0));
     }
 
@@ -663,12 +699,14 @@ mod tests {
         assert_eq!(take(&mut queue).outcome, device_fault);
         assert_eq!(take(&mut queue).outcome, Outcome::Cancelled);
 
+        // As above, an empty durable image is this fault device's behaviour on
+        // power loss before any flush, not a guarantee of the contract.
         let rebooted = queue.device().rebooted_from_durable().unwrap();
         assert!(rebooted.durable_bytes().iter().all(|byte| *byte == 0));
     }
 
     #[test]
-    fn a_timeout_ends_the_request_timed_out_and_every_other_reset() {
+    fn a_timeout_ends_the_request_timed_out_and_cancels_every_waiting_one() {
         let mut queue = fault_queue::<4>();
         arm(
             &queue,
@@ -688,11 +726,14 @@ mod tests {
         let completion = take(&mut queue);
         assert_eq!(
             (completion.id, completion.outcome),
-            (behind, Outcome::Reset)
+            (behind, Outcome::Cancelled)
         );
         assert_eq!(completion.buffer, Some(vec![0xd1; BLOCK]));
         let completion = take(&mut queue);
-        assert_eq!((completion.id, completion.outcome), (fence, Outcome::Reset));
+        assert_eq!(
+            (completion.id, completion.outcome),
+            (fence, Outcome::Cancelled)
+        );
         assert_eq!(queue.device().controller().write_count(), 1);
         assert_eq!(queue.device().controller().flush_count(), 0);
 
@@ -702,7 +743,7 @@ mod tests {
     }
 
     #[test]
-    fn a_device_reset_ends_the_request_and_every_other_reset() {
+    fn a_device_reset_ends_the_request_reset_and_cancels_every_waiting_one() {
         let mut queue = fault_queue::<4>();
         arm(
             &queue,
@@ -716,9 +757,72 @@ mod tests {
         let completion = take(&mut queue);
         assert_eq!(
             (completion.id, completion.outcome),
-            (behind, Outcome::Reset)
+            (behind, Outcome::Cancelled)
         );
         assert_eq!(queue.device().controller().write_count(), 0);
+    }
+
+    #[test]
+    fn a_reset_required_write_mid_batch_cancels_the_rest() {
+        let mut queue = fault_queue::<4>();
+        arm(
+            &queue,
+            FaultTrigger::AfterWrite(2),
+            FaultAction::IoError(BlockIoError::Transport(BlockTransportError::ResetRequired)),
+        );
+        let first = submit(&mut queue, write(0, 0xe1));
+        let second = submit(&mut queue, write(1, 0xe2));
+        let fence = submit(&mut queue, BlockRequest::Flush);
+        let third = submit(&mut queue, write(2, 0xe3));
+
+        let outcomes: Vec<_> = (0..4)
+            .map(|_| {
+                let completion = take(&mut queue);
+                (completion.id, completion.outcome)
+            })
+            .collect();
+        assert_eq!(
+            outcomes,
+            [
+                (first, Outcome::Completed),
+                (second, Outcome::Reset),
+                (fence, Outcome::Cancelled),
+                (third, Outcome::Cancelled),
+            ]
+        );
+        assert_eq!(queue.device().controller().write_count(), 2);
+        assert_eq!(queue.device().controller().flush_count(), 0);
+    }
+
+    #[test]
+    fn a_timed_out_flush_cancels_every_later_request() {
+        let mut queue = fault_queue::<4>();
+        arm(
+            &queue,
+            FaultTrigger::AfterFlush(1),
+            FaultAction::IoError(BlockIoError::Transport(BlockTransportError::Timeout)),
+        );
+        let before = submit(&mut queue, write(0, 0xf0));
+        let fence = submit(&mut queue, BlockRequest::Flush);
+        let selector = submit(&mut queue, write(1, 0xf1));
+        let reader = submit(&mut queue, read(1));
+
+        let outcomes: Vec<_> = (0..4)
+            .map(|_| {
+                let completion = take(&mut queue);
+                (completion.id, completion.outcome)
+            })
+            .collect();
+        assert_eq!(
+            outcomes,
+            [
+                (before, Outcome::Completed),
+                (fence, Outcome::TimedOut),
+                (selector, Outcome::Cancelled),
+                (reader, Outcome::Cancelled),
+            ]
+        );
+        assert_eq!(queue.device().controller().write_count(), 1);
     }
 
     #[test]
@@ -736,7 +840,7 @@ mod tests {
         let completion = take(&mut queue);
         assert_eq!(
             (completion.id, completion.outcome),
-            (waiting, Outcome::Reset)
+            (waiting, Outcome::Cancelled)
         );
         let completion = take(&mut queue);
         assert_eq!(
@@ -803,6 +907,99 @@ mod tests {
         );
         assert_eq!(queue.device().controller().flush_count(), 0);
         assert_eq!(queue.device().controller().write_count(), 1);
+    }
+
+    #[test]
+    fn a_request_submitted_after_a_cancelled_flush_is_not_fenced_by_it() {
+        let mut queue = fault_queue::<4>();
+        let first = submit(&mut queue, write(0, 0x30));
+        let fence = submit(&mut queue, BlockRequest::Flush);
+        assert_eq!(queue.cancel(fence), CancelOutcome::Cancelled);
+        let second = submit(&mut queue, write(1, 0x31));
+
+        let outcomes: Vec<_> = (0..3)
+            .map(|_| {
+                let completion = take(&mut queue);
+                (completion.id, completion.outcome)
+            })
+            .collect();
+        assert_eq!(
+            outcomes,
+            [
+                (fence, Outcome::Cancelled),
+                (first, Outcome::Completed),
+                (second, Outcome::Completed),
+            ]
+        );
+        assert_eq!(queue.device().controller().write_count(), 2);
+        assert_eq!(queue.device().controller().flush_count(), 0);
+    }
+
+    #[test]
+    fn reset_cancels_a_waiting_flush_and_everything_behind_it() {
+        let mut queue = fault_queue::<4>();
+        let before = submit(&mut queue, write(0, 0x40));
+        let fence = submit(&mut queue, BlockRequest::Flush);
+        let after = submit(&mut queue, write(1, 0x41));
+
+        queue.reset();
+
+        for id in [before, fence, after] {
+            let completion = take(&mut queue);
+            assert_eq!(
+                (completion.id, completion.outcome),
+                (id, Outcome::Cancelled)
+            );
+        }
+        assert_eq!(queue.device().controller().write_count(), 0);
+        assert_eq!(queue.device().controller().flush_count(), 0);
+    }
+
+    #[test]
+    fn a_full_queue_is_reported_before_an_invalid_request() {
+        let mut queue = fake_queue::<1>();
+        submit(&mut queue, read(0));
+        let invalid = BlockRequest::Read {
+            lba: 99,
+            blocks: 1,
+            buffer: vec![5; BLOCK],
+        };
+
+        let rejected = queue.submit(invalid).unwrap_err();
+
+        assert_eq!(rejected.error, SubmitError::QueueFull);
+        assert_eq!(rejected.request.into_buffer(), Some(vec![5; BLOCK]));
+    }
+
+    #[test]
+    fn a_write_to_read_only_geometry_is_rejected_with_its_buffer() {
+        let geometry = BlockGeometry::new(BlockDeviceId::new(22), 512, 8, 4, true).unwrap();
+        let mut queue: SyncBlockQueue<_, Vec<u8>, 2> =
+            SyncBlockQueue::new(FakeBlockDevice::new(geometry).unwrap());
+
+        let rejected = queue.submit(write(0, 0x50)).unwrap_err();
+
+        assert_eq!(
+            rejected.error,
+            SubmitError::Invalid(BlockIoError::Unsupported(
+                crate::BlockUnsupportedError::WriteProtected
+            ))
+        );
+        assert_eq!(rejected.request.into_buffer(), Some(vec![0x50; BLOCK]));
+        assert_eq!(queue.outstanding(), 0);
+    }
+
+    #[test]
+    fn running_out_of_ids_rejects_instead_of_reusing_one() {
+        let mut queue = fake_queue::<2>();
+        queue.next_id = Some(u64::MAX);
+
+        assert_eq!(submit(&mut queue, read(0)), RequestId::new(u64::MAX));
+        let rejected = queue.submit(read(1)).unwrap_err();
+
+        assert_eq!(rejected.error, SubmitError::IdsExhausted);
+        assert_eq!(rejected.request, read(1));
+        assert_eq!(take(&mut queue).outcome, Outcome::Completed);
     }
 
     /// A buffer that counts its drops, so a test sees whether the queue ever
