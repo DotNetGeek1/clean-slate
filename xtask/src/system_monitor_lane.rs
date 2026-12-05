@@ -30,8 +30,8 @@ use crate::system_desktop::{whole_line, GIVE_UP_LINES, SETTLED_TERMINAL_DESKTOP}
 use crate::system_desktop_faults::Session;
 use crate::system_shell::lines;
 use crate::system_terminal_lane::{
-    check_audit, config, launched_pid, launched_window, wait_boot_windows, Lane,
-    DESKTOP_BOOT_WINDOWS, HOOKS_FEATURE, START,
+    check_audit, config, launched_pid, launched_window, wait_boot_windows, Lane, HOOKS_FEATURE,
+    START,
 };
 use crate::{workspace_root, XtaskError};
 
@@ -173,10 +173,10 @@ fn check_gone(segment: &str, monitor: u64, probe: u64) -> Result<(), String> {
 }
 
 /// The window of the monitor `pid`, the first app the lane starts (in `test-system-ledger`
-/// too): the first created after its launch above the desktop's boot windows, which the lane
-/// waited for before the rail click.
+/// too): the one the compositor names by that pid after its launch, not a boot window that
+/// maps late.
 pub(crate) fn monitor_window(segment: &str, pid: u64) -> Result<Point, String> {
-    launched_window(segment, MONITOR, pid, DESKTOP_BOOT_WINDOWS)
+    launched_window(segment, MONITOR, pid)
         .ok_or_else(|| format!("no [WIN ] created line of the monitor pid={pid}"))
 }
 
@@ -334,19 +334,22 @@ mod tests {
         assert!(check_opened(&no_click).is_err());
     }
 
-    /// #604: the playground's boot window mapping after the monitor's launch (`windows=2`) is
-    /// not the monitor's; the monitor's is the first above the boot windows.
+    /// #604, #613: the playground's boot window mapping after the monitor's launch is not the
+    /// monitor's; the monitor's is the one the compositor names by its pid.
     #[test]
     fn a_boot_window_that_maps_late_is_not_taken_for_the_monitor() {
         let compositor = |line: &str| format!("[IPC ] console pid=4: [WIN ] {line}\n");
         let early = format!(
             "{}{}{}",
-            compositor("created x=121 y=65 windows=1"),
+            compositor("created x=121 y=65 windows=1 pid=7"),
             opened(),
-            compositor("created x=153 y=97 windows=2"),
+            compositor("created x=153 y=97 windows=2 pid=13"),
         );
         assert!(monitor_window(&early, MON).is_err());
-        let segment = format!("{early}{}", compositor("created x=185 y=129 windows=3"));
+        let segment = format!(
+            "{early}{}",
+            compositor(&format!("created x=185 y=129 windows=3 pid={MON}"))
+        );
         assert_eq!(monitor_window(&segment, MON), Ok(Point { x: 185, y: 129 }));
         assert!(monitor_window(&segment, MON + 1).is_err());
     }
