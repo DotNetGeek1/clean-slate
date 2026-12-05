@@ -22,6 +22,13 @@ clean-slate-block = { path = "../block", features = ["alloc"] }
 clean-slate-capability = { path = "../capability" }
 clean-slate-native-abi = { path = "../native-abi" }
 clean-slate-service-fixtures = { path = "../service-fixtures" }
+# SlateFS extent encryption (#536, `src/slatefs/crypto.rs`): reviewed RustCrypto crates only.
+chacha20poly1305 = { version = "=0.10.1", default-features = false }
+# Not used directly: turns on the zeroize-on-drop of the Poly1305 state inside the AEAD.
+poly1305 = { version = "=0.8.0", default-features = false, features = ["zeroize"] }
+hkdf = { version = "=0.12.4", default-features = false }
+sha2 = { version = "=0.10.9", default-features = false, features = ["force-soft"] }
+zeroize = { version = "=1.9.0", default-features = false }
 
 [dev-dependencies]
 # #532: crash tests run on the sector-level fault device.

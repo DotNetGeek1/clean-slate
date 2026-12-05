@@ -258,6 +258,14 @@ FS1b clarifications, 2026-12-05 (format choices the text left open, fixed by the
 3. Tree 1's owner is a nonzero dataset ID; trees 2–5 have owner 0.
 4. A null PageRef is allowed only as the head of an empty deferred-free list and as a list node's `next` terminator.
 
+FS2 extent encryption clarifications, 2026-12-05 (byte layouts section 5 left open, fixed by the #536 module `store/src/slatefs/crypto.rs` and pinned by golden vectors in `store/tests/slatefs_crypto.rs`). Integers little-endian; each label is a u8 length then ASCII; other fields fixed width.
+
+1. Data AAD: `"SlateFS1 extent data"`, volume UUID, dataset ID, extent ID, logical object ID, logical page index (69 bytes).
+2. Wrap AAD: `"SlateFS1 extent key wrap"`, volume UUID, dataset ID, extent ID (57 bytes).
+3. Wrapping key: HKDF-SHA256 with no salt, the 32-byte volume secret for the epoch as input keying material, 32 bytes of output, info `"SlateFS1 dataset wrapping key"`, volume UUID, dataset ID (the dataset identity is the volume UUID with the dataset ID).
+4. Key record value (118 bytes): schema version 1, algorithm 1 (XChaCha20-Poly1305 with an HKDF-SHA256 wrapping key, the only v1 algorithm), key epoch u32, wrap nonce, wrapped key then its tag, data nonce, data tag. Decoding refuses any other length, version or algorithm.
+5. A failed, short or all-zero entropy draw is an error; no nonce or key falls back to a fixed value.
+
 ## References
 
 - [Original vision](SLATEFS.md) and [review baseline #528](https://github.com/DotNetGeek1/clean-slate/pull/528).

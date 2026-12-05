@@ -27,11 +27,13 @@
 //!
 //! The engine does not depend on `native-abi` (section 7 of the specification): nothing
 //! under `slatefs/` names it, and it uses only `alloc`, `clean-slate-block` and this
-//! crate's CRC-32C. `store/tests/slatefs_tree.rs` checks that by reading these sources.
+//! crate's CRC-32C, plus the RustCrypto AEAD and HKDF crates in [`crypto`] (extent
+//! encryption, #536). `store/tests/slatefs_tree.rs` checks that by reading these sources.
 
 #![forbid(unsafe_code)]
 
 mod codec;
+pub mod crypto;
 mod geometry;
 mod node;
 mod selector;
