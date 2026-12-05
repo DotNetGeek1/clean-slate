@@ -19,8 +19,8 @@ use clean_slate_store::slatefs::{
     decode_node, encode_deferred_list, encode_node, free_range_key, free_range_value,
     free_tree_identity, genesis_free_root, read_deferred_list, read_free_tree, scrub,
     AllocatorState, BTree, ChildEntry, CommitPlan, Corruption, FreeRange, NodeBody,
-    NodeExpectation, PageAllocator, PageIo, PageRanges, PageRef, PageStore, Record, ScrubReport,
-    SlateError, SpaceTransaction, StagedStore, TreeId, TreeIdentity, VolumeRoots,
+    NodeExpectation, PageAllocator, PageIo, PageRanges, PageRef, PageStore, PlannerFault, Record,
+    ScrubReport, SlateError, SpaceTransaction, StagedStore, TreeId, TreeIdentity, VolumeRoots,
     DEFERRED_RANGES_PER_NODE, EMERGENCY_HEADROOM_PAGES, INITIAL_POOL_PAGES, MAX_METADATA_PAGES,
     MAX_PAYLOAD_PAGES, PAGE_SIZE,
 };
@@ -378,7 +378,7 @@ impl Volume {
             &directory_key(DATASET),
             &directory_value(data.root()),
         )?;
-        let plan = tx.plan(&mut staged)?;
+        let plan = tx.plan(staged)?;
 
         // The generation rule, from R(N) as read above: nothing it holds is reused in N + 1,
         // all of it is free in F(N + 1), and R(N)'s own nodes retire into R(N + 1).
@@ -401,10 +401,10 @@ impl Volume {
 
         // Every page this generation holds is staged (every payload page here is written),
         // and nothing else is.
-        let written = staged.publish()?;
+        let written = plan.publish(&mut self.device)?;
         assert_eq!(written as u64, plan.allocated.pages());
         self.history.push_back(Generation {
-            state: plan.state,
+            state: plan.state.clone(),
             directory: directory.root(),
             security: security.root(),
             data: Some(data.root()),
@@ -1112,7 +1112,7 @@ fn negative_control_reusing_released_pages_a_generation_early_damages_the_older_
         .collect();
     volume.commit(&deletes).unwrap();
     volume.check();
-    let honest = volume.current().state;
+    let honest = volume.current().state.clone();
     let free = read_free_tree(&mut volume.device, honest.free_root(), pages).unwrap();
     let released = read_deferred_list(
         &mut volume.device,
@@ -1167,10 +1167,20 @@ fn negative_control_reusing_released_pages_a_generation_early_damages_the_older_
     volume.history = saved;
     volume.history.back_mut().unwrap().state = broken;
     volume.commit(&writes).unwrap();
-    let damage = verify_generation(&mut volume.device, &a);
+    // A's payload pages, released in R(B), now hold generation C's payload.
+    let overwritten = a
+        .extents
+        .values()
+        .filter(|(page, stamp)| volume.device.read(*page) != payload(*stamp, *page))
+        .count();
     assert!(
-        damage.is_err(),
-        "without the generation rule the older root should have been overwritten"
+        overwritten > 0,
+        "without the generation rule A's payload pages should have been overwritten"
+    );
+    let damage = verify_generation(&mut volume.device, &a).unwrap_err();
+    assert!(
+        damage.contains("was overwritten") || damage.contains("data"),
+        "{damage}"
     );
 }
 
@@ -1193,21 +1203,72 @@ fn pages_released_in_their_own_transaction_go_straight_back_to_the_free_tree() {
         .unwrap();
     volume.check();
 
-    // The same by hand, where the page is known.
-    let state = volume.current().state;
+    // By hand, where the pages are known: twenty pages taken and released again. The pool
+    // takes its sixteen from them first (they are valid pages of F(N)); the other four were
+    // never reachable from any root and are free again in F(N + 1), neither retired nor
+    // written.
+    let state = volume.current().state.clone();
     let mut staged = StagedStore::new(&mut volume.device);
     let mut tx = SpaceTransaction::begin(&mut staged, &state).unwrap();
-    let page = tx.allocate_payload_page().unwrap();
-    staged.write_page(page, &payload(1, page)).unwrap();
-    tx.free_payload_page(page).unwrap();
-    assert_eq!(tx.counters().unwrap().transient, 1);
-    let plan = tx.plan(&mut staged).unwrap();
-    assert!(!staged.is_staged(page));
-    staged.publish().unwrap();
-    assert!(!plan.allocated.contains(page) && !plan.retired.contains(page));
+    let mut released = PageRanges::new();
+    let pages: Vec<u64> = (0..20)
+        .map(|_| tx.allocate_payload_page().unwrap())
+        .collect();
+    for page in &pages {
+        staged.write_page(*page, &payload(1, *page)).unwrap();
+        tx.free_payload_page(*page).unwrap();
+        released.insert(*page, 1).unwrap();
+    }
+    assert_eq!(tx.counters().unwrap().transient, 20);
+    let plan = tx.plan(staged).unwrap();
+    assert_subset(&plan.pool, &released);
+    let leftover: Vec<u64> = released
+        .iter_pages()
+        .filter(|page| !plan.pool.contains(*page))
+        .collect();
+    assert_eq!(leftover.len(), 4);
+    plan.publish(&mut volume.device).unwrap();
     let free = read_free_tree(&mut volume.device, plan.state.free_root(), 1024).unwrap();
-    assert!(free.ranges.contains(page));
-    assert_ne!(volume.device.read(page), payload(1, page));
+    for page in leftover {
+        assert!(plan.staged_pages().all(|staged| staged != page));
+        assert!(!plan.allocated.contains(page) && !plan.retired.contains(page));
+        assert!(free.ranges.contains(page));
+        assert_ne!(volume.device.read(page), payload(1, page));
+    }
+}
+
+#[test]
+fn many_pages_released_in_one_transaction_do_not_exhaust_the_read_ahead() {
+    // 240 metadata nodes created and dropped again, then a pool that must grow to 128: the
+    // pool draws on the released pages and reads further into F(N) as needed, so a volume
+    // with thousands of free pages never reports NoSpace.
+    let (mut device, state, _, _, _) = fragmented();
+    let mut staged = StagedStore::new(&mut device);
+    let mut tx = SpaceTransaction::begin(&mut staged, &state).unwrap();
+    let mut created = Vec::new();
+    for _ in 0..MAX_METADATA_PAGES - INITIAL_POOL_PAGES {
+        let page = tx.allocate_page().unwrap();
+        staged.write_page(page, &vec![0x5A; PAGE_SIZE]).unwrap();
+        created.push(PageRef {
+            page,
+            generation: tx.generation(),
+            checksum: 0,
+        });
+    }
+    tx.retire_pages(&created).unwrap();
+    for _ in 0..MAX_PAYLOAD_PAGES {
+        let page = tx.allocate_payload_page().unwrap();
+        staged.write_page(page, &vec![0xA5; PAGE_SIZE]).unwrap();
+    }
+    let counters = tx.counters().unwrap();
+    assert_eq!(counters.taken, MAX_METADATA_PAGES - INITIAL_POOL_PAGES);
+    let plan = tx.plan(staged).unwrap();
+    assert_eq!(plan.attempts, 4);
+    assert_eq!(plan.pool.pages(), 128);
+    assert_eq!(
+        plan.allocated.pages(),
+        MAX_PAYLOAD_PAGES + plan.free_tree_pages.pages() + plan.list_pages.pages()
+    );
 }
 
 #[test]
@@ -1220,7 +1281,7 @@ fn transactions_refuse_to_release_pages_they_may_not() {
         }])
         .unwrap();
     let live = volume.current().extents[&(1, 0)].0;
-    let state = volume.current().state;
+    let state = volume.current().state.clone();
     let lowest_free = read_free_tree(&mut volume.device, state.free_root(), 1024)
         .unwrap()
         .ranges
@@ -1267,23 +1328,49 @@ fn transactions_refuse_to_release_pages_they_may_not() {
         Err(SlateError::InvalidRetirement { page: 2 })
     );
     assert_eq!(tx.counters().unwrap(), counters);
+    // A node of the free tree itself, as payload or as a replaced node.
+    let free_node = state.free_tree_nodes().iter_pages().next().unwrap();
+    assert_eq!(
+        tx.free_payload_page(free_node),
+        Err(SlateError::InvalidRetirement { page: free_node })
+    );
+    let as_node = [PageRef {
+        page: free_node,
+        generation: state.free_root().generation,
+        checksum: 0,
+    }];
+    assert_eq!(
+        tx.retire_pages(&as_node),
+        Err(SlateError::InvalidRetirement { page: free_node })
+    );
+    assert_eq!(tx.counters().unwrap(), counters);
     drop(tx);
+    drop(staged);
 
     // A page that is free beyond the pages the transaction looked at is caught by plan.
+    let mut staged = StagedStore::new(&mut volume.device);
     let mut tx = SpaceTransaction::begin(&mut staged, &state).unwrap();
     tx.free_payload_page(1000).unwrap();
     assert_eq!(
-        tx.plan(&mut staged),
+        tx.plan(staged),
         Err(SlateError::InvalidRetirement { page: 1000 })
     );
     // A staged page the transaction never allocated.
+    let mut staged = StagedStore::new(&mut volume.device);
     let tx = SpaceTransaction::begin(&mut staged, &state).unwrap();
     staged.write_page(700, &vec![1; PAGE_SIZE]).unwrap();
     assert_eq!(
-        tx.plan(&mut staged),
+        tx.plan(staged),
         Err(SlateError::InvalidAllocation { page: 700 })
     );
-    drop(staged);
+    // A payload page allocated but never written through the staged store.
+    let mut staged = StagedStore::new(&mut volume.device);
+    let mut tx = SpaceTransaction::begin(&mut staged, &state).unwrap();
+    let unwritten = tx.allocate_payload_page().unwrap();
+    assert_eq!(
+        tx.plan(staged),
+        Err(SlateError::InvalidAllocation { page: unwritten })
+    );
     assert_eq!(volume.device.read(700), vec![0; PAGE_SIZE]);
 }
 
@@ -1304,14 +1391,19 @@ fn a_page_retired_twice_across_generations_is_refused() {
         }])
         .unwrap();
     volume.check();
-    // The page is in R(N) now; freeing it again in N + 1 is a double free.
-    let state = volume.current().state;
+    // The page is in R(N) now; freeing it again in N + 1 is a double free, and R(N)'s own
+    // list node may not be released either.
+    let state = volume.current().state.clone();
     let mut staged = StagedStore::new(&mut volume.device);
     let mut tx = SpaceTransaction::begin(&mut staged, &state).unwrap();
-    tx.free_payload_page(page).unwrap();
     assert_eq!(
-        tx.plan(&mut staged),
+        tx.free_payload_page(page),
         Err(SlateError::InvalidRetirement { page })
+    );
+    let list_node = state.deferred_head().page;
+    assert_eq!(
+        tx.free_payload_page(list_node),
+        Err(SlateError::InvalidRetirement { page: list_node })
     );
 }
 
@@ -1359,19 +1451,28 @@ fn budgets_refuse_oversized_transactions_before_any_write() {
     assert_eq!(volume.current().extents.len(), 65);
 }
 
-#[test]
-fn near_full_volume_refuses_payload_before_damage_but_still_frees() {
-    let pages = 512;
-    let mut volume = Volume::new(pages);
-    // Fill with payload, sixteen pages a transaction and then one, until even one page is
-    // refused. Every refusal leaves the volume exactly as it was.
+/// Commits `ops` and checks the headroom invariant: only a transaction that frees may leave
+/// F below the emergency headroom.
+fn commit_keeping_headroom(volume: &mut Volume, ops: &[Op]) -> Result<CommitPlan, SlateError> {
+    let plan = volume.commit(ops)?;
+    let free = plan.state.counters().free;
+    assert!(
+        plan.frees || free >= EMERGENCY_HEADROOM_PAGES,
+        "a transaction that frees nothing left {free} free pages"
+    );
+    Ok(plan)
+}
+
+/// Payload, sixteen pages a transaction and then one, until even one page is refused.
+/// Every refusal leaves the volume exactly as it was.
+fn fill_with_payload(volume: &mut Volume) {
     let mut object = 0;
     let mut batch = 16;
     loop {
         let writes: Vec<Op> = (0..batch)
             .map(|index| Op::Write { object, index })
             .collect();
-        match volume.commit(&writes) {
+        match commit_keeping_headroom(volume, &writes) {
             Ok(_) => object += 1,
             Err(SlateError::NoSpace) if batch > 1 => batch = 1,
             Err(error) => {
@@ -1384,39 +1485,109 @@ fn near_full_volume_refuses_payload_before_damage_but_still_frees() {
         }
     }
     volume.check();
-    // Payload stops at the headroom, which metadata may dip into.
+}
+
+#[test]
+fn near_full_volume_keeps_its_headroom_for_freeing() {
+    let mut volume = Volume::new(512);
+    // 1. Payload until refused.
+    fill_with_payload(&mut volume);
+    // 2. Metadata-only growth until it is refused too.
+    let mut key = 0;
+    let mut metadata_commits = 0;
+    loop {
+        let records: Vec<Op> = (0..7)
+            .map(|offset| Op::Secure {
+                key: 10_000 + key + offset,
+                len: 512,
+            })
+            .collect();
+        match commit_keeping_headroom(&mut volume, &records) {
+            Ok(_) => {
+                key += 7;
+                metadata_commits += 1;
+            }
+            Err(error) => {
+                assert_eq!(error, SlateError::NoSpace);
+                break;
+            }
+        }
+    }
+    volume.check();
+    assert!(metadata_commits > 0);
+    let stuck = volume.current().state.counters();
+    assert!(stuck.free >= EMERGENCY_HEADROOM_PAGES, "{stuck:?}");
+    // A commit that only copies (no growth) is still allowed: what it consumes, R(N) gives
+    // back, and F keeps the headroom.
+    commit_keeping_headroom(&mut volume, &[]).unwrap();
+    let stuck = volume.current().state.counters();
+
+    // 3. A 64-extent delete still commits, out of the headroom.
+    let deletes: Vec<Op> = volume
+        .current()
+        .extents
+        .keys()
+        .take(64)
+        .map(|(object, index)| Op::Delete {
+            object: *object,
+            index: *index,
+        })
+        .collect();
+    assert_eq!(deletes.len(), 64);
+    let freed = commit_keeping_headroom(&mut volume, &deletes).unwrap();
+    assert!(freed.frees);
+    volume.check();
+    // 4. The space comes back: free in F two generations on, and payload fits again.
+    let next = commit_keeping_headroom(&mut volume, &[]).unwrap();
+    assert!(!next.frees);
+    assert!(next.state.counters().free >= stuck.free + 64);
+    volume.check();
+    let writes: Vec<Op> = (0..16)
+        .map(|index| Op::Write { object: 999, index })
+        .collect();
+    commit_keeping_headroom(&mut volume, &writes).unwrap();
+    volume.check();
+}
+
+#[test]
+fn freeing_one_page_does_not_unlock_metadata_growth() {
+    // On a full volume, grow metadata by about three leaves a transaction while freeing one
+    // payload page in each: the freed page must not pay for the growth.
+    let mut volume = Volume::new(512);
+    fill_with_payload(&mut volume);
+    let extents: Vec<(u64, u64)> = volume.current().extents.keys().copied().collect();
+    let mut key = 0;
+    let mut list_pages = 0;
+    let mut commits = 0;
+    let refused = loop {
+        let mut ops: Vec<Op> = (0..21)
+            .map(|offset| Op::Secure {
+                key: key + offset,
+                len: 512,
+            })
+            .collect();
+        let (object, index) = extents[commits];
+        ops.push(Op::Delete { object, index });
+        match commit_keeping_headroom(&mut volume, &ops) {
+            Ok(plan) => {
+                assert!(plan.frees);
+                list_pages = plan.list_pages.pages();
+                key += 21;
+                commits += 1;
+                assert!(commits < 32, "growth was never refused");
+            }
+            Err(error) => break error,
+        }
+    };
+    assert_eq!(refused, SlateError::NoSpace);
+    volume.check();
+    // Growth never came out of the headroom: what is free plus what returns next is still
+    // the headroom, less only the newest list's own nodes (retired one generation later).
     let counters = volume.current().state.counters();
-    assert!(counters.free <= EMERGENCY_HEADROOM_PAGES, "{counters:?}");
     assert!(
-        counters.free >= EMERGENCY_HEADROOM_PAGES / 2,
+        counters.free + counters.retired + list_pages >= EMERGENCY_HEADROOM_PAGES,
         "{counters:?}"
     );
-    assert_eq!(counters.payload_available, 0);
-
-    // Frees still commit, out of the headroom.
-    let deletes: Vec<Op> = (0..16)
-        .map(|index| Op::Delete { object: 0, index })
-        .collect();
-    volume.commit(&deletes).unwrap();
-    volume.check();
-    // The freed pages are retired, then free, then allocatable.
-    let mut reused = false;
-    for _ in 0..3 {
-        if volume
-            .commit(&[Op::Write {
-                object: 99,
-                index: 0,
-            }])
-            .is_ok()
-        {
-            reused = true;
-            break;
-        }
-        volume.commit(&[]).unwrap();
-        volume.check();
-    }
-    assert!(reused, "freed space never came back");
-    volume.check();
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1484,7 +1655,7 @@ fn pool_exhaustion_replans_with_a_doubled_pool_built_only_from_the_pool() {
     let writes = device.writes;
     let mut staged = StagedStore::new(&mut device);
     let tx = SpaceTransaction::begin(&mut staged, &state).unwrap();
-    let plan = tx.plan(&mut staged).unwrap();
+    let plan = tx.plan(staged).unwrap();
     // Every leaf changes, plus the root: 16, 32 and 64 pool pages are too few.
     assert!(leaves as u64 + 1 > 64);
     assert_eq!(plan.attempts, 4);
@@ -1501,14 +1672,13 @@ fn pool_exhaustion_replans_with_a_doubled_pool_built_only_from_the_pool() {
         assert!(!plan.pool.overlaps(range.start, range.count).unwrap());
     }
     // Nothing reached the device while planning, through all four attempts.
-    drop(staged);
     assert_eq!(device.writes, writes);
 
     // Run it again and publish: F(N + 1) is F(N) minus the pool plus R(N), merged.
     let mut staged = StagedStore::new(&mut device);
     let tx = SpaceTransaction::begin(&mut staged, &state).unwrap();
-    let plan = tx.plan(&mut staged).unwrap();
-    staged.publish().unwrap();
+    let plan = tx.plan(staged).unwrap();
+    plan.publish(&mut device).unwrap();
     let mut expected = free.clone();
     for page in plan.pool.iter_pages() {
         expected.remove(page, 1).unwrap();
@@ -1566,8 +1736,7 @@ fn a_plan_that_needs_more_than_the_metadata_budget_fails_without_writing() {
         staged.write_page(page, &vec![0xA5; PAGE_SIZE]).unwrap();
     }
     assert_eq!(MAX_METADATA_PAGES - 220, 36);
-    assert_eq!(tx.plan(&mut staged), Err(SlateError::TransactionTooLarge));
-    drop(staged);
+    assert_eq!(tx.plan(staged), Err(SlateError::TransactionTooLarge));
     assert_eq!(device.writes, writes);
 
     // The budget check at allocation: 240 pages in use plus the smallest pool is the limit.
@@ -1591,8 +1760,7 @@ fn a_volume_without_room_for_the_pool_reports_no_space_without_writing() {
     let mut staged = StagedStore::new(&mut device);
     let mut tx = SpaceTransaction::begin(&mut staged, &state).unwrap();
     assert_eq!(tx.allocate_payload_page(), Err(SlateError::NoSpace));
-    assert_eq!(tx.plan(&mut staged), Err(SlateError::NoSpace));
-    drop(staged);
+    assert_eq!(tx.plan(staged), Err(SlateError::NoSpace));
     assert_eq!(device.writes, writes);
 }
 
@@ -1702,8 +1870,8 @@ fn scrub_refuses_records_that_break_the_schema() {
             &directory_value(data.root()),
         )
         .unwrap();
-    let plan = tx.plan(&mut staged).unwrap();
-    staged.publish().unwrap();
+    let plan = tx.plan(staged).unwrap();
+    plan.publish(&mut volume.device).unwrap();
     let roots = VolumeRoots {
         directory: directory.root(),
         free: plan.state.free_root(),
@@ -1728,4 +1896,168 @@ fn every_list_capacity_and_budget_constant_is_what_section_6_says() {
     assert_eq!(MAX_PAYLOAD_PAGES, 64);
     assert_eq!(MAX_METADATA_PAGES, 256);
     assert_eq!(INITIAL_POOL_PAGES, 16);
+}
+
+// ---------------------------------------------------------------------------------------
+// Planner self-checks, the list path of a replan, and damaged input at begin.
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn a_rebuild_that_loses_a_free_range_fails_before_publication() {
+    let mut volume = worked_volume();
+    let state = volume.current().state.clone();
+    let writes = volume.device.writes;
+    let mut staged = StagedStore::new(&mut volume.device);
+    let mut tx = SpaceTransaction::begin(&mut staged, &state).unwrap();
+    tx.inject_planner_fault(PlannerFault::DropFreeRange);
+    assert_eq!(
+        tx.plan(staged).map(|_| ()),
+        Err(SlateError::InternalInvariant)
+    );
+    assert_eq!(volume.device.writes, writes);
+    // Without the fault the same transaction plans.
+    let mut staged = StagedStore::new(&mut volume.device);
+    let tx = SpaceTransaction::begin(&mut staged, &state).unwrap();
+    tx.plan(staged).unwrap();
+}
+
+#[test]
+fn a_pool_too_small_for_the_list_replans_and_a_multi_node_list_round_trips() {
+    // One free range [6000, 8192) and 16 x 182 scattered older pages retired in one
+    // transaction: the new list needs 17 nodes, more than a 16-page pool leaves.
+    let pages = 8192;
+    let generation = 2;
+    let mut device = Device::new(pages);
+    let (bytes, free) = free_leaf(4, generation, &[(6000, pages - 6000)]);
+    device.write_page(4, &bytes).unwrap();
+    let state = AllocatorState::open(&mut device, pages, generation, free, PageRef::NULL).unwrap();
+    let scattered: Vec<PageRef> = (0..16 * DEFERRED_RANGES_PER_NODE as u64)
+        .map(|index| PageRef {
+            page: 11 + 2 * index,
+            generation: 1,
+            checksum: 0,
+        })
+        .collect();
+    let mut staged = StagedStore::new(&mut device);
+    let mut tx = SpaceTransaction::begin(&mut staged, &state).unwrap();
+    tx.retire_pages(&scattered).unwrap();
+    assert!(tx.counters().unwrap().frees);
+    let plan = tx.plan(staged).unwrap();
+    assert_eq!(plan.attempts, 2);
+    assert_eq!(plan.pool.pages(), 32);
+    assert_eq!(plan.list_pages.pages(), 17);
+    assert_subset(&plan.list_pages, &plan.pool);
+    plan.publish(&mut device).unwrap();
+    let list = read_deferred_list(
+        &mut device,
+        plan.state.deferred_head(),
+        generation + 1,
+        pages,
+    )
+    .unwrap();
+    assert_eq!(list.nodes.len(), 17);
+    assert_eq!(list.ranges, plan.retired);
+    for at in &scattered {
+        assert!(list.ranges.contains(at.page));
+    }
+    let reopened = AllocatorState::open(
+        &mut device,
+        pages,
+        generation + 1,
+        plan.state.free_root(),
+        plan.state.deferred_head(),
+    )
+    .unwrap();
+    assert_eq!(reopened, plan.state);
+
+    // The next generation takes the 17-node R(N) into its free tree and retires its nodes.
+    let mut staged = StagedStore::new(&mut device);
+    let tx = SpaceTransaction::begin(&mut staged, &plan.state).unwrap();
+    let next = tx.plan(staged).unwrap();
+    assert_eq!(next.released, list.ranges);
+    for node in &list.nodes {
+        assert!(next.retired.contains(node.page));
+    }
+    next.publish(&mut device).unwrap();
+    let free = read_free_tree(&mut device, next.state.free_root(), pages).unwrap();
+    assert_subset(&list.ranges, &free.ranges);
+    assert_eq!(free.nodes, *next.state.free_tree_nodes());
+}
+
+#[test]
+fn a_damaged_free_tree_reaching_begin_is_reported() {
+    let mut volume = Volume::new(1024);
+    let state = volume.current().state.clone();
+    let root = state.free_root().page;
+    let mut bytes = volume.device.read(root);
+    bytes[200] ^= 0x40;
+    volume.device.write_page(root, &bytes).unwrap();
+    let mut staged = StagedStore::new(&mut volume.device);
+    assert_eq!(
+        SpaceTransaction::begin(&mut staged, &state).map(|_| ()),
+        Err(corrupt(Corruption::PageChecksum))
+    );
+}
+
+#[test]
+fn floor_matches_a_btreemap_model_after_random_deletes() {
+    let mut device = Device::new(4096);
+    let mut allocator = BumpAllocator::new(100, 4000);
+    let identity = TreeIdentity::new(TreeId::DatasetData, DATASET).unwrap();
+    let mut tree = BTree::create(&mut device, &mut allocator, identity, 1).unwrap();
+    let key = |n: u64| {
+        let mut key = vec![0x02];
+        key.extend_from_slice(&n.to_be_bytes());
+        key
+    };
+    let mut model = BTreeMap::new();
+    let mut rng = Rng::new(0xF100);
+    for index in 0..1500u64 {
+        let n = 3 * index + 1;
+        tree.insert(&mut device, &mut allocator, 1, &key(n), &[n as u8; 40])
+            .unwrap();
+        model.insert(n, ());
+    }
+    for _ in 0..900 {
+        let n = 3 * rng.below(1500) + 1;
+        tree.remove(&mut device, &mut allocator, 1, &key(n))
+            .unwrap();
+        model.remove(&n);
+    }
+    assert!(tree.verify(&mut device).unwrap().leaves > 4);
+    // Every probe from below the first key to past the last, which includes one below the
+    // first key of every leaf.
+    for probe in 0..3 * 1500 + 3 {
+        let expected = model.range(..=probe).next_back().map(|(n, _)| *n);
+        let found = tree
+            .floor(&mut device, &key(probe))
+            .unwrap()
+            .map(|record| u64::from_be_bytes(record.key[1..].try_into().unwrap()));
+        assert_eq!(found, expected, "floor({probe})");
+    }
+}
+
+#[test]
+fn near_full_random_workload_keeps_every_invariant() {
+    for seed in 0..scale() {
+        let mut rng = Rng::new(0x538_0000 + seed);
+        let mut volume = Volume::new(384);
+        let mut refused = 0;
+        for _ in 0..60 * scale() {
+            let mut ops = random_ops(&mut rng, &volume);
+            for _ in 0..8 + rng.below(16) {
+                ops.push(Op::Write {
+                    object: 10 + rng.below(4),
+                    index: rng.below(128),
+                });
+            }
+            match commit_keeping_headroom(&mut volume, &ops) {
+                Ok(_) => volume.check(),
+                Err(SlateError::NoSpace) | Err(SlateError::TransactionTooLarge) => refused += 1,
+                Err(error) => panic!("{error:?}"),
+            }
+        }
+        assert!(refused > 0, "the volume never filled");
+        volume.check();
+    }
 }

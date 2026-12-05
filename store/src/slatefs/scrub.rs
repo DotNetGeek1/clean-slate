@@ -14,7 +14,11 @@
 //! data tree (tree 1), whose extent records (tag `0x04`: object ID and logical page index,
 //! then the schema version, extent ID, physical page, page count u32, birth generation and
 //! payload CRC-32C) name payload pages; object (`0x02`) and child (`0x03`) records name no
-//! page. The security tree (tree 2) names no page beyond its own nodes.
+//! page, and any other data-tree tag is refused. The security tree (tree 2) names no page
+//! beyond its own nodes.
+//!
+//! These constants pin the directory and extent value layouts: the object engine (#542)
+//! must encode its records with them, or change this scrub in the same reviewed change.
 
 use core::ops::Bound;
 

@@ -80,9 +80,9 @@ pub use node::{
     NODE_HEADER_BYTES, NODE_MAGIC,
 };
 pub use planner::{
-    AllocatorState, CommitPlan, SpaceCounters, SpaceTransaction, StagedStore, TransactionCounters,
-    CANDIDATE_PAGES, EMERGENCY_HEADROOM_PAGES, INITIAL_POOL_PAGES, MAX_METADATA_PAGES,
-    MAX_PAYLOAD_PAGES,
+    AllocatorState, CommitPlan, PlannerFault, SpaceCounters, SpaceTransaction, StagedStore,
+    TransactionCounters, CANDIDATE_PAGES, EMERGENCY_HEADROOM_PAGES, INITIAL_POOL_PAGES,
+    MAX_METADATA_PAGES, MAX_PAYLOAD_PAGES,
 };
 pub use scrub::{
     scrub, ScrubReport, VolumeRoots, DATA_CHILD_TAG, DATA_EXTENT_TAG, DATA_OBJECT_TAG,
@@ -158,6 +158,9 @@ pub enum SlateError {
     /// A page handed to the allocator to retire or free is not one it may release: outside
     /// the volume, a selector, free, already released, or with the wrong birth generation.
     InvalidRetirement { page: u64 },
+    /// One of the planner's own consistency checks failed: a bug in this engine, not
+    /// damage on disk. Poison the writer; the durable state is untouched.
+    InternalInvariant,
     /// Records could not be packed into two nodes. Unreachable within the key and value
     /// bounds; reported rather than assumed.
     NodeOverflow,
@@ -263,7 +266,7 @@ pub enum Corruption {
     StaleDeferredList,
     /// A directory or data-tree record the scrub follows does not match its schema.
     BadRecord,
-    /// The allocator's sets or counters do not add up.
+    /// The free tree's and the list's page counts do not fit the volume.
     SpaceAccounting,
 }
 
