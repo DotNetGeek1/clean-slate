@@ -240,11 +240,7 @@ impl ObjectRequestQueue {
     ) -> Result<u64, SyscallQueueError> {
         let len = usize::try_from(header.copy_in_len())
             .map_err(|_| SyscallQueueError::PayloadTooLarge)?;
-        let index = self
-            .slots
-            .iter()
-            .position(|slot| slot.state == SlotState::Free)
-            .ok_or(SyscallQueueError::QueueFull)?;
+        let index = self.admit(client, false)?;
         let request_id = self.alloc_request_id();
         let mut slot = ObjectRequestSlot::free();
         slot.state = SlotState::Pending;
@@ -925,13 +921,14 @@ mod tests {
             queue_mut().service_complete_staged(request_id, 0, 16),
             Err(SyscallQueueError::InvalidRequest)
         );
-        // A v1 request is no v2 one.
+        // A v1 request (another client's, #649) is no v2 one.
         let v1 = queue_mut()
-            .submit_native_at(HolderId(CLIENT), OBJECT_OP_COMMIT, HOME, 0, 0, &[])
+            .submit_native_at(HolderId(OTHER), OBJECT_OP_COMMIT, HOME, 0, 0, &[])
             .unwrap();
         queue_mut().service_next_staged();
         assert_eq!(queue_mut().in_service_v2(v1), None);
         assert_eq!(complete_from(v1, 0, &[0; 32]), SYSCALL_EINVAL);
+        queue_mut().reclaim_for_holder_releasing(HolderId(OTHER), object_io::unpin);
         queue_mut().reclaim_for_holder_releasing(HolderId(CLIENT), object_io::unpin);
         release(id, &mut frames);
         assert!(is_reclaimed(id));
@@ -1456,11 +1453,16 @@ mod tests {
     fn a_full_queue_releases_the_pin_once() {
         let mut frames = test_frames(64);
         let (id, root) = allocate_for_test(CLIENT, PAGE, &mut frames);
-        for _ in 0..OBJECT_REQUEST_SLOTS {
+        // #649: every other client's slot and the package loader's.
+        let others = (0..OBJECT_CLIENT_SLOTS_TOTAL as u64).map(|n| HolderId(OTHER + 100 + n));
+        for other in others.clone() {
             queue_mut()
-                .submit_native_at(HolderId(CLIENT), OBJECT_OP_COMMIT, HOME, 0, 0, &[])
+                .submit_native_at(other, OBJECT_OP_COMMIT, HOME, 0, 0, &[])
                 .unwrap();
         }
+        queue_mut()
+            .submit_kernel_load_at(HolderId(OTHER), OBJECT_OP_READ_AT, HOME, 0, 0, &[0; 8])
+            .unwrap();
         assert_eq!(
             bind_and_queue(
                 HolderId(CLIENT),
@@ -1471,6 +1473,101 @@ mod tests {
             ),
             SYSCALL_ENOSPC
         );
+        for other in others.chain([HolderId(OTHER)]) {
+            queue_mut().reclaim_for_holder_releasing(other, object_io::unpin);
+        }
+        release(id, &mut frames);
+        assert!(is_reclaimed(id));
+    }
+
+    /// #649: a client at its cap, with slots free, is refused as a full queue refuses it: no
+    /// slot taken and exactly one unpin. The request it holds is still its to poll, and once
+    /// polled its next v2 request is queued.
+    #[test]
+    fn a_client_at_its_cap_is_refused_with_its_pin_released_once() {
+        let mut frames = test_frames(64);
+        let (id, root) = allocate_for_test(CLIENT, PAGE, &mut frames);
+        let held = queue_mut()
+            .submit_native_at(HolderId(CLIENT), OBJECT_OP_COMMIT, HOME, 0, 0, &[])
+            .unwrap();
+        assert_eq!(
+            bind_and_queue(
+                HolderId(CLIENT),
+                &create_file(1, 4, 0),
+                attestation(64),
+                0,
+                root.encode(),
+            ),
+            SYSCALL_ENOSPC
+        );
+        // A v1 request through the buffer, the same.
+        let v1 = ObjectSubmitAt {
+            op: OBJECT_OP_READ_AT,
+            object_id: HOME,
+            len: 16,
+            buffer: root.encode(),
+            ..ObjectSubmitAt::default()
+        };
+        assert_eq!(submit_staged(HolderId(CLIENT), &v1, 0), SYSCALL_ENOSPC);
+        assert_eq!(occupied(), 1, "the refusals take no slot");
+        release(id, &mut frames);
+        assert!(is_reclaimed(id), "and leave no pin");
+
+        let (id, root) = allocate_for_test(CLIENT, PAGE, &mut frames);
+        queue_mut().service_next_staged().unwrap();
+        queue_mut().service_complete(held, 0, &[]).unwrap();
+        assert_eq!(queue_mut().poll(HolderId(CLIENT), held, &mut []), Ok(0));
+        let request_id = bind_and_queue(
+            HolderId(CLIENT),
+            &create_file(2, 4, 0),
+            attestation(64),
+            0,
+            root.encode(),
+        );
+        assert!(!clean_slate_native_abi::status::is_status(request_id));
+        drop_requests();
+        release(id, &mut frames);
+        assert!(is_reclaimed(id));
+    }
+
+    /// #649: a client looping submits at its cap is refused as a full queue refuses it: the
+    /// refusal writes no audit record and no console line. What each attempt writes is its
+    /// capability check's, as for any submit: a use record the ring merges into the one it
+    /// holds, and the allowed line.
+    #[test]
+    fn a_flood_of_submits_at_the_cap_adds_no_record_or_line_of_its_own() {
+        let mut frames = test_frames(64);
+        let (id, root) = allocate_for_test(CLIENT, PAGE, &mut frames);
+        let home = grant(CLIENT, ResourceRef::object(HOME), ALL);
+        write_buffer(id, 0, b"note");
+        let header = header_for(V2Op::Lookup);
+        let held = submit_through(home, root.encode(), 256, &header);
+        assert!(!clean_slate_native_abi::status::is_status(held));
+        assert_eq!(
+            submit_through(home, root.encode(), 256, &header),
+            SYSCALL_ENOSPC
+        );
+        let first = newest_sequence();
+        crate::diagnostics::log::capture_test_log();
+        const FLOOD: usize = 64;
+        for _ in 0..FLOOD {
+            assert_eq!(
+                submit_through(home, root.encode(), 256, &header),
+                SYSCALL_ENOSPC
+            );
+        }
+        let log = crate::diagnostics::log::take_test_log();
+        let records = records_after(first);
+        assert!(records.is_empty(), "{records:?}");
+        let lines: std::vec::Vec<_> = log.lines().collect();
+        assert_eq!(lines.len(), FLOOD, "{log}");
+        assert!(
+            lines
+                .iter()
+                .all(|line| line.starts_with("[CAP ] object allowed holder=61 ")),
+            "{log}"
+        );
+        assert_eq!(occupied(), 1);
         drop_requests();
         release(id, &mut frames);
         assert!(is_reclaimed(id));

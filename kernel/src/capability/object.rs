@@ -216,6 +216,18 @@ impl ObjectRequestSlot {
     }
 }
 
+/// #649: the slots one client may hold at once, from its submit until its poll frees the slot.
+/// No storage client has more than one request outstanding: native processes have one thread,
+/// and the runtime, the desktop shell's listing, the picker, hand-over and the v2 client each
+/// submit, then poll before the next submit; a Linux process blocks in its syscall. A client at
+/// its cap is one that has not polled, and it can only stall itself.
+const OBJECT_CLIENT_SLOTS: usize = 1;
+
+/// #649: the slots every client's requests may hold together. The one left is the kernel package
+/// loader's ([`apps_read_submit`]), whose requests count against neither, so no number of clients
+/// can starve it.
+const OBJECT_CLIENT_SLOTS_TOTAL: usize = OBJECT_REQUEST_SLOTS - 1;
+
 pub(crate) struct ObjectRequestQueue {
     slots: [ObjectRequestSlot; OBJECT_REQUEST_SLOTS],
     next_request_id: u64,
@@ -233,6 +245,33 @@ impl ObjectRequestQueue {
         let id = self.next_request_id;
         self.next_request_id = self.next_request_id.saturating_add(1);
         id
+    }
+
+    /// #649: a free slot for a new request of `client`, the kernel package loader's when
+    /// `kernel_load`. A client's request is refused as a full queue is (`QueueFull`) when the
+    /// client holds [`OBJECT_CLIENT_SLOTS`] or the clients hold [`OBJECT_CLIENT_SLOTS_TOTAL`].
+    /// The counts are read from the slots themselves, so whatever frees a slot (a poll, a
+    /// reclaim at exit, a withdrawn load) gives its place back, and a refusal takes nothing.
+    fn admit(&self, client: HolderId, kernel_load: bool) -> Result<usize, SyscallQueueError> {
+        let index = self
+            .slots
+            .iter()
+            .position(|slot| slot.state == SlotState::Free)
+            .ok_or(SyscallQueueError::QueueFull)?;
+        if kernel_load {
+            return Ok(index);
+        }
+        let held = || {
+            self.slots
+                .iter()
+                .filter(|slot| slot.state != SlotState::Free && !slot.kernel_load)
+        };
+        if held().count() >= OBJECT_CLIENT_SLOTS_TOTAL
+            || held().filter(|slot| slot.client == client).count() >= OBJECT_CLIENT_SLOTS
+        {
+            return Err(SyscallQueueError::QueueFull);
+        }
+        Ok(index)
     }
 
     pub fn submit(
@@ -257,11 +296,36 @@ impl ObjectRequestQueue {
         offset: u64,
         payload: &[u8],
     ) -> Result<u64, SyscallQueueError> {
-        let slot_index = self
-            .slots
-            .iter()
-            .position(|slot| slot.state == SlotState::Free)
-            .ok_or(SyscallQueueError::QueueFull)?;
+        self.submit_slot_at(client, op, object_id, epoch, offset, payload, false)
+    }
+
+    /// #446/#649: [`submit_at`](Self::submit_at) for the kernel's package loader, starting an
+    /// app for `client`: the request is the loader's alone to poll, and counts against no cap.
+    #[cfg(any(test, clean_slate_native_spawn))]
+    pub fn submit_kernel_load_at(
+        &mut self,
+        client: HolderId,
+        op: u64,
+        object_id: u64,
+        epoch: u64,
+        offset: u64,
+        payload: &[u8],
+    ) -> Result<u64, SyscallQueueError> {
+        self.submit_slot_at(client, op, object_id, epoch, offset, payload, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_slot_at(
+        &mut self,
+        client: HolderId,
+        op: u64,
+        object_id: u64,
+        epoch: u64,
+        offset: u64,
+        payload: &[u8],
+        kernel_load: bool,
+    ) -> Result<u64, SyscallQueueError> {
+        let slot_index = self.admit(client, kernel_load)?;
         let request_id = self.alloc_request_id();
         let len = payload.len();
         let mut slot = ObjectRequestSlot::free();
@@ -274,6 +338,7 @@ impl ObjectRequestQueue {
         slot.offset = offset;
         slot.len = len;
         slot.payload[..len].copy_from_slice(payload);
+        slot.kernel_load = kernel_load;
         self.slots[slot_index] = slot;
         wake_all_registered(OBJECT_SERVICE_WORK_KEY);
         Ok(request_id)
@@ -566,7 +631,7 @@ impl ObjectRequestQueue {
     }
 
     /// Marks `request_id` as the kernel package loader's (#446).
-    #[cfg(any(test, clean_slate_native_spawn))]
+    #[cfg(test)]
     pub fn set_kernel_load(&mut self, request_id: u64) {
         if let Some(slot) = self
             .slots
@@ -1356,7 +1421,10 @@ pub(crate) fn apps_read_submit(
     if payload.len() > OBJECT_MAX_PAYLOAD_BYTES {
         return Err(SyscallQueueError::PayloadTooLarge);
     }
-    let request_id = queue_mut().submit_at(
+    // The slot is the client's for teardown, but no object syscall of the client's reaches
+    // it: `OBJECT_SUBOP_POLL` answers its id as an unknown one. It takes the slot no client's
+    // request may (#649).
+    let request_id = queue_mut().submit_kernel_load_at(
         client,
         op,
         object_id,
@@ -1366,9 +1434,6 @@ pub(crate) fn apps_read_submit(
     )?;
     set_request_origin(request_id, client, APPS_DIRECTORY_ID);
     queue_mut().set_unledgered(request_id);
-    // The slot is the client's for teardown, but no object syscall of the client's reaches
-    // it: `OBJECT_SUBOP_POLL` answers its id as an unknown one.
-    queue_mut().set_kernel_load(request_id);
     Ok(request_id)
 }
 
@@ -3078,16 +3143,17 @@ mod tests {
         let home = directory::HOME_DIRECTORY_ID;
         let file = directory::FOLDER_ID_BASE + 12;
         let mut queue = ObjectRequestQueue::new();
-        let client = HolderId(3);
+        // #649: one request outstanding per client.
+        let (client, creator) = (HolderId(3), HolderId(4));
         let read = queue.submit(client, OBJECT_OP_READ, file, 0, &[]).unwrap();
         queue.set_origin(read, 0x21, home);
         let create = queue
-            .submit_native_at(client, OBJECT_OP_CREATE_FILE, home, 0, 0, b"note")
+            .submit_native_at(creator, OBJECT_OP_CREATE_FILE, home, 0, 0, b"note")
             .unwrap();
         queue.set_origin(create, 0x21, home);
         let audit = 0x004F_0000;
         let unledgered = queue
-            .submit(client, OBJECT_OP_READ, audit + 1, 0, &[])
+            .submit(HolderId(5), OBJECT_OP_READ, audit + 1, 0, &[])
             .unwrap();
         queue.set_origin(unledgered, 0x30, audit);
 
@@ -3111,7 +3177,10 @@ mod tests {
         // A create names the new child, a store id, as a create and nothing else.
         assert_eq!(
             queue.access_facts(create, file + 4, FileAccess::Create),
-            Some(facts)
+            Some(AccessFacts {
+                client: creator,
+                ..facts
+            })
         );
         for mode in [FileAccess::Delete, FileAccess::Rename, FileAccess::Write] {
             assert_eq!(queue.access_facts(create, file + 4, mode), None);
@@ -3135,8 +3204,9 @@ mod tests {
         );
 
         // A request without a directory capability carries none.
-        let plain = queue.submit(client, OBJECT_OP_READ, 9, 0, &[]).unwrap();
         queue.service_complete(read, 0, &[]).unwrap();
+        assert_eq!(queue.poll(client, read, &mut []), Ok(0));
+        let plain = queue.submit(client, OBJECT_OP_READ, 9, 0, &[]).unwrap();
         let plain_request = queue.service_next().unwrap();
         assert_eq!(plain_request.request_id, plain);
         assert_eq!(plain_request.directory, OBJECT_NO_DIRECTORY);
@@ -3166,11 +3236,14 @@ mod tests {
         let read = queue.submit(client, OBJECT_OP_READ, file, 0, &[]).unwrap();
         queue.set_origin(read, 0x21, home);
         let audit = 0x004F_0000;
+        // #649: one request outstanding per client.
         let unledgered = queue
-            .submit(client, OBJECT_OP_READ, audit + 1, 0, &[])
+            .submit(HolderId(4), OBJECT_OP_READ, audit + 1, 0, &[])
             .unwrap();
         queue.set_origin(unledgered, 0x30, audit);
-        let other = queue.submit(client, OBJECT_OP_READ, file, 0, &[]).unwrap();
+        let other = queue
+            .submit(HolderId(5), OBJECT_OP_READ, file, 0, &[])
+            .unwrap();
         queue.set_origin(other, 0x21, home);
         let report = |request_id, object, count| LostReport {
             role,
@@ -3464,12 +3537,20 @@ mod tests {
             .submit_native_at(client, OBJECT_OP_WRITE_AT, file, 0, 0, &record)
             .unwrap();
         queue.set_origin(write, 0x5401, apps_folder);
+        // #649: one request outstanding per client.
         let remove = queue
-            .submit_native_at(client, OBJECT_OP_REMOVE, apps_folder, 0, 0, b"greeter.app")
+            .submit_native_at(
+                HolderId(4),
+                OBJECT_OP_REMOVE,
+                apps_folder,
+                0,
+                0,
+                b"greeter.app",
+            )
             .unwrap();
         queue.set_origin(remove, 0x5401, apps_folder);
         let in_home = queue
-            .submit_native_at(client, OBJECT_OP_WRITE_AT, file, 0, 0, &record)
+            .submit_native_at(HolderId(5), OBJECT_OP_WRITE_AT, file, 0, 0, &record)
             .unwrap();
         queue.set_origin(in_home, 0x5401, home);
         let report = |request_id, object, kind| AppReport {
@@ -3586,6 +3667,8 @@ mod tests {
         )
         .is_ok());
         // An unknown kind.
+        queue.service_complete(write, 0, &[]).unwrap();
+        assert_eq!(queue.poll(client, write, &mut []), Ok(0));
         let fresh = queue
             .submit_native_at(client, OBJECT_OP_REMOVE, apps_folder, 0, 0, b"x.app")
             .unwrap();
@@ -3607,8 +3690,9 @@ mod tests {
         let client = HolderId(3);
         let read = queue.submit(client, OBJECT_OP_READ, entry, 0, &[]).unwrap();
         queue.set_origin(read, 0x5303, state);
+        // #649: one request outstanding per client.
         let table = queue
-            .submit_at(client, OBJECT_OP_WRITE_AT, state, 0, 0, &[0; 4])
+            .submit_at(HolderId(4), OBJECT_OP_WRITE_AT, state, 0, 0, &[0; 4])
             .unwrap();
         queue.set_origin(table, 0x5303, state);
         assert_eq!(queue.service_next().unwrap().directory, state);
@@ -3656,7 +3740,10 @@ mod tests {
         queue
             .submit(client, OBJECT_OP_DELETE, 7, 0x42, &[])
             .unwrap();
-        queue.submit(client, OBJECT_OP_READ, 8, 0, &[]).unwrap();
+        // #649: one request outstanding per client.
+        queue
+            .submit(HolderId(4), OBJECT_OP_READ, 8, 0, &[])
+            .unwrap();
         let first = queue.service_next().unwrap();
         assert_eq!(
             (first.op, first.object_id, first.epoch),
@@ -3673,8 +3760,9 @@ mod tests {
         queue
             .submit_at(client, OBJECT_OP_WRITE_AT, 7, 0, 0x2_d000, b"save")
             .unwrap();
+        // #649: one request outstanding per client.
         queue
-            .submit_at(client, OBJECT_OP_READ_AT, 7, 0, 1024, &[0; 512])
+            .submit_at(HolderId(4), OBJECT_OP_READ_AT, 7, 0, 1024, &[0; 512])
             .unwrap();
         let write = queue.service_next().unwrap();
         assert_eq!(
@@ -5180,20 +5268,30 @@ mod tests {
         let (again, staged) = queue.service_next_staged().unwrap();
         assert_eq!(again.request_id, pending);
         assert_eq!(staged.map(|staged| staged.buffer), Some(buffer_id(2)));
+        // #649: another client's staged request, and a package load for this client (which
+        // its teardown reclaims too): one request of its own outstanding per client.
+        let other = HolderId(4);
         queue
-            .submit_staged(client, OBJECT_OP_READ_AT, 7, 0, 0, 16, buffer_id(3), 0)
+            .submit_staged(other, OBJECT_OP_READ_AT, 7, 0, 0, 16, buffer_id(3), 0)
             .unwrap();
-        queue.submit(client, OBJECT_OP_READ, 8, 0, &[]).unwrap();
+        queue
+            .submit_kernel_load_at(client, OBJECT_OP_READ_AT, 8, 0, 0, &[0; 8])
+            .unwrap();
         let mut released = std::vec::Vec::new();
         assert_eq!(
             queue.reclaim_for_holder_releasing(client, |buffer| released.push(buffer)),
-            3
+            2
         );
-        assert_eq!(released, [buffer_id(2), buffer_id(3)]);
+        assert_eq!(released, [buffer_id(2)]);
         assert_eq!(
             queue.service_complete_staged(pending, 0, 16),
             Err(SyscallQueueError::InvalidRequest)
         );
+        assert_eq!(
+            queue.reclaim_for_holder_releasing(other, |buffer| released.push(buffer)),
+            1
+        );
+        assert_eq!(released, [buffer_id(2), buffer_id(3)]);
     }
 
     #[test]
@@ -5299,12 +5397,21 @@ mod tests {
     #[test]
     fn queue_full_returns_enospc_status() {
         let mut queue = ObjectRequestQueue::new();
-        let client = HolderId(7);
-        for _ in 0..OBJECT_REQUEST_SLOTS {
-            queue.submit(client, OBJECT_OP_READ, 1, 0, &[]).unwrap();
+        // #649: every client's slot and the package loader's.
+        for client in 0..OBJECT_CLIENT_SLOTS_TOTAL as u64 {
+            queue
+                .submit(HolderId(7 + client), OBJECT_OP_READ, 1, 0, &[])
+                .unwrap();
         }
+        queue
+            .submit_kernel_load_at(HolderId(7), OBJECT_OP_READ_AT, 1, 0, 0, &[0; 8])
+            .unwrap();
         assert_eq!(
-            queue.submit(client, OBJECT_OP_READ, 1, 0, &[]),
+            queue.submit(HolderId(70), OBJECT_OP_READ, 1, 0, &[]),
+            Err(SyscallQueueError::QueueFull)
+        );
+        assert_eq!(
+            queue.submit_kernel_load_at(HolderId(70), OBJECT_OP_READ_AT, 1, 0, 0, &[0; 8]),
             Err(SyscallQueueError::QueueFull)
         );
         assert_eq!(
@@ -5390,15 +5497,23 @@ mod tests {
     #[test]
     fn poll_frees_slot_on_error_completion_and_allows_resubmit() {
         let mut queue = ObjectRequestQueue::new();
-        let client = HolderId(30);
         let error_statuses = [
             OBJECT_STATUS_NOT_FOUND,
             OBJECT_STATUS_STORE_ERROR,
             OBJECT_STATUS_TOO_LARGE,
         ];
+        // #649: one request per client, and the last slot the package loader's.
+        let client = |index: usize| HolderId(30 + index as u64);
+        let submit = |queue: &mut ObjectRequestQueue, index: usize, object_id: u64| {
+            if index < OBJECT_CLIENT_SLOTS_TOTAL {
+                queue.submit(client(index), OBJECT_OP_READ, object_id, 0, &[])
+            } else {
+                queue.submit_kernel_load_at(client(index), OBJECT_OP_READ_AT, object_id, 0, 0, &[])
+            }
+        };
         let mut request_ids = [0u64; OBJECT_REQUEST_SLOTS];
         for index in 0..OBJECT_REQUEST_SLOTS {
-            request_ids[index] = queue.submit(client, OBJECT_OP_READ, 1, 0, &[]).unwrap();
+            request_ids[index] = submit(&mut queue, index, 1).unwrap();
             let status = error_statuses[index % error_statuses.len()];
             assert_eq!(
                 complete_next_with_status(&mut queue, status),
@@ -5406,19 +5521,21 @@ mod tests {
             );
         }
         assert_eq!(
-            queue.submit(client, OBJECT_OP_READ, 1, 0, &[]),
+            queue.submit(HolderId(70), OBJECT_OP_READ, 1, 0, &[]),
             Err(SyscallQueueError::QueueFull)
         );
         let mut out = [0u8; 8];
         for (index, request_id) in request_ids.iter().enumerate() {
             let status = error_statuses[index % error_statuses.len()];
-            assert_eq!(
-                queue.poll(client, *request_id, &mut out),
-                Err(SyscallQueueError::CompletionStatus(status))
-            );
+            let polled = if index < OBJECT_CLIENT_SLOTS_TOTAL {
+                queue.poll(client(index), *request_id, &mut out)
+            } else {
+                queue.poll_kernel_load(client(index), *request_id, &mut out)
+            };
+            assert_eq!(polled, Err(SyscallQueueError::CompletionStatus(status)));
         }
-        for _ in 0..OBJECT_REQUEST_SLOTS {
-            queue.submit(client, OBJECT_OP_READ, 2, 0, &[]).unwrap();
+        for index in 0..OBJECT_REQUEST_SLOTS {
+            submit(&mut queue, index, 2).unwrap();
         }
     }
 
@@ -5443,18 +5560,25 @@ mod tests {
     fn holder_exit_reclaims_pending_in_service_and_done_slots() {
         let mut queue = ObjectRequestQueue::new();
         let client = HolderId(20);
-        for _ in 0..OBJECT_REQUEST_SLOTS {
-            queue.submit(client, OBJECT_OP_READ, 1, 0, &[]).unwrap();
-        }
+        // #649: the client's own request, and package loads for it in the other slots.
+        let fill = |queue: &mut ObjectRequestQueue, object_id: u64| {
+            queue
+                .submit(client, OBJECT_OP_READ, object_id, 0, &[])
+                .unwrap();
+            for _ in 1..OBJECT_REQUEST_SLOTS {
+                queue
+                    .submit_kernel_load_at(client, OBJECT_OP_READ_AT, object_id, 0, 0, &[0; 8])
+                    .unwrap();
+            }
+        };
+        fill(&mut queue, 1);
         queue.service_next().expect("pending request");
         let second = queue.service_next().expect("second pending");
         queue
             .service_complete(second.request_id, 0, b"done")
             .unwrap();
         assert_eq!(queue.reclaim_for_holder(client), OBJECT_REQUEST_SLOTS);
-        for _ in 0..OBJECT_REQUEST_SLOTS {
-            queue.submit(client, OBJECT_OP_READ, 2, 0, &[]).unwrap();
-        }
+        fill(&mut queue, 2);
     }
 
     /// #446 review M2: a request of the kernel's package loader is not the caller's to poll.
@@ -5547,6 +5671,166 @@ mod tests {
         assert_eq!(queue.requeue_in_service(), 1);
         let second = queue.service_next().expect("requeued dequeue");
         assert_eq!(first.request_id, second.request_id);
+    }
+
+    /// #649: a client that submits as much as it can and never polls holds its one slot, and
+    /// another client's request is still queued, served and polled; so are the package
+    /// loader's. With every client's slot held by a different client, the loader still has
+    /// its own.
+    #[test]
+    fn one_client_holding_its_slots_cannot_stop_another_or_the_package_loader() {
+        let mut queue = ObjectRequestQueue::new();
+        let (hog, other, caller) = (HolderId(50), HolderId(51), HolderId(52));
+        let held = queue.submit(hog, OBJECT_OP_READ, 1, 0, &[]).unwrap();
+        for _ in 1..OBJECT_REQUEST_SLOTS {
+            assert_eq!(
+                queue.submit(hog, OBJECT_OP_READ, 1, 0, &[]),
+                Err(SyscallQueueError::QueueFull)
+            );
+        }
+        // Its one request is served; it never polls it.
+        assert_eq!(queue.service_next().unwrap().request_id, held);
+        queue.service_complete(held, 0, b"hog").unwrap();
+
+        let served = queue.submit(other, OBJECT_OP_READ, 2, 0, &[]).unwrap();
+        let load = queue
+            .submit_kernel_load_at(caller, OBJECT_OP_READ_AT, 3, 0, 0, &[0; 4])
+            .unwrap();
+        for id in [served, load] {
+            assert_eq!(queue.service_next().unwrap().request_id, id);
+            queue.service_complete(id, 0, b"ok").unwrap();
+        }
+        let mut out = [0u8; 8];
+        assert_eq!(queue.poll(other, served, &mut out), Ok(2));
+        assert_eq!(queue.poll_kernel_load(caller, load, &mut out), Ok(2));
+
+        // Every client's slot held, each by another client: a further client is refused, the
+        // loader is not.
+        for client in 1..OBJECT_CLIENT_SLOTS_TOTAL as u64 {
+            queue
+                .submit(HolderId(60 + client), OBJECT_OP_READ, 4, 0, &[])
+                .unwrap();
+        }
+        assert_eq!(
+            queue.submit(other, OBJECT_OP_READ, 2, 0, &[]),
+            Err(SyscallQueueError::QueueFull)
+        );
+        let load = queue
+            .submit_kernel_load_at(caller, OBJECT_OP_READ_AT, 3, 0, 0, &[0; 4])
+            .unwrap();
+        assert!(queue.slots.iter().all(|slot| slot.state != SlotState::Free));
+        // The hog's completion was never lost.
+        assert_eq!(queue.poll(hog, held, &mut out), Ok(3));
+        assert_eq!(&out[..3], b"hog");
+        queue.cancel_kernel_load(caller, load);
+    }
+
+    /// #649: a client's count is its slots: a refusal at the cap takes nothing and loses no
+    /// completion; whatever frees its slot (a poll of a completion or of a failure, a staged
+    /// or v1 request, its reclaim at exit) gives the place back, and a restarted client under
+    /// the same pid starts with none; a service exit's requeue keeps the request, still the
+    /// client's; package loads for it count against nothing.
+    #[test]
+    fn a_clients_count_is_its_slots_on_every_path() {
+        let mut queue = ObjectRequestQueue::new();
+        let client = HolderId(53);
+        let refused = |queue: &mut ObjectRequestQueue| {
+            let before: std::vec::Vec<_> = queue
+                .slots
+                .iter()
+                .map(|slot| (slot.state, slot.request_id, slot.buffer))
+                .collect();
+            assert_eq!(
+                queue.submit(client, OBJECT_OP_READ, 9, 0, &[]),
+                Err(SyscallQueueError::QueueFull)
+            );
+            assert_eq!(
+                queue.submit_staged(client, OBJECT_OP_READ_AT, 9, 0, 0, 16, buffer_id(5), 0),
+                Err(SyscallQueueError::QueueFull)
+            );
+            let after: std::vec::Vec<_> = queue
+                .slots
+                .iter()
+                .map(|slot| (slot.state, slot.request_id, slot.buffer))
+                .collect();
+            assert_eq!(before, after, "a refusal takes no slot and holds no buffer");
+        };
+        let mut out = [0u8; 8];
+
+        // A completion, then its poll.
+        let id = queue.submit(client, OBJECT_OP_READ, 1, 0, &[]).unwrap();
+        refused(&mut queue);
+        queue.service_next().unwrap();
+        refused(&mut queue);
+        queue.service_complete(id, 0, b"kept").unwrap();
+        refused(&mut queue);
+        // A buffer too small keeps it, still the client's to poll.
+        assert_eq!(
+            queue.poll(client, id, &mut out[..2]),
+            Err(SyscallQueueError::BufferTooSmall)
+        );
+        refused(&mut queue);
+        assert_eq!(queue.poll(client, id, &mut out), Ok(4));
+        assert_eq!(&out[..4], b"kept");
+
+        // A failure, then its poll.
+        let id = queue.submit(client, OBJECT_OP_READ, 1, 0, &[]).unwrap();
+        complete_next_with_status(&mut queue, OBJECT_STATUS_NOT_FOUND);
+        refused(&mut queue);
+        assert_eq!(
+            queue.poll(client, id, &mut out),
+            Err(SyscallQueueError::CompletionStatus(OBJECT_STATUS_NOT_FOUND))
+        );
+
+        // A staged request: its completion gives the buffer back, its poll the slot.
+        let id = queue
+            .submit_staged(client, OBJECT_OP_READ_AT, 1, 0, 0, 16, buffer_id(2), 0)
+            .unwrap();
+        queue.service_next_staged().unwrap();
+        assert_eq!(
+            queue.service_complete_staged(id, 0, 16),
+            Ok(Some(buffer_id(2)))
+        );
+        refused(&mut queue);
+        assert_eq!(queue.poll(client, id, &mut []), Ok(16));
+
+        // The service exits with it in service: requeued, still the client's.
+        let id = queue.submit(client, OBJECT_OP_READ, 1, 0, &[]).unwrap();
+        queue.service_next().unwrap();
+        assert_eq!(queue.requeue_in_service(), 1);
+        refused(&mut queue);
+        assert_eq!(queue.service_next().unwrap().request_id, id);
+        queue.service_complete(id, 0, &[]).unwrap();
+        assert_eq!(queue.poll(client, id, &mut out), Ok(0));
+
+        // Package loads for the client, withdrawn or not, leave its own slot.
+        let load = queue
+            .submit_kernel_load_at(client, OBJECT_OP_READ_AT, 1, 0, 0, &[0; 4])
+            .unwrap();
+        let id = queue.submit(client, OBJECT_OP_READ, 1, 0, &[]).unwrap();
+        refused(&mut queue);
+        queue.cancel_kernel_load(client, load);
+        refused(&mut queue);
+
+        // The client exits with its request held; a new process under its pid starts afresh.
+        assert_eq!(queue.reclaim_for_holder(client), 1);
+        assert_eq!(
+            queue.poll(client, id, &mut out),
+            Err(SyscallQueueError::InvalidRequest)
+        );
+        queue
+            .submit_staged(client, OBJECT_OP_WRITE_AT, 1, 0, 0, 16, buffer_id(3), 0)
+            .unwrap();
+        refused(&mut queue);
+        // And again, holding a pin: its exit releases that pin once and frees the slot.
+        let mut released = std::vec::Vec::new();
+        assert_eq!(
+            queue.reclaim_for_holder_releasing(client, |buffer| released.push(buffer)),
+            1
+        );
+        assert_eq!(released, [buffer_id(3)]);
+        assert!(queue.slots.iter().all(|slot| slot.state == SlotState::Free));
+        queue.submit(client, OBJECT_OP_READ, 1, 0, &[]).unwrap();
     }
 
     #[test]
