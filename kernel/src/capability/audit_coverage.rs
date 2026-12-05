@@ -215,7 +215,8 @@ const COVERAGE: &[(&str, &str, Coverage)] = &[
     ("service/handover.rs", "finish_start", Records),
     // #458: a file handle's folder is its parent's; the handle's use is authorized and
     // recorded by `authorize_current_class`, and a ledgered refusal records an access.
-    ("capability/object.rs", "authorize_object_op", Records),
+    // #537: `authorize_object_op` and the v2 submit go through this for an explicit holder.
+    ("capability/object.rs", "authorize_object_op_for", Records),
     // #561: the service role check is recorded by `authorize_service_role`; the table is read
     // again only to decide the report (`record_app_report`), whose install or removal records
     // this function writes.

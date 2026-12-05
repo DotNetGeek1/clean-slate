@@ -38,6 +38,10 @@ use clean_slate_native_abi::object::{
     OBJECT_STATUS_NAME_TOO_LONG, OBJECT_STATUS_NOT_A_FOLDER, OBJECT_STATUS_NOT_EMPTY,
     OBJECT_STATUS_REFUSED,
 };
+use clean_slate_native_abi::storage_v2::{
+    V2Completion, V2Header, V2Status, OBJECT_OP_V2_REQUEST, OBJECT_REQUEST_V2, V2_COMPLETION_BYTES,
+    V2_HEADER_BYTES,
+};
 
 /// The folder a folder directory names (#509): a folder handle's own id when it is a live
 /// folder, or a fixed-id folder ([`FOLDER_DIRECTORIES`]) found by its name in its parent.
@@ -517,6 +521,9 @@ pub fn serve<D: BlockDevice>(
     payload: &[u8],
     budget: u64,
 ) -> (u64, Option<Vec<u8>>) {
+    if is_v2_frame(request) {
+        return (OBJECT_STATUS_STORE_ERROR, None);
+    }
     let target = match admitted_object(store, request) {
         Ok(target) => target,
         Err(status) => return (status, None),
@@ -632,6 +639,10 @@ pub fn serve_recorded<D: BlockDevice>(
     mut report_app: impl FnMut(&AppChange),
     mut report_lost: impl FnMut(u64, FileAccess, u64) -> bool,
 ) -> (u64, Option<Vec<u8>>) {
+    // #537: a v2 frame never reaches the v1 rules, the store or the ledger.
+    if is_v2_frame(request) {
+        return (OBJECT_STATUS_STORE_ERROR, None);
+    }
     // #561: a change to an install record the service could not report is refused.
     let Ok(app_change) = apps_folder_rule(store, request, payload) else {
         return (OBJECT_STATUS_REFUSED, None);
@@ -664,6 +675,32 @@ pub fn serve_recorded<D: BlockDevice>(
         }
     }
     served
+}
+
+/// Whether `request` is a v2 frame (#537): its op or its flags say so. The kernel never sends
+/// one without the other, and the frame decoder refuses that; a v1 path refuses either.
+pub fn is_v2_frame(request: &ObjectServiceRequest) -> bool {
+    request.op == OBJECT_OP_V2_REQUEST || request.flags == OBJECT_REQUEST_V2
+}
+
+/// The storage service's answer to a v2 request (#537) until it is served on SlateFS (#550):
+/// [`V2Status::Unsupported`] for the request's sequence, nothing returned, generation 0. It
+/// takes the frame alone, not the store or the ledger: a v2 request reads, changes and records
+/// nothing. A header the kernel would never forward (it checked it at submit) is answered
+/// [`V2Status::Invalid`].
+pub fn answer_v2(request: &ObjectServiceRequest) -> [u8; V2_COMPLETION_BYTES] {
+    let header = &request.payload[..V2_HEADER_BYTES];
+    let status = match V2Header::decode(header) {
+        Ok(_) => V2Status::Unsupported,
+        Err(_) => V2Status::Invalid,
+    };
+    V2Completion {
+        status,
+        sequence: u64::from_le_bytes(header[8..16].try_into().unwrap()),
+        generation: 0,
+        returned: 0,
+    }
+    .encode()
 }
 
 /// What stopping did to the store (#374).
@@ -2404,5 +2441,149 @@ mod apps_folder_tests {
         assert!(store.lookup(apps, "planted.app").is_err());
         let home = resolve_folder_directory(&store, HOME).unwrap();
         assert_eq!(store.lookup(home, "note").unwrap().id, note);
+    }
+}
+
+#[cfg(test)]
+mod v2_tests {
+    use super::*;
+    use clean_slate_block::fake::FakeBlockDevice;
+    use clean_slate_block::{BlockDeviceId, BlockGeometry};
+    use clean_slate_native_abi::directory::HOME_DIRECTORY_ID;
+    use clean_slate_native_abi::storage_v2::{V2Attestation, V2Op, V2_ATTESTATION_BYTES};
+
+    /// A v2 frame as the kernel forwards it: the header, then the attestation.
+    fn frame(header: &V2Header) -> ObjectServiceRequest {
+        let mut request = ObjectServiceRequest::new(
+            5,
+            OBJECT_OP_V2_REQUEST,
+            header.object_id,
+            header.copy_in_len(),
+        );
+        request.flags = OBJECT_REQUEST_V2;
+        request.app = 0x21;
+        request.directory = HOME_DIRECTORY_ID;
+        request.payload[..V2_HEADER_BYTES].copy_from_slice(&header.encode());
+        request.payload[V2_HEADER_BYTES..V2_HEADER_BYTES + V2_ATTESTATION_BYTES].copy_from_slice(
+            &V2Attestation {
+                holder: 61,
+                session: 3,
+                capability: HOME_DIRECTORY_ID,
+                rights: 0b111,
+                capacity: 4096,
+            }
+            .encode(),
+        );
+        request
+    }
+
+    fn header(op: V2Op) -> V2Header {
+        let mut header = V2Header::new(op);
+        header.sequence = 0x5EED + u64::from(op.as_u16());
+        header.object_id = HOME_DIRECTORY_ID;
+        header.input_len = match op {
+            V2Op::Lookup | V2Op::CreateFile | V2Op::CreateFolder | V2Op::Remove | V2Op::Link => 4,
+            V2Op::Rename => 6,
+            V2Op::ReadAt | V2Op::WriteAt => 16,
+            _ => 0,
+        };
+        if op == V2Op::List {
+            header.arg = 8;
+        }
+        header
+    }
+
+    /// #537: until #550 every v2 request is answered `Unsupported` for its own sequence,
+    /// returning nothing; the answer is made from the frame alone.
+    #[test]
+    fn every_v2_request_is_answered_unsupported() {
+        for op in V2Op::ALL {
+            let header = header(op);
+            assert_eq!(header.validate(), Ok(()), "{op:?}");
+            let request = frame(&header);
+            assert_eq!(
+                ObjectServiceRequest::decode(&request.encode()),
+                Ok(request),
+                "{op:?}"
+            );
+            let completion = V2Completion::decode(&answer_v2(&request)).unwrap();
+            assert_eq!(
+                completion,
+                V2Completion {
+                    status: V2Status::Unsupported,
+                    sequence: header.sequence,
+                    generation: 0,
+                    returned: 0,
+                },
+                "{op:?}"
+            );
+            assert_eq!(
+                completion.check(header.sequence, V2_COMPLETION_BYTES as u64, 4096),
+                Ok(()),
+                "the kernel accepts it"
+            );
+        }
+        let mut bad = frame(&header(V2Op::Lookup));
+        bad.payload[4] = 1;
+        let completion = V2Completion::decode(&answer_v2(&bad)).unwrap();
+        assert_eq!(completion.status, V2Status::Invalid);
+        assert_eq!(completion.sequence, header(V2Op::Lookup).sequence);
+    }
+
+    /// #537, version confusion and the ledger: a v2 frame handed to the v1 service path is
+    /// refused before the store, the app rules or the ledger see it. Nothing is staged,
+    /// committed, recorded or reported.
+    #[test]
+    fn a_v2_frame_reaches_no_v1_service_path() {
+        let geometry = BlockGeometry::new(BlockDeviceId::new(26), 512, 2048, 8, false).unwrap();
+        let mut store = ObjectStore::format(FakeBlockDevice::new(geometry).unwrap()).unwrap();
+        ensure_folder_directories(&mut store).unwrap();
+        let generation = store.committed_generation();
+        let mut ledger = AccessLedger::new();
+        let mut frames = Vec::new();
+        for op in V2Op::ALL {
+            frames.push(frame(&header(op)));
+            // A v1 op number under the v2 flags.
+            let mut flagged =
+                ObjectServiceRequest::new(6, u64::from(op.as_u16()), HOME_DIRECTORY_ID, 4);
+            flagged.flags = OBJECT_REQUEST_V2;
+            flagged.directory = HOME_DIRECTORY_ID;
+            flagged.payload[..4].copy_from_slice(b"name");
+            frames.push(flagged);
+        }
+        // The v2 op under the v1 flags.
+        let mut bare = frame(&header(V2Op::CreateFile));
+        bare.flags = 0;
+        frames.push(bare);
+        for request in &frames {
+            let (mut reported, mut apps, mut lost) = (0, 0, 0);
+            let served = serve_recorded(
+                &mut store,
+                &mut ledger,
+                request,
+                b"name",
+                4 * 1024 * 1024,
+                0,
+                |_, _, _| reported += 1,
+                |_| apps += 1,
+                // #623: nor is a lost-repeats report attached to a v2 frame.
+                |_, _, _| {
+                    lost += 1;
+                    true
+                },
+            );
+            assert_eq!(served, (OBJECT_STATUS_STORE_ERROR, None), "{request:?}");
+            assert_eq!(
+                serve(&mut store, request, b"name", 4 * 1024 * 1024),
+                (OBJECT_STATUS_STORE_ERROR, None)
+            );
+            assert_eq!((reported, apps, lost), (0, 0, 0));
+            assert!(is_v2_frame(request));
+        }
+        assert!(!store.has_uncommitted());
+        assert_eq!(store.committed_generation(), generation);
+        let mut v1 = ObjectServiceRequest::new(7, OBJECT_OP_LIST, HOME_DIRECTORY_ID, 0);
+        v1.directory = HOME_DIRECTORY_ID;
+        assert!(!is_v2_frame(&v1));
     }
 }
