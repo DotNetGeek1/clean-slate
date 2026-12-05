@@ -2,9 +2,9 @@
 //! storage service only checks that what arrives is already a valid name.
 //!
 //! A name is valid UTF-8 in Unicode Normalization Form C, 1 to 255 bytes after normalisation,
-//! case-sensitive and case-preserving (`docs/SLATEFS-CORE.md` section 1). [`normalize`] turns any
-//! canonically equivalent spelling into the same bytes, or refuses it with [`InvalidName`]; it
-//! never truncates. [`UNICODE_VERSION`] is the Unicode version both sides are pinned to, in the
+//! case-sensitive and case-preserving, never `.` or `..`, with no NUL or `/` (`docs/SLATEFS-CORE.md`
+//! section 1). [`normalize`] turns any canonically equivalent spelling into the same bytes, or
+//! refuses it with [`InvalidName`]; it never truncates. [`UNICODE_VERSION`] is the Unicode version both sides are pinned to, in the
 //! encoding the volume record stores. The v2 storage client (#537, #551) calls this; the v4
 //! storage protocol keeps its own name rules.
 

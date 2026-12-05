@@ -69,6 +69,13 @@ fn the_vectors_are_all_there() {
         .all(|column| column.len() <= MAX_NAME_BYTES)));
 }
 
+/// The reserved forms, written out independently of the crate: exactly `.` or `..`, or holding
+/// NUL or `/`. A few test-file columns are reserved (for example U+2024's compatibility forms
+/// are `.`); the tests expect `Reserved` for those.
+fn is_reserved(text: &str) -> bool {
+    text == "." || text == ".." || text.contains('\0') || text.contains('/')
+}
+
 /// The service check accepts exactly the NFC column of each line: `c2` and `c4` are NFC, and any
 /// other column is NFC only when it equals its line's NFC form.
 #[test]
@@ -78,7 +85,14 @@ fn service_check_accepts_exactly_the_nfc_forms() {
         let [c1, c2, c3, c4, c5] = &line.columns;
         for (column, nfc) in [(c1, c2), (c2, c2), (c3, c2), (c4, c4), (c5, c4)] {
             let valid = validate(column.as_bytes());
-            if column == nfc {
+            if is_reserved(column) {
+                assert_eq!(
+                    valid,
+                    Err(InvalidName::Reserved),
+                    "{} {column:?}",
+                    line.part
+                );
+            } else if column == nfc {
                 assert_eq!(valid, Ok(column.as_str()), "{} {column:?}", line.part);
                 accepted += 1;
             } else {
@@ -161,12 +175,57 @@ fn quick_check_answers() {
     assert_eq!(validate("a\u{1161}".as_bytes()), Ok("a\u{1161}"));
 }
 
-/// The core spec states no reserved names (section 1, Names; section 7: lookup/create names are
-/// "NFC UTF-8 bytes (1–255)"). Refusing any needs a reviewed amendment to the Names row first,
-/// so these are valid names today and this test changes with that amendment.
+/// `docs/SLATEFS-CORE.md` section 1 (Names): a name may not be `.` or `..` and may not contain
+/// U+0000 NUL or U+002F `/`, as the v1 folder operations already refuse.
 #[test]
-fn the_spec_reserves_no_names_yet() {
-    for name in [".", "..", "a/b", "/", "\0", "a\0b", " ", "\u{feff}"] {
+fn dot_and_dot_dot_are_reserved() {
+    assert_eq!(validate(b"."), Err(InvalidName::Reserved));
+    assert_eq!(validate(b".."), Err(InvalidName::Reserved));
+}
+
+#[test]
+fn names_containing_nul_or_slash_are_reserved() {
+    for name in [
+        "/", "a/b", "/a", "a/", "\0", "a\0b", "\0a", "a\0", "./", "\u{e9}/",
+    ] {
+        assert_eq!(
+            validate(name.as_bytes()),
+            Err(InvalidName::Reserved),
+            "{name:?}"
+        );
+    }
+}
+
+#[test]
+fn names_that_merely_contain_dots_are_valid() {
+    for name in [
+        "a.b", "...", ".hidden", "a.", ". ", " .", "..a", "a..", ".\u{301}",
+    ] {
+        assert_eq!(validate(name.as_bytes()), Ok(name), "{name:?}");
+    }
+}
+
+/// NFC is canonical only: the compatibility look-alikes of `/` and `.` are ordinary characters,
+/// not the reserved ones, and stay valid names.
+#[test]
+fn compatibility_look_alikes_are_valid_names() {
+    for name in [
+        "\u{ff0f}", // FULLWIDTH SOLIDUS
+        "\u{2215}", // DIVISION SLASH
+        "\u{2024}", // ONE DOT LEADER
+        "\u{ff0e}", // FULLWIDTH FULL STOP
+        "\u{2024}\u{2024}",
+        "\u{ff0e}\u{ff0e}",
+        "a\u{ff0f}b",
+        "a\u{2215}b",
+    ] {
+        assert_eq!(validate(name.as_bytes()), Ok(name), "{name:?}");
+    }
+}
+
+#[test]
+fn other_unusual_characters_are_valid() {
+    for name in [" ", "\u{feff}", "\\", "a\u{338}"] {
         assert_eq!(validate(name.as_bytes()), Ok(name), "{name:?}");
     }
 }
@@ -210,7 +269,18 @@ mod normalize {
         for line in vectors() {
             let [c1, c2, c3, c4, c5] = &line.columns;
             for (column, expected) in [(c1, c2), (c2, c2), (c3, c2), (c4, c4), (c5, c4)] {
-                assert_eq!(&nfc(column), expected, "{} NFC({column:?})", line.part);
+                if is_reserved(expected) {
+                    // NFC neither creates nor removes `.`, NUL or `/`.
+                    assert!(is_reserved(column), "{} {column:?}", line.part);
+                    assert_eq!(
+                        normalize(column.as_bytes()),
+                        Err(InvalidName::Reserved),
+                        "{} {column:?}",
+                        line.part
+                    );
+                } else {
+                    assert_eq!(&nfc(column), expected, "{} NFC({column:?})", line.part);
+                }
             }
         }
     }
@@ -230,7 +300,7 @@ mod normalize {
         assert!(listed.len() > 5000);
         let mut buffer = [0; 4];
         for c in (0..=0x10_ffff).filter_map(char::from_u32) {
-            if listed.contains(&c) {
+            if listed.contains(&c) || matches!(c, '.' | '/' | '\0') {
                 continue;
             }
             let text = c.encode_utf8(&mut buffer);
@@ -303,7 +373,42 @@ mod normalize {
         // A long run of marks on one base is bounded too.
         let marks = "a".to_string() + &"\u{301}".repeat(2000);
         assert_eq!(normalize(marks.as_bytes()), Err(InvalidName::TooLong));
-        assert_eq!(normalize(b"."), Ok(normalize(b".").unwrap()));
+        assert_eq!(normalize(b"."), Err(InvalidName::Reserved));
         assert_eq!(normalize(b"Readme").unwrap().as_str(), "Readme");
+    }
+
+    #[test]
+    fn reserved_forms_are_refused_before_and_after_normalisation() {
+        for input in [".", "..", "/", "a/b", "\0", "a\0b", "e\u{301}/"] {
+            assert_eq!(
+                normalize(input.as_bytes()),
+                Err(InvalidName::Reserved),
+                "{input:?}"
+            );
+        }
+        for name in ["a.b", "...", ".hidden", ".\u{301}"] {
+            assert_eq!(nfc(name), name, "{name:?}");
+        }
+        // No character's NFC is or holds `/`, NUL or `.` unless it is that character, so a
+        // reserved result can only come from a reserved input.
+        let mut buffer = [0; 4];
+        for c in (0..=0x10_ffff).filter_map(char::from_u32) {
+            let text = c.encode_utf8(&mut buffer);
+            match normalize(text.as_bytes()) {
+                Ok(name) => assert!(
+                    !name.as_str().contains(['.', '/', '\0']) || name.as_str() == text,
+                    "U+{:04X}",
+                    c as u32
+                ),
+                Err(error) => {
+                    assert_eq!(error, InvalidName::Reserved, "U+{:04X}", c as u32);
+                    assert!(matches!(c, '.' | '/' | '\0'), "U+{:04X}", c as u32);
+                }
+            }
+        }
+        // The look-alikes keep their own bytes under NFC.
+        for name in ["\u{ff0f}", "\u{2215}", "\u{2024}", "\u{ff0e}"] {
+            assert_eq!(nfc(name), name, "{name:?}");
+        }
     }
 }

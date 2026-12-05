@@ -127,6 +127,10 @@ def generate_tables(ucd: Path) -> str:
     for cp in range(S_BASE, S_BASE + S_COUNT):
         assert cp not in canonical and cp not in nfc_qc and cp not in ccc
     assert all(0 < value < 256 for value in ccc.values())
+    # The reserved forms (`.`, `..`, NUL, `/`) give the same answer before and after NFC only if
+    # no canonical decomposition contains one of those characters (src/lib.rs `reserved`).
+    for parts in canonical.values():
+        assert not {0x00, 0x2E, 0x2F} & set(parts), "a canonical decomposition holds NUL, . or /"
     max_decomposition = max(
         len(full_decomposition(cp, canonical))
         for cp in list(canonical) + [S_BASE, S_BASE + 1]

@@ -2,9 +2,9 @@
 //!
 //! `docs/SLATEFS-CORE.md` section 1 (Names) states the whole rule: a name is valid UTF-8 in
 //! Unicode Normalization Form C, 1 to 255 bytes after normalisation, case-sensitive and
-//! case-preserving. Nothing else is refused (no reserved names): extra rules need a reviewed
-//! amendment to that row first. A name that breaks the rule is [`InvalidName`]; nothing here
-//! truncates or rewrites a name to make it fit.
+//! case-preserving, never `.` or `..`, and containing no U+0000 NUL or U+002F `/` (the same forms
+//! the v1 folder operations refuse). Nothing else is refused. A name that breaks the rule is
+//! [`InvalidName`]; nothing here truncates or rewrites a name to make it fit.
 //!
 //! Two halves, split so the storage service carries the smaller tables (section 9, FS3 row):
 //!
@@ -51,9 +51,24 @@ pub enum InvalidName {
     /// Valid UTF-8 but not in Normalization Form C (only [`validate`] returns this; the runtime
     /// normalises first).
     NotNfc,
+    /// Exactly `.` or `..`, or containing U+0000 NUL or U+002F `/`.
+    Reserved,
 }
 
-/// Whether `bytes` is a valid name as it stands: UTF-8, 1 to 255 bytes, already NFC. Returns the
+/// Whether `name` is one of the reserved forms: exactly `.` or `..`, or containing NUL or `/`.
+///
+/// NFC never creates or removes any of these: no character's canonical decomposition contains
+/// U+0000, U+002E or U+002F (the generator checks this), and none of the three composes with
+/// anything. Only compatibility mappings, which NFC does not apply, lead to them: FULLWIDTH
+/// SOLIDUS U+FF0F, DIVISION SLASH U+2215, ONE DOT LEADER U+2024 and FULLWIDTH FULL STOP U+FF0E stay
+/// themselves and are ordinary name characters. So the rule gives the same answer before and
+/// after normalisation; [`normalize`] still checks both.
+fn reserved(name: &str) -> bool {
+    name == "." || name == ".." || name.bytes().any(|byte| byte == 0 || byte == b'/')
+}
+
+/// Whether `bytes` is a valid name as it stands: UTF-8, 1 to 255 bytes, not reserved, already
+/// NFC. Returns the
 /// name as text. This is the storage service's check; it never normalises on the caller's behalf.
 pub fn validate(bytes: &[u8]) -> Result<&str, InvalidName> {
     if bytes.is_empty() {
@@ -64,6 +79,10 @@ pub fn validate(bytes: &[u8]) -> Result<&str, InvalidName> {
         return Err(InvalidName::TooLong);
     }
     let name = core::str::from_utf8(bytes).map_err(|_| InvalidName::NotUtf8)?;
+    // An NFC string is its own normal form, so this is also the check after normalisation.
+    if reserved(name) {
+        return Err(InvalidName::Reserved);
+    }
     match quick_check(name) {
         QuickCheck::Yes => Ok(name),
         QuickCheck::No => Err(InvalidName::NotNfc),
@@ -116,7 +135,8 @@ impl core::fmt::Debug for Name {
 
 /// The NFC form of `input` as a name: the runtime's half. Canonically equivalent inputs give the
 /// same bytes, and the result always passes [`validate`]. Refuses empty input, input that is not
-/// UTF-8, and input whose NFC form is longer than [`MAX_NAME_BYTES`]; never truncates.
+/// UTF-8, a reserved form (before or after normalisation), and input whose NFC form is longer than
+/// [`MAX_NAME_BYTES`]; never truncates.
 #[cfg(feature = "normalize")]
 pub fn normalize(input: &[u8]) -> Result<Name, InvalidName> {
     if input.is_empty() {
@@ -129,6 +149,9 @@ pub fn normalize(input: &[u8]) -> Result<Name, InvalidName> {
         return Err(InvalidName::TooLong);
     }
     let text = core::str::from_utf8(input).map_err(|_| InvalidName::NotUtf8)?;
+    if reserved(text) {
+        return Err(InvalidName::Reserved);
+    }
     let mut scratch = Scratch::new();
     for c in text.chars() {
         decompose(c as u32, &mut scratch)?;
@@ -148,6 +171,9 @@ pub fn normalize(input: &[u8]) -> Result<Name, InvalidName> {
         len = end;
     }
     name.len = u8::try_from(len).map_err(|_| InvalidName::TooLong)?;
+    if reserved(name.as_str()) {
+        return Err(InvalidName::Reserved);
+    }
     Ok(name)
 }
 
