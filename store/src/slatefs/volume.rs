@@ -499,15 +499,16 @@ pub struct VolumeFaults {
     pub planner: Option<PlannerFault>,
 }
 
-/// Without `test-hooks` no fault can be armed: every flag stays false.
+/// Without `test-hooks` no fault can be armed, and the fault paths compile away (#660).
 #[cfg(not(feature = "test-hooks"))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct VolumeFaults {
-    omit_first_flush: bool,
-    both_copies_one_flush: bool,
-    single_copy: bool,
-}
+struct VolumeFaults;
 
+// The same call for both shapes of `VolumeFaults`.
+#[cfg_attr(
+    not(feature = "test-hooks"),
+    allow(clippy::default_constructed_unit_structs)
+)]
 fn no_faults() -> VolumeFaults {
     VolumeFaults::default()
 }
@@ -1049,7 +1050,7 @@ impl<D: BlockDevice> Volume<D> {
         self.poisoned = true;
         self.selector_writes = 0;
         let summary = plan.publish(&mut self.io)?;
-        if !self.faults.omit_first_flush {
+        if !self.omit_first_flush_fault() {
             self.io.flush()?;
         }
         self.publish_selector(&next)?;
@@ -1097,6 +1098,7 @@ impl<D: BlockDevice> Volume<D> {
     /// ([`SlateError::PublicationIncomplete`]).
     fn publish_selector(&mut self, next: &Selector) -> Result<(), SlateError> {
         let slot = next.slot();
+        #[cfg(feature = "test-hooks")]
         if self.faults.both_copies_one_flush || self.faults.single_copy {
             return self.publish_selector_with_fault(next);
         }
@@ -1131,8 +1133,22 @@ impl<D: BlockDevice> Volume<D> {
         Err(SlateError::PublicationIncomplete)
     }
 
+    /// Whether a negative control skips the flush between the pages and the selector
+    /// (always false without `test-hooks`).
+    fn omit_first_flush_fault(&self) -> bool {
+        #[cfg(feature = "test-hooks")]
+        {
+            self.faults.omit_first_flush
+        }
+        #[cfg(not(feature = "test-hooks"))]
+        {
+            false
+        }
+    }
+
     /// The negative controls' broken publications (tests only): both copies before one
     /// flush, or one copy only.
+    #[cfg(feature = "test-hooks")]
     fn publish_selector_with_fault(&mut self, next: &Selector) -> Result<(), SlateError> {
         let slot = next.slot();
         self.io.write_selector(slot, 0, &next.encode_copy(0)?)?;
@@ -1232,7 +1248,16 @@ impl<D: BlockDevice> RecoveryInspection<D> {
             None => establish(&copies).err(),
         };
         let newest_claimed = claimed.iter().flatten().flatten().copied().max();
-        candidates.sort_by(|a, b| b.generation.cmp(&a.generation));
+        // Newest first. A stable insertion sort of at most four candidates: selectors of the
+        // same generation keep the order they were found in, as `sort_by` would keep them,
+        // without linking a general slice sort (#660).
+        for index in 1..candidates.len() {
+            let mut at = index;
+            while at > 0 && candidates[at - 1].generation < candidates[at].generation {
+                candidates.swap(at - 1, at);
+                at -= 1;
+            }
+        }
         let mut skipped = Vec::new();
         let mut last = SlateError::Corrupt(Corruption::NoValidSelector);
         for selector in candidates {
@@ -1358,8 +1383,8 @@ impl<D: BlockDevice> RecoveryInspection<D> {
 
 /// Checks every root `selector` names before a mount accepts it, and returns the allocator
 /// state and the volume record.
-fn validate_roots<S: PageStore>(
-    store: &mut S,
+fn validate_roots(
+    store: &mut dyn PageStore,
     selector: &Selector,
 ) -> Result<(AllocatorState, VolumeRecord), SlateError> {
     let page_count = selector.page_count;

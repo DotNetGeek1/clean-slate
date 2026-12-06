@@ -109,8 +109,8 @@ pub struct FreeTreeContents {
 /// record, and ranges in order with a gap between each two. Whether a node lies in a free
 /// range is the caller's check ([`super::AllocatorState::open`] refuses it, the scrub
 /// reports it).
-pub fn read_free_tree<S: PageStore>(
-    store: &mut S,
+pub fn read_free_tree(
+    store: &mut dyn PageStore,
     root: PageRef,
     page_count: u64,
 ) -> Result<FreeTreeContents, SlateError> {
@@ -144,9 +144,9 @@ pub fn read_free_tree<S: PageStore>(
 }
 
 /// The free range holding `page` or, failing that, the last free range below it.
-pub fn free_range_at_or_below<S: PageStore>(
+pub fn free_range_at_or_below(
     tree: &BTree,
-    store: &mut S,
+    store: &mut dyn PageStore,
     page: u64,
     page_count: u64,
 ) -> Result<Option<FreeRange>, SlateError> {
@@ -161,9 +161,9 @@ pub fn free_range_at_or_below<S: PageStore>(
 }
 
 /// Whether any page of `start..start + count` is free in `tree`.
-pub fn free_tree_overlaps<S: PageStore>(
+pub fn free_tree_overlaps(
     tree: &BTree,
-    store: &mut S,
+    store: &mut dyn PageStore,
     range: FreeRange,
     page_count: u64,
 ) -> Result<bool, SlateError> {
