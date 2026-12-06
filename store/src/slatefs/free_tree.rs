@@ -3,7 +3,7 @@
 //! Each leaf record is tag `0x01` and the big-endian first page (the key), and the schema
 //! version `1` and the little-endian nonzero page count (the value). Ranges never overlap
 //! and never touch (adjacent free ranges are always merged into one), lie inside the
-//! volume, and never include the selector pages 0 and 1. A reader checks all of that, and
+//! volume, and never include the selector pages 0 to 3. A reader checks all of that, and
 //! refuses a tree that breaks it.
 
 use alloc::vec;
@@ -25,10 +25,11 @@ pub const FREE_RECORD_VERSION: u8 = 1;
 pub const FREE_KEY_BYTES: usize = 9;
 /// Bytes in a free-range value: the version and the little-endian page count.
 pub const FREE_VALUE_BYTES: usize = 9;
-/// Where format puts the genesis free root (section 3, "Genesis reserves pages 0-4").
-pub const GENESIS_FREE_ROOT_PAGE: u64 = 4;
+/// Where format puts the genesis free root (section 3, "Genesis reserves pages 0-6": the
+/// four selector copies and the three roots).
+pub const GENESIS_FREE_ROOT_PAGE: u64 = 6;
 /// The first page genesis leaves free.
-pub const GENESIS_FIRST_FREE_PAGE: u64 = 5;
+pub const GENESIS_FIRST_FREE_PAGE: u64 = 7;
 
 /// The identity of the free-extent tree: tree 3, owner 0.
 pub fn free_tree_identity() -> Result<TreeIdentity, SlateError> {
@@ -74,7 +75,7 @@ pub fn decode_free_record(
 }
 
 /// The free root a fresh volume of `page_count` pages starts with: one leaf at page
-/// [`GENESIS_FREE_ROOT_PAGE`], born in generation 0, holding `5..page_count`.
+/// [`GENESIS_FREE_ROOT_PAGE`], born in generation 0, holding `7..page_count`.
 pub fn genesis_free_root(page_count: u64) -> Result<(Vec<u8>, PageRef), SlateError> {
     if page_count < MIN_VOLUME_PAGES {
         return Err(GeometryError::TooFewPages(page_count).into());

@@ -12,10 +12,23 @@ pub const PAGE_SIZE: usize = 4096;
 const PAGE_BYTES: u32 = 4096;
 /// The smallest volume, in pages.
 pub const MIN_VOLUME_PAGES: u64 = 256;
-/// Pages 0 and 1 hold the two selector slots and are never allocated.
+/// Selector slots (banks): generation g is published in slot g mod 2.
 pub const SELECTOR_SLOTS: u64 = 2;
+/// Independently stored copies of each slot's selector (mirrored selectors, #541).
+pub const SELECTOR_COPIES: u64 = 2;
+/// Pages 0 to 3 hold the selector copies (copy c of slot s on page s + 2c: slot 0 on
+/// pages 0 and 2, slot 1 on pages 1 and 3) and are never allocated.
+pub const SELECTOR_PAGES: u64 = SELECTOR_SLOTS * SELECTOR_COPIES;
 /// The first page a node may live in.
-pub const FIRST_TREE_PAGE: u64 = SELECTOR_SLOTS;
+pub const FIRST_TREE_PAGE: u64 = SELECTOR_PAGES;
+
+/// The page holding copy `copy` of selector slot `slot`, or `None` past the four copies.
+pub const fn selector_page(slot: u64, copy: u64) -> Option<u64> {
+    if slot >= SELECTOR_SLOTS || copy >= SELECTOR_COPIES {
+        return None;
+    }
+    Some(slot + SELECTOR_SLOTS * copy)
+}
 
 /// The volume's page geometry over its device: 4096-byte pages over 512- or 4096-byte
 /// logical sectors, page `p` at LBA `p * (4096 / sector size)`.
@@ -91,7 +104,8 @@ impl VolumeGeometry {
             .ok_or(GeometryError::AddressOverflow)?)
     }
 
-    /// Checks that `page` may hold a node: inside the volume and not a selector page.
+    /// Checks that `page` may hold a node: inside the volume and not a selector page
+    /// (pages 0 to 3).
     pub fn check_node_page(&self, page: u64) -> Result<(), SlateError> {
         if page < FIRST_TREE_PAGE {
             return Err(GeometryError::SelectorPage(page).into());
@@ -129,6 +143,12 @@ impl<D: BlockDevice> PageIo<D> {
         Ok(Self { device, geometry })
     }
 
+    /// Page I/O over `device` with a geometry already checked against it
+    /// ([`VolumeGeometry::new`] on `device.geometry()`).
+    pub(crate) const fn with_geometry(device: D, geometry: VolumeGeometry) -> Self {
+        Self { device, geometry }
+    }
+
     pub const fn geometry(&self) -> VolumeGeometry {
         self.geometry
     }
@@ -145,17 +165,24 @@ impl<D: BlockDevice> PageIo<D> {
         self.device
     }
 
-    /// Reads selector `slot`, the first logical sector of page `slot`, into `sector`.
-    pub fn read_selector(&mut self, slot: u8, sector: &mut [u8]) -> Result<(), SlateError> {
-        let lba = self.selector_lba(slot)?;
+    /// Reads copy `copy` of selector `slot`, the first logical sector of its page
+    /// ([`selector_page`]), into `sector`.
+    pub fn read_selector(
+        &mut self,
+        slot: u8,
+        copy: u8,
+        sector: &mut [u8],
+    ) -> Result<(), SlateError> {
+        let lba = self.selector_lba(slot, copy)?;
         self.check_len(sector.len(), self.geometry.sector_size)?;
         self.device.read_blocks(lba, 1, sector)?;
         Ok(())
     }
 
-    /// Writes selector `slot`; the rest of the selector page is never written.
-    pub fn write_selector(&mut self, slot: u8, sector: &[u8]) -> Result<(), SlateError> {
-        let lba = self.selector_lba(slot)?;
+    /// Writes copy `copy` of selector `slot`; the rest of the selector page is never
+    /// written.
+    pub fn write_selector(&mut self, slot: u8, copy: u8, sector: &[u8]) -> Result<(), SlateError> {
+        let lba = self.selector_lba(slot, copy)?;
         self.check_len(sector.len(), self.geometry.sector_size)?;
         self.device.write_blocks(lba, 1, sector)?;
         Ok(())
@@ -165,11 +192,13 @@ impl<D: BlockDevice> PageIo<D> {
         Ok(self.device.flush()?)
     }
 
-    fn selector_lba(&self, slot: u8) -> Result<u64, SlateError> {
+    fn selector_lba(&self, slot: u8, copy: u8) -> Result<u64, SlateError> {
         if u64::from(slot) >= SELECTOR_SLOTS {
             return Err(GeometryError::InvalidSlot(slot).into());
         }
-        self.geometry.page_lba(u64::from(slot))
+        let page = selector_page(u64::from(slot), u64::from(copy))
+            .ok_or(GeometryError::InvalidCopy(copy))?;
+        self.geometry.page_lba(page)
     }
 
     fn check_len(&self, len: usize, expected: u32) -> Result<(), SlateError> {

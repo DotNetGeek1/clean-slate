@@ -30,8 +30,9 @@
 //!   and every armed fault are gone.
 //!
 //! A crash plan may persist any subset of the pending patches in any order,
-//! including overlapping writes to one LBA, and tear one patch at a byte
-//! offset as defence in depth. [`exhaustive_plans`] enumerates every subset
+//! including overlapping writes to one LBA, and tear a patch at a byte offset
+//! as defence in depth; a plan may tear several patches in one power loss
+//! ([`multi_tear_plans`] tears whole sets of pending writes). [`exhaustive_plans`] enumerates every subset
 //! and order up to [`EXHAUSTIVE_PATCH_LIMIT`] patches; [`sampled_plans`],
 //! [`whole_write_plans`] and [`write_prefix_plans`] are deterministic samples
 //! for larger cases.
@@ -753,6 +754,70 @@ pub fn write_prefix_plans(pending: &[Patch], rng: &mut SplitMix64) -> Vec<Vec<Cr
     plans
 }
 
+/// Plans that tear several pending writes in one power loss: for every pending
+/// write, the patches before a randomly chosen one persist and that patch tears
+/// at a random byte inside it (a write of one byte-long patch persists
+/// instead). One plan tears every pending write; `samples` more tear a random
+/// nonempty subset of them and persist or drop each other write whole, in a
+/// random order. Existing plan generators are unchanged.
+pub fn multi_tear_plans(
+    pending: &[Patch],
+    samples: usize,
+    rng: &mut SplitMix64,
+) -> Vec<Vec<CrashStep>> {
+    let mut writes: Vec<(usize, Vec<usize>)> = Vec::new();
+    for (index, patch) in pending.iter().enumerate() {
+        match writes.last_mut() {
+            Some((write, patches)) if *write == patch.write => patches.push(index),
+            _ => writes.push((patch.write, alloc::vec![index])),
+        }
+    }
+    if writes.is_empty() {
+        return Vec::new();
+    }
+    let tear = |patches: &[usize], rng: &mut SplitMix64| -> Vec<CrashStep> {
+        let at = rng.below(patches.len());
+        let mut steps: Vec<CrashStep> = patches[..at]
+            .iter()
+            .copied()
+            .map(CrashStep::Persist)
+            .collect();
+        let patch = patches[at];
+        let len = pending[patch].data.len();
+        if len > 1 {
+            steps.push(CrashStep::Tear {
+                patch,
+                bytes: 1 + rng.below(len - 1),
+            });
+        } else {
+            steps.push(CrashStep::Persist(patch));
+        }
+        steps
+    };
+    let mut plans = Vec::new();
+    let mut all = Vec::new();
+    for (_, patches) in &writes {
+        all.extend(tear(patches, rng));
+    }
+    plans.push(all);
+    for _ in 0..samples {
+        let mut order: Vec<usize> = (0..writes.len()).collect();
+        rng.shuffle(&mut order);
+        let torn = 1 + rng.below(writes.len());
+        let mut plan = Vec::new();
+        for (rank, write) in order.into_iter().enumerate() {
+            let patches = &writes[write].1;
+            if rank < torn {
+                plan.extend(tear(patches, rng));
+            } else if rng.coin() {
+                plan.extend(patches.iter().copied().map(CrashStep::Persist));
+            }
+        }
+        plans.push(plan);
+    }
+    plans
+}
+
 /// What a crash test reports when an invariant breaks: enough to replay the
 /// case (the seed and the operation the crash ended the run at), the sector
 /// choices of the plan, and the durable image that broke it.
@@ -869,6 +934,51 @@ mod tests {
 
     fn other_error() -> BlockIoError {
         BlockIoError::Transport(BlockTransportError::ResetRequired)
+    }
+
+    #[test]
+    fn multi_tear_plans_tear_several_writes_in_one_power_loss() {
+        let mut device = FaultDevice::new(geometry(), FaultConfig::default());
+        for (lba, byte) in [(1, 0x11), (3, 0x33), (5, 0x55)] {
+            device.write_blocks(lba, 1, &sector(byte)).unwrap();
+        }
+        let pending = device.pending();
+        let mut rng = SplitMix64(7);
+        let plans = multi_tear_plans(&pending, 4, &mut rng);
+        assert_eq!(plans.len(), 5);
+        // The first plan tears all three writes: each sector holds a nonempty strict
+        // prefix of its new bytes over zeros.
+        assert_eq!(
+            plans[0]
+                .iter()
+                .filter(|step| matches!(step, CrashStep::Tear { .. }))
+                .count(),
+            3
+        );
+        let image = device.crash_image(&plans[0]);
+        for (lba, byte) in [(1usize, 0x11u8), (3, 0x33), (5, 0x55)] {
+            let stored = stored(&image, lba);
+            let written = stored.iter().take_while(|b| **b == byte).count();
+            assert!(written > 0 && written < SECTOR, "lba {lba}: {written}");
+            assert!(stored[written..].iter().all(|b| *b == 0));
+        }
+        // Every plan tears at least one write and names each patch at most once.
+        for plan in &plans {
+            assert!(plan
+                .iter()
+                .any(|step| matches!(step, CrashStep::Tear { .. })));
+            let mut named: Vec<usize> = plan
+                .iter()
+                .map(|step| match step {
+                    CrashStep::Persist(index) | CrashStep::Tear { patch: index, .. } => *index,
+                    CrashStep::FlipBit { .. } => unreachable!(),
+                })
+                .collect();
+            named.sort_unstable();
+            named.dedup();
+            assert_eq!(named.len(), plan.len());
+        }
+        assert!(multi_tear_plans(&[], 3, &mut rng).is_empty());
     }
 
     #[test]

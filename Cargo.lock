@@ -468,6 +468,7 @@ dependencies = [
  "chacha20poly1305",
  "clean-slate-block",
  "clean-slate-capability",
+ "clean-slate-names",
  "clean-slate-native-abi",
  "clean-slate-service-fixtures",
  "clean-slate-store",

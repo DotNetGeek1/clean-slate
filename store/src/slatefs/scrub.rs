@@ -2,7 +2,7 @@
 //! pages they reach independently of the allocator's bookkeeping, and compares it with what
 //! the free tree and the deferred-free list claim.
 //!
-//! Every page of the volume other than the two selector pages must be exactly one of
+//! Every page of the volume other than the four selector pages must be exactly one of
 //! reachable, free or retired. A page in none is a leak; a page reached twice, or reached
 //! and free, or reached and retired, or free and retired, is doubly claimed. The scrub
 //! reports both instead of failing on them; it fails only on a page it cannot read or
@@ -176,7 +176,10 @@ pub fn scrub<S: PageStore>(store: &mut S, roots: &VolumeRoots) -> Result<ScrubRe
 }
 
 /// A directory record: its dataset ID and data-tree root.
-fn decode_directory_record(key: &[u8], value: &[u8]) -> Result<(u64, PageRef), SlateError> {
+pub(super) fn decode_directory_record(
+    key: &[u8],
+    value: &[u8],
+) -> Result<(u64, PageRef), SlateError> {
     if key.len() != DIRECTORY_KEY_BYTES
         || key.first() != Some(&DIRECTORY_DATASET_TAG)
         || value.len() != DIRECTORY_VALUE_BYTES

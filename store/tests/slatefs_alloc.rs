@@ -21,8 +21,9 @@ use clean_slate_store::slatefs::{
     AllocatorState, BTree, ChildEntry, Corruption, FreeRange, NodeBody, NodeExpectation,
     PageAllocator, PageIo, PageRanges, PageRef, PageStore, PlanSummary, PlannerFault, Record,
     ScrubReport, SlateError, SpaceTransaction, StagedStore, TreeId, TreeIdentity, VolumeRoots,
-    DEFERRED_RANGES_PER_NODE, EMERGENCY_HEADROOM_PAGES, INITIAL_POOL_PAGES, MAX_METADATA_PAGES,
-    MAX_PAYLOAD_PAGES, MIN_NEXT_COMMIT_PAGES, PAGE_SIZE,
+    DEFERRED_RANGES_PER_NODE, EMERGENCY_HEADROOM_PAGES, FIRST_TREE_PAGE,
+    GENESIS_DIRECTORY_ROOT_PAGE, GENESIS_FREE_ROOT_PAGE, GENESIS_SECURITY_ROOT_PAGE,
+    INITIAL_POOL_PAGES, MAX_METADATA_PAGES, MAX_PAYLOAD_PAGES, MIN_NEXT_COMMIT_PAGES, PAGE_SIZE,
 };
 
 const DATASET: u64 = 1;
@@ -227,30 +228,41 @@ struct Volume {
 }
 
 impl Volume {
-    /// Formats `pages` pages as genesis would (roots at pages 2, 3 and 4), then creates the
-    /// dataset in generation 1.
+    /// Formats `pages` pages as genesis would (roots at pages 4, 5 and 6, after the four
+    /// selector copies), then creates the dataset in generation 1.
     fn new(pages: u64) -> Self {
         let mut device = Device::new(pages);
         let (bytes, directory) = encode_node(
             TreeId::DatasetDirectory,
             0,
-            2,
+            GENESIS_DIRECTORY_ROOT_PAGE,
             0,
             0,
             &NodeBody::Leaf(Vec::new()),
         )
         .unwrap();
-        device.write_page(2, &bytes).unwrap();
-        let (bytes, security) =
-            encode_node(TreeId::Security, 0, 3, 0, 0, &NodeBody::Leaf(Vec::new())).unwrap();
-        device.write_page(3, &bytes).unwrap();
+        device
+            .write_page(GENESIS_DIRECTORY_ROOT_PAGE, &bytes)
+            .unwrap();
+        let (bytes, security) = encode_node(
+            TreeId::Security,
+            0,
+            GENESIS_SECURITY_ROOT_PAGE,
+            0,
+            0,
+            &NodeBody::Leaf(Vec::new()),
+        )
+        .unwrap();
+        device
+            .write_page(GENESIS_SECURITY_ROOT_PAGE, &bytes)
+            .unwrap();
         let (bytes, free) = genesis_free_root(pages).unwrap();
-        device.write_page(4, &bytes).unwrap();
+        device.write_page(GENESIS_FREE_ROOT_PAGE, &bytes).unwrap();
         let state = AllocatorState::open(&mut device, pages, 0, free, PageRef::NULL).unwrap();
         let counters = state.counters();
         assert_eq!(
             (counters.free, counters.retired, counters.used),
-            (pages - 5, 0, 3)
+            (pages - 7, 0, 3)
         );
         let mut volume = Self {
             device,
@@ -439,7 +451,7 @@ impl Volume {
         assert!(report.matches(&current.state.counters()));
         let counters = current.state.counters();
         assert_eq!(
-            counters.free + counters.retired + counters.used + 2,
+            counters.free + counters.retired + counters.used + FIRST_TREE_PAGE,
             counters.page_count
         );
         assert_eq!(
@@ -703,7 +715,7 @@ impl PageAllocator for BumpAllocator {
 #[test]
 fn genesis_free_root_holds_everything_after_the_format_pages() {
     let (bytes, at) = genesis_free_root(1000).unwrap();
-    assert_eq!((at.page, at.generation), (4, 0));
+    assert_eq!((at.page, at.generation), (6, 0));
     let node = decode_node(
         &bytes,
         at,
@@ -717,8 +729,8 @@ fn genesis_free_root_holds_everything_after_the_format_pages() {
     assert_eq!(
         node.body,
         NodeBody::Leaf(vec![Record {
-            key: vec![0x01, 0, 0, 0, 0, 0, 0, 0, 5],
-            value: vec![1, 0xE3, 0x03, 0, 0, 0, 0, 0, 0],
+            key: vec![0x01, 0, 0, 0, 0, 0, 0, 0, 7],
+            value: vec![1, 0xE1, 0x03, 0, 0, 0, 0, 0, 0],
         }])
     );
     assert!(genesis_free_root(255).is_err());
@@ -747,6 +759,11 @@ fn free_tree_reads_refuse_unmerged_overlapping_or_misplaced_ranges() {
     );
     assert_eq!(
         read(&mut device, &[(1, 3)]),
+        Err(corrupt(Corruption::BadFreeRange))
+    );
+    // Pages 2 and 3 hold selector copies too.
+    assert_eq!(
+        read(&mut device, &[(3, 1)]),
         Err(corrupt(Corruption::BadFreeRange))
     );
     assert_eq!(
@@ -824,7 +841,7 @@ fn opening_the_allocator_refuses_pages_claimed_twice() {
         .counters();
     assert_eq!(
         (counters.free, counters.retired, counters.used),
-        (10, 3, pages - 2 - 13)
+        (10, 3, pages - 4 - 13)
     );
     assert_eq!((counters.reserve, counters.payload_available), (10, 0));
 }
@@ -1311,26 +1328,30 @@ fn transactions_refuse_to_release_pages_they_may_not() {
     // retire_pages is all or nothing: one bad entry records none of them.
     let counters = tx.counters().unwrap();
     let older = PageRef {
-        page: 3,
+        page: GENESIS_SECURITY_ROOT_PAGE,
         generation: 0,
         checksum: 0,
     };
     let duplicate = [older, older];
     assert_eq!(
         tx.retire_pages(&duplicate),
-        Err(SlateError::InvalidRetirement { page: 3 })
+        Err(SlateError::InvalidRetirement {
+            page: GENESIS_SECURITY_ROOT_PAGE
+        })
     );
     let wrong_generation = [
         older,
         PageRef {
-            page: 2,
+            page: GENESIS_DIRECTORY_ROOT_PAGE,
             generation: tx.generation(),
             checksum: 0,
         },
     ];
     assert_eq!(
         tx.retire_pages(&wrong_generation),
-        Err(SlateError::InvalidRetirement { page: 2 })
+        Err(SlateError::InvalidRetirement {
+            page: GENESIS_DIRECTORY_ROOT_PAGE
+        })
     );
     assert_eq!(tx.counters().unwrap(), counters);
     // A node of the free tree itself, as payload or as a replaced node.
@@ -2235,4 +2256,611 @@ fn near_full_random_workload_keeps_every_invariant() {
         assert!(refused > 0, "the volume never filled");
         volume.check();
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// The commit floor (#541): an adversarial checker. Every transaction must leave
+// `commit_floor` pages free, an estimate of what the smallest next commit consumes; an
+// under-estimate could strand a volume. Each case builds an allocator state by hand (a free
+// tree of a chosen shape, a retirement list R placed around it, a dataset of extents) and
+// checks that an empty commit and a one-extent delete from it both commit and consume no
+// more than the state's floor.
+// ---------------------------------------------------------------------------------------
+
+/// Where a shape puts the retired ranges, relative to the free ranges.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Placement {
+    /// R is empty.
+    Empty,
+    /// One isolated page just before each leaf's first range and one just after its last
+    /// (touching neither): an insert on both sides of every leaf boundary.
+    LeafEdges,
+    /// Between the first leaf's ranges, touching none: every one is a new record of one
+    /// leaf, the most splits a leaf can take.
+    InsideFirstLeaf(usize),
+    /// Pages between ranges anywhere in the tree, touching none.
+    Scattered(usize),
+    /// Pages below the first free range.
+    BelowFirst(usize),
+    /// Ranges that coalesce with free ranges, spread over the tree: `left` pages just
+    /// before a free range (which takes it over: its record is removed and put back under
+    /// a new key), `right` pages just after one (its record grows in place), and `both`
+    /// ranges filling the whole gap between two free ranges (one record grows, the next is
+    /// removed).
+    Coalesce {
+        left: usize,
+        right: usize,
+        both: usize,
+    },
+    /// In every other leaf, one page that takes over the middle range (a removal, so the
+    /// leaf may merge with a sibling no edit reached) and `inside` isolated pages between
+    /// its other ranges (inserts into whatever the merge made).
+    MergeThenFill(usize),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct FloorShape {
+    leaves: usize,
+    /// Free ranges per leaf (a last leaf holds one large tail range besides).
+    per_leaf: usize,
+    /// Pages in each of those ranges.
+    range_pages: u64,
+    /// Children per internal node of the free tree (at most 103).
+    fanout: usize,
+    placement: Placement,
+    /// Extent records in the dataset: the length of the delete's own path.
+    extents: u64,
+}
+
+/// Free ranges start here.
+const SHAPE_FIRST_FREE: u64 = 64;
+
+/// Encodes internal levels over `level` (each child's minimum key and reference) until one
+/// root is left, and returns the root.
+fn encode_levels(
+    device: &mut Device,
+    next_page: &mut u64,
+    mut level: Vec<(Vec<u8>, PageRef)>,
+    fanout: usize,
+    generation: u64,
+) -> PageRef {
+    let mut height = 0u8;
+    while level.len() > 1 {
+        height += 1;
+        let mut parents = Vec::new();
+        for chunk in level.chunks(fanout) {
+            let page = *next_page;
+            *next_page += 1;
+            let entries = chunk
+                .iter()
+                .map(|(key, child)| ChildEntry {
+                    key: key.clone(),
+                    child: *child,
+                })
+                .collect();
+            let (bytes, at) = encode_node(
+                TreeId::Free,
+                0,
+                page,
+                generation,
+                height,
+                &NodeBody::Internal(entries),
+            )
+            .unwrap();
+            device.write_page(page, &bytes).unwrap();
+            parents.push((chunk[0].0.clone(), at));
+        }
+        level = parents;
+    }
+    level[0].1
+}
+
+/// The state of `shape` at generation 3: (device, state, directory root, data root, the
+/// payload page of the extent the delete removes).
+fn floor_state(
+    shape: &FloorShape,
+    rng: &mut Rng,
+) -> (Device, AllocatorState, PageRef, PageRef, u64) {
+    let generation = 3;
+    // Two pages between ranges: one for R, one used, so R never touches a free range.
+    let stride = shape.range_pages + 3;
+    let mut leaves: Vec<Vec<(u64, u64)>> = Vec::new();
+    let mut at = SHAPE_FIRST_FREE;
+    for _ in 0..shape.leaves {
+        let mut leaf = Vec::new();
+        for _ in 0..shape.per_leaf {
+            leaf.push((at, shape.range_pages));
+            at += stride;
+        }
+        leaves.push(leaf);
+    }
+    // A tail range with room for every pool.
+    let tail = (at + 8, 1200);
+    leaves.push(vec![tail]);
+    let area = tail.0 + tail.1 + 8;
+    let page_count = area + 3072;
+    let mut device = Device::new(page_count);
+
+    let gap = |start: u64| start + shape.range_pages + 1;
+    let mut retired = PageRanges::new();
+    match shape.placement {
+        Placement::Empty => {}
+        Placement::LeafEdges => {
+            for leaf in &leaves[..shape.leaves] {
+                retired.union(leaf[0].0 - 2, 1).unwrap();
+                let (last, count) = *leaf.last().unwrap();
+                retired.union(last + count + 1, 1).unwrap();
+            }
+        }
+        Placement::InsideFirstLeaf(count) => {
+            for (start, _) in leaves[0].iter().take(count) {
+                retired.insert(gap(*start), 1).unwrap();
+            }
+        }
+        Placement::Scattered(count) => {
+            let all: Vec<u64> = leaves[..shape.leaves]
+                .iter()
+                .flatten()
+                .map(|(start, _)| gap(*start))
+                .collect();
+            let mut chosen = BTreeSet::new();
+            while chosen.len() < count.min(all.len()) {
+                chosen.insert(all[rng.below(all.len() as u64) as usize]);
+            }
+            for page in chosen {
+                retired.insert(page, 1).unwrap();
+            }
+        }
+        Placement::BelowFirst(count) => {
+            for index in 0..count.min(20) as u64 {
+                retired.insert(10 + 2 * index, 1).unwrap();
+            }
+        }
+        Placement::Coalesce { left, right, both } => {
+            let all: Vec<u64> = leaves[..shape.leaves]
+                .iter()
+                .flatten()
+                .map(|(start, _)| *start)
+                .collect();
+            let mut used = BTreeSet::new();
+            for (kind, wanted) in [(0, left), (1, right), (2, both)] {
+                let mut placed = 0;
+                while placed < wanted.min(all.len() / 4) {
+                    let index = rng.below(all.len() as u64) as usize;
+                    // Neighbouring picks would join into one range: keep them apart.
+                    if !(index.saturating_sub(1)..=index + 1).all(|near| !used.contains(&near)) {
+                        continue;
+                    }
+                    used.insert(index);
+                    placed += 1;
+                    let start = all[index];
+                    match kind {
+                        0 => retired.union(start - 1, 1).unwrap(),
+                        1 => retired.union(start + shape.range_pages, 1).unwrap(),
+                        _ => retired.union(start + shape.range_pages, 3).unwrap(),
+                    }
+                }
+            }
+        }
+        Placement::MergeThenFill(inside) => {
+            // Every other leaf, so the sibling a removal merges with is one no edit reached.
+            for leaf in leaves[..shape.leaves].iter().skip(1).step_by(2) {
+                let middle = leaf.len() / 2;
+                retired.union(leaf[middle].0 - 1, 1).unwrap();
+                for (index, (start, _)) in leaf.iter().enumerate().take(inside + 2) {
+                    if index + 1 != middle && index != middle {
+                        retired.union(gap(*start), 1).unwrap();
+                    }
+                }
+            }
+        }
+    }
+
+    // The free tree, its nodes from `area` on.
+    let mut next_page = area;
+    let mut level = Vec::new();
+    for leaf in &leaves {
+        let page = next_page;
+        next_page += 1;
+        let (bytes, at) = free_leaf(page, generation, leaf);
+        device.write_page(page, &bytes).unwrap();
+        level.push((free_range_key(leaf[0].0).to_vec(), at));
+    }
+    let free_root = encode_levels(&mut device, &mut next_page, level, shape.fanout, generation);
+
+    // The dataset, a page apart from everything above.
+    let first_data = next_page + 64;
+    let mut bump = BumpAllocator::new(first_data, first_data + 1024);
+    let mut data = BTree::create(&mut device, &mut bump, data_identity(), generation).unwrap();
+    let payload_page = first_data + 2000;
+    for index in 0..shape.extents {
+        let page = payload_page + index;
+        data.insert(
+            &mut device,
+            &mut bump,
+            generation,
+            &extent_key(1, index),
+            &extent_value(index, page, generation),
+        )
+        .unwrap();
+    }
+    let mut directory =
+        BTree::create(&mut device, &mut bump, directory_identity(), generation).unwrap();
+    directory
+        .insert(
+            &mut device,
+            &mut bump,
+            generation,
+            &directory_key(DATASET),
+            &directory_value(data.root()),
+        )
+        .unwrap();
+    let list_pages: Vec<u64> = (0..retired.len().div_ceil(DEFERRED_RANGES_PER_NODE))
+        .map(|index| next_page + 8 + index as u64)
+        .collect();
+    let (head, nodes) = encode_deferred_list(&retired, &list_pages, generation).unwrap();
+    for (page, bytes) in nodes {
+        device.write_page(page, &bytes).unwrap();
+    }
+    let state = AllocatorState::open(&mut device, page_count, generation, free_root, head)
+        .unwrap_or_else(|error| panic!("{shape:?}: {error:?}"));
+    (device, state, directory.root(), data.root(), payload_page)
+}
+
+/// The floor of `shape`'s state, and what an empty commit and a one-extent delete from it
+/// consumed. Each commit's free-tree and list pages must also fit the bound behind the
+/// floor, which shows a shortfall the pool's rounding would hide.
+fn floor_case(shape: &FloorShape, rng: &mut Rng) -> (u64, u64, u64) {
+    let (mut device, state, directory_root, data_root, payload_page) = floor_state(shape, rng);
+    let floor = state.commit_floor();
+
+    let mut staged = StagedStore::new(&mut device);
+    let tx = SpaceTransaction::begin(&mut staged, &state).unwrap();
+    let empty = tx
+        .plan(staged)
+        .unwrap_or_else(|error| panic!("{shape:?}: empty commit: {error:?}"))
+        .summary;
+    let bound = state.next_rebuild_bound();
+    let rebuilt =
+        |summary: &PlanSummary| summary.free_tree_pages.pages() + summary.list_pages.pages();
+    assert!(
+        rebuilt(&empty) <= bound,
+        "under-estimate: {shape:?}: the empty commit's rebuild wrote {} pages, bound {bound}",
+        rebuilt(&empty)
+    );
+
+    let mut staged = StagedStore::new(&mut device);
+    let mut tx = SpaceTransaction::begin(&mut staged, &state).unwrap();
+    let generation = tx.generation();
+    let mut data = BTree::open(data_identity(), data_root).unwrap();
+    let old = data
+        .remove(&mut staged, &mut tx, generation, &extent_key(1, 0))
+        .unwrap()
+        .unwrap();
+    assert_eq!(extent_page(&old), payload_page);
+    tx.free_payload_page(payload_page).unwrap();
+    let mut directory = BTree::open(directory_identity(), directory_root).unwrap();
+    directory
+        .insert(
+            &mut staged,
+            &mut tx,
+            generation,
+            &directory_key(DATASET),
+            &directory_value(data.root()),
+        )
+        .unwrap();
+    let delete = tx
+        .plan(staged)
+        .unwrap_or_else(|error| panic!("{shape:?}: one-extent delete: {error:?}"))
+        .summary;
+    assert!(
+        rebuilt(&delete) <= bound,
+        "under-estimate: {shape:?}: the delete's rebuild wrote {} pages, bound {bound}",
+        rebuilt(&delete)
+    );
+    (floor, empty.consumed, delete.consumed)
+}
+
+/// The fixed worst cases, then `random` seeded shapes.
+fn floor_shapes(rng: &mut Rng, random: usize) -> Vec<FloorShape> {
+    let base = FloorShape {
+        leaves: 1,
+        per_leaf: 1,
+        range_pages: 1,
+        fanout: 103,
+        placement: Placement::Empty,
+        extents: 1,
+    };
+    let mut shapes = vec![
+        base,
+        // Full leaves taking the most inserts one leaf can.
+        FloorShape {
+            per_leaf: 167,
+            placement: Placement::InsideFirstLeaf(128),
+            ..base
+        },
+        FloorShape {
+            leaves: 3,
+            per_leaf: 167,
+            placement: Placement::InsideFirstLeaf(128),
+            ..base
+        },
+        // More than 128 ranges: the coarse bound.
+        FloorShape {
+            leaves: 3,
+            per_leaf: 167,
+            placement: Placement::Scattered(400),
+            ..base
+        },
+        // Sparse leaves: the prefix the next commit takes spans many leaves.
+        FloorShape {
+            leaves: 120,
+            per_leaf: 1,
+            ..base
+        },
+        // A deep, narrow tree with a merge at every leaf boundary.
+        FloorShape {
+            leaves: 120,
+            per_leaf: 2,
+            fanout: 4,
+            placement: Placement::LeafEdges,
+            ..base
+        },
+        FloorShape {
+            leaves: 60,
+            per_leaf: 84,
+            placement: Placement::LeafEdges,
+            ..base
+        },
+        // Either side of the 128-range threshold.
+        FloorShape {
+            leaves: 60,
+            per_leaf: 84,
+            placement: Placement::Scattered(128),
+            ..base
+        },
+        FloorShape {
+            leaves: 60,
+            per_leaf: 84,
+            placement: Placement::Scattered(129),
+            ..base
+        },
+        // Coalescing ranges: removals that can merge a leaf with an unreached sibling before
+        // the inserts land, on leaves near half full and on narrow trees.
+        FloorShape {
+            leaves: 20,
+            per_leaf: 84,
+            placement: Placement::MergeThenFill(5),
+            ..base
+        },
+        FloorShape {
+            leaves: 30,
+            per_leaf: 80,
+            fanout: 4,
+            placement: Placement::MergeThenFill(8),
+            ..base
+        },
+        FloorShape {
+            leaves: 12,
+            per_leaf: 85,
+            fanout: 2,
+            placement: Placement::MergeThenFill(3),
+            ..base
+        },
+        FloorShape {
+            leaves: 40,
+            per_leaf: 60,
+            fanout: 3,
+            placement: Placement::Coalesce {
+                left: 30,
+                right: 30,
+                both: 30,
+            },
+            ..base
+        },
+        FloorShape {
+            leaves: 25,
+            per_leaf: 84,
+            placement: Placement::Coalesce {
+                left: 60,
+                right: 0,
+                both: 20,
+            },
+            ..base
+        },
+        // Takeovers of one-record leaves: the leaf empties and is removed, its parent
+        // shrinks, and the record's new key lands in a neighbour.
+        FloorShape {
+            leaves: 60,
+            per_leaf: 1,
+            fanout: 4,
+            placement: Placement::Coalesce {
+                left: 15,
+                right: 0,
+                both: 10,
+            },
+            ..base
+        },
+        // Over 128 coalescing ranges (the coarse bound) on leaves near half full under a
+        // narrow fanout.
+        FloorShape {
+            leaves: 40,
+            per_leaf: 84,
+            fanout: 3,
+            placement: Placement::Coalesce {
+                left: 60,
+                right: 40,
+                both: 40,
+            },
+            ..base
+        },
+        // A deep dataset path, R below the first range.
+        FloorShape {
+            leaves: 5,
+            per_leaf: 40,
+            range_pages: 9,
+            placement: Placement::BelowFirst(20),
+            extents: 500,
+            ..base
+        },
+    ];
+    // Slow (hundreds of inserts into the tree): only at a wider scale.
+    if scale() > 1 {
+        shapes.push(FloorShape {
+            leaves: 20,
+            per_leaf: 167,
+            fanout: 3,
+            placement: Placement::Scattered(600),
+            ..base
+        });
+    }
+    let most_scattered = if scale() > 1 { 700 } else { 160 };
+    for _ in 0..random {
+        let leaves = 1 + rng.below(80) as usize;
+        let per_leaf = 1 + rng.below(if leaves > 20 { 84 } else { 167 }) as usize;
+        let ranges = leaves * per_leaf;
+        shapes.push(FloorShape {
+            leaves,
+            per_leaf,
+            range_pages: 1 + rng.below(3),
+            fanout: [2, 3, 8, 103][rng.below(4) as usize],
+            placement: match rng.below(7) {
+                5 => Placement::Coalesce {
+                    left: rng.below(40) as usize,
+                    right: rng.below(40) as usize,
+                    both: rng.below(40) as usize,
+                },
+                6 => Placement::MergeThenFill(rng.below(per_leaf.min(12) as u64) as usize),
+                0 => Placement::Empty,
+                1 => Placement::LeafEdges,
+                2 => Placement::InsideFirstLeaf(1 + rng.below(per_leaf as u64) as usize),
+                3 => {
+                    Placement::Scattered(1 + rng.below(ranges.min(most_scattered) as u64) as usize)
+                }
+                _ => Placement::BelowFirst(1 + rng.below(20) as usize),
+            },
+            extents: 1 + rng.below(300),
+        });
+    }
+    shapes
+}
+
+#[test]
+fn the_commit_floor_covers_the_smallest_next_commit_on_adversarial_free_trees() {
+    let mut rng = Rng::new(0x541_f100);
+    let shapes = floor_shapes(&mut rng, 4 * scale() as usize);
+    let mut tightest = (0.0f64, String::new());
+    for shape in &shapes {
+        let (floor, empty, delete) = floor_case(shape, &mut rng);
+        assert!(floor >= MIN_NEXT_COMMIT_PAGES);
+        assert!(
+            empty <= floor && delete <= floor,
+            "under-estimate: {shape:?}: floor {floor}, empty commit {empty}, delete {delete}"
+        );
+        let ratio = delete.max(empty) as f64 / floor as f64;
+        if ratio > tightest.0 {
+            tightest = (
+                ratio,
+                format!("{shape:?}: floor {floor}, consumed {empty} and {delete}"),
+            );
+        }
+    }
+    eprintln!(
+        "{} shapes; tightest {:.2} of the floor: {}",
+        shapes.len(),
+        tightest.0,
+        tightest.1
+    );
+}
+
+/// #541 follow-up 2: with more than 128 retired ranges the floor used to be pinned to the
+/// largest pool, 264 pages, though the next commit needs about 32. A delete of 64 scattered
+/// extents, each the only record of its data leaf, retires more than 128 ranges; on a
+/// volume with fewer than 264 free pages it was refused with `NoSpace`. It commits now,
+/// and the floor it leaves is what the next commit needs.
+#[test]
+fn a_large_scattered_delete_near_full_commits() {
+    let generation = 3;
+    let pages = 4096;
+    let mut device = Device::new(pages);
+    // 64 data leaves of one extent each; leaves and payload pages never adjacent.
+    let mut entries = Vec::new();
+    let mut payload_pages = Vec::new();
+    for index in 0..64u64 {
+        let leaf_page = 100 + 4 * index;
+        let payload_page = leaf_page + 2;
+        let key = extent_key(1, index);
+        let (bytes, at) = encode_node(
+            TreeId::DatasetData,
+            DATASET,
+            leaf_page,
+            generation,
+            0,
+            &NodeBody::Leaf(vec![Record {
+                key: key.clone(),
+                value: extent_value(index, payload_page, generation),
+            }]),
+        )
+        .unwrap();
+        device.write_page(leaf_page, &bytes).unwrap();
+        device
+            .write_page(payload_page, &payload(index, payload_page))
+            .unwrap();
+        entries.push(ChildEntry { key, child: at });
+        payload_pages.push(payload_page);
+    }
+    let (bytes, data_root) = encode_node(
+        TreeId::DatasetData,
+        DATASET,
+        400,
+        generation,
+        1,
+        &NodeBody::Internal(entries),
+    )
+    .unwrap();
+    device.write_page(400, &bytes).unwrap();
+    let mut bump = BumpAllocator::new(402, 410);
+    let mut directory =
+        BTree::create(&mut device, &mut bump, directory_identity(), generation).unwrap();
+    directory
+        .insert(
+            &mut device,
+            &mut bump,
+            generation,
+            &directory_key(DATASET),
+            &directory_value(data_root),
+        )
+        .unwrap();
+    // 160 free pages: near full, and under the old 264.
+    let (bytes, free_root) = free_leaf(4, generation, &[(1000, 160)]);
+    device.write_page(4, &bytes).unwrap();
+    let state =
+        AllocatorState::open(&mut device, pages, generation, free_root, PageRef::NULL).unwrap();
+
+    let mut staged = StagedStore::new(&mut device);
+    let mut tx = SpaceTransaction::begin(&mut staged, &state).unwrap();
+    let next = tx.generation();
+    let mut data = BTree::open(data_identity(), data_root).unwrap();
+    for (index, page) in payload_pages.iter().enumerate() {
+        data.remove(&mut staged, &mut tx, next, &extent_key(1, index as u64))
+            .unwrap()
+            .unwrap();
+        tx.free_payload_page(*page).unwrap();
+    }
+    directory
+        .insert(
+            &mut staged,
+            &mut tx,
+            next,
+            &directory_key(DATASET),
+            &directory_value(data.root()),
+        )
+        .unwrap();
+    let plan = tx.plan(staged).unwrap().summary;
+    assert!(!plan.grows);
+    assert!(plan.retired.len() > 128, "{} ranges", plan.retired.len());
+    let free = plan.state.counters().free;
+    assert!(free < MAX_METADATA_PAGES + 8, "{free} free pages");
+    let floor = plan.state.commit_floor();
+    assert!(floor <= free && floor < 64, "floor {floor}, {free} free");
 }
