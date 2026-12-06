@@ -1388,10 +1388,15 @@ fn main() -> ExitCode {
     }
 }
 
-/// The `--cfg` flags `.cargo/config.toml` gives the bare-metal targets so the SlateFS crypto
-/// (#536) uses the software chacha20/poly1305 backends. A `RUSTFLAGS` variable replaces the
-/// config's lists, so every cargo run xtask starts gets them added to it.
-const SOFT_CRYPTO_CFGS: [&str; 2] = ["chacha20_force_soft", "poly1305_force_soft"];
+/// The `--cfg` flags `.cargo/config.toml` gives the bare-metal targets so TLS (#650) uses the
+/// software `aes` backend and the SlateFS crypto (#536) the software chacha20/poly1305
+/// backends. A `RUSTFLAGS` variable replaces the config's lists, so every cargo run xtask
+/// starts gets them added to it.
+const SOFT_CRYPTO_CFGS: [&str; 3] = [
+    "aes_force_soft",
+    "chacha20_force_soft",
+    "poly1305_force_soft",
+];
 
 fn with_soft_crypto_cfgs(rustflags: &str) -> String {
     let words: Vec<&str> = rustflags.split_whitespace().collect();
@@ -6468,17 +6473,25 @@ mod tests {
     fn soft_crypto_cfgs_are_added_to_rustflags_once() {
         assert_eq!(
             with_soft_crypto_cfgs("-D warnings"),
-            "-D warnings --cfg chacha20_force_soft --cfg poly1305_force_soft"
+            "-D warnings --cfg aes_force_soft --cfg chacha20_force_soft --cfg poly1305_force_soft"
         );
         assert_eq!(
             with_soft_crypto_cfgs(""),
-            "--cfg chacha20_force_soft --cfg poly1305_force_soft"
+            "--cfg aes_force_soft --cfg chacha20_force_soft --cfg poly1305_force_soft"
         );
-        let full = "-D warnings --cfg chacha20_force_soft --cfg poly1305_force_soft";
+        let full =
+            "-D warnings --cfg aes_force_soft --cfg chacha20_force_soft --cfg poly1305_force_soft";
         assert_eq!(with_soft_crypto_cfgs(full), full);
         assert_eq!(
             with_soft_crypto_cfgs("--cfg poly1305_force_soft"),
-            "--cfg poly1305_force_soft --cfg chacha20_force_soft"
+            "--cfg poly1305_force_soft --cfg aes_force_soft --cfg chacha20_force_soft"
+        );
+        // The value CI set before #650: only the missing cfg is added.
+        assert_eq!(
+            with_soft_crypto_cfgs(
+                "-D warnings --cfg chacha20_force_soft --cfg poly1305_force_soft"
+            ),
+            "-D warnings --cfg chacha20_force_soft --cfg poly1305_force_soft --cfg aes_force_soft"
         );
     }
 

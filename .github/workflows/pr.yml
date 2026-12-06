@@ -109,10 +109,10 @@ permissions:
   contents: read
 
 env:
-  # The two cfgs are the ones .cargo/config.toml gives the bare-metal targets (#536: software
-  # chacha20/poly1305 backends). A RUSTFLAGS variable replaces the config's lists, so they
-  # are repeated here.
-  RUSTFLAGS: "-D warnings --cfg chacha20_force_soft --cfg poly1305_force_soft"
+  # The cfgs are the ones .cargo/config.toml gives the bare-metal targets (software backends:
+  # aes for TLS, #650; chacha20/poly1305 for SlateFS, #536). A RUSTFLAGS variable replaces
+  # the config's lists, so they are repeated here.
+  RUSTFLAGS: "-D warnings --cfg aes_force_soft --cfg chacha20_force_soft --cfg poly1305_force_soft"
 
 jobs:
   # The fast gate the acceptance shards wait for, so a formatting slip does not start four QEMU runners.
