@@ -115,7 +115,7 @@ pub enum LedgerQuery {
     /// them (its access ledger was full), as the kernel recorded them, naming no app. The
     /// answer is a [`PageEnd`] alone whose `rolled` holds that count; `app` and `cursor` are
     /// ignored.
-    RepeatsLost = 6,
+    RepeatsLost = 7,
 }
 
 impl LedgerQuery {
@@ -126,7 +126,7 @@ impl LedgerQuery {
             3 => Some(Self::Destinations),
             4 => Some(Self::Refusals),
             5 => Some(Self::Pastes),
-            6 => Some(Self::RepeatsLost),
+            7 => Some(Self::RepeatsLost),
             _ => None,
         }
     }
@@ -785,6 +785,16 @@ mod tests {
         // #623: the repeats-lost query.
         let lost = LedgerRequest::new(LedgerQuery::RepeatsLost, 0);
         assert_eq!(LedgerRequest::decode(&lost.encode()), Some(lost));
+        // #656: no query shares the clear's request byte. RepeatsLost once did (both were
+        // 6), so the audit service judged every repeats-lost query a malformed clear and the
+        // kernel recorded it as a clear request: `ledger` never showed the count in a boot.
+        for raw in 0..=u8::MAX {
+            if let Some(query) = LedgerQuery::from_u8(raw) {
+                assert_ne!(query as u8, LEDGER_OP_CLEAR_NAMES, "{query:?}");
+                let frame = LedgerRequest::new(query, 0x5400).encode();
+                assert!(!ClearNamesRequest::is_clear(&frame), "{query:?}");
+            }
+        }
         let mut bad = frame;
         bad[4] = 9;
         assert_eq!(LedgerRequest::decode(&bad), None);
