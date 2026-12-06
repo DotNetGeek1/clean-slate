@@ -176,7 +176,10 @@ pub fn scrub<S: PageStore>(store: &mut S, roots: &VolumeRoots) -> Result<ScrubRe
 }
 
 /// A directory record: its dataset ID and data-tree root.
-fn decode_directory_record(key: &[u8], value: &[u8]) -> Result<(u64, PageRef), SlateError> {
+pub(super) fn decode_directory_record(
+    key: &[u8],
+    value: &[u8],
+) -> Result<(u64, PageRef), SlateError> {
     if key.len() != DIRECTORY_KEY_BYTES
         || key.first() != Some(&DIRECTORY_DATASET_TAG)
         || value.len() != DIRECTORY_VALUE_BYTES

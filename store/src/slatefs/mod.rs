@@ -1,8 +1,8 @@
 //! SlateFS format v1: page geometry, on-disk codecs and the paged copy-on-write B+ tree
 //! (FS1b, #533). The contract is `docs/SLATEFS-CORE.md` section 3.
 //!
-//! This module is the bottom of the SlateFS engine. Its only filesystem policy is the
-//! allocator (below); there is no commit protocol, mount, object or name here. A tree takes its page
+//! This module is the bottom of the SlateFS engine: the allocator and the commit protocol
+//! (below) are its only filesystem policy; there is no object or name here. A tree takes its page
 //! allocation through [`PageAllocator`] and its page I/O through [`PageStore`], so the
 //! free-extent tree and transaction planner (#538), the commit protocol (#541) and the
 //! page cache (#557) plug in from above without changing the tree.
@@ -34,6 +34,15 @@
 //! - [`scrub`]: walks every root and compares an independent reachability model with the
 //!   free tree and the list.
 //!
+//! Format, commit and mount (FS1c, #541, section 6 "Commit and mount") sit on top of that:
+//!
+//! - [`format`]: the explicit genesis of a volume on a blank (or authorised) target.
+//! - [`Volume`]: mount (both selectors checked independently, the newest valid one chosen,
+//!   every root it names validated, never a splice of two selectors), read-only mounts that
+//!   never write, and the two-flush commit of one [`Transaction`]; an I/O error after the
+//!   writes start poisons the writer until [`Volume::reopen`].
+//! - [`VolumeRecord`]: the security tree's volume record (tag 0x01).
+//!
 //! Every integer is encoded field by field in little-endian order (big-endian only for
 //! ordered key parts); nothing relies on Rust struct layout. Corrupt input returns
 //! [`SlateError::Corrupt`] and never panics.
@@ -56,6 +65,7 @@ mod scrub;
 mod selector;
 mod space;
 mod tree;
+mod volume;
 
 use clean_slate_block::BlockIoError;
 
@@ -100,6 +110,13 @@ pub use space::PageRanges;
 pub use tree::{
     BTree, Cursor, PageAllocator, TreeIdentity, TreeStats, MAX_KEY_BYTES, MAX_TREE_HEIGHT,
     MAX_VALUE_BYTES, MIN_KEY_BYTES,
+};
+#[cfg(feature = "test-hooks")]
+pub use volume::VolumeFaults;
+pub use volume::{
+    format, Committed, FormatRequest, MountOptions, Overwrite, ReadPages, Transaction,
+    TransactionParts, Volume, VolumeRecord, GENESIS_DIRECTORY_ROOT_PAGE, GENESIS_RESERVED_PAGES,
+    GENESIS_SECURITY_ROOT_PAGE, VOLUME_RECORD_BYTES, VOLUME_RECORD_KEY, VOLUME_RECORD_TAG,
 };
 
 /// CRC-32C (Castagnoli) of `bytes`, the checksum every SlateFS structure uses.
@@ -168,6 +185,16 @@ pub enum SlateError {
     /// Records could not be packed into two nodes. Unreachable within the key and value
     /// bounds; reported rather than assumed.
     NodeOverflow,
+    /// The volume is mounted read-only (an unknown read-only-compatible feature, or an
+    /// inspection mount): every mutating call is refused and nothing is written.
+    Unsupported,
+    /// An I/O error after the writes of a commit started, or a failed planner self-check,
+    /// poisoned this writer. Its outcome is not guessed: reopen the volume from its durable
+    /// selectors ([`Volume::reopen`]) to learn which generation is current.
+    Poisoned,
+    /// Format refused: the target is not blank (see [`format`]) and overwriting it was not
+    /// authorised.
+    NotBlank,
 }
 
 /// Why the volume geometry or a request against it was refused.
@@ -187,6 +214,9 @@ pub enum GeometryError {
     SelectorPage(u64),
     /// A selector slot other than 0 or 1.
     InvalidSlot(u8),
+    /// Format refused: the device's logical sector size is not the one the caller
+    /// authorised.
+    TargetMismatch,
 }
 
 /// The specific on-disk check that failed.
@@ -272,6 +302,15 @@ pub enum Corruption {
     BadRecord,
     /// The free tree's and the list's page counts do not fit the volume.
     SpaceAccounting,
+    /// Neither selector slot holds a valid selector: a blank device, a torn first format or
+    /// a damaged volume. Mount never formats.
+    NoValidSelector,
+    /// Both selector slots hold valid selectors of the same generation.
+    EqualGenerations,
+    /// The two valid selectors disagree on the volume (UUID, sector size or page count).
+    VolumeMismatch,
+    /// The security tree has no volume record (tag 0x01).
+    MissingVolumeRecord,
 }
 
 impl From<BlockIoError> for SlateError {
