@@ -1480,6 +1480,54 @@ mod tests {
         assert!(is_reclaimed(id));
     }
 
+    /// #649: with every client's slot held by other clients and the loader's slot free, a
+    /// request through the client's buffer (v2, and v1 staged) is refused: no slot taken, the
+    /// pin released once.
+    #[test]
+    fn the_clients_total_refuses_a_pinned_request_with_a_slot_free() {
+        let mut frames = test_frames(64);
+        let (id, root) = allocate_for_test(CLIENT, PAGE, &mut frames);
+        let others = (0..OBJECT_CLIENT_SLOTS_TOTAL as u64).map(|n| HolderId(OTHER + 200 + n));
+        for other in others.clone() {
+            queue_mut()
+                .submit_native_at(other, OBJECT_OP_COMMIT, HOME, 0, 0, &[])
+                .unwrap();
+        }
+        assert_eq!(
+            occupied(),
+            OBJECT_REQUEST_SLOTS - 1,
+            "the loader's slot is free"
+        );
+        assert_eq!(
+            bind_and_queue(
+                HolderId(CLIENT),
+                &create_file(1, 4, 0),
+                attestation(64),
+                0,
+                root.encode(),
+            ),
+            SYSCALL_ENOSPC
+        );
+        let v1 = ObjectSubmitAt {
+            op: OBJECT_OP_READ_AT,
+            object_id: HOME,
+            len: 16,
+            buffer: root.encode(),
+            ..ObjectSubmitAt::default()
+        };
+        assert_eq!(submit_staged(HolderId(CLIENT), &v1, 0), SYSCALL_ENOSPC);
+        assert_eq!(
+            occupied(),
+            OBJECT_REQUEST_SLOTS - 1,
+            "the refusals take no slot"
+        );
+        for other in others {
+            queue_mut().reclaim_for_holder_releasing(other, object_io::unpin);
+        }
+        release(id, &mut frames);
+        assert!(is_reclaimed(id), "and leave no pin");
+    }
+
     /// #649: a client at its cap, with slots free, is refused as a full queue refuses it: no
     /// slot taken and exactly one unpin. The request it holds is still its to poll, and once
     /// polled its next v2 request is queued.

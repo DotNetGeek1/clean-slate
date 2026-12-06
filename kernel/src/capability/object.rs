@@ -703,8 +703,10 @@ impl ObjectRequestQueue {
                     return Ok(len as u64);
                 }
                 if out.len() < len {
-                    // Match success-path behavior: undersized buffer is EINVAL without freeing
-                    // (client can poll again with a large enough buffer).
+                    // #649: an undersized buffer is EINVAL, and the poll still consumes the
+                    // completion: a client holds one slot, which a poll it cannot use must
+                    // not keep.
+                    self.slots[index] = ObjectRequestSlot::free();
                     return Err(SyscallQueueError::BufferTooSmall);
                 }
                 out[..len].copy_from_slice(&slot.payload[..len]);
@@ -1485,6 +1487,16 @@ pub(crate) fn object_request_is_pending(request_id: u64) -> bool {
         .slots
         .iter()
         .any(|slot| slot.request_id == request_id && slot.state == SlotState::Pending)
+}
+
+/// #649: whether the queue holds `request_id`, in any state: the Linux `/tmp` projection's
+/// record of a process's request is stale once its process exited and the queue reclaimed it.
+#[cfg(clean_slate_linux_rootfs)]
+pub(crate) fn object_request_is_queued(request_id: u64) -> bool {
+    queue_mut()
+        .slots
+        .iter()
+        .any(|slot| slot.request_id == request_id && slot.state != SlotState::Free)
 }
 
 #[cfg(clean_slate_linux_rootfs)]
@@ -2567,6 +2579,13 @@ fn handle_poll(frame: &mut SyscallContext) {
             // A refused pick (name taken, not found): the poll freed it, so it may be retried.
             if let (Some(done), SyscallQueueError::CompletionStatus(_)) = (picked, error) {
                 crate::service::file_picker::sessions().release(done.ticket.session);
+            }
+            // #649: an output buffer too small consumed the completion, as a failed copy does.
+            if let (Some(done), SyscallQueueError::BufferTooSmall) = (picked, error) {
+                crate::service::file_picker::sessions().release(done.ticket.session);
+                if let Some(file) = done.file {
+                    record_unminted_create(holder, done.ticket, file);
+                }
             }
             frame.rax = error.syscall_status();
         }
@@ -5725,6 +5744,32 @@ mod tests {
         queue.cancel_kernel_load(caller, load);
     }
 
+    /// #649: the package loader's own submit (`apps_read_submit`) takes the slot no client's
+    /// request may: with every client's slot held, a load is still queued, and a client is not.
+    #[cfg(clean_slate_native_spawn)]
+    #[test]
+    fn the_package_loaders_submit_takes_the_slot_kept_for_it() {
+        for client in 0..OBJECT_CLIENT_SLOTS_TOTAL as u64 {
+            queue_mut()
+                .submit(HolderId(80 + client), OBJECT_OP_READ, 1, 0, &[])
+                .unwrap();
+        }
+        assert_eq!(
+            queue_mut().submit(HolderId(90), OBJECT_OP_READ, 1, 0, &[]),
+            Err(SyscallQueueError::QueueFull)
+        );
+        let caller = HolderId(91);
+        let load = apps_read_submit(caller, OBJECT_OP_LIST, 0, 0, &[]).unwrap();
+        assert!(queue_mut()
+            .slots
+            .iter()
+            .any(|slot| slot.request_id == load && slot.kernel_load && slot.client == caller));
+        cancel_kernel_load(caller, load);
+        for client in 0..OBJECT_CLIENT_SLOTS_TOTAL as u64 {
+            reclaim_object_requests_for_holder(HolderId(80 + client));
+        }
+    }
+
     /// #649: a client's count is its slots: a refusal at the cap takes nothing and loses no
     /// completion; whatever frees its slot (a poll of a completion or of a failure, a staged
     /// or v1 request, its reclaim at exit) gives the place back, and a restarted client under
@@ -5764,14 +5809,22 @@ mod tests {
         refused(&mut queue);
         queue.service_complete(id, 0, b"kept").unwrap();
         refused(&mut queue);
-        // A buffer too small keeps it, still the client's to poll.
+        assert_eq!(queue.poll(client, id, &mut out), Ok(4));
+        assert_eq!(&out[..4], b"kept");
+
+        // A poll with a buffer too small still takes the completion: the slot is free, and the
+        // request is gone.
+        let id = queue.submit(client, OBJECT_OP_READ, 1, 0, &[]).unwrap();
+        queue.service_next().unwrap();
+        queue.service_complete(id, 0, b"kept").unwrap();
         assert_eq!(
             queue.poll(client, id, &mut out[..2]),
             Err(SyscallQueueError::BufferTooSmall)
         );
-        refused(&mut queue);
-        assert_eq!(queue.poll(client, id, &mut out), Ok(4));
-        assert_eq!(&out[..4], b"kept");
+        assert_eq!(
+            queue.poll(client, id, &mut out),
+            Err(SyscallQueueError::InvalidRequest)
+        );
 
         // A failure, then its poll.
         let id = queue.submit(client, OBJECT_OP_READ, 1, 0, &[]).unwrap();

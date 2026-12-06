@@ -39,14 +39,14 @@ use clean_slate_native_abi::RecvKind;
 use clean_slate_runtime::clock;
 use clean_slate_runtime::console::Console;
 use clean_slate_runtime::port::{now, Deadline, Server, WorkSet};
-use clean_slate_runtime::storage::{Directory, Folder};
+use clean_slate_runtime::storage::{Directory, Folder, QueueAware};
 use clean_slate_runtime::{process, Error, Kernel, Syscalls};
 use clean_slate_service_fixtures::audit_service::{
     AuditServiceBootstrap, AUDIT_DRAIN_PERIOD_NS, AUDIT_SERVICE_BOOTSTRAP_ADDRESS,
 };
 use clean_slate_supervisor::audit_reader::{
     emit_line, format_drain_summary, AuditDrain, AuditLogSource, AuditReadBuffer, AuditSink,
-    DrainError, AUDIT_READ_BATCH,
+    BusyDrains, DrainError, PersistFailure, AUDIT_READ_BATCH,
 };
 use clean_slate_supervisor::audit_store::{worth_keeping, AuditStore, Damage, OpenReport};
 use clean_slate_supervisor::ledger::{InstalledNames, LedgerIndex};
@@ -123,8 +123,16 @@ impl AuditSink for StoreSink {
     ) -> Result<(), Error> {
         let (reader, store) = (self.reader, self.store_id);
         let keep = |event: &[u8; AUDIT_EVENT_SIZE_BYTES]| worth_keeping(event, reader, store);
-        self.store
-            .append(&mut Kernel, batch, keep, self.boot_epoch_ns, next_since)?;
+        // #649: a request the kernel's queue had no room for fails `WouldBlock`. The store's
+        // header moves only once its commit is done, so the next drain appends the same
+        // records again over whatever this one staged.
+        self.store.append(
+            &mut QueueAware(&mut Kernel),
+            batch,
+            keep,
+            self.boot_epoch_ns,
+            next_since,
+        )?;
         // #642: the kernel's allowed clears, which the drain prints no line for, once kept.
         let console = self.console;
         for event in batch.iter().filter(|event| keep(event)) {
@@ -137,9 +145,17 @@ impl AuditSink for StoreSink {
         };
         let boot = self.store.header().boot;
         self.index.apply_kept(batch, keep, self.boot_epoch_ns, boot);
-        ledger
-            .after_drain(&mut Kernel, self.index, self.store.header(), false)
-            .map(drop)
+        // #649: the batch is in the store now and must not be appended again; an index write
+        // with no room in the queue keeps its changes for the next drain's write.
+        match ledger.after_drain(
+            &mut QueueAware(&mut Kernel),
+            self.index,
+            self.store.header(),
+            false,
+        ) {
+            Ok(_) | Err(Error::WouldBlock) => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 
     /// The ledger's names (#594): the drain prints installed programs by them.
@@ -420,32 +436,54 @@ pub extern "C" fn _start() -> ! {
     let mut drain = drain;
     let mut first = true;
     let mut stopping = false;
+    let mut busy = BusyDrains::default();
     loop {
         let summary = match drain.drain(&mut log, &mut sink, &mut emit) {
-            Ok(summary) => summary,
-            Err(DrainError::Read(_)) => fail(console, b"[ADT ] FAIL CAP_AUDIT_READ refused"),
-            Err(DrainError::Persist(error)) => {
-                emit_line(
-                    &mut emit,
-                    format_args!("[ADT ] FAIL store write status={:#x}", status(error)),
-                );
-                process::abort();
+            Ok(summary) => {
+                busy.kept();
+                Some(summary)
             }
+            Err(DrainError::Read(_)) => fail(console, b"[ADT ] FAIL CAP_AUDIT_READ refused"),
+            Err(DrainError::Persist(error)) => match busy.failed(error) {
+                PersistFailure::Abort => {
+                    emit_line(
+                        &mut emit,
+                        format_args!("[ADT ] FAIL store write status={:#x}", status(error)),
+                    );
+                    process::abort();
+                }
+                PersistFailure::RetryAndReport(drains) => {
+                    emit_line(
+                        &mut emit,
+                        format_args!("[ADT ] FAIL store busy drains={drains}"),
+                    );
+                    None
+                }
+                PersistFailure::Retry => None,
+            },
         };
-        if first || summary.printed_anything() {
+        // #649: with no room in the store's queue the records stay in the log, and the next
+        // drain reads them again; a stop cannot wait for it.
+        let kept = summary.is_some();
+        let summary = summary.unwrap_or_default();
+        if kept && (first || summary.printed_anything()) {
             format_drain_summary(&summary, &mut emit);
         }
-        if first {
+        if kept && first {
             first = false;
             if process::report_ready(&mut Kernel, summary.records) != ServiceReadyResult::Accepted {
                 fail(console, b"[ADT ] FAIL SERVICE_READY refused");
             }
         }
         // #573: after the ready report, and never on the stopping drain.
-        if !stopping {
+        if kept && !stopping {
             if let Some(port) = port.as_ref() {
                 port.learn_names(&mut sink, &mut emit);
             }
+        }
+        if stopping && !kept {
+            emit_line(&mut emit, format_args!("[ADT ] FAIL store busy at stop"));
+            process::exit();
         }
         if stopping {
             // #374: that drain was the last. Every record it read is in the store, and the

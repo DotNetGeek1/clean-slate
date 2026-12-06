@@ -8,7 +8,10 @@ pub const OBJECT_SUBOP_SUBMIT: u64 = 1;
 /// `rsi` = request id, `rdx` = output capacity, `r10` = output pointer, `r8` = deadline
 /// (absolute `WORK_SET` `NOW` nanoseconds, [`OBJECT_POLL_NO_DEADLINE`] = wait until
 /// completion). A pending request whose deadline has passed returns `ETIMEDOUT` and stays
-/// queued, so the caller may poll it again.
+/// queued, so the caller may poll it again. A done request is consumed by the poll that finds
+/// it, whatever that poll returns: one whose output is larger than the capacity returns
+/// `EINVAL`, and the request is gone (#649), so poll with room for the largest output the op
+/// can give.
 pub const OBJECT_SUBOP_POLL: u64 = 2;
 /// The storage service's next request. `rsi` = service role handle, `rdx` = request frame
 /// output, `r10`/`r8` = the service's staging area and its length: a staged `WRITE_AT`'s

@@ -119,6 +119,47 @@ pub enum DrainError {
     Persist(clean_slate_runtime::Error),
 }
 
+/// #649: consecutive busy drains after which, and every this many after, the audit service
+/// says the store's queue is still busy.
+pub const AUDIT_BUSY_DRAINS_REPORTED: u32 = 8;
+
+/// #649: what the audit service does about a batch its sink could not keep.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PersistFailure {
+    /// The kernel's storage queue had no room for the request
+    /// ([`clean_slate_runtime::storage::QueueAware`]): nothing of the batch is kept and the
+    /// drain's cursor has not moved, so the next drain reads the same records again.
+    Retry,
+    /// [`Self::Retry`], and say so: the store has been busy for this many drains in a row.
+    RetryAndReport(u32),
+    /// The store refused the batch: the service cannot keep its records.
+    Abort,
+}
+
+/// #649: the drains in a row whose batch the store's queue had no room for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BusyDrains(u32);
+
+impl BusyDrains {
+    /// A drain failed with `error`.
+    pub fn failed(&mut self, error: clean_slate_runtime::Error) -> PersistFailure {
+        if error != clean_slate_runtime::Error::WouldBlock {
+            return PersistFailure::Abort;
+        }
+        self.0 = self.0.saturating_add(1);
+        if self.0 % AUDIT_BUSY_DRAINS_REPORTED == 0 {
+            PersistFailure::RetryAndReport(self.0)
+        } else {
+            PersistFailure::Retry
+        }
+    }
+
+    /// A drain kept its batch.
+    pub fn kept(&mut self) {
+        self.0 = 0;
+    }
+}
+
 /// The fields of one [`AuditEvent`] the reader uses. Decoded byte by byte, so an enum byte the
 /// reader does not know stays a number instead of becoming an invalid value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
