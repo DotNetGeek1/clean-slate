@@ -72,29 +72,25 @@ unsafe impl Sync for ServiceAllocator {}
 static ALLOCATOR: ServiceAllocator =
     ServiceAllocator(core::cell::UnsafeCell::new(FreeListHeap::empty()));
 
-/// The heap in the image, used when the kernel mapped none (every mode but the object
-/// service). The image, this heap included, must fit `STORAGE_SERVICE_MAX_CODE_PAGES`
-/// (80 pages) in the kernel.
-const HEAP_BYTES: usize = 128 * 1024;
-static mut HEAP: [u8; HEAP_BYTES] = [0; HEAP_BYTES];
-
 unsafe impl GlobalAlloc for ServiceAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let heap = unsafe { &mut *self.0.get() };
         if !heap.is_initialized() {
-            // The kernel maps the object service's heap at spawn (#304) and says where in
-            // the bootstrap page, which `_start` never clears.
+            // The kernel maps the heap at spawn and says where in the bootstrap page, which
+            // `_start` never clears: 8 MiB for the object service (#304), 128 KiB for every
+            // fixture mode. The image holds no heap (#660), so it costs none of the pages
+            // `STORAGE_SERVICE_MAX_CODE_PAGES` in the kernel allows. Without one every
+            // allocation fails and the service reports `AUX_HEAP_EXHAUSTED`.
             let bootstrap = bootstrap();
-            if bootstrap.heap_address != 0 && bootstrap.heap_bytes != 0 {
-                unsafe {
-                    heap.init(
-                        bootstrap.heap_address as *mut u8,
-                        bootstrap.heap_bytes as usize,
-                    )
-                };
-            } else {
-                unsafe { heap.init(core::ptr::addr_of_mut!(HEAP) as *mut u8, HEAP_BYTES) };
+            if bootstrap.heap_address == 0 || bootstrap.heap_bytes == 0 {
+                return ptr::null_mut();
             }
+            unsafe {
+                heap.init(
+                    bootstrap.heap_address as *mut u8,
+                    bootstrap.heap_bytes as usize,
+                )
+            };
         }
         heap.allocate(layout)
             .map_or(ptr::null_mut(), |block| block.as_ptr())

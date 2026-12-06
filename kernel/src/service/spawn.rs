@@ -195,38 +195,66 @@ const STORAGE_SERVICE_STACK_ADDRESS: u64 = STORAGE_SERVICE_BOOTSTRAP_ADDRESS + P
     feature = "m2-timer-self-test"
 )))]
 const STORAGE_SERVICE_STACK_PAGES: u64 = 8;
-// Deliberate fixed upper bound on storage image PT_LOAD pages. The exact demand is
-// `STORAGE_USERSPACE_MAPPED_CODE_PAGES` from build-time load-plan metadata; keep this
-// ceiling so a grown image fails at compile/launch time instead of mid-map. Do not raise
-// `MAX_ADDRESS_SPACE_USER_MAPPINGS` just to absorb an oversized image.
+// The storage image's code size (#660) has four figures, kept apart; `docs/SLATEFS-CORE.md`
+// section 9 has the full tables and `kernel/storage-image-record.toml` the size history:
+//
+// 1. Measured size: `STORAGE_USERSPACE_MAPPED_CODE_PAGES`, the image's PT_LOAD pages from the
+//    build-time load plan. 43 pages at #660 (release, CI's `RUSTFLAGS`, default `opt-level`).
+// 2. Enforced cap: `STORAGE_SERVICE_MAX_CODE_PAGES`, regression protection now. It tracks the
+//    measured size plus a small margin and never more than `STORAGE_SERVICE_CAP_MAX_MARGIN_PAGES`
+//    above it: it must not drift towards the ceiling. Raising it goes with a new entry in the
+//    record, in the same reviewed change, saying what grew and why (`cargo xtask image-report`
+//    fails otherwise).
+// 3. Design budget: `STORAGE_SERVICE_DESIGN_BUDGET_PAGES`, the line the complete SlateFS engine
+//    must stay under: 17% (44 pages) of architectural headroom below the ceiling. The cap may
+//    never exceed it; moving it is an architecture decision, not a way to fit an image.
+// 4. Architectural ceiling: 256 pages, where the image would reach its bootstrap page 1 MiB
+//    above the code address. Moving that page and the stack is a separate, reviewed layout
+//    change (#660 proposes one), never a side effect of a cap raise.
+//
+// History: 64; #509 raised it to 80 (folder operations, image 72); #540 to 160 for the SlateFS
+// parts measured then (image 75, 149 with the parts forced in). #660 moved the fixture modes'
+// 128 KiB heap out of the image (32 pages of zeroed `.bss`, counted here though the object
+// service never used it): the kernel now maps it at launch like the object service's (see
+// `storage_service_heap_pages`), and the image is 43 pages. Measured at #660 on main with each
+// part forced in by a temporary edit to `store/src/bin/userspace.rs`, before the heap moved
+// (subtract 32 for the image as built now; every row includes the shipped 75):
+//
+//   image (release, default opt-level)                         pages   .text bytes
+//   shipped (v4 store and its migration reader, v1 serving)       75       145,346
+//   + B+ tree and codecs (#533)                                   96       226,114
+//   + allocator, planner and scrub (#538; has the tree)          140       396,706
+//   + extent crypto, software backends (#536)                     84       181,330
+//   + service name check, `validate` only (#535)                  79       148,658
+//   + volume: format, commit, mount, recovery (#541; has all of
+//     the tree, planner and scrub)                               161       482,978
+//   + volume, crypto and name check: the engine on main          174       522,194
+//
+// Pages are as the kernel counts them; `.rodata` embeds the toolchain's and registry's
+// absolute source paths, which can move the count by one page between machines, so the
+// record's tolerance is one page. Do not raise `MAX_ADDRESS_SPACE_USER_MAPPINGS` to absorb an
+// oversized image.
 #[cfg(not(any(
     feature = "m1-self-test",
     feature = "m2-double-fault-self-test",
     feature = "m2-timer-self-test"
 )))]
-// #509 raised it from 64 to 80 (folder operations: 72 pages). #540 raised it to 160 for the
-// SlateFS engine, measured on the release image with each component forced in by a temporary
-// edit to `store/src/bin/userspace.rs` that calls its entry points (pages as
-// `STORAGE_USERSPACE_MAPPED_CODE_PAGES` counts them; the in-image 128 KiB fixture heap is 32
-// of them; .rodata holds source paths, so it shifts a little with the checkout path). Each row
-// is main plus that component alone:
-//
-//   image                                            pages   .text bytes   .rodata bytes
-//   main, no SlateFS linked (the shipped image)         75       145,346           9,208
-//   B+ tree and codecs (#533)                           96       224,834          10,531
-//   allocator, planner and scrub (#538; has the tree)  130       362,482          12,507
-//   extent crypto, software backends (#536)             85       183,682           9,500
-//   service name check, `validate` only (#535)          79       148,722          22,232
-//   all four together                                  149       425,058          25,815
-//
-// The all-four image carries a second copy of the tree's generic code for the tree probe's
-// own page allocator; without that probe (allocator, crypto and name check) it is 144.
-// Headroom: 11 pages (44 KiB, about 7%) over 149, close to the margin #509 left. It absorbs
-// codegen drift and the glue that calls these parts, not new engine code: #550 re-measures
-// with the commit protocol, mount and object layer linked and raises the cap again in its own
-// reviewed change. The image may not reach the bootstrap page 1 MiB (256 pages) above the
-// code address; the second assert below holds the cap under it.
-const STORAGE_SERVICE_MAX_CODE_PAGES: usize = 160;
+const STORAGE_SERVICE_MAX_CODE_PAGES: usize = 51;
+/// The most the cap may sit above the measured image (#660): about a quarter of the image now,
+/// enough for codegen drift and small fixes, never room for new engine code.
+#[cfg(not(any(
+    feature = "m1-self-test",
+    feature = "m2-double-fault-self-test",
+    feature = "m2-timer-self-test"
+)))]
+const STORAGE_SERVICE_CAP_MAX_MARGIN_PAGES: usize = 12;
+/// The complete engine's design budget (#660): see the figures above.
+#[cfg(not(any(
+    feature = "m1-self-test",
+    feature = "m2-double-fault-self-test",
+    feature = "m2-timer-self-test"
+)))]
+const STORAGE_SERVICE_DESIGN_BUDGET_PAGES: usize = 212;
 #[cfg(not(any(
     feature = "m1-self-test",
     feature = "m2-double-fault-self-test",
@@ -236,8 +264,39 @@ const _: () = assert!(
     STORAGE_USERSPACE_MAPPED_CODE_PAGES <= STORAGE_SERVICE_MAX_CODE_PAGES,
     "storage service image exceeds STORAGE_SERVICE_MAX_CODE_PAGES (kernel/src/service/spawn.rs): \
      its PT_LOAD page count is STORAGE_USERSPACE_MAPPED_CODE_PAGES in the kernel build's \
-     OUT_DIR/storage_userspace_entry.rs. Shrink the image, or measure it and raise the cap in a \
-     reviewed change with the measured table in the comment next to the constant (#540)"
+     OUT_DIR/storage_userspace_entry.rs. Shrink the image, or measure it, add an entry to \
+     kernel/storage-image-record.toml and raise the cap in the same reviewed change (#660)"
+);
+#[cfg(not(any(
+    feature = "m1-self-test",
+    feature = "m2-double-fault-self-test",
+    feature = "m2-timer-self-test"
+)))]
+const _: () = assert!(
+    STORAGE_SERVICE_MAX_CODE_PAGES
+        <= STORAGE_USERSPACE_MAPPED_CODE_PAGES + STORAGE_SERVICE_CAP_MAX_MARGIN_PAGES,
+    "STORAGE_SERVICE_MAX_CODE_PAGES is more than STORAGE_SERVICE_CAP_MAX_MARGIN_PAGES above the \
+     storage image: the cap tracks the measured size, so lower it with the image (#660)"
+);
+#[cfg(not(any(
+    feature = "m1-self-test",
+    feature = "m2-double-fault-self-test",
+    feature = "m2-timer-self-test"
+)))]
+const _: () = assert!(
+    STORAGE_SERVICE_MAX_CODE_PAGES <= STORAGE_SERVICE_DESIGN_BUDGET_PAGES,
+    "STORAGE_SERVICE_MAX_CODE_PAGES exceeds the design budget STORAGE_SERVICE_DESIGN_BUDGET_PAGES: \
+     the engine has outgrown its budget, which needs an architecture decision (#660)"
+);
+#[cfg(not(any(
+    feature = "m1-self-test",
+    feature = "m2-double-fault-self-test",
+    feature = "m2-timer-self-test"
+)))]
+const _: () = assert!(
+    SERVICE_USER_CODE_ADDRESS + (STORAGE_SERVICE_DESIGN_BUDGET_PAGES as u64) * PAGE_SIZE
+        < STORAGE_SERVICE_BOOTSTRAP_ADDRESS,
+    "STORAGE_SERVICE_DESIGN_BUDGET_PAGES leaves no headroom below the storage bootstrap page"
 );
 #[cfg(not(any(
     feature = "m1-self-test",
@@ -282,9 +341,19 @@ const _: () = assert!(
         >= STORAGE_SERVICE_STACK_ADDRESS + STORAGE_SERVICE_STACK_PAGES * PAGE_SIZE
 );
 
+/// Heap pages the kernel maps for a fixture mode of the storage service: 128 KiB, the heap
+/// those modes had as a zeroed static in the image until #660 (32 of the image's PT_LOAD
+/// pages, which the image cap counted although the object service never used them).
+#[cfg(not(any(
+    feature = "m1-self-test",
+    feature = "m2-double-fault-self-test",
+    feature = "m2-timer-self-test"
+)))]
+const STORAGE_SERVICE_FIXTURE_HEAP_PAGES: u64 = 32;
+
 /// Heap pages the kernel maps for a storage service started in `mode`: the object service's
-/// [`STORAGE_SERVICE_HEAP_BYTES`], and none for the fixture modes, which use the heap in
-/// their image.
+/// [`STORAGE_SERVICE_HEAP_BYTES`], and [`STORAGE_SERVICE_FIXTURE_HEAP_PAGES`] for every
+/// fixture mode. The image holds no heap of its own (#660).
 #[cfg(not(any(
     feature = "m1-self-test",
     feature = "m2-double-fault-self-test",
@@ -294,9 +363,15 @@ const fn storage_service_heap_pages(mode: u64) -> u64 {
     if mode == STORAGE_SERVICE_MODE_OBJECT_SERVICE {
         STORAGE_SERVICE_HEAP_BYTES / PAGE_SIZE
     } else {
-        0
+        STORAGE_SERVICE_FIXTURE_HEAP_PAGES
     }
 }
+#[cfg(not(any(
+    feature = "m1-self-test",
+    feature = "m2-double-fault-self-test",
+    feature = "m2-timer-self-test"
+)))]
+const _: () = assert!(STORAGE_SERVICE_FIXTURE_HEAP_PAGES * PAGE_SIZE <= STORAGE_SERVICE_HEAP_BYTES);
 
 #[cfg(clean_slate_system_init)]
 include!(concat!(env!("OUT_DIR"), "/init_userspace_entry.rs"));
@@ -1906,27 +1981,23 @@ fn launch_storage_userspace_service(
                 STORAGE_SERVICE_STACK_PAGES,
             )?;
             // The object service holds every object in memory and copies them on each
-            // commit, so it gets a heap of its own here, outside the 64-page image (#304).
-            // The fixture modes keep the small heap in the image.
+            // commit, so it gets a large heap of its own here, outside the image (#304). The
+            // fixture modes get their small one here too, so the image carries no heap (#660).
             let heap_pages = storage_service_heap_pages(spec.mode);
-            if heap_pages != 0 {
-                map_user_stack_pages(
-                    address_space,
-                    allocator,
-                    STORAGE_SERVICE_HEAP_ADDRESS,
-                    heap_pages,
-                )
-                .map_err(|_| "allocator could not provide the storage service heap")?;
-            }
+            map_user_stack_pages(
+                address_space,
+                allocator,
+                STORAGE_SERVICE_HEAP_ADDRESS,
+                heap_pages,
+            )
+            .map_err(|_| "allocator could not provide the storage service heap")?;
             let data_frame = allocator
                 .allocate_page()
                 .ok_or("allocator could not provide a storage bootstrap page")?;
             zero_page(data_frame);
             let mut bootstrap = StorageServiceBootstrap::new(spec.mode, context.previous_handle);
-            if heap_pages != 0 {
-                bootstrap.heap_address = STORAGE_SERVICE_HEAP_ADDRESS;
-                bootstrap.heap_bytes = heap_pages * PAGE_SIZE;
-            }
+            bootstrap.heap_address = STORAGE_SERVICE_HEAP_ADDRESS;
+            bootstrap.heap_bytes = heap_pages * PAGE_SIZE;
             let handles = apply_bootstrap_grants(spec.grants, pid, &mut KernelBootstrapGrants)?;
             if let Some(handle) = handles.object_service_role {
                 bootstrap.object_role_handle = handle;
