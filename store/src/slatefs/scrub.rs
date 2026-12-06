@@ -98,7 +98,7 @@ impl ScrubReport {
         self.reachable.union(start, count)
     }
 
-    fn reach_tree<S: PageStore>(&mut self, store: &mut S, tree: &BTree) -> Result<(), SlateError> {
+    fn reach_tree(&mut self, store: &mut dyn PageStore, tree: &BTree) -> Result<(), SlateError> {
         for page in tree.verify(store)?.pages {
             self.reach(page, 1)?;
         }
@@ -117,7 +117,7 @@ impl ScrubReport {
 }
 
 /// Scrubs the generation whose roots are `roots`.
-pub fn scrub<S: PageStore>(store: &mut S, roots: &VolumeRoots) -> Result<ScrubReport, SlateError> {
+pub fn scrub(store: &mut dyn PageStore, roots: &VolumeRoots) -> Result<ScrubReport, SlateError> {
     let page_count = roots.page_count;
     let mut report = ScrubReport::default();
 

@@ -51,8 +51,8 @@ impl DeferredList {
 
 /// Walks and checks the list R(`generation`) starting at `head` on a volume of
 /// `page_count` pages.
-pub fn read_deferred_list<S: PageStore>(
-    store: &mut S,
+pub fn read_deferred_list(
+    store: &mut dyn PageStore,
     head: PageRef,
     generation: u64,
     page_count: u64,

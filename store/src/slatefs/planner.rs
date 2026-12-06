@@ -206,9 +206,9 @@ pub struct AllocatorState {
 /// each retired range and its right neighbour fall into, with their ancestors. With more
 /// than [`FLOOR_ESTIMATE_RANGES`] retired ranges it does not look them up and counts every
 /// node of the tree instead.
-fn commit_floor<S: PageStore>(
+fn commit_floor(
     tree: &BTree,
-    store: &mut S,
+    store: &mut dyn PageStore,
     retired: &PageRanges,
     page_count: u64,
     tree_nodes: u64,
@@ -281,10 +281,10 @@ enum Leaves {
 
 impl Leaves {
     /// The path (pages and item counts, root first) a search for `key` follows.
-    fn path<S: PageStore>(
+    fn path(
         &self,
         tree: &BTree,
-        store: &mut S,
+        store: &mut dyn PageStore,
         key: &[u8],
     ) -> Result<Vec<(u64, usize)>, SlateError> {
         match self {
@@ -370,9 +370,9 @@ fn splits_bound(items: usize, inserts: u64, capacity: usize) -> u64 {
 /// root), one more path for the copy an edit makes of nodes it already copied before
 /// releasing them, and the list nodes of R(N + 2).
 #[allow(clippy::too_many_arguments)]
-fn rebuild_bound<S: PageStore>(
+fn rebuild_bound(
     tree: &BTree,
-    store: &mut S,
+    store: &mut dyn PageStore,
     leaves: &Leaves,
     mut reach: Reach,
     retired: &PageRanges,
@@ -468,9 +468,9 @@ fn rebuild_bound<S: PageStore>(
 /// [`rebuild_bound`] without looking the retired ranges up: every one of the tree's
 /// `tree_nodes` nodes may be copied, each leaf may receive any share of the inserts, and
 /// the prefix holds at most `taken` ranges.
-fn coarse_rebuild_bound<S: PageStore>(
+fn coarse_rebuild_bound(
     tree: &BTree,
-    store: &mut S,
+    store: &mut dyn PageStore,
     retired: &PageRanges,
     taken: u64,
     tree_nodes: u64,
@@ -511,8 +511,8 @@ impl AllocatorState {
     /// Reads and checks the free tree and the deferred-free list of generation `generation`
     /// (from its selector) and counts them. Refuses a free range that is also retired, a
     /// list node that is free, and a free-tree node that is free or retired.
-    pub fn open<S: PageStore>(
-        store: &mut S,
+    pub fn open(
+        store: &mut dyn PageStore,
         page_count: u64,
         generation: u64,
         free_root: PageRef,
@@ -723,7 +723,7 @@ pub struct SpaceTransaction {
 impl SpaceTransaction {
     /// Starts generation N + 1: reads R(N) and the lowest [`CANDIDATE_PAGES`] free pages of
     /// F(N).
-    pub fn begin<S: PageStore>(store: &mut S, state: &AllocatorState) -> Result<Self, SlateError> {
+    pub fn begin(store: &mut dyn PageStore, state: &AllocatorState) -> Result<Self, SlateError> {
         let generation = state
             .generation
             .checked_add(1)
@@ -758,9 +758,9 @@ impl SpaceTransaction {
     }
 
     /// Reads free pages of F(N) above `loaded_until` until `want` are waiting.
-    fn read_ahead<S: PageStore>(
+    fn read_ahead(
         &mut self,
-        store: &mut S,
+        store: &mut dyn PageStore,
         tree: &BTree,
         want: u64,
     ) -> Result<(), SlateError> {
@@ -1047,9 +1047,9 @@ impl SpaceTransaction {
     /// A pool page: a page released in this transaction (a valid page of F(N), retired if
     /// the pool does not use it), else the lowest untaken page of F(N), reading further
     /// ahead when needed.
-    fn take_pool_page<S: PageStore>(
+    fn take_pool_page(
         &mut self,
-        store: &mut S,
+        store: &mut dyn PageStore,
         old_free: &BTree,
     ) -> Result<u64, SlateError> {
         if self.candidates.is_empty() && self.transient.is_empty() {
@@ -1390,9 +1390,9 @@ type FreeRecords = BTreeMap<u64, u64>;
 /// range, and the neighbours each added range merges with. Returns those records before
 /// and after.
 #[allow(clippy::too_many_arguments)]
-fn rebuild_free_tree<S: PageStore>(
+fn rebuild_free_tree(
     tree: &mut BTree,
-    store: &mut S,
+    store: &mut dyn PageStore,
     allocator: &mut PoolAllocator,
     generation: u64,
     removed: &PageRanges,
@@ -1442,10 +1442,13 @@ fn rebuild_free_tree<S: PageStore>(
         new.remove(range.start, range.count)
             .map_err(|_| internal())?;
     }
-    let new: FreeRecords = new
-        .ranges()
-        .map(|range| (range.start, range.count))
-        .collect();
+    // Inserted one by one rather than collected: `PageRanges` yields its ranges sorted and
+    // disjoint, and collecting into a map would link a slice sort for nothing (#660).
+    let mut records = FreeRecords::new();
+    for range in new.ranges() {
+        records.insert(range.start, range.count);
+    }
+    let new = records;
     for start in old.keys() {
         if !new.contains_key(start) {
             tree.remove(store, allocator, generation, &free_range_key(*start))?;
@@ -1534,7 +1537,7 @@ impl CommitPlan {
     /// Writes every page of the plan to `store` in page order, once: the plan is consumed.
     /// It allocates nothing and does not flush. Returns the summary, whose `state` becomes
     /// current once the selector naming it is durable.
-    pub fn publish<S: PageStore>(self, store: &mut S) -> Result<PlanSummary, SlateError> {
+    pub fn publish(self, store: &mut dyn PageStore) -> Result<PlanSummary, SlateError> {
         for (page, bytes) in &self.pages {
             store.write_page(*page, bytes)?;
         }

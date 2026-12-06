@@ -51,7 +51,8 @@ pub const MAX_TREE_HEIGHT: usize = MAX_LEVEL as usize + 1;
 
 /// Where a tree gets the pages it writes and reports the pages it replaces. The
 /// free-extent tree and transaction planner (#538) implement it; the tree itself has no
-/// allocation policy.
+/// allocation policy. The tree takes it as `&mut dyn PageAllocator`, so the transaction's
+/// allocator and the planner's pool share one copy of the tree's code (#660).
 pub trait PageAllocator {
     /// A page for one new node of the running transaction. It must not be a selector
     /// page, and must not be reachable from any root a reader may still use.
@@ -114,9 +115,9 @@ pub struct BTree {
 
 impl BTree {
     /// Writes an empty root leaf and returns the tree it roots.
-    pub fn create<S: PageStore, A: PageAllocator>(
-        store: &mut S,
-        allocator: &mut A,
+    pub fn create(
+        store: &mut dyn PageStore,
+        allocator: &mut dyn PageAllocator,
         identity: TreeIdentity,
         generation: u64,
     ) -> Result<Self, SlateError> {
@@ -148,9 +149,9 @@ impl BTree {
     }
 
     /// The value stored under `key`.
-    pub fn get<S: PageStore>(
+    pub fn get(
         &self,
-        store: &mut S,
+        store: &mut dyn PageStore,
         key: &[u8],
     ) -> Result<Option<Vec<u8>>, SlateError> {
         check_key(key)?;
@@ -175,9 +176,9 @@ impl BTree {
 
     /// The record with the greatest key at or below `key`, if there is one. The free-extent
     /// tree uses it to find the range holding a page.
-    pub fn floor<S: PageStore>(
+    pub fn floor(
         &self,
-        store: &mut S,
+        store: &mut dyn PageStore,
         key: &[u8],
     ) -> Result<Option<Record>, SlateError> {
         check_key(key)?;
@@ -204,7 +205,7 @@ impl BTree {
 
     /// The pages a search for `key` reads, root first: the path an insert or delete of
     /// `key` copies. The allocator uses it to estimate what a later commit will copy.
-    pub fn path<S: PageStore>(&self, store: &mut S, key: &[u8]) -> Result<Vec<u64>, SlateError> {
+    pub fn path(&self, store: &mut dyn PageStore, key: &[u8]) -> Result<Vec<u64>, SlateError> {
         Ok(self
             .path_items(store, key)?
             .into_iter()
@@ -215,9 +216,9 @@ impl BTree {
     /// [`BTree::path`] with each node's item count (records in a leaf, children in an
     /// internal node), root first. The allocator's next-commit estimate uses the counts to
     /// bound how often an insert can split a node.
-    pub(crate) fn path_items<S: PageStore>(
+    pub(crate) fn path_items(
         &self,
-        store: &mut S,
+        store: &mut dyn PageStore,
         key: &[u8],
     ) -> Result<Vec<(u64, usize)>, SlateError> {
         check_key(key)?;
@@ -244,10 +245,10 @@ impl BTree {
 
     /// Inserts or updates `key`, writing the copied path with birth `generation`, and
     /// returns the previous value.
-    pub fn insert<S: PageStore, A: PageAllocator>(
+    pub fn insert(
         &mut self,
-        store: &mut S,
-        allocator: &mut A,
+        store: &mut dyn PageStore,
+        allocator: &mut dyn PageAllocator,
         generation: u64,
         key: &[u8],
         value: &[u8],
@@ -267,10 +268,10 @@ impl BTree {
     }
 
     /// Removes `key` and returns its value. Removing an absent key writes nothing.
-    pub fn remove<S: PageStore, A: PageAllocator>(
+    pub fn remove(
         &mut self,
-        store: &mut S,
-        allocator: &mut A,
+        store: &mut dyn PageStore,
+        allocator: &mut dyn PageAllocator,
         generation: u64,
         key: &[u8],
     ) -> Result<Option<Vec<u8>>, SlateError> {
@@ -339,9 +340,9 @@ impl BTree {
     }
 
     /// A cursor over the records with keys inside (`start`, `end`), in key order.
-    pub fn range<S: PageStore>(
+    pub fn range(
         &self,
-        store: &mut S,
+        store: &mut dyn PageStore,
         start: Bound<&[u8]>,
         end: Bound<&[u8]>,
     ) -> Result<Cursor, SlateError> {
@@ -396,9 +397,9 @@ impl BTree {
 
     /// One page of at most `limit` records with keys after `after` (from the start when
     /// `None`). Resume by passing the last key returned.
-    pub fn page_after<S: PageStore>(
+    pub fn page_after(
         &self,
-        store: &mut S,
+        store: &mut dyn PageStore,
         after: Option<&[u8]>,
         limit: usize,
     ) -> Result<Vec<Record>, SlateError> {
@@ -415,7 +416,7 @@ impl BTree {
     }
 
     /// Reads and checks every node of the tree, and fails if any page is reachable twice.
-    pub fn verify<S: PageStore>(&self, store: &mut S) -> Result<TreeStats, SlateError> {
+    pub fn verify(&self, store: &mut dyn PageStore) -> Result<TreeStats, SlateError> {
         let visit = Visit::root(self.root);
         let root = load(store, self.identity, &visit)?;
         let mut stats = TreeStats {
@@ -440,7 +441,7 @@ impl BTree {
     /// Every leaf in key order, reading and checking every node once (as
     /// [`BTree::verify`]). A search for a key ends in the last leaf whose `low` is at or
     /// below it, or in the first leaf.
-    pub(crate) fn leaves<S: PageStore>(&self, store: &mut S) -> Result<Vec<LeafPath>, SlateError> {
+    pub(crate) fn leaves(&self, store: &mut dyn PageStore) -> Result<Vec<LeafPath>, SlateError> {
         let mut leaves = Vec::new();
         let mut path = Vec::with_capacity(MAX_TREE_HEIGHT);
         let mut seen = BTreeSet::new();
@@ -456,8 +457,8 @@ impl BTree {
     }
 }
 
-fn collect_leaves<S: PageStore>(
-    store: &mut S,
+fn collect_leaves(
+    store: &mut dyn PageStore,
     identity: TreeIdentity,
     visit: &Visit,
     path: &mut Vec<(u64, usize)>,
@@ -489,8 +490,8 @@ fn collect_leaves<S: PageStore>(
     Ok(())
 }
 
-fn walk<S: PageStore>(
-    store: &mut S,
+fn walk(
+    store: &mut dyn PageStore,
     identity: TreeIdentity,
     visit: &Visit,
     node: Node,
@@ -543,7 +544,7 @@ struct Frame {
 impl Cursor {
     /// The next record in key order, or `None` past the end of the range. Use the same
     /// store, unchanged, that created the cursor.
-    pub fn next<S: PageStore>(&mut self, store: &mut S) -> Result<Option<Record>, SlateError> {
+    pub fn next(&mut self, store: &mut dyn PageStore) -> Result<Option<Record>, SlateError> {
         loop {
             if self.finished {
                 return Ok(None);
@@ -561,7 +562,7 @@ impl Cursor {
     }
 
     /// Moves to the leftmost leaf of the next subtree, or finishes.
-    fn advance<S: PageStore>(&mut self, store: &mut S) -> Result<(), SlateError> {
+    fn advance(&mut self, store: &mut dyn PageStore) -> Result<(), SlateError> {
         let visit = loop {
             let Some(frame) = self.frames.last_mut() else {
                 self.finished = true;
@@ -688,8 +689,8 @@ impl Visit {
 }
 
 /// Reads and checks one node: the codec checks, then the key-range context.
-fn load<S: PageStore>(
-    store: &mut S,
+fn load(
+    store: &mut dyn PageStore,
     identity: TreeIdentity,
     visit: &Visit,
 ) -> Result<Node, SlateError> {
@@ -900,14 +901,14 @@ fn grow_root(mut parts: Vec<Pending>) -> Result<Pending, SlateError> {
 }
 
 /// One mutation: the store, the tree's identity and the pages the mutation replaces.
-struct Writer<'s, S> {
-    store: &'s mut S,
+struct Writer<'s> {
+    store: &'s mut dyn PageStore,
     identity: TreeIdentity,
     retired: Vec<PageRef>,
 }
 
-impl<'s, S: PageStore> Writer<'s, S> {
-    fn new(store: &'s mut S, identity: TreeIdentity) -> Self {
+impl<'s> Writer<'s> {
+    fn new(store: &'s mut dyn PageStore, identity: TreeIdentity) -> Self {
         Self {
             store,
             identity,
@@ -1062,9 +1063,9 @@ impl<'s, S: PageStore> Writer<'s, S> {
 
     /// Allocates and writes `pending` and every new node below it, children first, and
     /// returns its reference.
-    fn materialize<A: PageAllocator>(
+    fn materialize(
         &mut self,
-        allocator: &mut A,
+        allocator: &mut dyn PageAllocator,
         generation: u64,
         pending: Pending,
     ) -> Result<PageRef, SlateError> {
@@ -1100,7 +1101,7 @@ impl<'s, S: PageStore> Writer<'s, S> {
 
     /// Reports every replaced page in one all-or-nothing call, once the new pages are
     /// written.
-    fn retire<A: PageAllocator>(&mut self, allocator: &mut A) -> Result<(), SlateError> {
+    fn retire(&mut self, allocator: &mut dyn PageAllocator) -> Result<(), SlateError> {
         allocator.retire_pages(&self.retired)
     }
 }
