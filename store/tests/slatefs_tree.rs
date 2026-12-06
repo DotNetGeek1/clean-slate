@@ -2867,10 +2867,17 @@ fn the_slatefs_engine_does_not_depend_on_native_abi() {
                 &source[index..source.len().min(index + 40)]
             );
         }
-        // ... and of other crates only the block contract.
+        // ... and of other in-tree crates only these two, named in full: the block contract
+        // and the extent crypto primitives (#660; owner decision). `cargo xtask
+        // check-slatefs-deps` holds the crypto crate to a leaf of the resolved dependency
+        // graph.
         for (index, _) in source.match_indices("clean_slate_") {
+            let name: String = source[index..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
             assert!(
-                source[index..].starts_with("clean_slate_block"),
+                name == "clean_slate_block" || name == "clean_slate_store_crypto",
                 "{path:?} uses {}",
                 &source[index..source.len().min(index + 40)]
             );

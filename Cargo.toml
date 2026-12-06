@@ -27,6 +27,7 @@ members = [ "block",
     "service-fixtures",
     "service-lifecycle",
     "store",
+    "store-crypto",
     "storage-probe",
     "net-probe",
     "programs",
@@ -66,4 +67,11 @@ opt-level = "z"
 # The network service image is held to a fixed mapped-page budget (kernel spawn.rs);
 # crypto dependencies keep the default level.
 [profile.release.package.clean-slate-net-service]
+opt-level = "s"
+
+# The storage service image is held to a measured size and a design budget (#660, kernel
+# spawn.rs). The store builds for size; its extent crypto is instantiated in
+# clean-slate-store-crypto, which keeps the default level so sealing and opening keep their
+# speed (docs/SLATEFS-CORE.md, amendment log).
+[profile.release.package.clean-slate-store]
 opt-level = "s"

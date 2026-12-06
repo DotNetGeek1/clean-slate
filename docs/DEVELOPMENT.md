@@ -1254,7 +1254,7 @@ The storage service image is held to four separate figures (`docs/SLATEFS-CORE.m
 
 The check cannot judge whether a reason is a good one. **Reviewers must read the new entry** and the size change behind it, and refuse growth that is not explained or not needed. Raising the cap or the budget is a reviewed architectural edit, never a way to make the check pass.
 
-A host timing harness for the engine's hot paths, for comparing optimisation levels, is `store/examples/hot_paths.rs`; CI builds it but never runs it (the command is in its header).
+The store builds at `opt-level = "s"` (root `Cargo.toml`); its extent crypto is instantiated in `clean-slate-store-crypto`, which keeps the default level (`docs/SLATEFS-CORE.md`, amendment log, "Store optimised for size"). `cargo xtask check-slatefs-deps` (PR CI) keeps that crate a `no_std` leaf with no in-tree dependency. A host timing harness for the engine's hot paths, for comparing optimisation levels, is `store/examples/hot_paths.rs`; CI builds it but never runs it (the command is in its header).
 
 ## CI target
 

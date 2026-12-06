@@ -199,7 +199,9 @@ const STORAGE_SERVICE_STACK_PAGES: u64 = 8;
 // section 9 has the full tables and `kernel/storage-image-record.toml` the size history:
 //
 // 1. Measured size: `STORAGE_USERSPACE_MAPPED_CODE_PAGES`, the image's PT_LOAD pages from the
-//    build-time load plan. 43 pages at #660 (release, CI's `RUSTFLAGS`, default `opt-level`).
+//    build-time load plan. 29 pages (release, CI's `RUSTFLAGS`, `opt-level = "s"` on the
+//    store with its extent crypto at the default level in `clean-slate-store-crypto`); 43 at
+//    the default level.
 // 2. Enforced cap: `STORAGE_SERVICE_MAX_CODE_PAGES`, regression protection now. It tracks the
 //    measured size plus a small margin and never more than `STORAGE_SERVICE_CAP_MAX_MARGIN_PAGES`
 //    above it: it must not drift towards the ceiling. Raising it goes with a new entry in the
@@ -234,14 +236,20 @@ const STORAGE_SERVICE_STACK_PAGES: u64 = 8;
 // absolute source paths, which can move the count by one page between machines, so the
 // record's tolerance is one page. Do not raise `MAX_ADDRESS_SPACE_USER_MAPPINGS` to absorb an
 // oversized image.
+//
+// The store then moved to `opt-level = "s"`, its extent crypto kept at the default level in
+// `clean-slate-store-crypto` (#660, owner decision): shipped image 43 -> 29 pages, cap 51 ->
+// 37. Re-measured on the same commit with the engine forced in (volume, crypto and name
+// check; after #668 and the heap move): 129 pages at the default level, 85 at `"s"` with the
+// crypto split (84 without it: keeping the crypto at the default level costs one page).
 #[cfg(not(any(
     feature = "m1-self-test",
     feature = "m2-double-fault-self-test",
     feature = "m2-timer-self-test"
 )))]
-const STORAGE_SERVICE_MAX_CODE_PAGES: usize = 51;
-/// The most the cap may sit above the measured image (#660): about a quarter of the image now,
-/// enough for codegen drift and small fixes, never room for new engine code.
+const STORAGE_SERVICE_MAX_CODE_PAGES: usize = 37;
+/// The most the cap may sit above the measured image (#660): set at about a quarter of the
+/// 43-page image, enough for codegen drift and small fixes, never room for new engine code.
 #[cfg(not(any(
     feature = "m1-self-test",
     feature = "m2-double-fault-self-test",

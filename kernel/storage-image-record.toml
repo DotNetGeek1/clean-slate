@@ -34,3 +34,9 @@ pages = 43
 change = "The fixture modes' 128 KiB heap moved out of the image: the kernel maps it at launch, as it maps the object service's heap"
 reason = "The zeroed static heap was 32 of the image's mapped pages, counted against the cap though the object service never used it; the cap now tracks the image at 51"
 reference = "#660"
+
+[[entry]]
+pages = 29
+change = "clean-slate-store built at opt-level s; its extent crypto moved to clean-slate-store-crypto, which stays at the default level"
+reason = "Size headroom for the rest of the SlateFS engine within the design budget, keeping extent sealing and opening off the size-optimised code; the cap now tracks the image at 37"
+reference = "#660"
