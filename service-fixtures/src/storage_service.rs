@@ -58,8 +58,8 @@ pub struct StorageServiceBootstrap {
     pub malformed_mount_error: u64,
     /// [`DiskRefusal::encode`] when the service refused the data disk; 0 otherwise.
     pub refusal: u64,
-    /// The heap the kernel mapped for the service at spawn, or 0 for none: the service then
-    /// uses the small heap in its own image.
+    /// The heap the kernel mapped for the service at spawn: 8 MiB for the object service,
+    /// 128 KiB for a fixture mode (#660; until then those modes used a heap in the image).
     pub heap_address: u64,
     pub heap_bytes: u64,
 }

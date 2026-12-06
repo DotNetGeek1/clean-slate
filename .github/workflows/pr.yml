@@ -363,6 +363,13 @@ jobs:
           cargo build -p clean-slate-kernel --target x86_64-unknown-uefi
           cargo xtask build
 
+      # #660: every service image's pages; the storage image must match its recorded size,
+      # and the record may only gain entries relative to main's.
+      - name: Service image sizes (#660)
+        run: |
+          git fetch --no-tags --depth=1 origin main
+          cargo xtask image-report --base FETCH_HEAD
+
       # #442: the default kernel `cargo xtask build` just wrote holds no BusyBox bytes and no
       # part of the packed root filesystem.
       - name: Default image has no Linux bytes (#442)

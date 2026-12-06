@@ -1246,6 +1246,16 @@ Storage code is destructive when wrong.
 
 Early persistence should use disposable VM disk images. Real hardware storage tests should use a dedicated expendable disk until block and filesystem layers have extensive automated coverage.
 
+### Storage image size (#660)
+
+The storage service image is held to four separate figures (`docs/SLATEFS-CORE.md` section 9): its measured size; the enforced cap `STORAGE_SERVICE_MAX_CODE_PAGES`, which tracks the measured size plus at most a stated margin; the design budget `STORAGE_SERVICE_DESIGN_BUDGET_PAGES` for the complete engine; and the 256-page architectural ceiling below the bootstrap page. All three constants are in `kernel/src/service/spawn.rs`, with compile-time asserts that the image fits the cap, the cap stays within its margin of the image and within the budget, and the budget below the ceiling.
+
+`cargo xtask image-report [--base GIT-REF]` (run by the `check` job in `.github/workflows/pr.yml` against `main`, after the images are built) prints every built service image's PT_LOAD pages as the kernel counts them and checks the storage image against `kernel/storage-image-record.toml`, an append-only history of its sizes. A change that moves the image by more than one page must add an entry with the measured pages, what changed, why, and an issue or PR reference; the newest entry's reason must differ from the previous one's, and the entries `main` already has may not be edited. Run it locally after `cargo xtask build`; the one-page tolerance covers the toolchain and registry paths the image embeds, which differ between machines.
+
+The check cannot judge whether a reason is a good one. **Reviewers must read the new entry** and the size change behind it, and refuse growth that is not explained or not needed. Raising the cap or the budget is a reviewed architectural edit, never a way to make the check pass.
+
+A host timing harness for the engine's hot paths, for comparing optimisation levels, is `store/examples/hot_paths.rs`; CI builds it but never runs it (the command is in its header).
+
 ## CI target
 
 A major engineering goal is for every commit to be able to run:

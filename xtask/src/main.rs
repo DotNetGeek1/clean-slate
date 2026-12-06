@@ -13,6 +13,7 @@ use std::time::{Duration, Instant, SystemTime};
 #[cfg(test)]
 mod ci_coverage;
 mod guest_reboot;
+mod image_report;
 mod kernel_host_tests;
 mod m10_clock;
 mod m10_desktop_lane;
@@ -1518,6 +1519,7 @@ fn run(args: impl IntoIterator<Item = OsString>) -> Result<(), XtaskError> {
         ParsedCommand::KernelHostTests => kernel_host_tests::run(&trailing_args),
         ParsedCommand::CheckPersonalityBoundary => personality_boundary::run(),
         ParsedCommand::CheckNoLinux => no_linux::run(&trailing_args),
+        ParsedCommand::ImageReport => image_report::run(&trailing_args),
         ParsedCommand::TestSystemBoot => system_boot::run_lane(),
         ParsedCommand::TestSystemShell => system_shell::run(),
         ParsedCommand::TestSystem => system_lane::run(),
@@ -5817,6 +5819,7 @@ fn print_help() {
     println!("  kernel-host-tests [--shard I/N] Build every embedded userspace ELF, then run the kernel host tests (`cargo test -p clean-slate-kernel --lib`) once per kernel feature set pr.yml lints, less the listed skips; --shard runs every Nth set (#213)");
     println!("  check-personality-boundary Fail when kernel/src/sched, the port engine, the console stream or kernel/src/time names the Linux personality in code (comments and string literals aside); they reach it through the personality hooks (#439)");
     println!("  check-no-linux [--image [PATH]] #442 Fail when a crate other than the kernel (behind linux-personality) and xtask depends on clean-slate-linux-abi, when the default kernel's dependency tree has it (or the linux-personality tree lacks it), or when check-personality-boundary fails; with --image, fail when the kernel image (default: the debug kernel cargo xtask build writes) holds slices of fixtures/busybox/frozen/busybox, the packed root filesystem's header or its CSROOTFS magic");
+    println!("  image-report [--base GIT-REF] #660 Print every built service image's PT_LOAD pages as the kernel counts them; fail unless the storage image matches the newest entry of kernel/storage-image-record.toml within one page, that entry gives a change, a reason other than the previous entry's and a reference, STORAGE_SERVICE_MAX_CODE_PAGES is at least the image and at most STORAGE_SERVICE_CAP_MAX_MARGIN_PAGES less one above the record and within STORAGE_SERVICE_DESIGN_BUDGET_PAGES, and (with --base) the record keeps the base's entries and only adds to them");
     println!("  test-serial-input #218 S4 serial receive lane: COM1 on a private loopback socket; the host types a script (plain line, backspace/delete, Ctrl-U, an overlong line, a burst, a full committed buffer, Ctrl-D on a non-empty and an empty line) and checks the echo and every committed read byte for byte; prints [TTY ] PASS (aliases: serial-input)");
     println!("  test-system-boot #218 S3b default image: boots it twice on a fresh lane-owned data disk with the network fixture peer; init starts storage then network, the kernel checks every launched pid holds exactly its manifest grants and reports ready from that pid, boot 1 formats and boot 2 mounts, and the idle thread halts while init waits; prints [SYS ] PASS (aliases: system-boot)");
     println!("  test-system-shell #218 S5 default image to its serial-console shell: COM1 on a private loopback socket, a fresh lane-owned data disk and the network fixture peer; the host types echo, ls /bin, a pipeline, a /tmp write and read and a backspace edit and checks output only execution produces, then exit and Ctrl-D, each followed by a new shell one generation on with a new prompt; prints [SHL ] PASS (aliases: system-shell)");
@@ -5985,6 +5988,7 @@ enum ParsedCommand {
     KernelHostTests,
     CheckPersonalityBoundary,
     CheckNoLinux,
+    ImageReport,
     TestSystemBoot,
     TestSystemShell,
     TestSystem,
@@ -6206,6 +6210,7 @@ fn parse_command(command: Option<&std::ffi::OsStr>) -> ParsedCommand {
         Some(cmd) if cmd == "kernel-host-tests" => ParsedCommand::KernelHostTests,
         Some(cmd) if cmd == "check-personality-boundary" => ParsedCommand::CheckPersonalityBoundary,
         Some(cmd) if cmd == "check-no-linux" => ParsedCommand::CheckNoLinux,
+        Some(cmd) if cmd == "image-report" => ParsedCommand::ImageReport,
         Some(cmd) if cmd == "test-system-boot" || cmd == "system-boot" => {
             ParsedCommand::TestSystemBoot
         }
@@ -7259,6 +7264,10 @@ mod tests {
         assert_eq!(
             parse_command(Some("check-no-linux".as_ref())),
             ParsedCommand::CheckNoLinux
+        );
+        assert_eq!(
+            parse_command(Some("image-report".as_ref())),
+            ParsedCommand::ImageReport
         );
     }
 

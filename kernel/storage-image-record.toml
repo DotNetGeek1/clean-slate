@@ -1,0 +1,30 @@
+# The storage service image's size history (#660): its PT_LOAD pages as the kernel counts them
+# (`STORAGE_USERSPACE_MAPPED_CODE_PAGES`), release build, CI's RUSTFLAGS.
+#
+# Append-only. A change that moves the image by more than one page adds an entry, newest last,
+# with the measured pages, what changed, why it was needed, and the issue or PR. Earlier entries
+# are never edited. `cargo xtask image-report --base origin/main` (PR CI) fails when the newest
+# entry is more than one page from the built image, when an entry lacks a field, when the newest
+# reason repeats the previous one, or when the entries main has were changed. It cannot judge a
+# reason: reviewers read it (docs/DEVELOPMENT.md, "Storage image size").
+#
+# The enforced cap, the design budget and the ceiling are in kernel/src/service/spawn.rs, next
+# to STORAGE_SERVICE_MAX_CODE_PAGES; docs/SLATEFS-CORE.md section 9 explains them.
+
+[[entry]]
+pages = 72
+change = "Folder operations, their checks and per-folder limits, and the move of home and Documents from name tables"
+reason = "Apps get folders of their own; the cap went from 64 to 80"
+reference = "#509"
+
+[[entry]]
+pages = 75
+change = "Storage service as on main when the SlateFS parts were first measured"
+reason = "Baseline for the SlateFS engine budget; the cap went to 160 on the measured parts"
+reference = "#540"
+
+[[entry]]
+pages = 43
+change = "The fixture modes' 128 KiB heap moved out of the image: the kernel maps it at launch, as it maps the object service's heap"
+reason = "The zeroed static heap was 32 of the image's mapped pages, counted against the cap though the object service never used it; the cap now tracks the image at 51"
+reference = "#660"
