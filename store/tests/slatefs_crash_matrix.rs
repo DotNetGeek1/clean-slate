@@ -41,8 +41,8 @@ use clean_slate_block::fault_device::{
 };
 use clean_slate_block::{BlockIoError, BlockTransportError};
 use clean_slate_store::slatefs::{
-    crc32c, Committed, Corruption, MountOptions, PlannerFault, SlateError, Volume, VolumeFaults,
-    SELECTOR_CRC_OFFSET,
+    crc32c, Committed, Corruption, MountOptions, PlannerFault, Selector, SlateError, Volume,
+    VolumeFaults, SELECTOR_CRC_OFFSET,
 };
 use slatefs_testkit::{
     apply, check_scrub, format_device, read_model, run_step, workload, Disk, Model, Op, Shape,
@@ -346,7 +346,17 @@ fn check(
         Err(SlateError::Corrupt(
             Corruption::PageChecksum | Corruption::ChildChecksum | Corruption::ChildGeneration,
         )) if matrix.mode == Mode::FlipNewestRoot => return Ok(Outcome::RefusedDamagedRoot),
-        Err(error) if matrix.mode == Mode::MalformedNewest && Some(error) == expected => {
+        // Only when the malformed selector is the newest: the in-flight one did not
+        // persist (or the malformation is an unknown version, which refuses outright).
+        Err(error)
+            if matrix.mode == Mode::MalformedNewest
+                && Some(error) == expected
+                && (!in_flight_persisted(matrix, run, image)
+                    || matches!(
+                        error,
+                        SlateError::Corrupt(Corruption::UnsupportedVersion(_))
+                    )) =>
+        {
             return Ok(Outcome::RefusedMalformedNewest)
         }
         Err(error) => return Err(format!("refused: {error:?}")),
@@ -547,6 +557,18 @@ fn newest_root_lbas(matrix: &Matrix, run: &Run, acked: u64) -> Vec<u64> {
         .filter(|root| !root.is_null())
         .flat_map(|root| root.page * per_page..(root.page + 1) * per_page)
         .collect()
+}
+
+/// Whether `image` holds a valid selector of the run's in-flight generation.
+fn in_flight_persisted(matrix: &Matrix, run: &Run, image: &[u8]) -> bool {
+    let Some(generation) = run.in_flight else {
+        return false;
+    };
+    let sector = matrix.disk.sector as usize;
+    let slot = generation % 2;
+    let start = usize::try_from(matrix.disk.selector_lba(slot)).unwrap() * sector;
+    Selector::decode_header(&image[start..start + sector], slot as u8)
+        .is_ok_and(|selector| selector.generation == generation)
 }
 
 /// The ways [`Mode::MalformedNewest`] breaks a selector, each with the refusal it causes:

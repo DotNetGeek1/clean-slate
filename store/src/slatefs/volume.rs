@@ -60,13 +60,15 @@
 //! directory tree whole with the root node of every dataset's data tree, and the security
 //! root's volume record. A read-write mount flushes before it reads the selectors, so a
 //! device taken from a poisoned writer cannot show a cached, non-durable generation.
-//! [`Volume::fell_back_from_damaged_newest`] reports a mount that chose the older selector
-//! because the other slot holds a damaged one. On failure the device comes back in
-//! [`MountError`].
+//! [`Volume::other_selector_damaged`] reports a mount whose other slot holds a damaged
+//! selector. On failure the device comes back in [`MountError`].
 //!
 //! **Read-only mounts** (an unknown read-only-compatible feature, a read-only device, or
 //! [`MountOptions::read_only`]) never write or flush; mutating calls return
-//! [`SlateError::Unsupported`]. A read-write mount writes nothing until the first commit.
+//! [`SlateError::Unsupported`]. Because a read-only mount neither flushes nor makes anything
+//! durable, on a device taken from a poisoned writer it may report a cached generation that
+//! a crash can still lose: a read-write mount or [`Volume::reopen`] is how to learn a failed
+//! commit's outcome. A read-write mount writes nothing until the first commit.
 //!
 //! **For the storage service (#550).** Call [`Volume::reopen`] (or mount a device again)
 //! only once every request given to the device has reached a terminal completion or the
@@ -476,7 +478,8 @@ impl<D> fmt::Debug for Volume<D> {
 }
 
 /// A failed [`Volume::mount`] or [`Volume::reopen`]: why, and the device back, so the caller
-/// can retry, inspect it or mount it read-only.
+/// can retry, inspect it or mount it read-only. It does not convert into a [`SlateError`] on its
+/// own, so `?` cannot drop the device by accident: take `error` and `device` out.
 pub struct MountError<D> {
     pub error: SlateError,
     pub device: D,
@@ -487,12 +490,6 @@ impl<D> fmt::Debug for MountError<D> {
         f.debug_struct("MountError")
             .field("error", &self.error)
             .finish_non_exhaustive()
-    }
-}
-
-impl<D> From<MountError<D>> for SlateError {
-    fn from(failure: MountError<D>) -> Self {
-        failure.error
     }
 }
 
@@ -571,7 +568,7 @@ impl Slot {
 struct Chosen {
     selector: Selector,
     older: Option<Selector>,
-    /// The other slot holds a damaged selector (see [`Volume::fell_back_from_damaged_newest`]).
+    /// The other slot holds a damaged selector (see [`Volume::other_selector_damaged`]).
     fell_back: bool,
     mode: MountMode,
 }
@@ -746,13 +743,16 @@ impl<D: BlockDevice> Volume<D> {
         Self::mount_inner(self.io.into_inner(), options, faults)
     }
 
-    /// Whether this mount fell back to the older selector because the other slot holds a
-    /// damaged selector (not all zero, starting with the selector magic, failing its
-    /// CRC-32C). That is either an interrupted, unacknowledged commit or a newest
-    /// acknowledged selector damaged after the fact, which this reader cannot tell apart;
-    /// in the second case one acknowledged commit is lost. Never set for genesis's zeroed
-    /// slot 1.
-    pub const fn fell_back_from_damaged_newest(&self) -> bool {
+    /// Whether the slot this mount did not choose holds a damaged selector (not all zero,
+    /// starting with the selector magic, failing its CRC-32C). Never set for genesis's
+    /// zeroed slot 1. It covers three situations this reader cannot tell apart: the older
+    /// selector was damaged (nothing is lost), the newest commit's selector write was
+    /// interrupted (that commit was never acknowledged, nothing is lost), or the newest,
+    /// acknowledged selector was damaged afterwards (one acknowledged commit is lost). Slot
+    /// parity does not help: the damaged slot is always the one the next commit writes, and
+    /// a damaged selector's generation field cannot be trusted. Report a possible loss, not
+    /// a certain one.
+    pub const fn other_selector_damaged(&self) -> bool {
         self.fell_back
     }
 

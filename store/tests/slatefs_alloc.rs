@@ -2647,6 +2647,32 @@ fn floor_shapes(rng: &mut Rng, random: usize) -> Vec<FloorShape> {
             },
             ..base
         },
+        // Takeovers of one-record leaves: the leaf empties and is removed, its parent
+        // shrinks, and the record's new key lands in a neighbour.
+        FloorShape {
+            leaves: 60,
+            per_leaf: 1,
+            fanout: 4,
+            placement: Placement::Coalesce {
+                left: 15,
+                right: 0,
+                both: 10,
+            },
+            ..base
+        },
+        // Over 128 coalescing ranges (the coarse bound) on leaves near half full under a
+        // narrow fanout.
+        FloorShape {
+            leaves: 40,
+            per_leaf: 84,
+            fanout: 3,
+            placement: Placement::Coalesce {
+                left: 60,
+                right: 40,
+                both: 40,
+            },
+            ..base
+        },
         // A deep dataset path, R below the first range.
         FloorShape {
             leaves: 5,

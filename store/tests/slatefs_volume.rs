@@ -661,13 +661,13 @@ fn mount_takes_the_newest_valid_selector_and_falls_back_only_from_an_invalid_one
     let older = read_sector(&mut device, 0, &disk);
     assert_eq!(Selector::decode_header(&older, 0).unwrap().generation, 2);
     // A torn (invalid) newest selector: the older one is the crash-recovery choice.
-    assert!(!mount(&device).unwrap().fell_back_from_damaged_newest());
+    assert!(!mount(&device).unwrap().other_selector_damaged());
     newest[100] ^= 1;
     write_sector(&mut device, 8, &newest);
     let fallen = mount(&device).unwrap();
     assert_eq!(fallen.generation(), 2);
-    // The mount says it fell back from a damaged selector: a torn commit or a lost one.
-    assert!(fallen.fell_back_from_damaged_newest());
+    // The mount says the other slot holds a damaged selector: a torn commit or a lost one.
+    assert!(fallen.other_selector_damaged());
     // A selector written into the other slot (a misdirected write) is intact, so it is not
     // a torn write: it counts as generation 2 there, the same as slot 0's, and the mount
     // refuses. (Before the review this fell back to slot 0.)
@@ -685,7 +685,7 @@ fn mount_takes_the_newest_valid_selector_and_falls_back_only_from_an_invalid_one
     );
     // Genesis's zeroed slot 1 is no damaged selector.
     let genesis = formatted(&disk);
-    assert!(!mount(&genesis).unwrap().fell_back_from_damaged_newest());
+    assert!(!mount(&genesis).unwrap().other_selector_damaged());
 }
 
 /// Rewrites selector `slot` with `patch` at `offset` and a resealed CRC-32C.
@@ -695,6 +695,34 @@ fn malform(device: &mut FaultDevice, disk: &Disk, slot: u64, offset: usize, patc
     sector[offset..offset + patch.len()].copy_from_slice(patch);
     reseal(&mut sector);
     write_sector(device, lba, &sector);
+}
+
+#[test]
+fn a_damaged_older_selector_is_reported_and_loses_nothing() {
+    // Generation 3 (slot 1) intact, generation 2 (slot 0) torn: the newest mounts, and the
+    // flag is set though nothing was lost.
+    let disk = DISK_512;
+    let (mut device, model) = worked(&disk);
+    let mut older = read_sector(&mut device, 0, &disk);
+    older[300] ^= 4;
+    write_sector(&mut device, 0, &older);
+    let mut volume = mount(&device).unwrap();
+    assert_eq!(volume.generation(), 3);
+    assert!(volume.other_selector_damaged());
+    assert_eq!(read_model(&mut volume).unwrap(), model);
+}
+
+#[test]
+fn a_malformed_older_selector_does_not_stop_the_newest() {
+    // A nonzero reserved byte, CRC resealed, in slot 0 (generation 2) under a valid
+    // generation 3 in slot 1.
+    let disk = DISK_512;
+    let (mut device, model) = worked(&disk);
+    malform(&mut device, &disk, 0, 52, &[7]);
+    let mut volume = mount(&device).unwrap();
+    assert_eq!(volume.generation(), 3);
+    assert!(!volume.other_selector_damaged());
+    assert_eq!(read_model(&mut volume).unwrap(), model);
 }
 
 #[test]
