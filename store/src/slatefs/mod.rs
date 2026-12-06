@@ -114,7 +114,7 @@ pub use tree::{
 #[cfg(feature = "test-hooks")]
 pub use volume::VolumeFaults;
 pub use volume::{
-    format, Committed, FormatRequest, MountOptions, Overwrite, ReadPages, Transaction,
+    format, Committed, FormatRequest, MountError, MountOptions, Overwrite, ReadPages, Transaction,
     TransactionParts, Volume, VolumeRecord, GENESIS_DIRECTORY_ROOT_PAGE, GENESIS_RESERVED_PAGES,
     GENESIS_SECURITY_ROOT_PAGE, VOLUME_RECORD_BYTES, VOLUME_RECORD_KEY, VOLUME_RECORD_TAG,
 };

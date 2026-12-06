@@ -129,6 +129,12 @@ impl<D: BlockDevice> PageIo<D> {
         Ok(Self { device, geometry })
     }
 
+    /// Page I/O over `device` with a geometry already checked against it
+    /// ([`VolumeGeometry::new`] on `device.geometry()`).
+    pub(crate) const fn with_geometry(device: D, geometry: VolumeGeometry) -> Self {
+        Self { device, geometry }
+    }
+
     pub const fn geometry(&self) -> VolumeGeometry {
         self.geometry
     }

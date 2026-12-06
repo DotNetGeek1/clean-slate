@@ -41,7 +41,8 @@ use clean_slate_block::fault_device::{
 };
 use clean_slate_block::{BlockIoError, BlockTransportError};
 use clean_slate_store::slatefs::{
-    Committed, Corruption, MountOptions, PlannerFault, SlateError, Volume, VolumeFaults,
+    crc32c, Committed, Corruption, MountOptions, PlannerFault, SlateError, Volume, VolumeFaults,
+    SELECTOR_CRC_OFFSET,
 };
 use slatefs_testkit::{
     apply, check_scrub, format_device, read_model, run_step, workload, Disk, Model, Op, Shape,
@@ -51,7 +52,7 @@ use slatefs_testkit::{
 const SCALE_ENV: &str = "SLATEFS_CRASH_SCALE";
 const FIRST_SEED: u64 = 0x541_0000;
 /// Pending patches up to which every subset and order is tried.
-const EXHAUSTIVE_PATCHES: usize = 4;
+const EXHAUSTIVE_PATCHES: usize = 6;
 /// Random patch subsets tried when the pending patches are more.
 const SAMPLED_PLANS: usize = 4;
 /// Random subsets of whole pending writes tried per crash.
@@ -73,8 +74,12 @@ enum Mode {
     FailedIo,
     /// Corruption: a bit flip in the selector of the last acknowledged generation.
     FlipNewestSelector,
-    /// Corruption: a bit flip in a root page the newest acknowledged selector names.
+    /// Corruption: a bit flip in a root page the newest acknowledged selector names (any
+    /// sector of the directory, security and free roots and of the deferred-list head).
     FlipNewestRoot,
+    /// Corruption: the newest acknowledged selector rewritten with one format v1 rule
+    /// broken and its CRC-32C resealed, as no torn write could leave it.
+    MalformedNewest,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -305,13 +310,27 @@ enum Outcome {
     /// Corruption modes only: the newest selector's root was damaged and the mount
     /// refused rather than fall back.
     RefusedDamagedRoot,
+    /// Corruption modes only: the newest selector is intact but malformed, and the mount
+    /// refused rather than fall back.
+    RefusedMalformedNewest,
 }
 
 /// Mounts `image` and checks it against the run. Failure messages start with their kind.
-fn check(matrix: &Matrix, run: &Run, image: &[u8], case: u64) -> Result<Outcome, String> {
+/// `expected` is the refusal a malformed newest selector must cause.
+fn check(
+    matrix: &Matrix,
+    run: &Run,
+    image: &[u8],
+    case: u64,
+    expected: Option<SlateError>,
+) -> Result<Outcome, String> {
     let device = matrix.disk.device_from_image(image);
-    let mounted = Volume::mount_with_faults(device.clone(), MountOptions::default(), matrix.faults);
-    let corruption = matches!(matrix.mode, Mode::FlipNewestSelector | Mode::FlipNewestRoot);
+    let mounted = Volume::mount_with_faults(device.clone(), MountOptions::default(), matrix.faults)
+        .map_err(|failure| failure.error);
+    let corruption = matches!(
+        matrix.mode,
+        Mode::FlipNewestSelector | Mode::FlipNewestRoot | Mode::MalformedNewest
+    );
     let mut volume = match mounted {
         Ok(volume) => volume,
         Err(SlateError::Corrupt(Corruption::NoValidSelector)) if run.acked.is_none() => {
@@ -322,8 +341,13 @@ fn check(matrix: &Matrix, run: &Run, image: &[u8], case: u64) -> Result<Outcome,
         {
             return Ok(Outcome::RefusedNoSelector)
         }
-        Err(SlateError::Corrupt(_)) if matrix.mode == Mode::FlipNewestRoot => {
-            return Ok(Outcome::RefusedDamagedRoot)
+        // A damaged node fails its own CRC-32C, or the checksum or generation its parent
+        // expects; nothing else is a damaged root.
+        Err(SlateError::Corrupt(
+            Corruption::PageChecksum | Corruption::ChildChecksum | Corruption::ChildGeneration,
+        )) if matrix.mode == Mode::FlipNewestRoot => return Ok(Outcome::RefusedDamagedRoot),
+        Err(error) if matrix.mode == Mode::MalformedNewest && Some(error) == expected => {
+            return Ok(Outcome::RefusedMalformedNewest)
         }
         Err(error) => return Err(format!("refused: {error:?}")),
     };
@@ -345,9 +369,11 @@ fn check(matrix: &Matrix, run: &Run, image: &[u8], case: u64) -> Result<Outcome,
             run.acked, run.in_flight
         ));
     };
-    if matrix.mode == Mode::FlipNewestRoot && outcome != Outcome::InFlight {
+    if matches!(matrix.mode, Mode::FlipNewestRoot | Mode::MalformedNewest)
+        && outcome != Outcome::InFlight
+    {
         return Err(format!(
-            "generation: mounted {generation} over a damaged root of the newest selector"
+            "generation: mounted {generation} over a damaged or malformed newest selector"
         ));
     }
     let expected = run
@@ -471,39 +497,44 @@ fn crash_plans(matrix: &Matrix, run: &Run, rng: &mut Rng) -> Vec<Vec<CrashStep>>
             plans.push((0..count).map(CrashStep::Persist).collect());
             plans
         }
-        Mode::FlipNewestSelector | Mode::FlipNewestRoot => {
+        Mode::FlipNewestSelector | Mode::FlipNewestRoot | Mode::MalformedNewest => {
             let mut plans = vec![Vec::new(), (0..count).map(CrashStep::Persist).collect()];
             plans.extend((0..3).map(|_| random_subset(count, rng)));
             plans
         }
     };
+    if matrix.mode == Mode::MalformedNewest && run.acked.is_none() {
+        return Vec::new();
+    }
     if matches!(matrix.mode, Mode::FlipNewestSelector | Mode::FlipNewestRoot) {
         let Some(acked) = run.acked else {
             return Vec::new();
         };
         let sector = matrix.disk.sector as usize;
-        let lbas: Vec<u64> = match matrix.mode {
-            Mode::FlipNewestSelector => vec![matrix.disk.selector_lba(acked % 2)],
-            _ => newest_root_lbas(matrix, run, acked),
+        let (lbas, bits): (Vec<u64>, usize) = match matrix.mode {
+            // Bits past the selector header are zero padding the CRC still covers.
+            Mode::FlipNewestSelector => (vec![matrix.disk.selector_lba(acked % 2)], 512 * 8),
+            _ => (newest_root_lbas(matrix, run, acked), sector * 8),
         };
         for plan in &mut plans {
             let lba = lbas[rng.below(lbas.len())];
-            // Bits past the selector header are zero padding the CRC still covers.
             plan.push(CrashStep::FlipBit {
                 lba,
-                bit: rng.below(sector.min(512) * 8),
+                bit: rng.below(bits),
             });
         }
     }
     plans
 }
 
-/// The first LBA of each root page the newest acknowledged selector names.
+/// Every LBA of each root page the newest acknowledged selector names (the deferred-list
+/// head too, when there is one).
 fn newest_root_lbas(matrix: &Matrix, run: &Run, acked: u64) -> Vec<u64> {
     let image = run.device.durable_image();
     let device = matrix.disk.device_from_image(&image);
-    // The durable image holds the acknowledged selector (and maybe a newer one in flight).
-    let volume = Volume::mount(device, MountOptions::default()).expect("acknowledged image mounts");
+    // The durable image holds the acknowledged selector; a newer one is still pending.
+    let volume =
+        Volume::mount(device, MountOptions { read_only: true }).expect("acknowledged image mounts");
     assert_eq!(
         volume.generation(),
         acked,
@@ -511,10 +542,75 @@ fn newest_root_lbas(matrix: &Matrix, run: &Run, acked: u64) -> Vec<u64> {
     );
     let roots = volume.roots();
     let per_page = u64::from(4096 / matrix.disk.sector);
-    [roots.directory, roots.security, roots.free]
+    [roots.directory, roots.security, roots.free, roots.deferred]
         .iter()
-        .map(|root| root.page * per_page)
+        .filter(|root| !root.is_null())
+        .flat_map(|root| root.page * per_page..(root.page + 1) * per_page)
         .collect()
+}
+
+/// The ways [`Mode::MalformedNewest`] breaks a selector, each with the refusal it causes:
+/// (offset, bytes written there, expected error). The free root's page is set past the
+/// volume; the parent generation, the header length, a reserved byte, the slot byte, the
+/// sector-size field and the format version are each made wrong.
+fn malformations(disk: &Disk, sector: &[u8]) -> Vec<(usize, Vec<u8>, SlateError)> {
+    let le = |offset: usize| u64::from_le_bytes(sector[offset..offset + 8].try_into().unwrap());
+    let other_size: u32 = if disk.sector == 512 { 4096 } else { 512 };
+    vec![
+        (
+            128,
+            (disk.pages + 5).to_le_bytes().to_vec(),
+            SlateError::Corrupt(Corruption::PageRefOutsideVolume),
+        ),
+        (
+            176,
+            (le(176) + 1).to_le_bytes().to_vec(),
+            SlateError::Corrupt(Corruption::ParentGeneration),
+        ),
+        (
+            10,
+            193u16.to_le_bytes().to_vec(),
+            SlateError::Corrupt(Corruption::BadHeaderLength(193)),
+        ),
+        (
+            50,
+            vec![1],
+            SlateError::Corrupt(Corruption::NonzeroReserved),
+        ),
+        (
+            48,
+            vec![sector[48] ^ 1],
+            SlateError::Corrupt(Corruption::SlotMismatch),
+        ),
+        (
+            12,
+            other_size.to_le_bytes().to_vec(),
+            SlateError::Corrupt(Corruption::SectorSizeMismatch),
+        ),
+        (
+            8,
+            2u16.to_le_bytes().to_vec(),
+            SlateError::Corrupt(Corruption::UnsupportedVersion(2)),
+        ),
+    ]
+}
+
+/// Rewrites the newest acknowledged selector in `image` with malformation `which`, CRC
+/// resealed, and returns the refusal it must cause.
+fn malform(matrix: &Matrix, run: &Run, image: &mut [u8], which: usize) -> SlateError {
+    let acked = run
+        .acked
+        .expect("a malformed selector needs an acknowledged one");
+    let sector = matrix.disk.sector as usize;
+    let start = usize::try_from(matrix.disk.selector_lba(acked % 2)).unwrap() * sector;
+    let bytes = &mut image[start..start + sector];
+    let all = malformations(&matrix.disk, bytes);
+    let (offset, patch, expected) = all[which % all.len()].clone();
+    bytes[offset..offset + patch.len()].copy_from_slice(&patch);
+    bytes[SELECTOR_CRC_OFFSET..SELECTOR_CRC_OFFSET + 4].fill(0);
+    let crc = crc32c(bytes);
+    bytes[SELECTOR_CRC_OFFSET..SELECTOR_CRC_OFFSET + 4].copy_from_slice(&crc.to_le_bytes());
+    expected
 }
 
 #[derive(Default)]
@@ -661,7 +757,7 @@ fn crash_matrix(matrix: Matrix) -> Report {
                     for plan in crash_plans(&matrix, &run, &mut rng) {
                         let image = run.device.crash_image(&plan);
                         let case = report.cases;
-                        report.record(check(&matrix, &run, &image, case), || {
+                        report.record(check(&matrix, &run, &image, case, None), || {
                             let record = FailureRecord::capture(&run.device, seed, &plan);
                             format!("{:?} faults {config:?}: {record}", matrix.mode)
                         });
@@ -689,9 +785,11 @@ fn crash_matrix(matrix: Matrix) -> Report {
             };
             report.crash_points += 1;
             for plan in crash_plans(&matrix, &run, &mut rng) {
-                let image = run.device.crash_image(&plan);
+                let mut image = run.device.crash_image(&plan);
                 let case = report.cases;
-                report.record(check(&matrix, &run, &image, case), || {
+                let expected = (matrix.mode == Mode::MalformedNewest)
+                    .then(|| malform(&matrix, &run, &mut image, case as usize));
+                report.record(check(&matrix, &run, &image, case, expected), || {
                     let record = FailureRecord::capture(&run.device, seed, &plan);
                     format!(
                         "{:?} {}/{}-byte sectors/patches: {record}",
@@ -783,6 +881,15 @@ fn a_flipped_newest_selector_falls_back_only_to_an_intact_generation() {
     let report = crash_matrix(Matrix::new(Mode::FlipNewestSelector, DISK_512, 2));
     report.assert_holds();
     assert!(report.saw(Outcome::RolledBack));
+}
+
+/// An intact (CRC-32C resealed) newest selector that breaks a format rule is not a torn
+/// write: mount refuses with that rule's error and never falls back to the older one.
+#[test]
+fn a_malformed_newest_selector_refuses_the_mount() {
+    let report = crash_matrix(Matrix::new(Mode::MalformedNewest, DISK_512, 1));
+    report.assert_holds();
+    assert!(report.saw(Outcome::RefusedMalformedNewest));
 }
 
 #[test]

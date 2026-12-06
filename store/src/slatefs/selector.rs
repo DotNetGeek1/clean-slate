@@ -21,6 +21,8 @@ const OFF_SECTOR_SIZE: usize = 12;
 const OFF_PAGE_COUNT: usize = 16;
 const OFF_UUID: usize = 24;
 const OFF_GENERATION: usize = 40;
+/// Where a selector holds its generation (format v1).
+pub(crate) const SELECTOR_GENERATION_OFFSET: usize = OFF_GENERATION;
 const OFF_SLOT: usize = 48;
 const OFF_COMPATIBLE: usize = 56;
 const OFF_RO_COMPATIBLE: usize = 64;

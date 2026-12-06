@@ -31,32 +31,56 @@
 //! The generation increment is checked. A transaction with no pending work (no root
 //! changed and no page taken or released) publishes nothing ([`Committed::Unchanged`]),
 //! as section 7 asks of COMMIT; [`Volume::reclaim`] publishes one anyway, which moves
-//! R(N) into the free tree.
+//! R(N) into the free tree. Before anything is written the commit also refuses a changed
+//! root it did not write, a root it retired, a tree handle of the wrong tree and a security
+//! tree without a readable volume record.
 //!
 //! **Poisoning.** Any error once step 1 has started poisons the writer: every later call
-//! returns [`SlateError::Poisoned`] until [`Volume::reopen`], which flushes and mounts
-//! again from the selectors on the device, so the caller learns from the generation it
-//! finds whether the commit landed, never from a guess. A failed planner self-check
+//! returns [`SlateError::Poisoned`] until [`Volume::reopen`], which mounts again from the
+//! selectors on the device after a flush, so the caller learns from the generation it finds
+//! whether the commit landed, never from a guess. A failed planner self-check
 //! ([`SlateError::InternalInvariant`]) poisons too, though nothing was written. Any other
-//! error before step 1 leaves the volume exactly as it was.
+//! error before step 1 leaves the volume exactly as it was. While poisoned, the accessors
+//! ([`Volume::generation`], [`Volume::selector`], [`Volume::allocator`] and the rest) still
+//! describe the generation before the failed commit, which may no longer be the durable
+//! one; only reopen says which is.
 //!
-//! **Mount.** [`Volume::mount`] decodes both selectors independently (CRC, slot parity,
-//! format rules), refuses two valid ones of equal generation or of different volumes, and
-//! takes the highest valid generation. A newest selector with an unknown incompatible
-//! feature, an unmountable feature, a geometry that does not fit or any root that fails
-//! validation refuses the mount: it never falls back to the older selector and never takes
-//! a root from it. A read error refuses the mount too. Validation reads the free tree and
-//! the list whole ([`AllocatorState::open`]), the directory tree whole with the root node of
-//! every dataset's data tree, and the security root's volume record.
+//! **Mount.** [`Volume::mount`] decodes both selectors independently and takes the highest
+//! generation. A slot is invalid (a torn write or never written) only when it lacks the
+//! magic or fails its CRC-32C. An intact selector that breaks any other format v1 rule
+//! (header length, slot parity, sector size, reserved bytes, PageRefs, parent generation)
+//! still counts for the newest generation and, if it is the newest, refuses the mount, as
+//! does one with an unknown incompatible feature; an intact selector of an unknown format
+//! version refuses the mount outright. Two selectors of equal generation, or a valid older
+//! one of another UUID, sector size or page count, refuse too; the older selector is checked
+//! for nothing else. A newest valid selector with an unmountable feature, a geometry that
+//! does not fit or any root that fails validation refuses the mount: it never falls back to
+//! the older selector and never takes a root from it. A read error refuses the mount.
+//! Validation reads the free tree and the list whole ([`AllocatorState::open`]), the
+//! directory tree whole with the root node of every dataset's data tree, and the security
+//! root's volume record. A read-write mount flushes before it reads the selectors, so a
+//! device taken from a poisoned writer cannot show a cached, non-durable generation.
+//! [`Volume::fell_back_from_damaged_newest`] reports a mount that chose the older selector
+//! because the other slot holds a damaged one. On failure the device comes back in
+//! [`MountError`].
 //!
 //! **Read-only mounts** (an unknown read-only-compatible feature, a read-only device, or
 //! [`MountOptions::read_only`]) never write or flush; mutating calls return
-//! [`SlateError::Unsupported`]. A read-write mount writes nothing either until the first
-//! commit.
+//! [`SlateError::Unsupported`]. A read-write mount writes nothing until the first commit.
+//!
+//! **For the storage service (#550).** Call [`Volume::reopen`] (or mount a device again)
+//! only once every request given to the device has reached a terminal completion or the
+//! device was reset: with the queued block interface a timed-out selector write could land
+//! after the mount read the selectors. When a commit after a delete is refused with
+//! [`SlateError::NoSpace`], call [`Volume::reclaim`] once and retry: the freed pages are free
+//! in the reclaim's generation and allocatable from the one after. [`format`] treats pages
+//! 0 to 4 reading as zero as blank; the user interface must still ask for explicit
+//! authorisation before formatting any device.
 
 use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::fmt;
 use core::ops::Bound;
 
 use clean_slate_block::{BlockDevice, BlockGeometry, BlockIoError};
@@ -69,7 +93,7 @@ use super::node::{encode_node, NodeBody, Record, TreeId};
 use super::planner::PlannerFault;
 use super::planner::{AllocatorState, PlanSummary, SpaceTransaction, StagedStore};
 use super::scrub::{decode_directory_record, scrub, ScrubReport, VolumeRoots, RECORD_VERSION};
-use super::selector::Selector;
+use super::selector::{Selector, SELECTOR_GENERATION_OFFSET, SELECTOR_MAGIC};
 use super::tree::{BTree, TreeIdentity};
 use super::{Corruption, GeometryError, SlateError};
 
@@ -437,23 +461,202 @@ pub struct Volume<D> {
     mode: MountMode,
     options: MountOptions,
     poisoned: bool,
+    fell_back: bool,
     faults: VolumeFaults,
+}
+
+impl<D> fmt::Debug for Volume<D> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Volume")
+            .field("generation", &self.selector.generation)
+            .field("mode", &self.mode)
+            .field("poisoned", &self.poisoned)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A failed [`Volume::mount`] or [`Volume::reopen`]: why, and the device back, so the caller
+/// can retry, inspect it or mount it read-only.
+pub struct MountError<D> {
+    pub error: SlateError,
+    pub device: D,
+}
+
+impl<D> fmt::Debug for MountError<D> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MountError")
+            .field("error", &self.error)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<D> From<MountError<D>> for SlateError {
+    fn from(failure: MountError<D>) -> Self {
+        failure.error
+    }
 }
 
 /// One decoded selector slot.
 enum Slot {
     Valid(Selector),
-    /// Intact, but with incompatible features this reader does not know.
+    /// Intact (its CRC-32C holds), but with incompatible features this reader does not
+    /// know.
     Unknown {
         generation: u64,
         unknown: u64,
     },
-    Invalid,
+    /// Intact, but breaking a format v1 rule: a selector no torn write produced. It counts
+    /// for the newest generation and refuses the mount if it is the newest.
+    Malformed {
+        generation: u64,
+        error: SlateError,
+    },
+    /// Not a selector: never written (all zero), or torn (its CRC-32C fails). `damaged` is
+    /// set when the slot is not all zero and starts with the selector magic.
+    Invalid {
+        damaged: bool,
+    },
+}
+
+impl Slot {
+    /// Classifies the sector read from slot `read_slot`. Only a missing magic, a failed
+    /// CRC-32C or a wrong buffer make a slot invalid; any other refusal comes from an intact
+    /// selector. An intact selector of a format version this reader does not know refuses the
+    /// mount outright: its generation cannot be compared.
+    fn decode(sector: &[u8], read_slot: u8) -> Result<Self, SlateError> {
+        Ok(match Selector::decode_header(sector, read_slot) {
+            Ok(selector) => Self::Valid(selector),
+            Err(SlateError::UnknownIncompatibleFeatures {
+                generation,
+                unknown,
+            }) => Self::Unknown {
+                generation,
+                unknown,
+            },
+            Err(SlateError::Corrupt(Corruption::BadMagic | Corruption::SelectorChecksum))
+            | Err(SlateError::InvalidBuffer { .. }) => Self::Invalid {
+                damaged: sector.starts_with(&SELECTOR_MAGIC)
+                    && sector.iter().any(|byte| *byte != 0),
+            },
+            Err(error @ SlateError::Corrupt(Corruption::UnsupportedVersion(_))) => {
+                return Err(error)
+            }
+            Err(error) => {
+                let mut generation = [0u8; 8];
+                generation.copy_from_slice(
+                    sector
+                        .get(SELECTOR_GENERATION_OFFSET..SELECTOR_GENERATION_OFFSET + 8)
+                        .ok_or(Corruption::Truncated)?,
+                );
+                Self::Malformed {
+                    generation: u64::from_le_bytes(generation),
+                    error,
+                }
+            }
+        })
+    }
+
+    fn generation(&self) -> Option<u64> {
+        match self {
+            Self::Valid(selector) => Some(selector.generation),
+            Self::Unknown { generation, .. } | Self::Malformed { generation, .. } => {
+                Some(*generation)
+            }
+            Self::Invalid { .. } => None,
+        }
+    }
+}
+
+/// What reading both selector slots decided.
+struct Chosen {
+    selector: Selector,
+    older: Option<Selector>,
+    /// The other slot holds a damaged selector (see [`Volume::fell_back_from_damaged_newest`]).
+    fell_back: bool,
+    mode: MountMode,
+}
+
+/// Reads both selector slots and chooses (see the module notes).
+fn choose_selector<D: BlockDevice>(
+    device: &mut D,
+    options: &MountOptions,
+) -> Result<Chosen, SlateError> {
+    let device_geometry = device.geometry();
+    let sector_size = device_geometry.logical_block_size();
+    if sector_size != 512 && sector_size != 4096 {
+        return Err(GeometryError::UnsupportedSectorSize(sector_size).into());
+    }
+    let sector_bytes = usize::try_from(sector_size).map_err(|_| GeometryError::AddressOverflow)?;
+    let sectors_per_page = u64::from(4096 / sector_size);
+    let mut slots = Vec::with_capacity(2);
+    for slot in 0..SELECTOR_SLOTS {
+        let lba = slot
+            .checked_mul(sectors_per_page)
+            .ok_or(GeometryError::AddressOverflow)?;
+        if lba >= device_geometry.block_count() {
+            return Err(GeometryError::VolumeExceedsDevice.into());
+        }
+        let mut sector = vec![0u8; sector_bytes];
+        // A read error is not an invalid slot: it fails the mount.
+        device.read_blocks(lba, 1, &mut sector)?;
+        let read_slot = u8::try_from(slot).map_err(|_| GeometryError::InvalidSlot(u8::MAX))?;
+        slots.push(Slot::decode(&sector, read_slot)?);
+    }
+    let (newest, older) = match (slots[0].generation(), slots[1].generation()) {
+        (None, None) => return Err(Corruption::NoValidSelector.into()),
+        (Some(a), Some(b)) if a == b => return Err(Corruption::EqualGenerations.into()),
+        (Some(a), Some(b)) if a > b => (&slots[0], &slots[1]),
+        (Some(_), Some(_)) | (None, Some(_)) => (&slots[1], &slots[0]),
+        (Some(_), None) => (&slots[0], &slots[1]),
+    };
+    let selector = match newest {
+        Slot::Valid(selector) => *selector,
+        Slot::Unknown {
+            generation,
+            unknown,
+        } => {
+            return Err(SlateError::UnknownIncompatibleFeatures {
+                generation: *generation,
+                unknown: *unknown,
+            })
+        }
+        Slot::Malformed { error, .. } => return Err(*error),
+        Slot::Invalid { .. } => return Err(Corruption::NoValidSelector.into()),
+    };
+    let (older, fell_back) = match older {
+        Slot::Valid(older) => (Some(*older), false),
+        Slot::Invalid { damaged } => (None, *damaged),
+        Slot::Unknown { .. } | Slot::Malformed { .. } => (None, false),
+    };
+    if let Some(older) = older {
+        if older.volume_uuid != selector.volume_uuid
+            || older.page_count != selector.page_count
+            || older.sector_size != selector.sector_size
+        {
+            return Err(Corruption::VolumeMismatch.into());
+        }
+    }
+    let geometry = VolumeGeometry::new(device_geometry, selector.page_count)
+        .map_err(|_| SlateError::Corrupt(Corruption::PageCountMismatch))?;
+    selector.check_geometry(&geometry)?;
+    let mut mode = selector.features.mount_mode()?;
+    if options.read_only || device_geometry.is_read_only() {
+        mode = MountMode::ReadOnly;
+    }
+    Ok(Chosen {
+        selector,
+        older,
+        fell_back,
+        mode,
+    })
 }
 
 impl<D: BlockDevice> Volume<D> {
-    /// Mounts the volume on `device` (see the module notes). Writes nothing.
-    pub fn mount(device: D, options: MountOptions) -> Result<Self, SlateError> {
+    /// Mounts the volume on `device` (see the module notes). A read-write mount flushes the
+    /// device before it reads the selectors, so the generation it finds is durable, and
+    /// writes nothing else; a read-only mount neither writes nor flushes. On failure the
+    /// device comes back with the error.
+    pub fn mount(device: D, options: MountOptions) -> Result<Self, MountError<D>> {
         Self::mount_inner(device, options, no_faults())
     }
 
@@ -463,7 +666,7 @@ impl<D: BlockDevice> Volume<D> {
         device: D,
         options: MountOptions,
         faults: VolumeFaults,
-    ) -> Result<Self, SlateError> {
+    ) -> Result<Self, MountError<D>> {
         Self::mount_inner(device, options, faults)
     }
 
@@ -471,83 +674,30 @@ impl<D: BlockDevice> Volume<D> {
         mut device: D,
         options: MountOptions,
         faults: VolumeFaults,
-    ) -> Result<Self, SlateError> {
-        let device_geometry = device.geometry();
-        let sector_size = device_geometry.logical_block_size();
-        if sector_size != 512 && sector_size != 4096 {
-            return Err(GeometryError::UnsupportedSectorSize(sector_size).into());
-        }
-        let sector_bytes =
-            usize::try_from(sector_size).map_err(|_| GeometryError::AddressOverflow)?;
-        let sectors_per_page = u64::from(4096 / sector_size);
-        let mut slots = Vec::with_capacity(2);
-        for slot in 0..SELECTOR_SLOTS {
-            let lba = slot
-                .checked_mul(sectors_per_page)
-                .ok_or(GeometryError::AddressOverflow)?;
-            if lba >= device_geometry.block_count() {
-                return Err(GeometryError::VolumeExceedsDevice.into());
-            }
-            let mut sector = vec![0u8; sector_bytes];
-            // A read error is not an invalid slot: it fails the mount.
-            device.read_blocks(lba, 1, &mut sector)?;
-            let read_slot = u8::try_from(slot).map_err(|_| GeometryError::InvalidSlot(u8::MAX))?;
-            slots.push(match Selector::decode_header(&sector, read_slot) {
-                Ok(selector) => Slot::Valid(selector),
-                Err(SlateError::UnknownIncompatibleFeatures {
-                    generation,
-                    unknown,
-                }) => Slot::Unknown {
-                    generation,
-                    unknown,
-                },
-                Err(_) => Slot::Invalid,
-            });
-        }
-        let generation_of = |slot: &Slot| match slot {
-            Slot::Valid(selector) => Some(selector.generation),
-            Slot::Unknown { generation, .. } => Some(*generation),
-            Slot::Invalid => None,
+    ) -> Result<Self, MountError<D>> {
+        let mut chosen = match choose_selector(&mut device, &options) {
+            Ok(chosen) => chosen,
+            Err(error) => return Err(MountError { error, device }),
         };
-        let (newest, older) = match (generation_of(&slots[0]), generation_of(&slots[1])) {
-            (None, None) => return Err(Corruption::NoValidSelector.into()),
-            (Some(a), Some(b)) if a == b => return Err(Corruption::EqualGenerations.into()),
-            (Some(a), Some(b)) if a > b => (&slots[0], &slots[1]),
-            (Some(_), Some(_)) | (None, Some(_)) => (&slots[1], &slots[0]),
-            (Some(_), None) => (&slots[0], &slots[1]),
-        };
-        let selector = match newest {
-            Slot::Valid(selector) => *selector,
-            Slot::Unknown {
-                generation,
-                unknown,
-            } => {
-                return Err(SlateError::UnknownIncompatibleFeatures {
-                    generation: *generation,
-                    unknown: *unknown,
-                })
-            }
-            Slot::Invalid => return Err(Corruption::NoValidSelector.into()),
-        };
-        let older = match older {
-            Slot::Valid(older) => Some(*older),
-            _ => None,
-        };
-        if let Some(older) = older {
-            if older.volume_uuid != selector.volume_uuid
-                || older.page_count != selector.page_count
-                || older.sector_size != selector.sector_size
-            {
-                return Err(Corruption::VolumeMismatch.into());
-            }
+        if chosen.mode == MountMode::ReadWrite {
+            // What a poisoned writer left in the device's cache becomes durable, or the
+            // flush fails: never report a cached generation that a crash could still lose.
+            // The selectors are read again after the flush.
+            let flushed = device
+                .flush()
+                .map_err(SlateError::from)
+                .and_then(|()| choose_selector(&mut device, &options));
+            chosen = match flushed {
+                Ok(chosen) => chosen,
+                Err(error) => return Err(MountError { error, device }),
+            };
         }
-        let geometry = VolumeGeometry::new(device_geometry, selector.page_count)
-            .map_err(|_| SlateError::Corrupt(Corruption::PageCountMismatch))?;
-        selector.check_geometry(&geometry)?;
-        let mut mode = selector.features.mount_mode()?;
-        if options.read_only || device_geometry.is_read_only() {
-            mode = MountMode::ReadOnly;
-        }
+        let Chosen {
+            selector,
+            older,
+            fell_back,
+            mode,
+        } = chosen;
 
         #[cfg(feature = "test-hooks")]
         let selector = match older {
@@ -557,34 +707,53 @@ impl<D: BlockDevice> Volume<D> {
             },
             _ => selector,
         };
+        #[cfg(not(feature = "test-hooks"))]
+        let _ = older;
 
-        let mut io = PageIo::new(device, selector.page_count)?;
-        let (allocator, record) = validate_roots(&mut io, &selector)?;
-        Ok(Self {
-            io,
-            selector,
-            allocator,
-            record,
-            mode,
-            options,
-            poisoned: false,
-            faults,
-        })
+        let geometry = match VolumeGeometry::new(device.geometry(), selector.page_count) {
+            Ok(geometry) => geometry,
+            Err(error) => return Err(MountError { error, device }),
+        };
+        let mut io = PageIo::with_geometry(device, geometry);
+        match validate_roots(&mut io, &selector) {
+            Ok((allocator, record)) => Ok(Self {
+                io,
+                selector,
+                allocator,
+                record,
+                mode,
+                options,
+                poisoned: false,
+                fell_back,
+                faults,
+            }),
+            Err(error) => Err(MountError {
+                error,
+                device: io.into_inner(),
+            }),
+        }
     }
 
-    /// Flushes the device (unless the mount is read-only, which never writes) and mounts
-    /// again from its selectors with the same options. After a poisoning error this is how
-    /// the caller learns the outcome: the generation it finds is durable, so a commit landed
-    /// exactly when that generation is the one it formed.
-    pub fn reopen(self) -> Result<Self, SlateError> {
+    /// Mounts again from the selectors on the device with the same options (a read-write
+    /// mount flushes first). After a poisoning error this is how the caller learns the
+    /// outcome: the generation it finds is durable, so a commit landed exactly when that
+    /// generation is the one it formed. Only call it once every request the device was
+    /// given has reached a terminal completion or the device was reset: a queued write that
+    /// lands late (a timed-out selector write) would change what the mount reads.
+    pub fn reopen(self) -> Result<Self, MountError<D>> {
         let options = self.options;
-        let read_only = self.mode == MountMode::ReadOnly;
         let faults = self.faults;
-        let mut device = self.io.into_inner();
-        if !read_only {
-            device.flush()?;
-        }
-        Self::mount_inner(device, options, faults)
+        Self::mount_inner(self.io.into_inner(), options, faults)
+    }
+
+    /// Whether this mount fell back to the older selector because the other slot holds a
+    /// damaged selector (not all zero, starting with the selector magic, failing its
+    /// CRC-32C). That is either an interrupted, unacknowledged commit or a newest
+    /// acknowledged selector damaged after the fact, which this reader cannot tell apart;
+    /// in the second case one acknowledged commit is lost. Never set for genesis's zeroed
+    /// slot 1.
+    pub const fn fell_back_from_damaged_newest(&self) -> bool {
+        self.fell_back
     }
 
     /// The device, giving up the mount.
@@ -755,6 +924,23 @@ impl<D: BlockDevice> Volume<D> {
                     .map_err(|_| SlateError::InvalidEncoding(Corruption::BadRecord))
             })?;
         let plan = space.plan(store)?;
+        // Each root the selector will name must be reachable in N + 1: a changed root is a
+        // page this transaction wrote and kept, and no root is a page it retired (a builder
+        // that edited a tree and then put the old root handle back).
+        for (root, before) in [
+            (directory.root(), base.dataset_directory_root),
+            (security.root(), base.security_root),
+        ] {
+            if root != before
+                && (root.generation != generation
+                    || !plan.staged_pages().any(|page| page == root.page))
+            {
+                return Err(SlateError::InvalidAllocation { page: root.page });
+            }
+            if plan.summary.retired.contains(root.page) {
+                return Err(SlateError::InvalidRetirement { page: root.page });
+            }
+        }
         let next = Selector {
             generation,
             parent_generation: base.generation,
