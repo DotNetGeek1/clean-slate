@@ -4,7 +4,15 @@ use core::fmt;
 
 use crate::resource::ResourceClass;
 
+// Bit 31 is reserved for a future widening of the rights word (#629): no feature spends it.
+const _: () = assert!(Rights::ALL_KNOWN & (1 << 31) == 0);
+
 /// Capability rights as a fixed bitset (`Copy`, no heap).
+///
+/// Bits 0 to 30 are named below. Bit 31 is reserved for a future widening of the rights word
+/// (#629) and is not available to features: [`Self::from_bits`] rejects it, no class's
+/// [`Self::valid_for`] has it, and a new right reuses a bit per class instead (see
+/// [`Self::CLASS_ALIASES`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Rights(u32);
 
@@ -95,6 +103,37 @@ impl Rights {
     /// ledger has no `DELEGATE`, so it is never passed on.
     pub const LEDGER_CLEAR: Self = Self::WRITE;
 
+    /// The per-class meanings of reused bits: `(class, bit, the name the bit prints under on a
+    /// capability of that class)`. A bit is reused when it is in a class's [`Self::valid_for`]
+    /// but does not carry its generic meaning there.
+    ///
+    /// The rule for a new right (#629): it reuses a bit not in its class's `valid_for` before
+    /// it takes a new one. It must not reuse `DELEGATE` or `REVOKE`, which mean the same on
+    /// every class. Every reused bit gets a `pub const CLASS_RIGHT = Self::BIT` alias and a row
+    /// here, and is tested only by code that has matched the resource class (or a port's
+    /// server, whose stamped rights are the port's class). Bit 31 is reserved and is not spent.
+    ///
+    /// The tests in `capability/src/tests.rs` hold every reuse on `main` to a row here, and
+    /// each row's name to what [`Self::write_names_for`] prints, which this table does not yet
+    /// drive.
+    pub const CLASS_ALIASES: &'static [(ResourceClass, Self, &'static str)] = &[
+        (ResourceClass::Launcher, Self::LAUNCH_START, "launch_start"),
+        (ResourceClass::Ledger, Self::LEDGER_CLEAR, "ledger_clear"),
+        // KNOWN EXCEPTION: `GFX_SETTINGS` has an alias but prints the generic name `write`
+        // today; a later PR makes it print `gfx_settings`.
+        (ResourceClass::Graphics, Self::GFX_SETTINGS, "write"),
+        // Unaliased, prints generic name; owner decision pending (#629 question 2). These
+        // reuses predate the rule and have no alias constant: serving the ledger port, the
+        // whole-system process view, the serial device, and the display and input queries.
+        (ResourceClass::Ledger, Self::AUDIT_READ, "audit_read"),
+        (ResourceClass::SystemObserve, Self::OBSERVE, "observe"),
+        (ResourceClass::Console, Self::READ, "read"),
+        (ResourceClass::Console, Self::WRITE, "write"),
+        (ResourceClass::Display, Self::INSPECT, "inspect"),
+        (ResourceClass::Input, Self::INSPECT, "inspect"),
+    ];
+
+    /// Every named bit, 0 to 30. Bit 31 is reserved (see [`Rights`]) and must stay out.
     const ALL_KNOWN: u32 = (1 << 0)
         | (1 << 1)
         | (1 << 2)

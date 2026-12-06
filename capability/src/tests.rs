@@ -1018,3 +1018,199 @@ fn the_ledger_is_read_with_its_own_right_and_served_with_audit_read() {
         }
     );
 }
+
+/// For each named bit, the classes where it carries its generic meaning. A bit valid on any
+/// other class is a reuse and must have a row in `Rights::CLASS_ALIASES` (#629).
+const HOME: &[(Rights, &[ResourceClass])] = {
+    use ResourceClass::*;
+    const DATA: &[ResourceClass] = &[PersistentObject, IpcEndpoint, BlockDevice, SharedBuffer];
+    const PROCESS: &[ResourceClass] = &[ProcessControl, LifecycleControl];
+    &[
+        (Rights::READ, DATA),
+        (Rights::WRITE, DATA),
+        (Rights::INSPECT, &[PersistentObject, BlockDevice]),
+        // `DELEGATE` and `REVOKE` mean the same on every class that has them: generic
+        // delegation and revocation code reads them without matching the class.
+        (
+            Rights::DELEGATE,
+            &[
+                PersistentObject,
+                ProcessControl,
+                IpcEndpoint,
+                BlockDevice,
+                LifecycleControl,
+                Audit,
+                Network,
+                SharedBuffer,
+                Graphics,
+                Console,
+                Launcher,
+            ],
+        ),
+        (
+            Rights::REVOKE,
+            &[
+                PersistentObject,
+                ProcessControl,
+                IpcEndpoint,
+                BlockDevice,
+                LifecycleControl,
+                Network,
+                SharedBuffer,
+                Graphics,
+                Console,
+                Launcher,
+            ],
+        ),
+        (Rights::OBSERVE, PROCESS),
+        (Rights::SIGNAL, PROCESS),
+        (Rights::TERMINATE, PROCESS),
+        (Rights::AUDIT_READ, &[Audit]),
+        (Rights::NET_RESOLVE, &[Network]),
+        (Rights::NET_CONNECT, &[Network]),
+        (Rights::NET_SEND, &[Network]),
+        (Rights::NET_RECEIVE, &[Network]),
+        (Rights::NET_RAW_DEVICE, &[Network]),
+        (Rights::GFX_CONNECT, &[Graphics]),
+        (Rights::GFX_SHELL, &[Graphics]),
+        (Rights::GFX_OVERLAY, &[Graphics]),
+        (Rights::GFX_SERVE, &[Graphics]),
+        (Rights::DISPLAY_PRESENT, &[Display]),
+        (Rights::INPUT_CONSUME, &[Input]),
+        (Rights::CONSOLE_CONNECT, &[Console]),
+        (Rights::CONSOLE_SERVE, &[Console]),
+        (Rights::CONSOLE_ATTACH, &[Console]),
+        (Rights::CONSOLE_SESSION, &[Console]),
+        (Rights::LAUNCH_CONNECT, &[Launcher]),
+        (Rights::LAUNCH_SERVE, &[Launcher]),
+        (Rights::DIRECTORY, &[PersistentObject]),
+        (Rights::NET_STATS, &[Network]),
+        (Rights::LAUNCH_POWER, &[Launcher]),
+        (Rights::POWER_CONTROL, &[Power]),
+        (Rights::LEDGER_READ, &[Ledger]),
+    ]
+};
+
+/// Every resource class, including any added later.
+fn all_classes() -> impl Iterator<Item = ResourceClass> {
+    (0..=u8::MAX).filter_map(ResourceClass::from_u8)
+}
+
+fn home_classes(bit: Rights) -> &'static [ResourceClass] {
+    HOME.iter()
+        .find(|(home_bit, _)| *home_bit == bit)
+        .map_or(&[], |(_, classes)| classes)
+}
+
+fn has_alias_row(class: ResourceClass, bit: Rights) -> bool {
+    Rights::CLASS_ALIASES
+        .iter()
+        .any(|(row_class, row_bit, _)| *row_class == class && *row_bit == bit)
+}
+
+#[test]
+fn every_class_alias_is_listed() {
+    // HOME names each of bits 0 to 30 exactly once.
+    for index in 0..31 {
+        let bit = Rights::from_bits(1 << index).unwrap();
+        let entries = HOME.iter().filter(|(home_bit, _)| *home_bit == bit).count();
+        assert_eq!(entries, 1, "bit {index} needs exactly one HOME entry");
+    }
+    for class in all_classes() {
+        let valid = Rights::valid_for(class).bits();
+        for index in 0..32 {
+            if valid & (1 << index) == 0 {
+                continue;
+            }
+            let bit = Rights::from_bits(1 << index).unwrap();
+            let home = home_classes(bit).contains(&class);
+            let row = has_alias_row(class, bit);
+            assert!(
+                home || row,
+                "bit {index} is valid on {class:?} outside its home classes but has no row in \
+                 Rights::CLASS_ALIASES"
+            );
+            assert!(
+                !(home && row),
+                "bit {index} has its generic meaning on {class:?} but also a CLASS_ALIASES row"
+            );
+        }
+    }
+}
+
+#[test]
+fn class_aliases_are_named_for_their_class() {
+    for (class, bit, name) in Rights::CLASS_ALIASES {
+        let mut printed = alloc::string::String::new();
+        bit.write_names_for(*class, &mut printed).unwrap();
+        // The Graphics row's name is "write": a KNOWN EXCEPTION until `GFX_SETTINGS` prints
+        // `gfx_settings` (#629); the row says what is printed today.
+        assert_eq!(printed, *name, "{class:?} {:#x}", bit.bits());
+    }
+}
+
+#[test]
+fn class_aliases_are_within_valid_for() {
+    for (class, bit, name) in Rights::CLASS_ALIASES {
+        assert_eq!(bit.bits().count_ones(), 1, "{class:?} {name} is one bit");
+        assert!(
+            bit.is_subset_of(Rights::valid_for(*class)),
+            "{class:?} {name} is not in valid_for"
+        );
+    }
+}
+
+#[test]
+fn delegate_and_revoke_are_never_aliased() {
+    for (class, bit, name) in Rights::CLASS_ALIASES {
+        assert!(
+            !bit.intersects(Rights::DELEGATE.union(Rights::REVOKE)),
+            "{class:?} {name} reuses DELEGATE or REVOKE"
+        );
+    }
+    for class in all_classes() {
+        for bit in [Rights::DELEGATE, Rights::REVOKE] {
+            if Rights::valid_for(class).contains(bit) {
+                assert!(
+                    home_classes(bit).contains(&class),
+                    "{class:?} has {:#x} but it is not in HOME",
+                    bit.bits()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn bit_31_is_reserved() {
+    assert_eq!(Rights::from_bits(1 << 31), None);
+    // `from_bits` accepts exactly `ALL_KNOWN`: bits 0 to 30 and not bit 31.
+    assert!(Rights::from_bits(u32::MAX >> 1).is_some());
+    assert_eq!(Rights::from_bits(u32::MAX), None);
+    for class in all_classes() {
+        assert_eq!(
+            Rights::valid_for(class).bits() & (1 << 31),
+            0,
+            "{class:?} has bit 31"
+        );
+        assert_eq!(
+            Rights::root_only_for(class).bits() & (1 << 31),
+            0,
+            "{class:?} has bit 31 root-only"
+        );
+    }
+}
+
+#[test]
+fn alias_names_are_unique_per_class() {
+    let rows = Rights::CLASS_ALIASES;
+    for (i, (class, bit, name)) in rows.iter().enumerate() {
+        for (other_class, other_bit, other_name) in &rows[i + 1..] {
+            if class != other_class {
+                continue;
+            }
+            assert_ne!(bit, other_bit, "{class:?} has two rows for {name}");
+            assert_ne!(name, other_name, "{class:?} has two rows named {name}");
+        }
+    }
+}
