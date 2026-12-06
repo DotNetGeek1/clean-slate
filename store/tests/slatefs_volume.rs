@@ -1,5 +1,6 @@
-//! SlateFS FS1c (#541): format, the two-selector commit, mount, read-only mounts and the
-//! poisoned writer, case by case. `docs/SLATEFS-CORE.md` sections 3 and 6 are the
+//! SlateFS FS1c (#541): format, the three-flush commit with mirrored selectors, mount,
+//! read-only mounts and the poisoned writer, case by case (`slatefs_selectors.rs` covers the
+//! four-copy mount table). `docs/SLATEFS-CORE.md` sections 3 and 6 are the
 //! contract; `slatefs_crash_matrix.rs` crashes the same code at every boundary.
 
 mod slatefs_testkit;
@@ -9,11 +10,12 @@ use clean_slate_block::fault_device::{
 };
 use clean_slate_block::{BlockDevice, BlockGeometry, BlockIoError, BlockTransportError};
 use clean_slate_store::slatefs::{
-    crc32c, decode_node, format, read_free_tree, BTree, Committed, Corruption, Features,
-    GeometryError, MountMode, MountOptions, NodeBody, NodeExpectation, Overwrite, PageRef,
-    PlannerFault, Selector, SlateError, TreeId, Volume, VolumeFaults, VolumeRecord,
-    GENESIS_DIRECTORY_ROOT_PAGE, GENESIS_SECURITY_ROOT_PAGE, INCOMPAT_ENCRYPTED_EXTENTS, PAGE_SIZE,
-    SELECTOR_CRC_OFFSET, VOLUME_RECORD_BYTES, VOLUME_RECORD_KEY,
+    crc32c, decode_node, format, read_free_tree, scrub, BTree, Committed, CopyFinding, Corruption,
+    Features, GeometryError, MountMode, MountOptions, NodeBody, NodeExpectation, Overwrite,
+    PageRef, PlannerFault, Selector, SlateError, TreeId, Volume, VolumeFaults, VolumeRecord,
+    VolumeRoots, GENESIS_DIRECTORY_ROOT_PAGE, GENESIS_SECURITY_ROOT_PAGE,
+    INCOMPAT_ENCRYPTED_EXTENTS, PAGE_SIZE, SELECTOR_CRC_OFFSET, VOLUME_RECORD_BYTES,
+    VOLUME_RECORD_KEY,
 };
 use slatefs_testkit::{
     apply, check_scrub, format_device, read_model, run_step, Disk, Model, Op, Step,
@@ -86,7 +88,8 @@ fn mount(device: &FaultDevice) -> Result<Volume<FaultDevice>, SlateError> {
     Volume::mount(device.clone(), MountOptions::default()).map_err(|failure| failure.error)
 }
 
-/// A volume with three published generations of mixed records.
+/// A volume with three commits of mixed records after format: generation 4 is newest (in
+/// slot 0, pages 0 and 2), generation 3 before it (slot 1, pages 1 and 3).
 fn worked(disk: &Disk) -> (FaultDevice, Model) {
     let device = formatted(disk);
     let mut volume = mount(&device).unwrap();
@@ -120,8 +123,23 @@ fn worked(disk: &Disk) -> (FaultDevice, Model) {
         run_step(&mut volume, &Step::Commit(ops), &mut model).unwrap();
         check_scrub(&mut volume).unwrap();
     }
-    assert_eq!(volume.generation(), 3);
+    assert_eq!(volume.generation(), 4);
     (device, model)
+}
+
+/// The first LBA of copy `copy` of selector slot `slot` on `disk`.
+fn copy_lba(disk: &Disk, slot: u64, copy: u64) -> u64 {
+    disk.selector_lba(slot, copy)
+}
+
+/// Writes `sector` to both copies of slot `slot`, each with its own copy number and CRC.
+fn write_both_copies(device: &mut FaultDevice, disk: &Disk, slot: u64, sector: &[u8]) {
+    for copy in 0..2u64 {
+        let mut bytes = sector.to_vec();
+        bytes[49] = copy as u8;
+        reseal(&mut bytes);
+        write_sector(device, copy_lba(disk, slot, copy), &bytes);
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -132,19 +150,40 @@ fn worked(disk: &Disk) -> (FaultDevice, Model) {
 fn genesis_is_exactly_the_layout_section_3_gives() {
     for disk in [DISK_512, DISK_4K] {
         let mut device = formatted(&disk);
-        // Zero both selectors, flush, three roots, flush, slot 0, flush; nothing else.
+        // Zero the four selector pages, flush, three roots, flush, both copies of
+        // generation 0 (slot 0) and of generation 1 (slot 1), flush; nothing else.
         let per_page = u64::from(4096 / disk.sector);
         // (One request per page on these disks.)
-        let mut expected = vec![Some(0), Some(per_page), None];
-        expected.extend([2, 3, 4].map(|page| Some(page * per_page)));
-        expected.extend([None, Some(0), None]);
+        let mut expected: Vec<Option<u64>> = (0..4).map(|page| Some(page * per_page)).collect();
+        expected.push(None);
+        expected.extend([4, 5, 6].map(|page| Some(page * per_page)));
+        expected.push(None);
+        expected.extend([0, 2, 1, 3].map(|page| Some(page * per_page)));
+        expected.push(None);
         assert_eq!(ops(&device), expected, "{disk:?}");
-        assert!(writes(&device).iter().all(|lba| *lba < 5 * per_page));
+        assert!(writes(&device).iter().all(|lba| *lba < 7 * per_page));
 
         let sector = read_sector(&mut device, 0, &disk);
         let selector = Selector::decode_header(&sector, 0).unwrap();
         assert_eq!(selector.generation, 0);
         assert_eq!(selector.parent_generation, 0);
+        // Each copy names its copy number; otherwise the copies of a slot are identical,
+        // and generation 1 differs from generation 0 only in its generation and parent.
+        for (slot, generation) in [(0u64, 0u64), (1, 1)] {
+            for copy in 0..2u64 {
+                let bytes = read_sector(&mut device, copy_lba(&disk, slot, copy), &disk);
+                assert_eq!(bytes[49], copy as u8);
+                let found = Selector::decode_copy(&bytes, slot as u8, copy as u8).unwrap();
+                assert_eq!(
+                    found,
+                    Selector {
+                        generation,
+                        parent_generation: generation.saturating_sub(1),
+                        ..selector
+                    }
+                );
+            }
+        }
         assert_eq!(selector.page_count, disk.pages);
         assert_eq!(selector.sector_size, disk.sector);
         assert_eq!(
@@ -152,7 +191,7 @@ fn genesis_is_exactly_the_layout_section_3_gives() {
             GENESIS_DIRECTORY_ROOT_PAGE
         );
         assert_eq!(selector.security_root.page, GENESIS_SECURITY_ROOT_PAGE);
-        assert_eq!(selector.free_root.page, 4);
+        assert_eq!(selector.free_root.page, 6);
         assert!(selector.deferred_free_head.is_null());
         for root in [
             selector.dataset_directory_root,
@@ -161,18 +200,16 @@ fn genesis_is_exactly_the_layout_section_3_gives() {
         ] {
             assert_eq!(root.generation, 0);
         }
-        // The rest of page 0 and all of page 1 stay zero: slot 1 is invalid until
-        // generation 1.
-        let page0 = read_page(&mut device, &disk, 0);
-        assert!(page0[disk.sector as usize..].iter().all(|byte| *byte == 0));
-        assert!(read_page(&mut device, &disk, 1)
-            .iter()
-            .all(|byte| *byte == 0));
+        // The rest of each selector page stays zero.
+        for page in 0..4 {
+            let bytes = read_page(&mut device, &disk, page);
+            assert!(bytes[disk.sector as usize..].iter().all(|byte| *byte == 0));
+        }
 
         // The directory root is an empty leaf; the security root holds only the volume
         // record, with zero high-waters and the names crate's Unicode version.
         let directory = decode_node(
-            &read_page(&mut device, &disk, 2),
+            &read_page(&mut device, &disk, 4),
             selector.dataset_directory_root,
             &NodeExpectation {
                 tree: TreeId::DatasetDirectory,
@@ -183,7 +220,7 @@ fn genesis_is_exactly_the_layout_section_3_gives() {
         .unwrap();
         assert_eq!(directory.body, NodeBody::Leaf(Vec::new()));
         let security = decode_node(
-            &read_page(&mut device, &disk, 3),
+            &read_page(&mut device, &disk, 5),
             selector.security_root,
             &NodeExpectation {
                 tree: TreeId::Security,
@@ -208,7 +245,7 @@ fn genesis_is_exactly_the_layout_section_3_gives() {
         assert_eq!(record.extent_id_high_water, 0);
         assert_eq!(record.key_epoch, 0);
         assert_eq!(record.unicode_version, clean_slate_names::UNICODE_VERSION);
-        // The free root holds [5, page_count).
+        // The free root holds [7, page_count).
         let free = read_free_tree(
             &mut volume_pages(&device, &disk),
             selector.free_root,
@@ -217,11 +254,12 @@ fn genesis_is_exactly_the_layout_section_3_gives() {
         .unwrap();
         assert_eq!(free.ranges.ranges().collect::<Vec<_>>().len(), 1);
         let range = free.ranges.ranges().next().unwrap();
-        assert_eq!((range.start, range.count), (5, disk.pages - 5));
+        assert_eq!((range.start, range.count), (7, disk.pages - 7));
 
-        // It mounts as generation 0, every page accounted for.
+        // It mounts as generation 1, fully redundant, every page accounted for.
         let mut volume = mount(&device).unwrap();
-        assert_eq!(volume.generation(), 0);
+        assert_eq!(volume.generation(), 1);
+        assert!(volume.mount_report().is_fully_redundant());
         assert_eq!(
             volume.volume_record(),
             VolumeRecord::genesis(clean_slate_names::UNICODE_VERSION)
@@ -229,7 +267,7 @@ fn genesis_is_exactly_the_layout_section_3_gives() {
         let counters = volume.allocator().counters();
         assert_eq!(
             (counters.free, counters.retired, counters.used),
-            (disk.pages - 5, 0, 3)
+            (disk.pages - 7, 0, 3)
         );
         check_scrub(&mut volume).unwrap();
         assert_eq!(read_model(&mut volume).unwrap(), Model::genesis());
@@ -247,7 +285,7 @@ fn volume_pages(
 #[test]
 fn format_refuses_a_nonblank_target_unless_authorised() {
     let disk = DISK_512;
-    for page in 0..5u64 {
+    for page in 0..7u64 {
         let mut device = disk.device(FaultConfig::default());
         device.write_blocks(page * 8 + 3, 1, &[0xA5; 512]).unwrap();
         device.flush().unwrap();
@@ -262,7 +300,7 @@ fn format_refuses_a_nonblank_target_unless_authorised() {
         let mut request = disk.format_request();
         request.overwrite = Overwrite::Authorised;
         format(&mut device, &request).unwrap();
-        assert_eq!(mount(&device).unwrap().generation(), 0);
+        assert_eq!(mount(&device).unwrap().generation(), 1);
     }
     // An existing volume is not blank either; an authorised format starts it over, and
     // the old generations' selectors are gone.
@@ -272,11 +310,11 @@ fn format_refuses_a_nonblank_target_unless_authorised() {
     request.overwrite = Overwrite::Authorised;
     format(&mut device, &request).unwrap();
     let mut volume = mount(&device).unwrap();
-    assert_eq!(volume.generation(), 0);
+    assert_eq!(volume.generation(), 1);
+    assert!(volume.mount_report().is_fully_redundant());
     assert_eq!(read_model(&mut volume).unwrap(), Model::genesis());
-    assert!(read_page(&mut device, &disk, 1)
-        .iter()
-        .all(|byte| *byte == 0));
+    let sector = read_sector(&mut device, copy_lba(&disk, 0, 1), &disk);
+    assert_eq!(Selector::decode_copy(&sector, 0, 1).unwrap().generation, 0);
 }
 
 #[test]
@@ -360,11 +398,19 @@ fn a_torn_first_format_is_refused_and_never_reinitialised_by_mount() {
                 let rebooted = device.rebooted(&plan);
                 match mount(&rebooted) {
                     Ok(mut volume) => {
-                        assert_eq!(volume.generation(), 0);
+                        assert_eq!(volume.generation(), 1);
                         check_scrub(&mut volume).unwrap();
                     }
                     Err(error) => {
-                        assert_eq!(error, SlateError::Corrupt(Corruption::NoValidSelector));
+                        // No selector at all, or one slot without a valid copy.
+                        assert!(
+                            matches!(
+                                error,
+                                SlateError::Corrupt(Corruption::NoValidSelector)
+                                    | SlateError::LatestStateNotEstablished
+                            ),
+                            "{error:?}"
+                        );
                         refused += 1;
                         // Mount wrote nothing; a blank-only format refuses a disk the torn
                         // format touched, and only an authorised one starts again.
@@ -375,7 +421,7 @@ fn a_torn_first_format_is_refused_and_never_reinitialised_by_mount() {
                             request.overwrite = Overwrite::Authorised;
                             format(&mut again, &request).unwrap();
                         }
-                        assert_eq!(mount(&again).unwrap().generation(), 0);
+                        assert_eq!(mount(&again).unwrap().generation(), 1);
                     }
                 }
             }
@@ -389,24 +435,28 @@ fn a_torn_first_format_is_refused_and_never_reinitialised_by_mount() {
 // ---------------------------------------------------------------------------------------
 
 #[test]
-fn commit_writes_pages_then_flushes_then_the_selector_then_flushes() {
+fn commit_writes_pages_then_flushes_then_each_selector_copy_then_flushes() {
     for disk in [DISK_512, DISK_4K] {
-        let (device, mut model) = worked(&disk);
+        let (mut device, mut model) = worked(&disk);
         let mut volume = mount(&device).unwrap();
         let per_page = u64::from(4096 / disk.sector);
-        // Every page either current selector (3) or the one before (2) reaches.
+        // Every page either the current selector (4) or the one before (3) reaches.
         let mut reachable = volume.scrub().unwrap().reachable;
         let older = {
-            let image = device.durable_image();
-            let older = FaultDevice::from_image(disk.geometry(), &image);
-            // Hide generation 3 to mount 2: zero slot 1.
-            let mut older_device = older.clone();
-            older_device
-                .write_blocks(per_page, 1, &vec![0u8; disk.sector as usize])
-                .unwrap();
-            let mut volume = mount(&older_device).unwrap();
-            assert_eq!(volume.generation(), 2);
-            volume.scrub().unwrap().reachable
+            let sector = read_sector(&mut device, copy_lba(&disk, 1, 0), &disk);
+            let previous = Selector::decode_copy(&sector, 1, 0).unwrap();
+            assert_eq!(previous.generation, 3);
+            let roots = VolumeRoots {
+                page_count: disk.pages,
+                generation: 3,
+                directory: previous.dataset_directory_root,
+                security: previous.security_root,
+                free: previous.free_root,
+                deferred: previous.deferred_free_head,
+            };
+            scrub(&mut volume_pages(&device, &disk), &roots)
+                .unwrap()
+                .reachable
         };
         for range in older.ranges() {
             reachable.union(range.start, range.count).unwrap();
@@ -428,25 +478,30 @@ fn commit_writes_pages_then_flushes_then_the_selector_then_flushes() {
         let Committed::Published { generation, .. } = committed else {
             panic!("nothing published");
         };
-        assert_eq!(generation, 4);
+        assert_eq!(generation, 5);
         let log: Vec<Option<u64>> = ops(&device)[before..].to_vec();
-        // Page writes, flush, the selector of generation 4 in slot 0, flush.
+        // Page writes, flush, copy 0 of generation 5 (slot 1, page 1), flush, copy 1 (page
+        // 3), flush.
         let n = log.len();
-        assert_eq!(log[n - 1], None);
-        assert_eq!(log[n - 2], Some(0));
-        assert_eq!(log[n - 3], None);
-        for lba in log[..n - 3].iter() {
+        assert_eq!(
+            log[n - 4..],
+            [Some(per_page), None, Some(3 * per_page), None][..],
+            "{log:?}"
+        );
+        assert_eq!(log[n - 5], None);
+        for lba in log[..n - 5].iter() {
             let lba = lba.expect("one flush before the selector");
             let page = lba / per_page;
             assert!(
-                page >= 2 && !reachable.contains(page),
+                page >= 4 && !reachable.contains(page),
                 "page {page} overwritten"
             );
         }
-        assert_eq!(volume.selector().parent_generation, 3);
+        assert_eq!(volume.selector().parent_generation, 4);
+        assert!(volume.selector_report().is_fully_redundant());
         check_scrub(&mut volume).unwrap();
         let mut again = mount(&device).unwrap();
-        assert_eq!(again.generation(), 4);
+        assert_eq!(again.generation(), 5);
         assert_eq!(read_model(&mut again).unwrap(), model);
     }
 }
@@ -458,7 +513,7 @@ fn a_commit_with_no_pending_work_publishes_nothing_and_reclaim_publishes() {
     let before = device.log().len();
     assert_eq!(
         volume.commit(|_| Ok(())),
-        Ok(Committed::Unchanged { generation: 3 })
+        Ok(Committed::Unchanged { generation: 4 })
     );
     // Reads only, and an empty batch of ops.
     let mut same = model.clone();
@@ -468,7 +523,7 @@ fn a_commit_with_no_pending_work_publishes_nothing_and_reclaim_publishes() {
             parts.security.get(parts.store, &VOLUME_RECORD_KEY)?;
             apply(tx, &[], &mut same)
         }),
-        Ok(Committed::Unchanged { generation: 3 })
+        Ok(Committed::Unchanged { generation: 4 })
     );
     assert_eq!(
         device.log().len(),
@@ -484,7 +539,7 @@ fn a_commit_with_no_pending_work_publishes_nothing_and_reclaim_publishes() {
     else {
         panic!("reclaim published nothing");
     };
-    assert_eq!(generation, 4);
+    assert_eq!(generation, 5);
     assert_eq!(summary.released.pages(), retired);
     let mut again = mount(&device).unwrap();
     assert_eq!(read_model(&mut again).unwrap(), model);
@@ -495,16 +550,16 @@ fn a_commit_with_no_pending_work_publishes_nothing_and_reclaim_publishes() {
 fn the_generation_increment_is_checked() {
     let disk = DISK_512;
     let mut device = formatted(&disk);
-    let mut sector = read_sector(&mut device, 0, &disk);
+    let sector = read_sector(&mut device, 0, &disk);
     let genesis = Selector::decode_header(&sector, 0).unwrap();
+    // The last generation there can be (odd: slot 1), over genesis's roots; slot 0 keeps
+    // generation 0.
     let last = Selector {
         generation: u64::MAX,
         parent_generation: u64::MAX - 1,
         ..genesis
     };
-    write_sector(&mut device, 8, &last.encode().unwrap());
-    sector.fill(0);
-    write_sector(&mut device, 0, &sector);
+    write_both_copies(&mut device, &disk, 1, &last.encode().unwrap());
     let mut volume = mount(&device).unwrap();
     assert_eq!(volume.generation(), u64::MAX);
     let before = device.log().len();
@@ -553,7 +608,7 @@ fn a_transaction_that_would_not_mount_is_refused_before_writing() {
         result,
         Err(SlateError::InvalidEncoding(Corruption::WrongTree))
     );
-    assert_eq!(volume.generation(), 3);
+    assert_eq!(volume.generation(), 4);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -563,9 +618,16 @@ fn a_transaction_that_would_not_mount_is_refused_before_writing() {
 #[test]
 fn an_io_error_after_writes_start_poisons_until_reopen_finds_the_outcome() {
     let disk = DISK_512;
-    // A failed first page write, a failed flush, and a failed selector write that landed:
-    // the first two leave generation 3, the last generation 4.
-    for (fault, landed_generation) in [("page", 3), ("flush", 3), ("selector", 4)] {
+    // A failed first page write and a failed first flush leave generation 4. The last
+    // selector write failing but landing leaves 5 (the reopen's flush makes it durable).
+    // The last selector write failing without landing leaves 5 in one copy and 3 in the
+    // other: an interrupted publication, which the reopen (a read-write mount) completes.
+    for (fault, landed_generation) in [
+        ("page", 4),
+        ("flush", 4),
+        ("selector", 5),
+        ("selector lost", 5),
+    ] {
         let (device, model) = worked(&disk);
         let mut volume = mount(&device).unwrap();
         let writes_so_far = device.write_count();
@@ -588,7 +650,7 @@ fn an_io_error_after_writes_start_poisons_until_reopen_finds_the_outcome() {
             }),
             _ => config.failed_writes.push(FailedWrite {
                 write: writes_so_far + commit_writes - 1,
-                landed: true,
+                landed: fault == "selector",
                 error: device_error(),
             }),
         });
@@ -602,8 +664,14 @@ fn an_io_error_after_writes_start_poisons_until_reopen_finds_the_outcome() {
         let mut reopened = volume.reopen().unwrap();
         assert!(!reopened.is_poisoned());
         assert_eq!(reopened.generation(), landed_generation, "{fault}");
+        assert_eq!(
+            reopened.mount_report().interrupted_publication(),
+            fault == "selector lost",
+            "{fault}"
+        );
+        assert!(reopened.selector_report().is_fully_redundant(), "{fault}");
         let read = read_model(&mut reopened).unwrap();
-        if landed_generation == 3 {
+        if landed_generation == 4 {
             assert_eq!(read, model);
         } else {
             assert_ne!(read, model);
@@ -643,7 +711,7 @@ fn a_failed_planner_self_check_poisons_without_writing() {
     assert_eq!(volume.commit(|_| Ok(())), Err(SlateError::Poisoned));
     // The durable state is untouched.
     let mut again = mount(&device).unwrap();
-    assert_eq!(again.generation(), 3);
+    assert_eq!(again.generation(), 4);
     assert_eq!(read_model(&mut again).unwrap(), model);
 }
 
@@ -651,46 +719,17 @@ fn a_failed_planner_self_check_poisons_without_writing() {
 // Mount.
 // ---------------------------------------------------------------------------------------
 
-#[test]
-fn mount_takes_the_newest_valid_selector_and_falls_back_only_from_an_invalid_one() {
-    let disk = DISK_512;
-    let (mut device, _) = worked(&disk);
-    // Generation 3 in slot 1, generation 2 in slot 0.
-    assert_eq!(mount(&device).unwrap().generation(), 3);
-    let mut newest = read_sector(&mut device, 8, &disk);
-    let older = read_sector(&mut device, 0, &disk);
-    assert_eq!(Selector::decode_header(&older, 0).unwrap().generation, 2);
-    // A torn (invalid) newest selector: the older one is the crash-recovery choice.
-    assert!(!mount(&device).unwrap().other_selector_damaged());
-    newest[100] ^= 1;
-    write_sector(&mut device, 8, &newest);
-    let fallen = mount(&device).unwrap();
-    assert_eq!(fallen.generation(), 2);
-    // The mount says the other slot holds a damaged selector: a torn commit or a lost one.
-    assert!(fallen.other_selector_damaged());
-    // A selector written into the other slot (a misdirected write) is intact, so it is not
-    // a torn write: it counts as generation 2 there, the same as slot 0's, and the mount
-    // refuses. (Before the review this fell back to slot 0.)
-    write_sector(&mut device, 8, &older);
-    assert_eq!(
-        mount(&device).map(|_| ()),
-        Err(SlateError::Corrupt(Corruption::EqualGenerations))
-    );
-    // Neither valid.
-    write_sector(&mut device, 0, &newest);
-    write_sector(&mut device, 8, &newest);
-    assert_eq!(
-        mount(&device).map(|_| ()),
-        Err(SlateError::Corrupt(Corruption::NoValidSelector))
-    );
-    // Genesis's zeroed slot 1 is no damaged selector.
-    let genesis = formatted(&disk);
-    assert!(!mount(&genesis).unwrap().other_selector_damaged());
-}
-
-/// Rewrites selector `slot` with `patch` at `offset` and a resealed CRC-32C.
-fn malform(device: &mut FaultDevice, disk: &Disk, slot: u64, offset: usize, patch: &[u8]) {
-    let lba = slot * 8;
+/// Rewrites copy `copy` of selector slot `slot` with `patch` at `offset` and a resealed
+/// CRC-32C.
+fn malform(
+    device: &mut FaultDevice,
+    disk: &Disk,
+    slot: u64,
+    copy: u64,
+    offset: usize,
+    patch: &[u8],
+) {
+    let lba = copy_lba(disk, slot, copy);
     let mut sector = read_sector(device, lba, disk);
     sector[offset..offset + patch.len()].copy_from_slice(patch);
     reseal(&mut sector);
@@ -699,29 +738,35 @@ fn malform(device: &mut FaultDevice, disk: &Disk, slot: u64, offset: usize, patc
 
 #[test]
 fn a_damaged_older_selector_is_reported_and_loses_nothing() {
-    // Generation 3 (slot 1) intact, generation 2 (slot 0) torn: the newest mounts, and the
-    // flag is set though nothing was lost.
+    // Generation 4 (slot 0) intact, one copy of generation 3 (slot 1) torn: the newest
+    // mounts, and the report says which copy is degraded.
     let disk = DISK_512;
     let (mut device, model) = worked(&disk);
-    let mut older = read_sector(&mut device, 0, &disk);
+    let lba = copy_lba(&disk, 1, 0);
+    let mut older = read_sector(&mut device, lba, &disk);
     older[300] ^= 4;
-    write_sector(&mut device, 0, &older);
+    write_sector(&mut device, lba, &older);
     let mut volume = mount(&device).unwrap();
-    assert_eq!(volume.generation(), 3);
-    assert!(volume.other_selector_damaged());
+    assert_eq!(volume.generation(), 4);
+    let report = *volume.mount_report();
+    assert!(!report.is_fully_redundant());
+    assert_eq!(report.degraded_copies().collect::<Vec<_>>(), [(1, 0)]);
     assert_eq!(read_model(&mut volume).unwrap(), model);
 }
 
 #[test]
 fn a_malformed_older_selector_does_not_stop_the_newest() {
-    // A nonzero reserved byte, CRC resealed, in slot 0 (generation 2) under a valid
-    // generation 3 in slot 1.
+    // A nonzero reserved byte, CRC resealed, in copy 0 of slot 1 (generation 3) under a
+    // valid generation 4 in slot 0: ignored, and reported.
     let disk = DISK_512;
     let (mut device, model) = worked(&disk);
-    malform(&mut device, &disk, 0, 52, &[7]);
+    malform(&mut device, &disk, 1, 0, 52, &[7]);
     let mut volume = mount(&device).unwrap();
-    assert_eq!(volume.generation(), 3);
-    assert!(!volume.other_selector_damaged());
+    assert_eq!(volume.generation(), 4);
+    assert_eq!(
+        volume.mount_report().copies[1][0],
+        CopyFinding::Ignored { generation: 3 }
+    );
     assert_eq!(read_model(&mut volume).unwrap(), model);
 }
 
@@ -729,12 +774,12 @@ fn a_malformed_older_selector_does_not_stop_the_newest() {
 fn an_intact_but_malformed_newest_selector_refuses_the_mount() {
     let disk = DISK_512;
     let (base, _) = worked(&disk);
-    // Generation 3 is newest, in slot 1. Each case breaks one rule and reseals the CRC, as
-    // no torn write could; the mount must refuse with that rule's error, not fall back to
-    // generation 2.
+    // Generation 4 is newest, in slot 0. Each case breaks one rule in one copy and reseals
+    // the CRC, as no torn write could; the mount must refuse with that rule's error, not
+    // fall back to generation 3 or to the mirror.
     let parent = {
         let mut device = FaultDevice::from_image(disk.geometry(), &base.durable_image());
-        let sector = read_sector(&mut device, 8, &disk);
+        let sector = read_sector(&mut device, 0, &disk);
         u64::from_le_bytes(sector[176..184].try_into().unwrap())
     };
     let cases: Vec<(usize, Vec<u8>, SlateError)> = vec![
@@ -748,7 +793,8 @@ fn an_intact_but_malformed_newest_selector_refuses_the_mount() {
             200u16.to_le_bytes().to_vec(),
             SlateError::Corrupt(Corruption::BadHeaderLength(200)),
         ),
-        (48, vec![0], SlateError::Corrupt(Corruption::SlotMismatch)),
+        (48, vec![1], SlateError::Corrupt(Corruption::SlotMismatch)),
+        (49, vec![2], SlateError::Corrupt(Corruption::CopyMismatch)),
         (
             12,
             4096u32.to_le_bytes().to_vec(),
@@ -776,18 +822,25 @@ fn an_intact_but_malformed_newest_selector_refuses_the_mount() {
         ),
     ];
     for (offset, patch, expected) in cases {
+        for copy in 0..2 {
+            let mut device = FaultDevice::from_image(disk.geometry(), &base.durable_image());
+            malform(&mut device, &disk, 0, copy, offset, &patch);
+            assert_eq!(
+                mount(&device).map(|_| ()),
+                Err(expected),
+                "offset {offset}, copy {copy}"
+            );
+        }
+        // The same damage on a copy of the older selector (generation 3, slot 1) does not
+        // stop the newest from mounting, except an unknown format version, which refuses
+        // outright.
         let mut device = FaultDevice::from_image(disk.geometry(), &base.durable_image());
-        malform(&mut device, &disk, 1, offset, &patch);
-        assert_eq!(mount(&device).map(|_| ()), Err(expected), "offset {offset}");
-        // The same damage on the older selector (generation 2, slot 0) does not stop the
-        // newest from mounting, except an unknown format version, which refuses outright.
-        let mut device = FaultDevice::from_image(disk.geometry(), &base.durable_image());
-        malform(&mut device, &disk, 0, offset, &patch);
+        malform(&mut device, &disk, 1, 0, offset, &patch);
         match expected {
             SlateError::Corrupt(Corruption::UnsupportedVersion(_)) => {
                 assert_eq!(mount(&device).map(|_| ()), Err(expected));
             }
-            _ => assert_eq!(mount(&device).unwrap().generation(), 3, "offset {offset}"),
+            _ => assert_eq!(mount(&device).unwrap().generation(), 4, "offset {offset}"),
         }
     }
 }
@@ -805,15 +858,14 @@ fn a_failed_mount_or_reopen_hands_the_device_back() {
     let mut device = failure.device;
     format_device(&mut device, &disk).unwrap();
     let volume = Volume::mount(device, MountOptions::default()).unwrap();
-    assert_eq!(volume.generation(), 0);
-    // A reopen that finds the selectors damaged meanwhile hands the device back too.
+    assert_eq!(volume.generation(), 1);
+    // A reopen that finds both copies of a slot destroyed meanwhile hands the device back
+    // too.
     let mut raw = volume.device().clone();
-    write_sector(&mut raw, 0, &vec![0xEE; 512]);
+    write_sector(&mut raw, copy_lba(&disk, 0, 0), &vec![0xEE; 512]);
+    write_sector(&mut raw, copy_lba(&disk, 0, 1), &vec![0xEE; 512]);
     let failure = volume.reopen().unwrap_err();
-    assert_eq!(
-        failure.error,
-        SlateError::Corrupt(Corruption::NoValidSelector)
-    );
+    assert_eq!(failure.error, SlateError::LatestStateNotEstablished);
     assert_eq!(failure.device.write_count(), raw.write_count());
 }
 
@@ -822,9 +874,9 @@ fn a_read_write_mount_flushes_before_it_reads_the_selectors() {
     let disk = DISK_512;
     let (device, model) = worked(&disk);
     let mut volume = mount(&device).unwrap();
-    // The commit's second flush fails: generation 4's selector sits in the device's cache,
-    // not durable, and the writer is poisoned.
-    let second_flush = device.flush_count() + 1;
+    // The commit's third flush fails: generation 5's second selector copy sits in the
+    // device's cache, not durable, and the writer is poisoned.
+    let second_flush = device.flush_count() + 2;
     device.configure(|config| {
         config.failed_flushes.push(FailedFlush {
             flush: second_flush,
@@ -844,15 +896,17 @@ fn a_read_write_mount_flushes_before_it_reads_the_selectors() {
     let flushes = taken.flush_count();
     let read_only = Volume::mount(taken.clone(), MountOptions { read_only: true }).unwrap();
     assert_eq!(taken.flush_count(), flushes);
-    assert_eq!(read_only.generation(), 4);
+    assert_eq!(read_only.generation(), 5);
     assert!(!taken.pending().is_empty());
     drop(read_only);
     // A plain read-write mount flushes first, so the generation it reports is durable.
     let volume = mount(&taken).unwrap();
-    assert_eq!(volume.generation(), 4);
+    assert_eq!(volume.generation(), 5);
     assert!(taken.pending().is_empty());
     let durable = FaultDevice::from_image(disk.geometry(), &taken.durable_image());
-    assert_eq!(mount(&durable).unwrap().generation(), 4);
+    let durable = mount(&durable).unwrap();
+    assert_eq!(durable.generation(), 5);
+    assert!(durable.mount_report().is_fully_redundant());
 }
 
 #[test]
@@ -933,13 +987,12 @@ fn mount_refuses_a_newest_selector_with_a_bad_root_instead_of_falling_back() {
             "page {page}: {error:?}"
         );
     }
-    // A root born after the generation that names it.
+    // A root born after the generation that names it (in both copies).
     let mut damaged = FaultDevice::from_image(disk.geometry(), &device.durable_image());
-    let mut sector = read_sector(&mut damaged, 8, &disk);
-    let mut selector = Selector::decode_header(&sector, 1).unwrap();
-    selector.security_root.generation = 4;
-    sector = selector.encode().unwrap();
-    write_sector(&mut damaged, 8, &sector);
+    let sector = read_sector(&mut damaged, 0, &disk);
+    let mut selector = Selector::decode_header(&sector, 0).unwrap();
+    selector.security_root.generation = 5;
+    write_both_copies(&mut damaged, &disk, 0, &selector.encode().unwrap());
     assert_eq!(
         mount(&damaged).map(|_| ()),
         Err(SlateError::Corrupt(Corruption::ChildGeneration))
@@ -956,29 +1009,41 @@ fn mount_refuses_unknown_incompatible_features_only_on_the_newest_selector() {
         sector[72..80].copy_from_slice(&word.to_le_bytes());
         reseal(sector);
     };
-    // On the older selector (generation 2, slot 0): ignored.
-    let mut older = read_sector(&mut device, 0, &disk);
+    // On one copy of the older selector (generation 3, slot 1): ignored, its mirror keeps
+    // the slot established. On both, the slot has no copy this reader can use, and the
+    // mount fails closed rather than trust a slot it cannot read.
+    let lba = copy_lba(&disk, 1, 0);
+    let mut older = read_sector(&mut device, lba, &disk);
     flag(&mut older);
-    write_sector(&mut device, 0, &older);
-    assert_eq!(mount(&device).unwrap().generation(), 3);
-    // On the newest: refused, never the older.
-    let mut newest = read_sector(&mut device, 8, &disk);
+    write_sector(&mut device, lba, &older);
+    assert_eq!(mount(&device).unwrap().generation(), 4);
+    let mut both = FaultDevice::from_image(disk.geometry(), &device.durable_image());
+    let lba = copy_lba(&disk, 1, 1);
+    let mut older = read_sector(&mut both, lba, &disk);
+    flag(&mut older);
+    write_sector(&mut both, lba, &older);
+    assert_eq!(
+        mount(&both).map(|_| ()),
+        Err(SlateError::LatestStateNotEstablished)
+    );
+    // On one copy of the newest: refused, never the mirror or the older.
+    let mut newest = read_sector(&mut device, 0, &disk);
     flag(&mut newest);
-    write_sector(&mut device, 8, &newest);
+    write_sector(&mut device, 0, &newest);
     assert_eq!(
         mount(&device).map(|_| ()),
         Err(SlateError::UnknownIncompatibleFeatures {
-            generation: 3,
+            generation: 4,
             unknown
         })
     );
-    // A known incompatible feature this engine cannot mount yet (encrypted extents).
+    // A known incompatible feature this engine cannot mount yet (encrypted extents), on
+    // both copies of the newest.
     let (mut device, _) = worked(&disk);
-    let mut newest = read_sector(&mut device, 8, &disk);
+    let mut newest = read_sector(&mut device, 0, &disk);
     let word = u64::from_le_bytes(newest[72..80].try_into().unwrap()) | INCOMPAT_ENCRYPTED_EXTENTS;
     newest[72..80].copy_from_slice(&word.to_le_bytes());
-    reseal(&mut newest);
-    write_sector(&mut device, 8, &newest);
+    write_both_copies(&mut device, &disk, 0, &newest);
     assert_eq!(
         mount(&device).map(|_| ()),
         Err(SlateError::UnsupportedFeatures(INCOMPAT_ENCRYPTED_EXTENTS))
@@ -989,10 +1054,11 @@ fn mount_refuses_unknown_incompatible_features_only_on_the_newest_selector() {
 fn mount_refuses_two_selectors_of_different_volumes() {
     let disk = DISK_512;
     let (mut device, _) = worked(&disk);
-    let sector = read_sector(&mut device, 0, &disk);
-    let mut older = Selector::decode_header(&sector, 0).unwrap();
+    let lba = copy_lba(&disk, 1, 0);
+    let sector = read_sector(&mut device, lba, &disk);
+    let mut older = Selector::decode_copy(&sector, 1, 0).unwrap();
     older.volume_uuid[0] ^= 1;
-    write_sector(&mut device, 0, &older.encode().unwrap());
+    write_sector(&mut device, lba, &older.encode_copy(0).unwrap());
     assert_eq!(
         mount(&device).map(|_| ()),
         Err(SlateError::Corrupt(Corruption::VolumeMismatch))
@@ -1036,10 +1102,13 @@ fn a_read_error_fails_the_mount_closed() {
     let disk = DISK_512;
     let (device, _) = worked(&disk);
     let roots = mount(&device).unwrap().roots();
-    // The newest selector's slot, then each of its roots: the older selector is intact,
-    // but the mount must not fall back to it.
+    // Every selector copy, then each of the newest's roots: the other copies are intact,
+    // but the mount must not decide without one it could not read.
     for lba in [
+        0,
         8,
+        16,
+        24,
         roots.security.page * 8,
         roots.free.page * 8,
         roots.directory.page * 8,
@@ -1066,13 +1135,12 @@ fn a_read_error_fails_the_mount_closed() {
 fn read_only_mounts_never_write() {
     let disk = DISK_512;
     let (mut base, model) = worked(&disk);
-    // An unknown read-only-compatible feature on the newest selector.
-    let mut sector = read_sector(&mut base, 8, &disk);
+    // An unknown read-only-compatible feature on the newest selector (both copies).
+    let mut sector = read_sector(&mut base, 0, &disk);
     let word = u64::from_le_bytes(sector[64..72].try_into().unwrap()) | (1 << 3);
     sector[64..72].copy_from_slice(&word.to_le_bytes());
-    reseal(&mut sector);
     let mut flagged = FaultDevice::from_image(disk.geometry(), &base.durable_image());
-    write_sector(&mut flagged, 8, &sector);
+    write_both_copies(&mut flagged, &disk, 0, &sector);
     let flagged = FaultDevice::from_image(disk.geometry(), &flagged.durable_image());
 
     let plain = FaultDevice::from_image(disk.geometry(), &base.durable_image());

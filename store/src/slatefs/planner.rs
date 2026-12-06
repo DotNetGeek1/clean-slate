@@ -87,7 +87,7 @@ use super::free_tree::{
     decode_free_record, free_range_at_or_below, free_range_key, free_range_value,
     free_tree_identity, free_tree_overlaps, read_free_tree, FREE_KEY_BYTES, FREE_VALUE_BYTES,
 };
-use super::geometry::{PageStore, FIRST_TREE_PAGE, PAGE_SIZE, SELECTOR_SLOTS};
+use super::geometry::{PageStore, FIRST_TREE_PAGE, PAGE_SIZE};
 use super::node::{record_cost, NODE_CAPACITY};
 use super::space::PageRanges;
 use super::tree::{BTree, LeafPath, PageAllocator};
@@ -161,7 +161,7 @@ pub struct SpaceCounters {
 impl SpaceCounters {
     fn new(page_count: u64, free: u64, retired: u64) -> Option<Self> {
         let used = page_count
-            .checked_sub(SELECTOR_SLOTS)?
+            .checked_sub(FIRST_TREE_PAGE)?
             .checked_sub(free)?
             .checked_sub(retired)?;
         let reserve = free.min(EMERGENCY_HEADROOM_PAGES);

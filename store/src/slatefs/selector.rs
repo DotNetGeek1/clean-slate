@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use super::codec::{
     is_zero, read_array, read_u16, read_u32, read_u64, read_u8, write_bytes, Features, PageRef,
 };
-use super::geometry::{VolumeGeometry, MIN_VOLUME_PAGES, SELECTOR_SLOTS};
+use super::geometry::{VolumeGeometry, MIN_VOLUME_PAGES, SELECTOR_COPIES, SELECTOR_SLOTS};
 use super::{crc32c_with_zeroed_field, Corruption, SlateError};
 
 pub const SELECTOR_MAGIC: [u8; 8] = *b"SLATEFS1";
@@ -24,6 +24,7 @@ const OFF_GENERATION: usize = 40;
 /// Where a selector holds its generation (format v1).
 pub(crate) const SELECTOR_GENERATION_OFFSET: usize = OFF_GENERATION;
 const OFF_SLOT: usize = 48;
+const OFF_COPY: usize = 49;
 const OFF_COMPATIBLE: usize = 56;
 const OFF_RO_COMPATIBLE: usize = 64;
 const OFF_INCOMPATIBLE: usize = 72;
@@ -59,10 +60,19 @@ impl Selector {
         (self.generation % SELECTOR_SLOTS) as u8
     }
 
-    /// Encodes the selector as one logical sector of `sector_size` bytes: the header, then
-    /// zeros, with the CRC-32C at offset 184 over the whole sector. Refuses a selector the
-    /// decoder would reject.
+    /// [`Selector::encode_copy`] for copy 0.
     pub fn encode(&self) -> Result<Vec<u8>, SlateError> {
+        self.encode_copy(0)
+    }
+
+    /// Encodes the selector as copy `copy` (0 or 1) of its slot, one logical sector of
+    /// `sector_size` bytes: the header (the copy number at offset 49), then zeros, with the
+    /// CRC-32C at offset 184 over the whole sector. Refuses a selector the decoder would
+    /// reject.
+    pub fn encode_copy(&self, copy: u8) -> Result<Vec<u8>, SlateError> {
+        if u64::from(copy) >= SELECTOR_COPIES {
+            return Err(SlateError::InvalidEncoding(Corruption::CopyMismatch));
+        }
         self.validate().map_err(|error| match error {
             SlateError::Corrupt(reason) => SlateError::InvalidEncoding(reason),
             other => other,
@@ -85,7 +95,7 @@ impl Selector {
         write_bytes(&mut sector, OFF_PAGE_COUNT, &self.page_count.to_le_bytes())?;
         write_bytes(&mut sector, OFF_UUID, &self.volume_uuid)?;
         write_bytes(&mut sector, OFF_GENERATION, &self.generation.to_le_bytes())?;
-        write_bytes(&mut sector, OFF_SLOT, &[self.slot()])?;
+        write_bytes(&mut sector, OFF_SLOT, &[self.slot(), copy])?;
         write_bytes(
             &mut sector,
             OFF_COMPATIBLE,
@@ -123,8 +133,8 @@ impl Selector {
         Ok(sector)
     }
 
-    /// Decodes and checks the selector read from slot `read_slot` of a volume with
-    /// `geometry`: [`Selector::decode_header`] then [`Selector::check_geometry`].
+    /// Decodes and checks copy 0 of the selector read from slot `read_slot` of a volume
+    /// with `geometry`: [`Selector::decode_header`] then [`Selector::check_geometry`].
     pub fn decode(
         sector: &[u8],
         read_slot: u8,
@@ -139,7 +149,7 @@ impl Selector {
     }
 
     /// Decodes and checks the selector in `sector`, a whole logical sector (512 or 4096
-    /// bytes) read from slot `read_slot`, knowing nothing of the device but its sector
+    /// bytes) read from copy 0 of slot `read_slot`, knowing nothing of the device but its sector
     /// size.
     ///
     /// The checks run in this order. Integrity first: the magic, the CRC-32C (so a torn
@@ -153,6 +163,13 @@ impl Selector {
     /// know and must still count as the newest selector. Only then the format v1 rules:
     /// sector size, reserved bytes, PageRefs and the parent generation.
     pub fn decode_header(sector: &[u8], read_slot: u8) -> Result<Self, SlateError> {
+        Self::decode_copy(sector, read_slot, 0)
+    }
+
+    /// [`Selector::decode_header`] for the sector read from copy `read_copy` of slot
+    /// `read_slot`: the copy field must name that copy, as the slot field must name the
+    /// slot (both before the incompatible features).
+    pub fn decode_copy(sector: &[u8], read_slot: u8, read_copy: u8) -> Result<Self, SlateError> {
         if sector.len() != 512 && sector.len() != 4096 {
             return Err(SlateError::InvalidBuffer { len: sector.len() });
         }
@@ -177,6 +194,9 @@ impl Selector {
         if u64::from(slot) != generation % SELECTOR_SLOTS || slot != read_slot {
             return Err(Corruption::SlotMismatch.into());
         }
+        if read_u8(sector, OFF_COPY)? != read_copy || u64::from(read_copy) >= SELECTOR_COPIES {
+            return Err(Corruption::CopyMismatch.into());
+        }
         let features = Features {
             compatible: read_u64(sector, OFF_COMPATIBLE)?,
             read_only_compatible: read_u64(sector, OFF_RO_COMPATIBLE)?,
@@ -194,7 +214,7 @@ impl Selector {
         if usize::try_from(sector_size).ok() != Some(sector.len()) {
             return Err(Corruption::SectorSizeMismatch.into());
         }
-        if !is_zero(sector, OFF_SLOT + 1, OFF_COMPATIBLE)?
+        if !is_zero(sector, OFF_COPY + 1, OFF_COMPATIBLE)?
             || !is_zero(sector, OFF_TRAILING_ZERO, sector.len())?
         {
             return Err(Corruption::NonzeroReserved.into());

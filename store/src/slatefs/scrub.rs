@@ -2,7 +2,7 @@
 //! pages they reach independently of the allocator's bookkeeping, and compares it with what
 //! the free tree and the deferred-free list claim.
 //!
-//! Every page of the volume other than the two selector pages must be exactly one of
+//! Every page of the volume other than the four selector pages must be exactly one of
 //! reachable, free or retired. A page in none is a leak; a page reached twice, or reached
 //! and free, or reached and retired, or free and retired, is doubly claimed. The scrub
 //! reports both instead of failing on them; it fails only on a page it cannot read or

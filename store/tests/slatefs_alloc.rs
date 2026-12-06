@@ -21,8 +21,9 @@ use clean_slate_store::slatefs::{
     AllocatorState, BTree, ChildEntry, Corruption, FreeRange, NodeBody, NodeExpectation,
     PageAllocator, PageIo, PageRanges, PageRef, PageStore, PlanSummary, PlannerFault, Record,
     ScrubReport, SlateError, SpaceTransaction, StagedStore, TreeId, TreeIdentity, VolumeRoots,
-    DEFERRED_RANGES_PER_NODE, EMERGENCY_HEADROOM_PAGES, INITIAL_POOL_PAGES, MAX_METADATA_PAGES,
-    MAX_PAYLOAD_PAGES, MIN_NEXT_COMMIT_PAGES, PAGE_SIZE,
+    DEFERRED_RANGES_PER_NODE, EMERGENCY_HEADROOM_PAGES, FIRST_TREE_PAGE,
+    GENESIS_DIRECTORY_ROOT_PAGE, GENESIS_FREE_ROOT_PAGE, GENESIS_SECURITY_ROOT_PAGE,
+    INITIAL_POOL_PAGES, MAX_METADATA_PAGES, MAX_PAYLOAD_PAGES, MIN_NEXT_COMMIT_PAGES, PAGE_SIZE,
 };
 
 const DATASET: u64 = 1;
@@ -227,30 +228,41 @@ struct Volume {
 }
 
 impl Volume {
-    /// Formats `pages` pages as genesis would (roots at pages 2, 3 and 4), then creates the
-    /// dataset in generation 1.
+    /// Formats `pages` pages as genesis would (roots at pages 4, 5 and 6, after the four
+    /// selector copies), then creates the dataset in generation 1.
     fn new(pages: u64) -> Self {
         let mut device = Device::new(pages);
         let (bytes, directory) = encode_node(
             TreeId::DatasetDirectory,
             0,
-            2,
+            GENESIS_DIRECTORY_ROOT_PAGE,
             0,
             0,
             &NodeBody::Leaf(Vec::new()),
         )
         .unwrap();
-        device.write_page(2, &bytes).unwrap();
-        let (bytes, security) =
-            encode_node(TreeId::Security, 0, 3, 0, 0, &NodeBody::Leaf(Vec::new())).unwrap();
-        device.write_page(3, &bytes).unwrap();
+        device
+            .write_page(GENESIS_DIRECTORY_ROOT_PAGE, &bytes)
+            .unwrap();
+        let (bytes, security) = encode_node(
+            TreeId::Security,
+            0,
+            GENESIS_SECURITY_ROOT_PAGE,
+            0,
+            0,
+            &NodeBody::Leaf(Vec::new()),
+        )
+        .unwrap();
+        device
+            .write_page(GENESIS_SECURITY_ROOT_PAGE, &bytes)
+            .unwrap();
         let (bytes, free) = genesis_free_root(pages).unwrap();
-        device.write_page(4, &bytes).unwrap();
+        device.write_page(GENESIS_FREE_ROOT_PAGE, &bytes).unwrap();
         let state = AllocatorState::open(&mut device, pages, 0, free, PageRef::NULL).unwrap();
         let counters = state.counters();
         assert_eq!(
             (counters.free, counters.retired, counters.used),
-            (pages - 5, 0, 3)
+            (pages - 7, 0, 3)
         );
         let mut volume = Self {
             device,
@@ -439,7 +451,7 @@ impl Volume {
         assert!(report.matches(&current.state.counters()));
         let counters = current.state.counters();
         assert_eq!(
-            counters.free + counters.retired + counters.used + 2,
+            counters.free + counters.retired + counters.used + FIRST_TREE_PAGE,
             counters.page_count
         );
         assert_eq!(
@@ -703,7 +715,7 @@ impl PageAllocator for BumpAllocator {
 #[test]
 fn genesis_free_root_holds_everything_after_the_format_pages() {
     let (bytes, at) = genesis_free_root(1000).unwrap();
-    assert_eq!((at.page, at.generation), (4, 0));
+    assert_eq!((at.page, at.generation), (6, 0));
     let node = decode_node(
         &bytes,
         at,
@@ -717,8 +729,8 @@ fn genesis_free_root_holds_everything_after_the_format_pages() {
     assert_eq!(
         node.body,
         NodeBody::Leaf(vec![Record {
-            key: vec![0x01, 0, 0, 0, 0, 0, 0, 0, 5],
-            value: vec![1, 0xE3, 0x03, 0, 0, 0, 0, 0, 0],
+            key: vec![0x01, 0, 0, 0, 0, 0, 0, 0, 7],
+            value: vec![1, 0xE1, 0x03, 0, 0, 0, 0, 0, 0],
         }])
     );
     assert!(genesis_free_root(255).is_err());
@@ -747,6 +759,11 @@ fn free_tree_reads_refuse_unmerged_overlapping_or_misplaced_ranges() {
     );
     assert_eq!(
         read(&mut device, &[(1, 3)]),
+        Err(corrupt(Corruption::BadFreeRange))
+    );
+    // Pages 2 and 3 hold selector copies too.
+    assert_eq!(
+        read(&mut device, &[(3, 1)]),
         Err(corrupt(Corruption::BadFreeRange))
     );
     assert_eq!(
@@ -824,7 +841,7 @@ fn opening_the_allocator_refuses_pages_claimed_twice() {
         .counters();
     assert_eq!(
         (counters.free, counters.retired, counters.used),
-        (10, 3, pages - 2 - 13)
+        (10, 3, pages - 4 - 13)
     );
     assert_eq!((counters.reserve, counters.payload_available), (10, 0));
 }
@@ -1311,26 +1328,30 @@ fn transactions_refuse_to_release_pages_they_may_not() {
     // retire_pages is all or nothing: one bad entry records none of them.
     let counters = tx.counters().unwrap();
     let older = PageRef {
-        page: 3,
+        page: GENESIS_SECURITY_ROOT_PAGE,
         generation: 0,
         checksum: 0,
     };
     let duplicate = [older, older];
     assert_eq!(
         tx.retire_pages(&duplicate),
-        Err(SlateError::InvalidRetirement { page: 3 })
+        Err(SlateError::InvalidRetirement {
+            page: GENESIS_SECURITY_ROOT_PAGE
+        })
     );
     let wrong_generation = [
         older,
         PageRef {
-            page: 2,
+            page: GENESIS_DIRECTORY_ROOT_PAGE,
             generation: tx.generation(),
             checksum: 0,
         },
     ];
     assert_eq!(
         tx.retire_pages(&wrong_generation),
-        Err(SlateError::InvalidRetirement { page: 2 })
+        Err(SlateError::InvalidRetirement {
+            page: GENESIS_DIRECTORY_ROOT_PAGE
+        })
     );
     assert_eq!(tx.counters().unwrap(), counters);
     // A node of the free tree itself, as payload or as a replaced node.

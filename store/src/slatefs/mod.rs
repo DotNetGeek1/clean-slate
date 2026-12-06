@@ -37,10 +37,13 @@
 //! Format, commit and mount (FS1c, #541, section 6 "Commit and mount") sit on top of that:
 //!
 //! - [`format`]: the explicit genesis of a volume on a blank (or authorised) target.
-//! - [`Volume`]: mount (both selectors checked independently, the newest valid one chosen,
-//!   every root it names validated, never a splice of two selectors), read-only mounts that
-//!   never write, and the two-flush commit of one [`Transaction`]; an I/O error after the
-//!   writes start poisons the writer until [`Volume::reopen`].
+//! - [`Volume`]: mount (all four mirrored selector copies checked, the latest acknowledged
+//!   state established or the mount refused, every root it names validated, never a splice
+//!   of two selectors, never a fallback behind it), read-only mounts that never write, and
+//!   the three-flush commit of one [`Transaction`]; an I/O error after the writes start
+//!   poisons the writer until [`Volume::reopen`].
+//! - [`RecoveryInspection`]: administrative recovery, read-only, for a volume normal mount
+//!   refuses.
 //! - [`VolumeRecord`]: the security tree's volume record (tag 0x01).
 //!
 //! Every integer is encoded field by field in little-endian order (big-endian only for
@@ -54,6 +57,7 @@
 
 #![forbid(unsafe_code)]
 
+mod banks;
 mod codec;
 pub mod crypto;
 mod deferred;
@@ -69,6 +73,7 @@ mod volume;
 
 use clean_slate_block::BlockIoError;
 
+pub use banks::{CopyFinding, SelectorReport};
 pub use codec::{
     Features, MountMode, PageRef, INCOMPAT_ENCRYPTED_EXTENTS, KNOWN_COMPATIBLE, KNOWN_INCOMPATIBLE,
     KNOWN_READ_ONLY_COMPATIBLE, PAGE_REF_BYTES, UNMOUNTABLE_INCOMPATIBLE,
@@ -84,7 +89,8 @@ pub use free_tree::{
     GENESIS_FREE_ROOT_PAGE,
 };
 pub use geometry::{
-    PageIo, PageStore, VolumeGeometry, FIRST_TREE_PAGE, MIN_VOLUME_PAGES, PAGE_SIZE, SELECTOR_SLOTS,
+    selector_page, PageIo, PageStore, VolumeGeometry, FIRST_TREE_PAGE, MIN_VOLUME_PAGES, PAGE_SIZE,
+    SELECTOR_COPIES, SELECTOR_PAGES, SELECTOR_SLOTS,
 };
 pub use node::{
     decode_node, encode_node, ChildEntry, FreeRange, Node, NodeBody, NodeExpectation, NodeHeader,
@@ -114,9 +120,10 @@ pub use tree::{
 #[cfg(feature = "test-hooks")]
 pub use volume::VolumeFaults;
 pub use volume::{
-    format, Committed, FormatRequest, MountError, MountOptions, Overwrite, ReadPages, Transaction,
-    TransactionParts, Volume, VolumeRecord, GENESIS_DIRECTORY_ROOT_PAGE, GENESIS_RESERVED_PAGES,
-    GENESIS_SECURITY_ROOT_PAGE, VOLUME_RECORD_BYTES, VOLUME_RECORD_KEY, VOLUME_RECORD_TAG,
+    format, Committed, FormatRequest, MountError, MountOptions, Overwrite, ReadPages,
+    RecoveryInspection, RecoveryReport, Transaction, TransactionParts, Volume, VolumeRecord,
+    GENESIS_DIRECTORY_ROOT_PAGE, GENESIS_RESERVED_PAGES, GENESIS_SECURITY_ROOT_PAGE,
+    VOLUME_RECORD_BYTES, VOLUME_RECORD_KEY, VOLUME_RECORD_TAG,
 };
 
 /// CRC-32C (Castagnoli) of `bytes`, the checksum every SlateFS structure uses.
@@ -195,6 +202,10 @@ pub enum SlateError {
     /// Format refused: the target is not blank (see [`format`]) and overwriting it was not
     /// authorised.
     NotBlank,
+    /// Mount refused, failing closed: a selector slot holds no valid copy, so a newer
+    /// acknowledged generation may have been destroyed and the latest state cannot be
+    /// established. Only [`RecoveryInspection`] opens such a volume, read-only.
+    LatestStateNotEstablished,
 }
 
 /// Why the volume geometry or a request against it was refused.
@@ -210,10 +221,12 @@ pub enum GeometryError {
     AddressOverflow,
     /// A page number at or past the volume's page count.
     PageOutsideVolume(u64),
-    /// A node read or write named a selector page (0 or 1).
+    /// A node read or write named a selector page (0 to 3).
     SelectorPage(u64),
     /// A selector slot other than 0 or 1.
     InvalidSlot(u8),
+    /// A selector copy other than 0 or 1.
+    InvalidCopy(u8),
     /// Format refused: the device's logical sector size is not the one the caller
     /// authorised.
     TargetMismatch,
@@ -237,6 +250,9 @@ pub enum Corruption {
     /// The slot field is not 0 or 1, disagrees with the generation's parity, or names the
     /// other slot than the one it was read from.
     SlotMismatch,
+    /// The copy field is not 0 or 1, or names the other copy than the one it was read
+    /// from (a selector written to the wrong copy's page).
+    CopyMismatch,
     /// The parent generation is not the previous generation (0 in genesis).
     ParentGeneration,
     /// A reserved or slack byte is not zero.
@@ -305,10 +321,14 @@ pub enum Corruption {
     /// Neither selector slot holds a valid selector: a blank device, a torn first format or
     /// a damaged volume. Mount never formats.
     NoValidSelector,
-    /// Both selector slots hold valid selectors of the same generation.
+    /// Two valid selectors of the same generation in different slots. Mount no longer
+    /// produces it: a generation decodes only in its own slot, and a copy in the wrong slot
+    /// is `SlotMismatch`.
     EqualGenerations,
-    /// The two valid selectors disagree on the volume (UUID, sector size or page count).
+    /// The valid selector copies disagree on the volume (UUID, sector size or page count).
     VolumeMismatch,
+    /// The two copies of the newest generation's selector are both valid but differ.
+    MirrorMismatch,
     /// The security tree has no volume record (tag 0x01).
     MissingVolumeRecord,
 }

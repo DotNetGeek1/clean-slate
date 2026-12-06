@@ -12,9 +12,9 @@ use clean_slate_block::{
 use clean_slate_store::slatefs::{
     crc32c, decode_node, encode_node, BTree, ChildEntry, Corruption, Features, FreeRange,
     GeometryError, MountMode, NodeBody, NodeExpectation, NodeType, PageAllocator, PageIo, PageRef,
-    PageStore, Record, Selector, SlateError, TreeId, TreeIdentity, VolumeGeometry, MAX_KEY_BYTES,
-    MAX_TREE_HEIGHT, MAX_VALUE_BYTES, NODE_CRC_OFFSET, PAGE_SIZE, SELECTOR_CRC_OFFSET,
-    UNMOUNTABLE_INCOMPATIBLE,
+    PageStore, Record, Selector, SlateError, TreeId, TreeIdentity, VolumeGeometry, FIRST_TREE_PAGE,
+    MAX_KEY_BYTES, MAX_TREE_HEIGHT, MAX_VALUE_BYTES, NODE_CRC_OFFSET, PAGE_SIZE,
+    SELECTOR_CRC_OFFSET, UNMOUNTABLE_INCOMPATIBLE,
 };
 
 const SELECTOR_GOLDEN: &[u8] = include_bytes!("fixtures/slatefs/selector_512.bin");
@@ -133,7 +133,7 @@ struct TestAllocator {
 impl TestAllocator {
     fn new(limit: u64, reuse: bool) -> Self {
         Self {
-            next: 2,
+            next: FIRST_TREE_PAGE,
             limit,
             reuse,
             free: Vec::new(),
@@ -431,7 +431,7 @@ fn page_io_issues_no_request_outside_the_volume_or_to_selector_pages() {
             u64::MAX
         )))
     );
-    for page in [0, 1] {
+    for page in [0, 1, 2, 3] {
         assert_eq!(
             io.read_page(page, &mut buffer),
             Err(SlateError::Geometry(GeometryError::SelectorPage(page)))
@@ -447,14 +447,21 @@ fn page_io_issues_no_request_outside_the_volume_or_to_selector_pages() {
     );
     let mut sector = vec![0u8; 512];
     assert_eq!(
-        io.read_selector(2, &mut sector),
+        io.read_selector(2, 0, &mut sector),
         Err(SlateError::Geometry(GeometryError::InvalidSlot(2)))
+    );
+    assert_eq!(
+        io.read_selector(0, 2, &mut sector),
+        Err(SlateError::Geometry(GeometryError::InvalidCopy(2)))
     );
     assert!(io.device().requests.is_empty());
 
-    // Selectors are one sector at the start of pages 0 and 1.
-    io.write_selector(1, &sector).unwrap();
-    io.read_selector(0, &mut sector).unwrap();
+    // Selector copies are one sector at the start of pages 0 to 3: copy c of slot s on
+    // page s + 2c.
+    io.write_selector(1, 0, &sector).unwrap();
+    io.read_selector(0, 0, &mut sector).unwrap();
+    io.write_selector(0, 1, &sector).unwrap();
+    io.read_selector(1, 1, &mut sector).unwrap();
     assert_eq!(
         io.device().requests,
         [
@@ -466,6 +473,16 @@ fn page_io_issues_no_request_outside_the_volume_or_to_selector_pages() {
             Request {
                 write: false,
                 lba: 0,
+                blocks: 1
+            },
+            Request {
+                write: true,
+                lba: 16,
+                blocks: 1
+            },
+            Request {
+                write: false,
+                lba: 24,
                 blocks: 1
             },
         ]
@@ -512,17 +529,17 @@ fn golden_selector() -> Selector {
             incompatible: 1,
         },
         dataset_directory_root: PageRef {
-            page: 2,
+            page: 4,
             generation: 5,
             checksum: 0x1122_3344,
         },
         security_root: PageRef {
-            page: 3,
+            page: 5,
             generation: 4,
             checksum: 0x5566_7788,
         },
         free_root: PageRef {
-            page: 4,
+            page: 6,
             generation: 5,
             checksum: 0x99AA_BBCC,
         },
@@ -672,8 +689,13 @@ fn selector_decode_rules() {
         Err(corrupt(Corruption::BadHeaderLength(191)))
     );
 
-    // Reserved bytes: after the slot, after the CRC, and past the header.
-    for offset in [49, 55, 188, 191, 192, 300, 511] {
+    // The copy number (offset 49) names the copy the sector was read from: 0 here.
+    assert_eq!(
+        decode_patched(|s| s[49] = 1, 1),
+        Err(corrupt(Corruption::CopyMismatch))
+    );
+    // Reserved bytes: after the copy number, after the CRC, and past the header.
+    for offset in [50, 55, 188, 191, 192, 300, 511] {
         assert_eq!(
             decode_patched(|s| s[offset] = 1, 1),
             Err(corrupt(Corruption::NonzeroReserved)),
@@ -2051,7 +2073,7 @@ fn an_insert_that_needs_a_seventeenth_level_fails_without_writing() {
     // path are never read, so their references only need to be well formed.
     let mut store = volume(512, 8);
     let filler = PageRef {
-        page: 2,
+        page: FIRST_TREE_PAGE,
         generation: 1,
         checksum: 1,
     };
@@ -2501,7 +2523,10 @@ fn random_operations_match_a_btreemap_model() {
                 let live: BTreeSet<u64> = stats.pages.into_iter().collect();
                 let free: BTreeSet<u64> = allocator.free.iter().copied().collect();
                 assert!(live.is_disjoint(&free));
-                assert_eq!(live.len() + free.len(), (allocator.next - 2) as usize);
+                assert_eq!(
+                    live.len() + free.len(),
+                    (allocator.next - FIRST_TREE_PAGE) as usize
+                );
             }
         }
         assert!(
@@ -2540,11 +2565,12 @@ fn golden_4096_selector_empty_root_and_deferred_free_node_bytes() {
     );
     assert!(SELECTOR_4096_GOLDEN[192..].iter().all(|b| *b == 0));
 
-    // The empty dataset-directory root leaf of genesis (page 2, generation 0).
+    // The empty dataset-directory root leaf of genesis (page 4, after the four selector
+    // copies; generation 0).
     let (bytes, at) = encode_node(
         TreeId::DatasetDirectory,
         0,
-        2,
+        4,
         0,
         0,
         &NodeBody::Leaf(Vec::new()),
@@ -2555,7 +2581,7 @@ fn golden_4096_selector_empty_root_and_deferred_free_node_bytes() {
     assert_eq!(u16::from_le_bytes([bytes[46], bytes[47]]), 4096);
     let identity = TreeIdentity::new(TreeId::DatasetDirectory, 0).unwrap();
     let mut store = volume(4096, 1);
-    store.write_page(2, EMPTY_ROOT_GOLDEN).unwrap();
+    store.write_page(4, EMPTY_ROOT_GOLDEN).unwrap();
     let tree = BTree::open(identity, at).unwrap();
     assert_eq!(tree.verify(&mut store).unwrap().records, 0);
 

@@ -25,11 +25,12 @@ def selector(sector_size: int, page_count: int, generation: int, deferred: bytes
     sector = bytearray(sector_size)
     struct.pack_into("<8sHHIQ", sector, 0, b"SLATEFS1", 1, 192, sector_size, page_count)
     sector[24:40] = bytes(range(0x10, 0x20))
-    struct.pack_into("<QB", sector, 40, generation, generation % 2)
+    # Generation, slot (generation mod 2) and copy number (0: these are first copies).
+    struct.pack_into("<QBB", sector, 40, generation, generation % 2, 0)
     struct.pack_into("<QQQ", sector, 56, 0, 0, 1)
-    sector[80:104] = page_ref(2, 5, 0x11223344)
-    sector[104:128] = page_ref(3, 4, 0x55667788)
-    sector[128:152] = page_ref(4, 5, 0x99AABBCC)
+    sector[80:104] = page_ref(4, 5, 0x11223344)
+    sector[104:128] = page_ref(5, 4, 0x55667788)
+    sector[128:152] = page_ref(6, 5, 0x99AABBCC)
     sector[152:176] = deferred
     struct.pack_into("<Q", sector, 176, max(generation - 1, 0))
     struct.pack_into("<I", sector, 184, crc32c(bytes(sector)))
@@ -70,7 +71,7 @@ def main() -> None:
         2, 1, 2, 0, 3, 11,
         [(b"alpha", page_ref(10, 3, leaf_crc)), (b"m", page_ref(12, 2, 0xDEADBEEF))],
     )
-    empty_root = node(1, 0, 5, 0, 0, 2, [])
+    empty_root = node(1, 0, 5, 0, 0, 4, [])
     deferred = node(
         3, 0, 4, 0, 6, 20,
         [free_range(5, 3), free_range(300, 1)],

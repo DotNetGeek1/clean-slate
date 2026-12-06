@@ -20,10 +20,10 @@ use std::ops::Bound;
 use clean_slate_block::fault_device::{FaultConfig, FaultDevice, SplitMix64 as Rng};
 use clean_slate_block::{BlockDevice, BlockDeviceId, BlockGeometry};
 use clean_slate_store::slatefs::{
-    crc32c, format, BTree, Committed, Features, FormatRequest, Overwrite, PageRef, PageStore,
-    SlateError, Transaction, TreeId, TreeIdentity, Volume, VolumeRecord, DATA_EXTENT_TAG,
-    DATA_OBJECT_TAG, DIRECTORY_DATASET_TAG, DIRECTORY_VALUE_BYTES, EXTENT_VALUE_BYTES,
-    PAGE_REF_BYTES, PAGE_SIZE, RECORD_VERSION, VOLUME_RECORD_KEY,
+    crc32c, format, selector_page, BTree, Committed, Features, FormatRequest, Overwrite, PageRef,
+    PageStore, SlateError, Transaction, TreeId, TreeIdentity, Volume, VolumeRecord,
+    DATA_EXTENT_TAG, DATA_OBJECT_TAG, DIRECTORY_DATASET_TAG, DIRECTORY_VALUE_BYTES,
+    EXTENT_VALUE_BYTES, PAGE_REF_BYTES, PAGE_SIZE, RECORD_VERSION, VOLUME_RECORD_KEY,
 };
 
 /// The volume UUID every testkit volume carries.
@@ -100,9 +100,9 @@ impl Disk {
         }
     }
 
-    /// The first LBA of selector slot `slot`.
-    pub fn selector_lba(&self, slot: u64) -> u64 {
-        slot * u64::from(4096 / self.sector)
+    /// The first LBA of copy `copy` of selector slot `slot`.
+    pub fn selector_lba(&self, slot: u64, copy: u64) -> u64 {
+        selector_page(slot, copy).expect("a selector copy") * u64::from(4096 / self.sector)
     }
 }
 
@@ -412,18 +412,29 @@ pub fn read_model<D: BlockDevice>(volume: &mut Volume<D>) -> Result<Model, Strin
     let directory = volume.directory().map_err(|e| fail("directory", e))?;
     let security = volume.security().map_err(|e| fail("security", e))?;
     let mut reader = volume.reader().map_err(|e| fail("reader", e))?;
+    read_trees(directory, security, &mut reader)
+}
+
+/// [`read_model`] from the directory and security trees of a generation, read through
+/// `reader` (a mounted volume's, or administrative recovery's).
+pub fn read_trees<S: PageStore>(
+    directory: BTree,
+    security: BTree,
+    reader: &mut S,
+) -> Result<Model, String> {
+    let fail = |what: &str, error: SlateError| format!("{what}: {error:?}");
     let mut model = Model::default();
     let mut cursor = directory
-        .range(&mut reader, Bound::Unbounded, Bound::Unbounded)
+        .range(reader, Bound::Unbounded, Bound::Unbounded)
         .map_err(|e| fail("directory", e))?;
-    while let Some(record) = cursor.next(&mut reader).map_err(|e| fail("directory", e))? {
+    while let Some(record) = cursor.next(reader).map_err(|e| fail("directory", e))? {
         let dataset = u64::from_be_bytes(record.key[1..9].try_into().unwrap());
         let data = BTree::open(data_identity(dataset), directory_root(&record.value)?)
             .map_err(|e| fail("data", e))?;
         let mut records = data
-            .range(&mut reader, Bound::Unbounded, Bound::Unbounded)
+            .range(reader, Bound::Unbounded, Bound::Unbounded)
             .map_err(|e| fail("data", e))?;
-        while let Some(record) = records.next(&mut reader).map_err(|e| fail("data", e))? {
+        while let Some(record) = records.next(reader).map_err(|e| fail("data", e))? {
             let object = u64::from_be_bytes(record.key[1..9].try_into().unwrap());
             match record.key[0] {
                 DATA_OBJECT_TAG => {
@@ -456,9 +467,9 @@ pub fn read_model<D: BlockDevice>(volume: &mut Volume<D>) -> Result<Model, Strin
         }
     }
     let mut cursor = security
-        .range(&mut reader, Bound::Unbounded, Bound::Unbounded)
+        .range(reader, Bound::Unbounded, Bound::Unbounded)
         .map_err(|e| fail("security", e))?;
-    while let Some(record) = cursor.next(&mut reader).map_err(|e| fail("security", e))? {
+    while let Some(record) = cursor.next(reader).map_err(|e| fail("security", e))? {
         if record.key == VOLUME_RECORD_KEY {
             model.record =
                 VolumeRecord::decode(&record.value).map_err(|e| fail("volume record", e))?;
