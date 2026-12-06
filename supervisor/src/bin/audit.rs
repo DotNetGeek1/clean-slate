@@ -46,7 +46,7 @@ use clean_slate_service_fixtures::audit_service::{
 };
 use clean_slate_supervisor::audit_reader::{
     emit_line, format_drain_summary, AuditDrain, AuditLogSource, AuditReadBuffer, AuditSink,
-    BusyDrains, DrainError, PersistFailure, AUDIT_READ_BATCH,
+    BusyDrains, DrainError, PersistFailure, AUDIT_READ_BATCH, AUDIT_STOP_BUSY_WAIT_NS,
 };
 use clean_slate_supervisor::audit_store::{worth_keeping, AuditStore, Damage, OpenReport};
 use clean_slate_supervisor::ledger::{InstalledNames, LedgerIndex};
@@ -438,7 +438,19 @@ pub extern "C" fn _start() -> ! {
     let mut stopping = false;
     let mut busy = BusyDrains::default();
     loop {
-        let summary = match drain.drain(&mut log, &mut sink, &mut emit) {
+        let drained = if stopping {
+            // #649: the stop's drain waits a little for room in the store's queue.
+            let mut wait = || {
+                if let Ok(at) = now(&mut Kernel) {
+                    let deadline = Deadline::after(at, AUDIT_STOP_BUSY_WAIT_NS);
+                    let _ = work_set.sleep_until(&mut Kernel, WAIT_MASK, deadline);
+                }
+            };
+            drain.drain_at_stop(&mut log, &mut sink, &mut emit, &mut wait)
+        } else {
+            drain.drain(&mut log, &mut sink, &mut emit)
+        };
+        let summary = match drained {
             Ok(summary) => {
                 busy.kept();
                 Some(summary)
@@ -462,8 +474,8 @@ pub extern "C" fn _start() -> ! {
                 PersistFailure::Retry => None,
             },
         };
-        // #649: with no room in the store's queue the records stay in the log, and the next
-        // drain reads them again; a stop cannot wait for it.
+        // #649: with no room in the store's queue the drain keeps the batch it read, and the
+        // next drain persists it before reading more. A stop waits only a bounded time.
         let kept = summary.is_some();
         let summary = summary.unwrap_or_default();
         if kept && (first || summary.printed_anything()) {

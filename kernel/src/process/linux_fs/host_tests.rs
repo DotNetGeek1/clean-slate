@@ -417,6 +417,13 @@ fn a_tmp_request_is_its_processes_own() {
     );
     assert_eq!(own_request(a, file, OBJECT_OP_READ, &[]), Ok(reading));
     assert_eq!(own_request(b, file, OBJECT_OP_WRITE, b"b"), Ok(writing));
+    // Another op on the same file is not the request in flight: refused while that one is, which
+    // stays the process's own.
+    assert_eq!(
+        own_request(a, file, OBJECT_OP_WRITE, b"a"),
+        Err(clean_slate_linux_abi::ENOSPC)
+    );
+    assert_eq!(own_request(a, file, OBJECT_OP_READ, &[]), Ok(reading));
     // A third process: its own request too (the queue's third client slot).
     let third = own_request(c, file, OBJECT_OP_READ, &[]).expect("c's read");
     assert!(third != reading && third != writing);
@@ -438,19 +445,19 @@ fn tmp_requests_keep_one_per_process_and_reuse_stale_entries() {
     let queued = |id: u64| id < 100;
     for pid in 1..=4 {
         assert!(requests.has_room(pid, queued));
-        requests.record(pid, 7, pid * 10, queued);
+        requests.record(pid, (7, 1), pid * 10, queued);
     }
-    assert_eq!(requests.of(2), Some((7, 20)));
+    assert_eq!(requests.of(2), Some(((7, 1), 20)));
     // Every entry holds a queued request: no room, and a process with one has none either.
     assert!(!requests.has_room(5, queued));
     assert!(!requests.has_room(1, |_| false));
     requests.forget(2);
-    assert_eq!((requests.of(2), requests.of(1)), (None, Some((7, 10))));
-    requests.record(5, 8, 50, queued);
-    assert_eq!(requests.of(5), Some((8, 50)));
+    assert_eq!((requests.of(2), requests.of(1)), (None, Some(((7, 1), 10))));
+    requests.record(5, (8, 2), 50, queued);
+    assert_eq!(requests.of(5), Some(((8, 2), 50)));
     // A request the queue no longer holds frees its entry.
     let after_exit = |id: u64| id != 30;
     assert!(requests.has_room(6, after_exit));
-    requests.record(6, 7, 60, after_exit);
-    assert_eq!((requests.of(3), requests.of(6)), (None, Some((7, 60))));
+    requests.record(6, (7, 1), 60, after_exit);
+    assert_eq!((requests.of(3), requests.of(6)), (None, Some(((7, 1), 60))));
 }

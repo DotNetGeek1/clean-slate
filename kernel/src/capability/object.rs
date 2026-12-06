@@ -2567,28 +2567,39 @@ fn handle_poll(frame: &mut SyscallContext) {
                 }
             } else {
                 if let Some(done) = picked {
-                    crate::service::file_picker::sessions().release(done.ticket.session);
-                    if let Some(file) = done.file {
-                        record_unminted_create(holder, done.ticket, file);
-                    }
+                    unminted_pick(holder, done);
                 }
                 SYSCALL_EINVAL
             };
         }
         Err(error) => {
-            // A refused pick (name taken, not found): the poll freed it, so it may be retried.
-            if let (Some(done), SyscallQueueError::CompletionStatus(_)) = (picked, error) {
-                crate::service::file_picker::sessions().release(done.ticket.session);
-            }
-            // #649: an output buffer too small consumed the completion, as a failed copy does.
-            if let (Some(done), SyscallQueueError::BufferTooSmall) = (picked, error) {
-                crate::service::file_picker::sessions().release(done.ticket.session);
-                if let Some(file) = done.file {
-                    record_unminted_create(holder, done.ticket, file);
-                }
+            if let Some(done) = picked {
+                refused_pick_poll(holder, done, error);
             }
             frame.rax = error.syscall_status();
         }
+    }
+}
+
+/// A done pick a poll consumed with no grant: the session is released, so the picker may submit
+/// again, and a save's served create is recorded as the picker's ([`record_unminted_create`]).
+fn unminted_pick(holder: HolderId, done: DonePick) {
+    crate::service::file_picker::sessions().release(done.ticket.session);
+    if let Some(file) = done.file {
+        record_unminted_create(holder, done.ticket, file);
+    }
+}
+
+/// The poll of `holder`'s pick `done` failed with `error`. A refused pick (name taken, not
+/// found) was freed by the poll, so it may be retried. #649: an output buffer too small consumed
+/// the completion, as a failed copy does.
+fn refused_pick_poll(holder: HolderId, done: DonePick, error: SyscallQueueError) {
+    match error {
+        SyscallQueueError::CompletionStatus(_) => {
+            crate::service::file_picker::sessions().release(done.ticket.session);
+        }
+        SyscallQueueError::BufferTooSmall => unminted_pick(holder, done),
+        _ => {}
     }
 }
 
@@ -6919,6 +6930,88 @@ mod tests {
 
     /// #458: the kernel reads a done pick before the poll frees it: the ticket, and the file
     /// only for a served request whose record is a store file.
+    /// #649: a save pick polled with an output buffer too small is consumed with no grant:
+    /// nothing is minted for the requester, the session is released so the picker may submit
+    /// again, and the create the storage service served is recorded as the picker's.
+    #[test]
+    fn a_pick_polled_with_too_small_a_buffer_mints_nothing_and_releases_its_session() {
+        use clean_slate_native_abi::object::FolderEntryKind;
+        for pid in [PICKER, APP, COMPOSITOR] {
+            if live_generation(pid.0).is_none() {
+                crate::process::register_test_process(pid.0);
+            }
+        }
+        let home = grant_object_capability(
+            PICKER,
+            HOME,
+            Rights::READ.union(Rights::WRITE).union(Rights::DIRECTORY),
+        )
+        .expect("picker's folder")
+        .encode();
+        let live = |who: HolderId| (who, live_generation(who.0).expect("registered"));
+        let session = crate::service::file_picker::sessions().begin(
+            live(APP),
+            live(PICKER),
+            live(COMPOSITOR),
+            PICK_MODE_SAVE,
+            PICK_SERIAL,
+        );
+        let claim = claim_pick(
+            PICKER,
+            OBJECT_OP_CREATE_FILE,
+            HOME,
+            PICK_SERIAL,
+            live_generation,
+        )
+        .expect("the session's pick");
+        assert_eq!(claim.session, session);
+        let request = queue_mut()
+            .submit_native_at(PICKER, OBJECT_OP_CREATE_FILE, HOME, 0, 0, b"note.txt")
+            .unwrap();
+        crate::service::file_picker::sessions().attach(session, request);
+        let mut pick = ticket(home, claim.mode);
+        pick.session = session;
+        queue_mut().set_pick(request, pick);
+        queue_mut().service_next().unwrap();
+        let record = FolderRecord::new(NOTE, 5, 0, FolderEntryKind::File, b"note.txt");
+        queue_mut()
+            .service_complete(request, 0, &record.encode())
+            .unwrap();
+        let done = queue_mut().done_pick(PICKER, request).expect("a done pick");
+        assert_eq!(done.file, Some(NOTE));
+
+        let first = next_audit_sequence();
+        let error = queue_mut()
+            .poll(PICKER, request, &mut [0u8; 8])
+            .expect_err("too small");
+        assert_eq!(error, SyscallQueueError::BufferTooSmall);
+        refused_pick_poll(PICKER, done, error);
+        assert_eq!(
+            queue_mut().poll(PICKER, request, &mut [0u8; FOLDER_RECORD_BYTES]),
+            Err(SyscallQueueError::InvalidRequest),
+            "the poll consumed it"
+        );
+        let open = crate::service::file_picker::sessions()
+            .open()
+            .expect("the session is still open");
+        assert_eq!(
+            open.submitted, None,
+            "released: the picker may submit again"
+        );
+        assert!(!super::super::holder_has_resource_rights(
+            APP,
+            ResourceRef::object(NOTE),
+            Rights::READ
+        ));
+        let records = audit_records_from(first);
+        let creates: std::vec::Vec<_> = records
+            .iter()
+            .filter_map(AccessRecord::from_event)
+            .filter(|access| access.phase == FileAccess::Create.as_u8())
+            .collect();
+        assert_eq!(creates.len(), 1, "{records:?}");
+        assert_eq!((creates[0].actor, creates[0].resource_id), (PICKER, NOTE));
+    }
     #[test]
     fn a_done_pick_names_its_file_only_when_served_with_one() {
         use clean_slate_native_abi::object::FolderEntryKind;

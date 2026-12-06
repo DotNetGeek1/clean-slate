@@ -28,11 +28,11 @@ pub(crate) struct TmpFileState {
     pub path: [u8; 128],
 }
 
-/// #649: a process's `/tmp` request in flight: the file it is for and its request id.
+/// #649: a process's `/tmp` request in flight: the file and op it is for, and its request id.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct TmpRequest {
     pid: u64,
-    object_id: u64,
+    target: (u64, u64),
     request_id: u64,
 }
 
@@ -49,13 +49,13 @@ impl TmpRequests {
         Self([None; OBJECT_REQUEST_SLOTS])
     }
 
-    /// `pid`'s request in flight: the file it is for and its id.
-    pub(crate) fn of(&self, pid: u64) -> Option<(u64, u64)> {
+    /// `pid`'s request in flight: the file and op it is for, and its id.
+    pub(crate) fn of(&self, pid: u64) -> Option<((u64, u64), u64)> {
         self.0
             .iter()
             .flatten()
             .find(|request| request.pid == pid)
-            .map(|request| (request.object_id, request.request_id))
+            .map(|request| (request.target, request.request_id))
     }
 
     /// Whether `pid` could record a request now: it has none, and an entry is free or holds a
@@ -68,12 +68,12 @@ impl TmpRequests {
                 .any(|entry| entry.is_none_or(|request| !queued(request.request_id)))
     }
 
-    /// Records `pid`'s new request `request_id` on `object_id`, in an entry
+    /// Records `pid`'s new request `request_id` for `target` (file, op), in an entry
     /// [`Self::has_room`] found.
     pub(crate) fn record(
         &mut self,
         pid: u64,
-        object_id: u64,
+        target: (u64, u64),
         request_id: u64,
         queued: impl Fn(u64) -> bool,
     ) {
@@ -84,7 +84,7 @@ impl TmpRequests {
         {
             *entry = Some(TmpRequest {
                 pid,
-                object_id,
+                target,
                 request_id,
             });
         }
@@ -385,7 +385,7 @@ pub(crate) fn object_write_sync(
 
 /// #649: `pid`'s request on `object_id`: the one its syscall has in flight, or `op` with
 /// `payload` submitted now and recorded as its own ([`TmpRequests`]). A request left for
-/// another file (a syscall that never came back for it) is polled once and forgotten first, and
+/// another file or op (a syscall that never came back for it) is polled once and forgotten first, and
 /// one the queue no longer holds is forgotten.
 pub(super) fn own_request(
     pid: u64,
@@ -394,15 +394,20 @@ pub(super) fn own_request(
     payload: &[u8],
 ) -> Result<u64, LinuxErrno> {
     let requests = &mut store_mut().requests;
-    if let Some((object, request_id)) = requests.of(pid) {
-        if object == object_id && object_request_is_queued(request_id) {
+    if let Some((target, request_id)) = requests.of(pid) {
+        if target == (object_id, op) && object_request_is_queued(request_id) {
             return Ok(request_id);
         }
-        let _ = object_queue_poll(
+        let polled = object_queue_poll(
             HolderId(pid),
             request_id,
             &mut [0u8; OBJECT_MAX_PAYLOAD_BYTES],
         );
+        if polled == Ok(OBJECT_STATUS_PENDING) {
+            // Still in flight, and holding the process's one slot: kept, and polled again by
+            // the next call, as the slot it holds would refuse a new request anyway.
+            return Err(clean_slate_linux_abi::ENOSPC);
+        }
         requests.forget(pid);
     }
     if !requests.has_room(pid, object_request_is_queued) {
@@ -410,6 +415,6 @@ pub(super) fn own_request(
     }
     let request_id =
         object_queue_submit(HolderId(pid), op, object_id, payload).map_err(queue_err)?;
-    requests.record(pid, object_id, request_id, object_request_is_queued);
+    requests.record(pid, (object_id, op), request_id, object_request_is_queued);
     Ok(request_id)
 }

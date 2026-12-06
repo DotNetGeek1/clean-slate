@@ -385,9 +385,19 @@ impl AuditStore {
         Ok(())
     }
 
-    /// Keeps the full segment as the old one and starts its successor.
+    /// Keeps the full segment as the old one and starts its successor. #649: resumable. A
+    /// rotation a refused request interrupted after the rename (staged or committed) finds the
+    /// full segment's slot no longer named [`AUDIT_LOG_NAME`] and only starts the successor
+    /// again; it never renames another `audit.log`, empty or new, over the full segment.
     fn rotate<S: Syscalls>(&mut self, sys: &mut S) -> Result<(), Error> {
-        self.directory.rename(sys, AUDIT_LOG_NAME, AUDIT_OLD_NAME)?;
+        let renamed = match self.directory.open(sys, AUDIT_LOG_NAME) {
+            Ok(entry) => entry.slot != self.slot,
+            Err(Error::Failed(STATUS_ENOENT)) => true,
+            Err(error) => return Err(error),
+        };
+        if !renamed {
+            self.directory.rename(sys, AUDIT_LOG_NAME, AUDIT_OLD_NAME)?;
+        }
         *self = Self::start_segment(sys, self.directory, self.header.successor())?;
         Ok(())
     }

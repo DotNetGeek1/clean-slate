@@ -160,6 +160,17 @@ impl BusyDrains {
     }
 }
 
+/// #649: how many times the stop's drain is tried while the store's queue is busy, and the wait
+/// before each try after the first. Shutdown is when the queue is busiest, so the last batch
+/// gets half a second of room; the whole wait stays within a quarter of the stop's grace
+/// period, leaving the rest for the drain itself and the ledger's flush.
+pub const AUDIT_STOP_BUSY_TRIES: u32 = 11;
+pub const AUDIT_STOP_BUSY_WAIT_NS: u64 = 50_000_000;
+const _: () = assert!(
+    (AUDIT_STOP_BUSY_TRIES as u64 - 1) * AUDIT_STOP_BUSY_WAIT_NS
+        <= clean_slate_native_abi::service_stop::SERVICE_STOP_GRACE_NS / 4
+);
+
 /// The fields of one [`AuditEvent`] the reader uses. Decoded byte by byte, so an enum byte the
 /// reader does not know stays a number instead of becoming an invalid value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -324,6 +335,13 @@ impl DrainSummary {
 }
 
 pub struct AuditDrain {
+    /// The records the last read handed over, and the cursor after them.
+    batch: [[u8; AUDIT_EVENT_SIZE_BYTES]; AUDIT_DRAIN_MAX_RECORDS],
+    batch_len: usize,
+    batch_cursor: u64,
+    /// #649: the sink could not keep [`Self::batch`]; the next drain persists it before it
+    /// reads the log again, so at most one batch is ever read and not kept.
+    held: bool,
     next_since: u64,
     /// Records and lost runs at or below this sequence were printed by an earlier instance.
     printed_through: u64,
@@ -364,6 +382,10 @@ impl AuditDrain {
     /// Starts at `next_since`, printing nothing about sequences at or below `printed_through`.
     pub const fn resume(next_since: u64, printed_through: u64) -> Self {
         Self {
+            batch: [[0; AUDIT_EVENT_SIZE_BYTES]; AUDIT_DRAIN_MAX_RECORDS],
+            batch_len: 0,
+            batch_cursor: 0,
+            held: false,
             next_since: if next_since == 0 { 1 } else { next_since },
             printed_through,
             lookup: None,
@@ -385,34 +407,43 @@ impl AuditDrain {
         emit: &mut impl FnMut(&str),
     ) -> Result<DrainSummary, DrainError> {
         let mut summary = DrainSummary::default();
-        let mut drained = [[0u8; AUDIT_EVENT_SIZE_BYTES]; AUDIT_DRAIN_MAX_RECORDS];
-        let mut len = 0;
-        let mut cursor = self.next_since;
-        for _ in 0..AUDIT_DRAIN_MAX_READS {
-            let mut buffer = [[0u8; AUDIT_EVENT_SIZE_BYTES]; AUDIT_READ_BATCH];
-            let count = source
-                .read(cursor, &mut buffer)
-                .map_err(DrainError::Read)?
-                .min(AUDIT_READ_BATCH);
-            for raw in &buffer[..count] {
-                cursor = cursor.max(AuditRecord::decode(raw).after());
+        // #649: a batch the sink could not keep is persisted first, and nothing more is read.
+        if !self.held {
+            let mut len = 0;
+            let mut cursor = self.next_since;
+            for _ in 0..AUDIT_DRAIN_MAX_READS {
+                let mut buffer = [[0u8; AUDIT_EVENT_SIZE_BYTES]; AUDIT_READ_BATCH];
+                let count = source
+                    .read(cursor, &mut buffer)
+                    .map_err(DrainError::Read)?
+                    .min(AUDIT_READ_BATCH);
+                for raw in &buffer[..count] {
+                    cursor = cursor.max(AuditRecord::decode(raw).after());
+                }
+                self.batch[len..len + count].copy_from_slice(&buffer[..count]);
+                len += count;
+                if count < AUDIT_READ_BATCH {
+                    break;
+                }
             }
-            drained[len..len + count].copy_from_slice(&buffer[..count]);
-            len += count;
-            if count < AUDIT_READ_BATCH {
-                break;
-            }
+            self.batch_len = len;
+            self.batch_cursor = cursor;
         }
+        let len = self.batch_len;
         if len > 0 {
-            sink.persist(&drained[..len], cursor)
-                .map_err(DrainError::Persist)?;
+            if let Err(error) = sink.persist(&self.batch[..len], self.batch_cursor) {
+                self.held = true;
+                return Err(DrainError::Persist(error));
+            }
         }
+        self.held = false;
         // The sink kept the batch first, so a name an install record in it gave is known here.
         let names = sink.installed_names();
-        for raw in &drained[..len] {
+        for index in 0..len {
+            let raw = self.batch[index];
             self.take(
-                AuditRecord::decode(raw),
-                decode_access(raw).or_else(|| decode_file_refusal(raw)),
+                AuditRecord::decode(&raw),
+                decode_access(&raw).or_else(|| decode_file_refusal(&raw)),
                 names,
                 &mut summary,
                 emit,
@@ -421,6 +452,29 @@ impl AuditDrain {
         self.flush_lookup(&mut summary, emit);
         summary.through = self.next_since - 1;
         Ok(summary)
+    }
+
+    /// #649: the stop's last [`Self::drain`], tried again while the store's queue is busy (the
+    /// sink fails `WouldBlock`), `wait` between tries, at most [`AUDIT_STOP_BUSY_TRIES`] times.
+    pub fn drain_at_stop(
+        &mut self,
+        source: &mut impl AuditLogSource,
+        sink: &mut impl AuditSink,
+        emit: &mut impl FnMut(&str),
+        wait: &mut impl FnMut(),
+    ) -> Result<DrainSummary, DrainError> {
+        let mut tries = 1;
+        loop {
+            match self.drain(source, sink, emit) {
+                Err(DrainError::Persist(clean_slate_runtime::Error::WouldBlock))
+                    if tries < AUDIT_STOP_BUSY_TRIES =>
+                {
+                    wait();
+                    tries += 1;
+                }
+                drained => return drained,
+            }
+        }
     }
 
     fn take(
