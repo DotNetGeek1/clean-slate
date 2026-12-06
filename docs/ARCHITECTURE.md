@@ -583,6 +583,27 @@ The capability table already refused bits 48..64, so its handles did not change.
 - Resource ownership (e.g. which process created an object) is distinct from capability ownership (who holds delegable rights).
 - Boot-local authority: root grants originate from the kernel bootstrap path (`HolderId::KERNEL` / trusted grant syscalls), not from userspace self-assertion.
 
+### Rights bits (#629)
+
+`Rights` is a 32-bit word (`capability/src/rights.rs`). Bits 0 to 30 are named; bit 31 is reserved for a future widening and is not spent (`from_bits` rejects it). No class's valid mask has more than 8 bits, so a class can reuse a bit it does not otherwise use. Authorisation compares the resource, class included, before any right, so a reused bit never crosses classes. The reuses are listed in `Rights::CLASS_ALIASES`, and the `capability/src/tests.rs` tests hold every reuse to a row.
+
+| Bit | Generic name | Per-class reuses |
+|---|---|---|
+| 0 | `READ` | Console: the serial device's input (reserved), root-only |
+| 1 | `WRITE` | Console: write the serial device, root-only. Graphics: `GFX_SETTINGS`, root-only, prints `write`. Launcher: `LAUNCH_START`, may be delegated. Ledger: `LEDGER_CLEAR`, root-only (the class has no `DELEGATE`) |
+| 2 | `INSPECT` | Display: query the mode and status. Input: query the devices. Each query also accepts the class's `DISPLAY_PRESENT` or `INPUT_CONSUME` |
+| 3 | `DELEGATE` | none; read by generic delegation code for every class that has it |
+| 4 | `REVOKE` | none; means the same on every class that has it |
+| 5 | `OBSERVE` | SystemObserve: see every process, root-only |
+| 6, 7 | `SIGNAL`, `TERMINATE` | none |
+| 8 | `AUDIT_READ` | Ledger: serve the ledger port, root-only |
+| 9 to 30 | class-specific (`NET_*`, `GFX_*`, `DISPLAY_PRESENT`, `INPUT_CONSUME`, `CONSOLE_*`, `LAUNCH_*`, `DIRECTORY`, `POWER_CONTROL`, `LEDGER_READ`) | none |
+| 31 | reserved | |
+
+Only `LAUNCH_START`, `LEDGER_CLEAR` and `GFX_SETTINGS` have alias constants. The Console, Display, Input, SystemObserve and Ledger-serve reuses have none and print their generic names; whether they get aliases is open (#629).
+
+The rule for a new right: it reuses a bit not in its class's `valid_for` before it takes a new one. It must not reuse `DELEGATE` or `REVOKE`, which mean the same on every class. Every reused bit gets a `pub const CLASS_RIGHT = Self::BIT` alias and a row in `CLASS_ALIASES`, and is tested only by code that has matched the resource class (or a port's server, whose stamped rights are the port's class). Bit 31 is reserved and is not spent.
+
 ### Revocation model (M6.6 implements the graph)
 
 - **Revoking a capability** revokes its entire **delegation subtree**: every descendant linked via `Provenance.parent` chains is revoked. Siblings and ancestors are unaffected.
