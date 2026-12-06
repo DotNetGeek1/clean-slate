@@ -3,10 +3,16 @@
 #
 # Append-only. A change that moves the image by more than one page adds an entry, newest last,
 # with the measured pages, what changed, why it was needed, and the issue or PR. Earlier entries
-# are never edited. `cargo xtask image-report --base origin/main` (PR CI) fails when the newest
-# entry is more than one page from the built image, when an entry lacks a field, when the newest
-# reason repeats the previous one, or when the entries main has were changed. It cannot judge a
+# are never edited. PR CI fetches main and runs `cargo xtask image-report --base FETCH_HEAD`
+# (locally: `--base origin/main` after a fetch). It fails when the newest entry is more than one
+# page from the built image, when an entry lacks a field, when the newest reason repeats the
+# previous one (ignoring case, spacing and trailing punctuation), when the entries main has were
+# changed, when the cap changed without a new entry, when the cap margin or the design budget
+# rose, or when this file is missing although main defines the design budget. It cannot judge a
 # reason: reviewers read it (docs/DEVELOPMENT.md, "Storage image size").
+#
+# The #509 and #540 entries are reconstructed from the old comments next to the cap and the git
+# history, not re-measured; from #660 on, each entry is a measurement.
 #
 # The enforced cap, the design budget and the ceiling are in kernel/src/service/spawn.rs, next
 # to STORAGE_SERVICE_MAX_CODE_PAGES; docs/SLATEFS-CORE.md section 9 explains them.
