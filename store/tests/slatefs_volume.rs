@@ -398,7 +398,9 @@ fn a_torn_first_format_is_refused_and_never_reinitialised_by_mount() {
                 let rebooted = device.rebooted(&plan);
                 match mount(&rebooted) {
                     Ok(mut volume) => {
-                        assert_eq!(volume.generation(), 1);
+                        // Established at 1 (a read-write mount may then restore
+                        // redundancy with empty generations).
+                        assert_eq!(volume.mount_report().generation, 1);
                         check_scrub(&mut volume).unwrap();
                     }
                     Err(error) => {
@@ -562,6 +564,13 @@ fn the_generation_increment_is_checked() {
     write_both_copies(&mut device, &disk, 1, &last.encode().unwrap());
     let mut volume = mount(&device).unwrap();
     assert_eq!(volume.generation(), u64::MAX);
+    // The mount could not restore redundancy (slot 0 holds generation 0, not MAX - 1): the
+    // empty generation it would publish is refused by the same checked increment, before
+    // any write, so it is mounted degraded and says why.
+    assert_eq!(
+        volume.redundancy_restore_error(),
+        Some(SlateError::Geometry(GeometryError::AddressOverflow))
+    );
     let before = device.log().len();
     let mut model = Model::genesis();
     let result = run_step(
@@ -747,7 +756,7 @@ fn a_damaged_older_selector_is_reported_and_loses_nothing() {
     older[300] ^= 4;
     write_sector(&mut device, lba, &older);
     let mut volume = mount(&device).unwrap();
-    assert_eq!(volume.generation(), 4);
+    assert_eq!(volume.mount_report().generation, 4);
     let report = *volume.mount_report();
     assert!(!report.is_fully_redundant());
     assert_eq!(report.degraded_copies().collect::<Vec<_>>(), [(1, 0)]);
@@ -762,7 +771,7 @@ fn a_malformed_older_selector_does_not_stop_the_newest() {
     let (mut device, model) = worked(&disk);
     malform(&mut device, &disk, 1, 0, 52, &[7]);
     let mut volume = mount(&device).unwrap();
-    assert_eq!(volume.generation(), 4);
+    assert_eq!(volume.mount_report().generation, 4);
     assert_eq!(
         volume.mount_report().copies[1][0],
         CopyFinding::Ignored { generation: 3 }
@@ -840,7 +849,11 @@ fn an_intact_but_malformed_newest_selector_refuses_the_mount() {
             SlateError::Corrupt(Corruption::UnsupportedVersion(_)) => {
                 assert_eq!(mount(&device).map(|_| ()), Err(expected));
             }
-            _ => assert_eq!(mount(&device).unwrap().generation(), 4, "offset {offset}"),
+            _ => assert_eq!(
+                mount(&device).unwrap().mount_report().generation,
+                4,
+                "offset {offset}"
+            ),
         }
     }
 }
@@ -1016,7 +1029,10 @@ fn mount_refuses_unknown_incompatible_features_only_on_the_newest_selector() {
     let mut older = read_sector(&mut device, lba, &disk);
     flag(&mut older);
     write_sector(&mut device, lba, &older);
-    assert_eq!(mount(&device).unwrap().generation(), 4);
+    // Read-only: a read-write mount would restore redundancy and rewrite that copy.
+    let viewed = Volume::mount(device.clone(), MountOptions { read_only: true }).unwrap();
+    assert_eq!(viewed.generation(), 4);
+    drop(viewed);
     let mut both = FaultDevice::from_image(disk.geometry(), &device.durable_image());
     let lba = copy_lba(&disk, 1, 1);
     let mut older = read_sector(&mut both, lba, &disk);

@@ -35,15 +35,22 @@
 //!    and no page of R(N) (pages N − 1 reaches and N does not), so no page either slot's
 //!    selector names is overwritten;
 //! 2. flush, so the pages are durable before any selector names them;
-//! 3. write the first copy of the selector of generation N + 1 (all four roots, parent N)
-//!    into slot (N + 1) mod 2, the slot of N − 1; flush;
-//! 4. write the second copy; flush; the commit is acknowledged (the call returns `Ok`).
+//! 3. publish the selector of generation N + 1 (all four roots, parent N) into slot
+//!    (N + 1) mod 2, the slot of N − 1, one copy at a time, driven by what the device holds
+//!    (`Volume::publish_selector`): before each write read both copies of the slot; write a
+//!    copy that does not yet hold N + 1, one with no valid selector first, never the
+//!    slot's only valid copy; flush; repeat until both copies hold N + 1;
+//! 4. the commit is acknowledged (the call returns `Ok`).
 //!
-//! Three flushes: at most one selector write is ever unflushed, so one power loss damages
-//! at most one copy of the slot being published, however many sectors it tears. The copy
-//! written first is one that holds no valid selector, if the slot has one (destroyed
-//! earlier); otherwise copy 0. While the first write is unflushed, the slot's other, still
-//! valid copy keeps it established.
+//! A clean publication is three flushes in all (pages, first copy, second copy), two
+//! selector writes and six selector sector reads. At most one selector write is ever
+//! unflushed, so one power loss damages at most one copy of the slot being published,
+//! however many sectors it tears, and the slot's other copy stays valid; this holds also
+//! when a copy was destroyed after mount, which no in-memory report would know. A copy
+//! found damaged after its own flush (corrupted before acknowledgement) is rewritten before
+//! the other copy is touched. The loop is bounded ([`MAX_SELECTOR_WRITES`]); a device that
+//! does not keep what it acknowledges past that leaves the writer poisoned and the commit
+//! unacknowledged ([`SlateError::PublicationIncomplete`]).
 //!
 //! The generation increment is checked. A transaction with no pending work (no root
 //! changed and no page taken or released) publishes nothing ([`Committed::Unchanged`]),
@@ -83,9 +90,13 @@
 //! first flushes, and then completes the publication: it writes the missing copy and
 //! flushes before it returns, because until then losing that one copy would let a later
 //! mount land on the older generation, behind one this mount served. A crash during that
-//! write leaves the same state, and the next read-write mount repeats it. Apart from
-//! that, mount writes nothing; a damaged copy is not rewritten in place: redundancy comes
-//! back by publishing ([`Volume::restore_redundancy`]).
+//! write leaves the same state, and the next read-write mount repeats it. A read-write mount
+//! then restores full redundancy before it returns, by publishing one or two empty
+//! generations through the same loop (a damaged copy is never rewritten in place with the
+//! same generation), so degraded redundancy does not persist until someone asks. If that is
+//! refused before anything is written (no space), the volume is mounted at its
+//! established generation, degraded, and says why ([`Volume::redundancy_restore_error`]);
+//! an error once writes started fails the mount and hands the device back.
 //!
 //! **Read-only mounts** (an unknown read-only-compatible feature, a read-only device, or
 //! [`MountOptions::read_only`]) never write or flush, and so never complete an interrupted
@@ -103,8 +114,9 @@
 //! layer's feature, not this one.
 //!
 //! **For the storage service (#550).** The mount report ([`Volume::mount_report`]) must be
-//! surfaced: degraded redundancy calls for [`Volume::restore_redundancy`] (one or two empty
-//! generations), and [`SlateError::LatestStateNotEstablished`] means the volume refuses
+//! surfaced: a read-write mount restores redundancy itself, and when it could not
+//! ([`Volume::redundancy_restore_error`]) the service should say so and retry
+//! [`Volume::restore_redundancy`] once space is freed; and [`SlateError::LatestStateNotEstablished`] means the volume refuses
 //! normal mount and must be offered to the person for administrative recovery, never
 //! mounted older. Call [`Volume::reopen`] (or mount a device again) only once every request
 //! given to the device has reached a terminal completion or the device was reset: with the
@@ -147,6 +159,10 @@ pub const VOLUME_RECORD_KEY: [u8; 1] = [VOLUME_RECORD_TAG];
 /// high-waters and boot epoch (u64 each), change-feed oldest generation u64 and ordinal u32,
 /// current key epoch u32, Unicode version u32.
 pub const VOLUME_RECORD_BYTES: usize = 1 + 8 * 4 + 8 + 4 + 4 + 4;
+/// The most selector writes one publication makes before it gives up (see
+/// `Volume::publish_selector`): two, plus one rewrite of each copy found damaged after its
+/// flush.
+pub const MAX_SELECTOR_WRITES: u32 = 4;
 /// Where genesis puts the empty dataset-directory root: the first page after the four
 /// selector copies.
 pub const GENESIS_DIRECTORY_ROOT_PAGE: u64 = SELECTOR_PAGES;
@@ -530,6 +546,10 @@ pub struct Volume<D> {
     poisoned: bool,
     /// What mount found in the selector copies.
     found: SelectorReport,
+    /// Why a read-write mount could not restore full redundancy, if it could not.
+    restore_error: Option<SlateError>,
+    /// Selector writes of the publication in progress (see [`MAX_SELECTOR_WRITES`]).
+    selector_writes: u32,
     /// The selector copies now (updated by a completed publication and each commit).
     report: SelectorReport,
     faults: VolumeFaults,
@@ -563,6 +583,22 @@ impl<D> fmt::Debug for MountError<D> {
 
 /// Reads and decodes the four selector copies, `[slot][copy]`. A read error fails.
 fn read_copies<D: BlockDevice>(device: &mut D) -> Result<[[SelectorCopy; 2]; 2], SlateError> {
+    let results = read_copy_results(device)?;
+    let mut copies = [[SelectorCopy::Damaged; 2]; 2];
+    for (slot, pair) in results.iter().enumerate() {
+        for (copy, result) in pair.iter().enumerate() {
+            copies[slot][copy] = (*result)?;
+        }
+    }
+    Ok(copies)
+}
+
+/// Reads and decodes each of the four copies on its own, `[slot][copy]`: a copy that
+/// cannot be read, or holds a selector of an unknown format version, is that copy's error
+/// and does not stop the others.
+fn read_copy_results<D: BlockDevice>(
+    device: &mut D,
+) -> Result<[[Result<SelectorCopy, SlateError>; 2]; 2], SlateError> {
     let device_geometry = device.geometry();
     let sector_size = device_geometry.logical_block_size();
     if sector_size != 512 && sector_size != 4096 {
@@ -571,7 +607,7 @@ fn read_copies<D: BlockDevice>(device: &mut D) -> Result<[[SelectorCopy; 2]; 2],
     let sector_bytes = usize::try_from(sector_size).map_err(|_| GeometryError::AddressOverflow)?;
     let sectors_per_page = u64::from(4096 / sector_size);
     let mut sector = vec![0u8; sector_bytes];
-    let mut copies = [[SelectorCopy::Damaged; 2]; 2];
+    let mut copies = [[Ok(SelectorCopy::Damaged); 2]; 2];
     for (slot, pair) in (0u8..).zip(copies.iter_mut()) {
         for (copy, found) in (0u8..).zip(pair.iter_mut()) {
             let lba = selector_page(u64::from(slot), u64::from(copy))
@@ -580,9 +616,11 @@ fn read_copies<D: BlockDevice>(device: &mut D) -> Result<[[SelectorCopy; 2]; 2],
             if lba >= device_geometry.block_count() {
                 return Err(GeometryError::VolumeExceedsDevice.into());
             }
-            // A read error is not a damaged copy: it fails the mount.
-            device.read_blocks(lba, 1, &mut sector)?;
-            *found = SelectorCopy::decode(&sector, slot, copy)?;
+            // A read error is not a damaged copy: it fails a mount.
+            *found = device
+                .read_blocks(lba, 1, &mut sector)
+                .map_err(SlateError::from)
+                .and_then(|()| SelectorCopy::decode(&sector, slot, copy));
         }
     }
     Ok(copies)
@@ -696,11 +734,19 @@ impl<D: BlockDevice> Volume<D> {
             options,
             poisoned: false,
             found: report,
+            restore_error: None,
+            selector_writes: 0,
             report,
             faults,
         };
-        if mode == MountMode::ReadWrite && report.interrupted_publication() {
-            if let Err(error) = volume.complete_publication() {
+        if mode == MountMode::ReadWrite {
+            let restored = if report.interrupted_publication() {
+                volume.complete_publication()
+            } else {
+                Ok(())
+            }
+            .and_then(|()| volume.restore_at_mount());
+            if let Err(error) = restored {
                 return Err(MountError {
                     error,
                     device: volume.io.into_inner(),
@@ -708,6 +754,26 @@ impl<D: BlockDevice> Volume<D> {
             }
         }
         Ok(volume)
+    }
+
+    /// A read-write mount does not leave redundancy degraded until someone asks: it
+    /// publishes the empty generations [`Volume::restore_redundancy`] would. If that is
+    /// refused before anything is written (no space for the empty commit, the generation
+    /// increment exhausted), the volume is still mounted at its established generation,
+    /// degraded, with the reason in [`Volume::redundancy_restore_error`]: nothing changed on
+    /// disk, and refusing the mount would turn a volume the fault model still protects into
+    /// one that needs administrative recovery. Any error once writes started (or a failed
+    /// planner self-check) fails the mount and hands the device back, never a
+    /// half-published volume; the next mount starts again from the disk.
+    fn restore_at_mount(&mut self) -> Result<(), SlateError> {
+        match self.restore_redundancy() {
+            Ok(_) => Ok(()),
+            Err(error) if !self.poisoned => {
+                self.restore_error = Some(error);
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Completes an interrupted publication found by a read-write mount: the mounted
@@ -718,16 +784,13 @@ impl<D: BlockDevice> Volume<D> {
     /// again (the write is the only one unflushed), and the next read-write mount repeats
     /// it.
     fn complete_publication(&mut self) -> Result<(), SlateError> {
-        let slot = self.selector.slot();
-        let current = usize::from(slot);
-        for (copy, finding) in (0u8..).zip(self.report.copies[current]) {
-            if matches!(finding, CopyFinding::Stale { .. }) {
-                let sector = self.selector.encode_copy(copy)?;
-                self.io.write_selector(slot, copy, &sector)?;
-                self.io.flush()?;
-                self.report.copies[current][usize::from(copy)] = CopyFinding::Current;
-            }
-        }
+        let selector = self.selector;
+        self.selector_writes = 0;
+        self.poisoned = true;
+        self.publish_selector(&selector)?;
+        self.poisoned = false;
+        let current = usize::from(selector.slot());
+        self.report.copies[current] = [CopyFinding::Current; 2];
         Ok(())
     }
 
@@ -751,10 +814,20 @@ impl<D: BlockDevice> Volume<D> {
         &self.found
     }
 
-    /// The four selector copies as they are now: the mount's findings, after any
-    /// completed publication and every commit since.
+    /// The four selector copies as this volume believes them now: the mount's findings,
+    /// updated by its own writes (a completed publication, every commit since). It is an
+    /// in-memory model: damage to a copy after mount does not show here. Publication does
+    /// not rely on it: it reads both copies of the slot from the device before every
+    /// selector write.
     pub const fn selector_report(&self) -> &SelectorReport {
         &self.report
+    }
+
+    /// Why this read-write mount could not restore full redundancy (it was refused before
+    /// writing anything, for want of space), or `None`. The volume is then mounted at its
+    /// established generation with a degraded [`Volume::selector_report`].
+    pub const fn redundancy_restore_error(&self) -> Option<SlateError> {
+        self.restore_error
     }
 
     /// Publishes empty generations until the selector copies are fully redundant again
@@ -967,31 +1040,19 @@ impl<D: BlockDevice> Volume<D> {
             deferred_free_head: plan.summary.state.deferred_head(),
             ..base
         };
-        let slot = next.slot();
-        let (first, second) = self.publication_order(slot);
-        let first_sector = next.encode_copy(first)?;
-        let second_sector = next.encode_copy(second)?;
+        // Both copies are encoded before the first write.
+        next.encode_copy(0)?;
+        next.encode_copy(1)?;
 
-        // The writes start: any error from here on poisons the writer. Three flushes: the
-        // pages, then one selector copy, then the other, so at most one selector write is
-        // ever unflushed and one power loss damages at most one copy of the slot being
-        // published, however many sectors it tears.
+        // The writes start: any error from here on poisons the writer. The pages, a flush,
+        // then the selector copies one at a time, each flushed ([`Volume::publish_selector`]).
         self.poisoned = true;
+        self.selector_writes = 0;
         let summary = plan.publish(&mut self.io)?;
-        let faults = self.faults;
-        if !faults.omit_first_flush {
+        if !self.faults.omit_first_flush {
             self.io.flush()?;
         }
-        self.io.write_selector(slot, first, &first_sector)?;
-        if !faults.both_copies_one_flush {
-            self.io.flush()?;
-        }
-        if !faults.single_copy {
-            self.io.write_selector(slot, second, &second_sector)?;
-            self.io.flush()?;
-        } else if faults.both_copies_one_flush {
-            self.io.flush()?;
-        }
+        self.publish_selector(&next)?;
         self.poisoned = false;
 
         self.selector = next;
@@ -1004,16 +1065,84 @@ impl<D: BlockDevice> Volume<D> {
         })
     }
 
-    /// The order publication writes the two copies of `slot`: a copy that holds no valid
-    /// selector (destroyed earlier) first, so that while the first write is unflushed the
-    /// slot's surviving valid copy keeps it established; copy 0 first otherwise.
-    fn publication_order(&self, slot: u8) -> (u8, u8) {
-        let copies = self.report.copies[usize::from(slot)];
-        if copies[0].is_valid() && !copies[1].is_valid() {
-            (1, 0)
-        } else {
-            (0, 1)
+    /// Reads and decodes both copies of selector slot `slot` from the device.
+    fn read_slot(&mut self, slot: u8) -> Result<[SelectorCopy; 2], SlateError> {
+        let len = usize::try_from(self.io.geometry().sector_size())
+            .map_err(|_| GeometryError::AddressOverflow)?;
+        let mut sector = vec![0u8; len];
+        let mut copies = [SelectorCopy::Damaged; 2];
+        for (copy, found) in (0u8..).zip(copies.iter_mut()) {
+            self.io.read_selector(slot, copy, &mut sector)?;
+            *found = SelectorCopy::decode(&sector, slot, copy)?;
         }
+        Ok(copies)
+    }
+
+    /// Makes both copies of `next`'s slot hold `next`, one durable write at a time, driven
+    /// by what the device holds rather than by any report: before each write it reads both
+    /// copies; it never writes over the slot's only valid copy while the other copy does
+    /// not yet hold a valid selector; it writes next a copy that does not hold `next`,
+    /// preferring one that holds no valid selector (copy 0 when both are equally good), and
+    /// flushes. So at most one selector write is ever unflushed, and a power loss, however
+    /// many sectors it tears, can damage at most the copy being written while the slot's
+    /// other copy stays valid. A copy that was written and flushed but is found damaged
+    /// before the other is written (corrupted after its flush) is rewritten first, before
+    /// the copy still holding the older valid selector is touched.
+    ///
+    /// Bound: [`MAX_SELECTOR_WRITES`] writes. On an honest device each write and flush makes
+    /// one more copy hold `next`, so a clean publication takes two writes, three reads of
+    /// the slot (six sector reads) and two flushes; each copy found damaged after its flush
+    /// costs one more write. Past the bound the device is not keeping what it acknowledges:
+    /// the writer stays poisoned and the commit is never acknowledged
+    /// ([`SlateError::PublicationIncomplete`]).
+    fn publish_selector(&mut self, next: &Selector) -> Result<(), SlateError> {
+        let slot = next.slot();
+        if self.faults.both_copies_one_flush || self.faults.single_copy {
+            return self.publish_selector_with_fault(next);
+        }
+        for _ in 0..=MAX_SELECTOR_WRITES {
+            let copies = self.read_slot(slot)?;
+            let holds =
+                |copy: &SelectorCopy| matches!(copy, SelectorCopy::Valid(found) if found == next);
+            let valid = |copy: &SelectorCopy| matches!(copy, SelectorCopy::Valid(_));
+            let pending: Vec<usize> = (0..2).filter(|copy| !holds(&copies[*copy])).collect();
+            let Some(first) = pending.first().copied() else {
+                return Ok(());
+            };
+            let target = pending
+                .iter()
+                .copied()
+                .find(|copy| !valid(&copies[*copy]))
+                .unwrap_or(first);
+            // Never the slot's only valid copy while the other holds no valid selector.
+            let other = 1 - target;
+            if valid(&copies[target]) && !valid(&copies[other]) {
+                return Err(SlateError::InternalInvariant);
+            }
+            let copy = u8::try_from(target).map_err(|_| GeometryError::InvalidCopy(u8::MAX))?;
+            self.selector_writes = self.selector_writes.saturating_add(1);
+            if self.selector_writes > MAX_SELECTOR_WRITES {
+                return Err(SlateError::PublicationIncomplete);
+            }
+            self.io
+                .write_selector(slot, copy, &next.encode_copy(copy)?)?;
+            self.io.flush()?;
+        }
+        Err(SlateError::PublicationIncomplete)
+    }
+
+    /// The negative controls' broken publications (tests only): both copies before one
+    /// flush, or one copy only.
+    fn publish_selector_with_fault(&mut self, next: &Selector) -> Result<(), SlateError> {
+        let slot = next.slot();
+        self.io.write_selector(slot, 0, &next.encode_copy(0)?)?;
+        if !self.faults.both_copies_one_flush {
+            return self.io.flush();
+        }
+        if !self.faults.single_copy {
+            self.io.write_selector(slot, 1, &next.encode_copy(1)?)?;
+        }
+        self.io.flush()
     }
 }
 
@@ -1042,40 +1171,67 @@ pub struct RecoveryReport {
     /// Why normal mount refuses this volume, or `None` if it would mount it (and then the
     /// generation it would mount is the one opened here).
     pub normal_mount: Option<SlateError>,
-    /// The generation each copy claims, `[slot][copy]`: `None` for a damaged copy.
+    /// The generation each copy claims, `[slot][copy]`: `None` for a damaged copy or one
+    /// in `unreadable`.
     pub claimed: [[Option<u64>; 2]; 2],
+    /// Copies that could not be read or decoded at all (a read error, an unknown format
+    /// version), `(slot, copy, why)`; the other copies are still inspected.
+    pub unreadable: Vec<(usize, usize, SlateError)>,
     /// Generations newer than the one opened that were seen in a valid copy and could not
     /// be opened, newest first, with the reason.
     pub skipped: Vec<(u64, SlateError)>,
+    /// Valid copies, `(slot, copy)`, that disagree with the opened selector on the volume
+    /// UUID, sector size or page count.
+    pub disagreeing: Vec<(usize, usize)>,
     /// The generation opened.
     pub generation: u64,
+    /// What is opened may be older than the last acknowledged generation: normal mount
+    /// refuses this volume, or some copy claims a newer generation than the one opened.
+    /// Salvage from it must not be taken for the current state.
+    pub may_be_older_than_acknowledged: bool,
 }
 
 impl<D: BlockDevice> RecoveryInspection<D> {
     /// Opens `device` for administrative inspection (see the type notes). On failure the
     /// device comes back with the last reason no generation could be opened.
     pub fn open_for_recovery(mut device: D) -> Result<Self, MountError<D>> {
-        let copies = match read_copies(&mut device) {
-            Ok(copies) => copies,
+        let results = match read_copy_results(&mut device) {
+            Ok(results) => results,
             Err(error) => return Err(MountError { error, device }),
         };
-        let normal_mount = establish(&copies).err();
+        let mut copies = [[SelectorCopy::Damaged; 2]; 2];
+        let mut unreadable = Vec::new();
         let mut claimed = [[None; 2]; 2];
+        let mut valid: Vec<(usize, usize, Selector)> = Vec::new();
         let mut candidates: Vec<Selector> = Vec::new();
-        for (slot, pair) in copies.iter().enumerate() {
-            for (copy, found) in pair.iter().enumerate() {
+        for (slot, pair) in results.iter().enumerate() {
+            for (copy, result) in pair.iter().enumerate() {
+                let found = match result {
+                    Ok(found) => *found,
+                    Err(error) => {
+                        unreadable.push((slot, copy, *error));
+                        continue;
+                    }
+                };
+                copies[slot][copy] = found;
                 claimed[slot][copy] = match found {
                     SelectorCopy::Valid(selector) => {
-                        if !candidates.contains(selector) {
-                            candidates.push(*selector);
+                        if !candidates.contains(&selector) {
+                            candidates.push(selector);
                         }
+                        valid.push((slot, copy, selector));
                         Some(selector.generation)
                     }
-                    SelectorCopy::Refused { generation, .. } => Some(*generation),
+                    SelectorCopy::Refused { generation, .. } => Some(generation),
                     SelectorCopy::Damaged => None,
                 };
             }
         }
+        let normal_mount = match unreadable.first() {
+            Some((_, _, error)) => Some(*error),
+            None => establish(&copies).err(),
+        };
+        let newest_claimed = claimed.iter().flatten().flatten().copied().max();
         candidates.sort_by(|a, b| b.generation.cmp(&a.generation));
         let mut skipped = Vec::new();
         let mut last = SlateError::Corrupt(Corruption::NoValidSelector);
@@ -1106,6 +1262,18 @@ impl<D: BlockDevice> RecoveryInspection<D> {
                         generation: selector.generation,
                         copies: [[CopyFinding::Damaged; 2]; 2],
                     };
+                    let disagreeing = valid
+                        .iter()
+                        .filter(|(_, _, other)| {
+                            other.volume_uuid != selector.volume_uuid
+                                || other.sector_size != selector.sector_size
+                                || other.page_count != selector.page_count
+                        })
+                        .map(|(slot, copy, _)| (*slot, *copy))
+                        .collect();
+                    let may_be_older_than_acknowledged = normal_mount.is_some()
+                        || newest_claimed.is_some_and(|newest| newest > selector.generation)
+                        || !unreadable.is_empty();
                     return Ok(Self {
                         volume: Volume {
                             io,
@@ -1116,14 +1284,19 @@ impl<D: BlockDevice> RecoveryInspection<D> {
                             options: MountOptions { read_only: true },
                             poisoned: false,
                             found: report,
+                            restore_error: None,
+                            selector_writes: 0,
                             report,
                             faults: no_faults(),
                         },
                         report: RecoveryReport {
                             normal_mount,
                             claimed,
+                            unreadable,
                             skipped,
+                            disagreeing,
                             generation: selector.generation,
+                            may_be_older_than_acknowledged,
                         },
                     });
                 }

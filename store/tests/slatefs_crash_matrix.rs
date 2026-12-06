@@ -45,7 +45,7 @@ use clean_slate_block::fault_device::{
     FailedWrite, FailureRecord, FaultConfig, FaultDevice, OpKind, OpRef, Patch, PowerLoss,
     SplitMix64 as Rng,
 };
-use clean_slate_block::{BlockIoError, BlockTransportError};
+use clean_slate_block::{BlockDevice, BlockIoError, BlockTransportError};
 use clean_slate_store::slatefs::{
     crc32c, Committed, Corruption, MountOptions, PlannerFault, RecoveryInspection, Selector,
     SlateError, Volume, VolumeFaults, SELECTOR_CRC_OFFSET,
@@ -110,6 +110,8 @@ struct Matrix {
     /// Crash points start at the first operation of this step (format and the steps
     /// before it run uncrashed).
     crash_from_step: Option<usize>,
+    /// Random subsets of torn writes per crash point in the multi-tear mode, besides all.
+    tear_samples: usize,
 }
 
 impl Matrix {
@@ -122,6 +124,7 @@ impl Matrix {
             seeds,
             faults: VolumeFaults::default(),
             crash_from_step: None,
+            tear_samples: MULTI_TEAR_SAMPLES,
         }
     }
 
@@ -286,7 +289,9 @@ fn run_workload(
                 volume = volume
                     .reopen()
                     .map_err(|e| format!("reopen after {error:?}: {e:?}"))?;
-                let found = volume.generation();
+                // The generation established on disk; a read-write mount may then have
+                // published empty generations to restore redundancy.
+                let found = volume.mount_report().generation;
                 let expected = if found == base {
                     &model
                 } else if found == base + 1 {
@@ -306,6 +311,11 @@ fn run_workload(
                     index += 1;
                 } else {
                     run.models.remove(&(base + 1));
+                }
+                let now = volume.generation();
+                for restored in found + 1..=now {
+                    run.models.insert(restored, model.clone());
+                    run.acked = Some(restored);
                 }
                 // The failed step runs again if it did not land.
                 continue;
@@ -400,8 +410,17 @@ fn check(
         }
         Err(error) => return Err(format!("refused: {error:?}")),
     };
-    let generation = volume.generation();
+    // The generation established on disk: the no-rollback rule applies to it. A read-write
+    // mount may then publish empty generations to restore redundancy, which change nothing.
+    let generation = volume.mount_report().generation;
     let outcome = no_rollback(run, generation)?;
+    if volume.generation() > generation + 2 || !volume.selector_report().is_fully_redundant() {
+        return Err(format!(
+            "degraded: mounted {generation}, left at {} {:?}",
+            volume.generation(),
+            volume.redundancy_restore_error()
+        ));
+    }
     match matrix.mode {
         Mode::FlipNewestRoot | Mode::MalformedNewest if outcome != Outcome::InFlight => {
             return Err(format!(
@@ -517,14 +536,15 @@ fn crash_during_recovery(
     let mut volume =
         Volume::mount_with_faults(device.clone(), MountOptions::default(), matrix.faults)
             .map_err(|e| format!("refused: remount for recovery: {:?}", e.error))?;
+    // The read-write mount restores redundancy itself; nothing is left to restore.
     let restored = volume
         .restore_redundancy()
         .map_err(|e| format!("refused: restoring redundancy: {e:?}"))?;
-    if !volume.selector_report().is_fully_redundant() {
-        return Err("degraded: redundancy not restored".into());
+    if restored != 0 || !volume.selector_report().is_fully_redundant() {
+        return Err("degraded: the mount did not restore redundancy".into());
     }
     let last = volume.generation();
-    if last != mounted + u64::from(restored) {
+    if last > mounted + 2 {
         return Err(format!("generation: restored to {last} from {mounted}"));
     }
     drop(volume);
@@ -557,7 +577,7 @@ fn crash_during_recovery(
                 Volume::mount_with_faults(after, MountOptions::default(), matrix.faults).map_err(
                     |e| format!("refused: crash at op {crash} of recovery: {:?}", e.error),
                 )?;
-            let generation = volume.generation();
+            let generation = volume.mount_report().generation;
             if generation < mounted || generation > last {
                 return Err(format!(
                     "generation: crash at op {crash} of recovery mounted {generation}, \
@@ -668,7 +688,7 @@ fn crash_plans(matrix: &Matrix, run: &Run, rng: &mut Rng) -> Vec<Vec<CrashStep>>
         }
         Mode::MultiTear => {
             let mut plans = vec![Vec::new()];
-            plans.extend(multi_tear_plans(&pending, MULTI_TEAR_SAMPLES, rng));
+            plans.extend(multi_tear_plans(&pending, matrix.tear_samples, rng));
             plans
         }
         Mode::DamageOneCopy
@@ -1109,13 +1129,20 @@ fn failed_io_at_every_operation_poisons_and_reopens_to_a_known_outcome() {
 /// One copy of the newest acknowledged slot flipped, zeroed or with its magic destroyed:
 /// the volume mounts that generation from the mirror, reports degraded redundancy, and the
 /// commits that restore it survive a crash at every boundary.
+fn one_damaged_copy(disk: Disk) {
+    let report = crash_matrix(Matrix::new(Mode::DamageOneCopy, disk, 1));
+    report.assert_holds();
+    assert!(report.saw(Outcome::LastAcked));
+}
+
 #[test]
 fn one_damaged_copy_of_the_newest_slot_mounts_degraded_from_its_mirror() {
-    for disk in [DISK_512, DISK_4K] {
-        let report = crash_matrix(Matrix::new(Mode::DamageOneCopy, disk, 1));
-        report.assert_holds();
-        assert!(report.saw(Outcome::LastAcked));
-    }
+    one_damaged_copy(DISK_512);
+}
+
+#[test]
+fn one_damaged_copy_of_the_newest_slot_mounts_degraded_from_its_mirror_with_4096_byte_sectors() {
+    one_damaged_copy(DISK_4K);
 }
 
 /// Both copies of the newest acknowledged slot destroyed: normal mount refuses (fails
@@ -1147,6 +1174,9 @@ fn a_damaged_root_of_the_newest_selector_fails_closed() {
 
 /// Seeds the negative controls run: enough to fail, few enough to stay quick.
 const CONTROL_SEEDS: u64 = 1;
+/// The two-flush control fails only when a crash tears both selector copies of one
+/// publication: more seeds, so its failures are many.
+const TWO_FLUSH_CONTROL_SEEDS: u64 = 3;
 
 /// Negative control: a commit that does not flush its pages before writing its selector
 /// lets a crash persist the selector over pages that never landed.
@@ -1176,7 +1206,8 @@ fn negative_control_swapping_root_pointers_between_selectors_fails_the_honest_ma
 
 /// Negative control: a commit acknowledged with one selector copy written. Damaging that
 /// one copy afterwards leaves the slot's older copy valid, and the mount lands behind the
-/// acknowledged generation: the no-rollback assertion fails.
+/// acknowledged generation: the no-rollback assertion fails. (Where a recovery is crashed
+/// again, its own single-copy publications leave a slot with no valid copy: refusals.)
 #[test]
 fn negative_control_acknowledging_one_selector_copy_fails_the_damaged_copy_matrix() {
     let report = crash_matrix(
@@ -1185,7 +1216,11 @@ fn negative_control_acknowledging_one_selector_copy_fails_the_damaged_copy_matri
             ..VolumeFaults::default()
         }),
     );
-    report.assert_fails_only_as(&["generation"]);
+    report.assert_fails_only_as(&["generation", "refused"]);
+    assert!(report
+        .failure_kinds
+        .get("generation")
+        .is_some_and(|count| *count > 0));
 }
 
 /// Negative control: the two-flush protocol (both selector copies written in one flush
@@ -1193,13 +1228,21 @@ fn negative_control_acknowledging_one_selector_copy_fails_the_damaged_copy_matri
 /// refuses normal mount after an ordinary crash.
 #[test]
 fn negative_control_writing_both_copies_in_one_flush_fails_the_multi_tear_matrix() {
-    let report = crash_matrix(
-        Matrix::new(Mode::MultiTear, DISK_512, CONTROL_SEEDS).with_faults(VolumeFaults {
+    let mut matrix =
+        Matrix::new(Mode::MultiTear, DISK_512, TWO_FLUSH_CONTROL_SEEDS).with_faults(VolumeFaults {
             both_copies_one_flush: true,
             ..VolumeFaults::default()
-        }),
-    );
+        });
+    // A tear past the selector's CRC leaves a whole new copy: more samples per crash.
+    matrix.tear_samples = 6;
+    let report = crash_matrix(matrix);
     report.assert_fails_only_as(&["refused"]);
+    // Every publication of every seeded workload is a chance: the signal is not one case.
+    assert!(
+        report.failure_count >= 15,
+        "{} failures",
+        report.failure_count
+    );
 }
 
 /// Negative control: retired pages freed at once rather than a generation later. Normal
@@ -1217,4 +1260,119 @@ fn negative_control_skipping_the_deferred_free_rule_fails_administrative_recover
     let report =
         crash_matrix(Matrix::new(Mode::DestroyNewestSlot, DISK_512, 2).with_faults(faults));
     report.assert_fails_only_as(&["recovery"]);
+}
+
+/// Damages copy `copy` of the slot the NEXT commit publishes into, through the mounted
+/// volume's own device (written and flushed, as corruption after an acknowledged commit),
+/// then crashes that next commit at every boundary, with multi-tear plans. The volume must
+/// recover automatically: it mounts the last acknowledged generation or the one in flight,
+/// with its exact contents, and never refuses.
+fn damaged_target_matrix(disk: Disk, seeds: u64) -> Report {
+    let started = Instant::now();
+    let mut report = Report::default();
+    let matrix = Matrix::new(Mode::MultiTear, disk, seeds);
+    for seed in (0..seeds * scale()).map(|index| FIRST_SEED + index) {
+        let mut rng = Rng(seed);
+        let steps = workload(&mut rng, Shape::Mixed, matrix.commits);
+        let clean = run_workload(&matrix, &steps, FaultConfig::default(), false, false, None)
+            .expect("the clean run");
+        report.workloads += 1;
+        let image = clean.device.durable_image();
+        let acked = clean.acked.expect("an acknowledged generation");
+        let model = clean.models[&acked].clone();
+        let target = (acked + 1) % 2;
+        for copy in 0..2u64 {
+            // The run: mount, damage, one commit. Count its operations once, cleanly.
+            let run_once = |config: FaultConfig| -> (FaultDevice, Model, Result<(), SlateError>) {
+                let device = matrix.disk.device_from_image_with(&image, config);
+                let mut next = model.clone();
+                let Ok(mut volume) = Volume::mount_with_faults(
+                    device.clone(),
+                    MountOptions::default(),
+                    matrix.faults,
+                ) else {
+                    return (device, next, Err(SlateError::Poisoned));
+                };
+                let mut raw = device.clone();
+                let lba = matrix.disk.selector_lba(target, copy);
+                let garbage = vec![0xC3u8; matrix.disk.sector as usize];
+                if raw.write_blocks(lba, 1, &garbage).is_err() || raw.flush().is_err() {
+                    return (device, next, Err(SlateError::Poisoned));
+                }
+                let ops = vec![Op::WriteExtent {
+                    dataset: 2,
+                    object: 31,
+                    index: 0,
+                }];
+                let result = volume.commit(|tx| apply(tx, &ops, &mut next)).map(|_| ());
+                (device, next, result)
+            };
+            let (clean_device, next_model, result) = run_once(FaultConfig::default());
+            assert!(
+                result.is_ok(),
+                "seed {seed:#x}: the commit after the damage failed"
+            );
+            let ops = clean_device.log().len();
+            let mut models = clean.models.clone();
+            models.insert(acked + 1, next_model);
+            for crash in 0..=ops {
+                let (device, _, _) = run_once(FaultConfig {
+                    power_loss: Some(PowerLoss {
+                        at: OpRef::Op(crash),
+                        completes: false,
+                    }),
+                    ..FaultConfig::default()
+                });
+                report.crash_points += 1;
+                let pending = device.pending();
+                let mut plans = vec![
+                    Vec::new(),
+                    (0..pending.len()).map(CrashStep::Persist).collect(),
+                ];
+                plans.extend(multi_tear_plans(&pending, MULTI_TEAR_SAMPLES + 1, &mut rng));
+                let run = Run {
+                    device: device.clone(),
+                    acked: Some(acked),
+                    in_flight: Some(acked + 1),
+                    models: models.clone(),
+                    refused: 0,
+                    step_ops: Vec::new(),
+                    snapshot: None,
+                };
+                for plan in plans {
+                    let image = device.crash_image(&plan);
+                    let case = report.cases;
+                    report.record(check(&matrix, &run, &image, case, None, &mut rng), || {
+                        let record = FailureRecord::capture(&device, seed, &plan);
+                        format!("damaged target copy {copy}: {record}")
+                    });
+                }
+            }
+        }
+    }
+    eprintln!(
+        "damaged target {}/{}: {} workloads, {} crash points, {} cases, {:?}, {} failures, {:.2?}",
+        disk.sector,
+        disk.patch,
+        report.workloads,
+        report.crash_points,
+        report.cases,
+        report.outcomes,
+        report.failure_count,
+        started.elapsed()
+    );
+    report
+}
+
+/// The review's sequence (inside the fault model): the slot the next commit publishes into
+/// loses one copy after the last acknowledged commit, while the volume is mounted, and a
+/// power loss tears the next publication's selector writes. Publication reads the slot
+/// before each write, never overwrites its only valid copy, so the volume always recovers.
+#[test]
+fn a_target_slot_damaged_after_mount_still_recovers_from_every_crash_of_the_next_commit() {
+    for disk in [DISK_512, DISK_4K] {
+        let report = damaged_target_matrix(disk, 1);
+        report.assert_holds();
+        assert!(report.saw(Outcome::LastAcked) && report.saw(Outcome::InFlight));
+    }
 }

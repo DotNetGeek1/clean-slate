@@ -123,7 +123,7 @@ pub use volume::{
     format, Committed, FormatRequest, MountError, MountOptions, Overwrite, ReadPages,
     RecoveryInspection, RecoveryReport, Transaction, TransactionParts, Volume, VolumeRecord,
     GENESIS_DIRECTORY_ROOT_PAGE, GENESIS_RESERVED_PAGES, GENESIS_SECURITY_ROOT_PAGE,
-    VOLUME_RECORD_BYTES, VOLUME_RECORD_KEY, VOLUME_RECORD_TAG,
+    MAX_SELECTOR_WRITES, VOLUME_RECORD_BYTES, VOLUME_RECORD_KEY, VOLUME_RECORD_TAG,
 };
 
 /// CRC-32C (Castagnoli) of `bytes`, the checksum every SlateFS structure uses.
@@ -206,6 +206,10 @@ pub enum SlateError {
     /// acknowledged generation may have been destroyed and the latest state cannot be
     /// established. Only [`RecoveryInspection`] opens such a volume, read-only.
     LatestStateNotEstablished,
+    /// A publication could not make both selector copies hold the new generation within
+    /// its bound of writes: the device is not keeping what it acknowledges. The writer
+    /// stays poisoned and the commit was not acknowledged.
+    PublicationIncomplete,
 }
 
 /// Why the volume geometry or a request against it was refused.
