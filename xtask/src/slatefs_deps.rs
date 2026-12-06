@@ -1,4 +1,5 @@
-//! `cargo xtask check-slatefs-deps` (#660): the SlateFS extent crypto crate stays a leaf.
+//! `cargo xtask check-slatefs-deps` (#660): the SlateFS extent crypto crate stays a reviewed,
+//! crates.io-only leaf.
 //!
 //! The SlateFS engine must stay independent of the native ABI and of all platform-specific
 //! infrastructure (`docs/SLATEFS-CORE.md` section 7). The engine's own source
@@ -6,69 +7,87 @@
 //! `clean_slate_store_crypto`; `store/tests/slatefs_tree.rs` checks that at source level. The
 //! store crate as a whole also links the native ABI, capability and service crates for its v4
 //! store and service binary, so the store's graph cannot show the engine's independence; this
-//! check covers the part a dependency graph can show, the crypto crate:
+//! check covers the part a dependency graph can show, the crypto crate. It reads the resolved
+//! graph from `cargo metadata --format-version 1 --all-features` (every target, every feature,
+//! normal, build and dev edges) and takes the crypto crate's whole dependency closure:
 //!
-//! 1. Leaf: `cargo tree` of `clean-slate-store-crypto` with every feature, for every target,
-//!    over normal, build and dev edges, holds no in-tree crate (a package with a local path
-//!    source) but itself. Dev edges are included although they do not ship: the crate's tests
-//!    have no reason to reach in-tree code, and a dev edge to the native ABI would be the first
-//!    step of a real one.
-//! 2. `no_std`: `store-crypto/src/lib.rs` has an unconditional `#![no_std]` and names no `std`.
-//!    PR CI also builds the crate for `x86_64-unknown-none` (the bare-metal debug build step).
-//! 3. Not vacuous: the crypto tree holds `chacha20poly1305`, and the store's tree holds the
-//!    crypto crate.
+//! 1. Sources: every package of the closure but the crate itself comes from crates.io
+//!    ([`CRATES_IO`]); a path, git, `file://` or other-registry source, or none, fails. So no
+//!    in-tree crate can enter by any route, a renamed or `[patch]`ed one included.
+//! 2. Names: every package of the closure is on [`CLOSURE`], and the crate's direct
+//!    dependencies (of any kind) are exactly [`DIRECT`]. A new dependency is a reviewed
+//!    architecture change to these lists. Dev edges count although they do not ship: the
+//!    crate's tests have no reason to reach anything else.
+//! 3. Not vacuous: the store depends on the crypto crate.
+//! 4. `no_std`, as a fast early signal only: `src/lib.rs` has an unconditional `#![no_std]` and
+//!    no file under `src/` names `std`. The real guard is PR CI's bare-metal debug build of the
+//!    crate for `x86_64-unknown-none` with `-Z build-std=core,compiler_builtins` (no `std`, no
+//!    `alloc`), which cannot link a `std` dependency.
 
 use std::fs;
+use std::path::Path;
 use std::process::Command;
 
+use crate::qmp::json::{self, JsonValue};
 use crate::{workspace_root, XtaskError};
 
-/// The crate that must stay a leaf of the in-tree graph.
+/// The crate that must stay a leaf.
 const CRYPTO: &str = "clean-slate-store-crypto";
 /// Its dependent, the store.
 const STORE: &str = "clean-slate-store";
-/// A third-party crate the crypto tree must hold, so an empty tree does not pass.
-const AEAD: &str = "chacha20poly1305";
+/// The only source a package of the closure may have.
+const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
+/// The crypto crate's direct dependencies, exactly.
+const DIRECT: &[&str] = &["chacha20poly1305", "hkdf", "poly1305", "sha2"];
+/// Every package the closure may hold (besides the crate itself). `const-oid` arrives through
+/// `digest`'s `oid` feature, which another workspace crate turns on (features are unified
+/// across the workspace); `cpufeatures` is a target-specific dependency of `chacha20`,
+/// `poly1305` and `sha2` on x86 and aarch64, and `libc` one of `cpufeatures` on aarch64 and
+/// loongarch64 Linux, Android and Apple targets only.
+const CLOSURE: &[&str] = &[
+    "aead",
+    "block-buffer",
+    "cfg-if",
+    "chacha20",
+    "chacha20poly1305",
+    "cipher",
+    "const-oid",
+    "cpufeatures",
+    "crypto-common",
+    "digest",
+    "generic-array",
+    "hkdf",
+    "hmac",
+    "inout",
+    "libc",
+    "opaque-debug",
+    "poly1305",
+    "sha2",
+    "subtle",
+    "typenum",
+    "universal-hash",
+    "version_check",
+    "zeroize",
+];
 
 pub(crate) fn run() -> Result<(), XtaskError> {
-    let mut failures = Vec::new();
+    let text = cargo_metadata()?;
+    let metadata = json::parse(&text)
+        .map_err(|error| XtaskError::Validation(format!("parsing cargo metadata: {error}")))?;
+    let mut failures = graph_violations(&metadata).map_err(XtaskError::Validation)?;
 
-    let tree = cargo_tree(&[
-        "-p",
-        CRYPTO,
-        "--all-features",
-        "--target",
-        "all",
-        "-e",
-        "normal,build,dev",
-    ])?;
-    failures.extend(leaf_violations(&tree));
-    if !packages(&tree).iter().any(|package| package.name == AEAD) {
-        failures.push(format!(
-            "{CRYPTO}'s dependency tree has no {AEAD}; the check read the wrong tree"
-        ));
-    }
-
-    let store = cargo_tree(&["-p", STORE, "-e", "normal", "--depth", "1"])?;
-    if !packages(&store)
-        .iter()
-        .any(|package| package.name == CRYPTO)
-    {
-        failures.push(format!(
-            "{STORE} does not depend on {CRYPTO}; the leaf check guards nothing"
-        ));
-    }
-
-    let lib = workspace_root()
-        .join("store-crypto")
-        .join("src")
-        .join("lib.rs");
-    let source = fs::read_to_string(&lib)
-        .map_err(|error| XtaskError::Validation(format!("reading {}: {error}", lib.display())))?;
-    failures.extend(no_std_violations(&source));
+    let src = workspace_root().join("store-crypto").join("src");
+    let mut sources = Vec::new();
+    read_sources(&src, &mut sources)?;
+    failures.extend(no_std_violations(&sources));
 
     if failures.is_empty() {
-        println!("[XTASK] slatefs-deps: PASS ({CRYPTO} is a no_std leaf of the in-tree graph)");
+        println!(
+            "[XTASK] slatefs-deps: PASS ({CRYPTO}: every dependency from crates.io and on the {}-name allow-list; \
+             direct dependencies {})",
+            CLOSURE.len(),
+            DIRECT.join(", ")
+        );
         return Ok(());
     }
     for failure in &failures {
@@ -80,95 +99,210 @@ pub(crate) fn run() -> Result<(), XtaskError> {
     )))
 }
 
-/// One line of `cargo tree --prefix none`.
-#[derive(Debug, PartialEq, Eq)]
+/// One package of `cargo metadata`.
 struct Package<'a> {
+    id: &'a str,
     name: &'a str,
-    /// A local path source (an in-tree crate), from the line's parenthesised source.
-    local: bool,
+    /// `None` for a path package.
+    source: Option<&'a str>,
 }
 
-/// The packages of `cargo tree --prefix none` output, first line first.
-fn packages(tree: &str) -> Vec<Package<'_>> {
-    tree.lines()
-        .filter_map(|line| {
-            let name = line.split_whitespace().next()?;
-            let local = line
-                .split('(')
-                .skip(1)
-                .filter_map(|rest| rest.split(')').next())
-                .any(is_local_path);
-            Some(Package { name, local })
-        })
-        .collect()
+/// The packages and resolved edges of `cargo metadata` output.
+struct Graph<'a> {
+    packages: Vec<Package<'a>>,
+    edges: Vec<(&'a str, Vec<&'a str>)>,
 }
 
-/// True for a parenthesised `cargo tree` source that is a local directory: an absolute Unix
-/// path or a Windows drive path. Registry crates have none; `(*)`, `(proc-macro)` and git or
-/// registry URLs are not paths.
-fn is_local_path(source: &str) -> bool {
-    let bytes = source.as_bytes();
-    source.starts_with('/')
-        || source.starts_with("\\\\")
-        || (bytes.len() > 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
-}
-
-/// A failure for every in-tree crate in the crypto crate's tree other than the crate itself.
-fn leaf_violations(tree: &str) -> Vec<String> {
-    let mut seen: Vec<&str> = Vec::new();
-    let mut failures = Vec::new();
-    for package in packages(tree).iter().skip(1) {
-        if !package.local || package.name == CRYPTO || seen.contains(&package.name) {
-            continue;
+impl<'a> Graph<'a> {
+    fn read(metadata: &'a JsonValue) -> Result<Self, String> {
+        let malformed = |what: &str| format!("cargo metadata: {what}");
+        let mut packages = Vec::new();
+        for package in metadata
+            .get("packages")
+            .and_then(JsonValue::as_array)
+            .ok_or_else(|| malformed("no packages"))?
+        {
+            packages.push(Package {
+                id: field(package, "id").ok_or_else(|| malformed("a package has no id"))?,
+                name: field(package, "name").ok_or_else(|| malformed("a package has no name"))?,
+                source: field(package, "source"),
+            });
         }
-        seen.push(package.name);
-        failures.push(format!(
-            "{CRYPTO} depends (directly or transitively) on the in-tree crate {}{}; it must be \
-             a leaf with no in-tree dependencies, and never reach the native ABI, the kernel, \
-             drivers or platform crates",
-            package.name,
-            role(package.name)
-        ));
+        let mut edges = Vec::new();
+        for node in metadata
+            .get("resolve")
+            .and_then(|resolve| resolve.get("nodes"))
+            .and_then(JsonValue::as_array)
+            .ok_or_else(|| malformed("no resolve graph"))?
+        {
+            let id = field(node, "id").ok_or_else(|| malformed("a node has no id"))?;
+            let mut deps = Vec::new();
+            for dep in node
+                .get("deps")
+                .and_then(JsonValue::as_array)
+                .ok_or_else(|| malformed("a node has no deps"))?
+            {
+                deps.push(field(dep, "pkg").ok_or_else(|| malformed("a dep has no pkg"))?);
+            }
+            edges.push((id, deps));
+        }
+        Ok(Self { packages, edges })
     }
-    failures
+
+    fn by_name(&self, name: &str) -> Vec<&Package<'a>> {
+        self.packages.iter().filter(|p| p.name == name).collect()
+    }
+
+    fn package(&self, id: &str) -> Option<&Package<'a>> {
+        self.packages.iter().find(|p| p.id == id)
+    }
+
+    fn deps(&self, id: &str) -> &[&'a str] {
+        self.edges
+            .iter()
+            .find(|(node, _)| *node == id)
+            .map_or(&[], |(_, deps)| deps.as_slice())
+    }
 }
 
-/// What a forbidden in-tree crate is, for the failure message.
-fn role(name: &str) -> &'static str {
-    match name {
-        "clean-slate-native-abi" => " (the native ABI)",
-        "clean-slate-kernel" => " (the kernel)",
-        "clean-slate-block" => " (the block device contract)",
-        "clean-slate-capability"
-        | "clean-slate-runtime"
-        | "clean-slate-service-fixtures"
-        | "clean-slate-service-lifecycle" => " (platform infrastructure)",
-        _ => "",
-    }
+fn field<'a>(value: &'a JsonValue, key: &str) -> Option<&'a str> {
+    value.get(key).and_then(JsonValue::as_str)
 }
 
-/// Failures unless `source` (the crate root) is unconditionally `no_std` and names no `std`.
-fn no_std_violations(source: &str) -> Vec<String> {
-    let code: Vec<&str> = source
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.starts_with("//"))
-        .collect();
+/// The failures of rules 1 to 3 for `metadata` (`cargo metadata --format-version 1`), or why
+/// it could not be read.
+fn graph_violations(metadata: &JsonValue) -> Result<Vec<String>, String> {
+    let graph = Graph::read(metadata)?;
+    let crypto = match graph.by_name(CRYPTO).as_slice() {
+        [one] if one.source.is_none() => one.id,
+        found => {
+            return Err(format!(
+                "cargo metadata: expected one path package {CRYPTO}, found {}",
+                found.len()
+            ))
+        }
+    };
     let mut failures = Vec::new();
-    if !code.contains(&"#![no_std]") {
+
+    let mut direct: Vec<&str> = Vec::new();
+    for id in graph.deps(crypto) {
+        let name = graph.package(id).map_or(*id, |p| p.name);
+        if !direct.contains(&name) {
+            direct.push(name);
+        }
+    }
+    direct.sort_unstable();
+    if direct != DIRECT {
         failures.push(format!(
-            "store-crypto/src/lib.rs has no unconditional #![no_std]; {CRYPTO} must stay no_std"
+            "{CRYPTO}'s direct dependencies are [{}], not exactly [{}]; a new dependency of the \
+             crypto crate is a reviewed architecture change to DIRECT and CLOSURE in \
+             xtask/src/slatefs_deps.rs (#660)",
+            direct.join(", "),
+            DIRECT.join(", ")
         ));
     }
-    if code.iter().any(|line| {
-        (line.starts_with("#![cfg_attr") && line.contains("no_std"))
-            || line.contains("extern crate std")
-            || names_std_path(line)
-    }) {
+
+    let mut seen = vec![crypto];
+    let mut stack = vec![crypto];
+    while let Some(id) = stack.pop() {
+        for dep in graph.deps(id) {
+            if !seen.contains(dep) {
+                seen.push(dep);
+                stack.push(dep);
+            }
+        }
+    }
+    for id in seen.iter().skip(1) {
+        let Some(package) = graph.package(id) else {
+            failures.push(format!(
+                "{CRYPTO}'s closure names {id}, which has no package entry"
+            ));
+            continue;
+        };
+        if package.source != Some(CRATES_IO) {
+            failures.push(format!(
+                "{CRYPTO} depends (directly or transitively) on {} from {}; every dependency \
+                 must come from crates.io. In-tree crates (the native ABI, kernel, drivers, \
+                 platform crates) are refused by any route: path, git, file or another registry",
+                package.name,
+                package.source.unwrap_or("a local path")
+            ));
+        }
+        if !CLOSURE.contains(&package.name) {
+            failures.push(format!(
+                "{CRYPTO} depends (directly or transitively) on {}, which is not on CLOSURE; a \
+                 new dependency of the crypto crate is a reviewed architecture change to that \
+                 list in xtask/src/slatefs_deps.rs (#660)",
+                package.name
+            ));
+        }
+    }
+
+    let store_depends = graph
+        .by_name(STORE)
+        .iter()
+        .any(|store| graph.deps(store.id).contains(&crypto));
+    if !store_depends {
         failures.push(format!(
-            "store-crypto/src/lib.rs makes no_std conditional or names std; {CRYPTO} must stay \
-             no_std"
+            "{STORE} does not depend on {CRYPTO}; the leaf check guards nothing"
         ));
+    }
+    Ok(failures)
+}
+
+/// Every `.rs` file under `dir`, with its path.
+fn read_sources(dir: &Path, out: &mut Vec<(String, String)>) -> Result<(), XtaskError> {
+    let entries = fs::read_dir(dir)
+        .map_err(|error| XtaskError::Validation(format!("reading {}: {error}", dir.display())))?;
+    for entry in entries {
+        let path = entry.map_err(XtaskError::Io)?.path();
+        if path.is_dir() {
+            read_sources(&path, out)?;
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            let text = fs::read_to_string(&path).map_err(|error| {
+                XtaskError::Validation(format!("reading {}: {error}", path.display()))
+            })?;
+            let name = path
+                .strip_prefix(workspace_root())
+                .unwrap_or(&path)
+                .display()
+                .to_string();
+            out.push((name, text));
+        }
+    }
+    Ok(())
+}
+
+/// Failures unless the crate root is unconditionally `no_std` and no source names `std`.
+/// `sources` are (path from the workspace root, text).
+fn no_std_violations(sources: &[(String, String)]) -> Vec<String> {
+    let code = |text: &str| -> Vec<String> {
+        text.lines()
+            .map(str::trim)
+            .filter(|line| !line.starts_with("//"))
+            .map(str::to_owned)
+            .collect()
+    };
+    let mut failures = Vec::new();
+    let root = sources
+        .iter()
+        .find(|(path, _)| path.replace('\\', "/") == "store-crypto/src/lib.rs");
+    match root {
+        Some((_, text)) if code(text).iter().any(|line| line == "#![no_std]") => {}
+        _ => failures.push(format!(
+            "store-crypto/src/lib.rs has no unconditional #![no_std]; {CRYPTO} must stay no_std"
+        )),
+    }
+    for (path, text) in sources {
+        if code(text).iter().any(|line| {
+            (line.starts_with("#![cfg_attr") && line.contains("no_std"))
+                || line.contains("extern crate std")
+                || names_std_path(line)
+        }) {
+            failures.push(format!(
+                "{path} makes no_std conditional or names std; {CRYPTO} must stay no_std"
+            ));
+        }
     }
     failures
 }
@@ -183,18 +317,17 @@ fn names_std_path(line: &str) -> bool {
     })
 }
 
-/// `cargo tree --prefix none` with `args`, from the workspace root.
-fn cargo_tree(args: &[&str]) -> Result<String, XtaskError> {
+/// `cargo metadata --format-version 1 --all-features`, from the workspace root.
+fn cargo_metadata() -> Result<String, XtaskError> {
+    let args = ["metadata", "--format-version", "1", "--all-features"];
     let output = Command::new("cargo")
         .current_dir(workspace_root())
-        .arg("tree")
         .args(args)
-        .args(["--prefix", "none"])
         .output()
         .map_err(XtaskError::Io)?;
     if !output.status.success() {
         return Err(XtaskError::CommandFailed {
-            command: format!("cargo tree {}", args.join(" ")),
+            command: format!("cargo {}", args.join(" ")),
             status: format!(
                 "{}: {}",
                 output.status,
@@ -209,74 +342,235 @@ fn cargo_tree(args: &[&str]) -> Result<String, XtaskError> {
 mod tests {
     use super::*;
 
-    const LEAF: &str = "clean-slate-store-crypto v0.0.1 (C:\\w\\store-crypto)\n\
-                        chacha20poly1305 v0.10.1\n\
-                        cipher v0.4.4 (*)\n\
-                        serde_derive v1.0.0 (proc-macro)\n\
-                        hkdf v0.12.4\n";
+    const CRYPTO_ID: &str = "path+file:///w/store-crypto#clean-slate-store-crypto@0.0.1";
+    const STORE_ID: &str = "path+file:///w/store#clean-slate-store@0.0.1";
 
-    #[test]
-    fn a_tree_of_registry_crates_is_a_leaf() {
-        assert!(leaf_violations(LEAF).is_empty());
-        assert!(packages(LEAF).iter().any(|package| package.name == AEAD));
+    fn registry(name: &str) -> (String, String, Option<String>) {
+        (
+            format!("{CRATES_IO}#{name}@1.0.0"),
+            name.to_owned(),
+            Some(CRATES_IO.to_owned()),
+        )
+    }
+
+    /// A metadata document: the store, the crypto crate depending on `direct`, and `extra`
+    /// packages that `extra_edges` connect.
+    fn metadata(
+        direct: &[&str],
+        extra: &[(String, String, Option<String>)],
+        extra_edges: &[(&str, &str)],
+    ) -> JsonValue {
+        let mut packages = vec![
+            (CRYPTO_ID.to_owned(), CRYPTO.to_owned(), None),
+            (STORE_ID.to_owned(), STORE.to_owned(), None),
+        ];
+        packages.extend(CLOSURE.iter().map(|name| registry(name)));
+        packages.extend(extra.iter().cloned());
+        let id_of = |name: &str| {
+            packages
+                .iter()
+                .find(|(_, n, _)| n == name)
+                .map(|(id, _, _)| id.clone())
+                .unwrap()
+        };
+        let mut edges: Vec<(String, Vec<String>)> = vec![
+            (
+                CRYPTO_ID.to_owned(),
+                direct.iter().map(|name| id_of(name)).collect(),
+            ),
+            (STORE_ID.to_owned(), vec![CRYPTO_ID.to_owned()]),
+            (
+                id_of("chacha20poly1305"),
+                vec![id_of("aead"), id_of("chacha20")],
+            ),
+            (id_of("chacha20"), vec![id_of("cpufeatures")]),
+        ];
+        for (from, to) in extra_edges {
+            let from = id_of(from);
+            let to = id_of(to);
+            match edges.iter_mut().find(|(id, _)| *id == from) {
+                Some((_, deps)) => deps.push(to),
+                None => edges.push((from, vec![to])),
+            }
+        }
+        let package_json = packages
+            .iter()
+            .map(|(id, name, source)| {
+                JsonValue::object([
+                    ("id", JsonValue::str(id.as_str())),
+                    ("name", JsonValue::str(name.as_str())),
+                    (
+                        "source",
+                        source.as_deref().map_or(JsonValue::Null, JsonValue::str),
+                    ),
+                ])
+            })
+            .collect();
+        let node_json = edges
+            .iter()
+            .map(|(id, deps)| {
+                JsonValue::object([
+                    ("id", JsonValue::str(id.as_str())),
+                    (
+                        "deps",
+                        JsonValue::Array(
+                            deps.iter()
+                                .map(|dep| {
+                                    JsonValue::object([("pkg", JsonValue::str(dep.as_str()))])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                ])
+            })
+            .collect();
+        // Through the text form, as `run` reads it.
+        json::parse(
+            &JsonValue::object([
+                ("packages", JsonValue::Array(package_json)),
+                (
+                    "resolve",
+                    JsonValue::object([("nodes", JsonValue::Array(node_json))]),
+                ),
+            ])
+            .to_json(),
+        )
+        .unwrap()
+    }
+
+    fn check(
+        direct: &[&str],
+        extra: &[(String, String, Option<String>)],
+        edges: &[(&str, &str)],
+    ) -> Vec<String> {
+        graph_violations(&metadata(direct, extra, edges)).unwrap()
     }
 
     #[test]
-    fn a_direct_in_tree_dependency_fails_and_names_the_native_abi() {
-        let tree = format!("{LEAF}clean-slate-native-abi v0.0.1 (C:\\w\\native-abi)\n");
-        let failures = leaf_violations(&tree);
-        assert_eq!(failures.len(), 1);
-        assert!(failures[0].contains("clean-slate-native-abi (the native ABI)"));
+    fn the_reviewed_graph_passes() {
+        assert_eq!(check(DIRECT, &[], &[]), Vec::<String>::new());
+    }
+
+    fn in_tree(source: Option<&str>) -> (String, String, Option<String>) {
+        (
+            format!(
+                "{}#clean-slate-native-abi@0.0.1",
+                source.unwrap_or("path+file:///w/native-abi")
+            ),
+            "clean-slate-native-abi".to_owned(),
+            source.map(str::to_owned),
+        )
     }
 
     #[test]
-    fn a_transitive_in_tree_dependency_fails_once_per_crate() {
-        // A registry-looking crate in between does not hide the in-tree one below it.
-        let tree = format!(
-            "{LEAF}some-helper v1.0.0\nclean-slate-kernel v0.0.1 (/w/kernel)\n\
-             clean-slate-kernel v0.0.1 (/w/kernel) (*)\nclean-slate-block v0.0.1 (/w/block)\n"
+    fn an_in_tree_crate_fails_by_every_source() {
+        for source in [
+            None,
+            Some("path+file:///w/native-abi"),
+            Some("git+file:///w/native-abi-copy#0123abcd"),
+            Some("git+https://github.com/DotNetGeek1/clean-slate#0123abcd"),
+            Some("registry+https://my-registry.example/index"),
+            Some("sparse+https://my-registry.example/index/"),
+        ] {
+            let failures = check(
+                DIRECT,
+                &[in_tree(source)],
+                &[("chacha20", "clean-slate-native-abi")],
+            );
+            assert!(
+                failures
+                    .iter()
+                    .any(|f| f.contains("must come from crates.io")),
+                "{source:?}: {failures:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_crates_io_lookalike_of_an_in_tree_name_still_fails_the_allow_list() {
+        let failures = check(
+            DIRECT,
+            &[in_tree(Some(CRATES_IO))],
+            &[("chacha20", "clean-slate-native-abi")],
         );
-        let failures = leaf_violations(&tree);
-        assert_eq!(failures.len(), 2, "{failures:?}");
-        assert!(failures[0].contains("(the kernel)"));
-        assert!(failures[1].contains("(the block device contract)"));
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(failures[0].contains("not on CLOSURE"));
     }
 
     #[test]
-    fn an_in_tree_crate_is_found_by_its_path_not_its_name() {
-        let tree = format!("{LEAF}renamed-thing v0.1.0 (/w/renamed)\n");
-        assert_eq!(leaf_violations(&tree).len(), 1);
-        let registry = format!("{LEAF}clean-slate-lookalike v0.1.0\n");
-        assert!(leaf_violations(&registry).is_empty());
+    fn an_extra_transitive_crate_fails() {
+        let failures = check(DIRECT, &[registry("x86_64")], &[("cpufeatures", "x86_64")]);
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(failures[0].contains("x86_64, which is not on CLOSURE"));
+        assert!(failures[0].contains("reviewed architecture change"));
     }
 
     #[test]
-    fn local_paths_are_recognised() {
-        assert!(is_local_path("C:\\source\\x"));
-        assert!(is_local_path("/home/x"));
-        assert!(is_local_path("\\\\server\\share"));
-        assert!(!is_local_path("*"));
-        assert!(!is_local_path("proc-macro"));
-        assert!(!is_local_path("https://github.com/x/y#abc"));
+    fn an_extra_direct_crate_fails_even_when_it_is_on_the_closure() {
+        let mut direct = DIRECT.to_vec();
+        direct.push("subtle");
+        let failures = check(&direct, &[], &[]);
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(failures[0].contains("not exactly [chacha20poly1305, hkdf, poly1305, sha2]"));
+        let failures = check(&DIRECT[1..], &[], &[]);
+        assert_eq!(failures.len(), 1, "{failures:?}");
     }
 
     #[test]
-    fn no_std_must_be_unconditional() {
-        assert!(no_std_violations("//! doc\n#![no_std]\nuse core::fmt;\n").is_empty());
-        assert_eq!(no_std_violations("//! doc\nuse core::fmt;\n").len(), 1);
-        assert_eq!(no_std_violations("// #![no_std]\n").len(), 1);
+    fn a_store_without_the_crypto_crate_fails() {
+        let mut doc = metadata(DIRECT, &[], &[]);
+        if let JsonValue::Object(top) = &mut doc {
+            let resolve = &mut top.iter_mut().find(|(k, _)| k == "resolve").unwrap().1;
+            if let JsonValue::Object(resolve) = resolve {
+                if let JsonValue::Array(nodes) = &mut resolve[0].1 {
+                    nodes.retain(|node| field(node, "id") != Some(STORE_ID));
+                }
+            }
+        }
+        let failures = graph_violations(&doc).unwrap();
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(failures[0].contains("guards nothing"));
+    }
+
+    fn sources(files: &[(&str, &str)]) -> Vec<(String, String)> {
+        files
+            .iter()
+            .map(|(path, text)| (path.to_string(), text.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn no_std_must_be_unconditional_in_every_file() {
+        let ok = "//! doc\n#![no_std]\nuse core::fmt;\n";
+        assert!(no_std_violations(&sources(&[("store-crypto/src/lib.rs", ok)])).is_empty());
         assert_eq!(
-            no_std_violations("#![no_std]\n#![cfg_attr(not(test), no_std)]\n").len(),
+            no_std_violations(&sources(&[("store-crypto/src/lib.rs", "use core::fmt;\n")])).len(),
             1
         );
         assert_eq!(
-            no_std_violations("#![no_std]\nextern crate std;\n").len(),
+            no_std_violations(&sources(&[("store-crypto/src/lib.rs", "// #![no_std]\n")])).len(),
             1
         );
         assert_eq!(
-            no_std_violations("#![no_std]\nuse std::vec::Vec;\n").len(),
+            no_std_violations(&sources(&[(
+                "store-crypto/src/lib.rs",
+                "#![no_std]\n#![cfg_attr(not(test), no_std)]\n"
+            )]))
+            .len(),
             1
         );
-        assert!(no_std_violations("#![no_std]\nuse not_std::x;\n").is_empty());
+        for bad in ["extern crate std;\n", "use std::vec::Vec;\n"] {
+            let failures = no_std_violations(&sources(&[
+                ("store-crypto/src/lib.rs", ok),
+                ("store-crypto/src/inner/mod.rs", bad),
+            ]));
+            assert_eq!(failures.len(), 1, "{bad}");
+            assert!(failures[0].starts_with("store-crypto/src/inner/mod.rs"));
+        }
+        assert!(no_std_violations(&sources(&[(
+            "store-crypto/src/lib.rs",
+            "#![no_std]\nuse not_std::x;\n"
+        )]))
+        .is_empty());
     }
 }

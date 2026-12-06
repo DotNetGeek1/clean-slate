@@ -2882,6 +2882,47 @@ fn the_slatefs_engine_does_not_depend_on_native_abi() {
                 &source[index..source.len().min(index + 40)]
             );
         }
+        // The same paths written with spaces (`crate :: x`, `super :: super`) are the same
+        // paths: check them again with all whitespace removed.
+        let compact: String = source.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(
+            !compact.contains("super::super"),
+            "{path:?} reaches out of the module through super::super"
+        );
+        for (index, _) in compact.match_indices("crate::") {
+            assert!(
+                compact[index..].starts_with("crate::crc32c"),
+                "{path:?} uses {}",
+                &compact[index..compact.len().min(index + 40)]
+            );
+        }
+        // No code from outside the module: no `#[path]` module and no `include!`-family
+        // macro.
+        for forbidden in ["#[path", "include!(", "include_str!(", "include_bytes!("] {
+            assert!(
+                !compact.contains(forbidden),
+                "{path:?} uses {forbidden}, which brings in code from outside slatefs/"
+            );
+        }
+        // `mod.rs` is the module root: its `super::` is the crate root.
+        if path.file_name().is_some_and(|name| name == "mod.rs") {
+            assert!(
+                !compact.contains("super::"),
+                "{path:?} reaches the crate root through super::"
+            );
+        }
     }
     assert!(files >= 6, "found {files} source files in {dir:?}");
+    // A renamed dependency (`package = "..."`) would let an in-tree crate be named without
+    // `clean_slate_`; the store renames none.
+    let manifest_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+    let manifest: String = std::fs::read_to_string(&manifest_path)
+        .unwrap()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    assert!(
+        !manifest.contains("package="),
+        "{manifest_path:?} renames a dependency with `package =`"
+    );
 }
