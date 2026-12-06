@@ -2251,8 +2251,8 @@ fn near_full_random_workload_keeps_every_invariant() {
 enum Placement {
     /// R is empty.
     Empty,
-    /// One page just before each leaf's first range and one just after its last: a merge
-    /// at every leaf boundary.
+    /// One isolated page just before each leaf's first range and one just after its last
+    /// (touching neither): an insert on both sides of every leaf boundary.
     LeafEdges,
     /// Between the first leaf's ranges, touching none: every one is a new record of one
     /// leaf, the most splits a leaf can take.
@@ -2261,6 +2261,20 @@ enum Placement {
     Scattered(usize),
     /// Pages below the first free range.
     BelowFirst(usize),
+    /// Ranges that coalesce with free ranges, spread over the tree: `left` pages just
+    /// before a free range (which takes it over: its record is removed and put back under
+    /// a new key), `right` pages just after one (its record grows in place), and `both`
+    /// ranges filling the whole gap between two free ranges (one record grows, the next is
+    /// removed).
+    Coalesce {
+        left: usize,
+        right: usize,
+        both: usize,
+    },
+    /// In every other leaf, one page that takes over the middle range (a removal, so the
+    /// leaf may merge with a sibling no edit reached) and `inside` isolated pages between
+    /// its other ranges (inserts into whatever the merge made).
+    MergeThenFill(usize),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2381,6 +2395,44 @@ fn floor_state(
                 retired.insert(10 + 2 * index, 1).unwrap();
             }
         }
+        Placement::Coalesce { left, right, both } => {
+            let all: Vec<u64> = leaves[..shape.leaves]
+                .iter()
+                .flatten()
+                .map(|(start, _)| *start)
+                .collect();
+            let mut used = BTreeSet::new();
+            for (kind, wanted) in [(0, left), (1, right), (2, both)] {
+                let mut placed = 0;
+                while placed < wanted.min(all.len() / 4) {
+                    let index = rng.below(all.len() as u64) as usize;
+                    // Neighbouring picks would join into one range: keep them apart.
+                    if !(index.saturating_sub(1)..=index + 1).all(|near| !used.contains(&near)) {
+                        continue;
+                    }
+                    used.insert(index);
+                    placed += 1;
+                    let start = all[index];
+                    match kind {
+                        0 => retired.union(start - 1, 1).unwrap(),
+                        1 => retired.union(start + shape.range_pages, 1).unwrap(),
+                        _ => retired.union(start + shape.range_pages, 3).unwrap(),
+                    }
+                }
+            }
+        }
+        Placement::MergeThenFill(inside) => {
+            // Every other leaf, so the sibling a removal merges with is one no edit reached.
+            for leaf in leaves[..shape.leaves].iter().skip(1).step_by(2) {
+                let middle = leaf.len() / 2;
+                retired.union(leaf[middle].0 - 1, 1).unwrap();
+                for (index, (start, _)) in leaf.iter().enumerate().take(inside + 2) {
+                    if index + 1 != middle && index != middle {
+                        retired.union(gap(*start), 1).unwrap();
+                    }
+                }
+            }
+        }
     }
 
     // The free tree, its nodes from `area` on.
@@ -2435,7 +2487,8 @@ fn floor_state(
 }
 
 /// The floor of `shape`'s state, and what an empty commit and a one-extent delete from it
-/// consumed.
+/// consumed. Each commit's free-tree and list pages must also fit the bound behind the
+/// floor, which shows a shortfall the pool's rounding would hide.
 fn floor_case(shape: &FloorShape, rng: &mut Rng) -> (u64, u64, u64) {
     let (mut device, state, directory_root, data_root, payload_page) = floor_state(shape, rng);
     let floor = state.commit_floor();
@@ -2446,6 +2499,14 @@ fn floor_case(shape: &FloorShape, rng: &mut Rng) -> (u64, u64, u64) {
         .plan(staged)
         .unwrap_or_else(|error| panic!("{shape:?}: empty commit: {error:?}"))
         .summary;
+    let bound = state.next_rebuild_bound();
+    let rebuilt =
+        |summary: &PlanSummary| summary.free_tree_pages.pages() + summary.list_pages.pages();
+    assert!(
+        rebuilt(&empty) <= bound,
+        "under-estimate: {shape:?}: the empty commit's rebuild wrote {} pages, bound {bound}",
+        rebuilt(&empty)
+    );
 
     let mut staged = StagedStore::new(&mut device);
     let mut tx = SpaceTransaction::begin(&mut staged, &state).unwrap();
@@ -2471,6 +2532,11 @@ fn floor_case(shape: &FloorShape, rng: &mut Rng) -> (u64, u64, u64) {
         .plan(staged)
         .unwrap_or_else(|error| panic!("{shape:?}: one-extent delete: {error:?}"))
         .summary;
+    assert!(
+        rebuilt(&delete) <= bound,
+        "under-estimate: {shape:?}: the delete's rebuild wrote {} pages, bound {bound}",
+        rebuilt(&delete)
+    );
     (floor, empty.consumed, delete.consumed)
 }
 
@@ -2538,6 +2604,49 @@ fn floor_shapes(rng: &mut Rng, random: usize) -> Vec<FloorShape> {
             placement: Placement::Scattered(129),
             ..base
         },
+        // Coalescing ranges: removals that can merge a leaf with an unreached sibling before
+        // the inserts land, on leaves near half full and on narrow trees.
+        FloorShape {
+            leaves: 20,
+            per_leaf: 84,
+            placement: Placement::MergeThenFill(5),
+            ..base
+        },
+        FloorShape {
+            leaves: 30,
+            per_leaf: 80,
+            fanout: 4,
+            placement: Placement::MergeThenFill(8),
+            ..base
+        },
+        FloorShape {
+            leaves: 12,
+            per_leaf: 85,
+            fanout: 2,
+            placement: Placement::MergeThenFill(3),
+            ..base
+        },
+        FloorShape {
+            leaves: 40,
+            per_leaf: 60,
+            fanout: 3,
+            placement: Placement::Coalesce {
+                left: 30,
+                right: 30,
+                both: 30,
+            },
+            ..base
+        },
+        FloorShape {
+            leaves: 25,
+            per_leaf: 84,
+            placement: Placement::Coalesce {
+                left: 60,
+                right: 0,
+                both: 20,
+            },
+            ..base
+        },
         // A deep dataset path, R below the first range.
         FloorShape {
             leaves: 5,
@@ -2568,7 +2677,13 @@ fn floor_shapes(rng: &mut Rng, random: usize) -> Vec<FloorShape> {
             per_leaf,
             range_pages: 1 + rng.below(3),
             fanout: [2, 3, 8, 103][rng.below(4) as usize],
-            placement: match rng.below(5) {
+            placement: match rng.below(7) {
+                5 => Placement::Coalesce {
+                    left: rng.below(40) as usize,
+                    right: rng.below(40) as usize,
+                    both: rng.below(40) as usize,
+                },
+                6 => Placement::MergeThenFill(rng.below(per_leaf.min(12) as u64) as usize),
                 0 => Placement::Empty,
                 1 => Placement::LeafEdges,
                 2 => Placement::InsideFirstLeaf(1 + rng.below(per_leaf as u64) as usize),

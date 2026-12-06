@@ -188,6 +188,8 @@ pub struct AllocatorState {
     free_nodes: PageRanges,
     /// What the smallest commit from this state consumes, at least.
     commit_floor: u64,
+    /// The bound behind it: free-tree and list pages that commit's rebuild holds at once.
+    rebuild_bound: u64,
     counters: SpaceCounters,
 }
 
@@ -210,7 +212,7 @@ fn commit_floor<S: PageStore>(
     retired: &PageRanges,
     page_count: u64,
     tree_nodes: u64,
-) -> Result<u64, SlateError> {
+) -> Result<(u64, u64), SlateError> {
     let reach = if retired.len() > FLOOR_ESTIMATE_RANGES {
         None
     } else {
@@ -229,12 +231,19 @@ fn commit_floor<S: PageStore>(
         reach.add(
             &leaves.path(tree, store, &free_range_key(FIRST_TREE_PAGE))?,
             0,
+            true,
         );
         for range in retired.ranges() {
-            reach.add(&leaves.path(tree, store, &free_range_key(range.start))?, 1);
+            reach.add(
+                &leaves.path(tree, store, &free_range_key(range.start))?,
+                1,
+                false,
+            );
             let end = range_end(range.start, range.count)?;
             if end < page_count {
-                reach.add(&leaves.path(tree, store, &free_range_key(end))?, 0);
+                // A range that ends where a free range starts takes it over: that record
+                // is removed from the leaf holding it.
+                reach.add(&leaves.path(tree, store, &free_range_key(end))?, 0, true);
             }
         }
         Some((reach, leaves))
@@ -257,7 +266,7 @@ fn commit_floor<S: PageStore>(
             None => coarse_rebuild_bound(tree, store, retired, taken, tree_nodes)?,
         };
         if need <= pool || pool >= MAX_METADATA_PAGES {
-            return Ok(taken.max(MIN_NEXT_COMMIT_PAGES));
+            return Ok((taken.max(MIN_NEXT_COMMIT_PAGES), need));
         }
         pool = pool.saturating_mul(2).min(MAX_METADATA_PAGES);
     }
@@ -309,22 +318,29 @@ struct Reached {
     /// Items the rebuild may add to the node (records for a leaf, split children for an
     /// internal node).
     inserts: u64,
+    /// The rebuild may remove an item from the node (a record of the prefix it takes, or
+    /// the free range a retired range takes over, or a child of such a node), so it may
+    /// merge with a sibling the bound never reached.
+    shrinks: bool,
 }
 
 impl Reach {
     /// Adds one root-to-leaf path from [`BTree::path_items`], with `inserts` records that
-    /// may land in its leaf.
-    fn add(&mut self, path: &[(u64, usize)], inserts: u64) {
+    /// may land in its leaf; with `shrinks`, the leaf (and so every node above it) may lose
+    /// an item.
+    fn add(&mut self, path: &[(u64, usize)], inserts: u64, shrinks: bool) {
         self.height = self.height.max(path.len());
         let mut parent = None;
         for (depth, (page, items)) in path.iter().enumerate() {
-            self.nodes.entry(*page).or_insert(Reached {
+            let node = self.nodes.entry(*page).or_insert(Reached {
                 depth,
                 items: *items,
                 leaf: depth + 1 == path.len(),
                 parent,
                 inserts: 0,
+                shrinks: false,
             });
+            node.shrinks |= shrinks;
             parent = Some(*page);
         }
         if let Some(leaf) = parent.and_then(|leaf| self.nodes.get_mut(&leaf)) {
@@ -374,7 +390,8 @@ fn rebuild_bound<S: PageStore>(
         if records == leaf_end {
             let path = leaves.path(tree, store, &record.key)?;
             let (page, items) = *path.last().ok_or_else(internal)?;
-            reach.add(&path, 0);
+            // Every leaf of the prefix loses records; the leaf after it only takes inserts.
+            reach.add(&path, 0, pages < taken);
             leaf = Some(page);
             leaf_end = leaf_end
                 .checked_add(count(items)?.max(1))
@@ -393,28 +410,42 @@ fn rebuild_bound<S: PageStore>(
         }
     }
 
-    // Splits, from the deepest nodes up.
-    let mut order: Vec<(usize, u64)> = reach
-        .nodes
-        .iter()
-        .map(|(page, node)| (node.depth, *page))
-        .collect();
-    order.sort_unstable_by(|a, b| b.cmp(a));
+    // Splits, one level at a time from the deepest up. A node that may lose an item may
+    // first merge with a sibling (`merge_sibling` takes the left one, else the right, maybe
+    // one no edit reached), and an earlier merge of its parent can give it more siblings.
+    // Merges only ever join nodes of one level into a node that fits, and the rebuild makes
+    // every removal before its first insert; so such a node is counted as full before the
+    // inserts, and as taking every insert its level receives. Both over-count, never under.
+    let mut levels: BTreeMap<usize, Vec<u64>> = BTreeMap::new();
+    for (page, node) in &reach.nodes {
+        levels.entry(node.depth).or_default().push(*page);
+    }
     let mut splits = 0u64;
-    for (_, page) in order {
-        let node = *reach.nodes.get(&page).ok_or_else(internal)?;
-        let capacity = if node.leaf {
-            FREE_LEAF_RECORDS
-        } else {
-            FREE_INTERNAL_ENTRIES
-        };
-        let split = splits_bound(node.items, node.inserts, capacity);
-        splits = splits.checked_add(split).ok_or_else(internal)?;
-        match node.parent.and_then(|parent| reach.nodes.get_mut(&parent)) {
-            Some(parent) => parent.inserts = parent.inserts.saturating_add(split),
-            // A root that splits gets a new root above it.
-            None if split > 0 => splits = splits.checked_add(1).ok_or_else(internal)?,
-            None => {}
+    for pages in levels.values().rev() {
+        let mut level_inserts = 0u64;
+        for page in pages {
+            let node = reach.nodes.get(page).ok_or_else(internal)?;
+            level_inserts = level_inserts.saturating_add(node.inserts);
+        }
+        for page in pages {
+            let node = *reach.nodes.get(page).ok_or_else(internal)?;
+            let capacity = if node.leaf {
+                FREE_LEAF_RECORDS
+            } else {
+                FREE_INTERNAL_ENTRIES
+            };
+            let split = if node.shrinks {
+                splits_bound(capacity, level_inserts, capacity)
+            } else {
+                splits_bound(node.items, node.inserts, capacity)
+            };
+            splits = splits.checked_add(split).ok_or_else(internal)?;
+            match node.parent.and_then(|parent| reach.nodes.get_mut(&parent)) {
+                Some(parent) => parent.inserts = parent.inserts.saturating_add(split),
+                // A root that splits gets a new root above it.
+                None if split > 0 => splits = splits.checked_add(1).ok_or_else(internal)?,
+                None => {}
+            }
         }
     }
     let copied = count(reach.nodes.len())?;
@@ -509,7 +540,7 @@ impl AllocatorState {
         let counters = SpaceCounters::new(page_count, free.ranges.pages(), deferred.ranges.pages())
             .ok_or(Corruption::SpaceAccounting)?;
         let tree = BTree::open(free_tree_identity()?, free_root)?;
-        let commit_floor = commit_floor(
+        let (commit_floor, rebuild_bound) = commit_floor(
             &tree,
             store,
             &deferred.ranges,
@@ -523,6 +554,7 @@ impl AllocatorState {
             deferred_head,
             free_nodes: free.nodes,
             commit_floor,
+            rebuild_bound,
             counters,
         })
     }
@@ -531,6 +563,13 @@ impl AllocatorState {
     /// F(N + 1) at or above this, so the next one can run.
     pub const fn commit_floor(&self) -> u64 {
         self.commit_floor
+    }
+
+    /// The bound the floor rests on: the free-tree and list pages the smallest next
+    /// commit's rebuild holds at once, at most, at the pool size the floor assumes. The
+    /// adversarial floor checker compares it with what that rebuild actually wrote.
+    pub const fn next_rebuild_bound(&self) -> u64 {
+        self.rebuild_bound
     }
 
     pub const fn page_count(&self) -> u64 {
@@ -1202,7 +1241,7 @@ impl SpaceTransaction {
         // cost computed from F(N + 1) and R(N + 1)); a transaction that grows must leave the
         // headroom too; and one that lowers S = free + retired must leave enough for two
         // smallest commits, so the next commit can pass this same check.
-        let next_floor = commit_floor(
+        let (next_floor, rebuild_bound) = commit_floor(
             &free_tree,
             store,
             &next_retired,
@@ -1233,6 +1272,7 @@ impl SpaceTransaction {
                     deferred_head,
                     free_nodes,
                     commit_floor: next_floor,
+                    rebuild_bound,
                     counters,
                 },
                 allocated,
