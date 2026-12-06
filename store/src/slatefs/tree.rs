@@ -205,12 +205,32 @@ impl BTree {
     /// The pages a search for `key` reads, root first: the path an insert or delete of
     /// `key` copies. The allocator uses it to estimate what a later commit will copy.
     pub fn path<S: PageStore>(&self, store: &mut S, key: &[u8]) -> Result<Vec<u64>, SlateError> {
+        Ok(self
+            .path_items(store, key)?
+            .into_iter()
+            .map(|(page, _)| page)
+            .collect())
+    }
+
+    /// [`BTree::path`] with each node's item count (records in a leaf, children in an
+    /// internal node), root first. The allocator's next-commit estimate uses the counts to
+    /// bound how often an insert can split a node.
+    pub(crate) fn path_items<S: PageStore>(
+        &self,
+        store: &mut S,
+        key: &[u8],
+    ) -> Result<Vec<(u64, usize)>, SlateError> {
         check_key(key)?;
         let mut pages = Vec::with_capacity(MAX_TREE_HEIGHT);
         let mut visit = Visit::root(self.root);
         loop {
             let node = load(store, self.identity, &visit)?;
-            pages.push(visit.at.page);
+            let items = match &node.body {
+                NodeBody::Leaf(records) => records.len(),
+                NodeBody::Internal(entries) => entries.len(),
+                NodeBody::DeferredFree { .. } => return Err(Corruption::WrongNodeType.into()),
+            };
+            pages.push((visit.at.page, items));
             match node.body {
                 NodeBody::Leaf(_) => return Ok(pages),
                 NodeBody::Internal(entries) => {
@@ -406,6 +426,67 @@ impl BTree {
         walk(store, self.identity, &visit, root, &mut seen, &mut stats)?;
         Ok(stats)
     }
+}
+
+/// One leaf found by [`BTree::leaves`]: its path from the root (page and item count of each
+/// node, the leaf last) and the lowest key its parent gives it (`None` for a root leaf).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LeafPath {
+    pub(crate) path: Vec<(u64, usize)>,
+    pub(crate) low: Option<Vec<u8>>,
+}
+
+impl BTree {
+    /// Every leaf in key order, reading and checking every node once (as
+    /// [`BTree::verify`]). A search for a key ends in the last leaf whose `low` is at or
+    /// below it, or in the first leaf.
+    pub(crate) fn leaves<S: PageStore>(&self, store: &mut S) -> Result<Vec<LeafPath>, SlateError> {
+        let mut leaves = Vec::new();
+        let mut path = Vec::with_capacity(MAX_TREE_HEIGHT);
+        let mut seen = BTreeSet::new();
+        collect_leaves(
+            store,
+            self.identity,
+            &Visit::root(self.root),
+            &mut path,
+            &mut seen,
+            &mut leaves,
+        )?;
+        Ok(leaves)
+    }
+}
+
+fn collect_leaves<S: PageStore>(
+    store: &mut S,
+    identity: TreeIdentity,
+    visit: &Visit,
+    path: &mut Vec<(u64, usize)>,
+    seen: &mut BTreeSet<u64>,
+    leaves: &mut Vec<LeafPath>,
+) -> Result<(), SlateError> {
+    if !seen.insert(visit.at.page) {
+        return Err(Corruption::DuplicatePage.into());
+    }
+    let node = load(store, identity, visit)?;
+    match node.body {
+        NodeBody::Leaf(records) => {
+            path.push((visit.at.page, records.len()));
+            leaves.push(LeafPath {
+                path: path.clone(),
+                low: visit.bounds.low.clone(),
+            });
+        }
+        NodeBody::Internal(entries) => {
+            path.push((visit.at.page, entries.len()));
+            for index in 0..entries.len() {
+                let child = Visit::child(&entries, index, &visit.bounds.high, node.header.level)?;
+                collect_leaves(store, identity, &child, path, seen, leaves)?;
+            }
+        }
+        NodeBody::DeferredFree { .. } => return Err(Corruption::WrongNodeType.into()),
+    }
+    path.pop();
+    Ok(())
 }
 
 fn walk<S: PageStore>(

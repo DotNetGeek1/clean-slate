@@ -79,17 +79,18 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::ops::Bound;
 
-use super::codec::PageRef;
+use super::codec::{PageRef, PAGE_REF_BYTES};
 use super::deferred::{
     deferred_nodes_needed, encode_deferred_list, read_deferred_list, DeferredList,
 };
 use super::free_tree::{
     decode_free_record, free_range_at_or_below, free_range_key, free_range_value,
-    free_tree_identity, free_tree_overlaps, read_free_tree,
+    free_tree_identity, free_tree_overlaps, read_free_tree, FREE_KEY_BYTES, FREE_VALUE_BYTES,
 };
 use super::geometry::{PageStore, FIRST_TREE_PAGE, PAGE_SIZE, SELECTOR_SLOTS};
+use super::node::{record_cost, NODE_CAPACITY};
 use super::space::PageRanges;
-use super::tree::{BTree, PageAllocator};
+use super::tree::{BTree, LeafPath, PageAllocator};
 use super::{Corruption, GeometryError, SlateError};
 
 /// Free pages kept for transactions that free space (see the module notes).
@@ -115,11 +116,13 @@ pub const HEADROOM_GROWTH_SLACK_NODES: u64 = 2;
 /// Paths the smallest next commit copies besides the free tree: see
 /// [`MIN_NEXT_COMMIT_PAGES`].
 const NEXT_COMMIT_CALLER_PAGES: u64 = 8;
-/// List nodes the smallest next commit writes.
-const NEXT_COMMIT_LIST_PAGES: u64 = 2;
-/// Retired ranges the next-commit estimate looks up one by one; with more, it assumes the
-/// largest pool.
+/// Retired ranges the next-commit estimate looks up one by one; with more, it bounds the
+/// copy by the free tree's node count instead.
 const FLOOR_ESTIMATE_RANGES: usize = 128;
+/// Free ranges one free-tree leaf holds: (4096 - 64) / 24 = 168.
+const FREE_LEAF_RECORDS: usize = NODE_CAPACITY / record_cost(FREE_KEY_BYTES, FREE_VALUE_BYTES);
+/// Children one internal free-tree node holds: (4096 - 64) / 39 = 103.
+const FREE_INTERNAL_ENTRIES: usize = NODE_CAPACITY / record_cost(FREE_KEY_BYTES, PAGE_REF_BYTES);
 /// Free pages `begin` reads ahead: every page the caller's allocations can take (in use
 /// at once: at most 240 metadata and 64 payload pages, and released pages are reused
 /// first). The pool reads further on demand.
@@ -188,47 +191,289 @@ pub struct AllocatorState {
     counters: SpaceCounters,
 }
 
-/// An upper estimate of what the smallest commit from a state with free tree `tree` and
-/// list ranges `retired` consumes: the pool it needs to copy every free-tree node its edit
-/// reaches (the lowest leaf, where its own pages come from, and the leaves holding each
-/// retired range's neighbours; each copied node may split once, plus a new root, plus list
-/// nodes), rounded up to the pool size the planner would reach by doubling, plus its own
-/// paths. Never below [`MIN_NEXT_COMMIT_PAGES`].
+/// An upper estimate of what the smallest commit from a state with free tree `tree` (of
+/// `tree_nodes` nodes) and list ranges `retired` consumes: its own paths
+/// ([`NEXT_COMMIT_CALLER_PAGES`]) and the smallest pool the planner reaches by doubling that
+/// holds everything its free-tree rebuild and its list hold at once ([`rebuild_bound`]).
+/// Never below [`MIN_NEXT_COMMIT_PAGES`]; the largest pool if none is enough.
+///
+/// That commit takes its pages lowest first from the free tree, so it removes a prefix of
+/// the tree's ranges as long as its own paths and its pool, and it adds every range of
+/// `retired`. The bound follows those edits through the tree: the leaves holding the prefix
+/// (and the one after it, which a removed leaf's later inserts fall into) and the leaves
+/// each retired range and its right neighbour fall into, with their ancestors. With more
+/// than [`FLOOR_ESTIMATE_RANGES`] retired ranges it does not look them up and counts every
+/// node of the tree instead.
 fn commit_floor<S: PageStore>(
     tree: &BTree,
     store: &mut S,
     retired: &PageRanges,
     page_count: u64,
+    tree_nodes: u64,
 ) -> Result<u64, SlateError> {
-    let largest = MAX_METADATA_PAGES
-        .checked_add(NEXT_COMMIT_CALLER_PAGES)
-        .ok_or_else(internal)?;
-    // Estimating costs a descent per range; past this many, assume the largest pool.
-    if retired.len() > FLOOR_ESTIMATE_RANGES {
-        return Ok(largest);
+    let reach = if retired.len() > FLOOR_ESTIMATE_RANGES {
+        None
+    } else {
+        // Reading the whole tree once is cheaper than a descent per lookup when the tree
+        // has fewer nodes than the lookups would read.
+        let lookups = count(retired.len())?
+            .checked_mul(2)
+            .and_then(|lookups| lookups.checked_add(2))
+            .ok_or_else(internal)?;
+        let leaves = if tree_nodes <= lookups {
+            Leaves::Walked(tree.leaves(store)?)
+        } else {
+            Leaves::Descend
+        };
+        let mut reach = Reach::default();
+        reach.add(
+            &leaves.path(tree, store, &free_range_key(FIRST_TREE_PAGE))?,
+            0,
+        );
+        for range in retired.ranges() {
+            reach.add(&leaves.path(tree, store, &free_range_key(range.start))?, 1);
+            let end = range_end(range.start, range.count)?;
+            if end < page_count {
+                reach.add(&leaves.path(tree, store, &free_range_key(end))?, 0);
+            }
+        }
+        Some((reach, leaves))
+    };
+    let mut pool = INITIAL_POOL_PAGES;
+    loop {
+        let taken = NEXT_COMMIT_CALLER_PAGES
+            .checked_add(pool)
+            .ok_or_else(internal)?;
+        let need = match &reach {
+            Some((reach, leaves)) => rebuild_bound(
+                tree,
+                store,
+                leaves,
+                reach.clone(),
+                retired,
+                taken,
+                page_count,
+            )?,
+            None => coarse_rebuild_bound(tree, store, retired, taken, tree_nodes)?,
+        };
+        if need <= pool || pool >= MAX_METADATA_PAGES {
+            return Ok(taken.max(MIN_NEXT_COMMIT_PAGES));
+        }
+        pool = pool.saturating_mul(2).min(MAX_METADATA_PAGES);
     }
-    let mut nodes = BTreeSet::new();
-    nodes.extend(tree.path(store, &free_range_key(FIRST_TREE_PAGE))?);
-    for range in retired.ranges() {
-        nodes.extend(tree.path(store, &free_range_key(range.start))?);
-        let end = range_end(range.start, range.count)?;
-        if end < page_count {
-            nodes.extend(tree.path(store, &free_range_key(end))?);
+}
+
+/// How the floor estimate finds the leaf a key falls in: from one walk of the whole tree,
+/// or by a descent per key.
+enum Leaves {
+    Walked(Vec<LeafPath>),
+    Descend,
+}
+
+impl Leaves {
+    /// The path (pages and item counts, root first) a search for `key` follows.
+    fn path<S: PageStore>(
+        &self,
+        tree: &BTree,
+        store: &mut S,
+        key: &[u8],
+    ) -> Result<Vec<(u64, usize)>, SlateError> {
+        match self {
+            Self::Walked(leaves) => {
+                let index = leaves
+                    .partition_point(|leaf| leaf.low.as_deref().is_none_or(|low| low <= key))
+                    .saturating_sub(1);
+                Ok(leaves.get(index).ok_or_else(internal)?.path.clone())
+            }
+            Self::Descend => tree.path_items(store, key),
         }
     }
-    let tree_pages = count(nodes.len())?
-        .checked_mul(2)
-        .and_then(|pages| pages.checked_add(1 + NEXT_COMMIT_LIST_PAGES))
-        .ok_or_else(internal)?;
-    let mut pool = INITIAL_POOL_PAGES;
-    while pool < tree_pages && pool < MAX_METADATA_PAGES {
-        pool = pool.saturating_mul(2);
+}
+
+/// The free-tree nodes one rebuild's edits reach, root first on every path, with what the
+/// bound needs to know of each.
+#[derive(Clone, Debug, Default)]
+struct Reach {
+    nodes: BTreeMap<u64, Reached>,
+    /// The longest path seen: the tree's height.
+    height: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Reached {
+    depth: usize,
+    /// Records of a leaf, children of an internal node.
+    items: usize,
+    leaf: bool,
+    parent: Option<u64>,
+    /// Items the rebuild may add to the node (records for a leaf, split children for an
+    /// internal node).
+    inserts: u64,
+}
+
+impl Reach {
+    /// Adds one root-to-leaf path from [`BTree::path_items`], with `inserts` records that
+    /// may land in its leaf.
+    fn add(&mut self, path: &[(u64, usize)], inserts: u64) {
+        self.height = self.height.max(path.len());
+        let mut parent = None;
+        for (depth, (page, items)) in path.iter().enumerate() {
+            self.nodes.entry(*page).or_insert(Reached {
+                depth,
+                items: *items,
+                leaf: depth + 1 == path.len(),
+                parent,
+                inserts: 0,
+            });
+            parent = Some(*page);
+        }
+        if let Some(leaf) = parent.and_then(|leaf| self.nodes.get_mut(&leaf)) {
+            leaf.inserts = leaf.inserts.saturating_add(inserts);
+        }
     }
-    let cost = pool
-        .min(MAX_METADATA_PAGES)
-        .checked_add(NEXT_COMMIT_CALLER_PAGES)
+}
+
+/// The most times a node of `capacity` items, holding `items`, splits while `inserts` items
+/// are added to it and nothing is removed: the rebuild removes every record it drops before
+/// it inserts any. A split divides an overflowing node into two halves of at least
+/// `(capacity + 1) / 2` items that only grow afterwards, so `k` nodes hold at least `k`
+/// halves (`k = 1` while it never split).
+fn splits_bound(items: usize, inserts: u64, capacity: usize) -> u64 {
+    let items = items as u64;
+    let total = items.saturating_add(inserts);
+    if inserts == 0 || total <= capacity as u64 {
+        return 0;
+    }
+    let half = (capacity as u64).div_ceil(2).max(1);
+    (total / half).saturating_sub(1).min(inserts)
+}
+
+/// Pages the free-tree rebuild and the list of the smallest next commit hold at once, at
+/// most, when that commit takes `taken` pages: every node `reach` and the prefix walk reach
+/// (each copied once), every split the inserts can cause (from the leaves up, plus a new
+/// root), one more path for the copy an edit makes of nodes it already copied before
+/// releasing them, and the list nodes of R(N + 2).
+#[allow(clippy::too_many_arguments)]
+fn rebuild_bound<S: PageStore>(
+    tree: &BTree,
+    store: &mut S,
+    leaves: &Leaves,
+    mut reach: Reach,
+    retired: &PageRanges,
+    taken: u64,
+    page_count: u64,
+) -> Result<u64, SlateError> {
+    // The prefix the commit takes, and the leaf after it.
+    let mut cursor = tree.range(store, Bound::Unbounded, Bound::Unbounded)?;
+    let mut pages = 0u64;
+    let mut records = 0u64;
+    let mut leaf_end = 0u64;
+    let mut leaf = None;
+    while let Some(record) = cursor.next(store)? {
+        let range = decode_free_record(&record.key, &record.value, page_count)?;
+        if records == leaf_end {
+            let path = leaves.path(tree, store, &record.key)?;
+            let (page, items) = *path.last().ok_or_else(internal)?;
+            reach.add(&path, 0);
+            leaf = Some(page);
+            leaf_end = leaf_end
+                .checked_add(count(items)?.max(1))
+                .ok_or_else(internal)?;
+        }
+        records = records.checked_add(1).ok_or_else(internal)?;
+        if pages >= taken {
+            break;
+        }
+        pages = pages.checked_add(range.count).ok_or_else(internal)?;
+        if pages >= taken {
+            // The last range taken in part is put back under a new key.
+            if let Some(node) = leaf.and_then(|leaf| reach.nodes.get_mut(&leaf)) {
+                node.inserts = node.inserts.saturating_add(1);
+            }
+        }
+    }
+
+    // Splits, from the deepest nodes up.
+    let mut order: Vec<(usize, u64)> = reach
+        .nodes
+        .iter()
+        .map(|(page, node)| (node.depth, *page))
+        .collect();
+    order.sort_unstable_by(|a, b| b.cmp(a));
+    let mut splits = 0u64;
+    for (_, page) in order {
+        let node = *reach.nodes.get(&page).ok_or_else(internal)?;
+        let capacity = if node.leaf {
+            FREE_LEAF_RECORDS
+        } else {
+            FREE_INTERNAL_ENTRIES
+        };
+        let split = splits_bound(node.items, node.inserts, capacity);
+        splits = splits.checked_add(split).ok_or_else(internal)?;
+        match node.parent.and_then(|parent| reach.nodes.get_mut(&parent)) {
+            Some(parent) => parent.inserts = parent.inserts.saturating_add(split),
+            // A root that splits gets a new root above it.
+            None if split > 0 => splits = splits.checked_add(1).ok_or_else(internal)?,
+            None => {}
+        }
+    }
+    let copied = count(reach.nodes.len())?;
+    let list_ranges = copied
+        .checked_add(count(deferred_nodes_needed(retired.len()))?)
+        .and_then(|ranges| ranges.checked_add(records))
+        .and_then(|ranges| ranges.checked_add(NEXT_COMMIT_CALLER_PAGES + 2))
         .ok_or_else(internal)?;
-    Ok(cost.max(MIN_NEXT_COMMIT_PAGES))
+    let list = count(deferred_nodes_needed(
+        usize::try_from(list_ranges).map_err(|_| internal())?,
+    ))?;
+    let recopy = count(reach.height)?.checked_add(1).ok_or_else(internal)?;
+    copied
+        .checked_add(splits)
+        .and_then(|pages| pages.checked_add(recopy))
+        .and_then(|pages| pages.checked_add(list))
+        .ok_or_else(internal)
+}
+
+/// [`rebuild_bound`] without looking the retired ranges up: every one of the tree's
+/// `tree_nodes` nodes may be copied, each leaf may receive any share of the inserts, and
+/// the prefix holds at most `taken` ranges.
+fn coarse_rebuild_bound<S: PageStore>(
+    tree: &BTree,
+    store: &mut S,
+    retired: &PageRanges,
+    taken: u64,
+    tree_nodes: u64,
+) -> Result<u64, SlateError> {
+    let height = count(
+        tree.path_items(store, &free_range_key(FIRST_TREE_PAGE))?
+            .len(),
+    )?;
+    let inserts = count(retired.len())?.checked_add(1).ok_or_else(internal)?;
+    // A leaf receiving n inserts splits at most 1 + n / 84 times (splits_bound with a full
+    // leaf), and at most n times.
+    let leaf_half = count(FREE_LEAF_RECORDS)?.div_ceil(2);
+    let internal_half = count(FREE_INTERNAL_ENTRIES)?.div_ceil(2);
+    let mut level = inserts.min(tree_nodes.min(inserts).saturating_add(inserts / leaf_half));
+    let mut splits = level;
+    for _ in 1..height {
+        level = level.min(tree_nodes.saturating_add(level / internal_half));
+        splits = splits.checked_add(level).ok_or_else(internal)?;
+    }
+    // A new root.
+    splits = splits.checked_add(1).ok_or_else(internal)?;
+    let list_ranges = tree_nodes
+        .checked_add(count(deferred_nodes_needed(retired.len()))?)
+        .and_then(|ranges| ranges.checked_add(taken))
+        .and_then(|ranges| ranges.checked_add(NEXT_COMMIT_CALLER_PAGES + 2))
+        .ok_or_else(internal)?;
+    let list = count(deferred_nodes_needed(
+        usize::try_from(list_ranges).map_err(|_| internal())?,
+    ))?;
+    tree_nodes
+        .checked_add(splits)
+        .and_then(|pages| pages.checked_add(height.checked_add(1)?))
+        .and_then(|pages| pages.checked_add(list))
+        .ok_or_else(internal)
 }
 
 impl AllocatorState {
@@ -264,7 +509,13 @@ impl AllocatorState {
         let counters = SpaceCounters::new(page_count, free.ranges.pages(), deferred.ranges.pages())
             .ok_or(Corruption::SpaceAccounting)?;
         let tree = BTree::open(free_tree_identity()?, free_root)?;
-        let commit_floor = commit_floor(&tree, store, &deferred.ranges, page_count)?;
+        let commit_floor = commit_floor(
+            &tree,
+            store,
+            &deferred.ranges,
+            page_count,
+            free.nodes.pages(),
+        )?;
         Ok(Self {
             page_count,
             generation,
@@ -396,6 +647,10 @@ pub struct TransactionCounters {
 pub enum PlannerFault {
     /// After rebuilding the free tree, delete one range the plan meant to keep.
     DropFreeRange,
+    /// Negative control for the generation rule (#541): the pages this transaction retires
+    /// go straight into F(N + 1) instead of R(N + 1), so N + 2 may overwrite pages that N,
+    /// the other crash selector while N + 2 is formed, still reaches.
+    SkipDeferredFree,
 }
 
 /// The allocator of one transaction forming generation N + 1 from an [`AllocatorState`] of
@@ -523,6 +778,18 @@ impl SpaceTransaction {
         #[cfg(feature = "test-hooks")]
         {
             self.fault == Some(PlannerFault::DropFreeRange)
+        }
+        #[cfg(not(feature = "test-hooks"))]
+        {
+            false
+        }
+    }
+
+    /// Whether a test armed the negative control that skips the deferred-free rule.
+    fn skip_deferred_free_fault(&self) -> bool {
+        #[cfg(feature = "test-hooks")]
+        {
+            self.fault == Some(PlannerFault::SkipDeferredFree)
         }
         #[cfg(not(feature = "test-hooks"))]
         {
@@ -770,6 +1037,16 @@ impl SpaceTransaction {
             removed.remove(*page, 1).map_err(|_| internal())?;
         }
 
+        // The negative control that skips the deferred-free rule frees this transaction's
+        // retired pages at once instead of listing them in R(N + 1).
+        let skip_deferred = self.skip_deferred_free_fault();
+        let mut added = previous.ranges.clone();
+        if skip_deferred {
+            for range in self.retired.ranges() {
+                added.insert(range.start, range.count)?;
+            }
+        }
+
         // Step 3: the free tree's new paths, from the pool only.
         let mut pool_allocator = PoolAllocator {
             available: pool.clone(),
@@ -785,7 +1062,7 @@ impl SpaceTransaction {
             &mut pool_allocator,
             self.generation,
             &removed,
-            &previous.ranges,
+            &added,
             page_count,
             self.drop_free_range_fault(),
         );
@@ -796,7 +1073,11 @@ impl SpaceTransaction {
         };
 
         // Step 4: R(N + 1) on the rest of the pool.
-        let mut retired = self.retired.clone();
+        let mut retired = if skip_deferred {
+            PageRanges::new()
+        } else {
+            self.retired.clone()
+        };
         for node in &previous.nodes {
             retired.insert(node.page, 1).map_err(|_| internal())?;
         }
@@ -891,7 +1172,7 @@ impl SpaceTransaction {
             .counters
             .free
             .checked_sub(removed.pages())
-            .and_then(|free| free.checked_add(previous.ranges.pages()))
+            .and_then(|free| free.checked_add(added.pages()))
             .ok_or_else(internal)?;
         if free_read != free_intended {
             return Err(internal());
@@ -921,7 +1202,13 @@ impl SpaceTransaction {
         // cost computed from F(N + 1) and R(N + 1)); a transaction that grows must leave the
         // headroom too; and one that lowers S = free + retired must leave enough for two
         // smallest commits, so the next commit can pass this same check.
-        let next_floor = commit_floor(&free_tree, store, &next_retired, page_count)?;
+        let next_floor = commit_floor(
+            &free_tree,
+            store,
+            &next_retired,
+            page_count,
+            free_nodes.pages(),
+        )?;
         let reclaimable_after = free_read
             .checked_add(next_retired.pages())
             .ok_or_else(internal)?;
