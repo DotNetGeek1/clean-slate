@@ -476,3 +476,426 @@ fn a_whole_drain_is_one_commit_and_only_kept_records_are_chained() {
     let entry = DIRECTORY.open(&mut sys, AUDIT_LOG_NAME).unwrap();
     assert_eq!(verify(&mut sys, &entry).unwrap(), Ok(header));
 }
+
+/// #649: the kernel refuses the `refused`th storage submit (counting from 1) as its queue does
+/// when it has no room for the caller; every other call goes to `sys`.
+struct RefuseSubmit<'a> {
+    sys: &'a mut FakeKernel,
+    refused: usize,
+    submits: usize,
+}
+
+impl Syscalls for RefuseSubmit<'_> {
+    fn syscall(&mut self, nr: u64, args: [u64; 6]) -> u64 {
+        use clean_slate_native_abi::object::OBJECT_SUBOP_SUBMIT_AT;
+        if nr == SYSCALL_NR_CAP_OBJECT && args[0] == OBJECT_SUBOP_SUBMIT_AT {
+            self.submits += 1;
+            if self.submits == self.refused {
+                return clean_slate_native_abi::status::STATUS_ENOSPC;
+            }
+        }
+        self.sys.syscall(nr, args)
+    }
+}
+
+/// The kernel's audit log for a drain: the records from a sequence on.
+struct Log(Vec<[u8; AUDIT_EVENT_SIZE_BYTES]>);
+
+impl crate::audit_reader::AuditLogSource for Log {
+    fn read(
+        &mut self,
+        since: u64,
+        out: &mut crate::audit_reader::AuditReadBuffer,
+    ) -> Result<usize, u64> {
+        let from = self.0.iter().filter(|event| word(&event[..], 0) >= since);
+        let mut count = 0;
+        for (slot, event) in out.iter_mut().zip(from) {
+            *slot = *event;
+            count += 1;
+        }
+        Ok(count)
+    }
+}
+
+/// The audit service's persist path: the drain's batch appended through
+/// [`clean_slate_runtime::storage::QueueAware`].
+struct Sink<'a> {
+    sys: RefuseSubmit<'a>,
+    store: AuditStore,
+}
+
+impl crate::audit_reader::AuditSink for Sink<'_> {
+    fn persist(
+        &mut self,
+        batch: &[[u8; AUDIT_EVENT_SIZE_BYTES]],
+        next_since: u64,
+    ) -> Result<(), Error> {
+        let sys = &mut clean_slate_runtime::storage::QueueAware(&mut self.sys);
+        self.store.append(sys, batch, |_| true, None, next_since)
+    }
+}
+
+/// #649: a store request the kernel's queue has no room for, at any point of an append, leaves
+/// the audit service running: the drain fails `WouldBlock`, which it retries, the store's
+/// header and the drain's cursor stay where they were, and the next drain keeps every record
+/// once, in a chain that verifies.
+#[test]
+fn a_busy_queue_leaves_the_records_for_the_next_drain() {
+    use crate::audit_reader::{AuditDrain, BusyDrains, DrainError, PersistFailure};
+    let mut refused = 1;
+    loop {
+        let mut sys = store_kernel();
+        let (mut store, _) = AuditStore::open(&mut sys, DIRECTORY).unwrap();
+        store.begin_boot(&mut sys).unwrap();
+        let before = *store.header();
+        let mut sink = Sink {
+            sys: RefuseSubmit {
+                sys: &mut sys,
+                refused,
+                submits: 0,
+            },
+            store,
+        };
+        let mut log = Log(denials(1..=12));
+        let mut drain = AuditDrain::new();
+        let mut busy = BusyDrains::default();
+        let first = drain.drain(&mut log, &mut sink, &mut |_| {});
+        if sink.sys.submits < refused {
+            // Past the append's last submit: every point has been refused once.
+            assert!(first.is_ok());
+            assert!(refused > 3, "an append takes several requests");
+            break;
+        }
+        assert_eq!(
+            first,
+            Err(DrainError::Persist(Error::WouldBlock)),
+            "submit {refused}"
+        );
+        assert_eq!(busy.failed(Error::WouldBlock), PersistFailure::Retry);
+        assert_eq!(*sink.store.header(), before, "submit {refused}");
+        assert_eq!(drain.next_since(), 1);
+
+        let summary = drain.drain(&mut log, &mut sink, &mut |_| {}).unwrap();
+        busy.kept();
+        assert_eq!(summary.records, 12);
+        assert_eq!(drain.next_since(), 13);
+        let header = *sink.store.header();
+        assert_eq!((header.records, header.next_since), (12, 13));
+        let bytes = committed(&mut sys, AUDIT_LOG_NAME);
+        for (index, sequence) in (1..=12).enumerate() {
+            assert_eq!(word(&bytes[(index + 1) * 128..], 0), sequence);
+        }
+        let entry = DIRECTORY.open(&mut sys, AUDIT_LOG_NAME).unwrap();
+        assert_eq!(verify(&mut sys, &entry).unwrap(), Ok(header));
+        refused += 1;
+    }
+}
+
+/// #649: the store's own `ENOSPC` (its live-byte budget), which comes with a completion, is no
+/// busy queue: the audit service aborts on it as before.
+#[test]
+fn a_store_out_of_space_still_aborts_the_audit_service() {
+    use crate::audit_reader::{AuditDrain, BusyDrains, DrainError, PersistFailure};
+    use clean_slate_native_abi::status::STATUS_ENOSPC;
+    let mut sys = store_kernel();
+    let (mut store, _) = AuditStore::open(&mut sys, DIRECTORY).unwrap();
+    store.begin_boot(&mut sys).unwrap();
+    sys.set_object_budget(8);
+    let mut sink = Sink {
+        sys: RefuseSubmit {
+            sys: &mut sys,
+            refused: 0,
+            submits: 0,
+        },
+        store,
+    };
+    let failed = drain_once(&mut sink);
+    assert_eq!(
+        failed,
+        Err(DrainError::Persist(Error::Failed(STATUS_ENOSPC)))
+    );
+    assert_eq!(
+        BusyDrains::default().failed(Error::Failed(STATUS_ENOSPC)),
+        PersistFailure::Abort
+    );
+
+    fn drain_once(sink: &mut Sink<'_>) -> Result<crate::audit_reader::DrainSummary, DrainError> {
+        AuditDrain::new().drain(&mut Log(denials(1..=2)), sink, &mut |_| {})
+    }
+}
+
+/// #649: busy drains in a row are retried, said every [`AUDIT_BUSY_DRAINS_REPORTED`] of them,
+/// and counted afresh after a drain keeps its batch.
+#[test]
+fn busy_drains_are_reported_every_so_many() {
+    use crate::audit_reader::{BusyDrains, PersistFailure, AUDIT_BUSY_DRAINS_REPORTED};
+    let mut busy = BusyDrains::default();
+    for round in 1..=2 {
+        for _ in 1..AUDIT_BUSY_DRAINS_REPORTED {
+            assert_eq!(busy.failed(Error::WouldBlock), PersistFailure::Retry);
+        }
+        assert_eq!(
+            busy.failed(Error::WouldBlock),
+            PersistFailure::RetryAndReport(round * AUDIT_BUSY_DRAINS_REPORTED)
+        );
+    }
+    busy.kept();
+    assert_eq!(busy.failed(Error::WouldBlock), PersistFailure::Retry);
+    assert_eq!(busy.failed(Error::Gone), PersistFailure::Abort);
+}
+
+/// A store one record short of a full segment: its header and the next sequence.
+fn one_record_short(sys: &mut FakeKernel) -> (AuditStore, u64) {
+    let (mut store, _) = AuditStore::open(sys, DIRECTORY).unwrap();
+    store.begin_boot(sys).unwrap();
+    let sequence = fill_segment(sys, &mut store, 1);
+    store
+        .append(
+            sys,
+            &denials(sequence..=sequence + 5),
+            |_| true,
+            None,
+            sequence + 6,
+        )
+        .unwrap();
+    assert_eq!(store.header().records, AUDIT_SEGMENT_MAX_RECORDS - 1);
+    (store, sequence + 6)
+}
+
+/// Both segments verify, `audit.log` chains from `audit.old`, and the records in them are
+/// sequences `1..=last`, each once and in order.
+fn every_record_once(sys: &mut FakeKernel, last: u64) {
+    let old_entry = DIRECTORY.open(sys, AUDIT_OLD_NAME).unwrap();
+    let old = verify(sys, &old_entry)
+        .unwrap()
+        .expect("audit.old verifies");
+    assert_eq!(old.records, AUDIT_SEGMENT_MAX_RECORDS - 1);
+    let log_entry = DIRECTORY.open(sys, AUDIT_LOG_NAME).unwrap();
+    let log = verify(sys, &log_entry)
+        .unwrap()
+        .expect("audit.log verifies");
+    assert_eq!(log.anchor, old.head);
+    let mut sequences = Vec::new();
+    for name in [AUDIT_OLD_NAME, AUDIT_LOG_NAME] {
+        let bytes = committed(sys, name);
+        let records = header_of(&bytes).records as usize;
+        for index in 1..=records {
+            sequences.push(word(&bytes[index * 128..], 0));
+        }
+    }
+    assert_eq!(sequences, (1..=last).collect::<Vec<_>>());
+}
+
+/// #649 MF1: a rotation interrupted by a busy refusal, at any of its requests, never loses the
+/// full segment. Retried, the append finishes the rotation without renaming anything over
+/// `audit.old`; reopened instead (the service restarted), the store recovers with nothing lost,
+/// and its next append keeps every record once.
+#[test]
+fn a_rotation_a_busy_refusal_interrupts_loses_no_segment() {
+    let mut damaged = Vec::new();
+    for retry in [true, false] {
+        let mut refused = 1;
+        loop {
+            let mut sys = store_kernel();
+            let (mut store, sequence) = one_record_short(&mut sys);
+            let batch = denials(sequence..=sequence + 1);
+            let mut refusing = RefuseSubmit {
+                sys: &mut sys,
+                refused,
+                submits: 0,
+            };
+            let first = store.append(
+                &mut clean_slate_runtime::storage::QueueAware(&mut refusing),
+                &batch,
+                |_| true,
+                None,
+                sequence + 2,
+            );
+            if refusing.submits < refused {
+                assert!(first.is_ok());
+                assert!(refused > 5, "a rotation takes several requests");
+                break;
+            }
+            assert_eq!(first, Err(Error::WouldBlock), "submit {refused}");
+            let mut store = if retry {
+                store
+            } else {
+                let (store, report) = AuditStore::open(&mut sys, DIRECTORY).unwrap();
+                // The full segment is never damaged. The new one is reported damaged when the
+                // refusal fell between its header's write and its length's commit: open reads
+                // the staged header against the committed length (the header/length window,
+                // detected and set aside as `audit.bad`, never silent).
+                assert_eq!(report.old_damage, None, "submit {refused}");
+                if report.log_damage.is_some() {
+                    assert_eq!(report.log_damage, Some(Damage::Length), "submit {refused}");
+                    assert!(DIRECTORY.open(&mut sys, AUDIT_BAD_NAME).is_ok());
+                    damaged.push(refused);
+                }
+                // Every record of the full segment, and the batch's when its commit was staged.
+                let kept = store.header().next_since - sequence;
+                assert_eq!(
+                    report.verified,
+                    AUDIT_SEGMENT_MAX_RECORDS - 1 + kept,
+                    "submit {refused}"
+                );
+                store
+            };
+            // A reader restarted with the store resumes at its cursor.
+            let resume = store.header().next_since;
+            let rest: Vec<_> = batch
+                .iter()
+                .filter(|event| word(&event[..], 0) >= resume)
+                .copied()
+                .collect();
+            store
+                .append(&mut sys, &rest, |_| true, None, sequence + 2)
+                .unwrap();
+            // What is staged is durable at the next commit, anyone's.
+            DIRECTORY.commit(&mut sys).unwrap();
+            every_record_once(&mut sys, sequence + 1);
+            refused += 1;
+        }
+    }
+    // The header/length window: the new segment's header staged, and its length's table read
+    // or write refused (#649 follow-up). Nothing was lost at either point.
+    assert_eq!(damaged.len(), 2, "{damaged:?}");
+    assert_eq!(damaged[1], damaged[0] + 1);
+}
+
+/// A sink whose store queue is busy for its next `busy` persists, keeping what it is given.
+struct BusySink {
+    busy: u32,
+    kept: Vec<[u8; AUDIT_EVENT_SIZE_BYTES]>,
+    persists: usize,
+}
+
+impl crate::audit_reader::AuditSink for BusySink {
+    fn persist(&mut self, batch: &[[u8; AUDIT_EVENT_SIZE_BYTES]], _: u64) -> Result<(), Error> {
+        self.persists += 1;
+        if self.busy > 0 {
+            self.busy -= 1;
+            return Err(Error::WouldBlock);
+        }
+        self.kept.extend_from_slice(batch);
+        Ok(())
+    }
+}
+
+/// The kernel's log, counting its reads.
+struct CountedLog {
+    log: Log,
+    reads: usize,
+}
+
+impl crate::audit_reader::AuditLogSource for CountedLog {
+    fn read(
+        &mut self,
+        since: u64,
+        out: &mut crate::audit_reader::AuditReadBuffer,
+    ) -> Result<usize, u64> {
+        self.reads += 1;
+        self.log.read(since, out)
+    }
+}
+
+/// #649 S1: while the store's queue is busy the drain keeps the batch it read and reads the log
+/// no more; the batch is kept once when the queue frees, and records the log took meanwhile are
+/// read by the next drain, none lost. The busy drains are still said every so many.
+#[test]
+fn a_busy_drain_keeps_its_batch_and_reads_nothing_more() {
+    use crate::audit_reader::{
+        AuditDrain, BusyDrains, DrainError, PersistFailure, AUDIT_BUSY_DRAINS_REPORTED,
+    };
+    let mut log = CountedLog {
+        log: Log(denials(1..=5)),
+        reads: 0,
+    };
+    let mut sink = BusySink {
+        busy: AUDIT_BUSY_DRAINS_REPORTED,
+        kept: Vec::new(),
+        persists: 0,
+    };
+    let mut drain = AuditDrain::new();
+    let mut busy = BusyDrains::default();
+    for count in 1..=AUDIT_BUSY_DRAINS_REPORTED {
+        assert_eq!(
+            drain.drain(&mut log, &mut sink, &mut |_| {}),
+            Err(DrainError::Persist(Error::WouldBlock))
+        );
+        let expected = if count == AUDIT_BUSY_DRAINS_REPORTED {
+            PersistFailure::RetryAndReport(count)
+        } else {
+            PersistFailure::Retry
+        };
+        assert_eq!(busy.failed(Error::WouldBlock), expected);
+        assert_eq!(log.reads, 1, "the log is read once");
+        assert_eq!(drain.next_since(), 1);
+        if count == 1 {
+            // Records the log takes while the drain holds its batch.
+            log.log.0.extend(denials(6..=9));
+        }
+    }
+    let summary = drain.drain(&mut log, &mut sink, &mut |_| {}).unwrap();
+    busy.kept();
+    assert_eq!((summary.records, log.reads), (5, 1));
+    assert_eq!(sink.kept, denials(1..=5));
+    assert_eq!(drain.next_since(), 6);
+    let summary = drain.drain(&mut log, &mut sink, &mut |_| {}).unwrap();
+    assert_eq!(summary.records, 4);
+    assert_eq!(sink.kept, denials(1..=9));
+    assert_eq!(drain.next_since(), 10);
+}
+
+/// #649 S2: the stop's drain waits for room in the store's queue, a bounded number of times,
+/// reading the log once; it gives up with the busy refusal, and any other failure is not
+/// retried.
+#[test]
+fn the_stop_drain_waits_a_bounded_time_for_a_busy_queue() {
+    use crate::audit_reader::{AuditDrain, DrainError, AUDIT_STOP_BUSY_TRIES};
+    let stop = |busy: u32| {
+        let mut log = CountedLog {
+            log: Log(denials(1..=3)),
+            reads: 0,
+        };
+        let mut sink = BusySink {
+            busy,
+            kept: Vec::new(),
+            persists: 0,
+        };
+        let mut waits = 0;
+        let drained =
+            AuditDrain::new().drain_at_stop(&mut log, &mut sink, &mut |_| {}, &mut || waits += 1);
+        (
+            drained.map(|summary| summary.records),
+            waits,
+            log.reads,
+            sink,
+        )
+    };
+    let (drained, waits, reads, sink) = stop(3);
+    assert_eq!((drained, waits, reads), (Ok(3), 3, 1));
+    assert_eq!(sink.kept, denials(1..=3));
+    let (drained, waits, reads, sink) = stop(u32::MAX);
+    assert_eq!(drained, Err(DrainError::Persist(Error::WouldBlock)));
+    assert_eq!(
+        (waits, reads, sink.persists),
+        (AUDIT_STOP_BUSY_TRIES - 1, 1, AUDIT_STOP_BUSY_TRIES as usize)
+    );
+    struct Failing;
+    impl crate::audit_reader::AuditSink for Failing {
+        fn persist(&mut self, _: &[[u8; AUDIT_EVENT_SIZE_BYTES]], _: u64) -> Result<(), Error> {
+            Err(Error::Failed(STATUS_EIO))
+        }
+    }
+    let mut waits = 0;
+    let failed = AuditDrain::new().drain_at_stop(
+        &mut Log(denials(1..=3)),
+        &mut Failing,
+        &mut |_| {},
+        &mut || waits += 1,
+    );
+    assert_eq!(
+        (failed, waits),
+        (Err(DrainError::Persist(Error::Failed(STATUS_EIO))), 0)
+    );
+}

@@ -176,8 +176,11 @@ fn set_progress(pid: u64, request: &LinuxSyscallRequest, progress: u64) {
 pub(crate) fn end_syscall(pid: u64) {
     if let Some(index) = op_index(pid) {
         let op = home().ops[index].take();
-        // An abandoned request still holds a queue slot until polled; poll it once so a
-        // completed one is freed. One still in service is freed by its completion.
+        // A request still here holds the caller's one queue slot (#649) until polled; a
+        // completed one stays `Done` until then, so poll it once to free it. None is still in
+        // flight here: a step that submits always returns its restart (`object_request`
+        // blocks, and `step!` passes the restart on), and a Linux syscall is never
+        // interrupted, so a syscall only ends after its request's poll took the completion.
         if let Some(op) = op.filter(|op| op.request_id != 0) {
             let mut scratch = [0u8; OBJECT_MAX_PAYLOAD_BYTES];
             let _ = object_queue_poll(HolderId(pid), op.request_id, &mut scratch);

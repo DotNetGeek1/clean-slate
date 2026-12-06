@@ -1109,6 +1109,36 @@ fn refusal(error: DirectoryError) -> Error {
     })
 }
 
+/// #649: the storage calls through `sys`, with a request the kernel refused to queue failing
+/// with [`Error::WouldBlock`] instead of [`Error::Failed`]`(STATUS_ENOSPC)`. The kernel refuses
+/// a submit (`OBJECT_SUBOP_SUBMIT`, `SUBMIT_AT`, `SUBMIT_V2`) with `ENOSPC` when its request
+/// queue has no slot for the caller: the caller holds its one slot, or other clients hold every
+/// slot clients may. Nothing was queued and nothing changed, so the same call can be made again
+/// later. A request the store refuses for its live-byte budget still fails `ENOSPC`: that comes
+/// with its completion, not at submit. Every call through it is a storage client's as before;
+/// only a caller that passes this instead of `sys` sees the difference.
+pub struct QueueAware<'a, S: Syscalls>(pub &'a mut S);
+
+impl<S: Syscalls> Syscalls for QueueAware<'_, S> {
+    fn syscall(&mut self, nr: u64, args: [u64; 6]) -> u64 {
+        self.0.syscall(nr, args)
+    }
+
+    fn call(&mut self, nr: u64, args: [u64; 6]) -> Result<u64, Error> {
+        use clean_slate_native_abi::object::OBJECT_SUBOP_SUBMIT;
+        use clean_slate_native_abi::status::STATUS_ENOSPC;
+        let raw = self.0.syscall(nr, args);
+        let submit = matches!(
+            args[0],
+            OBJECT_SUBOP_SUBMIT | OBJECT_SUBOP_SUBMIT_AT | OBJECT_SUBOP_SUBMIT_V2
+        );
+        if nr == SYSCALL_NR_CAP_OBJECT && submit && raw == STATUS_ENOSPC {
+            return Err(Error::WouldBlock);
+        }
+        Error::check(raw)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2005,6 +2035,59 @@ mod tests {
         assert_eq!(
             client.commit(&mut sys, FOLDER).map(|r| r.status),
             Err(Error::Failed(STATUS_EACCES))
+        );
+    }
+
+    /// #649: through [`QueueAware`], a submit the kernel refused to queue fails `WouldBlock`
+    /// on every submit path (a request frame, a shared buffer, v2), with nothing staged, and the
+    /// same call made again goes through. A caller passing `sys` itself sees the `ENOSPC` it
+    /// always did, and the store's live-byte budget, which comes with the completion, is
+    /// `Failed(ENOSPC)` either way.
+    #[test]
+    fn a_queue_refusal_is_would_block_only_through_queue_aware() {
+        use crate::buffer::SharedBuffer;
+        let mut sys = FakeKernel::new();
+        sys.grant_object(OBJECT.handle(), OBJECT.id(), true);
+        sys.answer_next(SYSCALL_NR_CAP_OBJECT, STATUS_ENOSPC);
+        assert_eq!(
+            OBJECT.write_at(&mut QueueAware(&mut sys), 0, b"x"),
+            Err(Error::WouldBlock)
+        );
+        assert_eq!(sys.object_staged(OBJECT.id()), None);
+        OBJECT.write_at(&mut QueueAware(&mut sys), 0, b"x").unwrap();
+        sys.answer_next(SYSCALL_NR_CAP_OBJECT, STATUS_ENOSPC);
+        assert_eq!(
+            OBJECT.write_at(&mut sys, 0, b"x"),
+            Err(Error::Failed(STATUS_ENOSPC))
+        );
+
+        let buffer = SharedBuffer::allocate(&mut sys, 4096).unwrap();
+        sys.answer_next(SYSCALL_NR_CAP_OBJECT, STATUS_ENOSPC);
+        assert_eq!(
+            OBJECT.write_from(&mut QueueAware(&mut sys), 0, buffer.handle(), 0, 16),
+            Err(Error::WouldBlock)
+        );
+
+        sys.set_object_budget(8);
+        assert_eq!(
+            OBJECT.write_at(&mut QueueAware(&mut sys), 0, b"too many bytes"),
+            Err(Error::Failed(STATUS_ENOSPC))
+        );
+
+        let (mut sys, mut buffer) = v2_kernel(unsupported);
+        sys.refuse = Some(STATUS_ENOSPC);
+        let mut client = StorageV2::new(0x48, &mut buffer, 0, 64).unwrap();
+        assert_eq!(
+            client
+                .commit(&mut QueueAware(&mut sys), FOLDER)
+                .map(|r| r.status),
+            Err(Error::WouldBlock)
+        );
+        assert_eq!(
+            client
+                .commit(&mut QueueAware(&mut sys), FOLDER)
+                .map(|r| r.status),
+            Ok(V2Status::Unsupported)
         );
     }
 }
