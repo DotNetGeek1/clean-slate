@@ -38,5 +38,5 @@ reference = "#660"
 [[entry]]
 pages = 29
 change = "clean-slate-store built at opt-level s; its extent crypto moved to clean-slate-store-crypto, which stays at the default level"
-reason = "Size headroom for the rest of the SlateFS engine within the design budget, keeping extent sealing and opening off the size-optimised code; the cap now tracks the image at 37"
+reason = "Size headroom for the rest of the SlateFS engine within the design budget, instantiating the extent crypto outside the size-optimised crate; the cap now tracks the image at 37"
 reference = "#660"

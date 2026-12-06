@@ -2,10 +2,12 @@
 //! of `chacha20` and `poly1305` (`--cfg chacha20_force_soft --cfg poly1305_force_soft`, set
 //! for those targets in `.cargo/config.toml`). Without them a debug build crashes LLVM inside
 //! those crates, and a release build would put SIMD code where the kernel does not save XMM
-//! state. This script runs before the crates compile, so a build that lost the cfgs (a
-//! `RUSTFLAGS` variable replaces the config's lists) stops here with a readable message.
-//! `src/lib.rs` repeats the check as a `compile_error!`; `store/build.rs` has the same check
-//! for the store.
+//! state. A build that lost the cfgs (a `RUSTFLAGS` variable replaces the config's lists)
+//! stops here with a readable message. Cargo runs this script before it compiles this crate,
+//! but not before the crate's dependencies, which build in parallel: a debug build may crash
+//! LLVM in `chacha20` or `poly1305` first, and then this message is the explanation to look
+//! for, not a guarantee that the crash cannot happen. `src/lib.rs` repeats the check as a
+//! `compile_error!`; `store/build.rs` has the same check for the store.
 
 use std::env;
 use std::process::ExitCode;

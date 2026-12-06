@@ -6,7 +6,9 @@
 //! opening were measured 20 to 30% slower there (`docs/SLATEFS-CORE.md`, amendment log). This
 //! crate instantiates them itself and builds at the default level; the store calls only the
 //! three functions below. They are `#[inline(never)]` so link-time optimisation does not copy
-//! their bodies back into the store's `"s"` code.
+//! their bodies back into the store's `"s"` code. That recovers part of the loss, not all of
+//! it: on the host, sealing and opening are still about 15% and 10% slower than with the store
+//! at the default level. The cause is not established (two hypotheses in the amendment log).
 //!
 //! Each function is the RustCrypto call `store/src/slatefs/crypto.rs` made before, unchanged:
 //! the same crates, versions and features, so the same bytes and the same failures. Key

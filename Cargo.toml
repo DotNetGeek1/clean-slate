@@ -71,7 +71,8 @@ opt-level = "s"
 
 # The storage service image is held to a measured size and a design budget (#660, kernel
 # spawn.rs). The store builds for size; its extent crypto is instantiated in
-# clean-slate-store-crypto, which keeps the default level so sealing and opening keep their
-# speed (docs/SLATEFS-CORE.md, amendment log).
+# clean-slate-store-crypto at the default level, which recovers part of the loss: on the host,
+# sealing and opening an extent are still about 15% and 10% slower than with the store at the
+# default level (docs/SLATEFS-CORE.md, amendment log "Store optimised for size").
 [profile.release.package.clean-slate-store]
 opt-level = "s"
