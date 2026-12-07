@@ -672,16 +672,20 @@ extern "C" fn clean_slate_complete_blocked_syscall_resume() -> u64 {
         let resume = take_blocked_resume(index);
         let frame = unsafe { &mut *(frame_ptr as *mut SyscallContext) };
         apply_blocked_resume(frame, resume, outcome);
-        // A personality traces the resume and, after a timeout, drops the restart state its
-        // handler left behind (#439).
+        // A personality traces the resume and, after a restart wait's timeout, drops the restart
+        // state its handler left behind (#439). A retry wait (#688) is traced only: its handler
+        // runs again and completes the timeout itself.
         #[cfg(not(any(
             feature = "m1-self-test",
             feature = "m2-double-fault-self-test",
             feature = "m2-timer-self-test"
         )))]
-        if let BlockedResume::RestartSyscall { nr, .. } = resume {
+        if let BlockedResume::RestartSyscall { nr, .. } | BlockedResume::RetrySyscall { nr } =
+            resume
+        {
             let pid = scheduler.threads[index].owner_process_id;
-            crate::process::personality::on_restartable_wait_resumed(pid, nr, outcome);
+            let retry = matches!(resume, BlockedResume::RetrySyscall { .. });
+            crate::process::personality::on_restartable_wait_resumed(pid, nr, outcome, retry);
         }
         #[cfg(feature = "m9-block-wake-self-test")]
         crate::selftest::m9_block_wake::on_blocked_syscall_resumed(outcome, frame.rax);

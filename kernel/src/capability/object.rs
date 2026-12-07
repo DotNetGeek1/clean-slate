@@ -8364,37 +8364,125 @@ mod tests {
         assert!(queue.slots.iter().all(|slot| slot.state == SlotState::Free));
     }
 
+    /// #688 (review S3): the lines of `code`, the non-test part of a source file, that could
+    /// free a queue slot without waking the waiters for one: a free slot (`::free()`) anywhere
+    /// but `release_slot`, a fresh slot built whole (`let mut slot = ...`) or the queue's
+    /// constructor; and `SlotState::Free` anywhere but a comparison, a match pattern, or the
+    /// slot's own constructor (`const fn free`): an assignment (`slot.state =
+    /// SlotState::Free`) or a struct literal (`state: SlotState::Free`). Also reports whether
+    /// `release_slot` was found.
+    fn slot_free_violations(code: &str) -> (std::vec::Vec<std::string::String>, bool) {
+        const FREE: &str = "SlotState::Free";
+        let code = code.split("\nmod tests {").next().unwrap_or(code);
+        // The function the line is in, by its header, and the header's indentation.
+        let mut scope: Option<(&str, usize)> = None;
+        let mut found = std::vec::Vec::new();
+        let mut release_seen = false;
+        for raw in code.lines() {
+            let indent = raw.len() - raw.trim_start().len();
+            let line = raw.trim();
+            if scope.is_some_and(|(_, at)| at == indent && line == "}") {
+                scope = None;
+                continue;
+            }
+            if line.starts_with("//") {
+                continue;
+            }
+            for header in ["fn release_slot(", "const fn free("] {
+                if scope.is_none() && line.contains(header) {
+                    scope = Some((header, indent));
+                    release_seen |= header == "fn release_slot(";
+                }
+            }
+            let within = |header: &str| scope.is_some_and(|(name, _)| name == header);
+            if line.contains("::free()") {
+                let built_whole = line.starts_with("let mut slot = ObjectRequestSlot::free();")
+                    || line.starts_with("slots: [ObjectRequestSlot::free();");
+                let released =
+                    within("fn release_slot(") && line == "*slot = ObjectRequestSlot::free();";
+                if !built_whole && !released {
+                    found.push(line.to_owned());
+                }
+            }
+            let mut rest = line;
+            while let Some(at) = rest.find(FREE) {
+                let before = rest[..at].trim_end();
+                let after = rest[at + FREE.len()..].trim_start();
+                let read = before.ends_with("==")
+                    || before.ends_with("!=")
+                    || after.starts_with("=>")
+                    || after.starts_with('|')
+                    || after.starts_with(')');
+                if !read && !within("const fn free(") {
+                    found.push(line.to_owned());
+                }
+                rest = &rest[at + FREE.len()..];
+            }
+        }
+        (found, release_seen)
+    }
+
     /// #688: a slot returns to free only through [`release_slot`], which wakes the waiters for
-    /// one, so a new release path cannot forget the wake. Otherwise a slot is only built whole
-    /// (`let mut slot = ...`) or made by the queue's constructor.
+    /// one, so a new release path cannot forget the wake.
     #[test]
     fn a_slot_is_freed_only_through_release_slot() {
         for (file, code) in [
             ("object.rs", include_str!("object.rs")),
             ("object_v2.rs", include_str!("object_v2.rs")),
         ] {
-            let code = code.split("\nmod tests {").next().unwrap_or(code);
-            let mut in_release = false;
-            let mut seen = 0;
-            for line in code.lines().map(str::trim) {
-                if line.starts_with("fn release_slot(") {
-                    in_release = true;
-                } else if line == "}" {
-                    in_release = false;
-                }
-                if !line.contains("ObjectRequestSlot::free()") || line.starts_with("//") {
-                    continue;
-                }
-                seen += 1;
-                let allowed = line.starts_with("let mut slot = ObjectRequestSlot::free();")
-                    || line.starts_with("slots: [ObjectRequestSlot::free();")
-                    || (in_release && line == "*slot = ObjectRequestSlot::free();");
-                assert!(
-                    allowed,
-                    "{file}: a slot freed outside release_slot: `{line}`"
-                );
-            }
-            assert!(seen > 0, "{file}: the scan found no slot construction");
+            let (found, _) = slot_free_violations(code);
+            assert!(
+                found.is_empty(),
+                "{file}: a slot freed without a wake: {found:?}"
+            );
         }
+        assert!(
+            slot_free_violations(include_str!("object.rs")).1,
+            "the scan no longer finds release_slot"
+        );
+    }
+
+    /// #688 review S3: the scan above is not blind: it catches each way of freeing a slot, and
+    /// lets the reads and the two permitted writes through.
+    #[test]
+    fn the_slot_free_scan_catches_every_form() {
+        let wrap =
+            |body: &str| std::format!("impl X {{\n    fn f() {{\n        {body}\n    }}\n}}\n");
+        for bad in [
+            "self.slots[i] = ObjectRequestSlot::free();",
+            "*slot = Self::free();",
+            "slot.state = SlotState::Free;",
+            "self.slots[i].state = SlotState::Free;",
+            "*slot = ObjectRequestSlot { state: SlotState::Free, ..*slot };",
+            "let s = ObjectRequestSlot {",
+        ] {
+            let code = if bad.ends_with('{') {
+                wrap(&std::format!(
+                    "{bad}\n            state: SlotState::Free,\n        }};"
+                ))
+            } else {
+                wrap(bad)
+            };
+            assert!(!slot_free_violations(&code).0.is_empty(), "missed `{bad}`");
+        }
+        for fine in [
+            "if slot.state == SlotState::Free {}",
+            "let busy = slot.state != SlotState::Free;",
+            "SlotState::Free => Err(SyscallQueueError::InvalidRequest),",
+            "let gone = matches!(slot.state, SlotState::Free);",
+            "let mut slot = ObjectRequestSlot::free();",
+            "// slot.state = SlotState::Free;",
+        ] {
+            let found = slot_free_violations(&wrap(fine)).0;
+            assert!(found.is_empty(), "flagged `{fine}`: {found:?}");
+        }
+        let permitted = "impl ObjectRequestSlot {\n    const fn free() -> Self {\n        Self {\n            state: SlotState::Free,\n        }\n    }\n}\nfn release_slot(slot: &mut ObjectRequestSlot) {\n    *slot = ObjectRequestSlot::free();\n    wake();\n}\n";
+        assert_eq!(
+            slot_free_violations(permitted),
+            (std::vec::Vec::new(), true)
+        );
+        // Outside those functions the same lines are caught.
+        let outside = "fn other(slot: &mut ObjectRequestSlot) {\n    *slot = ObjectRequestSlot::free();\n    let s = Slot { state: SlotState::Free };\n}\n";
+        assert_eq!(slot_free_violations(outside).0.len(), 2);
     }
 }

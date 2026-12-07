@@ -78,6 +78,13 @@ const PROBES: &[ProbeSpec] = &[
     },
 ];
 
+/// #688: the errno a Linux storage syscall fails with once its wait for a queue slot is spent,
+/// and BusyBox's message for it.
+const BUSY_ERRNO: u64 = 11;
+const BUSY_STRERROR: &str = "Resource temporarily unavailable";
+/// Cycles whose `busy-bound` failure the kernel reports (its count is the cycle number).
+const BUSY_FAIL_REPORT_CYCLES: [u64; 5] = [1, 2, 3, 4, 8];
+
 /// Linux processes the `fanout` probe must hold alive at once (its shell, three inner
 /// shells, nine `sleep`s).
 const FANOUT_LINUX_PROCS: u64 = 13;
@@ -507,19 +514,33 @@ fn validate_probes(lines: &[&str], launches: &[Launch], cycles: u64) -> Result<(
                          that a released slot ended"
                     ));
                 }
-                if has("No space left") || has("Resource temporarily unavailable") {
+                if has("No space left") || has(BUSY_STRERROR) || has("[LNX ] busy fail ") {
                     return Err(format!("{name}@{cycle}: the write failed"));
                 }
             }
             "busy-bound" => {
                 let fails = field_u64(payload, "busy_fails")?;
-                if fails == 0
-                    || !has(&format!("[LNX ] storage busy pid={pid} "))
-                    || !has("Resource temporarily unavailable")
-                    || has("No space left")
-                {
+                if fails == 0 || !has(BUSY_STRERROR) || has("No space left") {
                     return Err(format!(
-                        "{name}@{cycle}: expected EAGAIN after the busy bound, got busy_fails={fails}"
+                        "{name}@{cycle}: expected errno {BUSY_ERRNO} after the busy bound, got \
+                         busy_fails={fails}"
+                    ));
+                }
+                // The kernel's report is rate-limited (the first four failures, then each power
+                // of two); only this probe fails a busy wait, so its failure is the cycle's
+                // number and is reported in cycles 1 to 4 and 8. Any report is this pid's write
+                // failing with the busy errno.
+                let report = format!("[LNX ] busy fail pid={pid} ");
+                let reports: Vec<&&str> = window.iter().filter(|l| l.contains(&report)).collect();
+                let expected = BUSY_FAIL_REPORT_CYCLES.contains(&cycle);
+                let right = reports
+                    .iter()
+                    .all(|l| l.contains(&format!(" nr=1 errno={BUSY_ERRNO} n={cycle}")));
+                if reports.len() != usize::from(expected) || !right {
+                    return Err(format!(
+                        "{name}@{cycle}: expected {} `{report}nr=1 errno={BUSY_ERRNO} n={cycle}` \
+                         line(s), found {reports:?}",
+                        usize::from(expected)
                     ));
                 }
             }

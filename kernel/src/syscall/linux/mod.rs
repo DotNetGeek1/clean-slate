@@ -177,9 +177,10 @@ pub(crate) fn dispatch_with(
         if block::is_block_restart_result(result) {
             continue;
         }
-        // #688: the syscall is complete, so a wait it had for an object queue slot is over.
+        // #688: the syscall is complete, so a wait it had for an object queue slot is over
+        // (and reported if its bound was spent and it failed).
         #[cfg(clean_slate_linux_rootfs)]
-        crate::process::linux_fs::busy_wait::end_syscall(pid);
+        crate::process::linux_fs::busy_wait::end_syscall(pid, result);
         #[cfg(feature = "m9-linux-trace")]
         trace::record_syscall(pid, generation, &request, handler.is_some(), result);
         #[cfg(feature = "m8-linux-dispatch-self-test")]
@@ -270,14 +271,22 @@ pub(crate) fn register_personality() {
     crate::process::personality::register_personality_hooks(&LINUX_PERSONALITY_HOOKS);
 }
 
-/// A restartable wait is over: trace it (`m9-linux-trace`) and, after a timeout, drop the
-/// restart state the handler left behind ([`complete_timed_out_linux_wait`]).
+/// A restartable wait is over: trace it (`m9-linux-trace`, Linux processes only) and, after a
+/// restart wait's timeout, drop the restart state the handler left behind
+/// ([`complete_timed_out_linux_wait`]). A retry wait (`retry`: a Linux storage syscall waiting
+/// for a queue slot, #688, or a native retry wait) is only traced: its handler runs again and
+/// completes the timeout itself, and a native one's `nr` is not a Linux syscall number.
 #[cfg(not(any(
     feature = "m1-self-test",
     feature = "m2-double-fault-self-test",
     feature = "m2-timer-self-test"
 )))]
-fn linux_restartable_wait_resumed(pid: u64, nr: u64, outcome: crate::sched::wait::WaitOutcome) {
+fn linux_restartable_wait_resumed(
+    pid: u64,
+    nr: u64,
+    outcome: crate::sched::wait::WaitOutcome,
+    retry: bool,
+) {
     use crate::sched::wait::WaitOutcome;
     #[cfg(feature = "m9-linux-trace")]
     {
@@ -296,7 +305,7 @@ fn linux_restartable_wait_resumed(pid: u64, nr: u64, outcome: crate::sched::wait
             }
         }
     }
-    if outcome == WaitOutcome::TimedOut {
+    if outcome == WaitOutcome::TimedOut && !retry {
         complete_timed_out_linux_wait(pid, nr);
         #[cfg(feature = "m9-linux-runtime-self-test")]
         crate::selftest::m9_linux_runtime_latency::observe_timed_wait_resumed(pid, nr);

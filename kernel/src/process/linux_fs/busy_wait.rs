@@ -13,9 +13,15 @@
 //! written so far, through the handler's own result path, which moves the fd offset too.
 //!
 //! An entry lives from a syscall's first refusal until that syscall completes
-//! ([`end_syscall`], from the Linux dispatcher) or its process exits ([`release_for_process`]);
-//! an entry whose process is no longer that live instance is free, so a reused pid or a killed
-//! process can never inherit a deadline.
+//! ([`end_syscall`], from the Linux dispatcher) or its process is torn down
+//! ([`release_for_process`], from the object-queue teardown hook, exit and kill alike). Pids
+//! are never reused (`process::id_allocator`); as defence in depth an entry also names its
+//! process's instance generation, and one whose process is no longer that live instance counts
+//! as free, so no process can ever inherit another's deadline.
+//!
+//! A syscall that fails because its bound was spent is reported on the console when the
+//! dispatcher completes it with an error (not for a `/home` write's short count), rate-limited
+//! ([`report_due`]): `[LNX ] busy fail pid=P nr=N errno=E n=C`, `C` the failures so far.
 
 use clean_slate_linux_abi::{LinuxErrno, LinuxSyscallRequest, EAGAIN};
 use clean_slate_service_lifecycle::InstanceGeneration;
@@ -42,6 +48,9 @@ struct BusyWait {
     nr: u64,
     args: [u64; 6],
     deadline_ns: u64,
+    /// The bound is spent and the syscall was told to fail; kept until it completes, so the
+    /// dispatcher can report it if it does complete with an error.
+    failed: bool,
 }
 
 /// What a refused syscall does now.
@@ -53,12 +62,34 @@ pub(crate) enum BusyVerdict {
     Fail,
 }
 
-/// The syscalls waiting for a slot, by process.
-pub(crate) struct BusyWaits([Option<BusyWait>; BUSY_WAITS]);
+/// The syscalls waiting for a slot, by process, and how many rows are held, so the
+/// dispatcher's call on every Linux syscall returns at once when none is.
+pub(crate) struct BusyWaits {
+    rows: [Option<BusyWait>; BUSY_WAITS],
+    held: usize,
+}
 
 impl BusyWaits {
     pub(crate) const fn new() -> Self {
-        Self([None; BUSY_WAITS])
+        Self {
+            rows: [None; BUSY_WAITS],
+            held: 0,
+        }
+    }
+
+    fn set(&mut self, index: usize, wait: BusyWait) {
+        if self.rows[index].is_none() {
+            self.held += 1;
+        }
+        self.rows[index] = Some(wait);
+    }
+
+    fn clear(&mut self, index: usize) -> Option<BusyWait> {
+        let wait = self.rows[index].take();
+        if wait.is_some() {
+            self.held -= 1;
+        }
+        wait
     }
 
     /// `pid` (live instance `generation`) was refused a slot at `now_ns` in `request`. The
@@ -80,13 +111,13 @@ impl BusyWaits {
                 && wait.args == request.args
         };
         let index = match self
-            .0
+            .rows
             .iter()
             .position(|entry| entry.is_some_and(|w| this(&w)))
         {
             Some(index) => index,
             None => {
-                let free = self.0.iter().position(|entry| {
+                let free = self.rows.iter().position(|entry| {
                     entry.is_none_or(|wait| wait.pid == pid || !is_live(wait.pid, wait.generation))
                 });
                 let Some(index) = free else {
@@ -94,39 +125,69 @@ impl BusyWaits {
                     return BusyVerdict::Fail;
                 };
                 self.forget(pid);
-                self.0[index] = Some(BusyWait {
-                    pid,
-                    generation,
-                    nr: request.nr,
-                    args: request.args,
-                    deadline_ns: now_ns.saturating_add(BUSY_WAIT_BOUND_NS),
-                });
+                self.set(
+                    index,
+                    BusyWait {
+                        pid,
+                        generation,
+                        nr: request.nr,
+                        args: request.args,
+                        deadline_ns: now_ns.saturating_add(BUSY_WAIT_BOUND_NS),
+                        failed: false,
+                    },
+                );
                 index
             }
         };
-        let deadline_ns = self.0[index].map_or(0, |wait| wait.deadline_ns);
-        if now_ns >= deadline_ns {
-            self.0[index] = None;
+        let Some(mut wait) = self.rows[index] else {
+            return BusyVerdict::Fail;
+        };
+        if now_ns >= wait.deadline_ns {
+            wait.failed = true;
+            self.rows[index] = Some(wait);
             BusyVerdict::Fail
         } else {
-            BusyVerdict::Wait { deadline_ns }
-        }
-    }
-
-    /// `pid`'s syscall completed, or `pid` exited: its wait, if any, is over.
-    pub(crate) fn forget(&mut self, pid: u64) {
-        for entry in &mut self.0 {
-            if entry.is_some_and(|wait| wait.pid == pid) {
-                *entry = None;
+            BusyVerdict::Wait {
+                deadline_ns: wait.deadline_ns,
             }
         }
     }
 
-    /// Entries held, live or not (host tests).
+    /// `pid`'s syscall completed: its wait, if any, is over. Returns the syscall number of a
+    /// wait whose bound was spent ([`BusyVerdict::Fail`]), for the caller to report.
+    pub(crate) fn end(&mut self, pid: u64) -> Option<u64> {
+        if self.held == 0 {
+            return None;
+        }
+        let mut failed = None;
+        for index in 0..BUSY_WAITS {
+            if self.rows[index].is_some_and(|wait| wait.pid == pid) {
+                failed = self
+                    .clear(index)
+                    .filter(|wait| wait.failed)
+                    .map(|wait| wait.nr);
+            }
+        }
+        failed
+    }
+
+    /// `pid` exited or another syscall of its replaced this one: its wait, if any, is over.
+    pub(crate) fn forget(&mut self, pid: u64) {
+        let _ = self.end(pid);
+    }
+
+    /// Rows held, live or not (host tests).
     #[cfg(test)]
     fn held(&self) -> usize {
-        self.0.iter().flatten().count()
+        assert_eq!(self.held, self.rows.iter().flatten().count());
+        self.held
     }
+}
+
+/// #688 review S2: whether the `count`th bound failure is printed: the first four, then each
+/// power of two, so a program looping on a busy queue cannot flood the console.
+pub(crate) const fn report_due(count: u64) -> bool {
+    count <= 4 || count.is_power_of_two()
 }
 
 /// A syscall's result once its wait is spent with `done` bytes already written: the Linux
@@ -169,17 +230,20 @@ pub(crate) fn wait_for_slot(
     ctx: &mut LinuxSyscallContext<'_>,
     key: WaitKey,
 ) -> Result<u64, LinuxErrno> {
-    let verdict = if crate::time::tsc_hz().is_some() {
-        busy().refused(
-            ctx.pid,
-            ctx.instance_generation,
-            request,
-            crate::time::monotonic_ns(),
-            |pid, generation| crate::process::live_instance_generation(pid) == Some(generation),
-        )
+    // Without a calibrated clock "now" is the end of time: the first refusal is already past
+    // its bound, and the row records the failure for the dispatcher to report.
+    let now_ns = if crate::time::tsc_hz().is_some() {
+        crate::time::monotonic_ns()
     } else {
-        BusyVerdict::Fail
+        u64::MAX
     };
+    let verdict = busy().refused(
+        ctx.pid,
+        ctx.instance_generation,
+        request,
+        now_ns,
+        |pid, generation| crate::process::live_instance_generation(pid) == Some(generation),
+    );
     match verdict {
         BusyVerdict::Wait { deadline_ns } => {
             #[cfg(feature = "m9-userspace-self-test")]
@@ -194,21 +258,51 @@ pub(crate) fn wait_for_slot(
         BusyVerdict::Fail => {
             #[cfg(feature = "m9-userspace-self-test")]
             FAILS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            crate::diagnostics::log::kernel_log_fmt(format_args!(
-                "[LNX ] storage busy pid={} nr={} errno=EAGAIN\n",
-                ctx.pid, request.nr
-            ));
             Err(EAGAIN)
         }
     }
 }
 
-/// The Linux dispatcher completed a syscall of `pid`: a wait it had is over.
-pub(crate) fn end_syscall(pid: u64) {
-    busy().forget(pid);
+/// Bound failures completed with an error so far (all of them, printed or not).
+static FAILURES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// The Linux dispatcher completed a syscall of `pid` with `result`: a wait it had is over. One
+/// whose bound was spent and that failed is reported, rate-limited ([`report_due`]); a
+/// `/home` write that returned its short count is not a failure and is not reported. The
+/// errno is printed as its number, whatever it is.
+pub(crate) fn end_syscall(pid: u64, result: Result<u64, LinuxErrno>) {
+    let (Some(nr), Err(errno)) = (busy().end(pid), result) else {
+        return;
+    };
+    let count = FAILURES.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+    if report_due(count) {
+        report_line(
+            pid,
+            nr,
+            errno,
+            count,
+            crate::diagnostics::log::kernel_log_fmt,
+        );
+    }
 }
 
-/// `pid` is exiting.
+/// The report of a bound failure: `[LNX ] busy fail pid=P nr=N errno=E n=C`, at most 63 bytes
+/// with its newline for a pid and count of up to 10 digits, a Linux syscall number (3) and an
+/// errno (4).
+fn report_line(
+    pid: u64,
+    nr: u64,
+    errno: LinuxErrno,
+    count: u64,
+    emit: impl FnOnce(core::fmt::Arguments<'_>),
+) {
+    emit(format_args!(
+        "[LNX ] busy fail pid={pid} nr={nr} errno={} n={count}\n",
+        errno.0
+    ));
+}
+
+/// `pid` is being torn down (exit or kill).
 pub(crate) fn release_for_process(pid: u64) {
     busy().forget(pid);
 }
@@ -243,8 +337,8 @@ mod tests {
                 deadline_ns: 7 * SECOND
             }
         );
-        // Woken by a free slot; the submit succeeds and the syscall completes.
-        waits.forget(1);
+        // Woken by a free slot; the submit succeeds and the syscall completes, unreported.
+        assert_eq!(waits.end(1), None);
         assert_eq!(waits.held(), 0);
         // The same syscall again (a loop writing the same buffer) starts a new bound.
         assert_eq!(
@@ -255,8 +349,8 @@ mod tests {
         );
     }
 
-    /// Past the bound it fails with `EAGAIN` and keeps nothing, so nothing further is
-    /// submitted for it.
+    /// Past the bound it fails with `EAGAIN`, and again if asked again in that run (nothing
+    /// further is submitted for it); its completion is reported once and keeps nothing.
     #[test]
     fn a_wait_past_the_bound_fails_with_eagain() {
         let mut waits = BusyWaits::new();
@@ -269,7 +363,64 @@ mod tests {
             waits.refused(1, LIVE, &request, 3 * SECOND, live),
             BusyVerdict::Fail
         );
+        assert_eq!(
+            waits.refused(1, LIVE, &request, 3 * SECOND, live),
+            BusyVerdict::Fail
+        );
         assert_eq!(after_bound(0), Err(EAGAIN));
+        assert_eq!(waits.end(1), Some(clean_slate_linux_abi::SYS_WRITE));
+        assert_eq!(waits.end(1), None);
+        assert_eq!(waits.held(), 0);
+    }
+
+    /// #688 review S2: without a clock every refusal fails at once (the glue passes the end of
+    /// time as "now"), and is still a failure the dispatcher reports.
+    #[test]
+    fn with_no_clock_a_refusal_fails_at_once() {
+        let mut waits = BusyWaits::new();
+        assert_eq!(
+            waits.refused(1, LIVE, &write(3, 10), u64::MAX, live),
+            BusyVerdict::Fail
+        );
+        assert_eq!(waits.end(1), Some(clean_slate_linux_abi::SYS_WRITE));
+    }
+
+    /// #688 review S2: the failure reports are bounded: the first four, then one per power of
+    /// two, so a million failures print 21 lines; each fits a 64-byte console line, its errno
+    /// printed as a number.
+    #[test]
+    fn failure_reports_are_rate_limited_and_short() {
+        let printed = (1..=1_000_000u64).filter(|n| report_due(*n)).count();
+        assert_eq!(printed, 4 + 17, "1..=4, then 8, 16, .., 2^19");
+        assert!(report_due(1) && report_due(4) && report_due(8) && !report_due(5));
+        let mut line = std::string::String::new();
+        report_line(
+            9_999_999_999,
+            999,
+            LinuxErrno(4095),
+            9_999_999_999,
+            |args| line = std::format!("{args}"),
+        );
+        assert!(line.len() <= 64, "{} bytes: {line:?}", line.len());
+        let mut line = std::string::String::new();
+        report_line(66, 1, EAGAIN, 3, |args| line = std::format!("{args}"));
+        assert_eq!(line, "[LNX ] busy fail pid=66 nr=1 errno=11 n=3\n");
+    }
+
+    /// The table's count of held rows matches its rows through every change, so the
+    /// dispatcher's per-syscall call returns at once when none is held.
+    #[test]
+    fn the_held_count_follows_the_rows() {
+        let mut waits = BusyWaits::new();
+        assert_eq!((waits.held(), waits.end(9)), (0, None));
+        waits.refused(1, LIVE, &write(3, 10), SECOND, live);
+        waits.refused(2, LIVE, &write(3, 10), SECOND, live);
+        // Another syscall of 1 replaces its row; a dead process's row is reused.
+        waits.refused(1, LIVE, &write(4, 10), SECOND, live);
+        waits.refused(3, LIVE, &write(3, 10), SECOND, |pid, _| pid != 2);
+        assert_eq!(waits.held(), 2);
+        waits.forget(1);
+        waits.forget(3);
         assert_eq!(waits.held(), 0);
     }
 
@@ -294,6 +445,7 @@ mod tests {
             waits.refused(1, LIVE, &request, now, live),
             BusyVerdict::Fail
         );
+        assert_eq!(waits.end(1), Some(clean_slate_linux_abi::SYS_WRITE));
     }
 
     /// A `/home` write refused on a later chunk, past the bound: the bytes already staged are
@@ -312,6 +464,10 @@ mod tests {
             BusyVerdict::Fail
         );
         assert_eq!(after_bound(512), Ok(512));
+        // The short count is a success: `end_syscall` reports only an error completion, and
+        // the row goes either way.
+        assert_eq!(waits.end(1), Some(clean_slate_linux_abi::SYS_WRITE));
+        assert_eq!(waits.held(), 0);
     }
 
     /// A process that exits (or is killed) while waiting leaves nothing: its entry goes at
@@ -368,11 +524,13 @@ mod tests {
             waits.refused(2, LIVE, &b, SECOND / 2 + 3 * SECOND, live),
             BusyVerdict::Fail
         );
+        assert_eq!(waits.end(2), Some(clean_slate_linux_abi::SYS_WRITE));
         assert_eq!(waits.held(), 0);
     }
 
-    /// No process inherits another's deadline: not a reused pid's new instance, not another
-    /// syscall of the same process, not another process with the same syscall.
+    /// No process inherits another's deadline: not another syscall of the same process, not
+    /// another process with the same syscall, and (defence in depth: pids are never reused)
+    /// not a new instance under the same pid.
     #[test]
     fn a_deadline_belongs_to_one_syscall_of_one_instance() {
         let mut waits = BusyWaits::new();

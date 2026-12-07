@@ -191,6 +191,25 @@ pub(crate) fn end_syscall(pid: u64) {
     }
 }
 
+/// #688 review S4: a row for a new syscall: a free one, or one whose process is gone (`live`
+/// says no), whatever request it had in flight, since the teardown that ended the process
+/// reclaimed its queue slots first. A live process's row is never taken: between its restarts
+/// a syscall has a request in flight, or waits for a slot with none. Pids are never reused
+/// (`process::id_allocator`), so a gone pid never comes back for its row.
+fn free_op_row(ops: &[Option<PendingOp>], live: impl Fn(u64) -> bool) -> Option<usize> {
+    ops.iter().position(|op| op.is_none_or(|op| !live(op.pid)))
+}
+
+/// `pid` is being torn down (exit or kill), after its queue slots were reclaimed: its syscall
+/// state goes, so its row is free at once.
+pub(crate) fn release_for_process(pid: u64) {
+    for op in &mut home().ops {
+        if op.is_some_and(|op| op.pid == pid) {
+            *op = None;
+        }
+    }
+}
+
 /// Wraps a handler body: ends the syscall unless it blocked.
 pub(crate) fn finish<T>(
     pid: u64,
@@ -258,19 +277,10 @@ fn object_request(
     let index = match op_index(pid) {
         Some(index) => index,
         None => {
-            // Between its restarts a syscall has a request in flight, or (#688) waits for a
-            // slot with none, so an entry without one whose process is gone is left over (it
-            // exited mid-syscall) and may be reused. Pids are never reused.
-            let index = state
-                .ops
-                .iter()
-                .position(|op| {
-                    op.is_none_or(|op| {
-                        op.request_id == 0
-                            && crate::process::live_instance_generation(op.pid).is_none()
-                    })
-                })
-                .ok_or(ENOSPC)?;
+            let index = free_op_row(&state.ops, |pid| {
+                crate::process::live_instance_generation(pid).is_some()
+            })
+            .ok_or(ENOSPC)?;
             state.ops[index] = Some(PendingOp {
                 pid,
                 nr: request.nr,
@@ -767,5 +777,40 @@ mod tests {
         assert_eq!(hidden_target(Ok(())), Err(EEXIST));
         assert_eq!(hidden_target(Err(OBJECT_STATUS_NOT_FOUND)), Ok(()));
         assert_eq!(hidden_target(Err(OBJECT_STATUS_STORE_ERROR)), Err(EIO));
+    }
+
+    /// #688 review S4: a process killed while its `/home` request is in flight leaves its row
+    /// with that request; the kill reclaimed the request's queue slot, so the row is free.
+    /// Killing many more such processes than there are rows never leaves `/home` without one,
+    /// and a live process's row, request or not, is never taken.
+    #[test]
+    fn rows_of_killed_processes_are_reused() {
+        let mut ops = [None; PENDING_OPS];
+        let mut dead = std::collections::BTreeSet::new();
+        let row = |pid: u64, request_id: u64| PendingOp {
+            pid,
+            nr: 1,
+            args: [3, 0x40_0000, 600, 0, 0, 0],
+            request_id,
+            op: OBJECT_OP_WRITE_AT,
+            object_id: 0x004D_0001,
+            offset: 0,
+            tag: 512,
+            progress: 512,
+        };
+        for pid in 1..=(3 * PENDING_OPS as u64) {
+            let index = free_op_row(&ops, |pid| !dead.contains(&pid))
+                .unwrap_or_else(|| panic!("no /home row after {} kills", pid - 1));
+            // Blocked on its in-flight request, then killed.
+            ops[index] = Some(row(pid, 100 + pid));
+            dead.insert(pid);
+        }
+        // A live process blocked in flight, and one waiting for a slot: neither row is taken.
+        let mut ops = [None; PENDING_OPS];
+        for (index, op) in ops.iter_mut().enumerate() {
+            *op = Some(row(index as u64 + 1, (index % 2) as u64 * 7));
+        }
+        assert_eq!(free_op_row(&ops, |_| true), None);
+        assert_eq!(free_op_row(&ops, |pid| pid != 5), Some(4));
     }
 }

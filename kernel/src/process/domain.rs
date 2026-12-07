@@ -422,6 +422,13 @@ fn run_teardown_hook(
         TeardownHook::ObjectQueues => {
             recover_object_queue_for_service_holder_exit(holder);
             reclaim_object_requests_for_holder(holder);
+            // #688: with its queue slots reclaimed, a Linux process's wait for a slot and its
+            // `/home` syscall state go too, at an exit and a kill alike.
+            #[cfg(clean_slate_linux_rootfs)]
+            {
+                crate::process::linux_fs::busy_wait::release_for_process(ctx.process_id);
+                crate::process::linux_fs::home_backend::release_for_process(ctx.process_id);
+            }
         }
         TeardownHook::NetQueues => {
             recover_net_queue_for_service_holder_exit(holder.0);
@@ -780,8 +787,6 @@ pub(crate) fn teardown_current_process(
         crate::process::linux_mem::release_for_process(process_id, instance_generation, allocator);
         crate::process::linux_signal::release_for_process(process_id, instance_generation);
         crate::syscall::linux::poll::clear_poll_interest_for_pid(process_id);
-        #[cfg(clean_slate_linux_rootfs)]
-        crate::process::linux_fs::busy_wait::release_for_process(process_id);
         linux_fd::release_for_process_by_pid(process_id);
         let registry_live =
             |check_pid: u64| unsafe { process_registry_mut().get(check_pid).is_some() };

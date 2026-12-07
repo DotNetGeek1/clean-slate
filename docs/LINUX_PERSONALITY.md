@@ -355,15 +355,28 @@ loses the race to another client (the deadline is kept per process,
 `process::linux_fs::busy_wait`). Past the bound the syscall fails with **`EAGAIN`**
 ("Resource temporarily unavailable"), never `ENOSPC`, and submits nothing more; a `/home`
 `write` that had already staged some of its 512-byte chunks returns that short count instead,
-with the fd offset moved past them. The store's own "no space" (its live-byte budget) is still
-`ENOSPC`. The kernel prints `[LNX ] storage busy pid=<pid> nr=<syscall> errno=EAGAIN` for each
-such failure. Both the bound and the errno await the owner's confirmation. BusyBox 1.37.0
-treats `EAGAIN` as a plain failure everywhere except `nonblock_immune_read`, which `poll`s and
-reads again: ash reading a script file or a `$(...)` pipe, and the `patch`, `mail` and `lpd`
-applets. A script read from `/home` or `/tmp` therefore keeps retrying, each try waiting up to
-2 s for a slot; nothing spins. `test-m9`'s `busy-tmp`, `busy-home` and `busy-bound` probes hold
-both client slots while BusyBox writes: released after 300 ms the writes succeed, and held past
-the bound the write fails with `EAGAIN`.
+with the fd offset moved past them. A syscall that has several steps keeps what its earlier
+steps did: an `open` with `O_CREAT` whose create step completed and whose next step (an
+`O_TRUNC`, say) waited past the bound fails, and the file it created stays. The store's own "no
+space" (its live-byte budget) is still `ENOSPC`. The kernel reports a syscall that completes
+with an error after its bound (not a short count) as `[LNX ] busy fail pid=<pid> nr=<syscall>
+errno=<number> n=<failures so far>`, for the first four failures and then at each power of two
+of the count, so a program looping on a busy queue cannot flood the console. Both the bound and
+the errno await the owner's confirmation. BusyBox 1.37.0 treats `EAGAIN` as a plain failure
+everywhere except `nonblock_immune_read`, which `poll`s and reads again: ash reading a script
+file or a `$(...)` pipe, and the `patch`, `mail` and `lpd` applets. A script read from `/home`
+therefore keeps retrying, each try waiting up to 2 s for a slot; nothing spins. (`/tmp` reads
+are served from the kernel's copy of the file and do not reach the queue.) `test-m9`'s
+`busy-tmp`, `busy-home` and `busy-bound` probes hold both client slots while BusyBox writes:
+released after 300 ms the writes succeed, and held past the bound the write fails with
+`EAGAIN`.
+
+Known limitation: a `/home` `write` reads its fd's offset again each time it runs, and keeps
+the bytes it already wrote. If a process sharing the open file description (a `fork` sibling)
+moves that offset while the writer waits, for a slot or for a request, the writer's later chunks
+land at the new offset plus the bytes written, not after its earlier chunks. A wait for a slot
+can last up to 2 s, which makes that window wider. Shared offsets are not otherwise ordered
+either (see "Known gaps" above).
 
 **Privacy ledger (#409).** `/home` is the home folder, which is ledgered, so the storage
 service records the Linux shell's file access there too (see
