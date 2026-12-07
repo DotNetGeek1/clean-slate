@@ -862,7 +862,7 @@ fn a_killed_run_leaves_no_qemu_and_its_files_go_with_the_next_run() {
 #[test]
 fn a_hung_run_fails_at_its_deadline_and_leaves_no_qemu() {
     /// Long enough for `cs run` to rebuild nothing and start QEMU, short against its boot timeout.
-    const HANG_DEADLINE: Duration = Duration::from_secs(45);
+    const HANG_DEADLINE: Duration = Duration::from_secs(25);
     let test = "a_hung_run_fails_at_its_deadline_and_leaves_no_qemu";
     if !qemu_present(test) {
         return;
@@ -897,7 +897,7 @@ fn a_hung_run_fails_at_its_deadline_and_leaves_no_qemu() {
     let report = &hung.report;
     assert!(
         report.starts_with(&format!(
-            "{test}: `cs run` did not end within 45.0 s; stopped in its boot phase\n"
+            "{test}: `cs run` did not end within 25.0 s; stopped in its boot phase\n"
         )),
         "{report}"
     );
