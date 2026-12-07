@@ -1781,7 +1781,10 @@ impl LedgerIndex {
                     self.names_wanted |= 1 << slot;
                 }
                 // #625: the name the request gave or held may follow, through an app's own
-                // folder's capability only.
+                // folder's capability only. The kernel writes it in the same syscall as this
+                // record, so no other record (an install's or removal's included, written by
+                // another syscall) comes between; any record that does ends the name
+                // (`finish`).
                 let named = matches!(
                     mode,
                     FileAccess::Create | FileAccess::Rename | FileAccess::Delete

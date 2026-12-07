@@ -2888,16 +2888,39 @@ fn handle_record_access(frame: &mut SyscallContext) {
     };
     let count = u32::try_from(frame.r9.max(1)).unwrap_or(u32::MAX);
     let names = queue_mut().access_name_words(request_id, mode);
-    let kept = super::audit::record_kept(file_access_event(facts, object, mode, count));
-    // #625: the file's name, right after the access record it goes with, when the ring kept
-    // that record (a name record after a lost one would name nothing a reader can tell).
-    if let (true, Some(words)) = (kept, names) {
-        let (events, count) = file_name_events(facts, &words);
+    record_access_and_name(
+        file_access_event(facts, object, mode, count),
+        facts,
+        names.as_ref(),
+        &mut super::audit::record_kept,
+    );
+    frame.rax = 0;
+}
+
+/// #625: writes a file access record, then (when the ring kept it) the name records `names`
+/// encodes, through `record_kept`, one after another and nothing else between. A reader pairs
+/// the name records with the access record by that adjacency (consecutive sequences, same
+/// client and app). Nothing else can come between them: this runs inside one
+/// `OBJECT_SUBOP_RECORD_ACCESS` syscall, which neither blocks nor yields, on the kernel's one
+/// CPU, with interrupts masked for the whole syscall (`IA32_FMASK` clears `IF` on entry,
+/// `syscall::SYSCALL_ENTRY_RFLAGS_MASK`), so no interrupt handler, other thread or other
+/// syscall writes to the ring in between. A name record after an access record the ring did
+/// not keep would pair with nothing, so none is written then.
+fn record_access_and_name(
+    access: AuditEvent,
+    facts: AccessFacts,
+    names: Option<&FileNameWords>,
+    record_kept: &mut impl FnMut(AuditEvent) -> bool,
+) {
+    if !record_kept(access) {
+        return;
+    }
+    if let Some(words) = names {
+        let (events, count) = file_name_events(facts, words);
         for event in &events[..count] {
-            super::audit::record(*event);
+            record_kept(*event);
         }
     }
-    frame.rax = 0;
 }
 
 /// #625: the name records of a file access: access records of class `PersistentObject`
@@ -5362,6 +5385,95 @@ mod tests {
         assert_eq!(named(&queue, staged, FileAccess::Write), None);
     }
 
+    /// #625 review N3: through the handler's own path (the request in service, its facts, its
+    /// name, then the records written), a create through home's capability or through a folder
+    /// handle opened inside Documents, and a staged read through Documents' own capability,
+    /// write the access record alone: no name record follows, so the ledger shows such a file
+    /// by its id once it is gone. A create through Documents' own capability writes its name.
+    #[test]
+    fn only_an_own_folders_request_writes_a_name_record() {
+        let docs = directory::DOCUMENTS_DIRECTORY_ID;
+        let handle_folder = FOLDER_A;
+        let mut queue = ObjectRequestQueue::new();
+        let in_home = queue
+            .submit_native_at(
+                HolderId(3),
+                OBJECT_OP_CREATE_FILE,
+                directory::HOME_DIRECTORY_ID,
+                0,
+                0,
+                b"secret",
+            )
+            .unwrap();
+        queue.set_origin(in_home, 0x5400, directory::HOME_DIRECTORY_ID);
+        let in_handle = queue
+            .submit_native_at(
+                HolderId(4),
+                OBJECT_OP_CREATE_FILE,
+                handle_folder,
+                0,
+                0,
+                b"plan",
+            )
+            .unwrap();
+        queue.set_origin(in_handle, 0x5305, handle_folder);
+        let staged = queue
+            .submit_staged(
+                HolderId(5),
+                OBJECT_OP_READ_AT,
+                FOLDER_A + 1,
+                0,
+                0,
+                5,
+                buffer_id(1),
+                0,
+            )
+            .unwrap();
+        queue.set_origin(staged, 0x5305, docs);
+        for _ in 0..3 {
+            queue.service_next().unwrap();
+        }
+        let written = |queue: &ObjectRequestQueue, id, object, mode| {
+            let facts = queue
+                .access_facts(id, object, mode)
+                .expect("a recorded access");
+            let mut records = std::vec::Vec::new();
+            record_access_and_name(
+                file_access_event(facts, object, mode, 1),
+                facts,
+                queue.access_name_words(id, mode).as_ref(),
+                &mut |event| {
+                    records.push(AccessRecord::from_event(&event).unwrap().phase);
+                    true
+                },
+            );
+            records
+        };
+        let create = FileAccess::Create.as_u8();
+        assert_eq!(
+            written(&queue, in_home, FOLDER_A + 7, FileAccess::Create),
+            [create]
+        );
+        assert_eq!(
+            written(&queue, in_handle, FOLDER_A + 8, FileAccess::Create),
+            [create]
+        );
+        assert_eq!(
+            written(&queue, staged, FOLDER_A + 1, FileAccess::Read),
+            [FileAccess::Read.as_u8()]
+        );
+        let mut queue = ObjectRequestQueue::new();
+        let own = queue
+            .submit_native_at(HolderId(3), OBJECT_OP_CREATE_FILE, docs, 0, 0, b"Untitled")
+            .unwrap();
+        queue.set_origin(own, 0x5305, docs);
+        queue.service_next().unwrap();
+        assert_eq!(
+            written(&queue, own, FOLDER_A + 9, FileAccess::Create),
+            [create, FILE_ACCESS_PHASE_NAME]
+        );
+    }
+
     /// #625: the name records are access records charged to the client, with its app, in the
     /// name phase, naming no file and no directory; in the ring they follow their access record
     /// with no record between, in the ledger lane, and none is merged into another.
@@ -5374,26 +5486,54 @@ mod tests {
         };
         let file = directory::FOLDER_ID_BASE + 11;
         let mut log = clean_slate_capability::BoundedAuditLog::<256>::new();
-        for _ in 0..2 {
-            log.record_event(file_access_event(facts, file, FileAccess::Create, 1));
-            let words = file_name_words(b".documents-saving");
-            let (events, count) = file_name_events(facts, &words);
-            assert_eq!(count, 2);
-            for event in &events[..count] {
-                assert!(event.is_ledger_record());
-                let access = AccessRecord::from_event(event).unwrap();
-                assert_eq!(
-                    (access.actor, access.app, access.class, access.phase),
-                    (
-                        facts.client,
-                        facts.app,
-                        ResourceClass::PersistentObject,
-                        FILE_ACCESS_PHASE_NAME
-                    )
-                );
-                log.record_event(*event);
-            }
+        let words = file_name_words(b".documents-saving");
+        let (events, count) = file_name_events(facts, &words);
+        assert_eq!(count, 2);
+        for event in &events[..count] {
+            assert!(event.is_ledger_record());
+            let access = AccessRecord::from_event(event).unwrap();
+            assert_eq!(
+                (access.actor, access.app, access.class, access.phase),
+                (
+                    facts.client,
+                    facts.app,
+                    ResourceClass::PersistentObject,
+                    FILE_ACCESS_PHASE_NAME
+                )
+            );
         }
+        // Written as the handler writes them, through one recording function.
+        let mut sequences = std::vec::Vec::new();
+        let mut kept = |event: AuditEvent| match log.record_event(event) {
+            clean_slate_capability::Recorded::Stored(sequence) => {
+                sequences.push(sequence);
+                true
+            }
+            _ => false,
+        };
+        for _ in 0..2 {
+            record_access_and_name(
+                file_access_event(facts, file, FileAccess::Create, 1),
+                facts,
+                Some(&words),
+                &mut kept,
+            );
+        }
+        // The name records' sequences directly follow their access record's.
+        assert_eq!(sequences.len(), 6);
+        assert!(sequences.windows(2).all(|pair| pair[1] == pair[0] + 1));
+        // An access record the ring does not keep gets no name records after it.
+        let mut written = 0;
+        record_access_and_name(
+            file_access_event(facts, file, FileAccess::Create, 1),
+            facts,
+            Some(&words),
+            &mut |_| {
+                written += 1;
+                false
+            },
+        );
+        assert_eq!(written, 1, "the access record alone was tried");
         let held = held_records(&log);
         assert_eq!(
             held.len(),

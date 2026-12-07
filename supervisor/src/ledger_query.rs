@@ -1610,6 +1610,115 @@ mod tests {
         assert_eq!(file_text(&rows, file).0, format!("{file:#x} (gone)"));
     }
 
+    /// #625 review S2, pinned: a request's payload does not say file or folder, so a folder in
+    /// Documents removed through Documents' own capability is named by the removal's record,
+    /// though its create carried no name and a walk never names a folder.
+    #[test]
+    fn a_folder_removed_through_an_own_folder_is_named_by_its_removal() {
+        use clean_slate_native_abi::directory::FOLDER_ID_BASE;
+        use clean_slate_native_abi::object::FolderEntryKind;
+        const DOCUMENTS_APP: u64 = 0x5305;
+        let folder = FOLDER_ID_BASE + 61;
+        let docs = DOCUMENTS_DIRECTORY_ID;
+        let mut index = LedgerIndex::new();
+        // `CREATE_FOLDER` carries no name: the kernel writes the access record alone.
+        for record in named_access(10, 12, DOCUMENTS_APP, folder, FileAccess::Create, docs, b"") {
+            index.apply(&record, 0, 1);
+        }
+        // A walk while it is there names no folder.
+        let documents = vec![FolderRecord::new(
+            folder,
+            1,
+            0,
+            FolderEntryKind::Folder,
+            b"drafts",
+        )];
+        let list = |id: u64, visit: &mut dyn FnMut(&FolderRecord) -> bool| {
+            documents_list(&documents, id, visit)
+        };
+        assert_eq!(index.learn_names(&mut FolderNames::new(list)), 0);
+        let entry = |index: &LedgerIndex| index.app(DOCUMENTS_APP).unwrap().files()[0];
+        assert!(entry(&index).known.is_none());
+        // Its removal names it.
+        for record in named_access(
+            11,
+            12,
+            DOCUMENTS_APP,
+            folder,
+            FileAccess::Delete,
+            docs,
+            b"drafts",
+        ) {
+            index.apply(&record, 0, 1);
+        }
+        assert_eq!(entry(&index).known.name(), b"drafts");
+        let rows = ask(
+            Some(&index),
+            LedgerRequest::new(LedgerQuery::Files, DOCUMENTS_APP),
+            &mut FolderNames::new(|_, _: &mut dyn FnMut(&FolderRecord) -> bool| true),
+        );
+        assert_eq!(file_text(&rows, folder).0, "Documents/drafts (gone)");
+    }
+
+    /// #625 review N1: an install or removal's records (written by another syscall, so never
+    /// between an access record and its names) before or after a `.app` file's named access
+    /// leave the name whole.
+    #[test]
+    fn an_install_record_next_to_a_named_access_leaves_the_name() {
+        use clean_slate_capability::{AccessRecord, HolderId, ResourceClass, Rights};
+        use clean_slate_native_abi::apps::{app_audit_words, InstallRecord, APPS_DIRECTORY_ID};
+        use clean_slate_native_abi::directory::FOLDER_ID_BASE;
+        const INSTALLER: u64 = 0x5401;
+        let file = FOLDER_ID_BASE + 71;
+        let record = InstallRecord::new(b"greeter", 0x8000, [1, 0, 0], 0b10, 0b10, 9, [0xAB; 32])
+            .expect("an installable name");
+        let (words, count) = app_audit_words(&record, true);
+        let install = |first: u64| {
+            words[..count]
+                .iter()
+                .enumerate()
+                .map(|(index, (phase, resource, detail, chunk))| {
+                    let mut event = AccessRecord::new(
+                        HolderId(12),
+                        INSTALLER,
+                        ResourceClass::PersistentObject,
+                        *resource,
+                        Rights::WRITE,
+                        *phase,
+                    )
+                    .with_detail(*detail)
+                    .with_count(*chunk)
+                    .into_event();
+                    event.sequence = first + index as u64;
+                    crate::ledger::tests::bytes_of(&event)
+                })
+                .collect::<Vec<_>>()
+        };
+        let removal = |first| {
+            named_access(
+                first,
+                12,
+                INSTALLER,
+                file,
+                FileAccess::Delete,
+                APPS_DIRECTORY_ID,
+                b"greeter.app",
+            )
+        };
+        for records in [
+            [removal(10), install(12)].concat(),
+            [install(10), removal(13)].concat(),
+        ] {
+            let mut index = LedgerIndex::new();
+            for record in &records {
+                index.apply(record, 0, 1);
+            }
+            let name = index.app(INSTALLER).unwrap().files()[0].known;
+            assert_eq!(name.name(), b"greeter.app");
+            assert_eq!(name.folder, crate::ledger::KnownFolder::Apps);
+        }
+    }
+
     /// #624: Documents' index with two of its files gone, each with its kept name, one live
     /// file, and a gone file of the shell's own: (index, the gone ids, the live id).
     fn kept_names() -> (LedgerIndex, [u64; 2], u64) {

@@ -56,8 +56,11 @@ pub const OBJECT_SUBOP_REPORT_REPEATS_LOST: u64 = 11;
 /// know it files nothing under any app.
 pub const FILE_ACCESS_PHASE_REPEATS_LOST: u8 = 32;
 
-/// #625: the `phase` of a record carrying bytes of a file's name, right after the file access
-/// record it names the file of. When the storage service reports ([`OBJECT_SUBOP_RECORD_ACCESS`])
+/// #625: the `phase` of a record carrying bytes of a file's (or a removed or renamed folder's)
+/// name, right after the file access record it names the entry of. It carries no reference to
+/// that record (an access record has no free field): a reader pairs it by position, the next
+/// sequence after the access record or the name record before it, from the same client and
+/// app. When the storage service reports ([`OBJECT_SUBOP_RECORD_ACCESS`])
 /// an access whose request gave or held the file's name ([`access_file_name`]: a create, a
 /// rename, a removal, or the file a rename replaced) and the request came through a folder
 /// directory whose files keep their names ([`names_files`]: the Documents folder's or the apps
@@ -95,10 +98,12 @@ pub const fn names_files(directory: u64) -> bool {
 }
 
 /// #625: the name a folder op `op` with `payload`, through `directory`'s capability, gives or
-/// held the file its `mode` access names: a `CREATE_FILE`'s new file (its payload), a
-/// `REMOVE`d file (its payload), a `RENAME`d file (its new name) and the file a rename
-/// replaced (that same name, which it held). `None` for any other op or mode, for a directory
-/// whose files keep no name ([`names_files`]), and for an empty name.
+/// held the entry its `mode` access names: a `CREATE_FILE`'s new file (its payload), a
+/// `REMOVE`d file or folder (its payload), a `RENAME`d file or folder (its new name) and the
+/// file a rename replaced (that same name, which it held). A payload does not say file or
+/// folder, so a folder removed or renamed is named too; a `CREATE_FOLDER` is not. `None` for
+/// any other op or mode, for a directory whose files keep no name ([`names_files`]), and for
+/// an empty name.
 pub fn access_file_name(
     op: u64,
     directory: u64,
@@ -839,6 +844,17 @@ mod tests {
             for mode in [FileAccess::Rename, FileAccess::Delete] {
                 assert_eq!(name(OBJECT_OP_RENAME, rename, mode), Some(&b"Untitled"[..]));
             }
+            // #625 review S2, pinned: a payload does not say file or folder, so a folder
+            // removed or renamed through an own folder is named too; a created one is not.
+            let (moved, len) = encode_rename(b"drafts", b"old-drafts").unwrap();
+            assert_eq!(
+                name(OBJECT_OP_REMOVE, &b"drafts"[..], FileAccess::Delete),
+                Some(&b"drafts"[..])
+            );
+            assert_eq!(
+                name(OBJECT_OP_RENAME, &moved[..len], FileAccess::Rename),
+                Some(&b"old-drafts"[..])
+            );
             for (op, payload, mode) in [
                 (OBJECT_OP_CREATE_FOLDER, &b"drafts"[..], FileAccess::Create),
                 (OBJECT_OP_CREATE_FILE, &b"a.txt"[..], FileAccess::Delete),
