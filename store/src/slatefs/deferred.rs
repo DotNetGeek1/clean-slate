@@ -69,16 +69,13 @@ pub fn read_deferred_list(
         if at.generation != generation {
             return Err(Corruption::StaleDeferredList.into());
         }
-        store.read_page(at.page, &mut page)?;
-        let node = decode_node(
-            &page,
-            at,
-            &NodeExpectation {
-                tree: TreeId::Retirement,
-                owner: 0,
-                level: Some(0),
-            },
-        )?;
+        let expect = NodeExpectation {
+            tree: TreeId::Retirement,
+            owner: 0,
+            level: Some(0),
+        };
+        store.read_node(at, &expect, &mut page)?;
+        let node = decode_node(&page, at, &expect)?;
         let NodeBody::DeferredFree { ranges, next } = node.body else {
             return Err(Corruption::WrongNodeType.into());
         };

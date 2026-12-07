@@ -5,6 +5,8 @@ use core::ops::Range;
 
 use clean_slate_block::{BlockDevice, BlockGeometry};
 
+use super::codec::PageRef;
+use super::node::NodeExpectation;
 use super::{GeometryError, SlateError};
 
 /// Bytes in a page; every metadata node is exactly one page.
@@ -115,7 +117,7 @@ impl VolumeGeometry {
 }
 
 /// Whole-page reads and writes of node pages. [`PageIo`] implements it over a block
-/// device; a later page cache can implement it over its buffers.
+/// device; the page cache (`PageCache`, #557) implements it over its buffers.
 ///
 /// The tree, the allocator, the scrub and mount take it as `&mut dyn PageStore`, so their code
 /// is compiled once whatever store they run on (#660): one indirect call per page, next to
@@ -123,6 +125,20 @@ impl VolumeGeometry {
 pub trait PageStore {
     /// Reads node page `page` into `buffer`, which is [`PAGE_SIZE`] bytes.
     fn read_page(&mut self, page: u64, buffer: &mut [u8]) -> Result<(), SlateError>;
+
+    /// Reads the node `at` names, which the caller will decode against `at` and `expect`,
+    /// into `buffer`. The default reads the page; a store that keeps pages (the page cache,
+    /// #557) uses the reference to validate what it keeps and to refuse a kept page that
+    /// is not the one `at` names.
+    fn read_node(
+        &mut self,
+        at: PageRef,
+        expect: &NodeExpectation,
+        buffer: &mut [u8],
+    ) -> Result<(), SlateError> {
+        let _ = expect;
+        self.read_page(at.page, buffer)
+    }
 
     /// Writes [`PAGE_SIZE`] bytes from `buffer` to node page `page`. A page is written
     /// once after allocation and never edited in place.
