@@ -115,7 +115,7 @@ impl Fs {
         let session = self.session;
         commit_objects(&mut self.volume, &Nfc, |w| {
             w.inject_faults(faults);
-            w.set_session(session);
+            w.set_session_for_test(session);
             build(w)
         })
     }
@@ -133,7 +133,7 @@ impl Fs {
     ) -> Result<T, ObjectError> {
         let session = self.session;
         read_objects(&mut self.volume, &Nfc, |r| {
-            r.set_session(session);
+            r.set_session_for_test(session);
             read(r)
         })
     }
@@ -2131,15 +2131,6 @@ fn n1_no_public_reader_of_a_bit_2_volume_reaches_a_temporary() {
         refused,
         "read_objects"
     );
-    assert_eq!(
-        read_objects(&mut volume, &Nfc, |r| {
-            r.set_session(Some(stranger));
-            Ok(probe(r))
-        })
-        .unwrap(),
-        refused,
-        "read_objects as another session"
-    );
     let from_writer = commit_objects(&mut volume, &Nfc, |w| Ok(probe(&mut w.reader())))
         .unwrap()
         .0;
@@ -2352,6 +2343,8 @@ struct FlakyReads {
     inner: FaultDevice,
     reads: std::rc::Rc<std::cell::Cell<u64>>,
     fail_at: std::rc::Rc<std::cell::Cell<Option<u64>>>,
+    /// While set, every read fails.
+    failing: std::rc::Rc<std::cell::Cell<bool>>,
 }
 
 impl BlockDevice for FlakyReads {
@@ -2367,6 +2360,11 @@ impl BlockDevice for FlakyReads {
     ) -> Result<(), clean_slate_block::BlockIoError> {
         let read = self.reads.get();
         self.reads.set(read + 1);
+        if self.failing.get() {
+            return Err(clean_slate_block::BlockIoError::Transport(
+                clean_slate_block::BlockTransportError::DeviceFault,
+            ));
+        }
         if self.fail_at.get() == Some(read) {
             self.fail_at.set(None);
             return Err(clean_slate_block::BlockIoError::Transport(
@@ -2403,6 +2401,7 @@ fn flaky_cleanup(fail_at: Option<u64>) -> (Coordinator<FlakyReads, Nfc>, ResultO
         inner: volume.into_device(),
         reads: reads.clone(),
         fail_at: fail.clone(),
+        failing: std::rc::Rc::new(std::cell::Cell::new(false)),
     };
     let volume = Volume::mount_with_cache(flaky, MountOptions::default(), 0).unwrap();
     let mut coord = Coordinator::start_boot(volume, Nfc, CoordinatorOptions::default()).unwrap();
@@ -2479,4 +2478,245 @@ fn n5_a_temporary_is_refused_over_an_existing_unlinked_record() {
         Some(ObjectError::Corrupt)
     );
     assert_eq!(fs.volume.generation(), generation);
+}
+
+// ---------------------------------------------------------------------------------------
+// Third review: R1 (the session binding is the coordinator's), R2 (no silent retry for ever).
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn r1_no_caller_but_the_owning_admitted_session_reaches_a_live_temporary() {
+    // `set_session` is crate-private: only `read_as` (after its admission checks) and the
+    // coordinator (per request) present a session. Every public path, as anyone else:
+    let (mut coord, temp) = coordinator_with_temporary(coordinator_device());
+    let epoch = coord.boot_epoch();
+    let stranger = SessionId::new(epoch, 3);
+    coord.admit(stranger).unwrap();
+    let mut buffer = [0u8; 5];
+    // Reads: `Coordinator::read` (no session) and `read_as` (another admitted session).
+    for read in [
+        coord.read(|r| r.read_at(&scope(), temp.id, temp.epoch, 0, &mut buffer)),
+        coord.read_as(stranger, |r| {
+            r.read_at(&scope(), temp.id, temp.epoch, 0, &mut buffer)
+        }),
+    ] {
+        assert_eq!(read, Err(ObjectError::NotFound));
+    }
+    assert_eq!(
+        coord.read(|r| r.inspect(&scope(), temp.id)).err(),
+        Some(ObjectError::NotFound)
+    );
+    // Requests of another session: write, truncate, link, all recorded NotFound.
+    let mutations = [
+        Mutation::Write {
+            scope: scope(),
+            file: temp.id,
+            epoch: temp.epoch,
+            offset: 0,
+            data: b"x".to_vec(),
+            expected_revision: None,
+        },
+        Mutation::Truncate {
+            scope: scope(),
+            file: temp.id,
+            epoch: temp.epoch,
+            length: 0,
+            expected_revision: None,
+        },
+        Mutation::Link {
+            scope: scope(),
+            file: temp.id,
+            epoch: temp.epoch,
+            folder: A,
+            name: b"stolen".to_vec(),
+            expected_replaced: None,
+        },
+    ];
+    for (sequence, mutation) in (1..).zip(mutations) {
+        let done = request(&mut coord, stranger, sequence, mutation);
+        assert_eq!(status(&done), ObjectError::NotFound.status());
+    }
+    // Below the coordinator: `read_objects` and `commit_objects` present no session at all.
+    let (mut volume, _) = coord.into_parts();
+    assert_eq!(
+        read_objects(&mut volume, &Nfc, |r| r.read_at(
+            &scope(),
+            temp.id,
+            temp.epoch,
+            0,
+            &mut buffer
+        )),
+        Err(ObjectError::NotFound)
+    );
+    let generation = volume.generation();
+    for attempt in 0..4 {
+        let result = commit_objects(&mut volume, &Nfc, |w| match attempt {
+            0 => w
+                .write_at(&scope(), temp.id, temp.epoch, 0, b"x", None)
+                .map(|_| ()),
+            1 => w
+                .truncate(&scope(), temp.id, temp.epoch, 0, None)
+                .map(|_| ()),
+            2 => w
+                .link(&scope(), temp.id, temp.epoch, A, b"x", None)
+                .map(|_| ()),
+            _ => w.reader().inspect(&scope(), temp.id).map(|_| ()),
+        });
+        assert!(result.is_err(), "attempt {attempt}");
+    }
+    assert_eq!(volume.generation(), generation, "nothing written");
+    // The owner still reads it.
+    let volume = Volume::mount(volume.into_device(), MountOptions::default()).unwrap();
+    let mut coord = Coordinator::resume(volume, Nfc, CoordinatorOptions::default(), epoch).unwrap();
+    let owner = SessionId::new(epoch, 2);
+    coord.admit(owner).unwrap();
+    assert_eq!(
+        coord.read_as(owner, |r| r.read_at(
+            &scope(),
+            temp.id,
+            temp.epoch,
+            0,
+            &mut buffer
+        )),
+        Ok(5)
+    );
+}
+
+/// The coordinator device with dataset A and a `LARGE`-extent file unlinked (a kind 1
+/// orphan), with `plant` applied to the hidden file's extents (its pages, in index order) and
+/// the device handed back.
+fn unlinked_with(plant: impl FnOnce(&mut Fs, &ObjectInfo, &[Extent])) -> FaultDevice {
+    let mut fs = Fs::on(coordinator_device());
+    let big = fs.file("big");
+    fs.fill(&big, LARGE, 1);
+    let extents: Vec<Extent> = fs
+        .read(|r| {
+            let mut all = Vec::new();
+            while (all.len() as u64) < LARGE {
+                let from = all.last().map_or(0, |e: &Extent| e.index + 1);
+                all.extend(r.extent_map(&scope(), big.id, big.epoch, from, 64)?);
+            }
+            Ok(all)
+        })
+        .unwrap();
+    remove(&mut fs, "big").unwrap();
+    plant(&mut fs, &big, &extents);
+    fs.volume.into_device()
+}
+
+/// Writes `value` as the extent record of `file`'s logical page `index`, raw.
+fn plant_extent_value(fs: &mut Fs, file: u64, index: u64, value: &[u8]) {
+    fs.volume
+        .commit(|tx| {
+            let parts = tx.parts();
+            let mut dkey = vec![DIRECTORY_DATASET_TAG];
+            dkey.extend_from_slice(&A.to_be_bytes());
+            let mut dvalue = parts.directory.get(parts.store, &dkey)?.unwrap();
+            let root = PageRef::decode(&dvalue[1..1 + PAGE_REF_BYTES])?;
+            let mut data = BTree::open(TreeIdentity::new(TreeId::DatasetData, A)?, root)?;
+            data.insert(
+                parts.store,
+                parts.space,
+                parts.generation,
+                &extent_key(file, index),
+                value,
+            )?;
+            dvalue[1..1 + PAGE_REF_BYTES].copy_from_slice(&data.root().encode());
+            parts
+                .directory
+                .insert(parts.store, parts.space, parts.generation, &dkey, &dvalue)?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// Boots `device` and makes up to `calls` idle `run_once` calls; returns the coordinator.
+fn idle_calls(device: FaultDevice, calls: usize) -> Coord {
+    let volume = Volume::mount(device, MountOptions::default()).unwrap();
+    let mut coord = Coordinator::start_boot(volume, Nfc, CoordinatorOptions::default()).unwrap();
+    for _ in 0..calls {
+        if coord.cleanup_error().is_some() || coord.is_poisoned() {
+            break;
+        }
+        coord.run_once().unwrap();
+    }
+    coord
+}
+
+#[test]
+fn r2_an_undecodable_extent_of_an_unlinked_file_stops_cleanup_loudly() {
+    let device = unlinked_with(|fs, big, _| {
+        plant_extent_value(fs, big.id, 3, &[RECORD_VERSION, 0, 0]);
+    });
+    let coord = idle_calls(device, 1);
+    assert_eq!(coord.cleanup_error(), Some(ObjectError::Corrupt));
+    assert!(!coord.is_poisoned());
+}
+
+#[test]
+fn r2_an_extent_naming_a_page_another_extent_holds_stops_cleanup_loudly() {
+    let device = unlinked_with(|fs, big, extents| {
+        let doubled = Extent {
+            page: extents[4].page,
+            ..extents[5]
+        };
+        plant_extent_value(fs, big.id, 5, &encode_extent(&doubled));
+    });
+    let coord = idle_calls(device, 1);
+    assert_eq!(coord.cleanup_error(), Some(ObjectError::Corrupt));
+}
+
+#[test]
+fn r2_a_failure_that_never_clears_is_bounded_and_answers_every_request() {
+    let (coord, temp) = coordinator_with_temporary(coordinator_device());
+    let (volume, _) = coord.into_parts();
+    let reads = std::rc::Rc::new(std::cell::Cell::new(0));
+    let fail = std::rc::Rc::new(std::cell::Cell::new(None));
+    let failing = std::rc::Rc::new(std::cell::Cell::new(false));
+    let flaky = FlakyReads {
+        inner: volume.into_device(),
+        reads,
+        fail_at: fail,
+        failing: failing.clone(),
+    };
+    let volume = Volume::mount_with_cache(flaky, MountOptions::default(), 0).unwrap();
+    let mut coord = Coordinator::start_boot(volume, Nfc, CoordinatorOptions::default()).unwrap();
+    // A begun operation holding staged payload.
+    let client = SessionId::new(coord.boot_epoch(), 9);
+    coord.admit(client).unwrap();
+    let Begun::Operation(op) = coord.begin(client, 1).unwrap() else {
+        panic!()
+    };
+    coord
+        .stage(
+            op,
+            Mutation::Write {
+                scope: scope(),
+                file: temp.id,
+                epoch: temp.epoch,
+                offset: 0,
+                data: vec![1; 100],
+                expected_revision: None,
+            },
+        )
+        .unwrap();
+    // Every read fails from now on: idle calls cannot clean up.
+    failing.set(true);
+    let mut calls = 0;
+    while coord.cleanup_error().is_none() && !coord.is_poisoned() && calls < 10 {
+        coord.run_once().unwrap();
+        calls += 1;
+    }
+    failing.set(false);
+    assert!(calls <= 3, "{calls} idle calls before it stopped");
+    assert!(coord.cleanup_error().is_some(), "the failure is reported");
+    // The begun operation gets its definite answer and its bytes back.
+    let answered = coord.run_once().unwrap();
+    assert_eq!(answered.len(), 1);
+    assert_eq!(answered[0].operation, op);
+    assert_eq!(
+        answered[0].disposition,
+        Disposition::Refused(ObjectError::Corrupt)
+    );
+    assert_eq!(coord.held_payload(), 0);
 }

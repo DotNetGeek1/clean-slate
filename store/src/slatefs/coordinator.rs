@@ -637,6 +637,10 @@ pub struct CoordinatorOptions {
 
 /// The default hard cap on `Write` payload held by begun and queued operations: 1 MiB.
 pub const DEFAULT_HELD_PAYLOAD: usize = 1 << 20;
+/// Consecutive idle housekeeping steps that may commit nothing while work is pending before
+/// the coordinator fails closed (#545): a transient refusal is retried, a persistent one is
+/// reported, never retried for ever.
+pub const HOUSEKEEPING_FAILURE_BOUND: u32 = 3;
 /// The highest per-session limit of live temporaries a coordinator accepts.
 pub const MAX_TEMPORARIES_LIMIT: usize = 64;
 
@@ -768,6 +772,17 @@ impl Pending {
     }
 }
 
+/// What one housekeeping batch came to.
+enum Housework {
+    /// It committed, found nothing to do, or stopped the coordinator (poisoned, failed closed):
+    /// the state says why.
+    Done,
+    /// Every size was refused before writing, with this error.
+    Failed(ObjectError),
+    /// There was no such work.
+    Idle,
+}
+
 /// What one attempt at a group's transaction came to.
 enum Attempt {
     /// Published (or, only under a negative control, unchanged) as `generation`.
@@ -824,6 +839,8 @@ pub struct Coordinator<D, N> {
     /// Answers of the operations a fail-closed coordinator refused, returned by the next
     /// `run` or `run_once`.
     stranded: Vec<Completion>,
+    /// Consecutive idle housekeeping steps that committed nothing while work was pending.
+    housekeeping_failures: u32,
 }
 
 impl<D, N> fmt::Debug for Coordinator<D, N> {
@@ -983,6 +1000,7 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
             held_payload: 0,
             cleanup_error: None,
             stranded: Vec::new(),
+            housekeeping_failures: 0,
         })
     }
 
@@ -1053,8 +1071,11 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
 
     /// Why the coordinator failed closed, if it found the orphan state inconsistent (#545): an
     /// orphan record that does not decode or disagrees with the namespace, a hidden object
-    /// without its fence, an extent left below a cleanup cursor. A device error never sets it
-    /// (it is retried on the next idle call, or poisons the writer once writes started).
+    /// without its fence, an extent left below a cleanup cursor, a record or tree node that
+    /// fails its checks, a page release the allocator refuses: all set it at once. A device
+    /// error or a budget refusal is retried, at most [`HOUSEKEEPING_FAILURE_BOUND`] idle calls
+    /// in a row without a commit, and then sets it too (a device error once writes started
+    /// poisons the writer instead). So housekeeping never stays pending unexplained.
     ///
     /// Once set: every operation queued or begun was answered `Refused(Corrupt)` (returned by
     /// the next `run` or `run_once`; nothing of them was written); every later mutation,
@@ -1481,9 +1502,7 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         }
         self.check_live()?;
         if self.queue.is_empty() {
-            if !self.retire_batch()? && self.orphans_waiting {
-                self.cleanup_batch();
-            }
+            self.housekeep();
             return Ok(Vec::new());
         }
         let take = self.queue.len().min(self.options.max_group);
@@ -1567,10 +1586,45 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         Ok(completions)
     }
 
+    /// One idle housekeeping step: a retirement batch, or, when there is none to commit, an
+    /// orphan cleanup batch. A step that leaves housekeeping pending without committing
+    /// anything (every size refused, for any reason) counts as a failure; after
+    /// [`HOUSEKEEPING_FAILURE_BOUND`] consecutive ones the coordinator fails closed with the
+    /// last error ([`Coordinator::cleanup_error`]), so `housekeeping_pending` never stays true
+    /// for ever unexplained. A step that commits, or finds nothing to do, resets the count.
+    fn housekeep(&mut self) {
+        let mut failure = None;
+        match self.retire_batch() {
+            Housework::Done => {
+                self.housekeeping_failures = 0;
+                return;
+            }
+            Housework::Failed(error) => failure = Some(error),
+            Housework::Idle => {}
+        }
+        if self.orphans_waiting {
+            match self.cleanup_batch() {
+                Housework::Done => {
+                    self.housekeeping_failures = 0;
+                    return;
+                }
+                Housework::Failed(error) => failure = Some(error),
+                Housework::Idle => {}
+            }
+        }
+        if self.poisoned || self.cleanup_error.is_some() || !self.housekeeping_pending() {
+            return;
+        }
+        self.housekeeping_failures += 1;
+        if self.housekeeping_failures >= HOUSEKEEPING_FAILURE_BOUND {
+            self.fail_closed(failure.unwrap_or(ObjectError::Corrupt));
+        }
+    }
+
     /// Removes one batch of retiring records in a commit of its own: [`RETIRE_BATCH`] of
     /// them, or fewer when the volume refuses before writing; if even one is refused, they
-    /// wait (nothing was written). Returns whether it committed (or poisoned the writer).
-    fn retire_batch(&mut self) -> Result<bool, ObjectError> {
+    /// wait (nothing was written) and the refusal counts toward the housekeeping bound.
+    fn retire_batch(&mut self) -> Housework {
         let mut size = RETIRE_BATCH;
         while !self.retiring.is_empty() {
             let batch: Vec<SessionId> = self.retiring.iter().take(size).copied().collect();
@@ -1580,33 +1634,38 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
                         self.retiring.remove(session);
                         self.durable.remove(session);
                     }
-                    return Ok(true);
+                    return Housework::Done;
                 }
                 // Housekeeping never turns into an error for the caller (it may already hold
                 // durable completions from the same `run`): the poisoning shows in
                 // `is_poisoned`, and every later call fails as poisoned.
                 Attempt::Poisoned => {
                     self.poisoned = true;
-                    return Ok(true);
+                    return Housework::Done;
                 }
                 _ if size > 1 => size /= 4,
-                _ => return Ok(false),
+                Attempt::Refused(error) | Attempt::NotOpened(error) => {
+                    return Housework::Failed(error)
+                }
+                Attempt::Rebuild { error, .. } => return Housework::Failed(error),
             }
         }
-        Ok(false)
+        Housework::Idle
     }
 
     /// One orphan cleanup batch (#545) in a commit of its own, never with requests: unlinked
     /// files' extents freed from their cursors, and the temporaries of earlier boots fenced
-    /// for reclaiming (session ends abandon theirs themselves). A batch the volume refuses for
-    /// its budget before writing is retried smaller, then left for the next idle call; a
-    /// poisoned writer shows in `is_poisoned`. An inconsistent orphan state is never skipped
-    /// quietly: it is kept in [`Coordinator::cleanup_error`] and the coordinator fails closed.
-    fn cleanup_batch(&mut self) {
+    /// for reclaiming (session ends abandon theirs themselves). An inconsistent orphan state
+    /// (found by the orphan checks, a record or node that fails to decode or check, a page
+    /// release the allocator refuses) fails the coordinator closed at once. Anything else
+    /// refused before writing (the budget, the device) is retried smaller, then reported as a
+    /// failure for the housekeeping bound; a poisoned writer shows in `is_poisoned`.
+    fn cleanup_batch(&mut self) -> Housework {
         let boot_epoch = self.boot_epoch;
         let limit = self.options.max_temporaries;
-        let names: &dyn NameCheck = &self.names;
+        let mut last = ObjectError::Corrupt;
         for (orphans, pages) in [(ORPHAN_BATCH, MAX_PAYLOAD_PAGES), (4, 16), (1, 1)] {
+            let names: &dyn NameCheck = &self.names;
             let mut batch = None;
             let mut failure = None;
             let mut inconsistent = false;
@@ -1634,29 +1693,24 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
             match committed {
                 Ok(Committed::Published { .. }) => {
                     self.orphans_waiting = batch.is_some_and(|batch| batch.more);
-                    return;
+                    return Housework::Done;
                 }
                 Ok(Committed::Unchanged { .. }) => {
                     self.orphans_waiting = false;
-                    return;
+                    return Housework::Done;
                 }
                 Err(_) if self.volume.is_poisoned() => {
                     self.poisoned = true;
-                    return;
+                    return Housework::Done;
                 }
-                // Only a genuine inconsistency of the orphan state (a record that disagrees
-                // with the namespace or its fence, one that does not decode, an extent left
-                // below a cursor) stops the coordinator.
                 Err(_) if inconsistent => {
                     self.fail_closed(failure.unwrap_or(ObjectError::Corrupt));
-                    return;
+                    return Housework::Done;
                 }
-                // Anything else was refused before writing: the budget (retried smaller) or the
-                // device, as for any commit whose read failed before its writes; the next idle
-                // call tries again.
-                Err(_) => {}
+                Err(error) => last = failure.unwrap_or_else(|| error.into()),
             }
         }
+        Housework::Failed(last)
     }
 
     /// Builds and commits one transaction: every member's mutations (those in `failed`

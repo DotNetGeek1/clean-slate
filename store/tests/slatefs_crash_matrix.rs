@@ -2237,7 +2237,7 @@ mod orphan_crashes {
         let scope = Scope::dataset(A);
         let mut made = None;
         let committed = commit_objects(volume, &Nfc, |w| {
-            w.set_session(Some(session()));
+            w.set_session_for_test(Some(session()));
             match step {
                 Step::Setup => {
                     w.create_dataset(DatasetClass::User, 1)?;

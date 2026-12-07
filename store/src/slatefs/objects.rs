@@ -822,9 +822,17 @@ impl<'r> ObjectReader<'r> {
     }
 
     /// Reads on behalf of `session` (#545): only the session that created a temporary reaches
-    /// it; without a session no temporary is reachable.
-    pub fn set_session(&mut self, session: Option<SessionId>) {
+    /// it; without a session no temporary is reachable. Crate-private: outside the engine only
+    /// `Coordinator::read_as`, after its admission checks, sets a reader's session, so no
+    /// caller can present another session.
+    pub(super) fn set_session(&mut self, session: Option<SessionId>) {
         self.session = session;
+    }
+
+    /// [`ObjectReader::set_session`] for tests below the coordinator (tests only).
+    #[cfg(feature = "test-hooks")]
+    pub fn set_session_for_test(&mut self, session: Option<SessionId>) {
+        self.set_session(session);
     }
 
     /// The generation every read of this reader sees.
@@ -1303,10 +1311,17 @@ impl<'w> ObjectWriter<'w> {
     }
 
     /// Acts for `session` (#545): a temporary is created bound to it, and only it reaches,
-    /// writes or links its temporaries. The coordinator sets each request's session; without
-    /// one, `create_temporary` and `link` are refused and no temporary is reachable.
-    pub fn set_session(&mut self, session: Option<SessionId>) {
+    /// writes or links its temporaries. Crate-private: only the coordinator sets it, to each
+    /// request's admitted session; without one, `create_temporary` and `link` are refused and
+    /// no temporary is reachable.
+    pub(super) fn set_session(&mut self, session: Option<SessionId>) {
         self.session = session;
+    }
+
+    /// [`ObjectWriter::set_session`] for tests below the coordinator (tests only).
+    #[cfg(feature = "test-hooks")]
+    pub fn set_session_for_test(&mut self, session: Option<SessionId>) {
+        self.set_session(session);
     }
 
     /// Whether an operation failed after it started writing (see the type's notes).

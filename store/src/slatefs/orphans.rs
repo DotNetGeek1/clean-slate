@@ -64,7 +64,7 @@ use clean_slate_block::BlockDevice;
 
 use super::codec::{read_array, read_u64, read_u8, INCOMPAT_ORPHAN_RECORDS};
 use super::coordinator::{SessionId, SESSION_ID_BYTES};
-use super::extents::{extents_in, Extent};
+use super::extents::{decode_extent, extent_key, extents_in, Extent};
 use super::geometry::PageStore;
 use super::objects::{
     check_name, child_key, commit_objects, decode_child, decode_object, encode_child, object_key,
@@ -72,7 +72,9 @@ use super::objects::{
     Renamed, Scope, MAX_FOLDER_DEPTH,
 };
 use super::planner::MAX_PAYLOAD_PAGES;
-use super::scrub::RECORD_VERSION;
+use super::scrub::{DATA_EXTENT_TAG, RECORD_VERSION};
+use super::SlateError;
+
 use super::tree::BTree;
 use super::volume::{Committed, Volume};
 
@@ -385,7 +387,7 @@ impl ObjectReader<'_> {
             Err(ObjectError::NotFound) => return Ok(None),
             Err(error) => return Err(error),
         };
-        let Some(value) = data.get(self.store, &object_key(orphan.object))? else {
+        let Some(Some(value)) = sorted(data.get(self.store, &object_key(orphan.object)))? else {
             return Ok(None);
         };
         let Ok(info) = decode_object(orphan.dataset, orphan.object, &value, self.newest) else {
@@ -394,7 +396,10 @@ impl ObjectReader<'_> {
         if info.epoch != orphan.epoch || info.kind != ObjectKind::File {
             return Ok(None);
         }
-        let named = match data.get(self.store, &child_key(info.parent, &info.name))? {
+        let Some(entry) = sorted(data.get(self.store, &child_key(info.parent, &info.name)))? else {
+            return Ok(None);
+        };
+        let named = match entry {
             Some(value) => match decode_child(&value) {
                 Ok(entry) => entry == (info.id, info.epoch),
                 Err(_) => return Ok(None),
@@ -406,7 +411,7 @@ impl ObjectReader<'_> {
         }
         if orphan.kind == OrphanKind::Unlinked {
             let key = tombstone_key(orphan.dataset, orphan.object, orphan.epoch);
-            if self.security.get(self.store, &key)?.is_none() {
+            if !matches!(sorted(self.security.get(self.store, &key))?, Some(Some(_))) {
                 return Ok(None);
             }
         }
@@ -414,7 +419,92 @@ impl ObjectReader<'_> {
     }
 }
 
+/// Whether an engine error is the volume's own inconsistency (a node that fails its checks, a
+/// page release the allocator refuses) rather than transport or budget: the orphan code treats
+/// the first as an inconsistent orphan state, which fails the coordinator closed at once.
+fn is_corruption(error: &SlateError) -> bool {
+    matches!(
+        error,
+        SlateError::Corrupt(_) | SlateError::InvalidRetirement { .. }
+    )
+}
+
+/// An engine result sorted for the fail-closed checks: `Ok(Some(value))`; `Ok(None)` for the
+/// volume's own inconsistency; `Err` for anything else (the device, the budget).
+fn sorted<T>(result: Result<T, SlateError>) -> Result<Option<T>, ObjectError> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if is_corruption(&error) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
 impl ObjectWriter<'_> {
+    /// An engine error met by cleanup: the volume's own inconsistency marks the orphan state
+    /// inconsistent; anything else passes as the engine maps it.
+    fn engine(&mut self, error: SlateError) -> ObjectError {
+        if is_corruption(&error) {
+            self.inconsistent()
+        } else {
+            error.into()
+        }
+    }
+
+    /// Up to `limit` extents of the hidden object `object` from logical page `from`, in index
+    /// order. A record that does not decode, or a tree node that fails its checks, is the
+    /// orphan state's inconsistency (fail closed); a device error passes.
+    fn orphan_extents(
+        &mut self,
+        data: &BTree,
+        object: u64,
+        from: u64,
+        limit: usize,
+    ) -> Result<Vec<Extent>, ObjectError> {
+        let start = extent_key(object, from);
+        let next = object.checked_add(1).ok_or(ObjectError::Corrupt)?;
+        let mut end = [0u8; 9];
+        end[0] = DATA_EXTENT_TAG;
+        end[1..].copy_from_slice(&next.to_be_bytes());
+        let mut cursor = match data.range(
+            &mut *self.store,
+            Bound::Included(&start[..]),
+            Bound::Excluded(&end[..]),
+        ) {
+            Ok(cursor) => cursor,
+            Err(error) => return Err(self.engine(error)),
+        };
+        let mut found = Vec::new();
+        while found.len() < limit {
+            match cursor.next(&mut *self.store) {
+                Ok(Some(record)) => match decode_extent(&record.key, &record.value) {
+                    Ok((owner, extent)) if owner == object => found.push(extent),
+                    _ => return Err(self.inconsistent()),
+                },
+                Ok(None) => break,
+                Err(error) => return Err(self.engine(error)),
+            }
+        }
+        Ok(found)
+    }
+
+    /// Deletes `extents` of the hidden object `object` and releases their pages; a release the
+    /// allocator refuses (a page free already, or freed twice: an extent naming a page another
+    /// holds) is the orphan state's inconsistency.
+    fn drop_orphan_extents(
+        &mut self,
+        data: &mut BTree,
+        object: u64,
+        extents: &[Extent],
+    ) -> Result<(), ObjectError> {
+        for extent in extents {
+            self.delete(data, &extent_key(object, extent.index))?;
+            if let Err(error) = self.space.free_payload_page(extent.page) {
+                return Err(self.engine(error));
+            }
+        }
+        Ok(())
+    }
+
     /// Writes `next` as its object's orphan record, refused (before writing) on a volume
     /// without the orphan feature and when it would rewind the record there.
     ///
@@ -834,20 +924,14 @@ impl ObjectWriter<'_> {
         for orphan in &work {
             let (dataset, mut data) = self.reader().data(orphan.dataset)?;
             let room = usize::try_from(budget).map_err(|_| ObjectError::TooLarge)?;
-            let extents = extents_in(
-                &mut *self.store,
-                &data,
-                orphan.object,
-                orphan.cursor,
-                None,
-                room.saturating_add(1),
-            )?;
+            let extents =
+                self.orphan_extents(&data, orphan.object, orphan.cursor, room.saturating_add(1))?;
             if room == 0 && !extents.is_empty() {
                 batch.more = true;
                 break;
             }
             let take = extents.len().min(room);
-            self.drop_extents(&mut data, orphan.object, &extents[..take])?;
+            self.drop_orphan_extents(&mut data, orphan.object, &extents[..take])?;
             budget -= take as u64;
             batch.freed_pages += take as u64;
             if let Some(next) = extents.get(take) {
@@ -862,7 +946,7 @@ impl ObjectWriter<'_> {
                 batch.more = true;
             } else {
                 // The final batch: nothing may be left anywhere, below the cursor included.
-                if !extents_in(&mut *self.store, &data, orphan.object, 0, None, 1)?.is_empty() {
+                if !self.orphan_extents(&data, orphan.object, 0, 1)?.is_empty() {
                     return Err(self.inconsistent());
                 }
                 self.delete(&mut data, &object_key(orphan.object))?;
