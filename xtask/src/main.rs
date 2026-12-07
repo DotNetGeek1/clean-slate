@@ -1392,14 +1392,15 @@ fn main() -> ExitCode {
     }
 }
 
-/// The `--cfg` flags `.cargo/config.toml` gives the bare-metal targets so TLS (#650) uses the
-/// software `aes` backend and the SlateFS crypto (#536) the software chacha20/poly1305
-/// backends. A `RUSTFLAGS` variable replaces the config's lists, so every cargo run xtask
-/// starts gets them added to it.
-const SOFT_CRYPTO_CFGS: [&str; 3] = [
+/// The `--cfg` flags `.cargo/config.toml` gives the bare-metal targets so TLS uses the
+/// software `aes` (#650) and `polyval` (#658) backends and the SlateFS crypto (#536) the
+/// software chacha20/poly1305 backends. A `RUSTFLAGS` variable replaces the config's lists, so
+/// every cargo run xtask starts gets them added to it.
+const SOFT_CRYPTO_CFGS: [&str; 4] = [
     "aes_force_soft",
     "chacha20_force_soft",
     "poly1305_force_soft",
+    "polyval_force_soft",
 ];
 
 fn with_soft_crypto_cfgs(rustflags: &str) -> String {
@@ -1657,7 +1658,7 @@ fn run_m7_tls_pass_boot(impaired: bool) -> Result<GuestValues, XtaskError> {
             reset_ovmf_vars: false,
             m7_fixture_port: Some(port),
             m10_virtio_modern: None,
-            kernel_release: true,
+            kernel_release: false,
             cpu_model: Some(RDRAND_CPU_MODEL),
             machine_extra: None,
             vga: None,
@@ -1698,7 +1699,7 @@ fn run_m7_tls_fail_closed_boot() -> Result<(), XtaskError> {
             reset_ovmf_vars: false,
             m7_fixture_port: Some(port),
             m10_virtio_modern: None,
-            kernel_release: true,
+            kernel_release: false,
             cpu_model: Some(RDRAND_CPU_MODEL),
             machine_extra: None,
             vga: None,
@@ -3673,7 +3674,8 @@ struct VmLaunchConfig {
     reset_ovmf_vars: bool,
     m7_fixture_port: Option<u16>,
     m10_virtio_modern: Option<(PathBuf, M10VmodIrq)>,
-    /// Work around Windows debug UEFI codegen for AES-GCM (TLS); release builds succeed.
+    /// Build the kernel in release. The m7-tls lanes set it until #658 for an LLVM crash in debug
+    /// builds of `polyval` (AES-GCM); none of the kernels that still set it links TLS.
     kernel_release: bool,
     /// QEMU `-cpu` model; `None` means [`GUARDED_CPU_MODEL`] (TLS lanes need RDRAND).
     cpu_model: Option<&'static str>,
@@ -6491,25 +6493,38 @@ mod tests {
     fn soft_crypto_cfgs_are_added_to_rustflags_once() {
         assert_eq!(
             with_soft_crypto_cfgs("-D warnings"),
-            "-D warnings --cfg aes_force_soft --cfg chacha20_force_soft --cfg poly1305_force_soft"
+            "-D warnings --cfg aes_force_soft --cfg chacha20_force_soft --cfg poly1305_force_soft \
+             --cfg polyval_force_soft"
         );
         assert_eq!(
             with_soft_crypto_cfgs(""),
-            "--cfg aes_force_soft --cfg chacha20_force_soft --cfg poly1305_force_soft"
+            "--cfg aes_force_soft --cfg chacha20_force_soft --cfg poly1305_force_soft \
+             --cfg polyval_force_soft"
         );
-        let full =
-            "-D warnings --cfg aes_force_soft --cfg chacha20_force_soft --cfg poly1305_force_soft";
+        let full = "-D warnings --cfg aes_force_soft --cfg chacha20_force_soft \
+                    --cfg poly1305_force_soft --cfg polyval_force_soft";
         assert_eq!(with_soft_crypto_cfgs(full), full);
         assert_eq!(
             with_soft_crypto_cfgs("--cfg poly1305_force_soft"),
-            "--cfg poly1305_force_soft --cfg aes_force_soft --cfg chacha20_force_soft"
+            "--cfg poly1305_force_soft --cfg aes_force_soft --cfg chacha20_force_soft \
+             --cfg polyval_force_soft"
         );
-        // The value CI set before #650: only the missing cfg is added.
+        // The value CI set before #650: only the missing cfgs are added.
         assert_eq!(
             with_soft_crypto_cfgs(
                 "-D warnings --cfg chacha20_force_soft --cfg poly1305_force_soft"
             ),
-            "-D warnings --cfg chacha20_force_soft --cfg poly1305_force_soft --cfg aes_force_soft"
+            "-D warnings --cfg chacha20_force_soft --cfg poly1305_force_soft --cfg aes_force_soft \
+             --cfg polyval_force_soft"
+        );
+        // The value CI set before #658: only the missing cfg is added.
+        assert_eq!(
+            with_soft_crypto_cfgs(
+                "-D warnings --cfg aes_force_soft --cfg chacha20_force_soft \
+                 --cfg poly1305_force_soft"
+            ),
+            "-D warnings --cfg aes_force_soft --cfg chacha20_force_soft --cfg poly1305_force_soft \
+             --cfg polyval_force_soft"
         );
     }
 

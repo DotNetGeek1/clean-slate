@@ -88,7 +88,7 @@ use super::free_tree::{
     free_tree_identity, free_tree_overlaps, read_free_tree, FREE_KEY_BYTES, FREE_VALUE_BYTES,
 };
 use super::geometry::{PageStore, FIRST_TREE_PAGE, PAGE_SIZE};
-use super::node::{record_cost, NODE_CAPACITY};
+use super::node::{record_cost, NodeExpectation, NODE_CAPACITY};
 use super::space::PageRanges;
 use super::tree::{BTree, LeafPath, PageAllocator};
 use super::{Corruption, GeometryError, SlateError};
@@ -127,6 +127,15 @@ const FREE_INTERNAL_ENTRIES: usize = NODE_CAPACITY / record_cost(FREE_KEY_BYTES,
 /// at once: at most 240 metadata and 64 payload pages, and released pages are reused
 /// first). The pool reads further on demand.
 pub const CANDIDATE_PAGES: u64 = MAX_METADATA_PAGES + MAX_PAYLOAD_PAGES;
+/// Pages the dirty page plan of one transaction may hold (#557, section 9): everything a
+/// [`StagedStore`] keeps until publication. It is the page budgets above, all metadata
+/// (the pool included) and all payload, so a transaction those budgets admit always fits;
+/// [`StagedStore`] enforces it on its own and refuses a page past it with
+/// [`SlateError::TransactionTooLarge`], before anything is written.
+pub const DIRTY_PLAN_PAGES: u64 = MAX_METADATA_PAGES + MAX_PAYLOAD_PAGES;
+/// The dirty page plan in bytes: 1.25 MiB (320 pages of 4096 bytes).
+pub const DIRTY_PLAN_BYTES: usize = 1280 * 1024;
+const _: () = assert!(DIRTY_PLAN_PAGES as usize * PAGE_SIZE == DIRTY_PLAN_BYTES);
 
 fn count(len: usize) -> Result<u64, SlateError> {
     Ok(u64::try_from(len).map_err(|_| GeometryError::AddressOverflow)?)
@@ -625,6 +634,11 @@ impl<'a, S: PageStore> StagedStore<'a, S> {
         self.pages.keys().copied()
     }
 
+    /// Page bytes held now; never more than [`DIRTY_PLAN_BYTES`].
+    pub fn staged_bytes(&self) -> usize {
+        self.pages.len() * PAGE_SIZE
+    }
+
     fn discard(&mut self, page: u64) {
         self.pages.remove(&page);
     }
@@ -644,12 +658,29 @@ impl<S: PageStore> PageStore for StagedStore<'_, S> {
         }
     }
 
+    fn read_node(
+        &mut self,
+        at: PageRef,
+        expect: &NodeExpectation,
+        buffer: &mut [u8],
+    ) -> Result<(), SlateError> {
+        if self.pages.contains_key(&at.page) {
+            return self.read_page(at.page, buffer);
+        }
+        self.base.read_node(at, expect, buffer)
+    }
+
+    /// Refuses with [`SlateError::TransactionTooLarge`] a new page past
+    /// [`DIRTY_PLAN_PAGES`]: the dirty page plan never holds more than [`DIRTY_PLAN_BYTES`].
     fn write_page(&mut self, page: u64, buffer: &[u8]) -> Result<(), SlateError> {
         if buffer.len() != PAGE_SIZE {
             return Err(SlateError::InvalidBuffer { len: buffer.len() });
         }
         if page < FIRST_TREE_PAGE {
             return Err(GeometryError::SelectorPage(page).into());
+        }
+        if !self.pages.contains_key(&page) && count(self.pages.len())? >= DIRTY_PLAN_PAGES {
+            return Err(SlateError::TransactionTooLarge);
         }
         self.pages.insert(page, buffer.to_vec());
         Ok(())

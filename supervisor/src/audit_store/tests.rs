@@ -1244,3 +1244,74 @@ fn the_stop_drain_waits_a_bounded_time_for_a_busy_queue() {
         (Err(DrainError::Persist(Error::Failed(STATUS_EIO))), 0)
     );
 }
+
+/// #625: a file's name record goes to the ledger index and never to the chain. The access
+/// record it follows is kept as ever, and so is every other access record, an app-name record
+/// included. An index fed the live drain (kept records and name records) knows the name; one
+/// rebuilt from what the chain kept does not, so a rebuild cannot bring back a name the person
+/// cleared (#624).
+#[test]
+fn a_file_name_record_is_never_kept_on_the_chain() {
+    use clean_slate_capability::AccessRecord;
+    use clean_slate_native_abi::apps::APP_AUDIT_PHASE_NAME;
+    use clean_slate_native_abi::directory::{DOCUMENTS_DIRECTORY_ID, FOLDER_ID_BASE};
+    use clean_slate_native_abi::object::{file_name_words, FileAccess, FILE_ACCESS_PHASE_NAME};
+    const DOCUMENTS_APP: u64 = 0x5305;
+    let file = FOLDER_ID_BASE + 11;
+    let record = |sequence: u64, resource: u64, phase: u8, detail: u64, count: u32| {
+        let mut event = AccessRecord::new(
+            HolderId(12),
+            DOCUMENTS_APP,
+            ResourceClass::PersistentObject,
+            resource,
+            Rights::WRITE,
+            phase,
+        )
+        .with_detail(detail)
+        .with_count(count)
+        .into_event();
+        event.sequence = sequence;
+        bytes_of(&event)
+    };
+    let (words, count) = file_name_words(b"Untitled");
+    assert_eq!(count, 1);
+    let (name_low, name_high, chunk) = words[0];
+    let batch = [
+        record(
+            1,
+            file,
+            FileAccess::Create.as_u8(),
+            DOCUMENTS_DIRECTORY_ID,
+            1,
+        ),
+        record(2, name_low, FILE_ACCESS_PHASE_NAME, name_high, chunk),
+    ];
+    let keep = |event: &[u8; AUDIT_EVENT_SIZE_BYTES]| worth_keeping(event, READER, STORE);
+    assert!(keep(&batch[0]));
+    assert!(!keep(&batch[1]));
+    assert!(is_file_name_record(&batch[1]) && !is_file_name_record(&batch[0]));
+    assert!(keep(&record(3, 0, APP_AUDIT_PHASE_NAME, 0, 0)));
+    // A denied record in the name phase is no name record: kept, like every denial.
+    let mut denied = batch[1];
+    denied[offset_of!(AuditEvent, outcome) + offset_of!(AuditOutcome, tag)] =
+        AuditOutcome::TAG_DENIED;
+    assert!(!is_file_name_record(&denied) && keep(&denied));
+
+    let name_of = |index: &crate::ledger::LedgerIndex| {
+        index.app(DOCUMENTS_APP).unwrap().files()[0]
+            .known
+            .name()
+            .to_vec()
+    };
+    let mut live = crate::ledger::LedgerIndex::new();
+    live.apply_kept(
+        &batch,
+        |event| keep(event) || is_file_name_record(event),
+        None,
+        1,
+    );
+    assert_eq!(name_of(&live), b"Untitled");
+    let mut rebuilt = crate::ledger::LedgerIndex::new();
+    rebuilt.apply_kept(&batch, keep, None, 1);
+    assert_eq!(name_of(&rebuilt), b"");
+}

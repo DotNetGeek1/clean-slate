@@ -33,6 +33,9 @@
 //! acknowledging, writing both copies in one flush window, and skipping the deferred-free
 //! rule.
 //!
+//! Every mount reads through the page cache (#557) at its default budget; the honest mode
+//! runs again without it and the failed-I/O mode with a two-page cache.
+//!
 //! `SLATEFS_CRASH_SCALE=N` runs N times as many seeded workloads in every mode.
 
 mod slatefs_testkit;
@@ -48,7 +51,7 @@ use clean_slate_block::fault_device::{
 use clean_slate_block::{BlockDevice, BlockIoError, BlockTransportError};
 use clean_slate_store::slatefs::{
     crc32c, Committed, Corruption, MountOptions, PlannerFault, RecoveryInspection, Selector,
-    SlateError, Volume, VolumeFaults, SELECTOR_CRC_OFFSET,
+    SlateError, Volume, VolumeFaults, PAGE_SIZE, SELECTOR_CRC_OFFSET,
 };
 use slatefs_testkit::{
     apply, check_scrub, format_device, read_model, read_trees, run_step, workload, Disk, Model, Op,
@@ -1170,6 +1173,33 @@ fn a_damaged_root_of_the_newest_selector_fails_closed() {
     let report = crash_matrix(Matrix::new(Mode::FlipNewestRoot, DISK_512, 1));
     report.assert_holds();
     assert!(report.saw(Outcome::RefusedDamagedRoot));
+}
+
+/// Every run above reads through the page cache (#557) at its default budget, since a
+/// mount makes one. This runs the honest mode again without it.
+#[test]
+fn the_honest_matrix_holds_without_the_page_cache() {
+    let faults = VolumeFaults {
+        cache_bytes: Some(0),
+        ..VolumeFaults::default()
+    };
+    let report = crash_matrix(Matrix::new(Mode::Honest, DISK_512, 1).with_faults(faults));
+    report.assert_holds();
+    assert_both_sides(&report);
+}
+
+/// The failed-I/O mode with a page cache of two pages, which evicts on almost every read,
+/// so failed writes and the reopens after them (which keep the budget) meet a cache in
+/// every state.
+#[test]
+fn the_failed_io_matrix_holds_with_a_two_page_cache() {
+    let faults = VolumeFaults {
+        cache_bytes: Some(2 * PAGE_SIZE),
+        ..VolumeFaults::default()
+    };
+    let report = crash_matrix(Matrix::new(Mode::FailedIo, DISK_512, 1).with_faults(faults));
+    report.assert_holds();
+    assert!(report.saw(Outcome::LastAcked));
 }
 
 /// Seeds the negative controls run: enough to fail, few enough to stay quick.

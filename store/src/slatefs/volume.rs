@@ -84,6 +84,16 @@
 //! whether a publication was interrupted. Nothing is reported as healthy while a copy is
 //! damaged. On failure the device comes back in [`MountError`].
 //!
+//! **Page cache (#557).** Every mount makes a new [`PageCache`] ([`DEFAULT_CACHE_BYTES`], or
+//! [`Volume::mount_with_cache`]'s budget, which [`Volume::reopen`] keeps) and reads every node
+//! page through it: validation, commits and [`Volume::reader`]. The scrub does not: it reads
+//! the device, so a cached copy cannot hide damage from it, and drops the cache's copy of
+//! any page it finds damaged. Mount validates
+//! through it, so each page it validates is read from the device once. Selectors are never
+//! cached; a page a commit writes is dropped from the cache before the write. Administrative
+//! recovery makes a new cache for each selector it tries. A cache never outlives its mount,
+//! so a poisoned writer's pages are gone once it reopens.
+//!
 //! **Interrupted publication.** A power loss between the second and third flush leaves the
 //! new generation in one copy and the slot's older selector in the other. Mount takes the
 //! new generation (it is the newest, and every mount decides the same). A read-write mount
@@ -137,18 +147,21 @@ use core::ops::Bound;
 use clean_slate_block::{BlockDevice, BlockGeometry, BlockIoError};
 
 use super::banks::{establish, CopyFinding, Established, SelectorCopy, SelectorReport};
+#[cfg(feature = "test-hooks")]
+use super::cache::CacheFault;
+use super::cache::{CacheStats, PageCache, DEFAULT_CACHE_BYTES};
 use super::codec::{Features, MountMode, PageRef, KNOWN_COMPATIBLE, KNOWN_READ_ONLY_COMPATIBLE};
 use super::free_tree::{genesis_free_root, GENESIS_FIRST_FREE_PAGE, GENESIS_FREE_ROOT_PAGE};
 use super::geometry::{
     selector_page, PageIo, PageStore, VolumeGeometry, PAGE_SIZE, SELECTOR_COPIES, SELECTOR_PAGES,
 };
-use super::node::{encode_node, NodeBody, Record, TreeId};
+use super::node::{encode_node, NodeBody, NodeExpectation, Record, TreeId};
 #[cfg(feature = "test-hooks")]
 use super::planner::PlannerFault;
 use super::planner::{AllocatorState, PlanSummary, SpaceTransaction, StagedStore};
 use super::scrub::{decode_directory_record, scrub, ScrubReport, VolumeRoots, RECORD_VERSION};
 use super::selector::Selector;
-use super::tree::{BTree, TreeIdentity};
+use super::tree::{BTree, PageAllocator, TreeIdentity};
 use super::{Corruption, GeometryError, SlateError};
 
 /// Security-tree record tag of the volume record.
@@ -222,6 +235,34 @@ impl VolumeRecord {
         out[45..49].copy_from_slice(&self.key_epoch.to_le_bytes());
         out[49..53].copy_from_slice(&self.unicode_version.to_le_bytes());
         out
+    }
+
+    /// Whether `self` may not follow `earlier` (#542). Every field, classified:
+    ///
+    /// - `object_epoch_high_water`, `extent_id_high_water`, `grant_id_high_water`:
+    ///   monotonic (section 4: allocate strictly above, never reuse).
+    /// - `boot_epoch`: monotonic (section 6: advanced before accepting clients on a new
+    ///   boot, kept on a same-boot restart).
+    /// - `(change_feed_oldest_generation, change_feed_oldest_ordinal)`: monotonic as an
+    ///   ordered pair (section 8: the oldest cursor of the bounded ring only moves forward;
+    ///   the ordinal may fall when the generation rises).
+    /// - `key_epoch`: monotonic (section 5: the provider may destroy epoch e only after the
+    ///   current epoch moved to e + 1, so lowering it would wrap new keys under an epoch that
+    ///   may be destroyed).
+    /// - `unicode_version`: fixed at format (sections 1 and 4: pinned in the volume record).
+    ///
+    /// There is no free field.
+    pub const fn rewinds(&self, earlier: &VolumeRecord) -> bool {
+        let feed_back = self.change_feed_oldest_generation < earlier.change_feed_oldest_generation
+            || (self.change_feed_oldest_generation == earlier.change_feed_oldest_generation
+                && self.change_feed_oldest_ordinal < earlier.change_feed_oldest_ordinal);
+        self.object_epoch_high_water < earlier.object_epoch_high_water
+            || self.extent_id_high_water < earlier.extent_id_high_water
+            || self.grant_id_high_water < earlier.grant_id_high_water
+            || self.boot_epoch < earlier.boot_epoch
+            || feed_back
+            || self.key_epoch < earlier.key_epoch
+            || self.unicode_version != earlier.unicode_version
     }
 
     /// Decodes a volume record value: exactly [`VOLUME_RECORD_BYTES`], schema version 1.
@@ -497,6 +538,11 @@ pub struct VolumeFaults {
     pub single_copy: bool,
     /// Armed on every transaction's planner.
     pub planner: Option<PlannerFault>,
+    /// Armed on the page cache (#557).
+    pub cache: Option<CacheFault>,
+    /// A page-cache budget other than [`DEFAULT_CACHE_BYTES`] (0 turns the cache off), so
+    /// the crash matrix runs with the cache and without it. Not a fault.
+    pub cache_bytes: Option<usize>,
 }
 
 /// Without `test-hooks` no fault can be armed, and the fault paths compile away (#660).
@@ -535,10 +581,28 @@ impl Committed {
     }
 }
 
-/// A mounted SlateFS volume: the selector of the current generation, its allocator state
-/// and its volume record, over page I/O on the device.
-pub struct Volume<D> {
+/// The page cache a mount reads through: `bytes` of budget, with any cache fault armed.
+fn page_cache<D: BlockDevice>(
     io: PageIo<D>,
+    bytes: usize,
+    faults: &VolumeFaults,
+) -> PageCache<PageIo<D>> {
+    #[allow(unused_mut)]
+    let mut cache = PageCache::new(io, bytes);
+    #[cfg(feature = "test-hooks")]
+    if let Some(fault) = faults.cache {
+        cache.inject_fault(fault);
+    }
+    #[cfg(not(feature = "test-hooks"))]
+    let _ = faults;
+    cache
+}
+
+/// A mounted SlateFS volume: the selector of the current generation, its allocator state
+/// and its volume record, over page I/O on the device. Node pages are read through a
+/// bounded clean page cache ([`PageCache`], #557), made new at every mount.
+pub struct Volume<D> {
+    io: PageCache<PageIo<D>>,
     selector: Selector,
     allocator: AllocatorState,
     record: VolumeRecord,
@@ -658,7 +722,18 @@ impl<D: BlockDevice> Volume<D> {
     /// writes only to complete an interrupted publication; a read-only mount neither writes
     /// nor flushes. On failure the device comes back with the error.
     pub fn mount(device: D, options: MountOptions) -> Result<Self, MountError<D>> {
-        Self::mount_inner(device, options, no_faults())
+        Self::mount_inner(device, options, no_faults(), DEFAULT_CACHE_BYTES)
+    }
+
+    /// [`Volume::mount`] with a page-cache budget of `cache_bytes` instead of
+    /// [`DEFAULT_CACHE_BYTES`] (whole pages; under one page turns the cache off).
+    /// [`Volume::reopen`] keeps it.
+    pub fn mount_with_cache(
+        device: D,
+        options: MountOptions,
+        cache_bytes: usize,
+    ) -> Result<Self, MountError<D>> {
+        Self::mount_inner(device, options, no_faults(), cache_bytes)
     }
 
     /// [`Volume::mount`] with deliberate faults armed (tests only).
@@ -668,13 +743,15 @@ impl<D: BlockDevice> Volume<D> {
         options: MountOptions,
         faults: VolumeFaults,
     ) -> Result<Self, MountError<D>> {
-        Self::mount_inner(device, options, faults)
+        let cache_bytes = faults.cache_bytes.unwrap_or(DEFAULT_CACHE_BYTES);
+        Self::mount_inner(device, options, faults, cache_bytes)
     }
 
     fn mount_inner(
         mut device: D,
         options: MountOptions,
         faults: VolumeFaults,
+        cache_bytes: usize,
     ) -> Result<Self, MountError<D>> {
         let mut chosen = match choose_selector(&mut device, &options) {
             Ok(chosen) => chosen,
@@ -716,13 +793,17 @@ impl<D: BlockDevice> Volume<D> {
             Ok(geometry) => geometry,
             Err(error) => return Err(MountError { error, device }),
         };
-        let mut io = PageIo::with_geometry(device, geometry);
+        let mut io = page_cache(
+            PageIo::with_geometry(device, geometry),
+            cache_bytes,
+            &faults,
+        );
         let (allocator, record) = match validate_roots(&mut io, &selector) {
             Ok(found) => found,
             Err(error) => {
                 return Err(MountError {
                     error,
-                    device: io.into_inner(),
+                    device: io.into_base().into_inner(),
                 })
             }
         };
@@ -750,7 +831,7 @@ impl<D: BlockDevice> Volume<D> {
             if let Err(error) = restored {
                 return Err(MountError {
                     error,
-                    device: volume.io.into_inner(),
+                    device: volume.io.into_base().into_inner(),
                 });
             }
         }
@@ -804,7 +885,13 @@ impl<D: BlockDevice> Volume<D> {
     pub fn reopen(self) -> Result<Self, MountError<D>> {
         let options = self.options;
         let faults = self.faults;
-        Self::mount_inner(self.io.into_inner(), options, faults)
+        let cache_bytes = self.io.budget_bytes();
+        Self::mount_inner(
+            self.io.into_base().into_inner(),
+            options,
+            faults,
+            cache_bytes,
+        )
     }
 
     /// What the mount found in the four selector copies: full redundancy, which copies
@@ -849,12 +936,12 @@ impl<D: BlockDevice> Volume<D> {
 
     /// The device, giving up the mount.
     pub fn into_device(self) -> D {
-        self.io.into_inner()
+        self.io.into_base().into_inner()
     }
 
     /// The device, for inspection.
     pub const fn device(&self) -> &D {
-        self.io.device()
+        self.io.base().device()
     }
 
     pub const fn mode(&self) -> MountMode {
@@ -904,7 +991,7 @@ impl<D: BlockDevice> Volume<D> {
         BTree::open(security_identity()?, self.selector.security_root)
     }
 
-    /// Read-only page access to the current generation's pages.
+    /// Read-only page access to the current generation's pages, through the page cache.
     pub fn reader(&mut self) -> Result<ReadPages<'_, D>, SlateError> {
         if self.poisoned {
             return Err(SlateError::Poisoned);
@@ -912,10 +999,27 @@ impl<D: BlockDevice> Volume<D> {
         Ok(ReadPages { io: &mut self.io })
     }
 
-    /// Scrubs the current generation (section 6, step 5).
+    /// What the page cache did since mount: hits, misses, evictions and peak bytes.
+    pub const fn cache_stats(&self) -> CacheStats {
+        self.io.stats()
+    }
+
+    /// Whether node page `page` is in the page cache now.
+    pub fn is_cached(&self, page: u64) -> bool {
+        self.io.is_resident(page)
+    }
+
+    /// Scrubs the current generation (section 6, step 5). It reads every page from the
+    /// device, never from the page cache, so it sees damage a cached copy would hide; it
+    /// neither fills the cache nor moves its hit and miss counters. A page it finds damaged
+    /// is dropped from the cache if held there (the volume is not poisoned: the next ordinary
+    /// read of that page reads the device and fails).
     pub fn scrub(&mut self) -> Result<ScrubReport, SlateError> {
+        if self.poisoned {
+            return Err(SlateError::Poisoned);
+        }
         let roots = self.roots();
-        let mut reader = self.reader()?;
+        let mut reader = DevicePages { io: &mut self.io };
         scrub(&mut reader, &roots)
     }
 
@@ -935,7 +1039,7 @@ impl<D: BlockDevice> Volume<D> {
     /// first write poisons the writer.
     pub fn commit<F>(&mut self, build: F) -> Result<Committed, SlateError>
     where
-        F: FnOnce(&mut Transaction<'_, PageIo<D>>) -> Result<(), SlateError>,
+        F: FnOnce(&mut Transaction<'_, PageCache<PageIo<D>>>) -> Result<(), SlateError>,
     {
         self.commit_inner(build, false)
     }
@@ -949,7 +1053,7 @@ impl<D: BlockDevice> Volume<D> {
 
     fn commit_inner<F>(&mut self, build: F, force: bool) -> Result<Committed, SlateError>
     where
-        F: FnOnce(&mut Transaction<'_, PageIo<D>>) -> Result<(), SlateError>,
+        F: FnOnce(&mut Transaction<'_, PageCache<PageIo<D>>>) -> Result<(), SlateError>,
     {
         self.check_writable()?;
         let result = self.try_commit(build, force);
@@ -961,7 +1065,7 @@ impl<D: BlockDevice> Volume<D> {
 
     fn try_commit<F>(&mut self, build: F, force: bool) -> Result<Committed, SlateError>
     where
-        F: FnOnce(&mut Transaction<'_, PageIo<D>>) -> Result<(), SlateError>,
+        F: FnOnce(&mut Transaction<'_, PageCache<PageIo<D>>>) -> Result<(), SlateError>,
     {
         let base = self.selector;
         let generation = base
@@ -982,6 +1086,7 @@ impl<D: BlockDevice> Volume<D> {
             security: BTree::open(security_identity()?, base.security_root)?,
             generation,
             record: self.record,
+            failed: false,
         };
         build(&mut transaction)?;
         let Transaction {
@@ -989,8 +1094,13 @@ impl<D: BlockDevice> Volume<D> {
             space,
             directory,
             security,
+            failed,
             ..
         } = transaction;
+        // An operation failed after it started writing (#542): the transaction is half applied.
+        if failed {
+            return Err(SlateError::TransactionFailed);
+        }
         if directory.identity() != directory_identity()?
             || security.identity() != security_identity()?
         {
@@ -1014,6 +1124,10 @@ impl<D: BlockDevice> Volume<D> {
                 VolumeRecord::decode(&value)
                     .map_err(|_| SlateError::InvalidEncoding(Corruption::BadRecord))
             })?;
+        // No high-water goes down, however the record was written (#542).
+        if record.rewinds(&self.record) {
+            return Err(SlateError::HighWaterRewound);
+        }
         let plan = space.plan(store)?;
         // Each root the selector will name must be reachable in N + 1: a changed root is a
         // page this transaction wrote and kept, and no root is a page it retired (a builder
@@ -1051,7 +1165,7 @@ impl<D: BlockDevice> Volume<D> {
         self.selector_writes = 0;
         let summary = plan.publish(&mut self.io)?;
         if !self.omit_first_flush_fault() {
-            self.io.flush()?;
+            self.io.base_mut().flush()?;
         }
         self.publish_selector(&next)?;
         self.poisoned = false;
@@ -1068,12 +1182,12 @@ impl<D: BlockDevice> Volume<D> {
 
     /// Reads and decodes both copies of selector slot `slot` from the device.
     fn read_slot(&mut self, slot: u8) -> Result<[SelectorCopy; 2], SlateError> {
-        let len = usize::try_from(self.io.geometry().sector_size())
+        let len = usize::try_from(self.io.base().geometry().sector_size())
             .map_err(|_| GeometryError::AddressOverflow)?;
         let mut sector = vec![0u8; len];
         let mut copies = [SelectorCopy::Damaged; 2];
         for (copy, found) in (0u8..).zip(copies.iter_mut()) {
-            self.io.read_selector(slot, copy, &mut sector)?;
+            self.io.base_mut().read_selector(slot, copy, &mut sector)?;
             *found = SelectorCopy::decode(&sector, slot, copy)?;
         }
         Ok(copies)
@@ -1127,8 +1241,9 @@ impl<D: BlockDevice> Volume<D> {
                 return Err(SlateError::PublicationIncomplete);
             }
             self.io
+                .base_mut()
                 .write_selector(slot, copy, &next.encode_copy(copy)?)?;
-            self.io.flush()?;
+            self.io.base_mut().flush()?;
         }
         Err(SlateError::PublicationIncomplete)
     }
@@ -1151,14 +1266,18 @@ impl<D: BlockDevice> Volume<D> {
     #[cfg(feature = "test-hooks")]
     fn publish_selector_with_fault(&mut self, next: &Selector) -> Result<(), SlateError> {
         let slot = next.slot();
-        self.io.write_selector(slot, 0, &next.encode_copy(0)?)?;
+        self.io
+            .base_mut()
+            .write_selector(slot, 0, &next.encode_copy(0)?)?;
         if !self.faults.both_copies_one_flush {
-            return self.io.flush();
+            return self.io.base_mut().flush();
         }
         if !self.faults.single_copy {
-            self.io.write_selector(slot, 1, &next.encode_copy(1)?)?;
+            self.io
+                .base_mut()
+                .write_selector(slot, 1, &next.encode_copy(1)?)?;
         }
-        self.io.flush()
+        self.io.base_mut().flush()
     }
 }
 
@@ -1276,7 +1395,12 @@ impl<D: BlockDevice> RecoveryInspection<D> {
                     continue;
                 }
             };
-            let mut io = PageIo::with_geometry(device, geometry);
+            // A new cache for each candidate: nothing read for one candidate serves another.
+            let mut io = page_cache(
+                PageIo::with_geometry(device, geometry),
+                DEFAULT_CACHE_BYTES,
+                &no_faults(),
+            );
             match validate_roots(&mut io, &selector) {
                 Ok((allocator, record)) => {
                     let mut normal_mount = normal_mount;
@@ -1328,7 +1452,7 @@ impl<D: BlockDevice> RecoveryInspection<D> {
                 Err(error) => {
                     skipped.push((selector.generation, error));
                     last = error;
-                    device = io.into_inner();
+                    device = io.into_base().into_inner();
                 }
             }
         }
@@ -1429,14 +1553,48 @@ fn validate_roots(
     Ok((allocator, record))
 }
 
-/// Read-only page access to a mounted volume: writes are refused.
+/// The scrub's page access: every read from the device below the page cache, never from
+/// it, and writes refused.
+struct DevicePages<'a, D> {
+    io: &'a mut PageCache<PageIo<D>>,
+}
+
+impl<D: BlockDevice> PageStore for DevicePages<'_, D> {
+    fn read_page(&mut self, page: u64, buffer: &mut [u8]) -> Result<(), SlateError> {
+        self.io.base_mut().read_page(page, buffer)
+    }
+
+    fn read_node(
+        &mut self,
+        at: PageRef,
+        expect: &NodeExpectation,
+        buffer: &mut [u8],
+    ) -> Result<(), SlateError> {
+        self.io.read_node_from_device(at, expect, buffer)
+    }
+
+    fn write_page(&mut self, _page: u64, _buffer: &[u8]) -> Result<(), SlateError> {
+        Err(SlateError::Unsupported)
+    }
+}
+
+/// Read-only page access to a mounted volume, through its page cache: writes are refused.
 pub struct ReadPages<'a, D> {
-    io: &'a mut PageIo<D>,
+    io: &'a mut PageCache<PageIo<D>>,
 }
 
 impl<D: BlockDevice> PageStore for ReadPages<'_, D> {
     fn read_page(&mut self, page: u64, buffer: &mut [u8]) -> Result<(), SlateError> {
         self.io.read_page(page, buffer)
+    }
+
+    fn read_node(
+        &mut self,
+        at: PageRef,
+        expect: &NodeExpectation,
+        buffer: &mut [u8],
+    ) -> Result<(), SlateError> {
+        self.io.read_node(at, expect, buffer)
     }
 
     fn write_page(&mut self, _page: u64, _buffer: &[u8]) -> Result<(), SlateError> {
@@ -1454,6 +1612,8 @@ pub struct Transaction<'a, S> {
     security: BTree,
     generation: u64,
     record: VolumeRecord,
+    /// Set when an operation failed after it started writing; the commit then refuses.
+    failed: bool,
 }
 
 /// Everything a transaction's tree operations need at once.
@@ -1466,6 +1626,29 @@ pub struct TransactionParts<'t, 'a, S> {
     pub security: &'t mut BTree,
     /// N + 1: the birth generation of every node this transaction writes.
     pub generation: u64,
+    /// The volume record as S(N + 1) holds it. Write it only through
+    /// [`Transaction::set_volume_record`] or the object layer, which keep the tree and this
+    /// copy in step.
+    pub record: &'t mut VolumeRecord,
+    /// Mark it when an operation failed after it started writing: the commit then refuses
+    /// ([`SlateError::TransactionFailed`]). The mark cannot be cleared.
+    pub failed: FailureMark<'t>,
+}
+
+/// A transaction's failure mark, set-only: once marked, the transaction cannot be committed
+/// whatever its builder does afterwards (#542).
+pub struct FailureMark<'t>(&'t mut bool);
+
+impl FailureMark<'_> {
+    /// Marks the transaction failed, for good.
+    pub fn mark(&mut self) {
+        *self.0 = true;
+    }
+
+    /// Whether the transaction is marked failed.
+    pub fn is_marked(&self) -> bool {
+        *self.0
+    }
 }
 
 impl<'a, S: PageStore> Transaction<'a, S> {
@@ -1490,6 +1673,8 @@ impl<'a, S: PageStore> Transaction<'a, S> {
             directory: &mut self.directory,
             security: &mut self.security,
             generation: self.generation,
+            record: &mut self.record,
+            failed: FailureMark(&mut self.failed),
         }
     }
 
@@ -1500,14 +1685,33 @@ impl<'a, S: PageStore> Transaction<'a, S> {
 
     /// Replaces the volume record in S(N + 1).
     pub fn set_volume_record(&mut self, record: VolumeRecord) -> Result<(), SlateError> {
-        self.security.insert(
-            &mut self.store,
-            &mut self.space,
-            self.generation,
-            &VOLUME_RECORD_KEY,
-            &record.encode(),
-        )?;
-        self.record = record;
-        Ok(())
+        let parts = self.parts();
+        write_volume_record(
+            parts.store,
+            parts.space,
+            parts.security,
+            parts.generation,
+            parts.record,
+            record,
+        )
     }
+}
+
+/// Writes `next` as the volume record of S(N + 1) and as the transaction's copy `current`.
+/// Refused ([`SlateError::HighWaterRewound`]) if it would lower a high-water or the boot
+/// epoch below `current`: within a transaction or across one, they only rise (#542).
+pub(super) fn write_volume_record(
+    store: &mut dyn PageStore,
+    space: &mut dyn PageAllocator,
+    security: &mut BTree,
+    generation: u64,
+    current: &mut VolumeRecord,
+    next: VolumeRecord,
+) -> Result<(), SlateError> {
+    if next.rewinds(current) {
+        return Err(SlateError::HighWaterRewound);
+    }
+    security.insert(store, space, generation, &VOLUME_RECORD_KEY, &next.encode())?;
+    *current = next;
+    Ok(())
 }
