@@ -74,12 +74,50 @@ pub(crate) fn block_linux_syscall(
         request.nr,
         super::trace::LinuxTraceReason::Blocked,
     );
-    let resume = BlockedResume::RestartSyscall {
-        nr: request.nr,
-        timeout_rax: on_timeout.encode(),
-    };
+    block_with_resume(
+        ctx,
+        key,
+        deadline,
+        BlockedResume::RestartSyscall {
+            nr: request.nr,
+            timeout_rax: on_timeout.encode(),
+        },
+    )
+}
+
+/// [`block_linux_syscall`] where the deadline, too, runs the handler again
+/// (`BlockedResume::RetrySyscall`): the handler finds its own deadline passed and returns
+/// the syscall's result itself (#688: a `/home` write's short count must also move the fd
+/// offset, which a fixed timeout result cannot). The same idempotence rules apply.
+pub(crate) fn block_linux_syscall_retry(
+    request: &LinuxSyscallRequest,
+    ctx: &mut LinuxSyscallContext<'_>,
+    key: WaitKey,
+    deadline: Deadline,
+) -> LinuxSyscallResult {
+    #[cfg(feature = "m9-linux-trace")]
+    super::trace::record_wait_event(
+        ctx.pid,
+        ctx.instance_generation,
+        request.nr,
+        super::trace::LinuxTraceReason::Blocked,
+    );
+    block_with_resume(
+        ctx,
+        key,
+        Some(deadline),
+        BlockedResume::RetrySyscall { nr: request.nr },
+    )
+}
+
+fn block_with_resume(
+    ctx: &mut LinuxSyscallContext<'_>,
+    key: WaitKey,
+    deadline: Option<Deadline>,
+    resume: BlockedResume,
+) -> LinuxSyscallResult {
     let frame: *mut _ = ctx.frame;
-    // A `RestartSyscall` block always yields and the scheduler completes the syscall, so
+    // A `RestartSyscall` or `RetrySyscall` block always yields and the scheduler completes the syscall, so
     // none of the `Ok` arms is taken; `Err` is a wait-table invariant (see
     // `block_current_thread_with_resume`). None is reachable from user mode (#215).
     match block_current_thread_with_resume(frame, key, deadline, resume) {

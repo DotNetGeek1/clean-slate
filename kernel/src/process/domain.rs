@@ -422,6 +422,13 @@ fn run_teardown_hook(
         TeardownHook::ObjectQueues => {
             recover_object_queue_for_service_holder_exit(holder);
             reclaim_object_requests_for_holder(holder);
+            // #688: with its queue slots reclaimed, a Linux process's wait for a slot and its
+            // `/home` syscall state go too, at an exit and a kill alike.
+            #[cfg(clean_slate_linux_rootfs)]
+            {
+                crate::process::linux_fs::busy_wait::release_for_process(ctx.process_id);
+                crate::process::linux_fs::home_backend::release_for_process(ctx.process_id);
+            }
         }
         TeardownHook::NetQueues => {
             recover_net_queue_for_service_holder_exit(holder.0);

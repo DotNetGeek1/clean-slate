@@ -24,7 +24,9 @@
 //!   service completes it. A syscall that needs several requests (a long `write`, or a
 //!   create that truncates the slot's object then commits) records its progress in a
 //!   [`PendingOp`] keyed by the caller and its syscall, so the restarted handler resumes
-//!   where it stopped.
+//!   where it stopped. A request the queue has no slot for waits for one (#688,
+//!   [`super::busy_wait`]) with its progress kept, and fails after the bound with the errno
+//!   `busy_wait::busy_errno` gives its syscall (a `write`: its short count).
 //!
 //! Known gaps: a file unlinked while open is gone at once (its open fds fail with `EBADF`);
 //! a process that exits without closing a written file leaves the change staged, made
@@ -33,8 +35,8 @@
 
 use clean_slate_capability::HolderId;
 use clean_slate_linux_abi::{
-    LinuxErrno, LinuxSyscallRequest, EACCES, EEXIST, EFAULT, EFBIG, EIO, EISDIR, ENAMETOOLONG,
-    ENOENT, ENOSPC, ENOTDIR,
+    LinuxErrno, LinuxSyscallRequest, EACCES, EAGAIN, EEXIST, EFAULT, EFBIG, EIO, EISDIR,
+    ENAMETOOLONG, ENOENT, ENOSPC, ENOTDIR,
 };
 use clean_slate_native_abi::directory::DIRECTORY_MAX_ENTRIES;
 use clean_slate_native_abi::object::{
@@ -49,6 +51,7 @@ use clean_slate_service_fixtures::{
     OBJECT_STATUS_NO_SPACE, OBJECT_STATUS_PENDING, OBJECT_STATUS_TOO_LARGE,
 };
 
+use super::busy_wait::{after_bound, wait_for_slot, OBJECT_SLOT_FREE_KEY};
 pub(crate) use super::home_table::{
     errno, validate_name, HomeTable, HOME_MAX_FILE_BYTES, HOME_TABLE_OBJECT_ID,
 };
@@ -188,6 +191,25 @@ pub(crate) fn end_syscall(pid: u64) {
     }
 }
 
+/// #688 review S4: a row for a new syscall: a free one, or one whose process is gone (`live`
+/// says no), whatever request it had in flight, since the teardown that ended the process
+/// reclaimed its queue slots first. A live process's row is never taken: between its restarts
+/// a syscall has a request in flight, or waits for a slot with none. Pids are never reused
+/// (`process::id_allocator`), so a gone pid never comes back for its row.
+fn free_op_row(ops: &[Option<PendingOp>], live: impl Fn(u64) -> bool) -> Option<usize> {
+    ops.iter().position(|op| op.is_none_or(|op| !live(op.pid)))
+}
+
+/// `pid` is being torn down (exit or kill), after its queue slots were reclaimed: its syscall
+/// state goes, so its row is free at once.
+pub(crate) fn release_for_process(pid: u64) {
+    for op in &mut home().ops {
+        if op.is_some_and(|op| op.pid == pid) {
+            *op = None;
+        }
+    }
+}
+
 /// Wraps a handler body: ends the syscall unless it blocked.
 pub(crate) fn finish<T>(
     pid: u64,
@@ -201,7 +223,8 @@ pub(crate) fn finish<T>(
 
 fn queue_errno(error: SyscallQueueError) -> LinuxErrno {
     match error {
-        SyscallQueueError::QueueFull => ENOSPC,
+        // #688: a refused submit waits for a slot first ([`object_request`]); never `ENOSPC`.
+        SyscallQueueError::QueueFull => EAGAIN,
         SyscallQueueError::UnauthorizedHolder => EACCES,
         _ => EIO,
     }
@@ -254,13 +277,10 @@ fn object_request(
     let index = match op_index(pid) {
         Some(index) => index,
         None => {
-            // Between its restarts a syscall always has a request in flight, so an entry
-            // without one is left over (its process exited mid-syscall) and may be reused.
-            let index = state
-                .ops
-                .iter()
-                .position(|op| op.is_none_or(|op| op.request_id == 0))
-                .ok_or(ENOSPC)?;
+            let index = free_op_row(&state.ops, |pid| {
+                crate::process::live_instance_generation(pid).is_some()
+            })
+            .ok_or(ENOSPC)?;
             state.ops[index] = Some(PendingOp {
                 pid,
                 nr: request.nr,
@@ -314,9 +334,18 @@ fn object_request(
             _ => {}
         }
     }
-    let request_id =
-        object_queue_submit_under(holder, HOME_TABLE_OBJECT_ID, op, object_id, offset, payload)
-            .map_err(queue_errno)?;
+    let submitted =
+        object_queue_submit_under(holder, HOME_TABLE_OBJECT_ID, op, object_id, offset, payload);
+    let request_id = match submitted {
+        Ok(request_id) => request_id,
+        Err(SyscallQueueError::QueueFull) => {
+            // #688: no slot now, and nothing taken: kept with no request in flight (so its
+            // progress resumes), it waits for a slot and runs again, or fails after the bound.
+            state.ops[index] = Some(entry);
+            return wait_for_slot(request, ctx, OBJECT_SLOT_FREE_KEY).map(Flow::Restart);
+        }
+        Err(error) => return Err(queue_errno(error)),
+    };
     entry.request_id = request_id;
     entry.op = op;
     entry.object_id = object_id;
@@ -695,8 +724,9 @@ pub(crate) fn write(
         ) {
             Ok(Flow::Done(completion)) => completion,
             Ok(Flow::Restart(rax)) => return Ok(Flow::Restart(rax)),
-            Err(_) if done > 0 => return Ok(Flow::Done(done)),
-            Err(errno) => return Err(errno),
+            // #688: a chunk refused past the busy bound, or failing, after earlier chunks
+            // were staged: the Linux short count.
+            Err(errno) => return after_bound(done, errno).map(Flow::Done),
         };
         if let Err(status) = completion.status {
             return if done > 0 {
@@ -745,5 +775,40 @@ mod tests {
         assert_eq!(hidden_target(Ok(())), Err(EEXIST));
         assert_eq!(hidden_target(Err(OBJECT_STATUS_NOT_FOUND)), Ok(()));
         assert_eq!(hidden_target(Err(OBJECT_STATUS_STORE_ERROR)), Err(EIO));
+    }
+
+    /// #688 review S4: a process killed while its `/home` request is in flight leaves its row
+    /// with that request; the kill reclaimed the request's queue slot, so the row is free.
+    /// Killing many more such processes than there are rows never leaves `/home` without one,
+    /// and a live process's row, request or not, is never taken.
+    #[test]
+    fn rows_of_killed_processes_are_reused() {
+        let mut ops = [None; PENDING_OPS];
+        let mut dead = std::collections::BTreeSet::new();
+        let row = |pid: u64, request_id: u64| PendingOp {
+            pid,
+            nr: 1,
+            args: [3, 0x40_0000, 600, 0, 0, 0],
+            request_id,
+            op: OBJECT_OP_WRITE_AT,
+            object_id: 0x004D_0001,
+            offset: 0,
+            tag: 512,
+            progress: 512,
+        };
+        for pid in 1..=(3 * PENDING_OPS as u64) {
+            let index = free_op_row(&ops, |pid| !dead.contains(&pid))
+                .unwrap_or_else(|| panic!("no /home row after {} kills", pid - 1));
+            // Blocked on its in-flight request, then killed.
+            ops[index] = Some(row(pid, 100 + pid));
+            dead.insert(pid);
+        }
+        // A live process blocked in flight, and one waiting for a slot: neither row is taken.
+        let mut ops = [None; PENDING_OPS];
+        for (index, op) in ops.iter_mut().enumerate() {
+            *op = Some(row(index as u64 + 1, (index % 2) as u64 * 7));
+        }
+        assert_eq!(free_op_row(&ops, |_| true), None);
+        assert_eq!(free_op_row(&ops, |pid| pid != 5), Some(4));
     }
 }

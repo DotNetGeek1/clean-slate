@@ -115,9 +115,10 @@ pub(crate) struct PersonalityHooks {
     /// A user thread of `pid` (live instance `generation`) is about to run: make its
     /// per-process CPU state live. Called on every user dispatch, native ones included.
     pub(crate) user_dispatch: fn(pid: u64, generation: InstanceGeneration),
-    /// A thread of `pid` blocked in syscall `nr` with a restart resume is leaving its wait with
-    /// `outcome`. Called for every such resume, native ones included.
-    pub(crate) restartable_wait_resumed: fn(pid: u64, nr: u64, outcome: WaitOutcome),
+    /// A thread of `pid` blocked in syscall `nr` with a restart resume (`retry`: one whose
+    /// timeout, too, runs the syscall again, `BlockedResume::RetrySyscall`, #688) is leaving
+    /// its wait with `outcome`. Called for every such resume, native ones included.
+    pub(crate) restartable_wait_resumed: fn(pid: u64, nr: u64, outcome: WaitOutcome, retry: bool),
     /// A port connection got an event, so a stream may have become ready: waiters that watch
     /// stream readiness check again. Over-waking is harmless.
     pub(crate) stream_event: fn(),
@@ -182,9 +183,9 @@ fn check_native_fs_base(pid: u64) {
     ),
     allow(dead_code)
 )]
-pub(crate) fn on_restartable_wait_resumed(pid: u64, nr: u64, outcome: WaitOutcome) {
+pub(crate) fn on_restartable_wait_resumed(pid: u64, nr: u64, outcome: WaitOutcome, retry: bool) {
     if let Some(hooks) = personality_hooks() {
-        (hooks.restartable_wait_resumed)(pid, nr, outcome);
+        (hooks.restartable_wait_resumed)(pid, nr, outcome, retry);
     }
 }
 

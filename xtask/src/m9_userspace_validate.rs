@@ -58,7 +58,61 @@ const PROBES: &[ProbeSpec] = &[
         tmp: true,
         status: 0,
     },
+    ProbeSpec {
+        name: "busy-tmp",
+        net: true,
+        tmp: true,
+        status: 0,
+    },
+    ProbeSpec {
+        name: "busy-home",
+        net: true,
+        tmp: true,
+        status: 0,
+    },
+    ProbeSpec {
+        name: "busy-bound",
+        net: true,
+        tmp: true,
+        status: 1,
+    },
+    ProbeSpec {
+        name: "busy-read",
+        net: true,
+        tmp: true,
+        status: 1,
+    },
+    ProbeSpec {
+        name: "busy-script",
+        net: true,
+        tmp: true,
+        status: 0,
+    },
 ];
+
+/// #688 (the owner's decision): the probes whose storage syscall waits past the bound, in the
+/// order they run: name, the syscall that fails (`write` 1, `read` 0), its errno after the
+/// bound (`EAGAIN` 11 for a write, `EIO` 5 for a read), and BusyBox's message for it, if it
+/// prints one (ash takes a failed script read as the end of the script, silently).
+const BUSY_FAILURES: [(&str, u64, u64, Option<&str>); 3] = [
+    (
+        "busy-bound",
+        1,
+        11,
+        Some("write error: Resource temporarily unavailable"),
+    ),
+    // musl's message for `EIO`.
+    ("busy-read", 0, 5, Some("cat: read error: I/O error")),
+    ("busy-script", 0, 5, None),
+];
+/// Messages no probe whose wait a released slot ended may print.
+const BUSY_STRERRORS: [&str; 2] = ["Resource temporarily unavailable", "I/O error"];
+
+/// Whether the kernel prints the `count`th bound failure: the first four, then each power of
+/// two (`busy_wait::report_due`).
+fn busy_report_due(count: u64) -> bool {
+    count <= 4 || count.is_power_of_two()
+}
 
 /// Linux processes the `fanout` probe must hold alive at once (its shell, three inner
 /// shells, nine `sleep`s).
@@ -474,6 +528,58 @@ fn validate_probes(lines: &[&str], launches: &[Launch], cycles: u64) -> Result<(
                     return Err(format!(
                         "{name}@{cycle}: linux_procs_peak={procs} capabilities_peak={capabilities}, \
                          expected >= {FANOUT_LINUX_PROCS} and > {PRE_QUOTA_TABLE_SLOTS}"
+                    ));
+                }
+            }
+            // #688: the clients' object queue slots were held while the program wrote.
+            "busy-tmp" | "busy-home" => {
+                let (waits, fails) = (
+                    field_u64(payload, "busy_waits")?,
+                    field_u64(payload, "busy_fails")?,
+                );
+                if waits == 0 || fails != 0 || !has("[M9  ] busy slots released") {
+                    return Err(format!(
+                        "{name}@{cycle}: busy_waits={waits} busy_fails={fails}, expected a wait \
+                         that a released slot ended"
+                    ));
+                }
+                if has("No space left")
+                    || BUSY_STRERRORS.iter().any(|message| has(message))
+                    || has("[LNX ] busy fail ")
+                {
+                    return Err(format!("{name}@{cycle}: the write failed"));
+                }
+            }
+            "busy-bound" | "busy-read" | "busy-script" => {
+                let position = BUSY_FAILURES
+                    .iter()
+                    .position(|(probe, ..)| *probe == name)
+                    .expect("a busy failure probe");
+                let (_, nr, errno, message) = BUSY_FAILURES[position];
+                let fails = field_u64(payload, "busy_fails")?;
+                if fails == 0
+                    || message.is_some_and(|message| !has(message))
+                    || has("No space left")
+                {
+                    return Err(format!(
+                        "{name}@{cycle}: expected errno {errno} ({message:?}) after the busy \
+                         bound, got busy_fails={fails}"
+                    ));
+                }
+                // The kernel's report is rate-limited (the first four failures, then each power
+                // of two). Only these probes fail a busy wait, one failure each per cycle in
+                // this order, so this one's count is known, and with it whether it is
+                // reported. Any report is this pid's syscall failing with its errno.
+                let count = (cycle - 1) * BUSY_FAILURES.len() as u64 + position as u64 + 1;
+                let report = format!("[LNX ] busy fail pid={pid} ");
+                let reports: Vec<&&str> = window.iter().filter(|l| l.contains(&report)).collect();
+                let expected = usize::from(busy_report_due(count));
+                let line = format!("{report}nr={nr} errno={errno} n={count}");
+                if reports.len() != expected
+                    || !reports.iter().all(|l| l.trim_end().ends_with(&line))
+                {
+                    return Err(format!(
+                        "{name}@{cycle}: expected {expected} `{line}` line(s), found {reports:?}"
                     ));
                 }
             }

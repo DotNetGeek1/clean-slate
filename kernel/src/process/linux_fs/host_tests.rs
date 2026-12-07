@@ -392,11 +392,15 @@ fn resolv_conf_comes_from_the_network_not_the_image() {
 /// request in flight: neither's syscall polls or forgets the other's, and a process coming back
 /// to its file finds its own request instead of submitting another, which its one queue slot
 /// would refuse. A process that exits leaves an entry its reclaim made stale, which a later
-/// request reuses.
+/// request reuses. #688: a request with no slot now is busy (its syscall waits on the key
+/// given, then fails with `EAGAIN` after the bound), never `ENOSPC` as before.
 #[test]
 fn a_tmp_request_is_its_processes_own() {
-    use super::object_backend::{grant_linux_tmp_object_capabilities, own_request};
-    use crate::capability::object::{object_queue_poll, reclaim_object_requests_for_holder};
+    use super::object_backend::{grant_linux_tmp_object_capabilities, own_request, Submit};
+    use crate::capability::object::{
+        object_queue_poll, object_request_wait_key, reclaim_object_requests_for_holder,
+        OBJECT_SLOT_FREE_KEY,
+    };
     use clean_slate_capability::HolderId;
     use clean_slate_service_fixtures::{OBJECT_OP_READ, OBJECT_OP_WRITE, OBJECT_STATUS_PENDING};
     super::object_backend::reset_tmp_store_for_host_tests();
@@ -405,8 +409,12 @@ fn a_tmp_request_is_its_processes_own() {
     for pid in [a, b, c] {
         grant_linux_tmp_object_capabilities(pid).expect("grants");
     }
-    let reading = own_request(a, file, OBJECT_OP_READ, &[]).expect("a's read");
-    let writing = own_request(b, file, OBJECT_OP_WRITE, b"b").expect("b's write");
+    let queued = |submit| match submit {
+        Ok(Submit::Queued(id)) => id,
+        other => panic!("not queued: {other:?}"),
+    };
+    let reading = queued(own_request(a, file, OBJECT_OP_READ, &[]));
+    let writing = queued(own_request(b, file, OBJECT_OP_WRITE, b"b"));
     assert_ne!(reading, writing);
     // Neither can poll the other's request, and coming back each finds its own.
     let mut out = [0u8; OBJECT_MAX_PAYLOAD_BYTES];
@@ -415,30 +423,31 @@ fn a_tmp_request_is_its_processes_own() {
         object_queue_poll(HolderId(a), reading, &mut out),
         Ok(OBJECT_STATUS_PENDING)
     );
-    assert_eq!(own_request(a, file, OBJECT_OP_READ, &[]), Ok(reading));
-    assert_eq!(own_request(b, file, OBJECT_OP_WRITE, b"b"), Ok(writing));
-    // Another op on the same file is not the request in flight: refused while that one is, which
-    // stays the process's own.
+    let own = |id| Ok(Submit::Queued(id));
+    assert_eq!(own_request(a, file, OBJECT_OP_READ, &[]), own(reading));
+    assert_eq!(own_request(b, file, OBJECT_OP_WRITE, b"b"), own(writing));
+    // Another op on the same file is not the request in flight: busy while that one is, which
+    // stays the process's own, and it waits for that request's completion.
     assert_eq!(
         own_request(a, file, OBJECT_OP_WRITE, b"a"),
-        Err(clean_slate_linux_abi::ENOSPC)
+        Ok(Submit::Busy(object_request_wait_key(reading)))
     );
-    assert_eq!(own_request(a, file, OBJECT_OP_READ, &[]), Ok(reading));
+    assert_eq!(own_request(a, file, OBJECT_OP_READ, &[]), own(reading));
     // A third process: #665 (the owner's decision of 2026-12-07) leaves the clients two slots,
-    // which `a` and `b` hold, so its request waits (refused, nothing taken) until `a` exits;
-    // then it is its own too.
+    // which `a` and `b` hold, so its request is busy (nothing taken) until `a` exits; then it
+    // is its own too.
     assert_eq!(
         own_request(c, file, OBJECT_OP_READ, &[]),
-        Err(clean_slate_linux_abi::ENOSPC)
+        Ok(Submit::Busy(OBJECT_SLOT_FREE_KEY))
     );
     // `a` exits: its entry is stale, and `c`'s next request after its own reuses one.
     reclaim_object_requests_for_holder(HolderId(a));
-    let third = own_request(c, file, OBJECT_OP_READ, &[]).expect("c's read");
+    let third = queued(own_request(c, file, OBJECT_OP_READ, &[]));
     assert!(third != reading && third != writing);
     reclaim_object_requests_for_holder(HolderId(c));
-    let again = own_request(c, file, OBJECT_OP_READ, &[]).expect("c again");
+    let again = queued(own_request(c, file, OBJECT_OP_READ, &[]));
     assert!(again != third);
-    assert_eq!(own_request(b, file, OBJECT_OP_WRITE, b"b"), Ok(writing));
+    assert_eq!(own_request(b, file, OBJECT_OP_WRITE, b"b"), own(writing));
     reclaim_object_requests_for_holder(HolderId(b));
     reclaim_object_requests_for_holder(HolderId(c));
 }

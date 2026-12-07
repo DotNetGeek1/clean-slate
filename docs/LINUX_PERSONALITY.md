@@ -344,6 +344,69 @@ authority line reads `tmp-objects=5`.
 that exits without closing a written file leaves the change staged until the next commit.
 No subdirectories, locking, permissions or timestamps.
 
+**A busy object queue (#688).** Every `/home` and `/tmp` operation that needs the storage
+service goes through the object request queue, whose ordinary clients share two slots
+([ARCHITECTURE.md](ARCHITECTURE.md), "Per-client slots"). When the queue refuses a request
+for want of a slot, the syscall is not failed: it blocks until a slot frees, then runs again
+from the top and competes for the slot like any other client. A refusal takes nothing, so a
+waiting process holds no slot, and exit or kill while waiting leaves nothing behind. The wait
+is bounded in total: **2 s from the syscall's first refusal**, however often it is woken and
+loses the race to another client (the deadline is kept per process,
+`process::linux_fs::busy_wait`). Past the bound the syscall fails, never with `ENOSPC`, and
+submits nothing more. The errno depends on the syscall (the owner's decision of 2026-12-07 on
+#688; one function, `busy_wait::busy_errno`, pinned by a host test): **`EIO`** for reading,
+for the commits that make writes durable, and for looking a file up; **`EAGAIN`** ("Resource
+temporarily unavailable") for changing one.
+
+| Syscall | Reaches the queue for | Errno after the bound |
+|---|---|---|
+| `read` | `/home` `READ_AT`; `/tmp` only if the kernel's copy cannot answer (in practice never) | `EIO` |
+| `fsync`, `fdatasync` | `/home` commit | `EIO` |
+| `close` of a written `/home` fd | `/home` commit | `EIO` (the fd is closed anyway) |
+| `stat`, `lstat` of a `/home` path | loading the `/home` view, once per boot | `EIO` |
+| `open` (`O_CREAT`, `O_TRUNC`, or the first `/home` use) | `/home` load, create, truncate | `EAGAIN` |
+| `write`, `writev` | `/home` `WRITE_AT`, `/tmp` `WRITE` | `EAGAIN`, or the short count |
+| `ftruncate` | `/home` truncate | `EAGAIN` |
+| `rename`, `unlink` | `/home` folder operations | `EAGAIN` |
+| `mkdir` | nothing today (`/home` is flat, `/tmp` is the kernel's) | `EAGAIN` |
+| anything else | nothing today: `fstat`, `lseek` and `getdents64` are answered from the kernel's view; `pread64`, `readv`, `creat`, `rmdir`, `access` and the `*at` calls are not registered | `EIO` |
+
+`stat` gets `EIO`, not `EAGAIN`, because `EAGAIN` is not among `stat`'s errors and a caller
+testing a file's existence (`[ -e /home/x ]`) would read any failure as "no such file"; `EIO`
+fails the same way but is a listed, unambiguous error. A `/home` `write` that had already
+staged some of its 512-byte chunks returns that short count instead of an error, with the fd
+offset moved past them. `close` of a written `/home` fd commits first and closes the fd whatever
+the commit's outcome, so an `EIO` from `close` means the data may not be durable and the fd is
+gone: as Linux documents, do not retry `close` (a retry gets `EBADF`). A syscall that has several
+steps keeps what its earlier steps did: an `open` with `O_CREAT` whose create step completed and
+whose next step (an `O_TRUNC`, say) waited past the bound fails, and the file it created stays.
+The store's own "no space" (its live-byte budget) is still `ENOSPC`. The kernel reports a
+syscall that completes with an error after its bound (not a short count) as `[LNX ] busy fail
+pid=<pid> nr=<syscall> errno=<number> n=<failures so far>`, for the first four failures and
+then at each power of two of the count, so a program looping on a busy queue cannot flood the
+console. The bound is the owner's too.
+
+BusyBox 1.37.0 treats both errnos as plain failures: `safe_write`/`full_write` and
+`safe_read`/`full_read` retry only `EINTR`, so `echo`, `cat`, `cp`, redirections, `rm`, `mv`
+and the rest report the error and fail. The one retry loop, `nonblock_immune_read` (ash reading a
+script or a `$(...)` pipe, and `patch`, `mail` and `lpd`), retries only `EAGAIN`, which a read no
+longer gets. Note what ash does with the `EIO`: a failed read of its script is the end of its
+input, so `sh /home/script` under a busy queue stops where the read failed, silently, with the
+status of the last command it ran (0 if it ran none). (`/tmp` reads are served from the kernel's
+copy of the file and do not reach the queue.) `test-m9`'s busy probes hold both client slots
+while BusyBox works: released after 300 ms, `busy-tmp` and `busy-home` write successfully; held
+past the bound, `busy-bound`'s write fails with `EAGAIN` (`echo: write error: Resource
+temporarily unavailable`), `busy-read`'s `cat` of a `/home` file fails with `EIO` (`cat: read
+error: I/O error`, musl's message), and `busy-script` runs a `/home` script that would exit 3: its
+read fails with `EIO`, and the shell exits 0 having run nothing, without retrying.
+
+Known limitation: a `/home` `write` reads its fd's offset again each time it runs, and keeps
+the bytes it already wrote. If a process sharing the open file description (a `fork` sibling)
+moves that offset while the writer waits, for a slot or for a request, the writer's later chunks
+land at the new offset plus the bytes written, not after its earlier chunks. A wait for a slot
+can last up to 2 s, which makes that window wider. Shared offsets are not otherwise ordered
+either (see "Known gaps" above).
+
 **Privacy ledger (#409).** `/home` is the home folder, which is ledgered, so the storage
 service records the Linux shell's file access there too (see
 [ARCHITECTURE.md](ARCHITECTURE.md#m5-storage-layering), file access records): the broker submits

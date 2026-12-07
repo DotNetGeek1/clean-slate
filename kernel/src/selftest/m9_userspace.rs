@@ -29,6 +29,7 @@ use crate::process::linux_fd::{
     self, console_sink_render_style, open_description_pool_live_count, ConsoleSinkRenderStyle,
     OpenDescriptionId,
 };
+use crate::process::linux_fs::busy_wait;
 use crate::process::linux_fs::object_backend::{bootstrap_tmp_file_bytes, tmp_file_live_count};
 use crate::process::linux_image::{
     LINUX_CONVENTIONAL_EXEC_STACK_PAGES, LINUX_CONVENTIONAL_LOAD_POLICY,
@@ -126,7 +127,18 @@ enum ProbeEvidence {
     /// shell's records it inherited, so the capability table holds more live records
     /// than its pre-#220 size of [`PRE_QUOTA_TABLE_SLOTS`].
     ConcurrentProcesses,
+    /// #688: the clients' two object queue slots are held at launch and freed
+    /// [`BUSY_HOLD_RELEASE_NS`] later; the program's storage syscall waited for a slot and
+    /// then succeeded, with no failure after the bound.
+    BusyWaitResolved,
+    /// #688: the slots stay held past the bound: the program's storage syscall waited, then
+    /// failed with its errno after the bound (checked by the host from BusyBox's stderr and the
+    /// kernel's report).
+    BusyWaitBound,
 }
+
+/// #688: how long a [`ProbeEvidence::BusyWaitResolved`] probe's held slots stay held.
+const BUSY_HOLD_RELEASE_NS: u64 = 300_000_000;
 
 /// The `fanout` probe's shell plus its three inner shells and their nine `sleep`s. Three
 /// pipelines of three use the 8-pipe pool exactly; `&` is not an option because BusyBox
@@ -194,7 +206,77 @@ const PROBES: &[Probe] = &[
         exit_status: 0,
         evidence: ProbeEvidence::ConcurrentProcesses,
     },
+    Probe {
+        name: "busy-tmp",
+        invocation: b"export PATH=/bin; echo busy > /tmp/demo/file",
+        authority: LinuxLaunchAuthority::FULL,
+        exit_status: 0,
+        evidence: ProbeEvidence::BusyWaitResolved,
+    },
+    Probe {
+        name: "busy-home",
+        invocation: b"export PATH=/bin; echo 'exit 3' > /home/busy.sh",
+        authority: LinuxLaunchAuthority::FULL,
+        exit_status: 0,
+        evidence: ProbeEvidence::BusyWaitResolved,
+    },
+    Probe {
+        name: "busy-bound",
+        invocation: b"export PATH=/bin; echo busy > /tmp/demo/file",
+        authority: LinuxLaunchAuthority::FULL,
+        exit_status: 1,
+        evidence: ProbeEvidence::BusyWaitBound,
+    },
+    // #688, the owner's decision: a read whose wait is spent fails with `EIO`.
+    Probe {
+        name: "busy-read",
+        invocation: b"export PATH=/bin; cat /home/busy.sh",
+        authority: LinuxLaunchAuthority::FULL,
+        exit_status: 1,
+        evidence: ProbeEvidence::BusyWaitBound,
+    },
+    // The script `busy-home` wrote exits 3; its read fails with `EIO` after the bound, which
+    // ash takes as the end of its input (no retry), so the shell exits 0 having run nothing.
+    Probe {
+        name: "busy-script",
+        invocation: b"export PATH=/bin; sh /home/busy.sh",
+        authority: LinuxLaunchAuthority::FULL,
+        exit_status: 0,
+        evidence: ProbeEvidence::BusyWaitBound,
+    },
 ];
+
+/// #688: the two holder ids whose requests hold the clients' slots during a busy probe; taken
+/// from the pid allocator like [`SUPERVISOR_HOLDER`], so no process ever has them.
+static BUSY_HOLDERS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+/// When the held slots are freed (`monotonic_ns`), 0 while none are held. A bound probe's are
+/// freed when it exits.
+static BUSY_RELEASE_AT: AtomicU64 = AtomicU64::new(0);
+/// `busy_wait::counts()` when the current probe launched.
+static BUSY_COUNTS_AT_LAUNCH: GlobalCell<(u32, u32)> = GlobalCell::new((0, 0));
+
+/// Holds both client slots of the object queue until `release_at`.
+fn hold_busy_slots(release_at: u64) {
+    for holder in &BUSY_HOLDERS {
+        let holder = clean_slate_capability::HolderId(holder.load(Ordering::Relaxed));
+        crate::capability::object::hold_client_slot_for_self_test(holder)
+            .unwrap_or_else(|_| fatal_kernel_error("m9 busy probe could not hold a slot"));
+    }
+    BUSY_RELEASE_AT.store(release_at, Ordering::Relaxed);
+}
+
+/// Frees the held slots, which wakes the syscalls waiting for one.
+fn release_busy_slots() {
+    if BUSY_RELEASE_AT.swap(0, Ordering::Relaxed) == 0 {
+        return;
+    }
+    for holder in &BUSY_HOLDERS {
+        crate::capability::object::reclaim_object_requests_for_holder(
+            clean_slate_capability::HolderId(holder.load(Ordering::Relaxed)),
+        );
+    }
+    kernel_log_line("[M9  ] busy slots released");
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -431,6 +513,12 @@ fn spawn_native_sibling(allocator: &mut PageAllocator) {
 pub(crate) fn observe_native_progress() {
     if unsafe { scheduler_mut() }.current_thread == Some(NATIVE_SLOT) {
         NATIVE_PROGRESS.fetch_add(1, Ordering::Relaxed);
+        // #688: the sibling runs while the busy probe's program waits, so its steps free the
+        // held slots on time, from a syscall of its own.
+        let release_at = BUSY_RELEASE_AT.load(Ordering::Relaxed);
+        if release_at != 0 && crate::time::monotonic_ns() >= release_at {
+            release_busy_slots();
+        }
     }
 }
 
@@ -824,11 +912,17 @@ fn finish_matrix_command(index: usize, status: u64) {
 
 fn finish_probe(index: usize, pid: u64, status: u64) {
     let probe = &PROBES[index];
+    release_busy_slots();
     let read_denials = OBJECT_READ_DENIALS.load(Ordering::Relaxed);
     let write_denials = OBJECT_WRITE_DENIALS.load(Ordering::Relaxed);
     let net_denials = NETWORK_DENIALS.load(Ordering::Relaxed);
+    let (busy_waits, busy_fails) = {
+        let (waits, fails) = busy_wait::counts();
+        let (waits_at, fails_at) = unsafe { *BUSY_COUNTS_AT_LAUNCH.get() };
+        (waits - waits_at, fails - fails_at)
+    };
     kernel_log_fmt(format_args!(
-        "[M9  ] probe={} cycle={} pid={pid} status={status} object_read_denials={read_denials} object_write_denials={write_denials} network_denials={net_denials} stdout_len={} linux_procs_peak={} capabilities_peak={}\n",
+        "[M9  ] probe={} cycle={} pid={pid} status={status} object_read_denials={read_denials} object_write_denials={write_denials} network_denials={net_denials} stdout_len={} linux_procs_peak={} capabilities_peak={} busy_waits={busy_waits} busy_fails={busy_fails}\n",
         probe.name,
         cycle(),
         stdout_slice().len(),
@@ -857,6 +951,12 @@ fn finish_probe(index: usize, pid: u64, status: u64) {
         ProbeEvidence::ConcurrentProcesses => {
             PEAK_LINUX_PROCS.load(Ordering::Relaxed) >= FANOUT_LINUX_PROCS
                 && PEAK_CAPABILITIES.load(Ordering::Relaxed) > PRE_QUOTA_TABLE_SLOTS
+        }
+        ProbeEvidence::BusyWaitResolved => {
+            busy_waits > 0 && busy_fails == 0 && SLEEP.woken.load(Ordering::Relaxed) > 0
+        }
+        ProbeEvidence::BusyWaitBound => {
+            busy_waits > 0 && busy_fails > 0 && SLEEP.timeouts.load(Ordering::Relaxed) > 0
         }
     };
     if !proven {
@@ -900,6 +1000,14 @@ fn dispatch_phase(allocator: &mut PageAllocator) {
         Phase::Probe(index) => {
             let probe = &PROBES[index];
             launch_shell(allocator, probe.name, probe.invocation, probe.authority);
+            unsafe { *BUSY_COUNTS_AT_LAUNCH.get() = busy_wait::counts() };
+            match probe.evidence {
+                ProbeEvidence::BusyWaitResolved => {
+                    hold_busy_slots(crate::time::monotonic_ns() + BUSY_HOLD_RELEASE_NS);
+                }
+                ProbeEvidence::BusyWaitBound => hold_busy_slots(u64::MAX),
+                _ => {}
+            }
         }
         Phase::AwaitNetIdle(_) => {}
     }
@@ -1067,6 +1175,12 @@ pub(crate) fn start_m9_userspace_self_test(page_allocator: PageAllocator) -> ! {
             .allocate_pid()
             .unwrap_or_else(|m| fatal_kernel_error(m));
         SUPERVISOR_HOLDER.store(supervisor, Ordering::Relaxed);
+        for holder in &BUSY_HOLDERS {
+            let pid = id_allocator_mut()
+                .allocate_pid()
+                .unwrap_or_else(|m| fatal_kernel_error(m));
+            holder.store(pid, Ordering::Relaxed);
+        }
         process_registry_mut().clear();
         *scheduler_mut() = Scheduler::new();
     }

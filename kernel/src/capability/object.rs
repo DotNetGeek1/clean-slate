@@ -827,7 +827,7 @@ impl ObjectRequestQueue {
         if slot.state == SlotState::InService {
             slot.abandoned = true;
         } else {
-            *slot = ObjectRequestSlot::free();
+            release_slot(slot);
         }
     }
 
@@ -863,24 +863,24 @@ impl ObjectRequestQueue {
                     } else {
                         status
                     };
-                    self.slots[index] = ObjectRequestSlot::free();
+                    release_slot(&mut self.slots[index]);
                     return Err(SyscallQueueError::CompletionStatus(status));
                 }
                 let len = slot.len;
                 if slot.staged {
                     // The bytes went to the client's buffer at completion.
-                    self.slots[index] = ObjectRequestSlot::free();
+                    release_slot(&mut self.slots[index]);
                     return Ok(len as u64);
                 }
                 if out.len() < len {
                     // #649: an undersized buffer is EINVAL, and the poll still consumes the
                     // completion: a client holds one slot, which a poll it cannot use must
                     // not keep.
-                    self.slots[index] = ObjectRequestSlot::free();
+                    release_slot(&mut self.slots[index]);
                     return Err(SyscallQueueError::BufferTooSmall);
                 }
                 out[..len].copy_from_slice(&slot.payload[..len]);
-                self.slots[index] = ObjectRequestSlot::free();
+                release_slot(&mut self.slots[index]);
                 Ok(len as u64)
             }
             SlotState::Free => Err(SyscallQueueError::InvalidRequest),
@@ -971,7 +971,7 @@ impl ObjectRequestQueue {
                 if let Some((buffer, _)) = slot.buffer {
                     release(buffer);
                 }
-                *slot = ObjectRequestSlot::free();
+                release_slot(slot);
                 reclaimed += 1;
             }
         }
@@ -984,7 +984,7 @@ impl ObjectRequestQueue {
         for slot in &mut self.slots {
             if slot.state == SlotState::InService && slot.abandoned {
                 // #446: given up by the package loader; nothing waits for it.
-                *slot = ObjectRequestSlot::free();
+                release_slot(slot);
             } else if slot.state == SlotState::InService {
                 slot.state = SlotState::Pending;
                 requeued += 1;
@@ -1017,7 +1017,7 @@ impl ObjectRequestQueue {
         }
         if slot.abandoned {
             // #446: the package loader gave it up; nobody will poll it.
-            *slot = ObjectRequestSlot::free();
+            release_slot(slot);
             return Ok(());
         }
         slot.state = SlotState::Done;
@@ -1080,6 +1080,22 @@ fn completion_status(status: u64) -> u64 {
 /// reused, so each completion would leak a slot of the bounded pending-wake table.
 pub(crate) fn object_request_wait_key(request_id: u64) -> WaitKey {
     WaitKey(0x46_u64 << 56 | (request_id & 0x00FF_FFFF_FFFF_FFFF))
+}
+
+/// #688: woken whenever a queue slot returns to free ([`release_slot`]): a Linux `/home` or
+/// `/tmp` syscall the queue refused for want of a slot waits on it, then submits again. Woken
+/// with `wake_all_registered` like the keys above: the refusal and the block happen in one
+/// syscall with interrupts masked on the single CPU, so no free can fall between them.
+pub(crate) const OBJECT_SLOT_FREE_KEY: WaitKey = WaitKey(0x49_u64 << 56);
+
+/// #688: frees `slot`, and wakes the syscalls waiting for one. Every slot of the queue
+/// returns to free here and nowhere else (a source-scanning test holds this). The wake takes
+/// the wait table, the scheduler and the process registry, never the lifecycle controller,
+/// so the teardown that reclaims a process's slots may run it inside a controller method
+/// (#521, #576).
+fn release_slot(slot: &mut ObjectRequestSlot) {
+    *slot = ObjectRequestSlot::free();
+    wake_all_registered(OBJECT_SLOT_FREE_KEY);
 }
 
 /// The right an object op needs. Deleting, truncating or committing an object needs
@@ -1672,6 +1688,15 @@ pub(crate) fn object_request_is_pending(request_id: u64) -> bool {
         .slots
         .iter()
         .any(|slot| slot.request_id == request_id && slot.state == SlotState::Pending)
+}
+
+/// #688, `m9-userspace-self-test` only: queues a read of no object for `holder`, a holder id
+/// no process has, straight into the queue with no capability check, so that its slot stays
+/// held (no one polls it) until [`reclaim_object_requests_for_holder`] frees it. The self-test
+/// holds the clients' slots this way while a Linux program uses `/tmp` and `/home`.
+#[cfg(feature = "m9-userspace-self-test")]
+pub(crate) fn hold_client_slot_for_self_test(holder: HolderId) -> Result<u64, SyscallQueueError> {
+    queue_mut().submit(holder, OBJECT_OP_READ, 0, 0, &[])
 }
 
 /// #649: whether the queue holds `request_id`, in any state: the Linux `/tmp` projection's
@@ -8259,5 +8284,205 @@ mod tests {
                 "{status} {record:?}"
             );
         }
+    }
+
+    /// #688: every way a slot returns to free wakes [`OBJECT_SLOT_FREE_KEY`], where a Linux
+    /// syscall refused for want of a slot waits: each poll that consumes a completion, a reclaim
+    /// at exit, a withdrawn or abandoned load, and an abandoned load at a service exit.
+    #[test]
+    fn every_slot_release_wakes_the_slot_waiters() {
+        const WAITER: u64 = 6_880;
+        crate::process::register_test_process(WAITER);
+        let generation = crate::process::live_instance_generation(WAITER).expect("registered");
+        let woken_by = |label: &str, release: &mut dyn FnMut()| {
+            crate::sched::wait::register_waiter_for_tests(
+                WAITER,
+                generation,
+                7,
+                OBJECT_SLOT_FREE_KEY,
+            );
+            release();
+            assert_eq!(
+                crate::sched::wait::waiters_of_for_tests(WAITER),
+                0,
+                "{label} freed a slot without waking its waiters"
+            );
+        };
+        let caller = HolderId(6_881);
+        let mut queue = ObjectRequestQueue::new();
+        let mut out = [0u8; OBJECT_MAX_PAYLOAD_BYTES];
+        let done = |queue: &mut ObjectRequestQueue, status: u64, bytes: &[u8]| {
+            let id = queue.submit(caller, OBJECT_OP_READ, 1, 0, &[]).unwrap();
+            let request = queue.service_next().expect("dequeue");
+            queue
+                .service_complete(request.request_id, status, bytes)
+                .unwrap();
+            id
+        };
+        let id = done(&mut queue, 0, b"ok");
+        woken_by("a poll of a completion", &mut || {
+            assert_eq!(queue.poll(caller, id, &mut out), Ok(2));
+        });
+        let id = done(&mut queue, OBJECT_STATUS_NOT_FOUND, &[]);
+        woken_by("a poll of a failed completion", &mut || {
+            assert!(queue.poll(caller, id, &mut out).is_err());
+        });
+        let id = done(&mut queue, 0, &[1; 8]);
+        woken_by("a poll into a short buffer", &mut || {
+            assert_eq!(
+                queue.poll(caller, id, &mut [0u8; 2]),
+                Err(SyscallQueueError::BufferTooSmall)
+            );
+        });
+        queue.submit(caller, OBJECT_OP_READ, 1, 0, &[]).unwrap();
+        woken_by("a reclaim", &mut || {
+            assert_eq!(queue.reclaim_for_holder(caller), 1);
+        });
+        let load = |queue: &mut ObjectRequestQueue| {
+            let id = queue
+                .submit_at(caller, OBJECT_OP_READ_AT, 1 << 63 | 5, 0, 0, &[0; 8])
+                .unwrap();
+            queue.set_kernel_load(id);
+            id
+        };
+        let id = load(&mut queue);
+        woken_by("a withdrawn load", &mut || {
+            queue.cancel_kernel_load(caller, id);
+        });
+        let id = load(&mut queue);
+        let request = queue.service_next().expect("dequeue");
+        queue.cancel_kernel_load(caller, id);
+        woken_by("an abandoned load's completion", &mut || {
+            queue.service_complete(request.request_id, 0, b"x").unwrap();
+        });
+        let id = load(&mut queue);
+        queue.service_next().expect("dequeue");
+        queue.cancel_kernel_load(caller, id);
+        woken_by("an abandoned load at a service exit", &mut || {
+            assert_eq!(queue.requeue_in_service(), 0);
+        });
+        assert!(queue.slots.iter().all(|slot| slot.state == SlotState::Free));
+    }
+
+    /// #688 (review S3): the lines of `code`, the non-test part of a source file, that could
+    /// free a queue slot without waking the waiters for one: a free slot (`::free()`) anywhere
+    /// but `release_slot`, a fresh slot built whole (`let mut slot = ...`) or the queue's
+    /// constructor; and `SlotState::Free` anywhere but a comparison, a match pattern, or the
+    /// slot's own constructor (`const fn free`): an assignment (`slot.state =
+    /// SlotState::Free`) or a struct literal (`state: SlotState::Free`). Also reports whether
+    /// `release_slot` was found.
+    fn slot_free_violations(code: &str) -> (std::vec::Vec<std::string::String>, bool) {
+        const FREE: &str = "SlotState::Free";
+        let code = code.split("\nmod tests {").next().unwrap_or(code);
+        // The function the line is in, by its header, and the header's indentation.
+        let mut scope: Option<(&str, usize)> = None;
+        let mut found = std::vec::Vec::new();
+        let mut release_seen = false;
+        for raw in code.lines() {
+            let indent = raw.len() - raw.trim_start().len();
+            let line = raw.trim();
+            if scope.is_some_and(|(_, at)| at == indent && line == "}") {
+                scope = None;
+                continue;
+            }
+            if line.starts_with("//") {
+                continue;
+            }
+            for header in ["fn release_slot(", "const fn free("] {
+                if scope.is_none() && line.contains(header) {
+                    scope = Some((header, indent));
+                    release_seen |= header == "fn release_slot(";
+                }
+            }
+            let within = |header: &str| scope.is_some_and(|(name, _)| name == header);
+            if line.contains("::free()") {
+                let built_whole = line.starts_with("let mut slot = ObjectRequestSlot::free();")
+                    || line.starts_with("slots: [ObjectRequestSlot::free();");
+                let released =
+                    within("fn release_slot(") && line == "*slot = ObjectRequestSlot::free();";
+                if !built_whole && !released {
+                    found.push(line.to_owned());
+                }
+            }
+            let mut rest = line;
+            while let Some(at) = rest.find(FREE) {
+                let before = rest[..at].trim_end();
+                let after = rest[at + FREE.len()..].trim_start();
+                let read = before.ends_with("==")
+                    || before.ends_with("!=")
+                    || after.starts_with("=>")
+                    || after.starts_with('|')
+                    || after.starts_with(')');
+                if !read && !within("const fn free(") {
+                    found.push(line.to_owned());
+                }
+                rest = &rest[at + FREE.len()..];
+            }
+        }
+        (found, release_seen)
+    }
+
+    /// #688: a slot returns to free only through [`release_slot`], which wakes the waiters for
+    /// one, so a new release path cannot forget the wake.
+    #[test]
+    fn a_slot_is_freed_only_through_release_slot() {
+        for (file, code) in [
+            ("object.rs", include_str!("object.rs")),
+            ("object_v2.rs", include_str!("object_v2.rs")),
+        ] {
+            let (found, _) = slot_free_violations(code);
+            assert!(
+                found.is_empty(),
+                "{file}: a slot freed without a wake: {found:?}"
+            );
+        }
+        assert!(
+            slot_free_violations(include_str!("object.rs")).1,
+            "the scan no longer finds release_slot"
+        );
+    }
+
+    /// #688 review S3: the scan above is not blind: it catches each way of freeing a slot, and
+    /// lets the reads and the two permitted writes through.
+    #[test]
+    fn the_slot_free_scan_catches_every_form() {
+        let wrap =
+            |body: &str| std::format!("impl X {{\n    fn f() {{\n        {body}\n    }}\n}}\n");
+        for bad in [
+            "self.slots[i] = ObjectRequestSlot::free();",
+            "*slot = Self::free();",
+            "slot.state = SlotState::Free;",
+            "self.slots[i].state = SlotState::Free;",
+            "*slot = ObjectRequestSlot { state: SlotState::Free, ..*slot };",
+            "let s = ObjectRequestSlot {",
+        ] {
+            let code = if bad.ends_with('{') {
+                wrap(&std::format!(
+                    "{bad}\n            state: SlotState::Free,\n        }};"
+                ))
+            } else {
+                wrap(bad)
+            };
+            assert!(!slot_free_violations(&code).0.is_empty(), "missed `{bad}`");
+        }
+        for fine in [
+            "if slot.state == SlotState::Free {}",
+            "let busy = slot.state != SlotState::Free;",
+            "SlotState::Free => Err(SyscallQueueError::InvalidRequest),",
+            "let gone = matches!(slot.state, SlotState::Free);",
+            "let mut slot = ObjectRequestSlot::free();",
+            "// slot.state = SlotState::Free;",
+        ] {
+            let found = slot_free_violations(&wrap(fine)).0;
+            assert!(found.is_empty(), "flagged `{fine}`: {found:?}");
+        }
+        let permitted = "impl ObjectRequestSlot {\n    const fn free() -> Self {\n        Self {\n            state: SlotState::Free,\n        }\n    }\n}\nfn release_slot(slot: &mut ObjectRequestSlot) {\n    *slot = ObjectRequestSlot::free();\n    wake();\n}\n";
+        assert_eq!(
+            slot_free_violations(permitted),
+            (std::vec::Vec::new(), true)
+        );
+        // Outside those functions the same lines are caught.
+        let outside = "fn other(slot: &mut ObjectRequestSlot) {\n    *slot = ObjectRequestSlot::free();\n    let s = Slot { state: SlotState::Free };\n}\n";
+        assert_eq!(slot_free_violations(outside).0.len(), 2);
     }
 }
