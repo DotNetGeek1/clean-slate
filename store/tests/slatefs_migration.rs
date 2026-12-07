@@ -217,8 +217,16 @@ fn converted_objects(geometry: BlockGeometry, image: &[u8]) -> Vec<(u64, u64)> {
         .collect()
 }
 
-/// Every converted v4 object is in the manifest: an entry, an alias's table, or skipped.
+/// Every converted v4 object is in the manifest: an entry, an alias's table, or skipped;
+/// and no table entry of the captured images held bytes past its recorded length.
 fn assert_accounted(manifest: &Manifest, objects: &[(u64, u64)]) {
+    let tails: Vec<(u64, u64)> = manifest
+        .entries
+        .iter()
+        .filter(|e| e.dropped_tail > 0)
+        .map(|e| (e.source_id, e.dropped_tail))
+        .collect();
+    assert_eq!(tails, [], "dropped tails");
     for &(id, epoch) in objects {
         let entry = manifest
             .entries
@@ -616,6 +624,21 @@ fn app_state_tmp_and_audit_tables_map_to_their_datasets() {
     };
     assert!(blockers.contains(&Blocker::FolderGrantsUnsupported { apps: vec![7] }));
     assert!(blockers.contains(&Blocker::AliasesUnsupported { aliases: 3 }));
+    // `settings` recorded 4 bytes of a 14-byte object: the 10 not copied are recorded and
+    // block activation; the audit entry recorded all 5 of its bytes.
+    let tail = |source: u64| {
+        manifest
+            .entries
+            .iter()
+            .find(|e| e.source_id == source)
+            .unwrap()
+            .dropped_tail
+    };
+    assert_eq!(tail(entry_object_id(state, 0)), 10);
+    assert_eq!(tail(entry_object_id(AUDIT_STORE_DIRECTORY_ID, 0)), 0);
+    assert!(blockers.contains(&Blocker::DroppedTails {
+        sources: vec![entry_object_id(state, 0)]
+    }));
 }
 
 #[test]
@@ -668,10 +691,10 @@ fn a_target_that_runs_out_of_space_fails_and_leaves_the_source_identical() {
         Err(MigrationError::Target(ObjectError::NoSpace))
     );
     source.assert_untouched(&image);
-    // What a partial target looks like: the high-water commit landed, the user dataset and
-    // home were imported, the big file did not fit. No verdict exists for it (`migrate`
-    // returned none), a fresh migration refuses it, and verifying it against a manifest of
-    // what it does hold still refuses activation (home's launch ID needs an alias).
+    // What a partial target looks like: the high-water commit landed and part of the import
+    // with it; the big file did not fit. No verdict exists for it (`migrate` returned none),
+    // a fresh migration refuses it, and `verify` against an empty manifest fails (the target
+    // holds datasets the manifest does not).
     let next_epoch =
         ObjectStore::mount(FakeBlockDevice::from_durable_bytes(geometry(8192), &image).unwrap())
             .unwrap()
@@ -1081,5 +1104,58 @@ fn the_manifest_digest_is_sha256() {
     assert_eq!(
         hex(manifest_digest(b"")),
         "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+}
+
+#[test]
+fn verification_refuses_a_manifest_whose_roles_or_aliases_were_edited() {
+    let state = app_state_directory_id(7);
+    let image = v4_image(256, |store| {
+        let mut table = DirectoryTable::empty();
+        table.create_at(0, b"settings").unwrap();
+        table.entry_mut(0).unwrap().len = 4;
+        store.write_object(state, "state", &table.encode()).unwrap();
+        store
+            .write_object(entry_object_id(state, 0), "e0", b"keep")
+            .unwrap();
+    });
+    let mut source = Watched::new(geometry(256), &image);
+    let mut volume = target();
+    let migration = migrate(&mut source, &mut volume, &Nfc).unwrap();
+    source.assert_untouched(&image);
+    assert_eq!(
+        migration.activation,
+        Activation::Refused(vec![
+            Blocker::AliasesUnsupported { aliases: 1 },
+            Blocker::FolderGrantsUnsupported { apps: vec![7] },
+        ])
+    );
+    // The reviewer's case: aliases cleared and the role relabelled, class and owner kept.
+    let mut edited = migration.manifest.clone();
+    edited.aliases.clear();
+    edited.datasets[0].role = DatasetRole::Apps;
+    assert_eq!(
+        verify(&mut volume, &edited, &Nfc).unwrap_err().check,
+        "dataset role"
+    );
+    // Aliases cleared alone: they are derived from the roles and entries and must match.
+    let mut edited = migration.manifest.clone();
+    edited.aliases.clear();
+    assert_eq!(
+        verify(&mut volume, &edited, &Nfc).unwrap_err().check,
+        "aliases"
+    );
+    // A role listed twice.
+    let mut edited = migration.manifest.clone();
+    let twice = edited.datasets[0].clone();
+    edited.datasets.push(twice);
+    assert_eq!(
+        verify(&mut volume, &edited, &Nfc).unwrap_err().check,
+        "dataset role"
+    );
+    // The unedited manifest still verifies, to the same refusal.
+    assert_eq!(
+        verify(&mut volume, &migration.manifest, &Nfc).unwrap(),
+        migration.activation
     );
 }

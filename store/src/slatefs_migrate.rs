@@ -58,9 +58,9 @@ use core::ops::Bound;
 use clean_slate_block::{BlockDevice, BlockGeometry, BlockIoError};
 use clean_slate_native_abi::apps::APPS_DIRECTORY_ID;
 use clean_slate_native_abi::directory::{
-    app_state_directory_of, entry_object_id, DirectoryTable, APP_STATE_DIRECTORY_BASE,
-    DIRECTORY_MAX_ENTRIES, DIRECTORY_TABLE_BYTES, DOCUMENTS_DIRECTORY_ID, FOLDER_DIRECTORIES,
-    HOME_DIRECTORY_ID, STORAGE_PROBE_FOLDER_ID,
+    app_state_directory_id, app_state_directory_of, entry_object_id, DirectoryTable,
+    APP_STATE_DIRECTORY_BASE, DIRECTORY_MAX_ENTRIES, DIRECTORY_TABLE_BYTES, DOCUMENTS_DIRECTORY_ID,
+    DOCUMENTS_FOLDER_NAME, FOLDER_DIRECTORIES, HOME_DIRECTORY_ID, STORAGE_PROBE_FOLDER_ID,
 };
 use clean_slate_service_fixtures::audit_service::AUDIT_STORE_DIRECTORY_ID;
 use clean_slate_service_fixtures::storage_probe::STORAGE_PROBE_DIRECTORY_ID;
@@ -133,7 +133,9 @@ pub struct SourceOverlay<'s, D> {
 }
 
 impl<'s, D: BlockDevice> SourceOverlay<'s, D> {
-    pub fn new(source: &'s mut D) -> Self {
+    /// Refused ([`StoreError::UnsupportedGeometry`]) when the source's geometry cannot be
+    /// restated as a writable one: never a silent fallback to a read-only overlay.
+    pub fn new(source: &'s mut D) -> Result<Self, StoreError> {
         let source_geometry = source.geometry();
         let geometry = BlockGeometry::new(
             source_geometry.device_id(),
@@ -142,12 +144,15 @@ impl<'s, D: BlockDevice> SourceOverlay<'s, D> {
             source_geometry.max_transfer_blocks(),
             false,
         )
-        .unwrap_or(source_geometry);
-        Self {
+        .map_err(|_| StoreError::UnsupportedGeometry {
+            logical_block_size: source_geometry.logical_block_size(),
+            block_count: source_geometry.block_count(),
+        })?;
+        Ok(Self {
             source,
             geometry,
             written: BTreeMap::new(),
-        }
+        })
     }
 
     /// Blocks written to the overlay (never to the source).
@@ -244,15 +249,19 @@ pub enum Blocker {
     /// App state of manifest row 0: its dataset's attested owner would be 0, the value the
     /// user, scratch, audit and system datasets carry.
     AppOwnerZero,
+    /// Table entries whose v4 object held bytes past the entry's recorded length: those
+    /// bytes are not on the target ([`ManifestEntry::dropped_tail`]).
+    DroppedTails { sources: Vec<u64> },
 }
 
 /// Proof that the verdict came from [`migrate`] or a successful [`verify`]: it cannot be
 /// made anywhere else.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Not `Clone`: one verification's token cannot be copied to stand for another's.
+#[derive(Debug, PartialEq, Eq)]
 pub struct Verified(());
 
 /// Whether the target may be activated. Advisory only: see the module notes.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum Activation {
     Ready(Verified),
     Refused(Vec<Blocker>),
@@ -342,6 +351,10 @@ pub struct ManifestEntry {
     pub size: u64,
     /// SHA-256 of the bytes (of no bytes for a folder).
     pub sha256: [u8; 32],
+    /// Bytes of the v4 object past its table entry's recorded length, which are not copied
+    /// (the home conversion's length rule) but were readable in v4 by the entry's ID. Any
+    /// non-zero tail blocks activation.
+    pub dropped_tail: u64,
 }
 
 /// A fixed ID and what it resolves to on the target. Recorded here only: the engine has no
@@ -412,7 +425,7 @@ impl Manifest {
         for e in &self.entries {
             let _ = write!(
                 out,
-                "object {:#x}/{} {:?} -> {:#x} {:#x}/{} parent {:#x} kind {} size {} sha256 ",
+                "object {:#x}/{} {:?} -> {:#x} {:#x}/{} parent {:#x} kind {} size {} tail {} sha256 ",
                 e.source_id,
                 e.source_epoch,
                 e.origin,
@@ -421,7 +434,8 @@ impl Manifest {
                 e.target_epoch,
                 e.parent,
                 e.kind.code(),
-                e.size
+                e.size,
+                e.dropped_tail
             );
             hex(&mut out, &e.sha256);
             out.push_str(" name ");
@@ -453,7 +467,7 @@ fn hex(out: &mut alloc::string::String, bytes: &[u8]) {
 }
 
 /// A completed, verified migration.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Migration {
     pub manifest: Manifest,
     pub activation: Activation,
@@ -497,6 +511,8 @@ struct Node {
     bytes: Vec<u8>,
     /// The fixed ID this node answers for, if any (an alias).
     alias: Option<u64>,
+    /// Source bytes past a table entry's length, not copied.
+    dropped_tail: u64,
 }
 
 struct PlannedDataset {
@@ -698,6 +714,7 @@ fn plan_fixed<'a>(
                 name: Vec::new(),
                 bytes: object.bytes.clone(),
                 alias: Some(object.id),
+                dropped_tail: 0,
             },
         );
     } else if home_table_of(object.id) {
@@ -735,6 +752,7 @@ fn folder_node(source_id: u64, source_epoch: u64, origin: Origin, alias: Option<
         name: Vec::new(),
         bytes: Vec::new(),
         alias,
+        dropped_tail: 0,
     }
 }
 
@@ -780,6 +798,7 @@ fn plan_subtree(
                 name: Vec::new(),
                 bytes: object.bytes.clone(),
                 alias,
+                dropped_tail: 0,
             },
         );
         let mut below: Vec<&SourceObject> = children.get(&object.id).cloned().unwrap_or_default();
@@ -855,12 +874,16 @@ fn plan_table(
     for (slot, entry) in decoded.iter().flat_map(DirectoryTable::live) {
         let object_id = entry_object_id(table, slot);
         named.insert(object_id);
-        let (epoch, bytes) = match by_id.get(&object_id) {
+        let (epoch, bytes, dropped_tail) = match by_id.get(&object_id) {
             Some(object) => {
                 let len = (entry.len as usize).min(object.bytes.len());
-                (object.epoch, object.bytes[..len].to_vec())
+                (
+                    object.epoch,
+                    object.bytes[..len].to_vec(),
+                    (object.bytes.len() - len) as u64,
+                )
             }
-            None => (0, Vec::new()),
+            None => (0, Vec::new(), 0),
         };
         plan.add(
             names,
@@ -879,6 +902,7 @@ fn plan_table(
                 name: Vec::new(),
                 bytes,
                 alias: None,
+                dropped_tail,
             },
         );
     }
@@ -898,6 +922,7 @@ fn plan_table(
                     name: Vec::new(),
                     bytes: object.bytes.clone(),
                     alias: None,
+                    dropped_tail: 0,
                 },
             );
         }
@@ -923,8 +948,8 @@ pub fn migrate<S: BlockDevice, T: BlockDevice>(
     names: &dyn MigrationNames,
 ) -> Result<Migration, MigrationError> {
     // Read: the validating reader over the overlay, then the existing conversions.
-    let mut store =
-        ObjectStore::mount(SourceOverlay::new(source)).map_err(MigrationError::Source)?;
+    let overlay = SourceOverlay::new(source).map_err(MigrationError::Source)?;
+    let mut store = ObjectStore::mount(overlay).map_err(MigrationError::Source)?;
     migrate_home_tables(&mut store).map_err(MigrationError::Source)?;
     let mut objects = Vec::new();
     for object in store.objects() {
@@ -1198,6 +1223,7 @@ fn build_manifest(
                 name: node.name.clone(),
                 size: node.bytes.len() as u64,
                 sha256: manifest_digest(&node.bytes),
+                dropped_tail: node.dropped_tail,
             });
             if let Some(fixed) = node.alias {
                 manifest.aliases.push(Alias {
@@ -1252,7 +1278,81 @@ pub fn blockers(manifest: &Manifest) -> Vec<Blocker> {
     if !retired.is_empty() {
         blockers.push(Blocker::NotMigrated { sources: retired });
     }
+    let tails: Vec<u64> = manifest
+        .entries
+        .iter()
+        .filter(|e| e.dropped_tail > 0)
+        .map(|e| e.source_id)
+        .collect();
+    if !tails.is_empty() {
+        blockers.push(Blocker::DroppedTails { sources: tails });
+    }
     blockers
+}
+
+/// The aliases `manifest`'s entries, origins and dataset roles imply, sorted by fixed ID:
+/// what [`verify`] requires the manifest's own list to equal.
+fn derived_aliases(manifest: &Manifest) -> Vec<Alias> {
+    let alias = |fixed: u64, e: &ManifestEntry| Alias {
+        fixed,
+        dataset: e.dataset,
+        target_id: e.target_id,
+        target_epoch: e.target_epoch,
+    };
+    let mut out = Vec::new();
+    for d in &manifest.datasets {
+        let root_fixed = match d.role {
+            DatasetRole::Audit => Some(AUDIT_STORE_DIRECTORY_ID),
+            DatasetRole::AppState(app) => Some(app_state_directory_id(app)),
+            _ => None,
+        };
+        if let Some(fixed) = root_fixed {
+            out.push(Alias {
+                fixed,
+                dataset: d.dataset,
+                target_id: d.dataset,
+                target_epoch: d.epoch,
+            });
+        }
+    }
+    let role_of = |dataset: u64| {
+        manifest
+            .datasets
+            .iter()
+            .find(|d| d.dataset == dataset)
+            .map(|d| d.role)
+    };
+    let home = manifest.entries.iter().find(|e| {
+        e.origin == Origin::Tree
+            && e.parent == e.dataset
+            && role_of(e.dataset) == Some(DatasetRole::User)
+    });
+    for e in &manifest.entries {
+        match e.origin {
+            Origin::Fixed | Origin::Table => out.push(alias(e.source_id, e)),
+            Origin::Tree if e.parent == e.dataset => {
+                let fixed = match role_of(e.dataset) {
+                    Some(DatasetRole::User) => Some(HOME_DIRECTORY_ID),
+                    Some(DatasetRole::Probe) => Some(STORAGE_PROBE_FOLDER_ID),
+                    Some(DatasetRole::Apps) => Some(APPS_DIRECTORY_ID),
+                    _ => None,
+                };
+                if let Some(fixed) = fixed {
+                    out.push(alias(fixed, e));
+                }
+            }
+            Origin::Tree
+                if e.kind == ObjectKind::Folder
+                    && e.name == DOCUMENTS_FOLDER_NAME
+                    && home.is_some_and(|home| home.target_id == e.parent) =>
+            {
+                out.push(alias(DOCUMENTS_DIRECTORY_ID, e));
+            }
+            _ => {}
+        }
+    }
+    out.sort_by_key(|a| a.fixed);
+    out
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1328,6 +1428,18 @@ pub fn verify<T: BlockDevice>(
     let record = volume.volume_record();
     if record.object_epoch_high_water < manifest.high_water {
         return Err(fail(0, 0, "high-water below the source's epochs"));
+    }
+    // Each role once, with the class and owner it implies; the aliases the entries imply.
+    let mut roles = BTreeSet::new();
+    for d in &manifest.datasets {
+        if !roles.insert(d.role) || d.role.class() != (d.class, d.owner) {
+            return Err(fail(0, d.dataset, "dataset role"));
+        }
+    }
+    let mut aliases = manifest.aliases.clone();
+    aliases.sort_by_key(|a| a.fixed);
+    if aliases != derived_aliases(manifest) {
+        return Err(fail(0, 0, "aliases"));
     }
     // Exactly the manifest's datasets, each holding exactly its objects.
     let mut wanted: BTreeMap<u64, BTreeSet<u64>> = manifest
