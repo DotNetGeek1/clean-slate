@@ -400,15 +400,11 @@ fn check_record(node_type: NodeType, key: &[u8], value: &[u8]) -> Result<(), Sla
     Ok(())
 }
 
-/// Decodes the node in `bytes`, read through the reference `expected`, and checks it
-/// before interpreting any record: the in-page CRC, the CRC and birth generation the
-/// parent expects, the magic, the physical page number, the type, tree, owner and level,
-/// the reserved bytes, then the slot array and every record. Never panics on any input.
-pub fn decode_node(
-    bytes: &[u8],
-    expected: PageRef,
-    expect: &NodeExpectation,
-) -> Result<Node, SlateError> {
+/// The first checks of [`decode_node`], in its order: the in-page CRC, the CRC and birth
+/// generation the parent expects, the magic and the physical page number. Bytes that pass
+/// are exactly the page the reference names, as written. The page cache (#557) runs these
+/// on every fill.
+pub(crate) fn check_reference(bytes: &[u8], expected: PageRef) -> Result<(), SlateError> {
     if bytes.len() != PAGE_SIZE {
         return Err(SlateError::InvalidBuffer { len: bytes.len() });
     }
@@ -430,6 +426,19 @@ pub fn decode_node(
     if page != expected.page {
         return Err(Corruption::WrongPageNumber.into());
     }
+    Ok(())
+}
+
+/// Decodes the node in `bytes`, read through the reference `expected`, and checks it
+/// before interpreting any record: the in-page CRC, the CRC and birth generation the
+/// parent expects, the magic, the physical page number, the type, tree, owner and level,
+/// the reserved bytes, then the slot array and every record. Never panics on any input.
+pub fn decode_node(
+    bytes: &[u8],
+    expected: PageRef,
+    expect: &NodeExpectation,
+) -> Result<Node, SlateError> {
+    check_reference(bytes, expected)?;
     let node_type = NodeType::decode(read_u8(bytes, OFF_TYPE)?)?;
     let tree = TreeId::decode(read_u32(bytes, OFF_TREE)?)?;
     let owner = read_u64(bytes, OFF_OWNER)?;
@@ -544,8 +553,9 @@ pub fn decode_node(
             item_count,
             tree,
             owner,
-            generation,
-            page,
+            // `check_reference` established both.
+            generation: expected.generation,
+            page: expected.page,
         },
         body,
     })

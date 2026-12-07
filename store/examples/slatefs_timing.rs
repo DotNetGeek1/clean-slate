@@ -9,6 +9,11 @@
 //! Every workload runs on an in-memory device whose flush does nothing, so the figures are the
 //! engine's own CPU time (codec, CRC, tree and planner work), not device copies. Each workload
 //! is repeated and reported as min / median / max in microseconds.
+//!
+//! The volume reads node pages through its page cache (#557); the commit, mount and scrub
+//! cases run with the default 4 MiB cache and with the cache off, and the tree lookup and
+//! scan run on the bare page I/O and through a cache, so the cache's own cost shows. On this
+//! RAM disk a device read is a copy; on a real device it is not, so a hit saves more there.
 
 use std::hint::black_box;
 use std::ops::Bound;
@@ -16,8 +21,9 @@ use std::time::Instant;
 
 use clean_slate_block::{BlockDevice, BlockDeviceId, BlockGeometry, BlockIoError};
 use clean_slate_store::slatefs::{
-    format, BTree, Features, FormatRequest, MountOptions, Overwrite, PageAllocator, PageIo,
-    PageRef, SlateError, TreeId, TreeIdentity, Volume, FIRST_TREE_PAGE,
+    format, BTree, Features, FormatRequest, MountOptions, Overwrite, PageAllocator, PageCache,
+    PageIo, PageRef, PageStore, SlateError, TreeId, TreeIdentity, Volume, DEFAULT_CACHE_BYTES,
+    FIRST_TREE_PAGE,
 };
 
 const REPEATS: usize = 15;
@@ -156,9 +162,11 @@ fn formatted_volume() -> MemDevice {
     device
 }
 
-/// `COMMITS` commits of `RECORDS_PER_COMMIT` security records each, through the planner.
-fn commit_workload(device: MemDevice) -> MemDevice {
-    let mut volume = Volume::mount(device, MountOptions::default()).expect("mount");
+/// `COMMITS` commits of `RECORDS_PER_COMMIT` security records each, through the planner,
+/// with a page cache of `cache_bytes`.
+fn commit_workload(device: MemDevice, cache_bytes: usize) -> MemDevice {
+    let mut volume =
+        Volume::mount_with_cache(device, MountOptions::default(), cache_bytes).expect("mount");
     for commit in 0..COMMITS {
         volume
             .commit(|transaction| {
@@ -196,22 +204,10 @@ fn main() {
     });
 
     let (mut io, allocator, tree) = filled_tree();
-    time("tree lookup (4000 gets)", || {
-        for index in 0..RECORDS {
-            black_box(tree.get(&mut io, &key(index)).expect("get"));
-        }
-    });
-    time("tree range (full scan)", || {
-        let mut cursor = tree
-            .range(&mut io, Bound::Unbounded, Bound::Unbounded)
-            .expect("range");
-        let mut seen = 0u64;
-        while let Some(record) = cursor.next(&mut io).expect("next") {
-            black_box(record);
-            seen += 1;
-        }
-        assert_eq!(seen, RECORDS);
-    });
+    lookups_and_scan("", &tree, &mut io);
+    let (cached_io, _, cached_tree) = filled_tree();
+    let mut cached = PageCache::new(cached_io, DEFAULT_CACHE_BYTES);
+    lookups_and_scan(", 4 MiB cache", &cached_tree, &mut cached);
     time("tree verify", || {
         black_box(tree.verify(&mut io).expect("verify"));
     });
@@ -228,17 +224,41 @@ fn main() {
     });
 
     let formatted = formatted_volume();
-    time("commit (100 commits via planner)", || {
-        black_box(commit_workload(formatted.clone()));
-    });
+    for (label, cache_bytes) in [("", DEFAULT_CACHE_BYTES), (", no cache", 0)] {
+        time(&format!("commit (100 commits via planner){label}"), || {
+            black_box(commit_workload(formatted.clone(), cache_bytes));
+        });
+        let committed = commit_workload(formatted.clone(), cache_bytes);
+        time(&format!("mount (after 100 commits){label}"), || {
+            black_box(
+                Volume::mount_with_cache(committed.clone(), MountOptions::default(), cache_bytes)
+                    .expect("mount"),
+            );
+        });
+        let mut volume = Volume::mount_with_cache(committed, MountOptions::default(), cache_bytes)
+            .expect("mount");
+        time(&format!("scrub (after 100 commits){label}"), || {
+            let report = volume.scrub().expect("scrub");
+            assert!(report.is_clean());
+        });
+    }
+}
 
-    let committed = commit_workload(formatted);
-    time("mount (after 100 commits)", || {
-        black_box(Volume::mount(committed.clone(), MountOptions::default()).expect("mount"));
+fn lookups_and_scan(label: &str, tree: &BTree, store: &mut dyn PageStore) {
+    time(&format!("tree lookup (4000 gets){label}"), || {
+        for index in 0..RECORDS {
+            black_box(tree.get(store, &key(index)).expect("get"));
+        }
     });
-    let mut volume = Volume::mount(committed, MountOptions::default()).expect("mount");
-    time("scrub (after 100 commits)", || {
-        let report = volume.scrub().expect("scrub");
-        assert!(report.is_clean());
+    time(&format!("tree range (full scan){label}"), || {
+        let mut cursor = tree
+            .range(store, Bound::Unbounded, Bound::Unbounded)
+            .expect("range");
+        let mut seen = 0u64;
+        while let Some(record) = cursor.next(store).expect("next") {
+            black_box(record);
+            seen += 1;
+        }
+        assert_eq!(seen, RECORDS);
     });
 }

@@ -46,6 +46,13 @@
 //!   refuses.
 //! - [`VolumeRecord`]: the security tree's volume record (tag 0x01).
 //!
+//! The page cache and the dirty page plan (FS2, #557, section 9) bound the engine's memory:
+//!
+//! - [`PageCache`]: a clean cache of validated node pages under a fixed byte budget
+//!   ([`DEFAULT_CACHE_BYTES`]), which every mounted [`Volume`] reads through.
+//! - [`DIRTY_PLAN_BYTES`]: the most a transaction's [`StagedStore`] holds; past it a write is
+//!   refused with [`SlateError::TransactionTooLarge`] before anything reaches the device.
+//!
 //! Every integer is encoded field by field in little-endian order (big-endian only for
 //! ordered key parts); nothing relies on Rust struct layout. Corrupt input returns
 //! [`SlateError::Corrupt`] and never panics.
@@ -62,6 +69,7 @@
 #![forbid(unsafe_code)]
 
 mod banks;
+mod cache;
 mod codec;
 pub mod crypto;
 mod deferred;
@@ -78,6 +86,9 @@ mod volume;
 use clean_slate_block::BlockIoError;
 
 pub use banks::{CopyFinding, SelectorReport};
+#[cfg(feature = "test-hooks")]
+pub use cache::CacheFault;
+pub use cache::{CacheStats, PageCache, DEFAULT_CACHE_BYTES};
 pub use codec::{
     Features, MountMode, PageRef, INCOMPAT_ENCRYPTED_EXTENTS, KNOWN_COMPATIBLE, KNOWN_INCOMPATIBLE,
     KNOWN_READ_ONLY_COMPATIBLE, PAGE_REF_BYTES, UNMOUNTABLE_INCOMPATIBLE,
@@ -105,8 +116,9 @@ pub use node::{
 pub use planner::PlannerFault;
 pub use planner::{
     AllocatorState, CommitPlan, PlanSummary, SpaceCounters, SpaceTransaction, StagedStore,
-    TransactionCounters, CANDIDATE_PAGES, EMERGENCY_HEADROOM_PAGES, HEADROOM_GROWTH_SLACK_NODES,
-    INITIAL_POOL_PAGES, MAX_METADATA_PAGES, MAX_PAYLOAD_PAGES, MIN_NEXT_COMMIT_PAGES,
+    TransactionCounters, CANDIDATE_PAGES, DIRTY_PLAN_BYTES, DIRTY_PLAN_PAGES,
+    EMERGENCY_HEADROOM_PAGES, HEADROOM_GROWTH_SLACK_NODES, INITIAL_POOL_PAGES, MAX_METADATA_PAGES,
+    MAX_PAYLOAD_PAGES, MIN_NEXT_COMMIT_PAGES,
 };
 pub use scrub::{
     scrub, ScrubReport, VolumeRoots, DATA_CHILD_TAG, DATA_EXTENT_TAG, DATA_OBJECT_TAG,
