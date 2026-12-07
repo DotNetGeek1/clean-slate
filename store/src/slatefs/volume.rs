@@ -161,7 +161,7 @@ use super::planner::PlannerFault;
 use super::planner::{AllocatorState, PlanSummary, SpaceTransaction, StagedStore};
 use super::scrub::{decode_directory_record, scrub, ScrubReport, VolumeRoots, RECORD_VERSION};
 use super::selector::Selector;
-use super::tree::{BTree, TreeIdentity};
+use super::tree::{BTree, PageAllocator, TreeIdentity};
 use super::{Corruption, GeometryError, SlateError};
 
 /// Security-tree record tag of the volume record.
@@ -235,6 +235,34 @@ impl VolumeRecord {
         out[45..49].copy_from_slice(&self.key_epoch.to_le_bytes());
         out[49..53].copy_from_slice(&self.unicode_version.to_le_bytes());
         out
+    }
+
+    /// Whether `self` may not follow `earlier` (#542). Every field, classified:
+    ///
+    /// - `object_epoch_high_water`, `extent_id_high_water`, `grant_id_high_water`:
+    ///   monotonic (section 4: allocate strictly above, never reuse).
+    /// - `boot_epoch`: monotonic (section 6: advanced before accepting clients on a new
+    ///   boot, kept on a same-boot restart).
+    /// - `(change_feed_oldest_generation, change_feed_oldest_ordinal)`: monotonic as an
+    ///   ordered pair (section 8: the oldest cursor of the bounded ring only moves forward;
+    ///   the ordinal may fall when the generation rises).
+    /// - `key_epoch`: monotonic (section 5: the provider may destroy epoch e only after the
+    ///   current epoch moved to e + 1, so lowering it would wrap new keys under an epoch that
+    ///   may be destroyed).
+    /// - `unicode_version`: fixed at format (sections 1 and 4: pinned in the volume record).
+    ///
+    /// There is no free field.
+    pub const fn rewinds(&self, earlier: &VolumeRecord) -> bool {
+        let feed_back = self.change_feed_oldest_generation < earlier.change_feed_oldest_generation
+            || (self.change_feed_oldest_generation == earlier.change_feed_oldest_generation
+                && self.change_feed_oldest_ordinal < earlier.change_feed_oldest_ordinal);
+        self.object_epoch_high_water < earlier.object_epoch_high_water
+            || self.extent_id_high_water < earlier.extent_id_high_water
+            || self.grant_id_high_water < earlier.grant_id_high_water
+            || self.boot_epoch < earlier.boot_epoch
+            || feed_back
+            || self.key_epoch < earlier.key_epoch
+            || self.unicode_version != earlier.unicode_version
     }
 
     /// Decodes a volume record value: exactly [`VOLUME_RECORD_BYTES`], schema version 1.
@@ -1058,6 +1086,7 @@ impl<D: BlockDevice> Volume<D> {
             security: BTree::open(security_identity()?, base.security_root)?,
             generation,
             record: self.record,
+            failed: false,
         };
         build(&mut transaction)?;
         let Transaction {
@@ -1065,8 +1094,13 @@ impl<D: BlockDevice> Volume<D> {
             space,
             directory,
             security,
+            failed,
             ..
         } = transaction;
+        // An operation failed after it started writing (#542): the transaction is half applied.
+        if failed {
+            return Err(SlateError::TransactionFailed);
+        }
         if directory.identity() != directory_identity()?
             || security.identity() != security_identity()?
         {
@@ -1090,6 +1124,10 @@ impl<D: BlockDevice> Volume<D> {
                 VolumeRecord::decode(&value)
                     .map_err(|_| SlateError::InvalidEncoding(Corruption::BadRecord))
             })?;
+        // No high-water goes down, however the record was written (#542).
+        if record.rewinds(&self.record) {
+            return Err(SlateError::HighWaterRewound);
+        }
         let plan = space.plan(store)?;
         // Each root the selector will name must be reachable in N + 1: a changed root is a
         // page this transaction wrote and kept, and no root is a page it retired (a builder
@@ -1574,6 +1612,8 @@ pub struct Transaction<'a, S> {
     security: BTree,
     generation: u64,
     record: VolumeRecord,
+    /// Set when an operation failed after it started writing; the commit then refuses.
+    failed: bool,
 }
 
 /// Everything a transaction's tree operations need at once.
@@ -1586,6 +1626,29 @@ pub struct TransactionParts<'t, 'a, S> {
     pub security: &'t mut BTree,
     /// N + 1: the birth generation of every node this transaction writes.
     pub generation: u64,
+    /// The volume record as S(N + 1) holds it. Write it only through
+    /// [`Transaction::set_volume_record`] or the object layer, which keep the tree and this
+    /// copy in step.
+    pub record: &'t mut VolumeRecord,
+    /// Mark it when an operation failed after it started writing: the commit then refuses
+    /// ([`SlateError::TransactionFailed`]). The mark cannot be cleared.
+    pub failed: FailureMark<'t>,
+}
+
+/// A transaction's failure mark, set-only: once marked, the transaction cannot be committed
+/// whatever its builder does afterwards (#542).
+pub struct FailureMark<'t>(&'t mut bool);
+
+impl FailureMark<'_> {
+    /// Marks the transaction failed, for good.
+    pub fn mark(&mut self) {
+        *self.0 = true;
+    }
+
+    /// Whether the transaction is marked failed.
+    pub fn is_marked(&self) -> bool {
+        *self.0
+    }
 }
 
 impl<'a, S: PageStore> Transaction<'a, S> {
@@ -1610,6 +1673,8 @@ impl<'a, S: PageStore> Transaction<'a, S> {
             directory: &mut self.directory,
             security: &mut self.security,
             generation: self.generation,
+            record: &mut self.record,
+            failed: FailureMark(&mut self.failed),
         }
     }
 
@@ -1620,14 +1685,33 @@ impl<'a, S: PageStore> Transaction<'a, S> {
 
     /// Replaces the volume record in S(N + 1).
     pub fn set_volume_record(&mut self, record: VolumeRecord) -> Result<(), SlateError> {
-        self.security.insert(
-            &mut self.store,
-            &mut self.space,
-            self.generation,
-            &VOLUME_RECORD_KEY,
-            &record.encode(),
-        )?;
-        self.record = record;
-        Ok(())
+        let parts = self.parts();
+        write_volume_record(
+            parts.store,
+            parts.space,
+            parts.security,
+            parts.generation,
+            parts.record,
+            record,
+        )
     }
+}
+
+/// Writes `next` as the volume record of S(N + 1) and as the transaction's copy `current`.
+/// Refused ([`SlateError::HighWaterRewound`]) if it would lower a high-water or the boot
+/// epoch below `current`: within a transaction or across one, they only rise (#542).
+pub(super) fn write_volume_record(
+    store: &mut dyn PageStore,
+    space: &mut dyn PageAllocator,
+    security: &mut BTree,
+    generation: u64,
+    current: &mut VolumeRecord,
+    next: VolumeRecord,
+) -> Result<(), SlateError> {
+    if next.rewinds(current) {
+        return Err(SlateError::HighWaterRewound);
+    }
+    security.insert(store, space, generation, &VOLUME_RECORD_KEY, &next.encode())?;
+    *current = next;
+    Ok(())
 }

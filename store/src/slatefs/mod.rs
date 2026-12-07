@@ -76,6 +76,7 @@ mod deferred;
 mod free_tree;
 mod geometry;
 mod node;
+mod objects;
 mod planner;
 mod scrub;
 mod selector;
@@ -113,6 +114,17 @@ pub use node::{
     NODE_HEADER_BYTES, NODE_MAGIC,
 };
 #[cfg(feature = "test-hooks")]
+pub use objects::ObjectFaults;
+pub use objects::{
+    check_namespace, commit_objects, read_objects, DatasetClass, DatasetInfo, NameCheck,
+    NamespaceFinding, NamespaceReport, ObjectError, ObjectInfo, ObjectKind, ObjectReader,
+    ObjectWriter, Rename, Renamed, Scope, CHILD_VALUE_BYTES, CLASS_KEY_BYTES, CLASS_VALUE_BYTES,
+    LAST_DEFINED_SECURITY_TAG, MAX_DEPTH_WALK_ENTRIES, MAX_FOLDER_DEPTH, MAX_LIST_ENTRIES,
+    MAX_NAME_BYTES, MAX_OBJECT_EPOCH, OBJECT_ID_BASE, OBJECT_KEY_BYTES, OBJECT_VALUE_FIXED_BYTES,
+    SECURITY_CLASS_TAG, SECURITY_TOMBSTONE_TAG, TOMBSTONE_DELETED, TOMBSTONE_KEY_BYTES,
+    TOMBSTONE_PURGE_FENCE, TOMBSTONE_VALUE_BYTES,
+};
+#[cfg(feature = "test-hooks")]
 pub use planner::PlannerFault;
 pub use planner::{
     AllocatorState, CommitPlan, PlanSummary, SpaceCounters, SpaceTransaction, StagedStore,
@@ -136,7 +148,7 @@ pub use tree::{
 #[cfg(feature = "test-hooks")]
 pub use volume::VolumeFaults;
 pub use volume::{
-    format, Committed, FormatRequest, MountError, MountOptions, Overwrite, ReadPages,
+    format, Committed, FailureMark, FormatRequest, MountError, MountOptions, Overwrite, ReadPages,
     RecoveryInspection, RecoveryReport, Transaction, TransactionParts, Volume, VolumeRecord,
     GENESIS_DIRECTORY_ROOT_PAGE, GENESIS_RESERVED_PAGES, GENESIS_SECURITY_ROOT_PAGE,
     MAX_SELECTOR_WRITES, VOLUME_RECORD_BYTES, VOLUME_RECORD_KEY, VOLUME_RECORD_TAG,
@@ -226,6 +238,13 @@ pub enum SlateError {
     /// its bound of writes: the device is not keeping what it acknowledges. The writer
     /// stays poisoned and the commit was not acknowledged.
     PublicationIncomplete,
+    /// An operation of the transaction failed after it started writing (#542), so the
+    /// transaction is half applied: the commit refuses it and nothing is written.
+    TransactionFailed,
+    /// A volume record would lower a monotonic field (a high-water, the boot epoch, the key
+    /// epoch, the change-feed cursor) or change one fixed at format (the Unicode version)
+    /// (#542; see `VolumeRecord::rewinds`): refused before anything is written.
+    HighWaterRewound,
 }
 
 /// Why the volume geometry or a request against it was refused.
