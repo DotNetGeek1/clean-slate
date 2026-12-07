@@ -398,6 +398,8 @@ jobs:
           cargo test -p clean-slate-network
           cargo test -p clean-slate-network --features alloc
           cargo test -p clean-slate-network --features alloc,tls
+          # Every store integration test, the SlateFS suites included (slatefs_tree,
+          # slatefs_crash_matrix, slatefs_objects for #542, and the rest).
           cargo test -p clean-slate-store
           cargo test -p clean-slate-store-crypto
           cargo test -p clean-slate-raster
