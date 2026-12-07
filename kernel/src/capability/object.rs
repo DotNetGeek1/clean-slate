@@ -6348,6 +6348,8 @@ mod tests {
     fn every_other_object_cap_line_flushes_the_submit_lines_first() {
         let sources = [
             ("object.rs", include_str!("object.rs")),
+            ("object_v2.rs", include_str!("object_v2.rs")),
+            ("bootstrap_grant.rs", include_str!("bootstrap_grant.rs")),
             ("delegation.rs", include_str!("delegation.rs")),
             ("revocation.rs", include_str!("revocation.rs")),
             ("file_picker.rs", include_str!("../service/file_picker.rs")),
@@ -6361,7 +6363,6 @@ mod tests {
                 if trimmed.starts_with("//") || !line.contains("\"[CAP ] ") {
                     continue;
                 }
-                // The submit lines themselves, and the deny line's writer behind `log_deny`.
                 // The submit lines themselves, the deny line's writer behind `log_deny`, and the
                 // test-hook count of busy refusals (#665), which leaves the fold alone.
                 if line.contains("object allowed")
@@ -6371,9 +6372,20 @@ mod tests {
                 {
                     continue;
                 }
-                let before = lines[at.saturating_sub(3)..at].join("\n");
+                // The call that prints it (on this line or one of the two before), and the
+                // statement right before that call: the flush, in the same block, so a flush
+                // in another branch cannot stand for it.
+                let call = (at.saturating_sub(2)..=at)
+                    .rev()
+                    .find(|&index| lines[index].contains("kernel_log_fmt("))
+                    .unwrap_or_else(|| panic!("{name}:{}: no kernel_log_fmt call", at + 1));
+                let previous = lines[..call]
+                    .iter()
+                    .rev()
+                    .find(|line| !line.trim().is_empty())
+                    .map_or("", |line| line.trim());
                 assert!(
-                    before.contains("flush_submit_lines()"),
+                    previous.ends_with("flush_submit_lines();"),
                     "{name}:{}: {line}",
                     at + 1
                 );
