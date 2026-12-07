@@ -105,10 +105,11 @@ pub use codec::{
 #[cfg(feature = "test-hooks")]
 pub use coordinator::CoordinatorFaults;
 pub use coordinator::{
-    outcome_key, Begun, Completion, Coordinator, CoordinatorOptions, Disposition, Mutation,
-    OpenError, OperationId, Outcome, ResultObject, SessionId, MAX_GROUP_OPERATIONS,
-    MAX_OPERATION_MUTATIONS, MAX_RESULT_BYTES, MAX_SESSIONS, OUTCOME_KEY_BYTES,
-    OUTCOME_VALUE_FIXED_BYTES, SECURITY_OUTCOME_TAG, SESSION_ID_BYTES, STATUS_OK,
+    check_outcome_records, outcome_key, Begun, Completion, Coordinator, CoordinatorOptions,
+    Disposition, Mutation, OpenError, OperationId, Outcome, ResultObject, SessionId,
+    MAX_GROUP_OPERATIONS, MAX_OPERATION_MUTATIONS, MAX_RESULT_BYTES, MAX_SESSIONS,
+    OUTCOME_KEY_BYTES, OUTCOME_VALUE_FIXED_BYTES, RETIRE_BATCH, SECURITY_OUTCOME_TAG,
+    SESSION_ID_BYTES, STATUS_OK,
 };
 pub use deferred::{
     deferred_nodes_needed, encode_deferred_list, read_deferred_list, DeferredList, EncodedPage,

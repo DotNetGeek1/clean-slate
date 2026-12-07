@@ -15,6 +15,12 @@
 //!
 //! - an operation that fails validation before it writes anything is answered alone, its
 //!   failure recorded as its outcome in the group's commit, and the group goes on;
+//! - a budget refusal (`NoSpace`, `TooLarge`) of an operation that is not first in the
+//!   transaction may depend on what the members before it did (pages they freed or took), so
+//!   it and everything after it wait for the next transaction, whether or not it wrote; only
+//!   an operation that is first records such a failure. Each deferral commits the members
+//!   before it and the deferred operation is first next time, so nothing loops or starves,
+//!   and queue order is kept;
 //! - an operation that fails after it wrote (a later mutation of the same operation, or an
 //!   engine error that poisoned the transaction) cannot be cut out of a staged transaction,
 //!   so the transaction is discarded (nothing was written) and rebuilt from the same base
@@ -35,10 +41,43 @@
 //! its own before any client is accepted; a same-boot service restart calls
 //! [`Coordinator::resume`] with the boot epoch it was given, which writes nothing. A session
 //! of another boot epoch is never admitted ([`ObjectError::Stale`]): after a reboot old
-//! sessions are invalid, and only [`Coordinator::inquire`] still answers for them.
+//! sessions are invalid, and only [`Coordinator::inquire`] still answers, for the previous boot's.
 //! Admission is bounded ([`CoordinatorOptions::max_sessions`], at most [`MAX_SESSIONS`]),
-//! counting every session with an outcome record on the volume and every admitted one, and
-//! refused with [`ObjectError::NoSpace`] before the bound would be passed.
+//! counting the current boot's sessions only (every one with an outcome record and every
+//! admitted one), and refused with [`ObjectError::NoSpace`] before the bound would be passed.
+//!
+//! **Retention (owner decision, 2026-12-07: keep the previous boot only).** A coordinator of
+//! boot epoch E keeps the records of boots E and E − 1, so a client that crashed with the
+//! previous boot can still inquire. Records of older boots are removed by ordinary
+//! transactions of their own, at most [`RETIRE_BATCH`] per commit (smaller if the volume
+//! refuses), which [`Coordinator::run_once`] runs when nothing is queued; a refused batch
+//! waits and never fails or stalls the boot. The boot epoch's own commit comes first, alone,
+//! so it is durable before any admission. Unfinished retirement is safe: the records waiting
+//! for removal belong to sessions that are never admitted (their epoch is older), they do not
+//! count against the bound, and inquiry answers [`ObjectError::UnknownOutcome`] for them
+//! whether or not the record is still there. After a crash part-way, the next coordinator
+//! (a same-boot [`Coordinator::resume`] or a new boot) finds the remaining old records on the
+//! volume and goes on; the set is recomputed from the boot epoch, so it never holds a record
+//! of the current or the previous boot. The tree holds at most two boots' bounds of records
+//! plus those still waiting.
+//!
+//! **The kernel contract (a requirement on the storage service, #550, which must meet and
+//! test it).** The engine sees a session only as the 16 bytes it is given and keeps no durable
+//! trace of a session beyond its outcome record, so it relies on the caller for three things:
+//!
+//! 1. a kernel session number is never reused within a boot epoch (a reused number would be
+//!    taken for the old session: its next sequence, or its recorded outcome returned as a
+//!    duplicate to another client);
+//! 2. a session that was ended ([`Coordinator::end_session`]) is never presented again: one
+//!    coordinator refuses it for the rest of its life, but after its record is removed and the
+//!    service restarts ([`Coordinator::resume`]) nothing durable remembers it, and its
+//!    sequence 1 would run again;
+//! 3. [`Coordinator::resume`] is called only for the boot epoch whose
+//!    [`Coordinator::start_boot`] succeeded on this boot.
+//!
+//! What the engine itself enforces: sessions of another boot epoch are refused, sequences
+//! never go back against the durable record, and within one coordinator's life an ended
+//! session is not admitted again.
 //!
 //! **Outcome records** (security tag 0x05, key the tag and the session ID; the layout is
 //! [`Outcome::encode`]). Each session has one, holding its latest request's sequence, its
@@ -50,18 +89,31 @@
 //! v2 InvalidRequest). An outcome record only moves forward: a commit refuses a record whose
 //! sequence or generation is not above the one it replaces ([`Outcome::rewinds`],
 //! `SlateError::HighWaterRewound`). A record is removed only when the session ends
-//! ([`Coordinator::end_session`], once the kernel attests it cannot replay). Outcome records
+//! ([`Coordinator::end_session`], once the kernel attests it cannot replay) or when its boot is
+//! older than the previous one (retention, below). Outcome records
 //! are a security-tree tag, so the coordinator writes them only on a volume with the
 //! incompatible feature [`INCOMPAT_OUTCOME_RECORDS`]: an engine that does not know them
 //! refuses the mount.
 //!
+//! A record whose generation is above the volume's means the volume went back behind an
+//! acknowledged outcome: the coordinator refuses to open (or to read the record),
+//! [`ObjectError::Corrupt`], rather than serve it. A 0x05 record on a volume without
+//! [`INCOMPAT_OUTCOME_RECORDS`] is refused too ([`ObjectError::Unsupported`];
+//! [`check_outcome_records`] reports it).
+//!
 //! **Inquiry.** [`Coordinator::inquire`] reads only the durable record, never repeats a
 //! request and never guesses: the recorded sequence returns its outcome, an older one is
 //! `Stale`, and anything else (no record, a later sequence, a request still queued or in
-//! flight) is [`ObjectError::UnknownOutcome`].
+//! flight) is [`ObjectError::UnknownOutcome`]. Only a writable coordinator answers: its
+//! volume was mounted read-write, and a read-write mount flushes before it reads the
+//! selectors, so what it reads is durable. A read-only mount neither flushes nor makes
+//! anything durable (it may serve a selector a poisoned writer left unflushed, which a power
+//! loss can still take away), so on a read-only coordinator every inquiry is
+//! `UnknownOutcome`, never a recorded success.
 //!
 //! **Read-only.** [`Coordinator::read_only`] never writes: it does not advance the boot epoch
-//! and admits no session ([`ObjectError::Unsupported`]); reads and inquiries work.
+//! and admits no session ([`ObjectError::Unsupported`]); reads work, inquiries answer
+//! `UnknownOutcome`.
 
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -72,6 +124,8 @@ use core::ops::Bound;
 use clean_slate_block::BlockDevice;
 
 use super::codec::{MountMode, INCOMPAT_OUTCOME_RECORDS};
+#[cfg(feature = "test-hooks")]
+use super::objects::ObjectFaults;
 use super::objects::{
     read_objects, DatasetClass, NameCheck, ObjectError, ObjectInfo, ObjectKind, ObjectReader,
     ObjectWriter, Rename, Scope, MAX_NAME_BYTES,
@@ -102,6 +156,8 @@ const LAST_STATUS: u16 = 11;
 pub const MAX_SESSIONS: usize = 1024;
 /// The most operations one group commit holds.
 pub const MAX_GROUP_OPERATIONS: usize = 64;
+/// The most outcome records one retirement commit removes.
+pub const RETIRE_BATCH: usize = 64;
 /// The most mutations one operation holds.
 pub const MAX_OPERATION_MUTATIONS: usize = 8;
 /// Bytes of an object in a result: dataset, ID, epoch, parent, revision, length (u64 LE
@@ -478,6 +534,14 @@ pub struct CoordinatorFaults {
     /// An operation that fails after it wrote is not cut out: the group commits with its
     /// earlier mutations.
     pub no_rebuild: bool,
+    /// Object-layer faults armed on the writer while this session's operations run (for
+    /// failures after a write, such as `ObjectFaults::fail_after_fence`).
+    pub object_faults: Option<(SessionId, ObjectFaults)>,
+    /// This session's operation fails with `TooLarge` before writing whenever it is not first
+    /// in its transaction (a budget refusal that depends on the members before it).
+    pub budget_refused_unless_first: Option<SessionId>,
+    /// Retirement also removes the previous boot's records.
+    pub retire_previous_boot: bool,
 }
 
 #[cfg(not(feature = "test-hooks"))]
@@ -495,6 +559,12 @@ impl CoordinatorFaults {
     const fn skips_rebuild(self) -> bool {
         self.no_rebuild
     }
+    fn budget_refused(self, session: &SessionId, index: usize) -> bool {
+        index > 0 && self.budget_refused_unless_first.as_ref() == Some(session)
+    }
+    const fn retires_previous(self) -> bool {
+        self.retire_previous_boot
+    }
 }
 
 #[cfg(not(feature = "test-hooks"))]
@@ -506,6 +576,12 @@ impl CoordinatorFaults {
         false
     }
     const fn skips_rebuild(self) -> bool {
+        false
+    }
+    fn budget_refused(self, _: &SessionId, _: usize) -> bool {
+        false
+    }
+    const fn retires_previous(self) -> bool {
         false
     }
 }
@@ -714,6 +790,19 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
             Ok(durable) => durable,
             Err(error) => return Err(OpenError::new(error, volume)),
         };
+        // Owner decision (2026-12-07): keep the previous boot's records only. Older ones are
+        // removed in batches by later commits; until then they are refused like any session of
+        // an earlier boot and inquiry does not answer for them.
+        let keep_from = if faults.retires_previous() {
+            boot_epoch
+        } else {
+            boot_epoch.saturating_sub(1)
+        };
+        let retiring = durable
+            .iter()
+            .filter(|session| session.boot_epoch() < keep_from)
+            .copied()
+            .collect();
         Ok(Self {
             volume,
             names,
@@ -722,7 +811,7 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
             options,
             sessions: BTreeMap::new(),
             durable,
-            retiring: BTreeSet::new(),
+            retiring,
             retired: BTreeSet::new(),
             building: BTreeMap::new(),
             queue: VecDeque::new(),
@@ -736,6 +825,13 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
     #[cfg(feature = "test-hooks")]
     pub fn inject_faults(&mut self, faults: CoordinatorFaults) {
         self.faults = faults;
+    }
+
+    /// The volume, mutably, under a live coordinator (tests only: to plant raw records the
+    /// coordinator must refuse).
+    #[cfg(feature = "test-hooks")]
+    pub fn volume_mut(&mut self) -> &mut Volume<D> {
+        &mut self.volume
     }
 
     /// The boot epoch sessions must carry.
@@ -761,6 +857,7 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         self.durable
             .iter()
             .chain(self.sessions.keys())
+            .filter(|session| session.boot_epoch() == self.boot_epoch)
             .collect::<BTreeSet<_>>()
             .len()
     }
@@ -815,21 +912,31 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
     }
 
     /// Ends `session` once the kernel attests it cannot replay: its outcome record is removed
-    /// by the next commit and it is never admitted again by this coordinator. Works for a
-    /// session of an earlier boot too (after its client's inquiry). Refused while it has a
-    /// request outstanding.
+    /// by a later commit and it is never admitted again by this coordinator. Works for a
+    /// session of an earlier boot that still has a record (after its client's inquiry).
+    /// Refused while it has a request outstanding, and for a session neither admitted by
+    /// this coordinator nor holding a record.
     pub fn end_session(&mut self, session: SessionId) -> Result<(), ObjectError> {
         self.check_live()?;
-        if let Some(found) = self.sessions.get(&session) {
-            if found.outstanding.is_some() {
-                return Err(ObjectError::InvalidName);
-            }
+        let admitted = match self.sessions.get(&session) {
+            Some(found) if found.outstanding.is_some() => return Err(ObjectError::InvalidName),
+            Some(_) => true,
+            None => false,
+        };
+        let recorded = self.durable.contains(&session);
+        // Only a session this coordinator admitted or one holding a record can end, so the
+        // ended set stays bounded by what was admitted.
+        if !admitted && !recorded {
+            return Err(ObjectError::InvalidName);
         }
         self.sessions.remove(&session);
-        if self.durable.contains(&session) {
+        if recorded {
             self.retiring.insert(session);
         }
-        self.retired.insert(session);
+        // A session of another boot epoch is refused by its epoch already.
+        if session.boot_epoch() == self.boot_epoch {
+            self.retired.insert(session);
+        }
         Ok(())
     }
 
@@ -936,9 +1043,18 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
 
     /// An explicit recovery inquiry: what the durable record says of `session`'s request
     /// `sequence`, never running it. The recorded sequence returns its outcome; an older one
-    /// is [`ObjectError::Stale`]; anything else is [`ObjectError::UnknownOutcome`].
+    /// is [`ObjectError::Stale`]; anything else is [`ObjectError::UnknownOutcome`]. On a
+    /// read-only coordinator every answer is `UnknownOutcome`: a read-only mount cannot tell
+    /// what is durable (see the module notes).
     pub fn inquire(&mut self, session: SessionId, sequence: u64) -> Result<Outcome, ObjectError> {
-        if self.poisoned {
+        if self.poisoned || !self.writable {
+            return Err(ObjectError::UnknownOutcome);
+        }
+        // Only the current and the previous boot's records are kept: anything older may have
+        // been removed, so its answer is unknown even while its record waits for removal.
+        if session.boot_epoch() > self.boot_epoch
+            || session.boot_epoch().saturating_add(1) < self.boot_epoch
+        {
             return Err(ObjectError::UnknownOutcome);
         }
         match self.read_outcome(&session)? {
@@ -960,11 +1076,12 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
     }
 
     fn read_outcome(&mut self, session: &SessionId) -> Result<Option<Outcome>, ObjectError> {
+        let generation = self.volume.generation();
         let security = self.volume.security()?;
         let mut pages = self.volume.reader()?;
         security
             .get(&mut pages, &outcome_key(session))?
-            .map(|value| Outcome::decode(&value))
+            .map(|value| decode_current(&value, generation))
             .transpose()
     }
 
@@ -984,11 +1101,19 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         Ok(all)
     }
 
-    /// One group commit: as many queued operations as fit, in queue order, and every ended
-    /// session's record removal, published in one generation (see the module notes).
+    /// Records waiting to be removed (ended sessions and boots older than the previous one).
+    pub fn retiring(&self) -> usize {
+        self.retiring.len()
+    }
+
+    /// One commit: a group commit of as many queued operations as fit, in queue order; or,
+    /// when nothing is queued, one batch of record removals (at most [`RETIRE_BATCH`]). A
+    /// removal batch never shares a commit with requests, so it can never make a request
+    /// fail; one the volume refuses before writing is retried smaller, then left for later.
     pub fn run_once(&mut self) -> Result<Vec<Completion>, ObjectError> {
         self.check_live()?;
-        if self.queue.is_empty() && self.retiring.is_empty() {
+        if self.queue.is_empty() {
+            self.retire_batch()?;
             return Ok(Vec::new());
         }
         let take = self.queue.len().min(self.options.max_group);
@@ -997,16 +1122,11 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         let mut completions = Vec::new();
         let bound = 2 * members.len() + 2;
         for _ in 0..bound {
-            let retiring: Vec<SessionId> = self.retiring.iter().copied().collect();
-            match self.attempt(&members, &failed, &retiring) {
+            match self.attempt(&members, &failed, &[]) {
                 Attempt::Committed {
                     generation,
                     results,
                 } => {
-                    for session in &retiring {
-                        self.retiring.remove(session);
-                        self.durable.remove(session);
-                    }
                     let recorded = !self.faults.skips_records();
                     for (member, result) in members.iter().zip(results) {
                         let outcome = outcome_of(member.sequence, result, generation);
@@ -1070,6 +1190,32 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         Ok(completions)
     }
 
+    /// Removes one batch of retiring records in a commit of its own: [`RETIRE_BATCH`] of
+    /// them, or fewer when the volume refuses before writing; if even one is refused, they
+    /// wait (nothing was written).
+    fn retire_batch(&mut self) -> Result<(), ObjectError> {
+        let mut size = RETIRE_BATCH;
+        while !self.retiring.is_empty() {
+            let batch: Vec<SessionId> = self.retiring.iter().take(size).copied().collect();
+            match self.attempt(&[], &BTreeMap::new(), &batch) {
+                Attempt::Committed { .. } => {
+                    for session in &batch {
+                        self.retiring.remove(session);
+                        self.durable.remove(session);
+                    }
+                    return Ok(());
+                }
+                Attempt::Poisoned => {
+                    self.poisoned = true;
+                    return Err(ObjectError::UnknownOutcome);
+                }
+                _ if size > 1 => size /= 4,
+                _ => return Ok(()),
+            }
+        }
+        Ok(())
+    }
+
     /// Builds and commits one transaction: every member's mutations (those in `failed`
     /// contribute only their failure), then every member's outcome record and every retiring
     /// session's removal.
@@ -1100,12 +1246,31 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
                         results.push(Err(*error));
                         continue;
                     }
-                    match run_operation(&mut writer, &member.mutations) {
+                    #[cfg(feature = "test-hooks")]
+                    if let Some((session, armed)) = faults.object_faults {
+                        writer.inject_faults(if session == member.session {
+                            armed
+                        } else {
+                            ObjectFaults::default()
+                        });
+                    }
+                    let ran = if faults.budget_refused(&member.session, index) {
+                        Err((0, ObjectError::TooLarge))
+                    } else {
+                        run_operation(&mut writer, &member.mutations)
+                    };
+                    match ran {
                         Ok(result) => results.push(Ok(result)),
                         Err((at, error)) => {
                             let wrote =
                                 writer.poisoned().is_some() || (at > 0 && !faults.skips_rebuild());
-                            if wrote {
+                            // A budget refusal can depend on what earlier members of the
+                            // transaction did (pages they freed or took), so one that is not
+                            // first waits for the next transaction even if it wrote nothing;
+                            // only a member that is first records it as its outcome.
+                            let budget =
+                                matches!(error, ObjectError::NoSpace | ObjectError::TooLarge);
+                            if wrote || (budget && index > 0) {
                                 rebuild = Some((index, error));
                                 return Err(SlateError::Unsupported);
                             }
@@ -1195,6 +1360,8 @@ fn check_writer<D: BlockDevice>(
 fn durable_sessions<D: BlockDevice>(
     volume: &mut Volume<D>,
 ) -> Result<BTreeSet<SessionId>, ObjectError> {
+    let generation = volume.generation();
+    let featured = volume.selector().features.incompatible & INCOMPAT_OUTCOME_RECORDS != 0;
     let security: BTree = volume.security()?;
     let mut pages = volume.reader()?;
     let start = [SECURITY_OUTCOME_TAG];
@@ -1211,10 +1378,35 @@ fn durable_sessions<D: BlockDevice>(
             .get(1..)
             .and_then(|body| body.try_into().ok())
             .ok_or(ObjectError::Corrupt)?;
-        Outcome::decode(&record.value)?;
+        // A record the volume's features do not announce: an engine that does not know
+        // outcome records would have served around it.
+        if !featured {
+            return Err(ObjectError::Unsupported);
+        }
+        decode_current(&record.value, generation)?;
         found.insert(SessionId(bytes));
     }
     Ok(found)
+}
+
+/// Decodes an outcome record of a volume at `generation`. A record published after that
+/// generation means the volume went back behind it: refused ([`ObjectError::Corrupt`]), as an
+/// object record whose revision is after the generation being read is (#542).
+fn decode_current(value: &[u8], generation: u64) -> Result<Outcome, ObjectError> {
+    let outcome = Outcome::decode(value)?;
+    if outcome.generation > generation {
+        return Err(ObjectError::Corrupt);
+    }
+    Ok(outcome)
+}
+
+/// Checks every outcome record of the current generation (host and administrative, beside
+/// `check_namespace`, which does not see the selector's feature words): a 0x05 record on a
+/// volume without [`INCOMPAT_OUTCOME_RECORDS`] is [`ObjectError::Unsupported`]; a record that
+/// does not decode, or whose generation is above the volume's, is refused as the decoder
+/// refuses it. Returns how many records there are.
+pub fn check_outcome_records<D: BlockDevice>(volume: &mut Volume<D>) -> Result<usize, ObjectError> {
+    durable_sessions(volume).map(|found| found.len())
 }
 
 /// Applies an operation's mutations in order; on failure, the index of the one that failed.

@@ -1568,13 +1568,26 @@ fn group_run(disk: Disk, config: FaultConfig, faults: CoordinatorFaults) -> Grou
 /// acknowledged request is recorded with its acknowledged outcome and its mutation is
 /// present; any other request is either recorded as a success with its mutation present (its
 /// commit was in flight and became durable) or `UnknownOutcome` with its mutation absent,
-/// never a success without its mutation. A new boot of the image then moves the boot epoch
-/// past the run's and refuses the run's sessions.
+/// never a success without its mutation. The inquiry runs as the service would after a
+/// reboot: a read-write mount (which flushes, so what it reads is durable) and a new boot,
+/// which moves the boot epoch past the run's and refuses the run's sessions.
 fn check_group_image(disk: &Disk, run: &GroupRun, image: &[u8]) -> Result<(), String> {
     let device = disk.device_from_image(image);
     let volume = Volume::mount(device, MountOptions::default())
         .map_err(|error| format!("mount refused: {:?}", error.error))?;
-    let mut coord = Coordinator::read_only(volume, Nfc).map_err(|e| format!("{:?}", e.error))?;
+    let mut coord = Coordinator::start_boot(volume, Nfc, CoordinatorOptions::default())
+        .map_err(|e| format!("new boot: {:?}", e.error))?;
+    if let Some(epoch) = run.boot_epoch {
+        if coord.boot_epoch() <= epoch {
+            return Err(format!(
+                "the new boot's epoch {} is not above the run's {epoch}",
+                coord.boot_epoch()
+            ));
+        }
+        if coord.admit(SessionId::new(epoch, 10)) != Err(ObjectError::Stale) {
+            return Err("a session of the earlier boot was admitted".into());
+        }
+    }
     let dataset_exists = coord.read(|r| r.dataset(GROUP_DATASET)).is_ok();
     for request in &run.sent {
         let acked = run
@@ -1618,22 +1631,6 @@ fn check_group_image(disk: &Disk, run: &GroupRun, image: &[u8]) -> Result<(), St
                     "{request:?}: inquiry {inquired:?} with the mutation present {present}"
                 ))
             }
-        }
-    }
-    let (volume, names) = coord.into_parts();
-    let volume = Volume::mount(volume.into_device(), MountOptions::default())
-        .map_err(|error| format!("remount refused: {:?}", error.error))?;
-    let mut coord = Coordinator::start_boot(volume, names, CoordinatorOptions::default())
-        .map_err(|e| format!("new boot: {:?}", e.error))?;
-    if let Some(epoch) = run.boot_epoch {
-        if coord.boot_epoch() <= epoch {
-            return Err(format!(
-                "the new boot's epoch {} is not above the run's {epoch}",
-                coord.boot_epoch()
-            ));
-        }
-        if coord.admit(SessionId::new(epoch, 10)) != Err(ObjectError::Stale) {
-            return Err("a session of the earlier boot was admitted".into());
         }
     }
     Ok(())
