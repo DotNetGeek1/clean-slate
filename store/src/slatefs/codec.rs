@@ -140,9 +140,17 @@ pub const INCOMPAT_ENCRYPTED_EXTENTS: u64 = 1 << 0;
 /// refuse the mount rather than serve around them (section 4). The serial coordinator
 /// writes them only on a volume that carries this bit.
 pub const INCOMPAT_OUTCOME_RECORDS: u64 = 1 << 1;
+/// Incompatible feature bit 2: the security tree may hold orphan records (tag 0x08, #545),
+/// and data trees may hold objects with no child entry that only those records explain.
+/// An engine that does not know them would serve a temporary to any caller or report hidden
+/// objects as damage, so it must refuse the mount (section 4). The object layer writes orphan
+/// records, and so creates temporaries and unlinks files too large for one transaction, only
+/// on a volume that carries this bit.
+pub const INCOMPAT_ORPHAN_RECORDS: u64 = 1 << 2;
 /// Every incompatible feature whose on-disk meaning this reader knows. A selector with any
 /// other incompatible bit is refused at decode.
-pub const KNOWN_INCOMPATIBLE: u64 = INCOMPAT_ENCRYPTED_EXTENTS | INCOMPAT_OUTCOME_RECORDS;
+pub const KNOWN_INCOMPATIBLE: u64 =
+    INCOMPAT_ENCRYPTED_EXTENTS | INCOMPAT_OUTCOME_RECORDS | INCOMPAT_ORPHAN_RECORDS;
 /// Known incompatible features the engine cannot mount yet. Encrypted extents are defined
 /// by the format but implemented in FS2 (#546), which removes the bit from this set; until
 /// then [`Features::mount_mode`] refuses an encrypted volume rather than misread it.

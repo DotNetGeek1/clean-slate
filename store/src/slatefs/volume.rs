@@ -1087,6 +1087,7 @@ impl<D: BlockDevice> Volume<D> {
             generation,
             record: self.record,
             failed: false,
+            features: base.features,
         };
         build(&mut transaction)?;
         let Transaction {
@@ -1614,6 +1615,8 @@ pub struct Transaction<'a, S> {
     record: VolumeRecord,
     /// Set when an operation failed after it started writing; the commit then refuses.
     failed: bool,
+    /// The base selector's feature words (the commit never changes them).
+    features: Features,
 }
 
 /// Everything a transaction's tree operations need at once.
@@ -1633,6 +1636,9 @@ pub struct TransactionParts<'t, 'a, S> {
     /// Mark it when an operation failed after it started writing: the commit then refuses
     /// ([`SlateError::TransactionFailed`]). The mark cannot be cleared.
     pub failed: FailureMark<'t>,
+    /// The volume's feature words, which say which record types this transaction may write
+    /// (#545: orphan records only with `INCOMPAT_ORPHAN_RECORDS`).
+    pub features: Features,
 }
 
 /// A transaction's failure mark, set-only: once marked, the transaction cannot be committed
@@ -1675,6 +1681,7 @@ impl<'a, S: PageStore> Transaction<'a, S> {
             generation: self.generation,
             record: &mut self.record,
             failed: FailureMark(&mut self.failed),
+            features: self.features,
         }
     }
 

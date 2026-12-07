@@ -142,8 +142,10 @@ use super::codec::{MountMode, INCOMPAT_OUTCOME_RECORDS};
 use super::objects::ObjectFaults;
 use super::objects::{
     read_objects, DatasetClass, NameCheck, ObjectError, ObjectInfo, ObjectKind, ObjectReader,
-    ObjectWriter, Rename, Scope, MAX_NAME_BYTES,
+    ObjectWriter, Rename, Renamed, Scope, MAX_NAME_BYTES,
 };
+use super::orphans::{has_eligible_orphans, ORPHAN_BATCH};
+use super::planner::MAX_PAYLOAD_PAGES;
 use super::scrub::RECORD_VERSION;
 use super::tree::BTree;
 use super::volume::{Committed, Transaction, Volume};
@@ -406,14 +408,53 @@ pub enum Mutation {
         replace: bool,
         expected_revision: Option<u64>,
     },
+    /// `create_temporary` (#545): a file in `folder` with no name, bound to the request's
+    /// session.
+    CreateTemporary {
+        scope: Scope,
+        folder: u64,
+    },
+    /// `link` (#545): publishes the request's session's temporary `(file, epoch)` as `name` in
+    /// `folder`, replacing exactly `expected_replaced` when given.
+    Link {
+        scope: Scope,
+        file: u64,
+        epoch: u64,
+        folder: u64,
+        name: Vec<u8>,
+        expected_replaced: Option<(u64, u64)>,
+    },
+    /// `write_at` (#545: how a session fills its temporary; any file it reaches).
+    Write {
+        scope: Scope,
+        file: u64,
+        epoch: u64,
+        offset: u64,
+        data: Vec<u8>,
+        expected_revision: Option<u64>,
+    },
+    /// `truncate`, added with `Write` (#544 item 14), so a file a client grows can always
+    /// be cut back.
+    Truncate {
+        scope: Scope,
+        file: u64,
+        epoch: u64,
+        length: u64,
+        expected_revision: Option<u64>,
+    },
 }
 
 impl Mutation {
     /// Checks that need no volume state: name lengths.
     fn check(&self) -> Result<(), ObjectError> {
         let names: [&[u8]; 2] = match self {
-            Self::CreateDataset { .. } => [&[0], &[0]],
-            Self::Create { name, .. } | Self::Remove { name, .. } => [name, name],
+            Self::CreateDataset { .. }
+            | Self::CreateTemporary { .. }
+            | Self::Write { .. }
+            | Self::Truncate { .. } => [&[0], &[0]],
+            Self::Create { name, .. } | Self::Remove { name, .. } | Self::Link { name, .. } => {
+                [name, name]
+            }
             Self::Rename {
                 from_name, to_name, ..
             } => [from_name, to_name],
@@ -469,19 +510,63 @@ impl Mutation {
                     replace: *replace,
                     expected_revision: *expected_revision,
                 })
-                .map(|renamed| {
-                    let mut out = ResultObject::encode(&renamed.object);
-                    let (flag, id, epoch) = match renamed.replaced {
-                        Some((id, epoch)) => (1u8, id, epoch),
-                        None => (0, 0, 0),
-                    };
-                    out.push(flag);
-                    out.extend_from_slice(&id.to_le_bytes());
-                    out.extend_from_slice(&epoch.to_le_bytes());
-                    out
-                }),
+                .map(|renamed| renamed_result(&renamed)),
+            Self::CreateTemporary { scope, folder } => writer
+                .create_temporary(scope, *folder)
+                .map(|info| ResultObject::encode(&info)),
+            Self::Link {
+                scope,
+                file,
+                epoch,
+                folder,
+                name,
+                expected_replaced,
+            } => writer
+                .link(scope, *file, *epoch, *folder, name, *expected_replaced)
+                .map(|linked| renamed_result(&linked)),
+            Self::Write {
+                scope,
+                file,
+                epoch,
+                offset,
+                data,
+                expected_revision,
+            } => writer
+                .write_at(scope, *file, *epoch, *offset, data, *expected_revision)
+                .map(|info| ResultObject::encode(&info)),
+            Self::Truncate {
+                scope,
+                file,
+                epoch,
+                length,
+                expected_revision,
+            } => writer
+                .truncate(scope, *file, *epoch, *length, *expected_revision)
+                .map(|info| ResultObject::encode(&info)),
         }
     }
+
+    /// Whether the mutation may leave an orphan for cleanup (a large unlink, #545).
+    const fn may_orphan(&self) -> bool {
+        matches!(
+            self,
+            Self::Remove { .. } | Self::Rename { .. } | Self::Link { .. }
+        )
+    }
+}
+
+/// A rename's or a link's result: the object, then a replaced flag u8 and the replaced ID and
+/// epoch (u64 each).
+fn renamed_result(renamed: &Renamed) -> Vec<u8> {
+    let mut out = ResultObject::encode(&renamed.object);
+    let (flag, id, epoch) = match renamed.replaced {
+        Some((id, epoch)) => (1u8, id, epoch),
+        None => (0, 0, 0),
+    };
+    out.push(flag);
+    out.extend_from_slice(&id.to_le_bytes());
+    out.extend_from_slice(&epoch.to_le_bytes());
+    out
 }
 
 /// An operation begun by [`Coordinator::begin`].
@@ -688,6 +773,12 @@ pub struct Coordinator<D, N> {
     next_operation: u64,
     poisoned: bool,
     faults: CoordinatorFaults,
+    /// Whether orphan cleanup (#545) may have work: set at open when the volume holds an
+    /// eligible orphan, when a session ends and after a group that removed, replaced or
+    /// linked; cleared when a cleanup batch finds nothing left.
+    orphans_waiting: bool,
+    /// Housekeeping commits so far (retirement and cleanup), so `run` can see progress.
+    housekeeping: u64,
 }
 
 impl<D, N> fmt::Debug for Coordinator<D, N> {
@@ -809,6 +900,13 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
             Ok(durable) => durable,
             Err(error) => return Err(OpenError::new(error, volume)),
         };
+        // Mount-time cleanup (#545): every temporary of an earlier boot is abandoned, since
+        // its session can never be admitted again; unlinked files are always eligible.
+        let earlier_boot = |session: &SessionId| session.boot_epoch() < boot_epoch;
+        let orphans_waiting = match has_eligible_orphans(&mut volume, &earlier_boot) {
+            Ok(waiting) => waiting,
+            Err(error) => return Err(OpenError::new(error, volume)),
+        };
         // Owner decision (2026-12-07): keep the previous boot's records only. Older ones are
         // removed in batches by later commits; until then they are refused like any session of
         // an earlier boot and inquiry does not answer for them.
@@ -837,6 +935,8 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
             next_operation: 1,
             poisoned: false,
             faults,
+            orphans_waiting,
+            housekeeping: 0,
         })
     }
 
@@ -956,6 +1056,8 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         if session.boot_epoch() == self.boot_epoch {
             self.retired.insert(session);
         }
+        // Its temporaries are abandoned now (#545): cleanup fences and reclaims them.
+        self.orphans_waiting = true;
         Ok(())
     }
 
@@ -1094,6 +1196,27 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         read_objects(&mut self.volume, &self.names, read)
     }
 
+    /// [`Coordinator::read`] on behalf of `session` (#545): the reads reach that session's
+    /// temporaries, and no other session's.
+    pub fn read_as<T>(
+        &mut self,
+        session: SessionId,
+        read: impl FnOnce(&mut ObjectReader<'_>) -> Result<T, ObjectError>,
+    ) -> Result<T, ObjectError> {
+        if self.poisoned {
+            return Err(ObjectError::UnknownOutcome);
+        }
+        read_objects(&mut self.volume, &self.names, |reader| {
+            reader.set_session(Some(session));
+            read(reader)
+        })
+    }
+
+    /// Whether orphan cleanup may have work left (#545); [`Coordinator::run`] runs it.
+    pub const fn orphans_waiting(&self) -> bool {
+        self.orphans_waiting
+    }
+
     fn read_outcome(&mut self, session: &SessionId) -> Result<Option<Outcome>, ObjectError> {
         let generation = self.volume.generation();
         let security = self.volume.security()?;
@@ -1111,8 +1234,8 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
     /// [`Coordinator::is_poisoned`].
     pub fn run(&mut self) -> Result<Vec<Completion>, ObjectError> {
         let mut all = Vec::new();
-        while !self.queue.is_empty() || !self.retiring.is_empty() {
-            let before = (self.queue.len(), self.retiring.len());
+        while !self.queue.is_empty() || !self.retiring.is_empty() || self.orphans_waiting {
+            let before = (self.queue.len(), self.retiring.len(), self.housekeeping);
             let done = match self.run_once() {
                 Ok(done) => done,
                 // Never an error once a completion was collected: those were reported durable
@@ -1120,7 +1243,8 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
                 Err(_) if !all.is_empty() => break,
                 Err(error) => return Err(error),
             };
-            let stuck = done.is_empty() && before == (self.queue.len(), self.retiring.len());
+            let stuck = done.is_empty()
+                && before == (self.queue.len(), self.retiring.len(), self.housekeeping);
             all.extend(done);
             if stuck {
                 break;
@@ -1135,13 +1259,17 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
     }
 
     /// One commit: a group commit of as many queued operations as fit, in queue order; or,
-    /// when nothing is queued, one batch of record removals (at most [`RETIRE_BATCH`]). A
-    /// removal batch never shares a commit with requests, so it can never make a request
-    /// fail; one the volume refuses before writing is retried smaller, then left for later.
+    /// when nothing is queued, one housekeeping commit: a batch of record removals (at most
+    /// [`RETIRE_BATCH`]), or, when there is none to make, one orphan cleanup batch (#545).
+    /// Housekeeping never shares a commit with requests, so it can never make a request
+    /// fail; a batch the volume refuses before writing is retried smaller, then left for
+    /// later.
     pub fn run_once(&mut self) -> Result<Vec<Completion>, ObjectError> {
         self.check_live()?;
         if self.queue.is_empty() {
-            self.retire_batch()?;
+            if !self.retire_batch()? && self.orphans_waiting {
+                self.cleanup_batch();
+            }
             return Ok(Vec::new());
         }
         let take = self.queue.len().min(self.options.max_group);
@@ -1156,6 +1284,12 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
                     results,
                 } => {
                     let recorded = !self.faults.skips_records();
+                    if members
+                        .iter()
+                        .any(|member| member.mutations.iter().any(Mutation::may_orphan))
+                    {
+                        self.orphans_waiting = true;
+                    }
                     for (member, result) in members.iter().zip(results) {
                         let outcome = outcome_of(member.sequence, result, generation);
                         if recorded {
@@ -1223,8 +1357,8 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
 
     /// Removes one batch of retiring records in a commit of its own: [`RETIRE_BATCH`] of
     /// them, or fewer when the volume refuses before writing; if even one is refused, they
-    /// wait (nothing was written).
-    fn retire_batch(&mut self) -> Result<(), ObjectError> {
+    /// wait (nothing was written). Returns whether it committed (or poisoned the writer).
+    fn retire_batch(&mut self) -> Result<bool, ObjectError> {
         let mut size = RETIRE_BATCH;
         while !self.retiring.is_empty() {
             let batch: Vec<SessionId> = self.retiring.iter().take(size).copied().collect();
@@ -1234,20 +1368,63 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
                         self.retiring.remove(session);
                         self.durable.remove(session);
                     }
-                    return Ok(());
+                    self.housekeeping += 1;
+                    return Ok(true);
                 }
                 // Housekeeping never turns into an error for the caller (it may already hold
                 // durable completions from the same `run`): the poisoning shows in
                 // `is_poisoned`, and every later call fails as poisoned.
                 Attempt::Poisoned => {
                     self.poisoned = true;
-                    return Ok(());
+                    return Ok(true);
                 }
                 _ if size > 1 => size /= 4,
-                _ => return Ok(()),
+                _ => return Ok(false),
             }
         }
-        Ok(())
+        Ok(false)
+    }
+
+    /// One orphan cleanup batch (#545) in a commit of its own, never with requests: unlinked
+    /// files' extents freed from their cursors, and the temporaries of sessions that ended in
+    /// this coordinator's life or belong to an earlier boot fenced for reclaiming. A batch
+    /// the volume refuses before writing is retried smaller, then left for later (`run` sees
+    /// no progress and stops); a poisoned writer shows in `is_poisoned`, never as an error.
+    fn cleanup_batch(&mut self) {
+        let boot_epoch = self.boot_epoch;
+        let retired = self.retired.clone();
+        let abandoned = move |session: &SessionId| {
+            session.boot_epoch() < boot_epoch || retired.contains(session)
+        };
+        let names: &dyn NameCheck = &self.names;
+        for (orphans, pages) in [(ORPHAN_BATCH, MAX_PAYLOAD_PAGES), (4, 16), (1, 1)] {
+            let mut batch = None;
+            let committed = self.volume.commit(|tx: &mut Transaction<'_, _>| {
+                let mut writer =
+                    ObjectWriter::new(tx.parts(), names).map_err(|_| SlateError::Unsupported)?;
+                let done = writer
+                    .reclaim_orphans(&abandoned, orphans, pages)
+                    .map_err(|_| SlateError::Unsupported)?;
+                batch = Some(done);
+                Ok(())
+            });
+            match committed {
+                Ok(Committed::Published { .. }) => {
+                    self.housekeeping += 1;
+                    self.orphans_waiting = batch.is_some_and(|batch| batch.more);
+                    return;
+                }
+                Ok(Committed::Unchanged { .. }) => {
+                    self.orphans_waiting = false;
+                    return;
+                }
+                Err(_) if self.volume.is_poisoned() => {
+                    self.poisoned = true;
+                    return;
+                }
+                Err(_) => {}
+            }
+        }
     }
 
     /// Builds and commits one transaction: every member's mutations (those in `failed`
@@ -1280,6 +1457,7 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
                         results.push(Err(*error));
                         continue;
                     }
+                    writer.set_session(Some(member.session));
                     #[cfg(feature = "test-hooks")]
                     if let Some((session, armed)) = faults.object_faults {
                         writer.inject_faults(if session == member.session {

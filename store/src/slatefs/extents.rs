@@ -153,7 +153,7 @@ pub(super) const fn pages_for(length: u64) -> u64 {
 }
 
 /// The extents of `file` with index in `first..end`, at most `limit` of them, in index order.
-fn extents_in(
+pub(super) fn extents_in(
     store: &mut dyn PageStore,
     data: &BTree,
     file: u64,

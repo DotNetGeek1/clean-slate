@@ -2140,3 +2140,309 @@ mod extent_crashes {
         );
     }
 }
+
+// ---------------------------------------------------------------------------------------
+// Orphans (#545): a streaming save through `create_temporary`, writes and the final `link`
+// replacing a file, crashed at every write and flush boundary. Every image shows the old file
+// or the complete new one, never a partial publication and never the temporary; mount-time
+// cleanup then reclaims any temporary the crash left.
+// ---------------------------------------------------------------------------------------
+
+mod orphan_crashes {
+    use std::collections::BTreeMap;
+
+    use clean_slate_block::fault_device::{
+        sampled_plans, CrashStep, FaultConfig, FaultDevice, OpRef, PowerLoss, SplitMix64 as Rng,
+    };
+    use clean_slate_store::slatefs::{
+        check_namespace, check_orphan_records, commit_objects, format, read_objects,
+        reclaim_orphans, Committed, DatasetClass, Features, MountOptions, NameCheck, ObjectError,
+        ObjectKind, Scope, SessionId, Volume, INCOMPAT_ORPHAN_RECORDS, OBJECT_ID_BASE, PAGE_SIZE,
+    };
+
+    use super::slatefs_testkit::{check_scrub, Disk};
+
+    const DISK: Disk = Disk::new(512, 512, 256);
+    const A: u64 = OBJECT_ID_BASE + 1;
+    const PAGE: u64 = PAGE_SIZE as u64;
+    const SEED: u64 = 0x545_c000;
+    const OLD: &[u8] = b"the old document, acknowledged before the save started";
+
+    struct Nfc;
+
+    impl NameCheck for Nfc {
+        fn unicode_version(&self) -> u32 {
+            clean_slate_names::UNICODE_VERSION
+        }
+
+        fn is_nfc(&self, name: &str) -> bool {
+            clean_slate_names::validate(name.as_bytes()).is_ok()
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Step {
+        Setup,
+        CreateDoc,
+        WriteDoc,
+        CreateTemporary,
+        /// Writes chunk `n` of the new contents into the temporary.
+        WriteTemporary(u64),
+        /// Publishes the temporary as `doc`, replacing the old one.
+        Link,
+    }
+
+    const STEPS: &[Step] = &[
+        Step::Setup,
+        Step::CreateDoc,
+        Step::WriteDoc,
+        Step::CreateTemporary,
+        Step::WriteTemporary(0),
+        Step::WriteTemporary(1),
+        Step::Link,
+    ];
+
+    /// The new contents: two chunks of a page and a half, so the second write rewrites a
+    /// partial page the first left.
+    fn new_contents() -> Vec<u8> {
+        (0..3 * PAGE).map(|i| (i % 251) as u8 ^ 0x5A).collect()
+    }
+
+    fn chunk(n: u64) -> (u64, Vec<u8>) {
+        let half = 3 * PAGE / 2;
+        let all = new_contents();
+        let at = (n * half) as usize;
+        (n * half, all[at..at + half as usize].to_vec())
+    }
+
+    /// What `doc` holds after each step (`None` before it exists or the dataset does).
+    fn doc_after(step: Step) -> Option<Vec<u8>> {
+        match step {
+            Step::Setup => None,
+            Step::CreateDoc => Some(Vec::new()),
+            Step::Link => Some(new_contents()),
+            _ => Some(OLD.to_vec()),
+        }
+    }
+
+    fn session() -> SessionId {
+        SessionId::new(1, 1)
+    }
+
+    fn engine_step(
+        volume: &mut Volume<FaultDevice>,
+        step: Step,
+        temp: &mut Option<(u64, u64)>,
+    ) -> Result<Committed, ObjectError> {
+        let scope = Scope::dataset(A);
+        let mut made = None;
+        let committed = commit_objects(volume, &Nfc, |w| {
+            w.set_session(Some(session()));
+            match step {
+                Step::Setup => {
+                    w.create_dataset(DatasetClass::User, 1)?;
+                }
+                Step::CreateDoc => {
+                    w.create(&scope, A, b"doc", ObjectKind::File, None)?;
+                }
+                Step::WriteDoc => {
+                    let doc = w.reader().lookup(&scope, A, b"doc")?;
+                    w.write_at(&scope, doc.id, doc.epoch, 0, OLD, None)?;
+                }
+                Step::CreateTemporary => {
+                    let info = w.create_temporary(&scope, A)?;
+                    made = Some((info.id, info.epoch));
+                }
+                Step::WriteTemporary(n) => {
+                    let (id, epoch) = temp.expect("a temporary");
+                    let (offset, bytes) = chunk(n);
+                    w.write_at(&scope, id, epoch, offset, &bytes, None)?;
+                }
+                Step::Link => {
+                    let (id, epoch) = temp.expect("a temporary");
+                    let doc = w.reader().lookup(&scope, A, b"doc")?;
+                    w.link(&scope, id, epoch, A, b"doc", Some((doc.id, doc.epoch)))?;
+                }
+            }
+            Ok(())
+        })
+        .map(|(_, committed)| committed);
+        if made.is_some() && committed.is_ok() {
+            *temp = made;
+        }
+        committed
+    }
+
+    struct Run {
+        device: FaultDevice,
+        acked: u64,
+        in_flight: Option<u64>,
+        /// `doc` at each generation.
+        docs: BTreeMap<u64, Option<Vec<u8>>>,
+        /// The generation the link step forms.
+        link_generation: u64,
+        first_op: usize,
+    }
+
+    fn run(config: FaultConfig) -> Result<Run, String> {
+        let clean = config.power_loss.is_none();
+        let device = DISK.device(config);
+        let mut request = DISK.format_request();
+        request.features = Features {
+            incompatible: INCOMPAT_ORPHAN_RECORDS,
+            ..Features::default()
+        };
+        format(&mut device.clone(), &request).map_err(|e| format!("format: {e:?}"))?;
+        let mut volume = Volume::mount(device.clone(), MountOptions::default())
+            .map_err(|e| format!("mount: {:?}", e.error))?;
+        let mut run = Run {
+            device: device.clone(),
+            acked: volume.generation(),
+            in_flight: None,
+            docs: BTreeMap::from([(volume.generation(), None)]),
+            link_generation: volume.generation() + STEPS.len() as u64,
+            first_op: device.log().len(),
+        };
+        let mut temp = None;
+        for step in STEPS {
+            let generation = volume.generation() + 1;
+            run.docs.insert(generation, doc_after(*step));
+            match engine_step(&mut volume, *step, &mut temp) {
+                Ok(Committed::Published {
+                    generation: got, ..
+                }) if got == generation => run.acked = generation,
+                Ok(other) => return Err(format!("committed {other:?}")),
+                Err(error) => {
+                    if clean {
+                        return Err(format!("the clean run failed at {step:?}: {error:?}"));
+                    }
+                    run.in_flight = Some(generation);
+                    return Ok(run);
+                }
+            }
+        }
+        Ok(run)
+    }
+
+    /// Mounts `image`: the acknowledged or in-flight generation, `doc` exactly as that
+    /// generation holds it (the old file or the complete new one), no other name, clean
+    /// scrubs, and mount-time cleanup reclaiming every orphan without touching `doc`.
+    /// Returns whether `doc` was the new file.
+    fn check_image(run: &Run, image: &[u8]) -> Result<bool, String> {
+        let mut volume = Volume::mount(DISK.device_from_image(image), MountOptions::default())
+            .map_err(|e| format!("mount refused: {:?}", e.error))?;
+        let found = volume.generation();
+        if found != run.acked && Some(found) != run.in_flight {
+            return Err(format!(
+                "mounted generation {found}, acknowledged {}, in flight {:?}",
+                run.acked, run.in_flight
+            ));
+        }
+        let Some(expected) = run.docs[&found].clone() else {
+            return Ok(false);
+        };
+        let doc = read_doc(&mut volume)?;
+        if doc != expected {
+            return Err(format!(
+                "generation {found}: doc has {} bytes, expected {} (a partial publication?)",
+                doc.len(),
+                expected.len()
+            ));
+        }
+        check(&mut volume, found)?;
+        // Mount-time cleanup: no session survives a remount.
+        loop {
+            let (batch, _) = reclaim_orphans(&mut volume, &Nfc, &|_| true)
+                .map_err(|e| format!("cleanup: {e:?}"))?;
+            if !batch.more {
+                break;
+            }
+        }
+        let left = check_orphan_records(&mut volume).map_err(|e| format!("{e:?}"))?;
+        if !left.is_empty() {
+            return Err(format!("orphans left after cleanup: {left:?}"));
+        }
+        if read_doc(&mut volume)? != expected {
+            return Err("cleanup changed doc".into());
+        }
+        let generation = volume.generation();
+        check(&mut volume, generation)?;
+        Ok(expected == new_contents())
+    }
+
+    fn read_doc(volume: &mut Volume<FaultDevice>) -> Result<Vec<u8>, String> {
+        let scope = Scope::dataset(A);
+        read_objects(volume, &Nfc, |r| {
+            let listed = r.list(&scope, A, None, 64, None)?;
+            if listed.len() != 1 || listed[0].name != b"doc" {
+                return Err(ObjectError::Conflict);
+            }
+            let doc = &listed[0];
+            let mut out = vec![0u8; doc.length as usize];
+            let got = r.read_at(&scope, doc.id, doc.epoch, 0, &mut out)?;
+            out.truncate(got);
+            Ok(out)
+        })
+        .map_err(|e| format!("reading doc: {e:?} (Conflict: other names are visible)"))
+    }
+
+    fn check(volume: &mut Volume<FaultDevice>, generation: u64) -> Result<(), String> {
+        let directory = volume.directory().map_err(|e| format!("{e:?}"))?;
+        let security = volume.security().map_err(|e| format!("{e:?}"))?;
+        let mut reader = volume.reader().map_err(|e| format!("{e:?}"))?;
+        let report = check_namespace(&mut reader, directory, security, generation)
+            .map_err(|e| format!("{e:?}"))?;
+        if !report.is_clean() {
+            return Err(format!("findings {:?}", report.findings));
+        }
+        check_scrub(volume)
+    }
+
+    #[test]
+    fn every_flush_of_a_streaming_save_and_its_final_link_shows_the_old_or_the_new_file() {
+        let started = std::time::Instant::now();
+        let clean = run(FaultConfig::default()).unwrap();
+        assert!(clean.in_flight.is_none());
+        let mut rng = Rng(SEED);
+        let (mut points, mut cases) = (0, 0);
+        let (mut old_in_link, mut new_in_link) = (0, 0);
+        for at in clean.first_op..=clean.device.log().len() {
+            let config = FaultConfig {
+                power_loss: Some(PowerLoss {
+                    at: OpRef::Op(at),
+                    completes: false,
+                }),
+                ..FaultConfig::default()
+            };
+            let crashed = run(config).unwrap();
+            points += 1;
+            let pending = crashed.device.pending();
+            let mut plans: Vec<Vec<CrashStep>> = vec![
+                Vec::new(),
+                (0..pending.len()).map(CrashStep::Persist).collect(),
+            ];
+            plans.extend(sampled_plans(pending.len(), 2, &mut rng));
+            for plan in plans {
+                cases += 1;
+                let image = crashed.device.crash_image(&plan);
+                let new = check_image(&crashed, &image)
+                    .unwrap_or_else(|e| panic!("crash at operation {at}, plan {plan:?}: {e}"));
+                if crashed.in_flight == Some(crashed.link_generation) {
+                    if new {
+                        new_in_link += 1;
+                    } else {
+                        old_in_link += 1;
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "{points} crash points, {cases} cases ({old_in_link} old and {new_in_link} new inside \
+             the link commit) in {:.2?}",
+            started.elapsed()
+        );
+        assert!(points > 50, "{points} crash points");
+        // Crashes inside the link commit show both sides.
+        assert!(old_in_link > 0 && new_in_link > 0);
+    }
+}

@@ -62,6 +62,10 @@
 //! Files hold data in extents (FS2, #543, `extents.rs`): one 4 KiB page per extent record,
 //! [`ObjectReader::read_at`], [`ObjectWriter::write_at`] and [`ObjectWriter::truncate`].
 //!
+//! Orphans (FS2, #545, `orphans.rs`): [`Orphan`] records (security tag 0x08) for files too
+//! large to free in one transaction and for temporaries, [`ObjectWriter::create_temporary`],
+//! [`ObjectWriter::link`] and batched cleanup ([`reclaim_orphans`]).
+//!
 //! Every integer is encoded field by field in little-endian order (big-endian only for
 //! ordered key parts); nothing relies on Rust struct layout. Corrupt input returns
 //! [`SlateError::Corrupt`] and never panics.
@@ -88,6 +92,7 @@ mod free_tree;
 mod geometry;
 mod node;
 mod objects;
+mod orphans;
 mod planner;
 mod scrub;
 mod selector;
@@ -102,9 +107,9 @@ pub use banks::{CopyFinding, SelectorReport};
 pub use cache::CacheFault;
 pub use cache::{CacheStats, PageCache, DEFAULT_CACHE_BYTES};
 pub use codec::{
-    Features, MountMode, PageRef, INCOMPAT_ENCRYPTED_EXTENTS, INCOMPAT_OUTCOME_RECORDS,
-    KNOWN_COMPATIBLE, KNOWN_INCOMPATIBLE, KNOWN_READ_ONLY_COMPATIBLE, PAGE_REF_BYTES,
-    UNMOUNTABLE_INCOMPATIBLE,
+    Features, MountMode, PageRef, INCOMPAT_ENCRYPTED_EXTENTS, INCOMPAT_ORPHAN_RECORDS,
+    INCOMPAT_OUTCOME_RECORDS, KNOWN_COMPATIBLE, KNOWN_INCOMPATIBLE, KNOWN_READ_ONLY_COMPATIBLE,
+    PAGE_REF_BYTES, UNMOUNTABLE_INCOMPATIBLE,
 };
 #[cfg(feature = "test-hooks")]
 pub use coordinator::CoordinatorFaults;
@@ -148,6 +153,11 @@ pub use objects::{
     MAX_NAME_BYTES, MAX_OBJECT_EPOCH, OBJECT_ID_BASE, OBJECT_KEY_BYTES, OBJECT_VALUE_FIXED_BYTES,
     SECURITY_CLASS_TAG, SECURITY_TOMBSTONE_TAG, TOMBSTONE_DELETED, TOMBSTONE_KEY_BYTES,
     TOMBSTONE_PURGE_FENCE, TOMBSTONE_VALUE_BYTES,
+};
+pub use orphans::{
+    check_orphan_records, decode_orphan_record, orphan_key, reclaim_orphans, Orphan, OrphanBatch,
+    OrphanKind, ORPHAN_BATCH, ORPHAN_KEY_BYTES, ORPHAN_TEMPORARY, ORPHAN_UNLINKED,
+    ORPHAN_VALUE_BYTES, SECURITY_ORPHAN_TAG, TEMPORARY_NAME,
 };
 #[cfg(feature = "test-hooks")]
 pub use planner::PlannerFault;
