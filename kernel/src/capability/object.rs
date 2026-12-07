@@ -32,9 +32,9 @@ use clean_slate_service_fixtures::{
     OBJECT_OP_READ, OBJECT_OP_READ_AT, OBJECT_OP_TRUNCATE, OBJECT_OP_WRITE, OBJECT_OP_WRITE_AT,
     OBJECT_POLL_NO_DEADLINE, OBJECT_REQUEST_SLOTS, OBJECT_REQUEST_STAGED,
     OBJECT_SERVICE_REQUEST_BYTES, OBJECT_SERVICE_ROLE_ID, OBJECT_STATUS_PENDING,
-    OBJECT_SUBMIT_AT_BYTES, OBJECT_SUBOP_CLAIM_BOOTSTRAP_GRANT, OBJECT_SUBOP_POLL,
-    OBJECT_SUBOP_RECORD_ACCESS, OBJECT_SUBOP_SERVICE_COMPLETE, OBJECT_SUBOP_SERVICE_NEXT,
-    OBJECT_SUBOP_SUBMIT, OBJECT_SUBOP_SUBMIT_AT,
+    OBJECT_STATUS_STORE_ERROR, OBJECT_SUBMIT_AT_BYTES, OBJECT_SUBOP_CLAIM_BOOTSTRAP_GRANT,
+    OBJECT_SUBOP_POLL, OBJECT_SUBOP_RECORD_ACCESS, OBJECT_SUBOP_SERVICE_COMPLETE,
+    OBJECT_SUBOP_SERVICE_NEXT, OBJECT_SUBOP_SUBMIT, OBJECT_SUBOP_SUBMIT_AT,
 };
 
 use crate::arch::x86_64::interrupt_context::SyscallContext;
@@ -851,7 +851,7 @@ impl ObjectRequestQueue {
             return Ok(());
         }
         slot.state = SlotState::Done;
-        slot.status = status;
+        slot.status = completion_status(status);
         slot.len = len;
         slot.payload[..len].copy_from_slice(payload);
         wake_all_registered(object_request_wait_key(request_id));
@@ -877,11 +877,26 @@ impl ObjectRequestQueue {
             return Err(SyscallQueueError::InvalidRequest);
         }
         slot.state = SlotState::Done;
-        slot.status = status;
+        slot.status = completion_status(status);
         slot.len = if status == 0 { moved as usize } else { 0 };
         let buffer = slot.buffer.take().map(|(buffer, _)| buffer);
         wake_all_registered(object_request_wait_key(request_id));
         Ok(buffer)
+    }
+}
+
+/// #665 review S2: the status a completion is kept with. A native status (`is_status`: the
+/// range the kernel's own submit-time refusals use, `EAGAIN` for a busy queue among them) is
+/// never the storage service's to give: a completion that names one becomes
+/// `OBJECT_STATUS_STORE_ERROR` (`EIO` for a native request), so no completion can read as
+/// "busy, nothing happened", as a refusal before queueing, or (`OBJECT_STATUS_PENDING`, in the
+/// same range) as still pending, for a request that was carried out. The store's statuses
+/// (`OBJECT_STATUS_*` other than pending) are small numbers and pass unchanged.
+fn completion_status(status: u64) -> u64 {
+    if clean_slate_native_abi::status::is_status(status) {
+        OBJECT_STATUS_STORE_ERROR
+    } else {
+        status
     }
 }
 
@@ -1576,6 +1591,7 @@ pub(crate) fn recover_object_queue_for_service_holder_exit(holder: HolderId) {
     }
     let requeued = queue_mut().requeue_in_service();
     if requeued > 0 {
+        flush_submit_lines();
         kernel_log_fmt(format_args!(
             "[CAP ] object queue requeued in-service={requeued}\n",
         ));
@@ -1597,6 +1613,7 @@ pub(crate) fn reclaim_object_requests_for_holder(holder: HolderId) {
     submit_lines().holder_exit(holder);
     let reclaimed = queue_mut().reclaim_for_holder_releasing(holder, object_io::unpin);
     if reclaimed > 0 {
+        flush_submit_lines();
         kernel_log_fmt(format_args!(
             "[CAP ] object queue reclaimed holder={} requests={reclaimed}\n",
             holder.0,
@@ -1624,7 +1641,13 @@ fn deny_reason_name(error: CapabilityError) -> &'static str {
     }
 }
 
+/// A deny line, never folded: the submit lines' pending count is printed first.
 fn log_deny(holder: HolderId, object_id: u64, op: u64, error: CapabilityError) {
+    flush_submit_lines();
+    write_deny(holder, object_id, op, error);
+}
+
+fn write_deny(holder: HolderId, object_id: u64, op: u64, error: CapabilityError) {
     kernel_log_fmt(format_args!(
         "[CAP ] deny holder={} object={} op={} reason={}\n",
         holder.0,
@@ -1634,14 +1657,28 @@ fn log_deny(holder: HolderId, object_id: u64, op: u64, error: CapabilityError) {
     ));
 }
 
-fn log_allowed(holder: HolderId, object_id: u64, op: u64) {
-    let line = SubmitLine {
-        holder,
-        object_id,
-        op,
-        denied: None,
+/// Whether a capability check's line may be folded ([`SubmitLines`]): only a client's submit
+/// (`SUBMIT`, `SUBMIT_AT`, `SUBMIT_V2`) is; a pick's and a hand-over's are printed every time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lines {
+    Folded,
+    Every,
+}
+
+fn log_allowed(holder: HolderId, object_id: u64, op: u64, lines: Lines) {
+    let print = match lines {
+        Lines::Folded => submit_lines().print(SubmitLine {
+            holder,
+            object_id,
+            op,
+            denied: None,
+        }),
+        Lines::Every => {
+            flush_submit_lines();
+            true
+        }
     };
-    if submit_lines().print(line) {
+    if print {
         kernel_log_fmt(format_args!(
             "[CAP ] object allowed holder={} object={} op={}\n",
             holder.0,
@@ -1661,8 +1698,17 @@ fn log_submit_deny(holder: HolderId, object_id: u64, op: u64, error: CapabilityE
         denied: Some(deny_reason_name(error)),
     };
     if submit_lines().print(line) {
-        log_deny(holder, object_id, op, error);
+        write_deny(holder, object_id, op, error);
     }
+}
+
+/// #665: prints the submit lines' pending repeat count, if any, and ends the fold, so the
+/// next submit line is printed whatever it repeats. Called before every other `[CAP ]` line
+/// (a deny, a grant, a delegation, a revoke or drop, a stale handle, a pick's or a
+/// hand-over's line), so the console keeps the order things happened in: a repeat counted
+/// before a revoke is said before the revoke, and an access after it has its own line.
+pub(crate) fn flush_submit_lines() {
+    submit_lines().flush();
 }
 
 /// One console line of a client's submit: its capability check's outcome.
@@ -1675,19 +1721,33 @@ struct SubmitLine {
     denied: Option<&'static str>,
 }
 
-/// #665: the `[CAP ] object allowed` and `[CAP ] deny` lines of clients' submits, folded as
-/// #638 folds the picker's deny lines. A line exactly like the last one printed (same holder,
-/// object, op and outcome) with no other submit line between is not printed but counted, so a
-/// client looping one submit (a refused one, or one the busy queue keeps refusing after its
-/// check passed) prints its line once. The count is printed as `[CAP ] object repeated x<n>
-/// holder=<pid>` before the next submit line that is printed, or when that holder exits,
-/// whichever comes first. Any other line is printed, so the first occurrence of every line,
-/// and every line that differs from the one before it, is on the console. The audit records
-/// are not affected: every submit's capability check is recorded as before.
+/// The count at which a fold first says its repeats while they go on ([`SubmitLines`]).
+const SUBMIT_REPEATS_FIRST_REPORT: u32 = 64;
+/// The most a fold's report threshold grows to: one line per this many repeats at most.
+const SUBMIT_REPEATS_MAX_REPORT: u32 = 1 << 20;
+
+/// #665: the `[CAP ] object allowed` and `[CAP ] deny` lines of clients' submits (`SUBMIT`,
+/// `SUBMIT_AT`, `SUBMIT_V2` only), folded as #638 folds the picker's deny lines. A submit line
+/// exactly like the last one printed (same holder, object, op and outcome), with no other
+/// `[CAP ]` line between, is not printed but counted, so a client looping one submit (a
+/// refused one, or one the busy queue keeps refusing after its check passed) prints its line
+/// once. The count is printed as `[CAP ] object repeated x<n> holder=<pid>`:
+/// - before the next submit line that is printed, before any other `[CAP ]` line
+///   ([`flush_submit_lines`]), or when that holder exits, whichever comes first;
+/// - and while the repeats go on, each time they reach a threshold that starts at
+///   [`SUBMIT_REPEATS_FIRST_REPORT`] and doubles after each report up to
+///   [`SUBMIT_REPEATS_MAX_REPORT`], counting afresh: a flood is visible while it happens, in a
+///   number of lines that grows with the logarithm of its length (then one per 2^20).
+///
+/// Any other line is printed, so the first occurrence of every line, and every line that
+/// differs from the one before it, is on the console. The audit records are not affected:
+/// every submit's capability check is recorded as before.
 struct SubmitLines {
     last: Option<SubmitLine>,
-    /// Lines like `last` not printed.
+    /// Lines like `last` not printed since the last report.
     folded: u32,
+    /// The count at which the repeats are next said while they go on.
+    report_at: u32,
 }
 
 impl SubmitLines {
@@ -1695,6 +1755,7 @@ impl SubmitLines {
         Self {
             last: None,
             folded: 0,
+            report_at: SUBMIT_REPEATS_FIRST_REPORT,
         }
     }
 
@@ -1702,6 +1763,13 @@ impl SubmitLines {
     fn print(&mut self, line: SubmitLine) -> bool {
         if self.last == Some(line) {
             self.folded = self.folded.saturating_add(1);
+            if self.folded >= self.report_at {
+                self.report(line.holder);
+                self.report_at = self
+                    .report_at
+                    .saturating_mul(2)
+                    .min(SUBMIT_REPEATS_MAX_REPORT);
+            }
             return false;
         }
         self.flush();
@@ -1709,16 +1777,22 @@ impl SubmitLines {
         true
     }
 
+    fn report(&mut self, holder: HolderId) {
+        kernel_log_fmt(format_args!(
+            "[CAP ] object repeated x{} holder={}\n",
+            self.folded, holder.0
+        ));
+        self.folded = 0;
+    }
+
     /// Prints the count of folded lines, if any, and starts afresh.
     fn flush(&mut self) {
-        if let (Some(last), folded @ 1..) = (self.last, self.folded) {
-            kernel_log_fmt(format_args!(
-                "[CAP ] object repeated x{folded} holder={}\n",
-                last.holder.0
-            ));
+        if let (Some(last), 1..) = (self.last, self.folded) {
+            self.report(last.holder);
         }
         self.last = None;
         self.folded = 0;
+        self.report_at = SUBMIT_REPEATS_FIRST_REPORT;
     }
 
     /// `holder` is exiting: its folded lines are counted now, as no line of its follows.
@@ -1742,6 +1816,7 @@ fn log_grant(holder: HolderId, object_id: u64, rights: Rights) {
     };
     names.format_rights(rights);
     let rights_text = core::str::from_utf8(&names.bytes[..names.len]).unwrap_or("?");
+    flush_submit_lines();
     kernel_log_fmt(format_args!(
         "[CAP ] object grant holder={} object={} rights={}\n",
         holder.0, object_id, rights_text,
@@ -1821,10 +1896,13 @@ fn authorize_object_op(
     object_id: u64,
     op: u64,
     offset: u64,
+    lines: Lines,
 ) -> Result<(u64, u64, bool), CapabilityError> {
     let holder = current_holder().map_err(|_| CapabilityError::UnauthorizedHolder)?;
-    authorize_object_op_for(holder, raw_handle, object_id, op, offset, |_, _| Ok(()))
-        .map(|(reach, _)| reach)
+    authorize_object_op_for(holder, raw_handle, object_id, op, offset, lines, |_, _| {
+        Ok(())
+    })
+    .map(|(reach, _)| reach)
 }
 
 /// [`authorize_object_op`] for an explicit `holder` (#537), returning the capability record as
@@ -1837,6 +1915,7 @@ fn authorize_object_op_for(
     object_id: u64,
     op: u64,
     offset: u64,
+    lines: Lines,
     also: impl FnOnce(&CapabilityRecord, u64) -> Result<(), CapabilityError>,
 ) -> Result<((u64, u64, bool), CapabilityRecord), CapabilityError> {
     let required = object_op_rights(op).ok_or(CapabilityError::InvalidHandle)?;
@@ -1867,7 +1946,7 @@ fn authorize_object_op_for(
             return Err(error);
         }
     };
-    log_allowed(holder, object_id, op);
+    log_allowed(holder, object_id, op, lines);
     Ok(((epoch, directory, unledgered), record))
 }
 
@@ -2083,14 +2162,15 @@ fn handle_submit(frame: &mut SyscallContext) {
             return;
         }
     };
-    let (epoch, directory, _) = match authorize_object_op(raw_handle, object_id, op, 0) {
-        Ok(authorized) => authorized,
-        Err(error) => {
-            log_submit_deny(holder, object_id, op, error);
-            frame.rax = error.syscall_status();
-            return;
-        }
-    };
+    let (epoch, directory, _) =
+        match authorize_object_op(raw_handle, object_id, op, 0, Lines::Folded) {
+            Ok(authorized) => authorized,
+            Err(error) => {
+                log_submit_deny(holder, object_id, op, error);
+                frame.rax = error.syscall_status();
+                return;
+            }
+        };
     let mut payload = [0u8; OBJECT_MAX_PAYLOAD_BYTES];
     if len > 0 && copy_from_user(&mut payload[..len], frame.r8).is_err() {
         frame.rax = SYSCALL_EINVAL;
@@ -2152,15 +2232,20 @@ fn handle_submit_at(frame: &mut SyscallContext) {
     } else {
         None
     };
-    let (epoch, directory, unledgered) =
-        match authorize_object_op(raw_handle, submit.object_id, submit.op, submit.offset) {
-            Ok(authorized) => authorized,
-            Err(error) => {
-                log_submit_deny(holder, submit.object_id, submit.op, error);
-                frame.rax = error.syscall_status();
-                return;
-            }
-        };
+    let (epoch, directory, unledgered) = match authorize_object_op(
+        raw_handle,
+        submit.object_id,
+        submit.op,
+        submit.offset,
+        Lines::Folded,
+    ) {
+        Ok(authorized) => authorized,
+        Err(error) => {
+            log_submit_deny(holder, submit.object_id, submit.op, error);
+            frame.rax = error.syscall_status();
+            return;
+        }
+    };
     if submit.buffer != 0 {
         frame.rax = submit_staged(holder, &submit, epoch);
         if !clean_slate_native_abi::status::is_status(frame.rax) {
@@ -2341,7 +2426,7 @@ fn handle_pick(frame: &mut SyscallContext) {
         frame.rax = status;
     };
     let (epoch, directory, _) =
-        match authorize_object_op(raw_handle, submit.object_id, submit.op, 0) {
+        match authorize_object_op(raw_handle, submit.object_id, submit.op, 0, Lines::Every) {
             Ok(authorized) => authorized,
             Err(error) => {
                 log_deny(holder, submit.object_id, submit.op, error);
@@ -2455,7 +2540,7 @@ fn handle_hand_over(frame: &mut SyscallContext) {
     }
     let rights = mode_rights(mode);
     let (epoch, directory, unledgered) =
-        match authorize_object_op(raw_handle, submit.object_id, submit.op, 0) {
+        match authorize_object_op(raw_handle, submit.object_id, submit.op, 0, Lines::Every) {
             Ok(authorized) => authorized,
             Err(error) => {
                 log_deny(holder, submit.object_id, submit.op, error);
@@ -5107,7 +5192,8 @@ mod tests {
             (names, OBJECT_OP_LOOKUP, below, apps),
             (read, OBJECT_OP_OPEN_FOLDER, apps, home),
         ] {
-            let error = authorize_object_op(handle, object, op, 0).expect_err("refused");
+            let error =
+                authorize_object_op(handle, object, op, 0, Lines::Every).expect_err("refused");
             let event = super::super::audit::with_audit_log(|log| {
                 log.get(log.newest_sequence().expect("a record"))
                     .expect("newest record")
@@ -5455,6 +5541,67 @@ mod tests {
         assert_eq!(decoded(OBJECT_OP_WRITE_AT, 0, 4).payload_len(), 4);
     }
 
+    /// #665 review S2: a completion never polls as a submit-time status. A storage service
+    /// that completes a request with `EAGAIN` (the busy queue's), `EACCES`, `EINVAL` or any
+    /// other native status has it replaced by the store-error status: `SUBMIT`'s raw poll reads
+    /// `OBJECT_STATUS_STORE_ERROR`, a native request's (plain or staged) `EIO`. Without
+    /// `completion_status` the `SUBMIT` poll reads `EAGAIN`, "busy, nothing happened", for a
+    /// request the service carried out.
+    #[test]
+    fn a_completion_cannot_spoof_a_submit_time_status() {
+        use clean_slate_native_abi::status::{Status, STATUS_EAGAIN, STATUS_EIO};
+        let mut queue = ObjectRequestQueue::new();
+        let client = HolderId(3);
+        let mut spoofed: std::vec::Vec<u64> = Status::ALL.iter().map(|s| s.raw()).collect();
+        // `OBJECT_STATUS_PENDING` too: a raw poll would read it as "still pending".
+        spoofed.extend([
+            STATUS_EAGAIN,
+            SYSCALL_EACCES,
+            SYSCALL_EINVAL,
+            SYSCALL_ENOSPC,
+            OBJECT_STATUS_PENDING,
+            u64::MAX,
+        ]);
+        for status in spoofed {
+            let id = queue.submit(client, OBJECT_OP_READ, 7, 0, &[]).unwrap();
+            queue.service_next().unwrap();
+            queue.service_complete(id, status, &[]).unwrap();
+            assert_eq!(
+                queue.poll(client, id, &mut []),
+                Err(SyscallQueueError::CompletionStatus(
+                    OBJECT_STATUS_STORE_ERROR
+                )),
+                "SUBMIT {status:#x}"
+            );
+            let id = queue
+                .submit_native_at(client, OBJECT_OP_WRITE_AT, 7, 0, 0, b"x")
+                .unwrap();
+            queue.service_next().unwrap();
+            queue.service_complete(id, status, &[]).unwrap();
+            assert_eq!(
+                queue.poll(client, id, &mut []),
+                Err(SyscallQueueError::CompletionStatus(STATUS_EIO)),
+                "SUBMIT_AT {status:#x}"
+            );
+            let id = queue
+                .submit_staged(client, OBJECT_OP_READ_AT, 7, 0, 0, 16, buffer_id(9), 0)
+                .unwrap();
+            queue.service_next_staged().unwrap();
+            queue.service_complete_staged(id, status, 0).unwrap();
+            assert_eq!(
+                queue.poll(client, id, &mut []),
+                Err(SyscallQueueError::CompletionStatus(STATUS_EIO)),
+                "staged {status:#x}"
+            );
+        }
+        // The store's own statuses are untouched.
+        assert_eq!(
+            completion_status(OBJECT_STATUS_NOT_FOUND),
+            OBJECT_STATUS_NOT_FOUND
+        );
+        assert_eq!(completion_status(0), 0);
+    }
+
     #[test]
     fn queue_allows_read_write_when_authorized() {
         let mut table = CapabilityTable::<8>::new();
@@ -5539,11 +5686,12 @@ mod tests {
             "[CAP ] deny holder=5 object=7 op=write-at reason=missing-right\n",
             "one line for 64 refused submits"
         );
+        let allowed = |holder| log_allowed(HolderId(holder), 7, OBJECT_OP_WRITE_AT, Lines::Folded);
         for _ in 0..3 {
-            log_allowed(HolderId(5), 7, OBJECT_OP_WRITE_AT);
+            allowed(5);
         }
-        log_allowed(HolderId(6), 7, OBJECT_OP_READ_AT);
-        log_allowed(HolderId(5), 7, OBJECT_OP_WRITE_AT);
+        log_allowed(HolderId(6), 7, OBJECT_OP_READ_AT, Lines::Folded);
+        allowed(5);
         assert_eq!(
             crate::diagnostics::log::take_test_log(),
             "[CAP ] object repeated x63 holder=5\n\
@@ -5555,8 +5703,8 @@ mod tests {
         );
         // The outcome is part of the line: an allowed submit after a refused one prints.
         log_submit_deny(HolderId(5), 7, OBJECT_OP_WRITE_AT, denied);
-        log_allowed(HolderId(5), 7, OBJECT_OP_WRITE_AT);
-        log_allowed(HolderId(5), 7, OBJECT_OP_WRITE_AT);
+        allowed(5);
+        allowed(5);
         assert_eq!(crate::diagnostics::log::take_test_log().lines().count(), 2);
         // Another holder's exit leaves the count; the looping holder's prints it.
         reclaim_object_requests_for_holder(HolderId(6));
@@ -5567,7 +5715,7 @@ mod tests {
             "[CAP ] object repeated x1 holder=5\n"
         );
         // After the exit the same line is the first again.
-        log_allowed(HolderId(5), 7, OBJECT_OP_WRITE_AT);
+        allowed(5);
         assert_eq!(crate::diagnostics::log::take_test_log().lines().count(), 1);
         // The count's line fits a console message at its largest.
         let mut lines = SubmitLines::new();
@@ -5578,15 +5726,141 @@ mod tests {
             denied: None,
         };
         assert!(lines.print(line));
-        lines.folded = u32::MAX;
+        lines.report_at = u32::MAX;
+        lines.folded = u32::MAX - 1;
         assert!(!lines.print(line));
-        lines.flush();
         let count = crate::diagnostics::log::take_test_log();
         assert_eq!(
             count,
             format!("[CAP ] object repeated x{} holder={}\n", u32::MAX, u64::MAX)
         );
         assert!(count.len() <= 64, "{count:?}");
+    }
+
+    /// #665 review S1: a pick's and a hand-over's capability checks (`Lines::Every`) print
+    /// every time, folded or not around them, and any other `[CAP ]` line (here a deny that
+    /// is not a submit's, a grant, and the flush a revoke or a delegation makes) prints a
+    /// pending repeat count before itself and ends the fold. So an app repeating a hand-over
+    /// that passes the capability check and then fails shows every allowed line, and a client
+    /// looping one allowed submit across a revoke and a re-grant of the same object shows its
+    /// repeats before the revoke and its access after the re-grant, in that order.
+    #[test]
+    fn other_cap_lines_print_the_count_first_and_pick_lines_are_never_folded() {
+        crate::diagnostics::log::capture_test_log();
+        let allowed = "[CAP ] object allowed holder=5 object=7 op=write-at\n";
+        let denied = "[CAP ] deny holder=5 object=7 op=write-at reason=missing-right\n";
+        for _ in 0..3 {
+            log_allowed(HolderId(5), 7, OBJECT_OP_WRITE_AT, Lines::Every);
+            log_deny(
+                HolderId(5),
+                7,
+                OBJECT_OP_WRITE_AT,
+                CapabilityError::MissingRight,
+            );
+        }
+        assert_eq!(
+            crate::diagnostics::log::take_test_log(),
+            [allowed, denied, allowed, denied, allowed, denied].concat(),
+            "a repeated hand-over: every allowed line and every deny"
+        );
+
+        let submit = || log_allowed(HolderId(5), 7, OBJECT_OP_WRITE_AT, Lines::Folded);
+        for _ in 0..3 {
+            submit();
+        }
+        // The revoke's line (revocation.rs flushes before it).
+        flush_submit_lines();
+        submit();
+        log_grant(HolderId(5), 7, Rights::WRITE);
+        submit();
+        submit();
+        log_allowed(HolderId(5), 7, OBJECT_OP_WRITE_AT, Lines::Every);
+        submit();
+        assert_eq!(
+            crate::diagnostics::log::take_test_log(),
+            [
+                allowed,
+                "[CAP ] object repeated x2 holder=5\n",
+                allowed,
+                "[CAP ] object grant holder=5 object=7 rights=write\n",
+                allowed,
+                "[CAP ] object repeated x1 holder=5\n",
+                allowed,
+                allowed,
+            ]
+            .concat(),
+            "the count before the revoke; an access after it and after the grant each printed"
+        );
+    }
+
+    /// #665 review S1: every `[CAP ]` line of the object capability's family other than a
+    /// submit's own (the object, delegation, revocation and picker lines) flushes the submit
+    /// lines' count first. Read from the source, so a new line without the flush fails here.
+    #[test]
+    fn every_other_object_cap_line_flushes_the_submit_lines_first() {
+        let sources = [
+            ("object.rs", include_str!("object.rs")),
+            ("delegation.rs", include_str!("delegation.rs")),
+            ("revocation.rs", include_str!("revocation.rs")),
+            ("file_picker.rs", include_str!("../service/file_picker.rs")),
+        ];
+        let mut checked = 0;
+        for (name, source) in sources {
+            let code = source.split("\nmod tests {").next().unwrap();
+            let lines: std::vec::Vec<&str> = code.lines().collect();
+            for (at, line) in lines.iter().enumerate() {
+                let trimmed = line.trim_start();
+                if trimmed.starts_with("//") || !line.contains("\"[CAP ] ") {
+                    continue;
+                }
+                // The submit lines themselves, and the deny line's writer behind `log_deny`.
+                if line.contains("object allowed")
+                    || line.contains("object repeated")
+                    || line.contains("[CAP ] deny holder")
+                {
+                    continue;
+                }
+                let before = lines[at.saturating_sub(3)..at].join("\n");
+                assert!(
+                    before.contains("flush_submit_lines()"),
+                    "{name}:{}: {line}",
+                    at + 1
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked >= 12, "{checked}");
+    }
+
+    /// #665 review N6: a flood of one submit line is said while it goes on, at 64 repeats and
+    /// then at each doubling of the threshold, counting afresh, and the rest when it ends.
+    #[test]
+    fn a_long_flood_is_reported_while_it_goes_on() {
+        crate::diagnostics::log::capture_test_log();
+        for _ in 0..201 {
+            log_submit_deny(
+                HolderId(5),
+                7,
+                OBJECT_OP_WRITE_AT,
+                CapabilityError::MissingRight,
+            );
+        }
+        flush_submit_lines();
+        assert_eq!(
+            crate::diagnostics::log::take_test_log(),
+            "[CAP ] deny holder=5 object=7 op=write-at reason=missing-right\n\
+             [CAP ] object repeated x64 holder=5\n\
+             [CAP ] object repeated x128 holder=5\n\
+             [CAP ] object repeated x8 holder=5\n"
+        );
+        let mut lines = SubmitLines::new();
+        for _ in 0..40 {
+            lines.report_at = lines
+                .report_at
+                .saturating_mul(2)
+                .min(SUBMIT_REPEATS_MAX_REPORT);
+        }
+        assert_eq!(lines.report_at, SUBMIT_REPEATS_MAX_REPORT);
     }
 
     #[test]

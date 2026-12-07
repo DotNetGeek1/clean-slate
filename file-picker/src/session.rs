@@ -543,6 +543,11 @@ impl Session {
                             self.picker.refused(status);
                             Command::None
                         }
+                        Err(HostError::WouldBlock) => {
+                            self.picker
+                                .refused(clean_slate_native_abi::status::STATUS_EAGAIN);
+                            Command::None
+                        }
                         Err(error) => {
                             self.picker
                                 .refused(clean_slate_native_abi::status::STATUS_EIO);
@@ -594,6 +599,11 @@ impl Session {
                                 StartResult::Busy => "Documents is busy. Try again.",
                                 _ => "Documents could not be started with that file.",
                             });
+                            Command::None
+                        }
+                        // #665: the hand-over's request found no slot in the kernel's queue.
+                        Err(HostError::WouldBlock) => {
+                            self.picker.hand_refused("Storage is busy. Try again.");
                             Command::None
                         }
                         Err(error) => {

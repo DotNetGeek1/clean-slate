@@ -139,6 +139,7 @@ pub(super) fn submit_v2_for(submit: V2Submit, bytes: &[u8; V2_HEADER_BYTES]) -> 
         header.object_id,
         op,
         header.arg,
+        Lines::Folded,
         |record, epoch| {
             v2_boundary(&header, record, epoch).inspect_err(|error| {
                 super::super::audit::record_decision(
@@ -300,7 +301,7 @@ impl ObjectRequestQueue {
             })
             .ok_or(SyscallQueueError::InvalidRequest)?;
         slot.state = SlotState::Done;
-        slot.status = status;
+        slot.status = completion_status(status);
         slot.len = if status == 0 {
             usize::try_from(written).map_err(|_| SyscallQueueError::PayloadTooLarge)?
         } else {
@@ -1582,7 +1583,7 @@ mod tests {
     /// refusal writes no audit record and no console line. What each attempt writes is its
     /// capability check's, as for any submit: a use record the ring merges into the one it
     /// holds, and the allowed line, which #665 folds: the first is printed, the repeats are
-    /// counted, and the count is printed when the client exits.
+    /// counted, said at 64 while they go on, and the rest said when the client exits.
     #[test]
     fn a_flood_of_submits_at_the_cap_adds_no_record_or_line_of_its_own() {
         let mut frames = test_frames(64);
@@ -1594,7 +1595,7 @@ mod tests {
         let held = submit_through(home, root.encode(), 256, &header);
         assert!(!clean_slate_native_abi::status::is_status(held));
         let first = newest_sequence();
-        const FLOOD: usize = 64;
+        const FLOOD: usize = 100;
         for _ in 0..FLOOD {
             assert_eq!(
                 submit_through(home, root.encode(), 256, &header),
@@ -1605,16 +1606,20 @@ mod tests {
         let records = records_after(first);
         assert!(records.is_empty(), "{records:?}");
         let lines: std::vec::Vec<_> = log.lines().collect();
-        assert_eq!(lines.len(), 1, "{log}");
+        assert_eq!(lines.len(), 2, "{log}");
         assert!(
             lines[0].starts_with("[CAP ] object allowed holder=61 "),
             "{log}"
         );
+        assert_eq!(lines[1], "[CAP ] object repeated x64 holder=61", "{log}");
         assert_eq!(occupied(), 1);
         super::reclaim_object_requests_for_holder(HolderId(CLIENT));
         let log = crate::diagnostics::log::take_test_log();
         assert!(
-            log.starts_with(&format!("[CAP ] object repeated x{FLOOD} holder=61\n")),
+            log.starts_with(&format!(
+                "[CAP ] object repeated x{} holder=61\n",
+                FLOOD - 64
+            )),
             "{log}"
         );
         drop_requests();

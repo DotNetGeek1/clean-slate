@@ -25,7 +25,7 @@ use alloc::vec::Vec;
 use clean_slate_graphics::input::{KeyUsage, KEY_ENTER, KEY_ESCAPE};
 use clean_slate_graphics::protocol::picker::{PickMode, PickOutcome, PickedFile, PICKED_NAME_MAX};
 use clean_slate_native_abi::object::{validate_folder_name, FolderRecord};
-use clean_slate_native_abi::status::{STATUS_EEXIST, STATUS_ENOENT};
+use clean_slate_native_abi::status::{STATUS_EAGAIN, STATUS_EEXIST, STATUS_ENOENT};
 use clean_slate_ui::picker::{PickerKind, PickerRow, PickerTarget, PickerView, PICKER_ROWS};
 
 /// Backspace.
@@ -261,6 +261,8 @@ impl Picker {
         self.message = Some(match status {
             STATUS_EEXIST => "That name is taken. Choose another.",
             STATUS_ENOENT => "That file is gone. Choose another.",
+            // #665: the kernel's request queue had no slot for the pick; nothing was done.
+            STATUS_EAGAIN => "Storage is busy. Try again.",
             _ => "That file could not be handed over.",
         });
     }
@@ -792,6 +794,30 @@ mod tests {
         picker.arm();
         assert_eq!(picker.pick_name(), b"");
         assert_eq!(picker.folder(), HOME);
+    }
+
+    /// #665: a pick the kernel's busy queue refused says storage is busy, never that the file
+    /// could not be handed over, and the person may pick again.
+    #[test]
+    fn a_pick_the_busy_queue_refused_says_busy() {
+        use clean_slate_native_abi::status::STATUS_EAGAIN;
+        let mut picker = Picker::new(HOME);
+        picker.begin(PickMode::Open);
+        picker.arm();
+        picker.listed(&[record((1 << 63) + 10, b"notes.txt", false)]);
+        assert_eq!(picker.click(PickerTarget::Row(0)), Command::None);
+        let Command::Pick { .. } = picker.click(PickerTarget::Row(0)) else {
+            panic!("second click picks");
+        };
+        picker.refused(STATUS_EAGAIN);
+        let mut rows = [PickerRow {
+            name: "",
+            folder: false,
+        }; PICKER_ROWS];
+        let mut location = [0u8; 96];
+        let view = picker.view(&mut rows, &mut location);
+        assert_eq!(view.message, Some("Storage is busy. Try again."));
+        assert!(view.can_confirm, "the person may try again");
     }
 
     #[test]

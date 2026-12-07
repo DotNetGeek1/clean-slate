@@ -566,6 +566,7 @@ pub(crate) fn end(frame: &SyscallContext, holder: HolderId) -> Result<u64, PortE
 /// the counted controller and registry methods that tear a process down (#521, #576).
 pub(crate) fn on_server_exit(holder: HolderId, generation: u64) {
     if sessions().server_exited((holder, generation)).is_some() {
+        crate::capability::object::flush_submit_lines();
         crate::diagnostics::log::kernel_log_fmt(format_args!(
             "[CAP ] pick session ended server={}\n",
             holder.0
@@ -575,6 +576,7 @@ pub(crate) fn on_server_exit(holder: HolderId, generation: u64) {
 
 /// #638: the line for `count` refused pick submits of `holder` that were not printed.
 pub(crate) fn log_folded(holder: HolderId, count: u32) {
+    crate::capability::object::flush_submit_lines();
     crate::diagnostics::log::kernel_log_fmt(format_args!(
         "[CAP ] pick deny x{count} holder={}\n",
         holder.0
