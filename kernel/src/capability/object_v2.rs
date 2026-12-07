@@ -139,6 +139,7 @@ pub(super) fn submit_v2_for(submit: V2Submit, bytes: &[u8; V2_HEADER_BYTES]) -> 
         header.object_id,
         op,
         header.arg,
+        Lines::Folded,
         |record, epoch| {
             v2_boundary(&header, record, epoch).inspect_err(|error| {
                 super::super::audit::record_decision(
@@ -155,7 +156,7 @@ pub(super) fn submit_v2_for(submit: V2Submit, bytes: &[u8; V2_HEADER_BYTES]) -> 
     let ((epoch, directory, unledgered), record) = match authorized {
         Ok(authorized) => authorized,
         Err(error) => {
-            log_deny(holder, header.object_id, op, error);
+            log_submit_deny(holder, header.object_id, op, error);
             return error.syscall_status();
         }
     };
@@ -240,7 +241,7 @@ impl ObjectRequestQueue {
     ) -> Result<u64, SyscallQueueError> {
         let len = usize::try_from(header.copy_in_len())
             .map_err(|_| SyscallQueueError::PayloadTooLarge)?;
-        let index = self.admit(client, false)?;
+        let (index, audit) = self.admit(client, false)?;
         let request_id = self.alloc_request_id();
         let mut slot = ObjectRequestSlot::free();
         slot.state = SlotState::Pending;
@@ -252,6 +253,7 @@ impl ObjectRequestQueue {
         slot.len = len;
         slot.native_statuses = true;
         slot.staged = true;
+        slot.audit = audit;
         slot.buffer = Some((buffer, header.buffer_offset));
         slot.payload[..V2_HEADER_BYTES].copy_from_slice(&header.encode());
         slot.payload[V2_HEADER_BYTES..V2_HEADER_BYTES + V2_ATTESTATION_BYTES]
@@ -300,7 +302,7 @@ impl ObjectRequestQueue {
             })
             .ok_or(SyscallQueueError::InvalidRequest)?;
         slot.state = SlotState::Done;
-        slot.status = status;
+        slot.status = completion_status(status);
         slot.len = if status == 0 {
             usize::try_from(written).map_err(|_| SyscallQueueError::PayloadTooLarge)?
         } else {
@@ -1471,7 +1473,7 @@ mod tests {
                 0,
                 root.encode(),
             ),
-            SYSCALL_ENOSPC
+            STATUS_EAGAIN
         );
         for other in others.chain([HolderId(OTHER)]) {
             queue_mut().reclaim_for_holder_releasing(other, object_io::unpin);
@@ -1480,7 +1482,8 @@ mod tests {
         assert!(is_reclaimed(id));
     }
 
-    /// #649: with every client's slot held by other clients and the loader's slot free, a
+    /// #649: with every client's slot held by other clients and the loader's and the audit
+    /// service's slots free (#665: two client slots, by the owner's decision of 2026-12-07), a
     /// request through the client's buffer (v2, and v1 staged) is refused: no slot taken, the
     /// pin released once.
     #[test]
@@ -1495,8 +1498,8 @@ mod tests {
         }
         assert_eq!(
             occupied(),
-            OBJECT_REQUEST_SLOTS - 1,
-            "the loader's slot is free"
+            OBJECT_REQUEST_SLOTS - 2,
+            "the loader's and the audit service's slots are free"
         );
         assert_eq!(
             bind_and_queue(
@@ -1506,7 +1509,7 @@ mod tests {
                 0,
                 root.encode(),
             ),
-            SYSCALL_ENOSPC
+            STATUS_EAGAIN
         );
         let v1 = ObjectSubmitAt {
             op: OBJECT_OP_READ_AT,
@@ -1515,10 +1518,10 @@ mod tests {
             buffer: root.encode(),
             ..ObjectSubmitAt::default()
         };
-        assert_eq!(submit_staged(HolderId(CLIENT), &v1, 0), SYSCALL_ENOSPC);
+        assert_eq!(submit_staged(HolderId(CLIENT), &v1, 0), STATUS_EAGAIN);
         assert_eq!(
             occupied(),
-            OBJECT_REQUEST_SLOTS - 1,
+            OBJECT_REQUEST_SLOTS - 2,
             "the refusals take no slot"
         );
         for other in others {
@@ -1546,7 +1549,7 @@ mod tests {
                 0,
                 root.encode(),
             ),
-            SYSCALL_ENOSPC
+            STATUS_EAGAIN
         );
         // A v1 request through the buffer, the same.
         let v1 = ObjectSubmitAt {
@@ -1556,7 +1559,7 @@ mod tests {
             buffer: root.encode(),
             ..ObjectSubmitAt::default()
         };
-        assert_eq!(submit_staged(HolderId(CLIENT), &v1, 0), SYSCALL_ENOSPC);
+        assert_eq!(submit_staged(HolderId(CLIENT), &v1, 0), STATUS_EAGAIN);
         assert_eq!(occupied(), 1, "the refusals take no slot");
         release(id, &mut frames);
         assert!(is_reclaimed(id), "and leave no pin");
@@ -1581,7 +1584,8 @@ mod tests {
     /// #649: a client looping submits at its cap is refused as a full queue refuses it: the
     /// refusal writes no audit record and no console line. What each attempt writes is its
     /// capability check's, as for any submit: a use record the ring merges into the one it
-    /// holds, and the allowed line.
+    /// holds, and the allowed line, which #665 folds: the first is printed, the repeats are
+    /// counted, said at 64 while they go on, and the rest said when the client exits.
     #[test]
     fn a_flood_of_submits_at_the_cap_adds_no_record_or_line_of_its_own() {
         let mut frames = test_frames(64);
@@ -1589,33 +1593,54 @@ mod tests {
         let home = grant(CLIENT, ResourceRef::object(HOME), ALL);
         write_buffer(id, 0, b"note");
         let header = header_for(V2Op::Lookup);
+        crate::diagnostics::log::capture_test_log();
         let held = submit_through(home, root.encode(), 256, &header);
         assert!(!clean_slate_native_abi::status::is_status(held));
-        assert_eq!(
-            submit_through(home, root.encode(), 256, &header),
-            SYSCALL_ENOSPC
-        );
         let first = newest_sequence();
-        crate::diagnostics::log::capture_test_log();
-        const FLOOD: usize = 64;
+        const FLOOD: usize = 100;
         for _ in 0..FLOOD {
             assert_eq!(
                 submit_through(home, root.encode(), 256, &header),
-                SYSCALL_ENOSPC
+                STATUS_EAGAIN
             );
         }
         let log = crate::diagnostics::log::take_test_log();
         let records = records_after(first);
         assert!(records.is_empty(), "{records:?}");
-        let lines: std::vec::Vec<_> = log.lines().collect();
-        assert_eq!(lines.len(), FLOOD, "{log}");
-        assert!(
-            lines
-                .iter()
-                .all(|line| line.starts_with("[CAP ] object allowed holder=61 ")),
+        // #665: a `system-test-hooks` build also counts the busy refusals at powers of two.
+        let busy = log
+            .lines()
+            .filter(|line| line.starts_with("[CAP ] object busy reason=client n="))
+            .count();
+        assert_eq!(
+            busy,
+            if cfg!(feature = "system-test-hooks") {
+                7
+            } else {
+                0
+            },
             "{log}"
         );
+        let lines: std::vec::Vec<_> = log
+            .lines()
+            .filter(|line| !line.starts_with("[CAP ] object busy"))
+            .collect();
+        assert_eq!(lines.len(), 2, "{log}");
+        assert!(
+            lines[0].starts_with("[CAP ] object allowed holder=61 "),
+            "{log}"
+        );
+        assert_eq!(lines[1], "[CAP ] object repeated x64 holder=61", "{log}");
         assert_eq!(occupied(), 1);
+        super::reclaim_object_requests_for_holder(HolderId(CLIENT));
+        let log = crate::diagnostics::log::take_test_log();
+        assert!(
+            log.starts_with(&format!(
+                "[CAP ] object repeated x{} holder=61\n",
+                FLOOD - 64
+            )),
+            "{log}"
+        );
         drop_requests();
         release(id, &mut frames);
         assert!(is_reclaimed(id));

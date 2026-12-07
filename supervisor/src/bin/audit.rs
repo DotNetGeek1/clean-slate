@@ -39,7 +39,7 @@ use clean_slate_native_abi::RecvKind;
 use clean_slate_runtime::clock;
 use clean_slate_runtime::console::Console;
 use clean_slate_runtime::port::{now, Deadline, Server, WorkSet};
-use clean_slate_runtime::storage::{Directory, Folder, QueueAware};
+use clean_slate_runtime::storage::{Directory, Folder};
 use clean_slate_runtime::{process, Error, Kernel, Syscalls};
 use clean_slate_service_fixtures::audit_service::{
     AuditServiceBootstrap, AUDIT_DRAIN_PERIOD_NS, AUDIT_SERVICE_BOOTSTRAP_ADDRESS,
@@ -125,16 +125,12 @@ impl AuditSink for StoreSink {
     ) -> Result<(), Error> {
         let (reader, store) = (self.reader, self.store_id);
         let keep = |event: &[u8; AUDIT_EVENT_SIZE_BYTES]| worth_keeping(event, reader, store);
-        // #649: a request the kernel's queue had no room for fails `WouldBlock`. The store's
+        // #649/#665: a request the kernel's queue had no room for fails `WouldBlock` (`EAGAIN`
+        // at submit; never the store's own `ENOSPC`, which ends the service). The store's
         // header moves only once its commit is done, so the next drain appends the same
         // records again over whatever this one staged.
-        self.store.append(
-            &mut QueueAware(&mut Kernel),
-            batch,
-            keep,
-            self.boot_epoch_ns,
-            next_since,
-        )?;
+        self.store
+            .append(&mut Kernel, batch, keep, self.boot_epoch_ns, next_since)?;
         // #642: the kernel's allowed clears, which the drain prints no line for, once kept.
         let console = self.console;
         for event in batch.iter().filter(|event| keep(event)) {
@@ -153,12 +149,7 @@ impl AuditSink for StoreSink {
             .apply_kept(batch, index_keeps, self.boot_epoch_ns, boot);
         // #649: the batch is in the store now and must not be appended again; an index write
         // with no room in the queue keeps its changes for the next drain's write.
-        match ledger.after_drain(
-            &mut QueueAware(&mut Kernel),
-            self.index,
-            self.store.header(),
-            false,
-        ) {
+        match ledger.after_drain(&mut Kernel, self.index, self.store.header(), false) {
             Ok(_) | Err(Error::WouldBlock) => Ok(()),
             Err(error) => Err(error),
         }
@@ -575,6 +566,23 @@ fn report_damage(report: &OpenReport, emit: &mut impl FnMut(&str)) {
         emit_line(
             emit,
             format_args!("[ADT ] FAIL {name} damaged {what} at={at}; kept as audit.bad"),
+        );
+    }
+    // #665: not damage, but said: the last commit was interrupted and open finished it.
+    if let Some(records) = report.finished_commit {
+        emit_line(
+            emit,
+            format_args!("[ADT ] store finished an interrupted commit records={records}"),
+        );
+    }
+    // #665 review N1: the finish's length commit was refused; the next commit makes it durable.
+    if let Some(error) = report.finish_pending {
+        emit_line(
+            emit,
+            format_args!(
+                "[ADT ] store finish commit pending status={:#x}",
+                status(error)
+            ),
         );
     }
 }

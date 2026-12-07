@@ -53,6 +53,28 @@ const ELSEWHERE_SAVE: &str = "Opened from elsewhere: Save copy (Ctrl+Shift+S) ke
 /// The theme every part of the window paints with.
 pub const THEME: &Theme = &CLEAN_SLATE_DARK;
 
+/// #665: tries a stop's save of a dirty buffer makes while storage is busy
+/// ([`App::stop_waiting`]).
+pub const STOP_BUSY_TRIES: u32 = 5;
+
+/// `attempt`, made again after `wait` while it fails `Error::WouldBlock`, [`STOP_BUSY_TRIES`]
+/// times at most; any other result is returned at once.
+fn busy_retried<T>(
+    wait: &mut dyn FnMut(),
+    mut attempt: impl FnMut() -> Result<T, Error>,
+) -> Result<T, Error> {
+    let mut tries = 1;
+    loop {
+        match attempt() {
+            Err(Error::WouldBlock) if tries < STOP_BUSY_TRIES => {
+                tries += 1;
+                wait();
+            }
+            result => return result,
+        }
+    }
+}
+
 /// The editor's arena, on the heap.
 pub type Arena = Box<[u8]>;
 
@@ -697,10 +719,18 @@ impl App {
     /// from elsewhere goes to a new file in Documents ([`Self::recover_other`]), never over
     /// one that is there, and its line names no file.
     pub fn stop(&mut self, store: &mut dyn Store) -> usize {
+        self.stop_waiting(store, &mut || {})
+    }
+
+    /// [`Self::stop`], with a busy storage queue (#665: `Error::WouldBlock`, the kernel's
+    /// request queue had no slot and nothing was changed) given [`STOP_BUSY_TRIES`] tries in
+    /// all, `wait` called between them. Any other error is not retried. At most
+    /// `STOP_BUSY_TRIES - 1` waits, so a stop stays well inside its grace period.
+    pub fn stop_waiting(&mut self, store: &mut dyn Store, wait: &mut dyn FnMut()) -> usize {
         let mut saved = 0;
         if let Some(open) = self.open.filter(|open| open.elsewhere) {
             if self.editor.is_dirty() && open.read_only.is_none() {
-                match self.recover_other(open.name, store) {
+                match busy_retried(wait, || self.recover_other(open.name, store)) {
                     Ok(()) => {
                         saved += 1;
                         self.log(format!("[DOC ] saved-other bytes={}\n", self.editor.len()));
@@ -714,7 +744,8 @@ impl App {
         } else if let Some(open) = self.open {
             if self.editor.is_dirty() && open.read_only.is_none() {
                 let recovery = open.name.recovery();
-                match store.write(recovery.as_bytes(), self.editor.bytes()) {
+                let bytes = self.editor.bytes();
+                match busy_retried(wait, || store.write(recovery.as_bytes(), bytes)) {
                     Ok(()) => {
                         saved += 1;
                         self.log(format!(

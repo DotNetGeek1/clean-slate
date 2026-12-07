@@ -39,7 +39,7 @@ use clean_slate_documents::{DocStore, ExitReason, Outcome, Session};
 use clean_slate_native_abi::desktop::{DesktopLaunchPage, DESKTOP_LAUNCH_ADDRESS, NO_CONSOLE};
 use clean_slate_runtime::console::Console;
 use clean_slate_runtime::heap::{exit_out_of_memory, RuntimeHeap};
-use clean_slate_runtime::port::{Wait, WorkSet};
+use clean_slate_runtime::port::{Deadline, Wait, WorkSet};
 use clean_slate_runtime::storage::{self, Directory};
 use clean_slate_runtime::{process, Error, Kernel};
 use clean_slate_ui::editor::Limits;
@@ -47,6 +47,15 @@ use clean_slate_ui::editor::Limits;
 /// Work-set bits: the compositor connection, and the stop notice (#374).
 const COMPOSITOR_BIT: u32 = 0;
 const STOP_BIT: u32 = 1;
+/// A bit nothing is bound to: a stop's wait for a busy storage queue sleeps on it.
+const IDLE_BIT: u32 = 2;
+/// #665: how long a stop waits between tries of a save the busy storage queue refused.
+const STOP_BUSY_WAIT_NS: u64 = 50_000_000;
+// The waits take at most a tenth of the stop grace period init gives the app.
+const _: () = assert!(
+    (clean_slate_documents::app::STOP_BUSY_TRIES as u64 - 1) * STOP_BUSY_WAIT_NS
+        <= clean_slate_native_abi::service_stop::SERVICE_STOP_GRACE_NS / 10
+);
 
 #[global_allocator]
 static HEAP: RuntimeHeap = RuntimeHeap::new();
@@ -150,7 +159,15 @@ fn attached(
             Wait::FOREVER,
         ) {
             Ok(ready) if stop.asked(ready) => {
-                session.app_mut().stop(store);
+                // #665: a busy storage queue gets a few short waits before the text is given
+                // up on (`STOP_BUSY_TRIES`, `STOP_BUSY_WAIT_NS` apart: 200 ms at most).
+                let mut wait = || {
+                    if let Ok(now) = clean_slate_runtime::clock::monotonic(&mut Kernel) {
+                        let deadline = Deadline::after(now, STOP_BUSY_WAIT_NS);
+                        let _ = work.sleep_until(&mut Kernel, 1 << IDLE_BIT, deadline);
+                    }
+                };
+                session.app_mut().stop_waiting(store, &mut wait);
                 log.drain(session);
                 return End::Stopped;
             }

@@ -424,11 +424,17 @@ fn a_tmp_request_is_its_processes_own() {
         Err(clean_slate_linux_abi::ENOSPC)
     );
     assert_eq!(own_request(a, file, OBJECT_OP_READ, &[]), Ok(reading));
-    // A third process: its own request too (the queue's third client slot).
-    let third = own_request(c, file, OBJECT_OP_READ, &[]).expect("c's read");
-    assert!(third != reading && third != writing);
+    // A third process: #665 (the owner's decision of 2026-12-07) leaves the clients two slots,
+    // which `a` and `b` hold, so its request waits (refused, nothing taken) until `a` exits;
+    // then it is its own too.
+    assert_eq!(
+        own_request(c, file, OBJECT_OP_READ, &[]),
+        Err(clean_slate_linux_abi::ENOSPC)
+    );
     // `a` exits: its entry is stale, and `c`'s next request after its own reuses one.
     reclaim_object_requests_for_holder(HolderId(a));
+    let third = own_request(c, file, OBJECT_OP_READ, &[]).expect("c's read");
+    assert!(third != reading && third != writing);
     reclaim_object_requests_for_holder(HolderId(c));
     let again = own_request(c, file, OBJECT_OP_READ, &[]).expect("c again");
     assert!(again != third);

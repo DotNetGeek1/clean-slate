@@ -51,7 +51,9 @@
 /// length; a folder's record, or a requester that is no longer the instance that asked, stages
 /// nothing and returns `EINVAL` or `EACCES`. The submit is refused with `EACCES` from a caller
 /// that is not the live instance of a row holding `Grant::OpenWith`, and `EINVAL` for another
-/// op, a mode it does not know, or a row that takes no hand-over.
+/// op, a mode it does not know, or a row that takes no hand-over. It is refused with `EAGAIN`
+/// when the request queue has no slot for the caller (#665), as `OBJECT_SUBOP_SUBMIT` is:
+/// nothing is staged, and the same submit may be made again.
 pub const OBJECT_SUBOP_HAND_OVER: u64 = 10;
 
 /// Syscall 4 (`LIFECYCLE_CONTROL`) register that names the requester whose staged hand-over a

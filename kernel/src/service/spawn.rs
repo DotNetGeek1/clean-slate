@@ -1451,13 +1451,16 @@ impl crate::service::grants::BootstrapGrantAuthority for KernelBootstrapGrants {
     fn grant_audit_store(&mut self, pid: u64) -> Result<u64, &'static str> {
         use clean_slate_capability::{HolderId, Rights};
         use clean_slate_service_fixtures::audit_service::AUDIT_STORE_DIRECTORY_ID;
-        crate::capability::object::grant_object_capability(
+        let handle = crate::capability::object::grant_object_capability(
             HolderId(pid),
             AUDIT_STORE_DIRECTORY_ID,
             Rights::READ.union(Rights::WRITE).union(Rights::DIRECTORY),
         )
-        .map(|handle| handle.encode())
-        .map_err(|_| "audit store grant failed")
+        .map_err(|_| "audit store grant failed")?;
+        // #665: the holder of the audit store is the audit service: one object request slot
+        // is kept for it. No `DELEGATE` right, so no other process can come to hold it.
+        crate::capability::object::set_audit_service_holder(HolderId(pid));
+        Ok(handle.encode())
     }
 
     fn grant_console(&mut self, pid: u64) -> Result<u64, &'static str> {
@@ -2809,5 +2812,41 @@ mod tests {
             registration_preconditions_ok(1, 4, true, 8, 8),
             Err("supervised launch: process registry capacity exceeded")
         );
+    }
+}
+
+#[cfg(test)]
+mod audit_grant_tests {
+    /// #665: the kernel's audit store grant names its holder the audit service, whose requests
+    /// use the object queue slot kept for it, and its exit forgets it. The capability carries
+    /// no `DELEGATE` right, so no other process can come to hold it; and the kept slot follows
+    /// the process the kernel granted it to, not any capability.
+    #[cfg(not(any(
+        feature = "m1-self-test",
+        feature = "m2-double-fault-self-test",
+        feature = "m2-timer-self-test"
+    )))]
+    #[test]
+    fn the_audit_store_grant_names_the_audit_service_and_cannot_be_delegated() {
+        use crate::capability::object::{audit_service_holder, reclaim_object_requests_for_holder};
+        use crate::service::grants::BootstrapGrantAuthority;
+        use clean_slate_capability::{CapabilityHandle, HolderId, Rights};
+        let audit_service = HolderId(93);
+        let handle = super::KernelBootstrapGrants
+            .grant_audit_store(audit_service.0)
+            .unwrap();
+        assert_eq!(audit_service_holder(), Some(audit_service));
+        let handle = CapabilityHandle::decode(handle).unwrap();
+        let record =
+            crate::capability::with_capability_space(|table| table.record(handle)).unwrap();
+        assert!(!record.rights.contains(Rights::DELEGATE));
+        reclaim_object_requests_for_holder(HolderId(94));
+        assert_eq!(
+            audit_service_holder(),
+            Some(audit_service),
+            "another's exit"
+        );
+        reclaim_object_requests_for_holder(audit_service);
+        assert_eq!(audit_service_holder(), None);
     }
 }

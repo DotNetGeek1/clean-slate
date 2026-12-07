@@ -126,12 +126,35 @@ impl Source {
 
 /// The settings `store` holds; the defaults, and [`Source::Off`], without a readable store.
 pub fn load(store: Option<&mut dyn StateRead>) -> (Settings, Source) {
+    load_waiting(store, &mut || {})
+}
+
+/// #665: tries [`load_waiting`] makes while storage is busy.
+pub const LOAD_BUSY_TRIES: u32 = 5;
+
+/// [`load`], with a read that finds storage busy (`Error::WouldBlock`: the kernel's request
+/// queue had no slot, and nothing was read) made again after `wait`, [`LOAD_BUSY_TRIES`]
+/// times in all. Any other failure, or the last busy one, is [`Source::Off`] as before.
+pub fn load_waiting(
+    store: Option<&mut dyn StateRead>,
+    wait: &mut dyn FnMut(),
+) -> (Settings, Source) {
     let Some(store) = store else {
         return (Settings::DEFAULT, Source::Off);
     };
     // One byte more than a record holds, so a longer file is seen as too long.
     let mut bytes = [0u8; RECORD_MAX_BYTES + 1];
-    match store.read(&mut bytes) {
+    let mut tries = 1;
+    let read = loop {
+        match store.read(&mut bytes) {
+            Err(Error::WouldBlock) if tries < LOAD_BUSY_TRIES => {
+                tries += 1;
+                wait();
+            }
+            read => break read,
+        }
+    };
+    match read {
         Ok(0) => (Settings::DEFAULT, Source::None),
         Ok(read) => {
             let decoded = Settings::decode(&bytes[..read.min(bytes.len())]);

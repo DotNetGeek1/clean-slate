@@ -45,7 +45,9 @@ pub const PICK_MODE_SAVE: u64 = 2;
 /// or a session that ended. `EACCES` from a caller that is not the open session's picker, a
 /// second submit in one session, or a serial that is not the open session's (a pick of an
 /// earlier session, which uses none of the open session's tries); `EINVAL` for an op that does
-/// not match the session's mode, for a malformed serial, or for a nonzero `r9`.
+/// not match the session's mode, for a malformed serial, or for a nonzero `r9`. `EAGAIN` when
+/// the request queue has no slot for the caller (#665), as `OBJECT_SUBOP_SUBMIT` is: no slot
+/// taken, and the session is left open for another try, as for any refused pick submit.
 pub const OBJECT_SUBOP_PICK: u64 = 8;
 
 /// Syscall 10 (`SYSCALL_NR_CAP_DELEGATE`) subop that lists the caller's own capabilities (the

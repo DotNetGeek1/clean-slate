@@ -508,6 +508,46 @@ fn a_stop_notice_saves_a_dirty_buffer_to_a_recovery_name() {
     );
 }
 
+/// #665: a stop's save that finds storage busy (`WouldBlock`: the kernel's request queue had
+/// no slot) waits and tries again, `STOP_BUSY_TRIES` times in all; a real refusal is not
+/// retried. Before #665 the first busy refusal lost the text.
+#[test]
+fn a_stop_retries_a_busy_save_a_bounded_number_of_times() {
+    use crate::app::STOP_BUSY_TRIES;
+    // Busy for the first three tries: saved at the fourth, after three waits.
+    let (mut app, mut store) = dirty_notes();
+    for _ in 0..3 {
+        store.fail_next(Op::Write, Error::WouldBlock);
+    }
+    let mut waits = 0;
+    assert_eq!(app.stop_waiting(&mut store, &mut || waits += 1), 1);
+    assert_eq!(waits, 3);
+    assert_eq!(store.get("notes.unsaved"), Some(&b"n+"[..]));
+    assert_eq!(lines(&mut app).last().unwrap(), "[DOC ] stop saved=1\n");
+
+    // Busy every time: given up after the last try, with one wait fewer than tries.
+    let (mut app, mut store) = dirty_notes();
+    for _ in 0..STOP_BUSY_TRIES + 2 {
+        store.fail_next(Op::Write, Error::WouldBlock);
+    }
+    let mut waits = 0;
+    assert_eq!(app.stop_waiting(&mut store, &mut || waits += 1), 0);
+    assert_eq!(waits, STOP_BUSY_TRIES - 1);
+    assert_eq!(store.get("notes.unsaved"), None);
+    let out = lines(&mut app);
+    assert!(
+        out[0].starts_with("[DOC ] error op=recover status="),
+        "{out:?}"
+    );
+
+    // Out of space is not busy: no wait, no second try.
+    let (mut app, mut store) = dirty_notes();
+    store.fail_next(Op::Write, Error::Failed(STATUS_ENOSPC));
+    let mut waits = 0;
+    assert_eq!(app.stop_waiting(&mut store, &mut || waits += 1), 0);
+    assert_eq!(waits, 0);
+}
+
 #[test]
 fn recovery_names_fit_the_table() {
     assert_eq!(name("notes").recovery(), name("notes.unsaved"));
