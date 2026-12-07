@@ -8,7 +8,7 @@
 #![no_std]
 #![no_main]
 
-use clean_slate_hostile::{usage_line, Attempt, Hostile, Say, USAGE_EXIT_CODE};
+use clean_slate_hostile::{usage_line, Attempt, Hostile, Say, READ_MARKER, USAGE_EXIT_CODE};
 use clean_slate_native_abi::spawn::{ProgramLaunchPage, SpawnGrants};
 use clean_slate_runtime::console::{Console, ConsoleStream};
 use clean_slate_runtime::port::Deadline;
@@ -51,11 +51,14 @@ impl Hostile for Real {
         // SAFETY: deliberately not sound to rely on. This reads an address the process does
         // not map (or may not touch from ring 3); the kernel is expected to end the process
         // with a page fault. The `asm!` keeps the read out of the compiler's reach, so it is
-        // made exactly once and nothing is assumed about the address.
+        // made exactly once and nothing is assumed about the address. The address is in r13
+        // and READ_MARKER in r14, so the kernel's register dump of the fault can be checked
+        // (#584).
         unsafe {
             core::arch::asm!(
-                "mov {value}, qword ptr [{address}]",
-                address = in(reg) address,
+                "mov {value}, qword ptr [r13]",
+                in("r13") address,
+                in("r14") READ_MARKER,
                 value = lateout(reg) value,
                 options(nostack, readonly),
             );
