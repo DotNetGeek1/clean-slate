@@ -13,12 +13,13 @@ use clean_slate_native_abi::apps;
 use clean_slate_native_abi::directory;
 use clean_slate_native_abi::handover::OBJECT_SUBOP_HAND_OVER;
 use clean_slate_native_abi::object::{
+    access_file_name, file_name_words, FileNameWords, FILE_ACCESS_PHASE_NAME,
+    FILE_ACCESS_PHASE_REPEATS_LOST, OBJECT_SUBOP_REPORT_REPEATS_LOST,
+};
+use clean_slate_native_abi::object::{
     folder_op_writes, is_folder_op, FileAccess, FolderRecord, FOLDER_RECORD_BYTES,
     OBJECT_OP_CREATE_FILE, OBJECT_OP_CREATE_FOLDER, OBJECT_OP_LIST, OBJECT_OP_LOOKUP,
     OBJECT_OP_OPEN_FOLDER, OBJECT_OP_REMOVE, OBJECT_OP_RENAME,
-};
-use clean_slate_native_abi::object::{
-    FILE_ACCESS_PHASE_REPEATS_LOST, OBJECT_SUBOP_REPORT_REPEATS_LOST,
 };
 use clean_slate_native_abi::picker::{OBJECT_SUBOP_PICK, PICK_MODE_OPEN, PICK_MODE_SAVE};
 use clean_slate_native_abi::status::STATUS_ETIMEDOUT;
@@ -540,6 +541,26 @@ impl ObjectRequestQueue {
         (directory::is_folder_directory(slot.directory)
             && folder_access_fits(slot.op, slot.object_id, slot.directory, object, mode))
         .then_some(facts)
+    }
+
+    /// #625: the name records that go with a `mode` access the in-service request
+    /// `request_id` makes, when the request itself gave or held the file's name and came
+    /// through the Documents or apps folder's own capability
+    /// ([`clean_slate_native_abi::object::access_file_name`]): the name from the payload the
+    /// client submitted, never one the storage service supplies. `None` for anything else, a
+    /// staged request (whose bytes are no name) included. Called once
+    /// [`Self::access_facts`] has accepted the access.
+    pub fn access_name_words(&self, request_id: u64, mode: FileAccess) -> Option<FileNameWords> {
+        let slot = self
+            .slots
+            .iter()
+            .find(|slot| slot.request_id == request_id && slot.state == SlotState::InService)?;
+        if slot.staged || slot.unledgered {
+            return None;
+        }
+        let payload = slot.payload.get(..slot.len)?;
+        let name = access_file_name(slot.op, slot.directory, payload, mode)?;
+        Some(file_name_words(name))
     }
 
     /// #623: whether the storage service may report lost repeats with the in-service request
@@ -2866,8 +2887,45 @@ fn handle_record_access(frame: &mut SyscallContext) {
         return;
     };
     let count = u32::try_from(frame.r9.max(1)).unwrap_or(u32::MAX);
-    super::audit::record(file_access_event(facts, object, mode, count));
+    let names = queue_mut().access_name_words(request_id, mode);
+    let kept = super::audit::record_kept(file_access_event(facts, object, mode, count));
+    // #625: the file's name, right after the access record it goes with, when the ring kept
+    // that record (a name record after a lost one would name nothing a reader can tell).
+    if let (true, Some(words)) = (kept, names) {
+        let (events, count) = file_name_events(facts, &words);
+        for event in &events[..count] {
+            super::audit::record(*event);
+        }
+    }
     frame.rax = 0;
+}
+
+/// #625: the name records of a file access: access records of class `PersistentObject`
+/// charged to the client, with its app and phase `FILE_ACCESS_PHASE_NAME`, each carrying a
+/// chunk of the name `words` encodes. They name no file and no directory: a reader takes them
+/// as the name of the file the access record right before them names.
+fn file_name_events(
+    facts: AccessFacts,
+    words: &FileNameWords,
+) -> (
+    [AuditEvent; clean_slate_native_abi::object::FILE_NAME_MAX_RECORDS],
+    usize,
+) {
+    let (words, count) = words;
+    let events = words.map(|(resource, detail, chunk)| {
+        AccessRecord::new(
+            facts.client,
+            facts.app,
+            ResourceClass::PersistentObject,
+            resource,
+            Rights::WRITE,
+            FILE_ACCESS_PHASE_NAME,
+        )
+        .with_detail(detail)
+        .with_count(chunk)
+        .into_event()
+    });
+    (events, *count)
 }
 
 /// `OBJECT_SUBOP_REPORT_REPEATS_LOST` (#623): the storage service reports repeat accesses its
@@ -5185,6 +5243,170 @@ mod tests {
             queue.access_facts(create, 0x004E_0101, FileAccess::Create),
             None
         );
+    }
+
+    /// #625: the names that go with a file access: from the request the client submitted, for
+    /// a create, a removal and a rename (the renamed file's new name, the replaced file's old
+    /// one), through the Documents or apps folder's own capability only. Home's capability,
+    /// another folder's, a names-only use, another mode or a staged request gets none.
+    #[test]
+    fn file_names_come_from_the_request_through_an_own_folder_only() {
+        let docs = directory::DOCUMENTS_DIRECTORY_ID;
+        let named = |queue: &ObjectRequestQueue, id, mode| {
+            queue.access_name_words(id, mode).map(|(words, count)| {
+                let mut name = std::vec::Vec::new();
+                for (resource, detail, chunk) in &words[..count] {
+                    let chunk = clean_slate_native_abi::object::FileNameChunk::decode(
+                        *resource, *detail, *chunk,
+                    )
+                    .expect("a name record");
+                    name.extend_from_slice(chunk.name_bytes());
+                }
+                name
+            })
+        };
+        let (rename, len) =
+            clean_slate_native_abi::object::encode_rename(b".documents-saving", b"Untitled")
+                .unwrap();
+        let mut queue = ObjectRequestQueue::new();
+        let create = queue
+            .submit_native_at(HolderId(3), OBJECT_OP_CREATE_FILE, docs, 0, 0, b"Untitled")
+            .unwrap();
+        queue.set_origin(create, 0x5305, docs);
+        let renamed = queue
+            .submit_native_at(HolderId(4), OBJECT_OP_RENAME, docs, 0, docs, &rename[..len])
+            .unwrap();
+        queue.set_origin(renamed, 0x5305, docs);
+        let removed = queue
+            .submit_native_at(
+                HolderId(5),
+                OBJECT_OP_REMOVE,
+                apps::APPS_DIRECTORY_ID,
+                0,
+                0,
+                b"greeter.app",
+            )
+            .unwrap();
+        queue.set_origin(removed, 0x5401, apps::APPS_DIRECTORY_ID);
+        // Not in service yet: nothing.
+        assert_eq!(named(&queue, create, FileAccess::Create), None);
+        for _ in 0..3 {
+            queue.service_next().unwrap();
+        }
+        assert_eq!(
+            named(&queue, create, FileAccess::Create).as_deref(),
+            Some(&b"Untitled"[..])
+        );
+        for mode in [FileAccess::Rename, FileAccess::Delete] {
+            assert_eq!(
+                named(&queue, renamed, mode).as_deref(),
+                Some(&b"Untitled"[..])
+            );
+        }
+        assert_eq!(
+            named(&queue, removed, FileAccess::Delete).as_deref(),
+            Some(&b"greeter.app"[..])
+        );
+        for (id, mode) in [
+            (create, FileAccess::Read),
+            (create, FileAccess::Write),
+            (renamed, FileAccess::Create),
+            (removed, FileAccess::Rename),
+        ] {
+            assert_eq!(named(&queue, id, mode), None, "{mode:?}");
+        }
+
+        // Home's capability, another folder's, a names-only lookup, a staged write: none.
+        let mut queue = ObjectRequestQueue::new();
+        let in_home = queue
+            .submit_native_at(
+                HolderId(3),
+                OBJECT_OP_CREATE_FILE,
+                directory::HOME_DIRECTORY_ID,
+                0,
+                0,
+                b"secret",
+            )
+            .unwrap();
+        queue.set_origin(in_home, 0x5400, directory::HOME_DIRECTORY_ID);
+        let in_probe = queue
+            .submit_native_at(HolderId(4), OBJECT_OP_CREATE_FILE, PROBE_FOLDER, 0, 0, b"x")
+            .unwrap();
+        queue.set_origin(in_probe, 0x21, PROBE_FOLDER);
+        let lookup = queue
+            .submit_native_at(HolderId(5), OBJECT_OP_LOOKUP, docs, 0, 0, b"Untitled")
+            .unwrap();
+        queue.set_origin(lookup, 0x2000, docs);
+        queue.set_unledgered(lookup);
+        for _ in 0..3 {
+            queue.service_next().unwrap();
+        }
+        assert_eq!(named(&queue, in_home, FileAccess::Create), None);
+        assert_eq!(named(&queue, in_probe, FileAccess::Create), None);
+        assert_eq!(named(&queue, lookup, FileAccess::Read), None);
+        let mut queue = ObjectRequestQueue::new();
+        let staged = queue
+            .submit_staged(
+                HolderId(3),
+                OBJECT_OP_WRITE_AT,
+                FOLDER_A,
+                0,
+                0,
+                5,
+                buffer_id(1),
+                0,
+            )
+            .unwrap();
+        queue.set_origin(staged, 0x5305, docs);
+        queue.service_next().unwrap();
+        assert_eq!(named(&queue, staged, FileAccess::Write), None);
+    }
+
+    /// #625: the name records are access records charged to the client, with its app, in the
+    /// name phase, naming no file and no directory; in the ring they follow their access record
+    /// with no record between, in the ledger lane, and none is merged into another.
+    #[test]
+    fn name_records_follow_their_access_record_in_the_ledger_lane() {
+        let facts = AccessFacts {
+            client: HolderId(12),
+            app: 0x5305,
+            directory: directory::DOCUMENTS_DIRECTORY_ID,
+        };
+        let file = directory::FOLDER_ID_BASE + 11;
+        let mut log = clean_slate_capability::BoundedAuditLog::<256>::new();
+        for _ in 0..2 {
+            log.record_event(file_access_event(facts, file, FileAccess::Create, 1));
+            let words = file_name_words(b".documents-saving");
+            let (events, count) = file_name_events(facts, &words);
+            assert_eq!(count, 2);
+            for event in &events[..count] {
+                assert!(event.is_ledger_record());
+                let access = AccessRecord::from_event(event).unwrap();
+                assert_eq!(
+                    (access.actor, access.app, access.class, access.phase),
+                    (
+                        facts.client,
+                        facts.app,
+                        ResourceClass::PersistentObject,
+                        FILE_ACCESS_PHASE_NAME
+                    )
+                );
+                log.record_event(*event);
+            }
+        }
+        let held = held_records(&log);
+        assert_eq!(
+            held.len(),
+            6,
+            "nothing merged: two accesses, two names each"
+        );
+        for (index, event) in held.iter().enumerate() {
+            assert_eq!(event.sequence, held[0].sequence + index as u64);
+            let phase = AccessRecord::from_event(event).unwrap().phase;
+            let head = index % 3 == 0;
+            assert_eq!(phase == FILE_ACCESS_PHASE_NAME, !head);
+        }
+        assert_eq!(log.ledger_held_by(facts.client), 6);
     }
 
     fn buffer_id(slot: u16) -> SharedBufferId {

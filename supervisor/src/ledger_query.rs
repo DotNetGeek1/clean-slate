@@ -1248,6 +1248,368 @@ mod tests {
         .union(clean_slate_capability::Rights::LEDGER_CLEAR)
         .bits();
 
+    /// #625: the records the kernel writes for a file access by `actor` of app `app` through
+    /// `directory`, from `sequence` on: the access record, then the name records of `name`
+    /// (none for an empty one).
+    fn named_access(
+        sequence: u64,
+        actor: u64,
+        app: u64,
+        object: u64,
+        mode: FileAccess,
+        directory: u64,
+        name: &[u8],
+    ) -> Vec<[u8; clean_slate_capability::AUDIT_EVENT_SIZE_BYTES]> {
+        use clean_slate_capability::{AccessRecord, HolderId, ResourceClass, Rights};
+        use clean_slate_native_abi::object::{file_name_words, FILE_ACCESS_PHASE_NAME};
+        let record = |resource: u64, phase: u8, detail: u64, count: u32, at: u64| {
+            let mut event = AccessRecord::new(
+                HolderId(actor),
+                app,
+                ResourceClass::PersistentObject,
+                resource,
+                Rights::WRITE,
+                phase,
+            )
+            .with_detail(detail)
+            .with_count(count)
+            .into_event();
+            event.sequence = at;
+            event.timestamp_ns = sequence;
+            crate::ledger::tests::bytes_of(&event)
+        };
+        let mut out = vec![record(object, mode.as_u8(), directory, 1, sequence)];
+        let (words, count) = file_name_words(name);
+        for (index, (resource, detail, chunk)) in words[..count].iter().enumerate() {
+            out.push(record(
+                *resource,
+                FILE_ACCESS_PHASE_NAME,
+                *detail,
+                *chunk,
+                sequence + 1 + index as u64,
+            ));
+        }
+        out
+    }
+
+    /// Lists home (holding only the Documents folder) and Documents (holding `documents`).
+    fn documents_list(
+        documents: &[FolderRecord],
+        id: u64,
+        visit: &mut dyn FnMut(&FolderRecord) -> bool,
+    ) -> bool {
+        use clean_slate_native_abi::directory::FOLDER_ID_BASE;
+        use clean_slate_native_abi::object::FolderEntryKind;
+        const DOCS: u64 = FOLDER_ID_BASE + 2;
+        let home = [FolderRecord::new(
+            DOCS,
+            1,
+            4,
+            FolderEntryKind::Folder,
+            b"Documents",
+        )];
+        let children = match id {
+            HOME_DIRECTORY_ID => &home[..],
+            DOCUMENTS_DIRECTORY_ID | DOCS => documents,
+            _ => &[],
+        };
+        for child in children {
+            if !visit(child) {
+                break;
+            }
+        }
+        true
+    }
+
+    /// A file row as the shells print it, and its flags.
+    fn file_text(rows: &[LedgerRow], object: u64) -> (String, u8) {
+        let row = rows
+            .iter()
+            .find_map(|row| match row {
+                LedgerRow::File(row) if row.object == object => Some(*row),
+                _ => None,
+            })
+            .expect("a row");
+        let mut out = String::new();
+        clean_slate_runtime::ledger::write_file_name(&row, &mut out).unwrap();
+        (out, row.name_flags)
+    }
+
+    /// #625, the issue's title: Documents makes `Untitled`, then saves at once (a new file
+    /// made, renamed over `Untitled`, the old object deleted), all before the audit service's
+    /// next drain and so before any walk of Documents. The old file still shows by the name it
+    /// had, from the names the kernel wrote with the records; the new one by its current name.
+    /// Before #625 the old file was its id. No walk is needed and none has run.
+    #[test]
+    fn a_file_made_and_replaced_before_any_walk_still_shows_by_name() {
+        use clean_slate_native_abi::directory::FOLDER_ID_BASE;
+        use clean_slate_native_abi::ledger::{LEDGER_FLAG_DOCUMENTS, LEDGER_FLAG_GONE};
+        use clean_slate_native_abi::object::FolderEntryKind;
+        const DOCUMENTS_APP: u64 = 0x5305;
+        const UNTITLED: u64 = FOLDER_ID_BASE + 11;
+        const SAVED: u64 = FOLDER_ID_BASE + 12;
+        let docs = DOCUMENTS_DIRECTORY_ID;
+        let mut index = LedgerIndex::new();
+        let mut sequence = 100;
+        for (object, mode, name) in [
+            (UNTITLED, FileAccess::Create, &b"Untitled"[..]),
+            (SAVED, FileAccess::Create, &b".documents-saving"[..]),
+            (SAVED, FileAccess::Write, &[][..]),
+            (SAVED, FileAccess::Rename, &b"Untitled"[..]),
+            (UNTITLED, FileAccess::Delete, &b"Untitled"[..]),
+        ] {
+            let records = named_access(sequence, 12, DOCUMENTS_APP, object, mode, docs, name);
+            sequence += records.len() as u64;
+            for record in &records {
+                index.apply(record, 0, 1);
+            }
+        }
+        // The store now: the saved file under `Untitled`; the first file gone.
+        let documents = vec![FolderRecord::new(
+            SAVED,
+            1,
+            4,
+            FolderEntryKind::File,
+            b"Untitled",
+        )];
+        let list = |id: u64, visit: &mut dyn FnMut(&FolderRecord) -> bool| {
+            documents_list(&documents, id, visit)
+        };
+        let rows = ask(
+            Some(&index),
+            LedgerRequest::new(LedgerQuery::Files, DOCUMENTS_APP),
+            &mut FolderNames::new(list),
+        );
+        assert_eq!(
+            file_text(&rows, UNTITLED),
+            (
+                String::from("Documents/Untitled (gone)"),
+                LEDGER_FLAG_GONE | LEDGER_FLAG_DOCUMENTS
+            )
+        );
+        assert_eq!(file_text(&rows, SAVED).0, "Documents/Untitled");
+        // The name changed a slot: it goes to `ledger.idx` with the next write.
+        assert_ne!(index.take_dirty(), 0);
+    }
+
+    /// #625: the race between the event and a walk. Documents makes `draft`; before any walk
+    /// the file is deleted and another file made under the same name. The walk that follows
+    /// finds only the new file: the old one keeps `draft`, the name it had (its own create's),
+    /// and never takes anything from the new one, whose own records and the walk name it. A
+    /// walk that runs before the new file's records are read names nothing of it, and a later
+    /// record of the old file's name does not move to the new one.
+    #[test]
+    fn a_replace_between_the_event_and_the_walk_never_lends_a_name() {
+        use clean_slate_native_abi::directory::FOLDER_ID_BASE;
+        use clean_slate_native_abi::object::FolderEntryKind;
+        const DOCUMENTS_APP: u64 = 0x5305;
+        const OLD: u64 = FOLDER_ID_BASE + 21;
+        const NEW: u64 = FOLDER_ID_BASE + 22;
+        let docs = DOCUMENTS_DIRECTORY_ID;
+        let mut index = LedgerIndex::new();
+        for record in named_access(
+            10,
+            12,
+            DOCUMENTS_APP,
+            OLD,
+            FileAccess::Create,
+            docs,
+            b"draft",
+        ) {
+            index.apply(&record, 0, 1);
+        }
+        // The store: `draft` is now the new file; the old one was removed.
+        let documents = vec![FolderRecord::new(
+            NEW,
+            1,
+            4,
+            FolderEntryKind::File,
+            b"draft",
+        )];
+        let list = |id: u64, visit: &mut dyn FnMut(&FolderRecord) -> bool| {
+            documents_list(&documents, id, visit)
+        };
+        // The walk runs before the removal's and the new file's records are read.
+        assert_eq!(index.learn_names(&mut FolderNames::new(list)), 0);
+        let entry = |index: &LedgerIndex, object| {
+            index
+                .app(DOCUMENTS_APP)
+                .unwrap()
+                .files()
+                .iter()
+                .find(|file| file.object == object)
+                .copied()
+        };
+        let old = entry(&index, OLD).unwrap();
+        assert_eq!(old.known.name(), b"draft");
+        assert!(old.known.gone, "the walk listed Documents without it");
+        assert_eq!(entry(&index, NEW), None, "no record of it yet");
+        for record in [
+            named_access(
+                12,
+                12,
+                DOCUMENTS_APP,
+                OLD,
+                FileAccess::Delete,
+                docs,
+                b"draft",
+            ),
+            named_access(
+                14,
+                12,
+                DOCUMENTS_APP,
+                NEW,
+                FileAccess::Create,
+                docs,
+                b"draft",
+            ),
+        ]
+        .concat()
+        {
+            index.apply(&record, 0, 1);
+        }
+        index.learn_names(&mut FolderNames::new(list));
+        let rows = ask(
+            Some(&index),
+            LedgerRequest::new(LedgerQuery::Files, DOCUMENTS_APP),
+            &mut FolderNames::new(list),
+        );
+        assert_eq!(file_text(&rows, OLD).0, "Documents/draft (gone)");
+        assert_eq!(file_text(&rows, NEW).0, "Documents/draft");
+        assert_eq!(entry(&index, NEW).unwrap().known.name(), b"draft");
+        assert_eq!(entry(&index, OLD).unwrap().known.name(), b"draft");
+    }
+
+    /// #625: a name record is taken only right after its own access record: through an app's
+    /// own folder, for a create, rename or delete, from the same client and app, in sequence,
+    /// whole. Anything else names nothing, and the file is shown by its id once gone.
+    #[test]
+    fn a_name_record_out_of_place_names_nothing() {
+        use clean_slate_native_abi::directory::FOLDER_ID_BASE;
+        const DOCUMENTS_APP: u64 = 0x5305;
+        let docs = DOCUMENTS_DIRECTORY_ID;
+        let gone_name = |records: Vec<[u8; clean_slate_capability::AUDIT_EVENT_SIZE_BYTES]>,
+                         object: u64| {
+            let mut index = LedgerIndex::new();
+            for record in &records {
+                index.apply(record, 0, 1);
+            }
+            let rows = ask(
+                Some(&index),
+                LedgerRequest::new(LedgerQuery::Files, DOCUMENTS_APP),
+                &mut FolderNames::new(|_, _: &mut dyn FnMut(&FolderRecord) -> bool| true),
+            );
+            file_text(&rows, object).0
+        };
+        let file = FOLDER_ID_BASE + 31;
+        let by_id = format!("{file:#x} (gone)");
+        let named = |mode, directory, name: &[u8]| {
+            named_access(10, 12, DOCUMENTS_APP, file, mode, directory, name)
+        };
+        // As written: named.
+        assert_eq!(
+            gone_name(named(FileAccess::Create, docs, b"Untitled"), file),
+            "Documents/Untitled (gone)"
+        );
+        // Through home's capability, or for a read or a write: no name is taken.
+        for (mode, directory) in [
+            (FileAccess::Create, HOME_DIRECTORY_ID),
+            (FileAccess::Read, docs),
+            (FileAccess::Write, docs),
+        ] {
+            assert_eq!(gone_name(named(mode, directory, b"secret"), file), by_id);
+        }
+        // Another record between (here another app's access), out of sequence, another
+        // client, or another app.
+        let mut between = named(FileAccess::Create, docs, b"Untitled");
+        between.insert(
+            1,
+            named_access(
+                11,
+                13,
+                0x5400,
+                FOLDER_ID_BASE + 40,
+                FileAccess::Read,
+                docs,
+                b"",
+            )[0],
+        );
+        assert_eq!(gone_name(between, file), by_id);
+        let mut gap = named(FileAccess::Create, docs, b"Untitled");
+        gap[1][..8].copy_from_slice(&12u64.to_le_bytes());
+        assert_eq!(gone_name(gap, file), by_id);
+        for other in [
+            named_access(
+                10,
+                13,
+                DOCUMENTS_APP,
+                file,
+                FileAccess::Create,
+                docs,
+                b"Untitled",
+            ),
+            named_access(10, 12, 0x5400, file, FileAccess::Create, docs, b"Untitled"),
+        ] {
+            let mut records = named(FileAccess::Create, docs, &[]);
+            records.push(other[1]);
+            assert_eq!(gone_name(records, file), by_id);
+        }
+        // A two-record name whose second record never came (the ring lost it), then the next
+        // access: nothing, not a part of the name.
+        let mut part = named(FileAccess::Create, docs, b".documents-saving");
+        part.pop();
+        part.extend(named_access(
+            13,
+            12,
+            DOCUMENTS_APP,
+            FOLDER_ID_BASE + 41,
+            FileAccess::Read,
+            docs,
+            b"",
+        ));
+        assert_eq!(gone_name(part, file), by_id);
+        // A name record with no access record before it (the ring pushed it out).
+        let mut headless = named(FileAccess::Create, docs, b"Untitled");
+        headless.remove(0);
+        headless.insert(
+            0,
+            named_access(10, 12, DOCUMENTS_APP, file, FileAccess::Read, docs, b"")[0],
+        );
+        assert_eq!(gone_name(headless, file), by_id);
+    }
+
+    /// #625: a name learned from the records is a kept name like a walk's: the person's clear
+    /// takes it away, and the entry stays, by its id.
+    #[test]
+    fn a_name_from_the_records_is_cleared_as_a_kept_name() {
+        use clean_slate_native_abi::directory::FOLDER_ID_BASE;
+        const DOCUMENTS_APP: u64 = 0x5305;
+        let file = FOLDER_ID_BASE + 51;
+        let mut index = LedgerIndex::new();
+        for record in named_access(
+            10,
+            12,
+            DOCUMENTS_APP,
+            file,
+            FileAccess::Create,
+            DOCUMENTS_DIRECTORY_ID,
+            b"Untitled",
+        ) {
+            index.apply(&record, 0, 1);
+        }
+        // The walk finds it gone.
+        index.learn_names(&mut FolderNames::new(
+            |_, _: &mut dyn FnMut(&FolderRecord) -> bool| true,
+        ));
+        assert_eq!(index.clear_kept_names(Some(DOCUMENTS_APP), None), 1);
+        let rows = ask(
+            Some(&index),
+            LedgerRequest::new(LedgerQuery::Files, DOCUMENTS_APP),
+            &mut FolderNames::new(|_, _: &mut dyn FnMut(&FolderRecord) -> bool| true),
+        );
+        assert_eq!(file_text(&rows, file).0, format!("{file:#x} (gone)"));
+    }
+
     /// #624: Documents' index with two of its files gone, each with its kept name, one live
     /// file, and a gone file of the shell's own: (index, the gone ids, the live id).
     fn kept_names() -> (LedgerIndex, [u64; 2], u64) {

@@ -78,9 +78,15 @@
 //! capability and that had new activity ([`LedgerIndex::learn_names`]: one walk per folder,
 //! through its own names-only capabilities), and keeps the last name each had
 //! ([`FileEntry::known`]). The name is the store's own, read through the audit service's own
-//! grant; nothing an app says names a file. Such a file that is gone is then shown with that
+//! grant, or (#625, below) the very name a request the store served gave the file or found it
+//! under; nothing else an app says names a file. Such a file that is gone is then shown with that
 //! name and its folder (`Documents/Untitled (gone)`); one whose name was never learned before
-//! it went (made and replaced within one drain) is shown by its id. A file reached through any
+//! it went is shown by its id. #625: the walk comes after a drain, so a file made and replaced
+//! within one drain was never named by it; the kernel now writes the name with the record of a
+//! create, rename or removal through an own folder's capability (from the request the app
+//! submitted, `clean_slate_native_abi::object::FILE_ACCESS_PHASE_NAME`), and the index keeps it
+//! at once ([`LedgerIndex::apply`]). The audit service hands those name records to the index and
+//! never to the chain, so the chain still holds no names. A file reached through any
 //! other capability (home's: the shell, a picked file) keeps no name: gone, it is shown by its
 //! id, as before #573, and its name is never written to the index. The bound is one name per
 //! file entry (at most 28 bytes, cut at a character boundary and marked cut, as a row
@@ -117,7 +123,9 @@ use clean_slate_native_abi::ledger::{
     AppRow, DestinationRow, FileRow, RefusalRow, Seen, LEDGER_FILE_NAME_BYTES,
     LEDGER_LOOKUP_NAME_BYTES,
 };
-use clean_slate_native_abi::object::{FileAccess, FolderRecord, FILE_ACCESS_PHASE_REPEATS_LOST};
+use clean_slate_native_abi::object::{
+    FileAccess, FileNameChunk, FolderRecord, FILE_ACCESS_PHASE_NAME, FILE_ACCESS_PHASE_REPEATS_LOST,
+};
 use clean_slate_native_abi::spawn::{app_program, PROGRAM_NAME_MAX};
 use clean_slate_service_fixtures::native_programs::program_by_id;
 
@@ -315,14 +323,7 @@ pub struct KnownName {
 /// How much of `name` fits [`LEDGER_FILE_NAME_BYTES`]: all of it, or the longest prefix that
 /// ends on a character boundary of its UTF-8 (on a byte boundary when it is not UTF-8).
 pub fn fitting_len(name: &[u8]) -> usize {
-    if name.len() <= LEDGER_FILE_NAME_BYTES {
-        return name.len();
-    }
-    match core::str::from_utf8(&name[..LEDGER_FILE_NAME_BYTES]) {
-        Ok(_) => LEDGER_FILE_NAME_BYTES,
-        Err(error) if error.error_len().is_none() => error.valid_up_to(),
-        Err(_) => LEDGER_FILE_NAME_BYTES,
-    }
+    clean_slate_native_abi::ledger::ledger_name_len(name)
 }
 
 impl KnownName {
@@ -1020,6 +1021,25 @@ pub struct LedgerIndex {
     /// #573: slots whose file names [`Self::learn_names`] is to look up: new file activity
     /// since its last pass, or loaded with names the index has not looked up this run.
     names_wanted: u32,
+    /// #625: a file access record of an app's own folder whose name records are still
+    /// arriving.
+    pending_file: Option<PendingFileName>,
+}
+
+/// #625: a file access record whose name records may follow it (an app's own folder, a create,
+/// rename or delete), and the part of the name read so far.
+#[derive(Clone, Copy, Debug)]
+struct PendingFileName {
+    actor: u64,
+    app: u64,
+    object: u64,
+    folder: KnownFolder,
+    /// The sequence the next name record must have: nothing may come between.
+    next: u64,
+    name: [u8; LEDGER_FILE_NAME_BYTES],
+    len: usize,
+    cut: bool,
+    received: usize,
 }
 
 /// An install or removal head record (#561) and the part of the name read so far.
@@ -1076,6 +1096,7 @@ impl LedgerIndex {
             names_dirty: false,
             pending_app: None,
             names_wanted: 0,
+            pending_file: None,
         }
     }
 
@@ -1095,6 +1116,7 @@ impl LedgerIndex {
         self.installed.clear();
         self.names_dirty = true;
         self.pending_app = None;
+        self.pending_file = None;
         self.dirty = (1u64 << LEDGER_MAX_APPS).wrapping_sub(1) as u32;
         self.names_wanted = 0;
     }
@@ -1504,6 +1526,13 @@ impl LedgerIndex {
                 self.add_name(&access);
                 return;
             }
+            // #625: a file's name, after the access record it goes with.
+            if access.class == ResourceClass::PersistentObject
+                && access.phase == FILE_ACCESS_PHASE_NAME
+            {
+                self.add_file_name(&access);
+                return;
+            }
             // #623: the storage service's repeats lost, counted for no app. Only the kernel
             // writes access records, and it writes this phase only for the object service's
             // role (`OBJECT_SUBOP_REPORT_REPEATS_LOST`).
@@ -1658,6 +1687,8 @@ impl LedgerIndex {
     /// An install or removal whose name had not all arrived (#561) names nothing.
     pub fn finish(&mut self) {
         self.pending_app = None;
+        // #625: a file name not all of which arrived names nothing.
+        self.pending_file = None;
         let Some(pending) = self.pending.take() else {
             return;
         };
@@ -1749,6 +1780,29 @@ impl LedgerIndex {
                 if let Some(slot) = slot {
                     self.names_wanted |= 1 << slot;
                 }
+                // #625: the name the request gave or held may follow, through an app's own
+                // folder's capability only.
+                let named = matches!(
+                    mode,
+                    FileAccess::Create | FileAccess::Rename | FileAccess::Delete
+                );
+                let folder = OWN_FOLDERS
+                    .iter()
+                    .find(|(root, _)| *root == access.detail)
+                    .map(|(_, folder)| *folder);
+                if let (true, Some(folder)) = (named, folder) {
+                    self.pending_file = Some(PendingFileName {
+                        actor: access.actor.0,
+                        app: access.app,
+                        object,
+                        folder,
+                        next: access.sequence.wrapping_add(1),
+                        name: [0; LEDGER_FILE_NAME_BYTES],
+                        len: 0,
+                        cut: false,
+                        received: 0,
+                    });
+                }
             }
             ResourceClass::Graphics => self.add_paste(access, at),
             ResourceClass::Network => {
@@ -1804,6 +1858,65 @@ impl LedgerIndex {
                 entry.last = at;
             }
             _ => {}
+        }
+    }
+
+    /// #625: one name record of the file the pending access record names. It must come right
+    /// after that record or the name record before it (the next sequence), from the same
+    /// client and app, as the next chunk of one name; anything else ends the name, and a name
+    /// not all of which arrived names nothing. A whole name becomes the file entry's known
+    /// name: the name the request that created, renamed or removed the file gave or found it
+    /// under, so a file made and replaced before any walk still has it.
+    fn add_file_name(&mut self, access: &AccessRecord) {
+        let Some(mut pending) = self.pending_file.take() else {
+            return;
+        };
+        let chunk = FileNameChunk::decode(access.resource_id, access.detail, access.count).filter(
+            |chunk| {
+                access.actor.0 == pending.actor
+                    && access.app == pending.app
+                    && access.sequence == pending.next
+                    && chunk.offset == pending.received
+                    && (pending.received == 0
+                        || (chunk.len == pending.len && chunk.cut == pending.cut))
+            },
+        );
+        let Some(chunk) = chunk else {
+            return;
+        };
+        if pending.received == 0 {
+            (pending.len, pending.cut) = (chunk.len, chunk.cut);
+        }
+        let bytes = chunk.name_bytes();
+        pending.name[chunk.offset..chunk.offset + bytes.len()].copy_from_slice(bytes);
+        pending.received += bytes.len();
+        pending.next = pending.next.wrapping_add(1);
+        if pending.received < pending.len {
+            self.pending_file = Some(pending);
+            return;
+        }
+        let Some(slot) = self
+            .apps()
+            .iter()
+            .position(|summary| summary.app == pending.app && !summary.closed)
+        else {
+            return;
+        };
+        let summary = &mut self.apps[slot];
+        let count = summary.file_count;
+        let Some(file) = summary.files[..count]
+            .iter_mut()
+            .find(|file| file.object == pending.object)
+        else {
+            return;
+        };
+        let known = KnownName {
+            cut: pending.cut,
+            ..KnownName::new(&pending.name[..pending.len], pending.folder)
+        };
+        if file.known != known {
+            file.known = known;
+            self.dirty |= 1 << slot;
         }
     }
 
