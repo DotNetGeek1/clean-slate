@@ -588,7 +588,6 @@ FS3 offline migration from store v4, 2026-12-07 (section 8, fixed by #548 in `st
 10. Size. Measured after the last review round and the merge of main: `cargo xtask image-report` prints `[IMG ] storage: measured 29 pages (this build)` and `image-report: PASS`; the module, `import_object` and `sha2` exist only with the feature. `slatefs_migrate.rs` is 1,629 lines, 1,366 neither blank nor `//` comments, above the 500 to 900 lines #660's projection allowed for #548; it would not ship in the service image as written.
 11. Questions for the owner: (1) which issue defines the alias record (tag 0x06, with an incompatible feature bit) and its resolution in the service, #550 or #554; (2) the class of the apps folder (System chosen here) and owner 0 for the user, scratch and audit datasets until identities exist; (3) whether to retire the allocation skip of #542 item 3 now that the import keeps every imported epoch at or below the high-water, and change its test accordingly; (4) whether the manifest should also be stored on the target (it would need a dataset of its own) or only kept beside the image by the cutover tool (#554).
 
-
 ## References
 
 - [Original vision](SLATEFS.md) and [review baseline #528](https://github.com/DotNetGeek1/clean-slate/pull/528).
