@@ -79,7 +79,9 @@ use clean_slate_capability::ResourceClass;
 use clean_slate_documents::render::{row_rect, WINDOW_SIZE as DOCUMENTS_SIZE};
 use clean_slate_graphics::{Point, Size};
 use clean_slate_hostile::window::{SIBLING_NAME, WINDOW_SIZE};
-use clean_slate_hostile::{Attempt, NETWORK_NAME, NETWORK_PEER, TAG};
+use clean_slate_hostile::{
+    Attempt, KERNEL_ADDRESS, NETWORK_NAME, NETWORK_PEER, PEER_ADDRESS, READ_MARKER, TAG,
+};
 use clean_slate_native_abi::spawn::SpawnGrants;
 use clean_slate_network::fixture::FIXTURE_HOSTNAME;
 use clean_slate_service_fixtures::manifest::{Grant, SYSTEM_TERMINAL_DESKTOP_MANIFEST};
@@ -298,6 +300,21 @@ fn check_attempt(segment: &str, shell: u64, attempt: Attempt) -> Result<Launch, 
             }
             let vector = format!("{fault}vector={PAGE_FAULT} ");
             let line = line_with(segment, &vector).ok_or_else(|| format!("no {vector:?}"))?;
+            matched.push(line.to_owned());
+            // #584: the register dump holds the program's own values at the fault.
+            let address = match attempt {
+                Attempt::MemoryKernel => KERNEL_ADDRESS,
+                Attempt::MemoryPeer => PEER_ADDRESS,
+                other => return Err(format!("{} reads no memory", other.name())),
+            };
+            let regs = format!("[PROC] regs pid={pid} r12=");
+            let line = line_with(segment, &regs).ok_or_else(|| format!("no {regs:?}"))?;
+            let marked = format!(" r13={address:#x} r14={READ_MARKER:#x} ");
+            if !line.contains(&marked) {
+                return Err(format!(
+                    "hostile {name} pid={pid} faulted but the register dump lacks {marked:?}: {line:?}"
+                ));
+            }
             matched.push(line.to_owned());
             matched.push(format!("{ended}{how}"));
         }
@@ -1708,6 +1725,8 @@ mod tests {
             "[SPWN] start program=hostile pid=15 parent=6 grants=0x1",
             "[IPC ] console pid=15: hostile attempt=memory-kernel step=read addr=0xffff800000000000",
             "[PROC] fault pid=15 vector=14 err=0x4",
+            "[PROC] fault rip=0x0000400000001234 cr2=0xffff800000000000 instruction_fetch=0",
+            "[PROC] regs pid=15 r12=0x0 r13=0xffff800000000000 r14=0x5eed0584c0de0584 r15=0x0",
             ended,
         ])
     }
@@ -1783,10 +1802,24 @@ mod tests {
             Ok(Launch::Contained { pid, matched }) => {
                 assert_eq!(pid, 15);
                 assert!(matched.iter().any(|line| line.contains("vector=14")));
+                assert!(matched
+                    .iter()
+                    .any(|line| line.contains("r14=0x5eed0584c0de0584")));
                 assert!(matched.last().unwrap().ends_with("Faulted(14)"));
             }
             other => panic!("{other:?}"),
         }
+        // #584: the register dump must be there and hold the read's address and marker.
+        let no_regs = faulted.replace("[PROC] regs", "[PROC] gone");
+        assert!(check_attempt(&no_regs, SHELL, Attempt::MemoryKernel)
+            .unwrap_err()
+            .contains("[PROC] regs pid=15"));
+        let clobbered = faulted.replace("r14=0x5eed0584c0de0584", "r14=0x0");
+        assert!(check_attempt(&clobbered, SHELL, Attempt::MemoryKernel)
+            .unwrap_err()
+            .contains("lacks"));
+        let other_address = faulted.replace("r13=0xffff800000000000", "r13=0x600000000000");
+        assert!(check_attempt(&other_address, SHELL, Attempt::MemoryKernel).is_err());
         let exited = memory("[SPWN] child pid=15 ended Exited(0)");
         assert!(matches!(
             check_attempt(&exited, SHELL, Attempt::MemoryKernel),

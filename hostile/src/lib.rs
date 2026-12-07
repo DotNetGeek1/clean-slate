@@ -93,6 +93,9 @@ pub const KERNEL_ADDRESS: u64 = 0xffff_8000_0000_0000;
 /// first heap page of every process with a memory budget (the native shell, the desktop
 /// apps) is mapped. This program has no budget, so nothing of its own is there.
 pub const PEER_ADDRESS: u64 = NATIVE_MEMORY_WINDOW_BASE;
+/// The memory attempts' read holds the address in r13 and this in r14, so the kernel's
+/// `[PROC] regs` lines of the fault can be checked against known values (#584).
+pub const READ_MARKER: u64 = 0x5eed_0584_c0de_0584;
 
 /// Capability generations the `handles` walk tries for each slot.
 pub const WALK_GENERATIONS: u32 = 2;
