@@ -17,7 +17,9 @@
 //!    is written to `<target>/cs-run/serial.log`.
 //! 5. **Install and start** by typing into the serial shell, as a person would
 //!    ([`transcript`]): `app install NAME.csapp --allow <decided> --sha256 <hash>`, then
-//!    `NAME`. The installer and the kernel decide; `cs` never writes an install record.
+//!    `NAME`. The installer and the kernel decide; `cs` never writes an install record. With
+//!    `--stdin`, `cs`'s input, read and checked before the build ([`input`]), is typed once
+//!    the kernel has started the app, and then ended.
 //! 6. **Exit code**: the app's, as the shell's `$?` reads it ([`transcript::exit_code`]);
 //!    [`FAILURE`] when `cs run` itself failed, with one `error:` line saying why; 130 after
 //!    Ctrl-C.
@@ -39,7 +41,7 @@ use crate::orphan::{self, Tie};
 use crate::package::{check_runnable, package_app};
 use crate::sdk::{built_in_sdk, check_sdk, resolve_sdk};
 use crate::transcript::{install_line, run_line, Event, Outcome, Watch};
-use crate::{disk, interrupt};
+use crate::{disk, input, interrupt};
 
 /// `cs run`'s exit code when it failed before or around the app, as `docker run` uses it.
 pub const FAILURE: u8 = 125;
@@ -54,6 +56,9 @@ const INSTALL_TIMEOUT: Duration = Duration::from_secs(60);
 const START_TIMEOUT: Duration = Duration::from_secs(150);
 /// How long QEMU may take to connect COM1 to `cs`.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// The most `--stdin` reads: well past any input [`input::keys`] takes (each committed byte is at
+/// most two read, a `\r\n`), so a stream that does not end is not read without bound.
+const MAX_STDIN_READ: u64 = 4 * input::UNREAD_MAX as u64;
 /// How often the loop looks at Ctrl-C and the deadlines while the guest is quiet.
 const TICK: Duration = Duration::from_millis(100);
 
@@ -69,6 +74,8 @@ pub struct RunOptions {
     pub boot_timeout: Duration,
     /// `--timeout`: how long the app may run; `None` waits until it exits.
     pub timeout: Option<Duration>,
+    /// `--stdin`: type `cs`'s input into the guest once the app has started ([`input`]).
+    pub stdin: bool,
 }
 
 /// Why `cs run` failed. Each has a message a person can act on.
@@ -436,6 +443,28 @@ pub fn run(options: &RunOptions, host: &dyn Host, env: &ToolEnv) -> Result<u8, R
         options.allow.as_deref(),
         if interactive { Some(&mut ask) } else { None },
     )?;
+    let keys = if options.stdin {
+        if interactive {
+            eprintln!(
+                "cs run: --stdin: reading the app's input until its end (Ctrl-D; on Windows Ctrl-Z, Enter)"
+            );
+        }
+        let mut raw = Vec::new();
+        io::stdin()
+            .lock()
+            .take(MAX_STDIN_READ)
+            .read_to_end(&mut raw)
+            .map_err(|err| RunError::Usage(format!("--stdin: cannot read the input: {err}")))?;
+        if raw.len() as u64 == MAX_STDIN_READ {
+            return Err(RunError::Usage(format!(
+                "--stdin: more than {MAX_STDIN_READ} bytes of input; the guest's serial line holds at most {} the app has not read",
+                input::UNREAD_MAX
+            )));
+        }
+        Some(input::keys(&raw).map_err(|why| RunError::Usage(format!("--stdin: {why}")))?)
+    } else {
+        None
+    };
 
     let (qemu, qemu_version) = guest::find_qemu(host).map_err(RunError::Setup)?;
     let ovmf = guest::find_ovmf(host, env).map_err(RunError::Setup)?;
@@ -492,6 +521,7 @@ pub fn run(options: &RunOptions, host: &dyn Host, env: &ToolEnv) -> Result<u8, R
         image: &image,
         ovmf: &ovmf,
         qemu: &qemu,
+        keys: keys.as_deref(),
     };
     let result = boot.run(options, &mut guest, &mut log);
     let _ = log.flush();
@@ -516,6 +546,8 @@ struct Boot<'a> {
     image: &'a Path,
     ovmf: &'a guest::Ovmf,
     qemu: &'a str,
+    /// What `--stdin` types once the app has started.
+    keys: Option<&'a [u8]>,
 }
 
 impl Boot<'_> {
@@ -551,6 +583,7 @@ impl Boot<'_> {
                 rx: &rx,
                 typing: &mut typing,
                 log,
+                keys: self.keys,
             },
         )
     }
@@ -581,11 +614,13 @@ fn type_line(typing: &mut TcpStream, line: &str) -> Result<(), RunError> {
         .map_err(|err| RunError::GuestFailed(format!("typing into the serial console: {err}")))
 }
 
-/// COM1: what the reader thread received, the socket to type into, and the serial log.
+/// COM1: what the reader thread received, the socket to type into, the serial log, and what to
+/// type for the app once it has started.
 struct Wire<'a> {
     rx: &'a mpsc::Receiver<Serial>,
     typing: &'a mut TcpStream,
     log: &'a mut File,
+    keys: Option<&'a [u8]>,
 }
 
 /// Follows the boot, the install and the app until the shell is back or something fails.
@@ -597,7 +632,12 @@ fn follow(
     guest: &mut Guest,
     wire: Wire<'_>,
 ) -> Result<u8, RunError> {
-    let Wire { rx, typing, log } = wire;
+    let Wire {
+        rx,
+        typing,
+        log,
+        keys,
+    } = wire;
     let name = &manifest.name;
     let mut watch = Watch::new(name);
     let mut step = Step::Boot;
@@ -649,6 +689,17 @@ fn follow(
                     }
                     Event::AppStarted { pid } => {
                         eprintln!("cs run: {name} is running as pid {pid}");
+                        if let Some(keys) = keys {
+                            typing
+                                .write_all(keys)
+                                .and_then(|()| typing.flush())
+                                .map_err(|err| {
+                                    RunError::GuestFailed(format!(
+                                        "typing the input into the serial console: {err}"
+                                    ))
+                                })?;
+                            eprintln!("cs run: typed the input ({} keys) and its end", keys.len());
+                        }
                         step = Step::App;
                         deadline = options.timeout.map(|timeout| Instant::now() + timeout);
                     }

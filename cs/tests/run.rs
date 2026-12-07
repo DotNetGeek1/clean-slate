@@ -252,6 +252,173 @@ fn a_build_failure_is_its_own_error() {
     assert!(!stderr.contains("cs run: booting"), "{stderr}");
 }
 
+/// An app that prints each line it reads from its console stream as `stdin: <line>`, then
+/// `stdin: end` at the end of its input, and exits with the number of lines it read.
+const ECHO_APP: &str = r#"#![no_std]
+#![no_main]
+#![forbid(unsafe_code)]
+
+use clean_slate_native_abi::spawn::ProgramLaunchPage;
+use clean_slate_runtime::console::{Console, ConsoleStream, Input};
+use clean_slate_runtime::Kernel;
+
+clean_slate_runtime::entry!(main);
+
+fn main(page: &ProgramLaunchPage) -> u32 {
+    let Some(console) = page.console() else {
+        return 100;
+    };
+    let console = Console::new(console);
+    let Ok(stream) = ConsoleStream::connect(&mut Kernel) else {
+        console.write(&mut Kernel, b"echo: no console stream");
+        return 101;
+    };
+    let mut lines = 0;
+    let mut read = [0u8; 96];
+    let mut out = [0u8; 104];
+    loop {
+        match stream.read(&mut Kernel, &mut read) {
+            Ok(Input::Bytes(count)) => {
+                let chunk = read[..count].strip_suffix(b"\n").unwrap_or(&read[..count]);
+                for line in chunk.split(|&byte| byte == b'\n') {
+                    out[..7].copy_from_slice(b"stdin: ");
+                    out[7..7 + line.len()].copy_from_slice(line);
+                    console.write(&mut Kernel, &out[..7 + line.len()]);
+                    lines += 1;
+                }
+            }
+            Ok(Input::End) => {
+                console.write(&mut Kernel, b"stdin: end");
+                return lines;
+            }
+            Ok(Input::Empty) => {}
+            Err(_) => {
+                console.write(&mut Kernel, b"echo: read failed");
+                return 102;
+            }
+        }
+    }
+}
+"#;
+
+/// `cs new <name>` turned into [`ECHO_APP`], which also asks for `ConsoleClient` to read.
+fn new_echo_app(scratch: &Scratch, name: &str) -> PathBuf {
+    let app = new_app(scratch, name);
+    fs::write(app.join("src").join("main.rs"), ECHO_APP).unwrap();
+    let manifest = app.join("Cargo.toml");
+    let text = fs::read_to_string(&manifest).unwrap();
+    assert!(text.contains("grants = [\"Console\"]\n"), "{text}");
+    fs::write(
+        &manifest,
+        text.replace(
+            "grants = [\"Console\"]\n",
+            "grants = [\"Console\", \"ConsoleClient\"]\n",
+        ),
+    )
+    .unwrap();
+    app
+}
+
+/// `cs run` in `app` with `input` on its stdin.
+fn cs_run_with_input(
+    scratch: &Scratch,
+    app: &Path,
+    args: &[&str],
+    input: &[u8],
+) -> (Option<i32>, String, String) {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_cs"))
+        .arg("run")
+        .args(args)
+        .current_dir(app)
+        .env_remove("CLEAN_SLATE_SDK")
+        .env_remove("CLEAN_SLATE_IMAGE")
+        .env("CARGO_TARGET_DIR", scratch.0.join("target"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Written and closed before the output is read: `cs` reads its input to its end first.
+    let mut stdin = child.stdin.take().unwrap();
+    // A `cs` that stops reading early closes the pipe: that is its answer, not an error here.
+    let _ = stdin.write_all(input);
+    drop(stdin);
+    let output = child.wait_with_output().unwrap();
+    (
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+/// #627: `--stdin` types `cs`'s input into the guest once the app has started and ends it; the
+/// app reads each line, the last one without a newline, and then the end of its input.
+#[test]
+fn stdin_reaches_the_app_and_ends() {
+    if !qemu_present("stdin_reaches_the_app_and_ends") {
+        return;
+    }
+    let image = default_image();
+    let scratch = Scratch::new("stdin");
+    let app = new_echo_app(&scratch, "echoer");
+    let (code, stdout, stderr) = cs_run_with_input(
+        &scratch,
+        &app,
+        &[
+            "--image",
+            image.to_str().unwrap(),
+            "--allow",
+            "Console,ConsoleClient",
+            "--timeout",
+            "120",
+            "--stdin",
+        ],
+        b"first line\r\n\nthird: 3 words\nlast",
+    );
+    assert_eq!(code, Some(4), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        stdout, "stdin: first line\nstdin: \nstdin: third: 3 words\nstdin: last\nstdin: end\n",
+        "stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("cs run: typed the input (33 keys) and its end\n"),
+        "{stderr}"
+    );
+    boot_files_removed(&stderr);
+}
+
+/// #627: input the guest's serial line would change or lose is refused before anything is built
+/// or booted. Needs no QEMU.
+#[test]
+fn stdin_the_serial_line_cannot_carry_is_refused_first() {
+    let scratch = Scratch::new("stdin refused");
+    let app = new_app(&scratch, "refusing");
+    let (code, stdout, stderr) = cs_run_with_input(
+        &scratch,
+        &app,
+        &["--allow", "Console", "--stdin"],
+        b"a\tb\n",
+    );
+    assert_eq!(code, Some(125), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        stderr.contains(
+            "error: cs run: --stdin: line 1 has the byte 0x09; the guest's serial line takes printable ASCII (0x20-0x7e) and newlines only"
+        ),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("cs run: packaged"), "{stderr}");
+    let big = vec![b'x'; 5000];
+    let (code, _, stderr) =
+        cs_run_with_input(&scratch, &app, &["--allow", "Console", "--stdin"], &big);
+    assert_eq!(code, Some(125), "{stderr}");
+    assert!(
+        stderr.contains("error: cs run: --stdin: more than 4096 bytes of input"),
+        "{stderr}"
+    );
+}
+
 /// Whether a process with `pid` is still running.
 #[cfg(any(windows, target_os = "linux"))]
 fn running(pid: u32) -> bool {
