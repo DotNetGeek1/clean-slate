@@ -39,6 +39,7 @@
 //! **Revisions.** A write or truncate that changes anything sets the file's revision to the
 //! transaction's generation (section 4: a file's bytes or length).
 
+use alloc::collections::btree_map::Entry;
 use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -46,7 +47,9 @@ use core::ops::Bound;
 
 use super::codec::{read_array, read_u32, read_u64};
 use super::geometry::{PageStore, FIRST_TREE_PAGE, PAGE_SIZE};
-use super::objects::{ObjectError, ObjectInfo, ObjectKind, ObjectReader, ObjectWriter, Scope};
+use super::objects::{
+    NamespaceFinding, ObjectError, ObjectInfo, ObjectKind, ObjectReader, ObjectWriter, Scope,
+};
 use super::planner::MAX_PAYLOAD_PAGES;
 use super::scrub::{DATA_EXTENT_TAG, EXTENT_KEY_BYTES, EXTENT_VALUE_BYTES, RECORD_VERSION};
 use super::tree::BTree;
@@ -57,7 +60,7 @@ pub const MAX_IO_BYTES: usize = 64 * 1024;
 pub const EXTENT_PAGE_COUNT: u32 = 1;
 /// The highest extent ID ever issued; `u64::MAX` is reserved and 0 is never issued.
 pub const MAX_EXTENT_ID: u64 = u64::MAX - 1;
-/// The most extents one [`ObjectReader::extent_map`] call returns.
+/// The most extents one `ObjectReader::extent_map` call (tests only) returns.
 pub const MAX_EXTENT_MAP_ENTRIES: usize = 64;
 
 const PAGE: u64 = PAGE_SIZE as u64;
@@ -132,7 +135,13 @@ pub(super) fn decode_extent(key: &[u8], value: &[u8]) -> Result<(u64, Extent), O
         birth: read_u64(value, 21)?,
         crc: read_u32(value, 29)?,
     };
-    if extent.id == 0 || extent.id > MAX_EXTENT_ID {
+    // Refused here, so no consumer (a read, or a remove or truncate that frees the page without
+    // reading it) ever acts on an extent naming a selector page or born in no generation.
+    if extent.id == 0
+        || extent.id > MAX_EXTENT_ID
+        || extent.birth == 0
+        || extent.page < FIRST_TREE_PAGE
+    {
         return Err(ObjectError::Corrupt);
     }
     Ok((u64::from_be_bytes(read_array(key, 1)?), extent))
@@ -178,7 +187,9 @@ fn extents_in(
 
 /// Reads `extent`'s payload page into `buffer` and checks it against the record: a page past
 /// the selectors, born no later than `newest`, with the recorded CRC-32C. Never zeroes in
-/// place of a page that fails.
+/// place of a page that fails. A device error keeps the engine's own mapping
+/// (`From<SlateError>`, #542 item 8: the v2 set has no I/O status, so a read I/O error is
+/// `Corrupt`, and a poisoned writer is `UnknownOutcome`): either way nothing is returned.
 fn load_page(
     store: &mut dyn PageStore,
     extent: &Extent,
@@ -188,9 +199,7 @@ fn load_page(
     if extent.page < FIRST_TREE_PAGE || extent.birth > newest || extent.birth == 0 {
         return Err(ObjectError::Corrupt);
     }
-    store
-        .read_page(extent.page, buffer)
-        .map_err(|_| ObjectError::Corrupt)?;
+    store.read_page(extent.page, buffer)?;
     if super::crc32c(buffer) != extent.crc {
         return Err(ObjectError::Corrupt);
     }
@@ -273,7 +282,9 @@ impl ObjectReader<'_> {
     }
 
     /// Up to `limit` (1 to [`MAX_EXTENT_MAP_ENTRIES`]) extents of the file `(file, epoch)`
-    /// from logical page `first` on, in index order: for scrubs, tests and instruments.
+    /// from logical page `first` on, in index order. Tests only (`test-hooks`): it exposes
+    /// physical page numbers and payload CRCs, which no client needs.
+    #[cfg(feature = "test-hooks")]
     pub fn extent_map(
         &mut self,
         scope: &Scope,
@@ -289,6 +300,73 @@ impl ObjectReader<'_> {
         let (_, data) = self.data(scope.dataset)?;
         extents_in(self.store, &data, file, first, None, limit)
     }
+}
+
+/// The structural scrub's extent checks that need more than one record or a payload read
+/// (#543), for one dataset's `extents` (object, extent) against its `objects`:
+///
+/// - an extent ID already held by another extent anywhere on the volume (`owners`, shared
+///   by every dataset's call: extent IDs come from one volume-wide high-water) is
+///   [`NamespaceFinding::DuplicateExtentId`];
+/// - an extent born after `generation`, the generation scrubbed, is
+///   [`NamespaceFinding::ExtentBornLater`];
+/// - for a file whose length is not page-aligned and whose last page has an extent, that
+///   page is read and checked (page, birth, CRC-32C; a page that fails is the scrub's error,
+///   as any unreadable record is), and a non-zero byte past the length is
+///   [`NamespaceFinding::ExtentTailNotZero`]. Cost: one payload page read per such file.
+pub(super) fn check_extents(
+    store: &mut dyn PageStore,
+    dataset: u64,
+    objects: &BTreeMap<u64, ObjectInfo>,
+    extents: &[(u64, Extent)],
+    generation: u64,
+    owners: &mut BTreeMap<u64, (u64, u64, u64)>,
+    findings: &mut Vec<NamespaceFinding>,
+) -> Result<(), ObjectError> {
+    let mut page = vec![0u8; PAGE_SIZE];
+    for (object, extent) in extents {
+        if let Entry::Vacant(first) = owners.entry(extent.id) {
+            first.insert((dataset, *object, extent.index));
+        } else {
+            findings.push(NamespaceFinding::DuplicateExtentId {
+                id: extent.id,
+                dataset,
+                object: *object,
+                index: extent.index,
+            });
+        }
+        if extent.birth > generation {
+            findings.push(NamespaceFinding::ExtentBornLater {
+                dataset,
+                object: *object,
+                index: extent.index,
+            });
+            continue;
+        }
+        let Some(info) = objects
+            .get(object)
+            .filter(|info| info.kind == ObjectKind::File)
+        else {
+            continue;
+        };
+        let tail = info.length % PAGE;
+        if tail != 0 && extent.index == info.length / PAGE {
+            load_page(store, extent, generation, &mut page)?;
+            if page
+                .get(span(tail, PAGE)?)
+                .ok_or(ObjectError::Corrupt)?
+                .iter()
+                .any(|byte| *byte != 0)
+            {
+                findings.push(NamespaceFinding::ExtentTailNotZero {
+                    dataset,
+                    object: *object,
+                    index: extent.index,
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `from..to` as a slice range.

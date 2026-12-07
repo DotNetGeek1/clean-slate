@@ -21,7 +21,7 @@ use clean_slate_store::slatefs::{
     ObjectInfo, ObjectKind, ObjectReader, ObjectWriter, PageRef, PlanSummary, Rename, Scope,
     TreeId, TreeIdentity, Volume, DIRECTORY_DATASET_TAG, MAX_EXTENT_ID, MAX_EXTENT_MAP_ENTRIES,
     MAX_IO_BYTES, MAX_PAYLOAD_PAGES, OBJECT_ID_BASE, PAGE_REF_BYTES, PAGE_SIZE, RECORD_VERSION,
-    VOLUME_RECORD_KEY,
+    SECURITY_TOMBSTONE_TAG, VOLUME_RECORD_KEY,
 };
 use slatefs_testkit::{check_scrub, format_device, Disk};
 
@@ -433,6 +433,10 @@ fn run_model(seed: u64, steps: usize) -> Result<(), String> {
                 "seed {seed:#x} step {step}: extent high-water {found}, model {high_water}"
             ));
         }
+        // The scrubs first, so a dirty tail is reported by the scrub before an extend
+        // shows it in the bytes.
+        fs.check()
+            .map_err(|e| format!("seed {seed:#x} step {step}: {e}"))?;
         for (file, model) in models.iter().enumerate() {
             let handle = handles[file].clone();
             let bytes = fs.contents(&handle).map_err(|e| format!("read: {e:?}"))?;
@@ -460,8 +464,6 @@ fn run_model(seed: u64, steps: usize) -> Result<(), String> {
                 seen_ids.insert(extent.id);
             }
         }
-        fs.check()
-            .map_err(|e| format!("seed {seed:#x} step {step}: {e}"))?;
     }
     if seen_ids.len() < 100 {
         return Err(format!("only {} extents were ever seen", seen_ids.len()));
@@ -636,6 +638,8 @@ fn shrinking_clears_the_tail_so_a_later_extend_reads_zeroes() {
     let file = fs.file("f");
     fs.write(&file, 0, &[0xEE; 3 * PAGE_SIZE]).unwrap();
     fs.truncate(&file, PAGE + 10).unwrap();
+    // The structural scrub reads the new last page and finds its tail zero.
+    assert_eq!(fs.findings(), []);
     let extents = fs.extents(&file).unwrap();
     assert_eq!(extents.iter().map(|e| e.index).collect::<Vec<_>>(), [0, 1]);
     // The last page was rewritten with its tail cleared: its stored bytes past the length
@@ -875,10 +879,43 @@ fn several_writes_to_one_page_in_one_transaction_keep_only_the_last_page() {
 // The structural scrub.
 // ---------------------------------------------------------------------------------------
 
-/// Plants `extent` for `file` with a real payload page, through a raw transaction.
-fn plant_extent(fs: &mut Fs, file: u64, index: u64, id: u64) {
+/// What [`plant_extent`] plants.
+#[derive(Clone, Copy)]
+struct Plant {
+    file: u64,
+    index: u64,
+    id: u64,
+    /// Raise the extent-ID high-water to cover `id`, as the engine would.
+    raise: bool,
+    /// The payload byte (the whole page).
+    byte: u8,
+    /// Generations after the planting one the record claims to be born in.
+    born_later: u64,
+}
+
+impl Plant {
+    const fn new(file: u64, index: u64, id: u64) -> Self {
+        Self {
+            file,
+            index,
+            id,
+            raise: true,
+            byte: 0,
+            born_later: 0,
+        }
+    }
+}
+
+/// Plants an extent with a real payload page, through a raw transaction. A record already
+/// at its key is replaced (its page is then leaked: only the structural scrub is checked).
+fn plant_extent(fs: &mut Fs, plant: Plant) {
     fs.volume
         .commit(|tx| {
+            if plant.raise {
+                let mut record = tx.volume_record();
+                record.extent_id_high_water = record.extent_id_high_water.max(plant.id);
+                tx.set_volume_record(record)?;
+            }
             let parts = tx.parts();
             let mut dkey = vec![DIRECTORY_DATASET_TAG];
             dkey.extend_from_slice(&A.to_be_bytes());
@@ -886,20 +923,20 @@ fn plant_extent(fs: &mut Fs, file: u64, index: u64, id: u64) {
             let root = PageRef::decode(&dvalue[1..1 + PAGE_REF_BYTES])?;
             let mut data = BTree::open(TreeIdentity::new(TreeId::DatasetData, A)?, root)?;
             let page = parts.space.allocate_payload_page()?;
-            let bytes = vec![0x42u8; PAGE_SIZE];
+            let bytes = vec![plant.byte; PAGE_SIZE];
             clean_slate_store::slatefs::PageStore::write_page(parts.store, page, &bytes)?;
             let extent = Extent {
-                index,
-                id,
+                index: plant.index,
+                id: plant.id,
                 page,
-                birth: parts.generation,
+                birth: parts.generation + plant.born_later,
                 crc: clean_slate_store::slatefs::crc32c(&bytes),
             };
             data.insert(
                 parts.store,
                 parts.space,
                 parts.generation,
-                &extent_key(file, index),
+                &extent_key(plant.file, plant.index),
                 &encode_extent(&extent),
             )?;
             dvalue[1..1 + PAGE_REF_BYTES].copy_from_slice(&data.root().encode());
@@ -917,9 +954,11 @@ fn the_scrub_catches_a_planted_extent_past_the_length() {
     let file = fs.file("f");
     fs.write(&file, 0, &[1; PAGE_SIZE + 1]).unwrap();
     fs.check().unwrap();
-    // Page 2 starts at the length's end page + 1: past the length. The page scrub stays
-    // clean (the page is reachable and allocated); only the structural scrub sees it.
-    plant_extent(&mut fs, file.id, 2, 1);
+    // Page 2 starts past the length's last page. A fresh ID, so only the length is wrong:
+    // the page scrub stays clean (the page is reachable and allocated) and the structural
+    // scrub finds exactly this.
+    let id = fs.high_water() + 1;
+    plant_extent(&mut fs, Plant::new(file.id, 2, id));
     check_scrub(&mut fs.volume).unwrap();
     assert_eq!(
         fs.findings(),
@@ -929,16 +968,12 @@ fn the_scrub_catches_a_planted_extent_past_the_length() {
             index: 2
         }]
     );
-    // The length's own last page is not past it.
+    // The length's own last page is not past it (its tail is zero, so nothing at all).
     let mut fs = Fs::new();
     let file = fs.file("f");
     fs.truncate(&file, PAGE + 1).unwrap();
-    plant_extent(&mut fs, file.id, 1, 1);
-    let _ = fs.high_water();
-    assert!(fs
-        .findings()
-        .iter()
-        .all(|f| !matches!(f, NamespaceFinding::ExtentPastLength { .. })));
+    plant_extent(&mut fs, Plant::new(file.id, 1, 1));
+    assert_eq!(fs.findings(), []);
 }
 
 #[test]
@@ -949,18 +984,228 @@ fn the_scrub_catches_extents_on_folders_and_ids_above_the_high_water() {
         .unwrap();
     let file = fs.file("f");
     fs.write(&file, 0, b"x").unwrap();
-    plant_extent(&mut fs, folder.id, 0, 1);
-    plant_extent(&mut fs, file.id, 0, 99);
+    plant_extent(&mut fs, Plant::new(folder.id, 0, 50));
+    plant_extent(
+        &mut fs,
+        Plant {
+            raise: false,
+            ..Plant::new(file.id, 0, 99)
+        },
+    );
+    assert_eq!(
+        fs.findings(),
+        [
+            NamespaceFinding::StrayExtent {
+                dataset: A,
+                object: folder.id
+            },
+            NamespaceFinding::ExtentAboveHighWater {
+                dataset: A,
+                object: file.id,
+                index: 0
+            }
+        ]
+    );
+}
+
+#[test]
+fn the_scrub_catches_duplicate_extent_ids_in_a_file_across_files_and_across_datasets() {
+    let mut fs = Fs::new();
+    let file = fs.file("f");
+    let other = fs.file("g");
+    fs.write(&file, 0, &[1; 2 * PAGE_SIZE]).unwrap();
+    fs.write(&other, 0, &[2; PAGE_SIZE]).unwrap();
+    fs.check().unwrap();
+    let ids: Vec<u64> = fs.extents(&file).unwrap().iter().map(|e| e.id).collect();
+    // The same file, inside its length.
+    fs.truncate(&file, 4 * PAGE).unwrap();
+    plant_extent(&mut fs, Plant::new(file.id, 3, ids[0]));
+    // Another file.
+    fs.truncate(&other, 2 * PAGE).unwrap();
+    plant_extent(&mut fs, Plant::new(other.id, 1, ids[1]));
     let findings = fs.findings();
-    assert!(findings.contains(&NamespaceFinding::StrayExtent {
-        dataset: A,
-        object: folder.id
-    }));
-    assert!(findings.contains(&NamespaceFinding::ExtentAboveHighWater {
-        dataset: A,
-        object: file.id,
-        index: 0
-    }));
+    assert_eq!(
+        findings,
+        [
+            NamespaceFinding::DuplicateExtentId {
+                id: ids[0],
+                dataset: A,
+                object: file.id,
+                index: 3
+            },
+            NamespaceFinding::DuplicateExtentId {
+                id: ids[1],
+                dataset: A,
+                object: other.id,
+                index: 1
+            }
+        ]
+    );
+
+    // Extent IDs are volume-wide: a second dataset holding an ID the first holds is found.
+    let mut fs = Fs::new();
+    let file = fs.file("f");
+    fs.write(&file, 0, b"a").unwrap();
+    let id = fs.extents(&file).unwrap()[0].id;
+    let (b, in_b) = fs
+        .commit(|w| {
+            let b = w.create_dataset(DatasetClass::App, 2)?;
+            let in_b = w.create(
+                &Scope::dataset(b.dataset),
+                b.id,
+                b"h",
+                ObjectKind::File,
+                None,
+            )?;
+            w.write_at(
+                &Scope::dataset(b.dataset),
+                in_b.id,
+                in_b.epoch,
+                0,
+                b"b",
+                None,
+            )?;
+            Ok((b.dataset, in_b))
+        })
+        .unwrap();
+    fs.check().unwrap();
+    // Re-point B's extent at A's ID, raw.
+    fs.volume
+        .commit(|tx| {
+            let parts = tx.parts();
+            let mut dkey = vec![DIRECTORY_DATASET_TAG];
+            dkey.extend_from_slice(&b.to_be_bytes());
+            let mut dvalue = parts.directory.get(parts.store, &dkey)?.unwrap();
+            let root = PageRef::decode(&dvalue[1..1 + PAGE_REF_BYTES])?;
+            let mut data = BTree::open(TreeIdentity::new(TreeId::DatasetData, b)?, root)?;
+            let key = extent_key(in_b.id, 0);
+            let mut value = data.get(parts.store, &key)?.unwrap();
+            value[1..9].copy_from_slice(&id.to_le_bytes());
+            data.insert(parts.store, parts.space, parts.generation, &key, &value)?;
+            dvalue[1..1 + PAGE_REF_BYTES].copy_from_slice(&data.root().encode());
+            parts
+                .directory
+                .insert(parts.store, parts.space, parts.generation, &dkey, &dvalue)?;
+            Ok(())
+        })
+        .unwrap();
+    let findings = fs.findings();
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert!(matches!(
+        findings[0],
+        NamespaceFinding::DuplicateExtentId { id: found, .. } if found == id
+    ));
+}
+
+#[test]
+fn the_scrub_catches_an_extent_born_after_the_generation() {
+    let mut fs = Fs::new();
+    let file = fs.file("f");
+    fs.truncate(&file, PAGE).unwrap();
+    plant_extent(
+        &mut fs,
+        Plant {
+            born_later: 5,
+            ..Plant::new(file.id, 0, 1)
+        },
+    );
+    assert_eq!(
+        fs.findings(),
+        [NamespaceFinding::ExtentBornLater {
+            dataset: A,
+            object: file.id,
+            index: 0
+        }]
+    );
+    // Reads refuse it too.
+    assert_eq!(fs.contents(&file), Err(ObjectError::Corrupt));
+}
+
+#[test]
+fn the_scrub_catches_non_zero_bytes_past_the_length() {
+    let mut fs = Fs::new();
+    let file = fs.file("f");
+    fs.write(&file, 0, &[7; PAGE_SIZE + 10]).unwrap();
+    fs.check().unwrap();
+    // Replace the last, partial page with one whose tail is not zero: reads inside the
+    // length still match, but an extend would reveal the tail.
+    let id = fs.high_water() + 1;
+    plant_extent(
+        &mut fs,
+        Plant {
+            byte: 7,
+            ..Plant::new(file.id, 1, id)
+        },
+    );
+    assert_eq!(fs.contents(&file).unwrap(), vec![7; PAGE_SIZE + 10]);
+    assert_eq!(
+        fs.findings(),
+        [NamespaceFinding::ExtentTailNotZero {
+            dataset: A,
+            object: file.id,
+            index: 1
+        }]
+    );
+    // A page-aligned length has no tail to check.
+    let mut fs = Fs::new();
+    let file = fs.file("f");
+    fs.truncate(&file, PAGE).unwrap();
+    plant_extent(
+        &mut fs,
+        Plant {
+            byte: 7,
+            ..Plant::new(file.id, 0, 1)
+        },
+    );
+    assert_eq!(fs.findings(), []);
+}
+
+#[test]
+fn an_extent_naming_a_selector_page_or_born_in_generation_0_is_refused_before_use() {
+    let mut fs = Fs::new();
+    let file = fs.file("f");
+    fs.write(&file, 0, &[3; 2 * PAGE_SIZE]).unwrap();
+    let extent = fs.extents(&file).unwrap()[1];
+    let mut selector_page = extent;
+    selector_page.page = 2;
+    let mut unborn = extent;
+    unborn.birth = 0;
+    for bad in [selector_page, unborn] {
+        let mut fs2 = Fs {
+            volume: Volume::mount(
+                DISK.device_from_image(&fs.volume_image()),
+                MountOptions::default(),
+            )
+            .unwrap(),
+            faults: ObjectFaults::default(),
+        };
+        replace_raw_extent(&mut fs2, file.id, 1, &encode_extent(&bad));
+        let generation = fs2.volume.generation();
+        assert_eq!(fs2.contents(&file), Err(ObjectError::Corrupt));
+        assert_eq!(fs2.extents(&file), Err(ObjectError::Corrupt));
+        // Paths that would free the page without reading it refuse the record too.
+        assert_eq!(fs2.truncate(&file, 0), Err(ObjectError::Corrupt));
+        assert_eq!(
+            fs2.commit(|w| w.remove(&scope(), A, b"f", None)),
+            Err(ObjectError::Corrupt)
+        );
+        assert_eq!(
+            fs2.write(&file, PAGE, &[0; PAGE_SIZE]),
+            Err(ObjectError::Corrupt)
+        );
+        assert_eq!(
+            fs2.volume.generation(),
+            generation,
+            "a refused operation published"
+        );
+        let directory = fs2.volume.directory().unwrap();
+        let security = fs2.volume.security().unwrap();
+        let mut reader = fs2.volume.reader().unwrap();
+        assert_eq!(
+            check_namespace(&mut reader, directory, security, generation).err(),
+            Some(ObjectError::Corrupt)
+        );
+    }
 }
 
 #[test]
@@ -1052,27 +1297,31 @@ fn replace_raw_extent(fs: &mut Fs, file: u64, index: u64, value: &[u8]) {
 // Extent IDs (#667's share): from the high-water, bounded, never reused, overflow refused.
 // ---------------------------------------------------------------------------------------
 
-#[test]
-fn extent_ids_are_never_reused_after_their_extents_are_replaced_or_removed() {
-    let mut fs = Fs::new();
+/// Replaces, partly overwrites, shrinks and removes extents over five rounds, and fails if
+/// any extent ID it sees appear was seen before.
+fn reuse_rounds(faults: ObjectFaults) -> Result<(), String> {
+    let mut fs = Fs::with_faults(faults);
     let mut file = fs.file("f");
     let mut issued: BTreeSet<u64> = BTreeSet::new();
     let mut live: BTreeSet<u64> = BTreeSet::new();
-    let mut note = |fs: &mut Fs, file: &ObjectInfo| {
+    let mut note = |fs: &mut Fs, file: &ObjectInfo| -> Result<(), String> {
         let now: BTreeSet<u64> = fs.extents(file).unwrap().iter().map(|e| e.id).collect();
         for id in now.difference(&live) {
-            assert!(issued.insert(*id), "extent ID {id} issued twice");
+            if !issued.insert(*id) {
+                return Err(format!("extent ID {id} issued twice"));
+            }
         }
         live = now;
+        Ok(())
     };
     for round in 0..5u8 {
-        // Whole-page overwrites, a partial overwrite, a shrink with a partial page, a clear.
+        // Whole-page overwrites, a partial overwrite, a shrink with a partial page.
         fs.write(&file, 0, &[round; 3 * PAGE_SIZE]).unwrap();
-        note(&mut fs, &file);
+        note(&mut fs, &file)?;
         fs.write(&file, PAGE + 7, b"partial").unwrap();
-        note(&mut fs, &file);
+        note(&mut fs, &file)?;
         fs.truncate(&file, PAGE + 3).unwrap();
-        note(&mut fs, &file);
+        note(&mut fs, &file)?;
         // Removing the file with its extents, then a new file under the same name.
         file = fs
             .commit(|w| {
@@ -1080,28 +1329,173 @@ fn extent_ids_are_never_reused_after_their_extents_are_replaced_or_removed() {
                 w.create(&scope(), A, b"f", ObjectKind::File, None)
             })
             .unwrap();
-        note(&mut fs, &file);
+        note(&mut fs, &file)?;
     }
-    assert_eq!(issued.len(), 5 * (3 + 1 + 1));
-    assert_eq!(fs.high_water(), *issued.last().unwrap());
-    fs.check().unwrap();
+    if issued.len() != 5 * (3 + 1 + 1) || fs.high_water() != *issued.last().unwrap() {
+        return Err(format!(
+            "{} IDs issued, high-water {}",
+            issued.len(),
+            fs.high_water()
+        ));
+    }
+    fs.check()
+}
+
+#[test]
+fn extent_ids_are_never_reused_after_their_extents_are_replaced_or_removed() {
+    reuse_rounds(ObjectFaults::default()).unwrap();
 }
 
 #[test]
 fn negative_control_extent_ids_from_data_history_repeat_an_id() {
-    let mut fs = Fs::with_faults(ObjectFaults {
+    // The fault takes IDs from the file's own records, which a remove empties: the reuse
+    // detector above must catch the acknowledged ID handed out again.
+    let faults = ObjectFaults {
         extent_ids_from_data_history: true,
         ..ObjectFaults::default()
-    });
-    let file = fs.file("f");
-    fs.write(&file, 0, b"one").unwrap();
-    let first = fs.extents(&file).unwrap()[0].id;
-    fs.truncate(&file, 0).unwrap();
-    fs.write(&file, 0, b"two").unwrap();
-    let second = fs.extents(&file).unwrap()[0].id;
-    // The fault takes IDs from the file's own records, which the truncate emptied: the
-    // acknowledged ID is handed out again.
-    assert_eq!(first, second);
+    };
+    let result = reuse_rounds(faults);
+    assert!(
+        result.as_ref().is_err_and(|e| e.contains("issued twice")),
+        "{result:?}"
+    );
+    // Across two live files the same fault makes two extents share an ID, which the
+    // structural scrub reports.
+    let mut fs = Fs::with_faults(faults);
+    let f = fs.file("f");
+    let g = fs.file("g");
+    fs.write(&f, 0, b"one").unwrap();
+    fs.write(&g, 0, b"two").unwrap();
+    let findings = fs.findings();
+    assert!(
+        findings
+            .iter()
+            .any(|f| matches!(f, NamespaceFinding::DuplicateExtentId { .. })),
+        "{findings:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------------------
+// Scoped callers: the same refusals as the object operations give.
+// ---------------------------------------------------------------------------------------
+
+/// Every extent call on `(file, epoch)` through `scope` gives `open`'s error.
+fn assert_refused_like_open(fs: &mut Fs, scope: Scope, file: u64, epoch: u64) {
+    let want = fs
+        .read(|r| r.open(&scope, file, epoch))
+        .expect_err("the handle should be refused");
+    let generation = fs.volume.generation();
+    let read = fs.read(|r| r.read_at(&scope, file, epoch, 0, &mut [0u8; 8]));
+    let map = fs.read(|r| r.extent_map(&scope, file, epoch, 0, 1));
+    let write = fs.commit(|w| w.write_at(&scope, file, epoch, 0, b"x", None));
+    let truncate = fs.commit(|w| w.truncate(&scope, file, epoch, 0, None));
+    assert_eq!(read, Err(want), "read_at");
+    assert_eq!(map.map(|_| ()), Err(want), "extent_map");
+    assert_eq!(write.map(|_| ()), Err(want), "write_at");
+    assert_eq!(truncate.map(|_| ()), Err(want), "truncate");
+    assert_eq!(
+        fs.volume.generation(),
+        generation,
+        "a refused call published"
+    );
+}
+
+#[test]
+fn scoped_callers_get_the_object_operations_refusals() {
+    let mut fs = Fs::new();
+    let inside = fs
+        .commit(|w| w.create(&scope(), A, b"in", ObjectKind::Folder, None))
+        .unwrap();
+    let outside = fs
+        .commit(|w| w.create(&scope(), A, b"out", ObjectKind::Folder, None))
+        .unwrap();
+    let make = |fs: &mut Fs, parent: u64, name: &[u8]| {
+        let file = fs
+            .commit(|w| w.create(&scope(), parent, name, ObjectKind::File, None))
+            .unwrap();
+        fs.write(&file, 0, b"data").unwrap();
+        file
+    };
+    let mine = make(&mut fs, inside.id, b"mine");
+    let theirs = make(&mut fs, outside.id, b"theirs");
+    let anchored = Scope::folder(A, inside.id, inside.epoch);
+    // Inside the anchor every call works.
+    let n = fs
+        .read(|r| r.read_at(&anchored, mine.id, mine.epoch, 0, &mut [0u8; 8]))
+        .unwrap();
+    assert_eq!(n, 4);
+    // Outside the anchor: Denied (answered as NotFound at the boundary).
+    assert_eq!(
+        fs.read(|r| r.open(&anchored, theirs.id, theirs.epoch)),
+        Err(ObjectError::Denied)
+    );
+    assert_refused_like_open(&mut fs, anchored, theirs.id, theirs.epoch);
+
+    // A removed file's (ID, epoch), and a file replaced by a rename.
+    let gone = make(&mut fs, inside.id, b"gone");
+    fs.commit(|w| w.remove(&scope(), inside.id, b"gone", None))
+        .unwrap();
+    assert_refused_like_open(&mut fs, anchored, gone.id, gone.epoch);
+    assert_refused_like_open(&mut fs, scope(), gone.id, gone.epoch);
+    let replaced = make(&mut fs, inside.id, b"old");
+    let new = make(&mut fs, inside.id, b"new");
+    fs.commit(|w| {
+        w.rename(&Rename {
+            from: scope(),
+            from_parent: inside.id,
+            from_name: b"new",
+            to: scope(),
+            to_parent: inside.id,
+            to_name: b"old",
+            replace: true,
+            expected_revision: None,
+        })
+    })
+    .unwrap();
+    assert_refused_like_open(&mut fs, anchored, replaced.id, replaced.epoch);
+    assert_eq!(fs.contents(&new).unwrap(), b"data");
+
+    // A fenced folder on the walk (only a forbidden rollback can leave one; planted raw):
+    // Denied at or above the anchor, Stale below it or for an unscoped caller.
+    let below = fs
+        .commit(|w| w.create(&scope(), inside.id, b"sub", ObjectKind::Folder, None))
+        .unwrap();
+    let deep = make(&mut fs, below.id, b"deep");
+    plant_fence(&mut fs, below.id, below.epoch, inside.id);
+    assert_eq!(
+        fs.read(|r| r.open(&anchored, deep.id, deep.epoch)),
+        Err(ObjectError::Stale)
+    );
+    assert_refused_like_open(&mut fs, anchored, deep.id, deep.epoch);
+    assert_refused_like_open(&mut fs, scope(), deep.id, deep.epoch);
+    plant_fence(&mut fs, inside.id, inside.epoch, A);
+    assert_eq!(
+        fs.read(|r| r.open(&anchored, mine.id, mine.epoch)),
+        Err(ObjectError::Denied)
+    );
+    assert_refused_like_open(&mut fs, anchored, mine.id, mine.epoch);
+}
+
+/// Plants a tombstone for the live incarnation `(id, epoch)` (records the engine never writes
+/// for a live object).
+fn plant_fence(fs: &mut Fs, id: u64, epoch: u64, parent: u64) {
+    let mut key = vec![SECURITY_TOMBSTONE_TAG];
+    for part in [A, id, epoch] {
+        key.extend_from_slice(&part.to_be_bytes());
+    }
+    let mut value = vec![RECORD_VERSION];
+    value.extend_from_slice(&fs.volume.generation().to_le_bytes());
+    value.extend_from_slice(&parent.to_le_bytes());
+    value.push(1);
+    fs.volume
+        .commit(|tx| {
+            let parts = tx.parts();
+            parts
+                .security
+                .insert(parts.store, parts.space, parts.generation, &key, &value)?;
+            Ok(())
+        })
+        .unwrap();
 }
 
 #[test]

@@ -1408,7 +1408,8 @@ fn a_target_slot_damaged_after_mount_still_recovers_from_every_crash_of_the_next
 }
 
 // ---------------------------------------------------------------------------------------
-// Extents (#543): a partial-page write and a truncate at every write and flush boundary, and
+// Extents (#543): partial-page writes, truncates, a remove and a rename-replace of files with
+// extents at every write and flush boundary, and
 // #667's extent-ID share (no reuse across a crash and a crash during the recovering mount).
 // ---------------------------------------------------------------------------------------
 
@@ -1420,8 +1421,8 @@ mod extent_crashes {
     };
     use clean_slate_store::slatefs::{
         check_namespace, commit_objects, read_objects, Committed, DatasetClass, MountOptions,
-        NameCheck, ObjectError, ObjectFaults, ObjectInfo, ObjectKind, Scope, Volume,
-        MAX_EXTENT_MAP_ENTRIES, OBJECT_ID_BASE, PAGE_SIZE,
+        NameCheck, ObjectError, ObjectFaults, ObjectInfo, ObjectKind, ObjectReader, Rename, Scope,
+        Volume, MAX_EXTENT_MAP_ENTRIES, OBJECT_ID_BASE, PAGE_SIZE,
     };
 
     use super::slatefs_testkit::{check_scrub, format_device, Disk};
@@ -1432,6 +1433,9 @@ mod extent_crashes {
     const SEED: u64 = 0x543_c000;
     /// Second crashes sampled inside the recovering mount of each crash image.
     const RECOVERY_CRASHES: usize = 1;
+    /// Every name the workload uses.
+    const NAMES: [&str; 3] = ["f", "g", "h"];
+    const PROBE: &str = "probe";
 
     struct Nfc;
 
@@ -1447,52 +1451,69 @@ mod extent_crashes {
 
     #[derive(Clone, Copy, Debug)]
     enum Step {
-        /// Creates dataset A and the file.
+        /// Creates dataset A.
         Setup,
-        Write(u64, u8, usize),
-        Truncate(u64),
+        Create(&'static str),
+        Write(&'static str, u64, u8, usize),
+        Truncate(&'static str, u64),
+        Remove(&'static str),
+        /// Renames the first name over the second, replacing it.
+        Replace(&'static str, &'static str),
     }
 
     /// Whole pages, two partial pages across a page boundary, a shrink with a partial page,
-    /// a partial page inside, an extend, a partial page past every old extent, a clear and
-    /// a rewrite (where IDs taken from the file's own records would repeat).
+    /// a partial page inside, an extend, a partial page past every old extent, a clear and a
+    /// rewrite (where IDs taken from the file's own records would repeat), then a rename
+    /// that replaces a file with extents and a remove of a file with extents.
     const STEPS: &[Step] = &[
         Step::Setup,
-        Step::Write(0, 0xA1, 3 * PAGE_SIZE),
-        Step::Write(4000, 0xB2, 200),
-        Step::Truncate(PAGE + 100),
-        Step::Write(50, 0xC3, 10),
-        Step::Truncate(3 * PAGE + 5),
-        Step::Write(3 * PAGE, 0xD4, 2),
-        Step::Truncate(0),
-        Step::Write(0, 0xE5, 7),
+        Step::Create("f"),
+        Step::Write("f", 0, 0xA1, 3 * PAGE_SIZE),
+        Step::Write("f", 4000, 0xB2, 200),
+        Step::Truncate("f", PAGE + 100),
+        Step::Write("f", 50, 0xC3, 10),
+        Step::Truncate("f", 3 * PAGE + 5),
+        Step::Write("f", 3 * PAGE, 0xD4, 2),
+        Step::Truncate("f", 0),
+        Step::Write("f", 0, 0xE5, 7),
+        Step::Create("g"),
+        Step::Write("g", 0, 0xF6, 2 * PAGE_SIZE + 10),
+        Step::Replace("g", "f"),
+        Step::Create("h"),
+        Step::Write("h", 0, 0x17, 3 * PAGE_SIZE),
+        Step::Remove("h"),
     ];
 
-    fn file_handle() -> ObjectInfo {
-        ObjectInfo {
-            dataset: A,
-            id: OBJECT_ID_BASE + 2,
-            epoch: 2,
-            parent: A,
-            revision: 0,
-            length: 0,
-            kind: ObjectKind::File,
-            name: b"f".to_vec(),
-        }
-    }
+    /// The files of one generation by name, or `None` before the dataset exists.
+    type Files = Option<BTreeMap<&'static str, Vec<u8>>>;
 
-    fn model_step(bytes: &mut Option<Vec<u8>>, step: Step) {
+    fn model_step(files: &mut Files, step: Step) {
+        if let Step::Setup = step {
+            *files = Some(BTreeMap::new());
+            return;
+        }
+        let files = files.as_mut().unwrap();
         match step {
-            Step::Setup => *bytes = Some(Vec::new()),
-            Step::Write(offset, byte, len) => {
-                let bytes = bytes.as_mut().unwrap();
+            Step::Setup => {}
+            Step::Create(name) => {
+                files.insert(name, Vec::new());
+            }
+            Step::Write(name, offset, byte, len) => {
+                let bytes = files.get_mut(name).unwrap();
                 let end = offset as usize + len;
                 if bytes.len() < end {
                     bytes.resize(end, 0);
                 }
                 bytes[offset as usize..end].fill(byte);
             }
-            Step::Truncate(length) => bytes.as_mut().unwrap().resize(length as usize, 0),
+            Step::Truncate(name, length) => files.get_mut(name).unwrap().resize(length as usize, 0),
+            Step::Remove(name) => {
+                files.remove(name);
+            }
+            Step::Replace(from, to) => {
+                let moved = files.remove(from).unwrap();
+                files.insert(to, moved);
+            }
         }
     }
 
@@ -1501,24 +1522,42 @@ mod extent_crashes {
         step: Step,
         faults: ObjectFaults,
     ) -> Result<Committed, ObjectError> {
-        let file = file_handle();
         let scope = Scope::dataset(A);
         commit_objects(volume, &Nfc, |w| {
             w.inject_faults(faults);
+            let lookup = |w: &mut clean_slate_store::slatefs::ObjectWriter<'_>, name: &str| {
+                w.reader().lookup(&scope, A, name.as_bytes())
+            };
             match step {
                 Step::Setup => {
                     let root = w.create_dataset(DatasetClass::User, 1)?;
-                    let made = w.create(&scope, root.id, b"f", ObjectKind::File, None)?;
-                    assert_eq!(
-                        (root.dataset, made.id, made.epoch),
-                        (A, file.id, file.epoch)
-                    );
+                    assert_eq!(root.dataset, A);
                 }
-                Step::Write(offset, byte, len) => {
+                Step::Create(name) => {
+                    w.create(&scope, A, name.as_bytes(), ObjectKind::File, None)?;
+                }
+                Step::Write(name, offset, byte, len) => {
+                    let file = lookup(w, name)?;
                     w.write_at(&scope, file.id, file.epoch, offset, &vec![byte; len], None)?;
                 }
-                Step::Truncate(length) => {
+                Step::Truncate(name, length) => {
+                    let file = lookup(w, name)?;
                     w.truncate(&scope, file.id, file.epoch, length, None)?;
+                }
+                Step::Remove(name) => {
+                    w.remove(&scope, A, name.as_bytes(), None)?;
+                }
+                Step::Replace(from, to) => {
+                    w.rename(&Rename {
+                        from: scope,
+                        from_parent: A,
+                        from_name: from.as_bytes(),
+                        to: scope,
+                        to_parent: A,
+                        to_name: to.as_bytes(),
+                        replace: true,
+                        expected_revision: None,
+                    })?;
                 }
             }
             Ok(())
@@ -1526,36 +1565,60 @@ mod extent_crashes {
         .map(|(_, committed)| committed)
     }
 
-    fn contents(volume: &mut Volume<FaultDevice>) -> Result<Vec<u8>, ObjectError> {
-        let file = file_handle();
+    fn file(r: &mut ObjectReader<'_>, name: &str) -> Result<Option<ObjectInfo>, ObjectError> {
+        match r.lookup(&Scope::dataset(A), A, name.as_bytes()) {
+            Ok(info) => Ok(Some(info)),
+            Err(ObjectError::NotFound) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Every workload file's bytes, read back through `read_at`.
+    fn contents(
+        volume: &mut Volume<FaultDevice>,
+    ) -> Result<BTreeMap<&'static str, Vec<u8>>, ObjectError> {
         let scope = Scope::dataset(A);
         read_objects(volume, &Nfc, |r| {
-            let length = r.open(&scope, file.id, file.epoch)?.length;
-            let mut out = vec![0u8; length as usize];
-            let mut at = 0;
-            while at < out.len() {
-                let end = out.len().min(at + 65536);
-                let got = r.read_at(&scope, file.id, file.epoch, at as u64, &mut out[at..end])?;
-                assert!(got > 0);
-                at += got;
+            let mut files = BTreeMap::new();
+            for name in NAMES {
+                let Some(info) = file(r, name)? else {
+                    continue;
+                };
+                let mut out = vec![0u8; info.length as usize];
+                let mut at = 0;
+                while at < out.len() {
+                    let end = out.len().min(at + 65536);
+                    let got =
+                        r.read_at(&scope, info.id, info.epoch, at as u64, &mut out[at..end])?;
+                    assert!(got > 0);
+                    at += got;
+                }
+                files.insert(name, out);
             }
-            Ok(out)
+            Ok(files)
         })
     }
 
-    fn extent_ids(volume: &mut Volume<FaultDevice>) -> Result<Vec<u64>, ObjectError> {
-        let file = file_handle();
+    /// The extent IDs of the named files that exist.
+    fn extent_ids(
+        volume: &mut Volume<FaultDevice>,
+        names: &[&str],
+    ) -> Result<Vec<u64>, ObjectError> {
         read_objects(volume, &Nfc, |r| {
-            Ok(r.extent_map(
-                &Scope::dataset(A),
-                file.id,
-                file.epoch,
-                0,
-                MAX_EXTENT_MAP_ENTRIES,
-            )?
-            .iter()
-            .map(|extent| extent.id)
-            .collect())
+            let mut ids = Vec::new();
+            for name in names {
+                if let Some(info) = file(r, name)? {
+                    let map = r.extent_map(
+                        &Scope::dataset(A),
+                        info.id,
+                        info.epoch,
+                        0,
+                        MAX_EXTENT_MAP_ENTRIES,
+                    )?;
+                    ids.extend(map.iter().map(|extent| extent.id));
+                }
+            }
+            Ok(ids)
         })
     }
 
@@ -1563,8 +1626,7 @@ mod extent_crashes {
         device: FaultDevice,
         acked: u64,
         in_flight: Option<u64>,
-        /// The file's bytes in each generation (`None` before it exists).
-        models: BTreeMap<u64, Option<Vec<u8>>>,
+        models: BTreeMap<u64, Files>,
         /// Every extent ID an acknowledged generation held.
         acked_ids: Vec<u64>,
         first_op: usize,
@@ -1586,7 +1648,7 @@ mod extent_crashes {
         let mut volume = Volume::mount(device.clone(), MountOptions::default())
             .map_err(|e| format!("mount: {:?}", e.error))?;
         run.first_op = device.log().len();
-        let mut model = None;
+        let mut model: Files = None;
         for step in STEPS {
             let generation = volume.generation() + 1;
             let mut next = model.clone();
@@ -1595,7 +1657,7 @@ mod extent_crashes {
                 Ok(Committed::Published {
                     generation: got, ..
                 }) if got == generation => {
-                    let ids = extent_ids(&mut volume).map_err(|e| format!("map: {e:?}"))?;
+                    let ids = extent_ids(&mut volume, &NAMES).map_err(|e| format!("map: {e:?}"))?;
                     for id in ids {
                         if run.acked_ids.contains(&id) {
                             continue;
@@ -1624,7 +1686,8 @@ mod extent_crashes {
     }
 
     /// Mounts `image` and checks it: the acknowledged or in-flight generation with exactly
-    /// its bytes, clean scrubs, and a new extent whose ID is above every acknowledged one.
+    /// its files and bytes, clean scrubs, and a new extent whose ID is above every
+    /// acknowledged one.
     fn check_image(run: &Run, image: &[u8], faults: ObjectFaults) -> Result<(), String> {
         let mut volume = Volume::mount(DISK.device_from_image(image), MountOptions::default())
             .map_err(|e| format!("mount refused: {:?}", e.error))?;
@@ -1646,9 +1709,9 @@ mod extent_crashes {
         let Some(model) = run.models[&found].clone() else {
             return Ok(());
         };
-        let bytes = contents(volume).map_err(|e| format!("read: {e:?}"))?;
-        if bytes != model {
-            return Err(format!("generation {found}: the file's bytes differ"));
+        let files = contents(volume).map_err(|e| format!("read: {e:?}"))?;
+        if files != model {
+            return Err(format!("generation {found}: the files differ"));
         }
         let directory = volume.directory().map_err(|e| format!("{e:?}"))?;
         let security = volume.security().map_err(|e| format!("{e:?}"))?;
@@ -1659,13 +1722,14 @@ mod extent_crashes {
             return Err(format!("findings {:?}", report.findings));
         }
         check_scrub(volume)?;
-        // A new extent: its ID may not repeat or fall below an acknowledged one.
-        let probe = engine_step(volume, Step::Write(0, 0x5A, PAGE_SIZE), faults)
-            .map_err(|e| format!("probe: {e:?}"))?;
-        if !matches!(probe, Committed::Published { .. }) {
-            return Err("the probe published nothing".into());
+        // A new extent in a new file: its ID may not repeat or fall below an acknowledged one.
+        for step in [Step::Create(PROBE), Step::Write(PROBE, 0, 0x5A, PAGE_SIZE)] {
+            let probe = engine_step(volume, step, faults).map_err(|e| format!("probe: {e:?}"))?;
+            if !matches!(probe, Committed::Published { .. }) {
+                return Err("the probe published nothing".into());
+            }
         }
-        let ids = extent_ids(volume).map_err(|e| format!("{e:?}"))?;
+        let ids = extent_ids(volume, &[PROBE]).map_err(|e| format!("{e:?}"))?;
         let new = ids.first().copied().ok_or("the probe left no extent")?;
         if run.acked_ids.iter().any(|acked| *acked >= new) {
             return Err(format!(
@@ -1677,7 +1741,8 @@ mod extent_crashes {
     }
 
     /// Crashes again inside the read-write mount of `image` (which may complete an
-    /// interrupted publication and restore redundancy), then checks the result.
+    /// interrupted publication and restore redundancy), at one sampled operation, then
+    /// checks the result.
     fn crash_during_recovery(
         run: &Run,
         image: &[u8],
@@ -1760,10 +1825,10 @@ mod extent_crashes {
     }
 
     #[test]
-    fn partial_page_writes_and_truncates_survive_a_crash_at_every_boundary() {
+    fn partial_page_writes_truncates_removes_and_replaces_survive_a_crash_at_every_boundary() {
         let started = std::time::Instant::now();
         let (points, cases) = check_crashes(ObjectFaults::default(), true).unwrap();
-        assert!(points > 60, "{points} crash points");
+        assert!(points > 100, "{points} crash points");
         eprintln!(
             "{points} crash points, {cases} cases in {:.2?}",
             started.elapsed()

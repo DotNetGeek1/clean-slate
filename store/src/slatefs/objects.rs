@@ -56,7 +56,7 @@ use core::ops::Bound;
 use clean_slate_block::BlockDevice;
 
 use super::codec::{read_array, read_u16, read_u64, read_u8, PageRef, PAGE_REF_BYTES};
-use super::extents::{decode_extent, pages_for, Extent};
+use super::extents::{check_extents, decode_extent, pages_for, Extent};
 use super::geometry::PageStore;
 use super::node::TreeId;
 use super::planner::SpaceTransaction;
@@ -1748,6 +1748,27 @@ pub enum NamespaceFinding {
         object: u64,
         index: u64,
     },
+    /// An extent ID another extent on the volume already holds; reported at every holder
+    /// after the first the scrub reads (#543).
+    DuplicateExtentId {
+        id: u64,
+        dataset: u64,
+        object: u64,
+        index: u64,
+    },
+    /// An extent born after the generation scrubbed (#543).
+    ExtentBornLater {
+        dataset: u64,
+        object: u64,
+        index: u64,
+    },
+    /// A file's last, partial page holds a non-zero byte past the file's length, which a
+    /// later extend would reveal (#543).
+    ExtentTailNotZero {
+        dataset: u64,
+        object: u64,
+        index: u64,
+    },
 }
 
 /// What [`check_namespace`] found.
@@ -1900,6 +1921,8 @@ pub fn check_namespace(
             });
         }
     }
+    // Extent ID -> its first (dataset, object, index): extent IDs are volume-wide (#543).
+    let mut extent_owners = BTreeMap::new();
     for (&dataset, records) in &datasets {
         if !classes.contains(&dataset) {
             report
@@ -1907,6 +1930,15 @@ pub fn check_namespace(
                 .push(NamespaceFinding::ClassMismatch { dataset });
         }
         check_dataset(dataset, records, &fences, &volume, &mut report.findings);
+        check_extents(
+            store,
+            dataset,
+            &records.objects,
+            &records.extents,
+            generation,
+            &mut extent_owners,
+            &mut report.findings,
+        )?;
     }
     Ok(report)
 }
