@@ -4,6 +4,8 @@
 #     (which `cargo test -p xtask` and `cargo xtask kernel-host-tests` read from pr.yml) has one home.
 #   - upload-artifact is v3: Gitea does not implement the v4 artifact service.
 #   - apt-get runs without sudo when the job container is already root and has no sudo.
+#   - QEMU and OVMF are installed with plain apt-get, not .github/actions/install-qemu: that action
+#     caches the .deb files with actions/cache and keys on the GitHub runner image (#698).
 # Every other step is a copy: a change to a step in pr.yml needs the same change here.
 name: Build
 
