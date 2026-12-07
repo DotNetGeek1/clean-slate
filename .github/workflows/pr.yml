@@ -624,9 +624,7 @@ jobs:
           key: cs-run
 
       - name: Install QEMU and OVMF
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 ovmf
+        uses: ./.github/actions/install-qemu
 
       - name: cs run under QEMU
         env:
@@ -655,9 +653,7 @@ jobs:
           key: acceptance-${{ matrix.shard }}
 
       - name: Install QEMU and OVMF
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 ovmf
+        uses: ./.github/actions/install-qemu
 
       # test-m9 and test-m10 run each of their constituents once; --exhaustive does not repeat them.
       # The four shards together run every lane of --exhaustive exactly once (the quick job checks that).
