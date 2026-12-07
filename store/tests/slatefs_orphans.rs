@@ -25,10 +25,10 @@ use clean_slate_store::slatefs::{
     NamespaceFinding, ObjectError, ObjectFaults, ObjectInfo, ObjectKind, ObjectReader,
     ObjectWriter, Orphan, OrphanKind, PageRef, PageStore, Rename, ResultObject, Scope, SessionId,
     SlateError, TreeId, TreeIdentity, Volume, DEFAULT_HELD_PAYLOAD, DIRECTORY_DATASET_TAG,
-    INCOMPAT_ORPHAN_RECORDS, INCOMPAT_OUTCOME_RECORDS, KNOWN_INCOMPATIBLE, MAX_IO_BYTES,
-    MAX_PAYLOAD_PAGES, MAX_TEMPORARIES, OBJECT_ID_BASE, ORPHAN_VALUE_BYTES, PAGE_REF_BYTES,
-    PAGE_SIZE, RECORD_VERSION, SECURITY_TOMBSTONE_TAG, SELECTOR_CRC_OFFSET, STATUS_OK,
-    TEMPORARY_NAME, UNMOUNTABLE_INCOMPATIBLE,
+    HOUSEKEEPING_FAILURE_BOUND, INCOMPAT_ORPHAN_RECORDS, INCOMPAT_OUTCOME_RECORDS,
+    KNOWN_INCOMPATIBLE, MAX_IO_BYTES, MAX_PAYLOAD_PAGES, MAX_TEMPORARIES, OBJECT_ID_BASE,
+    ORPHAN_VALUE_BYTES, PAGE_REF_BYTES, PAGE_SIZE, RECORD_VERSION, SECURITY_TOMBSTONE_TAG,
+    SELECTOR_CRC_OFFSET, STATUS_OK, TEMPORARY_NAME, UNMOUNTABLE_INCOMPATIBLE,
 };
 use slatefs_testkit::{check_scrub, Disk};
 
@@ -2667,22 +2667,115 @@ fn r2_an_extent_naming_a_page_another_extent_holds_stops_cleanup_loudly() {
 }
 
 #[test]
-fn r2_a_failure_that_never_clears_is_bounded_and_answers_every_request() {
+fn r2_a_failure_that_never_clears_suspends_housekeeping_and_clients_carry_on() {
     let (coord, temp) = coordinator_with_temporary(coordinator_device());
     let (volume, _) = coord.into_parts();
-    let reads = std::rc::Rc::new(std::cell::Cell::new(0));
-    let fail = std::rc::Rc::new(std::cell::Cell::new(None));
     let failing = std::rc::Rc::new(std::cell::Cell::new(false));
     let flaky = FlakyReads {
         inner: volume.into_device(),
-        reads,
-        fail_at: fail,
+        reads: std::rc::Rc::new(std::cell::Cell::new(0)),
+        fail_at: std::rc::Rc::new(std::cell::Cell::new(None)),
         failing: failing.clone(),
     };
     let volume = Volume::mount_with_cache(flaky, MountOptions::default(), 0).unwrap();
     let mut coord = Coordinator::start_boot(volume, Nfc, CoordinatorOptions::default()).unwrap();
-    // A begun operation holding staged payload.
-    let client = SessionId::new(coord.boot_epoch(), 9);
+    assert!(coord.orphans_waiting());
+    // A begun and a queued client request, around a device that fails every read.
+    let begun = SessionId::new(coord.boot_epoch(), 9);
+    let queued = SessionId::new(coord.boot_epoch(), 10);
+    coord.admit(begun).unwrap();
+    coord.admit(queued).unwrap();
+    let Begun::Operation(begun_op) = coord.begin(begun, 1).unwrap() else {
+        panic!()
+    };
+    let create = |name: &str| Mutation::Create {
+        scope: scope(),
+        folder: A,
+        name: name.as_bytes().to_vec(),
+        kind: ObjectKind::File,
+        expected_revision: None,
+    };
+    coord.stage(begun_op, create("begun")).unwrap();
+    failing.set(true);
+    let mut calls = 0;
+    while coord.housekeeping_failed().is_none() && calls < 10 {
+        coord.run_once().unwrap();
+        calls += 1;
+    }
+    assert_eq!(
+        calls, HOUSEKEEPING_FAILURE_BOUND as usize,
+        "suspended after the bound"
+    );
+    // Reported, not fatal: the real error, no fail-closed state.
+    assert!(coord.housekeeping_failed().is_some());
+    assert_eq!(coord.cleanup_error(), None);
+    assert!(!coord.is_poisoned());
+    // Suspended: idle calls do nothing, nothing is answered `Refused(Corrupt)`.
+    let generation = coord.volume().generation();
+    for _ in 0..5 {
+        assert_eq!(coord.run_once(), Ok(Vec::new()));
+    }
+    assert_eq!(coord.volume().generation(), generation);
+    // The device recovers: both client requests commit.
+    failing.set(false);
+    coord.commit(begun_op).unwrap();
+    let Begun::Operation(queued_op) = coord.begin(queued, 1).unwrap() else {
+        panic!()
+    };
+    coord.stage(queued_op, create("queued")).unwrap();
+    coord.commit(queued_op).unwrap();
+    let done = coord.run().unwrap();
+    assert_eq!(done.len(), 2);
+    for completion in &done {
+        assert_eq!(status(completion), STATUS_OK);
+    }
+    assert_eq!(coord.held_payload(), 0);
+    // The published group lifted the suspension: idle calls finish the cleanup and clear it.
+    let mut idle = 0;
+    while coord.housekeeping_pending() {
+        coord.run_once().unwrap();
+        idle += 1;
+        assert!(idle < 20, "cleanup does not finish");
+    }
+    assert_eq!(coord.housekeeping_failed(), None);
+    assert!(check_orphan_records(coord.volume_mut()).unwrap().is_empty());
+    assert_eq!(
+        coord.read(|r| r.open(&scope(), temp.id, temp.epoch)).err(),
+        Some(ObjectError::NotFound)
+    );
+}
+
+#[test]
+fn retention_under_a_device_failure_waits_and_never_fails_a_client() {
+    // Boot 1 holds outcome records; on boot 3 they are retired (#544's retention).
+    let (coord, _) = coordinator_with_temporary(coordinator_device());
+    let (volume, _) = coord.into_parts();
+    let volume = Volume::mount(volume.into_device(), MountOptions::default()).unwrap();
+    let coord = Coordinator::start_boot(volume, Nfc, CoordinatorOptions::default()).unwrap();
+    let (volume, _) = coord.into_parts();
+    let failing = std::rc::Rc::new(std::cell::Cell::new(false));
+    let flaky = FlakyReads {
+        inner: volume.into_device(),
+        reads: std::rc::Rc::new(std::cell::Cell::new(0)),
+        fail_at: std::rc::Rc::new(std::cell::Cell::new(None)),
+        failing: failing.clone(),
+    };
+    let volume = Volume::mount_with_cache(flaky, MountOptions::default(), 0).unwrap();
+    let mut coord = Coordinator::start_boot(volume, Nfc, CoordinatorOptions::default()).unwrap();
+    assert_eq!(coord.boot_epoch(), 3);
+    let waiting = coord.retiring();
+    assert!(waiting > 0, "boot 1's records wait for removal");
+    failing.set(true);
+    for _ in 0..10 {
+        assert_eq!(coord.run_once(), Ok(Vec::new()));
+    }
+    // Retention waits: no fail-closed state, the records still wait, clients unaffected.
+    assert_eq!(coord.cleanup_error(), None);
+    assert!(!coord.is_poisoned());
+    assert!(coord.housekeeping_failed().is_some());
+    assert_eq!(coord.retiring(), waiting);
+    failing.set(false);
+    let client = SessionId::new(3, 9);
     coord.admit(client).unwrap();
     let Begun::Operation(op) = coord.begin(client, 1).unwrap() else {
         panic!()
@@ -2690,40 +2783,27 @@ fn r2_a_failure_that_never_clears_is_bounded_and_answers_every_request() {
     coord
         .stage(
             op,
-            Mutation::Write {
+            Mutation::Create {
                 scope: scope(),
-                file: temp.id,
-                epoch: temp.epoch,
-                offset: 0,
-                data: vec![1; 100],
+                folder: A,
+                name: b"after".to_vec(),
+                kind: ObjectKind::File,
                 expected_revision: None,
             },
         )
         .unwrap();
-    // Every read fails from now on: idle calls cannot clean up.
-    failing.set(true);
-    let mut calls = 0;
-    while coord.cleanup_error().is_none() && !coord.is_poisoned() && calls < 10 {
+    coord.commit(op).unwrap();
+    let made = coord.run().unwrap().remove(0);
+    assert_eq!(status(&made), STATUS_OK);
+    let mut idle = 0;
+    while coord.housekeeping_pending() {
         coord.run_once().unwrap();
-        calls += 1;
+        idle += 1;
+        assert!(idle < 20, "retention does not finish");
     }
-    failing.set(false);
-    assert!(calls <= 3, "{calls} idle calls before it stopped");
-    assert!(coord.cleanup_error().is_some(), "the failure is reported");
-    // The begun operation gets its definite answer and its bytes back.
-    let answered = coord.run_once().unwrap();
-    assert_eq!(answered.len(), 1);
-    assert_eq!(answered[0].operation, op);
-    assert_eq!(
-        answered[0].disposition,
-        Disposition::Refused(ObjectError::Corrupt)
-    );
-    assert_eq!(coord.held_payload(), 0);
+    assert_eq!(coord.retiring(), 0);
+    assert_eq!(coord.housekeeping_failed(), None);
 }
-
-// ---------------------------------------------------------------------------------------
-// Housekeeping refused for space waits; it never fails the coordinator closed.
-// ---------------------------------------------------------------------------------------
 
 #[test]
 fn s1_a_cleanup_refused_for_space_waits_and_never_fails_closed() {
