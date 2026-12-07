@@ -1121,6 +1121,9 @@ pub struct ObjectWriter<'w> {
     /// Every dataset's data-tree root in D(N + 1), read once per transaction and kept in step
     /// with the writer's own changes.
     roots: Option<Vec<(u64, PageRef)>>,
+    /// Set when an operation was refused for the transaction's budget (#544): see
+    /// [`ObjectWriter::refuse_for_budget`].
+    budget_refused: bool,
 }
 
 impl<'w> ObjectWriter<'w> {
@@ -1155,12 +1158,28 @@ impl<'w> ObjectWriter<'w> {
             writes: 0,
             poisoned: None,
             roots: None,
+            budget_refused: false,
         })
     }
 
     /// Whether an operation failed after it started writing (see the type's notes).
     pub const fn poisoned(&self) -> Option<ObjectError> {
         self.poisoned
+    }
+
+    /// Marks `error` (`NoSpace` or `TooLarge`) as a refusal for the transaction's budget,
+    /// which depends on what earlier operations of the transaction did, rather than a
+    /// permanent property of the request (#544): the coordinator retries such an operation
+    /// in the next transaction instead of recording it. The error the client sees is
+    /// unchanged. Every budget check that refuses before writing returns through this.
+    pub fn refuse_for_budget(&mut self, error: ObjectError) -> ObjectError {
+        self.budget_refused = true;
+        error
+    }
+
+    /// Whether an operation was refused for the budget since the last call; clears the mark.
+    pub fn take_budget_refusal(&mut self) -> bool {
+        core::mem::take(&mut self.budget_refused)
     }
 
     /// Runs one operation: refused if the writer is poisoned, and poisons it (and marks the

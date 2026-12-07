@@ -46,6 +46,12 @@
 //!   refuses.
 //! - [`VolumeRecord`]: the security tree's volume record (tag 0x01).
 //!
+//! The serial commit coordinator (FS2, #544, section 6) sits above the object layer:
+//!
+//! - [`Coordinator`]: group commit of queued requests, sessions bound to the durable boot
+//!   epoch, and exactly-once [`Outcome`] records (security tag 0x05) published in the same
+//!   commit as each request's mutation; the engine API's `begin()` and `commit(operation_id)`.
+//!
 //! The page cache and the dirty page plan (FS2, #557, section 9) bound the engine's memory:
 //!
 //! - [`PageCache`]: a clean cache of validated node pages under a fixed byte budget
@@ -74,6 +80,7 @@
 mod banks;
 mod cache;
 mod codec;
+mod coordinator;
 pub mod crypto;
 mod deferred;
 mod extents;
@@ -95,8 +102,18 @@ pub use banks::{CopyFinding, SelectorReport};
 pub use cache::CacheFault;
 pub use cache::{CacheStats, PageCache, DEFAULT_CACHE_BYTES};
 pub use codec::{
-    Features, MountMode, PageRef, INCOMPAT_ENCRYPTED_EXTENTS, KNOWN_COMPATIBLE, KNOWN_INCOMPATIBLE,
-    KNOWN_READ_ONLY_COMPATIBLE, PAGE_REF_BYTES, UNMOUNTABLE_INCOMPATIBLE,
+    Features, MountMode, PageRef, INCOMPAT_ENCRYPTED_EXTENTS, INCOMPAT_OUTCOME_RECORDS,
+    KNOWN_COMPATIBLE, KNOWN_INCOMPATIBLE, KNOWN_READ_ONLY_COMPATIBLE, PAGE_REF_BYTES,
+    UNMOUNTABLE_INCOMPATIBLE,
+};
+#[cfg(feature = "test-hooks")]
+pub use coordinator::CoordinatorFaults;
+pub use coordinator::{
+    check_outcome_records, outcome_key, Begun, Completion, Coordinator, CoordinatorOptions,
+    Disposition, Mutation, OpenError, OperationId, Outcome, ResultObject, SessionId,
+    MAX_GROUP_OPERATIONS, MAX_OPERATION_MUTATIONS, MAX_RESULT_BYTES, MAX_SESSIONS,
+    OUTCOME_KEY_BYTES, OUTCOME_VALUE_FIXED_BYTES, RETIRE_BATCH, SECURITY_OUTCOME_TAG,
+    SESSION_ID_BYTES, STATUS_OK,
 };
 pub use deferred::{
     deferred_nodes_needed, encode_deferred_list, read_deferred_list, DeferredList, EncodedPage,

@@ -1,0 +1,1496 @@
+//! The serial commit coordinator, sessions and exactly-once outcome records (FS2, #544):
+//! `docs/SLATEFS-CORE.md` section 6 ("The coordinator is serial..." and the session
+//! paragraph), section 4 (security tag 0x05) and the engine API's `begin()` and
+//! `commit(operation_id)` of section 7.
+//!
+//! **One serial coordinator.** A [`Coordinator`] owns the mounted [`Volume`]: only it commits,
+//! one transaction at a time, and reads ([`Coordinator::read`]) borrow it exclusively, so there
+//! is one modifying transaction and one consistent read at a time and no reader stays pinned
+//! across a commit. A client's request is an operation: [`Coordinator::begin`] checks its
+//! session and sequence, [`Coordinator::stage`] adds its mutations and
+//! [`Coordinator::commit`] validates it and queues it. [`Coordinator::run_once`] then builds
+//! one transaction from as many queued operations as fit (group commit, at most
+//! [`CoordinatorOptions::max_group`]) and publishes it; requests queued while it runs wait for
+//! the next. Each operation keeps its own outcome and gets its own [`Completion`]:
+//!
+//! - an operation that fails validation before it writes anything is answered alone, its
+//!   failure recorded as its outcome in the group's commit, and the group goes on;
+//! - a budget refusal of an operation that is not first in the transaction may depend on what
+//!   the members before it did (pages they freed or took), so it and everything after it
+//!   wait for the next transaction, whether or not it wrote; only an operation that is first
+//!   records such a failure. A budget refusal is one its check marked with
+//!   [`ObjectWriter::refuse_for_budget`] (the client still sees `NoSpace` or `TooLarge`), or
+//!   an engine `NoSpace`/`TooLarge` that poisoned the object writer mid-write; a semantic
+//!   refusal (the depth limit, ID exhaustion) is recorded at once and never cuts the group.
+//!   Each deferral commits the members before it and the deferred operation is first next
+//!   time, so nothing loops or starves, and queue order is kept;
+//! - an operation that fails after it wrote (a later mutation of the same operation, or an
+//!   engine error that poisoned the transaction) cannot be cut out of a staged transaction,
+//!   so the transaction is discarded (nothing was written) and rebuilt from the same base
+//!   without that operation's mutations: its failure is recorded as its outcome, or, when the
+//!   failure is the transaction budget (`NoSpace`, `TooLarge`) and operations came before it,
+//!   it and everything after it wait for the next transaction;
+//! - a commit the planner refuses before writing is retried with the first half of the group
+//!   (the rest wait); a single operation it refuses is answered with the error, unrecorded;
+//! - nothing is acknowledged before the selector that holds it is durable: every
+//!   [`Disposition::Durable`] completion comes from a published generation. An I/O error once
+//!   the writes started poisons the coordinator and answers every request in flight
+//!   [`Disposition::Unknown`]; the caller reopens the volume ([`Coordinator::into_parts`],
+//!   `Volume::reopen`, [`Coordinator::resume`]) and clients use [`Coordinator::inquire`].
+//!
+//! **Sessions.** A session ID is 16 bytes the caller supplies (the kernel attests it): the boot
+//! epoch, then the kernel's session number, both big-endian ([`SessionId`]). A new boot calls
+//! [`Coordinator::start_boot`], which advances the volume record's boot epoch in a commit of
+//! its own before any client is accepted; a same-boot service restart calls
+//! [`Coordinator::resume`] with the boot epoch it was given, which writes nothing. A session
+//! of another boot epoch is never admitted ([`ObjectError::Stale`]): after a reboot old
+//! sessions are invalid, and only [`Coordinator::inquire`] still answers, for the previous boot's.
+//! Admission is bounded ([`CoordinatorOptions::max_sessions`], at most [`MAX_SESSIONS`]),
+//! counting the current boot's sessions only (every one with an outcome record and every
+//! admitted one), and refused with [`ObjectError::NoSpace`] before the bound would be passed.
+//!
+//! **Retention (owner decision, 2026-12-07: keep the previous boot only).** A coordinator of
+//! boot epoch E keeps the records of boots E and E − 1, so a client that crashed with the
+//! previous boot can still inquire. Records of older boots are removed by ordinary
+//! transactions of their own, at most [`RETIRE_BATCH`] per commit (smaller if the volume
+//! refuses), which [`Coordinator::run_once`] runs only when nothing is queued; a refused batch
+//! waits and never fails or stalls the boot. Under a queue that never empties retirement
+//! would wait for ever, so the storage service (#550) must call [`Coordinator::run`] (which
+//! retires once the queue drains) or an idle [`Coordinator::run_once`] whenever it has no
+//! request to submit; [`Coordinator::retiring`] says how much waits. A removal commit that
+//! poisons the writer is reported by [`Coordinator::is_poisoned`], never by turning
+//! completions already collected into an error. The boot epoch's own commit comes first, alone,
+//! so it is durable before any admission. Unfinished retirement is safe: the records waiting
+//! for removal belong to sessions that are never admitted (their epoch is older), they do not
+//! count against the bound, and inquiry answers [`ObjectError::UnknownOutcome`] for them
+//! whether or not the record is still there. After a crash part-way, the next coordinator
+//! (a same-boot [`Coordinator::resume`] or a new boot) finds the remaining old records on the
+//! volume and goes on; the set is recomputed from the boot epoch, so it never holds a record
+//! of the current or the previous boot. The tree holds at most two boots' bounds of records
+//! plus those still waiting.
+//!
+//! **The kernel contract (a requirement on the storage service, #550, which must meet and
+//! test it).** The engine sees a session only as the 16 bytes it is given and keeps no durable
+//! trace of a session beyond its outcome record, so it relies on the caller for three things:
+//!
+//! 1. a kernel session number is never reused within a boot epoch (a reused number would be
+//!    taken for the old session: its next sequence, or its recorded outcome returned as a
+//!    duplicate to another client);
+//! 2. a session that was ended ([`Coordinator::end_session`]) is never presented again: one
+//!    coordinator refuses it for the rest of its life, but after its record is removed and the
+//!    service restarts ([`Coordinator::resume`]) nothing durable remembers it, and its
+//!    sequence 1 would run again;
+//! 3. every new boot calls [`Coordinator::start_boot`], never [`Coordinator::resume`], and
+//!    `resume` is called only for the boot epoch whose `start_boot` succeeded on this boot.
+//!
+//! Clause 1 relies on uniqueness within a boot, not on any order of session numbers. The
+//! coordinator's in-memory set of ended sessions grows by one entry per session ended in the
+//! current boot.
+//!
+//! What the engine itself enforces: sessions of another boot epoch are refused, sequences
+//! never go back against the durable record, and within one coordinator's life an ended
+//! session is not admitted again.
+//!
+//! **Outcome records** (security tag 0x05, key the tag and the session ID; the layout is
+//! [`Outcome::encode`]). Each session has one, holding its latest request's sequence, its
+//! status (0 or a v2 status code), up to [`MAX_RESULT_BYTES`] of result and the generation
+//! that published it, written in the same transaction as the request's mutations. One
+//! outstanding mutating request per session; its sequence must be the latest plus one (the
+//! first is 1): the latest again returns the recorded outcome without running anything, an
+//! older one is [`ObjectError::Stale`] and a gap is refused ([`ObjectError::InvalidName`],
+//! v2 InvalidRequest). An outcome record only moves forward: a commit refuses a record whose
+//! sequence or generation is not above the one it replaces ([`Outcome::rewinds`],
+//! `SlateError::HighWaterRewound`). A record is removed only when the session ends
+//! ([`Coordinator::end_session`], once the kernel attests it cannot replay) or when its boot is
+//! older than the previous one (retention, below). Outcome records
+//! are a security-tree tag, so the coordinator writes them only on a volume with the
+//! incompatible feature [`INCOMPAT_OUTCOME_RECORDS`]: an engine that does not know them
+//! refuses the mount.
+//!
+//! A record whose generation is above the volume's was written by no commit of this volume's
+//! history: the coordinator refuses to open (or to read the record), [`ObjectError::Corrupt`],
+//! rather than serve it. That catches an inconsistent or planted tree; it is not rollback
+//! detection (a copy-on-write rollback simply lacks the newer record): mount's rule never to
+//! fall back behind an acknowledged generation (#541) is what protects against rollback. A 0x05 record on a volume without
+//! [`INCOMPAT_OUTCOME_RECORDS`] is refused too ([`ObjectError::Unsupported`];
+//! [`check_outcome_records`] reports it).
+//!
+//! **Inquiry.** [`Coordinator::inquire`] reads only the durable record, never repeats a
+//! request and never guesses: the recorded sequence returns its outcome, an older one is
+//! `Stale`, and anything else (no record, a later sequence, a request still queued or in
+//! flight) is [`ObjectError::UnknownOutcome`]. Only a writable coordinator answers: its
+//! volume was mounted read-write, and a read-write mount flushes before it reads the
+//! selectors, so what it reads is durable. A read-only mount neither flushes nor makes
+//! anything durable (it may serve a selector a poisoned writer left unflushed, which a power
+//! loss can still take away), so on a read-only coordinator every inquiry is
+//! `UnknownOutcome`, never a recorded success.
+//!
+//! **Read-only.** [`Coordinator::read_only`] never writes: it does not advance the boot epoch
+//! and admits no session ([`ObjectError::Unsupported`]); reads work, inquiries answer
+//! `UnknownOutcome`.
+
+use alloc::boxed::Box;
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::vec::Vec;
+use core::fmt;
+use core::ops::Bound;
+
+use clean_slate_block::BlockDevice;
+
+use super::codec::{MountMode, INCOMPAT_OUTCOME_RECORDS};
+#[cfg(feature = "test-hooks")]
+use super::objects::ObjectFaults;
+use super::objects::{
+    read_objects, DatasetClass, NameCheck, ObjectError, ObjectInfo, ObjectKind, ObjectReader,
+    ObjectWriter, Rename, Scope, MAX_NAME_BYTES,
+};
+use super::scrub::RECORD_VERSION;
+use super::tree::BTree;
+use super::volume::{Committed, Transaction, Volume};
+use super::SlateError;
+
+/// Security-tree tag of an outcome record.
+pub const SECURITY_OUTCOME_TAG: u8 = 0x05;
+/// Bytes in a session ID: boot epoch and kernel session number, u64 big-endian each.
+pub const SESSION_ID_BYTES: usize = 16;
+/// Bytes in an outcome key: the tag and the session ID.
+pub const OUTCOME_KEY_BYTES: usize = 1 + SESSION_ID_BYTES;
+/// The most result bytes an outcome record holds (section 4).
+pub const MAX_RESULT_BYTES: usize = 128;
+/// Bytes in an outcome value besides the result: version u8, sequence u64, status u64, result
+/// length u16, generation u64.
+pub const OUTCOME_VALUE_FIXED_BYTES: usize = 1 + 8 + 8 + 2 + 8;
+/// The status of a request that succeeded (v2 status 0, OK).
+pub const STATUS_OK: u16 = 0;
+/// The highest v2 status code (11, StaleCursor); an outcome record with a higher one is
+/// refused as incompatible.
+const LAST_STATUS: u16 = 11;
+/// The most sessions a coordinator counts at once: sessions with an outcome record on the
+/// volume plus admitted ones.
+pub const MAX_SESSIONS: usize = 1024;
+/// The most operations one group commit holds.
+pub const MAX_GROUP_OPERATIONS: usize = 64;
+/// The most outcome records one retirement commit removes.
+pub const RETIRE_BATCH: usize = 64;
+/// The most mutations one operation holds.
+pub const MAX_OPERATION_MUTATIONS: usize = 8;
+/// Bytes of an object in a result: dataset, ID, epoch, parent, revision, length (u64 LE
+/// each) and the kind code u8.
+const RESULT_OBJECT_BYTES: usize = 8 * 6 + 1;
+
+/// A session ID as the kernel attests it: 16 bytes, the boot epoch then the kernel's session
+/// number, both big-endian (an ordered key component).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SessionId([u8; SESSION_ID_BYTES]);
+
+impl SessionId {
+    /// The session ID of `kernel_session` in boot epoch `boot_epoch`.
+    pub fn new(boot_epoch: u64, kernel_session: u64) -> Self {
+        let mut bytes = [0u8; SESSION_ID_BYTES];
+        bytes[..8].copy_from_slice(&boot_epoch.to_be_bytes());
+        bytes[8..].copy_from_slice(&kernel_session.to_be_bytes());
+        Self(bytes)
+    }
+
+    /// The session ID the kernel attested, as bytes.
+    pub const fn from_bytes(bytes: [u8; SESSION_ID_BYTES]) -> Self {
+        Self(bytes)
+    }
+
+    pub const fn bytes(&self) -> [u8; SESSION_ID_BYTES] {
+        self.0
+    }
+
+    pub fn boot_epoch(&self) -> u64 {
+        let mut out = [0u8; 8];
+        out.copy_from_slice(&self.0[..8]);
+        u64::from_be_bytes(out)
+    }
+
+    pub fn kernel_session(&self) -> u64 {
+        let mut out = [0u8; 8];
+        out.copy_from_slice(&self.0[8..]);
+        u64::from_be_bytes(out)
+    }
+}
+
+/// The outcome record key of `session`: the tag, then the session ID.
+pub fn outcome_key(session: &SessionId) -> [u8; OUTCOME_KEY_BYTES] {
+    let mut key = [0u8; OUTCOME_KEY_BYTES];
+    key[0] = SECURITY_OUTCOME_TAG;
+    key[1..].copy_from_slice(&session.0);
+    key
+}
+
+/// A request's durable outcome: what its session's outcome record holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Outcome {
+    /// The request's sequence (at least 1).
+    pub sequence: u64,
+    /// [`STATUS_OK`], or the v2 status code of its failure.
+    pub status: u16,
+    /// At most [`MAX_RESULT_BYTES`]: for a success, the last mutation's result
+    /// ([`ResultObject`]); empty for a failure.
+    pub result: Vec<u8>,
+    /// The generation that published it.
+    pub generation: u64,
+}
+
+impl Outcome {
+    /// The record value, field by field: version u8 (1), sequence u64, status u64, result
+    /// length u16, the result bytes, generation u64 (integers little-endian; section 4's
+    /// order, u64 where section 4 states no width). Refuses a sequence or generation of 0, a
+    /// status above 11 and a result longer than [`MAX_RESULT_BYTES`].
+    pub fn encode(&self) -> Result<Vec<u8>, SlateError> {
+        let len = u16::try_from(self.result.len())
+            .ok()
+            .filter(|len| usize::from(*len) <= MAX_RESULT_BYTES);
+        let (Some(len), true) = (
+            len,
+            self.sequence != 0 && self.generation != 0 && self.status <= LAST_STATUS,
+        ) else {
+            return Err(SlateError::InvalidEncoding(super::Corruption::BadRecord));
+        };
+        let mut out = Vec::with_capacity(OUTCOME_VALUE_FIXED_BYTES + self.result.len());
+        out.push(RECORD_VERSION);
+        out.extend_from_slice(&self.sequence.to_le_bytes());
+        out.extend_from_slice(&u64::from(self.status).to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&self.result);
+        out.extend_from_slice(&self.generation.to_le_bytes());
+        Ok(out)
+    }
+
+    /// Decodes a record value. Another schema version or a status code this engine does not
+    /// know is incompatible ([`ObjectError::Unsupported`]); anything else out of shape (a
+    /// length that disagrees, a sequence or generation of 0) is [`ObjectError::Corrupt`].
+    pub fn decode(value: &[u8]) -> Result<Self, ObjectError> {
+        match value.first() {
+            Some(&RECORD_VERSION) => {}
+            Some(_) => return Err(ObjectError::Unsupported),
+            None => return Err(ObjectError::Corrupt),
+        }
+        let u64_at = |at: usize| -> Result<u64, ObjectError> {
+            let bytes = value.get(at..at + 8).ok_or(ObjectError::Corrupt)?;
+            let mut out = [0u8; 8];
+            out.copy_from_slice(bytes);
+            Ok(u64::from_le_bytes(out))
+        };
+        let sequence = u64_at(1)?;
+        let status = u64_at(9)?;
+        let len_bytes = value.get(17..19).ok_or(ObjectError::Corrupt)?;
+        let len = usize::from(u16::from_le_bytes([len_bytes[0], len_bytes[1]]));
+        if len > MAX_RESULT_BYTES || value.len() != OUTCOME_VALUE_FIXED_BYTES + len {
+            return Err(ObjectError::Corrupt);
+        }
+        let result = value
+            .get(19..19 + len)
+            .ok_or(ObjectError::Corrupt)?
+            .to_vec();
+        let generation = u64_at(19 + len)?;
+        if sequence == 0 || generation == 0 {
+            return Err(ObjectError::Corrupt);
+        }
+        let status = u16::try_from(status)
+            .ok()
+            .filter(|status| *status <= LAST_STATUS)
+            .ok_or(ObjectError::Unsupported)?;
+        Ok(Self {
+            sequence,
+            status,
+            result,
+            generation,
+        })
+    }
+
+    /// Whether `self` may not replace `earlier` in a session's record: every field is
+    /// classified. The sequence and the generation are monotonic, strictly (each replacement
+    /// is a later request in a later commit); the status and the result belong to the request
+    /// and are free.
+    pub const fn rewinds(&self, earlier: &Outcome) -> bool {
+        self.sequence <= earlier.sequence || self.generation <= earlier.generation
+    }
+
+    /// The request's failure, if it failed: its v2 status code.
+    pub const fn failure(&self) -> Option<u16> {
+        if self.status == STATUS_OK {
+            None
+        } else {
+            Some(self.status)
+        }
+    }
+}
+
+/// An object as a result carries it (no name: the client named it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResultObject {
+    pub dataset: u64,
+    pub id: u64,
+    pub epoch: u64,
+    pub parent: u64,
+    pub revision: u64,
+    pub length: u64,
+    pub kind: ObjectKind,
+}
+
+impl ResultObject {
+    fn encode(info: &ObjectInfo) -> Vec<u8> {
+        let mut out = Vec::with_capacity(RESULT_OBJECT_BYTES);
+        for field in [
+            info.dataset,
+            info.id,
+            info.epoch,
+            info.parent,
+            info.revision,
+            info.length,
+        ] {
+            out.extend_from_slice(&field.to_le_bytes());
+        }
+        out.push(info.kind.code());
+        out
+    }
+
+    /// The object at the start of a result: every success's result starts with one (a
+    /// rename's is followed by a replaced flag u8 and the replaced ID and epoch, u64 each).
+    pub fn decode(result: &[u8]) -> Option<Self> {
+        let u64_at = |at: usize| -> Option<u64> {
+            let mut out = [0u8; 8];
+            out.copy_from_slice(result.get(at..at + 8)?);
+            Some(u64::from_le_bytes(out))
+        };
+        let kind = match result.get(48)? {
+            1 => ObjectKind::File,
+            2 => ObjectKind::Folder,
+            _ => return None,
+        };
+        Some(Self {
+            dataset: u64_at(0)?,
+            id: u64_at(8)?,
+            epoch: u64_at(16)?,
+            parent: u64_at(24)?,
+            revision: u64_at(32)?,
+            length: u64_at(40)?,
+            kind,
+        })
+    }
+}
+
+/// One mutation of an operation: the object layer's operations, owned, so a transaction can be
+/// rebuilt from them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Mutation {
+    CreateDataset {
+        class: DatasetClass,
+        owner: u64,
+    },
+    Create {
+        scope: Scope,
+        folder: u64,
+        name: Vec<u8>,
+        kind: ObjectKind,
+        expected_revision: Option<u64>,
+    },
+    Remove {
+        scope: Scope,
+        folder: u64,
+        name: Vec<u8>,
+        expected_revision: Option<u64>,
+    },
+    Rename {
+        from: Scope,
+        from_parent: u64,
+        from_name: Vec<u8>,
+        to: Scope,
+        to_parent: u64,
+        to_name: Vec<u8>,
+        replace: bool,
+        expected_revision: Option<u64>,
+    },
+}
+
+impl Mutation {
+    /// Checks that need no volume state: name lengths.
+    fn check(&self) -> Result<(), ObjectError> {
+        let names: [&[u8]; 2] = match self {
+            Self::CreateDataset { .. } => [&[0], &[0]],
+            Self::Create { name, .. } | Self::Remove { name, .. } => [name, name],
+            Self::Rename {
+                from_name, to_name, ..
+            } => [from_name, to_name],
+        };
+        if names
+            .iter()
+            .any(|name| name.is_empty() || name.len() > MAX_NAME_BYTES)
+        {
+            return Err(ObjectError::InvalidName);
+        }
+        Ok(())
+    }
+
+    fn apply(&self, writer: &mut ObjectWriter<'_>) -> Result<Vec<u8>, ObjectError> {
+        match self {
+            Self::CreateDataset { class, owner } => writer
+                .create_dataset(*class, *owner)
+                .map(|info| ResultObject::encode(&info)),
+            Self::Create {
+                scope,
+                folder,
+                name,
+                kind,
+                expected_revision,
+            } => writer
+                .create(scope, *folder, name, *kind, *expected_revision)
+                .map(|info| ResultObject::encode(&info)),
+            Self::Remove {
+                scope,
+                folder,
+                name,
+                expected_revision,
+            } => writer
+                .remove(scope, *folder, name, *expected_revision)
+                .map(|info| ResultObject::encode(&info)),
+            Self::Rename {
+                from,
+                from_parent,
+                from_name,
+                to,
+                to_parent,
+                to_name,
+                replace,
+                expected_revision,
+            } => writer
+                .rename(&Rename {
+                    from: *from,
+                    from_parent: *from_parent,
+                    from_name,
+                    to: *to,
+                    to_parent: *to_parent,
+                    to_name,
+                    replace: *replace,
+                    expected_revision: *expected_revision,
+                })
+                .map(|renamed| {
+                    let mut out = ResultObject::encode(&renamed.object);
+                    let (flag, id, epoch) = match renamed.replaced {
+                        Some((id, epoch)) => (1u8, id, epoch),
+                        None => (0, 0, 0),
+                    };
+                    out.push(flag);
+                    out.extend_from_slice(&id.to_le_bytes());
+                    out.extend_from_slice(&epoch.to_le_bytes());
+                    out
+                }),
+        }
+    }
+}
+
+/// An operation begun by [`Coordinator::begin`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct OperationId(pub u64);
+
+/// What [`Coordinator::begin`] decided.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Begun {
+    /// A new request: stage its mutations and commit it.
+    Operation(OperationId),
+    /// The session's latest sequence again: its recorded outcome, nothing run.
+    Duplicate(Outcome),
+}
+
+/// How a request ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Disposition {
+    /// Recorded in a durable generation: the outcome is the session's record.
+    Durable(Outcome),
+    /// Refused without a record: nothing of it was applied and its sequence was not used
+    /// (the volume could not commit even its outcome record, or the object layer could not
+    /// open the transaction).
+    Refused(ObjectError),
+    /// The commit's outcome is unknown (the writer was poisoned): reopen and inquire.
+    Unknown,
+}
+
+/// One request's completion.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Completion {
+    pub operation: OperationId,
+    pub session: SessionId,
+    pub sequence: u64,
+    pub disposition: Disposition,
+}
+
+/// A coordinator's bounds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CoordinatorOptions {
+    /// The most operations one group commit holds, 1 to [`MAX_GROUP_OPERATIONS`].
+    pub max_group: usize,
+    /// The most sessions counted at once, 1 to [`MAX_SESSIONS`].
+    pub max_sessions: usize,
+}
+
+impl Default for CoordinatorOptions {
+    fn default() -> Self {
+        Self {
+            max_group: MAX_GROUP_OPERATIONS,
+            max_sessions: MAX_SESSIONS,
+        }
+    }
+}
+
+/// Deliberate faults for negative controls (tests only, behind `test-hooks`).
+#[cfg(feature = "test-hooks")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CoordinatorFaults {
+    /// Commits write no outcome records.
+    pub skip_outcome_records: bool,
+    /// `start_boot` keeps the boot epoch.
+    pub keep_boot_epoch: bool,
+    /// An operation that fails after it wrote is not cut out: the group commits with its
+    /// earlier mutations.
+    pub no_rebuild: bool,
+    /// Object-layer faults armed on the writer while this session's operations run (for
+    /// failures after a write, such as `ObjectFaults::fail_after_fence`).
+    pub object_faults: Option<(SessionId, ObjectFaults)>,
+    /// This session's operation fails with `TooLarge` before writing whenever it is not first
+    /// in its transaction (a budget refusal that depends on the members before it).
+    pub budget_refused_unless_first: Option<SessionId>,
+    /// Retirement also removes the previous boot's records.
+    pub retire_previous_boot: bool,
+}
+
+#[cfg(not(feature = "test-hooks"))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CoordinatorFaults;
+
+#[cfg(feature = "test-hooks")]
+impl CoordinatorFaults {
+    const fn skips_records(self) -> bool {
+        self.skip_outcome_records
+    }
+    const fn keeps_boot_epoch(self) -> bool {
+        self.keep_boot_epoch
+    }
+    const fn skips_rebuild(self) -> bool {
+        self.no_rebuild
+    }
+    fn budget_refused(self, session: &SessionId, index: usize) -> bool {
+        index > 0 && self.budget_refused_unless_first.as_ref() == Some(session)
+    }
+    const fn retires_previous(self) -> bool {
+        self.retire_previous_boot
+    }
+}
+
+#[cfg(not(feature = "test-hooks"))]
+impl CoordinatorFaults {
+    const fn skips_records(self) -> bool {
+        false
+    }
+    const fn keeps_boot_epoch(self) -> bool {
+        false
+    }
+    const fn skips_rebuild(self) -> bool {
+        false
+    }
+    fn budget_refused(self, _: &SessionId, _: usize) -> bool {
+        false
+    }
+    const fn retires_previous(self) -> bool {
+        false
+    }
+}
+
+#[cfg_attr(
+    not(feature = "test-hooks"),
+    allow(clippy::default_constructed_unit_structs)
+)]
+fn no_faults() -> CoordinatorFaults {
+    CoordinatorFaults::default()
+}
+
+/// A coordinator that could not open: why, and the volume back.
+pub struct OpenError<D> {
+    pub error: ObjectError,
+    /// Boxed: a mounted volume is large, and the error travels in every open's `Result`.
+    pub volume: Box<Volume<D>>,
+}
+
+impl<D> OpenError<D> {
+    fn new(error: ObjectError, volume: Volume<D>) -> Self {
+        Self {
+            error,
+            volume: Box::new(volume),
+        }
+    }
+}
+
+impl<D> fmt::Debug for OpenError<D> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpenError")
+            .field("error", &self.error)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Session {
+    /// The latest recorded sequence (0: none yet).
+    latest: u64,
+    outstanding: Option<OperationId>,
+}
+
+#[derive(Clone, Debug)]
+struct Pending {
+    operation: OperationId,
+    session: SessionId,
+    sequence: u64,
+    mutations: Vec<Mutation>,
+}
+
+/// What one attempt at a group's transaction came to.
+enum Attempt {
+    /// Published (or, only under a negative control, unchanged) as `generation`.
+    Committed {
+        generation: u64,
+        results: Vec<Result<Vec<u8>, ObjectError>>,
+    },
+    /// The operation at `index` failed after it wrote, or was refused for the budget: discard
+    /// and rebuild, deferring it and those after it when `defer`, else recording its failure.
+    Rebuild {
+        index: usize,
+        error: ObjectError,
+        defer: bool,
+    },
+    /// Refused before anything was written.
+    Refused(ObjectError),
+    /// The object layer refused to open the transaction: every member is refused.
+    NotOpened(ObjectError),
+    /// The writes started and failed: the outcome is unknown.
+    Poisoned,
+}
+
+/// The serial commit coordinator (see the module notes).
+pub struct Coordinator<D, N> {
+    volume: Volume<D>,
+    names: N,
+    boot_epoch: u64,
+    writable: bool,
+    options: CoordinatorOptions,
+    sessions: BTreeMap<SessionId, Session>,
+    /// Sessions with an outcome record in the current generation.
+    durable: BTreeSet<SessionId>,
+    /// Ended sessions whose records the next commit removes.
+    retiring: BTreeSet<SessionId>,
+    /// Sessions ended in this coordinator's life: never admitted again.
+    retired: BTreeSet<SessionId>,
+    building: BTreeMap<OperationId, Pending>,
+    queue: VecDeque<Pending>,
+    next_operation: u64,
+    poisoned: bool,
+    faults: CoordinatorFaults,
+}
+
+impl<D, N> fmt::Debug for Coordinator<D, N> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Coordinator")
+            .field("boot_epoch", &self.boot_epoch)
+            .field("writable", &self.writable)
+            .field("queued", &self.queue.len())
+            .field("poisoned", &self.poisoned)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
+    /// A new boot: advances the durable boot epoch by one in a commit of its own, before any
+    /// session can be admitted. Refused on a read-only volume ([`ObjectError::Unsupported`],
+    /// nothing written) and on a volume without [`INCOMPAT_OUTCOME_RECORDS`].
+    pub fn start_boot(
+        volume: Volume<D>,
+        names: N,
+        options: CoordinatorOptions,
+    ) -> Result<Self, OpenError<D>> {
+        Self::start_boot_inner(volume, names, options, no_faults())
+    }
+
+    /// [`Coordinator::start_boot`] with deliberate faults armed (tests only).
+    #[cfg(feature = "test-hooks")]
+    pub fn start_boot_with_faults(
+        volume: Volume<D>,
+        names: N,
+        options: CoordinatorOptions,
+        faults: CoordinatorFaults,
+    ) -> Result<Self, OpenError<D>> {
+        Self::start_boot_inner(volume, names, options, faults)
+    }
+
+    fn start_boot_inner(
+        mut volume: Volume<D>,
+        names: N,
+        options: CoordinatorOptions,
+        faults: CoordinatorFaults,
+    ) -> Result<Self, OpenError<D>> {
+        if let Err(error) = check_writer(&volume, &options) {
+            return Err(OpenError::new(error, volume));
+        }
+        let record = volume.volume_record();
+        let next = match record.boot_epoch.checked_add(1) {
+            Some(next) => next,
+            None => return Err(OpenError::new(ObjectError::NoSpace, volume)),
+        };
+        let boot_epoch = if faults.keeps_boot_epoch() {
+            record.boot_epoch
+        } else {
+            let advanced = volume.commit(|tx| {
+                let mut record = tx.volume_record();
+                record.boot_epoch = next;
+                tx.set_volume_record(record)
+            });
+            match advanced {
+                Ok(Committed::Published { .. }) => next,
+                Ok(Committed::Unchanged { .. }) => {
+                    return Err(OpenError::new(ObjectError::Corrupt, volume))
+                }
+                Err(error) => {
+                    let error = if volume.is_poisoned() {
+                        ObjectError::UnknownOutcome
+                    } else {
+                        error.into()
+                    };
+                    return Err(OpenError::new(error, volume));
+                }
+            }
+        };
+        Self::open(volume, names, options, boot_epoch, true, faults)
+    }
+
+    /// A same-boot service restart: keeps the boot epoch, which must be the volume record's
+    /// (else [`ObjectError::Stale`]), and writes nothing. Sessions are admitted again; their
+    /// sequences continue from their outcome records.
+    pub fn resume(
+        volume: Volume<D>,
+        names: N,
+        options: CoordinatorOptions,
+        boot_epoch: u64,
+    ) -> Result<Self, OpenError<D>> {
+        if let Err(error) = check_writer(&volume, &options) {
+            return Err(OpenError::new(error, volume));
+        }
+        let record = volume.volume_record();
+        if record.boot_epoch != boot_epoch || boot_epoch == 0 {
+            return Err(OpenError::new(ObjectError::Stale, volume));
+        }
+        Self::open(volume, names, options, boot_epoch, true, no_faults())
+    }
+
+    /// A coordinator that never writes: no boot epoch advance, no session admitted; reads and
+    /// inquiries only.
+    pub fn read_only(volume: Volume<D>, names: N) -> Result<Self, OpenError<D>> {
+        let boot_epoch = volume.volume_record().boot_epoch;
+        Self::open(
+            volume,
+            names,
+            CoordinatorOptions::default(),
+            boot_epoch,
+            false,
+            no_faults(),
+        )
+    }
+
+    fn open(
+        mut volume: Volume<D>,
+        names: N,
+        options: CoordinatorOptions,
+        boot_epoch: u64,
+        writable: bool,
+        faults: CoordinatorFaults,
+    ) -> Result<Self, OpenError<D>> {
+        let durable = match durable_sessions(&mut volume) {
+            Ok(durable) => durable,
+            Err(error) => return Err(OpenError::new(error, volume)),
+        };
+        // Owner decision (2026-12-07): keep the previous boot's records only. Older ones are
+        // removed in batches by later commits; until then they are refused like any session of
+        // an earlier boot and inquiry does not answer for them.
+        let keep_from = if faults.retires_previous() {
+            boot_epoch
+        } else {
+            boot_epoch.saturating_sub(1)
+        };
+        let retiring = durable
+            .iter()
+            .filter(|session| session.boot_epoch() < keep_from)
+            .copied()
+            .collect();
+        Ok(Self {
+            volume,
+            names,
+            boot_epoch,
+            writable,
+            options,
+            sessions: BTreeMap::new(),
+            durable,
+            retiring,
+            retired: BTreeSet::new(),
+            building: BTreeMap::new(),
+            queue: VecDeque::new(),
+            next_operation: 1,
+            poisoned: false,
+            faults,
+        })
+    }
+
+    /// Arms deliberate faults (negative controls only).
+    #[cfg(feature = "test-hooks")]
+    pub fn inject_faults(&mut self, faults: CoordinatorFaults) {
+        self.faults = faults;
+    }
+
+    /// The volume, mutably, under a live coordinator (tests only: to plant raw records the
+    /// coordinator must refuse).
+    #[cfg(feature = "test-hooks")]
+    pub fn volume_mut(&mut self) -> &mut Volume<D> {
+        &mut self.volume
+    }
+
+    /// The boot epoch sessions must carry.
+    pub const fn boot_epoch(&self) -> u64 {
+        self.boot_epoch
+    }
+
+    pub const fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+
+    pub const fn is_writable(&self) -> bool {
+        self.writable
+    }
+
+    /// Operations queued and not yet answered.
+    pub fn queued(&self) -> usize {
+        self.queue.len()
+    }
+
+    /// Sessions counted against the bound: with an outcome record, or admitted.
+    pub fn sessions_counted(&self) -> usize {
+        self.durable
+            .iter()
+            .chain(self.sessions.keys())
+            .filter(|session| session.boot_epoch() == self.boot_epoch)
+            .collect::<BTreeSet<_>>()
+            .len()
+    }
+
+    pub const fn volume(&self) -> &Volume<D> {
+        &self.volume
+    }
+
+    /// The volume and the name check, giving up the coordinator (to reopen a poisoned volume
+    /// and [`Coordinator::resume`]).
+    pub fn into_parts(self) -> (Volume<D>, N) {
+        (self.volume, self.names)
+    }
+
+    fn check_live(&self) -> Result<(), ObjectError> {
+        if self.poisoned {
+            return Err(ObjectError::UnknownOutcome);
+        }
+        if !self.writable {
+            return Err(ObjectError::Unsupported);
+        }
+        Ok(())
+    }
+
+    /// Admits `session` for mutating requests and returns its latest recorded sequence (0 if
+    /// none). Refused: on a read-only coordinator ([`ObjectError::Unsupported`]); a session
+    /// of another boot epoch, or one ended earlier ([`ObjectError::Stale`]); one more session
+    /// than the bound ([`ObjectError::NoSpace`]).
+    pub fn admit(&mut self, session: SessionId) -> Result<u64, ObjectError> {
+        self.check_live()?;
+        if session.boot_epoch() != self.boot_epoch || self.retired.contains(&session) {
+            return Err(ObjectError::Stale);
+        }
+        if let Some(found) = self.sessions.get(&session) {
+            return Ok(found.latest);
+        }
+        if !self.durable.contains(&session) && self.sessions_counted() >= self.options.max_sessions
+        {
+            return Err(ObjectError::NoSpace);
+        }
+        let latest = self
+            .read_outcome(&session)?
+            .map_or(0, |outcome| outcome.sequence);
+        self.sessions.insert(
+            session,
+            Session {
+                latest,
+                outstanding: None,
+            },
+        );
+        Ok(latest)
+    }
+
+    /// Ends `session` once the kernel attests it cannot replay: its outcome record is removed
+    /// by a later commit and it is never admitted again by this coordinator. Works for a
+    /// session of an earlier boot that still has a record (after its client's inquiry).
+    /// Refused while it has a request outstanding, and for a session neither admitted by
+    /// this coordinator nor holding a record.
+    pub fn end_session(&mut self, session: SessionId) -> Result<(), ObjectError> {
+        self.check_live()?;
+        let admitted = match self.sessions.get(&session) {
+            Some(found) if found.outstanding.is_some() => return Err(ObjectError::InvalidName),
+            Some(_) => true,
+            None => false,
+        };
+        let recorded = self.durable.contains(&session);
+        // Only a session this coordinator admitted or one holding a record can end, so the
+        // ended set stays bounded by what was admitted.
+        if !admitted && !recorded {
+            return Err(ObjectError::InvalidName);
+        }
+        self.sessions.remove(&session);
+        if recorded {
+            self.retiring.insert(session);
+        }
+        // A session of another boot epoch is refused by its epoch already.
+        if session.boot_epoch() == self.boot_epoch {
+            self.retired.insert(session);
+        }
+        Ok(())
+    }
+
+    /// The engine API's `begin()`: starts `session`'s request `sequence`. The latest sequence
+    /// again returns its recorded outcome ([`Begun::Duplicate`]) and runs nothing; an older
+    /// one is [`ObjectError::Stale`]; a gap, a sequence of 0, a session not admitted or one
+    /// with a request outstanding is refused ([`ObjectError::InvalidName`], v2
+    /// InvalidRequest).
+    pub fn begin(&mut self, session: SessionId, sequence: u64) -> Result<Begun, ObjectError> {
+        self.check_live()?;
+        let found = *self
+            .sessions
+            .get(&session)
+            .ok_or(ObjectError::InvalidName)?;
+        if found.outstanding.is_some() || sequence == 0 {
+            return Err(ObjectError::InvalidName);
+        }
+        if found.latest != 0 && sequence == found.latest {
+            let outcome = self
+                .read_outcome(&session)?
+                .filter(|outcome| outcome.sequence == sequence)
+                .ok_or(ObjectError::Corrupt)?;
+            return Ok(Begun::Duplicate(outcome));
+        }
+        if sequence < found.latest {
+            return Err(ObjectError::Stale);
+        }
+        if Some(sequence) != found.latest.checked_add(1) {
+            return Err(ObjectError::InvalidName);
+        }
+        let operation = OperationId(self.next_operation);
+        self.next_operation = self
+            .next_operation
+            .checked_add(1)
+            .ok_or(ObjectError::NoSpace)?;
+        self.building.insert(
+            operation,
+            Pending {
+                operation,
+                session,
+                sequence,
+                mutations: Vec::new(),
+            },
+        );
+        if let Some(entry) = self.sessions.get_mut(&session) {
+            entry.outstanding = Some(operation);
+        }
+        Ok(Begun::Operation(operation))
+    }
+
+    /// Adds `mutation` to the begun operation (at most [`MAX_OPERATION_MUTATIONS`]; its
+    /// mutations apply together or not at all).
+    pub fn stage(&mut self, operation: OperationId, mutation: Mutation) -> Result<(), ObjectError> {
+        self.check_live()?;
+        let pending = self
+            .building
+            .get_mut(&operation)
+            .ok_or(ObjectError::InvalidName)?;
+        if pending.mutations.len() >= MAX_OPERATION_MUTATIONS {
+            return Err(ObjectError::TooLarge);
+        }
+        pending.mutations.push(mutation);
+        Ok(())
+    }
+
+    /// The engine API's `commit(operation_id)`: validates the operation and queues it for the
+    /// next group commit. Its completion comes from [`Coordinator::run_once`] once its
+    /// generation is durable. An operation refused here (no mutations, a name of the wrong
+    /// length) is dropped, its sequence unused.
+    pub fn commit(&mut self, operation: OperationId) -> Result<(), ObjectError> {
+        self.check_live()?;
+        let pending = self
+            .building
+            .remove(&operation)
+            .ok_or(ObjectError::InvalidName)?;
+        let valid = if pending.mutations.is_empty() {
+            Err(ObjectError::InvalidName)
+        } else {
+            pending.mutations.iter().try_for_each(Mutation::check)
+        };
+        if let Err(error) = valid {
+            self.clear_outstanding(&pending.session);
+            return Err(error);
+        }
+        self.queue.push_back(pending);
+        Ok(())
+    }
+
+    /// Drops a begun operation that was not committed; its sequence stays unused.
+    pub fn abandon(&mut self, operation: OperationId) -> Result<(), ObjectError> {
+        let pending = self
+            .building
+            .remove(&operation)
+            .ok_or(ObjectError::InvalidName)?;
+        self.clear_outstanding(&pending.session);
+        Ok(())
+    }
+
+    fn clear_outstanding(&mut self, session: &SessionId) {
+        if let Some(entry) = self.sessions.get_mut(session) {
+            entry.outstanding = None;
+        }
+    }
+
+    /// An explicit recovery inquiry: what the durable record says of `session`'s request
+    /// `sequence`, never running it. The recorded sequence returns its outcome; an older one
+    /// is [`ObjectError::Stale`]; anything else is [`ObjectError::UnknownOutcome`]. On a
+    /// read-only coordinator every answer is `UnknownOutcome`: a read-only mount cannot tell
+    /// what is durable (see the module notes).
+    pub fn inquire(&mut self, session: SessionId, sequence: u64) -> Result<Outcome, ObjectError> {
+        if self.poisoned || !self.writable {
+            return Err(ObjectError::UnknownOutcome);
+        }
+        // Only the current and the previous boot's records are kept: anything older may have
+        // been removed, so its answer is unknown even while its record waits for removal.
+        if session.boot_epoch() > self.boot_epoch
+            || session.boot_epoch().saturating_add(1) < self.boot_epoch
+        {
+            return Err(ObjectError::UnknownOutcome);
+        }
+        match self.read_outcome(&session)? {
+            Some(outcome) if outcome.sequence == sequence => Ok(outcome),
+            Some(outcome) if outcome.sequence > sequence => Err(ObjectError::Stale),
+            _ => Err(ObjectError::UnknownOutcome),
+        }
+    }
+
+    /// One consistent read of the current generation; no commit runs while it does.
+    pub fn read<T>(
+        &mut self,
+        read: impl FnOnce(&mut ObjectReader<'_>) -> Result<T, ObjectError>,
+    ) -> Result<T, ObjectError> {
+        if self.poisoned {
+            return Err(ObjectError::UnknownOutcome);
+        }
+        read_objects(&mut self.volume, &self.names, read)
+    }
+
+    fn read_outcome(&mut self, session: &SessionId) -> Result<Option<Outcome>, ObjectError> {
+        let generation = self.volume.generation();
+        let security = self.volume.security()?;
+        let mut pages = self.volume.reader()?;
+        security
+            .get(&mut pages, &outcome_key(session))?
+            .map(|value| decode_current(&value, generation))
+            .transpose()
+    }
+
+    /// Runs group commits until nothing is queued, then removal batches until nothing is left
+    /// to retire (or a batch is refused), and returns every completion. It returns an error
+    /// only when it collected no completion; once it has some, a later failure (a removal
+    /// commit that poisons the writer) ends the run with what it collected, and shows in
+    /// [`Coordinator::is_poisoned`].
+    pub fn run(&mut self) -> Result<Vec<Completion>, ObjectError> {
+        let mut all = Vec::new();
+        while !self.queue.is_empty() || !self.retiring.is_empty() {
+            let before = (self.queue.len(), self.retiring.len());
+            let done = match self.run_once() {
+                Ok(done) => done,
+                // Never an error once a completion was collected: those were reported durable
+                // and stay so; a poisoning shows in `is_poisoned`.
+                Err(_) if !all.is_empty() => break,
+                Err(error) => return Err(error),
+            };
+            let stuck = done.is_empty() && before == (self.queue.len(), self.retiring.len());
+            all.extend(done);
+            if stuck {
+                break;
+            }
+        }
+        Ok(all)
+    }
+
+    /// Records waiting to be removed (ended sessions and boots older than the previous one).
+    pub fn retiring(&self) -> usize {
+        self.retiring.len()
+    }
+
+    /// One commit: a group commit of as many queued operations as fit, in queue order; or,
+    /// when nothing is queued, one batch of record removals (at most [`RETIRE_BATCH`]). A
+    /// removal batch never shares a commit with requests, so it can never make a request
+    /// fail; one the volume refuses before writing is retried smaller, then left for later.
+    pub fn run_once(&mut self) -> Result<Vec<Completion>, ObjectError> {
+        self.check_live()?;
+        if self.queue.is_empty() {
+            self.retire_batch()?;
+            return Ok(Vec::new());
+        }
+        let take = self.queue.len().min(self.options.max_group);
+        let mut members: Vec<Pending> = self.queue.drain(..take).collect();
+        let mut failed: BTreeMap<usize, ObjectError> = BTreeMap::new();
+        let mut completions = Vec::new();
+        let bound = 2 * members.len() + 2;
+        for _ in 0..bound {
+            match self.attempt(&members, &failed, &[]) {
+                Attempt::Committed {
+                    generation,
+                    results,
+                } => {
+                    let recorded = !self.faults.skips_records();
+                    for (member, result) in members.iter().zip(results) {
+                        let outcome = outcome_of(member.sequence, result, generation);
+                        if recorded {
+                            self.durable.insert(member.session);
+                        }
+                        if let Some(entry) = self.sessions.get_mut(&member.session) {
+                            entry.latest = member.sequence;
+                        }
+                        self.clear_outstanding(&member.session);
+                        completions.push(completion(member, Disposition::Durable(outcome)));
+                    }
+                    return Ok(completions);
+                }
+                Attempt::Rebuild {
+                    index,
+                    error,
+                    defer,
+                } => {
+                    if defer {
+                        for member in members.drain(index..).rev() {
+                            self.queue.push_front(member);
+                        }
+                    } else {
+                        failed.insert(index, error);
+                    }
+                }
+                Attempt::Refused(error) if members.len() > 1 => {
+                    let keep = members.len().div_ceil(2);
+                    for member in members.drain(keep..).rev() {
+                        self.queue.push_front(member);
+                    }
+                    failed.retain(|index, _| *index < keep);
+                    let _ = error;
+                }
+                Attempt::Refused(error) | Attempt::NotOpened(error) => {
+                    for (index, member) in members.iter().enumerate() {
+                        let error = failed.get(&index).copied().unwrap_or(error);
+                        self.clear_outstanding(&member.session);
+                        completions.push(completion(member, Disposition::Refused(error)));
+                    }
+                    return Ok(completions);
+                }
+                Attempt::Poisoned => {
+                    self.poisoned = true;
+                    let queued: Vec<Pending> = self.queue.drain(..).collect();
+                    for member in members.iter().chain(queued.iter()) {
+                        self.clear_outstanding(&member.session);
+                        completions.push(completion(member, Disposition::Unknown));
+                    }
+                    return Ok(completions);
+                }
+            }
+        }
+        // Each attempt shrinks the group or answers one more member, so the bound is never
+        // reached; were it, nothing was written and every member is refused.
+        for member in &members {
+            self.clear_outstanding(&member.session);
+            completions.push(completion(
+                member,
+                Disposition::Refused(ObjectError::Corrupt),
+            ));
+        }
+        Ok(completions)
+    }
+
+    /// Removes one batch of retiring records in a commit of its own: [`RETIRE_BATCH`] of
+    /// them, or fewer when the volume refuses before writing; if even one is refused, they
+    /// wait (nothing was written).
+    fn retire_batch(&mut self) -> Result<(), ObjectError> {
+        let mut size = RETIRE_BATCH;
+        while !self.retiring.is_empty() {
+            let batch: Vec<SessionId> = self.retiring.iter().take(size).copied().collect();
+            match self.attempt(&[], &BTreeMap::new(), &batch) {
+                Attempt::Committed { .. } => {
+                    for session in &batch {
+                        self.retiring.remove(session);
+                        self.durable.remove(session);
+                    }
+                    return Ok(());
+                }
+                // Housekeeping never turns into an error for the caller (it may already hold
+                // durable completions from the same `run`): the poisoning shows in
+                // `is_poisoned`, and every later call fails as poisoned.
+                Attempt::Poisoned => {
+                    self.poisoned = true;
+                    return Ok(());
+                }
+                _ if size > 1 => size /= 4,
+                _ => return Ok(()),
+            }
+        }
+        Ok(())
+    }
+
+    /// Builds and commits one transaction: every member's mutations (those in `failed`
+    /// contribute only their failure), then every member's outcome record and every retiring
+    /// session's removal.
+    fn attempt(
+        &mut self,
+        members: &[Pending],
+        failed: &BTreeMap<usize, ObjectError>,
+        retiring: &[SessionId],
+    ) -> Attempt {
+        let names: &dyn NameCheck = &self.names;
+        let faults = self.faults;
+        let mut results: Vec<Result<Vec<u8>, ObjectError>> = Vec::new();
+        let mut rebuild = None;
+        let mut not_opened = None;
+        let mut generation = 0;
+        let committed = self.volume.commit(|tx: &mut Transaction<'_, _>| {
+            generation = tx.generation();
+            {
+                let mut writer = match ObjectWriter::new(tx.parts(), names) {
+                    Ok(writer) => writer,
+                    Err(error) => {
+                        not_opened = Some(error);
+                        return Err(SlateError::Unsupported);
+                    }
+                };
+                for (index, member) in members.iter().enumerate() {
+                    if let Some(error) = failed.get(&index) {
+                        results.push(Err(*error));
+                        continue;
+                    }
+                    #[cfg(feature = "test-hooks")]
+                    if let Some((session, armed)) = faults.object_faults {
+                        writer.inject_faults(if session == member.session {
+                            armed
+                        } else {
+                            ObjectFaults::default()
+                        });
+                    }
+                    writer.take_budget_refusal();
+                    let ran = if faults.budget_refused(&member.session, index) {
+                        Err((0, writer.refuse_for_budget(ObjectError::TooLarge)))
+                    } else {
+                        run_operation(&mut writer, &member.mutations)
+                    };
+                    match ran {
+                        Ok(result) => results.push(Ok(result)),
+                        Err((at, error)) => {
+                            let poisoned = writer.poisoned().is_some();
+                            let wrote = poisoned || (at > 0 && !faults.skips_rebuild());
+                            // A budget refusal can depend on what earlier members of the
+                            // transaction did (pages they freed or took): one that is not
+                            // first waits for the next transaction, whether or not it wrote,
+                            // and only a member that is first records it. A budget refusal is
+                            // one its check marked (`refuse_for_budget`), or an engine
+                            // `NoSpace`/`TooLarge` that poisoned the writer mid-write.
+                            // Semantic refusals (depth, ID exhaustion) are recorded at once.
+                            let budget = writer.take_budget_refusal()
+                                || (poisoned
+                                    && matches!(
+                                        error,
+                                        ObjectError::NoSpace | ObjectError::TooLarge
+                                    ));
+                            let defer = budget && index > 0;
+                            if wrote || defer {
+                                rebuild = Some((index, error, defer));
+                                return Err(SlateError::Unsupported);
+                            }
+                            results.push(Err(error));
+                        }
+                    }
+                }
+            }
+            let parts = tx.parts();
+            if !faults.skips_records() {
+                for (member, result) in members.iter().zip(&results) {
+                    let outcome = outcome_of(member.sequence, result.clone(), parts.generation);
+                    let key = outcome_key(&member.session);
+                    if let Some(old) = parts.security.get(parts.store, &key)? {
+                        let old = Outcome::decode(&old).map_err(|_| {
+                            SlateError::InvalidEncoding(super::Corruption::BadRecord)
+                        })?;
+                        if outcome.rewinds(&old) {
+                            return Err(SlateError::HighWaterRewound);
+                        }
+                    }
+                    parts.security.insert(
+                        parts.store,
+                        parts.space,
+                        parts.generation,
+                        &key,
+                        &outcome.encode()?,
+                    )?;
+                }
+            }
+            for session in retiring {
+                parts.security.remove(
+                    parts.store,
+                    parts.space,
+                    parts.generation,
+                    &outcome_key(session),
+                )?;
+            }
+            Ok(())
+        });
+        if let Some((index, error, defer)) = rebuild {
+            return Attempt::Rebuild {
+                index,
+                error,
+                defer,
+            };
+        }
+        if let Some(error) = not_opened {
+            return Attempt::NotOpened(error);
+        }
+        match committed {
+            Ok(Committed::Published { generation, .. }) => Attempt::Committed {
+                generation,
+                results,
+            },
+            // Only when no record was written (a negative control): nothing new is durable,
+            // the generation stays.
+            Ok(Committed::Unchanged { generation }) => Attempt::Committed {
+                generation,
+                results,
+            },
+            Err(_) if self.volume.is_poisoned() => Attempt::Poisoned,
+            Err(error) => Attempt::Refused(error.into()),
+        }
+    }
+}
+
+/// The volume must be writable, mounted read-write and carry [`INCOMPAT_OUTCOME_RECORDS`];
+/// the options in range.
+fn check_writer<D: BlockDevice>(
+    volume: &Volume<D>,
+    options: &CoordinatorOptions,
+) -> Result<(), ObjectError> {
+    if !(1..=MAX_GROUP_OPERATIONS).contains(&options.max_group)
+        || !(1..=MAX_SESSIONS).contains(&options.max_sessions)
+    {
+        return Err(ObjectError::InvalidName);
+    }
+    if volume.is_poisoned() {
+        return Err(ObjectError::UnknownOutcome);
+    }
+    if volume.mode() != MountMode::ReadWrite
+        || volume.selector().features.incompatible & INCOMPAT_OUTCOME_RECORDS == 0
+    {
+        return Err(ObjectError::Unsupported);
+    }
+    Ok(())
+}
+
+/// Every session with an outcome record in the current generation, each record decoded.
+fn durable_sessions<D: BlockDevice>(
+    volume: &mut Volume<D>,
+) -> Result<BTreeSet<SessionId>, ObjectError> {
+    let generation = volume.generation();
+    let featured = volume.selector().features.incompatible & INCOMPAT_OUTCOME_RECORDS != 0;
+    let security: BTree = volume.security()?;
+    let mut pages = volume.reader()?;
+    let start = [SECURITY_OUTCOME_TAG];
+    let end = [SECURITY_OUTCOME_TAG + 1];
+    let mut cursor = security.range(
+        &mut pages,
+        Bound::Included(&start[..]),
+        Bound::Excluded(&end[..]),
+    )?;
+    let mut found = BTreeSet::new();
+    while let Some(record) = cursor.next(&mut pages)? {
+        let bytes: [u8; SESSION_ID_BYTES] = record
+            .key
+            .get(1..)
+            .and_then(|body| body.try_into().ok())
+            .ok_or(ObjectError::Corrupt)?;
+        // A record the volume's features do not announce: an engine that does not know
+        // outcome records would have served around it.
+        if !featured {
+            return Err(ObjectError::Unsupported);
+        }
+        decode_current(&record.value, generation)?;
+        found.insert(SessionId(bytes));
+    }
+    Ok(found)
+}
+
+/// Decodes an outcome record of a volume at `generation`. A record published after that
+/// generation belongs to no commit of this volume's history (an inconsistent or planted tree,
+/// not a rollback, which would lack the record): refused ([`ObjectError::Corrupt`]), as an
+/// object record whose revision is after the generation being read is (#542).
+fn decode_current(value: &[u8], generation: u64) -> Result<Outcome, ObjectError> {
+    let outcome = Outcome::decode(value)?;
+    if outcome.generation > generation {
+        return Err(ObjectError::Corrupt);
+    }
+    Ok(outcome)
+}
+
+/// Checks every outcome record of the current generation (host and administrative, beside
+/// `check_namespace`, which does not see the selector's feature words): a 0x05 record on a
+/// volume without [`INCOMPAT_OUTCOME_RECORDS`] is [`ObjectError::Unsupported`]; a record that
+/// does not decode, or whose generation is above the volume's, is refused as the decoder
+/// refuses it. Returns how many records there are.
+pub fn check_outcome_records<D: BlockDevice>(volume: &mut Volume<D>) -> Result<usize, ObjectError> {
+    durable_sessions(volume).map(|found| found.len())
+}
+
+/// Applies an operation's mutations in order; on failure, the index of the one that failed.
+fn run_operation(
+    writer: &mut ObjectWriter<'_>,
+    mutations: &[Mutation],
+) -> Result<Vec<u8>, (usize, ObjectError)> {
+    let mut last = Vec::new();
+    for (at, mutation) in mutations.iter().enumerate() {
+        last = mutation.apply(writer).map_err(|error| (at, error))?;
+    }
+    Ok(last)
+}
+
+fn outcome_of(sequence: u64, result: Result<Vec<u8>, ObjectError>, generation: u64) -> Outcome {
+    match result {
+        Ok(result) => Outcome {
+            sequence,
+            status: STATUS_OK,
+            result,
+            generation,
+        },
+        Err(error) => Outcome {
+            sequence,
+            status: error.status(),
+            result: Vec::new(),
+            generation,
+        },
+    }
+}
+
+fn completion(member: &Pending, disposition: Disposition) -> Completion {
+    Completion {
+        operation: member.operation,
+        session: member.session,
+        sequence: member.sequence,
+        disposition,
+    }
+}
