@@ -554,6 +554,12 @@ impl ObjectWriter<'_> {
         if allocated.is_none_or(|n| n > MAX_PAYLOAD_PAGES)
             || released.is_none_or(|n| n > MAX_PAYLOAD_PAGES)
         {
+            // Within the budget on its own, it is refused only because of what the
+            // transaction already did: marked for the budget, so the coordinator (#544) retries
+            // it in a later transaction. Past the budget on its own it never fits: permanent.
+            if new <= MAX_PAYLOAD_PAGES && freed <= MAX_PAYLOAD_PAGES {
+                return Err(self.refuse_for_budget(ObjectError::TooLarge));
+            }
             return Err(ObjectError::TooLarge);
         }
         Ok(())

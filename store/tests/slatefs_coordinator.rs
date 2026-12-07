@@ -19,9 +19,9 @@ use clean_slate_block::fault_device::{
 };
 use clean_slate_block::{BlockIoError, BlockTransportError};
 use clean_slate_store::slatefs::{
-    check_namespace, check_outcome_records, format, outcome_key, Begun, Completion, Coordinator,
-    CoordinatorFaults, CoordinatorOptions, DatasetClass, Disposition, Features, MountMode,
-    MountOptions, Mutation, NameCheck, ObjectError, ObjectFaults, ObjectKind, Outcome,
+    check_namespace, check_outcome_records, commit_objects, format, outcome_key, Begun, Completion,
+    Coordinator, CoordinatorFaults, CoordinatorOptions, DatasetClass, Disposition, Features,
+    MountMode, MountOptions, Mutation, NameCheck, ObjectError, ObjectFaults, ObjectKind, Outcome,
     ResultObject, Scope, SessionId, Volume, INCOMPAT_OUTCOME_RECORDS, KNOWN_INCOMPATIBLE,
     MAX_OPERATION_MUTATIONS, MAX_RESULT_BYTES, MAX_SESSIONS, OBJECT_ID_BASE, OUTCOME_KEY_BYTES,
     RETIRE_BATCH, SECURITY_OUTCOME_TAG, STATUS_OK, UNMOUNTABLE_INCOMPATIBLE,
@@ -1418,4 +1418,131 @@ fn a_semantic_too_large_at_index_one_is_recorded_in_the_same_commit() {
     assert_eq!(durable(&done[0]).status, STATUS_OK);
     assert_eq!(durable(&done[2]).status, STATUS_OK);
     assert_eq!(coord.queued(), 0);
+}
+
+// ---------------------------------------------------------------------------------------
+// Extents (#543): removing or replacing files with extents in one group.
+// ---------------------------------------------------------------------------------------
+
+/// Pages in each file the extent tests remove: two of them free more than the 64 payload
+/// pages one transaction may free, one fits.
+const EXTENT_PAGES: usize = 40;
+
+/// Creates `name` in dataset A with [`EXTENT_PAGES`] extents, outside the coordinator (it has
+/// no write mutation), one transaction per file.
+fn file_with_extents(coord: Coord, name: &str) -> Coord {
+    let epoch = coord.boot_epoch();
+    let (mut volume, names) = coord.into_parts();
+    let (info, _) = commit_objects(&mut volume, &names, |w| {
+        w.create(
+            &Scope::dataset(A),
+            A,
+            name.as_bytes(),
+            ObjectKind::File,
+            None,
+        )
+    })
+    .unwrap();
+    let chunk = vec![0x5Au8; 16 * 4096];
+    for part in 0..EXTENT_PAGES / 16 + 1 {
+        let start = part * 16;
+        let pages = (EXTENT_PAGES - start).min(16);
+        if pages == 0 {
+            break;
+        }
+        commit_objects(&mut volume, &names, |w| {
+            w.write_at(
+                &Scope::dataset(A),
+                info.id,
+                info.epoch,
+                (start * 4096) as u64,
+                &chunk[..pages * 4096],
+                None,
+            )
+        })
+        .unwrap();
+    }
+    Coordinator::resume(volume, names, CoordinatorOptions::default(), epoch).unwrap()
+}
+
+/// Two sessions each remove (or replace by a rename) a file of [`EXTENT_PAGES`] extents in one
+/// group. Returns the completions of the first and of the second `run_once`.
+fn two_extent_removals(replace: bool) -> (Vec<Completion>, Vec<Completion>, Coord) {
+    let (_, mut coord) = setup(CoordinatorOptions::default());
+    coord = file_with_extents(coord, "big-one");
+    coord = file_with_extents(coord, "big-two");
+    let sessions = [SessionId::new(1, 9500), SessionId::new(1, 9501)];
+    for session in sessions {
+        coord.admit(session).unwrap();
+    }
+    if replace {
+        request(&mut coord, sessions[1], 1, vec![create("small")]);
+    }
+    let mutation = |name: &str, n: usize| -> Mutation {
+        if replace && n == 1 {
+            Mutation::Rename {
+                from: Scope::dataset(A),
+                from_parent: A,
+                from_name: b"small".to_vec(),
+                to: Scope::dataset(A),
+                to_parent: A,
+                to_name: name.as_bytes().to_vec(),
+                replace: true,
+                expected_revision: None,
+            }
+        } else {
+            Mutation::Remove {
+                scope: Scope::dataset(A),
+                folder: A,
+                name: name.as_bytes().to_vec(),
+                expected_revision: None,
+            }
+        }
+    };
+    let sequence = |n: usize| if replace && n == 1 { 2 } else { 1 };
+    for (n, (session, name)) in sessions.iter().zip(["big-one", "big-two"]).enumerate() {
+        submit(&mut coord, *session, sequence(n), vec![mutation(name, n)]);
+    }
+    let first = coord.run_once().unwrap();
+    let second = coord.run_once().unwrap();
+    (first, second, coord)
+}
+
+fn check_extent_removals(replace: bool) {
+    let (first, second, mut coord) = two_extent_removals(replace);
+    let label = if replace { "rename-replace" } else { "remove" };
+    assert_eq!(first.len(), 1, "{label}: the second waits: {first:?}");
+    assert_eq!(durable(&first[0]).status, STATUS_OK, "{label}");
+    assert_eq!(second.len(), 1, "{label}: {second:?}");
+    let outcome = durable(&second[0]);
+    assert_eq!(
+        outcome.status, STATUS_OK,
+        "{label}: deferred, not recorded TooLarge"
+    );
+    assert!(outcome.generation > durable(&first[0]).generation);
+    assert_eq!(
+        [first[0].session, second[0].session],
+        [SessionId::new(1, 9500), SessionId::new(1, 9501)],
+        "{label}: queue order"
+    );
+    assert!(!exists(&mut coord, "big-one"));
+    assert_eq!(exists(&mut coord, "big-two"), replace, "{label}");
+    // A retry of the same sequence returns the original success.
+    let (session, sequence) = (second[0].session, second[0].sequence);
+    assert_eq!(
+        coord.begin(session, sequence).unwrap(),
+        Begun::Duplicate(outcome)
+    );
+    let (mut volume, _) = coord.into_parts();
+    clean_namespace(&mut volume);
+}
+
+#[test]
+fn two_extent_file_removals_in_one_group_both_end_durable() {
+    check_extent_removals(false);
+}
+
+#[test]
+fn a_rename_replacing_an_extent_file_after_a_removal_ends_durable() {
+    check_extent_removals(true);
 }
