@@ -56,14 +56,15 @@ use core::ops::Bound;
 use clean_slate_block::BlockDevice;
 
 use super::codec::{read_array, read_u16, read_u64, read_u8, PageRef, PAGE_REF_BYTES};
+use super::extents::{check_extents, decode_extent, pages_for, Extent};
 use super::geometry::PageStore;
 use super::node::TreeId;
+use super::planner::SpaceTransaction;
 use super::scrub::{
     decode_directory_record, DATA_CHILD_TAG, DATA_EXTENT_TAG, DATA_OBJECT_TAG,
-    DIRECTORY_DATASET_TAG, DIRECTORY_KEY_BYTES, DIRECTORY_VALUE_BYTES, EXTENT_KEY_BYTES,
-    RECORD_VERSION,
+    DIRECTORY_DATASET_TAG, DIRECTORY_KEY_BYTES, DIRECTORY_VALUE_BYTES, RECORD_VERSION,
 };
-use super::tree::{BTree, PageAllocator, TreeIdentity};
+use super::tree::{BTree, TreeIdentity};
 use super::volume::{
     write_volume_record, Committed, FailureMark, Transaction, TransactionParts, Volume,
     VolumeRecord, VOLUME_RECORD_KEY, VOLUME_RECORD_TAG,
@@ -140,8 +141,7 @@ pub enum ObjectError {
     /// On-disk records disagree with their schema or with each other, or could not be read.
     Corrupt,
     /// The volume holds a record, version or flag this engine does not know (incompatible),
-    /// the volume is read-only, or the operation needs a later issue's support (a file with
-    /// extents, #543).
+    /// or the volume is read-only.
     Unsupported,
     /// The commit's outcome is unknown: reopen the volume and reconcile.
     UnknownOutcome,
@@ -370,6 +370,9 @@ pub struct ObjectFaults {
     /// Remove fails with `NoSpace` right after writing its tombstone (a mid-operation engine
     /// error, for the half-applied-transaction tests).
     pub fail_after_fence: bool,
+    /// New extent IDs follow the highest extent ID among the file's own extent records
+    /// instead of the volume record's extent-ID high-water (#543).
+    pub extent_ids_from_data_history: bool,
 }
 
 #[cfg(feature = "test-hooks")]
@@ -398,12 +401,15 @@ impl ObjectFaults {
     const fn fails_after_fence(self) -> bool {
         self.fail_after_fence
     }
+    pub(super) const fn extent_ids_from_history(self) -> bool {
+        self.extent_ids_from_data_history
+    }
 }
 
 /// Without `test-hooks` no fault can be armed and every fault test is a constant `false`.
 #[cfg(not(feature = "test-hooks"))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct ObjectFaults;
+pub(super) struct ObjectFaults;
 
 #[cfg(not(feature = "test-hooks"))]
 impl ObjectFaults {
@@ -429,6 +435,9 @@ impl ObjectFaults {
         false
     }
     const fn fails_after_fence(self) -> bool {
+        false
+    }
+    pub(super) const fn extent_ids_from_history(self) -> bool {
         false
     }
 }
@@ -691,13 +700,13 @@ type Reached = (DatasetInfo, BTree, ObjectInfo, Vec<(u64, u64)>);
 /// Read access to the namespace of one generation (or, from [`ObjectWriter::reader`], of
 /// the transaction being built).
 pub struct ObjectReader<'r> {
-    store: &'r mut dyn PageStore,
+    pub(super) store: &'r mut dyn PageStore,
     directory: BTree,
     security: BTree,
     generation: u64,
     /// The newest revision a record may carry: the generation read, or the one a
     /// transaction forms.
-    newest: u64,
+    pub(super) newest: u64,
     names: &'r dyn NameCheck,
     faults: ObjectFaults,
 }
@@ -776,7 +785,7 @@ impl<'r> ObjectReader<'r> {
         })
     }
 
-    fn data(&mut self, dataset: u64) -> Result<(DatasetInfo, BTree), ObjectError> {
+    pub(super) fn data(&mut self, dataset: u64) -> Result<(DatasetInfo, BTree), ObjectError> {
         let info = self.dataset(dataset)?;
         let tree = BTree::open(data_identity(dataset)?, info.data_root)?;
         Ok((info, tree))
@@ -872,7 +881,7 @@ impl<'r> ObjectReader<'r> {
     }
 
     /// Fails with `mismatch` unless `folder` is at `expected` (when one is given).
-    fn check_revision(
+    pub(super) fn check_revision(
         &self,
         folder: &ObjectInfo,
         expected: Option<u64>,
@@ -1024,18 +1033,6 @@ impl<'r> ObjectReader<'r> {
         Ok(cursor.next(self.store)?.is_some())
     }
 
-    /// Whether `file` has any extent record (extents are #543's).
-    fn has_extents(&mut self, data: &BTree, file: u64) -> Result<bool, ObjectError> {
-        let prefix = tagged_u64(DATA_EXTENT_TAG, file);
-        let end = prefix_end(&prefix)?;
-        let mut cursor = data.range(
-            self.store,
-            Bound::Included(prefix.as_slice()),
-            Bound::Excluded(end.as_slice()),
-        )?;
-        Ok(cursor.next(self.store)?.is_some())
-    }
-
     /// Whether some object below `folder` lies more than `allowance` levels under it. Child
     /// values carry no kind, so every child entry visited costs a child-range probe of its
     /// own, a file's included (its range is empty); the walk visits every entry within the
@@ -1106,19 +1103,20 @@ impl<'r> ObjectReader<'r> {
 /// returns that error) and marks the transaction failed, so no commit can publish it
 /// ([`SlateError::TransactionFailed`]).
 pub struct ObjectWriter<'w> {
-    store: &'w mut dyn PageStore,
-    space: &'w mut dyn PageAllocator,
+    pub(super) store: &'w mut dyn PageStore,
+    pub(super) space: &'w mut SpaceTransaction,
     directory: &'w mut BTree,
     security: &'w mut BTree,
     /// The transaction's one copy of the volume record, kept in step with S(N + 1).
-    record: &'w mut VolumeRecord,
+    pub(super) record: &'w mut VolumeRecord,
     /// The transaction's failure mark.
     failed: FailureMark<'w>,
     generation: u64,
     names: &'w dyn NameCheck,
-    faults: ObjectFaults,
-    /// Tree writes issued so far (an operation that fails after one has poisoned the writer).
-    writes: u64,
+    pub(super) faults: ObjectFaults,
+    /// Writes issued so far: tree writes and payload pages taken or released (an operation
+    /// that fails after one has poisoned the writer).
+    pub(super) writes: u64,
     poisoned: Option<ObjectError>,
     /// Every dataset's data-tree root in D(N + 1), read once per transaction and kept in step
     /// with the writer's own changes.
@@ -1186,7 +1184,7 @@ impl<'w> ObjectWriter<'w> {
 
     /// Runs one operation: refused if the writer is poisoned, and poisons it (and marks the
     /// transaction failed) if the operation fails after its first write.
-    fn guarded<T>(
+    pub(super) fn guarded<T>(
         &mut self,
         operation: impl FnOnce(&mut Self) -> Result<T, ObjectError>,
     ) -> Result<T, ObjectError> {
@@ -1229,26 +1227,39 @@ impl<'w> ObjectWriter<'w> {
         }
     }
 
-    fn put(&mut self, tree: &mut BTree, key: &[u8], value: &[u8]) -> Result<(), ObjectError> {
+    pub(super) fn put(
+        &mut self,
+        tree: &mut BTree,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<(), ObjectError> {
         self.writes += 1;
         tree.insert(self.store, self.space, self.generation, key, value)?;
         Ok(())
     }
 
-    fn delete(&mut self, tree: &mut BTree, key: &[u8]) -> Result<(), ObjectError> {
+    pub(super) fn delete(&mut self, tree: &mut BTree, key: &[u8]) -> Result<(), ObjectError> {
         self.writes += 1;
         tree.remove(self.store, self.space, self.generation, key)?
             .ok_or(ObjectError::Corrupt)?;
         Ok(())
     }
 
-    fn put_object(&mut self, data: &mut BTree, info: &ObjectInfo) -> Result<(), ObjectError> {
+    pub(super) fn put_object(
+        &mut self,
+        data: &mut BTree,
+        info: &ObjectInfo,
+    ) -> Result<(), ObjectError> {
         let value = encode_object(info)?;
         self.put(data, &object_key(info.id), &value)
     }
 
     /// Records `data` as the data tree of `dataset` in D(N + 1).
-    fn store_data(&mut self, dataset: &DatasetInfo, data: &BTree) -> Result<(), ObjectError> {
+    pub(super) fn store_data(
+        &mut self,
+        dataset: &DatasetInfo,
+        data: &BTree,
+    ) -> Result<(), ObjectError> {
         if data.root() == dataset.data_root {
             return Ok(());
         }
@@ -1289,7 +1300,7 @@ impl<'w> ObjectWriter<'w> {
     }
 
     /// Writes `next` as the volume record, in the tree and in the transaction's copy.
-    fn set_record(&mut self, next: VolumeRecord) -> Result<(), ObjectError> {
+    pub(super) fn set_record(&mut self, next: VolumeRecord) -> Result<(), ObjectError> {
         self.writes += 1;
         write_volume_record(
             self.store,
@@ -1364,6 +1375,15 @@ impl<'w> ObjectWriter<'w> {
             return Err(ObjectError::NoSpace);
         }
         Ok(())
+    }
+
+    /// The extents a removed or replaced object takes with it: none for a folder. Refused
+    /// with [`ObjectError::TooLarge`] when they do not fit the transaction (#543).
+    fn extents_of(&mut self, data: &BTree, info: &ObjectInfo) -> Result<Vec<Extent>, ObjectError> {
+        match info.kind {
+            ObjectKind::File => self.removable_extents(data, info.id),
+            ObjectKind::Folder => Ok(Vec::new()),
+        }
     }
 
     /// Creates a dataset of `class`, owned by `owner`, with an empty root folder, and returns
@@ -1508,7 +1528,7 @@ impl<'w> ObjectWriter<'w> {
     }
 
     /// Removes the child `name` of `folder` and fences its incarnation. A folder must be
-    /// empty. `expected_revision` is the folder's.
+    /// empty; a file's extents go with it (#543). `expected_revision` is the folder's.
     fn remove_inner(
         &mut self,
         scope: &Scope,
@@ -1526,17 +1546,13 @@ impl<'w> ObjectWriter<'w> {
         let target = reader
             .child(&data, &parent, name)?
             .ok_or(ObjectError::NotFound)?;
-        match target.kind {
-            ObjectKind::Folder if reader.has_children(&data, target.id)? => {
-                return Err(ObjectError::NotEmpty)
-            }
-            ObjectKind::File if reader.has_extents(&data, target.id)? => {
-                return Err(ObjectError::Unsupported)
-            }
-            _ => {}
+        if target.kind == ObjectKind::Folder && reader.has_children(&data, target.id)? {
+            return Err(ObjectError::NotEmpty);
         }
+        let extents = self.extents_of(&data, &target)?;
         self.delete(&mut data, &child_key(parent.id, name))?;
         self.delete(&mut data, &object_key(target.id))?;
+        self.drop_extents(&mut data, target.id, &extents)?;
         self.fence(&target)?;
         self.touch(&mut data, parent.id)?;
         self.store_data(&dataset, &data)?;
@@ -1576,9 +1592,6 @@ impl<'w> ObjectWriter<'w> {
             {
                 return Err(ObjectError::Conflict);
             }
-            if reader.has_extents(&data, existing.id)? {
-                return Err(ObjectError::Unsupported);
-            }
         }
         if moving.kind == ObjectKind::Folder && source.id != target.id {
             // The destination may not be the moved folder or lie below it.
@@ -1602,9 +1615,14 @@ impl<'w> ObjectWriter<'w> {
         } else if target_chain.len() > MAX_FOLDER_DEPTH && !faults.depth_unchecked() {
             return Err(ObjectError::TooLarge);
         }
+        let replaced_extents = match &existing {
+            Some(existing) => self.extents_of(&data, existing)?,
+            None => Vec::new(),
+        };
         let replaced = match existing {
             Some(existing) => {
                 self.delete(&mut data, &object_key(existing.id))?;
+                self.drop_extents(&mut data, existing.id, &replaced_extents)?;
                 self.fence(&existing)?;
                 Some((existing.id, existing.epoch))
             }
@@ -1737,6 +1755,39 @@ pub enum NamespaceFinding {
     ClassMismatch { dataset: u64 },
     /// An object ID at or above the base whose epoch is above the volume record's high-water.
     AboveHighWater { dataset: u64, object: u64 },
+    /// An extent record of a file at or past the page its length ends in (#543).
+    ExtentPastLength {
+        dataset: u64,
+        object: u64,
+        index: u64,
+    },
+    /// An extent ID above the volume record's extent-ID high-water (#543).
+    ExtentAboveHighWater {
+        dataset: u64,
+        object: u64,
+        index: u64,
+    },
+    /// An extent ID another extent on the volume already holds; reported at every holder
+    /// after the first the scrub reads (#543).
+    DuplicateExtentId {
+        id: u64,
+        dataset: u64,
+        object: u64,
+        index: u64,
+    },
+    /// An extent born after the generation scrubbed (#543).
+    ExtentBornLater {
+        dataset: u64,
+        object: u64,
+        index: u64,
+    },
+    /// A file's last, partial page holds a non-zero byte past the file's length, which a
+    /// later extend would reveal (#543).
+    ExtentTailNotZero {
+        dataset: u64,
+        object: u64,
+        index: u64,
+    },
 }
 
 /// What [`check_namespace`] found.
@@ -1761,7 +1812,8 @@ struct DatasetRecords {
     objects: BTreeMap<u64, ObjectInfo>,
     /// (parent, name) -> (child, epoch).
     entries: Vec<(u64, Vec<u8>, u64, u64)>,
-    extents: Vec<u64>,
+    /// (object, extent).
+    extents: Vec<(u64, Extent)>,
 }
 
 /// The structural scrub (host and administrative use): reads every directory, data and
@@ -1821,15 +1873,9 @@ pub fn check_namespace(
                     report.entries += 1;
                 }
                 Some(&DATA_EXTENT_TAG) => {
-                    if record.key.len() != EXTENT_KEY_BYTES {
-                        return Err(ObjectError::Corrupt);
-                    }
-                    if record.value.first() != Some(&RECORD_VERSION) {
-                        return Err(ObjectError::Unsupported);
-                    }
                     records
                         .extents
-                        .push(u64::from_be_bytes(read_array(&record.key, 1)?));
+                        .push(decode_extent(&record.key, &record.value)?);
                 }
                 _ => return Err(ObjectError::Unsupported),
             }
@@ -1894,6 +1940,8 @@ pub fn check_namespace(
             });
         }
     }
+    // Extent ID -> its first (dataset, object, index): extent IDs are volume-wide (#543).
+    let mut extent_owners = BTreeMap::new();
     for (&dataset, records) in &datasets {
         if !classes.contains(&dataset) {
             report
@@ -1901,6 +1949,15 @@ pub fn check_namespace(
                 .push(NamespaceFinding::ClassMismatch { dataset });
         }
         check_dataset(dataset, records, &fences, &volume, &mut report.findings);
+        check_extents(
+            store,
+            dataset,
+            &records.objects,
+            &records.extents,
+            generation,
+            &mut extent_owners,
+            &mut report.findings,
+        )?;
     }
     Ok(report)
 }
@@ -2006,21 +2063,33 @@ fn check_dataset(
             }
         }
     }
-    for object in &records.extents {
-        if objects
-            .get(object)
-            .is_none_or(|info| info.kind != ObjectKind::File)
-        {
-            findings.push(NamespaceFinding::StrayExtent {
+    for (object, extent) in &records.extents {
+        match objects.get(object) {
+            Some(info) if info.kind == ObjectKind::File => {
+                if extent.index >= pages_for(info.length) {
+                    findings.push(NamespaceFinding::ExtentPastLength {
+                        dataset,
+                        object: *object,
+                        index: extent.index,
+                    });
+                }
+            }
+            _ => findings.push(NamespaceFinding::StrayExtent {
                 dataset,
                 object: *object,
+            }),
+        }
+        if extent.id > volume.extent_id_high_water {
+            findings.push(NamespaceFinding::ExtentAboveHighWater {
+                dataset,
+                object: *object,
+                index: extent.index,
             });
         }
     }
 }
 
-// The scrub's extent value width is #543's; only the tag and key width are read here.
-const _: () = assert!(EXTENT_KEY_BYTES == 17 && DIRECTORY_VALUE_BYTES == 1 + PAGE_REF_BYTES + 16);
+const _: () = assert!(DIRECTORY_VALUE_BYTES == 1 + PAGE_REF_BYTES + 16);
 // Keys fit the tree: the longest child key is 9 + 255 bytes.
 const _: () = assert!(9 + MAX_NAME_BYTES <= super::tree::MAX_KEY_BYTES);
 const _: () = assert!(OBJECT_VALUE_FIXED_BYTES + MAX_NAME_BYTES <= super::tree::MAX_VALUE_BYTES);

@@ -59,6 +59,9 @@
 //! - [`DIRTY_PLAN_BYTES`]: the most a transaction's [`StagedStore`] holds; past it a write is
 //!   refused with [`SlateError::TransactionTooLarge`] before anything reaches the device.
 //!
+//! Files hold data in extents (FS2, #543, `extents.rs`): one 4 KiB page per extent record,
+//! [`ObjectReader::read_at`], [`ObjectWriter::write_at`] and [`ObjectWriter::truncate`].
+//!
 //! Every integer is encoded field by field in little-endian order (big-endian only for
 //! ordered key parts); nothing relies on Rust struct layout. Corrupt input returns
 //! [`SlateError::Corrupt`] and never panics.
@@ -80,6 +83,7 @@ mod codec;
 mod coordinator;
 pub mod crypto;
 mod deferred;
+mod extents;
 mod free_tree;
 mod geometry;
 mod node;
@@ -114,6 +118,10 @@ pub use coordinator::{
 pub use deferred::{
     deferred_nodes_needed, encode_deferred_list, read_deferred_list, DeferredList, EncodedPage,
     DEFERRED_RANGES_PER_NODE,
+};
+pub use extents::{
+    encode_extent, extent_key, Extent, EXTENT_PAGE_COUNT, MAX_EXTENT_ID, MAX_EXTENT_MAP_ENTRIES,
+    MAX_IO_BYTES,
 };
 pub use free_tree::{
     decode_free_record, free_range_at_or_below, free_range_key, free_range_value,

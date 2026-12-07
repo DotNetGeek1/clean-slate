@@ -178,13 +178,10 @@ pub(crate) fn write_file_fd_user(
             pid,
             home::write(request, ctx, slot, desc.offset, user_ptr, count),
         )? {
-            Flow::Done(written) => {
-                linux_fd::set_open_description_offset(
-                    pid,
-                    generation,
-                    fd,
-                    desc.offset + written as u64,
-                )?;
+            // #690: from the write's own base, not the offset now (a sibling sharing the open
+            // description may have moved it while the write waited).
+            Flow::Done((start, written)) => {
+                linux_fd::set_open_description_offset(pid, generation, fd, start + written as u64)?;
                 Ok(written as u64)
             }
             Flow::Restart(rax) => Ok(rax),

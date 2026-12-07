@@ -24,7 +24,8 @@
 //!   service completes it. A syscall that needs several requests (a long `write`, or a
 //!   create that truncates the slot's object then commits) records its progress in a
 //!   [`PendingOp`] keyed by the caller and its syscall, so the restarted handler resumes
-//!   where it stopped. A request the queue has no slot for waits for one (#688,
+//!   where it stopped; a `write` keeps its base there too, the fd offset at its first
+//!   attempt (#690). A request the queue has no slot for waits for one (#688,
 //!   [`super::busy_wait`]) with its progress kept, and fails after the bound with the errno
 //!   `busy_wait::busy_errno` gives its syscall (a `write`: its short count).
 //!
@@ -86,6 +87,10 @@ struct PendingOp {
     tag: u64,
     /// The caller's resume point: bytes done for a write, steps done for a namespace op.
     progress: u64,
+    /// #690: a write's base, the fd offset at its first attempt. Every chunk goes to
+    /// `start + progress` and the fd offset ends at `start` plus the bytes written, whatever a
+    /// process sharing the open file description did to that offset while this one waited.
+    start: Option<u64>,
 }
 
 struct HomeState {
@@ -200,6 +205,66 @@ fn free_op_row(ops: &[Option<PendingOp>], live: impl Fn(u64) -> bool) -> Option<
     ops.iter().position(|op| op.is_none_or(|op| !live(op.pid)))
 }
 
+/// The row of `pid`'s syscall `request`: its own, or a new one ([`free_op_row`], `ENOSPC` when
+/// none is free). A row another syscall of `pid` left behind (one interrupted while blocked)
+/// starts this one afresh, keeping any request it had in flight for the next step to drain.
+fn syscall_row(
+    ops: &mut [Option<PendingOp>],
+    pid: u64,
+    request: &LinuxSyscallRequest,
+    live: impl Fn(u64) -> bool,
+) -> Result<usize, LinuxErrno> {
+    let index = match ops.iter().position(|op| op.is_some_and(|op| op.pid == pid)) {
+        Some(index) => index,
+        None => free_op_row(ops, live).ok_or(ENOSPC)?,
+    };
+    match &mut ops[index] {
+        Some(op) if same_syscall(op, pid, request) => {}
+        Some(op) if op.pid == pid => {
+            op.nr = request.nr;
+            op.args = request.args;
+            op.progress = 0;
+            op.start = None;
+        }
+        row => {
+            *row = Some(PendingOp {
+                pid,
+                nr: request.nr,
+                args: request.args,
+                request_id: 0,
+                op: 0,
+                object_id: 0,
+                offset: 0,
+                tag: 0,
+                progress: 0,
+                start: None,
+            });
+        }
+    }
+    Ok(index)
+}
+
+fn live_syscall_row(
+    ops: &mut [Option<PendingOp>],
+    pid: u64,
+    request: &LinuxSyscallRequest,
+) -> Result<usize, LinuxErrno> {
+    syscall_row(ops, pid, request, |pid| {
+        crate::process::live_instance_generation(pid).is_some()
+    })
+}
+
+/// #690: the base of `pid`'s write `request`: the fd offset `fd_offset` at its first attempt,
+/// recorded in its row then and returned on every restart of it, never the fd offset now.
+fn write_start(
+    ops: &mut [Option<PendingOp>],
+    index: usize,
+    fd_offset: u64,
+) -> Result<u64, LinuxErrno> {
+    let op = ops[index].as_mut().ok_or(EIO)?;
+    Ok(*op.start.get_or_insert(fd_offset))
+}
+
 /// `pid` is being torn down (exit or kill), after its queue slots were reclaimed: its syscall
 /// state goes, so its row is free at once.
 pub(crate) fn release_for_process(pid: u64) {
@@ -274,37 +339,8 @@ fn object_request(
     let pid = ctx.pid;
     let holder = HolderId(pid);
     let state = home();
-    let index = match op_index(pid) {
-        Some(index) => index,
-        None => {
-            let index = free_op_row(&state.ops, |pid| {
-                crate::process::live_instance_generation(pid).is_some()
-            })
-            .ok_or(ENOSPC)?;
-            state.ops[index] = Some(PendingOp {
-                pid,
-                nr: request.nr,
-                args: request.args,
-                request_id: 0,
-                op: 0,
-                object_id: 0,
-                offset: 0,
-                tag: 0,
-                progress: 0,
-            });
-            index
-        }
-    };
+    let index = live_syscall_row(&mut state.ops, pid, request)?;
     let mut entry = state.ops[index].expect("pending op present");
-    if !same_syscall(&entry, pid, request) {
-        // A syscall interrupted while blocked left this behind; start this one afresh.
-        entry = PendingOp {
-            nr: request.nr,
-            args: request.args,
-            progress: 0,
-            ..entry
-        };
-    }
     if entry.request_id != 0 {
         let mut completion = Completion {
             status: Ok(()),
@@ -689,9 +725,12 @@ pub(crate) fn read(
     Ok(Flow::Done(got))
 }
 
-/// Writes `count` bytes from user address `user_ptr` to `slot` at `offset`, in requests of
-/// at most [`OBJECT_MAX_PAYLOAD_BYTES`]. Staged, not committed: [`sync`] makes it durable.
-/// Returns the bytes written, fewer than `count` only when a later request failed.
+/// Writes `count` bytes from user address `user_ptr` to `slot`, in requests of at most
+/// [`OBJECT_MAX_PAYLOAD_BYTES`]. Staged, not committed: [`sync`] makes it durable. The write's
+/// base is `offset`, the fd offset, at its first attempt (#690): a restart continues at that
+/// base plus the bytes done, whatever `offset` it is given then. Returns the base and the
+/// bytes written, fewer than `count` only when a later request failed; the caller sets the fd
+/// offset to their sum.
 pub(crate) fn write(
     request: &LinuxSyscallRequest,
     ctx: &mut LinuxSyscallContext<'_>,
@@ -699,9 +738,12 @@ pub(crate) fn write(
     offset: u64,
     user_ptr: u64,
     count: usize,
-) -> Result<Flow<usize>, LinuxErrno> {
+) -> Result<Flow<(u64, usize)>, LinuxErrno> {
     authorize(ctx.pid, true)?;
     let id = file_id(slot)?;
+    let state = home();
+    let row = live_syscall_row(&mut state.ops, ctx.pid, request)?;
+    let offset = write_start(&mut state.ops, row, offset)?;
     let end = offset.checked_add(count as u64).ok_or(EFBIG)?;
     if end > HOME_MAX_FILE_BYTES {
         return Err(EFBIG);
@@ -726,11 +768,11 @@ pub(crate) fn write(
             Ok(Flow::Restart(rax)) => return Ok(Flow::Restart(rax)),
             // #688: a chunk refused past the busy bound, or failing, after earlier chunks
             // were staged: the Linux short count.
-            Err(errno) => return after_bound(done, errno).map(Flow::Done),
+            Err(errno) => return after_bound(done, errno).map(|done| Flow::Done((offset, done))),
         };
         if let Err(status) = completion.status {
             return if done > 0 {
-                Ok(Flow::Done(done))
+                Ok(Flow::Done((offset, done)))
             } else {
                 Err(status_errno(status))
             };
@@ -742,7 +784,7 @@ pub(crate) fn write(
         }
         note_change();
     }
-    Ok(Flow::Done(count))
+    Ok(Flow::Done((offset, count)))
 }
 
 /// `/home` state is rebuilt from the store after every boot; host tests start clean.
@@ -795,6 +837,7 @@ mod tests {
             offset: 0,
             tag: 512,
             progress: 512,
+            start: Some(0),
         };
         for pid in 1..=(3 * PENDING_OPS as u64) {
             let index = free_op_row(&ops, |pid| !dead.contains(&pid))
@@ -810,5 +853,74 @@ mod tests {
         }
         assert_eq!(free_op_row(&ops, |_| true), None);
         assert_eq!(free_op_row(&ops, |pid| pid != 5), Some(4));
+    }
+
+    /// One attempt of `pid`'s `/home` write `request` as [`write`] makes it, against the
+    /// rows and the fd offset it reads now (the open description's, shared with a fork
+    /// sibling): its base, and where its next chunk goes.
+    fn attempt(
+        ops: &mut [Option<PendingOp>],
+        pid: u64,
+        request: &LinuxSyscallRequest,
+        fd_offset: u64,
+    ) -> (u64, u64) {
+        let row = syscall_row(ops, pid, request, |_| true).expect("a row");
+        let start = write_start(ops, row, fd_offset).expect("its row");
+        let done = ops[row].expect("its row").progress;
+        (start, start + done)
+    }
+
+    fn chunk_staged(ops: &mut [Option<PendingOp>], pid: u64, done: u64) {
+        let op = ops.iter_mut().flatten().find(|op| op.pid == pid);
+        op.expect("its row").progress = done;
+    }
+
+    /// #690: a 1500-byte `/home` write at fd offset 100 stages its first chunk, then waits
+    /// for a slot. A fork sibling sharing the fd moves the offset (to 0, then to 4000)
+    /// meanwhile; each restart reads that offset, yet the chunks still go to 100, 612 and 1124,
+    /// and the fd offset ends at 1600. Refused past the bound after two chunks, the short count
+    /// leaves the fd offset at the base plus 1024. Run against a `write_start` that returns the
+    /// offset given (the old behaviour), the chunks go to 100, 512 and 5024 and this fails.
+    #[test]
+    fn a_resumed_write_continues_from_its_own_base() {
+        let request = LinuxSyscallRequest {
+            nr: clean_slate_linux_abi::SYS_WRITE,
+            args: [3, 0x40_0000, 1500, 0, 0, 0],
+        };
+        let mut ops = [None; PENDING_OPS];
+        let mut staged = [0u64; 3];
+        let (start, at) = attempt(&mut ops, 7, &request, 100);
+        assert_eq!((start, at), (100, 100));
+        staged[0] = at;
+        chunk_staged(&mut ops, 7, 512);
+        // The sibling's lseek while 7 waits; 7 is restarted and reads the shared offset.
+        let (_, at) = attempt(&mut ops, 7, &request, 0);
+        staged[1] = at;
+        chunk_staged(&mut ops, 7, 1024);
+        let (start, at) = attempt(&mut ops, 7, &request, 4000);
+        staged[2] = at;
+        assert_eq!(
+            staged,
+            [100, 612, 1124],
+            "every chunk at the base plus the bytes done"
+        );
+        // `fs_io` sets the fd offset to the base plus the bytes written: all of them, or the
+        // short count after the bound.
+        assert_eq!(start + 1500, 1600);
+        let written = after_bound(1024, EAGAIN).expect("a short count");
+        assert_eq!(start + written as u64, 1124);
+
+        // The syscall ends (its row goes): the next write starts at the offset then, as does
+        // another syscall that finds the row an interrupted one left behind.
+        ops = [None; PENDING_OPS];
+        assert_eq!(attempt(&mut ops, 7, &request, 1600), (1600, 1600));
+        let other = LinuxSyscallRequest {
+            args: [3, 0x40_0000, 10, 0, 0, 0],
+            ..request
+        };
+        assert_eq!(attempt(&mut ops, 7, &other, 50), (50, 50));
+        // Another process's write in the same table keeps its own base.
+        assert_eq!(attempt(&mut ops, 8, &request, 9), (9, 9));
+        assert_eq!(attempt(&mut ops, 7, &other, 0), (50, 50));
     }
 }

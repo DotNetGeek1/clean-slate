@@ -595,21 +595,24 @@ fn interrupted_stack_pointer(context: &InterruptContext) -> u64 {
     unsafe { core::ptr::read(frame_end) }
 }
 
-/// Dumps every general register of a user-mode process that faulted. The lines start with
-/// `[PROC] regs`, not `[PROC] fault`, so the fault lines keep their order for test lanes.
-#[cfg(feature = "system-test-hooks")]
-fn log_user_fault_registers(pid: u64, context: &InterruptContext) {
+/// The interrupted SS, which long mode always pushes after RSP.
+fn interrupted_stack_segment(context: &InterruptContext) -> u64 {
+    let frame_end = (context as *const InterruptContext).wrapping_add(1) as *const u64;
+    unsafe { core::ptr::read(frame_end.wrapping_add(1)) }
+}
+
+/// Dumps every general register of a user-mode process that faulted (#584). The lines start
+/// with `[PROC] regs`, not `[PROC] fault`, so lanes that find or count the fault lines see
+/// the same ones. Every value is the faulting process's own: the entry stub pushes the GPRs
+/// before it changes any of them, and `user_rsp`/`user_ss` come from the CPU's frame.
+fn log_user_fault_registers(pid: u64, context: &InterruptContext, user_rsp: u64, user_ss: u64) {
     kernel_log_fmt(format_args!(
         "[PROC] regs pid={} rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x}\n",
         pid, context.rax, context.rbx, context.rcx, context.rdx
     ));
     kernel_log_fmt(format_args!(
         "[PROC] regs pid={} rsi={:#x} rdi={:#x} rbp={:#x} rsp={:#x}\n",
-        pid,
-        context.rsi,
-        context.rdi,
-        context.rbp,
-        interrupted_stack_pointer(context)
+        pid, context.rsi, context.rdi, context.rbp, user_rsp
     ));
     kernel_log_fmt(format_args!(
         "[PROC] regs pid={} r8={:#x} r9={:#x} r10={:#x} r11={:#x}\n",
@@ -620,8 +623,8 @@ fn log_user_fault_registers(pid: u64, context: &InterruptContext) {
         pid, context.r12, context.r13, context.r14, context.r15
     ));
     kernel_log_fmt(format_args!(
-        "[PROC] regs pid={} rip={:#x} cs={:#x} rflags={:#x}\n",
-        pid, context.rip, context.cs, context.rflags
+        "[PROC] regs pid={} rip={:#x} cs={:#x} ss={:#x} rflags={:#x}\n",
+        pid, context.rip, context.cs, user_ss, context.rflags
     ));
 }
 
@@ -720,9 +723,13 @@ pub(crate) fn handle_faulted_userspace_exception(context: &InterruptContext) -> 
             bit(context.error_code, 4)
         ));
     }
-    #[cfg(feature = "system-test-hooks")]
     if !exit_trap {
-        log_user_fault_registers(pid, context);
+        log_user_fault_registers(
+            pid,
+            context,
+            interrupted_stack_pointer(context),
+            interrupted_stack_segment(context),
+        );
     }
     if exit_trap {
         crate::service::net_bridge::on_exit_trap(pid);
@@ -897,4 +904,64 @@ fn current_userspace_fault_pid() -> Result<u64, &'static str> {
 
 const fn selector_rpl(selector: u64) -> u64 {
     selector & 0b11
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::diagnostics::log::{capture_test_log, take_test_log};
+
+    #[test]
+    fn a_user_fault_logs_every_register_of_the_saved_frame() {
+        let context = InterruptContext {
+            r15: 0xf15,
+            r14: 0xf14,
+            r13: 0xc0,
+            r12: 0xf12,
+            r11: 0x246,
+            r10: 0xf10,
+            r9: 0xf09,
+            r8: 0xf08,
+            rdi: 0xd1,
+            rsi: 0x51,
+            rbp: 0xb9,
+            rbx: 0xb1,
+            rdx: 0xd0,
+            rcx: 0xc1,
+            rax: 0xa0,
+            vector: 14,
+            error_code: 0x4,
+            rip: 0x4000_0010_e7e5,
+            cs: 0x2b,
+            rflags: 0x10246,
+        };
+        capture_test_log();
+        log_user_fault_registers(9, &context, 0x7fff_f000, 0x23);
+        assert_eq!(
+            take_test_log(),
+            "[PROC] regs pid=9 rax=0xa0 rbx=0xb1 rcx=0xc1 rdx=0xd0\n\
+             [PROC] regs pid=9 rsi=0x51 rdi=0xd1 rbp=0xb9 rsp=0x7ffff000\n\
+             [PROC] regs pid=9 r8=0xf08 r9=0xf09 r10=0xf10 r11=0x246\n\
+             [PROC] regs pid=9 r12=0xf12 r13=0xc0 r14=0xf14 r15=0xf15\n\
+             [PROC] regs pid=9 rip=0x40000010e7e5 cs=0x2b ss=0x23 rflags=0x10246\n"
+        );
+    }
+
+    #[test]
+    fn the_user_rsp_and_ss_are_read_after_the_saved_frame() {
+        // A CPL3 exception's stack: the stub's saved block, then the CPU's RSP and SS.
+        #[repr(C)]
+        struct Frame {
+            context: InterruptContext,
+            rsp: u64,
+            ss: u64,
+        }
+        let frame = Frame {
+            context: InterruptContext::ZERO,
+            rsp: 0x7fff_e008,
+            ss: 0x23,
+        };
+        assert_eq!(interrupted_stack_pointer(&frame.context), 0x7fff_e008);
+        assert_eq!(interrupted_stack_segment(&frame.context), 0x23);
+    }
 }

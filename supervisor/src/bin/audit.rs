@@ -49,7 +49,8 @@ use clean_slate_supervisor::audit_reader::{
     BusyDrains, DrainError, PersistFailure, AUDIT_READ_BATCH, AUDIT_STOP_BUSY_WAIT_NS,
 };
 use clean_slate_supervisor::audit_store::{
-    is_file_name_record, worth_keeping, AuditStore, Damage, OpenReport,
+    bad_held_line, damage_words, is_file_name_record, loss_lines, worth_keeping, AuditStore,
+    OpenReport,
 };
 use clean_slate_supervisor::ledger::{InstalledNames, LedgerIndex};
 use clean_slate_supervisor::ledger_query::{
@@ -326,7 +327,19 @@ pub extern "C" fn _start() -> ! {
     }
 
     let directory = Directory::new(bootstrap.store_capability, bootstrap.store_directory_id);
-    let (mut store, report) = match AuditStore::open(&mut Kernel, directory) {
+    // #686: a damaged segment is removed only once the console has accepted both of its loss
+    // lines; a refused send ends the open with the segment in place, and the restart says it
+    // again. The loss is not recorded in the store itself.
+    let opened = AuditStore::open_reporting(&mut Kernel, directory, |name, damage, bytes| {
+        let mut sent = Ok(());
+        loss_lines(name, damage, bytes, &mut |line: &str| {
+            if sent.is_ok() {
+                sent = console.send(&mut Kernel, line.as_bytes()).map(drop);
+            }
+        });
+        sent
+    });
+    let (mut store, report) = match opened {
         Ok(opened) => opened,
         Err(error) => {
             emit_line(
@@ -548,25 +561,23 @@ fn boot_epoch() -> Result<Option<u64>, Error> {
 }
 
 fn report_damage(report: &OpenReport, emit: &mut impl FnMut(&str)) {
-    for (name, damage) in [
-        ("audit.old", report.old_damage),
-        ("audit.log", report.log_damage),
+    for (name, damage, lost) in [
+        ("audit.old", report.old_damage, report.old_lost),
+        ("audit.log", report.log_damage, report.log_lost),
     ] {
-        let Some(damage) = damage else { continue };
-        let what = match damage {
-            Damage::Header => "header",
-            Damage::Length => "length",
-            Damage::Chain(_) => "chain",
-            Damage::Link => "link",
+        // A lost segment was reported before its removal (`loss_lines`).
+        let (Some(damage), None) = (damage, lost) else {
+            continue;
         };
-        let at = match damage {
-            Damage::Chain(record) => record,
-            _ => 0,
-        };
+        let (what, at) = damage_words(damage);
         emit_line(
             emit,
             format_args!("[ADT ] FAIL {name} damaged {what} at={at}; kept as audit.bad"),
         );
+    }
+    // #686 review L1: said at every start while audit.bad holds a segment.
+    if let Some(bytes) = report.bad_held {
+        bad_held_line(bytes, emit);
     }
     // #665: not damage, but said: the last commit was interrupted and open finished it.
     if let Some(records) = report.finished_commit {
