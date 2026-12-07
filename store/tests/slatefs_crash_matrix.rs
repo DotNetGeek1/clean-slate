@@ -1406,3 +1406,384 @@ fn a_target_slot_damaged_after_mount_still_recovers_from_every_crash_of_the_next
         assert!(report.saw(Outcome::LastAcked) && report.saw(Outcome::InFlight));
     }
 }
+
+// ---------------------------------------------------------------------------------------
+// Extents (#543): a partial-page write and a truncate at every write and flush boundary, and
+// #667's extent-ID share (no reuse across a crash and a crash during the recovering mount).
+// ---------------------------------------------------------------------------------------
+
+mod extent_crashes {
+    use std::collections::BTreeMap;
+
+    use clean_slate_block::fault_device::{
+        sampled_plans, CrashStep, FaultConfig, FaultDevice, OpRef, PowerLoss, SplitMix64 as Rng,
+    };
+    use clean_slate_store::slatefs::{
+        check_namespace, commit_objects, read_objects, Committed, DatasetClass, MountOptions,
+        NameCheck, ObjectError, ObjectFaults, ObjectInfo, ObjectKind, Scope, Volume,
+        MAX_EXTENT_MAP_ENTRIES, OBJECT_ID_BASE, PAGE_SIZE,
+    };
+
+    use super::slatefs_testkit::{check_scrub, format_device, Disk};
+
+    const DISK: Disk = Disk::new(512, 512, 256);
+    const A: u64 = OBJECT_ID_BASE + 1;
+    const PAGE: u64 = PAGE_SIZE as u64;
+    const SEED: u64 = 0x543_c000;
+    /// Second crashes sampled inside the recovering mount of each crash image.
+    const RECOVERY_CRASHES: usize = 1;
+
+    struct Nfc;
+
+    impl NameCheck for Nfc {
+        fn unicode_version(&self) -> u32 {
+            clean_slate_names::UNICODE_VERSION
+        }
+
+        fn is_nfc(&self, name: &str) -> bool {
+            clean_slate_names::validate(name.as_bytes()).is_ok()
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Step {
+        /// Creates dataset A and the file.
+        Setup,
+        Write(u64, u8, usize),
+        Truncate(u64),
+    }
+
+    /// Whole pages, two partial pages across a page boundary, a shrink with a partial page,
+    /// a partial page inside, an extend, a partial page past every old extent, a clear and
+    /// a rewrite (where IDs taken from the file's own records would repeat).
+    const STEPS: &[Step] = &[
+        Step::Setup,
+        Step::Write(0, 0xA1, 3 * PAGE_SIZE),
+        Step::Write(4000, 0xB2, 200),
+        Step::Truncate(PAGE + 100),
+        Step::Write(50, 0xC3, 10),
+        Step::Truncate(3 * PAGE + 5),
+        Step::Write(3 * PAGE, 0xD4, 2),
+        Step::Truncate(0),
+        Step::Write(0, 0xE5, 7),
+    ];
+
+    fn file_handle() -> ObjectInfo {
+        ObjectInfo {
+            dataset: A,
+            id: OBJECT_ID_BASE + 2,
+            epoch: 2,
+            parent: A,
+            revision: 0,
+            length: 0,
+            kind: ObjectKind::File,
+            name: b"f".to_vec(),
+        }
+    }
+
+    fn model_step(bytes: &mut Option<Vec<u8>>, step: Step) {
+        match step {
+            Step::Setup => *bytes = Some(Vec::new()),
+            Step::Write(offset, byte, len) => {
+                let bytes = bytes.as_mut().unwrap();
+                let end = offset as usize + len;
+                if bytes.len() < end {
+                    bytes.resize(end, 0);
+                }
+                bytes[offset as usize..end].fill(byte);
+            }
+            Step::Truncate(length) => bytes.as_mut().unwrap().resize(length as usize, 0),
+        }
+    }
+
+    fn engine_step(
+        volume: &mut Volume<FaultDevice>,
+        step: Step,
+        faults: ObjectFaults,
+    ) -> Result<Committed, ObjectError> {
+        let file = file_handle();
+        let scope = Scope::dataset(A);
+        commit_objects(volume, &Nfc, |w| {
+            w.inject_faults(faults);
+            match step {
+                Step::Setup => {
+                    let root = w.create_dataset(DatasetClass::User, 1)?;
+                    let made = w.create(&scope, root.id, b"f", ObjectKind::File, None)?;
+                    assert_eq!(
+                        (root.dataset, made.id, made.epoch),
+                        (A, file.id, file.epoch)
+                    );
+                }
+                Step::Write(offset, byte, len) => {
+                    w.write_at(&scope, file.id, file.epoch, offset, &vec![byte; len], None)?;
+                }
+                Step::Truncate(length) => {
+                    w.truncate(&scope, file.id, file.epoch, length, None)?;
+                }
+            }
+            Ok(())
+        })
+        .map(|(_, committed)| committed)
+    }
+
+    fn contents(volume: &mut Volume<FaultDevice>) -> Result<Vec<u8>, ObjectError> {
+        let file = file_handle();
+        let scope = Scope::dataset(A);
+        read_objects(volume, &Nfc, |r| {
+            let length = r.open(&scope, file.id, file.epoch)?.length;
+            let mut out = vec![0u8; length as usize];
+            let mut at = 0;
+            while at < out.len() {
+                let end = out.len().min(at + 65536);
+                let got = r.read_at(&scope, file.id, file.epoch, at as u64, &mut out[at..end])?;
+                assert!(got > 0);
+                at += got;
+            }
+            Ok(out)
+        })
+    }
+
+    fn extent_ids(volume: &mut Volume<FaultDevice>) -> Result<Vec<u64>, ObjectError> {
+        let file = file_handle();
+        read_objects(volume, &Nfc, |r| {
+            Ok(r.extent_map(
+                &Scope::dataset(A),
+                file.id,
+                file.epoch,
+                0,
+                MAX_EXTENT_MAP_ENTRIES,
+            )?
+            .iter()
+            .map(|extent| extent.id)
+            .collect())
+        })
+    }
+
+    struct Run {
+        device: FaultDevice,
+        acked: u64,
+        in_flight: Option<u64>,
+        /// The file's bytes in each generation (`None` before it exists).
+        models: BTreeMap<u64, Option<Vec<u8>>>,
+        /// Every extent ID an acknowledged generation held.
+        acked_ids: Vec<u64>,
+        first_op: usize,
+    }
+
+    fn run(config: FaultConfig, faults: ObjectFaults, check_clean: bool) -> Result<Run, String> {
+        let clean = config.power_loss.is_none();
+        let device = DISK.device(config);
+        let mut format_target = device.clone();
+        format_device(&mut format_target, &DISK).map_err(|e| format!("format: {e:?}"))?;
+        let mut run = Run {
+            device: device.clone(),
+            acked: 1,
+            in_flight: None,
+            models: BTreeMap::from([(1, None)]),
+            acked_ids: Vec::new(),
+            first_op: 0,
+        };
+        let mut volume = Volume::mount(device.clone(), MountOptions::default())
+            .map_err(|e| format!("mount: {:?}", e.error))?;
+        run.first_op = device.log().len();
+        let mut model = None;
+        for step in STEPS {
+            let generation = volume.generation() + 1;
+            let mut next = model.clone();
+            model_step(&mut next, *step);
+            match engine_step(&mut volume, *step, faults) {
+                Ok(Committed::Published {
+                    generation: got, ..
+                }) if got == generation => {
+                    let ids = extent_ids(&mut volume).map_err(|e| format!("map: {e:?}"))?;
+                    for id in ids {
+                        if run.acked_ids.contains(&id) {
+                            continue;
+                        }
+                        if check_clean && run.acked_ids.iter().any(|acked| *acked >= id) {
+                            return Err(format!("extent ID {id} is not above {:?}", run.acked_ids));
+                        }
+                        run.acked_ids.push(id);
+                    }
+                    run.acked = generation;
+                    run.models.insert(generation, next.clone());
+                    model = next;
+                }
+                Ok(other) => return Err(format!("committed {other:?}")),
+                Err(error) => {
+                    if clean {
+                        return Err(format!("the clean run failed at {step:?}: {error:?}"));
+                    }
+                    run.in_flight = Some(generation);
+                    run.models.insert(generation, next);
+                    return Ok(run);
+                }
+            }
+        }
+        Ok(run)
+    }
+
+    /// Mounts `image` and checks it: the acknowledged or in-flight generation with exactly
+    /// its bytes, clean scrubs, and a new extent whose ID is above every acknowledged one.
+    fn check_image(run: &Run, image: &[u8], faults: ObjectFaults) -> Result<(), String> {
+        let mut volume = Volume::mount(DISK.device_from_image(image), MountOptions::default())
+            .map_err(|e| format!("mount refused: {:?}", e.error))?;
+        check_volume(run, &mut volume, faults)
+    }
+
+    fn check_volume(
+        run: &Run,
+        volume: &mut Volume<FaultDevice>,
+        faults: ObjectFaults,
+    ) -> Result<(), String> {
+        let found = volume.generation();
+        if found != run.acked && Some(found) != run.in_flight {
+            return Err(format!(
+                "mounted generation {found}, acknowledged {}, in flight {:?}",
+                run.acked, run.in_flight
+            ));
+        }
+        let Some(model) = run.models[&found].clone() else {
+            return Ok(());
+        };
+        let bytes = contents(volume).map_err(|e| format!("read: {e:?}"))?;
+        if bytes != model {
+            return Err(format!("generation {found}: the file's bytes differ"));
+        }
+        let directory = volume.directory().map_err(|e| format!("{e:?}"))?;
+        let security = volume.security().map_err(|e| format!("{e:?}"))?;
+        let mut reader = volume.reader().map_err(|e| format!("{e:?}"))?;
+        let report = check_namespace(&mut reader, directory, security, found)
+            .map_err(|e| format!("{e:?}"))?;
+        if !report.is_clean() {
+            return Err(format!("findings {:?}", report.findings));
+        }
+        check_scrub(volume)?;
+        // A new extent: its ID may not repeat or fall below an acknowledged one.
+        let probe = engine_step(volume, Step::Write(0, 0x5A, PAGE_SIZE), faults)
+            .map_err(|e| format!("probe: {e:?}"))?;
+        if !matches!(probe, Committed::Published { .. }) {
+            return Err("the probe published nothing".into());
+        }
+        let ids = extent_ids(volume).map_err(|e| format!("{e:?}"))?;
+        let new = ids.first().copied().ok_or("the probe left no extent")?;
+        if run.acked_ids.iter().any(|acked| *acked >= new) {
+            return Err(format!(
+                "after the crash the new extent ID {new} is not above every acknowledged one {:?}",
+                run.acked_ids
+            ));
+        }
+        Ok(())
+    }
+
+    /// Crashes again inside the read-write mount of `image` (which may complete an
+    /// interrupted publication and restore redundancy), then checks the result.
+    fn crash_during_recovery(
+        run: &Run,
+        image: &[u8],
+        faults: ObjectFaults,
+        rng: &mut Rng,
+    ) -> Result<usize, String> {
+        let device = DISK.device_from_image(image);
+        let volume = Volume::mount(device.clone(), MountOptions::default())
+            .map_err(|e| format!("recovering mount refused: {:?}", e.error))?;
+        drop(volume);
+        let ops = device.log().len();
+        let mut cases = 0;
+        for _ in 0..RECOVERY_CRASHES {
+            let at = rng.below(ops + 1);
+            let config = FaultConfig {
+                power_loss: Some(PowerLoss {
+                    at: OpRef::Op(at),
+                    completes: false,
+                }),
+                ..FaultConfig::default()
+            };
+            let attempt = DISK.device_from_image_with(image, config);
+            let crashed = match Volume::mount(attempt.clone(), MountOptions::default()) {
+                Ok(volume) => volume.into_device(),
+                Err(error) => error.device,
+            };
+            let pending = crashed.pending();
+            let mut plans: Vec<Vec<CrashStep>> = vec![
+                Vec::new(),
+                (0..pending.len()).map(CrashStep::Persist).collect(),
+            ];
+            plans.extend(sampled_plans(pending.len(), 1, rng));
+            for plan in plans {
+                cases += 1;
+                let again = crashed.crash_image(&plan);
+                check_image(run, &again, faults)
+                    .map_err(|e| format!("second crash at mount op {at}, plan {plan:?}: {e}"))?;
+            }
+        }
+        Ok(cases)
+    }
+
+    /// Crashes the workload at every write and flush boundary after format, persisting none,
+    /// all and two random subsets of the pending sector patches, and crashes again inside the
+    /// recovering mount of each crash image.
+    fn check_crashes(faults: ObjectFaults, check_clean: bool) -> Result<(usize, usize), String> {
+        let clean = run(FaultConfig::default(), faults, check_clean)?;
+        if clean.in_flight.is_some() {
+            return Err("the clean run failed".into());
+        }
+        let mut rng = Rng(SEED);
+        let mut points = 0;
+        let mut cases = 0;
+        for at in clean.first_op..=clean.device.log().len() {
+            let config = FaultConfig {
+                power_loss: Some(PowerLoss {
+                    at: OpRef::Op(at),
+                    completes: false,
+                }),
+                ..FaultConfig::default()
+            };
+            let crashed = run(config, faults, check_clean)?;
+            points += 1;
+            let pending = crashed.device.pending();
+            let mut plans: Vec<Vec<CrashStep>> = vec![
+                Vec::new(),
+                (0..pending.len()).map(CrashStep::Persist).collect(),
+            ];
+            plans.extend(sampled_plans(pending.len(), 2, &mut rng));
+            for plan in plans {
+                cases += 1;
+                let image = crashed.device.crash_image(&plan);
+                check_image(&crashed, &image, faults)
+                    .map_err(|e| format!("crash at operation {at}, plan {plan:?}: {e}"))?;
+                cases += crash_during_recovery(&crashed, &image, faults, &mut rng)
+                    .map_err(|e| format!("crash at operation {at}, plan {plan:?}: {e}"))?;
+            }
+        }
+        Ok((points, cases))
+    }
+
+    #[test]
+    fn partial_page_writes_and_truncates_survive_a_crash_at_every_boundary() {
+        let started = std::time::Instant::now();
+        let (points, cases) = check_crashes(ObjectFaults::default(), true).unwrap();
+        assert!(points > 60, "{points} crash points");
+        eprintln!(
+            "{points} crash points, {cases} cases in {:.2?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn negative_control_extent_ids_from_data_history_repeat_an_id_after_a_crash() {
+        let faults = ObjectFaults {
+            extent_ids_from_data_history: true,
+            ..ObjectFaults::default()
+        };
+        // The clean run's own check is off: the reuse must show at a crash point, after the
+        // remount.
+        let result = check_crashes(faults, false);
+        assert!(
+            result
+                .as_ref()
+                .is_err_and(|e| e.contains("crash at operation") && e.contains("after the crash")),
+            "{result:?}"
+        );
+    }
+}
