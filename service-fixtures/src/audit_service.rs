@@ -6,7 +6,7 @@
 //! (`Grant::AuditReader`, `Grant::Console`, `Grant::AuditStore`, and `Grant::LedgerService`
 //! for the two name-table handles, #410).
 //!
-//! Layout, little-endian, no padding (`repr(C)` of eight `u64`s):
+//! Layout, little-endian, no padding (`repr(C)` of nine `u64`s):
 //!
 //! | Offset | Field | Meaning |
 //! | --- | --- | --- |
@@ -18,6 +18,7 @@
 //! | 40 | `log_read_through` | the highest sequence the log had handed a reader this boot when the instance was launched; 0 for the boot's first instance |
 //! | 48 | `home_names_capability` | names-only (`INSPECT | DIRECTORY`) handle on the home folder (#410, #509), 0 without `Grant::LedgerService` |
 //! | 56 | `documents_names_capability` | names-only handle on the `Documents/` folder (#410, #509), 0 without it |
+//! | 64 | `apps_names_capability` | names-only handle on the apps folder (#561), 0 without `Grant::LedgerService` |
 
 use crate::ServiceId;
 
@@ -56,9 +57,13 @@ pub struct AuditServiceBootstrap {
     pub home_names_capability: u64,
     /// `READ` on the `Documents/` folder's name table (#410).
     pub documents_names_capability: u64,
+    /// Names-only handle on the apps folder (#561), so the ledger names the files an install
+    /// or removal touched there.
+    pub apps_names_capability: u64,
 }
 
-const _: () = assert!(core::mem::size_of::<AuditServiceBootstrap>() == 64);
+const _: () = assert!(core::mem::size_of::<AuditServiceBootstrap>() == 72);
+const _: () = assert!(core::mem::offset_of!(AuditServiceBootstrap, apps_names_capability) == 64);
 const _: () = assert!(core::mem::offset_of!(AuditServiceBootstrap, home_names_capability) == 48);
 const _: () = assert!(core::mem::offset_of!(AuditServiceBootstrap, console_capability) == 16);
 const _: () = assert!(core::mem::offset_of!(AuditServiceBootstrap, log_read_through) == 40);

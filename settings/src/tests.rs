@@ -209,6 +209,66 @@ impl StateWrite for Broken {
     }
 }
 
+/// #665: a settings read that finds storage busy (`WouldBlock`) is made again after a wait,
+/// `LOAD_BUSY_TRIES` times in all, so a busy boot does not fall back to the defaults; a real
+/// read failure is not retried.
+#[test]
+fn a_busy_read_is_tried_again_a_bounded_number_of_times() {
+    use crate::store::{load_waiting, LOAD_BUSY_TRIES};
+    struct Busy {
+        busy: u32,
+        reads: u32,
+        error: Error,
+    }
+    impl StateRead for Busy {
+        fn read(&mut self, out: &mut [u8]) -> Result<usize, Error> {
+            self.reads += 1;
+            if self.reads <= self.busy {
+                return Err(self.error);
+            }
+            let record = german_1024().encode();
+            let bytes = record.as_str().as_bytes();
+            out[..bytes.len()].copy_from_slice(bytes);
+            Ok(bytes.len())
+        }
+    }
+    let mut waits = 0;
+    let mut store = Busy {
+        busy: 2,
+        reads: 0,
+        error: Error::WouldBlock,
+    };
+    assert_eq!(
+        load_waiting(Some(&mut store), &mut || waits += 1),
+        (german_1024(), Source::Restored)
+    );
+    assert_eq!((store.reads, waits), (3, 2));
+
+    let mut waits = 0;
+    let mut store = Busy {
+        busy: u32::MAX,
+        reads: 0,
+        error: Error::WouldBlock,
+    };
+    assert_eq!(
+        load_waiting(Some(&mut store), &mut || waits += 1),
+        (Settings::DEFAULT, Source::Off)
+    );
+    assert_eq!((store.reads, waits), (LOAD_BUSY_TRIES, LOAD_BUSY_TRIES - 1));
+
+    let mut waits = 0;
+    let mut store = Busy {
+        busy: 1,
+        reads: 0,
+        error: Error::Failed(clean_slate_native_abi::status::STATUS_EIO),
+    };
+    assert_eq!(
+        load_waiting(Some(&mut store), &mut || waits += 1),
+        (Settings::DEFAULT, Source::Off)
+    );
+    assert_eq!((store.reads, waits), (1, 0));
+}
+
 #[test]
 fn an_unreadable_store_is_off_and_a_failed_save_stops_saving() {
     assert_eq!(load(Some(&mut Broken)), (Settings::DEFAULT, Source::Off));

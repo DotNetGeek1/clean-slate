@@ -195,24 +195,127 @@ const STORAGE_SERVICE_STACK_ADDRESS: u64 = STORAGE_SERVICE_BOOTSTRAP_ADDRESS + P
     feature = "m2-timer-self-test"
 )))]
 const STORAGE_SERVICE_STACK_PAGES: u64 = 8;
-// Deliberate fixed upper bound on storage image PT_LOAD pages. The exact demand is
-// `STORAGE_USERSPACE_MAPPED_CODE_PAGES` from build-time load-plan metadata; keep this
-// ceiling so a grown image fails at compile/launch time instead of mid-map. Do not raise
-// `MAX_ADDRESS_SPACE_USER_MAPPINGS` just to absorb an oversized image.
+// The storage image's code size (#660) has four figures, kept apart; `docs/SLATEFS-CORE.md`
+// section 9 has the full tables and `kernel/storage-image-record.toml` the size history:
+//
+// 1. Measured size: `STORAGE_USERSPACE_MAPPED_CODE_PAGES`, the image's PT_LOAD pages from the
+//    build-time load plan. 29 pages (release, CI's `RUSTFLAGS`, `opt-level = "s"` on the
+//    store with its extent crypto at the default level in `clean-slate-store-crypto`); 43 at
+//    the default level.
+// 2. Enforced cap: `STORAGE_SERVICE_MAX_CODE_PAGES`, regression protection now. It tracks the
+//    measured size plus a small margin and never more than `STORAGE_SERVICE_CAP_MAX_MARGIN_PAGES`
+//    above it: it must not drift towards the ceiling. Raising it goes with a new entry in the
+//    record, in the same reviewed change, saying what grew and why (`cargo xtask image-report`
+//    fails otherwise).
+// 3. Design budget: `STORAGE_SERVICE_DESIGN_BUDGET_PAGES`, the line the complete SlateFS engine
+//    must stay under: 17% (44 pages) of architectural headroom below the ceiling. The cap may
+//    never exceed it; moving it is an architecture decision, not a way to fit an image.
+// 4. Architectural ceiling: 256 pages, where the image would reach its bootstrap page 1 MiB
+//    above the code address. Moving that page and the stack is a separate, reviewed layout
+//    change (#660 proposes one), never a side effect of a cap raise.
+//
+// History: 64; #509 raised it to 80 (folder operations, image 72); #540 to 160 for the SlateFS
+// parts measured then (image 75, 149 with the parts forced in). #660 moved the fixture modes'
+// 128 KiB heap out of the image (32 pages of zeroed `.bss`, counted here though the object
+// service never used it): the kernel now maps it at launch like the object service's (see
+// `storage_service_heap_pages`), and the image is 43 pages. Measured at #660 on main with each
+// part forced in by a temporary edit to `store/src/bin/userspace.rs`, before the heap moved
+// (subtract 32 for the image as built now; every row includes the shipped 75):
+//
+//   image (release, default opt-level)                         pages   .text bytes
+//   shipped (v4 store and its migration reader, v1 serving)       75       145,346
+//   + B+ tree and codecs (#533)                                   96       226,114
+//   + allocator, planner and scrub (#538; has the tree)          140       396,706
+//   + extent crypto, software backends (#536)                     84       181,330
+//   + service name check, `validate` only (#535)                  79       148,658
+//   + volume: format, commit, mount, recovery (#541; has all of
+//     the tree, planner and scrub)                               161       482,978
+//   + volume, crypto and name check: the engine on main          174       522,194
+//
+// Pages are as the kernel counts them; `.rodata` embeds the toolchain's and registry's
+// absolute source paths, which can move the count by one page between machines, so the
+// record's tolerance is one page. Do not raise `MAX_ADDRESS_SPACE_USER_MAPPINGS` to absorb an
+// oversized image.
+//
+// The store then moved to `opt-level = "s"`, its extent crypto kept at the default level in
+// `clean-slate-store-crypto` (#660, owner decision): shipped image 43 -> 29 pages, cap 51 ->
+// 37. Re-measured on the same commit with the engine forced in (volume, crypto and name
+// check; after #668 and the heap move): 129 pages at the default level, 85 at `"s"` with the
+// crypto split (84 without it: keeping the crypto at the default level costs one page).
 #[cfg(not(any(
     feature = "m1-self-test",
     feature = "m2-double-fault-self-test",
     feature = "m2-timer-self-test"
 )))]
-// #509 raised it from 64: the folder operations, their checks, the per-folder limits and the
-// move of home and Documents into folders took the image to 72 pages. 80 leaves headroom.
-const STORAGE_SERVICE_MAX_CODE_PAGES: usize = 80;
+const STORAGE_SERVICE_MAX_CODE_PAGES: usize = 37;
+/// The most the cap may sit above the measured image (#660): set at about a quarter of the
+/// 43-page image, enough for codegen drift and small fixes, never room for new engine code.
 #[cfg(not(any(
     feature = "m1-self-test",
     feature = "m2-double-fault-self-test",
     feature = "m2-timer-self-test"
 )))]
-const _: () = assert!(STORAGE_USERSPACE_MAPPED_CODE_PAGES <= STORAGE_SERVICE_MAX_CODE_PAGES);
+const STORAGE_SERVICE_CAP_MAX_MARGIN_PAGES: usize = 12;
+/// The complete engine's design budget (#660): see the figures above.
+#[cfg(not(any(
+    feature = "m1-self-test",
+    feature = "m2-double-fault-self-test",
+    feature = "m2-timer-self-test"
+)))]
+const STORAGE_SERVICE_DESIGN_BUDGET_PAGES: usize = 212;
+#[cfg(not(any(
+    feature = "m1-self-test",
+    feature = "m2-double-fault-self-test",
+    feature = "m2-timer-self-test"
+)))]
+const _: () = assert!(
+    STORAGE_USERSPACE_MAPPED_CODE_PAGES <= STORAGE_SERVICE_MAX_CODE_PAGES,
+    "storage service image exceeds STORAGE_SERVICE_MAX_CODE_PAGES (kernel/src/service/spawn.rs): \
+     its PT_LOAD page count is STORAGE_USERSPACE_MAPPED_CODE_PAGES in the kernel build's \
+     OUT_DIR/storage_userspace_entry.rs. Shrink the image, or measure it, add an entry to \
+     kernel/storage-image-record.toml and raise the cap in the same reviewed change (#660)"
+);
+#[cfg(not(any(
+    feature = "m1-self-test",
+    feature = "m2-double-fault-self-test",
+    feature = "m2-timer-self-test"
+)))]
+const _: () = assert!(
+    STORAGE_SERVICE_MAX_CODE_PAGES
+        <= STORAGE_USERSPACE_MAPPED_CODE_PAGES + STORAGE_SERVICE_CAP_MAX_MARGIN_PAGES,
+    "STORAGE_SERVICE_MAX_CODE_PAGES is more than STORAGE_SERVICE_CAP_MAX_MARGIN_PAGES above the \
+     storage image: the cap tracks the measured size, so lower it with the image (#660)"
+);
+#[cfg(not(any(
+    feature = "m1-self-test",
+    feature = "m2-double-fault-self-test",
+    feature = "m2-timer-self-test"
+)))]
+const _: () = assert!(
+    STORAGE_SERVICE_MAX_CODE_PAGES <= STORAGE_SERVICE_DESIGN_BUDGET_PAGES,
+    "STORAGE_SERVICE_MAX_CODE_PAGES exceeds the design budget STORAGE_SERVICE_DESIGN_BUDGET_PAGES: \
+     the engine has outgrown its budget, which needs an architecture decision (#660)"
+);
+#[cfg(not(any(
+    feature = "m1-self-test",
+    feature = "m2-double-fault-self-test",
+    feature = "m2-timer-self-test"
+)))]
+const _: () = assert!(
+    SERVICE_USER_CODE_ADDRESS + (STORAGE_SERVICE_DESIGN_BUDGET_PAGES as u64) * PAGE_SIZE
+        < STORAGE_SERVICE_BOOTSTRAP_ADDRESS,
+    "STORAGE_SERVICE_DESIGN_BUDGET_PAGES leaves no headroom below the storage bootstrap page"
+);
+#[cfg(not(any(
+    feature = "m1-self-test",
+    feature = "m2-double-fault-self-test",
+    feature = "m2-timer-self-test"
+)))]
+const _: () = assert!(
+    SERVICE_USER_CODE_ADDRESS + (STORAGE_SERVICE_MAX_CODE_PAGES as u64) * PAGE_SIZE
+        <= STORAGE_SERVICE_BOOTSTRAP_ADDRESS,
+    "STORAGE_SERVICE_MAX_CODE_PAGES would let the storage image overlap its bootstrap page"
+);
 #[cfg(not(any(
     feature = "m1-self-test",
     feature = "m2-double-fault-self-test",
@@ -246,9 +349,19 @@ const _: () = assert!(
         >= STORAGE_SERVICE_STACK_ADDRESS + STORAGE_SERVICE_STACK_PAGES * PAGE_SIZE
 );
 
+/// Heap pages the kernel maps for a fixture mode of the storage service: 128 KiB, the heap
+/// those modes had as a zeroed static in the image until #660 (32 of the image's PT_LOAD
+/// pages, which the image cap counted although the object service never used them).
+#[cfg(not(any(
+    feature = "m1-self-test",
+    feature = "m2-double-fault-self-test",
+    feature = "m2-timer-self-test"
+)))]
+const STORAGE_SERVICE_FIXTURE_HEAP_PAGES: u64 = 32;
+
 /// Heap pages the kernel maps for a storage service started in `mode`: the object service's
-/// [`STORAGE_SERVICE_HEAP_BYTES`], and none for the fixture modes, which use the heap in
-/// their image.
+/// [`STORAGE_SERVICE_HEAP_BYTES`], and [`STORAGE_SERVICE_FIXTURE_HEAP_PAGES`] for every
+/// fixture mode. The image holds no heap of its own (#660).
 #[cfg(not(any(
     feature = "m1-self-test",
     feature = "m2-double-fault-self-test",
@@ -258,9 +371,15 @@ const fn storage_service_heap_pages(mode: u64) -> u64 {
     if mode == STORAGE_SERVICE_MODE_OBJECT_SERVICE {
         STORAGE_SERVICE_HEAP_BYTES / PAGE_SIZE
     } else {
-        0
+        STORAGE_SERVICE_FIXTURE_HEAP_PAGES
     }
 }
+#[cfg(not(any(
+    feature = "m1-self-test",
+    feature = "m2-double-fault-self-test",
+    feature = "m2-timer-self-test"
+)))]
+const _: () = assert!(STORAGE_SERVICE_FIXTURE_HEAP_PAGES * PAGE_SIZE <= STORAGE_SERVICE_HEAP_BYTES);
 
 #[cfg(clean_slate_system_init)]
 include!(concat!(env!("OUT_DIR"), "/init_userspace_entry.rs"));
@@ -651,6 +770,11 @@ pub(crate) struct LaunchContext {
     /// Only the system shell's Linux rows read it.
     #[cfg_attr(not(all(clean_slate_system_init, clean_slate_linux)), allow(dead_code))]
     pub(crate) network_generation: Option<InstanceGeneration>,
+    /// The network service's authoritative generation (`None` while its row is undeclared),
+    /// for the M8 Linux hello launch, whose full authority includes the network: the launch
+    /// runs inside the controller, which it must not take again to look it up (#576).
+    #[cfg(feature = "m8-linux-hello")]
+    pub(crate) network_service_generation: Option<InstanceGeneration>,
 }
 
 impl LaunchContext {
@@ -668,6 +792,8 @@ impl LaunchContext {
         generation: InstanceGeneration(0),
         previous_handle: 0,
         network_generation: None,
+        #[cfg(feature = "m8-linux-hello")]
+        network_service_generation: None,
     };
 
     /// Post-spawn and bootstrap-time grants of the row; none without one.
@@ -747,6 +873,7 @@ pub(crate) fn launch_builtin_service(
                 allocator,
                 kernel_stack_top,
                 scheduler_slot,
+                || context.network_service_generation,
             )?;
             if let Err(message) = super::linux_launch::note_linux_hello_launch(launched) {
                 // Process is already Ready; fail closed through production teardown
@@ -900,8 +1027,12 @@ pub(crate) fn register_spawned_process_checked(
             exit_status: None,
             execution_personality: ExecutionPersonality::Native,
         };
-        if let Err(message) = unsafe { process_registry_mut().insert(process) } {
-            return RegisterOutcome::InsertFailed(message);
+        if let Err(rejected) = unsafe { process_registry_mut().insert_or_return(process) } {
+            // The refused record comes back with its address space, which is destroyed below
+            // as on a failed precondition, not dropped.
+            let mut process = rejected.process;
+            address_space_slot = process.resource_domain.take_address_space();
+            return RegisterOutcome::InsertFailed(rejected.reason);
         }
         if let Err(message) = unsafe {
             scheduler_mut().configure_thread(
@@ -948,7 +1079,10 @@ pub(crate) fn register_spawned_process_checked(
                 Err(rollback) => Err(rollback),
             }
         }
-        RegisterOutcome::InsertFailed(message) => Err(message),
+        RegisterOutcome::InsertFailed(message) => match address_space_slot.as_ref() {
+            Some(address_space) => discard_address_space(address_space, allocator, message),
+            None => Err(message),
+        },
     }
 }
 
@@ -984,6 +1118,36 @@ fn discard_address_space(
         Ok(()) => Err(original_error),
         Err(destroy_error) => Err(destroy_error),
     }
+}
+
+/// Maps the launch or bootstrap page `frame` at `virtual_address`. On a refusal nothing was
+/// mapped and the frame is still the caller's (`map_process_page`), so the address space's
+/// teardown would not free it: it is freed here, and a failure to free it is reported in place
+/// of the refusal.
+#[cfg(any(
+    clean_slate_system_init,
+    clean_slate_native_spawn,
+    clean_slate_userspace_selftest = "m10-storage",
+    clean_slate_userspace_selftest = "m10-net"
+))]
+fn map_page_or_free(
+    address_space: &mut crate::mm::address_space::ProcessAddressSpace,
+    virtual_address: u64,
+    frame: u64,
+    flags: x86_64::structures::paging::PageTableFlags,
+    allocator: &mut PageAllocator,
+) -> Result<(), &'static str> {
+    let Err(message) = crate::mm::address_space::map_process_page(
+        address_space,
+        virtual_address,
+        frame,
+        flags,
+        allocator,
+    ) else {
+        return Ok(());
+    };
+    unsafe { allocator.free_page(frame) }?;
+    Err(message)
 }
 
 /// Create a process address space, run `body`, and destroy it if `body` fails
@@ -1287,13 +1451,16 @@ impl crate::service::grants::BootstrapGrantAuthority for KernelBootstrapGrants {
     fn grant_audit_store(&mut self, pid: u64) -> Result<u64, &'static str> {
         use clean_slate_capability::{HolderId, Rights};
         use clean_slate_service_fixtures::audit_service::AUDIT_STORE_DIRECTORY_ID;
-        crate::capability::object::grant_object_capability(
+        let handle = crate::capability::object::grant_object_capability(
             HolderId(pid),
             AUDIT_STORE_DIRECTORY_ID,
             Rights::READ.union(Rights::WRITE).union(Rights::DIRECTORY),
         )
-        .map(|handle| handle.encode())
-        .map_err(|_| "audit store grant failed")
+        .map_err(|_| "audit store grant failed")?;
+        // #665: the holder of the audit store is the audit service: one object request slot
+        // is kept for it. No `DELEGATE` right, so no other process can come to hold it.
+        crate::capability::object::set_audit_service_holder(HolderId(pid));
+        Ok(handle.encode())
     }
 
     fn grant_console(&mut self, pid: u64) -> Result<u64, &'static str> {
@@ -1303,7 +1470,7 @@ impl crate::service::grants::BootstrapGrantAuthority for KernelBootstrapGrants {
     /// #410, #509: names only on the home and Documents folders: `INSPECT | DIRECTORY`, which
     /// lists and looks up names and lengths and reads no file. The kernel marks its requests
     /// unledgered, so the ledger's own name lookups are not ledgered.
-    fn grant_ledger_names(&mut self, pid: u64) -> Result<(u64, u64), &'static str> {
+    fn grant_ledger_names(&mut self, pid: u64) -> Result<(u64, u64, u64), &'static str> {
         use clean_slate_capability::{HolderId, Rights};
         use clean_slate_native_abi::directory::{DOCUMENTS_DIRECTORY_ID, HOME_DIRECTORY_ID};
         let grant = |folder| {
@@ -1315,7 +1482,12 @@ impl crate::service::grants::BootstrapGrantAuthority for KernelBootstrapGrants {
             .map(|handle| handle.encode())
             .map_err(|_| "ledger name folder grant failed")
         };
-        Ok((grant(HOME_DIRECTORY_ID)?, grant(DOCUMENTS_DIRECTORY_ID)?))
+        Ok((
+            grant(HOME_DIRECTORY_ID)?,
+            grant(DOCUMENTS_DIRECTORY_ID)?,
+            // #561: the apps folder, so the ledger names its files too.
+            grant(clean_slate_native_abi::apps::APPS_DIRECTORY_ID)?,
+        ))
     }
 }
 
@@ -1399,6 +1571,7 @@ fn launch_audit_userspace_service(
                 log_read_through,
                 home_names_capability: handles.ledger_names.map_or(0, |names| names.0),
                 documents_names_capability: handles.ledger_names.map_or(0, |names| names.1),
+                apps_names_capability: handles.ledger_names.map_or(0, |names| names.2),
             })
         },
     )
@@ -1478,7 +1651,6 @@ fn launch_bootstrap_page_image<B: Copy>(
     bootstrap_for: impl FnOnce(u64) -> Result<B, &'static str>,
 ) -> Result<SpawnedServiceInstance, &'static str> {
     use crate::arch::x86_64::context_switch::build_userspace_entry_frame;
-    use crate::mm::address_space::map_process_page;
     use crate::mm::image_loader::map_embedded_segments;
     use crate::mm::image_loader::map_user_stack_pages;
     use crate::mm::paging::zero_page;
@@ -1509,15 +1681,16 @@ fn launch_bootstrap_page_image<B: Copy>(
                 image.segments,
             )?;
             map_user_stack_pages(address_space, allocator, stack_address, image.stack_pages)?;
+            // The page's grants first: a refused one then leaves no frame to free.
+            let bootstrap = bootstrap_for(pid)?;
             let data_frame = allocator
                 .allocate_page()
                 .ok_or("allocator could not provide a bootstrap page")?;
             zero_page(data_frame);
-            let bootstrap = bootstrap_for(pid)?;
             unsafe {
                 ptr::write(phys_to_virt(data_frame) as *mut B, bootstrap);
             }
-            map_process_page(
+            map_page_or_free(
                 address_space,
                 image.bootstrap_address,
                 data_frame,
@@ -1819,27 +1992,23 @@ fn launch_storage_userspace_service(
                 STORAGE_SERVICE_STACK_PAGES,
             )?;
             // The object service holds every object in memory and copies them on each
-            // commit, so it gets a heap of its own here, outside the 64-page image (#304).
-            // The fixture modes keep the small heap in the image.
+            // commit, so it gets a large heap of its own here, outside the image (#304). The
+            // fixture modes get their small one here too, so the image carries no heap (#660).
             let heap_pages = storage_service_heap_pages(spec.mode);
-            if heap_pages != 0 {
-                map_user_stack_pages(
-                    address_space,
-                    allocator,
-                    STORAGE_SERVICE_HEAP_ADDRESS,
-                    heap_pages,
-                )
-                .map_err(|_| "allocator could not provide the storage service heap")?;
-            }
+            map_user_stack_pages(
+                address_space,
+                allocator,
+                STORAGE_SERVICE_HEAP_ADDRESS,
+                heap_pages,
+            )
+            .map_err(|_| "allocator could not provide the storage service heap")?;
             let data_frame = allocator
                 .allocate_page()
                 .ok_or("allocator could not provide a storage bootstrap page")?;
             zero_page(data_frame);
             let mut bootstrap = StorageServiceBootstrap::new(spec.mode, context.previous_handle);
-            if heap_pages != 0 {
-                bootstrap.heap_address = STORAGE_SERVICE_HEAP_ADDRESS;
-                bootstrap.heap_bytes = heap_pages * PAGE_SIZE;
-            }
+            bootstrap.heap_address = STORAGE_SERVICE_HEAP_ADDRESS;
+            bootstrap.heap_bytes = heap_pages * PAGE_SIZE;
             let handles = apply_bootstrap_grants(spec.grants, pid, &mut KernelBootstrapGrants)?;
             if let Some(handle) = handles.object_service_role {
                 bootstrap.object_role_handle = handle;
@@ -2248,6 +2417,10 @@ mod desktop_images {
     include!(concat!(env!("OUT_DIR"), "/settings_userspace_entry.rs"));
     include!(concat!(env!("OUT_DIR"), "/nsh_userspace_entry.rs"));
     include!(concat!(env!("OUT_DIR"), "/file_picker_userspace_entry.rs"));
+    include!(concat!(
+        env!("OUT_DIR"),
+        "/hostile_window_userspace_entry.rs"
+    ));
 
     pub(super) const COMPOSITOR_USERSPACE_IMAGE: &[u8] =
         include_bytes!(concat!(env!("OUT_DIR"), "/compositor_userspace.bin"));
@@ -2267,6 +2440,8 @@ mod desktop_images {
         include_bytes!(concat!(env!("OUT_DIR"), "/nsh_userspace.bin"));
     pub(super) const FILE_PICKER_USERSPACE_IMAGE: &[u8] =
         include_bytes!(concat!(env!("OUT_DIR"), "/file_picker_userspace.bin"));
+    pub(super) const HOSTILE_WINDOW_USERSPACE_IMAGE: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/hostile_window_userspace.bin"));
 }
 
 /// One embedded #118 desktop image and its fixed user layout.
@@ -2368,6 +2543,15 @@ impl DesktopImage {
                 mapped_code_pages: FILE_PICKER_USERSPACE_MAPPED_CODE_PAGES,
                 stack_pages: role.stack_pages(),
             },
+            DesktopRole::Hostile => Self {
+                bytes: HOSTILE_WINDOW_USERSPACE_IMAGE,
+                segments: &HOSTILE_WINDOW_USERSPACE_SEGMENTS,
+                image_base: HOSTILE_WINDOW_USERSPACE_IMAGE_BASE,
+                relocated_base: HOSTILE_WINDOW_USERSPACE_RELOCATED_BASE,
+                entry_offset: HOSTILE_WINDOW_USERSPACE_ENTRY_OFFSET,
+                mapped_code_pages: HOSTILE_WINDOW_USERSPACE_MAPPED_CODE_PAGES,
+                stack_pages: role.stack_pages(),
+            },
         }
     }
 
@@ -2393,6 +2577,7 @@ const _: () = {
         DesktopRole::Settings,
         DesktopRole::NativeShell,
         DesktopRole::FilePicker,
+        DesktopRole::Hostile,
     ];
     let mut index = 0;
     while index < roles.len() {
@@ -2418,7 +2603,6 @@ fn launch_desktop_image(
     context: LaunchContext,
 ) -> Result<SpawnedServiceInstance, &'static str> {
     use crate::arch::x86_64::context_switch::build_userspace_entry_frame;
-    use crate::mm::address_space::map_process_page;
     use crate::mm::image_loader::{map_embedded_segments, map_user_stack_pages};
     use crate::mm::paging::zero_page;
     use crate::mm::phys_to_virt;
@@ -2462,7 +2646,7 @@ fn launch_desktop_image(
                 .ok_or("allocator could not provide a desktop launch page")?;
             zero_page(data_frame);
             unsafe { ptr::write(phys_to_virt(data_frame) as *mut DesktopLaunchPage, page) };
-            map_process_page(
+            map_page_or_free(
                 address_space,
                 DESKTOP_LAUNCH_ADDRESS,
                 data_frame,
@@ -2533,11 +2717,136 @@ mod tests {
         );
     }
 
+    /// #599 review: an allocator over `pages` leaked pages of host memory, which host tests
+    /// address as physical.
+    #[cfg(clean_slate_desktop)]
+    fn leaked_allocator(pages: usize) -> crate::mm::frame_allocator::PageAllocator {
+        use crate::boot::uefi::normalize_memory_map_boxed;
+        use uefi::mem::memory_map::{MemoryAttribute, MemoryDescriptor, MemoryType};
+        #[repr(align(4096))]
+        struct Page([u8; crate::mm::PAGE_SIZE as usize]);
+        let memory: &'static mut [Page] = std::boxed::Box::leak(
+            (0..pages)
+                .map(|_| Page([0; crate::mm::PAGE_SIZE as usize]))
+                .collect::<std::vec::Vec<_>>()
+                .into_boxed_slice(),
+        );
+        let descriptors = [MemoryDescriptor {
+            ty: MemoryType::CONVENTIONAL,
+            phys_start: memory.as_mut_ptr() as u64,
+            virt_start: 0,
+            page_count: pages as u64,
+            att: MemoryAttribute::empty(),
+        }];
+        let map = normalize_memory_map_boxed(descriptors.iter(), &[]).expect("normalize map");
+        crate::mm::frame_allocator::PageAllocator::new(&map).expect("allocator")
+    }
+
+    /// #599 review: a bare process address space on a fresh zeroed page.
+    #[cfg(clean_slate_desktop)]
+    fn bare_space(
+        allocator: &mut crate::mm::frame_allocator::PageAllocator,
+    ) -> crate::mm::address_space::ProcessAddressSpace {
+        let root = allocator.allocate_page().expect("root page");
+        crate::mm::paging::zero_page(root);
+        crate::mm::address_space::ProcessAddressSpace::new_for_tests(root).expect("space")
+    }
+
+    /// #599 review: a launch page `map_process_page` refuses is freed, not leaked. The refusal
+    /// here is the shared-buffer window, one the host can reach; the host cannot run the
+    /// page-table write itself (it toggles CR0.WP), where a failure leaves the frame the
+    /// caller's in the same way.
+    #[cfg(clean_slate_desktop)]
+    #[test]
+    fn a_refused_launch_page_mapping_frees_its_frame() {
+        let mut allocator = leaked_allocator(4);
+        let mut space = bare_space(&mut allocator);
+        let frame = allocator.allocate_page().expect("launch page");
+        let free = allocator.stats().free_pages;
+        let refused = super::map_page_or_free(
+            &mut space,
+            clean_slate_native_abi::shared_buffer::SHARED_WINDOW_BASE,
+            frame,
+            PageTableFlags::PRESENT | PageTableFlags::NO_EXECUTE | PageTableFlags::USER_ACCESSIBLE,
+            &mut allocator,
+        );
+        assert_eq!(
+            refused,
+            Err("user mapping overlaps the shared-buffer window")
+        );
+        assert_eq!(allocator.stats().free_pages, free + 1);
+    }
+
+    /// #599 review: a registration the registry refuses (a pid it already holds) destroys the
+    /// address space it was handed instead of dropping it.
+    #[cfg(clean_slate_desktop)]
+    #[test]
+    fn a_refused_registry_insert_destroys_the_address_space() {
+        const PID: u64 = 5_991;
+        crate::process::register_test_process(PID);
+        unsafe { *crate::sched::scheduler_mut() = crate::sched::Scheduler::new() };
+        let mut allocator = leaked_allocator(4);
+        let free = allocator.stats().free_pages;
+        let space = bare_space(&mut allocator);
+        assert_eq!(allocator.stats().free_pages, free - 1);
+        let refused = super::register_spawned_process_checked(
+            &mut allocator,
+            space,
+            PID,
+            9_000,
+            crate::sched::Scheduler::user_kernel_stack_top(1),
+            0x1000,
+            0x40_0000,
+            1,
+        );
+        assert_eq!(
+            refused.map(|instance| instance.pid),
+            Err("process id already existed in registry")
+        );
+        assert_eq!(allocator.stats().free_pages, free);
+    }
+
     #[test]
     fn registration_preconditions_reject_registry_full() {
         assert_eq!(
             registration_preconditions_ok(1, 4, true, 8, 8),
             Err("supervised launch: process registry capacity exceeded")
         );
+    }
+}
+
+#[cfg(test)]
+mod audit_grant_tests {
+    /// #665: the kernel's audit store grant names its holder the audit service, whose requests
+    /// use the object queue slot kept for it, and its exit forgets it. The capability carries
+    /// no `DELEGATE` right, so no other process can come to hold it; and the kept slot follows
+    /// the process the kernel granted it to, not any capability.
+    #[cfg(not(any(
+        feature = "m1-self-test",
+        feature = "m2-double-fault-self-test",
+        feature = "m2-timer-self-test"
+    )))]
+    #[test]
+    fn the_audit_store_grant_names_the_audit_service_and_cannot_be_delegated() {
+        use crate::capability::object::{audit_service_holder, reclaim_object_requests_for_holder};
+        use crate::service::grants::BootstrapGrantAuthority;
+        use clean_slate_capability::{CapabilityHandle, HolderId, Rights};
+        let audit_service = HolderId(93);
+        let handle = super::KernelBootstrapGrants
+            .grant_audit_store(audit_service.0)
+            .unwrap();
+        assert_eq!(audit_service_holder(), Some(audit_service));
+        let handle = CapabilityHandle::decode(handle).unwrap();
+        let record =
+            crate::capability::with_capability_space(|table| table.record(handle)).unwrap();
+        assert!(!record.rights.contains(Rights::DELEGATE));
+        reclaim_object_requests_for_holder(HolderId(94));
+        assert_eq!(
+            audit_service_holder(),
+            Some(audit_service),
+            "another's exit"
+        );
+        reclaim_object_requests_for_holder(audit_service);
+        assert_eq!(audit_service_holder(), None);
     }
 }

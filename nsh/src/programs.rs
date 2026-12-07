@@ -25,6 +25,9 @@ use crate::shell::{Output, Programs, Status};
 pub const CHILD_BIT: u32 = 0;
 /// The work-set bit the shell's console stream sets while a redirected child runs (#401).
 pub const CONSOLE_BIT: u32 = 1;
+/// A work-set bit nothing binds: a builtin's sleep (#644, [`Programs::work_set`]) waits on it.
+pub const IDLE_BIT: u32 = 31;
+const _: () = assert!(IDLE_BIT != CHILD_BIT && IDLE_BIT != CONSOLE_BIT && IDLE_BIT < 32);
 /// `$?` when a program could not be started (refused, or no room for it).
 pub const STATUS_CANNOT_RUN: Status = 126;
 /// `$?` of a stopped program: `128 + 15`, as for a terminated one elsewhere.
@@ -37,6 +40,19 @@ pub const CHILD_GRANTS: SpawnGrants = SpawnGrants::CONSOLE_SESSION;
 /// holds it. That shell is a console client, not a session, so it has no session to share, and
 /// it has no console stream to capture a child's output through: `name > file` is refused there.
 pub const SERIAL_CHILD_GRANTS: SpawnGrants = SpawnGrants::CONSOLE;
+/// #448: what the terminal's shell names for an installed app: every grant its row holds that a
+/// program can be given. The kernel gives an installed app its manifest's grants only within
+/// what the START names, so the shell names all it may pass on, as an app got before. A
+/// program-table program (its name is reserved) still gets [`CHILD_GRANTS`] only.
+pub const PACKAGE_GRANTS: SpawnGrants = SpawnGrants::CONSOLE
+    .union(SpawnGrants::CONSOLE_SESSION)
+    .union(SpawnGrants::NETWORK_CLIENT)
+    .union(SpawnGrants::SPAWN);
+/// [`PACKAGE_GRANTS`] for the serial shell, whose row holds a plain console stream.
+pub const SERIAL_PACKAGE_GRANTS: SpawnGrants = SpawnGrants::CONSOLE
+    .union(SpawnGrants::CONSOLE_CLIENT)
+    .union(SpawnGrants::NETWORK_CLIENT)
+    .union(SpawnGrants::SPAWN);
 
 /// `$?` of an ended child: its exit code's low byte, or `128 + vector` (at most 255) for a
 /// fault.
@@ -65,6 +81,8 @@ pub struct SpawnPrograms<S: Syscalls> {
     /// The console stream's events are bound to [`CONSOLE_BIT`].
     console_bound: bool,
     grants: SpawnGrants,
+    /// What an installed app's START names (#448).
+    package_grants: SpawnGrants,
 }
 
 impl<S: Syscalls> SpawnPrograms<S> {
@@ -75,6 +93,7 @@ impl<S: Syscalls> SpawnPrograms<S> {
             console: None,
             console_bound: false,
             grants: CHILD_GRANTS,
+            package_grants: PACKAGE_GRANTS,
         }
     }
 
@@ -82,6 +101,22 @@ impl<S: Syscalls> SpawnPrograms<S> {
     pub const fn with_grants(mut self, grants: SpawnGrants) -> Self {
         self.grants = grants;
         self
+    }
+
+    /// An installed app's START names `grants` instead of [`PACKAGE_GRANTS`] (#448).
+    pub const fn with_package_grants(mut self, grants: SpawnGrants) -> Self {
+        self.package_grants = grants;
+        self
+    }
+
+    /// The grants a START of `name` names: a reserved name (every program-table name is one)
+    /// gets the child grants, any other can only be an installed app.
+    fn grants_for(&self, name: &str) -> SpawnGrants {
+        if clean_slate_native_abi::apps::reserved_app_name(name.as_bytes()) {
+            self.grants
+        } else {
+            self.package_grants
+        }
     }
 
     /// The shell's console stream, through which `>` captures a program's output.
@@ -137,7 +172,8 @@ impl<S: Syscalls> SpawnPrograms<S> {
         args: &[String],
         err: &mut dyn Output,
     ) -> Option<Status> {
-        let child = match process::spawn(&mut self.sys, name, args, self.grants) {
+        let grants = self.grants_for(name);
+        let child = match process::spawn(&mut self.sys, name, args, grants) {
             Ok(child) => child,
             Err(error) => return cannot_run(err, name, spawn_refused(&error)?),
         };
@@ -174,7 +210,8 @@ impl<S: Syscalls> SpawnPrograms<S> {
             Ok(true) => {}
             Ok(false) | Err(_) => return cannot_run(err, name, CANNOT_REDIRECT),
         }
-        let child = match process::spawn(&mut self.sys, name, args, self.grants) {
+        let grants = self.grants_for(name);
+        let child = match process::spawn(&mut self.sys, name, args, grants) {
             Ok(child) => child,
             Err(error) => {
                 self.end_capture(console, out, Capture::Idle);
@@ -303,5 +340,9 @@ impl<S: Syscalls> Programs for SpawnPrograms<S> {
             Some(out) => self.run_captured(work_set, name, args, out, err),
             None => self.run_to_terminal(work_set, name, args, err),
         }
+    }
+
+    fn work_set(&mut self) -> Option<WorkSet> {
+        SpawnPrograms::work_set(self).ok()
     }
 }

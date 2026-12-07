@@ -11,7 +11,7 @@ use clean_slate_native_abi::status::{
 use clean_slate_runtime::picker::PickedFile;
 use clean_slate_runtime::Error;
 
-use crate::store::{name_error, Store};
+use crate::store::{name_error, Store, SAVE_UNCONFIRMED};
 
 /// Which call an armed failure hits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,6 +33,8 @@ struct Picked {
     writable: bool,
     bytes: Vec<u8>,
     revoked: bool,
+    /// The app dropped its capability (#572).
+    released: bool,
 }
 
 /// The first handle [`MemStore::pick`] mints.
@@ -119,13 +121,14 @@ impl MemStore {
             writable,
             bytes: bytes.to_vec(),
             revoked: false,
+            released: false,
         });
         PickedFile::new(handle, (1 << 63) + handle, writable, name.as_bytes()).expect("a name")
     }
 
-    /// The next picked write fails (`EIO`) after `after` bytes are written. With `cleanup`
-    /// the store then leaves the file empty, as [`crate::store::DocStore`] tries to; without
-    /// it the part written stays.
+    /// The next picked write fails after `after` bytes are written. With `cleanup` the store
+    /// then leaves the file empty, as [`crate::store::DocStore`] does (`EIO`); without it the
+    /// part written stays, and the write says so ([`SAVE_UNCONFIRMED`]).
     pub fn fail_picked_write(&mut self, after: usize, cleanup: bool) {
         self.partial = Some((after, cleanup));
     }
@@ -135,6 +138,13 @@ impl MemStore {
         for picked in &mut self.picked {
             picked.revoked = true;
         }
+    }
+
+    /// Whether the app dropped the picked file `file`'s capability (#572).
+    pub fn released(&self, file: &PickedFile) -> bool {
+        self.picked
+            .iter()
+            .any(|p| p.handle == file.handle && p.released)
     }
 
     /// The bytes of the picked file `file`.
@@ -151,7 +161,9 @@ impl MemStore {
         self.armed(Op::Picked)?;
         self.picked
             .iter_mut()
-            .find(|p| p.handle == file.handle && !p.revoked && p.writable == file.writable)
+            .find(|p| {
+                p.handle == file.handle && !p.revoked && !p.released && p.writable == file.writable
+            })
             .ok_or(Error::Failed(STATUS_EACCES))
     }
 }
@@ -255,10 +267,27 @@ impl Store for MemStore {
             picked.bytes = data[..after.min(data.len())].to_vec();
             if cleanup {
                 picked.bytes.clear();
+                return Err(Error::Failed(STATUS_EIO));
             }
-            return Err(Error::Failed(STATUS_EIO));
+            return Err(SAVE_UNCONFIRMED);
         }
         picked.bytes = data.to_vec();
+        Ok(())
+    }
+
+    /// As `runtime::picker::release`: a handle in `in_use` is refused, and either rights a
+    /// pick mints are accepted, whatever `file.writable` says.
+    fn release_picked(&mut self, file: &PickedFile, in_use: &[u64]) -> Result<(), Error> {
+        self.armed(Op::Picked)?;
+        if in_use.contains(&file.handle) {
+            return Err(Error::Failed(STATUS_EACCES));
+        }
+        let picked = self
+            .picked
+            .iter_mut()
+            .find(|p| p.handle == file.handle && !p.revoked && !p.released)
+            .ok_or(Error::Failed(STATUS_EACCES))?;
+        picked.released = true;
         Ok(())
     }
 }

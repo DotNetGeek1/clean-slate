@@ -4,7 +4,15 @@ use core::fmt;
 
 use crate::resource::ResourceClass;
 
+// Bit 31 is reserved for a future widening of the rights word (#629): no feature spends it.
+const _: () = assert!(Rights::ALL_KNOWN & (1 << 31) == 0);
+
 /// Capability rights as a fixed bitset (`Copy`, no heap).
+///
+/// Bits 0 to 30 are named below. Bit 31 is reserved for a future widening of the rights word
+/// (#629) and is not available to features: [`Self::from_bits`] rejects it, no class's
+/// [`Self::valid_for`] has it, and a new right reuses a bit per class instead (see
+/// [`Self::CLASS_ALIASES`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Rights(u32);
 
@@ -53,8 +61,9 @@ impl Rights {
     /// the attached front end and its input comes only from there (the terminal's shell, #311).
     /// Only a manifest row grants it at the root; forks inherit it.
     pub const CONSOLE_SESSION: Self = Self(1 << 23);
-    /// Ask init, over the launcher port, to start a manifest row by name and list the rows it
-    /// may start (the desktop shell, #237).
+    /// Connect to init's launcher port (#237). Alone it allows only `START_WITH` (#600, the
+    /// file picker); with [`Self::LAUNCH_START`] the client may also list the rows and start
+    /// one by name (the desktop shell, the native shells).
     pub const LAUNCH_CONNECT: Self = Self(1 << 24);
     /// Serve the launcher port (init only).
     pub const LAUNCH_SERVE: Self = Self(1 << 25);
@@ -81,7 +90,50 @@ impl Rights {
     /// console; so it costs no new bit. Only a manifest row's `Grant::GraphicsSettings`
     /// grants it; it adds no surface role.
     pub const GFX_SETTINGS: Self = Self::WRITE;
+    /// On the launcher port, beside `LAUNCH_CONNECT` (#600): `LIST` the rows and plain-`START`
+    /// one, and get the `CHANGED` stream. A connection without it may send only `START_WITH`
+    /// (start an app with a file the client staged for it) and `SYSTEM_STOP` (which also needs
+    /// `LAUNCH_POWER`). It is the `WRITE` bit, which means nothing else on a `Launcher`
+    /// capability, so it costs no new bit; delegation can drop it, never add it.
+    pub const LAUNCH_START: Self = Self::WRITE;
+    /// On the privacy-ledger port, beside [`Self::LEDGER_READ`] (#624): ask the audit service
+    /// to clear the file names the ledger keeps for gone files. It is the `WRITE` bit, which
+    /// means nothing else on a `Ledger` capability, so it costs no new bit. Only a manifest
+    /// row's `Grant::LedgerClearer` grants it (the native shells); it is root-only, and the
+    /// ledger has no `DELEGATE`, so it is never passed on.
+    pub const LEDGER_CLEAR: Self = Self::WRITE;
 
+    /// The per-class meanings of reused bits: `(class, bit, the name the bit prints under on a
+    /// capability of that class)`. A bit is reused when it is in a class's [`Self::valid_for`]
+    /// but does not carry its generic meaning there.
+    ///
+    /// The rule for a new right (#629): it reuses a bit not in its class's `valid_for` before
+    /// it takes a new one. It must not reuse `DELEGATE` or `REVOKE`, which mean the same on
+    /// every class. Every reused bit gets a `pub const CLASS_RIGHT = Self::BIT` alias and a row
+    /// here, and is tested only by code that has matched the resource class (or a port's
+    /// server, whose stamped rights are the port's class). Bit 31 is reserved and is not spent.
+    ///
+    /// The tests in `capability/src/tests.rs` hold every reuse on `main` to a row here, and
+    /// each row's name to what [`Self::write_names_for`] prints, which this table does not yet
+    /// drive.
+    pub const CLASS_ALIASES: &'static [(ResourceClass, Self, &'static str)] = &[
+        (ResourceClass::Launcher, Self::LAUNCH_START, "launch_start"),
+        (ResourceClass::Ledger, Self::LEDGER_CLEAR, "ledger_clear"),
+        // KNOWN EXCEPTION: `GFX_SETTINGS` has an alias but prints the generic name `write`
+        // today; a later PR makes it print `gfx_settings`.
+        (ResourceClass::Graphics, Self::GFX_SETTINGS, "write"),
+        // Unaliased, prints generic name; owner decision pending (#629 question 2). These
+        // reuses predate the rule and have no alias constant: serving the ledger port, the
+        // whole-system process view, the serial device, and the display and input queries.
+        (ResourceClass::Ledger, Self::AUDIT_READ, "audit_read"),
+        (ResourceClass::SystemObserve, Self::OBSERVE, "observe"),
+        (ResourceClass::Console, Self::READ, "read"),
+        (ResourceClass::Console, Self::WRITE, "write"),
+        (ResourceClass::Display, Self::INSPECT, "inspect"),
+        (ResourceClass::Input, Self::INSPECT, "inspect"),
+    ];
+
+    /// Every named bit, 0 to 30. Bit 31 is reserved (see [`Rights`]) and must stay out.
     const ALL_KNOWN: u32 = (1 << 0)
         | (1 << 1)
         | (1 << 2)
@@ -224,6 +276,7 @@ impl Rights {
             // Connecting may be delegated as on the other ports; serving is init's alone.
             ResourceClass::Launcher => Self(
                 Self::LAUNCH_CONNECT.0
+                    | Self::LAUNCH_START.0
                     | Self::LAUNCH_SERVE.0
                     | Self::LAUNCH_POWER.0
                     | Self::DELEGATE.0
@@ -238,8 +291,10 @@ impl Rights {
             // #410: readers ask with `LEDGER_READ`; the port is served with the existing
             // `AUDIT_READ` bit (the audit service, which holds the raw log, is its only
             // server), so the ledger costs one new bit. No `DELEGATE`: a reader cannot pass
-            // the ledger on.
-            ResourceClass::Ledger => Self(Self::LEDGER_READ.0 | Self::AUDIT_READ.0),
+            // the ledger on. #624: `LEDGER_CLEAR` is the `WRITE` bit.
+            ResourceClass::Ledger => {
+                Self(Self::LEDGER_READ.0 | Self::LEDGER_CLEAR.0 | Self::AUDIT_READ.0)
+            }
         }
     }
 
@@ -267,14 +322,40 @@ impl Rights {
             ResourceClass::Power => Self::POWER_CONTROL,
             // Only a root grant (init, or a `Grant::SystemObserver` row) sees every process.
             ResourceClass::SystemObserve => Self::OBSERVE,
-            // Serving the ledger is the audit service's alone (#410).
-            ResourceClass::Ledger => Self::AUDIT_READ,
+            // Serving the ledger is the audit service's alone (#410); clearing its kept names
+            // comes only from a manifest row (#624).
+            ResourceClass::Ledger => Self(Self::AUDIT_READ.0 | Self::LEDGER_CLEAR.0),
             _ => Self::empty(),
         }
     }
 
     /// Lowercase, pipe-separated names in deterministic bit order.
     pub fn write_names(&self, f: &mut impl fmt::Write) -> fmt::Result {
+        self.write_names_as(f, |_, name| name)
+    }
+
+    /// [`Self::write_names`] for rights on a capability of `class`, naming a bit by the meaning
+    /// that class gives it: on a `Launcher` capability the `WRITE` bit is `launch_start` (#600),
+    /// so a refused `LIST` reads `launch_start`, not `write`, and on a `Ledger` capability it is
+    /// `ledger_clear` (#624). Every other bit, and every other class, is named as
+    /// [`Self::write_names`] names it.
+    pub fn write_names_for(&self, class: ResourceClass, f: &mut impl fmt::Write) -> fmt::Result {
+        self.write_names_as(f, |bit, name| {
+            if matches!(class, ResourceClass::Launcher) && bit == Self::LAUNCH_START.0 {
+                "launch_start"
+            } else if matches!(class, ResourceClass::Ledger) && bit == Self::LEDGER_CLEAR.0 {
+                "ledger_clear"
+            } else {
+                name
+            }
+        })
+    }
+
+    fn write_names_as(
+        &self,
+        f: &mut impl fmt::Write,
+        rename: impl Fn(u32, &'static str) -> &'static str,
+    ) -> fmt::Result {
         const NAMES: [(&str, u32); 31] = [
             ("read", 1 << 0),
             ("write", 1 << 1),
@@ -314,7 +395,7 @@ impl Rights {
                 if !first {
                     f.write_str("|")?;
                 }
-                f.write_str(name)?;
+                f.write_str(rename(bit, name))?;
                 first = false;
             }
         }

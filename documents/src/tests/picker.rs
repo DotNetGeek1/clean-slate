@@ -60,20 +60,33 @@ fn picking(store: &mut MemStore) -> (Box<Session>, FakeHost) {
 
 /// The `PickerOpen` requests in `sent`.
 fn asked(sent: &[Request]) -> Vec<PickMode> {
+    serials(sent).into_iter().map(|(mode, _)| mode).collect()
+}
+
+/// #572: the `PickerOpen` requests in `sent`, with their serials.
+fn serials(sent: &[Request]) -> Vec<(PickMode, Serial)> {
     sent.iter()
         .filter_map(|r| match *r {
-            Request::PickerOpen { mode } => Some(mode),
+            Request::PickerOpen { serial, mode } => Some((mode, serial)),
             _ => None,
         })
         .collect()
 }
 
-fn result(outcome: PickOutcome) -> Event {
-    Event::PickerResult { outcome }
+/// The answer `outcome` to the pick `session` waits on; with none waited on, a serial it
+/// never named.
+fn result(session: &Session, outcome: PickOutcome) -> Event {
+    let serial = session.app().pick_waiting().unwrap_or(Serial(u32::MAX));
+    Event::PickerResult { serial, outcome }
 }
 
-fn picked(file: PickedFile) -> Event {
-    result(PickOutcome::Picked(file))
+fn picked(session: &Session, file: PickedFile) -> Event {
+    result(session, PickOutcome::Picked(file))
+}
+
+/// The answer `outcome` quoting `serial`.
+fn answer(serial: Serial, outcome: PickOutcome) -> Event {
+    Event::PickerResult { serial, outcome }
 }
 
 fn notice(session: &Session) -> String {
@@ -90,7 +103,7 @@ fn open_letter(session: &mut Session, host: &mut FakeHost, store: &mut MemStore,
     session.handle(&key(USAGE_O, CTRL), host, store);
     assert_eq!(asked(&host.take()), [PickMode::Open]);
     let letter = store.pick("letter", bytes, false);
-    session.handle(&picked(letter), host, store);
+    session.handle(&picked(session, letter), host, store);
 }
 
 #[test]
@@ -117,7 +130,11 @@ fn the_session_asks_for_the_picker_and_sends_open_and_save() {
     );
     assert_eq!(asked(&host.take()), [PickMode::Open]);
     assert_eq!(session.app().awaiting(), Some(Awaiting::Open));
-    session.handle(&result(PickOutcome::Cancelled), &mut host, &mut store);
+    session.handle(
+        &result(&session, PickOutcome::Cancelled),
+        &mut host,
+        &mut store,
+    );
     // Save copy needs an open file.
     session.handle(&key(USAGE_S, CTRL | SHIFT), &mut host, &mut store);
     assert!(asked(&host.take()).is_empty());
@@ -172,7 +189,7 @@ fn a_file_from_elsewhere_named_like_a_document_does_not_stand_for_it() {
     let (mut session, mut host) = picking(&mut store);
     session.handle(&key(USAGE_O, CTRL), &mut host, &mut store);
     let other = store.pick("notes", b"other\n", false);
-    session.handle(&picked(other), &mut host, &mut store);
+    session.handle(&picked(&session, other), &mut host, &mut store);
     assert_eq!(session.app().editor().text(), "other\n");
     // Opening Documents' notes is not "already open".
     session.app_mut().open(name("notes"), &mut store);
@@ -189,7 +206,7 @@ fn save_copy_writes_the_buffer_and_a_documents_file_stays_unsaved() {
     session.handle(&text("x"), &mut host, &mut store);
     session.handle(&key(USAGE_S, CTRL | SHIFT), &mut host, &mut store);
     let copy = store.pick("copy.txt", b"", true);
-    session.handle(&picked(copy), &mut host, &mut store);
+    session.handle(&picked(&session, copy), &mut host, &mut store);
     assert_eq!(store.picked_bytes(&copy), Some(&b"xn\n"[..]));
     assert_eq!(
         store.get("notes"),
@@ -233,7 +250,7 @@ fn a_copy_of_a_file_from_elsewhere_is_where_its_changes_are_kept() {
     );
     assert_eq!(asked(&host.take()), [PickMode::Save]);
     let copy = store.pick("letter 2", b"", true);
-    session.handle(&picked(copy), &mut host, &mut store);
+    session.handle(&picked(&session, copy), &mut host, &mut store);
     assert_eq!(store.picked_bytes(&copy), Some(&b"Hi Dear Sam,\n"[..]));
     assert!(!session.app().is_dirty());
     // The window closes without asking.
@@ -265,7 +282,7 @@ fn busy_unavailable_cancelled_and_failed_change_nothing_and_say_so() {
         for chord in [key(USAGE_O, CTRL), key(USAGE_S, CTRL | SHIFT)] {
             session.handle(&chord, &mut host, &mut store);
             assert_eq!(asked(&host.take()).len(), 1);
-            session.handle(&result(outcome), &mut host, &mut store);
+            session.handle(&result(&session, outcome), &mut host, &mut store);
             assert_eq!(session.app().awaiting(), None);
             assert!(notice(&session).contains(says), "{}", notice(&session));
             let lines = session.app_mut().take_lines();
@@ -282,7 +299,7 @@ fn busy_unavailable_cancelled_and_failed_change_nothing_and_say_so() {
     }
     // An answer no pick asked for is ignored.
     let stray = store.pick("x", b"stray", false);
-    session.handle(&picked(stray), &mut host, &mut store);
+    session.handle(&picked(&session, stray), &mut host, &mut store);
     assert_eq!(session.app().editor().text(), "n\n");
     // The compositor refusing PickerOpen itself is the picker being unavailable.
     session.handle(&key(USAGE_O, CTRL), &mut host, &mut store);
@@ -355,7 +372,7 @@ fn a_revoked_pick_is_an_error_and_the_text_is_kept() {
     session.handle(&key(USAGE_O, CTRL), &mut host, &mut store);
     let letter = store.pick("letter", LETTER, false);
     store.revoke_picks();
-    session.handle(&picked(letter), &mut host, &mut store);
+    session.handle(&picked(&session, letter), &mut host, &mut store);
     assert_eq!(session.app().editor().text(), "n\n");
     assert!(
         notice(&session).contains("can no longer be reached"),
@@ -371,7 +388,7 @@ fn a_revoked_pick_is_an_error_and_the_text_is_kept() {
     session.handle(&key(USAGE_S, CTRL | SHIFT), &mut host, &mut store);
     let copy = store.pick("copy", b"", true);
     store.revoke_picks();
-    session.handle(&picked(copy), &mut host, &mut store);
+    session.handle(&picked(&session, copy), &mut host, &mut store);
     assert_eq!(store.picked_bytes(&copy), Some(&b""[..]));
     assert!(session.app().is_dirty());
     assert_eq!(session.app().editor().text(), "xn\n");
@@ -379,7 +396,7 @@ fn a_revoked_pick_is_an_error_and_the_text_is_kept() {
     // A new pick works again.
     session.handle(&key(USAGE_S, CTRL | SHIFT), &mut host, &mut store);
     let again = store.pick("copy 2", b"", true);
-    session.handle(&picked(again), &mut host, &mut store);
+    session.handle(&picked(&session, again), &mut host, &mut store);
     assert_eq!(store.picked_bytes(&again), Some(&b"xn\n"[..]));
 }
 
@@ -391,7 +408,11 @@ fn a_dirty_file_asks_once_the_file_is_picked() {
     session.handle(&text("x"), &mut host, &mut store);
     // Cancelling the picker asks nothing.
     session.handle(&key(USAGE_O, CTRL), &mut host, &mut store);
-    session.handle(&result(PickOutcome::Cancelled), &mut host, &mut store);
+    session.handle(
+        &result(&session, PickOutcome::Cancelled),
+        &mut host,
+        &mut store,
+    );
     assert!(session.app().prompt().is_none());
     // A picked file waits behind the prompt; Cancel drops it.
     open_letter(&mut session, &mut host, &mut store, LETTER);
@@ -440,14 +461,18 @@ fn a_dirty_file_from_elsewhere_offers_save_copy() {
     // Save copy asks for a file; a cancelled pick leaves the file open and changed.
     session.handle(&key(USAGE_ENTER, 0), &mut host, &mut store);
     assert_eq!(asked(&host.take()), [PickMode::Save]);
-    session.handle(&result(PickOutcome::Cancelled), &mut host, &mut store);
+    session.handle(
+        &result(&session, PickOutcome::Cancelled),
+        &mut host,
+        &mut store,
+    );
     assert!(session.app().open_file().unwrap().elsewhere);
     assert!(session.app().is_dirty());
     // Picked: the copy is written, then todo opens.
     session.app_mut().open(name("todo"), &mut store);
     session.handle(&key(USAGE_ENTER, 0), &mut host, &mut store);
     let copy = store.pick("letter copy", b"", true);
-    session.handle(&picked(copy), &mut host, &mut store);
+    session.handle(&picked(&session, copy), &mut host, &mut store);
     assert_eq!(store.picked_bytes(&copy), Some(&b"xDear Sam,\n"[..]));
     assert_eq!(
         session.app().open_file().map(|o| o.name),
@@ -467,7 +492,7 @@ fn a_dirty_file_from_elsewhere_offers_save_copy() {
     session.handle(&key(USAGE_ENTER, 0), &mut host, &mut store);
     assert!(session.app().has_pending(), "kept while the copy is picked");
     let copy = store.pick("z copy", b"", true);
-    session.handle(&picked(copy), &mut host, &mut store);
+    session.handle(&picked(&session, copy), &mut host, &mut store);
     assert_eq!(store.picked_bytes(&copy), Some(&b"zDear Sam,\n"[..]));
     assert_eq!(session.app().editor().text(), "second\n");
 }
@@ -487,7 +512,7 @@ fn closing_a_dirty_file_from_elsewhere_copies_then_closes() {
     assert_eq!(asked(&host.take()), [PickMode::Save]);
     let copy = store.pick("kept", b"", true);
     assert_eq!(
-        session.handle(&picked(copy), &mut host, &mut store),
+        session.handle(&picked(&session, copy), &mut host, &mut store),
         Outcome::Exit(ExitReason::Closed)
     );
     assert_eq!(store.picked_bytes(&copy), Some(&b"xDear Sam,\n"[..]));
@@ -540,7 +565,7 @@ fn while_the_picker_is_open_the_app_takes_no_command() {
     assert!(!session.app().enabled(Button::OpenOther));
     // The answer writes the text as it was when asked.
     let copy = store.pick("c", b"", true);
-    session.handle(&picked(copy), &mut host, &mut store);
+    session.handle(&picked(&session, copy), &mut host, &mut store);
     assert_eq!(store.picked_bytes(&copy), Some(&b"n\n"[..]));
     session.handle(&text("x"), &mut host, &mut store);
     assert_eq!(session.app().editor().text(), "xn\n");
@@ -559,7 +584,7 @@ fn a_pick_answered_after_the_close_question_does_not_replace_it() {
         &mut store,
     );
     let letter = store.pick("letter", LETTER, false);
-    session.handle(&picked(letter), &mut host, &mut store);
+    session.handle(&picked(&session, letter), &mut host, &mut store);
     assert!(matches!(
         session.app().prompt(),
         Some(Prompt::Unsaved {
@@ -684,7 +709,7 @@ fn a_long_picked_name_shows_whole_in_the_title_prompt_and_notice() {
     let (mut session, mut host) = picking(&mut store);
     session.handle(&key(USAGE_O, CTRL), &mut host, &mut store);
     let file = store.pick(long, LETTER, false);
-    session.handle(&picked(file), &mut host, &mut store);
+    session.handle(&picked(&session, file), &mut host, &mut store);
     let open = session.app().open_file().copied().unwrap();
     assert_eq!(open.name.display(), long);
     session.handle(&text("x"), &mut host, &mut store);
@@ -696,7 +721,7 @@ fn a_long_picked_name_shows_whole_in_the_title_prompt_and_notice() {
     session.handle(&key(USAGE_ESCAPE, 0), &mut host, &mut store);
     session.handle(&key(USAGE_S, CTRL | SHIFT), &mut host, &mut store);
     let copy = store.pick(long, b"", true);
-    session.handle(&picked(copy), &mut host, &mut store);
+    session.handle(&picked(&session, copy), &mut host, &mut store);
     let said = notice(&session);
     assert!(said.contains(long), "{said}");
     // Item 8: the notice says where the changes went and that the original is unchanged.
@@ -710,7 +735,7 @@ fn the_dirty_dot_is_where_the_title_bar_paints_it_with_a_long_name_and_caption()
     let (mut session, mut host) = picking(&mut store);
     session.handle(&key(USAGE_O, CTRL), &mut host, &mut store);
     let file = store.pick(long, LETTER, false);
-    session.handle(&picked(file), &mut host, &mut store);
+    session.handle(&picked(&session, file), &mut host, &mut store);
     session.handle(&text("x"), &mut host, &mut store);
     let app = session.app();
     let open = app.open_file().copied().unwrap();
@@ -758,9 +783,13 @@ fn esc_stops_waiting_and_a_late_answer_is_ignored() {
     let (mut session, mut host) = picking(&mut store);
     session.app_mut().open(name("notes"), &mut store);
     session.handle(&key(USAGE_S, CTRL | SHIFT), &mut host, &mut store);
+    let [(PickMode::Save, first)] = serials(&host.take())[..] else {
+        panic!("one save asked for");
+    };
     session.app_mut().take_lines();
     session.handle(&key(USAGE_ESCAPE, 0), &mut host, &mut store);
     assert_eq!(session.app().awaiting(), None);
+    assert_eq!(session.app().pick_waiting(), None);
     assert!(notice(&session).contains("Stopped waiting"));
     assert!(has_line(
         &session.app_mut().take_lines(),
@@ -769,24 +798,176 @@ fn esc_stops_waiting_and_a_late_answer_is_ignored() {
     // The app takes commands again.
     session.handle(&text("x"), &mut host, &mut store);
     assert_eq!(session.app().editor().text(), "xn\n");
-    // The picker's late answer, a new file to save to, is ignored: nothing is written.
+    // The picker's late answer, a new file to save to, is ignored: nothing is written, and the
+    // capability minted for it is dropped.
     let late = store.pick("late", b"", true);
-    session.handle(&picked(late), &mut host, &mut store);
+    session.handle(
+        &answer(first, PickOutcome::Picked(late)),
+        &mut host,
+        &mut store,
+    );
     assert_eq!(store.picked_bytes(&late), Some(&b""[..]));
+    assert!(store.released(&late));
     assert_eq!(session.app().editor().text(), "xn\n");
-    // An answer of the other kind is not taken for a new pick's.
+    assert!(has_line(
+        &session.app_mut().take_lines(),
+        "[DOC ] pick outcome=stale\n"
+    ));
+}
+
+/// #572 acceptance: after Esc, a new pick of the same kind is asked for. The abandoned pick's
+/// late answer arrives while the new one is waited on: it is ignored and its file released,
+/// and the new pick's answer is taken. Both orders, and for both kinds.
+#[test]
+fn a_late_answer_to_an_abandoned_pick_is_not_the_new_picks() {
+    for late_first in [true, false] {
+        // Save copy.
+        let mut store = MemStore::with(&[("notes", b"n\n")]);
+        let (mut session, mut host) = picking(&mut store);
+        session.app_mut().open(name("notes"), &mut store);
+        session.handle(&text("x"), &mut host, &mut store);
+        session.handle(&key(USAGE_S, CTRL | SHIFT), &mut host, &mut store);
+        session.handle(&key(USAGE_ESCAPE, 0), &mut host, &mut store);
+        session.handle(&key(USAGE_S, CTRL | SHIFT), &mut host, &mut store);
+        let [(PickMode::Save, first), (PickMode::Save, second)] = serials(&host.take())[..] else {
+            panic!("two saves asked for");
+        };
+        assert!(second.0 > first.0, "a new serial");
+        let old = store.pick("old-copy", b"", true);
+        let new = store.pick("new-copy", b"", true);
+        let late = answer(first, PickOutcome::Picked(old));
+        let taken = answer(second, PickOutcome::Picked(new));
+        let order = if late_first {
+            [late, taken]
+        } else {
+            [taken, late]
+        };
+        for event in order {
+            session.handle(&event, &mut host, &mut store);
+        }
+        assert_eq!(
+            store.picked_bytes(&new),
+            Some(&b"xn\n"[..]),
+            "the new pick's file"
+        );
+        assert_eq!(
+            store.picked_bytes(&old),
+            Some(&b""[..]),
+            "the old one untouched"
+        );
+        assert!(store.released(&old));
+        assert!(!store.released(&new));
+        assert_eq!(session.app().awaiting(), None);
+        assert!(
+            notice(&session).contains("new-copy"),
+            "{}",
+            notice(&session)
+        );
+
+        // Open other.
+        let mut store = MemStore::with(&[("notes", b"n\n")]);
+        let (mut session, mut host) = picking(&mut store);
+        session.app_mut().open(name("notes"), &mut store);
+        session.handle(&key(USAGE_O, CTRL), &mut host, &mut store);
+        session.handle(&key(USAGE_ESCAPE, 0), &mut host, &mut store);
+        session.handle(&key(USAGE_O, CTRL), &mut host, &mut store);
+        let [(PickMode::Open, first), (PickMode::Open, second)] = serials(&host.take())[..] else {
+            panic!("two opens asked for");
+        };
+        let old = store.pick("old", b"old\n", false);
+        let new = store.pick("new", b"new\n", false);
+        let late = answer(first, PickOutcome::Picked(old));
+        let taken = answer(second, PickOutcome::Picked(new));
+        let order = if late_first {
+            [late, taken]
+        } else {
+            [taken, late]
+        };
+        for event in order {
+            session.handle(&event, &mut host, &mut store);
+        }
+        assert_eq!(session.app().editor().text(), "new\n");
+        assert!(store.released(&old));
+        assert!(!store.released(&new));
+        assert_eq!(session.app().awaiting(), None);
+    }
+}
+
+/// #572: a stale `Cancelled`, `Busy`, `Unavailable` or `Failed` is not taken as the new pick's
+/// answer either: the app keeps waiting, and the new pick's own answer is taken after it.
+#[test]
+fn a_late_refusal_or_cancel_is_not_the_new_picks() {
+    for stale in [
+        PickOutcome::Cancelled,
+        PickOutcome::Busy,
+        PickOutcome::Unavailable,
+        PickOutcome::Failed,
+    ] {
+        let mut store = MemStore::with(&[("notes", b"n\n")]);
+        let (mut session, mut host) = picking(&mut store);
+        session.app_mut().open(name("notes"), &mut store);
+        session.handle(&key(USAGE_O, CTRL), &mut host, &mut store);
+        session.handle(&key(USAGE_ESCAPE, 0), &mut host, &mut store);
+        session.handle(&key(USAGE_O, CTRL), &mut host, &mut store);
+        let [(_, first), (_, second)] = serials(&host.take())[..] else {
+            panic!("two asked for");
+        };
+        session.handle(&answer(first, stale), &mut host, &mut store);
+        assert_eq!(session.app().awaiting(), Some(Awaiting::Open), "{stale:?}");
+        let new = store.pick("new", b"new\n", false);
+        session.handle(
+            &answer(second, PickOutcome::Picked(new)),
+            &mut host,
+            &mut store,
+        );
+        assert_eq!(session.app().editor().text(), "new\n");
+    }
+}
+
+/// #572: an answer to a pick never asked for (a serial the app did not name) changes nothing,
+/// and a file in it is released; one answer is taken once.
+#[test]
+fn an_answer_is_taken_once_and_only_for_a_serial_the_app_named() {
+    let mut store = MemStore::with(&[("notes", b"n\n")]);
+    let (mut session, mut host) = picking(&mut store);
+    session.app_mut().open(name("notes"), &mut store);
     session.handle(&key(USAGE_O, CTRL), &mut host, &mut store);
-    let stale = store.pick("stale", b"", true);
-    session.handle(&picked(stale), &mut host, &mut store);
+    let [(_, asked)] = serials(&host.take())[..] else {
+        panic!("one asked for");
+    };
+    let stray = store.pick("stray", b"stray\n", false);
+    session.handle(
+        &answer(Serial(asked.0 + 1), PickOutcome::Picked(stray)),
+        &mut host,
+        &mut store,
+    );
+    assert!(store.released(&stray));
     assert_eq!(session.app().awaiting(), Some(Awaiting::Open));
     assert_eq!(
         session.app().open_file().map(|o| o.name),
-        Some(name("notes"))
+        Some(name("notes")),
+        "the stray answer opened nothing"
     );
+    let file = store.pick("file", b"file\n", false);
+    session.handle(
+        &answer(asked, PickOutcome::Picked(file)),
+        &mut host,
+        &mut store,
+    );
+    assert_eq!(session.app().editor().text(), "file\n");
+    // The same answer again is stale now.
+    let again = store.pick("again", b"again\n", false);
+    session.handle(
+        &answer(asked, PickOutcome::Picked(again)),
+        &mut host,
+        &mut store,
+    );
+    assert_eq!(session.app().editor().text(), "file\n");
+    assert!(store.released(&again));
 }
 
 #[test]
-fn a_read_only_answer_while_waiting_for_a_copy_is_refused_and_nothing_is_written() {
+fn a_read_only_answer_to_a_copy_is_refused_and_nothing_is_written() {
     let mut store = MemStore::with(&[("notes", b"n\n")]);
     let (mut session, mut host) = picking(&mut store);
     session.app_mut().open(name("notes"), &mut store);
@@ -794,15 +975,14 @@ fn a_read_only_answer_while_waiting_for_a_copy_is_refused_and_nothing_is_written
     session.handle(&key(USAGE_S, CTRL | SHIFT), &mut host, &mut store);
     let writes = store.writes;
     let opened = store.pick("other", b"theirs\n", false);
-    session.handle(&picked(opened), &mut host, &mut store);
-    assert_eq!(
-        session.app().awaiting(),
-        Some(Awaiting::Copy { then: None }),
-        "still waiting for a file to save to"
-    );
+    session.handle(&picked(&session, opened), &mut host, &mut store);
+    // The answer to this pick, of the wrong kind: the pick failed, and the file is released.
+    assert_eq!(session.app().awaiting(), None);
+    assert!(store.released(&opened));
     assert_eq!(store.picked_bytes(&opened), Some(&b"theirs\n"[..]));
     assert_eq!(store.writes, writes);
     assert_eq!(session.app().editor().text(), "xn\n");
+    assert!(notice(&session).contains("could not hand the file over"));
     assert!(has_line(
         &session.app_mut().take_lines(),
         "[DOC ] pick outcome=mismatched\n"
@@ -876,35 +1056,69 @@ fn the_close_question_is_answerable_while_waiting() {
 }
 
 #[test]
-fn a_failed_copy_says_the_file_may_be_empty_or_partial() {
+fn a_failed_copy_says_whether_the_file_is_left_empty() {
     let mut store = MemStore::with(&[("notes", b"n\n")]);
     let (mut session, mut host) = picking(&mut store);
     session.app_mut().open(name("notes"), &mut store);
     session.handle(&text("hello "), &mut host, &mut store);
-    // The store left it empty.
+    // #573: the store left it empty, and the notice says so.
     session.handle(&key(USAGE_S, CTRL | SHIFT), &mut host, &mut store);
     let copy = store.pick("c1", b"", true);
     store.fail_picked_write(3, true);
-    session.handle(&picked(copy), &mut host, &mut store);
+    session.handle(&picked(&session, copy), &mut host, &mut store);
     assert_eq!(store.picked_bytes(&copy), Some(&b""[..]));
     assert!(
-        notice(&session).starts_with("Not copied, your text is kept; c1 may be empty or partial"),
+        notice(&session).starts_with("Not copied, your text is kept; c1 is left empty"),
         "{}",
         notice(&session)
     );
-    assert!(session.app().is_dirty());
-    // The cleanup failed too: the part written stays, and the notice said it may.
-    session.handle(&key(USAGE_S, CTRL | SHIFT), &mut host, &mut store);
-    let copy = store.pick("c2", b"", true);
-    store.fail_picked_write(3, false);
-    session.handle(&picked(copy), &mut host, &mut store);
-    assert_eq!(store.picked_bytes(&copy), Some(&b"hel"[..]));
-    assert!(notice(&session).contains("c2 may be empty or partial"));
     assert!(has_line(
         &session.app_mut().take_lines(),
         "[DOC ] error op=save-copy status=io-failed\n"
     ));
+    assert!(session.app().is_dirty());
+    // The cleanup failed too: the part written may stay, and the notice says it may.
+    session.handle(&key(USAGE_S, CTRL | SHIFT), &mut host, &mut store);
+    let copy = store.pick("c2", b"", true);
+    store.fail_picked_write(3, false);
+    session.handle(&picked(&session, copy), &mut host, &mut store);
+    assert_eq!(store.picked_bytes(&copy), Some(&b"hel"[..]));
+    assert!(
+        notice(&session).starts_with(
+            "Not copied, your text is kept; c2 may hold part of it: storage did not confirm it"
+        ),
+        "{}",
+        notice(&session)
+    );
+    assert!(has_line(
+        &session.app_mut().take_lines(),
+        "[DOC ] error op=save-copy status=pending\n"
+    ));
     assert_eq!(session.app().editor().text(), "hello n\n");
+}
+
+/// #573: a Save the store could not confirm says so, and keeps the text unsaved.
+#[test]
+fn an_unconfirmed_save_says_so() {
+    let mut store = MemStore::with(&[("notes", b"n\n")]);
+    let (mut session, mut host) = picking(&mut store);
+    session.app_mut().open(name("notes"), &mut store);
+    session.handle(&text("x"), &mut host, &mut store);
+    store.fail_next(Op::Write, crate::store::SAVE_UNCONFIRMED);
+    session.handle(&key(USAGE_S, CTRL), &mut host, &mut store);
+    assert!(
+        notice(&session).starts_with(
+            "Save not confirmed, your text is kept: storage did not confirm it; the file has \
+             its old text or all of the new"
+        ),
+        "{}",
+        notice(&session)
+    );
+    assert!(session.app().is_dirty());
+    assert!(has_line(
+        &session.app_mut().take_lines(),
+        "[DOC ] error op=save status=pending\n"
+    ));
 }
 
 #[test]
@@ -954,20 +1168,37 @@ fn picker_lines_fit_one_message_and_never_name_the_file() {
     let long = "abcdefghijklmnopqrstuvwxyz012345";
     session.handle(&key(USAGE_O, CTRL), &mut host, &mut store);
     let file = store.pick(long, b"\xFF", false);
-    session.handle(&picked(file), &mut host, &mut store);
+    session.handle(&picked(&session, file), &mut host, &mut store);
     session.handle(&key(USAGE_O, CTRL), &mut host, &mut store);
     store.revoke_picks();
     let file = store.pick(long, b"x", false);
     store.revoke_picks();
-    session.handle(&picked(file), &mut host, &mut store);
+    session.handle(&picked(&session, file), &mut host, &mut store);
     session.handle(&key(USAGE_O, CTRL), &mut host, &mut store);
-    session.handle(&result(PickOutcome::Unavailable), &mut host, &mut store);
+    session.handle(
+        &result(&session, PickOutcome::Unavailable),
+        &mut host,
+        &mut store,
+    );
     session.app_mut().open(name("notes"), &mut store);
     session.handle(&key(USAGE_S, CTRL | SHIFT), &mut host, &mut store);
     let copy = store.pick(long, b"", true);
-    session.handle(&picked(copy), &mut host, &mut store);
+    session.handle(&picked(&session, copy), &mut host, &mut store);
+    // #572: a late answer whose file's handle was revoked since: the release fails, and says so.
+    let stale = store.pick(long, b"", true);
+    store.revoke_picks();
+    session.handle(
+        &answer(Serial(1), PickOutcome::Picked(stale)),
+        &mut host,
+        &mut store,
+    );
     let lines = session.app_mut().take_lines();
-    assert!(lines.len() >= 5, "{lines:?}");
+    assert!(lines.len() >= 7, "{lines:?}");
+    assert!(has_line(&lines, "[DOC ] pick outcome=stale\n"));
+    assert!(has_line(
+        &lines,
+        "[DOC ] error op=release-pick status=access-denied\n"
+    ));
     for line in &lines {
         assert!(line.len() <= CONSOLE_LINE_BYTES, "{line:?}");
         assert!(
@@ -1003,4 +1234,173 @@ fn the_title_bar_buttons_fit_their_labels_and_leave_the_name_room() {
         then: After::New,
     };
     assert!(width + 16 <= button_rect(Button::Prompt(0), Some(&prompt)).unwrap().width);
+}
+
+/// #459: a file handed over at the start opens as a picked one: its own text, from elsewhere,
+/// never saved in place, and the console line names no file.
+#[test]
+fn a_handed_over_file_opens_at_the_start_over_the_restored_document() {
+    let mut store = MemStore::with(&[("notes", b"n\n")]);
+    let mut app = App::new(SMALL);
+    app.refresh(&mut store);
+    app.open(name("notes"), &mut store);
+    let file = store.pick("note.txt", b"hello\n", false);
+    app.open_handed(&file, &mut store);
+    let open = app.open_file().copied().expect("open");
+    assert!(open.elsewhere);
+    assert_eq!(open.name, name("note.txt"));
+    assert_eq!(app.editor().text(), "hello\n");
+    assert_eq!(app.files().len(), 1, "Documents is listed as it was");
+    let lines = app.take_lines();
+    assert!(
+        lines.iter().any(|l| l == "[DOC ] handed-over writable=0\n"),
+        "{lines:?}"
+    );
+    assert!(lines.iter().all(|l| !l.contains("note.txt")), "{lines:?}");
+    // A writable hand-over says so.
+    let file = store.pick("draft.txt", b"d\n", true);
+    app.open_handed(&file, &mut store);
+    assert_eq!(app.editor().text(), "d\n");
+    assert!(app
+        .take_lines()
+        .iter()
+        .any(|l| l == "[DOC ] handed-over writable=1\n"));
+}
+
+/// #459: a handed-over file removed before the app reads it, or a handle the app's table does
+/// not hold as a hand-over mints it (revoked: the shell that handed it exited), is not opened;
+/// the notice says why and the document open before stays.
+#[test]
+fn a_handed_over_file_that_is_gone_or_revoked_is_not_opened() {
+    use clean_slate_native_abi::status::STATUS_ENOENT;
+    for (error, revoke) in [(Some(Error::Failed(STATUS_ENOENT)), false), (None, true)] {
+        let mut store = MemStore::with(&[("notes", b"n\n")]);
+        let mut app = App::new(SMALL);
+        app.refresh(&mut store);
+        app.open(name("notes"), &mut store);
+        let file = store.pick("note.txt", b"hello\n", false);
+        if let Some(error) = error {
+            store.fail_next(Op::Picked, error);
+        }
+        if revoke {
+            store.revoke_picks();
+        }
+        app.open_handed(&file, &mut store);
+        assert_eq!(app.editor().text(), "n\n", "{error:?}");
+        assert!(!app.open_file().unwrap().elsewhere);
+        let notice = app.notice().map(|n| n.text.clone()).unwrap_or_default();
+        assert!(notice.starts_with("Not opened"), "{notice}");
+        let lines = app.take_lines();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("[DOC ] error op=open-handed status=")),
+            "{lines:?}"
+        );
+    }
+}
+
+/// Ctrl+O, then the person picks `name` holding `bytes`; returns the file picked.
+fn open_other_file(
+    session: &mut Session,
+    host: &mut FakeHost,
+    store: &mut MemStore,
+    name: &str,
+    bytes: &[u8],
+) -> PickedFile {
+    host.take();
+    session.handle(&key(USAGE_O, CTRL), host, store);
+    let [(PickMode::Open, serial)] = serials(&host.take())[..] else {
+        panic!("one open asked for");
+    };
+    let file = store.pick(name, bytes, false);
+    session.handle(&answer(serial, PickOutcome::Picked(file)), host, store);
+    file
+}
+
+/// #572 L1: a late answer naming the handle of a file the app uses (the file from elsewhere it
+/// is editing, the one handed over at start, the one waiting behind the prompt) releases
+/// nothing.
+#[test]
+fn a_late_answer_never_releases_a_file_in_use() {
+    let mut store = MemStore::new();
+    let (mut session, mut host) = picking(&mut store);
+    let handed = store.pick("handed", b"handed\n", false);
+    session.app_mut().open_handed(&handed, &mut store);
+    let letter = open_other_file(&mut session, &mut host, &mut store, "letter", LETTER);
+    assert_eq!(session.app().editor().text(), "Dear Sam,\n");
+    session.handle(&text("x"), &mut host, &mut store);
+    // A second file waits behind the question about the changed letter.
+    let waiting = open_other_file(&mut session, &mut host, &mut store, "waiting", b"w\n");
+    assert!(session.app().has_pending());
+    session.app_mut().take_lines();
+    for used in [letter, handed, waiting] {
+        session.handle(
+            &answer(Serial(1), PickOutcome::Picked(used)),
+            &mut host,
+            &mut store,
+        );
+        assert!(!store.released(&used), "{used:?}");
+    }
+    assert!(has_line(
+        &session.app_mut().take_lines(),
+        "[DOC ] error op=release-pick status=access-denied\n"
+    ));
+    assert_eq!(session.app().editor().text(), "xDear Sam,\n");
+    assert!(session.app().has_pending());
+}
+
+/// #572 L2: the answer to a Save copy says read only, but the kernel minted a writable
+/// capability: it is released all the same.
+#[test]
+fn a_wrong_kind_answer_is_released_whatever_it_claims() {
+    let mut store = MemStore::with(&[("notes", b"n\n")]);
+    let (mut session, mut host) = picking(&mut store);
+    session.app_mut().open(name("notes"), &mut store);
+    session.handle(&key(USAGE_S, CTRL | SHIFT), &mut host, &mut store);
+    let minted = store.pick("copy", b"", true);
+    let claimed = PickedFile::new(minted.handle, minted.object, false, b"copy").unwrap();
+    session.handle(&picked(&session, claimed), &mut host, &mut store);
+    assert!(store.released(&minted));
+    assert_eq!(
+        store.picked_bytes(&minted),
+        Some(&b""[..]),
+        "nothing written"
+    );
+    assert_eq!(session.app().awaiting(), None);
+}
+
+/// #572 N4: a picked file dropped while it waits (Cancel on its question, or Esc on the copy
+/// that question asked for) is released, not left in the app's table.
+#[test]
+fn a_dropped_waiting_file_is_released() {
+    let mut store = MemStore::with(&[("notes", b"n\n")]);
+    let (mut session, mut host) = picking(&mut store);
+    session.app_mut().open(name("notes"), &mut store);
+    session.handle(&text("x"), &mut host, &mut store);
+    let first = open_other_file(&mut session, &mut host, &mut store, "first", LETTER);
+    assert!(session.app().has_pending());
+    session.handle(&key(USAGE_ESCAPE, 0), &mut host, &mut store);
+    assert!(!session.app().has_pending());
+    assert!(store.released(&first));
+    // A file from elsewhere, changed; a second one waits behind Save copy, which Esc abandons.
+    let mut store = MemStore::new();
+    let (mut session, mut host) = picking(&mut store);
+    let letter = open_other_file(&mut session, &mut host, &mut store, "letter", LETTER);
+    session.handle(&text("y"), &mut host, &mut store);
+    let second = open_other_file(&mut session, &mut host, &mut store, "second", b"s\n");
+    assert!(matches!(
+        session.app().prompt(),
+        Some(Prompt::UnsavedElsewhere { .. })
+    ));
+    session.app_mut().answer(0, &mut store);
+    assert!(matches!(
+        session.app().awaiting(),
+        Some(Awaiting::Copy { .. })
+    ));
+    assert!(session.app().has_pending());
+    session.handle(&key(USAGE_ESCAPE, 0), &mut host, &mut store);
+    assert!(!session.app().has_pending());
+    assert!(store.released(&second));
+    assert!(!store.released(&letter), "the file shown stays");
 }

@@ -40,19 +40,32 @@ struct PackagedApp {
 }
 
 /// `hello` (#389) takes its stack and heap from its program table row and asks only for the
-/// console it writes to.
-const APPS: &[PackagedApp] = &[PackagedApp {
-    name: "hello",
-    cargo_package: "clean-slate-programs",
-    bin: "clean-slate-hello-userspace",
-    load_base: SERVICE_USER_CODE_ADDRESS,
-    has_window: false,
-    heap_pages: HELLO_PROGRAM.memory_pages as u32,
-    stack_pages: HELLO_PROGRAM.stack_pages as u32,
-    grants: &[GrantId::Console],
-}];
+/// console it writes to. `greeter` (#449), the sample app `test-system-apps` installs, is in no
+/// program table and asks only for the console; it needs no heap.
+const APPS: &[PackagedApp] = &[
+    PackagedApp {
+        name: "hello",
+        cargo_package: "clean-slate-programs",
+        bin: "clean-slate-hello-userspace",
+        load_base: SERVICE_USER_CODE_ADDRESS,
+        has_window: false,
+        heap_pages: HELLO_PROGRAM.memory_pages as u32,
+        stack_pages: HELLO_PROGRAM.stack_pages as u32,
+        grants: &[GrantId::Console],
+    },
+    PackagedApp {
+        name: "greeter",
+        cargo_package: "clean-slate-programs",
+        bin: "clean-slate-greeter-userspace",
+        load_base: SERVICE_USER_CODE_ADDRESS,
+        has_window: false,
+        heap_pages: 0,
+        stack_pages: 4,
+        grants: &[GrantId::Console],
+    },
+];
 
-const USAGE: &str = "usage: cargo xtask package <app> [--out <path>] (apps: hello)";
+const USAGE: &str = "usage: cargo xtask package <app> [--out <path>] (apps: hello, greeter)";
 
 pub(crate) fn run(args: &[OsString]) -> Result<(), XtaskError> {
     let (app, out) = parse_args(args)?;
@@ -122,19 +135,36 @@ pub(crate) fn hello_package_named(
     name: &'static str,
     grants: &'static [GrantId],
 ) -> Result<Vec<u8>, XtaskError> {
-    let hello = &APPS[0];
-    build_native_userspace_bin(hello.cargo_package, hello.bin)?;
+    package_named(&APPS[0], name, grants)
+}
+
+/// #449: a package of the `greeter` sample app under `name`, asking for `grants`: what
+/// `test-system-apps` puts in home to install.
+pub(crate) fn greeter_package_named(
+    name: &'static str,
+    grants: &'static [GrantId],
+) -> Result<Vec<u8>, XtaskError> {
+    package_named(&APPS[1], name, grants)
+}
+
+/// A package of `app`'s binary under `name`, asking for `grants`.
+fn package_named(
+    app: &PackagedApp,
+    name: &'static str,
+    grants: &'static [GrantId],
+) -> Result<Vec<u8>, XtaskError> {
+    build_native_userspace_bin(app.cargo_package, app.bin)?;
     let elf_path = cargo_target_dir()
         .join("x86_64-unknown-none")
         .join("release")
-        .join(hello.bin);
+        .join(app.bin);
     let elf = fs::read(&elf_path).map_err(|error| {
         XtaskError::Validation(format!("reading {}: {error}", elf_path.display()))
     })?;
     let app = PackagedApp {
         name,
         grants,
-        ..*hello
+        ..*app
     };
     package_elf(&app, &elf).map_err(XtaskError::Validation)
 }
@@ -234,6 +264,8 @@ mod tests {
         let (app, out) = parse_args(&args(&["hello"])).unwrap();
         assert_eq!(app.name, "hello");
         assert_eq!(out, None);
+        let (app, _) = parse_args(&args(&["greeter"])).unwrap();
+        assert_eq!(app.bin, "clean-slate-greeter-userspace");
         let (_, out) = parse_args(&args(&["hello", "--out", "x.csapp"])).unwrap();
         assert_eq!(out, Some(PathBuf::from("x.csapp")));
     }

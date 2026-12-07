@@ -36,6 +36,43 @@ pub(crate) fn file(app: u64, object: u64, mode: FileAccess, count: u32, t: u64) 
     bytes_of(&event)
 }
 
+/// #623: the kernel's repeats-lost record, as `OBJECT_SUBOP_REPORT_REPEATS_LOST` writes it:
+/// charged to the storage service (`service`), naming no app, no file and no directory.
+pub(crate) fn repeats_lost(service: u64, count: u32, t: u64) -> [u8; 64] {
+    let mut event = AccessRecord::new(
+        HolderId(service),
+        0,
+        ResourceClass::PersistentObject,
+        0,
+        Rights::empty(),
+        FILE_ACCESS_PHASE_REPEATS_LOST,
+    )
+    .with_count(count)
+    .into_event();
+    event.timestamp_ns = t;
+    bytes_of(&event)
+}
+
+/// #623: a repeats-lost record adds its count to the index's figure and files nothing under
+/// any app; the counts add up, saturating; a file record between is filed as ever.
+#[test]
+fn repeats_lost_are_counted_for_no_app() {
+    let mut index = LedgerIndex::new();
+    index.apply(&repeats_lost(2, 3, 10), 0, 1);
+    assert_eq!(index.repeats_lost, 3);
+    assert!(index.apps().is_empty(), "no app is named for them");
+    index.apply(&file(SHELL, HOME_FILE, FileAccess::Read, 1, 11), 0, 1);
+    index.apply(&repeats_lost(2, 4, 12), 0, 1);
+    assert_eq!(index.repeats_lost, 7);
+    assert_eq!(index.apps().len(), 1);
+    assert_eq!(index.app(SHELL).unwrap().files()[0].count, 1);
+    index.repeats_lost = u64::MAX - 1;
+    index.apply(&repeats_lost(2, u32::MAX, 13), 0, 1);
+    assert_eq!(index.repeats_lost, u64::MAX);
+    index.clear();
+    assert_eq!(index.repeats_lost, 0);
+}
+
 pub(crate) fn net(app: u64, dest: NetDestination, phase: NetAccessPhase, t: u64) -> AccessRecord {
     let mut record = AccessRecord::new(
         HolderId(12),
@@ -334,6 +371,7 @@ fn a_summary_round_trips_through_its_block() {
 fn a_header_round_trips_and_junk_is_refused() {
     let header = LedgerHeader {
         unfiled: 9,
+        repeats_lost: 11,
         segment: 2,
         records: 40,
         apps_rolled: 1,
@@ -878,26 +916,40 @@ fn a_paste_block_round_trips_and_junk_is_refused() {
     assert!(!empty.decode_pastes(&pastes));
 }
 
-/// #478: a version 3 (and, #525, 4) header holds the unfiled count at 48; a version 1 or 2
-/// header (#507) must leave 48..64 zero, as those versions did, and still decodes with none.
+/// #478: a version 3 (and, #525, 4, #561, 5, and #573, 6) header holds the unfiled count at
+/// 48; a version 1 or 2 header (#507) must leave 48..64 zero, as those versions did, and still
+/// decodes with none. #623: a version 7 header holds the repeats lost at 56, which every
+/// earlier version leaves zero.
 #[test]
-fn version_1_2_3_and_4_headers_decode_and_others_do_not() {
+fn version_1_to_7_headers_decode_and_others_do_not() {
     let header = LedgerHeader {
         segment: 1,
         records: 3,
         apps_rolled: 0,
         app_count: 1,
         unfiled: 5,
+        repeats_lost: 0,
         head: [1; 32],
     };
-    let mut bytes = header.encode();
+    let lost = LedgerHeader {
+        repeats_lost: 300,
+        ..header
+    };
+    let mut bytes = lost.encode();
     assert_eq!(LedgerHeader::version(&bytes), Some(LEDGER_INDEX_VERSION));
-    assert_eq!(LEDGER_INDEX_VERSION, 4);
+    assert_eq!(LEDGER_INDEX_VERSION, 7);
+    assert_eq!(LedgerHeader::decode(&bytes), Some(lost));
+    // Before version 7, 56..64 stay zero: a count there is not one that version wrote.
+    for version in [LEDGER_INDEX_VERSION_3, LEDGER_INDEX_VERSION_6] {
+        bytes[8] = version as u8;
+        assert_eq!(LedgerHeader::decode(&bytes), None, "version {version}");
+    }
+    bytes[56..64].fill(0);
+    bytes[8] = LEDGER_INDEX_VERSION as u8;
     assert_eq!(LedgerHeader::decode(&bytes), Some(header));
-    bytes[56] = 1;
-    assert_eq!(LedgerHeader::decode(&bytes), None, "56..64 stay zero");
-    bytes[56] = 0;
-    // #525: version 3 has the same header as version 4.
+    // #525, #561, #573: versions 3 to 6 have the same header as version 7, without the count.
+    bytes[8] = LEDGER_INDEX_VERSION_6 as u8;
+    assert_eq!(LedgerHeader::decode(&bytes), Some(header));
     bytes[8] = LEDGER_INDEX_VERSION_3 as u8;
     assert_eq!(LedgerHeader::version(&bytes), Some(LEDGER_INDEX_VERSION_3));
     assert_eq!(LedgerHeader::decode(&bytes), Some(header));
@@ -916,16 +968,23 @@ fn version_1_2_3_and_4_headers_decode_and_others_do_not() {
         bytes[8] = version as u8;
         assert_eq!(LedgerHeader::decode(&bytes), Some(old), "version {version}");
     }
-    for version in [0, 5] {
+    for version in [0, 8] {
         bytes[8] = version;
         assert_eq!(LedgerHeader::version(&bytes), None);
         assert_eq!(LedgerHeader::decode(&bytes), None);
     }
     assert_eq!(ledger_slot_bytes(1), LEDGER_APP_BLOCK_BYTES);
-    for version in [2, 3, 4] {
+    for version in [2, 3, 4, 5] {
         assert_eq!(
             ledger_slot_bytes(version),
             LEDGER_APP_BLOCK_BYTES + LEDGER_PASTE_BLOCK_BYTES
+        );
+    }
+    // #573: the file names block after the pastes; #623: version 7's slots are version 6's.
+    for version in [6, 7] {
+        assert_eq!(
+            ledger_slot_bytes(version),
+            LEDGER_APP_BLOCK_BYTES + LEDGER_PASTE_BLOCK_BYTES + LEDGER_FILE_NAMES_BLOCK_BYTES
         );
     }
 }
@@ -951,4 +1010,368 @@ fn a_paste_entry_with_a_tag_the_index_never_writes_is_refused() {
     let mut on_a_row = pastes;
     put(&mut on_a_row, PASTES_AT, SHELL);
     assert!(!back.decode_pastes(&on_a_row));
+}
+
+// --- installed programs' names (#561) ---
+
+/// The records the kernel writes when the shell `actor` installs (or removes) `name` as
+/// `program`: the head and the name records (`clean_slate_native_abi::apps::app_audit_words`).
+pub(crate) fn app_records(
+    actor: u64,
+    row: u64,
+    name: &[u8],
+    program: u16,
+    removed: bool,
+) -> Vec<[u8; 64]> {
+    use clean_slate_native_abi::apps::{app_audit_words, InstallRecord};
+    let record =
+        InstallRecord::new(name, program, [1, 0, 0], 1 << 1, 1 << 1, 64, [0xC5; 32]).unwrap();
+    let (words, count) = app_audit_words(&record, removed);
+    words[..count]
+        .iter()
+        .map(|&(phase, resource, detail, count)| {
+            let mut event = AccessRecord::new(
+                HolderId(actor),
+                row,
+                ResourceClass::PersistentObject,
+                resource,
+                Rights::WRITE,
+                phase,
+            )
+            .with_detail(detail)
+            .with_count(count)
+            .into_event();
+            // In their own ring lane, as the kernel writes them (#561 review M3).
+            event.flags = clean_slate_capability::AUDIT_FLAG_INSTALL;
+            bytes_of(&event)
+        })
+        .collect()
+}
+
+/// #561: an installed program's summary goes by the name its install record gave, also one
+/// that began before the name was learned; nothing of the install is filed as a file access.
+#[test]
+fn an_installed_program_is_named_from_its_install_record() {
+    use clean_slate_native_abi::spawn::app_with_program;
+    let greeter = app_with_program(SHELL, 0x8000);
+    let mut index = LedgerIndex::new();
+    // Activity before the install record was read (a chain that lost it, say): no name.
+    index.apply(&net_refusal(greeter, tcp(9, 1), 1), 0, 1);
+    assert_eq!(index.app(greeter).unwrap().program_name(), b"");
+    for event in app_records(12, SHELL, b"greeter", 0x8000, false) {
+        index.apply(&event, 0, 1);
+    }
+    assert_eq!(
+        index.installed_names().name_of(0x8000),
+        Some(&b"greeter"[..])
+    );
+    assert!(index.take_names_dirty());
+    let summary = index.app(greeter).unwrap();
+    assert_eq!(summary.program_name(), b"greeter");
+    assert!(!summary.is_closed());
+    // The install's records are no file of the shell's.
+    assert!(index.app(SHELL).is_none());
+    // Later activity goes to the same summary, and a new row's summary is named at once.
+    index.apply(&net_refusal(greeter, tcp(9, 2), 2), 0, 1);
+    assert_eq!(index.app(greeter).unwrap().refusals().len(), 2);
+    let under_monitor = app_with_program(MONITOR, 0x8000);
+    index.apply(&net_refusal(under_monitor, tcp(9, 3), 3), 0, 1);
+    assert_eq!(index.app(under_monitor).unwrap().program_name(), b"greeter");
+    assert_eq!(index.apps().iter().filter(|s| s.is_closed()).count(), 0);
+}
+
+/// #561: a name is learned only whole, in order, from one actor, and only when it is an
+/// installable name no built-in has; anything else names nothing.
+#[test]
+fn a_cut_forged_or_reserved_name_names_nothing() {
+    let learned = |events: &[[u8; 64]]| {
+        let mut index = LedgerIndex::new();
+        for event in events {
+            index.apply(event, 0, 1);
+        }
+        index.installed_names().name_of(0x8001).map(<[u8]>::to_vec)
+    };
+    let long = b"a-name-of-twenty-six-bytes";
+    let records = app_records(12, SHELL, long, 0x8001, false);
+    assert_eq!(records.len(), 3);
+    assert_eq!(learned(&records), Some(long.to_vec()));
+    // The second part lost: another record in between ends it.
+    let mut cut = records.clone();
+    cut.insert(2, file(SHELL, HOME_FILE, FileAccess::Read, 1, 0));
+    assert_eq!(learned(&cut), None);
+    // A part out of order, or from another actor.
+    let mut swapped = records.clone();
+    swapped.swap(1, 2);
+    assert_eq!(learned(&swapped), None);
+    let mut other_actor = records.clone();
+    other_actor[2] = app_records(13, SHELL, long, 0x8001, false)[2];
+    assert_eq!(learned(&other_actor), None);
+    // A built-in's name, in any case, in records written past the kernel's checks.
+    let mut forged = app_records(12, SHELL, b"Hellx", 0x8001, false);
+    forged[1][offset_of!(AuditEvent, resource_id) + 4] = b'o';
+    assert_eq!(learned(&forged), None);
+}
+
+/// #561: a removal marks the program removed; the name installed again under a new number
+/// names the new program, and the old summary keeps its own name; a record naming a number
+/// otherwise closes the summary under the old name, as #525 does for a renamed program.
+#[test]
+fn removals_reinstalls_and_renamed_numbers() {
+    use clean_slate_native_abi::spawn::app_with_program;
+    let first = app_with_program(SHELL, 0x8000);
+    let second = app_with_program(SHELL, 0x8001);
+    let mut index = LedgerIndex::new();
+    let apply = |index: &mut LedgerIndex, events: Vec<[u8; 64]>| {
+        for event in events {
+            index.apply(&event, 0, 1);
+        }
+    };
+    apply(
+        &mut index,
+        app_records(12, SHELL, b"greeter", 0x8000, false),
+    );
+    index.apply(&net_refusal(first, tcp(9, 1), 1), 0, 1);
+    apply(&mut index, app_records(12, SHELL, b"greeter", 0x8000, true));
+    assert!(index.installed_names().is_removed(0x8000));
+    apply(
+        &mut index,
+        app_records(12, SHELL, b"greeter", 0x8001, false),
+    );
+    index.apply(&net_refusal(second, tcp(9, 2), 2), 0, 1);
+    assert_eq!(index.app(first).unwrap().program_name(), b"greeter");
+    assert_eq!(index.app(second).unwrap().program_name(), b"greeter");
+    assert_ne!(first, second, "the ids tell them apart");
+
+    apply(
+        &mut index,
+        app_records(12, SHELL, b"renamed", 0x8001, false),
+    );
+    assert!(index.app(second).is_none(), "closed under the old name");
+    index.apply(&net_refusal(second, tcp(9, 3), 3), 0, 1);
+    assert_eq!(index.app(second).unwrap().program_name(), b"renamed");
+    let closed = index.apps().iter().find(|s| s.is_closed()).unwrap();
+    assert_eq!(
+        (closed.app, closed.program_name()),
+        (second, &b"greeter"[..])
+    );
+}
+
+/// #573: the file names block round-trips, and a block no summary writes is refused.
+#[test]
+fn the_file_names_block_round_trips_and_malformed_ones_are_refused() {
+    let mut index = LedgerIndex::new();
+    index.apply(&file(SHELL, HOME_FILE, FileAccess::Read, 1, 10), 0, 1);
+    index.apply(&file(SHELL, HOME_FILE + 1, FileAccess::Read, 1, 11), 0, 1);
+    let mut summary = *index.app(SHELL).unwrap();
+    summary.files[0].known = KnownName::new(b"Untitled", KnownFolder::Documents);
+    let mut block = [0u8; LEDGER_FILE_NAMES_BLOCK_BYTES];
+    summary.encode_file_names(&mut block);
+    let mut back = summary;
+    for file in &mut back.files {
+        file.known = KnownName::NONE;
+    }
+    assert!(back.decode_file_names(&block));
+    assert_eq!(back, summary);
+    let mut cases = Vec::new();
+    let mut bad = block;
+    bad[0] = 29; // longer than a row carries
+    cases.push(bad);
+    let mut bad = block;
+    bad[1] = 3; // no such folder
+    cases.push(bad);
+    let mut bad = block;
+    bad[2] = 1;
+    cases.push(bad);
+    let mut bad = block;
+    bad[4 + 8] = b'x'; // past the name
+    cases.push(bad);
+    let mut bad = block;
+    bad[32 + 1] = 1; // a folder with no name
+    cases.push(bad);
+    let mut bad = block;
+    bad[2 * 32] = 1; // a name for an entry the summary does not have
+    cases.push(bad);
+    for (index, bytes) in cases.iter().enumerate() {
+        let mut copy = summary;
+        assert!(!copy.decode_file_names(bytes), "case {index}");
+        assert_eq!(copy, summary, "case {index}: nothing changed");
+    }
+}
+
+/// #573: a full file list gives up a file known gone before a live one, the gone one seen
+/// longest ago first; a list with none gone gives up the one seen longest ago, as before. The
+/// gone and cut marks survive the names block.
+#[test]
+fn a_full_file_list_gives_up_gone_files_first() {
+    let mut index = LedgerIndex::new();
+    for n in 0..LEDGER_FILES_PER_APP as u64 {
+        index.apply(
+            &file(SHELL, HOME_FILE + n, FileAccess::Read, 1, 10 + n),
+            0,
+            1,
+        );
+    }
+    // Files 5 and 9 are known gone; file 0 is the one seen longest ago.
+    {
+        let summary = index.slot_mut(0);
+        summary.files[5].known.gone = true;
+        summary.files[9].known.gone = true;
+    }
+    index.apply(
+        &file(SHELL, HOME_FILE + 100, FileAccess::Read, 1, 100),
+        0,
+        1,
+    );
+    let objects = |index: &LedgerIndex| -> Vec<u64> {
+        index
+            .app(SHELL)
+            .unwrap()
+            .files()
+            .iter()
+            .map(|f| f.object)
+            .collect()
+    };
+    assert!(
+        !objects(&index).contains(&(HOME_FILE + 5)),
+        "the older gone file"
+    );
+    assert!(objects(&index).contains(&HOME_FILE), "the live file stays");
+    index.apply(
+        &file(SHELL, HOME_FILE + 101, FileAccess::Read, 1, 101),
+        0,
+        1,
+    );
+    assert!(!objects(&index).contains(&(HOME_FILE + 9)));
+    index.apply(
+        &file(SHELL, HOME_FILE + 102, FileAccess::Read, 1, 102),
+        0,
+        1,
+    );
+    assert!(!objects(&index).contains(&HOME_FILE), "then the oldest");
+    assert_eq!(index.app(SHELL).unwrap().files_rolled, 3);
+
+    let mut summary = *index.app(SHELL).unwrap();
+    summary.files[0].known = KnownName::new(&[b'n'; 40], KnownFolder::Documents);
+    summary.files[1].known.gone = true;
+    assert!(summary.files[0].known.cut);
+    let mut block = [0u8; LEDGER_FILE_NAMES_BLOCK_BYTES];
+    summary.encode_file_names(&mut block);
+    let mut back = summary;
+    for file in &mut back.files {
+        file.known = KnownName::NONE;
+    }
+    assert!(back.decode_file_names(&block));
+    assert_eq!(back, summary);
+    let mut bad = block;
+    bad[32 + 1] = 0b1000; // cut, with no name
+    assert!(!back.decode_file_names(&bad));
+    let mut bad = block;
+    bad[1] = 0b1_0000; // an unknown bit
+    assert!(!back.decode_file_names(&bad));
+}
+
+/// #573 review N3: among gone files, one the app created itself goes before one it only
+/// deleted, though the deleted one was seen longer ago: the record that the app deleted a file
+/// it did not make stays.
+#[test]
+fn a_gone_file_the_app_made_goes_before_one_it_deleted() {
+    let mut index = LedgerIndex::new();
+    // File 0: deleted by the app, seen first. File 1: created by the app (a save's object).
+    index.apply(&file(SHELL, HOME_FILE, FileAccess::Delete, 1, 10), 0, 1);
+    index.apply(&file(SHELL, HOME_FILE + 1, FileAccess::Create, 1, 11), 0, 1);
+    for n in 2..LEDGER_FILES_PER_APP as u64 {
+        index.apply(
+            &file(SHELL, HOME_FILE + n, FileAccess::Read, 1, 10 + n),
+            0,
+            1,
+        );
+    }
+    {
+        let summary = index.slot_mut(0);
+        summary.files[0].known.gone = true;
+        summary.files[1].known.gone = true;
+    }
+    index.apply(
+        &file(SHELL, HOME_FILE + 100, FileAccess::Read, 1, 100),
+        0,
+        1,
+    );
+    let objects: Vec<u64> = index
+        .app(SHELL)
+        .unwrap()
+        .files()
+        .iter()
+        .map(|f| f.object)
+        .collect();
+    assert!(
+        !objects.contains(&(HOME_FILE + 1)),
+        "the app's own gone file goes"
+    );
+    assert!(
+        objects.contains(&HOME_FILE),
+        "the deletion of a file it did not make stays"
+    );
+}
+
+/// #624: clearing one app's kept names clears them in each of its summaries, the closed one
+/// too, and no other app's; a live file's name and a gone file's modes, count and times stay;
+/// only the changed slots are dirty.
+#[test]
+fn clearing_an_apps_kept_names_reaches_its_closed_summary_and_no_other_app() {
+    use clean_slate_native_abi::spawn::app_with_program;
+    let program = app_with_program(SHELL, 2);
+    let mut index = renamed_index(program, b"a");
+    index.apply(&file(program, HOME_FILE, FileAccess::Write, 3, 20), 0, 2);
+    index.apply(&file(MONITOR, HOME_FILE + 1, FileAccess::Read, 1, 21), 0, 2);
+    let gone = KnownName {
+        gone: true,
+        ..KnownName::new(b"diary", KnownFolder::Documents)
+    };
+    // The closed summary (slot 0) and the live one each get a gone named file; the monitor too.
+    index.apps[0].files[0] = FileEntry {
+        object: HOME_FILE + 7,
+        known: gone,
+        ..FileEntry::default()
+    };
+    index.apps[0].file_count = 1;
+    for slot in 1..index.app_count {
+        let count = index.apps[slot].file_count;
+        for file in &mut index.apps[slot].files[..count] {
+            file.known = gone;
+        }
+    }
+    let live = index.app(program).unwrap().files()[0];
+    index.take_dirty();
+    assert!(index.apps[0].is_closed());
+
+    assert_eq!(index.clear_kept_names(Some(program), None), 2);
+    let monitor_slot = index.apps().iter().position(|s| s.app == MONITOR).unwrap();
+    assert_eq!(
+        index.take_dirty(),
+        ((1u32 << index.app_count) - 1) & !(1 << monitor_slot)
+    );
+    for summary in index.apps().iter().filter(|s| s.app == program) {
+        for file in summary.files() {
+            assert!(file.known.is_none() && file.known.gone, "{file:?}");
+        }
+    }
+    let after = index.app(program).unwrap().files()[0];
+    assert_eq!(
+        (
+            after.object,
+            after.modes,
+            after.count,
+            after.first,
+            after.last
+        ),
+        (live.object, live.modes, live.count, live.first, live.last)
+    );
+    assert_eq!(
+        index.app(MONITOR).unwrap().files()[0].known.name(),
+        b"diary"
+    );
+    // A live file's name is the store's: not cleared.
+    index.apps[monitor_slot].files[0].known.gone = false;
+    assert_eq!(index.clear_kept_names(None, None), 0);
+    assert_eq!(index.take_dirty(), 0);
 }

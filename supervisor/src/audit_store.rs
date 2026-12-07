@@ -25,7 +25,7 @@ use clean_slate_capability::{
     AuditEvent, AuditKind, AuditOutcome, ResourceClass, Rights, AUDIT_EVENT_SIZE_BYTES,
 };
 use clean_slate_native_abi::directory::is_entry_of;
-use clean_slate_native_abi::object::OBJECT_SERVICE_ROLE_ID;
+use clean_slate_native_abi::object::{FILE_ACCESS_PHASE_NAME, OBJECT_SERVICE_ROLE_ID};
 use clean_slate_native_abi::status::STATUS_ENOENT;
 use clean_slate_runtime::storage::{Directory, Entry, Object};
 use clean_slate_runtime::{Error, Syscalls};
@@ -201,8 +201,13 @@ impl StoredRecord {
 /// never go quiet. Not kept, then: the reader's own allowed uses of the log and of its store,
 /// and any holder's allowed uses of the object-service role or of a block device, which are
 /// the storage service serving requests (every client's request is kept as the client's use
-/// of its own object capability). Everything else is kept, every denial included.
+/// of its own object capability). Nor is a file's name record (#625, [`is_file_name_record`]):
+/// the ledger index takes it, and the chain keeps no file names. Everything else is kept, every
+/// denial included.
 pub fn worth_keeping(event: &[u8; AUDIT_EVENT_SIZE_BYTES], reader: u64, store: u64) -> bool {
+    if is_file_name_record(event) {
+        return false;
+    }
     let outcome = offset_of!(AuditEvent, outcome) + offset_of!(AuditOutcome, tag);
     let allowed_use = event[offset_of!(AuditEvent, kind)] == AuditKind::Authorize as u8
         && event[outcome] == AuditOutcome::TAG_ALLOWED;
@@ -227,6 +232,19 @@ pub fn worth_keeping(event: &[u8; AUDIT_EVENT_SIZE_BYTES], reader: u64, store: u
     let uses_store = class == ResourceClass::PersistentObject as u8
         && (resource == store || is_entry_of(store, resource));
     !(reads_log || uses_store)
+}
+
+/// #625: whether `event` is the kernel's record of a file's name
+/// (`clean_slate_native_abi::object::FILE_ACCESS_PHASE_NAME`), which follows a file access
+/// record of an app's own folder. The audit service gives it to the ledger index alone: a name
+/// on the chain could be cleared from neither the chain nor (through a rebuild from it) the
+/// index (#624).
+pub fn is_file_name_record(event: &[u8; AUDIT_EVENT_SIZE_BYTES]) -> bool {
+    let outcome = offset_of!(AuditEvent, outcome) + offset_of!(AuditOutcome, tag);
+    event[offset_of!(AuditEvent, kind)] == AuditKind::Access as u8
+        && event[outcome] == AuditOutcome::TAG_ALLOWED
+        && event[offset_of!(AuditEvent, class)] == ResourceClass::PersistentObject as u8
+        && event[offset_of!(AuditEvent, depth)] == FILE_ACCESS_PHASE_NAME
 }
 
 /// Why a segment did not verify.
@@ -255,6 +273,14 @@ pub struct OpenReport {
     /// A new segment was started: on an empty store, after a rotation a crash interrupted,
     /// or in place of a damaged one.
     pub started_segment: bool,
+    /// #665: the current segment's last commit was interrupted between its header's write and
+    /// its length's, and `open` finished it: the records the header counts, which all chain to
+    /// its head, are now in the segment's committed length. Their number.
+    pub finished_commit: Option<u64>,
+    /// #665 review N1: the finish's own length commit failed with this error; the length is
+    /// staged or not, and the store's next commit (the boot's start or the next append) makes
+    /// it durable with the header. A real store failure then ends the service there.
+    pub finish_pending: Option<Error>,
 }
 
 /// The persisted log, open for appending.
@@ -288,8 +314,25 @@ impl AuditStore {
             }
         }
         if let Some(log) = nonempty(sys, directory, AUDIT_LOG_NAME)? {
-            let damage = match verify(sys, &log)? {
+            let (verified, unfinished) = match verify(sys, &log)? {
+                Err(Damage::Length) => match unfinished_commit(sys, &log)? {
+                    Some(header) => (Ok(header), true),
+                    None => (Err(Damage::Length), false),
+                },
+                verified => (verified, false),
+            };
+            let damage = match verified {
                 Ok(header) if previous.is_none_or(|old| old.head == header.anchor) => {
+                    if unfinished {
+                        // #665 review N1: reported whether or not this commit goes through. A
+                        // refusal here (its table read, write or commit) leaves the length to
+                        // the store's next commit, which writes it with the header as every
+                        // commit does; a later `open` that finds the length staged sees a
+                        // clean segment, so this is the one report of the finish.
+                        report.finished_commit = Some(header.records);
+                        report.finish_pending =
+                            directory.set_len(sys, log.slot, header.entry_len()).err();
+                    }
                     report.verified += header.records;
                     let store = Self {
                         directory,
@@ -377,7 +420,8 @@ impl AuditStore {
     }
 
     /// Writes `header` and commits it with everything staged; the in-memory header follows
-    /// only once the commit succeeded.
+    /// only once the commit succeeded. Interrupted between the header's write and the length's,
+    /// it leaves a header the next `open` finishes the commit of ([`unfinished_commit`], #665).
     fn commit<S: Syscalls>(&mut self, sys: &mut S, header: SegmentHeader) -> Result<(), Error> {
         self.object.write_at(sys, 0, &header.encode())?;
         self.directory.set_len(sys, self.slot, header.entry_len())?;
@@ -385,9 +429,27 @@ impl AuditStore {
         Ok(())
     }
 
-    /// Keeps the full segment as the old one and starts its successor.
+    /// Keeps the full segment as the old one and starts its successor. #649: resumable. A
+    /// rotation a refused request interrupted after the rename (staged or committed) finds the
+    /// full segment's slot no longer named [`AUDIT_LOG_NAME`] and only starts the successor
+    /// again; it never renames another `audit.log`, empty or new, over the full segment.
     fn rotate<S: Syscalls>(&mut self, sys: &mut S) -> Result<(), Error> {
-        self.directory.rename(sys, AUDIT_LOG_NAME, AUDIT_OLD_NAME)?;
+        let renamed = match self.directory.open(sys, AUDIT_LOG_NAME) {
+            Ok(entry) => entry.slot != self.slot,
+            Err(Error::Failed(STATUS_ENOENT)) => true,
+            Err(error) => return Err(error),
+        };
+        if !renamed {
+            // #665 review N4: the full segment's header and length written and committed
+            // again as they were last committed, so a header an interrupted append staged past
+            // the committed length (which only `open`'s finish of `audit.log` accepts) is
+            // never renamed into `audit.old`, where it would not verify; and the object cut to
+            // that length, so no record that append staged stays past it. Refused, nothing is
+            // renamed and the rotation starts again from here.
+            self.object.truncate(sys, self.header.entry_len())?;
+            self.commit(sys, self.header)?;
+            self.directory.rename(sys, AUDIT_LOG_NAME, AUDIT_OLD_NAME)?;
+        }
         *self = Self::start_segment(sys, self.directory, self.header.successor())?;
         Ok(())
     }
@@ -421,6 +483,49 @@ fn nonempty<S: Syscalls>(
         Ok(_) | Err(Error::Failed(STATUS_ENOENT)) => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+/// #665: the header of a segment whose last commit [`AuditStore::commit`] staged its header
+/// and was then interrupted (a busy queue refused the length's table read or write) before its
+/// length was staged, read as the store serves it: staged. `None` for anything else.
+///
+/// The commit writes the records past the committed length, then the header, then the length,
+/// and the store serves staged bytes, so between the second and third steps an `open` (the
+/// audit service restarted, or another client's commit made the header durable and a crash
+/// followed) finds a header counting more records than the length holds. That is the only way
+/// a well-formed log gets there: every commit makes header and length durable together. It is
+/// taken for an unfinished commit only when it can be nothing else: the length is a whole
+/// number of blocks (as every committed length is), the header counts at most one drain's
+/// records more, and every record the header counts, read from the object, chains from its
+/// anchor to its head. A shorter header, a header that does not decode, a record that does
+/// not chain, or bytes missing past the length are still `Length` damage.
+fn unfinished_commit<S: Syscalls>(
+    sys: &mut S,
+    entry: &Entry,
+) -> Result<Option<SegmentHeader>, Error> {
+    let block = AUDIT_STORE_BLOCK_BYTES as u64;
+    if entry.len < block || entry.len % block != 0 {
+        return Ok(None);
+    }
+    let mut bytes = [0u8; AUDIT_STORE_BLOCK_BYTES];
+    if entry.object.read_at(sys, 0, &mut bytes)? != AUDIT_STORE_BLOCK_BYTES {
+        return Ok(None);
+    }
+    let Some(header) = SegmentHeader::decode(&bytes) else {
+        return Ok(None);
+    };
+    let committed = entry.len / block - 1;
+    if header.records <= committed
+        || header.records - committed > AUDIT_DRAIN_MAX_RECORDS as u64
+        || header.records > AUDIT_SEGMENT_MAX_RECORDS
+    {
+        return Ok(None);
+    }
+    let staged = Entry {
+        len: header.entry_len(),
+        ..*entry
+    };
+    Ok(verify(sys, &staged)?.ok())
 }
 
 /// Reads the segment in `entry` and checks its header, its length and every record's hash.

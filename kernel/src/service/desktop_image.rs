@@ -7,7 +7,8 @@
 //! (`Grant::HomeDirectory`, #390, or `Grant::DocumentsDirectory`, #414), or the Settings
 //! row's state directory read-only for `Grant::SettingsReader` (#473), its own state
 //! directory only when it holds `Grant::AppState` (#464), the apps folder only when it holds
-//! `Grant::AppInstaller` (#447), and the tier of the desktop mode init runs with.
+//! `Grant::AppInstaller` (#447) or, names only, `Grant::AppNames` (#448), and the tier of the
+//! desktop mode init runs with.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -15,8 +16,9 @@ use clean_slate_graphics::{
     CLIENT_EVENT_QUEUE_DEPTH, MAX_OUTSTANDING_REQUESTS_PER_CLIENT, SERVER_REQUEST_QUEUE_DEPTH,
 };
 use clean_slate_native_abi::desktop::{
-    DesktopLaunchPage, LAUNCH_FLAG_CONSOLE_SESSION, LAUNCH_FLAG_INPUT_TRACE, LAUNCH_TIER_Q0,
-    LAUNCH_TIER_Q1, NO_APPS, NO_APP_STATE, NO_CONSOLE, NO_HOME,
+    DesktopLaunchPage, HAND_OVER_FLAG_WRITABLE, LAUNCH_FLAG_CONSOLE_SESSION,
+    LAUNCH_FLAG_INPUT_TRACE, LAUNCH_TIER_Q0, LAUNCH_TIER_Q1, NO_APPS, NO_APP_STATE, NO_CONSOLE,
+    NO_HAND_OVER, NO_HOME,
 };
 use clean_slate_native_abi::PortParams;
 use clean_slate_service_fixtures::init_bootstrap::DESKTOP_MODE_FRAMEBUFFER;
@@ -25,15 +27,17 @@ use clean_slate_service_fixtures::manifest::{
 };
 pub(crate) use clean_slate_service_fixtures::{
     COMPOSITOR_SERVICE_ID, DESKTOP_SHELL_SERVICE_ID as SHELL_SERVICE_ID, DOCUMENTS_SERVICE_ID,
-    FILE_PICKER_SERVICE_ID, MONITOR_SERVICE_ID, PLAYGROUND_SERVICE_ID, SETTINGS_APPLY_SERVICE_ID,
-    SETTINGS_SERVICE_ID, TERMINAL_SERVICE_ID, TERMINAL_SHELL_SERVICE_ID,
+    FILE_PICKER_SERVICE_ID, HOSTILE_SERVICE_ID, MONITOR_SERVICE_ID, PLAYGROUND_SERVICE_ID,
+    SETTINGS_APPLY_SERVICE_ID, SETTINGS_SERVICE_ID, TERMINAL_SERVICE_ID, TERMINAL_SHELL_SERVICE_ID,
 };
 use clean_slate_service_lifecycle::ServiceId;
 
 /// The compositor's service port: one connection per holder. The default desktop can have
 /// eight at once: the shell, the playground, the terminal and the file picker (#458) from boot,
 /// Settings' boot instance (#473) while it applies the saved choices (it closes its
-/// connection after), and the task monitor, Documents and Settings when the rail starts them.
+/// connection after), and the task monitor, Documents and Settings when the rail starts them;
+/// the hostile fixture's window (#480) takes the place of the boot instance when
+/// `test-system-isolation` starts it.
 pub(crate) const COMPOSITOR_PORT_PARAMS: PortParams = PortParams {
     event_depth: CLIENT_EVENT_QUEUE_DEPTH as u16,
     request_depth: SERVER_REQUEST_QUEUE_DEPTH as u16,
@@ -43,6 +47,19 @@ pub(crate) const COMPOSITOR_PORT_PARAMS: PortParams = PortParams {
 };
 
 const _: () = assert!(COMPOSITOR_PORT_PARAMS.validate().is_ok());
+
+/// #569: the kernel's four ports, every one registered on the default desktop, reserve their
+/// quotas from the one connection pool. Raising a quota past what the pool can serve fails the
+/// build here, rather than the port's registration at boot; a fifth port needs a registry slot
+/// and a term here.
+const _: () = {
+    let quotas = COMPOSITOR_PORT_PARAMS.max_connections as usize
+        + crate::capability::console::CONSOLE_PORT_PARAMS.max_connections as usize
+        + crate::capability::launcher::LAUNCHER_PORT_PARAMS.max_connections as usize
+        + crate::capability::ledger::LEDGER_PORT_PARAMS.max_connections as usize;
+    assert!(super::port::PORT_REGISTRY_CAPACITY == 4);
+    assert!(quotas <= clean_slate_native_abi::port::PORT_CONNECTION_POOL);
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DesktopRole {
@@ -63,6 +80,9 @@ pub(crate) enum DesktopRole {
     NativeShell,
     /// The #458 file picker: a graphics client with the home grant, started at boot.
     FilePicker,
+    /// The hostile fixture's window (#480, #481), started only by name. Like the picker, the
+    /// row's image picks it, not the id.
+    Hostile,
 }
 
 impl DesktopRole {
@@ -77,6 +97,7 @@ impl DesktopRole {
             Self::Settings => SETTINGS_SERVICE_ID,
             Self::NativeShell => TERMINAL_SHELL_SERVICE_ID,
             Self::FilePicker => FILE_PICKER_SERVICE_ID,
+            Self::Hostile => HOSTILE_SERVICE_ID,
         }
     }
 
@@ -88,6 +109,7 @@ impl DesktopRole {
         match spec.image {
             ServiceImage::NativeShell => Some(Self::NativeShell),
             ServiceImage::FilePicker => Some(Self::FilePicker),
+            ServiceImage::Hostile => Some(Self::Hostile),
             _ => None,
         }
     }
@@ -118,7 +140,8 @@ impl DesktopRole {
             | Self::Documents
             | Self::Settings
             | Self::NativeShell
-            | Self::FilePicker => 32,
+            | Self::FilePicker
+            | Self::Hostile => 32,
         }
     }
 }
@@ -184,10 +207,13 @@ pub(crate) fn launch_page_for(
         Some(id) => Some((grant_directory(pid, id)?, id)),
         None => None,
     };
-    // #447: the apps folder, for the native shell rows' `app` command only.
+    // #447: the apps folder, for the native shell rows' `app` command only; #448: names only,
+    // for the desktop shell's rail. No image may hold both grants.
+    let apps_id = clean_slate_native_abi::apps::APPS_DIRECTORY_ID;
     let apps = if spec.grants(Grant::AppInstaller) {
-        let id = clean_slate_native_abi::apps::APPS_DIRECTORY_ID;
-        Some((grant_directory(pid, id)?, id))
+        Some((grant_directory(pid, apps_id)?, apps_id))
+    } else if spec.grants(Grant::AppNames) {
+        Some((grant_names_only(pid, apps_id)?, apps_id))
     } else {
         None
     };
@@ -198,7 +224,7 @@ pub(crate) fn launch_page_for(
     } else {
         0
     };
-    Ok(page(
+    let mut page = page(
         pid,
         console_handle,
         Folders {
@@ -208,7 +234,26 @@ pub(crate) fn launch_page_for(
         },
         ROW_TIER.load(Ordering::Relaxed),
         row_flags() | session,
-    ))
+    );
+    // #459: the one file a person handed this start, minted last so a failed grant above
+    // leaves nothing minted. Only the start init armed it for gets it; a refused mint fails
+    // the launch.
+    if let Some((handle, staged)) = super::handover::attach_for_launch(pid, spec.id)? {
+        let name = staged.name();
+        page.hand_over_handle = handle.encode();
+        page.hand_over_object = staged.file;
+        page.hand_over_flags = if staged
+            .rights
+            .contains(clean_slate_capability::Rights::WRITE)
+        {
+            HAND_OVER_FLAG_WRITABLE
+        } else {
+            0
+        };
+        page.hand_over_name_len = name.len() as u64;
+        page.hand_over_name[..name.len()].copy_from_slice(name);
+    }
+    Ok(page)
 }
 
 /// Root `READ | WRITE | DIRECTORY` on the table of directory `id`, the one the row's directory
@@ -239,6 +284,23 @@ fn grant_read_only_directory(pid: u64, id: u64) -> Result<u64, &'static str> {
     .map(|handle| handle.encode())
     .map_err(|_| "desktop row settings reader grant failed")
 }
+
+/// #448: root names-only `INSPECT | DIRECTORY` on folder `id`, the apps folder: listings and
+/// lookups of names and lengths, never ledgered, and no `READ` or `WRITE`, so no file's bytes
+/// are read and nothing is created, written, renamed or removed through it.
+fn grant_names_only(pid: u64, id: u64) -> Result<u64, &'static str> {
+    crate::capability::object::grant_object_capability(
+        clean_slate_capability::HolderId(pid),
+        id,
+        APP_NAMES_RIGHTS,
+    )
+    .map(|handle| handle.encode())
+    .map_err(|_| "desktop row app names grant failed")
+}
+
+/// The rights `Grant::AppNames` gives on the apps folder (#448).
+pub(crate) const APP_NAMES_RIGHTS: clean_slate_capability::Rights =
+    clean_slate_capability::Rights::INSPECT.union(clean_slate_capability::Rights::DIRECTORY);
 
 /// The `(handle, id)` pairs a page carries, each when the row holds its grant.
 #[derive(Clone, Copy, Default)]
@@ -293,6 +355,11 @@ const fn page(
             Some((_, id)) => id,
             None => NO_APPS,
         },
+        hand_over_handle: NO_HAND_OVER,
+        hand_over_object: NO_HAND_OVER,
+        hand_over_flags: 0,
+        hand_over_name_len: 0,
+        hand_over_name: [0; clean_slate_native_abi::handover::HANDED_OVER_NAME_MAX],
     }
 }
 
@@ -331,6 +398,12 @@ mod tests {
             ),
             Some(DesktopRole::FilePicker)
         );
+        // #480: the hostile fixture's window too, by its row's image only.
+        assert_eq!(DesktopRole::for_service(HOSTILE_SERVICE_ID), None);
+        assert_eq!(
+            DesktopRole::for_spec(&clean_slate_service_fixtures::manifest::HOSTILE_SERVICE_SPEC),
+            Some(DesktopRole::Hostile)
+        );
         // The BusyBox rows exist only with the Linux personality (#441).
         #[cfg(clean_slate_linux)]
         {
@@ -356,6 +429,7 @@ mod tests {
         assert_eq!(without.home(), None);
         assert_eq!(without.app_state(), None);
         assert_eq!(without.apps(), None);
+        assert_eq!(without.handed_over(), None);
         let with = page(
             5,
             NO_CONSOLE,
@@ -465,6 +539,31 @@ mod tests {
         ] {
             assert!(!spec.grants(Grant::AppInstaller), "{:#x}", spec.id.0);
         }
+    }
+
+    /// #448: the desktop shell's apps handle is names only (no `READ`, no `WRITE`), it is the
+    /// only row that holds that grant, and no row holds it beside the installer grant.
+    #[test]
+    fn only_the_desktop_shell_holds_the_names_only_apps_grant() {
+        use clean_slate_capability::Rights;
+        use clean_slate_service_fixtures::manifest::{
+            DESKTOP_SHELL_SERVICE_SPEC, SYSTEM_TERMINAL_DESKTOP_MANIFEST,
+        };
+        assert!(DESKTOP_SHELL_SERVICE_SPEC.grants(Grant::AppNames));
+        assert!(!DESKTOP_SHELL_SERVICE_SPEC.grants(Grant::AppInstaller));
+        for spec in SYSTEM_TERMINAL_DESKTOP_MANIFEST {
+            assert_eq!(
+                spec.grants(Grant::AppNames),
+                spec.id == SHELL_SERVICE_ID,
+                "{:#x}",
+                spec.id.0
+            );
+            assert!(!(spec.grants(Grant::AppNames) && spec.grants(Grant::AppInstaller)));
+        }
+        assert_eq!(APP_NAMES_RIGHTS, Rights::INSPECT.union(Rights::DIRECTORY));
+        assert!(!APP_NAMES_RIGHTS.contains(Rights::READ));
+        assert!(!APP_NAMES_RIGHTS.contains(Rights::WRITE));
+        assert!(!APP_NAMES_RIGHTS.contains(Rights::DELEGATE));
     }
 
     #[test]

@@ -17,8 +17,10 @@
 //!    at 640×480.
 //! 3. **Whole transcript**: no row restarted, nothing gave up.
 //!
-//! Where the app's window is comes from the compositor's `[WIN ] created` line and each later
-//! `[COMP] output changed`, replayed through the compositor's own `wm::fit_inside`. The pointer
+//! Where the app's window is comes from the compositor's `[WIN ] created` line naming the app's
+//! pid (after the app's launch line) and each later `[COMP] output changed`, replayed through the
+//! compositor's own `wm::fit_inside`. The bare desktop maps no other window, so a second window
+//! of the app or any other process's window fails the lane. The pointer
 //! is moved to the 1024×768 output's far corner with one absolute tablet move; after the change
 //! the lane expects it clamped to the 640×480 corner without moving it.
 
@@ -35,8 +37,8 @@ use crate::system_boot::{
     ensure_data_disk, number, start_shell_fixture_peer, virtio_input_qemu_args,
 };
 use crate::system_desktop::{
-    check_baseline_boot_at, DesktopMachine, FRAMEBUFFER_Q0, GIVE_UP_LINES, SETTLED_DESKTOP,
-    VIRTIO_GPU_Q1,
+    check_baseline_boot_at, Desktop, DesktopMachine, DESKTOP_ROWS, FRAMEBUFFER_Q0, GIVE_UP_LINES,
+    SETTLED_DESKTOP, VIRTIO_GPU_Q1,
 };
 use crate::system_desktop_faults::{desktop_config, Session};
 use crate::system_shell::lines;
@@ -113,11 +115,20 @@ struct Replay {
 
 /// Replays the compositor's complete lines in `transcript`: `[COMP] started`, each
 /// `[COMP] output changed` (moving the window as `fit_windows` does) and `[WIN ] created`.
-fn replay(transcript: &str, machine: &DesktopMachine) -> Result<Replay, String> {
+///
+/// The window is the one the compositor created for the app instance `app` (its owner's pid,
+/// after the app's launch line). The bare desktop maps nothing else, so any other created line
+/// fails the replay: a second window of the app, another process's window, or a line naming the
+/// app's pid before its launch line (some other process's, as the app did not exist yet).
+fn replay(transcript: &str, machine: &DesktopMachine, app: u64) -> Result<Replay, String> {
     let complete = transcript.rfind('\n').map_or("", |end| &transcript[..=end]);
+    let launch = format!("[SVC ] launch service={} pid={app} ", DESKTOP_ROWS[2]);
+    let mut launched = false;
     let mut state: Option<Replay> = None;
     for line in lines(complete) {
-        if let Some(at) = line.find(STARTED) {
+        if line.contains(&launch) {
+            launched = true;
+        } else if let Some(at) = line.find(STARTED) {
             let rest = &line[at + STARTED.len()..];
             let size = rest
                 .split_whitespace()
@@ -158,11 +169,18 @@ fn replay(transcript: &str, machine: &DesktopMachine) -> Result<Replay, String> 
                 x: number(&rest, "x")? as i32,
                 y: number(&rest, "y")? as i32,
             };
+            let owner = number(&rest, "pid")?;
             let now = state
                 .as_mut()
                 .ok_or_else(|| format!("{line:?} before the compositor started"))?;
+            if !launched || owner != app {
+                return Err(format!(
+                    "a window that is not the app's (pid={app}, after its launch line) was \
+                     created, and nothing else maps on this desktop: {line:?}"
+                ));
+            }
             if now.window.is_some() {
-                return Err(format!("a second window was created: {line:?}"));
+                return Err(format!("a second window of the app was created: {line:?}"));
             }
             now.window = Some(origin);
         }
@@ -170,9 +188,9 @@ fn replay(transcript: &str, machine: &DesktopMachine) -> Result<Replay, String> 
     state.ok_or_else(|| format!("no {STARTED:?} line"))
 }
 
-/// The replayed state once the output runs `output` and the window exists.
-fn settled_at(transcript: &str, run: &Run, output: Size) -> Result<Replay, String> {
-    let state = replay(transcript, &run.machine)?;
+/// The replayed state once the output runs `output` and the app instance `app`'s window exists.
+fn settled_at(transcript: &str, run: &Run, app: u64, output: Size) -> Result<Replay, String> {
+    let state = replay(transcript, &run.machine, app)?;
     if state.output != output {
         return Err(format!(
             "the output runs {}x{}, waiting for {}x{}",
@@ -194,7 +212,7 @@ fn frame_inside(run: &Run, origin: Point, output: Size) -> bool {
         && i64::from(frame.y) + i64::from(frame.height) <= i64::from(output.height)
 }
 
-fn check_boot(segment: &str, run: &Run) -> Result<(), String> {
+fn check_boot(segment: &str, run: &Run) -> Result<Desktop, String> {
     if !lines(segment).any(|line| line.contains(SETTLED_DESKTOP)) {
         return Err(format!("init has not settled: no {SETTLED_DESKTOP:?}"));
     }
@@ -203,7 +221,7 @@ fn check_boot(segment: &str, run: &Run) -> Result<(), String> {
             "no {VIRTIO_SEAT:?}: the virtio keyboard and tablet were not both brought up"
         ));
     }
-    check_baseline_boot_at(segment, &run.machine, run.started, false).map(|_| ())
+    check_baseline_boot_at(segment, &run.machine, run.started, false)
 }
 
 fn config(disk: &Path, fixture_port: u16, run: &Run) -> VmLaunchConfig {
@@ -221,6 +239,8 @@ struct Lane {
     run_dir: PathBuf,
     /// Where the lane last put the pointer.
     pointer: Option<Point>,
+    /// The app's pid, from the boot: its window is the one the lane follows.
+    app: u64,
 }
 
 /// The far corner of `output`.
@@ -250,8 +270,9 @@ impl Lane {
         let resume = self.session.offset();
         self.session.mark_at(0);
         let run = self.run;
+        let app = self.app;
         let state = self.session.wait(what, STEP_TIMEOUT, &mut |segment| {
-            settled_at(segment, &run, output)
+            settled_at(segment, &run, app, output)
         });
         self.session.mark_at(resume);
         state
@@ -364,7 +385,7 @@ impl Lane {
 fn run_on(run: Run, disk: &Path, fixture_port: u16) -> Result<(), XtaskError> {
     let run_dir = xtask_artifact_root().join(run.artifacts);
     std::fs::create_dir_all(&run_dir)?;
-    let session = Session::start(
+    let mut session = Session::start(
         &[HOOKS_FEATURE],
         config(disk, fixture_port, &run),
         true,
@@ -372,18 +393,18 @@ fn run_on(run: Run, disk: &Path, fixture_port: u16) -> Result<(), XtaskError> {
         LANE_TIMEOUT,
         run.serial_log,
     )?;
+    let name = run.machine.name;
+    println!("[SDP ] {name}: boot at 1024x768");
+    let desktop = session.wait("boot", STEP_TIMEOUT * 3, &mut |segment| {
+        check_boot(segment, &run)
+    })?;
     let mut lane = Lane {
         run,
         session,
         run_dir,
         pointer: None,
+        app: desktop.rows[2].pid,
     };
-    let name = run.machine.name;
-    println!("[SDP ] {name}: boot at 1024x768");
-    lane.session
-        .wait("boot", STEP_TIMEOUT * 3, &mut |segment| {
-            check_boot(segment, &run)
-        })?;
     let state = lane.await_output("the configured output", CONFIGURED)?;
     if run.machine.framebuffer {
         // GOP set the mode before the kernel ran: nothing changes it afterwards, and the window
@@ -457,31 +478,47 @@ mod tests {
     use super::*;
     use crate::m10_desktop_visual::passing_capture;
 
+    /// The app's pid in these transcripts.
+    const APP: u64 = 7;
+
     fn compositor(line: &str) -> String {
         format!("[IPC ] console pid=5: {line}\n")
+    }
+
+    /// Init's launch line for the app instance `pid`.
+    fn app_launch(pid: u64) -> String {
+        format!(
+            "[SVC ] launch service={} pid={pid} gen=1\n",
+            DESKTOP_ROWS[2]
+        )
+    }
+
+    /// The compositor started at `output`, then the app launched as pid [`APP`].
+    fn started(output: &str) -> String {
+        compositor(&format!("[COMP] started output={output} tier=Q1")) + &app_launch(APP)
     }
 
     #[test]
     fn the_replay_follows_start_creation_and_each_change() {
         let created = window_origin_at(VIRTIO_GPU_Q1.tier, OUTPUT, 0);
-        let mut transcript = compositor("[COMP] started output=1280x800 tier=Q1");
+        let mut transcript = started("1280x800");
         transcript += &compositor(&format!(
-            "[WIN ] created x={} y={} windows=1",
+            "[WIN ] created x={} y={} windows=1 pid={APP}",
             created.x, created.y
         ));
-        let state = replay(&transcript, &VIRTIO_GPU_Q1).unwrap();
+        let state = replay(&transcript, &VIRTIO_GPU_Q1, APP).unwrap();
         assert_eq!(state.output, OUTPUT);
         assert_eq!(state.window, Some(created));
-        assert!(settled_at(&transcript, &VIRTIO_RUN, CONFIGURED).is_err());
+        assert!(settled_at(&transcript, &VIRTIO_RUN, APP, CONFIGURED).is_err());
 
         transcript += &compositor("[COMP] output changed output=1024x768");
-        let state = settled_at(&transcript, &VIRTIO_RUN, CONFIGURED).unwrap();
+        let state = settled_at(&transcript, &VIRTIO_RUN, APP, CONFIGURED).unwrap();
         assert_eq!(state.changes, 1);
         // The cascade's first window fits 1024x768 where it is.
         assert_eq!(state.window, Some(created));
 
         transcript += &compositor("[COMP] output changed output=640x480");
-        let state = settled_at(&transcript, &VIRTIO_RUN, SMALLEST).unwrap();
+        let state = settled_at(&transcript, &VIRTIO_RUN, APP, SMALLEST).unwrap();
         assert_eq!(state.changes, 2);
         let window = state.window.unwrap();
         assert!(frame_inside(&VIRTIO_RUN, window, SMALLEST), "{window:?}");
@@ -490,7 +527,7 @@ mod tests {
 
         // A line still being printed is not read.
         let partial = format!("{transcript}[IPC ] console pid=5: [COMP] output changed output=10");
-        assert_eq!(replay(&partial, &VIRTIO_GPU_Q1).unwrap(), state);
+        assert_eq!(replay(&partial, &VIRTIO_GPU_Q1, APP).unwrap(), state);
     }
 
     #[test]
@@ -505,17 +542,57 @@ mod tests {
 
     #[test]
     fn the_replay_rejects_a_second_window_or_start() {
-        let mut transcript = compositor("[COMP] started output=1024x768 tier=Q0");
-        transcript += &compositor("[WIN ] created x=1 y=2 windows=1");
-        transcript += &compositor("[WIN ] created x=3 y=4 windows=2");
-        assert!(replay(&transcript, &FRAMEBUFFER_Q0)
+        let mut transcript = started("1024x768");
+        transcript += &compositor("[WIN ] created x=1 y=2 windows=1 pid=7");
+        transcript += &compositor("[WIN ] created x=3 y=4 windows=2 pid=7");
+        assert!(replay(&transcript, &FRAMEBUFFER_Q0, APP)
             .unwrap_err()
-            .contains("second window"));
+            .contains("second window of the app"));
         let twice = compositor("[COMP] started output=1024x768 tier=Q0").repeat(2);
-        assert!(replay(&twice, &FRAMEBUFFER_Q0)
+        assert!(replay(&twice, &FRAMEBUFFER_Q0, APP)
             .unwrap_err()
             .contains("started twice"));
-        assert!(replay("", &FRAMEBUFFER_Q0).is_err());
+        assert!(replay("", &FRAMEBUFFER_Q0, APP).is_err());
+    }
+
+    /// The window followed is the app's by its pid; another process's window, before or after
+    /// the app's, fails the replay rather than being taken for it or passed over.
+    #[test]
+    fn the_replay_takes_the_apps_window_by_pid_and_rejects_any_other() {
+        let app = compositor("[WIN ] created x=153 y=97 windows=2 pid=7");
+        let other = compositor("[WIN ] created x=121 y=65 windows=1 pid=9");
+
+        let other_first = started("1024x768") + &other + &app;
+        let err = replay(&other_first, &FRAMEBUFFER_Q0, APP).unwrap_err();
+        assert!(
+            err.contains("not the app's") && err.contains("pid=9"),
+            "{err}"
+        );
+
+        let other_after = started("1024x768") + &app + &other;
+        let err = replay(&other_after, &FRAMEBUFFER_Q0, APP).unwrap_err();
+        assert!(
+            err.contains("not the app's") && err.contains("pid=9"),
+            "{err}"
+        );
+
+        // A line naming the app's pid before its launch line is some other process's.
+        let early = compositor("[COMP] started output=1024x768 tier=Q0")
+            + &compositor("[WIN ] created x=121 y=65 windows=1 pid=7")
+            + &app_launch(APP)
+            + &app;
+        let err = replay(&early, &FRAMEBUFFER_Q0, APP).unwrap_err();
+        assert!(err.contains("not the app's"), "{err}");
+
+        // A created line naming no owner is not taken for the app's.
+        let unnamed = started("1024x768") + &compositor("[WIN ] created x=1 y=2 windows=1");
+        assert!(replay(&unnamed, &FRAMEBUFFER_Q0, APP)
+            .unwrap_err()
+            .contains("pid="));
+
+        let alone = started("1024x768") + &app;
+        let state = replay(&alone, &FRAMEBUFFER_Q0, APP).unwrap();
+        assert_eq!(state.window, Some(Point { x: 153, y: 97 }));
     }
 
     /// The captures each boot checks pass against a host render of the same scene.
@@ -527,16 +604,16 @@ mod tests {
             (VIRTIO_RUN, SMALLEST),
         ] {
             let created = window_origin_at(run.machine.tier, OUTPUT, 0);
-            let mut transcript = compositor("[COMP] started output=1280x800 tier=Q1");
+            let mut transcript = started("1280x800");
             transcript += &compositor(&format!(
-                "[WIN ] created x={} y={} windows=1",
+                "[WIN ] created x={} y={} windows=1 pid={APP}",
                 created.x, created.y
             ));
             transcript += &compositor(&format!(
                 "[COMP] output changed output={}x{}",
                 output.width, output.height
             ));
-            let state = settled_at(&transcript, &run, output).unwrap();
+            let state = settled_at(&transcript, &run, APP, output).unwrap();
             let scene = Scene {
                 tier: run.machine.tier,
                 window: state.window,

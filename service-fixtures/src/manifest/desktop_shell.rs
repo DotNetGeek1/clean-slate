@@ -12,7 +12,12 @@ pub const DESKTOP_SHELL_MEMORY_PAGES: u64 = 32;
 
 /// The panel and background. Ready is both surfaces committed. It lists and starts the
 /// launchable rows through init's launcher port (#237), and its Shut down and Restart ask init
-/// for a system stop with a power action (#375).
+/// for a system stop with a power action (#375). It lists the installed apps by name
+/// (`AppNames`, #448) and starts one on a click with syscall 30 (`NativeSpawn`), naming only the
+/// console in its START. The kernel gives an installed app only grants its starter both holds and
+/// names, so an app the rail starts gets the console at most: one asking for the spawn grant, a
+/// network client or a console stream is refused and audited. It holds no grant that installs or
+/// removes an app.
 pub const DESKTOP_SHELL_SERVICE_SPEC: ServiceSpec = ServiceSpec {
     id: DESKTOP_SHELL_SERVICE_ID,
     image: ServiceImage::DesktopShell,
@@ -22,6 +27,8 @@ pub const DESKTOP_SHELL_SERVICE_SPEC: ServiceSpec = ServiceSpec {
         Grant::GraphicsShellRole,
         Grant::LauncherClient,
         Grant::LauncherPower,
+        Grant::NativeSpawn,
+        Grant::AppNames,
     ],
     restart: DESKTOP_RESTART,
     depends_on: &[COMPOSITOR_SERVICE_ID],

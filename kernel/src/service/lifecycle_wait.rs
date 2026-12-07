@@ -50,6 +50,8 @@ static WAKE_BINDING: GlobalCell<Option<(WorkSetBinding, u32)>> = GlobalCell::new
 pub(crate) fn wake_lifecycle_waiters() {
     #[cfg(test)]
     tests::WAKES.with(|wakes| wakes.set(wakes.get() + 1));
+    #[cfg(test)]
+    crate::sync::held::run_probe();
     wake_all_registered(LIFECYCLE_WAIT_KEY);
     signal_bound_work_set();
 }

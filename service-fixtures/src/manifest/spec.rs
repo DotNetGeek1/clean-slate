@@ -52,6 +52,9 @@ pub enum ServiceImage {
     /// `clean-slate-file-picker-userspace`, the file picker (#458). The kernel opens a pick
     /// session only with the live instance of a row running this image.
     FilePicker,
+    /// `clean-slate-hostile-window-userspace`, the hostile fixture's window (#480, #481): a
+    /// graphics app that asks for a file and the clipboard the ways an app must not get them.
+    Hostile,
 }
 
 impl ServiceImage {
@@ -77,7 +80,8 @@ impl ServiceImage {
             | Self::Settings
             | Self::SpawnProbe
             | Self::NativeShell
-            | Self::FilePicker => false,
+            | Self::FilePicker
+            | Self::Hostile => false,
         }
     }
 
@@ -106,11 +110,13 @@ impl ServiceImage {
             Self::SpawnProbe => "spawn-probe",
             Self::NativeShell => "nsh",
             Self::FilePicker => "file-picker",
+            Self::Hostile => "hostile-window",
         }
     }
 
     /// The #118 desktop images, the #311 terminal, the #380 task monitor, the #415 Documents
-    /// app, the #458 file picker and the #473 Settings app, which read a `DesktopLaunchPage`.
+    /// app, the #458 file picker, the #473 Settings app and the hostile fixture's window
+    /// (#480), which read a `DesktopLaunchPage`.
     pub const fn is_desktop(self) -> bool {
         matches!(
             self,
@@ -122,6 +128,7 @@ impl ServiceImage {
                 | Self::Documents
                 | Self::Settings
                 | Self::FilePicker
+                | Self::Hostile
         )
     }
 }
@@ -217,15 +224,21 @@ pub enum Grant {
     /// attach as the console session's front end (#311). Terminal rows only, which must depend
     /// on the `ConsoleService` row.
     ConsoleFrontEnd,
-    /// Root `LAUNCH_CONNECT` on init's launcher port (#237): the instance may ask init to start
-    /// a listed row by name, and list those rows. Init always serves the port, so the grant
-    /// needs no dependency. Desktop-shell rows only.
+    /// Root `LAUNCH_CONNECT | LAUNCH_START` on init's launcher port (#237): the instance may
+    /// ask init to start a listed row by name, and list those rows. Init always serves the
+    /// port, so the grant needs no dependency. Desktop-shell and native shell rows only.
     LauncherClient,
     /// #375: the row's `LauncherClient` capability also carries `LAUNCH_POWER`, so the instance
     /// may ask init for a system stop and a power-off or restart after it (the rail's Shut down
     /// and Restart, the native shell's `shutdown` and `reboot`). Rides on `LauncherClient`,
     /// which must come before it. Desktop-shell and native shell rows only.
     LauncherPower,
+    /// #600: root `LAUNCH_CONNECT` alone on init's launcher port, in place of
+    /// [`Self::LauncherClient`]: the instance may send `START_WITH` (start an app with the one
+    /// file it staged for it, [`Self::OpenWith`]) and nothing else that starts or lists a
+    /// row; init refuses its `LIST` and `START`, and the kernel records each refusal. File
+    /// picker rows only, which may not hold `LauncherClient` or `LauncherPower`.
+    LauncherStartWith,
     /// The instance may start native programs from the kernel's program table with syscall 30
     /// (`clean_slate_native_abi::spawn`, #389), passing on only grants its row holds. Native
     /// images other than the system services.
@@ -263,6 +276,13 @@ pub enum Grant {
     /// the capability outlives an audit service restart, and the grant needs no dependency.
     /// Native images other than the system services.
     LedgerReader,
+    /// #624: the row's `LedgerReader` capability also carries `LEDGER_CLEAR` (the `WRITE` bit
+    /// on the ledger port), so the instance may ask the audit service to forget the names it
+    /// keeps for gone files. A clear changes what the person can later see, so only a place
+    /// the person types into holds it: native shell rows only, never the task monitor or a
+    /// package (no package grant id names it). Rides on `LedgerReader`, which must come
+    /// before it, as `LauncherPower` rides on `LauncherClient`.
+    LedgerClearer,
     /// #464: root `READ | WRITE | DIRECTORY` on the row's own state directory, the table
     /// `clean_slate_native_abi::directory::app_state_directory_id(row id)`: a directory no
     /// other row's grant names, so no other app can reach it. Its handle is written into the
@@ -293,9 +313,100 @@ pub enum Grant {
     /// shell rows only, which must depend on the object-service row like a directory grant
     /// holder.
     AppInstaller,
+    /// #448: root names-only `INSPECT | DIRECTORY` on the apps folder,
+    /// `clean_slate_native_abi::apps::APPS_DIRECTORY_ID`: the instance may list the folder and
+    /// look up names in it, seeing names and lengths only. It reads no file's bytes, and
+    /// cannot create, write, rename or remove anything (each needs `READ` or `WRITE`, which it
+    /// lacks), and its listings are not ledgered (#509, `names_only` in the kernel). Its
+    /// handle takes the launch page's apps fields (`apps_handle`, `apps_directory_id`), which
+    /// `Self::AppInstaller` also uses; no image may hold both. Desktop-shell rows only: the
+    /// rail shows the installed apps by name. It needs no dependency on the object-service row:
+    /// without the storage service a listing fails, and the rail shows the built-in rows alone.
+    AppNames,
+    /// #459: the instance may hand one file it reaches through its home folder capability to
+    /// an app it starts (`clean_slate_native_abi::handover`): it stages the hand-over with
+    /// `OBJECT_SUBOP_HAND_OVER` and asks init for `START_WITH`. The kernel accepts the stage
+    /// only from the live instance of a row holding this grant, so no other process can ask
+    /// init to start an app with an object attached. It adds no capability record. Native
+    /// shell and file picker rows only, the two places a person chooses a file to open: it
+    /// needs `Self::HomeDirectory` (the folder the file comes from) and a launcher grant (the
+    /// start: `Self::LauncherClient` on a native shell, `Self::LauncherStartWith` on the file
+    /// picker, #600) before it in the row.
+    OpenWith,
+}
+
+/// #480: the row whose live instance alone may start a row that is not listed
+/// ([`ServiceSpec::listed`]): the serial console's shell. Init knows the requester from the
+/// pid the kernel stamps on each launcher request, never from anything the client says, and
+/// (#596) whether that pid was this row's live instance from the kernel's stamp on the same
+/// request (`clean_slate_native_abi::launcher::LAUNCHER_FROM_UNLISTED_STARTER`).
+pub const UNLISTED_STARTER: ServiceId = crate::SYSTEM_SHELL_SERVICE_ID;
+
+/// #596: the row of `rows` whose launch name is `name`. Every row is looked at and every
+/// comparison runs over [`clean_slate_native_abi::launcher::LAUNCHER_NAME_MAX`] bytes, so the
+/// work is the same whether or not, and wherever, a row has the name. Launch names are unique
+/// (`validate_manifest`), so at most one row matches. The kernel, when init receives a
+/// launcher request, and init, when it answers it, both find the row with this.
+pub fn row_named<'a>(
+    rows: impl IntoIterator<Item = &'a ServiceSpec>,
+    name: &[u8],
+) -> Option<&'a ServiceSpec> {
+    let mut found = None;
+    for spec in rows {
+        if spec_named(spec, name) & found.is_none() {
+            found = Some(spec);
+        }
+    }
+    found
+}
+
+/// #596: whether `spec`'s launch name is `name`, with the same work whatever either is: a row
+/// without a launch name, or an empty `name`, never matches. [`row_named`]'s comparison, for a
+/// caller that keeps its rows its own way (init's slots).
+pub fn spec_named(spec: &ServiceSpec, name: &[u8]) -> bool {
+    let own = spec.launch_name.unwrap_or("").as_bytes();
+    spec.launch_name.is_some() & !name.is_empty() & same_name(own, name)
+}
+
+/// #459, #600: whether the row `target` takes a hand-over (`START_WITH`): Documents, the only
+/// app whose launch reads one. The kernel stages and arms a hand-over only for such a row, and
+/// init answers a `START_WITH` of any other name with one uniform refusal before it looks at
+/// any row's state, so the answer says nothing about which rows exist.
+pub const fn accepts_hand_over(target: ServiceId) -> bool {
+    target.0 == crate::DOCUMENTS_SERVICE_ID.0
+}
+
+/// Whether two names of at most `LAUNCHER_NAME_MAX` bytes are equal, comparing every byte
+/// position however early they differ.
+fn same_name(own: &[u8], name: &[u8]) -> bool {
+    use clean_slate_native_abi::launcher::LAUNCHER_NAME_MAX;
+    let mut differ = u8::from(own.len() != name.len());
+    for index in 0..LAUNCHER_NAME_MAX {
+        let left = own.get(index).copied().unwrap_or(0);
+        let right = name.get(index).copied().unwrap_or(0);
+        differ |= left ^ right;
+    }
+    differ == 0 && own.len() <= LAUNCHER_NAME_MAX
+}
+
+/// #480, #596: whether a `START` or `START_WITH` of `row` (the row [`row_named`] found, if any)
+/// is refused because the row is not listed: it is, and the requester was not the live
+/// instance of [`UNLISTED_STARTER`] when init received the request (`from_starter`, the
+/// kernel's stamp). The one rule the kernel records the refusal by and init answers by.
+pub fn refused_not_listed(row: Option<&ServiceSpec>, from_starter: bool) -> bool {
+    row.is_some_and(|row| !row.listed()) && !from_starter
 }
 
 impl ServiceSpec {
+    /// Whether the launcher lists the row to its clients (#237), so the desktop shell's rail
+    /// shows it and a person can start it there. Every row with a launch name is listed but
+    /// the hostile fixture's window (#480): init starts that row only when the live instance
+    /// of [`UNLISTED_STARTER`] (the serial shell's row) asks for it by name, as
+    /// `test-system-isolation` does with `start hostile-window`, and refuses everyone else.
+    pub const fn listed(&self) -> bool {
+        self.launch_name.is_some() && !matches!(self.image, ServiceImage::Hostile)
+    }
+
     /// The table of the row's own state directory (#464), when it holds `Grant::AppState`:
     /// keyed by the row id, so the kernel mints the capability for this row's directory only.
     pub const fn app_state_directory(&self) -> Option<u64> {
@@ -357,6 +468,16 @@ pub enum Start {
     /// Only when a launcher client asks for it by its `launch_name`, and again after each exit
     /// or fault only when asked again. Such a row restarts `Never`, and no row depends on it.
     OnRequest,
+    /// #568: at boot as [`Start::AtBoot`], for a row with one job to do. Its instance does it,
+    /// reports ready and exits with code 0; the kernel reports that exit `Exited` rather than a
+    /// failure, init counts the row `done` (settled, not running, not down) and never starts it
+    /// again, and a system stop leaves it out (one still running when the stop reaches it is
+    /// stopped like any other row). An exit before the ready report, a nonzero code or a
+    /// fault is a failure as for any row. Such a row is native, restarts `Never`, has no
+    /// `launch_name` and no liveness period, and no row depends on it. Once a system stop has
+    /// begun the kernel reports every exit `Exited`, whatever its code, so a one-shot instance
+    /// that fails then is counted with the stopped rows as `ok`; nothing restarts in a stop.
+    AtBootOnce,
 }
 
 /// #376: whether init watches a running instance's health reports (syscall 29).
@@ -424,7 +545,8 @@ pub struct ServiceSpec {
     pub memory_pages: u64,
     /// The name a launcher client lists and starts the row by (#237); `None` keeps the row off
     /// the launcher. Printable ASCII without spaces, at most `LAUNCHER_NAME_MAX` bytes, and
-    /// unique in the manifest.
+    /// unique in the manifest. A row that is not [`ServiceSpec::listed`] is started by this
+    /// name but never listed.
     pub launch_name: Option<&'static str>,
     pub start: Start,
     /// #376: how init watches the instance's health reports. `Off` for images that do not
@@ -487,6 +609,7 @@ impl ServiceSpec {
             ServiceImage::NativeShell if self.id.0 == SYSTEM_SHELL_SERVICE_ID.0 => "shell",
             ServiceImage::NativeShell => "nsh",
             ServiceImage::FilePicker => "file-picker",
+            ServiceImage::Hostile => "hostile-window",
         }
     }
 

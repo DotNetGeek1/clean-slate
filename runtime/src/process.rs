@@ -15,8 +15,9 @@ use clean_slate_native_abi::service_stop::{
 };
 
 use clean_slate_native_abi::spawn::{
-    encode_argv, ChildHandle, ChildStatus, SpawnGrants, SPAWN_ARGV_MAX_BYTES, SPAWN_OP_BIND_WAKE,
-    SPAWN_OP_START, SPAWN_OP_STOP, SPAWN_OP_WAIT, SYSCALL_NR_SPAWN,
+    encode_argv, ChildHandle, ChildStatus, LoadTicket, SpawnGrants, SPAWN_ARGV_MAX_BYTES,
+    SPAWN_LOAD_PENDING, SPAWN_OP_BIND_LOAD, SPAWN_OP_BIND_WAKE, SPAWN_OP_LOAD_RESULT,
+    SPAWN_OP_START, SPAWN_OP_START_QUEUED, SPAWN_OP_STOP, SPAWN_OP_WAIT, SYSCALL_NR_SPAWN,
 };
 use clean_slate_native_abi::status::{STATUS_EINVAL, STATUS_ENOENT};
 
@@ -29,7 +30,10 @@ pub fn exit() -> ! {
 }
 
 /// Ends the process normally (`int 0x80`) with `code`, which the process that started it reads
-/// from [`Child::wait`] (#389). A service row's code is not reported anywhere.
+/// from [`Child::wait`] (#389). For a service row the kernel reads only whether it is 0, and
+/// only for a one-shot boot row (#568): its running instance's exit with code 0 is its job done,
+/// any other code a failure. Every other row's exit is a failure whatever the code, unless init
+/// asked it to stop.
 pub fn exit_with(code: u32) -> ! {
     #[cfg(all(target_arch = "x86_64", target_os = "none"))]
     // SAFETY: the kernel's exit gate never returns to this process; it reads the code in rdi.
@@ -137,6 +141,84 @@ pub fn spawn<S: Syscalls, A: AsRef<[u8]>>(
 /// Whether a [`spawn`] error says there is no program by that name.
 pub const fn is_no_such_program(error: &Error) -> bool {
     matches!(error, Error::Failed(STATUS_ENOENT))
+}
+
+/// A start the kernel has queued (#578) with [`spawn_queued`]: this process's alone, released
+/// once [`Self::result`] has answered anything but pending.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QueuedStart {
+    ticket: LoadTicket,
+}
+
+/// Starts `name` as [`spawn`] does, without blocking (#578): the kernel makes the same checks,
+/// refusals and audit records, and the start goes on while this process does other work. Bind
+/// a work-set bit with [`QueuedStart::bind_wake`] and call [`QueuedStart::result`] when it is
+/// set. One queued start per process at a time; another is [`Error::WouldBlock`], as is a
+/// kernel with no room for one. Bad arguments (`STATUS_EINVAL`) and a grant this process may
+/// not pass on (`STATUS_EACCES`) are refused at once; every other refusal comes from
+/// [`QueuedStart::result`], as [`spawn`] would have returned it.
+pub fn spawn_queued<S: Syscalls, A: AsRef<[u8]>>(
+    sys: &mut S,
+    name: &str,
+    args: &[A],
+    grants: SpawnGrants,
+) -> Result<QueuedStart, Error> {
+    let mut block = [0u8; SPAWN_ARGV_MAX_BYTES];
+    let len = encode_argv(args, &mut block).map_err(|_| Error::Failed(STATUS_EINVAL))?;
+    let raw = sys.call(
+        SYSCALL_NR_SPAWN,
+        [
+            SPAWN_OP_START_QUEUED,
+            name.as_ptr() as u64,
+            name.len() as u64,
+            block.as_ptr() as u64,
+            len as u64,
+            grants.bits(),
+        ],
+    )?;
+    LoadTicket::from_raw(raw)
+        .map(|ticket| QueuedStart { ticket })
+        .ok_or(Error::Failed(raw))
+}
+
+impl QueuedStart {
+    /// The kernel sets `bit` of `work_set` once now and again whenever the start may have
+    /// moved on; call [`Self::result`] then.
+    pub fn bind_wake<S: Syscalls>(
+        self,
+        sys: &mut S,
+        work_set: WorkSet,
+        bit: u32,
+    ) -> Result<(), Error> {
+        sys.call(
+            SYSCALL_NR_SPAWN,
+            [
+                SPAWN_OP_BIND_LOAD,
+                self.ticket.raw(),
+                work_set.raw(),
+                u64::from(bit),
+                0,
+                0,
+            ],
+        )
+        .map(|_| ())
+    }
+
+    /// Takes the start's next step without blocking: `Ok(None)` while it is still pending,
+    /// otherwise what [`spawn`] would have returned, and the start is released.
+    pub fn result<S: Syscalls>(self, sys: &mut S) -> Result<Option<Child>, Error> {
+        let raw = match sys.call(
+            SYSCALL_NR_SPAWN,
+            [SPAWN_OP_LOAD_RESULT, self.ticket.raw(), 0, 0, 0, 0],
+        ) {
+            Ok(raw) => raw,
+            Err(Error::Failed(SPAWN_LOAD_PENDING)) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        ChildHandle::from_raw(raw)
+            .map(|handle| Some(Child { handle }))
+            .ok_or(Error::Failed(raw))
+    }
 }
 
 impl Child {
@@ -368,6 +450,63 @@ mod tests {
             Err(Error::Failed(STATUS_EINVAL))
         );
         assert_eq!(kernel.calls().len(), calls);
+    }
+
+    /// #578: a queued start answers at once with a ticket, stays pending while the kernel
+    /// loads, then gives what START would have: a child, or the same refusal. One at a time.
+    #[test]
+    fn a_queued_start_is_pending_until_the_load_ends_then_answers_as_spawn() {
+        let mut kernel = FakeKernel::new();
+        kernel.spawn_program("hello", |_| ChildStatus::Running);
+        kernel.spawn_hold(SpawnGrants::CONSOLE.union(SpawnGrants::SPAWN));
+        kernel.spawn_hold_loads();
+        let work_set = WorkSet::create(&mut kernel).unwrap();
+        let start = spawn_queued(&mut kernel, "hello", &["one"], SpawnGrants::CONSOLE).unwrap();
+        let (_, args) = kernel.last_call();
+        assert_eq!((args[0], args[2], args[4]), (SPAWN_OP_START_QUEUED, 5, 4));
+        assert_eq!(start.bind_wake(&mut kernel, work_set, 4), Ok(()));
+        let (_, args) = kernel.last_call();
+        assert_eq!(
+            args,
+            [
+                SPAWN_OP_BIND_LOAD,
+                start.ticket.raw(),
+                work_set.raw(),
+                4,
+                0,
+                0
+            ]
+        );
+        assert_eq!(
+            spawn_queued(&mut kernel, "hello", &[] as &[&str], SpawnGrants::CONSOLE),
+            Err(Error::WouldBlock),
+            "one queued start at a time"
+        );
+        for _ in 0..3 {
+            assert_eq!(start.result(&mut kernel), Ok(None));
+        }
+        assert!(kernel.spawned().is_empty());
+        kernel.spawn_finish_loads();
+        let child = start.result(&mut kernel).unwrap().unwrap();
+        assert_eq!(kernel.spawned().len(), 1);
+        assert_eq!(child.try_wait(&mut kernel), Ok(ChildStatus::Running));
+        // Answered: the ticket is released.
+        assert_eq!(start.result(&mut kernel), Err(Error::Failed(STATUS_EBADF)));
+        // Refusals come back as spawn's: from the result, once there was something to look up.
+        let missing = spawn_queued(&mut kernel, "nope", &[] as &[&str], SpawnGrants::empty())
+            .unwrap()
+            .result(&mut kernel)
+            .unwrap_err();
+        assert!(is_no_such_program(&missing));
+        // A grant this process may not pass on is refused at once, with no ticket (#578 F1).
+        let refused = spawn_queued(
+            &mut kernel,
+            "hello",
+            &[] as &[&str],
+            SpawnGrants::NETWORK_CLIENT,
+        );
+        assert_eq!(refused, Err(Error::Failed(STATUS_EACCES)));
+        assert!(spawn_queued(&mut kernel, "hello", &[] as &[&str], SpawnGrants::empty()).is_ok());
     }
 
     #[test]

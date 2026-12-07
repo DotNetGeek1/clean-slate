@@ -13,6 +13,7 @@ use std::time::{Duration, Instant, SystemTime};
 #[cfg(test)]
 mod ci_coverage;
 mod guest_reboot;
+mod image_report;
 mod kernel_host_tests;
 mod m10_clock;
 mod m10_desktop_lane;
@@ -42,6 +43,7 @@ mod personality_boundary;
 mod qmp;
 mod raster_font;
 mod serial_input_lane;
+mod slatefs_deps;
 mod system_boot;
 mod system_desktop;
 mod system_desktop_faults;
@@ -52,10 +54,17 @@ mod system_isolation_lane;
 mod system_lane;
 mod system_ledger_lane;
 mod system_monitor_lane;
+mod system_sharing_lane;
 mod system_shell;
 mod system_shutdown_lane;
 mod system_tablet_lane;
 mod system_terminal_lane;
+mod system_text_lane;
+// #656: test-system-uncounted, the storage service's lost-repeats report in a boot.
+mod system_uncounted_lane;
+// #449: test-system-apps and the installed-app helpers it shares with the terminal lane.
+mod system_apps_lane;
+mod system_packages;
 
 use marker_spec::{unexpected_guest_failure, MarkerSet, MarkerStep, MarkerTracker};
 use ovmf_vars::RuntimeVarsCopy;
@@ -1368,6 +1377,12 @@ fn main() -> ExitCode {
     {
         env::set_var("CLEAN_SLATE_NET_STATIC", XTASK_LAB_NETWORK);
     }
+    if let Some(rustflags) = env::var_os("RUSTFLAGS") {
+        env::set_var(
+            "RUSTFLAGS",
+            with_soft_crypto_cfgs(&rustflags.to_string_lossy()),
+        );
+    }
     match run(env::args_os()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -1375,6 +1390,32 @@ fn main() -> ExitCode {
             ExitCode::from(1)
         }
     }
+}
+
+/// The `--cfg` flags `.cargo/config.toml` gives the bare-metal targets so TLS uses the
+/// software `aes` (#650) and `polyval` (#658) backends and the SlateFS crypto (#536) the
+/// software chacha20/poly1305 backends. A `RUSTFLAGS` variable replaces the config's lists, so
+/// every cargo run xtask starts gets them added to it.
+const SOFT_CRYPTO_CFGS: [&str; 4] = [
+    "aes_force_soft",
+    "chacha20_force_soft",
+    "poly1305_force_soft",
+    "polyval_force_soft",
+];
+
+fn with_soft_crypto_cfgs(rustflags: &str) -> String {
+    let words: Vec<&str> = rustflags.split_whitespace().collect();
+    let mut out = rustflags.trim().to_owned();
+    for cfg in SOFT_CRYPTO_CFGS {
+        if !words.windows(2).any(|pair| pair == ["--cfg", cfg]) {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str("--cfg ");
+            out.push_str(cfg);
+        }
+    }
+    out
 }
 
 fn run(args: impl IntoIterator<Item = OsString>) -> Result<(), XtaskError> {
@@ -1480,6 +1521,8 @@ fn run(args: impl IntoIterator<Item = OsString>) -> Result<(), XtaskError> {
         ParsedCommand::KernelHostTests => kernel_host_tests::run(&trailing_args),
         ParsedCommand::CheckPersonalityBoundary => personality_boundary::run(),
         ParsedCommand::CheckNoLinux => no_linux::run(&trailing_args),
+        ParsedCommand::CheckSlatefsDeps => slatefs_deps::run(),
+        ParsedCommand::ImageReport => image_report::run(&trailing_args),
         ParsedCommand::TestSystemBoot => system_boot::run_lane(),
         ParsedCommand::TestSystemShell => system_shell::run(),
         ParsedCommand::TestSystem => system_lane::run(),
@@ -1493,6 +1536,10 @@ fn run(args: impl IntoIterator<Item = OsString>) -> Result<(), XtaskError> {
         ParsedCommand::TestSystemNativeShell => system_terminal_lane::run_native_shell(),
         ParsedCommand::TestSystemTablet => system_tablet_lane::run(),
         ParsedCommand::TestSystemDisplay => system_display_lane::run(),
+        ParsedCommand::TestSystemText => system_text_lane::run(),
+        ParsedCommand::TestSystemApps => system_apps_lane::run(),
+        ParsedCommand::TestSystemSharing => system_sharing_lane::run(),
+        ParsedCommand::TestSystemUncounted => system_uncounted_lane::run(),
         ParsedCommand::M5DiskCreate => create_m5_data_disk_image(),
         ParsedCommand::M5DiskReset => reset_m5_data_disk_image(),
         ParsedCommand::M5DiskInspect => inspect_m5_data_disk_image(),
@@ -1611,7 +1658,7 @@ fn run_m7_tls_pass_boot(impaired: bool) -> Result<GuestValues, XtaskError> {
             reset_ovmf_vars: false,
             m7_fixture_port: Some(port),
             m10_virtio_modern: None,
-            kernel_release: true,
+            kernel_release: false,
             cpu_model: Some(RDRAND_CPU_MODEL),
             machine_extra: None,
             vga: None,
@@ -1652,7 +1699,7 @@ fn run_m7_tls_fail_closed_boot() -> Result<(), XtaskError> {
             reset_ovmf_vars: false,
             m7_fixture_port: Some(port),
             m10_virtio_modern: None,
-            kernel_release: true,
+            kernel_release: false,
             cpu_model: Some(RDRAND_CPU_MODEL),
             machine_extra: None,
             vga: None,
@@ -3051,7 +3098,7 @@ fn build_native(build: clean_slate_sdk_build::NativeBuild<'_>) -> Result<(), Xta
 }
 
 /// The desktop images the system image embeds for its desktop rows.
-const DESKTOP_USERSPACE_BINS: [(&str, &str); 9] = [
+const DESKTOP_USERSPACE_BINS: [(&str, &str); 10] = [
     ("clean-slate-compositor", "clean-slate-compositor-userspace"),
     (
         "clean-slate-desktop-shell",
@@ -3066,6 +3113,11 @@ const DESKTOP_USERSPACE_BINS: [(&str, &str); 9] = [
     (
         "clean-slate-file-picker",
         "clean-slate-file-picker-userspace",
+    ),
+    // #480: the hostile fixture's window, on its own row of the default desktop.
+    (
+        "clean-slate-hostile",
+        "clean-slate-hostile-window-userspace",
     ),
 ];
 
@@ -3622,7 +3674,8 @@ struct VmLaunchConfig {
     reset_ovmf_vars: bool,
     m7_fixture_port: Option<u16>,
     m10_virtio_modern: Option<(PathBuf, M10VmodIrq)>,
-    /// Work around Windows debug UEFI codegen for AES-GCM (TLS); release builds succeed.
+    /// Build the kernel in release. The m7-tls lanes set it until #658 for an LLVM crash in debug
+    /// builds of `polyval` (AES-GCM); none of the kernels that still set it links TLS.
     kernel_release: bool,
     /// QEMU `-cpu` model; `None` means [`GUARDED_CPU_MODEL`] (TLS lanes need RDRAND).
     cpu_model: Option<&'static str>,
@@ -5758,14 +5811,20 @@ fn print_help() {
     println!("  test-system-terminal #311 system-test-hooks build with fw_cfg opt/clean-slate/desktop=q1 (the default desktop) on a VirtIO-GPU, COM1 and QMP: init settles with ten rows, the terminal shell holds a console session record and the terminal a front-end one, a closed-loop click focuses the terminal, typed echo hello must come back from the terminal's shell through the console session, the window must change, the serial shell still answers, and clicks on the rail's Playground and Terminal slots switch focus through the shell's window list (#237); then (#358) the hooks build faults the terminal (Ctrl-T), its shell (Ctrl-W) and the console service (Ctrl-X): each time the rows that go come back under their restart policies, the others keep their pids, resources return to the baseline, the terminal's shell hangs up rather than reading the serial line, and echo hello-$$ typed into the window must come back from the new session's shell; then a rail click wakes the playground, which must write through the restarted console service from its unchanged pid after the kernel reissued its record on the new port (#368); transcript and screendumps under target/xtask-artifacts/system-terminal; prints [STT ] test-system-terminal PASS (alias: system-terminal)");
     println!("  test-system-monitor #380 system-test-hooks build with fw_cfg opt/clean-slate/desktop=q1 (the default desktop) on a VirtIO-GPU, COM1 and QMP: init settles with the task monitor idle, a click on the rail's Monitor slot starts it, it passes its launch audit and reports a first snapshot with every row, itself and the network counters; a busy loop the serial shell starts must be the process it names the busiest, its window must change between two captures while shown, and the loop must leave its list once it ends, then a click on the rail's Documents slot starts the Documents app (#415), which must pass its launch audit and report ready; transcript and screendumps under target/xtask-artifacts/system-monitor; prints [SMN ] test-system-monitor PASS (alias: system-monitor)");
     println!("  test-system-ledger  #411 system-test-hooks build with fw_cfg opt/clean-slate/desktop=q1 (the default desktop) on a VirtIO-GPU, COM1 and QMP, booted twice on one disk: in the first boot the serial shell fetches the fixture, has a connect outside its policy refused and writes note.txt, then a click on the rail's Shutdown stops every row and powers off; in the second boot the audit service loads its privacy ledger, the serial shell's ledger nsh must list the fixture destination with one connection, the refused destination and note.txt written and created, and the task monitor, opened from the rail, sorted by PID and clicked on the serial shell's row, must report the same lists and show its Access view with each section title and a known row exactly as the host renders them; transcripts and screendump under target/xtask-artifacts/system-ledger; prints [SLG ] test-system-ledger PASS (alias: system-ledger)");
-    println!("  test-system-isolation #478 the default image (no kernel features) with fw_cfg opt/clean-slate/desktop=q1 (the default desktop) and the fixture peer, booted twice on one disk: in the first boot the serial shell starts the hostile fixture program once per attempt (network, port, home, memory-kernel, memory-peer, handles) with the console only; every step must be refused with a native status, the memory attempts must end by a page fault (Faulted(14), $? 142) while the shell still answers, the audit service must print each refusal under prog=hostile, no audit record of another holder may be lost (#504), the fixture must see no packet for the network attempt's destination, and ledger 0x5400:2 must list the refusals; in the second boot, after QEMU was stopped without warning, ledger 0x5400:2 must list the same refusals; a hostile step that succeeds fails the lane as a finding; transcripts under target/xtask-artifacts/system-isolation; prints [ISO ] test-system-isolation PASS (alias: system-isolation)");
+    println!("  test-system-isolation #478 the default image (no kernel features) with fw_cfg opt/clean-slate/desktop=q1 (the default desktop), a virtio tablet and keyboard, and the fixture peer, booted twice on one disk: in the first boot #480/#481 the serial shell starts the hostile fixture's window (row 0x5309, console and graphics only, not on the rail), which without focus must be refused the file picker and the clipboard while a paste in Documents does not reach it; focused by a click it gets the picker, the lane picks a-pick.txt after the arming delay, the window reads it and its list, sibling lookup, neighbouring store ids and write are each refused and recorded, and a paste with focus reaches it and the privacy ledger lists it; then the serial shell starts the hostile fixture program once per attempt (network, port, home, memory-kernel, memory-peer, handles) with the console only; every step must be refused with a native status, the memory attempts must end by a page fault (Faulted(14), $? 142) while the shell still answers, the audit service must print each refusal under prog=hostile, no audit record of another holder may be lost (#504), the fixture must see no packet for the network attempt's destination, and ledger 0x5400:2 must list the refusals; in the second boot, after QEMU was stopped without warning, ledger 0x5400:2 must list the same refusals; a hostile step that succeeds fails the lane as a finding; transcripts under target/xtask-artifacts/system-isolation; prints [ISO ] test-system-isolation PASS (alias: system-isolation)");
     println!("  test-system-documents #416 system-test-hooks build with fw_cfg opt/clean-slate/desktop=q1 (the default desktop) on a VirtIO-GPU, COM1 and QMP, booted three times on one disk: in the first boot a click on the rail's Documents slot starts the Documents app, which must pass its launch audit (console, graphics, the Documents folder, no network) and list no files; a click on New, two typed lines and Ctrl-S must save Untitled with their byte count and the window must match the host render; the serial shell writes private.txt in home and cat Documents/Untitled must print both lines; in the second boot ls lists private.txt but Documents lists one file, the reopened file must match the host render, and a line typed and not saved must be saved to Untitled.unsaved when a click on the rail's Shutdown stops the system; in the third boot Documents lists both files as the host renders them and the recovery file opens with the draft's byte count; transcripts and screendumps under target/xtask-artifacts/system-documents; prints [SDC ] test-system-documents PASS (alias: system-documents)");
     println!("  test-system-shutdown #375 system-test-hooks build with fw_cfg opt/clean-slate/desktop=q1 (the default desktop) on a VirtIO-GPU, COM1 and QMP, booted twice on one disk: init settles with ten rows and the desktop shell holding the launcher's connect|launch_power right, a screendump shows the rail's Shutdown and Restart items as the host renders them, a click on Shutdown makes init stop every row once, last first, each with [INIT] stop <name> ok, then power off through ACPI S5 so QEMU exits by itself with status 0; then, without -no-reboot, a click on Restart stops every row the same way, the kernel resets the machine and the guest boots again in the same QEMU session to the settled desktop; transcripts and screendumps under target/xtask-artifacts/system-shutdown; prints [SSD ] test-system-shutdown PASS (alias: system-shutdown)");
     println!("  test-system-tablet  #313 system-test-hooks build on a VirtIO-GPU at q1 plus virtio-keyboard-pci and virtio-tablet-pci: the kernel gives both input slots to virtio, single absolute QMP moves to the tablet must settle exactly on their targets, clicks must hit the expected window at that position, a virtio key reaches the app, and the tablet corners map to the output edges; prints [STB ] test-system-tablet PASS (alias: system-tablet)");
     println!("  test-system-display  #314 system-test-hooks build with fw_cfg opt/clean-slate/display=1024x768 and a virtio tablet, booted twice: on the -vga std framebuffer (q0-bare) the compositor starts at 1024x768 with the window where the cascade puts it, and a screendump matches the host render at that size; on a VirtIO-GPU (q1-bare) the compositor switches to the configured 1024x768 and a screendump matches, then the kernel hook byte Ctrl-V sets the device's smallest mode (640x480) behind the compositor's back, the compositor reports the output changed, the window's whole frame must be inside the smaller output, and a screendump matches the host render at 640x480; prints [SDP ] test-system-display PASS (alias: system-display)");
+    println!("  test-system-text    #474 system-test-hooks build with fw_cfg opt/clean-slate/desktop=q1 (the default desktop) on a VirtIO-GPU, COM1 and QMP, one QEMU session on a lane-owned disk restarted once from the rail: Settings' boot instance finds no record; a click on the rail's Settings slot starts Settings, which must pass its launch audit (console, graphics with the settings right, its state directory, no network) and open on the keyboard page with US; a click on German must send and save the layout; in Documents the physical keys Y Z ; ' [ - = e and Enter must save the German line (z, y, umlauts, sharp s, and e acute through the acute dead key) and the serial shell's cat and wc must print it and count its UTF-8 bytes; after Restart Settings' boot instance must apply kb=de, the same keys typed into the reopened Untitled must type German again (cat prints the line twice), and a screendump of the Documents window must match the host render at probe points where the German and US text differ; transcripts and screendumps under target/xtask-artifacts/system-text; prints [STX ] test-system-text PASS (alias: system-text)");
+    println!("  test-system-apps    #449 system-test-hooks build with fw_cfg opt/clean-slate/desktop=q1 (the default desktop) on a VirtIO-GPU, COM1 and QMP, one QEMU session on a lane-owned disk restarted once from the rail, with two packages of the greeter sample app (in no program table, not in the kernel image) put in home on the host: the serial shell installs greeter with the console allowed and the audit service must print the kernel's install record; a click on its rail slot must start it under the desktop shell with the console alone, it greets, is refused the network and exits 0, and ledger must name it desktop-shell > greeter; after Restart app list still shows it and a click starts it again; netcheck, installed with the network client denied, must be refused by the kernel (grant-not-allowed, audited grant-not-held); app remove greeter must print the removal record and leave it out of app list and the rail; transcript under target/xtask-artifacts/system-apps; prints [SAP ] test-system-apps PASS (alias: system-apps)");
+    println!("  test-system-sharing #461 the default image (no kernel features) with fw_cfg opt/clean-slate/desktop=q1 (the default desktop), a virtio tablet and keyboard, one QEMU session on a lane-owned disk: the serial shell writes a-outside.txt and b-sibling.txt in home; Documents, started from the rail, must pass its launch audit (two directory records, no network) and list no file; Ctrl+N, the line `echo pasted-$$`, Ctrl+S, Ctrl+A and Ctrl+C copy 15 bytes; a rail click focuses the terminal, Ctrl+V must give [COMP] paste source=Documents destination=terminal bytes=15 and [TERM] paste bytes=15 dropped=0, and Enter must make the terminal's shell answer pasted-<its pid>; in Documents Ctrl+O must open the file picker row's instance in open mode, and after the 500 ms arming delay Down, Down, Enter pick a-outside.txt, which Documents must open with its 18 bytes and show as the host renders it at probe points in the editor; ledger 0x5303 pastes must list one paste of 15 bytes from 0x5305 and ledger 0x5305 and 0x5401 pastes none; ledger 0x5305 files must list a-outside.txt read only and Documents/Untitled, and no (home) row or other file of home's, while ledger 0x5306 files lists (home); then (#642) ledger 0x5305 files must list Documents/Untitled (gone), ledger --forget 0x5305 Untitled must say cleared N kept name(s) with the audit service's [ADT ] ledger cleared=K scope=file app=0x5305 lines adding up to N and an [ADT ] #S <shell> allowed ledger clear line for each kernel record, and ledger 0x5305 files must then show each cleared entry by its id with its modes and every other row unchanged; any [ADT ] lost or [ADT ] FAIL line fails; Documents' manifest row must hold the Documents folder and no home grant; transcript and screendump under target/xtask-artifacts/system-sharing; prints [SHR ] test-system-sharing PASS (alias: system-sharing)");
+    println!("  test-system-uncounted #656 the default image (no kernel features, no desktop) on a lane-owned blank disk with the network fixture peer: the native serial shell creates 140 one-byte files in home, writing each twice in one line (echo>f;echo>f) and then reading each twice in one line (cat f f), so the storage service's 256-entry access ledger fills with entries that each hold an unreported repeat and must give one up; the audit service must print [ADT ] #S <storage pid> uncounted-files n=N app=? with N >= 1 (none before the fill) and ledger in the shell must print (+N file accesses uncounted, app unknown) with N >= 1; any shell error fails; prints the fill's time; transcript under target/xtask-artifacts/system-uncounted; prints [UNC ] test-system-uncounted PASS (alias: system-uncounted)");
     println!("  kernel-host-tests [--shard I/N] Build every embedded userspace ELF, then run the kernel host tests (`cargo test -p clean-slate-kernel --lib`) once per kernel feature set pr.yml lints, less the listed skips; --shard runs every Nth set (#213)");
     println!("  check-personality-boundary Fail when kernel/src/sched, the port engine, the console stream or kernel/src/time names the Linux personality in code (comments and string literals aside); they reach it through the personality hooks (#439)");
     println!("  check-no-linux [--image [PATH]] #442 Fail when a crate other than the kernel (behind linux-personality) and xtask depends on clean-slate-linux-abi, when the default kernel's dependency tree has it (or the linux-personality tree lacks it), or when check-personality-boundary fails; with --image, fail when the kernel image (default: the debug kernel cargo xtask build writes) holds slices of fixtures/busybox/frozen/busybox, the packed root filesystem's header or its CSROOTFS magic");
+    println!("  check-slatefs-deps  #660 Fail when clean-slate-store-crypto (the SlateFS extent crypto) has any in-tree crate in its dependency tree (every feature and target; normal, build and dev edges), when its lib.rs is not unconditionally no_std, or when the store no longer depends on it");
+    println!("  image-report [--base GIT-REF] #660 Print every built service image's PT_LOAD pages as the kernel counts them; fail unless the storage image matches the newest entry of kernel/storage-image-record.toml within one page, that entry gives a change, a reason other than the previous entry's and a reference, STORAGE_SERVICE_MAX_CODE_PAGES is at least the image and at most STORAGE_SERVICE_CAP_MAX_MARGIN_PAGES less one above the record and within STORAGE_SERVICE_DESIGN_BUDGET_PAGES, and (with --base) the record keeps the base's entries and only adds to them");
     println!("  test-serial-input #218 S4 serial receive lane: COM1 on a private loopback socket; the host types a script (plain line, backspace/delete, Ctrl-U, an overlong line, a burst, a full committed buffer, Ctrl-D on a non-empty and an empty line) and checks the echo and every committed read byte for byte; prints [TTY ] PASS (aliases: serial-input)");
     println!("  test-system-boot #218 S3b default image: boots it twice on a fresh lane-owned data disk with the network fixture peer; init starts storage then network, the kernel checks every launched pid holds exactly its manifest grants and reports ready from that pid, boot 1 formats and boot 2 mounts, and the idle thread halts while init waits; prints [SYS ] PASS (aliases: system-boot)");
     println!("  test-system-shell #218 S5 default image to its serial-console shell: COM1 on a private loopback socket, a fresh lane-owned data disk and the network fixture peer; the host types echo, ls /bin, a pipeline, a /tmp write and read and a backspace edit and checks output only execution produces, then exit and Ctrl-D, each followed by a new shell one generation on with a new prompt; prints [SHL ] PASS (aliases: system-shell)");
@@ -5934,6 +5993,8 @@ enum ParsedCommand {
     KernelHostTests,
     CheckPersonalityBoundary,
     CheckNoLinux,
+    CheckSlatefsDeps,
+    ImageReport,
     TestSystemBoot,
     TestSystemShell,
     TestSystem,
@@ -5947,6 +6008,10 @@ enum ParsedCommand {
     TestSystemNativeShell,
     TestSystemTablet,
     TestSystemDisplay,
+    TestSystemText,
+    TestSystemApps,
+    TestSystemSharing,
+    TestSystemUncounted,
     TestM10Desktop,
     TestM10,
     RunM10Desktop,
@@ -6151,6 +6216,8 @@ fn parse_command(command: Option<&std::ffi::OsStr>) -> ParsedCommand {
         Some(cmd) if cmd == "kernel-host-tests" => ParsedCommand::KernelHostTests,
         Some(cmd) if cmd == "check-personality-boundary" => ParsedCommand::CheckPersonalityBoundary,
         Some(cmd) if cmd == "check-no-linux" => ParsedCommand::CheckNoLinux,
+        Some(cmd) if cmd == "check-slatefs-deps" => ParsedCommand::CheckSlatefsDeps,
+        Some(cmd) if cmd == "image-report" => ParsedCommand::ImageReport,
         Some(cmd) if cmd == "test-system-boot" || cmd == "system-boot" => {
             ParsedCommand::TestSystemBoot
         }
@@ -6187,6 +6254,18 @@ fn parse_command(command: Option<&std::ffi::OsStr>) -> ParsedCommand {
         }
         Some(cmd) if cmd == "test-system-display" || cmd == "system-display" => {
             ParsedCommand::TestSystemDisplay
+        }
+        Some(cmd) if cmd == "test-system-text" || cmd == "system-text" => {
+            ParsedCommand::TestSystemText
+        }
+        Some(cmd) if cmd == "test-system-apps" || cmd == "system-apps" => {
+            ParsedCommand::TestSystemApps
+        }
+        Some(cmd) if cmd == "test-system-sharing" || cmd == "system-sharing" => {
+            ParsedCommand::TestSystemSharing
+        }
+        Some(cmd) if cmd == "test-system-uncounted" || cmd == "system-uncounted" => {
+            ParsedCommand::TestSystemUncounted
         }
         Some(cmd) if cmd == "m5-disk-create" => ParsedCommand::M5DiskCreate,
         Some(cmd) if cmd == "m5-disk-reset" => ParsedCommand::M5DiskReset,
@@ -6409,6 +6488,75 @@ mod tests {
     use super::*;
     use std::sync::{Mutex, OnceLock};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn soft_crypto_cfgs_are_added_to_rustflags_once() {
+        assert_eq!(
+            with_soft_crypto_cfgs("-D warnings"),
+            "-D warnings --cfg aes_force_soft --cfg chacha20_force_soft --cfg poly1305_force_soft \
+             --cfg polyval_force_soft"
+        );
+        assert_eq!(
+            with_soft_crypto_cfgs(""),
+            "--cfg aes_force_soft --cfg chacha20_force_soft --cfg poly1305_force_soft \
+             --cfg polyval_force_soft"
+        );
+        let full = "-D warnings --cfg aes_force_soft --cfg chacha20_force_soft \
+                    --cfg poly1305_force_soft --cfg polyval_force_soft";
+        assert_eq!(with_soft_crypto_cfgs(full), full);
+        assert_eq!(
+            with_soft_crypto_cfgs("--cfg poly1305_force_soft"),
+            "--cfg poly1305_force_soft --cfg aes_force_soft --cfg chacha20_force_soft \
+             --cfg polyval_force_soft"
+        );
+        // The value CI set before #650: only the missing cfgs are added.
+        assert_eq!(
+            with_soft_crypto_cfgs(
+                "-D warnings --cfg chacha20_force_soft --cfg poly1305_force_soft"
+            ),
+            "-D warnings --cfg chacha20_force_soft --cfg poly1305_force_soft --cfg aes_force_soft \
+             --cfg polyval_force_soft"
+        );
+        // The value CI set before #658: only the missing cfg is added.
+        assert_eq!(
+            with_soft_crypto_cfgs(
+                "-D warnings --cfg aes_force_soft --cfg chacha20_force_soft \
+                 --cfg poly1305_force_soft"
+            ),
+            "-D warnings --cfg aes_force_soft --cfg chacha20_force_soft --cfg poly1305_force_soft \
+             --cfg polyval_force_soft"
+        );
+    }
+
+    /// The same cfgs reach every bare-metal build: the cargo config for plain cargo, the
+    /// workflow's RUSTFLAGS for CI (a RUSTFLAGS variable replaces the config's lists).
+    #[test]
+    fn soft_crypto_cfgs_are_in_the_cargo_config_and_the_workflow() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let config = fs::read_to_string(root.join(".cargo/config.toml")).expect("config");
+        for target in ["x86_64-unknown-uefi", "x86_64-unknown-none"] {
+            let section = config
+                .split(&format!("[target.{target}]"))
+                .nth(1)
+                .unwrap_or_else(|| panic!("no [target.{target}] in .cargo/config.toml"));
+            let rustflags = section.lines().find(|line| line.starts_with("rustflags"));
+            for cfg in SOFT_CRYPTO_CFGS {
+                assert!(
+                    rustflags.is_some_and(|line| line.contains(&format!("\"--cfg\", \"{cfg}\""))),
+                    "{target} rustflags lack --cfg {cfg}"
+                );
+            }
+        }
+        let workflow = fs::read_to_string(root.join(".github/workflows/pr.yml")).expect("pr.yml");
+        let rustflags = workflow
+            .lines()
+            .find(|line| line.trim_start().starts_with("RUSTFLAGS:"))
+            .expect("pr.yml sets RUSTFLAGS");
+        let value = rustflags
+            .split_once(':')
+            .map(|(_, value)| value.trim().trim_matches('"'));
+        assert_eq!(value.map(with_soft_crypto_cfgs).as_deref(), value);
+    }
 
     #[test]
     fn qemu_version_reads_the_emulator_line() {
@@ -6998,6 +7146,30 @@ mod tests {
                 ParsedCommand::TestSystemDisplay
             );
         }
+        for alias in ["test-system-text", "system-text"] {
+            assert_eq!(
+                parse_command(Some(alias.as_ref())),
+                ParsedCommand::TestSystemText
+            );
+        }
+        for alias in ["test-system-apps", "system-apps"] {
+            assert_eq!(
+                parse_command(Some(alias.as_ref())),
+                ParsedCommand::TestSystemApps
+            );
+        }
+        for alias in ["test-system-sharing", "system-sharing"] {
+            assert_eq!(
+                parse_command(Some(alias.as_ref())),
+                ParsedCommand::TestSystemSharing
+            );
+        }
+        for alias in ["test-system-uncounted", "system-uncounted"] {
+            assert_eq!(
+                parse_command(Some(alias.as_ref())),
+                ParsedCommand::TestSystemUncounted
+            );
+        }
         for alias in ["test-net-acceptance", "net-acceptance"] {
             assert_eq!(
                 parse_command(Some(alias.as_ref())),
@@ -7112,6 +7284,14 @@ mod tests {
         assert_eq!(
             parse_command(Some("check-no-linux".as_ref())),
             ParsedCommand::CheckNoLinux
+        );
+        assert_eq!(
+            parse_command(Some("check-slatefs-deps".as_ref())),
+            ParsedCommand::CheckSlatefsDeps
+        );
+        assert_eq!(
+            parse_command(Some("image-report".as_ref())),
+            ParsedCommand::ImageReport
         );
     }
 

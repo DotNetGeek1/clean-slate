@@ -387,3 +387,92 @@ fn resolv_conf_comes_from_the_network_not_the_image() {
         .expect("hostname");
     assert!(!table.is_resolv_conf(hostname).unwrap());
 }
+
+/// #649: a `/tmp` request is its process's own. Two processes on one file each have their own
+/// request in flight: neither's syscall polls or forgets the other's, and a process coming back
+/// to its file finds its own request instead of submitting another, which its one queue slot
+/// would refuse. A process that exits leaves an entry its reclaim made stale, which a later
+/// request reuses. #688: a request with no slot now is busy (its syscall waits on the key
+/// given, then fails with `EAGAIN` after the bound), never `ENOSPC` as before.
+#[test]
+fn a_tmp_request_is_its_processes_own() {
+    use super::object_backend::{grant_linux_tmp_object_capabilities, own_request, Submit};
+    use crate::capability::object::{
+        object_queue_poll, object_request_wait_key, reclaim_object_requests_for_holder,
+        OBJECT_SLOT_FREE_KEY,
+    };
+    use clean_slate_capability::HolderId;
+    use clean_slate_service_fixtures::{OBJECT_OP_READ, OBJECT_OP_WRITE, OBJECT_STATUS_PENDING};
+    super::object_backend::reset_tmp_store_for_host_tests();
+    let file = tmp_file_create(b"/tmp/shared").expect("create");
+    let (a, b, c) = (0x9100, 0x9101, 0x9102);
+    for pid in [a, b, c] {
+        grant_linux_tmp_object_capabilities(pid).expect("grants");
+    }
+    let queued = |submit| match submit {
+        Ok(Submit::Queued(id)) => id,
+        other => panic!("not queued: {other:?}"),
+    };
+    let reading = queued(own_request(a, file, OBJECT_OP_READ, &[]));
+    let writing = queued(own_request(b, file, OBJECT_OP_WRITE, b"b"));
+    assert_ne!(reading, writing);
+    // Neither can poll the other's request, and coming back each finds its own.
+    let mut out = [0u8; OBJECT_MAX_PAYLOAD_BYTES];
+    assert!(object_queue_poll(HolderId(b), reading, &mut out).is_err());
+    assert_eq!(
+        object_queue_poll(HolderId(a), reading, &mut out),
+        Ok(OBJECT_STATUS_PENDING)
+    );
+    let own = |id| Ok(Submit::Queued(id));
+    assert_eq!(own_request(a, file, OBJECT_OP_READ, &[]), own(reading));
+    assert_eq!(own_request(b, file, OBJECT_OP_WRITE, b"b"), own(writing));
+    // Another op on the same file is not the request in flight: busy while that one is, which
+    // stays the process's own, and it waits for that request's completion.
+    assert_eq!(
+        own_request(a, file, OBJECT_OP_WRITE, b"a"),
+        Ok(Submit::Busy(object_request_wait_key(reading)))
+    );
+    assert_eq!(own_request(a, file, OBJECT_OP_READ, &[]), own(reading));
+    // A third process: #665 (the owner's decision of 2026-12-07) leaves the clients two slots,
+    // which `a` and `b` hold, so its request is busy (nothing taken) until `a` exits; then it
+    // is its own too.
+    assert_eq!(
+        own_request(c, file, OBJECT_OP_READ, &[]),
+        Ok(Submit::Busy(OBJECT_SLOT_FREE_KEY))
+    );
+    // `a` exits: its entry is stale, and `c`'s next request after its own reuses one.
+    reclaim_object_requests_for_holder(HolderId(a));
+    let third = queued(own_request(c, file, OBJECT_OP_READ, &[]));
+    assert!(third != reading && third != writing);
+    reclaim_object_requests_for_holder(HolderId(c));
+    let again = queued(own_request(c, file, OBJECT_OP_READ, &[]));
+    assert!(again != third);
+    assert_eq!(own_request(b, file, OBJECT_OP_WRITE, b"b"), own(writing));
+    reclaim_object_requests_for_holder(HolderId(b));
+    reclaim_object_requests_for_holder(HolderId(c));
+}
+
+/// #649: the record of `/tmp` requests in flight, with the queue's say on what it holds.
+#[test]
+fn tmp_requests_keep_one_per_process_and_reuse_stale_entries() {
+    use super::object_backend::TmpRequests;
+    let mut requests = TmpRequests::new();
+    let queued = |id: u64| id < 100;
+    for pid in 1..=4 {
+        assert!(requests.has_room(pid, queued));
+        requests.record(pid, (7, 1), pid * 10, queued);
+    }
+    assert_eq!(requests.of(2), Some(((7, 1), 20)));
+    // Every entry holds a queued request: no room, and a process with one has none either.
+    assert!(!requests.has_room(5, queued));
+    assert!(!requests.has_room(1, |_| false));
+    requests.forget(2);
+    assert_eq!((requests.of(2), requests.of(1)), (None, Some(((7, 1), 10))));
+    requests.record(5, (8, 2), 50, queued);
+    assert_eq!(requests.of(5), Some(((8, 2), 50)));
+    // A request the queue no longer holds frees its entry.
+    let after_exit = |id: u64| id != 30;
+    assert!(requests.has_room(6, after_exit));
+    requests.record(6, (7, 1), 60, after_exit);
+    assert_eq!((requests.of(3), requests.of(6)), (None, Some(((7, 1), 60))));
+}

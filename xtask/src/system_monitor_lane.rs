@@ -30,7 +30,8 @@ use crate::system_desktop::{whole_line, GIVE_UP_LINES, SETTLED_TERMINAL_DESKTOP}
 use crate::system_desktop_faults::Session;
 use crate::system_shell::lines;
 use crate::system_terminal_lane::{
-    check_audit, config, created_origin, launched_pid, Lane, HOOKS_FEATURE, START,
+    check_audit, config, launched_pid, launched_window, wait_boot_windows, Lane, HOOKS_FEATURE,
+    START,
 };
 use crate::{workspace_root, XtaskError};
 
@@ -171,6 +172,14 @@ fn check_gone(segment: &str, monitor: u64, probe: u64) -> Result<(), String> {
     }
 }
 
+/// The window of the monitor `pid`, the first app the lane starts (in `test-system-ledger`
+/// too): the one the compositor names by that pid after its launch, not a boot window that
+/// maps late.
+pub(crate) fn monitor_window(segment: &str, pid: u64) -> Result<Point, String> {
+    launched_window(segment, MONITOR, pid)
+        .ok_or_else(|| format!("no [WIN ] created line of the monitor pid={pid}"))
+}
+
 /// The monitor window's content rectangle at `origin`.
 pub(crate) fn monitor_content(origin: Point) -> Rect {
     let Size { width, height } = clean_slate_monitor::render::WINDOW_SIZE;
@@ -222,12 +231,13 @@ fn run_on(disk: &std::path::Path, fixture_port: u16) -> Result<(), XtaskError> {
         .wait("boot", STEP_TIMEOUT * 3, &mut check_boot)?;
 
     println!("\n[SMN ] step: open the monitor from the rail");
+    wait_boot_windows(&mut lane.session, "SMN ")?;
     let monitor = lane.rail_click(MONITOR_SLOT, "monitor start", &mut check_opened)?;
     // The compositor logs the window once it is mapped, which may be after the ready line.
     let origin = lane
         .session
         .wait("monitor window", STEP_TIMEOUT, &mut |segment| {
-            created_origin(segment).ok_or_else(|| "no [WIN ] created line".to_owned())
+            monitor_window(segment, monitor)
         })?;
     let content = monitor_content(origin);
     println!(
@@ -322,6 +332,26 @@ mod tests {
         assert!(check_opened(&audit).is_err());
         let no_click = opened().replace("rail start=monitor", "rail start=terminal");
         assert!(check_opened(&no_click).is_err());
+    }
+
+    /// #604, #613: the playground's boot window mapping after the monitor's launch is not the
+    /// monitor's; the monitor's is the one the compositor names by its pid.
+    #[test]
+    fn a_boot_window_that_maps_late_is_not_taken_for_the_monitor() {
+        let compositor = |line: &str| format!("[IPC ] console pid=4: [WIN ] {line}\n");
+        let early = format!(
+            "{}{}{}",
+            compositor("created x=121 y=65 windows=1 pid=7"),
+            opened(),
+            compositor("created x=153 y=97 windows=2 pid=13"),
+        );
+        assert!(monitor_window(&early, MON).is_err());
+        let segment = format!(
+            "{early}{}",
+            compositor(&format!("created x=185 y=129 windows=3 pid={MON}"))
+        );
+        assert_eq!(monitor_window(&segment, MON), Ok(Point { x: 185, y: 129 }));
+        assert!(monitor_window(&segment, MON + 1).is_err());
     }
 
     #[test]

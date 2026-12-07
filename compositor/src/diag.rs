@@ -64,7 +64,8 @@ pub fn output_line(width: u32, height: u32) -> ConsoleLine {
 /// `[COMP] exit reason=<reason>`.
 /// One file picker line (#458): `[COMP] picker began requester=2 picker=9 mode=open`, then
 /// `[COMP] picker ended requester=2 outcome=picked` (or `refused` for an answer given at
-/// once). Never a file's name.
+/// once). #572: `[COMP] picker serial-refused requester=2` and `[COMP] picker stale-done
+/// picker=9` for requests refused for their serial. Never a file's name.
 pub fn picker_line(line: &crate::compositor::picker::PickerLog) -> ConsoleLine {
     use crate::compositor::picker::PickerLog;
     use clean_slate_graphics::protocol::picker::{PickMode, PickOutcome};
@@ -102,7 +103,22 @@ pub fn picker_line(line: &crate::compositor::picker::PickerLog) -> ConsoleLine {
             "[COMP] picker ended requester={requester} outcome={}",
             outcome(o)
         )),
+        PickerLog::SerialRefused { requester } => ConsoleLine::format(format_args!(
+            "[COMP] picker serial-refused requester={requester}"
+        )),
+        PickerLog::StaleDone { picker } => {
+            ConsoleLine::format(format_args!("[COMP] picker stale-done picker={picker}"))
+        }
     }
+}
+
+/// `[WIN ] created x=1 y=2 windows=1 pid=3`: a window appeared at `origin`, the `windows` count
+/// includes it, and `pid` is the kernel-stamped pid of its client (the lanes tell apps apart by it).
+fn created_line(origin: Point, count: usize, pid: u64) -> ConsoleLine {
+    ConsoleLine::format(format_args!(
+        "[WIN ] created x={} y={} windows={count} pid={pid}",
+        origin.x, origin.y
+    ))
 }
 
 pub fn exit_line(reason: &str) -> ConsoleLine {
@@ -241,6 +257,11 @@ impl DiagTracker {
                     }
                 }
                 None => {
+                    // Like the window list (`publish_window_list`), a window whose client has
+                    // no identity is left out: it is reported once a pid can be named for it.
+                    let Some(pid) = compositor.client_pid(key) else {
+                        continue;
+                    };
                     if let Some(slot) = self.windows.iter_mut().find(|s| s.is_none()) {
                         *slot = Some(Reported {
                             key,
@@ -249,10 +270,7 @@ impl DiagTracker {
                         });
                     }
                     let count = wm.mapped.iter().flatten().count();
-                    emit(ConsoleLine::format(format_args!(
-                        "[WIN ] created x={} y={} windows={count}",
-                        origin.x, origin.y
-                    )));
+                    emit(created_line(origin, count, pid));
                 }
             }
         }
@@ -280,7 +298,35 @@ impl DiagTracker {
 
 #[cfg(test)]
 mod tests {
-    use super::is_per_input_line;
+    use clean_slate_graphics::geometry::Point;
+    use clean_slate_graphics::limits::MAX_WINDOWS;
+    use clean_slate_native_abi::desktop::CONSOLE_LINE_BYTES;
+
+    use super::{created_line, is_per_input_line};
+
+    #[test]
+    fn created_line_names_the_owner_pid() {
+        let line = created_line(Point { x: 153, y: 97 }, 2, 7);
+        assert_eq!(line.as_str(), "[WIN ] created x=153 y=97 windows=2 pid=7");
+    }
+
+    #[test]
+    fn created_line_is_uncut_at_the_largest_values() {
+        // Placement keeps a window's origin within the output, which is at most
+        // `MAX_SURFACE_EXTENT` (4096) wide, and a move may leave it up to a frame's width off the
+        // left edge, so `x` is down to -4096 and `y` up to 4096; `MAX_WINDOWS` windows; and the
+        // pid is `u32::MAX`, far above any pid the kernel's process table hands out.
+        let line = created_line(
+            Point { x: -4096, y: 4096 },
+            MAX_WINDOWS,
+            u64::from(u32::MAX),
+        );
+        assert_eq!(
+            line.as_str(),
+            "[WIN ] created x=-4096 y=4096 windows=16 pid=4294967295"
+        );
+        assert!(line.as_bytes().len() < CONSOLE_LINE_BYTES);
+    }
 
     #[test]
     fn only_pointer_and_focus_lines_are_per_input() {
@@ -295,7 +341,7 @@ mod tests {
         let lifecycle = [
             "[COMP] started output=1280x800 tier=Q1",
             "[COMP] exit reason=service-error",
-            "[WIN ] created x=1 y=2 windows=1",
+            "[WIN ] created x=1 y=2 windows=1 pid=3",
             "[WIN ] closed windows=0",
             "[WIN ] minimized x=1 y=2",
             "[WIN ] restored x=1 y=2",

@@ -12,6 +12,7 @@ clean-slate-playground = { path = "../playground" }
 clean-slate-terminal = { path = "../terminal" }
 clean-slate-monitor = { path = "../monitor" }
 clean-slate-documents = { path = "../documents" }
+clean-slate-settings = { path = "../settings" }
 clean-slate-desktop-shell = { path = "../desktop-shell" }
 clean-slate-raster = { path = "../raster" }
 clean-slate-ui = { path = "../ui" }
@@ -29,6 +30,8 @@ clean-slate-sdk-build = { path = "../sdk-build" }
 clean-slate-service-fixtures = { path = "../service-fixtures" }
 # The hostile fixture program's attempts and line format, which the isolation lane reads (#478).
 clean-slate-hostile = { path = "../hostile" }
+# The sample installed app's lines, which test-system-apps reads (#449).
+clean-slate-programs = { path = "../programs" }
 rcgen = { version = "=0.13.2", default-features = false, features = ["pem", "crypto", "ring"] }
 rustls = { version = "=0.23.26", default-features = false, features = ["ring", "std", "tls12"] }
 time = { version = "=0.3.39", default-features = false, features = ["formatting", "parsing", "macros"] }

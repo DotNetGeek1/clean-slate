@@ -11,10 +11,17 @@
 //! #446: then the installed-package host tests (the apps folder's install record (copied from #447), the
 //! kernel's package checks with their fault injection) and one boot of the
 //! `m10-spawn-package-self-test` kernel on a data disk this lane writes ([`write_apps_disk`]):
-//! a store whose apps folder holds four packages of `hello` under names the program table
+//! a store whose apps folder holds five packages of `hello` under names the program table
 //! does not have. The probe starts the good one, which prints its line and exits 0; the one
 //! asking for a grant its install record does not allow is refused and audited; the corrupt
-//! and the truncated ones are refused, and the kernel does not fault.
+//! and the truncated ones are refused, and the kernel does not fault. #563: `hellopkg`'s
+//! record is version 2, approving exactly the memory its manifest asks for; `mempkg`'s
+//! approves one stack page fewer than its manifest asks for, and it is refused and audited;
+//! the other records are version 1 (from before approved memory) and still start or are
+//! refused as before. #578: the probe then asks for the same starts queued (START_QUEUED,
+//! stepped with LOAD_RESULT each time the kernel sets its work-set bit): `hellopkg` and the
+//! table's `hello` start, and each refused start is refused with the same status and leaves the
+//! same audit record as its blocking start, which the kernel counts (two of each).
 
 use std::fs;
 use std::time::Duration;
@@ -22,12 +29,14 @@ use std::time::Duration;
 use clean_slate_block::fake::FakeBlockDevice;
 use clean_slate_block::{BlockDeviceId, BlockGeometry};
 use clean_slate_native_abi::apps::{
-    package_file_name, record_file_name, InstallRecord, APPS_DIRECTORY_ID, INSTALL_RECORD_BYTES,
+    package_file_name, record_file_name, ApprovedMemory, InstallRecord, APPS_DIRECTORY_ID,
+    INSTALL_RECORD_BYTES,
 };
 use clean_slate_package::{GrantId, HASH_OFFSET, HEADER_SIZE};
 use clean_slate_service_fixtures::spawn_probe::{
-    PACKAGE_CORRUPT, PACKAGE_CORRUPT_PROGRAM, PACKAGE_HELLO, PACKAGE_HELLO_PROGRAM,
-    PACKAGE_TRUNCATED, PACKAGE_TRUNCATED_PROGRAM, PACKAGE_UNDECLARED, PACKAGE_UNDECLARED_PROGRAM,
+    PACKAGE_CORRUPT, PACKAGE_CORRUPT_PROGRAM, PACKAGE_HELLO, PACKAGE_HELLO_PROGRAM, PACKAGE_MEMORY,
+    PACKAGE_MEMORY_PROGRAM, PACKAGE_TRUNCATED, PACKAGE_TRUNCATED_PROGRAM, PACKAGE_UNDECLARED,
+    PACKAGE_UNDECLARED_PROGRAM,
 };
 use clean_slate_store::service::{
     ensure_folder_directories, object_name, resolve_folder_directory,
@@ -64,8 +73,10 @@ pub(crate) const MARKERS: [&str; 15] = [
     "[M10.spawn] PASS pid=",
 ];
 
-/// #446: the package boot, in order.
-pub(crate) const PACKAGE_MARKERS: [&str; 16] = [
+/// #446: the package boot, in order. #578: then the same starts queued (START_QUEUED, stepped
+/// on its work-set bit): both programs start, and each refusal leaves the record its blocking
+/// start left.
+pub(crate) const PACKAGE_MARKERS: [&str; 27] = [
     // The storage service (`STORAGE_SERVICE_ID`, 0x5100).
     "[M10.spawn] service 20736 started pid=",
     "[M10.spawn] probe started pid=",
@@ -82,6 +93,17 @@ pub(crate) const PACKAGE_MARKERS: [&str; 16] = [
     "[M10.spawn] damaged package audited actor=",
     "package=truncpkg reason=package-truncated",
     "[M10.spawn] damaged package audited actor=",
+    "package=mempkg reason=memory-not-approved",
+    "[M10.spawn] memory refusal audited actor=",
+    "[SPWN] start package=hellopkg program=32768 pid=",
+    "[SPWN] start program=hello pid=",
+    "[M10.spawn] step package-queued-start",
+    "[M10.spawn] queued refusal audited as blocking case=0 records=2",
+    "[M10.spawn] queued refusal audited as blocking case=32769 records=2",
+    "[M10.spawn] queued refusal audited as blocking case=32770 records=2",
+    "[M10.spawn] queued refusal audited as blocking case=32771 records=2",
+    "[M10.spawn] queued refusal audited as blocking case=32772 records=2",
+    "[M10.spawn] step package-queued-refused",
     "[M10.spawn] PASS packages pid=",
 ];
 
@@ -133,6 +155,8 @@ struct Installed {
     package: Vec<u8>,
     recorded_hash: [u8; 32],
     recorded_len: usize,
+    /// #563: the memory a version 2 record approves; `None` writes a version 1 record.
+    memory: Option<ApprovedMemory>,
 }
 
 fn bits(grants: &[GrantId]) -> u64 {
@@ -162,10 +186,24 @@ fn installed(name: &'static str, program: u16, package: Vec<u8>, allowed: u64) -
         recorded_hash: hash_of(&package),
         recorded_len: package.len(),
         package,
+        memory: None,
     }
 }
 
-/// The four apps of the package boot. Each is `hello` (`programs/`), packaged under a name the
+/// The memory `package`'s manifest asks for, as a version 2 record approves it (#563).
+fn asked_memory(package: &[u8]) -> Result<ApprovedMemory, XtaskError> {
+    let parsed = clean_slate_package::Package::parse(package)
+        .map_err(|error| XtaskError::Validation(format!("package: {error:?}")))?;
+    let pages = |pages: u32| {
+        u16::try_from(pages).map_err(|_| XtaskError::Validation("package memory".to_owned()))
+    };
+    Ok(ApprovedMemory {
+        heap_pages: pages(parsed.heap_pages())?,
+        stack_pages: pages(parsed.stack_pages())?,
+    })
+}
+
+/// The five apps of the package boot. Each is `hello` (`programs/`), packaged under a name the
 /// program table does not have; the store, not the kernel image, is where the probe's
 /// `hellopkg` comes from.
 fn apps() -> Result<Vec<Installed>, XtaskError> {
@@ -193,8 +231,27 @@ fn apps() -> Result<Vec<Installed>, XtaskError> {
     );
     truncated.package.truncate(truncated.package.len() - 100);
     truncated.recorded_len = truncated.package.len();
+    // #563: the good package's record approves exactly what its manifest asks for.
+    let mut good = installed(PACKAGE_HELLO, PACKAGE_HELLO_PROGRAM, hello, console);
+    good.memory = Some(asked_memory(&good.package)?);
+    // One stack page fewer approved than its manifest asks for.
+    let mut memory = installed(
+        PACKAGE_MEMORY,
+        PACKAGE_MEMORY_PROGRAM,
+        hello_package_named(PACKAGE_MEMORY, &[GrantId::Console])?,
+        console,
+    );
+    let asked = asked_memory(&memory.package)?;
+    let stack_pages = asked
+        .stack_pages
+        .checked_sub(1)
+        .ok_or_else(|| XtaskError::Validation("hello asks for no stack".to_owned()))?;
+    memory.memory = Some(ApprovedMemory {
+        stack_pages,
+        ..asked
+    });
     Ok(vec![
-        installed(PACKAGE_HELLO, PACKAGE_HELLO_PROGRAM, hello, console),
+        good,
         installed(
             PACKAGE_UNDECLARED,
             PACKAGE_UNDECLARED_PROGRAM,
@@ -203,6 +260,7 @@ fn apps() -> Result<Vec<Installed>, XtaskError> {
         ),
         corrupt,
         truncated,
+        memory,
     ])
 }
 
@@ -219,6 +277,10 @@ fn record_bytes(app: &Installed) -> Result<[u8; INSTALL_RECORD_BYTES], XtaskErro
         len,
         app.recorded_hash,
     )
+    .and_then(|record| match app.memory {
+        Some(memory) => record.with_memory(memory),
+        None => Ok(record),
+    })
     .map_err(|error| XtaskError::Validation(format!("{}: record: {error:?}", app.name)))?;
     Ok(record.encode())
 }
@@ -286,6 +348,7 @@ mod tests {
             package: vec![1, 2, 3],
             recorded_hash: [9; 32],
             recorded_len: 3,
+            memory: None,
         };
         let record = InstallRecord::decode(&record_bytes(&app).unwrap()).unwrap();
         assert_eq!(record.name(), b"hellopkg");

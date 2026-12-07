@@ -12,8 +12,9 @@
 //! running          -> input goes to the app; a change repaints a released buffer
 //! ClipboardRequest -> ClipboardOffer{selection or 0} + ClipboardOfferData chunks (#460)
 //! ClipboardPaste   -> ClipboardData chunks reassembled, then pasted at the cursor
-//! Open other, Save copy -> PickerOpen{open|save} (#460)
-//! PickerResult     -> the picked file opened, or the buffer written to it
+//! Open other, Save copy -> PickerOpen{serial, open|save} (#460, #572)
+//! PickerResult     -> for the serial waited on: the picked file opened, or the buffer
+//!                     written to it; for any other: dropped, its file released
 //! CloseRequested   -> the app may ask about unsaved changes first; then
 //!                     DestroyWindow, DestroySurface, UnregisterBuffer x2 -> exit
 //! ```
@@ -349,7 +350,7 @@ impl Session {
                     self.app.pick_refused(store);
                 }
             }
-            Event::PickerResult { outcome } => self.app.picked(&outcome, store),
+            Event::PickerResult { serial, outcome } => self.app.picked(serial, &outcome, store),
             Event::ClipboardRequest { serial, kind } => {
                 if let Outcome::Exit(reason) = self.offer(host, serial, kind) {
                     return Outcome::Exit(reason);
@@ -362,8 +363,10 @@ impl Session {
             }
             _ => self.app.event(event, store),
         }
-        if let Some(mode) = self.app.take_pick_request() {
-            if let Outcome::Exit(reason) = self.send(host, &Request::PickerOpen { mode }, None) {
+        if let Some((mode, serial)) = self.app.take_pick_request() {
+            if let Outcome::Exit(reason) =
+                self.send(host, &Request::PickerOpen { serial, mode }, None)
+            {
                 return Outcome::Exit(reason);
             }
         }

@@ -5,20 +5,34 @@
 //!   a windowed app.
 //! - `cs build` builds it with the shared recipe from `sdk-build` and reports the image against
 //!   the native ABI's limits ([`app`]).
-//! - `cs doctor` checks the toolchain the build needs ([`doctor`]).
+//! - `cs run` (#454) builds a console app, packages it, boots the default image under QEMU with
+//!   the package on the guest's disk, installs and starts it from the serial console's shell,
+//!   and prints its console lines ([`run`]).
+//! - `cs doctor` checks the toolchain the build needs, and what `cs run` boots with
+//!   ([`doctor`]).
 //!
 //! `main.rs` only reads the process arguments and environment and prints.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 pub mod app;
+pub mod disk;
 pub mod doctor;
+pub mod guest;
+pub mod input;
+pub mod interrupt;
 pub mod manifest;
+pub mod orphan;
+pub mod package;
+pub mod run;
 pub mod sdk;
 pub mod template;
 pub mod toml;
+pub mod transcript;
 
+use run::{RunOptions, BOOT_TIMEOUT};
 use sdk::{check_sdk, resolve_sdk, toolchain_channel, BUILT_IN_TOOLCHAIN};
 use template::{NewApp, Sdk};
 
@@ -34,8 +48,19 @@ commands:
   build [--path <dir>] [--debug]
       Build the app in <dir> (default: the current directory) and write its image next to
       the ELF. --debug builds without --release.
+  run [--path <dir>] [--debug] [--allow <GRANT,...|none>] [--image <file>] [--sdk <path>]
+      [--boot-timeout <secs>] [--timeout <secs>] [--stdin]
+      Build a console app, boot the default image under QEMU with the app's package on the
+      guest's disk, install it with the grants allowed (asked on a terminal, else --allow),
+      start it, and print its console lines until it exits; exit with its exit code (125
+      when cs run fails, 130 after Ctrl-C). The image is --image, else CLEAN_SLATE_IMAGE,
+      else what `cargo xtask build` wrote in the SDK checkout (--sdk, else CLEAN_SLATE_SDK,
+      else the checkout cs was built from). --timeout stops an app still running after it.
+      --stdin reads cs's input to its end first and types it into the guest's serial console
+      once the app has started, then ends it (at most 1024 bytes of printable ASCII lines).
   doctor [--sdk <path>]
-      Check rustup, cargo, the SDK, its toolchain, rust-src and rust-lld.
+      Check rustup, cargo, the SDK, its toolchain, rust-src and rust-lld, and QEMU, OVMF and
+      the system image for cs run.
   help
       Print this text.
 ";
@@ -53,6 +78,7 @@ pub enum Command {
         path: Option<PathBuf>,
         debug: bool,
     },
+    Run(RunOptions),
     Doctor {
         sdk: Option<PathBuf>,
     },
@@ -128,6 +154,60 @@ where
                 }
             }
             Ok(Command::Build { path, debug })
+        }
+        "run" => {
+            let mut options = RunOptions {
+                path: None,
+                debug: false,
+                allow: None,
+                image: None,
+                sdk: None,
+                boot_timeout: BOOT_TIMEOUT,
+                timeout: None,
+                stdin: false,
+            };
+            let mut boot_timeout = None;
+            let secs = |flag: &str, rest: &mut std::vec::IntoIter<String>| {
+                let text = value(flag, rest)?;
+                match text.parse::<u64>() {
+                    Ok(secs) if secs > 0 => Ok(Duration::from_secs(secs)),
+                    _ => Err(format!(
+                        "{flag} takes a whole number of seconds, not {text}"
+                    )),
+                }
+            };
+            while let Some(arg) = rest.next() {
+                match arg.as_str() {
+                    "--path" if options.path.is_none() => {
+                        options.path = Some(PathBuf::from(value("--path", &mut rest)?))
+                    }
+                    "--allow" if options.allow.is_none() => {
+                        options.allow = Some(value("--allow", &mut rest)?)
+                    }
+                    "--image" if options.image.is_none() => {
+                        options.image = Some(PathBuf::from(value("--image", &mut rest)?))
+                    }
+                    "--sdk" if options.sdk.is_none() => {
+                        options.sdk = Some(PathBuf::from(value("--sdk", &mut rest)?))
+                    }
+                    "--boot-timeout" if boot_timeout.is_none() => {
+                        boot_timeout = Some(secs("--boot-timeout", &mut rest)?)
+                    }
+                    "--timeout" if options.timeout.is_none() => {
+                        options.timeout = Some(secs("--timeout", &mut rest)?)
+                    }
+                    "--path" | "--allow" | "--image" | "--sdk" | "--boot-timeout" | "--timeout" => {
+                        return Err(format!("{arg} given twice"))
+                    }
+                    "--debug" => options.debug = true,
+                    "--stdin" => options.stdin = true,
+                    _ => return Err(format!("cs run: unexpected argument {arg}")),
+                }
+            }
+            if let Some(timeout) = boot_timeout {
+                options.boot_timeout = timeout;
+            }
+            Ok(Command::Run(options))
         }
         "doctor" => {
             let mut sdk = None;
@@ -279,6 +359,46 @@ mod tests {
             })
         );
         assert_eq!(parse_args(["doctor"]), Ok(Command::Doctor { sdk: None }));
+        let plain = RunOptions {
+            path: None,
+            debug: false,
+            allow: None,
+            image: None,
+            sdk: None,
+            boot_timeout: BOOT_TIMEOUT,
+            timeout: None,
+            stdin: false,
+        };
+        assert_eq!(parse_args(["run"]), Ok(Command::Run(plain.clone())));
+        assert_eq!(
+            parse_args([
+                "run",
+                "--path",
+                "app",
+                "--debug",
+                "--allow",
+                "Console,Spawn",
+                "--image",
+                "k.efi",
+                "--sdk",
+                "s",
+                "--boot-timeout",
+                "300",
+                "--timeout",
+                "20",
+                "--stdin",
+            ]),
+            Ok(Command::Run(RunOptions {
+                path: Some("app".into()),
+                debug: true,
+                allow: Some("Console,Spawn".into()),
+                image: Some("k.efi".into()),
+                sdk: Some("s".into()),
+                boot_timeout: Duration::from_secs(300),
+                timeout: Some(Duration::from_secs(20)),
+                stdin: true,
+            }))
+        );
         assert_eq!(parse_args(["--help"]), Ok(Command::Help));
         assert_eq!(parse_args(["help"]), Ok(Command::Help));
     }
@@ -287,7 +407,26 @@ mod tests {
     fn bad_arguments() {
         let none: [&str; 0] = [];
         assert_eq!(parse_args(none), Err("no command given".into()));
-        assert_eq!(parse_args(["run"]), Err("unknown command `run`".into()));
+        assert_eq!(
+            parse_args(["deploy"]),
+            Err("unknown command `deploy`".into())
+        );
+        assert_eq!(
+            parse_args(["run", "--timeout", "0"]),
+            Err("--timeout takes a whole number of seconds, not 0".into())
+        );
+        assert_eq!(
+            parse_args(["run", "--allow", "none", "--allow", "Console"]),
+            Err("--allow given twice".into())
+        );
+        assert_eq!(
+            parse_args(["run", "--allow"]),
+            Err("--allow needs a value".into())
+        );
+        assert_eq!(
+            parse_args(["run", "--release"]),
+            Err("cs run: unexpected argument --release".into())
+        );
         assert_eq!(parse_args(["new"]), Err("cs new: missing <name>".into()));
         assert_eq!(
             parse_args(["new", "a", "b"]),

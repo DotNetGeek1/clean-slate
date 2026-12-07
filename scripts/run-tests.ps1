@@ -51,15 +51,22 @@
       system-native-shell / test-system-native-shell
       system-tablet / test-system-tablet
       system-display / test-system-display
+      system-text / test-system-text
+      system-apps / test-system-apps
+      system-sharing / test-system-sharing
+      system-uncounted / test-system-uncounted
       net-acceptance / test-net-acceptance
 
 .PARAMETER Exhaustive
     Run every known test (milestone gates plus each individual constituent
     that no selected aggregate already runs) instead of the default suite. Ignored when explicit test
-    names are given.
+    names are given. A selected test the registry marks UnsupportedOn this host is reported as
+    SKIP with its reason and not run, whether selected by -Exhaustive or by name; skipped tests
+    are not counted as passed, and the exit code is 0 only when every test that ran passed.
 
 .PARAMETER List
-    Print the available tests and exit.
+    Print the available tests, the default and -Exhaustive selections and the tests this host
+    skips, and exit.
 
 .PARAMETER OvmfCode
     Override the OVMF code firmware path.
@@ -120,6 +127,9 @@ $DefaultOvmfVars = "C:\Program Files\qemu\share\edk2-i386-vars.fd"
 #   Aggregate   - runs in the default suite; orchestrates the Constituent entries.
 #   Constituent - debugging workflow for one boundary; only runs when named
 #                 explicitly or with -Exhaustive.
+# UnsupportedOn maps a host (see Get-HostPlatform) to the reason the entry cannot run there.
+# Selection ignores it; the run loop reports such an entry as SKIP with the reason and does
+# not start it, so a skipped entry is never counted as passed.
 $AllTests = [ordered]@{
     "test-m1"               = @{ Aliases = @("m1"); Description = "M1 memory acceptance"; Role = "Milestone" }
     "test-m2"               = @{ Aliases = @("m2"); Description = "M2 interrupt/timer/scheduler acceptance"; Role = "Milestone" }
@@ -209,11 +219,37 @@ $AllTests = [ordered]@{
     "test-system-native-shell"  = @{ Aliases = @("system-native-shell"); Description = "#388 system-test-hooks build with fw_cfg opt/clean-slate/desktop=q1 (the default desktop, native shell rows since #392) on a VirtIO-GPU, COM1 and QMP: init settles with ten rows and the native shell in the terminal shell row holding a console session record, a closed-loop click focuses the terminal, typed echo hello-`$`$ must come back from the native shell with its pid, Ctrl-D on an empty line ends the shell, init starts a new one while the terminal keeps its pid, and the new shell answers echo hello-`$`$ with its own pid"; Role = "Constituent" }
     "test-system-tablet"        = @{ Aliases = @("system-tablet"); Description = "#313 system-test-hooks build with fw_cfg opt/clean-slate/desktop=q1-bare on a VirtIO-GPU plus a virtio keyboard and tablet: the kernel gives both input slots to virtio, single absolute tablet moves must settle exactly on their targets with each click hitting the expected window at that position, a virtio key reaches the app, and the tablet corners map to the output edges"; Role = "Constituent" }
     "test-system-display"       = @{ Aliases = @("system-display"); Description = "#314 system-test-hooks build with fw_cfg opt/clean-slate/display=1024x768 and a virtio tablet, booted twice: on the -vga std framebuffer (q0-bare) the compositor starts at 1024x768 with the window where the cascade puts it, and a screendump matches the host render at that size; on a VirtIO-GPU (q1-bare) the compositor switches to the configured 1024x768 and a screendump matches, then the kernel hook byte Ctrl-V sets the device's smallest mode (640x480) behind the compositor's back, the compositor reports the output changed, the window's whole frame must be inside the smaller output, and a screendump matches the host render at 640x480"; Role = "Constituent" }
+    "test-system-text"          = @{ Aliases = @("system-text"); Description = "#474 system-test-hooks build with fw_cfg opt/clean-slate/desktop=q1 (the default desktop) on a VirtIO-GPU, COM1 and QMP, one QEMU session on a lane-owned disk restarted once from the rail: Settings' boot instance finds no record; a click on the rail's Settings slot starts Settings, which must pass its launch audit (console, graphics with the settings right, its state directory, no network) and open on the keyboard page with US; a click on German must send and save the layout; in Documents the physical keys Y Z ; ' [ - = e and Enter must save the German line (z, y, umlauts, sharp s, and e acute through the acute dead key) and the serial shell's cat and wc must print it and count its UTF-8 bytes; after Restart Settings' boot instance must apply kb=de, the same keys typed into the reopened Untitled must type German again (cat prints the line twice), and a screendump of the Documents window must match the host render at probe points where the German and US text differ; transcripts and screendumps under target/xtask-artifacts/system-text; prints [STX ] test-system-text PASS"; Role = "Constituent" }
+    "test-system-apps"          = @{ Aliases = @("system-apps"); Description = "#449 system-test-hooks build with fw_cfg opt/clean-slate/desktop=q1 (the default desktop) on a VirtIO-GPU, COM1 and QMP, one QEMU session on a lane-owned disk restarted once from the rail, with two packages of the greeter sample app (in no program table, not in the kernel image) put in home on the host: the serial shell installs greeter with the console allowed and the audit service must print the kernel's install record; a click on its rail slot must start it under the desktop shell with the console alone, it greets, is refused the network and exits 0, and ledger must name it desktop-shell > greeter; after Restart app list still shows it and a click starts it again; netcheck, installed with the network client denied, must be refused by the kernel (grant-not-allowed, audited grant-not-held); app remove greeter must print the removal record and leave it out of app list and the rail; transcript under target/xtask-artifacts/system-apps; prints [SAP ] test-system-apps PASS"; Role = "Constituent" }
+    "test-system-sharing"       = @{ Aliases = @("system-sharing"); Description = "#461 the default image (no kernel features) with fw_cfg opt/clean-slate/desktop=q1 (the default desktop), a virtio tablet and keyboard, one QEMU session on a lane-owned disk: the serial shell writes a-outside.txt and b-sibling.txt in home; Documents, started from the rail, must pass its launch audit (two directory records, no network) and list no file; Ctrl+N, the line ``echo pasted-`$`$``, Ctrl+S, Ctrl+A and Ctrl+C copy 15 bytes; a rail click focuses the terminal, Ctrl+V must give [COMP] paste source=Documents destination=terminal bytes=15 and [TERM] paste bytes=15 dropped=0, and Enter must make the terminal's shell answer pasted-<its pid>; in Documents Ctrl+O must open the file picker row's instance in open mode, and after the 500 ms arming delay Down, Down, Enter pick a-outside.txt, which Documents must open with its 18 bytes and show as the host renders it at probe points in the editor; ledger 0x5303 pastes must list one paste of 15 bytes from 0x5305 and ledger 0x5305 and 0x5401 pastes none; ledger 0x5305 files must list a-outside.txt read only and Documents/Untitled, and no (home) row or other file of home's, while ledger 0x5306 files lists (home); any [ADT ] lost line fails; Documents' manifest row must hold the Documents folder and no home grant; transcript and screendump under target/xtask-artifacts/system-sharing; prints [SHR ] test-system-sharing PASS"; Role = "Constituent" }
+    "test-system-uncounted"     = @{ Aliases = @("system-uncounted"); Description = "#656 the default image (no kernel features, no desktop) on a lane-owned blank disk with the network fixture peer: the native serial shell creates 140 one-byte files in home, writing each twice in one line (echo>f;echo>f) and then reading each twice in one line (cat f f), so the storage service's 256-entry access ledger fills with entries that each hold an unreported repeat and must give one up; the audit service must print [ADT ] #S <storage pid> uncounted-files n=N app=? with N >= 1 (none before the fill) and ledger in the shell must print (+N file accesses uncounted, app unknown) with N >= 1; any shell error fails; prints the fill's time; transcript under target/xtask-artifacts/system-uncounted; prints [UNC ] test-system-uncounted PASS (alias: system-uncounted)"; Role = "Constituent" }
     "test-system-shell"         = @{ Aliases = @("system-shell"); Description = "#218 S5 default image to its serial-console shell, the native shell since #392, over a private loopback socket: typed commands checked by output only execution produces, then exit and Ctrl-D each relaunch the shell one generation on"; Role = "Constituent" }
     "test-system"               = @{ Aliases = @("system"); Description = "#218 S7b system-test-hooks build (the default image plus COM1 fault hooks: Ctrl-\ network, Ctrl-] compositor, Ctrl-^ desktop shell, Ctrl-_ app), plus two short boots with fw_cfg opt/clean-slate/desktop=q1 (one with a VirtIO-GPU, where the compositor, desktop shell and app rows launch, hold exactly their grants and report ready with their bindings and a presented frame, then the compositor, desktop shell and app are each faulted over COM1 and must come back in dependency order, clients exiting compositor-gone, the old port generation refused as stale and resources matching the baseline after each, with no pointer or keyboard input; one with no display, which boots base), then the native shell boot (#405): nsh resolve and fetch reach the fixture, a fetch blocked in its read fails, saying the network service went away, when that service faults, init restarts network once, the shell's client capability is re-issued for generation 2 and resolve and fetch work again from the same shell, the audit and console services fault and restart under it, and a fetch to port 0 is refused and audited under the shell; then a short BusyBox boot (fw_cfg opt/clean-slate/shell=busybox, the Linux socket checks): a wget blocked in a TCP read wakes with ECONNRESET when its socket is lost, wget works again through generation 2, and the refused wget is audited under its forked child; each HTTP request received and answered by the fixture"; Role = "Constituent" }
     "test-system-desktop"       = @{ Aliases = @("system-desktop"); Description = "#218 S6e system-test-hooks build with fw_cfg opt/clean-slate/desktop=q1 on a VirtIO-GPU, COM1 and QMP: the seven-row boot, the serial shell, the M10 click/key/drag/close script driven closed-loop on the compositor's pointer and button lines, app close and fault, desktop shell fault and compositor fault each restarted by init with input working after, then whole-transcript counts and screendump checks (constituent)"; Role = "Constituent"; CoveredBy = "test-m10" }
-    "test-net-acceptance"       = @{ Aliases = @("net-acceptance"); Description = "#355 #221 acceptance: the M7.8 converged lane on QEMU slirp (restrict=on, DHCP) with a lane-generated CA as the only trust anchor; DNS over TCP and two HTTPS fetches through loopback guestfwd, no M7 test CA in the image, no network::fixture in the net service"; Role = "Constituent" }
+    "test-net-acceptance"       = @{ Aliases = @("net-acceptance"); Description = "#355 #221 acceptance: the M7.8 converged lane on QEMU slirp (restrict=on, DHCP) with a lane-generated CA as the only trust anchor; DNS over TCP and two HTTPS fetches through loopback guestfwd, no M7 test CA in the image, no network::fixture in the net service"; Role = "Constituent"; UnsupportedOn = @{ Windows = "QEMU for Windows cannot start the relay the lane's slirp guestfwd cmd: rules run: it prints Slirp: fork_exec: Failed to execute helper program (No such file or directory), and the QEMU install has no GLib gspawn-win64-helper.exe; the guest then fails with [FAIL] m7 client echo failed. The lane runs on Linux and in CI" } }
 }
+
+function Get-HostPlatform {
+    if ([System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT) {
+        return "Windows"
+    }
+    if ([System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform([System.Runtime.InteropServices.OSPlatform]::OSX)) {
+        return "macOS"
+    }
+    return "Linux"
+}
+
+# Why this host cannot run the entry, or $null when it can.
+function Get-UnsupportedReason {
+    param([string]$Name)
+    $entry = $AllTests[$Name]
+    if ($entry.ContainsKey("UnsupportedOn") -and $entry.UnsupportedOn.ContainsKey($HostPlatform)) {
+        return $entry.UnsupportedOn[$HostPlatform]
+    }
+    return $null
+}
+
+$HostPlatform = Get-HostPlatform
 
 function Get-DefaultSuite {
     return @($AllTests.Keys | Where-Object { $AllTests[$_].Role -ne "Constituent" })
@@ -254,10 +290,18 @@ function Show-TestList {
         if ($aggregate) {
             Write-Host ("  {0,-24} {1} run by: {2}" -f "", "", $aggregate)
         }
+        if ($entry.ContainsKey("UnsupportedOn")) {
+            foreach ($platform in $entry.UnsupportedOn.Keys) {
+                Write-Host ("  {0,-24} {1} skipped on {2}: {3}" -f "", "", $platform, $entry.UnsupportedOn[$platform])
+            }
+        }
     }
     Write-Host ""
     Write-Host "Default suite:  $((Get-DefaultSuite) -join ', ')"
     Write-Host "-Exhaustive:    $((Get-ExhaustiveSuite) -join ', ')"
+    $skipped = @($AllTests.Keys | Where-Object { Get-UnsupportedReason $_ })
+    $skippedText = if ($skipped.Count -gt 0) { $skipped -join ', ' } else { "none" }
+    Write-Host "Skipped on this host ($HostPlatform), reported as SKIP and not run: $skippedText"
     Write-Host "Constituents are per-boundary debugging workflows behind aggregate milestone commands and standalone acceptance lanes."
 }
 
@@ -438,6 +482,19 @@ try {
 
     foreach ($name in $selected) {
         Write-Host ("======== {0} ========" -f $name) -ForegroundColor Cyan
+        $unsupported = Get-UnsupportedReason $name
+        if ($unsupported) {
+            $results.Add([pscustomobject]@{
+                    Name     = $name
+                    Status   = "SKIP"
+                    ExitCode = $null
+                    Duration = [TimeSpan]::Zero
+                    Errors   = @("not run on $HostPlatform`: $unsupported")
+                })
+            Write-Host ("SKIP  {0}  (not run on {1}: {2})" -f $name, $HostPlatform, $unsupported) -ForegroundColor Yellow
+            Write-Host ""
+            continue
+        }
         $outputLines = New-Object System.Collections.Generic.List[string]
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
         $exitCode = Invoke-XtaskTest -Name $name -OutputLines $outputLines
@@ -446,7 +503,7 @@ try {
         $passed = ($exitCode -eq 0)
         $result = [pscustomobject]@{
             Name     = $name
-            Passed   = $passed
+            Status   = if ($passed) { "PASS" } else { "FAIL" }
             ExitCode = $exitCode
             Duration = $sw.Elapsed
             Errors   = if ($passed) { @() } else { Get-FailureDetails -Lines $outputLines.ToArray() }
@@ -462,8 +519,10 @@ try {
         Write-Host ""
     }
 
-    $passedCount = @($results | Where-Object { $_.Passed }).Count
-    $failedCount = $results.Count - $passedCount
+    $passedCount = @($results | Where-Object { $_.Status -eq "PASS" }).Count
+    $failedCount = @($results | Where-Object { $_.Status -eq "FAIL" }).Count
+    $skippedCount = @($results | Where-Object { $_.Status -eq "SKIP" }).Count
+    $runCount = $passedCount + $failedCount
     $totalElapsed = (Get-Date) - $startedAt
 
     $report = New-Object System.Collections.Generic.List[string]
@@ -476,9 +535,12 @@ try {
     $report.Add("")
 
     foreach ($result in $results) {
-        $status = if ($result.Passed) { "PASS" } else { "FAIL" }
-        $report.Add(("{0}  {1,-24} {2}" -f $status, $result.Name, (Format-Duration $result.Duration)))
-        if (-not $result.Passed) {
+        if ($result.Status -eq "SKIP") {
+            $report.Add(("SKIP  {0,-24} {1}" -f $result.Name, $result.Errors[0]))
+            continue
+        }
+        $report.Add(("{0}  {1,-24} {2}" -f $result.Status, $result.Name, (Format-Duration $result.Duration)))
+        if ($result.Status -eq "FAIL") {
             $report.Add("  exit code: $($result.ExitCode)")
             foreach ($errorLine in $result.Errors) {
                 $report.Add("  $errorLine")
@@ -487,7 +549,7 @@ try {
     }
 
     $report.Add("")
-    $report.Add(("{0} passed, {1} failed, {2} run" -f $passedCount, $failedCount, $results.Count))
+    $report.Add(("{0} passed, {1} failed, {2} run, {3} skipped (not run on {4})" -f $passedCount, $failedCount, $runCount, $skippedCount, $HostPlatform))
 
     $reportDir = Split-Path -Parent $ReportPath
     if ($reportDir -and -not (Test-Path -LiteralPath $reportDir)) {
@@ -497,7 +559,10 @@ try {
 
     Write-Host "======== summary ========" -ForegroundColor Cyan
     foreach ($result in $results) {
-        if ($result.Passed) {
+        if ($result.Status -eq "SKIP") {
+            Write-Host ("SKIP  {0,-24} {1}" -f $result.Name, $result.Errors[0]) -ForegroundColor Yellow
+        }
+        elseif ($result.Status -eq "PASS") {
             Write-Host ("PASS  {0,-24} {1}" -f $result.Name, (Format-Duration $result.Duration)) -ForegroundColor Green
         }
         else {
@@ -510,7 +575,7 @@ try {
     }
     Write-Host ""
     $summaryColor = if ($failedCount -eq 0) { "Green" } else { "Red" }
-    Write-Host ("{0} passed, {1} failed  ({2})" -f $passedCount, $failedCount, (Format-Duration $totalElapsed)) -ForegroundColor $summaryColor
+    Write-Host ("{0} passed, {1} failed, {2} skipped (not run on {3})  ({4})" -f $passedCount, $failedCount, $skippedCount, $HostPlatform, (Format-Duration $totalElapsed)) -ForegroundColor $summaryColor
     Write-Host "Report: $ReportPath"
 
     if ($failedCount -gt 0) {

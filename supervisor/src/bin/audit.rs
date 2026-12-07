@@ -29,7 +29,10 @@ use core::cell::UnsafeCell;
 
 use clean_slate_capability::syscall_abi::SYSCALL_NR_CAP_AUDIT_READ;
 use clean_slate_capability::{ResourceClass, AUDIT_EVENT_SIZE_BYTES, LEDGER_PORT_ID};
+use clean_slate_native_abi::apps::APPS_DIRECTORY_ID;
+use clean_slate_native_abi::directory::DOCUMENTS_DIRECTORY_ID;
 use clean_slate_native_abi::ledger::LEDGER_DISCONNECT_OVERRUN;
+use clean_slate_native_abi::object::FolderRecord;
 use clean_slate_native_abi::service_ready::ServiceReadyResult;
 use clean_slate_native_abi::status::is_status;
 use clean_slate_native_abi::RecvKind;
@@ -43,12 +46,16 @@ use clean_slate_service_fixtures::audit_service::{
 };
 use clean_slate_supervisor::audit_reader::{
     emit_line, format_drain_summary, AuditDrain, AuditLogSource, AuditReadBuffer, AuditSink,
-    DrainError, AUDIT_READ_BATCH,
+    BusyDrains, DrainError, PersistFailure, AUDIT_READ_BATCH, AUDIT_STOP_BUSY_WAIT_NS,
 };
-use clean_slate_supervisor::audit_store::{worth_keeping, AuditStore, Damage, OpenReport};
-use clean_slate_supervisor::ledger::LedgerIndex;
-use clean_slate_supervisor::ledger_query::{answer, FolderNames};
-use clean_slate_supervisor::ledger_store::{LedgerSource, LedgerStore};
+use clean_slate_supervisor::audit_store::{
+    is_file_name_record, worth_keeping, AuditStore, Damage, OpenReport,
+};
+use clean_slate_supervisor::ledger::{InstalledNames, LedgerIndex};
+use clean_slate_supervisor::ledger_query::{
+    answer, format_clear_recorded, format_cleared, FolderNames,
+};
+use clean_slate_supervisor::ledger_store::{serve_clear, LedgerSource, LedgerStore};
 
 /// Nothing ever sets this bit, so a wait on it ends only at its deadline.
 const WAIT_MASK: u32 = 1;
@@ -106,6 +113,8 @@ struct StoreSink {
     index: &'static mut LedgerIndex,
     /// `None` when the index could not be opened.
     ledger: Option<LedgerStore>,
+    /// Where the lines for allowed clears go (#642).
+    console: Console,
 }
 
 impl AuditSink for StoreSink {
@@ -116,16 +125,39 @@ impl AuditSink for StoreSink {
     ) -> Result<(), Error> {
         let (reader, store) = (self.reader, self.store_id);
         let keep = |event: &[u8; AUDIT_EVENT_SIZE_BYTES]| worth_keeping(event, reader, store);
+        // #649/#665: a request the kernel's queue had no room for fails `WouldBlock` (`EAGAIN`
+        // at submit; never the store's own `ENOSPC`, which ends the service). The store's
+        // header moves only once its commit is done, so the next drain appends the same
+        // records again over whatever this one staged.
         self.store
             .append(&mut Kernel, batch, keep, self.boot_epoch_ns, next_since)?;
+        // #642: the kernel's allowed clears, which the drain prints no line for, once kept.
+        let console = self.console;
+        for event in batch.iter().filter(|event| keep(event)) {
+            format_clear_recorded(event, &mut |line: &str| {
+                let _ = console.send(&mut Kernel, line.as_bytes());
+            });
+        }
         let Some(ledger) = self.ledger.as_mut() else {
             return Ok(());
         };
         let boot = self.store.header().boot;
-        self.index.apply_kept(batch, keep, self.boot_epoch_ns, boot);
-        ledger
-            .after_drain(&mut Kernel, self.index, self.store.header(), false)
-            .map(drop)
+        // #625: file name records go to the index, never to the store.
+        let index_keeps =
+            |event: &[u8; AUDIT_EVENT_SIZE_BYTES]| keep(event) || is_file_name_record(event);
+        self.index
+            .apply_kept(batch, index_keeps, self.boot_epoch_ns, boot);
+        // #649: the batch is in the store now and must not be appended again; an index write
+        // with no room in the queue keeps its changes for the next drain's write.
+        match ledger.after_drain(&mut Kernel, self.index, self.store.header(), false) {
+            Ok(_) | Err(Error::WouldBlock) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The ledger's names (#594): the drain prints installed programs by them.
+    fn installed_names(&self) -> Option<&InstalledNames> {
+        self.ledger.as_ref().map(|_| self.index.installed_names())
     }
 }
 
@@ -142,54 +174,116 @@ impl StoreSink {
 }
 
 /// The ledger port (#410): its serve capability and the home and Documents folders' handles
-/// it names files through (#509).
+/// it names files through (#509), and the apps folder's (#561).
 struct LedgerPort {
     server: Server,
     home_names: u64,
     documents_names: u64,
+    apps_names: u64,
 }
 
 impl LedgerPort {
-    /// Answers every queued request; a client whose queue is full is disconnected.
-    fn serve(&self, sink: &StoreSink) {
-        let index = sink.ledger.as_ref().map(|_| &*sink.index);
+    /// Lists `folder` for the ledger's file names, calling `visit` on each child until it
+    /// returns false; false when the folder cannot be listed. Home's capability reaches
+    /// Documents too; Documents' alone reaches nothing of home's, so it names nothing a walk
+    /// from home needs. #561: the apps folder is reached through its own handle alone.
+    fn list(&self, folder: u64, visit: &mut dyn FnMut(&FolderRecord) -> bool) -> bool {
+        let handle = if folder == APPS_DIRECTORY_ID {
+            self.apps_names
+        } else if folder == DOCUMENTS_DIRECTORY_ID && self.documents_names != 0 {
+            // #573: the Documents folder by its fixed id, through its own capability.
+            self.documents_names
+        } else if self.home_names != 0 {
+            self.home_names
+        } else {
+            self.documents_names
+        };
+        if handle == 0 {
+            return false;
+        }
+        let mut entries = Folder::new(handle, folder).entries();
+        while let Some(entry) = entries.next(&mut Kernel) {
+            match entry {
+                Ok(child) if !visit(&child) => return true,
+                Ok(_) => {}
+                Err(_) => return false,
+            }
+        }
+        true
+    }
+
+    /// #573: after a drain, walks the app folders whose files had new activity, so such a file
+    /// deleted or replaced later is still shown by the name it had. Says what it learned, how
+    /// many children it listed and how long it took, in one line, when it learned a name. Since
+    /// #625 a file's create, rename or removal record carries its name already, so a file made
+    /// and replaced before this walk is named without it.
+    fn learn_names(&self, sink: &mut StoreSink, emit: &mut impl FnMut(&str)) {
+        if sink.ledger.is_none() || !sink.index.wants_names() {
+            return;
+        }
+        let started = now(&mut Kernel).unwrap_or(0);
+        let mut listed = 0u64;
+        let mut names = FolderNames::new(|folder, visit: &mut dyn FnMut(&FolderRecord) -> bool| {
+            self.list(folder, &mut |child| {
+                listed += 1;
+                visit(child)
+            })
+        });
+        let learned = sink.index.learn_names(&mut names);
+        if learned > 0 {
+            let ms = now(&mut Kernel).unwrap_or(started).saturating_sub(started) / 1_000_000;
+            emit_line(
+                emit,
+                format_args!("[ADT ] ledger names learned={learned} listed={listed} ms={ms}"),
+            );
+        }
+    }
+
+    /// Answers every queued request; a client whose queue is full is disconnected. #624: a
+    /// clear of kept names (which the kernel recorded as the request was received) is carried
+    /// out on the index, which is written at once, and said on the console without names.
+    fn serve(&self, sink: &mut StoreSink, emit: &mut impl FnMut(&str)) {
         while let Ok(Some(record)) = self.server.recv(&mut Kernel) {
             if record.kind != RecvKind::Request {
                 continue;
             }
-            // Home's capability reaches Documents too; Documents' alone reaches nothing of
-            // home's, so it names nothing a walk from home needs.
-            let handle = if self.home_names != 0 {
-                self.home_names
-            } else {
-                self.documents_names
-            };
-            let mut names = FolderNames::new(|folder, visit| {
-                if handle == 0 {
-                    return false;
-                }
-                let mut entries = Folder::new(handle, folder).entries();
-                while let Some(entry) = entries.next(&mut Kernel) {
-                    match entry {
-                        Ok(child) if !visit(&child) => return true,
-                        Ok(_) => {}
-                        Err(_) => return false,
-                    }
-                }
-                true
-            });
             let connection = record.envelope.connection;
             let mut overrun = false;
-            answer(index, &record.frame, &mut names, |frame| {
-                match self.server.post(&mut Kernel, connection, frame) {
-                    Ok(()) => true,
-                    Err(Error::WouldBlock) => {
-                        overrun = true;
-                        false
-                    }
-                    Err(_) => false,
+            let mut post = |frame: &[u8; 64]| match self.server.post(&mut Kernel, connection, frame)
+            {
+                Ok(()) => true,
+                Err(Error::WouldBlock) => {
+                    overrun = true;
+                    false
                 }
-            });
+                Err(_) => false,
+            };
+            let served = serve_clear(
+                &mut Kernel,
+                sink.ledger.as_mut(),
+                sink.index,
+                sink.store.header(),
+                &record.frame,
+                record.envelope.rights,
+            );
+            if let Some(served) = served {
+                if let Some(cleared) = served.cleared {
+                    format_cleared(&cleared, emit);
+                }
+                // A failed write keeps everything unwritten for the next write (the next clear
+                // or the next periodic write) and is answered `Unavailable`.
+                if let Some(error) = served.write_failed {
+                    emit_line(
+                        emit,
+                        format_args!("[ADT ] FAIL ledger write status={:#x}", status(error)),
+                    );
+                }
+                post(&served.answer);
+            } else {
+                let index = sink.ledger.as_ref().map(|_| &*sink.index);
+                let mut names = FolderNames::new(|folder, visit| self.list(folder, visit));
+                answer(index, &record.frame, &mut names, post);
+            }
             if overrun {
                 let _ = self
                     .server
@@ -314,6 +408,7 @@ pub extern "C" fn _start() -> ! {
         store_id: bootstrap.store_directory_id,
         index,
         ledger,
+        console,
     };
     // The port is there when the row holds `Grant::LedgerService`; without it the service
     // keeps the index and answers no one.
@@ -328,6 +423,7 @@ pub extern "C" fn _start() -> ! {
             server,
             home_names: bootstrap.home_names_capability,
             documents_names: bootstrap.documents_names_capability,
+            apps_names: bootstrap.apps_names_capability,
         });
     let port_mask = if port.is_some() {
         (1 << LEDGER_REQUEST_BIT) | (1 << LEDGER_NOTICE_BIT)
@@ -338,26 +434,66 @@ pub extern "C" fn _start() -> ! {
     let mut drain = drain;
     let mut first = true;
     let mut stopping = false;
+    let mut busy = BusyDrains::default();
     loop {
-        let summary = match drain.drain(&mut log, &mut sink, &mut emit) {
-            Ok(summary) => summary,
-            Err(DrainError::Read(_)) => fail(console, b"[ADT ] FAIL CAP_AUDIT_READ refused"),
-            Err(DrainError::Persist(error)) => {
-                emit_line(
-                    &mut emit,
-                    format_args!("[ADT ] FAIL store write status={:#x}", status(error)),
-                );
-                process::abort();
-            }
+        let drained = if stopping {
+            // #649: the stop's drain waits a little for room in the store's queue.
+            let mut wait = || {
+                if let Ok(at) = now(&mut Kernel) {
+                    let deadline = Deadline::after(at, AUDIT_STOP_BUSY_WAIT_NS);
+                    let _ = work_set.sleep_until(&mut Kernel, WAIT_MASK, deadline);
+                }
+            };
+            drain.drain_at_stop(&mut log, &mut sink, &mut emit, &mut wait)
+        } else {
+            drain.drain(&mut log, &mut sink, &mut emit)
         };
-        if first || summary.printed_anything() {
+        let summary = match drained {
+            Ok(summary) => {
+                busy.kept();
+                Some(summary)
+            }
+            Err(DrainError::Read(_)) => fail(console, b"[ADT ] FAIL CAP_AUDIT_READ refused"),
+            Err(DrainError::Persist(error)) => match busy.failed(error) {
+                PersistFailure::Abort => {
+                    emit_line(
+                        &mut emit,
+                        format_args!("[ADT ] FAIL store write status={:#x}", status(error)),
+                    );
+                    process::abort();
+                }
+                PersistFailure::RetryAndReport(drains) => {
+                    emit_line(
+                        &mut emit,
+                        format_args!("[ADT ] FAIL store busy drains={drains}"),
+                    );
+                    None
+                }
+                PersistFailure::Retry => None,
+            },
+        };
+        // #649: with no room in the store's queue the drain keeps the batch it read, and the
+        // next drain persists it before reading more. A stop waits only a bounded time.
+        let kept = summary.is_some();
+        let summary = summary.unwrap_or_default();
+        if kept && (first || summary.printed_anything()) {
             format_drain_summary(&summary, &mut emit);
         }
-        if first {
+        if kept && first {
             first = false;
             if process::report_ready(&mut Kernel, summary.records) != ServiceReadyResult::Accepted {
                 fail(console, b"[ADT ] FAIL SERVICE_READY refused");
             }
+        }
+        // #573: after the ready report, and never on the stopping drain.
+        if kept && !stopping {
+            if let Some(port) = port.as_ref() {
+                port.learn_names(&mut sink, &mut emit);
+            }
+        }
+        if stopping && !kept {
+            emit_line(&mut emit, format_args!("[ADT ] FAIL store busy at stop"));
+            process::exit();
         }
         if stopping {
             // #374: that drain was the last. Every record it read is in the store, and the
@@ -392,7 +528,7 @@ pub extern "C" fn _start() -> ! {
                 Err(_) => fail(console, b"[ADT ] FAIL WORK_SET WAIT failed"),
             }
             if let Some(port) = port.as_ref() {
-                port.serve(&sink);
+                port.serve(&mut sink, &mut emit);
             }
             let Ok(at) = now(&mut Kernel) else {
                 fail(console, b"[ADT ] FAIL WORK_SET NOW failed");
@@ -430,6 +566,23 @@ fn report_damage(report: &OpenReport, emit: &mut impl FnMut(&str)) {
         emit_line(
             emit,
             format_args!("[ADT ] FAIL {name} damaged {what} at={at}; kept as audit.bad"),
+        );
+    }
+    // #665: not damage, but said: the last commit was interrupted and open finished it.
+    if let Some(records) = report.finished_commit {
+        emit_line(
+            emit,
+            format_args!("[ADT ] store finished an interrupted commit records={records}"),
+        );
+    }
+    // #665 review N1: the finish's length commit was refused; the next commit makes it durable.
+    if let Some(error) = report.finish_pending {
+        emit_line(
+            emit,
+            format_args!(
+                "[ADT ] store finish commit pending status={:#x}",
+                status(error)
+            ),
         );
     }
 }

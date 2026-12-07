@@ -6,10 +6,11 @@ use crate::init_bootstrap::{DESKTOP_MODE_FRAMEBUFFER, DESKTOP_MODE_VIRTIO_GPU};
 use crate::STORAGE_SERVICE_MODE_PERSISTENCE;
 use crate::{
     AUDIT_SERVICE_ID, COMPOSITOR_SERVICE_ID, CONSOLE_SERVICE_ID, DESKTOP_SHELL_SERVICE_ID,
-    DOCUMENTS_SERVICE_ID, FILE_PICKER_SERVICE_ID, MONITOR_SERVICE_ID, NETWORK_SERVICE_ID,
-    NETWORK_SERVICE_MODE_ACCEPTANCE, PLAYGROUND_SERVICE_ID, SETTINGS_APPLY_SERVICE_ID,
-    SETTINGS_SERVICE_ID, STORAGE_SERVICE_ID, STORAGE_SERVICE_MODE_OBJECT_SERVICE,
-    SYSTEM_SHELL_SERVICE_ID, TERMINAL_SERVICE_ID, TERMINAL_SHELL_SERVICE_ID,
+    DOCUMENTS_SERVICE_ID, FILE_PICKER_SERVICE_ID, HOSTILE_SERVICE_ID, MONITOR_SERVICE_ID,
+    NETWORK_SERVICE_ID, NETWORK_SERVICE_MODE_ACCEPTANCE, PLAYGROUND_SERVICE_ID,
+    SETTINGS_APPLY_SERVICE_ID, SETTINGS_SERVICE_ID, STORAGE_SERVICE_ID,
+    STORAGE_SERVICE_MODE_OBJECT_SERVICE, SYSTEM_SHELL_SERVICE_ID, TERMINAL_SERVICE_ID,
+    TERMINAL_SHELL_SERVICE_ID,
 };
 use clean_slate_capability::{HOLDER_SLOT_QUOTA, MAX_SLOT_ALLOWANCE};
 use clean_slate_graphics::limits::MAX_REGISTERED_BUFFERS;
@@ -415,6 +416,231 @@ fn network_stats_needs_the_native_client_before_it() {
     assert_eq!(validate_manifest(&ordered), Ok(()));
 }
 
+/// #459: only the native shell and the file picker may hand a file over, and each needs home
+/// (where the file comes from) and the launcher (the start) before the grant.
+#[test]
+fn open_with_needs_home_and_the_launcher_before_it_on_a_shell_or_the_picker() {
+    const STORAGE: ServiceSpec = STORAGE_SERVICE_SPEC;
+    let shell = |grants: &'static [Grant]| ServiceSpec {
+        depends_on: &[STORAGE_SERVICE_ID],
+        ..row(7, ServiceImage::NativeShell, grants)
+    };
+    for grants in [
+        &[Grant::OpenWith][..],
+        &[Grant::HomeDirectory, Grant::OpenWith],
+        &[Grant::LauncherClient, Grant::OpenWith],
+        &[Grant::OpenWith, Grant::HomeDirectory, Grant::LauncherClient],
+        &[Grant::HomeDirectory, Grant::OpenWith, Grant::LauncherClient],
+    ] {
+        assert_eq!(
+            validate_manifest(&[STORAGE, shell(grants)]),
+            Err(ManifestError::OpenWithWithoutHomeAndLauncher { row: 1 }),
+            "{grants:?}"
+        );
+    }
+    assert_eq!(
+        validate_manifest(&[
+            STORAGE,
+            shell(&[Grant::HomeDirectory, Grant::LauncherClient, Grant::OpenWith])
+        ]),
+        Ok(())
+    );
+    for image in [
+        ServiceImage::Documents,
+        ServiceImage::Playground,
+        ServiceImage::Terminal,
+        ServiceImage::Monitor,
+        ServiceImage::Settings,
+        ServiceImage::DesktopShell,
+        ServiceImage::Hostile,
+        ServiceImage::NetProbe,
+    ] {
+        assert!(
+            !grant_supported_by_image(Grant::OpenWith, image),
+            "{image:?}"
+        );
+    }
+    for image in [ServiceImage::NativeShell, ServiceImage::FilePicker] {
+        assert!(grant_supported_by_image(Grant::OpenWith, image));
+    }
+    // The rows that hold it in the shipped manifest: the two native shells and the picker.
+    let holders: Vec<ServiceId> = SYSTEM_TERMINAL_DESKTOP_MANIFEST
+        .iter()
+        .filter(|spec| spec.grants(Grant::OpenWith))
+        .map(|spec| spec.id)
+        .collect();
+    assert_eq!(
+        holders,
+        [
+            SYSTEM_SHELL_SERVICE_ID,
+            TERMINAL_SHELL_SERVICE_ID,
+            FILE_PICKER_SERVICE_ID
+        ]
+    );
+}
+
+/// #600: the `START_WITH`-only launcher grant belongs to the file picker alone, which may
+/// hand a file over with it in place of the full client grant; the shells and the rail keep
+/// the full one, and nothing else holds either.
+#[test]
+fn the_start_with_launcher_grant_is_the_pickers_alone() {
+    const STORAGE: ServiceSpec = STORAGE_SERVICE_SPEC;
+    for image in [
+        ServiceImage::NativeShell,
+        ServiceImage::DesktopShell,
+        ServiceImage::Documents,
+        ServiceImage::Playground,
+        ServiceImage::Terminal,
+        ServiceImage::Monitor,
+        ServiceImage::Settings,
+        ServiceImage::Hostile,
+        ServiceImage::NetProbe,
+        ServiceImage::LinuxShell,
+    ] {
+        assert!(
+            !grant_supported_by_image(Grant::LauncherStartWith, image),
+            "{image:?}"
+        );
+    }
+    assert!(grant_supported_by_image(
+        Grant::LauncherStartWith,
+        ServiceImage::FilePicker
+    ));
+    for image in [ServiceImage::NativeShell, ServiceImage::DesktopShell] {
+        assert!(grant_supported_by_image(Grant::LauncherClient, image));
+    }
+    // Open-with rides on it as on the full grant, and needs it first.
+    let picker = |grants: &'static [Grant]| ServiceSpec {
+        grants,
+        ..FILE_PICKER_SERVICE_SPEC
+    };
+    let rows = |spec| [STORAGE, COMPOSITOR_SERVICE_SPEC, spec];
+    assert_eq!(
+        validate_manifest(&rows(picker(&[
+            Grant::HomeDirectory,
+            Grant::OpenWith,
+            Grant::LauncherStartWith
+        ]))),
+        Err(ManifestError::OpenWithWithoutHomeAndLauncher { row: 2 })
+    );
+    assert_eq!(
+        validate_manifest(&rows(picker(&[Grant::HomeDirectory, Grant::OpenWith]))),
+        Err(ManifestError::OpenWithWithoutHomeAndLauncher { row: 2 })
+    );
+    assert_eq!(
+        validate_manifest(&rows(picker(&[
+            Grant::HomeDirectory,
+            Grant::LauncherStartWith,
+            Grant::OpenWith
+        ]))),
+        Ok(())
+    );
+    // The shipped desktop: the shells and the rail hold the full grant, the picker the
+    // narrow one.
+    let holders = |grant| -> Vec<ServiceId> {
+        SYSTEM_TERMINAL_DESKTOP_MANIFEST
+            .iter()
+            .filter(|spec| spec.grants(grant))
+            .map(|spec| spec.id)
+            .collect()
+    };
+    assert_eq!(
+        holders(Grant::LauncherClient),
+        [
+            SYSTEM_SHELL_SERVICE_ID,
+            DESKTOP_SHELL_SERVICE_ID,
+            TERMINAL_SHELL_SERVICE_ID
+        ]
+    );
+    assert_eq!(holders(Grant::LauncherStartWith), [FILE_PICKER_SERVICE_ID]);
+}
+
+/// #624: clearing kept ledger names is the native shells' alone. Every holder of the reader
+/// grant is listed, so a new reader is a decision; the monitor reads and never clears.
+#[test]
+fn only_the_native_shells_may_clear_the_ledgers_kept_names() {
+    let holders = |grant| -> Vec<ServiceId> {
+        SYSTEM_TERMINAL_DESKTOP_MANIFEST
+            .iter()
+            .chain(SYSTEM_MANIFEST)
+            .chain(SYSTEM_DESKTOP_MANIFEST)
+            .filter(|spec| spec.grants(grant))
+            .map(|spec| spec.id)
+            .fold(Vec::new(), |mut ids, id| {
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+                ids
+            })
+    };
+    assert_eq!(
+        holders(Grant::LedgerClearer),
+        [SYSTEM_SHELL_SERVICE_ID, TERMINAL_SHELL_SERVICE_ID]
+    );
+    assert_eq!(
+        holders(Grant::LedgerReader),
+        [
+            SYSTEM_SHELL_SERVICE_ID,
+            TERMINAL_SHELL_SERVICE_ID,
+            MONITOR_SERVICE_ID
+        ]
+    );
+    for spec in SYSTEM_TERMINAL_DESKTOP_MANIFEST
+        .iter()
+        .chain(SYSTEM_MANIFEST)
+        .chain(SYSTEM_DESKTOP_MANIFEST)
+    {
+        assert_eq!(
+            spec.grants(Grant::LedgerClearer),
+            spec.image == ServiceImage::NativeShell && spec.grants(Grant::LedgerReader),
+            "{:?}",
+            spec.id
+        );
+    }
+    for image in [
+        ServiceImage::Monitor,
+        ServiceImage::Playground,
+        ServiceImage::Documents,
+        ServiceImage::Settings,
+        ServiceImage::FilePicker,
+        ServiceImage::DesktopShell,
+        ServiceImage::Terminal,
+        ServiceImage::Hostile,
+        ServiceImage::Audit,
+        ServiceImage::Storage,
+        ServiceImage::LinuxShell,
+    ] {
+        assert!(
+            !grant_supported_by_image(Grant::LedgerClearer, image),
+            "{image:?}"
+        );
+    }
+    assert!(grant_supported_by_image(
+        Grant::LedgerClearer,
+        ServiceImage::NativeShell
+    ));
+    let alone = [row(7, ServiceImage::NativeShell, &[Grant::LedgerClearer])];
+    assert_eq!(
+        validate_manifest(&alone),
+        Err(ManifestError::LedgerClearerWithoutReader { row: 0 })
+    );
+    let reversed = [row(
+        7,
+        ServiceImage::NativeShell,
+        &[Grant::LedgerClearer, Grant::LedgerReader],
+    )];
+    assert_eq!(
+        validate_manifest(&reversed),
+        Err(ManifestError::LedgerClearerWithoutReader { row: 0 })
+    );
+    let monitor = [row(
+        7,
+        ServiceImage::Monitor,
+        &[Grant::LedgerReader, Grant::LedgerClearer],
+    )];
+    assert!(validate_manifest(&monitor).is_err());
+}
+
 #[test]
 fn launcher_power_needs_the_launcher_client_before_it() {
     let alone = [row(7, ServiceImage::NativeShell, &[Grant::LauncherPower])];
@@ -642,7 +868,7 @@ fn the_terminal_desktop_is_the_desktop_then_the_terminal_shell_and_terminal() {
         .collect();
     assert_eq!(
         ids,
-        [0x5401, 0x5303, 0x5306, 0x5304, 0x5305, 0x5307, 0x5308]
+        [0x5401, 0x5303, 0x5306, 0x5304, 0x5305, 0x5309, 0x5307, 0x5308]
     );
     assert!(find_service(SYSTEM_DESKTOP_MANIFEST, TERMINAL_SERVICE_ID).is_none());
     assert!(find_service(SYSTEM_DESKTOP_MANIFEST, MONITOR_SERVICE_ID).is_none());
@@ -740,7 +966,8 @@ fn the_shell_rows_run_the_native_shell_by_default() {
         // #389: the shell starts programs in its console; #391: its system and network
         // commands; #390: its file commands in the home directory; #375: only the
         // terminal's shell may shut down or restart; #411: `ledger` reads the privacy ledger;
-        // #447: `app` installs, lists and removes packages in the apps folder.
+        // #447: `app` installs, lists and removes packages in the apps folder; #459: `open`
+        // hands one home file to an app it starts; #624: `ledger forget` clears kept names.
         let mut want = vec![
             Grant::Console,
             console,
@@ -755,7 +982,10 @@ fn the_shell_rows_run_the_native_shell_by_default() {
             Grant::SystemObserver,
             Grant::HomeDirectory,
             Grant::LedgerReader,
+            // #624: the person may clear the ledger's kept names from either shell.
+            Grant::LedgerClearer,
             Grant::AppInstaller,
+            Grant::OpenWith,
         ]);
         assert_eq!(shell.grants, want.as_slice());
         assert_eq!(shell.restart, LINUX_SHELL_ROW.restart);
@@ -952,7 +1182,8 @@ fn the_monitor_row_is_an_on_request_rail_app_that_observes() {
     );
     assert!(monitor.is_network_client());
     assert_eq!(monitor.memory_pages, 0, "the monitor has no heap");
-    // It and the Documents app are the rows not started at boot.
+    // It, Documents, the hostile fixture's window and Settings are the rows not started at
+    // boot.
     let on_request: Vec<u32> = SYSTEM_TERMINAL_DESKTOP_MANIFEST
         .iter()
         .filter(|spec| spec.start == Start::OnRequest)
@@ -963,9 +1194,95 @@ fn the_monitor_row_is_an_on_request_rail_app_that_observes() {
         [
             MONITOR_SERVICE_ID.0,
             DOCUMENTS_SERVICE_ID.0,
+            HOSTILE_SERVICE_ID.0,
             SETTINGS_SERVICE_ID.0
         ]
     );
+}
+
+/// #596: `row_named` finds the one row with the name, never a row without a launch name, and
+/// looks at every row whatever the name; `refused_not_listed` refuses the unlisted row alone,
+/// and only when the request did not come from the live serial shell.
+#[test]
+fn row_named_looks_at_every_row_and_the_not_listed_rule_names_only_the_unlisted_row() {
+    let manifest = SYSTEM_TERMINAL_DESKTOP_MANIFEST;
+    for (name, want) in [
+        (&b"hostile-window"[..], Some(HOSTILE_SERVICE_ID)),
+        (b"documents", Some(DOCUMENTS_SERVICE_ID)),
+        (b"no-such-row", None),
+        (b"hostile-windox", None),
+        (b"hostile-windo", None),
+        (b"hostile-window-", None),
+        (b"", None),
+    ] {
+        let mut seen = 0;
+        let row = row_named(manifest.iter().inspect(|_| seen += 1), name);
+        assert_eq!(row.map(|row| row.id), want, "{name:?}");
+        assert_eq!(seen, manifest.len(), "every row is looked at for {name:?}");
+    }
+    let hostile = row_named(manifest, b"hostile-window");
+    let documents = row_named(manifest, b"documents");
+    assert!(refused_not_listed(hostile, false));
+    assert!(!refused_not_listed(hostile, true));
+    for from_starter in [false, true] {
+        assert!(!refused_not_listed(documents, from_starter));
+        assert!(!refused_not_listed(None, from_starter));
+    }
+}
+
+/// #480: the hostile fixture's window holds its console line and a graphics connection and
+/// nothing else, starts only when asked, and is the one row with a launch name that the
+/// launcher does not list (so it is not on the rail).
+#[test]
+fn the_hostile_window_row_is_unlisted_and_holds_only_a_window() {
+    let row = find_service(SYSTEM_TERMINAL_DESKTOP_MANIFEST, HOSTILE_SERVICE_ID)
+        .expect("the default desktop has the hostile window's row");
+    assert_eq!(row.image, ServiceImage::Hostile);
+    assert_eq!(row.grants, [Grant::Console, Grant::GraphicsAppRole]);
+    assert_eq!(row.start, Start::OnRequest);
+    assert_eq!(row.restart, RestartSpec::Never);
+    assert_eq!(row.memory_pages, 0, "no heap");
+    assert_eq!(row.launch_name, Some("hostile-window"));
+    assert!(!row.listed());
+    assert!(!row.is_network_client());
+    let unlisted: Vec<u32> = SYSTEM_TERMINAL_DESKTOP_MANIFEST
+        .iter()
+        .filter(|spec| spec.launch_name.is_some() && !spec.listed())
+        .map(|spec| spec.id.0)
+        .collect();
+    assert_eq!(unlisted, [HOSTILE_SERVICE_ID.0]);
+    assert!(SYSTEM_TERMINAL_DESKTOP_MANIFEST
+        .iter()
+        .filter(|spec| spec.launch_name.is_none())
+        .all(|spec| !spec.listed()));
+    // Only its image may be unlisted: the same image under another name is still unlisted,
+    // and no other image is.
+    assert!(!ServiceSpec {
+        launch_name: Some("other"),
+        ..HOSTILE_SERVICE_SPEC
+    }
+    .listed());
+    assert!(DOCUMENTS_SERVICE_SPEC.listed());
+    // It is no desktop row the BusyBox or bare profiles carry.
+    assert!(find_service(SYSTEM_DESKTOP_MANIFEST, HOSTILE_SERVICE_ID).is_none());
+    // GraphicsAppRole is allowed on its image; a storage or network grant is not.
+    assert!(grant_supported_by_image(
+        Grant::GraphicsAppRole,
+        ServiceImage::Hostile
+    ));
+    for grant in [
+        Grant::HomeDirectory,
+        Grant::DocumentsDirectory,
+        Grant::AppState,
+        Grant::GraphicsSettings,
+        Grant::LauncherClient,
+        Grant::AppInstaller,
+    ] {
+        assert!(
+            !grant_supported_by_image(grant, ServiceImage::Hostile),
+            "{grant:?}"
+        );
+    }
 }
 
 /// #415: the Documents app is a rail app init starts only when asked, holding the
@@ -1081,7 +1398,11 @@ fn the_settings_rows_hold_their_controls_and_one_directory() {
     assert_eq!(apply.image, ServiceImage::Settings);
     assert_eq!(apply.launch_name, None);
     assert_eq!(apply.name(), "settings-apply");
-    assert_eq!(apply.start, Start::AtBoot);
+    assert_eq!(
+        apply.start,
+        Start::AtBootOnce,
+        "#568: it exits once applied"
+    );
     assert_eq!(
         apply.grants,
         [
@@ -1252,9 +1573,14 @@ fn desktop_rows_hold_the_designed_grants_and_order() {
             Grant::Console,
             Grant::GraphicsShellRole,
             Grant::LauncherClient,
-            Grant::LauncherPower
+            Grant::LauncherPower,
+            Grant::NativeSpawn,
+            Grant::AppNames
         ]
     );
+    // #448: the rail lists installed apps by name and starts them; it never installs or
+    // removes one, and does not wait for the storage service to come up.
+    assert!(!shell.grants(Grant::AppInstaller));
     assert_eq!(shell.depends_on, [COMPOSITOR_SERVICE_ID]);
     let app = find_service(SYSTEM_DESKTOP_MANIFEST, PLAYGROUND_SERVICE_ID).unwrap();
     assert_eq!(
@@ -1598,6 +1924,57 @@ fn the_installer_grant_is_the_native_shells_and_needs_the_object_service() {
     }
 }
 
+/// #448: the names-only apps grant is the desktop shell's alone; no image holds it beside the
+/// installer grant, and only the desktop shell row of the shipped manifests holds it.
+#[test]
+fn the_app_names_grant_is_the_desktop_shells_alone() {
+    assert_eq!(directory_grant_id(Grant::AppNames), None);
+    for image in [
+        ServiceImage::Storage,
+        ServiceImage::Network,
+        ServiceImage::LinuxShell,
+        ServiceImage::Audit,
+        ServiceImage::Console,
+        ServiceImage::NativeShell,
+        ServiceImage::Playground,
+        ServiceImage::Terminal,
+        ServiceImage::Monitor,
+        ServiceImage::Documents,
+        ServiceImage::Settings,
+        ServiceImage::FilePicker,
+        ServiceImage::SpawnProbe,
+    ] {
+        assert!(
+            !grant_supported_by_image(Grant::AppNames, image),
+            "{image:?}"
+        );
+    }
+    assert!(grant_supported_by_image(
+        Grant::AppNames,
+        ServiceImage::DesktopShell
+    ));
+    // The two apps-folder grants never share an image, so never a row or the page's fields.
+    assert!(!grant_supported_by_image(
+        Grant::AppInstaller,
+        ServiceImage::DesktopShell
+    ));
+    let manifests: &[&[ServiceSpec]] = &[
+        SYSTEM_MANIFEST,
+        SYSTEM_DESKTOP_MANIFEST,
+        SYSTEM_TERMINAL_DESKTOP_MANIFEST,
+    ];
+    for manifest in manifests {
+        for row in manifest.iter() {
+            assert_eq!(
+                row.grants(Grant::AppNames),
+                row.id.0 == DESKTOP_SHELL_SERVICE_ID.0,
+                "{:#x}",
+                row.id.0
+            );
+        }
+    }
+}
+
 /// #447: no installed app can take a name the system shows for something else: every
 /// program-table name, every row name and process name of the shipped manifests and every
 /// image's process name is reserved (`clean_slate_native_abi::apps::RESERVED_APP_NAMES`).
@@ -1635,7 +2012,7 @@ fn every_name_the_system_shows_is_reserved_for_apps() {
     }
     // Every image: `position` has no `_` arm, so a new image does not compile until it has a
     // place in `IMAGES`, and the check below runs on it.
-    const IMAGES: [ServiceImage; 21] = [
+    const IMAGES: [ServiceImage; 22] = [
         ServiceImage::Storage,
         ServiceImage::Network,
         ServiceImage::ImmediateExit,
@@ -1657,6 +2034,7 @@ fn every_name_the_system_shows_is_reserved_for_apps() {
         ServiceImage::NativeShell,
         ServiceImage::FilePicker,
         ServiceImage::Settings,
+        ServiceImage::Hostile,
     ];
     const fn position(image: ServiceImage) -> usize {
         match image {
@@ -1681,6 +2059,7 @@ fn every_name_the_system_shows_is_reserved_for_apps() {
             ServiceImage::NativeShell => 18,
             ServiceImage::FilePicker => 19,
             ServiceImage::Settings => 20,
+            ServiceImage::Hostile => 21,
         }
     }
     for (index, image) in IMAGES.into_iter().enumerate() {
@@ -1857,6 +2236,51 @@ fn on_request_rows_are_named_never_restart_and_are_no_dependency() {
     );
 }
 
+/// #568: a one-shot row is native, unnamed, unwatched, never restarted, and nothing depends on
+/// it, since it is not running once it is done.
+#[test]
+fn one_shot_rows_are_native_unnamed_unwatched_never_restart_and_are_no_dependency() {
+    let mut rows = SYSTEM_TERMINAL_DESKTOP_MANIFEST.to_vec();
+    rows[10].start = Start::AtBootOnce;
+    assert_eq!(
+        validate_manifest(&rows),
+        Err(ManifestError::OneShotRowMisdeclared { row: 10 }),
+        "the file picker restarts on failure"
+    );
+    rows[10].restart = RestartSpec::Never;
+    assert_eq!(validate_manifest(&rows), Ok(()));
+    rows[10].liveness = Liveness::Period {
+        period_ns: MIN_LIVENESS_PERIOD_NS,
+    };
+    assert_eq!(
+        validate_manifest(&rows),
+        Err(ManifestError::OneShotRowMisdeclared { row: 10 })
+    );
+    let mut rows = SYSTEM_TERMINAL_DESKTOP_MANIFEST.to_vec();
+    rows[13].start = Start::AtBootOnce;
+    assert_eq!(
+        validate_manifest(&rows),
+        Err(ManifestError::OneShotRowMisdeclared { row: 13 }),
+        "Settings has a launch name"
+    );
+    let mut shell = LINUX_SHELL_ROW;
+    shell.start = Start::AtBootOnce;
+    shell.restart = RestartSpec::Never;
+    assert_eq!(
+        validate_manifest(&[STORAGE_SERVICE_SPEC, CONSOLE_SERVICE_SPEC, shell]),
+        Err(ManifestError::OneShotRowMisdeclared { row: 2 })
+    );
+    let mut rows = SYSTEM_TERMINAL_DESKTOP_MANIFEST.to_vec();
+    rows[7].start = Start::AtBootOnce;
+    rows[7].restart = RestartSpec::Never;
+    rows[7].launch_name = None;
+    assert_eq!(
+        validate_manifest(&rows),
+        Err(ManifestError::DependsOnOneShotRow { row: 9 }),
+        "the terminal depends on the playground"
+    );
+}
+
 #[test]
 fn the_native_network_client_grant_is_for_native_apps_only() {
     let mut app = PLAYGROUND_SERVICE_SPEC;
@@ -1965,14 +2389,57 @@ fn a_row_never_stops_while_a_row_left_needs_it() {
     assert_eq!(next_to_stop(&without, |_| true), Some(rows.len() - 2));
 }
 
-/// #458: the file picker holds its console line, a graphics connection and home, nothing else;
-/// home is open to it and the native shell, never to a graphics app such as the playground.
+/// #458: the file picker holds its console line, a graphics connection and home, and (#459)
+/// open-with and (#600) the `START_WITH`-only launcher grant for its file action, nothing
+/// else; home is open to it and the native shell, never to a graphics app such as the
+/// playground. It may not stop the system, and it may not hold the full launcher client.
 #[test]
 fn the_file_picker_holds_home_and_nothing_else() {
     assert_eq!(
         FILE_PICKER_SERVICE_SPEC.grants,
-        &[Grant::Console, Grant::GraphicsAppRole, Grant::HomeDirectory]
+        &[
+            Grant::Console,
+            Grant::GraphicsAppRole,
+            Grant::HomeDirectory,
+            Grant::LauncherStartWith,
+            Grant::OpenWith
+        ]
     );
+    for grant in [Grant::LauncherPower, Grant::LauncherClient] {
+        assert!(
+            !grant_supported_by_image(grant, ServiceImage::FilePicker),
+            "{grant:?}"
+        );
+    }
+    // The full client right in its place, or beside it, is refused.
+    for grants in [
+        &[
+            Grant::Console,
+            Grant::GraphicsAppRole,
+            Grant::HomeDirectory,
+            Grant::LauncherClient,
+            Grant::OpenWith,
+        ][..],
+        &[
+            Grant::Console,
+            Grant::GraphicsAppRole,
+            Grant::HomeDirectory,
+            Grant::LauncherStartWith,
+            Grant::LauncherClient,
+            Grant::OpenWith,
+        ],
+    ] {
+        let spec = ServiceSpec {
+            grants,
+            ..FILE_PICKER_SERVICE_SPEC
+        };
+        let rows = [STORAGE_SERVICE_SPEC, COMPOSITOR_SERVICE_SPEC, spec];
+        assert_eq!(
+            validate_manifest(&rows),
+            Err(ManifestError::GrantNotSupportedByImage { row: 2 }),
+            "{grants:?}"
+        );
+    }
     assert_eq!(FILE_PICKER_SERVICE_SPEC.image, ServiceImage::FilePicker);
     assert!(FILE_PICKER_SERVICE_SPEC.image.is_desktop());
     assert_eq!(

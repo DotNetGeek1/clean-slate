@@ -3,22 +3,30 @@
 //!
 //! Init serves one port, `ResourceRef::launcher_port()`, registered by the kernel when it
 //! launches init; init's `LAUNCH_SERVE` handle is in its bootstrap page. A row with
-//! `Grant::LauncherClient` gets a root `LAUNCH_CONNECT` on it. There is no exec of a path:
+//! `Grant::LauncherClient` gets a root `LAUNCH_CONNECT | LAUNCH_START` on it. #600: a row with
+//! `Grant::LauncherStartWith` (the file picker) gets `LAUNCH_CONNECT` alone, which allows
+//! `START_WITH` only: init answers its `LIST` with an empty list and its `START` with
+//! [`StartResult::Refused`], sends it no `CHANGED`, and the kernel records each such refusal
+//! ([`LauncherRequest::refused_without_start_right`]). There is no exec of a path:
 //! a name names a manifest row that declares it, and init starts that row with exactly the
 //! grants the row declares, as it does at boot.
 //!
 //! Requests (client to init), one 64-byte port frame each; bytes past the payload are zero:
 //!
-//! | Byte | `LIST` | `START` | `SYSTEM_STOP` |
+//! | Byte | `LIST` | `START`, `START_WITH` | `SYSTEM_STOP` |
 //! |------|--------|---------|---------------|
-//! | 0 | [`LAUNCHER_REQUEST_LIST`] | [`LAUNCHER_REQUEST_START`] | [`LAUNCHER_REQUEST_SYSTEM_STOP`] |
+//! | 0 | [`LAUNCHER_REQUEST_LIST`] | [`LAUNCHER_REQUEST_START`], [`LAUNCHER_REQUEST_START_WITH`] | [`LAUNCHER_REQUEST_SYSTEM_STOP`] |
 //! | 1 | 0 | name length, 1..=[`LAUNCHER_NAME_MAX`] | [`StopAction`] (#375) |
 //! | 2.. | zero | name | zero |
 //!
 //! `LIST` is answered with one [`LAUNCHER_EVENT_ENTRY`] per listed row, in manifest order, and
 //! then one [`LAUNCHER_EVENT_LIST_END`]. `START` is answered with one
-//! [`LAUNCHER_EVENT_START_RESULT`]. `SYSTEM_STOP` (#373) is answered with one
-//! [`LAUNCHER_EVENT_STOP_RESULT`]; init accepts it only from a connection whose capability
+//! [`LAUNCHER_EVENT_START_RESULT`]. `START_WITH` (#459) is a `START` that attaches the file the
+//! client staged for that row (`crate::handover`): init passes the client's pid from the
+//! kernel's envelope to the kernel with the start, and the kernel mints the new instance a
+//! capability on the file only if that very client staged it for that very row. It is answered
+//! like `START`, with [`StartResult::HandOverRefused`] when the kernel found nothing to attach.
+//! `SYSTEM_STOP` (#373) is answered with one [`LAUNCHER_EVENT_STOP_RESULT`]; init accepts it only from a connection whose capability
 //! holds `LAUNCH_POWER`, which the kernel's trusted envelope reports, and refuses it otherwise
 //! without closing the connection. Its [`StopAction`] says what init does once every service
 //! is down: stay up (the #373 behaviour), or call the kernel's `POWER` (#372) to power the
@@ -51,6 +59,8 @@ pub const LAUNCHER_NAME_MAX: usize = 32;
 pub const LAUNCHER_REQUEST_LIST: u8 = 1;
 pub const LAUNCHER_REQUEST_START: u8 = 2;
 pub const LAUNCHER_REQUEST_SYSTEM_STOP: u8 = 3;
+/// `START` with the client's staged hand-over attached (#459).
+pub const LAUNCHER_REQUEST_START_WITH: u8 = 4;
 
 pub const LAUNCHER_EVENT_ENTRY: u8 = 1;
 pub const LAUNCHER_EVENT_LIST_END: u8 = 2;
@@ -179,8 +189,12 @@ pub enum StartResult {
     /// The row's instance ended and init is restarting it, or a row it depends on is not
     /// running yet; ask again later.
     Busy = 3,
-    /// Init gave up on the row or on a row it depends on, or the kernel refused the start.
+    /// Init gave up on the row or on a row it depends on, the kernel refused the start, or
+    /// (#600) the connection lacks `LAUNCH_START`, whatever the name (service 0).
     Refused = 4,
+    /// A `START_WITH` (#459) the kernel would not attach a file to: the row takes no hand-over,
+    /// or the client staged none for it. Nothing was started.
+    HandOverRefused = 5,
 }
 
 impl StartResult {
@@ -191,6 +205,7 @@ impl StartResult {
             2 => Some(Self::UnknownName),
             3 => Some(Self::Busy),
             4 => Some(Self::Refused),
+            5 => Some(Self::HandOverRefused),
             _ => None,
         }
     }
@@ -202,6 +217,7 @@ impl StartResult {
             Self::UnknownName => "unknown-name",
             Self::Busy => "busy",
             Self::Refused => "refused",
+            Self::HandOverRefused => "hand-over-refused",
         }
     }
 }
@@ -268,10 +284,43 @@ impl StopResult {
     }
 }
 
+/// #596: set in the `reason` of a launcher request record (`crate::port::PortRecvRecord`)
+/// when the requester was the live instance of the serial shell's row, the only one that may
+/// start a row that is not listed (#480), at the moment init received the request. The kernel
+/// stamps it, and records the not-listed refusal of a request without it, at that same
+/// receive; init decides from the stamp, never from its own view of which instance is live,
+/// so the two cannot disagree. Every other bit is 0.
+pub const LAUNCHER_FROM_UNLISTED_STARTER: u32 = 1 << 0;
+
+/// Why a `START` was refused, in the audit chain (#582). The client's answer does not change.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaunchRefusal {
+    /// A system stop is under way (#373): the client was answered [`StartResult::Refused`].
+    /// Init reports it with `PORT_OP_REPORT_LAUNCH_REFUSAL` (`crate::port`) after answering.
+    SystemStopping = 1,
+    /// The row is not listed (#480) and the client is not the serial shell's live instance:
+    /// answered [`StartResult::UnknownName`], as for a name no row has. #596: the kernel
+    /// records it itself when init receives the request, and refuses it as a report.
+    NotListed = 2,
+}
+
+impl LaunchRefusal {
+    pub const fn from_u64(raw: u64) -> Option<Self> {
+        match raw {
+            1 => Some(Self::SystemStopping),
+            2 => Some(Self::NotListed),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LauncherRequest {
     List,
     Start(AppName),
+    /// Start the row with the file the client staged for it attached (#459).
+    StartWith(AppName),
     /// Stop the whole system (#373), then do the [`StopAction`] (#375); needs `LAUNCH_POWER`.
     SystemStop(StopAction),
 }
@@ -285,13 +334,34 @@ impl LauncherRequest {
                 frame[0] = LAUNCHER_REQUEST_SYSTEM_STOP;
                 frame[1] = *action as u8;
             }
-            Self::Start(name) => {
-                frame[0] = LAUNCHER_REQUEST_START;
+            Self::Start(name) | Self::StartWith(name) => {
+                frame[0] = if matches!(self, Self::Start(_)) {
+                    LAUNCHER_REQUEST_START
+                } else {
+                    LAUNCHER_REQUEST_START_WITH
+                };
                 frame[1] = name.len;
                 frame[2..2 + name.as_bytes().len()].copy_from_slice(name.as_bytes());
             }
         }
         frame
+    }
+
+    /// #600: whether a connection whose capability holds `rights` (the bits the kernel stamps
+    /// on the request's envelope) is refused this request for want of `LAUNCH_START`: `LIST`
+    /// and `START` need it, `START_WITH` and `SYSTEM_STOP` do not. The kernel records the
+    /// refusal when init receives the request, and init answers it, both by this.
+    pub fn refused_without_start_right(&self, rights: u32) -> bool {
+        matches!(self, Self::List | Self::Start(_))
+            && rights & clean_slate_capability::Rights::LAUNCH_START.bits() == 0
+    }
+
+    /// #628: whether a connection whose capability holds `rights` is refused this request for
+    /// want of `LAUNCH_POWER`: only `SYSTEM_STOP` needs it. The kernel records the refusal when
+    /// init receives the request, and init answers it, both by this.
+    pub fn refused_without_power_right(&self, rights: u32) -> bool {
+        matches!(self, Self::SystemStop(_))
+            && rights & clean_slate_capability::Rights::LAUNCH_POWER.bits() == 0
     }
 
     pub fn decode(frame: &Frame) -> Result<Self, LauncherFrameError> {
@@ -301,6 +371,9 @@ impl LauncherRequest {
                 Ok(Self::List)
             }
             LAUNCHER_REQUEST_START => AppName::decode(frame[1], &frame[2..]).map(Self::Start),
+            LAUNCHER_REQUEST_START_WITH => {
+                AppName::decode(frame[1], &frame[2..]).map(Self::StartWith)
+            }
             LAUNCHER_REQUEST_SYSTEM_STOP => {
                 let action =
                     StopAction::from_u8(frame[1]).ok_or(LauncherFrameError::UnknownValue)?;
@@ -451,6 +524,41 @@ mod tests {
         AppName::new(text.as_bytes()).unwrap()
     }
 
+    /// #600: without `LAUNCH_START` a connection may send only `START_WITH` and `SYSTEM_STOP`.
+    #[test]
+    fn list_and_start_need_the_start_right_and_start_with_does_not() {
+        use clean_slate_capability::Rights;
+        let connect = Rights::LAUNCH_CONNECT.bits();
+        let full = Rights::LAUNCH_CONNECT.union(Rights::LAUNCH_START).bits();
+        for (request, needs) in [
+            (LauncherRequest::List, true),
+            (LauncherRequest::Start(name("documents")), true),
+            (LauncherRequest::StartWith(name("documents")), false),
+            (LauncherRequest::SystemStop(StopAction::PowerOff), false),
+        ] {
+            assert_eq!(request.refused_without_start_right(connect), needs);
+            assert!(!request.refused_without_start_right(full));
+        }
+    }
+
+    /// #628: without `LAUNCH_POWER` only a `SYSTEM_STOP` is refused for want of it.
+    #[test]
+    fn system_stop_needs_the_power_right_and_nothing_else_does() {
+        use clean_slate_capability::Rights;
+        let start = Rights::LAUNCH_CONNECT.union(Rights::LAUNCH_START).bits();
+        let power = Rights::LAUNCH_CONNECT.union(Rights::LAUNCH_POWER).bits();
+        for request in [
+            LauncherRequest::List,
+            LauncherRequest::Start(name("documents")),
+            LauncherRequest::StartWith(name("documents")),
+        ] {
+            assert!(!request.refused_without_power_right(start));
+        }
+        let stop = LauncherRequest::SystemStop(StopAction::PowerOff);
+        assert!(stop.refused_without_power_right(start));
+        assert!(!stop.refused_without_power_right(power));
+    }
+
     #[test]
     fn names_are_printable_ascii_without_spaces_and_bounded() {
         assert_eq!(name("terminal").as_str(), "terminal");
@@ -471,6 +579,7 @@ mod tests {
             LauncherRequest::SystemStop(StopAction::Restart),
             LauncherRequest::Start(name("terminal")),
             LauncherRequest::Start(AppName::new(&[b'z'; LAUNCHER_NAME_MAX]).unwrap()),
+            LauncherRequest::StartWith(name("documents")),
         ] {
             assert_eq!(LauncherRequest::decode(&request.encode()), Ok(request));
         }
@@ -554,6 +663,10 @@ mod tests {
                 result: StartResult::UnknownName,
                 service: 0,
             },
+            LauncherEvent::StartResult {
+                result: StartResult::HandOverRefused,
+                service: 0x5305,
+            },
             LauncherEvent::StopResult(StopResult::Accepted),
             LauncherEvent::StopResult(StopResult::AlreadyStopping),
             LauncherEvent::StopResult(StopResult::Refused),
@@ -606,10 +719,13 @@ mod tests {
         );
         for raw in 0..=4 {
             assert_eq!(AppState::from_u8(raw).map(|state| state as u8), Some(raw));
+        }
+        for raw in 0..=5 {
             assert_eq!(
                 StartResult::from_u8(raw).map(|result| result as u8),
                 Some(raw)
             );
         }
+        assert_eq!(StartResult::from_u8(6), None);
     }
 }

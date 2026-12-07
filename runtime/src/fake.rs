@@ -32,10 +32,14 @@ use clean_slate_native_abi::port::{
     PORT_OP_RECV_EVENT, PORT_OP_SEND, PORT_RECV_NONBLOCK,
 };
 use clean_slate_native_abi::status::{
-    STATUS_EACCES, STATUS_EAGAIN, STATUS_EEXIST, STATUS_EINVAL, STATUS_EISDIR, STATUS_ENAMETOOLONG,
-    STATUS_ENOENT, STATUS_ENOSPC, STATUS_ENOSYS, STATUS_ENOTDIR, STATUS_ENOTEMPTY, STATUS_ESTALE,
+    STATUS_EACCES, STATUS_EAGAIN, STATUS_EEXIST, STATUS_EINVAL, STATUS_EIO, STATUS_EISDIR,
+    STATUS_ENAMETOOLONG, STATUS_ENOENT, STATUS_ENOSPC, STATUS_ENOSYS, STATUS_ENOTDIR,
+    STATUS_ENOTEMPTY, STATUS_ESTALE,
 };
-use clean_slate_native_abi::work_set::SYSCALL_NR_WORK_SET;
+use clean_slate_native_abi::storage_v2::{
+    check_slice, V2Completion, V2Header, V2Op, V2Status, OBJECT_SUBOP_SUBMIT_V2, V2_HEADER_BYTES,
+};
+use clean_slate_native_abi::work_set::{SYSCALL_NR_WORK_SET, WORK_SET_OP_WAIT};
 use clean_slate_native_abi::{
     ConnectionId, PortEventRecord, PortParams, SharedBufferId, SHARED_BUFFER_SUBOP_ALLOCATE,
     SHARED_BUFFER_SUBOP_MAP, SHARED_BUFFER_SUBOP_RELEASE, SHARED_BUFFER_SUBOP_UNMAP,
@@ -47,6 +51,9 @@ use crate::Syscalls;
 
 /// The client process under test.
 pub const CLIENT: HolderId = HolderId(2);
+
+/// The first pid [`FakeKernel::connect_other`] gives other clients.
+pub const OTHER_CLIENTS: u64 = 100;
 
 struct Buffer {
     handle: u64,
@@ -90,11 +97,38 @@ struct FakeObjects {
     /// Objects whose epoch-bound capability is stale: every request polls `ESTALE`.
     gone: Vec<u64>,
     budget: Option<usize>,
+    /// Writes still to fail with `EIO`, from the next one on (#624).
+    failing_writes: usize,
     next_request: u64,
     /// `(request id, poll result, bytes read)`.
     done: Vec<(u64, u64, Vec<u8>)>,
     /// `(op, object id, offset, len)` of every submitted request.
     requests: Vec<(u64, u64, u64, u64)>,
+    /// #459: whether the caller holds `Grant::OpenWith`; without it a hand-over is `EACCES`.
+    may_hand_over: bool,
+    /// #459: the hand-overs the caller staged: `(file id, row, mode)`, newest last.
+    hand_overs: Vec<(u64, u64, u64)>,
+    /// #656: the storage service's answer to a v2 request; `None`: today's service's.
+    v2_answer: Option<V2Answer>,
+    /// #656: every v2 request the service was given: its header and the input it got.
+    v2_requests: Vec<(V2Header, Vec<u8>)>,
+}
+
+/// A scripted storage service's answer to a v2 request (#656): from the request's header and
+/// its input, the bytes it writes into the slice (a completion and its output).
+pub type V2Answer = fn(&V2Header, &[u8]) -> Vec<u8>;
+
+/// Today's storage service (#537, `service::answer_v2`): every request `Unsupported`, for its
+/// own sequence, with nothing returned and generation 0.
+pub fn v2_unsupported(header: &V2Header, _input: &[u8]) -> Vec<u8> {
+    V2Completion {
+        status: V2Status::Unsupported,
+        sequence: header.sequence,
+        generation: 0,
+        returned: 0,
+    }
+    .encode()
+    .to_vec()
 }
 
 /// A host stand-in for the kernel: a fake port with one connection and its server end, plus the
@@ -117,6 +151,9 @@ pub struct FakeKernel {
     net: crate::fake_net::FakeNet,
     spawn: crate::fake_spawn::FakeSpawn,
     resources: FakeResources,
+    /// #644: work-set waits left before the server takes every record its port holds (the
+    /// close notices that keep closed connections held); `None`: it never does.
+    server_takes_after_waits: Option<usize>,
 }
 
 /// What syscall 28 `RESOURCES` answers (#379).
@@ -215,6 +252,7 @@ impl FakeKernel {
             net: crate::fake_net::FakeNet::default(),
             spawn: crate::fake_spawn::FakeSpawn::default(),
             resources: FakeResources::default(),
+            server_takes_after_waits: None,
         }
     }
 
@@ -268,6 +306,17 @@ impl FakeKernel {
     /// The missing grant bits of every refused start.
     pub fn spawn_refusals(&self) -> &[clean_slate_native_abi::spawn::SpawnGrants] {
         self.spawn.refusals()
+    }
+
+    /// #578: a queued start stays pending, as while the kernel loads a package, until
+    /// [`Self::spawn_finish_loads`].
+    pub fn spawn_hold_loads(&mut self) {
+        self.spawn.hold_loads();
+    }
+
+    /// #578: queued starts get their answers from now on.
+    pub fn spawn_finish_loads(&mut self) {
+        self.spawn.finish_loads();
     }
 
     /// Gives the client the network client capability `handle` (#353); without it every
@@ -383,6 +432,29 @@ impl FakeKernel {
         self.objects.directories.push((handle, id));
     }
 
+    /// #459: the caller holds `Grant::OpenWith`, so its hand-overs are staged.
+    pub fn allow_hand_over(&mut self) {
+        self.objects.may_hand_over = true;
+    }
+
+    /// #459: the hand-overs the caller staged, `(file id, row, mode)`, oldest first.
+    pub fn hand_overs(&self) -> &[(u64, u64, u64)] {
+        &self.objects.hand_overs
+    }
+
+    /// #656: the storage service answers v2 requests with `answer` from now on, in place of
+    /// today's service ([`v2_unsupported`]). The kernel's checks stay: a completion that does
+    /// not answer the request or fit its slice still fails it with `EIO`.
+    pub fn v2_answer(&mut self, answer: V2Answer) {
+        self.objects.v2_answer = Some(answer);
+    }
+
+    /// #656: every v2 request that reached the service, oldest first: its header and the
+    /// input the kernel copied from the slice.
+    pub fn v2_requests(&self) -> &[(V2Header, Vec<u8>)] {
+        &self.objects.v2_requests
+    }
+
     /// Object `id`'s bytes as staged, if it exists.
     pub fn object_staged(&self, id: u64) -> Option<&[u8]> {
         self.find_object(id)
@@ -398,6 +470,12 @@ impl FakeKernel {
     /// The store's live-byte budget: a write past it polls `ENOSPC`.
     pub fn set_object_budget(&mut self, bytes: usize) {
         self.objects.budget = Some(bytes);
+    }
+
+    /// The next `count` object writes (`WRITE_AT`) poll `EIO` and change nothing, as a store
+    /// that failed them would (#624).
+    pub fn fail_object_writes(&mut self, count: usize) {
+        self.objects.failing_writes = count;
     }
 
     /// Object `id` was deleted under the client's epoch-bound capability.
@@ -772,6 +850,37 @@ impl FakeKernel {
                 self.objects.done.push((request_id, result, read));
                 request_id
             }
+            // #459: a lookup through the caller's folder that the kernel stages for the row in
+            // `args[4]` with the mode in `args[5]`, when the caller may hand over at all.
+            clean_slate_native_abi::handover::OBJECT_SUBOP_HAND_OVER => {
+                if !self.objects.may_hand_over {
+                    return STATUS_EACCES;
+                }
+                if clean_slate_native_abi::handover::HandOverMode::from_u64(args[5]).is_none() {
+                    return STATUS_EINVAL;
+                }
+                let request =
+                    self.object_call([OBJECT_SUBOP_SUBMIT_AT, args[1], args[2], args[3], 0, 0]);
+                let served = self
+                    .objects
+                    .done
+                    .iter()
+                    .find(|done| done.0 == request && !clean_slate_native_abi::is_status(done.1))
+                    .and_then(|done| FolderRecord::decode(&done.2))
+                    .filter(|record| !record.is_folder());
+                match served {
+                    Some(record) => self.objects.hand_overs.push((record.id, args[4], args[5])),
+                    None => {
+                        if let Some(done) = self.objects.done.iter_mut().find(|d| d.0 == request) {
+                            if !clean_slate_native_abi::is_status(done.1) {
+                                done.1 = STATUS_EINVAL;
+                            }
+                        }
+                    }
+                }
+                request
+            }
+            OBJECT_SUBOP_SUBMIT_V2 => self.submit_v2(args),
             OBJECT_SUBOP_POLL => {
                 let Some(index) = self.objects.done.iter().position(|d| d.0 == args[1]) else {
                     return STATUS_EINVAL;
@@ -788,6 +897,99 @@ impl FakeKernel {
             }
             _ => STATUS_EINVAL,
         }
+    }
+
+    /// `OBJECT_SUBOP_SUBMIT_V2` (#537, #656), as the kernel takes it (`capability::object_v2`):
+    /// the 80-byte header is decoded and the slice's shape checked (`EINVAL`), the request is
+    /// authorised ([`Self::v2_authorise`]), and the slice must lie in one of the caller's own
+    /// buffers (`EACCES` for another handle, `EINVAL` past its end). The service gets a copy of
+    /// the input and answers ([`Self::v2_answer`]); its completion is checked against the
+    /// request before anything is written into the slice, and one that does not answer the
+    /// request's sequence or count exactly the bytes after it within the capacity polls `EIO`
+    /// with nothing written. A served request polls as the bytes written.
+    fn submit_v2(&mut self, args: [u64; 6]) -> u64 {
+        if args[3] != V2_HEADER_BYTES as u64 {
+            return STATUS_EINVAL;
+        }
+        // SAFETY: the client passes a pointer to its live header.
+        let bytes = unsafe { std::slice::from_raw_parts(args[2] as *const u8, V2_HEADER_BYTES) };
+        let Ok(header) = V2Header::decode(bytes) else {
+            return STATUS_EINVAL;
+        };
+        let capacity = args[5];
+        let rights_ok = header.op != V2Op::OpenFolder
+            || u32::try_from(header.arg)
+                .ok()
+                .and_then(Rights::from_bits)
+                .is_some();
+        if check_slice(&header, capacity, u64::MAX).is_err() || !rights_ok {
+            return STATUS_EINVAL;
+        }
+        if let Err(status) = self.v2_authorise(args[1], &header) {
+            return status;
+        }
+        let Some(index) = self.buffers.iter().position(|b| b.handle == args[4]) else {
+            return STATUS_EACCES;
+        };
+        if check_slice(&header, capacity, self.buffers[index].bytes.len() as u64).is_err() {
+            return STATUS_EINVAL;
+        }
+        let start = header.buffer_offset as usize;
+        let input =
+            self.buffers[index].bytes[start..start + header.copy_in_len() as usize].to_vec();
+        let answer = self.objects.v2_answer.unwrap_or(v2_unsupported);
+        let reply = answer(&header, &input);
+        self.objects.v2_requests.push((header, input));
+        let answers = V2Completion::decode(&reply).is_ok_and(|done| {
+            done.check(header.sequence, reply.len() as u64, capacity)
+                .is_ok()
+        });
+        let result = if answers {
+            self.buffers[index].bytes[start..start + reply.len()].copy_from_slice(&reply);
+            reply.len() as u64
+        } else {
+            STATUS_EIO
+        };
+        self.objects.next_request += 1;
+        let request_id = self.objects.next_request;
+        self.objects.done.push((request_id, result, Vec::new()));
+        request_id
+    }
+
+    /// The kernel's v2 authorisation (`object_v2::v2_boundary`, #537): only a folder
+    /// directory's capability (a fixed folder or a folder handle) other than the apps folder's
+    /// carries v2, so a plain object capability, a table directory and an unknown handle are
+    /// refused `EACCES`. Within it, the request reaches what the v1 op of the same rights
+    /// reaches: the folder's own id or a store id (a rename's or a link's destination folder
+    /// too), and a change needs a handle with `WRITE`. The capabilities the fake grants are
+    /// not bound to an epoch (`ResourceRef::object`), as the kernel's folder grants and folder
+    /// handles are not, so no header epoch is refused.
+    fn v2_authorise(&self, handle: u64, header: &V2Header) -> Result<(), u64> {
+        let directory = self
+            .objects
+            .directories
+            .iter()
+            .find(|grant| grant.0 == handle)
+            .map(|&(_, directory)| directory)
+            .ok_or(STATUS_EACCES)?;
+        if !is_folder_directory(directory)
+            || directory == clean_slate_native_abi::apps::APPS_DIRECTORY_ID
+        {
+            return Err(STATUS_EACCES);
+        }
+        let reaches = |id: u64| id == directory || is_tree_id(id);
+        let destination = matches!(header.op, V2Op::Rename | V2Op::Link);
+        let reads = matches!(
+            header.op,
+            V2Op::Lookup | V2Op::List | V2Op::ReadAt | V2Op::OpenFolder
+        );
+        if !reaches(header.object_id)
+            || (destination && !reaches(header.arg))
+            || (!reads && self.objects.read_only.contains(&handle))
+        {
+            return Err(STATUS_EACCES);
+        }
+        Ok(())
     }
 
     /// Runs one request through folder directory `directory` (#509): the target is admitted
@@ -825,6 +1027,10 @@ impl FakeKernel {
         let id = submit.object_id;
         if self.objects.gone.contains(&id) {
             return (STATUS_ESTALE, Vec::new());
+        }
+        if submit.op == OBJECT_OP_WRITE_AT && self.objects.failing_writes > 0 {
+            self.objects.failing_writes -= 1;
+            return (STATUS_EIO, Vec::new());
         }
         let live: usize = self
             .objects
@@ -962,6 +1168,41 @@ impl FakeKernel {
     /// The server process exits.
     pub fn server_exit(&mut self) {
         self.port.exit_holder(FAKE_SERVER.holder);
+    }
+
+    /// The server restarts at once: the port comes back with the same quota, and every
+    /// client's connection is left gone until it closes it.
+    pub fn server_restart(&mut self) {
+        self.port.restart_server().expect("restart");
+    }
+
+    /// #644: the server is busy for `waits` of the client's work-set waits, then takes every
+    /// record its port holds, so a connection the client closed is let go of.
+    pub fn server_takes_notices_after_waits(&mut self, waits: usize) {
+        self.server_takes_after_waits = Some(waits);
+    }
+
+    /// The client's work-set waits so far, with each one's deadline.
+    pub fn work_set_waits(&self) -> Vec<u64> {
+        self.calls
+            .iter()
+            .filter(|(nr, args)| *nr == SYSCALL_NR_WORK_SET && args[0] == WORK_SET_OP_WAIT)
+            .map(|(_, args)| args[3])
+            .collect()
+    }
+
+    /// The port's `max_connections`.
+    pub fn port_quota(&self) -> u16 {
+        self.port.quota()
+    }
+
+    /// Another client process, pid `holder`, connects to the port and keeps the connection.
+    pub fn connect_other(&mut self, holder: u64) {
+        let cap = self
+            .port
+            .add_client(HolderId(holder))
+            .expect("client capability");
+        self.port.connect(HolderId(holder), cap).expect("connect");
     }
 
     /// Buffers allocated and not yet released.
@@ -1120,7 +1361,12 @@ impl Syscalls for FakeKernel {
             SYSCALL_NR_CAP_OBJECT => self.object_call(args),
             SYSCALL_NR_NETWORK_CAPABILITY => self.net.capability_call(args),
             SYSCALL_NR_NETWORK_REQUEST => self.net.request_call(args),
-            SYSCALL_NR_WORK_SET => 1,
+            SYSCALL_NR_WORK_SET => {
+                if args[0] == WORK_SET_OP_WAIT {
+                    self.server_takes_after_wait();
+                }
+                1
+            }
             clean_slate_native_abi::spawn::SYSCALL_NR_SPAWN => self.spawn.call(args),
             clean_slate_native_abi::resources::SYSCALL_NR_RESOURCES => self.resources.call(args),
             SYSCALL_NR_IPC_SEND => {
@@ -1135,9 +1381,169 @@ impl Syscalls for FakeKernel {
     }
 }
 
+impl FakeKernel {
+    fn server_takes_after_wait(&mut self) {
+        match self.server_takes_after_waits {
+            Some(0 | 1) => {
+                self.server_takes_after_waits = None;
+                while self.port.server_recv().is_ok() {}
+            }
+            Some(left) => self.server_takes_after_waits = Some(left - 1),
+            None => {}
+        }
+    }
+}
+
 fn status_or_zero(result: Result<(), u64>) -> u64 {
     match result {
         Ok(()) => 0,
         Err(status) => status,
+    }
+}
+
+/// #656: the fake's v2 submit, through the runtime's client.
+#[cfg(test)]
+mod v2_tests {
+    use super::*;
+    use crate::buffer::SharedBuffer;
+    use crate::storage::{Folder, StorageV2, V2Target};
+    use crate::Error;
+    use clean_slate_native_abi::apps::APPS_DIRECTORY_ID;
+    use clean_slate_native_abi::directory::{app_state_directory_id, HOME_DIRECTORY_ID};
+
+    const FOLDER: u64 = HOME_DIRECTORY_ID;
+    const FOLDER_HANDLE: u64 = 0x72;
+    const SLICE: usize = 4096;
+
+    fn kernel() -> (FakeKernel, SharedBuffer) {
+        let mut sys = FakeKernel::new();
+        sys.grant_directory(FOLDER_HANDLE, FOLDER);
+        let buffer = SharedBuffer::allocate(&mut sys, SLICE).unwrap();
+        (sys, buffer)
+    }
+
+    /// A v2 `lookup` of `note` in `id` through `handle`: the reply's status, generation and
+    /// output length.
+    fn lookup(
+        sys: &mut FakeKernel,
+        buffer: &mut SharedBuffer,
+        handle: u64,
+        id: u64,
+    ) -> Result<(V2Status, u64, usize), Error> {
+        let mut client = StorageV2::new(handle, buffer, 0, SLICE)?;
+        let reply = client.lookup(sys, V2Target { id, epoch: 0 }, b"note")?;
+        Ok((reply.status, reply.generation, reply.output.len()))
+    }
+
+    #[test]
+    fn a_folder_directory_reaches_todays_service() {
+        let (mut sys, mut buffer) = kernel();
+        assert_eq!(
+            lookup(&mut sys, &mut buffer, FOLDER_HANDLE, FOLDER),
+            Ok((V2Status::Unsupported, 0, 0))
+        );
+        let [(header, input)] = sys.v2_requests() else {
+            panic!("one request: {:?}", sys.v2_requests());
+        };
+        assert_eq!(header.op, V2Op::Lookup);
+        assert_eq!(header.object_id, FOLDER);
+        assert_eq!(header.sequence, 1);
+        assert_eq!(input, b"note");
+        // The poll took the request: nothing is left done.
+        assert!(sys.objects.done.is_empty());
+    }
+
+    /// Every capability the kernel's v2 boundary refuses is refused `EACCES` at submit, and
+    /// nothing reaches the service.
+    #[test]
+    fn only_a_folder_directory_other_than_the_apps_folder_carries_v2() {
+        let (mut sys, mut buffer) = kernel();
+        let table = 0x004E_0000;
+        let state = app_state_directory_id(7);
+        sys.grant_directory(0x80, table);
+        sys.grant_directory(0x81, state);
+        sys.grant_directory(0x82, APPS_DIRECTORY_ID);
+        sys.grant_object(0x83, 0x5100_0001, true);
+        for (handle, id) in [
+            (0x80, table),
+            (0x81, state),
+            (0x82, APPS_DIRECTORY_ID),
+            (0x83, 0x5100_0001),
+            (0x99, FOLDER),
+            // A fixed id outside the folder's reach, through the folder's own capability.
+            (FOLDER_HANDLE, table),
+        ] {
+            assert_eq!(
+                lookup(&mut sys, &mut buffer, handle, id),
+                Err(Error::Failed(STATUS_EACCES)),
+                "{handle:#x} {id:#x}"
+            );
+        }
+        assert!(sys.v2_requests().is_empty());
+    }
+
+    /// A folder handle opened without `WRITE` carries a v2 read but not a change.
+    #[test]
+    fn a_read_only_folder_handle_carries_no_change() {
+        let (mut sys, mut buffer) = kernel();
+        let home = Folder::new(FOLDER_HANDLE, FOLDER);
+        let a = home.create_folder(&mut sys, b"a").unwrap();
+        let opened = home.open(&mut sys, &a, Rights::READ).unwrap();
+        let target = V2Target {
+            id: opened.id(),
+            epoch: 0,
+        };
+        let mut client = StorageV2::new(opened.handle(), &mut buffer, 0, SLICE).unwrap();
+        assert_eq!(
+            client
+                .lookup(&mut sys, target, b"x")
+                .map(|reply| reply.status),
+            Ok(V2Status::Unsupported)
+        );
+        assert_eq!(
+            client.commit(&mut sys, target).map(|reply| reply.status),
+            Err(Error::Failed(STATUS_EACCES))
+        );
+    }
+
+    /// The kernel checks the service's completion before it writes it: one for another
+    /// sequence fails the request `EIO` and leaves the slice as the client left it.
+    #[test]
+    fn a_completion_that_does_not_answer_the_request_is_eio() {
+        let (mut sys, mut buffer) = kernel();
+        sys.v2_answer(|header, input| {
+            let mut reply = v2_unsupported(header, input);
+            reply[8] ^= 1;
+            reply
+        });
+        assert_eq!(
+            lookup(&mut sys, &mut buffer, FOLDER_HANDLE, FOLDER),
+            Err(Error::Failed(STATUS_EIO))
+        );
+        // The input is still there, and no completion was written over it.
+        assert_eq!(&buffer.bytes()[..4], b"note");
+        assert_eq!(sys.v2_requests().len(), 1);
+    }
+
+    /// A scripted answer with output reaches the client as written.
+    #[test]
+    fn a_scripted_answer_reaches_the_client() {
+        let (mut sys, mut buffer) = kernel();
+        sys.v2_answer(|header, input| {
+            let mut reply = V2Completion {
+                status: V2Status::NotFound,
+                sequence: header.sequence,
+                generation: 3,
+                returned: input.len() as u64,
+            }
+            .encode()
+            .to_vec();
+            reply.extend_from_slice(input);
+            reply
+        });
+        assert_eq!(
+            lookup(&mut sys, &mut buffer, FOLDER_HANDLE, FOLDER),
+            Ok((V2Status::NotFound, 3, 4))
+        );
     }
 }

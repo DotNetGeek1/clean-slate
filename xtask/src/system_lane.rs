@@ -360,7 +360,7 @@ struct State {
 /// The kernel's launch audit for a network instance must be exactly the row's grants.
 fn expected_network_authority(pid: u64) -> String {
     format!(
-        "[SVC ] authority service={NETWORK_SERVICE} pid={pid} lifecycle-control=0 console=0 block-device=0 object-service=0 network=1 net-client=0 net-client-entitlement=0 tmp-objects=0 gfx-serve=0 gfx-shell=0 gfx-client=0 gfx-settings=0 display=0 input=0 audit-read=0 audit-store=0 con-serve=0 con-device=0 con-client=0 launch-serve=0 launch-client=0 power=0 observe=0 ledger-serve=0 ledger-read=0 ledger-names=0 other=0 revoked=0 allowance=0 owned-endpoints=0 ports=0 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=1 linux=0 console-input=0 matches-manifest=1"
+        "[SVC ] authority service={NETWORK_SERVICE} pid={pid} lifecycle-control=0 console=0 block-device=0 object-service=0 network=1 net-client=0 net-client-entitlement=0 tmp-objects=0 gfx-serve=0 gfx-shell=0 gfx-client=0 gfx-settings=0 display=0 input=0 audit-read=0 audit-store=0 con-serve=0 con-device=0 con-client=0 launch-serve=0 launch-client=0 launch-start-with=0 power=0 observe=0 ledger-serve=0 ledger-read=0 ledger-names=0 app-names=0 other=0 revoked=0 allowance=0 owned-endpoints=0 ports=0 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=1 linux=0 console-input=0 matches-manifest=1"
     )
 }
 
@@ -507,7 +507,7 @@ fn check_audit_flood(segment: &str, state: State) -> Result<State, String> {
         let about_flood = if let Some(rest) = line.strip_prefix('#') {
             let seq = rest.split(' ').next().and_then(|seq| seq.parse().ok());
             seq.is_some_and(|seq| flood.contains(&seq))
-        } else if line.starts_with("lost ") {
+        } else if line.starts_with("lost ") && line.contains(" missing=") {
             let (start, missing) = (number(line, "first")?, number(line, "missing")?);
             start < flood.end && flood.start < start + missing
         } else {
@@ -768,7 +768,7 @@ fn check_audit_fault(segment: &str, state: State) -> Result<State, String> {
                 .and_then(|sequence| sequence.parse().ok())
                 .unwrap_or(0);
             sequence <= printed
-        } else if line.starts_with("lost ") {
+        } else if line.starts_with("lost ") && line.contains(" missing=") {
             number(line, "first")? + number(line, "missing")? - 1 <= printed
         } else {
             false
@@ -2172,7 +2172,7 @@ mod tests {
             "#300 n=100 folded",
             "lost first=280 missing=20",
             "lost first=300 missing=5",
-            "lost first=300 missing=1 holder=4",
+            "lost first=300 missing=1 who=4",
         ] {
             let text = flood().replace(
                 &prompt_line(),

@@ -69,6 +69,20 @@ pub const LEDGER_PAGE_ROWS: usize = 8;
 pub const LEDGER_DISCONNECT_OVERRUN: u32 = 1;
 /// Name bytes a [`FileRow`] carries: a whole directory name.
 pub const LEDGER_FILE_NAME_BYTES: usize = 28;
+/// How much of `name` a ledger file name keeps: all of it when it fits
+/// [`LEDGER_FILE_NAME_BYTES`], else the longest prefix that ends on a character boundary of its
+/// UTF-8 (on a byte boundary when it is not UTF-8).
+pub fn ledger_name_len(name: &[u8]) -> usize {
+    if name.len() <= LEDGER_FILE_NAME_BYTES {
+        return name.len();
+    }
+    match core::str::from_utf8(&name[..LEDGER_FILE_NAME_BYTES]) {
+        Ok(_) => LEDGER_FILE_NAME_BYTES,
+        Err(error) if error.error_len().is_none() => error.valid_up_to(),
+        Err(_) => LEDGER_FILE_NAME_BYTES,
+    }
+}
+
 /// Name bytes a [`DestinationRow`] for a looked-up name carries; a longer name is cut.
 pub const LEDGER_LOOKUP_NAME_BYTES: usize = 24;
 
@@ -84,6 +98,9 @@ pub const LEDGER_FLAG_CAPABILITY: u8 = 1 << 6;
 /// On an [`AppRow`] and the [`ProgramRow`] before it: a closed summary (#525), the activity of
 /// a program number under a name the program table no longer gives it.
 pub const LEDGER_FLAG_CLOSED: u8 = 1 << 7;
+/// On a [`FileRow`] (#561): the file is in the apps folder, not in home. The bit is
+/// [`LEDGER_FLAG_CAPABILITY`]'s, which only refusal rows carry.
+pub const LEDGER_FLAG_APPS: u8 = 1 << 6;
 
 const TAG_APP: u8 = 1;
 const TAG_FILE: u8 = 2;
@@ -108,6 +125,11 @@ pub enum LedgerQuery {
     /// The clipboard pastes one app received, by the app they came from, as [`PasteRow`]s
     /// (#507).
     Pastes = 5,
+    /// #623: the file repeat accesses the storage service reported it lost before counting
+    /// them (its access ledger was full), as the kernel recorded them, naming no app. The
+    /// answer is a [`PageEnd`] alone whose `rolled` holds that count; `app` and `cursor` are
+    /// ignored.
+    RepeatsLost = 7,
 }
 
 impl LedgerQuery {
@@ -118,6 +140,7 @@ impl LedgerQuery {
             3 => Some(Self::Destinations),
             4 => Some(Self::Refusals),
             5 => Some(Self::Pastes),
+            7 => Some(Self::RepeatsLost),
             _ => None,
         }
     }
@@ -172,6 +195,118 @@ impl LedgerRequest {
             since_unix_ns: u64_at(frame, 24),
         })
     }
+}
+
+/// #624: the request byte (offset 4, where a [`LedgerRequest`] has its query) of a
+/// [`ClearNamesRequest`]. No [`LedgerQuery`] has it, so a reader's decode refuses the frame.
+pub const LEDGER_OP_CLEAR_NAMES: u8 = 6;
+
+/// Which kept file names a [`ClearNamesRequest`] clears (#624).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClearScope {
+    /// Every app's.
+    All = 1,
+    /// One app's.
+    App = 2,
+    /// One file of one app.
+    File = 3,
+}
+
+impl ClearScope {
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            1 => Some(Self::All),
+            2 => Some(Self::App),
+            3 => Some(Self::File),
+            _ => None,
+        }
+    }
+}
+
+/// #624: ask the audit service to forget the names it keeps for gone files (the names an app's
+/// own folder gave them, #573). It needs `Rights::LEDGER_CLEAR` on the ledger port beside
+/// `LEDGER_READ`; only the native shells' `Grant::LedgerClearer` gives it. The kernel looks at
+/// every such request when the audit service receives it and records it, allowed or refused
+/// (`kernel/src/service/ledger_clear.rs`), so the clear itself is on the audit chain. The
+/// record names the requester, the ledger port and the `ledger_clear` right, and nothing of
+/// the request: not its scope, app or file id, and never a name.
+///
+/// Frame: 0 magic, 4 [`LEDGER_OP_CLEAR_NAMES`], 5 scope, 16 app (0 for [`ClearScope::All`]),
+/// 24 object (the file's store id, 0 unless [`ClearScope::File`]); the rest zero. The answer is
+/// one [`PageEnd`]: `matching` the names cleared, or status [`LedgerStatus::Refused`] without
+/// the right.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClearNamesRequest {
+    pub scope: ClearScope,
+    pub app: u64,
+    pub object: u64,
+}
+
+impl ClearNamesRequest {
+    pub fn encode(&self) -> Frame {
+        let mut frame = [0u8; PORT_FRAME_BYTES];
+        frame[..4].copy_from_slice(&LEDGER_REQUEST_MAGIC);
+        frame[4] = LEDGER_OP_CLEAR_NAMES;
+        frame[5] = self.scope as u8;
+        frame[16..24].copy_from_slice(&self.app.to_le_bytes());
+        frame[24..32].copy_from_slice(&self.object.to_le_bytes());
+        frame
+    }
+
+    /// `None` for a frame that is not a well-formed clear: a scope with an app or object it
+    /// does not take, or a nonzero byte outside the fields.
+    pub fn decode(frame: &Frame) -> Option<Self> {
+        if !Self::is_clear(frame)
+            || frame[6..16].iter().any(|&b| b != 0)
+            || frame[32..].iter().any(|&b| b != 0)
+        {
+            return None;
+        }
+        let request = Self {
+            scope: ClearScope::from_u8(frame[5])?,
+            app: u64_at(frame, 16),
+            object: u64_at(frame, 24),
+        };
+        let fits = match request.scope {
+            ClearScope::All => request.app == 0 && request.object == 0,
+            ClearScope::App => request.app != 0 && request.object == 0,
+            ClearScope::File => request.app != 0 && request.object != 0,
+        };
+        fits.then_some(request)
+    }
+
+    /// Whether `frame` asks for a clear at all, well formed or not: the magic and the clear
+    /// byte. The kernel records every such request, so a malformed one is no way around the
+    /// record.
+    pub fn is_clear(frame: &Frame) -> bool {
+        frame[..4] == LEDGER_REQUEST_MAGIC && frame[4] == LEDGER_OP_CLEAR_NAMES
+    }
+
+    /// How the request `frame`, from a connection whose capability holds `rights` (the bits on
+    /// the request's kernel envelope), is judged: `None` when it is no clear; refused without
+    /// `LEDGER_CLEAR`, whatever else it holds; else allowed when well formed, malformed
+    /// otherwise. The kernel records the refused and allowed ones when the audit service
+    /// receives them, and the service answers by this same judgement, so the two agree.
+    pub fn judge(frame: &Frame, rights: u32) -> Option<ClearJudgement> {
+        if !Self::is_clear(frame) {
+            return None;
+        }
+        if rights & clean_slate_capability::Rights::LEDGER_CLEAR.bits() == 0 {
+            return Some(ClearJudgement::Refused);
+        }
+        Some(Self::decode(frame).map_or(ClearJudgement::Malformed, ClearJudgement::Allowed))
+    }
+}
+
+/// [`ClearNamesRequest::judge`]'s answer for a clear.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClearJudgement {
+    /// The connection lacks `LEDGER_CLEAR`.
+    Refused,
+    /// The connection holds it, and the frame is no well-formed clear.
+    Malformed,
+    Allowed(ClearNamesRequest),
 }
 
 /// When a row's first or last record was read.
@@ -277,7 +412,9 @@ pub struct FileRow {
     pub count: u32,
     pub first: Seen,
     pub last: Seen,
-    /// [`LEDGER_FLAG_GONE`], [`LEDGER_FLAG_DOCUMENTS`], [`LEDGER_FLAG_NAME_UNREAD`].
+    /// [`LEDGER_FLAG_GONE`], [`LEDGER_FLAG_DOCUMENTS`], [`LEDGER_FLAG_NAME_UNREAD`],
+    /// [`LEDGER_FLAG_APPS`] (#561), and (#573) [`LEDGER_FLAG_NAME_CUT`] when the name was
+    /// longer than [`LEDGER_FILE_NAME_BYTES`] and is cut at a character boundary.
     pub name_flags: u8,
     pub name: [u8; LEDGER_FILE_NAME_BYTES],
     pub name_len: u8,
@@ -366,7 +503,8 @@ pub struct PageEnd {
     pub next: u32,
     /// Rows the request matches in all.
     pub matching: u32,
-    /// Rows the list has rolled off over its life (apps for [`LedgerQuery::Apps`]).
+    /// Rows the list has rolled off over its life (apps for [`LedgerQuery::Apps`]); for
+    /// [`LedgerQuery::RepeatsLost`], the repeats lost (#623).
     pub rolled: u64,
 }
 
@@ -381,6 +519,9 @@ pub enum LedgerStatus {
     BadRequest = 2,
     /// The ledger is not loaded (the store failed); nothing can be listed.
     Unavailable = 3,
+    /// #624: a [`ClearNamesRequest`] on a connection whose capability lacks
+    /// `Rights::LEDGER_CLEAR`. Nothing was cleared; the kernel recorded the refusal.
+    Refused = 4,
 }
 
 impl LedgerStatus {
@@ -390,6 +531,7 @@ impl LedgerStatus {
             1 => Some(Self::NoSuchApp),
             2 => Some(Self::BadRequest),
             3 => Some(Self::Unavailable),
+            4 => Some(Self::Refused),
             _ => None,
         }
     }
@@ -440,7 +582,11 @@ impl LedgerRow {
                 f[0] = TAG_FILE;
                 f[1] = row.modes;
                 flags = row.name_flags
-                    & (LEDGER_FLAG_GONE | LEDGER_FLAG_DOCUMENTS | LEDGER_FLAG_NAME_UNREAD);
+                    & (LEDGER_FLAG_GONE
+                        | LEDGER_FLAG_DOCUMENTS
+                        | LEDGER_FLAG_NAME_UNREAD
+                        | LEDGER_FLAG_APPS
+                        | LEDGER_FLAG_NAME_CUT);
                 let len = usize::from(row.name_len).min(LEDGER_FILE_NAME_BYTES);
                 f[3] = len as u8;
                 put_seen(&mut f, &mut flags, row.first, row.last, 4, 20);
@@ -546,7 +692,11 @@ impl LedgerRow {
                     first,
                     last,
                     name_flags: flags
-                        & (LEDGER_FLAG_GONE | LEDGER_FLAG_DOCUMENTS | LEDGER_FLAG_NAME_UNREAD),
+                        & (LEDGER_FLAG_GONE
+                            | LEDGER_FLAG_DOCUMENTS
+                            | LEDGER_FLAG_NAME_UNREAD
+                            | LEDGER_FLAG_APPS
+                            | LEDGER_FLAG_NAME_CUT),
                     name,
                     name_len: len as u8,
                 })
@@ -646,6 +796,19 @@ mod tests {
         let mut pastes = LedgerRequest::new(LedgerQuery::Pastes, 0x5306);
         pastes.cursor = 8;
         assert_eq!(LedgerRequest::decode(&pastes.encode()), Some(pastes));
+        // #623: the repeats-lost query.
+        let lost = LedgerRequest::new(LedgerQuery::RepeatsLost, 0);
+        assert_eq!(LedgerRequest::decode(&lost.encode()), Some(lost));
+        // #656: no query shares the clear's request byte. RepeatsLost once did (both were
+        // 6), so the audit service judged every repeats-lost query a malformed clear and the
+        // kernel recorded it as a clear request: `ledger` never showed the count in a boot.
+        for raw in 0..=u8::MAX {
+            if let Some(query) = LedgerQuery::from_u8(raw) {
+                assert_ne!(query as u8, LEDGER_OP_CLEAR_NAMES, "{query:?}");
+                let frame = LedgerRequest::new(query, 0x5400).encode();
+                assert!(!ClearNamesRequest::is_clear(&frame), "{query:?}");
+            }
+        }
         let mut bad = frame;
         bad[4] = 9;
         assert_eq!(LedgerRequest::decode(&bad), None);
@@ -655,6 +818,94 @@ mod tests {
         let mut bad = frame;
         bad[0] = b'X';
         assert_eq!(LedgerRequest::decode(&bad), None);
+    }
+
+    /// #624: a clear round-trips, a reader's decode refuses it, and a scope with fields it does
+    /// not take is refused; any frame with the clear byte is a clear to the kernel.
+    #[test]
+    fn clear_requests_round_trip_and_ill_fitting_ones_are_refused() {
+        let cases = [
+            ClearNamesRequest {
+                scope: ClearScope::All,
+                app: 0,
+                object: 0,
+            },
+            ClearNamesRequest {
+                scope: ClearScope::App,
+                app: 0x5306,
+                object: 0,
+            },
+            ClearNamesRequest {
+                scope: ClearScope::File,
+                app: 0x5306,
+                object: 0x8000_0000_0000_000b,
+            },
+        ];
+        for request in cases {
+            let frame = request.encode();
+            assert_eq!(ClearNamesRequest::decode(&frame), Some(request));
+            assert!(ClearNamesRequest::is_clear(&frame));
+            assert_eq!(LedgerRequest::decode(&frame), None, "not a query");
+        }
+        let ill = [
+            (ClearScope::All, 5, 0),
+            (ClearScope::All, 0, 5),
+            (ClearScope::App, 0, 0),
+            (ClearScope::App, 5, 5),
+            (ClearScope::File, 0, 5),
+            (ClearScope::File, 5, 0),
+        ];
+        for (scope, app, object) in ill {
+            let frame = ClearNamesRequest { scope, app, object }.encode();
+            assert_eq!(ClearNamesRequest::decode(&frame), None, "{scope:?}");
+            assert!(ClearNamesRequest::is_clear(&frame));
+        }
+        let good = cases[2].encode();
+        for at in [5, 6, 15, 32, 63] {
+            let mut bad = good;
+            bad[at] = if at == 5 { 9 } else { 1 };
+            assert_eq!(ClearNamesRequest::decode(&bad), None, "byte {at}");
+        }
+        let query = LedgerRequest::new(LedgerQuery::Files, 0x5306).encode();
+        assert!(!ClearNamesRequest::is_clear(&query));
+        assert_eq!(LedgerStatus::from_u8(4), Some(LedgerStatus::Refused));
+        assert_eq!(LedgerStatus::from_u8(5), None);
+    }
+
+    /// #624: the clear right decides first; a query is no clear whatever the rights.
+    #[test]
+    fn a_clear_is_judged_on_the_envelopes_rights() {
+        use clean_slate_capability::Rights;
+        let read = Rights::LEDGER_READ.bits();
+        let clear = Rights::LEDGER_READ.union(Rights::LEDGER_CLEAR).bits();
+        let request = ClearNamesRequest {
+            scope: ClearScope::App,
+            app: 0x5306,
+            object: 0,
+        };
+        let frame = request.encode();
+        assert_eq!(
+            ClearNamesRequest::judge(&frame, read),
+            Some(ClearJudgement::Refused)
+        );
+        assert_eq!(
+            ClearNamesRequest::judge(&frame, clear),
+            Some(ClearJudgement::Allowed(request))
+        );
+        let mut bad = frame;
+        bad[40] = 1;
+        assert_eq!(
+            ClearNamesRequest::judge(&bad, read),
+            Some(ClearJudgement::Refused),
+            "malformed without the right is still a refused clear"
+        );
+        assert_eq!(
+            ClearNamesRequest::judge(&bad, clear),
+            Some(ClearJudgement::Malformed)
+        );
+        let query = LedgerRequest::new(LedgerQuery::Files, 0x5306).encode();
+        assert_eq!(ClearNamesRequest::judge(&query, clear), None);
+        assert_eq!(ClearNamesRequest::judge(&query, 0), None);
     }
 
     #[test]

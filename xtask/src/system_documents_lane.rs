@@ -49,7 +49,8 @@ use crate::system_monitor_lane::{
 use crate::system_shell::lines;
 use crate::system_shutdown_lane::OFF_LINE;
 use crate::system_terminal_lane::{
-    config, created_origin, key_actions, launched_pid, text_keys, Lane, HOOKS_FEATURE, START,
+    config, key_actions, launched_pid, launched_window, text_keys, wait_boot_windows, Lane,
+    HOOKS_FEATURE, START,
 };
 use crate::{workspace_root, XtaskError};
 
@@ -81,9 +82,9 @@ const FORBIDDEN: [&str; 11] = [
 ];
 
 /// The serial shell's manifest row.
-const SHELL_ROW: u32 = 0x5400;
+pub(crate) const SHELL_ROW: u32 = 0x5400;
 /// The name New gives the first file.
-const NAME: &str = "Untitled";
+pub(crate) const NAME: &str = "Untitled";
 const RECOVERY: &str = "Untitled.unsaved";
 /// The two lines typed into the new file, each ended by Enter.
 const LINES: [&str; 2] = ["hello from clean-slate", "second line"];
@@ -103,7 +104,7 @@ fn recovery_text() -> String {
 }
 
 /// One of Documents' `[DOC ]` lines from `pid`, as the text after `[DOC ] {prefix}`.
-fn doc_line(segment: &str, pid: u64, prefix: &str) -> Option<String> {
+pub(crate) fn doc_line(segment: &str, pid: u64, prefix: &str) -> Option<String> {
     let want = format!("[IPC ] console pid={pid}: [DOC ] {prefix}");
     lines(segment)
         .filter_map(|line| line.find(&want).map(|at| &line[at + want.len()..]))
@@ -169,7 +170,7 @@ fn check_started(segment: &str, files: u64) -> Result<u64, String> {
 }
 
 /// `[DOC ] {what} name={name} bytes={bytes}` from `pid`.
-fn check_named(
+pub(crate) fn check_named(
     segment: &str,
     pid: u64,
     what: &str,
@@ -206,7 +207,7 @@ fn check_stop(segment: &str, pid: u64, draft: bool) -> Result<(), String> {
 
 /// #464: what Documents `pid` restored from its state directory at launch:
 /// `[DOC ] state {want}`.
-fn check_state(segment: &str, pid: u64, want: &str) -> Result<(), String> {
+pub(crate) fn check_state(segment: &str, pid: u64, want: &str) -> Result<(), String> {
     match doc_line(segment, pid, "state ").as_deref() {
         Some(got) if got == want => Ok(()),
         Some(other) => Err(format!(
@@ -233,7 +234,7 @@ fn listed_by_shell(segment: &str, shell: u64, name: &str) -> Result<(), String> 
 }
 
 /// A window-coordinate point as the compositor sends it.
-fn motion(at: Point) -> Event {
+pub(crate) fn motion(at: Point) -> Event {
     Event::PointerMotion {
         time_ns: 0,
         x: Fixed24_8(at.x << 8),
@@ -292,7 +293,7 @@ fn host_render(shown: Shown) -> Vec<u8> {
     pixels
 }
 
-fn new_button() -> Point {
+pub(crate) fn new_button() -> Point {
     center(button_rect(Button::New, None).expect("the New button"))
 }
 
@@ -366,9 +367,16 @@ fn check_dirty(shot: &Screenshot, origin: Point, name: &str) -> Result<(), Strin
     }
 }
 
+/// The window of Documents `pid`, started from the rail: the one the compositor names by that
+/// pid after its launch, not a boot window or another app's that maps meanwhile.
+fn documents_window(segment: &str, pid: u64) -> Result<Point, String> {
+    launched_window(segment, DOCUMENTS, pid)
+        .ok_or_else(|| format!("no [WIN ] created line of Documents pid={pid}"))
+}
+
 impl Lane {
     /// Clicks the Documents window (content at `origin`) at `at` in window coordinates.
-    fn click_documents(&mut self, origin: Point, at: Point) -> Result<(), XtaskError> {
+    pub(crate) fn click_documents(&mut self, origin: Point, at: Point) -> Result<(), XtaskError> {
         self.move_to(Point {
             x: origin.x + at.x,
             y: origin.y + at.y,
@@ -387,15 +395,17 @@ impl Lane {
     }
 
     /// Starts Documents from the rail with `files` listed and raises its window: its pid and
-    /// where its content is.
-    fn open_documents(&mut self, files: u64) -> Result<(u64, Point), XtaskError> {
+    /// where its content is. It waits for the desktop's boot windows first, so Documents'
+    /// window does not open under one that maps later.
+    pub(crate) fn open_documents(&mut self, files: u64) -> Result<(u64, Point), XtaskError> {
+        wait_boot_windows(&mut self.session, "SDC ")?;
         let pid = self.rail_click(DOCUMENTS_SLOT, "documents start", &mut |segment| {
             check_started(segment, files)
         })?;
         let origin = self
             .session
             .wait("documents window", STEP_TIMEOUT, &mut |segment| {
-                created_origin(segment).ok_or_else(|| "no [WIN ] created line".to_owned())
+                documents_window(segment, pid)
             })?;
         // A window that maps while another has focus opens behind it; the second click raises it.
         self.rail_switch(DOCUMENTS_SLOT, DOCUMENTS_NAME)?;
@@ -418,7 +428,7 @@ impl Lane {
     }
 
     /// Runs `command` in the serial shell and waits for `check`.
-    fn serial(
+    pub(crate) fn serial(
         &mut self,
         what: &str,
         command: &str,
@@ -431,7 +441,7 @@ impl Lane {
     }
 }
 
-const CTRL_S: [InputAction; 4] = [
+pub(crate) const CTRL_S: [InputAction; 4] = [
     InputAction::Key {
         qcode: QCode::CTRL,
         down: true,
@@ -502,6 +512,7 @@ fn write(disk: &Path, fixture_port: u16) -> Result<(), XtaskError> {
     let (mut lane, shell) = boot(disk, fixture_port, LOGS[0])?;
 
     println!("\n[SDC ] step: open Documents from the rail");
+    // Each boot is its own QEMU session: the boot windows are the only ones up.
     let (documents, origin) = lane.open_documents(0)?;
     if let Err(error) = check_state(&lane.session.transcript(), documents, "last=- source=none") {
         return lane.session.fail(error);
@@ -653,7 +664,7 @@ mod tests {
         format!(
             "[IPC ] console pid=7: [SHELL] rail start=documents\n\
              [SVC ] launch service={DOCUMENTS} pid={DOC} gen=1\n\
-             [SVC ] authority service={DOCUMENTS} pid={DOC} lifecycle-control=0 console=1 block-device=0 object-service=0 network=0 net-client=0 net-client-entitlement=0 tmp-objects=2 gfx-serve=0 gfx-shell=0 gfx-client=1 gfx-settings=0 display=0 input=0 audit-read=0 audit-store=0 con-serve=0 con-device=0 con-client=1 launch-serve=0 launch-client=0 power=0 observe=0 ledger-serve=0 ledger-read=0 ledger-names=0 other=0 revoked=0 allowance=0 outside=0 matches-manifest=1\n\
+             [SVC ] authority service={DOCUMENTS} pid={DOC} lifecycle-control=0 console=1 block-device=0 object-service=0 network=0 net-client=0 net-client-entitlement=0 tmp-objects=2 gfx-serve=0 gfx-shell=0 gfx-client=1 gfx-settings=0 display=0 input=0 audit-read=0 audit-store=0 con-serve=0 con-device=0 con-client=1 launch-serve=0 launch-client=0 launch-start-with=0 power=0 observe=0 ledger-serve=0 ledger-read=0 ledger-names=0 app-names=0 other=0 revoked=0 allowance=0 outside=0 matches-manifest=1\n\
              [IPC ] console pid={DOC}: [DOC ] start\n\
              [IPC ] console pid={DOC}: [DOC ] ready files={files}\n"
         )
@@ -678,6 +689,34 @@ mod tests {
         assert!(check_started(&no_folder, 0).is_err());
         let audit = started(0).replace("matches-manifest=1", "matches-manifest=0");
         assert!(check_started(&audit, 0).is_err());
+    }
+
+    /// #604, #613: Documents' window is the one the compositor names by Documents' pid. A boot
+    /// window that maps after the rail click and after Documents' launch is not Documents', nor
+    /// is another app's window that maps before Documents' own, nor a line before the launch.
+    #[test]
+    fn documents_window_is_the_one_named_by_its_pid() {
+        let compositor = |line: &str| format!("[IPC ] console pid=4: [WIN ] {line}\n");
+        let (head, tail) = started(0)
+            .split_once("[IPC ] console pid=33: [DOC ] start\n")
+            .map(|(head, tail)| (head.to_owned(), tail.to_owned()))
+            .unwrap();
+        let early = format!(
+            "{}{head}[IPC ] console pid={DOC}: [DOC ] start\n{}{tail}",
+            compositor(&format!("created x=89 y=33 windows=1 pid={DOC}")),
+            compositor("created x=153 y=97 windows=2 pid=13"),
+        );
+        assert!(documents_window(&early, DOC).is_err());
+        let segment = format!(
+            "{early}{}{}",
+            compositor("created x=185 y=129 windows=3 pid=17"),
+            compositor(&format!("created x=217 y=161 windows=4 pid={DOC}")),
+        );
+        assert_eq!(
+            documents_window(&segment, DOC),
+            Ok(Point { x: 217, y: 161 })
+        );
+        assert!(documents_window(&segment, DOC + 1).is_err());
     }
 
     #[test]

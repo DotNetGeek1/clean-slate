@@ -72,6 +72,13 @@ impl<P: WindowPolicy> Compositor<P> {
             .then_some(window)
     }
 
+    /// The kernel-stamped pid of the client that owns `key`, as the window list reports it.
+    /// `None` when `key` is not in the scene or its client has no identity.
+    pub fn client_pid(&self, key: SurfaceKey) -> Option<u64> {
+        let entry = self.scene.entry(key)?;
+        self.clients[entry.client].identity.map(|id| id.pid)
+    }
+
     /// `key` is a listed toplevel the window manager has minimised (#357).
     pub fn is_minimized(&self, key: SurfaceKey) -> bool {
         self.listed_window(key)

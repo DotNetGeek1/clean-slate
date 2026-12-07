@@ -19,8 +19,13 @@
 //! 7. **Compositor fault** (`0x1D`) and 8. **input after its restart**: a click reaches the new
 //!    app through the re-bound seat.
 //! 9. **Whole transcript**: launch counts per row, one `[PROC] fault` per injected fault, the
-//!    first app's input lines (ending with the held key's growing `s` run), where each app window was created, and every `[IDLE ] quiet`
-//!    stretch with `presents=0`.
+//!    first app's input lines (ending with the held key's growing `s` run), each app instance's
+//!    window where the cascade put it (found by the instance's pid) and no other window, and
+//!    every `[IDLE ] quiet` stretch with `presents=0`.
+//!
+//! Each app instance's window is found by its owner's pid in the compositor's `[WIN ] created`
+//! line ([`launched_window`]), and the lane checks it is at the expected cascade origin before it
+//! clicks or captures there.
 //!
 //! Screendumps are taken once the guest has reported a quiet stretch since the last input and
 //! two dumps in a row are identical, and checked against a host render
@@ -50,6 +55,7 @@ use crate::system_desktop::{
 };
 use crate::system_desktop_faults::{desktop_config, Session};
 use crate::system_shell::{console_text, lines};
+use crate::system_terminal_lane::launched_window;
 use crate::{workspace_root, xtask_artifact_root, XtaskError};
 
 const HOOKS_FEATURE: &str = "system-test-hooks";
@@ -333,6 +339,34 @@ impl Lane {
         self.desktop.rows[2].pid
     }
 
+    /// Waits, from the mark, for the current app instance's window, found by its pid from its
+    /// launch line on ([`launched_window`]), and fails unless the compositor created it at
+    /// `expected`: a window another process maps meanwhile is never taken for the app's, and the
+    /// lane clicks and captures only a window it found where it expects it. Returns the app's pid
+    /// with `expected`, for [`check_whole`].
+    fn await_app_window(
+        &mut self,
+        what: &str,
+        expected: Point,
+    ) -> Result<(u64, Point), XtaskError> {
+        let pid = self.app_pid();
+        let at = self.session.wait(
+            &format!("{what}: the app's window"),
+            STEP_TIMEOUT,
+            &mut |segment| {
+                launched_window(segment, DESKTOP_ROWS[2], pid).ok_or_else(|| {
+                    format!("no [WIN ] created line of the app pid={pid} after its launch line")
+                })
+            },
+        )?;
+        if at != expected {
+            return self.fail(format!(
+                "{what}: the app pid={pid}'s window was created at {at:?}, expected {expected:?}"
+            ));
+        }
+        Ok((pid, expected))
+    }
+
     /// Waits for the current app to log `state` (the fields after `state=changed`).
     fn await_app_input(&mut self, what: &str, state: &str) -> Result<(), XtaskError> {
         let line = format!("[IPC ] console pid={}: {APP_INPUT}{state}", self.app_pid());
@@ -516,8 +550,9 @@ fn check_quiet(transcript: &str, captures: usize) -> Result<(), String> {
     Ok(())
 }
 
-/// Everything over the whole transcript.
-fn check_whole(transcript: &str, first_app: u64, created: &[Point]) -> Result<(), String> {
+/// Everything over the whole transcript. `windows` pairs each app instance's pid with the
+/// cascade origin its window must have been created at, in launch order.
+fn check_whole(transcript: &str, first_app: u64, windows: &[(u64, Point)]) -> Result<(), String> {
     for (service, expected) in LAUNCHES {
         let launches = lines(transcript)
             .filter(|line| line.contains(&format!("[SVC ] launch service={service} ")))
@@ -553,18 +588,29 @@ fn check_whole(transcript: &str, first_app: u64, created: &[Point]) -> Result<()
     }
     check_held_key(&first_input[EXPECTED_INPUT.len()..])
         .map_err(|reason| format!("the first app's held key: {reason}"))?;
-    let windows: Vec<Point> = lines(transcript)
+    check_windows(transcript, windows)
+}
+
+/// Each app instance's window, found by its pid from its launch line on ([`launched_window`]),
+/// was created at its expected origin, and the compositor created no other window: the bare
+/// desktop's only windows are its app's, one per instance, in launch order.
+fn check_windows(transcript: &str, windows: &[(u64, Point)]) -> Result<(), String> {
+    for &(pid, expected) in windows {
+        let at = launched_window(transcript, DESKTOP_ROWS[2], pid);
+        if at != Some(expected) {
+            return Err(format!(
+                "the app pid={pid}'s window was created at {at:?}, expected {expected:?}"
+            ));
+        }
+    }
+    let owners = lines(transcript)
         .filter_map(|line| line.find("[WIN ] created ").map(|at| &line[at..]))
-        .filter_map(|line| {
-            Some(Point {
-                x: number(line, "x").ok()? as i32,
-                y: number(line, "y").ok()? as i32,
-            })
-        })
-        .collect();
-    if windows != created {
+        .map(|line| number(line, "pid"))
+        .collect::<Result<Vec<u64>, String>>()?;
+    let apps: Vec<u64> = windows.iter().map(|&(pid, _)| pid).collect();
+    if owners != apps {
         return Err(format!(
-            "app windows created at {windows:?}, expected {created:?}"
+            "windows created for pids {owners:?}, expected one for each app instance {apps:?}"
         ));
     }
     Ok(())
@@ -693,11 +739,17 @@ fn hold_key(lane: &mut Lane) -> Result<(), XtaskError> {
     Ok(())
 }
 
-fn drive(lane: &mut Lane) -> Result<Vec<Point>, XtaskError> {
+/// Drives the lane and returns each app instance's pid with where its window was created.
+fn drive(lane: &mut Lane) -> Result<Vec<(u64, Point)>, XtaskError> {
     let tier = lane.machine.tier;
     let first = window_origin(tier, 0);
     let layout = panel(tier);
     let chrome = chrome(tier);
+    let mut windows = Vec::new();
+
+    // The boot app's launch line is in the boot output: look from the start.
+    lane.session.mark_at(0);
+    windows.push(lane.await_app_window("boot", first)?);
 
     println!("\n[STD ] step: serial shell");
     lane.session.type_serial(b"echo hel''lo-desktop\r")?;
@@ -770,6 +822,7 @@ fn drive(lane: &mut Lane) -> Result<Vec<Point>, XtaskError> {
     lane.button("close", false, &["close"])?;
     lane.await_restart("close", 2, Gone::Closed)?;
     let second = window_origin(tier, 1);
+    windows.push(lane.await_app_window("close", second)?);
     lane.capture("relaunched", Some(second))?;
 
     let third = window_origin(tier, 2);
@@ -779,7 +832,10 @@ fn drive(lane: &mut Lane) -> Result<Vec<Point>, XtaskError> {
         lane.session.type_serial(byte)?;
         lane.await_restart(name, row, Gone::Fault)?;
         match row {
-            2 => lane.capture("recovered", Some(third))?,
+            2 => {
+                windows.push(lane.await_app_window(name, third)?);
+                lane.capture("recovered", Some(third))?;
+            }
             1 => {
                 if lane.app_pid() != app {
                     return lane.fail(format!("{name}: the app pid changed from {app}"));
@@ -787,13 +843,14 @@ fn drive(lane: &mut Lane) -> Result<Vec<Point>, XtaskError> {
                 lane.click_increment("click after the desktop shell restart", third)?;
             }
             _ => {
+                windows.push(lane.await_app_window(name, first)?);
                 lane.pointer = Some(START);
                 lane.capture("restarted", Some(first))?;
                 lane.click_increment("click after the compositor restart", first)?;
             }
         }
     }
-    Ok(vec![first, second, third, first])
+    Ok(windows)
 }
 
 /// The boot is the system image's: init launched the desktop and settled with its eight rows.
@@ -839,9 +896,9 @@ fn run_on(run: &LaneRun, disk: &std::path::Path, fixture_port: u16) -> Result<()
         planned: Vec::new(),
     };
     let first_app = lane.app_pid();
-    let created = drive(&mut lane)?;
+    let windows = drive(&mut lane)?;
     let transcript = lane.session.transcript();
-    if let Err(reason) = check_whole(&transcript, first_app, &created)
+    if let Err(reason) = check_whole(&transcript, first_app, &windows)
         .and_then(|()| check_rows(&transcript))
         .and_then(|()| check_quiet(&transcript, lane.planned.len()))
     {
@@ -897,8 +954,115 @@ pub(crate) fn run() -> Result<(), XtaskError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{check_rows, last_settled, pointer_report, settled_for_batch};
+    use super::{check_rows, check_windows, last_settled, pointer_report, settled_for_batch};
+    use crate::system_desktop::DESKTOP_ROWS;
     use clean_slate_graphics::Point;
+
+    fn app_launch(pid: u64) -> String {
+        format!(
+            "[SVC ] launch service={} pid={pid} gen=1\n",
+            DESKTOP_ROWS[2]
+        )
+    }
+
+    fn created(x: i32, y: i32, windows: u64, pid: u64) -> String {
+        format!("[IPC ] console pid=4: [WIN ] created x={x} y={y} windows={windows} pid={pid}\n")
+    }
+
+    /// The lane's four app instances (boot, after the close, after the app fault, after the
+    /// compositor fault) and where `drive` expects each one's window.
+    const WINDOWS: [(u64, Point); 4] = [
+        (7, Point { x: 121, y: 65 }),
+        (11, Point { x: 153, y: 97 }),
+        (12, Point { x: 185, y: 129 }),
+        (15, Point { x: 121, y: 65 }),
+    ];
+
+    fn run_transcript() -> String {
+        WINDOWS
+            .iter()
+            .map(|&(pid, at)| app_launch(pid) + &created(at.x, at.y, 1, pid))
+            .collect()
+    }
+
+    #[test]
+    fn each_app_window_is_found_by_its_pid_where_the_cascade_put_it() {
+        check_windows(&run_transcript(), &WINDOWS).expect("every app window where expected");
+
+        // The same positions, but an instance's window at another's slot fails by its pid.
+        let swapped = run_transcript()
+            .replace(
+                "x=153 y=97 windows=1 pid=11",
+                "x=185 y=129 windows=1 pid=11",
+            )
+            .replace(
+                "x=185 y=129 windows=1 pid=12",
+                "x=153 y=97 windows=1 pid=12",
+            );
+        let err = check_windows(&swapped, &WINDOWS).unwrap_err();
+        assert!(err.starts_with("the app pid=11's window"), "{err}");
+    }
+
+    #[test]
+    fn another_processs_window_is_never_taken_for_the_apps_and_fails() {
+        // Another process maps a window first, at the app's slot: the app's own window is
+        // still found by its pid, and the extra window fails the whole check.
+        let other_first = run_transcript().replacen(
+            &app_launch(7),
+            &format!("{}{}", created(121, 65, 1, 9), app_launch(7)),
+            1,
+        );
+        let err = check_windows(&other_first, &WINDOWS).unwrap_err();
+        assert!(err.starts_with("windows created for pids [9, 7,"), "{err}");
+
+        // Mapping between the app's launch and its window, it shifts the app's window off its
+        // slot: that fails by the app's pid, not as a window at the wrong position count.
+        let between = run_transcript().replacen(
+            &created(121, 65, 1, 7),
+            &format!("{}{}", created(121, 65, 1, 9), created(153, 97, 2, 7)),
+            1,
+        );
+        let err = check_windows(&between, &WINDOWS).unwrap_err();
+        assert!(
+            err.starts_with("the app pid=7's window was created at Some(Point { x: 153"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_line_with_the_apps_pid_before_its_launch_is_not_its_window() {
+        // pid 11's window line before its launch line: the lookup starts at the launch.
+        let early = run_transcript().replacen(
+            &app_launch(11),
+            &format!("{}{}", created(153, 97, 1, 11), app_launch(11)),
+            1,
+        );
+        let early = early.replacen(
+            &format!("{}{}", app_launch(11), created(153, 97, 1, 11)),
+            &app_launch(11),
+            1,
+        );
+        let err = check_windows(&early, &WINDOWS).unwrap_err();
+        assert!(
+            err.starts_with("the app pid=11's window was created at None"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_missing_or_unowned_window_fails() {
+        let missing = run_transcript().replacen(&created(185, 129, 1, 12), "", 1);
+        assert!(check_windows(&missing, &WINDOWS)
+            .unwrap_err()
+            .starts_with("the app pid=12's window was created at None"));
+        let unowned = format!(
+            "{}[IPC ] console pid=4: [WIN ] created x=1 y=2 windows=2\n",
+            run_transcript()
+        );
+        assert!(check_windows(&unowned, &WINDOWS)
+            .unwrap_err()
+            .contains("no numeric pid="));
+    }
 
     #[test]
     fn a_batch_settled_part_way_is_corrected_only_once_the_guest_is_quiet() {

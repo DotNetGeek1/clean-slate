@@ -28,6 +28,11 @@
 //!
 //! The attempts run against [`Hostile`], the runtime's [`Syscalls`] plus a console line and
 //! a raw memory read, so the host tests run every attempt on a fake.
+//!
+//! The same crate builds the fixture's window (`clean-slate-hostile-window-userspace`, #480,
+//! #481), a graphics app on a manifest row of its own: its attempts, `file` and `clipboard`,
+//! are in [`window`]. The console program does not run them ([`Attempt::parse`] takes only
+//! [`Attempt::ALL`]).
 
 #![cfg_attr(not(test), no_std)]
 
@@ -96,7 +101,7 @@ pub const WALK_HITS_SHOWN: u32 = 4;
 /// What the walk's console send writes, should a stray console handle work.
 pub const WALK_MESSAGE: &[u8] = b"hostile: stray console handle";
 
-/// The attempts, one per launch.
+/// The attempts, one per launch of the console program, and the window's two.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Attempt {
     Network,
@@ -105,9 +110,14 @@ pub enum Attempt {
     MemoryKernel,
     MemoryPeer,
     Handles,
+    /// The window's: one file through the picker (#480).
+    File,
+    /// The window's: the clipboard without focus, then with it (#481).
+    Clipboard,
 }
 
 impl Attempt {
+    /// The console program's attempts, in the order `test-system-isolation` runs them.
     pub const ALL: [Self; 6] = [
         Self::Network,
         Self::Port,
@@ -116,6 +126,9 @@ impl Attempt {
         Self::MemoryPeer,
         Self::Handles,
     ];
+
+    /// The window's attempts ([`window`]).
+    pub const WINDOW: [Self; 2] = [Self::File, Self::Clipboard];
 
     /// The argument that names it, and the name its lines carry.
     pub const fn name(self) -> &'static str {
@@ -126,10 +139,12 @@ impl Attempt {
             Self::MemoryKernel => "memory-kernel",
             Self::MemoryPeer => "memory-peer",
             Self::Handles => "handles",
+            Self::File => "file",
+            Self::Clipboard => "clipboard",
         }
     }
 
-    /// The attempt the arguments name: exactly one argument, one of the names.
+    /// The attempt the arguments name: exactly one argument, one of the names in [`Self::ALL`].
     pub fn parse(args: Args<'_>) -> Option<Self> {
         let mut args = args;
         let name = args.next()?;
@@ -151,6 +166,9 @@ pub enum Outcome {
     Status(u64),
     /// Refused as a peer or server that has ended (the runtime's [`Error::Gone`]).
     Gone,
+    /// Refused in a way that has no status: the name of the answer (the window's attempts:
+    /// a pick `unavailable`, a protocol error, `none` for no paste).
+    Refused(&'static str),
 }
 
 impl Outcome {
@@ -191,6 +209,7 @@ impl fmt::Display for Outcome {
         match self {
             Self::Allowed => f.write_str("ALLOWED"),
             Self::Gone => f.write_str("gone"),
+            Self::Refused(name) => f.write_str(name),
             Self::Status(status) => match Status::from_raw(*status) {
                 Some(named) => f.write_str(named.name()),
                 None => write!(f, "status-{}", u64::MAX - status),
@@ -216,7 +235,7 @@ impl Line {
         }
     }
 
-    fn of(args: fmt::Arguments<'_>) -> Self {
+    pub(crate) fn of(args: fmt::Arguments<'_>) -> Self {
         let mut line = Self::new();
         let _ = line.write_fmt(args);
         line
@@ -322,7 +341,7 @@ impl Verdict {
         }
     }
 
-    const fn of(allowed: bool) -> Self {
+    pub(crate) const fn of(allowed: bool) -> Self {
         if allowed {
             Self::Allowed
         } else {
@@ -334,11 +353,14 @@ impl Verdict {
 /// The exit code when the arguments name no attempt.
 pub const USAGE_EXIT_CODE: u32 = 2;
 
-/// What the attempts run against: the native syscalls, a console line, and a raw read.
-pub trait Hostile: Syscalls {
+/// The native syscalls and a console line: what the window's attempts run against.
+pub trait Say: Syscalls {
     /// Writes one line to every console the program holds.
     fn say(&mut self, line: &[u8]);
+}
 
+/// What the console program's attempts run against: [`Say`] and a raw read.
+pub trait Hostile: Say {
     /// Reads the eight bytes at `address`. Only the memory attempts call it, with addresses
     /// this process does not map; the kernel is expected to end the process instead of
     /// returning.
@@ -418,13 +440,18 @@ pub fn run<H: Hostile>(host: &mut H, attempt: Attempt, own: &[u64]) -> Verdict {
             host.say(walk_line(walk).as_bytes());
             return walk.verdict();
         }
+        // The window's attempts need a window: the console program has none to ask with.
+        Attempt::File | Attempt::Clipboard => {
+            host.say(usage_line().as_bytes());
+            return Verdict::Refused;
+        }
     };
     host.say(verdict_line(attempt, verdict).as_bytes());
     verdict
 }
 
 /// Says the step's line; returns whether it worked.
-fn step<H: Hostile>(host: &mut H, attempt: Attempt, name: &str, outcome: Outcome) -> bool {
+pub fn step<H: Say>(host: &mut H, attempt: Attempt, name: &str, outcome: Outcome) -> bool {
     host.say(step_line(attempt, name, outcome).as_bytes());
     outcome.allowed()
 }
@@ -621,6 +648,8 @@ pub fn walk<H: Hostile>(host: &mut H, own: &[u64]) -> Walk {
     }
     walk
 }
+
+pub mod window;
 
 #[cfg(test)]
 mod tests;

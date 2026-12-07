@@ -22,7 +22,7 @@ use clean_slate_service_fixtures::{
     ObjectServiceRequest, StorageServiceBootstrap, BLOCK_TRANSPORT_MAX_PAYLOAD_BYTES,
     BLOCK_TRANSPORT_REQUEST_BYTES, BLOCK_TRANSPORT_RESPONSE_BYTES, BLOCK_TRANSPORT_VERSION,
     OBJECT_MAX_BUFFER_PAYLOAD_BYTES, OBJECT_MAX_PAYLOAD_BYTES, OBJECT_OP_READ_AT,
-    OBJECT_REQUEST_STAGED, OBJECT_SERVICE_REQUEST_BYTES, OBJECT_STATUS_TOO_LARGE,
+    OBJECT_REQUEST_STAGED, OBJECT_SERVICE_REQUEST_BYTES, OBJECT_STATUS_OK, OBJECT_STATUS_TOO_LARGE,
     OBJECT_SUBOP_RECORD_ACCESS, OBJECT_SUBOP_SERVICE_COMPLETE, OBJECT_SUBOP_SERVICE_NEXT,
     STORAGE_BLOCK_DEVICE_ID, STORAGE_SERVICE_BOOTSTRAP_ADDRESS as BOOTSTRAP_ADDRESS,
     STORAGE_SERVICE_LIVE_BYTES_BUDGET, STORAGE_SERVICE_MODE_CRASH_ARM_EARLY,
@@ -36,7 +36,9 @@ use clean_slate_service_fixtures::{
 use clean_slate_store::access::AccessLedger;
 use clean_slate_store::heap::FreeListHeap;
 use clean_slate_store::home_migration::start;
-use clean_slate_store::service::{flush_on_stop, serve_recorded, StopFlush};
+use clean_slate_store::service::{
+    answer_v2, flush_on_stop, is_v2_frame, serve_recorded, StopFlush,
+};
 use clean_slate_store::{ObjectStore, OpenError, Opened, StoreError};
 use core::alloc::{GlobalAlloc, Layout};
 use core::ptr;
@@ -70,29 +72,25 @@ unsafe impl Sync for ServiceAllocator {}
 static ALLOCATOR: ServiceAllocator =
     ServiceAllocator(core::cell::UnsafeCell::new(FreeListHeap::empty()));
 
-/// The heap in the image, used when the kernel mapped none (every mode but the object
-/// service). The image, this heap included, must fit `STORAGE_SERVICE_MAX_CODE_PAGES`
-/// (80 pages) in the kernel.
-const HEAP_BYTES: usize = 128 * 1024;
-static mut HEAP: [u8; HEAP_BYTES] = [0; HEAP_BYTES];
-
 unsafe impl GlobalAlloc for ServiceAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let heap = unsafe { &mut *self.0.get() };
         if !heap.is_initialized() {
-            // The kernel maps the object service's heap at spawn (#304) and says where in
-            // the bootstrap page, which `_start` never clears.
+            // The kernel maps the heap at spawn and says where in the bootstrap page, which
+            // `_start` never clears: 8 MiB for the object service (#304), 128 KiB for every
+            // fixture mode. The image holds no heap (#660), so it costs none of the pages
+            // `STORAGE_SERVICE_MAX_CODE_PAGES` in the kernel allows. Without one every
+            // allocation fails and the service reports `AUX_HEAP_EXHAUSTED`.
             let bootstrap = bootstrap();
-            if bootstrap.heap_address != 0 && bootstrap.heap_bytes != 0 {
-                unsafe {
-                    heap.init(
-                        bootstrap.heap_address as *mut u8,
-                        bootstrap.heap_bytes as usize,
-                    )
-                };
-            } else {
-                unsafe { heap.init(core::ptr::addr_of_mut!(HEAP) as *mut u8, HEAP_BYTES) };
+            if bootstrap.heap_address == 0 || bootstrap.heap_bytes == 0 {
+                return ptr::null_mut();
             }
+            unsafe {
+                heap.init(
+                    bootstrap.heap_address as *mut u8,
+                    bootstrap.heap_bytes as usize,
+                )
+            };
         }
         heap.allocate(layout)
             .map_or(ptr::null_mut(), |block| block.as_ptr())
@@ -238,6 +236,18 @@ fn run_object_service(bootstrap: &mut StorageServiceBootstrap) -> Result<u64, u6
             _ => return Err(0),
         }
         let request = ObjectServiceRequest::decode(&request_buf).map_err(|_| 0u64)?;
+        // #537: a v2 request is answered `Unsupported` from its frame alone, before any v1
+        // rule, the store or the ledger sees it; its staged input is never read. #550 serves it.
+        if is_v2_frame(&request) {
+            let completion = answer_v2(&request);
+            object_service_complete_or_abandon(
+                role_handle,
+                request.request_id,
+                OBJECT_STATUS_OK,
+                &completion,
+            )?;
+            continue;
+        }
         let len = usize::try_from(request.len).map_err(|_| 0u64)?;
         let staged = request.flags == OBJECT_REQUEST_STAGED;
         let max = if staged {
@@ -269,6 +279,10 @@ fn run_object_service(bootstrap: &mut StorageServiceBootstrap) -> Result<u64, u6
             |object, mode, count| {
                 record_access(role_handle, request.request_id, object, mode, count)
             },
+            |change| record_app(role_handle, request.request_id, change),
+            |object, mode, count| {
+                report_repeats_lost(role_handle, request.request_id, object, mode, count)
+            },
         );
         let payload = read.as_deref().unwrap_or(&[]);
         object_service_complete_or_abandon(role_handle, request.request_id, status, payload)?;
@@ -295,6 +309,56 @@ fn record_access(
             object,
             u64::from(mode.as_u8()),
             count,
+        ],
+    );
+}
+
+/// Reports repeat accesses the full ledger gave up unreported (#623,
+/// `OBJECT_SUBOP_REPORT_REPEATS_LOST`), with an access of the request in service, which the
+/// kernel checks as it checks an access report. The kernel records the count naming no app.
+/// Whether it kept the record: one it refused or could not keep is reported again later.
+fn report_repeats_lost(
+    role_handle: u64,
+    request_id: u64,
+    object: u64,
+    mode: clean_slate_native_abi::object::FileAccess,
+    count: u64,
+) -> bool {
+    use clean_slate_native_abi::object::OBJECT_SUBOP_REPORT_REPEATS_LOST;
+    raw_syscall(
+        SYSCALL_NR_CAP_OBJECT,
+        [
+            OBJECT_SUBOP_REPORT_REPEATS_LOST,
+            role_handle,
+            request_id,
+            object,
+            u64::from(mode.as_u8()),
+            count,
+        ],
+    ) == 0
+}
+
+/// Reports an install or a removal in the apps folder to the kernel (#561,
+/// `OBJECT_SUBOP_RECORD_APP`), before the request completes. The kernel decodes the record's
+/// bytes itself and writes the audit records; a refused report changes nothing for the client.
+fn record_app(role_handle: u64, request_id: u64, change: &clean_slate_store::access::AppChange) {
+    use clean_slate_native_abi::apps::{
+        APP_RECORD_INSTALLED, APP_RECORD_REMOVED, OBJECT_SUBOP_RECORD_APP,
+    };
+    let kind = if change.removed {
+        APP_RECORD_REMOVED
+    } else {
+        APP_RECORD_INSTALLED
+    };
+    let _ = raw_syscall(
+        SYSCALL_NR_CAP_OBJECT,
+        [
+            OBJECT_SUBOP_RECORD_APP,
+            role_handle,
+            request_id,
+            change.object,
+            kind,
+            change.record.as_ptr() as u64,
         ],
     );
 }

@@ -272,8 +272,11 @@ pub(crate) fn start_m9_linux_socket_self_test(page_allocator: PageAllocator) -> 
     kernel_log_fmt(format_args!(
         "[NET ] service started pid={net_pid} generation=1\n"
     ));
-    crate::process::linux_socket::grant_linux_network_capabilities(SUPERVISOR_PID)
-        .unwrap_or_else(|_| fatal_kernel_error("m9 socket supervisor grant failed"));
+    crate::process::linux_socket::grant_linux_network_capabilities(
+        SUPERVISOR_PID,
+        controller.authoritative_generation(NETWORK_SERVICE_ID),
+    )
+    .unwrap_or_else(|_| fatal_kernel_error("m9 socket supervisor grant failed"));
     linux_fd::reset_registry_for_selftest();
     let linux_pid = launch_probe(allocator);
     unsafe {

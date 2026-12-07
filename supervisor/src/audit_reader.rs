@@ -7,7 +7,8 @@
 //! are contiguous, so a gap the kernel did not report is a `FAIL` line rather than silence.
 //!
 //! Lines, each at most one console message, and ending in `~` where one had to be cut:
-//! - `[ADT ] lost first=S missing=N` for each lost run;
+//! - `[ADT ] lost first=S missing=N[ who=H]` for each lost run, `H` being its holder when the
+//!   kernel could say, and `[ADT ] lost first=S prog=NAME` after it for that holder's program;
 //! - `[ADT ] #S WHO OUTCOME [KIND] CLASS` for each denied or refused record, where `WHO` is the
 //!   actor `A`, `A>H` when it acted on another holder `H`, `A>kernel` when that holder is the
 //!   kernel, `kernel>H` when the kernel acted on `H`, or `kernel` alone; `KIND` is named only
@@ -22,7 +23,18 @@
 //!   For `file` (#409, class `PersistentObject`) `MODE file OBJECT app=APP` for the first
 //!   access per (app, object, mode), where `MODE` is `read`, `write`, `create`, `delete` or
 //!   `rename`, and `OUTCOME file OBJECT app=APP` for an access a directory capability
-//!   refused (an object outside the directory);
+//!   refused (an object outside the directory); and (#561) `install PROGRAM allow=GRANTS
+//!   sha=HASH8` or `remove ...` for an app installed or removed in the apps folder, followed
+//!   by `appname @OFFSET NAME` for each part of its name; and (#623) `uncounted-files n=N
+//!   app=?` for `N` repeat file accesses the storage service lost before counting them
+//!   ([`UNCOUNTED_FILES`]), charged to the service and naming no app;
+//! - after a record line, `[ADT ] #S n=COUNT[ folded][ prog=NAME]` for a summarised record or
+//!   a spawned program's (#504, #478), and `[ADT ] #S package=NAME` for a refused start of an
+//!   installed app (#594). A program goes by its program-table name; an installed one by the
+//!   name the privacy ledger learned from its install record (#561, #594: the sink's
+//!   [`AuditSink::installed_names`]), on a line of its own (`[ADT ] #S prog=NAME`; a lost run's
+//!   program always, `[ADT ] lost first=S prog=NAME`, as its line has no room for it); else by
+//!   its number;
 //! - `[ADT ] drained through=S records=R lost=L`, which the service prints after its first
 //!   drain and after any drain that printed one of the above.
 //!
@@ -43,8 +55,14 @@ use clean_slate_capability::{
     NetDestination, PolicyRefusal, ResourceClass, Rights, AUDIT_EVENT_SIZE_BYTES,
     AUDIT_FLAG_FOLDED, AUDIT_FLAG_HANDLE_RANGE, AUDIT_FLAG_REPEATS,
 };
-use clean_slate_native_abi::object::FileAccess;
+use clean_slate_native_abi::apps::{app_audit_name_chunk, AppAudit, APP_AUDIT_PHASE_NAME};
+use clean_slate_native_abi::object::{
+    FileAccess, FILE_ACCESS_PHASE_NAME, FILE_ACCESS_PHASE_REPEATS_LOST,
+};
+use clean_slate_native_abi::spawn::app_program;
 use clean_slate_service_fixtures::native_programs::program_by_id;
+
+use crate::ledger::InstalledNames;
 
 /// The kernel returns at most this many records per read.
 pub const AUDIT_READ_BATCH: usize = 8;
@@ -71,6 +89,14 @@ pub trait AuditSink {
         batch: &[[u8; AUDIT_EVENT_SIZE_BYTES]],
         next_since: u64,
     ) -> Result<(), clean_slate_runtime::Error>;
+
+    /// The installed programs' names the privacy ledger has learned from the install records
+    /// it kept (#561), through the batch [`Self::persist`] last kept; `None` when the sink keeps
+    /// no ledger. The drain prints an installed program by the name here (#594), else by its
+    /// number.
+    fn installed_names(&self) -> Option<&InstalledNames> {
+        None
+    }
 }
 
 /// Keeps nothing.
@@ -94,6 +120,58 @@ pub enum DrainError {
     /// The sink could not keep a batch; nothing of it was printed.
     Persist(clean_slate_runtime::Error),
 }
+
+/// #649: consecutive busy drains after which, and every this many after, the audit service
+/// says the store's queue is still busy.
+pub const AUDIT_BUSY_DRAINS_REPORTED: u32 = 8;
+
+/// #649: what the audit service does about a batch its sink could not keep.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PersistFailure {
+    /// The kernel's storage queue had no room for the request
+    /// (`EAGAIN` at submit, `Error::WouldBlock`, #665): nothing of the batch is kept and the
+    /// drain's cursor has not moved, so the next drain reads the same records again.
+    Retry,
+    /// [`Self::Retry`], and say so: the store has been busy for this many drains in a row.
+    RetryAndReport(u32),
+    /// The store refused the batch: the service cannot keep its records.
+    Abort,
+}
+
+/// #649: the drains in a row whose batch the store's queue had no room for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BusyDrains(u32);
+
+impl BusyDrains {
+    /// A drain failed with `error`.
+    pub fn failed(&mut self, error: clean_slate_runtime::Error) -> PersistFailure {
+        if error != clean_slate_runtime::Error::WouldBlock {
+            return PersistFailure::Abort;
+        }
+        self.0 = self.0.saturating_add(1);
+        if self.0 % AUDIT_BUSY_DRAINS_REPORTED == 0 {
+            PersistFailure::RetryAndReport(self.0)
+        } else {
+            PersistFailure::Retry
+        }
+    }
+
+    /// A drain kept its batch.
+    pub fn kept(&mut self) {
+        self.0 = 0;
+    }
+}
+
+/// #649: how many times the stop's drain is tried while the store's queue is busy, and the wait
+/// before each try after the first. Shutdown is when the queue is busiest, so the last batch
+/// gets half a second of room; the whole wait stays within a quarter of the stop's grace
+/// period, leaving the rest for the drain itself and the ledger's flush.
+pub const AUDIT_STOP_BUSY_TRIES: u32 = 11;
+pub const AUDIT_STOP_BUSY_WAIT_NS: u64 = 50_000_000;
+const _: () = assert!(
+    (AUDIT_STOP_BUSY_TRIES as u64 - 1) * AUDIT_STOP_BUSY_WAIT_NS
+        <= clean_slate_native_abi::service_stop::SERVICE_STOP_GRACE_NS / 4
+);
 
 /// The fields of one [`AuditEvent`] the reader uses. Decoded byte by byte, so an enum byte the
 /// reader does not know stays a number instead of becoming an invalid value.
@@ -259,6 +337,13 @@ impl DrainSummary {
 }
 
 pub struct AuditDrain {
+    /// The records the last read handed over, and the cursor after them.
+    batch: [[u8; AUDIT_EVENT_SIZE_BYTES]; AUDIT_DRAIN_MAX_RECORDS],
+    batch_len: usize,
+    batch_cursor: u64,
+    /// #649: the sink could not keep [`Self::batch`]; the next drain persists it before it
+    /// reads the log again, so at most one batch is ever read and not kept.
+    held: bool,
     next_since: u64,
     /// Records and lost runs at or below this sequence were printed by an earlier instance.
     printed_through: u64,
@@ -299,6 +384,10 @@ impl AuditDrain {
     /// Starts at `next_since`, printing nothing about sequences at or below `printed_through`.
     pub const fn resume(next_since: u64, printed_through: u64) -> Self {
         Self {
+            batch: [[0; AUDIT_EVENT_SIZE_BYTES]; AUDIT_DRAIN_MAX_RECORDS],
+            batch_len: 0,
+            batch_cursor: 0,
+            held: false,
             next_since: if next_since == 0 { 1 } else { next_since },
             printed_through,
             lookup: None,
@@ -320,32 +409,44 @@ impl AuditDrain {
         emit: &mut impl FnMut(&str),
     ) -> Result<DrainSummary, DrainError> {
         let mut summary = DrainSummary::default();
-        let mut drained = [[0u8; AUDIT_EVENT_SIZE_BYTES]; AUDIT_DRAIN_MAX_RECORDS];
-        let mut len = 0;
-        let mut cursor = self.next_since;
-        for _ in 0..AUDIT_DRAIN_MAX_READS {
-            let mut buffer = [[0u8; AUDIT_EVENT_SIZE_BYTES]; AUDIT_READ_BATCH];
-            let count = source
-                .read(cursor, &mut buffer)
-                .map_err(DrainError::Read)?
-                .min(AUDIT_READ_BATCH);
-            for raw in &buffer[..count] {
-                cursor = cursor.max(AuditRecord::decode(raw).after());
+        // #649: a batch the sink could not keep is persisted first, and nothing more is read.
+        if !self.held {
+            let mut len = 0;
+            let mut cursor = self.next_since;
+            for _ in 0..AUDIT_DRAIN_MAX_READS {
+                let mut buffer = [[0u8; AUDIT_EVENT_SIZE_BYTES]; AUDIT_READ_BATCH];
+                let count = source
+                    .read(cursor, &mut buffer)
+                    .map_err(DrainError::Read)?
+                    .min(AUDIT_READ_BATCH);
+                for raw in &buffer[..count] {
+                    cursor = cursor.max(AuditRecord::decode(raw).after());
+                }
+                self.batch[len..len + count].copy_from_slice(&buffer[..count]);
+                len += count;
+                if count < AUDIT_READ_BATCH {
+                    break;
+                }
             }
-            drained[len..len + count].copy_from_slice(&buffer[..count]);
-            len += count;
-            if count < AUDIT_READ_BATCH {
-                break;
-            }
+            self.batch_len = len;
+            self.batch_cursor = cursor;
         }
+        let len = self.batch_len;
         if len > 0 {
-            sink.persist(&drained[..len], cursor)
-                .map_err(DrainError::Persist)?;
+            if let Err(error) = sink.persist(&self.batch[..len], self.batch_cursor) {
+                self.held = true;
+                return Err(DrainError::Persist(error));
+            }
         }
-        for raw in &drained[..len] {
+        self.held = false;
+        // The sink kept the batch first, so a name an install record in it gave is known here.
+        let names = sink.installed_names();
+        for index in 0..len {
+            let raw = self.batch[index];
             self.take(
-                AuditRecord::decode(raw),
-                decode_access(raw).or_else(|| decode_file_refusal(raw)),
+                AuditRecord::decode(&raw),
+                decode_access(&raw).or_else(|| decode_file_refusal(&raw)),
+                names,
                 &mut summary,
                 emit,
             );
@@ -355,10 +456,34 @@ impl AuditDrain {
         Ok(summary)
     }
 
+    /// #649: the stop's last [`Self::drain`], tried again while the store's queue is busy (the
+    /// sink fails `WouldBlock`), `wait` between tries, at most [`AUDIT_STOP_BUSY_TRIES`] times.
+    pub fn drain_at_stop(
+        &mut self,
+        source: &mut impl AuditLogSource,
+        sink: &mut impl AuditSink,
+        emit: &mut impl FnMut(&str),
+        wait: &mut impl FnMut(),
+    ) -> Result<DrainSummary, DrainError> {
+        let mut tries = 1;
+        loop {
+            match self.drain(source, sink, emit) {
+                Err(DrainError::Persist(clean_slate_runtime::Error::WouldBlock))
+                    if tries < AUDIT_STOP_BUSY_TRIES =>
+                {
+                    wait();
+                    tries += 1;
+                }
+                drained => return drained,
+            }
+        }
+    }
+
     fn take(
         &mut self,
         record: AuditRecord,
         access: Option<AccessRecord>,
+        names: Option<&InstalledNames>,
         summary: &mut DrainSummary,
         emit: &mut impl FnMut(&str),
     ) {
@@ -378,6 +503,16 @@ impl AuditDrain {
             summary.lost = summary.lost.saturating_add(record.resource_id);
             if !printed {
                 emit_line(emit, format_args!("{}", LostLine(&record)));
+                if record.subject != HolderId::KERNEL.0 && record.program != 0 {
+                    emit_line(
+                        emit,
+                        format_args!(
+                            "[ADT ] lost first={} prog={}",
+                            record.sequence,
+                            ProgramName(record.program, names)
+                        ),
+                    );
+                }
             }
         } else {
             summary.records = summary.records.saturating_add(1);
@@ -396,12 +531,22 @@ impl AuditDrain {
                         }
                         None => emit_line(emit, format_args!("{}", RecordLine(&record))),
                     }
-                    take_summary(&record, summary, emit);
+                    take_summary(&record, names, summary, emit);
                 }
                 _ => {
                     summary.refused += 1;
                     emit_line(emit, format_args!("{}", RecordLine(&record)));
-                    take_summary(&record, summary, emit);
+                    take_summary(&record, names, summary, emit);
+                    if let Some(program) = refused_package(&record) {
+                        emit_line(
+                            emit,
+                            format_args!(
+                                "[ADT ] #{} package={}",
+                                record.sequence,
+                                ProgramName(program, names)
+                            ),
+                        );
+                    }
                 }
             }
         }
@@ -419,6 +564,11 @@ impl AuditDrain {
         summary: &mut DrainSummary,
         emit: &mut impl FnMut(&str),
     ) {
+        // #625: a file's name is never printed; its access record's line stands for it.
+        if access.class == ResourceClass::PersistentObject && access.phase == FILE_ACCESS_PHASE_NAME
+        {
+            return;
+        }
         let phase = access.net_phase();
         if phase == Some(NetAccessPhase::Name) {
             if let Some(pending) = self.lookup.as_mut().filter(|pending| {
@@ -464,23 +614,40 @@ impl AuditDrain {
 
 /// After a printed denial or refusal that the ring summarised (#504) or that a spawned program
 /// made (#478), its second line: `[ADT ] #S n=COUNT[ folded][ prog=NAME]`, counted in
-/// [`DrainSummary::summarised`] when summarised.
-fn take_summary(record: &AuditRecord, summary: &mut DrainSummary, emit: &mut impl FnMut(&str)) {
+/// [`DrainSummary::summarised`] when summarised. A summarised record of an installed program
+/// the audit service has a name for (#594) gives the program a line of its own,
+/// `[ADT ] #S prog=NAME`, as the name would not fit after the widest counts.
+fn take_summary(
+    record: &AuditRecord,
+    names: Option<&InstalledNames>,
+    summary: &mut DrainSummary,
+    emit: &mut impl FnMut(&str),
+) {
     if record.is_summary() {
         summary.summarised = summary.summarised.saturating_add(record.refusals());
     }
     if record.is_summary() || record.program != 0 {
-        emit_line(emit, format_args!("{}", SummaryLine(record)));
+        emit_line(emit, format_args!("{}", SummaryLine(record, names)));
+    }
+    if record.is_summary() {
+        if let Some(name) = installed_name(record.program, names) {
+            emit_line(
+                emit,
+                format_args!("[ADT ] #{} prog={}", record.sequence, Printable(name)),
+            );
+        }
     }
 }
 
 /// `[ADT ] #S n=COUNT[ folded][ prog=NAME]`: how many refusals the record stands for, whether
-/// it also counts others the holder made past its budget, and the program the holder is.
-struct SummaryLine<'a>(&'a AuditRecord);
+/// it also counts others the holder made past its budget, and the program the holder is. (The
+/// #480 `AUDIT_FLAG_INTERLEAVED` mark is only ever on allowed uses, which the service does not
+/// print: it is in the persisted record and the kernel's audit line.)
+struct SummaryLine<'a>(&'a AuditRecord, Option<&'a InstalledNames>);
 
 impl fmt::Display for SummaryLine<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let record = self.0;
+        let (record, names) = (self.0, self.1);
         write!(f, "[ADT ] #{}", record.sequence)?;
         if record.is_summary() {
             write!(f, " n={}", record.refusals())?;
@@ -491,23 +658,90 @@ impl fmt::Display for SummaryLine<'_> {
             if record.flags & AUDIT_FLAG_HANDLE_RANGE != 0 {
                 write!(f, " h={:#x}..{:#x}", record.handle, record.resource_id)?;
             }
+            // An installed program's name has a line of its own (`take_summary`).
+            if installed_name(record.program, names).is_some() {
+                return Ok(());
+            }
         }
-        write_program(f, record.program)
+        write_program(f, record.program, names)
     }
 }
 
-/// ` prog=NAME` for a spawned program (#478), its number when the table has no name for it;
-/// nothing for 0.
-fn write_program(f: &mut fmt::Formatter<'_>, program: u16) -> fmt::Result {
-    match (program, program_by_id(program)) {
-        (0, _) => Ok(()),
-        (_, Some(entry)) => write!(f, " prog={}", entry.name),
-        (number, None) => write!(f, " prog={number}"),
+/// ` prog=NAME` for a spawned program (#478); nothing for 0.
+fn write_program(
+    f: &mut fmt::Formatter<'_>,
+    program: u16,
+    names: Option<&InstalledNames>,
+) -> fmt::Result {
+    if program == 0 {
+        return Ok(());
+    }
+    write!(f, " prog={}", ProgramName(program, names))
+}
+
+/// A program by name: the program table's name for a built-in number; for an installed
+/// program (#594) the name the privacy ledger learned from its install record (#561), by the
+/// ledger's own rules (`crate::ledger::InstalledNames`); else the number.
+struct ProgramName<'a>(u16, Option<&'a InstalledNames>);
+
+impl fmt::Display for ProgramName<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (program, names) = (self.0, self.1);
+        if let Some(entry) = program_by_id(program) {
+            return f.write_str(entry.name);
+        }
+        match installed_name(program, names) {
+            Some(name) => write!(f, "{}", Printable(name)),
+            None => write!(f, "{program}"),
+        }
     }
 }
 
-/// `[ADT ] lost first=S missing=N[ holder=H[ prog=NAME]]`: a run of sequences the log no longer
-/// had, with the holder whose records they all were when the kernel could say (#504).
+/// The name the ledger learned for installed program `program`, when it has one a reader can
+/// tell from a number: a name of digits alone (an installable name may be one) would read as
+/// another program's number, so such a program is printed by its own number.
+fn installed_name(program: u16, names: Option<&InstalledNames>) -> Option<&[u8]> {
+    names?
+        .name_of(program)
+        .filter(|name| !name.iter().all(u8::is_ascii_digit))
+}
+
+/// Bytes as ASCII, `?` for any byte that is not a printable one. A learned name is printable
+/// ASCII already (`audited_app_name`); this keeps the console line ASCII whatever it holds.
+struct Printable<'a>(&'a [u8]);
+
+impl fmt::Display for Printable<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.iter().try_for_each(|&byte| {
+            f.write_char(if byte.is_ascii_graphic() {
+                char::from(byte)
+            } else {
+                '?'
+            })
+        })
+    }
+}
+
+/// The installed program a refused package start was for (#594): the kernel writes the refusal
+/// (`GrantNotHeld`, the caller's own process the resource) with the app word the package would
+/// have run as in its handle (`package_refusal_event`), where the plain refusal of a start
+/// (`refusal_event`) has 0. `None` for any other record, for a summarised one (its handle may
+/// be the first of a run), and when the app word names no program.
+fn refused_package(record: &AuditRecord) -> Option<u16> {
+    let package_start = record.kind == AuditKind::Authorize as u8
+        && record.class == ResourceClass::ProcessControl as u8
+        && record.outcome == AuditOutcome::refused(PolicyRefusal::GrantNotHeld)
+        && record.actor == record.subject
+        && !record.is_summary()
+        && record.flags & AUDIT_FLAG_HANDLE_RANGE == 0;
+    Some(app_program(record.handle)).filter(|&program| package_start && program != 0)
+}
+
+/// `[ADT ] lost first=S missing=N[ who=H]`: a run of sequences the log no longer had, with the
+/// holder whose records they all were when the kernel could say (#504). `who` is the word the
+/// record lines use for the holder (`h=` is a summary's handle range). A run whose holder had a
+/// program is followed by `[ADT ] lost first=S prog=NAME`, which the drain prints next: the
+/// holder's number and its program do not fit one message together.
 struct LostLine<'a>(&'a AuditRecord);
 
 impl fmt::Display for LostLine<'_> {
@@ -519,8 +753,7 @@ impl fmt::Display for LostLine<'_> {
             record.sequence, record.resource_id
         )?;
         if record.subject != HolderId::KERNEL.0 {
-            write!(f, " holder={}", record.subject)?;
-            write_program(f, record.program)?;
+            write!(f, " who={}", record.subject)?;
         }
         Ok(())
     }
@@ -561,15 +794,52 @@ impl fmt::Display for AccessLine<'_> {
                 )
             }
             (None, _) if access.class == ResourceClass::PersistentObject => {
-                match FileAccess::from_u8(access.phase) {
-                    Some(mode) => write!(
+                let installed = AppAudit::from_head(
+                    access.phase,
+                    access.resource_id,
+                    access.detail,
+                    access.count,
+                );
+                match (FileAccess::from_u8(access.phase), installed) {
+                    // #623: repeats the storage service lost uncounted, naming no app.
+                    (None, None) if access.phase == FILE_ACCESS_PHASE_REPEATS_LOST => {
+                        write!(f, "{UNCOUNTED_FILES}{} app=?", access.count)
+                    }
+                    (Some(mode), _) => write!(
                         f,
                         " {} file {:#x} app={:#x}",
                         mode.name(),
                         access.resource_id,
                         access.app
                     ),
-                    None => write!(
+                    // #561: an install or removal, then its name.
+                    (None, Some(audit)) => {
+                        let verb = if audit.removed { "remove" } else { "install" };
+                        write!(
+                            f,
+                            " {verb} {} allow={:#x} sha=",
+                            audit.program, audit.allowed
+                        )?;
+                        audit
+                            .hash_prefix
+                            .iter()
+                            .try_for_each(|byte| write!(f, "{byte:02x}"))
+                    }
+                    (None, None) if access.phase == APP_AUDIT_PHASE_NAME => {
+                        let chunk = app_audit_name_chunk(access.resource_id, access.detail);
+                        write!(f, " appname @{} ", access.count)?;
+                        chunk
+                            .iter()
+                            .take_while(|byte| **byte != 0)
+                            .try_for_each(|&byte| {
+                                f.write_char(if byte.is_ascii_graphic() {
+                                    char::from(byte)
+                                } else {
+                                    '?'
+                                })
+                            })
+                    }
+                    (None, _) => write!(
                         f,
                         " allow {class} app={:#x} res={:#x} p={} n={}",
                         access.app, access.resource_id, access.phase, access.count
@@ -639,6 +909,10 @@ pub fn format_drain_summary(summary: &DrainSummary, emit: &mut impl FnMut(&str))
 /// A record line fits one console message while its sequence, actor and subject are each
 /// below 10^10, which covers the whole `u32` range.
 pub const RECORD_LINE_MAX_NUMBER: u64 = 9_999_999_999;
+
+/// #623: what the line of a repeats-lost record says after its sequence and actor, up to its
+/// count: lanes that forbid a lost record forbid this too.
+pub const UNCOUNTED_FILES: &str = " uncounted-files n=";
 
 struct RecordLine<'a>(&'a AuditRecord);
 
@@ -753,6 +1027,8 @@ const fn refusal_name(refusal: PolicyRefusal) -> &'static str {
         PolicyRefusal::Busy => "busy",
         PolicyRefusal::DestinationDenied => "dest",
         PolicyRefusal::GrantNotHeld => "nogrant",
+        PolicyRefusal::SystemStopping => "stopping",
+        PolicyRefusal::NotListed => "unlisted",
     }
 }
 
@@ -1115,9 +1391,11 @@ mod tests {
                 "[ADT ] #2 n=40 folded",
                 "[ADT ] #3 9 noright audit",
                 "[ADT ] #3 prog=hostile",
-                "[ADT ] lost first=4 missing=7 holder=9 prog=hostile",
-                "[ADT ] lost first=11 missing=1 holder=6",
-                "[ADT ] lost first=12 missing=1 holder=6 prog=28672",
+                "[ADT ] lost first=4 missing=7 who=9",
+                "[ADT ] lost first=4 prog=hostile",
+                "[ADT ] lost first=11 missing=1 who=6",
+                "[ADT ] lost first=12 missing=1 who=6",
+                "[ADT ] lost first=12 prog=28672",
                 "[ADT ] #13 6 noright audit",
             ]
         );
@@ -1128,13 +1406,13 @@ mod tests {
         walk.flags = AUDIT_FLAG_REPEATS | AUDIT_FLAG_HANDLE_RANGE;
         walk.handle = 0x1_0001;
         walk.resource_id = 0x1_00ff;
-        let line = record_line_of(&SummaryLine(&AuditRecord::decode(&bytes_of(&walk))));
+        let line = record_line_of(&SummaryLine(&AuditRecord::decode(&bytes_of(&walk)), None));
         assert_eq!(line, "[ADT ] #20 n=208 h=0x10001..0x100ff prog=hostile");
         // The widest summary line still fits one message.
         let mut widest = denied(9_999_999_999, 9).with_count(u32::MAX as usize);
         widest.flags = AUDIT_FLAG_REPEATS | AUDIT_FLAG_FOLDED;
         widest.program = 2;
-        let line = record_line_of(&SummaryLine(&AuditRecord::decode(&bytes_of(&widest))));
+        let line = record_line_of(&SummaryLine(&AuditRecord::decode(&bytes_of(&widest)), None));
         assert!(
             line.len() <= AUDIT_LINE_MAX_BYTES && !line.ends_with('~'),
             "{line}"
@@ -1295,6 +1573,84 @@ mod tests {
             }
         }
         assert_eq!(longest.len(), AUDIT_LINE_MAX_BYTES, "{longest}");
+
+        // #594: the lines that name a program, at the largest sequence, count and program
+        // number, with the longest installed name, learned and not, and a summary's widest
+        // flags.
+        use clean_slate_native_abi::apps::APP_NAME_MAX;
+        let longest_name = "w".repeat(APP_NAME_MAX);
+        for named in [false, true] {
+            let mut sink = LedgerSink(crate::ledger::LedgerIndex::new());
+            let mut reader = AuditDrain::new();
+            let installs = install_events(1, 12, 12, longest_name.as_bytes(), u16::MAX);
+            if named {
+                drain_into(&mut reader, &mut sink, installs);
+                assert!(sink.0.installed_names().name_of(u16::MAX).is_some());
+            }
+            let first = max - 2;
+            let mut reader = AuditDrain::resume(first, 0);
+            let mut widest = denied(first, max).with_count(u32::MAX as usize);
+            widest.flags = AUDIT_FLAG_REPEATS | AUDIT_FLAG_FOLDED;
+            widest.program = u16::MAX;
+            let mut plain = denied(first + 1, max);
+            plain.program = u16::MAX;
+            let lines = drain_into(
+                &mut reader,
+                &mut sink,
+                vec![widest, plain, package_refused(first + 2, max, u16::MAX)],
+            );
+            assert_eq!(lines.len(), if named { 7 } else { 6 }, "{lines:?}");
+            for line in &lines {
+                assert!(
+                    line.len() <= AUDIT_LINE_MAX_BYTES && !line.ends_with('~'),
+                    "{line}"
+                );
+            }
+            let wanted = if named {
+                format!("prog={longest_name}")
+            } else {
+                "prog=65535".to_owned()
+            };
+            assert!(
+                lines.iter().any(|line| line.ends_with(&wanted)),
+                "{lines:?}"
+            );
+            assert!(lines[lines.len() - 1].contains(" package="), "{lines:?}");
+            // A lost run at the largest numbers in each of its forms: the kernel's own, a
+            // holder's, and a holder's program by number, table name or installed name, which
+            // is on the line after the run's.
+            for event in [
+                AuditEvent::lost(max, max),
+                AuditEvent::lost_by(max, max, HolderId(max), 0),
+                AuditEvent::lost_by(max, max, HolderId(max), 2),
+                AuditEvent::lost_by(max, max, HolderId(max), u16::MAX),
+            ] {
+                let mut reader = AuditDrain::resume(max, 0);
+                let lines = drain_into(&mut reader, &mut sink, vec![event]);
+                for line in &lines {
+                    assert!(
+                        line.len() <= AUDIT_LINE_MAX_BYTES && !line.ends_with('~'),
+                        "{line}"
+                    );
+                }
+            }
+            let mut reader = AuditDrain::resume(max, 0);
+            let lines = drain_into(
+                &mut reader,
+                &mut sink,
+                vec![AuditEvent::lost_by(max, max, HolderId(max), u16::MAX)],
+            );
+            let name = if named {
+                longest_name.clone()
+            } else {
+                u16::MAX.to_string()
+            };
+            assert_eq!(
+                lines[0],
+                format!("[ADT ] lost first={max} missing={max} who={max}")
+            );
+            assert_eq!(lines[1], format!("[ADT ] lost first={max} prog={name}"));
+        }
     }
 
     #[test]
@@ -1515,6 +1871,35 @@ mod tests {
         record.into_event()
     }
 
+    /// #625: a file's name records print nothing: the console gets the access record's line
+    /// alone, which names the file by its id, and the name is in no line.
+    #[test]
+    fn a_files_name_records_are_never_printed() {
+        use clean_slate_native_abi::object::{file_name_words, FILE_ACCESS_PHASE_NAME};
+        let mut events = vec![file_access(1, 0x004D_0001, FileAccess::Create)];
+        let (words, count) = file_name_words(b"the-secret-plans.txt");
+        assert_eq!(count, 2);
+        for (index, (resource, detail, chunk)) in words[..count].iter().enumerate() {
+            let mut name = AccessRecord::new(
+                HolderId(12),
+                0x15,
+                ResourceClass::PersistentObject,
+                *resource,
+                Rights::WRITE,
+                FILE_ACCESS_PHASE_NAME,
+            )
+            .with_detail(*detail)
+            .with_count(*chunk);
+            name.sequence = 2 + index as u64;
+            events.push(name.into_event());
+        }
+        let mut reader = AuditDrain::new();
+        let mut script = Script::new(vec![events]);
+        let (summary, lines) = drain(&mut reader, &mut script);
+        assert_eq!(lines, ["[ADT ] #1 12 create file 0x4d0001 app=0x15"]);
+        assert_eq!((summary.accesses, summary.records), (1, 3));
+    }
+
     #[test]
     fn file_access_records_print_their_mode_object_and_app() {
         let mut refused = file_access(4, 0x004D_0040, FileAccess::Write);
@@ -1570,6 +1955,276 @@ mod tests {
         widest_access.app = 0xffff;
         let widest = format!("{}", AccessLine(&widest_access));
         assert!(widest.len() <= AUDIT_LINE_MAX_BYTES, "{widest}");
+    }
+
+    /// #623: a repeats-lost record has a line of its own, never read as an allowed access by
+    /// app 0, and it fits one message at the largest sequence, actor and count.
+    #[test]
+    fn a_repeats_lost_record_has_its_own_line_that_fits() {
+        use clean_slate_native_abi::object::FILE_ACCESS_PHASE_REPEATS_LOST;
+        let mut lost = AccessRecord::new(
+            HolderId(2),
+            0,
+            ResourceClass::PersistentObject,
+            0,
+            Rights::empty(),
+            FILE_ACCESS_PHASE_REPEATS_LOST,
+        )
+        .with_count(5);
+        lost.sequence = 40;
+        assert_eq!(
+            format!("{}", AccessLine(&lost)),
+            "[ADT ] #40 2 uncounted-files n=5 app=?"
+        );
+        assert!(format!("{}", AccessLine(&lost)).contains(UNCOUNTED_FILES));
+        lost.sequence = RECORD_LINE_MAX_NUMBER;
+        lost.actor = HolderId(RECORD_LINE_MAX_NUMBER);
+        lost.count = u32::MAX;
+        let widest = format!("{}", AccessLine(&lost));
+        assert!(widest.len() <= AUDIT_LINE_MAX_BYTES, "{widest}");
+        assert!(!widest.contains("allow"), "{widest}");
+    }
+
+    /// Keeps each batch in a ledger index, as the audit service does, and hands the drain the
+    /// names it learned (#594).
+    struct LedgerSink(crate::ledger::LedgerIndex);
+
+    impl AuditSink for LedgerSink {
+        fn persist(
+            &mut self,
+            batch: &[[u8; AUDIT_EVENT_SIZE_BYTES]],
+            _: u64,
+        ) -> Result<(), clean_slate_runtime::Error> {
+            self.0.apply_kept(batch, |_| true, None, 1);
+            Ok(())
+        }
+
+        fn installed_names(&self) -> Option<&InstalledNames> {
+            Some(self.0.installed_names())
+        }
+    }
+
+    /// The records the kernel writes when `actor` installs `name` as `program`, from
+    /// `sequence` on; the name records are by `name_actor`.
+    fn install_events(
+        sequence: u64,
+        actor: u64,
+        name_actor: u64,
+        name: &[u8],
+        program: u16,
+    ) -> Vec<AuditEvent> {
+        use clean_slate_native_abi::apps::{app_audit_words, InstallRecord};
+        let record = InstallRecord::new(name, program, [1, 0, 0], 0b10, 0b10, 9, [0xAB; 32])
+            .expect("an installable name");
+        let (words, count) = app_audit_words(&record, false);
+        words[..count]
+            .iter()
+            .enumerate()
+            .map(|(index, &(phase, resource, detail, count))| {
+                let by = if index == 0 { actor } else { name_actor };
+                let mut event = AccessRecord::new(
+                    HolderId(by),
+                    0x5400,
+                    ResourceClass::PersistentObject,
+                    resource,
+                    Rights::WRITE,
+                    phase,
+                )
+                .with_detail(detail)
+                .with_count(count)
+                .into_event();
+                event.sequence = sequence + index as u64;
+                event.flags = clean_slate_capability::AUDIT_FLAG_INSTALL;
+                event
+            })
+            .collect()
+    }
+
+    /// A refused start by `caller` of the installed app that would have run as `program`
+    /// under its row (`package_refusal_event` in the kernel).
+    fn package_refused(sequence: u64, caller: u64, program: u16) -> AuditEvent {
+        let mut event = AuditEvent::new(
+            AuditKind::Authorize,
+            HolderId(caller),
+            ResourceRef::process(caller, 1),
+            Rights::empty(),
+        )
+        .refused(PolicyRefusal::GrantNotHeld)
+        .with_count(1 << 16);
+        event.handle = clean_slate_native_abi::spawn::app_with_program(0x5301, program);
+        event.sequence = sequence;
+        event
+    }
+
+    fn drain_into(
+        reader: &mut AuditDrain,
+        sink: &mut impl AuditSink,
+        events: Vec<AuditEvent>,
+    ) -> Vec<String> {
+        let mut lines = Vec::new();
+        let mut script = Script::new(vec![events]);
+        reader
+            .drain(&mut script, sink, &mut |line: &str| {
+                lines.push(String::from(line))
+            })
+            .expect("drain");
+        lines
+            .into_iter()
+            .filter(|line| !line.contains(" appname ") && !line.contains(" install "))
+            .collect()
+    }
+
+    /// #594: an installed program is printed by the name the ledger learned from its install
+    /// record, in every line that names a program; one the ledger has no name for, by number.
+    #[test]
+    fn installed_programs_are_printed_by_the_name_the_ledger_learned() {
+        let mut sink = LedgerSink(crate::ledger::LedgerIndex::new());
+        let mut reader = AuditDrain::new();
+        let mut events = install_events(1, 12, 12, b"greeter", 0x8000);
+        let next = events.len() as u64 + 1;
+        let mut summarised = denied(next + 1, 14).with_program(0x8000).with_count(5);
+        summarised.flags = AUDIT_FLAG_REPEATS;
+        events.extend([
+            denied(next, 14).with_program(0x8000),
+            summarised,
+            AuditEvent::lost_by(next + 2, 3, HolderId(14), 0x8000),
+            denied(next + 5, 15).with_program(0x8001),
+        ]);
+        let lines = drain_into(&mut reader, &mut sink, events);
+        let at = |offset: u64| next + offset;
+        assert_eq!(
+            lines,
+            [
+                format!("[ADT ] #{} 14 noright audit", at(0)),
+                format!("[ADT ] #{} prog=greeter", at(0)),
+                format!("[ADT ] #{} 14 noright audit", at(1)),
+                format!("[ADT ] #{} n=5", at(1)),
+                format!("[ADT ] #{} prog=greeter", at(1)),
+                format!("[ADT ] lost first={} missing=3 who=14", at(2)),
+                format!("[ADT ] lost first={} prog=greeter", at(2)),
+                format!("[ADT ] #{} 15 noright audit", at(5)),
+                format!("[ADT ] #{} prog=32769", at(5)),
+            ]
+        );
+        // A sink with no ledger: numbers, as before.
+        let mut reader = AuditDrain::new();
+        let mut events = install_events(1, 12, 12, b"greeter", 0x8000);
+        events.push(denied(next, 14).with_program(0x8000));
+        let lines = drain_into(&mut reader, &mut NoSink, events);
+        assert_eq!(lines[1], format!("[ADT ] #{next} prog=32768"));
+    }
+
+    /// #594: the drain takes a name only as the ledger does (#561): never one that did not
+    /// arrive whole from the installer, nor a built-in's; and a name of digits alone, which
+    /// would read as a number, is printed as the program's own number.
+    #[test]
+    fn a_name_the_ledger_did_not_learn_is_never_printed() {
+        for (name_actor, name, program) in [
+            (13, &b"greeter"[..], 0x8000u16),
+            (12, b"hello", 0x8001),
+            (12, b"NSH", 0x8002),
+            (12, b"12345", 0x8003),
+        ] {
+            let mut sink = LedgerSink(crate::ledger::LedgerIndex::new());
+            let mut reader = AuditDrain::new();
+            let mut events = install_events(1, 12, name_actor, name, program);
+            let next = events.len() as u64 + 1;
+            events.push(denied(next, 14).with_program(program));
+            events.push(package_refused(next + 1, 9, program));
+            let lines = drain_into(&mut reader, &mut sink, events);
+            assert_eq!(
+                lines[1..],
+                [
+                    format!("[ADT ] #{next} prog={program}"),
+                    format!("[ADT ] #{} 9 nogrant process", next + 1),
+                    format!("[ADT ] #{} package={program}", next + 1),
+                ],
+                "{name:?}"
+            );
+        }
+    }
+
+    /// #594: a refused start of an installed app names the app; a start refused for a grant the
+    /// caller does not hold (no app word), a summarised refusal and any other record do not.
+    #[test]
+    fn a_refused_package_start_names_the_app() {
+        let mut sink = LedgerSink(crate::ledger::LedgerIndex::new());
+        let mut reader = AuditDrain::new();
+        let mut events = install_events(1, 12, 12, b"netcheck", 0x8001);
+        let next = events.len() as u64 + 1;
+        let mut plain = package_refused(next + 1, 9, 0);
+        plain.handle = 0;
+        let mut repeated = package_refused(next + 2, 9, 0x8001).with_count(3);
+        repeated.flags = AUDIT_FLAG_REPEATS;
+        let mut other = denied(next + 3, 9);
+        other.handle = package_refused(0, 9, 0x8001).handle;
+        events.extend([package_refused(next, 9, 0x8001), plain, repeated, other]);
+        let lines = drain_into(&mut reader, &mut sink, events);
+        assert_eq!(
+            lines,
+            [
+                format!("[ADT ] #{next} 9 nogrant process"),
+                format!("[ADT ] #{next} package=netcheck"),
+                format!("[ADT ] #{} 9 nogrant process", next + 1),
+                format!("[ADT ] #{} 9 nogrant process", next + 2),
+                format!("[ADT ] #{} n=3", next + 2),
+                format!("[ADT ] #{} 9 noright audit", next + 3),
+            ]
+        );
+        // Without the ledger's names: the number.
+        let mut reader = AuditDrain::resume(next, 0);
+        let lines = drain_into(
+            &mut reader,
+            &mut NoSink,
+            vec![package_refused(next, 9, 0x8001)],
+        );
+        assert_eq!(lines[1], format!("[ADT ] #{next} package=32769"));
+    }
+
+    /// #561: an install prints its program, allowed grants and hash prefix, then its name.
+    #[test]
+    fn an_install_prints_its_number_grants_hash_and_name() {
+        use clean_slate_native_abi::apps::{app_audit_words, InstallRecord};
+        let record =
+            InstallRecord::new(b"greeter", 0x8000, [1, 2, 3], 0b10, 0b10, 9, [0xAB; 32]).unwrap();
+        let (words, count) = app_audit_words(&record, false);
+        let lines: Vec<String> = words[..count]
+            .iter()
+            .enumerate()
+            .map(|(index, &(phase, resource, detail, count))| {
+                let mut access = AccessRecord::new(
+                    HolderId(12),
+                    0x5401,
+                    ResourceClass::PersistentObject,
+                    resource,
+                    Rights::WRITE,
+                    phase,
+                )
+                .with_detail(detail)
+                .with_count(count);
+                access.sequence = 40 + index as u64;
+                format!("{}", AccessLine(&access))
+            })
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "[ADT ] #40 12 install 32768 allow=0x2 sha=abababababababab",
+                "[ADT ] #41 12 appname @0 greeter",
+            ]
+        );
+        let (words, _) = app_audit_words(&record, true);
+        let head = AccessRecord::new(
+            HolderId(12),
+            0x5401,
+            ResourceClass::PersistentObject,
+            words[0].1,
+            Rights::WRITE,
+            words[0].0,
+        )
+        .with_detail(words[0].2)
+        .with_count(words[0].3);
+        assert!(format!("{}", AccessLine(&head)).contains(" remove 32768 "));
     }
 
     #[test]

@@ -59,6 +59,7 @@ impl Write for RightsNameBuf {
 }
 
 pub(crate) fn log_delegate_denied(from: HolderId, to: HolderId, error: CapabilityError) {
+    super::object::flush_submit_lines();
     kernel_log_fmt(format_args!(
         "[CAP ] delegate denied from={} to={} reason={}\n",
         from.0,
@@ -74,6 +75,7 @@ fn log_delegate_success(from: HolderId, to: HolderId, rights: Rights, depth: u8)
     };
     let _ = rights.write_names(&mut names);
     let rights_text = core::str::from_utf8(&names.bytes[..names.len]).unwrap_or("?");
+    super::object::flush_submit_lines();
     kernel_log_fmt(format_args!(
         "[CAP ] delegate from={} to={} rights={} depth={}\n",
         from.0, to.0, rights_text, depth,

@@ -165,6 +165,24 @@ fn forget(pid: u64) {
     }
 }
 
+/// `pid`'s stream ended (the service restarted or closed it): close our end before the slot
+/// is dropped (#569). A connection the service left `ServerGone` holds a slot of the console
+/// port's quota, and of `pid`'s per-holder limit, across service instances until it is
+/// closed, so without this the reconnect below would be refused and each restart would leak
+/// one slot per Linux process.
+fn forget_ended(pid: u64) {
+    let ended = streams()
+        .slots
+        .iter()
+        .flatten()
+        .find(|stream| stream.pid == pid)
+        .map(|stream| stream.connection);
+    if let Some(connection) = ended {
+        let _ = crate::service::port::kernel_client_close(HolderId(pid), connection, 0);
+    }
+    forget(pid);
+}
+
 /// Writes as much of `bytes` as the stream takes now. `Err(STATUS_EAGAIN)` when its queue is
 /// full and nothing was sent: the caller then waits on [`full_key`] for room.
 pub(crate) fn write(pid: u64, bytes: &[u8]) -> Result<usize, u64> {
@@ -205,7 +223,7 @@ pub(crate) fn write(pid: u64, bytes: &[u8]) -> Result<usize, u64> {
         }
         // The stream ended (the service restarted or closed it): text sent so far is the
         // service's; try a new stream once for the rest.
-        forget(pid);
+        forget_ended(pid);
         if sent > 0 {
             return Ok(sent);
         }
@@ -344,7 +362,7 @@ pub(crate) fn read_input(pid: u64, out: &mut [u8]) -> Option<StreamRead> {
         Taken::End => Some(StreamRead::End),
         Taken::Waiting(key) => Some(StreamRead::Wait(key)),
         Taken::Gone => {
-            forget(pid);
+            forget_ended(pid);
             session_member(pid).then_some(StreamRead::End)
         }
     }
@@ -369,7 +387,7 @@ pub(crate) fn input_readable(pid: u64) -> Option<bool> {
         Taken::Waiting(_) => Some(false),
         Taken::Bytes(_) | Taken::End => Some(true),
         Taken::Gone => {
-            forget(pid);
+            forget_ended(pid);
             // A session member's read then returns its hang-up at once.
             session_member(pid).then_some(true)
         }

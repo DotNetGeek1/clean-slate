@@ -124,8 +124,12 @@ pub(crate) struct HeldAuthority {
     pub(crate) console_client: usize,
     /// Launcher-class records with `LAUNCH_SERVE` (init's launcher port, #237).
     pub(crate) launcher_serve: usize,
-    /// Every other launcher-class record (the desktop shell's `LAUNCH_CONNECT`).
+    /// Launcher-class records with `LAUNCH_START` and without `LAUNCH_SERVE`: a
+    /// `Grant::LauncherClient` row's `LAUNCH_CONNECT | LAUNCH_START` (the rail and the shells).
     pub(crate) launcher_client: usize,
+    /// #600: every other launcher-class record: a `Grant::LauncherStartWith` row's
+    /// `LAUNCH_CONNECT` alone (the file picker's `START_WITH`).
+    pub(crate) launcher_start_with: usize,
     /// Power-class records (`POWER_CONTROL`, init's alone, #372).
     pub(crate) power: usize,
     /// System-observe records (`OBSERVE` on the usage view, #379): init's and
@@ -135,8 +139,23 @@ pub(crate) struct HeldAuthority {
     pub(crate) ledger_serve: usize,
     /// Every other ledger-class record (a `Grant::LedgerReader` row's `LEDGER_READ`).
     pub(crate) ledger_read: usize,
+    /// #624: those of them that also carry `LEDGER_CLEAR` (a `Grant::LedgerClearer` row's,
+    /// the native shells'). Compared like every other count, so a reader holding the clear
+    /// right without the grant, or a clearer holding a read-only record, does not match its
+    /// row. #642: printed after `ledger-read` as ` ledger-clear=N` when not 0 (`ledger-read`
+    /// counts the record too), so a row holding the wrong ledger rights shows it, and every
+    /// other row's line is as it was.
+    pub(crate) ledger_clear: usize,
     /// `READ`-only records on a directory's name table: the ledger's file names (#410).
     pub(crate) ledger_names: usize,
+    /// #448: names-only (`INSPECT | DIRECTORY`) records on the apps folder: the desktop shell's
+    /// `Grant::AppNames`. The installer's `READ | WRITE | DIRECTORY` record counts as
+    /// `tmp_objects`, so a row that gained more than names on the folder fails its audit.
+    pub(crate) app_names: usize,
+    /// #459: the one file a person handed the instance when starting it: a persistent-object
+    /// record on a store file, without `DIRECTORY`. 1 only for the instance the start in
+    /// progress minted it for ([`crate::service::handover::attached_to`]).
+    pub(crate) handed_over: usize,
     /// Capability-space records of any other kind. A console grant also records one IPC
     /// endpoint capability there; those are counted as `console_records`.
     pub(crate) console_records: usize,
@@ -249,11 +268,15 @@ impl HeldAuthority {
         console_client: 0,
         launcher_serve: 1,
         launcher_client: 0,
+        launcher_start_with: 0,
         power: 1,
         observe: 1,
         ledger_serve: 0,
         ledger_read: 0,
+        ledger_clear: 0,
         ledger_names: 0,
+        app_names: 0,
+        handed_over: 0,
         console_records: 1,
         other: 0,
         revoked_records: 0,
@@ -329,11 +352,15 @@ impl HeldAuthority {
                 + held(Grant::ConsoleSession)
                 + held(Grant::ConsoleFrontEnd),
             launcher_client: held(Grant::LauncherClient),
+            launcher_start_with: held(Grant::LauncherStartWith),
             observe: held(Grant::SystemObserver),
             ledger_serve: held(Grant::LedgerService),
             ledger_read: held(Grant::LedgerReader),
-            // Home and `Documents/` (#410).
-            ledger_names: 2 * held(Grant::LedgerService),
+            // #624: the reader's one record carries the clear right too.
+            ledger_clear: held(Grant::LedgerClearer),
+            // Home and `Documents/` (#410), and the apps folder (#561).
+            ledger_names: 3 * held(Grant::LedgerService),
+            app_names: held(Grant::AppNames),
             outside: OutsideCapabilitySpace {
                 ports_served: held(Grant::GraphicsPort)
                     + held(Grant::ConsoleService)
@@ -381,6 +408,11 @@ impl HeldAuthority {
             ..Self::default()
         };
         crate::capability::with_capability_space(|table| {
+            // A names-only handle on the apps folder: the ledger's (#561) when the holder serves
+            // the ledger port (the audit service's row, `Grant::LedgerService`), the rail's
+            // (#448, `Grant::AppNames`) for any other holder. Counted once every record has
+            // been seen.
+            let mut apps_names = 0usize;
             let mut cursor = 0;
             while let Some((next, _, record)) = list_holder(table, HolderId(pid), cursor) {
                 cursor = next;
@@ -401,6 +433,12 @@ impl HeldAuthority {
                         &mut held.ledger_names
                     }
                     ResourceClass::PersistentObject
+                        if record.rights == Rights::INSPECT.union(Rights::DIRECTORY)
+                            && resource.id == clean_slate_native_abi::apps::APPS_DIRECTORY_ID =>
+                    {
+                        &mut apps_names
+                    }
+                    ResourceClass::PersistentObject
                         if is_tmp_object(resource.id)
                             || clean_slate_service_fixtures::manifest::is_directory_grant_table(
                                 resource.id,
@@ -411,6 +449,13 @@ impl HeldAuthority {
                             || resource.id == clean_slate_native_abi::apps::APPS_DIRECTORY_ID =>
                     {
                         &mut held.tmp_objects
+                    }
+                    // #459: a handed-over file (a store file, no `DIRECTORY`).
+                    ResourceClass::PersistentObject
+                        if !record.rights.contains(Rights::DIRECTORY)
+                            && clean_slate_native_abi::directory::is_tree_id(resource.id) =>
+                    {
+                        &mut held.handed_over
                     }
                     ResourceClass::Network if is_network_client_entitlement(&record) => {
                         &mut held.network_client_entitlement
@@ -446,16 +491,29 @@ impl HeldAuthority {
                     ResourceClass::Launcher if record.rights.contains(Rights::LAUNCH_SERVE) => {
                         &mut held.launcher_serve
                     }
-                    ResourceClass::Launcher => &mut held.launcher_client,
+                    ResourceClass::Launcher if record.rights.contains(Rights::LAUNCH_START) => {
+                        &mut held.launcher_client
+                    }
+                    ResourceClass::Launcher => &mut held.launcher_start_with,
                     ResourceClass::Power => &mut held.power,
                     ResourceClass::SystemObserve => &mut held.observe,
                     ResourceClass::Ledger if record.rights.contains(Rights::AUDIT_READ) => {
                         &mut held.ledger_serve
                     }
-                    ResourceClass::Ledger => &mut held.ledger_read,
+                    ResourceClass::Ledger => {
+                        if record.rights.contains(Rights::LEDGER_CLEAR) {
+                            held.ledger_clear += 1;
+                        }
+                        &mut held.ledger_read
+                    }
                     _ => &mut held.other,
                 };
                 *count += 1;
+            }
+            if held.ledger_serve > 0 {
+                held.ledger_names += apps_names;
+            } else {
+                held.app_names += apps_names;
             }
             held.revoked_records = table.revoked_held_by(HolderId(pid));
             held.slot_allowance = table.slot_allowance(HolderId(pid)).unwrap_or(0);
@@ -469,7 +527,7 @@ impl fmt::Display for HeldAuthority {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "lifecycle-control={} console={} block-device={} object-service={} network={} net-client={} net-client-entitlement={} tmp-objects={} gfx-serve={} gfx-shell={} gfx-client={} gfx-settings={} display={} input={} audit-read={} audit-store={} con-serve={} con-device={} con-client={} launch-serve={} launch-client={} power={} observe={} ledger-serve={} ledger-read={} ledger-names={} other={} revoked={} allowance={} {}",
+            "lifecycle-control={} console={} block-device={} object-service={} network={} net-client={} net-client-entitlement={} tmp-objects={} gfx-serve={} gfx-shell={} gfx-client={} gfx-settings={} display={} input={} audit-read={} audit-store={} con-serve={} con-device={} con-client={} launch-serve={} launch-client={} launch-start-with={} power={} observe={} ledger-serve={} ledger-read={}{} ledger-names={} app-names={}{} other={} revoked={} allowance={} {}",
             self.lifecycle_control,
             self.console,
             self.block_device,
@@ -491,11 +549,15 @@ impl fmt::Display for HeldAuthority {
             self.console_client,
             self.launcher_serve,
             self.launcher_client,
+            self.launcher_start_with,
             self.power,
             self.observe,
             self.ledger_serve,
             self.ledger_read,
+            LedgerClear(self.ledger_clear),
             self.ledger_names,
+            self.app_names,
+            HandedOver(self.handed_over),
             self.other + self.console_records.saturating_sub(self.console),
             self.revoked_records,
             self.slot_allowance,
@@ -504,8 +566,41 @@ impl fmt::Display for HeldAuthority {
     }
 }
 
+/// ` handed-over=N` (#459) when an instance holds a handed-over file, nothing otherwise, so
+/// every other launch's line is as it was.
+#[cfg(clean_slate_system_init)]
+struct HandedOver(usize);
+
+#[cfg(clean_slate_system_init)]
+impl fmt::Display for HandedOver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0 == 0 {
+            Ok(())
+        } else {
+            write!(f, " handed-over={}", self.0)
+        }
+    }
+}
+
+/// ` ledger-clear=N` (#642) when an instance holds the ledger clear right, nothing otherwise,
+/// so every other launch's line is as it was.
+#[cfg(clean_slate_system_init)]
+struct LedgerClear(usize);
+
+#[cfg(clean_slate_system_init)]
+impl fmt::Display for LedgerClear {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0 == 0 {
+            Ok(())
+        } else {
+            write!(f, " ledger-clear={}", self.0)
+        }
+    }
+}
+
 /// Checks that the instance `pid` of `service` holds exactly the authority its manifest row
-/// `spec` names. Logs the comparison; a mismatch is also a `[FAIL]` line and an error.
+/// `spec` names, and (#459) the one file a person handed it when the start in progress
+/// attached one. Logs the comparison; a mismatch is also a `[FAIL]` line and an error.
 /// `network_instance_live` says whether a network instance is live; the controller, which
 /// calls this from inside its launch, passes it down (#521).
 #[cfg(clean_slate_system_init)]
@@ -520,7 +615,11 @@ pub(crate) fn audit_service_authority(
     };
 
     let held = HeldAuthority::of(pid);
-    let matches = held == HeldAuthority::for_row(spec, network_instance_live);
+    let expected = HeldAuthority {
+        handed_over: usize::from(crate::service::handover::attached_to(pid)),
+        ..HeldAuthority::for_row(spec, network_instance_live)
+    };
+    let matches = held == expected;
     kernel_log_fmt(format_args!(
         "[SVC ] authority service={} pid={pid} {held} matches-manifest={}\n",
         service.0,
@@ -1062,7 +1161,7 @@ mod tests {
                 console: 1,
                 console_records: 1,
                 ledger_serve: 1,
-                ledger_names: 2,
+                ledger_names: 3,
                 outside: OutsideCapabilitySpace {
                     ports_served: 1,
                     ..OutsideCapabilitySpace::default()
@@ -1072,7 +1171,7 @@ mod tests {
         );
         assert_eq!(
             std::format!("{audit}"),
-            "lifecycle-control=0 console=1 block-device=0 object-service=0 network=0 net-client=0 net-client-entitlement=0 tmp-objects=0 gfx-serve=0 gfx-shell=0 gfx-client=0 gfx-settings=0 display=0 input=0 audit-read=1 audit-store=1 con-serve=0 con-device=0 con-client=0 launch-serve=0 launch-client=0 power=0 observe=0 ledger-serve=1 ledger-read=0 ledger-names=2 other=0 revoked=0 allowance=0 owned-endpoints=0 ports=1 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=0 linux=0 console-input=0"
+            "lifecycle-control=0 console=1 block-device=0 object-service=0 network=0 net-client=0 net-client-entitlement=0 tmp-objects=0 gfx-serve=0 gfx-shell=0 gfx-client=0 gfx-settings=0 display=0 input=0 audit-read=1 audit-store=1 con-serve=0 con-device=0 con-client=0 launch-serve=0 launch-client=0 launch-start-with=0 power=0 observe=0 ledger-serve=1 ledger-read=0 ledger-names=3 app-names=0 other=0 revoked=0 allowance=0 owned-endpoints=0 ports=1 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=0 linux=0 console-input=0"
         );
         assert_eq!(
             row(STORAGE_SERVICE_ID),
@@ -1129,11 +1228,11 @@ mod tests {
         );
         assert_eq!(
             std::format!("{shell}"),
-            "lifecycle-control=0 console=1 block-device=0 object-service=0 network=0 net-client=1 net-client-entitlement=1 tmp-objects=5 gfx-serve=0 gfx-shell=0 gfx-client=0 gfx-settings=0 display=0 input=0 audit-read=0 audit-store=0 con-serve=0 con-device=0 con-client=1 launch-serve=0 launch-client=0 power=0 observe=0 ledger-serve=0 ledger-read=0 ledger-names=0 other=0 revoked=0 allowance=0 owned-endpoints=0 ports=0 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=0 linux=1 console-input=1"
+            "lifecycle-control=0 console=1 block-device=0 object-service=0 network=0 net-client=1 net-client-entitlement=1 tmp-objects=5 gfx-serve=0 gfx-shell=0 gfx-client=0 gfx-settings=0 display=0 input=0 audit-read=0 audit-store=0 con-serve=0 con-device=0 con-client=1 launch-serve=0 launch-client=0 launch-start-with=0 power=0 observe=0 ledger-serve=0 ledger-read=0 ledger-names=0 app-names=0 other=0 revoked=0 allowance=0 owned-endpoints=0 ports=0 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=0 linux=1 console-input=1"
         );
         assert_eq!(
             std::format!("{without_network}"),
-            "lifecycle-control=0 console=1 block-device=0 object-service=0 network=0 net-client=0 net-client-entitlement=1 tmp-objects=5 gfx-serve=0 gfx-shell=0 gfx-client=0 gfx-settings=0 display=0 input=0 audit-read=0 audit-store=0 con-serve=0 con-device=0 con-client=1 launch-serve=0 launch-client=0 power=0 observe=0 ledger-serve=0 ledger-read=0 ledger-names=0 other=0 revoked=0 allowance=0 owned-endpoints=0 ports=0 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=0 linux=1 console-input=1"
+            "lifecycle-control=0 console=1 block-device=0 object-service=0 network=0 net-client=0 net-client-entitlement=1 tmp-objects=5 gfx-serve=0 gfx-shell=0 gfx-client=0 gfx-settings=0 display=0 input=0 audit-read=0 audit-store=0 con-serve=0 con-device=0 con-client=1 launch-serve=0 launch-client=0 launch-start-with=0 power=0 observe=0 ledger-serve=0 ledger-read=0 ledger-names=0 app-names=0 other=0 revoked=0 allowance=0 owned-endpoints=0 ports=0 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=0 linux=1 console-input=1"
         );
         let without_stdin = HeldAuthority::for_grants(
             ServiceImage::LinuxShell,
@@ -1183,13 +1282,15 @@ mod tests {
         );
         assert_eq!(
             std::format!("{compositor}"),
-            "lifecycle-control=0 console=1 block-device=0 object-service=0 network=0 net-client=0 net-client-entitlement=0 tmp-objects=0 gfx-serve=1 gfx-shell=0 gfx-client=0 gfx-settings=0 display=1 input=1 audit-read=0 audit-store=0 con-serve=0 con-device=0 con-client=0 launch-serve=0 launch-client=0 power=0 observe=0 ledger-serve=0 ledger-read=0 ledger-names=0 other=0 revoked=0 allowance=24 owned-endpoints=0 ports=1 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=0 linux=0 console-input=0"
+            "lifecycle-control=0 console=1 block-device=0 object-service=0 network=0 net-client=0 net-client-entitlement=0 tmp-objects=0 gfx-serve=1 gfx-shell=0 gfx-client=0 gfx-settings=0 display=1 input=1 audit-read=0 audit-store=0 con-serve=0 con-device=0 con-client=0 launch-serve=0 launch-client=0 launch-start-with=0 power=0 observe=0 ledger-serve=0 ledger-read=0 ledger-names=0 app-names=0 other=0 revoked=0 allowance=24 owned-endpoints=0 ports=1 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=0 linux=0 console-input=0"
         );
         assert_eq!(
             row(DESKTOP_SHELL_SERVICE_ID),
             HeldAuthority {
                 graphics_shell: 1,
                 launcher_client: 1,
+                // #448: the names-only apps-folder record, counted apart from the installer's.
+                app_names: 1,
                 ..console
             }
         );
@@ -1206,6 +1307,16 @@ mod tests {
         let with_seat = HeldAuthority { input: 1, ..app };
         assert_ne!(with_seat, app);
         assert!(std::format!("{with_seat}").contains(" input=1 "));
+        // #459: a handed-over file is its own count, named only when held, so every other
+        // launch's line stays as it was; a row never expects one.
+        let handed = HeldAuthority {
+            handed_over: 1,
+            ..app
+        };
+        assert_ne!(handed, app);
+        assert!(std::format!("{handed}").contains(" app-names=0 handed-over=1 other=0 "));
+        assert!(!std::format!("{app}").contains("handed-over"));
+        assert_eq!(row(PLAYGROUND_SERVICE_ID).handed_over, 0);
         // The base rows hold none of the new authority in either manifest.
         native_rows_hold_exactly(|id| {
             HeldAuthority::for_row(find_service(SYSTEM_DESKTOP_MANIFEST, id), true)
@@ -1230,6 +1341,114 @@ mod tests {
         assert_eq!(row(TERMINAL_SERVICE_ID), row(PLAYGROUND_SERVICE_ID));
         assert_eq!(row(TERMINAL_SHELL_SERVICE_ID), row(SYSTEM_SHELL_SERVICE_ID));
         assert_eq!(row(TERMINAL_SHELL_SERVICE_ID).console_client, 1);
+    }
+
+    /// #600: the file picker's launcher record is the `START_WITH`-only one, counted apart
+    /// from the full client's, so a picker holding the full right fails its launch audit; the
+    /// shells hold the full one.
+    #[cfg(clean_slate_system_init)]
+    #[test]
+    fn the_file_picker_holds_the_start_with_launcher_right_and_the_shells_the_full_one() {
+        use clean_slate_service_fixtures::manifest::{
+            find_service, SYSTEM_TERMINAL_DESKTOP_MANIFEST,
+        };
+        use clean_slate_service_fixtures::{
+            DESKTOP_SHELL_SERVICE_ID, FILE_PICKER_SERVICE_ID, SYSTEM_SHELL_SERVICE_ID,
+        };
+
+        let row =
+            |id| HeldAuthority::for_row(find_service(SYSTEM_TERMINAL_DESKTOP_MANIFEST, id), true);
+        let picker = row(FILE_PICKER_SERVICE_ID);
+        assert_eq!((picker.launcher_client, picker.launcher_start_with), (0, 1));
+        let line = std::format!("{picker}");
+        assert!(
+            line.contains(" launch-serve=0 launch-client=0 launch-start-with=1 power=0 "),
+            "{line}"
+        );
+        let full = HeldAuthority {
+            launcher_client: 1,
+            launcher_start_with: 0,
+            ..picker
+        };
+        assert_ne!(full, picker);
+        for shell in [SYSTEM_SHELL_SERVICE_ID, DESKTOP_SHELL_SERVICE_ID] {
+            let held = row(shell);
+            assert_eq!(
+                (held.launcher_client, held.launcher_start_with),
+                (1, 0),
+                "{shell:?}"
+            );
+        }
+    }
+
+    /// #624: the clear right on a ledger record is counted apart, so a row whose ledger record
+    /// carries `LEDGER_CLEAR` without `Grant::LedgerClearer` (the monitor's row) fails its
+    /// launch audit, as does a shell whose record lacks it. #642: the line shows the clear
+    /// right where it is held, and only there.
+    #[cfg(clean_slate_system_init)]
+    #[test]
+    fn a_ledger_clear_right_must_come_from_the_clearer_grant() {
+        use crate::capability::ledger::{
+            grant_ledger_port, LEDGER_CLEARER_RIGHTS, LEDGER_READER_RIGHTS,
+        };
+        use clean_slate_capability::HolderId;
+        use clean_slate_service_fixtures::manifest::{
+            find_service, SYSTEM_TERMINAL_DESKTOP_MANIFEST,
+        };
+        use clean_slate_service_fixtures::{
+            MONITOR_SERVICE_ID, SYSTEM_SHELL_SERVICE_ID, TERMINAL_SHELL_SERVICE_ID,
+        };
+
+        let row =
+            |id| HeldAuthority::for_row(find_service(SYSTEM_TERMINAL_DESKTOP_MANIFEST, id), true);
+        let monitor = row(MONITOR_SERVICE_ID);
+        assert_eq!((monitor.ledger_read, monitor.ledger_clear), (1, 0));
+        for shell in [SYSTEM_SHELL_SERVICE_ID, TERMINAL_SHELL_SERVICE_ID] {
+            let held = row(shell);
+            assert_eq!((held.ledger_read, held.ledger_clear), (1, 1), "{shell:?}");
+        }
+        let line = std::format!("{}", row(SYSTEM_SHELL_SERVICE_ID));
+        assert!(
+            line.contains(" ledger-serve=0 ledger-read=1 ledger-clear=1 ledger-names=0 "),
+            "{line}"
+        );
+        let line = std::format!("{monitor}");
+        assert!(
+            line.contains(" ledger-serve=0 ledger-read=1 ledger-names=0 "),
+            "{line}"
+        );
+        assert!(!line.contains("ledger-clear"), "{line}");
+
+        // What the kernel finds: a reader record and a clearer record, on pids of their own.
+        let (reader, clearer) = (0x6240_0001, 0x6240_0002);
+        // Pids of this test alone: no process is registered under them.
+        grant_ledger_port(HolderId(reader), LEDGER_READER_RIGHTS).unwrap();
+        grant_ledger_port(HolderId(clearer), LEDGER_CLEARER_RIGHTS).unwrap();
+        let found = |pid| {
+            let held = HeldAuthority::of(pid);
+            (held.ledger_read, held.ledger_clear)
+        };
+        assert_eq!(found(reader), (1, 0));
+        assert_eq!(found(clearer), (1, 1));
+
+        // The monitor holding the clear right does not match its row; a shell without it
+        // does not match its own.
+        let monitor_with_clear = HeldAuthority {
+            ledger_clear: 1,
+            ..monitor
+        };
+        assert_ne!(monitor_with_clear, monitor);
+        // #642: and its line says so where the expected line does not.
+        assert!(std::format!("{monitor_with_clear}")
+            .contains(" ledger-read=1 ledger-clear=1 ledger-names=0 "));
+        let shell = row(SYSTEM_SHELL_SERVICE_ID);
+        assert_ne!(
+            HeldAuthority {
+                ledger_clear: 0,
+                ..shell
+            },
+            shell
+        );
     }
 
     #[cfg(clean_slate_system_init)]
@@ -1323,7 +1542,7 @@ mod tests {
     fn init_is_expected_to_hold_lifecycle_control_the_console_and_the_launcher_only() {
         assert_eq!(
             std::format!("{}", HeldAuthority::INIT),
-            "lifecycle-control=1 console=1 block-device=0 object-service=0 network=0 net-client=0 net-client-entitlement=0 tmp-objects=0 gfx-serve=0 gfx-shell=0 gfx-client=0 gfx-settings=0 display=0 input=0 audit-read=0 audit-store=0 con-serve=0 con-device=0 con-client=0 launch-serve=1 launch-client=0 power=1 observe=1 ledger-serve=0 ledger-read=0 ledger-names=0 other=0 revoked=0 allowance=0 owned-endpoints=0 ports=1 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=0 linux=0 console-input=0"
+            "lifecycle-control=1 console=1 block-device=0 object-service=0 network=0 net-client=0 net-client-entitlement=0 tmp-objects=0 gfx-serve=0 gfx-shell=0 gfx-client=0 gfx-settings=0 display=0 input=0 audit-read=0 audit-store=0 con-serve=0 con-device=0 con-client=0 launch-serve=1 launch-client=0 launch-start-with=0 power=1 observe=1 ledger-serve=0 ledger-read=0 ledger-names=0 app-names=0 other=0 revoked=0 allowance=0 owned-endpoints=0 ports=1 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=0 linux=0 console-input=0"
         );
         for held in [
             HeldAuthority {
@@ -1536,11 +1755,15 @@ mod tests {
             console_client,
             launcher_serve,
             launcher_client,
+            launcher_start_with,
             power,
             observe,
             ledger_serve,
             ledger_read,
+            ledger_clear,
             ledger_names,
+            app_names,
+            handed_over,
             console_records,
             other,
             revoked_records,
@@ -1627,6 +1850,10 @@ mod tests {
                 launcher_client,
                 ReleasedBy::Hook(Hook::RevokeHolderCapabilities),
             ),
+            (
+                launcher_start_with,
+                ReleasedBy::Hook(Hook::RevokeHolderCapabilities),
+            ),
             (power, ReleasedBy::Hook(Hook::RevokeHolderCapabilities)),
             (observe, ReleasedBy::Hook(Hook::RevokeHolderCapabilities)),
             (
@@ -1638,7 +1865,16 @@ mod tests {
                 ReleasedBy::Hook(Hook::RevokeHolderCapabilities),
             ),
             (
+                ledger_clear,
+                ReleasedBy::Hook(Hook::RevokeHolderCapabilities),
+            ),
+            (
                 ledger_names,
+                ReleasedBy::Hook(Hook::RevokeHolderCapabilities),
+            ),
+            (app_names, ReleasedBy::Hook(Hook::RevokeHolderCapabilities)),
+            (
+                handed_over,
                 ReleasedBy::Hook(Hook::RevokeHolderCapabilities),
             ),
             (

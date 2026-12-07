@@ -7,7 +7,10 @@
 //! `clean_slate_native_abi::directory::STORAGE_PROBE_FOLDER_ID` (#509). Each boot it first
 //! checks folder isolation in that folder ([`ProbeStep::FolderIsolation`]): subfolders `a`
 //! and `b`, a note kept in `a` across boots, and a handle opened on `a` that must reach
-//! nothing outside `a`. Then it opens [`STORAGE_PROBE_FILE_NAME`] in the table directory and
+//! nothing outside `a`. Next (#656) it sends one v2 request (#537) through the folder
+//! directory, which the storage service must answer `Unsupported` ([`ProbeStep::V2Lookup`]),
+//! and one through the table directory, which the kernel's v2 boundary must refuse
+//! ([`ProbeStep::V2TableDirectory`]). Then it opens [`STORAGE_PROBE_FILE_NAME`] in the table directory and
 //! moves it one stage along ([`ProbeStage`]), so three boots on one data disk write a 1 MiB
 //! object, read it back and truncate it, then read the truncated object back and unlink it.
 //!
@@ -128,7 +131,27 @@ pub enum ProbeStep {
     /// #509: the handle reaches `a`'s note and nothing outside `a`. A failure's detail is the
     /// status, or for a check that reached what it must not, the check's number.
     FolderIsolation = 16,
+    /// #656: a v2 `lookup` (#537) through the folder directory, from a 4 KiB shared buffer. A
+    /// failure's detail is the native status the call failed with (`EIO` for a completion
+    /// that does not answer the request), the [`V2Status`] code the service answered when
+    /// it is not `Unsupported`, or [`V2_OUTPUT_DETAIL`] plus the length of output it returned.
+    ///
+    /// [`V2Status`]: clean_slate_native_abi::storage_v2::V2Status
+    V2Lookup = 17,
+    /// #656: the lookup was answered `Unsupported`, for its own sequence, with no output: the
+    /// v2 lookup's pass, noted only once its reply is checked.
+    V2Unsupported = 18,
+    /// #656: a v2 request through the table directory's capability, which the v2 boundary
+    /// refuses. A failure's detail is the status it failed with when that is not `EACCES`, or
+    /// 0 when the kernel accepted it.
+    V2TableDirectory = 19,
+    /// #656: the request through the table directory was refused `EACCES`: the negative's
+    /// pass.
+    V2Refused = 20,
 }
+
+/// A [`ProbeStep::V2Lookup`] failure's detail for a reply with output: this plus its length.
+pub const V2_OUTPUT_DETAIL: u64 = 0x1_0000;
 
 impl ProbeStep {
     pub const fn code(self) -> u64 {
@@ -153,6 +176,10 @@ impl ProbeStep {
             14 => Self::FolderSetup,
             15 => Self::FolderOpen,
             16 => Self::FolderIsolation,
+            17 => Self::V2Lookup,
+            18 => Self::V2Unsupported,
+            19 => Self::V2TableDirectory,
+            20 => Self::V2Refused,
             _ => return None,
         })
     }
@@ -175,6 +202,10 @@ impl ProbeStep {
             Self::FolderSetup => "folder setup",
             Self::FolderOpen => "folder open",
             Self::FolderIsolation => "folder isolation",
+            Self::V2Lookup => "v2 lookup",
+            Self::V2Unsupported => "v2 unsupported answer",
+            Self::V2TableDirectory => "v2 table directory",
+            Self::V2Refused => "v2 refused EACCES",
         }
     }
 }
@@ -265,10 +296,21 @@ mod tests {
         ] {
             assert_eq!(ProbeStage::from_code(stage.code()), Some(stage));
         }
-        for code in 1..=16 {
+        for code in 1..=20 {
             assert_eq!(ProbeStep::from_code(code).unwrap().code(), code);
         }
-        assert_eq!(ProbeStep::from_code(17), None);
+        assert_eq!(ProbeStep::from_code(21), None);
+    }
+
+    /// Every step's progress line, which the kernel writes to serial, stays within a 64-byte
+    /// line, as a console message must (#656 added the v2 steps).
+    #[test]
+    fn every_step_line_fits_a_console_message() {
+        for code in 1..=20 {
+            let name = ProbeStep::from_code(code).unwrap().name();
+            let line = format!("[M10.storage] step {name}\n");
+            assert!(line.len() <= 64, "{line:?}");
+        }
     }
 
     #[test]

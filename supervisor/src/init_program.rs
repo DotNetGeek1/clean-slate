@@ -10,16 +10,16 @@
 //! kernel's `POWER` (#375). The kernel treats init's death as fatal, so any failure of the wait or the clock
 //! ends in `ud2`.
 
-use clean_slate_native_abi::launcher::StopAction;
+use clean_slate_native_abi::launcher::{LaunchRefusal, StopAction};
 use clean_slate_native_abi::lifecycle::{
     decode_wait_result, LifecycleWait, LIFECYCLE_WAIT_OP_BIND_WAKE, LIFECYCLE_WAIT_OP_WAIT,
     SYSCALL_NR_LIFECYCLE_WAIT,
 };
-use clean_slate_native_abi::port::PORT_FRAME_BYTES;
+use clean_slate_native_abi::port::{PORT_FRAME_BYTES, PORT_OP_REPORT_LAUNCH_REFUSAL};
 use clean_slate_native_abi::power::{POWER_OP_OFF, POWER_OP_RESET, SYSCALL_NR_POWER};
 use clean_slate_native_abi::service_ready::ServiceReadyResult;
 use clean_slate_native_abi::status::STATUS_EBADF;
-use clean_slate_native_abi::ConnectionId;
+use clean_slate_native_abi::{ConnectionId, SYSCALL_NR_SERVICE_PORT};
 use clean_slate_runtime::console::Console;
 use clean_slate_runtime::port::{Deadline, Server, Wait, WorkSet};
 use clean_slate_runtime::resources::{self, ResourceSnapshot};
@@ -58,10 +58,32 @@ const WAKE_MASK: u32 =
 /// into a loop; anything left keeps its bit set or is found by the next wake.
 const MAX_DRAIN_PER_WAKE: usize = 32;
 
-/// Init's serve handle on the launcher port.
-struct LauncherServer(Server);
+/// Init's serve handle on the launcher port, and (#582) the kernel's sequence of the record it
+/// received last, which a refusal report names.
+struct LauncherServer(Server, u64);
 
 impl LauncherPort for LauncherServer {
+    /// A failed report changes nothing init does beyond one log line: the client's answer
+    /// stands either way.
+    fn report_launch_refusal(&mut self, reason: LaunchRefusal) -> Result<(), u64> {
+        let raw = Kernel.syscall(
+            SYSCALL_NR_SERVICE_PORT,
+            [
+                PORT_OP_REPORT_LAUNCH_REFUSAL,
+                self.0.raw(),
+                self.1,
+                reason as u64,
+                0,
+                0,
+            ],
+        );
+        if raw == 0 {
+            Ok(())
+        } else {
+            Err(raw)
+        }
+    }
+
     fn post(&mut self, connection: u64, frame: &[u8; PORT_FRAME_BYTES]) -> Result<(), PostRefused> {
         let connection = ConnectionId::decode(connection).map_err(|_| PostRefused)?;
         self.0
@@ -109,7 +131,7 @@ pub extern "C" fn _start() -> ! {
     let work_set = WorkSet::create(&mut Kernel)
         .unwrap_or_else(|_| fail(console, b"[INIT] WORK_SET CREATE failed\n"));
     bind_lifecycle_wake(console, bootstrap.lifecycle_capability, work_set);
-    let mut server = LauncherServer(Server::from_raw(bootstrap.launcher_capability));
+    let mut server = LauncherServer(Server::from_raw(bootstrap.launcher_capability), 0);
     if server
         .0
         .bind_wake(
@@ -184,6 +206,7 @@ pub extern "C" fn _start() -> ! {
                     }
                     Err(_) => fail(console, b"[INIT] launcher port RECV failed\n"),
                 };
+                server.1 = record.envelope.kernel_seq;
                 launcher.on_record(
                     &mut init,
                     &mut server,
@@ -191,6 +214,8 @@ pub extern "C" fn _start() -> ! {
                     record.kind,
                     record.envelope.connection.encode(),
                     record.envelope.rights,
+                    record.envelope.pid,
+                    record.reason,
                     &record.frame,
                 );
             }

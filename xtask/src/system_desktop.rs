@@ -129,11 +129,13 @@ const NO_DISPLAY: &str =
     "[KERN] boot profile=desktop has no display output; booting base, desktop rows not declared";
 pub(crate) const SETTLED_DESKTOP: &str =
     "[INIT] boot settled running=8 down=0; waiting, no deadline";
-/// The default desktop: twelve rows running (the file picker, #458, is the eleventh and
-/// Settings' boot instance, #473, the twelfth) and the task monitor (#380), Documents (#415)
-/// and Settings (#473) idle until the rail asks.
+/// The default desktop: eleven rows running (the file picker, #458, is the eleventh), the task
+/// monitor (#380), Documents (#415) and Settings (#473) idle until the rail asks, the hostile
+/// fixture's window (#480) idle too (only `test-system-isolation` starts it, by name), and
+/// Settings' boot instance (#473) done: a one-shot row that applied the saved choices and
+/// exited (#568).
 pub(crate) const SETTLED_TERMINAL_DESKTOP: &str =
-    "[INIT] boot settled running=12 down=0 idle=3; no deadline";
+    "[INIT] boot settled running=11 down=0 idle=4 done=1";
 const SETTLED_BASE: &str = "[INIT] boot settled running=5 down=0; waiting, no deadline";
 /// What the app writes through its console stream once it starts (#310).
 const APP_CONSOLE_GREETING: &str = "playground: console stream open";
@@ -188,8 +190,9 @@ const DESKTOP_MARKERS: [MarkerStep<'static>; 14] = [
     USAGE_DESKTOP,
 ];
 
-/// [`DESKTOP_MARKERS`] on the default desktop: thirteen declared rows, the terminal once the app
-/// is ready, and the settle line with twelve rows running (the file picker, #458, and Settings' boot instance, #473, among them). The terminal's shell depends only on storage and the
+/// [`DESKTOP_MARKERS`] on the default desktop: sixteen declared rows (the hostile fixture's
+/// window, #480, the last on-request one), the terminal once the app
+/// is ready, and the settle line with eleven rows running (the file picker, #458, among them) and Settings' boot instance (#473) done (#568). The terminal's shell depends only on storage and the
 /// console service, so it is not ordered against the desktop rows.
 const TERMINAL_DESKTOP_MARKERS: [MarkerStep<'static>; 17] = [
     MarkerStep::Line {
@@ -198,7 +201,7 @@ const TERMINAL_DESKTOP_MARKERS: [MarkerStep<'static>; 17] = [
     },
     MarkerStep::Line {
         prefix: "[KERN] init launched pid=",
-        fields: &[("declared-services=", "15")],
+        fields: &[("declared-services=", "16")],
     },
     MarkerStep::Line {
         prefix: "[INIT] boot profile=",
@@ -440,11 +443,11 @@ fn expected_audit(service: u32, pid: u64) -> String {
         return expected_console_authority(pid);
     }
     let counts = match service {
-        STORAGE => "lifecycle-control=0 console=0 block-device=1 object-service=1 network=0 net-client=0 net-client-entitlement=0 tmp-objects=0 gfx-serve=0 gfx-shell=0 gfx-client=0 gfx-settings=0 display=0 input=0 audit-read=0 audit-store=0 con-serve=0 con-device=0 con-client=0 launch-serve=0 launch-client=0 power=0 observe=0 ledger-serve=0 ledger-read=0 ledger-names=0 other=0 revoked=0 allowance=0 owned-endpoints=0 ports=0 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=0",
-        NETWORK => "lifecycle-control=0 console=0 block-device=0 object-service=0 network=1 net-client=0 net-client-entitlement=0 tmp-objects=0 gfx-serve=0 gfx-shell=0 gfx-client=0 gfx-settings=0 display=0 input=0 audit-read=0 audit-store=0 con-serve=0 con-device=0 con-client=0 launch-serve=0 launch-client=0 power=0 observe=0 ledger-serve=0 ledger-read=0 ledger-names=0 other=0 revoked=0 allowance=0 owned-endpoints=0 ports=0 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=1",
-        COMPOSITOR => "lifecycle-control=0 console=1 block-device=0 object-service=0 network=0 net-client=0 net-client-entitlement=0 tmp-objects=0 gfx-serve=1 gfx-shell=0 gfx-client=0 gfx-settings=0 display=1 input=1 audit-read=0 audit-store=0 con-serve=0 con-device=0 con-client=0 launch-serve=0 launch-client=0 power=0 observe=0 ledger-serve=0 ledger-read=0 ledger-names=0 other=0 revoked=0 allowance=24 owned-endpoints=0 ports=1 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=0",
-        DESKTOP_SHELL => "lifecycle-control=0 console=1 block-device=0 object-service=0 network=0 net-client=0 net-client-entitlement=0 tmp-objects=0 gfx-serve=0 gfx-shell=1 gfx-client=0 gfx-settings=0 display=0 input=0 audit-read=0 audit-store=0 con-serve=0 con-device=0 con-client=0 launch-serve=0 launch-client=1 power=0 observe=0 ledger-serve=0 ledger-read=0 ledger-names=0 other=0 revoked=0 allowance=0 owned-endpoints=0 ports=0 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=0",
-        _ => "lifecycle-control=0 console=1 block-device=0 object-service=0 network=0 net-client=0 net-client-entitlement=0 tmp-objects=0 gfx-serve=0 gfx-shell=0 gfx-client=1 gfx-settings=0 display=0 input=0 audit-read=0 audit-store=0 con-serve=0 con-device=0 con-client=1 launch-serve=0 launch-client=0 power=0 observe=0 ledger-serve=0 ledger-read=0 ledger-names=0 other=0 revoked=0 allowance=0 owned-endpoints=0 ports=0 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=0",
+        STORAGE => "lifecycle-control=0 console=0 block-device=1 object-service=1 network=0 net-client=0 net-client-entitlement=0 tmp-objects=0 gfx-serve=0 gfx-shell=0 gfx-client=0 gfx-settings=0 display=0 input=0 audit-read=0 audit-store=0 con-serve=0 con-device=0 con-client=0 launch-serve=0 launch-client=0 launch-start-with=0 power=0 observe=0 ledger-serve=0 ledger-read=0 ledger-names=0 app-names=0 other=0 revoked=0 allowance=0 owned-endpoints=0 ports=0 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=0",
+        NETWORK => "lifecycle-control=0 console=0 block-device=0 object-service=0 network=1 net-client=0 net-client-entitlement=0 tmp-objects=0 gfx-serve=0 gfx-shell=0 gfx-client=0 gfx-settings=0 display=0 input=0 audit-read=0 audit-store=0 con-serve=0 con-device=0 con-client=0 launch-serve=0 launch-client=0 launch-start-with=0 power=0 observe=0 ledger-serve=0 ledger-read=0 ledger-names=0 app-names=0 other=0 revoked=0 allowance=0 owned-endpoints=0 ports=0 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=1",
+        COMPOSITOR => "lifecycle-control=0 console=1 block-device=0 object-service=0 network=0 net-client=0 net-client-entitlement=0 tmp-objects=0 gfx-serve=1 gfx-shell=0 gfx-client=0 gfx-settings=0 display=1 input=1 audit-read=0 audit-store=0 con-serve=0 con-device=0 con-client=0 launch-serve=0 launch-client=0 launch-start-with=0 power=0 observe=0 ledger-serve=0 ledger-read=0 ledger-names=0 app-names=0 other=0 revoked=0 allowance=24 owned-endpoints=0 ports=1 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=0",
+        DESKTOP_SHELL => "lifecycle-control=0 console=1 block-device=0 object-service=0 network=0 net-client=0 net-client-entitlement=0 tmp-objects=0 gfx-serve=0 gfx-shell=1 gfx-client=0 gfx-settings=0 display=0 input=0 audit-read=0 audit-store=0 con-serve=0 con-device=0 con-client=0 launch-serve=0 launch-client=1 launch-start-with=0 power=0 observe=0 ledger-serve=0 ledger-read=0 ledger-names=0 app-names=1 other=0 revoked=0 allowance=0 owned-endpoints=0 ports=0 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=0",
+        _ => "lifecycle-control=0 console=1 block-device=0 object-service=0 network=0 net-client=0 net-client-entitlement=0 tmp-objects=0 gfx-serve=0 gfx-shell=0 gfx-client=1 gfx-settings=0 display=0 input=0 audit-read=0 audit-store=0 con-serve=0 con-device=0 con-client=1 launch-serve=0 launch-client=0 launch-start-with=0 power=0 observe=0 ledger-serve=0 ledger-read=0 ledger-names=0 app-names=0 other=0 revoked=0 allowance=0 owned-endpoints=0 ports=0 port-connections=0 presenter=0 input-consumer=0 shared-mappings=0 work-sets=0 raw-net-link=0",
     };
     format!(
         "[SVC ] authority service={service} pid={pid} {counts} linux=0 console-input=0 matches-manifest=1"
@@ -550,11 +553,12 @@ fn check_desktop_boot_at(
     }
     let launched = only(output, "[KERN] init launched pid=")?;
     let init_pid = number(launched, "pid")?;
-    // The default desktop also declares the task monitor (#380), Documents (#415) and Settings
-    // (#473), on-request rows that do not launch at boot, and the file picker (#458) and
-    // Settings' boot instance (#473), which this check does not follow row by row (a launch
-    // audit that does not match its row is a `[FAIL]` line).
-    let declared = services.len() + 5 * usize::from(terminal);
+    // The default desktop also declares the task monitor (#380), Documents (#415), Settings
+    // (#473) and the hostile fixture's window (#480), on-request rows that do not launch at
+    // boot, and the file picker (#458) and Settings' boot instance (#473), which this check
+    // does not follow row by row (a launch audit that does not match its row is a `[FAIL]`
+    // line).
+    let declared = services.len() + 6 * usize::from(terminal);
     if number(launched, "declared-services")? != declared as u64 {
         return Err(format!("expected {declared} declared rows: {launched:?}"));
     }

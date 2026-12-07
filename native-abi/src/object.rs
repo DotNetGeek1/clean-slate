@@ -4,11 +4,24 @@
 
 pub use clean_slate_capability::syscall_abi::SYSCALL_NR_CAP_OBJECT;
 
+/// A submit (this, [`OBJECT_SUBOP_SUBMIT_AT`], and `storage_v2::OBJECT_SUBOP_SUBMIT_V2`) the
+/// kernel's request queue has no slot for returns `EAGAIN` (`crate::status::STATUS_EAGAIN`):
+/// the caller holds its one slot, or other clients hold every slot clients may (#649): two of
+/// [`OBJECT_REQUEST_SLOTS`], the others kept for the kernel's package loader and (#665) the
+/// audit service, which no other client's request may take. Nothing
+/// was queued, nothing changed, and no shared buffer stays pinned, so the same submit may be
+/// made again later. No completion is ever `EAGAIN`, so the status alone says "busy": the
+/// store's own "no space" (its live-byte budget) is `ENOSPC` at the poll. Before #665 a queue
+/// refusal was `ENOSPC` too; a client built then sees `EAGAIN` where it saw `ENOSPC` (the
+/// runtime has always read `EAGAIN` as `Error::WouldBlock`).
 pub const OBJECT_SUBOP_SUBMIT: u64 = 1;
 /// `rsi` = request id, `rdx` = output capacity, `r10` = output pointer, `r8` = deadline
 /// (absolute `WORK_SET` `NOW` nanoseconds, [`OBJECT_POLL_NO_DEADLINE`] = wait until
 /// completion). A pending request whose deadline has passed returns `ETIMEDOUT` and stays
-/// queued, so the caller may poll it again.
+/// queued, so the caller may poll it again. A done request is consumed by the poll that finds
+/// it, whatever that poll returns: one whose output is larger than the capacity returns
+/// `EINVAL`, and the request is gone (#649), so poll with room for the largest output the op
+/// can give.
 pub const OBJECT_SUBOP_POLL: u64 = 2;
 /// The storage service's next request. `rsi` = service role handle, `rdx` = request frame
 /// output, `r10`/`r8` = the service's staging area and its length: a staged `WRITE_AT`'s
@@ -31,8 +44,175 @@ pub const OBJECT_SUBOP_SUBMIT_AT: u64 = 6;
 /// request's own, or an entry of the directory whose table the request writes (a create,
 /// delete or rename the table write makes). The kernel writes the record into the audit log
 /// with the app it attested when the request was submitted; the service names neither the
-/// app nor the directory.
+/// app nor the directory. #625: for a create, rename or removal through the Documents or apps
+/// folder's own capability the kernel then writes the file's name, from the request itself,
+/// in [`FILE_ACCESS_PHASE_NAME`] records.
 pub const OBJECT_SUBOP_RECORD_ACCESS: u64 = 7;
+/// The storage service reports repeat accesses its full ledger gave up before reporting them
+/// (#623, `AccessLedger::lost`). Registers as [`OBJECT_SUBOP_RECORD_ACCESS`]: `rsi` = service
+/// role handle, `rdx` = request id in service, `r10`/`r8` = an access of that request (the
+/// kernel checks it fits the request exactly as for an access report; one report per request),
+/// `r9` = the repeats lost since the last accepted report (nonzero; saturated at `u32::MAX`).
+/// The kernel writes one
+/// `PersistentObject` access record with phase [`FILE_ACCESS_PHASE_REPEATS_LOST`], charged to
+/// the storage service, naming no app (0), no file (0) and no directory: the kernel cannot
+/// attest whose repeats they were, and the service's word for it is not taken. Returns 0 only
+/// when the record is in the audit ring; anything else leaves the count for the service to
+/// report again.
+pub const OBJECT_SUBOP_REPORT_REPEATS_LOST: u64 = 11;
+
+/// The `phase` of the kernel's repeats-lost record (#623, [`OBJECT_SUBOP_REPORT_REPEATS_LOST`]):
+/// no [`FileAccess`] mode and no app-audit phase (`crate::apps`), so a reader that does not
+/// know it files nothing under any app.
+pub const FILE_ACCESS_PHASE_REPEATS_LOST: u8 = 32;
+
+/// #625: the `phase` of a record carrying bytes of a file's (or a removed or renamed folder's)
+/// name, right after the file access record it names the entry of. It carries no reference to
+/// that record (an access record has no free field): a reader pairs it by position, the next
+/// sequence after the access record or the name record before it, from the same client and
+/// app. When the storage service reports ([`OBJECT_SUBOP_RECORD_ACCESS`])
+/// an access whose request gave or held the file's name ([`access_file_name`]: a create, a
+/// rename, a removal, or the file a rename replaced) and the request came through a folder
+/// directory whose files keep their names ([`names_files`]: the Documents folder's or the apps
+/// folder's own capability), the kernel writes the access record, then one record per
+/// [`FILE_NAME_CHUNK_BYTES`] bytes of the name ([`file_name_words`]), charged to the client as
+/// the access record is, and nothing else between. The name comes from the request the
+/// client submitted and the kernel held, not from the service. No [`FileAccess`] mode, no
+/// app-audit phase (`crate::apps`) and not the repeats-lost phase, so a reader that does not
+/// know it files nothing under any app.
+pub const FILE_ACCESS_PHASE_NAME: u8 = 33;
+/// Bytes of a name one name record carries (its `resource_id` and `detail`, little-endian,
+/// zero past the name).
+pub const FILE_NAME_CHUNK_BYTES: usize = 16;
+/// Most name records one access takes: a name is cut to
+/// [`crate::ledger::LEDGER_FILE_NAME_BYTES`] first.
+pub const FILE_NAME_MAX_RECORDS: usize =
+    crate::ledger::LEDGER_FILE_NAME_BYTES.div_ceil(FILE_NAME_CHUNK_BYTES);
+/// A name record's `count`: bits 0..8 the chunk's offset in the name, bits 8..16 the length of
+/// the name the records carry (1 to `LEDGER_FILE_NAME_BYTES`), bit 16 set when the request's
+/// name was longer and is cut (at a character boundary,
+/// [`crate::ledger::ledger_name_len`]); every other bit zero.
+const FILE_NAME_LEN_SHIFT: u32 = 8;
+const FILE_NAME_CUT_BIT: u32 = 1 << 16;
+
+const _: () = assert!(FILE_NAME_MAX_RECORDS == 2);
+const _: () = assert!(crate::ledger::LEDGER_FILE_NAME_BYTES < 1 << FILE_NAME_LEN_SHIFT);
+
+/// #625: whether a file reached through folder directory `directory`'s capability keeps its
+/// name in the audit log: only through the Documents folder's or the apps folder's own
+/// capability (the folders that are an app's own, #573). Never through home's, so no name of a
+/// file reached through home enters a record.
+pub const fn names_files(directory: u64) -> bool {
+    directory == crate::directory::DOCUMENTS_DIRECTORY_ID
+        || directory == crate::apps::APPS_DIRECTORY_ID
+}
+
+/// #625: the name a folder op `op` with `payload`, through `directory`'s capability, gives or
+/// held the entry its `mode` access names: a `CREATE_FILE`'s new file (its payload), a
+/// `REMOVE`d file or folder (its payload), a `RENAME`d file or folder (its new name) and the
+/// file a rename replaced (that same name, which it held). A payload does not say file or
+/// folder, so a folder removed or renamed is named too; a `CREATE_FOLDER` is not. `None` for
+/// any other op or mode, for a directory whose files keep no name ([`names_files`]), and for
+/// an empty name.
+pub fn access_file_name(
+    op: u64,
+    directory: u64,
+    payload: &[u8],
+    mode: FileAccess,
+) -> Option<&[u8]> {
+    if !names_files(directory) {
+        return None;
+    }
+    let name = match (op, mode) {
+        (OBJECT_OP_CREATE_FILE, FileAccess::Create) | (OBJECT_OP_REMOVE, FileAccess::Delete) => {
+            payload
+        }
+        (OBJECT_OP_RENAME, FileAccess::Rename | FileAccess::Delete) => {
+            decode_rename(payload).ok()?.1
+        }
+        _ => return None,
+    };
+    (!name.is_empty()).then_some(name)
+}
+
+/// The name records of one access: `(resource_id, detail, count)` each, and how many.
+pub type FileNameWords = ([(u64, u64, u32); FILE_NAME_MAX_RECORDS], usize);
+
+/// #625: the name records [`FILE_ACCESS_PHASE_NAME`] for `name`, cut first to
+/// [`crate::ledger::LEDGER_FILE_NAME_BYTES`] at a character boundary; no records for an empty
+/// name.
+pub fn file_name_words(name: &[u8]) -> FileNameWords {
+    let mut out = [(0u64, 0u64, 0u32); FILE_NAME_MAX_RECORDS];
+    let len = crate::ledger::ledger_name_len(name);
+    let cut = if len < name.len() {
+        FILE_NAME_CUT_BIT
+    } else {
+        0
+    };
+    let mut count = 0;
+    for (index, chunk) in name[..len].chunks(FILE_NAME_CHUNK_BYTES).enumerate() {
+        let mut bytes = [0u8; FILE_NAME_CHUNK_BYTES];
+        bytes[..chunk.len()].copy_from_slice(chunk);
+        let word = |part: &[u8]| {
+            let mut word = [0u8; 8];
+            word.copy_from_slice(part);
+            u64::from_le_bytes(word)
+        };
+        let offset = (index * FILE_NAME_CHUNK_BYTES) as u32;
+        out[count] = (
+            word(&bytes[..8]),
+            word(&bytes[8..]),
+            offset | (len as u32) << FILE_NAME_LEN_SHIFT | cut,
+        );
+        count += 1;
+    }
+    (out, count)
+}
+
+/// One name record (#625), as a reader decodes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileNameChunk {
+    /// Where its bytes start in the name.
+    pub offset: usize,
+    /// The length of the name the records carry.
+    pub len: usize,
+    /// The request's name was longer and is cut.
+    pub cut: bool,
+    /// The chunk's bytes; those past the name are zero.
+    pub bytes: [u8; FILE_NAME_CHUNK_BYTES],
+}
+
+impl FileNameChunk {
+    /// The record's `resource_id`, `detail` and `count`, checked as written: a chunk offset in
+    /// the name, a length a ledger name can have, no other `count` bit, zero bytes past the
+    /// name. `None` for anything else.
+    pub fn decode(resource_id: u64, detail: u64, count: u32) -> Option<Self> {
+        let offset = (count & 0xFF) as usize;
+        let len = ((count >> FILE_NAME_LEN_SHIFT) & 0xFF) as usize;
+        let cut = count & FILE_NAME_CUT_BIT != 0;
+        let mut bytes = [0u8; FILE_NAME_CHUNK_BYTES];
+        bytes[..8].copy_from_slice(&resource_id.to_le_bytes());
+        bytes[8..].copy_from_slice(&detail.to_le_bytes());
+        let fits = count & !(0xFFFF | FILE_NAME_CUT_BIT) == 0
+            && (1..=crate::ledger::LEDGER_FILE_NAME_BYTES).contains(&len)
+            && offset % FILE_NAME_CHUNK_BYTES == 0
+            && offset < len
+            && bytes[(len - offset).min(FILE_NAME_CHUNK_BYTES)..]
+                .iter()
+                .all(|byte| *byte == 0);
+        fits.then_some(Self {
+            offset,
+            len,
+            cut,
+            bytes,
+        })
+    }
+
+    /// The name bytes this chunk carries.
+    pub fn name_bytes(&self) -> &[u8] {
+        &self.bytes[..(self.len - self.offset).min(FILE_NAME_CHUNK_BYTES)]
+    }
+}
 
 /// How an app touched a file, for the privacy ledger (#407, #409): the `phase` byte of a
 /// `PersistentObject` access record. The storage service records the first access per (app,
@@ -538,6 +718,180 @@ impl ObjectSubmitAt {
 mod tests {
     use super::*;
 
+    /// #623: the repeats-lost sub-operation takes no number in use, and its record's phase is
+    /// no file access mode and no app-audit phase, so no reader files it under an app.
+    #[test]
+    fn the_repeats_lost_subop_and_phase_are_new() {
+        use crate::apps::{
+            APP_AUDIT_PHASE_INSTALLED, APP_AUDIT_PHASE_NAME, APP_AUDIT_PHASE_REMOVED,
+            OBJECT_SUBOP_RECORD_APP,
+        };
+        use crate::handover::OBJECT_SUBOP_HAND_OVER;
+        use crate::picker::OBJECT_SUBOP_PICK;
+        for taken in [
+            OBJECT_SUBOP_SUBMIT,
+            OBJECT_SUBOP_POLL,
+            OBJECT_SUBOP_SERVICE_NEXT,
+            OBJECT_SUBOP_SERVICE_COMPLETE,
+            OBJECT_SUBOP_CLAIM_BOOTSTRAP_GRANT,
+            OBJECT_SUBOP_SUBMIT_AT,
+            OBJECT_SUBOP_RECORD_ACCESS,
+            OBJECT_SUBOP_PICK,
+            OBJECT_SUBOP_RECORD_APP,
+            OBJECT_SUBOP_HAND_OVER,
+        ] {
+            assert_ne!(taken, OBJECT_SUBOP_REPORT_REPEATS_LOST);
+        }
+        assert_eq!(FileAccess::from_u8(FILE_ACCESS_PHASE_REPEATS_LOST), None);
+        for phase in [
+            APP_AUDIT_PHASE_INSTALLED,
+            APP_AUDIT_PHASE_REMOVED,
+            APP_AUDIT_PHASE_NAME,
+        ] {
+            assert_ne!(phase, FILE_ACCESS_PHASE_REPEATS_LOST);
+        }
+    }
+
+    /// #625: no two `PersistentObject` access-record phases are one byte: the file access
+    /// modes, the app-audit phases, the repeats-lost phase and the file-name phase.
+    #[test]
+    fn no_two_file_record_phases_collide() {
+        use crate::apps::{
+            APP_AUDIT_PHASE_INSTALLED, APP_AUDIT_PHASE_NAME, APP_AUDIT_PHASE_REMOVED,
+        };
+        let mut taken = [false; 256];
+        let phases = FileAccess::ALL.map(FileAccess::as_u8).into_iter().chain([
+            APP_AUDIT_PHASE_INSTALLED,
+            APP_AUDIT_PHASE_REMOVED,
+            APP_AUDIT_PHASE_NAME,
+            FILE_ACCESS_PHASE_REPEATS_LOST,
+            FILE_ACCESS_PHASE_NAME,
+        ]);
+        for phase in phases {
+            assert!(!taken[usize::from(phase)], "phase {phase} taken twice");
+            taken[usize::from(phase)] = true;
+        }
+        assert_eq!(FileAccess::from_u8(FILE_ACCESS_PHASE_NAME), None);
+    }
+
+    /// #625: a name round-trips through its records; a long one is cut at a character
+    /// boundary and says so; an empty one has no records.
+    #[test]
+    fn file_names_round_trip_through_their_records() {
+        let read = |name: &[u8]| {
+            let (words, count) = file_name_words(name);
+            let mut out = std::vec::Vec::new();
+            let mut cut = None;
+            for (index, (resource, detail, word_count)) in words[..count].iter().enumerate() {
+                let chunk = FileNameChunk::decode(*resource, *detail, *word_count).unwrap();
+                assert_eq!(chunk.offset, index * FILE_NAME_CHUNK_BYTES);
+                assert_eq!(chunk.len, crate::ledger::ledger_name_len(name));
+                out.extend_from_slice(chunk.name_bytes());
+                cut = Some(chunk.cut);
+            }
+            (out, cut, count)
+        };
+        assert_eq!(read(b"Untitled"), (b"Untitled".to_vec(), Some(false), 1));
+        assert_eq!(
+            read(b".documents-saving"),
+            (b".documents-saving".to_vec(), Some(false), 2)
+        );
+        assert_eq!(read(&[b'x'; 16]), ([b'x'; 16].to_vec(), Some(false), 1));
+        assert_eq!(read(&[b'y'; 28]), ([b'y'; 28].to_vec(), Some(false), 2));
+        // 26 bytes of ASCII, then a three-byte character across byte 28: cut before it.
+        let long = [&[b'l'; 26][..], "\u{20AC}x".as_bytes()].concat();
+        assert_eq!(read(&long), ([b'l'; 26].to_vec(), Some(true), 2));
+        assert_eq!(read(b""), (std::vec::Vec::new(), None, 0));
+    }
+
+    /// #625: a reader takes a name record only as written: any other `count` bit, a length no
+    /// ledger name has, an offset that is not a chunk's inside the name, or a byte past the
+    /// name, is no name record.
+    #[test]
+    fn a_malformed_name_record_is_refused() {
+        let (words, _) = file_name_words(b"Untitled");
+        let (resource, detail, count) = words[0];
+        assert!(FileNameChunk::decode(resource, detail, count).is_some());
+        for bad in [
+            count | 1 << 17,
+            count | 1 << 31,
+            (count & !0xFF00) | 29 << 8,
+            count & !0xFF00,
+            count | 8,
+            count | 16,
+        ] {
+            assert_eq!(
+                FileNameChunk::decode(resource, detail, bad),
+                None,
+                "{bad:#x}"
+            );
+        }
+        // A byte past the name's eight.
+        assert_eq!(FileNameChunk::decode(resource, 1, count), None);
+    }
+
+    /// #625: names go with a create's, a removal's and a rename's records (the renamed file's
+    /// new name, the replaced file's old one, which is the same), through the Documents or
+    /// apps folder's own capability only; never through home's or another folder's, never
+    /// for another op or mode, never empty.
+    #[test]
+    fn only_an_own_folders_creates_renames_and_removals_carry_a_name() {
+        use crate::apps::APPS_DIRECTORY_ID;
+        use crate::directory::{DOCUMENTS_DIRECTORY_ID, FOLDER_ID_BASE, HOME_DIRECTORY_ID};
+        let (rename, len) = encode_rename(b"draft", b"Untitled").unwrap();
+        let rename = &rename[..len];
+        for directory in [DOCUMENTS_DIRECTORY_ID, APPS_DIRECTORY_ID] {
+            assert!(names_files(directory));
+            let name = |op, payload, mode| access_file_name(op, directory, payload, mode);
+            assert_eq!(
+                name(OBJECT_OP_CREATE_FILE, &b"a.txt"[..], FileAccess::Create),
+                Some(&b"a.txt"[..])
+            );
+            assert_eq!(
+                name(OBJECT_OP_REMOVE, &b"a.txt"[..], FileAccess::Delete),
+                Some(&b"a.txt"[..])
+            );
+            for mode in [FileAccess::Rename, FileAccess::Delete] {
+                assert_eq!(name(OBJECT_OP_RENAME, rename, mode), Some(&b"Untitled"[..]));
+            }
+            // #625 review S2, pinned: a payload does not say file or folder, so a folder
+            // removed or renamed through an own folder is named too; a created one is not.
+            let (moved, len) = encode_rename(b"drafts", b"old-drafts").unwrap();
+            assert_eq!(
+                name(OBJECT_OP_REMOVE, &b"drafts"[..], FileAccess::Delete),
+                Some(&b"drafts"[..])
+            );
+            assert_eq!(
+                name(OBJECT_OP_RENAME, &moved[..len], FileAccess::Rename),
+                Some(&b"old-drafts"[..])
+            );
+            for (op, payload, mode) in [
+                (OBJECT_OP_CREATE_FOLDER, &b"drafts"[..], FileAccess::Create),
+                (OBJECT_OP_CREATE_FILE, &b"a.txt"[..], FileAccess::Delete),
+                (OBJECT_OP_LOOKUP, &b"a.txt"[..], FileAccess::Read),
+                (OBJECT_OP_LIST, &[][..], FileAccess::Read),
+                (OBJECT_OP_WRITE_AT, &b"bytes"[..], FileAccess::Write),
+                (OBJECT_OP_RENAME, rename, FileAccess::Create),
+                (OBJECT_OP_RENAME, &b"\x09short"[..], FileAccess::Rename),
+                (OBJECT_OP_CREATE_FILE, &[][..], FileAccess::Create),
+            ] {
+                assert_eq!(name(op, payload, mode), None, "{op} {mode:?}");
+            }
+        }
+        for directory in [HOME_DIRECTORY_ID, FOLDER_ID_BASE + 7, 0] {
+            assert!(!names_files(directory));
+            assert_eq!(
+                access_file_name(
+                    OBJECT_OP_CREATE_FILE,
+                    directory,
+                    b"a.txt",
+                    FileAccess::Create
+                ),
+                None
+            );
+        }
+    }
+
     #[test]
     fn submit_at_round_trips_and_has_a_fixed_layout() {
         let submit = ObjectSubmitAt {
@@ -617,6 +971,18 @@ mod tests {
             .payload_len(),
             0
         );
+    }
+
+    /// #665: no completion polls `EAGAIN`, which a submit returns only when the queue has no
+    /// slot for it: every object status maps elsewhere, and the raw ones `SUBMIT` keeps are
+    /// small numbers.
+    #[test]
+    fn no_completion_status_is_the_queue_refusal() {
+        use crate::status::STATUS_EAGAIN;
+        for status in (0..=4096).chain([u64::MAX, STATUS_EAGAIN]) {
+            assert_ne!(object_status_to_native(status), STATUS_EAGAIN, "{status}");
+        }
+        const { assert!(OBJECT_STATUS_REFUSED < 4096) };
     }
 
     #[test]

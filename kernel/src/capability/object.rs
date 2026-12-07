@@ -7,15 +7,25 @@ use clean_slate_capability::syscall_abi::{
 use clean_slate_capability::{
     AccessRecord, AuditEvent, AuditKind, CapabilityError, CapabilityHandle, CapabilityRecord,
     CapabilityState, CapabilityTable, HolderId, Provenance, ResourceClass, ResourceRef, Rights,
+    AUDIT_FLAG_INSTALL,
 };
+use clean_slate_native_abi::apps;
 use clean_slate_native_abi::directory;
+use clean_slate_native_abi::handover::OBJECT_SUBOP_HAND_OVER;
+use clean_slate_native_abi::object::{
+    access_file_name, file_name_words, FileNameWords, FILE_ACCESS_PHASE_NAME,
+    FILE_ACCESS_PHASE_REPEATS_LOST, OBJECT_SUBOP_REPORT_REPEATS_LOST,
+};
 use clean_slate_native_abi::object::{
     folder_op_writes, is_folder_op, FileAccess, FolderRecord, FOLDER_RECORD_BYTES,
     OBJECT_OP_CREATE_FILE, OBJECT_OP_CREATE_FOLDER, OBJECT_OP_LIST, OBJECT_OP_LOOKUP,
     OBJECT_OP_OPEN_FOLDER, OBJECT_OP_REMOVE, OBJECT_OP_RENAME,
 };
 use clean_slate_native_abi::picker::{OBJECT_SUBOP_PICK, PICK_MODE_OPEN, PICK_MODE_SAVE};
-use clean_slate_native_abi::status::STATUS_ETIMEDOUT;
+use clean_slate_native_abi::status::{STATUS_EAGAIN, STATUS_ETIMEDOUT};
+use clean_slate_native_abi::storage_v2::{
+    OBJECT_OP_V2_REQUEST, OBJECT_REQUEST_V2, OBJECT_SUBOP_SUBMIT_V2, V2_FRAME_PAYLOAD_BYTES,
+};
 use clean_slate_native_abi::SharedBufferId;
 use clean_slate_service_fixtures::{
     object_status_to_native, ObjectServiceRequest, ObjectSubmitAt, OBJECT_MAX_BUFFER_PAYLOAD_BYTES,
@@ -23,9 +33,9 @@ use clean_slate_service_fixtures::{
     OBJECT_OP_READ, OBJECT_OP_READ_AT, OBJECT_OP_TRUNCATE, OBJECT_OP_WRITE, OBJECT_OP_WRITE_AT,
     OBJECT_POLL_NO_DEADLINE, OBJECT_REQUEST_SLOTS, OBJECT_REQUEST_STAGED,
     OBJECT_SERVICE_REQUEST_BYTES, OBJECT_SERVICE_ROLE_ID, OBJECT_STATUS_PENDING,
-    OBJECT_SUBMIT_AT_BYTES, OBJECT_SUBOP_CLAIM_BOOTSTRAP_GRANT, OBJECT_SUBOP_POLL,
-    OBJECT_SUBOP_RECORD_ACCESS, OBJECT_SUBOP_SERVICE_COMPLETE, OBJECT_SUBOP_SERVICE_NEXT,
-    OBJECT_SUBOP_SUBMIT, OBJECT_SUBOP_SUBMIT_AT,
+    OBJECT_STATUS_STORE_ERROR, OBJECT_SUBMIT_AT_BYTES, OBJECT_SUBOP_CLAIM_BOOTSTRAP_GRANT,
+    OBJECT_SUBOP_POLL, OBJECT_SUBOP_RECORD_ACCESS, OBJECT_SUBOP_SERVICE_COMPLETE,
+    OBJECT_SUBOP_SERVICE_NEXT, OBJECT_SUBOP_SUBMIT, OBJECT_SUBOP_SUBMIT_AT,
 };
 
 use crate::arch::x86_64::interrupt_context::SyscallContext;
@@ -41,9 +51,12 @@ use crate::sync::global_cell::GlobalCell;
 use crate::time::{monotonic_ns, tsc_hz};
 
 use super::{
-    authorize_current, authorize_current_class, capability_space_mut, current_holder, grant_root,
-    with_capability_space,
+    authorize_current, capability_space_mut, current_holder, grant_root, with_capability_space,
 };
+
+/// #537: the v2 storage service request transport.
+#[path = "object_v2.rs"]
+mod v2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SlotState {
@@ -88,11 +101,21 @@ struct ObjectRequestSlot {
     /// #446: the kernel's package loader asked it ([`apps_read_submit`]). No object syscall
     /// can poll it: only the loader, through [`apps_read_poll`].
     kernel_load: bool,
+    /// #665: the audit service's request, in the slot kept for it ([`SlotClass::Audit`]).
+    audit: bool,
     /// #446: the loader gave it up while the storage service had it; its completion frees it.
     abandoned: bool,
     /// A file picker's pick (#458): the poll that finds it served with a file mints the
     /// session's requester a capability on that file.
     pick: Option<PickTicket>,
+    /// #459: an open-with lookup: the poll that finds it served with a file stages the
+    /// hand-over for the requester.
+    hand_over: Option<HandOverTicket>,
+    /// #561: the storage service reported this request's install or removal; it may not
+    /// report another.
+    app_reported: bool,
+    /// #623: the storage service reported lost repeats with this request; it may not again.
+    lost_reported: bool,
 }
 
 /// What an `OPEN_FOLDER` request mints from (#509): the caller's capability it came through
@@ -120,6 +143,25 @@ pub(crate) struct PickTicket {
     pub mode: u64,
     pub parent: u64,
     pub parent_resource: u64,
+}
+
+/// An open-with lookup (#459, `OBJECT_SUBOP_HAND_OVER`): the row to receive the file, the
+/// rights the person chose, and the requester's folder capability it came through (raw handle
+/// and its folder, both checked again when the hand-over is staged and when it is minted).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HandOverTicket {
+    pub target: clean_slate_service_lifecycle::ServiceId,
+    pub rights: Rights,
+    pub parent: u64,
+    pub parent_resource: u64,
+}
+
+/// A done open-with lookup: its ticket and, when the storage service served it with a file's
+/// record, that record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DoneHandOver {
+    pub ticket: HandOverTicket,
+    pub file: Option<FolderRecord>,
 }
 
 /// A done pick: its ticket and, when the storage service served it with a file's record, the
@@ -168,8 +210,70 @@ impl ObjectRequestSlot {
             open: None,
             unledgered: false,
             kernel_load: false,
+            audit: false,
             abandoned: false,
             pick: None,
+            hand_over: None,
+            app_reported: false,
+            lost_reported: false,
+        }
+    }
+}
+
+/// #649: the slots one client may hold at once, from its submit until its poll frees the slot.
+/// No storage client has more than one request outstanding: native processes have one thread,
+/// and the runtime, the desktop shell's listing, the picker, hand-over and the v2 client each
+/// submit, then poll before the next submit; a Linux process blocks in its syscall. A client at
+/// its cap is one that has not polled, and it can only stall itself.
+const OBJECT_CLIENT_SLOTS: usize = 1;
+
+/// #649, #665: the slots every ordinary client's requests may hold together. Of the other two,
+/// one is kept for the kernel package loader ([`apps_read_submit`]) and one for the audit
+/// service ([`ObjectRequestQueue::set_audit_service`]), whose requests count against neither
+/// cap, so no number of clients can starve an app start or the audit log's persistence. The
+/// owner's decision of 2026-12-07 on #665 took the audit service's slot from the clients,
+/// which had three.
+const OBJECT_CLIENT_SLOTS_TOTAL: usize = OBJECT_REQUEST_SLOTS - 2;
+
+const _: () = assert!(OBJECT_CLIENT_SLOTS_TOTAL >= OBJECT_CLIENT_SLOTS);
+
+/// #665: who a request is admitted for ([`ObjectRequestQueue::admit`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotClass {
+    /// An ordinary client: one slot each, [`OBJECT_CLIENT_SLOTS_TOTAL`] in all.
+    Client,
+    /// The audit service: one slot, its own.
+    Audit,
+    /// The kernel's package loader: any free slot but the audit service's.
+    Loader,
+}
+
+/// #665: why a submit was refused for want of a slot. Not audited and not printed in a
+/// production build (as #649 refused, like a full queue); counted, and with the
+/// `system-test-hooks` feature said at each power of two of its count, so a lane shows how
+/// close it ran to the limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Busy {
+    /// The client holds its one slot.
+    Client,
+    /// The clients hold all [`OBJECT_CLIENT_SLOTS_TOTAL`] of theirs.
+    Clients,
+    /// The free slots are the loader's or the audit service's.
+    Reserved,
+    /// No slot is free.
+    Full,
+}
+
+impl Busy {
+    const ALL: [Self; 4] = [Self::Client, Self::Clients, Self::Reserved, Self::Full];
+
+    #[cfg_attr(not(feature = "system-test-hooks"), allow(dead_code))]
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Client => "client",
+            Self::Clients => "clients",
+            Self::Reserved => "reserved",
+            Self::Full => "full",
         }
     }
 }
@@ -177,6 +281,12 @@ impl ObjectRequestSlot {
 pub(crate) struct ObjectRequestQueue {
     slots: [ObjectRequestSlot; OBJECT_REQUEST_SLOTS],
     next_request_id: u64,
+    /// #665: the audit service's process, the one holder of `Grant::AuditStore`: the kernel
+    /// names it when it makes that grant ([`set_audit_service_holder`]) and forgets it when
+    /// that process exits. Nothing a client says can name it.
+    audit_service: Option<HolderId>,
+    /// #665: refusals for want of a slot, by [`Busy`] reason.
+    busy: [u64; 4],
 }
 
 impl ObjectRequestQueue {
@@ -184,6 +294,8 @@ impl ObjectRequestQueue {
         Self {
             slots: [ObjectRequestSlot::free(); OBJECT_REQUEST_SLOTS],
             next_request_id: 1,
+            audit_service: None,
+            busy: [0; 4],
         }
     }
 
@@ -191,6 +303,124 @@ impl ObjectRequestQueue {
         let id = self.next_request_id;
         self.next_request_id = self.next_request_id.saturating_add(1);
         id
+    }
+
+    /// #665: `holder` is the audit service, the process the kernel granted the audit store
+    /// to. The grant is exclusive (one manifest row; a second is a manifest error), so there is
+    /// one at a time; should the kernel ever name another, it replaces the first, and the
+    /// reservation stays one slot.
+    pub fn set_audit_service(&mut self, holder: HolderId) {
+        self.audit_service = Some(holder);
+    }
+
+    /// #665: `holder` is exiting: if it was the audit service, no process is now.
+    pub fn forget_audit_service(&mut self, holder: HolderId) {
+        if self.audit_service == Some(holder) {
+            self.audit_service = None;
+        }
+    }
+
+    /// #649, #665: a free slot for a new request of `client`, the kernel package loader's when
+    /// `kernel_load`, and whether it is the audit service's. Each of the loader and the audit
+    /// service keeps one slot while it holds none, so no one else's request may take the last
+    /// free slot either of them needs:
+    /// - an ordinary client: refused when it holds [`OBJECT_CLIENT_SLOTS`], when the clients
+    ///   hold [`OBJECT_CLIENT_SLOTS_TOTAL`], or when the free slots are the ones kept;
+    /// - the audit service: one slot at most, never the loader's kept one, and never a
+    ///   client's: it always uses its own, so it never counts against the clients' total;
+    /// - the loader: any free slot but the audit service's kept one.
+    ///
+    /// A refusal is `QueueFull` (`EAGAIN` at submit), takes nothing, and is counted by reason
+    /// ([`Busy`]). The counts are read from the slots themselves, so whatever frees a slot (a
+    /// poll, a reclaim at exit, a withdrawn load) gives its place back.
+    fn admit(
+        &mut self,
+        client: HolderId,
+        kernel_load: bool,
+    ) -> Result<(usize, bool), SyscallQueueError> {
+        let class = if kernel_load {
+            SlotClass::Loader
+        } else if self.audit_service == Some(client) {
+            SlotClass::Audit
+        } else {
+            SlotClass::Client
+        };
+        match self.admitted(client, class) {
+            Ok(index) => Ok((index, class == SlotClass::Audit)),
+            Err(busy) => {
+                self.count_busy(busy);
+                Err(SyscallQueueError::QueueFull)
+            }
+        }
+    }
+
+    fn admitted(&self, client: HolderId, class: SlotClass) -> Result<usize, Busy> {
+        let held = |of: &dyn Fn(&ObjectRequestSlot) -> bool| {
+            self.slots
+                .iter()
+                .filter(|slot| slot.state != SlotState::Free && of(slot))
+                .count()
+        };
+        let free = self
+            .slots
+            .iter()
+            .filter(|slot| slot.state == SlotState::Free)
+            .count();
+        let index = self
+            .slots
+            .iter()
+            .position(|slot| slot.state == SlotState::Free)
+            .ok_or(Busy::Full)?;
+        let loader_kept = usize::from(held(&|slot| slot.kernel_load) == 0);
+        let audit_kept = usize::from(held(&|slot| slot.audit) == 0);
+        let is_client = |slot: &ObjectRequestSlot| !slot.kernel_load && !slot.audit;
+        let kept = match class {
+            SlotClass::Loader => audit_kept,
+            SlotClass::Audit => {
+                if held(&|slot| slot.audit) >= OBJECT_CLIENT_SLOTS {
+                    return Err(Busy::Client);
+                }
+                loader_kept
+            }
+            SlotClass::Client => {
+                if held(&|slot| is_client(slot) && slot.client == client) >= OBJECT_CLIENT_SLOTS {
+                    return Err(Busy::Client);
+                }
+                if held(&is_client) >= OBJECT_CLIENT_SLOTS_TOTAL {
+                    return Err(Busy::Clients);
+                }
+                loader_kept + audit_kept
+            }
+        };
+        if free <= kept {
+            return Err(Busy::Reserved);
+        }
+        Ok(index)
+    }
+
+    fn count_busy(&mut self, busy: Busy) {
+        let Some(at) = Busy::ALL.iter().position(|reason| *reason == busy) else {
+            return;
+        };
+        self.busy[at] = self.busy[at].saturating_add(1);
+        #[cfg(feature = "system-test-hooks")]
+        // A test-hook diagnostic: it leaves the submit lines' fold as it is.
+        if self.busy[at].is_power_of_two() {
+            kernel_log_fmt(format_args!(
+                "[CAP ] object busy reason={} n={}\n",
+                busy.name(),
+                self.busy[at]
+            ));
+        }
+    }
+
+    /// #665: the refusals for want of a slot so far, by reason.
+    #[cfg(test)]
+    fn busy_count(&self, busy: Busy) -> u64 {
+        Busy::ALL
+            .iter()
+            .position(|reason| *reason == busy)
+            .map_or(0, |at| self.busy[at])
     }
 
     pub fn submit(
@@ -215,11 +445,36 @@ impl ObjectRequestQueue {
         offset: u64,
         payload: &[u8],
     ) -> Result<u64, SyscallQueueError> {
-        let slot_index = self
-            .slots
-            .iter()
-            .position(|slot| slot.state == SlotState::Free)
-            .ok_or(SyscallQueueError::QueueFull)?;
+        self.submit_slot_at(client, op, object_id, epoch, offset, payload, false)
+    }
+
+    /// #446/#649: [`submit_at`](Self::submit_at) for the kernel's package loader, starting an
+    /// app for `client`: the request is the loader's alone to poll, and counts against no cap.
+    #[cfg(any(test, clean_slate_native_spawn))]
+    pub fn submit_kernel_load_at(
+        &mut self,
+        client: HolderId,
+        op: u64,
+        object_id: u64,
+        epoch: u64,
+        offset: u64,
+        payload: &[u8],
+    ) -> Result<u64, SyscallQueueError> {
+        self.submit_slot_at(client, op, object_id, epoch, offset, payload, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_slot_at(
+        &mut self,
+        client: HolderId,
+        op: u64,
+        object_id: u64,
+        epoch: u64,
+        offset: u64,
+        payload: &[u8],
+        kernel_load: bool,
+    ) -> Result<u64, SyscallQueueError> {
+        let (slot_index, audit) = self.admit(client, kernel_load)?;
         let request_id = self.alloc_request_id();
         let len = payload.len();
         let mut slot = ObjectRequestSlot::free();
@@ -232,6 +487,8 @@ impl ObjectRequestQueue {
         slot.offset = offset;
         slot.len = len;
         slot.payload[..len].copy_from_slice(payload);
+        slot.kernel_load = kernel_load;
+        slot.audit = audit;
         self.slots[slot_index] = slot;
         wake_all_registered(OBJECT_SERVICE_WORK_KEY);
         Ok(request_id)
@@ -373,6 +630,35 @@ impl ObjectRequestQueue {
         Some(DonePick { ticket, file })
     }
 
+    /// Marks `request_id` as an open-with lookup (#459).
+    pub fn set_hand_over(&mut self, request_id: u64, ticket: HandOverTicket) {
+        if let Some(slot) = self
+            .slots
+            .iter_mut()
+            .find(|slot| slot.request_id == request_id)
+        {
+            slot.hand_over = Some(ticket);
+        }
+    }
+
+    /// `client`'s done open-with lookup `request_id` (#459), read before the poll frees the
+    /// slot. The file is the record when the storage service served the request (so the
+    /// object is inside the folder of the capability it came through) and the record is a
+    /// file's, with a store id and a name.
+    pub fn done_hand_over(&self, client: HolderId, request_id: u64) -> Option<DoneHandOver> {
+        let slot = self.slots.iter().find(|slot| {
+            slot.request_id == request_id && slot.client == client && slot.state == SlotState::Done
+        })?;
+        let ticket = slot.hand_over?;
+        let file = (slot.status == 0 && slot.len >= FOLDER_RECORD_BYTES)
+            .then(|| FolderRecord::decode(&slot.payload[..FOLDER_RECORD_BYTES]))
+            .flatten()
+            .filter(|record| {
+                !record.is_folder() && directory::is_tree_id(record.id) && !record.name().is_empty()
+            });
+        Some(DoneHandOver { ticket, file })
+    }
+
     /// Whether the storage service may record a `mode` access of `object` for the in-service
     /// request `request_id` (`OBJECT_SUBOP_RECORD_ACCESS`), and the facts the record carries.
     /// Only requests through a folder directory's capability are recorded (#509: home, its
@@ -389,7 +675,11 @@ impl ObjectRequestQueue {
             .slots
             .iter()
             .find(|slot| slot.request_id == request_id && slot.state == SlotState::InService)?;
-        if slot.directory == OBJECT_NO_DIRECTORY || slot.unledgered {
+        // #537: a v2 request records nothing until #550 defines its accesses.
+        if slot.directory == OBJECT_NO_DIRECTORY
+            || slot.unledgered
+            || slot.op == OBJECT_OP_V2_REQUEST
+        {
             return None;
         }
         let facts = AccessFacts {
@@ -400,6 +690,92 @@ impl ObjectRequestQueue {
         (directory::is_folder_directory(slot.directory)
             && folder_access_fits(slot.op, slot.object_id, slot.directory, object, mode))
         .then_some(facts)
+    }
+
+    /// #625: the name records that go with a `mode` access the in-service request
+    /// `request_id` makes, when the request itself gave or held the file's name and came
+    /// through the Documents or apps folder's own capability
+    /// ([`clean_slate_native_abi::object::access_file_name`]): the name from the payload the
+    /// client submitted, never one the storage service supplies. `None` for anything else, a
+    /// staged request (whose bytes are no name) included. Called once
+    /// [`Self::access_facts`] has accepted the access.
+    pub fn access_name_words(&self, request_id: u64, mode: FileAccess) -> Option<FileNameWords> {
+        let slot = self
+            .slots
+            .iter()
+            .find(|slot| slot.request_id == request_id && slot.state == SlotState::InService)?;
+        if slot.staged || slot.unledgered {
+            return None;
+        }
+        let payload = slot.payload.get(..slot.len)?;
+        let name = access_file_name(slot.op, slot.directory, payload, mode)?;
+        Some(file_name_words(name))
+    }
+
+    /// #623: whether the storage service may report lost repeats with the in-service request
+    /// `request_id` and its access (`object`, `mode`): the access report's own check
+    /// ([`Self::access_facts`]), once per request. The request is then marked reported, so one
+    /// request in service cannot be replayed for many records.
+    pub fn take_lost_report(&mut self, request_id: u64, object: u64, mode: FileAccess) -> bool {
+        if self.access_facts(request_id, object, mode).is_none() {
+            return false;
+        }
+        let slot = self
+            .slots
+            .iter_mut()
+            .find(|slot| slot.request_id == request_id && slot.state == SlotState::InService);
+        match slot {
+            Some(slot) if !slot.lost_reported => {
+                slot.lost_reported = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// #561: whether the storage service may report that the in-service request
+    /// `request_id` installed (a write of store file `object` holding `bytes`) or removed (a
+    /// removal of store file `object`) an app, and the facts the records carry; the request is
+    /// then marked reported, so it can be reported once. Only a request through the apps
+    /// folder's capability qualifies. An install's request must be a write at offset 0 (a
+    /// `WRITE`, or a `WRITE_AT`), and when its bytes came in the request itself (not through a
+    /// shared buffer) they must be `bytes`, so a faulty service cannot report other bytes than
+    /// the client wrote.
+    pub fn take_app_record_facts(
+        &mut self,
+        request_id: u64,
+        object: u64,
+        removed: bool,
+        bytes: &[u8; clean_slate_native_abi::apps::INSTALL_RECORD_BYTES],
+    ) -> Option<AccessFacts> {
+        let slot = self
+            .slots
+            .iter_mut()
+            .find(|slot| slot.request_id == request_id && slot.state == SlotState::InService)?;
+        let fits = if removed {
+            slot.op == OBJECT_OP_REMOVE
+        } else {
+            let written = slot.staged
+                || (slot.len == bytes.len() && slot.payload.get(..bytes.len()) == Some(&bytes[..]));
+            matches!(slot.op, OBJECT_OP_WRITE | OBJECT_OP_WRITE_AT)
+                && slot.object_id == object
+                && slot.offset == 0
+                && written
+        };
+        let fits = fits
+            && !slot.app_reported
+            && slot.directory == clean_slate_native_abi::apps::APPS_DIRECTORY_ID
+            && !slot.unledgered
+            && directory::is_tree_id(object);
+        if !fits {
+            return None;
+        }
+        slot.app_reported = true;
+        Some(AccessFacts {
+            client: slot.client,
+            app: slot.app,
+            directory: slot.directory,
+        })
     }
 
     /// Polls `client`'s request `request_id`. A request of the kernel's package loader is not
@@ -425,7 +801,7 @@ impl ObjectRequestQueue {
     }
 
     /// Marks `request_id` as the kernel package loader's (#446).
-    #[cfg(any(test, clean_slate_native_spawn))]
+    #[cfg(test)]
     pub fn set_kernel_load(&mut self, request_id: u64) {
         if let Some(slot) = self
             .slots
@@ -451,7 +827,7 @@ impl ObjectRequestQueue {
         if slot.state == SlotState::InService {
             slot.abandoned = true;
         } else {
-            *slot = ObjectRequestSlot::free();
+            release_slot(slot);
         }
     }
 
@@ -487,22 +863,24 @@ impl ObjectRequestQueue {
                     } else {
                         status
                     };
-                    self.slots[index] = ObjectRequestSlot::free();
+                    release_slot(&mut self.slots[index]);
                     return Err(SyscallQueueError::CompletionStatus(status));
                 }
                 let len = slot.len;
                 if slot.staged {
                     // The bytes went to the client's buffer at completion.
-                    self.slots[index] = ObjectRequestSlot::free();
+                    release_slot(&mut self.slots[index]);
                     return Ok(len as u64);
                 }
                 if out.len() < len {
-                    // Match success-path behavior: undersized buffer is EINVAL without freeing
-                    // (client can poll again with a large enough buffer).
+                    // #649: an undersized buffer is EINVAL, and the poll still consumes the
+                    // completion: a client holds one slot, which a poll it cannot use must
+                    // not keep.
+                    release_slot(&mut self.slots[index]);
                     return Err(SyscallQueueError::BufferTooSmall);
                 }
                 out[..len].copy_from_slice(&slot.payload[..len]);
-                self.slots[index] = ObjectRequestSlot::free();
+                release_slot(&mut self.slots[index]);
                 Ok(len as u64)
             }
             SlotState::Free => Err(SyscallQueueError::InvalidRequest),
@@ -534,7 +912,12 @@ impl ObjectRequestQueue {
             buffer_offset,
             len: slot.len as u64,
         });
-        if slot.staged {
+        if slot.op == OBJECT_OP_V2_REQUEST {
+            // #537: the v2 header and the kernel's attestation; the input is staged.
+            request.flags = OBJECT_REQUEST_V2;
+            request.payload[..V2_FRAME_PAYLOAD_BYTES]
+                .copy_from_slice(&slot.payload[..V2_FRAME_PAYLOAD_BYTES]);
+        } else if slot.staged {
             request.flags = OBJECT_REQUEST_STAGED;
         } else {
             request.payload[..slot.len].copy_from_slice(&slot.payload[..slot.len]);
@@ -588,7 +971,7 @@ impl ObjectRequestQueue {
                 if let Some((buffer, _)) = slot.buffer {
                     release(buffer);
                 }
-                *slot = ObjectRequestSlot::free();
+                release_slot(slot);
                 reclaimed += 1;
             }
         }
@@ -601,7 +984,7 @@ impl ObjectRequestQueue {
         for slot in &mut self.slots {
             if slot.state == SlotState::InService && slot.abandoned {
                 // #446: given up by the package loader; nothing waits for it.
-                *slot = ObjectRequestSlot::free();
+                release_slot(slot);
             } else if slot.state == SlotState::InService {
                 slot.state = SlotState::Pending;
                 requeued += 1;
@@ -634,11 +1017,11 @@ impl ObjectRequestQueue {
         }
         if slot.abandoned {
             // #446: the package loader gave it up; nobody will poll it.
-            *slot = ObjectRequestSlot::free();
+            release_slot(slot);
             return Ok(());
         }
         slot.state = SlotState::Done;
-        slot.status = status;
+        slot.status = completion_status(status);
         slot.len = len;
         slot.payload[..len].copy_from_slice(payload);
         wake_all_registered(object_request_wait_key(request_id));
@@ -659,15 +1042,31 @@ impl ObjectRequestQueue {
             .iter_mut()
             .find(|slot| slot.request_id == request_id && slot.state == SlotState::InService)
             .ok_or(SyscallQueueError::InvalidRequest)?;
-        if !slot.staged || moved > slot.len as u64 {
+        // #537: a v2 request completes only with a checked completion record.
+        if !slot.staged || slot.op == OBJECT_OP_V2_REQUEST || moved > slot.len as u64 {
             return Err(SyscallQueueError::InvalidRequest);
         }
         slot.state = SlotState::Done;
-        slot.status = status;
+        slot.status = completion_status(status);
         slot.len = if status == 0 { moved as usize } else { 0 };
         let buffer = slot.buffer.take().map(|(buffer, _)| buffer);
         wake_all_registered(object_request_wait_key(request_id));
         Ok(buffer)
+    }
+}
+
+/// #665 review S2: the status a completion is kept with. A native status (`is_status`: the
+/// range the kernel's own submit-time refusals use, `EAGAIN` for a busy queue among them) is
+/// never the storage service's to give: a completion that names one becomes
+/// `OBJECT_STATUS_STORE_ERROR` (`EIO` for a native request), so no completion can read as
+/// "busy, nothing happened", as a refusal before queueing, or (`OBJECT_STATUS_PENDING`, in the
+/// same range) as still pending, for a request that was carried out. The store's statuses
+/// (`OBJECT_STATUS_*` other than pending) are small numbers and pass unchanged.
+fn completion_status(status: u64) -> u64 {
+    if clean_slate_native_abi::status::is_status(status) {
+        OBJECT_STATUS_STORE_ERROR
+    } else {
+        status
     }
 }
 
@@ -681,6 +1080,22 @@ impl ObjectRequestQueue {
 /// reused, so each completion would leak a slot of the bounded pending-wake table.
 pub(crate) fn object_request_wait_key(request_id: u64) -> WaitKey {
     WaitKey(0x46_u64 << 56 | (request_id & 0x00FF_FFFF_FFFF_FFFF))
+}
+
+/// #688: woken whenever a queue slot returns to free ([`release_slot`]): a Linux `/home` or
+/// `/tmp` syscall the queue refused for want of a slot waits on it, then submits again. Woken
+/// with `wake_all_registered` like the keys above: the refusal and the block happen in one
+/// syscall with interrupts masked on the single CPU, so no free can fall between them.
+pub(crate) const OBJECT_SLOT_FREE_KEY: WaitKey = WaitKey(0x49_u64 << 56);
+
+/// #688: frees `slot`, and wakes the syscalls waiting for one. Every slot of the queue
+/// returns to free here and nowhere else (a source-scanning test holds this). The wake takes
+/// the wait table, the scheduler and the process registry, never the lifecycle controller,
+/// so the teardown that reclaims a process's slots may run it inside a controller method
+/// (#521, #576).
+fn release_slot(slot: &mut ObjectRequestSlot) {
+    *slot = ObjectRequestSlot::free();
+    wake_all_registered(OBJECT_SLOT_FREE_KEY);
 }
 
 /// The right an object op needs. Deleting, truncating or committing an object needs
@@ -840,21 +1255,56 @@ pub(crate) fn mint_picked_in<const N: usize>(
     ticket: PickTicket,
     file: u64,
 ) -> Result<CapabilityHandle, CapabilityError> {
-    if !directory::is_tree_id(file) || file == ticket.parent_resource {
+    mint_file_child_in(
+        table,
+        FileChild {
+            giver: picker,
+            receiver: requester,
+            parent: ticket.parent,
+            parent_resource: ticket.parent_resource,
+            file,
+            wanted: pick_rights(ticket.mode),
+        },
+    )
+}
+
+/// One file handed from `giver`'s folder capability to `receiver` (#458, #459).
+struct FileChild {
+    giver: HolderId,
+    receiver: HolderId,
+    /// The giver's folder capability (raw handle) and the folder it must name.
+    parent: u64,
+    parent_resource: u64,
+    file: u64,
+    /// The rights to give; `None` refuses with `InvalidRights`.
+    wanted: Option<Rights>,
+}
+
+/// Installs `child.receiver`'s capability on the file `child.file`: a child of the giver's
+/// folder capability `child.parent`, which must still be the giver's, still carry `READ |
+/// DIRECTORY` and still name the folder `child.parent_resource`. The rights are exactly
+/// `child.wanted`, which the parent must hold: a parent that lacks one mints nothing
+/// (`MissingRight`), so a giver never hands out more than it holds. The receiver's quota and
+/// the delegation depth bound it like any child, and revoking the parent revokes it.
+fn mint_file_child_in<const N: usize>(
+    table: &mut CapabilityTable<N>,
+    child: FileChild,
+) -> Result<CapabilityHandle, CapabilityError> {
+    if !directory::is_tree_id(child.file) || child.file == child.parent_resource {
         return Err(CapabilityError::WrongResource);
     }
-    if requester == picker || requester == HolderId::KERNEL {
+    if child.receiver == child.giver || child.receiver == HolderId::KERNEL {
         return Err(CapabilityError::UnauthorizedHolder);
     }
-    let wanted = pick_rights(ticket.mode).ok_or(CapabilityError::InvalidRights)?;
-    let parent_handle = CapabilityHandle::decode(ticket.parent)?;
+    let wanted = child.wanted.ok_or(CapabilityError::InvalidRights)?;
+    let parent_handle = CapabilityHandle::decode(child.parent)?;
     let parent = table.authorize_class(
-        picker,
+        child.giver,
         parent_handle,
         ResourceClass::PersistentObject,
         Rights::READ.union(Rights::DIRECTORY),
     )?;
-    if parent.resource.id != ticket.parent_resource
+    if parent.resource.id != child.parent_resource
         || !directory::is_folder_directory(parent.resource.id)
     {
         return Err(CapabilityError::WrongResource);
@@ -866,12 +1316,50 @@ pub(crate) fn mint_picked_in<const N: usize>(
     let provenance = Provenance::child_of(parent_handle, &parent.provenance)?;
     table.install(CapabilityRecord {
         state: CapabilityState::Live,
-        holder: requester,
-        resource: ResourceRef::object(file),
+        holder: child.receiver,
+        resource: ResourceRef::object(child.file),
         rights,
         provenance,
         generation: 0,
     })
+}
+
+/// Installs `receiver`'s capability on the file `staged` names (#459): a child of the
+/// requester's folder capability the hand-over was staged through, with exactly the staged
+/// rights (`READ` or `READ | WRITE`), which that capability must still hold, and never
+/// `DIRECTORY`, `DELEGATE` or `INSPECT`. The receiver may not be the requester.
+pub(crate) fn mint_handed_over_in<const N: usize>(
+    table: &mut CapabilityTable<N>,
+    staged: &crate::service::handover::Staged,
+    receiver: HolderId,
+) -> Result<CapabilityHandle, CapabilityError> {
+    use crate::service::handover::is_hand_over_rights;
+    mint_file_child_in(
+        table,
+        FileChild {
+            giver: staged.requester,
+            receiver,
+            parent: staged.parent,
+            parent_resource: staged.parent_resource,
+            file: staged.file,
+            wanted: is_hand_over_rights(staged.rights).then_some(staged.rights),
+        },
+    )
+}
+
+/// The receiver's privacy-ledger record of a hand-over (#459): a read of the file, charged to
+/// the receiving instance and its app, under the requester's folder.
+pub(crate) fn record_hand_over_access(
+    receiver: HolderId,
+    staged: &crate::service::handover::Staged,
+) {
+    let facts = AccessFacts {
+        client: receiver,
+        app: crate::service::net_app::app_of_live(receiver.0),
+        directory: staged.parent_resource,
+    };
+    super::audit::record(file_access_event(facts, staged.file, FileAccess::Read, 1));
+    log_grant(receiver, staged.file, staged.rights);
 }
 
 /// The folder directory a file handle's requests go through (#458): a capability on a store
@@ -897,9 +1385,10 @@ pub(crate) fn file_handle_directory<const N: usize>(
 
 /// The mint of a done pick (#458), on the kernel's table, for the picker `picker` polling
 /// request `request_id`: ends the session, checks its requester is still the instance that
-/// asked, mints, and records a `Delegate` audit record (the picker hands the file to the
-/// requester) and, on success, the requester's privacy-ledger file access. Returns the handle
-/// in the requester's table, or the refusal's status.
+/// asked and its compositor the instance that began it (#632), mints, and records a `Delegate`
+/// audit record (the picker hands the file to the requester) and, on success, the requester's
+/// privacy-ledger file access. Returns the handle in the requester's table, or the refusal's
+/// status.
 fn mint_pick(picker: HolderId, request_id: u64, ticket: PickTicket, file: u64) -> u64 {
     use crate::service::file_picker;
     let Some(session) = file_picker::sessions().take(ticket.session, request_id) else {
@@ -918,10 +1407,14 @@ fn mint_pick(picker: HolderId, request_id: u64, ticket: PickTicket, file: u64) -
         return SYSCALL_EACCES;
     };
     // The poller is the session's picker instance, and the requester the instance that asked:
-    // a pid reused by a later process is neither.
+    // a pid reused by a later process is neither. The compositor instance that began the
+    // session is still live (#632): a session does not outlive it.
     let picker_live = session.picker == picker
         && file_picker::caller_generation(picker) == Some(session.picker_generation);
-    let result = if picker_live && file_picker::requester_live(&session) {
+    let result = if picker_live
+        && file_picker::requester_live(&session)
+        && file_picker::server_live(&session)
+    {
         mint_picked_in(
             unsafe { capability_space_mut() },
             picker,
@@ -1131,7 +1624,10 @@ pub(crate) fn apps_read_submit(
     if payload.len() > OBJECT_MAX_PAYLOAD_BYTES {
         return Err(SyscallQueueError::PayloadTooLarge);
     }
-    let request_id = queue_mut().submit_at(
+    // The slot is the client's for teardown, but no object syscall of the client's reaches
+    // it: `OBJECT_SUBOP_POLL` answers its id as an unknown one. It takes the slot no client's
+    // request may (#649).
+    let request_id = queue_mut().submit_kernel_load_at(
         client,
         op,
         object_id,
@@ -1141,9 +1637,6 @@ pub(crate) fn apps_read_submit(
     )?;
     set_request_origin(request_id, client, APPS_DIRECTORY_ID);
     queue_mut().set_unledgered(request_id);
-    // The slot is the client's for teardown, but no object syscall of the client's reaches
-    // it: `OBJECT_SUBOP_POLL` answers its id as an unknown one.
-    queue_mut().set_kernel_load(request_id);
     Ok(request_id)
 }
 
@@ -1197,6 +1690,25 @@ pub(crate) fn object_request_is_pending(request_id: u64) -> bool {
         .any(|slot| slot.request_id == request_id && slot.state == SlotState::Pending)
 }
 
+/// #688, `m9-userspace-self-test` only: queues a read of no object for `holder`, a holder id
+/// no process has, straight into the queue with no capability check, so that its slot stays
+/// held (no one polls it) until [`reclaim_object_requests_for_holder`] frees it. The self-test
+/// holds the clients' slots this way while a Linux program uses `/tmp` and `/home`.
+#[cfg(feature = "m9-userspace-self-test")]
+pub(crate) fn hold_client_slot_for_self_test(holder: HolderId) -> Result<u64, SyscallQueueError> {
+    queue_mut().submit(holder, OBJECT_OP_READ, 0, 0, &[])
+}
+
+/// #649: whether the queue holds `request_id`, in any state: the Linux `/tmp` projection's
+/// record of a process's request is stale once its process exited and the queue reclaimed it.
+#[cfg(clean_slate_linux_rootfs)]
+pub(crate) fn object_request_is_queued(request_id: u64) -> bool {
+    queue_mut()
+        .slots
+        .iter()
+        .any(|slot| slot.request_id == request_id && slot.state != SlotState::Free)
+}
+
 #[cfg(clean_slate_linux_rootfs)]
 pub(crate) fn object_queue_poll(
     client: HolderId,
@@ -1219,7 +1731,11 @@ pub enum SyscallQueueError {
 impl SyscallQueueError {
     fn syscall_status(self) -> u64 {
         match self {
-            Self::QueueFull => SYSCALL_ENOSPC,
+            // #665: a submit the queue has no slot for is `EAGAIN`, which no completion ever
+            // is (`object_status_to_native` never gives it, `SUBMIT`'s raw object statuses
+            // are small numbers), so a caller tells "busy, try again" from the store's "no
+            // space" by the status alone. It was `ENOSPC` before #665.
+            Self::QueueFull => STATUS_EAGAIN,
             Self::UnauthorizedHolder => SYSCALL_EACCES,
             Self::InvalidRequest | Self::BufferTooSmall | Self::PayloadTooLarge => SYSCALL_EINVAL,
             Self::CompletionStatus(status) => status,
@@ -1270,6 +1786,7 @@ pub(crate) fn recover_object_queue_for_service_holder_exit(holder: HolderId) {
     }
     let requeued = queue_mut().requeue_in_service();
     if requeued > 0 {
+        flush_submit_lines();
         kernel_log_fmt(format_args!(
             "[CAP ] object queue requeued in-service={requeued}\n",
         ));
@@ -1279,14 +1796,43 @@ pub(crate) fn recover_object_queue_for_service_holder_exit(holder: HolderId) {
     for slot in &queue_mut().slots {
         if slot.kernel_load && slot.state != SlotState::Free {
             wake_all_registered(object_request_wait_key(slot.request_id));
+            // #578: and a queued start's caller, which is not blocked, is told to step.
+            #[cfg(clean_slate_native_spawn)]
+            crate::service::native_spawn::on_loader_request_done(slot.request_id);
         }
     }
 }
 
+/// #665: `holder` was just granted the audit store (`Grant::AuditStore`, by the kernel at its
+/// launch): its requests use the slot kept for the audit service until it exits. Called only by
+/// the kernel's grant of that capability; nothing a process does reaches it.
+#[cfg_attr(not(clean_slate_native_spawn), allow(dead_code))]
+pub(crate) fn set_audit_service_holder(holder: HolderId) {
+    queue_mut().set_audit_service(holder);
+}
+
+/// #665: the process the kernel last named the audit service, if it has not exited. Only the
+/// audit grant test in `service/spawn.rs` reads it, and that test is not built for the m1 and m2
+/// self-test kernels, which have no service launch.
+#[cfg(all(
+    test,
+    not(any(
+        feature = "m1-self-test",
+        feature = "m2-double-fault-self-test",
+        feature = "m2-timer-self-test"
+    ))
+))]
+pub(crate) fn audit_service_holder() -> Option<HolderId> {
+    queue_mut().audit_service
+}
+
 /// Drops all object request slots owned by a client holder that is tearing down.
 pub(crate) fn reclaim_object_requests_for_holder(holder: HolderId) {
+    submit_lines().holder_exit(holder);
+    queue_mut().forget_audit_service(holder);
     let reclaimed = queue_mut().reclaim_for_holder_releasing(holder, object_io::unpin);
     if reclaimed > 0 {
+        flush_submit_lines();
         kernel_log_fmt(format_args!(
             "[CAP ] object queue reclaimed holder={} requests={reclaimed}\n",
             holder.0,
@@ -1314,7 +1860,13 @@ fn deny_reason_name(error: CapabilityError) -> &'static str {
     }
 }
 
+/// A deny line, never folded: the submit lines' pending count is printed first.
 fn log_deny(holder: HolderId, object_id: u64, op: u64, error: CapabilityError) {
+    flush_submit_lines();
+    write_deny(holder, object_id, op, error);
+}
+
+fn write_deny(holder: HolderId, object_id: u64, op: u64, error: CapabilityError) {
     kernel_log_fmt(format_args!(
         "[CAP ] deny holder={} object={} op={} reason={}\n",
         holder.0,
@@ -1324,13 +1876,156 @@ fn log_deny(holder: HolderId, object_id: u64, op: u64, error: CapabilityError) {
     ));
 }
 
-fn log_allowed(holder: HolderId, object_id: u64, op: u64) {
-    kernel_log_fmt(format_args!(
-        "[CAP ] object allowed holder={} object={} op={}\n",
-        holder.0,
+/// Whether a capability check's line may be folded ([`SubmitLines`]): only a client's submit
+/// (`SUBMIT`, `SUBMIT_AT`, `SUBMIT_V2`) is; a pick's and a hand-over's are printed every time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lines {
+    Folded,
+    Every,
+}
+
+fn log_allowed(holder: HolderId, object_id: u64, op: u64, lines: Lines) {
+    let print = match lines {
+        Lines::Folded => submit_lines().print(SubmitLine {
+            holder,
+            object_id,
+            op,
+            denied: None,
+        }),
+        Lines::Every => {
+            flush_submit_lines();
+            true
+        }
+    };
+    if print {
+        kernel_log_fmt(format_args!(
+            "[CAP ] object allowed holder={} object={} op={}\n",
+            holder.0,
+            object_id,
+            op_name(op),
+        ));
+    }
+}
+
+/// [`log_deny`] for a client's submit (`SUBMIT`, `SUBMIT_AT`, `SUBMIT_V2`), folded as
+/// [`SubmitLines`] says.
+fn log_submit_deny(holder: HolderId, object_id: u64, op: u64, error: CapabilityError) {
+    let line = SubmitLine {
+        holder,
         object_id,
-        op_name(op),
-    ));
+        op,
+        denied: Some(deny_reason_name(error)),
+    };
+    if submit_lines().print(line) {
+        write_deny(holder, object_id, op, error);
+    }
+}
+
+/// #665: prints the submit lines' pending repeat count, if any, and ends the fold, so the
+/// next submit line is printed whatever it repeats. Called before every other `[CAP ]` line
+/// (a deny, a grant, a delegation, a revoke or drop, a stale handle, a pick's or a
+/// hand-over's line), so the console keeps the order things happened in: a repeat counted
+/// before a revoke is said before the revoke, and an access after it has its own line.
+pub(crate) fn flush_submit_lines() {
+    submit_lines().flush();
+}
+
+/// One console line of a client's submit: its capability check's outcome.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SubmitLine {
+    holder: HolderId,
+    object_id: u64,
+    op: u64,
+    /// The deny reason; `None` for an allowed submit.
+    denied: Option<&'static str>,
+}
+
+/// The count at which a fold first says its repeats while they go on ([`SubmitLines`]).
+const SUBMIT_REPEATS_FIRST_REPORT: u32 = 64;
+/// The most a fold's report threshold grows to: one line per this many repeats at most.
+const SUBMIT_REPEATS_MAX_REPORT: u32 = 1 << 20;
+
+/// #665: the `[CAP ] object allowed` and `[CAP ] deny` lines of clients' submits (`SUBMIT`,
+/// `SUBMIT_AT`, `SUBMIT_V2` only), folded as #638 folds the picker's deny lines. A submit line
+/// exactly like the last one printed (same holder, object, op and outcome), with no other
+/// `[CAP ]` line between, is not printed but counted, so a client looping one submit (a
+/// refused one, or one the busy queue keeps refusing after its check passed) prints its line
+/// once. The count is printed as `[CAP ] object repeated x<n> holder=<pid>`:
+/// - before the next submit line that is printed, before any other `[CAP ]` line
+///   ([`flush_submit_lines`]), or when that holder exits, whichever comes first;
+/// - and while the repeats go on, each time they reach a threshold that starts at
+///   [`SUBMIT_REPEATS_FIRST_REPORT`] and doubles after each report up to
+///   [`SUBMIT_REPEATS_MAX_REPORT`], counting afresh: a flood is visible while it happens, in a
+///   number of lines that grows with the logarithm of its length (then one per 2^20).
+///
+/// Any other line is printed, so the first occurrence of every line, and every line that
+/// differs from the one before it, is on the console. The audit records are not affected:
+/// every submit's capability check is recorded as before.
+struct SubmitLines {
+    last: Option<SubmitLine>,
+    /// Lines like `last` not printed since the last report.
+    folded: u32,
+    /// The count at which the repeats are next said while they go on.
+    report_at: u32,
+}
+
+impl SubmitLines {
+    const fn new() -> Self {
+        Self {
+            last: None,
+            folded: 0,
+            report_at: SUBMIT_REPEATS_FIRST_REPORT,
+        }
+    }
+
+    /// Whether to print `line`; prints the count of the lines folded before it first.
+    fn print(&mut self, line: SubmitLine) -> bool {
+        if self.last == Some(line) {
+            self.folded = self.folded.saturating_add(1);
+            if self.folded >= self.report_at {
+                self.report(line.holder);
+                self.report_at = self
+                    .report_at
+                    .saturating_mul(2)
+                    .min(SUBMIT_REPEATS_MAX_REPORT);
+            }
+            return false;
+        }
+        self.flush();
+        self.last = Some(line);
+        true
+    }
+
+    fn report(&mut self, holder: HolderId) {
+        kernel_log_fmt(format_args!(
+            "[CAP ] object repeated x{} holder={}\n",
+            self.folded, holder.0
+        ));
+        self.folded = 0;
+    }
+
+    /// Prints the count of folded lines, if any, and starts afresh.
+    fn flush(&mut self) {
+        if let (Some(last), 1..) = (self.last, self.folded) {
+            self.report(last.holder);
+        }
+        self.last = None;
+        self.folded = 0;
+        self.report_at = SUBMIT_REPEATS_FIRST_REPORT;
+    }
+
+    /// `holder` is exiting: its folded lines are counted now, as no line of its follows.
+    fn holder_exit(&mut self, holder: HolderId) {
+        if self.last.is_some_and(|last| last.holder == holder) {
+            self.flush();
+        }
+    }
+}
+
+static SUBMIT_LINES: GlobalCell<SubmitLines> = GlobalCell::new(SubmitLines::new());
+
+fn submit_lines() -> &'static mut SubmitLines {
+    unsafe { &mut *SUBMIT_LINES.get() }
 }
 
 fn log_grant(holder: HolderId, object_id: u64, rights: Rights) {
@@ -1340,6 +2035,7 @@ fn log_grant(holder: HolderId, object_id: u64, rights: Rights) {
     };
     names.format_rights(rights);
     let rights_text = core::str::from_utf8(&names.bytes[..names.len]).unwrap_or("?");
+    flush_submit_lines();
     kernel_log_fmt(format_args!(
         "[CAP ] object grant holder={} object={} rights={}\n",
         holder.0, object_id, rights_text,
@@ -1419,54 +2115,128 @@ fn authorize_object_op(
     object_id: u64,
     op: u64,
     offset: u64,
+    lines: Lines,
 ) -> Result<(u64, u64, bool), CapabilityError> {
     let holder = current_holder().map_err(|_| CapabilityError::UnauthorizedHolder)?;
-    let mut required = required_rights(op).ok_or(CapabilityError::InvalidHandle)?;
-    if matches!(op, OBJECT_OP_LIST | OBJECT_OP_LOOKUP) {
-        // `READ` or, names only, `INSPECT`: checked below.
-        required = Rights::DIRECTORY;
-    }
-    let record = authorize_current_class(raw_handle, ResourceClass::PersistentObject, required)?;
-    let unledgered = names_only(op, record.rights).ok_or(CapabilityError::MissingRight)?;
-    let directory = if record.rights.contains(Rights::DIRECTORY) {
-        record.resource.id
-    } else if directory::is_tree_id(record.resource.id) {
-        // #458: a file a picker handed out goes through the picker's folder, and is the only
-        // object it reaches (`object_epoch`). Writing it is allowed; deleting it is not.
-        if op == OBJECT_OP_DELETE {
-            return Err(CapabilityError::MissingRight);
-        }
-        with_capability_space(|table| file_handle_directory(table, &record))
-            .ok_or(CapabilityError::WrongResource)?
-    } else {
-        OBJECT_NO_DIRECTORY
-    };
-    let epoch = match object_epoch(record.resource, record.rights, object_id)
-        .and_then(|epoch| folder_op_target(record.resource, op, offset).map(|()| epoch))
-    {
-        Ok(epoch) => epoch,
-        Err(error) => {
+    authorize_object_op_for(holder, raw_handle, object_id, op, offset, lines, |_, _| {
+        Ok(())
+    })
+    .map(|(reach, _)| reach)
+}
+
+/// [`authorize_object_op`] for an explicit `holder` (#537), returning the capability record as
+/// well. `also` is checked with the record and the epoch once the capability reaches the
+/// object, and its refusal is handled as a reach refusal (a ledgered directory's is an access
+/// record).
+fn authorize_object_op_for(
+    holder: HolderId,
+    raw_handle: u64,
+    object_id: u64,
+    op: u64,
+    offset: u64,
+    lines: Lines,
+    also: impl FnOnce(&CapabilityRecord, u64) -> Result<(), CapabilityError>,
+) -> Result<((u64, u64, bool), CapabilityRecord), CapabilityError> {
+    let required = object_op_rights(op).ok_or(CapabilityError::InvalidHandle)?;
+    let record = super::authorize_holder_class(
+        holder,
+        raw_handle,
+        ResourceClass::PersistentObject,
+        required,
+    )?;
+    let reach =
+        with_capability_space(|table| object_op_reach(table, &record, op, object_id, offset))
+            .and_then(|(epoch, directory, unledgered)| {
+                also(&record, epoch)
+                    .map(|()| (epoch, directory, unledgered))
+                    .map_err(|error| (error, directory))
+            });
+    let (epoch, directory, unledgered) = match reach {
+        Ok(reach) => reach,
+        Err((error, directory)) => {
             if directory != OBJECT_NO_DIRECTORY && directory::is_ledgered(directory) {
                 let facts = AccessFacts {
                     client: holder,
                     app: crate::service::net_app::app_of_live(holder.0),
                     directory,
                 };
-                super::audit::record(
-                    file_access_event(facts, object_id, op_access(op), 1).with_result(Err(error)),
-                );
+                super::audit::record(refused_access_event(facts, object_id, op, error));
             }
             return Err(error);
         }
     };
-    log_allowed(holder, object_id, op);
-    Ok((epoch, directory, unledgered))
+    log_allowed(holder, object_id, op, lines);
+    Ok(((epoch, directory, unledgered), record))
 }
 
-/// The mode an op's refused access is recorded with.
+/// The rights the capability check of `op` asks for: a listing or a lookup needs `DIRECTORY`,
+/// and `READ` or, names only, `INSPECT`, which [`object_op_reach`] checks.
+fn object_op_rights(op: u64) -> Option<Rights> {
+    if matches!(op, OBJECT_OP_LIST | OBJECT_OP_LOOKUP) {
+        return Some(Rights::DIRECTORY);
+    }
+    required_rights(op)
+}
+
+/// What `op` on `object_id` reaches through `record`, a capability of `table` that passed
+/// [`object_op_rights`]: the epoch the request carries, the directory it goes through, and
+/// whether it is names only (unledgered). A refusal also names the directory, for its ledger
+/// record ([`OBJECT_NO_DIRECTORY`] before one is known).
+///
+/// #448: a names-only capability on the apps folder lists and looks up in the folder itself
+/// and nowhere below it.
+fn object_op_reach<const N: usize>(
+    table: &CapabilityTable<N>,
+    record: &CapabilityRecord,
+    op: u64,
+    object_id: u64,
+    offset: u64,
+) -> Result<(u64, u64, bool), (CapabilityError, u64)> {
+    let refused = |error| (error, OBJECT_NO_DIRECTORY);
+    let unledgered = names_only(op, record.rights).ok_or(refused(CapabilityError::MissingRight))?;
+    let directory = if record.rights.contains(Rights::DIRECTORY) {
+        record.resource.id
+    } else if directory::is_tree_id(record.resource.id) {
+        // #458: a file a picker handed out goes through the picker's folder, and is the only
+        // object it reaches (`object_epoch`). Writing it is allowed; deleting it is not.
+        if op == OBJECT_OP_DELETE {
+            return Err(refused(CapabilityError::MissingRight));
+        }
+        file_handle_directory(table, record).ok_or(refused(CapabilityError::WrongResource))?
+    } else {
+        OBJECT_NO_DIRECTORY
+    };
+    if unledgered
+        && record.resource.id == clean_slate_native_abi::apps::APPS_DIRECTORY_ID
+        && object_id != record.resource.id
+    {
+        return Err((CapabilityError::WrongResource, directory));
+    }
+    object_epoch(record.resource, record.rights, object_id)
+        .and_then(|epoch| folder_op_target(record.resource, op, offset).map(|()| epoch))
+        .map(|epoch| (epoch, directory, unledgered))
+        .map_err(|error| (error, directory))
+}
+
+/// The access record of `op` on `object_id` refused with `error` through a ledgered directory.
+fn refused_access_event(
+    facts: AccessFacts,
+    object_id: u64,
+    op: u64,
+    error: CapabilityError,
+) -> AuditEvent {
+    file_access_event(facts, object_id, op_access(op), 1).with_result(Err(error))
+}
+
+/// The mode an op's refused access is recorded with. A listing, a lookup or a folder open
+/// reads (#579); it is recorded as a read, as an allowed one is ([`folder_access_fits`]).
 fn op_access(op: u64) -> FileAccess {
     match op {
-        OBJECT_OP_READ | OBJECT_OP_READ_AT => FileAccess::Read,
+        OBJECT_OP_READ
+        | OBJECT_OP_READ_AT
+        | OBJECT_OP_LIST
+        | OBJECT_OP_LOOKUP
+        | OBJECT_OP_OPEN_FOLDER => FileAccess::Read,
         OBJECT_OP_DELETE => FileAccess::Delete,
         _ => FileAccess::Write,
     }
@@ -1563,6 +2333,10 @@ pub(crate) fn handle_syscall(frame: &mut SyscallContext) {
         OBJECT_SUBOP_CLAIM_BOOTSTRAP_GRANT => handle_claim_bootstrap_grant(frame),
         OBJECT_SUBOP_RECORD_ACCESS => handle_record_access(frame),
         OBJECT_SUBOP_PICK => handle_pick(frame),
+        OBJECT_SUBOP_HAND_OVER => handle_hand_over(frame),
+        apps::OBJECT_SUBOP_RECORD_APP => handle_record_app(frame),
+        OBJECT_SUBOP_REPORT_REPEATS_LOST => handle_report_repeats_lost(frame),
+        OBJECT_SUBOP_SUBMIT_V2 => v2::handle_submit_v2(frame),
         _ => frame.rax = SYSCALL_ENOSYS,
     }
 }
@@ -1607,14 +2381,15 @@ fn handle_submit(frame: &mut SyscallContext) {
             return;
         }
     };
-    let (epoch, directory, _) = match authorize_object_op(raw_handle, object_id, op, 0) {
-        Ok(authorized) => authorized,
-        Err(error) => {
-            log_deny(holder, object_id, op, error);
-            frame.rax = error.syscall_status();
-            return;
-        }
-    };
+    let (epoch, directory, _) =
+        match authorize_object_op(raw_handle, object_id, op, 0, Lines::Folded) {
+            Ok(authorized) => authorized,
+            Err(error) => {
+                log_submit_deny(holder, object_id, op, error);
+                frame.rax = error.syscall_status();
+                return;
+            }
+        };
     let mut payload = [0u8; OBJECT_MAX_PAYLOAD_BYTES];
     if len > 0 && copy_from_user(&mut payload[..len], frame.r8).is_err() {
         frame.rax = SYSCALL_EINVAL;
@@ -1676,15 +2451,20 @@ fn handle_submit_at(frame: &mut SyscallContext) {
     } else {
         None
     };
-    let (epoch, directory, unledgered) =
-        match authorize_object_op(raw_handle, submit.object_id, submit.op, submit.offset) {
-            Ok(authorized) => authorized,
-            Err(error) => {
-                log_deny(holder, submit.object_id, submit.op, error);
-                frame.rax = error.syscall_status();
-                return;
-            }
-        };
+    let (epoch, directory, unledgered) = match authorize_object_op(
+        raw_handle,
+        submit.object_id,
+        submit.op,
+        submit.offset,
+        Lines::Folded,
+    ) {
+        Ok(authorized) => authorized,
+        Err(error) => {
+            log_submit_deny(holder, submit.object_id, submit.op, error);
+            frame.rax = error.syscall_status();
+            return;
+        }
+    };
     if submit.buffer != 0 {
         frame.rax = submit_staged(holder, &submit, epoch);
         if !clean_slate_native_abi::status::is_status(frame.rax) {
@@ -1726,22 +2506,102 @@ fn handle_submit_at(frame: &mut SyscallContext) {
     }
 }
 
+/// The open pick session's decision on the submit of `op` on `object_id` for pick `serial` by
+/// `holder` ([`crate::service::file_picker::Sessions::claim`]); `live` gives a pid's live
+/// instance generation. A refusal returns its status, and writes a `Delegate` refusal record,
+/// the picker as actor and subject, the object the submit named (the record `mint_pick`
+/// writes for a pick whose session has ended), when the session's compositor instance has
+/// exited (#632) or for the session's first stale submit only (#633): a picker repeating a
+/// stale submit cannot push records out of the ring with it. The deny line is printed for the
+/// first refusal of each kind per holder instance and period, and later ones are counted (#638,
+/// [`crate::service::file_picker::Sessions::deny_line`]); the records are not affected.
+fn claim_pick(
+    holder: HolderId,
+    op: u64,
+    object_id: u64,
+    serial: u64,
+    live: impl Fn(u64) -> Option<u64>,
+) -> Result<crate::service::file_picker::Claim, u64> {
+    use crate::service::file_picker::{self, ClaimRefusal, DenyLine};
+    let period = file_picker::sessions().period();
+    let instance = live(holder.0);
+    let claim = match instance {
+        Some(generation) => file_picker::sessions().claim(holder, generation, op, serial, &live),
+        None => Err(ClaimRefusal::NotThePicker),
+    };
+    let refusal = match claim {
+        Ok(claim) => return Ok(claim),
+        Err(refusal) => refusal,
+    };
+    let session_refusal = matches!(
+        refusal,
+        ClaimRefusal::StaleSession { .. } | ClaimRefusal::ServerGone
+    );
+    if matches!(
+        refusal,
+        ClaimRefusal::StaleSession { first: true } | ClaimRefusal::ServerGone
+    ) {
+        super::audit::record(
+            AuditEvent::new(
+                AuditKind::Delegate,
+                holder,
+                ResourceRef::object(object_id),
+                Rights::empty(),
+            )
+            .with_subject(holder)
+            .with_result(Err(CapabilityError::UnauthorizedHolder)),
+        );
+    }
+    if let DenyLine::Print { folded } =
+        file_picker::sessions().deny_line(holder, instance.unwrap_or(0), period, refusal)
+    {
+        if let Some((earlier, count)) = folded {
+            file_picker::log_folded(earlier, count);
+        }
+        log_deny(
+            holder,
+            object_id,
+            op,
+            if session_refusal {
+                CapabilityError::UnauthorizedHolder
+            } else {
+                CapabilityError::MissingRight
+            },
+        );
+    }
+    Err(match refusal {
+        ClaimRefusal::WrongOp => SYSCALL_EINVAL,
+        ClaimRefusal::NotThePicker
+        | ClaimRefusal::StaleSession { .. }
+        | ClaimRefusal::ServerGone => SYSCALL_EACCES,
+    })
+}
+
 /// `OBJECT_SUBOP_PICK` (#458): the file picker submits the pick of its open session. The
 /// session decides first, before the capability is looked at: only the session's picker
-/// instance, once, with the op of the session's mode (`LOOKUP` to open, `CREATE_FILE` to
-/// save). Then the op is authorised through the picker's capability as any folder op is (it
-/// needs a folder directory's `DIRECTORY`), and queued unledgered: the storage service records
-/// nothing of it, and the grant writes the one ledger record, the requester's. A refusal at
-/// either step leaves the session open for another try.
+/// instance, once, for the pick serial in `r8` that the session was begun with (#615: the
+/// compositor's serial, which the picker's `PickerBegin` quotes, so a pick answered for an
+/// earlier session is refused and uses none of this session's tries), with the op of the
+/// session's mode (`LOOKUP` to open, `CREATE_FILE` to save), while the compositor instance that
+/// began the session is live (#632; see [`claim_pick`]). Then the op is authorised through
+/// the picker's capability as any folder op is (it needs a folder directory's `DIRECTORY`), and
+/// queued unledgered: the storage service records nothing of it, and the grant writes the one
+/// ledger record, the requester's. A refusal at either step leaves the session open for another
+/// try, except one for a session whose compositor has exited, which ends it.
 fn handle_pick(frame: &mut SyscallContext) {
-    use crate::service::file_picker::{self, ClaimRefusal};
+    use crate::service::file_picker;
     let raw_handle = frame.rsi;
     if frame.r10 != OBJECT_SUBMIT_AT_BYTES as u64
+        || frame.r9 != 0
         || validate_user_pointer_range(frame.rdx, frame.r10).is_err()
     {
         frame.rax = SYSCALL_EINVAL;
         return;
     }
+    let Ok(serial) = file_picker::pick_serial(frame.r8) else {
+        frame.rax = SYSCALL_EINVAL;
+        return;
+    };
     let mut descriptor = [0u8; OBJECT_SUBMIT_AT_BYTES];
     if copy_from_user(&mut descriptor, frame.rdx).is_err() {
         frame.rax = SYSCALL_EINVAL;
@@ -1771,22 +2631,12 @@ fn handle_pick(frame: &mut SyscallContext) {
             return;
         }
     };
-    let claim = file_picker::caller_generation(holder)
-        .ok_or(ClaimRefusal::NotThePicker)
-        .and_then(|generation| file_picker::sessions().claim(holder, generation, submit.op));
-    let claim = match claim {
+    let claim = match claim_pick(holder, submit.op, submit.object_id, serial, |pid| {
+        file_picker::caller_generation(HolderId(pid))
+    }) {
         Ok(claim) => claim,
-        Err(refusal) => {
-            log_deny(
-                holder,
-                submit.object_id,
-                submit.op,
-                CapabilityError::MissingRight,
-            );
-            frame.rax = match refusal {
-                ClaimRefusal::NotThePicker => SYSCALL_EACCES,
-                ClaimRefusal::WrongOp => SYSCALL_EINVAL,
-            };
+        Err(status) => {
+            frame.rax = status;
             return;
         }
     };
@@ -1795,7 +2645,7 @@ fn handle_pick(frame: &mut SyscallContext) {
         frame.rax = status;
     };
     let (epoch, directory, _) =
-        match authorize_object_op(raw_handle, submit.object_id, submit.op, 0) {
+        match authorize_object_op(raw_handle, submit.object_id, submit.op, 0, Lines::Every) {
             Ok(authorized) => authorized,
             Err(error) => {
                 log_deny(holder, submit.object_id, submit.op, error);
@@ -1836,6 +2686,168 @@ fn handle_pick(frame: &mut SyscallContext) {
             frame.rax = request_id;
         }
         Err(error) => release(frame, error.syscall_status()),
+    }
+}
+
+/// `OBJECT_SUBOP_HAND_OVER` (#459): the requester stages an open-with. The caller is checked
+/// first, before any argument: only the live instance of a row holding `Grant::OpenWith` (the
+/// native shells and the file picker). Then the arguments: a `LOOKUP` with a name and no
+/// buffer, a row that takes a hand-over (`r8`), a mode (`r9`). Then the lookup is authorised
+/// through the caller's capability as any folder op is, which must be a folder directory's
+/// capability holding the chosen rights, and queued unledgered: the hand-over writes the one
+/// ledger record, the receiver's. The poll stages it ([`handle_poll`]).
+fn handle_hand_over(frame: &mut SyscallContext) {
+    use crate::service::handover::{accepts_hand_over, may_hand_over, mode_rights};
+    use clean_slate_native_abi::handover::HandOverMode;
+    let raw_handle = frame.rsi;
+    let holder = match current_holder() {
+        Ok(holder) => holder,
+        Err(_) => {
+            frame.rax = SYSCALL_EACCES;
+            return;
+        }
+    };
+    if !may_hand_over(holder) {
+        log_deny(holder, 0, OBJECT_OP_LOOKUP, CapabilityError::MissingRight);
+        super::audit::record(
+            AuditEvent::new(
+                AuditKind::Delegate,
+                holder,
+                ResourceRef::object(0),
+                Rights::empty(),
+            )
+            .with_result(Err(CapabilityError::MissingRight)),
+        );
+        frame.rax = SYSCALL_EACCES;
+        return;
+    }
+    if frame.r10 != OBJECT_SUBMIT_AT_BYTES as u64
+        || validate_user_pointer_range(frame.rdx, frame.r10).is_err()
+    {
+        frame.rax = SYSCALL_EINVAL;
+        return;
+    }
+    let target = match u32::try_from(frame.r8) {
+        Ok(id) if accepts_hand_over(clean_slate_service_lifecycle::ServiceId(id)) => {
+            clean_slate_service_lifecycle::ServiceId(id)
+        }
+        _ => {
+            frame.rax = SYSCALL_EINVAL;
+            return;
+        }
+    };
+    let Some(mode) = HandOverMode::from_u64(frame.r9) else {
+        frame.rax = SYSCALL_EINVAL;
+        return;
+    };
+    let mut descriptor = [0u8; OBJECT_SUBMIT_AT_BYTES];
+    if copy_from_user(&mut descriptor, frame.rdx).is_err() {
+        frame.rax = SYSCALL_EINVAL;
+        return;
+    }
+    let submit = match ObjectSubmitAt::decode(&descriptor) {
+        Ok(submit) if submit.op == OBJECT_OP_LOOKUP && submit.buffer == 0 => submit,
+        _ => {
+            frame.rax = SYSCALL_EINVAL;
+            return;
+        }
+    };
+    let payload_len = submit.payload_len();
+    if payload_len == 0 || validate_user_pointer_range(submit.data, submit.len).is_err() {
+        frame.rax = SYSCALL_EINVAL;
+        return;
+    }
+    let rights = mode_rights(mode);
+    let (epoch, directory, unledgered) =
+        match authorize_object_op(raw_handle, submit.object_id, submit.op, 0, Lines::Every) {
+            Ok(authorized) => authorized,
+            Err(error) => {
+                log_deny(holder, submit.object_id, submit.op, error);
+                frame.rax = error.syscall_status();
+                return;
+            }
+        };
+    // The chosen rights must be the capability's own, and it must name a folder of the
+    // person's files: a names-only capability holds no `READ`.
+    let holds = with_capability_space(|table| {
+        CapabilityHandle::decode(raw_handle)
+            .and_then(|handle| table.record(handle))
+            .is_ok_and(|record| record.holder == holder && record.rights.contains(rights))
+    });
+    if unledgered || !holds || !directory::is_folder_directory(directory) {
+        log_deny(
+            holder,
+            submit.object_id,
+            submit.op,
+            CapabilityError::MissingRight,
+        );
+        frame.rax = SYSCALL_EACCES;
+        return;
+    }
+    let mut payload = [0u8; OBJECT_MAX_PAYLOAD_BYTES];
+    if copy_from_user(&mut payload[..payload_len], submit.data).is_err() {
+        frame.rax = SYSCALL_EINVAL;
+        return;
+    }
+    match queue_mut().submit_native_at(
+        holder,
+        submit.op,
+        submit.object_id,
+        epoch,
+        0,
+        &payload[..payload_len],
+    ) {
+        Ok(request_id) => {
+            set_request_origin(request_id, holder, directory);
+            queue_mut().set_unledgered(request_id);
+            queue_mut().set_hand_over(
+                request_id,
+                HandOverTicket {
+                    target,
+                    rights,
+                    parent: raw_handle,
+                    parent_resource: directory,
+                },
+            );
+            frame.rax = request_id;
+        }
+        Err(error) => frame.rax = error.syscall_status(),
+    }
+}
+
+/// A served open-with lookup polled by its requester `holder` (#459): stages the hand-over of
+/// the file the record names. Returns the poll's answer: `written` once staged, else the
+/// refusal's status.
+fn stage_hand_over(
+    holder: HolderId,
+    ticket: HandOverTicket,
+    file: &FolderRecord,
+    written: u64,
+) -> u64 {
+    use clean_slate_native_abi::handover::HANDED_OVER_NAME_MAX;
+    let source = file.name();
+    let Some(requester_generation) = crate::service::handover::live_generation(holder) else {
+        return SYSCALL_EACCES;
+    };
+    if source.is_empty() || source.len() > HANDED_OVER_NAME_MAX {
+        return SYSCALL_EINVAL;
+    }
+    let mut name = [0u8; HANDED_OVER_NAME_MAX];
+    name[..source.len()].copy_from_slice(source);
+    let staged = crate::service::handover::Staged {
+        requester: holder,
+        requester_generation,
+        target: ticket.target,
+        rights: ticket.rights,
+        parent: ticket.parent,
+        parent_resource: ticket.parent_resource,
+        file: file.id,
+        name,
+        name_len: source.len() as u8,
+    };
+    match crate::service::handover::stage_polled(holder, staged) {
+        Ok(()) => written,
+        Err(status) => status,
     }
 }
 
@@ -1919,6 +2931,8 @@ fn handle_poll(frame: &mut SyscallContext) {
     // #458: a done pick polls as the requester's new handle, the file's record in the output;
     // one that found no file (or whose output could not be written) leaves the session open.
     let picked = queue_mut().done_pick(holder, request_id);
+    // #459: a done open-with lookup stages the hand-over, the file's record in the output.
+    let handed = queue_mut().done_hand_over(holder, request_id);
     match queue_mut().poll(holder, request_id, out) {
         Ok(OBJECT_STATUS_PENDING) => {
             if deadline_passed(deadline_ns, monotonic_ns) {
@@ -1931,6 +2945,13 @@ fn handle_poll(frame: &mut SyscallContext) {
             let copied = &out[..(written as usize).min(out.len())];
             frame.rax = if copied.is_empty() || copy_to_user(frame.r10, copied).is_ok() {
                 match (opened, picked) {
+                    (None, None) if handed.is_some() => match handed {
+                        Some(DoneHandOver {
+                            ticket,
+                            file: Some(file),
+                        }) => stage_hand_over(holder, ticket, &file, written),
+                        _ => SYSCALL_EINVAL,
+                    },
                     (Some(opened), _) => mint_folder(holder, opened),
                     (
                         None,
@@ -1947,21 +2968,39 @@ fn handle_poll(frame: &mut SyscallContext) {
                 }
             } else {
                 if let Some(done) = picked {
-                    crate::service::file_picker::sessions().release(done.ticket.session);
-                    if let Some(file) = done.file {
-                        record_unminted_create(holder, done.ticket, file);
-                    }
+                    unminted_pick(holder, done);
                 }
                 SYSCALL_EINVAL
             };
         }
         Err(error) => {
-            // A refused pick (name taken, not found): the poll freed it, so it may be retried.
-            if let (Some(done), SyscallQueueError::CompletionStatus(_)) = (picked, error) {
-                crate::service::file_picker::sessions().release(done.ticket.session);
+            if let Some(done) = picked {
+                refused_pick_poll(holder, done, error);
             }
             frame.rax = error.syscall_status();
         }
+    }
+}
+
+/// A done pick a poll consumed with no grant: the session is released, so the picker may submit
+/// again, and a save's served create is recorded as the picker's ([`record_unminted_create`]).
+fn unminted_pick(holder: HolderId, done: DonePick) {
+    crate::service::file_picker::sessions().release(done.ticket.session);
+    if let Some(file) = done.file {
+        record_unminted_create(holder, done.ticket, file);
+    }
+}
+
+/// The poll of `holder`'s pick `done` failed with `error`. A refused pick (name taken, not
+/// found) was freed by the poll, so it may be retried. #649: an output buffer too small consumed
+/// the completion, as a failed copy does.
+fn refused_pick_poll(holder: HolderId, done: DonePick, error: SyscallQueueError) {
+    match error {
+        SyscallQueueError::CompletionStatus(_) => {
+            crate::service::file_picker::sessions().release(done.ticket.session);
+        }
+        SyscallQueueError::BufferTooSmall => unminted_pick(holder, done),
+        _ => {}
     }
 }
 
@@ -2026,7 +3065,9 @@ fn handle_service_next(frame: &mut SyscallContext) {
     }
     match queue_mut().service_next_staged() {
         Some((request, staged)) => {
-            let staged_write = staged.filter(|_| request.op == OBJECT_OP_WRITE_AT);
+            // #537: a v2 request's input is copied in, before any completion is written.
+            let staged_write =
+                staged.filter(|_| matches!(request.op, OBJECT_OP_WRITE_AT | OBJECT_OP_V2_REQUEST));
             if let Some(staged) = staged_write {
                 if copy_buffer_to_staging(staged, frame.r10, frame.r8).is_err() {
                     queue_mut().return_to_pending(request.request_id);
@@ -2170,6 +3211,13 @@ fn handle_service_complete(frame: &mut SyscallContext) {
         frame.rax = error.syscall_status();
         return;
     }
+    if let Some((OBJECT_OP_V2_REQUEST, _)) = staged {
+        let src = frame.r8;
+        frame.rax = v2::complete_v2(request_id, status, len as u64, |at, out| {
+            copy_from_user(out, src + at).map_err(|_| ())
+        });
+        return;
+    }
     if let Some((op, staged)) = staged {
         frame.rax = complete_staged(request_id, status, op, staged, frame.r8, len as u64);
         return;
@@ -2180,7 +3228,12 @@ fn handle_service_complete(frame: &mut SyscallContext) {
         return;
     }
     match queue_mut().service_complete(request_id, status, &payload[..len]) {
-        Ok(()) => frame.rax = 0,
+        Ok(()) => {
+            frame.rax = 0;
+            // #578: a queued start whose load waits on this read may take its next step.
+            #[cfg(clean_slate_native_spawn)]
+            crate::service::native_spawn::on_loader_request_done(request_id);
+        }
         Err(error) => frame.rax = error.syscall_status(),
     }
 }
@@ -2214,8 +3267,300 @@ fn handle_record_access(frame: &mut SyscallContext) {
         return;
     };
     let count = u32::try_from(frame.r9.max(1)).unwrap_or(u32::MAX);
-    super::audit::record(file_access_event(facts, object, mode, count));
+    let names = queue_mut().access_name_words(request_id, mode);
+    record_access_and_name(
+        file_access_event(facts, object, mode, count),
+        facts,
+        names.as_ref(),
+        &mut super::audit::record_kept,
+    );
     frame.rax = 0;
+}
+
+/// #625: writes a file access record, then (when the ring kept it) the name records `names`
+/// encodes, through `record_kept`, one after another and nothing else between. A reader pairs
+/// the name records with the access record by that adjacency (consecutive sequences, same
+/// client and app). Nothing else can come between them: this runs inside one
+/// `OBJECT_SUBOP_RECORD_ACCESS` syscall, which neither blocks nor yields, on the kernel's one
+/// CPU, with interrupts masked for the whole syscall (`IA32_FMASK` clears `IF` on entry,
+/// `syscall::SYSCALL_ENTRY_RFLAGS_MASK`), so no interrupt handler, other thread or other
+/// syscall writes to the ring in between. A name record after an access record the ring did
+/// not keep would pair with nothing, so none is written then.
+fn record_access_and_name(
+    access: AuditEvent,
+    facts: AccessFacts,
+    names: Option<&FileNameWords>,
+    record_kept: &mut impl FnMut(AuditEvent) -> bool,
+) {
+    if !record_kept(access) {
+        return;
+    }
+    if let Some(words) = names {
+        let (events, count) = file_name_events(facts, words);
+        for event in &events[..count] {
+            record_kept(*event);
+        }
+    }
+}
+
+/// #625: the name records of a file access: access records of class `PersistentObject`
+/// charged to the client, with its app and phase `FILE_ACCESS_PHASE_NAME`, each carrying a
+/// chunk of the name `words` encodes. They name no file and no directory: a reader takes them
+/// as the name of the file the access record right before them names.
+fn file_name_events(
+    facts: AccessFacts,
+    words: &FileNameWords,
+) -> (
+    [AuditEvent; clean_slate_native_abi::object::FILE_NAME_MAX_RECORDS],
+    usize,
+) {
+    let (words, count) = words;
+    let events = words.map(|(resource, detail, chunk)| {
+        AccessRecord::new(
+            facts.client,
+            facts.app,
+            ResourceClass::PersistentObject,
+            resource,
+            Rights::WRITE,
+            FILE_ACCESS_PHASE_NAME,
+        )
+        .with_detail(detail)
+        .with_count(chunk)
+        .into_event()
+    });
+    (events, *count)
+}
+
+/// `OBJECT_SUBOP_REPORT_REPEATS_LOST` (#623): the storage service reports repeat accesses its
+/// full ledger gave up before reporting them. The authority is the access report's, checked
+/// the same way: the object service role (the check audited, a refusal logged), and an access
+/// that fits the request it is serving ([`repeats_lost_event`]). The kernel writes the record,
+/// charged to the service itself: it names no app, file or directory, since the kernel cannot
+/// attest whose repeats they were. `0` only when the ring kept the record (`ENOSPC` when it
+/// did not), so the service reports the count again rather than lose it.
+fn handle_report_repeats_lost(frame: &mut SyscallContext) {
+    let holder = match current_holder() {
+        Ok(holder) => holder,
+        Err(_) => {
+            frame.rax = SYSCALL_EACCES;
+            return;
+        }
+    };
+    if let Err(error) = authorize_service_role(frame.rsi) {
+        log_deny(holder, OBJECT_SERVICE_ROLE_ID, 0, error);
+        frame.rax = error.syscall_status();
+        return;
+    }
+    let report = LostReport {
+        role: frame.rsi,
+        request_id: frame.rdx,
+        object: frame.r10,
+        mode: frame.r8,
+        count: frame.r9,
+    };
+    let decided = super::with_capability_space(|table| {
+        repeats_lost_event(table, queue_mut(), holder, report)
+    });
+    // `0` only when the ring kept the record.
+    let event = match decided {
+        Ok(event) => event,
+        Err(status) => {
+            frame.rax = status;
+            return;
+        }
+    };
+    frame.rax = if super::audit::record_kept(event) {
+        0
+    } else {
+        SYSCALL_ENOSPC
+    };
+}
+
+/// The registers of an `OBJECT_SUBOP_REPORT_REPEATS_LOST` call (#623).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LostReport {
+    /// The caller's service role handle.
+    role: u64,
+    request_id: u64,
+    /// An access of the request, as an access report names it.
+    object: u64,
+    mode: u64,
+    /// Repeats lost; 0 is no report.
+    count: u64,
+}
+
+/// #623: the record of `service`'s report of lost repeats, if it stands. Refused: a holder
+/// without the object service role (`EACCES`); a zero count, or an access that does not fit
+/// the in-service request exactly as an access report must
+/// ([`ObjectRequestQueue::access_facts`]), or a second report with the same request
+/// ([`ObjectRequestQueue::take_lost_report`]) (`EINVAL`). The record: a `PersistentObject` access
+/// record charged to `service`, with app 0, object 0 and no directory, phase
+/// `FILE_ACCESS_PHASE_REPEATS_LOST` and the count saturated at `u32::MAX`. The request's own
+/// facts (its client, app and directory) are not written: the lost repeats need not be that
+/// client's.
+fn repeats_lost_event<const N: usize>(
+    table: &CapabilityTable<N>,
+    queue: &mut ObjectRequestQueue,
+    service: HolderId,
+    report: LostReport,
+) -> Result<AuditEvent, u64> {
+    let role = CapabilityHandle::decode(report.role).map_err(|_| SYSCALL_EACCES)?;
+    table
+        .authorize(
+            service,
+            role,
+            ResourceRef::object(OBJECT_SERVICE_ROLE_ID),
+            Rights::INSPECT,
+        )
+        .map_err(|_| SYSCALL_EACCES)?;
+    let mode = u8::try_from(report.mode)
+        .ok()
+        .and_then(FileAccess::from_u8)
+        .ok_or(SYSCALL_EINVAL)?;
+    if report.count == 0 {
+        return Err(SYSCALL_EINVAL);
+    }
+    if !queue.take_lost_report(report.request_id, report.object, mode) {
+        return Err(SYSCALL_EINVAL);
+    }
+    Ok(AccessRecord::new(
+        service,
+        0,
+        ResourceClass::PersistentObject,
+        0,
+        Rights::empty(),
+        FILE_ACCESS_PHASE_REPEATS_LOST,
+    )
+    .with_count(u32::try_from(report.count).unwrap_or(u32::MAX))
+    .into_event())
+}
+
+/// `OBJECT_SUBOP_RECORD_APP` (#561): the storage service reports that the request it is
+/// serving installed or removed an app (`clean_slate_native_abi::apps`). The role check is
+/// audited as every service-role use is; [`record_app_report`] makes the decision and builds
+/// the records, which are then written charged to the client.
+fn handle_record_app(frame: &mut SyscallContext) {
+    let holder = match current_holder() {
+        Ok(holder) => holder,
+        Err(_) => {
+            frame.rax = SYSCALL_EACCES;
+            return;
+        }
+    };
+    if let Err(error) = authorize_service_role(frame.rsi) {
+        log_deny(holder, OBJECT_SERVICE_ROLE_ID, 0, error);
+        frame.rax = error.syscall_status();
+        return;
+    }
+    let mut bytes = [0u8; apps::INSTALL_RECORD_BYTES];
+    if validate_user_pointer_range(frame.r9, bytes.len() as u64).is_err()
+        || copy_from_user(&mut bytes, frame.r9).is_err()
+    {
+        frame.rax = SYSCALL_EINVAL;
+        return;
+    }
+    let report = AppReport {
+        role: frame.rsi,
+        request_id: frame.rdx,
+        object: frame.r10,
+        kind: frame.r8,
+    };
+    let decided = super::with_capability_space(|table| {
+        record_app_report(table, queue_mut(), holder, report, &bytes)
+    });
+    match decided {
+        Ok((events, count)) => {
+            for event in &events[..count] {
+                super::audit::record(*event);
+            }
+            frame.rax = 0;
+        }
+        Err(status) => frame.rax = status,
+    }
+}
+
+/// The registers of an `OBJECT_SUBOP_RECORD_APP` call (#561).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AppReport {
+    /// The caller's service role handle.
+    role: u64,
+    request_id: u64,
+    /// The `NAME.app` file's store id.
+    object: u64,
+    /// `APP_RECORD_INSTALLED` or `APP_RECORD_REMOVED`.
+    kind: u64,
+}
+
+/// #561: whether `holder`'s report of an install or removal stands, and its records. Refused:
+/// a holder without the object service role (`EACCES`); an unknown kind, bytes that are no
+/// install record, a reserved name, an install that is not a version 2 record, or a report
+/// that does not fit the request in service ([`ObjectRequestQueue::take_app_record_facts`]:
+/// the apps folder's capability, the very write or a removal, once per request) (`EINVAL`).
+fn record_app_report<const N: usize>(
+    table: &CapabilityTable<N>,
+    queue: &mut ObjectRequestQueue,
+    holder: HolderId,
+    report: AppReport,
+    bytes: &[u8; apps::INSTALL_RECORD_BYTES],
+) -> Result<([AuditEvent; apps::APP_AUDIT_MAX_RECORDS], usize), u64> {
+    let role = CapabilityHandle::decode(report.role).map_err(|_| SYSCALL_EACCES)?;
+    table
+        .authorize(
+            holder,
+            role,
+            ResourceRef::object(OBJECT_SERVICE_ROLE_ID),
+            Rights::INSPECT,
+        )
+        .map_err(|_| SYSCALL_EACCES)?;
+    let removed = match report.kind {
+        apps::APP_RECORD_INSTALLED => false,
+        apps::APP_RECORD_REMOVED => true,
+        _ => return Err(SYSCALL_EINVAL),
+    };
+    let record = apps::InstallRecord::decode(bytes)
+        .ok()
+        .filter(|record| !apps::reserved_app_name(record.name()))
+        // A new install is always version 2: it states the memory approved (#563).
+        .filter(|_| removed || bytes[8] == apps::INSTALL_RECORD_VERSION)
+        .ok_or(SYSCALL_EINVAL)?;
+    let facts = queue
+        .take_app_record_facts(report.request_id, report.object, removed, bytes)
+        .ok_or(SYSCALL_EINVAL)?;
+    Ok(app_audit_events(facts, &record, removed))
+}
+
+/// The audit records of an install or removal of `record` (#561): access records of class
+/// `PersistentObject` charged to the client, in the phases and words
+/// `clean_slate_native_abi::apps::app_audit_words` gives, recorded one after another.
+fn app_audit_events(
+    facts: AccessFacts,
+    record: &apps::InstallRecord,
+    removed: bool,
+) -> ([AuditEvent; apps::APP_AUDIT_MAX_RECORDS], usize) {
+    let (words, count) = apps::app_audit_words(record, removed);
+    let mut events = [AuditEvent::new(
+        AuditKind::Access,
+        facts.client,
+        ResourceRef::object(0),
+        Rights::WRITE,
+    ); apps::APP_AUDIT_MAX_RECORDS];
+    for (event, (phase, resource, detail, words_count)) in events.iter_mut().zip(words) {
+        *event = AccessRecord::new(
+            facts.client,
+            facts.app,
+            ResourceClass::PersistentObject,
+            resource,
+            Rights::WRITE,
+            phase,
+        )
+        .with_detail(detail)
+        .with_count(words_count)
+        .into_event();
+        // #561 review M3: a lane of their own, which the installer's other records never
+        // reach.
+        event.flags = AUDIT_FLAG_INSTALL;
+    }
+    (events, count)
 }
 
 #[cfg(test)]
@@ -2289,16 +3634,20 @@ mod tests {
         let home = directory::HOME_DIRECTORY_ID;
         let file = directory::FOLDER_ID_BASE + 12;
         let mut queue = ObjectRequestQueue::new();
-        let client = HolderId(3);
+        // #649: one request outstanding per client.
+        let (client, creator) = (HolderId(3), HolderId(4));
         let read = queue.submit(client, OBJECT_OP_READ, file, 0, &[]).unwrap();
         queue.set_origin(read, 0x21, home);
         let create = queue
-            .submit_native_at(client, OBJECT_OP_CREATE_FILE, home, 0, 0, b"note")
+            .submit_native_at(creator, OBJECT_OP_CREATE_FILE, home, 0, 0, b"note")
             .unwrap();
         queue.set_origin(create, 0x21, home);
         let audit = 0x004F_0000;
+        // #665: two client slots; the request through the audit store is the audit service's,
+        // in the slot kept for it.
+        queue.set_audit_service(HolderId(5));
         let unledgered = queue
-            .submit(client, OBJECT_OP_READ, audit + 1, 0, &[])
+            .submit(HolderId(5), OBJECT_OP_READ, audit + 1, 0, &[])
             .unwrap();
         queue.set_origin(unledgered, 0x30, audit);
 
@@ -2322,7 +3671,10 @@ mod tests {
         // A create names the new child, a store id, as a create and nothing else.
         assert_eq!(
             queue.access_facts(create, file + 4, FileAccess::Create),
-            Some(facts)
+            Some(AccessFacts {
+                client: creator,
+                ..facts
+            })
         );
         for mode in [FileAccess::Delete, FileAccess::Rename, FileAccess::Write] {
             assert_eq!(queue.access_facts(create, file + 4, mode), None);
@@ -2346,12 +3698,484 @@ mod tests {
         );
 
         // A request without a directory capability carries none.
-        let plain = queue.submit(client, OBJECT_OP_READ, 9, 0, &[]).unwrap();
         queue.service_complete(read, 0, &[]).unwrap();
+        assert_eq!(queue.poll(client, read, &mut []), Ok(0));
+        let plain = queue.submit(client, OBJECT_OP_READ, 9, 0, &[]).unwrap();
         let plain_request = queue.service_next().unwrap();
         assert_eq!(plain_request.request_id, plain);
         assert_eq!(plain_request.directory, OBJECT_NO_DIRECTORY);
         assert_eq!(queue.access_facts(plain, 9, FileAccess::Read), None);
+    }
+
+    /// #623: a report of lost repeats stands only from the object service role, only with an
+    /// access that fits a request in service (the access report's own check), only with a
+    /// count, and once per request; its record is the service's own, names no app, file or
+    /// directory, and saturates.
+    #[test]
+    fn repeats_lost_reports_need_the_service_role_and_a_request_in_service() {
+        let home = directory::HOME_DIRECTORY_ID;
+        let file = directory::FOLDER_ID_BASE + 12;
+        let (client, service, intruder) = (HolderId(3), HolderId(2), HolderId(9));
+        let mut table = CapabilityTable::<8>::new();
+        let role = table
+            .grant(
+                service,
+                ResourceRef::object(OBJECT_SERVICE_ROLE_ID),
+                Rights::INSPECT,
+                Provenance::root(service),
+            )
+            .unwrap()
+            .encode();
+        let mut queue = ObjectRequestQueue::new();
+        let read = queue.submit(client, OBJECT_OP_READ, file, 0, &[]).unwrap();
+        queue.set_origin(read, 0x21, home);
+        let audit = 0x004F_0000;
+        // #649: one request outstanding per client. #665: two client slots; the request
+        // through the audit store is the audit service's, in the slot kept for it.
+        queue.set_audit_service(HolderId(4));
+        let unledgered = queue
+            .submit(HolderId(4), OBJECT_OP_READ, audit + 1, 0, &[])
+            .unwrap();
+        queue.set_origin(unledgered, 0x30, audit);
+        let other = queue
+            .submit(HolderId(5), OBJECT_OP_READ, file, 0, &[])
+            .unwrap();
+        queue.set_origin(other, 0x21, home);
+        let report = |request_id, object, count| LostReport {
+            role,
+            request_id,
+            object,
+            mode: u64::from(FileAccess::Read.as_u8()),
+            count,
+        };
+        // Pending, not in service: refused.
+        assert_eq!(
+            repeats_lost_event(&table, &mut queue, service, report(read, file, 3)),
+            Err(SYSCALL_EINVAL)
+        );
+        queue.service_next().unwrap();
+        // Not the role's holder: refused, whatever it names.
+        assert_eq!(
+            repeats_lost_event(&table, &mut queue, intruder, report(read, file, 3)),
+            Err(SYSCALL_EACCES)
+        );
+        assert_eq!(
+            repeats_lost_event(
+                &table,
+                &mut queue,
+                service,
+                LostReport {
+                    role: 0,
+                    ..report(read, file, 3)
+                }
+            ),
+            Err(SYSCALL_EACCES)
+        );
+        // An access the request did not make, a mode that is none, or nothing lost: refused,
+        // and none of them uses the request's one report up.
+        assert_eq!(
+            repeats_lost_event(&table, &mut queue, service, report(read, file + 1, 3)),
+            Err(SYSCALL_EINVAL)
+        );
+        for mode in [5, 99, u64::MAX] {
+            assert_eq!(
+                repeats_lost_event(
+                    &table,
+                    &mut queue,
+                    service,
+                    LostReport {
+                        mode,
+                        ..report(read, file, 3)
+                    }
+                ),
+                Err(SYSCALL_EINVAL)
+            );
+        }
+        assert_eq!(
+            repeats_lost_event(&table, &mut queue, service, report(read, file, 0)),
+            Err(SYSCALL_EINVAL)
+        );
+        let event = repeats_lost_event(&table, &mut queue, service, report(read, file, 3)).unwrap();
+        let record = AccessRecord::from_event(&event).unwrap();
+        assert_eq!(
+            record,
+            AccessRecord::new(
+                service,
+                0,
+                ResourceClass::PersistentObject,
+                0,
+                Rights::empty(),
+                FILE_ACCESS_PHASE_REPEATS_LOST
+            )
+            .with_count(3)
+        );
+        assert_eq!(event.charged_holder(), service, "the service's own row");
+        assert_eq!(event.flags, 0);
+        // Once per request: the same request cannot be replayed for another record.
+        assert_eq!(
+            repeats_lost_event(&table, &mut queue, service, report(read, file, 3)),
+            Err(SYSCALL_EINVAL)
+        );
+        // A request the ledger never records (a service's own store) carries none.
+        queue.service_next().unwrap();
+        assert_eq!(
+            repeats_lost_event(
+                &table,
+                &mut queue,
+                service,
+                report(unledgered, audit + 1, 3)
+            ),
+            Err(SYSCALL_EINVAL)
+        );
+        // Another request in service may carry one; its count saturates.
+        queue.service_next().unwrap();
+        let saturated =
+            repeats_lost_event(&table, &mut queue, service, report(other, file, u64::MAX));
+        assert_eq!(saturated.unwrap().count, u32::MAX);
+        // Completed: no longer in service.
+        queue.service_complete(read, 0, &[]).unwrap();
+        assert_eq!(
+            repeats_lost_event(&table, &mut queue, service, report(read, file, 3)),
+            Err(SYSCALL_EINVAL)
+        );
+    }
+
+    /// The reports a looping storage service makes, recorded in `log` with the role check
+    /// before each, as the handler does.
+    fn flood_lost_reports(
+        log: &mut clean_slate_capability::BoundedAuditLog<256>,
+        service: HolderId,
+    ) {
+        use clean_slate_capability::event_for;
+        let role_use = event_for(
+            0,
+            service,
+            ResourceRef::object(OBJECT_SERVICE_ROLE_ID),
+            Rights::INSPECT,
+            CapabilityHandle::INVALID,
+            0,
+            Ok(()),
+        );
+        let lost = AccessRecord::new(
+            service,
+            0,
+            ResourceClass::PersistentObject,
+            0,
+            Rights::empty(),
+            FILE_ACCESS_PHASE_REPEATS_LOST,
+        )
+        .into_event();
+        for _ in 0..1000 {
+            log.record_event(role_use);
+            log.record_event(lost);
+        }
+    }
+
+    fn held_records(log: &clean_slate_capability::BoundedAuditLog<256>) -> Vec<AuditEvent> {
+        let mut out = [AuditEvent::new(
+            AuditKind::Lost,
+            HolderId::KERNEL,
+            ResourceRef::object(0),
+            Rights::empty(),
+        ); 256];
+        let (read, _) = log.read_from(0, &mut out);
+        out[..read]
+            .iter()
+            .filter(|event| event.kind != AuditKind::Lost)
+            .copied()
+            .collect()
+    }
+
+    /// #623 with #504: a looping storage service (once per request in service, but with as many
+    /// requests as it likes) holds at most its own ledger budget of lost-repeats records, and
+    /// with room in the ring pushes out no other holder's records; its role checks between
+    /// them merge into one record (the ring looks past access records).
+    #[test]
+    fn a_flood_of_lost_reports_stays_in_the_services_own_budget() {
+        use clean_slate_capability::{event_for, BoundedAuditLog, AUDIT_LEDGER_BUDGET};
+        let (client, service, other) = (HolderId(3), HolderId(2), HolderId(5));
+        let file = directory::FOLDER_ID_BASE + 12;
+        let mut log = BoundedAuditLog::<256>::new();
+        // Others' records first: a client's file access and another holder's use.
+        let facts = AccessFacts {
+            client,
+            app: 0x21,
+            directory: directory::HOME_DIRECTORY_ID,
+        };
+        log.record_event(file_access_event(facts, file, FileAccess::Read, 1));
+        log.record_event(event_for(
+            0,
+            other,
+            ResourceRef::object(7),
+            Rights::READ,
+            CapabilityHandle::INVALID,
+            0,
+            Ok(()),
+        ));
+        flood_lost_reports(&mut log, service);
+        let held = held_records(&log);
+        let lost_records = held
+            .iter()
+            .filter(|event| event.charged_holder() == service && event.kind == AuditKind::Access)
+            .count();
+        assert!(lost_records <= AUDIT_LEDGER_BUDGET, "{lost_records}");
+        let role_records: Vec<_> = held
+            .iter()
+            .filter(|event| event.charged_holder() == service && event.kind == AuditKind::Authorize)
+            .collect();
+        assert_eq!(role_records.len(), 1, "the role checks merge");
+        assert_eq!(role_records[0].count, 1000);
+        assert!(held
+            .iter()
+            .any(|event| event.charged_holder() == client && event.kind == AuditKind::Access));
+        assert!(held.iter().any(|event| event.charged_holder() == other));
+    }
+
+    /// #623 with #504, review L2: on a ring already full of other holders' unread records, the
+    /// flood is under the same fair-share rule as any holder's: it takes at most its own ledger
+    /// budget (and one merged role record) from the others, never more.
+    #[test]
+    fn a_flood_of_lost_reports_on_a_full_ring_takes_only_a_fair_share() {
+        use clean_slate_capability::{event_for, BoundedAuditLog, AUDIT_LEDGER_BUDGET};
+        let service = HolderId(2);
+        let mut log = BoundedAuditLog::<256>::new();
+        // Four holders, 64 distinct uses each: the ring is full.
+        for holder in 10..14u64 {
+            for object in 0..64u64 {
+                log.record_event(event_for(
+                    0,
+                    HolderId(holder),
+                    ResourceRef::object(1000 + object),
+                    Rights::READ,
+                    CapabilityHandle::INVALID,
+                    0,
+                    Ok(()),
+                ));
+            }
+        }
+        assert_eq!(held_records(&log).len(), 256);
+        flood_lost_reports(&mut log, service);
+        let held = held_records(&log);
+        let others = held
+            .iter()
+            .filter(|event| event.charged_holder() != service)
+            .count();
+        let services = held.len() - others;
+        assert!(services <= AUDIT_LEDGER_BUDGET + 1, "{services}");
+        assert!(others >= 256 - (AUDIT_LEDGER_BUDGET + 1), "{others}");
+    }
+
+    /// #623, review L3: the sub-operation reaches its handler (a caller that is no process is
+    /// refused there, not answered `ENOSYS`), and the handler checks the service role through
+    /// the audited `authorize_service_role`, logging a refusal, before anything else decides,
+    /// and answers from whether the ring kept the record.
+    #[test]
+    fn the_repeats_lost_subop_reaches_a_handler_that_audits_the_role() {
+        let mut frame = poll_frame(0);
+        frame.rdi = OBJECT_SUBOP_REPORT_REPEATS_LOST;
+        handle_syscall(&mut frame);
+        assert_eq!(frame.rax, SYSCALL_EACCES);
+        let code = include_str!("object.rs");
+        let body = code
+            .split("fn handle_report_repeats_lost(")
+            .nth(1)
+            .unwrap()
+            .split("struct LostReport")
+            .next()
+            .unwrap();
+        let role = body
+            .find("authorize_service_role(frame.rsi)")
+            .expect("role check");
+        let deny = body
+            .find("log_deny(holder, OBJECT_SERVICE_ROLE_ID")
+            .expect("refusal log");
+        let decide = body.find("repeats_lost_event(").expect("decision");
+        assert!(role < deny && deny < decide);
+        assert!(body.contains("record_kept(event)"));
+    }
+
+    /// A version 2 record for `greeter` (#563), as the installer writes it.
+    fn greeter_record(allowed: u64) -> [u8; apps::INSTALL_RECORD_BYTES] {
+        apps::InstallRecord::new(b"greeter", 0x8001, [1, 2, 3], 0b110, allowed, 100, [7; 32])
+            .unwrap()
+            .with_memory(apps::ApprovedMemory {
+                heap_pages: 2,
+                stack_pages: 4,
+            })
+            .unwrap()
+            .encode()
+    }
+
+    /// #561: an install or removal is reported only by the object service role, only for a
+    /// request in service through the apps folder's capability that wrote exactly the reported
+    /// record at offset 0 (install) or removed a file (remove), and once per request; it is
+    /// written as an install's head and name records charged to the client, in the install
+    /// lane.
+    #[test]
+    fn app_reports_need_the_service_role_and_fit_their_request_once() {
+        let apps_folder = apps::APPS_DIRECTORY_ID;
+        let home = directory::HOME_DIRECTORY_ID;
+        let file = directory::FOLDER_ID_BASE + 20;
+        let (client, service, intruder) = (HolderId(3), HolderId(2), HolderId(9));
+        let record = greeter_record(1 << 1);
+        let mut table = CapabilityTable::<8>::new();
+        let role = table
+            .grant(
+                service,
+                ResourceRef::object(OBJECT_SERVICE_ROLE_ID),
+                Rights::INSPECT,
+                Provenance::root(service),
+            )
+            .unwrap()
+            .encode();
+        let mut queue = ObjectRequestQueue::new();
+        let write = queue
+            .submit_native_at(client, OBJECT_OP_WRITE_AT, file, 0, 0, &record)
+            .unwrap();
+        queue.set_origin(write, 0x5401, apps_folder);
+        // #649: one request outstanding per client.
+        let remove = queue
+            .submit_native_at(
+                HolderId(4),
+                OBJECT_OP_REMOVE,
+                apps_folder,
+                0,
+                0,
+                b"greeter.app",
+            )
+            .unwrap();
+        queue.set_origin(remove, 0x5401, apps_folder);
+        // #665: two client slots; the third request is the audit service's, in its own.
+        queue.set_audit_service(HolderId(5));
+        let in_home = queue
+            .submit_native_at(HolderId(5), OBJECT_OP_WRITE_AT, file, 0, 0, &record)
+            .unwrap();
+        queue.set_origin(in_home, 0x5401, home);
+        let report = |request_id, object, kind| AppReport {
+            role,
+            request_id,
+            object,
+            kind,
+        };
+        let installed = report(write, file, apps::APP_RECORD_INSTALLED);
+        // Not in service yet.
+        assert_eq!(
+            record_app_report(&table, &mut queue, service, installed, &record).err(),
+            Some(SYSCALL_EINVAL)
+        );
+        for _ in 0..3 {
+            queue.service_next().unwrap();
+        }
+        // A holder without the object service role is refused, with its own handle or the
+        // service's, and its attempt uses nothing up.
+        for (holder, handle) in [(intruder, role), (intruder, 0), (client, role)] {
+            assert_eq!(
+                record_app_report(
+                    &table,
+                    &mut queue,
+                    holder,
+                    AppReport {
+                        role: handle,
+                        ..installed
+                    },
+                    &record
+                )
+                .err(),
+                Some(SYSCALL_EACCES)
+            );
+        }
+        // Other bytes than the request wrote; a version 1 record; another file.
+        let mut v1 = apps::InstallRecord::decode(&record).unwrap();
+        v1.memory = None;
+        for (bytes, object) in [
+            (greeter_record(0), file),
+            (v1.encode(), file),
+            (record, file + 1),
+        ] {
+            assert_eq!(
+                record_app_report(
+                    &table,
+                    &mut queue,
+                    service,
+                    report(write, object, apps::APP_RECORD_INSTALLED),
+                    &bytes
+                )
+                .err(),
+                Some(SYSCALL_EINVAL)
+            );
+        }
+        // Through home's capability, or as a removal of a write: no.
+        assert!(record_app_report(
+            &table,
+            &mut queue,
+            service,
+            report(in_home, file, apps::APP_RECORD_INSTALLED),
+            &record
+        )
+        .is_err());
+        assert!(record_app_report(
+            &table,
+            &mut queue,
+            service,
+            report(write, file, apps::APP_RECORD_REMOVED),
+            &record
+        )
+        .is_err());
+        // The write itself: its records, once.
+        let (events, count) =
+            record_app_report(&table, &mut queue, service, installed, &record).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(
+            record_app_report(&table, &mut queue, service, installed, &record).err(),
+            Some(SYSCALL_EINVAL),
+            "one report per request"
+        );
+        let head = AccessRecord::from_event(&events[0]).unwrap();
+        assert_eq!((head.actor, head.app), (client, 0x5401));
+        assert_eq!(head.class, ResourceClass::PersistentObject);
+        let installed_record = apps::InstallRecord::decode(&record).unwrap();
+        assert_eq!(
+            apps::AppAudit::from_head(head.phase, head.resource_id, head.detail, head.count),
+            Some(apps::AppAudit::of(&installed_record, false))
+        );
+        let name = AccessRecord::from_event(&events[1]).unwrap();
+        assert_eq!(name.phase, apps::APP_AUDIT_PHASE_NAME);
+        assert_eq!(
+            &apps::app_audit_name_chunk(name.resource_id, name.detail)[..7],
+            b"greeter"
+        );
+        assert!(events[..count]
+            .iter()
+            .all(|event| event.flags == AUDIT_FLAG_INSTALL && event.actor == client));
+        // A removal may be of a version 1 record; never a fixed id.
+        assert!(record_app_report(
+            &table,
+            &mut queue,
+            service,
+            report(remove, apps_folder, apps::APP_RECORD_REMOVED),
+            &record
+        )
+        .is_err());
+        assert!(record_app_report(
+            &table,
+            &mut queue,
+            service,
+            report(remove, file, apps::APP_RECORD_REMOVED),
+            &v1.encode()
+        )
+        .is_ok());
+        // An unknown kind.
+        queue.service_complete(write, 0, &[]).unwrap();
+        assert_eq!(queue.poll(client, write, &mut []), Ok(0));
+        let fresh = queue
+            .submit_native_at(client, OBJECT_OP_REMOVE, apps_folder, 0, 0, b"x.app")
+            .unwrap();
+        queue.set_origin(fresh, 0x5401, apps_folder);
+        queue.service_next().unwrap();
+        assert_eq!(
+            record_app_report(&table, &mut queue, service, report(fresh, file, 2), &record).err(),
+            Some(SYSCALL_EINVAL)
+        );
     }
 
     /// #464: an app's access to its own state directory is never a user-file access: the
@@ -2364,8 +4188,9 @@ mod tests {
         let client = HolderId(3);
         let read = queue.submit(client, OBJECT_OP_READ, entry, 0, &[]).unwrap();
         queue.set_origin(read, 0x5303, state);
+        // #649: one request outstanding per client.
         let table = queue
-            .submit_at(client, OBJECT_OP_WRITE_AT, state, 0, 0, &[0; 4])
+            .submit_at(HolderId(4), OBJECT_OP_WRITE_AT, state, 0, 0, &[0; 4])
             .unwrap();
         queue.set_origin(table, 0x5303, state);
         assert_eq!(queue.service_next().unwrap().directory, state);
@@ -2413,7 +4238,10 @@ mod tests {
         queue
             .submit(client, OBJECT_OP_DELETE, 7, 0x42, &[])
             .unwrap();
-        queue.submit(client, OBJECT_OP_READ, 8, 0, &[]).unwrap();
+        // #649: one request outstanding per client.
+        queue
+            .submit(HolderId(4), OBJECT_OP_READ, 8, 0, &[])
+            .unwrap();
         let first = queue.service_next().unwrap();
         assert_eq!(
             (first.op, first.object_id, first.epoch),
@@ -2430,8 +4258,9 @@ mod tests {
         queue
             .submit_at(client, OBJECT_OP_WRITE_AT, 7, 0, 0x2_d000, b"save")
             .unwrap();
+        // #649: one request outstanding per client.
         queue
-            .submit_at(client, OBJECT_OP_READ_AT, 7, 0, 1024, &[0; 512])
+            .submit_at(HolderId(4), OBJECT_OP_READ_AT, 7, 0, 1024, &[0; 512])
             .unwrap();
         let write = queue.service_next().unwrap();
         assert_eq!(
@@ -3325,6 +5154,354 @@ mod tests {
         );
     }
 
+    /// #448, the kernel and the storage service together: the desktop shell's `Grant::AppNames`
+    /// capability (root `INSPECT | DIRECTORY` on the apps folder) lists the folder and looks up
+    /// names, unledgered, and nothing else: it cannot read a package's or a record's bytes,
+    /// write, truncate, create, rename, remove or open a folder, and nothing in the folder
+    /// changes.
+    #[test]
+    fn the_rails_names_only_apps_capability_lists_and_does_nothing_else() {
+        use clean_slate_block::fake::FakeBlockDevice;
+        use clean_slate_block::{BlockDeviceId, BlockGeometry};
+        use clean_slate_native_abi::apps::APPS_DIRECTORY_ID;
+        use clean_slate_native_abi::object::{encode_rename, OBJECT_OP_CREATE_FOLDER};
+        use clean_slate_store::service::{
+            ensure_folder_directories, resolve_folder_directory, serve,
+        };
+        use clean_slate_store::ObjectStore;
+
+        const APPS: u64 = APPS_DIRECTORY_ID;
+        type Served = (u64, Option<std::vec::Vec<u8>>);
+
+        let geometry = BlockGeometry::new(BlockDeviceId::new(32), 512, 1024, 8, false).unwrap();
+        let mut store = ObjectStore::format(FakeBlockDevice::new(geometry).unwrap()).unwrap();
+        ensure_folder_directories(&mut store).unwrap();
+        let mut table = CapabilityTable::<32>::new();
+        let (installer, shell) = (HolderId(9), HolderId(11));
+        let rwd = Rights::READ.union(Rights::WRITE).union(Rights::DIRECTORY);
+        let apps_handle = grant_folder(&mut table, installer, APPS, rwd);
+        let names = Rights::INSPECT.union(Rights::DIRECTORY);
+        let names_handle = grant_folder(&mut table, shell, APPS, names);
+
+        // What `SUBMIT_AT` does (`authorize_object_op`, without its audit record and serial
+        // line): the same rights check on `table` (`object_op_rights`,
+        // `authorize_decoded_class`) and the same reach (`object_op_reach`), then the service
+        // with the attested directory. Returns whether the request would be unledgered.
+        let submit = |store: &mut ObjectStore<FakeBlockDevice>,
+                      holder: HolderId,
+                      handle: u64,
+                      op: u64,
+                      object: u64,
+                      offset: u64,
+                      payload: &[u8]|
+         -> Result<(Served, bool), CapabilityError> {
+            let record = super::super::authorize_decoded_class(
+                &table,
+                holder,
+                handle,
+                ResourceClass::PersistentObject,
+                object_op_rights(op).unwrap(),
+            )?;
+            let (epoch, directory, unledgered) =
+                object_op_reach(&table, &record, op, object, offset).map_err(|(error, _)| error)?;
+            let mut request = ObjectServiceRequest::new(1, op, object, payload.len() as u64);
+            request.epoch = epoch;
+            request.offset = offset;
+            request.directory = directory;
+            request.payload[..payload.len()].copy_from_slice(payload);
+            Ok((serve(store, &request, payload, 1 << 20), unledgered))
+        };
+        let created = |served: Result<(Served, bool), CapabilityError>| {
+            let ((status, bytes), _) = served.unwrap();
+            assert_eq!(status, 0);
+            FolderRecord::decode(&bytes.unwrap()).unwrap().id
+        };
+
+        // The installer installs a package and its record.
+        let package = created(submit(
+            &mut store,
+            installer,
+            apps_handle,
+            OBJECT_OP_CREATE_FILE,
+            APPS,
+            0,
+            b"hello.csapp",
+        ));
+        let record = created(submit(
+            &mut store,
+            installer,
+            apps_handle,
+            OBJECT_OP_CREATE_FILE,
+            APPS,
+            0,
+            b"hello.app",
+        ));
+        let ((status, _), _) = submit(
+            &mut store,
+            installer,
+            apps_handle,
+            OBJECT_OP_WRITE_AT,
+            package,
+            0,
+            b"CSAPPKG",
+        )
+        .unwrap();
+        assert_eq!(status, 0);
+        let apps = resolve_folder_directory(&store, APPS).unwrap();
+
+        // The rail lists the folder and looks a name up, and neither is ledgered.
+        let ((status, listing), unledgered) = submit(
+            &mut store,
+            shell,
+            names_handle,
+            OBJECT_OP_LIST,
+            APPS,
+            0,
+            b"",
+        )
+        .unwrap();
+        assert!(unledgered && status == 0);
+        let listed: std::vec::Vec<_> = listing
+            .unwrap()
+            .chunks_exact(FOLDER_RECORD_BYTES)
+            .map(|bytes| FolderRecord::decode(bytes).unwrap())
+            .collect();
+        let names_listed: std::vec::Vec<&[u8]> =
+            listed.iter().map(|record| record.name()).collect();
+        assert_eq!(names_listed, [&b"hello.csapp"[..], b"hello.app"]);
+        assert_eq!(listed[0].len, 7);
+        let ((status, _), unledgered) = submit(
+            &mut store,
+            shell,
+            names_handle,
+            OBJECT_OP_LOOKUP,
+            APPS,
+            0,
+            b"hello.app",
+        )
+        .unwrap();
+        assert!(unledgered && status == 0);
+
+        // Everything else is refused by the kernel before the service sees it.
+        let rename = {
+            let (payload, len) = encode_rename(b"hello.app", b"other.app").unwrap();
+            payload[..len].to_vec()
+        };
+        let refused = [
+            (OBJECT_OP_READ_AT, package, 0, &b""[..]),
+            (OBJECT_OP_READ_AT, record, 0, b""),
+            (OBJECT_OP_WRITE_AT, package, 0, b"x"),
+            (OBJECT_OP_WRITE_AT, record, 0, b"x"),
+            (OBJECT_OP_TRUNCATE, record, 0, b""),
+            (OBJECT_OP_DELETE, package, 0, b""),
+            (OBJECT_OP_COMMIT, APPS, 0, b""),
+            (OBJECT_OP_CREATE_FILE, APPS, 0, b"planted.app"),
+            (OBJECT_OP_CREATE_FOLDER, APPS, 0, b"planted"),
+            (OBJECT_OP_REMOVE, APPS, 0, b"hello.app"),
+            (OBJECT_OP_REMOVE, APPS, 0, b"hello.csapp"),
+            (OBJECT_OP_RENAME, APPS, APPS, &rename[..]),
+            (OBJECT_OP_OPEN_FOLDER, apps, 0, b""),
+        ];
+        for (op, object, offset, payload) in refused {
+            assert_eq!(
+                submit(&mut store, shell, names_handle, op, object, offset, payload),
+                Err(CapabilityError::MissingRight),
+                "op {op} on {object:#x}"
+            );
+        }
+
+        // Names only on the folder itself: not on a store id inside it (a file's, or the
+        // folder's own store id), which a folder below it would have.
+        for object in [record, package, apps] {
+            for (op, payload) in [(OBJECT_OP_LIST, &b""[..]), (OBJECT_OP_LOOKUP, b"hello.app")] {
+                assert_eq!(
+                    submit(&mut store, shell, names_handle, op, object, 0, payload),
+                    Err(CapabilityError::WrongResource),
+                    "op {op} on {object:#x}"
+                );
+            }
+        }
+        // The shell's handle is the shell's: another holder presenting it is refused.
+        let stranger = HolderId(12);
+        for op in [OBJECT_OP_LIST, OBJECT_OP_LOOKUP, OBJECT_OP_READ_AT] {
+            assert!(
+                submit(
+                    &mut store,
+                    stranger,
+                    names_handle,
+                    op,
+                    APPS,
+                    0,
+                    b"hello.app"
+                )
+                .is_err(),
+                "op {op}"
+            );
+        }
+
+        // Nothing in the apps folder changed.
+        let mut out = [0u8; 16];
+        assert_eq!(store.read_object_at(package, 0, &mut out), Ok(7));
+        assert_eq!(&out[..7], b"CSAPPKG");
+        let after: std::vec::Vec<_> = store
+            .list(apps)
+            .unwrap()
+            .into_iter()
+            .map(|child| child.name)
+            .collect();
+        assert_eq!(after, ["hello.csapp", "hello.app"]);
+    }
+
+    /// #448 L3: only the apps folder's names-only capability is held to the folder itself; a
+    /// names-only capability on home (the ledger's) still looks up in a folder below it.
+    #[test]
+    fn only_the_apps_names_capability_is_held_to_its_folder() {
+        let names = Rights::INSPECT.union(Rights::DIRECTORY);
+        let mut table = CapabilityTable::<32>::new();
+        let ledger = HolderId(13);
+        let home = directory::HOME_DIRECTORY_ID;
+        let apps = clean_slate_native_abi::apps::APPS_DIRECTORY_ID;
+        let home_handle = grant_folder(&mut table, ledger, home, names);
+        let apps_handle = grant_folder(&mut table, ledger, apps, names);
+        let below = directory::FOLDER_ID_BASE + 5;
+        let reach = |handle: u64, object: u64| {
+            let record = super::super::authorize_decoded_class(
+                &table,
+                ledger,
+                handle,
+                ResourceClass::PersistentObject,
+                object_op_rights(OBJECT_OP_LOOKUP).unwrap(),
+            )
+            .unwrap();
+            object_op_reach(&table, &record, OBJECT_OP_LOOKUP, object, 0)
+        };
+        assert!(reach(home_handle, below).is_ok());
+        assert!(reach(home_handle, home).is_ok());
+        assert_eq!(
+            reach(apps_handle, below),
+            Err((CapabilityError::WrongResource, apps))
+        );
+        assert!(reach(apps_handle, apps).is_ok());
+    }
+
+    /// #579: a refused listing or lookup through a ledgered folder is recorded as a refused
+    /// read, not a refused write.
+    #[test]
+    fn a_refused_list_or_lookup_is_recorded_as_a_refused_read() {
+        let names = Rights::INSPECT.union(Rights::DIRECTORY);
+        let mut table = CapabilityTable::<32>::new();
+        let shell = HolderId(14);
+        let apps = clean_slate_native_abi::apps::APPS_DIRECTORY_ID;
+        let handle = grant_folder(&mut table, shell, apps, names);
+        let below = directory::FOLDER_ID_BASE + 5;
+        for op in [OBJECT_OP_LIST, OBJECT_OP_LOOKUP] {
+            let record = super::super::authorize_decoded_class(
+                &table,
+                shell,
+                handle,
+                ResourceClass::PersistentObject,
+                object_op_rights(op).unwrap(),
+            )
+            .unwrap();
+            let (error, directory) = object_op_reach(&table, &record, op, below, 0).unwrap_err();
+            assert!(directory::is_ledgered(directory), "op {op}");
+            let facts = AccessFacts {
+                client: shell,
+                app: 0x21,
+                directory,
+            };
+            let event = refused_access_event(facts, below, op, error);
+            assert_eq!(
+                event.outcome,
+                clean_slate_capability::AuditOutcome::from_result(Err(error)),
+                "op {op}"
+            );
+            // A refused access record carries its mode where an allowed one does.
+            assert_eq!(
+                (event.kind, event.requested, event.depth),
+                (AuditKind::Access, Rights::READ, FileAccess::Read.as_u8()),
+                "op {op}"
+            );
+            assert_eq!(
+                (event.resource_id, event.subject.0),
+                (below, apps),
+                "op {op}"
+            );
+        }
+        // A folder open reads too, as an allowed one is recorded.
+        assert_eq!(op_access(OBJECT_OP_OPEN_FOLDER), FileAccess::Read);
+        // The other modes are unchanged.
+        assert_eq!(op_access(OBJECT_OP_READ_AT), FileAccess::Read);
+        assert_eq!(op_access(OBJECT_OP_WRITE_AT), FileAccess::Write);
+        assert_eq!(op_access(OBJECT_OP_DELETE), FileAccess::Delete);
+    }
+
+    /// #579, through `authorize_object_op` itself: a refused lookup, listing or folder open
+    /// through a ledgered folder leaves a refused read in the audit ring, with the caller and
+    /// the folder.
+    #[test]
+    fn authorize_object_op_records_a_refused_folder_read_as_a_read() {
+        const PID: u64 = 4_579;
+        let scheduler = unsafe { crate::sched::scheduler_mut() };
+        scheduler
+            .configure_thread(
+                0,
+                90,
+                PID,
+                crate::sched::ThreadKind::User,
+                crate::sched::Scheduler::user_kernel_stack_top(0),
+                0x1000,
+                0x1000,
+            )
+            .expect("thread");
+        scheduler.current_thread = Some(0);
+        let holder = HolderId(PID);
+        let apps = clean_slate_native_abi::apps::APPS_DIRECTORY_ID;
+        let home = directory::HOME_DIRECTORY_ID;
+        let below = directory::FOLDER_ID_BASE + 5;
+        let names = super::super::grant_root(
+            holder,
+            ResourceRef::object(apps),
+            Rights::INSPECT.union(Rights::DIRECTORY),
+        )
+        .expect("names grant")
+        .encode();
+        let read = super::super::grant_root(
+            holder,
+            ResourceRef::object(home),
+            Rights::READ.union(Rights::DIRECTORY),
+        )
+        .expect("read grant")
+        .encode();
+        for (handle, op, object, folder) in [
+            (names, OBJECT_OP_LIST, below, apps),
+            (names, OBJECT_OP_LOOKUP, below, apps),
+            (read, OBJECT_OP_OPEN_FOLDER, apps, home),
+        ] {
+            let error =
+                authorize_object_op(handle, object, op, 0, Lines::Every).expect_err("refused");
+            let event = super::super::audit::with_audit_log(|log| {
+                log.get(log.newest_sequence().expect("a record"))
+                    .expect("newest record")
+            });
+            assert_eq!(
+                event.outcome,
+                clean_slate_capability::AuditOutcome::from_result(Err(error)),
+                "op {op}"
+            );
+            assert_eq!(
+                (event.kind, event.requested, event.depth),
+                (AuditKind::Access, Rights::READ, FileAccess::Read.as_u8()),
+                "op {op}"
+            );
+            assert_eq!(
+                (event.actor, event.resource_id, event.subject.0),
+                (holder, object, folder),
+                "op {op}"
+            );
+        }
+    }
+
     /// #509: a capability with `INSPECT | DIRECTORY` and no `READ` lists and looks up names,
     /// reads nothing, and is never ledgered: the ledger's own name lookups.
     #[test]
@@ -3479,6 +5656,302 @@ mod tests {
         );
     }
 
+    /// #625: the names that go with a file access: from the request the client submitted, for
+    /// a create, a removal and a rename (the renamed file's new name, the replaced file's old
+    /// one), through the Documents or apps folder's own capability only. Home's capability,
+    /// another folder's, a names-only use, another mode or a staged request gets none.
+    #[test]
+    fn file_names_come_from_the_request_through_an_own_folder_only() {
+        let docs = directory::DOCUMENTS_DIRECTORY_ID;
+        let named = |queue: &ObjectRequestQueue, id, mode| {
+            queue.access_name_words(id, mode).map(|(words, count)| {
+                let mut name = std::vec::Vec::new();
+                for (resource, detail, chunk) in &words[..count] {
+                    let chunk = clean_slate_native_abi::object::FileNameChunk::decode(
+                        *resource, *detail, *chunk,
+                    )
+                    .expect("a name record");
+                    name.extend_from_slice(chunk.name_bytes());
+                }
+                name
+            })
+        };
+        let (rename, len) =
+            clean_slate_native_abi::object::encode_rename(b".documents-saving", b"Untitled")
+                .unwrap();
+        // #665: the clients share two slots, so the third client submits once the first
+        // client's request is done and polled.
+        let done = |queue: &mut ObjectRequestQueue, client: HolderId, id: u64| {
+            queue.service_complete(id, 0, &[]).unwrap();
+            assert_eq!(queue.poll(client, id, &mut []), Ok(0));
+        };
+        let mut queue = ObjectRequestQueue::new();
+        let create = queue
+            .submit_native_at(HolderId(3), OBJECT_OP_CREATE_FILE, docs, 0, 0, b"Untitled")
+            .unwrap();
+        queue.set_origin(create, 0x5305, docs);
+        let renamed = queue
+            .submit_native_at(HolderId(4), OBJECT_OP_RENAME, docs, 0, docs, &rename[..len])
+            .unwrap();
+        queue.set_origin(renamed, 0x5305, docs);
+        // Not in service yet: nothing.
+        assert_eq!(named(&queue, create, FileAccess::Create), None);
+        for _ in 0..2 {
+            queue.service_next().unwrap();
+        }
+        assert_eq!(
+            named(&queue, create, FileAccess::Create).as_deref(),
+            Some(&b"Untitled"[..])
+        );
+        for mode in [FileAccess::Rename, FileAccess::Delete] {
+            assert_eq!(
+                named(&queue, renamed, mode).as_deref(),
+                Some(&b"Untitled"[..])
+            );
+        }
+        for (id, mode) in [
+            (create, FileAccess::Read),
+            (create, FileAccess::Write),
+            (renamed, FileAccess::Create),
+        ] {
+            assert_eq!(named(&queue, id, mode), None, "{mode:?}");
+        }
+        done(&mut queue, HolderId(3), create);
+        let removed = queue
+            .submit_native_at(
+                HolderId(5),
+                OBJECT_OP_REMOVE,
+                apps::APPS_DIRECTORY_ID,
+                0,
+                0,
+                b"greeter.app",
+            )
+            .unwrap();
+        queue.set_origin(removed, 0x5401, apps::APPS_DIRECTORY_ID);
+        queue.service_next().unwrap();
+        assert_eq!(
+            named(&queue, removed, FileAccess::Delete).as_deref(),
+            Some(&b"greeter.app"[..])
+        );
+        assert_eq!(named(&queue, removed, FileAccess::Rename), None);
+
+        // Home's capability, another folder's, a names-only lookup, a staged write: none.
+        let mut queue = ObjectRequestQueue::new();
+        let in_home = queue
+            .submit_native_at(
+                HolderId(3),
+                OBJECT_OP_CREATE_FILE,
+                directory::HOME_DIRECTORY_ID,
+                0,
+                0,
+                b"secret",
+            )
+            .unwrap();
+        queue.set_origin(in_home, 0x5400, directory::HOME_DIRECTORY_ID);
+        let in_probe = queue
+            .submit_native_at(HolderId(4), OBJECT_OP_CREATE_FILE, PROBE_FOLDER, 0, 0, b"x")
+            .unwrap();
+        queue.set_origin(in_probe, 0x21, PROBE_FOLDER);
+        for _ in 0..2 {
+            queue.service_next().unwrap();
+        }
+        assert_eq!(named(&queue, in_home, FileAccess::Create), None);
+        assert_eq!(named(&queue, in_probe, FileAccess::Create), None);
+        done(&mut queue, HolderId(3), in_home);
+        let lookup = queue
+            .submit_native_at(HolderId(5), OBJECT_OP_LOOKUP, docs, 0, 0, b"Untitled")
+            .unwrap();
+        queue.set_origin(lookup, 0x2000, docs);
+        queue.set_unledgered(lookup);
+        queue.service_next().unwrap();
+        assert_eq!(named(&queue, lookup, FileAccess::Read), None);
+        let mut queue = ObjectRequestQueue::new();
+        let staged = queue
+            .submit_staged(
+                HolderId(3),
+                OBJECT_OP_WRITE_AT,
+                FOLDER_A,
+                0,
+                0,
+                5,
+                buffer_id(1),
+                0,
+            )
+            .unwrap();
+        queue.set_origin(staged, 0x5305, docs);
+        queue.service_next().unwrap();
+        assert_eq!(named(&queue, staged, FileAccess::Write), None);
+    }
+
+    /// #625 review N3: through the handler's own path (the request in service, its facts, its
+    /// name, then the records written), a create through home's capability or through a folder
+    /// handle opened inside Documents, and a staged read through Documents' own capability,
+    /// write the access record alone: no name record follows, so the ledger shows such a file
+    /// by its id once it is gone. A create through Documents' own capability writes its name.
+    #[test]
+    fn only_an_own_folders_request_writes_a_name_record() {
+        let docs = directory::DOCUMENTS_DIRECTORY_ID;
+        let handle_folder = FOLDER_A;
+        let mut queue = ObjectRequestQueue::new();
+        let in_home = queue
+            .submit_native_at(
+                HolderId(3),
+                OBJECT_OP_CREATE_FILE,
+                directory::HOME_DIRECTORY_ID,
+                0,
+                0,
+                b"secret",
+            )
+            .unwrap();
+        queue.set_origin(in_home, 0x5400, directory::HOME_DIRECTORY_ID);
+        let in_handle = queue
+            .submit_native_at(
+                HolderId(4),
+                OBJECT_OP_CREATE_FILE,
+                handle_folder,
+                0,
+                0,
+                b"plan",
+            )
+            .unwrap();
+        queue.set_origin(in_handle, 0x5305, handle_folder);
+        for _ in 0..2 {
+            queue.service_next().unwrap();
+        }
+        let written = |queue: &ObjectRequestQueue, id, object, mode| {
+            let facts = queue
+                .access_facts(id, object, mode)
+                .expect("a recorded access");
+            let mut records = std::vec::Vec::new();
+            record_access_and_name(
+                file_access_event(facts, object, mode, 1),
+                facts,
+                queue.access_name_words(id, mode).as_ref(),
+                &mut |event| {
+                    records.push(AccessRecord::from_event(&event).unwrap().phase);
+                    true
+                },
+            );
+            records
+        };
+        let create = FileAccess::Create.as_u8();
+        assert_eq!(
+            written(&queue, in_home, FOLDER_A + 7, FileAccess::Create),
+            [create]
+        );
+        assert_eq!(
+            written(&queue, in_handle, FOLDER_A + 8, FileAccess::Create),
+            [create]
+        );
+        // #665: the clients share two slots, so the third client submits once the first
+        // client's request is done and polled.
+        queue.service_complete(in_home, 0, &[]).unwrap();
+        assert_eq!(queue.poll(HolderId(3), in_home, &mut []), Ok(0));
+        let staged = queue
+            .submit_staged(
+                HolderId(5),
+                OBJECT_OP_READ_AT,
+                FOLDER_A + 1,
+                0,
+                0,
+                5,
+                buffer_id(1),
+                0,
+            )
+            .unwrap();
+        queue.set_origin(staged, 0x5305, docs);
+        queue.service_next().unwrap();
+        assert_eq!(
+            written(&queue, staged, FOLDER_A + 1, FileAccess::Read),
+            [FileAccess::Read.as_u8()]
+        );
+        let mut queue = ObjectRequestQueue::new();
+        let own = queue
+            .submit_native_at(HolderId(3), OBJECT_OP_CREATE_FILE, docs, 0, 0, b"Untitled")
+            .unwrap();
+        queue.set_origin(own, 0x5305, docs);
+        queue.service_next().unwrap();
+        assert_eq!(
+            written(&queue, own, FOLDER_A + 9, FileAccess::Create),
+            [create, FILE_ACCESS_PHASE_NAME]
+        );
+    }
+
+    /// #625: the name records are access records charged to the client, with its app, in the
+    /// name phase, naming no file and no directory; in the ring they follow their access record
+    /// with no record between, in the ledger lane, and none is merged into another.
+    #[test]
+    fn name_records_follow_their_access_record_in_the_ledger_lane() {
+        let facts = AccessFacts {
+            client: HolderId(12),
+            app: 0x5305,
+            directory: directory::DOCUMENTS_DIRECTORY_ID,
+        };
+        let file = directory::FOLDER_ID_BASE + 11;
+        let mut log = clean_slate_capability::BoundedAuditLog::<256>::new();
+        let words = file_name_words(b".documents-saving");
+        let (events, count) = file_name_events(facts, &words);
+        assert_eq!(count, 2);
+        for event in &events[..count] {
+            assert!(event.is_ledger_record());
+            let access = AccessRecord::from_event(event).unwrap();
+            assert_eq!(
+                (access.actor, access.app, access.class, access.phase),
+                (
+                    facts.client,
+                    facts.app,
+                    ResourceClass::PersistentObject,
+                    FILE_ACCESS_PHASE_NAME
+                )
+            );
+        }
+        // Written as the handler writes them, through one recording function.
+        let mut sequences = std::vec::Vec::new();
+        let mut kept = |event: AuditEvent| match log.record_event(event) {
+            clean_slate_capability::Recorded::Stored(sequence) => {
+                sequences.push(sequence);
+                true
+            }
+            _ => false,
+        };
+        for _ in 0..2 {
+            record_access_and_name(
+                file_access_event(facts, file, FileAccess::Create, 1),
+                facts,
+                Some(&words),
+                &mut kept,
+            );
+        }
+        // The name records' sequences directly follow their access record's.
+        assert_eq!(sequences.len(), 6);
+        assert!(sequences.windows(2).all(|pair| pair[1] == pair[0] + 1));
+        // An access record the ring does not keep gets no name records after it.
+        let mut written = 0;
+        record_access_and_name(
+            file_access_event(facts, file, FileAccess::Create, 1),
+            facts,
+            Some(&words),
+            &mut |_| {
+                written += 1;
+                false
+            },
+        );
+        assert_eq!(written, 1, "the access record alone was tried");
+        let held = held_records(&log);
+        assert_eq!(
+            held.len(),
+            6,
+            "nothing merged: two accesses, two names each"
+        );
+        for (index, event) in held.iter().enumerate() {
+            assert_eq!(event.sequence, held[0].sequence + index as u64);
+            let phase = AccessRecord::from_event(event).unwrap().phase;
+            let head = index % 3 == 0;
+            assert_eq!(phase == FILE_ACCESS_PHASE_NAME, !head);
+        }
+        assert_eq!(log.ledger_held_by(facts.client), 6);
+    }
+
     fn buffer_id(slot: u16) -> SharedBufferId {
         SharedBufferId::new(slot, 1).expect("buffer id")
     }
@@ -3590,20 +6063,30 @@ mod tests {
         let (again, staged) = queue.service_next_staged().unwrap();
         assert_eq!(again.request_id, pending);
         assert_eq!(staged.map(|staged| staged.buffer), Some(buffer_id(2)));
+        // #649: another client's staged request, and a package load for this client (which
+        // its teardown reclaims too): one request of its own outstanding per client.
+        let other = HolderId(4);
         queue
-            .submit_staged(client, OBJECT_OP_READ_AT, 7, 0, 0, 16, buffer_id(3), 0)
+            .submit_staged(other, OBJECT_OP_READ_AT, 7, 0, 0, 16, buffer_id(3), 0)
             .unwrap();
-        queue.submit(client, OBJECT_OP_READ, 8, 0, &[]).unwrap();
+        queue
+            .submit_kernel_load_at(client, OBJECT_OP_READ_AT, 8, 0, 0, &[0; 8])
+            .unwrap();
         let mut released = std::vec::Vec::new();
         assert_eq!(
             queue.reclaim_for_holder_releasing(client, |buffer| released.push(buffer)),
-            3
+            2
         );
-        assert_eq!(released, [buffer_id(2), buffer_id(3)]);
+        assert_eq!(released, [buffer_id(2)]);
         assert_eq!(
             queue.service_complete_staged(pending, 0, 16),
             Err(SyscallQueueError::InvalidRequest)
         );
+        assert_eq!(
+            queue.reclaim_for_holder_releasing(other, |buffer| released.push(buffer)),
+            1
+        );
+        assert_eq!(released, [buffer_id(2), buffer_id(3)]);
     }
 
     #[test]
@@ -3638,6 +6121,67 @@ mod tests {
             Err(SyscallQueueError::CompletionStatus(OBJECT_STATUS_NOT_FOUND))
         );
         assert_eq!(decoded(OBJECT_OP_WRITE_AT, 0, 4).payload_len(), 4);
+    }
+
+    /// #665 review S2: a completion never polls as a submit-time status. A storage service
+    /// that completes a request with `EAGAIN` (the busy queue's), `EACCES`, `EINVAL` or any
+    /// other native status has it replaced by the store-error status: `SUBMIT`'s raw poll reads
+    /// `OBJECT_STATUS_STORE_ERROR`, a native request's (plain or staged) `EIO`. Without
+    /// `completion_status` the `SUBMIT` poll reads `EAGAIN`, "busy, nothing happened", for a
+    /// request the service carried out.
+    #[test]
+    fn a_completion_cannot_spoof_a_submit_time_status() {
+        use clean_slate_native_abi::status::{Status, STATUS_EAGAIN, STATUS_EIO};
+        let mut queue = ObjectRequestQueue::new();
+        let client = HolderId(3);
+        let mut spoofed: std::vec::Vec<u64> = Status::ALL.iter().map(|s| s.raw()).collect();
+        // `OBJECT_STATUS_PENDING` too: a raw poll would read it as "still pending".
+        spoofed.extend([
+            STATUS_EAGAIN,
+            SYSCALL_EACCES,
+            SYSCALL_EINVAL,
+            SYSCALL_ENOSPC,
+            OBJECT_STATUS_PENDING,
+            u64::MAX,
+        ]);
+        for status in spoofed {
+            let id = queue.submit(client, OBJECT_OP_READ, 7, 0, &[]).unwrap();
+            queue.service_next().unwrap();
+            queue.service_complete(id, status, &[]).unwrap();
+            assert_eq!(
+                queue.poll(client, id, &mut []),
+                Err(SyscallQueueError::CompletionStatus(
+                    OBJECT_STATUS_STORE_ERROR
+                )),
+                "SUBMIT {status:#x}"
+            );
+            let id = queue
+                .submit_native_at(client, OBJECT_OP_WRITE_AT, 7, 0, 0, b"x")
+                .unwrap();
+            queue.service_next().unwrap();
+            queue.service_complete(id, status, &[]).unwrap();
+            assert_eq!(
+                queue.poll(client, id, &mut []),
+                Err(SyscallQueueError::CompletionStatus(STATUS_EIO)),
+                "SUBMIT_AT {status:#x}"
+            );
+            let id = queue
+                .submit_staged(client, OBJECT_OP_READ_AT, 7, 0, 0, 16, buffer_id(9), 0)
+                .unwrap();
+            queue.service_next_staged().unwrap();
+            queue.service_complete_staged(id, status, 0).unwrap();
+            assert_eq!(
+                queue.poll(client, id, &mut []),
+                Err(SyscallQueueError::CompletionStatus(STATUS_EIO)),
+                "staged {status:#x}"
+            );
+        }
+        // The store's own statuses are untouched.
+        assert_eq!(
+            completion_status(OBJECT_STATUS_NOT_FOUND),
+            OBJECT_STATUS_NOT_FOUND
+        );
+        assert_eq!(completion_status(0), 0);
     }
 
     #[test]
@@ -3706,21 +6250,237 @@ mod tests {
         assert!(queue.slots.iter().all(|slot| slot.state == SlotState::Free));
     }
 
+    /// #665: a client looping one submit prints its line once; the repeats are counted and the
+    /// count is printed before the next submit line printed, or at the client's exit. A line
+    /// that differs from the one before it (another holder, object, op or outcome) is always
+    /// printed, so an earlier line repeated after another one is printed again (as the M6.8
+    /// lane expects of `holder=3 object=7 op=read`). Without the fold the first assertion sees
+    /// 64 lines.
     #[test]
-    fn queue_full_returns_enospc_status() {
-        let mut queue = ObjectRequestQueue::new();
-        let client = HolderId(7);
-        for _ in 0..OBJECT_REQUEST_SLOTS {
-            queue.submit(client, OBJECT_OP_READ, 1, 0, &[]).unwrap();
+    fn a_looping_clients_submit_lines_are_folded_and_counted() {
+        crate::diagnostics::log::capture_test_log();
+        let denied = CapabilityError::MissingRight;
+        for _ in 0..64 {
+            log_submit_deny(HolderId(5), 7, OBJECT_OP_WRITE_AT, denied);
         }
         assert_eq!(
-            queue.submit(client, OBJECT_OP_READ, 1, 0, &[]),
+            crate::diagnostics::log::take_test_log(),
+            "[CAP ] deny holder=5 object=7 op=write-at reason=missing-right\n",
+            "one line for 64 refused submits"
+        );
+        let allowed = |holder| log_allowed(HolderId(holder), 7, OBJECT_OP_WRITE_AT, Lines::Folded);
+        for _ in 0..3 {
+            allowed(5);
+        }
+        log_allowed(HolderId(6), 7, OBJECT_OP_READ_AT, Lines::Folded);
+        allowed(5);
+        assert_eq!(
+            crate::diagnostics::log::take_test_log(),
+            "[CAP ] object repeated x63 holder=5\n\
+             [CAP ] object allowed holder=5 object=7 op=write-at\n\
+             [CAP ] object repeated x2 holder=5\n\
+             [CAP ] object allowed holder=6 object=7 op=read-at\n\
+             [CAP ] object allowed holder=5 object=7 op=write-at\n",
+            "the counts first, and every line unlike the one before it"
+        );
+        // The outcome is part of the line: an allowed submit after a refused one prints.
+        log_submit_deny(HolderId(5), 7, OBJECT_OP_WRITE_AT, denied);
+        allowed(5);
+        allowed(5);
+        assert_eq!(crate::diagnostics::log::take_test_log().lines().count(), 2);
+        // Another holder's exit leaves the count; the looping holder's prints it.
+        reclaim_object_requests_for_holder(HolderId(6));
+        assert_eq!(crate::diagnostics::log::take_test_log(), "");
+        reclaim_object_requests_for_holder(HolderId(5));
+        assert_eq!(
+            crate::diagnostics::log::take_test_log(),
+            "[CAP ] object repeated x1 holder=5\n"
+        );
+        // After the exit the same line is the first again.
+        allowed(5);
+        assert_eq!(crate::diagnostics::log::take_test_log().lines().count(), 1);
+        // The count's line fits a console message at its largest.
+        let mut lines = SubmitLines::new();
+        let line = SubmitLine {
+            holder: HolderId(u64::MAX),
+            object_id: 7,
+            op: OBJECT_OP_READ,
+            denied: None,
+        };
+        assert!(lines.print(line));
+        lines.report_at = u32::MAX;
+        lines.folded = u32::MAX - 1;
+        assert!(!lines.print(line));
+        let count = crate::diagnostics::log::take_test_log();
+        assert_eq!(
+            count,
+            format!("[CAP ] object repeated x{} holder={}\n", u32::MAX, u64::MAX)
+        );
+        assert!(count.len() <= 64, "{count:?}");
+    }
+
+    /// #665 review S1: a pick's and a hand-over's capability checks (`Lines::Every`) print
+    /// every time, folded or not around them, and any other `[CAP ]` line (here a deny that
+    /// is not a submit's, a grant, and the flush a revoke or a delegation makes) prints a
+    /// pending repeat count before itself and ends the fold. So an app repeating a hand-over
+    /// that passes the capability check and then fails shows every allowed line, and a client
+    /// looping one allowed submit across a revoke and a re-grant of the same object shows its
+    /// repeats before the revoke and its access after the re-grant, in that order.
+    #[test]
+    fn other_cap_lines_print_the_count_first_and_pick_lines_are_never_folded() {
+        crate::diagnostics::log::capture_test_log();
+        let allowed = "[CAP ] object allowed holder=5 object=7 op=write-at\n";
+        let denied = "[CAP ] deny holder=5 object=7 op=write-at reason=missing-right\n";
+        for _ in 0..3 {
+            log_allowed(HolderId(5), 7, OBJECT_OP_WRITE_AT, Lines::Every);
+            log_deny(
+                HolderId(5),
+                7,
+                OBJECT_OP_WRITE_AT,
+                CapabilityError::MissingRight,
+            );
+        }
+        assert_eq!(
+            crate::diagnostics::log::take_test_log(),
+            [allowed, denied, allowed, denied, allowed, denied].concat(),
+            "a repeated hand-over: every allowed line and every deny"
+        );
+
+        let submit = || log_allowed(HolderId(5), 7, OBJECT_OP_WRITE_AT, Lines::Folded);
+        for _ in 0..3 {
+            submit();
+        }
+        // The revoke's line (revocation.rs flushes before it).
+        flush_submit_lines();
+        submit();
+        log_grant(HolderId(5), 7, Rights::WRITE);
+        submit();
+        submit();
+        log_allowed(HolderId(5), 7, OBJECT_OP_WRITE_AT, Lines::Every);
+        submit();
+        assert_eq!(
+            crate::diagnostics::log::take_test_log(),
+            [
+                allowed,
+                "[CAP ] object repeated x2 holder=5\n",
+                allowed,
+                "[CAP ] object grant holder=5 object=7 rights=write\n",
+                allowed,
+                "[CAP ] object repeated x1 holder=5\n",
+                allowed,
+                allowed,
+            ]
+            .concat(),
+            "the count before the revoke; an access after it and after the grant each printed"
+        );
+    }
+
+    /// #665 review S1: every `[CAP ]` line of the object capability's family other than a
+    /// submit's own (the object, delegation, revocation and picker lines) flushes the submit
+    /// lines' count first. Read from the source, so a new line without the flush fails here.
+    #[test]
+    fn every_other_object_cap_line_flushes_the_submit_lines_first() {
+        let sources = [
+            ("object.rs", include_str!("object.rs")),
+            ("object_v2.rs", include_str!("object_v2.rs")),
+            ("bootstrap_grant.rs", include_str!("bootstrap_grant.rs")),
+            ("delegation.rs", include_str!("delegation.rs")),
+            ("revocation.rs", include_str!("revocation.rs")),
+            ("file_picker.rs", include_str!("../service/file_picker.rs")),
+        ];
+        let mut checked = 0;
+        for (name, source) in sources {
+            let code = source.split("\nmod tests {").next().unwrap();
+            let lines: std::vec::Vec<&str> = code.lines().collect();
+            for (at, line) in lines.iter().enumerate() {
+                let trimmed = line.trim_start();
+                if trimmed.starts_with("//") || !line.contains("\"[CAP ] ") {
+                    continue;
+                }
+                // The submit lines themselves, the deny line's writer behind `log_deny`, and the
+                // test-hook count of busy refusals (#665), which leaves the fold alone.
+                if line.contains("object allowed")
+                    || line.contains("object repeated")
+                    || line.contains("[CAP ] deny holder")
+                    || line.contains("[CAP ] object busy")
+                {
+                    continue;
+                }
+                // The call that prints it (on this line or one of the two before), and the
+                // statement right before that call: the flush, in the same block, so a flush
+                // in another branch cannot stand for it.
+                let call = (at.saturating_sub(2)..=at)
+                    .rev()
+                    .find(|&index| lines[index].contains("kernel_log_fmt("))
+                    .unwrap_or_else(|| panic!("{name}:{}: no kernel_log_fmt call", at + 1));
+                let previous = lines[..call]
+                    .iter()
+                    .rev()
+                    .find(|line| !line.trim().is_empty())
+                    .map_or("", |line| line.trim());
+                assert!(
+                    previous.ends_with("flush_submit_lines();"),
+                    "{name}:{}: {line}",
+                    at + 1
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked >= 12, "{checked}");
+    }
+
+    /// #665 review N6: a flood of one submit line is said while it goes on, at 64 repeats and
+    /// then at each doubling of the threshold, counting afresh, and the rest when it ends.
+    #[test]
+    fn a_long_flood_is_reported_while_it_goes_on() {
+        crate::diagnostics::log::capture_test_log();
+        for _ in 0..201 {
+            log_submit_deny(
+                HolderId(5),
+                7,
+                OBJECT_OP_WRITE_AT,
+                CapabilityError::MissingRight,
+            );
+        }
+        flush_submit_lines();
+        assert_eq!(
+            crate::diagnostics::log::take_test_log(),
+            "[CAP ] deny holder=5 object=7 op=write-at reason=missing-right\n\
+             [CAP ] object repeated x64 holder=5\n\
+             [CAP ] object repeated x128 holder=5\n\
+             [CAP ] object repeated x8 holder=5\n"
+        );
+        let mut lines = SubmitLines::new();
+        for _ in 0..40 {
+            lines.report_at = lines
+                .report_at
+                .saturating_mul(2)
+                .min(SUBMIT_REPEATS_MAX_REPORT);
+        }
+        assert_eq!(lines.report_at, SUBMIT_REPEATS_MAX_REPORT);
+    }
+
+    #[test]
+    fn queue_full_returns_eagain_status() {
+        let mut queue = ObjectRequestQueue::new();
+        // #649: every client's slot and the package loader's.
+        for client in 0..OBJECT_CLIENT_SLOTS_TOTAL as u64 {
+            queue
+                .submit(HolderId(7 + client), OBJECT_OP_READ, 1, 0, &[])
+                .unwrap();
+        }
+        queue
+            .submit_kernel_load_at(HolderId(7), OBJECT_OP_READ_AT, 1, 0, 0, &[0; 8])
+            .unwrap();
+        assert_eq!(
+            queue.submit(HolderId(70), OBJECT_OP_READ, 1, 0, &[]),
             Err(SyscallQueueError::QueueFull)
         );
         assert_eq!(
-            SyscallQueueError::QueueFull.syscall_status(),
-            SYSCALL_ENOSPC
+            queue.submit_kernel_load_at(HolderId(70), OBJECT_OP_READ_AT, 1, 0, 0, &[0; 8]),
+            Err(SyscallQueueError::QueueFull)
         );
+        assert_eq!(SyscallQueueError::QueueFull.syscall_status(), STATUS_EAGAIN);
     }
 
     #[test]
@@ -3800,15 +6560,25 @@ mod tests {
     #[test]
     fn poll_frees_slot_on_error_completion_and_allows_resubmit() {
         let mut queue = ObjectRequestQueue::new();
-        let client = HolderId(30);
         let error_statuses = [
             OBJECT_STATUS_NOT_FOUND,
             OBJECT_STATUS_STORE_ERROR,
             OBJECT_STATUS_TOO_LARGE,
         ];
+        // #649: one request per client, then (#665) the audit service's slot, and the last
+        // slot the package loader's.
+        let client = |index: usize| HolderId(30 + index as u64);
+        queue.set_audit_service(client(OBJECT_CLIENT_SLOTS_TOTAL));
+        let submit = |queue: &mut ObjectRequestQueue, index: usize, object_id: u64| {
+            if index <= OBJECT_CLIENT_SLOTS_TOTAL {
+                queue.submit(client(index), OBJECT_OP_READ, object_id, 0, &[])
+            } else {
+                queue.submit_kernel_load_at(client(index), OBJECT_OP_READ_AT, object_id, 0, 0, &[])
+            }
+        };
         let mut request_ids = [0u64; OBJECT_REQUEST_SLOTS];
         for index in 0..OBJECT_REQUEST_SLOTS {
-            request_ids[index] = queue.submit(client, OBJECT_OP_READ, 1, 0, &[]).unwrap();
+            request_ids[index] = submit(&mut queue, index, 1).unwrap();
             let status = error_statuses[index % error_statuses.len()];
             assert_eq!(
                 complete_next_with_status(&mut queue, status),
@@ -3816,19 +6586,21 @@ mod tests {
             );
         }
         assert_eq!(
-            queue.submit(client, OBJECT_OP_READ, 1, 0, &[]),
+            queue.submit(HolderId(70), OBJECT_OP_READ, 1, 0, &[]),
             Err(SyscallQueueError::QueueFull)
         );
         let mut out = [0u8; 8];
         for (index, request_id) in request_ids.iter().enumerate() {
             let status = error_statuses[index % error_statuses.len()];
-            assert_eq!(
-                queue.poll(client, *request_id, &mut out),
-                Err(SyscallQueueError::CompletionStatus(status))
-            );
+            let polled = if index <= OBJECT_CLIENT_SLOTS_TOTAL {
+                queue.poll(client(index), *request_id, &mut out)
+            } else {
+                queue.poll_kernel_load(client(index), *request_id, &mut out)
+            };
+            assert_eq!(polled, Err(SyscallQueueError::CompletionStatus(status)));
         }
-        for _ in 0..OBJECT_REQUEST_SLOTS {
-            queue.submit(client, OBJECT_OP_READ, 2, 0, &[]).unwrap();
+        for index in 0..OBJECT_REQUEST_SLOTS {
+            submit(&mut queue, index, 2).unwrap();
         }
     }
 
@@ -3853,18 +6625,28 @@ mod tests {
     fn holder_exit_reclaims_pending_in_service_and_done_slots() {
         let mut queue = ObjectRequestQueue::new();
         let client = HolderId(20);
-        for _ in 0..OBJECT_REQUEST_SLOTS {
-            queue.submit(client, OBJECT_OP_READ, 1, 0, &[]).unwrap();
-        }
+        // #649: the client's own request, and package loads for it in the other slots. #665:
+        // the holder is the audit service, so its own request is in the slot kept for it and
+        // the loader may take every other one.
+        queue.set_audit_service(client);
+        let fill = |queue: &mut ObjectRequestQueue, object_id: u64| {
+            queue
+                .submit(client, OBJECT_OP_READ, object_id, 0, &[])
+                .unwrap();
+            for _ in 1..OBJECT_REQUEST_SLOTS {
+                queue
+                    .submit_kernel_load_at(client, OBJECT_OP_READ_AT, object_id, 0, 0, &[0; 8])
+                    .unwrap();
+            }
+        };
+        fill(&mut queue, 1);
         queue.service_next().expect("pending request");
         let second = queue.service_next().expect("second pending");
         queue
             .service_complete(second.request_id, 0, b"done")
             .unwrap();
         assert_eq!(queue.reclaim_for_holder(client), OBJECT_REQUEST_SLOTS);
-        for _ in 0..OBJECT_REQUEST_SLOTS {
-            queue.submit(client, OBJECT_OP_READ, 2, 0, &[]).unwrap();
-        }
+        fill(&mut queue, 2);
     }
 
     /// #446 review M2: a request of the kernel's package loader is not the caller's to poll.
@@ -3957,6 +6739,383 @@ mod tests {
         assert_eq!(queue.requeue_in_service(), 1);
         let second = queue.service_next().expect("requeued dequeue");
         assert_eq!(first.request_id, second.request_id);
+    }
+
+    /// #649: a client that submits as much as it can and never polls holds its one slot, and
+    /// another client's request is still queued, served and polled; so are the package
+    /// loader's. With every client's slot held by a different client, the loader still has
+    /// its own.
+    #[test]
+    fn one_client_holding_its_slots_cannot_stop_another_or_the_package_loader() {
+        let mut queue = ObjectRequestQueue::new();
+        let (hog, other, caller) = (HolderId(50), HolderId(51), HolderId(52));
+        let held = queue.submit(hog, OBJECT_OP_READ, 1, 0, &[]).unwrap();
+        for _ in 1..OBJECT_REQUEST_SLOTS {
+            assert_eq!(
+                queue.submit(hog, OBJECT_OP_READ, 1, 0, &[]),
+                Err(SyscallQueueError::QueueFull)
+            );
+        }
+        // Its one request is served; it never polls it.
+        assert_eq!(queue.service_next().unwrap().request_id, held);
+        queue.service_complete(held, 0, b"hog").unwrap();
+
+        let served = queue.submit(other, OBJECT_OP_READ, 2, 0, &[]).unwrap();
+        let load = queue
+            .submit_kernel_load_at(caller, OBJECT_OP_READ_AT, 3, 0, 0, &[0; 4])
+            .unwrap();
+        for id in [served, load] {
+            assert_eq!(queue.service_next().unwrap().request_id, id);
+            queue.service_complete(id, 0, b"ok").unwrap();
+        }
+        let mut out = [0u8; 8];
+        assert_eq!(queue.poll(other, served, &mut out), Ok(2));
+        assert_eq!(queue.poll_kernel_load(caller, load, &mut out), Ok(2));
+
+        // Every client's slot held, each by another client: a further client is refused, the
+        // loader is not, and (#665) nor is the audit service, each in the slot kept for it.
+        let audit_service = HolderId(59);
+        queue.set_audit_service(audit_service);
+        for client in 1..OBJECT_CLIENT_SLOTS_TOTAL as u64 {
+            queue
+                .submit(HolderId(60 + client), OBJECT_OP_READ, 4, 0, &[])
+                .unwrap();
+        }
+        assert_eq!(
+            queue.submit(other, OBJECT_OP_READ, 2, 0, &[]),
+            Err(SyscallQueueError::QueueFull)
+        );
+        let load = queue
+            .submit_kernel_load_at(caller, OBJECT_OP_READ_AT, 3, 0, 0, &[0; 4])
+            .unwrap();
+        let persisted = queue
+            .submit_native_at(audit_service, OBJECT_OP_WRITE_AT, 5, 0, 0, b"r")
+            .unwrap();
+        assert!(queue.slots.iter().all(|slot| slot.state != SlotState::Free));
+        // The hog's completion was never lost.
+        assert_eq!(queue.poll(hog, held, &mut out), Ok(3));
+        assert_eq!(&out[..3], b"hog");
+        queue.cancel_kernel_load(caller, load);
+        queue.reclaim_for_holder(audit_service);
+        assert!(!queue.slots.iter().any(|slot| slot.request_id == persisted));
+    }
+
+    /// #665 (the owner's decision of 2026-12-07): clients that submit and never poll cannot
+    /// stall the audit log's persistence. Three native clients try: two take the clients' two
+    /// slots and the third is refused (`EAGAIN` at submit); the audit service's submit is
+    /// admitted into the slot kept for it, and the package loader's into its own; then the
+    /// queue is full and a fourth client is refused too. A client never takes the audit
+    /// service's or the loader's slot, the audit service never takes the loader's or a
+    /// client's, and the loader never takes the audit service's. Without the audit
+    /// reservation the audit service's submit is refused here like the third client's.
+    #[test]
+    fn clients_that_never_poll_cannot_stall_the_audit_service_or_the_loader() {
+        let mut queue = ObjectRequestQueue::new();
+        let audit_service = HolderId(70);
+        queue.set_audit_service(audit_service);
+        let clients = [HolderId(71), HolderId(72), HolderId(73), HolderId(74)];
+        for client in &clients[..2] {
+            queue.submit(*client, OBJECT_OP_READ, 1, 0, &[]).unwrap();
+        }
+        assert_eq!(
+            queue.submit(clients[2], OBJECT_OP_READ, 1, 0, &[]),
+            Err(SyscallQueueError::QueueFull)
+        );
+        assert_eq!(queue.busy_count(Busy::Clients), 1);
+        assert_eq!(SyscallQueueError::QueueFull.syscall_status(), STATUS_EAGAIN);
+        // The audit service: its own slot, once (its one request outstanding).
+        let persisted = queue
+            .submit_native_at(audit_service, OBJECT_OP_WRITE_AT, 7, 0, 0, b"record")
+            .unwrap();
+        assert_eq!(
+            queue.submit_native_at(audit_service, OBJECT_OP_COMMIT, 7, 0, 0, &[]),
+            Err(SyscallQueueError::QueueFull)
+        );
+        assert_eq!(queue.busy_count(Busy::Client), 1);
+        // The loader: its own slot.
+        let load = queue
+            .submit_kernel_load_at(HolderId(75), OBJECT_OP_READ_AT, 3, 0, 0, &[0; 4])
+            .unwrap();
+        assert!(queue.slots.iter().all(|slot| slot.state != SlotState::Free));
+        assert_eq!(
+            queue.submit(clients[3], OBJECT_OP_READ, 1, 0, &[]),
+            Err(SyscallQueueError::QueueFull)
+        );
+        // The audit service's request is served and polled while the clients still hold theirs.
+        while let Some(request) = queue.service_next() {
+            queue.service_complete(request.request_id, 0, &[]).unwrap();
+        }
+        let mut out = [0u8; 8];
+        assert_eq!(queue.poll(audit_service, persisted, &mut out), Ok(0));
+        // Its slot, now free, is still not a client's.
+        assert_eq!(
+            queue.submit(clients[2], OBJECT_OP_READ, 1, 0, &[]),
+            Err(SyscallQueueError::QueueFull)
+        );
+        // Nor the loader's: with the loader's request withdrawn, two slots are free, and a
+        // client still may not take either.
+        queue.cancel_kernel_load(HolderId(75), load);
+        assert_eq!(
+            queue.submit(clients[2], OBJECT_OP_READ, 1, 0, &[]),
+            Err(SyscallQueueError::QueueFull)
+        );
+        // A client's slot freed: the next client gets it.
+        queue.reclaim_for_holder(clients[0]);
+        queue.submit(clients[2], OBJECT_OP_READ, 1, 0, &[]).unwrap();
+    }
+
+    /// #665: the loader and the audit service each keep their slot from each other. With a
+    /// load withdrawn but still in service (it holds its slot until the service completes it)
+    /// and the clients' two slots held, the one free slot is the audit service's: a new load
+    /// waits, the audit service's request is admitted. With the audit service holding its
+    /// slot, a load takes any other free one, as many as there are.
+    #[test]
+    fn the_loader_and_the_audit_service_keep_their_slots_from_each_other() {
+        let mut queue = ObjectRequestQueue::new();
+        let audit_service = HolderId(80);
+        queue.set_audit_service(audit_service);
+        let caller = HolderId(81);
+        let abandoned = queue
+            .submit_kernel_load_at(caller, OBJECT_OP_READ_AT, 3, 0, 0, &[0; 4])
+            .unwrap();
+        assert_eq!(queue.service_next().unwrap().request_id, abandoned);
+        queue.cancel_kernel_load(caller, abandoned);
+        for client in [HolderId(82), HolderId(83)] {
+            queue.submit(client, OBJECT_OP_READ, 1, 0, &[]).unwrap();
+        }
+        assert_eq!(
+            queue.submit_kernel_load_at(caller, OBJECT_OP_READ_AT, 3, 0, 0, &[0; 4]),
+            Err(SyscallQueueError::QueueFull)
+        );
+        assert_eq!(queue.busy_count(Busy::Reserved), 1);
+        queue
+            .submit_native_at(audit_service, OBJECT_OP_COMMIT, 7, 0, 0, &[])
+            .unwrap();
+        assert!(queue.slots.iter().all(|slot| slot.state != SlotState::Free));
+
+        // The audit service holding its slot and no client: the loader takes all the rest.
+        let mut queue = ObjectRequestQueue::new();
+        queue.set_audit_service(audit_service);
+        queue
+            .submit_native_at(audit_service, OBJECT_OP_COMMIT, 7, 0, 0, &[])
+            .unwrap();
+        for _ in 1..OBJECT_REQUEST_SLOTS {
+            queue
+                .submit_kernel_load_at(caller, OBJECT_OP_READ_AT, 3, 0, 0, &[0; 4])
+                .unwrap();
+        }
+        // And with the loader holding one and no audit request, a client cannot take the
+        // audit service's: the clients' two, then nothing.
+        let mut queue = ObjectRequestQueue::new();
+        queue.set_audit_service(audit_service);
+        queue
+            .submit_kernel_load_at(caller, OBJECT_OP_READ_AT, 3, 0, 0, &[0; 4])
+            .unwrap();
+        for client in [HolderId(82), HolderId(83)] {
+            queue.submit(client, OBJECT_OP_READ, 1, 0, &[]).unwrap();
+        }
+        assert_eq!(
+            queue.submit(HolderId(84), OBJECT_OP_READ, 1, 0, &[]),
+            Err(SyscallQueueError::QueueFull)
+        );
+        assert_eq!(
+            queue
+                .slots
+                .iter()
+                .filter(|s| s.state == SlotState::Free)
+                .count(),
+            1
+        );
+    }
+
+    /// #665: the audit service is who the kernel granted the audit store to, nothing else.
+    /// Before the grant, and after that process exits, its requests are a client's. A second
+    /// grant (the manifest refuses one: `Grant::AuditStore` is exclusive) would replace the
+    /// first holder, never add a second slot: the first is then an ordinary client. The slot
+    /// a request was admitted to keeps its class until it is freed.
+    #[test]
+    fn the_audit_slot_is_the_audit_store_holders_alone() {
+        let mut queue = ObjectRequestQueue::new();
+        let (audit_service, app, successor) = (HolderId(90), HolderId(91), HolderId(92));
+        let client_holds = |queue: &ObjectRequestQueue, holder: HolderId| {
+            queue
+                .slots
+                .iter()
+                .any(|slot| slot.client == holder && slot.state != SlotState::Free && !slot.audit)
+        };
+        // Not named yet: a client.
+        queue
+            .submit(audit_service, OBJECT_OP_READ, 1, 0, &[])
+            .unwrap();
+        assert!(client_holds(&queue, audit_service));
+        queue.reclaim_for_holder(audit_service);
+        queue.set_audit_service(audit_service);
+        queue
+            .submit(audit_service, OBJECT_OP_READ, 1, 0, &[])
+            .unwrap();
+        assert!(!client_holds(&queue, audit_service), "in the kept slot");
+        // Another process is a client whatever it submits through.
+        queue
+            .submit(app, OBJECT_OP_READ, 0x004F_0001, 0, &[])
+            .unwrap();
+        assert!(client_holds(&queue, app));
+        // A second holder replaces the first: one kept slot, the first a client from now on.
+        queue.set_audit_service(successor);
+        assert_eq!(
+            queue.submit(successor, OBJECT_OP_READ, 1, 0, &[]),
+            Err(SyscallQueueError::QueueFull),
+            "the kept slot is held: one slot, not one per holder"
+        );
+        queue.reclaim_for_holder(audit_service);
+        queue.submit(successor, OBJECT_OP_READ, 1, 0, &[]).unwrap();
+        assert!(!client_holds(&queue, successor));
+        // Its exit forgets it.
+        queue.forget_audit_service(app);
+        assert_eq!(queue.audit_service, Some(successor));
+        queue.forget_audit_service(successor);
+        assert_eq!(queue.audit_service, None);
+    }
+
+    /// #649: the package loader's own submit (`apps_read_submit`) takes the slot no client's
+    /// request may: with every client's slot held, a load is still queued, and a client is not.
+    #[cfg(clean_slate_native_spawn)]
+    #[test]
+    fn the_package_loaders_submit_takes_the_slot_kept_for_it() {
+        for client in 0..OBJECT_CLIENT_SLOTS_TOTAL as u64 {
+            queue_mut()
+                .submit(HolderId(80 + client), OBJECT_OP_READ, 1, 0, &[])
+                .unwrap();
+        }
+        assert_eq!(
+            queue_mut().submit(HolderId(90), OBJECT_OP_READ, 1, 0, &[]),
+            Err(SyscallQueueError::QueueFull)
+        );
+        let caller = HolderId(91);
+        let load = apps_read_submit(caller, OBJECT_OP_LIST, 0, 0, &[]).unwrap();
+        assert!(queue_mut()
+            .slots
+            .iter()
+            .any(|slot| slot.request_id == load && slot.kernel_load && slot.client == caller));
+        cancel_kernel_load(caller, load);
+        for client in 0..OBJECT_CLIENT_SLOTS_TOTAL as u64 {
+            reclaim_object_requests_for_holder(HolderId(80 + client));
+        }
+    }
+
+    /// #649: a client's count is its slots: a refusal at the cap takes nothing and loses no
+    /// completion; whatever frees its slot (a poll of a completion or of a failure, a staged
+    /// or v1 request, its reclaim at exit) gives the place back, and a restarted client under
+    /// the same pid starts with none; a service exit's requeue keeps the request, still the
+    /// client's; package loads for it count against nothing.
+    #[test]
+    fn a_clients_count_is_its_slots_on_every_path() {
+        let mut queue = ObjectRequestQueue::new();
+        let client = HolderId(53);
+        let refused = |queue: &mut ObjectRequestQueue| {
+            let before: std::vec::Vec<_> = queue
+                .slots
+                .iter()
+                .map(|slot| (slot.state, slot.request_id, slot.buffer))
+                .collect();
+            assert_eq!(
+                queue.submit(client, OBJECT_OP_READ, 9, 0, &[]),
+                Err(SyscallQueueError::QueueFull)
+            );
+            assert_eq!(
+                queue.submit_staged(client, OBJECT_OP_READ_AT, 9, 0, 0, 16, buffer_id(5), 0),
+                Err(SyscallQueueError::QueueFull)
+            );
+            let after: std::vec::Vec<_> = queue
+                .slots
+                .iter()
+                .map(|slot| (slot.state, slot.request_id, slot.buffer))
+                .collect();
+            assert_eq!(before, after, "a refusal takes no slot and holds no buffer");
+        };
+        let mut out = [0u8; 8];
+
+        // A completion, then its poll.
+        let id = queue.submit(client, OBJECT_OP_READ, 1, 0, &[]).unwrap();
+        refused(&mut queue);
+        queue.service_next().unwrap();
+        refused(&mut queue);
+        queue.service_complete(id, 0, b"kept").unwrap();
+        refused(&mut queue);
+        assert_eq!(queue.poll(client, id, &mut out), Ok(4));
+        assert_eq!(&out[..4], b"kept");
+
+        // A poll with a buffer too small still takes the completion: the slot is free, and the
+        // request is gone.
+        let id = queue.submit(client, OBJECT_OP_READ, 1, 0, &[]).unwrap();
+        queue.service_next().unwrap();
+        queue.service_complete(id, 0, b"kept").unwrap();
+        assert_eq!(
+            queue.poll(client, id, &mut out[..2]),
+            Err(SyscallQueueError::BufferTooSmall)
+        );
+        assert_eq!(
+            queue.poll(client, id, &mut out),
+            Err(SyscallQueueError::InvalidRequest)
+        );
+
+        // A failure, then its poll.
+        let id = queue.submit(client, OBJECT_OP_READ, 1, 0, &[]).unwrap();
+        complete_next_with_status(&mut queue, OBJECT_STATUS_NOT_FOUND);
+        refused(&mut queue);
+        assert_eq!(
+            queue.poll(client, id, &mut out),
+            Err(SyscallQueueError::CompletionStatus(OBJECT_STATUS_NOT_FOUND))
+        );
+
+        // A staged request: its completion gives the buffer back, its poll the slot.
+        let id = queue
+            .submit_staged(client, OBJECT_OP_READ_AT, 1, 0, 0, 16, buffer_id(2), 0)
+            .unwrap();
+        queue.service_next_staged().unwrap();
+        assert_eq!(
+            queue.service_complete_staged(id, 0, 16),
+            Ok(Some(buffer_id(2)))
+        );
+        refused(&mut queue);
+        assert_eq!(queue.poll(client, id, &mut []), Ok(16));
+
+        // The service exits with it in service: requeued, still the client's.
+        let id = queue.submit(client, OBJECT_OP_READ, 1, 0, &[]).unwrap();
+        queue.service_next().unwrap();
+        assert_eq!(queue.requeue_in_service(), 1);
+        refused(&mut queue);
+        assert_eq!(queue.service_next().unwrap().request_id, id);
+        queue.service_complete(id, 0, &[]).unwrap();
+        assert_eq!(queue.poll(client, id, &mut out), Ok(0));
+
+        // Package loads for the client, withdrawn or not, leave its own slot.
+        let load = queue
+            .submit_kernel_load_at(client, OBJECT_OP_READ_AT, 1, 0, 0, &[0; 4])
+            .unwrap();
+        let id = queue.submit(client, OBJECT_OP_READ, 1, 0, &[]).unwrap();
+        refused(&mut queue);
+        queue.cancel_kernel_load(client, load);
+        refused(&mut queue);
+
+        // The client exits with its request held; a new process under its pid starts afresh.
+        assert_eq!(queue.reclaim_for_holder(client), 1);
+        assert_eq!(
+            queue.poll(client, id, &mut out),
+            Err(SyscallQueueError::InvalidRequest)
+        );
+        queue
+            .submit_staged(client, OBJECT_OP_WRITE_AT, 1, 0, 0, 16, buffer_id(3), 0)
+            .unwrap();
+        refused(&mut queue);
+        // And again, holding a pin: its exit releases that pin once and frees the slot.
+        let mut released = std::vec::Vec::new();
+        assert_eq!(
+            queue.reclaim_for_holder_releasing(client, |buffer| released.push(buffer)),
+            1
+        );
+        assert_eq!(released, [buffer_id(3)]);
+        assert!(queue.slots.iter().all(|slot| slot.state == SlotState::Free));
+        queue.submit(client, OBJECT_OP_READ, 1, 0, &[]).unwrap();
     }
 
     #[test]
@@ -4162,6 +7321,380 @@ mod tests {
         }
     }
 
+    const COMPOSITOR: HolderId = HolderId(32);
+    const PICK_SERIAL: u64 = 9;
+    const PICK_REQUEST: u64 = 0x633;
+
+    fn live_generation(pid: u64) -> Option<u64> {
+        crate::service::file_picker::caller_generation(HolderId(pid))
+    }
+
+    /// The pick parties on this test thread's kernel state: the picker, the app and the
+    /// compositor are live processes, the picker holds `HOME` with `READ | DIRECTORY`, and
+    /// the compositor has an open session for pick `PICK_SERIAL`. Returns the session id and
+    /// the picker's folder handle.
+    fn open_pick_session() -> (u64, u64) {
+        for pid in [PICKER, APP, COMPOSITOR] {
+            if live_generation(pid.0).is_none() {
+                crate::process::register_test_process(pid.0);
+            }
+        }
+        let home = grant_object_capability(PICKER, HOME, Rights::READ.union(Rights::DIRECTORY))
+            .expect("picker's folder")
+            .encode();
+        let live = |who: HolderId| (who, live_generation(who.0).expect("registered"));
+        let session = crate::service::file_picker::sessions().begin(
+            live(APP),
+            live(PICKER),
+            live(COMPOSITOR),
+            PICK_MODE_OPEN,
+            PICK_SERIAL,
+        );
+        (session, home)
+    }
+
+    /// The compositor process exits and a new instance takes its pid.
+    fn restart_compositor() {
+        let process = unsafe { crate::process::process_registry_mut() }
+            .get_mut(COMPOSITOR.0)
+            .expect("compositor");
+        process.instance_generation =
+            clean_slate_service_lifecycle::InstanceGeneration(process.instance_generation.0 + 1);
+    }
+
+    fn audit_records_from(first: u64) -> std::vec::Vec<AuditEvent> {
+        super::super::audit::with_audit_log(|log| {
+            (first..log.next_sequence())
+                .filter_map(|sequence| log.get(sequence))
+                .collect()
+        })
+    }
+
+    fn next_audit_sequence() -> u64 {
+        super::super::audit::with_audit_log(|log| log.next_sequence())
+    }
+
+    fn refused_by(error: CapabilityError) -> clean_slate_capability::AuditOutcome {
+        clean_slate_capability::AuditOutcome::from_result(Err(error))
+    }
+
+    /// The `Delegate` refusal a refused pick submit writes: the picker as actor and subject,
+    /// the object the submit named.
+    fn assert_pick_refusal(event: &AuditEvent, object: u64) {
+        assert_eq!(event.kind, AuditKind::Delegate);
+        assert_eq!(
+            (event.actor, event.subject, event.resource_id),
+            (PICKER, PICKER, object)
+        );
+        assert_eq!(
+            event.outcome,
+            refused_by(CapabilityError::UnauthorizedHolder)
+        );
+    }
+
+    /// The picker submits `serial`'s pick, claims it, and the storage service serves it with
+    /// `NOTE`: the poll's grant. Returns the claim's status and the grant's.
+    fn pick_and_grant(home: u64, serial: u64) -> (Result<u64, u64>, Option<u64>) {
+        let claim = match claim_pick(PICKER, OBJECT_OP_LOOKUP, HOME, serial, live_generation) {
+            Ok(claim) => claim,
+            Err(status) => return (Err(status), None),
+        };
+        crate::service::file_picker::sessions().attach(claim.session, PICK_REQUEST);
+        let mut ticket = ticket(home, claim.mode);
+        ticket.session = claim.session;
+        (
+            Ok(claim.session),
+            Some(mint_pick(PICKER, PICK_REQUEST, ticket, NOTE)),
+        )
+    }
+
+    /// #633: the stale submits of one session leave one `Delegate` refusal record, whatever
+    /// their number, and a valid pick after them is still granted and recorded, with the stale
+    /// record still in the ring.
+    #[test]
+    fn stale_picks_of_a_session_leave_one_record_and_a_valid_pick_is_still_recorded() {
+        let (session, home) = open_pick_session();
+        let first = next_audit_sequence();
+        for _ in 0..64 {
+            assert_eq!(
+                claim_pick(
+                    PICKER,
+                    OBJECT_OP_LOOKUP,
+                    HOME,
+                    PICK_SERIAL + 1,
+                    live_generation
+                ),
+                Err(SYSCALL_EACCES)
+            );
+        }
+        let records = audit_records_from(first);
+        assert_eq!(records.len(), 1, "one record for 64 stale submits");
+        assert_pick_refusal(&records[0], HOME);
+        // The session's own pick is still taken, and its grant recorded.
+        let (claimed, granted) = pick_and_grant(home, PICK_SERIAL);
+        assert_eq!(claimed, Ok(session));
+        let handle = granted.expect("a grant");
+        assert!(CapabilityHandle::decode(handle).is_ok(), "{handle:#x}");
+        let records = audit_records_from(first);
+        assert_pick_refusal(&records[0], HOME);
+        let grant = records[1..]
+            .iter()
+            .find(|event| event.kind == AuditKind::Delegate)
+            .expect("the grant's record");
+        assert_eq!(
+            (grant.actor, grant.subject, grant.resource_id),
+            (PICKER, APP, NOTE)
+        );
+        assert_eq!(
+            grant.outcome,
+            clean_slate_capability::AuditOutcome::from_result(Ok(()))
+        );
+        assert_eq!(crate::service::file_picker::sessions().open(), None);
+    }
+
+    /// #638: a picker repeating a refused submit prints one deny line per kind in a session,
+    /// and its records are what they were (one for the stale submits, one for the compositor
+    /// gone); the refusals after the session ended are printed once more after the count of
+    /// those folded. Without the `DenyLine` check in `claim_pick` 64 stale lines are printed
+    /// and the first assertion on the log fails.
+    #[test]
+    fn a_looping_pickers_deny_lines_are_folded_and_its_records_unchanged() {
+        open_pick_session();
+        crate::diagnostics::log::capture_test_log();
+        let first = next_audit_sequence();
+        let submit = |serial: u64| {
+            claim_pick(PICKER, OBJECT_OP_LOOKUP, HOME, serial, live_generation)
+                .map(|claim| claim.session)
+        };
+        let deny = |reason: &str| {
+            format!(
+                "[CAP ] deny holder={} object={HOME} op={} reason={reason}\n",
+                PICKER.0,
+                op_name(OBJECT_OP_LOOKUP)
+            )
+        };
+        for _ in 0..64 {
+            assert_eq!(submit(PICK_SERIAL + 1), Err(SYSCALL_EACCES));
+        }
+        assert_eq!(
+            crate::diagnostics::log::take_test_log(),
+            deny("no-authority"),
+            "one line for 64 stale submits"
+        );
+        restart_compositor();
+        for _ in 0..8 {
+            assert_eq!(submit(PICK_SERIAL), Err(SYSCALL_EACCES));
+        }
+        assert_eq!(
+            crate::diagnostics::log::take_test_log(),
+            format!(
+                "[CAP ] pick deny x63 holder={}\n{}{}",
+                PICKER.0,
+                deny("no-authority"),
+                deny("missing-right")
+            ),
+            "the count as the session ends, the compositor gone, then the first refusal with \
+             no session"
+        );
+        let records = audit_records_from(first);
+        assert_eq!(records.len(), 2);
+        assert_pick_refusal(&records[0], HOME);
+        assert_pick_refusal(&records[1], HOME);
+    }
+
+    /// The compositor's port teardown (the W5 `Port` slot), as process exit runs it.
+    fn compositor_teardown() {
+        let generation = live_generation(COMPOSITOR.0).expect("compositor");
+        crate::service::port::on_holder_exit(
+            COMPOSITOR,
+            clean_slate_service_lifecycle::InstanceGeneration(
+                u32::try_from(generation).expect("32-bit generation"),
+            ),
+        );
+    }
+
+    /// #638 (review M1): after the compositor's teardown ended a session that could still take
+    /// a pick, the picker's next submit is refused and recorded as a `Delegate` refusal, once,
+    /// as when the session outlived its compositor; another process's submit in between is
+    /// refused without a record and does not use up that record. Without the marker
+    /// `Sessions::server_exited` leaves, no record is written and the first `len` assertion
+    /// fails.
+    #[test]
+    fn a_pick_after_the_compositors_teardown_is_still_recorded_once() {
+        open_pick_session();
+        compositor_teardown();
+        assert_eq!(crate::service::file_picker::sessions().open(), None);
+        let first = next_audit_sequence();
+        assert_eq!(
+            claim_pick(APP, OBJECT_OP_LOOKUP, HOME, PICK_SERIAL, live_generation).map(|_| ()),
+            Err(SYSCALL_EACCES)
+        );
+        assert_eq!(
+            next_audit_sequence(),
+            first,
+            "a stranger's submit: no record"
+        );
+        for _ in 0..2 {
+            assert_eq!(pick_and_grant(0, PICK_SERIAL), (Err(SYSCALL_EACCES), None));
+        }
+        let records = audit_records_from(first);
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_pick_refusal(&records[0], HOME);
+        assert_eq!(records[0].count.max(1), 1, "recorded once");
+    }
+
+    /// #638 (review 4b): a pick in flight when the compositor's teardown ends its session
+    /// mints nothing when polled, and writes one `Delegate` refusal.
+    #[test]
+    fn a_pick_in_flight_at_the_compositors_teardown_mints_nothing() {
+        let (session, home) = open_pick_session();
+        let claim = claim_pick(PICKER, OBJECT_OP_LOOKUP, HOME, PICK_SERIAL, live_generation)
+            .expect("claimed while the compositor is live");
+        crate::service::file_picker::sessions().attach(claim.session, PICK_REQUEST);
+        compositor_teardown();
+        let mut ticket = ticket(home, claim.mode);
+        ticket.session = session;
+        let first = next_audit_sequence();
+        assert_eq!(
+            mint_pick(PICKER, PICK_REQUEST, ticket, NOTE),
+            SYSCALL_EACCES
+        );
+        let records = audit_records_from(first);
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(records[0].kind, AuditKind::Delegate);
+        assert_eq!(records[0].resource_id, NOTE);
+        assert_eq!(
+            records[0].outcome,
+            refused_by(CapabilityError::UnauthorizedHolder)
+        );
+        let app_holds_note = with_capability_space(|table| {
+            let mut cursor = 0usize;
+            let mut found = false;
+            while let Some((next, _, record)) = crate::capability::list_holder(table, APP, cursor) {
+                found |= record.resource.id == NOTE;
+                cursor = next;
+            }
+            found
+        });
+        assert!(!app_holds_note, "the app holds no capability on the file");
+    }
+
+    /// #638 (review 4c): another holder's refusal between a folding picker's is printed every
+    /// time.
+    #[test]
+    fn another_holders_refusal_is_printed_between_a_folding_pickers() {
+        open_pick_session();
+        crate::diagnostics::log::capture_test_log();
+        let line = |holder: HolderId, reason: &str| {
+            format!(
+                "[CAP ] deny holder={} object={HOME} op={} reason={reason}\n",
+                holder.0,
+                op_name(OBJECT_OP_LOOKUP)
+            )
+        };
+        for round in 0..3 {
+            for _ in 0..4 {
+                let _ = claim_pick(
+                    PICKER,
+                    OBJECT_OP_LOOKUP,
+                    HOME,
+                    PICK_SERIAL + 1,
+                    live_generation,
+                );
+            }
+            let _ = claim_pick(APP, OBJECT_OP_LOOKUP, HOME, PICK_SERIAL, live_generation);
+            let log = crate::diagnostics::log::take_test_log();
+            assert!(
+                log.ends_with(&line(APP, "missing-right")),
+                "round {round}: {log}"
+            );
+        }
+    }
+
+    /// #632: once the compositor instance that began a session has exited, the picker's
+    /// submit, even with the session's own serial, takes no pick: it is refused, audited once,
+    /// and ends the session. A new compositor instance's session takes its pick.
+    #[test]
+    fn a_pick_after_its_compositor_exited_is_refused_and_audited() {
+        open_pick_session();
+        restart_compositor();
+        let first = next_audit_sequence();
+        assert_eq!(pick_and_grant(0, PICK_SERIAL), (Err(SYSCALL_EACCES), None));
+        let records = audit_records_from(first);
+        assert_eq!(records.len(), 1);
+        assert_pick_refusal(&records[0], HOME);
+        assert_eq!(crate::service::file_picker::sessions().open(), None);
+        // No session now: a further submit is refused without a record.
+        let first = next_audit_sequence();
+        assert_eq!(pick_and_grant(0, PICK_SERIAL), (Err(SYSCALL_EACCES), None));
+        assert_eq!(next_audit_sequence(), first);
+        // The new compositor instance begins a session, and it takes its pick.
+        let (session, home) = open_pick_session();
+        let (claimed, granted) = pick_and_grant(home, PICK_SERIAL);
+        assert_eq!(claimed, Ok(session));
+        assert!(CapabilityHandle::decode(granted.expect("a grant")).is_ok());
+    }
+
+    /// #632, #633: a session that has recorded its stale submit and then loses its compositor
+    /// still records the refusal that ends it: two records, the session's most.
+    #[test]
+    fn a_session_with_a_stale_record_still_records_its_compositor_gone() {
+        open_pick_session();
+        let first = next_audit_sequence();
+        for serial in [PICK_SERIAL + 1, PICK_SERIAL + 1] {
+            assert_eq!(
+                claim_pick(PICKER, OBJECT_OP_LOOKUP, HOME, serial, live_generation),
+                Err(SYSCALL_EACCES)
+            );
+        }
+        restart_compositor();
+        for _ in 0..2 {
+            assert_eq!(
+                claim_pick(PICKER, OBJECT_OP_LOOKUP, HOME, PICK_SERIAL, live_generation),
+                Err(SYSCALL_EACCES)
+            );
+        }
+        let records = audit_records_from(first);
+        assert_eq!(
+            records.len(),
+            2,
+            "the stale record and the compositor-gone one"
+        );
+        assert_pick_refusal(&records[0], HOME);
+        assert_pick_refusal(&records[1], HOME);
+        assert_eq!(crate::service::file_picker::sessions().open(), None);
+    }
+
+    /// #632: a pick submitted while the compositor was live, and served after it exited,
+    /// grants nothing: the grant is refused and recorded as a `Delegate` refusal for the app.
+    #[test]
+    fn a_pick_served_after_its_compositor_exited_grants_nothing() {
+        let (session, home) = open_pick_session();
+        let claim = claim_pick(PICKER, OBJECT_OP_LOOKUP, HOME, PICK_SERIAL, live_generation)
+            .expect("claimed while the compositor is live");
+        crate::service::file_picker::sessions().attach(claim.session, PICK_REQUEST);
+        restart_compositor();
+        let mut ticket = ticket(home, claim.mode);
+        ticket.session = session;
+        let first = next_audit_sequence();
+        assert_eq!(
+            mint_pick(PICKER, PICK_REQUEST, ticket, NOTE),
+            SYSCALL_EACCES
+        );
+        let records = audit_records_from(first);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].kind, AuditKind::Delegate);
+        assert_eq!(
+            (records[0].actor, records[0].subject, records[0].resource_id),
+            (PICKER, APP, NOTE)
+        );
+        assert_eq!(
+            records[0].outcome,
+            refused_by(CapabilityError::UnauthorizedHolder)
+        );
+        assert_eq!(crate::service::file_picker::sessions().open(), None);
+    }
+
     /// #458: the requester gets exactly `READ` (open) or `READ | WRITE` (save) on the one file,
     /// as a child of the picker's home capability, never `DIRECTORY` or `DELEGATE`, and only
     /// what the picker's own capability holds.
@@ -4360,8 +7893,346 @@ mod tests {
         assert_eq!(file_handle_directory(&table, &record), None);
     }
 
+    // ---- #459 open-with: the hand-over's grant -------------------------------------------
+
+    const SHELL: HolderId = HolderId(40);
+    const DOCS: HolderId = HolderId(41);
+    const STRANGER: HolderId = HolderId(42);
+
+    fn staged(parent: u64, rights: Rights) -> crate::service::handover::Staged {
+        let mut name = [0u8; clean_slate_native_abi::handover::HANDED_OVER_NAME_MAX];
+        name[..8].copy_from_slice(b"note.txt");
+        crate::service::handover::Staged {
+            requester: SHELL,
+            requester_generation: 1,
+            target: clean_slate_service_fixtures::DOCUMENTS_SERVICE_ID,
+            rights,
+            parent,
+            parent_resource: HOME,
+            file: NOTE,
+            name,
+            name_len: 8,
+        }
+    }
+
+    /// #459: the receiver gets exactly the staged rights on the one file, as a child of the
+    /// requester's home capability: never `DIRECTORY`, `DELEGATE` or `INSPECT`, never more
+    /// than that capability holds, and only for another process.
+    #[test]
+    fn a_hand_over_mints_the_receiver_one_file_with_the_chosen_rights() {
+        let rwd = Rights::READ.union(Rights::WRITE).union(Rights::DIRECTORY);
+        let mut table = CapabilityTable::<32>::new();
+        let home = grant_folder(&mut table, SHELL, HOME, rwd);
+        for rights in [Rights::READ, Rights::READ.union(Rights::WRITE)] {
+            let child = mint_handed_over_in(&mut table, &staged(home, rights), DOCS).unwrap();
+            let record = table.record(child).unwrap();
+            assert_eq!(record.holder, DOCS);
+            assert_eq!(record.resource, ResourceRef::object(NOTE));
+            assert_eq!(record.rights, rights);
+            assert_eq!(
+                record.provenance.parent,
+                Some(CapabilityHandle::decode(home).unwrap())
+            );
+            assert_eq!(file_handle_directory(&table, &record), Some(HOME));
+        }
+        // Rights a hand-over never gives, even when the parent holds them.
+        let all = rwd.union(Rights::DELEGATE).union(Rights::INSPECT);
+        let wide = grant_folder(&mut table, SHELL, HOME, all);
+        for rights in [
+            Rights::WRITE,
+            Rights::empty(),
+            Rights::READ.union(Rights::DIRECTORY),
+            Rights::READ.union(Rights::DELEGATE),
+            Rights::READ.union(Rights::INSPECT),
+        ] {
+            assert_eq!(
+                mint_handed_over_in(&mut table, &staged(wide, rights), DOCS),
+                Err(CapabilityError::InvalidRights),
+                "{rights:?}"
+            );
+        }
+        // A requester holding read only cannot hand out write.
+        let read_only = grant_folder(
+            &mut table,
+            SHELL,
+            HOME,
+            Rights::READ.union(Rights::DIRECTORY),
+        );
+        assert_eq!(
+            mint_handed_over_in(
+                &mut table,
+                &staged(read_only, Rights::READ.union(Rights::WRITE)),
+                DOCS
+            ),
+            Err(CapabilityError::MissingRight)
+        );
+        // Not to the requester itself, nor to the kernel.
+        for receiver in [SHELL, HolderId::KERNEL] {
+            assert_eq!(
+                mint_handed_over_in(&mut table, &staged(home, Rights::READ), receiver),
+                Err(CapabilityError::UnauthorizedHolder)
+            );
+        }
+    }
+
+    /// #459: a receiver whose capability slots are full (its allowance is set only after its
+    /// launch page is written, so the mint counts against the default quota) is minted
+    /// nothing: the mint is refused and the launch fails with it.
+    #[test]
+    fn a_hand_over_to_a_receiver_with_no_free_slot_mints_nothing() {
+        let rwd = Rights::READ.union(Rights::WRITE).union(Rights::DIRECTORY);
+        let mut table = CapabilityTable::<32>::with_holder_quota(2);
+        let home = grant_folder(&mut table, SHELL, HOME, rwd);
+        grant_folder(&mut table, DOCS, HOME, rwd);
+        grant_folder(&mut table, DOCS, directory::DOCUMENTS_DIRECTORY_ID, rwd);
+        let before = table.live_count();
+        assert_eq!(
+            mint_handed_over_in(&mut table, &staged(home, Rights::READ), DOCS),
+            Err(CapabilityError::QuotaExceeded)
+        );
+        assert_eq!(table.live_count(), before);
+    }
+
+    /// #459: the mint goes through the requester's own capability only: another holder's
+    /// handle, a capability on another folder, a names-only one, a revoked one (the requester
+    /// exited) or a folder for a file mint nothing.
+    #[test]
+    fn a_hand_over_is_refused_outside_the_requesters_own_folder_capability() {
+        let rwd = Rights::READ.union(Rights::WRITE).union(Rights::DIRECTORY);
+        let mut table = CapabilityTable::<32>::new();
+        let home = grant_folder(&mut table, SHELL, HOME, rwd);
+        // The stranger's own home capability, named as if it were the shell's.
+        let strangers = grant_folder(&mut table, STRANGER, HOME, rwd);
+        assert!(mint_handed_over_in(&mut table, &staged(strangers, Rights::READ), DOCS).is_err());
+        // A capability on Documents named as home's.
+        let documents = grant_folder(&mut table, SHELL, directory::DOCUMENTS_DIRECTORY_ID, rwd);
+        assert_eq!(
+            mint_handed_over_in(&mut table, &staged(documents, Rights::READ), DOCS),
+            Err(CapabilityError::WrongResource)
+        );
+        // Names only: no `READ`.
+        let names = grant_folder(
+            &mut table,
+            SHELL,
+            HOME,
+            Rights::INSPECT.union(Rights::DIRECTORY),
+        );
+        assert!(mint_handed_over_in(&mut table, &staged(names, Rights::READ), DOCS).is_err());
+        // The folder itself, or an id that is no store file.
+        for file in [HOME, 0x004E_0001, u64::MAX] {
+            let mut bad = staged(home, Rights::READ);
+            bad.file = file;
+            assert_eq!(
+                mint_handed_over_in(&mut table, &bad, DOCS),
+                Err(CapabilityError::WrongResource),
+                "{file:#x}"
+            );
+        }
+        table
+            .revoke(CapabilityHandle::decode(home).unwrap())
+            .unwrap();
+        assert!(mint_handed_over_in(&mut table, &staged(home, Rights::READ), DOCS).is_err());
+    }
+
+    /// #459: the handed-over file reaches its file and nothing else; no other holder can use
+    /// the handle, so an app that was not handed the file cannot obtain it by naming the
+    /// handle or the id; and it ends with the requester's capability.
+    #[test]
+    fn a_handed_over_file_reaches_only_its_file_and_only_for_its_receiver() {
+        let rwd = Rights::READ.union(Rights::WRITE).union(Rights::DIRECTORY);
+        let mut table = CapabilityTable::<32>::new();
+        let home = grant_folder(&mut table, SHELL, HOME, rwd);
+        let child = mint_handed_over_in(
+            &mut table,
+            &staged(home, Rights::READ.union(Rights::WRITE)),
+            DOCS,
+        )
+        .unwrap();
+        let record = table.record(child).unwrap();
+        assert_eq!(object_epoch(record.resource, record.rights, NOTE), Ok(0));
+        for other in [NOTE + 1, NOTE - 1, HOME, directory::DOCUMENTS_DIRECTORY_ID] {
+            assert_eq!(
+                object_epoch(record.resource, record.rights, other),
+                Err(CapabilityError::WrongResource),
+                "{other:#x}"
+            );
+        }
+        // Every folder op needs `DIRECTORY`, which the handle lacks.
+        for op in [
+            OBJECT_OP_LIST,
+            OBJECT_OP_LOOKUP,
+            OBJECT_OP_CREATE_FILE,
+            OBJECT_OP_REMOVE,
+            OBJECT_OP_RENAME,
+            OBJECT_OP_OPEN_FOLDER,
+        ] {
+            let required = object_op_rights(op).unwrap();
+            assert!(!record.rights.contains(required), "op {op}");
+        }
+        assert_eq!(
+            object_op_reach(&table, &record, OBJECT_OP_DELETE, NOTE, 0).map(|_| ()),
+            Err((CapabilityError::MissingRight, OBJECT_NO_DIRECTORY))
+        );
+        // The stranger presenting the receiver's handle.
+        assert_eq!(
+            table.authorize_class(
+                STRANGER,
+                child,
+                ResourceClass::PersistentObject,
+                Rights::READ
+            ),
+            Err(CapabilityError::UnauthorizedHolder)
+        );
+        // Revoking the requester's home capability (the shell exiting) ends its reach: it
+        // names no folder, so every request through it is refused.
+        table
+            .revoke(CapabilityHandle::decode(home).unwrap())
+            .unwrap();
+        assert_eq!(file_handle_directory(&table, &record), None);
+        assert_eq!(
+            object_op_reach(&table, &record, OBJECT_OP_READ_AT, NOTE, 0).map(|_| ()),
+            Err((CapabilityError::WrongResource, OBJECT_NO_DIRECTORY))
+        );
+    }
+
+    /// #459: the kernel reads a done open-with lookup before the poll frees it: the ticket,
+    /// and the record only for a served lookup of a store file, polled by its own client.
+    #[test]
+    fn a_done_hand_over_names_its_file_only_when_served_with_one() {
+        use clean_slate_native_abi::object::FolderEntryKind;
+        let ticket = HandOverTicket {
+            target: clean_slate_service_fixtures::DOCUMENTS_SERVICE_ID,
+            rights: Rights::READ,
+            parent: 0x77,
+            parent_resource: HOME,
+        };
+        let complete = |status: u64, record: Option<FolderRecord>| {
+            let mut queue = ObjectRequestQueue::new();
+            let request = queue
+                .submit_native_at(SHELL, OBJECT_OP_LOOKUP, HOME, 0, 0, b"note.txt")
+                .unwrap();
+            queue.set_hand_over(request, ticket);
+            queue.set_unledgered(request);
+            queue.service_next().unwrap();
+            assert_eq!(queue.done_hand_over(SHELL, request), None, "not done yet");
+            assert_eq!(
+                queue.access_facts(request, NOTE, FileAccess::Read),
+                None,
+                "the storage service records nothing of the lookup"
+            );
+            let bytes = record.map_or([0u8; FOLDER_RECORD_BYTES], |record| record.encode());
+            queue.service_complete(request, status, &bytes).unwrap();
+            assert_eq!(
+                queue.done_hand_over(DOCS, request),
+                None,
+                "only the client's"
+            );
+            assert_eq!(queue.done_pick(SHELL, request), None, "not a pick");
+            queue.done_hand_over(SHELL, request).map(|done| {
+                assert_eq!(done.ticket, ticket);
+                done.file.map(|file| file.id)
+            })
+        };
+        let file = |id| FolderRecord::new(id, 5, 0, FolderEntryKind::File, b"note.txt");
+        assert_eq!(complete(0, Some(file(NOTE))), Some(Some(NOTE)));
+        let folder = FolderRecord::new(NOTE, 5, 0, FolderEntryKind::Folder, b"note.txt");
+        for (status, record) in [
+            (0, Some(folder)),
+            (0, Some(file(0x004E_0001))),
+            (
+                clean_slate_service_fixtures::OBJECT_STATUS_NOT_FOUND,
+                Some(file(NOTE)),
+            ),
+            (0, None),
+        ] {
+            assert_eq!(complete(status, record), Some(None), "{status} {record:?}");
+        }
+    }
+
     /// #458: the kernel reads a done pick before the poll frees it: the ticket, and the file
     /// only for a served request whose record is a store file.
+    /// #649: a save pick polled with an output buffer too small is consumed with no grant:
+    /// nothing is minted for the requester, the session is released so the picker may submit
+    /// again, and the create the storage service served is recorded as the picker's.
+    #[test]
+    fn a_pick_polled_with_too_small_a_buffer_mints_nothing_and_releases_its_session() {
+        use clean_slate_native_abi::object::FolderEntryKind;
+        for pid in [PICKER, APP, COMPOSITOR] {
+            if live_generation(pid.0).is_none() {
+                crate::process::register_test_process(pid.0);
+            }
+        }
+        let home = grant_object_capability(
+            PICKER,
+            HOME,
+            Rights::READ.union(Rights::WRITE).union(Rights::DIRECTORY),
+        )
+        .expect("picker's folder")
+        .encode();
+        let live = |who: HolderId| (who, live_generation(who.0).expect("registered"));
+        let session = crate::service::file_picker::sessions().begin(
+            live(APP),
+            live(PICKER),
+            live(COMPOSITOR),
+            PICK_MODE_SAVE,
+            PICK_SERIAL,
+        );
+        let claim = claim_pick(
+            PICKER,
+            OBJECT_OP_CREATE_FILE,
+            HOME,
+            PICK_SERIAL,
+            live_generation,
+        )
+        .expect("the session's pick");
+        assert_eq!(claim.session, session);
+        let request = queue_mut()
+            .submit_native_at(PICKER, OBJECT_OP_CREATE_FILE, HOME, 0, 0, b"note.txt")
+            .unwrap();
+        crate::service::file_picker::sessions().attach(session, request);
+        let mut pick = ticket(home, claim.mode);
+        pick.session = session;
+        queue_mut().set_pick(request, pick);
+        queue_mut().service_next().unwrap();
+        let record = FolderRecord::new(NOTE, 5, 0, FolderEntryKind::File, b"note.txt");
+        queue_mut()
+            .service_complete(request, 0, &record.encode())
+            .unwrap();
+        let done = queue_mut().done_pick(PICKER, request).expect("a done pick");
+        assert_eq!(done.file, Some(NOTE));
+
+        let first = next_audit_sequence();
+        let error = queue_mut()
+            .poll(PICKER, request, &mut [0u8; 8])
+            .expect_err("too small");
+        assert_eq!(error, SyscallQueueError::BufferTooSmall);
+        refused_pick_poll(PICKER, done, error);
+        assert_eq!(
+            queue_mut().poll(PICKER, request, &mut [0u8; FOLDER_RECORD_BYTES]),
+            Err(SyscallQueueError::InvalidRequest),
+            "the poll consumed it"
+        );
+        let open = crate::service::file_picker::sessions()
+            .open()
+            .expect("the session is still open");
+        assert_eq!(
+            open.submitted, None,
+            "released: the picker may submit again"
+        );
+        assert!(!super::super::holder_has_resource_rights(
+            APP,
+            ResourceRef::object(NOTE),
+            Rights::READ
+        ));
+        let records = audit_records_from(first);
+        let creates: std::vec::Vec<_> = records
+            .iter()
+            .filter_map(AccessRecord::from_event)
+            .filter(|access| access.phase == FileAccess::Create.as_u8())
+            .collect();
+        assert_eq!(creates.len(), 1, "{records:?}");
+        assert_eq!((creates[0].actor, creates[0].resource_id), (PICKER, NOTE));
+    }
     #[test]
     fn a_done_pick_names_its_file_only_when_served_with_one() {
         use clean_slate_native_abi::object::FolderEntryKind;
@@ -4413,5 +8284,205 @@ mod tests {
                 "{status} {record:?}"
             );
         }
+    }
+
+    /// #688: every way a slot returns to free wakes [`OBJECT_SLOT_FREE_KEY`], where a Linux
+    /// syscall refused for want of a slot waits: each poll that consumes a completion, a reclaim
+    /// at exit, a withdrawn or abandoned load, and an abandoned load at a service exit.
+    #[test]
+    fn every_slot_release_wakes_the_slot_waiters() {
+        const WAITER: u64 = 6_880;
+        crate::process::register_test_process(WAITER);
+        let generation = crate::process::live_instance_generation(WAITER).expect("registered");
+        let woken_by = |label: &str, release: &mut dyn FnMut()| {
+            crate::sched::wait::register_waiter_for_tests(
+                WAITER,
+                generation,
+                7,
+                OBJECT_SLOT_FREE_KEY,
+            );
+            release();
+            assert_eq!(
+                crate::sched::wait::waiters_of_for_tests(WAITER),
+                0,
+                "{label} freed a slot without waking its waiters"
+            );
+        };
+        let caller = HolderId(6_881);
+        let mut queue = ObjectRequestQueue::new();
+        let mut out = [0u8; OBJECT_MAX_PAYLOAD_BYTES];
+        let done = |queue: &mut ObjectRequestQueue, status: u64, bytes: &[u8]| {
+            let id = queue.submit(caller, OBJECT_OP_READ, 1, 0, &[]).unwrap();
+            let request = queue.service_next().expect("dequeue");
+            queue
+                .service_complete(request.request_id, status, bytes)
+                .unwrap();
+            id
+        };
+        let id = done(&mut queue, 0, b"ok");
+        woken_by("a poll of a completion", &mut || {
+            assert_eq!(queue.poll(caller, id, &mut out), Ok(2));
+        });
+        let id = done(&mut queue, OBJECT_STATUS_NOT_FOUND, &[]);
+        woken_by("a poll of a failed completion", &mut || {
+            assert!(queue.poll(caller, id, &mut out).is_err());
+        });
+        let id = done(&mut queue, 0, &[1; 8]);
+        woken_by("a poll into a short buffer", &mut || {
+            assert_eq!(
+                queue.poll(caller, id, &mut [0u8; 2]),
+                Err(SyscallQueueError::BufferTooSmall)
+            );
+        });
+        queue.submit(caller, OBJECT_OP_READ, 1, 0, &[]).unwrap();
+        woken_by("a reclaim", &mut || {
+            assert_eq!(queue.reclaim_for_holder(caller), 1);
+        });
+        let load = |queue: &mut ObjectRequestQueue| {
+            let id = queue
+                .submit_at(caller, OBJECT_OP_READ_AT, 1 << 63 | 5, 0, 0, &[0; 8])
+                .unwrap();
+            queue.set_kernel_load(id);
+            id
+        };
+        let id = load(&mut queue);
+        woken_by("a withdrawn load", &mut || {
+            queue.cancel_kernel_load(caller, id);
+        });
+        let id = load(&mut queue);
+        let request = queue.service_next().expect("dequeue");
+        queue.cancel_kernel_load(caller, id);
+        woken_by("an abandoned load's completion", &mut || {
+            queue.service_complete(request.request_id, 0, b"x").unwrap();
+        });
+        let id = load(&mut queue);
+        queue.service_next().expect("dequeue");
+        queue.cancel_kernel_load(caller, id);
+        woken_by("an abandoned load at a service exit", &mut || {
+            assert_eq!(queue.requeue_in_service(), 0);
+        });
+        assert!(queue.slots.iter().all(|slot| slot.state == SlotState::Free));
+    }
+
+    /// #688 (review S3): the lines of `code`, the non-test part of a source file, that could
+    /// free a queue slot without waking the waiters for one: a free slot (`::free()`) anywhere
+    /// but `release_slot`, a fresh slot built whole (`let mut slot = ...`) or the queue's
+    /// constructor; and `SlotState::Free` anywhere but a comparison, a match pattern, or the
+    /// slot's own constructor (`const fn free`): an assignment (`slot.state =
+    /// SlotState::Free`) or a struct literal (`state: SlotState::Free`). Also reports whether
+    /// `release_slot` was found.
+    fn slot_free_violations(code: &str) -> (std::vec::Vec<std::string::String>, bool) {
+        const FREE: &str = "SlotState::Free";
+        let code = code.split("\nmod tests {").next().unwrap_or(code);
+        // The function the line is in, by its header, and the header's indentation.
+        let mut scope: Option<(&str, usize)> = None;
+        let mut found = std::vec::Vec::new();
+        let mut release_seen = false;
+        for raw in code.lines() {
+            let indent = raw.len() - raw.trim_start().len();
+            let line = raw.trim();
+            if scope.is_some_and(|(_, at)| at == indent && line == "}") {
+                scope = None;
+                continue;
+            }
+            if line.starts_with("//") {
+                continue;
+            }
+            for header in ["fn release_slot(", "const fn free("] {
+                if scope.is_none() && line.contains(header) {
+                    scope = Some((header, indent));
+                    release_seen |= header == "fn release_slot(";
+                }
+            }
+            let within = |header: &str| scope.is_some_and(|(name, _)| name == header);
+            if line.contains("::free()") {
+                let built_whole = line.starts_with("let mut slot = ObjectRequestSlot::free();")
+                    || line.starts_with("slots: [ObjectRequestSlot::free();");
+                let released =
+                    within("fn release_slot(") && line == "*slot = ObjectRequestSlot::free();";
+                if !built_whole && !released {
+                    found.push(line.to_owned());
+                }
+            }
+            let mut rest = line;
+            while let Some(at) = rest.find(FREE) {
+                let before = rest[..at].trim_end();
+                let after = rest[at + FREE.len()..].trim_start();
+                let read = before.ends_with("==")
+                    || before.ends_with("!=")
+                    || after.starts_with("=>")
+                    || after.starts_with('|')
+                    || after.starts_with(')');
+                if !read && !within("const fn free(") {
+                    found.push(line.to_owned());
+                }
+                rest = &rest[at + FREE.len()..];
+            }
+        }
+        (found, release_seen)
+    }
+
+    /// #688: a slot returns to free only through [`release_slot`], which wakes the waiters for
+    /// one, so a new release path cannot forget the wake.
+    #[test]
+    fn a_slot_is_freed_only_through_release_slot() {
+        for (file, code) in [
+            ("object.rs", include_str!("object.rs")),
+            ("object_v2.rs", include_str!("object_v2.rs")),
+        ] {
+            let (found, _) = slot_free_violations(code);
+            assert!(
+                found.is_empty(),
+                "{file}: a slot freed without a wake: {found:?}"
+            );
+        }
+        assert!(
+            slot_free_violations(include_str!("object.rs")).1,
+            "the scan no longer finds release_slot"
+        );
+    }
+
+    /// #688 review S3: the scan above is not blind: it catches each way of freeing a slot, and
+    /// lets the reads and the two permitted writes through.
+    #[test]
+    fn the_slot_free_scan_catches_every_form() {
+        let wrap =
+            |body: &str| std::format!("impl X {{\n    fn f() {{\n        {body}\n    }}\n}}\n");
+        for bad in [
+            "self.slots[i] = ObjectRequestSlot::free();",
+            "*slot = Self::free();",
+            "slot.state = SlotState::Free;",
+            "self.slots[i].state = SlotState::Free;",
+            "*slot = ObjectRequestSlot { state: SlotState::Free, ..*slot };",
+            "let s = ObjectRequestSlot {",
+        ] {
+            let code = if bad.ends_with('{') {
+                wrap(&std::format!(
+                    "{bad}\n            state: SlotState::Free,\n        }};"
+                ))
+            } else {
+                wrap(bad)
+            };
+            assert!(!slot_free_violations(&code).0.is_empty(), "missed `{bad}`");
+        }
+        for fine in [
+            "if slot.state == SlotState::Free {}",
+            "let busy = slot.state != SlotState::Free;",
+            "SlotState::Free => Err(SyscallQueueError::InvalidRequest),",
+            "let gone = matches!(slot.state, SlotState::Free);",
+            "let mut slot = ObjectRequestSlot::free();",
+            "// slot.state = SlotState::Free;",
+        ] {
+            let found = slot_free_violations(&wrap(fine)).0;
+            assert!(found.is_empty(), "flagged `{fine}`: {found:?}");
+        }
+        let permitted = "impl ObjectRequestSlot {\n    const fn free() -> Self {\n        Self {\n            state: SlotState::Free,\n        }\n    }\n}\nfn release_slot(slot: &mut ObjectRequestSlot) {\n    *slot = ObjectRequestSlot::free();\n    wake();\n}\n";
+        assert_eq!(
+            slot_free_violations(permitted),
+            (std::vec::Vec::new(), true)
+        );
+        // Outside those functions the same lines are caught.
+        let outside = "fn other(slot: &mut ObjectRequestSlot) {\n    *slot = ObjectRequestSlot::free();\n    let s = Slot { state: SlotState::Free };\n}\n";
+        assert_eq!(slot_free_violations(outside).0.len(), 2);
     }
 }

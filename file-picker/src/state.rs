@@ -6,8 +6,14 @@
 //! Browsing --folder chosen--> Listing(child) ; --".." chosen--> Listing(parent)
 //! Browsing --file chosen (open) or name confirmed (save)--> Picking --granted--> Idle (Finish Picked)
 //!                                                               --refused--> Browsing (message)
+//! Browsing --"Open in Documents" on a file (open)--> Handing --started--> Idle (Finish Cancelled)
+//!                                                           --refused--> Browsing (message)
 //! any --Escape / Cancel--> Idle (Finish Cancelled) ; any --app left--> Idle (Close)
 //! ```
+//!
+//! #459: "Open in Documents" is the window's file action. It hands the selected file to
+//! Documents, which the picker starts, instead of to the app that asked: that app gets
+//! `Cancelled`, as if the person had closed the picker, and nothing of the file.
 //!
 //! The only inputs are the person's keys and clicks in this window (which the compositor routes
 //! only to the focused window) and the storage answers. The app that asked sends nothing the
@@ -19,7 +25,7 @@ use alloc::vec::Vec;
 use clean_slate_graphics::input::{KeyUsage, KEY_ENTER, KEY_ESCAPE};
 use clean_slate_graphics::protocol::picker::{PickMode, PickOutcome, PickedFile, PICKED_NAME_MAX};
 use clean_slate_native_abi::object::{validate_folder_name, FolderRecord};
-use clean_slate_native_abi::status::{STATUS_EEXIST, STATUS_ENOENT};
+use clean_slate_native_abi::status::{STATUS_EAGAIN, STATUS_EEXIST, STATUS_ENOENT};
 use clean_slate_ui::picker::{PickerKind, PickerRow, PickerTarget, PickerView, PICKER_ROWS};
 
 /// Backspace.
@@ -89,6 +95,12 @@ pub enum Command {
     Finish(PickOutcome),
     /// Close the window without answering: the app is gone and the pick with it.
     Close,
+    /// #459: hand the file [`Picker::pick_name`] names, in folder `folder`, to Documents,
+    /// started with it.
+    OpenWith {
+        /// The folder the file is in.
+        folder: u64,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,6 +109,8 @@ enum Phase {
     Listing,
     Browsing,
     Picking,
+    /// #459: handing the selected file to Documents.
+    Handing,
 }
 
 /// The picker's state.
@@ -247,8 +261,29 @@ impl Picker {
         self.message = Some(match status {
             STATUS_EEXIST => "That name is taken. Choose another.",
             STATUS_ENOENT => "That file is gone. Choose another.",
+            // #665: the kernel's request queue had no slot for the pick; nothing was done.
+            STATUS_EAGAIN => "Storage is busy. Try again.",
             _ => "That file could not be handed over.",
         });
+    }
+
+    /// #459: Documents was started with the file: the window closes, and the app that asked
+    /// is told the pick was cancelled; it gets nothing of the file.
+    pub fn handed(&mut self) -> Command {
+        if self.phase != Phase::Handing {
+            return Command::None;
+        }
+        self.phase = Phase::Idle;
+        Command::Finish(PickOutcome::Cancelled)
+    }
+
+    /// #459: Documents was not started with the file: say why and let the person choose again.
+    pub fn hand_refused(&mut self, why: &'static str) {
+        if self.phase != Phase::Handing {
+            return;
+        }
+        self.phase = Phase::Browsing;
+        self.message = Some(why);
     }
 
     /// The name of the pick in progress.
@@ -346,6 +381,7 @@ impl Picker {
         match target {
             PickerTarget::Cancel => self.finish_cancelled(),
             PickerTarget::Confirm => self.confirm(),
+            PickerTarget::OpenWith => self.open_with(),
             PickerTarget::NameField => {
                 self.name_focused = self.mode == PickMode::Save;
                 Command::None
@@ -362,6 +398,18 @@ impl Picker {
                     Command::None
                 }
             }
+        }
+    }
+
+    /// #459: the open-with button: only when opening, with a file (never a folder or the way
+    /// up) selected.
+    fn open_with(&mut self) -> Command {
+        if self.mode != PickMode::Open || self.chosen().is_none_or(|entry| entry.folder) {
+            return Command::None;
+        }
+        self.phase = Phase::Handing;
+        Command::OpenWith {
+            folder: self.folder(),
         }
     }
 
@@ -480,6 +528,9 @@ impl Picker {
             PickMode::Open => self.chosen().is_some_and(|entry| !entry.folder),
             PickMode::Save => self.name_len > 0,
         } && self.phase == Phase::Browsing;
+        let can_open_with = self.mode == PickMode::Open
+            && self.phase == Phase::Browsing
+            && self.chosen().is_some_and(|entry| !entry.folder);
         PickerView {
             kind: match self.mode {
                 PickMode::Open => PickerKind::Open,
@@ -493,9 +544,11 @@ impl Picker {
             message: self.message.or(match self.phase {
                 Phase::Listing => Some("Reading the folder..."),
                 Phase::Picking => Some("Handing the file over..."),
+                Phase::Handing => Some("Opening the file in Documents..."),
                 _ => None,
             }),
             can_confirm,
+            can_open_with,
         }
     }
 
@@ -741,6 +794,30 @@ mod tests {
         picker.arm();
         assert_eq!(picker.pick_name(), b"");
         assert_eq!(picker.folder(), HOME);
+    }
+
+    /// #665: a pick the kernel's busy queue refused says storage is busy, never that the file
+    /// could not be handed over, and the person may pick again.
+    #[test]
+    fn a_pick_the_busy_queue_refused_says_busy() {
+        use clean_slate_native_abi::status::STATUS_EAGAIN;
+        let mut picker = Picker::new(HOME);
+        picker.begin(PickMode::Open);
+        picker.arm();
+        picker.listed(&[record((1 << 63) + 10, b"notes.txt", false)]);
+        assert_eq!(picker.click(PickerTarget::Row(0)), Command::None);
+        let Command::Pick { .. } = picker.click(PickerTarget::Row(0)) else {
+            panic!("second click picks");
+        };
+        picker.refused(STATUS_EAGAIN);
+        let mut rows = [PickerRow {
+            name: "",
+            folder: false,
+        }; PICKER_ROWS];
+        let mut location = [0u8; 96];
+        let view = picker.view(&mut rows, &mut location);
+        assert_eq!(view.message, Some("Storage is busy. Try again."));
+        assert!(view.can_confirm, "the person may try again");
     }
 
     #[test]

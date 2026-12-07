@@ -1,0 +1,22 @@
+[package]
+name = "clean-slate-store-crypto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "SlateFS extent crypto primitives (#536, #660): XChaCha20-Poly1305 and HKDF-SHA256 behind non-generic calls, so they compile at the default optimisation level"
+
+[lib]
+path = "src/lib.rs"
+
+# The store's extent crypto (#536) moved here unchanged in #660; the same reviewed RustCrypto
+# crates at the same pinned versions and features.
+[dependencies]
+chacha20poly1305 = { version = "=0.10.1", default-features = false }
+# Not used directly: turns on the zeroize-on-drop of the Poly1305 state inside the AEAD.
+poly1305 = { version = "=0.8.0", default-features = false, features = ["zeroize"] }
+hkdf = { version = "=0.12.4", default-features = false }
+sha2 = { version = "=0.10.9", default-features = false, features = ["force-soft"] }
+
+[lints]
+workspace = true

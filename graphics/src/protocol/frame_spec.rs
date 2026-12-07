@@ -184,7 +184,7 @@ pub static REQUEST_SPECS: &[OpcodeSpec] = &[
     OpcodeSpec {
         opcode: super::OP_PICKER_OPEN,
         object: ObjectRule::MustBeZero,
-        pads: &[(13, 64)],
+        pads: &[(17, 64)],
     },
     OpcodeSpec {
         opcode: super::OP_PICKER_DONE,
@@ -359,7 +359,7 @@ pub static EVENT_SPECS: &[OpcodeSpec] = &[
     OpcodeSpec {
         opcode: super::OP_PICKER_BEGIN,
         object: ObjectRule::MustBeZero,
-        pads: &[(13, 64)],
+        pads: &[(17, 64)],
     },
     OpcodeSpec {
         opcode: super::OP_PICKER_RESULT,
@@ -369,7 +369,7 @@ pub static EVENT_SPECS: &[OpcodeSpec] = &[
     OpcodeSpec {
         opcode: super::OP_PICKER_CANCEL,
         object: ObjectRule::MustBeZero,
-        pads: &[(12, 64)],
+        pads: &[(16, 64)],
     },
 ];
 

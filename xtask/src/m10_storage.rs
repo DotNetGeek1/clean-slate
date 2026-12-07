@@ -6,7 +6,11 @@
 //! app holding only a directory capability creates `big.bin` and writes 1 MiB into it through
 //! a shared buffer in offset writes, then commits; after a reboot it reads the file back by
 //! name, checks every byte and truncates it to 4 KiB; after another it reads the 4 KiB back
-//! and unlinks it.
+//! and unlinks it. Every boot (#656) the app first sends one v2 request (#537) through its
+//! folder directory, which must come back `Unsupported` for its own sequence with no output,
+//! and one through its table directory, which the kernel's v2 boundary must refuse `EACCES`:
+//! the kernel's v2 submit, slice pin, attestation, input copy and checked completion in a
+//! boot. A failed step ends the boot with `[M10.storage] FAIL`, which fails the lane.
 
 use std::time::Duration;
 
@@ -19,10 +23,14 @@ use crate::{
 const FEATURE: &str = "m10-storage-self-test";
 const TIMEOUT: Duration = Duration::from_secs(90);
 
-pub(crate) const WRITE_MARKERS: [&str; 10] = [
+pub(crate) const WRITE_MARKERS: [&str; 14] = [
     "[STOR] object-service started pid=",
     "[M10.storage] probe spawned pid=",
     "[M10.storage] step folder isolation",
+    "[M10.storage] step v2 lookup",
+    "[M10.storage] step v2 unsupported answer",
+    "[M10.storage] step v2 table directory",
+    "[M10.storage] step v2 refused EACCES",
     "[M10.storage] step create",
     "[M10.storage] step allocate buffer",
     "[M10.storage] step write through buffer",
@@ -32,10 +40,14 @@ pub(crate) const WRITE_MARKERS: [&str; 10] = [
     "[M10.storage] boot PASS",
 ];
 
-pub(crate) const TRUNCATE_MARKERS: [&str; 11] = [
+pub(crate) const TRUNCATE_MARKERS: [&str; 15] = [
     "[STOR] object-service started pid=",
     "[M10.storage] probe spawned pid=",
     "[M10.storage] step folder isolation",
+    "[M10.storage] step v2 lookup",
+    "[M10.storage] step v2 unsupported answer",
+    "[M10.storage] step v2 table directory",
+    "[M10.storage] step v2 refused EACCES",
     "[M10.storage] step open",
     "[M10.storage] step read through buffer",
     "[M10.storage] step check bytes",
@@ -46,10 +58,14 @@ pub(crate) const TRUNCATE_MARKERS: [&str; 11] = [
     "[M10.storage] boot PASS",
 ];
 
-pub(crate) const REMOVE_MARKERS: [&str; 9] = [
+pub(crate) const REMOVE_MARKERS: [&str; 13] = [
     "[STOR] object-service started pid=",
     "[M10.storage] probe spawned pid=",
     "[M10.storage] step folder isolation",
+    "[M10.storage] step v2 lookup",
+    "[M10.storage] step v2 unsupported answer",
+    "[M10.storage] step v2 table directory",
+    "[M10.storage] step v2 refused EACCES",
     "[M10.storage] step read truncated",
     "[M10.storage] step check bytes",
     "[M10.storage] step unlink",
@@ -63,6 +79,10 @@ pub(crate) fn run() -> Result<(), XtaskError> {
     run_cargo_package_tests("clean-slate-native-abi", &["directory"])?;
     run_cargo_package_tests("clean-slate-store", &["service"])?;
     run_cargo_package_tests("clean-slate-runtime", &["--features", "fake", "storage"])?;
+    run_cargo_package_tests(
+        "clean-slate-runtime",
+        &["--features", "fake", "fake::v2_tests"],
+    )?;
     run_cargo_package_tests("clean-slate-storage-probe", &[])?;
     run_cargo_package_tests("clean-slate-kernel", &["--lib", "--", "capability::object"])?;
 

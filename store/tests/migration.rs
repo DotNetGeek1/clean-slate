@@ -8,9 +8,8 @@
 //! the migration with its id, epoch, name and bytes, in the root folder, and a crash at any
 //! point of the migration must leave a store that mounts with the same objects.
 
-mod support;
-
 use clean_slate_block::fake::FakeBlockDevice;
+use clean_slate_block::fault_device::{CrashStep, FaultConfig, FaultDevice, OpKind};
 use clean_slate_block::{BlockDevice, BlockDeviceId, BlockGeometry};
 use clean_slate_native_abi::directory::{
     entry_object_id, DirectoryTable, DIRECTORY_TABLE_BYTES, DOCUMENTS_DIRECTORY_ID,
@@ -22,7 +21,6 @@ use clean_slate_store::{
     probe, superblock_format_version, ObjectKind, ObjectStore, Opened, Probe, ROOT_FOLDER_ID,
     STORE_VERSION,
 };
-use support::fault_device::{CrashStep, FaultConfig, FaultDevice, OpKind};
 
 const FIXTURE: &[u8] = include_bytes!("fixtures/v3_home_documents.img");
 
@@ -397,14 +395,8 @@ fn a_crash_at_any_point_of_the_migration_leaves_the_objects_readable() {
 
     let mut outcomes = [0usize; 2];
     for crash_at in 0..ops {
-        let device = FaultDevice::from_image_with(
-            geometry,
-            &image,
-            FaultConfig {
-                power_loss_at_op: Some(crash_at),
-                ..FaultConfig::default()
-            },
-        );
+        let device =
+            FaultDevice::from_image_with(geometry, &image, FaultConfig::power_loss_at_op(crash_at));
         assert!(ObjectStore::mount(device.clone()).is_err(), "op {crash_at}");
         for plan in subsets(device.pending().len()) {
             let crashed = device.crash_image(&plan);

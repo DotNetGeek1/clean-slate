@@ -9,7 +9,11 @@
 //! in the store durable at once, and a crash or a storage service restart before it forgets
 //! them. A write that would take the store past its live-byte budget fails with
 //! [`Error::Failed`]`(STATUS_ENOSPC)` and stages nothing; a capability bound to an object
-//! that was deleted fails with [`Error::Gone`].
+//! that was deleted fails with [`Error::Gone`]. A request the kernel's request queue has no
+//! slot for (#649: other clients hold both slots clients may; #665: of the four, one is the
+//! package loader's and one the audit service's) fails with [`Error::WouldBlock`]
+//! (`EAGAIN` at submit, #665) and changes nothing: the same call may be made again later. No
+//! call here waits for a slot; the caller decides whether to retry.
 //!
 //! [`Object::write_from`] and [`Object::read_into`] move bytes through a shared buffer the
 //! process holds ([`crate::buffer::SharedBuffer`]), up to
@@ -19,6 +23,10 @@
 //! capability: its children are found by name, files are read and written as [`Object`]s
 //! through the same capability, and [`Folder::open`] gets a capability on a subfolder that
 //! reaches that subfolder's subtree and nothing else.
+//!
+//! **Unstable:** [`StorageV2`] (#537), the client of the v2 storage service protocol: one
+//! request at a time through a slice of a shared buffer, names up to 255 bytes. The storage
+//! service answers every v2 request `Unsupported` until it runs on SlateFS (#550).
 
 use clean_slate_capability::Rights;
 use clean_slate_native_abi::object::{
@@ -30,6 +38,16 @@ use clean_slate_native_abi::object::{
     OBJECT_SUBMIT_AT_BYTES, OBJECT_SUBOP_POLL, OBJECT_SUBOP_SUBMIT_AT, SYSCALL_NR_CAP_OBJECT,
 };
 
+use clean_slate_native_abi::storage_v2::{
+    check_slice, encode_v2_rename, validate_v2_name, V2Completion, V2Header, V2NameError, V2Op,
+    V2Status, OBJECT_SUBOP_SUBMIT_V2, V2_COMPLETION_BYTES, V2_HEADER_BYTES, V2_RENAME_MAX_BYTES,
+};
+#[cfg(doc)]
+use clean_slate_native_abi::storage_v2::{
+    V2Record, V2_LIST_MAX_RESULTS, V2_MAX_DATA_BYTES, V2_MAX_SLICE_BYTES, V2_NO_REVISION_CHECK,
+};
+
+use crate::buffer::SharedBuffer;
 use clean_slate_native_abi::desktop::DesktopLaunchPage;
 use clean_slate_native_abi::directory::{
     app_state_directory_of, entry_object_id, validate_name, DirectoryError, DirectoryTable,
@@ -263,6 +281,15 @@ pub struct Directory {
     table: Object,
 }
 
+/// How [`Directory::replace`] failed (#573).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Replaced {
+    /// Before the new table was staged: every name is as it was.
+    Unchanged(Error),
+    /// The new table is staged and its commit failed.
+    Staged(Error),
+}
+
 /// An entry of a [`Directory`]: its slot, and its object.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Entry {
@@ -310,8 +337,10 @@ impl Directory {
         }
     }
 
-    /// The table as last committed; a directory never written is empty. A table that does
-    /// not decode is `EIO`, never overwritten.
+    /// The table as the store serves it now: its staged bytes, which are the last committed
+    /// ones unless a change was staged since (#573: [`Self::replace`]'s recovery reads a table
+    /// staged and not yet committed, and relies on seeing it). A directory never written is
+    /// empty. A table that does not decode is `EIO`, never overwritten.
     pub fn table<S: Syscalls>(self, sys: &mut S) -> Result<DirectoryTable, Error> {
         let mut bytes = [0u8; DIRECTORY_TABLE_BYTES];
         match self.table.read_at(sys, 0, &mut bytes) {
@@ -359,6 +388,11 @@ impl Directory {
     }
 
     /// Renames `from` to `to`, replacing `to` if it exists.
+    ///
+    /// The new table is staged before the replaced entry's object is emptied (#573): a failure
+    /// before the table is staged changes nothing, and once it is staged `to` names `from`'s
+    /// bytes, so no commit can make `to` name an emptied object. An object left unemptied is
+    /// in no slot, and [`Self::create`] empties a slot it reuses.
     pub fn rename<S: Syscalls>(self, sys: &mut S, from: &[u8], to: &[u8]) -> Result<(), Error> {
         validate_name(to).map_err(refusal)?;
         let mut table = self.table(sys)?;
@@ -366,11 +400,73 @@ impl Directory {
         if from == to {
             return Ok(());
         }
-        if let Some(victim) = table.find(to) {
-            self.entry_object(victim).truncate(sys, 0)?;
+        let victim = table.rename(slot, to).map_err(refusal)?;
+        self.table.write_at(sys, 0, &table.encode())?;
+        if let Some(victim) = victim {
+            // Best effort: the rename is staged and the commit below makes it durable either way.
+            let _ = self.entry_object(victim).truncate(sys, 0);
         }
-        table.rename(slot, to).map_err(refusal)?;
-        self.commit_table(sys, &table)
+        self.table.commit(sys)
+    }
+
+    /// Replaces `name`'s bytes with `data` (#573), creating the entry when there is none, so
+    /// that nothing a name reaches changes until one commit makes the whole change durable:
+    /// the bytes go to a free slot's object, which no name reaches (committed by anyone, they
+    /// change no file); then one table write names that slot `name` with `data`'s length and
+    /// drops the slot that held it, and one commit makes both durable. The old slot's object is
+    /// emptied after the table is staged (best effort: a slot is emptied again when it is
+    /// reused). One commit in all.
+    ///
+    /// [`Replaced::Unchanged`] when it failed before the table was staged: every name is as it
+    /// was, whatever is committed later. [`Replaced::Staged`] when only the commit failed: the
+    /// new table is staged, so the next commit (anyone's) makes the change durable, unless the
+    /// storage service restarts first; the caller may commit again. `ENOSPC` (unchanged) when
+    /// the table has no free slot, as when it already holds every slot it has (15): replacing a
+    /// name needs a second slot, where `set_len` over the entry in place did not. Its one
+    /// caller, Documents' state directory (`documents::store::DocStore`), holds one name
+    /// (`last-open`), so its table is never full; a table that can be should not use this.
+    pub fn replace<S: Syscalls>(
+        self,
+        sys: &mut S,
+        name: &[u8],
+        data: &[u8],
+    ) -> Result<(), Replaced> {
+        let unchanged = Replaced::Unchanged;
+        validate_name(name).map_err(|error| unchanged(refusal(error)))?;
+        if data.len() as u64 > DIRECTORY_MAX_ENTRY_BYTES {
+            return Err(unchanged(Error::Failed(STATUS_EFBIG)));
+        }
+        let mut table = self.table(sys).map_err(unchanged)?;
+        let slot = table
+            .free_slot()
+            .map_err(|error| unchanged(refusal(error)))?;
+        let object = self.entry_object(slot);
+        object
+            .truncate(sys, 0)
+            .and_then(|()| object.write_at(sys, 0, data))
+            .map_err(unchanged)?;
+        let old = table.find(name);
+        if let Some(old) = old {
+            table.remove(old);
+        }
+        table
+            .create_at(slot, name)
+            .map_err(|error| unchanged(refusal(error)))?;
+        if let Some(entry) = table.entry_mut(slot) {
+            entry.len = data.len() as u32;
+        }
+        self.table
+            .write_at(sys, 0, &table.encode())
+            .map_err(unchanged)?;
+        if let Some(old) = old {
+            let _ = self.entry_object(old).truncate(sys, 0);
+        }
+        self.table.commit(sys).map_err(Replaced::Staged)
+    }
+
+    /// Commits the directory: every change staged in the store.
+    pub fn commit<S: Syscalls>(self, sys: &mut S) -> Result<(), Error> {
+        self.table.commit(sys)
     }
 
     /// Removes `name`: its object is emptied, and the commit drops the name.
@@ -644,6 +740,369 @@ pub fn app_state(page: &DesktopLaunchPage) -> Option<Directory> {
     (app_state_directory_of(id) == Some(id)).then_some(Directory::new(handle, id))
 }
 
+/// An object or folder a v2 request names (#537): its id and epoch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct V2Target {
+    /// The object's id: a file, or a folder for a child op.
+    pub id: u64,
+    /// The object's epoch.
+    pub epoch: u64,
+}
+
+/// A v2 request's answer (#537), read from the slice: the service's status, the committed or
+/// read generation, and the bytes it returned (a read's data, a list's records, a lookup's or
+/// a create's record).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct V2Reply<'r> {
+    /// What the service answered; every request is [`V2Status::Unsupported`] until the storage
+    /// service runs on SlateFS (#550).
+    pub status: V2Status,
+    /// The committed or read generation.
+    pub generation: u64,
+    /// The bytes after the completion.
+    pub output: &'r [u8],
+}
+
+/// A client of the v2 storage service protocol (#537, `clean_slate_native_abi::storage_v2`):
+/// requests through the object capability `handle`, each moving its input and answer through
+/// one slice of a shared buffer the process owns (`capacity` bytes from `offset`). It builds
+/// each request's header, writes the input into the slice, submits, waits, and checks the
+/// completion answers that request and fits the slice before returning it. Unstable: no
+/// program uses it until #551.
+#[derive(Debug)]
+pub struct StorageV2<'b> {
+    handle: u64,
+    buffer: &'b mut SharedBuffer,
+    offset: usize,
+    capacity: usize,
+    next_sequence: u64,
+}
+
+impl<'b> StorageV2<'b> {
+    /// A client for `handle` whose requests use `capacity` bytes of `buffer` from `offset`:
+    /// room for a completion, at most [`V2_MAX_SLICE_BYTES`], inside the buffer. `EINVAL`
+    /// otherwise.
+    pub fn new(
+        handle: u64,
+        buffer: &'b mut SharedBuffer,
+        offset: usize,
+        capacity: usize,
+    ) -> Result<Self, Error> {
+        let probe = V2Header {
+            buffer_offset: offset as u64,
+            ..V2Header::new(V2Op::Commit)
+        };
+        check_slice(&probe, capacity as u64, buffer.len() as u64)
+            .map_err(|_| Error::Failed(STATUS_EINVAL))?;
+        Ok(Self {
+            handle,
+            buffer,
+            offset,
+            capacity,
+            next_sequence: 1,
+        })
+    }
+
+    /// The child `name` of `folder`.
+    pub fn lookup<S: Syscalls>(
+        &mut self,
+        sys: &mut S,
+        folder: V2Target,
+        name: &[u8],
+    ) -> Result<V2Reply<'_>, Error> {
+        let name = normalise_name(name)?;
+        self.call(sys, child(V2Op::Lookup, folder), name)
+    }
+
+    /// Up to `limit` (1 to [`V2_LIST_MAX_RESULTS`]) children of `folder` after the name
+    /// `after` (empty: from the start), as [`V2Record`]s. With `expected_revision` other than
+    /// [`V2_NO_REVISION_CHECK`], a folder that changed since answers `StaleCursor`.
+    pub fn list<S: Syscalls>(
+        &mut self,
+        sys: &mut S,
+        folder: V2Target,
+        after: &[u8],
+        limit: u64,
+        expected_revision: u64,
+    ) -> Result<V2Reply<'_>, Error> {
+        let after = if after.is_empty() {
+            after
+        } else {
+            normalise_name(after)?
+        };
+        let header = V2Header {
+            arg: limit,
+            expected_revision,
+            ..child(V2Op::List, folder)
+        };
+        self.call(sys, header, after)
+    }
+
+    /// Creates the empty file `name` in `folder`.
+    pub fn create_file<S: Syscalls>(
+        &mut self,
+        sys: &mut S,
+        folder: V2Target,
+        name: &[u8],
+        expected_revision: u64,
+    ) -> Result<V2Reply<'_>, Error> {
+        self.named(sys, V2Op::CreateFile, folder, name, expected_revision)
+    }
+
+    /// Creates the empty folder `name` in `folder`.
+    pub fn create_folder<S: Syscalls>(
+        &mut self,
+        sys: &mut S,
+        folder: V2Target,
+        name: &[u8],
+        expected_revision: u64,
+    ) -> Result<V2Reply<'_>, Error> {
+        self.named(sys, V2Op::CreateFolder, folder, name, expected_revision)
+    }
+
+    /// Removes the child `name` of `folder`.
+    pub fn remove<S: Syscalls>(
+        &mut self,
+        sys: &mut S,
+        folder: V2Target,
+        name: &[u8],
+        expected_revision: u64,
+    ) -> Result<V2Reply<'_>, Error> {
+        self.named(sys, V2Op::Remove, folder, name, expected_revision)
+    }
+
+    /// Up to `len` bytes of `file` from `offset`; the slice holds at most its capacity less the
+    /// completion.
+    pub fn read_at<S: Syscalls>(
+        &mut self,
+        sys: &mut S,
+        file: V2Target,
+        offset: u64,
+        len: u64,
+    ) -> Result<V2Reply<'_>, Error> {
+        let header = V2Header {
+            arg: offset,
+            input_len: len,
+            ..child(V2Op::ReadAt, file)
+        };
+        self.call(sys, header, &[])
+    }
+
+    /// Writes `data` (at most [`V2_MAX_DATA_BYTES`], within the slice) to `file` at `offset`.
+    pub fn write_at<S: Syscalls>(
+        &mut self,
+        sys: &mut S,
+        file: V2Target,
+        offset: u64,
+        data: &[u8],
+        expected_revision: u64,
+    ) -> Result<V2Reply<'_>, Error> {
+        let header = V2Header {
+            arg: offset,
+            expected_revision,
+            ..child(V2Op::WriteAt, file)
+        };
+        self.call(sys, header, data)
+    }
+
+    /// Cuts or zero-extends `file` to `len` bytes.
+    pub fn truncate<S: Syscalls>(
+        &mut self,
+        sys: &mut S,
+        file: V2Target,
+        len: u64,
+        expected_revision: u64,
+    ) -> Result<V2Reply<'_>, Error> {
+        let header = V2Header {
+            arg: len,
+            expected_revision,
+            ..child(V2Op::Truncate, file)
+        };
+        self.call(sys, header, &[])
+    }
+
+    /// Renames the child `name` of `folder` to `new_name` in folder `to` (`folder` itself for a
+    /// rename in place).
+    pub fn rename<S: Syscalls>(
+        &mut self,
+        sys: &mut S,
+        folder: V2Target,
+        name: &[u8],
+        to: V2Target,
+        new_name: &[u8],
+        expected_revision: u64,
+    ) -> Result<V2Reply<'_>, Error> {
+        let mut payload = [0u8; V2_RENAME_MAX_BYTES];
+        let len = encode_v2_rename(
+            normalise_name(name)?,
+            normalise_name(new_name)?,
+            &mut payload,
+        )
+        .map_err(v2_name_error)?;
+        let header = V2Header {
+            arg: to.id,
+            destination_epoch: to.epoch,
+            expected_revision,
+            ..child(V2Op::Rename, folder)
+        };
+        self.call(sys, header, &payload[..len])
+    }
+
+    /// Flushes pending work through `object`.
+    pub fn commit<S: Syscalls>(
+        &mut self,
+        sys: &mut S,
+        object: V2Target,
+    ) -> Result<V2Reply<'_>, Error> {
+        self.call(sys, child(V2Op::Commit, object), &[])
+    }
+
+    /// A capability on `folder` with at most `rights` (empty: all the parent capability has).
+    pub fn open_folder<S: Syscalls>(
+        &mut self,
+        sys: &mut S,
+        folder: V2Target,
+        rights: Rights,
+    ) -> Result<V2Reply<'_>, Error> {
+        let header = V2Header {
+            arg: u64::from(rights.bits()),
+            ..child(V2Op::OpenFolder, folder)
+        };
+        self.call(sys, header, &[])
+    }
+
+    /// An unnamed temporary file for `folder`, for a streaming save.
+    pub fn create_temporary<S: Syscalls>(
+        &mut self,
+        sys: &mut S,
+        folder: V2Target,
+    ) -> Result<V2Reply<'_>, Error> {
+        self.call(sys, child(V2Op::CreateTemporary, folder), &[])
+    }
+
+    /// Links the temporary file `temporary` into folder `folder` as `name`.
+    pub fn link<S: Syscalls>(
+        &mut self,
+        sys: &mut S,
+        temporary: V2Target,
+        folder: u64,
+        name: &[u8],
+        expected_revision: u64,
+    ) -> Result<V2Reply<'_>, Error> {
+        let name = normalise_name(name)?;
+        let header = V2Header {
+            arg: folder,
+            expected_revision,
+            ..child(V2Op::Link, temporary)
+        };
+        self.call(sys, header, name)
+    }
+
+    fn named<S: Syscalls>(
+        &mut self,
+        sys: &mut S,
+        op: V2Op,
+        folder: V2Target,
+        name: &[u8],
+        expected_revision: u64,
+    ) -> Result<V2Reply<'_>, Error> {
+        let name = normalise_name(name)?;
+        let header = V2Header {
+            expected_revision,
+            ..child(op, folder)
+        };
+        self.call(sys, header, name)
+    }
+
+    /// One request: `header` with this client's next sequence, its slice, and `input` (a
+    /// read's requested length stays in `header`). `EINVAL` for a request the protocol refuses
+    /// (nothing is submitted), the kernel's status when it refuses or the request fails before
+    /// a completion, and `EIO` for a completion that does not answer this request or does not
+    /// fit the slice.
+    pub fn call<S: Syscalls>(
+        &mut self,
+        sys: &mut S,
+        mut header: V2Header,
+        input: &[u8],
+    ) -> Result<V2Reply<'_>, Error> {
+        header.sequence = self.next_sequence;
+        header.buffer_offset = self.offset as u64;
+        if header.op != V2Op::ReadAt {
+            header.input_len = input.len() as u64;
+        }
+        header
+            .validate()
+            .map_err(|_| Error::Failed(STATUS_EINVAL))?;
+        check_slice(&header, self.capacity as u64, self.buffer.len() as u64)
+            .map_err(|_| Error::Failed(STATUS_EINVAL))?;
+        self.next_sequence = self.next_sequence.wrapping_add(1);
+        let start = self.offset;
+        self.buffer.bytes()[start..start + input.len()].copy_from_slice(input);
+        let encoded = header.encode();
+        let request_id = sys.call(
+            SYSCALL_NR_CAP_OBJECT,
+            [
+                OBJECT_SUBOP_SUBMIT_V2,
+                self.handle,
+                encoded.as_ptr() as u64,
+                V2_HEADER_BYTES as u64,
+                self.buffer.handle(),
+                self.capacity as u64,
+            ],
+        )?;
+        let written = sys.call(
+            SYSCALL_NR_CAP_OBJECT,
+            [
+                OBJECT_SUBOP_POLL,
+                request_id,
+                0,
+                0,
+                OBJECT_POLL_NO_DEADLINE,
+                0,
+            ],
+        )?;
+        let malformed = Error::Failed(STATUS_EIO);
+        let written = usize::try_from(written)
+            .ok()
+            .filter(|written| *written <= self.capacity)
+            .ok_or(malformed)?;
+        let slice = &self.buffer.bytes()[start..start + written];
+        let completion = V2Completion::decode(slice).map_err(|_| malformed)?;
+        completion
+            .check(header.sequence, written as u64, self.capacity as u64)
+            .map_err(|_| malformed)?;
+        Ok(V2Reply {
+            status: completion.status,
+            generation: completion.generation,
+            output: &slice[V2_COMPLETION_BYTES..],
+        })
+    }
+}
+
+/// A header for `op` on `target`, with no revision check.
+const fn child(op: V2Op, target: V2Target) -> V2Header {
+    let mut header = V2Header::new(op);
+    header.object_id = target.id;
+    header.epoch = target.epoch;
+    header
+}
+
+/// The seam where names will be normalised to NFC (#535, `docs/SLATEFS-CORE.md` section 9:
+/// the runtime normalises, the service only verifies). Until the name rules land it passes a
+/// name through unchanged once it is one a request can carry ([`validate_v2_name`]).
+fn normalise_name(name: &[u8]) -> Result<&[u8], Error> {
+    validate_v2_name(name).map_err(v2_name_error)?;
+    Ok(name)
+}
+
+/// The status a name the v2 protocol refuses fails with.
+fn v2_name_error(error: V2NameError) -> Error {
+    Error::Failed(match error {
+        V2NameError::TooLong => STATUS_ENAMETOOLONG,
+        V2NameError::Invalid => STATUS_EINVAL,
+    })
+}
+
 /// The status a refused directory change fails with.
 fn refusal(error: DirectoryError) -> Error {
     use clean_slate_native_abi::status::{STATUS_ENAMETOOLONG, STATUS_ENOSPC};
@@ -755,6 +1214,132 @@ mod tests {
         assert_eq!(table.live_count(), 1);
     }
 
+    /// #573: `table` reads the table as staged, not as last committed: a table staged and not
+    /// committed is what it returns. `replace`'s recovery depends on it.
+    #[test]
+    fn the_table_is_read_as_staged() {
+        let mut sys = directory_kernel();
+        DIRECTORY.ensure(&mut sys).unwrap();
+        let mut staged = DirectoryTable::empty();
+        staged.create_at(3, b"staged").unwrap();
+        DIRECTORY
+            .table
+            .write_at(&mut sys, 0, &staged.encode())
+            .unwrap();
+        assert_eq!(DIRECTORY.table(&mut sys).unwrap().find(b"staged"), Some(3));
+        let committed = sys.object_committed(0x5100_0000).unwrap().to_vec();
+        assert_eq!(
+            DirectoryTable::decode(&committed).unwrap().find(b"staged"),
+            None,
+            "not committed"
+        );
+    }
+
+    /// #573: `replace` writes the new bytes where no name reaches them, then names them in one
+    /// table write and one commit. Refused at any request before the table is staged, every
+    /// name is as it was, and another commit after the failure changes nothing; refused at the
+    /// commit, the new table is staged.
+    #[test]
+    fn replace_refuses_a_full_table_and_changes_nothing() {
+        let mut sys = directory_kernel();
+        DIRECTORY.ensure(&mut sys).unwrap();
+        for n in 0..15u8 {
+            DIRECTORY.replace(&mut sys, &[b'a' + n], &[n; 4]).unwrap();
+        }
+        assert_eq!(
+            DIRECTORY.replace(&mut sys, b"a", b"new"),
+            Err(Replaced::Unchanged(Error::Failed(
+                clean_slate_native_abi::status::STATUS_ENOSPC
+            )))
+        );
+        let mut out = [0u8; 8];
+        let entry = DIRECTORY.open(&mut sys, b"a").unwrap();
+        assert_eq!(entry.object.read_at(&mut sys, 0, &mut out), Ok(4));
+        assert_eq!(&out[..4], &[0; 4]);
+    }
+
+    #[test]
+    fn replace_changes_nothing_named_until_its_one_commit() {
+        let mut sys = directory_kernel();
+        DIRECTORY.ensure(&mut sys).unwrap();
+        DIRECTORY.replace(&mut sys, b"notes", b"old text").unwrap();
+        let durable = |sys: &FakeKernel| {
+            let table = DirectoryTable::decode(sys.object_committed(0x5100_0000)?).ok()?;
+            let slot = table.find(b"notes")?;
+            let len = table.entry(slot)?.len as usize;
+            Some(sys.object_committed(entry_object_id(0x5100_0000, slot))?[..len].to_vec())
+        };
+        assert_eq!(durable(&sys).as_deref(), Some(&b"old text"[..]));
+        let new = [b'n'; 1300];
+        // A whole replace: the table read, the slot emptied, three write chunks, the table
+        // write, the old slot emptied, the commit.
+        let before = sys.object_requests().len();
+        DIRECTORY.replace(&mut sys, b"notes", &new).unwrap();
+        let requests = sys.object_requests().len() - before;
+        assert_eq!(durable(&sys).as_deref(), Some(&new[..]));
+        let commits = sys.object_requests()[before..]
+            .iter()
+            .filter(|request| request.0 == OBJECT_OP_COMMIT)
+            .count();
+        assert_eq!(commits, 1, "one commit");
+        for n in 1..=requests {
+            let mut sys = directory_kernel();
+            DIRECTORY.ensure(&mut sys).unwrap();
+            DIRECTORY.replace(&mut sys, b"notes", b"old text").unwrap();
+            // The `n`th object request of the replace is refused.
+            let mut refused = Refusing {
+                kernel: sys,
+                submits: 0,
+                refuse: n,
+            };
+            let result = DIRECTORY.replace(&mut refused, b"notes", &new);
+            let sys = &mut refused.kernel;
+            match result {
+                // Only the best-effort emptying of the old slot, after the table is staged,
+                // may be refused without failing the replace.
+                Ok(()) => {
+                    assert_eq!(
+                        n,
+                        requests - 1,
+                        "request {n} of {requests} refused, yet it replaced"
+                    );
+                    assert_eq!(durable(sys).as_deref(), Some(&new[..]));
+                }
+                Err(Replaced::Unchanged(_)) => {
+                    assert_eq!(durable(sys).as_deref(), Some(&b"old text"[..]), "{n}");
+                    // Another holder's commit after the failure changes no name.
+                    DIRECTORY.commit(sys).unwrap();
+                    assert_eq!(durable(sys).as_deref(), Some(&b"old text"[..]), "{n}");
+                }
+                Err(Replaced::Staged(_)) => {
+                    assert_eq!(n, requests, "only the commit fails staged");
+                    DIRECTORY.commit(sys).unwrap();
+                    assert_eq!(durable(sys).as_deref(), Some(&new[..]));
+                }
+            }
+        }
+    }
+
+    /// Refuses the `refuse`th object request (counted from 1) with `EIO`, staging nothing.
+    struct Refusing {
+        kernel: FakeKernel,
+        submits: usize,
+        refuse: usize,
+    }
+
+    impl Syscalls for Refusing {
+        fn syscall(&mut self, nr: u64, args: [u64; 6]) -> u64 {
+            use clean_slate_native_abi::object::{OBJECT_SUBOP_SUBMIT_AT, SYSCALL_NR_CAP_OBJECT};
+            if nr == SYSCALL_NR_CAP_OBJECT && args[0] == OBJECT_SUBOP_SUBMIT_AT {
+                self.submits += 1;
+                if self.submits == self.refuse {
+                    return clean_slate_native_abi::status::STATUS_EIO;
+                }
+            }
+            self.kernel.syscall(nr, args)
+        }
+    }
+
     /// #414, #509: home and Documents are folders: home's capability finds Documents in home
     /// and reaches its files; Documents' own capability reaches nothing of home's.
     #[test]
@@ -818,6 +1403,11 @@ mod tests {
             state_directory_id: NO_APP_STATE,
             apps_handle: u64::MAX,
             apps_directory_id: u64::MAX,
+            hand_over_handle: u64::MAX,
+            hand_over_object: u64::MAX,
+            hand_over_flags: 0,
+            hand_over_name_len: 0,
+            hand_over_name: [0; 32],
         };
         assert_eq!(app_state(&page), None);
         // A page naming anything but an app state directory gives no handle.
@@ -1110,5 +1700,367 @@ mod tests {
         assert_eq!(sys.object_staged(OBJECT.id()), None);
         sys.object_gone(OBJECT.id());
         assert_eq!(OBJECT.commit(&mut sys), Err(Error::Gone));
+    }
+
+    /// #537: a stand-in for the kernel's v2 transport and a storage service behind it. It reads
+    /// the header the client submits, takes the input from the client's buffer as the kernel
+    /// copies it, and writes the completion `answer` gives into the slice; every other call
+    /// goes to the fake kernel (which allocates the buffer).
+    struct V2Kernel {
+        kernel: FakeKernel,
+        /// The client's buffer, as the kernel's pinned frames.
+        buffer: (*mut u8, usize),
+        /// Each request: its header and the input the service was given.
+        seen: std::vec::Vec<(V2Header, std::vec::Vec<u8>)>,
+        /// The bytes written into the slice, polled as their count.
+        done: Option<u64>,
+        /// A status the next submit is refused with.
+        refuse: Option<u64>,
+        answer: fn(&V2Header, &[u8]) -> std::vec::Vec<u8>,
+    }
+
+    impl Syscalls for V2Kernel {
+        fn syscall(&mut self, nr: u64, args: [u64; 6]) -> u64 {
+            use clean_slate_native_abi::storage_v2::V2_MAX_SLICE_BYTES;
+            if nr != SYSCALL_NR_CAP_OBJECT {
+                return self.kernel.syscall(nr, args);
+            }
+            match args[0] {
+                OBJECT_SUBOP_SUBMIT_V2 => {
+                    if let Some(status) = self.refuse.take() {
+                        return status;
+                    }
+                    assert_eq!(args[3], V2_HEADER_BYTES as u64);
+                    // SAFETY: the client passes its live header.
+                    let bytes = unsafe { std::slice::from_raw_parts(args[2] as *const u8, 80) };
+                    let Ok(header) = V2Header::decode(bytes) else {
+                        return STATUS_EINVAL;
+                    };
+                    let capacity = args[5];
+                    if check_slice(&header, capacity, self.buffer.1 as u64).is_err()
+                        || capacity > V2_MAX_SLICE_BYTES as u64
+                    {
+                        return STATUS_EINVAL;
+                    }
+                    // SAFETY: `buffer` is the client's live buffer, and the slice is inside it.
+                    let slice = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            self.buffer.0.add(header.buffer_offset as usize),
+                            capacity as usize,
+                        )
+                    };
+                    let input = slice[..header.copy_in_len() as usize].to_vec();
+                    let reply = (self.answer)(&header, &input);
+                    // A faulty service's answer past the slice is cut, and polled at its length.
+                    let fits = reply.len().min(slice.len());
+                    slice[..fits].copy_from_slice(&reply[..fits]);
+                    self.seen.push((header, input));
+                    self.done = Some(reply.len() as u64);
+                    0x700
+                }
+                OBJECT_SUBOP_POLL if args[1] == 0x700 => self.done.take().unwrap_or(STATUS_EINVAL),
+                _ => self.kernel.syscall(nr, args),
+            }
+        }
+    }
+
+    fn completion(header: &V2Header, status: V2Status, output: &[u8]) -> std::vec::Vec<u8> {
+        let mut reply = V2Completion {
+            status,
+            sequence: header.sequence,
+            generation: 77,
+            returned: output.len() as u64,
+        }
+        .encode()
+        .to_vec();
+        reply.extend_from_slice(output);
+        reply
+    }
+
+    /// Today's storage service: every request `Unsupported`.
+    fn unsupported(header: &V2Header, _: &[u8]) -> std::vec::Vec<u8> {
+        completion(header, V2Status::Unsupported, &[])
+    }
+
+    fn v2_kernel(answer: fn(&V2Header, &[u8]) -> std::vec::Vec<u8>) -> (V2Kernel, SharedBuffer) {
+        let mut kernel = FakeKernel::new();
+        let mut buffer = SharedBuffer::allocate(&mut kernel, 8192).unwrap();
+        let bytes = buffer.bytes();
+        let sys = V2Kernel {
+            buffer: (bytes.as_mut_ptr(), bytes.len()),
+            kernel,
+            seen: std::vec::Vec::new(),
+            done: None,
+            refuse: None,
+            answer,
+        };
+        (sys, buffer)
+    }
+
+    const FOLDER: V2Target = V2Target {
+        id: (1 << 63) + 5,
+        epoch: 5,
+    };
+
+    /// #537: a lookup goes out with its name in the slice and comes back with its record; the
+    /// client numbers its requests and checks each completion answers its own.
+    #[test]
+    fn a_v2_lookup_round_trips_through_the_slice() {
+        use clean_slate_native_abi::object::FolderEntryKind;
+        use clean_slate_native_abi::storage_v2::V2Record;
+        fn found(header: &V2Header, input: &[u8]) -> std::vec::Vec<u8> {
+            let mut record = [0u8; 300];
+            let len = V2Record {
+                dataset: 1,
+                id: (1 << 63) + 9,
+                epoch: 9,
+                size: 3,
+                revision: 2,
+                kind: FolderEntryKind::File,
+                name: input,
+            }
+            .encode_into(&mut record)
+            .unwrap();
+            completion(header, V2Status::Ok, &record[..len])
+        }
+        let (mut sys, mut buffer) = v2_kernel(found);
+        let mut client = StorageV2::new(0x48, &mut buffer, 4000, 512).unwrap();
+        let long = [b'n'; 255];
+        for (index, name) in [&b"note.txt"[..], &long].into_iter().enumerate() {
+            let reply = client.lookup(&mut sys, FOLDER, name).unwrap();
+            assert_eq!((reply.status, reply.generation), (V2Status::Ok, 77));
+            let (record, len) = V2Record::decode(reply.output).unwrap();
+            assert_eq!((record.name, len), (name, reply.output.len()));
+            let (header, input) = &sys.seen[index];
+            assert_eq!(header.op, V2Op::Lookup);
+            assert_eq!(header.sequence, index as u64 + 1);
+            assert_eq!((header.object_id, header.epoch), (FOLDER.id, FOLDER.epoch));
+            assert_eq!(header.buffer_offset, 4000);
+            assert_eq!(&input[..], name);
+        }
+    }
+
+    /// #537: every operation reaches the service with its fields and input, and today's
+    /// service answers each `Unsupported`.
+    #[test]
+    fn every_v2_operation_reaches_the_service_and_is_unsupported_today() {
+        use clean_slate_native_abi::storage_v2::{decode_v2_rename, V2_NO_REVISION_CHECK};
+        let (mut sys, mut buffer) = v2_kernel(unsupported);
+        let mut client = StorageV2::new(0x48, &mut buffer, 0, 8192).unwrap();
+        let file = V2Target {
+            id: (1 << 63) + 9,
+            epoch: 9,
+        };
+        let other = V2Target {
+            id: (1 << 63) + 6,
+            epoch: 6,
+        };
+        let data = [7u8; 1000];
+        let check = V2_NO_REVISION_CHECK;
+        let replies = [
+            client.lookup(&mut sys, FOLDER, b"a").map(|r| r.status),
+            client.list(&mut sys, FOLDER, b"", 64, 3).map(|r| r.status),
+            client
+                .list(&mut sys, FOLDER, b"m", 1, check)
+                .map(|r| r.status),
+            client
+                .create_file(&mut sys, FOLDER, b"f", 4)
+                .map(|r| r.status),
+            client
+                .create_folder(&mut sys, FOLDER, b"d", check)
+                .map(|r| r.status),
+            client.read_at(&mut sys, file, 4096, 1000).map(|r| r.status),
+            client
+                .write_at(&mut sys, file, 4096, &data, check)
+                .map(|r| r.status),
+            client.truncate(&mut sys, file, 10, check).map(|r| r.status),
+            client
+                .rename(&mut sys, FOLDER, b"f", other, b"g", check)
+                .map(|r| r.status),
+            client
+                .remove(&mut sys, FOLDER, b"g", check)
+                .map(|r| r.status),
+            client.commit(&mut sys, file).map(|r| r.status),
+            client
+                .open_folder(&mut sys, other, Rights::READ)
+                .map(|r| r.status),
+            client.create_temporary(&mut sys, FOLDER).map(|r| r.status),
+            client
+                .link(&mut sys, file, FOLDER.id, b"saved", check)
+                .map(|r| r.status),
+        ];
+        for reply in replies {
+            assert_eq!(reply, Ok(V2Status::Unsupported));
+        }
+        let ops: std::vec::Vec<V2Op> = sys.seen.iter().map(|(header, _)| header.op).collect();
+        assert_eq!(
+            ops,
+            [
+                V2Op::Lookup,
+                V2Op::List,
+                V2Op::List,
+                V2Op::CreateFile,
+                V2Op::CreateFolder,
+                V2Op::ReadAt,
+                V2Op::WriteAt,
+                V2Op::Truncate,
+                V2Op::Rename,
+                V2Op::Remove,
+                V2Op::Commit,
+                V2Op::OpenFolder,
+                V2Op::CreateTemporary,
+                V2Op::Link,
+            ]
+        );
+        let (list, cursor) = &sys.seen[1];
+        assert_eq!((list.arg, list.expected_revision, cursor.len()), (64, 3, 0));
+        assert_eq!(&sys.seen[2].1[..], b"m");
+        let (read, input) = &sys.seen[5];
+        assert_eq!((read.arg, read.input_len, input.len()), (4096, 1000, 0));
+        assert_eq!(&sys.seen[6].1[..], &data[..]);
+        let (rename, payload) = &sys.seen[8];
+        assert_eq!(
+            (rename.arg, rename.destination_epoch),
+            (other.id, other.epoch)
+        );
+        assert_eq!(decode_v2_rename(payload), Ok((&b"f"[..], &b"g"[..])));
+        assert_eq!(sys.seen[11].0.arg, u64::from(Rights::READ.bits()));
+        let (link, name) = &sys.seen[13];
+        assert_eq!(
+            (link.object_id, link.arg, &name[..]),
+            (file.id, FOLDER.id, &b"saved"[..])
+        );
+    }
+
+    /// #537: a request the protocol refuses is never submitted, and a completion that does not
+    /// answer the request, or does not fit the slice, is an error, never a reply.
+    #[test]
+    fn a_v2_client_refuses_bad_requests_and_bad_completions() {
+        use clean_slate_native_abi::status::STATUS_EACCES;
+        let (mut sys, mut buffer) = v2_kernel(unsupported);
+        assert!(StorageV2::new(0x48, &mut buffer, 0, 31).is_err());
+        assert!(StorageV2::new(0x48, &mut buffer, 8000, 193).is_err());
+        assert!(StorageV2::new(0x48, &mut buffer, usize::MAX - 8, 64).is_err());
+        let mut client = StorageV2::new(0x48, &mut buffer, 0, 64).unwrap();
+        let einval = Err(Error::Failed(STATUS_EINVAL));
+        assert_eq!(
+            client
+                .lookup(&mut sys, FOLDER, &[b'n'; 256])
+                .map(|r| r.status),
+            Err(Error::Failed(STATUS_ENAMETOOLONG))
+        );
+        assert_eq!(
+            client.lookup(&mut sys, FOLDER, b"..").map(|r| r.status),
+            einval
+        );
+        assert_eq!(
+            client
+                .list(&mut sys, FOLDER, b"", 65, u64::MAX)
+                .map(|r| r.status),
+            einval
+        );
+        assert_eq!(
+            client
+                .write_at(&mut sys, FOLDER, 0, &[0; 65], u64::MAX)
+                .map(|r| r.status),
+            einval,
+            "the input does not fit the slice"
+        );
+        assert_eq!(
+            client
+                .write_at(&mut sys, FOLDER, u64::MAX, &[0; 2], u64::MAX)
+                .map(|r| r.status),
+            einval,
+            "the range passes a u64 offset"
+        );
+        assert!(sys.seen.is_empty(), "nothing was submitted");
+
+        fn wrong_sequence(header: &V2Header, _: &[u8]) -> std::vec::Vec<u8> {
+            let other = V2Header {
+                sequence: header.sequence + 1,
+                ..*header
+            };
+            completion(&other, V2Status::Ok, &[])
+        }
+        fn miscounted(header: &V2Header, _: &[u8]) -> std::vec::Vec<u8> {
+            let mut reply = completion(header, V2Status::Ok, &[1, 2, 3]);
+            reply.pop();
+            reply
+        }
+        fn too_long(header: &V2Header, _: &[u8]) -> std::vec::Vec<u8> {
+            completion(header, V2Status::Ok, &[0; 40])
+        }
+        fn short(header: &V2Header, _: &[u8]) -> std::vec::Vec<u8> {
+            completion(header, V2Status::Ok, &[])[..31].to_vec()
+        }
+        for answer in [wrong_sequence, miscounted, too_long, short] {
+            let (mut sys, mut buffer) = v2_kernel(answer);
+            let mut client = StorageV2::new(0x48, &mut buffer, 0, 64).unwrap();
+            assert_eq!(
+                client.commit(&mut sys, FOLDER).map(|r| r.status),
+                Err(Error::Failed(STATUS_EIO))
+            );
+        }
+
+        // The kernel's refusal is the call's error.
+        let (mut sys, mut buffer) = v2_kernel(unsupported);
+        sys.refuse = Some(STATUS_EACCES);
+        let mut client = StorageV2::new(0x48, &mut buffer, 0, 64).unwrap();
+        assert_eq!(
+            client.commit(&mut sys, FOLDER).map(|r| r.status),
+            Err(Error::Failed(STATUS_EACCES))
+        );
+    }
+
+    /// #665: a submit the kernel's request queue has no slot for is `EAGAIN`, which fails
+    /// [`Error::WouldBlock`] on every submit path (a request frame, a shared buffer, v2), with
+    /// nothing staged, and the same call made again goes through. `ENOSPC` is never taken for
+    /// a busy queue: at submit or at completion (the store's live-byte budget) it is
+    /// `Failed(ENOSPC)`, so a caller that retries `WouldBlock` cannot retry a full store.
+    #[test]
+    fn a_queue_refusal_is_would_block_and_no_space_is_not() {
+        use crate::buffer::SharedBuffer;
+        use clean_slate_native_abi::status::STATUS_EAGAIN;
+        let mut sys = FakeKernel::new();
+        sys.grant_object(OBJECT.handle(), OBJECT.id(), true);
+        sys.answer_next(SYSCALL_NR_CAP_OBJECT, STATUS_EAGAIN);
+        assert_eq!(OBJECT.write_at(&mut sys, 0, b"x"), Err(Error::WouldBlock));
+        assert_eq!(sys.object_staged(OBJECT.id()), None);
+        OBJECT.write_at(&mut sys, 0, b"x").unwrap();
+        sys.answer_next(SYSCALL_NR_CAP_OBJECT, STATUS_ENOSPC);
+        assert_eq!(
+            OBJECT.write_at(&mut sys, 0, b"x"),
+            Err(Error::Failed(STATUS_ENOSPC))
+        );
+
+        let buffer = SharedBuffer::allocate(&mut sys, 4096).unwrap();
+        sys.answer_next(SYSCALL_NR_CAP_OBJECT, STATUS_EAGAIN);
+        assert_eq!(
+            OBJECT.write_from(&mut sys, 0, buffer.handle(), 0, 16),
+            Err(Error::WouldBlock)
+        );
+
+        sys.set_object_budget(8);
+        assert_eq!(
+            OBJECT.write_at(&mut sys, 0, b"too many bytes"),
+            Err(Error::Failed(STATUS_ENOSPC))
+        );
+
+        let (mut sys, mut buffer) = v2_kernel(unsupported);
+        sys.refuse = Some(STATUS_EAGAIN);
+        let mut client = StorageV2::new(0x48, &mut buffer, 0, 64).unwrap();
+        assert_eq!(
+            client.commit(&mut sys, FOLDER).map(|r| r.status),
+            Err(Error::WouldBlock)
+        );
+        assert_eq!(
+            client.commit(&mut sys, FOLDER).map(|r| r.status),
+            Ok(V2Status::Unsupported)
+        );
+        sys.refuse = Some(STATUS_ENOSPC);
+        assert_eq!(
+            client.commit(&mut sys, FOLDER).map(|r| r.status),
+            Err(Error::Failed(STATUS_ENOSPC))
+        );
     }
 }

@@ -176,13 +176,17 @@ pub enum Event {
     },
     // ---- end display settings (#473) --------------------------------------------------------
     /// `PickerBegin` (0x8A00, `FILE_PICKER`, #458): to the file picker: the kernel opened a
-    /// pick session; show a picker in `mode`.
-    PickerBegin { mode: PickMode },
-    /// `PickerResult` (0x8A01, `FILE_PICKER`, #458): to the app that sent `PickerOpen`.
-    PickerResult { outcome: PickOutcome },
+    /// pick session, numbered `serial` by the compositor (#572); show a picker in `mode`.
+    PickerBegin { serial: Serial, mode: PickMode },
+    /// `PickerResult` (0x8A03, `FILE_PICKER`, #458): to the app that sent `PickerOpen`,
+    /// quoting that request's `serial` (#572).
+    PickerResult {
+        serial: Serial,
+        outcome: PickOutcome,
+    },
     /// `PickerCancel` (0x8A02, `FILE_PICKER`, #458): to the file picker: the app that asked
-    /// is gone; close the picker.
-    PickerCancel,
+    /// in pick session `serial` is gone; close that pick's picker.
+    PickerCancel { serial: Serial },
 }
 
 impl Event {
@@ -222,7 +226,7 @@ impl Event {
             Self::DisplayModeOffered { .. } => OP_DISPLAY_MODE_OFFERED,
             Self::PickerBegin { .. } => OP_PICKER_BEGIN,
             Self::PickerResult { .. } => OP_PICKER_RESULT,
-            Self::PickerCancel => OP_PICKER_CANCEL,
+            Self::PickerCancel { .. } => OP_PICKER_CANCEL,
         }
     }
 
@@ -416,9 +420,13 @@ impl Event {
                 write_u32_le(&mut out, 12, serial.0);
                 clipboard::encode_data(&mut out, offset, &chunk, false)?;
             }
-            Self::PickerBegin { mode } => out[12] = mode.as_u8(),
-            Self::PickerResult { outcome } => picker::encode_outcome(&mut out, &outcome),
-            Self::PickerCancel => {}
+            Self::PickerBegin { serial, mode } => {
+                picker::encode_open(&mut out, serial, mode, false)?
+            }
+            Self::PickerResult { serial, outcome } => {
+                picker::encode_outcome(&mut out, serial, &outcome, false)?
+            }
+            Self::PickerCancel { serial } => picker::encode_cancel(&mut out, serial)?,
         }
         Ok(out)
     }
@@ -556,13 +564,19 @@ impl Event {
             OP_CLIPBOARD_REQUEST | OP_CLIPBOARD_PASTE | OP_CLIPBOARD_DATA => {
                 Self::decode_clipboard_body(opcode, bytes).map_err(|c| decode_error(c, bytes))?
             }
-            OP_PICKER_BEGIN => Self::PickerBegin {
-                mode: picker::decode_mode(bytes).map_err(|c| decode_error(c, bytes))?,
+            OP_PICKER_BEGIN => {
+                let (serial, mode) =
+                    picker::decode_open(bytes, false).map_err(|c| decode_error(c, bytes))?;
+                Self::PickerBegin { serial, mode }
+            }
+            OP_PICKER_RESULT => {
+                let (serial, outcome) =
+                    picker::decode_outcome(bytes, false).map_err(|c| decode_error(c, bytes))?;
+                Self::PickerResult { serial, outcome }
+            }
+            OP_PICKER_CANCEL => Self::PickerCancel {
+                serial: picker::decode_serial(bytes, false).map_err(|c| decode_error(c, bytes))?,
             },
-            OP_PICKER_RESULT => Self::PickerResult {
-                outcome: picker::decode_outcome(bytes).map_err(|c| decode_error(c, bytes))?,
-            },
-            OP_PICKER_CANCEL => Self::PickerCancel,
             _ => return Err(decode_error(ProtocolError::UnknownOpcode, bytes)),
         };
         Ok(Tagged { tag, message })

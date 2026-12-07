@@ -4,6 +4,9 @@
 //! re-exports them and adds the storage service's request frame.
 
 pub use clean_slate_native_abi::object::*;
+use clean_slate_native_abi::storage_v2::{
+    OBJECT_OP_V2_REQUEST, OBJECT_REQUEST_V2, V2_MAX_DATA_BYTES,
+};
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,9 +93,13 @@ impl ObjectServiceRequest {
         let flags = u64::from_le_bytes(bytes[48..56].try_into().unwrap());
         let app = u64::from_le_bytes(bytes[56..64].try_into().unwrap());
         let directory = u64::from_le_bytes(bytes[64..72].try_into().unwrap());
+        // #537: a v2 frame has its own op and flags, and neither is ever seen without the
+        // other, so no v2 request decodes as a v1 one.
+        let v2 = op == OBJECT_OP_V2_REQUEST;
         let max = match flags {
-            0 => OBJECT_MAX_PAYLOAD_BYTES,
-            OBJECT_REQUEST_STAGED => OBJECT_MAX_BUFFER_PAYLOAD_BYTES,
+            0 if !v2 => OBJECT_MAX_PAYLOAD_BYTES,
+            OBJECT_REQUEST_STAGED if !v2 => OBJECT_MAX_BUFFER_PAYLOAD_BYTES,
+            OBJECT_REQUEST_V2 if v2 => V2_MAX_DATA_BYTES,
             _ => return Err(ObjectServiceDecodeError::UnknownFlags),
         };
         if len > max as u64 {
@@ -177,6 +184,38 @@ mod tests {
         assert_eq!(
             ObjectServiceRequest::decode(&request.encode()),
             Err(ObjectServiceDecodeError::UnknownFlags)
+        );
+    }
+
+    /// #537: a v2 frame decodes only with both its op and its flags, up to the v2 data limit;
+    /// a v1 frame never carries either.
+    #[test]
+    fn a_v2_frame_needs_its_op_and_its_flags() {
+        let mut request = ObjectServiceRequest::new(9, OBJECT_OP_V2_REQUEST, 7, 8);
+        request.flags = OBJECT_REQUEST_V2;
+        assert_eq!(ObjectServiceRequest::decode(&request.encode()), Ok(request));
+        request.len = V2_MAX_DATA_BYTES as u64;
+        assert_eq!(ObjectServiceRequest::decode(&request.encode()), Ok(request));
+        request.len += 1;
+        assert_eq!(
+            ObjectServiceRequest::decode(&request.encode()),
+            Err(ObjectServiceDecodeError::LengthOutOfRange)
+        );
+        request.len = 8;
+        for flags in [0, OBJECT_REQUEST_STAGED] {
+            request.flags = flags;
+            assert_eq!(
+                ObjectServiceRequest::decode(&request.encode()),
+                Err(ObjectServiceDecodeError::UnknownFlags),
+                "a v2 op without the v2 flags"
+            );
+        }
+        let mut v1 = ObjectServiceRequest::new(9, OBJECT_OP_WRITE_AT, 7, 8);
+        v1.flags = OBJECT_REQUEST_V2;
+        assert_eq!(
+            ObjectServiceRequest::decode(&v1.encode()),
+            Err(ObjectServiceDecodeError::UnknownFlags),
+            "the v2 flags on a v1 op"
         );
     }
 

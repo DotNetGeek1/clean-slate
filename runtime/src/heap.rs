@@ -27,9 +27,9 @@
 //!
 //! An allocation the program cannot do without (anything but a `try_reserve`) that the heap
 //! refuses ends in the program's `#[alloc_error_handler]`. Native apps call
-//! [`exit_out_of_memory`] there: one console line saying why, then the exit gate
-//! ([`process::exit`]) rather than a null dereference, and the row's restart policy starts a
-//! fresh instance.
+//! [`exit_out_of_memory`] there: one console line saying why, then the exit gate with a
+//! nonzero code ([`process::exit_with`]) rather than a null dereference, and the row's restart
+//! policy starts a fresh instance.
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
@@ -408,15 +408,20 @@ pub fn out_of_memory_line(tag: &str, layout: Layout, usage: Option<MemoryUsage>)
     }
 }
 
+/// The exit code [`exit_out_of_memory`] ends the process with: nonzero, so a one-shot boot
+/// row (#568) that runs out of memory is a failure, and a parent reads it from `Child::wait`.
+const OUT_OF_MEMORY_EXIT_CODE: u32 = 1;
+
 /// What a native app's `#[alloc_error_handler]` does: writes [`out_of_memory_line`] to
-/// `console` (when it has one) and exits normally, so the row's restart policy brings the app
-/// back. Nothing here allocates.
+/// `console` (when it has one) and exits through the exit gate with a nonzero code, so the
+/// row's restart policy brings the app back and a one-shot row's end is a failure, not done.
+/// Nothing here allocates.
 pub fn exit_out_of_memory(console: Option<u64>, tag: &str, layout: Layout) -> ! {
     if let Some(handle) = console {
         let line = out_of_memory_line(tag, layout, usage(&mut Kernel));
         let _ = Console::new(handle).send(&mut Kernel, line.as_bytes());
     }
-    process::exit();
+    process::exit_with(OUT_OF_MEMORY_EXIT_CODE);
 }
 
 #[cfg(test)]

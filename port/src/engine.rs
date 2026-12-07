@@ -35,6 +35,9 @@ pub enum RegistrationError {
     Params(PortParamError),
     AlreadyRegistered,
     RegistryFull,
+    /// #569: the pool's free slots cannot cover what the live ports and this one may still
+    /// claim (each its `max_connections` less the connections held for its resource).
+    PoolFull,
     ServerNotLive,
 }
 
@@ -166,6 +169,9 @@ struct Connection {
     generation: u32,
     state: ConnState,
     port: PortKey,
+    /// The port's resource: a connection left `ServerGone` still counts against the
+    /// reservation of the port that serves that resource next (#569).
+    resource: ResourceRef,
     client: HolderId,
     client_generation: u64,
     client_domain: u64,
@@ -183,11 +189,14 @@ const NO_PORT: PortKey = PortKey {
     generation: 0,
 };
 
+const NO_RESOURCE: ResourceRef = ResourceRef::graphics(0, 0);
+
 impl Connection {
     const EMPTY: Self = Self {
         generation: 0,
         state: ConnState::Free,
         port: NO_PORT,
+        resource: NO_RESOURCE,
         client: HolderId::KERNEL,
         client_generation: 0,
         client_domain: 0,
@@ -244,7 +253,7 @@ impl<B: Copy> Port<B> {
     const EMPTY: Self = Self {
         generation: 0,
         live: false,
-        resource: ResourceRef::graphics(0, 0),
+        resource: NO_RESOURCE,
         rights: PortRights {
             connect: Rights::empty(),
             serve: Rights::empty(),
@@ -330,6 +339,14 @@ impl<const PORTS: usize, const CONNS: usize, B: Copy + PartialEq> PortCore<PORTS
             .ok_or(RegistrationError::RegistryFull)?;
         if server == HolderId::KERNEL || server_generation == 0 {
             return Err(RegistrationError::ServerNotLive);
+        }
+        // #569: the free slots must cover what every live port and this one may still claim.
+        // Retired slots are not free, and slots held for a resource no live port serves
+        // (connections a gone server left) match no reservation, so neither is handed out
+        // twice; this resource's own leftovers count against its new quota.
+        let claim = usize::from(params.max_connections).saturating_sub(self.held_for(resource));
+        if self.free_slots() < self.unused_reservations(None) + claim {
+            return Err(RegistrationError::PoolFull);
         }
         let port = &mut self.ports[index];
         port.generation += 1;
@@ -420,18 +437,31 @@ impl<const PORTS: usize, const CONNS: usize, B: Copy + PartialEq> PortCore<PORTS
             .authorize(caller.holder, handle, port.resource, rights.connect)
             .map_err(capability_error)?;
         let key = self.key(port_index);
-        let bound = |conn: &&Connection| conn.state != ConnState::Free && conn.port == key;
+        // #569: the per-holder limit counts the holder's connections for the resource across
+        // every server instance, those a gone server left included, so reconnecting after each
+        // restart without closing the dead connection gains a holder nothing. A client closes
+        // its dead connection before it connects again (`LiveConsoleStream::tend`).
         let per_holder = self
             .connections
             .iter()
-            .filter(bound)
-            .filter(|conn| conn.client == caller.holder)
+            .filter(|conn| {
+                conn.state != ConnState::Free
+                    && conn.client == caller.holder
+                    && conn.resource.class == port.resource.class
+                    && conn.resource.id == port.resource.id
+            })
             .count();
         if per_holder >= usize::from(port.params.max_connections_per_holder) {
             return Err(PortError::NoSpace);
         }
-        if self.connections.iter().filter(bound).count() >= usize::from(port.params.max_connections)
-        {
+        // #569: the quota covers every connection held for the resource, those a gone server
+        // left included, so no port's clients take more than its reservation.
+        if self.held_for(port.resource) >= usize::from(port.params.max_connections) {
+            return Err(PortError::NoSpace);
+        }
+        let resource = port.resource;
+        // #569: never the slot another live port's clients may still need.
+        if self.free_slots() <= self.unused_reservations(Some(port_index)) {
             return Err(PortError::NoSpace);
         }
         let index = self
@@ -443,6 +473,7 @@ impl<const PORTS: usize, const CONNS: usize, B: Copy + PartialEq> PortCore<PORTS
         conn.generation += 1;
         conn.state = ConnState::Open;
         conn.port = key;
+        conn.resource = resource;
         conn.client = caller.holder;
         conn.client_generation = caller.generation;
         conn.client_domain = caller.domain;
@@ -957,6 +988,25 @@ impl<const PORTS: usize, const CONNS: usize, B: Copy + PartialEq> PortCore<PORTS
     }
 
     #[cfg(test)]
+    pub(crate) fn held_for_test(&self, resource: ResourceRef) -> usize {
+        self.held_for(resource)
+    }
+
+    /// Connections `holder` holds for `resource` across server instances.
+    #[cfg(test)]
+    pub(crate) fn held_by_for_test(&self, holder: HolderId, resource: ResourceRef) -> usize {
+        self.connections
+            .iter()
+            .filter(|conn| {
+                conn.state != ConnState::Free
+                    && conn.client == holder
+                    && conn.resource.class == resource.class
+                    && conn.resource.id == resource.id
+            })
+            .count()
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_connection_generation_for_test(&mut self, index: usize, generation: u32) {
         self.connections[index].generation = generation;
     }
@@ -980,6 +1030,20 @@ impl<const PORTS: usize, const CONNS: usize, B: Copy + PartialEq> PortCore<PORTS
     /// Structural invariants the property test checks after every operation.
     #[cfg(test)]
     pub(crate) fn check_invariants(&self) -> Result<(), String> {
+        // #569: every live port can still reach its quota. A retired slot (one connected
+        // through `u32::MAX` times) is gone from the pool for good, so the promise holds less
+        // the retired slots: past that, connects fail closed (`NoSpace`), never over the pool.
+        let retired = self
+            .connections
+            .iter()
+            .filter(|conn| conn.state == ConnState::Free && conn.generation == u32::MAX)
+            .count();
+        let (free, unused) = (self.free_slots(), self.unused_reservations(None));
+        if free + retired < unused {
+            return Err(format!(
+                "{free} free slots for {unused} unused reservations"
+            ));
+        }
         for (port_index, port) in self.ports.iter().enumerate() {
             if !port.live {
                 if port.requests.iter().any(Request::is_live) {
@@ -1054,6 +1118,42 @@ impl<const PORTS: usize, const CONNS: usize, B: Copy + PartialEq> PortCore<PORTS
         let index = usize::from(key.slot);
         let port = self.ports.get(index)?;
         (port.live && port.generation == key.generation).then_some(index)
+    }
+
+    /// #569: connections held for `resource` (class and id): its live port's, and those left
+    /// `ServerGone` by an earlier server of the same resource.
+    fn held_for(&self, resource: ResourceRef) -> usize {
+        self.connections
+            .iter()
+            .filter(|conn| {
+                conn.state != ConnState::Free
+                    && conn.resource.class == resource.class
+                    && conn.resource.id == resource.id
+            })
+            .count()
+    }
+
+    /// Slots a connect can take: free and not retired. A retired slot shrinks the pool for good;
+    /// the reservations promise every live port its quota only while none has retired.
+    fn free_slots(&self) -> usize {
+        self.connections
+            .iter()
+            .filter(|conn| conn.state == ConnState::Free && conn.generation != u32::MAX)
+            .count()
+    }
+
+    /// #569: what the live ports but `except` may still claim: each one's `max_connections`
+    /// less the connections [`Self::held_for`] its resource.
+    fn unused_reservations(&self, except: Option<usize>) -> usize {
+        self.ports
+            .iter()
+            .enumerate()
+            .filter(|(index, port)| Some(*index) != except && port.live)
+            .map(|(_, port)| {
+                usize::from(port.params.max_connections)
+                    .saturating_sub(self.held_for(port.resource))
+            })
+            .sum()
     }
 
     fn port_for(&self, class: ResourceClass, id: u64) -> Option<usize> {
@@ -1280,6 +1380,7 @@ impl<const PORTS: usize, const CONNS: usize, B: Copy + PartialEq> PortCore<PORTS
         let conn = &mut self.connections[index];
         conn.state = ConnState::Free;
         conn.port = NO_PORT;
+        conn.resource = NO_RESOURCE;
         conn.client = HolderId::KERNEL;
         conn.client_generation = 0;
         conn.client_domain = 0;

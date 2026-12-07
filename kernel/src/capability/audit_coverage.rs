@@ -45,8 +45,10 @@ const GATEWAYS: [&str; 4] = [
 ];
 
 /// Calls that put a record in the audit ring, and the local helpers that wrap them.
-const RECORDERS: [&str; 9] = [
+const RECORDERS: [&str; 10] = [
     "audit::record(",
+    // #623: `record`, saying whether the ring kept the record.
+    "audit::record_kept(",
     "record_decision(",
     "record_kernel_revoke(",
     "record_network_audit(",
@@ -195,9 +197,38 @@ const COVERAGE: &[(&str, &str, Coverage)] = &[
     ("capability/object.rs", "mint_folder", Records),
     // #458: the picker's grant records a `Delegate` and the requester's file access.
     ("capability/object.rs", "mint_pick", Records),
+    // #459: a caller without `Grant::OpenWith` is recorded as a refused `Delegate`; the lookup
+    // is authorized and recorded by `authorize_object_op`.
+    ("capability/object.rs", "handle_hand_over", Records),
+    // #459: a stage whose parent capability no longer holds the rights is a refused
+    // `Delegate`; a staged one is recorded when it is minted.
+    ("service/handover.rs", "stage_polled", Records),
+    // #459: init's lifecycle control is checked here; a refused arm is a refused `Delegate`.
+    ("service/handover.rs", "arm_for_start", Records),
+    // #459: init's lifecycle control is checked (and recorded) here; a discarded stage is a
+    // refused `Delegate` naming its file and row.
+    ("service/handover.rs", "discard_for_start", Records),
+    // #459: the mint while the launch page is written records a refusal at once; a minted
+    // hand-over is recorded by `finish_start` once the start's outcome is known.
+    ("service/handover.rs", "attach_for_launch", Records),
+    // #459: the hand-over's `Delegate`, the receiver's ledger read, or the refusal.
+    ("service/handover.rs", "finish_start", Records),
     // #458: a file handle's folder is its parent's; the handle's use is authorized and
     // recorded by `authorize_current_class`, and a ledgered refusal records an access.
-    ("capability/object.rs", "authorize_object_op", Records),
+    // #537: `authorize_object_op` and the v2 submit go through this for an explicit holder.
+    ("capability/object.rs", "authorize_object_op_for", Records),
+    // #561: the service role check is recorded by `authorize_service_role`; the table is read
+    // again only to decide the report (`record_app_report`), whose install or removal records
+    // this function writes.
+    ("capability/object.rs", "handle_record_app", Records),
+    // #623: the service role check is recorded by `authorize_service_role`; the table is read
+    // again only to decide the report (`repeats_lost_event`), whose record this function
+    // writes.
+    (
+        "capability/object.rs",
+        "handle_report_repeats_lost",
+        Records,
+    ),
     (
         "capability/process_control.rs",
         "target_for_denied_log",

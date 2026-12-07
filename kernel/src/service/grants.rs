@@ -18,9 +18,9 @@ pub(crate) trait BootstrapGrantAuthority {
     fn grant_audit_store(&mut self, pid: u64) -> Result<u64, &'static str>;
     /// Returns the console IPC send handle.
     fn grant_console(&mut self, pid: u64) -> Result<u64, &'static str>;
-    /// #410: returns the `READ` handles on the home directory's and the `Documents/` folder's
-    /// name tables, for the ledger's file names.
-    fn grant_ledger_names(&mut self, pid: u64) -> Result<(u64, u64), &'static str>;
+    /// #410: returns the names-only handles on the home directory's and the `Documents/` folder's
+    /// name tables, and (#561) on the apps folder, for the ledger's file names.
+    fn grant_ledger_names(&mut self, pid: u64) -> Result<(u64, u64, u64), &'static str>;
 }
 
 /// Which client role a graphics role grant gives on the live compositor's port.
@@ -59,9 +59,9 @@ pub(crate) trait InstanceGrantAuthority {
         pid: u64,
         role: ConsoleClientRole,
     ) -> Result<(), &'static str>;
-    /// `LAUNCH_CONNECT` on init's launcher port (#237), with `LAUNCH_POWER` when `power` (the
-    /// row also holds `Grant::LauncherPower`, #375).
-    fn grant_launcher_client(&mut self, pid: u64, power: bool) -> Result<(), &'static str>;
+    /// `LAUNCH_CONNECT` on init's launcher port (#237), with the rights of `role`
+    /// ([`LauncherRole`]).
+    fn grant_launcher_client(&mut self, pid: u64, role: LauncherRole) -> Result<(), &'static str>;
     /// The network client entitlement and, when a network instance is live, a client
     /// capability bound to it; the instance is attributed to its row for the per-app network
     /// policy (#353). With `stats` (the row also holds `Grant::NetworkStats`, #378) both carry
@@ -72,8 +72,20 @@ pub(crate) trait InstanceGrantAuthority {
     /// #410: registers the privacy-ledger port for the instance and grants it `AUDIT_READ`
     /// there, the port's serve right.
     fn grant_ledger_service(&mut self, pid: u64) -> Result<(), &'static str>;
-    /// #410: `LEDGER_READ` on the privacy-ledger port.
-    fn grant_ledger_reader(&mut self, pid: u64) -> Result<(), &'static str>;
+    /// #410: `LEDGER_READ` on the privacy-ledger port; with `clear` (the row also holds
+    /// `Grant::LedgerClearer`, #624) and `LEDGER_CLEAR`.
+    fn grant_ledger_reader(&mut self, pid: u64, clear: bool) -> Result<(), &'static str>;
+}
+
+/// Which launcher port client a row is (#237, #375, #600).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LauncherRole {
+    /// `Grant::LauncherClient`: `LAUNCH_CONNECT | LAUNCH_START`, list and start.
+    Client,
+    /// `Grant::LauncherClient` with `Grant::LauncherPower`: that and `LAUNCH_POWER`.
+    Power,
+    /// `Grant::LauncherStartWith`: `LAUNCH_CONNECT` alone, `START_WITH` only.
+    StartWith,
 }
 
 /// Which console port client a row is (#310, #311).
@@ -104,8 +116,8 @@ pub(crate) struct BootstrapGrantHandles {
     pub(crate) audit_reader: Option<u64>,
     pub(crate) audit_store: Option<u64>,
     pub(crate) console: Option<u64>,
-    /// The home and `Documents/` name-table handles (#410).
-    pub(crate) ledger_names: Option<(u64, u64)>,
+    /// The home, `Documents/` (#410) and apps folder (#561) names-only handles.
+    pub(crate) ledger_names: Option<(u64, u64, u64)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,7 +152,7 @@ pub(crate) fn apply_bootstrap_grants<A: BootstrapGrantAuthority>(
             Grant::LedgerService => {
                 handles.ledger_names = Some(authority.grant_ledger_names(pid)?);
             }
-            Grant::LedgerReader => {}
+            Grant::LedgerReader | Grant::LedgerClearer => {}
             Grant::BlockDevice
             | Grant::NetworkService
             | Grant::GraphicsPort
@@ -155,6 +167,7 @@ pub(crate) fn apply_bootstrap_grants<A: BootstrapGrantAuthority>(
             | Grant::ConsoleFrontEnd
             | Grant::LauncherClient
             | Grant::LauncherPower
+            | Grant::LauncherStartWith
             | Grant::NativeNetworkClient
             | Grant::NetworkStats
             | Grant::SystemObserver => {}
@@ -165,7 +178,10 @@ pub(crate) fn apply_bootstrap_grants<A: BootstrapGrantAuthority>(
             | Grant::DocumentsDirectory
             | Grant::AppState
             | Grant::AppInstaller
+            | Grant::AppNames
             | Grant::SettingsReader => {}
+            // #459: checked by `OBJECT_SUBOP_HAND_OVER` against the caller's row; no record.
+            Grant::OpenWith => {}
             // Applied by the Linux launch path while it builds the process.
             Grant::ConsoleInput | Grant::TmpObjects | Grant::NetworkClient => {}
         }
@@ -201,11 +217,15 @@ pub(crate) fn apply_instance_grants<A: InstanceGrantAuthority>(
             Grant::ConsoleFrontEnd => {
                 authority.grant_console_client(pid, ConsoleClientRole::FrontEnd)
             }
-            Grant::LauncherClient => {
-                authority.grant_launcher_client(pid, grants.contains(&Grant::LauncherPower))
+            Grant::LauncherClient if grants.contains(&Grant::LauncherPower) => {
+                authority.grant_launcher_client(pid, LauncherRole::Power)
             }
+            Grant::LauncherClient => authority.grant_launcher_client(pid, LauncherRole::Client),
             // Carried by the `LauncherClient` grant, which manifest validation puts first.
             Grant::LauncherPower => Ok(()),
+            Grant::LauncherStartWith => {
+                authority.grant_launcher_client(pid, LauncherRole::StartWith)
+            }
             Grant::NativeNetworkClient => {
                 authority.grant_native_network_client(pid, grants.contains(&Grant::NetworkStats))
             }
@@ -213,7 +233,11 @@ pub(crate) fn apply_instance_grants<A: InstanceGrantAuthority>(
             Grant::NetworkStats => Ok(()),
             Grant::SystemObserver => authority.grant_system_observer(pid),
             Grant::LedgerService => authority.grant_ledger_service(pid),
-            Grant::LedgerReader => authority.grant_ledger_reader(pid),
+            Grant::LedgerReader => {
+                authority.grant_ledger_reader(pid, grants.contains(&Grant::LedgerClearer))
+            }
+            // Carried by the `LedgerReader` grant, which manifest validation puts first (#624).
+            Grant::LedgerClearer => Ok(()),
             Grant::ObjectServiceRole
             | Grant::AuditReader
             | Grant::AuditStore
@@ -226,7 +250,9 @@ pub(crate) fn apply_instance_grants<A: InstanceGrantAuthority>(
             | Grant::DocumentsDirectory
             | Grant::AppState
             | Grant::AppInstaller
-            | Grant::SettingsReader => Ok(()),
+            | Grant::AppNames
+            | Grant::SettingsReader
+            | Grant::OpenWith => Ok(()),
         };
         result.map_err(|message| GrantFailure { grant, message })?;
     }
@@ -259,12 +285,12 @@ mod tests {
         GraphicsRole(u64, GraphicsRole),
         ConsoleService(u64),
         ConsoleClient(u64, ConsoleClientRole),
-        LauncherClient(u64, bool),
+        LauncherClient(u64, LauncherRole),
         NativeNetworkClient(u64, bool),
         SystemObserver(u64),
         LedgerNames(u64),
         LedgerService(u64),
-        LedgerReader(u64),
+        LedgerReader(u64, bool),
     }
 
     #[derive(Default)]
@@ -304,10 +330,10 @@ mod tests {
             self.outcome(Grant::Console).map(|()| 0xc0e5)
         }
 
-        fn grant_ledger_names(&mut self, pid: u64) -> Result<(u64, u64), &'static str> {
+        fn grant_ledger_names(&mut self, pid: u64) -> Result<(u64, u64, u64), &'static str> {
             self.calls.push(Call::LedgerNames(pid));
             self.outcome(Grant::LedgerService)
-                .map(|()| (0x1e01, 0x1e02))
+                .map(|()| (0x1e01, 0x1e02, 0x1e03))
         }
     }
 
@@ -367,9 +393,16 @@ mod tests {
             self.outcome(role.grant())
         }
 
-        fn grant_launcher_client(&mut self, pid: u64, power: bool) -> Result<(), &'static str> {
-            self.calls.push(Call::LauncherClient(pid, power));
-            self.outcome(Grant::LauncherClient)
+        fn grant_launcher_client(
+            &mut self,
+            pid: u64,
+            role: LauncherRole,
+        ) -> Result<(), &'static str> {
+            self.calls.push(Call::LauncherClient(pid, role));
+            self.outcome(match role {
+                LauncherRole::StartWith => Grant::LauncherStartWith,
+                LauncherRole::Client | LauncherRole::Power => Grant::LauncherClient,
+            })
         }
 
         fn grant_native_network_client(
@@ -391,8 +424,8 @@ mod tests {
             self.outcome(Grant::LedgerService)
         }
 
-        fn grant_ledger_reader(&mut self, pid: u64) -> Result<(), &'static str> {
-            self.calls.push(Call::LedgerReader(pid));
+        fn grant_ledger_reader(&mut self, pid: u64, clear: bool) -> Result<(), &'static str> {
+            self.calls.push(Call::LedgerReader(pid, clear));
             self.outcome(Grant::LedgerReader)
         }
     }
@@ -513,7 +546,7 @@ mod tests {
                 audit_reader: Some(0xad17),
                 audit_store: Some(0xad57),
                 console: Some(0xc0e5),
-                ledger_names: Some((0x1e01, 0x1e02)),
+                ledger_names: Some((0x1e01, 0x1e02, 0x1e03)),
             }
         );
     }
@@ -522,8 +555,40 @@ mod tests {
     fn a_ledger_reader_gets_its_right_once_it_is_spawned_and_nothing_at_bootstrap() {
         let mut recorder = Recorder::default();
         let handles = apply_both(&[Grant::LedgerReader], &mut recorder);
-        assert_eq!(recorder.calls, [Call::LedgerReader(7)]);
+        assert_eq!(recorder.calls, [Call::LedgerReader(7, false)]);
         assert_eq!(handles, BootstrapGrantHandles::default());
+    }
+
+    /// #624: `LedgerClearer` adds no call of its own; it rides on the reader grant, which then
+    /// carries the clear right. The shipped manifests give it to the native shells and never
+    /// to the monitor, whose reader grant stays read-only.
+    #[test]
+    fn the_ledger_clear_right_rides_on_the_reader_grant() {
+        let mut recorder = Recorder::default();
+        let handles = apply_both(&[Grant::LedgerReader, Grant::LedgerClearer], &mut recorder);
+        assert_eq!(recorder.calls, [Call::LedgerReader(7, true)]);
+        assert_eq!(handles, BootstrapGrantHandles::default());
+        use clean_slate_service_fixtures::manifest::{
+            find_service, SYSTEM_TERMINAL_DESKTOP_MANIFEST,
+        };
+        use clean_slate_service_fixtures::{
+            MONITOR_SERVICE_ID, SYSTEM_SHELL_SERVICE_ID, TERMINAL_SHELL_SERVICE_ID,
+        };
+        for (row, clear) in [
+            (SYSTEM_SHELL_SERVICE_ID, true),
+            (TERMINAL_SHELL_SERVICE_ID, true),
+            (MONITOR_SERVICE_ID, false),
+        ] {
+            let spec = find_service(SYSTEM_TERMINAL_DESKTOP_MANIFEST, row).unwrap();
+            let mut recorder = Recorder::default();
+            apply_both(spec.grants, &mut recorder);
+            let ledger: Vec<_> = recorder
+                .calls
+                .iter()
+                .filter(|call| matches!(call, Call::LedgerReader(..)))
+                .collect();
+            assert_eq!(ledger, [&Call::LedgerReader(7, clear)], "{row:?}");
+        }
     }
 
     #[test]
@@ -579,7 +644,7 @@ mod tests {
             calls(DESKTOP_SHELL_SERVICE_ID),
             [
                 Call::GraphicsRole(7, GraphicsRole::Shell),
-                Call::LauncherClient(7, true)
+                Call::LauncherClient(7, LauncherRole::Power)
             ]
         );
         assert_eq!(
@@ -673,17 +738,47 @@ mod tests {
     }
 
     /// #375: `LauncherPower` adds no call of its own; it rides on the launcher client grant.
+    /// #600: `LauncherStartWith` is a launcher grant of its own, with the narrow role.
     #[test]
     fn launcher_power_rides_on_the_launcher_client_grant() {
         let mut recorder = Recorder::default();
         apply_both(&[Grant::LauncherClient], &mut recorder);
-        assert_eq!(recorder.calls, [Call::LauncherClient(7, false)]);
+        assert_eq!(
+            recorder.calls,
+            [Call::LauncherClient(7, LauncherRole::Client)]
+        );
         let mut recorder = Recorder::default();
         apply_both(
             &[Grant::LauncherClient, Grant::LauncherPower],
             &mut recorder,
         );
-        assert_eq!(recorder.calls, [Call::LauncherClient(7, true)]);
+        assert_eq!(
+            recorder.calls,
+            [Call::LauncherClient(7, LauncherRole::Power)]
+        );
+        let mut recorder = Recorder::default();
+        apply_both(&[Grant::LauncherStartWith], &mut recorder);
+        assert_eq!(
+            recorder.calls,
+            [Call::LauncherClient(7, LauncherRole::StartWith)]
+        );
+        // The file picker's shipped row asks for the narrow role and no other launcher call.
+        let mut recorder = Recorder::default();
+        apply_both(
+            clean_slate_service_fixtures::manifest::FILE_PICKER_SERVICE_SPEC.grants,
+            &mut recorder,
+        );
+        assert!(recorder
+            .calls
+            .contains(&Call::LauncherClient(7, LauncherRole::StartWith)));
+        assert_eq!(
+            recorder
+                .calls
+                .iter()
+                .filter(|call| matches!(call, Call::LauncherClient(..)))
+                .count(),
+            1
+        );
     }
 
     /// #379: the system observer grant is one instance grant call, after launch.

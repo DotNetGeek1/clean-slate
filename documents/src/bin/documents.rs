@@ -12,7 +12,10 @@
 //! buffers this process allocates. It has no network grant. A file elsewhere in home comes
 //! only through the system's file picker (#460): the kernel mints the one file the person
 //! picks into this process's table, the store checks the handle with
-//! `runtime::picker::verified_file` before each use, and the row gains no grant for it.
+//! `runtime::picker::verified_file` before each use, and the row gains no grant for it. #459:
+//! a file a person handed this instance when starting it (the native shell's `open`, the file
+//! picker's "Open in Documents") comes the same way, minted by the kernel while the launch page
+//! is written; the page names it, and it opens over the restored document.
 //!
 //! The editor's arena (1.5 MiB) and the file being opened are on the runtime heap (#356),
 //! within the row's `memory_pages`. An allocation the app cannot do without that the heap
@@ -26,6 +29,7 @@ extern crate alloc;
 
 use alloc::boxed::Box;
 use core::alloc::Layout;
+use core::fmt::Write;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use clean_slate_documents::host::{allocate_buffers, exit_reason, Client};
@@ -35,7 +39,7 @@ use clean_slate_documents::{DocStore, ExitReason, Outcome, Session};
 use clean_slate_native_abi::desktop::{DesktopLaunchPage, DESKTOP_LAUNCH_ADDRESS, NO_CONSOLE};
 use clean_slate_runtime::console::Console;
 use clean_slate_runtime::heap::{exit_out_of_memory, RuntimeHeap};
-use clean_slate_runtime::port::{Wait, WorkSet};
+use clean_slate_runtime::port::{Deadline, Wait, WorkSet};
 use clean_slate_runtime::storage::{self, Directory};
 use clean_slate_runtime::{process, Error, Kernel};
 use clean_slate_ui::editor::Limits;
@@ -43,6 +47,15 @@ use clean_slate_ui::editor::Limits;
 /// Work-set bits: the compositor connection, and the stop notice (#374).
 const COMPOSITOR_BIT: u32 = 0;
 const STOP_BIT: u32 = 1;
+/// A bit nothing is bound to: a stop's wait for a busy storage queue sleeps on it.
+const IDLE_BIT: u32 = 2;
+/// #665: how long a stop waits between tries of a save the busy storage queue refused.
+const STOP_BUSY_WAIT_NS: u64 = 50_000_000;
+// The waits take at most a tenth of the stop grace period init gives the app.
+const _: () = assert!(
+    (clean_slate_documents::app::STOP_BUSY_TRIES as u64 - 1) * STOP_BUSY_WAIT_NS
+        <= clean_slate_native_abi::service_stop::SERVICE_STOP_GRACE_NS / 10
+);
 
 #[global_allocator]
 static HEAP: RuntimeHeap = RuntimeHeap::new();
@@ -85,6 +98,12 @@ fn run(log: &Log, boot: &DesktopLaunchPage, session: &mut Session) -> End {
     if let Ok(true) = store.ensure() {
         log.line("[DOC ] folder created\n");
     }
+    // #573, #622: a save's temporary file a crash left behind, or a file of its name, is kept.
+    if let Ok(Some(name)) = store.recover_leftover() {
+        let mut line = clean_slate_documents::text::Text::<64>::new();
+        let _ = writeln!(line, "[DOC ] leftover save kept as {name}");
+        log.line(line.as_str());
+    }
     session.app_mut().refresh(&mut store);
     // #464: the last open document, from the app's own state directory; off without it.
     let state = storage::app_state(boot).and_then(|dir| {
@@ -95,6 +114,12 @@ fn run(log: &Log, boot: &DesktopLaunchPage, session: &mut Session) -> End {
     let line = last.restore(session.app_mut(), &mut store);
     log.drain(session);
     log.line(line.as_str());
+    // #459: the one file a person handed this instance at its start opens over the restored
+    // document; the store checks its handle before reading it.
+    if let Some(file) = clean_slate_runtime::picker::handed_over(boot) {
+        session.app_mut().open_handed(&file, &mut store);
+        log.drain(session);
+    }
     let Ok(mut client) = Client::connect(Kernel, boot.graphics_resource_id) else {
         log.line("[DOC ] exit reason=connect\n");
         return End::Session(Outcome::Continue);
@@ -134,7 +159,15 @@ fn attached(
             Wait::FOREVER,
         ) {
             Ok(ready) if stop.asked(ready) => {
-                session.app_mut().stop(store);
+                // #665: a busy storage queue gets a few short waits before the text is given
+                // up on (`STOP_BUSY_TRIES`, `STOP_BUSY_WAIT_NS` apart: 200 ms at most).
+                let mut wait = || {
+                    if let Ok(now) = clean_slate_runtime::clock::monotonic(&mut Kernel) {
+                        let deadline = Deadline::after(now, STOP_BUSY_WAIT_NS);
+                        let _ = work.sleep_until(&mut Kernel, 1 << IDLE_BIT, deadline);
+                    }
+                };
+                session.app_mut().stop_waiting(store, &mut wait);
                 log.drain(session);
                 return End::Stopped;
             }

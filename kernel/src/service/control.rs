@@ -11,6 +11,7 @@ use crate::service::grants::{apply_instance_grants, GraphicsRole, InstanceGrantA
 use crate::service::lifecycle_wait::wake_lifecycle_waiters;
 use crate::service::spawn::{launch_builtin_service, LaunchContext};
 use crate::sync::global_cell::GlobalCell;
+use crate::sync::held::HeldCount;
 use clean_slate_native_abi::service_health::{encode_event_status, HEALTH_STATUS_UNHEALTHY};
 use clean_slate_native_abi::service_stop::{
     stop_deadline_after, SERVICE_STOP_GRACE_NS, STOP_EXIT_STATUS_DEADLINE,
@@ -18,7 +19,7 @@ use clean_slate_native_abi::service_stop::{
 #[cfg(clean_slate_desktop)]
 use clean_slate_service_fixtures::manifest::graphics_port_row;
 use clean_slate_service_fixtures::manifest::{
-    find_service, Grant, ServiceSpec, SYSTEM_DESKTOP_MANIFEST, SYSTEM_MANIFEST,
+    find_service, Grant, ServiceSpec, Start, SYSTEM_DESKTOP_MANIFEST, SYSTEM_MANIFEST,
     SYSTEM_TERMINAL_DESKTOP_MANIFEST,
 };
 use clean_slate_service_fixtures::{
@@ -41,6 +42,13 @@ use clean_slate_service_lifecycle::TransitionError;
 use clean_slate_service_lifecycle::TransitionInput;
 
 use crate::limits::SERVICE_REGISTRY_CAPACITY;
+
+/// The exit code a native exit trap carries: the low 32 bits of `rdi`, as the runtime's
+/// `process::exit_with` puts a `u32` there. Native spawn reports a child's code (#389) and the
+/// lifecycle controller judges a one-shot row's exit (#568) through this one reading.
+pub(crate) const fn exit_code_of(rdi: u64) -> u32 {
+    rdi as u32
+}
 
 const SERVICE_PENDING_EVENTS: usize = 16;
 const SERVICE_TERMINATE_STATUS: u64 = 0;
@@ -215,8 +223,12 @@ impl ServiceLifecycleController {
         self.next_scheduler_slot = slot;
     }
 
+    /// Queues `event` and wakes the lifecycle waiters. It and [`Self::push_terminal_pending`]
+    /// count themselves in [`HELD`] (#576) for the wake, the only call out of the controller the
+    /// `notify_*` methods make that can reach code taking the controller.
     #[allow(dead_code)]
     fn push_pending(&mut self, event: LifecycleEvent) -> Result<(), LifecycleControlError> {
+        let _held = HELD.enter();
         if self.pending_count >= SERVICE_PENDING_EVENTS {
             return Err(Self::event_queue_full_error());
         }
@@ -235,6 +247,7 @@ impl ServiceLifecycleController {
         &mut self,
         event: LifecycleEvent,
     ) -> Result<(), LifecycleControlError> {
+        let _held = HELD.enter();
         debug_assert!(matches!(
             event.kind,
             LifecycleEventKind::Faulted | LifecycleEventKind::Exited
@@ -336,6 +349,9 @@ impl ServiceLifecycleController {
         }
     }
 
+    /// Not counted in [`HELD`] (#576): it calls out of the controller only to the M4 recovery
+    /// self-test's observer, which reads and writes that self-test's own state and never the
+    /// controller.
     pub(crate) fn poll_pending_event_authorized(
         &mut self,
         supervisor_pid: u64,
@@ -384,6 +400,7 @@ impl ServiceLifecycleController {
         &mut self,
         pid: u64,
     ) -> Result<ServiceInstanceId, ServiceReadyRefusal> {
+        let _held = HELD.enter();
         let service_index = self
             .services
             .iter()
@@ -451,6 +468,7 @@ impl ServiceLifecycleController {
         status: u64,
         now_ns: u64,
     ) {
+        let _held = HELD.enter();
         let Some(index) = self.service_index(instance.service) else {
             return;
         };
@@ -668,6 +686,17 @@ impl ServiceLifecycleController {
             .map(|record| record.authoritative_generation)
     }
 
+    /// The rows of this boot's manifest (#582: what init's launch refusal reports name).
+    pub(crate) fn manifest(&self) -> &'static [ServiceSpec] {
+        self.manifest
+    }
+
+    /// Whether init has begun a system stop (#582: a launch refused for that reason is
+    /// recorded only while this holds).
+    pub(crate) fn system_stopping(&self) -> bool {
+        self.system_stopping
+    }
+
     #[allow(dead_code)]
     pub(crate) fn live_pid(&self, service: ServiceId) -> Option<u64> {
         self.find_service(service)
@@ -701,7 +730,7 @@ impl ServiceLifecycleController {
         app: u64,
         grants: &[Grant],
     ) -> Result<(), &'static str> {
-        let _held = held::Held::enter();
+        let _held = HELD.enter();
         let service_id = ServiceId(u32::try_from(app).map_err(|_| "child app row out of range")?);
         let generation = crate::process::live_instance_generation(pid)
             .ok_or("spawned child has no instance generation")?;
@@ -782,6 +811,13 @@ impl ServiceLifecycleController {
         self.find_service(service).is_some()
     }
 
+    /// `service`'s lifecycle state as the kernel records it, `None` if init did not declare it
+    /// (#619: the boot settle gate reads every at-boot row).
+    #[cfg(feature = "system-test-hooks")]
+    pub(crate) fn service_state(&self, service: ServiceId) -> Option<ServiceLifecycleState> {
+        self.find_service(service).map(|record| record.state)
+    }
+
     fn find_service(&self, service: ServiceId) -> Option<&ServiceRecord> {
         self.services
             .iter()
@@ -826,7 +862,7 @@ impl ServiceLifecycleController {
         service_id: ServiceId,
         generation: InstanceGeneration,
     ) -> Result<LifecycleControlResult, LifecycleControlError> {
-        let _held = held::Held::enter();
+        let _held = HELD.enter();
         let service_index = self
             .service_index(service_id)
             .ok_or(LifecycleControlError::UnknownService)?;
@@ -844,25 +880,23 @@ impl ServiceLifecycleController {
         let kernel_stack_top = Self::resolve_kernel_stack_top(scheduler_slot)?;
         let context = self.launch_context(service_id, generation);
         let grants = context.grants();
-        let spawned = if service_id.0 == 0x0000_4100 {
+        #[cfg(not(feature = "m4-recovery-self-test"))]
+        if service_id.0 == 0x0000_4100 {
+            return Err(LifecycleControlError::SpawnFailed(
+                "crash service launch requires m4-recovery-self-test",
+            ));
+        }
+        let spawned = launch_or_release(allocator, self.kernel_root_frame, |allocator| {
             #[cfg(feature = "m4-recovery-self-test")]
-            {
-                super::recovery_launch::spawn_crash_service(
+            if service_id.0 == 0x0000_4100 {
+                return super::recovery_launch::spawn_crash_service(
                     allocator,
                     kernel_stack_top,
                     scheduler_slot,
                     service_id,
                     generation,
-                )
-                .map_err(LifecycleControlError::SpawnFailed)?
+                );
             }
-            #[cfg(not(feature = "m4-recovery-self-test"))]
-            {
-                return Err(LifecycleControlError::SpawnFailed(
-                    "crash service launch requires m4-recovery-self-test",
-                ));
-            }
-        } else {
             launch_builtin_service(
                 allocator,
                 kernel_stack_top,
@@ -870,19 +904,18 @@ impl ServiceLifecycleController {
                 service_id,
                 context,
             )
-            .map_err(|message| {
+            .inspect_err(|message| {
                 #[cfg(feature = "m8-linux-hello")]
                 if service_id == crate::service::linux_launch::LINUX_HELLO_SERVICE_ID {
                     // `launch_linux_hello` already logged `[LNX ] load failed: â€¦`.
-                    return LifecycleControlError::SpawnFailed(message);
+                    return;
                 }
                 kernel_log_fmt(format_args!(
                     "[SVC ] builtin service spawn failed service={} slot={} err={message}\n",
                     service_id.0, scheduler_slot
                 ));
-                LifecycleControlError::SpawnFailed(message)
-            })?
-        };
+            })
+        })?;
         let instance = ServiceInstanceId::new(
             service_id,
             generation,
@@ -1009,7 +1042,7 @@ impl ServiceLifecycleController {
     where
         F: FnMut(u64) -> Result<(), &'static str>,
     {
-        let _held = held::Held::enter();
+        let _held = HELD.enter();
         #[cfg(clean_slate_desktop)]
         let live_graphics_port = self.live_graphics_port();
         #[cfg(clean_slate_desktop)]
@@ -1108,6 +1141,8 @@ impl ServiceLifecycleController {
             generation,
             previous_handle: self.scenario_previous_handle,
             network_generation: self.live_network_generation(),
+            #[cfg(feature = "m8-linux-hello")]
+            network_service_generation: self.authoritative_generation(NETWORK_SERVICE_ID),
         }
     }
 
@@ -1126,7 +1161,7 @@ impl ServiceLifecycleController {
             grant_network_authority, revoke_network_capabilities_for_holder, NetworkGrantPolicy,
         };
         use clean_slate_capability::{HolderId, Rights};
-        let _held = held::Held::enter();
+        let _held = HELD.enter();
         revoke_network_capabilities_for_holder(HolderId(pid));
         let rights = Rights::NET_RESOLVE
             .union(Rights::NET_CONNECT)
@@ -1154,7 +1189,7 @@ impl ServiceLifecycleController {
         allocator: &mut PageAllocator,
         service_id: ServiceId,
     ) -> Result<LifecycleControlResult, LifecycleControlError> {
-        let _held = held::Held::enter();
+        let _held = HELD.enter();
         let service_index = self
             .service_index(service_id)
             .ok_or(LifecycleControlError::UnknownService)?;
@@ -1284,7 +1319,7 @@ impl ServiceLifecycleController {
         request: ControlRequest,
         now_ns: Option<u64>,
     ) -> Result<LifecycleControlResult, LifecycleControlError> {
-        let _held = held::Held::enter();
+        let _held = HELD.enter();
         let service_id = request.service;
         let kind = request.kind;
         if kind == ControlRequestKind::Stop {
@@ -1372,7 +1407,7 @@ impl ServiceLifecycleController {
         service_index: usize,
         now_ns: u64,
     ) -> Result<(), LifecycleControlError> {
-        let _held = held::Held::enter();
+        let _held = HELD.enter();
         let record = self.services[service_index];
         let live = record.live.ok_or(LifecycleControlError::ServiceNotLive)?;
         let deadline_ns = stop_deadline_after(now_ns);
@@ -1453,7 +1488,7 @@ impl ServiceLifecycleController {
         allocator: &mut PageAllocator,
         now_ns: u64,
     ) -> usize {
-        let _held = held::Held::enter();
+        let _held = HELD.enter();
         let mut ended = 0;
         for index in 0..SERVICE_REGISTRY_CAPACITY {
             let record = self.services[index];
@@ -1497,12 +1532,15 @@ impl ServiceLifecycleController {
     /// answered its stop notice, so it is reported `Exited`. Once a system stop has begun, so is
     /// any other live instance's exit (#406): an app that ends because a service it uses stopped
     /// ahead of it (the terminal's shell, when the terminal goes) is ending with the system, not
-    /// failing. At any other time the exit trap is a failure like a fault, as before #373, so
-    /// restart policies count it. A fault is a fault at all times.
+    /// failing. #568: so is the exit with code 0 ([`exit_code_of`] the trap's `rdi`) of a running
+    /// instance of a `Start::AtBootOnce` row in the active manifest: it reported ready and its
+    /// job is done. At any other time the exit trap is a failure like a fault, as before #373,
+    /// so restart policies count it. A fault is a fault at all times.
     pub(crate) fn notify_exit_trap_live_process(
         &mut self,
         pid: u64,
         status_code: u32,
+        rdi: u64,
     ) -> Result<Option<LifecycleEvent>, LifecycleControlError> {
         let Some(service_index) = self
             .services
@@ -1513,7 +1551,11 @@ impl ServiceLifecycleController {
         };
         let record = self.services[service_index];
         let asked = record.state == ServiceLifecycleState::Stopping;
-        if !asked && !self.system_stopping {
+        let done = exit_code_of(rdi) == 0
+            && record.state == ServiceLifecycleState::Running
+            && find_service(self.manifest, record.service)
+                .is_some_and(|spec| spec.start == Start::AtBootOnce);
+        if !asked && !self.system_stopping && !done {
             return self.notify_faulted_live_process(pid, status_code);
         }
         let live = record.live.ok_or(LifecycleControlError::ServiceNotLive)?;
@@ -1534,12 +1576,19 @@ impl ServiceLifecycleController {
         self.push_terminal_pending(event)?;
         self.services[service_index].state = next_state;
         self.services[service_index].live = None;
-        kernel_log_fmt(format_args!(
-            "[SVC ] stopped service={} pid={} on its own{}\n",
-            record.service.0,
-            live.pid,
-            if asked { "" } else { " in system stop" }
-        ));
+        if asked || self.system_stopping {
+            kernel_log_fmt(format_args!(
+                "[SVC ] stopped service={} pid={} on its own{}\n",
+                record.service.0,
+                live.pid,
+                if asked { "" } else { " in system stop" }
+            ));
+        } else {
+            kernel_log_fmt(format_args!(
+                "[SVC ] done service={} pid={}\n",
+                record.service.0, live.pid
+            ));
+        }
         Ok(Some(event))
     }
 
@@ -1843,16 +1892,24 @@ impl InstanceGrantAuthority for KernelInstanceGrants {
     /// Init serves the launcher port from boot on and never restarts, so there is no live
     /// instance to look up.
     #[cfg(clean_slate_desktop)]
-    fn grant_launcher_client(&mut self, pid: u64, power: bool) -> Result<(), &'static str> {
+    fn grant_launcher_client(
+        &mut self,
+        pid: u64,
+        role: super::grants::LauncherRole,
+    ) -> Result<(), &'static str> {
+        use super::grants::LauncherRole;
         use crate::capability::launcher::{
             grant_launcher_port, LAUNCHER_CLIENT_RIGHTS, LAUNCHER_POWER_CLIENT_RIGHTS,
+            LAUNCHER_START_WITH_RIGHTS,
         };
         use clean_slate_capability::HolderId;
 
-        let (rights, label) = if power {
-            (LAUNCHER_POWER_CLIENT_RIGHTS, "connect|launch_power")
-        } else {
-            (LAUNCHER_CLIENT_RIGHTS, "connect")
+        // `connect` is the full client right (list and start) as it always was; #600's
+        // `START_WITH`-only right is `start_with`.
+        let (rights, label) = match role {
+            LauncherRole::Power => (LAUNCHER_POWER_CLIENT_RIGHTS, "connect|launch_power"),
+            LauncherRole::Client => (LAUNCHER_CLIENT_RIGHTS, "connect"),
+            LauncherRole::StartWith => (LAUNCHER_START_WITH_RIGHTS, "start_with"),
         };
         grant_launcher_port(HolderId(pid), rights)
             .map_err(|_| self.grant_failed(pid, "launcher client", "capability refused"))?;
@@ -1863,7 +1920,11 @@ impl InstanceGrantAuthority for KernelInstanceGrants {
     }
 
     #[cfg(not(clean_slate_desktop))]
-    fn grant_launcher_client(&mut self, pid: u64, _power: bool) -> Result<(), &'static str> {
+    fn grant_launcher_client(
+        &mut self,
+        pid: u64,
+        _role: super::grants::LauncherRole,
+    ) -> Result<(), &'static str> {
         Err(self.grant_failed(pid, "launcher client", DESKTOP_NOT_COMPILED))
     }
 
@@ -1931,16 +1992,29 @@ impl InstanceGrantAuthority for KernelInstanceGrants {
         Ok(())
     }
 
-    /// #410: `LEDGER_READ` on the ledger port, whether or not an audit instance serves it now.
+    /// #410: `LEDGER_READ` on the ledger port, whether or not an audit instance serves it now;
+    /// with `clear` (#624, `Grant::LedgerClearer`) also `LEDGER_CLEAR`.
     #[cfg(clean_slate_desktop)]
-    fn grant_ledger_reader(&mut self, pid: u64) -> Result<(), &'static str> {
-        use crate::capability::ledger::{grant_ledger_port, LEDGER_READER_RIGHTS};
+    fn grant_ledger_reader(&mut self, pid: u64, clear: bool) -> Result<(), &'static str> {
+        use crate::capability::ledger::{
+            grant_ledger_port, LEDGER_CLEARER_RIGHTS, LEDGER_READER_RIGHTS,
+        };
         use clean_slate_capability::HolderId;
 
-        grant_ledger_port(HolderId(pid), LEDGER_READER_RIGHTS)
+        let rights = if clear {
+            LEDGER_CLEARER_RIGHTS
+        } else {
+            LEDGER_READER_RIGHTS
+        };
+        grant_ledger_port(HolderId(pid), rights)
             .map_err(|_| self.grant_failed(pid, "ledger reader", "capability refused"))?;
+        let names = if clear {
+            "ledger_read|ledger_clear"
+        } else {
+            "ledger_read"
+        };
         kernel_log_fmt(format_args!(
-            "[KERN] ledger reader granted pid={pid} rights=ledger_read\n"
+            "[KERN] ledger reader granted pid={pid} rights={names}\n"
         ));
         Ok(())
     }
@@ -1951,7 +2025,7 @@ impl InstanceGrantAuthority for KernelInstanceGrants {
     }
 
     #[cfg(not(clean_slate_desktop))]
-    fn grant_ledger_reader(&mut self, pid: u64) -> Result<(), &'static str> {
+    fn grant_ledger_reader(&mut self, pid: u64, _clear: bool) -> Result<(), &'static str> {
         Err(self.grant_failed(pid, "ledger reader", DESKTOP_NOT_COMPILED))
     }
 
@@ -2013,7 +2087,9 @@ const fn rollback_failure_message(grant: Grant) -> &'static str {
         | Grant::ConsoleClient
         | Grant::ConsoleSession
         | Grant::ConsoleFrontEnd => "console grant rollback teardown failed",
-        Grant::LauncherClient | Grant::LauncherPower => "launcher grant rollback teardown failed",
+        Grant::LauncherClient | Grant::LauncherPower | Grant::LauncherStartWith => {
+            "launcher grant rollback teardown failed"
+        }
         Grant::NativeNetworkClient | Grant::NetworkStats => {
             "network client grant rollback teardown failed"
         }
@@ -2024,8 +2100,13 @@ const fn rollback_failure_message(grant: Grant) -> &'static str {
         Grant::AppState => "app state grant rollback teardown failed",
         Grant::SettingsReader => "settings reader grant rollback teardown failed",
         Grant::AppInstaller => "apps folder grant rollback teardown failed",
+        Grant::AppNames => "apps folder names grant rollback teardown failed",
         Grant::LedgerService => "ledger port rollback teardown failed",
-        Grant::LedgerReader => "ledger reader grant rollback teardown failed",
+        Grant::LedgerReader | Grant::LedgerClearer => {
+            "ledger reader grant rollback teardown failed"
+        }
+        // #459: no record of its own; nothing to roll back.
+        Grant::OpenWith => "open-with grant rollback teardown failed",
     }
 }
 
@@ -2038,7 +2119,7 @@ static SERVICE_LIFECYCLE_CONTROLLER: GlobalCell<ServiceLifecycleController> =
 /// The caller must ensure no other live reference to the controller exists for the lifetime of the
 /// returned borrow.
 pub(crate) unsafe fn service_lifecycle_controller_mut() -> &'static mut ServiceLifecycleController {
-    held::assert_free();
+    HELD.assert_free();
     unsafe { &mut *SERVICE_LIFECYCLE_CONTROLLER.get() }
 }
 
@@ -2046,11 +2127,12 @@ pub(crate) unsafe fn service_lifecycle_controller_mut() -> &'static mut ServiceL
 ///
 /// It must not be reached while a `&mut` controller is live: from inside a controller method,
 /// or while a caller still uses a reference it took from [`service_lifecycle_controller_mut`].
-/// Shipped kernels do not check this. In host tests and `system-test-hooks` kernels the `held`
-/// count below catches it only inside the controller methods that count themselves; it does
-/// not see a `let controller = service_lifecycle_controller_mut()` binding held by any other
-/// caller across a call that reaches here, nor the controller methods that do not count
-/// themselves, and it guards neither the process registry nor the scheduler.
+/// Shipped kernels do not check this. In host tests and `system-test-hooks` kernels the
+/// [`HELD`] count below catches it inside the controller methods counted there, which are the
+/// ones whose calls out can reach code that takes the controller. It does not see a
+/// `let controller = service_lifecycle_controller_mut()` binding held by any other caller
+/// across a call that reaches here. The scheduler and the process registry have counts of
+/// their own (#576).
 ///
 /// It stays a safe fn, like `audit::with_audit_log`: an overlap is always created by a holder of
 /// [`service_lifecycle_controller_mut`]'s reference keeping it live across the call, which
@@ -2058,58 +2140,90 @@ pub(crate) unsafe fn service_lifecycle_controller_mut() -> &'static mut ServiceL
 pub(crate) fn with_service_lifecycle_controller<R>(
     f: impl FnOnce(&ServiceLifecycleController) -> R,
 ) -> R {
-    held::assert_free();
+    HELD.assert_free();
     f(unsafe { &*SERVICE_LIFECYCLE_CONTROLLER.get() })
 }
 
 /// #521: a controller method that calls out of the controller (to launch, grant, tear down or
 /// wake a service) holds `&mut self` until it returns, so nothing it reaches may take the
 /// controller again, not even to read it: what it needs is passed down instead. Host tests and
-/// `system-test-hooks` kernels count those methods here while they run, and both accessors
-/// above refuse the controller while the count is not zero. Other kernels compile none of it.
-#[cfg(any(test, feature = "system-test-hooks"))]
-mod held {
-    use crate::sync::global_cell::GlobalCell;
+/// `system-test-hooks` kernels count here, while they run, the methods whose calls out can reach
+/// code that takes the controller, and both accessors above refuse the controller while the
+/// count is not zero. Other kernels compile none of it.
+///
+/// Counted (#521, #576): `start_service`, `terminate_service`, `request_stop`,
+/// `terminate_overdue_stops`, `handle_control_request_at`, `apply_instance_grants_with_rollback`,
+/// `apply_child_grants`, `grant_network_client_capability`, `report_ready_from_pid`,
+/// `store_health_report`, and `push_pending` / `push_terminal_pending`, whose lifecycle wakes
+/// are the only call out the `notify_*` methods make.
+///
+/// Not counted, because nothing they call out to takes the controller: the methods whose only
+/// calls out are the serial log (`declare_service`, `log_*`, and the logging in
+/// `notify_exit_trap_live_process`, whose wake goes through `push_terminal_pending`), the TSC
+/// clock (`poll_pending_event`), or the lifecycle capability table and the audit ring it records
+/// to (`clear`, `grant_lifecycle_control_capability`, `acquire_block_device_capability`,
+/// `authorize_block_device_request`, `authorize_lifecycle_control`); and
+/// `poll_pending_event_authorized`, whose one other call out is the M4 recovery self-test's
+/// observer, which touches only that self-test's state.
+static HELD: HeldCount =
+    HeldCount::new("lifecycle controller taken again inside a controller method (#521)");
 
-    static DEPTH: GlobalCell<u32> = GlobalCell::new(0);
-
-    /// One controller method that calls out is running.
-    pub(super) struct Held;
-
-    impl Held {
-        pub(super) fn enter() -> Self {
-            unsafe { *DEPTH.get() += 1 };
-            Self
-        }
+/// #596: host tests of paths that read which pid is a row's live instance: declares `service`
+/// in this thread's controller if it is not yet, and makes `pid` its live instance (or none).
+#[cfg(test)]
+pub(crate) fn set_live_pid_for_tests(service: ServiceId, pid: Option<u64>) {
+    let controller = unsafe { service_lifecycle_controller_mut() };
+    if controller.find_service(service).is_none() {
+        controller
+            .declare_service(service)
+            .expect("test service declared");
     }
-
-    impl Drop for Held {
-        fn drop(&mut self) {
-            unsafe { *DEPTH.get() -= 1 };
-        }
-    }
-
-    pub(super) fn assert_free() {
-        assert!(
-            unsafe { *DEPTH.get() } == 0,
-            "lifecycle controller taken again inside a controller method (#521)"
-        );
-    }
+    let record = controller
+        .services
+        .iter_mut()
+        .find(|entry| entry.service == service)
+        .expect("declared");
+    record.live = pid.map(|pid| LiveServiceInstance {
+        pid,
+        tid: pid,
+        domain_id: pid,
+        generation: InstanceGeneration(1),
+        scheduler_slot: 0,
+    });
 }
 
-#[cfg(not(any(test, feature = "system-test-hooks")))]
-mod held {
-    pub(super) struct Held;
+/// What a controller method that calls out holds while it runs (#521), for other modules' host
+/// tests of paths a controller method reaches.
+#[cfg(test)]
+#[cfg_attr(not(clean_slate_native_spawn), allow(dead_code))]
+pub(crate) fn hold_controller_for_tests() -> impl Drop {
+    HELD.enter()
+}
 
-    impl Held {
-        #[inline(always)]
-        pub(super) fn enter() -> Self {
-            Self
-        }
-    }
-
-    #[inline(always)]
-    pub(super) fn assert_free() {}
+/// #599: `start_service`'s launch through [`crate::process::domain::launch_or_release`], so a
+/// launch that failed after its launch page was written (or while writing it) leaves no
+/// capability record, console line or hand-over held by a pid that never ran.
+///
+/// Called with the controller's count held: it takes neither the controller nor, inside a
+/// counted method, the scheduler or the registry.
+fn launch_or_release(
+    allocator: &mut PageAllocator,
+    kernel_root_frame: u64,
+    launch: impl FnOnce(
+        &mut PageAllocator,
+    ) -> Result<crate::service::spawn::SpawnedServiceInstance, &'static str>,
+) -> Result<crate::service::spawn::SpawnedServiceInstance, LifecycleControlError> {
+    crate::process::domain::launch_or_release(allocator, launch, |allocator, pid| {
+        teardown_process_by_id(
+            allocator,
+            kernel_root_frame,
+            pid,
+            SERVICE_TERMINATE_STATUS,
+            false,
+        )
+        .map(|_| ())
+    })
+    .map_err(LifecycleControlError::SpawnFailed)
 }
 
 /// #374: wakes the service calls that block outside a work set, the storage service's
@@ -3004,7 +3118,7 @@ mod tests {
         controller.services[1] = live_record(ServiceId(46), 146);
         controller.services[0].state = ServiceLifecycleState::Stopping;
         let stopped = controller
-            .notify_exit_trap_live_process(145, 0)
+            .notify_exit_trap_live_process(145, 0, 0)
             .expect("published")
             .expect("event");
         assert_eq!(stopped.kind, LifecycleEventKind::Exited);
@@ -3017,11 +3131,14 @@ mod tests {
             ServiceLifecycleState::Exited
         );
         let failed = controller
-            .notify_exit_trap_live_process(146, 0)
+            .notify_exit_trap_live_process(146, 0, 0)
             .expect("published")
             .expect("event");
         assert_eq!(failed.kind, LifecycleEventKind::Faulted);
-        assert_eq!(controller.notify_exit_trap_live_process(999, 0), Ok(None));
+        assert_eq!(
+            controller.notify_exit_trap_live_process(999, 0, 0),
+            Ok(None)
+        );
         // A real fault while stopping is still a fault.
         controller.services[2] = live_record(ServiceId(47), 147);
         controller.services[2].state = ServiceLifecycleState::Stopping;
@@ -3030,6 +3147,75 @@ mod tests {
             .expect("published")
             .expect("event");
         assert_eq!(crashed.kind, LifecycleEventKind::Faulted);
+    }
+
+    /// #568: a one-shot row's running instance that exits with code 0 is done (`Exited`); a
+    /// nonzero code, an exit before its ready report, and the same exit from any other row are
+    /// failures.
+    #[test]
+    fn a_one_shot_rows_clean_exit_after_ready_is_done_and_anything_else_a_failure() {
+        use clean_slate_service_fixtures::{FILE_PICKER_SERVICE_ID, SETTINGS_APPLY_SERVICE_ID};
+
+        let exit = |state: ServiceLifecycleState, service: ServiceId, code: u64| {
+            let mut controller = ServiceLifecycleController::new();
+            controller.use_scenario_manifest(SYSTEM_TERMINAL_DESKTOP_MANIFEST);
+            controller.services[0] = live_record(service, 160);
+            controller.services[0].state = state;
+            let event = controller
+                .notify_exit_trap_live_process(160, 0, code)
+                .expect("published")
+                .expect("event");
+            assert_eq!(
+                controller.services[0].live, None,
+                "the instance is gone either way"
+            );
+            event.kind
+        };
+        let running = ServiceLifecycleState::Running;
+        assert_eq!(
+            exit(running, SETTINGS_APPLY_SERVICE_ID, 0),
+            LifecycleEventKind::Exited
+        );
+        // Only the low 32 bits are the code, as native spawn reads them.
+        assert_eq!(exit_code_of(1 << 32), 0);
+        assert_eq!(
+            exit(running, SETTINGS_APPLY_SERVICE_ID, 1 << 32),
+            LifecycleEventKind::Exited
+        );
+        assert_eq!(
+            exit(running, SETTINGS_APPLY_SERVICE_ID, (1 << 32) | 1),
+            LifecycleEventKind::Faulted
+        );
+        assert_eq!(
+            exit(running, SETTINGS_APPLY_SERVICE_ID, 1),
+            LifecycleEventKind::Faulted
+        );
+        assert_eq!(
+            exit(
+                ServiceLifecycleState::Starting,
+                SETTINGS_APPLY_SERVICE_ID,
+                0
+            ),
+            LifecycleEventKind::Faulted
+        );
+        assert_eq!(
+            exit(running, FILE_PICKER_SERVICE_ID, 0),
+            LifecycleEventKind::Faulted
+        );
+        // Once a system stop has begun every exit is `Exited`, a one-shot row's failed one
+        // too (#406): nothing restarts in a stop, and init logs it `stop … ok`.
+        let mut controller = ServiceLifecycleController::new();
+        controller.use_scenario_manifest(SYSTEM_TERMINAL_DESKTOP_MANIFEST);
+        controller.services[0] = live_record(SETTINGS_APPLY_SERVICE_ID, 161);
+        controller.system_stopping = true;
+        assert_eq!(
+            controller
+                .notify_exit_trap_live_process(161, 0, 1)
+                .expect("published")
+                .expect("event")
+                .kind,
+            LifecycleEventKind::Exited
+        );
     }
 
     /// #406: once init has begun a system stop, a row that exits before its own `Stop` (the
@@ -3054,7 +3240,7 @@ mod tests {
             .expect("stop");
         assert!(controller.system_stopping);
         let hung_up = controller
-            .notify_exit_trap_live_process(149, 0)
+            .notify_exit_trap_live_process(149, 0, 0)
             .expect("published")
             .expect("event");
         assert_eq!(hung_up.kind, LifecycleEventKind::Exited);
@@ -3766,15 +3952,185 @@ mod tests {
     #[test]
     #[should_panic(expected = "taken again inside a controller method (#521)")]
     fn the_controller_is_refused_inside_a_controller_method() {
-        let _held = held::Held::enter();
+        let _held = HELD.enter();
         with_service_lifecycle_controller(|controller| controller.live_pid(NETWORK_SERVICE_ID));
+    }
+
+    /// A controller whose storage row has a live instance, pid 80, in `state`.
+    fn controller_with_live_storage(state: ServiceLifecycleState) -> ServiceLifecycleController {
+        let mut controller = ServiceLifecycleController::new();
+        controller.services[0] = ServiceRecord {
+            service: STORAGE_SERVICE_ID,
+            state,
+            authoritative_generation: InstanceGeneration(2),
+            live: Some(LiveServiceInstance {
+                pid: 80,
+                tid: 1,
+                domain_id: 80,
+                generation: InstanceGeneration(2),
+                scheduler_slot: 0,
+            }),
+        };
+        controller
+    }
+
+    /// #576's probe: a read of the controller global, run at the lifecycle wake a counted
+    /// method calls out to, as a second borrow reached from there would be.
+    fn read_the_controller_at_the_wake() {
+        crate::sync::held::set_probe(|| {
+            with_service_lifecycle_controller(|controller| controller.live_pid(NETWORK_SERVICE_ID));
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "taken again inside a controller method (#521)")]
+    fn push_pending_refuses_the_controller_at_its_wake() {
+        let mut controller = ServiceLifecycleController::new();
+        read_the_controller_at_the_wake();
+        let _ = controller.replay_pending_lifecycle_event(event_for(
+            STORAGE_SERVICE_ID,
+            80,
+            LifecycleEventKind::Ready,
+        ));
+    }
+
+    /// A full queue, so [`ServiceLifecycleController::push_pending`] refuses before its own
+    /// wake and [`ServiceLifecycleController::push_terminal_pending`]'s fallback wakes run under
+    /// its count alone.
+    fn controller_with_full_queue(kind: LifecycleEventKind) -> ServiceLifecycleController {
+        let mut controller = ServiceLifecycleController::new();
+        controller.pending = [Some(event_for(ServiceId(31), 2, kind)); SERVICE_PENDING_EVENTS];
+        controller.pending_count = SERVICE_PENDING_EVENTS;
+        controller
+    }
+
+    /// The fallback that replaces a queued event that is not terminal.
+    #[test]
+    #[should_panic(expected = "taken again inside a controller method (#521)")]
+    fn push_terminal_pending_refuses_the_controller_at_its_replacing_wake() {
+        let mut controller = controller_with_full_queue(LifecycleEventKind::Ready);
+        read_the_controller_at_the_wake();
+        let _ = controller.push_terminal_pending(event_for(
+            STORAGE_SERVICE_ID,
+            80,
+            LifecycleEventKind::Faulted,
+        ));
+    }
+
+    /// The fallback that takes an empty slot the count did not account for.
+    #[test]
+    #[should_panic(expected = "taken again inside a controller method (#521)")]
+    fn push_terminal_pending_refuses_the_controller_at_its_empty_slot_wake() {
+        let mut controller = controller_with_full_queue(LifecycleEventKind::Exited);
+        controller.pending[SERVICE_PENDING_EVENTS - 1] = None;
+        read_the_controller_at_the_wake();
+        let _ = controller.push_terminal_pending(event_for(
+            STORAGE_SERVICE_ID,
+            80,
+            LifecycleEventKind::Faulted,
+        ));
+    }
+
+    /// The fallback that overwrites the first slot of a queue of other services' terminal events.
+    #[test]
+    #[should_panic(expected = "taken again inside a controller method (#521)")]
+    fn push_terminal_pending_refuses_the_controller_at_its_overwriting_wake() {
+        let mut controller = controller_with_full_queue(LifecycleEventKind::Exited);
+        read_the_controller_at_the_wake();
+        let _ = controller.push_terminal_pending(event_for(
+            STORAGE_SERVICE_ID,
+            80,
+            LifecycleEventKind::Faulted,
+        ));
+    }
+
+    /// The three fallbacks above store the event where the comments say, so each test reaches
+    /// the wake it names.
+    #[test]
+    fn push_terminal_pending_fallbacks_store_the_event_where_expected() {
+        let event = event_for(STORAGE_SERVICE_ID, 80, LifecycleEventKind::Faulted);
+
+        let mut replacing = controller_with_full_queue(LifecycleEventKind::Ready);
+        replacing.push_terminal_pending(event).expect("replace");
+        assert_eq!(replacing.pending[0], Some(event));
+
+        let mut empty_slot = controller_with_full_queue(LifecycleEventKind::Exited);
+        empty_slot.pending[SERVICE_PENDING_EVENTS - 1] = None;
+        empty_slot.push_terminal_pending(event).expect("empty slot");
+        assert_eq!(empty_slot.pending[SERVICE_PENDING_EVENTS - 1], Some(event));
+        assert_eq!(
+            empty_slot.pending[0].map(|queued| queued.kind),
+            Some(LifecycleEventKind::Exited)
+        );
+
+        let mut overwriting = controller_with_full_queue(LifecycleEventKind::Exited);
+        overwriting.push_terminal_pending(event).expect("overwrite");
+        assert_eq!(overwriting.pending[0], Some(event));
+        assert_eq!(overwriting.pending_count, SERVICE_PENDING_EVENTS);
+    }
+
+    #[test]
+    #[should_panic(expected = "taken again inside a controller method (#521)")]
+    fn report_ready_from_pid_refuses_the_controller_at_its_wake() {
+        let mut controller = controller_with_live_storage(ServiceLifecycleState::Starting);
+        read_the_controller_at_the_wake();
+        let _ = controller.report_ready_from_pid(80);
+    }
+
+    #[test]
+    #[should_panic(expected = "taken again inside a controller method (#521)")]
+    fn store_health_report_refuses_the_controller_at_its_wake() {
+        let mut controller = controller_with_live_storage(ServiceLifecycleState::Running);
+        let instance = controller.health_report_instance(80).expect("running");
+        read_the_controller_at_the_wake();
+        controller.store_health_report(instance, HEALTH_STATUS_UNHEALTHY, 0);
+    }
+
+    /// Without a counted method running, the same probe reads the controller.
+    #[test]
+    fn the_probe_reads_the_controller_outside_a_controller_method() {
+        read_the_controller_at_the_wake();
+        crate::service::lifecycle_wait::wake_lifecycle_waiters();
+    }
+
+    /// #459 with #576: the hand-over steps `start_service` reaches while it holds the
+    /// controller (the launch page's mint, its refusal record, the launch audit's count) take
+    /// neither the controller nor the registry. `finish_start` and the arm run outside it.
+    #[test]
+    fn the_hand_over_steps_inside_a_start_take_no_controller() {
+        use crate::service::handover::{attach_for_launch, attached_to, hand_overs, Staged};
+        use clean_slate_capability::{HolderId, Rights};
+        let documents = clean_slate_service_fixtures::DOCUMENTS_SERVICE_ID;
+        let requester = HolderId(0x7_0459);
+        let staged = Staged {
+            requester,
+            requester_generation: 1,
+            target: documents,
+            rights: Rights::READ,
+            parent: 0x0001_0003,
+            parent_resource: clean_slate_native_abi::directory::HOME_DIRECTORY_ID,
+            file: (1 << 63) + 9,
+            name: [b'a'; clean_slate_native_abi::handover::HANDED_OVER_NAME_MAX],
+            name_len: 1,
+        };
+        hand_overs().stage(staged, |_| Some(1)).unwrap();
+        hand_overs()
+            .arm(requester, Some(1), documents)
+            .expect("armed");
+        {
+            let _held = HELD.enter();
+            // The requester is no live instance here, so the mint is refused and recorded.
+            assert!(attach_for_launch(0x7_0460, documents).is_err());
+            assert!(!attached_to(0x7_0460));
+        }
+        assert!(hand_overs().finish().is_some());
     }
 
     #[test]
     fn the_controller_is_handed_out_again_once_the_method_returns() {
         {
-            let _outer = held::Held::enter();
-            let _nested = held::Held::enter();
+            let _outer = HELD.enter();
+            let _nested = HELD.enter();
         }
         assert_eq!(
             with_service_lifecycle_controller(|controller| controller.live_pid(NETWORK_SERVICE_ID)),
@@ -3806,5 +4162,335 @@ mod tests {
             u64::from(ROW.0),
             "the grant attributed the instance to its row"
         );
+    }
+
+    /// #576: a Linux launch's network grant is bound to the network service generation its
+    /// caller passes, so a launch inside a controller method makes it without taking the
+    /// controller again; with none it fails, as the lookup's refusal did.
+    #[cfg(clean_slate_linux_socket)]
+    #[test]
+    fn a_linux_network_grant_at_launch_does_not_take_the_controller_again() {
+        use crate::process::linux_socket::grant_linux_network_capabilities;
+        use clean_slate_capability::{HolderId, ResourceClass};
+        const PID: u64 = 4_576;
+        let _held = HELD.enter();
+        assert!(grant_linux_network_capabilities(PID, None).is_err());
+        grant_linux_network_capabilities(PID, Some(InstanceGeneration(3))).expect("grant");
+        let generations: std::vec::Vec<u64> = crate::capability::with_capability_space(|table| {
+            (0..table.capacity())
+                .map(|slot| table.record_at(slot))
+                .filter(|record| {
+                    record.state == clean_slate_capability::CapabilityState::Live
+                        && record.holder == HolderId(PID)
+                        && record.resource.class == ResourceClass::Network
+                })
+                .map(|record| record.resource.instance_generation)
+                .collect()
+        });
+        assert_eq!(generations, [3]);
+    }
+
+    /// #599: the points after `launch_page_for` (and inside it) at which a desktop launch fails.
+    #[cfg(clean_slate_desktop)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum LaunchFailure {
+        /// The hand-over is refused, after the console line and the folders were minted.
+        LaunchPageHandOver,
+        AllocatePage,
+        MapProcessPage,
+        EntryFrame,
+        AddressSpaceTake,
+        Registration,
+    }
+
+    /// #599: an allocator over `pages` leaked pages of host memory, which host tests address
+    /// as physical.
+    #[cfg(clean_slate_desktop)]
+    fn leaked_allocator(pages: usize) -> PageAllocator {
+        use crate::boot::uefi::normalize_memory_map_boxed;
+        use uefi::mem::memory_map::{MemoryAttribute, MemoryDescriptor, MemoryType};
+        #[repr(align(4096))]
+        struct Page([u8; crate::mm::PAGE_SIZE as usize]);
+        let memory: &'static mut [Page] = std::boxed::Box::leak(
+            (0..pages)
+                .map(|_| Page([0; crate::mm::PAGE_SIZE as usize]))
+                .collect::<std::vec::Vec<_>>()
+                .into_boxed_slice(),
+        );
+        let descriptors = [MemoryDescriptor {
+            ty: MemoryType::CONVENTIONAL,
+            phys_start: memory.as_mut_ptr() as u64,
+            virt_start: 0,
+            page_count: pages as u64,
+            att: MemoryAttribute::empty(),
+        }];
+        let map = normalize_memory_map_boxed(descriptors.iter(), &[]).expect("normalize map");
+        PageAllocator::new(&map).expect("allocator")
+    }
+
+    /// #599: does what `launch_desktop_image` does from the pid on, with the kernel's own calls,
+    /// and fails at `failure` (the host has no kernel root to clone, so the address space is a
+    /// bare one). Checks the launch page had minted records before the failure.
+    #[cfg(clean_slate_desktop)]
+    fn launch_failing_at(
+        failure: LaunchFailure,
+        spec: &'static ServiceSpec,
+        allocator: &mut PageAllocator,
+        minted_from: usize,
+    ) -> Result<crate::service::spawn::SpawnedServiceInstance, &'static str> {
+        use crate::mm::address_space::ProcessAddressSpace;
+        use crate::process::id_allocator::id_allocator_mut;
+        let (pid, tid) = {
+            let ids = unsafe { id_allocator_mut() };
+            (ids.allocate_pid()?, ids.allocate_tid()?)
+        };
+        let root = allocator.allocate_page().expect("root page");
+        crate::mm::paging::zero_page(root);
+        let mut slot = Some(ProcessAddressSpace::new_for_tests(root)?);
+        let page = crate::service::desktop_image::launch_page_for(pid, spec);
+        assert!(
+            crate::capability::live_capability_count() > minted_from,
+            "{failure:?}: the launch page minted nothing"
+        );
+        let page = match (failure, page) {
+            (LaunchFailure::LaunchPageHandOver, page) => return page.map(|_| unreachable!()),
+            (_, page) => page?,
+        };
+        assert_eq!(page.self_pid, pid);
+        match failure {
+            LaunchFailure::LaunchPageHandOver => unreachable!(),
+            LaunchFailure::AllocatePage => {
+                while allocator.allocate_page().is_some() {}
+                allocator
+                    .allocate_page()
+                    .ok_or("allocator could not provide a desktop launch page")?;
+            }
+            LaunchFailure::MapProcessPage => {
+                // The host cannot run `map_process_page` (it toggles CR0.WP around the
+                // page-table write), so this returns its refusal. Like every point here it
+                // leaves the launch page's records and an unregistered pid.
+                let _data_frame = allocator.allocate_page().expect("launch page frame");
+                return Err("failed to map an address-space page");
+            }
+            LaunchFailure::EntryFrame => {
+                // The host has no GDT, so the frame is refused as a kernel without one would be.
+                crate::arch::x86_64::context_switch::build_userspace_entry_frame(
+                    crate::sched::Scheduler::user_kernel_stack_top(1),
+                    0x40_0000,
+                    0x30_0000,
+                )?;
+            }
+            LaunchFailure::AddressSpaceTake => {
+                slot = None;
+                slot.take().ok_or("desktop service address space missing")?;
+            }
+            LaunchFailure::Registration => {
+                // The scheduler slot is already taken, as when two starts race for it.
+                unsafe {
+                    crate::sched::scheduler_mut()
+                        .configure_thread(
+                            1,
+                            tid + 1_000,
+                            pid + 1_000,
+                            crate::sched::ThreadKind::User,
+                            crate::sched::Scheduler::user_kernel_stack_top(1),
+                            0x1000,
+                            0x1000,
+                        )
+                        .expect("occupy slot one");
+                }
+                crate::service::spawn::register_spawned_process_checked(
+                    allocator,
+                    slot.take().expect("address space"),
+                    pid,
+                    tid,
+                    crate::sched::Scheduler::user_kernel_stack_top(1),
+                    0x1000,
+                    0x40_0000,
+                    1,
+                )?;
+            }
+        }
+        panic!("{failure:?}: the launch did not fail");
+    }
+
+    /// #599: a requester that staged `note.txt` from its home for the Documents row, armed for
+    /// the next start. With `stale`, the stage names an instance that is not live, so the
+    /// launch page's mint of it is refused.
+    #[cfg(clean_slate_desktop)]
+    fn arm_hand_over(requester: u64, stale: bool) {
+        use crate::service::handover::{hand_overs, live_generation, Staged};
+        use clean_slate_capability::{HolderId, Rights};
+        use clean_slate_native_abi::directory::HOME_DIRECTORY_ID;
+        crate::process::register_test_process(requester);
+        let holder = HolderId(requester);
+        let live = live_generation(holder).expect("requester generation");
+        let generation = if stale { live + 1 } else { live };
+        let parent = crate::capability::object::grant_object_capability(
+            holder,
+            HOME_DIRECTORY_ID,
+            Rights::READ.union(Rights::WRITE).union(Rights::DIRECTORY),
+        )
+        .expect("requester home");
+        let mut name = [0u8; clean_slate_native_abi::handover::HANDED_OVER_NAME_MAX];
+        name[..8].copy_from_slice(b"note.txt");
+        let staged = Staged {
+            requester: holder,
+            requester_generation: generation,
+            target: clean_slate_service_fixtures::DOCUMENTS_SERVICE_ID,
+            rights: Rights::READ,
+            parent: parent.encode(),
+            parent_resource: HOME_DIRECTORY_ID,
+            file: 0x5990,
+            name,
+            name_len: 8,
+        };
+        hand_overs()
+            .stage(staged, |_| Some(generation))
+            .expect("staged");
+        hand_overs()
+            .arm(
+                holder,
+                Some(generation),
+                clean_slate_service_fixtures::DOCUMENTS_SERVICE_ID,
+            )
+            .expect("armed");
+    }
+
+    /// #599 review: a pid the failed launch left registered goes to the teardown the caller
+    /// names (in the kernel `teardown_process_by_id`, which the host cannot run: it switches
+    /// CR3), not to the unregistered release; the other pids of the launch still get theirs,
+    /// and a failed teardown is reported in place of the launch's error.
+    #[cfg(clean_slate_desktop)]
+    #[test]
+    fn a_pid_a_failed_launch_left_registered_is_torn_down() {
+        use crate::process::id_allocator::id_allocator_mut;
+        use clean_slate_capability::{HolderId, Rights};
+        let mut allocator = leaked_allocator(1);
+        let capabilities = crate::capability::live_capability_count();
+        let mut torn_down = std::vec::Vec::new();
+        let (earlier, last_before) = {
+            let ids = unsafe { id_allocator_mut() };
+            (ids.allocate_pid().unwrap(), ids.allocate_pid().unwrap())
+        };
+        // The launch under test takes two more pids: one it registers, one it does not.
+        let result: Result<(), &str> = crate::process::domain::launch_or_release(
+            &mut allocator,
+            |_| {
+                let ids = unsafe { id_allocator_mut() };
+                let (kept, dropped) = (ids.allocate_pid()?, ids.allocate_pid()?);
+                crate::process::register_test_process(kept);
+                for pid in [kept, dropped] {
+                    crate::capability::object::grant_object_capability(
+                        HolderId(pid),
+                        clean_slate_native_abi::directory::HOME_DIRECTORY_ID,
+                        Rights::READ.union(Rights::DIRECTORY),
+                    )
+                    .expect("minted");
+                }
+                Err("launch failed")
+            },
+            |_, pid| {
+                torn_down.push(pid);
+                Err("teardown failed")
+            },
+        );
+        assert_eq!(result, Err("teardown failed"));
+        assert_eq!(torn_down, [last_before + 1]);
+        // The unregistered pid's record went; the registered one's is its teardown's to free.
+        assert_eq!(crate::capability::live_capability_count(), capabilities + 1);
+        // Pids taken before the launch are not the launch's: they kept nothing released.
+        for pid in [earlier, last_before] {
+            assert!(!torn_down.contains(&pid));
+        }
+    }
+
+    /// #599 review: `start_service`'s release runs with the controller's count held, as in the
+    /// kernel; it reaches no controller accessor, or the count would panic here (#521).
+    #[cfg(clean_slate_desktop)]
+    #[test]
+    fn the_failed_launch_release_runs_with_the_controller_held() {
+        use clean_slate_service_fixtures::manifest::SYSTEM_SHELL_SPEC;
+        unsafe { *crate::sched::scheduler_mut() = crate::sched::Scheduler::new() };
+        let capabilities = crate::capability::live_capability_count();
+        let mut allocator = leaked_allocator(4);
+        let _held = hold_controller_for_tests();
+        let result = launch_or_release(&mut allocator, 0x1000, |allocator| {
+            launch_failing_at(
+                LaunchFailure::Registration,
+                &SYSTEM_SHELL_SPEC,
+                allocator,
+                capabilities,
+            )
+        });
+        assert!(matches!(result, Err(LifecycleControlError::SpawnFailed(_))));
+        assert_eq!(crate::capability::live_capability_count(), capabilities);
+    }
+
+    /// #599: a desktop launch that fails after its launch page minted the row's console line,
+    /// folder roots and hand-over, or while minting them, leaves the capability table, the IPC
+    /// table, the registry and every other per-process table where they were, and the
+    /// hand-over's own `finish_start` still runs without revoking anything twice.
+    #[cfg(clean_slate_desktop)]
+    #[test]
+    fn a_failed_launch_releases_what_its_launch_page_minted() {
+        use clean_slate_service_fixtures::manifest::{DOCUMENTS_SERVICE_SPEC, SYSTEM_SHELL_SPEC};
+        const REQUESTER: u64 = 5_990;
+        let failures = [
+            LaunchFailure::LaunchPageHandOver,
+            LaunchFailure::AllocatePage,
+            LaunchFailure::MapProcessPage,
+            LaunchFailure::EntryFrame,
+            LaunchFailure::AddressSpaceTake,
+            LaunchFailure::Registration,
+        ];
+        for (index, failure) in failures.into_iter().enumerate() {
+            for spec in [&DOCUMENTS_SERVICE_SPEC, &SYSTEM_SHELL_SPEC] {
+                let documents = spec.id == DOCUMENTS_SERVICE_SPEC.id;
+                if documents {
+                    arm_hand_over(
+                        REQUESTER + index as u64,
+                        failure == LaunchFailure::LaunchPageHandOver,
+                    );
+                } else if failure == LaunchFailure::LaunchPageHandOver {
+                    // Only the Documents row takes a hand-over.
+                    continue;
+                }
+                unsafe { *crate::sched::scheduler_mut() = crate::sched::Scheduler::new() };
+                let capabilities = crate::capability::live_capability_count();
+                let processes = unsafe { process_registry_mut() }.occupied_slots();
+                let pid = unsafe { crate::process::id_allocator::id_allocator_mut() }.next_pid();
+                let mut allocator = leaked_allocator(4);
+                let result = launch_or_release(&mut allocator, 0x1000, |allocator| {
+                    launch_failing_at(failure, spec, allocator, capabilities)
+                });
+                assert!(
+                    matches!(result, Err(LifecycleControlError::SpawnFailed(_))),
+                    "{failure:?} {:#x}: {result:?}",
+                    spec.id.0
+                );
+                assert_eq!(
+                    crate::capability::live_capability_count(),
+                    capabilities,
+                    "{failure:?} {:#x}: capability records left live",
+                    spec.id.0
+                );
+                assert_eq!(
+                    unsafe { process_registry_mut() }.occupied_slots(),
+                    processes
+                );
+                assert_eq!(
+                    crate::process::domain::remaining_owned_resource_count(pid),
+                    0,
+                    "{failure:?} {:#x}: per-process resources left",
+                    spec.id.0
+                );
+                if documents {
+                    // The start's own end: it finds the hand-over already revoked.
+                    crate::service::handover::finish_start(None);
+                    assert_eq!(crate::capability::live_capability_count(), capabilities);
+                }
+            }
+        }
     }
 }

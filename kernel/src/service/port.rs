@@ -13,14 +13,16 @@ use clean_slate_capability::{
     AuditEvent, AuditKind, CapabilityError, CapabilityHandle, CapabilityTable, HolderId,
     ResourceClass, ResourceRef, Rights, MAX_SLOTS,
 };
-use clean_slate_native_abi::port::{PORT_MAX_CONNECTIONS, PORT_MAX_TRANSFERS_IN_FLIGHT};
+use clean_slate_native_abi::port::{PORT_CONNECTION_POOL, PORT_MAX_TRANSFERS_IN_FLIGHT};
 #[cfg(any(
     feature = "m10-port-self-test",
     feature = "m10-shared-buffer-self-test",
     clean_slate_desktop
 ))]
 use clean_slate_native_abi::PortParams;
-use clean_slate_native_abi::{ConnectionId, PortEventRecord, PortRecvRecord, SharedBufferId};
+use clean_slate_native_abi::{
+    ConnectionId, PortEventRecord, PortRecvRecord, RecvKind, SharedBufferId,
+};
 #[cfg(any(
     feature = "m10-port-self-test",
     feature = "m10-shared-buffer-self-test",
@@ -50,8 +52,11 @@ use crate::sync::global_cell::GlobalCell;
 
 pub(crate) const PORT_REGISTRY_CAPACITY: usize = 4;
 
+/// #569: the pool covers every port's quota (each registration reserves its own); the static is
+/// built at compile time and never replaced, so its 32 connections (about 4.6 KiB each, mostly
+/// the event ring) are never a value on a kernel stack.
 pub(crate) type KernelPortCore =
-    PortCore<PORT_REGISTRY_CAPACITY, PORT_MAX_CONNECTIONS, WorkSetBinding>;
+    PortCore<PORT_REGISTRY_CAPACITY, PORT_CONNECTION_POOL, WorkSetBinding>;
 
 const _: () =
     assert!(PORT_REGISTRY_CAPACITY * PORT_MAX_TRANSFERS_IN_FLIGHT <= REVOKED_TRANSFERS_CAPACITY);
@@ -231,7 +236,8 @@ pub(crate) fn register_port(
     without_interrupts(|| {
         let is_live = server != HolderId::KERNEL
             && live_instance_generation_for_pid(server.0) == Some(server_generation);
-        // Generation 0 is never live, so the engine keeps its check order and reports it last.
+        // Generation 0 is never live, so the engine keeps its check order: the argument checks,
+        // then `ServerNotLive`, then the pool (#569).
         let generation = if is_live {
             u64::from(server_generation.0)
         } else {
@@ -474,9 +480,41 @@ pub(crate) fn serve_check<R>(
 }
 
 pub(crate) fn server_recv(holder: HolderId, serve: u64) -> Result<PortRecvRecord, PortError> {
-    let result = caller_for(holder).and_then(|caller| {
-        with_ports(|core, table, effects| core.recv(table, caller, serve, effects))
-    });
+    let (result, refusal) = match caller_for(holder) {
+        Err(error) => (Err(error), None),
+        Ok(caller) => with_ports(|core, table, effects| {
+            let mut result = core.recv(table, caller, serve, effects);
+            let mut refusal = None;
+            if let Ok(record) = &mut result {
+                // A receive that returned a record authorised `serve` for the port it names,
+                // so the class of the handle's resource is the port's: one slot lookup, no
+                // second authorisation.
+                let class = CapabilityHandle::decode(serve)
+                    .ok()
+                    .and_then(|handle| table.record(handle).ok())
+                    .map(|record| record.resource.class);
+                // #596: a launcher request is judged here, before init sees it: the record
+                // carries the kernel's stamp, and a not-listed refusal is recorded below.
+                if class == Some(ResourceClass::Launcher) && record.kind == RecvKind::Request {
+                    let receipt = crate::service::launch_refusal::on_request(record);
+                    record.reason = receipt.stamp;
+                    refusal = receipt.refusal;
+                }
+                // #582: the launcher port's request in service, for init's refusal reports.
+                crate::service::launch_refusal::received(class, record);
+                // #624: a clear of the ledger's kept names is recorded, refused or allowed,
+                // before the audit service sees it.
+                if class == Some(ResourceClass::Ledger) {
+                    refusal = crate::service::ledger_clear::on_request(record);
+                }
+            }
+            (result, refusal)
+        }),
+    };
+    // Written before the receive returns, so before init can answer the request.
+    if let Some(event) = refusal {
+        without_interrupts(|| audit::record(event));
+    }
     record_port_decision(serve_event(holder, serve), false, result)
 }
 
@@ -553,9 +591,12 @@ pub(crate) fn on_holder_exit(
     holder: HolderId,
     generation: InstanceGeneration,
 ) -> PortReleaseCounts {
-    with_ports(|core, table, effects| {
+    let released = with_ports(|core, table, effects| {
         core.on_holder_exit(table, holder, u64::from(generation.0), effects)
-    })
+    });
+    // #638: a pick session ends with the graphics server instance that began it.
+    crate::service::file_picker::on_server_exit(holder, u64::from(generation.0));
+    released
 }
 
 pub(crate) fn counts_for(holder: HolderId) -> HolderPortCounts {
@@ -591,7 +632,7 @@ mod tests {
             max_outstanding: 1,
             max_connections_per_holder: 1,
         };
-        let mut core: Box<PortCore<2, 1, u32>> = Box::new(PortCore::new());
+        let mut core: Box<PortCore<2, 2, u32>> = Box::new(PortCore::new());
         let first = core
             .register(ResourceRef::graphics(1, 1), HolderId(7), 1, params)
             .unwrap();
@@ -612,6 +653,197 @@ mod tests {
                 assert_ne!(key, other);
             }
         }
+    }
+
+    /// #596, #600: `server_recv` judges each request it hands init from the launcher port, and
+    /// nothing else: the stamp goes on a request from the live serial shell (any kind) and on
+    /// no other record; a notice keeps the reason its client chose, so a close reason is never
+    /// taken for a stamp; another port's record is left as the engine made it, from the
+    /// starter too. A refused request (an unlisted row from anyone else, a `LIST` without
+    /// `LAUNCH_START`, a `SYSTEM_STOP` without `LAUNCH_POWER`, #628) leaves exactly one audit
+    /// record charged to its requester, already written when the receive returns; an allowed
+    /// one leaves none.
+    #[test]
+    fn the_launcher_port_s_requests_are_stamped_and_judged_as_init_receives_them() {
+        use crate::capability::audit::with_audit_log;
+        use crate::capability::grant_root;
+        use crate::capability::launcher::LAUNCHER_PORT_PARAMS;
+        use crate::service::control::{service_lifecycle_controller_mut, set_live_pid_for_tests};
+        use clean_slate_capability::LAUNCHER_PORT_ID;
+        use clean_slate_native_abi::launcher::{
+            AppName, LauncherRequest, StopAction, LAUNCHER_FROM_UNLISTED_STARTER,
+        };
+        use clean_slate_native_abi::RecvKind;
+        use clean_slate_service_fixtures::manifest::{
+            SYSTEM_TERMINAL_DESKTOP_MANIFEST, UNLISTED_STARTER,
+        };
+
+        const INIT: u64 = 5_960_001;
+        const SERIAL: u64 = 5_960_002;
+        const CONSOLE_SERVER: u64 = 5_960_003;
+        const SHELL: u64 = 5_960_004;
+        const PICKER: u64 = 5_960_005;
+        const DESKTOP: u64 = 5_960_006;
+        const POWER: u64 = 5_960_007;
+        let console = ResourceRef::console_port(0x5310, 1);
+        for pid in [INIT, SERIAL, CONSOLE_SERVER, SHELL, PICKER, DESKTOP, POWER] {
+            crate::process::register_test_process(pid);
+        }
+        unsafe { service_lifecycle_controller_mut() }
+            .use_scenario_manifest(SYSTEM_TERMINAL_DESKTOP_MANIFEST);
+        set_live_pid_for_tests(UNLISTED_STARTER, Some(SERIAL));
+        let generation = |pid| {
+            u64::from(
+                crate::process::live_instance_generation(pid)
+                    .expect("registered")
+                    .0,
+            )
+        };
+        with_ports_for_test(|core, _, _| {
+            core.register(
+                ResourceRef::launcher_port(),
+                HolderId(INIT),
+                generation(INIT),
+                LAUNCHER_PORT_PARAMS,
+            )
+            .unwrap();
+            core.register(
+                console,
+                HolderId(CONSOLE_SERVER),
+                generation(CONSOLE_SERVER),
+                PortParams {
+                    event_depth: 4,
+                    request_depth: 4,
+                    max_connections: 4,
+                    max_outstanding: 2,
+                    max_connections_per_holder: 1,
+                },
+            )
+            .unwrap();
+        });
+        let launcher_serve = grant_root(
+            HolderId(INIT),
+            ResourceRef::launcher_port(),
+            Rights::LAUNCH_SERVE,
+        )
+        .unwrap()
+        .encode();
+        let console_serve = grant_root(HolderId(CONSOLE_SERVER), console, Rights::CONSOLE_SERVE)
+            .unwrap()
+            .encode();
+        let full = Rights::LAUNCH_CONNECT.union(Rights::LAUNCH_START);
+        let connect = |pid: u64, rights: Rights| {
+            let cap = grant_root(HolderId(pid), ResourceRef::launcher_port(), rights).unwrap();
+            kernel_client_connect(
+                HolderId(pid),
+                cap,
+                ResourceClass::Launcher,
+                LAUNCHER_PORT_ID,
+            )
+            .unwrap()
+        };
+        // The refusals charged to `pid`, a summarised repeat counted as often as it happened.
+        let held = |pid: u64| {
+            with_audit_log(|log| {
+                (1..log.next_sequence())
+                    .filter_map(|sequence| log.get(sequence))
+                    .filter(|event| event.actor == HolderId(pid) && !event.is_allowed())
+                    .map(|event| u64::from(event.count.max(1)))
+                    .sum::<u64>()
+            })
+        };
+        // Sends `request` from `pid` on `connection`, then has init receive it: the record and
+        // how many audit records the receive left charged to `pid`.
+        let exchange = |pid: u64, connection: ConnectionId, request: LauncherRequest| {
+            kernel_client_send(HolderId(pid), connection, &request.encode(), None).unwrap();
+            let before = held(pid);
+            let record = server_recv(HolderId(INIT), launcher_serve).unwrap();
+            (record, held(pid) - before)
+        };
+        let start = |name: &str| LauncherRequest::Start(AppName::new(name.as_bytes()).unwrap());
+
+        let serial = connect(SERIAL, full);
+        let shell = connect(SHELL, full);
+        let picker = connect(PICKER, Rights::LAUNCH_CONNECT);
+        let desktop = connect(DESKTOP, full);
+        for (pid, connection, request, stamp, recorded) in [
+            // The unlisted row from anyone but the serial shell: refused, one record.
+            (SHELL, shell, start("hostile-window"), 0, 1),
+            // From the live serial shell: stamped, nothing recorded, whatever it asks.
+            (
+                SERIAL,
+                serial,
+                start("hostile-window"),
+                LAUNCHER_FROM_UNLISTED_STARTER,
+                0,
+            ),
+            (
+                SERIAL,
+                serial,
+                LauncherRequest::List,
+                LAUNCHER_FROM_UNLISTED_STARTER,
+                0,
+            ),
+            // A listed row, and a `LIST` with the start right: nothing to record.
+            (DESKTOP, desktop, start("documents"), 0, 0),
+            (DESKTOP, desktop, LauncherRequest::List, 0, 0),
+            // #600: a `LIST` and a `START` without `LAUNCH_START`: one record each.
+            (PICKER, picker, LauncherRequest::List, 0, 1),
+        ] {
+            let (record, written) = exchange(pid, connection, request);
+            assert_eq!(record.kind, RecvKind::Request, "{request:?}");
+            assert_eq!(record.envelope.pid, pid);
+            assert_eq!(record.reason, stamp, "{pid} {request:?}");
+            assert_eq!(written, recorded, "{pid} {request:?}");
+        }
+        let (_, written) = exchange(PICKER, picker, start("documents"));
+        assert_eq!(written, 1, "a narrow START is a refusal too");
+
+        // Notices keep their client's reason: the starter's close says 0, another's says the
+        // stamp's value, and neither is judged.
+        for (pid, connection, reason) in [
+            (SERIAL, serial, 0),
+            (SHELL, shell, LAUNCHER_FROM_UNLISTED_STARTER),
+        ] {
+            kernel_client_close(HolderId(pid), connection, reason).unwrap();
+            let before = held(pid);
+            let notice = server_recv(HolderId(INIT), launcher_serve).unwrap();
+            assert_eq!(notice.kind, RecvKind::ClientClosed);
+            assert_eq!(notice.reason, reason, "{pid}");
+            assert_eq!(held(pid), before);
+        }
+
+        // #628: a `SYSTEM_STOP` without `LAUNCH_POWER` (the desktop's connection holds the start
+        // right only): one record; with the power right, none. Connected here, after the closes
+        // above, because the port takes four clients.
+        let power = connect(POWER, Rights::LAUNCH_CONNECT.union(Rights::LAUNCH_POWER));
+        for (pid, connection, recorded) in [(DESKTOP, desktop, 1), (POWER, power, 0)] {
+            let request = LauncherRequest::SystemStop(StopAction::Stay);
+            let (record, written) = exchange(pid, connection, request);
+            assert_eq!(record.kind, RecvKind::Request, "{pid} {request:?}");
+            assert_eq!(record.envelope.pid, pid);
+            assert_eq!(record.reason, 0, "{pid} {request:?}");
+            assert_eq!(written, recorded, "{pid} {request:?}");
+        }
+
+        // Another port's request, from the starter itself: no stamp, no record.
+        let cap = grant_root(HolderId(SERIAL), console, Rights::CONSOLE_CONNECT).unwrap();
+        let on_console =
+            kernel_client_connect(HolderId(SERIAL), cap, ResourceClass::Console, console.id)
+                .unwrap();
+        kernel_client_send(
+            HolderId(SERIAL),
+            on_console,
+            &start("hostile-window").encode(),
+            None,
+        )
+        .unwrap();
+        let before = held(SERIAL);
+        let record = server_recv(HolderId(CONSOLE_SERVER), console_serve).unwrap();
+        assert_eq!(record.kind, RecvKind::Request);
+        assert_eq!(record.reason, 0);
+        assert_eq!(held(SERIAL), before);
+        set_live_pid_for_tests(UNLISTED_STARTER, None);
     }
 
     #[test]

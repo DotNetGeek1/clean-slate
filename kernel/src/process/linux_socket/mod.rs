@@ -198,12 +198,26 @@ pub(crate) fn deliver_prefetch_receive(request_id: u64) -> usize {
     }
     woken
 }
-pub(crate) fn grant_linux_network_capabilities(pid: u64) -> Result<(), &'static str> {
+/// Grants `pid` Linux socket client authority bound to `network_generation`, the network
+/// service's authoritative generation; without one the grant fails. The caller passes it
+/// rather than this looking it up through the lifecycle controller, which a launch from inside
+/// the controller holds (#576).
+pub(crate) fn grant_linux_network_capabilities(
+    pid: u64,
+    network_generation: Option<InstanceGeneration>,
+) -> Result<(), &'static str> {
+    const REFUSED: &str = "linux socket network grant failed";
     let rights = Rights::NET_CONNECT
         .union(Rights::NET_SEND)
         .union(Rights::NET_RECEIVE);
-    grant_network_authority(HolderId(pid), rights, NetworkGrantPolicy::Application, None)
-        .map_err(|_| "linux socket network grant failed")?;
+    let generation = network_generation.ok_or(REFUSED)?;
+    grant_network_authority(
+        HolderId(pid),
+        rights,
+        NetworkGrantPolicy::Application,
+        Some(u64::from(generation.0)),
+    )
+    .map_err(|_| REFUSED)?;
     Ok(())
 }
 

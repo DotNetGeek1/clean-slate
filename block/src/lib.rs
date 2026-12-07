@@ -15,8 +15,11 @@ use core::ops::Range;
 
 #[cfg(any(test, feature = "alloc"))]
 pub mod fake;
-#[cfg(any(test, feature = "alloc"))]
+#[cfg(any(test, feature = "test-support"))]
 pub mod fault;
+#[cfg(any(test, feature = "test-support"))]
+pub mod fault_device;
+pub mod queue;
 
 /// Stable logical identity for a single boot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

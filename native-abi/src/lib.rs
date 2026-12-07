@@ -12,6 +12,7 @@ pub mod clock;
 pub mod console;
 pub mod desktop;
 pub mod directory;
+pub mod handover;
 pub mod launcher;
 pub mod ledger;
 pub mod lifecycle;
@@ -21,6 +22,7 @@ pub mod object;
 pub mod picker;
 pub mod power;
 pub mod shared_buffer;
+pub mod storage_v2;
 
 #[macro_use]
 pub mod port;

@@ -13,8 +13,14 @@
 //!   (`PORT_OP_PICK_END`), so a stale session never outlives its windows.
 //! - The picker's window may take focus from the app that asked (it is that app's request),
 //!   and its title bar is the only one drawn with [`SYSTEM_TITLE_PREFIX`].
+//! - Serials (#572): an app's `PickerOpen` names a serial greater than every one it named
+//!   before (`SerialMismatch` otherwise), and every `PickerResult` for it quotes it. Each pick
+//!   session gets its own number, compositor-wide, in `PickerBegin` and `PickerCancel`; a
+//!   `PickerDone` that does not quote the open session's number is refused (`SerialMismatch`)
+//!   and ends nothing, so a late answer from an ended session is never taken for a new one.
 
 use clean_slate_graphics::geometry::Rect;
+use clean_slate_graphics::ids::Serial;
 use clean_slate_graphics::limits::MAX_TITLE_BYTES;
 use clean_slate_graphics::protocol::clipboard;
 use clean_slate_graphics::protocol::picker::{PickMode, PickOutcome};
@@ -36,6 +42,10 @@ pub struct PickSession {
     pub requester_pid: u64,
     pub picker: ConnectionId,
     pub mode: PickMode,
+    /// The serial the requester named; its `PickerResult` quotes it.
+    pub request: Serial,
+    /// The session's own number: `PickerBegin`, `PickerDone` and `PickerCancel` quote it.
+    pub session: Serial,
 }
 
 /// A pick for the adapter's console line, drained like the clipboard's pastes.
@@ -57,6 +67,13 @@ pub enum PickerLog {
         requester: u64,
         outcome: PickOutcome,
     },
+    /// #572: a `PickerOpen` whose serial was not greater than the client's last, refused
+    /// (`SerialMismatch`); it started nothing.
+    SerialRefused { requester: u64 },
+    /// #572: the session's picker answered for another session than the open one (one that
+    /// ended, as when its app left during a hand-over), refused (`SerialMismatch`); it ended
+    /// nothing and granted nothing.
+    StaleDone { picker: u64 },
 }
 
 /// Lines kept until the adapter drains them; older ones are dropped first.
@@ -67,6 +84,8 @@ const LOG_DEPTH: usize = 4;
 pub struct Picker {
     session: Option<PickSession>,
     log: [Option<PickerLog>; LOG_DEPTH],
+    /// The last session's number; 0 before the first.
+    last_session: u32,
 }
 
 impl Default for Picker {
@@ -80,11 +99,20 @@ impl Picker {
         Self {
             session: None,
             log: [None; LOG_DEPTH],
+            last_session: 0,
         }
     }
 
     pub const fn session(&self) -> Option<PickSession> {
         self.session
+    }
+
+    /// A number for a new session, never 0 and never the open session's (it wraps past
+    /// `u32::MAX` to 1; sessions are one at a time, so only an ended one can share it, and
+    /// only after four billion more).
+    fn next_session(&mut self) -> Serial {
+        self.last_session = self.last_session.checked_add(1).unwrap_or(1);
+        Serial(self.last_session)
     }
 
     /// Whether `connection` is the client serving the pick in progress.
@@ -198,10 +226,12 @@ impl<P: WindowPolicy> Compositor<P> {
             .contains(Features(Features::FILE_PICKER))
     }
 
-    /// `PickerOpen` from the client in `slot`.
+    /// `PickerOpen` `serial` from the client in `slot`: refused unless `serial` is greater than
+    /// every one the client named before; every answer quotes it.
     pub(super) fn picker_open(
         &mut self,
         slot: usize,
+        serial: Serial,
         mode: PickMode,
         io: &mut Io<'_>,
     ) -> Result<(), ProtocolError> {
@@ -211,8 +241,15 @@ impl<P: WindowPolicy> Compositor<P> {
         let identity = self.clients[slot]
             .identity
             .ok_or(ProtocolError::InvalidObject)?;
+        if serial.0 <= self.clients[slot].pick_serial {
+            self.picker.note(PickerLog::SerialRefused {
+                requester: identity.pid,
+            });
+            return Err(ProtocolError::SerialMismatch);
+        }
+        self.clients[slot].pick_serial = serial.0;
         let refuse = |this: &mut Self, outcome: PickOutcome| {
-            this.post_event(identity.connection, Event::PickerResult { outcome });
+            this.post_event(identity.connection, Event::PickerResult { serial, outcome });
             this.picker.note(PickerLog::Refused {
                 requester: identity.pid,
                 outcome,
@@ -231,7 +268,10 @@ impl<P: WindowPolicy> Compositor<P> {
         if self.picker.session.is_some() {
             return refuse(self, PickOutcome::Busy);
         }
-        let Ok(picker_pid) = io.port.begin_pick(identity.pid, mode) else {
+        // The session's serial is drawn before the kernel is asked: the kernel holds the session
+        // under it, and the `PickerBegin` below tells the picker the same number.
+        let session = self.picker.next_session();
+        let Ok(picker_pid) = io.port.begin_pick(identity.pid, mode, session) else {
             return refuse(self, PickOutcome::Unavailable);
         };
         let picker = self
@@ -251,33 +291,54 @@ impl<P: WindowPolicy> Compositor<P> {
             requester_pid: identity.pid,
             picker: picker.connection,
             mode,
+            request: serial,
+            session,
         });
         self.picker.note(PickerLog::Began {
             requester: identity.pid,
             picker: picker.pid,
             mode,
         });
-        self.post_event(picker.connection, Event::PickerBegin { mode });
+        self.post_event(
+            picker.connection,
+            Event::PickerBegin {
+                serial: session,
+                mode,
+            },
+        );
         Ok(())
     }
 
-    /// `PickerDone` from the client in `slot`: only the session's picker may send it.
+    /// `PickerDone` for session `serial` from the client in `slot`: only the session's picker
+    /// may send it, and only for the session open now. A picker's late answer for a session
+    /// that ended (the app left, and another app's pick began) is `SerialMismatch` and ends
+    /// nothing.
     pub(super) fn picker_done(
         &mut self,
         slot: usize,
+        serial: Serial,
         outcome: PickOutcome,
         io: &mut Io<'_>,
     ) -> Result<(), ProtocolError> {
         if !self.wants_picker(slot) {
             return Err(ProtocolError::UnsupportedFeature);
         }
-        let connection = self.clients[slot]
+        let identity = self.clients[slot]
             .identity
-            .ok_or(ProtocolError::InvalidObject)?
-            .connection;
-        let Some(session) = self.picker.session.filter(|s| s.picker == connection) else {
+            .ok_or(ProtocolError::InvalidObject)?;
+        let Some(session) = self
+            .picker
+            .session
+            .filter(|s| s.picker == identity.connection)
+        else {
             return Err(ProtocolError::NotPermitted);
         };
+        if session.session != serial {
+            self.picker.note(PickerLog::StaleDone {
+                picker: identity.pid,
+            });
+            return Err(ProtocolError::SerialMismatch);
+        }
         self.end_pick(session, outcome, io);
         Ok(())
     }
@@ -285,7 +346,13 @@ impl<P: WindowPolicy> Compositor<P> {
     fn end_pick(&mut self, session: PickSession, outcome: PickOutcome, io: &mut Io<'_>) {
         self.picker.session = None;
         io.port.end_pick(session.requester_pid);
-        self.post_event(session.requester, Event::PickerResult { outcome });
+        self.post_event(
+            session.requester,
+            Event::PickerResult {
+                serial: session.request,
+                outcome,
+            },
+        );
         self.picker.note(PickerLog::Ended {
             requester: session.requester_pid,
             outcome,
@@ -302,7 +369,12 @@ impl<P: WindowPolicy> Compositor<P> {
         } else if session.requester == connection {
             self.picker.session = None;
             io.port.end_pick(session.requester_pid);
-            self.post_event(session.picker, Event::PickerCancel);
+            self.post_event(
+                session.picker,
+                Event::PickerCancel {
+                    serial: session.session,
+                },
+            );
             self.picker.note(PickerLog::Ended {
                 requester: session.requester_pid,
                 outcome: PickOutcome::Cancelled,

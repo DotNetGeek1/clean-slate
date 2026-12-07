@@ -3,7 +3,9 @@
 //!
 //! The caller is identified by its pid alone. The controller accepts the report only from the
 //! live instance of a declared service that is still starting, and a refusal has no effect.
-//! The same rules apply in every build.
+//! The same rules apply in every build, with one test-only exception: a `system-test-hooks`
+//! kernel takes init's boot-settled report (#619, `INIT_BOOT_SETTLED_DETAIL` from init's pid)
+//! for its resource baseline, before the controller is asked.
 //!
 //! The accepted line separates what the kernel knows (service, pid, generation, that the
 //! caller is that live instance, the block writes it sent) from the detail word, which is the
@@ -41,6 +43,13 @@ pub(crate) fn handle_syscall(frame: &mut SyscallContext) {
         frame.rax = ServiceReadyResult::NotAServiceInstance.encode();
         return;
     };
+    // #619: init's boot-settled report, acted on only by this build and only from init; every
+    // other build refuses init's call below as it refuses any ready report from init.
+    #[cfg(feature = "system-test-hooks")]
+    if let Some(result) = crate::service::system_test_hooks::on_ready_call(caller_pid, frame.rdi) {
+        frame.rax = result.encode();
+        return;
+    }
     let controller = unsafe { service_lifecycle_controller_mut() };
     frame.rax = match controller.report_ready_from_pid(caller_pid) {
         Ok(instance) => {

@@ -9,6 +9,7 @@
 use clean_slate_graphics::abi::display::{
     DisplayError, DisplayModeInfo, PresentRequest, PresentStatus,
 };
+use clean_slate_graphics::ids::Serial;
 use clean_slate_graphics::mode::ModeList;
 use clean_slate_graphics::protocol::picker::PickMode;
 use clean_slate_graphics::protocol::DisconnectReason;
@@ -39,10 +40,17 @@ pub trait PortServer {
         reason: DisconnectReason,
     ) -> Result<(), PortFailure>;
     /// #458 `PORT_OP_PICK_BEGIN`: has the kernel open a file pick session for the client
-    /// process `requester` in `mode`; returns the pid of the picker the kernel found. A backend
-    /// without the kernel's picker has none: [`PortFailure::Gone`].
-    fn begin_pick(&mut self, requester: u64, mode: PickMode) -> Result<u64, PortFailure> {
-        let _ = (requester, mode);
+    /// process `requester` in `mode`, numbered `serial` (#615: the session's serial, which the
+    /// picker is told in `PickerBegin` and must quote in its submit); returns the pid of the
+    /// picker the kernel found. A backend without the kernel's picker has none:
+    /// [`PortFailure::Gone`].
+    fn begin_pick(
+        &mut self,
+        requester: u64,
+        mode: PickMode,
+        serial: Serial,
+    ) -> Result<u64, PortFailure> {
+        let _ = (requester, mode, serial);
         Err(PortFailure::Gone)
     }
     /// #458 `PORT_OP_PICK_END`: ends `requester`'s session, if the kernel still has it open.

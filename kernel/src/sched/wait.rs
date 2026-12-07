@@ -5,7 +5,6 @@
 //! `Deadline` is an absolute calibrated `monotonic_ns()` value (#103, #180).
 
 use crate::arch::x86_64::context_switch::resume_after_scheduler_handoff;
-use crate::arch::x86_64::context_switch::SYSCALL_BLOCKED_RESUME_SENTINEL;
 use crate::arch::x86_64::cpu::disable_interrupts;
 use crate::arch::x86_64::cpu::without_interrupts;
 use crate::arch::x86_64::interrupt_context::SyscallContext;
@@ -673,16 +672,20 @@ extern "C" fn clean_slate_complete_blocked_syscall_resume() -> u64 {
         let resume = take_blocked_resume(index);
         let frame = unsafe { &mut *(frame_ptr as *mut SyscallContext) };
         apply_blocked_resume(frame, resume, outcome);
-        // A personality traces the resume and, after a timeout, drops the restart state its
-        // handler left behind (#439).
+        // A personality traces the resume and, after a restart wait's timeout, drops the restart
+        // state its handler left behind (#439). A retry wait (#688) is traced only: its handler
+        // runs again and completes the timeout itself.
         #[cfg(not(any(
             feature = "m1-self-test",
             feature = "m2-double-fault-self-test",
             feature = "m2-timer-self-test"
         )))]
-        if let BlockedResume::RestartSyscall { nr, .. } = resume {
+        if let BlockedResume::RestartSyscall { nr, .. } | BlockedResume::RetrySyscall { nr } =
+            resume
+        {
             let pid = scheduler.threads[index].owner_process_id;
-            crate::process::personality::on_restartable_wait_resumed(pid, nr, outcome);
+            let retry = matches!(resume, BlockedResume::RetrySyscall { .. });
+            crate::process::personality::on_restartable_wait_resumed(pid, nr, outcome, retry);
         }
         #[cfg(feature = "m9-block-wake-self-test")]
         crate::selftest::m9_block_wake::on_blocked_syscall_resumed(outcome, frame.rax);
@@ -704,14 +707,6 @@ fn scheduler_block_and_switch() -> ! {
         crate::diagnostics::qemu::fatal_kernel_error(message);
     }
     resume_after_scheduler_handoff(Some(next), "no runnable thread remained after block")
-}
-
-pub(crate) fn scheduler_handoff_stack_pointer(next_stack_pointer: u64, thread_index: usize) -> u64 {
-    let scheduler = unsafe { scheduler_mut() };
-    if scheduler.threads[thread_index].blocked_syscall_frame != 0 {
-        return SYSCALL_BLOCKED_RESUME_SENTINEL;
-    }
-    next_stack_pointer
 }
 
 pub(crate) fn clear_wait_table_for_tests() {

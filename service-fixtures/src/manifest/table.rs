@@ -9,6 +9,7 @@ use super::console::CONSOLE_SERVICE_SPEC;
 use super::desktop_shell::DESKTOP_SHELL_SERVICE_SPEC;
 use super::documents::DOCUMENTS_SERVICE_SPEC;
 use super::file_picker::FILE_PICKER_SERVICE_SPEC;
+use super::hostile::HOSTILE_SERVICE_SPEC;
 use super::monitor::MONITOR_SERVICE_SPEC;
 use super::network::NETWORK_SERVICE_SPEC;
 use super::playground::PLAYGROUND_SERVICE_SPEC;
@@ -87,7 +88,9 @@ const _: () = assert!(validate_manifest(BUSYBOX_DESKTOP_MANIFEST).is_ok());
 
 /// The default desktop profile (`q0`, `q1`): the bare desktop's rows, then the terminal's shell
 /// and the terminal (#311), then the file picker (#458), then the task monitor (#380) and the
-/// Documents app (#415), which start only when asked.
+/// Documents app (#415), which start only when asked, the hostile fixture's window (#480),
+/// which starts only when asked by name and is not listed, and Settings and its boot instance
+/// (#473). Sixteen rows: every service slot.
 pub const SYSTEM_TERMINAL_DESKTOP_MANIFEST: &[ServiceSpec] = &[
     SYSTEM_MANIFEST[0],
     SYSTEM_MANIFEST[1],
@@ -102,6 +105,7 @@ pub const SYSTEM_TERMINAL_DESKTOP_MANIFEST: &[ServiceSpec] = &[
     FILE_PICKER_SERVICE_SPEC,
     MONITOR_SERVICE_SPEC,
     DOCUMENTS_SERVICE_SPEC,
+    HOSTILE_SERVICE_SPEC,
     SETTINGS_SERVICE_SPEC,
     SETTINGS_APPLY_SERVICE_SPEC,
 ];
@@ -124,6 +128,7 @@ pub const BUSYBOX_TERMINAL_DESKTOP_MANIFEST: &[ServiceSpec] = &[
     FILE_PICKER_SERVICE_SPEC,
     MONITOR_SERVICE_SPEC,
     DOCUMENTS_SERVICE_SPEC,
+    HOSTILE_SERVICE_SPEC,
     SETTINGS_SERVICE_SPEC,
     SETTINGS_APPLY_SERVICE_SPEC,
 ];
@@ -279,6 +284,10 @@ pub enum ManifestError {
     LauncherPowerWithoutClient {
         row: usize,
     },
+    /// `Grant::LedgerClearer` without `Grant::LedgerReader` before it (#624).
+    LedgerClearerWithoutReader {
+        row: usize,
+    },
     /// A second row holds `Grant::GraphicsPort`, `Grant::InputSeat`, `Grant::AuditReader`,
     /// `Grant::AuditStore` or `Grant::ConsoleService`.
     DuplicateExclusiveGrant {
@@ -349,6 +358,15 @@ pub enum ManifestError {
     DependsOnRequestRow {
         row: usize,
     },
+    /// #568: a `Start::AtBootOnce` row is a Linux row, restarts other than `Never`, has a
+    /// `launch_name` or a liveness period.
+    OneShotRowMisdeclared {
+        row: usize,
+    },
+    /// #568: `depends_on` names a `Start::AtBootOnce` row, which is not running once done.
+    DependsOnOneShotRow {
+        row: usize,
+    },
     /// #473: `Grant::GraphicsSettings` without `Grant::GraphicsAppRole` before it, whose
     /// capability carries the right.
     GraphicsSettingsWithoutAppRole {
@@ -358,6 +376,12 @@ pub enum ManifestError {
     /// takes the launch page's directory fields, and the boot instance it is for writes
     /// nothing.
     SettingsReaderWithDirectory {
+        row: usize,
+    },
+    /// #459: `Grant::OpenWith` without `Grant::HomeDirectory` and a launcher grant
+    /// (`Grant::LauncherClient` or, #600, `Grant::LauncherStartWith`) before it: the folder
+    /// the handed-over file comes from, and the start it rides on.
+    OpenWithWithoutHomeAndLauncher {
         row: usize,
     },
 }
@@ -424,6 +448,14 @@ pub const fn validate_manifest(manifest: &[ServiceSpec]) -> Result<(), ManifestE
         {
             return Err(ManifestError::OnRequestRowMisdeclared { row });
         }
+        if matches!(spec.start, Start::AtBootOnce)
+            && (spec.image.is_linux()
+                || !matches!(spec.restart, RestartSpec::Never)
+                || spec.launch_name.is_some()
+                || spec.liveness.period_ns().is_some())
+        {
+            return Err(ManifestError::OneShotRowMisdeclared { row });
+        }
         let mut grant = 0;
         while grant < spec.grants.len() {
             let mut other = grant + 1;
@@ -450,6 +482,18 @@ pub const fn validate_manifest(manifest: &[ServiceSpec]) -> Result<(), ManifestE
                 && !grants_before(spec.grants, grant, Grant::LauncherClient)
             {
                 return Err(ManifestError::LauncherPowerWithoutClient { row });
+            }
+            if matches!(spec.grants[grant], Grant::LedgerClearer)
+                && !grants_before(spec.grants, grant, Grant::LedgerReader)
+            {
+                return Err(ManifestError::LedgerClearerWithoutReader { row });
+            }
+            if matches!(spec.grants[grant], Grant::OpenWith)
+                && !(grants_before(spec.grants, grant, Grant::HomeDirectory)
+                    && (grants_before(spec.grants, grant, Grant::LauncherClient)
+                        || grants_before(spec.grants, grant, Grant::LauncherStartWith)))
+            {
+                return Err(ManifestError::OpenWithWithoutHomeAndLauncher { row });
             }
             if matches!(spec.grants[grant], Grant::GraphicsSettings)
                 && !grants_before(spec.grants, grant, Grant::GraphicsAppRole)
@@ -535,6 +579,9 @@ pub const fn validate_manifest(manifest: &[ServiceSpec]) -> Result<(), ManifestE
                 if matches!(depended.start, Start::OnRequest) {
                     return Err(ManifestError::DependsOnRequestRow { row });
                 }
+                if matches!(depended.start, Start::AtBootOnce) {
+                    return Err(ManifestError::DependsOnOneShotRow { row });
+                }
             }
             dependency += 1;
         }
@@ -588,6 +635,8 @@ pub(super) const fn grant_supported_by_image(grant: Grant, image: ServiceImage) 
                         | ServiceImage::Audit
                 )
         }
+        // #624: only where the person types: the native shells.
+        Grant::LedgerClearer => matches!(image, ServiceImage::NativeShell),
         Grant::ConsoleInput | Grant::TmpObjects | Grant::NetworkClient => {
             matches!(image, ServiceImage::LinuxShell)
         }
@@ -599,12 +648,25 @@ pub(super) const fn grant_supported_by_image(grant: Grant, image: ServiceImage) 
         }
         Grant::GraphicsShellRole => matches!(image, ServiceImage::DesktopShell),
         // The rail, and the native shell's `apps` and `start` (#391).
-        Grant::LauncherClient | Grant::LauncherPower => {
+        Grant::LauncherPower => {
             matches!(
                 image,
                 ServiceImage::DesktopShell | ServiceImage::NativeShell
             )
         }
+        // The rail, and the native shells' `apps`, `start` and `open`. Never the file picker
+        // (#600): its open-with starts the app it hands a file to with the narrower grant.
+        Grant::LauncherClient => {
+            matches!(
+                image,
+                ServiceImage::DesktopShell | ServiceImage::NativeShell
+            )
+        }
+        // #600: `START_WITH` only, for the file picker's "Open in Documents".
+        Grant::LauncherStartWith => matches!(image, ServiceImage::FilePicker),
+        // #459: the two places a person chooses a file to open: the native shell's `open` and
+        // the file picker's window.
+        Grant::OpenWith => matches!(image, ServiceImage::NativeShell | ServiceImage::FilePicker),
         Grant::GraphicsAppRole => {
             matches!(
                 image,
@@ -614,6 +676,7 @@ pub(super) const fn grant_supported_by_image(grant: Grant, image: ServiceImage) 
                     | ServiceImage::Documents
                     | ServiceImage::Settings
                     | ServiceImage::FilePicker
+                    | ServiceImage::Hostile
             )
         }
         // #473: the Settings image alone may change the layout and the display mode, and
@@ -637,6 +700,8 @@ pub(super) const fn grant_supported_by_image(grant: Grant, image: ServiceImage) 
         }
         // #447: the native shell's `app install`, `app list` and `app remove`.
         Grant::AppInstaller => matches!(image, ServiceImage::NativeShell),
+        // #448: the rail's list of installed apps, by name only.
+        Grant::AppNames => matches!(image, ServiceImage::DesktopShell),
         // #464: the graphics apps, whose launch page carries the state directory.
         Grant::DocumentsDirectory | Grant::AppState => matches!(
             image,

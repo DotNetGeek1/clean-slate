@@ -15,8 +15,8 @@ use clean_slate_native_abi::resources::{Personality, ProcessName, ProcessRow, Pr
 use clean_slate_runtime::fake::FakeKernel;
 
 use crate::ledger::{
-    file_name, format_apps, format_bytes, format_destination, format_refusal, format_section,
-    format_seen, parse_app_id, pick_app, Names, Section, LEDGER,
+    file_name, format_apps, format_bytes, format_destination, format_refusal, format_repeats_lost,
+    format_section, format_seen, parse_app_id, pick_app, Names, Section, LEDGER,
 };
 use crate::shell::{Shell, Status};
 
@@ -373,7 +373,8 @@ fn ledger_lists_the_apps_with_activity() {
         .encode(),
         end(2),
     ];
-    sys.server_answer_frames(&[&apps]);
+    // #623: then the repeats lost, none here: no line for them.
+    sys.server_answer_frames(&[&apps, &[end(0)]]);
     let (out, status) = run(&mut sys, "ledger");
     assert_eq!(status, 0, "{out}");
     let lines: Vec<&str> = out.lines().collect();
@@ -385,6 +386,63 @@ fn ledger_lists_the_apps_with_activity() {
     );
     assert!(lines[2].starts_with("0x5304   monitor "), "{out}");
     assert_eq!(requests(&sys)[0].query, LedgerQuery::Apps);
+    assert_eq!(requests(&sys)[1].query, LedgerQuery::RepeatsLost);
+}
+
+/// #623: repeats the storage service lost are shown under the listing, naming no app; an
+/// audit service that does not know the query still has its apps listed, with no such line.
+#[test]
+fn ledger_shows_the_repeats_lost_under_the_listing() {
+    let apps = || {
+        [
+            LedgerRow::App(AppRow {
+                app: SHELL,
+                last: wall(WALL_NS),
+                files: 1,
+                ..AppRow::default()
+            })
+            .encode(),
+            end(1),
+        ]
+    };
+    let mut sys = desktop();
+    let lost = LedgerRow::End(PageEnd {
+        rolled: 17,
+        ..PageEnd::default()
+    })
+    .encode();
+    sys.server_answer_frames(&[&apps(), &[lost]]);
+    let (out, code) = run(&mut sys, "ledger");
+    assert_eq!(code, 0, "{out}");
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 3, "{out}");
+    assert_eq!(lines[2], "(+17 file accesses uncounted, app unknown)");
+
+    let mut sys = desktop();
+    sys.server_answer_frames(&[&apps(), &[status(LedgerStatus::BadRequest)]]);
+    let (out, code) = run(&mut sys, "ledger");
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(out.lines().count(), 2, "{out}");
+}
+
+/// #623: the repeats-lost line fits one console message (64 bytes) at the largest count;
+/// there is none for no loss or an older audit service (`EINVAL`), and an answer that could
+/// not be had says the count is unknown rather than nothing.
+#[test]
+fn the_repeats_lost_line_fits_a_console_message() {
+    use clean_slate_native_abi::status::{STATUS_EINVAL, STATUS_EIO};
+    use clean_slate_runtime::Error;
+    assert_eq!(format_repeats_lost(Ok(0)), None);
+    assert_eq!(format_repeats_lost(Err(Error::Failed(STATUS_EINVAL))), None);
+    let longest = format_repeats_lost(Ok(u64::MAX)).unwrap();
+    assert!(longest.len() <= 64, "{} bytes: {longest}", longest.len());
+    assert_eq!(
+        format_repeats_lost(Ok(1)).as_deref(),
+        Some("(+1 file accesses uncounted, app unknown)\n")
+    );
+    let unknown = format_repeats_lost(Err(Error::Failed(STATUS_EIO))).unwrap();
+    assert_eq!(unknown, "(file accesses uncounted: unknown)\n");
+    assert!(unknown.len() <= 64);
 }
 
 /// #478: the audit service names a spawned program in the listing, and `ledger hostile` asks
@@ -416,7 +474,7 @@ fn ledger_names_a_spawned_program_under_its_row() {
     };
     let mut sys = desktop();
     let apps = listing();
-    sys.server_answer_frames(&[&apps]);
+    sys.server_answer_frames(&[&apps, &[end(0)]]);
     let (out, status) = run(&mut sys, "ledger");
     assert_eq!(status, 0, "{out}");
     let lines: Vec<&str> = out.lines().collect();
@@ -571,6 +629,18 @@ fn rows_read_as_plain_lines() {
         ..note()
     };
     assert_eq!(file_name(&gone), "0x4d0003 (gone)");
+    // #573: a gone file the ledger learned the name of shows that name and its folder.
+    let replaced = FileRow {
+        name_flags: LEDGER_FLAG_GONE | LEDGER_FLAG_DOCUMENTS,
+        ..note()
+    };
+    assert_eq!(file_name(&replaced), "Documents/note.txt (gone)");
+    let deleted = FileRow {
+        name_flags: LEDGER_FLAG_GONE,
+        ..note()
+    };
+    assert_eq!(file_name(&deleted), "note.txt (gone)");
+    assert!(crate::ledger::format_file(&replaced).starts_with("  Documents/note.txt (gone) "));
 
     let line = format_destination(&DestinationRow {
         connections: 3,
@@ -784,4 +854,241 @@ fn a_paste_from_a_renamed_program_is_shown_under_its_old_name() {
         lines[2].contains("from nsh > a (closed) (0x5400:2)"),
         "{text}"
     );
+}
+
+/// #624: the frames this shell sent, as clears.
+fn clears(sys: &FakeKernel) -> Vec<clean_slate_native_abi::ledger::ClearNamesRequest> {
+    sys.server_answered()
+        .iter()
+        .filter_map(clean_slate_native_abi::ledger::ClearNamesRequest::decode)
+        .collect()
+}
+
+/// #624: `ledger --forget APP NAME` finds the gone files of APP shown by NAME (with or
+/// without their folder) and clears each; a live file or one shown by its id is not asked
+/// about; the count is said.
+#[test]
+fn forget_clears_the_gone_files_shown_by_a_name() {
+    use clean_slate_native_abi::ledger::{ClearNamesRequest, ClearScope};
+    let gone = |object| FileRow {
+        object,
+        name_flags: LEDGER_FLAG_GONE | LEDGER_FLAG_DOCUMENTS,
+        ..note()
+    };
+    let live = FileRow {
+        object: 0x4d_0010,
+        name_flags: LEDGER_FLAG_DOCUMENTS,
+        ..note()
+    };
+    let by_id = FileRow {
+        object: 0x4d_0011,
+        name_flags: LEDGER_FLAG_GONE,
+        name_len: 0,
+        ..note()
+    };
+    for typed in ["Documents/note.txt", "note.txt"] {
+        let mut sys = desktop();
+        sys.server_answer_frames(&[
+            &[
+                LedgerRow::File(gone(0x4d_0003)).encode(),
+                LedgerRow::File(live).encode(),
+                LedgerRow::File(by_id).encode(),
+                LedgerRow::File(gone(0x4d_0004)).encode(),
+                end(4),
+            ],
+            &[end(1)],
+            &[end(1)],
+        ]);
+        let (out, status) = run(&mut sys, &alloc::format!("ledger --forget monitor {typed}"));
+        assert_eq!(
+            (out.as_str(), status),
+            ("cleared 2 kept names of monitor (0x5304)\n", 0)
+        );
+        let file = |object| ClearNamesRequest {
+            scope: ClearScope::File,
+            app: 0x5304,
+            object,
+        };
+        assert_eq!(clears(&sys), [file(0x4d_0003), file(0x4d_0004)]);
+    }
+
+    let mut sys = desktop();
+    sys.server_answer_frames(&[&[LedgerRow::File(live).encode(), end(1)]]);
+    let (out, status) = run(&mut sys, "ledger --forget monitor note.txt");
+    assert_eq!(status, 1);
+    assert_eq!(
+        out,
+        "nsh: ledger: monitor (0x5304) has no gone file note.txt with a kept name\n"
+    );
+    assert!(clears(&sys).is_empty(), "nothing asked");
+}
+
+/// #624: one app's kept names, or every app's; a refusal and usage mistakes say so.
+#[test]
+fn forget_clears_an_apps_or_every_apps_kept_names() {
+    use clean_slate_native_abi::ledger::{ClearNamesRequest, ClearScope};
+    let mut sys = desktop();
+    sys.server_answer_frames(&[&[end(3)]]);
+    assert_eq!(
+        run(&mut sys, "ledger --forget 0x5305"),
+        ("cleared 3 kept names of 0x5305\n".into(), 0)
+    );
+    assert_eq!(
+        clears(&sys),
+        [ClearNamesRequest {
+            scope: ClearScope::App,
+            app: 0x5305,
+            object: 0,
+        }]
+    );
+
+    let mut sys = desktop();
+    sys.server_answer_frames(&[&[end(1)]]);
+    assert_eq!(
+        run(&mut sys, "ledger --forget --all"),
+        ("cleared 1 kept name\n".into(), 0)
+    );
+    assert_eq!(
+        clears(&sys),
+        [ClearNamesRequest {
+            scope: ClearScope::All,
+            app: 0,
+            object: 0,
+        }]
+    );
+
+    // A shell whose capability lacks the clear right is refused, and says so.
+    let mut sys = desktop();
+    sys.server_answer_frames(&[&[status_frame(LedgerStatus::Refused)]]);
+    assert_eq!(
+        run(&mut sys, "ledger --forget --all"),
+        (
+            "nsh: ledger: not permitted (this shell may not clear the ledger)\n".into(),
+            1
+        )
+    );
+
+    // A write that failed: not done, and asking again is the way on.
+    let mut sys = desktop();
+    sys.server_answer_frames(&[&[status_frame(LedgerStatus::Unavailable)]]);
+    assert_eq!(
+        run(&mut sys, "ledger --forget --all"),
+        (
+            "nsh: ledger: the ledger could not be written; try again\n".into(),
+            1
+        )
+    );
+
+    let mut sys = desktop();
+    sys.server_answer_frames(&[&[status_frame(LedgerStatus::NoSuchApp)]]);
+    assert_eq!(
+        run(&mut sys, "ledger --forget monitor"),
+        ("monitor (0x5304): nothing recorded\n".into(), 0)
+    );
+
+    for line in ["ledger --forget", "ledger --forget a b c"] {
+        let mut sys = desktop();
+        let (out, status) = run(&mut sys, line);
+        assert_eq!(status, crate::shell::STATUS_USAGE, "{line}");
+        assert_eq!(
+            out,
+            "nsh: ledger: usage: ledger --forget APP [NAME] | ledger --forget --all\n"
+        );
+        assert!(sys.server_answered().is_empty());
+    }
+}
+
+/// #644: programs that hold a work set (the fake kernel's), as the shipped shell's do once it
+/// has waited for one, so the `ledger` command can sleep on it.
+struct HeldWorkSet(Option<clean_slate_runtime::port::WorkSet>);
+
+impl crate::shell::Programs for HeldWorkSet {
+    fn run(
+        &mut self,
+        _: &str,
+        _: &[String],
+        _: Option<&mut dyn crate::shell::Output>,
+        _: &mut dyn crate::shell::Output,
+    ) -> Option<Status> {
+        None
+    }
+
+    fn work_set(&mut self) -> Option<clean_slate_runtime::port::WorkSet> {
+        self.0
+    }
+}
+
+fn apps_answer() -> [Frame; 2] {
+    let app = LedgerRow::App(AppRow {
+        app: SHELL,
+        first: wall(WALL_NS),
+        last: wall(WALL_NS),
+        files: 1,
+        ..AppRow::default()
+    });
+    [app.encode(), end(1)]
+}
+
+/// #644: two `ledger` commands back to back while the audit service is busy (it takes the
+/// first command's close notice only after the shell has slept twice): the second waits for
+/// the port and answers, it is not refused as "out of space". The sleep is on a bit no
+/// program wait binds.
+#[test]
+fn a_second_query_waits_for_a_busy_audit_service_and_answers() {
+    use crate::programs::IDLE_BIT;
+    let mut sys = desktop();
+    let set = clean_slate_runtime::port::WorkSet::create(&mut sys).expect("work set");
+    let mut shell = Shell::with_programs(PID, HeldWorkSet(Some(set)));
+    shell.state.commands.register(LEDGER);
+    // #623: each `ledger` then asks for the repeats lost, none here.
+    sys.server_answer_frames(&[&apps_answer(), &[end(0)], &apps_answer(), &[end(0)]]);
+    let mut out = Vec::new();
+    assert_eq!(shell.run_line("ledger", &mut sys, &mut out), 0);
+    sys.server_takes_notices_after_waits(2);
+    let mut second = Vec::new();
+    let status = shell.run_line("ledger", &mut sys, &mut second);
+    let second = String::from_utf8(second).unwrap();
+    assert_eq!(status, 0, "{second}");
+    assert_eq!(second, String::from_utf8(out).unwrap());
+    assert_eq!(sys.work_set_waits().len(), 2);
+    let idle = sys
+        .calls()
+        .iter()
+        .filter(|(nr, args)| {
+            *nr == clean_slate_native_abi::work_set::SYSCALL_NR_WORK_SET
+                && args[0] == clean_slate_native_abi::work_set::WORK_SET_OP_WAIT
+        })
+        .all(|(_, args)| args[2] == 1 << IDLE_BIT);
+    assert!(idle);
+}
+
+/// #644: an audit service that stays busy, or a shell with no work set to wait on, is said
+/// as busy, never as "out of space".
+#[test]
+fn a_port_that_stays_busy_is_said_as_busy() {
+    for held in [true, false] {
+        let mut sys = desktop();
+        let set = clean_slate_runtime::port::WorkSet::create(&mut sys).expect("work set");
+        let mut shell = Shell::with_programs(PID, HeldWorkSet(held.then_some(set)));
+        shell.state.commands.register(LEDGER);
+        // #623: the first `ledger` then asks for the repeats lost, none here.
+        sys.server_answer_frames(&[&apps_answer(), &[end(0)]]);
+        let mut out = Vec::new();
+        assert_eq!(shell.run_line("ledger", &mut sys, &mut out), 0);
+        let mut second = Vec::new();
+        let status = shell.run_line("ledger", &mut sys, &mut second);
+        let second = String::from_utf8(second).unwrap();
+        assert_eq!(status, 1);
+        assert_eq!(
+            second, "nsh: ledger: the audit service is busy; try again\n",
+            "held={held}"
+        );
+        assert!(!second.contains("out of space"));
+        let waits = sys.work_set_waits().len();
+        if held {
+            assert_eq!(waits, clean_slate_runtime::ledger::BUSY_TRIES as usize - 1);
+        } else {
+            assert_eq!(waits, 0);
+        }
+    }
 }

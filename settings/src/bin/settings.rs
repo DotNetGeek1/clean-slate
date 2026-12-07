@@ -8,8 +8,9 @@
 //!   choice is sent to the compositor and saved at once, so a stop notice has nothing to save.
 //! - **settings-apply** (`Grant::SettingsReader`): the Settings row's state directory in the
 //!   launch page's directory fields, `READ | DIRECTORY` only. It reads the record, sends the
-//!   layout and display size when there is one, reports ready, closes the connection and waits
-//!   for the stop notice. It draws nothing.
+//!   layout and display size when there is one, closes the connection, reports ready and exits
+//!   with code 0 (#568: a one-shot row, so it holds no process slot and no `GFX_SETTINGS` after
+//!   boot). It draws nothing.
 //!
 //! Authority is exactly what the row grants: `Graphics{GFX_CONNECT | GFX_SETTINGS}`
 //! (`Grant::GraphicsAppRole` with `Grant::GraphicsSettings`), the console its lines go to,
@@ -35,7 +36,7 @@ use clean_slate_runtime::{process, Error, Kernel};
 use clean_slate_settings::apply::{nothing_line, Applied, BootApply, BOOT_APPLY_TIMEOUT_NS};
 use clean_slate_settings::host::{allocate_buffers, exit_reason, Client};
 use clean_slate_settings::report::{ready_line, state_line};
-use clean_slate_settings::store::{load, save, ReadOnlyState, StateDir, StateRead};
+use clean_slate_settings::store::{load_waiting, save, ReadOnlyState, StateDir, StateRead};
 use clean_slate_settings::{App, ExitReason, Outcome, Session};
 
 /// Work-set bits: the compositor connection, and the stop notice (#374).
@@ -82,7 +83,10 @@ fn window(log: &Log, boot: &DesktopLaunchPage) -> End {
         let mut state = StateDir::new(Kernel, dir);
         state.ensure().is_ok().then_some(state)
     });
-    let (settings, source) = load(state.as_mut().map(|s| s as &mut dyn StateRead));
+    let (settings, source) = load_waiting(
+        state.as_mut().map(|s| s as &mut dyn StateRead),
+        &mut busy_wait,
+    );
     log.line(state_line(&settings, source).as_str());
     let mut session = Box::new(Session::new(App::new(settings, state.is_some())));
     let Ok(mut client) = Client::connect(Kernel, boot.graphics_resource_id) else {
@@ -194,9 +198,25 @@ fn settings_state(boot: &DesktopLaunchPage) -> Option<Directory> {
     (app_state_directory_of(id) == Some(id)).then_some(Directory::new(handle, id))
 }
 
+/// #665: how long a read that found storage busy waits before it is made again.
+const LOAD_BUSY_WAIT_NS: u64 = 50_000_000;
+
+/// #665: sleeps [`LOAD_BUSY_WAIT_NS`] on a work set of its own, between tries of a settings
+/// read the kernel's busy request queue refused; returns at once when it cannot sleep.
+fn busy_wait() {
+    let Ok(work) = WorkSet::create(&mut Kernel) else {
+        return;
+    };
+    if let Ok(now) = clean_slate_runtime::clock::monotonic(&mut Kernel) {
+        // Bit 0 of a new work set: nothing is bound to it.
+        let _ = work.sleep_until(&mut Kernel, 1, Deadline::after(now, LOAD_BUSY_WAIT_NS));
+    }
+    let _ = work.destroy(&mut Kernel);
+}
+
 fn boot_apply(log: &Log, boot: &DesktopLaunchPage, dir: Directory) {
     let mut state = ReadOnlyState::new(Kernel, dir);
-    let (settings, source) = load(Some(&mut state));
+    let (settings, source) = load_waiting(Some(&mut state), &mut busy_wait);
     if !BootApply::needed(source) {
         log.line(nothing_line(source).as_str());
         return;
@@ -224,22 +244,6 @@ fn boot_apply(log: &Log, boot: &DesktopLaunchPage, dir: Directory) {
     client.shut_down();
 }
 
-/// The boot instance stays until init stops it: an at-boot row that exited would never count
-/// as settled.
-fn wait_for_stop() {
-    let Ok(work) = WorkSet::create(&mut Kernel) else {
-        return;
-    };
-    let stop = process::StopNotice::bind(&mut Kernel, work, STOP_BIT);
-    loop {
-        match work.wait(&mut Kernel, stop.mask(), Wait::FOREVER) {
-            Ok(ready) if stop.asked(ready) => return,
-            Ok(_) => {}
-            Err(_) => return,
-        }
-    }
-}
-
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     // SAFETY: the launch policy maps and fills the launch page before entry.
@@ -250,9 +254,11 @@ pub extern "C" fn _start() -> ! {
         if let Some(dir) = settings_state(&boot) {
             log.line("[SET ] boot start\n");
             boot_apply(&log, &boot, dir);
+            // #568: ready, then a clean exit: the kernel counts the row done and revokes its
+            // capabilities with the rest of the process. Init takes the ready report as the
+            // end of the job only together with that exit.
             let _ = process::report_ready(&mut Kernel, 0);
-            wait_for_stop();
-            log.line("[SET ] boot exit reason=stopped\n");
+            log.line("[SET ] boot exit reason=done\n");
             process::exit();
         }
     }
@@ -276,7 +282,8 @@ fn out_of_memory(layout: Layout) -> ! {
     exit_out_of_memory((handle != NO_CONSOLE).then_some(handle), "[SET ]", layout)
 }
 
+/// A nonzero code: the boot instance's exit counts as done only with code 0 (#568).
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
-    process::exit();
+    process::exit_with(1);
 }

@@ -86,6 +86,7 @@ fn handle_revoke(frame: &mut SyscallContext) {
 fn revoke_branch(actor: HolderId, handle: CapabilityHandle) -> Result<usize, CapabilityError> {
     let auth = with_capability_space(|table| authorize_revoke(table, actor, handle));
     if let Err(error) = auth {
+        super::object::flush_submit_lines();
         kernel_log_fmt(format_args!(
             "[CAP ] revoke denied actor={} reason={}\n",
             actor.0,
@@ -101,6 +102,7 @@ fn revoke_branch(actor: HolderId, handle: CapabilityHandle) -> Result<usize, Cap
         drain_pending_in_syscall();
     }
     if let Ok(count) = result {
+        super::object::flush_submit_lines();
         kernel_log_fmt(format_args!(
             "[CAP ] revoke branch={}:{} actor={} count={}\n",
             handle.slot, handle.generation, actor.0, count,
@@ -183,6 +185,7 @@ fn drop_checked(actor: HolderId, raw_handle: u64) -> Result<(), DropDenial> {
     )?;
     reconcile_resource(resource);
     drain_pending_in_syscall();
+    super::object::flush_submit_lines();
     kernel_log_fmt(format_args!(
         "[CAP ] drop handle={}:{} holder={}\n",
         handle.slot, handle.generation, actor.0,
@@ -216,6 +219,7 @@ fn handle_probe(frame: &mut SyscallContext) {
     };
     match authorize_current_class(raw_handle, class, required) {
         Ok(_) => {
+            super::object::flush_submit_lines();
             kernel_log_fmt(format_args!("[CAP ] probe allowed holder={}\n", holder.0));
             #[cfg(feature = "m6-revocation-self-test")]
             crate::selftest::m6_revocation::note_reader_probe(holder);
@@ -226,6 +230,7 @@ fn handle_probe(frame: &mut SyscallContext) {
                 error,
                 CapabilityError::Revoked | CapabilityError::StaleHandle
             ) {
+                super::object::flush_submit_lines();
                 kernel_log_fmt(format_args!(
                     "[CAP ] stale denied holder={} reason={}\n",
                     holder.0,

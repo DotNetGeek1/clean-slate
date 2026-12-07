@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "#389 native programs a process starts with syscall 30: the hello demo, and the spawn probe of the m10-spawn lane"
+description = "#389 native programs a process starts with syscall 30: the hello demo, the spawn probe of the m10-spawn lane, and #449 the greeter sample app test-system-apps installs as a package"
 build = "build.rs"
 
 [lib]
@@ -18,6 +18,11 @@ required-features = ["userspace"]
 [[bin]]
 name = "clean-slate-spawn-probe-userspace"
 path = "src/bin/spawn_probe.rs"
+required-features = ["userspace"]
+
+[[bin]]
+name = "clean-slate-greeter-userspace"
+path = "src/bin/greeter.rs"
 required-features = ["userspace"]
 
 [features]

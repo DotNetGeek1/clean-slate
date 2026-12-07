@@ -18,6 +18,7 @@ on:
       - "playground/**"
       - "terminal/**"
       - "monitor/**"
+      - "names/**"
       - "documents/**"
       - "file-picker/**"
       - "settings/**"
@@ -37,6 +38,7 @@ on:
       - "service-fixtures/**"
       - "service-lifecycle/**"
       - "store/**"
+      - "store-crypto/**"
       - "supervisor/**"
       - "ui/**"
       - "fixtures/**"
@@ -66,6 +68,7 @@ on:
       - "playground/**"
       - "terminal/**"
       - "monitor/**"
+      - "names/**"
       - "documents/**"
       - "file-picker/**"
       - "settings/**"
@@ -85,6 +88,7 @@ on:
       - "service-fixtures/**"
       - "service-lifecycle/**"
       - "store/**"
+      - "store-crypto/**"
       - "supervisor/**"
       - "ui/**"
       - "fixtures/**"
@@ -107,7 +111,10 @@ permissions:
   contents: read
 
 env:
-  RUSTFLAGS: "-D warnings"
+  # The cfgs are the ones .cargo/config.toml gives the bare-metal targets (software backends:
+  # aes and polyval for TLS, #650 and #658; chacha20/poly1305 for SlateFS, #536). A RUSTFLAGS
+  # variable replaces the config's lists, so they are repeated here.
+  RUSTFLAGS: "-D warnings --cfg aes_force_soft --cfg chacha20_force_soft --cfg poly1305_force_soft --cfg polyval_force_soft"
 
 jobs:
   # The fast gate the acceptance shards wait for, so a formatting slip does not start four QEMU runners.
@@ -155,6 +162,12 @@ jobs:
       - name: Native core has no Linux (#442)
         run: cargo xtask check-no-linux
 
+      # #660: the SlateFS extent crypto crate is a no_std leaf: no in-tree crate in its
+      # dependency graph (any feature or target; normal, build and dev edges). The engine's
+      # source-level rule is store/tests/slatefs_tree.rs.
+      - name: SlateFS crypto is a leaf (#660)
+        run: cargo xtask check-slatefs-deps
+
       - name: Clippy (xtask)
         run: cargo clippy -p xtask --all-targets -- -D warnings
 
@@ -194,6 +207,8 @@ jobs:
         run: |
           cargo clippy -p clean-slate-port --all-targets -- -D warnings
           cargo clippy -p clean-slate-port --all-targets --features fake -- -D warnings
+          cargo clippy -p clean-slate-names --all-targets -- -D warnings
+          cargo clippy -p clean-slate-names --all-targets --no-default-features -- -D warnings
           cargo clippy -p clean-slate-runtime --all-targets -- -D warnings
           cargo clippy -p clean-slate-runtime --all-targets --features fake -- -D warnings
 
@@ -285,7 +300,23 @@ jobs:
           RUSTC_BOOTSTRAP=1 cargo clippy --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins --release -- -D warnings
 
       - name: Clippy (store)
-        run: cargo clippy -p clean-slate-store --all-targets -- -D warnings
+        run: |
+          cargo clippy -p clean-slate-store --all-targets -- -D warnings
+          cargo clippy -p clean-slate-store-crypto --all-targets -- -D warnings
+
+      # #536, #658: clippy does not run codegen. Debug builds of the store and of TLS for both
+      # bare-metal targets are where the chacha20/poly1305 and aes/polyval SIMD backends crash
+      # LLVM, so build them for real (the soft-backend cfgs come from RUSTFLAGS above).
+      - name: Build store and TLS (bare-metal debug)
+        env:
+          RUSTC_BOOTSTRAP: "1"
+        run: |
+          cargo build -p clean-slate-store --lib --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins
+          cargo build -p clean-slate-store --lib --target x86_64-unknown-uefi
+          cargo build -p clean-slate-store-crypto --lib --target x86_64-unknown-none -Z build-std=core,compiler_builtins
+          cargo build -p clean-slate-store-crypto --lib --target x86_64-unknown-uefi
+          cargo build -p clean-slate-network --lib --features alloc,tls --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins
+          cargo build -p clean-slate-network --lib --features alloc,tls --target x86_64-unknown-uefi
 
       - name: Clippy (service libraries)
         run: |
@@ -318,8 +349,8 @@ jobs:
           cargo clippy -p clean-slate-console --bin clean-slate-console-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,compiler_builtins --release -- -D warnings
           cargo clippy -p clean-slate-storage-probe --bin clean-slate-storage-probe-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,compiler_builtins --release -- -D warnings
           cargo clippy -p clean-slate-net-probe --bin clean-slate-net-probe-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,compiler_builtins --release -- -D warnings
-          cargo clippy -p clean-slate-programs --bin clean-slate-hello-userspace --bin clean-slate-spawn-probe-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,compiler_builtins --release -- -D warnings
-          cargo clippy -p clean-slate-hostile --bin clean-slate-hostile-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,compiler_builtins --release -- -D warnings
+          cargo clippy -p clean-slate-programs --bin clean-slate-hello-userspace --bin clean-slate-spawn-probe-userspace --bin clean-slate-greeter-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,compiler_builtins --release -- -D warnings
+          cargo clippy -p clean-slate-hostile --bin clean-slate-hostile-userspace --bin clean-slate-hostile-window-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,compiler_builtins --release -- -D warnings
           cargo clippy -p clean-slate-desktop-shell --bin clean-slate-desktop-shell-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins --release -- -D warnings
           cargo clippy -p clean-slate-store --bin clean-slate-storage-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins --release -- -D warnings
           cargo clippy -p clean-slate-net-service --bin clean-slate-network-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins --release -- -D warnings
@@ -346,6 +377,13 @@ jobs:
           cargo build -p clean-slate-kernel --target x86_64-unknown-uefi
           cargo xtask build
 
+      # #660: every service image's pages; the storage image must match its recorded size,
+      # and the record may only gain entries relative to main's.
+      - name: Service image sizes (#660)
+        run: |
+          git fetch --no-tags --depth=1 origin main
+          cargo xtask image-report --base FETCH_HEAD
+
       # #442: the default kernel `cargo xtask build` just wrote holds no BusyBox bytes and no
       # part of the packed root filesystem.
       - name: Default image has no Linux bytes (#442)
@@ -362,7 +400,10 @@ jobs:
           cargo test -p clean-slate-network
           cargo test -p clean-slate-network --features alloc
           cargo test -p clean-slate-network --features alloc,tls
+          # Every store integration test, the SlateFS suites included (slatefs_tree,
+          # slatefs_crash_matrix, slatefs_objects for #542, and the rest).
           cargo test -p clean-slate-store
+          cargo test -p clean-slate-store-crypto
           cargo test -p clean-slate-raster
           cargo test -p clean-slate-ui
           cargo test -p clean-slate-ui --no-default-features --features font-13,font-26-ascii --lib text::slots
@@ -377,6 +418,8 @@ jobs:
           cargo test -p clean-slate-net-service
           cargo test -p clean-slate-port
           cargo test -p clean-slate-port --features fake
+          cargo test -p clean-slate-names
+          cargo test -p clean-slate-names --no-default-features
           cargo test -p clean-slate-runtime
           cargo test -p clean-slate-compositor
           cargo test -p clean-slate-playground
@@ -558,6 +601,37 @@ jobs:
 
       - name: Kernel host tests per feature set
         run: cargo xtask kernel-host-tests --shard ${{ matrix.shard }}/3
+
+  # #627: `cs run` end to end under QEMU (cs/tests/run.rs): a fresh `cs new` app's line and exit 0,
+  # a refused grant, an image that does not boot, a build failure, a `cs` killed outright that
+  # takes its QEMU with it, and `--stdin` typed into an app that reads it. The `check` job runs the same file without QEMU, where those tests
+  # skip; CS_RUN_REQUIRE_QEMU turns a skip here into a failure.
+  cs-run:
+    name: cs-run
+    runs-on: ubuntu-latest
+    needs: quick
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.89.0
+        with:
+          components: rust-src
+          targets: x86_64-unknown-uefi
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: cs-run
+
+      - name: Install QEMU and OVMF
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 ovmf
+
+      - name: cs run under QEMU
+        env:
+          CS_RUN_REQUIRE_QEMU: "1"
+        run: cargo test -p clean-slate-cs --test run
 
   acceptance:
     name: acceptance (${{ matrix.shard }}/4)

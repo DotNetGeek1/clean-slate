@@ -2,7 +2,9 @@
 //! and lists the rows it may start. The wire format is `clean_slate_native_abi::launcher`.
 //!
 //! **Unstable**, behind the `unstable` feature: the launcher port and the rows it starts are the
-//! system manifest's, and only the desktop shell and the native shell hold `LAUNCH_CONNECT`.
+//! system manifest's, and only the desktop shell and the native shells hold `LAUNCH_CONNECT`
+//! with `LAUNCH_START`, which listing and plain starts need. #600: the file picker holds
+//! `LAUNCH_CONNECT` alone, so init answers only its `START_WITH`.
 
 use clean_slate_capability::{ResourceClass, LAUNCHER_PORT_ID};
 use clean_slate_native_abi::launcher::{AppName, LauncherEvent, LauncherRequest, StopAction};
@@ -52,6 +54,20 @@ impl Launcher {
         )
     }
 
+    /// Asks init to start the row named `name` with the file this process staged for it
+    /// attached (#459, [`crate::handover::stage`]); the answer is a
+    /// [`LauncherEvent::StartResult`], `HandOverRefused` when the kernel found nothing this
+    /// process staged for that row.
+    pub fn request_start_with<S: Syscalls>(self, sys: &mut S, name: &str) -> Result<(), Error> {
+        let name = AppName::new(name.as_bytes()).ok_or(Error::Failed(STATUS_EINVAL))?;
+        self.connection.send(
+            sys,
+            &LauncherRequest::StartWith(name).encode(),
+            None,
+            Deadline::NEVER,
+        )
+    }
+
     /// Asks init to stop the whole system (#373) and then do `action` (#375): stay up, power
     /// off or restart. The answer is a [`LauncherEvent::StopResult`], `Refused` unless the
     /// connection holds `LAUNCH_POWER`.
@@ -95,6 +111,9 @@ mod tests {
         let launcher = launcher(&mut sys);
         launcher.request_list(&mut sys).expect("list");
         launcher.request_start(&mut sys, "terminal").expect("start");
+        launcher
+            .request_start_with(&mut sys, "documents")
+            .expect("start with");
         assert_eq!(
             LauncherRequest::decode(&sys.server_recv_frame().unwrap()),
             Ok(LauncherRequest::List)
@@ -102,6 +121,12 @@ mod tests {
         assert_eq!(
             LauncherRequest::decode(&sys.server_recv_frame().unwrap()),
             Ok(LauncherRequest::Start(AppName::new(b"terminal").unwrap()))
+        );
+        assert_eq!(
+            LauncherRequest::decode(&sys.server_recv_frame().unwrap()),
+            Ok(LauncherRequest::StartWith(
+                AppName::new(b"documents").unwrap()
+            ))
         );
         assert_eq!(
             launcher.request_start(&mut sys, "two words"),

@@ -193,6 +193,9 @@ pub struct ClientSlot {
     pub(crate) live_press: Option<(Serial, SurfaceId)>,
     /// The client negotiated `WINDOW_LIST` and has been sent the whole list (#237).
     pub(crate) window_list_synced: bool,
+    /// The greatest `PickerOpen` serial the client named (#572), 0 before any: the next must
+    /// be greater.
+    pub(crate) pick_serial: u32,
 }
 
 impl ClientSlot {
@@ -216,6 +219,7 @@ impl ClientSlot {
             pending_disconnect: None,
             live_press: None,
             window_list_synced: false,
+            pick_serial: 0,
         }
     }
 
@@ -278,6 +282,7 @@ impl ClientSlot {
         self.pending_disconnect = None;
         self.live_press = None;
         self.window_list_synced = false;
+        self.pick_serial = 0;
     }
 
     /// Drops queued unsolicited events about `window` or `surface` once they are destroyed.

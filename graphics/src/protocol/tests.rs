@@ -1055,9 +1055,11 @@ fn canonical_request_for_opcode(op: u16) -> [u8; FRAME_BYTES] {
             height: 800,
         },
         OP_PICKER_OPEN => Request::PickerOpen {
+            serial: Serial(1),
             mode: picker::PickMode::Open,
         },
         OP_PICKER_DONE => Request::PickerDone {
+            serial: Serial(1),
             outcome: picker::PickOutcome::Cancelled,
         },
         _ => panic!("opcode"),
@@ -1214,12 +1216,14 @@ fn canonical_event_for_opcode(op: u16) -> [u8; FRAME_BYTES] {
             },
         },
         OP_PICKER_BEGIN => Event::PickerBegin {
+            serial: Serial(1),
             mode: picker::PickMode::Save,
         },
         OP_PICKER_RESULT => Event::PickerResult {
+            serial: Serial(1),
             outcome: picker::PickOutcome::Busy,
         },
-        OP_PICKER_CANCEL => Event::PickerCancel,
+        OP_PICKER_CANCEL => Event::PickerCancel { serial: Serial(1) },
         _ => panic!("opcode"),
     };
     ev.encode(0).unwrap()

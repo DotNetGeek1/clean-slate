@@ -85,6 +85,7 @@ impl LinuxGrants {
                 | Grant::ConsoleFrontEnd
                 | Grant::LauncherClient
                 | Grant::LauncherPower
+                | Grant::LauncherStartWith
                 | Grant::NativeNetworkClient
                 | Grant::NetworkStats
                 | Grant::NativeSpawn
@@ -94,8 +95,11 @@ impl LinuxGrants {
                 | Grant::AppState
                 | Grant::SettingsReader
                 | Grant::AppInstaller
+                | Grant::AppNames
                 | Grant::LedgerService
-                | Grant::LedgerReader => {
+                | Grant::LedgerReader
+                | Grant::LedgerClearer
+                | Grant::OpenWith => {
                     return Err("system shell: native grant on a Linux row");
                 }
             }
@@ -193,6 +197,7 @@ pub(crate) fn launch(
                 network: false,
                 tmp_objects: false,
             },
+            || None,
         )
         .map_err(|error| error.description())?;
         if let Err(message) = apply_linux_grants(

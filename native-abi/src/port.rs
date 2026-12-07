@@ -88,7 +88,15 @@ slot_generation_id!(ConnectionId, ConnectionIdError);
 pub const PORT_FRAME_BYTES: usize = 64;
 pub const PORT_MAX_EVENT_QUEUE_DEPTH: usize = 64;
 pub const PORT_MAX_REQUEST_QUEUE_DEPTH: usize = 64;
+/// The most connections one port may allow (`PortParams::max_connections`).
 pub const PORT_MAX_CONNECTIONS: usize = 16;
+/// #569: the kernel's one connection pool, shared by every port. Each port reserves its
+/// `max_connections` from it when it is registered, and a registration the pool cannot cover
+/// is refused, so a port's clients never find the pool spent by another port's: the kernel's
+/// ports (compositor 8, console 16, launcher 4, ledger 4) take all 32. A connect is refused
+/// when it would take a slot another live port has not used of its reservation, and a port's
+/// quota counts the connections a gone server of the same resource left until they are dropped.
+pub const PORT_CONNECTION_POOL: usize = 32;
 pub const PORT_MAX_OUTSTANDING_PER_CONNECTION: usize = 16;
 
 /// Transfers queued but not yet received, per connection and per port. They bound the
@@ -118,17 +126,30 @@ pub const PORT_OP_BIND_EVENTS: u64 = 10;
 pub const PORT_OP_REPORT_PASTE: u64 = 11;
 /// #458: the server of a live graphics port (the compositor) opens a file pick session for
 /// one of its clients (`crate::picker`): `rsi` its `GFX_SERVE` handle, `rdx` the requesting
-/// client's pid, `r10` the mode (`PICK_MODE_OPEN` or `PICK_MODE_SAVE`), `r8` and `r9` 0. The
-/// caller is authorised first, as for [`PORT_OP_REPORT_PASTE`]: `EACCES` (audited) for anyone
-/// else. Then `EINVAL` for a malformed request, and `EPIPE` when the requester has no open
-/// connection to the port, when no file picker instance is live with an open connection to
-/// it, or when the requester is the picker. Success replaces any open session and returns the
-/// picker's pid.
+/// client's pid, `r10` the mode (`PICK_MODE_OPEN` or `PICK_MODE_SAVE`), `r8` the session's
+/// serial (#615: the compositor's number for the pick, nonzero and 32 bits, which its
+/// `PickerBegin` quotes and the picker's submit must name), `r9` 0. The caller is authorised
+/// first, as for [`PORT_OP_REPORT_PASTE`]: `EACCES` (audited) for anyone else. Then `EINVAL`
+/// for a malformed request, and `EPIPE` when the requester has no open connection to the port,
+/// when no file picker instance is live with an open connection to it, or when the requester
+/// is the picker. Success replaces any open session and returns the picker's pid.
 pub const PORT_OP_PICK_BEGIN: u64 = 12;
 /// #458: the compositor ends the open pick session of requester `rdx` (cancel, or either side
 /// left): `rsi` its `GFX_SERVE` handle, `r10`, `r8` and `r9` 0. Authorised as
 /// [`PORT_OP_PICK_BEGIN`]; `EPIPE` when no session of that requester is open.
 pub const PORT_OP_PICK_END: u64 = 13;
+/// #582: init, the launcher port's server, reports that it refused the `START` it just
+/// received (`crate::launcher::LaunchRefusal`): `rsi` its `LAUNCH_SERVE` handle, `rdx` the
+/// request's `kernel_seq` from its trusted envelope, `r10` the reason, `r8` and `r9` 0. The
+/// caller is authorised first, as for [`PORT_OP_REPORT_PASTE`]: `EACCES` (audited) for anyone
+/// but the launcher port's live server. Then `EINVAL` for a malformed report, for a sequence
+/// that is not the last record init received from the port (each request is reported at most
+/// once), for a request that is no `START` of a row with a launch name, for `NotListed` (#596:
+/// the kernel records that refusal itself when init receives the request), and for a reason
+/// the kernel's own facts contradict (`SystemStopping` before init's first `Stop`). Those
+/// write nothing. Else the kernel writes one refusal record charged to the requester, naming
+/// the row.
+pub const PORT_OP_REPORT_LAUNCH_REFUSAL: u64 = 14;
 
 pub const PORT_SEND_WAIT: u64 = 1;
 pub const PORT_RECV_NONBLOCK: u64 = 1;
@@ -397,6 +418,9 @@ impl TrustedEnvelope {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PortRecvRecord {
     pub kind: RecvKind,
+    /// A notice's reason. On a request it is 0, except on the launcher port, where the kernel
+    /// stamps what it found when init received the request
+    /// (`crate::launcher::LAUNCHER_FROM_UNLISTED_STARTER`, #596).
     pub reason: u32,
     pub envelope: TrustedEnvelope,
     pub frame: [u8; PORT_FRAME_BYTES],

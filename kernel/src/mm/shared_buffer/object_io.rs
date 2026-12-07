@@ -56,6 +56,43 @@ pub(crate) fn unpin(id: SharedBufferId) {
     super::drain_pending_in_syscall();
 }
 
+/// Frames for the object transport's host tests (#537), with the zero pages a reconcile needs
+/// set up, so a released buffer is retired and reclaimed as on the kernel.
+#[cfg(test)]
+pub(crate) fn test_frames(pages: u64) -> super::ArenaFrames {
+    use super::table::FrameSource;
+    let mut frames = super::ArenaFrames::new(pages);
+    let mut page = || {
+        let (frame, _) = frames.allocate_run(1).expect("test frame");
+        super::zero_page(frame);
+        frame
+    };
+    let zero_frame = page();
+    let zero_pt = page();
+    super::fill_zero_table(zero_pt, zero_frame);
+    state().zero = Some(super::ZeroPages { zero_pt });
+    frames
+}
+
+/// A client buffer of `byte_len` bytes owned by `pid`, for the object transport's host tests
+/// (#537): its id and the owner's root handle (`READ | WRITE | DELEGATE | REVOKE`).
+#[cfg(test)]
+pub(crate) fn allocate_for_test(
+    pid: u64,
+    byte_len: u64,
+    frames: &mut super::ArenaFrames,
+) -> (SharedBufferId, CapabilityHandle) {
+    super::allocate_client(pid, byte_len, frames).expect("test buffer")
+}
+
+/// Whether buffer `id` has given its frames back (#537 host tests: no pin outlives its
+/// request).
+#[cfg(test)]
+pub(crate) fn is_reclaimed(id: SharedBufferId) -> bool {
+    let record = state().table.record_at(usize::from(id.slot()));
+    record.generation != id.generation() || record.state == super::table::BufferState::Free
+}
+
 /// Calls `visit` with each chunk of `[offset, offset + len)` of the pinned buffer `id`, and
 /// the chunk's position from `offset`; chunks never cross a page. Stops at the first error.
 pub(crate) fn for_each_chunk(

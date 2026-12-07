@@ -3,16 +3,21 @@
 //! A torn write leaves a block whose leading bytes are new and whose trailing
 //! bytes are whatever the block held before. These tests build the same
 //! history the QEMU crash lane uses (generation 1 and 2, then a generation-3
-//! commit of `alpha`), tear one write of the generation-3 commit in the durable
-//! image, and assert that recovery mounts exactly generation 2.
+//! commit of `alpha`) on the sector-level fault device, cut the power at the
+//! generation-3 commit's final flush, and crash with a plan that tears one
+//! write of that commit; recovery must mount exactly generation 2 (or, for a
+//! tear at a 512-byte boundary of a 4 KiB superblock, exactly 2 or 3).
 //!
 //! Generation 3 lands in superblock slot 1 and payload arena 1, which still
 //! hold generation 1, so every stale byte a tear exposes is real generation-1
 //! content rather than zeros.
 
 use clean_slate_block::fake::FakeBlockDevice;
+use clean_slate_block::fault_device::{
+    CrashStep, Dishonesty, FaultConfig, FaultDevice, OpRef, PowerLoss,
+};
 use clean_slate_block::{BlockDevice, BlockDeviceId, BlockGeometry};
-use clean_slate_store::ObjectStore;
+use clean_slate_store::{ObjectStore, SUPERBLOCK_SLOTS};
 
 const ALPHA_ID: u64 = 1;
 const BETA_ID: u64 = 2;
@@ -44,37 +49,71 @@ fn arena_start(geometry: BlockGeometry, slot: u64) -> u64 {
     2 + slot * ((geometry.block_count() - 2) / 2)
 }
 
-/// Durable images before and after a complete generation-3 commit of
-/// `alpha_v3`, on top of generation 1 (`alpha_v1`, `beta`) and generation 2
-/// (`alpha_v2`, `beta`).
-fn generation_three_images(
+/// A generation-3 commit of `alpha_v3` on top of generation 1 (`alpha_v1`,
+/// `beta`) and generation 2 (`alpha_v2`, `beta`), with the power lost at the
+/// commit's final flush.
+struct GenerationThree {
+    /// The durable image before the commit.
+    before: Vec<u8>,
+    /// The durable image after the commit completes.
+    after: Vec<u8>,
+    /// The device the power was lost on; its pending patches are the
+    /// commit's unflushed writes.
+    crashed: FaultDevice,
+}
+
+/// `config` adds faults (a patch size, a lying flush) to the crashed commit.
+fn generation_three(
     geometry: BlockGeometry,
     alpha_v1: &[u8],
     alpha_v2: &[u8],
     alpha_v3: &[u8],
-) -> (Vec<u8>, Vec<u8>) {
-    let mut store = ObjectStore::format(FakeBlockDevice::new(geometry).unwrap()).unwrap();
+    config: FaultConfig,
+) -> GenerationThree {
+    let device = FaultDevice::new(geometry, FaultConfig::default());
+    let mut store = ObjectStore::format(device.clone()).unwrap();
     store.write_object(ALPHA_ID, "alpha", alpha_v1).unwrap();
     store.write_object(BETA_ID, "beta", BETA_V1).unwrap();
     store.commit().unwrap();
     store.write_object(ALPHA_ID, "alpha", alpha_v2).unwrap();
     store.commit().unwrap();
     assert_eq!(store.committed_generation(), 2);
-    let before = store.into_inner().durable_bytes().to_vec();
+    let before = device.durable_image();
 
-    let mut store = remount(geometry, &before);
-    store.write_object(ALPHA_ID, "alpha", alpha_v3).unwrap();
-    store.commit().unwrap();
-    assert_eq!(store.committed_generation(), 3);
-    let after = store.into_inner().durable_bytes().to_vec();
-    (before, after)
+    let commit = |config: FaultConfig| {
+        let device = FaultDevice::from_image_with(geometry, &before, config);
+        let mut store = ObjectStore::mount(device.clone()).unwrap();
+        store.write_object(ALPHA_ID, "alpha", alpha_v3).unwrap();
+        (device, store.commit())
+    };
+    let (clean, result) = commit(FaultConfig::default());
+    result.unwrap();
+    let after = clean.durable_image();
+    let (crashed, result) = commit(FaultConfig {
+        power_loss: Some(PowerLoss {
+            at: OpRef::Flush(1),
+            completes: false,
+        }),
+        ..config
+    });
+    assert!(result.is_err());
+    assert!(crashed.is_powered_off());
+    GenerationThree {
+        before,
+        after,
+        crashed,
+    }
 }
 
-/// `after` with bytes `start..end` of the image put back to `before`.
-fn torn(before: &[u8], after: &[u8], start: usize, end: usize) -> Vec<u8> {
-    let mut image = after.to_vec();
-    image[start..end].copy_from_slice(&before[start..end]);
-    image
+/// Indices of the pending patches of the superblock write.
+fn superblock_patches(device: &FaultDevice) -> Vec<usize> {
+    device
+        .pending()
+        .iter()
+        .enumerate()
+        .filter(|(_, patch)| patch.lba < SUPERBLOCK_SLOTS)
+        .map(|(index, _)| index)
+        .collect()
 }
 
 fn assert_generation_two(geometry: BlockGeometry, image: &[u8], alpha_v2: &[u8]) {
@@ -87,10 +126,30 @@ fn assert_generation_two(geometry: BlockGeometry, image: &[u8], alpha_v2: &[u8])
 #[test]
 fn sub_sector_torn_superblock_falls_back_to_previous_commit() {
     let geometry = geometry(512);
-    let (before, after) = generation_three_images(geometry, &ALPHA_V1, &ALPHA_V2, &ALPHA_V3);
+    let GenerationThree {
+        before,
+        after,
+        crashed,
+    } = generation_three(
+        geometry,
+        &ALPHA_V1,
+        &ALPHA_V2,
+        &ALPHA_V3,
+        FaultConfig::default(),
+    );
     let slot = block_bytes(geometry);
-    let image = torn(&before, &after, slot + SUPERBLOCK_TEAR_OFFSET, 2 * slot);
+    assert_eq!(
+        superblock_patches(&crashed),
+        [0],
+        "only the superblock is unflushed"
+    );
+    let image = crashed.crash_image(&[CrashStep::Tear {
+        patch: 0,
+        bytes: SUPERBLOCK_TEAR_OFFSET,
+    }]);
 
+    assert_eq!(image[..slot], after[..slot]);
+    assert_eq!(image[2 * slot..], after[2 * slot..]);
     assert_ne!(
         image[slot..2 * slot],
         after[slot..2 * slot],
@@ -106,20 +165,31 @@ fn sub_sector_torn_superblock_falls_back_to_previous_commit() {
 
 /// Every meaningful superblock byte sits in its first sector, so on a device
 /// that tears only at sector boundaries a multi-sector superblock write
-/// recovers to exactly the old or exactly the new commit.
+/// recovers to exactly the old or exactly the new commit. The 4 KiB
+/// superblock is written as eight 512-byte patches.
 #[test]
 fn sector_granular_torn_superblock_recovers_old_or_new_commit() {
     let geometry = geometry(4096);
-    let (before, after) = generation_three_images(geometry, &ALPHA_V1, &ALPHA_V2, &ALPHA_V3);
+    let GenerationThree { crashed, .. } = generation_three(
+        geometry,
+        &ALPHA_V1,
+        &ALPHA_V2,
+        &ALPHA_V3,
+        FaultConfig {
+            patch_bytes: Some(SECTOR_BYTES),
+            ..FaultConfig::default()
+        },
+    );
     let slot = block_bytes(geometry);
+    let superblock = superblock_patches(&crashed);
+    assert_eq!(superblock.len(), slot / SECTOR_BYTES);
     for sectors_written in 0..(slot / SECTOR_BYTES) {
-        let image = torn(
-            &before,
-            &after,
-            slot + sectors_written * SECTOR_BYTES,
-            2 * slot,
-        );
-        let store = remount(geometry, &image);
+        let plan = superblock[..sectors_written]
+            .iter()
+            .copied()
+            .map(CrashStep::Persist)
+            .collect::<Vec<_>>();
+        let store = remount(geometry, &crashed.crash_image(&plan));
         if sectors_written == 0 {
             assert_eq!(store.committed_generation(), 2);
             assert_eq!(store.read_object_by_id(ALPHA_ID).unwrap(), ALPHA_V2);
@@ -131,22 +201,46 @@ fn sector_granular_torn_superblock_recovers_old_or_new_commit() {
     }
 }
 
-/// The commit flushes its payload before writing the superblock, so this image
-/// needs a device that acknowledged that flush without persisting a payload
-/// write in full, or a misdirected write. The payload checksum is what rejects
-/// that commit.
+/// The commit flushes its payload before writing the superblock, so this
+/// image needs a device that acknowledged that flush without persisting a
+/// payload write in full (here a lying flush), or a misdirected write. The
+/// payload checksum is what rejects that commit.
+fn lying_payload_flush() -> FaultConfig {
+    FaultConfig {
+        dishonest: Dishonesty {
+            lying_flushes: vec![0],
+            ..Dishonesty::default()
+        },
+        ..FaultConfig::default()
+    }
+}
+
+/// Every pending patch persisted except the one at `lba`.
+fn all_but(device: &FaultDevice, lba: u64) -> Vec<CrashStep> {
+    let pending = device.pending();
+    assert_eq!(
+        pending.iter().filter(|patch| patch.lba == lba).count(),
+        1,
+        "one pending write to LBA {lba}"
+    );
+    (0..pending.len())
+        .filter(|index| pending[*index].lba != lba)
+        .map(CrashStep::Persist)
+        .collect()
+}
+
 #[test]
 fn torn_payload_under_landed_superblock_falls_back_to_previous_commit() {
     let geometry = geometry(512);
-    let (before, after) = generation_three_images(geometry, &ALPHA_V1, &ALPHA_V2, &ALPHA_V3);
-    let block = block_bytes(geometry);
-    let alpha_second_block = usize::try_from(arena_start(geometry, 1) + 1).unwrap() * block;
-    let image = torn(
-        &before,
-        &after,
-        alpha_second_block,
-        alpha_second_block + block,
+    let GenerationThree { after, crashed, .. } = generation_three(
+        geometry,
+        &ALPHA_V1,
+        &ALPHA_V2,
+        &ALPHA_V3,
+        lying_payload_flush(),
     );
+    let block = block_bytes(geometry);
+    let image = crashed.crash_image(&all_but(&crashed, arena_start(geometry, 1) + 1));
 
     assert_ne!(image, after, "tear changed nothing");
     assert_eq!(image[block..2 * block], after[block..2 * block]);
@@ -164,14 +258,14 @@ fn torn_payload_with_equal_byte_sum_falls_back_to_previous_commit() {
     let table: Vec<u8> = (0..2 * block).map(|index| (index % 251) as u8).collect();
     let mut reversed = table.clone();
     reversed.chunks_mut(block).for_each(|chunk| chunk.reverse());
-    let (before, after) = generation_three_images(geometry, &table, &ALPHA_V2, &reversed);
-    let alpha_second_block = usize::try_from(arena_start(geometry, 1) + 1).unwrap() * block;
-    let image = torn(
-        &before,
-        &after,
-        alpha_second_block,
-        alpha_second_block + block,
+    let GenerationThree { after, crashed, .. } = generation_three(
+        geometry,
+        &table,
+        &ALPHA_V2,
+        &reversed,
+        lying_payload_flush(),
     );
+    let image = crashed.crash_image(&all_but(&crashed, arena_start(geometry, 1) + 1));
     assert_ne!(image, after, "tear changed nothing");
 
     let mut device = FakeBlockDevice::from_durable_bytes(geometry, &image).unwrap();

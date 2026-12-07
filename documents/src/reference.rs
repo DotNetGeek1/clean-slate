@@ -102,9 +102,9 @@ pub fn app_for(state: State) -> App {
         State::Empty => {}
         State::Other | State::OtherPrompt => {
             app.open_other();
-            app.take_pick_request();
+            let (_, serial) = app.take_pick_request().expect("a pick asked for");
             let letter = store.pick("letter", LETTER, false);
-            app.picked(&PickOutcome::Picked(letter), &mut store);
+            app.picked(serial, &PickOutcome::Picked(letter), &mut store);
             let editor = app.editor_mut();
             let end = editor.len();
             editor.set_cursor(end, false);
