@@ -10,7 +10,8 @@
 //! them. A write that would take the store past its live-byte budget fails with
 //! [`Error::Failed`]`(STATUS_ENOSPC)` and stages nothing; a capability bound to an object
 //! that was deleted fails with [`Error::Gone`]. A request the kernel's request queue has no
-//! slot for (#649: other clients hold every slot clients may) fails with [`Error::WouldBlock`]
+//! slot for (#649: other clients hold both slots clients may; #665: of the four, one is the
+//! package loader's and one the audit service's) fails with [`Error::WouldBlock`]
 //! (`EAGAIN` at submit, #665) and changes nothing: the same call may be made again later. No
 //! call here waits for a slot; the caller decides whether to retry.
 //!

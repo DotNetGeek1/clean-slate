@@ -241,7 +241,7 @@ impl ObjectRequestQueue {
     ) -> Result<u64, SyscallQueueError> {
         let len = usize::try_from(header.copy_in_len())
             .map_err(|_| SyscallQueueError::PayloadTooLarge)?;
-        let index = self.admit(client, false)?;
+        let (index, audit) = self.admit(client, false)?;
         let request_id = self.alloc_request_id();
         let mut slot = ObjectRequestSlot::free();
         slot.state = SlotState::Pending;
@@ -253,6 +253,7 @@ impl ObjectRequestQueue {
         slot.len = len;
         slot.native_statuses = true;
         slot.staged = true;
+        slot.audit = audit;
         slot.buffer = Some((buffer, header.buffer_offset));
         slot.payload[..V2_HEADER_BYTES].copy_from_slice(&header.encode());
         slot.payload[V2_HEADER_BYTES..V2_HEADER_BYTES + V2_ATTESTATION_BYTES]
@@ -1481,7 +1482,8 @@ mod tests {
         assert!(is_reclaimed(id));
     }
 
-    /// #649: with every client's slot held by other clients and the loader's slot free, a
+    /// #649: with every client's slot held by other clients and the loader's and the audit
+    /// service's slots free (#665: two client slots, by the owner's decision of 2026-12-07), a
     /// request through the client's buffer (v2, and v1 staged) is refused: no slot taken, the
     /// pin released once.
     #[test]
@@ -1496,8 +1498,8 @@ mod tests {
         }
         assert_eq!(
             occupied(),
-            OBJECT_REQUEST_SLOTS - 1,
-            "the loader's slot is free"
+            OBJECT_REQUEST_SLOTS - 2,
+            "the loader's and the audit service's slots are free"
         );
         assert_eq!(
             bind_and_queue(
@@ -1519,7 +1521,7 @@ mod tests {
         assert_eq!(submit_staged(HolderId(CLIENT), &v1, 0), STATUS_EAGAIN);
         assert_eq!(
             occupied(),
-            OBJECT_REQUEST_SLOTS - 1,
+            OBJECT_REQUEST_SLOTS - 2,
             "the refusals take no slot"
         );
         for other in others {
@@ -1605,7 +1607,24 @@ mod tests {
         let log = crate::diagnostics::log::take_test_log();
         let records = records_after(first);
         assert!(records.is_empty(), "{records:?}");
-        let lines: std::vec::Vec<_> = log.lines().collect();
+        // #665: a `system-test-hooks` build also counts the busy refusals at powers of two.
+        let busy = log
+            .lines()
+            .filter(|line| line.starts_with("[CAP ] object busy reason=client n="))
+            .count();
+        assert_eq!(
+            busy,
+            if cfg!(feature = "system-test-hooks") {
+                7
+            } else {
+                0
+            },
+            "{log}"
+        );
+        let lines: std::vec::Vec<_> = log
+            .lines()
+            .filter(|line| !line.starts_with("[CAP ] object busy"))
+            .collect();
         assert_eq!(lines.len(), 2, "{log}");
         assert!(
             lines[0].starts_with("[CAP ] object allowed holder=61 "),

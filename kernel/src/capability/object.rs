@@ -100,6 +100,8 @@ struct ObjectRequestSlot {
     /// #446: the kernel's package loader asked it ([`apps_read_submit`]). No object syscall
     /// can poll it: only the loader, through [`apps_read_poll`].
     kernel_load: bool,
+    /// #665: the audit service's request, in the slot kept for it ([`SlotClass::Audit`]).
+    audit: bool,
     /// #446: the loader gave it up while the storage service had it; its completion frees it.
     abandoned: bool,
     /// A file picker's pick (#458): the poll that finds it served with a file mints the
@@ -207,6 +209,7 @@ impl ObjectRequestSlot {
             open: None,
             unledgered: false,
             kernel_load: false,
+            audit: false,
             abandoned: false,
             pick: None,
             hand_over: None,
@@ -223,14 +226,66 @@ impl ObjectRequestSlot {
 /// its cap is one that has not polled, and it can only stall itself.
 const OBJECT_CLIENT_SLOTS: usize = 1;
 
-/// #649: the slots every client's requests may hold together. The one left is the kernel package
-/// loader's ([`apps_read_submit`]), whose requests count against neither, so no number of clients
-/// can starve it.
-const OBJECT_CLIENT_SLOTS_TOTAL: usize = OBJECT_REQUEST_SLOTS - 1;
+/// #649, #665: the slots every ordinary client's requests may hold together. Of the other two,
+/// one is kept for the kernel package loader ([`apps_read_submit`]) and one for the audit
+/// service ([`ObjectRequestQueue::set_audit_service`]), whose requests count against neither
+/// cap, so no number of clients can starve an app start or the audit log's persistence. The
+/// owner's decision of 2026-12-07 on #665 took the audit service's slot from the clients,
+/// which had three.
+const OBJECT_CLIENT_SLOTS_TOTAL: usize = OBJECT_REQUEST_SLOTS - 2;
+
+const _: () = assert!(OBJECT_CLIENT_SLOTS_TOTAL >= OBJECT_CLIENT_SLOTS);
+
+/// #665: who a request is admitted for ([`ObjectRequestQueue::admit`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotClass {
+    /// An ordinary client: one slot each, [`OBJECT_CLIENT_SLOTS_TOTAL`] in all.
+    Client,
+    /// The audit service: one slot, its own.
+    Audit,
+    /// The kernel's package loader: any free slot but the audit service's.
+    Loader,
+}
+
+/// #665: why a submit was refused for want of a slot. Not audited and not printed in a
+/// production build (as #649 refused, like a full queue); counted, and with the
+/// `system-test-hooks` feature said at each power of two of its count, so a lane shows how
+/// close it ran to the limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Busy {
+    /// The client holds its one slot.
+    Client,
+    /// The clients hold all [`OBJECT_CLIENT_SLOTS_TOTAL`] of theirs.
+    Clients,
+    /// The free slots are the loader's or the audit service's.
+    Reserved,
+    /// No slot is free.
+    Full,
+}
+
+impl Busy {
+    const ALL: [Self; 4] = [Self::Client, Self::Clients, Self::Reserved, Self::Full];
+
+    #[cfg_attr(not(feature = "system-test-hooks"), allow(dead_code))]
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Client => "client",
+            Self::Clients => "clients",
+            Self::Reserved => "reserved",
+            Self::Full => "full",
+        }
+    }
+}
 
 pub(crate) struct ObjectRequestQueue {
     slots: [ObjectRequestSlot; OBJECT_REQUEST_SLOTS],
     next_request_id: u64,
+    /// #665: the audit service's process, the one holder of `Grant::AuditStore`: the kernel
+    /// names it when it makes that grant ([`set_audit_service_holder`]) and forgets it when
+    /// that process exits. Nothing a client says can name it.
+    audit_service: Option<HolderId>,
+    /// #665: refusals for want of a slot, by [`Busy`] reason.
+    busy: [u64; 4],
 }
 
 impl ObjectRequestQueue {
@@ -238,6 +293,8 @@ impl ObjectRequestQueue {
         Self {
             slots: [ObjectRequestSlot::free(); OBJECT_REQUEST_SLOTS],
             next_request_id: 1,
+            audit_service: None,
+            busy: [0; 4],
         }
     }
 
@@ -247,31 +304,122 @@ impl ObjectRequestQueue {
         id
     }
 
-    /// #649: a free slot for a new request of `client`, the kernel package loader's when
-    /// `kernel_load`. A client's request is refused as a full queue is (`QueueFull`) when the
-    /// client holds [`OBJECT_CLIENT_SLOTS`] or the clients hold [`OBJECT_CLIENT_SLOTS_TOTAL`].
-    /// The counts are read from the slots themselves, so whatever frees a slot (a poll, a
-    /// reclaim at exit, a withdrawn load) gives its place back, and a refusal takes nothing.
-    fn admit(&self, client: HolderId, kernel_load: bool) -> Result<usize, SyscallQueueError> {
+    /// #665: `holder` is the audit service, the process the kernel granted the audit store
+    /// to. The grant is exclusive (one manifest row; a second is a manifest error), so there is
+    /// one at a time; should the kernel ever name another, it replaces the first, and the
+    /// reservation stays one slot.
+    pub fn set_audit_service(&mut self, holder: HolderId) {
+        self.audit_service = Some(holder);
+    }
+
+    /// #665: `holder` is exiting: if it was the audit service, no process is now.
+    pub fn forget_audit_service(&mut self, holder: HolderId) {
+        if self.audit_service == Some(holder) {
+            self.audit_service = None;
+        }
+    }
+
+    /// #649, #665: a free slot for a new request of `client`, the kernel package loader's when
+    /// `kernel_load`, and whether it is the audit service's. Each of the loader and the audit
+    /// service keeps one slot while it holds none, so no one else's request may take the last
+    /// free slot either of them needs:
+    /// - an ordinary client: refused when it holds [`OBJECT_CLIENT_SLOTS`], when the clients
+    ///   hold [`OBJECT_CLIENT_SLOTS_TOTAL`], or when the free slots are the ones kept;
+    /// - the audit service: one slot at most, never the loader's kept one, and never a
+    ///   client's: it always uses its own, so it never counts against the clients' total;
+    /// - the loader: any free slot but the audit service's kept one.
+    ///
+    /// A refusal is `QueueFull` (`EAGAIN` at submit), takes nothing, and is counted by reason
+    /// ([`Busy`]). The counts are read from the slots themselves, so whatever frees a slot (a
+    /// poll, a reclaim at exit, a withdrawn load) gives its place back.
+    fn admit(
+        &mut self,
+        client: HolderId,
+        kernel_load: bool,
+    ) -> Result<(usize, bool), SyscallQueueError> {
+        let class = if kernel_load {
+            SlotClass::Loader
+        } else if self.audit_service == Some(client) {
+            SlotClass::Audit
+        } else {
+            SlotClass::Client
+        };
+        match self.admitted(client, class) {
+            Ok(index) => Ok((index, class == SlotClass::Audit)),
+            Err(busy) => {
+                self.count_busy(busy);
+                Err(SyscallQueueError::QueueFull)
+            }
+        }
+    }
+
+    fn admitted(&self, client: HolderId, class: SlotClass) -> Result<usize, Busy> {
+        let held = |of: &dyn Fn(&ObjectRequestSlot) -> bool| {
+            self.slots
+                .iter()
+                .filter(|slot| slot.state != SlotState::Free && of(slot))
+                .count()
+        };
+        let free = self
+            .slots
+            .iter()
+            .filter(|slot| slot.state == SlotState::Free)
+            .count();
         let index = self
             .slots
             .iter()
             .position(|slot| slot.state == SlotState::Free)
-            .ok_or(SyscallQueueError::QueueFull)?;
-        if kernel_load {
-            return Ok(index);
-        }
-        let held = || {
-            self.slots
-                .iter()
-                .filter(|slot| slot.state != SlotState::Free && !slot.kernel_load)
+            .ok_or(Busy::Full)?;
+        let loader_kept = usize::from(held(&|slot| slot.kernel_load) == 0);
+        let audit_kept = usize::from(held(&|slot| slot.audit) == 0);
+        let is_client = |slot: &ObjectRequestSlot| !slot.kernel_load && !slot.audit;
+        let kept = match class {
+            SlotClass::Loader => audit_kept,
+            SlotClass::Audit => {
+                if held(&|slot| slot.audit) >= OBJECT_CLIENT_SLOTS {
+                    return Err(Busy::Client);
+                }
+                loader_kept
+            }
+            SlotClass::Client => {
+                if held(&|slot| is_client(slot) && slot.client == client) >= OBJECT_CLIENT_SLOTS {
+                    return Err(Busy::Client);
+                }
+                if held(&is_client) >= OBJECT_CLIENT_SLOTS_TOTAL {
+                    return Err(Busy::Clients);
+                }
+                loader_kept + audit_kept
+            }
         };
-        if held().count() >= OBJECT_CLIENT_SLOTS_TOTAL
-            || held().filter(|slot| slot.client == client).count() >= OBJECT_CLIENT_SLOTS
-        {
-            return Err(SyscallQueueError::QueueFull);
+        if free <= kept {
+            return Err(Busy::Reserved);
         }
         Ok(index)
+    }
+
+    fn count_busy(&mut self, busy: Busy) {
+        let Some(at) = Busy::ALL.iter().position(|reason| *reason == busy) else {
+            return;
+        };
+        self.busy[at] = self.busy[at].saturating_add(1);
+        #[cfg(feature = "system-test-hooks")]
+        // A test-hook diagnostic: it leaves the submit lines' fold as it is.
+        if self.busy[at].is_power_of_two() {
+            kernel_log_fmt(format_args!(
+                "[CAP ] object busy reason={} n={}\n",
+                busy.name(),
+                self.busy[at]
+            ));
+        }
+    }
+
+    /// #665: the refusals for want of a slot so far, by reason.
+    #[cfg(test)]
+    fn busy_count(&self, busy: Busy) -> u64 {
+        Busy::ALL
+            .iter()
+            .position(|reason| *reason == busy)
+            .map_or(0, |at| self.busy[at])
     }
 
     pub fn submit(
@@ -325,7 +473,7 @@ impl ObjectRequestQueue {
         payload: &[u8],
         kernel_load: bool,
     ) -> Result<u64, SyscallQueueError> {
-        let slot_index = self.admit(client, kernel_load)?;
+        let (slot_index, audit) = self.admit(client, kernel_load)?;
         let request_id = self.alloc_request_id();
         let len = payload.len();
         let mut slot = ObjectRequestSlot::free();
@@ -339,6 +487,7 @@ impl ObjectRequestQueue {
         slot.len = len;
         slot.payload[..len].copy_from_slice(payload);
         slot.kernel_load = kernel_load;
+        slot.audit = audit;
         self.slots[slot_index] = slot;
         wake_all_registered(OBJECT_SERVICE_WORK_KEY);
         Ok(request_id)
@@ -1608,9 +1757,24 @@ pub(crate) fn recover_object_queue_for_service_holder_exit(holder: HolderId) {
     }
 }
 
+/// #665: `holder` was just granted the audit store (`Grant::AuditStore`, by the kernel at its
+/// launch): its requests use the slot kept for the audit service until it exits. Called only by
+/// the kernel's grant of that capability; nothing a process does reaches it.
+#[cfg_attr(not(clean_slate_native_spawn), allow(dead_code))]
+pub(crate) fn set_audit_service_holder(holder: HolderId) {
+    queue_mut().set_audit_service(holder);
+}
+
+/// #665: the process the kernel last named the audit service, if it has not exited.
+#[cfg(test)]
+pub(crate) fn audit_service_holder() -> Option<HolderId> {
+    queue_mut().audit_service
+}
+
 /// Drops all object request slots owned by a client holder that is tearing down.
 pub(crate) fn reclaim_object_requests_for_holder(holder: HolderId) {
     submit_lines().holder_exit(holder);
+    queue_mut().forget_audit_service(holder);
     let reclaimed = queue_mut().reclaim_for_holder_releasing(holder, object_io::unpin);
     if reclaimed > 0 {
         flush_submit_lines();
@@ -3364,6 +3528,9 @@ mod tests {
             .unwrap();
         queue.set_origin(create, 0x21, home);
         let audit = 0x004F_0000;
+        // #665: two client slots; the request through the audit store is the audit service's,
+        // in the slot kept for it.
+        queue.set_audit_service(HolderId(5));
         let unledgered = queue
             .submit(HolderId(5), OBJECT_OP_READ, audit + 1, 0, &[])
             .unwrap();
@@ -3448,7 +3615,9 @@ mod tests {
         let read = queue.submit(client, OBJECT_OP_READ, file, 0, &[]).unwrap();
         queue.set_origin(read, 0x21, home);
         let audit = 0x004F_0000;
-        // #649: one request outstanding per client.
+        // #649: one request outstanding per client. #665: two client slots; the request
+        // through the audit store is the audit service's, in the slot kept for it.
+        queue.set_audit_service(HolderId(4));
         let unledgered = queue
             .submit(HolderId(4), OBJECT_OP_READ, audit + 1, 0, &[])
             .unwrap();
@@ -3761,6 +3930,8 @@ mod tests {
             )
             .unwrap();
         queue.set_origin(remove, 0x5401, apps_folder);
+        // #665: two client slots; the third request is the audit service's, in its own.
+        queue.set_audit_service(HolderId(5));
         let in_home = queue
             .submit_native_at(HolderId(5), OBJECT_OP_WRITE_AT, file, 0, 0, &record)
             .unwrap();
@@ -5814,9 +5985,12 @@ mod tests {
                     continue;
                 }
                 // The submit lines themselves, and the deny line's writer behind `log_deny`.
+                // The submit lines themselves, the deny line's writer behind `log_deny`, and the
+                // test-hook count of busy refusals (#665), which leaves the fold alone.
                 if line.contains("object allowed")
                     || line.contains("object repeated")
                     || line.contains("[CAP ] deny holder")
+                    || line.contains("[CAP ] object busy")
                 {
                     continue;
                 }
@@ -5968,10 +6142,12 @@ mod tests {
             OBJECT_STATUS_STORE_ERROR,
             OBJECT_STATUS_TOO_LARGE,
         ];
-        // #649: one request per client, and the last slot the package loader's.
+        // #649: one request per client, then (#665) the audit service's slot, and the last
+        // slot the package loader's.
         let client = |index: usize| HolderId(30 + index as u64);
+        queue.set_audit_service(client(OBJECT_CLIENT_SLOTS_TOTAL));
         let submit = |queue: &mut ObjectRequestQueue, index: usize, object_id: u64| {
-            if index < OBJECT_CLIENT_SLOTS_TOTAL {
+            if index <= OBJECT_CLIENT_SLOTS_TOTAL {
                 queue.submit(client(index), OBJECT_OP_READ, object_id, 0, &[])
             } else {
                 queue.submit_kernel_load_at(client(index), OBJECT_OP_READ_AT, object_id, 0, 0, &[])
@@ -5993,7 +6169,7 @@ mod tests {
         let mut out = [0u8; 8];
         for (index, request_id) in request_ids.iter().enumerate() {
             let status = error_statuses[index % error_statuses.len()];
-            let polled = if index < OBJECT_CLIENT_SLOTS_TOTAL {
+            let polled = if index <= OBJECT_CLIENT_SLOTS_TOTAL {
                 queue.poll(client(index), *request_id, &mut out)
             } else {
                 queue.poll_kernel_load(client(index), *request_id, &mut out)
@@ -6026,7 +6202,10 @@ mod tests {
     fn holder_exit_reclaims_pending_in_service_and_done_slots() {
         let mut queue = ObjectRequestQueue::new();
         let client = HolderId(20);
-        // #649: the client's own request, and package loads for it in the other slots.
+        // #649: the client's own request, and package loads for it in the other slots. #665:
+        // the holder is the audit service, so its own request is in the slot kept for it and
+        // the loader may take every other one.
+        queue.set_audit_service(client);
         let fill = |queue: &mut ObjectRequestQueue, object_id: u64| {
             queue
                 .submit(client, OBJECT_OP_READ, object_id, 0, &[])
@@ -6171,7 +6350,9 @@ mod tests {
         assert_eq!(queue.poll_kernel_load(caller, load, &mut out), Ok(2));
 
         // Every client's slot held, each by another client: a further client is refused, the
-        // loader is not.
+        // loader is not, and (#665) nor is the audit service, each in the slot kept for it.
+        let audit_service = HolderId(59);
+        queue.set_audit_service(audit_service);
         for client in 1..OBJECT_CLIENT_SLOTS_TOTAL as u64 {
             queue
                 .submit(HolderId(60 + client), OBJECT_OP_READ, 4, 0, &[])
@@ -6184,11 +6365,192 @@ mod tests {
         let load = queue
             .submit_kernel_load_at(caller, OBJECT_OP_READ_AT, 3, 0, 0, &[0; 4])
             .unwrap();
+        let persisted = queue
+            .submit_native_at(audit_service, OBJECT_OP_WRITE_AT, 5, 0, 0, b"r")
+            .unwrap();
         assert!(queue.slots.iter().all(|slot| slot.state != SlotState::Free));
         // The hog's completion was never lost.
         assert_eq!(queue.poll(hog, held, &mut out), Ok(3));
         assert_eq!(&out[..3], b"hog");
         queue.cancel_kernel_load(caller, load);
+        queue.reclaim_for_holder(audit_service);
+        assert!(!queue.slots.iter().any(|slot| slot.request_id == persisted));
+    }
+
+    /// #665 (the owner's decision of 2026-12-07): clients that submit and never poll cannot
+    /// stall the audit log's persistence. Three native clients try: two take the clients' two
+    /// slots and the third is refused (`EAGAIN` at submit); the audit service's submit is
+    /// admitted into the slot kept for it, and the package loader's into its own; then the
+    /// queue is full and a fourth client is refused too. A client never takes the audit
+    /// service's or the loader's slot, the audit service never takes the loader's or a
+    /// client's, and the loader never takes the audit service's. Without the audit
+    /// reservation the audit service's submit is refused here like the third client's.
+    #[test]
+    fn clients_that_never_poll_cannot_stall_the_audit_service_or_the_loader() {
+        let mut queue = ObjectRequestQueue::new();
+        let audit_service = HolderId(70);
+        queue.set_audit_service(audit_service);
+        let clients = [HolderId(71), HolderId(72), HolderId(73), HolderId(74)];
+        for client in &clients[..2] {
+            queue.submit(*client, OBJECT_OP_READ, 1, 0, &[]).unwrap();
+        }
+        assert_eq!(
+            queue.submit(clients[2], OBJECT_OP_READ, 1, 0, &[]),
+            Err(SyscallQueueError::QueueFull)
+        );
+        assert_eq!(queue.busy_count(Busy::Clients), 1);
+        assert_eq!(SyscallQueueError::QueueFull.syscall_status(), STATUS_EAGAIN);
+        // The audit service: its own slot, once (its one request outstanding).
+        let persisted = queue
+            .submit_native_at(audit_service, OBJECT_OP_WRITE_AT, 7, 0, 0, b"record")
+            .unwrap();
+        assert_eq!(
+            queue.submit_native_at(audit_service, OBJECT_OP_COMMIT, 7, 0, 0, &[]),
+            Err(SyscallQueueError::QueueFull)
+        );
+        assert_eq!(queue.busy_count(Busy::Client), 1);
+        // The loader: its own slot.
+        let load = queue
+            .submit_kernel_load_at(HolderId(75), OBJECT_OP_READ_AT, 3, 0, 0, &[0; 4])
+            .unwrap();
+        assert!(queue.slots.iter().all(|slot| slot.state != SlotState::Free));
+        assert_eq!(
+            queue.submit(clients[3], OBJECT_OP_READ, 1, 0, &[]),
+            Err(SyscallQueueError::QueueFull)
+        );
+        // The audit service's request is served and polled while the clients still hold theirs.
+        while let Some(request) = queue.service_next() {
+            queue.service_complete(request.request_id, 0, &[]).unwrap();
+        }
+        let mut out = [0u8; 8];
+        assert_eq!(queue.poll(audit_service, persisted, &mut out), Ok(0));
+        // Its slot, now free, is still not a client's.
+        assert_eq!(
+            queue.submit(clients[2], OBJECT_OP_READ, 1, 0, &[]),
+            Err(SyscallQueueError::QueueFull)
+        );
+        // Nor the loader's: with the loader's request withdrawn, two slots are free, and a
+        // client still may not take either.
+        queue.cancel_kernel_load(HolderId(75), load);
+        assert_eq!(
+            queue.submit(clients[2], OBJECT_OP_READ, 1, 0, &[]),
+            Err(SyscallQueueError::QueueFull)
+        );
+        // A client's slot freed: the next client gets it.
+        queue.reclaim_for_holder(clients[0]);
+        queue.submit(clients[2], OBJECT_OP_READ, 1, 0, &[]).unwrap();
+    }
+
+    /// #665: the loader and the audit service each keep their slot from each other. With a
+    /// load withdrawn but still in service (it holds its slot until the service completes it)
+    /// and the clients' two slots held, the one free slot is the audit service's: a new load
+    /// waits, the audit service's request is admitted. With the audit service holding its
+    /// slot, a load takes any other free one, as many as there are.
+    #[test]
+    fn the_loader_and_the_audit_service_keep_their_slots_from_each_other() {
+        let mut queue = ObjectRequestQueue::new();
+        let audit_service = HolderId(80);
+        queue.set_audit_service(audit_service);
+        let caller = HolderId(81);
+        let abandoned = queue
+            .submit_kernel_load_at(caller, OBJECT_OP_READ_AT, 3, 0, 0, &[0; 4])
+            .unwrap();
+        assert_eq!(queue.service_next().unwrap().request_id, abandoned);
+        queue.cancel_kernel_load(caller, abandoned);
+        for client in [HolderId(82), HolderId(83)] {
+            queue.submit(client, OBJECT_OP_READ, 1, 0, &[]).unwrap();
+        }
+        assert_eq!(
+            queue.submit_kernel_load_at(caller, OBJECT_OP_READ_AT, 3, 0, 0, &[0; 4]),
+            Err(SyscallQueueError::QueueFull)
+        );
+        assert_eq!(queue.busy_count(Busy::Reserved), 1);
+        queue
+            .submit_native_at(audit_service, OBJECT_OP_COMMIT, 7, 0, 0, &[])
+            .unwrap();
+        assert!(queue.slots.iter().all(|slot| slot.state != SlotState::Free));
+
+        // The audit service holding its slot and no client: the loader takes all the rest.
+        let mut queue = ObjectRequestQueue::new();
+        queue.set_audit_service(audit_service);
+        queue
+            .submit_native_at(audit_service, OBJECT_OP_COMMIT, 7, 0, 0, &[])
+            .unwrap();
+        for _ in 1..OBJECT_REQUEST_SLOTS {
+            queue
+                .submit_kernel_load_at(caller, OBJECT_OP_READ_AT, 3, 0, 0, &[0; 4])
+                .unwrap();
+        }
+        // And with the loader holding one and no audit request, a client cannot take the
+        // audit service's: the clients' two, then nothing.
+        let mut queue = ObjectRequestQueue::new();
+        queue.set_audit_service(audit_service);
+        queue
+            .submit_kernel_load_at(caller, OBJECT_OP_READ_AT, 3, 0, 0, &[0; 4])
+            .unwrap();
+        for client in [HolderId(82), HolderId(83)] {
+            queue.submit(client, OBJECT_OP_READ, 1, 0, &[]).unwrap();
+        }
+        assert_eq!(
+            queue.submit(HolderId(84), OBJECT_OP_READ, 1, 0, &[]),
+            Err(SyscallQueueError::QueueFull)
+        );
+        assert_eq!(
+            queue
+                .slots
+                .iter()
+                .filter(|s| s.state == SlotState::Free)
+                .count(),
+            1
+        );
+    }
+
+    /// #665: the audit service is who the kernel granted the audit store to, nothing else.
+    /// Before the grant, and after that process exits, its requests are a client's. A second
+    /// grant (the manifest refuses one: `Grant::AuditStore` is exclusive) would replace the
+    /// first holder, never add a second slot: the first is then an ordinary client. The slot
+    /// a request was admitted to keeps its class until it is freed.
+    #[test]
+    fn the_audit_slot_is_the_audit_store_holders_alone() {
+        let mut queue = ObjectRequestQueue::new();
+        let (audit_service, app, successor) = (HolderId(90), HolderId(91), HolderId(92));
+        let client_holds = |queue: &ObjectRequestQueue, holder: HolderId| {
+            queue
+                .slots
+                .iter()
+                .any(|slot| slot.client == holder && slot.state != SlotState::Free && !slot.audit)
+        };
+        // Not named yet: a client.
+        queue
+            .submit(audit_service, OBJECT_OP_READ, 1, 0, &[])
+            .unwrap();
+        assert!(client_holds(&queue, audit_service));
+        queue.reclaim_for_holder(audit_service);
+        queue.set_audit_service(audit_service);
+        queue
+            .submit(audit_service, OBJECT_OP_READ, 1, 0, &[])
+            .unwrap();
+        assert!(!client_holds(&queue, audit_service), "in the kept slot");
+        // Another process is a client whatever it submits through.
+        queue
+            .submit(app, OBJECT_OP_READ, 0x004F_0001, 0, &[])
+            .unwrap();
+        assert!(client_holds(&queue, app));
+        // A second holder replaces the first: one kept slot, the first a client from now on.
+        queue.set_audit_service(successor);
+        assert_eq!(
+            queue.submit(successor, OBJECT_OP_READ, 1, 0, &[]),
+            Err(SyscallQueueError::QueueFull),
+            "the kept slot is held: one slot, not one per holder"
+        );
+        queue.reclaim_for_holder(audit_service);
+        queue.submit(successor, OBJECT_OP_READ, 1, 0, &[]).unwrap();
+        assert!(!client_holds(&queue, successor));
+        // Its exit forgets it.
+        queue.forget_audit_service(app);
+        assert_eq!(queue.audit_service, Some(successor));
+        queue.forget_audit_service(successor);
+        assert_eq!(queue.audit_service, None);
     }
 
     /// #649: the package loader's own submit (`apps_read_submit`) takes the slot no client's
