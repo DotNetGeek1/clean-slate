@@ -61,6 +61,8 @@ pub struct CacheStats {
     pub stale_entries: u64,
     /// Reads without a reference (payload pages), passed through uncached.
     pub uncached_reads: u64,
+    /// Entries dropped because a scrub, reading the device, found their page damaged.
+    pub dropped_by_scrub: u64,
     /// Page bytes held now.
     pub resident_bytes: usize,
     /// The most page bytes ever held at once.
@@ -123,10 +125,36 @@ impl<S: PageStore> PageCache<S> {
         &self.base
     }
 
-    /// The store below. A write through it bypasses the cache, so the volume uses it only
-    /// for selectors and flushes, which the cache never holds.
-    pub fn base_mut(&mut self) -> &mut S {
+    /// The store below. A page write through it would bypass the invalidation, so the
+    /// engine uses it only for selector I/O and flushes, which the cache never holds, and
+    /// for the scrub's reads ([`PageCache::read_node_from_device`]); it is not public.
+    pub(crate) fn base_mut(&mut self) -> &mut S {
         &mut self.base
+    }
+
+    /// Reads the node `at` names from the store below, never from the cache, and runs the
+    /// reference checks on it, for the scrub: a scrub looks for damage on the device, which a
+    /// cached copy would hide. It neither fills the cache nor counts a hit or a miss. A page
+    /// that fails is reported with `decode_node`'s error, and if the cache holds a copy of
+    /// it, that copy is dropped (`dropped_by_scrub`), so ordinary reads stop working from a
+    /// copy the device no longer backs: the next one reads the device and fails closed.
+    pub(crate) fn read_node_from_device(
+        &mut self,
+        at: PageRef,
+        expect: &NodeExpectation,
+        buffer: &mut [u8],
+    ) -> Result<(), SlateError> {
+        let checked = self
+            .base
+            .read_node(at, expect, buffer)
+            .and_then(|()| check_reference(buffer, at));
+        if let Err(error) = checked {
+            if self.remove(at.page).is_some() {
+                self.stats.dropped_by_scrub += 1;
+            }
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub fn into_base(self) -> S {

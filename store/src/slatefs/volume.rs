@@ -86,7 +86,9 @@
 //!
 //! **Page cache (#557).** Every mount makes a new [`PageCache`] ([`DEFAULT_CACHE_BYTES`], or
 //! [`Volume::mount_with_cache`]'s budget, which [`Volume::reopen`] keeps) and reads every node
-//! page through it: validation, commits, [`Volume::reader`] and the scrub. Mount validates
+//! page through it: validation, commits and [`Volume::reader`]. The scrub does not: it reads
+//! the device, so a cached copy cannot hide damage from it, and drops the cache's copy of
+//! any page it finds damaged. Mount validates
 //! through it, so each page it validates is read from the device once. Selectors are never
 //! cached; a page a commit writes is dropped from the cache before the write. Administrative
 //! recovery makes a new cache for each selector it tries. A cache never outlives its mount,
@@ -979,10 +981,17 @@ impl<D: BlockDevice> Volume<D> {
         self.io.is_resident(page)
     }
 
-    /// Scrubs the current generation (section 6, step 5).
+    /// Scrubs the current generation (section 6, step 5). It reads every page from the
+    /// device, never from the page cache, so it sees damage a cached copy would hide; it
+    /// neither fills the cache nor moves its hit and miss counters. A page it finds damaged
+    /// is dropped from the cache if held there (the volume is not poisoned: the next ordinary
+    /// read of that page reads the device and fails).
     pub fn scrub(&mut self) -> Result<ScrubReport, SlateError> {
+        if self.poisoned {
+            return Err(SlateError::Poisoned);
+        }
         let roots = self.roots();
-        let mut reader = self.reader()?;
+        let mut reader = DevicePages { io: &mut self.io };
         scrub(&mut reader, &roots)
     }
 
@@ -1504,6 +1513,31 @@ fn validate_roots(
         .ok_or(Corruption::MissingVolumeRecord)?;
     let record = VolumeRecord::decode(&value)?;
     Ok((allocator, record))
+}
+
+/// The scrub's page access: every read from the device below the page cache, never from
+/// it, and writes refused.
+struct DevicePages<'a, D> {
+    io: &'a mut PageCache<PageIo<D>>,
+}
+
+impl<D: BlockDevice> PageStore for DevicePages<'_, D> {
+    fn read_page(&mut self, page: u64, buffer: &mut [u8]) -> Result<(), SlateError> {
+        self.io.base_mut().read_page(page, buffer)
+    }
+
+    fn read_node(
+        &mut self,
+        at: PageRef,
+        expect: &NodeExpectation,
+        buffer: &mut [u8],
+    ) -> Result<(), SlateError> {
+        self.io.read_node_from_device(at, expect, buffer)
+    }
+
+    fn write_page(&mut self, _page: u64, _buffer: &[u8]) -> Result<(), SlateError> {
+        Err(SlateError::Unsupported)
+    }
 }
 
 /// Read-only page access to a mounted volume, through its page cache: writes are refused.

@@ -32,15 +32,17 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use clean_slate_block::fault_device::{FaultConfig, FaultDevice, SplitMix64 as Rng};
-use clean_slate_block::{BlockDevice, BlockGeometry, BlockIoError};
+use clean_slate_block::{BlockDevice, BlockGeometry, BlockIoError, BlockTransportError};
 use clean_slate_store::slatefs::{
-    encode_node, free_tree_identity, read_deferred_list, BTree, CacheFault, Committed, Corruption,
-    MountOptions, NodeBody, NodeExpectation, PageCache, PageRef, PageStore, Record, SlateError,
-    StagedStore, TreeId, Volume, VolumeFaults, DEFAULT_CACHE_BYTES, DIRTY_PLAN_BYTES,
-    DIRTY_PLAN_PAGES, FIRST_TREE_PAGE, MAX_PAYLOAD_PAGES, PAGE_REF_BYTES, PAGE_SIZE,
+    decode_node, encode_node, free_tree_identity, read_deferred_list, BTree, CacheFault, Committed,
+    Corruption, MountOptions, NodeBody, NodeExpectation, PageCache, PageRef, PageStore, Record,
+    RecoveryInspection, SlateError, StagedStore, TreeId, Volume, VolumeFaults, DEFAULT_CACHE_BYTES,
+    DIRTY_PLAN_BYTES, DIRTY_PLAN_PAGES, FIRST_TREE_PAGE, MAX_PAYLOAD_PAGES, PAGE_REF_BYTES,
+    PAGE_SIZE,
 };
 use slatefs_testkit::{
-    apply, check_scrub, data_identity, format_device, read_model, run_step, Disk, Model, Op, Step,
+    apply, check_scrub, data_identity, format_device, read_model, read_trees, run_step, Disk,
+    Model, Op, Step,
 };
 
 // ---------------------------------------------------------------------------------------
@@ -128,6 +130,10 @@ const SEED: u64 = 0x557_0000;
 /// the 4 MiB clean cache and the 1.25 MiB dirty page plan are taken.
 const SERVICE_BUDGET_BYTES: usize = 8 * 1024 * 1024;
 const SERVICE_REST_BYTES: usize = SERVICE_BUDGET_BYTES - DEFAULT_CACHE_BYTES - DIRTY_PLAN_BYTES;
+/// The engine's heap beside the cache's pages and the dirty plan (the cache's index,
+/// decoded nodes, allocator state, mount scratch) in the bounded workload: under a tenth
+/// of [`SERVICE_REST_BYTES`].
+const SCRATCH_ALLOWANCE_BYTES: usize = 256 * 1024;
 
 /// A device that counts the requests it is given.
 struct Counted<D> {
@@ -328,9 +334,11 @@ fn a_workload_over_a_volume_many_times_the_cache_stays_within_the_budget() {
         bytes: vec![0; pages as usize * PAGE_SIZE],
     };
     format_device(&mut device, &disk).expect("format");
+    // Measured from before the mount: the mount's cache, allocator state and validation
+    // are the engine's too.
+    let base = start_measuring();
     let mut volume =
         Volume::mount_with_cache(device, MountOptions::default(), budget).expect("mount");
-    let base = start_measuring();
     let mut half_peak = 0;
     let mut largest_plan = 0;
     for (index, step) in steps.iter().enumerate() {
@@ -379,13 +387,19 @@ fn a_workload_over_a_volume_many_times_the_cache_stays_within_the_budget() {
         "seed {SEED:#x}: the workload must read far more pages than the cache holds: {stats:?}"
     );
     assert!(largest_plan <= DIRTY_PLAN_BYTES);
-    // The engine's whole heap (cache, plan, decoded nodes, allocator state, indexes) within
-    // the section 9 service budget at this cache size, and not growing with the data: the
-    // second half of the workload doubles the records but not the peak.
+    // The engine's whole heap (cache, plan, decoded nodes, allocator state, the cache's
+    // index): the cache budget plus the largest dirty plan plus at most
+    // `SCRATCH_ALLOWANCE_BYTES` of everything else, at whatever budget this run uses, so
+    // the check means something at the PR-time 128 KiB configuration too. The 8 MiB
+    // service figure at the default 4 MiB cache rests on the scale-32 run, which is run by
+    // hand in release, not in CI. And not growing with the data: the second half of the
+    // workload doubles the records but not the peak.
     assert!(
-        peak <= budget + DIRTY_PLAN_BYTES + SERVICE_REST_BYTES,
-        "seed {SEED:#x}: engine heap peak {peak} B"
+        peak <= budget + largest_plan + SCRATCH_ALLOWANCE_BYTES,
+        "seed {SEED:#x}: engine heap peak {peak} B against a cache of {budget} B and a plan \
+         of {largest_plan} B"
     );
+    assert!(peak <= SERVICE_BUDGET_BYTES);
     assert!(
         peak <= half_peak + half_peak / 4,
         "seed {SEED:#x}: engine heap peak grew with the data: {half_peak} B -> {peak} B"
@@ -601,6 +615,23 @@ fn an_oversized_transaction_is_refused_before_writing() {
     assert!(largest > DIRTY_PLAN_BYTES / 2, "largest plan {largest} B");
     assert!(largest <= DIRTY_PLAN_BYTES);
 
+    // The dirty plan's own guard, reached through a real transaction: distinct pages staged
+    // straight into its store (no allocator budget stops them first) are refused at page
+    // 321, before the planner or the device sees anything.
+    let mut staged = 0u64;
+    let refused = volume.commit(|tx| {
+        let parts = tx.parts();
+        for index in 0..=DIRTY_PLAN_PAGES {
+            parts.store.write_page(1000 + index, &[2; PAGE_SIZE])?;
+            staged += 1;
+            largest = largest.max(parts.store.staged_bytes());
+        }
+        Ok(())
+    });
+    assert_eq!(refused, Err(SlateError::TransactionTooLarge));
+    assert_eq!(staged, DIRTY_PLAN_PAGES);
+    assert_eq!(largest, DIRTY_PLAN_BYTES);
+
     // Nothing was written or flushed, the volume is not poisoned and still commits.
     assert_eq!(device.write_count(), writes);
     assert_eq!(device.flush_count(), flushes);
@@ -736,6 +767,152 @@ fn negative_control_a_cache_that_keeps_a_failed_fill_fails_the_corrupt_fill_chec
     );
 }
 
+/// One page, or a read failure, for fills checked against the uncached path.
+struct Scripted {
+    page: Vec<u8>,
+    fail: Option<SlateError>,
+}
+
+impl PageStore for Scripted {
+    fn read_page(&mut self, _page: u64, buffer: &mut [u8]) -> Result<(), SlateError> {
+        if let Some(error) = self.fail {
+            return Err(error);
+        }
+        if buffer.len() != PAGE_SIZE {
+            return Err(SlateError::InvalidBuffer { len: buffer.len() });
+        }
+        buffer.copy_from_slice(&self.page);
+        Ok(())
+    }
+
+    fn write_page(&mut self, _page: u64, _buffer: &[u8]) -> Result<(), SlateError> {
+        Err(SlateError::Unsupported)
+    }
+}
+
+/// A leaf on page 40 born in `generation`, holding `byte`.
+fn leaf(generation: u64, byte: u8) -> (Vec<u8>, PageRef) {
+    let body = NodeBody::Leaf(vec![Record {
+        key: vec![0x07, byte],
+        value: vec![byte; 16],
+    }]);
+    encode_node(TreeId::Security, 0, 40, generation, 0, &body).unwrap()
+}
+
+#[test]
+fn a_stale_zeroed_failed_or_short_fill_gives_the_uncached_error_and_caches_nothing() {
+    let _serial = serial();
+    let expect = NodeExpectation {
+        tree: TreeId::Security,
+        owner: 0,
+        level: None,
+    };
+    let (_, current) = leaf(2, 0xB2);
+    let (older, _) = leaf(1, 0xB1);
+    let device_fault = SlateError::Io(BlockIoError::Transport(BlockTransportError::DeviceFault));
+    let cases = [
+        ("stale page of an older generation", older, None, PAGE_SIZE),
+        ("zeroed page", vec![0u8; PAGE_SIZE], None, PAGE_SIZE),
+        (
+            "failed read",
+            vec![0u8; PAGE_SIZE],
+            Some(device_fault),
+            PAGE_SIZE,
+        ),
+        (
+            "short read buffer",
+            vec![0u8; PAGE_SIZE],
+            None,
+            PAGE_SIZE - 1,
+        ),
+    ];
+    for (what, page, fail, len) in cases {
+        let mut uncached = Scripted {
+            page: page.clone(),
+            fail,
+        };
+        let mut buffer = vec![0u8; len];
+        let expected = uncached
+            .read_node(current, &expect, &mut buffer)
+            .and_then(|()| decode_node(&buffer, current, &expect).map(|_| ()));
+        let expected = expected.expect_err(what);
+        let mut cache = PageCache::new(Scripted { page, fail }, DEFAULT_CACHE_BYTES);
+        let mut buffer = vec![0u8; len];
+        assert_eq!(
+            cache.read_node(current, &expect, &mut buffer),
+            Err(expected),
+            "{what}"
+        );
+        assert!(!cache.is_resident(current.page), "{what} was cached");
+        assert_eq!(cache.stats().resident_bytes, 0, "{what}");
+    }
+}
+
+/// A scrub reads the device, not the cache: damage behind a cached page is reported, the
+/// cache's hit and miss counters do not move, and the cached copy is dropped, so the next
+/// ordinary read reads the device and fails closed.
+#[test]
+fn a_scrub_reads_the_device_not_the_cache() {
+    let _serial = serial();
+    let mut device = formatted_fault_device(&DISK);
+    let mut volume = Volume::mount(device.clone(), MountOptions::default()).unwrap();
+    let mut model = Model::genesis();
+    let step = Step::Commit(vec![
+        Op::PutObject {
+            dataset: 1,
+            object: 1,
+            len: 100,
+        },
+        Op::Secure { key: 3, len: 50 },
+    ]);
+    run_step(&mut volume, &step, &mut model).unwrap();
+    assert_eq!(read_model(&mut volume).unwrap(), model);
+    let security = volume.roots().security.page;
+    assert!(volume.is_cached(security));
+    check_scrub(&mut volume).unwrap();
+
+    let good = read_page(&mut device, security);
+    let bad = flip(&mut device.clone(), &good, 0);
+    write_page(&mut device, security, &bad);
+    let before = volume.cache_stats();
+    let error = volume.scrub().expect_err("the scrub read the cached copy");
+    assert_eq!(error, SlateError::Corrupt(Corruption::PageChecksum));
+    let after = volume.cache_stats();
+    assert_eq!((after.hits, after.misses), (before.hits, before.misses));
+    assert_eq!(after.dropped_by_scrub, 1);
+    assert!(
+        !volume.is_cached(security),
+        "the damaged page's copy was kept"
+    );
+    assert!(!volume.is_poisoned());
+    let read = read_model(&mut volume).expect_err("an ordinary read used the dropped copy");
+    assert!(
+        read.contains(&format!("{:?}", Corruption::PageChecksum)),
+        "{read}"
+    );
+    drop(volume);
+
+    // Administrative recovery's scrub, the same way.
+    write_page(&mut device, security, &good);
+    let mut inspection = RecoveryInspection::open_for_recovery(device.clone()).unwrap();
+    let (directory, security_tree) = (
+        inspection.directory().unwrap(),
+        inspection.security().unwrap(),
+    );
+    let mut reader = inspection.reader().unwrap();
+    assert_eq!(
+        read_trees(directory, security_tree, &mut reader).unwrap(),
+        model
+    );
+    assert!(inspection.scrub().unwrap().is_clean());
+    let bad = flip(&mut device.clone(), &good, 0);
+    write_page(&mut device, security, &bad);
+    assert_eq!(
+        inspection.scrub().map(|_| ()),
+        Err(SlateError::Corrupt(Corruption::PageChecksum))
+    );
+}
+
 // ---------------------------------------------------------------------------------------
 // Coherence across commits.
 
@@ -820,6 +997,13 @@ fn negative_control_a_cache_that_keeps_a_page_across_a_commit_fails_the_coherenc
     let failure = churn(DEFAULT_CACHE_BYTES, Some(CacheFault::KeepAcrossWrite))
         .expect_err("the control kept replaced pages and nothing noticed");
     eprintln!("control failed as expected: {failure}");
+    // The kept copy is an older, intact node of the reused page: its own CRC passes and the
+    // parent's reference refuses it, on a read of the generation (deterministic seed).
+    assert!(
+        failure.contains(" read ")
+            && failure.contains(&format!("Corrupt({:?})", Corruption::ChildChecksum)),
+        "{failure}"
+    );
 }
 
 // ---------------------------------------------------------------------------------------
@@ -883,8 +1067,10 @@ fn the_cache_index_costs_little_beside_its_pages() {
         peak <= held + PAGE_SIZE,
         "an eviction allocated a second frame"
     );
+    // Pinned: the index is charged outside the 4 MiB page budget, so it may not grow
+    // unnoticed (measured 125 B per entry when this was written).
     assert!(
-        index / capacity <= 256,
+        index / capacity <= 160,
         "{} B of index per entry",
         index / capacity
     );
