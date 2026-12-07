@@ -5645,6 +5645,12 @@ mod tests {
         let (rename, len) =
             clean_slate_native_abi::object::encode_rename(b".documents-saving", b"Untitled")
                 .unwrap();
+        // #665: the clients share two slots, so the third client submits once the first
+        // client's request is done and polled.
+        let done = |queue: &mut ObjectRequestQueue, client: HolderId, id: u64| {
+            queue.service_complete(id, 0, &[]).unwrap();
+            assert_eq!(queue.poll(client, id, &mut []), Ok(0));
+        };
         let mut queue = ObjectRequestQueue::new();
         let create = queue
             .submit_native_at(HolderId(3), OBJECT_OP_CREATE_FILE, docs, 0, 0, b"Untitled")
@@ -5654,20 +5660,9 @@ mod tests {
             .submit_native_at(HolderId(4), OBJECT_OP_RENAME, docs, 0, docs, &rename[..len])
             .unwrap();
         queue.set_origin(renamed, 0x5305, docs);
-        let removed = queue
-            .submit_native_at(
-                HolderId(5),
-                OBJECT_OP_REMOVE,
-                apps::APPS_DIRECTORY_ID,
-                0,
-                0,
-                b"greeter.app",
-            )
-            .unwrap();
-        queue.set_origin(removed, 0x5401, apps::APPS_DIRECTORY_ID);
         // Not in service yet: nothing.
         assert_eq!(named(&queue, create, FileAccess::Create), None);
-        for _ in 0..3 {
+        for _ in 0..2 {
             queue.service_next().unwrap();
         }
         assert_eq!(
@@ -5680,18 +5675,31 @@ mod tests {
                 Some(&b"Untitled"[..])
             );
         }
-        assert_eq!(
-            named(&queue, removed, FileAccess::Delete).as_deref(),
-            Some(&b"greeter.app"[..])
-        );
         for (id, mode) in [
             (create, FileAccess::Read),
             (create, FileAccess::Write),
             (renamed, FileAccess::Create),
-            (removed, FileAccess::Rename),
         ] {
             assert_eq!(named(&queue, id, mode), None, "{mode:?}");
         }
+        done(&mut queue, HolderId(3), create);
+        let removed = queue
+            .submit_native_at(
+                HolderId(5),
+                OBJECT_OP_REMOVE,
+                apps::APPS_DIRECTORY_ID,
+                0,
+                0,
+                b"greeter.app",
+            )
+            .unwrap();
+        queue.set_origin(removed, 0x5401, apps::APPS_DIRECTORY_ID);
+        queue.service_next().unwrap();
+        assert_eq!(
+            named(&queue, removed, FileAccess::Delete).as_deref(),
+            Some(&b"greeter.app"[..])
+        );
+        assert_eq!(named(&queue, removed, FileAccess::Rename), None);
 
         // Home's capability, another folder's, a names-only lookup, a staged write: none.
         let mut queue = ObjectRequestQueue::new();
@@ -5710,16 +5718,18 @@ mod tests {
             .submit_native_at(HolderId(4), OBJECT_OP_CREATE_FILE, PROBE_FOLDER, 0, 0, b"x")
             .unwrap();
         queue.set_origin(in_probe, 0x21, PROBE_FOLDER);
+        for _ in 0..2 {
+            queue.service_next().unwrap();
+        }
+        assert_eq!(named(&queue, in_home, FileAccess::Create), None);
+        assert_eq!(named(&queue, in_probe, FileAccess::Create), None);
+        done(&mut queue, HolderId(3), in_home);
         let lookup = queue
             .submit_native_at(HolderId(5), OBJECT_OP_LOOKUP, docs, 0, 0, b"Untitled")
             .unwrap();
         queue.set_origin(lookup, 0x2000, docs);
         queue.set_unledgered(lookup);
-        for _ in 0..3 {
-            queue.service_next().unwrap();
-        }
-        assert_eq!(named(&queue, in_home, FileAccess::Create), None);
-        assert_eq!(named(&queue, in_probe, FileAccess::Create), None);
+        queue.service_next().unwrap();
         assert_eq!(named(&queue, lookup, FileAccess::Read), None);
         let mut queue = ObjectRequestQueue::new();
         let staged = queue
@@ -5771,20 +5781,7 @@ mod tests {
             )
             .unwrap();
         queue.set_origin(in_handle, 0x5305, handle_folder);
-        let staged = queue
-            .submit_staged(
-                HolderId(5),
-                OBJECT_OP_READ_AT,
-                FOLDER_A + 1,
-                0,
-                0,
-                5,
-                buffer_id(1),
-                0,
-            )
-            .unwrap();
-        queue.set_origin(staged, 0x5305, docs);
-        for _ in 0..3 {
+        for _ in 0..2 {
             queue.service_next().unwrap();
         }
         let written = |queue: &ObjectRequestQueue, id, object, mode| {
@@ -5812,6 +5809,24 @@ mod tests {
             written(&queue, in_handle, FOLDER_A + 8, FileAccess::Create),
             [create]
         );
+        // #665: the clients share two slots, so the third client submits once the first
+        // client's request is done and polled.
+        queue.service_complete(in_home, 0, &[]).unwrap();
+        assert_eq!(queue.poll(HolderId(3), in_home, &mut []), Ok(0));
+        let staged = queue
+            .submit_staged(
+                HolderId(5),
+                OBJECT_OP_READ_AT,
+                FOLDER_A + 1,
+                0,
+                0,
+                5,
+                buffer_id(1),
+                0,
+            )
+            .unwrap();
+        queue.set_origin(staged, 0x5305, docs);
+        queue.service_next().unwrap();
         assert_eq!(
             written(&queue, staged, FOLDER_A + 1, FileAccess::Read),
             [FileAccess::Read.as_u8()]
