@@ -38,6 +38,7 @@ on:
       - "service-fixtures/**"
       - "service-lifecycle/**"
       - "store/**"
+      - "store-crypto/**"
       - "supervisor/**"
       - "ui/**"
       - "fixtures/**"
@@ -87,6 +88,7 @@ on:
       - "service-fixtures/**"
       - "service-lifecycle/**"
       - "store/**"
+      - "store-crypto/**"
       - "supervisor/**"
       - "ui/**"
       - "fixtures/**"
@@ -159,6 +161,12 @@ jobs:
       # and generic kernel code names no personality (#439). The image half runs after Build.
       - name: Native core has no Linux (#442)
         run: cargo xtask check-no-linux
+
+      # #660: the SlateFS extent crypto crate is a no_std leaf: no in-tree crate in its
+      # dependency graph (any feature or target; normal, build and dev edges). The engine's
+      # source-level rule is store/tests/slatefs_tree.rs.
+      - name: SlateFS crypto is a leaf (#660)
+        run: cargo xtask check-slatefs-deps
 
       - name: Clippy (xtask)
         run: cargo clippy -p xtask --all-targets -- -D warnings
@@ -292,7 +300,9 @@ jobs:
           RUSTC_BOOTSTRAP=1 cargo clippy --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins --release -- -D warnings
 
       - name: Clippy (store)
-        run: cargo clippy -p clean-slate-store --all-targets -- -D warnings
+        run: |
+          cargo clippy -p clean-slate-store --all-targets -- -D warnings
+          cargo clippy -p clean-slate-store-crypto --all-targets -- -D warnings
 
       # #536: clippy does not run codegen. Debug builds of the store for both bare-metal
       # targets are where the chacha20/poly1305 SIMD backends crash LLVM, so build them for
@@ -303,6 +313,8 @@ jobs:
         run: |
           cargo build -p clean-slate-store --lib --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins
           cargo build -p clean-slate-store --lib --target x86_64-unknown-uefi
+          cargo build -p clean-slate-store-crypto --lib --target x86_64-unknown-none -Z build-std=core,compiler_builtins
+          cargo build -p clean-slate-store-crypto --lib --target x86_64-unknown-uefi
 
       - name: Clippy (service libraries)
         run: |
@@ -387,6 +399,7 @@ jobs:
           cargo test -p clean-slate-network --features alloc
           cargo test -p clean-slate-network --features alloc,tls
           cargo test -p clean-slate-store
+          cargo test -p clean-slate-store-crypto
           cargo test -p clean-slate-raster
           cargo test -p clean-slate-ui
           cargo test -p clean-slate-ui --no-default-features --features font-13,font-26-ascii --lib text::slots

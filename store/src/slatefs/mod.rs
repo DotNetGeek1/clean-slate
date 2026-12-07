@@ -50,10 +50,14 @@
 //! ordered key parts); nothing relies on Rust struct layout. Corrupt input returns
 //! [`SlateError::Corrupt`] and never panics.
 //!
-//! The engine does not depend on `native-abi` (section 7 of the specification): nothing
-//! under `slatefs/` names it, and it uses only `alloc`, `clean-slate-block` and this
-//! crate's CRC-32C, plus the RustCrypto AEAD and HKDF crates in [`crypto`] (extent
-//! encryption, #536). `store/tests/slatefs_tree.rs` checks that by reading these sources.
+//! The engine stays independent of the native ABI and of all platform-specific
+//! infrastructure (section 7 of the specification). It uses only `alloc`, this crate's
+//! CRC-32C and exactly two in-tree crates: `clean-slate-block`, the block contract, and
+//! `clean-slate-store-crypto`, the RustCrypto AEAD and HKDF calls behind [`crypto`] (extent
+//! encryption, #536; a separate crate since #660 so it builds at the default optimisation
+//! level). `store/tests/slatefs_tree.rs` checks the sources under `slatefs/` name no other
+//! in-tree crate; `cargo xtask check-slatefs-deps` checks the resolved dependency graph keeps
+//! the crypto crate a `no_std` leaf with no in-tree dependency.
 
 #![forbid(unsafe_code)]
 

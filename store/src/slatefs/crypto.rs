@@ -99,9 +99,13 @@ use alloc::collections::{BTreeMap, BTreeSet};
 #[cfg(any(test, feature = "test-fixtures"))]
 use core::fmt;
 
-use chacha20poly1305::aead::AeadInPlace;
-use chacha20poly1305::{Key, KeyInit, Tag, XChaCha20Poly1305, XNonce};
+// The RustCrypto calls themselves are in `clean-slate-store-crypto` (#660): non-generic
+// functions instantiated there, at the default optimisation level, while the store builds for
+// size. Same crates, versions and features, so the same bytes and failures.
+use clean_slate_store_crypto::{hkdf_sha256, xchacha20poly1305_open, xchacha20poly1305_seal};
+#[cfg(test)]
 use hkdf::Hkdf;
+#[cfg(test)]
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
@@ -398,26 +402,12 @@ fn derive_wrapping_key<P: KeyProvider + ?Sized>(
 ) -> Result<(), CryptoError> {
     let mut secret = key_buffer();
     provider.volume_secret(epoch, &mut secret)?;
-    Hkdf::<Sha256>::new(None, &secret[..])
-        .expand(
-            &wrapping_key_info(epoch, &identity.volume_uuid, identity.dataset),
-            &mut out[..],
-        )
-        .map_err(|_| CryptoError::KeyDerivation)
-}
-
-fn wrapping_cipher<P: KeyProvider + ?Sized>(
-    provider: &P,
-    epoch: u32,
-    identity: &ExtentIdentity,
-) -> Result<XChaCha20Poly1305, CryptoError> {
-    let mut key = key_buffer();
-    derive_wrapping_key(provider, epoch, identity, &mut key)?;
-    Ok(XChaCha20Poly1305::new(Key::from_slice(&key[..])))
-}
-
-fn cipher(key: &[u8; KEY_BYTES]) -> XChaCha20Poly1305 {
-    XChaCha20Poly1305::new(Key::from_slice(key))
+    hkdf_sha256(
+        &secret[..],
+        &wrapping_key_info(epoch, &identity.volume_uuid, identity.dataset),
+        &mut out[..],
+    )
+    .map_err(|_| CryptoError::KeyDerivation)
 }
 
 /// Encrypts `plaintext` into `ciphertext` under `key` and `nonce`. On failure `ciphertext`
@@ -433,15 +423,8 @@ fn encrypt_data(
 ) -> Result<DataSeal, CryptoError> {
     let aad = data_aad(suite, identity, place).ok_or(CryptoError::EncryptionFailed)?;
     ciphertext.copy_from_slice(plaintext);
-    match cipher(key).encrypt_in_place_detached(
-        XNonce::from_slice(nonce),
-        aad.as_bytes(),
-        ciphertext,
-    ) {
-        Ok(tag) => Ok(DataSeal {
-            nonce: *nonce,
-            tag: tag.into(),
-        }),
+    match xchacha20poly1305_seal(key, nonce, aad.as_bytes(), ciphertext) {
+        Ok(tag) => Ok(DataSeal { nonce: *nonce, tag }),
         Err(_) => {
             ciphertext.fill(0);
             Err(CryptoError::EncryptionFailed)
@@ -461,13 +444,7 @@ fn decrypt_data(
 ) -> Result<(), CryptoError> {
     plaintext.copy_from_slice(ciphertext);
     let result = match data_aad(suite, identity, place) {
-        Some(aad) => cipher(key)
-            .decrypt_in_place_detached(
-                XNonce::from_slice(&seal.nonce),
-                aad.as_bytes(),
-                plaintext,
-                Tag::from_slice(&seal.tag),
-            )
+        Some(aad) => xchacha20poly1305_open(key, &seal.nonce, aad.as_bytes(), plaintext, &seal.tag)
             .map_err(|_| CryptoError::AuthenticationFailed),
         None => Err(CryptoError::AuthenticationFailed),
     };
@@ -486,11 +463,11 @@ fn wrap_key<P: KeyProvider + ?Sized>(
     key: &[u8; KEY_BYTES],
 ) -> Result<WrappedKey, CryptoError> {
     let aad = wrap_aad(suite, epoch, identity).ok_or(CryptoError::EncryptionFailed)?;
-    let cipher = wrapping_cipher(provider, epoch, identity)?;
+    let mut wrapping_key = key_buffer();
+    derive_wrapping_key(provider, epoch, identity, &mut wrapping_key)?;
     let mut buffer = key_buffer();
     buffer.copy_from_slice(key);
-    let tag = cipher
-        .encrypt_in_place_detached(XNonce::from_slice(nonce), aad.as_bytes(), &mut buffer[..])
+    let tag = xchacha20poly1305_seal(&wrapping_key, nonce, aad.as_bytes(), &mut buffer[..])
         .map_err(|_| CryptoError::EncryptionFailed)?;
     let mut ciphertext = [0u8; WRAPPED_KEY_BYTES];
     concat_into(&mut ciphertext, &[&buffer[..], &tag]);
@@ -511,17 +488,21 @@ fn unwrap_key<P: KeyProvider + ?Sized>(
     key: &mut [u8; KEY_BYTES],
 ) -> Result<(), CryptoError> {
     let aad = wrap_aad(suite, wrapped.epoch, identity).ok_or(CryptoError::AuthenticationFailed)?;
-    let cipher = wrapping_cipher(provider, wrapped.epoch, identity)?;
+    let mut wrapping_key = key_buffer();
+    derive_wrapping_key(provider, wrapped.epoch, identity, &mut wrapping_key)?;
     let (encrypted, tag) = wrapped.ciphertext.split_at(KEY_BYTES);
+    let tag: &[u8; TAG_BYTES] = tag
+        .try_into()
+        .map_err(|_| CryptoError::AuthenticationFailed)?;
     key.copy_from_slice(encrypted);
-    let result = cipher
-        .decrypt_in_place_detached(
-            XNonce::from_slice(&wrapped.nonce),
-            aad.as_bytes(),
-            &mut key[..],
-            Tag::from_slice(tag),
-        )
-        .map_err(|_| CryptoError::AuthenticationFailed);
+    let result = xchacha20poly1305_open(
+        &wrapping_key,
+        &wrapped.nonce,
+        aad.as_bytes(),
+        &mut key[..],
+        tag,
+    )
+    .map_err(|_| CryptoError::AuthenticationFailed);
     if result.is_err() {
         key.fill(0);
     }
