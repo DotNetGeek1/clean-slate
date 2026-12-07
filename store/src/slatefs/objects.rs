@@ -65,8 +65,8 @@ use super::scrub::{
 };
 use super::tree::{BTree, PageAllocator, TreeIdentity};
 use super::volume::{
-    write_volume_record, Committed, Transaction, TransactionParts, Volume, VolumeRecord,
-    VOLUME_RECORD_KEY, VOLUME_RECORD_TAG,
+    write_volume_record, Committed, FailureMark, Transaction, TransactionParts, Volume,
+    VolumeRecord, VOLUME_RECORD_KEY, VOLUME_RECORD_TAG,
 };
 use super::{Corruption, SlateError};
 
@@ -1113,7 +1113,7 @@ pub struct ObjectWriter<'w> {
     /// The transaction's one copy of the volume record, kept in step with S(N + 1).
     record: &'w mut VolumeRecord,
     /// The transaction's failure mark.
-    failed: &'w mut bool,
+    failed: FailureMark<'w>,
     generation: u64,
     names: &'w dyn NameCheck,
     faults: ObjectFaults,
@@ -1179,7 +1179,7 @@ impl<'w> ObjectWriter<'w> {
         if let Err(error) = result {
             if self.writes != before {
                 self.poisoned = Some(error);
-                *self.failed = true;
+                self.failed.mark();
             }
         }
         result

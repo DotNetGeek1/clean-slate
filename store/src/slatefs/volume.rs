@@ -224,13 +224,32 @@ impl VolumeRecord {
         out
     }
 
-    /// Whether `self` holds a lower object-epoch, extent-ID or grant-ID high-water, or a
-    /// lower boot epoch, than `earlier`.
+    /// Whether `self` may not follow `earlier` (#542). Every field, classified:
+    ///
+    /// - `object_epoch_high_water`, `extent_id_high_water`, `grant_id_high_water`:
+    ///   monotonic (section 4: allocate strictly above, never reuse).
+    /// - `boot_epoch`: monotonic (section 6: advanced before accepting clients on a new
+    ///   boot, kept on a same-boot restart).
+    /// - `(change_feed_oldest_generation, change_feed_oldest_ordinal)`: monotonic as an
+    ///   ordered pair (section 8: the oldest cursor of the bounded ring only moves forward;
+    ///   the ordinal may fall when the generation rises).
+    /// - `key_epoch`: monotonic (section 5: the provider may destroy epoch e only after the
+    ///   current epoch moved to e + 1, so lowering it would wrap new keys under an epoch that
+    ///   may be destroyed).
+    /// - `unicode_version`: fixed at format (sections 1 and 4: pinned in the volume record).
+    ///
+    /// There is no free field.
     pub const fn rewinds(&self, earlier: &VolumeRecord) -> bool {
+        let feed_back = self.change_feed_oldest_generation < earlier.change_feed_oldest_generation
+            || (self.change_feed_oldest_generation == earlier.change_feed_oldest_generation
+                && self.change_feed_oldest_ordinal < earlier.change_feed_oldest_ordinal);
         self.object_epoch_high_water < earlier.object_epoch_high_water
             || self.extent_id_high_water < earlier.extent_id_high_water
             || self.grant_id_high_water < earlier.grant_id_high_water
             || self.boot_epoch < earlier.boot_epoch
+            || feed_back
+            || self.key_epoch < earlier.key_epoch
+            || self.unicode_version != earlier.unicode_version
     }
 
     /// Decodes a volume record value: exactly [`VOLUME_RECORD_BYTES`], schema version 1.
@@ -1491,9 +1510,25 @@ pub struct TransactionParts<'t, 'a, S> {
     /// [`Transaction::set_volume_record`] or the object layer, which keep the tree and this
     /// copy in step.
     pub record: &'t mut VolumeRecord,
-    /// Set it when an operation failed after it started writing, and never clear it: the
-    /// commit then refuses ([`SlateError::TransactionFailed`]).
-    pub failed: &'t mut bool,
+    /// Mark it when an operation failed after it started writing: the commit then refuses
+    /// ([`SlateError::TransactionFailed`]). The mark cannot be cleared.
+    pub failed: FailureMark<'t>,
+}
+
+/// A transaction's failure mark, set-only: once marked, the transaction cannot be committed
+/// whatever its builder does afterwards (#542).
+pub struct FailureMark<'t>(&'t mut bool);
+
+impl FailureMark<'_> {
+    /// Marks the transaction failed, for good.
+    pub fn mark(&mut self) {
+        *self.0 = true;
+    }
+
+    /// Whether the transaction is marked failed.
+    pub fn is_marked(&self) -> bool {
+        *self.0
+    }
 }
 
 impl<'a, S: PageStore> Transaction<'a, S> {
@@ -1519,7 +1554,7 @@ impl<'a, S: PageStore> Transaction<'a, S> {
             security: &mut self.security,
             generation: self.generation,
             record: &mut self.record,
-            failed: &mut self.failed,
+            failed: FailureMark(&mut self.failed),
         }
     }
 

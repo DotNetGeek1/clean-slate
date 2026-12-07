@@ -136,7 +136,7 @@ pub use tree::{
 #[cfg(feature = "test-hooks")]
 pub use volume::VolumeFaults;
 pub use volume::{
-    format, Committed, FormatRequest, MountError, MountOptions, Overwrite, ReadPages,
+    format, Committed, FailureMark, FormatRequest, MountError, MountOptions, Overwrite, ReadPages,
     RecoveryInspection, RecoveryReport, Transaction, TransactionParts, Volume, VolumeRecord,
     GENESIS_DIRECTORY_ROOT_PAGE, GENESIS_RESERVED_PAGES, GENESIS_SECURITY_ROOT_PAGE,
     MAX_SELECTOR_WRITES, VOLUME_RECORD_BYTES, VOLUME_RECORD_KEY, VOLUME_RECORD_TAG,
@@ -229,8 +229,9 @@ pub enum SlateError {
     /// An operation of the transaction failed after it started writing (#542), so the
     /// transaction is half applied: the commit refuses it and nothing is written.
     TransactionFailed,
-    /// A volume record would lower a high-water or the boot epoch (#542): refused before
-    /// anything is written.
+    /// A volume record would lower a monotonic field (a high-water, the boot epoch, the key
+    /// epoch, the change-feed cursor) or change one fixed at format (the Unicode version)
+    /// (#542; see `VolumeRecord::rewinds`): refused before anything is written.
     HighWaterRewound,
 }
 

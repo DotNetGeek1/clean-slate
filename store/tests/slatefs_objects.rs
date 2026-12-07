@@ -1902,6 +1902,32 @@ fn a_scoped_open_learns_nothing_about_removals_outside_its_scope() {
     assert_eq!(status(&mut fs, &unscoped, &removed), Some(2));
 }
 
+/// Known property, for the owner (amendment item 7): what a scoped `open` says about a
+/// removal follows the removed object's last folder where it is now. A folder outside the
+/// scope that later moves inside it brings its removals into view: `NotFound` before the
+/// move, `Stale` after.
+#[test]
+fn known_property_removals_in_a_folder_moved_into_scope_become_visible() {
+    let mut fs = Fs::new(no_faults());
+    let root = fs.root(A);
+    let unscoped = Scope::dataset(A);
+    let granted = fs.folder(A, root, "granted");
+    let p = fs.folder(A, root, "p");
+    let secret = fs.file(A, p.id, "secret");
+    fs.commit(|w| w.remove(&unscoped, p.id, b"secret", None))
+        .unwrap();
+    let scope = Scope::folder(A, granted.id, granted.epoch);
+    assert_eq!(
+        fs.read(|r| r.open(&scope, secret.id, secret.epoch)).err(),
+        Some(ObjectError::NotFound)
+    );
+    fs.rename(A, (root, "p"), (granted.id, "p"), false).unwrap();
+    assert_eq!(
+        fs.read(|r| r.open(&scope, secret.id, secret.epoch)).err(),
+        Some(ObjectError::Stale)
+    );
+}
+
 #[test]
 fn a_fenced_folder_never_grants_access_again() {
     // /f/g; g moves to /g; f is removed (fenced); an older-data import brings f's record and
@@ -2571,47 +2597,139 @@ fn the_volume_record_has_one_copy_per_transaction_and_never_goes_down() {
         (before.object_epoch_high_water + 1, before.boot_epoch + 1)
     );
     fs.namespace_check().unwrap();
-    // Lowering a high-water is refused, through the setter and through a raw tree write.
-    let generation = fs.volume.generation();
-    let lowered = VolumeRecord {
-        object_epoch_high_water: after.object_epoch_high_water - 1,
+    // Raise every monotonic field above its genesis value, so each can be lowered alone.
+    let raised = VolumeRecord {
+        extent_id_high_water: 5,
+        grant_id_high_water: 5,
+        boot_epoch: after.boot_epoch + 1,
+        change_feed_oldest_generation: 9,
+        change_feed_oldest_ordinal: 4,
+        key_epoch: 3,
         ..after
     };
-    let through_setter = fs.volume.commit(|tx| tx.set_volume_record(lowered));
-    assert_eq!(through_setter.err(), Some(SlateError::HighWaterRewound));
-    let raw = fs.volume.commit(|tx| {
-        let parts = tx.parts();
-        parts.security.insert(
-            parts.store,
-            parts.space,
-            parts.generation,
-            &VOLUME_RECORD_KEY,
-            &lowered.encode(),
-        )?;
-        Ok(())
-    });
-    assert_eq!(raw.err(), Some(SlateError::HighWaterRewound));
-    for rewound in [
-        VolumeRecord {
-            boot_epoch: 0,
-            ..after
-        },
-        VolumeRecord {
-            extent_id_high_water: 0,
-            ..VolumeRecord {
-                extent_id_high_water: 5,
-                ..after
-            }
-        },
-    ] {
-        if rewound.boot_epoch < after.boot_epoch {
-            let result = fs.volume.commit(|tx| tx.set_volume_record(rewound));
-            assert_eq!(result.err(), Some(SlateError::HighWaterRewound));
-        }
+    fs.volume.commit(|tx| tx.set_volume_record(raised)).unwrap();
+    let generation = fs.volume.generation();
+    // Each monotonic field lowered on its own, and the field fixed at format changed on its
+    // own: refused through the setter and through a raw write into the security tree.
+    let refused = [
+        (
+            "object-epoch high-water",
+            VolumeRecord {
+                object_epoch_high_water: raised.object_epoch_high_water - 1,
+                ..raised
+            },
+        ),
+        (
+            "extent-ID high-water",
+            VolumeRecord {
+                extent_id_high_water: 4,
+                ..raised
+            },
+        ),
+        (
+            "grant-ID high-water",
+            VolumeRecord {
+                grant_id_high_water: 4,
+                ..raised
+            },
+        ),
+        (
+            "boot epoch",
+            VolumeRecord {
+                boot_epoch: raised.boot_epoch - 1,
+                ..raised
+            },
+        ),
+        (
+            "key epoch",
+            VolumeRecord {
+                key_epoch: 2,
+                ..raised
+            },
+        ),
+        (
+            "change-feed generation",
+            VolumeRecord {
+                change_feed_oldest_generation: 8,
+                change_feed_oldest_ordinal: 99,
+                ..raised
+            },
+        ),
+        (
+            "change-feed ordinal in the same generation",
+            VolumeRecord {
+                change_feed_oldest_ordinal: 3,
+                ..raised
+            },
+        ),
+        (
+            "Unicode version (fixed at format)",
+            VolumeRecord {
+                unicode_version: raised.unicode_version + 1,
+                ..raised
+            },
+        ),
+    ];
+    for (what, record) in refused {
+        let through_setter = fs.volume.commit(|tx| tx.set_volume_record(record));
+        assert_eq!(
+            through_setter.err(),
+            Some(SlateError::HighWaterRewound),
+            "{what} through the setter"
+        );
+        let raw = fs.volume.commit(|tx| {
+            let parts = tx.parts();
+            parts.security.insert(
+                parts.store,
+                parts.space,
+                parts.generation,
+                &VOLUME_RECORD_KEY,
+                &record.encode(),
+            )?;
+            Ok(())
+        });
+        assert_eq!(
+            raw.err(),
+            Some(SlateError::HighWaterRewound),
+            "{what} through a raw write"
+        );
+        assert_eq!(fs.volume.generation(), generation, "{what}");
     }
-    assert_eq!(fs.volume.generation(), generation);
+    // The cursor is an ordered pair: a later generation with a lower ordinal moves forward.
+    fs.volume
+        .commit(|tx| {
+            tx.set_volume_record(VolumeRecord {
+                change_feed_oldest_generation: 10,
+                change_feed_oldest_ordinal: 0,
+                ..raised
+            })
+        })
+        .unwrap();
 }
 
+#[test]
+fn a_marked_transaction_is_refused_whatever_its_builder_does_next() {
+    // `FailureMark` has no way to clear it (a compile-time property: no method and no public
+    // field). Behaviourally: after `mark`, valid work in the same transaction still cannot
+    // be committed.
+    let mut fs = Fs::new(no_faults());
+    let root = fs.root(A);
+    let generation = fs.volume.generation();
+    let result = fs.volume.commit(|tx| {
+        tx.parts().failed.mark();
+        let record = tx.volume_record();
+        tx.set_volume_record(VolumeRecord {
+            boot_epoch: record.boot_epoch + 1,
+            ..record
+        })?;
+        let mut w = ObjectWriter::new(tx.parts(), &Nfc).unwrap();
+        w.create(&Scope::dataset(A), root, b"after", ObjectKind::File, None)
+            .unwrap();
+        Ok(())
+    });
+    assert_eq!(result.err(), Some(SlateError::TransactionFailed));
+    assert_eq!(fs.volume.generation(), generation);
+}
 #[test]
 fn an_operation_that_fails_after_writing_poisons_its_transaction() {
     let faults = ObjectFaults {
@@ -2717,7 +2835,10 @@ fn an_unknown_feature_bit_on_a_volume_with_objects_refuses_the_mount() {
             unknown
         })
     );
-    // A read-only-compatible bit it does not know: reads only.
+    // A read-only-compatible bit it does not know: reads only. This models a record an older
+    // reader can safely ignore when reading. A security record, or any record whose being
+    // ignored could widen access, must come with an incompatible bit instead (section 4),
+    // which the first half of this test shows refusing the mount.
     let (fs, _, d, f) = small_tree();
     let device = set_newest_features(fs, 64, 1u64 << 62);
     let mut volume = Volume::mount(device, MountOptions::default()).unwrap();
