@@ -1,5 +1,6 @@
 //! #688: a Linux `/home` or `/tmp` syscall that the object request queue refuses for want of
-//! a slot waits for one, for at most [`BUSY_WAIT_BOUND_NS`] in all, then fails with `EAGAIN`.
+//! a slot waits for one, for at most [`BUSY_WAIT_BOUND_NS`] in all, then fails with the errno
+//! [`busy_errno`] gives its syscall (`EIO` for reads, commits and lookups, `EAGAIN` for changes).
 //!
 //! The refusal takes nothing (no slot, no request), so a waiting process holds no slot. It
 //! blocks on [`OBJECT_SLOT_FREE_KEY`], which every slot release wakes, and the wake runs the
@@ -9,7 +10,7 @@
 //! waits again with the deadline of its first refusal, which is kept per process here
 //! ([`BusyWaits`]) because the syscall re-executes from scratch, so no number of lost races
 //! extends a wait past the bound. The deadline also runs the syscall again: past it, a refusal
-//! fails with `EAGAIN`, or (a `/home` write that already staged chunks) returns the bytes
+//! fails with that errno, or (a `/home` write that already staged chunks) returns the bytes
 //! written so far, through the handler's own result path, which moves the fd offset too.
 //!
 //! An entry lives from a syscall's first refusal until that syscall completes
@@ -23,7 +24,7 @@
 //! dispatcher completes it with an error (not for a `/home` write's short count), rate-limited
 //! ([`report_due`]): `[LNX ] busy fail pid=P nr=N errno=E n=C`, `C` the failures so far.
 
-use clean_slate_linux_abi::{LinuxErrno, LinuxSyscallRequest, EAGAIN};
+use clean_slate_linux_abi::{LinuxErrno, LinuxSyscallRequest, EAGAIN, EIO};
 use clean_slate_service_lifecycle::InstanceGeneration;
 
 use crate::sched::wait::WaitKey;
@@ -190,13 +191,35 @@ pub(crate) const fn report_due(count: u64) -> bool {
     count <= 4 || count.is_power_of_two()
 }
 
+/// #688, the owner's decision of 2026-12-07: the errno a syscall `nr` fails with once its wait
+/// for a slot is spent. `EIO` for reading (`read`), for the commits that make writes durable
+/// (`fsync`, `fdatasync`, and the one `close` of a written `/home` fd performs), and for
+/// looking (`stat`, `lstat`: `EAGAIN` is not among their errors, and a caller testing a file's
+/// existence would read it as "no such file"); `EAGAIN` for changing (`open`, which may create
+/// or truncate, `write`, `writev`, `ftruncate`, `rename`, `unlink`, `mkdir`). Any other
+/// syscall gets `EIO`: no other reaches the queue today (`fstat`, `lseek` and `getdents64` are
+/// answered from the kernel's view).
+pub(crate) const fn busy_errno(nr: u64) -> LinuxErrno {
+    use clean_slate_linux_abi::{
+        SYS_CLOSE, SYS_FDATASYNC, SYS_FSYNC, SYS_FTRUNCATE, SYS_LSTAT, SYS_MKDIR, SYS_OPEN,
+        SYS_READ, SYS_RENAME, SYS_STAT, SYS_UNLINK, SYS_WRITE, SYS_WRITEV,
+    };
+    match nr {
+        SYS_OPEN | SYS_WRITE | SYS_WRITEV | SYS_FTRUNCATE | SYS_RENAME | SYS_UNLINK | SYS_MKDIR => {
+            EAGAIN
+        }
+        SYS_READ | SYS_FSYNC | SYS_FDATASYNC | SYS_CLOSE | SYS_STAT | SYS_LSTAT => EIO,
+        _ => EIO,
+    }
+}
+
 /// A syscall's result once its wait is spent with `done` bytes already written: the Linux
-/// short count when there are any, `EAGAIN` otherwise (owner to confirm, #688).
-pub(crate) fn after_bound(done: usize) -> Result<usize, LinuxErrno> {
+/// short count when there are any, `errno` ([`busy_errno`]) otherwise.
+pub(crate) fn after_bound(done: usize, errno: LinuxErrno) -> Result<usize, LinuxErrno> {
     if done > 0 {
         Ok(done)
     } else {
-        Err(EAGAIN)
+        Err(errno)
     }
 }
 
@@ -222,7 +245,7 @@ pub(crate) fn counts() -> (u32, u32) {
 
 /// The calling syscall was refused a slot: blocks it until `key` wakes (a slot frees, or for
 /// `/tmp` the process's own earlier request completes) or its deadline, and runs it again;
-/// `Err(EAGAIN)` once the bound is spent. Without a calibrated clock there is no deadline to
+/// `Err(busy_errno(nr))` once the bound is spent. Without a calibrated clock there is no deadline to
 /// bound a wait, so it fails at once. The block never returns here (the handler's frame is
 /// abandoned), so callers return the result as it is.
 pub(crate) fn wait_for_slot(
@@ -258,7 +281,7 @@ pub(crate) fn wait_for_slot(
         BusyVerdict::Fail => {
             #[cfg(feature = "m9-userspace-self-test")]
             FAILS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            Err(EAGAIN)
+            Err(busy_errno(request.nr))
         }
     }
 }
@@ -367,10 +390,43 @@ mod tests {
             waits.refused(1, LIVE, &request, 3 * SECOND, live),
             BusyVerdict::Fail
         );
-        assert_eq!(after_bound(0), Err(EAGAIN));
+        assert_eq!(after_bound(0, busy_errno(request.nr)), Err(EAGAIN));
         assert_eq!(waits.end(1), Some(clean_slate_linux_abi::SYS_WRITE));
         assert_eq!(waits.end(1), None);
         assert_eq!(waits.held(), 0);
+    }
+
+    /// #688, the owner's decision: the errno after the bound, per syscall. Pinned: a change
+    /// here is a change to the ABI the docs' table states.
+    #[test]
+    fn the_errno_after_the_bound_is_eio_for_reads_commits_and_lookups() {
+        use clean_slate_linux_abi::{
+            SYS_CLOSE, SYS_FDATASYNC, SYS_FSYNC, SYS_FTRUNCATE, SYS_LSTAT, SYS_MKDIR, SYS_OPEN,
+            SYS_READ, SYS_RENAME, SYS_STAT, SYS_UNLINK, SYS_WRITE, SYS_WRITEV,
+        };
+        let table = [
+            (SYS_READ, EIO),
+            (SYS_FSYNC, EIO),
+            (SYS_FDATASYNC, EIO),
+            (SYS_CLOSE, EIO),
+            (SYS_STAT, EIO),
+            (SYS_LSTAT, EIO),
+            (SYS_OPEN, EAGAIN),
+            (SYS_WRITE, EAGAIN),
+            (SYS_WRITEV, EAGAIN),
+            (SYS_FTRUNCATE, EAGAIN),
+            (SYS_RENAME, EAGAIN),
+            (SYS_UNLINK, EAGAIN),
+            (SYS_MKDIR, EAGAIN),
+            // Any other syscall (none reaches the queue today).
+            (clean_slate_linux_abi::SYS_LSEEK, EIO),
+        ];
+        for (nr, errno) in table {
+            assert_eq!(busy_errno(nr), errno, "syscall {nr}");
+        }
+        // The short count rule is the same for every errno.
+        assert_eq!(after_bound(512, EIO), Ok(512));
+        assert_eq!(after_bound(0, EIO), Err(EIO));
     }
 
     /// #688 review S2: without a clock every refusal fails at once (the glue passes the end of
@@ -463,7 +519,7 @@ mod tests {
             waits.refused(1, LIVE, &request, SECOND + BUSY_WAIT_BOUND_NS, live),
             BusyVerdict::Fail
         );
-        assert_eq!(after_bound(512), Ok(512));
+        assert_eq!(after_bound(512, busy_errno(request.nr)), Ok(512));
         // The short count is a success: `end_syscall` reports only an error completion, and
         // the row goes either way.
         assert_eq!(waits.end(1), Some(clean_slate_linux_abi::SYS_WRITE));

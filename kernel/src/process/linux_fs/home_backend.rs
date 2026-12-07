@@ -25,8 +25,8 @@
 //!   create that truncates the slot's object then commits) records its progress in a
 //!   [`PendingOp`] keyed by the caller and its syscall, so the restarted handler resumes
 //!   where it stopped. A request the queue has no slot for waits for one (#688,
-//!   [`super::busy_wait`]) with its progress kept, and fails with `EAGAIN` (a `write`: its
-//!   short count) after the bound.
+//!   [`super::busy_wait`]) with its progress kept, and fails after the bound with the errno
+//!   `busy_wait::busy_errno` gives its syscall (a `write`: its short count).
 //!
 //! Known gaps: a file unlinked while open is gone at once (its open fds fail with `EBADF`);
 //! a process that exits without closing a written file leaves the change staged, made
@@ -726,9 +726,7 @@ pub(crate) fn write(
             Ok(Flow::Restart(rax)) => return Ok(Flow::Restart(rax)),
             // #688: a chunk refused past the busy bound, or failing, after earlier chunks
             // were staged: the Linux short count.
-            Err(EAGAIN) => return after_bound(done).map(Flow::Done),
-            Err(_) if done > 0 => return Ok(Flow::Done(done)),
-            Err(errno) => return Err(errno),
+            Err(errno) => return after_bound(done, errno).map(Flow::Done),
         };
         if let Err(status) = completion.status {
             return if done > 0 {

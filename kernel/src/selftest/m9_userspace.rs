@@ -131,8 +131,9 @@ enum ProbeEvidence {
     /// [`BUSY_HOLD_RELEASE_NS`] later; the program's storage syscall waited for a slot and
     /// then succeeded, with no failure after the bound.
     BusyWaitResolved,
-    /// #688: the slots stay held past the bound: the program's write waited, then failed with
-    /// `EAGAIN` (checked by the host from BusyBox's stderr).
+    /// #688: the slots stay held past the bound: the program's storage syscall waited, then
+    /// failed with its errno after the bound (checked by the host from BusyBox's stderr and the
+    /// kernel's report).
     BusyWaitBound,
 }
 
@@ -214,7 +215,7 @@ const PROBES: &[Probe] = &[
     },
     Probe {
         name: "busy-home",
-        invocation: b"export PATH=/bin; echo busy > /home/busy.txt",
+        invocation: b"export PATH=/bin; echo 'exit 3' > /home/busy.sh",
         authority: LinuxLaunchAuthority::FULL,
         exit_status: 0,
         evidence: ProbeEvidence::BusyWaitResolved,
@@ -224,6 +225,23 @@ const PROBES: &[Probe] = &[
         invocation: b"export PATH=/bin; echo busy > /tmp/demo/file",
         authority: LinuxLaunchAuthority::FULL,
         exit_status: 1,
+        evidence: ProbeEvidence::BusyWaitBound,
+    },
+    // #688, the owner's decision: a read whose wait is spent fails with `EIO`.
+    Probe {
+        name: "busy-read",
+        invocation: b"export PATH=/bin; cat /home/busy.sh",
+        authority: LinuxLaunchAuthority::FULL,
+        exit_status: 1,
+        evidence: ProbeEvidence::BusyWaitBound,
+    },
+    // The script `busy-home` wrote exits 3; its read fails with `EIO` after the bound, which
+    // ash takes as the end of its input (no retry), so the shell exits 0 having run nothing.
+    Probe {
+        name: "busy-script",
+        invocation: b"export PATH=/bin; sh /home/busy.sh",
+        authority: LinuxLaunchAuthority::FULL,
+        exit_status: 0,
         evidence: ProbeEvidence::BusyWaitBound,
     },
 ];
