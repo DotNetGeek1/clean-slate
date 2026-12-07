@@ -135,9 +135,14 @@ impl PageRef {
 /// Incompatible feature bit 0: extents are encrypted (section 5). Without it the volume is
 /// an unencrypted experimental fixture.
 pub const INCOMPAT_ENCRYPTED_EXTENTS: u64 = 1 << 0;
+/// Incompatible feature bit 1: the security tree may hold outcome records (tag 0x05, #544).
+/// Outcome records are a security-tree tag, so an engine that does not know them must
+/// refuse the mount rather than serve around them (section 4). The serial coordinator
+/// writes them only on a volume that carries this bit.
+pub const INCOMPAT_OUTCOME_RECORDS: u64 = 1 << 1;
 /// Every incompatible feature whose on-disk meaning this reader knows. A selector with any
 /// other incompatible bit is refused at decode.
-pub const KNOWN_INCOMPATIBLE: u64 = INCOMPAT_ENCRYPTED_EXTENTS;
+pub const KNOWN_INCOMPATIBLE: u64 = INCOMPAT_ENCRYPTED_EXTENTS | INCOMPAT_OUTCOME_RECORDS;
 /// Known incompatible features the engine cannot mount yet. Encrypted extents are defined
 /// by the format but implemented in FS2 (#546), which removes the bit from this set; until
 /// then [`Features::mount_mode`] refuses an encrypted volume rather than misread it.

@@ -50,8 +50,10 @@ use clean_slate_block::fault_device::{
 };
 use clean_slate_block::{BlockDevice, BlockIoError, BlockTransportError};
 use clean_slate_store::slatefs::{
-    crc32c, Committed, Corruption, MountOptions, PlannerFault, RecoveryInspection, Selector,
-    SlateError, Volume, VolumeFaults, PAGE_SIZE, SELECTOR_CRC_OFFSET,
+    crc32c, Begun, Committed, Coordinator, CoordinatorFaults, CoordinatorOptions, Corruption,
+    DatasetClass, Disposition, MountOptions, Mutation, ObjectError, ObjectKind,
+    Outcome as CoordOutcome, PlannerFault, RecoveryInspection, Scope, Selector, SessionId,
+    SlateError, Volume, VolumeFaults, INCOMPAT_OUTCOME_RECORDS, PAGE_SIZE, SELECTOR_CRC_OFFSET,
 };
 use slatefs_testkit::{
     apply, check_scrub, format_device, read_model, read_trees, run_step, workload, Disk, Model, Op,
@@ -1405,4 +1407,293 @@ fn a_target_slot_damaged_after_mount_still_recovers_from_every_crash_of_the_next
         report.assert_holds();
         assert!(report.saw(Outcome::LastAcked) && report.saw(Outcome::InFlight));
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// Group commits through the serial coordinator (#544).
+// ---------------------------------------------------------------------------------------
+
+/// The service's NFC check: the names crate (#535), pinned to its Unicode version.
+struct Nfc;
+
+impl clean_slate_store::slatefs::NameCheck for Nfc {
+    fn unicode_version(&self) -> u32 {
+        clean_slate_names::UNICODE_VERSION
+    }
+
+    fn is_nfc(&self, name: &str) -> bool {
+        clean_slate_names::validate(name.as_bytes()).is_ok()
+    }
+}
+
+/// Client sessions of each group, after the admin session that creates the dataset.
+const GROUP_CLIENTS: u64 = 4;
+/// Group commits after the dataset's.
+const GROUP_ROUNDS: u64 = 2;
+/// The dataset the admin session creates: the first object epoch.
+const GROUP_DATASET: u64 = clean_slate_store::slatefs::OBJECT_ID_BASE + 1;
+
+/// One request of the group workload: who sent it, its sequence and the file it creates
+/// (`None` for the dataset).
+#[derive(Clone, Debug)]
+struct GroupRequest {
+    session: SessionId,
+    sequence: u64,
+    name: Option<String>,
+}
+
+struct GroupRun {
+    device: FaultDevice,
+    /// Requests whose completion was durable, with the outcome.
+    acked: Vec<(GroupRequest, CoordOutcome)>,
+    /// Every request queued.
+    sent: Vec<GroupRequest>,
+    /// Operations after format: crash points start here (the boot epoch's commit included).
+    first_op: usize,
+    /// The boot epoch handed to the clients, if `start_boot` returned.
+    boot_epoch: Option<u64>,
+}
+
+fn group_format_request(disk: &Disk) -> clean_slate_store::slatefs::FormatRequest {
+    let mut request = disk.format_request();
+    request.features.incompatible = INCOMPAT_OUTCOME_RECORDS;
+    request
+}
+
+fn group_mutation(request: &GroupRequest) -> Mutation {
+    match &request.name {
+        None => Mutation::CreateDataset {
+            class: DatasetClass::User,
+            owner: 1,
+        },
+        Some(name) => Mutation::Create {
+            scope: Scope::dataset(GROUP_DATASET),
+            folder: GROUP_DATASET,
+            name: name.as_bytes().to_vec(),
+            kind: ObjectKind::File,
+            expected_revision: None,
+        },
+    }
+}
+
+/// Formats, boots the coordinator, creates the dataset with the admin session, then runs
+/// [`GROUP_ROUNDS`] group commits of [`GROUP_CLIENTS`] creates each, stopping at the first
+/// failure.
+fn group_run(disk: Disk, config: FaultConfig, faults: CoordinatorFaults) -> GroupRun {
+    let device = disk.device(config);
+    let mut run = GroupRun {
+        device: device.clone(),
+        acked: Vec::new(),
+        sent: Vec::new(),
+        first_op: 0,
+        boot_epoch: None,
+    };
+    let mut target = device.clone();
+    if clean_slate_store::slatefs::format(&mut target, &group_format_request(&disk)).is_err() {
+        return run;
+    }
+    run.first_op = device.log().len();
+    let Ok(volume) = Volume::mount(device.clone(), MountOptions::default()) else {
+        return run;
+    };
+    let Ok(mut coord) =
+        Coordinator::start_boot_with_faults(volume, Nfc, CoordinatorOptions::default(), faults)
+    else {
+        return run;
+    };
+    let epoch = coord.boot_epoch();
+    run.boot_epoch = Some(epoch);
+    let admin = SessionId::new(epoch, 1);
+    let clients: Vec<SessionId> = (0..GROUP_CLIENTS)
+        .map(|n| SessionId::new(epoch, 10 + n))
+        .collect();
+    for session in std::iter::once(admin).chain(clients.iter().copied()) {
+        if coord.admit(session).is_err() {
+            return run;
+        }
+    }
+    let mut rounds: Vec<Vec<GroupRequest>> = vec![vec![GroupRequest {
+        session: admin,
+        sequence: 1,
+        name: None,
+    }]];
+    for round in 0..GROUP_ROUNDS {
+        rounds.push(
+            clients
+                .iter()
+                .enumerate()
+                .map(|(index, session)| GroupRequest {
+                    session: *session,
+                    sequence: round + 1,
+                    name: Some(format!("r{round}c{index}")),
+                })
+                .collect(),
+        );
+    }
+    for group in rounds {
+        for request in &group {
+            let Ok(Begun::Operation(operation)) = coord.begin(request.session, request.sequence)
+            else {
+                return run;
+            };
+            if coord.stage(operation, group_mutation(request)).is_err()
+                || coord.commit(operation).is_err()
+            {
+                return run;
+            }
+            run.sent.push(request.clone());
+        }
+        let Ok(done) = coord.run() else {
+            return run;
+        };
+        for completion in done {
+            if let Disposition::Durable(outcome) = completion.disposition {
+                let request = run
+                    .sent
+                    .iter()
+                    .find(|r| r.session == completion.session && r.sequence == completion.sequence)
+                    .cloned()
+                    .expect("a completion for a request that was sent");
+                run.acked.push((request, outcome));
+            }
+        }
+        if coord.is_poisoned() {
+            return run;
+        }
+    }
+    run
+}
+
+/// Mounts a crash image and checks every request against its durable outcome record: an
+/// acknowledged request is recorded with its acknowledged outcome and its mutation is
+/// present; any other request is either recorded as a success with its mutation present (its
+/// commit was in flight and became durable) or `UnknownOutcome` with its mutation absent,
+/// never a success without its mutation. A new boot of the image then moves the boot epoch
+/// past the run's and refuses the run's sessions.
+fn check_group_image(disk: &Disk, run: &GroupRun, image: &[u8]) -> Result<(), String> {
+    let device = disk.device_from_image(image);
+    let volume = Volume::mount(device, MountOptions::default())
+        .map_err(|error| format!("mount refused: {:?}", error.error))?;
+    let mut coord = Coordinator::read_only(volume, Nfc).map_err(|e| format!("{:?}", e.error))?;
+    let dataset_exists = coord.read(|r| r.dataset(GROUP_DATASET)).is_ok();
+    for request in &run.sent {
+        let acked = run
+            .acked
+            .iter()
+            .find(|(r, _)| r.session == request.session && r.sequence == request.sequence)
+            .map(|(_, outcome)| outcome);
+        let present = match &request.name {
+            None => dataset_exists,
+            Some(name) => {
+                dataset_exists
+                    && coord
+                        .read(|r| {
+                            r.lookup(
+                                &Scope::dataset(GROUP_DATASET),
+                                GROUP_DATASET,
+                                name.as_bytes(),
+                            )
+                        })
+                        .is_ok()
+            }
+        };
+        // A later request of the same session whose commit became durable replaced the record.
+        let superseded = run
+            .sent
+            .iter()
+            .any(|r| r.session == request.session && r.sequence > request.sequence);
+        let inquired = coord.inquire(request.session, request.sequence);
+        match (&inquired, acked) {
+            (Ok(found), Some(acked)) if found == acked && present => {}
+            (Err(ObjectError::Stale), Some(_)) if superseded && present => {}
+            (_, Some(acked)) => {
+                return Err(format!(
+                "{request:?} was acknowledged {acked:?}; inquiry {inquired:?}, present {present}"
+            ))
+            }
+            (Ok(found), None) if found.status == 0 && present => {}
+            (Err(ObjectError::UnknownOutcome), None) if !present => {}
+            _ => {
+                return Err(format!(
+                    "{request:?}: inquiry {inquired:?} with the mutation present {present}"
+                ))
+            }
+        }
+    }
+    let (volume, names) = coord.into_parts();
+    let volume = Volume::mount(volume.into_device(), MountOptions::default())
+        .map_err(|error| format!("remount refused: {:?}", error.error))?;
+    let mut coord = Coordinator::start_boot(volume, names, CoordinatorOptions::default())
+        .map_err(|e| format!("new boot: {:?}", e.error))?;
+    if let Some(epoch) = run.boot_epoch {
+        if coord.boot_epoch() <= epoch {
+            return Err(format!(
+                "the new boot's epoch {} is not above the run's {epoch}",
+                coord.boot_epoch()
+            ));
+        }
+        if coord.admit(SessionId::new(epoch, 10)) != Err(ObjectError::Stale) {
+            return Err("a session of the earlier boot was admitted".into());
+        }
+    }
+    Ok(())
+}
+
+/// Crashes the group workload at every write and flush boundary after format (the boot
+/// epoch's commit included), with every subset and order of the pending patches when they are
+/// few and a sample otherwise; returns (crash points, cases).
+fn group_crash_matrix(disk: Disk, faults: CoordinatorFaults) -> Result<(usize, usize), String> {
+    let clean = group_run(disk, FaultConfig::default(), faults);
+    if clean.acked.len() as u64 != 1 + GROUP_CLIENTS * GROUP_ROUNDS {
+        return Err(format!("the clean run acknowledged {}", clean.acked.len()));
+    }
+    let mut rng = Rng(FIRST_SEED ^ 0x544);
+    let mut points = 0;
+    let mut cases = 0;
+    for at in clean.first_op..=clean.device.log().len() {
+        let config = FaultConfig {
+            power_loss: Some(PowerLoss {
+                at: OpRef::Op(at),
+                completes: false,
+            }),
+            ..FaultConfig::default()
+        };
+        let run = group_run(disk, config, faults);
+        points += 1;
+        for plan in sector_plans(&run.device.pending(), SAMPLED_PLANS, &mut rng) {
+            cases += 1;
+            let image = run.device.crash_image(&plan);
+            check_group_image(&disk, &run, &image)
+                .map_err(|e| format!("crash at operation {at}, plan {plan:?}: {e}"))?;
+        }
+    }
+    Ok((points, cases))
+}
+
+#[test]
+fn group_commits_never_report_a_success_a_crash_lost() {
+    for disk in [DISK_512, DISK_4K, DISK_4K_SPLIT] {
+        let started = Instant::now();
+        let (points, cases) = group_crash_matrix(disk, CoordinatorFaults::default()).unwrap();
+        assert!(points > 20, "{points} crash points");
+        eprintln!(
+            "group commits {}/{}: {points} crash points, {cases} cases in {:.2?}",
+            disk.sector,
+            disk.patch,
+            started.elapsed()
+        );
+    }
+}
+
+#[test]
+fn negative_control_outcomes_outside_the_mutations_commit_fail_the_group_matrix() {
+    let faults = CoordinatorFaults {
+        skip_outcome_records: true,
+        ..CoordinatorFaults::default()
+    };
+    let result = group_crash_matrix(DISK_512, faults);
+    assert!(
+        result.as_ref().is_err_and(|e| e.contains("inquiry")),
+        "{result:?}"
+    );
 }
