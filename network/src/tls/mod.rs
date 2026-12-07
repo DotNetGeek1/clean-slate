@@ -1,9 +1,10 @@
 //! Bounded TLS 1.3 client over [`crate::tcp::TcpTransport`] (#86).
 
-// The AES-NI backend of `aes` must not be built for the bare-metal targets: debug codegen for
-// it crashes LLVM there, and the kernel does not save its own XMM state. The repository passes
-// the cfg in `.cargo/config.toml` (and `RUSTFLAGS` in CI and xtask). `network/build.rs` stops
-// a build that lost it before `aes` compiles; this is the second check.
+// The AES-NI backend of `aes` and the PCLMULQDQ backend of `polyval` (GHASH in AES-GCM) must
+// not be built for the bare-metal targets: debug codegen for them crashes LLVM there, and the
+// kernel does not save its own XMM state. The repository passes the cfgs in
+// `.cargo/config.toml` (and `RUSTFLAGS` in CI and xtask). `network/build.rs` explains a build
+// that lost them; this is the second check.
 #[cfg(all(
     feature = "tls",
     any(target_os = "none", target_os = "uefi"),
@@ -12,6 +13,15 @@
 compile_error!(
     "TLS on a bare-metal target needs `--cfg aes_force_soft` (set in .cargo/config.toml; add \
      it to RUSTFLAGS if you set it)"
+);
+#[cfg(all(
+    feature = "tls",
+    any(target_os = "none", target_os = "uefi"),
+    not(polyval_force_soft)
+))]
+compile_error!(
+    "TLS on a bare-metal target needs `--cfg polyval_force_soft` (set in .cargo/config.toml; \
+     add it to RUSTFLAGS if you set it)"
 );
 
 #[cfg(feature = "tls")]

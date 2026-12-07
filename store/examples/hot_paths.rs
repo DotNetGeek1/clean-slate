@@ -5,7 +5,7 @@
 //! Poly1305 on the software backends the guest uses):
 //!
 //! ```text
-//! RUSTFLAGS="-D warnings --cfg aes_force_soft --cfg chacha20_force_soft --cfg poly1305_force_soft" \
+//! RUSTFLAGS="-D warnings --cfg aes_force_soft --cfg chacha20_force_soft --cfg poly1305_force_soft --cfg polyval_force_soft" \
 //!   cargo run --release -p clean-slate-store --example hot_paths
 //! ```
 //!
