@@ -568,6 +568,16 @@ fn report_damage(report: &OpenReport, emit: &mut impl FnMut(&str)) {
             format_args!("[ADT ] store finished an interrupted commit records={records}"),
         );
     }
+    // #665 review N1: the finish's length commit was refused; the next commit makes it durable.
+    if let Some(error) = report.finish_pending {
+        emit_line(
+            emit,
+            format_args!(
+                "[ADT ] store finish commit pending status={:#x}",
+                status(error)
+            ),
+        );
+    }
 }
 
 fn status(error: Error) -> u64 {

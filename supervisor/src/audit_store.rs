@@ -259,6 +259,10 @@ pub struct OpenReport {
     /// its length's, and `open` finished it: the records the header counts, which all chain to
     /// its head, are now in the segment's committed length. Their number.
     pub finished_commit: Option<u64>,
+    /// #665 review N1: the finish's own length commit failed with this error; the length is
+    /// staged or not, and the store's next commit (the boot's start or the next append) makes
+    /// it durable with the header. A real store failure then ends the service there.
+    pub finish_pending: Option<Error>,
 }
 
 /// The persisted log, open for appending.
@@ -302,8 +306,14 @@ impl AuditStore {
             let damage = match verified {
                 Ok(header) if previous.is_none_or(|old| old.head == header.anchor) => {
                     if unfinished {
-                        directory.set_len(sys, log.slot, header.entry_len())?;
+                        // #665 review N1: reported whether or not this commit goes through. A
+                        // refusal here (its table read, write or commit) leaves the length to
+                        // the store's next commit, which writes it with the header as every
+                        // commit does; a later `open` that finds the length staged sees a
+                        // clean segment, so this is the one report of the finish.
                         report.finished_commit = Some(header.records);
+                        report.finish_pending =
+                            directory.set_len(sys, log.slot, header.entry_len()).err();
                     }
                     report.verified += header.records;
                     let store = Self {
@@ -412,6 +422,14 @@ impl AuditStore {
             Err(error) => return Err(error),
         };
         if !renamed {
+            // #665 review N4: the full segment's header and length written and committed
+            // again as they were last committed, so a header an interrupted append staged past
+            // the committed length (which only `open`'s finish of `audit.log` accepts) is
+            // never renamed into `audit.old`, where it would not verify; and the object cut to
+            // that length, so no record that append staged stays past it. Refused, nothing is
+            // renamed and the rotation starts again from here.
+            self.object.truncate(sys, self.header.entry_len())?;
+            self.commit(sys, self.header)?;
             self.directory.rename(sys, AUDIT_LOG_NAME, AUDIT_OLD_NAME)?;
         }
         *self = Self::start_segment(sys, self.directory, self.header.successor())?;
