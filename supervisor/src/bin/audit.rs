@@ -326,7 +326,11 @@ pub extern "C" fn _start() -> ! {
     }
 
     let directory = Directory::new(bootstrap.store_capability, bootstrap.store_directory_id);
-    let (mut store, report) = match AuditStore::open(&mut Kernel, directory) {
+    // #686: a loss is said before the removal is committed, so none is ever durable unsaid.
+    let opened = AuditStore::open_reporting(&mut Kernel, directory, |name, damage, bytes| {
+        report_loss(name, damage, bytes, &mut emit)
+    });
+    let (mut store, report) = match opened {
         Ok(opened) => opened,
         Err(error) => {
             emit_line(
@@ -547,22 +551,41 @@ fn boot_epoch() -> Result<Option<u64>, Error> {
     Ok(clock::wall(&mut Kernel)?.map(|wall| wall.unix_ns().saturating_sub(before)))
 }
 
+/// What a damage is called on the console, and the record it was found at (0 but for `chain`).
+fn damage_words(damage: Damage) -> (&'static str, u64) {
+    match damage {
+        Damage::Header => ("header", 0),
+        Damage::Length => ("length", 0),
+        Damage::Chain(record) => ("chain", record),
+        Damage::Link => ("link", 0),
+    }
+}
+
+/// #686: a damaged segment about to be removed, since `audit.bad` already holds one. Two lines,
+/// each within `AUDIT_LINE_MAX_BYTES` at a segment's largest (`at=2047`, `bytes=1048576`).
+fn report_loss(name: &[u8], damage: Damage, bytes: u64, emit: &mut impl FnMut(&str)) {
+    let name = core::str::from_utf8(name).unwrap_or("segment");
+    let (what, at) = damage_words(damage);
+    emit_line(
+        emit,
+        format_args!("[ADT ] FAIL {name} damaged {what} at={at}; audit.bad held"),
+    );
+    emit_line(
+        emit,
+        format_args!("[ADT ] FAIL LOST EVIDENCE {name} removed bytes={bytes}"),
+    );
+}
+
 fn report_damage(report: &OpenReport, emit: &mut impl FnMut(&str)) {
-    for (name, damage) in [
-        ("audit.old", report.old_damage),
-        ("audit.log", report.log_damage),
+    for (name, damage, lost) in [
+        ("audit.old", report.old_damage, report.old_lost),
+        ("audit.log", report.log_damage, report.log_lost),
     ] {
-        let Some(damage) = damage else { continue };
-        let what = match damage {
-            Damage::Header => "header",
-            Damage::Length => "length",
-            Damage::Chain(_) => "chain",
-            Damage::Link => "link",
+        // A lost segment was reported before its removal (`report_loss`).
+        let (Some(damage), None) = (damage, lost) else {
+            continue;
         };
-        let at = match damage {
-            Damage::Chain(record) => record,
-            _ => 0,
-        };
+        let (what, at) = damage_words(damage);
         emit_line(
             emit,
             format_args!("[ADT ] FAIL {name} damaged {what} at={at}; kept as audit.bad"),

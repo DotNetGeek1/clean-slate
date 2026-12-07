@@ -18,8 +18,9 @@
 //! A segment holds at most [`AUDIT_SEGMENT_MAX_RECORDS`] records (256 KiB). A full segment is
 //! renamed [`AUDIT_OLD_NAME`], replacing the one before it, and a new segment anchored on its
 //! head takes its place, so the store keeps the newest two segments. A segment that does not
-//! verify is renamed [`AUDIT_BAD_NAME`], kept for inspection rather than overwritten, and a new
-//! segment starts in its place.
+//! verify is set aside and a new segment starts in its place; [`AuditStore::open`] has the
+//! rule (#686): the first damaged segment is kept as [`AUDIT_BAD_NAME`] and never replaced, and
+//! a later one is removed and reported as lost evidence.
 
 use clean_slate_capability::{
     AuditEvent, AuditKind, AuditOutcome, ResourceClass, Rights, AUDIT_EVENT_SIZE_BYTES,
@@ -38,7 +39,8 @@ use crate::audit_reader::AUDIT_DRAIN_MAX_RECORDS;
 pub const AUDIT_LOG_NAME: &[u8] = b"audit.log";
 /// The segment before it, once one has filled.
 pub const AUDIT_OLD_NAME: &[u8] = b"audit.old";
-/// The last segment that did not verify.
+/// The first segment that did not verify, kept for inspection. #686: once it holds a segment
+/// it is never replaced or renamed over (a non-empty `audit.bad` from before #686 included).
 pub const AUDIT_BAD_NAME: &[u8] = b"audit.bad";
 
 /// The header and every record are this long.
@@ -264,10 +266,18 @@ pub enum Damage {
 /// What [`AuditStore::open`] found.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OpenReport {
-    /// The previous segment did not verify and was set aside as [`AUDIT_BAD_NAME`].
+    /// The previous segment did not verify: kept as [`AUDIT_BAD_NAME`], or removed when
+    /// `old_lost` says so.
     pub old_damage: Option<Damage>,
-    /// The current segment did not verify and was set aside as [`AUDIT_BAD_NAME`].
+    /// #686: LOST EVIDENCE. The damaged previous segment was removed, since
+    /// [`AUDIT_BAD_NAME`] already held a segment; its committed length in bytes.
+    pub old_lost: Option<u64>,
+    /// The current segment did not verify: kept as [`AUDIT_BAD_NAME`], or removed when
+    /// `log_lost` says so.
     pub log_damage: Option<Damage>,
+    /// #686: LOST EVIDENCE. The damaged current segment was removed, since
+    /// [`AUDIT_BAD_NAME`] already held a segment; its committed length in bytes.
+    pub log_lost: Option<u64>,
     /// Records verified, in both segments.
     pub verified: u64,
     /// A new segment was started: on an empty store, after a rotation a crash interrupted,
@@ -294,10 +304,31 @@ pub struct AuditStore {
 
 impl AuditStore {
     /// Opens the log in `directory`, verifying both segments, and starts a segment if there is
-    /// none. Fails only when storage does.
+    /// none. Fails only when storage does. [`Self::open_reporting`] with no early report.
     pub fn open<S: Syscalls>(
         sys: &mut S,
         directory: Directory,
+    ) -> Result<(Self, OpenReport), Error> {
+        Self::open_reporting(sys, directory, |_, _, _| {})
+    }
+
+    /// [`Self::open`], calling `before_loss(name, damage, bytes)` before a damaged segment is
+    /// removed, so the audit service can say so while the segment still exists.
+    ///
+    /// #686, the set-aside rule (the owner's decision): a segment that does not verify is
+    /// renamed [`AUDIT_BAD_NAME`] when that name is free or empty, and is kept there for good.
+    /// Once `audit.bad` holds a segment nothing is renamed over it, on this open or any later
+    /// one: a segment found damaged then is removed so the service can start, and reported as
+    /// LOST EVIDENCE (`OpenReport::old_lost`, `log_lost`, and `before_loss`). `audit.old` is
+    /// checked first, so when both are damaged and `audit.bad` is free, `audit.old` is kept and
+    /// `audit.log` is lost. Each step is one directory commit, and an `open` a crash interrupted
+    /// finds the same damage again and repeats what is left: a rename that committed leaves
+    /// `audit.bad` occupied, so the next open removes the damaged log and reports it; a removal
+    /// that committed leaves nothing to find, which is why `before_loss` runs before it.
+    pub fn open_reporting<S: Syscalls>(
+        sys: &mut S,
+        directory: Directory,
+        mut before_loss: impl FnMut(&'static [u8], Damage, u64),
     ) -> Result<(Self, OpenReport), Error> {
         let mut report = OpenReport::default();
         let mut previous = None;
@@ -309,7 +340,14 @@ impl AuditStore {
                 }
                 Err(damage) => {
                     report.old_damage = Some(damage);
-                    directory.rename(sys, AUDIT_OLD_NAME, AUDIT_BAD_NAME)?;
+                    report.old_lost = set_aside(
+                        sys,
+                        directory,
+                        &old,
+                        AUDIT_OLD_NAME,
+                        damage,
+                        &mut before_loss,
+                    )?;
                 }
             }
         }
@@ -346,7 +384,14 @@ impl AuditStore {
                 Err(damage) => damage,
             };
             report.log_damage = Some(damage);
-            directory.rename(sys, AUDIT_LOG_NAME, AUDIT_BAD_NAME)?;
+            report.log_lost = set_aside(
+                sys,
+                directory,
+                &log,
+                AUDIT_LOG_NAME,
+                damage,
+                &mut before_loss,
+            )?;
         }
         report.started_segment = true;
         let header = previous.map_or(SegmentHeader::GENESIS, |old| old.successor());
@@ -483,6 +528,27 @@ fn nonempty<S: Syscalls>(
         Ok(_) | Err(Error::Failed(STATUS_ENOENT)) => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+/// #686: sets the damaged segment `name` (in `entry`) aside by [`AuditStore::open_reporting`]'s
+/// rule. Renamed [`AUDIT_BAD_NAME`] when that is free or empty (an empty entry holds no
+/// evidence); otherwise `before_loss` is told, then the segment is removed (one commit) and its
+/// committed length returned as lost.
+fn set_aside<S: Syscalls>(
+    sys: &mut S,
+    directory: Directory,
+    entry: &Entry,
+    name: &'static [u8],
+    damage: Damage,
+    before_loss: &mut impl FnMut(&'static [u8], Damage, u64),
+) -> Result<Option<u64>, Error> {
+    if nonempty(sys, directory, AUDIT_BAD_NAME)?.is_none() {
+        directory.rename(sys, name, AUDIT_BAD_NAME)?;
+        return Ok(None);
+    }
+    before_loss(name, damage, entry.len);
+    directory.unlink(sys, name)?;
+    Ok(Some(entry.len))
 }
 
 /// #665: the header of a segment whose last commit [`AuditStore::commit`] staged its header

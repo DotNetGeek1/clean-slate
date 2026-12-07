@@ -1315,3 +1315,221 @@ fn a_file_name_record_is_never_kept_on_the_chain() {
     rebuilt.apply_kept(&batch, keep, None, 1);
     assert_eq!(name_of(&rebuilt), b"");
 }
+
+/// A store with two verified segments: `audit.old` holding sequences 1..=3 and `audit.log`,
+/// chained from it, holding 4..=6.
+fn two_segments(sys: &mut FakeKernel) {
+    let (mut store, _) = AuditStore::open(sys, DIRECTORY).unwrap();
+    store.begin_boot(sys).unwrap();
+    store
+        .append(sys, &denials(1..=3), |_| true, None, 4)
+        .unwrap();
+    let old = *store.header();
+    DIRECTORY
+        .rename(sys, AUDIT_LOG_NAME, AUDIT_OLD_NAME)
+        .unwrap();
+    let mut store = AuditStore::start_segment(sys, DIRECTORY, old.successor()).unwrap();
+    store
+        .append(sys, &denials(4..=6), |_| true, None, 7)
+        .unwrap();
+}
+
+/// Record 1 of segment `name` changed without recomputing the chain, and committed: the
+/// segment no longer verifies (`Damage::Chain(1)`).
+fn damage(sys: &mut FakeKernel, name: &[u8]) {
+    let entry = DIRECTORY.open(sys, name).unwrap();
+    entry.object.write_at(sys, 2 * 128 + 16, &[5]).unwrap();
+    DIRECTORY.set_len(sys, entry.slot, entry.len).unwrap();
+}
+
+/// Each `before_loss` call: the segment's name, its damage and its length.
+type Losses = Vec<(&'static [u8], Damage, u64)>;
+
+/// `open_reporting`, with every `before_loss` call it made.
+fn open_noting_losses<S: Syscalls>(
+    sys: &mut S,
+) -> (Result<(AuditStore, OpenReport), Error>, Losses) {
+    let mut losses = Vec::new();
+    let opened = AuditStore::open_reporting(sys, DIRECTORY, |name, damage, bytes| {
+        losses.push((name, damage, bytes))
+    });
+    (opened, losses)
+}
+
+/// #686: both segments damaged in one `open`, no `audit.bad` yet: `audit.old` is kept as
+/// `audit.bad`, byte for byte, and `audit.log` is removed and reported as lost evidence, in
+/// the report and before its removal.
+#[test]
+fn both_segments_damaged_in_one_open_keep_the_old_and_report_the_log_lost() {
+    let mut sys = store_kernel();
+    two_segments(&mut sys);
+    damage(&mut sys, AUDIT_OLD_NAME);
+    damage(&mut sys, AUDIT_LOG_NAME);
+    let old = committed(&mut sys, AUDIT_OLD_NAME);
+    let log_len = DIRECTORY.open(&mut sys, AUDIT_LOG_NAME).unwrap().len;
+
+    let (opened, losses) = open_noting_losses(&mut sys);
+    let (store, report) = opened.unwrap();
+    assert_eq!(report.old_damage, Some(Damage::Chain(1)));
+    assert_eq!(report.old_lost, None, "audit.old is kept");
+    assert_eq!(report.log_damage, Some(Damage::Chain(1)));
+    assert_eq!(report.log_lost, Some(log_len));
+    assert_eq!(losses, [(AUDIT_LOG_NAME, Damage::Chain(1), log_len)]);
+    assert_eq!(committed(&mut sys, AUDIT_BAD_NAME), old);
+    assert!(DIRECTORY.open(&mut sys, AUDIT_OLD_NAME).is_err());
+    assert!(report.started_segment);
+    assert_eq!(*store.header(), SegmentHeader::GENESIS);
+    assert_eq!(header_of(&committed(&mut sys, AUDIT_LOG_NAME)).records, 0);
+}
+
+/// #686: damage found on two consecutive opens. The first damaged segment stays `audit.bad`,
+/// byte for byte; the second is removed and reported lost, and the store goes on.
+#[test]
+fn damage_on_two_opens_keeps_the_first_set_aside_segment() {
+    let mut sys = store_kernel();
+    let (mut store, _) = AuditStore::open(&mut sys, DIRECTORY).unwrap();
+    store.begin_boot(&mut sys).unwrap();
+    store
+        .append(&mut sys, &denials(1..=3), |_| true, None, 4)
+        .unwrap();
+    damage(&mut sys, AUDIT_LOG_NAME);
+    let first = committed(&mut sys, AUDIT_LOG_NAME);
+
+    let (opened, losses) = open_noting_losses(&mut sys);
+    let (mut store, report) = opened.unwrap();
+    assert_eq!(report.log_damage, Some(Damage::Chain(1)));
+    assert_eq!(report.log_lost, None, "kept as audit.bad");
+    assert!(losses.is_empty());
+    assert_eq!(committed(&mut sys, AUDIT_BAD_NAME), first);
+
+    store.begin_boot(&mut sys).unwrap();
+    store
+        .append(&mut sys, &denials(1..=4), |_| true, None, 5)
+        .unwrap();
+    damage(&mut sys, AUDIT_LOG_NAME);
+    let second_len = DIRECTORY.open(&mut sys, AUDIT_LOG_NAME).unwrap().len;
+    let (opened, losses) = open_noting_losses(&mut sys);
+    let (store, report) = opened.unwrap();
+    assert_eq!(report.log_damage, Some(Damage::Chain(1)));
+    assert_eq!(report.log_lost, Some(second_len));
+    assert_eq!(losses, [(AUDIT_LOG_NAME, Damage::Chain(1), second_len)]);
+    assert_eq!(committed(&mut sys, AUDIT_BAD_NAME), first, "never replaced");
+    assert_eq!(*store.header(), SegmentHeader::GENESIS);
+
+    // A clean open after it reports nothing, and audit.bad is still the first.
+    let (opened, losses) = open_noting_losses(&mut sys);
+    let (_, report) = opened.unwrap();
+    assert_eq!(report, OpenReport::default());
+    assert!(losses.is_empty());
+    assert_eq!(committed(&mut sys, AUDIT_BAD_NAME), first);
+}
+
+/// #686: an `audit.bad` from before #686, whatever it holds, is occupied: it survives a later
+/// damaged `audit.old` and `audit.log`, both reported lost. An empty one holds no evidence and
+/// takes the damaged segment.
+#[test]
+fn an_audit_bad_from_before_is_kept_and_an_empty_one_is_taken() {
+    let mut sys = store_kernel();
+    two_segments(&mut sys);
+    let legacy = DIRECTORY.create(&mut sys, AUDIT_BAD_NAME).unwrap();
+    legacy
+        .object
+        .write_at(&mut sys, 0, b"set aside before #686")
+        .unwrap();
+    DIRECTORY.set_len(&mut sys, legacy.slot, 21).unwrap();
+    damage(&mut sys, AUDIT_OLD_NAME);
+    damage(&mut sys, AUDIT_LOG_NAME);
+    let old_len = DIRECTORY.open(&mut sys, AUDIT_OLD_NAME).unwrap().len;
+    let log_len = DIRECTORY.open(&mut sys, AUDIT_LOG_NAME).unwrap().len;
+
+    let (opened, losses) = open_noting_losses(&mut sys);
+    let (_, report) = opened.unwrap();
+    assert_eq!(
+        (report.old_lost, report.log_lost),
+        (Some(old_len), Some(log_len))
+    );
+    assert_eq!(
+        losses,
+        [
+            (AUDIT_OLD_NAME, Damage::Chain(1), old_len),
+            (AUDIT_LOG_NAME, Damage::Chain(1), log_len)
+        ]
+    );
+    assert_eq!(
+        committed(&mut sys, AUDIT_BAD_NAME),
+        b"set aside before #686"
+    );
+    assert!(DIRECTORY.open(&mut sys, AUDIT_OLD_NAME).is_err());
+
+    // An empty `audit.bad` is no evidence: the damaged segment takes the name.
+    let mut sys = store_kernel();
+    let (mut store, _) = AuditStore::open(&mut sys, DIRECTORY).unwrap();
+    store.begin_boot(&mut sys).unwrap();
+    store
+        .append(&mut sys, &denials(1..=3), |_| true, None, 4)
+        .unwrap();
+    DIRECTORY.create(&mut sys, AUDIT_BAD_NAME).unwrap();
+    damage(&mut sys, AUDIT_LOG_NAME);
+    let log = committed(&mut sys, AUDIT_LOG_NAME);
+    let (opened, losses) = open_noting_losses(&mut sys);
+    let (_, report) = opened.unwrap();
+    assert_eq!(report.log_lost, None);
+    assert!(losses.is_empty());
+    assert_eq!(committed(&mut sys, AUDIT_BAD_NAME), log);
+}
+
+/// #686: an `open` with both segments damaged, crashed (the storage service restarted, staged
+/// changes forgotten) before each of its requests in turn, then opened again. Whatever the
+/// point: `audit.bad` ends as the old segment byte for byte, the store starts, and the log's
+/// loss is said by the crashed open (before its removal was committed) or by the next one;
+/// never by neither.
+#[test]
+fn a_crash_at_any_step_of_setting_aside_keeps_the_old_and_says_the_loss() {
+    let mut said_first = 0;
+    let mut said_next = 0;
+    for crash_at in 1.. {
+        let mut sys = store_kernel();
+        two_segments(&mut sys);
+        damage(&mut sys, AUDIT_OLD_NAME);
+        damage(&mut sys, AUDIT_LOG_NAME);
+        let old = committed(&mut sys, AUDIT_OLD_NAME);
+        let mut refusing = RefuseSubmit {
+            sys: &mut sys,
+            refused: crash_at,
+            submits: 0,
+        };
+        let (opened, first) = open_noting_losses(&mut refusing);
+        if refusing.submits < crash_at {
+            assert!(opened.is_ok());
+            assert!(crash_at > 5, "setting aside takes several requests");
+            break;
+        }
+        assert!(opened.is_err(), "request {crash_at}");
+        sys.restart_storage();
+
+        let (opened, next) = open_noting_losses(&mut sys);
+        let (store, report) = opened.unwrap();
+        assert_eq!(
+            committed(&mut sys, AUDIT_BAD_NAME),
+            old,
+            "request {crash_at}"
+        );
+        assert!(DIRECTORY.open(&mut sys, AUDIT_OLD_NAME).is_err());
+        assert_eq!(
+            *store.header(),
+            SegmentHeader::GENESIS,
+            "request {crash_at}"
+        );
+        assert_eq!(report.old_lost, None);
+        // The log is said lost exactly when the next open still found it.
+        assert_eq!(report.log_lost.is_some(), !next.is_empty());
+        match (first.is_empty(), next.is_empty()) {
+            (false, true) => said_first += 1,
+            (_, false) => said_next += 1,
+            (true, true) => panic!("request {crash_at}: the log's loss was never said"),
+        }
+    }
+    // Both windows occur: a crash after the removal committed (said only by the crashed open,
+    // before it committed), and one before (said again by the next).
+    assert!(said_first > 0 && said_next > 0, "{said_first} {said_next}");
+}
