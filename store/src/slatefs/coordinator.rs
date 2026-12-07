@@ -809,6 +809,9 @@ pub struct Coordinator<D, N> {
     /// Set when cleanup or a session end found the orphan state inconsistent (#545): the
     /// coordinator then fails closed for mutations.
     cleanup_error: Option<ObjectError>,
+    /// Answers of the operations a fail-closed coordinator refused, returned by the next
+    /// `run` or `run_once`.
+    stranded: Vec<Completion>,
 }
 
 impl<D, N> fmt::Debug for Coordinator<D, N> {
@@ -967,6 +970,7 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
             orphans_waiting,
             queued_payload: 0,
             cleanup_error: None,
+            stranded: Vec::new(),
         })
     }
 
@@ -1035,11 +1039,18 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         Ok(())
     }
 
-    /// Why cleanup stopped, if it found the orphan state inconsistent (#545): an orphan record
-    /// that does not match the namespace, a hidden object without its fence, or one the engine
-    /// cannot read. The coordinator then refuses every mutation ([`ObjectError::Corrupt`],
-    /// failing closed: the security state cannot be established) while reads and inquiries
-    /// still answer; the storage service reports it and needs administrative recovery.
+    /// Why the coordinator failed closed, if it found the orphan state inconsistent (#545): an
+    /// orphan record that does not decode or disagrees with the namespace, a hidden object
+    /// without its fence, an extent left below a cleanup cursor. A device error never sets it
+    /// (it is retried on the next idle call, or poisons the writer once writes started).
+    ///
+    /// Once set: every operation queued or begun was answered `Refused(Corrupt)` (returned by
+    /// the next `run` or `run_once`; nothing of them was written); every later mutation,
+    /// admission and housekeeping call is [`ObjectError::Corrupt`]; reads and inquiries still
+    /// answer. Nothing of the failed batch was written. No repair tool exists yet: an
+    /// administrator can inspect the volume (`RecoveryInspection`, `check_orphan_records`,
+    /// `check_namespace`), and a restart or a new boot detects the same record again and stops
+    /// again. A repair path under administrative authority is a requirement on #550 and #553.
     pub const fn cleanup_error(&self) -> Option<ObjectError> {
         self.cleanup_error
     }
@@ -1122,47 +1133,84 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         Ok(())
     }
 
-    /// The durable abandonment of `session`'s temporaries (see `end_session`).
+    /// The durable abandonment of `session`'s temporaries (see `end_session`): commits of
+    /// [`ORPHAN_BATCH`] temporaries each until none is left, however many there are (a count
+    /// above the current cap is work, never corruption). A refusal (the device, the budget)
+    /// leaves the session as it was, with those already fenced staying fenced; an
+    /// inconsistent orphan state fails the coordinator closed.
     fn abandon_temporaries(&mut self, session: &SessionId) -> Result<(), ObjectError> {
-        let names: &dyn NameCheck = &self.names;
-        let limit = self.options.max_temporaries;
-        let mut failure = None;
-        let mut abandoned = 0;
-        let committed = self.volume.commit(|tx: &mut Transaction<'_, _>| {
-            let found = ObjectWriter::new(tx.parts(), names).and_then(|mut writer| {
+        loop {
+            let names: &dyn NameCheck = &self.names;
+            let limit = self.options.max_temporaries;
+            let mut failure = None;
+            let mut inconsistent = false;
+            let mut outcome = (0, false);
+            let committed = self.volume.commit(|tx: &mut Transaction<'_, _>| {
+                let mut writer = match ObjectWriter::new(tx.parts(), names) {
+                    Ok(writer) => writer,
+                    Err(error) => {
+                        failure = Some(error);
+                        return Err(SlateError::Unsupported);
+                    }
+                };
                 writer.set_temporary_limit(limit);
-                writer.abandon_session(session)
+                match writer.abandon_session(session) {
+                    Ok(found) => {
+                        outcome = found;
+                        Ok(())
+                    }
+                    Err(error) => {
+                        inconsistent = writer.is_inconsistent();
+                        failure = Some(error);
+                        Err(SlateError::Unsupported)
+                    }
+                }
             });
-            match found {
-                Ok(count) => {
-                    abandoned = count;
-                    Ok(())
+            match committed {
+                Ok(_) => {
+                    let (abandoned, more) = outcome;
+                    if abandoned > 0 {
+                        self.orphans_waiting = true;
+                    }
+                    if !more {
+                        return Ok(());
+                    }
                 }
-                Err(error) => {
-                    failure = Some(error);
-                    Err(SlateError::Unsupported)
+                Err(_) if self.volume.is_poisoned() => {
+                    self.poisoned = true;
+                    return Err(ObjectError::UnknownOutcome);
                 }
+                Err(_) if inconsistent => {
+                    let error = failure.unwrap_or(ObjectError::Corrupt);
+                    self.fail_closed(error);
+                    return Err(error);
+                }
+                Err(error) => return Err(failure.unwrap_or_else(|| error.into())),
             }
-        });
-        match committed {
-            Ok(_) => {
-                if abandoned > 0 {
-                    self.orphans_waiting = true;
-                }
-                Ok(())
-            }
-            Err(_) if self.volume.is_poisoned() => {
-                self.poisoned = true;
-                Err(ObjectError::UnknownOutcome)
-            }
-            Err(error) => match failure {
-                Some(found @ (ObjectError::Corrupt | ObjectError::Unsupported)) => {
-                    self.cleanup_error = Some(found);
-                    Err(found)
-                }
-                Some(other) => Err(other),
-                None => Err(error.into()),
-            },
+        }
+    }
+
+    /// Fails the coordinator closed on an inconsistent orphan state (#545): keeps the error,
+    /// and answers every queued and begun operation `Refused(Corrupt)` (nothing of them was
+    /// written), releasing what they held; the answers come from the next `run` or
+    /// `run_once`. Every later mutation is refused.
+    fn fail_closed(&mut self, error: ObjectError) {
+        self.cleanup_error = Some(error);
+        let queued: Vec<Pending> = self.queue.drain(..).collect();
+        for member in &queued {
+            self.finish(member);
+            self.stranded.push(completion(
+                member,
+                Disposition::Refused(ObjectError::Corrupt),
+            ));
+        }
+        let begun: Vec<Pending> = core::mem::take(&mut self.building).into_values().collect();
+        for member in &begun {
+            self.clear_outstanding(&member.session);
+            self.stranded.push(completion(
+                member,
+                Disposition::Refused(ObjectError::Corrupt),
+            ));
         }
     }
 
@@ -1225,16 +1273,12 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
             return Err(ObjectError::TooLarge);
         }
         // Payload is bounded where it is accepted (#545): a write and the whole operation at
-        // most 64 KiB (section 7), and all pending and queued operations together at most
-        // `max_queued_payload`.
+        // most 64 KiB (section 7). With one outstanding operation per session that bounds what
+        // a session holds staged; the coordinator-wide bound is reserved at `commit`.
         let bytes = mutation.payload();
         if bytes > MAX_IO_BYTES || pending.payload() + bytes > MAX_IO_BYTES {
             return Err(ObjectError::TooLarge);
         }
-        if self.queued_payload + bytes > self.options.max_queued_payload {
-            return Err(ObjectError::NoSpace);
-        }
-        self.queued_payload += bytes;
         pending.mutations.push(mutation);
         Ok(())
     }
@@ -1242,7 +1286,8 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
     /// The engine API's `commit(operation_id)`: validates the operation and queues it for the
     /// next group commit. Its completion comes from [`Coordinator::run_once`] once its
     /// generation is durable. An operation refused here (no mutations, a name of the wrong
-    /// length) is dropped, its sequence unused.
+    /// length, or write payload past `max_queued_payload` with what is queued already,
+    /// [`ObjectError::NoSpace`]) is dropped, its sequence unused.
     pub fn commit(&mut self, operation: OperationId) -> Result<(), ObjectError> {
         self.check_live()?;
         let pending = self
@@ -1255,8 +1300,16 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
             pending.mutations.iter().try_for_each(Mutation::check)
         };
         if let Err(error) = valid {
-            self.finish(&pending);
+            self.clear_outstanding(&pending.session);
             return Err(error);
+        }
+        let bytes = pending.payload();
+        match self.queued_payload.checked_add(bytes) {
+            Some(held) if held <= self.options.max_queued_payload => self.queued_payload = held,
+            _ => {
+                self.clear_outstanding(&pending.session);
+                return Err(ObjectError::NoSpace);
+            }
         }
         self.queue.push_back(pending);
         Ok(())
@@ -1268,15 +1321,18 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
             .building
             .remove(&operation)
             .ok_or(ObjectError::InvalidName)?;
-        self.finish(&pending);
+        self.clear_outstanding(&pending.session);
         Ok(())
     }
 
-    /// An operation leaves the coordinator (answered, refused or dropped): its session may
-    /// begin another, and its payload is released.
+    /// A queued operation leaves the coordinator (answered durably, refused or unknown): its
+    /// session may begin another, and the payload `commit` reserved for it is released. The
+    /// accounting is exact: a release of more than is held is a bug, caught in debug builds.
     fn finish(&mut self, member: &Pending) {
         self.clear_outstanding(&member.session);
-        self.queued_payload = self.queued_payload.saturating_sub(member.payload());
+        let held = self.queued_payload.checked_sub(member.payload());
+        debug_assert!(held.is_some(), "payload released twice");
+        self.queued_payload = held.unwrap_or(0);
     }
 
     fn clear_outstanding(&mut self, session: &SessionId) {
@@ -1367,6 +1423,9 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
     /// later failure ends the run with what it collected, and shows in
     /// [`Coordinator::is_poisoned`].
     pub fn run(&mut self) -> Result<Vec<Completion>, ObjectError> {
+        if !self.stranded.is_empty() {
+            return Ok(core::mem::take(&mut self.stranded));
+        }
         if self.queue.is_empty() {
             if self.housekeeping_pending() {
                 self.run_once()?;
@@ -1404,6 +1463,10 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
     /// fail; a batch the volume refuses before writing is retried smaller, then left for
     /// later.
     pub fn run_once(&mut self) -> Result<Vec<Completion>, ObjectError> {
+        // The answers of operations a fail-closed coordinator refused come first.
+        if !self.stranded.is_empty() {
+            return Ok(core::mem::take(&mut self.stranded));
+        }
         self.check_live()?;
         if self.queue.is_empty() {
             if !self.retire_batch()? && self.orphans_waiting {
@@ -1534,17 +1597,23 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         for (orphans, pages) in [(ORPHAN_BATCH, MAX_PAYLOAD_PAGES), (4, 16), (1, 1)] {
             let mut batch = None;
             let mut failure = None;
+            let mut inconsistent = false;
             let committed = self.volume.commit(|tx: &mut Transaction<'_, _>| {
-                let done = ObjectWriter::new(tx.parts(), names).and_then(|mut writer| {
-                    writer.set_temporary_limit(limit);
-                    writer.reclaim_orphans(boot_epoch, orphans, pages)
-                });
-                match done {
+                let mut writer = match ObjectWriter::new(tx.parts(), names) {
+                    Ok(writer) => writer,
+                    Err(error) => {
+                        failure = Some(error);
+                        return Err(SlateError::Unsupported);
+                    }
+                };
+                writer.set_temporary_limit(limit);
+                match writer.reclaim_orphans(boot_epoch, orphans, pages) {
                     Ok(done) => {
                         batch = Some(done);
                         Ok(())
                     }
                     Err(error) => {
+                        inconsistent = writer.is_inconsistent();
                         failure = Some(error);
                         Err(SlateError::Unsupported)
                     }
@@ -1563,17 +1632,17 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
                     self.poisoned = true;
                     return;
                 }
-                // The transaction's budget (the planner, or an engine `NoSpace`/`TooLarge`):
-                // retry smaller, then wait.
-                Err(_)
-                    if matches!(
-                        failure,
-                        None | Some(ObjectError::NoSpace | ObjectError::TooLarge)
-                    ) => {}
-                Err(_) => {
-                    self.cleanup_error = failure;
+                // Only a genuine inconsistency of the orphan state (a record that disagrees
+                // with the namespace or its fence, one that does not decode, an extent left
+                // below a cursor) stops the coordinator.
+                Err(_) if inconsistent => {
+                    self.fail_closed(failure.unwrap_or(ObjectError::Corrupt));
                     return;
                 }
+                // Anything else was refused before writing: the budget (retried smaller) or the
+                // device, as for any commit whose read failed before its writes; the next idle
+                // call tries again.
+                Err(_) => {}
             }
         }
     }

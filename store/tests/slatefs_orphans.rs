@@ -1626,7 +1626,7 @@ fn a_small_removal_schedules_no_cleanup() {
 }
 
 #[test]
-fn write_payload_is_bounded_where_it_is_staged_and_released_on_every_exit() {
+fn write_payload_is_bounded_per_operation_at_stage_and_overall_at_commit() {
     let options = CoordinatorOptions {
         max_queued_payload: MAX_IO_BYTES,
         ..CoordinatorOptions::default()
@@ -1651,7 +1651,9 @@ fn write_payload_is_bounded_where_it_is_staged_and_released_on_every_exit() {
         Begun::Operation(operation) => operation,
         other => panic!("{other:?}"),
     };
-    // One write past 64 KiB, and an operation's writes past 64 KiB together: TooLarge.
+    // One write past 64 KiB, and an operation's writes past 64 KiB together: TooLarge at
+    // stage. Staged bytes are not reserved: a session that never commits holds nothing of
+    // the coordinator's bound (and at most 64 KiB of its own).
     let op = begin(&mut coord, writer, 3);
     assert_eq!(
         coord.stage(op, write(MAX_IO_BYTES + 1)),
@@ -1662,18 +1664,19 @@ fn write_payload_is_bounded_where_it_is_staged_and_released_on_every_exit() {
         coord.stage(op, write(40 * 1024)),
         Err(ObjectError::TooLarge)
     );
-    assert_eq!(coord.queued_payload(), 40 * 1024);
-    // The coordinator-wide bound: another session's write past it is NoSpace.
+    assert_eq!(coord.queued_payload(), 0);
+    // The coordinator-wide bound is reserved at commit: the second operation past it is
+    // NoSpace there, dropped with its sequence unused.
     let op2 = begin(&mut coord, other, 1);
-    assert_eq!(
-        coord.stage(op2, write(30 * 1024)),
-        Err(ObjectError::NoSpace)
-    );
-    coord.stage(op2, write(24 * 1024)).unwrap();
-    assert_eq!(coord.queued_payload(), MAX_IO_BYTES);
-    // Released when dropped, when refused at commit, and when answered.
-    coord.abandon(op2).unwrap();
+    coord.stage(op2, write(30 * 1024)).unwrap();
+    coord.commit(op).unwrap();
     assert_eq!(coord.queued_payload(), 40 * 1024);
+    assert_eq!(coord.commit(op2), Err(ObjectError::NoSpace));
+    assert_eq!(coord.queued_payload(), 40 * 1024);
+    // Dropped or refused before commit: nothing was reserved, nothing released.
+    let op2 = begin(&mut coord, other, 1);
+    coord.stage(op2, write(8)).unwrap();
+    coord.abandon(op2).unwrap();
     let op2 = begin(&mut coord, other, 1);
     coord.stage(op2, write(8)).unwrap();
     coord
@@ -1690,7 +1693,7 @@ fn write_payload_is_bounded_where_it_is_staged_and_released_on_every_exit() {
         .unwrap();
     assert_eq!(coord.commit(op2), Err(ObjectError::InvalidName));
     assert_eq!(coord.queued_payload(), 40 * 1024);
-    coord.commit(op).unwrap();
+    // Answered: released.
     let done = coord.run().unwrap();
     assert_eq!(status(&done[0]), STATUS_OK);
     assert_eq!(coord.queued_payload(), 0);
@@ -2062,4 +2065,394 @@ fn a_crash_during_a_session_end_leaves_the_temporary_live_or_fenced_never_betwee
         started.elapsed()
     );
     assert!(live > 0 && fenced > 0);
+}
+
+// ---------------------------------------------------------------------------------------
+// Second review: N1 (readers know the features), N2 (session ends of any size, no stranded
+// requests), N3 (device errors during cleanup are not corruption).
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn n1_no_public_reader_of_a_bit_2_volume_reaches_a_temporary() {
+    // `ObjectReader::new` is crate-private now: every public reader takes the feature words
+    // from the volume. Each is tried, with no session and with another session.
+    let (mut coord, temp) = coordinator_with_temporary(coordinator_device());
+    let epoch = coord.boot_epoch();
+    let stranger = SessionId::new(epoch, 3);
+    coord.admit(stranger).unwrap();
+    let probe = |r: &mut ObjectReader<'_>| -> Vec<Option<ObjectError>> {
+        let mut buffer = [0u8; 5];
+        vec![
+            r.read_at(&scope(), temp.id, temp.epoch, 0, &mut buffer)
+                .err(),
+            r.inspect(&scope(), temp.id).err(),
+            r.open(&scope(), temp.id, temp.epoch).err(),
+            r.within(&scope(), temp.id).err(),
+        ]
+    };
+    let refused = vec![Some(ObjectError::NotFound); 4];
+    assert_eq!(
+        coord.read(|r| Ok(probe(r))).unwrap(),
+        refused,
+        "Coordinator::read"
+    );
+    assert_eq!(
+        coord.read_as(stranger, |r| Ok(probe(r))).unwrap(),
+        refused,
+        "read_as"
+    );
+    let (mut volume, _) = coord.into_parts();
+    assert_eq!(
+        read_objects(&mut volume, &Nfc, |r| Ok(probe(r))).unwrap(),
+        refused,
+        "read_objects"
+    );
+    assert_eq!(
+        read_objects(&mut volume, &Nfc, |r| {
+            r.set_session(Some(stranger));
+            Ok(probe(r))
+        })
+        .unwrap(),
+        refused,
+        "read_objects as another session"
+    );
+    let from_writer = commit_objects(&mut volume, &Nfc, |w| Ok(probe(&mut w.reader())))
+        .unwrap()
+        .0;
+    assert_eq!(from_writer, refused, "ObjectWriter::reader");
+}
+
+#[test]
+fn n6_only_abandonment_writes_a_tombstone_with_no_placeable_parent() {
+    let mut fs = Fs::new(INCOMPAT_ORPHAN_RECORDS);
+    let root = fs.read(|r| r.inspect(&scope(), A)).unwrap();
+    let generation = fs.volume.generation();
+    // Fencing an object with parent 0 (a dataset's root folder) is refused before writing.
+    assert_eq!(
+        fs.commit(|w| w.fence_for_test(&root)).err(),
+        Some(ObjectError::Corrupt)
+    );
+    assert_eq!(fs.volume.generation(), generation);
+    // An ordinary file is fenced with its real folder, and stays placeable (`Stale`).
+    let file = fs.file("f");
+    fs.commit(|w| w.fence_for_test(&file)).unwrap();
+    assert_eq!(
+        fs.read(|r| r.open(&scope(), file.id, file.epoch)).err(),
+        Some(ObjectError::Stale)
+    );
+}
+
+#[test]
+fn n2_a_session_with_more_temporaries_than_the_cap_ends_and_strands_no_one() {
+    let wide = CoordinatorOptions {
+        max_temporaries: 64,
+        ..CoordinatorOptions::default()
+    };
+    let (mut coord, _) = coordinator_with_temporary_options(coordinator_device(), wide);
+    let epoch = coord.boot_epoch();
+    let writer = SessionId::new(epoch, 2);
+    let create = Mutation::CreateTemporary {
+        scope: scope(),
+        folder: A,
+    };
+    for sequence in 3..5 {
+        let Begun::Operation(op) = coord.begin(writer, sequence).unwrap() else {
+            panic!("duplicate");
+        };
+        for _ in 0..8 {
+            coord.stage(op, create.clone()).unwrap();
+        }
+        coord.commit(op).unwrap();
+        assert_eq!(status(&coord.run().unwrap()[0]), STATUS_OK);
+    }
+    // 17 temporaries; a same-boot restart lowers the cap to 16.
+    let (volume, names) = coord.into_parts();
+    let volume = Volume::mount(volume.into_device(), MountOptions::default()).unwrap();
+    let mut coord =
+        Coordinator::resume(volume, names, CoordinatorOptions::default(), epoch).unwrap();
+    coord.admit(writer).unwrap();
+    let other = SessionId::new(epoch, 3);
+    coord.admit(other).unwrap();
+    let Begun::Operation(op) = coord.begin(other, 1).unwrap() else {
+        panic!("duplicate");
+    };
+    coord
+        .stage(
+            op,
+            Mutation::Create {
+                scope: scope(),
+                folder: A,
+                name: b"other".to_vec(),
+                kind: ObjectKind::File,
+                expected_revision: None,
+            },
+        )
+        .unwrap();
+    coord.commit(op).unwrap();
+    // A count above the cap is work, not corruption.
+    coord.end_session(writer).unwrap();
+    assert_eq!(coord.cleanup_error(), None);
+    let found = check_orphan_records(coord.volume_mut()).unwrap();
+    assert_eq!(found.len(), 17);
+    assert!(found.iter().all(|o| o.kind == OrphanKind::Unlinked));
+    assert_eq!(status(&coord.run().unwrap()[0]), STATUS_OK);
+    drain(&mut coord);
+    assert_eq!(orphan_count(&mut coord), 0);
+}
+
+#[test]
+fn n2_when_the_coordinator_fails_closed_every_queued_and_begun_request_is_answered() {
+    let device = coordinator_device();
+    let (mut coord, _) = coordinator_with_temporary(device);
+    let epoch = coord.boot_epoch();
+    // A kind 1 record planted on a live, named file: cleanup will meet it.
+    let admin = SessionId::new(epoch, 1);
+    let named = ok_object(&request(
+        &mut coord,
+        admin,
+        2,
+        Mutation::Create {
+            scope: scope(),
+            folder: A,
+            name: b"named".to_vec(),
+            kind: ObjectKind::File,
+            expected_revision: None,
+        },
+    ));
+    let orphan = Orphan {
+        dataset: A,
+        object: named.id,
+        epoch: named.epoch,
+        kind: OrphanKind::Unlinked,
+        session: SessionId::from_bytes([0; 16]),
+        cursor: 0,
+    };
+    coord
+        .volume_mut()
+        .commit(|tx| {
+            let parts = tx.parts();
+            parts
+                .security
+                .insert(
+                    parts.store,
+                    parts.space,
+                    parts.generation,
+                    &orphan.key(),
+                    &orphan.encode(),
+                )
+                .map(|_| ())
+        })
+        .unwrap();
+    // A session ending with a queued request of another session and a begun one: the end's
+    // abandonment is fine, then an idle call meets the planted record.
+    let (volume, names) = coord.into_parts();
+    let volume = Volume::mount(volume.into_device(), MountOptions::default()).unwrap();
+    let mut coord = Coordinator::start_boot(volume, names, CoordinatorOptions::default()).unwrap();
+    let epoch = coord.boot_epoch();
+    let queued = SessionId::new(epoch, 10);
+    let begun = SessionId::new(epoch, 11);
+    coord.admit(queued).unwrap();
+    coord.admit(begun).unwrap();
+    let Begun::Operation(op_q) = coord.begin(queued, 1).unwrap() else {
+        panic!()
+    };
+    coord
+        .stage(
+            op_q,
+            Mutation::Write {
+                scope: scope(),
+                file: named.id,
+                epoch: named.epoch,
+                offset: 0,
+                data: vec![1; 100],
+                expected_revision: None,
+            },
+        )
+        .unwrap();
+    coord.commit(op_q).unwrap();
+    let Begun::Operation(op_b) = coord.begin(begun, 1).unwrap() else {
+        panic!()
+    };
+    coord
+        .stage(
+            op_b,
+            Mutation::Write {
+                scope: scope(),
+                file: named.id,
+                epoch: named.epoch,
+                offset: 0,
+                data: vec![2; 50],
+                expected_revision: None,
+            },
+        )
+        .unwrap();
+    // Run the queued request first, then go idle and fail closed.
+    assert_eq!(status(&coord.run().unwrap()[0]), STATUS_OK);
+    let Begun::Operation(op_q2) = coord.begin(queued, 2).unwrap() else {
+        panic!()
+    };
+    coord
+        .stage(
+            op_q2,
+            Mutation::Truncate {
+                scope: scope(),
+                file: named.id,
+                epoch: named.epoch,
+                length: 0,
+                expected_revision: None,
+            },
+        )
+        .unwrap();
+    // Not committed yet: cleanup runs on an idle call (an empty queue).
+    coord.run_once().unwrap();
+    assert_eq!(coord.cleanup_error(), Some(ObjectError::Corrupt));
+    // Every begun operation has a definite answer, and nothing is held.
+    let answered = coord.run_once().unwrap();
+    let mut operations: Vec<_> = answered.iter().map(|c| c.operation).collect();
+    operations.sort();
+    let mut expected = vec![op_b, op_q2];
+    expected.sort();
+    assert_eq!(operations, expected);
+    for completion in &answered {
+        assert_eq!(
+            completion.disposition,
+            Disposition::Refused(ObjectError::Corrupt)
+        );
+    }
+    assert_eq!(coord.queued_payload(), 0);
+    assert_eq!(coord.run_once(), Err(ObjectError::Corrupt));
+}
+
+/// A device whose read number `fail_at` (counted from when it is set) fails once.
+struct FlakyReads {
+    inner: FaultDevice,
+    reads: std::rc::Rc<std::cell::Cell<u64>>,
+    fail_at: std::rc::Rc<std::cell::Cell<Option<u64>>>,
+}
+
+impl BlockDevice for FlakyReads {
+    fn geometry(&self) -> clean_slate_block::BlockGeometry {
+        self.inner.geometry()
+    }
+
+    fn read_blocks(
+        &mut self,
+        lba: u64,
+        blocks: u32,
+        buffer: &mut [u8],
+    ) -> Result<(), clean_slate_block::BlockIoError> {
+        let read = self.reads.get();
+        self.reads.set(read + 1);
+        if self.fail_at.get() == Some(read) {
+            self.fail_at.set(None);
+            return Err(clean_slate_block::BlockIoError::Transport(
+                clean_slate_block::BlockTransportError::DeviceFault,
+            ));
+        }
+        self.inner.read_blocks(lba, blocks, buffer)
+    }
+
+    fn write_blocks(
+        &mut self,
+        lba: u64,
+        blocks: u32,
+        buffer: &[u8],
+    ) -> Result<(), clean_slate_block::BlockIoError> {
+        self.inner.write_blocks(lba, blocks, buffer)
+    }
+
+    fn flush(&mut self) -> Result<(), clean_slate_block::BlockIoError> {
+        self.inner.flush()
+    }
+}
+
+/// Boot 2 of a volume holding a temporary of boot 1 (cleanup work), on a device without a
+/// cache whose `fail_at`-th read after `start_boot` fails once (`None`: never). Runs one idle
+/// call and returns the coordinator, the temporary, the reads that call made and whether
+/// the failure fired.
+fn flaky_cleanup(fail_at: Option<u64>) -> (Coordinator<FlakyReads, Nfc>, ResultObject, u64, bool) {
+    let (coord, temp) = coordinator_with_temporary(coordinator_device());
+    let (volume, _) = coord.into_parts();
+    let reads = std::rc::Rc::new(std::cell::Cell::new(0));
+    let fail = std::rc::Rc::new(std::cell::Cell::new(None));
+    let flaky = FlakyReads {
+        inner: volume.into_device(),
+        reads: reads.clone(),
+        fail_at: fail.clone(),
+    };
+    let volume = Volume::mount_with_cache(flaky, MountOptions::default(), 0).unwrap();
+    let mut coord = Coordinator::start_boot(volume, Nfc, CoordinatorOptions::default()).unwrap();
+    assert!(coord.orphans_waiting());
+    let before = reads.get();
+    fail.set(fail_at.map(|at| before + at));
+    assert_eq!(coord.run_once(), Ok(Vec::new()));
+    let fired = fail_at.is_some() && fail.get().is_none();
+    fail.set(None);
+    (coord, temp, reads.get() - before, fired)
+}
+
+#[test]
+fn n3_a_read_error_during_cleanup_is_retried_not_taken_for_corruption() {
+    let (_, _, reads, _) = flaky_cleanup(None);
+    assert!(reads > 0);
+    let (mut retried, mut poisoned) = (0, 0);
+    for at in 0..reads {
+        let (mut coord, temp, _, fired) = flaky_cleanup(Some(at));
+        assert!(fired, "read {at}");
+        assert_eq!(
+            coord.cleanup_error(),
+            None,
+            "read {at}: a device error is not corruption"
+        );
+        if coord.is_poisoned() {
+            // After the writes started, exactly as a client commit hitting it.
+            poisoned += 1;
+            continue;
+        }
+        retried += 1;
+        // A later idle call completes the cleanup; nothing was half-applied.
+        while coord.housekeeping_pending() {
+            coord.run_once().unwrap();
+        }
+        assert_eq!(
+            check_orphan_records(coord.volume_mut()).unwrap().len(),
+            0,
+            "read {at}"
+        );
+        assert_eq!(
+            coord.read(|r| r.open(&scope(), temp.id, temp.epoch)).err(),
+            Some(ObjectError::NotFound)
+        );
+        let (mut volume, _) = coord.into_parts();
+        check_scrub(&mut volume).unwrap();
+    }
+    eprintln!("{reads} read positions: {retried} retried, {poisoned} poisoned the writer");
+    assert!(retried > 0);
+}
+
+#[test]
+fn n5_a_temporary_is_refused_over_an_existing_unlinked_record() {
+    let mut fs = Fs::new(INCOMPAT_ORPHAN_RECORDS);
+    // The next object ID, with a stray kind 1 record already naming it.
+    let next = fs
+        .read(|r| r.volume_record())
+        .unwrap()
+        .object_epoch_high_water
+        + 1;
+    let stray = Orphan {
+        dataset: A,
+        object: OBJECT_ID_BASE + next,
+        epoch: next,
+        kind: OrphanKind::Unlinked,
+        session: SessionId::from_bytes([0; 16]),
+        cursor: 0,
+    };
+    fs.security_put(&stray.key(), Some(&stray.encode()));
+    fs.session = Some(session(1));
+    let generation = fs.volume.generation();
+    assert_eq!(
+        fs.commit(|w| w.create_temporary(&scope(), A)).err(),
+        Some(ObjectError::Corrupt)
+    );
+    assert_eq!(fs.volume.generation(), generation);
 }

@@ -580,7 +580,7 @@ fn encode_object(info: &ObjectInfo) -> Result<Vec<u8>, ObjectError> {
 /// `newest`. A version other than 1 or an unknown kind is incompatible; anything else out of
 /// shape (a stored name breaking the engine's own name rules, a revision after `newest`) is
 /// corrupt.
-fn decode_object(
+pub(super) fn decode_object(
     dataset: u64,
     id: u64,
     value: &[u8],
@@ -779,11 +779,18 @@ impl<'r> ObjectReader<'r> {
     /// A reader of the generation `generation` whose directory and security trees are
     /// `directory` and `security`. Refused ([`ObjectError::Unsupported`]) when `names` is
     /// pinned to another Unicode version than the volume record's.
-    pub fn new(
+    ///
+    /// Crate-private (#545 review): every reader knows the volume's incompatible feature
+    /// words by construction, so whether files without an entry are checked for a session is
+    /// never left to the caller. Outside the engine a reader comes from [`read_objects`],
+    /// `Coordinator::read` and `read_as`, or [`ObjectWriter::reader`], each of which takes the
+    /// words from the volume's selector.
+    pub(super) fn new(
         store: &'r mut dyn PageStore,
         directory: BTree,
         security: BTree,
         generation: u64,
+        incompatible: u64,
         names: &'r dyn NameCheck,
     ) -> Result<Self, ObjectError> {
         if directory.identity().tree() != TreeId::DatasetDirectory
@@ -804,7 +811,7 @@ impl<'r> ObjectReader<'r> {
             names,
             faults: no_faults(),
             session: None,
-            orphan_records: false,
+            orphan_records: incompatible & INCOMPAT_ORPHAN_RECORDS != 0,
         })
     }
 
@@ -818,13 +825,6 @@ impl<'r> ObjectReader<'r> {
     /// it; without a session no temporary is reachable.
     pub fn set_session(&mut self, session: Option<SessionId>) {
         self.session = session;
-    }
-
-    /// Declares the volume's incompatible feature words (from its selector). A reader made by
-    /// [`ObjectReader::new`] assumes none: it refuses any orphan record it meets as
-    /// incompatible. [`read_objects`] sets them from the mounted volume.
-    pub fn set_features(&mut self, incompatible: u64) {
-        self.orphan_records = incompatible & INCOMPAT_ORPHAN_RECORDS != 0;
     }
 
     /// The generation every read of this reader sees.
@@ -945,12 +945,14 @@ impl<'r> ObjectReader<'r> {
     /// anchor is `Denied` (the grant no longer stands), one below it, or any one for an
     /// unscoped caller, is [`ObjectError::Stale`].
     ///
-    /// A file is reached only through its own child entry, or, without one, as a temporary of
-    /// the reader's session (#545, a kind 2 record under that session's key). Every other file
-    /// without an entry (an unlinked file's hidden object, another session's temporary, a
-    /// temporary seen by a caller with no session) is [`ObjectError::NotFound`], whatever
-    /// orphan records say, so an orphan record can only narrow access; a temporary whose folder
-    /// is gone is [`ObjectError::Stale`].
+    /// On a volume with the orphan feature (#545) a file is reached only through its own child
+    /// entry, or, without one, by the session a kind 2 record under that session's key names
+    /// (its temporary). Every other file without an entry (an unlinked file's hidden object,
+    /// another session's temporary, a temporary seen by a caller with no session) is
+    /// [`ObjectError::NotFound`]: a kind 1 record never makes anything reachable, and a kind 2
+    /// record only for its one session, through the checks below. A temporary whose folder is
+    /// gone is [`ObjectError::Stale`]. A volume without the feature holds no orphan, and its
+    /// walk is #542's unchanged.
     pub(super) fn reach(&mut self, scope: &Scope, id: u64) -> Result<Reached, ObjectError> {
         let (dataset, data) = self.data(scope.dataset)?;
         let info = self.record(&data, id)?.ok_or(ObjectError::NotFound)?;
@@ -1245,6 +1247,9 @@ pub struct ObjectWriter<'w> {
     pub(super) temporary_limit: usize,
     /// Kind 1 orphan records written so far (#545): the coordinator schedules cleanup on it.
     pub(super) orphans_written: u64,
+    /// Set when an orphan operation found the orphan state inconsistent (#545 review): the
+    /// coordinator fails closed on it, and only on it (a device error is retried).
+    pub(super) inconsistent: bool,
 }
 
 impl<'w> ObjectWriter<'w> {
@@ -1267,7 +1272,14 @@ impl<'w> ObjectWriter<'w> {
             ..
         } = parts;
         // Checks the trees and the Unicode version, as a reader does.
-        ObjectReader::new(&mut *store, *directory, *security, 0, names)?;
+        ObjectReader::new(
+            &mut *store,
+            *directory,
+            *security,
+            0,
+            parts_features.incompatible,
+            names,
+        )?;
         Ok(Self {
             store,
             space,
@@ -1286,6 +1298,7 @@ impl<'w> ObjectWriter<'w> {
             orphan_records: parts_features.incompatible & INCOMPAT_ORPHAN_RECORDS != 0,
             temporary_limit: MAX_TEMPORARIES,
             orphans_written: 0,
+            inconsistent: false,
         })
     }
 
@@ -1501,12 +1514,36 @@ impl<'w> ObjectWriter<'w> {
     }
 
     /// Fences the incarnation `(info.id, info.epoch)` in S(N + 1).
+    /// Its last parent is `info.parent`, which must be a real folder: parent 0 is refused
+    /// ([`ObjectError::Corrupt`], before writing), since a tombstone with last parent 0 answers
+    /// `NotFound` to every caller and only an abandoned temporary may have one
+    /// ([`ObjectWriter::fence_unplaceable`], #545).
     pub(super) fn fence(&mut self, info: &ObjectInfo) -> Result<(), ObjectError> {
+        if info.parent == 0 {
+            return Err(ObjectError::Corrupt);
+        }
+        self.write_fence(info, info.parent)
+    }
+
+    /// Fences an abandoned temporary (#545) with last parent 0: it was never visible, so no
+    /// caller can place it and every open answers `NotFound`. Only abandonment calls it.
+    pub(super) fn fence_unplaceable(&mut self, info: &ObjectInfo) -> Result<(), ObjectError> {
+        self.write_fence(info, 0)
+    }
+
+    /// [`ObjectWriter::fence`] on any object, as a test would reach it (tests only): shows that
+    /// a fence with last parent 0 is refused outside abandonment.
+    #[cfg(feature = "test-hooks")]
+    pub fn fence_for_test(&mut self, info: &ObjectInfo) -> Result<(), ObjectError> {
+        self.guarded(|w| w.fence(info))
+    }
+
+    fn write_fence(&mut self, info: &ObjectInfo, last_parent: u64) -> Result<(), ObjectError> {
         if self.faults.tombstone_skipped() {
             return Ok(());
         }
         let key = tombstone_key(info.dataset, info.id, info.epoch);
-        let value = encode_tombstone(self.generation, info.parent, TOMBSTONE_DELETED);
+        let value = encode_tombstone(self.generation, last_parent, TOMBSTONE_DELETED);
         let mut security = *self.security;
         self.put(&mut security, &key, &value)?;
         *self.security = security;
@@ -1832,8 +1869,8 @@ pub fn read_objects<D: BlockDevice, T>(
     let generation = volume.generation();
     let features = volume.selector().features.incompatible;
     let mut pages = volume.reader()?;
-    let mut reader = ObjectReader::new(&mut pages, directory, security, generation, names)?;
-    reader.set_features(features);
+    let mut reader =
+        ObjectReader::new(&mut pages, directory, security, generation, features, names)?;
     read(&mut reader)
 }
 
