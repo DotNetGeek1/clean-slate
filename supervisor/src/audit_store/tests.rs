@@ -1351,7 +1351,8 @@ fn open_noting_losses<S: Syscalls>(
 ) -> (Result<(AuditStore, OpenReport), Error>, Losses) {
     let mut losses = Vec::new();
     let opened = AuditStore::open_reporting(sys, DIRECTORY, |name, damage, bytes| {
-        losses.push((name, damage, bytes))
+        losses.push((name, damage, bytes));
+        Ok(())
     });
     (opened, losses)
 }
@@ -1399,6 +1400,7 @@ fn damage_on_two_opens_keeps_the_first_set_aside_segment() {
     let (mut store, report) = opened.unwrap();
     assert_eq!(report.log_damage, Some(Damage::Chain(1)));
     assert_eq!(report.log_lost, None, "kept as audit.bad");
+    assert_eq!(report.bad_held, Some(first.len() as u64));
     assert!(losses.is_empty());
     assert_eq!(committed(&mut sys, AUDIT_BAD_NAME), first);
 
@@ -1419,7 +1421,14 @@ fn damage_on_two_opens_keeps_the_first_set_aside_segment() {
     // A clean open after it reports nothing, and audit.bad is still the first.
     let (opened, losses) = open_noting_losses(&mut sys);
     let (_, report) = opened.unwrap();
-    assert_eq!(report, OpenReport::default());
+    // L1: and says audit.bad is held, at every start.
+    assert_eq!(
+        report,
+        OpenReport {
+            bad_held: Some(first.len() as u64),
+            ..OpenReport::default()
+        }
+    );
     assert!(losses.is_empty());
     assert_eq!(committed(&mut sys, AUDIT_BAD_NAME), first);
 }
@@ -1532,4 +1541,229 @@ fn a_crash_at_any_step_of_setting_aside_keeps_the_old_and_says_the_loss() {
     // Both windows occur: a crash after the removal committed (said only by the crashed open,
     // before it committed), and one before (said again by the next).
     assert!(said_first > 0 && said_next > 0, "{said_first} {said_next}");
+}
+
+/// Every request the store submits, as `(op, object)`, shared with a `before_loss` callback;
+/// those `refuse` matches are refused at submit (`EAGAIN`), as a busy queue refuses them.
+struct Watch<'a> {
+    sys: &'a mut FakeKernel,
+    seen: std::rc::Rc<core::cell::RefCell<Vec<(u64, u64)>>>,
+    refuse: fn(u64, u64) -> bool,
+}
+
+impl Syscalls for Watch<'_> {
+    fn syscall(&mut self, nr: u64, args: [u64; 6]) -> u64 {
+        use clean_slate_native_abi::object::{
+            ObjectSubmitAt, OBJECT_SUBMIT_AT_BYTES, OBJECT_SUBOP_SUBMIT_AT,
+        };
+        if nr == SYSCALL_NR_CAP_OBJECT && args[0] == OBJECT_SUBOP_SUBMIT_AT {
+            // SAFETY: the runtime passes a pointer to a live descriptor of this length.
+            let bytes =
+                unsafe { std::slice::from_raw_parts(args[2] as *const u8, OBJECT_SUBMIT_AT_BYTES) };
+            let submit = ObjectSubmitAt::decode(bytes).expect("descriptor");
+            self.seen.borrow_mut().push((submit.op, submit.object_id));
+            if (self.refuse)(submit.op, submit.object_id) {
+                return clean_slate_native_abi::status::STATUS_EAGAIN;
+            }
+        }
+        self.sys.syscall(nr, args)
+    }
+}
+
+/// A request that stages the directory table: every length commit (`set_len`) refused.
+fn table_write(op: u64, object: u64) -> bool {
+    op == clean_slate_native_abi::object::OBJECT_OP_WRITE_AT && object == STORE
+}
+
+/// #686 review M1: three length commits refused in a row (an append, the next instance's
+/// finish of it, and that instance's own append on top) leave a header counting more than
+/// one drain past the committed length. The next `open` must still find the segment whole:
+/// no damage, nothing set aside or removed, and every record kept once.
+#[test]
+fn refused_length_commits_in_a_row_never_make_a_whole_segment_damage() {
+    let mut sys = store_kernel();
+    let (mut store, _) = AuditStore::open(&mut sys, DIRECTORY).unwrap();
+    store.begin_boot(&mut sys).unwrap();
+    store
+        .append(&mut sys, &denials(1..=6), |_| true, None, 7)
+        .unwrap();
+    let seen = std::rc::Rc::new(core::cell::RefCell::new(Vec::new()));
+    let mut refusing = Watch {
+        sys: &mut sys,
+        seen: seen.clone(),
+        refuse: table_write,
+    };
+    // Instance 1: 100 records staged with their header, the length refused.
+    assert_eq!(
+        store.append(&mut refusing, &denials(7..=106), |_| true, None, 107),
+        Err(Error::WouldBlock)
+    );
+    // Instance 2: finishes that commit, its length refused too, then drains 100 more.
+    let (mut store, report) = AuditStore::open(&mut refusing, DIRECTORY).unwrap();
+    assert_eq!(report.finished_commit, Some(106));
+    assert_eq!(report.finish_pending, Some(Error::WouldBlock));
+    assert_eq!(
+        store.append(&mut refusing, &denials(107..=206), |_| true, None, 207),
+        Err(Error::WouldBlock)
+    );
+    // Refused at the finish's commit, before any of the drain's records was staged.
+    let entry = DIRECTORY.open(&mut refusing, AUDIT_LOG_NAME).unwrap();
+    let mut bytes = [0u8; AUDIT_STORE_BLOCK_BYTES];
+    entry.object.read_at(&mut refusing, 0, &mut bytes).unwrap();
+    assert_eq!(SegmentHeader::decode(&bytes).unwrap().records, 106);
+    // Instance 3, with the queue free again.
+    let (mut store, report) = AuditStore::open(&mut sys, DIRECTORY).unwrap();
+    assert_eq!((report.old_damage, report.log_damage), (None, None));
+    assert!(!report.started_segment);
+    assert!(DIRECTORY.open(&mut sys, AUDIT_BAD_NAME).is_err());
+    let resume = store.header().next_since;
+    let rest: Vec<_> = denials(resume..=206);
+    store.append(&mut sys, &rest, |_| true, None, 207).unwrap();
+    let (_, report) = AuditStore::open(&mut sys, DIRECTORY).unwrap();
+    assert_eq!(
+        report,
+        OpenReport {
+            verified: 206,
+            ..OpenReport::default()
+        }
+    );
+    let bytes = committed(&mut sys, AUDIT_LOG_NAME);
+    let sequences: Vec<_> = (1..=206)
+        .map(|index| word(&bytes[index * 128..], 0))
+        .collect();
+    assert_eq!(sequences, (1..=206).collect::<Vec<_>>());
+}
+
+/// #686 review M1: bytes staged past the committed length that are not a chain, under a
+/// header that counts them, are still `Length` damage: `open` finishes only a commit whose
+/// every staged record chains from the anchor to the header's head.
+#[test]
+fn garbage_staged_past_the_committed_length_is_still_damage() {
+    let (mut sys, _) = header_staged_length_not();
+    let entry = DIRECTORY.open(&mut sys, AUDIT_LOG_NAME).unwrap();
+    entry
+        .object
+        .write_at(&mut sys, 7 * 128, &[0xA5; 3 * 128])
+        .unwrap();
+    let (store, report) = AuditStore::open(&mut sys, DIRECTORY).unwrap();
+    assert_eq!(report.log_damage, Some(Damage::Length));
+    assert_eq!(report.finished_commit, None);
+    assert!(report.started_segment);
+    assert_eq!(*store.header(), SegmentHeader::GENESIS);
+    assert_eq!(
+        DIRECTORY.open(&mut sys, AUDIT_BAD_NAME).unwrap().len,
+        7 * 128
+    );
+}
+
+/// A store whose `audit.bad` already holds a segment (one from before #686) and whose
+/// `audit.log` is damaged. Returns the log's object id and its committed bytes.
+fn bad_held_and_log_damaged(sys: &mut FakeKernel) -> (u64, Vec<u8>) {
+    let (mut store, _) = AuditStore::open(sys, DIRECTORY).unwrap();
+    store.begin_boot(sys).unwrap();
+    store
+        .append(sys, &denials(1..=3), |_| true, None, 4)
+        .unwrap();
+    let bad = DIRECTORY.create(sys, AUDIT_BAD_NAME).unwrap();
+    bad.object.write_at(sys, 0, b"kept earlier").unwrap();
+    DIRECTORY.set_len(sys, bad.slot, 12).unwrap();
+    damage(sys, AUDIT_LOG_NAME);
+    let log = DIRECTORY.open(sys, AUDIT_LOG_NAME).unwrap();
+    (log.object.id(), committed(sys, AUDIT_LOG_NAME))
+}
+
+/// #686 review L3(a): `before_loss` runs before any request of the removal reaches storage:
+/// the first request on the damaged log's object after the call is the removal's truncate,
+/// and none comes before it.
+#[test]
+fn the_loss_is_said_before_the_removal_reaches_storage() {
+    use clean_slate_native_abi::object::OBJECT_OP_TRUNCATE;
+    let mut sys = store_kernel();
+    let (log, _) = bad_held_and_log_damaged(&mut sys);
+    const SAID: (u64, u64) = (u64::MAX, u64::MAX);
+    let seen = std::rc::Rc::new(core::cell::RefCell::new(Vec::new()));
+    let noted = seen.clone();
+    let mut watching = Watch {
+        sys: &mut sys,
+        seen: seen.clone(),
+        refuse: |_, _| false,
+    };
+    let (_, report) = AuditStore::open_reporting(&mut watching, DIRECTORY, |_, _, _| {
+        noted.borrow_mut().push(SAID);
+        Ok(())
+    })
+    .unwrap();
+    assert!(report.log_lost.is_some());
+    let seen = seen.borrow();
+    let said = seen.iter().position(|&request| request == SAID).unwrap();
+    let removal = seen
+        .iter()
+        .position(|&request| request == (OBJECT_OP_TRUNCATE, log))
+        .expect("the removal empties the log's object");
+    assert!(said < removal, "{seen:?}");
+}
+
+/// #686 review L3(b): a `before_loss` that fails (the console refused a loss line) ends the
+/// open with its error and removes nothing: the damaged log is still there, byte for byte, and
+/// the next open says the loss again and removes it.
+#[test]
+fn a_loss_that_cannot_be_said_leaves_the_segment_in_place() {
+    let mut sys = store_kernel();
+    let (_, log) = bad_held_and_log_damaged(&mut sys);
+    let refused = Error::Failed(STATUS_EIO);
+    let opened = AuditStore::open_reporting(&mut sys, DIRECTORY, |_, _, _| Err(refused));
+    assert_eq!(opened.err(), Some(refused));
+    sys.restart_storage();
+    assert_eq!(committed(&mut sys, AUDIT_LOG_NAME), log);
+    assert_eq!(committed(&mut sys, AUDIT_BAD_NAME), b"kept earlier");
+
+    let (opened, losses) = open_noting_losses(&mut sys);
+    let (_, report) = opened.unwrap();
+    assert_eq!(
+        losses,
+        [(AUDIT_LOG_NAME, Damage::Chain(1), log.len() as u64)]
+    );
+    assert_eq!(report.log_lost, Some(log.len() as u64));
+    assert_eq!(report.bad_held, Some(12));
+    assert_eq!(committed(&mut sys, AUDIT_BAD_NAME), b"kept earlier");
+}
+
+/// #686 review L3(c): the loss lines and the held line, as the audit service prints them, fit
+/// one console line whole at their largest: a chain break at the last record a segment holds
+/// and the largest length a directory table records.
+#[test]
+fn the_set_aside_lines_fit_a_console_line_at_their_largest() {
+    use crate::audit_reader::AUDIT_LINE_MAX_BYTES;
+    let largest = u64::from(u32::MAX);
+    let mut lines = Vec::new();
+    for name in [AUDIT_OLD_NAME, AUDIT_LOG_NAME] {
+        for damage in [
+            Damage::Header,
+            Damage::Length,
+            Damage::Chain(AUDIT_SEGMENT_MAX_RECORDS),
+            Damage::Link,
+        ] {
+            loss_lines(name, damage, largest, &mut |line| {
+                lines.push(line.to_string())
+            });
+        }
+    }
+    bad_held_line(largest, &mut |line| lines.push(line.to_string()));
+    assert_eq!(lines.len(), 17);
+    for line in &lines {
+        assert!(line.len() <= AUDIT_LINE_MAX_BYTES, "{line}");
+        assert!(!line.ends_with('~'), "cut: {line}");
+    }
+    assert_eq!(
+        lines[4],
+        "[ADT ] FAIL audit.old damaged chain at=2047; audit.bad held"
+    );
+    assert_eq!(
+        lines[5],
+        "[ADT ] FAIL LOST EVIDENCE audit.old removing bytes=4294967295"
+    );
+    assert_eq!(
+        lines[16],
+        "[ADT ] audit.bad held bytes=4294967295; next damage is lost"
+    );
 }
