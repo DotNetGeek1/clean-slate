@@ -6,10 +6,12 @@ use clean_slate_service_fixtures::{
     OBJECT_MAX_PAYLOAD_BYTES, OBJECT_OP_READ, OBJECT_OP_WRITE, OBJECT_STATUS_PENDING,
 };
 
+use super::busy_wait::{wait_for_slot, OBJECT_SLOT_FREE_KEY};
 use crate::capability::object::{
     authorize_holder_object_op, grant_object_capability, object_queue_poll, object_queue_submit,
     object_request_is_queued, SyscallQueueError,
 };
+use crate::sched::wait::WaitKey;
 use crate::sync::global_cell::GlobalCell;
 use crate::syscall::linux::block::{block_linux_syscall, LinuxTimeoutResult};
 use crate::syscall::linux::table::LinuxSyscallContext;
@@ -300,7 +302,8 @@ pub(crate) enum ObjectIo {
 
 fn queue_err(e: SyscallQueueError) -> LinuxErrno {
     match e {
-        SyscallQueueError::QueueFull => clean_slate_linux_abi::ENOSPC,
+        // #688: never `ENOSPC`; a refused submit waits ([`Submit::Busy`]) before it fails.
+        SyscallQueueError::QueueFull => clean_slate_linux_abi::EAGAIN,
         SyscallQueueError::UnauthorizedHolder => clean_slate_linux_abi::EACCES,
         SyscallQueueError::CompletionStatus(_) => clean_slate_linux_abi::EIO,
         _ => clean_slate_linux_abi::EINVAL,
@@ -316,7 +319,10 @@ pub(crate) fn object_read_sync(
 ) -> Result<ObjectIo, LinuxErrno> {
     let holder = HolderId(pid);
     let state = slot_for_object_mut(object_id).ok_or(clean_slate_linux_abi::ENOENT)?;
-    let request_id = own_request(pid, object_id, OBJECT_OP_READ, &[])?;
+    let request_id = match own_request(pid, object_id, OBJECT_OP_READ, &[])? {
+        Submit::Queued(request_id) => request_id,
+        Submit::Busy(key) => return wait_for_slot(request, ctx, key).map(ObjectIo::Restart),
+    };
     let key = object_wait_key(request_id);
     let mut payload = [0u8; OBJECT_MAX_PAYLOAD_BYTES];
     let polled = object_queue_poll(holder, request_id, &mut payload);
@@ -355,7 +361,10 @@ pub(crate) fn object_write_sync(
     }
     let holder = HolderId(pid);
     let state = slot_for_object_mut(object_id).ok_or(clean_slate_linux_abi::ENOENT)?;
-    let request_id = own_request(pid, object_id, OBJECT_OP_WRITE, payload)?;
+    let request_id = match own_request(pid, object_id, OBJECT_OP_WRITE, payload)? {
+        Submit::Queued(request_id) => request_id,
+        Submit::Busy(key) => return wait_for_slot(request, ctx, key).map(ObjectIo::Restart),
+    };
     let key = object_wait_key(request_id);
     let mut scratch = [0u8; OBJECT_MAX_PAYLOAD_BYTES];
     let polled = object_queue_poll(holder, request_id, &mut scratch);
@@ -383,20 +392,30 @@ pub(crate) fn object_write_sync(
     }
 }
 
+/// What [`own_request`] got: the process's request, or no slot for one now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Submit {
+    Queued(u64),
+    /// #688: refused for want of a slot, with nothing taken; the key is woken when one may
+    /// be free ([`wait_for_slot`]).
+    Busy(WaitKey),
+}
+
 /// #649: `pid`'s request on `object_id`: the one its syscall has in flight, or `op` with
 /// `payload` submitted now and recorded as its own ([`TmpRequests`]). A request left for
-/// another file or op (a syscall that never came back for it) is polled once and forgotten first, and
-/// one the queue no longer holds is forgotten.
+/// another file or op (a syscall that never came back for it) is polled once and forgotten
+/// first, and one the queue no longer holds is forgotten. #688: no slot for a new request is
+/// [`Submit::Busy`], never `ENOSPC`.
 pub(super) fn own_request(
     pid: u64,
     object_id: u64,
     op: u64,
     payload: &[u8],
-) -> Result<u64, LinuxErrno> {
+) -> Result<Submit, LinuxErrno> {
     let requests = &mut store_mut().requests;
     if let Some((target, request_id)) = requests.of(pid) {
         if target == (object_id, op) && object_request_is_queued(request_id) {
-            return Ok(request_id);
+            return Ok(Submit::Queued(request_id));
         }
         let polled = object_queue_poll(
             HolderId(pid),
@@ -405,16 +424,21 @@ pub(super) fn own_request(
         );
         if polled == Ok(OBJECT_STATUS_PENDING) {
             // Still in flight, and holding the process's one slot: kept, and polled again by
-            // the next call, as the slot it holds would refuse a new request anyway.
-            return Err(clean_slate_linux_abi::ENOSPC);
+            // the next call, as the slot it holds would refuse a new request anyway. Its
+            // completion is what may let this one in.
+            return Ok(Submit::Busy(object_wait_key(request_id)));
         }
         requests.forget(pid);
     }
     if !requests.has_room(pid, object_request_is_queued) {
-        return Err(clean_slate_linux_abi::ENOSPC);
+        return Ok(Submit::Busy(OBJECT_SLOT_FREE_KEY));
     }
-    let request_id =
-        object_queue_submit(HolderId(pid), op, object_id, payload).map_err(queue_err)?;
-    requests.record(pid, (object_id, op), request_id, object_request_is_queued);
-    Ok(request_id)
+    match object_queue_submit(HolderId(pid), op, object_id, payload) {
+        Ok(request_id) => {
+            requests.record(pid, (object_id, op), request_id, object_request_is_queued);
+            Ok(Submit::Queued(request_id))
+        }
+        Err(SyscallQueueError::QueueFull) => Ok(Submit::Busy(OBJECT_SLOT_FREE_KEY)),
+        Err(error) => Err(queue_err(error)),
+    }
 }

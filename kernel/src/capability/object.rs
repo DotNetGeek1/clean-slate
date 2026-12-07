@@ -827,7 +827,7 @@ impl ObjectRequestQueue {
         if slot.state == SlotState::InService {
             slot.abandoned = true;
         } else {
-            *slot = ObjectRequestSlot::free();
+            release_slot(slot);
         }
     }
 
@@ -863,24 +863,24 @@ impl ObjectRequestQueue {
                     } else {
                         status
                     };
-                    self.slots[index] = ObjectRequestSlot::free();
+                    release_slot(&mut self.slots[index]);
                     return Err(SyscallQueueError::CompletionStatus(status));
                 }
                 let len = slot.len;
                 if slot.staged {
                     // The bytes went to the client's buffer at completion.
-                    self.slots[index] = ObjectRequestSlot::free();
+                    release_slot(&mut self.slots[index]);
                     return Ok(len as u64);
                 }
                 if out.len() < len {
                     // #649: an undersized buffer is EINVAL, and the poll still consumes the
                     // completion: a client holds one slot, which a poll it cannot use must
                     // not keep.
-                    self.slots[index] = ObjectRequestSlot::free();
+                    release_slot(&mut self.slots[index]);
                     return Err(SyscallQueueError::BufferTooSmall);
                 }
                 out[..len].copy_from_slice(&slot.payload[..len]);
-                self.slots[index] = ObjectRequestSlot::free();
+                release_slot(&mut self.slots[index]);
                 Ok(len as u64)
             }
             SlotState::Free => Err(SyscallQueueError::InvalidRequest),
@@ -971,7 +971,7 @@ impl ObjectRequestQueue {
                 if let Some((buffer, _)) = slot.buffer {
                     release(buffer);
                 }
-                *slot = ObjectRequestSlot::free();
+                release_slot(slot);
                 reclaimed += 1;
             }
         }
@@ -984,7 +984,7 @@ impl ObjectRequestQueue {
         for slot in &mut self.slots {
             if slot.state == SlotState::InService && slot.abandoned {
                 // #446: given up by the package loader; nothing waits for it.
-                *slot = ObjectRequestSlot::free();
+                release_slot(slot);
             } else if slot.state == SlotState::InService {
                 slot.state = SlotState::Pending;
                 requeued += 1;
@@ -1017,7 +1017,7 @@ impl ObjectRequestQueue {
         }
         if slot.abandoned {
             // #446: the package loader gave it up; nobody will poll it.
-            *slot = ObjectRequestSlot::free();
+            release_slot(slot);
             return Ok(());
         }
         slot.state = SlotState::Done;
@@ -1080,6 +1080,22 @@ fn completion_status(status: u64) -> u64 {
 /// reused, so each completion would leak a slot of the bounded pending-wake table.
 pub(crate) fn object_request_wait_key(request_id: u64) -> WaitKey {
     WaitKey(0x46_u64 << 56 | (request_id & 0x00FF_FFFF_FFFF_FFFF))
+}
+
+/// #688: woken whenever a queue slot returns to free ([`release_slot`]): a Linux `/home` or
+/// `/tmp` syscall the queue refused for want of a slot waits on it, then submits again. Woken
+/// with `wake_all_registered` like the keys above: the refusal and the block happen in one
+/// syscall with interrupts masked on the single CPU, so no free can fall between them.
+pub(crate) const OBJECT_SLOT_FREE_KEY: WaitKey = WaitKey(0x49_u64 << 56);
+
+/// #688: frees `slot`, and wakes the syscalls waiting for one. Every slot of the queue
+/// returns to free here and nowhere else (a source-scanning test holds this). The wake takes
+/// the wait table, the scheduler and the process registry, never the lifecycle controller,
+/// so the teardown that reclaims a process's slots may run it inside a controller method
+/// (#521, #576).
+fn release_slot(slot: &mut ObjectRequestSlot) {
+    *slot = ObjectRequestSlot::free();
+    wake_all_registered(OBJECT_SLOT_FREE_KEY);
 }
 
 /// The right an object op needs. Deleting, truncating or committing an object needs
@@ -1672,6 +1688,15 @@ pub(crate) fn object_request_is_pending(request_id: u64) -> bool {
         .slots
         .iter()
         .any(|slot| slot.request_id == request_id && slot.state == SlotState::Pending)
+}
+
+/// #688, `m9-userspace-self-test` only: queues a read of no object for `holder`, a holder id
+/// no process has, straight into the queue with no capability check, so that its slot stays
+/// held (no one polls it) until [`reclaim_object_requests_for_holder`] frees it. The self-test
+/// holds the clients' slots this way while a Linux program uses `/tmp` and `/home`.
+#[cfg(feature = "m9-userspace-self-test")]
+pub(crate) fn hold_client_slot_for_self_test(holder: HolderId) -> Result<u64, SyscallQueueError> {
+    queue_mut().submit(holder, OBJECT_OP_READ, 0, 0, &[])
 }
 
 /// #649: whether the queue holds `request_id`, in any state: the Linux `/tmp` projection's
@@ -8258,6 +8283,118 @@ mod tests {
                 Some(None),
                 "{status} {record:?}"
             );
+        }
+    }
+
+    /// #688: every way a slot returns to free wakes [`OBJECT_SLOT_FREE_KEY`], where a Linux
+    /// syscall refused for want of a slot waits: each poll that consumes a completion, a reclaim
+    /// at exit, a withdrawn or abandoned load, and an abandoned load at a service exit.
+    #[test]
+    fn every_slot_release_wakes_the_slot_waiters() {
+        const WAITER: u64 = 6_880;
+        crate::process::register_test_process(WAITER);
+        let generation = crate::process::live_instance_generation(WAITER).expect("registered");
+        let woken_by = |label: &str, release: &mut dyn FnMut()| {
+            crate::sched::wait::register_waiter_for_tests(
+                WAITER,
+                generation,
+                7,
+                OBJECT_SLOT_FREE_KEY,
+            );
+            release();
+            assert_eq!(
+                crate::sched::wait::waiters_of_for_tests(WAITER),
+                0,
+                "{label} freed a slot without waking its waiters"
+            );
+        };
+        let caller = HolderId(6_881);
+        let mut queue = ObjectRequestQueue::new();
+        let mut out = [0u8; OBJECT_MAX_PAYLOAD_BYTES];
+        let done = |queue: &mut ObjectRequestQueue, status: u64, bytes: &[u8]| {
+            let id = queue.submit(caller, OBJECT_OP_READ, 1, 0, &[]).unwrap();
+            let request = queue.service_next().expect("dequeue");
+            queue
+                .service_complete(request.request_id, status, bytes)
+                .unwrap();
+            id
+        };
+        let id = done(&mut queue, 0, b"ok");
+        woken_by("a poll of a completion", &mut || {
+            assert_eq!(queue.poll(caller, id, &mut out), Ok(2));
+        });
+        let id = done(&mut queue, OBJECT_STATUS_NOT_FOUND, &[]);
+        woken_by("a poll of a failed completion", &mut || {
+            assert!(queue.poll(caller, id, &mut out).is_err());
+        });
+        let id = done(&mut queue, 0, &[1; 8]);
+        woken_by("a poll into a short buffer", &mut || {
+            assert_eq!(
+                queue.poll(caller, id, &mut [0u8; 2]),
+                Err(SyscallQueueError::BufferTooSmall)
+            );
+        });
+        queue.submit(caller, OBJECT_OP_READ, 1, 0, &[]).unwrap();
+        woken_by("a reclaim", &mut || {
+            assert_eq!(queue.reclaim_for_holder(caller), 1);
+        });
+        let load = |queue: &mut ObjectRequestQueue| {
+            let id = queue
+                .submit_at(caller, OBJECT_OP_READ_AT, 1 << 63 | 5, 0, 0, &[0; 8])
+                .unwrap();
+            queue.set_kernel_load(id);
+            id
+        };
+        let id = load(&mut queue);
+        woken_by("a withdrawn load", &mut || {
+            queue.cancel_kernel_load(caller, id);
+        });
+        let id = load(&mut queue);
+        let request = queue.service_next().expect("dequeue");
+        queue.cancel_kernel_load(caller, id);
+        woken_by("an abandoned load's completion", &mut || {
+            queue.service_complete(request.request_id, 0, b"x").unwrap();
+        });
+        let id = load(&mut queue);
+        queue.service_next().expect("dequeue");
+        queue.cancel_kernel_load(caller, id);
+        woken_by("an abandoned load at a service exit", &mut || {
+            assert_eq!(queue.requeue_in_service(), 0);
+        });
+        assert!(queue.slots.iter().all(|slot| slot.state == SlotState::Free));
+    }
+
+    /// #688: a slot returns to free only through [`release_slot`], which wakes the waiters for
+    /// one, so a new release path cannot forget the wake. Otherwise a slot is only built whole
+    /// (`let mut slot = ...`) or made by the queue's constructor.
+    #[test]
+    fn a_slot_is_freed_only_through_release_slot() {
+        for (file, code) in [
+            ("object.rs", include_str!("object.rs")),
+            ("object_v2.rs", include_str!("object_v2.rs")),
+        ] {
+            let code = code.split("\nmod tests {").next().unwrap_or(code);
+            let mut in_release = false;
+            let mut seen = 0;
+            for line in code.lines().map(str::trim) {
+                if line.starts_with("fn release_slot(") {
+                    in_release = true;
+                } else if line == "}" {
+                    in_release = false;
+                }
+                if !line.contains("ObjectRequestSlot::free()") || line.starts_with("//") {
+                    continue;
+                }
+                seen += 1;
+                let allowed = line.starts_with("let mut slot = ObjectRequestSlot::free();")
+                    || line.starts_with("slots: [ObjectRequestSlot::free();")
+                    || (in_release && line == "*slot = ObjectRequestSlot::free();");
+                assert!(
+                    allowed,
+                    "{file}: a slot freed outside release_slot: `{line}`"
+                );
+            }
+            assert!(seen > 0, "{file}: the scan found no slot construction");
         }
     }
 }

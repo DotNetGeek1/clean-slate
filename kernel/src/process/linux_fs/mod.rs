@@ -1,6 +1,7 @@
 //! Linux filesystem/path projection (#101).
 #![allow(dead_code)]
 
+pub(crate) mod busy_wait;
 pub(crate) mod home_backend;
 pub(crate) mod home_table;
 pub(crate) mod namespace;

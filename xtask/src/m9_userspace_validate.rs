@@ -58,6 +58,24 @@ const PROBES: &[ProbeSpec] = &[
         tmp: true,
         status: 0,
     },
+    ProbeSpec {
+        name: "busy-tmp",
+        net: true,
+        tmp: true,
+        status: 0,
+    },
+    ProbeSpec {
+        name: "busy-home",
+        net: true,
+        tmp: true,
+        status: 0,
+    },
+    ProbeSpec {
+        name: "busy-bound",
+        net: true,
+        tmp: true,
+        status: 1,
+    },
 ];
 
 /// Linux processes the `fanout` probe must hold alive at once (its shell, three inner
@@ -474,6 +492,34 @@ fn validate_probes(lines: &[&str], launches: &[Launch], cycles: u64) -> Result<(
                     return Err(format!(
                         "{name}@{cycle}: linux_procs_peak={procs} capabilities_peak={capabilities}, \
                          expected >= {FANOUT_LINUX_PROCS} and > {PRE_QUOTA_TABLE_SLOTS}"
+                    ));
+                }
+            }
+            // #688: the clients' object queue slots were held while the program wrote.
+            "busy-tmp" | "busy-home" => {
+                let (waits, fails) = (
+                    field_u64(payload, "busy_waits")?,
+                    field_u64(payload, "busy_fails")?,
+                );
+                if waits == 0 || fails != 0 || !has("[M9  ] busy slots released") {
+                    return Err(format!(
+                        "{name}@{cycle}: busy_waits={waits} busy_fails={fails}, expected a wait \
+                         that a released slot ended"
+                    ));
+                }
+                if has("No space left") || has("Resource temporarily unavailable") {
+                    return Err(format!("{name}@{cycle}: the write failed"));
+                }
+            }
+            "busy-bound" => {
+                let fails = field_u64(payload, "busy_fails")?;
+                if fails == 0
+                    || !has(&format!("[LNX ] storage busy pid={pid} "))
+                    || !has("Resource temporarily unavailable")
+                    || has("No space left")
+                {
+                    return Err(format!(
+                        "{name}@{cycle}: expected EAGAIN after the busy bound, got busy_fails={fails}"
                     ));
                 }
             }

@@ -24,7 +24,9 @@
 //!   service completes it. A syscall that needs several requests (a long `write`, or a
 //!   create that truncates the slot's object then commits) records its progress in a
 //!   [`PendingOp`] keyed by the caller and its syscall, so the restarted handler resumes
-//!   where it stopped.
+//!   where it stopped. A request the queue has no slot for waits for one (#688,
+//!   [`super::busy_wait`]) with its progress kept, and fails with `EAGAIN` (a `write`: its
+//!   short count) after the bound.
 //!
 //! Known gaps: a file unlinked while open is gone at once (its open fds fail with `EBADF`);
 //! a process that exits without closing a written file leaves the change staged, made
@@ -33,8 +35,8 @@
 
 use clean_slate_capability::HolderId;
 use clean_slate_linux_abi::{
-    LinuxErrno, LinuxSyscallRequest, EACCES, EEXIST, EFAULT, EFBIG, EIO, EISDIR, ENAMETOOLONG,
-    ENOENT, ENOSPC, ENOTDIR,
+    LinuxErrno, LinuxSyscallRequest, EACCES, EAGAIN, EEXIST, EFAULT, EFBIG, EIO, EISDIR,
+    ENAMETOOLONG, ENOENT, ENOSPC, ENOTDIR,
 };
 use clean_slate_native_abi::directory::DIRECTORY_MAX_ENTRIES;
 use clean_slate_native_abi::object::{
@@ -49,6 +51,7 @@ use clean_slate_service_fixtures::{
     OBJECT_STATUS_NO_SPACE, OBJECT_STATUS_PENDING, OBJECT_STATUS_TOO_LARGE,
 };
 
+use super::busy_wait::{after_bound, wait_for_slot, OBJECT_SLOT_FREE_KEY};
 pub(crate) use super::home_table::{
     errno, validate_name, HomeTable, HOME_MAX_FILE_BYTES, HOME_TABLE_OBJECT_ID,
 };
@@ -201,7 +204,8 @@ pub(crate) fn finish<T>(
 
 fn queue_errno(error: SyscallQueueError) -> LinuxErrno {
     match error {
-        SyscallQueueError::QueueFull => ENOSPC,
+        // #688: a refused submit waits for a slot first ([`object_request`]); never `ENOSPC`.
+        SyscallQueueError::QueueFull => EAGAIN,
         SyscallQueueError::UnauthorizedHolder => EACCES,
         _ => EIO,
     }
@@ -254,12 +258,18 @@ fn object_request(
     let index = match op_index(pid) {
         Some(index) => index,
         None => {
-            // Between its restarts a syscall always has a request in flight, so an entry
-            // without one is left over (its process exited mid-syscall) and may be reused.
+            // Between its restarts a syscall has a request in flight, or (#688) waits for a
+            // slot with none, so an entry without one whose process is gone is left over (it
+            // exited mid-syscall) and may be reused. Pids are never reused.
             let index = state
                 .ops
                 .iter()
-                .position(|op| op.is_none_or(|op| op.request_id == 0))
+                .position(|op| {
+                    op.is_none_or(|op| {
+                        op.request_id == 0
+                            && crate::process::live_instance_generation(op.pid).is_none()
+                    })
+                })
                 .ok_or(ENOSPC)?;
             state.ops[index] = Some(PendingOp {
                 pid,
@@ -314,9 +324,18 @@ fn object_request(
             _ => {}
         }
     }
-    let request_id =
-        object_queue_submit_under(holder, HOME_TABLE_OBJECT_ID, op, object_id, offset, payload)
-            .map_err(queue_errno)?;
+    let submitted =
+        object_queue_submit_under(holder, HOME_TABLE_OBJECT_ID, op, object_id, offset, payload);
+    let request_id = match submitted {
+        Ok(request_id) => request_id,
+        Err(SyscallQueueError::QueueFull) => {
+            // #688: no slot now, and nothing taken: kept with no request in flight (so its
+            // progress resumes), it waits for a slot and runs again, or fails after the bound.
+            state.ops[index] = Some(entry);
+            return wait_for_slot(request, ctx, OBJECT_SLOT_FREE_KEY).map(Flow::Restart);
+        }
+        Err(error) => return Err(queue_errno(error)),
+    };
     entry.request_id = request_id;
     entry.op = op;
     entry.object_id = object_id;
@@ -695,6 +714,9 @@ pub(crate) fn write(
         ) {
             Ok(Flow::Done(completion)) => completion,
             Ok(Flow::Restart(rax)) => return Ok(Flow::Restart(rax)),
+            // #688: a chunk refused past the busy bound, or failing, after earlier chunks
+            // were staged: the Linux short count.
+            Err(EAGAIN) => return after_bound(done).map(Flow::Done),
             Err(_) if done > 0 => return Ok(Flow::Done(done)),
             Err(errno) => return Err(errno),
         };

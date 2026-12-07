@@ -177,6 +177,9 @@ pub(crate) fn dispatch_with(
         if block::is_block_restart_result(result) {
             continue;
         }
+        // #688: the syscall is complete, so a wait it had for an object queue slot is over.
+        #[cfg(clean_slate_linux_rootfs)]
+        crate::process::linux_fs::busy_wait::end_syscall(pid);
         #[cfg(feature = "m9-linux-trace")]
         trace::record_syscall(pid, generation, &request, handler.is_some(), result);
         #[cfg(feature = "m8-linux-dispatch-self-test")]

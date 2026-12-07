@@ -344,6 +344,27 @@ authority line reads `tmp-objects=5`.
 that exits without closing a written file leaves the change staged until the next commit.
 No subdirectories, locking, permissions or timestamps.
 
+**A busy object queue (#688).** Every `/home` and `/tmp` operation that needs the storage
+service goes through the object request queue, whose ordinary clients share two slots
+([ARCHITECTURE.md](ARCHITECTURE.md), "Per-client slots"). When the queue refuses a request
+for want of a slot, the syscall is not failed: it blocks until a slot frees, then runs again
+from the top and competes for the slot like any other client. A refusal takes nothing, so a
+waiting process holds no slot, and exit or kill while waiting leaves nothing behind. The wait
+is bounded in total: **2 s from the syscall's first refusal**, however often it is woken and
+loses the race to another client (the deadline is kept per process,
+`process::linux_fs::busy_wait`). Past the bound the syscall fails with **`EAGAIN`**
+("Resource temporarily unavailable"), never `ENOSPC`, and submits nothing more; a `/home`
+`write` that had already staged some of its 512-byte chunks returns that short count instead,
+with the fd offset moved past them. The store's own "no space" (its live-byte budget) is still
+`ENOSPC`. The kernel prints `[LNX ] storage busy pid=<pid> nr=<syscall> errno=EAGAIN` for each
+such failure. Both the bound and the errno await the owner's confirmation. BusyBox 1.37.0
+treats `EAGAIN` as a plain failure everywhere except `nonblock_immune_read`, which `poll`s and
+reads again: ash reading a script file or a `$(...)` pipe, and the `patch`, `mail` and `lpd`
+applets. A script read from `/home` or `/tmp` therefore keeps retrying, each try waiting up to
+2 s for a slot; nothing spins. `test-m9`'s `busy-tmp`, `busy-home` and `busy-bound` probes hold
+both client slots while BusyBox writes: released after 300 ms the writes succeed, and held past
+the bound the write fails with `EAGAIN`.
+
 **Privacy ledger (#409).** `/home` is the home folder, which is ledgered, so the storage
 service records the Linux shell's file access there too (see
 [ARCHITECTURE.md](ARCHITECTURE.md#m5-storage-layering), file access records): the broker submits
