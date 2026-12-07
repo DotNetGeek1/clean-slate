@@ -115,7 +115,9 @@ pub fn installed_names(records: &[FolderRecord]) -> Vec<AppName> {
 pub enum Listing {
     /// The whole folder, every page read.
     Done(Vec<FolderRecord>),
-    /// A page is not served yet; its request stays queued and is polled again next time.
+    /// A page is not served yet; its request stays queued and is polled again next time. Or
+    /// (#665) the kernel's request queue had no slot for the page: it is submitted again next
+    /// time, and the pages read so far are kept.
     Waiting,
     /// The listing failed (a refused request, a malformed or over-long listing); the next
     /// one starts from the first page.
@@ -164,6 +166,10 @@ impl AppsLister {
                         self.request = Some(request);
                         request
                     }
+                    // #665: the kernel's request queue has no slot for the page now (other
+                    // clients hold them): nothing was queued, and the next step submits it
+                    // again, a retry like an unserved page's, not a failed listing.
+                    Err(Error::WouldBlock) => return Listing::Waiting,
                     Err(error) => return self.fail(error),
                 },
             };
@@ -305,7 +311,7 @@ mod tests {
     use super::*;
     use alloc::string::String;
     use clean_slate_native_abi::apps::APPS_DIRECTORY_ID;
-    use clean_slate_native_abi::status::STATUS_ETIMEDOUT;
+    use clean_slate_native_abi::status::{STATUS_ENOSPC, STATUS_ETIMEDOUT};
     use clean_slate_runtime::fake::FakeKernel;
 
     fn file(name: &str, len: u64) -> FolderRecord {
@@ -435,6 +441,30 @@ mod tests {
             Listing::Failed(Error::Failed(STATUS_EIO))
         );
         assert!(!lister.in_progress());
+    }
+
+    /// #665: a page the kernel's request queue has no slot for (`EAGAIN`) is a retry, not a
+    /// failed listing: three busy queues in a row no longer stop the rail's listing. The next
+    /// step submits the page again and the listing completes; any other refusal still fails.
+    #[test]
+    fn a_page_the_busy_queue_refused_is_submitted_again() {
+        use clean_slate_native_abi::status::STATUS_EAGAIN;
+        let mut sys = kernel_with(&["greeter.csapp", "greeter.app"]);
+        let mut lister = AppsLister::new(HANDLE, APPS_DIRECTORY_ID);
+        for _ in 0..LIST_FAILURES_MAX + 1 {
+            sys.answer_next(SYSCALL_NR_CAP_OBJECT, STATUS_EAGAIN);
+            assert_eq!(lister.step(&mut sys, Deadline::at(1)), Listing::Waiting);
+            assert!(!lister.in_progress(), "nothing queued");
+        }
+        assert!(matches!(
+            lister.step(&mut sys, Deadline::at(1)),
+            Listing::Done(records) if records.len() == 2
+        ));
+        sys.answer_next(SYSCALL_NR_CAP_OBJECT, STATUS_ENOSPC);
+        assert_eq!(
+            lister.step(&mut sys, Deadline::at(1)),
+            Listing::Failed(Error::Failed(STATUS_ENOSPC))
+        );
     }
 
     #[test]

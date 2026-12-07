@@ -127,7 +127,7 @@ pub const AUDIT_BUSY_DRAINS_REPORTED: u32 = 8;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PersistFailure {
     /// The kernel's storage queue had no room for the request
-    /// ([`clean_slate_runtime::storage::QueueAware`]): nothing of the batch is kept and the
+    /// (`EAGAIN` at submit, `Error::WouldBlock`, #665): nothing of the batch is kept and the
     /// drain's cursor has not moved, so the next drain reads the same records again.
     Retry,
     /// [`Self::Retry`], and say so: the store has been busy for this many drains in a row.

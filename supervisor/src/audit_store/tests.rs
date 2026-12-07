@@ -478,7 +478,7 @@ fn a_whole_drain_is_one_commit_and_only_kept_records_are_chained() {
 }
 
 /// #649: the kernel refuses the `refused`th storage submit (counting from 1) as its queue does
-/// when it has no room for the caller; every other call goes to `sys`.
+/// when it has no room for the caller (`EAGAIN`, #665); every other call goes to `sys`.
 struct RefuseSubmit<'a> {
     sys: &'a mut FakeKernel,
     refused: usize,
@@ -491,7 +491,7 @@ impl Syscalls for RefuseSubmit<'_> {
         if nr == SYSCALL_NR_CAP_OBJECT && args[0] == OBJECT_SUBOP_SUBMIT_AT {
             self.submits += 1;
             if self.submits == self.refused {
-                return clean_slate_native_abi::status::STATUS_ENOSPC;
+                return clean_slate_native_abi::status::STATUS_EAGAIN;
             }
         }
         self.sys.syscall(nr, args)
@@ -518,7 +518,7 @@ impl crate::audit_reader::AuditLogSource for Log {
 }
 
 /// The audit service's persist path: the drain's batch appended through
-/// [`clean_slate_runtime::storage::QueueAware`].
+/// `sys`: a busy refusal is `WouldBlock` there (#665: `EAGAIN` at submit).
 struct Sink<'a> {
     sys: RefuseSubmit<'a>,
     store: AuditStore,
@@ -530,7 +530,7 @@ impl crate::audit_reader::AuditSink for Sink<'_> {
         batch: &[[u8; AUDIT_EVENT_SIZE_BYTES]],
         next_since: u64,
     ) -> Result<(), Error> {
-        let sys = &mut clean_slate_runtime::storage::QueueAware(&mut self.sys);
+        let sys = &mut self.sys;
         self.store.append(sys, batch, |_| true, None, next_since)
     }
 }
@@ -619,6 +619,26 @@ fn a_store_out_of_space_still_aborts_the_audit_service() {
         PersistFailure::Abort
     );
 
+    // #665: `ENOSPC` at submit, which a busy queue no longer gives, is no busy queue either:
+    // the drain fails with it and the service aborts rather than retrying it for ever.
+    let mut sys = store_kernel();
+    let (mut store, _) = AuditStore::open(&mut sys, DIRECTORY).unwrap();
+    store.begin_boot(&mut sys).unwrap();
+    sys.answer_next(SYSCALL_NR_CAP_OBJECT, STATUS_ENOSPC);
+    let mut sink = Sink {
+        sys: RefuseSubmit {
+            sys: &mut sys,
+            refused: 0,
+            submits: 0,
+        },
+        store,
+    };
+    let failed = drain_once(&mut sink);
+    assert_eq!(
+        failed,
+        Err(DrainError::Persist(Error::Failed(STATUS_ENOSPC)))
+    );
+
     fn drain_once(sink: &mut Sink<'_>) -> Result<crate::audit_reader::DrainSummary, DrainError> {
         AuditDrain::new().drain(&mut Log(denials(1..=2)), sink, &mut |_| {})
     }
@@ -692,7 +712,7 @@ fn every_record_once(sys: &mut FakeKernel, last: u64) {
 /// and its next append keeps every record once.
 #[test]
 fn a_rotation_a_busy_refusal_interrupts_loses_no_segment() {
-    let mut damaged = Vec::new();
+    let mut finished = Vec::new();
     for retry in [true, false] {
         let mut refused = 1;
         loop {
@@ -704,13 +724,7 @@ fn a_rotation_a_busy_refusal_interrupts_loses_no_segment() {
                 refused,
                 submits: 0,
             };
-            let first = store.append(
-                &mut clean_slate_runtime::storage::QueueAware(&mut refusing),
-                &batch,
-                |_| true,
-                None,
-                sequence + 2,
-            );
+            let first = store.append(&mut refusing, &batch, |_| true, None, sequence + 2);
             if refusing.submits < refused {
                 assert!(first.is_ok());
                 assert!(refused > 5, "a rotation takes several requests");
@@ -721,15 +735,15 @@ fn a_rotation_a_busy_refusal_interrupts_loses_no_segment() {
                 store
             } else {
                 let (store, report) = AuditStore::open(&mut sys, DIRECTORY).unwrap();
-                // The full segment is never damaged. The new one is reported damaged when the
-                // refusal fell between its header's write and its length's commit: open reads
-                // the staged header against the committed length (the header/length window,
-                // detected and set aside as `audit.bad`, never silent).
+                // #665: neither segment is ever damaged. A refusal between the new segment's
+                // header write and its length's staging leaves the header staged; open finds
+                // it chaining over every record it counts and finishes that commit.
                 assert_eq!(report.old_damage, None, "submit {refused}");
-                if report.log_damage.is_some() {
-                    assert_eq!(report.log_damage, Some(Damage::Length), "submit {refused}");
-                    assert!(DIRECTORY.open(&mut sys, AUDIT_BAD_NAME).is_ok());
-                    damaged.push(refused);
+                assert_eq!(report.log_damage, None, "submit {refused}");
+                assert!(DIRECTORY.open(&mut sys, AUDIT_BAD_NAME).is_err());
+                if let Some(records) = report.finished_commit {
+                    assert_eq!(records, 2, "submit {refused}");
+                    finished.push(refused);
                 }
                 // Every record of the full segment, and the batch's when its commit was staged.
                 let kept = store.header().next_since - sequence;
@@ -757,9 +771,120 @@ fn a_rotation_a_busy_refusal_interrupts_loses_no_segment() {
         }
     }
     // The header/length window: the new segment's header staged, and its length's table read
-    // or write refused (#649 follow-up). Nothing was lost at either point.
-    assert_eq!(damaged.len(), 2, "{damaged:?}");
-    assert_eq!(damaged[1], damaged[0] + 1);
+    // or write refused. #665: open finishes the commit at both points instead of reporting
+    // `Length` damage and setting the segment aside.
+    assert_eq!(finished.len(), 2, "{finished:?}");
+    assert_eq!(finished[1], finished[0] + 1);
+}
+
+/// The store after `begin_boot` and an append of sequences `1..=6`, then an append of 7..=9
+/// refused at the submit after its header's write: its header staged, its length not.
+/// Returns the kernel and the header the interrupted commit staged.
+fn header_staged_length_not() -> (FakeKernel, SegmentHeader) {
+    let mut sys = store_kernel();
+    let (mut store, _) = AuditStore::open(&mut sys, DIRECTORY).unwrap();
+    store.begin_boot(&mut sys).unwrap();
+    store
+        .append(&mut sys, &denials(1..=6), |_| true, None, 7)
+        .unwrap();
+    // An append of 3 records with no rotation: the records' write (1), the header's (2), the
+    // length's table read (3), table write (4), commit (5).
+    let mut refusing = RefuseSubmit {
+        sys: &mut sys,
+        refused: 3,
+        submits: 0,
+    };
+    assert_eq!(
+        store.append(&mut refusing, &denials(7..=9), |_| true, None, 10,),
+        Err(Error::WouldBlock)
+    );
+    let entry = DIRECTORY.open(&mut sys, AUDIT_LOG_NAME).unwrap();
+    assert_eq!(entry.len, 7 * 128, "the length is the old one");
+    let mut bytes = [0u8; AUDIT_STORE_BLOCK_BYTES];
+    entry.object.read_at(&mut sys, 0, &mut bytes).unwrap();
+    let staged = SegmentHeader::decode(&bytes).unwrap();
+    assert_eq!((staged.records, staged.next_since), (9, 10));
+    (sys, staged)
+}
+
+/// #665: an append interrupted between its header's write and its length's, then the audit
+/// service restarted (here after another holder's commit made the header durable), is
+/// finished by `open`: no damage, nothing set aside, and the batch kept once with the cursor
+/// after it. Before #665 this open reported `Length` damage and moved the whole segment, every
+/// record in it, to `audit.bad`.
+#[test]
+fn an_append_interrupted_after_its_header_is_finished_by_open() {
+    let (mut sys, staged) = header_staged_length_not();
+    DIRECTORY.commit(&mut sys).unwrap();
+    let (mut store, report) = AuditStore::open(&mut sys, DIRECTORY).unwrap();
+    assert_eq!(report.log_damage, None);
+    assert_eq!(report.finished_commit, Some(9));
+    assert!(!report.started_segment);
+    assert_eq!(report.verified, 9);
+    assert_eq!(*store.header(), staged);
+    assert!(DIRECTORY.open(&mut sys, AUDIT_BAD_NAME).is_err());
+    let bytes = committed(&mut sys, AUDIT_LOG_NAME);
+    assert_eq!(header_of(&bytes), staged);
+    for (index, sequence) in (1..=9).enumerate() {
+        assert_eq!(word(&bytes[(index + 1) * 128..], 0), sequence);
+    }
+    // The reader resumes after the batch and appends from there.
+    store
+        .append(&mut sys, &denials(10..=11), |_| true, None, 12)
+        .unwrap();
+    let (_, report) = AuditStore::open(&mut sys, DIRECTORY).unwrap();
+    assert_eq!((report.log_damage, report.finished_commit), (None, None));
+    assert_eq!(report.verified, 11);
+}
+
+/// #665: `open` finishes only a commit whose header chains over every record it counts. A
+/// staged header over a record that does not chain, over records the object does not hold,
+/// or counting more than one drain's records past the length is still `Length` damage, set
+/// aside as before.
+#[test]
+fn a_header_past_the_length_that_does_not_verify_is_still_damage() {
+    // A record of the batch changed after it was chained.
+    let (mut sys, _) = header_staged_length_not();
+    let entry = DIRECTORY.open(&mut sys, AUDIT_LOG_NAME).unwrap();
+    entry.object.write_at(&mut sys, 8 * 128 + 16, &[5]).unwrap();
+    let (store, report) = AuditStore::open(&mut sys, DIRECTORY).unwrap();
+    assert_eq!(report.log_damage, Some(Damage::Length));
+    assert_eq!(report.finished_commit, None);
+    assert!(report.started_segment);
+    assert_eq!(*store.header(), SegmentHeader::GENESIS);
+    assert!(DIRECTORY.open(&mut sys, AUDIT_BAD_NAME).is_ok());
+
+    // The batch's records cut from the object.
+    let (mut sys, _) = header_staged_length_not();
+    let entry = DIRECTORY.open(&mut sys, AUDIT_LOG_NAME).unwrap();
+    entry.object.truncate(&mut sys, 8 * 128).unwrap();
+    let (_, report) = AuditStore::open(&mut sys, DIRECTORY).unwrap();
+    assert_eq!(report.log_damage, Some(Damage::Length));
+    assert_eq!(report.finished_commit, None);
+
+    // A header that chains, but counts more records past the length than one drain appends.
+    let mut sys = store_kernel();
+    let (mut store, _) = AuditStore::open(&mut sys, DIRECTORY).unwrap();
+    store.begin_boot(&mut sys).unwrap();
+    let mut sequence = 1;
+    while store.header().records <= AUDIT_DRAIN_MAX_RECORDS as u64 {
+        let last = sequence + AUDIT_DRAIN_MAX_RECORDS as u64 - 1;
+        store
+            .append(
+                &mut sys,
+                &denials(sequence..=last),
+                |_| true,
+                None,
+                last + 1,
+            )
+            .unwrap();
+        sequence = last + 1;
+    }
+    let entry = DIRECTORY.open(&mut sys, AUDIT_LOG_NAME).unwrap();
+    DIRECTORY.set_len(&mut sys, entry.slot, 128).unwrap();
+    let (_, report) = AuditStore::open(&mut sys, DIRECTORY).unwrap();
+    assert_eq!(report.log_damage, Some(Damage::Length));
+    assert_eq!(report.finished_commit, None);
 }
 
 /// A sink whose store queue is busy for its next `busy` persists, keeping what it is given.

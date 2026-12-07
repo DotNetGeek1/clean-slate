@@ -255,6 +255,10 @@ pub struct OpenReport {
     /// A new segment was started: on an empty store, after a rotation a crash interrupted,
     /// or in place of a damaged one.
     pub started_segment: bool,
+    /// #665: the current segment's last commit was interrupted between its header's write and
+    /// its length's, and `open` finished it: the records the header counts, which all chain to
+    /// its head, are now in the segment's committed length. Their number.
+    pub finished_commit: Option<u64>,
 }
 
 /// The persisted log, open for appending.
@@ -288,8 +292,19 @@ impl AuditStore {
             }
         }
         if let Some(log) = nonempty(sys, directory, AUDIT_LOG_NAME)? {
-            let damage = match verify(sys, &log)? {
+            let (verified, unfinished) = match verify(sys, &log)? {
+                Err(Damage::Length) => match unfinished_commit(sys, &log)? {
+                    Some(header) => (Ok(header), true),
+                    None => (Err(Damage::Length), false),
+                },
+                verified => (verified, false),
+            };
+            let damage = match verified {
                 Ok(header) if previous.is_none_or(|old| old.head == header.anchor) => {
+                    if unfinished {
+                        directory.set_len(sys, log.slot, header.entry_len())?;
+                        report.finished_commit = Some(header.records);
+                    }
                     report.verified += header.records;
                     let store = Self {
                         directory,
@@ -377,7 +392,8 @@ impl AuditStore {
     }
 
     /// Writes `header` and commits it with everything staged; the in-memory header follows
-    /// only once the commit succeeded.
+    /// only once the commit succeeded. Interrupted between the header's write and the length's,
+    /// it leaves a header the next `open` finishes the commit of ([`unfinished_commit`], #665).
     fn commit<S: Syscalls>(&mut self, sys: &mut S, header: SegmentHeader) -> Result<(), Error> {
         self.object.write_at(sys, 0, &header.encode())?;
         self.directory.set_len(sys, self.slot, header.entry_len())?;
@@ -431,6 +447,49 @@ fn nonempty<S: Syscalls>(
         Ok(_) | Err(Error::Failed(STATUS_ENOENT)) => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+/// #665: the header of a segment whose last commit [`AuditStore::commit`] staged its header
+/// and was then interrupted (a busy queue refused the length's table read or write) before its
+/// length was staged, read as the store serves it: staged. `None` for anything else.
+///
+/// The commit writes the records past the committed length, then the header, then the length,
+/// and the store serves staged bytes, so between the second and third steps an `open` (the
+/// audit service restarted, or another client's commit made the header durable and a crash
+/// followed) finds a header counting more records than the length holds. That is the only way
+/// a well-formed log gets there: every commit makes header and length durable together. It is
+/// taken for an unfinished commit only when it can be nothing else: the length is a whole
+/// number of blocks (as every committed length is), the header counts at most one drain's
+/// records more, and every record the header counts, read from the object, chains from its
+/// anchor to its head. A shorter header, a header that does not decode, a record that does
+/// not chain, or bytes missing past the length are still `Length` damage.
+fn unfinished_commit<S: Syscalls>(
+    sys: &mut S,
+    entry: &Entry,
+) -> Result<Option<SegmentHeader>, Error> {
+    let block = AUDIT_STORE_BLOCK_BYTES as u64;
+    if entry.len < block || entry.len % block != 0 {
+        return Ok(None);
+    }
+    let mut bytes = [0u8; AUDIT_STORE_BLOCK_BYTES];
+    if entry.object.read_at(sys, 0, &mut bytes)? != AUDIT_STORE_BLOCK_BYTES {
+        return Ok(None);
+    }
+    let Some(header) = SegmentHeader::decode(&bytes) else {
+        return Ok(None);
+    };
+    let committed = entry.len / block - 1;
+    if header.records <= committed
+        || header.records - committed > AUDIT_DRAIN_MAX_RECORDS as u64
+        || header.records > AUDIT_SEGMENT_MAX_RECORDS
+    {
+        return Ok(None);
+    }
+    let staged = Entry {
+        len: header.entry_len(),
+        ..*entry
+    };
+    Ok(verify(sys, &staged)?.ok())
 }
 
 /// Reads the segment in `entry` and checks its header, its length and every record's hash.

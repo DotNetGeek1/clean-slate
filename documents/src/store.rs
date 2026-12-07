@@ -576,6 +576,8 @@ pub fn describe(error: Error) -> &'static str {
         Error::Failed(STATUS_EACCES) => "not allowed",
         Error::Gone => "the storage service is gone",
         Error::TimedOut => "storage timed out",
+        // #665: the kernel's request queue had no slot (other apps hold them): nothing changed.
+        Error::WouldBlock => "storage is busy; try again",
         _ => "storage refused",
     }
 }

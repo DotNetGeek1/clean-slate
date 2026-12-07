@@ -28,7 +28,8 @@ use crate::object::FolderEntryKind;
 
 /// Submits a v2 request (see the module documentation). Returns the request id, polled with
 /// `OBJECT_SUBOP_POLL` like a `SUBMIT_AT` request's: the poll answers the bytes written into
-/// the slice, or a native status when the request failed before a completion was written.
+/// the slice, or a native status when the request failed before a completion was written. A
+/// submit the request queue has no slot for is `EAGAIN` (#665, `crate::object::OBJECT_SUBOP_SUBMIT`).
 pub const OBJECT_SUBOP_SUBMIT_V2: u64 = 16;
 
 /// `ObjectServiceRequest::op` of a v2 request in the storage service's frame. Not a v1 op: no

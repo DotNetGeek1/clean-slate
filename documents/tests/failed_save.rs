@@ -11,14 +11,14 @@
 //! durable). Only a commit, or a folder change, which commits, can fail that way; a write or a
 //! truncate that fails stages nothing, so the fault leaves those requests alone.
 
-use clean_slate_documents::store::{DocStore, Store, SAVE_TEMP, SAVE_UNCONFIRMED};
+use clean_slate_documents::store::{describe, DocStore, Store, SAVE_TEMP, SAVE_UNCONFIRMED};
 use clean_slate_native_abi::directory::{
     app_state_directory_id, entry_object_id, DirectoryTable, DOCUMENTS_DIRECTORY_ID,
 };
 use clean_slate_native_abi::object::{
     OBJECT_SUBOP_POLL, OBJECT_SUBOP_SUBMIT_AT, SYSCALL_NR_CAP_OBJECT,
 };
-use clean_slate_native_abi::status::{STATUS_EIO, STATUS_ENOSPC};
+use clean_slate_native_abi::status::{STATUS_EAGAIN, STATUS_EIO, STATUS_ENOSPC};
 use clean_slate_runtime::fake::FakeKernel;
 use clean_slate_runtime::storage::{Directory, Folder, Object};
 use clean_slate_runtime::{Error, Syscalls};
@@ -214,11 +214,22 @@ fn a_save_refused_at_any_request_leaves_the_file_as_it_was() {
     for kind in [Kind::Folder, Kind::Table] {
         let requests = requests_of_a_save(kind);
         assert!(requests >= 6, "{kind:?}: {requests} requests");
-        for status in [STATUS_ENOSPC, STATUS_EIO] {
+        // #665: `EAGAIN` is the kernel's queue having no slot for the request.
+        for status in [STATUS_ENOSPC, STATUS_EIO, STATUS_EAGAIN] {
             for n in 1..=requests {
                 let mut store = store(kind);
                 store.sys_mut().faults = vec![(n, Fault::Refuse(status))];
-                if store.write(NAME, &new_text()).is_ok() {
+                let written = store.write(NAME, &new_text());
+                if status == STATUS_EAGAIN {
+                    // A busy queue is never "out of space", nor a reason a save needs room
+                    // for a second copy.
+                    assert!(!store.needed_room_for_a_copy(), "{kind:?} request {n}");
+                    if let Err(error) = written {
+                        assert_eq!(error, Error::WouldBlock, "{kind:?} request {n}");
+                        assert_eq!(describe(error), "storage is busy; try again");
+                    }
+                }
+                if written.is_ok() {
                     // A refusal the save can do without (a lookup of how long the old file
                     // was, the best-effort emptying of a replaced table entry): saved, whole.
                     assert!(

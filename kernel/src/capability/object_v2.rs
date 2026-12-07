@@ -155,7 +155,7 @@ pub(super) fn submit_v2_for(submit: V2Submit, bytes: &[u8; V2_HEADER_BYTES]) -> 
     let ((epoch, directory, unledgered), record) = match authorized {
         Ok(authorized) => authorized,
         Err(error) => {
-            log_deny(holder, header.object_id, op, error);
+            log_submit_deny(holder, header.object_id, op, error);
             return error.syscall_status();
         }
     };
@@ -1471,7 +1471,7 @@ mod tests {
                 0,
                 root.encode(),
             ),
-            SYSCALL_ENOSPC
+            STATUS_EAGAIN
         );
         for other in others.chain([HolderId(OTHER)]) {
             queue_mut().reclaim_for_holder_releasing(other, object_io::unpin);
@@ -1506,7 +1506,7 @@ mod tests {
                 0,
                 root.encode(),
             ),
-            SYSCALL_ENOSPC
+            STATUS_EAGAIN
         );
         let v1 = ObjectSubmitAt {
             op: OBJECT_OP_READ_AT,
@@ -1515,7 +1515,7 @@ mod tests {
             buffer: root.encode(),
             ..ObjectSubmitAt::default()
         };
-        assert_eq!(submit_staged(HolderId(CLIENT), &v1, 0), SYSCALL_ENOSPC);
+        assert_eq!(submit_staged(HolderId(CLIENT), &v1, 0), STATUS_EAGAIN);
         assert_eq!(
             occupied(),
             OBJECT_REQUEST_SLOTS - 1,
@@ -1546,7 +1546,7 @@ mod tests {
                 0,
                 root.encode(),
             ),
-            SYSCALL_ENOSPC
+            STATUS_EAGAIN
         );
         // A v1 request through the buffer, the same.
         let v1 = ObjectSubmitAt {
@@ -1556,7 +1556,7 @@ mod tests {
             buffer: root.encode(),
             ..ObjectSubmitAt::default()
         };
-        assert_eq!(submit_staged(HolderId(CLIENT), &v1, 0), SYSCALL_ENOSPC);
+        assert_eq!(submit_staged(HolderId(CLIENT), &v1, 0), STATUS_EAGAIN);
         assert_eq!(occupied(), 1, "the refusals take no slot");
         release(id, &mut frames);
         assert!(is_reclaimed(id), "and leave no pin");
@@ -1581,7 +1581,8 @@ mod tests {
     /// #649: a client looping submits at its cap is refused as a full queue refuses it: the
     /// refusal writes no audit record and no console line. What each attempt writes is its
     /// capability check's, as for any submit: a use record the ring merges into the one it
-    /// holds, and the allowed line.
+    /// holds, and the allowed line, which #665 folds: the first is printed, the repeats are
+    /// counted, and the count is printed when the client exits.
     #[test]
     fn a_flood_of_submits_at_the_cap_adds_no_record_or_line_of_its_own() {
         let mut frames = test_frames(64);
@@ -1589,33 +1590,33 @@ mod tests {
         let home = grant(CLIENT, ResourceRef::object(HOME), ALL);
         write_buffer(id, 0, b"note");
         let header = header_for(V2Op::Lookup);
+        crate::diagnostics::log::capture_test_log();
         let held = submit_through(home, root.encode(), 256, &header);
         assert!(!clean_slate_native_abi::status::is_status(held));
-        assert_eq!(
-            submit_through(home, root.encode(), 256, &header),
-            SYSCALL_ENOSPC
-        );
         let first = newest_sequence();
-        crate::diagnostics::log::capture_test_log();
         const FLOOD: usize = 64;
         for _ in 0..FLOOD {
             assert_eq!(
                 submit_through(home, root.encode(), 256, &header),
-                SYSCALL_ENOSPC
+                STATUS_EAGAIN
             );
         }
         let log = crate::diagnostics::log::take_test_log();
         let records = records_after(first);
         assert!(records.is_empty(), "{records:?}");
         let lines: std::vec::Vec<_> = log.lines().collect();
-        assert_eq!(lines.len(), FLOOD, "{log}");
+        assert_eq!(lines.len(), 1, "{log}");
         assert!(
-            lines
-                .iter()
-                .all(|line| line.starts_with("[CAP ] object allowed holder=61 ")),
+            lines[0].starts_with("[CAP ] object allowed holder=61 "),
             "{log}"
         );
         assert_eq!(occupied(), 1);
+        super::reclaim_object_requests_for_holder(HolderId(CLIENT));
+        let log = crate::diagnostics::log::take_test_log();
+        assert!(
+            log.starts_with(&format!("[CAP ] object repeated x{FLOOD} holder=61\n")),
+            "{log}"
+        );
         drop_requests();
         release(id, &mut frames);
         assert!(is_reclaimed(id));

@@ -21,7 +21,7 @@ use clean_slate_native_abi::object::{
     FILE_ACCESS_PHASE_REPEATS_LOST, OBJECT_SUBOP_REPORT_REPEATS_LOST,
 };
 use clean_slate_native_abi::picker::{OBJECT_SUBOP_PICK, PICK_MODE_OPEN, PICK_MODE_SAVE};
-use clean_slate_native_abi::status::STATUS_ETIMEDOUT;
+use clean_slate_native_abi::status::{STATUS_EAGAIN, STATUS_ETIMEDOUT};
 use clean_slate_native_abi::storage_v2::{
     OBJECT_OP_V2_REQUEST, OBJECT_REQUEST_V2, OBJECT_SUBOP_SUBMIT_V2, V2_FRAME_PAYLOAD_BYTES,
 };
@@ -1521,7 +1521,11 @@ pub enum SyscallQueueError {
 impl SyscallQueueError {
     fn syscall_status(self) -> u64 {
         match self {
-            Self::QueueFull => SYSCALL_ENOSPC,
+            // #665: a submit the queue has no slot for is `EAGAIN`, which no completion ever
+            // is (`object_status_to_native` never gives it, `SUBMIT`'s raw object statuses
+            // are small numbers), so a caller tells "busy, try again" from the store's "no
+            // space" by the status alone. It was `ENOSPC` before #665.
+            Self::QueueFull => STATUS_EAGAIN,
             Self::UnauthorizedHolder => SYSCALL_EACCES,
             Self::InvalidRequest | Self::BufferTooSmall | Self::PayloadTooLarge => SYSCALL_EINVAL,
             Self::CompletionStatus(status) => status,
@@ -1590,6 +1594,7 @@ pub(crate) fn recover_object_queue_for_service_holder_exit(holder: HolderId) {
 
 /// Drops all object request slots owned by a client holder that is tearing down.
 pub(crate) fn reclaim_object_requests_for_holder(holder: HolderId) {
+    submit_lines().holder_exit(holder);
     let reclaimed = queue_mut().reclaim_for_holder_releasing(holder, object_io::unpin);
     if reclaimed > 0 {
         kernel_log_fmt(format_args!(
@@ -1630,12 +1635,104 @@ fn log_deny(holder: HolderId, object_id: u64, op: u64, error: CapabilityError) {
 }
 
 fn log_allowed(holder: HolderId, object_id: u64, op: u64) {
-    kernel_log_fmt(format_args!(
-        "[CAP ] object allowed holder={} object={} op={}\n",
-        holder.0,
+    let line = SubmitLine {
+        holder,
         object_id,
-        op_name(op),
-    ));
+        op,
+        denied: None,
+    };
+    if submit_lines().print(line) {
+        kernel_log_fmt(format_args!(
+            "[CAP ] object allowed holder={} object={} op={}\n",
+            holder.0,
+            object_id,
+            op_name(op),
+        ));
+    }
+}
+
+/// [`log_deny`] for a client's submit (`SUBMIT`, `SUBMIT_AT`, `SUBMIT_V2`), folded as
+/// [`SubmitLines`] says.
+fn log_submit_deny(holder: HolderId, object_id: u64, op: u64, error: CapabilityError) {
+    let line = SubmitLine {
+        holder,
+        object_id,
+        op,
+        denied: Some(deny_reason_name(error)),
+    };
+    if submit_lines().print(line) {
+        log_deny(holder, object_id, op, error);
+    }
+}
+
+/// One console line of a client's submit: its capability check's outcome.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SubmitLine {
+    holder: HolderId,
+    object_id: u64,
+    op: u64,
+    /// The deny reason; `None` for an allowed submit.
+    denied: Option<&'static str>,
+}
+
+/// #665: the `[CAP ] object allowed` and `[CAP ] deny` lines of clients' submits, folded as
+/// #638 folds the picker's deny lines. A line exactly like the last one printed (same holder,
+/// object, op and outcome) with no other submit line between is not printed but counted, so a
+/// client looping one submit (a refused one, or one the busy queue keeps refusing after its
+/// check passed) prints its line once. The count is printed as `[CAP ] object repeated x<n>
+/// holder=<pid>` before the next submit line that is printed, or when that holder exits,
+/// whichever comes first. Any other line is printed, so the first occurrence of every line,
+/// and every line that differs from the one before it, is on the console. The audit records
+/// are not affected: every submit's capability check is recorded as before.
+struct SubmitLines {
+    last: Option<SubmitLine>,
+    /// Lines like `last` not printed.
+    folded: u32,
+}
+
+impl SubmitLines {
+    const fn new() -> Self {
+        Self {
+            last: None,
+            folded: 0,
+        }
+    }
+
+    /// Whether to print `line`; prints the count of the lines folded before it first.
+    fn print(&mut self, line: SubmitLine) -> bool {
+        if self.last == Some(line) {
+            self.folded = self.folded.saturating_add(1);
+            return false;
+        }
+        self.flush();
+        self.last = Some(line);
+        true
+    }
+
+    /// Prints the count of folded lines, if any, and starts afresh.
+    fn flush(&mut self) {
+        if let (Some(last), folded @ 1..) = (self.last, self.folded) {
+            kernel_log_fmt(format_args!(
+                "[CAP ] object repeated x{folded} holder={}\n",
+                last.holder.0
+            ));
+        }
+        self.last = None;
+        self.folded = 0;
+    }
+
+    /// `holder` is exiting: its folded lines are counted now, as no line of its follows.
+    fn holder_exit(&mut self, holder: HolderId) {
+        if self.last.is_some_and(|last| last.holder == holder) {
+            self.flush();
+        }
+    }
+}
+
+static SUBMIT_LINES: GlobalCell<SubmitLines> = GlobalCell::new(SubmitLines::new());
+
+fn submit_lines() -> &'static mut SubmitLines {
+    unsafe { &mut *SUBMIT_LINES.get() }
 }
 
 fn log_grant(holder: HolderId, object_id: u64, rights: Rights) {
@@ -1989,7 +2086,7 @@ fn handle_submit(frame: &mut SyscallContext) {
     let (epoch, directory, _) = match authorize_object_op(raw_handle, object_id, op, 0) {
         Ok(authorized) => authorized,
         Err(error) => {
-            log_deny(holder, object_id, op, error);
+            log_submit_deny(holder, object_id, op, error);
             frame.rax = error.syscall_status();
             return;
         }
@@ -2059,7 +2156,7 @@ fn handle_submit_at(frame: &mut SyscallContext) {
         match authorize_object_op(raw_handle, submit.object_id, submit.op, submit.offset) {
             Ok(authorized) => authorized,
             Err(error) => {
-                log_deny(holder, submit.object_id, submit.op, error);
+                log_submit_deny(holder, submit.object_id, submit.op, error);
                 frame.rax = error.syscall_status();
                 return;
             }
@@ -5424,8 +5521,76 @@ mod tests {
         assert!(queue.slots.iter().all(|slot| slot.state == SlotState::Free));
     }
 
+    /// #665: a client looping one submit prints its line once; the repeats are counted and the
+    /// count is printed before the next submit line printed, or at the client's exit. A line
+    /// that differs from the one before it (another holder, object, op or outcome) is always
+    /// printed, so an earlier line repeated after another one is printed again (as the M6.8
+    /// lane expects of `holder=3 object=7 op=read`). Without the fold the first assertion sees
+    /// 64 lines.
     #[test]
-    fn queue_full_returns_enospc_status() {
+    fn a_looping_clients_submit_lines_are_folded_and_counted() {
+        crate::diagnostics::log::capture_test_log();
+        let denied = CapabilityError::MissingRight;
+        for _ in 0..64 {
+            log_submit_deny(HolderId(5), 7, OBJECT_OP_WRITE_AT, denied);
+        }
+        assert_eq!(
+            crate::diagnostics::log::take_test_log(),
+            "[CAP ] deny holder=5 object=7 op=write-at reason=missing-right\n",
+            "one line for 64 refused submits"
+        );
+        for _ in 0..3 {
+            log_allowed(HolderId(5), 7, OBJECT_OP_WRITE_AT);
+        }
+        log_allowed(HolderId(6), 7, OBJECT_OP_READ_AT);
+        log_allowed(HolderId(5), 7, OBJECT_OP_WRITE_AT);
+        assert_eq!(
+            crate::diagnostics::log::take_test_log(),
+            "[CAP ] object repeated x63 holder=5\n\
+             [CAP ] object allowed holder=5 object=7 op=write-at\n\
+             [CAP ] object repeated x2 holder=5\n\
+             [CAP ] object allowed holder=6 object=7 op=read-at\n\
+             [CAP ] object allowed holder=5 object=7 op=write-at\n",
+            "the counts first, and every line unlike the one before it"
+        );
+        // The outcome is part of the line: an allowed submit after a refused one prints.
+        log_submit_deny(HolderId(5), 7, OBJECT_OP_WRITE_AT, denied);
+        log_allowed(HolderId(5), 7, OBJECT_OP_WRITE_AT);
+        log_allowed(HolderId(5), 7, OBJECT_OP_WRITE_AT);
+        assert_eq!(crate::diagnostics::log::take_test_log().lines().count(), 2);
+        // Another holder's exit leaves the count; the looping holder's prints it.
+        reclaim_object_requests_for_holder(HolderId(6));
+        assert_eq!(crate::diagnostics::log::take_test_log(), "");
+        reclaim_object_requests_for_holder(HolderId(5));
+        assert_eq!(
+            crate::diagnostics::log::take_test_log(),
+            "[CAP ] object repeated x1 holder=5\n"
+        );
+        // After the exit the same line is the first again.
+        log_allowed(HolderId(5), 7, OBJECT_OP_WRITE_AT);
+        assert_eq!(crate::diagnostics::log::take_test_log().lines().count(), 1);
+        // The count's line fits a console message at its largest.
+        let mut lines = SubmitLines::new();
+        let line = SubmitLine {
+            holder: HolderId(u64::MAX),
+            object_id: 7,
+            op: OBJECT_OP_READ,
+            denied: None,
+        };
+        assert!(lines.print(line));
+        lines.folded = u32::MAX;
+        assert!(!lines.print(line));
+        lines.flush();
+        let count = crate::diagnostics::log::take_test_log();
+        assert_eq!(
+            count,
+            format!("[CAP ] object repeated x{} holder={}\n", u32::MAX, u64::MAX)
+        );
+        assert!(count.len() <= 64, "{count:?}");
+    }
+
+    #[test]
+    fn queue_full_returns_eagain_status() {
         let mut queue = ObjectRequestQueue::new();
         // #649: every client's slot and the package loader's.
         for client in 0..OBJECT_CLIENT_SLOTS_TOTAL as u64 {
@@ -5444,10 +5609,7 @@ mod tests {
             queue.submit_kernel_load_at(HolderId(70), OBJECT_OP_READ_AT, 1, 0, 0, &[0; 8]),
             Err(SyscallQueueError::QueueFull)
         );
-        assert_eq!(
-            SyscallQueueError::QueueFull.syscall_status(),
-            SYSCALL_ENOSPC
-        );
+        assert_eq!(SyscallQueueError::QueueFull.syscall_status(), STATUS_EAGAIN);
     }
 
     #[test]

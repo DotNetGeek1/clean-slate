@@ -4,6 +4,14 @@
 
 pub use clean_slate_capability::syscall_abi::SYSCALL_NR_CAP_OBJECT;
 
+/// A submit (this, [`OBJECT_SUBOP_SUBMIT_AT`], and `storage_v2::OBJECT_SUBOP_SUBMIT_V2`) the
+/// kernel's request queue has no slot for returns `EAGAIN` (`crate::status::STATUS_EAGAIN`):
+/// the caller holds its one slot, or other clients hold every slot clients may (#649). Nothing
+/// was queued, nothing changed, and no shared buffer stays pinned, so the same submit may be
+/// made again later. No completion is ever `EAGAIN`, so the status alone says "busy": the
+/// store's own "no space" (its live-byte budget) is `ENOSPC` at the poll. Before #665 a queue
+/// refusal was `ENOSPC` too; a client built then sees `EAGAIN` where it saw `ENOSPC` (the
+/// runtime has always read `EAGAIN` as `Error::WouldBlock`).
 pub const OBJECT_SUBOP_SUBMIT: u64 = 1;
 /// `rsi` = request id, `rdx` = output capacity, `r10` = output pointer, `r8` = deadline
 /// (absolute `WORK_SET` `NOW` nanoseconds, [`OBJECT_POLL_NO_DEADLINE`] = wait until
@@ -671,6 +679,18 @@ mod tests {
             .payload_len(),
             0
         );
+    }
+
+    /// #665: no completion polls `EAGAIN`, which a submit returns only when the queue has no
+    /// slot for it: every object status maps elsewhere, and the raw ones `SUBMIT` keeps are
+    /// small numbers.
+    #[test]
+    fn no_completion_status_is_the_queue_refusal() {
+        use crate::status::STATUS_EAGAIN;
+        for status in (0..=4096).chain([u64::MAX, STATUS_EAGAIN]) {
+            assert_ne!(object_status_to_native(status), STATUS_EAGAIN, "{status}");
+        }
+        const { assert!(OBJECT_STATUS_REFUSED < 4096) };
     }
 
     #[test]
