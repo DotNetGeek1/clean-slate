@@ -15,12 +15,15 @@
 //!
 //! - an operation that fails validation before it writes anything is answered alone, its
 //!   failure recorded as its outcome in the group's commit, and the group goes on;
-//! - a budget refusal (`NoSpace`, `TooLarge`) of an operation that is not first in the
-//!   transaction may depend on what the members before it did (pages they freed or took), so
-//!   it and everything after it wait for the next transaction, whether or not it wrote; only
-//!   an operation that is first records such a failure. Each deferral commits the members
-//!   before it and the deferred operation is first next time, so nothing loops or starves,
-//!   and queue order is kept;
+//! - a budget refusal of an operation that is not first in the transaction may depend on what
+//!   the members before it did (pages they freed or took), so it and everything after it
+//!   wait for the next transaction, whether or not it wrote; only an operation that is first
+//!   records such a failure. A budget refusal is one its check marked with
+//!   [`ObjectWriter::refuse_for_budget`] (the client still sees `NoSpace` or `TooLarge`), or
+//!   an engine `NoSpace`/`TooLarge` that poisoned the object writer mid-write; a semantic
+//!   refusal (the depth limit, ID exhaustion) is recorded at once and never cuts the group.
+//!   Each deferral commits the members before it and the deferred operation is first next
+//!   time, so nothing loops or starves, and queue order is kept;
 //! - an operation that fails after it wrote (a later mutation of the same operation, or an
 //!   engine error that poisoned the transaction) cannot be cut out of a staged transaction,
 //!   so the transaction is discarded (nothing was written) and rebuilt from the same base
@@ -50,8 +53,13 @@
 //! boot epoch E keeps the records of boots E and E − 1, so a client that crashed with the
 //! previous boot can still inquire. Records of older boots are removed by ordinary
 //! transactions of their own, at most [`RETIRE_BATCH`] per commit (smaller if the volume
-//! refuses), which [`Coordinator::run_once`] runs when nothing is queued; a refused batch
-//! waits and never fails or stalls the boot. The boot epoch's own commit comes first, alone,
+//! refuses), which [`Coordinator::run_once`] runs only when nothing is queued; a refused batch
+//! waits and never fails or stalls the boot. Under a queue that never empties retirement
+//! would wait for ever, so the storage service (#550) must call [`Coordinator::run`] (which
+//! retires once the queue drains) or an idle [`Coordinator::run_once`] whenever it has no
+//! request to submit; [`Coordinator::retiring`] says how much waits. A removal commit that
+//! poisons the writer is reported by [`Coordinator::is_poisoned`], never by turning
+//! completions already collected into an error. The boot epoch's own commit comes first, alone,
 //! so it is durable before any admission. Unfinished retirement is safe: the records waiting
 //! for removal belong to sessions that are never admitted (their epoch is older), they do not
 //! count against the bound, and inquiry answers [`ObjectError::UnknownOutcome`] for them
@@ -72,8 +80,12 @@
 //!    coordinator refuses it for the rest of its life, but after its record is removed and the
 //!    service restarts ([`Coordinator::resume`]) nothing durable remembers it, and its
 //!    sequence 1 would run again;
-//! 3. [`Coordinator::resume`] is called only for the boot epoch whose
-//!    [`Coordinator::start_boot`] succeeded on this boot.
+//! 3. every new boot calls [`Coordinator::start_boot`], never [`Coordinator::resume`], and
+//!    `resume` is called only for the boot epoch whose `start_boot` succeeded on this boot.
+//!
+//! Clause 1 relies on uniqueness within a boot, not on any order of session numbers. The
+//! coordinator's in-memory set of ended sessions grows by one entry per session ended in the
+//! current boot.
 //!
 //! What the engine itself enforces: sessions of another boot epoch are refused, sequences
 //! never go back against the durable record, and within one coordinator's life an ended
@@ -95,9 +107,11 @@
 //! incompatible feature [`INCOMPAT_OUTCOME_RECORDS`]: an engine that does not know them
 //! refuses the mount.
 //!
-//! A record whose generation is above the volume's means the volume went back behind an
-//! acknowledged outcome: the coordinator refuses to open (or to read the record),
-//! [`ObjectError::Corrupt`], rather than serve it. A 0x05 record on a volume without
+//! A record whose generation is above the volume's was written by no commit of this volume's
+//! history: the coordinator refuses to open (or to read the record), [`ObjectError::Corrupt`],
+//! rather than serve it. That catches an inconsistent or planted tree; it is not rollback
+//! detection (a copy-on-write rollback simply lacks the newer record): mount's rule never to
+//! fall back behind an acknowledged generation (#541) is what protects against rollback. A 0x05 record on a volume without
 //! [`INCOMPAT_OUTCOME_RECORDS`] is refused too ([`ObjectError::Unsupported`];
 //! [`check_outcome_records`] reports it).
 //!
@@ -640,8 +654,13 @@ enum Attempt {
         generation: u64,
         results: Vec<Result<Vec<u8>, ObjectError>>,
     },
-    /// The operation at `index` failed after it wrote: discard and rebuild.
-    Rebuild { index: usize, error: ObjectError },
+    /// The operation at `index` failed after it wrote, or was refused for the budget: discard
+    /// and rebuild, deferring it and those after it when `defer`, else recording its failure.
+    Rebuild {
+        index: usize,
+        error: ObjectError,
+        defer: bool,
+    },
     /// Refused before anything was written.
     Refused(ObjectError),
     /// The object layer refused to open the transaction: every member is refused.
@@ -1085,13 +1104,22 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
             .transpose()
     }
 
-    /// Runs group commits until nothing is queued or left to retire, and returns every
-    /// completion.
+    /// Runs group commits until nothing is queued, then removal batches until nothing is left
+    /// to retire (or a batch is refused), and returns every completion. It returns an error
+    /// only when it collected no completion; once it has some, a later failure (a removal
+    /// commit that poisons the writer) ends the run with what it collected, and shows in
+    /// [`Coordinator::is_poisoned`].
     pub fn run(&mut self) -> Result<Vec<Completion>, ObjectError> {
         let mut all = Vec::new();
         while !self.queue.is_empty() || !self.retiring.is_empty() {
             let before = (self.queue.len(), self.retiring.len());
-            let done = self.run_once()?;
+            let done = match self.run_once() {
+                Ok(done) => done,
+                // Never an error once a completion was collected: those were reported durable
+                // and stay so; a poisoning shows in `is_poisoned`.
+                Err(_) if !all.is_empty() => break,
+                Err(error) => return Err(error),
+            };
             let stuck = done.is_empty() && before == (self.queue.len(), self.retiring.len());
             all.extend(done);
             if stuck {
@@ -1141,9 +1169,12 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
                     }
                     return Ok(completions);
                 }
-                Attempt::Rebuild { index, error } => {
-                    let budget = matches!(error, ObjectError::NoSpace | ObjectError::TooLarge);
-                    if budget && index > 0 {
+                Attempt::Rebuild {
+                    index,
+                    error,
+                    defer,
+                } => {
+                    if defer {
                         for member in members.drain(index..).rev() {
                             self.queue.push_front(member);
                         }
@@ -1205,9 +1236,12 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
                     }
                     return Ok(());
                 }
+                // Housekeeping never turns into an error for the caller (it may already hold
+                // durable completions from the same `run`): the poisoning shows in
+                // `is_poisoned`, and every later call fails as poisoned.
                 Attempt::Poisoned => {
                     self.poisoned = true;
-                    return Err(ObjectError::UnknownOutcome);
+                    return Ok(());
                 }
                 _ if size > 1 => size /= 4,
                 _ => return Ok(()),
@@ -1254,24 +1288,33 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
                             ObjectFaults::default()
                         });
                     }
+                    writer.take_budget_refusal();
                     let ran = if faults.budget_refused(&member.session, index) {
-                        Err((0, ObjectError::TooLarge))
+                        Err((0, writer.refuse_for_budget(ObjectError::TooLarge)))
                     } else {
                         run_operation(&mut writer, &member.mutations)
                     };
                     match ran {
                         Ok(result) => results.push(Ok(result)),
                         Err((at, error)) => {
-                            let wrote =
-                                writer.poisoned().is_some() || (at > 0 && !faults.skips_rebuild());
+                            let poisoned = writer.poisoned().is_some();
+                            let wrote = poisoned || (at > 0 && !faults.skips_rebuild());
                             // A budget refusal can depend on what earlier members of the
-                            // transaction did (pages they freed or took), so one that is not
-                            // first waits for the next transaction even if it wrote nothing;
-                            // only a member that is first records it as its outcome.
-                            let budget =
-                                matches!(error, ObjectError::NoSpace | ObjectError::TooLarge);
-                            if wrote || (budget && index > 0) {
-                                rebuild = Some((index, error));
+                            // transaction did (pages they freed or took): one that is not
+                            // first waits for the next transaction, whether or not it wrote,
+                            // and only a member that is first records it. A budget refusal is
+                            // one its check marked (`refuse_for_budget`), or an engine
+                            // `NoSpace`/`TooLarge` that poisoned the writer mid-write.
+                            // Semantic refusals (depth, ID exhaustion) are recorded at once.
+                            let budget = writer.take_budget_refusal()
+                                || (poisoned
+                                    && matches!(
+                                        error,
+                                        ObjectError::NoSpace | ObjectError::TooLarge
+                                    ));
+                            let defer = budget && index > 0;
+                            if wrote || defer {
+                                rebuild = Some((index, error, defer));
                                 return Err(SlateError::Unsupported);
                             }
                             results.push(Err(error));
@@ -1311,8 +1354,12 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
             }
             Ok(())
         });
-        if let Some((index, error)) = rebuild {
-            return Attempt::Rebuild { index, error };
+        if let Some((index, error, defer)) = rebuild {
+            return Attempt::Rebuild {
+                index,
+                error,
+                defer,
+            };
         }
         if let Some(error) = not_opened {
             return Attempt::NotOpened(error);
@@ -1390,7 +1437,8 @@ fn durable_sessions<D: BlockDevice>(
 }
 
 /// Decodes an outcome record of a volume at `generation`. A record published after that
-/// generation means the volume went back behind it: refused ([`ObjectError::Corrupt`]), as an
+/// generation belongs to no commit of this volume's history (an inconsistent or planted tree,
+/// not a rollback, which would lack the record): refused ([`ObjectError::Corrupt`]), as an
 /// object record whose revision is after the generation being read is (#542).
 fn decode_current(value: &[u8], generation: u64) -> Result<Outcome, ObjectError> {
     let outcome = Outcome::decode(value)?;

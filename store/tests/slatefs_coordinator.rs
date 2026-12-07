@@ -1203,33 +1203,50 @@ fn a_read_only_mount_retires_nothing() {
     assert_eq!(device.flush_count(), flushes);
 }
 
+/// What a third boot's clients were told.
+#[derive(Default)]
+struct Told {
+    /// Durable completions.
+    acked: Vec<(SessionId, Outcome)>,
+    /// Requests answered `Unknown`.
+    unknown: Vec<SessionId>,
+}
+
 /// The third boot of a volume with more boot-1 records than one batch: start, three client
-/// requests, and retirement in several commits. Returns the acknowledged outcomes.
-fn third_boot(device: FaultDevice) -> Vec<(SessionId, Outcome)> {
-    let mut acked = Vec::new();
+/// requests, and retirement in several commits.
+fn third_boot(device: FaultDevice) -> Told {
+    let mut told = Told::default();
     let Ok(volume) = Volume::mount(device, MountOptions::default()) else {
-        return acked;
+        return told;
     };
     let Ok(mut coord) = Coordinator::start_boot(volume, Nfc, CoordinatorOptions::default()) else {
-        return acked;
+        return told;
     };
     for n in 0..3u64 {
         let session = SessionId::new(3, 7000 + n);
         if coord.admit(session).is_err() {
-            return acked;
+            return told;
         }
         submit(&mut coord, session, 1, vec![create(&format!("c{n}"))]);
         let Ok(done) = coord.run() else {
-            return acked;
+            // `run` fails only before it attempted anything (a coordinator already poisoned),
+            // so the request cannot be durable; it is deliberately not counted as told. An
+            // older `run` that failed after committing a group would leave a durable request
+            // its client never heard of, and the check below catches that.
+            return told;
         };
         for completion in done {
-            if let Disposition::Durable(outcome) = completion.disposition {
-                acked.push((completion.session, outcome));
+            match completion.disposition {
+                Disposition::Durable(outcome) => told.acked.push((completion.session, outcome)),
+                _ => told.unknown.push(completion.session),
             }
+        }
+        if coord.is_poisoned() {
+            return told;
         }
     }
     let _ = coord.run();
-    acked
+    told
 }
 
 #[test]
@@ -1240,8 +1257,8 @@ fn a_crash_during_retirement_resumes_and_keeps_the_current_and_previous_boots() 
     let image = device.durable_image();
     let clean = DISK.device_from_image(&image);
     let start = clean.log().len();
-    let acked = third_boot(clean.clone());
-    assert_eq!(acked.len(), 3);
+    let told = third_boot(clean.clone());
+    assert_eq!(told.acked.len(), 3);
     let end = clean.log().len();
     let mut cases = 0;
     for at in start..end {
@@ -1255,7 +1272,8 @@ fn a_crash_during_retirement_resumes_and_keeps_the_current_and_previous_boots() 
                 ..FaultConfig::default()
             },
         );
-        let acked = third_boot(crashed.clone());
+        let told = third_boot(crashed.clone());
+        let acked = &told.acked;
         let pending = crashed.pending().len();
         for plan in [Vec::new(), (0..pending).map(CrashStep::Persist).collect()] {
             cases += 1;
@@ -1280,9 +1298,20 @@ fn a_crash_during_retirement_resumes_and_keeps_the_current_and_previous_boots() 
                     "{context}"
                 );
             }
-            // No acknowledged record of the current boot was removed.
-            for (session, outcome) in &acked {
+            // No acknowledged record of the current boot was removed, and every current-boot
+            // record found was either acknowledged or answered `Unknown`: no durable request
+            // went unreported (a housekeeping failure after it must not hide its completion).
+            for (session, outcome) in acked {
                 assert_eq!(&coord.inquire(*session, 1).unwrap(), outcome, "{context}");
+            }
+            for n in 0..3u64 {
+                let session = SessionId::new(3, 7000 + n);
+                if coord.inquire(session, 1).is_ok() {
+                    assert!(
+                        acked.iter().any(|(s, _)| *s == session) || told.unknown.contains(&session),
+                        "{context}: {session:?} is durable but its client was told nothing"
+                    );
+                }
             }
             let (mut volume, _) = coord.into_parts();
             // Boot 2's records and boot 3's acknowledged ones, plus any boot-3 request whose
@@ -1299,4 +1328,94 @@ fn a_crash_during_retirement_resumes_and_keeps_the_current_and_previous_boots() 
         "retirement crashes: {} operations, {cases} cases",
         end - start
     );
+}
+
+#[test]
+fn a_removal_commit_that_poisons_after_a_group_keeps_the_group_s_completions() {
+    let (device, _, coord) = boots_with_records(2, 3, CoordinatorOptions::default());
+    drop(coord);
+    let mut coord = boot(device.clone(), CoordinatorOptions::default());
+    assert!(coord.retiring() > 0, "boot 1's records wait for removal");
+    let client = SessionId::new(3, 9000);
+    coord.admit(client).unwrap();
+    submit(&mut coord, client, 1, vec![create("grouped")]);
+    // The group commit takes three flushes; the removal commit after it, in the same `run`,
+    // fails at its first flush, after its pages were written.
+    let removal_flush = device.flush_count() + 3;
+    device.configure(|config| {
+        config.failed_flushes = vec![FailedFlush {
+            flush: removal_flush,
+            error: BlockIoError::Transport(BlockTransportError::DeviceFault),
+        }];
+    });
+    let done = coord.run().unwrap();
+    assert_eq!(done.len(), 1, "the group's completion is returned");
+    let outcome = durable(&done[0]);
+    assert_eq!(outcome.status, STATUS_OK);
+    assert!(coord.is_poisoned());
+    assert_eq!(coord.run(), Err(ObjectError::UnknownOutcome));
+    drop(coord);
+    device.configure(|config| config.failed_flushes.clear());
+    // A reopen agrees with what the client was told.
+    let mut coord =
+        Coordinator::resume(mount(device), Nfc, CoordinatorOptions::default(), 3).unwrap();
+    assert_eq!(coord.inquire(client, 1).unwrap(), outcome);
+    assert!(exists(&mut coord, "grouped"));
+    coord.run().unwrap();
+    assert_eq!(coord.retiring(), 0);
+}
+
+#[test]
+fn a_semantic_too_large_at_index_one_is_recorded_in_the_same_commit() {
+    let (device, mut coord) = setup(CoordinatorOptions::default());
+    // A chain of folders down to the depth limit.
+    let admin = SessionId::new(1, 1);
+    let mut folder = A;
+    for depth in 0..64u64 {
+        let outcome = request(
+            &mut coord,
+            admin,
+            depth + 2,
+            vec![Mutation::Create {
+                scope: Scope::dataset(A),
+                folder,
+                name: format!("d{depth}").into_bytes(),
+                kind: ObjectKind::Folder,
+                expected_revision: None,
+            }],
+        );
+        assert_eq!(outcome.status, STATUS_OK, "depth {depth}");
+        folder = ResultObject::decode(&outcome.result).unwrap().id;
+    }
+    let sessions: Vec<SessionId> = (0..3).map(|n| SessionId::new(1, 9100 + n)).collect();
+    for session in &sessions {
+        coord.admit(*session).unwrap();
+    }
+    submit(&mut coord, sessions[0], 1, vec![create("shallow")]);
+    submit(
+        &mut coord,
+        sessions[1],
+        1,
+        vec![Mutation::Create {
+            scope: Scope::dataset(A),
+            folder,
+            name: b"too-deep".to_vec(),
+            kind: ObjectKind::File,
+            expected_revision: None,
+        }],
+    );
+    submit(&mut coord, sessions[2], 1, vec![create("after")]);
+    let before = device.flush_count();
+    let done = coord.run_once().unwrap();
+    assert_eq!(done.len(), 3, "the group is not cut: {done:?}");
+    assert_eq!(device.flush_count() - before, 3, "one commit");
+    let generation = durable(&done[0]).generation;
+    assert!(done.iter().all(|c| durable(c).generation == generation));
+    assert_eq!(
+        durable(&done[1]).failure(),
+        Some(ObjectError::TooLarge.status())
+    );
+    assert_eq!(durable(&done[0]).status, STATUS_OK);
+    assert_eq!(durable(&done[2]).status, STATUS_OK);
+    assert_eq!(coord.queued(), 0);
 }
