@@ -25,7 +25,7 @@ use clean_slate_capability::{
     AuditEvent, AuditKind, AuditOutcome, ResourceClass, Rights, AUDIT_EVENT_SIZE_BYTES,
 };
 use clean_slate_native_abi::directory::is_entry_of;
-use clean_slate_native_abi::object::OBJECT_SERVICE_ROLE_ID;
+use clean_slate_native_abi::object::{FILE_ACCESS_PHASE_NAME, OBJECT_SERVICE_ROLE_ID};
 use clean_slate_native_abi::status::STATUS_ENOENT;
 use clean_slate_runtime::storage::{Directory, Entry, Object};
 use clean_slate_runtime::{Error, Syscalls};
@@ -201,8 +201,13 @@ impl StoredRecord {
 /// never go quiet. Not kept, then: the reader's own allowed uses of the log and of its store,
 /// and any holder's allowed uses of the object-service role or of a block device, which are
 /// the storage service serving requests (every client's request is kept as the client's use
-/// of its own object capability). Everything else is kept, every denial included.
+/// of its own object capability). Nor is a file's name record (#625, [`is_file_name_record`]):
+/// the ledger index takes it, and the chain keeps no file names. Everything else is kept, every
+/// denial included.
 pub fn worth_keeping(event: &[u8; AUDIT_EVENT_SIZE_BYTES], reader: u64, store: u64) -> bool {
+    if is_file_name_record(event) {
+        return false;
+    }
     let outcome = offset_of!(AuditEvent, outcome) + offset_of!(AuditOutcome, tag);
     let allowed_use = event[offset_of!(AuditEvent, kind)] == AuditKind::Authorize as u8
         && event[outcome] == AuditOutcome::TAG_ALLOWED;
@@ -227,6 +232,19 @@ pub fn worth_keeping(event: &[u8; AUDIT_EVENT_SIZE_BYTES], reader: u64, store: u
     let uses_store = class == ResourceClass::PersistentObject as u8
         && (resource == store || is_entry_of(store, resource));
     !(reads_log || uses_store)
+}
+
+/// #625: whether `event` is the kernel's record of a file's name
+/// (`clean_slate_native_abi::object::FILE_ACCESS_PHASE_NAME`), which follows a file access
+/// record of an app's own folder. The audit service gives it to the ledger index alone: a name
+/// on the chain could be cleared from neither the chain nor (through a rebuild from it) the
+/// index (#624).
+pub fn is_file_name_record(event: &[u8; AUDIT_EVENT_SIZE_BYTES]) -> bool {
+    let outcome = offset_of!(AuditEvent, outcome) + offset_of!(AuditOutcome, tag);
+    event[offset_of!(AuditEvent, kind)] == AuditKind::Access as u8
+        && event[outcome] == AuditOutcome::TAG_ALLOWED
+        && event[offset_of!(AuditEvent, class)] == ResourceClass::PersistentObject as u8
+        && event[offset_of!(AuditEvent, depth)] == FILE_ACCESS_PHASE_NAME
 }
 
 /// Why a segment did not verify.

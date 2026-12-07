@@ -696,16 +696,13 @@ fn load(
 ) -> Result<Node, SlateError> {
     visit.at.check_node()?;
     let mut page = vec![0u8; PAGE_SIZE];
-    store.read_page(visit.at.page, &mut page)?;
-    let node = decode_node(
-        &page,
-        visit.at,
-        &NodeExpectation {
-            tree: identity.tree,
-            owner: identity.owner,
-            level: visit.level,
-        },
-    )?;
+    let expect = NodeExpectation {
+        tree: identity.tree,
+        owner: identity.owner,
+        level: visit.level,
+    };
+    store.read_node(visit.at, &expect, &mut page)?;
+    let node = decode_node(&page, visit.at, &expect)?;
     let (first, last, len) = match &node.body {
         NodeBody::Leaf(records) => (
             records.first().map(|record| record.key.as_slice()),

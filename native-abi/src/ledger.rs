@@ -69,6 +69,20 @@ pub const LEDGER_PAGE_ROWS: usize = 8;
 pub const LEDGER_DISCONNECT_OVERRUN: u32 = 1;
 /// Name bytes a [`FileRow`] carries: a whole directory name.
 pub const LEDGER_FILE_NAME_BYTES: usize = 28;
+/// How much of `name` a ledger file name keeps: all of it when it fits
+/// [`LEDGER_FILE_NAME_BYTES`], else the longest prefix that ends on a character boundary of its
+/// UTF-8 (on a byte boundary when it is not UTF-8).
+pub fn ledger_name_len(name: &[u8]) -> usize {
+    if name.len() <= LEDGER_FILE_NAME_BYTES {
+        return name.len();
+    }
+    match core::str::from_utf8(&name[..LEDGER_FILE_NAME_BYTES]) {
+        Ok(_) => LEDGER_FILE_NAME_BYTES,
+        Err(error) if error.error_len().is_none() => error.valid_up_to(),
+        Err(_) => LEDGER_FILE_NAME_BYTES,
+    }
+}
+
 /// Name bytes a [`DestinationRow`] for a looked-up name carries; a longer name is cut.
 pub const LEDGER_LOOKUP_NAME_BYTES: usize = 24;
 

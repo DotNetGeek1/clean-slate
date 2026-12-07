@@ -48,7 +48,9 @@ use clean_slate_supervisor::audit_reader::{
     emit_line, format_drain_summary, AuditDrain, AuditLogSource, AuditReadBuffer, AuditSink,
     BusyDrains, DrainError, PersistFailure, AUDIT_READ_BATCH, AUDIT_STOP_BUSY_WAIT_NS,
 };
-use clean_slate_supervisor::audit_store::{worth_keeping, AuditStore, Damage, OpenReport};
+use clean_slate_supervisor::audit_store::{
+    is_file_name_record, worth_keeping, AuditStore, Damage, OpenReport,
+};
 use clean_slate_supervisor::ledger::{InstalledNames, LedgerIndex};
 use clean_slate_supervisor::ledger_query::{
     answer, format_clear_recorded, format_cleared, FolderNames,
@@ -144,7 +146,11 @@ impl AuditSink for StoreSink {
             return Ok(());
         };
         let boot = self.store.header().boot;
-        self.index.apply_kept(batch, keep, self.boot_epoch_ns, boot);
+        // #625: file name records go to the index, never to the store.
+        let index_keeps =
+            |event: &[u8; AUDIT_EVENT_SIZE_BYTES]| keep(event) || is_file_name_record(event);
+        self.index
+            .apply_kept(batch, index_keeps, self.boot_epoch_ns, boot);
         // #649: the batch is in the store now and must not be appended again; an index write
         // with no room in the queue keeps its changes for the next drain's write.
         match ledger.after_drain(
@@ -217,8 +223,9 @@ impl LedgerPort {
 
     /// #573: after a drain, walks the app folders whose files had new activity, so such a file
     /// deleted or replaced later is still shown by the name it had. Says what it learned, how
-    /// many children it listed and how long it took, in one line, when it learned a name: a
-    /// lane waits on that line before it replaces a file it made.
+    /// many children it listed and how long it took, in one line, when it learned a name. Since
+    /// #625 a file's create, rename or removal record carries its name already, so a file made
+    /// and replaced before this walk is named without it.
     fn learn_names(&self, sink: &mut StoreSink, emit: &mut impl FnMut(&str)) {
         if sink.ledger.is_none() || !sink.index.wants_names() {
             return;
