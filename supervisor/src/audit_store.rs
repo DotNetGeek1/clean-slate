@@ -410,6 +410,10 @@ impl AuditStore {
             };
             let damage = match verified {
                 Ok(header) if previous.is_none_or(|old| old.head == header.anchor) => {
+                    // #686 review N1: read before the finish, the last request that can fail
+                    // `open` here, so a refusal never follows a finish that committed (whose
+                    // report the next `open`, finding a clean segment, would not repeat).
+                    report.bad_held = nonempty(sys, directory, AUDIT_BAD_NAME)?.map(|bad| bad.len);
                     if unfinished {
                         // #665 review N1: reported whether or not this commit goes through. A
                         // refusal here (its table read, write or commit) leaves the length to
@@ -421,7 +425,6 @@ impl AuditStore {
                             directory.set_len(sys, log.slot, header.entry_len()).err();
                     }
                     report.verified += header.records;
-                    report.bad_held = nonempty(sys, directory, AUDIT_BAD_NAME)?.map(|bad| bad.len);
                     let store = Self {
                         directory,
                         slot: log.slot,

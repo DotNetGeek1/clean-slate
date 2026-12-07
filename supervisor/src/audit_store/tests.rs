@@ -970,9 +970,13 @@ fn a_finish_whose_commit_is_refused_is_still_reported_once() {
         let opened = AuditStore::open(&mut refusing, DIRECTORY);
         let submits = refusing.submits;
         let Ok((mut store, report)) = opened else {
-            // Refused before the finish: open fails as for any refused request, and nothing
-            // was changed or reported.
+            // Refused before the finish's length commit: open fails as for any refused
+            // request, the finish not reported, and the next open finds it unfinished and
+            // reports it. #686 review N1: never a refusal after the finish committed, which
+            // would leave a clean segment and the finish reported by no open.
             assert_eq!(opened.err(), Some(Error::WouldBlock));
+            let (_, again) = AuditStore::open(&mut sys, DIRECTORY).unwrap();
+            assert_eq!(again.finished_commit, Some(9), "submit {refused}");
             continue;
         };
         assert_eq!(report.finished_commit, Some(9), "submit {refused}");
