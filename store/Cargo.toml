@@ -19,7 +19,7 @@ test-fixtures = []
 test-hooks = []
 # The offline v4-to-SlateFS migration (#548): `slatefs_migrate` and the engine's identity-keeping
 # `ObjectWriter::import_object`. Off in the storage service; the store's own tests turn it on.
-slatefs-migration = []
+slatefs-migration = ["dep:sha2"]
 
 [[bin]]
 name = "clean-slate-storage-userspace"
@@ -36,6 +36,10 @@ clean-slate-service-fixtures = { path = "../service-fixtures" }
 # store builds for size (#660).
 clean-slate-store-crypto = { path = "../store-crypto" }
 zeroize = { version = "=1.9.0", default-features = false }
+# The migration manifest's SHA-256 (#548), only with `slatefs-migration` (owner decision: not in
+# the extent crypto crate). The same pinned version as the dev-dependency below; the engine
+# under `src/slatefs/` does not name it.
+sha2 = { version = "=0.10.9", default-features = false, features = ["force-soft"], optional = true }
 
 [dev-dependencies]
 # #532: crash tests run on the sector-level fault device.

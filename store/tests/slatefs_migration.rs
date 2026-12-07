@@ -26,8 +26,8 @@ use clean_slate_store::slatefs::{
     Scope, Volume, OBJECT_ID_BASE, PAGE_SIZE,
 };
 use clean_slate_store::slatefs_migrate::{
-    activation, migrate, verify, Activation, Blocker, Conflict, DatasetRole, Manifest,
-    MigrationError, MigrationNames, Origin, SkipReason, LINUX_TMP_FIRST_ID,
+    blockers, manifest_digest, migrate, verify, Activation, Blocker, Conflict, DatasetRole,
+    Manifest, MigrationError, MigrationNames, Origin, SkipReason, LINUX_TMP_FIRST_ID,
 };
 use clean_slate_store::{ObjectStore, ROOT_FOLDER_ID, TREE_ID_BASE};
 use slatefs_testkit::{format_device, Disk};
@@ -66,6 +66,12 @@ struct Watched {
 }
 
 impl Watched {
+    /// The source attached read-only, as the cutover lane (#554) attaches it.
+    fn read_only(blocks: u64, image: &[u8]) -> Self {
+        let geometry = BlockGeometry::new(BlockDeviceId::new(548), 512, blocks, 8, true).unwrap();
+        Self::new(geometry, image)
+    }
+
     fn new(geometry: BlockGeometry, image: &[u8]) -> Self {
         Self {
             inner: FakeBlockDevice::from_durable_bytes(geometry, image).unwrap(),
@@ -282,6 +288,19 @@ fn the_captured_pre_509_image_migrates_through_the_home_conversion_and_verifies(
         .any(|b| matches!(b, Blocker::AliasesUnsupported { .. })));
     let aliased: Vec<u64> = manifest.aliases.iter().map(|a| a.fixed).collect();
     assert!(aliased.contains(&HOME_DIRECTORY_ID) && aliased.contains(&DOCUMENTS_DIRECTORY_ID));
+    // The fixture's audit object has no table naming it; the audit capability reached it by
+    // range, so it is on the target, recovered, with its bytes.
+    let audit_bytes =
+        ObjectStore::mount(FakeBlockDevice::from_durable_bytes(geometry(256), PRE_509).unwrap())
+            .unwrap()
+            .read_object_by_id(AUDIT_STORE_DIRECTORY_ID + 1)
+            .unwrap();
+    let audit = dataset_of(manifest, DatasetRole::Audit);
+    assert_eq!(
+        dataset_tree(&mut volume, audit).get("recovered-4f0001"),
+        Some(&Some(audit_bytes))
+    );
+    assert!(manifest.skipped.is_empty());
 }
 
 #[test]
@@ -571,20 +590,20 @@ fn app_state_tmp_and_audit_tables_map_to_their_datasets() {
     let files = dataset_tree(&mut volume, app.dataset);
     assert_eq!(files.get("settings"), Some(&Some(b"keep".to_vec())));
     assert_eq!(files.get("never written"), Some(&Some(Vec::new())));
-    assert_eq!(files.len(), 2);
-    assert!(manifest
-        .skipped
-        .iter()
-        .any(|s| s.source_id == entry_object_id(state, 5) && s.reason == SkipReason::Unreachable));
+    // An entry object no slot names is still in the directory's range: recovered whole.
+    let recovered = format!("recovered-{:x}", entry_object_id(state, 5));
+    assert_eq!(files.get(&recovered), Some(&Some(b"no name".to_vec())));
+    assert_eq!(files.len(), 3);
+    assert!(manifest.skipped.is_empty());
 
     let audit = dataset_of(manifest, DatasetRole::Audit);
     assert_eq!(
         dataset_tree(&mut volume, audit).get("segment-0"),
         Some(&Some(b"chain".to_vec()))
     );
-    let scratch = dataset_of(manifest, DatasetRole::Scratch);
+    let tmp = dataset_of(manifest, DatasetRole::Tmp);
     assert_eq!(
-        dataset_tree(&mut volume, scratch).get("tmp/caf\u{e9}.txt"),
+        dataset_tree(&mut volume, tmp).get("tmp/caf\u{e9}.txt"),
         Some(&Some(b"tmp bytes".to_vec()))
     );
     let aliased: Vec<u64> = manifest.aliases.iter().map(|a| a.fixed).collect();
@@ -606,9 +625,12 @@ fn an_empty_store_migrates_to_an_activatable_empty_target() {
     let mut volume = target();
     let migration = migrate(&mut source, &mut volume, &Nfc).unwrap();
     source.assert_untouched(&image);
-    assert_eq!(migration.activation, Activation::Ready);
+    assert!(migration.activation.is_ready());
     assert!(migration.manifest.datasets.is_empty() && migration.manifest.entries.is_empty());
-    assert_eq!(activation(&migration.manifest), Activation::Ready);
+    assert!(blockers(&migration.manifest).is_empty());
+    assert!(verify(&mut volume, &migration.manifest, &Nfc)
+        .unwrap()
+        .is_ready());
 }
 
 #[test]
@@ -641,11 +663,27 @@ fn a_target_that_runs_out_of_space_fails_and_leaves_the_source_identical() {
     format_device(&mut device, &small).unwrap();
     let mut volume = Volume::mount(device, MountOptions::default()).unwrap();
     let mut source = Watched::new(geometry(8192), &image);
-    assert!(matches!(
+    assert_eq!(
         migrate(&mut source, &mut volume, &Nfc),
-        Err(MigrationError::Target(_))
-    ));
+        Err(MigrationError::Target(ObjectError::NoSpace))
+    );
     source.assert_untouched(&image);
+    // What a partial target looks like: the high-water commit landed, the user dataset and
+    // home were imported, the big file did not fit. No verdict exists for it (`migrate`
+    // returned none), a fresh migration refuses it, and verifying it against a manifest of
+    // what it does hold still refuses activation (home's launch ID needs an alias).
+    let next_epoch =
+        ObjectStore::mount(FakeBlockDevice::from_durable_bytes(geometry(8192), &image).unwrap())
+            .unwrap()
+            .next_epoch();
+    // The high-water commit landed (the dataset roots allocated above it since).
+    assert!(volume.volume_record().object_epoch_high_water >= next_epoch - 1);
+    let mut again = Watched::new(geometry(8192), &image);
+    assert_eq!(
+        migrate(&mut again, &mut volume, &Nfc),
+        Err(MigrationError::TargetNotEmpty)
+    );
+    assert!(verify(&mut volume, &Manifest::default(), &Nfc).is_err());
 }
 
 #[test]
@@ -662,6 +700,7 @@ fn negative_control_verification_finds_a_damaged_page_and_a_wrong_digest() {
     let mut source = Watched::new(geometry(256), PRE_509);
     let mut volume = target();
     let migration = migrate(&mut source, &mut volume, &Nfc).unwrap();
+    source.assert_untouched(PRE_509);
     let mut manifest = migration.manifest.clone();
 
     // A wrong digest in the manifest.
@@ -683,7 +722,17 @@ fn negative_control_verification_finds_a_damaged_page_and_a_wrong_digest() {
     image[page * PAGE_SIZE + 3] ^= 0x20;
     let mut volume =
         Volume::mount(TARGET.device_from_image(&image), MountOptions::default()).unwrap();
-    assert!(verify(&mut volume, &migration.manifest, &Nfc).is_err());
+    let notes = migration
+        .manifest
+        .entries
+        .iter()
+        .find(|e| e.name == b"notes.txt")
+        .unwrap();
+    let failure = verify(&mut volume, &migration.manifest, &Nfc).unwrap_err();
+    assert_eq!(
+        (failure.check, failure.source_id, failure.target_id),
+        ("bytes unreadable", notes.source_id, notes.target_id)
+    );
 }
 
 #[test]
@@ -735,15 +784,302 @@ fn the_engine_import_refuses_identities_it_must_not_take() {
         import(&mut volume, b"again", OBJECT_ID_BASE + 50, 50),
         Err(ObjectError::Conflict)
     );
-    // A removed (fenced) incarnation is never imported again.
+    // Once anything was removed (a tombstone exists), the volume is no import target at all:
+    // not the removed incarnation, and not a fresh epoch either.
     commit_objects(&mut volume, &Nfc, |writer| {
         writer.remove(&scope, root.id, b"kept", None)
     })
     .unwrap();
+    let after_remove = volume.generation();
     assert_eq!(
         import(&mut volume, b"back", OBJECT_ID_BASE + 50, 50),
-        Err(ObjectError::Conflict)
+        Err(ObjectError::Unsupported)
     );
+    assert_eq!(
+        import(&mut volume, b"fresh", OBJECT_ID_BASE + 60, 60),
+        Err(ObjectError::Unsupported)
+    );
+    assert_eq!(volume.generation(), after_remove, "a refused import wrote");
     // The high-water never moved for an import; allocation stays above it.
     assert_eq!(volume.volume_record().object_epoch_high_water, 100);
+}
+
+#[test]
+fn read_only_sources_migrate_through_the_conversions() {
+    for (blocks, image) in [(256, PRE_509), (64, V3)] {
+        let mut source = Watched::read_only(blocks, image);
+        assert!(source.geometry().is_read_only());
+        let mut volume = target();
+        let migration = migrate(&mut source, &mut volume, &Nfc).unwrap();
+        source.assert_untouched(image);
+        let user = dataset_of(&migration.manifest, DatasetRole::User);
+        assert_eq!(dataset_tree(&mut volume, user).get("home"), Some(&None));
+    }
+}
+
+#[test]
+fn an_audit_object_no_table_names_is_recovered_not_dropped() {
+    let image = v4_image(256, |store| {
+        store
+            .write_object(AUDIT_STORE_DIRECTORY_ID + 1, "audit-1", b"audit record")
+            .unwrap();
+    });
+    let mut source = Watched::new(geometry(256), &image);
+    let mut volume = target();
+    let migration = migrate(&mut source, &mut volume, &Nfc).unwrap();
+    source.assert_untouched(&image);
+    let manifest = &migration.manifest;
+    let audit = dataset_of(manifest, DatasetRole::Audit);
+    assert_eq!(
+        dataset_tree(&mut volume, audit),
+        BTreeMap::from([(
+            "recovered-4f0001".to_owned(),
+            Some(b"audit record".to_vec())
+        )])
+    );
+    let entry = manifest
+        .entries
+        .iter()
+        .find(|e| e.source_id == AUDIT_STORE_DIRECTORY_ID + 1)
+        .unwrap();
+    assert_eq!(
+        entry.origin,
+        Origin::Recovered {
+            table: AUDIT_STORE_DIRECTORY_ID
+        }
+    );
+    assert!(manifest.skipped.is_empty());
+    // The directory's fixed ID needs an alias: not activatable, and nothing was lost.
+    assert!(!migration.activation.is_ready());
+}
+
+#[test]
+fn a_retired_home_table_that_is_not_migrated_blocks_activation() {
+    let image = v4_image(256, |store| {
+        store.create_folder(ROOT_FOLDER_ID, "home").unwrap();
+        store
+            .write_object(HOME_DIRECTORY_ID, "old-table", &[7u8; 512])
+            .unwrap();
+    });
+    let mut source = Watched::new(geometry(256), &image);
+    let mut volume = target();
+    let migration = migrate(&mut source, &mut volume, &Nfc).unwrap();
+    source.assert_untouched(&image);
+    assert!(migration
+        .manifest
+        .skipped
+        .iter()
+        .any(|s| s.source_id == HOME_DIRECTORY_ID
+            && s.reason == SkipReason::RetiredHomeTable
+            && s.size == 512));
+    let Activation::Refused(blockers) = &migration.activation else {
+        panic!("a skipped object with bytes must block activation");
+    };
+    assert!(blockers.contains(&Blocker::NotMigrated {
+        sources: vec![HOME_DIRECTORY_ID]
+    }));
+}
+
+/// A normaliser that returns its input: wrong for any non-NFC name.
+struct Identity;
+
+impl NameCheck for Identity {
+    fn unicode_version(&self) -> u32 {
+        clean_slate_names::UNICODE_VERSION
+    }
+
+    fn is_nfc(&self, name: &str) -> bool {
+        clean_slate_names::validate(name.as_bytes()).is_ok()
+    }
+}
+
+impl MigrationNames for Identity {
+    fn normalise(&self, raw: &[u8]) -> Option<Vec<u8>> {
+        Some(raw.to_vec())
+    }
+}
+
+/// A normaliser that decomposes `é`: its output is not NFC.
+struct Decomposing;
+
+impl NameCheck for Decomposing {
+    fn unicode_version(&self) -> u32 {
+        clean_slate_names::UNICODE_VERSION
+    }
+
+    fn is_nfc(&self, name: &str) -> bool {
+        clean_slate_names::validate(name.as_bytes()).is_ok()
+    }
+}
+
+impl MigrationNames for Decomposing {
+    fn normalise(&self, raw: &[u8]) -> Option<Vec<u8>> {
+        let nfc = clean_slate_names::normalize(raw).ok()?;
+        Some(nfc.as_str().replace('\u{e9}', "e\u{301}").into_bytes())
+    }
+}
+
+#[test]
+fn a_wrong_normaliser_is_a_conflict_before_the_target_is_written() {
+    let mut ids = Vec::new();
+    let image = v4_image(256, |store| {
+        let home = store.create_folder(ROOT_FOLDER_ID, "home").unwrap();
+        for name in ["caf\u{e9}", "cafe\u{301}"] {
+            ids.push(store.create_file(home, name).unwrap());
+        }
+    });
+    let names: [&dyn MigrationNames; 2] = [&Identity, &Decomposing];
+    for (names, malformed) in names.into_iter().zip([
+        vec![(ids[1], "cafe\u{301}")],
+        vec![(ids[0], "caf\u{e9}"), (ids[1], "cafe\u{301}")],
+    ]) {
+        let mut source = Watched::new(geometry(256), &image);
+        let mut volume = target();
+        let before = volume.generation();
+        let MigrationError::Conflicts(conflicts) =
+            migrate(&mut source, &mut volume, names).unwrap_err()
+        else {
+            panic!("conflicts expected");
+        };
+        for (source_id, name) in malformed {
+            assert!(
+                conflicts.contains(&Conflict::MalformedName {
+                    source: source_id,
+                    name: name.as_bytes().to_vec(),
+                }),
+                "{conflicts:?}"
+            );
+        }
+        source.assert_untouched(&image);
+        assert_eq!(volume.generation(), before, "the target was written");
+        assert_eq!(volume.volume_record().object_epoch_high_water, 0);
+    }
+}
+
+#[test]
+fn verification_refuses_anything_the_manifest_does_not_hold() {
+    let mut source = Watched::new(geometry(256), PRE_509);
+    let mut volume = target();
+    let migration = migrate(&mut source, &mut volume, &Nfc).unwrap();
+    source.assert_untouched(PRE_509);
+    let user = dataset_of(&migration.manifest, DatasetRole::User);
+
+    // An extra dataset with a file.
+    let mut extra = Volume::mount(
+        TARGET.device_from_image(&volume.into_device().durable_image()),
+        MountOptions::default(),
+    )
+    .unwrap();
+    let image_before_extra = extra.device().durable_image();
+    commit_objects(&mut extra, &Nfc, |writer| {
+        let root = writer.create_dataset(DatasetClass::User, 0)?;
+        writer.create(
+            &Scope::dataset(root.dataset),
+            root.id,
+            b"extra",
+            ObjectKind::File,
+            None,
+        )
+    })
+    .unwrap();
+    assert_eq!(
+        verify(&mut extra, &migration.manifest, &Nfc)
+            .unwrap_err()
+            .check,
+        "datasets"
+    );
+
+    // An extra object in a migrated dataset.
+    let mut volume = Volume::mount(
+        TARGET.device_from_image(&image_before_extra),
+        MountOptions::default(),
+    )
+    .unwrap();
+    commit_objects(&mut volume, &Nfc, |writer| {
+        writer.create(
+            &Scope::dataset(user),
+            user,
+            b"stowaway",
+            ObjectKind::Folder,
+            None,
+        )
+    })
+    .unwrap();
+    let failure = verify(&mut volume, &migration.manifest, &Nfc).unwrap_err();
+    assert_eq!(
+        (failure.check, failure.target_id),
+        ("dataset objects", user)
+    );
+}
+
+#[test]
+fn tmp_and_the_probe_get_separate_scratch_datasets_and_app_row_zero_blocks() {
+    let image = v4_image(256, |store| {
+        store
+            .write_object(LINUX_TMP_FIRST_ID, "scratch.txt", b"tmp")
+            .unwrap();
+        let probe = store
+            .create_folder(ROOT_FOLDER_ID, "storage-probe")
+            .unwrap();
+        store.create_file(probe, "probe.bin").unwrap();
+        let state = app_state_directory_id(0);
+        store
+            .write_object(state, "state", &DirectoryTable::empty().encode())
+            .unwrap();
+    });
+    let mut source = Watched::new(geometry(256), &image);
+    let mut volume = target();
+    let migration = migrate(&mut source, &mut volume, &Nfc).unwrap();
+    source.assert_untouched(&image);
+    let manifest = &migration.manifest;
+    let tmp = manifest
+        .datasets
+        .iter()
+        .find(|d| d.role == DatasetRole::Tmp)
+        .unwrap();
+    let probe = manifest
+        .datasets
+        .iter()
+        .find(|d| d.role == DatasetRole::Probe)
+        .unwrap();
+    assert_ne!(tmp.dataset, probe.dataset);
+    assert_eq!(
+        (tmp.class, probe.class),
+        (DatasetClass::Scratch, DatasetClass::Scratch)
+    );
+    assert_eq!(
+        dataset_tree(&mut volume, tmp.dataset)
+            .keys()
+            .collect::<Vec<_>>(),
+        ["tmp", "tmp/scratch.txt"]
+    );
+    assert_eq!(
+        dataset_tree(&mut volume, probe.dataset)
+            .keys()
+            .collect::<Vec<_>>(),
+        ["storage-probe", "storage-probe/probe.bin"]
+    );
+    let Activation::Refused(blockers) = &migration.activation else {
+        panic!("refused expected");
+    };
+    assert!(blockers.contains(&Blocker::AppOwnerZero));
+}
+
+// FIPS 180-4 examples: `abc` and the empty message.
+#[test]
+fn the_manifest_digest_is_sha256() {
+    let hex = |digest: [u8; 32]| {
+        digest
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
+    assert_eq!(
+        hex(manifest_digest(b"abc")),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(
+        hex(manifest_digest(b"")),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
 }

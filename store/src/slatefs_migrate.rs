@@ -4,40 +4,53 @@
 //! This module knows the v4 store and the native ABI's fixed IDs, so it lives outside the
 //! SlateFS engine (`slatefs/`, which names neither) and uses only the engine's public API,
 //! including the identity-keeping [`ObjectWriter::import_object`]. Both exist only with the
-//! store's `slatefs-migration` feature, which the storage service does not turn on.
+//! store's `slatefs-migration` feature, which the storage service does not turn on; so does
+//! this module's one extra dependency, `sha2`, for the manifest's digests (owner decision:
+//! not in the extent crypto crate).
 //!
 //! **Source.** The v4 device is read through the existing validating reader
 //! ([`ObjectStore::mount`]) behind a [`SourceOverlay`]: every read goes to the source, every
 //! write lands in memory, and a flush does nothing, so the source receives reads and nothing
-//! else. The existing conversions run on the overlay: a version 3 store's mount-time commit
-//! and the pre-#509 home conversion ([`migrate_home_tables`]). Unknown, blank or corrupt input
-//! is refused by that reader before anything is planned; nothing formats.
+//! else, and may be attached read-only. The existing conversions run on the overlay: a
+//! version 3 store's mount-time commit and the pre-#509 home conversion
+//! ([`migrate_home_tables`]). Unknown, blank or corrupt input is refused by that reader
+//! before anything is planned; nothing formats.
 //!
 //! **Plan.** Every v4 object is mapped by section 8's table, or listed as skipped with its
-//! reason; nothing is dropped unlisted. Names are normalised to NFC by the caller's
-//! [`MigrationNames`]. A name with no valid form, two names one folder would hold after
+//! reason; nothing is dropped unlisted, and every skip blocks activation. An entry object
+//! of a known table directory that no live slot names is still reachable in v4 (a
+//! directory capability covers its whole ID range, `directory::covers`), so it is copied
+//! into its directory's dataset or folder as `recovered-<hex id>`, as the home conversion
+//! recovers. Names are normalised to NFC by the caller's [`MigrationNames`] and the result
+//! checked: UTF-8, the engine's structural rules, NFC by the target's own check, and a fixed
+//! point of the normaliser. A name that fails, two names one folder would hold after
 //! normalisation, a table directory that does not decode and a tree ID that is not
-//! `TREE_ID_BASE + epoch` are each a [`Conflict`]: the migration is refused before the
-//! target is written. Nothing is renamed to make room.
+//! `TREE_ID_BASE + epoch` are each a [`Conflict`]: the migration is refused before the target
+//! is written. Nothing is renamed to make room.
 //!
 //! **Target.** A separately provisioned, explicitly formatted, empty volume (a second
 //! device). The first commit raises the object-epoch high-water over every epoch the source
 //! issued; tree objects then keep their v4 ID and epoch, and everything else (dataset roots,
-//! table entries, `/tmp` objects, the folders this migration makes) gets a new ID above it.
-//! Every revision is the import's generation: a baseline, not history.
+//! table entries, recovered entries, `/tmp` objects, the folders this migration makes) gets a
+//! new ID above it. Every revision is the import's generation: a baseline, not history. A
+//! failure after the first commit leaves a partial target, which must be formatted again.
 //!
-//! **Verification.** [`verify`] reads the target back against the [`Manifest`]: every
-//! dataset's class and owner, every object's identity, kind, parent, name, length and
-//! SHA-256, every folder's exact set of children, the high-water, the structural scrub and the
-//! page scrub. [`migrate`] returns only after it passes.
+//! **Verification.** [`verify`] reads the target back against the [`Manifest`]: exactly the
+//! manifest's datasets and, in each, exactly its objects; every dataset's class and owner;
+//! every object's identity, kind, parent, name, length and SHA-256; every folder's exact set
+//! of children; the high-water; the structural scrub and the page scrub. [`migrate`] returns
+//! only after it passes.
 //!
 //! **Activation.** The engine has no security alias (tag 0x06) and no grant record (tag
-//! 0x09) yet, and this migration writes neither. A target whose fixed launch IDs need
-//! aliases, whose app state needs folder grants, or whose source held objects of unknown
-//! ownership is reported [`Activation::Refused`] with every [`Blocker`]: it fails closed, and
-//! nothing on it is reachable by a wider scope than in the source.
+//! 0x09) yet, and this migration writes neither. Every [`Blocker`] is data;
+//! [`Activation::Ready`] carries a [`Verified`] token that only [`migrate`] and a successful
+//! [`verify`] can make. **The verdict is advisory**: nothing durable on the target records
+//! it, so a caller can ignore it and mount the target anyway, refused, partial or never
+//! verified. Until a durable verified-cutover marker exists (#554), the cutover must refuse
+//! for production use any volume without that marker.
 
 use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::format;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 use core::ops::Bound;
@@ -51,14 +64,15 @@ use clean_slate_native_abi::directory::{
 };
 use clean_slate_service_fixtures::audit_service::AUDIT_STORE_DIRECTORY_ID;
 use clean_slate_service_fixtures::storage_probe::STORAGE_PROBE_DIRECTORY_ID;
-use clean_slate_store_crypto::sha256;
+use sha2::{Digest, Sha256};
 
 use crate::home_migration::migrate_home_tables;
 use crate::service::resolve_folder_directory;
 use crate::slatefs::{
-    check_namespace, commit_objects, read_objects, DatasetClass, NameCheck, ObjectError,
-    ObjectInfo, ObjectKind, ObjectWriter, Scope, SlateError, Volume, MAX_IO_BYTES,
-    MAX_LIST_ENTRIES,
+    check_namespace, commit_objects, read_objects, BTree, DatasetClass, NameCheck, ObjectError,
+    ObjectInfo, ObjectKind, ObjectWriter, PageRef, Scope, SlateError, TreeId, TreeIdentity, Volume,
+    DATA_OBJECT_TAG, DIRECTORY_DATASET_TAG, MAX_IO_BYTES, MAX_LIST_ENTRIES, MAX_NAME_BYTES,
+    PAGE_REF_BYTES,
 };
 use crate::{ObjectKind as V4Kind, ObjectStore, StoreError, ROOT_FOLDER_ID, TREE_ID_BASE};
 
@@ -68,10 +82,10 @@ use crate::{ObjectKind as V4Kind, ObjectStore, StoreError, ROOT_FOLDER_ID, TREE_
 pub const LINUX_TMP_FIRST_ID: u64 = 0x004C_0000;
 /// How many `/tmp` objects there are.
 pub const LINUX_TMP_OBJECTS: u64 = 4;
-/// The folder the `/tmp` objects move to, in the scratch dataset.
+/// The folder the `/tmp` objects move to, in their own scratch dataset.
 pub const TMP_FOLDER_NAME: &[u8] = b"tmp";
-/// The folder the storage probe's table directory's files move to, in the scratch dataset,
-/// beside the probe's own folder (which keeps its v4 name, `storage-probe`).
+/// The folder the storage probe's table directory's files move to, in the probe's scratch
+/// dataset, beside the probe's own folder (which keeps its v4 name, `storage-probe`).
 pub const PROBE_TABLE_FOLDER_NAME: &[u8] = b"storage-probe-table";
 /// Most object creations and imports in one transaction.
 const IMPORTS_PER_TRANSACTION: usize = 16;
@@ -79,18 +93,39 @@ const IMPORTS_PER_TRANSACTION: usize = 16;
 const PAGES_PER_TRANSACTION: u64 = 48;
 const PAGE_BYTES: u64 = 4096;
 
+/// SHA-256 of `bytes` (FIPS 180-4): the manifest's digest of each object.
+pub fn manifest_digest(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
 /// The names a migration writes: the target's NFC check, and the normaliser that makes a
 /// legacy name NFC (the names crate's runtime normaliser, #535; the store links no Unicode
-/// tables of its own).
+/// tables of its own). The migration does not trust the normaliser: its output must be
+/// UTF-8, pass the engine's structural rules and [`NameCheck::is_nfc`], and normalise to
+/// itself.
 pub trait MigrationNames: NameCheck {
     /// `raw` in NFC, or `None` when it cannot be a SlateFS name (not UTF-8, empty or too
     /// long after normalisation, `.` or `..`, or holding NUL or `/`).
     fn normalise(&self, raw: &[u8]) -> Option<Vec<u8>>;
 }
 
+/// `raw` normalised and checked (see [`MigrationNames`]), or `None`.
+fn normalised(names: &dyn MigrationNames, raw: &[u8]) -> Option<Vec<u8>> {
+    let name = names.normalise(raw)?;
+    let text = core::str::from_utf8(&name).ok()?;
+    let structural = !name.is_empty()
+        && name.len() <= MAX_NAME_BYTES
+        && text != "."
+        && text != ".."
+        && !name.iter().any(|&byte| byte == 0 || byte == b'/');
+    (structural && names.is_nfc(text) && names.normalise(&name).as_deref() == Some(&name[..]))
+        .then_some(name)
+}
+
 /// The source device as the migration's v4 reader sees it: reads go to the source, writes
 /// stay in memory and win over the source's blocks on later reads, and a flush does
-/// nothing. The source itself is only ever read.
+/// nothing. The source itself is only ever read, so it may be read-only: the overlay
+/// reports the source's geometry as writable, since its writes never reach the source.
 pub struct SourceOverlay<'s, D> {
     source: &'s mut D,
     geometry: BlockGeometry,
@@ -99,7 +134,15 @@ pub struct SourceOverlay<'s, D> {
 
 impl<'s, D: BlockDevice> SourceOverlay<'s, D> {
     pub fn new(source: &'s mut D) -> Self {
-        let geometry = source.geometry();
+        let source_geometry = source.geometry();
+        let geometry = BlockGeometry::new(
+            source_geometry.device_id(),
+            source_geometry.logical_block_size(),
+            source_geometry.block_count(),
+            source_geometry.max_transfer_blocks(),
+            false,
+        )
+        .unwrap_or(source_geometry);
         Self {
             source,
             geometry,
@@ -155,7 +198,7 @@ impl<D: BlockDevice> BlockDevice for SourceOverlay<'_, D> {
 /// Why a migration was refused before the target was written.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Conflict {
-    /// A name with no valid NFC form.
+    /// A name with no valid NFC form, or one the normaliser got wrong.
     MalformedName { source: u64, name: Vec<u8> },
     /// Two source objects one target folder would hold under the same NFC name.
     NameCollision {
@@ -179,8 +222,8 @@ pub enum MigrationError {
     Conflicts(Vec<Conflict>),
     /// The target is not an empty, freshly formatted volume. Nothing was written.
     TargetNotEmpty,
-    /// The target refused a write: it holds a partial import and must be formatted again
-    /// before another attempt. The source is untouched.
+    /// The target refused a write: it holds a partial import (its high-water already
+    /// raised) and must be formatted again before another attempt. The source is untouched.
     Target(ObjectError),
     /// The target does not hold what the manifest records.
     Verification(VerifyFailure),
@@ -195,13 +238,30 @@ pub enum Blocker {
     FolderGrantsUnsupported { apps: Vec<u32> },
     /// Source objects nobody is known to own (not migrated).
     UnknownOwnership { sources: Vec<u64> },
+    /// Source objects not migrated for another reason (a retired home table): their bytes
+    /// are not on the target.
+    NotMigrated { sources: Vec<u64> },
+    /// App state of manifest row 0: its dataset's attested owner would be 0, the value the
+    /// user, scratch, audit and system datasets carry.
+    AppOwnerZero,
 }
 
-/// Whether the target may be activated.
+/// Proof that the verdict came from [`migrate`] or a successful [`verify`]: it cannot be
+/// made anywhere else.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Verified(());
+
+/// Whether the target may be activated. Advisory only: see the module notes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Activation {
-    Ready,
+    Ready(Verified),
     Refused(Vec<Blocker>),
+}
+
+impl Activation {
+    pub fn is_ready(&self) -> bool {
+        matches!(self, Self::Ready(_))
+    }
 }
 
 /// What a dataset of the target holds.
@@ -209,8 +269,10 @@ pub enum Activation {
 pub enum DatasetRole {
     /// Home and Documents (#509).
     User,
-    /// The Linux `/tmp` objects and the storage probe's folder and table.
-    Scratch,
+    /// The Linux `/tmp` objects.
+    Tmp,
+    /// The storage probe's folder and its table directory.
+    Probe,
     /// The audit store's table directory.
     Audit,
     /// The apps folder (#447).
@@ -224,7 +286,7 @@ impl DatasetRole {
     pub const fn class(self) -> (DatasetClass, u64) {
         match self {
             Self::User => (DatasetClass::User, 0),
-            Self::Scratch => (DatasetClass::Scratch, 0),
+            Self::Tmp | Self::Probe => (DatasetClass::Scratch, 0),
             Self::Audit => (DatasetClass::Audit, 0),
             Self::Apps => (DatasetClass::System, 0),
             Self::AppState(app) => (DatasetClass::App, app as u64),
@@ -241,7 +303,11 @@ pub enum Origin {
     Fixed,
     /// Entry `slot` of v4 table directory `table`: a new ID.
     TableEntry { table: u64, slot: u8 },
-    /// A table directory that became a folder (the probe's): a new ID.
+    /// An entry object of v4 table directory `table` that no live slot names (or whose
+    /// table is absent), copied whole as `recovered-<hex id>`: a new ID.
+    Recovered { table: u64 },
+    /// A table directory that became a folder (the probe's; source epoch 0 when the table
+    /// object is absent): a new ID.
     Table,
     /// A folder this migration made (`tmp`): no source object.
     Made,
@@ -288,16 +354,13 @@ pub struct Alias {
     pub target_epoch: u64,
 }
 
-/// Why a v4 object was not migrated.
+/// Why a v4 object was not migrated. Every skip blocks activation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SkipReason {
-    /// No mapping names an owner for it (blocks activation).
+    /// No mapping names an owner for it.
     UnknownOwnership,
-    /// An entry object of a table directory that no live slot (or no table) names: nothing
-    /// could reach it.
-    Unreachable,
     /// The pre-#509 home or Documents table object or entry left after home became a folder:
-    /// never decoded again (`home_migration`).
+    /// never decoded again (`home_migration`). Its bytes are not on the target.
     RetiredHomeTable,
 }
 
@@ -311,7 +374,8 @@ pub struct Skipped {
 }
 
 /// The record of a migration: every source object migrated or skipped, every dataset and
-/// every alias the target needs.
+/// every alias the target needs. A caller can edit it: a verdict computed over an edited
+/// manifest (see [`verify`]) is only as good as the manifest.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Manifest {
     /// The v4 generation read (after the conversions, which only the overlay holds).
@@ -463,8 +527,8 @@ impl Plan {
         self.datasets.len() - 1
     }
 
-    /// Adds a node under `parent`, its name normalised; a malformed or colliding name is
-    /// recorded as a conflict (and the node still added, so later checks see it).
+    /// Adds a node under `parent`, its name normalised and checked; a malformed or colliding
+    /// name is recorded as a conflict (and the node still added, so later checks see it).
     fn add(
         &mut self,
         names: &dyn MigrationNames,
@@ -473,7 +537,7 @@ impl Plan {
         raw_name: &[u8],
         node: Node,
     ) -> usize {
-        let name = match names.normalise(raw_name) {
+        let name = match normalised(names, raw_name) {
             Some(name) => name,
             None => {
                 self.conflicts.push(Conflict::MalformedName {
@@ -575,7 +639,7 @@ fn plan(objects: &[SourceObject], names: &dyn MigrationNames) -> Plan {
             .filter(|_| object.kind == V4Kind::Folder)
             .and_then(|fixed| match fixed.id {
                 HOME_DIRECTORY_ID => Some((DatasetRole::User, fixed.id)),
-                STORAGE_PROBE_FOLDER_ID => Some((DatasetRole::Scratch, fixed.id)),
+                STORAGE_PROBE_FOLDER_ID => Some((DatasetRole::Probe, fixed.id)),
                 APPS_DIRECTORY_ID => Some((DatasetRole::Apps, fixed.id)),
                 _ => None,
             });
@@ -618,7 +682,7 @@ fn plan_fixed<'a>(
     } else if (LINUX_TMP_FIRST_ID..LINUX_TMP_FIRST_ID + LINUX_TMP_OBJECTS).contains(&object.id)
         && object.kind == V4Kind::File
     {
-        let dataset = plan.dataset(DatasetRole::Scratch);
+        let dataset = plan.dataset(DatasetRole::Tmp);
         let folder = tmp_folder(plan, names, dataset);
         plan.add(
             names,
@@ -643,7 +707,7 @@ fn plan_fixed<'a>(
     }
 }
 
-/// The scratch dataset's `tmp` folder, made on first use.
+/// The `/tmp` dataset's `tmp` folder, made on first use.
 fn tmp_folder(plan: &mut Plan, names: &dyn MigrationNames, dataset: usize) -> usize {
     if let Some(index) = plan.datasets[dataset]
         .nodes
@@ -736,7 +800,9 @@ fn skip_subtree(plan: &mut Plan, children: &BTreeMap<u64, Vec<&SourceObject>>, t
     }
 }
 
-/// A table directory and the objects of its range that exist.
+/// A table directory and the objects of its range that exist. Its named entries become
+/// files of their names; every other entry object of the range, reachable in v4 through the
+/// directory's capability whether or not a slot names it, is recovered whole.
 fn plan_table(
     plan: &mut Plan,
     names: &dyn MigrationNames,
@@ -744,34 +810,35 @@ fn plan_table(
     table: u64,
     members: &[&SourceObject],
 ) {
-    let decoded = by_id.get(&table).map(|object| {
-        (object.bytes.len() == DIRECTORY_TABLE_BYTES && object.kind == V4Kind::File)
-            .then(|| DirectoryTable::decode(&object.bytes).ok())
-            .flatten()
-    });
-    let table_object = match decoded {
-        // No table: no entry object is reachable.
-        None => {
-            for object in members {
-                plan.skip(object, SkipReason::Unreachable);
+    let source_table = by_id.get(&table);
+    let decoded = match source_table {
+        None => None,
+        Some(object) => {
+            match (object.bytes.len() == DIRECTORY_TABLE_BYTES && object.kind == V4Kind::File)
+                .then(|| DirectoryTable::decode(&object.bytes).ok())
+                .flatten()
+            {
+                Some(decoded) => Some(decoded),
+                None => {
+                    plan.conflicts.push(Conflict::MalformedTable { table });
+                    return;
+                }
             }
-            return;
         }
-        Some(None) => {
-            plan.conflicts.push(Conflict::MalformedTable { table });
-            return;
-        }
-        Some(Some(decoded)) => decoded,
     };
-    let source_table = by_id[&table];
     let (dataset, parent) = if table == STORAGE_PROBE_DIRECTORY_ID {
-        let dataset = plan.dataset(DatasetRole::Scratch);
+        let dataset = plan.dataset(DatasetRole::Probe);
         let folder = plan.add(
             names,
             dataset,
             Parent::Root,
             PROBE_TABLE_FOLDER_NAME,
-            folder_node(table, source_table.epoch, Origin::Table, Some(table)),
+            folder_node(
+                table,
+                source_table.map_or(0, |object| object.epoch),
+                Origin::Table,
+                Some(table),
+            ),
         );
         (dataset, Parent::Node(folder))
     } else {
@@ -785,7 +852,7 @@ fn plan_table(
         (dataset, Parent::Root)
     };
     let mut named = BTreeSet::new();
-    for (slot, entry) in table_object.live() {
+    for (slot, entry) in decoded.iter().flat_map(DirectoryTable::live) {
         let object_id = entry_object_id(table, slot);
         named.insert(object_id);
         let (epoch, bytes) = match by_id.get(&object_id) {
@@ -817,7 +884,22 @@ fn plan_table(
     }
     for object in members {
         if object.id != table && !named.contains(&object.id) {
-            plan.skip(object, SkipReason::Unreachable);
+            plan.add(
+                names,
+                dataset,
+                parent,
+                format!("recovered-{:x}", object.id).as_bytes(),
+                Node {
+                    source_id: object.id,
+                    source_epoch: object.epoch,
+                    origin: Origin::Recovered { table },
+                    kind: ObjectKind::File,
+                    parent,
+                    name: Vec::new(),
+                    bytes: object.bytes.clone(),
+                    alias: None,
+                },
+            );
         }
     }
 }
@@ -964,8 +1046,7 @@ pub fn migrate<S: BlockDevice, T: BlockDevice>(
     }
 
     let manifest = build_manifest(&plan, &roots, &made, high_water, source_generation)?;
-    verify(target, &manifest, names).map_err(MigrationError::Verification)?;
-    let activation = activation(&manifest);
+    let activation = verify(target, &manifest, names).map_err(MigrationError::Verification)?;
     Ok(Migration {
         manifest,
         activation,
@@ -1116,7 +1197,7 @@ fn build_manifest(
                 kind: node.kind,
                 name: node.name.clone(),
                 size: node.bytes.len() as u64,
-                sha256: sha256(&node.bytes),
+                sha256: manifest_digest(&node.bytes),
             });
             if let Some(fixed) = node.alias {
                 manifest.aliases.push(Alias {
@@ -1132,8 +1213,9 @@ fn build_manifest(
     Ok(manifest)
 }
 
-/// Whether `manifest`'s target may become the active store, and if not, every reason.
-pub fn activation(manifest: &Manifest) -> Activation {
+/// Every reason `manifest`'s target may not become the active store (empty: none). Data
+/// only: [`Activation::Ready`] comes from [`migrate`] and [`verify`].
+pub fn blockers(manifest: &Manifest) -> Vec<Blocker> {
     let mut blockers = Vec::new();
     if !manifest.aliases.is_empty() {
         blockers.push(Blocker::AliasesUnsupported {
@@ -1148,37 +1230,96 @@ pub fn activation(manifest: &Manifest) -> Activation {
             _ => None,
         })
         .collect();
+    if apps.contains(&0) {
+        blockers.push(Blocker::AppOwnerZero);
+    }
     if !apps.is_empty() {
         blockers.push(Blocker::FolderGrantsUnsupported { apps });
     }
-    let unknown: Vec<u64> = manifest
-        .skipped
-        .iter()
-        .filter(|s| s.reason == SkipReason::UnknownOwnership)
-        .map(|s| s.source_id)
-        .collect();
+    let skipped = |reason: SkipReason| -> Vec<u64> {
+        manifest
+            .skipped
+            .iter()
+            .filter(|s| s.reason == reason)
+            .map(|s| s.source_id)
+            .collect()
+    };
+    let unknown = skipped(SkipReason::UnknownOwnership);
     if !unknown.is_empty() {
         blockers.push(Blocker::UnknownOwnership { sources: unknown });
     }
-    if blockers.is_empty() {
-        Activation::Ready
-    } else {
-        Activation::Refused(blockers)
+    let retired = skipped(SkipReason::RetiredHomeTable);
+    if !retired.is_empty() {
+        blockers.push(Blocker::NotMigrated { sources: retired });
     }
+    blockers
 }
 
 // ---------------------------------------------------------------------------------------
 // Verification.
 // ---------------------------------------------------------------------------------------
 
-/// Reads `volume`'s current generation back against `manifest`: datasets, every object and
-/// its bytes, every folder's exact children, the high-water, the structural scrub and the
-/// page scrub.
+/// Every dataset of `volume`'s directory, with the IDs of its object records.
+fn target_objects<T: BlockDevice>(
+    volume: &mut Volume<T>,
+) -> Result<BTreeMap<u64, BTreeSet<u64>>, SlateError> {
+    let directory = volume.directory()?;
+    let mut pages = volume.reader()?;
+    let mut datasets = Vec::new();
+    let mut cursor = directory.range(&mut pages, Bound::Unbounded, Bound::Unbounded)?;
+    while let Some(record) = cursor.next(&mut pages)? {
+        let key: [u8; 9] = record
+            .key
+            .as_slice()
+            .try_into()
+            .map_err(|_| SlateError::Unsupported)?;
+        if key[0] != DIRECTORY_DATASET_TAG {
+            return Err(SlateError::Unsupported);
+        }
+        let dataset = u64::from_be_bytes(key[1..].try_into().map_err(|_| SlateError::Unsupported)?);
+        let root = PageRef::decode(
+            record
+                .value
+                .get(1..1 + PAGE_REF_BYTES)
+                .ok_or(SlateError::Unsupported)?,
+        )?;
+        datasets.push((dataset, root));
+    }
+    let mut out = BTreeMap::new();
+    for (dataset, root) in datasets {
+        let data = BTree::open(TreeIdentity::new(TreeId::DatasetData, dataset)?, root)?;
+        let start = [DATA_OBJECT_TAG];
+        let end = [DATA_OBJECT_TAG + 1];
+        let mut records = data.range(
+            &mut pages,
+            Bound::Included(start.as_slice()),
+            Bound::Excluded(end.as_slice()),
+        )?;
+        let mut ids = BTreeSet::new();
+        while let Some(record) = records.next(&mut pages)? {
+            let id = record
+                .key
+                .get(1..9)
+                .and_then(|bytes| bytes.try_into().ok())
+                .map(u64::from_be_bytes)
+                .ok_or(SlateError::Unsupported)?;
+            ids.insert(id);
+        }
+        out.insert(dataset, ids);
+    }
+    Ok(out)
+}
+
+/// Reads `volume`'s current generation back against `manifest`: exactly its datasets and,
+/// in each, exactly its objects; every object and its bytes; every folder's exact children;
+/// the high-water, the structural scrub and the page scrub. On success, the activation
+/// verdict over `manifest` (advisory: see the module notes). The manifest is the caller's:
+/// a verdict over an edited one is only as good as the edit.
 pub fn verify<T: BlockDevice>(
     volume: &mut Volume<T>,
     manifest: &Manifest,
     names: &dyn MigrationNames,
-) -> Result<(), VerifyFailure> {
+) -> Result<Activation, VerifyFailure> {
     let fail = |source_id: u64, target_id: u64, check: &'static str| VerifyFailure {
         source_id,
         target_id,
@@ -1187,6 +1328,29 @@ pub fn verify<T: BlockDevice>(
     let record = volume.volume_record();
     if record.object_epoch_high_water < manifest.high_water {
         return Err(fail(0, 0, "high-water below the source's epochs"));
+    }
+    // Exactly the manifest's datasets, each holding exactly its objects.
+    let mut wanted: BTreeMap<u64, BTreeSet<u64>> = manifest
+        .datasets
+        .iter()
+        .map(|d| (d.dataset, BTreeSet::from([d.dataset])))
+        .collect();
+    for entry in &manifest.entries {
+        let Some(ids) = wanted.get_mut(&entry.dataset) else {
+            return Err(fail(
+                entry.source_id,
+                entry.target_id,
+                "dataset not in the manifest",
+            ));
+        };
+        ids.insert(entry.target_id);
+    }
+    let found = target_objects(volume).map_err(|_| fail(0, 0, "target directory"))?;
+    if found.keys().ne(wanted.keys()) {
+        return Err(fail(0, 0, "datasets"));
+    }
+    if let Some((dataset, _)) = found.iter().find(|(d, ids)| wanted.get(d) != Some(ids)) {
+        return Err(fail(0, *dataset, "dataset objects"));
     }
     // Expected children of every folder: dataset roots and folder entries.
     let mut expected: BTreeMap<u64, BTreeMap<Vec<u8>, (u64, u64)>> = BTreeMap::new();
@@ -1273,19 +1437,25 @@ pub fn verify<T: BlockDevice>(
                 let mut bytes = Vec::with_capacity(entry.size as usize);
                 let mut chunk = alloc::vec![0u8; MAX_IO_BYTES];
                 loop {
-                    let read = reader.read_at(
+                    let Ok(read) = reader.read_at(
                         &scope,
                         entry.target_id,
                         entry.target_epoch,
                         bytes.len() as u64,
                         &mut chunk,
-                    )?;
+                    ) else {
+                        return Ok(Err(fail(
+                            entry.source_id,
+                            entry.target_id,
+                            "bytes unreadable",
+                        )));
+                    };
                     if read == 0 {
                         break;
                     }
                     bytes.extend_from_slice(&chunk[..read]);
                 }
-                if bytes.len() as u64 != entry.size || sha256(&bytes) != entry.sha256 {
+                if bytes.len() as u64 != entry.size || manifest_digest(&bytes) != entry.sha256 {
                     return Ok(Err(fail(entry.source_id, entry.target_id, "bytes")));
                 }
             }
@@ -1338,5 +1508,10 @@ pub fn verify<T: BlockDevice>(
     if !scrub.is_clean() {
         return Err(fail(0, 0, "page scrub findings"));
     }
-    Ok(())
+    let blockers = blockers(manifest);
+    Ok(if blockers.is_empty() {
+        Activation::Ready(Verified(()))
+    } else {
+        Activation::Refused(blockers)
+    })
 }
