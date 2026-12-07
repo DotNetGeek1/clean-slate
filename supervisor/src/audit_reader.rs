@@ -56,7 +56,9 @@ use clean_slate_capability::{
     AUDIT_FLAG_FOLDED, AUDIT_FLAG_HANDLE_RANGE, AUDIT_FLAG_REPEATS,
 };
 use clean_slate_native_abi::apps::{app_audit_name_chunk, AppAudit, APP_AUDIT_PHASE_NAME};
-use clean_slate_native_abi::object::{FileAccess, FILE_ACCESS_PHASE_REPEATS_LOST};
+use clean_slate_native_abi::object::{
+    FileAccess, FILE_ACCESS_PHASE_NAME, FILE_ACCESS_PHASE_REPEATS_LOST,
+};
 use clean_slate_native_abi::spawn::app_program;
 use clean_slate_service_fixtures::native_programs::program_by_id;
 
@@ -562,6 +564,11 @@ impl AuditDrain {
         summary: &mut DrainSummary,
         emit: &mut impl FnMut(&str),
     ) {
+        // #625: a file's name is never printed; its access record's line stands for it.
+        if access.class == ResourceClass::PersistentObject && access.phase == FILE_ACCESS_PHASE_NAME
+        {
+            return;
+        }
         let phase = access.net_phase();
         if phase == Some(NetAccessPhase::Name) {
             if let Some(pending) = self.lookup.as_mut().filter(|pending| {
@@ -1862,6 +1869,35 @@ mod tests {
         .with_detail(0x004D_0000);
         record.sequence = sequence;
         record.into_event()
+    }
+
+    /// #625: a file's name records print nothing: the console gets the access record's line
+    /// alone, which names the file by its id, and the name is in no line.
+    #[test]
+    fn a_files_name_records_are_never_printed() {
+        use clean_slate_native_abi::object::{file_name_words, FILE_ACCESS_PHASE_NAME};
+        let mut events = vec![file_access(1, 0x004D_0001, FileAccess::Create)];
+        let (words, count) = file_name_words(b"the-secret-plans.txt");
+        assert_eq!(count, 2);
+        for (index, (resource, detail, chunk)) in words[..count].iter().enumerate() {
+            let mut name = AccessRecord::new(
+                HolderId(12),
+                0x15,
+                ResourceClass::PersistentObject,
+                *resource,
+                Rights::WRITE,
+                FILE_ACCESS_PHASE_NAME,
+            )
+            .with_detail(*detail)
+            .with_count(*chunk);
+            name.sequence = 2 + index as u64;
+            events.push(name.into_event());
+        }
+        let mut reader = AuditDrain::new();
+        let mut script = Script::new(vec![events]);
+        let (summary, lines) = drain(&mut reader, &mut script);
+        assert_eq!(lines, ["[ADT ] #1 12 create file 0x4d0001 app=0x15"]);
+        assert_eq!((summary.accesses, summary.records), (1, 3));
     }
 
     #[test]
