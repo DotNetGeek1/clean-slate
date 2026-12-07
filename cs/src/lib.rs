@@ -21,6 +21,7 @@ pub mod app;
 pub mod disk;
 pub mod doctor;
 pub mod guest;
+pub mod input;
 pub mod interrupt;
 pub mod manifest;
 pub mod orphan;
@@ -48,13 +49,15 @@ commands:
       Build the app in <dir> (default: the current directory) and write its image next to
       the ELF. --debug builds without --release.
   run [--path <dir>] [--debug] [--allow <GRANT,...|none>] [--image <file>] [--sdk <path>]
-      [--boot-timeout <secs>] [--timeout <secs>]
+      [--boot-timeout <secs>] [--timeout <secs>] [--stdin]
       Build a console app, boot the default image under QEMU with the app's package on the
       guest's disk, install it with the grants allowed (asked on a terminal, else --allow),
       start it, and print its console lines until it exits; exit with its exit code (125
       when cs run fails, 130 after Ctrl-C). The image is --image, else CLEAN_SLATE_IMAGE,
       else what `cargo xtask build` wrote in the SDK checkout (--sdk, else CLEAN_SLATE_SDK,
       else the checkout cs was built from). --timeout stops an app still running after it.
+      --stdin reads cs's input to its end first and types it into the guest's serial console
+      once the app has started, then ends it (at most 1024 bytes of printable ASCII lines).
   doctor [--sdk <path>]
       Check rustup, cargo, the SDK, its toolchain, rust-src and rust-lld, and QEMU, OVMF and
       the system image for cs run.
@@ -161,6 +164,7 @@ where
                 sdk: None,
                 boot_timeout: BOOT_TIMEOUT,
                 timeout: None,
+                stdin: false,
             };
             let mut boot_timeout = None;
             let secs = |flag: &str, rest: &mut std::vec::IntoIter<String>| {
@@ -196,6 +200,7 @@ where
                         return Err(format!("{arg} given twice"))
                     }
                     "--debug" => options.debug = true,
+                    "--stdin" => options.stdin = true,
                     _ => return Err(format!("cs run: unexpected argument {arg}")),
                 }
             }
@@ -362,6 +367,7 @@ mod tests {
             sdk: None,
             boot_timeout: BOOT_TIMEOUT,
             timeout: None,
+            stdin: false,
         };
         assert_eq!(parse_args(["run"]), Ok(Command::Run(plain.clone())));
         assert_eq!(
@@ -380,6 +386,7 @@ mod tests {
                 "300",
                 "--timeout",
                 "20",
+                "--stdin",
             ]),
             Ok(Command::Run(RunOptions {
                 path: Some("app".into()),
@@ -389,6 +396,7 @@ mod tests {
                 sdk: Some("s".into()),
                 boot_timeout: Duration::from_secs(300),
                 timeout: Some(Duration::from_secs(20)),
+                stdin: true,
             }))
         );
         assert_eq!(parse_args(["--help"]), Ok(Command::Help));

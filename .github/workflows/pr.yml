@@ -599,8 +599,8 @@ jobs:
         run: cargo xtask kernel-host-tests --shard ${{ matrix.shard }}/3
 
   # #627: `cs run` end to end under QEMU (cs/tests/run.rs): a fresh `cs new` app's line and exit 0,
-  # a refused grant, an image that does not boot, a build failure, and a `cs` killed outright that
-  # takes its QEMU with it. The `check` job runs the same file without QEMU, where those tests
+  # a refused grant, an image that does not boot, a build failure, a `cs` killed outright that
+  # takes its QEMU with it, and `--stdin` typed into an app that reads it. The `check` job runs the same file without QEMU, where those tests
   # skip; CS_RUN_REQUIRE_QEMU turns a skip here into a failure.
   cs-run:
     name: cs-run
