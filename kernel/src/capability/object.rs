@@ -1786,8 +1786,17 @@ pub(crate) fn set_audit_service_holder(holder: HolderId) {
     queue_mut().set_audit_service(holder);
 }
 
-/// #665: the process the kernel last named the audit service, if it has not exited.
-#[cfg(test)]
+/// #665: the process the kernel last named the audit service, if it has not exited. Only the
+/// audit grant test in `service/spawn.rs` reads it, and that test is not built for the m1 and m2
+/// self-test kernels, which have no service launch.
+#[cfg(all(
+    test,
+    not(any(
+        feature = "m1-self-test",
+        feature = "m2-double-fault-self-test",
+        feature = "m2-timer-self-test"
+    ))
+))]
 pub(crate) fn audit_service_holder() -> Option<HolderId> {
     queue_mut().audit_service
 }
