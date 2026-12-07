@@ -2352,7 +2352,7 @@ mod orphan_crashes {
         check(&mut volume, found)?;
         // Mount-time cleanup: no session survives a remount.
         loop {
-            let (batch, _) = reclaim_orphans(&mut volume, &Nfc, &|_| true)
+            let (batch, _) = reclaim_orphans(&mut volume, &Nfc, u64::MAX)
                 .map_err(|e| format!("cleanup: {e:?}"))?;
             if !batch.more {
                 break;

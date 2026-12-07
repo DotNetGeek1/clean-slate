@@ -16,15 +16,18 @@ mod slatefs_testkit;
 use clean_slate_block::fault_device::{
     sampled_plans, CrashStep, FaultConfig, FaultDevice, OpRef, PowerLoss, SplitMix64 as Rng,
 };
+use clean_slate_block::BlockDevice;
 use clean_slate_store::slatefs::{
-    check_namespace, check_orphan_records, commit_objects, decode_orphan_record, format,
-    orphan_key, read_objects, reclaim_orphans, Begun, Committed, Completion, Coordinator,
-    CoordinatorOptions, DatasetClass, Disposition, Features, MountOptions, Mutation, NameCheck,
-    NamespaceFinding, ObjectError, ObjectFaults, ObjectInfo, ObjectKind, ObjectReader,
-    ObjectWriter, Orphan, OrphanKind, Rename, ResultObject, Scope, SessionId, Volume,
-    INCOMPAT_ORPHAN_RECORDS, INCOMPAT_OUTCOME_RECORDS, KNOWN_INCOMPATIBLE, MAX_IO_BYTES,
-    MAX_PAYLOAD_PAGES, OBJECT_ID_BASE, ORPHAN_VALUE_BYTES, PAGE_SIZE, RECORD_VERSION,
-    SECURITY_TOMBSTONE_TAG, STATUS_OK, TEMPORARY_NAME, UNMOUNTABLE_INCOMPATIBLE,
+    check_namespace, check_orphan_records, commit_objects, crc32c, decode_orphan_record,
+    encode_extent, extent_key, format, read_objects, reclaim_orphans, temporary_key, unlinked_key,
+    BTree, Begun, Committed, Completion, Coordinator, CoordinatorOptions, DatasetClass,
+    Disposition, Extent, Features, MountOptions, Mutation, NameCheck, NamespaceFinding,
+    ObjectError, ObjectFaults, ObjectInfo, ObjectKind, ObjectReader, ObjectWriter, Orphan,
+    OrphanKind, PageRef, PageStore, Rename, ResultObject, Scope, SessionId, SlateError, TreeId,
+    TreeIdentity, Volume, DIRECTORY_DATASET_TAG, INCOMPAT_ORPHAN_RECORDS, INCOMPAT_OUTCOME_RECORDS,
+    KNOWN_INCOMPATIBLE, MAX_IO_BYTES, MAX_PAYLOAD_PAGES, MAX_TEMPORARIES, OBJECT_ID_BASE,
+    ORPHAN_VALUE_BYTES, PAGE_REF_BYTES, PAGE_SIZE, RECORD_VERSION, SECURITY_TOMBSTONE_TAG,
+    SELECTOR_CRC_OFFSET, STATUS_OK, TEMPORARY_NAME, UNMOUNTABLE_INCOMPATIBLE,
 };
 use slatefs_testkit::{check_scrub, Disk};
 
@@ -197,6 +200,10 @@ impl Fs {
     }
 
     fn security_put(&mut self, key: &[u8], value: Option<&[u8]>) {
+        self.try_security_put(key, value).unwrap();
+    }
+
+    fn try_security_put(&mut self, key: &[u8], value: Option<&[u8]>) -> Result<(), SlateError> {
         self.volume
             .commit(|tx| {
                 let parts = tx.parts();
@@ -211,7 +218,7 @@ impl Fs {
                         .map(|_| ()),
                 }
             })
-            .unwrap();
+            .map(|_| ())
     }
 
     /// One cleanup batch with every session abandoned (as a fresh mount sees them).
@@ -219,7 +226,7 @@ impl Fs {
         let faults = self.faults;
         commit_objects(&mut self.volume, &Nfc, |w| {
             w.inject_faults(faults);
-            w.reclaim_orphans(&|_| true, 16, MAX_PAYLOAD_PAGES)
+            w.reclaim_orphans(u64::MAX, 16, MAX_PAYLOAD_PAGES)
         })
         .map(|(batch, committed)| (batch.more, committed))
     }
@@ -283,14 +290,37 @@ fn the_orphan_record_round_trips_and_refuses_what_it_does_not_know() {
             cursor: if kind == OrphanKind::Unlinked { 77 } else { 0 },
             ..sample(kind)
         };
-        let key = orphan_key(orphan.dataset, orphan.object);
+        let key = orphan.key();
         let value = orphan.encode();
         assert_eq!(value.len(), ORPHAN_VALUE_BYTES);
         assert_eq!(value[0], RECORD_VERSION);
         assert_eq!(decode_orphan_record(&key, &value), Ok(orphan));
     }
-    let key = orphan_key(A, OBJECT_ID_BASE + 9);
+    // The layout: kind 1 under 0x08 0x01, kind 2 under 0x08 0x02 and its session.
+    assert_eq!(unlinked_key(A, 5)[..2], [0x08, 0x01]);
+    assert_eq!(unlinked_key(A, 5).len(), 18);
+    let temporary = temporary_key(&session(4), A, 5);
+    assert_eq!(temporary[..2], [0x08, 0x02]);
+    assert_eq!(temporary[2..18], session(4).bytes());
+    let key = sample(OrphanKind::Temporary).key();
     let good = sample(OrphanKind::Temporary).encode();
+    // A key of an unknown kind is incompatible; a key whose kind or session disagrees with
+    // the value is corrupt.
+    let mut unknown_kind = key.clone();
+    unknown_kind[1] = 3;
+    assert_eq!(
+        decode_orphan_record(&unknown_kind, &good),
+        Err(ObjectError::Unsupported)
+    );
+    let other_session = temporary_key(&session(5), A, OBJECT_ID_BASE + 9);
+    assert_eq!(
+        decode_orphan_record(&other_session, &good),
+        Err(ObjectError::Corrupt)
+    );
+    assert_eq!(
+        decode_orphan_record(&sample(OrphanKind::Unlinked).key(), &good),
+        Err(ObjectError::Corrupt)
+    );
     let patched = |at: usize, byte: u8| {
         let mut value = good;
         value[at] = byte;
@@ -305,11 +335,11 @@ fn the_orphan_record_round_trips_and_refuses_what_it_does_not_know() {
         Err(ObjectError::Corrupt)
     );
     assert_eq!(
-        decode_orphan_record(&key[..16], &good),
+        decode_orphan_record(&key[..33], &good),
         Err(ObjectError::Corrupt)
     );
     assert_eq!(decode_orphan_record(&key, &[]), Err(ObjectError::Corrupt));
-    // A temporary with a cursor, an unlinked file with a session, epoch 0, no session.
+    // A temporary with a cursor, a value of the other kind, epoch 0, no session.
     assert_eq!(patched(26, 1), Err(ObjectError::Corrupt));
     assert_eq!(patched(9, 1), Err(ObjectError::Corrupt));
     let mut zero_epoch = good;
@@ -768,14 +798,11 @@ fn an_abandoned_temporary_is_fenced_then_reclaimed() {
     fs.session = Some(session(1));
     let temp = fs.commit(|w| w.create_temporary(&scope(), A)).unwrap();
     fs.fill(&temp, 70, 2);
-    // A live session's temporary is not touched.
-    let kept = commit_objects(&mut fs.volume, &Nfc, |w| {
-        w.reclaim_orphans(&|s| *s != session(1), 16, MAX_PAYLOAD_PAGES)
-    })
-    .unwrap();
+    // A temporary of the current boot (1) is not touched by mount-time cleanup of boot 1.
+    let kept = reclaim_orphans(&mut fs.volume, &Nfc, 1).unwrap();
     assert!(matches!(kept.1, Committed::Unchanged { .. }));
     // Abandoned: the first batch fences it and makes it kind 1, freeing nothing yet.
-    let (batch, _) = reclaim_orphans(&mut fs.volume, &Nfc, &|_| true).unwrap();
+    let (batch, _) = reclaim_orphans(&mut fs.volume, &Nfc, u64::MAX).unwrap();
     assert_eq!(
         (batch.abandoned, batch.freed_pages, batch.more),
         (1, 0, true)
@@ -784,10 +811,15 @@ fn an_abandoned_temporary_is_fenced_then_reclaimed() {
     assert!(fs
         .security_get(&tombstone_key(A, temp.id, temp.epoch))
         .is_some());
-    assert_eq!(
-        fs.read(|r| r.open(&scope(), temp.id, temp.epoch)).err(),
-        Some(ObjectError::Stale)
-    );
+    // Its tombstone has no placeable last parent: every caller, its old session included,
+    // learns only absence.
+    for caller in [Some(session(1)), Some(session(2)), None] {
+        fs.session = caller;
+        assert_eq!(
+            fs.read(|r| r.open(&scope(), temp.id, temp.epoch)).err(),
+            Some(ObjectError::NotFound)
+        );
+    }
     fs.check().unwrap();
     // Then reclaimed like any unlinked file: 70 pages, two batches.
     assert_eq!(fs.reclaim_all(), 2);
@@ -846,7 +878,7 @@ fn the_scrub_accepts_a_fenced_live_record_only_behind_an_unlinked_orphan_record(
         session: session(1),
         cursor: 0,
     };
-    fs.security_put(&orphan_key(A, file.id), Some(&temporary.encode()));
+    fs.security_put(&temporary.key(), Some(&temporary.encode()));
     let findings = fs.findings();
     assert!(findings.contains(&NamespaceFinding::FencedLive {
         dataset: A,
@@ -860,7 +892,7 @@ fn the_scrub_accepts_a_fenced_live_record_only_behind_an_unlinked_orphan_record(
     // The inverse: a record with no hidden object, and a hidden object with no tombstone.
     let mut fs = Fs::new(INCOMPAT_ORPHAN_RECORDS);
     let ghost = sample(OrphanKind::Unlinked);
-    fs.security_put(&orphan_key(A, ghost.object), Some(&ghost.encode()));
+    fs.security_put(&ghost.key(), Some(&ghost.encode()));
     assert_eq!(
         fs.findings(),
         vec![NamespaceFinding::OrphanMismatch {
@@ -883,8 +915,29 @@ fn the_scrub_accepts_a_fenced_live_record_only_behind_an_unlinked_orphan_record(
     );
 }
 
+/// Clears `bits` from the newest selector's incompatible word (both copies), as a volume
+/// whose records were written without announcing them would look.
+fn clear_newest_features(fs: Fs, bits: u64) -> FaultDevice {
+    let slot = fs.volume.generation() % 2;
+    let mut device = fs.volume.into_device();
+    for copy in 0..2 {
+        let lba = DISK.selector_lba(slot, copy);
+        let mut sector = vec![0u8; DISK.sector as usize];
+        device.read_blocks(lba, 1, &mut sector).unwrap();
+        let word = u64::from_le_bytes(sector[72..80].try_into().unwrap()) & !bits;
+        sector[72..80].copy_from_slice(&word.to_le_bytes());
+        sector[SELECTOR_CRC_OFFSET..SELECTOR_CRC_OFFSET + 4].fill(0);
+        let crc = crc32c(&sector);
+        sector[SELECTOR_CRC_OFFSET..SELECTOR_CRC_OFFSET + 4].copy_from_slice(&crc.to_le_bytes());
+        device.write_blocks(lba, 1, &sector).unwrap();
+    }
+    device.flush().unwrap();
+    device
+}
+
 #[test]
 fn an_orphan_record_on_a_volume_without_the_feature_is_refused() {
+    // A commit that would publish one is refused, however the builder wrote it.
     let mut fs = Fs::new(0);
     let file = fs.file("f");
     let record = Orphan {
@@ -895,23 +948,36 @@ fn an_orphan_record_on_a_volume_without_the_feature_is_refused() {
         session: session(1),
         cursor: 0,
     };
-    fs.security_put(&orphan_key(A, file.id), Some(&record.encode()));
+    let generation = fs.volume.generation();
     assert_eq!(
-        check_orphan_records(&mut fs.volume).err(),
+        fs.try_security_put(&record.key(), Some(&record.encode())),
+        Err(SlateError::UnsupportedFeatures(INCOMPAT_ORPHAN_RECORDS))
+    );
+    assert_eq!(fs.volume.generation(), generation);
+    // A volume that holds one without announcing it: every reader of the records refuses.
+    let mut fs = Fs::new(INCOMPAT_ORPHAN_RECORDS | INCOMPAT_OUTCOME_RECORDS);
+    let file = fs.file("f");
+    let record = Orphan {
+        object: file.id,
+        epoch: file.epoch,
+        ..record
+    };
+    fs.security_put(&record.key(), Some(&record.encode()));
+    let device = clear_newest_features(fs, INCOMPAT_ORPHAN_RECORDS);
+    let mut volume = Volume::mount(device, MountOptions::default()).unwrap();
+    assert_eq!(
+        check_orphan_records(&mut volume).err(),
         Some(ObjectError::Unsupported)
     );
     assert_eq!(
-        fs.read(|r| r.open(&scope(), file.id, file.epoch)).err(),
+        reclaim_orphans(&mut volume, &Nfc, u64::MAX).err(),
         Some(ObjectError::Unsupported)
     );
-    assert_eq!(
-        reclaim_orphans(&mut fs.volume, &Nfc, &|_| true).err(),
-        Some(ObjectError::Unsupported)
-    );
-    // And the coordinator refuses to open it.
-    let (volume, _) = (fs.volume, ());
     let refused = Coordinator::start_boot(volume, Nfc, CoordinatorOptions::default());
-    assert!(refused.is_err());
+    assert_eq!(
+        refused.err().map(|e| e.error),
+        Some(ObjectError::Unsupported)
+    );
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1115,10 +1181,13 @@ fn negative_control_a_cursor_ahead_of_the_work_fails_the_cleanup_crash_test() {
         ..ObjectFaults::default()
     };
     let result = cleanup_crashes(faults);
-    // The extent the cursor skipped is never reclaimed: once the hidden object goes it is a
-    // stray extent (or, before that, an extent below the cursor).
+    // The extent the cursor skipped is never reclaimed: the final batch's probe from page 0
+    // refuses to drop the hidden object over it (`Corrupt`), and the scrub reports it as an
+    // extent below the cursor.
     assert!(
-        result.as_ref().is_err_and(|e| e.contains("Extent")),
+        result
+            .as_ref()
+            .is_err_and(|e| e.contains("Corrupt") || e.contains("ExtentBelowCursor")),
         "{result:?}"
     );
 }
@@ -1133,9 +1202,22 @@ fn coordinator_device() -> FaultDevice {
     formatted(&DISK, INCOMPAT_OUTCOME_RECORDS | INCOMPAT_ORPHAN_RECORDS)
 }
 
-fn boot(device: FaultDevice) -> Coord {
+fn boot(device: FaultDevice, options: CoordinatorOptions) -> Coord {
     let volume = Volume::mount(device, MountOptions::default()).unwrap();
-    Coordinator::start_boot(volume, Nfc, CoordinatorOptions::default()).unwrap()
+    Coordinator::start_boot(volume, Nfc, options).unwrap()
+}
+
+/// Idle `run_once` calls until no housekeeping is left; the commits they published.
+fn drain(coord: &mut Coord) -> usize {
+    let mut commits = 0;
+    while coord.housekeeping_pending() {
+        let before = coord.volume().generation();
+        assert!(coord.run_once().unwrap().is_empty());
+        let after = coord.volume().generation();
+        assert!(after > before, "housekeeping made no progress");
+        commits += (after - before) as usize;
+    }
+    commits
 }
 
 fn request(coord: &mut Coord, session: SessionId, sequence: u64, mutation: Mutation) -> Completion {
@@ -1168,7 +1250,14 @@ fn status(completion: &Completion) -> u16 {
 /// A booted coordinator with dataset A and a temporary of session (1, 2) holding 5 bytes;
 /// returns the coordinator and the temporary.
 fn coordinator_with_temporary(device: FaultDevice) -> (Coord, ResultObject) {
-    let mut coord = boot(device);
+    coordinator_with_temporary_options(device, CoordinatorOptions::default())
+}
+
+fn coordinator_with_temporary_options(
+    device: FaultDevice,
+    options: CoordinatorOptions,
+) -> (Coord, ResultObject) {
+    let mut coord = boot(device, options);
     let admin = SessionId::new(coord.boot_epoch(), 1);
     coord.admit(admin).unwrap();
     let dataset = request(
@@ -1276,20 +1365,92 @@ fn the_coordinator_links_a_temporary_exactly_once_and_only_for_its_session() {
 }
 
 #[test]
-fn a_temporary_is_reclaimed_when_its_session_ends() {
+fn a_temporary_is_abandoned_durably_when_its_session_ends() {
     let (mut coord, temp) = coordinator_with_temporary(coordinator_device());
     let writer = SessionId::new(coord.boot_epoch(), 2);
+    let generation = coord.volume().generation();
     coord.end_session(writer).unwrap();
+    // The abandonment is one durable commit of its own, before the end takes effect.
+    assert_eq!(coord.volume().generation(), generation + 1);
+    let found = check_orphan_records(coord.volume_mut()).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].kind, OrphanKind::Unlinked);
     assert!(coord.orphans_waiting());
-    coord.run().unwrap();
-    assert!(!coord.orphans_waiting());
+    drain(&mut coord);
     assert_eq!(orphan_count(&mut coord), 0);
     assert_eq!(
         coord.read(|r| r.open(&scope(), temp.id, temp.epoch)).err(),
-        Some(ObjectError::Stale)
+        Some(ObjectError::NotFound)
     );
     let (mut volume, _) = coord.into_parts();
     check_scrub(&mut volume).unwrap();
+}
+
+#[test]
+fn an_ended_session_reaches_nothing_through_read_as_or_a_restart() {
+    let device = coordinator_device();
+    let (mut coord, temp) = coordinator_with_temporary(device);
+    let epoch = coord.boot_epoch();
+    let writer = SessionId::new(epoch, 2);
+    let mut buffer = [0u8; 5];
+    // Not admitted, another boot's, or ended: `read_as` answers NotFound before reading.
+    for stranger in [SessionId::new(epoch, 77), SessionId::new(epoch + 1, 2)] {
+        assert_eq!(
+            coord.read_as(stranger, |r| r.read_at(
+                &scope(),
+                temp.id,
+                temp.epoch,
+                0,
+                &mut buffer
+            )),
+            Err(ObjectError::NotFound)
+        );
+    }
+    coord.end_session(writer).unwrap();
+    assert_eq!(
+        coord.read_as(writer, |r| r.read_at(
+            &scope(),
+            temp.id,
+            temp.epoch,
+            0,
+            &mut buffer
+        )),
+        Err(ObjectError::NotFound)
+    );
+    // A same-boot restart forgets the end (the kernel contract), and the session can be
+    // admitted again: its temporary is fenced, so it can neither read nor link it.
+    let (volume, names) = coord.into_parts();
+    let volume = Volume::mount(volume.into_device(), MountOptions::default()).unwrap();
+    let mut coord =
+        Coordinator::resume(volume, names, CoordinatorOptions::default(), epoch).unwrap();
+    assert_eq!(coord.admit(writer), Ok(2));
+    assert_eq!(
+        coord.read_as(writer, |r| r.read_at(
+            &scope(),
+            temp.id,
+            temp.epoch,
+            0,
+            &mut buffer
+        )),
+        Err(ObjectError::NotFound)
+    );
+    let linked = request(
+        &mut coord,
+        writer,
+        3,
+        Mutation::Link {
+            scope: scope(),
+            file: temp.id,
+            epoch: temp.epoch,
+            folder: A,
+            name: b"doc".to_vec(),
+            expected_replaced: None,
+        },
+    );
+    assert_eq!(status(&linked), ObjectError::NotFound.status());
+    assert!(coord
+        .read(|r| r.lookup(&scope(), A, b"doc"))
+        .is_err_and(|e| e == ObjectError::NotFound));
 }
 
 #[test]
@@ -1305,7 +1466,7 @@ fn temporaries_survive_a_same_boot_restart_and_are_reclaimed_on_the_next_boot() 
         Coordinator::resume(volume, names, CoordinatorOptions::default(), epoch).unwrap();
     assert!(!coord.orphans_waiting());
     coord.admit(writer).unwrap();
-    coord.run().unwrap();
+    drain(&mut coord);
     assert_eq!(orphan_count(&mut coord), 1);
     let mut buffer = [0u8; 5];
     assert_eq!(
@@ -1318,14 +1479,15 @@ fn temporaries_survive_a_same_boot_restart_and_are_reclaimed_on_the_next_boot() 
         )),
         Ok(5)
     );
-    // A new boot: every earlier boot's temporary is abandoned; cleanup runs with the queue
-    // idle and never shares a commit with a request.
+    // A new boot: every earlier boot's temporary is abandoned; cleanup runs only on idle
+    // calls, never in a commit with a request.
     let (volume, names) = coord.into_parts();
     let volume = Volume::mount(volume.into_device(), MountOptions::default()).unwrap();
     let mut coord = Coordinator::start_boot(volume, names, CoordinatorOptions::default()).unwrap();
     assert!(coord.orphans_waiting());
     let client = SessionId::new(coord.boot_epoch(), 9);
     coord.admit(client).unwrap();
+    let before = coord.volume().generation();
     let made = request(
         &mut coord,
         client,
@@ -1339,24 +1501,25 @@ fn temporaries_survive_a_same_boot_restart_and_are_reclaimed_on_the_next_boot() 
         },
     );
     assert_eq!(status(&made), STATUS_OK);
-    coord.run().unwrap();
+    assert_eq!(coord.volume().generation(), before + 1, "the request alone");
+    assert_eq!(orphan_count(&mut coord), 1);
+    drain(&mut coord);
     assert_eq!(orphan_count(&mut coord), 0);
     assert!(!coord.orphans_waiting());
     let (mut volume, _) = coord.into_parts();
     check_scrub(&mut volume).unwrap();
 }
 
-#[test]
-fn the_coordinator_reclaims_a_large_removal_in_housekeeping_commits() {
-    let (mut coord, temp) = coordinator_with_temporary(coordinator_device());
+/// Fills the temporary of session (epoch, 2) past one transaction's budget, links it as `big`,
+/// and returns the next sequence.
+fn large_linked_file(coord: &mut Coord, temp: &ResultObject) -> u64 {
     let writer = SessionId::new(coord.boot_epoch(), 2);
     let mut sequence = 3;
-    // Fill the temporary past one transaction's budget, 16 pages a request.
     let chunk = vec![0x33u8; MAX_IO_BYTES];
     let mut at = 0;
     while at < LARGE * PAGE {
         let wrote = request(
-            &mut coord,
+            coord,
             writer,
             sequence,
             Mutation::Write {
@@ -1373,7 +1536,7 @@ fn the_coordinator_reclaims_a_large_removal_in_housekeeping_commits() {
         at += MAX_IO_BYTES as u64;
     }
     let linked = request(
-        &mut coord,
+        coord,
         writer,
         sequence,
         Mutation::Link {
@@ -1386,7 +1549,18 @@ fn the_coordinator_reclaims_a_large_removal_in_housekeeping_commits() {
         },
     );
     assert_eq!(status(&linked), STATUS_OK);
-    sequence += 1;
+    assert!(
+        !coord.orphans_waiting(),
+        "a link with nothing replaced orphans nothing"
+    );
+    sequence + 1
+}
+
+#[test]
+fn a_large_removal_completes_before_its_cleanup_which_runs_on_idle_calls() {
+    let (mut coord, temp) = coordinator_with_temporary(coordinator_device());
+    let writer = SessionId::new(coord.boot_epoch(), 2);
+    let sequence = large_linked_file(&mut coord, &temp);
     let generation = coord.volume().generation();
     let removed = request(
         &mut coord,
@@ -1399,18 +1573,493 @@ fn the_coordinator_reclaims_a_large_removal_in_housekeeping_commits() {
             expected_revision: None,
         },
     );
-    // The removal's own commit, then the cleanup batches in commits of their own, all within
-    // the same `run`.
+    // `run` returned the completion right after the removal's own commit: no cleanup commit
+    // came before it.
     let Disposition::Durable(outcome) = &removed.disposition else {
         panic!("{removed:?}");
     };
     assert_eq!(outcome.status, STATUS_OK);
     assert_eq!(outcome.generation, generation + 1);
-    let cleanup = coord.volume().generation() - outcome.generation;
-    eprintln!("{LARGE} extents removed through the coordinator: {cleanup} cleanup commits");
-    assert_eq!(cleanup, LARGE.div_ceil(MAX_PAYLOAD_PAGES));
+    assert_eq!(coord.volume().generation(), generation + 1);
+    assert!(coord.orphans_waiting());
+    // Cleanup on idle calls, one commit each.
+    let commits = drain(&mut coord);
+    eprintln!("{LARGE} extents removed through the coordinator: {commits} idle cleanup commits");
+    assert_eq!(commits as u64, LARGE.div_ceil(MAX_PAYLOAD_PAGES));
     assert_eq!(orphan_count(&mut coord), 0);
-
     let (mut volume, _) = coord.into_parts();
     check_scrub(&mut volume).unwrap();
+}
+
+#[test]
+fn a_small_removal_schedules_no_cleanup() {
+    let (mut coord, temp) = coordinator_with_temporary(coordinator_device());
+    let writer = SessionId::new(coord.boot_epoch(), 2);
+    let linked = request(
+        &mut coord,
+        writer,
+        3,
+        Mutation::Link {
+            scope: scope(),
+            file: temp.id,
+            epoch: temp.epoch,
+            folder: A,
+            name: b"small".to_vec(),
+            expected_replaced: None,
+        },
+    );
+    assert_eq!(status(&linked), STATUS_OK);
+    let removed = request(
+        &mut coord,
+        writer,
+        4,
+        Mutation::Remove {
+            scope: scope(),
+            folder: A,
+            name: b"small".to_vec(),
+            expected_revision: None,
+        },
+    );
+    assert_eq!(status(&removed), STATUS_OK);
+    assert!(!coord.orphans_waiting());
+    assert!(!coord.housekeeping_pending());
+}
+
+#[test]
+fn write_payload_is_bounded_where_it_is_staged_and_released_on_every_exit() {
+    let options = CoordinatorOptions {
+        max_queued_payload: MAX_IO_BYTES,
+        ..CoordinatorOptions::default()
+    };
+    let (mut coord, temp) = coordinator_with_temporary_options(coordinator_device(), options);
+    let epoch = coord.boot_epoch();
+    let writer = SessionId::new(epoch, 2);
+    let other = SessionId::new(epoch, 3);
+    coord.admit(other).unwrap();
+    let write = |len: usize| Mutation::Write {
+        scope: scope(),
+        file: temp.id,
+        epoch: temp.epoch,
+        offset: 0,
+        data: vec![1; len],
+        expected_revision: None,
+    };
+    let begin = |coord: &mut Coord, session: SessionId, sequence: u64| match coord
+        .begin(session, sequence)
+        .unwrap()
+    {
+        Begun::Operation(operation) => operation,
+        other => panic!("{other:?}"),
+    };
+    // One write past 64 KiB, and an operation's writes past 64 KiB together: TooLarge.
+    let op = begin(&mut coord, writer, 3);
+    assert_eq!(
+        coord.stage(op, write(MAX_IO_BYTES + 1)),
+        Err(ObjectError::TooLarge)
+    );
+    coord.stage(op, write(40 * 1024)).unwrap();
+    assert_eq!(
+        coord.stage(op, write(40 * 1024)),
+        Err(ObjectError::TooLarge)
+    );
+    assert_eq!(coord.queued_payload(), 40 * 1024);
+    // The coordinator-wide bound: another session's write past it is NoSpace.
+    let op2 = begin(&mut coord, other, 1);
+    assert_eq!(
+        coord.stage(op2, write(30 * 1024)),
+        Err(ObjectError::NoSpace)
+    );
+    coord.stage(op2, write(24 * 1024)).unwrap();
+    assert_eq!(coord.queued_payload(), MAX_IO_BYTES);
+    // Released when dropped, when refused at commit, and when answered.
+    coord.abandon(op2).unwrap();
+    assert_eq!(coord.queued_payload(), 40 * 1024);
+    let op2 = begin(&mut coord, other, 1);
+    coord.stage(op2, write(8)).unwrap();
+    coord
+        .stage(
+            op2,
+            Mutation::Create {
+                scope: scope(),
+                folder: A,
+                name: Vec::new(),
+                kind: ObjectKind::File,
+                expected_revision: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(coord.commit(op2), Err(ObjectError::InvalidName));
+    assert_eq!(coord.queued_payload(), 40 * 1024);
+    coord.commit(op).unwrap();
+    let done = coord.run().unwrap();
+    assert_eq!(status(&done[0]), STATUS_OK);
+    assert_eq!(coord.queued_payload(), 0);
+    // A duplicate stages nothing; a write the engine refuses is answered and released too.
+    assert!(matches!(coord.begin(writer, 3), Ok(Begun::Duplicate(_))));
+    let refused = request(&mut coord, other, 1, write(10));
+    assert_eq!(status(&refused), ObjectError::NotFound.status());
+    assert_eq!(coord.queued_payload(), 0);
+}
+
+#[test]
+fn a_session_holds_at_most_its_limit_of_temporaries_across_a_restart() {
+    let options = CoordinatorOptions {
+        max_temporaries: 2,
+        ..CoordinatorOptions::default()
+    };
+    let (coord, _) = coordinator_with_temporary_options(coordinator_device(), options);
+    let epoch = coord.boot_epoch();
+    let writer = SessionId::new(epoch, 2);
+    let create = Mutation::CreateTemporary {
+        scope: scope(),
+        folder: A,
+    };
+    let mut coord = coord;
+    assert_eq!(
+        status(&request(&mut coord, writer, 3, create.clone())),
+        STATUS_OK
+    );
+    assert_eq!(
+        status(&request(&mut coord, writer, 4, create.clone())),
+        ObjectError::NoSpace.status()
+    );
+    // Counted from the records: a same-boot restart keeps the limit.
+    let (volume, names) = coord.into_parts();
+    let volume = Volume::mount(volume.into_device(), MountOptions::default()).unwrap();
+    let mut coord = Coordinator::resume(volume, names, options, epoch).unwrap();
+    coord.admit(writer).unwrap();
+    assert_eq!(
+        status(&request(&mut coord, writer, 5, create.clone())),
+        ObjectError::NoSpace.status()
+    );
+    // Another session has its own.
+    let other = SessionId::new(epoch, 3);
+    coord.admit(other).unwrap();
+    assert_eq!(status(&request(&mut coord, other, 1, create)), STATUS_OK);
+    // The object layer's default limit.
+    let mut fs = Fs::new(INCOMPAT_ORPHAN_RECORDS);
+    fs.session = Some(session(1));
+    for _ in 0..MAX_TEMPORARIES {
+        fs.commit(|w| w.create_temporary(&scope(), A)).unwrap();
+    }
+    assert_eq!(
+        fs.commit(|w| w.create_temporary(&scope(), A)).err(),
+        Some(ObjectError::NoSpace)
+    );
+}
+
+// ---------------------------------------------------------------------------------------
+// Cleanup fails closed.
+// ---------------------------------------------------------------------------------------
+
+/// Plants a raw security record `orphan` (and, with `fence`, a tombstone of its incarnation).
+fn plant(fs: &mut Fs, orphan: &Orphan, fence: bool) {
+    fs.security_put(&orphan.key(), Some(&orphan.encode()));
+    if fence {
+        let mut tombstone = vec![RECORD_VERSION];
+        tombstone.extend_from_slice(&fs.volume.generation().to_le_bytes());
+        tombstone.extend_from_slice(&A.to_le_bytes());
+        tombstone.push(1);
+        fs.security_put(
+            &tombstone_key(orphan.dataset, orphan.object, orphan.epoch),
+            Some(&tombstone),
+        );
+    }
+}
+
+#[test]
+fn cleanup_refuses_orphan_records_that_disagree_with_the_namespace_and_writes_nothing() {
+    for (kind, fence) in [
+        (OrphanKind::Unlinked, false),
+        (OrphanKind::Unlinked, true),
+        (OrphanKind::Temporary, false),
+    ] {
+        let mut fs = Fs::new(INCOMPAT_ORPHAN_RECORDS);
+        let file = fs.file("named");
+        fs.commit(|w| w.write_at(&scope(), file.id, file.epoch, 0, &[7; 3 * PAGE_SIZE], None))
+            .unwrap();
+        let orphan = Orphan {
+            dataset: A,
+            object: file.id,
+            epoch: file.epoch,
+            kind,
+            session: if kind == OrphanKind::Temporary {
+                SessionId::new(0, 1)
+            } else {
+                SessionId::from_bytes([0; 16])
+            },
+            cursor: 0,
+        };
+        plant(&mut fs, &orphan, fence);
+        let generation = fs.volume.generation();
+        assert_eq!(
+            fs.reclaim().err(),
+            Some(ObjectError::Corrupt),
+            "{kind:?}, fenced {fence}"
+        );
+        assert_eq!(fs.volume.generation(), generation);
+        // The named file is untouched.
+        let found = fs.read(|r| r.lookup(&scope(), A, b"named"));
+        if fence {
+            assert_eq!(found.err(), Some(ObjectError::Stale));
+        } else {
+            let mut out = vec![0u8; 3 * PAGE_SIZE];
+            assert_eq!(
+                fs.read(|r| r.read_at(&scope(), file.id, file.epoch, 0, &mut out)),
+                Ok(3 * PAGE_SIZE)
+            );
+            assert!(out.iter().all(|byte| *byte == 7));
+        }
+    }
+    // A hidden object whose tombstone is gone: kind 1 without its fence.
+    let mut fs = Fs::new(INCOMPAT_ORPHAN_RECORDS);
+    let big = fs.file("big");
+    fs.fill(&big, LARGE, 1);
+    remove(&mut fs, "big").unwrap();
+    fs.security_put(&tombstone_key(A, big.id, big.epoch), None);
+    let generation = fs.volume.generation();
+    assert_eq!(fs.reclaim().err(), Some(ObjectError::Corrupt));
+    assert_eq!(fs.volume.generation(), generation);
+}
+
+#[test]
+fn the_final_batch_refuses_an_extent_left_below_the_cursor() {
+    let mut fs = Fs::new(INCOMPAT_ORPHAN_RECORDS);
+    let big = fs.file("big");
+    fs.fill(&big, LARGE, 1);
+    remove(&mut fs, "big").unwrap();
+    fs.reclaim().unwrap();
+    fs.reclaim().unwrap();
+    assert_eq!(fs.orphans()[0].cursor, 2 * MAX_PAYLOAD_PAGES);
+    // An extent below the cursor (a bug, or damage): the final batch must not leak it.
+    plant_extent(&mut fs, big.id, 3);
+    let generation = fs.volume.generation();
+    assert_eq!(fs.reclaim().err(), Some(ObjectError::Corrupt));
+    assert_eq!(fs.volume.generation(), generation);
+    assert!(fs
+        .findings()
+        .contains(&NamespaceFinding::ExtentBelowCursor {
+            dataset: A,
+            object: big.id,
+            index: 3
+        }));
+}
+
+/// Plants an extent record of `file` at logical page `index` with a real payload page.
+fn plant_extent(fs: &mut Fs, file: u64, index: u64) {
+    fs.volume
+        .commit(|tx| {
+            let mut record = tx.volume_record();
+            record.extent_id_high_water += 1;
+            let id = record.extent_id_high_water;
+            tx.set_volume_record(record)?;
+            let parts = tx.parts();
+            let mut dkey = vec![DIRECTORY_DATASET_TAG];
+            dkey.extend_from_slice(&A.to_be_bytes());
+            let mut dvalue = parts.directory.get(parts.store, &dkey)?.unwrap();
+            let root = PageRef::decode(&dvalue[1..1 + PAGE_REF_BYTES])?;
+            let mut data = BTree::open(TreeIdentity::new(TreeId::DatasetData, A)?, root)?;
+            let page = parts.space.allocate_payload_page()?;
+            let bytes = vec![9u8; PAGE_SIZE];
+            PageStore::write_page(parts.store, page, &bytes)?;
+            let extent = Extent {
+                index,
+                id,
+                page,
+                birth: parts.generation,
+                crc: crc32c(&bytes),
+            };
+            data.insert(
+                parts.store,
+                parts.space,
+                parts.generation,
+                &extent_key(file, index),
+                &encode_extent(&extent),
+            )?;
+            dvalue[1..1 + PAGE_REF_BYTES].copy_from_slice(&data.root().encode());
+            parts
+                .directory
+                .insert(parts.store, parts.space, parts.generation, &dkey, &dvalue)?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn an_inconsistent_orphan_record_stops_the_coordinator_loudly_and_fails_closed() {
+    let device = coordinator_device();
+    let (mut coord, _) = coordinator_with_temporary(device);
+    let admin = SessionId::new(coord.boot_epoch(), 1);
+    let made = request(
+        &mut coord,
+        admin,
+        2,
+        Mutation::Create {
+            scope: scope(),
+            folder: A,
+            name: b"named".to_vec(),
+            kind: ObjectKind::File,
+            expected_revision: None,
+        },
+    );
+    let named = ok_object(&made);
+    // A kind 1 record planted on the live, named, unfenced file.
+    let orphan = Orphan {
+        dataset: A,
+        object: named.id,
+        epoch: named.epoch,
+        kind: OrphanKind::Unlinked,
+        session: SessionId::from_bytes([0; 16]),
+        cursor: 0,
+    };
+    coord
+        .volume_mut()
+        .commit(|tx| {
+            let parts = tx.parts();
+            parts
+                .security
+                .insert(
+                    parts.store,
+                    parts.space,
+                    parts.generation,
+                    &orphan.key(),
+                    &orphan.encode(),
+                )
+                .map(|_| ())
+        })
+        .unwrap();
+    // The next end_session's abandonment is fine; cleanup then meets the planted record.
+    let (volume, names) = coord.into_parts();
+    let volume = Volume::mount(volume.into_device(), MountOptions::default()).unwrap();
+    let mut coord = Coordinator::start_boot(volume, names, CoordinatorOptions::default()).unwrap();
+    assert!(coord.orphans_waiting());
+    let generation = coord.volume().generation();
+    coord.run_once().unwrap();
+    assert_eq!(coord.cleanup_error(), Some(ObjectError::Corrupt));
+    assert_eq!(coord.volume().generation(), generation, "nothing written");
+    assert!(!coord.is_poisoned());
+    // Fail closed: no mutation; reads still answer.
+    let client = SessionId::new(coord.boot_epoch(), 5);
+    assert_eq!(coord.admit(client), Err(ObjectError::Corrupt));
+    assert_eq!(coord.run_once(), Err(ObjectError::Corrupt));
+    assert_eq!(
+        coord
+            .read(|r| r.lookup(&scope(), A, b"named"))
+            .map(|i| i.id),
+        Ok(named.id)
+    );
+}
+
+#[test]
+fn link_refuses_a_removed_folder_and_writes_nothing() {
+    let mut fs = Fs::new(INCOMPAT_ORPHAN_RECORDS);
+    let folder = fs
+        .commit(|w| w.create(&scope(), A, b"d", ObjectKind::Folder, None))
+        .unwrap();
+    fs.session = Some(session(1));
+    let temp = fs.commit(|w| w.create_temporary(&scope(), A)).unwrap();
+    fs.commit(|w| w.remove(&scope(), A, b"d", None)).unwrap();
+    let generation = fs.volume.generation();
+    assert_eq!(
+        fs.commit(|w| w.link(&scope(), temp.id, temp.epoch, folder.id, b"x", None))
+            .err(),
+        Some(ObjectError::NotFound)
+    );
+    // Through a scope anchored at the removed folder: the grant no longer stands.
+    let inside = Scope::folder(A, folder.id, folder.epoch);
+    assert!(fs
+        .commit(|w| w.link(&inside, temp.id, temp.epoch, folder.id, b"x", None))
+        .is_err());
+    assert_eq!(fs.volume.generation(), generation);
+    assert_eq!(fs.orphans().len(), 1);
+}
+
+#[test]
+fn abandonment_frees_nothing_in_the_commit_that_fences_and_a_control_that_does_is_caught() {
+    for control in [false, true] {
+        let mut fs = Fs::new(INCOMPAT_ORPHAN_RECORDS);
+        fs.faults.free_with_abandonment = control;
+        fs.session = Some(session(1));
+        let temp = fs.commit(|w| w.create_temporary(&scope(), A)).unwrap();
+        fs.commit(|w| w.write_at(&scope(), temp.id, temp.epoch, 0, &[3; 2 * PAGE_SIZE], None))
+            .unwrap();
+        let pages: Vec<u64> = fs
+            .read(|r| r.extent_map(&scope(), temp.id, temp.epoch, 0, 64))
+            .unwrap()
+            .iter()
+            .map(|extent| extent.page)
+            .collect();
+        assert_eq!(pages.len(), 2);
+        let (_, committed) = fs.reclaim().unwrap();
+        let Committed::Published { summary, .. } = committed else {
+            panic!("nothing published");
+        };
+        let freed = pages.iter().any(|page| summary.retired.contains(*page));
+        // The fence must be durable before any page of the incarnation is released (the
+        // order section 5 asks of key removal, #546).
+        assert_eq!(freed, control, "control {control}");
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// A crash during a session end's abandonment.
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn a_crash_during_a_session_end_leaves_the_temporary_live_or_fenced_never_between() {
+    let started = std::time::Instant::now();
+    let clean = coordinator_device();
+    let (mut coord, _) = coordinator_with_temporary(clean.clone());
+    let start = clean.log().len();
+    coord.end_session(SessionId::new(1, 2)).unwrap();
+    let end = clean.log().len();
+    let mut rng = Rng(SEED + 2);
+    let (mut points, mut cases) = (0, 0);
+    let (mut live, mut fenced) = (0, 0);
+    for at in start..=end {
+        let device = formatted_with(
+            &DISK,
+            INCOMPAT_OUTCOME_RECORDS | INCOMPAT_ORPHAN_RECORDS,
+            crash_config(at),
+        );
+        let (mut coord, temp) = coordinator_with_temporary(device.clone());
+        let _ = coord.end_session(SessionId::new(1, 2));
+        points += 1;
+        for plan in plans(&device, 1, &mut rng) {
+            cases += 1;
+            let image = device.crash_image(&plan);
+            let volume =
+                Volume::mount(DISK.device_from_image(&image), MountOptions::default()).unwrap();
+            let mut coord =
+                Coordinator::resume(volume, Nfc, CoordinatorOptions::default(), 1).unwrap();
+            let writer = SessionId::new(1, 2);
+            // The session's outcome record is still there (retirement comes later).
+            assert_eq!(coord.inquire(writer, 2).map(|o| o.status), Ok(STATUS_OK));
+            let found = check_orphan_records(coord.volume_mut()).unwrap();
+            assert_eq!(found.len(), 1, "op {at}");
+            coord.admit(writer).unwrap();
+            let mut buffer = [0u8; 5];
+            let read = coord.read_as(writer, |r| {
+                r.read_at(&scope(), temp.id, temp.epoch, 0, &mut buffer)
+            });
+            match found[0].kind {
+                OrphanKind::Temporary => {
+                    live += 1;
+                    assert_eq!(read, Ok(5), "op {at}");
+                }
+                OrphanKind::Unlinked => {
+                    fenced += 1;
+                    assert_eq!(read, Err(ObjectError::NotFound), "op {at}");
+                }
+            }
+            drain(&mut coord);
+            let (mut volume, _) = coord.into_parts();
+            check_scrub(&mut volume).unwrap_or_else(|e| panic!("op {at}: {e}"));
+        }
+    }
+    eprintln!(
+        "{points} crash points, {cases} cases ({live} live, {fenced} fenced) in {:.2?}",
+        started.elapsed()
+    );
+    assert!(live > 0 && fenced > 0);
 }

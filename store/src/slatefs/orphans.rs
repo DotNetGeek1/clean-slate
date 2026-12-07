@@ -2,44 +2,58 @@
 //! `docs/SLATEFS-CORE.md` section 4 (security tag 0x08 and the two paragraphs on orphans and
 //! `create-temporary`) and the `create_temporary` and `link` calls of section 7.
 //!
-//! **Records.** An orphan record (security tag 0x08, key the tag, the dataset and the object
-//! ID, big-endian) names an object that has an object record but no child entry: version u8
-//! (1), epoch u64, kind u8, owning session 16 bytes, cleanup cursor u64 (34 bytes). Kind 1
-//! ([`OrphanKind::Unlinked`]) is a file removed or replaced while too large to free in one
-//! transaction: its incarnation is fenced by a tombstone in the same commit, its session is
-//! zero, and its cursor is the logical page index cleanup resumes at. Kind 2
-//! ([`OrphanKind::Temporary`]) is a file made by `create_temporary` and not yet linked: bound
-//! to the session that made it, cursor 0. Another version or kind is incompatible
-//! ([`ObjectError::Unsupported`]); anything else out of shape is [`ObjectError::Corrupt`].
-//! Orphan records are a security-tree tag, so they need the incompatible feature
-//! [`INCOMPAT_ORPHAN_RECORDS`](super::INCOMPAT_ORPHAN_RECORDS): without it nothing here writes,
-//! and a record found anyway is refused as incompatible.
+//! **Records.** An orphan record names an object that has an object record but no child entry.
+//! Its value is version u8 (1), epoch u64, kind u8, owning session 16 bytes and cleanup cursor
+//! u64 (34 bytes). The key puts each kind in its own sub-range so that cleanup reads only work
+//! it can do: kind 1 ([`OrphanKind::Unlinked`], a file removed or replaced while too large to
+//! free in one transaction) is keyed `0x08, 0x01, dataset, object` (18 bytes); kind 2
+//! ([`OrphanKind::Temporary`], a file made by `create_temporary` and not yet linked) is keyed
+//! `0x08, 0x02, session, dataset, object` (34 bytes), so one session's temporaries and every
+//! temporary of an earlier boot are each one contiguous range (the session ID starts with its
+//! boot epoch). The kind and the session in the value must agree with the key. Kind 1 has a zero
+//! session and its cursor is the logical page index cleanup resumes at; kind 2 has cursor 0.
+//! Another version or kind is incompatible ([`ObjectError::Unsupported`]); anything else out of
+//! shape is [`ObjectError::Corrupt`]. Orphan records are a security-tree tag, so they need the
+//! incompatible feature [`INCOMPAT_ORPHAN_RECORDS`](super::INCOMPAT_ORPHAN_RECORDS): without it
+//! nothing here writes, `Volume::commit` refuses a transaction that would publish one, and a
+//! record found anyway is refused as incompatible.
 //!
 //! **Monotonic, every field classified** ([`Orphan::rewinds`]). The dataset, object and epoch
 //! are fixed; the kind goes from 2 to 1 (an abandoned temporary is fenced) and never back; a
 //! temporary's session is fixed and an unlinked file's is zero; the cursor never goes down.
 //! A write that breaks this is refused before anything is written. A record is removed only
-//! by `link` (kind 2) or by the final cleanup batch together with its hidden object (kind 1).
+//! by `link` (kind 2), by abandonment (kind 2, replaced by kind 1 in the same commit) or by the
+//! final cleanup batch together with its hidden object (kind 1).
+//!
+//! **Reaching a file.** A file is reached only through its own child entry (its record's parent
+//! and name naming its ID and epoch), or, without one, as a temporary of the reader's session
+//! (a kind 2 record under that session's key). Every other file without an entry, a hidden
+//! unlinked object included and whatever orphan records say, is [`ObjectError::NotFound`]: an
+//! orphan record can only ever narrow access.
 //!
 //! **Large unlink.** Removing a file, or replacing one by a rename or a link, normally frees its
 //! extents in the same transaction (#543). A file with more extents than any one transaction
 //! can free ([`MAX_PAYLOAD_PAGES`]) is unlinked instead: in one commit its child entry is
 //! removed, its incarnation fenced (the #542 tombstone) and a kind 1 record written; its object
-//! record and extents stay, hidden. The tombstone stops every open and read through the old
-//! (ID, epoch); the hidden record is reachable by no namespace call ([`ObjectError::NotFound`],
-//! as before orphans existed) and keeps the ID out of reuse. Cleanup then frees its extents in
-//! batches from the cursor, each batch one ordinary transaction that frees the extents and
-//! advances the cursor together, so a crash resumes from the last durable batch; the final
-//! batch removes the object record and the orphan record. Cleanup never removes a tombstone.
+//! record and extents stay, hidden. Cleanup then frees its extents in batches from the cursor,
+//! each batch one ordinary transaction that frees the extents and advances the cursor together;
+//! the final batch removes the object record and the orphan record. Cleanup never removes a
+//! tombstone.
 //!
 //! **Temporaries.** `create_temporary(folder)` makes an empty file in `folder` with no child
-//! entry and a kind 2 record bound to the caller's session; only that session reaches it
-//! (another gets [`ObjectError::NotFound`]), through the same scope, fence, epoch and revision
-//! checks as any file. `link` publishes it under a name in one commit (removing the record,
-//! adding the entry, optionally replacing and fencing the current file there). A temporary
-//! whose session ended, or whose service restarted on a new boot, is abandoned: cleanup fences
-//! it and makes it kind 1 in one commit, then reclaims it as an unlinked file in later ones,
-//! so no extent is freed from an incarnation whose fence is not already durable.
+//! entry and a kind 2 record bound to the caller's session, at most the writer's limit of live
+//! temporaries per session (counted from the records, [`MAX_TEMPORARIES`] by default); `link`
+//! publishes it under a name in one commit. A temporary whose session ended
+//! ([`ObjectWriter::abandon_session`]), or whose session belongs to an earlier boot (cleanup),
+//! is abandoned: fenced with a tombstone whose last parent is 0 (no caller can place it, so
+//! every open answers `NotFound`) and made kind 1 in one commit, then reclaimed by later
+//! batches, so no extent is freed from an incarnation whose fence is not already durable.
+//!
+//! **Cleanup fails closed.** Before a batch writes anything it checks every record it took: the
+//! object record exists with the record's epoch and is a file, no child entry names it, and a
+//! kind 1 record's incarnation is fenced. Anything else is [`ObjectError::Corrupt`] and nothing
+//! is written; the final batch of a file also re-checks that no extent is left below the
+//! cursor.
 
 use alloc::vec::Vec;
 use core::ops::Bound;
@@ -49,6 +63,7 @@ use clean_slate_block::BlockDevice;
 use super::codec::{read_array, read_u64, read_u8, INCOMPAT_ORPHAN_RECORDS};
 use super::coordinator::{SessionId, SESSION_ID_BYTES};
 use super::extents::{extents_in, Extent};
+use super::geometry::PageStore;
 use super::objects::{
     check_name, child_key, commit_objects, encode_child, object_key, tombstone_key, NameCheck,
     ObjectError, ObjectInfo, ObjectKind, ObjectReader, ObjectWriter, Renamed, Scope,
@@ -61,8 +76,10 @@ use super::volume::{Committed, Volume};
 
 /// Security-tree tag of an orphan record.
 pub const SECURITY_ORPHAN_TAG: u8 = 0x08;
-/// Bytes in an orphan key: tag, dataset ID, object ID.
-pub const ORPHAN_KEY_BYTES: usize = 1 + 8 + 8;
+/// Bytes in a kind 1 key: tag, kind, dataset ID, object ID.
+pub const UNLINKED_KEY_BYTES: usize = 1 + 1 + 8 + 8;
+/// Bytes in a kind 2 key: tag, kind, session, dataset ID, object ID.
+pub const TEMPORARY_KEY_BYTES: usize = 1 + 1 + SESSION_ID_BYTES + 8 + 8;
 /// Bytes in an orphan value: version, epoch, kind u8, session, cursor.
 pub const ORPHAN_VALUE_BYTES: usize = 1 + 8 + 1 + SESSION_ID_BYTES + 8;
 /// Kind code of an unlinked file awaiting cleanup.
@@ -71,8 +88,9 @@ pub const ORPHAN_UNLINKED: u8 = 1;
 pub const ORPHAN_TEMPORARY: u8 = 2;
 /// The most orphans one cleanup batch handles.
 pub const ORPHAN_BATCH: usize = 16;
-/// The name a temporary's object record carries until `link` names it. It is in no folder,
-/// so no lookup ever matches it.
+/// The default (and the coordinator's default) limit of live temporaries per session.
+pub const MAX_TEMPORARIES: usize = 16;
+/// The name a temporary's object record carries until `link` names it. No entry names it.
 pub const TEMPORARY_NAME: &[u8] = b"temporary";
 
 /// Which of the two orphan kinds a record is.
@@ -106,18 +124,76 @@ pub struct Orphan {
     pub cursor: u64,
 }
 
-/// The orphan key of `object` in `dataset`.
-pub fn orphan_key(dataset: u64, object: u64) -> [u8; ORPHAN_KEY_BYTES] {
-    let mut key = [0u8; ORPHAN_KEY_BYTES];
+const NO_SESSION: SessionId = SessionId::from_bytes([0; SESSION_ID_BYTES]);
+
+/// The key of a kind 1 record.
+pub fn unlinked_key(dataset: u64, object: u64) -> [u8; UNLINKED_KEY_BYTES] {
+    let mut key = [0u8; UNLINKED_KEY_BYTES];
     key[0] = SECURITY_ORPHAN_TAG;
-    key[1..9].copy_from_slice(&dataset.to_be_bytes());
-    key[9..].copy_from_slice(&object.to_be_bytes());
+    key[1] = ORPHAN_UNLINKED;
+    key[2..10].copy_from_slice(&dataset.to_be_bytes());
+    key[10..].copy_from_slice(&object.to_be_bytes());
     key
 }
 
-const NO_SESSION: SessionId = SessionId::from_bytes([0; SESSION_ID_BYTES]);
+/// The key of a kind 2 record.
+pub fn temporary_key(session: &SessionId, dataset: u64, object: u64) -> [u8; TEMPORARY_KEY_BYTES] {
+    let mut key = [0u8; TEMPORARY_KEY_BYTES];
+    key[0] = SECURITY_ORPHAN_TAG;
+    key[1] = ORPHAN_TEMPORARY;
+    key[2..18].copy_from_slice(&session.bytes());
+    key[18..26].copy_from_slice(&dataset.to_be_bytes());
+    key[26..].copy_from_slice(&object.to_be_bytes());
+    key
+}
+
+/// The key prefix of every temporary of `session`.
+fn session_prefix(session: &SessionId) -> [u8; 2 + SESSION_ID_BYTES] {
+    let mut key = [0u8; 2 + SESSION_ID_BYTES];
+    key[0] = SECURITY_ORPHAN_TAG;
+    key[1] = ORPHAN_TEMPORARY;
+    key[2..].copy_from_slice(&session.bytes());
+    key
+}
+
+/// The exclusive end of the keys of every temporary whose session's boot epoch is below
+/// `boot_epoch` (the session ID starts with its boot epoch, big-endian).
+fn boot_bound(boot_epoch: u64) -> [u8; 10] {
+    let mut key = [0u8; 10];
+    key[0] = SECURITY_ORPHAN_TAG;
+    key[1] = ORPHAN_TEMPORARY;
+    key[2..].copy_from_slice(&boot_epoch.to_be_bytes());
+    key
+}
+
+/// The exclusive end of a key prefix of fixed length (the prefix plus one, carried).
+fn prefix_end(prefix: &[u8]) -> Vec<u8> {
+    let mut end = prefix.to_vec();
+    for byte in end.iter_mut().rev() {
+        if *byte == u8::MAX {
+            *byte = 0;
+        } else {
+            *byte += 1;
+            return end;
+        }
+    }
+    // An all-0xFF prefix: everything after it (never a real key here).
+    let mut end = prefix.to_vec();
+    end.push(u8::MAX);
+    end
+}
 
 impl Orphan {
+    /// The record's key: its kind's sub-range.
+    pub fn key(&self) -> Vec<u8> {
+        match self.kind {
+            OrphanKind::Unlinked => unlinked_key(self.dataset, self.object).to_vec(),
+            OrphanKind::Temporary => {
+                temporary_key(&self.session, self.dataset, self.object).to_vec()
+            }
+        }
+    }
+
     /// The record value, field by field (integers little-endian).
     pub fn encode(&self) -> [u8; ORPHAN_VALUE_BYTES] {
         let mut value = [0u8; ORPHAN_VALUE_BYTES];
@@ -150,11 +226,18 @@ impl Orphan {
     }
 }
 
-/// Decodes an orphan record from its key and value.
+/// Decodes an orphan record from its key and value; the key's kind and session must agree with
+/// the value's.
 pub fn decode_orphan_record(key: &[u8], value: &[u8]) -> Result<Orphan, ObjectError> {
-    if key.len() != ORPHAN_KEY_BYTES || key.first() != Some(&SECURITY_ORPHAN_TAG) {
+    if key.first() != Some(&SECURITY_ORPHAN_TAG) {
         return Err(ObjectError::Corrupt);
     }
+    let key_kind = match key.get(1) {
+        Some(&ORPHAN_UNLINKED) => OrphanKind::Unlinked,
+        Some(&ORPHAN_TEMPORARY) => OrphanKind::Temporary,
+        Some(_) => return Err(ObjectError::Unsupported),
+        None => return Err(ObjectError::Corrupt),
+    };
     match value.first() {
         Some(&RECORD_VERSION) => {}
         Some(_) => return Err(ObjectError::Unsupported),
@@ -168,18 +251,53 @@ pub fn decode_orphan_record(key: &[u8], value: &[u8]) -> Result<Orphan, ObjectEr
         ORPHAN_TEMPORARY => OrphanKind::Temporary,
         _ => return Err(ObjectError::Unsupported),
     };
+    let session = SessionId::from_bytes(read_array(value, 10)?);
+    let (dataset_at, key_len) = match key_kind {
+        OrphanKind::Unlinked => (2, UNLINKED_KEY_BYTES),
+        OrphanKind::Temporary => (18, TEMPORARY_KEY_BYTES),
+    };
+    if key.len() != key_len
+        || kind != key_kind
+        || (kind == OrphanKind::Temporary && key.get(2..18) != Some(&session.bytes()[..]))
+    {
+        return Err(ObjectError::Corrupt);
+    }
     let orphan = Orphan {
-        dataset: u64::from_be_bytes(read_array(key, 1)?),
-        object: u64::from_be_bytes(read_array(key, 9)?),
+        dataset: u64::from_be_bytes(read_array(key, dataset_at)?),
+        object: u64::from_be_bytes(read_array(key, dataset_at + 8)?),
         epoch: read_u64(value, 1)?,
         kind,
-        session: SessionId::from_bytes(read_array(value, 10)?),
+        session,
         cursor: read_u64(value, 26)?,
     };
     if !orphan.well_formed() {
         return Err(ObjectError::Corrupt);
     }
     Ok(orphan)
+}
+
+/// Up to `limit` decoded orphan records with keys in `start..end`. A record on a volume without
+/// the orphan feature is refused as incompatible.
+fn orphans_in(
+    store: &mut dyn PageStore,
+    security: &BTree,
+    featured: bool,
+    start: &[u8],
+    end: &[u8],
+    limit: usize,
+) -> Result<Vec<Orphan>, ObjectError> {
+    let mut cursor = security.range(store, Bound::Included(start), Bound::Excluded(end))?;
+    let mut found = Vec::new();
+    while found.len() < limit {
+        let Some(record) = cursor.next(store)? else {
+            break;
+        };
+        if !featured {
+            return Err(ObjectError::Unsupported);
+        }
+        found.push(decode_orphan_record(&record.key, &record.value)?);
+    }
+    Ok(found)
 }
 
 /// How a removed or replaced object's records go (decided before the first write).
@@ -205,24 +323,61 @@ pub struct OrphanBatch {
 }
 
 impl ObjectReader<'_> {
-    /// The orphan record of `object` in `dataset`, if there is one. Refused as incompatible
-    /// on a volume without the orphan feature.
-    pub(super) fn orphan(
+    /// The temporary `object` of `dataset` if `session` owns it. Refused as incompatible on a
+    /// volume without the orphan feature.
+    pub(super) fn temporary_of(
         &mut self,
+        session: &SessionId,
         dataset: u64,
         object: u64,
     ) -> Result<Option<Orphan>, ObjectError> {
-        let Some(value) = self
-            .security
-            .get(self.store, &orphan_key(dataset, object))?
-        else {
+        let key = temporary_key(session, dataset, object);
+        let Some(value) = self.security.get(self.store, &key)? else {
             return Ok(None);
         };
         if !self.orphan_records {
             return Err(ObjectError::Unsupported);
         }
-        let orphan = decode_orphan_record(&orphan_key(dataset, object), &value)?;
-        Ok(Some(orphan))
+        decode_orphan_record(&key, &value).map(Some)
+    }
+
+    /// Whether the child entry `info`'s record points at (its parent and name) names `info`.
+    pub(super) fn is_named(
+        &mut self,
+        data: &BTree,
+        info: &ObjectInfo,
+    ) -> Result<bool, ObjectError> {
+        if info.parent == 0 {
+            return Ok(true);
+        }
+        Ok(
+            match data.get(self.store, &child_key(info.parent, &info.name))? {
+                Some(value) => super::objects::decode_child(&value)? == (info.id, info.epoch),
+                None => false,
+            },
+        )
+    }
+
+    /// The checks a cleanup batch runs on `orphan` before it writes anything (fail closed): the
+    /// object record exists with the record's epoch and is a file, no child entry names it, and
+    /// a kind 1 record's incarnation is fenced. Returns the object.
+    fn check_orphan(&mut self, orphan: &Orphan) -> Result<(BTree, ObjectInfo), ObjectError> {
+        let (_, data) = self.data(orphan.dataset)?;
+        let info = self
+            .record(&data, orphan.object)?
+            .filter(|info| info.epoch == orphan.epoch && info.kind == ObjectKind::File)
+            .ok_or(ObjectError::Corrupt)?;
+        if self.is_named(&data, &info)? {
+            return Err(ObjectError::Corrupt);
+        }
+        if orphan.kind == OrphanKind::Unlinked
+            && self
+                .fence(orphan.dataset, orphan.object, orphan.epoch)?
+                .is_none()
+        {
+            return Err(ObjectError::Corrupt);
+        }
+        Ok((data, info))
     }
 }
 
@@ -233,17 +388,14 @@ impl ObjectWriter<'_> {
         if !self.orphan_records || !next.well_formed() {
             return Err(ObjectError::Unsupported);
         }
-        if let Some(earlier) = self.reader().orphan(next.dataset, next.object)? {
-            if next.rewinds(&earlier) {
+        let key = next.key();
+        if let Some(value) = self.security.get(self.store, &key)? {
+            if next.rewinds(&decode_orphan_record(&key, &value)?) {
                 return Err(ObjectError::Corrupt);
             }
         }
         let mut security = *self.security;
-        self.put(
-            &mut security,
-            &orphan_key(next.dataset, next.object),
-            &next.encode(),
-        )?;
+        self.put(&mut security, &key, &next.encode())?;
         *self.security = security;
         Ok(())
     }
@@ -253,6 +405,17 @@ impl ObjectWriter<'_> {
         self.delete(&mut security, key)?;
         *self.security = security;
         Ok(())
+    }
+
+    /// Sets the most live temporaries one session may hold (at least 1; default
+    /// [`MAX_TEMPORARIES`]).
+    pub fn set_temporary_limit(&mut self, limit: usize) {
+        self.temporary_limit = limit.max(1);
+    }
+
+    /// Kind 1 records this writer has written (large unlinks and abandonments).
+    pub const fn orphans_written(&self) -> u64 {
+        self.orphans_written
     }
 
     /// Decides, before any write, how the removed or replaced `info` goes: a folder or a file
@@ -301,16 +464,36 @@ impl ObjectWriter<'_> {
                         session: NO_SESSION,
                         cursor: 0,
                     })?;
+                    self.orphans_written += 1;
                 }
             }
         }
         Ok(())
     }
 
+    /// The temporaries `session` holds, at most `limit` (key order).
+    fn temporaries(
+        &mut self,
+        session: &SessionId,
+        limit: usize,
+    ) -> Result<Vec<Orphan>, ObjectError> {
+        let start = session_prefix(session);
+        let end = prefix_end(&start);
+        orphans_in(
+            &mut *self.store,
+            self.security,
+            self.orphan_records,
+            &start,
+            &end,
+            limit,
+        )
+    }
+
     /// The engine API's `create_temporary(parent)`: an empty file in `folder` with no child
     /// entry, bound to the writer's session (#545). Refused: without a session
     /// ([`ObjectError::InvalidName`], v2 InvalidRequest), on a volume without the orphan
-    /// feature ([`ObjectError::Unsupported`]), and as `create` refuses its folder (scope,
+    /// feature ([`ObjectError::Unsupported`]), when the session already holds its limit of
+    /// temporaries ([`ObjectError::NoSpace`]), and as `create` refuses its folder (scope,
     /// fence, not a folder, depth).
     pub fn create_temporary(
         &mut self,
@@ -335,6 +518,10 @@ impl ObjectWriter<'_> {
         }
         if chain.len() > MAX_FOLDER_DEPTH {
             return Err(ObjectError::TooLarge);
+        }
+        let limit = self.temporary_limit;
+        if self.temporaries(&session, limit)?.len() >= limit {
+            return Err(ObjectError::NoSpace);
         }
         let (id, epoch) = self.allocate_id(Some(&data))?;
         let info = ObjectInfo {
@@ -398,8 +585,7 @@ impl ObjectWriter<'_> {
         // The handle is checked as `open` checks it: fence, scope, epoch, then the session.
         let temporary = reader.open(scope, file, epoch)?;
         let orphan = reader
-            .orphan(scope.dataset, file)?
-            .filter(|o| o.kind == OrphanKind::Temporary && o.session == session)
+            .temporary_of(&session, scope.dataset, file)?
             .ok_or(ObjectError::NotFound)?;
         if temporary.kind != ObjectKind::File || orphan.epoch != epoch {
             return Err(ObjectError::Corrupt);
@@ -433,7 +619,7 @@ impl ObjectWriter<'_> {
             }
             _ => None,
         };
-        self.delete_security(&orphan_key(scope.dataset, file))?;
+        self.delete_security(&orphan.key())?;
         self.put(
             &mut data,
             &child_key(target.id, name),
@@ -454,77 +640,132 @@ impl ObjectWriter<'_> {
         })
     }
 
+    /// Fences the temporaries in `orphans` and turns them into kind 1 records (cursor 0), after
+    /// checking every one of them (fail closed, nothing written on a failure). The tombstone's
+    /// last parent is 0: no caller can place a temporary that was never visible.
+    fn abandon(&mut self, orphans: &[Orphan]) -> Result<(), ObjectError> {
+        let mut checked = Vec::with_capacity(orphans.len());
+        for orphan in orphans {
+            checked.push(self.reader().check_orphan(orphan)?.1);
+        }
+        for (orphan, info) in orphans.iter().zip(checked) {
+            self.fence(&ObjectInfo { parent: 0, ..info })?;
+            self.delete_security(&orphan.key())?;
+            self.put_orphan(&Orphan {
+                kind: OrphanKind::Unlinked,
+                session: NO_SESSION,
+                cursor: 0,
+                ..*orphan
+            })?;
+            self.orphans_written += 1;
+        }
+        Ok(())
+    }
+
+    /// Abandons every temporary of `session` in this transaction (session end, #545): each is
+    /// fenced and made kind 1 for cleanup, so nothing can reach or link it again whatever is
+    /// presented later. Bounded by the session's limit of temporaries; more records than that
+    /// (never written by this engine) are refused as [`ObjectError::Corrupt`]. Returns how many
+    /// it abandoned; none writes nothing.
+    pub fn abandon_session(&mut self, session: &SessionId) -> Result<u64, ObjectError> {
+        self.guarded(|w| {
+            if !w.orphan_records {
+                return Ok(0);
+            }
+            let limit = w.temporary_limit.max(MAX_TEMPORARIES);
+            let found = w.temporaries(session, limit + 1)?;
+            if found.len() > limit {
+                return Err(ObjectError::Corrupt);
+            }
+            w.abandon(&found)?;
+            Ok(found.len() as u64)
+        })
+    }
+
     /// One cleanup batch (#545), in this transaction: at most `max_orphans` orphans and
-    /// `max_pages` freed payload pages (and never past the transaction's payload budget). In
-    /// key order, every kind 1 record has extents freed from its cursor and the cursor
-    /// advanced, or, once none is left, its hidden object record and the orphan record
-    /// removed (never its tombstone); every kind 2 record whose session `abandoned` names is
-    /// fenced with a tombstone and made kind 1, to be reclaimed by a later batch, so no
-    /// extent is freed before its incarnation's fence is durable. Writes nothing when no
-    /// orphan is eligible.
+    /// `max_pages` freed payload pages (and never past the transaction's payload budget).
+    /// First every temporary of a session whose boot epoch is below `abandon_before` is
+    /// abandoned (fenced and made kind 1, nothing freed); then kind 1 records in key order have
+    /// extents freed from their cursors and the cursors advanced, or, once none is left (and a
+    /// probe from page 0 finds none either), the hidden object record and the orphan record
+    /// removed, never the tombstone. Every record taken is checked first (fail closed:
+    /// [`ObjectError::Corrupt`], nothing written). Writes nothing when no orphan is eligible.
     pub fn reclaim_orphans(
         &mut self,
-        abandoned: &dyn Fn(&SessionId) -> bool,
+        abandon_before: u64,
         max_orphans: usize,
         max_pages: u64,
     ) -> Result<OrphanBatch, ObjectError> {
-        self.guarded(|w| w.reclaim_inner(abandoned, max_orphans, max_pages))
+        self.guarded(|w| w.reclaim_inner(abandon_before, max_orphans, max_pages))
     }
 
     fn reclaim_inner(
         &mut self,
-        abandoned: &dyn Fn(&SessionId) -> bool,
+        abandon_before: u64,
         max_orphans: usize,
         max_pages: u64,
     ) -> Result<OrphanBatch, ObjectError> {
         let mut batch = OrphanBatch::default();
-        let freed = self.space.counters()?.freed_payload;
-        let mut budget = MAX_PAYLOAD_PAGES.saturating_sub(freed).min(max_pages);
-        let eligible = eligible_orphans(
+        let probe = max_orphans.saturating_add(1);
+        let featured = self.orphan_records;
+        let temporaries = orphans_in(
             &mut *self.store,
-            *self.security,
-            self.orphan_records,
-            abandoned,
-            max_orphans.saturating_add(1),
+            self.security,
+            featured,
+            &[SECURITY_ORPHAN_TAG, ORPHAN_TEMPORARY],
+            &boot_bound(abandon_before),
+            probe,
         )?;
-        for (index, orphan) in eligible.iter().enumerate() {
-            if index >= max_orphans {
-                batch.more = true;
-                break;
-            }
-            let (dataset, mut data) = self.reader().data(orphan.dataset)?;
-            let info = self
-                .reader()
-                .record(&data, orphan.object)?
-                .filter(|info| info.epoch == orphan.epoch && info.kind == ObjectKind::File)
-                .ok_or(ObjectError::Corrupt)?;
-            if orphan.kind == OrphanKind::Temporary {
-                self.fence(&info)?;
-                self.put_orphan(&Orphan {
+        let unlinked = orphans_in(
+            &mut *self.store,
+            self.security,
+            featured,
+            &[SECURITY_ORPHAN_TAG, ORPHAN_UNLINKED],
+            &[SECURITY_ORPHAN_TAG, ORPHAN_TEMPORARY],
+            probe,
+        )?;
+        let mut abandoned: Vec<Orphan> = temporaries.into_iter().take(probe).collect();
+        let mut work: Vec<Orphan> = unlinked;
+        if abandoned.len() + work.len() > max_orphans {
+            batch.more = true;
+            abandoned.truncate(max_orphans);
+            work.truncate(max_orphans - abandoned.len());
+        }
+        // Fail closed: every record taken is checked before anything is written.
+        for orphan in &work {
+            self.reader().check_orphan(orphan)?;
+        }
+        self.abandon(&abandoned)?;
+        batch.abandoned = abandoned.len() as u64;
+        if !abandoned.is_empty() {
+            batch.more = true;
+            if self.faults.frees_with_abandonment() {
+                // Negative control: the abandoned temporaries' pages go in the same commit.
+                work.extend(abandoned.iter().map(|orphan| Orphan {
                     kind: OrphanKind::Unlinked,
                     session: NO_SESSION,
                     ..*orphan
-                })?;
-                batch.abandoned += 1;
-                batch.more = true;
-                continue;
+                }));
             }
-            let probe = usize::try_from(budget)
-                .map_err(|_| ObjectError::TooLarge)?
-                .saturating_add(1);
+        }
+        let freed = self.space.counters()?.freed_payload;
+        let mut budget = MAX_PAYLOAD_PAGES.saturating_sub(freed).min(max_pages);
+        for orphan in &work {
+            let (dataset, mut data) = self.reader().data(orphan.dataset)?;
+            let room = usize::try_from(budget).map_err(|_| ObjectError::TooLarge)?;
             let extents = extents_in(
                 &mut *self.store,
                 &data,
                 orphan.object,
                 orphan.cursor,
                 None,
-                probe,
+                room.saturating_add(1),
             )?;
-            if budget == 0 && !extents.is_empty() {
+            if room == 0 && !extents.is_empty() {
                 batch.more = true;
                 break;
             }
-            let take = extents.len().min(probe - 1);
+            let take = extents.len().min(room);
             self.drop_extents(&mut data, orphan.object, &extents[..take])?;
             budget -= take as u64;
             batch.freed_pages += take as u64;
@@ -539,8 +780,12 @@ impl ObjectWriter<'_> {
                 self.put_orphan(&Orphan { cursor, ..*orphan })?;
                 batch.more = true;
             } else {
+                // The final batch: nothing may be left anywhere, below the cursor included.
+                if !extents_in(&mut *self.store, &data, orphan.object, 0, None, 1)?.is_empty() {
+                    return Err(ObjectError::Corrupt);
+                }
                 self.delete(&mut data, &object_key(orphan.object))?;
-                self.delete_security(&orphan_key(orphan.dataset, orphan.object))?;
+                self.delete_security(&orphan.key())?;
                 if self.faults.drops_tombstone() {
                     self.delete_security(&tombstone_key(
                         orphan.dataset,
@@ -556,77 +801,71 @@ impl ObjectWriter<'_> {
     }
 }
 
-/// The eligible orphan records in key order, at most `limit`: every kind 1 record and every
-/// kind 2 record whose session `abandoned` names. A record on a volume without the orphan
-/// feature is refused as incompatible.
-fn eligible_orphans(
-    store: &mut dyn super::geometry::PageStore,
-    security: BTree,
-    featured: bool,
-    abandoned: &dyn Fn(&SessionId) -> bool,
-    limit: usize,
-) -> Result<Vec<Orphan>, ObjectError> {
-    let start = [SECURITY_ORPHAN_TAG];
-    let end = [SECURITY_ORPHAN_TAG + 1];
-    let mut cursor = security.range(
-        store,
-        Bound::Included(&start[..]),
-        Bound::Excluded(&end[..]),
-    )?;
-    let mut found = Vec::new();
-    while found.len() < limit {
-        let Some(record) = cursor.next(store)? else {
-            break;
-        };
-        if !featured {
-            return Err(ObjectError::Unsupported);
-        }
-        let orphan = decode_orphan_record(&record.key, &record.value)?;
-        if orphan.kind == OrphanKind::Unlinked || abandoned(&orphan.session) {
-            found.push(orphan);
-        }
-    }
-    Ok(found)
-}
-
 /// Runs one cleanup batch of `volume` in a transaction of its own (at most [`ORPHAN_BATCH`]
-/// orphans and [`MAX_PAYLOAD_PAGES`] freed pages) and commits it. Mount-time cleanup without
-/// a coordinator calls it with every session abandoned (`&|_| true`: no session survives a
-/// remount) until `more` is false. A batch with nothing eligible publishes nothing.
+/// orphans and [`MAX_PAYLOAD_PAGES`] freed pages) and commits it; temporaries of sessions whose
+/// boot epoch is below `abandon_before` are abandoned. Mount-time cleanup without a coordinator
+/// passes `u64::MAX` (no session survives a remount) and calls it until `more` is false. A batch
+/// with nothing eligible publishes nothing.
 pub fn reclaim_orphans<D: BlockDevice>(
     volume: &mut Volume<D>,
     names: &dyn NameCheck,
-    abandoned: &dyn Fn(&SessionId) -> bool,
+    abandon_before: u64,
 ) -> Result<(OrphanBatch, Committed), ObjectError> {
     commit_objects(volume, names, |w| {
-        w.reclaim_orphans(abandoned, ORPHAN_BATCH, MAX_PAYLOAD_PAGES)
+        w.reclaim_orphans(abandon_before, ORPHAN_BATCH, MAX_PAYLOAD_PAGES)
     })
 }
 
-/// Whether `volume` holds an orphan record cleanup would act on now (with `abandoned` naming
-/// the sessions whose temporaries are abandoned). Refused as incompatible when the volume has
-/// an orphan record but not the orphan feature.
+/// Whether `volume` holds orphan work cleanup would act on now: a kind 1 record, or a temporary
+/// of a session whose boot epoch is below `abandon_before`. Reads at most three records. A
+/// volume with any orphan record but not the orphan feature is refused as incompatible.
 pub(super) fn has_eligible_orphans<D: BlockDevice>(
     volume: &mut Volume<D>,
-    abandoned: &dyn Fn(&SessionId) -> bool,
+    abandon_before: u64,
 ) -> Result<bool, ObjectError> {
     let featured = volume.selector().features.incompatible & INCOMPAT_ORPHAN_RECORDS != 0;
     let security = volume.security()?;
     let mut pages = volume.reader()?;
-    Ok(!eligible_orphans(&mut pages, security, featured, abandoned, 1)?.is_empty())
+    let tag = [SECURITY_ORPHAN_TAG];
+    let next = [SECURITY_ORPHAN_TAG + 1];
+    if !featured {
+        orphans_in(&mut pages, &security, false, &tag, &next, 1)?;
+        return Ok(false);
+    }
+    let unlinked = [SECURITY_ORPHAN_TAG, ORPHAN_UNLINKED];
+    let temporary = [SECURITY_ORPHAN_TAG, ORPHAN_TEMPORARY];
+    Ok(
+        !orphans_in(&mut pages, &security, true, &unlinked, &temporary, 1)?.is_empty()
+            || !orphans_in(
+                &mut pages,
+                &security,
+                true,
+                &temporary,
+                &boot_bound(abandon_before),
+                1,
+            )?
+            .is_empty(),
+    )
 }
 
 /// Every orphan record of the current generation, decoded (host and administrative, beside
 /// `check_namespace`, which does not see the selector's feature words): a 0x08 record on a
 /// volume without the orphan feature is [`ObjectError::Unsupported`]; a record that does not
-/// decode is refused as the decoder refuses it.
+/// decode is refused as the decoder refuses it. Reads every orphan record.
 pub fn check_orphan_records<D: BlockDevice>(
     volume: &mut Volume<D>,
 ) -> Result<Vec<Orphan>, ObjectError> {
     let featured = volume.selector().features.incompatible & INCOMPAT_ORPHAN_RECORDS != 0;
     let security = volume.security()?;
     let mut pages = volume.reader()?;
-    eligible_orphans(&mut pages, security, featured, &|_| true, usize::MAX)
+    orphans_in(
+        &mut pages,
+        &security,
+        featured,
+        &[SECURITY_ORPHAN_TAG],
+        &[SECURITY_ORPHAN_TAG + 1],
+        usize::MAX,
+    )
 }
 
 /// Whether `extent` of an unlinked file lies below its orphan record's cursor: cleanup freed
@@ -636,3 +875,4 @@ pub(super) fn below_cursor(orphan: &Orphan, extent: &Extent) -> bool {
 }
 
 const _: () = assert!(ORPHAN_VALUE_BYTES == 34);
+const _: () = assert!(UNLINKED_KEY_BYTES == 18 && TEMPORARY_KEY_BYTES == 34);

@@ -116,9 +116,9 @@ pub use coordinator::CoordinatorFaults;
 pub use coordinator::{
     check_outcome_records, outcome_key, Begun, Completion, Coordinator, CoordinatorOptions,
     Disposition, Mutation, OpenError, OperationId, Outcome, ResultObject, SessionId,
-    MAX_GROUP_OPERATIONS, MAX_OPERATION_MUTATIONS, MAX_RESULT_BYTES, MAX_SESSIONS,
-    OUTCOME_KEY_BYTES, OUTCOME_VALUE_FIXED_BYTES, RETIRE_BATCH, SECURITY_OUTCOME_TAG,
-    SESSION_ID_BYTES, STATUS_OK,
+    DEFAULT_QUEUED_PAYLOAD, MAX_GROUP_OPERATIONS, MAX_OPERATION_MUTATIONS, MAX_RESULT_BYTES,
+    MAX_SESSIONS, MAX_TEMPORARIES_LIMIT, OUTCOME_KEY_BYTES, OUTCOME_VALUE_FIXED_BYTES,
+    RETIRE_BATCH, SECURITY_OUTCOME_TAG, SESSION_ID_BYTES, STATUS_OK,
 };
 pub use deferred::{
     deferred_nodes_needed, encode_deferred_list, read_deferred_list, DeferredList, EncodedPage,
@@ -155,9 +155,10 @@ pub use objects::{
     TOMBSTONE_PURGE_FENCE, TOMBSTONE_VALUE_BYTES,
 };
 pub use orphans::{
-    check_orphan_records, decode_orphan_record, orphan_key, reclaim_orphans, Orphan, OrphanBatch,
-    OrphanKind, ORPHAN_BATCH, ORPHAN_KEY_BYTES, ORPHAN_TEMPORARY, ORPHAN_UNLINKED,
-    ORPHAN_VALUE_BYTES, SECURITY_ORPHAN_TAG, TEMPORARY_NAME,
+    check_orphan_records, decode_orphan_record, reclaim_orphans, temporary_key, unlinked_key,
+    Orphan, OrphanBatch, OrphanKind, MAX_TEMPORARIES, ORPHAN_BATCH, ORPHAN_TEMPORARY,
+    ORPHAN_UNLINKED, ORPHAN_VALUE_BYTES, SECURITY_ORPHAN_TAG, TEMPORARY_KEY_BYTES, TEMPORARY_NAME,
+    UNLINKED_KEY_BYTES,
 };
 #[cfg(feature = "test-hooks")]
 pub use planner::PlannerFault;

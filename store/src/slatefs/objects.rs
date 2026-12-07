@@ -62,7 +62,9 @@ use super::coordinator::SessionId;
 use super::extents::{check_extents, decode_extent, pages_for, Extent};
 use super::geometry::PageStore;
 use super::node::TreeId;
-use super::orphans::{below_cursor, decode_orphan_record, Orphan, OrphanKind, SECURITY_ORPHAN_TAG};
+use super::orphans::{
+    below_cursor, decode_orphan_record, Orphan, OrphanKind, MAX_TEMPORARIES, SECURITY_ORPHAN_TAG,
+};
 use super::planner::SpaceTransaction;
 use super::scrub::{
     decode_directory_record, DATA_CHILD_TAG, DATA_EXTENT_TAG, DATA_OBJECT_TAG,
@@ -388,6 +390,9 @@ pub struct ObjectFaults {
     pub orphan_cursor_rewound: bool,
     /// The final cleanup batch of an orphan also removes its incarnation's tombstone (#545).
     pub cleanup_drops_tombstone: bool,
+    /// A cleanup batch frees an abandoned temporary's pages in the same commit that fences it
+    /// (#545), instead of in a later one.
+    pub free_with_abandonment: bool,
 }
 
 #[cfg(feature = "test-hooks")]
@@ -403,6 +408,9 @@ impl ObjectFaults {
     }
     pub(super) const fn drops_tombstone(self) -> bool {
         self.cleanup_drops_tombstone
+    }
+    pub(super) const fn frees_with_abandonment(self) -> bool {
+        self.free_with_abandonment
     }
     const fn tombstone_skipped(self) -> bool {
         self.skip_tombstone
@@ -452,6 +460,10 @@ impl ObjectFaults {
     pub(super) const fn drops_tombstone(self) -> bool {
         false
     }
+    pub(super) const fn frees_with_abandonment(self) -> bool {
+        false
+    }
+
     const fn tombstone_skipped(self) -> bool {
         false
     }
@@ -625,7 +637,7 @@ pub(super) fn encode_child(id: u64, epoch: u64) -> [u8; CHILD_VALUE_BYTES] {
 }
 
 /// A child entry's (ID, epoch).
-fn decode_child(value: &[u8]) -> Result<(u64, u64), ObjectError> {
+pub(super) fn decode_child(value: &[u8]) -> Result<(u64, u64), ObjectError> {
     match value.first() {
         Some(&RECORD_VERSION) if value.len() == CHILD_VALUE_BYTES => {
             Ok((read_u64(value, 1)?, read_u64(value, 9)?))
@@ -933,30 +945,26 @@ impl<'r> ObjectReader<'r> {
     /// anchor is `Denied` (the grant no longer stands), one below it, or any one for an
     /// unscoped caller, is [`ObjectError::Stale`].
     ///
-    /// A file with an orphan record (#545) is reached only as a temporary of the reader's own
-    /// session: an unlinked file's hidden object is [`ObjectError::NotFound`], as its record
-    /// was before orphans existed (its incarnation is fenced too), and so is another
-    /// session's temporary (it has no name, so absence is all a caller may learn); a
-    /// temporary whose folder is gone is [`ObjectError::Stale`].
+    /// A file is reached only through its own child entry, or, without one, as a temporary of
+    /// the reader's session (#545, a kind 2 record under that session's key). Every other file
+    /// without an entry (an unlinked file's hidden object, another session's temporary, a
+    /// temporary seen by a caller with no session) is [`ObjectError::NotFound`], whatever
+    /// orphan records say, so an orphan record can only narrow access; a temporary whose folder
+    /// is gone is [`ObjectError::Stale`].
     pub(super) fn reach(&mut self, scope: &Scope, id: u64) -> Result<Reached, ObjectError> {
         let (dataset, data) = self.data(scope.dataset)?;
         let info = self.record(&data, id)?.ok_or(ObjectError::NotFound)?;
-        if info.kind == ObjectKind::File {
-            if let Some(orphan) = self.orphan(scope.dataset, id)? {
-                if orphan.epoch != info.epoch {
-                    return Err(ObjectError::Corrupt);
-                }
-                match orphan.kind {
-                    OrphanKind::Unlinked => return Err(ObjectError::NotFound),
-                    OrphanKind::Temporary => {
-                        if self.session != Some(orphan.session) {
-                            return Err(ObjectError::NotFound);
-                        }
-                        if self.record(&data, info.parent)?.is_none() {
-                            return Err(ObjectError::Stale);
-                        }
-                    }
-                }
+        // Only a volume with the orphan feature can hold a file without an entry by design; on
+        // any other one the walk is #542's unchanged (an imported fenced record stays `Stale`).
+        if self.orphan_records && info.kind == ObjectKind::File && !self.is_named(&data, &info)? {
+            let session = self.session.ok_or(ObjectError::NotFound)?;
+            match self.temporary_of(&session, scope.dataset, id)? {
+                Some(orphan) if orphan.epoch == info.epoch => {}
+                Some(_) => return Err(ObjectError::Corrupt),
+                None => return Err(ObjectError::NotFound),
+            }
+            if self.record(&data, info.parent)?.is_none() {
+                return Err(ObjectError::Stale);
             }
         }
         let chain = self.ancestry(&dataset, &data, &info)?;
@@ -1019,6 +1027,11 @@ impl<'r> ObjectReader<'r> {
     /// scoped caller learns nothing about what was removed outside it.
     pub fn open(&mut self, scope: &Scope, id: u64, epoch: u64) -> Result<ObjectInfo, ObjectError> {
         if let Some(last_parent) = self.fence(scope.dataset, id, epoch)? {
+            // Last parent 0: an abandoned temporary (#545), never visible, so no caller can
+            // place it and every caller learns only absence.
+            if last_parent == 0 {
+                return Err(ObjectError::NotFound);
+            }
             let placed = scope.anchor.is_none()
                 || self.faults.scope_unchecked()
                 || match self.reach(scope, last_parent) {
@@ -1228,6 +1241,10 @@ pub struct ObjectWriter<'w> {
     pub(super) session: Option<SessionId>,
     /// Whether the volume carries `INCOMPAT_ORPHAN_RECORDS` (#545).
     pub(super) orphan_records: bool,
+    /// The most live temporaries one session may hold (#545).
+    pub(super) temporary_limit: usize,
+    /// Kind 1 orphan records written so far (#545): the coordinator schedules cleanup on it.
+    pub(super) orphans_written: u64,
 }
 
 impl<'w> ObjectWriter<'w> {
@@ -1238,6 +1255,7 @@ impl<'w> ObjectWriter<'w> {
         parts: TransactionParts<'w, '_, S>,
         names: &'w dyn NameCheck,
     ) -> Result<Self, ObjectError> {
+        let parts_features = parts.features();
         let TransactionParts {
             store,
             space,
@@ -1246,7 +1264,7 @@ impl<'w> ObjectWriter<'w> {
             generation,
             record,
             failed,
-            features,
+            ..
         } = parts;
         // Checks the trees and the Unicode version, as a reader does.
         ObjectReader::new(&mut *store, *directory, *security, 0, names)?;
@@ -1265,7 +1283,9 @@ impl<'w> ObjectWriter<'w> {
             roots: None,
             budget_refused: false,
             session: None,
-            orphan_records: features.incompatible & INCOMPAT_ORPHAN_RECORDS != 0,
+            orphan_records: parts_features.incompatible & INCOMPAT_ORPHAN_RECORDS != 0,
+            temporary_limit: MAX_TEMPORARIES,
+            orphans_written: 0,
         })
     }
 
@@ -2044,7 +2064,16 @@ pub fn check_namespace(
             }
             Some(SECURITY_ORPHAN_TAG) => {
                 let orphan = decode_orphan_record(&record.key, &record.value)?;
-                orphans.insert((orphan.dataset, orphan.object), orphan);
+                // Two records for one object (both kinds, or two sessions'): inconsistent.
+                if orphans
+                    .insert((orphan.dataset, orphan.object), orphan)
+                    .is_some()
+                {
+                    report.findings.push(NamespaceFinding::OrphanMismatch {
+                        dataset: orphan.dataset,
+                        object: orphan.object,
+                    });
+                }
             }
             Some(tag) if tag != 0 && tag <= LAST_DEFINED_SECURITY_TAG => {}
             _ => return Err(ObjectError::Unsupported),
