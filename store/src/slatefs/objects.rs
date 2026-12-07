@@ -55,10 +55,16 @@ use core::ops::Bound;
 
 use clean_slate_block::BlockDevice;
 
-use super::codec::{read_array, read_u16, read_u64, read_u8, PageRef, PAGE_REF_BYTES};
+use super::codec::{
+    read_array, read_u16, read_u64, read_u8, PageRef, INCOMPAT_ORPHAN_RECORDS, PAGE_REF_BYTES,
+};
+use super::coordinator::SessionId;
 use super::extents::{check_extents, decode_extent, pages_for, Extent};
 use super::geometry::PageStore;
 use super::node::TreeId;
+use super::orphans::{
+    below_cursor, decode_orphan_record, Orphan, OrphanKind, MAX_TEMPORARIES, SECURITY_ORPHAN_TAG,
+};
 use super::planner::SpaceTransaction;
 use super::scrub::{
     decode_directory_record, DATA_CHILD_TAG, DATA_EXTENT_TAG, DATA_OBJECT_TAG,
@@ -373,10 +379,39 @@ pub struct ObjectFaults {
     /// New extent IDs follow the highest extent ID among the file's own extent records
     /// instead of the volume record's extent-ID high-water (#543).
     pub extent_ids_from_data_history: bool,
+    /// A file too large for one transaction is unlinked (entry removed, tombstone written)
+    /// without its orphan record (#545), so nothing ever reclaims it.
+    pub skip_orphan_record: bool,
+    /// Orphan cleanup records its cursor one page past the first extent it left (#545), so
+    /// the next batch resumes past an extent it never reclaimed.
+    pub orphan_cursor_skips_ahead: bool,
+    /// Orphan cleanup writes a cursor of 0 after a batch: a rewind the orphan record's
+    /// monotonic check must refuse (#545).
+    pub orphan_cursor_rewound: bool,
+    /// The final cleanup batch of an orphan also removes its incarnation's tombstone (#545).
+    pub cleanup_drops_tombstone: bool,
+    /// A cleanup batch frees an abandoned temporary's pages in the same commit that fences it
+    /// (#545), instead of in a later one.
+    pub free_with_abandonment: bool,
 }
 
 #[cfg(feature = "test-hooks")]
 impl ObjectFaults {
+    pub(super) const fn orphan_record_skipped(self) -> bool {
+        self.skip_orphan_record
+    }
+    pub(super) const fn cursor_skips_ahead(self) -> bool {
+        self.orphan_cursor_skips_ahead
+    }
+    pub(super) const fn cursor_rewound(self) -> bool {
+        self.orphan_cursor_rewound
+    }
+    pub(super) const fn drops_tombstone(self) -> bool {
+        self.cleanup_drops_tombstone
+    }
+    pub(super) const fn frees_with_abandonment(self) -> bool {
+        self.free_with_abandonment
+    }
     const fn tombstone_skipped(self) -> bool {
         self.skip_tombstone
     }
@@ -413,6 +448,22 @@ pub(super) struct ObjectFaults;
 
 #[cfg(not(feature = "test-hooks"))]
 impl ObjectFaults {
+    pub(super) const fn orphan_record_skipped(self) -> bool {
+        false
+    }
+    pub(super) const fn cursor_skips_ahead(self) -> bool {
+        false
+    }
+    pub(super) const fn cursor_rewound(self) -> bool {
+        false
+    }
+    pub(super) const fn drops_tombstone(self) -> bool {
+        false
+    }
+    pub(super) const fn frees_with_abandonment(self) -> bool {
+        false
+    }
+
     const fn tombstone_skipped(self) -> bool {
         false
     }
@@ -461,7 +512,7 @@ fn tagged_u64(tag: u8, value: u64) -> [u8; 9] {
     key
 }
 
-fn object_key(id: u64) -> [u8; OBJECT_KEY_BYTES] {
+pub(super) fn object_key(id: u64) -> [u8; OBJECT_KEY_BYTES] {
     tagged_u64(DATA_OBJECT_TAG, id)
 }
 
@@ -470,7 +521,7 @@ fn child_prefix(parent: u64) -> [u8; 9] {
     tagged_u64(DATA_CHILD_TAG, parent)
 }
 
-fn child_key(parent: u64, name: &[u8]) -> Vec<u8> {
+pub(super) fn child_key(parent: u64, name: &[u8]) -> Vec<u8> {
     let mut key = Vec::with_capacity(9 + name.len());
     key.extend_from_slice(&child_prefix(parent));
     key.extend_from_slice(name);
@@ -493,7 +544,7 @@ fn tombstone_prefix(dataset: u64, id: u64) -> [u8; 17] {
     key
 }
 
-fn tombstone_key(dataset: u64, id: u64, epoch: u64) -> [u8; TOMBSTONE_KEY_BYTES] {
+pub(super) fn tombstone_key(dataset: u64, id: u64, epoch: u64) -> [u8; TOMBSTONE_KEY_BYTES] {
     let mut key = [0u8; TOMBSTONE_KEY_BYTES];
     key[..17].copy_from_slice(&tombstone_prefix(dataset, id));
     key[17..].copy_from_slice(&epoch.to_be_bytes());
@@ -529,7 +580,7 @@ fn encode_object(info: &ObjectInfo) -> Result<Vec<u8>, ObjectError> {
 /// `newest`. A version other than 1 or an unknown kind is incompatible; anything else out of
 /// shape (a stored name breaking the engine's own name rules, a revision after `newest`) is
 /// corrupt.
-fn decode_object(
+pub(super) fn decode_object(
     dataset: u64,
     id: u64,
     value: &[u8],
@@ -577,7 +628,7 @@ fn decode_object(
     })
 }
 
-fn encode_child(id: u64, epoch: u64) -> [u8; CHILD_VALUE_BYTES] {
+pub(super) fn encode_child(id: u64, epoch: u64) -> [u8; CHILD_VALUE_BYTES] {
     let mut value = [0u8; CHILD_VALUE_BYTES];
     value[0] = RECORD_VERSION;
     value[1..9].copy_from_slice(&id.to_le_bytes());
@@ -586,7 +637,7 @@ fn encode_child(id: u64, epoch: u64) -> [u8; CHILD_VALUE_BYTES] {
 }
 
 /// A child entry's (ID, epoch).
-fn decode_child(value: &[u8]) -> Result<(u64, u64), ObjectError> {
+pub(super) fn decode_child(value: &[u8]) -> Result<(u64, u64), ObjectError> {
     match value.first() {
         Some(&RECORD_VERSION) if value.len() == CHILD_VALUE_BYTES => {
             Ok((read_u64(value, 1)?, read_u64(value, 9)?))
@@ -630,7 +681,11 @@ fn decode_class(value: &[u8]) -> Result<(DatasetClass, u64), ObjectError> {
     Ok((class, owner))
 }
 
-fn encode_tombstone(generation: u64, parent: u64, flags: u8) -> [u8; TOMBSTONE_VALUE_BYTES] {
+pub(super) fn encode_tombstone(
+    generation: u64,
+    parent: u64,
+    flags: u8,
+) -> [u8; TOMBSTONE_VALUE_BYTES] {
     let mut value = [0u8; TOMBSTONE_VALUE_BYTES];
     value[0] = RECORD_VERSION;
     value[1..9].copy_from_slice(&generation.to_le_bytes());
@@ -653,7 +708,11 @@ fn decode_tombstone(value: &[u8]) -> Result<(u8, u64), ObjectError> {
 }
 
 /// The name rule of section 1: the engine's own checks, then the caller's NFC check.
-fn check_name(names: &dyn NameCheck, faults: ObjectFaults, name: &[u8]) -> Result<(), ObjectError> {
+pub(super) fn check_name(
+    names: &dyn NameCheck,
+    faults: ObjectFaults,
+    name: &[u8],
+) -> Result<(), ObjectError> {
     if !structurally_valid(name) {
         return Err(ObjectError::InvalidName);
     }
@@ -695,31 +754,43 @@ fn read_volume_record(
 
 /// What a walk up from an object found: its dataset, the data tree, the object and the
 /// incarnations (ID, epoch) from it up to the root.
-type Reached = (DatasetInfo, BTree, ObjectInfo, Vec<(u64, u64)>);
+pub(super) type Reached = (DatasetInfo, BTree, ObjectInfo, Vec<(u64, u64)>);
 
 /// Read access to the namespace of one generation (or, from [`ObjectWriter::reader`], of
 /// the transaction being built).
 pub struct ObjectReader<'r> {
     pub(super) store: &'r mut dyn PageStore,
     directory: BTree,
-    security: BTree,
+    pub(super) security: BTree,
     generation: u64,
     /// The newest revision a record may carry: the generation read, or the one a
     /// transaction forms.
     pub(super) newest: u64,
     names: &'r dyn NameCheck,
     faults: ObjectFaults,
+    /// The session the caller acts for: only it reaches its own temporaries (#545).
+    pub(super) session: Option<SessionId>,
+    /// Whether the volume carries `INCOMPAT_ORPHAN_RECORDS`; an orphan record found without
+    /// it is refused as incompatible.
+    pub(super) orphan_records: bool,
 }
 
 impl<'r> ObjectReader<'r> {
     /// A reader of the generation `generation` whose directory and security trees are
     /// `directory` and `security`. Refused ([`ObjectError::Unsupported`]) when `names` is
     /// pinned to another Unicode version than the volume record's.
-    pub fn new(
+    ///
+    /// Crate-private (#545 review): every reader knows the volume's incompatible feature
+    /// words by construction, so whether files without an entry are checked for a session is
+    /// never left to the caller. Outside the engine a reader comes from [`read_objects`],
+    /// `Coordinator::read` and `read_as`, or [`ObjectWriter::reader`], each of which takes the
+    /// words from the volume's selector.
+    pub(super) fn new(
         store: &'r mut dyn PageStore,
         directory: BTree,
         security: BTree,
         generation: u64,
+        incompatible: u64,
         names: &'r dyn NameCheck,
     ) -> Result<Self, ObjectError> {
         if directory.identity().tree() != TreeId::DatasetDirectory
@@ -739,6 +810,8 @@ impl<'r> ObjectReader<'r> {
             newest: generation,
             names,
             faults: no_faults(),
+            session: None,
+            orphan_records: incompatible & INCOMPAT_ORPHAN_RECORDS != 0,
         })
     }
 
@@ -746,6 +819,20 @@ impl<'r> ObjectReader<'r> {
     #[cfg(feature = "test-hooks")]
     pub fn inject_faults(&mut self, faults: ObjectFaults) {
         self.faults = faults;
+    }
+
+    /// Reads on behalf of `session` (#545): only the session that created a temporary reaches
+    /// it; without a session no temporary is reachable. Crate-private: outside the engine only
+    /// `Coordinator::read_as`, after its admission checks, sets a reader's session, so no
+    /// caller can present another session.
+    pub(super) fn set_session(&mut self, session: Option<SessionId>) {
+        self.session = session;
+    }
+
+    /// [`ObjectReader::set_session`] for tests below the coordinator (tests only).
+    #[cfg(feature = "test-hooks")]
+    pub fn set_session_for_test(&mut self, session: Option<SessionId>) {
+        self.set_session(session);
     }
 
     /// The generation every read of this reader sees.
@@ -792,7 +879,11 @@ impl<'r> ObjectReader<'r> {
     }
 
     /// The object record of `id`, without any check beyond its schema.
-    fn record(&mut self, data: &BTree, id: u64) -> Result<Option<ObjectInfo>, ObjectError> {
+    pub(super) fn record(
+        &mut self,
+        data: &BTree,
+        id: u64,
+    ) -> Result<Option<ObjectInfo>, ObjectError> {
         let dataset = data.identity().owner();
         match data.get(self.store, &object_key(id))? {
             Some(value) => Ok(Some(decode_object(dataset, id, &value, self.newest)?)),
@@ -801,7 +892,12 @@ impl<'r> ObjectReader<'r> {
     }
 
     /// The tombstone of `(id, epoch)` of `dataset`, if there is one: its last parent ID.
-    fn fence(&mut self, dataset: u64, id: u64, epoch: u64) -> Result<Option<u64>, ObjectError> {
+    pub(super) fn fence(
+        &mut self,
+        dataset: u64,
+        id: u64,
+        epoch: u64,
+    ) -> Result<Option<u64>, ObjectError> {
         match self
             .security
             .get(self.store, &tombstone_key(dataset, id, epoch))?
@@ -856,9 +952,31 @@ impl<'r> ObjectReader<'r> {
     /// otherwise), and every incarnation on the walk must be unfenced: one at or above the
     /// anchor is `Denied` (the grant no longer stands), one below it, or any one for an
     /// unscoped caller, is [`ObjectError::Stale`].
-    fn reach(&mut self, scope: &Scope, id: u64) -> Result<Reached, ObjectError> {
+    ///
+    /// On a volume with the orphan feature (#545) a file is reached only through its own child
+    /// entry, or, without one, by the session a kind 2 record under that session's key names
+    /// (its temporary). Every other file without an entry (an unlinked file's hidden object,
+    /// another session's temporary, a temporary seen by a caller with no session) is
+    /// [`ObjectError::NotFound`]: a kind 1 record never makes anything reachable, and a kind 2
+    /// record only for its one session, through the checks below. A temporary whose folder is
+    /// gone is [`ObjectError::Stale`]. A volume without the feature holds no orphan, and its
+    /// walk is #542's unchanged.
+    pub(super) fn reach(&mut self, scope: &Scope, id: u64) -> Result<Reached, ObjectError> {
         let (dataset, data) = self.data(scope.dataset)?;
         let info = self.record(&data, id)?.ok_or(ObjectError::NotFound)?;
+        // Only a volume with the orphan feature can hold a file without an entry by design; on
+        // any other one the walk is #542's unchanged (an imported fenced record stays `Stale`).
+        if self.orphan_records && info.kind == ObjectKind::File && !self.is_named(&data, &info)? {
+            let session = self.session.ok_or(ObjectError::NotFound)?;
+            match self.temporary_of(&session, scope.dataset, id)? {
+                Some(orphan) if orphan.epoch == info.epoch => {}
+                Some(_) => return Err(ObjectError::Corrupt),
+                None => return Err(ObjectError::NotFound),
+            }
+            if self.record(&data, info.parent)?.is_none() {
+                return Err(ObjectError::Stale);
+            }
+        }
         let chain = self.ancestry(&dataset, &data, &info)?;
         // Chain positions from `inside` up are the anchor and the folders above it.
         let inside = match scope.anchor {
@@ -919,6 +1037,11 @@ impl<'r> ObjectReader<'r> {
     /// scoped caller learns nothing about what was removed outside it.
     pub fn open(&mut self, scope: &Scope, id: u64, epoch: u64) -> Result<ObjectInfo, ObjectError> {
         if let Some(last_parent) = self.fence(scope.dataset, id, epoch)? {
+            // Last parent 0: an abandoned temporary (#545), never visible, so no caller can
+            // place it and every caller learns only absence.
+            if last_parent == 0 {
+                return Err(ObjectError::NotFound);
+            }
             let placed = scope.anchor.is_none()
                 || self.faults.scope_unchecked()
                 || match self.reach(scope, last_parent) {
@@ -956,7 +1079,7 @@ impl<'r> ObjectReader<'r> {
     }
 
     /// The object a child entry names, checked against the entry.
-    fn child(
+    pub(super) fn child(
         &mut self,
         data: &BTree,
         parent: &ObjectInfo,
@@ -1106,13 +1229,13 @@ pub struct ObjectWriter<'w> {
     pub(super) store: &'w mut dyn PageStore,
     pub(super) space: &'w mut SpaceTransaction,
     directory: &'w mut BTree,
-    security: &'w mut BTree,
+    pub(super) security: &'w mut BTree,
     /// The transaction's one copy of the volume record, kept in step with S(N + 1).
     pub(super) record: &'w mut VolumeRecord,
     /// The transaction's failure mark.
     failed: FailureMark<'w>,
     generation: u64,
-    names: &'w dyn NameCheck,
+    pub(super) names: &'w dyn NameCheck,
     pub(super) faults: ObjectFaults,
     /// Writes issued so far: tree writes and payload pages taken or released (an operation
     /// that fails after one has poisoned the writer).
@@ -1124,6 +1247,17 @@ pub struct ObjectWriter<'w> {
     /// Set when an operation was refused for the transaction's budget (#544): see
     /// [`ObjectWriter::refuse_for_budget`].
     budget_refused: bool,
+    /// The session the operations act for (#545): see [`ObjectWriter::set_session`].
+    pub(super) session: Option<SessionId>,
+    /// Whether the volume carries `INCOMPAT_ORPHAN_RECORDS` (#545).
+    pub(super) orphan_records: bool,
+    /// The most live temporaries one session may hold (#545).
+    pub(super) temporary_limit: usize,
+    /// Kind 1 orphan records written so far (#545): the coordinator schedules cleanup on it.
+    pub(super) orphans_written: u64,
+    /// Set when an orphan operation found the orphan state inconsistent (#545 review): the
+    /// coordinator fails closed on it, and only on it (a device error is retried).
+    pub(super) inconsistent: bool,
 }
 
 impl<'w> ObjectWriter<'w> {
@@ -1134,6 +1268,7 @@ impl<'w> ObjectWriter<'w> {
         parts: TransactionParts<'w, '_, S>,
         names: &'w dyn NameCheck,
     ) -> Result<Self, ObjectError> {
+        let parts_features = parts.features();
         let TransactionParts {
             store,
             space,
@@ -1142,9 +1277,17 @@ impl<'w> ObjectWriter<'w> {
             generation,
             record,
             failed,
+            ..
         } = parts;
         // Checks the trees and the Unicode version, as a reader does.
-        ObjectReader::new(&mut *store, *directory, *security, 0, names)?;
+        ObjectReader::new(
+            &mut *store,
+            *directory,
+            *security,
+            0,
+            parts_features.incompatible,
+            names,
+        )?;
         Ok(Self {
             store,
             space,
@@ -1159,7 +1302,26 @@ impl<'w> ObjectWriter<'w> {
             poisoned: None,
             roots: None,
             budget_refused: false,
+            session: None,
+            orphan_records: parts_features.incompatible & INCOMPAT_ORPHAN_RECORDS != 0,
+            temporary_limit: MAX_TEMPORARIES,
+            orphans_written: 0,
+            inconsistent: false,
         })
+    }
+
+    /// Acts for `session` (#545): a temporary is created bound to it, and only it reaches,
+    /// writes or links its temporaries. Crate-private: only the coordinator sets it, to each
+    /// request's admitted session; without one, `create_temporary` and `link` are refused and
+    /// no temporary is reachable.
+    pub(super) fn set_session(&mut self, session: Option<SessionId>) {
+        self.session = session;
+    }
+
+    /// [`ObjectWriter::set_session`] for tests below the coordinator (tests only).
+    #[cfg(feature = "test-hooks")]
+    pub fn set_session_for_test(&mut self, session: Option<SessionId>) {
+        self.set_session(session);
     }
 
     /// Whether an operation failed after it started writing (see the type's notes).
@@ -1224,6 +1386,8 @@ impl<'w> ObjectWriter<'w> {
             newest: self.generation,
             names: self.names,
             faults: self.faults,
+            session: self.session,
+            orphan_records: self.orphan_records,
         }
     }
 
@@ -1317,7 +1481,7 @@ impl<'w> ObjectWriter<'w> {
     }
 
     /// Sets `folder`'s revision to this generation.
-    fn touch(&mut self, data: &mut BTree, folder: u64) -> Result<(), ObjectError> {
+    pub(super) fn touch(&mut self, data: &mut BTree, folder: u64) -> Result<(), ObjectError> {
         let mut info = self
             .reader()
             .record(data, folder)?
@@ -1329,7 +1493,10 @@ impl<'w> ObjectWriter<'w> {
     /// Takes the next object ID above the volume record's high-water (skipping any ID an
     /// imported object or a tombstone holds) and raises the high-water to it in S(N + 1).
     /// `history` is read only by the `ids_from_data_history` negative control.
-    fn allocate_id(&mut self, history: Option<&BTree>) -> Result<(u64, u64), ObjectError> {
+    pub(super) fn allocate_id(
+        &mut self,
+        history: Option<&BTree>,
+    ) -> Result<(u64, u64), ObjectError> {
         let mut record = *self.record;
         let mut epoch = record.object_epoch_high_water;
         if self.faults.ids_from_history() {
@@ -1397,12 +1564,36 @@ impl<'w> ObjectWriter<'w> {
     }
 
     /// Fences the incarnation `(info.id, info.epoch)` in S(N + 1).
-    fn fence(&mut self, info: &ObjectInfo) -> Result<(), ObjectError> {
+    /// Its last parent is `info.parent`, which must be a real folder: parent 0 is refused
+    /// ([`ObjectError::Corrupt`], before writing), since a tombstone with last parent 0 answers
+    /// `NotFound` to every caller and only an abandoned temporary may have one
+    /// ([`ObjectWriter::fence_unplaceable`], #545).
+    pub(super) fn fence(&mut self, info: &ObjectInfo) -> Result<(), ObjectError> {
+        if info.parent == 0 {
+            return Err(ObjectError::Corrupt);
+        }
+        self.write_fence(info, info.parent)
+    }
+
+    /// Fences an abandoned temporary (#545) with last parent 0: it was never visible, so no
+    /// caller can place it and every open answers `NotFound`. Only abandonment calls it.
+    pub(super) fn fence_unplaceable(&mut self, info: &ObjectInfo) -> Result<(), ObjectError> {
+        self.write_fence(info, 0)
+    }
+
+    /// [`ObjectWriter::fence`] on any object, as a test would reach it (tests only): shows that
+    /// a fence with last parent 0 is refused outside abandonment.
+    #[cfg(feature = "test-hooks")]
+    pub fn fence_for_test(&mut self, info: &ObjectInfo) -> Result<(), ObjectError> {
+        self.guarded(|w| w.fence(info))
+    }
+
+    fn write_fence(&mut self, info: &ObjectInfo, last_parent: u64) -> Result<(), ObjectError> {
         if self.faults.tombstone_skipped() {
             return Ok(());
         }
         let key = tombstone_key(info.dataset, info.id, info.epoch);
-        let value = encode_tombstone(self.generation, info.parent, TOMBSTONE_DELETED);
+        let value = encode_tombstone(self.generation, last_parent, TOMBSTONE_DELETED);
         let mut security = *self.security;
         self.put(&mut security, &key, &value)?;
         *self.security = security;
@@ -1410,15 +1601,6 @@ impl<'w> ObjectWriter<'w> {
             return Err(ObjectError::NoSpace);
         }
         Ok(())
-    }
-
-    /// The extents a removed or replaced object takes with it: none for a folder. Refused
-    /// with [`ObjectError::TooLarge`] when they do not fit the transaction (#543).
-    fn extents_of(&mut self, data: &BTree, info: &ObjectInfo) -> Result<Vec<Extent>, ObjectError> {
-        match info.kind {
-            ObjectKind::File => self.removable_extents(data, info.id),
-            ObjectKind::Folder => Ok(Vec::new()),
-        }
     }
 
     /// Creates a dataset of `class`, owned by `owner`, with an empty root folder, and returns
@@ -1618,11 +1800,9 @@ impl<'w> ObjectWriter<'w> {
         if target.kind == ObjectKind::Folder && reader.has_children(&data, target.id)? {
             return Err(ObjectError::NotEmpty);
         }
-        let extents = self.extents_of(&data, &target)?;
+        let unlink = self.plan_unlink(&data, &target)?;
         self.delete(&mut data, &child_key(parent.id, name))?;
-        self.delete(&mut data, &object_key(target.id))?;
-        self.drop_extents(&mut data, target.id, &extents)?;
-        self.fence(&target)?;
+        self.apply_unlink(&mut data, &target, unlink)?;
         self.touch(&mut data, parent.id)?;
         self.store_data(&dataset, &data)?;
         Ok(target)
@@ -1684,18 +1864,16 @@ impl<'w> ObjectWriter<'w> {
         } else if target_chain.len() > MAX_FOLDER_DEPTH && !faults.depth_unchecked() {
             return Err(ObjectError::TooLarge);
         }
-        let replaced_extents = match &existing {
-            Some(existing) => self.extents_of(&data, existing)?,
-            None => Vec::new(),
+        let unlink = match &existing {
+            Some(existing) => Some(self.plan_unlink(&data, existing)?),
+            None => None,
         };
-        let replaced = match existing {
-            Some(existing) => {
-                self.delete(&mut data, &object_key(existing.id))?;
-                self.drop_extents(&mut data, existing.id, &replaced_extents)?;
-                self.fence(&existing)?;
+        let replaced = match (existing, unlink) {
+            (Some(existing), Some(unlink)) => {
+                self.apply_unlink(&mut data, &existing, unlink)?;
                 Some((existing.id, existing.epoch))
             }
-            None => None,
+            _ => None,
         };
         self.delete(&mut data, &child_key(source.id, request.from_name))?;
         self.put(
@@ -1773,8 +1951,10 @@ pub fn read_objects<D: BlockDevice, T>(
     let directory = volume.directory()?;
     let security = volume.security()?;
     let generation = volume.generation();
+    let features = volume.selector().features.incompatible;
     let mut pages = volume.reader()?;
-    let mut reader = ObjectReader::new(&mut pages, directory, security, generation, names)?;
+    let mut reader =
+        ObjectReader::new(&mut pages, directory, security, generation, features, names)?;
     read(&mut reader)
 }
 
@@ -1853,6 +2033,20 @@ pub enum NamespaceFinding {
     /// A file's last, partial page holds a non-zero byte past the file's length, which a
     /// later extend would reveal (#543).
     ExtentTailNotZero {
+        dataset: u64,
+        object: u64,
+        index: u64,
+    },
+    /// An orphan record (#545) that names no file of that incarnation in its dataset.
+    OrphanMismatch { dataset: u64, object: u64 },
+    /// An object with an orphan record that a child entry names (#545).
+    NamedOrphan { dataset: u64, object: u64 },
+    /// An unlinked file's hidden object (kind 1 orphan) whose incarnation has no tombstone
+    /// (#545).
+    UnfencedOrphan { dataset: u64, object: u64 },
+    /// An extent of an unlinked file below its orphan record's cleanup cursor, which cleanup
+    /// already passed (#545).
+    ExtentBelowCursor {
         dataset: u64,
         object: u64,
         index: u64,
@@ -1957,6 +2151,7 @@ pub fn check_namespace(
     let mut record_found = None;
     let mut classes = BTreeSet::new();
     let mut fences = BTreeSet::new();
+    let mut orphans: BTreeMap<(u64, u64), Orphan> = BTreeMap::new();
     let mut cursor = security.range(store, Bound::Unbounded, Bound::Unbounded)?;
     while let Some(record) = cursor.next(store)? {
         match record.key.first().copied() {
@@ -1988,6 +2183,19 @@ pub fn check_namespace(
                 ));
                 report.tombstones += 1;
             }
+            Some(SECURITY_ORPHAN_TAG) => {
+                let orphan = decode_orphan_record(&record.key, &record.value)?;
+                // Two records for one object (both kinds, or two sessions'): inconsistent.
+                if orphans
+                    .insert((orphan.dataset, orphan.object), orphan)
+                    .is_some()
+                {
+                    report.findings.push(NamespaceFinding::OrphanMismatch {
+                        dataset: orphan.dataset,
+                        object: orphan.object,
+                    });
+                }
+            }
             Some(tag) if tag != 0 && tag <= LAST_DEFINED_SECURITY_TAG => {}
             _ => return Err(ObjectError::Unsupported),
         }
@@ -1999,6 +2207,17 @@ pub fn check_namespace(
             report
                 .findings
                 .push(NamespaceFinding::ClassMismatch { dataset: *dataset });
+        }
+    }
+    for (&(dataset, object), orphan) in &orphans {
+        let names_a_file = datasets
+            .get(&dataset)
+            .and_then(|records| records.objects.get(&object))
+            .is_some_and(|info| info.kind == ObjectKind::File && info.epoch == orphan.epoch);
+        if !names_a_file {
+            report
+                .findings
+                .push(NamespaceFinding::OrphanMismatch { dataset, object });
         }
     }
     for &(dataset, id, _) in &fences {
@@ -2017,7 +2236,14 @@ pub fn check_namespace(
                 .findings
                 .push(NamespaceFinding::ClassMismatch { dataset });
         }
-        check_dataset(dataset, records, &fences, &volume, &mut report.findings);
+        check_dataset(
+            dataset,
+            records,
+            &fences,
+            &orphans,
+            &volume,
+            &mut report.findings,
+        );
         check_extents(
             store,
             dataset,
@@ -2035,6 +2261,7 @@ fn check_dataset(
     dataset: u64,
     records: &DatasetRecords,
     fences: &BTreeSet<(u64, u64, u64)>,
+    orphans: &BTreeMap<(u64, u64), Orphan>,
     volume: &VolumeRecord,
     findings: &mut Vec<NamespaceFinding>,
 ) {
@@ -2077,11 +2304,41 @@ fn check_dataset(
         }
     }
     for (id, info) in objects {
-        if fences.contains(&(dataset, *id, info.epoch)) {
+        let fenced = fences.contains(&(dataset, *id, info.epoch));
+        // An object with an orphan record has no entry by design (#545): a kind 1 record's
+        // hidden object is fenced and kept only for cleanup, so a fenced live record is
+        // accepted exactly when such a record names its incarnation.
+        let orphan = orphans
+            .get(&(dataset, *id))
+            .filter(|orphan| orphan.epoch == info.epoch);
+        let unlinked = orphan.is_some_and(|orphan| orphan.kind == OrphanKind::Unlinked);
+        if fenced && !unlinked {
             findings.push(NamespaceFinding::FencedLive {
                 dataset,
                 object: *id,
             });
+        }
+        if unlinked && !fenced {
+            findings.push(NamespaceFinding::UnfencedOrphan {
+                dataset,
+                object: *id,
+            });
+        }
+        if orphan.is_some() {
+            if named.contains(id) {
+                findings.push(NamespaceFinding::NamedOrphan {
+                    dataset,
+                    object: *id,
+                });
+            }
+            if *id >= OBJECT_ID_BASE && *id - OBJECT_ID_BASE > volume.object_epoch_high_water {
+                findings.push(NamespaceFinding::AboveHighWater {
+                    dataset,
+                    object: *id,
+                });
+            }
+            // No entry, and its folder may be gone: nothing else to walk.
+            continue;
         }
         if *id >= OBJECT_ID_BASE && *id - OBJECT_ID_BASE > volume.object_epoch_high_water {
             findings.push(NamespaceFinding::AboveHighWater {
@@ -2133,6 +2390,16 @@ fn check_dataset(
         }
     }
     for (object, extent) in &records.extents {
+        if orphans
+            .get(&(dataset, *object))
+            .is_some_and(|orphan| below_cursor(orphan, extent))
+        {
+            findings.push(NamespaceFinding::ExtentBelowCursor {
+                dataset,
+                object: *object,
+                index: extent.index,
+            });
+        }
         match objects.get(object) {
             Some(info) if info.kind == ObjectKind::File => {
                 if extent.index >= pages_for(info.length) {

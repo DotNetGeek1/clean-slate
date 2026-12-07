@@ -1245,7 +1245,13 @@ fn third_boot(device: FaultDevice) -> Told {
             return told;
         }
     }
-    let _ = coord.run();
+    // `run` returns as soon as the queue is drained (#545); retirement runs on idle calls,
+    // every batch of it, so a crash can land in any of them.
+    while coord.housekeeping_pending() && !coord.is_poisoned() {
+        if coord.run_once().is_err() {
+            break;
+        }
+    }
     told
 }
 
@@ -1285,7 +1291,9 @@ fn a_crash_during_retirement_resumes_and_keeps_the_current_and_previous_boots() 
                 2 => Coordinator::start_boot(volume, Nfc, CoordinatorOptions::default()).unwrap(),
                 other => panic!("{context}: boot epoch {other}"),
             };
-            coord.run().unwrap();
+            while coord.housekeeping_pending() {
+                assert!(coord.run_once().unwrap().is_empty(), "{context}");
+            }
             assert_eq!(coord.retiring(), 0, "{context}");
             // The previous boot's records always answer; boot 1's are gone.
             for (session, outcome) in &by_boot[1] {
@@ -1339,8 +1347,9 @@ fn a_removal_commit_that_poisons_after_a_group_keeps_the_group_s_completions() {
     let client = SessionId::new(3, 9000);
     coord.admit(client).unwrap();
     submit(&mut coord, client, 1, vec![create("grouped")]);
-    // The group commit takes three flushes; the removal commit after it, in the same `run`,
-    // fails at its first flush, after its pages were written.
+    // The group commit takes three flushes; the removal commit after it, on the next idle
+    // call (`run` returns once the queue is drained, #545), fails at its first flush, after
+    // its pages were written.
     let removal_flush = device.flush_count() + 3;
     device.configure(|config| {
         config.failed_flushes = vec![FailedFlush {
@@ -1352,7 +1361,14 @@ fn a_removal_commit_that_poisons_after_a_group_keeps_the_group_s_completions() {
     assert_eq!(done.len(), 1, "the group's completion is returned");
     let outcome = durable(&done[0]);
     assert_eq!(outcome.status, STATUS_OK);
+    assert!(
+        !coord.is_poisoned(),
+        "no housekeeping before the completion"
+    );
+    // The removal commit poisons the writer; housekeeping never turns that into an error.
+    assert_eq!(coord.run(), Ok(Vec::new()));
     assert!(coord.is_poisoned());
+
     assert_eq!(coord.run(), Err(ObjectError::UnknownOutcome));
     drop(coord);
     device.configure(|config| config.failed_flushes.clear());

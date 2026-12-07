@@ -150,7 +150,13 @@ use super::banks::{establish, CopyFinding, Established, SelectorCopy, SelectorRe
 #[cfg(feature = "test-hooks")]
 use super::cache::CacheFault;
 use super::cache::{CacheStats, PageCache, DEFAULT_CACHE_BYTES};
-use super::codec::{Features, MountMode, PageRef, KNOWN_COMPATIBLE, KNOWN_READ_ONLY_COMPATIBLE};
+use super::codec::{
+    Features, MountMode, PageRef, INCOMPAT_ORPHAN_RECORDS, KNOWN_COMPATIBLE,
+    KNOWN_READ_ONLY_COMPATIBLE,
+};
+/// Security-tree tag of an orphan record (`orphans.rs`, #545); only its range is probed here.
+const ORPHAN_TAG: u8 = 0x08;
+
 use super::free_tree::{genesis_free_root, GENESIS_FIRST_FREE_PAGE, GENESIS_FREE_ROOT_PAGE};
 use super::geometry::{
     selector_page, PageIo, PageStore, VolumeGeometry, PAGE_SIZE, SELECTOR_COPIES, SELECTOR_PAGES,
@@ -1087,6 +1093,7 @@ impl<D: BlockDevice> Volume<D> {
             generation,
             record: self.record,
             failed: false,
+            features: base.features,
         };
         build(&mut transaction)?;
         let Transaction {
@@ -1127,6 +1134,20 @@ impl<D: BlockDevice> Volume<D> {
         // No high-water goes down, however the record was written (#542).
         if record.rewinds(&self.record) {
             return Err(SlateError::HighWaterRewound);
+        }
+        // No orphan record (security tag 0x08, #545) on a volume whose selector does not
+        // announce them, however it was written: one probe of the tag's range, no decoding.
+        if base.features.incompatible & INCOMPAT_ORPHAN_RECORDS == 0 {
+            let start = [ORPHAN_TAG];
+            let end = [ORPHAN_TAG + 1];
+            let mut cursor = security.range(
+                &mut store,
+                Bound::Included(&start[..]),
+                Bound::Excluded(&end[..]),
+            )?;
+            if cursor.next(&mut store)?.is_some() {
+                return Err(SlateError::UnsupportedFeatures(INCOMPAT_ORPHAN_RECORDS));
+            }
         }
         let plan = space.plan(store)?;
         // Each root the selector will name must be reachable in N + 1: a changed root is a
@@ -1614,6 +1635,8 @@ pub struct Transaction<'a, S> {
     record: VolumeRecord,
     /// Set when an operation failed after it started writing; the commit then refuses.
     failed: bool,
+    /// The base selector's feature words (the commit never changes them).
+    features: Features,
 }
 
 /// Everything a transaction's tree operations need at once.
@@ -1633,6 +1656,10 @@ pub struct TransactionParts<'t, 'a, S> {
     /// Mark it when an operation failed after it started writing: the commit then refuses
     /// ([`SlateError::TransactionFailed`]). The mark cannot be cleared.
     pub failed: FailureMark<'t>,
+    /// The volume's feature words, which say which record types this transaction may write
+    /// (#545: orphan records only with `INCOMPAT_ORPHAN_RECORDS`). Read-only: a builder
+    /// cannot widen them ([`TransactionParts::features`]).
+    pub(super) features: Features,
 }
 
 /// A transaction's failure mark, set-only: once marked, the transaction cannot be committed
@@ -1648,6 +1675,15 @@ impl FailureMark<'_> {
     /// Whether the transaction is marked failed.
     pub fn is_marked(&self) -> bool {
         *self.0
+    }
+}
+
+impl<S> TransactionParts<'_, '_, S> {
+    /// The base selector's feature words. A transaction never changes them, and
+    /// `Volume::commit` refuses one that holds a record type they do not announce (#545: a
+    /// security record tagged 0x08 without `INCOMPAT_ORPHAN_RECORDS`).
+    pub const fn features(&self) -> Features {
+        self.features
     }
 }
 
@@ -1675,6 +1711,7 @@ impl<'a, S: PageStore> Transaction<'a, S> {
             generation: self.generation,
             record: &mut self.record,
             failed: FailureMark(&mut self.failed),
+            features: self.features,
         }
     }
 
