@@ -10,14 +10,25 @@
 //! tests pass it with `--image`), so a test kernel left in `target/` by a lane is never booted.
 //! The apps share one target directory under the scratch directory, with a name each, so the
 //! runtime is compiled once.
+//!
+//! #698: every `cs` and the image build run under a deadline ([`CS_DEADLINE`],
+//! [`IMAGE_DEADLINE`]), so one that hangs fails its test by name, well inside the `cs-run` job's
+//! limit. The failure says what is needed to tell a slow runner from a hang: how long each phase
+//! took, `cs`'s stderr with the time of each line, the guest's serial output so far and whether
+//! QEMU still ran; `cs` is then killed, which takes its QEMU with it, and its boot files are
+//! removed as the next run would remove them (#627).
 
 use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-use std::sync::OnceLock;
+use std::process::{Command, Stdio};
+use std::sync::{mpsc, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
 
 use clean_slate_cs::doctor::System;
 use clean_slate_cs::guest::{find_ovmf, find_qemu, ToolEnv};
+use clean_slate_cs::orphan::{sweep_stale, LOCK_FILE, STALE_AFTER};
 
 /// Removes its directory when the test ends, passed or not.
 struct Scratch(PathBuf);
@@ -63,20 +74,332 @@ fn qemu_present(test: &str) -> bool {
     }
 }
 
+/// How long one `cs` may take before its test fails as hung: past `cs run`'s own bounds for a
+/// guest that is only slow (30 s for QEMU to connect COM1, 120 s to boot, 60 s to install, 150 s
+/// to start, then the tests' `--timeout 120`), so `cs`'s own error comes first when it has one,
+/// and well under the `cs-run` job's 20 minutes.
+const CS_DEADLINE: Duration = Duration::from_secs(8 * 60);
+/// How long `cargo xtask build` of the default image may take; about a minute on the runner.
+const IMAGE_DEADLINE: Duration = Duration::from_secs(4 * 60);
+/// How long a process's pipes may stay open after it exited (a child of it holding them).
+const PIPE_GRACE: Duration = Duration::from_secs(10);
+/// How long QEMU may take to die once its `cs` is killed.
+const QEMU_GONE: Duration = Duration::from_secs(20);
+/// How much of the guest's serial output a hang report shows: its end.
+const SERIAL_TAIL: usize = 4096;
+
+/// How long `cargo xtask build` of the default image took, once it has run.
+static IMAGE_TIME: OnceLock<Duration> = OnceLock::new();
+
+/// What a process printed before it ended.
+struct Captured {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+/// A process stopped at its deadline: what was found, and the report the test fails with.
+struct Hung {
+    /// The phase it was stopped in (for `cs run`: build, boot, install, start or run).
+    phase: &'static str,
+    /// QEMU's pid, from `cs run`'s stderr.
+    qemu: Option<u32>,
+    /// Whether QEMU ran at the deadline, and once `cs` was killed; `None` where this host cannot
+    /// tell.
+    qemu_running: (Option<bool>, Option<bool>),
+    /// The boot directory `cs run` named, if it named one.
+    boot_dir: Option<PathBuf>,
+    report: String,
+}
+
+/// The phase of `cs run` a line of its stderr starts, if it starts one.
+fn phase_started_by(line: &str) -> Option<&'static str> {
+    if line.starts_with("cs run: packaged ") {
+        Some("boot")
+    } else if line.starts_with("cs run: the serial shell is ready") {
+        Some("install")
+    } else if line.starts_with("cs run: installed ") {
+        Some("start")
+    } else if line.starts_with("cs run: ") && line.contains(" is running as pid ") {
+        Some("run")
+    } else {
+        None
+    }
+}
+
+/// The phases `lines` (stderr, each with when it came) show `cs run` went through, each with
+/// when it started; the first is the build, which starts with `cs`.
+fn phases(lines: &[(Duration, String)]) -> Vec<(&'static str, Duration)> {
+    let mut found = vec![("build", Duration::ZERO)];
+    found.extend(
+        lines
+            .iter()
+            .filter_map(|(at, line)| Some((phase_started_by(line)?, *at))),
+    );
+    found
+}
+
+/// What follows `prefix` on the first of `lines` that starts with it, up to `end`.
+fn after<'a>(lines: &'a [(Duration, String)], prefix: &str, end: &str) -> Option<&'a str> {
+    lines.iter().find_map(|(_, line)| {
+        let rest = line.trim_end().strip_prefix(prefix)?;
+        Some(rest.strip_suffix(end).unwrap_or(rest))
+    })
+}
+
+/// Runs `command`, with `input` on its stdin, to its end; past `deadline`, stops it and returns
+/// why it is called hung ([`stop_hung`]). `what` names it in the report.
+fn run_bounded(
+    what: &str,
+    mut command: Command,
+    input: Option<&[u8]>,
+    deadline: Duration,
+) -> Result<Captured, Box<Hung>> {
+    let start = Instant::now();
+    let mut child = command
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    if let Some(input) = input {
+        // Written and closed before the output is read: `cs` reads its input to its end first.
+        let mut stdin = child.stdin.take().unwrap();
+        // A `cs` that stops reading early closes the pipe: that is its answer, not an error here.
+        let _ = stdin.write_all(input);
+    }
+    // Each piece is a line (or the last bytes) of stdout or stderr, with when it came.
+    let (tx, rx) = mpsc::channel::<(bool, Duration, Vec<u8>)>();
+    let pump = |pipe: Box<dyn Read + Send>, is_stderr: bool, tx: mpsc::Sender<_>| {
+        thread::spawn(move || {
+            let mut reader = BufReader::new(pipe);
+            loop {
+                let mut piece = Vec::new();
+                match reader.read_until(b'\n', &mut piece) {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => {
+                        if tx.send((is_stderr, start.elapsed(), piece)).is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        })
+    };
+    pump(Box::new(child.stdout.take().unwrap()), false, tx.clone());
+    pump(Box::new(child.stderr.take().unwrap()), true, tx);
+
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    let mut lines: Vec<(Duration, String)> = Vec::new();
+    let mut open = true;
+    let mut exited = None;
+    loop {
+        if open {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok((true, at, piece)) => {
+                    lines.push((at, String::from_utf8_lossy(&piece).into_owned()));
+                    stderr.extend_from_slice(&piece);
+                }
+                Ok((false, _, piece)) => stdout.extend_from_slice(&piece),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => open = false,
+            }
+        } else {
+            thread::sleep(Duration::from_millis(100));
+        }
+        let now = Instant::now();
+        if exited.is_none() {
+            exited = child.try_wait().unwrap().map(|status| (status, now));
+        }
+        match exited {
+            Some((status, at)) if !open || now >= at + PIPE_GRACE => {
+                // Reaped by `try_wait` already; this returns at once.
+                let _ = child.wait();
+                return Ok(Captured {
+                    code: status.code(),
+                    stdout: String::from_utf8_lossy(&stdout).into_owned(),
+                    stderr: String::from_utf8_lossy(&stderr).into_owned(),
+                });
+            }
+            None if now >= start + deadline => {
+                return Err(Box::new(stop_hung(
+                    what, &mut child, deadline, &lines, &stdout,
+                )));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Stops `child`, which is still running at its `deadline`, and says what it was doing: the
+/// phase, how long each took, its stderr with the time of each line, the guest's serial output so
+/// far and whether QEMU still ran. Killing `cs` outright takes its QEMU with it (#627); its boot
+/// directory is then removed as the next `cs run` removes it.
+fn stop_hung(
+    what: &str,
+    child: &mut std::process::Child,
+    deadline: Duration,
+    lines: &[(Duration, String)],
+    stdout: &[u8],
+) -> Hung {
+    let test = thread::current().name().unwrap_or("this test").to_owned();
+    let is_run = what.starts_with("cs run");
+    let qemu = after(lines, "cs run: QEMU started (pid ", ")").and_then(|pid| pid.parse().ok());
+    let boot_dir = after(
+        lines,
+        "cs run: boot files in ",
+        " (removed when the run ends)",
+    )
+    .map(PathBuf::from);
+    let serial_log = lines
+        .iter()
+        .find_map(|(_, line)| line.trim_end().split_once("(serial output in "))
+        .map(|(_, rest)| PathBuf::from(rest.strip_suffix(')').unwrap_or(rest)));
+    let serial = serial_log.as_ref().map(|path| (path, fs::read(path)));
+    let at_deadline = qemu.and_then(running);
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let mut after_kill = qemu.and_then(running);
+    if let Some(pid) = qemu {
+        let gone_by = Instant::now() + QEMU_GONE;
+        while after_kill == Some(true) && Instant::now() < gone_by {
+            thread::sleep(Duration::from_millis(100));
+            after_kill = running(pid);
+        }
+    }
+    let mut boot_files = "none named".to_owned();
+    if let Some(dir) = &boot_dir {
+        // Its lock went with `cs`; aged past `STALE_AFTER` rather than waited out.
+        if let Ok(file) = fs::OpenOptions::new().write(true).open(dir.join(LOCK_FILE)) {
+            let _ = file.set_modified(SystemTime::now() - 2 * STALE_AFTER);
+        }
+        sweep_stale(&std::env::temp_dir(), STALE_AFTER);
+        boot_files = if dir.exists() {
+            format!("{}: still there", dir.display())
+        } else {
+            format!("{}: removed", dir.display())
+        };
+    }
+
+    let found = if is_run {
+        phases(lines)
+    } else {
+        vec![("all", Duration::ZERO)]
+    };
+    let phase = found.last().map_or("build", |(phase, _)| *phase);
+    let secs = |time: Duration| format!("{:.1} s", time.as_secs_f64());
+    let mut report = format!(
+        "{test}: `{what}` did not end within {}; stopped in its {phase} phase\n",
+        secs(deadline)
+    );
+    report.push_str("phases:\n");
+    let image = match IMAGE_TIME.get() {
+        Some(time) => format!("{} (cargo xtask build, once for every test)", secs(*time)),
+        None => "not built by this run of the tests".to_owned(),
+    };
+    report.push_str(&format!("  image    {image}\n"));
+    for (index, (name, started)) in found.iter().enumerate() {
+        let (ended, open) = found
+            .get(index + 1)
+            .map_or((deadline, ", unfinished at the deadline"), |(_, next)| {
+                (*next, "")
+            });
+        report.push_str(&format!(
+            "  {name:<8} {}{open}\n",
+            secs(ended.saturating_sub(*started))
+        ));
+    }
+    let state = |running: Option<bool>| match running {
+        Some(true) => "running",
+        Some(false) => "not running",
+        None => "unknown on this host",
+    };
+    report.push_str(&match qemu {
+        Some(pid) => format!(
+            "QEMU (pid {pid}): {} at the deadline; {} once cs was killed\n",
+            state(at_deadline),
+            state(after_kill)
+        ),
+        None => "QEMU: not started\n".to_owned(),
+    });
+    report.push_str(&format!("boot files: {boot_files}\n"));
+    report.push_str("stderr, each line with the seconds since the start:\n");
+    for (at, line) in lines {
+        report.push_str(&format!(
+            "  [{:7.1}] {}\n",
+            at.as_secs_f64(),
+            line.trim_end()
+        ));
+    }
+    if !stdout.is_empty() {
+        report.push_str(&format!(
+            "stdout:\n{}\n",
+            String::from_utf8_lossy(stdout).trim_end()
+        ));
+    }
+    match serial {
+        Some((path, Ok(bytes))) => {
+            let tail = &bytes[bytes.len().saturating_sub(SERIAL_TAIL)..];
+            // The firmware's terminal codes, shown rather than acted on by the log viewer.
+            let text: String = String::from_utf8_lossy(tail)
+                .chars()
+                .flat_map(|c| match c {
+                    '\n' => vec![c],
+                    '\r' => Vec::new(),
+                    c if c.is_control() => c.escape_default().collect(),
+                    c => vec![c],
+                })
+                .collect();
+            report.push_str(&format!(
+                "guest serial output so far ({}, {} bytes{}):\n{}\n",
+                path.display(),
+                bytes.len(),
+                if tail.len() < bytes.len() {
+                    format!("; the last {SERIAL_TAIL}")
+                } else {
+                    String::new()
+                },
+                text.trim_end()
+            ));
+        }
+        Some((path, Err(err))) => {
+            report.push_str(&format!(
+                "guest serial output: cannot read {}: {err}\n",
+                path.display()
+            ));
+        }
+        None => report.push_str("guest serial output: none yet (the guest was not booted)\n"),
+    }
+    Hung {
+        phase,
+        qemu,
+        qemu_running: (at_deadline, after_kill),
+        boot_dir,
+        report,
+    }
+}
+
 /// The default image, built once per test run with `cargo xtask build`.
 fn default_image() -> PathBuf {
     static IMAGE: OnceLock<PathBuf> = OnceLock::new();
     IMAGE
         .get_or_init(|| {
-            let output = Command::new("cargo")
-                .args(["xtask", "build"])
-                .current_dir(repo())
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
+            let started = Instant::now();
+            let mut build = Command::new("cargo");
+            build.args(["xtask", "build"]).current_dir(repo());
+            let output = run_bounded("cargo xtask build", build, None, IMAGE_DEADLINE)
+                .unwrap_or_else(|hung| panic!("{}", hung.report));
+            let _ = IMAGE_TIME.set(started.elapsed());
+            assert_eq!(
+                output.code,
+                Some(0),
                 "cargo xtask build failed:\n{}",
-                String::from_utf8_lossy(&output.stderr)
+                output.stderr
             );
             let target = std::env::var_os("CARGO_TARGET_DIR")
                 .map(PathBuf::from)
@@ -91,25 +414,36 @@ fn default_image() -> PathBuf {
         .clone()
 }
 
-fn cs(cwd: &Path, target: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_cs"))
+/// `cs <args>` in `cwd`, building into `target`.
+fn cs_command(cwd: &Path, target: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cs"));
+    command
         .args(args)
         .current_dir(cwd)
         .env_remove("CLEAN_SLATE_SDK")
         .env_remove("CLEAN_SLATE_IMAGE")
-        .env("CARGO_TARGET_DIR", target)
-        .output()
-        .unwrap()
+        .env("CARGO_TARGET_DIR", target);
+    command
+}
+
+/// `cs <args>` in `cwd`, with `input` on its stdin; returns its exit code, stdout and stderr.
+/// Fails the test, saying what `cs` was doing, if it has not ended by [`CS_DEADLINE`].
+fn cs(
+    cwd: &Path,
+    target: &Path,
+    args: &[&str],
+    input: Option<&[u8]>,
+) -> (Option<i32>, String, String) {
+    let what = format!("cs {}", args.join(" "));
+    let output = run_bounded(&what, cs_command(cwd, target, args), input, CS_DEADLINE)
+        .unwrap_or_else(|hung| panic!("{}", hung.report));
+    (output.code, output.stdout, output.stderr)
 }
 
 /// `cs new <name>` in `scratch`; returns the app directory.
 fn new_app(scratch: &Scratch, name: &str) -> PathBuf {
-    let output = cs(&scratch.0, &scratch.0.join("target"), &["new", name]);
-    assert!(
-        output.status.success(),
-        "cs new {name}: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let (code, _, stderr) = cs(&scratch.0, &scratch.0.join("target"), &["new", name], None);
+    assert_eq!(code, Some(0), "cs new {name}: {stderr}");
     scratch.0.join(name)
 }
 
@@ -117,10 +451,7 @@ fn new_app(scratch: &Scratch, name: &str) -> PathBuf {
 fn cs_run(scratch: &Scratch, app: &Path, args: &[&str]) -> (Option<i32>, String, String) {
     let mut all = vec!["run"];
     all.extend_from_slice(args);
-    let output = cs(app, &scratch.0.join("target"), &all);
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-    (output.status.code(), stdout, stderr)
+    cs(app, &scratch.0.join("target"), &all, None)
 }
 
 /// The boot directory `cs run` named on stderr is gone again.
@@ -326,31 +657,9 @@ fn cs_run_with_input(
     args: &[&str],
     input: &[u8],
 ) -> (Option<i32>, String, String) {
-    use std::io::Write;
-    use std::process::Stdio;
-    let mut child = Command::new(env!("CARGO_BIN_EXE_cs"))
-        .arg("run")
-        .args(args)
-        .current_dir(app)
-        .env_remove("CLEAN_SLATE_SDK")
-        .env_remove("CLEAN_SLATE_IMAGE")
-        .env("CARGO_TARGET_DIR", scratch.0.join("target"))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    // Written and closed before the output is read: `cs` reads its input to its end first.
-    let mut stdin = child.stdin.take().unwrap();
-    // A `cs` that stops reading early closes the pipe: that is its answer, not an error here.
-    let _ = stdin.write_all(input);
-    drop(stdin);
-    let output = child.wait_with_output().unwrap();
-    (
-        output.status.code(),
-        String::from_utf8_lossy(&output.stdout).into_owned(),
-        String::from_utf8_lossy(&output.stderr).into_owned(),
-    )
+    let mut all = vec!["run"];
+    all.extend_from_slice(args);
+    cs(app, &scratch.0.join("target"), &all, Some(input))
 }
 
 /// #627: `--stdin` types `cs`'s input into the guest once the app has started and ends it; the
@@ -419,18 +728,20 @@ fn stdin_the_serial_line_cannot_carry_is_refused_first() {
     );
 }
 
-/// Whether a process with `pid` is still running.
-#[cfg(any(windows, target_os = "linux"))]
-fn running(pid: u32) -> bool {
+/// Whether a process with `pid` is still running; `None` where this host cannot tell (other than
+/// Windows and Linux).
+fn running(pid: u32) -> Option<bool> {
     if cfg!(windows) {
         let output = Command::new("tasklist")
             .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
             .output()
-            .unwrap();
-        String::from_utf8_lossy(&output.stdout).contains(&format!("\"{pid}\""))
-    } else {
+            .ok()?;
+        Some(String::from_utf8_lossy(&output.stdout).contains(&format!("\"{pid}\"")))
+    } else if cfg!(target_os = "linux") {
         // A zombie or a gone process has no `/proc/PID/exe` target; a running process has.
-        fs::read_link(format!("/proc/{pid}/exe")).is_ok()
+        Some(fs::read_link(format!("/proc/{pid}/exe")).is_ok())
+    } else {
+        None
     }
 }
 
@@ -440,43 +751,59 @@ fn running(pid: u32) -> bool {
 #[cfg(any(windows, target_os = "linux"))]
 #[test]
 fn a_killed_run_leaves_no_qemu_and_its_files_go_with_the_next_run() {
-    use std::io::{BufRead, BufReader};
-    use std::process::Stdio;
-    use std::time::{Duration, Instant, SystemTime};
-
-    use clean_slate_cs::orphan::{sweep_stale, LOCK_FILE, STALE_AFTER};
-
     if !qemu_present("a_killed_run_leaves_no_qemu_and_its_files_go_with_the_next_run") {
         return;
     }
     let image = default_image();
     let scratch = Scratch::new("killed");
     let app = new_app(&scratch, "killed");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_cs"))
-        .args([
+    let started = Instant::now();
+    let mut child = cs_command(
+        &app,
+        &scratch.0.join("target"),
+        &[
             "run",
             "--image",
             image.to_str().unwrap(),
             "--allow",
             "Console",
-        ])
-        .current_dir(&app)
-        .env_remove("CLEAN_SLATE_SDK")
-        .env_remove("CLEAN_SLATE_IMAGE")
-        .env("CARGO_TARGET_DIR", scratch.0.join("target"))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+        ],
+    )
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+    // Read on a thread of its own, so the wait for QEMU has a deadline (#698).
+    let (tx, lines) = mpsc::channel();
+    let stderr = BufReader::new(child.stderr.take().unwrap());
+    thread::spawn(move || {
+        for line in stderr.lines() {
+            let Ok(line) = line else { return };
+            if tx.send(line).is_err() {
+                return;
+            }
+        }
+    });
     let mut boot_dir = None;
     let mut qemu = None;
     let mut seen = String::new();
-    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
     while qemu.is_none() {
-        let Some(Ok(line)) = lines.next() else {
-            let _ = child.kill();
-            panic!("cs ended before QEMU started:\n{seen}");
+        let left = CS_DEADLINE.saturating_sub(started.elapsed());
+        let line = match lines.recv_timeout(left) {
+            Ok(line) => line,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let _ = child.kill();
+                panic!("cs ended before QEMU started:\n{seen}");
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!(
+                    "QEMU had not started {} s after cs run did:\n{seen}",
+                    CS_DEADLINE.as_secs()
+                );
+            }
         };
         if let Some(dir) = line.strip_prefix("cs run: boot files in ") {
             boot_dir = Some(PathBuf::from(
@@ -500,11 +827,15 @@ fn a_killed_run_leaves_no_qemu_and_its_files_go_with_the_next_run() {
     // Not read to its end: had QEMU inherited the pipe, that would wait for QEMU.
     drop(lines);
 
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while running(qemu) && Instant::now() < deadline {
+    let deadline = Instant::now() + QEMU_GONE;
+    while running(qemu) == Some(true) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(100));
     }
-    assert!(!running(qemu), "QEMU (pid {qemu}) outlived the killed cs");
+    assert_eq!(
+        running(qemu),
+        Some(false),
+        "QEMU (pid {qemu}) outlived the killed cs"
+    );
     let lock = boot_dir.join(LOCK_FILE);
     assert!(
         lock.exists(),
@@ -520,4 +851,70 @@ fn a_killed_run_leaves_no_qemu_and_its_files_go_with_the_next_run() {
     }
     sweep_stale(&std::env::temp_dir(), STALE_AFTER);
     assert!(!boot_dir.exists(), "{} was not removed", boot_dir.display());
+}
+
+/// #698: a `cs run` that hangs fails at its deadline with the phase it hung in, how long each
+/// phase took, the guest's serial output so far and whether QEMU ran, and leaves no QEMU and no
+/// boot files. The hang is OVMF with a file that is not a UEFI application and a boot timeout far
+/// past the deadline, so `cs` waits in its boot phase until the deadline stops it. Only where the
+/// host can tie QEMU to `cs` (Windows, Linux).
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn a_hung_run_fails_at_its_deadline_and_leaves_no_qemu() {
+    /// Long enough for `cs run` to rebuild nothing and start QEMU, short against its boot timeout.
+    const HANG_DEADLINE: Duration = Duration::from_secs(45);
+    let test = "a_hung_run_fails_at_its_deadline_and_leaves_no_qemu";
+    if !qemu_present(test) {
+        return;
+    }
+    let scratch = Scratch::new("hung");
+    let app = new_app(&scratch, "hung");
+    let target = scratch.0.join("target");
+    // Built first, so the deadline is spent in the boot rather than the build.
+    let (code, _, stderr) = cs(&app, &target, &["build"], None);
+    assert_eq!(code, Some(0), "cs build: {stderr}");
+    let image = scratch.0.join("not-an-image.efi");
+    fs::write(&image, b"this is not a UEFI application").unwrap();
+    let args = [
+        "run",
+        "--image",
+        image.to_str().unwrap(),
+        "--allow",
+        "Console",
+        "--boot-timeout",
+        "3600",
+    ];
+    let Err(hung) = run_bounded(
+        "cs run",
+        cs_command(&app, &target, &args),
+        None,
+        HANG_DEADLINE,
+    ) else {
+        panic!("cs run ended within {} s", HANG_DEADLINE.as_secs());
+    };
+    // What a hung test prints, shown here on purpose.
+    eprintln!("{}", hung.report);
+    let report = &hung.report;
+    assert!(
+        report.starts_with(&format!(
+            "{test}: `cs run` did not end within 45.0 s; stopped in its boot phase\n"
+        )),
+        "{report}"
+    );
+    assert_eq!(hung.phase, "boot", "{report}");
+    assert!(report.contains("\n  build    "), "{report}");
+    assert!(
+        report.contains("\n  boot     ") && report.contains(", unfinished at the deadline\n"),
+        "{report}"
+    );
+    assert!(report.contains("guest serial output so far ("), "{report}");
+    let qemu = hung
+        .qemu
+        .unwrap_or_else(|| panic!("no QEMU pid in\n{report}"));
+    assert_eq!(hung.qemu_running, (Some(true), Some(false)), "{report}");
+    assert_eq!(running(qemu), Some(false), "{report}");
+    let dir = hung
+        .boot_dir
+        .unwrap_or_else(|| panic!("no boot files line in\n{report}"));
+    assert!(!dir.exists(), "{report}");
 }
