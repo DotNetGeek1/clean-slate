@@ -1,0 +1,83 @@
+name: Install QEMU and OVMF
+description: "Installs qemu-system-x86 and ovmf through apt, with the downloaded .deb files cached so a slow Ubuntu mirror only costs the index update (#698)."
+
+# The cache key is the runner image plus a hash of the exact files (name with version, size,
+# SHA256) apt resolves from the index it has just updated, so any change to the image or to a
+# resolved package version is a new key and a full download, never an older set reused.
+# Restored files are checked against those SHA256 hashes before apt sees them, because apt
+# only compares the size of a file already in its archives directory. The archives directory
+# is a runner-owned one under runner.temp (actions/cache runs as the runner user, apt as root);
+# only its *.deb files are cached, never apt's lock file or partial/ directory.
+
+runs:
+  using: composite
+  steps:
+    - name: Resolve QEMU and OVMF packages
+      id: resolve
+      shell: bash
+      env:
+        ARCHIVES: ${{ runner.temp }}/qemu-ovmf-debs
+      run: |
+        set -euo pipefail
+        packages="qemu-system-x86 ovmf"
+        sudo apt-get update
+        mkdir -p "$ARCHIVES"
+        # Each line is 'URI' file size HASH; the URI (the mirror) is left out of the key.
+        sudo apt-get install -y --print-uris -o Dir::Cache::Archives="$ARCHIVES" $packages \
+          | awk -v q="'" 'index($0, q) == 1 { print $2, $3, $4 }' \
+          | sort > "$RUNNER_TEMP/qemu-ovmf-debs.list"
+        sudo rm -rf "$ARCHIVES/lock" "$ARCHIVES/partial"
+        echo "Resolved $(wc -l < "$RUNNER_TEMP/qemu-ovmf-debs.list") packages to download:"
+        cat "$RUNNER_TEMP/qemu-ovmf-debs.list"
+        hash=$(sha256sum < "$RUNNER_TEMP/qemu-ovmf-debs.list" | cut -d' ' -f1)
+        {
+          echo "packages=$packages"
+          echo "count=$(wc -l < "$RUNNER_TEMP/qemu-ovmf-debs.list")"
+          echo "key=qemu-ovmf-debs-${ImageOS:-unknown}-${ImageVersion:-unknown}-$hash"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Restore cached QEMU and OVMF packages
+      id: cache
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ runner.temp }}/qemu-ovmf-debs/*.deb
+        key: ${{ steps.resolve.outputs.key }}
+
+    - name: Install QEMU and OVMF
+      shell: bash
+      env:
+        ARCHIVES: ${{ runner.temp }}/qemu-ovmf-debs
+        PACKAGES: ${{ steps.resolve.outputs.packages }}
+      run: |
+        set -euo pipefail
+        shopt -s nullglob
+        declare -A want
+        while read -r file size hash; do
+          want[$file]="$hash"
+        done < "$RUNNER_TEMP/qemu-ovmf-debs.list"
+        # Keep a restored file only if its hash is the one the freshly updated (signed) index
+        # gives for it; anything else is deleted, and apt downloads that package again.
+        for deb in "$ARCHIVES"/*.deb; do
+          name=${deb##*/}
+          expected=${want[$name]:-}
+          case "$expected" in
+            SHA256:*) actual="SHA256:$(sha256sum "$deb" | cut -d' ' -f1)" ;;
+            SHA512:*) actual="SHA512:$(sha512sum "$deb" | cut -d' ' -f1)" ;;
+            *) actual= ;;
+          esac
+          if [ -z "$actual" ] || [ "$actual" != "$expected" ]; then
+            echo "Discarding cached $name: not resolved, or its hash does not match the index"
+            rm -f "$deb"
+          fi
+        done
+        sudo apt-get install -y -o Dir::Cache::Archives="$ARCHIVES" -o APT::Keep-Downloaded-Packages=true $PACKAGES
+        sudo rm -rf "$ARCHIVES/lock" "$ARCHIVES/partial"
+        sudo chown -R "$(id -u):$(id -g)" "$ARCHIVES"
+
+    # Saved straight after the install, so a later test failure does not lose the download.
+    - name: Save QEMU and OVMF packages to the cache
+      if: steps.cache.outputs.cache-hit != 'true' && steps.resolve.outputs.count != '0'
+      uses: actions/cache/save@v4
+      with:
+        path: ${{ runner.temp }}/qemu-ovmf-debs/*.deb
+        key: ${{ steps.resolve.outputs.key }}
