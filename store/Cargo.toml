@@ -17,6 +17,9 @@ userspace = []
 test-fixtures = []
 # Test-only hooks (deliberate planner faults); enabled only by this crate's own tests.
 test-hooks = []
+# The offline v4-to-SlateFS migration (#548): `slatefs_migrate` and the engine's identity-keeping
+# `ObjectWriter::import_object`. Off in the storage service; the store's own tests turn it on.
+slatefs-migration = []
 
 [[bin]]
 name = "clean-slate-storage-userspace"
@@ -38,10 +41,11 @@ zeroize = { version = "=1.9.0", default-features = false }
 # #532: crash tests run on the sector-level fault device.
 clean-slate-block = { path = "../block", features = ["alloc", "test-support"] }
 # #536 and #538: the store's own tests see `test-fixtures` and `test-hooks`.
-clean-slate-store = { path = ".", features = ["test-fixtures", "test-hooks"] }
+clean-slate-store = { path = ".", features = ["test-fixtures", "test-hooks", "slatefs-migration"] }
 # #541: format takes the volume record's Unicode version from the caller; the tests pass the
-# names crate's (#535). The engine itself links neither.
-clean-slate-names = { path = "../names", default-features = false }
+# names crate's (#535). The engine itself links neither. The migration tests (#548) also use its
+# runtime normaliser (`normalize`) as the migration's name normaliser.
+clean-slate-names = { path = "../names", default-features = false, features = ["normalize"] }
 # The crypto tests check the RustCrypto crates directly (known-answer vectors); the same
 # pinned versions and features as clean-slate-store-crypto.
 chacha20poly1305 = { version = "=0.10.1", default-features = false }

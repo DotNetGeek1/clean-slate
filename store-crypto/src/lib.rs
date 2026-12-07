@@ -9,6 +9,8 @@
 //! their bodies back into the store's `"s"` code. That recovers part of the loss, not all of
 //! it: on the host, sealing and opening are still about 15% and 10% slower than with the store
 //! at the default level. The cause is not established (two hypotheses in the amendment log).
+//! A fourth call, [`sha256`], is the digest of the offline v4 migration's manifest (#548); it
+//! uses the `sha2` crate already here and is not on any extent path.
 //!
 //! Each function is the RustCrypto call `store/src/slatefs/crypto.rs` made before, unchanged:
 //! the same crates, versions and features, so the same bytes and the same failures. Key
@@ -34,7 +36,7 @@ compile_error!(
 use chacha20poly1305::aead::AeadInPlace;
 use chacha20poly1305::{Key, KeyInit, Tag, XChaCha20Poly1305, XNonce};
 use hkdf::Hkdf;
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 
 /// Bytes in an XChaCha20-Poly1305 key and in a SlateFS wrapping key.
 pub const KEY_BYTES: usize = 32;
@@ -88,6 +90,13 @@ pub fn hkdf_sha256(ikm: &[u8], info: &[u8], okm: &mut [u8]) -> Result<(), Refuse
         .map_err(|_| Refused)
 }
 
+/// SHA-256 of `data` (FIPS 180-4). Not a key derivation and not secret-dependent: the
+/// migration manifest's per-object digest (#548).
+#[inline(never)]
+pub fn sha256(data: &[u8]) -> [u8; 32] {
+    Sha256::digest(data).into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -107,6 +116,19 @@ mod tests {
                 "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d\
                  9d201395faa4b61a96c8"
             )
+        );
+    }
+
+    // FIPS 180-4 example: `abc`, and the empty message.
+    #[test]
+    fn sha256_matches_the_fips_180_examples() {
+        assert_eq!(
+            sha256(b"abc"),
+            unhex::<32>("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        );
+        assert_eq!(
+            sha256(b""),
+            unhex::<32>("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
         );
     }
 

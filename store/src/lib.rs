@@ -85,6 +85,8 @@ pub mod heap;
 pub mod home_migration;
 pub mod service;
 pub mod slatefs;
+#[cfg(feature = "slatefs-migration")]
+pub mod slatefs_migrate;
 
 use alloc::string::String;
 use alloc::vec;
@@ -554,6 +556,13 @@ impl<D: BlockDevice> ObjectStore<D> {
 
     pub fn committed_generation(&self) -> u64 {
         self.generation
+    }
+
+    /// The epoch the next object created will get: above every epoch this store has issued,
+    /// to live and deleted objects alike (#548: the SlateFS migration starts its high-water
+    /// above it).
+    pub fn next_epoch(&self) -> u64 {
+        self.next_epoch
     }
 
     pub fn objects(&self) -> &[StoredObject] {

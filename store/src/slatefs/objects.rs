@@ -1361,6 +1361,26 @@ impl<'w> ObjectWriter<'w> {
         Ok((id, epoch))
     }
 
+    /// Checks an identity an import keeps (#548, [`ObjectWriter::import_object`]): `id` is
+    /// [`OBJECT_ID_BASE`] + `epoch` with a valid epoch, at or below the volume record's
+    /// object-epoch high-water (raised over the imported range beforehand, so no allocation
+    /// can ever issue it), and held by no object record or tombstone in any dataset.
+    /// Refused before anything is written; the high-water is not touched.
+    fn claim_imported_id(&mut self, id: u64, epoch: u64) -> Result<(u64, u64), ObjectError> {
+        if epoch == 0
+            || epoch > MAX_OBJECT_EPOCH
+            || OBJECT_ID_BASE.checked_add(epoch) != Some(id)
+            || epoch > self.record.object_epoch_high_water
+        {
+            return Err(ObjectError::InvalidName);
+        }
+        let roots = self.dataset_roots()?;
+        if self.reader().id_in_use(&roots, id)? {
+            return Err(ObjectError::Conflict);
+        }
+        Ok((id, epoch))
+    }
+
     /// Fences the incarnation `(info.id, info.epoch)` in S(N + 1).
     fn fence(&mut self, info: &ObjectInfo) -> Result<(), ObjectError> {
         if self.faults.tombstone_skipped() {
@@ -1407,7 +1427,30 @@ impl<'w> ObjectWriter<'w> {
         kind: ObjectKind,
         expected_revision: Option<u64>,
     ) -> Result<ObjectInfo, ObjectError> {
-        self.guarded(|w| w.create_inner(scope, folder, name, kind, expected_revision))
+        self.guarded(|w| w.create_inner(scope, folder, name, kind, expected_revision, None))
+    }
+
+    /// Migration only (#548, feature `slatefs-migration`): creates `name` of `kind` in
+    /// `folder` as [`ObjectWriter::create`] does, but keeping the identity `(id, epoch)` it
+    /// had in the source store instead of allocating one. The identity must be
+    /// [`OBJECT_ID_BASE`] + `epoch`, at or below the object-epoch high-water (the caller
+    /// raises it over every imported epoch first, through
+    /// [`Transaction::set_volume_record`], so no allocation can issue an imported ID), and
+    /// held by no object record or tombstone in any dataset: otherwise
+    /// [`ObjectError::InvalidName`] (v2 InvalidRequest) or [`ObjectError::Conflict`], before
+    /// anything is written. Its revision is this transaction's generation: an import is a
+    /// baseline, not history.
+    #[cfg(feature = "slatefs-migration")]
+    pub fn import_object(
+        &mut self,
+        scope: &Scope,
+        folder: u64,
+        name: &[u8],
+        kind: ObjectKind,
+        id: u64,
+        epoch: u64,
+    ) -> Result<ObjectInfo, ObjectError> {
+        self.guarded(|w| w.create_inner(scope, folder, name, kind, None, Some((id, epoch))))
     }
 
     /// Removes the child `name` of `folder` and fences its incarnation. A folder must be
@@ -1478,7 +1521,8 @@ impl<'w> ObjectWriter<'w> {
         Ok(root)
     }
 
-    /// Creates `name` of `kind` in `folder`. `expected_revision` is the folder's.
+    /// Creates `name` of `kind` in `folder`. `expected_revision` is the folder's. `imported`
+    /// is the identity an import keeps (#548); `None` allocates one.
     fn create_inner(
         &mut self,
         scope: &Scope,
@@ -1486,6 +1530,7 @@ impl<'w> ObjectWriter<'w> {
         name: &[u8],
         kind: ObjectKind,
         expected_revision: Option<u64>,
+        imported: Option<(u64, u64)>,
     ) -> Result<ObjectInfo, ObjectError> {
         let faults = self.faults;
         check_name(self.names, faults, name)?;
@@ -1505,7 +1550,10 @@ impl<'w> ObjectWriter<'w> {
         if chain.len() > MAX_FOLDER_DEPTH && !faults.depth_unchecked() {
             return Err(ObjectError::TooLarge);
         }
-        let (id, epoch) = self.allocate_id(Some(&data))?;
+        let (id, epoch) = match imported {
+            Some((id, epoch)) => self.claim_imported_id(id, epoch)?,
+            None => self.allocate_id(Some(&data))?,
+        };
         let info = ObjectInfo {
             dataset: dataset.dataset,
             id,
