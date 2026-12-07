@@ -112,9 +112,9 @@ permissions:
 
 env:
   # The cfgs are the ones .cargo/config.toml gives the bare-metal targets (software backends:
-  # aes for TLS, #650; chacha20/poly1305 for SlateFS, #536). A RUSTFLAGS variable replaces
-  # the config's lists, so they are repeated here.
-  RUSTFLAGS: "-D warnings --cfg aes_force_soft --cfg chacha20_force_soft --cfg poly1305_force_soft"
+  # aes and polyval for TLS, #650 and #658; chacha20/poly1305 for SlateFS, #536). A RUSTFLAGS
+  # variable replaces the config's lists, so they are repeated here.
+  RUSTFLAGS: "-D warnings --cfg aes_force_soft --cfg chacha20_force_soft --cfg poly1305_force_soft --cfg polyval_force_soft"
 
 jobs:
   # The fast gate the acceptance shards wait for, so a formatting slip does not start four QEMU runners.
@@ -304,10 +304,10 @@ jobs:
           cargo clippy -p clean-slate-store --all-targets -- -D warnings
           cargo clippy -p clean-slate-store-crypto --all-targets -- -D warnings
 
-      # #536: clippy does not run codegen. Debug builds of the store for both bare-metal
-      # targets are where the chacha20/poly1305 SIMD backends crash LLVM, so build them for
-      # real (the soft-backend cfgs come from RUSTFLAGS above).
-      - name: Build store (bare-metal debug)
+      # #536, #658: clippy does not run codegen. Debug builds of the store and of TLS for both
+      # bare-metal targets are where the chacha20/poly1305 and aes/polyval SIMD backends crash
+      # LLVM, so build them for real (the soft-backend cfgs come from RUSTFLAGS above).
+      - name: Build store and TLS (bare-metal debug)
         env:
           RUSTC_BOOTSTRAP: "1"
         run: |
@@ -315,6 +315,8 @@ jobs:
           cargo build -p clean-slate-store --lib --target x86_64-unknown-uefi
           cargo build -p clean-slate-store-crypto --lib --target x86_64-unknown-none -Z build-std=core,compiler_builtins
           cargo build -p clean-slate-store-crypto --lib --target x86_64-unknown-uefi
+          cargo build -p clean-slate-network --lib --features alloc,tls --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins
+          cargo build -p clean-slate-network --lib --features alloc,tls --target x86_64-unknown-uefi
 
       - name: Clippy (service libraries)
         run: |
@@ -601,8 +603,8 @@ jobs:
         run: cargo xtask kernel-host-tests --shard ${{ matrix.shard }}/3
 
   # #627: `cs run` end to end under QEMU (cs/tests/run.rs): a fresh `cs new` app's line and exit 0,
-  # a refused grant, an image that does not boot, a build failure, and a `cs` killed outright that
-  # takes its QEMU with it. The `check` job runs the same file without QEMU, where those tests
+  # a refused grant, an image that does not boot, a build failure, a `cs` killed outright that
+  # takes its QEMU with it, and `--stdin` typed into an app that reads it. The `check` job runs the same file without QEMU, where those tests
   # skip; CS_RUN_REQUIRE_QEMU turns a skip here into a failure.
   cs-run:
     name: cs-run
