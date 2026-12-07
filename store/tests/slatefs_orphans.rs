@@ -20,15 +20,15 @@ use clean_slate_block::BlockDevice;
 use clean_slate_store::slatefs::{
     check_namespace, check_orphan_records, commit_objects, crc32c, decode_orphan_record,
     encode_extent, extent_key, format, read_objects, reclaim_orphans, temporary_key, unlinked_key,
-    BTree, Begun, Committed, Completion, Coordinator, CoordinatorOptions, DatasetClass,
-    Disposition, Extent, Features, MountOptions, Mutation, NameCheck, NamespaceFinding,
-    ObjectError, ObjectFaults, ObjectInfo, ObjectKind, ObjectReader, ObjectWriter, Orphan,
-    OrphanKind, PageRef, PageStore, Rename, ResultObject, Scope, SessionId, SlateError, TreeId,
-    TreeIdentity, Volume, DEFAULT_HELD_PAYLOAD, DIRECTORY_DATASET_TAG, INCOMPAT_ORPHAN_RECORDS,
-    INCOMPAT_OUTCOME_RECORDS, KNOWN_INCOMPATIBLE, MAX_IO_BYTES, MAX_PAYLOAD_PAGES, MAX_TEMPORARIES,
-    OBJECT_ID_BASE, ORPHAN_VALUE_BYTES, PAGE_REF_BYTES, PAGE_SIZE, RECORD_VERSION,
-    SECURITY_TOMBSTONE_TAG, SELECTOR_CRC_OFFSET, STATUS_OK, TEMPORARY_NAME,
-    UNMOUNTABLE_INCOMPATIBLE,
+    BTree, Begun, Committed, Completion, Coordinator, CoordinatorFaults, CoordinatorOptions,
+    DatasetClass, Disposition, Extent, Features, MountOptions, Mutation, NameCheck,
+    NamespaceFinding, ObjectError, ObjectFaults, ObjectInfo, ObjectKind, ObjectReader,
+    ObjectWriter, Orphan, OrphanKind, PageRef, PageStore, Rename, ResultObject, Scope, SessionId,
+    SlateError, TreeId, TreeIdentity, Volume, DEFAULT_HELD_PAYLOAD, DIRECTORY_DATASET_TAG,
+    INCOMPAT_ORPHAN_RECORDS, INCOMPAT_OUTCOME_RECORDS, KNOWN_INCOMPATIBLE, MAX_IO_BYTES,
+    MAX_PAYLOAD_PAGES, MAX_TEMPORARIES, OBJECT_ID_BASE, ORPHAN_VALUE_BYTES, PAGE_REF_BYTES,
+    PAGE_SIZE, RECORD_VERSION, SECURITY_TOMBSTONE_TAG, SELECTOR_CRC_OFFSET, STATUS_OK,
+    TEMPORARY_NAME, UNMOUNTABLE_INCOMPATIBLE,
 };
 use slatefs_testkit::{check_scrub, Disk};
 
@@ -2719,4 +2719,135 @@ fn r2_a_failure_that_never_clears_is_bounded_and_answers_every_request() {
         Disposition::Refused(ObjectError::Corrupt)
     );
     assert_eq!(coord.held_payload(), 0);
+}
+
+// ---------------------------------------------------------------------------------------
+// Housekeeping refused for space waits; it never fails the coordinator closed.
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn s1_a_cleanup_refused_for_space_waits_and_never_fails_closed() {
+    let (coord, temp) = coordinator_with_temporary(coordinator_device());
+    let (volume, _) = coord.into_parts();
+    let volume = Volume::mount(volume.into_device(), MountOptions::default()).unwrap();
+    let faults = CoordinatorFaults {
+        cleanup_refused_for_space: true,
+        ..CoordinatorFaults::default()
+    };
+    let mut coord =
+        Coordinator::start_boot_with_faults(volume, Nfc, CoordinatorOptions::default(), faults)
+            .unwrap();
+    assert!(coord.orphans_waiting());
+    for _ in 0..10 {
+        coord.run_once().unwrap();
+    }
+    assert_eq!(coord.cleanup_error(), None, "no room is not corruption");
+    assert!(!coord.is_poisoned());
+    assert!(coord.housekeeping_pending());
+    assert_eq!(coord.housekeeping_blocked(), Some(ObjectError::NoSpace));
+    // Requests still commit while it waits.
+    let client = SessionId::new(coord.boot_epoch(), 9);
+    coord.admit(client).unwrap();
+    let made = request(
+        &mut coord,
+        client,
+        1,
+        Mutation::Create {
+            scope: scope(),
+            folder: A,
+            name: b"still".to_vec(),
+            kind: ObjectKind::File,
+            expected_revision: None,
+        },
+    );
+    assert_eq!(status(&made), STATUS_OK);
+    // Room again: it goes on and finishes.
+    coord.inject_faults(CoordinatorFaults::default());
+    drain(&mut coord);
+    assert_eq!(coord.housekeeping_blocked(), None);
+    assert_eq!(orphan_count(&mut coord), 0);
+    assert_eq!(
+        coord.read(|r| r.open(&scope(), temp.id, temp.epoch)).err(),
+        Some(ObjectError::NotFound)
+    );
+}
+
+#[test]
+fn s2_on_a_full_volume_housekeeping_proceeds_or_waits_and_a_remove_still_commits() {
+    let disk = Disk::new(512, 512, 512);
+    let mut fs = Fs::on(formatted(
+        &disk,
+        INCOMPAT_OUTCOME_RECORDS | INCOMPAT_ORPHAN_RECORDS,
+    ));
+    // A file too large for one transaction, unlinked: a kind 1 orphan awaiting cleanup.
+    let big = fs.file("big");
+    fs.fill(&big, MAX_PAYLOAD_PAGES + 6, 1);
+    remove(&mut fs, "big").unwrap();
+    // Fill the rest with a file until a write is refused, then with empty files until a
+    // create is refused too.
+    let filler = fs.file("filler");
+    let chunk = vec![7u8; MAX_IO_BYTES];
+    let mut at = 0u64;
+    loop {
+        match fs.commit(|w| w.write_at(&scope(), filler.id, filler.epoch, at, &chunk, None)) {
+            Ok(_) => at += MAX_IO_BYTES as u64,
+            Err(ObjectError::NoSpace) => break,
+            Err(error) => panic!("filling: {error:?}"),
+        }
+    }
+    let mut created = 0;
+    let refused = loop {
+        let name = format!("c{created}");
+        match fs.commit(|w| w.create(&scope(), A, name.as_bytes(), ObjectKind::File, None)) {
+            Ok(_) => created += 1,
+            Err(error) => break error,
+        }
+        assert!(created < 5_000, "creates never refused");
+    };
+    assert_eq!(refused, ObjectError::NoSpace);
+    eprintln!(
+        "full volume: {} KiB written, {created} empty files created before NoSpace",
+        at / 1024
+    );
+    // The coordinator on the full volume: many idle calls, never failed closed.
+    let volume = Volume::mount(fs.volume.into_device(), MountOptions::default()).unwrap();
+    let mut coord = Coordinator::start_boot(volume, Nfc, CoordinatorOptions::default()).unwrap();
+    let (mut committed, mut blocked) = (0, 0);
+    for _ in 0..20 {
+        let before = coord.volume().generation();
+        coord.run_once().unwrap();
+        assert_eq!(coord.cleanup_error(), None);
+        assert!(!coord.is_poisoned());
+        if coord.volume().generation() > before {
+            committed += 1;
+        } else if coord.housekeeping_blocked().is_some() {
+            blocked += 1;
+        }
+    }
+    eprintln!("full volume: {committed} housekeeping commits, {blocked} calls blocked for space");
+    // A client remove still commits, and housekeeping then completes.
+    let client = SessionId::new(coord.boot_epoch(), 9);
+    coord.admit(client).unwrap();
+    let removed = request(
+        &mut coord,
+        client,
+        1,
+        Mutation::Remove {
+            scope: scope(),
+            folder: A,
+            name: b"filler".to_vec(),
+            expected_revision: None,
+        },
+    );
+    assert_eq!(status(&removed), STATUS_OK);
+    let mut calls = 0;
+    while coord.housekeeping_pending() {
+        coord.run_once().unwrap();
+        assert_eq!(coord.cleanup_error(), None);
+        calls += 1;
+        assert!(calls < 50, "housekeeping does not finish");
+    }
+    assert_eq!(orphan_count(&mut coord), 0);
+    let (mut volume, _) = coord.into_parts();
+    check_scrub(&mut volume).unwrap();
 }

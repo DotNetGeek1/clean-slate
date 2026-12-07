@@ -57,9 +57,11 @@
 //! waits and never fails or stalls the boot. Under a queue that never empties retirement
 //! would wait for ever, so the storage service (#550) must call an idle
 //! [`Coordinator::run_once`] (or [`Coordinator::run`] with nothing queued, one housekeeping
-//! commit each) whenever it has no request to submit, until
-//! [`Coordinator::housekeeping_pending`] is false; [`Coordinator::retiring`] says how much
-//! waits. Orphan cleanup (#545) runs the same way, after retirement. A removal commit that
+//! commit each) whenever it has no request to submit, while
+//! [`Coordinator::housekeeping_pending`] and not [`Coordinator::housekeeping_blocked`]; while
+//! blocked (refused for space or budget, #545) it tries again after a client request has
+//! committed or on a timer, never in a loop. [`Coordinator::retiring`] says how much waits.
+//! Orphan cleanup (#545) runs the same way, after retirement. A removal commit that
 //! poisons the writer is reported by [`Coordinator::is_poisoned`], never by turning
 //! completions already collected into an error. The boot epoch's own commit comes first, alone,
 //! so it is durable before any admission. Unfinished retirement is safe: the records waiting
@@ -637,8 +639,9 @@ pub struct CoordinatorOptions {
 
 /// The default hard cap on `Write` payload held by begun and queued operations: 1 MiB.
 pub const DEFAULT_HELD_PAYLOAD: usize = 1 << 20;
-/// Consecutive idle housekeeping steps that may commit nothing while work is pending before
-/// the coordinator fails closed (#545): a transient refusal is retried, a persistent one is
+/// Consecutive idle housekeeping steps that may fail (a device error before writing, or
+/// anything unclassified; never a refusal for space or budget, which only waits) before the
+/// coordinator fails closed (#545): a transient failure is retried, a persistent one is
 /// reported, never retried for ever.
 pub const HOUSEKEEPING_FAILURE_BOUND: u32 = 3;
 /// The highest per-session limit of live temporaries a coordinator accepts.
@@ -674,6 +677,9 @@ pub struct CoordinatorFaults {
     pub budget_refused_unless_first: Option<SessionId>,
     /// Retirement also removes the previous boot's records.
     pub retire_previous_boot: bool,
+    /// Every orphan cleanup batch is refused for space before writing, as the planner's
+    /// `NoSpace` refuses a batch on a full volume (#545).
+    pub cleanup_refused_for_space: bool,
 }
 
 #[cfg(not(feature = "test-hooks"))]
@@ -697,6 +703,9 @@ impl CoordinatorFaults {
     const fn retires_previous(self) -> bool {
         self.retire_previous_boot
     }
+    const fn cleanup_refused_for_space(self) -> bool {
+        self.cleanup_refused_for_space
+    }
 }
 
 #[cfg(not(feature = "test-hooks"))]
@@ -714,6 +723,9 @@ impl CoordinatorFaults {
         false
     }
     const fn retires_previous(self) -> bool {
+        false
+    }
+    const fn cleanup_refused_for_space(self) -> bool {
         false
     }
 }
@@ -777,8 +789,10 @@ enum Housework {
     /// It committed, found nothing to do, or stopped the coordinator (poisoned, failed closed):
     /// the state says why.
     Done,
-    /// Every size was refused before writing, with this error.
+    /// Every size was refused before writing, with this error (not space or budget).
     Failed(ObjectError),
+    /// Every size was refused for space or the transaction budget: wait.
+    Blocked(ObjectError),
     /// There was no such work.
     Idle,
 }
@@ -841,6 +855,8 @@ pub struct Coordinator<D, N> {
     stranded: Vec<Completion>,
     /// Consecutive idle housekeeping steps that committed nothing while work was pending.
     housekeeping_failures: u32,
+    /// Why housekeeping waits, while its last attempt was refused for space or budget.
+    housekeeping_blocked: Option<ObjectError>,
 }
 
 impl<D, N> fmt::Debug for Coordinator<D, N> {
@@ -1001,6 +1017,7 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
             cleanup_error: None,
             stranded: Vec::new(),
             housekeeping_failures: 0,
+            housekeeping_blocked: None,
         })
     }
 
@@ -1073,9 +1090,11 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
     /// orphan record that does not decode or disagrees with the namespace, a hidden object
     /// without its fence, an extent left below a cleanup cursor, a record or tree node that
     /// fails its checks, a page release the allocator refuses: all set it at once. A device
-    /// error or a budget refusal is retried, at most [`HOUSEKEEPING_FAILURE_BOUND`] idle calls
-    /// in a row without a commit, and then sets it too (a device error once writes started
-    /// poisons the writer instead). So housekeeping never stays pending unexplained.
+    /// error (or anything unclassified) before writing is retried, at most
+    /// [`HOUSEKEEPING_FAILURE_BOUND`] failing idle calls in a row, and then sets it too (a
+    /// device error once writes started poisons the writer instead). A refusal for space or
+    /// budget never sets it: housekeeping waits ([`Coordinator::housekeeping_blocked`]). So
+    /// housekeeping never stays pending unexplained.
     ///
     /// Once set: every operation queued or begun was answered `Refused(Corrupt)` (returned by
     /// the next `run` or `run_once`; nothing of them was written); every later mutation,
@@ -1092,6 +1111,12 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
     /// never above `max_held_payload`.
     pub const fn held_payload(&self) -> usize {
         self.held_payload
+    }
+
+    /// Why housekeeping is waiting: `Some(NoSpace)` or `Some(TooLarge)` while its last attempt
+    /// was refused for space or the transaction budget, before writing; `None` otherwise.
+    pub const fn housekeeping_blocked(&self) -> Option<ObjectError> {
+        self.housekeeping_blocked
     }
 
     /// Whether housekeeping (retirement or orphan cleanup) has work: the service runs it with
@@ -1451,8 +1476,10 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
     /// queue is drained (#545: housekeeping never delays a completion). Called with nothing
     /// queued, it runs at most one housekeeping commit (a removal or cleanup batch) instead;
     /// the storage service (#550) must keep calling [`Coordinator::run_once`] or `run` while
-    /// idle until [`Coordinator::housekeeping_pending`] is false, which retention needed
-    /// already. It returns an error only when it collected no completion; once it has some, a
+    /// idle, while [`Coordinator::housekeeping_pending`] and not
+    /// [`Coordinator::housekeeping_blocked`] (retention needed this already); while blocked,
+    /// after a client request has committed or on a timer, never in a loop. It returns an
+    /// error only when it collected no completion; once it has some, a
     /// later failure ends the run with what it collected, and shows in
     /// [`Coordinator::is_poisoned`].
     pub fn run(&mut self) -> Result<Vec<Completion>, ObjectError> {
@@ -1587,37 +1614,50 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
     }
 
     /// One idle housekeeping step: a retirement batch, or, when there is none to commit, an
-    /// orphan cleanup batch. A step that leaves housekeeping pending without committing
-    /// anything (every size refused, for any reason) counts as a failure; after
-    /// [`HOUSEKEEPING_FAILURE_BOUND`] consecutive ones the coordinator fails closed with the
-    /// last error ([`Coordinator::cleanup_error`]), so `housekeeping_pending` never stays true
-    /// for ever unexplained. A step that commits, or finds nothing to do, resets the count.
+    /// orphan cleanup batch. A step that commits, or finds nothing to do, clears the count and
+    /// the blocked reason. A refusal for space or the transaction budget before writing (even
+    /// at the smallest size) only waits, as #544's retention always did: it is reported by
+    /// [`Coordinator::housekeeping_blocked`] and never counts. Any other step that leaves
+    /// housekeeping pending without committing (a device error before writing, anything
+    /// unclassified) counts as a failure; after [`HOUSEKEEPING_FAILURE_BOUND`] in a row the
+    /// coordinator fails closed with the last error ([`Coordinator::cleanup_error`]). So
+    /// housekeeping never stays pending unless `housekeeping_blocked`, `cleanup_error` or
+    /// `is_poisoned` says why.
     fn housekeep(&mut self) {
         let mut failure = None;
+        let mut blocked = None;
         match self.retire_batch() {
             Housework::Done => {
                 self.housekeeping_failures = 0;
+                self.housekeeping_blocked = None;
                 return;
             }
             Housework::Failed(error) => failure = Some(error),
+            Housework::Blocked(error) => blocked = Some(error),
             Housework::Idle => {}
         }
         if self.orphans_waiting {
             match self.cleanup_batch() {
                 Housework::Done => {
                     self.housekeeping_failures = 0;
+                    self.housekeeping_blocked = None;
                     return;
                 }
                 Housework::Failed(error) => failure = Some(error),
+                Housework::Blocked(error) => blocked = Some(error),
                 Housework::Idle => {}
             }
         }
         if self.poisoned || self.cleanup_error.is_some() || !self.housekeeping_pending() {
+            self.housekeeping_blocked = None;
             return;
         }
-        self.housekeeping_failures += 1;
-        if self.housekeeping_failures >= HOUSEKEEPING_FAILURE_BOUND {
-            self.fail_closed(failure.unwrap_or(ObjectError::Corrupt));
+        self.housekeeping_blocked = blocked;
+        if let Some(error) = failure {
+            self.housekeeping_failures += 1;
+            if self.housekeeping_failures >= HOUSEKEEPING_FAILURE_BOUND {
+                self.fail_closed(error);
+            }
         }
     }
 
@@ -1644,6 +1684,9 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
                     return Housework::Done;
                 }
                 _ if size > 1 => size /= 4,
+                Attempt::Refused(error @ (ObjectError::NoSpace | ObjectError::TooLarge)) => {
+                    return Housework::Blocked(error)
+                }
                 Attempt::Refused(error) | Attempt::NotOpened(error) => {
                     return Housework::Failed(error)
                 }
@@ -1664,12 +1707,17 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         let boot_epoch = self.boot_epoch;
         let limit = self.options.max_temporaries;
         let mut last = ObjectError::Corrupt;
+        let refused_for_space = self.faults.cleanup_refused_for_space();
         for (orphans, pages) in [(ORPHAN_BATCH, MAX_PAYLOAD_PAGES), (4, 16), (1, 1)] {
             let names: &dyn NameCheck = &self.names;
             let mut batch = None;
             let mut failure = None;
             let mut inconsistent = false;
             let committed = self.volume.commit(|tx: &mut Transaction<'_, _>| {
+                if refused_for_space {
+                    return Err(SlateError::NoSpace);
+                }
+
                 let mut writer = match ObjectWriter::new(tx.parts(), names) {
                     Ok(writer) => writer,
                     Err(error) => {
@@ -1710,7 +1758,11 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
                 Err(error) => last = failure.unwrap_or_else(|| error.into()),
             }
         }
-        Housework::Failed(last)
+        // Refused for space or the budget even at one orphan and one page: wait.
+        match last {
+            ObjectError::NoSpace | ObjectError::TooLarge => Housework::Blocked(last),
+            _ => Housework::Failed(last),
+        }
     }
 
     /// Builds and commits one transaction: every member's mutations (those in `failed`
