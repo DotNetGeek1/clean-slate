@@ -2,13 +2,13 @@
 xtask = "run -p xtask --"
 
 # The soft-crypto cfgs keep the cipher crates on their software backends on the bare-metal
-# targets: `aes` for TLS in the m7-tls kernels and the network service (#650), `chacha20`
-# and `poly1305` for the SlateFS crypto (#536). Their SIMD backends crash LLVM in debug
-# builds there, and the kernel does not save its own XMM state. A RUSTFLAGS variable
+# targets: `aes` (#650) and `polyval` (GHASH inside AES-GCM, #658) for TLS in the m7-tls
+# kernels and the network service, `chacha20` and `poly1305` for the SlateFS crypto (#536).
+# Their SIMD backends crash LLVM in debug builds there, and the kernel does not save its own XMM state. A RUSTFLAGS variable
 # replaces these lists, so CI and xtask add the same cfgs to RUSTFLAGS; network/build.rs
 # and store/build.rs refuse a bare-metal build without them.
 [target.x86_64-unknown-uefi]
-rustflags = ["--cfg", "aes_force_soft", "--cfg", "chacha20_force_soft", "--cfg", "poly1305_force_soft"]
+rustflags = ["--cfg", "aes_force_soft", "--cfg", "chacha20_force_soft", "--cfg", "poly1305_force_soft", "--cfg", "polyval_force_soft"]
 
 [target.x86_64-unknown-none]
-rustflags = ["--cfg", "aes_force_soft", "--cfg", "chacha20_force_soft", "--cfg", "poly1305_force_soft"]
+rustflags = ["--cfg", "aes_force_soft", "--cfg", "chacha20_force_soft", "--cfg", "poly1305_force_soft", "--cfg", "polyval_force_soft"]
