@@ -400,12 +400,16 @@ temporarily unavailable`), `busy-read`'s `cat` of a `/home` file fails with `EIO
 error: I/O error`, musl's message), and `busy-script` runs a `/home` script that would exit 3: its
 read fails with `EIO`, and the shell exits 0 having run nothing, without retrying.
 
-Known limitation: a `/home` `write` reads its fd's offset again each time it runs, and keeps
-the bytes it already wrote. If a process sharing the open file description (a `fork` sibling)
-moves that offset while the writer waits, for a slot or for a request, the writer's later chunks
-land at the new offset plus the bytes written, not after its earlier chunks. A wait for a slot
-can last up to 2 s, which makes that window wider. Shared offsets are not otherwise ordered
-either (see "Known gaps" above).
+A `/home` `write` takes its base, the fd's offset, at its first attempt and keeps it with the
+bytes it already wrote while it waits, for a slot or for a request (#690). Each chunk goes to
+that base plus the bytes done, and the write sets the fd's offset to the base plus the bytes it
+wrote (its short count too), so one `write` is never split across two bases: if a process
+sharing the open file description (a `fork` sibling) moves the offset while the writer waits,
+the writer's chunks still follow each other, and the sibling's move is overwritten when the
+write completes, as if the write had run first. Shared offsets are not otherwise ordered (see
+"Known gaps" above). There is no `pwrite` (it is not in the syscall table), and `O_APPEND` is
+refused by `open`; `fcntl(F_SETFL)` records the flag but no write honours it, so a write's
+base is always the fd's offset, never the file's end.
 
 **Privacy ledger (#409).** `/home` is the home folder, which is ledgered, so the storage
 service records the Linux shell's file access there too (see
