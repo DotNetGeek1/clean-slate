@@ -71,6 +71,15 @@
 //! of the current or the previous boot. The tree holds at most two boots' bounds of records
 //! plus those still waiting.
 //!
+//! **Write payload (#545).** Everything the coordinator holds of `Write` payload, staged in
+//! begun operations and queued, is under one hard cap ([`CoordinatorOptions::max_held_payload`],
+//! reserved at [`Coordinator::stage`], refused with [`ObjectError::NoSpace`] past it and released
+//! on every exit), with at most 64 KiB per write and per operation. A requirement on the storage
+//! service (#550): it runs `begin`, `stage` and `commit` for one client request in one step (a
+//! v2 request arrives whole), so no client holds a begun operation across its own round-trips;
+//! an operation it begins and cannot finish it drops with [`Coordinator::abandon`], which
+//! releases the bytes and leaves the session usable with the same sequence still free.
+//!
 //! **The kernel contract (a requirement on the storage service, #550, which must meet and
 //! test it).** The engine sees a session only as the 16 bytes it is given and keeps no durable
 //! trace of a session beyond its outcome record, so it relies on the caller for three things:
@@ -614,18 +623,20 @@ pub struct CoordinatorOptions {
     pub max_group: usize,
     /// The most sessions counted at once, 1 to [`MAX_SESSIONS`].
     pub max_sessions: usize,
-    /// The most `Write` payload bytes held at once by operations begun or queued and not yet
-    /// answered (#545), at least [`MAX_IO_BYTES`]; a `stage` past it is refused with
-    /// [`ObjectError::NoSpace`]. Default [`DEFAULT_QUEUED_PAYLOAD`] (a proposal for the owner).
-    pub max_queued_payload: usize,
+    /// The hard cap on all `Write` payload the coordinator holds (#545): staged in begun
+    /// operations plus queued and not yet answered, at least [`MAX_IO_BYTES`]. Reserved at
+    /// `stage` (past it the stage is refused with [`ObjectError::NoSpace`] and holds nothing),
+    /// released on every exit; never exceeded. Default [`DEFAULT_HELD_PAYLOAD`] (a proposal for
+    /// the owner).
+    pub max_held_payload: usize,
     /// The most live temporaries one session may hold (#545), 1 to
     /// [`MAX_TEMPORARIES_LIMIT`]; counted from the durable records, so it holds across a
     /// same-boot `resume`. Default [`MAX_TEMPORARIES`].
     pub max_temporaries: usize,
 }
 
-/// The default bound on `Write` payload held by pending and queued operations: 1 MiB.
-pub const DEFAULT_QUEUED_PAYLOAD: usize = 1 << 20;
+/// The default hard cap on `Write` payload held by begun and queued operations: 1 MiB.
+pub const DEFAULT_HELD_PAYLOAD: usize = 1 << 20;
 /// The highest per-session limit of live temporaries a coordinator accepts.
 pub const MAX_TEMPORARIES_LIMIT: usize = 64;
 
@@ -634,7 +645,7 @@ impl Default for CoordinatorOptions {
         Self {
             max_group: MAX_GROUP_OPERATIONS,
             max_sessions: MAX_SESSIONS,
-            max_queued_payload: DEFAULT_QUEUED_PAYLOAD,
+            max_held_payload: DEFAULT_HELD_PAYLOAD,
             max_temporaries: MAX_TEMPORARIES,
         }
     }
@@ -804,8 +815,9 @@ pub struct Coordinator<D, N> {
     /// eligible orphan, and whenever a commit wrote a kind 1 record (a large unlink or an
     /// abandonment); cleared when a cleanup batch finds nothing left.
     orphans_waiting: bool,
-    /// `Write` payload bytes held by operations begun or queued and not yet answered.
-    queued_payload: usize,
+    /// `Write` payload bytes held: staged in begun operations plus queued and not yet answered.
+    held_payload: usize,
+
     /// Set when cleanup or a session end found the orphan state inconsistent (#545): the
     /// coordinator then fails closed for mutations.
     cleanup_error: Option<ObjectError>,
@@ -968,7 +980,7 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
             poisoned: false,
             faults,
             orphans_waiting,
-            queued_payload: 0,
+            held_payload: 0,
             cleanup_error: None,
             stranded: Vec::new(),
         })
@@ -1055,9 +1067,10 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         self.cleanup_error
     }
 
-    /// `Write` payload bytes held by operations begun or queued and not yet answered.
-    pub const fn queued_payload(&self) -> usize {
-        self.queued_payload
+    /// `Write` payload bytes held: staged in begun operations plus queued and not yet answered;
+    /// never above `max_held_payload`.
+    pub const fn held_payload(&self) -> usize {
+        self.held_payload
     }
 
     /// Whether housekeeping (retirement or orphan cleanup) has work: the service runs it with
@@ -1206,7 +1219,7 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         }
         let begun: Vec<Pending> = core::mem::take(&mut self.building).into_values().collect();
         for member in &begun {
-            self.clear_outstanding(&member.session);
+            self.finish(member);
             self.stranded.push(completion(
                 member,
                 Disposition::Refused(ObjectError::Corrupt),
@@ -1273,11 +1286,15 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
             return Err(ObjectError::TooLarge);
         }
         // Payload is bounded where it is accepted (#545): a write and the whole operation at
-        // most 64 KiB (section 7). With one outstanding operation per session that bounds what
-        // a session holds staged; the coordinator-wide bound is reserved at `commit`.
+        // most 64 KiB (section 7), and everything the coordinator holds, staged or queued, at
+        // most `max_held_payload`, reserved here.
         let bytes = mutation.payload();
         if bytes > MAX_IO_BYTES || pending.payload() + bytes > MAX_IO_BYTES {
             return Err(ObjectError::TooLarge);
+        }
+        match self.held_payload.checked_add(bytes) {
+            Some(held) if held <= self.options.max_held_payload => self.held_payload = held,
+            _ => return Err(ObjectError::NoSpace),
         }
         pending.mutations.push(mutation);
         Ok(())
@@ -1286,8 +1303,7 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
     /// The engine API's `commit(operation_id)`: validates the operation and queues it for the
     /// next group commit. Its completion comes from [`Coordinator::run_once`] once its
     /// generation is durable. An operation refused here (no mutations, a name of the wrong
-    /// length, or write payload past `max_queued_payload` with what is queued already,
-    /// [`ObjectError::NoSpace`]) is dropped, its sequence unused.
+    /// length) is dropped, its sequence unused and its payload released.
     pub fn commit(&mut self, operation: OperationId) -> Result<(), ObjectError> {
         self.check_live()?;
         let pending = self
@@ -1300,39 +1316,35 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
             pending.mutations.iter().try_for_each(Mutation::check)
         };
         if let Err(error) = valid {
-            self.clear_outstanding(&pending.session);
+            self.finish(&pending);
             return Err(error);
-        }
-        let bytes = pending.payload();
-        match self.queued_payload.checked_add(bytes) {
-            Some(held) if held <= self.options.max_queued_payload => self.queued_payload = held,
-            _ => {
-                self.clear_outstanding(&pending.session);
-                return Err(ObjectError::NoSpace);
-            }
         }
         self.queue.push_back(pending);
         Ok(())
     }
 
-    /// Drops a begun operation that was not committed; its sequence stays unused.
+    /// Drops a begun operation that was not committed: its staged payload is released, the
+    /// session stays admitted with no request outstanding, and the same sequence can be
+    /// begun again. The storage service's way to drop an operation without ending the session
+    /// (#545; it also works on a fail-closed coordinator).
     pub fn abandon(&mut self, operation: OperationId) -> Result<(), ObjectError> {
         let pending = self
             .building
             .remove(&operation)
             .ok_or(ObjectError::InvalidName)?;
-        self.clear_outstanding(&pending.session);
+        self.finish(&pending);
         Ok(())
     }
 
-    /// A queued operation leaves the coordinator (answered durably, refused or unknown): its
-    /// session may begin another, and the payload `commit` reserved for it is released. The
-    /// accounting is exact: a release of more than is held is a bug, caught in debug builds.
+    /// An operation leaves the coordinator (answered durably, refused, unknown, dropped at
+    /// `commit` or abandoned): its session may begin another, and the payload `stage` reserved
+    /// for it is released. The accounting is exact: a release of more than is held is a bug,
+    /// caught in debug builds.
     fn finish(&mut self, member: &Pending) {
         self.clear_outstanding(&member.session);
-        let held = self.queued_payload.checked_sub(member.payload());
+        let held = self.held_payload.checked_sub(member.payload());
         debug_assert!(held.is_some(), "payload released twice");
-        self.queued_payload = held.unwrap_or(0);
+        self.held_payload = held.unwrap_or(0);
     }
 
     fn clear_outstanding(&mut self, session: &SessionId) {
@@ -1793,7 +1805,7 @@ fn check_writer<D: BlockDevice>(
 ) -> Result<(), ObjectError> {
     if !(1..=MAX_GROUP_OPERATIONS).contains(&options.max_group)
         || !(1..=MAX_SESSIONS).contains(&options.max_sessions)
-        || options.max_queued_payload < MAX_IO_BYTES
+        || options.max_held_payload < MAX_IO_BYTES
         || !(1..=MAX_TEMPORARIES_LIMIT).contains(&options.max_temporaries)
     {
         return Err(ObjectError::InvalidName);

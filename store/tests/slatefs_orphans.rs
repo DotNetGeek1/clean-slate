@@ -24,10 +24,11 @@ use clean_slate_store::slatefs::{
     Disposition, Extent, Features, MountOptions, Mutation, NameCheck, NamespaceFinding,
     ObjectError, ObjectFaults, ObjectInfo, ObjectKind, ObjectReader, ObjectWriter, Orphan,
     OrphanKind, PageRef, PageStore, Rename, ResultObject, Scope, SessionId, SlateError, TreeId,
-    TreeIdentity, Volume, DIRECTORY_DATASET_TAG, INCOMPAT_ORPHAN_RECORDS, INCOMPAT_OUTCOME_RECORDS,
-    KNOWN_INCOMPATIBLE, MAX_IO_BYTES, MAX_PAYLOAD_PAGES, MAX_TEMPORARIES, OBJECT_ID_BASE,
-    ORPHAN_VALUE_BYTES, PAGE_REF_BYTES, PAGE_SIZE, RECORD_VERSION, SECURITY_TOMBSTONE_TAG,
-    SELECTOR_CRC_OFFSET, STATUS_OK, TEMPORARY_NAME, UNMOUNTABLE_INCOMPATIBLE,
+    TreeIdentity, Volume, DEFAULT_HELD_PAYLOAD, DIRECTORY_DATASET_TAG, INCOMPAT_ORPHAN_RECORDS,
+    INCOMPAT_OUTCOME_RECORDS, KNOWN_INCOMPATIBLE, MAX_IO_BYTES, MAX_PAYLOAD_PAGES, MAX_TEMPORARIES,
+    OBJECT_ID_BASE, ORPHAN_VALUE_BYTES, PAGE_REF_BYTES, PAGE_SIZE, RECORD_VERSION,
+    SECURITY_TOMBSTONE_TAG, SELECTOR_CRC_OFFSET, STATUS_OK, TEMPORARY_NAME,
+    UNMOUNTABLE_INCOMPATIBLE,
 };
 use slatefs_testkit::{check_scrub, Disk};
 
@@ -1626,16 +1627,9 @@ fn a_small_removal_schedules_no_cleanup() {
 }
 
 #[test]
-fn write_payload_is_bounded_per_operation_at_stage_and_overall_at_commit() {
-    let options = CoordinatorOptions {
-        max_queued_payload: MAX_IO_BYTES,
-        ..CoordinatorOptions::default()
-    };
-    let (mut coord, temp) = coordinator_with_temporary_options(coordinator_device(), options);
+fn held_payload_has_one_hard_cap_at_stage_and_comes_back_on_every_exit() {
+    let (mut coord, temp) = coordinator_with_temporary(coordinator_device());
     let epoch = coord.boot_epoch();
-    let writer = SessionId::new(epoch, 2);
-    let other = SessionId::new(epoch, 3);
-    coord.admit(other).unwrap();
     let write = |len: usize| Mutation::Write {
         scope: scope(),
         file: temp.id,
@@ -1651,9 +1645,8 @@ fn write_payload_is_bounded_per_operation_at_stage_and_overall_at_commit() {
         Begun::Operation(operation) => operation,
         other => panic!("{other:?}"),
     };
-    // One write past 64 KiB, and an operation's writes past 64 KiB together: TooLarge at
-    // stage. Staged bytes are not reserved: a session that never commits holds nothing of
-    // the coordinator's bound (and at most 64 KiB of its own).
+    // Per write and per operation: 64 KiB, TooLarge, nothing held.
+    let writer = SessionId::new(epoch, 2);
     let op = begin(&mut coord, writer, 3);
     assert_eq!(
         coord.stage(op, write(MAX_IO_BYTES + 1)),
@@ -1664,24 +1657,43 @@ fn write_payload_is_bounded_per_operation_at_stage_and_overall_at_commit() {
         coord.stage(op, write(40 * 1024)),
         Err(ObjectError::TooLarge)
     );
-    assert_eq!(coord.queued_payload(), 0);
-    // The coordinator-wide bound is reserved at commit: the second operation past it is
-    // NoSpace there, dropped with its sequence unused.
-    let op2 = begin(&mut coord, other, 1);
-    coord.stage(op2, write(30 * 1024)).unwrap();
-    coord.commit(op).unwrap();
-    assert_eq!(coord.queued_payload(), 40 * 1024);
-    assert_eq!(coord.commit(op2), Err(ObjectError::NoSpace));
-    assert_eq!(coord.queued_payload(), 40 * 1024);
-    // Dropped or refused before commit: nothing was reserved, nothing released.
-    let op2 = begin(&mut coord, other, 1);
-    coord.stage(op2, write(8)).unwrap();
-    coord.abandon(op2).unwrap();
-    let op2 = begin(&mut coord, other, 1);
-    coord.stage(op2, write(8)).unwrap();
+    assert_eq!(coord.held_payload(), 40 * 1024);
+    coord.abandon(op).unwrap();
+    assert_eq!(coord.held_payload(), 0);
+    // The cap (default 1 MiB) holds at `stage` across sessions that begin and never commit:
+    // the 17th 64 KiB stage is NoSpace and holds nothing.
+    let mut begun = Vec::new();
+    for n in 0..17u64 {
+        let session = SessionId::new(epoch, 100 + n);
+        coord.admit(session).unwrap();
+        let op = begin(&mut coord, session, 1);
+        let staged = coord.stage(op, write(MAX_IO_BYTES));
+        if n < 16 {
+            staged.unwrap();
+        } else {
+            assert_eq!(staged, Err(ObjectError::NoSpace));
+        }
+        begun.push((session, op));
+    }
+    assert_eq!(coord.held_payload(), DEFAULT_HELD_PAYLOAD);
+    // A session holding staged bytes cannot end until its operation is dropped.
+    let (first, first_op) = begun[0];
+    assert_eq!(coord.end_session(first), Err(ObjectError::InvalidName));
+    // `abandon` releases the bytes, leaves the session usable, and its sequence free.
+    coord.abandon(first_op).unwrap();
+    assert_eq!(coord.held_payload(), DEFAULT_HELD_PAYLOAD - MAX_IO_BYTES);
+    let (refused, refused_op) = begun[16];
+    coord.stage(refused_op, write(MAX_IO_BYTES)).unwrap();
+    assert_eq!(coord.held_payload(), DEFAULT_HELD_PAYLOAD);
+    let again = begin(&mut coord, first, 1);
+    assert_eq!(coord.stage(again, write(1)), Err(ObjectError::NoSpace));
+    coord.abandon(again).unwrap();
+    coord.end_session(first).unwrap();
+    // Refused at commit (a bad name): released.
+    let (session, op) = begun[1];
     coord
         .stage(
-            op2,
+            op,
             Mutation::Create {
                 scope: scope(),
                 folder: A,
@@ -1691,17 +1703,29 @@ fn write_payload_is_bounded_per_operation_at_stage_and_overall_at_commit() {
             },
         )
         .unwrap();
-    assert_eq!(coord.commit(op2), Err(ObjectError::InvalidName));
-    assert_eq!(coord.queued_payload(), 40 * 1024);
-    // Answered: released.
+    assert_eq!(coord.commit(op), Err(ObjectError::InvalidName));
+    assert_eq!(coord.held_payload(), DEFAULT_HELD_PAYLOAD - MAX_IO_BYTES);
+    let _ = session;
+    // Answered (the engine refuses another session's write to the temporary: recorded
+    // NotFound): released.
+    coord.commit(refused_op).unwrap();
     let done = coord.run().unwrap();
-    assert_eq!(status(&done[0]), STATUS_OK);
-    assert_eq!(coord.queued_payload(), 0);
-    // A duplicate stages nothing; a write the engine refuses is answered and released too.
-    assert!(matches!(coord.begin(writer, 3), Ok(Begun::Duplicate(_))));
-    let refused = request(&mut coord, other, 1, write(10));
-    assert_eq!(status(&refused), ObjectError::NotFound.status());
-    assert_eq!(coord.queued_payload(), 0);
+    assert_eq!(status(&done[0]), ObjectError::NotFound.status());
+    assert_eq!(
+        coord.held_payload(),
+        DEFAULT_HELD_PAYLOAD - 2 * MAX_IO_BYTES
+    );
+    // A duplicate stages nothing.
+    assert!(matches!(coord.begin(refused, 1), Ok(Begun::Duplicate(_))));
+    // Everything else dropped: back to zero.
+    for (_, op) in &begun[2..16] {
+        coord.abandon(*op).unwrap();
+    }
+    assert_eq!(coord.held_payload(), 0);
+    // The writer's own write, committed and answered durably: released.
+    let wrote = request(&mut coord, writer, 3, write(MAX_IO_BYTES));
+    assert_eq!(status(&wrote), STATUS_OK);
+    assert_eq!(coord.held_payload(), 0);
 }
 
 #[test]
@@ -2319,7 +2343,7 @@ fn n2_when_the_coordinator_fails_closed_every_queued_and_begun_request_is_answer
             Disposition::Refused(ObjectError::Corrupt)
         );
     }
-    assert_eq!(coord.queued_payload(), 0);
+    assert_eq!(coord.held_payload(), 0);
     assert_eq!(coord.run_once(), Err(ObjectError::Corrupt));
 }
 
