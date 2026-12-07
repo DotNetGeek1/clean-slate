@@ -148,7 +148,7 @@ use super::planner::PlannerFault;
 use super::planner::{AllocatorState, PlanSummary, SpaceTransaction, StagedStore};
 use super::scrub::{decode_directory_record, scrub, ScrubReport, VolumeRoots, RECORD_VERSION};
 use super::selector::Selector;
-use super::tree::{BTree, TreeIdentity};
+use super::tree::{BTree, PageAllocator, TreeIdentity};
 use super::{Corruption, GeometryError, SlateError};
 
 /// Security-tree record tag of the volume record.
@@ -222,6 +222,15 @@ impl VolumeRecord {
         out[45..49].copy_from_slice(&self.key_epoch.to_le_bytes());
         out[49..53].copy_from_slice(&self.unicode_version.to_le_bytes());
         out
+    }
+
+    /// Whether `self` holds a lower object-epoch, extent-ID or grant-ID high-water, or a
+    /// lower boot epoch, than `earlier`.
+    pub const fn rewinds(&self, earlier: &VolumeRecord) -> bool {
+        self.object_epoch_high_water < earlier.object_epoch_high_water
+            || self.extent_id_high_water < earlier.extent_id_high_water
+            || self.grant_id_high_water < earlier.grant_id_high_water
+            || self.boot_epoch < earlier.boot_epoch
     }
 
     /// Decodes a volume record value: exactly [`VOLUME_RECORD_BYTES`], schema version 1.
@@ -982,6 +991,7 @@ impl<D: BlockDevice> Volume<D> {
             security: BTree::open(security_identity()?, base.security_root)?,
             generation,
             record: self.record,
+            failed: false,
         };
         build(&mut transaction)?;
         let Transaction {
@@ -989,8 +999,13 @@ impl<D: BlockDevice> Volume<D> {
             space,
             directory,
             security,
+            failed,
             ..
         } = transaction;
+        // An operation failed after it started writing (#542): the transaction is half applied.
+        if failed {
+            return Err(SlateError::TransactionFailed);
+        }
         if directory.identity() != directory_identity()?
             || security.identity() != security_identity()?
         {
@@ -1014,6 +1029,10 @@ impl<D: BlockDevice> Volume<D> {
                 VolumeRecord::decode(&value)
                     .map_err(|_| SlateError::InvalidEncoding(Corruption::BadRecord))
             })?;
+        // No high-water goes down, however the record was written (#542).
+        if record.rewinds(&self.record) {
+            return Err(SlateError::HighWaterRewound);
+        }
         let plan = space.plan(store)?;
         // Each root the selector will name must be reachable in N + 1: a changed root is a
         // page this transaction wrote and kept, and no root is a page it retired (a builder
@@ -1454,6 +1473,8 @@ pub struct Transaction<'a, S> {
     security: BTree,
     generation: u64,
     record: VolumeRecord,
+    /// Set when an operation failed after it started writing; the commit then refuses.
+    failed: bool,
 }
 
 /// Everything a transaction's tree operations need at once.
@@ -1466,6 +1487,13 @@ pub struct TransactionParts<'t, 'a, S> {
     pub security: &'t mut BTree,
     /// N + 1: the birth generation of every node this transaction writes.
     pub generation: u64,
+    /// The volume record as S(N + 1) holds it. Write it only through
+    /// [`Transaction::set_volume_record`] or the object layer, which keep the tree and this
+    /// copy in step.
+    pub record: &'t mut VolumeRecord,
+    /// Set it when an operation failed after it started writing, and never clear it: the
+    /// commit then refuses ([`SlateError::TransactionFailed`]).
+    pub failed: &'t mut bool,
 }
 
 impl<'a, S: PageStore> Transaction<'a, S> {
@@ -1490,6 +1518,8 @@ impl<'a, S: PageStore> Transaction<'a, S> {
             directory: &mut self.directory,
             security: &mut self.security,
             generation: self.generation,
+            record: &mut self.record,
+            failed: &mut self.failed,
         }
     }
 
@@ -1500,14 +1530,33 @@ impl<'a, S: PageStore> Transaction<'a, S> {
 
     /// Replaces the volume record in S(N + 1).
     pub fn set_volume_record(&mut self, record: VolumeRecord) -> Result<(), SlateError> {
-        self.security.insert(
-            &mut self.store,
-            &mut self.space,
-            self.generation,
-            &VOLUME_RECORD_KEY,
-            &record.encode(),
-        )?;
-        self.record = record;
-        Ok(())
+        let parts = self.parts();
+        write_volume_record(
+            parts.store,
+            parts.space,
+            parts.security,
+            parts.generation,
+            parts.record,
+            record,
+        )
     }
+}
+
+/// Writes `next` as the volume record of S(N + 1) and as the transaction's copy `current`.
+/// Refused ([`SlateError::HighWaterRewound`]) if it would lower a high-water or the boot
+/// epoch below `current`: within a transaction or across one, they only rise (#542).
+pub(super) fn write_volume_record(
+    store: &mut dyn PageStore,
+    space: &mut dyn PageAllocator,
+    security: &mut BTree,
+    generation: u64,
+    current: &mut VolumeRecord,
+    next: VolumeRecord,
+) -> Result<(), SlateError> {
+    if next.rewinds(current) {
+        return Err(SlateError::HighWaterRewound);
+    }
+    security.insert(store, space, generation, &VOLUME_RECORD_KEY, &next.encode())?;
+    *current = next;
+    Ok(())
 }

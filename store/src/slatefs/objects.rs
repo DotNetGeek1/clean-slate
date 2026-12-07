@@ -65,8 +65,8 @@ use super::scrub::{
 };
 use super::tree::{BTree, PageAllocator, TreeIdentity};
 use super::volume::{
-    Committed, Transaction, TransactionParts, Volume, VolumeRecord, VOLUME_RECORD_KEY,
-    VOLUME_RECORD_TAG,
+    write_volume_record, Committed, Transaction, TransactionParts, Volume, VolumeRecord,
+    VOLUME_RECORD_KEY, VOLUME_RECORD_TAG,
 };
 use super::{Corruption, SlateError};
 
@@ -84,6 +84,13 @@ pub const MAX_NAME_BYTES: usize = 255;
 pub const MAX_FOLDER_DEPTH: usize = 64;
 /// The most entries one list call returns.
 pub const MAX_LIST_ENTRIES: usize = 64;
+/// The most child entries the depth walk of one move that deepens a folder may visit (owner
+/// decision, #542): a full list page at each of the [`MAX_FOLDER_DEPTH`] levels a subtree can
+/// have, 4,096. Each visited entry costs one child-range probe, so one request can force at
+/// most that many probes, the reads of 64 full list calls, and no more however large the
+/// subtree; a bigger subtree is refused with [`ObjectError::TooLarge`] and is moved in
+/// parts.
+pub const MAX_DEPTH_WALK_ENTRIES: usize = MAX_LIST_ENTRIES * MAX_FOLDER_DEPTH;
 /// Security-tree tag of a dataset's class record.
 pub const SECURITY_CLASS_TAG: u8 = 0x02;
 /// Security-tree tag of an object tombstone.
@@ -284,12 +291,14 @@ pub struct DatasetInfo {
     pub owner: u64,
 }
 
-/// The part of a dataset a caller may reach: everything below `anchor` (the folder its
-/// capability names), or the whole dataset when `anchor` is `None`.
+/// The part of a dataset a caller may reach: everything below `anchor` (the incarnation, ID
+/// and epoch, of the folder its capability names), or the whole dataset when `anchor` is
+/// `None`. The anchor must be live and unfenced, and so must every folder above it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Scope {
     pub dataset: u64,
-    pub anchor: Option<u64>,
+    /// The anchor folder's (ID, epoch).
+    pub anchor: Option<(u64, u64)>,
 }
 
 impl Scope {
@@ -301,11 +310,11 @@ impl Scope {
         }
     }
 
-    /// `folder` and everything below it, in `dataset`.
-    pub const fn folder(dataset: u64, folder: u64) -> Self {
+    /// The incarnation `(folder, epoch)` and everything below it, in `dataset`.
+    pub const fn folder(dataset: u64, folder: u64, epoch: u64) -> Self {
         Self {
             dataset,
-            anchor: Some(folder),
+            anchor: Some((folder, epoch)),
         }
     }
 }
@@ -358,6 +367,9 @@ pub struct ObjectFaults {
     pub skip_scope_check: bool,
     /// Expected revisions are compared with the volume generation read, not the folder's.
     pub bind_volume_generation: bool,
+    /// Remove fails with `NoSpace` right after writing its tombstone (a mid-operation engine
+    /// error, for the half-applied-transaction tests).
+    pub fail_after_fence: bool,
 }
 
 #[cfg(feature = "test-hooks")]
@@ -382,6 +394,9 @@ impl ObjectFaults {
     }
     const fn volume_bound(self) -> bool {
         self.bind_volume_generation
+    }
+    const fn fails_after_fence(self) -> bool {
+        self.fail_after_fence
     }
 }
 
@@ -411,6 +426,9 @@ impl ObjectFaults {
         false
     }
     const fn volume_bound(self) -> bool {
+        false
+    }
+    const fn fails_after_fence(self) -> bool {
         false
     }
 }
@@ -498,9 +516,16 @@ fn encode_object(info: &ObjectInfo) -> Result<Vec<u8>, ObjectError> {
     Ok(value)
 }
 
-/// Decodes the object record `id` of `dataset`. A version other than 1 or an unknown kind is
-/// incompatible; anything else out of shape is corrupt.
-fn decode_object(dataset: u64, id: u64, value: &[u8]) -> Result<ObjectInfo, ObjectError> {
+/// Decodes the object record `id` of `dataset`, read in a state no newer than generation
+/// `newest`. A version other than 1 or an unknown kind is incompatible; anything else out of
+/// shape (a stored name breaking the engine's own name rules, a revision after `newest`) is
+/// corrupt.
+fn decode_object(
+    dataset: u64,
+    id: u64,
+    value: &[u8],
+    newest: u64,
+) -> Result<ObjectInfo, ObjectError> {
     if value.first() != Some(&RECORD_VERSION) {
         return Err(if value.is_empty() {
             ObjectError::Corrupt
@@ -526,6 +551,8 @@ fn decode_object(dataset: u64, id: u64, value: &[u8]) -> Result<ObjectInfo, Obje
         || (parent == 0 && kind != ObjectKind::Folder)
         || (kind == ObjectKind::Folder && length != 0)
         || parent == id
+        || revision > newest
+        || (!name.is_empty() && !structurally_valid(name))
     {
         return Err(ObjectError::Corrupt);
     }
@@ -603,32 +630,40 @@ fn encode_tombstone(generation: u64, parent: u64, flags: u8) -> [u8; TOMBSTONE_V
     value
 }
 
-/// A tombstone's flags: exactly an ordinary deletion or a purge fence.
-fn decode_tombstone(value: &[u8]) -> Result<u8, ObjectError> {
+/// A tombstone's flags (exactly an ordinary deletion or a purge fence) and last parent ID.
+fn decode_tombstone(value: &[u8]) -> Result<(u8, u64), ObjectError> {
     match value.first() {
         Some(&RECORD_VERSION) if value.len() == TOMBSTONE_VALUE_BYTES => {}
         Some(&RECORD_VERSION) | None => return Err(ObjectError::Corrupt),
         Some(_) => return Err(ObjectError::Unsupported),
     }
     match read_u8(value, 17)? {
-        flags @ (TOMBSTONE_DELETED | TOMBSTONE_PURGE_FENCE) => Ok(flags),
+        flags @ (TOMBSTONE_DELETED | TOMBSTONE_PURGE_FENCE) => Ok((flags, read_u64(value, 9)?)),
         _ => Err(ObjectError::Unsupported),
     }
 }
 
 /// The name rule of section 1: the engine's own checks, then the caller's NFC check.
 fn check_name(names: &dyn NameCheck, faults: ObjectFaults, name: &[u8]) -> Result<(), ObjectError> {
-    if name.is_empty() || name.len() > MAX_NAME_BYTES {
+    if !structurally_valid(name) {
         return Err(ObjectError::InvalidName);
     }
     let text = core::str::from_utf8(name).map_err(|_| ObjectError::InvalidName)?;
-    if text == "." || text == ".." || name.iter().any(|byte| *byte == 0 || *byte == b'/') {
-        return Err(ObjectError::InvalidName);
-    }
     if !faults.names_unchecked() && !names.is_nfc(text) {
         return Err(ObjectError::InvalidName);
     }
     Ok(())
+}
+
+/// The part of the name rule that needs no Unicode data: 1 to 255 bytes of UTF-8, not `.`
+/// or `..`, no NUL or `/`.
+fn structurally_valid(name: &[u8]) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_NAME_BYTES
+        && core::str::from_utf8(name).is_ok()
+        && name != b"."
+        && name != b".."
+        && !name.iter().any(|byte| *byte == 0 || *byte == b'/')
 }
 
 fn data_identity(dataset: u64) -> Result<TreeIdentity, ObjectError> {
@@ -649,6 +684,10 @@ fn read_volume_record(
 // Reading.
 // ---------------------------------------------------------------------------------------
 
+/// What a walk up from an object found: its dataset, the data tree, the object and the
+/// incarnations (ID, epoch) from it up to the root.
+type Reached = (DatasetInfo, BTree, ObjectInfo, Vec<(u64, u64)>);
+
 /// Read access to the namespace of one generation (or, from [`ObjectWriter::reader`], of
 /// the transaction being built).
 pub struct ObjectReader<'r> {
@@ -656,6 +695,9 @@ pub struct ObjectReader<'r> {
     directory: BTree,
     security: BTree,
     generation: u64,
+    /// The newest revision a record may carry: the generation read, or the one a
+    /// transaction forms.
+    newest: u64,
     names: &'r dyn NameCheck,
     faults: ObjectFaults,
 }
@@ -685,6 +727,7 @@ impl<'r> ObjectReader<'r> {
             directory,
             security,
             generation,
+            newest: generation,
             names,
             faults: no_faults(),
         })
@@ -712,8 +755,10 @@ impl<'r> ObjectReader<'r> {
             .directory
             .get(self.store, &directory_key(dataset))?
             .ok_or(ObjectError::NotFound)?;
-        if value.first() != Some(&RECORD_VERSION) {
-            return Err(ObjectError::Unsupported);
+        match value.first() {
+            Some(&RECORD_VERSION) => {}
+            Some(_) => return Err(ObjectError::Unsupported),
+            None => return Err(ObjectError::Corrupt),
         }
         let (_, data_root) = decode_directory_record(&directory_key(dataset), &value)?;
         let root_object = read_u64(&value, 1 + PAGE_REF_BYTES)?;
@@ -741,41 +786,44 @@ impl<'r> ObjectReader<'r> {
     fn record(&mut self, data: &BTree, id: u64) -> Result<Option<ObjectInfo>, ObjectError> {
         let dataset = data.identity().owner();
         match data.get(self.store, &object_key(id))? {
-            Some(value) => Ok(Some(decode_object(dataset, id, &value)?)),
+            Some(value) => Ok(Some(decode_object(dataset, id, &value, self.newest)?)),
             None => Ok(None),
         }
     }
 
-    /// Whether `(id, epoch)` of `dataset` is fenced by a tombstone.
-    fn fenced(&mut self, dataset: u64, id: u64, epoch: u64) -> Result<bool, ObjectError> {
+    /// The tombstone of `(id, epoch)` of `dataset`, if there is one: its last parent ID.
+    fn fence(&mut self, dataset: u64, id: u64, epoch: u64) -> Result<Option<u64>, ObjectError> {
         match self
             .security
             .get(self.store, &tombstone_key(dataset, id, epoch))?
         {
-            Some(value) => decode_tombstone(&value).map(|_| true),
-            None => Ok(false),
+            Some(value) => decode_tombstone(&value).map(|(_, parent)| Some(parent)),
+
+            None => Ok(None),
         }
     }
 
     /// The record of `id`, refused as [`ObjectError::Stale`] if its incarnation is fenced.
+    /// Only for objects already known to lie inside the caller's scope (a child entry of a
+    /// reached folder).
     fn live(&mut self, data: &BTree, id: u64) -> Result<Option<ObjectInfo>, ObjectError> {
         match self.record(data, id)? {
-            Some(info) if self.fenced(info.dataset, info.id, info.epoch)? => {
+            Some(info) if self.fence(info.dataset, info.id, info.epoch)?.is_some() => {
                 Err(ObjectError::Stale)
             }
             found => Ok(found),
         }
     }
 
-    /// The IDs from `id` up to the dataset's root folder, `id` first: at most
-    /// [`MAX_FOLDER_DEPTH`] steps, through indexed lookups.
+    /// The incarnations (ID, epoch) from `start` up to the dataset's root folder, `start`
+    /// first: at most [`MAX_FOLDER_DEPTH`] steps, through indexed lookups.
     fn ancestry(
         &mut self,
         dataset: &DatasetInfo,
         data: &BTree,
         start: &ObjectInfo,
-    ) -> Result<Vec<u64>, ObjectError> {
-        let mut chain = vec![start.id];
+    ) -> Result<Vec<(u64, u64)>, ObjectError> {
+        let mut chain = vec![(start.id, start.epoch)];
         let mut parent = start.parent;
         while parent != 0 {
             if chain.len() > MAX_FOLDER_DEPTH {
@@ -785,35 +833,41 @@ impl<'r> ObjectReader<'r> {
             if up.kind != ObjectKind::Folder {
                 return Err(ObjectError::Corrupt);
             }
-            chain.push(up.id);
+            chain.push((up.id, up.epoch));
             parent = up.parent;
         }
-        if chain.last() != Some(&dataset.root_object) {
+        if chain.last().map(|(id, _)| *id) != Some(dataset.root_object) {
             return Err(ObjectError::Corrupt);
         }
         Ok(chain)
     }
 
-    fn check_scope(&self, scope: &Scope, chain: &[u64]) -> Result<(), ObjectError> {
-        match scope.anchor {
-            Some(anchor) if !self.faults.scope_unchecked() && !chain.contains(&anchor) => {
-                Err(ObjectError::Denied)
-            }
-            _ => Ok(()),
-        }
-    }
-
-    /// The live object `id` of the scope's dataset, its ancestry, and the data tree, with the
-    /// scope checked.
-    fn reach(
-        &mut self,
-        scope: &Scope,
-        id: u64,
-    ) -> Result<(DatasetInfo, BTree, ObjectInfo, Vec<u64>), ObjectError> {
+    /// The object `id` of the scope's dataset, its ancestry and the data tree. The scope's
+    /// anchor incarnation must be on the walk up from `id` ([`ObjectError::Denied`]
+    /// otherwise), and every incarnation on the walk must be unfenced: one at or above the
+    /// anchor is `Denied` (the grant no longer stands), one below it, or any one for an
+    /// unscoped caller, is [`ObjectError::Stale`].
+    fn reach(&mut self, scope: &Scope, id: u64) -> Result<Reached, ObjectError> {
         let (dataset, data) = self.data(scope.dataset)?;
-        let info = self.live(&data, id)?.ok_or(ObjectError::NotFound)?;
+        let info = self.record(&data, id)?.ok_or(ObjectError::NotFound)?;
         let chain = self.ancestry(&dataset, &data, &info)?;
-        self.check_scope(scope, &chain)?;
+        // Chain positions from `inside` up are the anchor and the folders above it.
+        let inside = match scope.anchor {
+            Some(anchor) if !self.faults.scope_unchecked() => chain
+                .iter()
+                .position(|step| *step == anchor)
+                .ok_or(ObjectError::Denied)?,
+            _ => chain.len(),
+        };
+        for (index, (step, epoch)) in chain.iter().enumerate().rev() {
+            if self.fence(scope.dataset, *step, *epoch)?.is_some() {
+                return Err(if index >= inside {
+                    ObjectError::Denied
+                } else {
+                    ObjectError::Stale
+                });
+            }
+        }
         Ok((dataset, data, info, chain))
     }
 
@@ -849,11 +903,25 @@ impl<'r> ObjectReader<'r> {
         Ok(self.reach(scope, id)?.2)
     }
 
-    /// The object behind the handle `(id, epoch)`: [`ObjectError::Stale`] if that
-    /// incarnation is fenced or the ID now holds another epoch.
+    /// The object behind the handle `(id, epoch)`: [`ObjectError::Stale`] if the ID now
+    /// holds another epoch, or if that incarnation is fenced and its tombstone's last parent
+    /// is a live folder inside the scope (always, for an unscoped caller). A fenced
+    /// incarnation that cannot be placed inside the scope is [`ObjectError::NotFound`], so a
+    /// scoped caller learns nothing about what was removed outside it.
     pub fn open(&mut self, scope: &Scope, id: u64, epoch: u64) -> Result<ObjectInfo, ObjectError> {
-        if self.fenced(scope.dataset, id, epoch)? {
-            return Err(ObjectError::Stale);
+        if let Some(last_parent) = self.fence(scope.dataset, id, epoch)? {
+            let placed = scope.anchor.is_none()
+                || self.faults.scope_unchecked()
+                || match self.reach(scope, last_parent) {
+                    Ok(_) => true,
+                    Err(ObjectError::Denied | ObjectError::NotFound | ObjectError::Stale) => false,
+                    Err(error) => return Err(error),
+                };
+            return Err(if placed {
+                ObjectError::Stale
+            } else {
+                ObjectError::NotFound
+            });
         }
         let info = self.inspect(scope, id)?;
         if info.epoch != epoch {
@@ -968,8 +1036,11 @@ impl<'r> ObjectReader<'r> {
         Ok(cursor.next(self.store)?.is_some())
     }
 
-    /// Whether some object below `folder` lies more than `allowance` levels under it. Visits
-    /// only the folders within the allowance (a file's child range is empty).
+    /// Whether some object below `folder` lies more than `allowance` levels under it. Child
+    /// values carry no kind, so every child entry visited costs a child-range probe of its
+    /// own, a file's included (its range is empty); the walk visits every entry within the
+    /// allowance and refuses with [`ObjectError::TooLarge`] once it has visited more than
+    /// [`MAX_DEPTH_WALK_ENTRIES`]. It only reads.
     fn deeper_than(
         &mut self,
         data: &BTree,
@@ -977,6 +1048,7 @@ impl<'r> ObjectReader<'r> {
         allowance: usize,
     ) -> Result<bool, ObjectError> {
         let mut stack = vec![(folder, 0usize)];
+        let mut visited = 0usize;
         while let Some((at, level)) = stack.pop() {
             let prefix = child_prefix(at);
             let end = prefix_end(&prefix)?;
@@ -989,6 +1061,10 @@ impl<'r> ObjectReader<'r> {
                 if level + 1 > allowance {
                     return Ok(true);
                 }
+                visited += 1;
+                if visited > MAX_DEPTH_WALK_ENTRIES {
+                    return Err(ObjectError::TooLarge);
+                }
                 let (child, _) = decode_child(&record.value)?;
                 stack.push((child, level + 1));
             }
@@ -996,16 +1072,10 @@ impl<'r> ObjectReader<'r> {
         Ok(false)
     }
 
-    /// Whether `id` has an object record or a tombstone in any dataset.
-    fn id_in_use(&mut self, id: u64) -> Result<bool, ObjectError> {
-        let mut datasets = self
-            .directory
-            .range(self.store, Bound::Unbounded, Bound::Unbounded)?;
-        let mut roots = Vec::new();
-        while let Some(record) = datasets.next(self.store)? {
-            roots.push(decode_directory_record(&record.key, &record.value)?);
-        }
-        for (dataset, root) in roots {
+    /// Whether `id` has an object record in any of the data trees `roots` or a tombstone in
+    /// any of their datasets.
+    fn id_in_use(&mut self, roots: &[(u64, PageRef)], id: u64) -> Result<bool, ObjectError> {
+        for &(dataset, root) in roots {
             let data = BTree::open(data_identity(dataset)?, root)?;
             if data.get(self.store, &object_key(id))?.is_some() {
                 return Ok(true);
@@ -1031,16 +1101,28 @@ impl<'r> ObjectReader<'r> {
 
 /// The namespace operations of one transaction. Every operation stages its records and
 /// updates the dataset's directory record before it returns, so the transaction always
-/// names the data tree it wrote; an operation that fails leaves the transaction unusable for
-/// commit (abort it, as [`commit_objects`] does).
+/// names the data tree it wrote. An operation that fails before its first write leaves the
+/// transaction as it was; one that fails after it poisons the writer (every later operation
+/// returns that error) and marks the transaction failed, so no commit can publish it
+/// ([`SlateError::TransactionFailed`]).
 pub struct ObjectWriter<'w> {
     store: &'w mut dyn PageStore,
     space: &'w mut dyn PageAllocator,
     directory: &'w mut BTree,
     security: &'w mut BTree,
+    /// The transaction's one copy of the volume record, kept in step with S(N + 1).
+    record: &'w mut VolumeRecord,
+    /// The transaction's failure mark.
+    failed: &'w mut bool,
     generation: u64,
     names: &'w dyn NameCheck,
     faults: ObjectFaults,
+    /// Tree writes issued so far (an operation that fails after one has poisoned the writer).
+    writes: u64,
+    poisoned: Option<ObjectError>,
+    /// Every dataset's data-tree root in D(N + 1), read once per transaction and kept in step
+    /// with the writer's own changes.
+    roots: Option<Vec<(u64, PageRef)>>,
 }
 
 impl<'w> ObjectWriter<'w> {
@@ -1051,24 +1133,15 @@ impl<'w> ObjectWriter<'w> {
         parts: TransactionParts<'w, '_, S>,
         names: &'w dyn NameCheck,
     ) -> Result<Self, ObjectError> {
-        Self::from_parts(
-            parts.store,
-            parts.space,
-            parts.directory,
-            parts.security,
-            parts.generation,
-            names,
-        )
-    }
-
-    fn from_parts(
-        store: &'w mut dyn PageStore,
-        space: &'w mut dyn PageAllocator,
-        directory: &'w mut BTree,
-        security: &'w mut BTree,
-        generation: u64,
-        names: &'w dyn NameCheck,
-    ) -> Result<Self, ObjectError> {
+        let TransactionParts {
+            store,
+            space,
+            directory,
+            security,
+            generation,
+            record,
+            failed,
+        } = parts;
         // Checks the trees and the Unicode version, as a reader does.
         ObjectReader::new(&mut *store, *directory, *security, 0, names)?;
         Ok(Self {
@@ -1076,10 +1149,40 @@ impl<'w> ObjectWriter<'w> {
             space,
             directory,
             security,
+            record,
+            failed,
             generation,
             names,
             faults: no_faults(),
+            writes: 0,
+            poisoned: None,
+            roots: None,
         })
+    }
+
+    /// Whether an operation failed after it started writing (see the type's notes).
+    pub const fn poisoned(&self) -> Option<ObjectError> {
+        self.poisoned
+    }
+
+    /// Runs one operation: refused if the writer is poisoned, and poisons it (and marks the
+    /// transaction failed) if the operation fails after its first write.
+    fn guarded<T>(
+        &mut self,
+        operation: impl FnOnce(&mut Self) -> Result<T, ObjectError>,
+    ) -> Result<T, ObjectError> {
+        if let Some(error) = self.poisoned {
+            return Err(error);
+        }
+        let before = self.writes;
+        let result = operation(self);
+        if let Err(error) = result {
+            if self.writes != before {
+                self.poisoned = Some(error);
+                *self.failed = true;
+            }
+        }
+        result
     }
 
     /// Arms deliberate faults (negative controls only).
@@ -1101,17 +1204,20 @@ impl<'w> ObjectWriter<'w> {
             directory: *self.directory,
             security: *self.security,
             generation: self.generation.saturating_sub(1),
+            newest: self.generation,
             names: self.names,
             faults: self.faults,
         }
     }
 
     fn put(&mut self, tree: &mut BTree, key: &[u8], value: &[u8]) -> Result<(), ObjectError> {
+        self.writes += 1;
         tree.insert(self.store, self.space, self.generation, key, value)?;
         Ok(())
     }
 
     fn delete(&mut self, tree: &mut BTree, key: &[u8]) -> Result<(), ObjectError> {
+        self.writes += 1;
         tree.remove(self.store, self.space, self.generation, key)?
             .ok_or(ObjectError::Corrupt)?;
         Ok(())
@@ -1137,7 +1243,47 @@ impl<'w> ObjectWriter<'w> {
         let mut directory = *self.directory;
         self.put(&mut directory, &key, &value)?;
         *self.directory = directory;
+        if let Some(roots) = &mut self.roots {
+            for (cached, root) in roots.iter_mut() {
+                if *cached == dataset.dataset {
+                    *root = data.root();
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// Every dataset's data-tree root, read from the directory once per transaction.
+    fn dataset_roots(&mut self) -> Result<Vec<(u64, PageRef)>, ObjectError> {
+        if let Some(roots) = &self.roots {
+            return Ok(roots.clone());
+        }
+        let mut cursor = self
+            .directory
+            .range(self.store, Bound::Unbounded, Bound::Unbounded)?;
+        let mut roots = Vec::new();
+        while let Some(record) = cursor.next(self.store)? {
+            roots.push(decode_directory_record(&record.key, &record.value)?);
+        }
+        self.roots = Some(roots.clone());
+        Ok(roots)
+    }
+
+    /// Writes `next` as the volume record, in the tree and in the transaction's copy.
+    fn set_record(&mut self, next: VolumeRecord) -> Result<(), ObjectError> {
+        self.writes += 1;
+        write_volume_record(
+            self.store,
+            self.space,
+            self.security,
+            self.generation,
+            self.record,
+            next,
+        )
+        .map_err(|error| match error {
+            SlateError::HighWaterRewound => ObjectError::Corrupt,
+            other => other.into(),
+        })
     }
 
     /// Sets `folder`'s revision to this generation.
@@ -1152,33 +1298,36 @@ impl<'w> ObjectWriter<'w> {
 
     /// Takes the next object ID above the volume record's high-water (skipping any ID an
     /// imported object or a tombstone holds) and raises the high-water to it in S(N + 1).
-    fn allocate_id(&mut self, data: &BTree) -> Result<(u64, u64), ObjectError> {
-        let mut record = self.reader().volume_record()?;
+    /// `history` is read only by the `ids_from_data_history` negative control.
+    fn allocate_id(&mut self, history: Option<&BTree>) -> Result<(u64, u64), ObjectError> {
+        let mut record = *self.record;
         let mut epoch = record.object_epoch_high_water;
         if self.faults.ids_from_history() {
-            epoch = match data.floor(self.store, &object_key(u64::MAX))? {
-                Some(found) if found.key.first() == Some(&DATA_OBJECT_TAG) => {
-                    u64::from_be_bytes(read_array(&found.key, 1)?).saturating_sub(OBJECT_ID_BASE)
-                }
-                _ => 0,
+            epoch = match history {
+                Some(data) => match data.floor(self.store, &object_key(u64::MAX))? {
+                    Some(found) if found.key.first() == Some(&DATA_OBJECT_TAG) => {
+                        u64::from_be_bytes(read_array(&found.key, 1)?)
+                            .saturating_sub(OBJECT_ID_BASE)
+                    }
+                    _ => 0,
+                },
+                None => epoch,
             };
         }
+        let roots = self.dataset_roots()?;
         let id = loop {
             epoch = epoch
                 .checked_add(1)
                 .filter(|epoch| *epoch <= MAX_OBJECT_EPOCH)
                 .ok_or(ObjectError::NoSpace)?;
             let id = OBJECT_ID_BASE + epoch;
-            if self.faults.ids_from_history() || !self.reader().id_in_use(id)? {
+            if self.faults.ids_from_history() || !self.reader().id_in_use(&roots, id)? {
                 break id;
             }
         };
-        if epoch > record.object_epoch_high_water {
-            record.object_epoch_high_water = epoch;
-        }
-        let mut security = *self.security;
-        self.put(&mut security, &VOLUME_RECORD_KEY, &record.encode())?;
-        *self.security = security;
+        // The fault may hand out an epoch below the high-water; the record never goes down.
+        record.object_epoch_high_water = record.object_epoch_high_water.max(epoch);
+        self.set_record(record)?;
         Ok((id, epoch))
     }
 
@@ -1192,38 +1341,77 @@ impl<'w> ObjectWriter<'w> {
         let mut security = *self.security;
         self.put(&mut security, &key, &value)?;
         *self.security = security;
+        if self.faults.fails_after_fence() {
+            return Err(ObjectError::NoSpace);
+        }
         Ok(())
     }
 
-    /// Creates dataset `dataset` (nonzero, not yet present) of `class`, owned by `owner`,
-    /// with an empty root folder, and returns the root folder.
+    /// Creates a dataset of `class`, owned by `owner`, with an empty root folder, and returns
+    /// the root folder. The dataset's ID is its root folder's object ID (owner decision,
+    /// #542): drawn from the volume record's object-epoch high-water like every object ID, so
+    /// it is never handed out again.
     pub fn create_dataset(
         &mut self,
-        dataset: u64,
         class: DatasetClass,
         owner: u64,
     ) -> Result<ObjectInfo, ObjectError> {
-        if dataset == 0 {
-            return Err(ObjectError::InvalidName);
-        }
+        self.guarded(|w| w.create_dataset_inner(class, owner))
+    }
+
+    /// Creates `name` of `kind` in `folder`. `expected_revision` is the folder's.
+    pub fn create(
+        &mut self,
+        scope: &Scope,
+        folder: u64,
+        name: &[u8],
+        kind: ObjectKind,
+        expected_revision: Option<u64>,
+    ) -> Result<ObjectInfo, ObjectError> {
+        self.guarded(|w| w.create_inner(scope, folder, name, kind, expected_revision))
+    }
+
+    /// Removes the child `name` of `folder` and fences its incarnation. A folder must be
+    /// empty. `expected_revision` is the folder's.
+    pub fn remove(
+        &mut self,
+        scope: &Scope,
+        folder: u64,
+        name: &[u8],
+        expected_revision: Option<u64>,
+    ) -> Result<ObjectInfo, ObjectError> {
+        self.guarded(|w| w.remove_inner(scope, folder, name, expected_revision))
+    }
+
+    /// Renames or moves one entry (see [`Rename`]).
+    pub fn rename(&mut self, request: &Rename<'_>) -> Result<Renamed, ObjectError> {
+        self.guarded(|w| w.rename_inner(request))
+    }
+
+    fn create_dataset_inner(
+        &mut self,
+        class: DatasetClass,
+        owner: u64,
+    ) -> Result<ObjectInfo, ObjectError> {
+        let (id, epoch) = self.allocate_id(None)?;
+        let dataset = id;
         let key = directory_key(dataset);
-        if self.directory.get(self.store, &key)?.is_some() {
-            return Err(ObjectError::Conflict);
-        }
-        if self
-            .security
-            .get(self.store, &class_key(dataset))?
-            .is_some()
+        // A fresh ID cannot name a dataset already: both would be records of a reused ID.
+        if self.directory.get(self.store, &key)?.is_some()
+            || self
+                .security
+                .get(self.store, &class_key(dataset))?
+                .is_some()
         {
             return Err(ObjectError::Corrupt);
         }
+        self.writes += 1;
         let mut data = BTree::create(
             self.store,
             self.space,
             data_identity(dataset)?,
             self.generation,
         )?;
-        let (id, epoch) = self.allocate_id(&data)?;
         let root = ObjectInfo {
             dataset,
             id,
@@ -1238,6 +1426,9 @@ impl<'w> ObjectWriter<'w> {
         let mut directory = *self.directory;
         self.put(&mut directory, &key, &directory_value(data.root(), id, 0))?;
         *self.directory = directory;
+        if let Some(roots) = &mut self.roots {
+            roots.push((dataset, data.root()));
+        }
         let mut security = *self.security;
         self.put(
             &mut security,
@@ -1249,7 +1440,7 @@ impl<'w> ObjectWriter<'w> {
     }
 
     /// Creates `name` of `kind` in `folder`. `expected_revision` is the folder's.
-    pub fn create(
+    fn create_inner(
         &mut self,
         scope: &Scope,
         folder: u64,
@@ -1275,7 +1466,7 @@ impl<'w> ObjectWriter<'w> {
         if chain.len() > MAX_FOLDER_DEPTH && !faults.depth_unchecked() {
             return Err(ObjectError::TooLarge);
         }
-        let (id, epoch) = self.allocate_id(&data)?;
+        let (id, epoch) = self.allocate_id(Some(&data))?;
         let info = ObjectInfo {
             dataset: dataset.dataset,
             id,
@@ -1299,7 +1490,7 @@ impl<'w> ObjectWriter<'w> {
 
     /// Removes the child `name` of `folder` and fences its incarnation. A folder must be
     /// empty. `expected_revision` is the folder's.
-    pub fn remove(
+    fn remove_inner(
         &mut self,
         scope: &Scope,
         folder: u64,
@@ -1334,7 +1525,7 @@ impl<'w> ObjectWriter<'w> {
     }
 
     /// Renames or moves one entry (see [`Rename`]).
-    pub fn rename(&mut self, request: &Rename<'_>) -> Result<Renamed, ObjectError> {
+    fn rename_inner(&mut self, request: &Rename<'_>) -> Result<Renamed, ObjectError> {
         let faults = self.faults;
         check_name(self.names, faults, request.from_name)?;
         check_name(self.names, faults, request.to_name)?;
@@ -1372,7 +1563,7 @@ impl<'w> ObjectWriter<'w> {
         }
         if moving.kind == ObjectKind::Folder && source.id != target.id {
             // The destination may not be the moved folder or lie below it.
-            if target_chain.contains(&moving.id) && !faults.cycle_unchecked() {
+            if target_chain.iter().any(|(id, _)| *id == moving.id) && !faults.cycle_unchecked() {
                 return Err(ObjectError::InvalidName);
             }
             // The moved folder's depth is its new parent's chain length; its subtree may
@@ -1427,8 +1618,9 @@ impl<'w> ObjectWriter<'w> {
 
 /// Runs `build` as the object operations of one transaction of `volume` and commits it. Its
 /// result (and any ID it holds) is returned only once the transaction is durable: if `build`
-/// fails nothing is written and its error is returned; if the commit fails after its writes
-/// started, the outcome is [`ObjectError::UnknownOutcome`] (reopen and reconcile).
+/// fails, or an operation inside it failed after it started writing (even one `build`
+/// caught), nothing is written and that error is returned; if the commit fails after its
+/// writes started, the outcome is [`ObjectError::UnknownOutcome`] (reopen and reconcile).
 pub fn commit_objects<D: BlockDevice, T>(
     volume: &mut Volume<D>,
     names: &dyn NameCheck,
@@ -1437,7 +1629,13 @@ pub fn commit_objects<D: BlockDevice, T>(
     let mut output = None;
     let mut failure = None;
     let result = volume.commit(|tx: &mut Transaction<'_, _>| {
-        let built = ObjectWriter::new(tx.parts(), names).and_then(|mut writer| build(&mut writer));
+        let built = ObjectWriter::new(tx.parts(), names).and_then(|mut writer| {
+            let value = build(&mut writer)?;
+            match writer.poisoned() {
+                Some(error) => Err(error),
+                None => Ok(value),
+            }
+        });
         match built {
             Ok(value) => {
                 output = Some(value);
@@ -1558,6 +1756,7 @@ pub fn check_namespace(
     store: &mut dyn PageStore,
     directory: BTree,
     security: BTree,
+    generation: u64,
 ) -> Result<NamespaceReport, ObjectError> {
     let mut report = NamespaceReport::default();
     let mut datasets: BTreeMap<u64, DatasetRecords> = BTreeMap::new();
@@ -1591,7 +1790,7 @@ pub fn check_namespace(
                         return Err(ObjectError::Corrupt);
                     }
                     let id = u64::from_be_bytes(read_array(&record.key, 1)?);
-                    let info = decode_object(dataset, id, &record.value)?;
+                    let info = decode_object(dataset, id, &record.value, generation)?;
                     records.objects.insert(id, info);
                     report.objects += 1;
                 }
@@ -1666,6 +1865,14 @@ pub fn check_namespace(
             report
                 .findings
                 .push(NamespaceFinding::ClassMismatch { dataset: *dataset });
+        }
+    }
+    for &(dataset, id, _) in &fences {
+        if id >= OBJECT_ID_BASE && id - OBJECT_ID_BASE > volume.object_epoch_high_water {
+            report.findings.push(NamespaceFinding::AboveHighWater {
+                dataset,
+                object: id,
+            });
         }
     }
     for (&dataset, records) in &datasets {

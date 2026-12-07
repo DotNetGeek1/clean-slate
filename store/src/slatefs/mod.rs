@@ -108,8 +108,8 @@ pub use objects::{
     check_namespace, commit_objects, read_objects, DatasetClass, DatasetInfo, NameCheck,
     NamespaceFinding, NamespaceReport, ObjectError, ObjectInfo, ObjectKind, ObjectReader,
     ObjectWriter, Rename, Renamed, Scope, CHILD_VALUE_BYTES, CLASS_KEY_BYTES, CLASS_VALUE_BYTES,
-    LAST_DEFINED_SECURITY_TAG, MAX_FOLDER_DEPTH, MAX_LIST_ENTRIES, MAX_NAME_BYTES,
-    MAX_OBJECT_EPOCH, OBJECT_ID_BASE, OBJECT_KEY_BYTES, OBJECT_VALUE_FIXED_BYTES,
+    LAST_DEFINED_SECURITY_TAG, MAX_DEPTH_WALK_ENTRIES, MAX_FOLDER_DEPTH, MAX_LIST_ENTRIES,
+    MAX_NAME_BYTES, MAX_OBJECT_EPOCH, OBJECT_ID_BASE, OBJECT_KEY_BYTES, OBJECT_VALUE_FIXED_BYTES,
     SECURITY_CLASS_TAG, SECURITY_TOMBSTONE_TAG, TOMBSTONE_DELETED, TOMBSTONE_KEY_BYTES,
     TOMBSTONE_PURGE_FENCE, TOMBSTONE_VALUE_BYTES,
 };
@@ -226,6 +226,12 @@ pub enum SlateError {
     /// its bound of writes: the device is not keeping what it acknowledges. The writer
     /// stays poisoned and the commit was not acknowledged.
     PublicationIncomplete,
+    /// An operation of the transaction failed after it started writing (#542), so the
+    /// transaction is half applied: the commit refuses it and nothing is written.
+    TransactionFailed,
+    /// A volume record would lower a high-water or the boot epoch (#542): refused before
+    /// anything is written.
+    HighWaterRewound,
 }
 
 /// Why the volume geometry or a request against it was refused.

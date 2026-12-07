@@ -19,27 +19,31 @@
 
 mod slatefs_testkit;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use clean_slate_block::fault_device::{
     sampled_plans, CrashStep, FaultConfig, FaultDevice, OpRef, PowerLoss, SplitMix64 as Rng,
 };
+use clean_slate_block::BlockDevice;
 use clean_slate_store::slatefs::{
-    check_namespace, commit_objects, read_objects, BTree, Committed, DatasetClass, MountOptions,
-    NameCheck, NamespaceFinding, ObjectError, ObjectFaults, ObjectInfo, ObjectKind, ObjectReader,
-    ObjectWriter, PageRef, PageStore, Rename, Renamed, Scope, SlateError, TreeId, TreeIdentity,
-    Volume, DATA_CHILD_TAG, DATA_OBJECT_TAG, DIRECTORY_DATASET_TAG, MAX_FOLDER_DEPTH,
-    MAX_OBJECT_EPOCH, OBJECT_ID_BASE, PAGE_REF_BYTES, PAGE_SIZE, RECORD_VERSION,
-    SECURITY_CLASS_TAG, SECURITY_TOMBSTONE_TAG,
+    check_namespace, commit_objects, crc32c, read_objects, BTree, Committed, DatasetClass,
+    MountOptions, NameCheck, NamespaceFinding, ObjectError, ObjectFaults, ObjectInfo, ObjectKind,
+    ObjectReader, ObjectWriter, PageRef, PageStore, Rename, Renamed, Scope, SlateError, TreeId,
+    TreeIdentity, Volume, VolumeRecord, DATA_CHILD_TAG, DATA_OBJECT_TAG, DIRECTORY_DATASET_TAG,
+    MAX_DEPTH_WALK_ENTRIES, MAX_FOLDER_DEPTH, MAX_OBJECT_EPOCH, OBJECT_ID_BASE, PAGE_REF_BYTES,
+    PAGE_SIZE, RECORD_VERSION, SECURITY_CLASS_TAG, SECURITY_TOMBSTONE_TAG, SELECTOR_CRC_OFFSET,
+    VOLUME_RECORD_KEY,
 };
 use slatefs_testkit::{check_scrub, format_device, Disk};
 
 const DISK: Disk = Disk::new(512, 512, 1024);
 const CRASH_DISK: Disk = Disk::new(512, 512, 256);
-const A: u64 = 1;
-const B: u64 = 2;
+/// The first two datasets every volume here creates: their IDs are their root folders'
+/// object IDs, epochs 1 and 2 of the object-epoch high-water.
+const A: u64 = OBJECT_ID_BASE + 1;
+const B: u64 = OBJECT_ID_BASE + 2;
 /// A dataset that never exists.
-const MISSING: u64 = 3;
+const MISSING: u64 = OBJECT_ID_BASE + 0x7777_7777;
 const FIRST_SEED: u64 = 0x542_0000;
 const MODEL_SEEDS: u64 = 6;
 const MODEL_STEPS: usize = 140;
@@ -98,9 +102,11 @@ impl Fs {
         let volume = Volume::mount(device, MountOptions::default()).unwrap();
         let mut fs = Self { volume, faults };
         fs.commit(|w| {
-            w.create_dataset(A, DatasetClass::User, 100)?;
-            w.create_dataset(B, DatasetClass::App, 200)
+            let a = w.create_dataset(DatasetClass::User, 100)?;
+            let b = w.create_dataset(DatasetClass::App, 200)?;
+            Ok((a.dataset, b.dataset))
         })
+        .map(|ids| assert_eq!(ids, (A, B)))
         .unwrap();
         fs
     }
@@ -189,9 +195,10 @@ impl Fs {
     fn namespace_check(&mut self) -> Result<(), String> {
         let directory = self.volume.directory().map_err(|e| format!("{e:?}"))?;
         let security = self.volume.security().map_err(|e| format!("{e:?}"))?;
+        let generation = self.volume.generation();
         let mut reader = self.volume.reader().map_err(|e| format!("{e:?}"))?;
-        let report =
-            check_namespace(&mut reader, directory, security).map_err(|e| format!("{e:?}"))?;
+        let report = check_namespace(&mut reader, directory, security, generation)
+            .map_err(|e| format!("{e:?}"))?;
         if !report.is_clean() {
             return Err(format!("namespace findings {:?}", report.findings));
         }
@@ -201,8 +208,9 @@ impl Fs {
     fn findings(&mut self) -> Result<Vec<NamespaceFinding>, ObjectError> {
         let directory = self.volume.directory()?;
         let security = self.volume.security()?;
+        let generation = self.volume.generation();
         let mut reader = self.volume.reader()?;
-        Ok(check_namespace(&mut reader, directory, security)?.findings)
+        Ok(check_namespace(&mut reader, directory, security, generation)?.findings)
     }
 }
 
@@ -318,8 +326,8 @@ struct Model {
     roots: BTreeMap<u64, u64>,
     /// (dataset, id) -> object.
     objects: BTreeMap<(u64, u64), MObject>,
-    /// Incarnations removed or replaced: (dataset, id, epoch).
-    fenced: BTreeSet<(u64, u64, u64)>,
+    /// Incarnations removed or replaced: (dataset, id, epoch) -> the folder it was last in.
+    fenced: BTreeMap<(u64, u64, u64), u64>,
     /// The last epoch handed out.
     epochs: u64,
     generation: u64,
@@ -399,8 +407,12 @@ impl Model {
             .get(scope.dataset, id)
             .ok_or(ObjectError::NotFound)?
             .clone();
-        if let Some(anchor) = scope.anchor {
-            if !self.chain(scope.dataset, id).contains(&anchor) {
+        // The anchor incarnation (ID and epoch) must be on the way up from `id`.
+        if let Some((anchor, epoch)) = scope.anchor {
+            let live_anchor = self
+                .get(scope.dataset, anchor)
+                .is_some_and(|object| object.epoch == epoch);
+            if !live_anchor || !self.chain(scope.dataset, id).contains(&anchor) {
                 return Err(ObjectError::Denied);
             }
         }
@@ -415,9 +427,11 @@ impl Model {
         Ok(object)
     }
 
-    fn create_dataset(&mut self, dataset: u64, generation: u64) {
+    /// A new dataset: its ID is its root folder's, the next epoch.
+    fn create_dataset(&mut self, generation: u64) -> u64 {
         self.epochs += 1;
         let id = OBJECT_ID_BASE + self.epochs;
+        let dataset = id;
         self.roots.insert(dataset, id);
         self.objects.insert(
             (dataset, id),
@@ -429,6 +443,7 @@ impl Model {
                 name: Vec::new(),
             },
         );
+        dataset
     }
 
     fn touch(&mut self, dataset: u64, id: u64, generation: u64) {
@@ -497,7 +512,7 @@ impl Model {
                 }
                 let info = self.info(dataset, id);
                 self.objects.remove(&(dataset, id));
-                self.fenced.insert((dataset, id, info.epoch));
+                self.fenced.insert((dataset, id, info.epoch), *parent);
                 self.touch(dataset, *parent, generation);
                 Ok((Outcome::Info(info), true))
             }
@@ -562,7 +577,7 @@ impl Model {
                 let replaced = existing.map(|existing| {
                     let epoch = self.get(dataset, existing).unwrap().epoch;
                     self.objects.remove(&(dataset, existing));
-                    self.fenced.insert((dataset, existing, epoch));
+                    self.fenced.insert((dataset, existing, epoch), *to_parent);
                     (existing, epoch)
                 });
                 let object = self.objects.get_mut(&(dataset, moving)).unwrap();
@@ -578,6 +593,10 @@ impl Model {
                     }),
                     true,
                 ))
+            }
+            Op::CreateDataset { class: _ } => {
+                let dataset = self.create_dataset(generation);
+                Ok((Outcome::Info(self.info(dataset, dataset)), true))
             }
             _ => unreachable!("not a mutation"),
         }
@@ -625,15 +644,23 @@ impl Model {
                     .ok_or(ObjectError::NotFound)?;
                 Ok(Outcome::Info(self.info(scope.dataset, id)))
             }
+            // The spec's rule, not the engine's order: a live object answers by scope then
+            // epoch; a removed incarnation is Stale only to a caller who could have reached it
+            // (no scope, or its last folder still live inside the scope); anything else,
+            // removed or never there, is indistinguishable at the boundary (status 1).
             Op::Open { scope, id, epoch } => {
-                if self.fenced.contains(&(scope.dataset, *id, *epoch)) {
-                    return Err(ObjectError::Stale);
+                if self.get(scope.dataset, *id).is_some() {
+                    let object = self.reach(scope, *id)?;
+                    if object.epoch != *epoch {
+                        return Err(ObjectError::Stale);
+                    }
+                    return Ok(Outcome::Info(self.info(scope.dataset, *id)));
                 }
-                let object = self.reach(scope, *id)?;
-                if object.epoch != *epoch {
-                    return Err(ObjectError::Stale);
+                match self.fenced.get(&(scope.dataset, *id, *epoch)) {
+                    Some(_) if scope.anchor.is_none() => Err(ObjectError::Stale),
+                    Some(last) if self.reach(scope, *last).is_ok() => Err(ObjectError::Stale),
+                    _ => Err(ObjectError::NotFound),
                 }
-                Ok(Outcome::Info(self.info(scope.dataset, *id)))
             }
             _ => unreachable!("not a read"),
         }
@@ -734,6 +761,9 @@ enum Op {
         id: u64,
         epoch: u64,
     },
+    CreateDataset {
+        class: DatasetClass,
+    },
 }
 
 impl Op {
@@ -783,6 +813,7 @@ fn engine_mutation(w: &mut ObjectWriter<'_>, op: &Op) -> Result<Outcome, ObjectE
                 expected_revision: *expected,
             })
             .map(Outcome::Renamed),
+        Op::CreateDataset { class } => w.create_dataset(*class, 7).map(Outcome::Info),
         _ => unreachable!("not a mutation"),
     }
 }
@@ -852,9 +883,16 @@ fn generate(rng: &mut Rng, model: &Model, seen: &[(u64, u64, u64)]) -> Op {
             pool[rng.below(5)].0.clone()
         }
     };
+    if rng.below(40) == 0 {
+        return Op::CreateDataset {
+            class: [DatasetClass::Scratch, DatasetClass::App][rng.below(2)],
+        };
+    }
+    let all: Vec<u64> = model.roots.keys().copied().collect();
     let dataset = match rng.below(20) {
         0 => MISSING,
-        1..=4 => B,
+        1 => all[rng.below(all.len())],
+        2..=5 => B,
         _ => A,
     };
     let in_dataset: Vec<(u64, &MObject)> = model
@@ -884,7 +922,10 @@ fn generate(rng: &mut Rng, model: &Model, seen: &[(u64, u64, u64)]) -> Op {
     };
     let scope = |rng: &mut Rng| -> Scope {
         if rng.below(7) == 0 && !folders.is_empty() {
-            Scope::folder(dataset, folders[rng.below(folders.len())])
+            let folder = folders[rng.below(folders.len())];
+            let epoch = model.get(dataset, folder).map_or(0, |object| object.epoch);
+            // Now and then a handle on an incarnation the folder no longer is.
+            Scope::folder(dataset, folder, epoch + u64::from(rng.below(10) == 0))
         } else {
             Scope::dataset(dataset)
         }
@@ -1006,8 +1047,8 @@ fn model_workload(
         generation: 1,
         ..Model::default()
     };
-    model.create_dataset(A, 2);
-    model.create_dataset(B, 2);
+    assert_eq!(model.create_dataset(2), A);
+    assert_eq!(model.create_dataset(2), B);
     model.generation = 2;
     let mut seen: Vec<(u64, u64, u64)> = Vec::new();
     for step in 0..steps {
@@ -1099,7 +1140,8 @@ fn model_workload(
             (Err(error), Err(model_error)) if error == model_error => {}
             _ => return Err(context(format!("engine {got:?}, model {expected:?}"))),
         }
-        let listed = engine_namespace(&mut fs, &[A, B]).map_err(|e| context(format!("{e:?}")))?;
+        let datasets: Vec<u64> = model.roots.keys().copied().collect();
+        let listed = engine_namespace(&mut fs, &datasets).map_err(|e| context(format!("{e:?}")))?;
         if listed != model.namespace() {
             return Err(context("the namespaces differ".into()));
         }
@@ -1298,7 +1340,7 @@ fn a_name_check_pinned_to_another_unicode_version_is_refused() {
     let read = read_objects(&mut fs.volume, &OtherVersion, |r| r.dataset(A));
     assert_eq!(read.err(), Some(ObjectError::Unsupported));
     let write = commit_objects(&mut fs.volume, &OtherVersion, |w| {
-        w.create_dataset(9, DatasetClass::Scratch, 0)
+        w.create_dataset(DatasetClass::Scratch, 0)
     });
     assert_eq!(write.err(), Some(ObjectError::Unsupported));
 }
@@ -1322,16 +1364,22 @@ fn datasets_are_created_once_with_their_class() {
     let mut fs = Fs::new(no_faults());
     let info = fs.read(|r| r.dataset(B)).unwrap();
     assert_eq!((info.class, info.owner), (DatasetClass::App, 200));
-    assert_eq!(
-        fs.commit(|w| w.create_dataset(A, DatasetClass::User, 1))
-            .err(),
-        Some(ObjectError::Conflict)
-    );
-    assert_eq!(
-        fs.commit(|w| w.create_dataset(0, DatasetClass::User, 1))
-            .err(),
-        Some(ObjectError::InvalidName)
-    );
+    // The dataset ID is its root folder's object ID, from the object-epoch high-water: a
+    // removed object's ID is never handed out as a dataset, nor a dataset's as an object.
+    assert_eq!((info.root_object, info.dataset), (B, B));
+    let root = fs.root(A);
+    let gone = fs.file(A, root, "gone");
+    fs.commit(|w| w.remove(&Scope::dataset(A), root, b"gone", None))
+        .unwrap();
+    let c = fs
+        .commit(|w| w.create_dataset(DatasetClass::Scratch, 3))
+        .unwrap();
+    assert_eq!((c.dataset, c.id), (gone.id + 1, gone.id + 1));
+    let next = fs.file(A, root, "next");
+    assert_eq!(next.id, c.id + 1);
+    let record = fs.read(|r| r.volume_record()).unwrap();
+    assert_eq!(record.object_epoch_high_water, next.epoch);
+    fs.namespace_check().unwrap();
     assert_eq!(
         fs.read(|r| r.dataset(MISSING)).err(),
         Some(ObjectError::NotFound)
@@ -1406,7 +1454,7 @@ fn check_scope(faults: ObjectFaults) -> Result<(), String> {
     let inner = fs.folder(A, granted.id, "inner");
     let outside = fs.folder(A, root, "outside");
     fs.file(A, outside.id, "secret");
-    let scope = Scope::folder(A, granted.id);
+    let scope = Scope::folder(A, granted.id, granted.epoch);
     let expect =
         |what: &str, got: Result<ObjectInfo, ObjectError>, want: Result<(), ObjectError>| {
             if got.as_ref().map(|_| ()).map_err(|e| *e) == want {
@@ -1485,10 +1533,12 @@ fn check_cycles(faults: ObjectFaults) -> Result<(), String> {
     let x = fs.folder(A, root, "x");
     let y = fs.folder(A, x.id, "y");
     let z = fs.folder(A, y.id, "z");
+    // The grandchild first: under the negative control it is the move that succeeds (into
+    // itself would fail anyway, the record refusing its own ID as parent).
     for (to, what) in [
-        (x.id, "into itself"),
-        (y.id, "into its child"),
         (z.id, "into its grandchild"),
+        (y.id, "into its child"),
+        (x.id, "into itself"),
     ] {
         let result = fs.rename(A, (root, "x"), (to, "x"), false);
         if result.as_ref().err() != Some(&ObjectError::InvalidName) {
@@ -1512,7 +1562,13 @@ fn negative_control_skipping_the_cycle_check_detaches_a_subtree() {
         skip_cycle_check: true,
         ..no_faults()
     };
-    assert!(check_cycles(faults).is_err());
+    let result = check_cycles(faults);
+    assert!(
+        result
+            .as_ref()
+            .is_err_and(|e| e.contains("into its grandchild: Ok")),
+        "{result:?}"
+    );
 }
 
 fn check_depth(faults: ObjectFaults) -> Result<(), String> {
@@ -1703,6 +1759,25 @@ fn raw_directory(volume: &mut Volume<FaultDevice>, dataset: u64) -> Vec<u8> {
 // Fences.
 // ---------------------------------------------------------------------------------------
 
+/// Replaces `/doc` by `/new` and, with a test-only import of the older data state, brings
+/// the replaced file's record back: (the volume, the replaced file).
+fn replace_then_import(faults: ObjectFaults) -> (Fs, ObjectInfo) {
+    let mut fs = Fs::new(faults);
+    let root = fs.root(A);
+    let old = fs.file(A, root, "doc");
+    fs.file(A, root, "new");
+    let older_state = fs.read(|r| r.dataset(A)).unwrap().data_root;
+    fs.rename(A, (root, "new"), (root, "doc"), true).unwrap();
+    plant_data(
+        &mut fs.volume,
+        A,
+        &object_key(old.id),
+        None,
+        Some(older_state),
+    );
+    (fs, old)
+}
+
 fn check_fences(faults: ObjectFaults) -> Result<(), String> {
     let mut fs = Fs::new(faults);
     let root = fs.root(A);
@@ -1767,11 +1842,118 @@ fn a_replaced_files_old_id_and_epoch_can_never_be_opened() {
 
 #[test]
 fn negative_control_without_the_tombstone_the_imported_old_incarnation_opens() {
+    // Without the tombstone the imported old incarnation opens: what the fence prevents.
     let faults = ObjectFaults {
         skip_tombstone: true,
         ..no_faults()
     };
-    assert!(check_fences(faults).is_err());
+    let (mut fs, old) = replace_then_import(faults);
+    let opened = fs.read(|r| r.open(&Scope::dataset(A), old.id, old.epoch));
+    assert_eq!(opened.map(|info| info.id), Ok(old.id));
+    // With it, the same import stays fenced.
+    let (mut fs, old) = replace_then_import(no_faults());
+    let opened = fs.read(|r| r.open(&Scope::dataset(A), old.id, old.epoch));
+    assert_eq!(opened.err(), Some(ObjectError::Stale));
+}
+
+#[test]
+fn a_scoped_open_learns_nothing_about_removals_outside_its_scope() {
+    let mut fs = Fs::new(no_faults());
+    let root = fs.root(A);
+    let granted = fs.folder(A, root, "granted");
+    let outside = fs.folder(A, root, "outside");
+    let live = fs.file(A, outside.id, "live");
+    let removed = fs.file(A, outside.id, "removed");
+    let inside = fs.file(A, granted.id, "inside");
+    let unscoped = Scope::dataset(A);
+    for (folder, name) in [(outside.id, "removed"), (granted.id, "inside")] {
+        fs.commit(|w| w.remove(&unscoped, folder, name.as_bytes(), None))
+            .unwrap();
+    }
+    let scope = Scope::folder(A, granted.id, granted.epoch);
+    let status = |fs: &mut Fs, scope: &Scope, info: &ObjectInfo| {
+        fs.read(|r| r.open(scope, info.id, info.epoch))
+            .err()
+            .map(ObjectError::status)
+    };
+    let never = ObjectInfo {
+        id: OBJECT_ID_BASE + 0x6666,
+        ..live.clone()
+    };
+    // Outside the scope: live, removed and never-existing all answer status 1.
+    assert_eq!(status(&mut fs, &scope, &live), Some(1));
+    assert_eq!(status(&mut fs, &scope, &removed), Some(1));
+    assert_eq!(status(&mut fs, &scope, &never), Some(1));
+    // Inside it, or with no scope, a removed incarnation is Stale.
+    assert_eq!(status(&mut fs, &scope, &inside), Some(2));
+    assert_eq!(status(&mut fs, &unscoped, &removed), Some(2));
+    // Once the removed file's last folder is gone too, a scope on that folder's parent cannot
+    // place it any more: status 1.
+    fs.commit(|w| w.remove(&unscoped, outside.id, b"live", None))
+        .unwrap();
+    fs.commit(|w| w.remove(&unscoped, root, b"outside", None))
+        .unwrap();
+    let whole = Scope::folder(
+        A,
+        root,
+        fs.read(|r| r.inspect(&unscoped, root)).unwrap().epoch,
+    );
+    assert_eq!(status(&mut fs, &whole, &removed), Some(1));
+    assert_eq!(status(&mut fs, &unscoped, &removed), Some(2));
+}
+
+#[test]
+fn a_fenced_folder_never_grants_access_again() {
+    // /f/g; g moves to /g; f is removed (fenced); an older-data import brings f's record and
+    // g's old record (under f) back.
+    let mut fs = Fs::new(no_faults());
+    let root = fs.root(A);
+    let unscoped = Scope::dataset(A);
+    let f = fs.folder(A, root, "f");
+    let g = fs.folder(A, f.id, "g");
+    // The older records, kept by value (two commits later their pages may be reused).
+    let older: Vec<(u64, Vec<u8>)> = [f.id, g.id]
+        .into_iter()
+        .map(|id| (id, raw_data(&mut fs.volume, A, &object_key(id)).unwrap()))
+        .collect();
+    fs.rename(A, (f.id, "g"), (root, "g"), false).unwrap();
+    fs.commit(|w| w.remove(&unscoped, root, b"f", None))
+        .unwrap();
+    for (id, value) in &older {
+        plant_data(&mut fs.volume, A, &object_key(*id), Some(value), None);
+    }
+    let through_f = Scope::folder(A, f.id, f.epoch);
+    assert_eq!(
+        fs.read(|r| r.inspect(&through_f, g.id)).err(),
+        Some(ObjectError::Denied)
+    );
+    assert_eq!(
+        fs.read(|r| r.open(&through_f, g.id, g.epoch)).err(),
+        Some(ObjectError::Denied)
+    );
+    assert_eq!(
+        fs.read(|r| r.open(&through_f, f.id, f.epoch))
+            .err()
+            .map(ObjectError::status),
+        Some(1)
+    );
+    assert_eq!(
+        fs.read(|r| r.inspect(&unscoped, g.id)).err(),
+        Some(ObjectError::Stale)
+    );
+    // An anchor names an incarnation: the right ID with another epoch grants nothing.
+    let h = fs.folder(A, root, "h");
+    let file = fs.file(A, h.id, "x");
+    let wrong = Scope::folder(A, h.id, h.epoch + 1);
+    assert_eq!(
+        fs.read(|r| r.inspect(&wrong, file.id)).err(),
+        Some(ObjectError::Denied)
+    );
+    let right = Scope::folder(A, h.id, h.epoch);
+    assert_eq!(
+        fs.read(|r| r.inspect(&right, file.id)).map(|i| i.id),
+        Ok(file.id)
+    );
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1827,7 +2009,7 @@ fn a_leaf_with_another_schema_version_is_refused_as_incompatible() {
     class.extend_from_slice(&[0; 16]);
     plant_security(
         &mut fs.volume,
-        &[SECURITY_CLASS_TAG, 0, 0, 0, 0, 0, 0, 0, A as u8],
+        &[&[SECURITY_CLASS_TAG][..], &A.to_be_bytes()].concat(),
         &class,
     );
     assert_eq!(
@@ -2097,13 +2279,21 @@ struct CrashRun {
     acked: Option<u64>,
     in_flight: Option<u64>,
     models: BTreeMap<u64, Model>,
-    /// Every ID an acknowledged commit returned, in order.
+    /// Every object and dataset ID an acknowledged commit returned, in order.
     acked_ids: Vec<u64>,
-    /// The device's operation count once the datasets exist.
-    setup_ops: usize,
+    /// The device's operation count once format and mount are done: crash points start at
+    /// the commit that creates the datasets.
+    first_op: usize,
 }
 
-fn crash_run(config: FaultConfig, faults: ObjectFaults) -> Result<CrashRun, String> {
+/// Runs the crash workload. With `check_clean`, an acknowledged ID at or below an earlier
+/// one fails the run itself.
+fn crash_run(
+    config: FaultConfig,
+    faults: ObjectFaults,
+    check_clean: bool,
+) -> Result<CrashRun, String> {
+    let clean = config.power_loss.is_none();
     let device = CRASH_DISK.device(config);
     let mut run = CrashRun {
         device: device.clone(),
@@ -2111,7 +2301,7 @@ fn crash_run(config: FaultConfig, faults: ObjectFaults) -> Result<CrashRun, Stri
         in_flight: Some(1),
         models: BTreeMap::new(),
         acked_ids: Vec::new(),
-        setup_ops: 0,
+        first_op: 0,
     };
     let mut model = Model {
         generation: 1,
@@ -2127,6 +2317,7 @@ fn crash_run(config: FaultConfig, faults: ObjectFaults) -> Result<CrashRun, Stri
     let Ok(mut volume) = Volume::mount(device.clone(), MountOptions::default()) else {
         return Ok(run);
     };
+    run.first_op = device.log().len();
     let mut steps: Vec<Option<&[CrashOp]>> = vec![None];
     steps.extend(CRASH_STEPS.iter().map(|step| Some(*step)));
     for step in steps {
@@ -2135,8 +2326,8 @@ fn crash_run(config: FaultConfig, faults: ObjectFaults) -> Result<CrashRun, Stri
         let generation = base + 1;
         match step {
             None => {
-                next.create_dataset(A, generation);
-                next.create_dataset(B, generation);
+                next.create_dataset(generation);
+                next.create_dataset(generation);
             }
             Some(ops) => {
                 for op in ops {
@@ -2149,9 +2340,9 @@ fn crash_run(config: FaultConfig, faults: ObjectFaults) -> Result<CrashRun, Stri
             w.inject_faults(faults);
             match step {
                 None => {
-                    w.create_dataset(A, DatasetClass::User, 1)?;
-                    w.create_dataset(B, DatasetClass::App, 2)?;
-                    Ok(Vec::new())
+                    let a = w.create_dataset(DatasetClass::User, 1)?;
+                    let b = w.create_dataset(DatasetClass::App, 2)?;
+                    Ok(vec![a.dataset, b.dataset])
                 }
                 Some(ops) => {
                     let mut ids = Vec::new();
@@ -2170,7 +2361,7 @@ fn crash_run(config: FaultConfig, faults: ObjectFaults) -> Result<CrashRun, Stri
                 },
             )) if got == generation => {
                 for id in ids {
-                    if run.acked_ids.iter().any(|acked| *acked >= id) {
+                    if check_clean && run.acked_ids.iter().any(|acked| *acked >= id) {
                         return Err(format!(
                             "ID {id:#x} is not above every acknowledged one {:x?}",
                             run.acked_ids
@@ -2181,12 +2372,19 @@ fn crash_run(config: FaultConfig, faults: ObjectFaults) -> Result<CrashRun, Stri
                 run.acked = Some(generation);
                 run.models.insert(generation, next.clone());
                 model = next;
-                if step.is_none() {
-                    run.setup_ops = device.log().len();
-                }
             }
             Ok((_, committed)) => return Err(format!("committed {committed:?}")),
-            Err(_) => {
+            Err(error) => {
+                // Without its own check (a negative control) the clean run ends at the first
+                // refused step; its crash points before that are what the control checks.
+                if clean && !check_clean {
+                    return Ok(run);
+                }
+                if clean {
+                    return Err(format!(
+                        "the clean run failed at generation {generation}: {error:?}"
+                    ));
+                }
                 run.in_flight = Some(generation);
                 run.models.insert(generation, next);
                 return Ok(run);
@@ -2218,27 +2416,38 @@ fn check_crash_image(run: &CrashRun, image: &[u8], faults: ObjectFaults) -> Resu
         return Err(format!("generation {found}: the namespace differs"));
     }
     fs.namespace_check()?;
-    if datasets.is_empty() {
-        fs.commit(|w| w.create_dataset(A, DatasetClass::User, 1))
-            .map_err(|e| format!("{e:?}"))?;
-    }
-    let root = fs.root(A);
+    // A new dataset and a new object: neither ID may repeat or fall below one acknowledged.
+    let dataset = fs
+        .commit(|w| w.create_dataset(DatasetClass::Scratch, 9))
+        .map_err(|e| format!("probe dataset: {e:?}"))?
+        .dataset;
     let probe = fs
-        .make(A, root, "probe", ObjectKind::File)
+        .make(dataset, dataset, "probe", ObjectKind::File)
         .map_err(|e| format!("probe: {e:?}"))?;
-    if run.acked_ids.iter().any(|acked| *acked >= probe.id) {
-        return Err(format!(
-            "after the crash the new ID {:#x} is not above every acknowledged one {:x?}",
-            probe.id, run.acked_ids
-        ));
+    let in_a = match datasets.first() {
+        Some(&a) => Some(
+            fs.make(a, a, "probe", ObjectKind::File)
+                .map_err(|e| format!("probe in A: {e:?}"))?
+                .id,
+        ),
+        None => None,
+    };
+    for id in [Some(dataset), Some(probe.id), in_a].into_iter().flatten() {
+        if run.acked_ids.iter().any(|acked| *acked >= id) {
+            return Err(format!(
+                "after the crash the new ID {id:#x} is not above every acknowledged one {:x?}",
+                run.acked_ids
+            ));
+        }
     }
     fs.namespace_check()
 }
 
-/// Crashes the workload at every write and flush boundary after format, persisting none,
-/// all and three random subsets of the pending sector patches.
-fn check_crashes(faults: ObjectFaults) -> Result<(usize, usize), String> {
-    let clean = crash_run(FaultConfig::default(), faults)?;
+/// Crashes the workload at every write and flush boundary after format (the dataset-creating
+/// commit included), persisting none, all and three random subsets of the pending sector
+/// patches.
+fn check_crashes(faults: ObjectFaults, check_clean: bool) -> Result<(usize, usize), String> {
+    let clean = crash_run(FaultConfig::default(), faults, check_clean)?;
     if clean.in_flight.is_some() {
         return Err("the clean run failed".into());
     }
@@ -2246,7 +2455,7 @@ fn check_crashes(faults: ObjectFaults) -> Result<(usize, usize), String> {
     let log = clean.device.log().len();
     let mut points = 0;
     let mut cases = 0;
-    for at in clean.setup_ops..=log {
+    for at in clean.first_op..=log {
         let config = FaultConfig {
             power_loss: Some(PowerLoss {
                 at: OpRef::Op(at),
@@ -2254,7 +2463,7 @@ fn check_crashes(faults: ObjectFaults) -> Result<(usize, usize), String> {
             }),
             ..FaultConfig::default()
         };
-        let run = crash_run(config, faults)?;
+        let run = crash_run(config, faults, check_clean)?;
         points += 1;
         let pending = run.device.pending();
         let mut plans: Vec<Vec<CrashStep>> = vec![
@@ -2275,7 +2484,7 @@ fn check_crashes(faults: ObjectFaults) -> Result<(usize, usize), String> {
 #[test]
 fn ids_after_a_crash_stay_above_every_acknowledged_one() {
     let started = std::time::Instant::now();
-    let (points, cases) = check_crashes(no_faults()).unwrap();
+    let (points, cases) = check_crashes(no_faults(), true).unwrap();
     assert!(points > 50, "{points} crash points");
     eprintln!(
         "{points} crash points, {cases} cases in {:.2?}",
@@ -2289,11 +2498,13 @@ fn negative_control_ids_from_data_history_repeat_an_acknowledged_id() {
         ids_from_data_history: true,
         ..no_faults()
     };
-    let result = check_crashes(faults);
+    // The clean run's own check is off: the reuse must show at a crash point, after the
+    // remount.
+    let result = check_crashes(faults, false);
     assert!(
         result
             .as_ref()
-            .is_err_and(|e| e.contains("not above every acknowledged")),
+            .is_err_and(|e| e.contains("crash at operation") && e.contains("after the crash")),
         "{result:?}"
     );
 }
@@ -2325,5 +2536,301 @@ fn engine_errors_map_onto_the_v2_status_codes() {
     assert_eq!(
         ObjectError::from(SlateError::TransactionTooLarge),
         ObjectError::TooLarge
+    );
+}
+
+// ---------------------------------------------------------------------------------------
+// Review fixes: one volume record per transaction, half-applied operations, feature bits,
+// the depth-walk cap and record checks.
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn the_volume_record_has_one_copy_per_transaction_and_never_goes_down() {
+    let mut fs = Fs::new(no_faults());
+    let root = fs.root(A);
+    let before = fs.read(|r| r.volume_record()).unwrap();
+    // The object layer raises the high-water; a later writer in the same transaction sees it.
+    fs.volume
+        .commit(|tx| {
+            let made = {
+                let mut w = ObjectWriter::new(tx.parts(), &Nfc).unwrap();
+                w.create(&Scope::dataset(A), root, b"f", ObjectKind::File, None)
+                    .unwrap()
+            };
+            let record = tx.volume_record();
+            assert_eq!(record.object_epoch_high_water, made.epoch);
+            tx.set_volume_record(VolumeRecord {
+                boot_epoch: record.boot_epoch + 1,
+                ..record
+            })
+        })
+        .unwrap();
+    let after = fs.read(|r| r.volume_record()).unwrap();
+    assert_eq!(
+        (after.object_epoch_high_water, after.boot_epoch),
+        (before.object_epoch_high_water + 1, before.boot_epoch + 1)
+    );
+    fs.namespace_check().unwrap();
+    // Lowering a high-water is refused, through the setter and through a raw tree write.
+    let generation = fs.volume.generation();
+    let lowered = VolumeRecord {
+        object_epoch_high_water: after.object_epoch_high_water - 1,
+        ..after
+    };
+    let through_setter = fs.volume.commit(|tx| tx.set_volume_record(lowered));
+    assert_eq!(through_setter.err(), Some(SlateError::HighWaterRewound));
+    let raw = fs.volume.commit(|tx| {
+        let parts = tx.parts();
+        parts.security.insert(
+            parts.store,
+            parts.space,
+            parts.generation,
+            &VOLUME_RECORD_KEY,
+            &lowered.encode(),
+        )?;
+        Ok(())
+    });
+    assert_eq!(raw.err(), Some(SlateError::HighWaterRewound));
+    for rewound in [
+        VolumeRecord {
+            boot_epoch: 0,
+            ..after
+        },
+        VolumeRecord {
+            extent_id_high_water: 0,
+            ..VolumeRecord {
+                extent_id_high_water: 5,
+                ..after
+            }
+        },
+    ] {
+        if rewound.boot_epoch < after.boot_epoch {
+            let result = fs.volume.commit(|tx| tx.set_volume_record(rewound));
+            assert_eq!(result.err(), Some(SlateError::HighWaterRewound));
+        }
+    }
+    assert_eq!(fs.volume.generation(), generation);
+}
+
+#[test]
+fn an_operation_that_fails_after_writing_poisons_its_transaction() {
+    let faults = ObjectFaults {
+        fail_after_fence: true,
+        ..no_faults()
+    };
+    let mut fs = Fs::new(faults);
+    let root = fs.root(A);
+    let doomed = fs.file(A, root, "doomed");
+    let scope = Scope::dataset(A);
+    let generation = fs.volume.generation();
+    // A builder that catches the error and goes on (a group commit) cannot publish it.
+    let result = fs.commit(|w| {
+        assert_eq!(
+            w.remove(&scope, root, b"doomed", None).err(),
+            Some(ObjectError::NoSpace)
+        );
+        assert_eq!(w.poisoned(), Some(ObjectError::NoSpace));
+        assert_eq!(
+            w.create(&scope, root, b"later", ObjectKind::File, None)
+                .err(),
+            Some(ObjectError::NoSpace)
+        );
+        Ok(())
+    });
+    assert_eq!(result.err(), Some(ObjectError::NoSpace));
+    assert_eq!(fs.volume.generation(), generation);
+    // Nothing of it landed: the file is live and unfenced.
+    assert_eq!(
+        fs.read(|r| r.open(&scope, doomed.id, doomed.epoch))
+            .map(|i| i.id),
+        Ok(doomed.id)
+    );
+    // Nor through a raw commit that ignores the writer's error.
+    let raw = fs.volume.commit(|tx| {
+        let mut w = ObjectWriter::new(tx.parts(), &Nfc).unwrap();
+        w.inject_faults(faults);
+        assert!(w.remove(&scope, root, b"doomed", None).is_err());
+        Ok(())
+    });
+    assert_eq!(raw.err(), Some(SlateError::TransactionFailed));
+    assert_eq!(fs.volume.generation(), generation);
+    fs.namespace_check().unwrap();
+}
+
+#[test]
+fn a_refusal_before_any_write_does_not_poison() {
+    let mut fs = Fs::new(no_faults());
+    let root = fs.root(A);
+    let scope = Scope::dataset(A);
+    let made = fs
+        .commit(|w| {
+            assert_eq!(
+                w.remove(&scope, root, b"missing", None).err(),
+                Some(ObjectError::NotFound)
+            );
+            assert_eq!(
+                w.create(&scope, root, b".", ObjectKind::File, None).err(),
+                Some(ObjectError::InvalidName)
+            );
+            assert_eq!(w.poisoned(), None);
+            w.create(&scope, root, b"ok", ObjectKind::File, None)
+        })
+        .unwrap();
+    assert_eq!(
+        fs.read(|r| r.lookup(&scope, root, b"ok")).unwrap().id,
+        made.id
+    );
+}
+
+/// Sets `bits` in the feature word at `offset` of both copies of the newest selector.
+fn set_newest_features(fs: Fs, offset: usize, bits: u64) -> FaultDevice {
+    let slot = fs.volume.generation() % 2;
+    let mut device = fs.volume.into_device();
+    for copy in 0..2 {
+        let lba = DISK.selector_lba(slot, copy);
+        let mut sector = vec![0u8; DISK.sector as usize];
+        device.read_blocks(lba, 1, &mut sector).unwrap();
+        let word = u64::from_le_bytes(sector[offset..offset + 8].try_into().unwrap()) | bits;
+        sector[offset..offset + 8].copy_from_slice(&word.to_le_bytes());
+        sector[SELECTOR_CRC_OFFSET..SELECTOR_CRC_OFFSET + 4].fill(0);
+        let crc = crc32c(&sector);
+        sector[SELECTOR_CRC_OFFSET..SELECTOR_CRC_OFFSET + 4].copy_from_slice(&crc.to_le_bytes());
+        device.write_blocks(lba, 1, &sector).unwrap();
+    }
+    device.flush().unwrap();
+    device
+}
+
+#[test]
+fn an_unknown_feature_bit_on_a_volume_with_objects_refuses_the_mount() {
+    // An incompatible bit this engine does not know: no mount at all (the rule new record
+    // tags and flags must follow, section 4).
+    let (fs, _, _, _) = small_tree();
+    let unknown = 1u64 << 62;
+    let generation = fs.volume.generation();
+    let device = set_newest_features(fs, 72, unknown);
+    let refused = Volume::mount(device, MountOptions::default()).map(|_| ());
+    assert_eq!(
+        refused.map_err(|failure| failure.error),
+        Err(SlateError::UnknownIncompatibleFeatures {
+            generation,
+            unknown
+        })
+    );
+    // A read-only-compatible bit it does not know: reads only.
+    let (fs, _, d, f) = small_tree();
+    let device = set_newest_features(fs, 64, 1u64 << 62);
+    let mut volume = Volume::mount(device, MountOptions::default()).unwrap();
+    let scope = Scope::dataset(A);
+    assert_eq!(
+        read_objects(&mut volume, &Nfc, |r| r.lookup(&scope, d.id, b"f")).map(|i| i.id),
+        Ok(f.id)
+    );
+    let write = commit_objects(&mut volume, &Nfc, |w| {
+        w.create(&scope, d.id, b"g", ObjectKind::File, None)
+    });
+    assert_eq!(write.err(), Some(ObjectError::Unsupported));
+}
+
+#[test]
+fn the_depth_walk_of_a_move_is_capped_and_refused_before_any_write() {
+    let mut fs = Fs::new(no_faults());
+    let root = fs.root(A);
+    let s = fs.folder(A, root, "s");
+    let t = fs.folder(A, root, "t");
+    let scope = Scope::dataset(A);
+    let total = MAX_DEPTH_WALK_ENTRIES + 1;
+    for batch in (0..total).collect::<Vec<_>>().chunks(512) {
+        fs.commit(|w| {
+            for index in batch {
+                let name = format!("f{index:05}");
+                w.create(&scope, s.id, name.as_bytes(), ObjectKind::File, None)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+    // One entry past the cap: refused, and nothing written.
+    let generation = fs.volume.generation();
+    assert_eq!(
+        fs.rename(A, (root, "s"), (t.id, "s"), false).err(),
+        Some(ObjectError::TooLarge)
+    );
+    assert_eq!(fs.volume.generation(), generation);
+    // At the cap: the move goes through.
+    fs.commit(|w| w.remove(&scope, s.id, b"f00000", None))
+        .unwrap();
+    let moved = fs.rename(A, (root, "s"), (t.id, "s"), false).unwrap();
+    assert_eq!(moved.object.parent, t.id);
+    // A move that does not deepen the folder walks nothing, whatever its size.
+    fs.file(A, s.id, "f00000");
+    fs.rename(A, (t.id, "s"), (root, "s"), false).unwrap();
+}
+
+#[test]
+fn records_breaking_the_name_rule_or_from_the_future_are_corrupt() {
+    let scope = Scope::dataset(A);
+    // A stored name holding `/`.
+    let (mut fs, _, _, f) = small_tree();
+    let mut value = raw_data(&mut fs.volume, A, &object_key(f.id)).unwrap();
+    let fixed = value.len() - 1;
+    value.truncate(fixed);
+    value[34..36].copy_from_slice(&3u16.to_le_bytes());
+    value.extend_from_slice(b"a/b");
+    plant_data(&mut fs.volume, A, &object_key(f.id), Some(&value), None);
+    assert_eq!(
+        fs.read(|r| r.inspect(&scope, f.id)).err(),
+        Some(ObjectError::Corrupt)
+    );
+    // A revision after the generation read.
+    let (mut fs, _, _, f) = small_tree();
+    let mut value = raw_data(&mut fs.volume, A, &object_key(f.id)).unwrap();
+    let future = fs.volume.generation() + 100;
+    value[17..25].copy_from_slice(&future.to_le_bytes());
+    plant_data(&mut fs.volume, A, &object_key(f.id), Some(&value), None);
+    assert_eq!(
+        fs.read(|r| r.inspect(&scope, f.id)).err(),
+        Some(ObjectError::Corrupt)
+    );
+    assert_eq!(fs.findings().err(), Some(ObjectError::Corrupt));
+    // An empty directory value is corrupt, not an unknown version.
+    let (mut fs, ..) = small_tree();
+    let result = fs.volume.commit(|tx| {
+        {
+            let parts = tx.parts();
+            parts.directory.insert(
+                parts.store,
+                parts.space,
+                parts.generation,
+                &directory_key(MISSING),
+                &[],
+            )?;
+        }
+        let mut w = ObjectWriter::new(tx.parts(), &Nfc).unwrap();
+        assert_eq!(
+            w.reader().dataset(MISSING).err(),
+            Some(ObjectError::Corrupt)
+        );
+        Err(SlateError::Unsupported)
+    });
+    assert_eq!(result.err(), Some(SlateError::Unsupported));
+}
+
+#[test]
+fn the_scrub_reports_a_tombstone_above_the_high_water() {
+    let (mut fs, root, _, _) = small_tree();
+    let ahead = OBJECT_ID_BASE + 0x9999;
+    let mut fence = vec![RECORD_VERSION];
+    fence.extend_from_slice(&1u64.to_le_bytes());
+    fence.extend_from_slice(&root.to_le_bytes());
+    fence.push(1);
+    plant_security(&mut fs.volume, &tombstone_key(A, ahead, 1), &fence);
+    let findings = fs.findings().unwrap();
+    assert_eq!(
+        findings,
+        vec![NamespaceFinding::AboveHighWater {
+            dataset: A,
+            object: ahead,
+        }]
     );
 }
