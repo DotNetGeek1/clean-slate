@@ -798,8 +798,12 @@ struct Session {
 
 /// The admitted sessions, sorted by ID with no duplicates, found by binary search (#711): a
 /// sorted `Vec` rather than a `BTreeMap`. Inserting and removing move the entries after the
-/// slot, which stays cheap because the set holds at most `max_sessions`, at most
-/// [`MAX_SESSIONS`], the count `admit` enforces before it inserts.
+/// slot, which stays cheap while the set is small. `admit` counts a new session against
+/// `max_sessions` (at most [`MAX_SESSIONS`]) but lets in, without the count, a session that
+/// already has a durable outcome record of this boot; so the coordinator's own bound is the
+/// larger of `max_sessions` and this boot's durable sessions. The storage service caps the
+/// sessions it admits at `MAX_SESSIONS` before it calls `admit` (its `holders` check). Above
+/// the bound inserts only get slower; the result is the same.
 #[derive(Debug, Default)]
 struct Sessions(Vec<(SessionId, Session)>);
 
@@ -829,15 +833,12 @@ impl Sessions {
         }
     }
 
-    /// Removes `session`. Memory is given back as sessions go (once a quarter of the
-    /// capacity is in use, it shrinks to twice the length), as a map's nodes would be: ended
-    /// sessions keep nothing.
+    /// Removes `session`, giving spare memory back as sessions go ([`give_back_spare`]): the
+    /// removal never fails or aborts for want of memory, as a map's could not.
     fn remove(&mut self, session: &SessionId) {
         if let Ok(at) = self.at(session) {
             self.0.remove(at);
-            if self.0.len() <= self.0.capacity() / 4 {
-                self.0.shrink_to(self.0.len() * 2);
-            }
+            give_back_spare(&mut self.0);
         }
     }
 
@@ -922,8 +923,11 @@ pub struct Coordinator<D, N> {
     released: Vec<SessionId>,
     /// Begun operations, in `OperationId` order (IDs are handed out increasing and pushed at
     /// the end, as a map keyed by ID would iterate them), found linearly (#711): at most one
-    /// per admitted session (`begin` refuses a session with one outstanding), so at most
-    /// `max_sessions`, at most [`MAX_SESSIONS`], the count `admit` enforces.
+    /// per admitted session (`begin` refuses a session with one outstanding), so no more than
+    /// the admitted sessions: the larger of `max_sessions` (at most [`MAX_SESSIONS`]) and this
+    /// boot's durable sessions, which `admit` lets in without the count; the storage service
+    /// caps the sessions it admits at `MAX_SESSIONS`. Above that a find only gets slower; the
+    /// result is the same.
     building: Vec<Pending>,
     queue: VecDeque<Pending>,
     next_operation: u64,
@@ -1551,8 +1555,8 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
     }
 
     /// Removes the begun `operation` ([`ObjectError::InvalidName`] if there is none), keeping
-    /// the rest in order. Memory is given back as the entries go (once a quarter of the
-    /// capacity is in use, it shrinks to twice the length), as a map's nodes would be.
+    /// the rest in order, giving spare memory back as operations go ([`give_back_spare`]):
+    /// the removal never fails or aborts for want of memory, as a map's could not.
     fn take_begun(&mut self, operation: OperationId) -> Result<Pending, ObjectError> {
         let at = self
             .building
@@ -1560,9 +1564,7 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
             .position(|pending| pending.operation == operation)
             .ok_or(ObjectError::InvalidName)?;
         let pending = self.building.remove(at);
-        if self.building.len() <= self.building.capacity() / 4 {
-            self.building.shrink_to(self.building.len() * 2);
-        }
+        give_back_spare(&mut self.building);
         Ok(pending)
     }
 
@@ -2230,6 +2232,27 @@ pub fn check_outcome_records<D: BlockDevice>(volume: &mut Volume<D>) -> Result<u
     durable_sessions(volume).map(|found| found.len())
 }
 
+/// Gives a vector's spare memory back after a removal, as a map's nodes would be (#711): once
+/// a quarter or less of the capacity is in use, it comes down to twice the length, the
+/// entries in the same order; an empty vector is freed outright. It never fails or aborts for
+/// want of memory: the smaller block is reserved fallibly (the service's allocator has no
+/// `realloc`, so shrinking in place would allocate), and when it cannot be had the vector and
+/// its capacity are simply kept.
+fn give_back_spare<T>(items: &mut Vec<T>) {
+    if items.len() > items.capacity() / 4 {
+        return;
+    }
+    if items.is_empty() {
+        *items = Vec::new();
+        return;
+    }
+    let mut smaller = Vec::new();
+    if smaller.try_reserve_exact(items.len() * 2).is_ok() {
+        smaller.append(items);
+        *items = smaller;
+    }
+}
+
 /// Applies an operation's mutations in order; on failure, the index of the one that failed.
 fn run_operation(
     writer: &mut ObjectWriter<'_>,
@@ -2386,6 +2409,11 @@ mod tests {
         for number in 0..MAX_SESSIONS as u64 - 10 {
             sessions.remove(&SessionId::new(1, number));
             assert!(sessions.0.capacity() < 4 * (sessions.0.len() + 1));
+            // The sessions left are still in order after each shrink.
+            assert!(sessions.keys().eq((number + 1..MAX_SESSIONS as u64)
+                .map(|left| SessionId::new(1, left))
+                .collect::<Vec<_>>()
+                .iter()));
         }
         for number in MAX_SESSIONS as u64 - 10..MAX_SESSIONS as u64 {
             sessions.remove(&SessionId::new(1, number));
