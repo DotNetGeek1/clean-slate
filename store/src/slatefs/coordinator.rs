@@ -165,7 +165,9 @@ use super::objects::{
     ObjectWriter, Rename, Renamed, Scope, MAX_NAME_BYTES,
 };
 use super::orphans::{check_orphan_state, has_eligible_orphans, MAX_TEMPORARIES, ORPHAN_BATCH};
-use super::planner::MAX_PAYLOAD_PAGES;
+use super::planner::{
+    EMERGENCY_HEADROOM_PAGES, MAX_METADATA_PAGES, MAX_PAYLOAD_PAGES, MIN_NEXT_COMMIT_PAGES,
+};
 use super::scrub::RECORD_VERSION;
 use super::tree::BTree;
 use super::volume::{Committed, Transaction, Volume};
@@ -674,6 +676,65 @@ pub const HOUSEKEEPING_FAILURE_BOUND: u32 = 3;
 /// The highest per-session limit of live temporaries a coordinator accepts.
 pub const MAX_TEMPORARIES_LIMIT: usize = 64;
 
+/// Pages kept for session abandonment (#717) per abandonment commit, on volumes of 64 MiB
+/// and up (smaller ones keep less, below): a client group commit
+/// that lowers S = free + retired may not leave S below twice the live commit floor plus
+/// [`abandonment_reserve`] of the coordinator's temporary limit. Abandonment, retirement,
+/// orphan cleanup and `start_boot` keep the planner's rules unchanged and may spend it.
+///
+/// Derivation. One abandonment commit handles at most [`ORPHAN_BATCH`] temporaries and,
+/// like every transaction, holds at most [`MAX_METADATA_PAGES`] new metadata pages, its pool
+/// included, and it allocates no payload. So it consumes at most `M` = `MAX_METADATA_PAGES`
+/// pages and lowers S by at most `M`. Started from S(N) >= 2 * floor + `M` (what the last
+/// client commit that lowered S left; nothing else lowers it below that but housekeeping and
+/// abandonment), it passes the planner's three rules when the floor of N + 1 is no higher
+/// than that of N: rule 1, F(N + 1) = S(N) - consumed >= 2 * floor >= floor; rule 2 (if it
+/// grows), F(N + 1) >= 2 * floor >= 2 * [`MIN_NEXT_COMMIT_PAGES`] >=
+/// [`EMERGENCY_HEADROOM_PAGES`]; rule 3, S(N + 1) >= 2 * floor. A session at the limit `L`
+/// needs ceil(`L` / [`ORPHAN_BATCH`]) such commits, hence [`abandonment_reserve`].
+///
+/// Smaller volumes keep less (owner decision, 2026-12-08): the base reserve is the smaller of
+/// this bound and 1/[`RESERVE_VOLUME_DIVISOR`] of the volume's pages, the same 1.56% share
+/// the bound is of a [`RESERVE_FULL_VOLUME_PAGES`] (64 MiB) volume. Nothing is stored on disk;
+/// it is computed from the mounted volume's page count.
+///
+/// What is guaranteed, exactly: on volumes of [`RESERVE_FULL_VOLUME_PAGES`] pages (64 MiB)
+/// and up, one worst-case session end, when its pages can be taken from F(N) (the
+/// abandonment takes new pages from F(N) only, and R(N) joins F at the next commit). Below
+/// 64 MiB nothing is proved: what the smaller reserve covers is measured only. Below about
+/// 5 MiB (1,280 pages) the reserve is under the 17 to 20 pages one end was measured to
+/// consume, so there is no guarantee and a session end on a full volume can still be refused
+/// for space as before #717 (4 pages on a 256-page volume). On every size, further ends rely
+/// on the cleanup after an end returning space before the next one: measured, not proved
+/// (tombstones are never removed).
+pub const ABANDONMENT_RESERVE_PAGES: u64 = MAX_METADATA_PAGES;
+/// The volume size, in pages, from which the base reserve is the whole of
+/// [`ABANDONMENT_RESERVE_PAGES`]: 16,384 pages of 4 KiB, 64 MiB.
+pub const RESERVE_FULL_VOLUME_PAGES: u64 = 16_384;
+/// Below [`RESERVE_FULL_VOLUME_PAGES`], the base reserve is the volume's page count divided
+/// by this: 64, so that 16,384 / 64 = [`ABANDONMENT_RESERVE_PAGES`] and the share is the same
+/// on both sides of the threshold.
+pub const RESERVE_VOLUME_DIVISOR: u64 = 64;
+const _: () = assert!(2 * MIN_NEXT_COMMIT_PAGES >= EMERGENCY_HEADROOM_PAGES);
+const _: () =
+    assert!(RESERVE_FULL_VOLUME_PAGES / RESERVE_VOLUME_DIVISOR == ABANDONMENT_RESERVE_PAGES);
+
+/// The reserve a coordinator on a volume of `page_count` pages, with temporary limit
+/// `max_temporaries`, keeps from its client commits: min([`ABANDONMENT_RESERVE_PAGES`],
+/// `page_count` / [`RESERVE_VOLUME_DIVISOR`]) for each abandonment commit a session at that
+/// limit needs (on 64 MiB and up: 256 pages at the default 16, 1,024 at
+/// [`MAX_TEMPORARIES_LIMIT`]).
+pub const fn abandonment_reserve(page_count: u64, max_temporaries: usize) -> u64 {
+    let base = page_count / RESERVE_VOLUME_DIVISOR;
+    let base = if base < ABANDONMENT_RESERVE_PAGES {
+        base
+    } else {
+        ABANDONMENT_RESERVE_PAGES
+    };
+    let commits = max_temporaries.div_ceil(ORPHAN_BATCH) as u64;
+    commits.saturating_mul(base)
+}
+
 impl Default for CoordinatorOptions {
     fn default() -> Self {
         Self {
@@ -707,6 +768,8 @@ pub struct CoordinatorFaults {
     /// Every orphan cleanup batch is refused for space before writing, as the planner's
     /// `NoSpace` refuses a batch on a full volume (#545).
     pub cleanup_refused_for_space: bool,
+    /// Negative control (#717): client commits keep no abandonment reserve.
+    pub no_abandonment_reserve: bool,
 }
 
 #[cfg(not(feature = "test-hooks"))]
@@ -733,6 +796,9 @@ impl CoordinatorFaults {
     const fn cleanup_refused_for_space(self) -> bool {
         self.cleanup_refused_for_space
     }
+    const fn drops_abandonment_reserve(self) -> bool {
+        self.no_abandonment_reserve
+    }
 }
 
 #[cfg(not(feature = "test-hooks"))]
@@ -753,6 +819,9 @@ impl CoordinatorFaults {
         false
     }
     const fn cleanup_refused_for_space(self) -> bool {
+        false
+    }
+    const fn drops_abandonment_reserve(self) -> bool {
         false
     }
 }
@@ -1951,8 +2020,15 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         let mut not_opened = None;
         let mut orphaned = false;
         let mut generation = 0;
+        // Client groups keep the abandonment reserve (#717); retirement (no members) does not.
+        let reserve = if members.is_empty() || faults.drops_abandonment_reserve() {
+            0
+        } else {
+            abandonment_reserve(self.volume.allocator().page_count(), limit)
+        };
         let committed = self.volume.commit(|tx: &mut Transaction<'_, _>| {
             generation = tx.generation();
+            tx.parts().space.keep_reserve(reserve);
             {
                 let mut writer = match ObjectWriter::new(tx.parts(), names) {
                     Ok(writer) => writer,

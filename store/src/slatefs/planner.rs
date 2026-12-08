@@ -61,7 +61,9 @@
 //! 2. F(N + 1) >= [`EMERGENCY_HEADROOM_PAGES`] if the transaction grows (only a
 //!    transaction that does not grow may use the headroom); and
 //! 3. S(N + 1) >= twice that floor if S(N + 1) < S(N) (a transaction that lowers S leaves
-//!    enough for the smallest next commit to pass rule 1 itself).
+//!    enough for the smallest next commit to pass rule 1 itself), plus the reserve a caller
+//!    keeps with [`SpaceTransaction::keep_reserve`] (0 by default; the coordinator's client
+//!    commits keep the session-abandonment reserve, #717).
 //!
 //! The consumption bounds behind rules 1 and 2 are also checked before the pool and after
 //! every pool doubling, and a payload page is refused as soon as it, the metadata so far
@@ -749,6 +751,9 @@ pub struct SpaceTransaction {
     freed_payload: u64,
     #[cfg(feature = "test-hooks")]
     fault: Option<PlannerFault>,
+    /// Pages above twice the floor this transaction may not take from S when it lowers S
+    /// (rule 3 extended, [`SpaceTransaction::keep_reserve`]); 0 unless a caller sets it.
+    kept_reserve: u64,
 }
 
 impl SpaceTransaction {
@@ -783,6 +788,7 @@ impl SpaceTransaction {
             freed_payload: 0,
             #[cfg(feature = "test-hooks")]
             fault: None,
+            kept_reserve: 0,
         };
         transaction.read_ahead(store, &tree, CANDIDATE_PAGES)?;
         Ok(transaction)
@@ -841,6 +847,15 @@ impl SpaceTransaction {
     #[cfg(feature = "test-hooks")]
     pub fn inject_planner_fault(&mut self, fault: PlannerFault) {
         self.fault = Some(fault);
+    }
+
+    /// Keeps `pages` out of this transaction's reach when it lowers S: rule 3 becomes
+    /// S(N + 1) >= twice the floor plus `pages`, the floor being the live one computed for
+    /// N + 1. A transaction that does not lower S is not affected, and neither are rules 1
+    /// and 2. The commit coordinator sets it on client group commits (#717), so the pages
+    /// stay for session abandonment and the housekeeping after it, which never set it.
+    pub fn keep_reserve(&mut self, pages: u64) {
+        self.kept_reserve = pages;
     }
 
     /// Whether a test armed the fault that drops a free range after the rebuild.
@@ -1283,9 +1298,12 @@ impl SpaceTransaction {
             .checked_add(next_retired.pages())
             .ok_or_else(internal)?;
         let lowers = reclaimable_after < self.reclaimable()?;
+        let kept = next_floor
+            .saturating_mul(2)
+            .saturating_add(self.kept_reserve);
         if free_read < next_floor
             || (grows && free_read < EMERGENCY_HEADROOM_PAGES)
-            || (lowers && reclaimable_after < next_floor.saturating_mul(2))
+            || (lowers && reclaimable_after < kept)
         {
             return Err(SlateError::NoSpace);
         }
