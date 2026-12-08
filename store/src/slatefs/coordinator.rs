@@ -165,7 +165,9 @@ use super::objects::{
     ObjectWriter, Rename, Renamed, Scope, MAX_NAME_BYTES,
 };
 use super::orphans::{check_orphan_state, has_eligible_orphans, MAX_TEMPORARIES, ORPHAN_BATCH};
-use super::planner::MAX_PAYLOAD_PAGES;
+use super::planner::{
+    EMERGENCY_HEADROOM_PAGES, MAX_METADATA_PAGES, MAX_PAYLOAD_PAGES, MIN_NEXT_COMMIT_PAGES,
+};
 use super::scrub::RECORD_VERSION;
 use super::tree::BTree;
 use super::volume::{Committed, Transaction, Volume};
@@ -674,6 +676,82 @@ pub const HOUSEKEEPING_FAILURE_BOUND: u32 = 3;
 /// The highest per-session limit of live temporaries a coordinator accepts.
 pub const MAX_TEMPORARIES_LIMIT: usize = 64;
 
+/// Pages kept for session abandonment (#717) per abandonment commit, on volumes of 64 MiB
+/// and up (smaller ones keep less, below): a client group commit
+/// that lowers S = free + retired may not leave S below twice the live commit floor plus
+/// [`abandonment_reserve`] of the coordinator's temporary limit. Abandonment, retirement,
+/// orphan cleanup and `start_boot` keep the planner's rules unchanged and may spend it.
+///
+/// Derivation. One abandonment commit handles at most [`ORPHAN_BATCH`] temporaries and,
+/// like every transaction, holds at most [`MAX_METADATA_PAGES`] new metadata pages, its pool
+/// included, and it allocates no payload. So it consumes at most `M` = `MAX_METADATA_PAGES`
+/// pages and lowers S by at most `M`. From S(N) >= 2 * floor + `M` it passes the planner's
+/// three rules when the floor of N + 1 is no higher than that of N: rule 1,
+/// F(N + 1) = S(N) - consumed >= 2 * floor >= floor; rule 2 (if it grows),
+/// F(N + 1) >= 2 * floor >= 2 * [`MIN_NEXT_COMMIT_PAGES`] >= [`EMERGENCY_HEADROOM_PAGES`];
+/// rule 3, S(N + 1) >= 2 * floor. A session at the limit `L` needs ceil(`L` /
+/// [`ORPHAN_BATCH`]) such commits, hence [`abandonment_reserve`].
+///
+/// Smaller volumes keep less (owner decision, 2026-12-08): the base reserve is the smaller of
+/// this bound and 1/[`RESERVE_VOLUME_DIVISOR`] of the volume's pages, the same 1.56% share
+/// the bound is of a [`RESERVE_FULL_VOLUME_PAGES`] (64 MiB) volume. Nothing is stored on disk;
+/// it is computed from the mounted volume's page count.
+///
+/// **The guarantee is conditional.** With the full reserve (volumes of
+/// [`RESERVE_FULL_VOLUME_PAGES`] pages, 64 MiB, and up), one worst-case session end commits
+/// IF all three hold:
+///
+/// 1. S >= 2 * floor + reserve when the end arrives. Client commits that lower S never take
+///    it below that (one that does not lower S can still drain F(N): item 2), but the exempt
+///    commits do, and nothing restores it until space is freed: a previous
+///    session end (its tombstones and fences are permanent); after a reboot, orphan
+///    cleanup's earlier-boot phase, which abandons the earlier boot's temporaries in batches
+///    of [`ORPHAN_BATCH`] before it frees anything (up to every session's limit of them);
+///    retirement of outcome records; `start_boot`'s commit. A volume filled by an engine
+///    before #717, or by the offline migration, can arrive below the reserve already.
+/// 2. F(N) can supply the abandonment's pages. A commit takes new pages from F(N) only, and
+///    the reserve is counted in S; when F(N) is short, [`Coordinator::end_session`] publishes
+///    one reclaim (R(N) into F) and retries once, when R(N) is not empty and no reclaim
+///    already failed to help at this generation. What remains: the reclaim itself must pass
+///    rule 1, and a second shortage in the same call is not retried.
+/// 3. The floor does not rise between the last client commit and the end (`commit_floor`
+///    can rise on a fragmented free tree).
+///
+/// Below 64 MiB nothing is proved: what the smaller reserve covers is measured only. Below
+/// about 5 MiB (1,280 pages) the reserve is under what one end was measured to consume (17
+/// to 20 pages for temporaries made together; 36 when they were spread among other files'
+/// tombstones, see `docs/SLATEFS-CORE.md`, the #717 entry), so there is no guarantee and a session end
+/// on a full volume can still be refused for space as before #717 (4 pages on a 256-page
+/// volume). On every size, further ends rely on the cleanup after an end returning space
+/// before the next one: measured, not proved.
+pub const ABANDONMENT_RESERVE_PAGES: u64 = MAX_METADATA_PAGES;
+/// The volume size, in pages, from which the base reserve is the whole of
+/// [`ABANDONMENT_RESERVE_PAGES`]: 16,384 pages of 4 KiB, 64 MiB.
+pub const RESERVE_FULL_VOLUME_PAGES: u64 = 16_384;
+/// Below [`RESERVE_FULL_VOLUME_PAGES`], the base reserve is the volume's page count divided
+/// by this: 64, so that 16,384 / 64 = [`ABANDONMENT_RESERVE_PAGES`] and the share is the same
+/// on both sides of the threshold.
+pub const RESERVE_VOLUME_DIVISOR: u64 = 64;
+const _: () = assert!(2 * MIN_NEXT_COMMIT_PAGES >= EMERGENCY_HEADROOM_PAGES);
+const _: () =
+    assert!(RESERVE_FULL_VOLUME_PAGES / RESERVE_VOLUME_DIVISOR == ABANDONMENT_RESERVE_PAGES);
+
+/// The reserve a coordinator on a volume of `page_count` pages, with temporary limit
+/// `max_temporaries`, keeps from its client commits: min([`ABANDONMENT_RESERVE_PAGES`],
+/// `page_count` / [`RESERVE_VOLUME_DIVISOR`]) for each abandonment commit a session at that
+/// limit needs (on 64 MiB and up: 256 pages at the default 16, 1,024 at
+/// [`MAX_TEMPORARIES_LIMIT`]).
+pub const fn abandonment_reserve(page_count: u64, max_temporaries: usize) -> u64 {
+    let base = page_count / RESERVE_VOLUME_DIVISOR;
+    let base = if base < ABANDONMENT_RESERVE_PAGES {
+        base
+    } else {
+        ABANDONMENT_RESERVE_PAGES
+    };
+    let commits = max_temporaries.div_ceil(ORPHAN_BATCH) as u64;
+    commits.saturating_mul(base)
+}
+
 impl Default for CoordinatorOptions {
     fn default() -> Self {
         Self {
@@ -707,6 +785,15 @@ pub struct CoordinatorFaults {
     /// Every orphan cleanup batch is refused for space before writing, as the planner's
     /// `NoSpace` refuses a batch on a full volume (#545).
     pub cleanup_refused_for_space: bool,
+    /// Negative control (#717): client commits keep no abandonment reserve.
+    pub no_abandonment_reserve: bool,
+    /// The first abandonment commit of every `end_session` call is refused for space before
+    /// writing, as the planner refuses one whose pages F(N) cannot supply (#717), so the
+    /// reclaim-and-retry path runs.
+    pub abandonment_refused_for_space: bool,
+    /// Every abandonment commit is refused for space before writing: a volume where session
+    /// ends stay refused (S below twice the floor), for the bound on futile reclaims (#717).
+    pub abandonment_always_refused_for_space: bool,
 }
 
 #[cfg(not(feature = "test-hooks"))]
@@ -733,6 +820,15 @@ impl CoordinatorFaults {
     const fn cleanup_refused_for_space(self) -> bool {
         self.cleanup_refused_for_space
     }
+    const fn drops_abandonment_reserve(self) -> bool {
+        self.no_abandonment_reserve
+    }
+    const fn abandonment_refused_for_space(self) -> bool {
+        self.abandonment_refused_for_space
+    }
+    const fn abandonment_always_refused_for_space(self) -> bool {
+        self.abandonment_always_refused_for_space
+    }
 }
 
 #[cfg(not(feature = "test-hooks"))]
@@ -753,6 +849,15 @@ impl CoordinatorFaults {
         false
     }
     const fn cleanup_refused_for_space(self) -> bool {
+        false
+    }
+    const fn drops_abandonment_reserve(self) -> bool {
+        false
+    }
+    const fn abandonment_refused_for_space(self) -> bool {
+        false
+    }
+    const fn abandonment_always_refused_for_space(self) -> bool {
         false
     }
 }
@@ -937,6 +1042,10 @@ pub struct Coordinator<D, N> {
     /// eligible orphan, and whenever a commit wrote a kind 1 record (a large unlink or an
     /// abandonment); cleared when a cleanup batch finds nothing left.
     orphans_waiting: bool,
+    /// The volume generation at which a session end's reclaim did not help (the retry after
+    /// it, or the reclaim itself, was refused for space, #717): no end reclaims again until
+    /// something else advances the generation.
+    futile_reclaim: Option<u64>,
     /// `Write` payload bytes held: staged in begun operations plus queued and not yet answered.
     held_payload: usize,
 
@@ -1148,6 +1257,7 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
             poisoned: false,
             faults,
             orphans_waiting,
+            futile_reclaim: None,
             held_payload: 0,
             cleanup_error: inconsistent,
             stranded: Vec::new(),
@@ -1360,14 +1470,45 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
     /// above the current cap is work, never corruption). A refusal (the device, the budget)
     /// leaves the session as it was, with those already fenced staying fenced; an
     /// inconsistent orphan state fails the coordinator closed.
+    ///
+    /// **Reclaim and retry once (#717).** The reserve client commits keep is counted in S, but
+    /// a commit takes new pages from F(N) only: right after a client commit that retired many
+    /// pages (a group of in-place overwrites, which does not lower S and so never meets the
+    /// reserve), F(N) can be short of what an abandonment needs while S is not. So when an
+    /// abandonment commit is refused for space before writing, one [`Volume::reclaim`] is
+    /// published (a generation with no caller changes: R(N) joins the free tree; it keeps no
+    /// reserve, writes nothing a client reads but the generation number, and nothing on a
+    /// client path calls it) and the same batch is tried once more. At most one reclaim per
+    /// `end_session` call; a refused retry (or a refused reclaim) stands and leaves the
+    /// session as it was; a reclaim that poisons the writer is
+    /// [`ObjectError::UnknownOutcome`], as any poisoned commit, and any other reclaim error
+    /// is returned as it is (a device error is not reported as `NoSpace`).
+    ///
+    /// **Bounded.** A reclaim costs a generation, so it is published only when it can help:
+    /// not when R(N) is empty (nothing to move into F), and not again at a generation where
+    /// a reclaim already failed to help (its retry, or the reclaim itself, was refused for
+    /// space). So repeated refused ends, of one session or many, publish at most one
+    /// generation until something else (a client commit, cleanup, retirement) advances the
+    /// volume; a refused end that does not reclaim writes nothing, as before #717. What it
+    /// does not fix: S itself below twice the floor (a floor that rose above S / 2, a volume
+    /// filled by the old rule or migrated below the reserve) still refuses the end; that
+    /// stall predates #717.
     fn abandon_temporaries(&mut self, session: &SessionId) -> Result<(), ObjectError> {
+        let mut reclaimed = false;
+        let mut attempts = 0u32;
         loop {
             let names: &dyn NameCheck = &self.names;
             let limit = self.options.max_temporaries;
+            let refuse_first = (attempts == 0 && self.faults.abandonment_refused_for_space())
+                || self.faults.abandonment_always_refused_for_space();
+            attempts = attempts.saturating_add(1);
             let mut failure = None;
             let mut inconsistent = false;
             let mut outcome = (0, false);
             let committed = self.volume.commit(|tx: &mut Transaction<'_, _>| {
+                if refuse_first {
+                    return Err(SlateError::NoSpace);
+                }
                 let mut writer = match ObjectWriter::new(tx.parts(), names) {
                     Ok(writer) => writer,
                     Err(error) => {
@@ -1406,6 +1547,41 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
                     let error = failure.unwrap_or(ObjectError::Corrupt);
                     self.fail_closed(error);
                     return Err(error);
+                }
+                // Refused for space before writing (by the planner, or a page the writer
+                // could not take; on this path no other `NoSpace` exists): reclaim once and
+                // retry the same batch, when a reclaim can help.
+                Err(error)
+                    if failure == Some(ObjectError::NoSpace)
+                        || (failure.is_none() && error == SlateError::NoSpace) =>
+                {
+                    let generation = self.volume.generation();
+                    let retired = self.volume.allocator().counters().retired;
+                    if reclaimed {
+                        // The retry after this call's reclaim was refused too: no more
+                        // reclaims until something else advances the generation.
+                        self.futile_reclaim = Some(generation);
+                        return Err(ObjectError::NoSpace);
+                    }
+                    // Nothing retired to move into F, or a reclaim already failed to help
+                    // at this generation: refused, nothing written (as before #717).
+                    if retired == 0 || self.futile_reclaim == Some(generation) {
+                        return Err(ObjectError::NoSpace);
+                    }
+                    reclaimed = true;
+                    match self.volume.reclaim() {
+                        Ok(_) => {}
+                        Err(_) if self.volume.is_poisoned() => {
+                            self.poisoned = true;
+                            return Err(ObjectError::UnknownOutcome);
+                        }
+                        Err(error) => {
+                            if error == SlateError::NoSpace {
+                                self.futile_reclaim = Some(generation);
+                            }
+                            return Err(error.into());
+                        }
+                    }
                 }
                 Err(error) => return Err(failure.unwrap_or_else(|| error.into())),
             }
@@ -2028,8 +2204,20 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         let mut not_opened = None;
         let mut orphaned = false;
         let mut generation = 0;
+        // Client groups keep the abandonment reserve (#717); retirement (no members) does not.
+        // It covers the whole group commit, the outcome records included: between 2 * floor
+        // and 2 * floor + reserve, a member whose only effect is recording its failure can be
+        // answered `Refused` unrecorded (nothing written, its sequence unused, safe to re-send)
+        // where a volume above the band records it, and a new session's first outcome record
+        // can refuse an operation that would otherwise commit (a remove of an empty file).
+        let reserve = if members.is_empty() || faults.drops_abandonment_reserve() {
+            0
+        } else {
+            abandonment_reserve(self.volume.allocator().page_count(), limit)
+        };
         let committed = self.volume.commit(|tx: &mut Transaction<'_, _>| {
             generation = tx.generation();
+            tx.parts().space.keep_reserve(reserve);
             {
                 let mut writer = match ObjectWriter::new(tx.parts(), names) {
                     Ok(writer) => writer,
