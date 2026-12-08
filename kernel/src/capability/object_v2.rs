@@ -244,7 +244,7 @@ impl ObjectRequestQueue {
         let (index, audit) = self.admit(client, false)?;
         // #710: the session's entry for its end, made at its first admission; with none free
         // the request is refused as a busy queue's is, and nothing is taken.
-        if !self.sessions.admit(client, attestation.session) {
+        if !self.sessions.admit(client, attestation.session, audit) {
             self.count_busy(Busy::Sessions);
             return Err(SyscallQueueError::QueueFull);
         }
@@ -1785,7 +1785,6 @@ mod tests {
             super::session::ServiceNext::Request(request, _) => {
                 panic!("request {} where a session end was due", request.request_id)
             }
-            super::session::ServiceNext::HeldBack => panic!("held back where an end was due"),
         }
     }
 
@@ -1997,19 +1996,18 @@ mod tests {
         assert_eq!(queue_mut().sessions.occupied(), 0);
     }
 
-    /// #710 M2, the bound through the queue, against a storage service that takes session ends
-    /// and never says it is done with any. The worst case the module documentation proves:
-    /// 24 sessions served while none had ended, all ending at once (24 ended entries, all
-    /// taken and never finished), then 24 new live sessions, the audit service's among them.
-    /// No admission is ever refused for want of an entry (`Busy::Sessions` stays 0), the table
-    /// never holds more than 48; requests are held back (`HeldBack`), never handed, while
-    /// ends are outstanding. Then a start-and-end storm of 500 sessions changes none of that.
-    /// Finishing the ends, which needs no request, lets requests flow again; a restart in
-    /// between re-hands the ends to the next instance, which is held back the same way.
+    /// #710 M2, the bound through the queue, against a storage service that takes every
+    /// session end and acknowledges none, with clients churning. New sessions fill the table
+    /// with ended entries (taken, never acknowledged) until the first v2 request of a new
+    /// session is refused `EAGAIN` (`Busy::Sessions`), one entry short of full: that one is kept
+    /// for the audit service (M3), whose new session then gets it. Meanwhile a session that has
+    /// its entry is still admitted and handed out, v1 traffic is untouched, a storm of new
+    /// sessions is refused without the table growing, and acknowledging one end frees one
+    /// entry for one new session.
     #[test]
-    fn a_service_that_never_finishes_its_ends_is_held_back_and_no_client_is_refused() {
-        use crate::limits::PROCESS_REGISTRY_CAPACITY as PROCESSES;
-        session_service();
+    fn a_service_that_never_acknowledges_refuses_new_sessions_only() {
+        use super::session::SESSION_ENDS_CAPACITY as CAPACITY;
+        let role = session_service();
         let buffer = SharedBufferId::new(1, 1).unwrap();
         let submit = |holder: u64, sequence: u64| {
             queue_mut().submit_v2(
@@ -2031,90 +2029,83 @@ mod tests {
                 .poll(HolderId(holder), request_id, &mut [])
                 .is_err());
         };
-        let held_back = |service: u64| {
-            matches!(
-                next_for(service),
-                Some(super::session::ServiceNext::HeldBack)
-            )
-        };
         let busy = || queue_mut().busy_count(Busy::Sessions);
         let table = || queue_mut().sessions.occupied();
 
-        // 24 sessions served while none has ended, all alive.
-        let first = 3000;
-        for holder in first..first + PROCESSES as u64 {
-            let request_id = submit(holder, 1).unwrap();
-            assert_eq!(handed_request(SESSION_SERVICE), request_id);
-            refuse_and_poll(holder, request_id);
-        }
-        // All 24 end at once; the service takes every end and finishes none.
-        for holder in first..first + PROCESSES as u64 {
-            queue_mut().reclaim_for_holder(HolderId(holder));
-        }
+        // A live session, served, that stays.
+        let live = 3000;
+        let request_id = submit(live, 1).unwrap();
+        assert_eq!(handed_request(SESSION_SERVICE), request_id);
+        refuse_and_poll(live, request_id);
+
+        // Churn: each new session served, its client killed with the request in service, the
+        // service completes it and takes the end, and never acknowledges it.
         let mut held = std::vec::Vec::new();
-        while let Some(end) = handed_end(SESSION_SERVICE) {
-            held.push(end.1);
-        }
-        assert_eq!(held.len(), PROCESSES);
-        // The worst moment: 23 new live sessions and the audit service's, whose first v2
-        // request comes through its kept slot: every one admitted, the table exactly full.
-        let mut live = std::vec::Vec::new();
-        for holder in 6000..6000 + PROCESSES as u64 - 1 {
-            assert!(queue_mut().sessions.admit(HolderId(holder), holder));
-            live.push(holder);
-        }
+        let mut holder = 4000;
+        let refused_at = loop {
+            match submit(holder, 1) {
+                Ok(request_id) => {
+                    assert_eq!(handed_request(SESSION_SERVICE), request_id);
+                    queue_mut().reclaim_for_holder(HolderId(holder));
+                    queue_mut().sessions.request_done(request_id);
+                    assert_eq!(handed_end(SESSION_SERVICE), Some((holder, holder)));
+                    held.push(holder);
+                    holder += 1;
+                }
+                Err(error) => break error,
+            }
+            assert!(table() <= CAPACITY);
+        };
+        assert_eq!(refused_at, SyscallQueueError::QueueFull);
+        assert_eq!(busy(), 1);
+        assert_eq!(
+            held.len(),
+            CAPACITY - 2,
+            "one live, one kept for the audit service"
+        );
+        assert_eq!(table(), CAPACITY - 1);
+
+        // The live session still goes, its request handed out; v1 traffic too.
+        let request_id = submit(live, 2).unwrap();
+        assert_eq!(handed_request(SESSION_SERVICE), request_id);
+        refuse_and_poll(live, request_id);
+        let read = queue_mut()
+            .submit(HolderId(3500), OBJECT_OP_READ, FILE, 0, &[])
+            .unwrap();
+        assert_eq!(handed_request(SESSION_SERVICE), read);
+        queue_mut().reclaim_for_holder(HolderId(3500));
+
+        // The audit service's new session takes the entry kept for it.
         let audit = 7000;
         queue_mut().set_audit_service(HolderId(audit));
         let audit_request = submit(audit, 1).unwrap();
-        assert_eq!(table(), super::session::SESSION_ENDS_CAPACITY);
-        assert_eq!(busy(), 0, "no client was refused");
-        // The audit service's request waits behind the ends, like every request.
-        assert!(held_back(SESSION_SERVICE));
-        assert!(queue_mut()
-            .slots
-            .iter()
-            .any(|slot| slot.request_id == audit_request && slot.state == SlotState::Pending));
-        for holder in live.drain(..) {
-            queue_mut().reclaim_for_holder(HolderId(holder));
-        }
-        queue_mut().reclaim_for_holder(HolderId(audit));
+        assert_eq!(table(), CAPACITY);
+        assert_eq!(handed_request(SESSION_SERVICE), audit_request);
+        refuse_and_poll(audit, audit_request);
 
-        // A start-and-end storm against the service that still finishes nothing.
-        for holder in 10_000..10_500u64 {
-            assert!(submit(holder, 1).is_ok());
-            assert!(held_back(SESSION_SERVICE));
-            queue_mut().reclaim_for_holder(HolderId(holder));
-            assert!(table() <= super::session::SESSION_ENDS_CAPACITY);
+        // A storm of new sessions: every one refused, the table never past full.
+        for storm in 10_000..10_300u64 {
+            assert_eq!(submit(storm, 1), Err(SyscallQueueError::QueueFull));
+            assert_eq!(table(), CAPACITY);
         }
-        assert_eq!(busy(), 0);
-        assert_eq!(queue_mut().sessions.ended(), PROCESSES);
+        assert_eq!(busy(), 1 + 300);
+        // The existing sessions still go.
+        for (holder, sequence) in [(live, 3), (audit, 2)] {
+            let request_id = submit(holder, sequence).unwrap();
+            assert_eq!(handed_request(SESSION_SERVICE), request_id);
+            refuse_and_poll(holder, request_id);
+        }
 
-        // A restart re-hands the 24 ends; the new instance is held back the same way.
-        queue_mut().reclaim_for_holder(HolderId(SESSION_SERVICE));
-        let restarted = SESSION_SERVICE + 1;
-        let restarted_role = grant(
-            restarted,
-            ResourceRef::object(clean_slate_service_fixtures::OBJECT_SERVICE_ROLE_ID),
-            Rights::INSPECT,
+        // Acknowledging one end frees one entry: one new session gets in, the next waits.
+        assert_eq!(
+            super::session::session_end_done(HolderId(SESSION_SERVICE), role, held[0]),
+            0
         );
-        let mut rehanded = std::vec::Vec::new();
-        while let Some(end) = handed_end(restarted) {
-            rehanded.push(end.1);
-        }
-        rehanded.sort();
-        held.sort();
-        assert_eq!(rehanded, held);
-        let pending = submit(20_000, 1).unwrap();
-        assert!(held_back(restarted));
-        // Finishing the ends needs no request; then requests flow again.
-        for session in rehanded {
-            assert_eq!(
-                super::session::session_end_done(HolderId(restarted), restarted_role, session),
-                0
-            );
-        }
-        assert_eq!(handed_request(restarted), pending);
+        assert!(submit(20_000, 1).is_ok());
+        assert_eq!(submit(20_001, 1), Err(SyscallQueueError::QueueFull));
         queue_mut().reclaim_for_holder(HolderId(20_000));
+        queue_mut().reclaim_for_holder(HolderId(live));
+        queue_mut().reclaim_for_holder(HolderId(audit));
     }
 
     /// M1, through the real handler: the storage service is the current process and holds the
