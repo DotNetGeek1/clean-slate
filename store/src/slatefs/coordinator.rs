@@ -1063,11 +1063,15 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         } else {
             boot_epoch.saturating_sub(1)
         };
-        let retiring = durable
+        // Inserted one by one rather than collected: collecting into a set links a slice sort
+        // (#711).
+        let mut retiring = BTreeSet::new();
+        for session in durable
             .iter()
             .filter(|session| session.boot_epoch() < keep_from)
-            .copied()
-            .collect();
+        {
+            retiring.insert(*session);
+        }
         Ok(Self {
             volume,
             names,
@@ -1133,12 +1137,17 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
 
     /// Sessions counted against the bound: with an outcome record, or admitted.
     pub fn sessions_counted(&self) -> usize {
-        self.durable
-            .iter()
-            .chain(self.sessions.keys())
-            .filter(|session| session.boot_epoch() == self.boot_epoch)
-            .collect::<BTreeSet<_>>()
-            .len()
+        // Counted without collecting a set (which links a slice sort, #711): each durable
+        // session of this boot, then each admitted one of this boot without a record.
+        let current = |session: &&SessionId| session.boot_epoch() == self.boot_epoch;
+        let durable = self.durable.iter().filter(current).count();
+        let admitted = self
+            .sessions
+            .keys()
+            .filter(current)
+            .filter(|session| !self.durable.contains(session))
+            .count();
+        durable + admitted
     }
 
     pub const fn volume(&self) -> &Volume<D> {
