@@ -701,8 +701,9 @@ pub const MAX_TEMPORARIES_LIMIT: usize = 64;
 /// [`RESERVE_FULL_VOLUME_PAGES`] pages, 64 MiB, and up), one worst-case session end commits
 /// IF all three hold:
 ///
-/// 1. S >= 2 * floor + reserve when the end arrives. Client commits never take S below that,
-///    but the exempt commits do, and nothing restores it until space is freed: a previous
+/// 1. S >= 2 * floor + reserve when the end arrives. Client commits that lower S never take
+///    it below that (one that does not lower S can still drain F(N): item 2), but the exempt
+///    commits do, and nothing restores it until space is freed: a previous
 ///    session end (its tombstones and fences are permanent); after a reboot, orphan
 ///    cleanup's earlier-boot phase, which abandons the earlier boot's temporaries in batches
 ///    of [`ORPHAN_BATCH`] before it frees anything (up to every session's limit of them);
@@ -710,7 +711,8 @@ pub const MAX_TEMPORARIES_LIMIT: usize = 64;
 ///    before #717, or by the offline migration, can arrive below the reserve already.
 /// 2. F(N) can supply the abandonment's pages. A commit takes new pages from F(N) only, and
 ///    the reserve is counted in S; when F(N) is short, [`Coordinator::end_session`] publishes
-///    one reclaim (R(N) into F) and retries once. What remains: the reclaim itself must pass
+///    one reclaim (R(N) into F) and retries once, when R(N) is not empty and no reclaim
+///    already failed to help at this generation. What remains: the reclaim itself must pass
 ///    rule 1, and a second shortage in the same call is not retried.
 /// 3. The floor does not rise between the last client commit and the end (`commit_floor`
 ///    can rise on a fragmented free tree).
@@ -789,6 +791,9 @@ pub struct CoordinatorFaults {
     /// writing, as the planner refuses one whose pages F(N) cannot supply (#717), so the
     /// reclaim-and-retry path runs.
     pub abandonment_refused_for_space: bool,
+    /// Every abandonment commit is refused for space before writing: a volume where session
+    /// ends stay refused (S below twice the floor), for the bound on futile reclaims (#717).
+    pub abandonment_always_refused_for_space: bool,
 }
 
 #[cfg(not(feature = "test-hooks"))]
@@ -821,6 +826,9 @@ impl CoordinatorFaults {
     const fn abandonment_refused_for_space(self) -> bool {
         self.abandonment_refused_for_space
     }
+    const fn abandonment_always_refused_for_space(self) -> bool {
+        self.abandonment_always_refused_for_space
+    }
 }
 
 #[cfg(not(feature = "test-hooks"))]
@@ -847,6 +855,9 @@ impl CoordinatorFaults {
         false
     }
     const fn abandonment_refused_for_space(self) -> bool {
+        false
+    }
+    const fn abandonment_always_refused_for_space(self) -> bool {
         false
     }
 }
@@ -1031,6 +1042,10 @@ pub struct Coordinator<D, N> {
     /// eligible orphan, and whenever a commit wrote a kind 1 record (a large unlink or an
     /// abandonment); cleared when a cleanup batch finds nothing left.
     orphans_waiting: bool,
+    /// The volume generation at which a session end's reclaim did not help (the retry after
+    /// it, or the reclaim itself, was refused for space, #717): no end reclaims again until
+    /// something else advances the generation.
+    futile_reclaim: Option<u64>,
     /// `Write` payload bytes held: staged in begun operations plus queued and not yet answered.
     held_payload: usize,
 
@@ -1242,6 +1257,7 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
             poisoned: false,
             faults,
             orphans_waiting,
+            futile_reclaim: None,
             held_payload: 0,
             cleanup_error: inconsistent,
             stranded: Vec::new(),
@@ -1465,16 +1481,26 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
     /// client path calls it) and the same batch is tried once more. At most one reclaim per
     /// `end_session` call; a refused retry (or a refused reclaim) stands and leaves the
     /// session as it was; a reclaim that poisons the writer is
-    /// [`ObjectError::UnknownOutcome`], as any poisoned commit. What it does not fix: S
-    /// itself below twice the floor (a floor that rose above S / 2, or a volume filled by the
-    /// old rule) still refuses the end, as before #717.
+    /// [`ObjectError::UnknownOutcome`], as any poisoned commit, and any other reclaim error
+    /// is returned as it is (a device error is not reported as `NoSpace`).
+    ///
+    /// **Bounded.** A reclaim costs a generation, so it is published only when it can help:
+    /// not when R(N) is empty (nothing to move into F), and not again at a generation where
+    /// a reclaim already failed to help (its retry, or the reclaim itself, was refused for
+    /// space). So repeated refused ends, of one session or many, publish at most one
+    /// generation until something else (a client commit, cleanup, retirement) advances the
+    /// volume; a refused end that does not reclaim writes nothing, as before #717. What it
+    /// does not fix: S itself below twice the floor (a floor that rose above S / 2, a volume
+    /// filled by the old rule or migrated below the reserve) still refuses the end; that
+    /// stall predates #717.
     fn abandon_temporaries(&mut self, session: &SessionId) -> Result<(), ObjectError> {
         let mut reclaimed = false;
         let mut attempts = 0u32;
         loop {
             let names: &dyn NameCheck = &self.names;
             let limit = self.options.max_temporaries;
-            let refuse_first = attempts == 0 && self.faults.abandonment_refused_for_space();
+            let refuse_first = (attempts == 0 && self.faults.abandonment_refused_for_space())
+                || self.faults.abandonment_always_refused_for_space();
             attempts = attempts.saturating_add(1);
             let mut failure = None;
             let mut inconsistent = false;
@@ -1523,12 +1549,25 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
                     return Err(error);
                 }
                 // Refused for space before writing (by the planner, or a page the writer
-                // could not take): reclaim once and retry the same batch.
+                // could not take; on this path no other `NoSpace` exists): reclaim once and
+                // retry the same batch, when a reclaim can help.
                 Err(error)
-                    if !reclaimed
-                        && (failure == Some(ObjectError::NoSpace)
-                            || (failure.is_none() && error == SlateError::NoSpace)) =>
+                    if failure == Some(ObjectError::NoSpace)
+                        || (failure.is_none() && error == SlateError::NoSpace) =>
                 {
+                    let generation = self.volume.generation();
+                    let retired = self.volume.allocator().counters().retired;
+                    if reclaimed {
+                        // The retry after this call's reclaim was refused too: no more
+                        // reclaims until something else advances the generation.
+                        self.futile_reclaim = Some(generation);
+                        return Err(ObjectError::NoSpace);
+                    }
+                    // Nothing retired to move into F, or a reclaim already failed to help
+                    // at this generation: refused, nothing written (as before #717).
+                    if retired == 0 || self.futile_reclaim == Some(generation) {
+                        return Err(ObjectError::NoSpace);
+                    }
                     reclaimed = true;
                     match self.volume.reclaim() {
                         Ok(_) => {}
@@ -1536,7 +1575,12 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
                             self.poisoned = true;
                             return Err(ObjectError::UnknownOutcome);
                         }
-                        Err(_) => return Err(ObjectError::NoSpace),
+                        Err(error) => {
+                            if error == SlateError::NoSpace {
+                                self.futile_reclaim = Some(generation);
+                            }
+                            return Err(error.into());
+                        }
                     }
                 }
                 Err(error) => return Err(failure.unwrap_or_else(|| error.into())),
