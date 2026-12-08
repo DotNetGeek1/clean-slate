@@ -2,7 +2,7 @@
 //! session-end notice for a session holding temporaries at the limit becomes acknowledgeable
 //! with the service's normal idle housekeeping, and the same with 48 sessions (the kernel's
 //! table of pending ends). The reserve on these 16 MiB volumes is 64 pages (1/64 of the
-//! volume): the measured case, not the proved one (64 MiB and up). The coordinator-level tests
+//! volume): the measured case, not the full reserve (64 MiB and up). The coordinator-level tests
 //! are `slatefs_full_volume_end.rs`.
 
 mod slatefs_testkit;
