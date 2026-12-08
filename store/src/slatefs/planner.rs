@@ -425,12 +425,18 @@ fn rebuild_bound(
     // Merges only ever join nodes of one level into a node that fits, and the rebuild makes
     // every removal before its first insert; so such a node is counted as full before the
     // inserts, and as taking every insert its level receives. Both over-count, never under.
-    let mut levels: BTreeMap<usize, Vec<u64>> = BTreeMap::new();
+    // The reached pages by depth (#711), each level in page order as `reach.nodes` yields
+    // them: indexed by depth, below the path length, so below `MAX_TREE_HEIGHT`. A depth no
+    // node reached is an empty level, which adds nothing.
+    let mut levels: Vec<Vec<u64>> = Vec::new();
     for (page, node) in &reach.nodes {
-        levels.entry(node.depth).or_default().push(*page);
+        if levels.len() <= node.depth {
+            levels.resize(node.depth + 1, Vec::new());
+        }
+        levels[node.depth].push(*page);
     }
     let mut splits = 0u64;
-    for pages in levels.values().rev() {
+    for pages in levels.iter().rev() {
         let mut level_inserts = 0u64;
         for page in pages {
             let node = reach.nodes.get(page).ok_or_else(internal)?;
