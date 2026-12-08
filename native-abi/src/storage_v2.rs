@@ -196,10 +196,14 @@ pub enum V2Status {
     NotEmpty = 10,
     /// The listed folder changed since the expected revision.
     StaleCursor = 11,
+    /// The mutation's sequence was already used by a different request (#550): this request
+    /// did not run. The completion carries a non-zero generation, at or after the one that
+    /// recorded the sequence's request.
+    SequenceUsed = 12,
 }
 
 impl V2Status {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Ok,
         Self::NotFound,
         Self::Stale,
@@ -212,6 +216,7 @@ impl V2Status {
         Self::UnknownOutcome,
         Self::NotEmpty,
         Self::StaleCursor,
+        Self::SequenceUsed,
     ];
 
     pub const fn from_u16(raw: u16) -> Option<Self> {
@@ -228,6 +233,7 @@ impl V2Status {
             9 => Some(Self::UnknownOutcome),
             10 => Some(Self::NotEmpty),
             11 => Some(Self::StaleCursor),
+            12 => Some(Self::SequenceUsed),
             _ => None,
         }
     }
@@ -773,9 +779,10 @@ mod tests {
             assert_eq!(status.as_u16(), index as u16);
             assert_eq!(V2Status::from_u16(status.as_u16()), Some(*status));
         }
-        assert_eq!(V2Status::from_u16(12), None);
+        assert_eq!(V2Status::from_u16(13), None);
         assert_eq!(V2Status::Unsupported.as_u16(), 8);
         assert_eq!(V2Status::StaleCursor.as_u16(), 11);
+        assert_eq!(V2Status::SequenceUsed.as_u16(), 12);
     }
 
     #[test]
@@ -1016,7 +1023,7 @@ mod tests {
             assert_eq!(V2Completion::decode(&bad), Err(error), "byte {at}");
         };
         refused(0, 1, V2CompletionError::WrongVersion);
-        refused(2, 12, V2CompletionError::UnknownStatus);
+        refused(2, 13, V2CompletionError::UnknownStatus);
         refused(3, 1, V2CompletionError::UnknownStatus);
         for at in 4..8 {
             refused(at, 1, V2CompletionError::ReservedNonZero);
