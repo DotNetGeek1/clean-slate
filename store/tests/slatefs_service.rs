@@ -1,0 +1,1294 @@
+//! The storage service's SlateFS side, slice 1 of #550 (`clean_slate_store::slatefs_service`),
+//! against the real engine on the sector-level fault device.
+//!
+//! Each requirement #544, #545 and #548 placed on #550 that the service meets has a test
+//! named for it (`r544_*`, `r545_*`, `r548_*`), and #667's storage-service bullet has
+//! `r667_*`. The rest: exactly-once across a same-boot restart with a requeued mutation (and
+//! the negative control), session end, a refused mount, detection that never writes,
+//! out-of-scope source and destination, long names, unknown outcomes and the idle loop.
+
+mod slatefs_testkit;
+
+use std::collections::BTreeMap;
+
+use clean_slate_block::fault_device::{FailedFlush, FaultConfig, FaultDevice};
+use clean_slate_block::{BlockDevice, BlockIoError, BlockTransportError};
+use clean_slate_native_abi::directory::DOCUMENTS_DIRECTORY_ID;
+use clean_slate_native_abi::object::FolderEntryKind;
+use clean_slate_native_abi::storage_v2::{
+    encode_v2_rename, V2Attestation, V2Completion, V2Header, V2Op, V2Record, V2Status,
+    OBJECT_OP_V2_REQUEST, OBJECT_REQUEST_V2, V2_ATTESTATION_BYTES, V2_COMPLETION_BYTES,
+    V2_HEADER_BYTES, V2_MAX_DATA_BYTES, V2_MAX_SLICE_BYTES, V2_NAME_MAX,
+};
+use clean_slate_service_fixtures::{ObjectServiceRequest, OBJECT_MAX_PAYLOAD_BYTES};
+use clean_slate_store::slatefs::{
+    commit_objects, format, CoordinatorFaults, DatasetClass, Features, MountOptions, ObjectInfo,
+    ObjectKind, Orphan, OrphanKind, Scope, SessionId, SlateError, Volume, INCOMPAT_ORPHAN_RECORDS,
+    INCOMPAT_OUTCOME_RECORDS, MAX_SESSIONS,
+};
+use clean_slate_store::slatefs_service::{
+    boot_plan, decode_v2_frame, detect, housekeeping_may_run, memory_budget,
+    service_format_request, Attested, BootPlan, BootRefusal, CapabilityScopes, DiskKind, NoAliases,
+    Notice, ServiceNames, SlateService, V2Request, CACHE_INDEX_BYTES_PER_PAGE, SERVICE_CACHE_BYTES,
+    SERVICE_HEAP_BYTES, SERVICE_HELD_PAYLOAD_BYTES, SERVICE_INCOMPATIBLE,
+};
+use clean_slate_store::ObjectStore;
+use slatefs_testkit::{Disk, UUID};
+
+const DISK: Disk = Disk::new(512, 512, 2048);
+/// The capability the tests' clients hold: the `home` folder.
+const CAP: u64 = 0x5550_0001;
+
+/// A provisioned volume: a user dataset with folders `home` (the capability's) and `outside`
+/// beside it, made by the formatter's side, never by the service.
+struct Fixture {
+    device: FaultDevice,
+    home: ObjectInfo,
+    outside: ObjectInfo,
+    scope: Scope,
+}
+
+fn provision_with(incompatible: u64) -> Fixture {
+    let mut device = DISK.device(FaultConfig::default());
+    let mut request = service_format_request(512, DISK.pages, UUID);
+    request.features = Features {
+        incompatible,
+        ..Features::default()
+    };
+    format(&mut device, &request).unwrap();
+    let mut volume = Volume::mount(device.clone(), MountOptions::default()).unwrap();
+    let ((home, outside), _) = commit_objects(&mut volume, &ServiceNames, |w| {
+        let root = w.create_dataset(DatasetClass::User, 1)?;
+        let scope = Scope::dataset(root.dataset);
+        let home = w.create(&scope, root.id, b"home", ObjectKind::Folder, None)?;
+        let outside = w.create(&scope, root.id, b"outside", ObjectKind::Folder, None)?;
+        Ok((home, outside))
+    })
+    .unwrap();
+    drop(volume);
+    let scope = Scope::folder(home.dataset, home.id, home.epoch);
+    Fixture {
+        device,
+        home,
+        outside,
+        scope,
+    }
+}
+
+fn provision() -> Fixture {
+    provision_with(SERVICE_INCOMPATIBLE)
+}
+
+/// The test's stand-in for alias resolution (#706): `CAP` reaches `home`.
+struct Scopes(BTreeMap<u64, Scope>);
+
+impl CapabilityScopes for Scopes {
+    fn scope(&mut self, capability: u64, _: u64) -> Option<Scope> {
+        self.0.get(&capability).copied()
+    }
+}
+
+type Service = SlateService<FaultDevice, Scopes>;
+
+fn start(fixture: &Fixture, handed_over: Option<u64>) -> Service {
+    start_on(fixture.device.clone(), fixture, handed_over)
+}
+
+fn start_on(device: FaultDevice, fixture: &Fixture, handed_over: Option<u64>) -> Service {
+    let scopes = Scopes(BTreeMap::from([(CAP, fixture.scope)]));
+    let mut service = SlateService::start(device, handed_over, scopes);
+    let notices = service.take_notices();
+    assert!(service.is_serving(), "{notices:?}");
+    service
+}
+
+/// What the kernel attests for kernel session `session` through `CAP`.
+fn attested(session: u64) -> Attested {
+    Attested {
+        holder: 40 + session,
+        session,
+        capability: CAP,
+        rights: 0,
+        capacity: V2_MAX_SLICE_BYTES as u64,
+        epoch: 0,
+    }
+}
+
+struct Reply {
+    completion: V2Completion,
+    output: Vec<u8>,
+    bytes: Vec<u8>,
+}
+
+impl Reply {
+    fn record(&self) -> V2Record<'_> {
+        V2Record::decode(&self.output).expect("a record").0
+    }
+
+    fn status(&self) -> V2Status {
+        self.completion.status
+    }
+}
+
+fn call_with(service: &mut Service, attested: Attested, header: V2Header, input: &[u8]) -> Reply {
+    let mut header = header;
+    if header.op != V2Op::ReadAt {
+        header.input_len = input.len() as u64;
+    }
+    header.validate().expect("a header the kernel forwards");
+    let mut out = vec![0u8; V2_MAX_SLICE_BYTES];
+    let written = service.serve(&V2Request { header, attested }, input, &mut out);
+    let completion = V2Completion::decode(&out[..written]).unwrap();
+    completion
+        .check(header.sequence, written as u64, attested.capacity)
+        .unwrap();
+    Reply {
+        completion,
+        output: out[V2_COMPLETION_BYTES..written].to_vec(),
+        bytes: out[..written].to_vec(),
+    }
+}
+
+fn call(service: &mut Service, session: u64, header: V2Header, input: &[u8]) -> Reply {
+    call_with(service, attested(session), header, input)
+}
+
+fn child(op: V2Op, sequence: u64, folder: &ObjectInfo) -> V2Header {
+    V2Header {
+        sequence,
+        object_id: folder.id,
+        epoch: folder.epoch,
+        ..V2Header::new(op)
+    }
+}
+
+fn create(
+    service: &mut Service,
+    session: u64,
+    sequence: u64,
+    folder: &ObjectInfo,
+    name: &[u8],
+) -> Reply {
+    call(
+        service,
+        session,
+        child(V2Op::CreateFile, sequence, folder),
+        name,
+    )
+}
+
+fn lookup(service: &mut Service, session: u64, folder: &ObjectInfo, name: &[u8]) -> Reply {
+    call(service, session, child(V2Op::Lookup, 0, folder), name)
+}
+
+fn write_at(
+    service: &mut Service,
+    session: u64,
+    sequence: u64,
+    file: (u64, u64),
+    offset: u64,
+    data: &[u8],
+) -> Reply {
+    let header = V2Header {
+        sequence,
+        object_id: file.0,
+        epoch: file.1,
+        arg: offset,
+        ..V2Header::new(V2Op::WriteAt)
+    };
+    call(service, session, header, data)
+}
+
+fn read_at(service: &mut Service, session: u64, file: (u64, u64), offset: u64, len: u64) -> Reply {
+    let header = V2Header {
+        object_id: file.0,
+        epoch: file.1,
+        arg: offset,
+        input_len: len,
+        ..V2Header::new(V2Op::ReadAt)
+    };
+    call(service, session, header, &[])
+}
+
+fn list(service: &mut Service, session: u64, folder: &ObjectInfo, capacity: u64) -> Reply {
+    let header = V2Header {
+        arg: 64,
+        ..child(V2Op::List, 0, folder)
+    };
+    let attested = Attested {
+        capacity,
+        ..attested(session)
+    };
+    call_with(service, attested, header, &[])
+}
+
+fn names_in(reply: &Reply) -> Vec<Vec<u8>> {
+    let mut names = Vec::new();
+    let mut at = 0;
+    while at < reply.output.len() {
+        let (record, len) = V2Record::decode(&reply.output[at..]).unwrap();
+        names.push(record.name.to_vec());
+        at += len;
+    }
+    names
+}
+
+fn handle(reply: &Reply) -> (u64, u64) {
+    let record = reply.record();
+    (record.id, record.epoch)
+}
+
+// --- #544 -----------------------------------------------------------------------------------
+
+/// #544 item 1: the session the coordinator sees is the boot epoch and the kernel's session
+/// number, nothing else; two numbers are two sessions, each with its own sequence 1, and one
+/// number's sequence again is that session's recorded outcome. (So a reused number would be
+/// taken for the old session: the negative control shows a "new client" on a reused number
+/// gets the old client's outcome back instead of running its request.)
+#[test]
+fn r544_1_distinct_kernel_session_numbers_are_distinct_sessions() {
+    let fixture = provision();
+    let mut service = start(&fixture, None);
+    let a = create(&mut service, 7, 1, &fixture.home, b"a");
+    let b = create(&mut service, 8, 1, &fixture.home, b"b");
+    assert_eq!(a.status(), V2Status::Ok);
+    assert_eq!(b.status(), V2Status::Ok);
+    assert_eq!(a.record().name, b"a");
+    assert_eq!(b.record().name, b"b");
+    // Negative control: a client on reused number 7 asking to create "c" as its sequence 1
+    // gets session 7's recorded outcome ("a"), and "c" is never made.
+    let reused = create(&mut service, 7, 1, &fixture.home, b"c");
+    assert_eq!(reused.status(), V2Status::Ok);
+    assert_eq!(reused.completion.generation, a.completion.generation);
+    assert_eq!(reused.record().id, a.record().id);
+    assert_eq!(
+        lookup(&mut service, 9, &fixture.home, b"c").status(),
+        V2Status::NotFound
+    );
+}
+
+/// #544 item 2: a session the kernel ended is never presented to the coordinator again; a
+/// request in its name is refused before admission.
+#[test]
+fn r544_2_an_ended_session_is_never_presented_again() {
+    let fixture = provision();
+    let mut service = start(&fixture, None);
+    assert_eq!(
+        create(&mut service, 7, 1, &fixture.home, b"a").status(),
+        V2Status::Ok
+    );
+    service.session_ended(7);
+    assert_eq!(service.stats().sessions_ended, 1);
+    let counted = service.coordinator().unwrap().sessions_counted();
+    for request in [
+        create(&mut service, 7, 2, &fixture.home, b"b"),
+        create(&mut service, 7, 1, &fixture.home, b"a"),
+        lookup(&mut service, 7, &fixture.home, b"a"),
+    ] {
+        assert_eq!(request.status(), V2Status::Invalid);
+        assert_eq!(request.completion.generation, 0);
+    }
+    assert_eq!(service.coordinator().unwrap().sessions_counted(), counted);
+    assert_eq!(
+        lookup(&mut service, 9, &fixture.home, b"b").status(),
+        V2Status::NotFound
+    );
+}
+
+/// #544 item 3: the boot plan from the kernel's handover (#709), every case.
+#[test]
+fn r544_3_boot_plan_new_boot_starts_restart_resumes_anything_else_refuses() {
+    assert_eq!(boot_plan(None, 0), BootPlan::StartBoot);
+    assert_eq!(boot_plan(None, 9), BootPlan::StartBoot);
+    assert_eq!(boot_plan(Some(9), 9), BootPlan::Resume(9));
+    assert_eq!(
+        boot_plan(Some(0), 0),
+        BootPlan::Refuse(BootRefusal::ZeroEpoch)
+    );
+    assert_eq!(
+        boot_plan(Some(0), 9),
+        BootPlan::Refuse(BootRefusal::ZeroEpoch)
+    );
+    for (handed_over, volume) in [(8, 9), (10, 9), (1, 0)] {
+        assert_eq!(
+            boot_plan(Some(handed_over), volume),
+            BootPlan::Refuse(BootRefusal::EpochMismatch {
+                handed_over,
+                volume
+            })
+        );
+    }
+}
+
+/// #544 item 3, on a volume: each new boot (nothing handed over) advances the boot epoch; a
+/// restart handed the epoch resumes it and writes nothing; a mismatched epoch serves nothing.
+#[test]
+fn r544_3_every_new_boot_calls_start_boot_and_only_its_restart_resumes() {
+    let fixture = provision();
+    let first = start(&fixture, None);
+    assert_eq!(first.boot_epoch(), 1);
+    drop(first);
+    let second = start(&fixture, None);
+    assert_eq!(second.boot_epoch(), 2);
+    drop(second);
+    let writes = fixture.device.write_count();
+    let mut restarted = start(&fixture, Some(2));
+    assert_eq!(restarted.boot_epoch(), 2);
+    assert!(
+        restarted.take_notices().is_empty(),
+        "notices were taken at start"
+    );
+    assert_eq!(
+        fixture.device.write_count(),
+        writes,
+        "resume writes nothing"
+    );
+    drop(restarted);
+    for handed_over in [1, 3, 0] {
+        let scopes = Scopes(BTreeMap::new());
+        let mut refused = SlateService::start(fixture.device.clone(), Some(handed_over), scopes);
+        assert!(!refused.is_serving());
+        assert!(matches!(
+            refused.take_notices().as_slice(),
+            [Notice::BootRefused(_)]
+        ));
+        assert_eq!(fixture.device.write_count(), writes, "nothing written");
+        assert_eq!(
+            lookup(&mut refused, 7, &fixture.home, b"x").status(),
+            V2Status::Corrupt
+        );
+        assert_eq!(fixture.device.write_count(), writes, "nothing written");
+    }
+}
+
+/// #544 item 4 and #545 item 1: the format request asks for both record features; a volume
+/// without either is not served.
+#[test]
+fn r544_4_r545_1_the_formatter_requests_outcome_and_orphan_records() {
+    let request = service_format_request(512, DISK.pages, UUID);
+    assert_eq!(
+        request.features.incompatible,
+        INCOMPAT_OUTCOME_RECORDS | INCOMPAT_ORPHAN_RECORDS
+    );
+    assert_eq!(SERVICE_INCOMPATIBLE, request.features.incompatible);
+    for features in [INCOMPAT_OUTCOME_RECORDS, INCOMPAT_ORPHAN_RECORDS, 0] {
+        let fixture = provision_with(features);
+        let writes = fixture.device.write_count();
+        let mut service = SlateService::start(fixture.device.clone(), None, NoAliases);
+        assert!(!service.is_serving(), "features {features:#x}");
+        assert_eq!(
+            service.take_notices(),
+            vec![Notice::OpenFailed(
+                clean_slate_store::slatefs::ObjectError::Unsupported
+            )]
+        );
+        assert_eq!(fixture.device.write_count(), writes);
+    }
+}
+
+/// #544 item 5 and #545 item 3: with nothing to submit, idle `run_once` calls retire the
+/// records of boots older than the previous one; the loop ends by itself.
+#[test]
+fn r544_5_r545_3_idle_run_once_retires_old_records() {
+    let fixture = provision();
+    let mut service = start(&fixture, None);
+    assert_eq!(
+        create(&mut service, 5, 1, &fixture.home, b"a").status(),
+        V2Status::Ok
+    );
+    drop(service);
+    drop(start(&fixture, None));
+    let mut service = start(&fixture, None);
+    assert_eq!(service.boot_epoch(), 3);
+    let coordinator = service.coordinator().unwrap();
+    assert_eq!(coordinator.retiring(), 1);
+    assert!(coordinator.housekeeping_pending());
+    let mut steps = 0;
+    while service.idle() {
+        steps += 1;
+        assert!(steps < 16, "idle keeps finding work");
+    }
+    assert!(service.stats().housekeeping_runs >= 1);
+    assert_eq!(service.coordinator().unwrap().retiring(), 0);
+    assert!(!service.coordinator().unwrap().housekeeping_pending());
+    // Nothing pending: idle does nothing.
+    let runs = service.stats().housekeeping_runs;
+    assert!(!service.idle());
+    assert_eq!(service.stats().housekeeping_runs, runs);
+}
+
+/// #545 item 3: while housekeeping is blocked (or failed), idle calls do not run it; a timer
+/// tick or a client commit arms exactly one more try.
+#[test]
+fn r545_3_the_idle_loop_does_not_spin_when_housekeeping_is_blocked() {
+    for (pending, blocked, failed, armed, runs) in [
+        (false, false, false, false, false),
+        (false, false, false, true, false),
+        (true, false, false, false, true),
+        (true, true, false, false, false),
+        (true, false, true, false, false),
+        (true, true, true, false, false),
+        (true, true, false, true, true),
+        (true, false, true, true, true),
+    ] {
+        assert_eq!(
+            housekeeping_may_run(pending, blocked, failed, armed),
+            runs,
+            "{pending} {blocked} {failed} {armed}"
+        );
+    }
+
+    let fixture = provision();
+    let mut service = start(&fixture, None);
+    // A temporary, abandoned when its session ends: orphan cleanup has work.
+    let temp = call(
+        &mut service,
+        6,
+        child(V2Op::CreateTemporary, 1, &fixture.home),
+        &[],
+    );
+    assert_eq!(temp.status(), V2Status::Ok);
+    service
+        .coordinator_mut()
+        .unwrap()
+        .inject_faults(CoordinatorFaults {
+            cleanup_refused_for_space: true,
+            ..CoordinatorFaults::default()
+        });
+    service.session_ended(6);
+    assert!(service.coordinator().unwrap().orphans_waiting());
+    // The session's record retires first; then cleanup is refused for space and waits.
+    let mut steps = 0;
+    while service.idle() {
+        steps += 1;
+        assert!(steps < 8, "idle keeps going while blocked");
+    }
+    assert!(service
+        .coordinator()
+        .unwrap()
+        .housekeeping_blocked()
+        .is_some());
+    assert!(service.coordinator().unwrap().orphans_waiting());
+    let runs = service.stats().housekeeping_runs;
+    for _ in 0..10 {
+        assert!(!service.idle());
+    }
+    assert_eq!(
+        service.stats().housekeeping_runs,
+        runs,
+        "no spin while blocked"
+    );
+    service.timer_tick();
+    assert!(!service.idle());
+    assert_eq!(
+        service.stats().housekeeping_runs,
+        runs + 1,
+        "one try per tick"
+    );
+    assert!(!service.idle());
+    assert_eq!(service.stats().housekeeping_runs, runs + 1);
+    // A client commit arms one try too.
+    assert_eq!(
+        create(&mut service, 7, 1, &fixture.home, b"x").status(),
+        V2Status::Ok
+    );
+    service.idle();
+    assert_eq!(service.stats().housekeeping_runs, runs + 2);
+    // The fault cleared, a tick lets cleanup finish.
+    service
+        .coordinator_mut()
+        .unwrap()
+        .inject_faults(CoordinatorFaults::default());
+    service.timer_tick();
+    while service.idle() {}
+    assert!(!service.coordinator().unwrap().orphans_waiting());
+}
+
+/// #544 item 6: an unknown outcome is answered `UnknownOutcome` with no generation and never
+/// re-issued: the operation is gone from the reopened coordinator, which serves on.
+#[test]
+fn r544_6_no_reissue_after_an_unknown_outcome() {
+    let fixture = provision();
+    let mut service = start(&fixture, None);
+    assert_eq!(
+        create(&mut service, 7, 1, &fixture.home, b"a").status(),
+        V2Status::Ok
+    );
+    let first_copy_flush = fixture.device.flush_count() + 1;
+    fixture.device.configure(|config| {
+        config.failed_flushes = vec![FailedFlush {
+            flush: first_copy_flush,
+            error: BlockIoError::Transport(BlockTransportError::DeviceFault),
+        }];
+    });
+    let maybe = create(&mut service, 7, 2, &fixture.home, b"maybe");
+    assert_eq!(maybe.status(), V2Status::UnknownOutcome);
+    assert_eq!(maybe.completion.generation, 0);
+    assert!(maybe.output.is_empty());
+    assert!(service.take_notices().contains(&Notice::Reopened));
+    assert!(service.is_serving());
+    let coordinator = service.coordinator().unwrap();
+    assert_eq!(coordinator.queued(), 0, "nothing left to run again");
+    assert_eq!(coordinator.held_payload(), 0);
+    assert_eq!(service.stats().mutations, 2, "the service ran it once");
+    // Idle steps and a tick re-issue nothing.
+    let generation = service.coordinator().unwrap().volume().generation();
+    service.timer_tick();
+    while service.idle() {}
+    assert_eq!(
+        service.coordinator().unwrap().volume().generation(),
+        generation
+    );
+    // Other clients carry on.
+    assert_eq!(
+        create(&mut service, 8, 1, &fixture.home, b"b").status(),
+        V2Status::Ok
+    );
+}
+
+/// #544 item 7 (with #545's write path): `Write` and `Truncate` go together: a file a client
+/// grows it can cut back.
+#[test]
+fn r544_7_write_and_truncate_go_together() {
+    let fixture = provision();
+    let mut service = start(&fixture, None);
+    let file = handle(&create(&mut service, 7, 1, &fixture.home, b"f"));
+    let data: Vec<u8> = (0..10_000u32).map(|i| i as u8).collect();
+    let wrote = write_at(&mut service, 7, 2, file, 0, &data);
+    assert_eq!(wrote.status(), V2Status::Ok);
+    let header = V2Header {
+        sequence: 3,
+        object_id: file.0,
+        epoch: file.1,
+        arg: 100,
+        ..V2Header::new(V2Op::Truncate)
+    };
+    assert_eq!(call(&mut service, 7, header, &[]).status(), V2Status::Ok);
+    let back = read_at(&mut service, 7, file, 0, 4096);
+    assert_eq!(back.status(), V2Status::Ok);
+    assert_eq!(back.output, data[..100]);
+    let looked = lookup(&mut service, 7, &fixture.home, b"f");
+    assert_eq!(looked.record().size, 100);
+}
+
+// --- #545 -----------------------------------------------------------------------------------
+
+/// #545 item 2: begin, stage and commit run in one step; anything that fails before commit is
+/// abandoned: nothing stays begun or held, and the sequence stays free (answered with no
+/// generation).
+#[test]
+fn r545_2_one_step_per_request_and_abandon_what_cannot_finish() {
+    let fixture = provision();
+    let mut service = start(&fixture, None);
+    let file = handle(&create(&mut service, 7, 1, &fixture.home, b"f"));
+    // A write naming a stale epoch fails its target check after `begin`.
+    let stale = write_at(&mut service, 7, 2, (file.0, file.1 + 1), 0, &[1; 4096]);
+    assert_eq!(stale.status(), V2Status::Stale);
+    assert_eq!(
+        stale.completion.generation, 0,
+        "not recorded: sequence 2 is free"
+    );
+    let coordinator = service.coordinator().unwrap();
+    assert_eq!(coordinator.held_payload(), 0);
+    assert_eq!(coordinator.queued(), 0);
+    // A create in a folder outside the scope, the same way.
+    let outside = create(&mut service, 7, 2, &fixture.outside, b"x");
+    assert_eq!(outside.status(), V2Status::NotFound);
+    assert_eq!(outside.completion.generation, 0);
+    // Sequence 2 is still free, and the session is not left with a request outstanding.
+    let ok = write_at(&mut service, 7, 2, file, 0, &[1; 4096]);
+    assert_eq!(ok.status(), V2Status::Ok);
+    assert_ne!(ok.completion.generation, 0);
+    assert_eq!(service.coordinator().unwrap().held_payload(), 0);
+    // A failure recorded by the commit (a taken name) uses its sequence: the generation says.
+    let taken = create(&mut service, 7, 3, &fixture.home, b"f");
+    assert_eq!(taken.status(), V2Status::Conflict);
+    assert_ne!(taken.completion.generation, 0);
+    assert_eq!(
+        create(&mut service, 7, 3, &fixture.home, b"g").status(),
+        V2Status::Conflict
+    );
+    assert_eq!(
+        create(&mut service, 7, 4, &fixture.home, b"g").status(),
+        V2Status::Ok
+    );
+    // A gap is refused without a record.
+    let gap = create(&mut service, 7, 9, &fixture.home, b"h");
+    assert_eq!(gap.status(), V2Status::Invalid);
+    assert_eq!(gap.completion.generation, 0);
+}
+
+/// #545 item 4: only kernel-attested values become identity: the session, the capability
+/// and the frame's epoch come from the kernel-written part of the frame, and a request with
+/// no kernel session is refused before admission.
+#[test]
+fn r545_4_only_kernel_attested_session_ids_reach_the_coordinator() {
+    let header = V2Header {
+        sequence: 4,
+        object_id: 1 << 63 | 5,
+        epoch: 2,
+        input_len: 1,
+        ..V2Header::new(V2Op::Lookup)
+    };
+    let attestation = V2Attestation {
+        holder: 41,
+        session: 9,
+        capability: CAP,
+        rights: 3,
+        capacity: 512,
+    };
+    let mut frame = ObjectServiceRequest {
+        request_id: 1,
+        op: OBJECT_OP_V2_REQUEST,
+        object_id: header.object_id,
+        len: 1,
+        epoch: 77,
+        offset: 0,
+        flags: OBJECT_REQUEST_V2,
+        app: 0,
+        directory: CAP,
+        payload: [0; OBJECT_MAX_PAYLOAD_BYTES],
+    };
+    frame.payload[..V2_HEADER_BYTES].copy_from_slice(&header.encode());
+    frame.payload[V2_HEADER_BYTES..V2_HEADER_BYTES + V2_ATTESTATION_BYTES]
+        .copy_from_slice(&attestation.encode());
+    let request = decode_v2_frame(&frame).unwrap();
+    assert_eq!(request.header, header);
+    assert_eq!(
+        request.attested,
+        Attested {
+            holder: 41,
+            session: 9,
+            capability: CAP,
+            rights: 3,
+            capacity: 512,
+            epoch: 77,
+        }
+    );
+    // Not a v2 frame: nothing decoded.
+    for (op, flags) in [(OBJECT_OP_V2_REQUEST, 0), (1, OBJECT_REQUEST_V2)] {
+        let other = ObjectServiceRequest { op, flags, ..frame };
+        assert_eq!(decode_v2_frame(&other), None);
+    }
+
+    let fixture = provision();
+    let mut service = start(&fixture, None);
+    let counted = service.coordinator().unwrap().sessions_counted();
+    let none = create(&mut service, 0, 1, &fixture.home, b"a");
+    assert_eq!(none.status(), V2Status::Invalid);
+    assert_eq!(service.coordinator().unwrap().sessions_counted(), counted);
+}
+
+/// Plants a kind 1 orphan record on a live, named file: an inconsistent orphan state.
+fn plant_inconsistent_orphan(fixture: &Fixture) -> ObjectInfo {
+    let mut volume = Volume::mount(fixture.device.clone(), MountOptions::default()).unwrap();
+    let (named, _) = commit_objects(&mut volume, &ServiceNames, |w| {
+        w.create(
+            &fixture.scope,
+            fixture.home.id,
+            b"named",
+            ObjectKind::File,
+            None,
+        )
+    })
+    .unwrap();
+    let orphan = Orphan {
+        dataset: named.dataset,
+        object: named.id,
+        epoch: named.epoch,
+        kind: OrphanKind::Unlinked,
+        session: SessionId::from_bytes([0; 16]),
+        cursor: 0,
+    };
+    volume
+        .commit(|tx| {
+            let parts = tx.parts();
+            parts
+                .security
+                .insert(
+                    parts.store,
+                    parts.space,
+                    parts.generation,
+                    &orphan.key(),
+                    &orphan.encode(),
+                )
+                .map(|_| ())
+        })
+        .unwrap();
+    named
+}
+
+/// #545 item 5: a fail-closed cleanup is reported to the person, once, saying no repair tool
+/// exists; changes are refused and reads still answer.
+#[test]
+fn r545_5_cleanup_error_is_reported_and_no_repair_tool_exists() {
+    let fixture = provision();
+    plant_inconsistent_orphan(&fixture);
+    let mut service = start(&fixture, None);
+    assert!(service.coordinator().unwrap().orphans_waiting());
+    while service.idle() {}
+    let notices = service.take_notices();
+    let reported: Vec<String> = notices
+        .iter()
+        .filter(|notice| matches!(notice, Notice::CleanupFailedClosed(_)))
+        .map(|notice| notice.to_string())
+        .collect();
+    assert_eq!(reported.len(), 1, "{notices:?}");
+    assert!(
+        reported[0].contains("No repair tool exists"),
+        "{}",
+        reported[0]
+    );
+    assert!(service.coordinator().unwrap().cleanup_error().is_some());
+    assert_eq!(
+        create(&mut service, 7, 1, &fixture.home, b"x").status(),
+        V2Status::Corrupt
+    );
+    service.timer_tick();
+    while service.idle() {}
+    assert!(service.take_notices().is_empty(), "reported once");
+}
+
+// --- #548 -----------------------------------------------------------------------------------
+
+/// #548 item 6: no alias records yet (#706), so the service maps no fixed launch ID: with
+/// `NoAliases` every request, through any capability, is `NotFound`, and nothing is admitted.
+#[test]
+fn r548_without_alias_records_no_capability_reaches_anything() {
+    let fixture = provision();
+    let mut service = SlateService::start(fixture.device.clone(), None, NoAliases);
+    assert!(service.is_serving());
+    let counted = service.coordinator().unwrap().sessions_counted();
+    for capability in [DOCUMENTS_DIRECTORY_ID, CAP, fixture.home.id] {
+        let header = V2Header {
+            sequence: 1,
+            ..child(V2Op::CreateFile, 1, &fixture.home)
+        };
+        let mut out = vec![0u8; V2_MAX_SLICE_BYTES];
+        let attested = Attested {
+            capability,
+            ..attested(7)
+        };
+        let mut header = header;
+        header.input_len = 1;
+        let written = service.serve(&V2Request { header, attested }, b"a", &mut out);
+        let completion = V2Completion::decode(&out[..written]).unwrap();
+        assert_eq!(completion.status, V2Status::NotFound);
+        assert_eq!(completion.generation, 0);
+    }
+    assert_eq!(service.coordinator().unwrap().sessions_counted(), counted);
+}
+
+// --- #667 -----------------------------------------------------------------------------------
+
+/// #667: a volume normal mount refuses (both copies of the newest selector slot destroyed) is
+/// reported as such, serves nothing, writes nothing, never mounts the older state, and offers
+/// the read-only administrative inspection only when asked.
+#[test]
+fn r667_a_refused_mount_is_reported_serves_nothing_and_offers_recovery() {
+    let fixture = provision();
+    let volume = Volume::mount(fixture.device.clone(), MountOptions::default()).unwrap();
+    let generation = volume.generation();
+    let device = volume.into_device();
+    let mut raw = device.clone();
+    let zero = vec![0u8; 512];
+    for copy in 0..2 {
+        raw.write_blocks(DISK.selector_lba(generation % 2, copy), 1, &zero)
+            .unwrap();
+    }
+    raw.flush().unwrap();
+    let writes = device.write_count();
+    let scopes = Scopes(BTreeMap::from([(CAP, fixture.scope)]));
+    let mut service = SlateService::start(device.clone(), None, scopes);
+    assert!(!service.is_serving());
+    let notices = service.take_notices();
+    assert_eq!(
+        notices,
+        vec![Notice::MountRefused(SlateError::LatestStateNotEstablished)]
+    );
+    let text = notices[0].to_string();
+    assert!(text.contains("refused normal mount"), "{text}");
+    assert!(text.contains("no older state is mounted"), "{text}");
+    assert!(text.contains("Administrative recovery"), "{text}");
+    let refused = lookup(&mut service, 7, &fixture.home, b"x");
+    assert_eq!(refused.status(), V2Status::Corrupt);
+    assert!(!service.idle());
+    assert_eq!(device.write_count(), writes, "nothing written");
+    let inspection = service
+        .into_recovery_inspection()
+        .expect("the mount was refused")
+        .expect("inspection opens a generation");
+    assert!(inspection.report().may_be_older_than_acknowledged);
+    assert!(inspection.report().generation < generation);
+    assert_eq!(device.write_count(), writes, "inspection writes nothing");
+}
+
+// --- The rest -------------------------------------------------------------------------------
+
+/// A same-boot restart with a requeued mutation (the kernel hands the in-service request to
+/// the new instance): handed the epoch, the instance resumes and the same sequence returns the
+/// recorded outcome; it was applied once. Negative control: `start_boot` instead runs the
+/// request again (a second create, refused as taken) and refuses a later sequence as a gap.
+#[test]
+fn exactly_once_across_a_same_boot_restart_with_a_requeued_mutation() {
+    let fixture = provision();
+    let mut first = start(&fixture, None);
+    let epoch = first.boot_epoch();
+    let made = create(&mut first, 7, 1, &fixture.home, b"doc");
+    assert_eq!(made.status(), V2Status::Ok);
+    let renamed_from = {
+        let mut input = vec![0u8; 64];
+        let len = encode_v2_rename(b"doc", b"doc2", &mut input).unwrap();
+        input.truncate(len);
+        input
+    };
+    let rename = V2Header {
+        arg: fixture.home.id,
+        destination_epoch: fixture.home.epoch,
+        ..child(V2Op::Rename, 2, &fixture.home)
+    };
+    let moved = call(&mut first, 7, rename, &renamed_from);
+    assert_eq!(moved.status(), V2Status::Ok);
+    // The instance dies before its completions reach the client; the kernel requeues.
+    let device = first.into_device().unwrap();
+    let mut second = start_on(device, &fixture, Some(epoch));
+    assert_eq!(second.boot_epoch(), epoch);
+    let again = call(&mut second, 7, rename, &renamed_from);
+    assert_eq!(again.status(), V2Status::Ok);
+    assert_eq!(
+        again.bytes, moved.bytes,
+        "the recorded answer, byte for byte"
+    );
+    let made_again = create(&mut second, 7, 1, &fixture.home, b"doc");
+    assert_eq!(
+        made_again.status(),
+        V2Status::Stale,
+        "older than the latest"
+    );
+    let listed = list(&mut second, 8, &fixture.home, V2_MAX_SLICE_BYTES as u64);
+    assert_eq!(names_in(&listed), vec![b"doc2".to_vec()], "applied once");
+
+    // Negative control: the same requeue after `start_boot`.
+    let fixture = provision();
+    let mut first = start(&fixture, None);
+    let made = create(&mut first, 7, 1, &fixture.home, b"doc");
+    assert_eq!(made.status(), V2Status::Ok);
+    let device = first.into_device().unwrap();
+    let mut wrong = start_on(device, &fixture, None);
+    let rerun = create(&mut wrong, 7, 1, &fixture.home, b"doc");
+    assert_eq!(
+        rerun.status(),
+        V2Status::Conflict,
+        "the request ran a second time"
+    );
+    assert_ne!(rerun.completion.generation, made.completion.generation);
+    let gap = call(
+        &mut wrong,
+        7,
+        child(V2Op::CreateFolder, 3, &fixture.home),
+        b"later",
+    );
+    assert_eq!(gap.status(), V2Status::Invalid, "refused as a gap");
+}
+
+/// Session end (#710) frees the session's admission slot and abandons its temporaries.
+#[test]
+fn a_session_end_frees_its_admission_slot_and_abandons_its_temporaries() {
+    let fixture = provision();
+    let mut service = start(&fixture, None);
+    let temp = call(
+        &mut service,
+        1,
+        child(V2Op::CreateTemporary, 1, &fixture.home),
+        &[],
+    );
+    assert_eq!(temp.status(), V2Status::Ok);
+    assert!(!service.coordinator().unwrap().orphans_waiting());
+    for session in 2..=MAX_SESSIONS as u64 {
+        assert_eq!(
+            lookup(&mut service, session, &fixture.home, b"none").status(),
+            V2Status::NotFound
+        );
+    }
+    assert_eq!(
+        service.coordinator().unwrap().sessions_counted(),
+        MAX_SESSIONS
+    );
+    let full = lookup(&mut service, 5000, &fixture.home, b"none");
+    assert_eq!(full.status(), V2Status::NoSpace);
+    // A session with no record frees its slot at once.
+    service.session_ended(2);
+    assert_eq!(
+        lookup(&mut service, 5000, &fixture.home, b"none").status(),
+        V2Status::NotFound
+    );
+    // Session 1 holds a record and a temporary: its end abandons the temporary, and its slot
+    // frees once housekeeping retires the record.
+    assert_eq!(
+        lookup(&mut service, 5001, &fixture.home, b"none").status(),
+        V2Status::NoSpace
+    );
+    service.session_ended(1);
+    assert!(service.coordinator().unwrap().orphans_waiting());
+    while service.idle() {}
+    assert!(!service.coordinator().unwrap().orphans_waiting());
+    assert_eq!(service.coordinator().unwrap().retiring(), 0);
+    assert_eq!(
+        lookup(&mut service, 5001, &fixture.home, b"none").status(),
+        V2Status::NotFound
+    );
+}
+
+/// Unauthorised is absent: a source or a destination outside the capability's subtree is
+/// `NotFound`, byte for byte the answer for an object that does not exist.
+#[test]
+fn out_of_scope_source_and_destination_answer_not_found_like_absence() {
+    let fixture = provision();
+    let mut service = start(&fixture, None);
+    assert_eq!(
+        create(&mut service, 7, 1, &fixture.home, b"a").status(),
+        V2Status::Ok
+    );
+    let absent = ObjectInfo {
+        id: fixture.outside.id + 1000,
+        ..fixture.outside.clone()
+    };
+    // Source.
+    let outside = lookup(&mut service, 7, &fixture.outside, b"a");
+    let missing = lookup(&mut service, 7, &absent, b"a");
+    assert_eq!(outside.status(), V2Status::NotFound);
+    assert_eq!(outside.bytes, missing.bytes);
+    let mut input = vec![0u8; 16];
+    let len = encode_v2_rename(b"a", b"b", &mut input).unwrap();
+    input.truncate(len);
+    let from_outside = V2Header {
+        arg: fixture.home.id,
+        destination_epoch: fixture.home.epoch,
+        ..child(V2Op::Rename, 2, &fixture.outside)
+    };
+    let from_absent = V2Header {
+        object_id: absent.id,
+        ..from_outside
+    };
+    let a = call(&mut service, 7, from_outside, &input);
+    let b = call(&mut service, 7, from_absent, &input);
+    assert_eq!(a.status(), V2Status::NotFound);
+    assert_eq!(a.bytes, b.bytes);
+    // Destination.
+    let to_outside = V2Header {
+        arg: fixture.outside.id,
+        destination_epoch: fixture.outside.epoch,
+        ..child(V2Op::Rename, 2, &fixture.home)
+    };
+    let to_absent = V2Header {
+        arg: absent.id,
+        ..to_outside
+    };
+    let a = call(&mut service, 7, to_outside, &input);
+    let b = call(&mut service, 7, to_absent, &input);
+    assert_eq!(a.status(), V2Status::NotFound);
+    assert_eq!(a.bytes, b.bytes);
+    // Nothing moved; sequence 2 is still free.
+    assert_eq!(
+        lookup(&mut service, 7, &fixture.home, b"a").status(),
+        V2Status::Ok
+    );
+    assert_eq!(
+        create(&mut service, 7, 2, &fixture.home, b"c").status(),
+        V2Status::Ok
+    );
+}
+
+/// A name of the full 255 bytes round-trips whole; a list slice too small for its record is
+/// `TooLarge`, never a cut name; a longer name never reaches the engine.
+#[test]
+fn a_long_name_is_never_truncated() {
+    let fixture = provision();
+    let mut service = start(&fixture, None);
+    let long = vec![b'n'; V2_NAME_MAX];
+    let made = create(&mut service, 7, 1, &fixture.home, &long);
+    assert_eq!(made.status(), V2Status::Ok);
+    assert_eq!(made.record().name, long.as_slice());
+    let listed = list(&mut service, 7, &fixture.home, V2_MAX_SLICE_BYTES as u64);
+    assert_eq!(names_in(&listed), vec![long.clone()]);
+    let record_len = listed.output.len() as u64;
+    let tight = list(
+        &mut service,
+        7,
+        &fixture.home,
+        V2_COMPLETION_BYTES as u64 + record_len - 1,
+    );
+    assert_eq!(tight.status(), V2Status::TooLarge);
+    assert!(tight.output.is_empty());
+    let exact = list(
+        &mut service,
+        7,
+        &fixture.home,
+        V2_COMPLETION_BYTES as u64 + record_len,
+    );
+    assert_eq!(names_in(&exact), vec![long.clone()]);
+    // 256 bytes: the kernel refuses the header; a service handed one anyway refuses it too.
+    let longer = vec![b'n'; V2_NAME_MAX + 1];
+    let header = V2Header {
+        input_len: longer.len() as u64,
+        ..child(V2Op::CreateFile, 2, &fixture.home)
+    };
+    assert!(header.validate().is_err());
+    let mut out = vec![0u8; V2_MAX_SLICE_BYTES];
+    let written = service.serve(
+        &V2Request {
+            header,
+            attested: attested(7),
+        },
+        &longer,
+        &mut out,
+    );
+    let completion = V2Completion::decode(&out[..written]).unwrap();
+    assert_eq!(completion.status, V2Status::Invalid);
+    assert_eq!(
+        names_in(&list(
+            &mut service,
+            7,
+            &fixture.home,
+            V2_MAX_SLICE_BYTES as u64
+        )),
+        vec![long]
+    );
+}
+
+/// The acceptance operations through v2: create, write, read, list, rename and remove; and
+/// `COMMIT` is a no-op answered with the current generation, writing nothing.
+#[test]
+fn create_write_read_list_rename_remove_and_commit_through_v2() {
+    let fixture = provision();
+    let mut service = start(&fixture, None);
+    let folder = create_folder(&mut service, 7, 1, &fixture.home, b"sub");
+    let file = handle(&create(&mut service, 7, 2, &folder, b"one"));
+    let data: Vec<u8> = (0..V2_MAX_DATA_BYTES).map(|i| (i % 251) as u8).collect();
+    assert_eq!(
+        write_at(&mut service, 7, 3, file, 4096, &data).status(),
+        V2Status::Ok
+    );
+    let back = read_at(&mut service, 7, file, 4096, V2_MAX_DATA_BYTES as u64);
+    assert_eq!(back.output, data);
+    let mut input = vec![0u8; 16];
+    let len = encode_v2_rename(b"one", b"two", &mut input).unwrap();
+    input.truncate(len);
+    let rename = V2Header {
+        arg: fixture.home.id,
+        destination_epoch: fixture.home.epoch,
+        ..child(V2Op::Rename, 4, &folder)
+    };
+    let moved = call(&mut service, 7, rename, &input);
+    assert_eq!(moved.status(), V2Status::Ok);
+    assert_eq!(moved.record().name, b"two");
+    assert_eq!(moved.record().kind, FolderEntryKind::File);
+    assert_eq!(
+        names_in(&list(
+            &mut service,
+            7,
+            &fixture.home,
+            V2_MAX_SLICE_BYTES as u64
+        )),
+        vec![b"sub".to_vec(), b"two".to_vec()]
+    );
+    let writes = fixture.device.write_count();
+    let committed = call(&mut service, 7, V2Header::new(V2Op::Commit), &[]);
+    assert_eq!(committed.status(), V2Status::Ok);
+    assert_eq!(
+        committed.completion.generation,
+        service.coordinator().unwrap().volume().generation()
+    );
+    assert_eq!(
+        fixture.device.write_count(),
+        writes,
+        "nothing pending, nothing written"
+    );
+    let removed = call(
+        &mut service,
+        7,
+        child(V2Op::Remove, 5, &fixture.home),
+        b"two",
+    );
+    assert_eq!(removed.status(), V2Status::Ok);
+    assert_eq!(
+        lookup(&mut service, 7, &fixture.home, b"two").status(),
+        V2Status::NotFound
+    );
+    // A capability the kernel cannot mint from a v2 completion yet.
+    let open = V2Header {
+        object_id: folder.id,
+        epoch: folder.epoch,
+        ..V2Header::new(V2Op::OpenFolder)
+    };
+    assert_eq!(
+        call(&mut service, 7, open, &[]).status(),
+        V2Status::Unsupported
+    );
+}
+
+fn create_folder(
+    service: &mut Service,
+    session: u64,
+    sequence: u64,
+    parent: &ObjectInfo,
+    name: &[u8],
+) -> ObjectInfo {
+    let reply = call(
+        service,
+        session,
+        child(V2Op::CreateFolder, sequence, parent),
+        name,
+    );
+    assert_eq!(reply.status(), V2Status::Ok);
+    let record = reply.record();
+    ObjectInfo {
+        dataset: record.dataset,
+        id: record.id,
+        epoch: record.epoch,
+        parent: parent.id,
+        revision: record.revision,
+        length: 0,
+        kind: ObjectKind::Folder,
+        name: name.to_vec(),
+    }
+}
+
+/// A streaming save through a temporary: create-temporary, writes, link.
+#[test]
+fn a_temporary_is_written_and_linked_through_v2() {
+    let fixture = provision();
+    let mut service = start(&fixture, None);
+    let temp = call(
+        &mut service,
+        7,
+        child(V2Op::CreateTemporary, 1, &fixture.home),
+        &[],
+    );
+    assert_eq!(temp.status(), V2Status::Ok);
+    let file = handle(&temp);
+    assert_eq!(
+        write_at(&mut service, 7, 2, file, 0, b"saved").status(),
+        V2Status::Ok
+    );
+    // Another session does not reach it.
+    assert_eq!(
+        read_at(&mut service, 8, file, 0, 5).status(),
+        V2Status::NotFound
+    );
+    let link = V2Header {
+        sequence: 3,
+        object_id: file.0,
+        epoch: file.1,
+        arg: fixture.home.id,
+        ..V2Header::new(V2Op::Link)
+    };
+    let linked = call(&mut service, 7, link, b"saved.txt");
+    assert_eq!(linked.status(), V2Status::Ok);
+    assert_eq!(linked.record().name, b"saved.txt");
+    assert_eq!(read_at(&mut service, 8, file, 0, 5).output, b"saved");
+}
+
+/// One app streaming a large write does not hold up another: each 64 KiB request completes
+/// alone, and the other session's requests are answered between them.
+#[test]
+fn unrelated_sessions_progress_while_one_streams_a_large_write() {
+    let fixture = provision();
+    let mut service = start(&fixture, None);
+    let big = handle(&create(&mut service, 7, 1, &fixture.home, b"big"));
+    let chunk = vec![0x5A; V2_MAX_DATA_BYTES];
+    for index in 0..16u64 {
+        let wrote = write_at(
+            &mut service,
+            7,
+            2 + index,
+            big,
+            index * chunk.len() as u64,
+            &chunk,
+        );
+        assert_eq!(wrote.status(), V2Status::Ok);
+        let name = format!("small-{index}");
+        let other = create(&mut service, 8, 1 + index, &fixture.home, name.as_bytes());
+        assert_eq!(other.status(), V2Status::Ok, "{index}");
+        assert!(other.completion.generation > wrote.completion.generation);
+    }
+    let looked = lookup(&mut service, 9, &fixture.home, b"big");
+    assert_eq!(looked.record().size, 16 * V2_MAX_DATA_BYTES as u64);
+}
+
+// --- Detection ------------------------------------------------------------------------------
+
+/// Detection reads and never writes; a SlateFS volume whose page-0 selector copy is gone is
+/// still SlateFS (the v4 probe alone would call it blank and format it).
+#[test]
+fn detection_routes_blank_and_v4_disks_to_v4_untouched_and_never_writes() {
+    let mut blank = DISK.device(FaultConfig::default());
+    assert_eq!(detect(&mut blank).unwrap(), DiskKind::Blank);
+    assert!(DiskKind::Blank.is_v4_path());
+    assert_eq!(blank.write_count(), 0);
+
+    let v4 = DISK.device(FaultConfig::default());
+    let (store, _) = ObjectStore::open(v4.clone()).unwrap();
+    drop(store);
+    let writes = v4.write_count();
+    let mut probe = v4.clone();
+    assert_eq!(detect(&mut probe).unwrap(), DiskKind::V4);
+    assert!(DiskKind::V4.is_v4_path());
+    assert_eq!(v4.write_count(), writes);
+
+    let fixture = provision();
+    let mut slatefs = fixture.device.clone();
+    let writes = slatefs.write_count();
+    assert_eq!(detect(&mut slatefs).unwrap(), DiskKind::SlateFs);
+    assert!(!DiskKind::SlateFs.is_v4_path());
+    assert_eq!(slatefs.write_count(), writes);
+
+    // Page 0's copy destroyed: both v4 superblock blocks read zero.
+    let zero = vec![0u8; 512];
+    slatefs.write_blocks(0, 1, &zero).unwrap();
+    slatefs.flush().unwrap();
+    assert_eq!(
+        clean_slate_store::probe(&mut slatefs.clone()).unwrap(),
+        clean_slate_store::Probe::Blank,
+        "the hazard: v4 alone would format it"
+    );
+    let writes = slatefs.write_count();
+    assert_eq!(detect(&mut slatefs).unwrap(), DiskKind::SlateFs);
+    assert_eq!(slatefs.write_count(), writes);
+
+    let mut unknown = DISK.device(FaultConfig::default());
+    unknown.write_blocks(0, 1, &[0xA5; 512]).unwrap();
+    unknown.flush().unwrap();
+    let writes = unknown.write_count();
+    assert_eq!(detect(&mut unknown).unwrap(), DiskKind::Unknown);
+    assert!(DiskKind::Unknown.is_v4_path());
+    assert_eq!(unknown.write_count(), writes);
+}
+
+// --- Memory ---------------------------------------------------------------------------------
+
+/// The 8 MiB budget by checked arithmetic over the real constants.
+#[test]
+fn the_memory_budget_adds_up_within_eight_mib() {
+    let budget = memory_budget(SERVICE_CACHE_BYTES, SERVICE_HELD_PAYLOAD_BYTES).unwrap();
+    assert_eq!(budget.heap, 8 * 1024 * 1024);
+    assert_eq!(budget.cache, 4 * 1024 * 1024);
+    assert_eq!(budget.dirty_plan, 1_310_720);
+    assert_eq!(budget.held_payload, 64 * 1024);
+    assert_eq!(budget.cache_index, 1024 * CACHE_INDEX_BYTES_PER_PAGE);
+    assert_eq!(
+        budget.cache
+            + budget.dirty_plan
+            + budget.held_payload
+            + budget.cache_index
+            + budget.ipc
+            + budget.remainder,
+        SERVICE_HEAP_BYTES
+    );
+    eprintln!("service budget: {budget:?}");
+    assert!(budget.remainder >= 2 * 1024 * 1024, "{budget:?}");
+    // The coordinator's default held payload (1 MiB) still fits; a heap-sized cache does not.
+    assert!(memory_budget(SERVICE_CACHE_BYTES, 1 << 20).is_ok());
+    assert!(memory_budget(SERVICE_HEAP_BYTES, SERVICE_HELD_PAYLOAD_BYTES).is_err());
+    assert!(memory_budget(usize::MAX, 0).is_err());
+}
