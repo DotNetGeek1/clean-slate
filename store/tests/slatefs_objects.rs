@@ -2637,7 +2637,6 @@ fn the_volume_record_has_one_copy_per_transaction_and_never_goes_down() {
         boot_epoch: after.boot_epoch + 1,
         change_feed_oldest_generation: 9,
         change_feed_oldest_ordinal: 4,
-        key_epoch: 3,
         ..after
     };
     fs.volume.commit(|tx| tx.set_volume_record(raised)).unwrap();
@@ -2670,13 +2669,6 @@ fn the_volume_record_has_one_copy_per_transaction_and_never_goes_down() {
             "boot epoch",
             VolumeRecord {
                 boot_epoch: raised.boot_epoch - 1,
-                ..raised
-            },
-        ),
-        (
-            "key epoch",
-            VolumeRecord {
-                key_epoch: 2,
                 ..raised
             },
         ),
@@ -2728,6 +2720,29 @@ fn the_volume_record_has_one_copy_per_transaction_and_never_goes_down() {
         );
         assert_eq!(fs.volume.generation(), generation, "{what}");
     }
+    // The key epoch is monotonic too, and stricter (#546): it does not move at all through the
+    // setter or a raw write, not even up; only a key rotation's publication raises it, by one.
+    let up = VolumeRecord {
+        key_epoch: raised.key_epoch + 1,
+        ..raised
+    };
+    assert_eq!(
+        fs.volume.commit(|tx| tx.set_volume_record(up)).err(),
+        Some(SlateError::KeyEpochChange)
+    );
+    let raw = fs.volume.commit(|tx| {
+        let parts = tx.parts();
+        parts.security.insert(
+            parts.store,
+            parts.space,
+            parts.generation,
+            &VOLUME_RECORD_KEY,
+            &up.encode(),
+        )?;
+        Ok(())
+    });
+    assert_eq!(raw.err(), Some(SlateError::KeyEpochChange));
+    assert_eq!(fs.volume.generation(), generation);
     // The cursor is an ordered pair: a later generation with a lower ordinal moves forward.
     fs.volume
         .commit(|tx| {

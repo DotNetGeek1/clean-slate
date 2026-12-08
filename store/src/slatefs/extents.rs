@@ -42,14 +42,13 @@
 
 use alloc::collections::btree_map::Entry;
 use alloc::collections::BTreeMap;
-use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::Bound;
 
 use super::codec::{read_array, read_u32, read_u64};
 use super::crypto::{ExtentPlace, KeyRecord};
 use super::geometry::{PageStore, FIRST_TREE_PAGE, PAGE_SIZE};
-use super::keys::{identity, key_record_key, open_page, ExtentKeys, Sealing};
+use super::keys::{identity, key_record_key, open_page, ExtentKeys, PlainPage, Sealing};
 use super::objects::{
     NamespaceFinding, ObjectError, ObjectInfo, ObjectKind, ObjectReader, ObjectWriter, Scope,
 };
@@ -247,8 +246,24 @@ impl ObjectReader<'_> {
     /// Reads up to `out.len()` (at most [`MAX_IO_BYTES`]) bytes of the file `(file, epoch)`
     /// from `offset` and returns how many it read: fewer at the end of the file, 0 at or past
     /// it. Missing pages read as zeroes; every present page is checked against its record
-    /// before any byte of it is returned.
+    /// before any byte of it is returned. On any error the whole of `out` is zeroed (#546): a
+    /// read that fails on a later page leaves no plaintext of the earlier ones behind.
     pub fn read_at(
+        &mut self,
+        scope: &Scope,
+        file: u64,
+        epoch: u64,
+        offset: u64,
+        out: &mut [u8],
+    ) -> Result<usize, ObjectError> {
+        let result = self.read_at_inner(scope, file, epoch, offset, out);
+        if result.is_err() {
+            out.fill(0);
+        }
+        result
+    }
+
+    fn read_at_inner(
         &mut self,
         scope: &Scope,
         file: u64,
@@ -283,7 +298,7 @@ impl ObjectReader<'_> {
         for extent in extents {
             present.insert(extent.index, extent);
         }
-        let mut page = vec![0u8; PAGE_SIZE];
+        let mut page = PlainPage::new();
         for index in first..=last {
             let page_start = index * PAGE;
             let from = offset.max(page_start);
@@ -361,7 +376,7 @@ pub(super) fn check_extents(
     owners: &mut BTreeMap<u64, (u64, u64, u64)>,
     findings: &mut Vec<NamespaceFinding>,
 ) -> Result<(), ObjectError> {
-    let mut page = vec![0u8; PAGE_SIZE];
+    let mut page = PlainPage::new();
     for (object, extent) in extents {
         if let Entry::Vacant(first) = owners.entry(extent.id) {
             first.insert((dataset, *object, extent.index));
@@ -502,7 +517,7 @@ impl ObjectWriter<'_> {
             let from = offset.max(page_start);
             // The last logical page ends past u64::MAX; no byte there is ever inside a file.
             let to = end.min(page_start.saturating_add(PAGE));
-            let mut page = vec![0u8; PAGE_SIZE];
+            let mut page = PlainPage::new();
             let old = replaced.get(&index).copied();
             if let Some(extent) = &old {
                 if to - from < PAGE {
@@ -529,7 +544,7 @@ impl ObjectWriter<'_> {
         let first = self.next_extent_ids(&data, file, count)?;
         let mut sealed = Vec::with_capacity(pages.len());
         for ((index, page, old), id) in pages.into_iter().zip(first..) {
-            let (bytes, key) = self.seal_page(dataset.dataset, file, index, id, page)?;
+            let (bytes, key) = self.seal_page(dataset.dataset, file, index, id, &page)?;
             sealed.push((index, id, bytes, key, old));
         }
         // The first write.
@@ -579,7 +594,7 @@ impl ObjectWriter<'_> {
         self.check_budget(rewrites, count_u64(doomed.len())? + rewrites)?;
         if let Some(extent) = partial {
             // Read, checked, opened and sealed again before the first write, as in `write_at`.
-            let mut page = vec![0u8; PAGE_SIZE];
+            let mut page = PlainPage::new();
             let newest = self.generation();
             self.load_old(dataset.dataset, file, &extent, newest, &mut page)?;
             let keep = length - extent.index * PAGE;
@@ -587,7 +602,7 @@ impl ObjectWriter<'_> {
                 .ok_or(ObjectError::Corrupt)?
                 .fill(0);
             let id = self.next_extent_ids(&data, file, 1)?;
-            let (bytes, key) = self.seal_page(dataset.dataset, file, extent.index, id, page)?;
+            let (bytes, key) = self.seal_page(dataset.dataset, file, extent.index, id, &page)?;
             self.take_extent_ids(&data, file, 1)?;
             self.replace_page(&mut data, file, extent.index, id, &bytes, key, Some(extent))?;
         }
@@ -697,12 +712,12 @@ impl ObjectWriter<'_> {
         file: u64,
         index: u64,
         id: u64,
-        page: Vec<u8>,
+        page: &[u8],
     ) -> Result<(Vec<u8>, Option<KeyRecord>), ObjectError> {
         if !self.encrypted {
-            return Ok((page, None));
+            return Ok((page.to_vec(), None));
         }
-        let epoch = self.record.key_epoch;
+        let epoch = self.seal_epoch;
         let keys = self.keys.as_deref_mut().ok_or(ObjectError::Unsupported)?;
         let (bytes, record) = keys.seal(
             epoch,
@@ -711,7 +726,7 @@ impl ObjectWriter<'_> {
                 object: file,
                 page_index: index,
             },
-            &page,
+            page,
         )?;
         Ok((bytes, Some(record)))
     }
@@ -745,6 +760,16 @@ impl ObjectWriter<'_> {
     ) -> Result<(), ObjectError> {
         let dataset = data.identity().owner();
         if self.encrypted != key.is_some() {
+            return Err(ObjectError::Corrupt);
+        }
+        // A key record is never overwritten (#546): one already at this extent ID means the ID
+        // was issued before, so the state is inconsistent and nothing of it may be replaced.
+        if key.is_some()
+            && self
+                .security
+                .get(&mut *self.store, &key_record_key(dataset, id))?
+                .is_some()
+        {
             return Err(ObjectError::Corrupt);
         }
         // Refused before it takes a page (NoSpace, TooLarge), so a failure here changes nothing.

@@ -31,39 +31,46 @@
 //! record's epoch is destroyed (#536 item 8); within the core fault model the copy-on-write
 //! tree's checked references prevent splicing one record in without rewriting the whole path.
 //!
-//! **Key epochs.** [`rotate_key_epoch`] re-wraps every key record under the next epoch in
-//! bounded batches, each an ordinary transaction, then publishes the new epoch in the volume
-//! record (refused unless every key record is already under it), then asks the key provider
-//! to destroy the old epoch. Only the test provider's destruction is exercised: verified
-//! destruction of an epoch secret is a later hardware and key-provider gate (section 5).
+//! **Key epochs.** The volume record names the current epoch e; only a rotation's publication
+//! moves it, by one (`Volume::commit` refuses any other change, however written). A rotation
+//! (`rotate_key_epoch_step`, tests only until a platform key provider exists and rotation runs
+//! as the coordinator's housekeeping) seals every new extent under e + 1 from its first step,
+//! re-wraps the key records under e in bounded steps, publishes e + 1, then asks the provider to
+//! destroy e. Every epoch below the current one is asked for again at every attach and by
+//! `Volume::finish_epoch_retirement`, so a destruction a crash or a provider failure interrupted
+//! is not forgotten. Only the test provider's destruction is exercised: verified destruction of
+//! an epoch secret is a later hardware and key-provider gate (section 5).
 
 use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
+#[cfg(feature = "test-hooks")]
 use core::ops::Bound;
 
+#[cfg(feature = "test-hooks")]
 use clean_slate_block::BlockDevice;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
+#[cfg(feature = "test-hooks")]
+use super::crypto::rewrap_key_record;
 use super::crypto::{
-    open_extent, rewrap_key_record, seal_extent, CryptoError, EntropySource, ExtentIdentity,
-    ExtentPlace, KeyProvider, KeyRecord, EXTENT_BYTES, KEY_BYTES,
+    open_extent, seal_extent, CryptoError, EntropySource, ExtentIdentity, ExtentPlace, KeyProvider,
+    KeyRecord, EXTENT_BYTES, KEY_BYTES,
 };
 use super::extents::Extent;
 use super::geometry::{PageStore, PAGE_SIZE};
 use super::objects::ObjectError;
 use super::tree::BTree;
-use super::volume::{write_volume_record, Volume};
+#[cfg(feature = "test-hooks")]
+use super::volume::{step_key_epoch, Volume};
+#[cfg(feature = "test-hooks")]
 use super::SlateError;
 
 /// Security-tree tag of an extent key record (section 4).
 pub const SECURITY_KEY_TAG: u8 = 0x03;
 /// Bytes in a key record's key: the tag, the dataset ID and the extent ID.
 pub const KEY_RECORD_KEY_BYTES: usize = 1 + 8 + 8;
-/// The most key records one rotation batch re-wraps: 64 leaf paths of the security tree,
-/// inside the transaction's metadata budget (the same bound as a 64-extent delete).
-pub const MAX_ROTATION_BATCH: usize = 64;
 
 /// The key record key of extent `extent` of `dataset`.
 pub fn key_record_key(dataset: u64, extent: u64) -> [u8; KEY_RECORD_KEY_BYTES] {
@@ -148,6 +155,7 @@ impl ExtentKeys {
         Ok((ciphertext, record))
     }
 
+    #[cfg(feature = "test-hooks")]
     fn rewrap(
         &mut self,
         epoch: u32,
@@ -177,6 +185,37 @@ impl From<CryptoError> for ObjectError {
     }
 }
 
+/// One page of plaintext, wiped when dropped (#546 review: no plaintext left in freed memory
+/// by the engine's own scratch buffers). The `zeroize` crate here has no `alloc` support, so
+/// the page is a `Vec` wiped through `Zeroize` for `[u8]` in `Drop`.
+pub(super) struct PlainPage(Vec<u8>);
+
+impl PlainPage {
+    pub(super) fn new() -> Self {
+        Self(vec![0u8; PAGE_SIZE])
+    }
+}
+
+impl core::ops::Deref for PlainPage {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl core::ops::DerefMut for PlainPage {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.0
+    }
+}
+
+impl Drop for PlainPage {
+    fn drop(&mut self) {
+        self.0.as_mut_slice().zeroize();
+    }
+}
+
 /// What a reader needs to open the extents of one volume.
 #[derive(Clone, Copy)]
 pub(super) struct Sealing<'k> {
@@ -186,14 +225,6 @@ pub(super) struct Sealing<'k> {
     /// The attached provider, if any. Without one an encrypted extent is not opened
     /// ([`ObjectError::Unsupported`]).
     pub provider: Option<&'k dyn KeyProvider>,
-}
-
-impl Sealing<'_> {
-    pub(super) const PLAIN: Sealing<'static> = Sealing {
-        encrypted: false,
-        volume_uuid: [0; 16],
-        provider: None,
-    };
 }
 
 /// The identity both AADs bind for extent `extent` of `dataset`.
@@ -266,158 +297,246 @@ fn open_inner(
     Ok(())
 }
 
-/// What [`rotate_key_epoch`] did.
+/// The epochs below `current` the provider is asked to destroy (#546): every one of them, one
+/// call each. Destruction is idempotent; an epoch already destroyed, or one the provider never
+/// held ([`CryptoError::UnknownEpoch`]), counts as retired. Any other answer is returned.
+pub(super) fn retire_epochs_below(keys: &mut ExtentKeys, current: u32) -> Result<(), CryptoError> {
+    for epoch in 0..current {
+        match keys.destroy_epoch(epoch) {
+            Ok(()) | Err(CryptoError::UnknownEpoch(_)) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+/// A key rotation under way on one mount (#546; in memory only). From the step that starts it,
+/// every extent the volume seals is sealed under `to`, and the sweep re-wraps every key record
+/// under `from` it passes; see [`rotate_key_epoch_step`] for why that leaves none behind.
+#[cfg_attr(not(feature = "test-hooks"), allow(dead_code))]
+#[derive(Clone, Debug)]
+pub(super) struct RotationState {
+    pub(super) from: u32,
+    pub(super) to: u32,
+    /// The last key the sweep passed; `None` before the first step.
+    cursor: Option<Vec<u8>>,
+    /// The sweep reached the end of the key records: the next step publishes.
+    swept: bool,
+    batches: u64,
+    rewrapped: u64,
+    already: u64,
+}
+
+/// The most key records one rotation step reads (#546): a step is one transaction and its
+/// reads are bounded too, also when most records it meets are already under the new epoch.
+#[cfg(feature = "test-hooks")]
+pub const ROTATION_SCAN_LIMIT: usize = 256;
+
+/// The most key records one rotation step re-wraps: 64 leaf paths of the security tree,
+/// inside the transaction's metadata budget (the same bound as a 64-extent delete).
+#[cfg(feature = "test-hooks")]
+pub const MAX_ROTATION_BATCH: usize = 64;
+
+/// What a whole rotation did.
+#[cfg(feature = "test-hooks")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Rotation {
     /// The epoch the volume record named before.
     pub from: u32,
     /// The epoch it names now: `from + 1`.
     pub to: u32,
-    /// Re-wrap transactions published (the publication of the new epoch not counted).
+    /// Sweep transactions that re-wrapped at least one record.
     pub batches: u64,
     /// Key records re-wrapped.
     pub rewrapped: u64,
-    /// Key records found already under `to` (left by an interrupted rotation).
+    /// Key records the sweep found already under `to` (sealed during the rotation, or left
+    /// re-wrapped by an interrupted one).
     pub already: u64,
 }
 
-/// Rotates the key epoch of `volume` from its current epoch e to e + 1 (section 5):
+/// What one [`rotate_key_epoch_step`] did.
+#[cfg(feature = "test-hooks")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RotationStep {
+    /// One sweep transaction: key records read (at most [`ROTATION_SCAN_LIMIT`]) and
+    /// re-wrapped (at most the batch).
+    Swept { scanned: u64, rewrapped: u64 },
+    /// The sweep was complete: the new epoch was published and the old one destroyed.
+    Published(Rotation),
+}
+
+/// One bounded step of a key rotation from the volume record's epoch e to e + 1 (section 5;
+/// **tests only**, `test-hooks`: until a platform key provider exists and rotation runs as the
+/// coordinator's housekeeping, no other build can rotate). Call it until it returns
+/// [`RotationStep::Published`]. Each call is at most one ordinary transaction:
 ///
-/// 1. refused before anything is written unless the volume is encrypted, writable, has keys
-///    attached, and the provider already hands out e + 1;
-/// 2. re-wraps every key record not yet under e + 1, at most `batch` (1 to
-///    [`MAX_ROTATION_BATCH`]) per transaction, each an ordinary commit; the scan position is
-///    kept in memory only, so after a crash a new call starts the scan again and skips the
-///    records already under e + 1 (no new durable field, nothing to rewind);
-/// 3. publishes e + 1 as the volume record's key epoch in a transaction of its own, which
-///    first reads every key record again and refuses ([`SlateError::Corrupt`], nothing
-///    written) if any is not under e + 1;
-/// 4. only once that generation is durable, asks the provider to destroy e.
+/// 1. The first call checks the volume is encrypted and writable with keys attached, that the
+///    provider hands out e + 1, and asks the provider to destroy every epoch below e (a
+///    retirement a crash or a provider failure interrupted); then it records the rotation in
+///    memory. From that moment every extent this volume seals is sealed under e + 1.
+/// 2. Sweep steps read at most [`ROTATION_SCAN_LIMIT`] key records in key order from the
+///    in-memory cursor and re-wrap those under e (at most `batch`, 1 to
+///    [`MAX_ROTATION_BATCH`]); a record under another epoch than e or e + 1 is refused
+///    (`Corrupt`, nothing written). The cursor advances only with a step that succeeded.
+/// 3. Once a step reached the end, the next one publishes e + 1 (the engine-private key-epoch
+///    step: the public setter and raw writes cannot move the key epoch) and then asks the
+///    provider to destroy e. A refusal there is returned with e + 1 published;
+///    [`super::Volume::finish_epoch_retirement`] or the next attach asks again.
 ///
-/// Key records wrapped under e that survive in retired pages and in the other selector's
-/// trees can no longer be unwrapped once the provider destroyed e. With the test provider that
-/// destruction only wipes an in-memory copy: verified destruction of an epoch secret is a
-/// later hardware and key-provider gate.
-pub fn rotate_key_epoch<D: BlockDevice>(
+/// **Why no key under e is left at the publication.** From step 1 on, nothing on this mount
+/// writes a key record under e: seals use e + 1 and re-wraps write e + 1. Key records never
+/// move (their key is the dataset and the extent ID). So every key under e at the publication
+/// already existed when step 1 ran, and the sweep, which visits every key in key order from the
+/// start to the end, re-wrote it when it passed it (a key deleted meanwhile is simply gone). No
+/// full scan is needed in the publishing transaction. The argument needs every write of the
+/// rotation's life to go through this mount: a new mount, a reopen and a poisoned writer all
+/// drop the in-memory rotation, and the next call starts the sweep again from the beginning.
+#[cfg(feature = "test-hooks")]
+pub fn rotate_key_epoch_step<D: BlockDevice>(
     volume: &mut Volume<D>,
     batch: usize,
-) -> Result<Rotation, SlateError> {
+) -> Result<RotationStep, SlateError> {
     if !volume.selector().features.encrypted_extents() {
         return Err(SlateError::Unsupported);
     }
     let batch = batch.clamp(1, MAX_ROTATION_BATCH);
-    let from = volume.volume_record().key_epoch;
-    let to = from
-        .checked_add(1)
-        .ok_or(SlateError::Crypto(CryptoError::UnknownEpoch(u32::MAX)))?;
-    volume
-        .keys()
-        .ok_or(SlateError::Unsupported)?
-        .has_epoch(to)
-        .map_err(SlateError::Crypto)?;
-    let mut rotation = Rotation {
-        from,
-        to,
-        ..Rotation::default()
-    };
-    let mut cursor: Option<Vec<u8>> = None;
-    loop {
-        let mut scanned = None;
-        let mut done = false;
-        let mut counts = (0u64, 0u64);
-        volume.commit(|tx| {
-            let mut parts = tx.parts();
-            let uuid = parts.volume_uuid;
-            let keys = parts.keys.as_deref_mut().ok_or(SlateError::Unsupported)?;
-            let start = match &cursor {
-                Some(last) => Bound::Excluded(last.as_slice()),
-                None => Bound::Included(&[SECURITY_KEY_TAG][..]),
-            };
-            let end = [SECURITY_KEY_TAG + 1];
-            let mut found = Vec::new();
-            let mut range = parts
-                .security
-                .range(parts.store, start, Bound::Excluded(&end[..]))?;
-            loop {
-                let Some(record) = range.next(parts.store)? else {
-                    done = true;
-                    break;
-                };
-                let (dataset, extent) = decode_key_record_key(&record.key)
-                    .ok_or(SlateError::Corrupt(super::Corruption::BadRecord))?;
-                let key_record = KeyRecord::decode(&record.value).map_err(SlateError::Crypto)?;
-                scanned = Some(record.key.clone());
-                if key_record.wrapped.epoch == to {
-                    counts.1 += 1;
-                    continue;
-                }
-                found.push((dataset, extent, record.key, key_record));
-                if found.len() == batch {
-                    break;
-                }
-            }
-            for (dataset, extent, key, record) in &found {
-                let next = keys
-                    .rewrap(to, &identity(uuid, *dataset, *extent), record)
-                    .map_err(SlateError::Crypto)?;
-                parts.security.insert(
-                    parts.store,
-                    parts.space,
-                    parts.generation,
-                    key,
-                    &next.encode(),
-                )?;
-            }
-            counts.0 = found.len() as u64;
-            Ok(())
-        })?;
-        rotation.rewrapped += counts.0;
-        rotation.already += counts.1;
-        if counts.0 > 0 {
-            rotation.batches += 1;
-        }
-        if scanned.is_some() {
-            cursor = scanned;
-        }
-        if done {
-            break;
-        }
+    if volume.rotation.is_none() {
+        let from = volume.volume_record().key_epoch;
+        let to = from.checked_add(1).ok_or(SlateError::KeyEpochChange)?;
+        let keys = volume.keys_mut().ok_or(SlateError::Unsupported)?;
+        keys.has_epoch(to).map_err(SlateError::Crypto)?;
+        retire_epochs_below(keys, from).map_err(SlateError::Crypto)?;
+        volume.rotation = Some(RotationState {
+            from,
+            to,
+            cursor: None,
+            swept: false,
+            batches: 0,
+            rewrapped: 0,
+            already: 0,
+        });
     }
-    // Publish e + 1, refused unless every key record is under it.
+    let state = volume
+        .rotation
+        .clone()
+        .ok_or(SlateError::InternalInvariant)?;
+    let result = if state.swept {
+        publish(volume, &state)
+    } else {
+        sweep(volume, state, batch)
+    };
+    if volume.is_poisoned() {
+        volume.rotation = None;
+    }
+    result
+}
+
+#[cfg(feature = "test-hooks")]
+fn sweep<D: BlockDevice>(
+    volume: &mut Volume<D>,
+    mut state: RotationState,
+    batch: usize,
+) -> Result<RotationStep, SlateError> {
+    let mut scanned = 0u64;
+    let mut done = false;
+    let mut last = None;
+    let mut rewrapped = 0u64;
+    let mut already = 0u64;
     volume.commit(|tx| {
-        let parts = tx.parts();
+        let mut parts = tx.parts();
+        let uuid = parts.volume_uuid;
+        let keys = parts.keys.as_deref_mut().ok_or(SlateError::Unsupported)?;
+        let start = match &state.cursor {
+            Some(key) => Bound::Excluded(key.as_slice()),
+            None => Bound::Included(&[SECURITY_KEY_TAG][..]),
+        };
         let end = [SECURITY_KEY_TAG + 1];
-        let mut range = parts.security.range(
-            parts.store,
-            Bound::Included(&[SECURITY_KEY_TAG][..]),
-            Bound::Excluded(&end[..]),
-        )?;
-        while let Some(record) = range.next(parts.store)? {
+        let mut found = Vec::new();
+        let mut range = parts
+            .security
+            .range(parts.store, start, Bound::Excluded(&end[..]))?;
+        while (scanned as usize) < ROTATION_SCAN_LIMIT && found.len() < batch {
+            let Some(record) = range.next(parts.store)? else {
+                done = true;
+                break;
+            };
+            scanned += 1;
+            let (dataset, extent) = decode_key_record_key(&record.key)
+                .ok_or(SlateError::Corrupt(super::Corruption::BadRecord))?;
             let key_record = KeyRecord::decode(&record.value).map_err(SlateError::Crypto)?;
-            if key_record.wrapped.epoch != to {
+            last = Some(record.key.clone());
+            if key_record.wrapped.epoch == state.to {
+                already += 1;
+            } else if key_record.wrapped.epoch == state.from {
+                found.push((dataset, extent, record.key, key_record));
+            } else {
                 return Err(SlateError::Corrupt(super::Corruption::BadRecord));
             }
         }
-        let next = super::VolumeRecord {
-            key_epoch: to,
-            ..*parts.record
-        };
-        write_volume_record(
-            parts.store,
-            parts.space,
-            parts.security,
-            parts.generation,
-            parts.record,
-            next,
-        )
+        for (dataset, extent, key, record) in &found {
+            let next = keys
+                .rewrap(state.to, &identity(uuid, *dataset, *extent), record)
+                .map_err(SlateError::Crypto)?;
+            parts.security.insert(
+                parts.store,
+                parts.space,
+                parts.generation,
+                key,
+                &next.encode(),
+            )?;
+        }
+        rewrapped = found.len() as u64;
+        Ok(())
     })?;
+    if last.is_some() {
+        state.cursor = last;
+    }
+    state.swept = done;
+    state.rewrapped += rewrapped;
+    state.already += already;
+    if rewrapped > 0 {
+        state.batches += 1;
+    }
+    volume.rotation = Some(state);
+    Ok(RotationStep::Swept { scanned, rewrapped })
+}
+
+#[cfg(feature = "test-hooks")]
+fn publish<D: BlockDevice>(
+    volume: &mut Volume<D>,
+    state: &RotationState,
+) -> Result<RotationStep, SlateError> {
+    volume.commit(|tx| {
+        let to = step_key_epoch(tx.parts())?;
+        if to != state.to {
+            return Err(SlateError::InternalInvariant);
+        }
+        Ok(())
+    })?;
+    volume.rotation = None;
     // The new epoch is durable: only now may e go.
-    volume
-        .keys_mut()
-        .ok_or(SlateError::Unsupported)?
-        .destroy_epoch(from)
-        .map_err(SlateError::Crypto)?;
-    Ok(rotation)
+    let keys = volume.keys_mut().ok_or(SlateError::Unsupported)?;
+    retire_epochs_below(keys, state.to).map_err(SlateError::Crypto)?;
+    Ok(RotationStep::Published(Rotation {
+        from: state.from,
+        to: state.to,
+        batches: state.batches,
+        rewrapped: state.rewrapped,
+        already: state.already,
+    }))
+}
+
+/// A whole rotation (tests only): [`rotate_key_epoch_step`] until it publishes.
+#[cfg(feature = "test-hooks")]
+pub fn rotate_key_epoch<D: BlockDevice>(
+    volume: &mut Volume<D>,
+    batch: usize,
+) -> Result<Rotation, SlateError> {
+    loop {
+        if let RotationStep::Published(rotation) = rotate_key_epoch_step(volume, batch)? {
+            return Ok(rotation);
+        }
+    }
 }
 
 /// A deterministic entropy source for test fixtures only (feature `test-fixtures`): host

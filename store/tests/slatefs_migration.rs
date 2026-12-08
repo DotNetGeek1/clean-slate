@@ -1159,3 +1159,42 @@ fn verification_refuses_a_manifest_whose_roles_or_aliases_were_edited() {
         migration.activation
     );
 }
+
+/// An encrypted target (#546). With keys attached the migration writes, reads back and
+/// verifies every file through the extents' ciphertext; without keys it is refused before
+/// anything is written, never left as a partial target that fails verification.
+fn encrypted_target() -> Volume<FaultDevice> {
+    let device = TARGET.device(FaultConfig::default());
+    let mut request = TARGET.format_request();
+    request.features.incompatible |= clean_slate_store::slatefs::INCOMPAT_ENCRYPTED_EXTENTS;
+    clean_slate_store::slatefs::format(&mut device.clone(), &request).unwrap();
+    Volume::mount(device, MountOptions::default()).unwrap()
+}
+
+#[test]
+fn the_lane_disk_migrates_onto_an_encrypted_target_and_verifies() {
+    let (geometry, image) = lane_disk();
+    let mut source = Watched::new(geometry, &image);
+    let mut volume = encrypted_target();
+    volume.attach_keys(slatefs_testkit::keys_for(&[0])).unwrap();
+    let migration = migrate(&mut source, &mut volume, &Nfc).unwrap();
+    source.assert_untouched(&image);
+    let user = dataset_of(&migration.manifest, DatasetRole::User);
+    let mut home = dataset_tree(&mut volume, user);
+    home.retain(|path, _| path.starts_with("home"));
+    assert_eq!(home, pre_509_home());
+    assert!(verify(&mut volume, &migration.manifest, &Nfc).is_ok());
+}
+
+#[test]
+fn an_encrypted_target_without_keys_is_refused_unwritten() {
+    let mut volume = encrypted_target();
+    let before = volume.generation();
+    let mut source = Watched::new(geometry(256), PRE_509);
+    assert_eq!(
+        migrate(&mut source, &mut volume, &Nfc),
+        Err(MigrationError::TargetKeysMissing)
+    );
+    source.assert_untouched(PRE_509);
+    assert_eq!(volume.generation(), before);
+}

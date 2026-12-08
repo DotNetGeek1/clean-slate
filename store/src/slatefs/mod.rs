@@ -69,10 +69,11 @@
 //! Encrypted extents (FS2, #546, `keys.rs`): on a volume with [`INCOMPAT_ENCRYPTED_EXTENTS`]
 //! every extent is sealed under its own key by [`crypto`], with a key record (security tag
 //! 0x03) written and removed in the same transaction as the extent; [`Volume::attach_keys`]
-//! takes the [`ExtentKeys`] (a key provider and an entropy source); [`rotate_key_epoch`]
-//! re-wraps every key under the next epoch and then destroys the old one. Behind `test-hooks`,
-//! `rollback.rs` holds synthetic grant records (tag 0x09) and the test-only import of an older
-//! data state (`ObjectWriter::import_older_state`).
+//! takes the [`ExtentKeys`] (a key provider and an entropy source) and, like
+//! [`Volume::finish_epoch_retirement`], asks the provider to destroy every epoch below the
+//! current one. Behind `test-hooks` only: key rotation (`rotate_key_epoch_step`), and
+//! `rollback.rs`, which holds synthetic grant records (tag 0x09) and the test-only import of an
+//! older data state (`ObjectWriter::import_older_state`).
 //!
 //! Every integer is encoded field by field in little-endian order (big-endian only for
 //! ordered key parts); nothing relies on Rust struct layout. Corrupt input returns
@@ -152,9 +153,11 @@ pub use geometry::{
 };
 #[cfg(feature = "test-fixtures")]
 pub use keys::{fixture_keys, fixture_secret, FixtureEntropy};
+pub use keys::{key_record_key, ExtentKeys, KEY_RECORD_KEY_BYTES, SECURITY_KEY_TAG};
+#[cfg(feature = "test-hooks")]
 pub use keys::{
-    key_record_key, rotate_key_epoch, ExtentKeys, Rotation, KEY_RECORD_KEY_BYTES,
-    MAX_ROTATION_BATCH, SECURITY_KEY_TAG,
+    rotate_key_epoch, rotate_key_epoch_step, Rotation, RotationStep, MAX_ROTATION_BATCH,
+    ROTATION_SCAN_LIMIT,
 };
 pub use node::{
     decode_node, encode_node, ChildEntry, FreeRange, Node, NodeBody, NodeExpectation, NodeHeader,
@@ -164,13 +167,13 @@ pub use node::{
 #[cfg(feature = "test-hooks")]
 pub use objects::ObjectFaults;
 pub use objects::{
-    check_namespace, check_volume_namespace, commit_objects, read_objects, DatasetClass,
-    DatasetInfo, NameCheck, NamespaceFinding, NamespaceReport, ObjectError, ObjectInfo, ObjectKind,
-    ObjectReader, ObjectWriter, Rename, Renamed, Scope, CHILD_VALUE_BYTES, CLASS_KEY_BYTES,
-    CLASS_VALUE_BYTES, LAST_DEFINED_SECURITY_TAG, MAX_DEPTH_WALK_ENTRIES, MAX_FOLDER_DEPTH,
-    MAX_LIST_ENTRIES, MAX_NAME_BYTES, MAX_OBJECT_EPOCH, OBJECT_ID_BASE, OBJECT_KEY_BYTES,
-    OBJECT_VALUE_FIXED_BYTES, SECURITY_CLASS_TAG, SECURITY_TOMBSTONE_TAG, TOMBSTONE_DELETED,
-    TOMBSTONE_KEY_BYTES, TOMBSTONE_PURGE_FENCE, TOMBSTONE_VALUE_BYTES,
+    check_volume_namespace, commit_objects, read_objects, DatasetClass, DatasetInfo, NameCheck,
+    NamespaceFinding, NamespaceReport, ObjectError, ObjectInfo, ObjectKind, ObjectReader,
+    ObjectWriter, Rename, Renamed, Scope, CHILD_VALUE_BYTES, CLASS_KEY_BYTES, CLASS_VALUE_BYTES,
+    LAST_DEFINED_SECURITY_TAG, MAX_DEPTH_WALK_ENTRIES, MAX_FOLDER_DEPTH, MAX_LIST_ENTRIES,
+    MAX_NAME_BYTES, MAX_OBJECT_EPOCH, OBJECT_ID_BASE, OBJECT_KEY_BYTES, OBJECT_VALUE_FIXED_BYTES,
+    SECURITY_CLASS_TAG, SECURITY_TOMBSTONE_TAG, TOMBSTONE_DELETED, TOMBSTONE_KEY_BYTES,
+    TOMBSTONE_PURGE_FENCE, TOMBSTONE_VALUE_BYTES,
 };
 pub use orphans::{
     check_orphan_records, decode_orphan_record, reclaim_orphans, temporary_key, unlinked_key,
@@ -307,6 +310,10 @@ pub enum SlateError {
     /// not hand out (or destroyed) an epoch, or an entropy source that failed. Carries no key
     /// bytes.
     Crypto(crypto::CryptoError),
+    /// A transaction would change the volume record's key epoch (#546). Only a key rotation
+    /// moves it, by exactly one, through the engine's own path; the public setter and a raw
+    /// write of the record are refused, nothing written.
+    KeyEpochChange,
 }
 
 /// Why the volume geometry or a request against it was refused.

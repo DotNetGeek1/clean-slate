@@ -1473,30 +1473,29 @@ fn negative_control_extent_ids_from_data_history_repeat_an_id() {
         result.as_ref().is_err_and(|e| e.contains("issued twice")),
         "{result:?}"
     );
-    // Across two live files the same fault makes two extents share an ID, which the
-    // structural scrub reports.
+    // Across two live files the same fault makes two extents share an ID. On a plain volume the
+    // structural scrub reports it. On an encrypted one (#546) the engine refuses it outright:
+    // the second extent's key record would overwrite the first's, and a key record is never
+    // overwritten, so the second write fails (`Corrupt`) with nothing written and the duplicate
+    // never reaches the disk.
     let mut fs = Fs::with_faults(faults);
     let f = fs.file("f");
     let g = fs.file("g");
     fs.write(&f, 0, b"one").unwrap();
-    fs.write(&g, 0, b"two").unwrap();
-    // In encrypted mode (#546) the second seal also overwrote the first extent's key record (one
-    // key per extent ID), so the scrub's tail check cannot open the first file's page and the
-    // scrub refuses the volume instead of listing findings: caught either way.
-    match check_volume_namespace(&mut fs.volume) {
-        Ok(report) => assert!(
-            report
-                .findings
-                .iter()
-                .any(|f| matches!(f, NamespaceFinding::DuplicateExtentId { .. })),
-            "{:?}",
-            report.findings
-        ),
-        Err(error) => {
-            assert!(slatefs_testkit::encrypted_mode());
-            assert_eq!(error, ObjectError::Corrupt);
-        }
+    if slatefs_testkit::encrypted_mode() {
+        let generation = fs.volume.generation();
+        assert_eq!(fs.write(&g, 0, b"two"), Err(ObjectError::Corrupt));
+        assert_eq!(fs.volume.generation(), generation);
+        return;
     }
+    fs.write(&g, 0, b"two").unwrap();
+    let findings = fs.findings();
+    assert!(
+        findings
+            .iter()
+            .any(|f| matches!(f, NamespaceFinding::DuplicateExtentId { .. })),
+        "{findings:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------------------

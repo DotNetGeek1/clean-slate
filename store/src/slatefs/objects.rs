@@ -9,7 +9,7 @@
 //! object tombstones (tag 0x04, keyed by dataset, ID and epoch: generation, last parent,
 //! flags). Every leaf value starts with schema version 1; a reader refuses any other version,
 //! an unknown kind, class, tombstone flag or nonzero reserved policy flag, and (in
-//! [`check_namespace`]) any record tag it does not know, as incompatible
+//! [`check_volume_namespace`]) any record tag it does not know, as incompatible
 //! ([`ObjectError::Unsupported`]), never guessing at it.
 //!
 //! **Identity.** Object ID = [`OBJECT_ID_BASE`] + epoch, with the epoch taken strictly above
@@ -1276,6 +1276,11 @@ pub struct ObjectWriter<'w> {
     pub(super) volume_uuid: [u8; 16],
     /// The volume's attached keys (#546), if any.
     pub(super) keys: Option<&'w mut ExtentKeys>,
+    /// The key epoch new extents are sealed under (#546): the volume record's, or the next one
+    /// while a rotation is under way.
+    pub(super) seal_epoch: u32,
+    /// S(N), the base generation's security tree (#546).
+    pub(super) base_security: BTree,
 }
 
 impl<'w> ObjectWriter<'w> {
@@ -1297,6 +1302,8 @@ impl<'w> ObjectWriter<'w> {
             failed,
             volume_uuid,
             keys,
+            seal_epoch,
+            base_security,
             ..
         } = parts;
         let encrypted = parts_features.encrypted_extents();
@@ -1336,6 +1343,8 @@ impl<'w> ObjectWriter<'w> {
             encrypted,
             volume_uuid,
             keys,
+            seal_epoch,
+            base_security,
         })
     }
 
@@ -1997,7 +2006,7 @@ pub fn read_objects<D: BlockDevice, T>(
 // Structural scrub.
 // ---------------------------------------------------------------------------------------
 
-/// A disagreement [`check_namespace`] found between objects, child entries and parent IDs.
+/// A disagreement [`check_volume_namespace`] found between objects, child entries and parent IDs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NamespaceFinding {
     /// A child entry under a parent that is not a folder of the dataset, or naming an object
@@ -2104,7 +2113,7 @@ pub enum NamespaceFinding {
     },
 }
 
-/// What [`check_namespace`] found.
+/// What [`check_volume_namespace`] found.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NamespaceReport {
     pub datasets: u64,
@@ -2130,29 +2139,18 @@ struct DatasetRecords {
     extents: Vec<(u64, Extent)>,
 }
 
-/// The structural scrub (host and administrative use): reads every directory, data and
-/// security record of one generation and checks that objects, child entries and parent IDs
-/// agree, that every object reaches its dataset's root folder within [`MAX_FOLDER_DEPTH`],
-/// that no live incarnation is fenced, and that class records match datasets. It reads the
-/// whole namespace into memory. A record tag, version or flag it does not know is refused as
-/// incompatible ([`ObjectError::Unsupported`]); other unreadable records are
-/// [`ObjectError::Corrupt`]. Disagreements are reported, not returned as errors.
+/// The structural scrub (host and administrative use) of a mounted volume's current
+/// generation: reads every directory, data and security record and checks that objects, child
+/// entries and parent IDs agree, that every object reaches its dataset's root folder within
+/// [`MAX_FOLDER_DEPTH`], that no live incarnation is fenced, and that class records match
+/// datasets. It reads the whole namespace into memory. A record tag, version or flag it does
+/// not know is refused as incompatible ([`ObjectError::Unsupported`]); other unreadable records
+/// are [`ObjectError::Corrupt`]. Disagreements are reported, not returned as errors.
 ///
-/// It is given trees, not a volume, so it treats them as an unencrypted volume's: a key record
-/// (security tag 0x03, #546) is refused as incompatible. An encrypted volume is scrubbed with
-/// [`check_volume_namespace`], which knows the volume's feature words and keys.
-pub fn check_namespace(
-    store: &mut dyn PageStore,
-    directory: BTree,
-    security: BTree,
-    generation: u64,
-) -> Result<NamespaceReport, ObjectError> {
-    check_sealed_namespace(store, directory, security, generation, &Sealing::PLAIN)
-}
-
-/// [`check_namespace`] of a mounted volume's current generation, with what it needs for
-/// encrypted extents (#546): on a volume with feature bit 0 every extent must have exactly one
-/// key record and every key record an extent ([`NamespaceFinding::MissingKey`],
+/// It takes the volume, not its trees (#546 review: a scrub given only trees could not tell an
+/// encrypted volume whose key records are all gone from a clean plain one), so it knows the
+/// feature words and the keys: on a volume with feature bit 0 every extent must have exactly
+/// one key record and every key record an extent ([`NamespaceFinding::MissingKey`],
 /// [`NamespaceFinding::StrayKey`]), each key record's epoch must be the volume record's current
 /// key epoch or the next one (a rotation in progress, [`NamespaceFinding::KeyEpochOutOfRange`]),
 /// and the tail check of a file's last page opens the page first, so it needs the attached keys

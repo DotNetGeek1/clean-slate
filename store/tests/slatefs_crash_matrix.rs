@@ -1708,9 +1708,9 @@ mod extent_crashes {
         sampled_plans, CrashStep, FaultConfig, FaultDevice, OpRef, PowerLoss, SplitMix64 as Rng,
     };
     use clean_slate_store::slatefs::{
-        check_namespace, commit_objects, read_objects, Committed, DatasetClass, MountOptions,
-        NameCheck, ObjectError, ObjectFaults, ObjectInfo, ObjectKind, ObjectReader, Rename, Scope,
-        Volume, MAX_EXTENT_MAP_ENTRIES, OBJECT_ID_BASE, PAGE_SIZE,
+        check_volume_namespace, commit_objects, read_objects, Committed, DatasetClass,
+        MountOptions, NameCheck, ObjectError, ObjectFaults, ObjectInfo, ObjectKind, ObjectReader,
+        Rename, Scope, Volume, MAX_EXTENT_MAP_ENTRIES, OBJECT_ID_BASE, PAGE_SIZE,
     };
 
     use super::slatefs_testkit::{check_scrub, format_device, Disk};
@@ -2001,11 +2001,7 @@ mod extent_crashes {
         if files != model {
             return Err(format!("generation {found}: the files differ"));
         }
-        let directory = volume.directory().map_err(|e| format!("{e:?}"))?;
-        let security = volume.security().map_err(|e| format!("{e:?}"))?;
-        let mut reader = volume.reader().map_err(|e| format!("{e:?}"))?;
-        let report = check_namespace(&mut reader, directory, security, found)
-            .map_err(|e| format!("{e:?}"))?;
+        let report = check_volume_namespace(&mut *volume).map_err(|e| format!("{e:?}"))?;
         if !report.is_clean() {
             return Err(format!("findings {:?}", report.findings));
         }
@@ -2155,7 +2151,7 @@ mod orphan_crashes {
         sampled_plans, CrashStep, FaultConfig, FaultDevice, OpRef, PowerLoss, SplitMix64 as Rng,
     };
     use clean_slate_store::slatefs::{
-        check_namespace, check_orphan_records, commit_objects, format, read_objects,
+        check_orphan_records, check_volume_namespace, commit_objects, format, read_objects,
         reclaim_orphans, Committed, DatasetClass, Features, MountOptions, NameCheck, ObjectError,
         ObjectKind, Scope, SessionId, Volume, INCOMPAT_ORPHAN_RECORDS, OBJECT_ID_BASE, PAGE_SIZE,
     };
@@ -2387,11 +2383,13 @@ mod orphan_crashes {
     }
 
     fn check(volume: &mut Volume<FaultDevice>, generation: u64) -> Result<(), String> {
-        let directory = volume.directory().map_err(|e| format!("{e:?}"))?;
-        let security = volume.security().map_err(|e| format!("{e:?}"))?;
-        let mut reader = volume.reader().map_err(|e| format!("{e:?}"))?;
-        let report = check_namespace(&mut reader, directory, security, generation)
-            .map_err(|e| format!("{e:?}"))?;
+        if volume.generation() != generation {
+            return Err(format!(
+                "scrubbed generation {}, expected {generation}",
+                volume.generation()
+            ));
+        }
+        let report = check_volume_namespace(&mut *volume).map_err(|e| format!("{e:?}"))?;
         if !report.is_clean() {
             return Err(format!("findings {:?}", report.findings));
         }

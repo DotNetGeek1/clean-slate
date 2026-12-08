@@ -969,21 +969,18 @@ fn an_orphan_record_on_a_volume_without_the_feature_is_refused() {
         ..record
     };
     fs.security_put(&record.key(), Some(&record.encode()));
+    // Since #546 the mount itself refuses it (one probe of the tag's range), read-write and
+    // read-only, so no reader of the records is reached. (Before, each reader refused it as
+    // incompatible; those checks stay, behind the mount's.)
     let device = clear_newest_features(fs, INCOMPAT_ORPHAN_RECORDS);
-    let mut volume = slatefs_testkit::mount(device, MountOptions::default()).unwrap();
-    assert_eq!(
-        check_orphan_records(&mut volume).err(),
-        Some(ObjectError::Unsupported)
-    );
-    assert_eq!(
-        reclaim_orphans(&mut volume, &Nfc, u64::MAX).err(),
-        Some(ObjectError::Unsupported)
-    );
-    let refused = Coordinator::start_boot(volume, Nfc, CoordinatorOptions::default());
-    assert_eq!(
-        refused.err().map(|e| e.error),
-        Some(ObjectError::Unsupported)
-    );
+    for options in [MountOptions::default(), MountOptions { read_only: true }] {
+        assert_eq!(
+            Volume::mount(device.clone(), options)
+                .map(|_| ())
+                .map_err(|failure| failure.error),
+            Err(SlateError::UnsupportedFeatures(INCOMPAT_ORPHAN_RECORDS))
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------------------

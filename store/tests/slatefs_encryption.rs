@@ -28,14 +28,15 @@ use clean_slate_store::slatefs::crypto::{
 };
 use clean_slate_store::slatefs::{
     check_orphan_records, check_volume_namespace, commit_objects, encode_extent, extent_key,
-    fixture_secret, format, key_record_key, read_objects, rotate_key_epoch, BTree, Begun,
-    Committed, Completion, Coordinator, CoordinatorOptions, DatasetClass, Disposition, Extent,
-    ExtentKeys, Features, FixtureEntropy, MountOptions, Mutation, NameCheck, NamespaceFinding,
-    ObjectError, ObjectFaults, ObjectInfo, ObjectKind, ObjectReader, ObjectWriter, Rename,
-    ResultObject, Scope, SessionId, SlateError, TreeId, TreeIdentity, Volume,
-    DIRECTORY_DATASET_TAG, INCOMPAT_ENCRYPTED_EXTENTS, INCOMPAT_ORPHAN_RECORDS,
-    INCOMPAT_OUTCOME_RECORDS, MAX_IO_BYTES, MAX_METADATA_PAGES, MAX_PAYLOAD_PAGES,
-    MAX_ROTATION_BATCH, OBJECT_ID_BASE, PAGE_REF_BYTES, PAGE_SIZE, SECURITY_KEY_TAG, STATUS_OK,
+    fixture_secret, format, key_record_key, read_objects, rotate_key_epoch, rotate_key_epoch_step,
+    BTree, Begun, Committed, Completion, Coordinator, CoordinatorOptions, DatasetClass,
+    Disposition, Extent, ExtentKeys, Features, FixtureEntropy, MountOptions, Mutation, NameCheck,
+    NamespaceFinding, ObjectError, ObjectFaults, ObjectInfo, ObjectKind, ObjectReader,
+    ObjectWriter, Rename, ResultObject, RotationStep, Scope, SessionId, SlateError, TreeId,
+    TreeIdentity, Volume, DIRECTORY_DATASET_TAG, INCOMPAT_ENCRYPTED_EXTENTS,
+    INCOMPAT_ORPHAN_RECORDS, INCOMPAT_OUTCOME_RECORDS, MAX_IO_BYTES, MAX_METADATA_PAGES,
+    MAX_PAYLOAD_PAGES, MAX_ROTATION_BATCH, OBJECT_ID_BASE, PAGE_REF_BYTES, PAGE_SIZE,
+    ROTATION_SCAN_LIMIT, SECURITY_KEY_TAG, STATUS_OK,
 };
 use slatefs_testkit::{check_scrub, Disk, UUID};
 
@@ -1365,4 +1366,485 @@ fn a_64_page_write_with_its_key_records_fits_one_transaction() {
     assert!(metadata <= MAX_METADATA_PAGES);
     assert!(fs.contents(&a).unwrap().iter().all(|byte| *byte == 9));
     fs.check().unwrap();
+}
+
+// ---------------------------------------------------------------------------------------
+// Review round (#546): each test written before its fix.
+// ---------------------------------------------------------------------------------------
+
+/// M1 (A): power is lost at the flush that makes the new epoch's publication durable, before
+/// the provider is asked to destroy the old one. After the remount nothing on the volume says
+/// epoch 0 is still alive; attaching keys asks the provider to destroy every epoch below the
+/// current one, so the stale wrapped key stops unwrapping.
+#[test]
+fn m1_a_power_loss_after_the_publish_leaves_epoch_0_alive_until_attach_retires_it() {
+    // The workload, run twice: once to learn the last device operation of the rotation (the
+    // publication's final flush), once with the power lost there.
+    let workload = |device: FaultDevice, provider: Shared| -> (Fs, Stale, Result<(), SlateError>) {
+        let mut fs = Fs::on(device, provider);
+        fs.commit(|w| w.create_dataset(DatasetClass::User, 1))
+            .unwrap();
+        let doomed = fs.file("doomed");
+        fs.write(&doomed, 0, &pattern(40, PAGE_SIZE)).unwrap();
+        let kept = fs.file("kept");
+        fs.write(&kept, 0, &pattern(41, 2 * PAGE_SIZE)).unwrap();
+        let extent = fs.extents(&doomed)[0];
+        let record_bytes = fs.key_records()[&(A, extent.id)].clone();
+        let stale = Stale {
+            identity: ExtentIdentity {
+                volume_uuid: UUID,
+                dataset: A,
+                extent: extent.id,
+            },
+            place: ExtentPlace {
+                object: doomed.id,
+                page_index: 0,
+            },
+            record: KeyRecord::decode(&record_bytes).unwrap(),
+            ciphertext: fs.raw_page(extent.page),
+            record_bytes,
+        };
+        fs.commit(|w| w.remove(&scope(), A, b"doomed", None))
+            .unwrap();
+        let rotated = rotate_key_epoch(&mut fs.volume, 16).map(|_| ());
+        (fs, stale, rotated)
+    };
+    let (fs, _, rotated) = workload(
+        formatted(&DISK, INCOMPAT_ENCRYPTED_EXTENTS),
+        Shared::with(&[0, 1]),
+    );
+    rotated.unwrap();
+    let last = fs.volume.device().log().len() - 1;
+    // The same run, the power lost at that flush: the rotation fails before any destruction.
+    let device = formatted(&DISK, INCOMPAT_ENCRYPTED_EXTENTS);
+    device.configure(|config| {
+        config.power_loss = Some(clean_slate_block::fault_device::PowerLoss {
+            at: clean_slate_block::fault_device::OpRef::Op(last),
+            completes: false,
+        });
+    });
+    let provider = Shared::with(&[0, 1]);
+    let (fs, stale, rotated) = workload(device, provider.clone());
+    assert!(rotated.is_err(), "the power loss did not stop the rotation");
+    let pending = fs.volume.device().pending();
+    let image = fs.volume.device().crash_image(
+        &(0..pending.len())
+            .map(clean_slate_block::fault_device::CrashStep::Persist)
+            .collect::<Vec<_>>(),
+    );
+    let mut volume =
+        Volume::mount(DISK.device_from_image(&image), MountOptions::default()).unwrap();
+    assert_eq!(
+        volume.volume_record().key_epoch,
+        1,
+        "the publication is durable"
+    );
+    // Epoch 0 is still alive in the provider: the stale wrapped key unwraps.
+    assert_eq!(try_open(&provider, &stale).map(|_| ()), Ok(()));
+    volume
+        .attach_keys(ExtentKeys::new(
+            Box::new(provider.clone()),
+            Box::new(FixtureEntropy::new(5)),
+        ))
+        .unwrap();
+    assert_eq!(
+        try_open(&provider, &stale).map(|_| ()),
+        Err(CryptoError::EpochDestroyed(0))
+    );
+}
+
+/// M2: the key epoch moves only through the rotation, by one, never through the public
+/// setter or a raw write of the volume record.
+#[test]
+fn m2_the_key_epoch_moves_only_through_rotation() {
+    let mut fs = Fs::new();
+    let file = fs.file("f");
+    fs.write(&file, 0, b"under epoch 0").unwrap();
+    fs.provider.add(1);
+    let generation = fs.volume.generation();
+    let through_setter = fs.volume.commit(|tx| {
+        let mut record = tx.volume_record();
+        record.key_epoch += 1;
+        tx.set_volume_record(record)
+    });
+    assert_eq!(through_setter.map(|_| ()), Err(SlateError::KeyEpochChange));
+    let raw = fs.volume.commit(|tx| {
+        let mut record = tx.volume_record();
+        record.key_epoch += 1;
+        let parts = tx.parts();
+        parts.security.insert(
+            parts.store,
+            parts.space,
+            parts.generation,
+            &clean_slate_store::slatefs::VOLUME_RECORD_KEY,
+            &record.encode(),
+        )?;
+        Ok(())
+    });
+    assert_eq!(raw.map(|_| ()), Err(SlateError::KeyEpochChange));
+    assert_eq!(fs.volume.generation(), generation);
+    assert_eq!(fs.volume.volume_record().key_epoch, 0);
+}
+
+/// L1: a read that fails on a later page leaves no plaintext of the earlier pages in the
+/// caller's buffer.
+#[test]
+fn l1_a_read_failing_on_a_later_page_zeroes_the_whole_buffer() {
+    let (mut fs, f, _) = two_files();
+    let extent = fs.extents(&f)[1];
+    let mut bytes = fs.raw_page(extent.page);
+    bytes[9] ^= 0x40;
+    let forged = Extent {
+        crc: clean_slate_store::slatefs::crc32c(&bytes),
+        ..extent
+    };
+    fs.plant_data(&extent_key(f.id, 1), Some(&encode_extent(&forged)));
+    let mut fs = fs.poke_page(extent.page, &bytes);
+    let mut out = vec![0x5Au8; 3 * PAGE_SIZE];
+    let read = fs.read(|r| r.read_at(&scope(), f.id, f.epoch, 0, &mut out));
+    assert_eq!(read, Err(ObjectError::Corrupt));
+    assert!(
+        out.iter().all(|byte| *byte == 0),
+        "plaintext left in the buffer"
+    );
+}
+
+/// L3: a volume whose security tree holds a record of a gated tag (key 0x03, outcome 0x05,
+/// orphan 0x08) without the feature bit that announces it is refused at mount, so clearing
+/// bit 0 cannot make the engine serve ciphertext as file bytes.
+#[test]
+fn l3_a_gated_record_without_its_feature_bit_refuses_the_mount() {
+    for (bit, tag) in [
+        (INCOMPAT_ENCRYPTED_EXTENTS, SECURITY_KEY_TAG),
+        (INCOMPAT_OUTCOME_RECORDS, 0x05u8),
+        (INCOMPAT_ORPHAN_RECORDS, 0x08u8),
+    ] {
+        let all = INCOMPAT_ENCRYPTED_EXTENTS | INCOMPAT_OUTCOME_RECORDS | INCOMPAT_ORPHAN_RECORDS;
+        let mut fs = Fs::with_features(all);
+        let file = fs.file("f");
+        fs.write(&file, 0, b"secret bytes").unwrap();
+        if tag != SECURITY_KEY_TAG {
+            let mut key = vec![tag];
+            key.extend_from_slice(&[1; 16]);
+            fs.plant_security(&key, Some(&[1, 2, 3])).unwrap();
+        }
+        let device = fs.volume.into_device();
+        let image = cleared_bits(&device, bit);
+        let refused = Volume::mount(DISK.device_from_image(&image), MountOptions::default())
+            .map(|_| ())
+            .map_err(|failure| failure.error);
+        assert_eq!(
+            refused,
+            Err(SlateError::UnsupportedFeatures(bit)),
+            "bit {bit}"
+        );
+        let read_only = Volume::mount(
+            DISK.device_from_image(&image),
+            MountOptions { read_only: true },
+        )
+        .map(|_| ())
+        .map_err(|failure| failure.error);
+        assert_eq!(
+            read_only,
+            Err(SlateError::UnsupportedFeatures(bit)),
+            "bit {bit}, read-only"
+        );
+    }
+}
+
+/// The image of `device` with `bit` cleared in the incompatible word of every valid selector
+/// copy (resealed with its CRC), as raw disk write access could.
+fn cleared_bits(device: &FaultDevice, bit: u64) -> Vec<u8> {
+    let mut image = device.durable_image();
+    for copy_page in 0..4u64 {
+        let at = (copy_page * PAGE) as usize;
+        let sector = &mut image[at..at + 512];
+        let word = u64::from_le_bytes(sector[72..80].try_into().unwrap()) & !bit;
+        sector[72..80].copy_from_slice(&word.to_le_bytes());
+        let crc = {
+            let mut copy = sector.to_vec();
+            copy[184..188].fill(0);
+            clean_slate_store::slatefs::crc32c(&copy)
+        };
+        sector[184..188].copy_from_slice(&crc.to_le_bytes());
+    }
+    image
+}
+
+/// L4: an existing key record is never overwritten: two extents given one ID (the
+/// `extent_ids_from_data_history` control) make the second write fail, nothing written.
+#[test]
+fn l4_a_second_key_record_at_one_extent_id_is_refused() {
+    let mut fs = Fs::new();
+    fs.faults.extent_ids_from_data_history = true;
+    let f = fs.file("f");
+    let g = fs.file("g");
+    fs.write(&f, 0, b"one").unwrap();
+    let generation = fs.volume.generation();
+    assert_eq!(fs.write(&g, 0, b"two"), Err(ObjectError::Corrupt));
+    assert_eq!(fs.volume.generation(), generation);
+    assert_eq!(fs.contents(&f).unwrap(), b"one");
+}
+
+/// L7: cleanup in the very commit that unlinks a file (and writes its fence) frees nothing and
+/// removes no key: the fence must be durable first, whatever the caller groups.
+#[test]
+fn l7_cleanup_in_the_unlinking_commit_removes_no_key() {
+    let mut fs = Fs::with_features(INCOMPAT_ENCRYPTED_EXTENTS | INCOMPAT_ORPHAN_RECORDS);
+    let big = fs.file("big");
+    fs.fill(&big, LARGE, 0x31);
+    fs.commit(|w| {
+        w.remove(&scope(), A, b"big", None)?;
+        w.reclaim_orphans(u64::MAX, 16, MAX_PAYLOAD_PAGES)
+    })
+    .unwrap();
+    assert_eq!(
+        fs.key_records().len() as u64,
+        LARGE,
+        "keys removed with the fence"
+    );
+    assert_eq!(fs.extents_of_hidden(big.id), LARGE);
+    // The next batch, after the fence is durable, frees.
+    let (_, _) = reclaim(&mut fs);
+    assert!((fs.key_records().len() as u64) < LARGE);
+    fs.check().unwrap();
+}
+
+impl Fs {
+    /// Extent records of a hidden (unlinked) object, counted raw.
+    fn extents_of_hidden(&mut self, object: u64) -> u64 {
+        let data = self.data_tree();
+        let mut pages = self.volume.reader().unwrap();
+        let start = extent_key(object, 0);
+        let end = extent_key(object + 1, 0);
+        let mut cursor = data
+            .range(
+                &mut pages,
+                Bound::Included(&start[..]),
+                Bound::Excluded(&end[..]),
+            )
+            .unwrap();
+        let mut count = 0;
+        while cursor.next(&mut pages).unwrap().is_some() {
+            count += 1;
+        }
+        count
+    }
+}
+
+/// M1 (B): the provider refuses the destruction after the new epoch is published; one public
+/// call asks again, and nothing else is needed.
+#[test]
+fn m1_a_failed_destruction_is_asked_again_by_finish_epoch_retirement() {
+    #[derive(Clone)]
+    struct Refusing {
+        inner: Shared,
+        refusals: Rc<std::cell::Cell<u32>>,
+    }
+    impl KeyProvider for Refusing {
+        fn volume_secret(
+            &self,
+            epoch: u32,
+            secret: &mut [u8; KEY_BYTES],
+        ) -> Result<(), CryptoError> {
+            self.inner.volume_secret(epoch, secret)
+        }
+        fn destroy_epoch(&mut self, epoch: u32) -> Result<(), CryptoError> {
+            if self.refusals.get() > 0 {
+                self.refusals.set(self.refusals.get() - 1);
+                return Err(CryptoError::ProviderUnavailable);
+            }
+            self.inner.destroy_epoch(epoch)
+        }
+    }
+    let shared = Shared::with(&[0, 1]);
+    let provider = Refusing {
+        inner: shared.clone(),
+        refusals: Rc::new(std::cell::Cell::new(0)),
+    };
+    let device = formatted(&DISK, INCOMPAT_ENCRYPTED_EXTENTS);
+    let mut volume = Volume::mount(device, MountOptions::default()).unwrap();
+    volume
+        .attach_keys(ExtentKeys::new(
+            Box::new(provider.clone()),
+            Box::new(FixtureEntropy::new(8)),
+        ))
+        .unwrap();
+    commit_objects(&mut volume, &Nfc, |w| {
+        w.create_dataset(DatasetClass::User, 1)
+    })
+    .unwrap();
+    let file = commit_objects(&mut volume, &Nfc, |w| {
+        let file = w.create(&scope(), A, b"f", ObjectKind::File, None)?;
+        w.write_at(&scope(), file.id, file.epoch, 0, b"bytes", None)
+    })
+    .unwrap()
+    .0;
+    provider.refusals.set(1);
+    assert_eq!(
+        rotate_key_epoch(&mut volume, 16).map(|_| ()),
+        Err(SlateError::Crypto(CryptoError::ProviderUnavailable))
+    );
+    assert_eq!(
+        volume.volume_record().key_epoch,
+        1,
+        "published before the refusal"
+    );
+    let mut secret = [0u8; KEY_BYTES];
+    assert_eq!(
+        shared.volume_secret(0, &mut secret),
+        Ok(()),
+        "epoch 0 still alive"
+    );
+    volume.finish_epoch_retirement().unwrap();
+    assert_eq!(
+        shared.volume_secret(0, &mut secret),
+        Err(CryptoError::EpochDestroyed(0))
+    );
+    let mut out = [0u8; 5];
+    read_objects(&mut volume, &Nfc, |r| {
+        r.read_at(&scope(), file.id, file.epoch, 0, &mut out)
+    })
+    .unwrap();
+    assert_eq!(&out, b"bytes");
+}
+
+/// M3: every rotation step is one transaction scanning at most `ROTATION_SCAN_LIMIT` key
+/// records, also when most of them are already under the new epoch (a resumed rotation).
+#[test]
+fn m3_each_rotation_step_scans_a_bounded_number_of_records() {
+    let mut fs = Fs::new();
+    let file = fs.file("f");
+    fs.fill(&file, 600, 3);
+    fs.provider.add(1);
+    // All but the last ten re-wrapped by hand, as an interrupted rotation leaves them.
+    let records = fs.key_records();
+    let provider = fs.provider.clone();
+    let mut entropy = FixtureEntropy::new(77);
+    let rewrapped: Vec<(Vec<u8>, Vec<u8>)> = records
+        .iter()
+        .take(records.len() - 10)
+        .map(|((dataset, extent), value)| {
+            let identity = ExtentIdentity {
+                volume_uuid: UUID,
+                dataset: *dataset,
+                extent: *extent,
+            };
+            let next = clean_slate_store::slatefs::crypto::rewrap_key_record(
+                &provider,
+                1,
+                &mut entropy,
+                &identity,
+                &KeyRecord::decode(value).unwrap(),
+            )
+            .unwrap();
+            (
+                key_record_key(*dataset, *extent).to_vec(),
+                next.encode().to_vec(),
+            )
+        })
+        .collect();
+    for chunk in rewrapped.chunks(64) {
+        fs.volume
+            .commit(|tx| {
+                let parts = tx.parts();
+                for (key, value) in chunk {
+                    parts.security.insert(
+                        parts.store,
+                        parts.space,
+                        parts.generation,
+                        key,
+                        value,
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+    let mut sweeps = 0u64;
+    let mut scanned_total = 0u64;
+    loop {
+        match rotate_key_epoch_step(&mut fs.volume, MAX_ROTATION_BATCH).unwrap() {
+            RotationStep::Swept { scanned, .. } => {
+                assert!(
+                    scanned <= ROTATION_SCAN_LIMIT as u64,
+                    "{scanned} records in one step"
+                );
+                sweeps += 1;
+                scanned_total += scanned;
+            }
+            RotationStep::Published(rotation) => {
+                assert_eq!((rotation.from, rotation.to), (0, 1));
+                break;
+            }
+        }
+    }
+    assert_eq!(scanned_total, 600);
+    assert!(
+        sweeps >= 600u64.div_ceil(ROTATION_SCAN_LIMIT as u64),
+        "{sweeps} steps"
+    );
+    fs.check().unwrap();
+    assert!(fs.contents(&file).unwrap().iter().all(|byte| *byte == 3));
+}
+
+/// M3: client writes between rotation steps, including into a dataset the sweep has already
+/// passed, leave no key under the old epoch: from the first step on, new extents are sealed
+/// under the new one.
+#[test]
+fn m3_client_writes_between_steps_leave_no_key_under_the_old_epoch() {
+    let mut fs = Fs::new();
+    let a_file = fs.file("a");
+    fs.fill(&a_file, 100, 1);
+    let b = fs
+        .commit(|w| w.create_dataset(DatasetClass::App, 2))
+        .unwrap();
+    let b_scope = Scope::dataset(b.dataset);
+    let b_file = fs
+        .commit(|w| w.create(&b_scope, b.id, b"b", ObjectKind::File, None))
+        .unwrap();
+    for page in (0..300u64).step_by(16) {
+        fs.commit(|w| {
+            w.write_at(
+                &b_scope,
+                b_file.id,
+                b_file.epoch,
+                page * PAGE,
+                &[2; 16 * PAGE_SIZE],
+                None,
+            )
+        })
+        .unwrap();
+    }
+    fs.provider.add(1);
+    let mut writes = Vec::new();
+    let mut round = 0u8;
+    loop {
+        let step = rotate_key_epoch_step(&mut fs.volume, 32).unwrap();
+        // A new file in dataset A (whose keys sort first, behind the sweep once it reaches B)
+        // and an overwrite of one of A's pages.
+        round += 1;
+        let name = format!("new{round}");
+        let made = fs.file(&name);
+        fs.write(&made, 0, &[round; 100]).unwrap();
+        fs.write(&a_file, u64::from(round) * PAGE, &[round; 10])
+            .unwrap();
+        writes.push((made, round));
+        if let RotationStep::Published(_) = step {
+            break;
+        }
+        assert!(round < 200);
+    }
+    assert!(round > 3, "the sweep took {round} steps");
+    for value in fs.key_records().values() {
+        assert_eq!(KeyRecord::decode(value).unwrap().wrapped.epoch, 1);
+    }
+    fs.check().unwrap();
+    // Epoch 0 is gone; everything still reads with epoch 1 alone.
+    let device = fs.volume.into_device();
+    let mut fs = Fs::on(device, Shared::with(&[1]));
+    for (made, round) in &writes {
+        assert_eq!(fs.contents(made).unwrap(), vec![*round; 100]);
+    }
+    fs.contents(&a_file).unwrap();
 }
