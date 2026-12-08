@@ -2323,6 +2323,8 @@ fn check_sealed_namespace(
     }
     // Extent ID -> its first (dataset, object, index): extent IDs are volume-wide (#543).
     let mut extent_owners = BTreeMap::new();
+    // (dataset, extent ID) of key records already matched to an extent (#546).
+    let mut matched = BTreeSet::new();
     for (&dataset, records) in &datasets {
         if !classes.contains(&dataset) {
             report
@@ -2351,6 +2353,8 @@ fn check_sealed_namespace(
         if sealing.encrypted {
             for (object, extent) in &records.extents {
                 match keyed.remove(&(dataset, extent.id)) {
+                    // A second extent of one ID (already `DuplicateExtentId`) matched its key.
+                    None if matched.contains(&(dataset, extent.id)) => {}
                     None => report.findings.push(NamespaceFinding::MissingKey {
                         dataset,
                         object: *object,
@@ -2369,6 +2373,7 @@ fn check_sealed_namespace(
                     }
                     Some(_) => {}
                 }
+                matched.insert((dataset, extent.id));
             }
         }
     }

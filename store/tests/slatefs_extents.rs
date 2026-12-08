@@ -1,14 +1,21 @@
-//! SlateFS FS2 (#543): extents, sparse files, range reads and writes and truncate, checked
-//! against an independent byte model. `docs/SLATEFS-CORE.md` sections 4 and 7 are the
-//! contract; #667's extent-ID share is tested here (no reuse, a bounded and durable
-//! high-water, overflow refused) and across crashes in `slatefs_crash_matrix.rs`.
-//!
-//! The model ([`FileModel`]) is a `Vec<u8>` and the set of logical pages that hold an extent:
-//! it shares no code with the engine. Seeded sequences of sparse writes, overwrites,
-//! truncates, extends, removes and recreates drive both, a commit at a time, and after every
-//! commit each file's bytes (read back through `read_at`), its extent map, its length and the
-//! extent-ID high-water must equal the model's, and the structural and page scrubs must be
-//! clean.
+// SlateFS FS2 (#543): extents, sparse files, range reads and writes and truncate, checked
+// against an independent byte model. `docs/SLATEFS-CORE.md` sections 4 and 7 are the
+// contract; #667's extent-ID share is tested here (no reuse, a bounded and durable
+// high-water, overflow refused) and across crashes in `slatefs_crash_matrix.rs`.
+//
+// The model ([`FileModel`]) is a `Vec<u8>` and the set of logical pages that hold an extent:
+// it shares no code with the engine. Seeded sequences of sparse writes, overwrites,
+// truncates, extends, removes and recreates drive both, a commit at a time, and after every
+// commit each file's bytes (read back through `read_at`), its extent map, its length and the
+// extent-ID high-water must equal the model's, and the structural and page scrubs must be
+// clean.
+//
+// Plain and encrypted (#546): `slatefs_extents_encrypted.rs` `include!`s this file and runs
+// every test on encrypted volumes (`slatefs_testkit`'s encrypted mode; hence `//`, not `//!`,
+// above). Where a test looks at stored bytes or plants records raw, encrypted mode seals and
+// opens them outside the engine (`seal_for_test`, `open_for_test`) or expects the key-record
+// findings the raw edit causes; the measurement test's figures stay the data tree's alone
+// (`slatefs_encryption.rs` measures the key records).
 
 mod slatefs_testkit;
 
@@ -16,12 +23,13 @@ use std::collections::BTreeSet;
 
 use clean_slate_block::fault_device::{FaultConfig, FaultDevice, SplitMix64 as Rng};
 use clean_slate_store::slatefs::{
-    check_namespace, commit_objects, encode_extent, extent_key, read_objects, BTree, Committed,
-    DatasetClass, Extent, MountOptions, NameCheck, NamespaceFinding, ObjectError, ObjectFaults,
-    ObjectInfo, ObjectKind, ObjectReader, ObjectWriter, PageRef, PlanSummary, Rename, Scope,
-    TreeId, TreeIdentity, Volume, DIRECTORY_DATASET_TAG, MAX_EXTENT_ID, MAX_EXTENT_MAP_ENTRIES,
-    MAX_IO_BYTES, MAX_PAYLOAD_PAGES, OBJECT_ID_BASE, PAGE_REF_BYTES, PAGE_SIZE, RECORD_VERSION,
-    SECURITY_TOMBSTONE_TAG, VOLUME_RECORD_KEY,
+    check_volume_namespace, commit_objects, encode_extent, extent_key, key_record_key,
+    read_objects, BTree, Committed, DatasetClass, Extent, MountOptions, NameCheck,
+    NamespaceFinding, ObjectError, ObjectFaults, ObjectInfo, ObjectKind, ObjectReader,
+    ObjectWriter, PageRef, PlanSummary, Rename, Scope, TreeId, TreeIdentity, Volume,
+    DIRECTORY_DATASET_TAG, MAX_EXTENT_ID, MAX_EXTENT_MAP_ENTRIES, MAX_IO_BYTES, MAX_PAYLOAD_PAGES,
+    OBJECT_ID_BASE, PAGE_REF_BYTES, PAGE_SIZE, RECORD_VERSION, SECURITY_TOMBSTONE_TAG,
+    VOLUME_RECORD_KEY,
 };
 use slatefs_testkit::{check_scrub, format_device, Disk};
 
@@ -76,7 +84,7 @@ impl Fs {
     fn with_faults(faults: ObjectFaults) -> Self {
         let mut device = DISK.device(FaultConfig::default());
         format_device(&mut device, &DISK).unwrap();
-        let volume = Volume::mount(device, MountOptions::default()).unwrap();
+        let volume = slatefs_testkit::mount(device, MountOptions::default()).unwrap();
         let mut fs = Self { volume, faults };
         let dataset = fs
             .commit(|w| w.create_dataset(DatasetClass::User, 1))
@@ -168,13 +176,7 @@ impl Fs {
     }
 
     fn findings(&mut self) -> Vec<NamespaceFinding> {
-        let directory = self.volume.directory().unwrap();
-        let security = self.volume.security().unwrap();
-        let generation = self.volume.generation();
-        let mut reader = self.volume.reader().unwrap();
-        check_namespace(&mut reader, directory, security, generation)
-            .unwrap()
-            .findings
+        check_volume_namespace(&mut self.volume).unwrap().findings
     }
 
     fn check(&mut self) -> Result<(), String> {
@@ -605,7 +607,8 @@ fn a_partial_page_write_reads_and_verifies_the_old_page() {
     let mut image = fs.volume.into_device().durable_image();
     let at = (new.page * PAGE) as usize + 7;
     image[at] ^= 0x40;
-    let volume = Volume::mount(DISK.device_from_image(&image), MountOptions::default()).unwrap();
+    let volume =
+        slatefs_testkit::mount(DISK.device_from_image(&image), MountOptions::default()).unwrap();
     assert_eq!(volume.generation(), generation);
     let mut fs = Fs {
         volume,
@@ -650,6 +653,11 @@ fn shrinking_clears_the_tail_so_a_later_extend_reads_zeroes() {
         let mut reader = fs.volume.reader().unwrap();
         clean_slate_store::slatefs::PageStore::read_page(&mut reader, tail_page.page, &mut raw)
             .unwrap();
+    }
+    if slatefs_testkit::encrypted_mode() {
+        // Encrypted mode (#546): what is stored is ciphertext; the sealed plaintext, opened
+        // outside the engine with its key record, is what holds the cleared tail.
+        raw = open_for_test(&mut fs, file.id, &tail_page, &raw);
     }
     assert!(raw[..10].iter().all(|b| *b == 0xEE));
     assert!(raw[10..].iter().all(|b| *b == 0));
@@ -772,6 +780,15 @@ fn a_4k_overwrite_in_a_large_file_writes_only_that_pages_path() {
     directory_key.extend_from_slice(&A.to_be_bytes());
     paths.extend(directory.path(&mut reader, &directory_key).unwrap());
     paths.extend(security.path(&mut reader, &VOLUME_RECORD_KEY).unwrap());
+    let mut key_paths = 0;
+    if slatefs_testkit::encrypted_mode() {
+        // Encrypted mode (#546): the new extent's key record and the leaf the old one left.
+        for id in [after[target as usize].id, before[target as usize].id] {
+            let path = security.path(&mut reader, &key_record_key(A, id)).unwrap();
+            key_paths += path.len();
+            paths.extend(path);
+        }
+    }
     paths.insert(after[target as usize].page);
     let own: u64 = summary.free_tree_pages.pages() + summary.list_pages.pages();
     let written = summary.allocated.pages() - own;
@@ -789,7 +806,7 @@ fn a_4k_overwrite_in_a_large_file_writes_only_that_pages_path() {
     // A bound independent of the file's size: one payload page and at most two data-tree
     // paths, one directory leaf and the security path.
     assert!(
-        paths.len() <= 1 + 2 * height + 1 + 2,
+        paths.len() <= 1 + 2 * height + 1 + 2 + key_paths,
         "{} pages",
         paths.len()
     );
@@ -906,6 +923,82 @@ impl Plant {
     }
 }
 
+/// `plaintext` sealed as extent `id` of logical page `index` of `object` in `dataset` under
+/// the fixture secret of epoch 0, as the engine seals it (encrypted mode, #546): the
+/// ciphertext and the key record value.
+fn seal_for_test(
+    dataset: u64,
+    object: u64,
+    index: u64,
+    id: u64,
+    plaintext: &[u8],
+) -> (Vec<u8>, Vec<u8>) {
+    use clean_slate_store::slatefs::crypto::{
+        seal_extent, ExtentIdentity, ExtentPlace, FixtureKeyProvider,
+    };
+    let mut provider = FixtureKeyProvider::new();
+    provider
+        .add_epoch(0, &clean_slate_store::slatefs::fixture_secret(0))
+        .unwrap();
+    let mut ciphertext = vec![0u8; PAGE_SIZE];
+    let record = seal_extent(
+        &provider,
+        0,
+        &mut clean_slate_store::slatefs::FixtureEntropy::new(0x5467_0000 ^ id),
+        &ExtentIdentity {
+            volume_uuid: slatefs_testkit::UUID,
+            dataset,
+            extent: id,
+        },
+        ExtentPlace {
+            object,
+            page_index: index,
+        },
+        plaintext.try_into().unwrap(),
+        ciphertext.as_mut_slice().try_into().unwrap(),
+    )
+    .unwrap();
+    (ciphertext, record.encode().to_vec())
+}
+
+/// The plaintext of `ciphertext`, extent `extent` of `object` in dataset A, opened outside the
+/// engine with its key record and the fixture secret of epoch 0 (encrypted mode, #546).
+fn open_for_test(fs: &mut Fs, object: u64, extent: &Extent, ciphertext: &[u8]) -> Vec<u8> {
+    use clean_slate_store::slatefs::crypto::{
+        open_extent, ExtentIdentity, ExtentPlace, FixtureKeyProvider, KeyRecord,
+    };
+    let security = fs.volume.security().unwrap();
+    let value = security
+        .get(
+            &mut fs.volume.reader().unwrap(),
+            &key_record_key(A, extent.id),
+        )
+        .unwrap()
+        .unwrap();
+    let mut provider = FixtureKeyProvider::new();
+    provider
+        .add_epoch(0, &clean_slate_store::slatefs::fixture_secret(0))
+        .unwrap();
+    let mut plain = vec![0u8; PAGE_SIZE];
+    open_extent(
+        &provider,
+        &ExtentIdentity {
+            volume_uuid: slatefs_testkit::UUID,
+            dataset: A,
+            extent: extent.id,
+        },
+        ExtentPlace {
+            object,
+            page_index: extent.index,
+        },
+        &KeyRecord::decode(&value).unwrap(),
+        ciphertext.try_into().unwrap(),
+        plain.as_mut_slice().try_into().unwrap(),
+    )
+    .unwrap();
+    plain
+}
+
 /// Plants an extent with a real payload page, through a raw transaction. A record already
 /// at its key is replaced (its page is then leaked: only the structural scrub is checked).
 fn plant_extent(fs: &mut Fs, plant: Plant) {
@@ -923,7 +1016,30 @@ fn plant_extent(fs: &mut Fs, plant: Plant) {
             let root = PageRef::decode(&dvalue[1..1 + PAGE_REF_BYTES])?;
             let mut data = BTree::open(TreeIdentity::new(TreeId::DatasetData, A)?, root)?;
             let page = parts.space.allocate_payload_page()?;
-            let bytes = vec![plant.byte; PAGE_SIZE];
+            let mut bytes = vec![plant.byte; PAGE_SIZE];
+            if slatefs_testkit::encrypted_mode() {
+                // Encrypted mode (#546): a valid encrypted extent, sealed and keyed as the
+                // engine would, so the plant breaks only what the test means to break. The
+                // extent it replaces takes its key record with it, as the engine's would.
+                if let Some(old) = data.get(parts.store, &extent_key(plant.file, plant.index))? {
+                    let old_id = u64::from_le_bytes(old[1..9].try_into().unwrap());
+                    parts.security.remove(
+                        parts.store,
+                        parts.space,
+                        parts.generation,
+                        &key_record_key(A, old_id),
+                    )?;
+                }
+                let sealed = seal_for_test(A, plant.file, plant.index, plant.id, &bytes);
+                bytes = sealed.0;
+                parts.security.insert(
+                    parts.store,
+                    parts.space,
+                    parts.generation,
+                    &key_record_key(A, plant.id),
+                    &sealed.1,
+                )?;
+            }
             clean_slate_store::slatefs::PageStore::write_page(parts.store, page, &bytes)?;
             let extent = Extent {
                 index: plant.index,
@@ -1090,7 +1206,14 @@ fn the_scrub_catches_duplicate_extent_ids_in_a_file_across_files_and_across_data
         })
         .unwrap();
     let findings = fs.findings();
-    assert_eq!(findings.len(), 1, "{findings:?}");
+    // In encrypted mode (#546) the raw edit also leaves B's extent without its key record and
+    // B's key record without its extent, and the scrub says so.
+    let want = if slatefs_testkit::encrypted_mode() {
+        3
+    } else {
+        1
+    };
+    assert_eq!(findings.len(), want, "{findings:?}");
     assert!(matches!(
         findings[0],
         NamespaceFinding::DuplicateExtentId { id: found, .. } if found == id
@@ -1172,7 +1295,7 @@ fn an_extent_naming_a_selector_page_or_born_in_generation_0_is_refused_before_us
     unborn.birth = 0;
     for bad in [selector_page, unborn] {
         let mut fs2 = Fs {
-            volume: Volume::mount(
+            volume: slatefs_testkit::mount(
                 DISK.device_from_image(&fs.volume_image()),
                 MountOptions::default(),
             )
@@ -1198,11 +1321,8 @@ fn an_extent_naming_a_selector_page_or_born_in_generation_0_is_refused_before_us
             generation,
             "a refused operation published"
         );
-        let directory = fs2.volume.directory().unwrap();
-        let security = fs2.volume.security().unwrap();
-        let mut reader = fs2.volume.reader().unwrap();
         assert_eq!(
-            check_namespace(&mut reader, directory, security, generation).err(),
+            check_volume_namespace(&mut fs2.volume).err(),
             Some(ObjectError::Corrupt)
         );
     }
@@ -1223,7 +1343,7 @@ fn an_extent_with_another_page_count_is_refused_as_incompatible() {
         (other_version, ObjectError::Unsupported),
     ] {
         let mut fs2 = Fs {
-            volume: Volume::mount(
+            volume: slatefs_testkit::mount(
                 DISK.device_from_image(&fs.volume_image()),
                 MountOptions::default(),
             )
@@ -1232,14 +1352,7 @@ fn an_extent_with_another_page_count_is_refused_as_incompatible() {
         };
         replace_raw_extent(&mut fs2, file.id, 0, &bad);
         assert_eq!(fs2.contents(&file), Err(want));
-        let directory = fs2.volume.directory().unwrap();
-        let security = fs2.volume.security().unwrap();
-        let generation = fs2.volume.generation();
-        let mut reader = fs2.volume.reader().unwrap();
-        assert_eq!(
-            check_namespace(&mut reader, directory, security, generation).err(),
-            Some(want)
-        );
+        assert_eq!(check_volume_namespace(&mut fs2.volume).err(), Some(want));
     }
 }
 
@@ -1248,7 +1361,7 @@ impl Fs {
         let generation = self.volume.generation();
         let device = std::mem::replace(
             &mut self.volume,
-            Volume::mount(
+            slatefs_testkit::mount(
                 {
                     let mut d = DISK.device(FaultConfig::default());
                     format_device(&mut d, &DISK).unwrap();
@@ -1261,7 +1374,8 @@ impl Fs {
         .into_device();
         let image = device.durable_image();
         self.volume =
-            Volume::mount(DISK.device_from_image(&image), MountOptions::default()).unwrap();
+            slatefs_testkit::mount(DISK.device_from_image(&image), MountOptions::default())
+                .unwrap();
         assert_eq!(self.volume.generation(), generation);
         image
     }
@@ -1366,13 +1480,23 @@ fn negative_control_extent_ids_from_data_history_repeat_an_id() {
     let g = fs.file("g");
     fs.write(&f, 0, b"one").unwrap();
     fs.write(&g, 0, b"two").unwrap();
-    let findings = fs.findings();
-    assert!(
-        findings
-            .iter()
-            .any(|f| matches!(f, NamespaceFinding::DuplicateExtentId { .. })),
-        "{findings:?}"
-    );
+    // In encrypted mode (#546) the second seal also overwrote the first extent's key record (one
+    // key per extent ID), so the scrub's tail check cannot open the first file's page and the
+    // scrub refuses the volume instead of listing findings: caught either way.
+    match check_volume_namespace(&mut fs.volume) {
+        Ok(report) => assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| matches!(f, NamespaceFinding::DuplicateExtentId { .. })),
+            "{:?}",
+            report.findings
+        ),
+        Err(error) => {
+            assert!(slatefs_testkit::encrypted_mode());
+            assert_eq!(error, ObjectError::Corrupt);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1549,7 +1673,8 @@ fn the_high_water_is_in_the_same_commit_as_the_extents_it_covers() {
         let high_water = fs.high_water();
         let image = fs.volume_image();
         let mut again = Fs {
-            volume: Volume::mount(DISK.device_from_image(&image), MountOptions::default()).unwrap(),
+            volume: slatefs_testkit::mount(DISK.device_from_image(&image), MountOptions::default())
+                .unwrap(),
             faults: ObjectFaults::default(),
         };
         assert_eq!(again.high_water(), high_water);
