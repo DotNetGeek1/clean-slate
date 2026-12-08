@@ -229,6 +229,13 @@ const COVERAGE: &[(&str, &str, Coverage)] = &[
         "handle_report_repeats_lost",
         Records,
     ),
+    // #709: the object service role check of an explicit holder (the boot epoch report),
+    // recorded exactly as `authorize_current` records it.
+    (
+        "capability/object_session.rs",
+        "authorize_role_for",
+        Records,
+    ),
     (
         "capability/process_control.rs",
         "target_for_denied_log",

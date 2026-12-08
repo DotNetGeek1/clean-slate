@@ -1938,6 +1938,28 @@ pub(crate) fn launch_package_program(
     )
 }
 
+/// The storage service's bootstrap page before its grants: its mode, the previous instance's
+/// handle, the heap mapped for it, and (#709) the boot epoch an earlier instance of this
+/// kernel boot reported, if any: with it the instance resumes that epoch, without it it starts
+/// one.
+#[cfg(not(any(
+    feature = "m1-self-test",
+    feature = "m2-double-fault-self-test",
+    feature = "m2-timer-self-test"
+)))]
+fn storage_service_bootstrap(
+    mode: u64,
+    previous_handle: u64,
+    heap_pages: u64,
+) -> StorageServiceBootstrap {
+    let mut bootstrap = StorageServiceBootstrap::new(mode, previous_handle);
+    bootstrap.heap_address = STORAGE_SERVICE_HEAP_ADDRESS;
+    bootstrap.heap_bytes = heap_pages * PAGE_SIZE;
+    bootstrap.reported_boot_epoch =
+        crate::capability::object::session::reported_storage_boot_epoch().unwrap_or(0);
+    bootstrap
+}
+
 /// Launches the real CPL3 storage-service image (`clean-slate-storage-userspace`).
 #[cfg(not(any(
     feature = "m1-self-test",
@@ -2006,9 +2028,8 @@ fn launch_storage_userspace_service(
                 .allocate_page()
                 .ok_or("allocator could not provide a storage bootstrap page")?;
             zero_page(data_frame);
-            let mut bootstrap = StorageServiceBootstrap::new(spec.mode, context.previous_handle);
-            bootstrap.heap_address = STORAGE_SERVICE_HEAP_ADDRESS;
-            bootstrap.heap_bytes = heap_pages * PAGE_SIZE;
+            let mut bootstrap =
+                storage_service_bootstrap(spec.mode, context.previous_handle, heap_pages);
             let handles = apply_bootstrap_grants(spec.grants, pid, &mut KernelBootstrapGrants)?;
             if let Some(handle) = handles.object_service_role {
                 bootstrap.object_role_handle = handle;
@@ -2811,6 +2832,49 @@ mod tests {
         assert_eq!(
             registration_preconditions_ok(1, 4, true, 8, 8),
             Err("supervised launch: process registry capacity exceeded")
+        );
+    }
+
+    /// #709: every storage-service instance's bootstrap carries the boot epoch: absent for
+    /// the boot's first instances, the reported one for every instance started after the
+    /// report; the words a service before #709 reads are what they were.
+    #[test]
+    fn a_storage_bootstrap_hands_over_the_reported_boot_epoch() {
+        use clean_slate_capability::{HolderId, ResourceRef, Rights};
+        use clean_slate_service_fixtures::{
+            StorageServiceBootstrap, OBJECT_SERVICE_ROLE_ID, STORAGE_SERVICE_HEAP_ADDRESS,
+            STORAGE_SERVICE_MODE_OBJECT_SERVICE,
+        };
+        let mode = STORAGE_SERVICE_MODE_OBJECT_SERVICE;
+        let first = super::storage_service_bootstrap(mode, 0, 2048);
+        assert_eq!(first.boot_epoch(), None);
+        let mut before = StorageServiceBootstrap::new(mode, 0);
+        before.heap_address = STORAGE_SERVICE_HEAP_ADDRESS;
+        before.heap_bytes = 2048 * 4096;
+        assert_eq!(first, before, "nothing else changes");
+
+        let service = HolderId(95);
+        let role = crate::capability::grant_root(
+            service,
+            ResourceRef::object(OBJECT_SERVICE_ROLE_ID),
+            Rights::INSPECT,
+        )
+        .unwrap()
+        .encode();
+        assert_eq!(
+            crate::capability::object::session::report_boot_epoch(service, role, 41),
+            0
+        );
+        let restarted = super::storage_service_bootstrap(mode, 7, 2048);
+        assert_eq!(restarted.boot_epoch(), Some(41));
+        assert_eq!(restarted.reported_boot_epoch, 41);
+        assert_eq!(
+            StorageServiceBootstrap {
+                reported_boot_epoch: 0,
+                previous_handle: 0,
+                ..restarted
+            },
+            before
         );
     }
 }

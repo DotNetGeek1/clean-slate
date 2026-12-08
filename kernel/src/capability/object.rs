@@ -23,6 +23,7 @@ use clean_slate_native_abi::object::{
 };
 use clean_slate_native_abi::picker::{OBJECT_SUBOP_PICK, PICK_MODE_OPEN, PICK_MODE_SAVE};
 use clean_slate_native_abi::status::{STATUS_EAGAIN, STATUS_ETIMEDOUT};
+use clean_slate_native_abi::storage_session::OBJECT_SUBOP_REPORT_BOOT_EPOCH;
 use clean_slate_native_abi::storage_v2::{
     OBJECT_OP_V2_REQUEST, OBJECT_REQUEST_V2, OBJECT_SUBOP_SUBMIT_V2, V2_FRAME_PAYLOAD_BYTES,
 };
@@ -57,6 +58,10 @@ use super::{
 /// #537: the v2 storage service request transport.
 #[path = "object_v2.rs"]
 mod v2;
+
+/// #709: the boot epoch the kernel keeps for the storage service.
+#[path = "object_session.rs"]
+pub(crate) mod session;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SlotState {
@@ -2337,6 +2342,7 @@ pub(crate) fn handle_syscall(frame: &mut SyscallContext) {
         apps::OBJECT_SUBOP_RECORD_APP => handle_record_app(frame),
         OBJECT_SUBOP_REPORT_REPEATS_LOST => handle_report_repeats_lost(frame),
         OBJECT_SUBOP_SUBMIT_V2 => v2::handle_submit_v2(frame),
+        OBJECT_SUBOP_REPORT_BOOT_EPOCH => session::handle_report_boot_epoch(frame),
         _ => frame.rax = SYSCALL_ENOSYS,
     }
 }
@@ -6383,6 +6389,7 @@ mod tests {
         let sources = [
             ("object.rs", include_str!("object.rs")),
             ("object_v2.rs", include_str!("object_v2.rs")),
+            ("object_session.rs", include_str!("object_session.rs")),
             ("bootstrap_grant.rs", include_str!("bootstrap_grant.rs")),
             ("delegation.rs", include_str!("delegation.rs")),
             ("revocation.rs", include_str!("revocation.rs")),
