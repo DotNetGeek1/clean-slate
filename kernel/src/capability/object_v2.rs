@@ -2176,4 +2176,46 @@ mod tests {
         );
         assert_eq!(handed_end(SERVICE_PID), Some((CLIENT, 3)));
     }
+
+    /// L-a, the ordering the review found: the storage instance's role is revoked while it is
+    /// live and has a client's v2 request in service; it exits (the role-gated requeue does
+    /// nothing, and its exit finds no end to release: the client is still alive); then the
+    /// client exits. Its end does not wait on a request no one will complete: the next
+    /// instance is handed it at once, and the request itself went with its client.
+    #[test]
+    fn an_end_is_not_pinned_by_a_request_of_a_service_that_lost_its_role_first() {
+        session_service();
+        let mut frames = test_frames(64);
+        let (id, root) = allocate_for_test(CLIENT, PAGE, &mut frames);
+        let request_id = bind_and_queue(
+            HolderId(CLIENT),
+            &create_file(1, 4, 0),
+            attestation(64),
+            0,
+            root.encode(),
+        );
+        assert_eq!(handed_request(SESSION_SERVICE), request_id);
+        revoke_for_resource(ResourceRef::object(
+            clean_slate_service_fixtures::OBJECT_SERVICE_ROLE_ID,
+        ));
+        // The service's teardown hook: recovery is role-gated and does nothing.
+        super::recover_object_queue_for_service_holder_exit(HolderId(SESSION_SERVICE));
+        super::reclaim_object_requests_for_holder(HolderId(SESSION_SERVICE));
+        assert!(queue_mut()
+            .slots
+            .iter()
+            .any(|slot| slot.request_id == request_id && slot.state == SlotState::InService));
+        // Then the client goes.
+        super::reclaim_object_requests_for_holder(HolderId(CLIENT));
+        release(id, &mut frames);
+        assert!(is_reclaimed(id));
+        assert_eq!(occupied(), 0, "the request went with its client");
+        let restarted = SESSION_SERVICE + 1;
+        grant(
+            restarted,
+            ResourceRef::object(clean_slate_service_fixtures::OBJECT_SERVICE_ROLE_ID),
+            Rights::INSPECT,
+        );
+        assert_eq!(handed_end(restarted), Some((CLIENT, 3)));
+    }
 }

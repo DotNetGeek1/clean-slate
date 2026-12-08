@@ -26,6 +26,19 @@
 //! makes one for a live instance. An instance is handed each session end at most once; a later
 //! instance may be handed one an earlier instance took and never said was done, so the service
 //! treats one for a session it does not know as done.
+//!
+//! **What the storage service MUST do, which the kernel cannot check:**
+//!
+//! - Report the boot epoch right after `start_boot` succeeds and before its first
+//!   `OBJECT_SUBOP_SERVICE_NEXT`; `resume` the epoch its bootstrap hands it, never report then.
+//! - An instance that serves SlateFS sessions MUST pass `r9` = [`OBJECT_SERVICE_NEXT_SESSION_ENDS`]
+//!   from its first `OBJECT_SUBOP_SERVICE_NEXT`: passing 0 escapes the epoch gate.
+//! - Acknowledge a session end ([`OBJECT_SUBOP_SESSION_END_DONE`]) only after its effects are
+//!   durable (the session's abandonment and the retirement of its outcome record), and as soon
+//!   as they are; never rely on receiving a request to make progress on ends.
+//! - Never send `OBJECT_SUBOP_SERVICE_COMPLETE` for a request it is not serving: a completion
+//!   naming a request releases an ended session's wait on it, even when the kernel refuses
+//!   the completion, so a stray one could hand out an end early.
 
 /// The storage service reports the boot epoch its coordinator's `start_boot` made durable.
 /// `rsi` = service role handle, `rdx` = the epoch (nonzero). Returns 0 once per kernel boot;
@@ -33,7 +46,8 @@
 /// holder without the object service role is `EACCES`; a zero epoch is `EINVAL`; any report
 /// after the first accepted one (the same epoch or another, from any instance, a restarted one
 /// included) is `EEXIST`. A report from an instance that already called
-/// `OBJECT_SUBOP_SERVICE_NEXT` (in either mode: it has taken work) is `EINVAL`. Every call is
+/// `OBJECT_SUBOP_SERVICE_NEXT` and was not refused (in either mode: it may have taken work) is
+/// `EINVAL`; a refused call (`ENODATA` before the epoch, a bad `r9`) fixes nothing. Every call is
 /// audited: the role check as every role use is, and a
 /// refusal past it as a refused use of the role (`PolicyRefusal::InvalidRequest`).
 ///

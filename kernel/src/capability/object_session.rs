@@ -349,11 +349,19 @@ impl SessionEnds {
     /// `holder` is exiting, with request `in_service` of it in service (and the instance that
     /// has it), if any: its session ends, or is forgotten if no instance asking for session
     /// ends took a request of it. Whether an end is ready to hand out now.
+    ///
+    /// L-a: the end waits on the request only while the instance that has it lives. Every
+    /// instance that took a request has a recorded mode until its exit ([`Self::holder_gone`]),
+    /// so a server with none is gone, and the request will never be completed: waiting on it
+    /// would pin the end for the rest of the boot (possible if that instance's role was revoked
+    /// before its exit, so the role-gated requeue skipped it). Nothing is handed out by this:
+    /// the request's slot is freed with its client here, and no request goes to anyone.
     pub(super) fn holder_exit(
         &mut self,
         holder: HolderId,
         in_service: Option<(u64, HolderId)>,
     ) -> bool {
+        let in_service = in_service.filter(|(_, server)| self.mode_of(*server).is_some());
         let Some(entry) = self.live(holder) else {
             return false;
         };
@@ -865,6 +873,7 @@ mod tests {
     #[test]
     fn a_session_end_waits_for_the_request_in_service() {
         let mut table = SessionEnds::new();
+        assert!(table.fix_mode(SVC_A, true));
         served(&mut table, CLIENT_A, 5);
         assert!(!table.holder_exit(CLIENT_A, Some((40, SVC_A))));
         assert_eq!(table.take(SVC_A), None);
@@ -875,6 +884,19 @@ mod tests {
         assert_eq!(table.take(SVC_A), Some(end(CLIENT_A, 5)));
     }
 
+    /// L-a: the instance that had the request in service is gone (and its exit found nothing
+    /// to release: the client had not exited yet) before the client exits: the end waits on
+    /// nothing and is ready at once, instead of waiting for a completion that can never come.
+    #[test]
+    fn an_end_never_waits_on_a_request_whose_server_is_gone() {
+        let mut table = SessionEnds::new();
+        assert!(table.fix_mode(SVC_A, true));
+        served(&mut table, CLIENT_A, 5);
+        assert!(!table.holder_gone(SVC_A));
+        assert!(table.holder_exit(CLIENT_A, Some((40, SVC_A))));
+        assert_eq!(table.take(SVC_B), Some(end(CLIENT_A, 5)));
+    }
+
     /// #710: the storage service restarts. A session end its first instance held and never
     /// finished goes back and is handed to the next instance (once); one waiting on a request
     /// the first instance had in service waits no longer, the request having died with it;
@@ -882,6 +904,7 @@ mod tests {
     #[test]
     fn a_session_end_survives_a_service_restart() {
         let mut table = SessionEnds::new();
+        assert!(table.fix_mode(SVC_A, true));
         served(&mut table, CLIENT_A, 5);
         served(&mut table, HolderId(83), 6);
         assert!(table.holder_exit(CLIENT_A, None));
@@ -900,11 +923,11 @@ mod tests {
         assert_eq!(table.occupied(), 0);
     }
 
-    /// #710: the table on its own, past the state the queue can reach (the module
-    /// documentation proves the queue never fills it; the queue-level test is
-    /// `a_service_that_never_finishes_its_ends_is_held_back_and_no_client_is_refused`): the
-    /// table never overflows, the last-resort refusal of a new session never touches a live
-    /// one, finished ends free entries, and a storm with the service keeping up stays small.
+    /// #710: the table on its own (the queue-level test is
+    /// `a_service_that_never_acknowledges_refuses_new_sessions_only`): the table never
+    /// overflows, a new session is refused when it is full while a live one goes on, the last
+    /// free entry is kept for the audit service, finished ends free entries, and a storm with
+    /// the service keeping up stays small.
     #[test]
     fn the_session_table_is_bounded_under_a_start_and_end_storm() {
         let mut table = SessionEnds::new();
