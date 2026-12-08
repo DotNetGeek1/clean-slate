@@ -4,6 +4,9 @@
 //! re-exports them and adds the storage service's request frame.
 
 pub use clean_slate_native_abi::object::*;
+use clean_slate_native_abi::storage_session::{
+    SessionEnd, OBJECT_OP_SESSION_END, OBJECT_REQUEST_SESSION_END, SESSION_END_BYTES,
+};
 use clean_slate_native_abi::storage_v2::{
     OBJECT_OP_V2_REQUEST, OBJECT_REQUEST_V2, V2_MAX_DATA_BYTES,
 };
@@ -122,6 +125,29 @@ impl ObjectServiceRequest {
     }
 }
 
+/// #710: the frame the kernel writes for a session end
+/// (`clean_slate_native_abi::storage_session::SessionEnd`): request id 0, op
+/// [`OBJECT_OP_SESSION_END`], flags [`OBJECT_REQUEST_SESSION_END`], length 0, the session end at
+/// the start of the payload and every other byte as [`ObjectServiceRequest::new`] leaves it.
+/// [`ObjectServiceRequest::decode`] refuses it, so no request path can take it for a request.
+pub fn encode_session_end(end: SessionEnd) -> [u8; OBJECT_SERVICE_REQUEST_BYTES] {
+    let mut frame = ObjectServiceRequest::new(0, OBJECT_OP_SESSION_END, 0, 0);
+    frame.flags = OBJECT_REQUEST_SESSION_END;
+    frame.payload[..SESSION_END_BYTES].copy_from_slice(&end.encode());
+    frame.encode()
+}
+
+/// #710: the session end in `bytes`, if they are exactly what [`encode_session_end`] writes
+/// for one.
+pub fn decode_session_end(bytes: &[u8]) -> Option<SessionEnd> {
+    if bytes.len() < OBJECT_SERVICE_REQUEST_BYTES {
+        return None;
+    }
+    let at = HEADER_BYTES..HEADER_BYTES + SESSION_END_BYTES;
+    let end = SessionEnd::decode(&bytes[at])?;
+    (encode_session_end(end)[..] == bytes[..OBJECT_SERVICE_REQUEST_BYTES]).then_some(end)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ObjectServiceDecodeError {
     TooShort,
@@ -150,6 +176,35 @@ mod tests {
         assert_eq!(OBJECT_SUBOP_CLAIM_BOOTSTRAP_GRANT, 5);
         assert_eq!(OBJECT_SUBOP_SUBMIT_AT, 6);
         assert_eq!(OBJECT_SUBOP_RECORD_ACCESS, 7);
+    }
+
+    /// #710: a session end's frame is never a request: the request decoder refuses it, and it
+    /// decodes only as the session end it carries.
+    #[test]
+    fn a_session_end_frame_is_no_request() {
+        let end = SessionEnd {
+            holder: 61,
+            session: 9,
+        };
+        let frame = encode_session_end(end);
+        assert_eq!(
+            ObjectServiceRequest::decode(&frame),
+            Err(ObjectServiceDecodeError::UnknownFlags)
+        );
+        assert_eq!(decode_session_end(&frame), Some(end));
+        // Any other byte changed: not a session end.
+        for at in [0, 8, 16, 24, 48, HEADER_BYTES + SESSION_END_BYTES] {
+            let mut changed = frame;
+            changed[at] ^= 1;
+            assert_eq!(decode_session_end(&changed), None, "byte {at}");
+        }
+        // A request's frame is none either.
+        let request = ObjectServiceRequest::new(5, OBJECT_OP_READ, 9, 0).encode();
+        assert_eq!(decode_session_end(&request), None);
+        assert_eq!(
+            decode_session_end(&frame[..OBJECT_SERVICE_REQUEST_BYTES - 1]),
+            None
+        );
     }
 
     #[test]

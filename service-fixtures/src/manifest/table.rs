@@ -289,7 +289,9 @@ pub enum ManifestError {
         row: usize,
     },
     /// A second row holds `Grant::GraphicsPort`, `Grant::InputSeat`, `Grant::AuditReader`,
-    /// `Grant::AuditStore` or `Grant::ConsoleService`.
+    /// `Grant::AuditStore`, `Grant::ConsoleService`, `Grant::LedgerService` or (#709, #710: the
+    /// kernel keeps one boot epoch and one set of session ends for one storage service)
+    /// `Grant::ObjectServiceRole`.
     DuplicateExclusiveGrant {
         row: usize,
     },
@@ -508,6 +510,7 @@ pub const fn validate_manifest(manifest: &[ServiceSpec]) -> Result<(), ManifestE
                     | Grant::AuditStore
                     | Grant::ConsoleService
                     | Grant::LedgerService
+                    | Grant::ObjectServiceRole
             ) && earlier_row_grants(manifest, row, spec.grants[grant])
             {
                 return Err(ManifestError::DuplicateExclusiveGrant { row });

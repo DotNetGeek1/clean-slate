@@ -62,7 +62,20 @@ pub struct StorageServiceBootstrap {
     /// 128 KiB for a fixture mode (#660; until then those modes used a heap in the image).
     pub heap_address: u64,
     pub heap_bytes: u64,
+    /// #709: [`STORAGE_SERVICE_BOOTSTRAP_LAYOUT`] from a kernel that writes the words after
+    /// this one; 0 (the page is zeroed) from a kernel before them.
+    pub layout: u64,
+    /// #709: the SlateFS boot epoch the storage service reported in this kernel boot
+    /// (`clean_slate_native_abi::storage_session::OBJECT_SUBOP_REPORT_BOOT_EPOCH`), or 0 when
+    /// none was (0 is never reported). Written by the kernel at every storage-service start;
+    /// read it through [`StorageServiceBootstrap::boot_epoch`]. A service before #709 ignores
+    /// it.
+    pub reported_boot_epoch: u64,
 }
+
+/// #709: [`StorageServiceBootstrap::layout`] of the 27-word layout. The 25-word layout before it
+/// had no layout word.
+pub const STORAGE_SERVICE_BOOTSTRAP_LAYOUT: u64 = 2;
 
 /// Why the store refuses a data disk it can neither mount nor safely format. Only a disk whose
 /// superblock slots are entirely zero is blank; any other unmountable disk is refused, so a
@@ -170,6 +183,20 @@ impl StorageServiceBootstrap {
             refusal: 0,
             heap_address: 0,
             heap_bytes: 0,
+            layout: STORAGE_SERVICE_BOOTSTRAP_LAYOUT,
+            reported_boot_epoch: 0,
+        }
+    }
+
+    /// #709: the boot epoch the kernel handed this instance: `Some` when a storage-service
+    /// instance of this kernel boot reported one (this instance resumes it), `None` when none
+    /// did (this instance is the boot's first to start the coordinator) or the kernel predates
+    /// the word.
+    pub const fn boot_epoch(&self) -> Option<u64> {
+        if self.layout == STORAGE_SERVICE_BOOTSTRAP_LAYOUT && self.reported_boot_epoch != 0 {
+            Some(self.reported_boot_epoch)
+        } else {
+            None
         }
     }
 }
@@ -198,6 +225,33 @@ mod tests {
             None
         );
         assert_eq!(DiskRefusal::decode(REFUSAL_NOT_A_STORE | 1 << 8), None);
+    }
+
+    /// #709: the two words are appended, so every word a service before them reads stays where
+    /// it was, and a page from a kernel without them (zero there) hands no epoch.
+    #[test]
+    fn the_boot_epoch_words_are_appended_and_absent_unless_reported() {
+        use core::mem::{offset_of, size_of};
+        assert_eq!(size_of::<StorageServiceBootstrap>(), 27 * 8);
+        assert_eq!(
+            offset_of!(StorageServiceBootstrap, object_role_handle),
+            12 * 8
+        );
+        assert_eq!(offset_of!(StorageServiceBootstrap, refusal), 22 * 8);
+        assert_eq!(offset_of!(StorageServiceBootstrap, heap_bytes), 24 * 8);
+        assert_eq!(offset_of!(StorageServiceBootstrap, layout), 25 * 8);
+        assert_eq!(
+            offset_of!(StorageServiceBootstrap, reported_boot_epoch),
+            26 * 8
+        );
+
+        let mut bootstrap = StorageServiceBootstrap::new(STORAGE_SERVICE_MODE_OBJECT_SERVICE, 0);
+        assert_eq!(bootstrap.layout, STORAGE_SERVICE_BOOTSTRAP_LAYOUT);
+        assert_eq!(bootstrap.boot_epoch(), None);
+        bootstrap.reported_boot_epoch = 7;
+        assert_eq!(bootstrap.boot_epoch(), Some(7));
+        bootstrap.layout = 0;
+        assert_eq!(bootstrap.boot_epoch(), None);
     }
 
     #[test]

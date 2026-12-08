@@ -23,8 +23,12 @@ use clean_slate_native_abi::object::{
 };
 use clean_slate_native_abi::picker::{OBJECT_SUBOP_PICK, PICK_MODE_OPEN, PICK_MODE_SAVE};
 use clean_slate_native_abi::status::{STATUS_EAGAIN, STATUS_ETIMEDOUT};
+use clean_slate_native_abi::storage_session::{
+    OBJECT_SUBOP_REPORT_BOOT_EPOCH, OBJECT_SUBOP_SESSION_END_DONE,
+};
 use clean_slate_native_abi::storage_v2::{
-    OBJECT_OP_V2_REQUEST, OBJECT_REQUEST_V2, OBJECT_SUBOP_SUBMIT_V2, V2_FRAME_PAYLOAD_BYTES,
+    V2Attestation, OBJECT_OP_V2_REQUEST, OBJECT_REQUEST_V2, OBJECT_SUBOP_SUBMIT_V2,
+    V2_FRAME_PAYLOAD_BYTES, V2_HEADER_BYTES,
 };
 use clean_slate_native_abi::SharedBufferId;
 use clean_slate_service_fixtures::{
@@ -57,6 +61,10 @@ use super::{
 /// #537: the v2 storage service request transport.
 #[path = "object_v2.rs"]
 mod v2;
+
+/// #709, #710: the boot epoch and the session ends the kernel keeps for the storage service.
+#[path = "object_session.rs"]
+pub(crate) mod session;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SlotState {
@@ -116,6 +124,8 @@ struct ObjectRequestSlot {
     app_reported: bool,
     /// #623: the storage service reported lost repeats with this request; it may not again.
     lost_reported: bool,
+    /// #710: the storage-service instance that took it, while it is in service.
+    server: HolderId,
 }
 
 /// What an `OPEN_FOLDER` request mints from (#509): the caller's capability it came through
@@ -216,6 +226,7 @@ impl ObjectRequestSlot {
             hand_over: None,
             app_reported: false,
             lost_reported: false,
+            server: HolderId(0),
         }
     }
 }
@@ -262,10 +273,19 @@ enum Busy {
     Reserved,
     /// No slot is free.
     Full,
+    /// #710: the first v2 request of a session, with every session-end entry in use
+    /// ([`session::SessionEnds`]).
+    Sessions,
 }
 
 impl Busy {
-    const ALL: [Self; 4] = [Self::Client, Self::Clients, Self::Reserved, Self::Full];
+    const ALL: [Self; 5] = [
+        Self::Client,
+        Self::Clients,
+        Self::Reserved,
+        Self::Full,
+        Self::Sessions,
+    ];
 
     #[cfg_attr(not(feature = "system-test-hooks"), allow(dead_code))]
     const fn name(self) -> &'static str {
@@ -274,6 +294,7 @@ impl Busy {
             Self::Clients => "clients",
             Self::Reserved => "reserved",
             Self::Full => "full",
+            Self::Sessions => "sessions",
         }
     }
 }
@@ -286,7 +307,9 @@ pub(crate) struct ObjectRequestQueue {
     /// that process exits. Nothing a client says can name it.
     audit_service: Option<HolderId>,
     /// #665: refusals for want of a slot, by [`Busy`] reason.
-    busy: [u64; 4],
+    busy: [u64; 5],
+    /// #710: the v2 sessions whose end the storage service is told.
+    sessions: session::SessionEnds,
 }
 
 impl ObjectRequestQueue {
@@ -295,7 +318,8 @@ impl ObjectRequestQueue {
             slots: [ObjectRequestSlot::free(); OBJECT_REQUEST_SLOTS],
             next_request_id: 1,
             audit_service: None,
-            busy: [0; 4],
+            busy: [0; 5],
+            sessions: session::SessionEnds::new(),
         }
     }
 
@@ -893,13 +917,33 @@ impl ObjectRequestQueue {
     }
 
     /// [`service_next`](Self::service_next), with the client buffer a staged request's
-    /// bytes move through.
+    /// bytes move through: what the storage service is handed asking for requests only.
+    #[cfg(test)]
     pub fn service_next_staged(&mut self) -> Option<(ObjectServiceRequest, Option<StagedBytes>)> {
+        self.next_request(false, HolderId(0))
+    }
+
+    /// The next pending request, now in service with `server`. `takes_session_ends` (#710):
+    /// the storage service asking takes session ends, so a v2 request's session is one whose
+    /// end it is told ([`session::SessionEnds::served`]).
+    fn next_request(
+        &mut self,
+        takes_session_ends: bool,
+        server: HolderId,
+    ) -> Option<(ObjectServiceRequest, Option<StagedBytes>)> {
         let index = self
             .slots
             .iter()
             .position(|slot| slot.state == SlotState::Pending)?;
         self.slots[index].state = SlotState::InService;
+        self.slots[index].server = server;
+        let slot = &self.slots[index];
+        if takes_session_ends && slot.op == OBJECT_OP_V2_REQUEST {
+            let attested = &slot.payload[V2_HEADER_BYTES..V2_FRAME_PAYLOAD_BYTES];
+            if let Some(attestation) = V2Attestation::decode(attested) {
+                self.sessions.served(slot.client, attestation.session);
+            }
+        }
         let slot = &self.slots[index];
         let mut request =
             ObjectServiceRequest::new(slot.request_id, slot.op, slot.object_id, slot.len as u64);
@@ -960,11 +1004,28 @@ impl ObjectRequestQueue {
         self.reclaim_for_holder_releasing(holder, |_| {})
     }
 
+    /// #710: `holder` is exiting, so its v2 session ends ([`session::SessionEnds::holder_exit`])
+    /// after the v2 request of it the storage service has in service, if any, which is
+    /// reclaimed here with the rest; and whatever it held as a storage-service instance goes
+    /// back ([`session::SessionEnds::holder_gone`]), whether or not it still holds the role.
     pub fn reclaim_for_holder_releasing(
         &mut self,
         holder: HolderId,
         mut release: impl FnMut(SharedBufferId),
     ) -> usize {
+        let in_service = self
+            .slots
+            .iter()
+            .find(|slot| {
+                slot.state == SlotState::InService
+                    && slot.client == holder
+                    && slot.op == OBJECT_OP_V2_REQUEST
+            })
+            .map(|slot| (slot.request_id, slot.server));
+        let ended = self.sessions.holder_exit(holder, in_service);
+        if self.sessions.holder_gone(holder) || ended {
+            wake_all_registered(OBJECT_SERVICE_WORK_KEY);
+        }
         let mut reclaimed = 0usize;
         for slot in &mut self.slots {
             if slot.state != SlotState::Free && slot.client == holder {
@@ -2337,6 +2398,8 @@ pub(crate) fn handle_syscall(frame: &mut SyscallContext) {
         apps::OBJECT_SUBOP_RECORD_APP => handle_record_app(frame),
         OBJECT_SUBOP_REPORT_REPEATS_LOST => handle_report_repeats_lost(frame),
         OBJECT_SUBOP_SUBMIT_V2 => v2::handle_submit_v2(frame),
+        OBJECT_SUBOP_REPORT_BOOT_EPOCH => session::handle_report_boot_epoch(frame),
+        OBJECT_SUBOP_SESSION_END_DONE => session::handle_session_end_done(frame),
         _ => frame.rax = SYSCALL_ENOSYS,
     }
 }
@@ -3063,23 +3126,11 @@ fn handle_service_next(frame: &mut SyscallContext) {
         frame.rax = error.syscall_status();
         return;
     }
-    match queue_mut().service_next_staged() {
-        Some((request, staged)) => {
-            // #537: a v2 request's input is copied in, before any completion is written.
-            let staged_write =
-                staged.filter(|_| matches!(request.op, OBJECT_OP_WRITE_AT | OBJECT_OP_V2_REQUEST));
-            if let Some(staged) = staged_write {
-                if copy_buffer_to_staging(staged, frame.r10, frame.r8).is_err() {
-                    queue_mut().return_to_pending(request.request_id);
-                    frame.rax = SYSCALL_EINVAL;
-                    return;
-                }
-            }
-            frame.rax = match copy_to_user(frame.rdx, &request.encode()) {
-                Ok(()) => 1,
-                Err(_) => SYSCALL_EINVAL,
-            };
-        }
+    // #710: `r9` says whether it takes session ends too; the frame (`rdx`, checked above)
+    // and the staging area (`r10`, `r8`) are written by `session::serve_next`, which gives
+    // back what it could not write.
+    match session::serve_next(holder, frame.r9, frame.rdx, frame.r10, frame.r8) {
+        Some(rax) => frame.rax = rax,
         // #374: with nothing queued, a stop notice ends the wait: `0` tells the service to
         // finish and exit. Requests still queued are served first.
         None if stop_requested_for(holder) => frame.rax = 0,
@@ -3178,6 +3229,22 @@ fn block_until_service_work(frame: &mut SyscallContext) {
 fn handle_service_complete(frame: &mut SyscallContext) {
     let request_id = frame.rdx;
     let status = frame.r10;
+    // #710: the role is checked first, so every completion the service makes counts as done
+    // for a session end waiting on it, even one the checks below refuse (the request may have
+    // been reclaimed with its client, and its output be larger than a v1 payload).
+    let holder = match current_holder() {
+        Ok(holder) => holder,
+        Err(_) => {
+            frame.rax = SYSCALL_EACCES;
+            return;
+        }
+    };
+    if let Err(error) = authorize_service_role(frame.rsi) {
+        log_deny(holder, OBJECT_SERVICE_ROLE_ID, 0, error);
+        frame.rax = error.syscall_status();
+        return;
+    }
+    queue_mut().sessions.request_done(request_id);
     let len = match usize::try_from(frame.r9) {
         Ok(len) => len,
         Err(_) => {
@@ -3197,18 +3264,6 @@ fn handle_service_complete(frame: &mut SyscallContext) {
     }
     if len > 0 && validate_user_pointer_range(frame.r8, frame.r9).is_err() {
         frame.rax = SYSCALL_EINVAL;
-        return;
-    }
-    let holder = match current_holder() {
-        Ok(holder) => holder,
-        Err(_) => {
-            frame.rax = SYSCALL_EACCES;
-            return;
-        }
-    };
-    if let Err(error) = authorize_service_role(frame.rsi) {
-        log_deny(holder, OBJECT_SERVICE_ROLE_ID, 0, error);
-        frame.rax = error.syscall_status();
         return;
     }
     if let Some((OBJECT_OP_V2_REQUEST, _)) = staged {
@@ -6383,6 +6438,7 @@ mod tests {
         let sources = [
             ("object.rs", include_str!("object.rs")),
             ("object_v2.rs", include_str!("object_v2.rs")),
+            ("object_session.rs", include_str!("object_session.rs")),
             ("bootstrap_grant.rs", include_str!("bootstrap_grant.rs")),
             ("delegation.rs", include_str!("delegation.rs")),
             ("revocation.rs", include_str!("revocation.rs")),
